@@ -30,14 +30,23 @@
         {
           "action": "SEND",
           "category": ["DEFAULT"],
-          "data": [{ "mimeType": "text/plain" }]
+          "data": [
+            {
+              "mimeType": "text/plain"
+            }
+          ]
         },
         {
           "action": "VIEW",
           "category": ["BROWSABLE", "DEFAULT"],
           "data": [
-            { "scheme": "almetia" },
-            { "scheme": "https", "host": "app.almetia.com" }
+            {
+              "scheme": "almetia"
+            },
+            {
+              "scheme": "https",
+              "host": "app.almetia.com"
+            }
           ]
         }
       ]
@@ -64,6 +73,33 @@
           ]
         }
       ]
-    ]
+    ],
+    "extra": {
+      "router": {
+        "asyncRoutes": {
+          "web": true
+        }
+      },
+      "eas": {
+        "build": {
+          "experimental": {
+            "ios": {
+              "appExtensions": [
+                {
+                  "targetName": "ExpoWidgetsTarget",
+                  "bundleIdentifier": "com.almetia.app.dailyrecallwidget",
+                  "entitlements": {
+                    "com.apple.security.application-groups": [
+                      "group.com.almetia.shared"
+                    ]
+                  }
+                }
+              ]
+            }
+          }
+        },
+        "projectId": "f9ab3218-bd3c-4bc5-821d-5913da7424cd"
+      }
+    }
   }
 }
