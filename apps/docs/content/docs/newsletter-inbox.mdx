@@ -1,0 +1,16 @@
+---
+title: Newsletter Inbox
+description: Receive Substack and email newsletters directly in your Triage Inbox via inbox.almetia.com.
+---
+
+Every Almetia Space has a dedicated 10-character address at `<slug>@inbox.almetia.com`.
+
+## Setup
+
+1. Open [app.almetia.com/import](https://app.almetia.com/import) and copy your personal `@inbox.almetia.com` address.
+2. Subscribe to newsletters using that address or forward individual issues.
+3. Inbound emails arrive at Resend (`inbox.almetia.com`), pass Svix signature verification at `POST https://api.almetia.com/webhooks/resend/inbound`, and land in your **Triage Inbox** with `brainStatus = none`.
+
+## Rotating your address
+
+If an address receives spam, click **Rotate address** on [app.almetia.com/import](https://app.almetia.com/import) (or call `POST /v1/space/rotate-inbox-slug`). The previous address stops accepting mail immediately.

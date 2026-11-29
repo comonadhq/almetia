@@ -20,6 +20,7 @@ jobs:
       api: ${{ steps.filter.outputs.api }}
       web: ${{ steps.filter.outputs.web }}
       app: ${{ steps.filter.outputs.app }}
+      docs: ${{ steps.filter.outputs.docs }}
       tasks: ${{ steps.filter.outputs.tasks }}
     steps:
       - uses: actions/checkout@v4
@@ -60,6 +61,10 @@ jobs:
               - "apps/web/**"
               - "packages/ui/**"
               - "packages/schemas/**"
+            docs:
+              - *workspace-root
+              - "apps/docs/**"
+              - "packages/ui/**"
             app:
               - *workspace-root
               - "apps/app/**"
@@ -229,3 +234,36 @@ jobs:
             sleep 10
           done
           echo "app health check failed" && exit 1
+
+  deploy-docs:
+    needs: [changes, gates]
+    if: ${{ !cancelled() && needs.gates.result == 'success' && (needs.changes.outputs.docs == 'true' || github.event_name == 'workflow_dispatch') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+      - name: Deploy docs to Vercel (prebuilt)
+        id: deploy
+        run: |
+          bunx vercel pull --yes --environment=production --token=${{ secrets.VERCEL_TOKEN }}
+          jq '.settings.rootDirectory = "apps/docs"' .vercel/project.json > .vercel/project.tmp.json
+          mv .vercel/project.tmp.json .vercel/project.json
+          bunx vercel build --prod --token=${{ secrets.VERCEL_TOKEN }}
+          deploy_url=$(bunx vercel deploy --prebuilt --prod --archive=tgz --token=${{ secrets.VERCEL_TOKEN }})
+          echo "url=$deploy_url" >> "$GITHUB_OUTPUT"
+        env:
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID_DOCS }}
+      - name: Health probe
+        run: |
+          for i in $(seq 1 20); do
+            status=$(curl -sS --connect-timeout 5 --max-time 10 -o /dev/null -w "%{http_code}" "${{ steps.deploy.outputs.url }}" || true)
+            [ "$status" = "200" ] && exit 0
+            sleep 10
+          done
+          echo "docs health check failed" && exit 1

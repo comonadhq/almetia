@@ -27,6 +27,7 @@
       "@trpc/client": "11.19.0",
       "@trpc/server": "11.19.0",
       "@types/bun": "1.4.4",
+      "@types/mdx": "2.0.14",
       "@types/node": "25.9.9",
       "@types/papaparse": "5.5.2",
       "@types/react": "19.3.0",
@@ -55,6 +56,9 @@
       "expo-updates": "58.0.23",
       "expo-web-browser": "58.1.0",
       "expo-widgets": "58.0.29",
+      "fumadocs-core": "16.19.7",
+      "fumadocs-mdx": "15.6.4",
+      "fumadocs-ui": "16.19.7",
       "hono": "4.13.13",
       "hono-rate-limiter": "0.5.3",
       "input-otp": "1.5.0",
@@ -78,7 +82,7 @@
       "ts-fsrs": "5.2.3",
       "turbo": "2.11.10",
       "typescript": "5.9.3",
-      "zod": "4.6.5"
+      "zod": "4.6.7"
     }
   },
   "scripts": {

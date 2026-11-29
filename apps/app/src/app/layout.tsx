@@ -27,6 +27,14 @@ export const metadata: Metadata = {
   },
   description:
     "Sync Kindle highlights, cache links offline, triage deliberately, and retain evergreen knowledge with FSRS recall.",
+  robots: {
+    index: false,
+    follow: false,
+    googleBot: {
+      index: false,
+      follow: false,
+    },
+  },
 };
 
 export default function RootLayout({

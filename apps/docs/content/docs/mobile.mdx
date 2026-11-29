@@ -1,0 +1,20 @@
+---
+title: Mobile iOS App
+description: Native Expo iOS app with Safari Share Extension, offline SQLite cache, and Daily Recall widget.
+---
+
+The Almetia iOS app (`apps/mobile`, `@comonad/almetia`, bundle ID `com.almetia.app`) shares an App Group container (`group.com.almetia.shared`) across three native targets:
+
+- `Almetia` (`com.almetia.app`): Main reading inbox, recall, and authentication app with chunked Keychain session storage.
+- `ShareExtension` (`com.almetia.app.share-extension`): One-tap link and quote capture from Safari and other iOS apps, queuing offline to SQLite when disconnected.
+- `ExpoWidgetsTarget` (`com.almetia.app.dailyrecallwidget`): Home Screen widget displaying due Evergreen highlights.
+
+## TestFlight builds
+
+```bash
+cd apps/mobile
+PATH="/opt/homebrew/bin:$PATH" eas build --platform ios --profile production --local --output ./almetia.ipa
+eas submit --platform ios --path ./almetia.ipa
+```
+
+Production builds read `EXPO_PUBLIC_API_URL`, `EXPO_PUBLIC_SUPABASE_URL`, and `EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY` from the `@comonad/almetia` EAS `production` environment.

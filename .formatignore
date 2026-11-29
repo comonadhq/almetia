@@ -1,3 +1,4 @@
 docs/plans/
 CLAUDE.md
 *.generated.ts
+apps/docs/.source/

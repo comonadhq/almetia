@@ -1,0 +1,24 @@
+---
+title: Introduction
+description: Personal reading triage, offline highlights, and spaced recall across web, desktop, mobile, and MCP.
+---
+
+Almetia separates **Reading Triage** from your **Second Brain** so unread links and newsletters never pollute long-term recall.
+
+## Core model
+
+| Axis            | States                                    | Purpose                                           |
+| --------------- | ----------------------------------------- | ------------------------------------------------- |
+| `readingStatus` | `inbox`, `later`, `archived`, `discarded` | Triage queue for articles, books, and newsletters |
+| `brainStatus`   | `none`, `reference`, `evergreen`          | Long-term knowledge curation                      |
+
+Only documents promoted to `evergreen` enroll highlights into daily FSRS spaced recall.
+
+## Surfaces
+
+- **Web Portal** (`https://app.almetia.com`): Triage inbox, distraction-free reader, daily recall queue, hybrid search, Ghostreader, and Personal Access Tokens.
+- **Chrome & Arc Web Clipper**: Manifest V3 extension for clipping pages, highlights, and notes directly to your Space.
+- **macOS Desktop App**: Offline SQLite companion with Kindle USB (`My Clippings.txt`) watching and on-device Kindle Cloud sync.
+- **iOS App**: Native Expo app with Safari Share Extension, offline SQLite queue, and Daily Recall home screen widget.
+- **Newsletter Inbox**: Dedicated `<slug>@inbox.almetia.com` receiving address with one-click rotation.
+- **REST API & MCP Server**: Unified `https://api.almetia.com/v1/*` and `/mcp` endpoints for Claude, Cursor, Windsurf, and custom scripts.

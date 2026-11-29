@@ -19,3 +19,4 @@ apps/mobile/android
 apps/mobile/*.ipa
 apps/desktop/release
 apps/desktop/.stage-app
+apps/docs/.source

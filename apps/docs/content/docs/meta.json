@@ -1,0 +1,14 @@
+{
+  "title": "Documentation",
+  "pages": [
+    "index",
+    "quickstart",
+    "---Capture & Surfaces---",
+    "web-clipper",
+    "desktop",
+    "mobile",
+    "newsletter-inbox",
+    "---Developers---",
+    "api-and-mcp"
+  ]
+}

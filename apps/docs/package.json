@@ -1,0 +1,36 @@
+{
+  "name": "@almetia/docs",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "fumadocs-mdx && next build",
+    "dev": "fumadocs-mdx && next dev -p 3603",
+    "lint": "bunx --no-install oxlint --deny-warnings src",
+    "postinstall": "fumadocs-mdx",
+    "start": "next start -p 3603",
+    "test": "bun test src",
+    "typecheck": "fumadocs-mdx && tsc --noEmit"
+  },
+  "dependencies": {
+    "@almetia/ui": "workspace:*",
+    "@tailwindcss/postcss": "catalog:",
+    "fumadocs-core": "catalog:",
+    "fumadocs-mdx": "catalog:",
+    "fumadocs-ui": "catalog:",
+    "lucide-react": "catalog:",
+    "next": "catalog:",
+    "react": "catalog:",
+    "react-dom": "catalog:",
+    "tailwindcss": "catalog:"
+  },
+  "devDependencies": {
+    "@almetia/tsconfig": "workspace:*",
+    "@types/bun": "catalog:",
+    "@types/mdx": "catalog:",
+    "@types/node": "catalog:",
+    "@types/react": "catalog:",
+    "@types/react-dom": "catalog:",
+    "typescript": "catalog:"
+  }
+}

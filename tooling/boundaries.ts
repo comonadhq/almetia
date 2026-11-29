@@ -6,6 +6,7 @@ const ROOT = resolve(import.meta.dir, "..");
 const CLIENT_PREFIXES = [
   "apps/app/",
   "apps/web/",
+  "apps/docs/",
   "apps/mobile/",
   "apps/extension/",
   "apps/desktop/src/renderer/",
