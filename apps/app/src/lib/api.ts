@@ -531,6 +531,108 @@ export function rotateSpaceInboxSlug(
   );
 }
 
+export const API_SCOPES = [
+  "space:read",
+  "space:write",
+  "documents:read",
+  "documents:write",
+  "highlights:read",
+  "highlights:write",
+  "recall:read",
+  "recall:write",
+  "brain:read",
+  "brain:write",
+] as const;
+export type ApiScope = (typeof API_SCOPES)[number];
+
+export const ApiTokenItemSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  scopes: z.array(z.string()),
+  expiresAt: z.string().nullable(),
+  revokedAt: z.string().nullable(),
+  lastUsedAt: z.string().nullable(),
+  createdAt: z.string(),
+});
+export type ApiTokenItem = z.infer<typeof ApiTokenItemSchema>;
+
+export const ListApiTokensResponseSchema = z.object({
+  tokens: z.array(ApiTokenItemSchema),
+});
+export type ListApiTokensResponse = z.infer<typeof ListApiTokensResponseSchema>;
+
+export const CreateApiTokenResponseSchema = z.object({
+  token: ApiTokenItemSchema,
+  rawToken: z.string(),
+});
+export type CreateApiTokenResponse = z.infer<
+  typeof CreateApiTokenResponseSchema
+>;
+
+export const RevokeApiTokenResponseSchema = z.object({
+  id: z.string(),
+  revokedAt: z.string(),
+});
+export type RevokeApiTokenResponse = z.infer<
+  typeof RevokeApiTokenResponseSchema
+>;
+
+export function listApiTokens(
+  client: AlmetiaApiClient,
+): Promise<ListApiTokensResponse> {
+  return requestJson(client, "/space/tokens", ListApiTokensResponseSchema);
+}
+
+export function createApiToken(
+  client: AlmetiaApiClient,
+  input: {
+    readonly name: string;
+    readonly scopes: readonly ApiScope[];
+    readonly expiresInDays?: number | null;
+  },
+): Promise<CreateApiTokenResponse> {
+  return requestJson(client, "/space/tokens", CreateApiTokenResponseSchema, {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export function revokeApiToken(
+  client: AlmetiaApiClient,
+  tokenId: string,
+): Promise<RevokeApiTokenResponse> {
+  return requestJson(
+    client,
+    "/space/tokens/revoke",
+    RevokeApiTokenResponseSchema,
+    {
+      method: "POST",
+      body: JSON.stringify({ tokenId }),
+    },
+  );
+}
+
+export function buildMcpConfigSnippet(
+  rawToken: string,
+  apiBaseUrl = DEFAULT_API_BASE_URL,
+): string {
+  const cleanBase = apiBaseUrl.replace(/\/$/, "");
+  return JSON.stringify(
+    {
+      mcpServers: {
+        almetia: {
+          url: `${cleanBase}/mcp`,
+          headers: {
+            Authorization: `Bearer ${rawToken}`,
+          },
+        },
+      },
+    },
+    null,
+    2,
+  );
+}
+
 export function fetchRelatedHighlights(
   client: AlmetiaApiClient,
   input: {

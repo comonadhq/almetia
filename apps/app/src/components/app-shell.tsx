@@ -1,7 +1,15 @@
 "use client";
 
 import { AlmetiaMark, Button } from "@almetia/ui";
-import { Brain, Inbox, LogOut, Sparkles, Upload, User } from "lucide-react";
+import {
+  Brain,
+  Inbox,
+  LogOut,
+  Settings,
+  Sparkles,
+  Upload,
+  User,
+} from "lucide-react";
 import type { Route } from "next";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
@@ -19,6 +27,7 @@ const NAV_ITEMS: readonly NavItem[] = [
   { href: "/recall", label: "Daily Recall", icon: Sparkles },
   { href: "/brain", label: "Second Brain", icon: Brain },
   { href: "/import", label: "Import Sources", icon: Upload },
+  { href: "/settings", label: "Settings", icon: Settings },
 ];
 
 export function AppShell({

@@ -206,6 +206,8 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       "/recall/upgrade",
       "/space/me",
       "/space/rotate-inbox-slug",
+      "/space/tokens",
+      "/space/tokens/revoke",
       "/sync/pull",
     ]);
 
@@ -246,6 +248,70 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
     };
     expect(meAfter.inboxSlug).toBe(rotated.inboxSlug);
     expect(meAfter.inboxSlugRotatedAt).not.toBeNull();
+
+    const createPatResp = await app.request("/v1/space/tokens", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt1}`,
+      },
+      body: JSON.stringify({
+        name: "Claude Desktop MCP",
+        scopes: ["space:read", "space:write", "brain:read"],
+        expiresInDays: 30,
+      }),
+    });
+    expect(createPatResp.status).toBe(200);
+    const createdPat = (await createPatResp.json()) as {
+      token: { id: string; name: string; scopes: string[] };
+      rawToken: string;
+    };
+    expect(createdPat.rawToken.startsWith("alm_pat_")).toBe(true);
+    expect(createdPat.token.name).toBe("Claude Desktop MCP");
+
+    const patMeResp = await app.request("/v1/space/me", {
+      headers: { authorization: `Bearer ${createdPat.rawToken}` },
+    });
+    expect(patMeResp.status).toBe(200);
+
+    const patEscalationResp = await app.request("/v1/space/tokens", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${createdPat.rawToken}`,
+      },
+      body: JSON.stringify({
+        name: "Escalated",
+        scopes: ["space:read"],
+      }),
+    });
+    expect(patEscalationResp.status).toBe(403);
+
+    const listPatResp = await app.request("/v1/space/tokens", {
+      headers: { authorization: `Bearer ${jwt1}` },
+    });
+    expect(listPatResp.status).toBe(200);
+    const listedPats = (await listPatResp.json()) as {
+      tokens: { id: string; name: string }[];
+    };
+    expect(listedPats.tokens.some((t) => t.id === createdPat.token.id)).toBe(
+      true,
+    );
+
+    const revokePatResp = await app.request("/v1/space/tokens/revoke", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt1}`,
+      },
+      body: JSON.stringify({ tokenId: createdPat.token.id }),
+    });
+    expect(revokePatResp.status).toBe(200);
+
+    const revokedPatMeResp = await app.request("/v1/space/me", {
+      headers: { authorization: `Bearer ${createdPat.rawToken}` },
+    });
+    expect(revokedPatMeResp.status).toBe(401);
   });
 
   test("enforces 429 Retry-After before DB checkout and maps malformed JSON to 400 [criterion:DOOR-1] [control:door-auth-parity]", async () => {

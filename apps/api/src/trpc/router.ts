@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import {
   AppleBooksImportPayloadSchema,
   type CanonicalImportBatch,
@@ -37,6 +38,7 @@ import { TRPCError } from "@trpc/server";
 import { and, desc, eq, isNull, sql } from "drizzle-orm";
 import { Effect } from "effect";
 import { z } from "zod";
+import { ALL_SCOPES, sha256Hex } from "../auth/jwks";
 import {
   askGhostreaderWithAi,
   createHighlightAndIndex,
@@ -159,6 +161,57 @@ const GhostreaderInputSchema = z.strictObject({
   prompt: z.string().min(1).max(1000),
   includeRelated: z.boolean().default(true),
 });
+
+const CreateApiTokenInputSchema = z.strictObject({
+  name: z.string().trim().min(1).max(80),
+  scopes: z.array(z.enum(ALL_SCOPES)).min(1).max(ALL_SCOPES.length),
+  expiresInDays: z.number().int().min(1).max(365).nullable().optional(),
+});
+
+const RevokeApiTokenInputSchema = z.strictObject({
+  tokenId: z.uuid(),
+});
+
+type PgTimestamp = Date | string;
+
+interface ApiTokenDbRow {
+  readonly id: string;
+  readonly name: string;
+  readonly scopes: string[];
+  readonly expires_at: PgTimestamp | null;
+  readonly revoked_at: PgTimestamp | null;
+  readonly last_used_at: PgTimestamp | null;
+  readonly created_at: PgTimestamp;
+}
+
+function toIsoTimestamp(value: PgTimestamp): string {
+  return value instanceof Date
+    ? value.toISOString()
+    : new Date(value).toISOString();
+}
+
+function serializeApiTokenRow(row: ApiTokenDbRow) {
+  return {
+    id: row.id,
+    name: row.name,
+    scopes: row.scopes,
+    expiresAt: row.expires_at === null ? null : toIsoTimestamp(row.expires_at),
+    revokedAt: row.revoked_at === null ? null : toIsoTimestamp(row.revoked_at),
+    lastUsedAt:
+      row.last_used_at === null ? null : toIsoTimestamp(row.last_used_at),
+    createdAt: toIsoTimestamp(row.created_at),
+  };
+}
+
+function requireInteractiveSession(kind: "jwt" | "pat" | "oauth"): void {
+  if (kind !== "jwt") {
+    throw new TRPCError({
+      code: "FORBIDDEN",
+      message:
+        "Personal Access Tokens can only be managed from an interactive session",
+    });
+  }
+}
 
 const RotatedInboxRowSchema = z.object({
   id: z.string(),
@@ -283,6 +336,114 @@ export const appRouter = createTRPCRouter({
           id: row.id,
           inboxSlug: row.inbox_slug,
           inboxSlugRotatedAt: row.inbox_slug_rotated_at,
+        };
+      }),
+
+    listTokens: scopedProcedure("space:write")
+      .meta({
+        rest: { method: "GET", path: "/space/tokens" },
+        mcp: {
+          tool: "space_list_tokens",
+          title: "List Personal Access Tokens",
+          description:
+            "Lists Personal Access Token metadata for the active Space.",
+          readOnly: true,
+        },
+        scope: "space:write",
+        inputSchema: EmptyInputSchema,
+      })
+      .input(EmptyInputSchema.optional())
+      .query(async ({ ctx }) => {
+        requireInteractiveSession(ctx.principal.kind);
+        const rows = await ctx.spaceDb.client<ApiTokenDbRow[]>`
+          select id, name, scopes, expires_at, revoked_at, last_used_at, created_at
+          from private.api_tokens
+          where space_id = ${ctx.principal.spaceId}
+          order by created_at desc
+          limit 50
+        `;
+        return { tokens: rows.map(serializeApiTokenRow) };
+      }),
+
+    createToken: scopedProcedure("space:write")
+      .meta({
+        rest: { method: "POST", path: "/space/tokens" },
+        mcp: {
+          tool: "space_create_token",
+          title: "Create Personal Access Token",
+          description:
+            "Creates a scoped alm_pat_ Personal Access Token and returns the raw secret once.",
+          readOnly: false,
+        },
+        scope: "space:write",
+        inputSchema: CreateApiTokenInputSchema,
+      })
+      .input(CreateApiTokenInputSchema)
+      .mutation(async ({ ctx, input }) => {
+        requireInteractiveSession(ctx.principal.kind);
+        const dedupedScopes = Array.from(new Set(input.scopes));
+        const rawToken = `alm_pat_${randomBytes(24).toString("hex")}`;
+        const tokenHash = sha256Hex(rawToken);
+        const expiresAtIso =
+          input.expiresInDays != null
+            ? new Date(
+                Date.now() + input.expiresInDays * 86_400_000,
+              ).toISOString()
+            : null;
+        const rows = await ctx.spaceDb.client<ApiTokenDbRow[]>`
+          insert into private.api_tokens (space_id, name, token_hash, scopes, expires_at)
+          values (${ctx.principal.spaceId}, ${input.name}, ${tokenHash}, ${dedupedScopes}, ${expiresAtIso}::timestamptz)
+          returning id, name, scopes, expires_at, revoked_at, last_used_at, created_at
+        `;
+        const row = rows[0];
+        if (row === undefined) {
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Token creation failed",
+          });
+        }
+        return {
+          token: serializeApiTokenRow(row),
+          rawToken,
+        };
+      }),
+
+    revokeToken: scopedProcedure("space:write")
+      .meta({
+        rest: { method: "POST", path: "/space/tokens/revoke" },
+        mcp: {
+          tool: "space_revoke_token",
+          title: "Revoke Personal Access Token",
+          description:
+            "Immediately revokes a Personal Access Token belonging to the active Space.",
+          readOnly: false,
+        },
+        scope: "space:write",
+        inputSchema: RevokeApiTokenInputSchema,
+      })
+      .input(RevokeApiTokenInputSchema)
+      .mutation(async ({ ctx, input }) => {
+        requireInteractiveSession(ctx.principal.kind);
+        const rows = await ctx.spaceDb.client<
+          { id: string; revoked_at: PgTimestamp }[]
+        >`
+          update private.api_tokens
+             set revoked_at = now()
+           where id = ${input.tokenId}
+             and space_id = ${ctx.principal.spaceId}
+             and revoked_at is null
+          returning id, revoked_at
+        `;
+        const row = rows[0];
+        if (row === undefined) {
+          throw new TRPCError({
+            code: "NOT_FOUND",
+            message: "Token not found or already revoked",
+          });
+        }
+        return {
+          id: row.id,
+          revokedAt: toIsoTimestamp(row.revoked_at),
         };
       }),
   }),

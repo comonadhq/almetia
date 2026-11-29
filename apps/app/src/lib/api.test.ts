@@ -1,9 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import {
+  buildMcpConfigSnippet,
   createApiClient,
+  createApiToken,
   fetchSpaceMe,
   fetchTriageQueue,
   formatSpaceInboxAddress,
+  listApiTokens,
+  revokeApiToken,
   rotateSpaceInboxSlug,
   searchBrain,
 } from "./api";
@@ -124,5 +128,67 @@ describe("@almetia/app client helpers", () => {
     expect(formatSpaceInboxAddress(rotated.inboxSlug)).toBe(
       "m4n6p8q2r9@inbox.almetia.com",
     );
+  });
+
+  test("manages Personal Access Tokens and formats MCP config snippet", async () => {
+    const client = createApiClient({
+      baseUrl: "https://api.almetia.com",
+      token: "jwt-test",
+      fetchFn: async (url, init) => {
+        if (url.endsWith("/v1/space/tokens") && init?.method === "POST") {
+          return new Response(
+            JSON.stringify({
+              token: {
+                id: "tok-1",
+                name: "Claude MCP",
+                scopes: ["space:read", "brain:read"],
+                expiresAt: null,
+                revokedAt: null,
+                lastUsedAt: null,
+                createdAt: "2026-11-29T19:50:00.000Z",
+              },
+              rawToken: "alm_pat_demo_123",
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.endsWith("/v1/space/tokens/revoke")) {
+          return new Response(
+            JSON.stringify({
+              id: "tok-1",
+              revokedAt: "2026-11-29T19:55:00.000Z",
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(JSON.stringify({ tokens: [] }), { status: 200 });
+      },
+    });
+
+    const created = await createApiToken(client, {
+      name: "Claude MCP",
+      scopes: ["space:read", "brain:read"],
+      expiresInDays: null,
+    });
+    expect(created.rawToken).toBe("alm_pat_demo_123");
+    const listed = await listApiTokens(client);
+    expect(listed.tokens).toEqual([]);
+    const revoked = await revokeApiToken(client, "tok-1");
+    expect(revoked.id).toBe("tok-1");
+
+    const snippet = buildMcpConfigSnippet(
+      created.rawToken,
+      "https://api.almetia.com",
+    );
+    expect(JSON.parse(snippet)).toEqual({
+      mcpServers: {
+        almetia: {
+          url: "https://api.almetia.com/mcp",
+          headers: {
+            Authorization: "Bearer alm_pat_demo_123",
+          },
+        },
+      },
+    });
   });
 });
