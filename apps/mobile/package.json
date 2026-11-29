@@ -33,6 +33,7 @@
     "expo-sqlite": "catalog:",
     "expo-status-bar": "catalog:",
     "expo-task-manager": "catalog:",
+    "expo-updates": "catalog:",
     "expo-web-browser": "catalog:",
     "expo-widgets": "catalog:",
     "react": "catalog:",

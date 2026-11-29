@@ -40,5 +40,12 @@
         "image": "macos-tahoe-26.6-xcode-27.2"
       }
     }
+  },
+  "submit": {
+    "production": {
+      "ios": {
+        "ascAppId": "6840770858"
+      }
+    }
   }
 }

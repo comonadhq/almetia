@@ -141,6 +141,12 @@
         },
         "projectId": "f9ab3218-bd3c-4bc5-821d-5913da7424cd"
       }
+    },
+    "runtimeVersion": {
+      "policy": "appVersion"
+    },
+    "updates": {
+      "url": "https://u.expo.dev/f9ab3218-bd3c-4bc5-821d-5913da7424cd"
     }
   }
 }
