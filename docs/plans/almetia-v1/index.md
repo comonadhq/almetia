@@ -50,7 +50,7 @@ Done when. A Kindle sync, a cached link promoted to `evergreen`, a `ts-fsrs` rev
 | D9 | tech | Toolchain uses Bun `catalog:`, Turborepo, `oxlint --deny-warnings`, `react-doctor`, `manypkg check`, `bun fmt`, and `lefthook` | Biome-only or pnpm | two-way | user R1 | plan |
 | D10 | tech | Declarative SQL in `packages/supabase/supabase/schemas/` derives Drizzle types in `packages/db` guarded by `schema:drift` | Drizzle-first schema migrations | two-way | user R1 | plan |
 | D11 | tech | Background URL caching runs `defuddle` first with Trigger.dev Playwright fallback and archives clean Markdown with rehosted images | Readability-only extraction | two-way | user R1 | plan |
-| D12 | tech | Expo and Electron share `packages/sqlite-sync` with monotonic `sync_seq` delta pull and push endpoints | Separate mobile and desktop offline schemas | two-way | user R1 | plan |
+| D12 | tech | Expo and Electron share `packages/sqlite-sync` with monotonic `sync_seq` deltas over zero-native `node:sqlite` and `bun:sqlite` drivers | Separate offline schemas or `better-sqlite3` native builds | two-way | delegated | plan |
 | D13 | tech | Every capability ships on tRPC, REST `/v1`, and `/mcp` from one `.meta` registry and dispatches IDs-only Trigger.dev jobs | Hand-maintained separate routers or full-body job payloads | one-way | user R1 | ADR 0005 D1 |
 | D14 | tech | Local stacks reserve port bases `3600` (apps) and `54920` (Supabase) to avoid sibling repository collisions | Default `3000` and `54321` ports | two-way | user R2 | plan |
 | D15 | tech | `B02/S1` ships full OAuth2 endpoints alongside Supabase JWKS and PATs, plus bounded in-memory `hono-rate-limiter` with zero Redis | Deferring OAuth2 or adding Redis in M0 | two-way | user R2 | plan |
@@ -64,23 +64,19 @@ Demo. A signed-in user calls `/trpc`, `/v1`, and `/mcp` on the local stack while
 
 ### M1 Daily personal use works across Web, Electron Kindle sync, link cache, recall, and MCP
 
-State. now
+State. exited
 Demo. You import Readwise data, sync Kindle through Electron, cache and promote a link, complete a `ts-fsrs` review, and search via MCP.
-Proof. `bun run test:e2e:m1`
-Depends on. M0.
-Target. 2026-12-20
-Blocks.
-- B03 Ship Readwise importer and Trigger.dev URL background caching with defuddle, Playwright fallback, image archival, and AI SDK v7 enrichment. Lane. b. Brief. done.
-- B05 Ship dual-track ts-fsrs recall engine, hybrid FTS and pgvector RRF retrieval, and second-brain MCP tools. Lane. c. Depends on. B03. Brief. done.
-- B04 Ship Next.js 16 web app with UI SDK, Triage Queue, Markdown Reader with highlighting, and evergreen promotion. Lane. c. Depends on. B03, B05. Brief. done.
-- B06 Ship Electron desktop app with local companion server, sqlite-sync, isolated Kindle Cloud sync, and USB My Clippings watcher. Lane. b. Depends on. B03, B05. Brief. stub.
 
 ### M2 Expo mobile app adds one-tap link sharing, offline reading, and a daily recall widget
 
-State. later
+State. now
 Demo. You share a link from mobile Safari, read the cached Snapshot offline on Expo, save a Highlight, and view a Recall Card widget.
+Proof. `bun run test:e2e:m2`
 Depends on. M1.
-Fog. Apple Developer App Group provisioning for iOS Share Extension, local offline media eviction cap, and push notification cadence.
+Target. 2027-01-10
+Blocks.
+- B07 Ship Expo mobile app (`apps/mobile`) with `expo-sqlite` sync adapter, offline Reader, Highlight capture, and Daily Recall deck. Lane. d. Brief. stub.
+- B08 Ship iOS Share Extension, `expo-background-task` delta sync, and `expo-widgets` Daily Recall widget. Lane. d. Depends on. B07. Brief. stub.
 
 ### M3 Deep second brain adds live related Highlights, Ghostreader cards, and extra Sources
 
@@ -91,7 +87,6 @@ Fog. Graph visualization library, Kobo and Apple Books SQLite schema edge cases,
 
 ## Not yet specified
 
-- Electron SQLite driver choice between Node built-in `node:sqlite` and `better-sqlite3` under Bun and `electron-builder` packaging.
 - Expo iOS Share Extension App Group identifier and EAS project binding.
 - Inbound newsletter domain DNS records (`inbox.almetia.com`) and Resend webhook secret.
 
@@ -108,4 +103,4 @@ Fog. Graph visualization library, Kobo and Apple Books SQLite schema edge cases,
 
 ## Unresolved questions
 
-1. Use `node:sqlite` in Electron before falling back to `better-sqlite3`? Recommended. Prototype `node:sqlite` with Drizzle in B06 first, because zero native C++ rebuilds avoid `electron-builder` failures in Bun monorepos (principle `foundational-thinking`). Rejected. Defaulting to `better-sqlite3` immediately, which adds `node-gyp` rebuild friction on every Electron upgrade. Binds. B06. Decide by. M1.
+None.
