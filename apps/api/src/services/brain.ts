@@ -21,6 +21,7 @@ import {
   scheduleRecallCard,
   selectDailyQueue,
 } from "@almetia/domain-recall";
+import { logWarn } from "@almetia/logger";
 import type {
   BrainState,
   KnowledgeRelation,
@@ -28,9 +29,9 @@ import type {
   ReviewRating,
 } from "@almetia/schemas";
 import { and, desc, eq, isNull } from "drizzle-orm";
-import { Effect } from "effect";
+import { Effect, type Layer } from "effect";
 
-function resolveAiLayer() {
+function resolveAiLayer(): Layer.Layer<AiService> {
   const apiKey = process.env.AI_GATEWAY_API_KEY;
   if (apiKey !== undefined && apiKey.trim().length > 0) {
     return makeGatewayAiLayer({ apiKey });
@@ -40,14 +41,24 @@ function resolveAiLayer() {
 
 export async function embedBatchTexts(
   texts: readonly string[],
+  aiLayer: Layer.Layer<AiService> = resolveAiLayer(),
 ): Promise<readonly (readonly number[])[]> {
   if (texts.length === 0) return [];
-  return Effect.runPromise(
-    Effect.provide(
-      Effect.flatMap(AiService, (svc) => svc.embedTexts(texts)),
-      resolveAiLayer(),
+  const program = Effect.flatMap(AiService, (svc) =>
+    svc.embedTexts(texts),
+  ).pipe(
+    Effect.catchTag("AiError", (err) =>
+      Effect.sync(() => {
+        logWarn("ai.embed.degraded", {
+          count: texts.length,
+          operation: err.operation,
+          message: err.message,
+        });
+        return texts.map((): readonly number[] => []);
+      }),
     ),
   );
+  return Effect.runPromise(Effect.provide(program, aiLayer));
 }
 
 export async function embedQueryText(text: string): Promise<readonly number[]> {
