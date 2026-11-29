@@ -1,0 +1,12 @@
+.git
+.env
+.env.*
+node_modules
+.turbo
+.next
+.vercel
+dist
+out
+*.tsbuildinfo
+packages/supabase/supabase/.temp
+packages/supabase/supabase/.branches
