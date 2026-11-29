@@ -15,11 +15,13 @@
     "@almetia/domain-ai": "workspace:*",
     "@almetia/domain-ingestion": "workspace:*",
     "@almetia/mobile": "workspace:*",
+    "@almetia/schemas": "workspace:*",
     "@almetia/sqlite-sync": "workspace:*",
     "@almetia/tasks": "workspace:*",
     "drizzle-orm": "catalog:",
     "effect": "catalog:",
-    "jose": "catalog:"
+    "jose": "catalog:",
+    "zod": "catalog:"
   },
   "devDependencies": {
     "@almetia/tsconfig": "workspace:*",

@@ -116,7 +116,9 @@ export function TwoAxisSection() {
               </span>
             </div>
             <div className="flex items-center justify-between rounded-lg border border-border bg-background px-3.5 py-2.5">
-              <span className="font-mono text-xs text-foreground">archive</span>
+              <span className="font-mono text-xs text-foreground">
+                archived
+              </span>
               <span className="text-muted-foreground">
                 Finished or skipped without cluttering memory
               </span>
@@ -143,7 +145,7 @@ export function TwoAxisSection() {
             </div>
             <div className="flex items-center justify-between rounded-lg border border-border bg-background px-3.5 py-2.5">
               <span className="font-mono text-xs text-foreground">
-                transient
+                reference
               </span>
               <span className="text-muted-foreground">
                 Working notes & active project references

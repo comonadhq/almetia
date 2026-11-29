@@ -80,10 +80,11 @@ Blocks.
 
 ### M3 Deep second brain adds live related Highlights, Ghostreader cards, and extra Sources
 
-State. later
+State. now
 Demo. Reading a Document shows related Kindle Highlights in the margin, Ghostreader renders `@json-render/react` cards, and Apple Books, Kobo, and newsletters sync.
+Proof. `bun run test:e2e:m3`
 Depends on. M2.
-Fog. Graph visualization library, Kobo and Apple Books SQLite schema edge cases, YouTube transcript fallback, and future shared Space invitations.
+Fog. Graph visualization library, YouTube transcript fallback, and future shared Space invitations.
 
 ## Not yet specified
 

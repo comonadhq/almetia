@@ -1,5 +1,10 @@
 import { createHash } from "node:crypto";
 import { createGateway } from "@ai-sdk/gateway";
+import {
+  type GhostreaderElement,
+  type GhostreaderResponse,
+  GhostreaderResponseSchema,
+} from "@almetia/schemas";
 import { embedMany, generateText, Output } from "ai";
 import { Context, Data, Effect, Layer } from "effect";
 import { z } from "zod";
@@ -21,9 +26,25 @@ export const RecallCardDraftSchema = z.strictObject({
 export type RecallCardDraft = z.infer<typeof RecallCardDraftSchema>;
 
 export class AiError extends Data.TaggedError("AiError")<{
-  readonly operation: "enrich" | "embed" | "draft_card";
+  readonly operation: "enrich" | "embed" | "draft_card" | "ghostreader";
   readonly message: string;
 }> {}
+
+export interface GhostreaderContextHighlight {
+  readonly highlightId: string;
+  readonly sourceTitle: string;
+  readonly sourceKind: string | null;
+  readonly text: string;
+  readonly note: string | null;
+}
+
+export interface GhostreaderInput {
+  readonly prompt: string;
+  readonly documentTitle: string;
+  readonly documentMarkdown: string;
+  readonly documentHighlights: readonly string[];
+  readonly relatedHighlights: readonly GhostreaderContextHighlight[];
+}
 
 export interface AiOperations {
   readonly enrichDocument: (input: {
@@ -38,6 +59,9 @@ export interface AiOperations {
     readonly context?: string;
     readonly preferredMode?: "cloze" | "qa";
   }) => Effect.Effect<RecallCardDraft, AiError>;
+  readonly askGhostreader: (
+    input: GhostreaderInput,
+  ) => Effect.Effect<GhostreaderResponse, AiError>;
 }
 
 export class AiService extends Context.Tag("@almetia/domain-ai/AiService")<
@@ -132,6 +156,44 @@ export function makeGatewayAiLayer(
           }),
       });
     },
+
+    askGhostreader(input) {
+      return Effect.tryPromise({
+        try: async () => {
+          const relatedContext = input.relatedHighlights
+            .slice(0, 6)
+            .map(
+              (hl, idx) =>
+                `[${idx + 1}] id=${hl.highlightId} source="${hl.sourceTitle}" (${hl.sourceKind ?? "evergreen"}): ${hl.text}${hl.note ? ` | Note: ${hl.note}` : ""}`,
+            )
+            .join("\n");
+          const docExcerpt = input.documentMarkdown.slice(0, 8_000);
+          const result = await generateText({
+            model: gateway(fastModel),
+            output: Output.object({ schema: GhostreaderResponseSchema }),
+            providerOptions: {
+              gateway: { zeroDataRetention: true },
+            },
+            prompt: [
+              "You are Almetia Ghostreader. Return a grounded @json-render/react Spec using only:",
+              "GhostreaderStack (root container with children), KeyTakeawaysCard, CitationCard, ConceptCompareCard, ActionPromptCard.",
+              `User question: ${input.prompt}`,
+              `Current Document: ${input.documentTitle}`,
+              `Document Excerpt:\n${docExcerpt}`,
+              `Document Highlights:\n${input.documentHighlights.slice(0, 8).join("\n") || "None"}`,
+              `Related Highlights from other Evergreen Documents:\n${relatedContext || "None"}`,
+            ].join("\n\n"),
+          });
+          return GhostreaderResponseSchema.parse(result.output);
+        },
+        catch: (err) =>
+          new AiError({
+            operation: "ghostreader",
+            message:
+              err instanceof Error ? err.message : "Ghostreader call failed",
+          }),
+      });
+    },
   });
 }
 
@@ -187,6 +249,103 @@ export const FakeAiLayer: Layer.Layer<AiService> = Layer.succeed(AiService, {
       mode: "qa",
       front: `What core insight is captured by: "${trimmed.slice(0, 80)}"?`,
       back: trimmed,
+    });
+  },
+
+  askGhostreader(input) {
+    const childIds: string[] = ["takeaways"];
+    const elements: Record<string, GhostreaderElement> = {};
+
+    const firstSentence =
+      input.documentMarkdown
+        .split(/[.!?\n]/)
+        .map((s) => s.trim())
+        .find((s) => s.length > 20) ?? input.documentTitle;
+
+    const bullets: string[] = [
+      `Active document "${input.documentTitle}" highlights: ${firstSentence.slice(0, 180)}`,
+    ];
+    const firstDocHighlight = input.documentHighlights[0];
+    if (firstDocHighlight !== undefined) {
+      bullets.push(`Captured passage: ${firstDocHighlight.slice(0, 180)}`);
+    }
+    if (input.relatedHighlights.length > 0) {
+      bullets.push(
+        `Connected ${input.relatedHighlights.length} related highlight(s) across your Evergreen library.`,
+      );
+    }
+
+    elements.takeaways = {
+      type: "KeyTakeawaysCard",
+      props: {
+        heading: "Synthesis",
+        bullets,
+      },
+    };
+
+    const citedHighlightIds: string[] = [];
+    for (const [idx, related] of input.relatedHighlights
+      .slice(0, 3)
+      .entries()) {
+      const key = `citation-${idx + 1}`;
+      childIds.push(key);
+      citedHighlightIds.push(related.highlightId);
+      elements[key] = {
+        type: "CitationCard",
+        props: {
+          sourceTitle: related.sourceTitle,
+          ...(related.sourceKind !== null
+            ? { sourceKind: related.sourceKind }
+            : {}),
+          excerpt: related.text.slice(0, 400),
+          ...(related.note !== null
+            ? { note: related.note.slice(0, 240) }
+            : {}),
+          highlightId: related.highlightId,
+        },
+      };
+    }
+
+    const firstRelated = input.relatedHighlights[0];
+    if (firstRelated !== undefined) {
+      childIds.push("compare");
+      elements.compare = {
+        type: "ConceptCompareCard",
+        props: {
+          heading: "Cross-Source Connection",
+          supports: `"${input.documentTitle}" reinforces "${firstRelated.sourceTitle}" on deliberate retention.`,
+          tension: `Check whether "${input.documentTitle}" assumes a different context than "${firstRelated.sourceTitle}".`,
+        },
+      };
+    }
+
+    childIds.push("action");
+    elements.action = {
+      type: "ActionPromptCard",
+      props: {
+        kind: "cloze",
+        heading: "Suggested Recall Prompt",
+        prompt: `In "${input.documentTitle}", {{c1::${firstSentence.slice(0, 60)}}} anchors the core claim.`,
+        answer: firstSentence.slice(0, 120),
+      },
+    };
+
+    elements.root = {
+      type: "GhostreaderStack",
+      props: {
+        title: `Ghostreader: ${input.prompt.slice(0, 80)}`,
+        subtitle: `Grounded in "${input.documentTitle}" and ${citedHighlightIds.length} related highlight(s)`,
+      },
+      children: childIds,
+    };
+
+    return Effect.succeed({
+      answerSummary: `Synthesized "${input.documentTitle}" for "${input.prompt}" with ${citedHighlightIds.length} related highlight citation(s).`,
+      spec: {
+        root: "root",
+        elements,
+      },
+      citedHighlightIds,
     });
   },
 });

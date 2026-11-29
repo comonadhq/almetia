@@ -48,5 +48,35 @@ describe("@almetia/domain-ai", () => {
     );
     expect(card.mode).toBe("qa");
     expect(card.back).toBe("Active recall beats passive rereading.");
+
+    const ghost = await Effect.runPromise(
+      Effect.provide(
+        Effect.flatMap(AiService, (svc) =>
+          svc.askGhostreader({
+            prompt: "Connect this essay to my Kindle notes",
+            documentTitle: "Evergreen Memory Systems",
+            documentMarkdown:
+              "Spaced repetition turns passive reading highlights into durable long-term memory.",
+            documentHighlights: [
+              "Passive reading fades without spaced review.",
+            ],
+            relatedHighlights: [
+              {
+                highlightId: "hl-1",
+                sourceTitle: "Make It Stick",
+                sourceKind: "kindle_usb",
+                text: "Retrieval practice strengthens memory traces far more than rereading.",
+                note: "Matches FSRS active track",
+              },
+            ],
+          }),
+        ),
+        FakeAiLayer,
+      ),
+    );
+    expect(ghost.spec.root).toBe("root");
+    expect(ghost.citedHighlightIds).toEqual(["hl-1"]);
+    expect(ghost.spec.elements.root?.type).toBe("GhostreaderStack");
+    expect(ghost.spec.elements["citation-1"]?.type).toBe("CitationCard");
   });
 });

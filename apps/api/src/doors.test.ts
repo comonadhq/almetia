@@ -186,14 +186,19 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       paths: Record<string, unknown>;
     };
     expect(Object.keys(openApi.paths).sort()).toEqual([
+      "/brain/ghostreader",
+      "/brain/related-highlights",
       "/brain/search",
       "/documents",
       "/documents/detail",
       "/documents/save-url",
       "/documents/triage",
       "/highlights",
+      "/ingestion/apple-books",
       "/ingestion/kindle-clippings",
       "/ingestion/kindle-cloud",
+      "/ingestion/kobo",
+      "/ingestion/newsletter",
       "/ingestion/readwise",
       "/notes",
       "/recall/daily",

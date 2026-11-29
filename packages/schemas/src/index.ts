@@ -130,3 +130,5 @@ export const SyncPullQuerySchema = z.strictObject({
   limit: z.number().int().min(1).max(500).default(100),
 });
 export type SyncPullQuery = z.infer<typeof SyncPullQuerySchema>;
+
+export * from "./ghostreader";

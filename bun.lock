@@ -51,6 +51,8 @@
       "dependencies": {
         "@almetia/schemas": "workspace:*",
         "@almetia/ui": "workspace:*",
+        "@json-render/core": "catalog:",
+        "@json-render/react": "catalog:",
         "@supabase/ssr": "catalog:",
         "@supabase/supabase-js": "catalog:",
         "@tailwindcss/postcss": "catalog:",
@@ -193,6 +195,7 @@
       "dependencies": {
         "@ai-sdk/gateway": "catalog:",
         "@almetia/logger": "workspace:*",
+        "@almetia/schemas": "workspace:*",
         "ai": "catalog:",
         "effect": "catalog:",
         "zod": "catalog:",
@@ -353,11 +356,13 @@
         "@almetia/domain-ai": "workspace:*",
         "@almetia/domain-ingestion": "workspace:*",
         "@almetia/mobile": "workspace:*",
+        "@almetia/schemas": "workspace:*",
         "@almetia/sqlite-sync": "workspace:*",
         "@almetia/tasks": "workspace:*",
         "drizzle-orm": "catalog:",
         "effect": "catalog:",
         "jose": "catalog:",
+        "zod": "catalog:",
       },
       "devDependencies": {
         "@almetia/tsconfig": "workspace:*",
@@ -371,6 +376,8 @@
     "@ai-sdk/gateway": "4.0.157",
     "@expo/ui": "58.0.29",
     "@hono/mcp": "0.3.2",
+    "@json-render/core": "0.23.2",
+    "@json-render/react": "0.23.2",
     "@manypkg/cli": "0.25.1",
     "@modelcontextprotocol/sdk": "1.30.0",
     "@supabase/ssr": "0.12.7",
@@ -817,6 +824,10 @@
     "@jridgewell/sourcemap-codec": ["@jridgewell/sourcemap-codec@1.6.0", "", {}, "sha512-T7jf+5zgsZHwNJ4lvQ7/aezbyk0nNX+zJVWpmHA7VYsEx7a7qr5Rg5IbtJFqkgze5Y2sruq1RUY8Q837Od7iFw=="],
 
     "@jridgewell/trace-mapping": ["@jridgewell/trace-mapping@0.3.31", "", { "dependencies": { "@jridgewell/resolve-uri": "^3.1.0", "@jridgewell/sourcemap-codec": "^1.4.14" } }, "sha512-zzNR+SdQSDJzc8joaeP8QQoCQr8NuYx2dIIytl1QeBEZHJ9uW6hebsrYgbz8hJwUQao3TWCMtmfV8Nu1twOLAw=="],
+
+    "@json-render/core": ["@json-render/core@0.23.2", "", { "dependencies": { "zod": "^4.3.6" } }, "sha512-2BRXjS2uWLLmlPnlw9kvtCYJFSmnYqBhUyqf6dx7MheKhedGoz80rf4s0XTdGDVue2MLwnFqpcamcEnHi1HLeQ=="],
+
+    "@json-render/react": ["@json-render/react@0.23.2", "", { "dependencies": { "@json-render/core": "0.23.2" }, "peerDependencies": { "react": "^19.2.3" } }, "sha512-DzHB+UekHk5acxjFU2+qleFhCncOmYLEZXXQT6D3hlE0PsJ/kKEb2be0WfwqFJ0ypDC0DQmnKp3/pQDlW64oAQ=="],
 
     "@jsonhero/path": ["@jsonhero/path@1.0.21", "", {}, "sha512-gVUDj/92acpVoJwsVJ/RuWOaHyG4oFzn898WNGQItLCTQ+hOaVlEaImhwE1WqOTf+l3dGOUkbSiVKlb3q1hd1Q=="],
 

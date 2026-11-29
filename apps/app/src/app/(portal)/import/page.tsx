@@ -8,20 +8,175 @@ import {
   CardDescription,
   CardHeader,
   CardTitle,
+  Input,
   Tabs,
   TabsList,
   TabsPanel,
   TabsTab,
   Textarea,
 } from "@almetia/ui";
-import { BookOpen, Upload } from "lucide-react";
+import { BookMarked, BookOpen, Mail, Tablet, Upload } from "lucide-react";
 import { useState } from "react";
 import {
   createApiClient,
+  importAppleBooks,
   importKindleClippings,
+  importKobo,
+  importNewsletter,
   importReadwise,
   type ImportSummaryResponse,
 } from "@/lib/api";
+
+interface ImportCallbacks {
+  readonly onStart: () => void;
+  readonly onDone: (summary: ImportSummaryResponse) => void;
+  readonly onError: (message: string) => void;
+  readonly onFinish: () => void;
+  readonly busy: boolean;
+}
+
+function JsonSourceForm({
+  title,
+  description,
+  placeholder,
+  ariaLabel,
+  submitLabel,
+  onSubmitPayload,
+  callbacks,
+}: {
+  readonly title: string;
+  readonly description: string;
+  readonly placeholder: string;
+  readonly ariaLabel: string;
+  readonly submitLabel: string;
+  readonly onSubmitPayload: (
+    payload: unknown,
+  ) => Promise<ImportSummaryResponse>;
+  readonly callbacks: ImportCallbacks;
+}) {
+  const [text, setText] = useState("");
+
+  async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    callbacks.onStart();
+    try {
+      const payload: unknown = JSON.parse(text);
+      const result = await onSubmitPayload(payload);
+      callbacks.onDone(result);
+    } catch (err) {
+      callbacks.onError(
+        err instanceof Error ? err.message : "Source import failed",
+      );
+    } finally {
+      callbacks.onFinish();
+    }
+  }
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>{title}</CardTitle>
+        <CardDescription>{description}</CardDescription>
+      </CardHeader>
+      <CardContent>
+        <form onSubmit={handleSubmit} className="flex flex-col gap-3">
+          <Textarea
+            required
+            value={text}
+            onChange={(event) => setText(event.target.value)}
+            placeholder={placeholder}
+            aria-label={ariaLabel}
+            className="min-h-48 font-mono text-xs"
+          />
+          <Button
+            type="submit"
+            disabled={callbacks.busy}
+            className="self-start"
+          >
+            {callbacks.busy ? "Importing..." : submitLabel}
+          </Button>
+        </form>
+      </CardContent>
+    </Card>
+  );
+}
+
+function NewsletterImportForm({
+  callbacks,
+}: {
+  readonly callbacks: ImportCallbacks;
+}) {
+  const [from, setFrom] = useState("");
+  const [subject, setSubject] = useState("");
+  const [body, setBody] = useState("");
+
+  async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    callbacks.onStart();
+    try {
+      const client = createApiClient();
+      const result = await importNewsletter(client, {
+        from: from.trim(),
+        to: "inbox@mail.almetia.com",
+        subject: subject.trim(),
+        html: body,
+      });
+      callbacks.onDone(result);
+    } catch (err) {
+      callbacks.onError(
+        err instanceof Error ? err.message : "Newsletter import failed",
+      );
+    } finally {
+      callbacks.onFinish();
+    }
+  }
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>Newsletter Issue Import</CardTitle>
+        <CardDescription>
+          Forward newsletters to your Space address on{" "}
+          <code>mail.almetia.com</code> or paste an HTML issue below. Issues
+          arrive in your Triage Inbox without auto-enrolling recall.
+        </CardDescription>
+      </CardHeader>
+      <CardContent>
+        <form onSubmit={handleSubmit} className="flex flex-col gap-3">
+          <Input
+            required
+            value={from}
+            onChange={(event) => setFrom(event.target.value)}
+            placeholder='Sender (for example: "Stratechery <ben@stratechery.com>")'
+            aria-label="Newsletter sender"
+          />
+          <Input
+            required
+            value={subject}
+            onChange={(event) => setSubject(event.target.value)}
+            placeholder="Issue subject"
+            aria-label="Newsletter subject"
+          />
+          <Textarea
+            required
+            value={body}
+            onChange={(event) => setBody(event.target.value)}
+            placeholder="Paste newsletter HTML or plain text..."
+            aria-label="Newsletter content"
+            className="min-h-40 font-mono text-xs"
+          />
+          <Button
+            type="submit"
+            disabled={callbacks.busy}
+            className="self-start"
+          >
+            {callbacks.busy ? "Importing..." : "Import Newsletter"}
+          </Button>
+        </form>
+      </CardContent>
+    </Card>
+  );
+}
 
 export default function ImportSourcesPage() {
   const [readwiseFormat, setReadwiseFormat] = useState<
@@ -33,11 +188,21 @@ export default function ImportSourcesPage() {
   const [error, setError] = useState<string | null>(null);
   const [summary, setSummary] = useState<ImportSummaryResponse | null>(null);
 
+  const callbacks: ImportCallbacks = {
+    busy,
+    onStart: () => {
+      setBusy(true);
+      setError(null);
+      setSummary(null);
+    },
+    onDone: (result) => setSummary(result),
+    onError: (message) => setError(message),
+    onFinish: () => setBusy(false),
+  };
+
   async function handleReadwiseSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    setBusy(true);
-    setError(null);
-    setSummary(null);
+    callbacks.onStart();
     try {
       const client = createApiClient();
       const payload: unknown =
@@ -46,27 +211,29 @@ export default function ImportSourcesPage() {
         format: readwiseFormat,
         payload,
       });
-      setSummary(result);
+      callbacks.onDone(result);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Readwise import failed");
+      callbacks.onError(
+        err instanceof Error ? err.message : "Readwise import failed",
+      );
     } finally {
-      setBusy(false);
+      callbacks.onFinish();
     }
   }
 
   async function handleKindleSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    setBusy(true);
-    setError(null);
-    setSummary(null);
+    callbacks.onStart();
     try {
       const client = createApiClient();
       const result = await importKindleClippings(client, clippingsText);
-      setSummary(result);
+      callbacks.onDone(result);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Kindle import failed");
+      callbacks.onError(
+        err instanceof Error ? err.message : "Kindle import failed",
+      );
     } finally {
-      setBusy(false);
+      callbacks.onFinish();
     }
   }
 
@@ -77,9 +244,8 @@ export default function ImportSourcesPage() {
           Import Sources
         </h1>
         <p className="mt-1 text-sm text-muted-foreground">
-          Bring your existing Readwise archive and Kindle{" "}
-          <code>My Clippings.txt</code> into Almetia. Re-importing is idempotent
-          with zero duplicate Highlights.
+          Bring Readwise, Kindle, Apple Books, Kobo, and newsletters into
+          Almetia. Re-importing is idempotent with zero duplicate Highlights.
         </p>
       </header>
 
@@ -109,11 +275,23 @@ export default function ImportSourcesPage() {
         <TabsList>
           <TabsTab value="readwise">
             <Upload className="size-3.5" />
-            <span>Readwise Export</span>
+            <span>Readwise</span>
           </TabsTab>
           <TabsTab value="kindle">
             <BookOpen className="size-3.5" />
-            <span>Kindle My Clippings.txt</span>
+            <span>Kindle</span>
+          </TabsTab>
+          <TabsTab value="apple-books">
+            <BookMarked className="size-3.5" />
+            <span>Apple Books</span>
+          </TabsTab>
+          <TabsTab value="kobo">
+            <Tablet className="size-3.5" />
+            <span>Kobo</span>
+          </TabsTab>
+          <TabsTab value="newsletter">
+            <Mail className="size-3.5" />
+            <span>Newsletter</span>
           </TabsTab>
         </TabsList>
 
@@ -189,6 +367,38 @@ export default function ImportSourcesPage() {
               </form>
             </CardContent>
           </Card>
+        </TabsPanel>
+
+        <TabsPanel value="apple-books">
+          <JsonSourceForm
+            title="Apple Books Annotations JSON"
+            description="Paste extracted Apple Books annotations JSON ({ annotations: [...] }) from macOS Books SQLite."
+            placeholder='{"annotations":[{"assetId":"...","title":"...","selectedText":"..."}]}'
+            ariaLabel="Apple Books annotations JSON"
+            submitLabel="Import Apple Books"
+            onSubmitPayload={(payload) =>
+              importAppleBooks(createApiClient(), payload)
+            }
+            callbacks={callbacks}
+          />
+        </TabsPanel>
+
+        <TabsPanel value="kobo">
+          <JsonSourceForm
+            title="Kobo Reader Bookmarks JSON"
+            description="Paste extracted Kobo bookmarks JSON ({ bookmarks: [...] }) from KoboReader.sqlite."
+            placeholder='{"bookmarks":[{"volumeId":"...","title":"...","text":"..."}]}'
+            ariaLabel="Kobo bookmarks JSON"
+            submitLabel="Import Kobo"
+            onSubmitPayload={(payload) =>
+              importKobo(createApiClient(), payload)
+            }
+            callbacks={callbacks}
+          />
+        </TabsPanel>
+
+        <TabsPanel value="newsletter">
+          <NewsletterImportForm callbacks={callbacks} />
         </TabsPanel>
       </Tabs>
     </div>

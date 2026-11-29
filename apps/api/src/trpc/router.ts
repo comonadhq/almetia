@@ -1,7 +1,13 @@
 import {
+  AppleBooksImportPayloadSchema,
   type CanonicalImportBatch,
+  InboundNewsletterPayloadSchema,
+  KoboImportPayloadSchema,
+  parseAppleBooksAnnotations,
+  parseInboundNewsletter,
   parseKindleClippings,
   parseKindleNotebookHighlightsHtml,
+  parseKoboBookmarks,
   parseReadwiseCsv,
   parseReadwiseReaderV3,
   parseReadwiseV2Export,
@@ -13,7 +19,7 @@ import {
   notes,
   spaces,
 } from "@almetia/db";
-import { hybridSearch } from "@almetia/domain-retrieval";
+import { findRelatedHighlights, hybridSearch } from "@almetia/domain-retrieval";
 import { dispatchJob } from "@almetia/jobs";
 import {
   makeSpaceDbLayer,
@@ -32,6 +38,7 @@ import { and, desc, eq, isNull } from "drizzle-orm";
 import { Effect } from "effect";
 import { z } from "zod";
 import {
+  askGhostreaderWithAi,
   createHighlightAndIndex,
   embedQueryText,
   getDailyRecallQueue,
@@ -139,6 +146,18 @@ const BrainSearchInputSchema = z.strictObject({
   query: z.string().min(1).max(500),
   scope: z.enum(["evergreen", "all"]).default("evergreen"),
   limit: z.coerce.number().int().min(1).max(30).default(10),
+});
+
+const RelatedHighlightsInputSchema = z.strictObject({
+  documentId: z.uuid(),
+  query: z.string().max(1000).optional(),
+  limit: z.coerce.number().int().min(1).max(12).default(6),
+});
+
+const GhostreaderInputSchema = z.strictObject({
+  documentId: z.uuid(),
+  prompt: z.string().min(1).max(1000),
+  includeRelated: z.boolean().default(true),
 });
 
 export const appRouter = createTRPCRouter({
@@ -701,6 +720,117 @@ export const appRouter = createTRPCRouter({
         }
         return result.value;
       }),
+
+    importAppleBooks: scopedProcedure("documents:write")
+      .meta({
+        rest: { method: "POST", path: "/ingestion/apple-books" },
+        mcp: {
+          tool: "ingestion_import_apple_books",
+          title: "Import Apple Books annotations",
+          description:
+            "Idempotently imports Apple Books highlights and notes extracted from macOS Books SQLite databases.",
+          readOnly: false,
+        },
+        scope: "documents:write",
+        inputSchema: AppleBooksImportPayloadSchema,
+      })
+      .input(AppleBooksImportPayloadSchema)
+      .mutation(async ({ ctx, input }) => {
+        const batch = parseAppleBooksAnnotations(input);
+        const layer = makeSpaceDbLayer(ctx.spaceDb);
+        const result = await runDomainEffect(
+          withSpaceTxEffect(
+            { userId: ctx.principal.userId, role: "authenticated" },
+            (tx) =>
+              Effect.promise(() =>
+                persistImportBatch(tx, ctx.principal.spaceId, batch),
+              ),
+          ),
+          layer,
+        );
+        if (!result.ok) {
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Apple Books import failed",
+          });
+        }
+        return result.value;
+      }),
+
+    importKobo: scopedProcedure("documents:write")
+      .meta({
+        rest: { method: "POST", path: "/ingestion/kobo" },
+        mcp: {
+          tool: "ingestion_import_kobo",
+          title: "Import Kobo bookmarks",
+          description:
+            "Idempotently imports Kobo Reader highlights and annotations extracted from KoboReader.sqlite.",
+          readOnly: false,
+        },
+        scope: "documents:write",
+        inputSchema: KoboImportPayloadSchema,
+      })
+      .input(KoboImportPayloadSchema)
+      .mutation(async ({ ctx, input }) => {
+        const batch = parseKoboBookmarks(input);
+        const layer = makeSpaceDbLayer(ctx.spaceDb);
+        const result = await runDomainEffect(
+          withSpaceTxEffect(
+            { userId: ctx.principal.userId, role: "authenticated" },
+            (tx) =>
+              Effect.promise(() =>
+                persistImportBatch(tx, ctx.principal.spaceId, batch),
+              ),
+          ),
+          layer,
+        );
+        if (!result.ok) {
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Kobo import failed",
+          });
+        }
+        return result.value;
+      }),
+
+    importNewsletter: scopedProcedure("documents:write")
+      .meta({
+        rest: { method: "POST", path: "/ingestion/newsletter" },
+        mcp: {
+          tool: "ingestion_import_newsletter",
+          title: "Import newsletter issue",
+          description:
+            "Cleans and imports an HTML or plain-text newsletter into the Triage Inbox without auto-enrolling recall.",
+          readOnly: false,
+        },
+        scope: "documents:write",
+        inputSchema: InboundNewsletterPayloadSchema,
+      })
+      .input(InboundNewsletterPayloadSchema)
+      .mutation(async ({ ctx, input }) => {
+        const parsed = parseInboundNewsletter(input);
+        const layer = makeSpaceDbLayer(ctx.spaceDb);
+        const result = await runDomainEffect(
+          withSpaceTxEffect(
+            { userId: ctx.principal.userId, role: "authenticated" },
+            (tx) =>
+              Effect.promise(() =>
+                persistImportBatch(tx, ctx.principal.spaceId, parsed.batch),
+              ),
+          ),
+          layer,
+        );
+        if (!result.ok) {
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Newsletter import failed",
+          });
+        }
+        return {
+          ...result.value,
+          inboxSlug: parsed.inboxSlug,
+        };
+      }),
   }),
 
   highlights: createTRPCRouter({
@@ -1061,6 +1191,253 @@ export const appRouter = createTRPCRouter({
           });
         }
         return result.value;
+      }),
+
+    relatedHighlights: scopedProcedure("brain:read")
+      .meta({
+        rest: { method: "GET", path: "/brain/related-highlights" },
+        mcp: {
+          tool: "brain_related_highlights",
+          title: "Find related Evergreen Highlights for a Document",
+          description:
+            "Surfaces related Kindle, Apple Books, Kobo, and Evergreen Highlights from other Documents while reading.",
+          readOnly: true,
+        },
+        scope: "brain:read",
+        inputSchema: RelatedHighlightsInputSchema,
+      })
+      .input(RelatedHighlightsInputSchema)
+      .query(async ({ ctx, input }) => {
+        const layer = makeSpaceDbLayer(ctx.spaceDb);
+        const docContext = await runDomainEffect(
+          withSpaceTxEffect(
+            { userId: ctx.principal.userId, role: "authenticated" },
+            (tx) =>
+              Effect.promise(async () => {
+                const docRows = await tx
+                  .select({
+                    id: documents.id,
+                    title: documents.title,
+                  })
+                  .from(documents)
+                  .where(
+                    and(
+                      eq(documents.spaceId, ctx.principal.spaceId),
+                      eq(documents.id, input.documentId),
+                      isNull(documents.deletedAt),
+                    ),
+                  )
+                  .limit(1);
+                const doc = docRows[0];
+                if (doc === undefined) return null;
+
+                const snapRows = await tx
+                  .select({
+                    markdownContent: documentSnapshots.markdownContent,
+                  })
+                  .from(documentSnapshots)
+                  .where(
+                    and(
+                      eq(documentSnapshots.spaceId, ctx.principal.spaceId),
+                      eq(documentSnapshots.documentId, doc.id),
+                      isNull(documentSnapshots.deletedAt),
+                    ),
+                  )
+                  .orderBy(desc(documentSnapshots.capturedAt))
+                  .limit(1);
+
+                return {
+                  title: doc.title,
+                  excerpt: snapRows[0]?.markdownContent.slice(0, 1200) ?? "",
+                };
+              }),
+          ),
+          layer,
+        );
+
+        if (!docContext.ok) {
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Failed to load Document context",
+          });
+        }
+        if (docContext.value === null) {
+          throw new TRPCError({
+            code: "NOT_FOUND",
+            message: "Document not found",
+          });
+        }
+
+        const queryText =
+          input.query && input.query.trim().length > 0
+            ? input.query.trim()
+            : `${docContext.value.title} ${docContext.value.excerpt}`.trim();
+        const queryEmbedding = await embedQueryText(queryText.slice(0, 1500));
+
+        const related = await runDomainEffect(
+          findRelatedHighlights({
+            userId: ctx.principal.userId,
+            spaceId: ctx.principal.spaceId,
+            excludeDocumentId: input.documentId,
+            queryText,
+            queryEmbedding,
+            limit: input.limit,
+          }),
+          layer,
+        );
+        if (!related.ok) {
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Related highlights search failed",
+          });
+        }
+
+        return {
+          documentId: input.documentId,
+          related: related.value.map((item) => ({
+            highlightId: item.highlightId,
+            documentId: item.documentId,
+            documentTitle: item.documentTitle,
+            documentAuthor: item.documentAuthor,
+            sourceKind: item.sourceKind,
+            text: item.text,
+            note: item.note,
+            score: item.score,
+            sources: item.sources,
+          })),
+        };
+      }),
+
+    ghostreader: scopedProcedure("brain:read")
+      .meta({
+        rest: { method: "POST", path: "/brain/ghostreader" },
+        mcp: {
+          tool: "brain_ghostreader",
+          title: "Ask Ghostreader for structured synthesis cards",
+          description:
+            "Synthesizes the active Document and related Evergreen Highlights into a validated @json-render/react card Spec.",
+          readOnly: false,
+        },
+        scope: "brain:read",
+        inputSchema: GhostreaderInputSchema,
+      })
+      .input(GhostreaderInputSchema)
+      .mutation(async ({ ctx, input }) => {
+        const layer = makeSpaceDbLayer(ctx.spaceDb);
+        const contextResult = await runDomainEffect(
+          withSpaceTxEffect(
+            { userId: ctx.principal.userId, role: "authenticated" },
+            (tx) =>
+              Effect.promise(async () => {
+                const docRows = await tx
+                  .select({
+                    id: documents.id,
+                    title: documents.title,
+                  })
+                  .from(documents)
+                  .where(
+                    and(
+                      eq(documents.spaceId, ctx.principal.spaceId),
+                      eq(documents.id, input.documentId),
+                      isNull(documents.deletedAt),
+                    ),
+                  )
+                  .limit(1);
+                const doc = docRows[0];
+                if (doc === undefined) return null;
+
+                const snapRows = await tx
+                  .select({
+                    markdownContent: documentSnapshots.markdownContent,
+                  })
+                  .from(documentSnapshots)
+                  .where(
+                    and(
+                      eq(documentSnapshots.spaceId, ctx.principal.spaceId),
+                      eq(documentSnapshots.documentId, doc.id),
+                      isNull(documentSnapshots.deletedAt),
+                    ),
+                  )
+                  .orderBy(desc(documentSnapshots.capturedAt))
+                  .limit(1);
+
+                const hlRows = await tx
+                  .select({ text: highlights.text })
+                  .from(highlights)
+                  .where(
+                    and(
+                      eq(highlights.spaceId, ctx.principal.spaceId),
+                      eq(highlights.documentId, doc.id),
+                      isNull(highlights.deletedAt),
+                    ),
+                  )
+                  .orderBy(desc(highlights.createdAt))
+                  .limit(10);
+
+                return {
+                  title: doc.title,
+                  markdown: snapRows[0]?.markdownContent ?? "",
+                  highlights: hlRows.map((h) => h.text),
+                };
+              }),
+          ),
+          layer,
+        );
+
+        if (!contextResult.ok) {
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Failed to load Ghostreader context",
+          });
+        }
+        if (contextResult.value === null) {
+          throw new TRPCError({
+            code: "NOT_FOUND",
+            message: "Document not found",
+          });
+        }
+
+        const queryText =
+          `${input.prompt} ${contextResult.value.title} ${contextResult.value.markdown.slice(0, 800)}`.trim();
+        let relatedHighlights: {
+          readonly highlightId: string;
+          readonly sourceTitle: string;
+          readonly sourceKind: string | null;
+          readonly text: string;
+          readonly note: string | null;
+        }[] = [];
+
+        if (input.includeRelated) {
+          const queryEmbedding = await embedQueryText(queryText.slice(0, 1500));
+          const relatedRes = await runDomainEffect(
+            findRelatedHighlights({
+              userId: ctx.principal.userId,
+              spaceId: ctx.principal.spaceId,
+              excludeDocumentId: input.documentId,
+              queryText,
+              queryEmbedding,
+              limit: 5,
+            }),
+            layer,
+          );
+          if (relatedRes.ok) {
+            relatedHighlights = relatedRes.value.map((item) => ({
+              highlightId: item.highlightId,
+              sourceTitle: item.documentTitle,
+              sourceKind: item.sourceKind,
+              text: item.text,
+              note: item.note,
+            }));
+          }
+        }
+
+        return askGhostreaderWithAi({
+          prompt: input.prompt,
+          documentTitle: contextResult.value.title,
+          documentMarkdown: contextResult.value.markdown,
+          documentHighlights: contextResult.value.highlights,
+          relatedHighlights,
+        });
       }),
   }),
 

@@ -97,13 +97,13 @@ function TriagePreview() {
           <div>
             <span className="text-muted-foreground">Reading axis</span>
             <p className="mt-0.5 font-mono text-foreground">
-              inbox → later → archive
+              inbox → later → archived
             </p>
           </div>
           <div>
             <span className="text-muted-foreground">Brain axis</span>
             <p className="mt-0.5 font-mono text-evergreen">
-              none → transient → evergreen
+              none → reference → evergreen
             </p>
           </div>
         </div>

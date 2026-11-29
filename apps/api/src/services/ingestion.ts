@@ -1,13 +1,16 @@
+import { createHash } from "node:crypto";
 import type { CanonicalImportBatch } from "@almetia/connectors";
 import {
   type AlmetiaDb,
   chunks,
   documents,
+  documentSnapshots,
   highlights,
   recallCards,
   sources,
 } from "@almetia/db";
 import { and, eq, isNull } from "drizzle-orm";
+import { embedBatchTexts } from "./brain";
 
 export interface ImportSummary {
   readonly sourceId: string;
@@ -137,9 +140,43 @@ export async function persistImportBatch(
       }
       documentId = created.id;
       documentsCreated += 1;
+
+      if (doc.htmlContent !== null && doc.htmlContent.trim().length > 0) {
+        const snapshotHash = createHash("sha256")
+          .update(doc.htmlContent, "utf8")
+          .digest("hex");
+        await tx.insert(documentSnapshots).values({
+          spaceId,
+          documentId,
+          markdownContent: doc.htmlContent,
+          contentHash: snapshotHash,
+          extractedWith: batch.sourceKind,
+        });
+        const docVectors = await embedBatchTexts([
+          `${doc.title}\n\n${doc.htmlContent.slice(0, 6_000)}`,
+        ]);
+        const docEmbedding = docVectors[0];
+        await tx.insert(chunks).values({
+          spaceId,
+          documentId,
+          chunkIndex: 0,
+          content: doc.htmlContent.slice(0, 12_000),
+          embedding:
+            docEmbedding !== undefined && docEmbedding.length === 1536
+              ? [...docEmbedding]
+              : null,
+        });
+      }
     } else {
       documentsMatched += 1;
     }
+
+    const newHighlightRows: {
+      readonly id: string;
+      readonly chunkText: string;
+      readonly text: string;
+      readonly note: string | null;
+    }[] = [];
 
     for (const hl of doc.highlights) {
       const existingHl = await tx
@@ -179,12 +216,29 @@ export async function persistImportBatch(
       if (hlRow === undefined) continue;
       highlightsCreated += 1;
 
+      newHighlightRows.push({
+        id: hlRow.id,
+        chunkText: hl.note ? `${hl.text}\n\nNote: ${hl.note}` : hl.text,
+        text: hl.text,
+        note: hl.note,
+      });
+    }
+
+    const hlEmbeddings = await embedBatchTexts(
+      newHighlightRows.map((item) => item.chunkText),
+    );
+    for (const [idx, hlRow] of newHighlightRows.entries()) {
+      const embedding = hlEmbeddings[idx];
       await tx.insert(chunks).values({
         spaceId,
         documentId,
         highlightId: hlRow.id,
         chunkIndex: 0,
-        content: hl.note ? `${hl.text}\n\nNote: ${hl.note}` : hl.text,
+        content: hlRow.chunkText,
+        embedding:
+          embedding !== undefined && embedding.length === 1536
+            ? [...embedding]
+            : null,
       });
 
       if (doc.brainStatus === "evergreen") {
@@ -192,8 +246,8 @@ export async function persistImportBatch(
           spaceId,
           highlightId: hlRow.id,
           mode: "passive_resurface",
-          front: hl.text,
-          back: hl.note,
+          front: hlRow.text,
+          back: hlRow.note,
         });
         recallCardsCreated += 1;
       }

@@ -15,6 +15,7 @@ import { ArrowLeft, Highlighter, Sparkles, Sprout } from "lucide-react";
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
+import { ReaderMarginIntelligence } from "@/components/ghostreader/reader-margin-intelligence";
 import {
   createApiClient,
   createHighlight,
@@ -261,6 +262,8 @@ export default function DocumentReaderPage() {
                 </Card>
               ))}
             </div>
+
+            <ReaderMarginIntelligence documentId={detail.document.id} />
           </aside>
         </div>
       ) : null}

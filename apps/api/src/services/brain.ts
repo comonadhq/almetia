@@ -9,7 +9,12 @@ import {
   recallCards,
   reviewLogs,
 } from "@almetia/db";
-import { AiService, FakeAiLayer, makeGatewayAiLayer } from "@almetia/domain-ai";
+import {
+  AiService,
+  FakeAiLayer,
+  type GhostreaderInput,
+  makeGatewayAiLayer,
+} from "@almetia/domain-ai";
 import {
   canEnrollDocumentForRecall,
   type RecallCardState,
@@ -33,14 +38,30 @@ function resolveAiLayer() {
   return FakeAiLayer;
 }
 
-export async function embedQueryText(text: string): Promise<readonly number[]> {
-  const vectors = await Effect.runPromise(
+export async function embedBatchTexts(
+  texts: readonly string[],
+): Promise<readonly (readonly number[])[]> {
+  if (texts.length === 0) return [];
+  return Effect.runPromise(
     Effect.provide(
-      Effect.flatMap(AiService, (svc) => svc.embedTexts([text])),
+      Effect.flatMap(AiService, (svc) => svc.embedTexts(texts)),
       resolveAiLayer(),
     ),
   );
+}
+
+export async function embedQueryText(text: string): Promise<readonly number[]> {
+  const vectors = await embedBatchTexts([text]);
   return vectors[0] ?? [];
+}
+
+export async function askGhostreaderWithAi(input: GhostreaderInput) {
+  return Effect.runPromise(
+    Effect.provide(
+      Effect.flatMap(AiService, (svc) => svc.askGhostreader(input)),
+      resolveAiLayer(),
+    ),
+  );
 }
 
 function hashHighlight(documentId: string, text: string): string {

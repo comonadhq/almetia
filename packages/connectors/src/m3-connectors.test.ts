@@ -1,0 +1,183 @@
+import { Database } from "bun:sqlite";
+import { describe, expect, test } from "bun:test";
+import { z } from "zod";
+import {
+  convertAppleCoreDataTimestamp,
+  extractAppleBooksRowsFromSqlite,
+  extractInboxSlugFromRecipients,
+  extractKoboRowsFromSqlite,
+  parseAppleBooksAnnotations,
+  parseInboundNewsletter,
+  parseKoboBookmarks,
+  type SqliteReadableDatabase,
+} from "./index";
+
+const RowListSchema = z.array(z.record(z.string(), z.unknown()));
+
+function wrapBunSqlite(db: Database): SqliteReadableDatabase {
+  return {
+    queryAll(sql: string) {
+      return RowListSchema.parse(db.query(sql).all());
+    },
+  };
+}
+
+describe("Apple Books connector", () => {
+  test("extracts annotations from Apple Books SQLite schemas and deduplicates cleanly", () => {
+    const libraryDb = new Database(":memory:");
+    libraryDb.exec(`
+      CREATE TABLE ZBKLIBRARYASSET (ZASSETID TEXT, ZTITLE TEXT, ZAUTHOR TEXT);
+      INSERT INTO ZBKLIBRARYASSET VALUES ('ASSET-1', 'Thinking in Systems', 'Donella H. Meadows');
+    `);
+
+    const annotationDb = new Database(":memory:");
+    annotationDb.exec(`
+      CREATE TABLE ZAEANNOTATION (
+        ZANNOTATIONASSETID TEXT,
+        ZANNOTATIONSELECTEDTEXT TEXT,
+        ZANNOTATIONNOTE TEXT,
+        ZFUTUREPROOFING5 TEXT,
+        ZANNOTATIONLOCATION TEXT,
+        ZANNOTATIONSTYLE INTEGER,
+        ZANNOTATIONCREATIONDATE REAL,
+        ZANNOTATIONDELETED INTEGER
+      );
+      INSERT INTO ZAEANNOTATION VALUES (
+        'ASSET-1',
+        'A system is more than the sum of its parts.',
+        'Core leverage point insight',
+        'Chapter 1',
+        'epubcfi(/6/4!/4/2)',
+        3,
+        754600000,
+        0
+      );
+      INSERT INTO ZAEANNOTATION VALUES (
+        'ASSET-1',
+        'A system is more than the sum of its parts.',
+        'Duplicate highlight',
+        'Chapter 1',
+        'epubcfi(/6/4!/4/2)',
+        3,
+        754600000,
+        0
+      );
+      INSERT INTO ZAEANNOTATION VALUES (
+        'ASSET-1',
+        'Deleted passage must be ignored.',
+        NULL,
+        'Chapter 2',
+        'epubcfi(/6/6!/4/2)',
+        1,
+        754600001,
+        1
+      );
+    `);
+
+    const rows = extractAppleBooksRowsFromSqlite(
+      wrapBunSqlite(annotationDb),
+      wrapBunSqlite(libraryDb),
+    );
+    const batch = parseAppleBooksAnnotations({ annotations: rows });
+
+    expect(batch.sourceKind).toBe("apple_books");
+    expect(batch.documents).toHaveLength(1);
+    const book = batch.documents[0];
+    expect(book?.title).toBe("Thinking in Systems");
+    expect(book?.author).toBe("Donella H. Meadows");
+    expect(book?.brainStatus).toBe("evergreen");
+    expect(book?.highlights).toHaveLength(1);
+    expect(book?.highlights[0]?.color).toBe("yellow");
+    expect(book?.highlights[0]?.note).toBe("Core leverage point insight");
+    expect(convertAppleCoreDataTimestamp(0)).toBe("2001-01-01T00:00:00.000Z");
+  });
+});
+
+describe("Kobo connector", () => {
+  test("extracts non-hidden bookmarks from KoboReader.sqlite schema", () => {
+    const db = new Database(":memory:");
+    db.exec(`
+      CREATE TABLE content (ContentID TEXT, Title TEXT, Attribution TEXT);
+      CREATE TABLE Bookmark (
+        VolumeID TEXT,
+        ContentID TEXT,
+        Text TEXT,
+        Annotation TEXT,
+        StartContainerPath TEXT,
+        Color INTEGER,
+        DateCreated TEXT,
+        Hidden TEXT
+      );
+      INSERT INTO content VALUES ('file:///mnt/onboard/epubs/ddia.epub', 'Designing Data-Intensive Applications', 'Martin Kleppmann');
+      INSERT INTO content VALUES ('ch-05', 'Replication', NULL);
+      INSERT INTO Bookmark VALUES (
+        'file:///mnt/onboard/epubs/ddia.epub',
+        'ch-05',
+        'Read-after-write consistency guarantees users see their own updates.',
+        'Important for offline SQLite sync',
+        'span#kobo.12.3',
+        2,
+        '2026-11-28T10:00:00Z',
+        'false'
+      );
+      INSERT INTO Bookmark VALUES (
+        'file:///mnt/onboard/epubs/ddia.epub',
+        'ch-05',
+        'Hidden bookmark should be skipped.',
+        NULL,
+        'span#kobo.99.1',
+        0,
+        '2026-11-28T10:05:00Z',
+        'true'
+      );
+    `);
+
+    const rows = extractKoboRowsFromSqlite(wrapBunSqlite(db));
+    const batch = parseKoboBookmarks({ bookmarks: rows });
+
+    expect(batch.sourceKind).toBe("kobo");
+    expect(batch.documents).toHaveLength(1);
+    const book = batch.documents[0];
+    expect(book?.title).toBe("Designing Data-Intensive Applications");
+    expect(book?.author).toBe("Martin Kleppmann");
+    expect(book?.highlights).toHaveLength(1);
+    expect(book?.highlights[0]?.color).toBe("blue");
+    expect(book?.highlights[0]?.chapter).toBe("Replication");
+  });
+});
+
+describe("Inbound newsletter connector", () => {
+  test("extracts inboxSlug, strips tracking pixels, and defaults to inbox/none (ADR 0004)", () => {
+    const parsed = parseInboundNewsletter({
+      from: '"Stratechery Daily" <ben@stratechery.com>',
+      to: ["Almetia Inbox <k7m9p2q4x8@mail.almetia.com>"],
+      subject: "AI Agents and Knowledge Synthesis",
+      html: `
+        <html><body>
+          <style>.hidden { display: none; }</style>
+          <h1>AI Agents and Knowledge Synthesis</h1>
+          <p>Personal archives compound when highlights resurface in context.</p>
+          <blockquote>Good curation beats infinite bookmarking.</blockquote>
+          <img width="1" height="1" src="https://track.example/pixel.gif" />
+        </body></html>
+      `,
+      messageId: "<msg-001@stratechery.com>",
+    });
+
+    expect(parsed.inboxSlug).toBe("k7m9p2q4x8");
+    expect(extractInboxSlugFromRecipients("abc1234567@inbox.almetia.com")).toBe(
+      "abc1234567",
+    );
+    expect(parsed.batch.sourceKind).toBe("newsletter");
+    const doc = parsed.batch.documents[0];
+    expect(doc?.kind).toBe("newsletter");
+    expect(doc?.author).toBe("Stratechery Daily");
+    expect(doc?.readingStatus).toBe("inbox");
+    expect(doc?.brainStatus).toBe("none");
+    expect(doc?.htmlContent).toContain("# AI Agents and Knowledge Synthesis");
+    expect(doc?.htmlContent).toContain(
+      "> Good curation beats infinite bookmarking.",
+    );
+    expect(doc?.htmlContent).not.toContain("pixel.gif");
+  });
+});

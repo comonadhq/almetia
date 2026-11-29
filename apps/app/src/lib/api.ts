@@ -1,6 +1,8 @@
 import {
   BrainStateSchema,
   type BrainState,
+  type GhostreaderResponse,
+  GhostreaderResponseSchema,
   type ReviewRating,
   TriageStateSchema,
   type TriageState,
@@ -146,6 +148,27 @@ export const ImportSummaryResponseSchema = z.object({
   recallCardsCreated: z.number(),
 });
 export type ImportSummaryResponse = z.infer<typeof ImportSummaryResponseSchema>;
+
+export const RelatedHighlightItemSchema = z.object({
+  highlightId: z.string(),
+  documentId: z.string(),
+  documentTitle: z.string(),
+  documentAuthor: z.string().nullable(),
+  sourceKind: z.string().nullable(),
+  text: z.string(),
+  note: z.string().nullable(),
+  score: z.number(),
+  sources: z.array(z.string()),
+});
+export type RelatedHighlightItem = z.infer<typeof RelatedHighlightItemSchema>;
+
+export const RelatedHighlightsResponseSchema = z.object({
+  documentId: z.string(),
+  related: z.array(RelatedHighlightItemSchema),
+});
+export type RelatedHighlightsResponse = z.infer<
+  typeof RelatedHighlightsResponseSchema
+>;
 
 export type FetchFn = (input: string, init?: RequestInit) => Promise<Response>;
 
@@ -423,4 +446,76 @@ export function importKindleClippings(
     ImportSummaryResponseSchema,
     { method: "POST", body: JSON.stringify({ clippingsText }) },
   );
+}
+
+export function importAppleBooks(
+  client: AlmetiaApiClient,
+  payload: unknown,
+): Promise<ImportSummaryResponse> {
+  return requestJson(
+    client,
+    "/ingestion/apple-books",
+    ImportSummaryResponseSchema,
+    { method: "POST", body: JSON.stringify(payload) },
+  );
+}
+
+export function importKobo(
+  client: AlmetiaApiClient,
+  payload: unknown,
+): Promise<ImportSummaryResponse> {
+  return requestJson(client, "/ingestion/kobo", ImportSummaryResponseSchema, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function importNewsletter(
+  client: AlmetiaApiClient,
+  input: {
+    readonly from: string;
+    readonly to: string;
+    readonly subject: string;
+    readonly html?: string;
+    readonly text?: string;
+  },
+): Promise<ImportSummaryResponse> {
+  return requestJson(
+    client,
+    "/ingestion/newsletter",
+    ImportSummaryResponseSchema,
+    { method: "POST", body: JSON.stringify(input) },
+  );
+}
+
+export function fetchRelatedHighlights(
+  client: AlmetiaApiClient,
+  input: {
+    readonly documentId: string;
+    readonly query?: string;
+    readonly limit?: number;
+  },
+): Promise<RelatedHighlightsResponse> {
+  const params = new URLSearchParams({ documentId: input.documentId });
+  if (input.query) params.set("query", input.query);
+  if (input.limit !== undefined) params.set("limit", String(input.limit));
+  return requestJson(
+    client,
+    `/brain/related-highlights?${params.toString()}`,
+    RelatedHighlightsResponseSchema,
+  );
+}
+
+export function askGhostreader(
+  client: AlmetiaApiClient,
+  input: {
+    readonly documentId: string;
+    readonly prompt: string;
+    readonly includeRelated?: boolean;
+  },
+): Promise<GhostreaderResponse> {
+  return requestJson(client, "/brain/ghostreader", GhostreaderResponseSchema, {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
 }

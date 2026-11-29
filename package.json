@@ -15,6 +15,8 @@
       "@ai-sdk/gateway": "4.0.157",
       "@expo/ui": "58.0.29",
       "@hono/mcp": "0.3.2",
+      "@json-render/core": "0.23.2",
+      "@json-render/react": "0.23.2",
       "@manypkg/cli": "0.25.1",
       "@modelcontextprotocol/sdk": "1.30.0",
       "@supabase/ssr": "0.12.7",
@@ -89,6 +91,7 @@
     "supabase:reset": "supabase db reset --workdir packages/supabase",
     "test:e2e:m1": "bun test tooling/e2e/m1.test.ts",
     "test:e2e:m2": "bun test tooling/e2e/m2.test.ts",
+    "test:e2e:m3": "bun test tooling/e2e/m3.test.ts",
     "test:pgtap": "supabase test db --workdir packages/supabase",
     "test": "bun tooling/gates.ts \"turbo test=turbo run test --continue\" \"pgtap=bun run test:pgtap\" \"schema drift=bun run schema:drift\" \"boundaries=bun run boundaries:check\"",
     "typecheck": "turbo run typecheck"
