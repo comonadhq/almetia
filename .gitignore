@@ -13,5 +13,8 @@ next-env.d.ts
 packages/supabase/supabase/.temp
 packages/supabase/supabase/.branches
 apps/mobile/.expo
+apps/mobile/expo-env.d.ts
 apps/mobile/ios
 apps/mobile/android
+apps/desktop/release
+apps/desktop/.stage-app

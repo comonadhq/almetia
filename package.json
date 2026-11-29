@@ -13,6 +13,7 @@
     ],
     "catalog": {
       "@ai-sdk/gateway": "4.0.157",
+      "@electron/packager": "20.3.1",
       "@expo/ui": "58.0.29",
       "@hono/mcp": "0.3.2",
       "@json-render/core": "0.23.2",

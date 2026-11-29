@@ -1,6 +1,6 @@
 {
   "name": "@almetia/desktop",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "private": true,
   "type": "module",
   "main": "./dist/main/index.cjs",
@@ -10,6 +10,7 @@
   "scripts": {
     "build": "bun scripts/build.ts",
     "lint": "bunx --no-install oxlint --deny-warnings .",
+    "package:mac": "bun scripts/package-mac.ts",
     "start": "bun run build && env -u ELECTRON_RUN_AS_NODE bunx --no-install electron .",
     "test": "bun test src",
     "typecheck": "tsc --noEmit"
@@ -23,6 +24,7 @@
   },
   "devDependencies": {
     "@almetia/tsconfig": "workspace:*",
+    "@electron/packager": "catalog:",
     "@types/bun": "catalog:",
     "@types/node": "catalog:",
     "electron": "catalog:",

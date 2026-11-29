@@ -1,0 +1,231 @@
+name: production
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: production-main
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      api: ${{ steps.filter.outputs.api }}
+      web: ${{ steps.filter.outputs.web }}
+      app: ${{ steps.filter.outputs.app }}
+      tasks: ${{ steps.filter.outputs.tasks }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            workspace-root: &workspace-root
+              - "package.json"
+              - "bun.lock"
+              - "turbo.json"
+              - "tooling/**"
+            api:
+              - *workspace-root
+              - ".dockerignore"
+              - "apps/api/**"
+              - "packages/connectors/**"
+              - "packages/db/**"
+              - "packages/domain-ai/**"
+              - "packages/domain-ingestion/**"
+              - "packages/domain-recall/**"
+              - "packages/domain-retrieval/**"
+              - "packages/jobs/**"
+              - "packages/logger/**"
+              - "packages/runtime/**"
+              - "packages/schemas/**"
+              - "packages/supabase/**"
+            tasks:
+              - *workspace-root
+              - "apps/tasks/**"
+              - "packages/domain-ai/**"
+              - "packages/domain-ingestion/**"
+              - "packages/jobs/**"
+              - "packages/logger/**"
+              - "packages/schemas/**"
+            web:
+              - *workspace-root
+              - "apps/web/**"
+              - "packages/ui/**"
+              - "packages/schemas/**"
+            app:
+              - *workspace-root
+              - "apps/app/**"
+              - "packages/ui/**"
+              - "packages/db/**"
+              - "packages/schemas/**"
+              - "packages/supabase/**"
+
+  static:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+      - name: Lint
+        run: bun run lint
+      - name: Format check
+        run: bun run format:check
+      - name: Boundaries check
+        run: bun run boundaries:check
+      - name: Typecheck
+        run: bun run typecheck
+
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: supabase/setup-cli@v2
+        timeout-minutes: 3
+        with:
+          version: "3.2.0"
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+      - name: Start local Supabase
+        run: bun run supabase:start
+      - name: Test suite, pgTAP, schema drift, and boundaries
+        timeout-minutes: 12
+        run: bun run test
+
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+      - name: Build all apps
+        run: bun run build
+
+  gates:
+    needs: [static, test, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Every gate passed
+        run: echo "static, test, and build succeeded"
+
+  deploy-tasks:
+    needs: [changes, gates]
+    if: ${{ !cancelled() && needs.gates.result == 'success' && (needs.changes.outputs.tasks == 'true' || github.event_name == 'workflow_dispatch') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+      - name: Deploy Trigger.dev tasks
+        working-directory: apps/tasks
+        run: bunx trigger.dev@4.8.3 deploy
+        env:
+          TRIGGER_ACCESS_TOKEN: ${{ secrets.TRIGGER_ACCESS_TOKEN }}
+          TRIGGER_PROJECT_REF: ${{ secrets.TRIGGER_PROJECT_REF }}
+
+  deploy-api:
+    needs: [changes, gates, deploy-tasks]
+    if: ${{ !cancelled() && needs.gates.result == 'success' && (needs.deploy-tasks.result == 'success' || needs.deploy-tasks.result == 'skipped') && (needs.changes.outputs.api == 'true' || github.event_name == 'workflow_dispatch') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: superfly/flyctl-actions/setup-flyctl@master
+      - name: Deploy API to Fly.io
+        run: flyctl deploy "$GITHUB_WORKSPACE" --remote-only --config apps/api/fly.toml
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+      - name: Health probe
+        run: |
+          for i in $(seq 1 20); do
+            status=$(curl -sS --connect-timeout 5 --max-time 10 -o /dev/null -w "%{http_code}" https://api.almetia.com/health || true)
+            [ "$status" = "200" ] && exit 0
+            sleep 10
+          done
+          echo "api health check failed" && exit 1
+
+  deploy-web:
+    needs: [changes, gates]
+    if: ${{ !cancelled() && needs.gates.result == 'success' && (needs.changes.outputs.web == 'true' || github.event_name == 'workflow_dispatch') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+      - name: Deploy web to Vercel (prebuilt)
+        run: |
+          bunx vercel pull --yes --environment=production --token=${{ secrets.VERCEL_TOKEN }}
+          jq '.settings.rootDirectory = "apps/web"' .vercel/project.json > .vercel/project.tmp.json
+          mv .vercel/project.tmp.json .vercel/project.json
+          bunx vercel build --prod --token=${{ secrets.VERCEL_TOKEN }}
+          bunx vercel deploy --prebuilt --prod --archive=tgz --token=${{ secrets.VERCEL_TOKEN }}
+        env:
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID_WEB }}
+      - name: Health probe
+        run: |
+          for i in $(seq 1 20); do
+            status=$(curl -sS --connect-timeout 5 --max-time 10 -o /dev/null -w "%{http_code}" https://almetia.com || true)
+            [ "$status" = "200" ] && exit 0
+            sleep 10
+          done
+          echo "web health check failed" && exit 1
+
+  deploy-app:
+    needs: [changes, gates, deploy-api]
+    if: ${{ !cancelled() && needs.gates.result == 'success' && (needs.deploy-api.result == 'success' || needs.deploy-api.result == 'skipped') && (needs.changes.outputs.app == 'true' || github.event_name == 'workflow_dispatch') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+      - name: Deploy app to Vercel (prebuilt)
+        run: |
+          bunx vercel pull --yes --environment=production --token=${{ secrets.VERCEL_TOKEN }}
+          jq '.settings.rootDirectory = "apps/app"' .vercel/project.json > .vercel/project.tmp.json
+          mv .vercel/project.tmp.json .vercel/project.json
+          bunx vercel build --prod --token=${{ secrets.VERCEL_TOKEN }}
+          bunx vercel deploy --prebuilt --prod --archive=tgz --token=${{ secrets.VERCEL_TOKEN }}
+        env:
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID_APP }}
+      - name: Health probe
+        run: |
+          for i in $(seq 1 20); do
+            status=$(curl -sS --connect-timeout 5 --max-time 10 -o /dev/null -w "%{http_code}" https://app.almetia.com/login || true)
+            [ "$status" = "200" ] && exit 0
+            sleep 10
+          done
+          echo "app health check failed" && exit 1
