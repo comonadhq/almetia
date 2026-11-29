@@ -1,0 +1,150 @@
+import { describe, expect, test } from "bun:test";
+import { parseKindleClippings } from "./kindle-clippings";
+import {
+  parseKindleNotebookBooksHtml,
+  parseKindleNotebookHighlightsHtml,
+} from "./kindle-cloud";
+import {
+  parseReadwiseCsv,
+  parseReadwiseReaderV3,
+  parseReadwiseV2Export,
+} from "./readwise";
+
+describe("@almetia/connectors", () => {
+  test("parses Readwise v2 export JSON deterministically and deduplicates identical highlights", () => {
+    const payload = {
+      results: [
+        {
+          user_book_id: 42,
+          title: "The Odyssey",
+          author: "Homer",
+          category: "books",
+          asin: "B000ODYSSEY",
+          book_tags: [{ name: "classics" }],
+          highlights: [
+            {
+              text: "Tell me, Muse, of the man of many ways.",
+              note: "Polytropos = resourceful mind",
+              color: "yellow",
+              location: 101,
+              tags: [{ name: "metis" }],
+            },
+            {
+              text: "Tell me,  Muse, of the man of many ways.",
+              note: null,
+              location: 101,
+            },
+          ],
+        },
+      ],
+    };
+
+    const batch = parseReadwiseV2Export(payload);
+    expect(batch.documents.length).toBe(1);
+    const doc = batch.documents[0];
+    expect(doc?.asin).toBe("B000ODYSSEY");
+    expect(doc?.brainStatus).toBe("evergreen");
+    expect(doc?.highlights.length).toBe(1);
+    expect(doc?.highlights[0]?.note).toBe("Polytropos = resourceful mind");
+    expect(doc?.highlights[0]?.tags).toEqual(["metis"]);
+  });
+
+  test("parses Readwise CSV export and Readwise Reader v3 JSON", () => {
+    const csv = [
+      "Highlight,Book Title,Book Author,Amazon Book ID,Note,Color,Tags,Location Type,Location,Highlighted at",
+      '"Resourceful wisdom outlasts brute force.","The Odyssey","Homer","B000ODYSSEY","Core metis idea","blue","greek, wisdom","location","220","2026-01-10T10:00:00Z"',
+    ].join("\n");
+
+    const csvBatch = parseReadwiseCsv(csv);
+    expect(csvBatch.documents.length).toBe(1);
+    expect(csvBatch.documents[0]?.highlights[0]?.tags).toEqual([
+      "greek",
+      "wisdom",
+    ]);
+
+    const readerBatch = parseReadwiseReaderV3({
+      results: [
+        {
+          id: "rdr-1",
+          source_url: "https://example.com/essay",
+          title: "Mnemonic Medium",
+          author: "Andy Matuschak",
+          category: "article",
+          location: "later",
+          html_content: "<article><p>Active recall works.</p></article>",
+          tags: { srs: {} },
+        },
+      ],
+    });
+    expect(readerBatch.documents[0]?.readingStatus).toBe("later");
+    expect(readerBatch.documents[0]?.brainStatus).toBe("none");
+    expect(readerBatch.documents[0]?.tags).toEqual(["srs"]);
+  });
+
+  test("parses Kindle My Clippings.txt, deduplicates partial edits, and attaches notes by location", () => {
+    const clippings = [
+      "The Odyssey (Homer)",
+      "- Your Highlight on page 12 | Location 140-145 | Added on Friday, November 1, 2026 9:00:00 AM",
+      "",
+      "Sing in me, Muse,",
+      "==========",
+      "The Odyssey (Homer)",
+      "- Your Highlight on page 12 | Location 140-148 | Added on Friday, November 1, 2026 9:00:15 AM",
+      "",
+      "Sing in me, Muse, and through me tell the story.",
+      "==========",
+      "The Odyssey (Homer)",
+      "- Your Note on page 12 | Location 145 | Added on Friday, November 1, 2026 9:01:00 AM",
+      "",
+      "Opening invocation",
+      "==========",
+    ].join("\n");
+
+    const batch = parseKindleClippings(clippings);
+    expect(batch.sourceKind).toBe("kindle_usb");
+    expect(batch.documents.length).toBe(1);
+    const hl = batch.documents[0]?.highlights;
+    expect(hl?.length).toBe(1);
+    expect(hl?.[0]?.text).toBe(
+      "Sing in me, Muse, and through me tell the story.",
+    );
+    expect(hl?.[0]?.note).toBe("Opening invocation");
+  });
+
+  test("parses Kindle Cloud notebook HTML fixtures for books and highlights", () => {
+    const booksHtml = `
+      <div id="B000ODYSSEY" class="kp-notebook-library-each-book">
+        <h2>The Odyssey</h2>
+        <p>By: Homer</p>
+        <input name="lastAnnotatedDate" value="2026-11-28" />
+      </div>
+    `;
+    const books = parseKindleNotebookBooksHtml(booksHtml);
+    expect(books).toEqual([
+      {
+        asin: "B000ODYSSEY",
+        title: "The Odyssey",
+        author: "Homer",
+        lastAnnotatedDate: "2026-11-28",
+      },
+    ]);
+
+    const highlightsHtml = `
+      <div id="kp-notebook-annotations">
+        <div class="a-row a-spacing-base">
+          <span id="annotationHighlightHeader">Yellow highlight | Location: 1,234</span>
+          <span id="highlight">Of many turns and counsels.</span>
+          <span id="note">Metis theme</span>
+        </div>
+      </div>
+    `;
+    const highlights = parseKindleNotebookHighlightsHtml(
+      highlightsHtml,
+      "B000ODYSSEY",
+    );
+    expect(highlights.length).toBe(1);
+    expect(highlights[0]?.locationStart).toBe("1234");
+    expect(highlights[0]?.color).toBe("yellow");
+    expect(highlights[0]?.note).toBe("Metis theme");
+  });
+});

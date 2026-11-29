@@ -1,0 +1,25 @@
+{
+  "name": "@almetia/domain-ingestion",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "lint": "bunx --no-install oxlint --deny-warnings .",
+    "test": "bun test",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@almetia/logger": "workspace:*",
+    "defuddle": "catalog:",
+    "effect": "catalog:",
+    "linkedom": "catalog:"
+  },
+  "devDependencies": {
+    "@almetia/tsconfig": "workspace:*",
+    "@types/bun": "catalog:",
+    "typescript": "catalog:"
+  }
+}

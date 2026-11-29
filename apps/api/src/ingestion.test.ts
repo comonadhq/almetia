@@ -1,0 +1,245 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import {
+  bootSpaceDb,
+  highlights,
+  recallCards,
+  type SpaceDb,
+  spaces,
+} from "@almetia/db";
+import { eq } from "drizzle-orm";
+import { exportJWK, generateKeyPair, SignJWT } from "jose";
+import { createApiApp } from "./app";
+import type { FetchLike } from "./auth/jwks";
+
+const DB_URL =
+  process.env.ALMETIA_TEST_DATABASE_URL ??
+  "postgresql://postgres:postgres@127.0.0.1:54922/postgres";
+const USER_ING = "a9999999-9999-4999-8999-999999999999";
+
+describe("apps/api ingestion and triage doors [control:ingestion-idempotent]", () => {
+  let spaceDb: SpaceDb;
+  let spaceId = "";
+  let jwt = "";
+  let jwksFetch: FetchLike;
+
+  beforeAll(async () => {
+    spaceDb = bootSpaceDb({ connectionString: DB_URL, max: 3 });
+    await spaceDb.client`
+      insert into auth.users (id, email)
+      values (${USER_ING}, 'ingestion-test@almetia.test')
+      on conflict (id) do nothing
+    `;
+    const rows = await spaceDb.db
+      .select({ id: spaces.id })
+      .from(spaces)
+      .where(eq(spaces.ownerId, USER_ING));
+    const row = rows[0];
+    if (row === undefined) throw new Error("Expected Space for USER_ING");
+    spaceId = row.id;
+
+    const key = await generateKeyPair("ES256");
+    const jwk = {
+      ...(await exportJWK(key.publicKey)),
+      kid: "ing-k1",
+      alg: "ES256",
+      use: "sig",
+    };
+    jwksFetch = async () =>
+      new Response(JSON.stringify({ keys: [jwk] }), { status: 200 });
+    jwt = await new SignJWT({ role: "authenticated" })
+      .setProtectedHeader({ alg: "ES256", kid: "ing-k1" })
+      .setSubject(USER_ING)
+      .setIssuedAt()
+      .setExpirationTime("5m")
+      .sign(key.privateKey);
+  });
+
+  afterAll(async () => {
+    await spaceDb.client`delete from auth.users where id = ${USER_ING}`;
+    await spaceDb.close();
+  });
+
+  test("imports Readwise v2 export and Kindle Clippings idempotently with 0 duplicate Highlights", async () => {
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/ing", fetchFn: jwksFetch },
+    });
+
+    const rwPayload = {
+      format: "v2_json",
+      payload: [
+        {
+          user_book_id: 901,
+          title: "The Odyssey",
+          author: "Homer",
+          category: "books",
+          asin: "B000INGEST1",
+          highlights: [
+            {
+              text: "Tell me, Muse, of the man of many turns.",
+              note: "Metis",
+              location: 10,
+            },
+            {
+              text: "Endure, my heart; you have endured worse.",
+              note: null,
+              location: 500,
+            },
+          ],
+        },
+      ],
+    };
+
+    const first = await app.request("/v1/ingestion/readwise", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify(rwPayload),
+    });
+    expect(first.status).toBe(200);
+    expect(await first.json()).toMatchObject({
+      documentsCreated: 1,
+      highlightsCreated: 2,
+      highlightsSkipped: 0,
+      recallCardsCreated: 2,
+    });
+
+    const second = await app.request("/v1/ingestion/readwise", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify(rwPayload),
+    });
+    expect(second.status).toBe(200);
+    expect(await second.json()).toMatchObject({
+      documentsCreated: 0,
+      documentsMatched: 1,
+      highlightsCreated: 0,
+      highlightsSkipped: 2,
+      recallCardsCreated: 0,
+    });
+
+    const clippingsBody = {
+      clippingsText: [
+        "Thinking in Systems (Donella Meadows)",
+        "- Your Highlight on page 5 | Location 100-104 | Added on Friday, November 1, 2026 9:00:00 AM",
+        "",
+        "A system is an interconnected set of elements.",
+        "==========",
+      ].join("\n"),
+    };
+    const clip1 = await app.request("/v1/ingestion/kindle-clippings", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify(clippingsBody),
+    });
+    expect(clip1.status).toBe(200);
+    expect(await clip1.json()).toMatchObject({
+      documentsCreated: 1,
+      highlightsCreated: 1,
+    });
+
+    const clip2 = await app.request("/v1/ingestion/kindle-clippings", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify(clippingsBody),
+    });
+    expect(clip2.status).toBe(200);
+    expect(await clip2.json()).toMatchObject({
+      documentsCreated: 0,
+      highlightsCreated: 0,
+      highlightsSkipped: 1,
+    });
+  });
+
+  test("enforces ADR 0004 triage separation: unread inbox links hold 0 Recall Cards until promoted to evergreen", async () => {
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/ing", fetchFn: jwksFetch },
+    });
+
+    const saveResp = await app.request("/v1/documents/save-url", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        url: "https://almetia.com/triage-test",
+        title: "Triage Essay",
+      }),
+    });
+    expect(saveResp.status).toBe(200);
+    const { document } = (await saveResp.json()) as {
+      document: { id: string; readingStatus: string; brainStatus: string };
+    };
+    expect(document.readingStatus).toBe("inbox");
+    expect(document.brainStatus).toBe("none");
+
+    // Seed a highlight on the inbox document before promotion; 0 recall cards should exist yet.
+    await spaceDb.db.insert(highlights).values({
+      spaceId,
+      documentId: document.id,
+      text: "Separate inbox triage from evergreen recall.",
+      contentHash: "triage-test-hash-1",
+    });
+
+    const cardsBefore = await spaceDb.db
+      .select({ id: recallCards.id })
+      .from(recallCards)
+      .where(
+        eq(recallCards.front, "Separate inbox triage from evergreen recall."),
+      );
+    expect(cardsBefore.length).toBe(0);
+
+    // Promote to evergreen via PATCH /v1/documents/triage
+    const triageResp = await app.request("/v1/documents/triage", {
+      method: "PATCH",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        documentId: document.id,
+        readingStatus: "archived",
+        brainStatus: "evergreen",
+      }),
+    });
+    expect(triageResp.status).toBe(200);
+    expect(await triageResp.json()).toEqual({
+      document: {
+        id: document.id,
+        readingStatus: "archived",
+        brainStatus: "evergreen",
+      },
+      recallCardsEnrolled: 1,
+    });
+
+    // Verify GET /v1/documents/detail returns the Document + Highlights
+    const detailResp = await app.request(
+      `/v1/documents/detail?documentId=${document.id}`,
+      {
+        headers: { authorization: `Bearer ${jwt}` },
+      },
+    );
+    expect(detailResp.status).toBe(200);
+    const detail = (await detailResp.json()) as {
+      document: { brainStatus: string };
+      highlights: { text: string }[];
+    };
+    expect(detail.document.brainStatus).toBe("evergreen");
+    expect(detail.highlights[0]?.text).toBe(
+      "Separate inbox triage from evergreen recall.",
+    );
+  });
+});

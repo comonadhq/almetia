@@ -15,6 +15,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@almetia/connectors": "workspace:*",
     "@almetia/db": "workspace:*",
     "@almetia/jobs": "workspace:*",
     "@almetia/logger": "workspace:*",
