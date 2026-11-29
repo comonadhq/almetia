@@ -12,7 +12,7 @@ Register `almetia.com` and create these records after provisioning Vercel and Fl
 
 ## 2. Supabase (Postgres, pgvector, Auth)
 
-1. Create a Supabase project named `almetia` in `eu-west-2` under the chosen organization.
+1. Project `almetia` lives under the `Comonad` organization (`iswhagqzjryvuxzceagf`) in `eu-west-2`.
 2. Link the workspace and push the baseline migration:
 
 ```bash
@@ -22,28 +22,29 @@ supabase db push --workdir packages/supabase
 
 3. Record the pooled `DATABASE_URL` and `SUPABASE_JWKS_URL` (`https://<PROJECT_REF>.supabase.co/auth/v1/.well-known/jwks.json`).
 
-## 3. Fly.io (`apps/api`)
+## 3. Fly.io (`apps/api`, Comonad Org)
 
 ```bash
-fly apps create almetia-api --org <FLY_ORG>
+fly apps create almetia-api --org <COMONAD_FLY_ORG>
 fly secrets set -a almetia-api \
   DATABASE_URL="<POOLED_DATABASE_URL>" \
   SUPABASE_JWKS_URL="https://<PROJECT_REF>.supabase.co/auth/v1/.well-known/jwks.json" \
   AI_GATEWAY_API_KEY="<AI_GATEWAY_API_KEY>" \
-  TRIGGER_SECRET_KEY="<TRIGGER_SECRET_KEY>"
+  TRIGGER_SECRET_KEY="<TRIGGER_SECRET_KEY>" \
+  RESEND_API_KEY="<RESEND_API_KEY>"
 fly deploy --config apps/api/fly.toml .
 fly certs add api.almetia.com -a almetia-api
 ```
 
 Verify health: `curl -fsS https://api.almetia.com/health`.
 
-## 4. Vercel (`apps/app`)
+## 4. Vercel (`apps/app`, Comonad Team)
 
 ```bash
-vercel link --cwd apps/app --scope <VERCEL_TEAM> --project almetia-app
+vercel link --cwd apps/app --scope comonad --project almetia-app
 vercel env add NEXT_PUBLIC_API_URL production <<< "https://api.almetia.com"
-vercel deploy --prod --cwd apps/app
-vercel domains add app.almetia.com --scope <VERCEL_TEAM>
+vercel deploy --prod --cwd apps/app --scope comonad
+vercel domains add app.almetia.com --scope comonad
 ```
 
 ## 5. Trigger.dev v4 (`apps/tasks`)
