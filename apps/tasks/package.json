@@ -1,0 +1,24 @@
+{
+  "name": "@almetia/tasks",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "deploy": "trigger.dev deploy",
+    "dev": "trigger.dev dev",
+    "lint": "bunx --no-install oxlint --deny-warnings .",
+    "test": "bun test --pass-with-no-tests",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@almetia/jobs": "workspace:*",
+    "@almetia/logger": "workspace:*",
+    "@trigger.dev/sdk": "catalog:",
+    "zod": "catalog:"
+  },
+  "devDependencies": {
+    "@almetia/tsconfig": "workspace:*",
+    "@types/bun": "catalog:",
+    "typescript": "catalog:"
+  }
+}
