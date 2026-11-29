@@ -2,13 +2,18 @@
 
 This runbook lists the exact commands to provision and deploy Almetia on `almetia.com`.
 
-## 1. Domain and DNS (`almetia.com`)
+## 1. Domain and DNS (`almetia.com` on Cloudflare)
 
-Register `almetia.com` and create these records after provisioning Vercel and Fly.io:
+Add these DNS records in Cloudflare for `almetia.com` with **Proxy status = DNS only (grey cloud)**:
 
-- `app.almetia.com` -> CNAME to Vercel (`cname.vercel-dns.com`).
-- `almetia.com` -> A record to Vercel (`76.76.21.21`).
-- `api.almetia.com` -> A and AAAA records from `fly ips list -a almetia-api`.
+| Type    | Name                  | Target                                | Proxy    |
+| ------- | --------------------- | ------------------------------------- | -------- |
+| `A`     | `@`                   | `216.150.1.1`                         | DNS only |
+| `CNAME` | `app`                 | `1b0d6df49f5c48d1.vercel-dns-016.com` | DNS only |
+| `A`     | `api`                 | `66.241.124.38`                       | DNS only |
+| `AAAA`  | `api`                 | `2a09:8280:1::22d:c3e6:0`             | DNS only |
+| `CNAME` | `_acme-challenge.api` | `api.almetia.com.9mymk2x.flydns.net`  | DNS only |
+| `TXT`   | `_fly-ownership.api`  | `app-9mymk2x`                         | DNS only |
 
 ## 2. Supabase (Postgres, pgvector, Auth)
 
