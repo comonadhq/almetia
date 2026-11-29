@@ -1,16 +1,43 @@
+import { existsSync } from "node:fs";
 import { createServer } from "node:http";
-import type { AddressInfo } from "node:net";
 import { join } from "node:path";
-import { logInfo } from "@almetia/logger";
+import { logError, logInfo } from "@almetia/logger";
 import { createLocalSpaceStore, openAutoSqlite } from "@almetia/sqlite-sync";
 import { app, BrowserWindow, globalShortcut, ipcMain } from "electron";
 import { startKindleUsbWatcher } from "../companion/kindle-usb";
-import { createCompanionApp, generateLaunchToken } from "../companion/server";
+import {
+  createCompanionApp,
+  generateLaunchToken,
+  pullDelta,
+} from "../companion/server";
 import { openKindleNotebookWindow } from "./kindle-window";
 
-const DEFAULT_WEB_URL = process.env.ALMETIA_WEB_URL ?? "http://127.0.0.1:3601";
+const DEFAULT_WEB_URL =
+  process.env.ALMETIA_WEB_URL ?? "https://app.almetia.com";
 const DEFAULT_CLOUD_API_URL =
-  process.env.ALMETIA_API_URL ?? "http://127.0.0.1:3602";
+  process.env.ALMETIA_API_URL ?? "https://api.almetia.com";
+
+function resolveAssetPaths(): {
+  readonly preloadPath: string;
+  readonly iconPath: string;
+} {
+  const appRoot = app.getAppPath();
+  return {
+    preloadPath: join(appRoot, "dist/preload/index.cjs"),
+    iconPath: join(appRoot, "assets/icon.png"),
+  };
+}
+
+function resolveBoundPort(
+  address: string | { readonly port: number } | null,
+): number {
+  if (address === null || typeof address === "string") {
+    throw new Error(
+      "Loopback companion server failed to bind an ephemeral TCP port",
+    );
+  }
+  return address.port;
+}
 
 async function startLoopbackServer(
   companion: ReturnType<typeof createCompanionApp>,
@@ -43,9 +70,9 @@ async function startLoopbackServer(
   await new Promise<void>((resolve) => {
     server.listen(0, "127.0.0.1", () => resolve());
   });
-  const addr = server.address() as AddressInfo;
+  const port = resolveBoundPort(server.address());
   return {
-    url: `http://127.0.0.1:${addr.port}`,
+    url: `http://127.0.0.1:${port}`,
     close: () =>
       new Promise<void>((resolve, reject) => {
         server.close((err) => (err ? reject(err) : resolve()));
@@ -53,8 +80,34 @@ async function startLoopbackServer(
   };
 }
 
+function createMainWindow(
+  preloadPath: string,
+  iconPath: string,
+): BrowserWindow {
+  const win = new BrowserWindow({
+    width: 1280,
+    height: 860,
+    title: "Almetia",
+    ...(existsSync(iconPath) ? { icon: iconPath } : {}),
+    webPreferences: {
+      preload: preloadPath,
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+  });
+  void win.loadURL(DEFAULT_WEB_URL);
+  return win;
+}
+
 async function bootDesktop() {
+  const { preloadPath, iconPath } = resolveAssetPaths();
+  if (process.platform === "darwin" && existsSync(iconPath)) {
+    app.dock?.setIcon(iconPath);
+  }
+
   const launchToken = generateLaunchToken();
+  const cloudAuthToken = process.env.ALMETIA_API_TOKEN?.trim() ?? "";
   const dbPath = join(app.getPath("userData"), "almetia-local.sqlite");
   const driver = await openAutoSqlite(dbPath);
   const store = createLocalSpaceStore(driver);
@@ -64,11 +117,36 @@ async function bootDesktop() {
     launchToken,
     store,
     cloudApiBaseUrl: DEFAULT_CLOUD_API_URL,
-    cloudAuthToken: process.env.ALMETIA_API_TOKEN ?? "",
+    cloudAuthToken,
   });
 
   const loopback = await startLoopbackServer(companion);
-  logInfo("desktop.companion.started", { url: loopback.url });
+  logInfo("desktop.companion.started", {
+    url: loopback.url,
+    webUrl: DEFAULT_WEB_URL,
+    cloudApiUrl: DEFAULT_CLOUD_API_URL,
+    hasCloudToken: cloudAuthToken.length > 0,
+  });
+
+  if (cloudAuthToken.length > 0) {
+    try {
+      const synced = await pullDelta({
+        store,
+        cloudApiBaseUrl: DEFAULT_CLOUD_API_URL,
+        cloudAuthToken,
+        fetchFn: (input, init) => fetch(input, init),
+      });
+      logInfo("desktop.sync.ready", {
+        cursorSeq: synced.cursorSeq,
+        documentsCount: synced.documentsCount,
+        highlightsCount: synced.highlightsCount,
+      });
+    } catch (error) {
+      logError("desktop.sync.failed", {
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
 
   const usbWatcher = startKindleUsbWatcher({
     onClippings: async (clippingsText) => {
@@ -95,21 +173,27 @@ async function bootDesktop() {
     token: launchToken,
   }));
 
-  const mainWindow = new BrowserWindow({
-    width: 1280,
-    height: 860,
-    title: "Almetia",
-    icon: join(__dirname, "../../assets/icon.png"),
-    webPreferences: {
-      preload: join(__dirname, "../preload/index.ts"),
-      contextIsolation: true,
-      nodeIntegration: false,
-      sandbox: true,
-    },
+  let mainWindow = createMainWindow(preloadPath, iconPath);
+
+  app.on("activate", () => {
+    if (BrowserWindow.getAllWindows().length === 0) {
+      mainWindow = createMainWindow(preloadPath, iconPath);
+    } else {
+      mainWindow.show();
+    }
   });
-  await mainWindow.loadURL(DEFAULT_WEB_URL);
+
+  app.on("window-all-closed", () => {
+    if (process.platform !== "darwin") {
+      app.quit();
+    }
+  });
 
   globalShortcut.register("CommandOrControl+Shift+K", () => {
+    if (mainWindow.isDestroyed()) {
+      mainWindow = createMainWindow(preloadPath, iconPath);
+      return;
+    }
     mainWindow.show();
     mainWindow.focus();
   });

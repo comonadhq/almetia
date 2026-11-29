@@ -3,12 +3,14 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
-  "main": "./src/main/index.ts",
+  "main": "./dist/main/index.cjs",
   "exports": {
     "./companion": "./src/companion/server.ts"
   },
   "scripts": {
+    "build": "bun scripts/build.ts",
     "lint": "bunx --no-install oxlint --deny-warnings .",
+    "start": "bun run build && env -u ELECTRON_RUN_AS_NODE bunx --no-install electron .",
     "test": "bun test src",
     "typecheck": "tsc --noEmit"
   },
