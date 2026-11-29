@@ -1,0 +1,83 @@
+import type { z } from "zod";
+import type { ApiScope } from "../auth/jwks";
+import type { DoorMeta, McpDoorMeta, RestDoorMeta } from "../trpc/init";
+import type { AppRouter } from "../trpc/router";
+
+export interface ExposedDoorDescriptor {
+  readonly path: string;
+  readonly type: "query" | "mutation";
+  readonly rest: RestDoorMeta;
+  readonly mcp: McpDoorMeta;
+  readonly scope: ApiScope;
+  readonly inputSchema?: z.ZodType;
+}
+
+export interface PortalOnlyDescriptor {
+  readonly path: string;
+  readonly reason: string;
+}
+
+export interface DoorInventory {
+  readonly exposed: readonly ExposedDoorDescriptor[];
+  readonly portalOnly: readonly PortalOnlyDescriptor[];
+  readonly unannotated: readonly string[];
+}
+
+interface RawProcedure {
+  readonly _def?: {
+    readonly type?: string;
+    readonly meta?: DoorMeta;
+  };
+}
+
+export type DoorCallerFn = (input?: unknown) => Promise<unknown>;
+
+export function resolveDoorCaller(
+  root: object,
+  dotPath: string,
+): DoorCallerFn | null {
+  let cursor: unknown = root;
+  for (const segment of dotPath.split(".")) {
+    if (
+      cursor === null ||
+      (typeof cursor !== "object" && typeof cursor !== "function")
+    ) {
+      return null;
+    }
+    cursor = Reflect.get(cursor, segment);
+  }
+  return typeof cursor === "function" ? (cursor as DoorCallerFn) : null;
+}
+
+export function inspectDoorInventory(router: AppRouter): DoorInventory {
+  const exposed: ExposedDoorDescriptor[] = [];
+  const portalOnly: PortalOnlyDescriptor[] = [];
+  const unannotated: string[] = [];
+
+  const procedures = router._def.procedures as Record<string, RawProcedure>;
+  for (const [path, proc] of Object.entries(procedures)) {
+    const def = proc._def;
+    const meta = def?.meta;
+    if (meta === undefined) {
+      unannotated.push(path);
+      continue;
+    }
+    if (meta.portalOnly === true) {
+      portalOnly.push({ path, reason: meta.reason });
+      continue;
+    }
+    const type = def?.type === "mutation" ? "mutation" : "query";
+    exposed.push({
+      path,
+      type,
+      rest: meta.rest,
+      mcp: meta.mcp,
+      scope: meta.scope,
+      ...(meta.inputSchema !== undefined
+        ? { inputSchema: meta.inputSchema }
+        : {}),
+    });
+  }
+
+  return { exposed, portalOnly, unannotated };
+}

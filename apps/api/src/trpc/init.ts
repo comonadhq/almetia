@@ -1,0 +1,115 @@
+import type { SpaceDb } from "@almetia/db";
+import type { JobTransport } from "@almetia/jobs";
+import { currentRequestContext, logError } from "@almetia/logger";
+import { initTRPC, TRPCError } from "@trpc/server";
+import superjson from "superjson";
+import { z } from "zod";
+import {
+  type ApiScope,
+  principalHasScope,
+  type SpacePrincipal,
+} from "../auth/jwks";
+
+export interface RestDoorMeta {
+  readonly method: "GET" | "POST" | "PATCH" | "DELETE";
+  readonly path: string;
+}
+
+export interface McpDoorMeta {
+  readonly tool: string;
+  readonly title: string;
+  readonly description: string;
+  readonly readOnly: boolean;
+}
+
+export type DoorMeta =
+  | {
+      readonly portalOnly?: false;
+      readonly rest: RestDoorMeta;
+      readonly mcp: McpDoorMeta;
+      readonly scope: ApiScope;
+      readonly inputSchema?: z.ZodType;
+    }
+  | {
+      readonly portalOnly: true;
+      readonly reason: string;
+    };
+
+export interface TrpcContext {
+  readonly spaceDb: SpaceDb;
+  readonly jobTransport: JobTransport;
+  readonly principal: SpacePrincipal | null;
+  readonly authFailureStatus?: 401 | 503;
+  readonly authFailureMessage?: string;
+  readonly correlationId: string;
+}
+
+const t = initTRPC
+  .context<TrpcContext>()
+  .meta<DoorMeta>()
+  .create({
+    transformer: superjson,
+    errorFormatter({ shape, error, ctx }) {
+      const correlationId =
+        ctx?.correlationId ??
+        currentRequestContext()?.correlationId ??
+        "unknown";
+      if (error.code === "INTERNAL_SERVER_ERROR") {
+        logError("trpc.internal_error", {
+          correlationId,
+          message: error.message,
+        });
+        return {
+          ...shape,
+          message: "Internal server error",
+          data: {
+            code: shape.data.code,
+            httpStatus: 500,
+            correlationId,
+          },
+        };
+      }
+      return {
+        ...shape,
+        data: {
+          code: shape.data.code,
+          httpStatus: shape.data.httpStatus,
+          correlationId,
+        },
+      };
+    },
+  });
+
+export const createTRPCRouter = t.router;
+export const createCallerFactory = t.createCallerFactory;
+export const publicProcedure = t.procedure;
+
+export function scopedProcedure(requiredScope: ApiScope) {
+  return t.procedure.use(async ({ ctx, next }) => {
+    if (ctx.principal === null) {
+      if (ctx.authFailureStatus === 503) {
+        throw new TRPCError({
+          code: "SERVICE_UNAVAILABLE",
+          message:
+            ctx.authFailureMessage ?? "Authentication service unavailable",
+        });
+      }
+      throw new TRPCError({
+        code: "UNAUTHORIZED",
+        message: ctx.authFailureMessage ?? "Unauthorized",
+      });
+    }
+    if (!principalHasScope(ctx.principal, requiredScope)) {
+      throw new TRPCError({
+        code: "FORBIDDEN",
+        message: `Missing required scope: ${requiredScope}`,
+      });
+    }
+    return next({
+      ctx: {
+        ...ctx,
+        principal: ctx.principal,
+      },
+    });
+  });
+}

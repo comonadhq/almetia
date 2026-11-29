@@ -1,0 +1,188 @@
+import { TRPCError } from "@trpc/server";
+import { type Context, Hono } from "hono";
+import { inspectDoorInventory, resolveDoorCaller } from "../api/registry";
+import type { PrincipalResolver } from "../auth/jwks";
+import type { SpaceDb } from "@almetia/db";
+import type { JobTransport } from "@almetia/jobs";
+import { currentRequestContext, logError } from "@almetia/logger";
+import { createCallerFactory } from "../trpc/init";
+import type { AppRouter } from "../trpc/router";
+
+function httpStatusForTrpc(
+  code: TRPCError["code"],
+): 400 | 401 | 403 | 404 | 429 | 500 | 503 {
+  switch (code) {
+    case "BAD_REQUEST":
+      return 400;
+    case "UNAUTHORIZED":
+      return 401;
+    case "FORBIDDEN":
+      return 403;
+    case "NOT_FOUND":
+      return 404;
+    case "TOO_MANY_REQUESTS":
+      return 429;
+    case "SERVICE_UNAVAILABLE":
+      return 503;
+    default:
+      return 500;
+  }
+}
+
+export function buildOpenApiDocument(
+  router: AppRouter,
+): Record<string, unknown> {
+  const { exposed } = inspectDoorInventory(router);
+  const paths: Record<string, Record<string, unknown>> = {};
+
+  for (const door of exposed) {
+    const method = door.rest.method.toLowerCase();
+    const existing = paths[door.rest.path] ?? {};
+    existing[method] = {
+      operationId: door.mcp.tool,
+      summary: door.mcp.title,
+      description: door.mcp.description,
+      "x-almetia-scope": door.scope,
+      responses: {
+        "200": { description: "Success" },
+        "400": { description: "Validation error" },
+        "401": { description: "Unauthorized" },
+        "403": { description: "Forbidden" },
+        "429": { description: "Rate limited" },
+        "500": { description: "Internal server error" },
+      },
+    };
+    paths[door.rest.path] = existing;
+  }
+
+  return {
+    openapi: "3.1.0",
+    info: { title: "Almetia API", version: "0.1.0" },
+    paths,
+  };
+}
+
+export function createRestApp(
+  router: AppRouter,
+  spaceDb: SpaceDb,
+  jobTransport: JobTransport,
+  resolver: PrincipalResolver,
+): Hono {
+  const restApp = new Hono();
+  const createCaller = createCallerFactory(router);
+  const { exposed } = inspectDoorInventory(router);
+
+  restApp.get("/openapi.json", (c) => c.json(buildOpenApiDocument(router)));
+
+  for (const door of exposed) {
+    const handler = async (c: Context) => {
+      const correlationId = currentRequestContext()?.correlationId ?? "unknown";
+      const auth = await resolver.resolvePrincipal(
+        c.req.header("authorization"),
+      );
+      if (!auth.ok) {
+        return c.json(
+          {
+            error: auth.failure.kind,
+            message: auth.failure.message,
+            correlationId,
+          },
+          auth.failure.status,
+        );
+      }
+
+      let rawInput: unknown = undefined;
+      if (door.rest.method === "GET" || door.rest.method === "DELETE") {
+        const query = c.req.query();
+        rawInput = Object.keys(query).length > 0 ? query : {};
+      } else {
+        try {
+          rawInput = await c.req.json();
+        } catch {
+          return c.json(
+            {
+              error: "bad_request",
+              message: "Malformed JSON body",
+              correlationId,
+            },
+            400,
+          );
+        }
+      }
+
+      const caller = createCaller({
+        spaceDb,
+        jobTransport,
+        principal: auth.principal,
+        correlationId,
+      });
+      const fn = resolveDoorCaller(caller, door.path);
+      if (fn === null) {
+        return c.json(
+          {
+            error: "internal_error",
+            message: "Internal server error",
+            correlationId,
+          },
+          500,
+        );
+      }
+
+      try {
+        const data = await fn(rawInput);
+        return c.json(data, 200);
+      } catch (err) {
+        if (err instanceof TRPCError) {
+          const status = httpStatusForTrpc(err.code);
+          const safeMessage =
+            status === 500 ? "Internal server error" : err.message;
+          if (status === 500) {
+            logError("rest.internal_error", {
+              correlationId,
+              path: door.path,
+              error: err.message,
+            });
+          }
+          return c.json(
+            {
+              error: err.code.toLowerCase(),
+              message: safeMessage,
+              correlationId,
+            },
+            status,
+          );
+        }
+        logError("rest.unhandled_defect", {
+          correlationId,
+          path: door.path,
+          error: err instanceof Error ? err.message : "unknown",
+        });
+        return c.json(
+          {
+            error: "internal_error",
+            message: "Internal server error",
+            correlationId,
+          },
+          500,
+        );
+      }
+    };
+
+    switch (door.rest.method) {
+      case "GET":
+        restApp.get(door.rest.path, handler);
+        break;
+      case "POST":
+        restApp.post(door.rest.path, handler);
+        break;
+      case "PATCH":
+        restApp.patch(door.rest.path, handler);
+        break;
+      case "DELETE":
+        restApp.delete(door.rest.path, handler);
+        break;
+    }
+  }
+
+  return restApp;
+}

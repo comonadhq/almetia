@@ -1,0 +1,150 @@
+import { randomUUID } from "node:crypto";
+import type { SpaceDb } from "@almetia/db";
+import { createNoopJobTransport, type JobTransport } from "@almetia/jobs";
+import {
+  CORRELATION_ID_HEADER,
+  type DoorVia,
+  logError,
+  runWithRequestContext,
+} from "@almetia/logger";
+import { fetchRequestHandler } from "@trpc/server/adapters/fetch";
+import { Hono } from "hono";
+import { cors } from "hono/cors";
+import {
+  createPrincipalResolver,
+  Es256JwksVerifier,
+  type JwksResolverOptions,
+} from "./auth/jwks";
+import { createMcpApp } from "./mcp/server";
+import { createOAuthApps } from "./oauth/router";
+import { createInMemoryRateLimiter, type RateLimitOptions } from "./rate-limit";
+import { createRestApp } from "./rest/router";
+import { appRouter, type AppRouter } from "./trpc/router";
+
+export interface CreateApiAppOptions {
+  readonly spaceDb: SpaceDb;
+  readonly jwks: JwksResolverOptions;
+  readonly issuerBaseUrl?: string;
+  readonly jobTransport?: JobTransport;
+  readonly rateLimit?: RateLimitOptions;
+  readonly router?: AppRouter;
+  readonly corsOrigins?: string[];
+}
+
+function viaForPath(pathname: string): DoorVia | null {
+  if (pathname.startsWith("/trpc")) return "portal";
+  if (pathname.startsWith("/v1")) return "rest";
+  if (pathname.startsWith("/mcp")) return "mcp";
+  return null;
+}
+
+export function createApiApp(options: CreateApiAppOptions): Hono {
+  const app = new Hono();
+  const router = options.router ?? appRouter;
+  const jobTransport = options.jobTransport ?? createNoopJobTransport();
+  const issuerBaseUrl = options.issuerBaseUrl ?? "http://localhost:3602";
+  const jwksVerifier = new Es256JwksVerifier(options.jwks);
+  const resolver = createPrincipalResolver(options.spaceDb, jwksVerifier);
+
+  app.use(
+    "*",
+    cors({
+      origin: options.corsOrigins ?? ["http://localhost:3601"],
+      allowHeaders: [
+        "Authorization",
+        "Content-Type",
+        CORRELATION_ID_HEADER,
+        "Mcp-Session-Id",
+      ],
+      allowMethods: ["GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"],
+      credentials: true,
+    }),
+  );
+
+  app.use("*", async (c, next) => {
+    const correlationId = c.req.header(CORRELATION_ID_HEADER) ?? randomUUID();
+    c.header(CORRELATION_ID_HEADER, correlationId);
+    const via = viaForPath(c.req.path);
+    if (via === null) {
+      await next();
+      return;
+    }
+    await runWithRequestContext({ correlationId, via }, () => next());
+  });
+
+  const rateLimiter = createInMemoryRateLimiter(
+    options.rateLimit ?? { windowMs: 60_000, maxRequests: 120 },
+  );
+  app.use("/trpc/*", rateLimiter);
+  app.use("/v1/*", rateLimiter);
+  app.use("/mcp", rateLimiter);
+  app.use("/mcp/*", rateLimiter);
+
+  app.get("/health", (c) => c.json({ service: "almetia-api", status: "ok" }));
+
+  const { wellKnownApp, oauthApp } = createOAuthApps(
+    options.spaceDb,
+    resolver,
+    issuerBaseUrl,
+  );
+  app.route("/.well-known", wellKnownApp);
+  app.route("/oauth", oauthApp);
+
+  const restApp = createRestApp(
+    router,
+    options.spaceDb,
+    jobTransport,
+    resolver,
+  );
+  app.route("/v1", restApp);
+
+  const mcpApp = createMcpApp(router, options.spaceDb, jobTransport, resolver);
+  app.route("/mcp", mcpApp);
+
+  app.all("/trpc/*", async (c) => {
+    const correlationId =
+      c.res.headers.get(CORRELATION_ID_HEADER) ?? randomUUID();
+    const auth = await resolver.resolvePrincipal(c.req.header("authorization"));
+    return fetchRequestHandler({
+      endpoint: "/trpc",
+      req: c.req.raw,
+      router,
+      createContext: () => ({
+        spaceDb: options.spaceDb,
+        jobTransport,
+        principal: auth.ok ? auth.principal : null,
+        ...(auth.ok
+          ? {}
+          : {
+              authFailureStatus: auth.failure.status,
+              authFailureMessage: auth.failure.message,
+            }),
+        correlationId,
+      }),
+      onError: ({ error, path }) => {
+        if (error.code === "INTERNAL_SERVER_ERROR") {
+          logError("trpc.unhandled", {
+            correlationId,
+            path: path ?? "unknown",
+            error: error.message,
+          });
+        }
+      },
+    });
+  });
+
+  app.onError((err, c) => {
+    const correlationId = c.res.headers.get(CORRELATION_ID_HEADER) ?? "unknown";
+    logError("api.unhandled_error", { correlationId, error: err.message });
+    return c.json(
+      {
+        error: "internal_error",
+        message: "Internal server error",
+        correlationId,
+      },
+      500,
+    );
+  });
+
+  return app;
+}

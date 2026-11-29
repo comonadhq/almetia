@@ -1,0 +1,142 @@
+import type { SpaceDb } from "@almetia/db";
+import type { JobTransport } from "@almetia/jobs";
+import { currentRequestContext, logError } from "@almetia/logger";
+import { StreamableHTTPTransport } from "@hono/mcp";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
+import { TRPCError } from "@trpc/server";
+import { Hono } from "hono";
+import { z } from "zod";
+import { inspectDoorInventory, resolveDoorCaller } from "../api/registry";
+import { principalHasScope, type PrincipalResolver } from "../auth/jwks";
+import { createCallerFactory } from "../trpc/init";
+import type { AppRouter } from "../trpc/router";
+
+export function createMcpApp(
+  router: AppRouter,
+  spaceDb: SpaceDb,
+  jobTransport: JobTransport,
+  resolver: PrincipalResolver,
+): Hono {
+  const mcpApp = new Hono();
+  const createCaller = createCallerFactory(router);
+  const { exposed } = inspectDoorInventory(router);
+
+  mcpApp.all("/", async (c) => {
+    const correlationId = currentRequestContext()?.correlationId ?? "unknown";
+    const auth = await resolver.resolvePrincipal(c.req.header("authorization"));
+    if (!auth.ok) {
+      return c.json(
+        {
+          jsonrpc: "2.0",
+          id: null,
+          error: {
+            code: auth.failure.status === 503 ? -32003 : -32001,
+            message: auth.failure.message,
+            data: { correlationId },
+          },
+        },
+        auth.failure.status,
+      );
+    }
+
+    const server = new McpServer(
+      { name: "almetia", version: "0.1.0" },
+      {
+        instructions:
+          "Almetia MCP server. Tools are scope-filtered for the active Space. Start with space_me or documents_list.",
+      },
+    );
+
+    const caller = createCaller({
+      spaceDb,
+      jobTransport,
+      principal: auth.principal,
+      correlationId,
+    });
+
+    for (const door of exposed) {
+      if (!principalHasScope(auth.principal, door.scope)) {
+        continue;
+      }
+
+      const inputShape =
+        door.inputSchema instanceof z.ZodObject
+          ? (door.inputSchema.shape as Record<string, z.ZodType>)
+          : {};
+
+      server.registerTool(
+        door.mcp.tool,
+        {
+          title: door.mcp.title,
+          description: door.mcp.description,
+          inputSchema: inputShape,
+          annotations: {
+            readOnlyHint: door.mcp.readOnly,
+            destructiveHint: false,
+          },
+        },
+        async (args) => {
+          const fn = resolveDoorCaller(caller, door.path);
+          if (fn === null) {
+            throw new McpError(
+              ErrorCode.InternalError,
+              `Internal server error (correlationId: ${correlationId})`,
+            );
+          }
+          try {
+            const output = await fn(args);
+            return {
+              content: [
+                { type: "text" as const, text: JSON.stringify(output) },
+              ],
+            };
+          } catch (err) {
+            if (err instanceof McpError) {
+              throw err;
+            }
+            if (err instanceof TRPCError) {
+              if (err.code === "BAD_REQUEST") {
+                throw new McpError(ErrorCode.InvalidParams, err.message);
+              }
+              if (err.code === "FORBIDDEN" || err.code === "NOT_FOUND") {
+                return {
+                  content: [{ type: "text" as const, text: err.message }],
+                  isError: true,
+                };
+              }
+              logError("mcp.internal_error", {
+                correlationId,
+                tool: door.mcp.tool,
+                error: err.message,
+              });
+              throw new McpError(
+                ErrorCode.InternalError,
+                `Internal server error (correlationId: ${correlationId})`,
+              );
+            }
+            logError("mcp.unhandled_defect", {
+              correlationId,
+              tool: door.mcp.tool,
+              error: err instanceof Error ? err.message : "unknown",
+            });
+            throw new McpError(
+              ErrorCode.InternalError,
+              `Internal server error (correlationId: ${correlationId})`,
+            );
+          }
+        },
+      );
+    }
+
+    const transport = new StreamableHTTPTransport({ enableJsonResponse: true });
+    await server.connect(transport);
+    try {
+      return await transport.handleRequest(c);
+    } finally {
+      await server.close();
+    }
+  });
+
+  return mcpApp;
+}

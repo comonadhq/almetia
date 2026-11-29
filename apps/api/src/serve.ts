@@ -1,0 +1,26 @@
+import { bootSpaceDb } from "@almetia/db";
+import { logInfo } from "@almetia/logger";
+import { createApiApp } from "./app";
+
+const port = Number(process.env.ALMETIA_API_PORT ?? process.env.PORT ?? 3602);
+const databaseUrl =
+  process.env.DATABASE_URL ??
+  "postgresql://postgres:postgres@127.0.0.1:54922/postgres";
+const jwksUrl =
+  process.env.SUPABASE_JWKS_URL ??
+  "http://127.0.0.1:54921/auth/v1/.well-known/jwks.json";
+const issuerBaseUrl = process.env.ALMETIA_API_URL ?? `http://localhost:${port}`;
+
+const spaceDb = bootSpaceDb({ connectionString: databaseUrl });
+const app = createApiApp({
+  spaceDb,
+  jwks: { jwksUrl },
+  issuerBaseUrl,
+});
+
+Bun.serve({
+  port,
+  fetch: app.fetch,
+});
+
+logInfo("api.started", { port, issuerBaseUrl });
