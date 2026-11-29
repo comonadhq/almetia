@@ -1,0 +1,231 @@
+import { integer, real, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { z } from "zod";
+
+export const localDocuments = sqliteTable("documents", {
+  id: text("id").primaryKey(),
+  spaceId: text("space_id").notNull(),
+  kind: text("kind").notNull(),
+  title: text("title").notNull(),
+  author: text("author"),
+  canonicalUrl: text("canonical_url"),
+  readingStatus: text("reading_status").notNull(),
+  brainStatus: text("brain_status").notNull(),
+  fetchStatus: text("fetch_status").notNull(),
+  readingProgress: real("reading_progress").notNull().default(0),
+  syncSeq: integer("sync_seq").notNull(),
+  updatedAt: text("updated_at").notNull(),
+  deletedAt: text("deleted_at"),
+});
+
+export const localSnapshots = sqliteTable("document_snapshots", {
+  id: text("id").primaryKey(),
+  spaceId: text("space_id").notNull(),
+  documentId: text("document_id").notNull(),
+  markdownContent: text("markdown_content").notNull(),
+  extractedWith: text("extracted_with").notNull(),
+  contentHash: text("content_hash").notNull(),
+  syncSeq: integer("sync_seq").notNull(),
+  capturedAt: text("captured_at").notNull(),
+  deletedAt: text("deleted_at"),
+});
+
+export const localHighlights = sqliteTable("highlights", {
+  id: text("id").primaryKey(),
+  spaceId: text("space_id").notNull(),
+  documentId: text("document_id").notNull(),
+  text: text("text").notNull(),
+  note: text("note"),
+  color: text("color"),
+  locationStart: text("location_start"),
+  contentHash: text("content_hash").notNull(),
+  syncSeq: integer("sync_seq").notNull(),
+  updatedAt: text("updated_at").notNull(),
+  deletedAt: text("deleted_at"),
+});
+
+export const localRecallCards = sqliteTable("recall_cards", {
+  id: text("id").primaryKey(),
+  spaceId: text("space_id").notNull(),
+  highlightId: text("highlight_id"),
+  mode: text("mode").notNull(),
+  front: text("front").notNull(),
+  back: text("back"),
+  dueAt: text("due_at").notNull(),
+  reps: integer("reps").notNull().default(0),
+  muted: integer("muted").notNull().default(0),
+  syncSeq: integer("sync_seq").notNull(),
+  updatedAt: text("updated_at").notNull(),
+  deletedAt: text("deleted_at"),
+});
+
+export const localNotes = sqliteTable("notes", {
+  id: text("id").primaryKey(),
+  spaceId: text("space_id").notNull(),
+  title: text("title").notNull(),
+  slug: text("slug").notNull(),
+  bodyMarkdown: text("body_markdown").notNull(),
+  syncSeq: integer("sync_seq").notNull(),
+  updatedAt: text("updated_at").notNull(),
+  deletedAt: text("deleted_at"),
+});
+
+export const syncMeta = sqliteTable("sync_meta", {
+  key: text("key").primaryKey(),
+  value: text("value").notNull(),
+});
+
+export const SyncDocumentSchema = z.object({
+  id: z.string(),
+  spaceId: z.string(),
+  kind: z.string(),
+  title: z.string(),
+  author: z.string().nullable(),
+  canonicalUrl: z.string().nullable(),
+  readingStatus: z.string(),
+  brainStatus: z.string(),
+  fetchStatus: z.string(),
+  readingProgress: z.number(),
+  syncSeq: z.number().int().nonnegative(),
+  updatedAt: z.string(),
+  deletedAt: z.string().nullable(),
+});
+
+export const SyncSnapshotSchema = z.object({
+  id: z.string(),
+  spaceId: z.string(),
+  documentId: z.string(),
+  markdownContent: z.string(),
+  extractedWith: z.string(),
+  contentHash: z.string(),
+  syncSeq: z.number().int().nonnegative(),
+  capturedAt: z.string(),
+  deletedAt: z.string().nullable(),
+});
+
+export const SyncHighlightSchema = z.object({
+  id: z.string(),
+  spaceId: z.string(),
+  documentId: z.string(),
+  text: z.string(),
+  note: z.string().nullable(),
+  color: z.string().nullable(),
+  locationStart: z.string().nullable(),
+  contentHash: z.string(),
+  syncSeq: z.number().int().nonnegative(),
+  updatedAt: z.string(),
+  deletedAt: z.string().nullable(),
+});
+
+export const SyncRecallCardSchema = z.object({
+  id: z.string(),
+  spaceId: z.string(),
+  highlightId: z.string().nullable(),
+  mode: z.string(),
+  front: z.string(),
+  back: z.string().nullable(),
+  dueAt: z.string(),
+  reps: z.number().int().nonnegative(),
+  muted: z.boolean(),
+  syncSeq: z.number().int().nonnegative(),
+  updatedAt: z.string(),
+  deletedAt: z.string().nullable(),
+});
+
+export const SyncNoteSchema = z.object({
+  id: z.string(),
+  spaceId: z.string(),
+  title: z.string(),
+  slug: z.string(),
+  bodyMarkdown: z.string(),
+  syncSeq: z.number().int().nonnegative(),
+  updatedAt: z.string(),
+  deletedAt: z.string().nullable(),
+});
+
+export const SyncDeltaPayloadSchema = z.object({
+  cursorSeq: z.number().int().nonnegative(),
+  hasMore: z.boolean(),
+  documents: z.array(SyncDocumentSchema),
+  snapshots: z.array(SyncSnapshotSchema),
+  highlights: z.array(SyncHighlightSchema),
+  recallCards: z.array(SyncRecallCardSchema),
+  notes: z.array(SyncNoteSchema),
+});
+export type SyncDeltaPayload = z.infer<typeof SyncDeltaPayloadSchema>;
+
+export const LOCAL_SQLITE_DDL = `
+create table if not exists documents (
+  id text primary key,
+  space_id text not null,
+  kind text not null,
+  title text not null,
+  author text,
+  canonical_url text,
+  reading_status text not null,
+  brain_status text not null,
+  fetch_status text not null,
+  reading_progress real not null default 0,
+  sync_seq integer not null,
+  updated_at text not null,
+  deleted_at text
+);
+create index if not exists documents_space_seq_idx on documents (space_id, sync_seq);
+
+create table if not exists document_snapshots (
+  id text primary key,
+  space_id text not null,
+  document_id text not null,
+  markdown_content text not null,
+  extracted_with text not null,
+  content_hash text not null,
+  sync_seq integer not null,
+  captured_at text not null,
+  deleted_at text
+);
+
+create table if not exists highlights (
+  id text primary key,
+  space_id text not null,
+  document_id text not null,
+  text text not null,
+  note text,
+  color text,
+  location_start text,
+  content_hash text not null,
+  sync_seq integer not null,
+  updated_at text not null,
+  deleted_at text
+);
+create index if not exists highlights_doc_idx on highlights (document_id);
+
+create table if not exists recall_cards (
+  id text primary key,
+  space_id text not null,
+  highlight_id text,
+  mode text not null,
+  front text not null,
+  back text,
+  due_at text not null,
+  reps integer not null default 0,
+  muted integer not null default 0,
+  sync_seq integer not null,
+  updated_at text not null,
+  deleted_at text
+);
+
+create table if not exists notes (
+  id text primary key,
+  space_id text not null,
+  title text not null,
+  slug text not null,
+  body_markdown text not null,
+  sync_seq integer not null,
+  updated_at text not null,
+  deleted_at text
+);
+
+create table if not exists sync_meta (
+  key text primary key,
+  value text not null
+);
+`;

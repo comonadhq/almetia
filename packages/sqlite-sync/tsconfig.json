@@ -1,0 +1,4 @@
+{
+  "extends": "@almetia/tsconfig/base.json",
+  "include": ["src/**/*.ts"]
+}
