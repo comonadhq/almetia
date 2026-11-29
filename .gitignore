@@ -1,0 +1,12 @@
+node_modules
+.turbo
+.next
+dist
+out
+.env
+.env.local
+.env.*.local
+*.tsbuildinfo
+.DS_Store
+packages/supabase/supabase/.temp
+packages/supabase/supabase/.branches

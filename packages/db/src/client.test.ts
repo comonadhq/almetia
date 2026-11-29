@@ -1,0 +1,112 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { eq, sql } from "drizzle-orm";
+import { bootSpaceDb, type SpaceDb, withSpaceTransaction } from "./client";
+import { documents, spaces } from "./schema/index.generated";
+
+const DB_URL =
+  process.env.ALMETIA_TEST_DATABASE_URL ??
+  "postgresql://postgres:postgres@127.0.0.1:54922/postgres";
+
+const USER_A = "aaaa1111-1111-4111-8111-111111111111";
+const USER_B = "bbbb2222-2222-4222-8222-222222222222";
+
+describe("withSpaceTransaction", () => {
+  let spaceDb: SpaceDb;
+  let spaceAId = "";
+
+  beforeAll(async () => {
+    spaceDb = bootSpaceDb({ connectionString: DB_URL, max: 2 });
+    await spaceDb.client`
+      insert into auth.users (id, email)
+      values (${USER_A}, 'db-a@almetia.test'), (${USER_B}, 'db-b@almetia.test')
+      on conflict (id) do nothing
+    `;
+    const rows = await spaceDb.db
+      .select({ id: spaces.id })
+      .from(spaces)
+      .where(eq(spaces.ownerId, USER_A));
+    const first = rows[0];
+    if (first === undefined) throw new Error("Expected Space for USER_A");
+    spaceAId = first.id;
+  });
+
+  afterAll(async () => {
+    await spaceDb.client`delete from auth.users where id in (${USER_A}, ${USER_B})`;
+    await spaceDb.close();
+  });
+
+  test("enforces Space RLS inside transaction and resets session state on next checkout", async () => {
+    const inserted = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_A, role: "authenticated" },
+      async (tx) => {
+        const rows = await tx
+          .insert(documents)
+          .values({
+            spaceId: spaceAId,
+            kind: "web",
+            title: "Metis Essay",
+            readingStatus: "inbox",
+            brainStatus: "none",
+            fetchStatus: "ready",
+          })
+          .returning({ id: documents.id });
+        return rows[0];
+      },
+    );
+    expect(inserted?.id).toBeDefined();
+
+    const bobRows = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_B, role: "authenticated" },
+      async (tx) => tx.select({ id: documents.id }).from(documents),
+    );
+    expect(bobRows).toEqual([]);
+
+    const [roleCheck] = await spaceDb.client<
+      { role: string; claims: string }[]
+    >`
+      select current_user as role, coalesce(current_setting('request.jwt.claims', true), '') as claims
+    `;
+    expect(roleCheck?.role).toBe("postgres");
+    expect(roleCheck?.claims).toBe("");
+  });
+
+  test("rolls back partial writes when callback throws", async () => {
+    const beforeCount = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_A, role: "authenticated" },
+      async (tx) =>
+        (await tx.select({ id: documents.id }).from(documents)).length,
+    );
+
+    await expect(
+      withSpaceTransaction(
+        spaceDb,
+        { userId: USER_A, role: "authenticated" },
+        async (tx) => {
+          await tx.insert(documents).values({
+            spaceId: spaceAId,
+            kind: "web",
+            title: "Should Roll Back",
+          });
+          throw new Error("boom");
+        },
+      ),
+    ).rejects.toThrow("boom");
+
+    const afterCount = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_A, role: "authenticated" },
+      async (tx) =>
+        (await tx.select({ id: documents.id }).from(documents)).length,
+    );
+    expect(afterCount).toBe(beforeCount);
+
+    const [claimCheck] = await spaceDb.client<{ sub: string }[]>`
+      select coalesce(current_setting('request.jwt.claim.sub', true), '') as sub
+    `;
+    expect(claimCheck?.sub).toBe("");
+    await spaceDb.db.execute(sql`select 1`);
+  });
+});

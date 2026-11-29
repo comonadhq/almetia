@@ -4,7 +4,7 @@ tier: programme
 status: active
 home: repo
 tracker: none
-delegate: off
+delegate: on
 checkpoints: report
 owner-gates: [production merge, hosted migration, money, legal, accounts, secrets, client messages, destructive resets]
 execute: none
