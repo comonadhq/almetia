@@ -34,6 +34,7 @@
       "drizzle-kit": "0.31.11",
       "drizzle-orm": "0.45.4",
       "effect": "3.21.2",
+      "electron": "35.2.0",
       "hono": "4.13.13",
       "hono-rate-limiter": "0.5.3",
       "jose": "6.2.12",
@@ -71,6 +72,7 @@
     "supabase:start": "supabase start --workdir packages/supabase",
     "supabase:stop": "supabase stop --workdir packages/supabase",
     "supabase:reset": "supabase db reset --workdir packages/supabase",
+    "test:e2e:m1": "bun test tooling/e2e/m1.test.ts",
     "test:pgtap": "supabase test db --workdir packages/supabase",
     "test": "bun tooling/gates.ts \"turbo test=turbo run test --continue\" \"pgtap=bun run test:pgtap\" \"schema drift=bun run schema:drift\" \"boundaries=bun run boundaries:check\"",
     "typecheck": "turbo run typecheck"

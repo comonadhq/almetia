@@ -3,6 +3,9 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
+  "exports": {
+    "./documents": "./src/trigger/documents.ts"
+  },
   "scripts": {
     "deploy": "trigger.dev deploy",
     "dev": "trigger.dev dev",
