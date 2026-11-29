@@ -1,6 +1,11 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
-import { parseInboundNewsletter } from "@almetia/connectors";
+import {
+  extractInboxSlugFromRecipients,
+  type InboundNewsletterPayload,
+  parseInboundNewsletter,
+} from "@almetia/connectors";
 import type { SpaceDb } from "@almetia/db";
+import { logError } from "@almetia/logger";
 import {
   makeSpaceDbLayer,
   runDomainEffect,
@@ -8,7 +13,73 @@ import {
 } from "@almetia/runtime";
 import { Effect } from "effect";
 import { Hono } from "hono";
+import { z } from "zod";
 import { persistImportBatch } from "../services/ingestion";
+
+const SVIX_MAX_SKEW_SECONDS = 300;
+const RESEND_RECEIVING_BASE_URL = "https://api.resend.com/emails/receiving";
+
+export interface SvixHeaders {
+  readonly id: string | undefined;
+  readonly timestamp: string | undefined;
+  readonly signature: string | undefined;
+}
+
+const ResendEventEnvelopeSchema = z.object({
+  type: z.string().min(1),
+  created_at: z.string().optional(),
+  data: z.unknown(),
+});
+
+const RecipientsFieldSchema = z.union([
+  z.string().min(1),
+  z.array(z.string().min(1)),
+]);
+
+const ResendEmailReceivedDataSchema = z.object({
+  email_id: z.string().min(1),
+  from: z.string().min(1),
+  to: RecipientsFieldSchema,
+  cc: z.array(z.string()).optional(),
+  bcc: z.array(z.string()).optional(),
+  received_for: z.array(z.string()).optional(),
+  subject: z.string().nullable().optional(),
+  html: z.string().nullable().optional(),
+  text: z.string().nullable().optional(),
+  message_id: z.string().nullable().optional(),
+  created_at: z.string().nullable().optional(),
+});
+
+export const ResendReceivedEmailSchema = z.object({
+  id: z.string().min(1),
+  from: z.string().min(1).optional(),
+  to: RecipientsFieldSchema.optional(),
+  cc: z.array(z.string()).optional(),
+  bcc: z.array(z.string()).optional(),
+  received_for: z.array(z.string()).optional(),
+  subject: z.string().nullable().optional(),
+  html: z.string().nullable().optional(),
+  text: z.string().nullable().optional(),
+  message_id: z.string().nullable().optional(),
+  created_at: z.string().nullable().optional(),
+});
+export type ResendReceivedEmail = z.infer<typeof ResendReceivedEmailSchema>;
+
+export type FetchReceivedEmailFn = (
+  emailId: string,
+) => Promise<ResendReceivedEmail>;
+
+export interface InboundWebhookOptions {
+  readonly webhookSecret?: string | undefined;
+  readonly resendApiKey?: string | undefined;
+  readonly fetchReceivedEmail?: FetchReceivedEmailFn | undefined;
+  readonly nowMs?: (() => number) | undefined;
+}
+
+interface SpaceOwnerRow {
+  readonly id: string;
+  readonly owner_id: string;
+}
 
 export function verifyWebhookHmac(
   rawBody: string,
@@ -28,14 +99,107 @@ export function verifyWebhookHmac(
   return timingSafeEqual(a, b);
 }
 
+export function verifySvixSignature(
+  rawBody: string,
+  headers: SvixHeaders,
+  secret: string,
+  nowMs = Date.now(),
+): boolean {
+  const svixId = headers.id?.trim();
+  const svixTimestamp = headers.timestamp?.trim();
+  const svixSignature = headers.signature?.trim();
+  if (!svixId || !svixTimestamp || !svixSignature) {
+    return false;
+  }
+  if (!/^\d+$/.test(svixTimestamp)) {
+    return false;
+  }
+  const timestampSec = Number.parseInt(svixTimestamp, 10);
+  const nowSec = Math.floor(nowMs / 1000);
+  if (Math.abs(nowSec - timestampSec) > SVIX_MAX_SKEW_SECONDS) {
+    return false;
+  }
+
+  const keyMaterial = secret.trim().replace(/^whsec_/, "");
+  const keyBytes = Buffer.from(keyMaterial, "base64");
+  if (keyBytes.length === 0) {
+    return false;
+  }
+
+  const expected = createHmac("sha256", keyBytes)
+    .update(`${svixId}.${svixTimestamp}.${rawBody}`, "utf8")
+    .digest("base64");
+  const expectedBuf = Buffer.from(expected, "utf8");
+
+  for (const token of svixSignature.split(/\s+/)) {
+    if (!token.startsWith("v1,")) continue;
+    const candidateBuf = Buffer.from(token.slice(3), "utf8");
+    if (
+      candidateBuf.length === expectedBuf.length &&
+      timingSafeEqual(expectedBuf, candidateBuf)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function collectRecipients(parts: {
+  readonly to?: string | readonly string[] | undefined;
+  readonly cc?: readonly string[] | undefined;
+  readonly bcc?: readonly string[] | undefined;
+  readonly received_for?: readonly string[] | undefined;
+}): string[] {
+  const out: string[] = [];
+  if (typeof parts.to === "string") out.push(parts.to);
+  else if (parts.to) out.push(...parts.to);
+  if (parts.cc) out.push(...parts.cc);
+  if (parts.bcc) out.push(...parts.bcc);
+  if (parts.received_for) out.push(...parts.received_for);
+  return out;
+}
+
+async function fetchResendReceivedEmail(
+  emailId: string,
+  apiKey: string,
+): Promise<ResendReceivedEmail> {
+  const response = await fetch(
+    `${RESEND_RECEIVING_BASE_URL}/${encodeURIComponent(emailId)}`,
+    {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        Accept: "application/json",
+      },
+    },
+  );
+  if (!response.ok) {
+    throw new Error(
+      `Resend Receiving API returned HTTP ${String(response.status)}`,
+    );
+  }
+  const body: unknown = await response.json();
+  return ResendReceivedEmailSchema.parse(body);
+}
+
+async function lookupSpaceBySlug(
+  spaceDb: SpaceDb,
+  inboxSlug: string,
+): Promise<SpaceOwnerRow | null> {
+  const spaceRows = await spaceDb.client<SpaceOwnerRow[]>`
+    select id, owner_id from public.spaces where inbox_slug = ${inboxSlug} limit 1
+  `;
+  return spaceRows[0] ?? null;
+}
+
 export function createInboundWebhookApp(
   spaceDb: SpaceDb,
-  webhookSecret?: string,
+  options: InboundWebhookOptions = {},
 ): Hono {
   const app = new Hono();
 
   app.post("/resend/inbound", async (c) => {
-    const secret = webhookSecret ?? process.env.RESEND_WEBHOOK_SECRET;
+    const secret = options.webhookSecret ?? process.env.RESEND_WEBHOOK_SECRET;
     if (!secret || secret.trim().length === 0) {
       return c.json(
         {
@@ -47,8 +211,28 @@ export function createInboundWebhookApp(
     }
 
     const rawBody = await c.req.text();
-    const signature = c.req.header("x-almetia-webhook-signature");
-    if (!verifyWebhookHmac(rawBody, signature, secret)) {
+    const svixHeaders: SvixHeaders = {
+      id: c.req.header("svix-id"),
+      timestamp: c.req.header("svix-timestamp"),
+      signature: c.req.header("svix-signature"),
+    };
+    const hasSvixHeader = Boolean(
+      svixHeaders.id || svixHeaders.timestamp || svixHeaders.signature,
+    );
+    const isVerified = hasSvixHeader
+      ? verifySvixSignature(
+          rawBody,
+          svixHeaders,
+          secret,
+          (options.nowMs ?? Date.now)(),
+        )
+      : verifyWebhookHmac(
+          rawBody,
+          c.req.header("x-almetia-webhook-signature"),
+          secret,
+        );
+
+    if (!isVerified) {
       return c.json(
         { error: "unauthorized", message: "Invalid webhook signature" },
         401,
@@ -62,9 +246,107 @@ export function createInboundWebhookApp(
       return c.json({ error: "bad_request", message: "Malformed JSON" }, 400);
     }
 
+    let newsletterInput: unknown = jsonBody;
+    let targetSpace: SpaceOwnerRow | null = null;
+
+    const envelope = ResendEventEnvelopeSchema.safeParse(jsonBody);
+    if (envelope.success) {
+      if (envelope.data.type !== "email.received") {
+        return c.json({
+          ok: true,
+          ignored: true,
+          eventType: envelope.data.type,
+        });
+      }
+
+      const receivedEvent = ResendEmailReceivedDataSchema.safeParse(
+        envelope.data.data,
+      );
+      if (!receivedEvent.success) {
+        return c.json(
+          { error: "bad_request", message: "Invalid email.received payload" },
+          400,
+        );
+      }
+
+      const eventData = receivedEvent.data;
+      let recipients = collectRecipients(eventData);
+      let inboxSlug = extractInboxSlugFromRecipients(recipients);
+
+      if (inboxSlug !== null) {
+        targetSpace = await lookupSpaceBySlug(spaceDb, inboxSlug);
+        if (targetSpace === null) {
+          return c.json(
+            { error: "not_found", message: "Inbox not found" },
+            404,
+          );
+        }
+      }
+
+      const hasInlineBody = Boolean(
+        eventData.html?.trim() || eventData.text?.trim(),
+      );
+      let fetched: ResendReceivedEmail | null = null;
+
+      if (inboxSlug === null || !hasInlineBody) {
+        const apiKey = options.resendApiKey ?? process.env.RESEND_API_KEY;
+        const fetcher =
+          options.fetchReceivedEmail ??
+          (apiKey && apiKey.trim().length > 0
+            ? (emailId: string) => fetchResendReceivedEmail(emailId, apiKey)
+            : null);
+
+        if (fetcher === null) {
+          return c.json(
+            {
+              error: "webhook_unconfigured",
+              message: "Resend API key is not configured for inbound retrieval",
+            },
+            503,
+          );
+        }
+
+        try {
+          fetched = await fetcher(eventData.email_id);
+        } catch (err) {
+          logError("webhooks.resend_receive_fetch_failed", {
+            emailId: eventData.email_id,
+            error: err instanceof Error ? err.message : String(err),
+          });
+          return c.json(
+            {
+              error: "upstream_error",
+              message: "Failed to retrieve inbound email body from Resend",
+            },
+            502,
+          );
+        }
+
+        if (inboxSlug === null) {
+          recipients = [...recipients, ...collectRecipients(fetched)];
+          inboxSlug = extractInboxSlugFromRecipients(recipients);
+        }
+      }
+
+      const subject =
+        fetched?.subject?.trim() ||
+        eventData.subject?.trim() ||
+        "(Untitled newsletter)";
+      const payload: InboundNewsletterPayload = {
+        from: fetched?.from ?? eventData.from,
+        to: recipients.length > 0 ? recipients : eventData.to,
+        subject,
+        html: fetched?.html ?? eventData.html ?? null,
+        text: fetched?.text ?? eventData.text ?? null,
+        messageId: fetched?.message_id ?? eventData.message_id ?? null,
+        receivedAt: fetched?.created_at ?? eventData.created_at ?? null,
+      };
+      newsletterInput = payload;
+    }
+
     let parsed;
     try {
-      parsed = parseInboundNewsletter(jsonBody);
+      parsed = parseInboundNewsletter(newsletterInput);
     } catch (err) {
       return c.json(
         {
@@ -86,22 +368,19 @@ export function createInboundWebhookApp(
       );
     }
 
-    const spaceRows = await spaceDb.client<{ id: string; owner_id: string }[]>`
-      select id, owner_id from public.spaces where inbox_slug = ${parsed.inboxSlug} limit 1
-    `;
-    const targetSpace = spaceRows[0];
-    if (targetSpace === undefined) {
+    if (targetSpace === null) {
+      targetSpace = await lookupSpaceBySlug(spaceDb, parsed.inboxSlug);
+    }
+    if (targetSpace === null) {
       return c.json({ error: "not_found", message: "Inbox not found" }, 404);
     }
 
     const layer = makeSpaceDbLayer(spaceDb);
+    const spaceId = targetSpace.id;
+    const ownerId = targetSpace.owner_id;
     const result = await runDomainEffect(
-      withSpaceTxEffect(
-        { userId: targetSpace.owner_id, role: "authenticated" },
-        (tx) =>
-          Effect.promise(() =>
-            persistImportBatch(tx, targetSpace.id, parsed.batch),
-          ),
+      withSpaceTxEffect({ userId: ownerId, role: "authenticated" }, (tx) =>
+        Effect.promise(() => persistImportBatch(tx, spaceId, parsed.batch)),
       ),
       layer,
     );

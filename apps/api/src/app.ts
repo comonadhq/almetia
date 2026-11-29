@@ -20,7 +20,10 @@ import { createOAuthApps } from "./oauth/router";
 import { createInMemoryRateLimiter, type RateLimitOptions } from "./rate-limit";
 import { createRestApp } from "./rest/router";
 import { appRouter, type AppRouter } from "./trpc/router";
-import { createInboundWebhookApp } from "./webhooks/resend-inbound";
+import {
+  createInboundWebhookApp,
+  type FetchReceivedEmailFn,
+} from "./webhooks/resend-inbound";
 
 export interface CreateApiAppOptions {
   readonly spaceDb: SpaceDb;
@@ -31,6 +34,8 @@ export interface CreateApiAppOptions {
   readonly router?: AppRouter;
   readonly corsOrigins?: string[];
   readonly resendWebhookSecret?: string;
+  readonly resendApiKey?: string;
+  readonly fetchReceivedEmail?: FetchReceivedEmailFn;
 }
 
 function viaForPath(pathname: string): DoorVia | null {
@@ -84,10 +89,11 @@ export function createApiApp(options: CreateApiAppOptions): Hono {
 
   app.get("/health", (c) => c.json({ service: "almetia-api", status: "ok" }));
 
-  const webhookApp = createInboundWebhookApp(
-    options.spaceDb,
-    options.resendWebhookSecret,
-  );
+  const webhookApp = createInboundWebhookApp(options.spaceDb, {
+    webhookSecret: options.resendWebhookSecret,
+    resendApiKey: options.resendApiKey,
+    fetchReceivedEmail: options.fetchReceivedEmail,
+  });
   app.route("/webhooks", webhookApp);
 
   const { wellKnownApp, oauthApp } = createOAuthApps(

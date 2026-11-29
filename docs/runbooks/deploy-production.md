@@ -9,23 +9,26 @@ Domain split:
 - `app.almetia.com` -> Portal web app (`apps/app`, Vercel project `comonad/almetia-app`).
 - `almetia.com` -> Marketing site (`apps/web`, Vercel project `comonad/almetia-web`, `prj_VqnP6gsOiJoB70VNODHMPQZ56DCO`).
 - `api.almetia.com` -> Hono API (`apps/api`, Fly.io `almetia-api` under `comonad`).
-- `mail.almetia.com` -> Resend Comonad Pro (`eu-west-1`, verified).
+- `mail.almetia.com` -> Resend Comonad Pro outbound transactional email (`eu-west-1`, verified).
+- `inbox.almetia.com` -> Resend Comonad Pro inbound newsletter receiving (`eu-west-1`, `3dc1474b-85c6-4770-85d5-5ae51e53c306`).
 
 Active DNS-only (grey cloud) records in Cloudflare for `almetia.com`:
 
-| Type    | Name                     | Target                                  | Proxy    |
-| ------- | ------------------------ | --------------------------------------- | -------- |
-| `A`     | `@`                      | `216.150.1.1` (`almetia-web` on Vercel) | DNS only |
-| `CNAME` | `app`                    | `1b0d6df49f5c48d1.vercel-dns-016.com`   | DNS only |
-| `A`     | `api`                    | `66.241.124.38`                         | DNS only |
-| `AAAA`  | `api`                    | `2a09:8280:1::22d:c3e6:0`               | DNS only |
-| `CNAME` | `_acme-challenge.api`    | `api.almetia.com.9mymk2x.flydns.net`    | DNS only |
-| `TXT`   | `_fly-ownership.api`     | `app-9mymk2x`                           | DNS only |
-| `TXT`   | `resend._domainkey.mail` | Resend DKIM key (`eu-west-1`)           | DNS only |
-| `CNAME` | `rsend.mail`             | `rsend-euw1.forge.rmta.net`             | DNS only |
-| `CNAME` | `send.mail`              | `send.forge.rmta.net`                   | DNS only |
-| `TXT`   | `_dmarc`                 | `v=DMARC1; p=none;`                     | DNS only |
-| `MX`    | `mail`                   | `10 receive-euw1.forge.rmta.net`        | DNS only |
+| Type    | Name                      | Target                                  | Proxy    |
+| ------- | ------------------------- | --------------------------------------- | -------- |
+| `A`     | `@`                       | `216.150.1.1` (`almetia-web` on Vercel) | DNS only |
+| `CNAME` | `app`                     | `1b0d6df49f5c48d1.vercel-dns-016.com`   | DNS only |
+| `A`     | `api`                     | `66.241.124.38`                         | DNS only |
+| `AAAA`  | `api`                     | `2a09:8280:1::22d:c3e6:0`               | DNS only |
+| `CNAME` | `_acme-challenge.api`     | `api.almetia.com.9mymk2x.flydns.net`    | DNS only |
+| `TXT`   | `_fly-ownership.api`      | `app-9mymk2x`                           | DNS only |
+| `TXT`   | `resend._domainkey.mail`  | Resend DKIM key (`eu-west-1`)           | DNS only |
+| `CNAME` | `rsend.mail`              | `rsend-euw1.forge.rmta.net`             | DNS only |
+| `CNAME` | `send.mail`               | `send.forge.rmta.net`                   | DNS only |
+| `TXT`   | `_dmarc`                  | `v=DMARC1; p=none;`                     | DNS only |
+| `MX`    | `mail`                    | `10 receive-euw1.forge.rmta.net`        | DNS only |
+| `MX`    | `inbox`                   | `10 receive-euw1.forge.rmta.net`        | DNS only |
+| `TXT`   | `resend._domainkey.inbox` | Resend DKIM key (`eu-west-1`)           | DNS only |
 
 ## 2. Supabase (Postgres, pgvector, Auth)
 
@@ -53,7 +56,8 @@ fly secrets set -a almetia-api \
   SUPABASE_JWKS_URL="https://aagjyhdhupzruadpoaaq.supabase.co/auth/v1/.well-known/jwks.json" \
   AI_GATEWAY_API_KEY="<AI_GATEWAY_API_KEY>" \
   TRIGGER_SECRET_KEY="<TRIGGER_SECRET_KEY>" \
-  RESEND_API_KEY="<RESEND_API_KEY>"
+  RESEND_API_KEY="<RESEND_API_KEY>" \
+  RESEND_WEBHOOK_SECRET="<RESEND_WEBHOOK_SECRET>"
 fly deploy --config apps/api/fly.toml .
 fly certs add api.almetia.com -a almetia-api
 ```

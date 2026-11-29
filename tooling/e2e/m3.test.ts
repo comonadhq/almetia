@@ -183,7 +183,7 @@ describe("Almetia M3 Deep Second Brain End-to-End Journey", () => {
     // 4. Reject unsigned inbound newsletter webhook, then accept signed delivery to Space inboxSlug
     const newsletterBody = JSON.stringify({
       from: '"Evergreen Weekly" <editor@evergreen.example>',
-      to: `${inboxSlug}@mail.almetia.com`,
+      to: `${inboxSlug}@inbox.almetia.com`,
       subject: "Spaced Retrieval and Personal Knowledge Systems",
       html: "<h1>Spaced Retrieval and Personal Knowledge Systems</h1><p>Combine spaced retrieval practice with deliberate curation and feedback loops to retain complex knowledge systems.</p>",
       messageId: "<m3-newsletter-1@evergreen.example>",

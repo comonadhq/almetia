@@ -94,8 +94,8 @@ export default function PrivacyPage() {
             </li>
             <li>
               <strong className="text-foreground">Resend</strong> (EU West):
-              Transactional sign-in emails and inbound newsletter routing (
-              <code>mail.almetia.com</code>).
+              Transactional sign-in emails (<code>mail.almetia.com</code>) and
+              inbound newsletter routing (<code>inbox.almetia.com</code>).
             </li>
             <li>
               <strong className="text-foreground">Trigger.dev</strong>:

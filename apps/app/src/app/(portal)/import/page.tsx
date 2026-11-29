@@ -117,7 +117,7 @@ function NewsletterImportForm({
       const client = createApiClient();
       const result = await importNewsletter(client, {
         from: from.trim(),
-        to: "inbox@mail.almetia.com",
+        to: "inbox@inbox.almetia.com",
         subject: subject.trim(),
         html: body,
       });
@@ -137,7 +137,7 @@ function NewsletterImportForm({
         <CardTitle>Newsletter Issue Import</CardTitle>
         <CardDescription>
           Forward newsletters to your Space address on{" "}
-          <code>mail.almetia.com</code> or paste an HTML issue below. Issues
+          <code>inbox.almetia.com</code> or paste an HTML issue below. Issues
           arrive in your Triage Inbox without auto-enrolling recall.
         </CardDescription>
       </CardHeader>
