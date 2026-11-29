@@ -77,7 +77,19 @@ export function AuthCard({
             almetia.com
           </a>
           <span className="mx-2 opacity-50">·</span>
-          <span>Personal reading, recall & Second Brain</span>
+          <a
+            href="https://almetia.com/privacy"
+            className="transition-colors hover:text-foreground"
+          >
+            Privacy
+          </a>
+          <span className="mx-2 opacity-50">·</span>
+          <a
+            href="https://almetia.com/terms"
+            className="transition-colors hover:text-foreground"
+          >
+            Terms
+          </a>
         </footer>
       </div>
     </main>

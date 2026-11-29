@@ -1,0 +1,148 @@
+import type { Metadata } from "next";
+import Link from "next/link";
+import { SITE } from "@/lib/site";
+
+export const metadata: Metadata = {
+  title: "Privacy Policy",
+  description:
+    "How Almetia (Comonad) collects, stores, and protects your reading library, highlights, notes, and account data.",
+  alternates: {
+    canonical: `${SITE.url}/privacy`,
+  },
+};
+
+export default function PrivacyPage() {
+  return (
+    <article className="mx-auto max-w-3xl px-6 py-16 sm:py-20">
+      <header className="border-b border-border pb-8">
+        <p className="font-mono text-xs uppercase tracking-wider text-evergreen">
+          Legal · Updated November 29, 2026
+        </p>
+        <h1 className="mt-3 font-serif text-4xl font-medium tracking-tight text-foreground">
+          Privacy Policy
+        </h1>
+        <p className="mt-3 text-base leading-relaxed text-muted-foreground">
+          Almetia is operated by Comonad (comonad.co.uk). This policy explains
+          what data Almetia processes when you use{" "}
+          <span className="font-mono text-sm">almetia.com</span>,{" "}
+          <span className="font-mono text-sm">app.almetia.com</span>, the
+          desktop companion, the mobile app, and the API.
+        </p>
+      </header>
+
+      <div className="mt-10 space-y-8 text-sm leading-7 text-foreground/90">
+        <section className="space-y-2.5">
+          <h2 className="font-serif text-2xl font-medium text-foreground">
+            1. Data You Provide
+          </h2>
+          <p>
+            When you create an account with email or Google sign-in, we store
+            your email address and authentication identifiers in Supabase Auth
+            to provision your personal Space and private newsletter inbox slug.
+          </p>
+          <p>
+            When you import or save reading material, we store your documents,
+            cached snapshots, highlights, annotations, notes, recall schedules,
+            and embeddings inside your isolated Space protected by PostgreSQL
+            row-level security.
+          </p>
+        </section>
+
+        <section className="space-y-2.5">
+          <h2 className="font-serif text-2xl font-medium text-foreground">
+            2. Local-First &amp; Kindle Credentials
+          </h2>
+          <p>
+            Almetia never asks for or stores your Amazon password on our
+            servers. Kindle Cloud sync runs strictly inside an isolated browser
+            session on your own desktop computer, and offline caches stay in
+            local SQLite storage on your devices.
+          </p>
+        </section>
+
+        <section className="space-y-2.5">
+          <h2 className="font-serif text-2xl font-medium text-foreground">
+            3. AI Processing &amp; Zero Data Retention
+          </h2>
+          <p>
+            Enrichment summaries, vector embeddings, active recall card drafts,
+            and Ghostreader synthesis route through Vercel AI Gateway with{" "}
+            <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs">
+              zeroDataRetention: true
+            </code>
+            . Your reading library is never used to train third-party AI models.
+          </p>
+        </section>
+
+        <section className="space-y-2.5">
+          <h2 className="font-serif text-2xl font-medium text-foreground">
+            4. Subprocessors
+          </h2>
+          <ul className="list-disc space-y-1.5 pl-5 text-muted-foreground">
+            <li>
+              <strong className="text-foreground">Supabase</strong> (EU West):
+              PostgreSQL database, pgvector search, and authentication.
+            </li>
+            <li>
+              <strong className="text-foreground">Fly.io</strong> (London): API
+              runtime (<code>api.almetia.com</code>).
+            </li>
+            <li>
+              <strong className="text-foreground">Vercel</strong>: Web portal (
+              <code>app.almetia.com</code>), marketing site (
+              <code>almetia.com</code>), and AI Gateway routing.
+            </li>
+            <li>
+              <strong className="text-foreground">Resend</strong> (EU West):
+              Transactional sign-in emails and inbound newsletter routing (
+              <code>mail.almetia.com</code>).
+            </li>
+            <li>
+              <strong className="text-foreground">Trigger.dev</strong>:
+              Background document caching and enrichment tasks.
+            </li>
+          </ul>
+        </section>
+
+        <section className="space-y-2.5">
+          <h2 className="font-serif text-2xl font-medium text-foreground">
+            5. Cookies &amp; Sessions
+          </h2>
+          <p>
+            Almetia uses essential HttpOnly cookies solely to maintain your
+            signed-in session and remember your preferred sign-in method. We do
+            not sell personal data or run third-party advertising trackers.
+          </p>
+        </section>
+
+        <section className="space-y-2.5">
+          <h2 className="font-serif text-2xl font-medium text-foreground">
+            6. Export, Deletion &amp; Contact
+          </h2>
+          <p>
+            You own your library and can export your documents, highlights, and
+            notes through our REST API or MCP server at any time. To request
+            account deletion or ask privacy questions, email{" "}
+            <a
+              href="mailto:support@comonad.co.uk"
+              className="text-primary underline underline-offset-4"
+            >
+              support@comonad.co.uk
+            </a>
+            .
+          </p>
+        </section>
+
+        <div className="border-t border-border pt-6 text-xs text-muted-foreground">
+          <Link href="/" className="text-primary hover:underline">
+            Back to Almetia
+          </Link>
+          <span className="mx-2">·</span>
+          <Link href="/terms" className="text-primary hover:underline">
+            Terms of Service
+          </Link>
+        </div>
+      </div>
+    </article>
+  );
+}
