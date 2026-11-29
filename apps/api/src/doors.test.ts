@@ -110,6 +110,25 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
     expect(saved.document.brainStatus).toBe("none");
     expect(saved.jobQueued).toBe(true);
 
+    const repeatSaveResp = await app.request("/v1/documents/save-url", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt1}`,
+      },
+      body: JSON.stringify({
+        url: "https://almetia.com/notes/metis",
+        title: "On Metis",
+      }),
+    });
+    expect(repeatSaveResp.status).toBe(200);
+    const repeatSaved = (await repeatSaveResp.json()) as {
+      document: { id: string };
+      deduplicated?: boolean;
+    };
+    expect(repeatSaved.document.id).toBe(saved.document.id);
+    expect(repeatSaved.deduplicated).toBe(true);
+
     // Read back via REST /v1
     const restDocsResp = await app.request(
       "/v1/documents?readingStatus=inbox",

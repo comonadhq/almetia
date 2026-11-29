@@ -664,7 +664,7 @@ export const appRouter = createTRPCRouter({
             { userId: ctx.principal.userId, role: "authenticated" },
             (tx) =>
               Effect.promise(async () => {
-                const rows = await tx
+                const insertedRows = await tx
                   .insert(documents)
                   .values({
                     spaceId: ctx.principal.spaceId,
@@ -675,6 +675,7 @@ export const appRouter = createTRPCRouter({
                     brainStatus: "none",
                     fetchStatus: "pending",
                   })
+                  .onConflictDoNothing()
                   .returning({
                     id: documents.id,
                     spaceId: documents.spaceId,
@@ -684,7 +685,30 @@ export const appRouter = createTRPCRouter({
                     brainStatus: documents.brainStatus,
                     fetchStatus: documents.fetchStatus,
                   });
-                return rows[0];
+                if (insertedRows[0] !== undefined) {
+                  return { document: insertedRows[0], deduplicated: false };
+                }
+                const existingRows = await tx
+                  .select({
+                    id: documents.id,
+                    spaceId: documents.spaceId,
+                    title: documents.title,
+                    canonicalUrl: documents.canonicalUrl,
+                    readingStatus: documents.readingStatus,
+                    brainStatus: documents.brainStatus,
+                    fetchStatus: documents.fetchStatus,
+                  })
+                  .from(documents)
+                  .where(
+                    and(
+                      eq(documents.spaceId, ctx.principal.spaceId),
+                      eq(documents.canonicalUrl, input.url),
+                      isNull(documents.deletedAt),
+                    ),
+                  )
+                  .limit(1);
+                if (existingRows[0] === undefined) return undefined;
+                return { document: existingRows[0], deduplicated: true };
               }),
           ),
           layer,
@@ -696,16 +720,26 @@ export const appRouter = createTRPCRouter({
           });
         }
 
-        const dispatched = await Effect.runPromiseExit(
-          dispatchJob(ctx.jobTransport, "document.cache_url", {
-            spaceId: ctx.principal.spaceId,
-            documentId: inserted.value.id,
-          }),
-        );
+        const { document: savedDocument, deduplicated } = inserted.value;
+        const shouldQueueCache =
+          !deduplicated ||
+          savedDocument.fetchStatus === "pending" ||
+          savedDocument.fetchStatus === "failed";
+        let jobQueued = false;
+        if (shouldQueueCache) {
+          const dispatched = await Effect.runPromiseExit(
+            dispatchJob(ctx.jobTransport, "document.cache_url", {
+              spaceId: ctx.principal.spaceId,
+              documentId: savedDocument.id,
+            }),
+          );
+          jobQueued = dispatched._tag === "Success";
+        }
 
         return {
-          document: inserted.value,
-          jobQueued: dispatched._tag === "Success",
+          document: savedDocument,
+          jobQueued,
+          deduplicated,
         };
       }),
 
