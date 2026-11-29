@@ -1,6 +1,13 @@
 import { useRouter } from "expo-router";
 import { useState } from "react";
-import { Pressable, StyleSheet, Text, TextInput, View } from "react-native";
+import {
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
+} from "react-native";
 import { useMobileAuth } from "@/lib/auth/auth-context";
 import { sanitizeMobileOtpCode } from "@/lib/auth/secure-storage";
 import {
@@ -110,7 +117,11 @@ export default function MobileLoginScreen() {
 
   if (userEmail !== null) {
     return (
-      <View style={styles.container}>
+      <ScrollView
+        style={styles.screen}
+        contentInsetAdjustmentBehavior="automatic"
+        contentContainerStyle={styles.container}
+      >
         <View style={styles.card}>
           <Text style={styles.heading}>Signed in</Text>
           <Text style={styles.subtitle}>{userEmail}</Text>
@@ -133,12 +144,17 @@ export default function MobileLoginScreen() {
             <Text style={styles.secondaryText}>Sign out</Text>
           </Pressable>
         </View>
-      </View>
+      </ScrollView>
     );
   }
 
   return (
-    <View style={styles.container}>
+    <ScrollView
+      style={styles.screen}
+      contentInsetAdjustmentBehavior="automatic"
+      contentContainerStyle={styles.container}
+      keyboardShouldPersistTaps="handled"
+    >
       <View style={styles.card}>
         <Text style={styles.heading}>Sign in to Almetia</Text>
         <Text style={styles.subtitle}>
@@ -220,12 +236,13 @@ export default function MobileLoginScreen() {
           </Pressable>
         )}
       </View>
-    </View>
+    </ScrollView>
   );
 }
 
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: "#faf8f4", padding: 18 },
+  screen: { flex: 1, backgroundColor: "#faf8f4" },
+  container: { padding: 18 },
   card: {
     backgroundColor: "#ffffff",
     borderRadius: 14,

@@ -1,7 +1,13 @@
 import { useLocalSearchParams } from "expo-router";
 import { useShareIntentContext } from "expo-share-intent";
 import { useEffect, useState } from "react";
-import { Pressable, StyleSheet, Text, TextInput, View } from "react-native";
+import {
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+} from "react-native";
 import {
   DEFAULT_MOBILE_API_URL,
   getMobileAccessToken,
@@ -49,7 +55,12 @@ export default function ShareExtensionScreen() {
   }
 
   return (
-    <View style={styles.container}>
+    <ScrollView
+      style={styles.screen}
+      contentInsetAdjustmentBehavior="automatic"
+      contentContainerStyle={styles.container}
+      keyboardShouldPersistTaps="handled"
+    >
       <Text style={styles.label}>Shared link from Safari or app</Text>
       <TextInput
         value={text}
@@ -62,12 +73,13 @@ export default function ShareExtensionScreen() {
         <Text style={styles.buttonText}>Save to Almetia</Text>
       </Pressable>
       {status ? <Text style={styles.status}>{status}</Text> : null}
-    </View>
+    </ScrollView>
   );
 }
 
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: "#faf8f4", padding: 18, gap: 12 },
+  screen: { flex: 1, backgroundColor: "#faf8f4" },
+  container: { padding: 18, gap: 12 },
   label: { fontSize: 14, fontWeight: "600", color: "#1a1c1e" },
   input: {
     borderWidth: 1,
