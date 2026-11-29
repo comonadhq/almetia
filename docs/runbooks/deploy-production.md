@@ -12,23 +12,25 @@ Register `almetia.com` and create these records after provisioning Vercel and Fl
 
 ## 2. Supabase (Postgres, pgvector, Auth)
 
-1. Project `almetia` lives under the `Comonad` organization (`iswhagqzjryvuxzceagf`) in `eu-west-2`.
-2. Link the workspace and push the baseline migration:
+1. Project `almetia` lives under the `Comonad` organization (`iswhagqzjryvuxzceagf`) in `eu-west-2` with project ref `aagjyhdhupzruadpoaaq`.
+2. Link the workspace and push migrations:
 
 ```bash
-supabase link --workdir packages/supabase --project-ref <PROJECT_REF>
-supabase db push --workdir packages/supabase
+supabase link --workdir packages/supabase --project-ref aagjyhdhupzruadpoaaq
+supabase db push --workdir packages/supabase --remote
 ```
 
-3. Record the pooled `DATABASE_URL` and `SUPABASE_JWKS_URL` (`https://<PROJECT_REF>.supabase.co/auth/v1/.well-known/jwks.json`).
+3. JWKS URL: `https://aagjyhdhupzruadpoaaq.supabase.co/auth/v1/.well-known/jwks.json`.
 
 ## 3. Fly.io (`apps/api`, Comonad Org)
+
+Switch `fly` CLI to the Comonad Fly account (`fly auth login`) or export `FLY_API_TOKEN` for Comonad, then run:
 
 ```bash
 fly apps create almetia-api --org <COMONAD_FLY_ORG>
 fly secrets set -a almetia-api \
   DATABASE_URL="<POOLED_DATABASE_URL>" \
-  SUPABASE_JWKS_URL="https://<PROJECT_REF>.supabase.co/auth/v1/.well-known/jwks.json" \
+  SUPABASE_JWKS_URL="https://aagjyhdhupzruadpoaaq.supabase.co/auth/v1/.well-known/jwks.json" \
   AI_GATEWAY_API_KEY="<AI_GATEWAY_API_KEY>" \
   TRIGGER_SECRET_KEY="<TRIGGER_SECRET_KEY>" \
   RESEND_API_KEY="<RESEND_API_KEY>"
@@ -40,14 +42,17 @@ Verify health: `curl -fsS https://api.almetia.com/health`.
 
 ## 4. Vercel (`apps/app`, Comonad Team)
 
+Project `comonad/almetia-app` is linked to `vahaah/almetia` with `rootDirectory = apps/app`:
+
 ```bash
-vercel link --cwd apps/app --scope comonad --project almetia-app
-vercel env add NEXT_PUBLIC_API_URL production <<< "https://api.almetia.com"
-vercel deploy --prod --cwd apps/app --scope comonad
+vercel deploy --prod --scope comonad --yes
 vercel domains add app.almetia.com --scope comonad
 ```
 
-## 5. Trigger.dev v4 (`apps/tasks`)
+## 5. Trigger.dev v4 (`apps/tasks`) and EAS Mobile (`apps/mobile`)
+
+- EAS project: `@comonad/almetia` (`f9ab3218-bd3c-4bc5-821d-5913da7424cd`), Apple Team `2NXKTJVY86`, bundle `com.almetia.app`, App Group `group.com.almetia.shared`.
+- Trigger.dev deploy:
 
 ```bash
 TRIGGER_PROJECT_REF=<TRIGGER_PROJECT_REF> bun run --cwd apps/tasks deploy
