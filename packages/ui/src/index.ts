@@ -1,6 +1,7 @@
 export { Button } from "./components/button";
 export { buttonVariants } from "./components/button-variants";
 export { Input, Textarea } from "./components/input";
+export { InputOTP, InputOTPGroup, InputOTPSlot } from "./components/input-otp";
 export {
   Badge,
   Card,

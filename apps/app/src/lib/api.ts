@@ -6,6 +6,8 @@ import {
   type TriageState,
 } from "@almetia/schemas";
 import { z } from "zod";
+import { createBrowserSupabaseClient } from "./supabase/browser";
+import { readSupabasePublicEnv } from "./supabase/env";
 
 export const DEFAULT_API_BASE_URL =
   process.env.NEXT_PUBLIC_API_URL ?? "http://127.0.0.1:3602";
@@ -165,6 +167,20 @@ export function createApiClient(options?: {
   };
 }
 
+async function resolveBearerToken(client: AlmetiaApiClient): Promise<string> {
+  if (client.token.length > 0) {
+    return client.token;
+  }
+  if (typeof window === "undefined" || readSupabasePublicEnv() === null) {
+    return "";
+  }
+  const supabase = createBrowserSupabaseClient();
+  const {
+    data: { session },
+  } = await supabase.auth.getSession();
+  return session?.access_token ?? "";
+}
+
 async function requestJson<T>(
   client: AlmetiaApiClient,
   path: string,
@@ -172,8 +188,9 @@ async function requestJson<T>(
   init?: RequestInit,
 ): Promise<T> {
   const headers = new Headers(init?.headers);
-  if (client.token.length > 0) {
-    headers.set("authorization", `Bearer ${client.token}`);
+  const bearer = await resolveBearerToken(client);
+  if (bearer.length > 0) {
+    headers.set("authorization", `Bearer ${bearer}`);
   }
   if (init?.body !== undefined && !headers.has("content-type")) {
     headers.set("content-type", "application/json");

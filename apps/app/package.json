@@ -14,6 +14,8 @@
   "dependencies": {
     "@almetia/schemas": "workspace:*",
     "@almetia/ui": "workspace:*",
+    "@supabase/ssr": "catalog:",
+    "@supabase/supabase-js": "catalog:",
     "@tailwindcss/postcss": "catalog:",
     "lucide-react": "catalog:",
     "next": "catalog:",

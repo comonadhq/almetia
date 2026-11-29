@@ -1,20 +1,20 @@
 "use client";
 
-import { Button, Input } from "@almetia/ui";
+import { Button } from "@almetia/ui";
 import {
-  BookOpen,
   Brain,
   Compass,
   Inbox,
-  KeyRound,
+  LogOut,
   Sparkles,
   Upload,
+  User,
 } from "lucide-react";
 import type { Route } from "next";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useState } from "react";
-import { readStoredApiToken, writeStoredApiToken } from "@/lib/api";
+import { signOutAccount } from "@/lib/auth/sign-in";
 
 interface NavItem {
   readonly href: Route;
@@ -29,17 +29,23 @@ const NAV_ITEMS: readonly NavItem[] = [
   { href: "/import", label: "Import Sources", icon: Upload },
 ];
 
-export function AppShell({ children }: { readonly children: React.ReactNode }) {
+export function AppShell({
+  userEmail,
+  children,
+}: {
+  readonly userEmail: string | null;
+  readonly children: React.ReactNode;
+}) {
   const pathname = usePathname();
-  const [showAuth, setShowAuth] = useState(false);
-  const [tokenInput, setTokenInput] = useState(() => readStoredApiToken());
-  const [savedNotice, setSavedNotice] = useState(false);
+  const [signingOut, setSigningOut] = useState(false);
 
-  function handleSaveToken(event: React.FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    writeStoredApiToken(tokenInput);
-    setSavedNotice(true);
-    setTimeout(() => setSavedNotice(false), 1800);
+  async function handleSignOut() {
+    setSigningOut(true);
+    try {
+      await signOutAccount();
+    } finally {
+      setSigningOut(false);
+    }
   }
 
   return (
@@ -53,7 +59,9 @@ export function AppShell({ children }: { readonly children: React.ReactNode }) {
             <Compass className="size-4" />
           </span>
           <div>
-            <p className="text-base font-semibold tracking-tight">Almetia</p>
+            <p className="font-serif text-base font-semibold tracking-tight">
+              Almetia
+            </p>
             <p className="text-[11px] text-muted-foreground">
               Reading & Second Brain
             </p>
@@ -87,37 +95,36 @@ export function AppShell({ children }: { readonly children: React.ReactNode }) {
           })}
         </nav>
 
-        <div className="mt-4 border-t border-border pt-4">
-          <Button
-            variant="ghost"
-            size="sm"
-            className="w-full justify-start text-muted-foreground"
-            onClick={() => setShowAuth((prev) => !prev)}
-          >
-            <KeyRound className="size-4" />
-            <span>Space Token</span>
-          </Button>
-          {showAuth ? (
-            <form
-              onSubmit={handleSaveToken}
-              className="mt-2 flex flex-col gap-2"
-            >
-              <Input
-                type="password"
-                value={tokenInput}
-                onChange={(event) => setTokenInput(event.target.value)}
-                placeholder="Paste JWT or alm_pat_..."
-                aria-label="Space API Bearer Token"
-              />
-              <Button type="submit" size="sm" variant="secondary">
-                {savedNotice ? "Saved" : "Save Token"}
+        <div className="mt-4 space-y-2 border-t border-border pt-4">
+          {userEmail ? (
+            <>
+              <div className="flex items-center gap-2 rounded-lg bg-muted/50 px-2.5 py-2 text-xs">
+                <User className="size-3.5 shrink-0 text-evergreen" />
+                <span className="truncate text-foreground" title={userEmail}>
+                  {userEmail}
+                </span>
+              </div>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="w-full justify-start text-muted-foreground hover:text-foreground"
+                disabled={signingOut}
+                onClick={() => void handleSignOut()}
+              >
+                <LogOut className="size-4" />
+                <span>{signingOut ? "Signing out..." : "Sign out"}</span>
               </Button>
-            </form>
-          ) : null}
-          <div className="mt-3 flex items-center gap-2 px-2 text-xs text-muted-foreground">
-            <BookOpen className="size-3.5" />
-            <span>Local Space · Port 3601</span>
-          </div>
+            </>
+          ) : (
+            <Link
+              href="/login"
+              className="flex items-center gap-2 rounded-lg px-2.5 py-2 text-sm font-medium text-primary hover:bg-muted"
+            >
+              <User className="size-4" />
+              <span>Sign in</span>
+            </Link>
+          )}
         </div>
       </aside>
 
