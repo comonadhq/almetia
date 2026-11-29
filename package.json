@@ -51,6 +51,7 @@
     "format:check": "bun fmt --no-script --check --ignore-path .gitignore --ignore-path .formatignore .",
     "hooks:install": "lefthook install",
     "lint": "bun tooling/gates.ts \"oxlint=bunx --no-install oxlint --deny-warnings .\" \"manypkg=bunx --no-install manypkg check\"",
+    "parity:doors": "bun test tooling/parity/doors.test.ts",
     "schema:derive": "bun tooling/schema-derive.ts",
     "schema:drift": "bun tooling/schema-drift.ts",
     "supabase:start": "supabase start --workdir packages/supabase",

@@ -8,6 +8,9 @@
     "test": "bun test",
     "typecheck": "tsc --noEmit"
   },
+  "dependencies": {
+    "@almetia/api": "workspace:*"
+  },
   "devDependencies": {
     "@almetia/tsconfig": "workspace:*",
     "@types/bun": "catalog:",

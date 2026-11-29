@@ -59,18 +59,18 @@ Done when. A Kindle sync, a cached link promoted to `evergreen`, a `ts-fsrs` rev
 
 ### M0 Monorepo spine, Space RLS, and all-doors API run green locally
 
-State. now
+State. exited
 Demo. A signed-in user calls `/trpc`, `/v1`, and `/mcp` on the local stack while `pgTAP` proves cross-Space isolation and door parity passes.
 Proof. `bun run test && bun run parity:doors`
 Depends on. None.
 Target. 2026-12-06
 Blocks.
 - B01 Scaffold Turborepo, Bun catalog, declarative Space SQL with pgvector, derived Drizzle DB, and Effect runtime. Lane. a. Brief. done.
-- B02 Ship Hono API with tRPC v11, REST v1, stateless Streamable HTTP MCP, OAuth and PATs, and Trigger.dev v4 host. Lane. a. Depends on. B01. Brief. B02.md.
+- B02 Ship Hono API with tRPC v11, REST v1, stateless Streamable HTTP MCP, OAuth and PATs, and Trigger.dev v4 host. Lane. a. Depends on. B01. Brief. done.
 
 ### M1 Daily personal use works across Web, Electron Kindle sync, link cache, recall, and MCP
 
-State. next
+State. now
 Demo. You import Readwise data, sync Kindle through Electron, cache and promote a link, complete a `ts-fsrs` review, and search via MCP.
 Proof. `bun run test:e2e:m1`
 Depends on. M0.
