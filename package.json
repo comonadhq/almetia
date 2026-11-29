@@ -43,6 +43,7 @@
     }
   },
   "scripts": {
+    "boundaries:check": "bun tooling/boundaries.ts",
     "build": "turbo run build",
     "clean": "git clean -xdf node_modules .turbo apps/*/.turbo packages/*/.turbo tooling/.turbo",
     "dev": "turbo run dev",
@@ -56,7 +57,7 @@
     "supabase:stop": "supabase stop --workdir packages/supabase",
     "supabase:reset": "supabase db reset --workdir packages/supabase",
     "test:pgtap": "supabase test db --workdir packages/supabase",
-    "test": "bun tooling/gates.ts \"turbo test=turbo run test --continue\" \"pgtap=bun run test:pgtap\" \"schema drift=bun run schema:drift\"",
+    "test": "bun tooling/gates.ts \"turbo test=turbo run test --continue\" \"pgtap=bun run test:pgtap\" \"schema drift=bun run schema:drift\" \"boundaries=bun run boundaries:check\"",
     "typecheck": "turbo run typecheck"
   },
   "devDependencies": {
