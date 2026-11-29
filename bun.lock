@@ -295,6 +295,14 @@
       "version": "0.0.0",
       "dependencies": {
         "@almetia/api": "workspace:*",
+        "@almetia/db": "workspace:*",
+        "@almetia/desktop": "workspace:*",
+        "@almetia/domain-ai": "workspace:*",
+        "@almetia/domain-ingestion": "workspace:*",
+        "@almetia/sqlite-sync": "workspace:*",
+        "@almetia/tasks": "workspace:*",
+        "effect": "catalog:",
+        "jose": "catalog:",
       },
       "devDependencies": {
         "@almetia/tsconfig": "workspace:*",

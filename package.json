@@ -72,6 +72,7 @@
     "supabase:start": "supabase start --workdir packages/supabase",
     "supabase:stop": "supabase stop --workdir packages/supabase",
     "supabase:reset": "supabase db reset --workdir packages/supabase",
+    "test:e2e:m1": "bun test tooling/e2e/m1.test.ts",
     "test:pgtap": "supabase test db --workdir packages/supabase",
     "test": "bun tooling/gates.ts \"turbo test=turbo run test --continue\" \"pgtap=bun run test:pgtap\" \"schema drift=bun run schema:drift\" \"boundaries=bun run boundaries:check\"",
     "typecheck": "turbo run typecheck"

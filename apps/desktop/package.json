@@ -4,6 +4,9 @@
   "private": true,
   "type": "module",
   "main": "./src/main/index.ts",
+  "exports": {
+    "./companion": "./src/companion/server.ts"
+  },
   "scripts": {
     "lint": "bunx --no-install oxlint --deny-warnings .",
     "test": "bun test src",
