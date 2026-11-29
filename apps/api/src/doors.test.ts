@@ -150,7 +150,10 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
     const listBody = (await mcpListScoped.json()) as {
       result: { tools: { name: string }[] };
     };
-    expect(listBody.result.tools.map((t) => t.name)).toEqual(["space_me"]);
+    expect(listBody.result.tools.map((t) => t.name).sort()).toEqual([
+      "space_me",
+      "sync_pull",
+    ]);
 
     const mcpCallMe = await app.request("/mcp", {
       method: "POST",
@@ -190,12 +193,14 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       "/documents/triage",
       "/highlights",
       "/ingestion/kindle-clippings",
+      "/ingestion/kindle-cloud",
       "/ingestion/readwise",
       "/notes",
       "/recall/daily",
       "/recall/review",
       "/recall/upgrade",
       "/space/me",
+      "/sync/pull",
     ]);
   });
 

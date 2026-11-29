@@ -1,5 +1,7 @@
 import {
+  type CanonicalImportBatch,
   parseKindleClippings,
+  parseKindleNotebookHighlightsHtml,
   parseReadwiseCsv,
   parseReadwiseReaderV3,
   parseReadwiseV2Export,
@@ -41,6 +43,7 @@ import {
   enrollDocumentHighlightsForRecall,
   persistImportBatch,
 } from "../services/ingestion";
+import { pullSpaceDelta } from "../services/sync";
 import { createTRPCRouter, scopedProcedure } from "./init";
 
 const EmptyInputSchema = z.strictObject({});
@@ -68,6 +71,18 @@ const ImportReadwiseInputSchema = z.strictObject({
 
 const ImportKindleClippingsInputSchema = z.strictObject({
   clippingsText: z.string().min(1).max(20_000_000),
+});
+
+const ImportKindleCloudHtmlInputSchema = z.strictObject({
+  asin: z.string().min(1).max(64),
+  title: z.string().min(1).max(500),
+  author: z.string().max(250).nullable().optional(),
+  annotationsHtml: z.string().min(1).max(10_000_000),
+});
+
+const SyncPullInputSchema = z.strictObject({
+  sinceSeq: z.coerce.number().int().nonnegative().default(0),
+  limit: z.coerce.number().int().min(1).max(500).default(100),
 });
 
 const CreateHighlightInputSchema = z.strictObject({
@@ -628,6 +643,64 @@ export const appRouter = createTRPCRouter({
         }
         return result.value;
       }),
+
+    importKindleCloudHtml: scopedProcedure("documents:write")
+      .meta({
+        rest: { method: "POST", path: "/ingestion/kindle-cloud" },
+        mcp: {
+          tool: "ingestion_import_kindle_cloud",
+          title: "Import Kindle Cloud Notebook HTML",
+          description:
+            "Parses and idempotently imports Highlights from a local Kindle Cloud notebook HTML capture.",
+          readOnly: false,
+        },
+        scope: "documents:write",
+        inputSchema: ImportKindleCloudHtmlInputSchema,
+      })
+      .input(ImportKindleCloudHtmlInputSchema)
+      .mutation(async ({ ctx, input }) => {
+        const parsedHighlights = parseKindleNotebookHighlightsHtml(
+          input.annotationsHtml,
+          input.asin,
+        );
+        const batch: CanonicalImportBatch = {
+          sourceKind: "kindle_cloud",
+          sourceName: "Kindle Cloud Notebook",
+          documents: [
+            {
+              kind: "book",
+              title: input.title,
+              author: input.author ?? null,
+              canonicalUrl: null,
+              asin: input.asin,
+              externalId: `kindle:${input.asin}`,
+              readingStatus: "archived",
+              brainStatus: "evergreen",
+              tags: [],
+              htmlContent: null,
+              highlights: parsedHighlights,
+            },
+          ],
+        };
+        const layer = makeSpaceDbLayer(ctx.spaceDb);
+        const result = await runDomainEffect(
+          withSpaceTxEffect(
+            { userId: ctx.principal.userId, role: "authenticated" },
+            (tx) =>
+              Effect.promise(() =>
+                persistImportBatch(tx, ctx.principal.spaceId, batch),
+              ),
+          ),
+          layer,
+        );
+        if (!result.ok) {
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Kindle Cloud import failed",
+          });
+        }
+        return result.value;
+      }),
   }),
 
   highlights: createTRPCRouter({
@@ -985,6 +1058,48 @@ export const appRouter = createTRPCRouter({
           throw new TRPCError({
             code: "INTERNAL_SERVER_ERROR",
             message: "Second-brain search failed",
+          });
+        }
+        return result.value;
+      }),
+  }),
+
+  sync: createTRPCRouter({
+    pull: scopedProcedure("space:read")
+      .meta({
+        rest: { method: "GET", path: "/sync/pull" },
+        mcp: {
+          tool: "sync_pull",
+          title: "Pull Space Sync Delta",
+          description:
+            "Returns monotonic sync_seq deltas for Documents, Snapshots, Highlights, Recall Cards, and Notes since sinceSeq.",
+          readOnly: true,
+        },
+        scope: "space:read",
+        inputSchema: SyncPullInputSchema,
+      })
+      .input(SyncPullInputSchema.default({ sinceSeq: 0, limit: 100 }))
+      .query(async ({ ctx, input }) => {
+        const layer = makeSpaceDbLayer(ctx.spaceDb);
+        const result = await runDomainEffect(
+          withSpaceTxEffect(
+            { userId: ctx.principal.userId, role: "authenticated" },
+            (tx) =>
+              Effect.promise(() =>
+                pullSpaceDelta(
+                  tx,
+                  ctx.principal.spaceId,
+                  input.sinceSeq,
+                  input.limit,
+                ),
+              ),
+          ),
+          layer,
+        );
+        if (!result.ok) {
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Sync pull failed",
           });
         }
         return result.value;
