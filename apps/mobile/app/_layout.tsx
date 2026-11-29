@@ -1,9 +1,12 @@
 import { Stack } from "expo-router";
+import { ShareIntentProvider } from "expo-share-intent";
 import { StatusBar } from "expo-status-bar";
 
 export default function RootLayout() {
   return (
-    <>
+    <ShareIntentProvider
+      options={{ scheme: "almetia", resetOnBackground: true }}
+    >
       <StatusBar style="auto" />
       <Stack screenOptions={{ headerShown: false }}>
         <Stack.Screen name="(tabs)" />
@@ -20,6 +23,6 @@ export default function RootLayout() {
           }}
         />
       </Stack>
-    </>
+    </ShareIntentProvider>
   );
 }

@@ -55,9 +55,24 @@
       "typedRoutes": true
     },
     "plugins": [
+      "./plugins/dedupe-entitlements.cjs",
       "expo-router",
       "expo-sqlite",
       "expo-background-task",
+      [
+        "expo-share-intent",
+        {
+          "iosShareExtensionName": "ShareExtension",
+          "iosAppGroupIdentifier": "group.com.almetia.shared",
+          "iosShareExtensionBundleIdentifier": "com.almetia.app.share-extension",
+          "iosActivationRules": {
+            "NSExtensionActivationSupportsWebURLWithMaxCount": 1,
+            "NSExtensionActivationSupportsWebPageWithMaxCount": 1,
+            "NSExtensionActivationSupportsText": true
+          },
+          "androidIntentFilters": ["text/*"]
+        }
+      ],
       [
         "expo-widgets",
         {
@@ -88,6 +103,15 @@
                 {
                   "targetName": "ExpoWidgetsTarget",
                   "bundleIdentifier": "com.almetia.app.dailyrecallwidget",
+                  "entitlements": {
+                    "com.apple.security.application-groups": [
+                      "group.com.almetia.shared"
+                    ]
+                  }
+                },
+                {
+                  "targetName": "ShareExtension",
+                  "bundleIdentifier": "com.almetia.app.share-extension",
                   "entitlements": {
                     "com.apple.security.application-groups": [
                       "group.com.almetia.shared"

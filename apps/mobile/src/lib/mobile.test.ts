@@ -1,7 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { createLocalSpaceStore, openAutoSqlite } from "@almetia/sqlite-sync";
 import { queueOfflineHighlight, syncMobileSpace } from "./mobile-sync";
-import { captureSharedLink, extractSharedUrl } from "./share-capture";
+import {
+  captureSharedLink,
+  extractSharedUrl,
+  extractShareIntentText,
+} from "./share-capture";
 import { buildDailyRecallWidgetProps } from "./widget-props";
 
 describe("@almetia/mobile offline sync, share capture, and widget props", () => {
@@ -14,6 +18,19 @@ describe("@almetia/mobile offline sync, share capture, and widget props", () => 
       title: "On Metis and Craft",
     });
     expect(extractSharedUrl("plain text with no link")).toBeNull();
+    expect(
+      extractShareIntentText({
+        webUrl: "https://almetia.com/essays/metis",
+        text: null,
+        meta: { title: "On Metis" },
+      }),
+    ).toBe("On Metis https://almetia.com/essays/metis");
+    expect(
+      extractShareIntentText({
+        webUrl: null,
+        text: "Shared note https://almetia.com/note",
+      }),
+    ).toBe("Shared note https://almetia.com/note");
   });
 
   test("queues offline share and Highlight writes and flushes once on reconnect [control:mobile-outbox-flush]", async () => {

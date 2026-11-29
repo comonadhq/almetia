@@ -69,18 +69,18 @@ Demo. You import Readwise data, sync Kindle through Electron, cache and promote 
 
 ### M2 Expo mobile app adds one-tap link sharing, offline reading, and a daily recall widget
 
-State. now
+State. done
 Demo. You share a link from mobile Safari, read the cached Snapshot offline on Expo, save a Highlight, and view a Recall Card widget.
 Proof. `bun run test:e2e:m2`
 Depends on. M1.
 Target. 2027-01-10
 Blocks.
 - B07 Ship Expo mobile app (`apps/mobile`) with `expo-sqlite` sync adapter, offline Reader, Highlight capture, and Daily Recall deck. Lane. d. Brief. done.
-- B08 Provision Apple Developer App Group, EAS project binding, and native iOS Share Extension build verification. Lane. d. Depends on. B07. Brief. stub.
+- B08 Provision Apple Developer App Group, EAS project binding, and native iOS Share Extension build verification. Lane. d. Depends on. B07. Brief. done.
 
 ### M3 Deep second brain adds live related Highlights, Ghostreader cards, and extra Sources
 
-State. now
+State. done
 Demo. Reading a Document shows related Kindle Highlights in the margin, Ghostreader renders `@json-render/react` cards, and Apple Books, Kobo, and newsletters sync.
 Proof. `bun run test:e2e:m3`
 Depends on. M2.
@@ -88,8 +88,7 @@ Fog. Graph visualization library, YouTube transcript fallback, and future shared
 
 ## Not yet specified
 
-- Expo iOS Share Extension App Group identifier and EAS project binding.
-- Inbound newsletter domain DNS records (`inbox.almetia.com`) and Resend webhook secret.
+- Apple Developer Portal App Store distribution provisioning for physical TestFlight devices (`com.almetia.app`, `com.almetia.app.dailyrecallwidget`, `com.almetia.app.share-extension`).
 
 ## Premises
 

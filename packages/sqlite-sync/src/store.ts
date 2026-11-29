@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { SqliteDriver } from "./driver";
+import type { SqliteDriver } from "./expo-driver";
 import {
   LOCAL_SQLITE_DDL,
   type SyncDeltaPayload,

@@ -2,7 +2,7 @@ import {
   createLocalSpaceStore,
   type LocalSpaceStore,
   wrapExpoSqlite,
-} from "@almetia/sqlite-sync";
+} from "@almetia/sqlite-sync/mobile";
 import { openDatabaseSync } from "expo-sqlite";
 
 let singletonStore: LocalSpaceStore | null = null;

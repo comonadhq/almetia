@@ -7,6 +7,23 @@ export interface ExtractedShare {
 
 const URL_IN_TEXT_RE = /https?:\/\/[^\s<>"{}|\\^`[\]]+/i;
 
+export interface IncomingShareIntentPayload {
+  readonly webUrl?: string | null;
+  readonly text?: string | null;
+  readonly meta?: { readonly title?: string | undefined } | null;
+}
+
+export function extractShareIntentText(
+  intent: IncomingShareIntentPayload,
+): string {
+  const webUrl = intent.webUrl?.trim() ?? "";
+  if (webUrl.length > 0) {
+    const title = intent.meta?.title?.trim() ?? "";
+    return title.length > 0 ? `${title} ${webUrl}` : webUrl;
+  }
+  return intent.text?.trim() ?? "";
+}
+
 export function extractSharedUrl(rawText: string): ExtractedShare | null {
   const match = URL_IN_TEXT_RE.exec(rawText);
   if (match === null) return null;

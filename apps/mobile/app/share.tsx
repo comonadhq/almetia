@@ -1,24 +1,39 @@
 import { useLocalSearchParams } from "expo-router";
-import { useState } from "react";
+import { useShareIntentContext } from "expo-share-intent";
+import { useEffect, useState } from "react";
 import { Pressable, StyleSheet, Text, TextInput, View } from "react-native";
 import { getMobileSpaceStore } from "@/lib/local-db";
-import { captureSharedLink } from "@/lib/share-capture";
+import { captureSharedLink, extractShareIntentText } from "@/lib/share-capture";
 
 export default function ShareExtensionScreen() {
   const params = useLocalSearchParams<{ url?: string }>();
+  const { hasShareIntent, shareIntent, resetShareIntent } =
+    useShareIntentContext();
   const [text, setText] = useState(
     typeof params.url === "string" ? params.url : "",
   );
   const [status, setStatus] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!hasShareIntent) return;
+    const incoming = extractShareIntentText(shareIntent);
+    if (incoming.length > 0) {
+      setText(incoming);
+    }
+  }, [hasShareIntent, shareIntent]);
 
   async function handleSave() {
     try {
       const result = await captureSharedLink({
         rawText: text,
         store: getMobileSpaceStore(),
-        apiBaseUrl: process.env.EXPO_PUBLIC_API_URL ?? "http://127.0.0.1:3602",
+        apiBaseUrl:
+          process.env.EXPO_PUBLIC_API_URL ?? "https://api.almetia.com",
         authToken: "",
       });
+      if (hasShareIntent) {
+        resetShareIntent();
+      }
       setStatus(
         result.mode === "uploaded"
           ? `Saved ${result.url}`
