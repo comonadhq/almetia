@@ -2,6 +2,10 @@ import { useLocalSearchParams } from "expo-router";
 import { useShareIntentContext } from "expo-share-intent";
 import { useEffect, useState } from "react";
 import { Pressable, StyleSheet, Text, TextInput, View } from "react-native";
+import {
+  DEFAULT_MOBILE_API_URL,
+  getMobileAccessToken,
+} from "@/lib/auth/supabase";
 import { getMobileSpaceStore } from "@/lib/local-db";
 import { captureSharedLink, extractShareIntentText } from "@/lib/share-capture";
 
@@ -24,12 +28,12 @@ export default function ShareExtensionScreen() {
 
   async function handleSave() {
     try {
+      const authToken = await getMobileAccessToken();
       const result = await captureSharedLink({
         rawText: text,
         store: getMobileSpaceStore(),
-        apiBaseUrl:
-          process.env.EXPO_PUBLIC_API_URL ?? "https://api.almetia.com",
-        authToken: "",
+        apiBaseUrl: DEFAULT_MOBILE_API_URL,
+        authToken,
       });
       if (hasShareIntent) {
         resetShareIntent();

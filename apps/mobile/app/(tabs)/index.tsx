@@ -1,7 +1,21 @@
 import { Link } from "expo-router";
 import { useCallback, useEffect, useState } from "react";
-import { FlatList, Pressable, StyleSheet, Text, View } from "react-native";
+import {
+  FlatList,
+  Pressable,
+  RefreshControl,
+  StyleSheet,
+  Text,
+  View,
+} from "react-native";
+import { useMobileAuth } from "@/lib/auth/auth-context";
+import {
+  DEFAULT_MOBILE_API_URL,
+  getMobileAccessToken,
+} from "@/lib/auth/supabase";
 import { getMobileSpaceStore } from "@/lib/local-db";
+import { syncMobileSpace } from "@/lib/mobile-sync";
+import { dailyRecallWidget } from "../../widgets/daily-recall";
 
 interface LocalDocRow {
   readonly id: string;
@@ -12,26 +26,65 @@ interface LocalDocRow {
 }
 
 export default function LibraryScreen() {
+  const { userEmail } = useMobileAuth();
   const [docs, setDocs] = useState<readonly LocalDocRow[]>([]);
+  const [refreshing, setRefreshing] = useState(false);
+  const [syncError, setSyncError] = useState<string | null>(null);
 
   const reload = useCallback(() => {
     const store = getMobileSpaceStore();
     setDocs(store.listDocuments());
   }, []);
 
+  const handleRefresh = useCallback(async () => {
+    setRefreshing(true);
+    setSyncError(null);
+    try {
+      const token = await getMobileAccessToken();
+      if (token.length > 0) {
+        const result = await syncMobileSpace({
+          store: getMobileSpaceStore(),
+          apiBaseUrl: DEFAULT_MOBILE_API_URL,
+          authToken: token,
+        });
+        dailyRecallWidget.updateSnapshot(result.widgetProps);
+      }
+      reload();
+    } catch (err) {
+      setSyncError(err instanceof Error ? err.message : "Sync failed");
+    } finally {
+      setRefreshing(false);
+    }
+  }, [reload]);
+
   useEffect(() => {
     reload();
   }, [reload]);
 
+  useEffect(() => {
+    if (userEmail !== null) {
+      void handleRefresh();
+    }
+  }, [userEmail, handleRefresh]);
+
   return (
     <View style={styles.container}>
+      {syncError ? <Text style={styles.errorBanner}>{syncError}</Text> : null}
       <FlatList
         data={docs}
         keyExtractor={(item) => item.id}
         contentContainerStyle={styles.list}
+        refreshControl={
+          <RefreshControl
+            refreshing={refreshing}
+            onRefresh={() => void handleRefresh()}
+          />
+        }
         ListEmptyComponent={
           <Text style={styles.empty}>
-            No cached Documents yet. Share a link from Safari or pull to sync.
+            {userEmail
+              ? "No cached Documents yet. Share a link from Safari or pull to sync."
+              : "Sign in to sync your Space, or share a link from Safari to queue offline."}
           </Text>
         }
         renderItem={({ item }) => (
@@ -52,6 +105,13 @@ export default function LibraryScreen() {
 
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: "#faf8f4" },
+  errorBanner: {
+    backgroundColor: "#fee2e2",
+    color: "#991b1b",
+    paddingHorizontal: 16,
+    paddingVertical: 8,
+    fontSize: 13,
+  },
   list: { padding: 16, gap: 12 },
   card: {
     backgroundColor: "#ffffff",

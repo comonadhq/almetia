@@ -89,6 +89,8 @@ site_url = "https://app.almetia.com"
 additional_redirect_urls = [
   "https://app.almetia.com/**",
   "http://localhost:3601/**",
+  "almetia://auth/callback",
+  "almetia://**",
 ]
 
 [remotes.production.auth.email]
