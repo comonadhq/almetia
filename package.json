@@ -34,6 +34,7 @@
       "drizzle-kit": "0.31.11",
       "drizzle-orm": "0.45.4",
       "effect": "3.21.2",
+      "electron": "35.2.0",
       "hono": "4.13.13",
       "hono-rate-limiter": "0.5.3",
       "jose": "6.2.12",
