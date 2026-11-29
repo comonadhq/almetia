@@ -38,6 +38,9 @@ supabase db push --workdir packages/supabase --remote
 ```
 
 3. JWKS URL: `https://aagjyhdhupzruadpoaaq.supabase.co/auth/v1/.well-known/jwks.json`.
+4. Auth configuration (`[remotes.production.auth]` in `packages/supabase/supabase/config.toml`):
+   - `site_url = https://app.almetia.com`, 6-digit OTP (`600s` expiry), branded Almetia HTML templates, Resend SMTP (`hello@mail.almetia.com`).
+   - Google OAuth Web client in Comonad GCP project `almetia` (`dazzling-alpha-516218-m3`, published `In production`), redirect URI `https://aagjyhdhupzruadpoaaq.supabase.co/auth/v1/callback`.
 
 ## 3. Fly.io (`apps/api`, Comonad Org)
 

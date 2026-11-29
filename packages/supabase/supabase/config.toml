@@ -115,3 +115,8 @@ content_path = "./supabase/templates/magic-link.html"
 [remotes.production.auth.email.template.confirmation]
 subject = "Confirm your Almetia account"
 content_path = "./supabase/templates/confirmation.html"
+
+[remotes.production.auth.external.google]
+enabled = true
+client_id = "env(GOOGLE_OAUTH_CLIENT_ID)"
+secret = "env(GOOGLE_OAUTH_CLIENT_SECRET)"
