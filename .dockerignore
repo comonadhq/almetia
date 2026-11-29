@@ -12,6 +12,7 @@ out
 apps/mobile/ios
 apps/mobile/android
 apps/mobile/.expo
+apps/mobile/*.ipa
 apps/desktop/release
 apps/desktop/.stage-app
 packages/supabase/supabase/.temp
