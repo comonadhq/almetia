@@ -50,11 +50,13 @@
     "format:check": "bun fmt --no-script --check --ignore-path .gitignore --ignore-path .formatignore .",
     "hooks:install": "lefthook install",
     "lint": "bun tooling/gates.ts \"oxlint=bunx --no-install oxlint --deny-warnings .\" \"manypkg=bunx --no-install manypkg check\"",
+    "schema:derive": "bun tooling/schema-derive.ts",
+    "schema:drift": "bun tooling/schema-drift.ts",
     "supabase:start": "supabase start --workdir packages/supabase",
     "supabase:stop": "supabase stop --workdir packages/supabase",
     "supabase:reset": "supabase db reset --workdir packages/supabase",
     "test:pgtap": "supabase test db --workdir packages/supabase",
-    "test": "bun tooling/gates.ts \"turbo test=turbo run test --continue\"",
+    "test": "bun tooling/gates.ts \"turbo test=turbo run test --continue\" \"pgtap=bun run test:pgtap\" \"schema drift=bun run schema:drift\"",
     "typecheck": "turbo run typecheck"
   },
   "devDependencies": {
