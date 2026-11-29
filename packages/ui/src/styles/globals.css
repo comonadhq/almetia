@@ -1,0 +1,74 @@
+@import "tailwindcss";
+
+:root {
+  --background: #faf8f4;
+  --foreground: #1a1c1e;
+  --card: #ffffff;
+  --card-foreground: #1a1c1e;
+  --muted: #f0ece3;
+  --muted-foreground: #5f6368;
+  --border: #e4ded2;
+  --primary: #1d5b79;
+  --primary-foreground: #ffffff;
+  --secondary: #eae4d8;
+  --secondary-foreground: #1a1c1e;
+  --evergreen: #2d6a4f;
+  --evergreen-foreground: #ffffff;
+  --highlight: #fef3c7;
+  --highlight-foreground: #78350f;
+  --destructive: #b91c1c;
+  --destructive-foreground: #ffffff;
+  --ring: #1d5b79;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --background: #111214;
+    --foreground: #edeae2;
+    --card: #181a1d;
+    --card-foreground: #edeae2;
+    --muted: #22252a;
+    --muted-foreground: #9ba1a8;
+    --border: #2b2f36;
+    --primary: #5ba4c4;
+    --primary-foreground: #0c171d;
+    --secondary: #252930;
+    --secondary-foreground: #edeae2;
+    --evergreen: #52b788;
+    --evergreen-foreground: #091d14;
+    --highlight: #4a3b14;
+    --highlight-foreground: #fde68a;
+    --destructive: #ef4444;
+    --destructive-foreground: #ffffff;
+    --ring: #5ba4c4;
+  }
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-border: var(--border);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-evergreen: var(--evergreen);
+  --color-evergreen-foreground: var(--evergreen-foreground);
+  --color-highlight: var(--highlight);
+  --color-highlight-foreground: var(--highlight-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-ring: var(--ring);
+}
+
+body {
+  background-color: var(--background);
+  color: var(--foreground);
+  font-feature-settings:
+    "kern" 1,
+    "liga" 1;
+}

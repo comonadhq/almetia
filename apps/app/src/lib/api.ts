@@ -1,0 +1,409 @@
+import {
+  BrainStateSchema,
+  type BrainState,
+  type ReviewRating,
+  TriageStateSchema,
+  type TriageState,
+} from "@almetia/schemas";
+import { z } from "zod";
+
+export const DEFAULT_API_BASE_URL =
+  process.env.NEXT_PUBLIC_API_URL ?? "http://127.0.0.1:3602";
+
+let inMemoryApiToken = "";
+
+export function readStoredApiToken(): string {
+  return inMemoryApiToken;
+}
+
+export function writeStoredApiToken(token: string): void {
+  inMemoryApiToken = token.trim();
+}
+
+export class ApiClientError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "ApiClientError";
+    this.status = status;
+  }
+}
+
+export const DocumentItemSchema = z.object({
+  id: z.string(),
+  spaceId: z.string(),
+  kind: z.string(),
+  title: z.string(),
+  author: z.string().nullable(),
+  canonicalUrl: z.string().nullable(),
+  readingStatus: TriageStateSchema,
+  brainStatus: BrainStateSchema,
+  fetchStatus: z.string(),
+  readingProgress: z.number().optional(),
+  aiSummary: z.string().nullable().optional(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type DocumentItem = z.infer<typeof DocumentItemSchema>;
+
+export const DocumentListResponseSchema = z.object({
+  documents: z.array(DocumentItemSchema),
+});
+export type DocumentListResponse = z.infer<typeof DocumentListResponseSchema>;
+
+export const HighlightItemSchema = z.object({
+  id: z.string(),
+  text: z.string(),
+  note: z.string().nullable(),
+  color: z.string().nullable(),
+  locationStart: z.string().nullable(),
+  isFavorite: z.boolean().optional(),
+  createdAt: z.string(),
+});
+export type HighlightItem = z.infer<typeof HighlightItemSchema>;
+
+export const DocumentDetailResponseSchema = z.object({
+  document: DocumentItemSchema,
+  snapshot: z
+    .object({
+      id: z.string(),
+      markdownContent: z.string(),
+      extractedWith: z.string(),
+      capturedAt: z.string(),
+    })
+    .nullable(),
+  highlights: z.array(HighlightItemSchema),
+});
+export type DocumentDetailResponse = z.infer<
+  typeof DocumentDetailResponseSchema
+>;
+
+export const RecallCardItemSchema = z.object({
+  id: z.string(),
+  mode: z.enum(["passive_resurface", "cloze", "qa"]),
+  front: z.string(),
+  back: z.string().nullable(),
+  dueAt: z.string(),
+  reps: z.number(),
+  lapses: z.number(),
+  stability: z.number(),
+  difficulty: z.number(),
+  state: z.number(),
+  highlightId: z.string().nullable(),
+  highlightNote: z.string().nullable(),
+  documentId: z.string().nullable(),
+  documentTitle: z.string().nullable(),
+  documentAuthor: z.string().nullable(),
+});
+export type RecallCardItem = z.infer<typeof RecallCardItemSchema>;
+
+export const RecallQueueResponseSchema = z.object({
+  cards: z.array(RecallCardItemSchema),
+});
+export type RecallQueueResponse = z.infer<typeof RecallQueueResponseSchema>;
+
+export const SearchHitItemSchema = z.object({
+  chunkId: z.string(),
+  documentId: z.string().nullable(),
+  highlightId: z.string().nullable(),
+  noteId: z.string().nullable(),
+  title: z.string().nullable(),
+  content: z.string(),
+  score: z.number(),
+  sources: z.array(z.string()),
+});
+export type SearchHitItem = z.infer<typeof SearchHitItemSchema>;
+
+export const BrainSearchResponseSchema = z.object({
+  query: z.string(),
+  scope: z.enum(["evergreen", "all"]),
+  hits: z.array(SearchHitItemSchema),
+});
+export type BrainSearchResponse = z.infer<typeof BrainSearchResponseSchema>;
+
+export const NoteItemSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  slug: z.string(),
+  bodyMarkdown: z.string(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type NoteItem = z.infer<typeof NoteItemSchema>;
+
+export const NoteListResponseSchema = z.object({
+  notes: z.array(NoteItemSchema),
+});
+
+export const ImportSummaryResponseSchema = z.object({
+  sourceId: z.string(),
+  documentsCreated: z.number(),
+  documentsMatched: z.number(),
+  highlightsCreated: z.number(),
+  highlightsSkipped: z.number(),
+  recallCardsCreated: z.number(),
+});
+export type ImportSummaryResponse = z.infer<typeof ImportSummaryResponseSchema>;
+
+export type FetchFn = (input: string, init?: RequestInit) => Promise<Response>;
+
+export interface AlmetiaApiClient {
+  readonly baseUrl: string;
+  readonly token: string;
+  readonly fetchFn: FetchFn;
+}
+
+export function createApiClient(options?: {
+  readonly baseUrl?: string;
+  readonly token?: string;
+  readonly fetchFn?: FetchFn;
+}): AlmetiaApiClient {
+  return {
+    baseUrl: (options?.baseUrl ?? DEFAULT_API_BASE_URL).replace(/\/$/, ""),
+    token: options?.token ?? readStoredApiToken(),
+    fetchFn: options?.fetchFn ?? ((url, init) => fetch(url, init)),
+  };
+}
+
+async function requestJson<T>(
+  client: AlmetiaApiClient,
+  path: string,
+  schema: z.ZodType<T>,
+  init?: RequestInit,
+): Promise<T> {
+  const headers = new Headers(init?.headers);
+  if (client.token.length > 0) {
+    headers.set("authorization", `Bearer ${client.token}`);
+  }
+  if (init?.body !== undefined && !headers.has("content-type")) {
+    headers.set("content-type", "application/json");
+  }
+  const resp = await client.fetchFn(`${client.baseUrl}/v1${path}`, {
+    ...init,
+    headers,
+  });
+  const text = await resp.text();
+  if (!resp.ok) {
+    throw new ApiClientError(
+      resp.status,
+      text.length > 0 ? text : `HTTP ${resp.status}`,
+    );
+  }
+  const parsed: unknown = text.length > 0 ? JSON.parse(text) : {};
+  return schema.parse(parsed);
+}
+
+export interface TriageFilter {
+  readonly readingStatus?: TriageState;
+  readonly brainStatus?: BrainState;
+  readonly limit?: number;
+}
+
+export function fetchTriageQueue(
+  client: AlmetiaApiClient,
+  filter: TriageFilter = {},
+): Promise<DocumentListResponse> {
+  const params = new URLSearchParams();
+  if (filter.readingStatus !== undefined) {
+    params.set("readingStatus", filter.readingStatus);
+  }
+  if (filter.brainStatus !== undefined) {
+    params.set("brainStatus", filter.brainStatus);
+  }
+  if (filter.limit !== undefined) {
+    params.set("limit", String(filter.limit));
+  }
+  const qs = params.toString();
+  return requestJson(
+    client,
+    `/documents${qs.length > 0 ? `?${qs}` : ""}`,
+    DocumentListResponseSchema,
+  );
+}
+
+export function getDocumentDetail(
+  client: AlmetiaApiClient,
+  documentId: string,
+): Promise<DocumentDetailResponse> {
+  const params = new URLSearchParams({ documentId });
+  return requestJson(
+    client,
+    `/documents/detail?${params.toString()}`,
+    DocumentDetailResponseSchema,
+  );
+}
+
+export function saveUrl(
+  client: AlmetiaApiClient,
+  input: { readonly url: string; readonly title?: string },
+) {
+  return requestJson(
+    client,
+    "/documents/save-url",
+    z.object({
+      document: z.object({ id: z.string(), title: z.string() }),
+      jobQueued: z.boolean(),
+    }),
+    { method: "POST", body: JSON.stringify(input) },
+  );
+}
+
+export function triageDocument(
+  client: AlmetiaApiClient,
+  input: {
+    readonly documentId: string;
+    readonly readingStatus?: TriageState;
+    readonly brainStatus?: BrainState;
+  },
+) {
+  return requestJson(
+    client,
+    "/documents/triage",
+    z.object({
+      document: z.object({
+        id: z.string(),
+        readingStatus: TriageStateSchema,
+        brainStatus: BrainStateSchema,
+      }),
+      recallCardsEnrolled: z.number(),
+    }),
+    { method: "PATCH", body: JSON.stringify(input) },
+  );
+}
+
+export function createHighlight(
+  client: AlmetiaApiClient,
+  input: {
+    readonly documentId: string;
+    readonly text: string;
+    readonly note?: string;
+    readonly color?: string;
+  },
+) {
+  return requestJson(
+    client,
+    "/highlights",
+    z.object({
+      highlight: HighlightItemSchema,
+      deduplicated: z.boolean(),
+      recallCardCreated: z.boolean(),
+    }),
+    { method: "POST", body: JSON.stringify(input) },
+  );
+}
+
+export function fetchDailyRecall(
+  client: AlmetiaApiClient,
+  limit = 15,
+): Promise<RecallQueueResponse> {
+  return requestJson(
+    client,
+    `/recall/daily?limit=${limit}`,
+    RecallQueueResponseSchema,
+  );
+}
+
+export function submitRecallReview(
+  client: AlmetiaApiClient,
+  input: {
+    readonly cardId: string;
+    readonly rating: ReviewRating;
+    readonly reviewDurationMs?: number;
+  },
+) {
+  return requestJson(
+    client,
+    "/recall/review",
+    z.object({
+      card: z.object({ id: z.string(), dueAt: z.string(), reps: z.number() }),
+      reviewLogId: z.string(),
+    }),
+    { method: "POST", body: JSON.stringify(input) },
+  );
+}
+
+export function upgradeRecallCard(
+  client: AlmetiaApiClient,
+  input: { readonly highlightId: string; readonly mode: "cloze" | "qa" },
+) {
+  return requestJson(
+    client,
+    "/recall/upgrade",
+    z.object({
+      card: z.object({
+        id: z.string(),
+        mode: z.string(),
+        front: z.string(),
+        back: z.string().nullable(),
+      }),
+    }),
+    { method: "POST", body: JSON.stringify(input) },
+  );
+}
+
+export function searchBrain(
+  client: AlmetiaApiClient,
+  input: {
+    readonly query: string;
+    readonly scope: "evergreen" | "all";
+    readonly limit?: number;
+  },
+): Promise<BrainSearchResponse> {
+  const params = new URLSearchParams({
+    query: input.query,
+    scope: input.scope,
+    limit: String(input.limit ?? 12),
+  });
+  return requestJson(
+    client,
+    `/brain/search?${params.toString()}`,
+    BrainSearchResponseSchema,
+  );
+}
+
+export function listNotes(client: AlmetiaApiClient) {
+  return requestJson(client, "/notes", NoteListResponseSchema);
+}
+
+export function upsertNote(
+  client: AlmetiaApiClient,
+  input: {
+    readonly title: string;
+    readonly slug: string;
+    readonly bodyMarkdown: string;
+  },
+) {
+  return requestJson(
+    client,
+    "/notes",
+    z.object({ note: NoteItemSchema, linksCreated: z.number() }),
+    { method: "POST", body: JSON.stringify(input) },
+  );
+}
+
+export function importReadwise(
+  client: AlmetiaApiClient,
+  input: {
+    readonly format: "v2_json" | "csv" | "reader_v3";
+    readonly payload: unknown;
+  },
+): Promise<ImportSummaryResponse> {
+  return requestJson(
+    client,
+    "/ingestion/readwise",
+    ImportSummaryResponseSchema,
+    { method: "POST", body: JSON.stringify(input) },
+  );
+}
+
+export function importKindleClippings(
+  client: AlmetiaApiClient,
+  clippingsText: string,
+): Promise<ImportSummaryResponse> {
+  return requestJson(
+    client,
+    "/ingestion/kindle-clippings",
+    ImportSummaryResponseSchema,
+    { method: "POST", body: JSON.stringify({ clippingsText }) },
+  );
+}

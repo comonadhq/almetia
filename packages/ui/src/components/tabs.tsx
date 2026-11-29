@@ -1,0 +1,61 @@
+"use client";
+
+import {
+  Tabs as SdkTabs,
+  TabsList as SdkTabsList,
+  TabsPanel as SdkTabsPanel,
+  TabsTab as SdkTabsTab,
+} from "@ui-sdk/react/tabs";
+import type * as React from "react";
+import { partClass } from "../lib/utils";
+
+export function Tabs({
+  className,
+  ...props
+}: React.ComponentProps<typeof SdkTabs>) {
+  return (
+    <SdkTabs
+      className={partClass("flex flex-col gap-3", className)}
+      {...props}
+    />
+  );
+}
+
+export function TabsList({
+  className,
+  ...props
+}: React.ComponentProps<typeof SdkTabsList>) {
+  return (
+    <SdkTabsList
+      className={partClass(
+        "inline-flex h-9 w-fit items-center gap-1 rounded-lg bg-muted p-1 text-muted-foreground",
+        className,
+      )}
+      {...props}
+    />
+  );
+}
+
+export function TabsTab({
+  className,
+  ...props
+}: React.ComponentProps<typeof SdkTabsTab>) {
+  return (
+    <SdkTabsTab
+      className={partClass(
+        "inline-flex h-7 items-center justify-center gap-1.5 rounded-md px-3 text-sm font-medium whitespace-nowrap text-muted-foreground transition-colors outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring data-[selected]:bg-background data-[selected]:text-foreground data-[selected]:shadow-xs",
+        className,
+      )}
+      {...props}
+    />
+  );
+}
+
+export function TabsPanel({
+  className,
+  ...props
+}: React.ComponentProps<typeof SdkTabsPanel>) {
+  return (
+    <SdkTabsPanel className={partClass("outline-none", className)} {...props} />
+  );
+}
