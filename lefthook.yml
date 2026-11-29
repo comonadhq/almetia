@@ -1,0 +1,13 @@
+pre-commit:
+  piped: true
+  jobs:
+    - name: format
+      glob: "*.{ts,tsx,js,jsx,mts,cts,mjs,cjs,json,jsonc,css,md,yml,yaml,toml}"
+      exclude:
+        - "CLAUDE.md"
+        - "docs/plans/**"
+      run: bun fmt --no-script --ignore-path .gitignore --ignore-path .formatignore {staged_files}
+      stage_fixed: true
+    - name: oxlint
+      glob: "*.{ts,tsx,js,jsx,mts,cts,mjs,cjs}"
+      run: bunx --no-install oxlint --deny-warnings -- {staged_files}

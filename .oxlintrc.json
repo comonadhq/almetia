@@ -1,0 +1,9 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "ignorePatterns": [
+    "**/*.generated.ts",
+    "**/node_modules/**",
+    "**/.next/**",
+    "**/dist/**"
+  ]
+}
