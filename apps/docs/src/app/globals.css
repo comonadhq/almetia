@@ -13,3 +13,16 @@
   --color-fd-primary: #7cc4e0;
   --color-fd-primary-foreground: #0b0c0e;
 }
+
+@layer base {
+  body {
+    font-family: var(--font-inter), ui-sans-serif, system-ui, sans-serif;
+  }
+
+  code,
+  kbd,
+  samp,
+  pre {
+    font-family: var(--font-jetbrains-mono), ui-monospace, monospace;
+  }
+}

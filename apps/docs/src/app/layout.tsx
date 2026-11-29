@@ -2,8 +2,8 @@ import { RootProvider } from "fumadocs-ui/provider/next";
 import type { Metadata } from "next";
 import { Inter, JetBrains_Mono, Newsreader } from "next/font/google";
 import type { ReactNode } from "react";
-import { DOCS_SITE_URL } from "@/lib/source";
-import "./global.css";
+import { DEFAULT_DOCS_URL, safeOrigin } from "@/lib/origins";
+import "./globals.css";
 
 const newsreader = Newsreader({
   subsets: ["latin"],
@@ -24,7 +24,9 @@ const jetbrainsMono = JetBrains_Mono({
 });
 
 export const metadata: Metadata = {
-  metadataBase: new URL(DOCS_SITE_URL),
+  metadataBase: new URL(
+    safeOrigin(process.env.NEXT_PUBLIC_DOCS_URL, DEFAULT_DOCS_URL),
+  ),
   title: {
     default: "Almetia Docs",
     template: "%s · Almetia Docs",

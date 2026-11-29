@@ -10,7 +10,7 @@
     "postinstall": "fumadocs-mdx",
     "start": "next start -p 3603",
     "test": "bun test src",
-    "typecheck": "fumadocs-mdx && tsc --noEmit"
+    "typecheck": "fumadocs-mdx && next typegen && tsc --noEmit"
   },
   "dependencies": {
     "@almetia/ui": "workspace:*",

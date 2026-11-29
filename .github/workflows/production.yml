@@ -248,21 +248,19 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
       - name: Deploy docs to Vercel (prebuilt)
-        id: deploy
         run: |
           bunx vercel pull --yes --environment=production --token=${{ secrets.VERCEL_TOKEN }}
           jq '.settings.rootDirectory = "apps/docs"' .vercel/project.json > .vercel/project.tmp.json
           mv .vercel/project.tmp.json .vercel/project.json
           bunx vercel build --prod --token=${{ secrets.VERCEL_TOKEN }}
-          deploy_url=$(bunx vercel deploy --prebuilt --prod --archive=tgz --token=${{ secrets.VERCEL_TOKEN }})
-          echo "url=$deploy_url" >> "$GITHUB_OUTPUT"
+          bunx vercel deploy --prebuilt --prod --archive=tgz --token=${{ secrets.VERCEL_TOKEN }}
         env:
           VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
           VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID_DOCS }}
       - name: Health probe
         run: |
           for i in $(seq 1 20); do
-            status=$(curl -sS --connect-timeout 5 --max-time 10 -o /dev/null -w "%{http_code}" "${{ steps.deploy.outputs.url }}" || true)
+            status=$(curl -sS --connect-timeout 5 --max-time 10 -o /dev/null -w "%{http_code}" https://almetia-docs.vercel.app || true)
             [ "$status" = "200" ] && exit 0
             sleep 10
           done

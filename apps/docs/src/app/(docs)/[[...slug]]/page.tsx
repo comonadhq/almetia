@@ -1,13 +1,13 @@
-import defaultMdxComponents from "fumadocs-ui/mdx";
 import {
   DocsBody,
   DocsDescription,
   DocsPage,
   DocsTitle,
-} from "fumadocs-ui/page";
+} from "fumadocs-ui/layouts/docs/page";
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
 import { source } from "@/lib/source";
+import { getMDXComponents } from "@/mdx-components";
 
 interface PageProps {
   readonly params: Promise<{ readonly slug?: string[] }>;
@@ -27,7 +27,7 @@ export default async function Page(props: PageProps) {
       <DocsTitle>{page.data.title}</DocsTitle>
       <DocsDescription>{page.data.description}</DocsDescription>
       <DocsBody>
-        <Mdx components={defaultMdxComponents} />
+        <Mdx components={getMDXComponents()} />
       </DocsBody>
     </DocsPage>
   );
