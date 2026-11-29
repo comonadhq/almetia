@@ -184,7 +184,11 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
     };
     expect(Object.keys(openApi.paths).sort()).toEqual([
       "/documents",
+      "/documents/detail",
       "/documents/save-url",
+      "/documents/triage",
+      "/ingestion/kindle-clippings",
+      "/ingestion/readwise",
       "/space/me",
     ]);
   });

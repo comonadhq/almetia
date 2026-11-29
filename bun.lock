@@ -19,6 +19,7 @@
       "name": "@almetia/api",
       "version": "0.0.0",
       "dependencies": {
+        "@almetia/connectors": "workspace:*",
         "@almetia/db": "workspace:*",
         "@almetia/jobs": "workspace:*",
         "@almetia/logger": "workspace:*",
@@ -45,9 +46,12 @@
       "name": "@almetia/tasks",
       "version": "0.0.0",
       "dependencies": {
+        "@almetia/domain-ai": "workspace:*",
+        "@almetia/domain-ingestion": "workspace:*",
         "@almetia/jobs": "workspace:*",
         "@almetia/logger": "workspace:*",
         "@trigger.dev/sdk": "catalog:",
+        "effect": "catalog:",
         "zod": "catalog:",
       },
       "devDependencies": {
