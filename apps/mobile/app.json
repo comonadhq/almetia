@@ -1,0 +1,67 @@
+{
+  "expo": {
+    "name": "Almetia",
+    "slug": "almetia",
+    "scheme": "almetia",
+    "version": "0.1.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "automatic",
+    "platforms": ["ios", "android"],
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.almetia.app",
+      "associatedDomains": ["applinks:app.almetia.com"],
+      "entitlements": {
+        "com.apple.security.application-groups": ["group.com.almetia.shared"]
+      },
+      "infoPlist": {
+        "UIBackgroundModes": ["processing"],
+        "BGTaskSchedulerPermittedIdentifiers": ["almetia-background-sync"]
+      },
+      "config": {
+        "usesNonExemptEncryption": false
+      }
+    },
+    "android": {
+      "package": "com.almetia.app",
+      "intentFilters": [
+        {
+          "action": "SEND",
+          "category": ["DEFAULT"],
+          "data": [{ "mimeType": "text/plain" }]
+        },
+        {
+          "action": "VIEW",
+          "category": ["BROWSABLE", "DEFAULT"],
+          "data": [
+            { "scheme": "almetia" },
+            { "scheme": "https", "host": "app.almetia.com" }
+          ]
+        }
+      ]
+    },
+    "experiments": {
+      "typedRoutes": true
+    },
+    "plugins": [
+      "expo-router",
+      "expo-sqlite",
+      "expo-background-task",
+      [
+        "expo-widgets",
+        {
+          "bundleIdentifier": "com.almetia.app.dailyrecallwidget",
+          "groupIdentifier": "group.com.almetia.shared",
+          "widgets": [
+            {
+              "name": "DailyRecall",
+              "displayName": "Almetia Daily Recall",
+              "description": "Shows due Evergreen Highlights and Recall Cards.",
+              "supportedFamilies": ["systemSmall", "systemMedium"]
+            }
+          ]
+        }
+      ]
+    ]
+  }
+}

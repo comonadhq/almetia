@@ -75,8 +75,8 @@ Proof. `bun run test:e2e:m2`
 Depends on. M1.
 Target. 2027-01-10
 Blocks.
-- B07 Ship Expo mobile app (`apps/mobile`) with `expo-sqlite` sync adapter, offline Reader, Highlight capture, and Daily Recall deck. Lane. d. Brief. stub.
-- B08 Ship iOS Share Extension, `expo-background-task` delta sync, and `expo-widgets` Daily Recall widget. Lane. d. Depends on. B07. Brief. stub.
+- B07 Ship Expo mobile app (`apps/mobile`) with `expo-sqlite` sync adapter, offline Reader, Highlight capture, and Daily Recall deck. Lane. d. Brief. done.
+- B08 Provision Apple Developer App Group, EAS project binding, and native iOS Share Extension build verification. Lane. d. Depends on. B07. Brief. stub.
 
 ### M3 Deep second brain adds live related Highlights, Ghostreader cards, and extra Sources
 
