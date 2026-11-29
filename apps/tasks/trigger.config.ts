@@ -1,7 +1,7 @@
 import { defineConfig } from "@trigger.dev/sdk/v3";
 
 export default defineConfig({
-  project: process.env.TRIGGER_PROJECT_REF || "proj_almetia_placeholder",
+  project: process.env.TRIGGER_PROJECT_REF || "proj_usbktuyehwitdsfclzbx",
   runtime: "node-22",
   dirs: ["./src/trigger"],
   maxDuration: 300,

@@ -4,16 +4,28 @@ This runbook lists the exact commands to provision and deploy Almetia on `almeti
 
 ## 1. Domain and DNS (`almetia.com` on Cloudflare)
 
-Add these DNS records in Cloudflare for `almetia.com` with **Proxy status = DNS only (grey cloud)**:
+Domain split:
 
-| Type    | Name                  | Target                                | Proxy    |
-| ------- | --------------------- | ------------------------------------- | -------- |
-| `A`     | `@`                   | `216.150.1.1`                         | DNS only |
-| `CNAME` | `app`                 | `1b0d6df49f5c48d1.vercel-dns-016.com` | DNS only |
-| `A`     | `api`                 | `66.241.124.38`                       | DNS only |
-| `AAAA`  | `api`                 | `2a09:8280:1::22d:c3e6:0`             | DNS only |
-| `CNAME` | `_acme-challenge.api` | `api.almetia.com.9mymk2x.flydns.net`  | DNS only |
-| `TXT`   | `_fly-ownership.api`  | `app-9mymk2x`                         | DNS only |
+- `app.almetia.com` -> Portal web app (`apps/app`, Vercel project `comonad/almetia-app`).
+- `almetia.com` -> Reserved for the future marketing site (`apps/web`).
+- `api.almetia.com` -> Hono API (`apps/api`, Fly.io `almetia-api` under `comonad`).
+- `mail.almetia.com` -> Resend Comonad Pro (`eu-west-1`, verified).
+
+Active DNS-only (grey cloud) records in Cloudflare for `almetia.com`:
+
+| Type    | Name                     | Target                                  | Proxy    |
+| ------- | ------------------------ | --------------------------------------- | -------- |
+| `A`     | `@`                      | `216.150.1.1` (reserved for `apps/web`) | DNS only |
+| `CNAME` | `app`                    | `1b0d6df49f5c48d1.vercel-dns-016.com`   | DNS only |
+| `A`     | `api`                    | `66.241.124.38`                         | DNS only |
+| `AAAA`  | `api`                    | `2a09:8280:1::22d:c3e6:0`               | DNS only |
+| `CNAME` | `_acme-challenge.api`    | `api.almetia.com.9mymk2x.flydns.net`    | DNS only |
+| `TXT`   | `_fly-ownership.api`     | `app-9mymk2x`                           | DNS only |
+| `TXT`   | `resend._domainkey.mail` | Resend DKIM key (`eu-west-1`)           | DNS only |
+| `CNAME` | `rsend.mail`             | `rsend-euw1.forge.rmta.net`             | DNS only |
+| `CNAME` | `send.mail`              | `send.forge.rmta.net`                   | DNS only |
+| `TXT`   | `_dmarc`                 | `v=DMARC1; p=none;`                     | DNS only |
+| `MX`    | `mail`                   | `10 receive-euw1.forge.rmta.net`        | DNS only |
 
 ## 2. Supabase (Postgres, pgvector, Auth)
 
@@ -56,11 +68,12 @@ vercel domains add app.almetia.com --scope comonad
 
 ## 5. Trigger.dev v4 (`apps/tasks`) and EAS Mobile (`apps/mobile`)
 
-- EAS project: `@comonad/almetia` (`f9ab3218-bd3c-4bc5-821d-5913da7424cd`), Apple Team `2NXKTJVY86`, bundle `com.almetia.app`, App Group `group.com.almetia.shared`.
+- Trigger.dev (`Comonad`): project `proj_usbktuyehwitdsfclzbx` (`apps/tasks/trigger.config.ts`).
+- EAS (`@comonad/almetia`): project `f9ab3218-bd3c-4bc5-821d-5913da7424cd`, Apple Team `2NXKTJVY86`, bundle `com.almetia.app`, App Group `group.com.almetia.shared`.
 - Trigger.dev deploy:
 
 ```bash
-TRIGGER_PROJECT_REF=<TRIGGER_PROJECT_REF> bun run --cwd apps/tasks deploy
+TRIGGER_ACCESS_TOKEN=<COMONAD_PAT> bun run --cwd apps/tasks deploy -- --prod
 ```
 
 Set `DATABASE_URL` and `AI_GATEWAY_API_KEY` in the Trigger.dev production environment.
