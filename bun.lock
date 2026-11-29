@@ -21,6 +21,9 @@
       "dependencies": {
         "@almetia/connectors": "workspace:*",
         "@almetia/db": "workspace:*",
+        "@almetia/domain-ai": "workspace:*",
+        "@almetia/domain-recall": "workspace:*",
+        "@almetia/domain-retrieval": "workspace:*",
         "@almetia/jobs": "workspace:*",
         "@almetia/logger": "workspace:*",
         "@almetia/runtime": "workspace:*",
@@ -114,6 +117,35 @@
         "defuddle": "catalog:",
         "effect": "catalog:",
         "linkedom": "catalog:",
+      },
+      "devDependencies": {
+        "@almetia/tsconfig": "workspace:*",
+        "@types/bun": "catalog:",
+        "typescript": "catalog:",
+      },
+    },
+    "packages/domain-recall": {
+      "name": "@almetia/domain-recall",
+      "version": "0.0.0",
+      "dependencies": {
+        "@almetia/schemas": "workspace:*",
+        "ts-fsrs": "catalog:",
+      },
+      "devDependencies": {
+        "@almetia/tsconfig": "workspace:*",
+        "@types/bun": "catalog:",
+        "typescript": "catalog:",
+      },
+    },
+    "packages/domain-retrieval": {
+      "name": "@almetia/domain-retrieval",
+      "version": "0.0.0",
+      "dependencies": {
+        "@almetia/db": "workspace:*",
+        "@almetia/runtime": "workspace:*",
+        "drizzle-orm": "catalog:",
+        "effect": "catalog:",
+        "zod": "catalog:",
       },
       "devDependencies": {
         "@almetia/tsconfig": "workspace:*",
@@ -245,6 +277,10 @@
     "@almetia/domain-ai": ["@almetia/domain-ai@workspace:packages/domain-ai"],
 
     "@almetia/domain-ingestion": ["@almetia/domain-ingestion@workspace:packages/domain-ingestion"],
+
+    "@almetia/domain-recall": ["@almetia/domain-recall@workspace:packages/domain-recall"],
+
+    "@almetia/domain-retrieval": ["@almetia/domain-retrieval@workspace:packages/domain-retrieval"],
 
     "@almetia/jobs": ["@almetia/jobs@workspace:packages/jobs"],
 
@@ -735,6 +771,8 @@
     "tinyglobby": ["tinyglobby@0.2.17", "", { "dependencies": { "fdir": "^6.5.0", "picomatch": "^4.0.4" } }, "sha512-wXR/dYpcqKmfWpEdZjiKJOwCNFndD0DMnrW/cYjVGttEkBfVgcLFHoNrlj47mjOVic9yyNu65alsgF4NQyTa2g=="],
 
     "toidentifier": ["toidentifier@1.0.1", "", {}, "sha512-o5sSPKEkg/DIQNmH43V0/uerLrpzVedkUh8tGNvaeXpfpuwjKenlSox/2O/BTlZUtEe+JG7s5YhEz608PlAHRA=="],
+
+    "ts-fsrs": ["ts-fsrs@5.2.3", "", {}, "sha512-R3IjceC9WfnvUin6Nx+DwqEzh3Qil6Gg2yEHqvocUcC7Nbi+xDrFg/1fKaYBT0tJedDnDAguXMSX0hijhi859w=="],
 
     "turbo": ["turbo@2.11.10", "", { "optionalDependencies": { "@turbo/darwin-64": "2.11.10", "@turbo/darwin-arm64": "2.11.10", "@turbo/linux-64": "2.11.10", "@turbo/linux-arm64": "2.11.10", "@turbo/windows-64": "2.11.10", "@turbo/windows-arm64": "2.11.10" }, "bin": { "turbo": "bin/turbo" } }, "sha512-3GJYwig8ygEI89oaOZdduJX8/aw6O9eRPYHoIt6T3FZl9hkKjiyIspufJoVgqXihPoJu8M5CSV0DlZvzfohBCw=="],
 

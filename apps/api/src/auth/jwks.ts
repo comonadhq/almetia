@@ -16,6 +16,7 @@ export const ALL_SCOPES = [
   "recall:read",
   "recall:write",
   "brain:read",
+  "brain:write",
 ] as const;
 
 export type ApiScope = (typeof ALL_SCOPES)[number];

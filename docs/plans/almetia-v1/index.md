@@ -71,7 +71,7 @@ Depends on. M0.
 Target. 2026-12-20
 Blocks.
 - B03 Ship Readwise importer and Trigger.dev URL background caching with defuddle, Playwright fallback, image archival, and AI SDK v7 enrichment. Lane. b. Brief. done.
-- B05 Ship dual-track ts-fsrs recall engine, hybrid FTS and pgvector RRF retrieval, and second-brain MCP tools. Lane. c. Depends on. B03. Brief. stub.
+- B05 Ship dual-track ts-fsrs recall engine, hybrid FTS and pgvector RRF retrieval, and second-brain MCP tools. Lane. c. Depends on. B03. Brief. done.
 - B04 Ship Next.js 16 web app with UI SDK, Triage Queue, Markdown Reader with highlighting, and evergreen promotion. Lane. c. Depends on. B03, B05. Brief. stub.
 - B06 Ship Electron desktop app with local companion server, sqlite-sync, isolated Kindle Cloud sync, and USB My Clippings watcher. Lane. b. Depends on. B03, B05. Brief. stub.
 
