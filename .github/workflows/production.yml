@@ -260,7 +260,7 @@ jobs:
       - name: Health probe
         run: |
           for i in $(seq 1 20); do
-            status=$(curl -sS --connect-timeout 5 --max-time 10 -o /dev/null -w "%{http_code}" https://almetia-docs.vercel.app || true)
+            status=$(curl -sS --connect-timeout 5 --max-time 10 -o /dev/null -w "%{http_code}" https://docs.almetia.com || true)
             [ "$status" = "200" ] && exit 0
             sleep 10
           done
