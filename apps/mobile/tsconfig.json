@@ -1,0 +1,15 @@
+{
+  "extends": "@almetia/tsconfig/react.json",
+  "compilerOptions": {
+    "paths": {
+      "@/*": ["./src/*"]
+    }
+  },
+  "include": [
+    "app/**/*.ts",
+    "app/**/*.tsx",
+    "src/**/*.ts",
+    "src/**/*.tsx",
+    "widgets/**/*.tsx"
+  ]
+}

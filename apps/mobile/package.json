@@ -1,0 +1,44 @@
+{
+  "name": "@almetia/mobile",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "main": "expo-router/entry",
+  "exports": {
+    "./share": "./src/lib/share-capture.ts",
+    "./sync": "./src/lib/mobile-sync.ts",
+    "./widget-props": "./src/lib/widget-props.ts"
+  },
+  "scripts": {
+    "dev:android": "expo start --android",
+    "dev:ios": "expo start --ios",
+    "lint": "bunx --no-install oxlint --deny-warnings .",
+    "start": "expo start",
+    "test": "bun test src",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@almetia/schemas": "workspace:*",
+    "@almetia/sqlite-sync": "workspace:*",
+    "@expo/ui": "catalog:",
+    "expo": "catalog:",
+    "expo-background-task": "catalog:",
+    "expo-router": "catalog:",
+    "expo-secure-store": "catalog:",
+    "expo-sqlite": "catalog:",
+    "expo-status-bar": "catalog:",
+    "expo-task-manager": "catalog:",
+    "expo-widgets": "catalog:",
+    "react": "catalog:",
+    "react-native": "catalog:",
+    "react-native-safe-area-context": "catalog:",
+    "react-native-screens": "catalog:",
+    "zod": "catalog:"
+  },
+  "devDependencies": {
+    "@almetia/tsconfig": "workspace:*",
+    "@types/bun": "catalog:",
+    "@types/react": "catalog:",
+    "typescript": "catalog:"
+  }
+}
