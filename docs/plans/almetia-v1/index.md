@@ -65,7 +65,7 @@ Proof. `bun run test && bun run parity:doors`
 Depends on. None.
 Target. 2026-12-06
 Blocks.
-- B01 Scaffold Turborepo, Bun catalog, declarative Space SQL with pgvector, derived Drizzle DB, and Effect runtime. Lane. a. Brief. B01.md.
+- B01 Scaffold Turborepo, Bun catalog, declarative Space SQL with pgvector, derived Drizzle DB, and Effect runtime. Lane. a. Brief. done.
 - B02 Ship Hono API with tRPC v11, REST v1, stateless Streamable HTTP MCP, OAuth and PATs, and Trigger.dev v4 host. Lane. a. Depends on. B01. Brief. B02.md.
 
 ### M1 Daily personal use works across Web, Electron Kindle sync, link cache, recall, and MCP
