@@ -491,7 +491,7 @@ export function importNewsletter(
 export const SpaceMeResponseSchema = z.object({
   id: z.string(),
   ownerId: z.string(),
-  name: z.string(),
+  name: z.string().nullable(),
   inboxSlug: z.string(),
   inboxSlugRotatedAt: z.string().nullable().optional(),
   plan: z.string(),

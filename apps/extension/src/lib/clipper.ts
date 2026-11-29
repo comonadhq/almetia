@@ -12,11 +12,17 @@ export type ExtensionConfig = z.infer<typeof ExtensionConfigSchema>;
 
 export const SpaceMeResponseSchema = z.object({
   id: z.string(),
-  name: z.string(),
+  name: z.string().nullable(),
   inboxSlug: z.string(),
   plan: z.string(),
 });
 export type SpaceMeResponse = z.infer<typeof SpaceMeResponseSchema>;
+
+export function formatSpaceDisplayName(name: string | null): string {
+  if (name === null) return "your Almetia Space";
+  const trimmed = name.trim();
+  return trimmed.length > 0 ? trimmed : "your Almetia Space";
+}
 
 export const SaveUrlResponseSchema = z.object({
   document: z.object({

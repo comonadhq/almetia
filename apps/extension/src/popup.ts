@@ -3,6 +3,7 @@ import {
   DEFAULT_API_BASE_URL,
   type ExtensionConfig,
   ExtensionConfigSchema,
+  formatSpaceDisplayName,
   normalizeBaseUrl,
   STORAGE_KEY_CONFIG,
   testApiConnection,
@@ -159,7 +160,10 @@ setupForm.addEventListener("submit", (event) => {
       activeConfig = candidate;
       showClipView();
       await loadActiveTab();
-      showBanner(`Connected to ${space.name}.`, "success");
+      showBanner(
+        `Connected to ${formatSpaceDisplayName(space.name)}.`,
+        "success",
+      );
     } catch (error) {
       const message =
         error instanceof Error ? error.message : "Failed to connect Space.";

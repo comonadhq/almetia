@@ -108,6 +108,25 @@ describe("@almetia/app client helpers", () => {
       "k7m9p2q4x8@inbox.almetia.com",
     );
 
+    const nullNameClient = createApiClient({
+      baseUrl: "https://api.almetia.com",
+      token: "jwt-test",
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            id: "space-2",
+            ownerId: "user-2",
+            name: null,
+            inboxSlug: "k7m9p2q4x8",
+            plan: "personal",
+            createdAt: "2026-11-29T12:00:00.000Z",
+          }),
+          { status: 200 },
+        ),
+    });
+    const unnamedSpace = await fetchSpaceMe(nullNameClient);
+    expect(unnamedSpace.name).toBeNull();
+
     const rotateClient = createApiClient({
       baseUrl: "https://api.almetia.com",
       token: "jwt-test",

@@ -4,6 +4,7 @@ import {
   clipPageAndOptionalHighlight,
   type ExtensionConfig,
   type FetchLike,
+  formatSpaceDisplayName,
   testApiConnection,
   validateClippableUrl,
 } from "./clipper";
@@ -65,6 +66,25 @@ describe("testApiConnection", () => {
         auth: "Bearer alm_pat_test_secret_token",
       },
     ]);
+  });
+
+  test("accepts null Space name returned for default Spaces", async () => {
+    const fakeFetch: FetchLike = async () =>
+      new Response(
+        JSON.stringify({
+          id: "space-2",
+          name: null,
+          inboxSlug: "k7m9p2q4x8",
+          plan: "personal",
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+
+    const space = await testApiConnection(BASE_CONFIG, fakeFetch);
+    expect(space.name).toBeNull();
+    expect(space.inboxSlug).toBe("k7m9p2q4x8");
+    expect(formatSpaceDisplayName(space.name)).toBe("your Almetia Space");
+    expect(formatSpaceDisplayName("  Research  ")).toBe("Research");
   });
 
   test("surfaces structured API error messages on 401", async () => {
