@@ -1,6 +1,7 @@
 import type { CanonicalImportBatch } from "@almetia/connectors";
 import {
   type AlmetiaDb,
+  chunks,
   documents,
   highlights,
   recallCards,
@@ -177,6 +178,14 @@ export async function persistImportBatch(
       const hlRow = insertedHl[0];
       if (hlRow === undefined) continue;
       highlightsCreated += 1;
+
+      await tx.insert(chunks).values({
+        spaceId,
+        documentId,
+        highlightId: hlRow.id,
+        chunkIndex: 0,
+        content: hl.note ? `${hl.text}\n\nNote: ${hl.note}` : hl.text,
+      });
 
       if (doc.brainStatus === "evergreen") {
         await tx.insert(recallCards).values({

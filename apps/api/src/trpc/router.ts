@@ -4,7 +4,14 @@ import {
   parseReadwiseReaderV3,
   parseReadwiseV2Export,
 } from "@almetia/connectors";
-import { documents, documentSnapshots, highlights, spaces } from "@almetia/db";
+import {
+  documents,
+  documentSnapshots,
+  highlights,
+  notes,
+  spaces,
+} from "@almetia/db";
+import { hybridSearch } from "@almetia/domain-retrieval";
 import { dispatchJob } from "@almetia/jobs";
 import {
   makeSpaceDbLayer,
@@ -13,6 +20,8 @@ import {
 } from "@almetia/runtime";
 import {
   BrainStateSchema,
+  KnowledgeRelationSchema,
+  RecallReviewInputSchema,
   SaveUrlInputSchema,
   TriageStateSchema,
 } from "@almetia/schemas";
@@ -20,6 +29,14 @@ import { TRPCError } from "@trpc/server";
 import { and, desc, eq, isNull } from "drizzle-orm";
 import { Effect } from "effect";
 import { z } from "zod";
+import {
+  createHighlightAndIndex,
+  embedQueryText,
+  getDailyRecallQueue,
+  submitRecallReview,
+  upgradeHighlightToActiveCard,
+  upsertEvergreenNote,
+} from "../services/brain";
 import {
   enrollDocumentHighlightsForRecall,
   persistImportBatch,
@@ -51,6 +68,62 @@ const ImportReadwiseInputSchema = z.strictObject({
 
 const ImportKindleClippingsInputSchema = z.strictObject({
   clippingsText: z.string().min(1).max(20_000_000),
+});
+
+const CreateHighlightInputSchema = z.strictObject({
+  documentId: z.uuid(),
+  text: z.string().min(1).max(20_000),
+  note: z.string().max(20_000).nullable().optional(),
+  color: z.string().max(32).nullable().optional(),
+  locationStart: z.string().max(128).nullable().optional(),
+  locationEnd: z.string().max(128).nullable().optional(),
+  chapter: z.string().max(256).nullable().optional(),
+});
+
+const ListHighlightsInputSchema = z.strictObject({
+  documentId: z.uuid().optional(),
+  limit: z.coerce.number().int().min(1).max(100).default(50),
+});
+
+const UpsertNoteInputSchema = z.strictObject({
+  title: z.string().min(1).max(300),
+  slug: z
+    .string()
+    .min(1)
+    .max(120)
+    .regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/),
+  bodyMarkdown: z.string().max(200_000).default(""),
+  links: z
+    .array(
+      z.strictObject({
+        toType: z.enum(["document", "highlight", "note"]),
+        toId: z.uuid(),
+        relation: KnowledgeRelationSchema.default("backlink"),
+      }),
+    )
+    .max(50)
+    .optional(),
+});
+
+const ListNotesInputSchema = z.strictObject({
+  limit: z.coerce.number().int().min(1).max(100).default(50),
+});
+
+const DailyRecallInputSchema = z.strictObject({
+  limit: z.coerce.number().int().min(1).max(50).default(15),
+});
+
+const UpgradeActiveCardInputSchema = z.strictObject({
+  highlightId: z.uuid(),
+  mode: z.enum(["cloze", "qa"]),
+  front: z.string().min(1).max(4000).optional(),
+  back: z.string().max(4000).optional(),
+});
+
+const BrainSearchInputSchema = z.strictObject({
+  query: z.string().min(1).max(500),
+  scope: z.enum(["evergreen", "all"]).default("evergreen"),
+  limit: z.coerce.number().int().min(1).max(30).default(10),
 });
 
 export const appRouter = createTRPCRouter({
@@ -551,6 +624,367 @@ export const appRouter = createTRPCRouter({
           throw new TRPCError({
             code: "INTERNAL_SERVER_ERROR",
             message: "Kindle clippings import failed",
+          });
+        }
+        return result.value;
+      }),
+  }),
+
+  highlights: createTRPCRouter({
+    create: scopedProcedure("highlights:write")
+      .meta({
+        rest: { method: "POST", path: "/highlights" },
+        mcp: {
+          tool: "highlights_create",
+          title: "Create a Highlight on a Document",
+          description:
+            "Saves a Highlight, indexes it for hybrid search, and enrolls a Recall Card when the Document is evergreen.",
+          readOnly: false,
+        },
+        scope: "highlights:write",
+        inputSchema: CreateHighlightInputSchema,
+      })
+      .input(CreateHighlightInputSchema)
+      .mutation(async ({ ctx, input }) => {
+        const layer = makeSpaceDbLayer(ctx.spaceDb);
+        const result = await runDomainEffect(
+          withSpaceTxEffect(
+            { userId: ctx.principal.userId, role: "authenticated" },
+            (tx) =>
+              Effect.promise(() =>
+                createHighlightAndIndex(tx, ctx.principal.spaceId, input),
+              ),
+          ),
+          layer,
+        );
+        if (!result.ok) {
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Highlight creation failed",
+          });
+        }
+        if (result.value === null) {
+          throw new TRPCError({
+            code: "NOT_FOUND",
+            message: "Document not found",
+          });
+        }
+        return result.value;
+      }),
+
+    list: scopedProcedure("highlights:read")
+      .meta({
+        rest: { method: "GET", path: "/highlights" },
+        mcp: {
+          tool: "highlights_list",
+          title: "List Highlights",
+          description:
+            "Lists Highlights in the active Space, optionally filtered by documentId.",
+          readOnly: true,
+        },
+        scope: "highlights:read",
+        inputSchema: ListHighlightsInputSchema,
+      })
+      .input(ListHighlightsInputSchema.default({ limit: 50 }))
+      .query(async ({ ctx, input }) => {
+        const layer = makeSpaceDbLayer(ctx.spaceDb);
+        const result = await runDomainEffect(
+          withSpaceTxEffect(
+            { userId: ctx.principal.userId, role: "authenticated" },
+            (tx) =>
+              Effect.promise(() => {
+                const conditions = [
+                  eq(highlights.spaceId, ctx.principal.spaceId),
+                  isNull(highlights.deletedAt),
+                ];
+                if (input.documentId !== undefined) {
+                  conditions.push(eq(highlights.documentId, input.documentId));
+                }
+                return tx
+                  .select({
+                    id: highlights.id,
+                    documentId: highlights.documentId,
+                    text: highlights.text,
+                    note: highlights.note,
+                    color: highlights.color,
+                    locationStart: highlights.locationStart,
+                    isFavorite: highlights.isFavorite,
+                    createdAt: highlights.createdAt,
+                  })
+                  .from(highlights)
+                  .where(and(...conditions))
+                  .orderBy(desc(highlights.createdAt))
+                  .limit(input.limit);
+              }),
+          ),
+          layer,
+        );
+        if (!result.ok) {
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Highlights lookup failed",
+          });
+        }
+        return {
+          highlights: result.value.map((row) => ({
+            ...row,
+            createdAt: row.createdAt.toISOString(),
+          })),
+        };
+      }),
+  }),
+
+  notes: createTRPCRouter({
+    upsert: scopedProcedure("brain:write")
+      .meta({
+        rest: { method: "POST", path: "/notes" },
+        mcp: {
+          tool: "notes_upsert",
+          title: "Create or update an Evergreen Note",
+          description:
+            "Upserts an Evergreen Note by slug, indexes its Markdown for hybrid search, and saves knowledge links.",
+          readOnly: false,
+        },
+        scope: "brain:write",
+        inputSchema: UpsertNoteInputSchema,
+      })
+      .input(UpsertNoteInputSchema)
+      .mutation(async ({ ctx, input }) => {
+        const layer = makeSpaceDbLayer(ctx.spaceDb);
+        const result = await runDomainEffect(
+          withSpaceTxEffect(
+            { userId: ctx.principal.userId, role: "authenticated" },
+            (tx) =>
+              Effect.promise(() =>
+                upsertEvergreenNote(tx, ctx.principal.spaceId, {
+                  title: input.title,
+                  slug: input.slug,
+                  bodyMarkdown: input.bodyMarkdown,
+                  ...(input.links !== undefined ? { links: input.links } : {}),
+                }),
+              ),
+          ),
+          layer,
+        );
+        if (!result.ok) {
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Note upsert failed",
+          });
+        }
+        return result.value;
+      }),
+
+    list: scopedProcedure("brain:read")
+      .meta({
+        rest: { method: "GET", path: "/notes" },
+        mcp: {
+          tool: "notes_list",
+          title: "List Evergreen Notes",
+          description: "Lists Evergreen Notes in the active Space.",
+          readOnly: true,
+        },
+        scope: "brain:read",
+        inputSchema: ListNotesInputSchema,
+      })
+      .input(ListNotesInputSchema.default({ limit: 50 }))
+      .query(async ({ ctx, input }) => {
+        const layer = makeSpaceDbLayer(ctx.spaceDb);
+        const result = await runDomainEffect(
+          withSpaceTxEffect(
+            { userId: ctx.principal.userId, role: "authenticated" },
+            (tx) =>
+              Effect.promise(() =>
+                tx
+                  .select({
+                    id: notes.id,
+                    title: notes.title,
+                    slug: notes.slug,
+                    bodyMarkdown: notes.bodyMarkdown,
+                    createdAt: notes.createdAt,
+                    updatedAt: notes.updatedAt,
+                  })
+                  .from(notes)
+                  .where(
+                    and(
+                      eq(notes.spaceId, ctx.principal.spaceId),
+                      isNull(notes.deletedAt),
+                    ),
+                  )
+                  .orderBy(desc(notes.updatedAt))
+                  .limit(input.limit),
+              ),
+          ),
+          layer,
+        );
+        if (!result.ok) {
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Notes lookup failed",
+          });
+        }
+        return {
+          notes: result.value.map((row) => ({
+            ...row,
+            createdAt: row.createdAt.toISOString(),
+            updatedAt: row.updatedAt.toISOString(),
+          })),
+        };
+      }),
+  }),
+
+  recall: createTRPCRouter({
+    dailyGet: scopedProcedure("recall:read")
+      .meta({
+        rest: { method: "GET", path: "/recall/daily" },
+        mcp: {
+          tool: "recall_daily_get",
+          title: "Get Daily Recall Queue",
+          description:
+            "Returns due passive and active FSRS Recall Cards in the active Space, excluding muted and non-evergreen items.",
+          readOnly: true,
+        },
+        scope: "recall:read",
+        inputSchema: DailyRecallInputSchema,
+      })
+      .input(DailyRecallInputSchema.default({ limit: 15 }))
+      .query(async ({ ctx, input }) => {
+        const layer = makeSpaceDbLayer(ctx.spaceDb);
+        const result = await runDomainEffect(
+          withSpaceTxEffect(
+            { userId: ctx.principal.userId, role: "authenticated" },
+            (tx) =>
+              Effect.promise(() =>
+                getDailyRecallQueue(tx, ctx.principal.spaceId, input.limit),
+              ),
+          ),
+          layer,
+        );
+        if (!result.ok) {
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Daily recall query failed",
+          });
+        }
+        return { cards: result.value };
+      }),
+
+    submitReview: scopedProcedure("recall:write")
+      .meta({
+        rest: { method: "POST", path: "/recall/review" },
+        mcp: {
+          tool: "recall_submit_review",
+          title: "Submit Recall Card Review",
+          description:
+            "Grades a Recall Card (1=Again, 2=Hard, 3=Good, 4=Easy), advances FSRS schedule, and records an immutable Review Log.",
+          readOnly: false,
+        },
+        scope: "recall:write",
+        inputSchema: RecallReviewInputSchema,
+      })
+      .input(RecallReviewInputSchema)
+      .mutation(async ({ ctx, input }) => {
+        const layer = makeSpaceDbLayer(ctx.spaceDb);
+        const result = await runDomainEffect(
+          withSpaceTxEffect(
+            { userId: ctx.principal.userId, role: "authenticated" },
+            (tx) =>
+              Effect.promise(() =>
+                submitRecallReview(tx, ctx.principal.spaceId, input),
+              ),
+          ),
+          layer,
+        );
+        if (!result.ok) {
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Review submission failed",
+          });
+        }
+        if (result.value === null) {
+          throw new TRPCError({
+            code: "NOT_FOUND",
+            message: "Recall card not found",
+          });
+        }
+        return result.value;
+      }),
+
+    upgradeToActiveCard: scopedProcedure("recall:write")
+      .meta({
+        rest: { method: "POST", path: "/recall/upgrade" },
+        mcp: {
+          tool: "recall_upgrade_to_active_card",
+          title: "Upgrade Highlight to Active Recall Card",
+          description:
+            "Creates an active Cloze or Q&A Recall Card from a Highlight, drafting front and back with AI when omitted.",
+          readOnly: false,
+        },
+        scope: "recall:write",
+        inputSchema: UpgradeActiveCardInputSchema,
+      })
+      .input(UpgradeActiveCardInputSchema)
+      .mutation(async ({ ctx, input }) => {
+        const layer = makeSpaceDbLayer(ctx.spaceDb);
+        const result = await runDomainEffect(
+          withSpaceTxEffect(
+            { userId: ctx.principal.userId, role: "authenticated" },
+            (tx) =>
+              Effect.promise(() =>
+                upgradeHighlightToActiveCard(tx, ctx.principal.spaceId, input),
+              ),
+          ),
+          layer,
+        );
+        if (!result.ok) {
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Card upgrade failed",
+          });
+        }
+        if (result.value === null) {
+          throw new TRPCError({
+            code: "NOT_FOUND",
+            message: "Highlight not found",
+          });
+        }
+        return result.value;
+      }),
+  }),
+
+  brain: createTRPCRouter({
+    search: scopedProcedure("brain:read")
+      .meta({
+        rest: { method: "GET", path: "/brain/search" },
+        mcp: {
+          tool: "brain_search",
+          title: "Hybrid Search Second Brain",
+          description:
+            "Searches Evergreen Documents, Highlights, and Notes with Postgres FTS and pgvector Reciprocal Rank Fusion. Pass scope=all to include unread inbox items.",
+          readOnly: true,
+        },
+        scope: "brain:read",
+        inputSchema: BrainSearchInputSchema,
+      })
+      .input(BrainSearchInputSchema)
+      .query(async ({ ctx, input }) => {
+        const queryEmbedding = await embedQueryText(input.query);
+        const layer = makeSpaceDbLayer(ctx.spaceDb);
+        const result = await runDomainEffect(
+          hybridSearch({
+            userId: ctx.principal.userId,
+            spaceId: ctx.principal.spaceId,
+            query: input.query,
+            queryEmbedding,
+            scope: input.scope,
+            limit: input.limit,
+          }),
+          layer,
+        );
+        if (!result.ok) {
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Second-brain search failed",
           });
         }
         return result.value;

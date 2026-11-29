@@ -21,6 +21,9 @@
       "dependencies": {
         "@almetia/connectors": "workspace:*",
         "@almetia/db": "workspace:*",
+        "@almetia/domain-ai": "workspace:*",
+        "@almetia/domain-recall": "workspace:*",
+        "@almetia/domain-retrieval": "workspace:*",
         "@almetia/jobs": "workspace:*",
         "@almetia/logger": "workspace:*",
         "@almetia/runtime": "workspace:*",
@@ -127,6 +130,22 @@
       "dependencies": {
         "@almetia/schemas": "workspace:*",
         "ts-fsrs": "catalog:",
+      },
+      "devDependencies": {
+        "@almetia/tsconfig": "workspace:*",
+        "@types/bun": "catalog:",
+        "typescript": "catalog:",
+      },
+    },
+    "packages/domain-retrieval": {
+      "name": "@almetia/domain-retrieval",
+      "version": "0.0.0",
+      "dependencies": {
+        "@almetia/db": "workspace:*",
+        "@almetia/runtime": "workspace:*",
+        "drizzle-orm": "catalog:",
+        "effect": "catalog:",
+        "zod": "catalog:",
       },
       "devDependencies": {
         "@almetia/tsconfig": "workspace:*",
@@ -260,6 +279,8 @@
     "@almetia/domain-ingestion": ["@almetia/domain-ingestion@workspace:packages/domain-ingestion"],
 
     "@almetia/domain-recall": ["@almetia/domain-recall@workspace:packages/domain-recall"],
+
+    "@almetia/domain-retrieval": ["@almetia/domain-retrieval@workspace:packages/domain-retrieval"],
 
     "@almetia/jobs": ["@almetia/jobs@workspace:packages/jobs"],
 

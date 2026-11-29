@@ -36,6 +36,7 @@ export interface AiOperations {
   readonly draftRecallCard: (input: {
     readonly highlightText: string;
     readonly context?: string;
+    readonly preferredMode?: "cloze" | "qa";
   }) => Effect.Effect<RecallCardDraft, AiError>;
 }
 
@@ -104,16 +105,22 @@ export function makeGatewayAiLayer(
       });
     },
 
-    draftRecallCard({ highlightText, context }) {
+    draftRecallCard({ highlightText, context, preferredMode }) {
       return Effect.tryPromise({
         try: async () => {
+          const modeHint =
+            preferredMode === "cloze"
+              ? "Format as a cloze deletion using {{c1::answer}} syntax."
+              : preferredMode === "qa"
+                ? "Format as a direct question and answer pair."
+                : "Choose either qa or cloze format.";
           const result = await generateText({
             model: gateway(fastModel),
             output: Output.object({ schema: RecallCardDraftSchema }),
             providerOptions: {
               gateway: { zeroDataRetention: true },
             },
-            prompt: `Turn this highlight into one concise active recall card (qa or cloze).\nHighlight: ${highlightText}\nContext: ${context ?? "None"}`,
+            prompt: `Turn this highlight into one concise active recall card. ${modeHint}\nHighlight: ${highlightText}\nContext: ${context ?? "None"}`,
           });
           return RecallCardDraftSchema.parse(result.output);
         },
@@ -164,8 +171,18 @@ export const FakeAiLayer: Layer.Layer<AiService> = Layer.succeed(AiService, {
     return Effect.succeed(texts.map((text) => deterministicEmbedding(text)));
   },
 
-  draftRecallCard({ highlightText }) {
+  draftRecallCard({ highlightText, preferredMode }) {
     const trimmed = highlightText.trim();
+    if (preferredMode === "cloze") {
+      const words = trimmed.split(/\s+/);
+      const target = words.find((w) => w.length >= 5) ?? words[0] ?? "concept";
+      const clozed = trimmed.replace(target, `{{c1::${target}}}`);
+      return Effect.succeed({
+        mode: "cloze",
+        front: clozed,
+        back: target,
+      });
+    }
     return Effect.succeed({
       mode: "qa",
       front: `What core insight is captured by: "${trimmed.slice(0, 80)}"?`,

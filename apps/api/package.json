@@ -17,6 +17,9 @@
   "dependencies": {
     "@almetia/connectors": "workspace:*",
     "@almetia/db": "workspace:*",
+    "@almetia/domain-ai": "workspace:*",
+    "@almetia/domain-recall": "workspace:*",
+    "@almetia/domain-retrieval": "workspace:*",
     "@almetia/jobs": "workspace:*",
     "@almetia/logger": "workspace:*",
     "@almetia/runtime": "workspace:*",
