@@ -18,9 +18,12 @@ const app = createApiApp({
   issuerBaseUrl,
 });
 
+const hostname = process.env.HOST ?? "0.0.0.0";
+
 Bun.serve({
+  hostname,
   port,
   fetch: app.fetch,
 });
 
-logInfo("api.started", { port, issuerBaseUrl });
+logInfo("api.started", { hostname, port, issuerBaseUrl });
