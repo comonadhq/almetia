@@ -205,8 +205,47 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       "/recall/review",
       "/recall/upgrade",
       "/space/me",
+      "/space/rotate-inbox-slug",
       "/sync/pull",
     ]);
+
+    const meBeforeResp = await app.request("/v1/space/me", {
+      headers: { authorization: `Bearer ${jwt1}` },
+    });
+    expect(meBeforeResp.status).toBe(200);
+    const meBefore = (await meBeforeResp.json()) as { inboxSlug: string };
+
+    const forbiddenRotate = await app.request("/v1/space/rotate-inbox-slug", {
+      method: "POST",
+      headers: { authorization: `Bearer ${patSpaceReadOnly}` },
+    });
+    expect(forbiddenRotate.status).toBe(403);
+
+    const rotateResp = await app.request("/v1/space/rotate-inbox-slug", {
+      method: "POST",
+      headers: { authorization: `Bearer ${jwt1}` },
+    });
+    expect(rotateResp.status).toBe(200);
+    const rotated = (await rotateResp.json()) as {
+      id: string;
+      inboxSlug: string;
+      inboxSlugRotatedAt: string;
+    };
+    expect(rotated.id).toBe(space1Id);
+    expect(rotated.inboxSlug).toMatch(/^[0-9a-hjkmnp-tv-z]{10}$/);
+    expect(rotated.inboxSlug).not.toBe(meBefore.inboxSlug);
+    expect(rotated.inboxSlugRotatedAt.endsWith("Z")).toBe(true);
+
+    const meAfterResp = await app.request("/v1/space/me", {
+      headers: { authorization: `Bearer ${jwt1}` },
+    });
+    expect(meAfterResp.status).toBe(200);
+    const meAfter = (await meAfterResp.json()) as {
+      inboxSlug: string;
+      inboxSlugRotatedAt: string | null;
+    };
+    expect(meAfter.inboxSlug).toBe(rotated.inboxSlug);
+    expect(meAfter.inboxSlugRotatedAt).not.toBeNull();
   });
 
   test("enforces 429 Retry-After before DB checkout and maps malformed JSON to 400 [criterion:DOOR-1] [control:door-auth-parity]", async () => {

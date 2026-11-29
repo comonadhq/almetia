@@ -96,17 +96,22 @@ export function createRestApp(
         const query = c.req.query();
         rawInput = Object.keys(query).length > 0 ? query : {};
       } else {
-        try {
-          rawInput = await c.req.json();
-        } catch {
-          return c.json(
-            {
-              error: "bad_request",
-              message: "Malformed JSON body",
-              correlationId,
-            },
-            400,
-          );
+        const rawText = await c.req.text();
+        if (rawText.trim().length === 0) {
+          rawInput = {};
+        } else {
+          try {
+            rawInput = JSON.parse(rawText);
+          } catch {
+            return c.json(
+              {
+                error: "bad_request",
+                message: "Malformed JSON body",
+                correlationId,
+              },
+              400,
+            );
+          }
         }
       }
 

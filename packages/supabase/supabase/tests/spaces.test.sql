@@ -1,6 +1,6 @@
 begin;
 
-select plan(45);
+select plan(48);
 
 -- [control:pgtap-space-isolation] [criterion:RLS-1]
 -- 1. All 12 public tables enforce FORCE ROW LEVEL SECURITY.
@@ -64,6 +64,44 @@ select throws_ok(
   null,
   'duplicate owner_id on public.spaces fails with unique_violation'
 );
+
+-- Authenticated user cannot directly UPDATE inbox_slug, and can rotate via public.rotate_space_inbox_slug().
+create temp table _alice_initial_slug as
+select inbox_slug from public.spaces where owner_id = '11111111-1111-4111-8111-111111111111';
+grant select on table _alice_initial_slug to authenticated;
+
+select set_config('request.jwt.claim.sub', '11111111-1111-4111-8111-111111111111', true);
+select set_config('request.jwt.claims', '{"sub":"11111111-1111-4111-8111-111111111111","role":"authenticated"}', true);
+set local role authenticated;
+
+select throws_ok(
+  $$update public.spaces set inbox_slug = '0123456789'$$,
+  '42501',
+  null,
+  'authenticated cannot directly update spaces.inbox_slug'
+);
+
+select ok(
+  (
+    select r.inbox_slug ~ '^[0-9a-hjkmnp-tv-z]{10}$'
+       and r.inbox_slug <> (select inbox_slug from _alice_initial_slug)
+       and r.inbox_slug_rotated_at is not null
+    from public.rotate_space_inbox_slug() r
+  ),
+  'authenticated can rotate own Space inbox_slug via security definer function'
+);
+
+select set_config('request.jwt.claim.sub', '', true);
+select set_config('request.jwt.claims', '{}', true);
+
+select throws_ok(
+  $$select * from public.rotate_space_inbox_slug()$$,
+  '42501',
+  null,
+  'empty claims cannot rotate inbox_slug'
+);
+
+reset role;
 
 -- Bounded inbox_slug collision retry: 1 collision then success on attempt 2.
 create temp sequence _slug_calls start 1;

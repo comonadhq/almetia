@@ -493,10 +493,20 @@ export const SpaceMeResponseSchema = z.object({
   ownerId: z.string(),
   name: z.string(),
   inboxSlug: z.string(),
+  inboxSlugRotatedAt: z.string().nullable().optional(),
   plan: z.string(),
   createdAt: z.string(),
 });
 export type SpaceMeResponse = z.infer<typeof SpaceMeResponseSchema>;
+
+export const RotateInboxSlugResponseSchema = z.object({
+  id: z.string(),
+  inboxSlug: z.string(),
+  inboxSlugRotatedAt: z.string(),
+});
+export type RotateInboxSlugResponse = z.infer<
+  typeof RotateInboxSlugResponseSchema
+>;
 
 export const INBOUND_EMAIL_DOMAIN = "inbox.almetia.com";
 
@@ -508,6 +518,17 @@ export function fetchSpaceMe(
   client: AlmetiaApiClient,
 ): Promise<SpaceMeResponse> {
   return requestJson(client, "/space/me", SpaceMeResponseSchema);
+}
+
+export function rotateSpaceInboxSlug(
+  client: AlmetiaApiClient,
+): Promise<RotateInboxSlugResponse> {
+  return requestJson(
+    client,
+    "/space/rotate-inbox-slug",
+    RotateInboxSlugResponseSchema,
+    { method: "POST" },
+  );
 }
 
 export function fetchRelatedHighlights(

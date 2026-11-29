@@ -21,6 +21,7 @@ import {
   Check,
   Copy,
   Mail,
+  RefreshCw,
   Tablet,
   Upload,
 } from "lucide-react";
@@ -34,6 +35,7 @@ import {
   importKobo,
   importNewsletter,
   importReadwise,
+  rotateSpaceInboxSlug,
   type ImportSummaryResponse,
 } from "@/lib/api";
 
@@ -114,11 +116,18 @@ function JsonSourceForm({
 function SpaceInboxAddressBox({
   inboxAddress,
   loading,
+  rotating,
+  rotateError,
+  onRotate,
 }: {
   readonly inboxAddress: string | null;
   readonly loading: boolean;
+  readonly rotating: boolean;
+  readonly rotateError: string | null;
+  readonly onRotate: () => Promise<void>;
 }) {
   const [copied, setCopied] = useState(false);
+  const [confirmingRotate, setConfirmingRotate] = useState(false);
 
   useEffect(() => {
     if (!copied) return;
@@ -136,39 +145,95 @@ function SpaceInboxAddressBox({
     }
   }
 
+  async function handleConfirmRotate() {
+    await onRotate();
+    setConfirmingRotate(false);
+    setCopied(false);
+  }
+
   return (
-    <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-muted/40 px-4 py-3">
-      <div className="min-w-0">
-        <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
-          Your personal newsletter inbox
-        </p>
-        <p className="mt-1 truncate font-mono text-sm text-foreground">
-          {inboxAddress ??
-            (loading
-              ? "Loading your Space address..."
-              : "Sign in to load your inbox.almetia.com address")}
-        </p>
+    <div className="mb-5 flex flex-col gap-3 rounded-lg border border-border bg-muted/40 px-4 py-3">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0">
+          <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
+            Your personal newsletter inbox
+          </p>
+          <p className="mt-1 truncate font-mono text-sm text-foreground">
+            {inboxAddress ??
+              (loading
+                ? "Loading your Space address..."
+                : "Sign in to load your inbox.almetia.com address")}
+          </p>
+        </div>
+        <div className="flex shrink-0 flex-wrap items-center gap-2">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={!inboxAddress || rotating}
+            onClick={handleCopy}
+          >
+            {copied ? (
+              <>
+                <Check className="size-3.5" />
+                <span>Copied</span>
+              </>
+            ) : (
+              <>
+                <Copy className="size-3.5" />
+                <span>Copy address</span>
+              </>
+            )}
+          </Button>
+          {confirmingRotate ? null : (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              disabled={!inboxAddress || rotating}
+              onClick={() => setConfirmingRotate(true)}
+            >
+              <RefreshCw className="size-3.5" />
+              <span>Rotate address</span>
+            </Button>
+          )}
+        </div>
       </div>
-      <Button
-        type="button"
-        variant="outline"
-        size="sm"
-        disabled={!inboxAddress}
-        onClick={handleCopy}
-        className="shrink-0"
-      >
-        {copied ? (
-          <>
-            <Check className="size-3.5" />
-            <span>Copied</span>
-          </>
-        ) : (
-          <>
-            <Copy className="size-3.5" />
-            <span>Copy address</span>
-          </>
-        )}
-      </Button>
+
+      {confirmingRotate ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/70 pt-2.5 text-xs">
+          <span className="text-muted-foreground">
+            Rotating invalidates the current address immediately so spam stops
+            reaching your inbox.
+          </span>
+          <div className="flex items-center gap-2">
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              disabled={rotating}
+              onClick={() => setConfirmingRotate(false)}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              size="sm"
+              disabled={rotating}
+              onClick={() => void handleConfirmRotate()}
+            >
+              {rotating ? "Rotating..." : "Confirm rotate"}
+            </Button>
+          </div>
+        </div>
+      ) : null}
+
+      {rotateError ? (
+        <p role="alert" className="text-xs text-destructive">
+          {rotateError}
+        </p>
+      ) : null}
     </div>
   );
 }
@@ -180,6 +245,8 @@ function NewsletterImportForm({
 }) {
   const [inboxAddress, setInboxAddress] = useState<string | null>(null);
   const [loadingAddress, setLoadingAddress] = useState(true);
+  const [rotatingAddress, setRotatingAddress] = useState(false);
+  const [rotateError, setRotateError] = useState<string | null>(null);
   const [from, setFrom] = useState("");
   const [subject, setSubject] = useState("");
   const [body, setBody] = useState("");
@@ -207,6 +274,21 @@ function NewsletterImportForm({
       active = false;
     };
   }, []);
+
+  async function handleRotateAddress() {
+    setRotatingAddress(true);
+    setRotateError(null);
+    try {
+      const rotated = await rotateSpaceInboxSlug(createApiClient());
+      setInboxAddress(formatSpaceInboxAddress(rotated.inboxSlug));
+    } catch (err) {
+      setRotateError(
+        err instanceof Error ? err.message : "Could not rotate inbox address",
+      );
+    } finally {
+      setRotatingAddress(false);
+    }
+  }
 
   async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -243,6 +325,9 @@ function NewsletterImportForm({
         <SpaceInboxAddressBox
           inboxAddress={inboxAddress}
           loading={loadingAddress}
+          rotating={rotatingAddress}
+          rotateError={rotateError}
+          onRotate={handleRotateAddress}
         />
         <form onSubmit={handleSubmit} className="flex flex-col gap-3">
           <Input

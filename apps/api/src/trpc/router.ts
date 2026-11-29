@@ -34,7 +34,7 @@ import {
   TriageStateSchema,
 } from "@almetia/schemas";
 import { TRPCError } from "@trpc/server";
-import { and, desc, eq, isNull } from "drizzle-orm";
+import { and, desc, eq, isNull, sql } from "drizzle-orm";
 import { Effect } from "effect";
 import { z } from "zod";
 import {
@@ -160,6 +160,12 @@ const GhostreaderInputSchema = z.strictObject({
   includeRelated: z.boolean().default(true),
 });
 
+const RotatedInboxRowSchema = z.object({
+  id: z.string(),
+  inbox_slug: z.string(),
+  inbox_slug_rotated_at: z.string(),
+});
+
 export const appRouter = createTRPCRouter({
   space: createTRPCRouter({
     me: scopedProcedure("space:read")
@@ -189,6 +195,7 @@ export const appRouter = createTRPCRouter({
                     ownerId: spaces.ownerId,
                     name: spaces.name,
                     inboxSlug: spaces.inboxSlug,
+                    inboxSlugRotatedAt: spaces.inboxSlugRotatedAt,
                     plan: spaces.plan,
                     createdAt: spaces.createdAt,
                   })
@@ -217,8 +224,65 @@ export const appRouter = createTRPCRouter({
           ownerId: row.ownerId,
           name: row.name,
           inboxSlug: row.inboxSlug,
+          inboxSlugRotatedAt: row.inboxSlugRotatedAt?.toISOString() ?? null,
           plan: row.plan,
           createdAt: row.createdAt.toISOString(),
+        };
+      }),
+
+    rotateInboxSlug: scopedProcedure("space:write")
+      .meta({
+        rest: { method: "POST", path: "/space/rotate-inbox-slug" },
+        mcp: {
+          tool: "space_rotate_inbox_slug",
+          title: "Rotate Space inbox slug",
+          description:
+            "Generates a new inbox.almetia.com slug for the caller's Space and invalidates the previous address.",
+          readOnly: false,
+        },
+        scope: "space:write",
+        inputSchema: EmptyInputSchema,
+      })
+      .input(EmptyInputSchema.optional())
+      .mutation(async ({ ctx }) => {
+        const layer = makeSpaceDbLayer(ctx.spaceDb);
+        const result = await runDomainEffect(
+          withSpaceTxEffect(
+            { userId: ctx.principal.userId, role: "authenticated" },
+            (tx) =>
+              Effect.promise(async () => {
+                const raw = await tx.execute(sql`
+                  select
+                    id::text as id,
+                    inbox_slug,
+                    to_char(
+                      inbox_slug_rotated_at at time zone 'UTC',
+                      'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'
+                    ) as inbox_slug_rotated_at
+                  from public.rotate_space_inbox_slug()
+                `);
+                return z.array(RotatedInboxRowSchema).parse(Array.from(raw));
+              }),
+          ),
+          layer,
+        );
+        if (!result.ok) {
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Space inbox slug rotation failed",
+          });
+        }
+        const row = result.value[0];
+        if (row === undefined) {
+          throw new TRPCError({
+            code: "NOT_FOUND",
+            message: "Space not found",
+          });
+        }
+        return {
+          id: row.id,
+          inboxSlug: row.inbox_slug,
+          inboxSlugRotatedAt: row.inbox_slug_rotated_at,
         };
       }),
   }),

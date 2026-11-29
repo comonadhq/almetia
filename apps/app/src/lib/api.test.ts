@@ -4,6 +4,7 @@ import {
   fetchSpaceMe,
   fetchTriageQueue,
   formatSpaceInboxAddress,
+  rotateSpaceInboxSlug,
   searchBrain,
 } from "./api";
 import { parseClozeFront } from "./cloze";
@@ -101,6 +102,27 @@ describe("@almetia/app client helpers", () => {
     expect(space.inboxSlug).toBe("k7m9p2q4x8");
     expect(formatSpaceInboxAddress(space.inboxSlug)).toBe(
       "k7m9p2q4x8@inbox.almetia.com",
+    );
+
+    const rotateClient = createApiClient({
+      baseUrl: "https://api.almetia.com",
+      token: "jwt-test",
+      fetchFn: async (url, init) => {
+        expect(url).toBe("https://api.almetia.com/v1/space/rotate-inbox-slug");
+        expect(init?.method).toBe("POST");
+        return new Response(
+          JSON.stringify({
+            id: "space-1",
+            inboxSlug: "m4n6p8q2r9",
+            inboxSlugRotatedAt: "2026-11-29T19:20:00.000Z",
+          }),
+          { status: 200 },
+        );
+      },
+    });
+    const rotated = await rotateSpaceInboxSlug(rotateClient);
+    expect(formatSpaceInboxAddress(rotated.inboxSlug)).toBe(
+      "m4n6p8q2r9@inbox.almetia.com",
     );
   });
 });

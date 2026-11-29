@@ -9,6 +9,7 @@ import {
 
 export const ALL_SCOPES = [
   "space:read",
+  "space:write",
   "documents:read",
   "documents:write",
   "highlights:read",
