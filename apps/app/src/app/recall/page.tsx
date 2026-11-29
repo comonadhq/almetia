@@ -1,0 +1,243 @@
+"use client";
+
+import type { ReviewRating } from "@almetia/schemas";
+import {
+  Badge,
+  Button,
+  Card,
+  CardContent,
+  CardHeader,
+  CardTitle,
+  EmptyState,
+} from "@almetia/ui";
+import { CheckCircle2, Eye, RefreshCw, Sparkles } from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
+import {
+  createApiClient,
+  fetchDailyRecall,
+  type RecallCardItem,
+  submitRecallReview,
+} from "@/lib/api";
+import { parseClozeFront } from "@/lib/cloze";
+
+const RATINGS: readonly {
+  readonly value: ReviewRating;
+  readonly label: string;
+  readonly hint: string;
+}[] = [
+  { value: 1, label: "Again", hint: "1" },
+  { value: 2, label: "Hard", hint: "2" },
+  { value: 3, label: "Good", hint: "3" },
+  { value: 4, label: "Easy", hint: "4" },
+];
+
+function ClozePrompt({
+  text,
+  revealed,
+}: {
+  readonly text: string;
+  readonly revealed: boolean;
+}) {
+  return (
+    <>
+      {parseClozeFront(text).map((part) =>
+        part.kind === "cloze" ? (
+          <span
+            key={`${part.kind}-${part.text}`}
+            className="rounded bg-highlight px-1.5 py-0.5 font-sans text-base font-semibold text-highlight-foreground"
+          >
+            {revealed ? part.text : "[...]"}
+          </span>
+        ) : (
+          <span key={`${part.kind}-${part.text}`}>{part.text}</span>
+        ),
+      )}
+    </>
+  );
+}
+
+function RecallCardView({
+  card,
+  remaining,
+  revealed,
+  onReveal,
+  onGrade,
+}: {
+  readonly card: RecallCardItem;
+  readonly remaining: number;
+  readonly revealed: boolean;
+  readonly onReveal: () => void;
+  readonly onGrade: (rating: ReviewRating) => void;
+}) {
+  const isActive = card.mode !== "passive_resurface";
+  const showBack = !isActive || revealed;
+  const noteOrAnswer = card.back ?? card.highlightNote;
+
+  return (
+    <Card className="mx-auto w-full max-w-2xl">
+      <CardHeader>
+        <div className="flex items-center justify-between gap-2">
+          <Badge variant={isActive ? "primary" : "evergreen"}>
+            <Sparkles className="size-3" />
+            <span>{card.mode.replace("_", " ")}</span>
+          </Badge>
+          <span className="text-xs text-muted-foreground">
+            {remaining} remaining · {card.reps} prior reps
+          </span>
+        </div>
+        {card.documentTitle ? (
+          <CardTitle className="mt-2 text-sm font-medium text-muted-foreground">
+            {card.documentTitle}
+            {card.documentAuthor ? ` — ${card.documentAuthor}` : ""}
+          </CardTitle>
+        ) : null}
+      </CardHeader>
+
+      <CardContent className="flex flex-col gap-5">
+        <div className="rounded-lg bg-muted/50 p-6 font-serif text-xl leading-relaxed">
+          {card.mode === "cloze" ? (
+            <ClozePrompt text={card.front} revealed={revealed} />
+          ) : (
+            card.front
+          )}
+        </div>
+
+        {isActive && !revealed ? (
+          <Button variant="secondary" className="self-start" onClick={onReveal}>
+            <Eye className="size-4" />
+            <span>Reveal Answer</span>
+          </Button>
+        ) : null}
+
+        {showBack && noteOrAnswer ? (
+          <div className="rounded-lg border border-border bg-card p-4 text-sm text-muted-foreground">
+            <p className="font-medium text-foreground">
+              {isActive ? "Answer" : "Your Note"}
+            </p>
+            <p className="mt-1">{noteOrAnswer}</p>
+          </div>
+        ) : null}
+
+        {showBack ? (
+          <div className="grid grid-cols-4 gap-2 pt-2">
+            {RATINGS.map((rating) => (
+              <Button
+                key={rating.value}
+                variant={rating.value === 3 ? "evergreen" : "outline"}
+                onClick={() => onGrade(rating.value)}
+              >
+                <span>{rating.label}</span>
+                <kbd className="ml-1 rounded bg-background/40 px-1 text-[10px]">
+                  {rating.hint}
+                </kbd>
+              </Button>
+            ))}
+          </div>
+        ) : null}
+      </CardContent>
+    </Card>
+  );
+}
+
+export default function DailyRecallPage() {
+  const [cards, setCards] = useState<readonly RecallCardItem[]>([]);
+  const [revealed, setRevealed] = useState(false);
+  const [completedCount, setCompletedCount] = useState(0);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const loadDeck = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const client = createApiClient();
+      const res = await fetchDailyRecall(client, 15);
+      setCards(res.cards);
+      setRevealed(false);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Failed to load Daily Recall",
+      );
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadDeck();
+  }, [loadDeck]);
+
+  const current = cards[0];
+
+  async function handleGrade(rating: ReviewRating) {
+    if (!current) return;
+    setError(null);
+    try {
+      const client = createApiClient();
+      await submitRecallReview(client, { cardId: current.id, rating });
+      setCards((prev) => prev.slice(1));
+      setRevealed(false);
+      setCompletedCount((prev) => prev + 1);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Review submission failed");
+    }
+  }
+
+  return (
+    <div className="flex flex-col gap-6">
+      <header className="flex flex-wrap items-end justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-semibold tracking-tight">
+            Daily Recall
+          </h1>
+          <p className="mt-1 text-sm text-muted-foreground">
+            Dual-track FSRS review across curated Evergreen Highlights and
+            active Cloze or Q&A cards.
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <Badge variant="evergreen">{completedCount} reviewed today</Badge>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => void loadDeck()}
+            disabled={loading}
+          >
+            <RefreshCw className="size-3.5" />
+            <span>Reload</span>
+          </Button>
+        </div>
+      </header>
+
+      {error ? (
+        <div
+          role="alert"
+          className="rounded-lg border border-destructive/30 bg-destructive/10 px-4 py-3 text-sm text-destructive"
+        >
+          {error}
+        </div>
+      ) : null}
+
+      {current ? (
+        <RecallCardView
+          card={current}
+          remaining={cards.length}
+          revealed={revealed}
+          onReveal={() => setRevealed(true)}
+          onGrade={(rating) => void handleGrade(rating)}
+        />
+      ) : (
+        <EmptyState
+          title="All caught up"
+          description="Zero Recall Cards are due right now. Promote a Document to Evergreen or import your Kindle highlights to grow your daily review deck."
+          action={
+            <div className="flex items-center gap-2 text-sm text-evergreen">
+              <CheckCircle2 className="size-4" />
+              <span>FSRS schedule clear</span>
+            </div>
+          }
+        />
+      )}
+    </div>
+  );
+}
