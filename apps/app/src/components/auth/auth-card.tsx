@@ -1,33 +1,5 @@
+import { AlmetiaMark } from "@almetia/ui";
 import type { ReactNode } from "react";
-
-function AlmetiaAuthMark() {
-  return (
-    <span className="inline-flex size-10 items-center justify-center rounded-xl border border-border bg-card shadow-xs">
-      <svg
-        width="20"
-        height="20"
-        viewBox="0 0 24 24"
-        fill="none"
-        aria-hidden="true"
-        className="text-evergreen"
-      >
-        <path
-          d="M4.5 5.5C4.5 4.67 5.17 4 6 4H11.5C13.43 4 15 5.57 15 7.5V19.5C15 18.67 14.33 18 13.5 18H6C5.17 18 4.5 17.33 4.5 16.5V5.5Z"
-          stroke="currentColor"
-          strokeWidth="1.75"
-          strokeLinejoin="round"
-        />
-        <path
-          d="M19.5 5.5C19.5 4.67 18.83 4 18 4H15.5C13.57 4 12 5.57 12 7.5V19.5C12 18.67 12.67 18 13.5 18H18C18.83 18 19.5 17.33 19.5 16.5V5.5Z"
-          stroke="currentColor"
-          strokeWidth="1.75"
-          strokeLinejoin="round"
-        />
-        <circle cx="16.5" cy="9" r="1.5" fill="currentColor" />
-      </svg>
-    </span>
-  );
-}
 
 export function AuthCard({
   title,
@@ -53,7 +25,7 @@ export function AuthCard({
             aria-label="Almetia home"
             className="inline-flex items-center gap-2.5 text-foreground transition-opacity hover:opacity-85"
           >
-            <AlmetiaAuthMark />
+            <AlmetiaMark className="size-9 text-foreground" />
           </a>
           <div className="space-y-1.5">
             <h1 className="font-serif text-2xl font-medium tracking-tight text-foreground">

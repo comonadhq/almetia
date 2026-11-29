@@ -7,6 +7,16 @@
     "version": "0.1.0",
     "orientation": "portrait",
     "userInterfaceStyle": "automatic",
+    "icon": "./assets/icon.png",
+    "splash": {
+      "image": "./assets/splash-icon.png",
+      "resizeMode": "contain",
+      "backgroundColor": "#faf8f4",
+      "dark": {
+        "image": "./assets/splash-icon-dark.png",
+        "backgroundColor": "#0b0c0e"
+      }
+    },
     "platforms": ["ios", "android"],
     "ios": {
       "supportsTablet": true,
@@ -26,6 +36,10 @@
     },
     "android": {
       "package": "com.almetia.app",
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/adaptive-icon.png",
+        "backgroundColor": "#0b0c0e"
+      },
       "intentFilters": [
         {
           "action": "SEND",
@@ -50,6 +64,9 @@
           ]
         }
       ]
+    },
+    "web": {
+      "favicon": "./assets/favicon.png"
     },
     "experiments": {
       "typedRoutes": true

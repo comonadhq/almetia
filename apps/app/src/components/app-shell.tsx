@@ -1,15 +1,7 @@
 "use client";
 
-import { Button } from "@almetia/ui";
-import {
-  Brain,
-  Compass,
-  Inbox,
-  LogOut,
-  Sparkles,
-  Upload,
-  User,
-} from "lucide-react";
+import { AlmetiaMark, Button } from "@almetia/ui";
+import { Brain, Inbox, LogOut, Sparkles, Upload, User } from "lucide-react";
 import type { Route } from "next";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
@@ -55,9 +47,7 @@ export function AppShell({
           href="/"
           className="flex items-center gap-2.5 rounded-lg px-2 py-1.5 text-foreground transition-colors hover:bg-muted"
         >
-          <span className="flex size-8 items-center justify-center rounded-lg bg-primary text-primary-foreground">
-            <Compass className="size-4" />
-          </span>
+          <AlmetiaMark className="size-7 text-foreground" />
           <div>
             <p className="font-serif text-base font-semibold tracking-tight">
               Almetia

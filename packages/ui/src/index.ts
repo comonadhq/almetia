@@ -1,3 +1,4 @@
+export { AlmetiaMark } from "./components/almetia-mark";
 export { Button } from "./components/button";
 export { buttonVariants } from "./components/button-variants";
 export { Input, Textarea } from "./components/input";

@@ -99,6 +99,7 @@ async function bootDesktop() {
     width: 1280,
     height: 860,
     title: "Almetia",
+    icon: join(__dirname, "../../assets/icon.png"),
     webPreferences: {
       preload: join(__dirname, "../preload/index.ts"),
       contextIsolation: true,
