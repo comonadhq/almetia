@@ -61,12 +61,6 @@ Done when. A Kindle sync, a cached link promoted to `evergreen`, a `ts-fsrs` rev
 
 State. exited
 Demo. A signed-in user calls `/trpc`, `/v1`, and `/mcp` on the local stack while `pgTAP` proves cross-Space isolation and door parity passes.
-Proof. `bun run test && bun run parity:doors`
-Depends on. None.
-Target. 2026-12-06
-Blocks.
-- B01 Scaffold Turborepo, Bun catalog, declarative Space SQL with pgvector, derived Drizzle DB, and Effect runtime. Lane. a. Brief. done.
-- B02 Ship Hono API with tRPC v11, REST v1, stateless Streamable HTTP MCP, OAuth and PATs, and Trigger.dev v4 host. Lane. a. Depends on. B01. Brief. done.
 
 ### M1 Daily personal use works across Web, Electron Kindle sync, link cache, recall, and MCP
 
@@ -76,10 +70,10 @@ Proof. `bun run test:e2e:m1`
 Depends on. M0.
 Target. 2026-12-20
 Blocks.
-- B03 Ship Readwise importer and Trigger.dev URL background caching with defuddle, Playwright fallback, image archival, and AI SDK v7 enrichment. Lane. b. Depends on. B02. Brief. stub.
-- B04 Ship Next.js 16 web app with UI SDK, Triage Queue, Markdown Reader with highlighting, and evergreen promotion. Lane. c. Depends on. B02, B03. Brief. stub.
+- B03 Ship Readwise importer and Trigger.dev URL background caching with defuddle, Playwright fallback, image archival, and AI SDK v7 enrichment. Lane. b. Brief. stub.
+- B04 Ship Next.js 16 web app with UI SDK, Triage Queue, Markdown Reader with highlighting, and evergreen promotion. Lane. c. Depends on. B03. Brief. stub.
 - B05 Ship dual-track ts-fsrs recall engine, hybrid FTS and pgvector RRF retrieval, and second-brain MCP tools. Lane. c. Depends on. B03, B04. Brief. stub.
-- B06 Ship Electron desktop app with local companion server, sqlite-sync, isolated Kindle Cloud sync, and USB My Clippings watcher. Lane. b. Depends on. B02, B03. Brief. stub.
+- B06 Ship Electron desktop app with local companion server, sqlite-sync, isolated Kindle Cloud sync, and USB My Clippings watcher. Lane. b. Depends on. B03. Brief. stub.
 
 ### M2 Expo mobile app adds one-tap link sharing, offline reading, and a daily recall widget
 
