@@ -97,7 +97,7 @@ create policy users_update_own on public.users
   using (id = (select auth.uid()))
   with check (id = (select auth.uid()));
 
-revoke all on table public.users from public, anon;
+revoke all on table public.users from public, anon, authenticated;
 grant select on table public.users to authenticated;
 grant update (locale, timezone) on table public.users to authenticated;
 
@@ -136,7 +136,7 @@ create policy spaces_update_own on public.spaces
   using (owner_id = (select auth.uid()))
   with check (owner_id = (select auth.uid()));
 
-revoke all on table public.spaces from public, anon;
+revoke all on table public.spaces from public, anon, authenticated;
 grant select on table public.spaces to authenticated;
 grant update (name, settings) on table public.spaces to authenticated;
 
@@ -621,7 +621,7 @@ create policy review_logs_space_all on public.review_logs
   using (space_id in (select private.space_ids_for_user()))
   with check (space_id in (select private.space_ids_for_user()));
 
-revoke all on table public.review_logs from public, anon;
+revoke all on table public.review_logs from public, anon, authenticated;
 grant select, insert on table public.review_logs to authenticated;
 create table public.knowledge_links (
   id uuid not null default gen_random_uuid(),

@@ -198,5 +198,5 @@ create policy review_logs_space_all on public.review_logs
   using (space_id in (select private.space_ids_for_user()))
   with check (space_id in (select private.space_ids_for_user()));
 
-revoke all on table public.review_logs from public, anon;
+revoke all on table public.review_logs from public, anon, authenticated;
 grant select, insert on table public.review_logs to authenticated;

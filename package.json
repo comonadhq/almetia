@@ -53,6 +53,7 @@
     "supabase:start": "supabase start --workdir packages/supabase",
     "supabase:stop": "supabase stop --workdir packages/supabase",
     "supabase:reset": "supabase db reset --workdir packages/supabase",
+    "test:pgtap": "supabase test db --workdir packages/supabase",
     "test": "bun tooling/gates.ts \"turbo test=turbo run test --continue\"",
     "typecheck": "turbo run typecheck"
   },
