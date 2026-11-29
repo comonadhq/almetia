@@ -31,6 +31,35 @@ const LocalNoteRowSchema = z.object({
   sync_seq: z.number(),
 });
 
+const LocalSnapshotRowSchema = z.object({
+  id: z.string(),
+  document_id: z.string(),
+  markdown_content: z.string(),
+  extracted_with: z.string(),
+  captured_at: z.string(),
+});
+
+const LocalRecallCardRowSchema = z.object({
+  id: z.string(),
+  highlight_id: z.string().nullable(),
+  mode: z.string(),
+  front: z.string(),
+  back: z.string().nullable(),
+  due_at: z.string(),
+  reps: z.number(),
+  document_title: z.string().nullable(),
+});
+
+export type OutboxKind = "save_url" | "create_highlight" | "submit_review";
+
+const OutboxRowSchema = z.object({
+  id: z.string(),
+  kind: z.enum(["save_url", "create_highlight", "submit_review"]),
+  payload_json: z.string(),
+  created_at: z.string(),
+});
+export type OutboxItem = z.infer<typeof OutboxRowSchema>;
+
 const MetaRowSchema = z.object({ value: z.string() });
 const CountRowSchema = z.object({ count: z.number() });
 
@@ -46,10 +75,25 @@ export interface LocalSpaceStore {
   readonly getCursor: () => number;
   readonly applyDelta: (payload: SyncDeltaPayload) => SyncCursorState;
   readonly listDocuments: () => readonly z.infer<typeof LocalDocRowSchema>[];
+  readonly getLatestSnapshot: (
+    documentId: string,
+  ) => z.infer<typeof LocalSnapshotRowSchema> | null;
   readonly listHighlights: (
     documentId?: string,
   ) => readonly z.infer<typeof LocalHighlightRowSchema>[];
+  readonly listDueRecallCards: (
+    nowIso?: string,
+    limit?: number,
+  ) => readonly z.infer<typeof LocalRecallCardRowSchema>[];
   readonly listNotes: () => readonly z.infer<typeof LocalNoteRowSchema>[];
+  readonly enqueueOutbox: (
+    id: string,
+    kind: OutboxKind,
+    payload: Record<string, unknown>,
+    createdAtIso?: string,
+  ) => void;
+  readonly listOutbox: () => readonly OutboxItem[];
+  readonly deleteOutboxItem: (id: string) => void;
   readonly getStats: () => SyncCursorState;
   readonly close: () => void;
 }
@@ -266,6 +310,17 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
         )
         .map((row) => LocalDocRowSchema.parse(row));
     },
+    getLatestSnapshot(documentId) {
+      const rows = driver.all(
+        `select id, document_id, markdown_content, extracted_with, captured_at
+         from document_snapshots
+         where deleted_at is null and document_id = ?
+         order by captured_at desc limit 1`,
+        [documentId],
+      );
+      const first = rows[0];
+      return first === undefined ? null : LocalSnapshotRowSchema.parse(first);
+    },
     listHighlights(documentId) {
       const rows =
         documentId !== undefined
@@ -281,6 +336,25 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
             );
       return rows.map((row) => LocalHighlightRowSchema.parse(row));
     },
+    listDueRecallCards(nowIso = new Date().toISOString(), limit = 15) {
+      return driver
+        .all(
+          `select
+             rc.id, rc.highlight_id, rc.mode, rc.front, rc.back, rc.due_at, rc.reps,
+             d.title as document_title
+           from recall_cards rc
+           left join highlights h on h.id = rc.highlight_id
+           left join documents d on d.id = h.document_id
+           where rc.deleted_at is null
+             and rc.muted = 0
+             and rc.due_at <= ?
+             and (d.id is null or d.brain_status = 'evergreen')
+           order by rc.due_at asc
+           limit ?`,
+          [nowIso, limit],
+        )
+        .map((row) => LocalRecallCardRowSchema.parse(row));
+    },
     listNotes() {
       return driver
         .all(
@@ -288,6 +362,24 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
            from notes where deleted_at is null order by updated_at desc`,
         )
         .map((row) => LocalNoteRowSchema.parse(row));
+    },
+    enqueueOutbox(id, kind, payload, createdAtIso = new Date().toISOString()) {
+      driver.run(
+        `insert or ignore into sync_outbox (id, kind, payload_json, created_at)
+         values (?, ?, ?, ?)`,
+        [id, kind, JSON.stringify(payload), createdAtIso],
+      );
+    },
+    listOutbox() {
+      return driver
+        .all(
+          `select id, kind, payload_json, created_at
+           from sync_outbox order by created_at asc`,
+        )
+        .map((row) => OutboxRowSchema.parse(row));
+    },
+    deleteOutboxItem(id) {
+      driver.run("delete from sync_outbox where id = ?", [id]);
     },
     getStats,
     close() {

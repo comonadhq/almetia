@@ -228,4 +228,11 @@ create table if not exists sync_meta (
   key text primary key,
   value text not null
 );
+
+create table if not exists sync_outbox (
+  id text primary key,
+  kind text not null,
+  payload_json text not null,
+  created_at text not null
+);
 `;

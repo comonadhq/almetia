@@ -104,6 +104,19 @@ describe("@almetia/sqlite-sync", () => {
     expect(store.listDocuments().length).toBe(1);
     expect(store.listNotes().length).toBe(1);
 
+    // Offline outbox enqueue, list, and delete
+    store.enqueueOutbox("ob-1", "create_highlight", {
+      documentId: "doc-1",
+      text: "Offline passage",
+    });
+    store.enqueueOutbox("ob-1", "create_highlight", {
+      documentId: "doc-1",
+      text: "Offline passage",
+    });
+    expect(store.listOutbox().length).toBe(1);
+    store.deleteOutboxItem("ob-1");
+    expect(store.listOutbox().length).toBe(0);
+
     store.close();
   });
 });
