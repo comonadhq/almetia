@@ -15,10 +15,20 @@ import {
   TabsTab,
   Textarea,
 } from "@almetia/ui";
-import { BookMarked, BookOpen, Mail, Tablet, Upload } from "lucide-react";
-import { useState } from "react";
+import {
+  BookMarked,
+  BookOpen,
+  Check,
+  Copy,
+  Mail,
+  Tablet,
+  Upload,
+} from "lucide-react";
+import { useEffect, useState } from "react";
 import {
   createApiClient,
+  fetchSpaceMe,
+  formatSpaceInboxAddress,
   importAppleBooks,
   importKindleClippings,
   importKobo,
@@ -101,14 +111,102 @@ function JsonSourceForm({
   );
 }
 
+function SpaceInboxAddressBox({
+  inboxAddress,
+  loading,
+}: {
+  readonly inboxAddress: string | null;
+  readonly loading: boolean;
+}) {
+  const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    if (!copied) return;
+    const timer = window.setTimeout(() => setCopied(false), 2000);
+    return () => window.clearTimeout(timer);
+  }, [copied]);
+
+  async function handleCopy() {
+    if (!inboxAddress) return;
+    try {
+      await navigator.clipboard.writeText(inboxAddress);
+      setCopied(true);
+    } catch {
+      setCopied(false);
+    }
+  }
+
+  return (
+    <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-muted/40 px-4 py-3">
+      <div className="min-w-0">
+        <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
+          Your personal newsletter inbox
+        </p>
+        <p className="mt-1 truncate font-mono text-sm text-foreground">
+          {inboxAddress ??
+            (loading
+              ? "Loading your Space address..."
+              : "Sign in to load your inbox.almetia.com address")}
+        </p>
+      </div>
+      <Button
+        type="button"
+        variant="outline"
+        size="sm"
+        disabled={!inboxAddress}
+        onClick={handleCopy}
+        className="shrink-0"
+      >
+        {copied ? (
+          <>
+            <Check className="size-3.5" />
+            <span>Copied</span>
+          </>
+        ) : (
+          <>
+            <Copy className="size-3.5" />
+            <span>Copy address</span>
+          </>
+        )}
+      </Button>
+    </div>
+  );
+}
+
 function NewsletterImportForm({
   callbacks,
 }: {
   readonly callbacks: ImportCallbacks;
 }) {
+  const [inboxAddress, setInboxAddress] = useState<string | null>(null);
+  const [loadingAddress, setLoadingAddress] = useState(true);
   const [from, setFrom] = useState("");
   const [subject, setSubject] = useState("");
   const [body, setBody] = useState("");
+
+  useEffect(() => {
+    let active = true;
+    const client = createApiClient();
+    fetchSpaceMe(client)
+      .then((space) => {
+        if (active) {
+          setInboxAddress(formatSpaceInboxAddress(space.inboxSlug));
+        }
+      })
+      .catch(() => {
+        if (active) {
+          setInboxAddress(null);
+        }
+      })
+      .finally(() => {
+        if (active) {
+          setLoadingAddress(false);
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -117,7 +215,7 @@ function NewsletterImportForm({
       const client = createApiClient();
       const result = await importNewsletter(client, {
         from: from.trim(),
-        to: "inbox@inbox.almetia.com",
+        to: inboxAddress ?? "inbox@inbox.almetia.com",
         subject: subject.trim(),
         html: body,
       });
@@ -136,12 +234,16 @@ function NewsletterImportForm({
       <CardHeader>
         <CardTitle>Newsletter Issue Import</CardTitle>
         <CardDescription>
-          Forward newsletters to your Space address on{" "}
-          <code>inbox.almetia.com</code> or paste an HTML issue below. Issues
-          arrive in your Triage Inbox without auto-enrolling recall.
+          Subscribe with or forward newsletters to your personal{" "}
+          <code>inbox.almetia.com</code> address, or paste an HTML issue below.
+          Issues arrive in your Triage Inbox without auto-enrolling recall.
         </CardDescription>
       </CardHeader>
       <CardContent>
+        <SpaceInboxAddressBox
+          inboxAddress={inboxAddress}
+          loading={loadingAddress}
+        />
         <form onSubmit={handleSubmit} className="flex flex-col gap-3">
           <Input
             required

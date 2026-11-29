@@ -488,6 +488,28 @@ export function importNewsletter(
   );
 }
 
+export const SpaceMeResponseSchema = z.object({
+  id: z.string(),
+  ownerId: z.string(),
+  name: z.string(),
+  inboxSlug: z.string(),
+  plan: z.string(),
+  createdAt: z.string(),
+});
+export type SpaceMeResponse = z.infer<typeof SpaceMeResponseSchema>;
+
+export const INBOUND_EMAIL_DOMAIN = "inbox.almetia.com";
+
+export function formatSpaceInboxAddress(inboxSlug: string): string {
+  return `${inboxSlug.trim().toLowerCase()}@${INBOUND_EMAIL_DOMAIN}`;
+}
+
+export function fetchSpaceMe(
+  client: AlmetiaApiClient,
+): Promise<SpaceMeResponse> {
+  return requestJson(client, "/space/me", SpaceMeResponseSchema);
+}
+
 export function fetchRelatedHighlights(
   client: AlmetiaApiClient,
   input: {

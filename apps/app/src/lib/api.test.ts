@@ -1,5 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { createApiClient, fetchTriageQueue, searchBrain } from "./api";
+import {
+  createApiClient,
+  fetchSpaceMe,
+  fetchTriageQueue,
+  formatSpaceInboxAddress,
+  searchBrain,
+} from "./api";
 import { parseClozeFront } from "./cloze";
 
 describe("@almetia/app client helpers", () => {
@@ -68,6 +74,33 @@ describe("@almetia/app client helpers", () => {
     );
     expect(calls[1]?.url).toBe(
       "http://127.0.0.1:3602/v1/brain/search?query=metis&scope=evergreen&limit=12",
+    );
+  });
+
+  test("fetches Space metadata and formats the personal inbox.almetia.com address", async () => {
+    const client = createApiClient({
+      baseUrl: "https://api.almetia.com",
+      token: "jwt-test",
+      fetchFn: async (url) => {
+        expect(url).toBe("https://api.almetia.com/v1/space/me");
+        return new Response(
+          JSON.stringify({
+            id: "space-1",
+            ownerId: "user-1",
+            name: "Personal",
+            inboxSlug: "k7m9p2q4x8",
+            plan: "personal",
+            createdAt: "2026-11-29T12:00:00.000Z",
+          }),
+          { status: 200 },
+        );
+      },
+    });
+
+    const space = await fetchSpaceMe(client);
+    expect(space.inboxSlug).toBe("k7m9p2q4x8");
+    expect(formatSpaceInboxAddress(space.inboxSlug)).toBe(
+      "k7m9p2q4x8@inbox.almetia.com",
     );
   });
 });
