@@ -91,6 +91,18 @@
         "typescript": "catalog:",
       },
     },
+    "apps/extension": {
+      "name": "@almetia/extension",
+      "version": "0.1.0",
+      "dependencies": {
+        "zod": "catalog:",
+      },
+      "devDependencies": {
+        "@almetia/tsconfig": "workspace:*",
+        "@types/bun": "catalog:",
+        "typescript": "catalog:",
+      },
+    },
     "apps/mobile": {
       "name": "@almetia/mobile",
       "version": "0.0.0",
@@ -473,6 +485,8 @@
     "@almetia/domain-recall": ["@almetia/domain-recall@workspace:packages/domain-recall"],
 
     "@almetia/domain-retrieval": ["@almetia/domain-retrieval@workspace:packages/domain-retrieval"],
+
+    "@almetia/extension": ["@almetia/extension@workspace:apps/extension"],
 
     "@almetia/jobs": ["@almetia/jobs@workspace:packages/jobs"],
 

@@ -7,6 +7,7 @@ const CLIENT_PREFIXES = [
   "apps/app/",
   "apps/web/",
   "apps/mobile/",
+  "apps/extension/",
   "apps/desktop/src/renderer/",
   "packages/ui/",
 ] as const;

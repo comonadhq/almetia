@@ -1,0 +1,200 @@
+import { describe, expect, test } from "bun:test";
+import {
+  buildPortalDocumentUrl,
+  clipPageAndOptionalHighlight,
+  type ExtensionConfig,
+  type FetchLike,
+  testApiConnection,
+  validateClippableUrl,
+} from "./clipper";
+
+const BASE_CONFIG: ExtensionConfig = {
+  apiBaseUrl: "https://api.almetia.com/",
+  token: "alm_pat_test_secret_token",
+};
+
+describe("validateClippableUrl", () => {
+  test("accepts http and https web URLs", () => {
+    expect(validateClippableUrl("https://almetia.com/docs")).toEqual({
+      ok: true,
+      url: "https://almetia.com/docs",
+    });
+    expect(validateClippableUrl("http://example.com/post?a=1")).toEqual({
+      ok: true,
+      url: "http://example.com/post?a=1",
+    });
+  });
+
+  test("rejects chrome internal URLs and missing URLs", () => {
+    expect(validateClippableUrl("chrome://extensions").ok).toBe(false);
+    expect(validateClippableUrl("about:blank").ok).toBe(false);
+    expect(validateClippableUrl(undefined).ok).toBe(false);
+  });
+});
+
+describe("buildPortalDocumentUrl", () => {
+  test("links directly to the Almetia portal document view", () => {
+    expect(buildPortalDocumentUrl("doc-123")).toBe(
+      "https://app.almetia.com/documents/doc-123",
+    );
+  });
+});
+
+describe("testApiConnection", () => {
+  test("calls GET /v1/space/me with bearer auth and returns Space metadata", async () => {
+    const calls: { url: string; auth: string | null }[] = [];
+    const fakeFetch: FetchLike = async (input, init) => {
+      const headers = new Headers(init?.headers);
+      calls.push({ url: input, auth: headers.get("authorization") });
+      return new Response(
+        JSON.stringify({
+          id: "space-1",
+          name: "Personal Space",
+          inboxSlug: "reader-abc",
+          plan: "pro",
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+
+    const space = await testApiConnection(BASE_CONFIG, fakeFetch);
+    expect(space.name).toBe("Personal Space");
+    expect(calls).toEqual([
+      {
+        url: "https://api.almetia.com/v1/space/me",
+        auth: "Bearer alm_pat_test_secret_token",
+      },
+    ]);
+  });
+
+  test("surfaces structured API error messages on 401", async () => {
+    const fakeFetch: FetchLike = async () =>
+      new Response(
+        JSON.stringify({
+          error: "invalid_token",
+          message: "Personal Access Token has been revoked",
+        }),
+        { status: 401, headers: { "content-type": "application/json" } },
+      );
+
+    await expect(testApiConnection(BASE_CONFIG, fakeFetch)).rejects.toThrow(
+      "Personal Access Token has been revoked",
+    );
+  });
+});
+
+describe("clipPageAndOptionalHighlight", () => {
+  test("saves page without creating a highlight when selection is blank", async () => {
+    const paths: string[] = [];
+    const fakeFetch: FetchLike = async (input) => {
+      paths.push(input);
+      return new Response(
+        JSON.stringify({
+          document: {
+            id: "doc-abc",
+            title: "Calm Reading",
+            canonicalUrl: "https://example.com/calm",
+            readingStatus: "inbox",
+            fetchStatus: "pending",
+          },
+          jobQueued: true,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+
+    const result = await clipPageAndOptionalHighlight(
+      BASE_CONFIG,
+      {
+        url: "https://example.com/calm",
+        title: "Calm Reading",
+        selectionText: "   ",
+      },
+      fakeFetch,
+    );
+
+    expect(paths).toEqual(["https://api.almetia.com/v1/documents/save-url"]);
+    expect(result).toEqual({
+      documentId: "doc-abc",
+      title: "Calm Reading",
+      portalUrl: "https://app.almetia.com/documents/doc-abc",
+      highlightId: null,
+      highlightDeduplicated: false,
+    });
+  });
+
+  test("saves page and creates linked highlight with note when selection is provided", async () => {
+    const requests: { url: string; body: unknown }[] = [];
+    const fakeFetch: FetchLike = async (input, init) => {
+      const parsedBody: unknown =
+        typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+      requests.push({ url: input, body: parsedBody });
+
+      if (input.endsWith("/v1/documents/save-url")) {
+        return new Response(
+          JSON.stringify({
+            document: {
+              id: "doc-999",
+              title: "Second Brain Notes",
+              canonicalUrl: "https://example.com/notes",
+              readingStatus: "inbox",
+              fetchStatus: "pending",
+            },
+            jobQueued: true,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+
+      return new Response(
+        JSON.stringify({
+          highlight: {
+            id: "hl-777",
+            documentId: "doc-999",
+            text: "Knowledge compounds when revisited.",
+            note: "Core recall principle",
+          },
+          deduplicated: false,
+          recallCardCreated: false,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+
+    const result = await clipPageAndOptionalHighlight(
+      BASE_CONFIG,
+      {
+        url: "https://example.com/notes",
+        title: "Second Brain Notes",
+        selectionText: "Knowledge compounds when revisited.",
+        note: "Core recall principle",
+      },
+      fakeFetch,
+    );
+
+    expect(requests).toEqual([
+      {
+        url: "https://api.almetia.com/v1/documents/save-url",
+        body: {
+          url: "https://example.com/notes",
+          title: "Second Brain Notes",
+        },
+      },
+      {
+        url: "https://api.almetia.com/v1/highlights",
+        body: {
+          documentId: "doc-999",
+          text: "Knowledge compounds when revisited.",
+          note: "Core recall principle",
+        },
+      },
+    ]);
+    expect(result).toEqual({
+      documentId: "doc-999",
+      title: "Second Brain Notes",
+      portalUrl: "https://app.almetia.com/documents/doc-999",
+      highlightId: "hl-777",
+      highlightDeduplicated: false,
+    });
+  });
+});
