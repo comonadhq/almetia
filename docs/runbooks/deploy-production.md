@@ -7,7 +7,7 @@ This runbook lists the exact commands to provision and deploy Almetia on `almeti
 Domain split:
 
 - `app.almetia.com` -> Portal web app (`apps/app`, Vercel project `comonad/almetia-app`).
-- `almetia.com` -> Reserved for the future marketing site (`apps/web`).
+- `almetia.com` -> Marketing site (`apps/web`, Vercel project `comonad/almetia-web`, `prj_VqnP6gsOiJoB70VNODHMPQZ56DCO`).
 - `api.almetia.com` -> Hono API (`apps/api`, Fly.io `almetia-api` under `comonad`).
 - `mail.almetia.com` -> Resend Comonad Pro (`eu-west-1`, verified).
 
@@ -15,7 +15,7 @@ Active DNS-only (grey cloud) records in Cloudflare for `almetia.com`:
 
 | Type    | Name                     | Target                                  | Proxy    |
 | ------- | ------------------------ | --------------------------------------- | -------- |
-| `A`     | `@`                      | `216.150.1.1` (reserved for `apps/web`) | DNS only |
+| `A`     | `@`                      | `216.150.1.1` (`almetia-web` on Vercel) | DNS only |
 | `CNAME` | `app`                    | `1b0d6df49f5c48d1.vercel-dns-016.com`   | DNS only |
 | `A`     | `api`                    | `66.241.124.38`                         | DNS only |
 | `AAAA`  | `api`                    | `2a09:8280:1::22d:c3e6:0`               | DNS only |
@@ -57,9 +57,10 @@ fly certs add api.almetia.com -a almetia-api
 
 Verify health: `curl -fsS https://api.almetia.com/health`.
 
-## 4. Vercel (`apps/app`, Comonad Team)
+## 4. Vercel (`apps/app` and `apps/web`, Comonad Team)
 
-Project `comonad/almetia-app` is linked to `vahaah/almetia` with `rootDirectory = apps/app`:
+- Portal: `comonad/almetia-app` (`prj_wQfwo6Ts1SCdNzzt4jXX9AlLm4pO`) linked to `vahaah/almetia` with `rootDirectory = apps/app` on `app.almetia.com`.
+- Marketing site: `comonad/almetia-web` (`prj_VqnP6gsOiJoB70VNODHMPQZ56DCO`) linked to `vahaah/almetia` with `rootDirectory = apps/web` on `almetia.com`.
 
 ```bash
 vercel deploy --prod --scope comonad --yes

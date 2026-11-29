@@ -1,4 +1,5 @@
-export { Button, buttonVariants } from "./components/button";
+export { Button } from "./components/button";
+export { buttonVariants } from "./components/button-variants";
 export { Input, Textarea } from "./components/input";
 export {
   Badge,

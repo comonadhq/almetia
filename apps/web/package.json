@@ -1,0 +1,32 @@
+{
+  "name": "@almetia/web",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "next build",
+    "dev": "next dev -p 3600",
+    "lint": "bunx --no-install oxlint --deny-warnings . && bunx --no-install react-doctor . --blocking error --no-score --no-supply-chain --yes --no-respect-inline-disables",
+    "start": "next start -p 3600",
+    "test": "bun test src",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@almetia/ui": "workspace:*",
+    "@tailwindcss/postcss": "catalog:",
+    "lucide-react": "catalog:",
+    "next": "catalog:",
+    "react": "catalog:",
+    "react-dom": "catalog:",
+    "tailwindcss": "catalog:"
+  },
+  "devDependencies": {
+    "@almetia/tsconfig": "workspace:*",
+    "@types/bun": "catalog:",
+    "@types/node": "catalog:",
+    "@types/react": "catalog:",
+    "@types/react-dom": "catalog:",
+    "react-doctor": "catalog:",
+    "typescript": "catalog:"
+  }
+}

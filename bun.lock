@@ -133,6 +133,28 @@
         "typescript": "catalog:",
       },
     },
+    "apps/web": {
+      "name": "@almetia/web",
+      "version": "0.0.0",
+      "dependencies": {
+        "@almetia/ui": "workspace:*",
+        "@tailwindcss/postcss": "catalog:",
+        "lucide-react": "catalog:",
+        "next": "catalog:",
+        "react": "catalog:",
+        "react-dom": "catalog:",
+        "tailwindcss": "catalog:",
+      },
+      "devDependencies": {
+        "@almetia/tsconfig": "workspace:*",
+        "@types/bun": "catalog:",
+        "@types/node": "catalog:",
+        "@types/react": "catalog:",
+        "@types/react-dom": "catalog:",
+        "react-doctor": "catalog:",
+        "typescript": "catalog:",
+      },
+    },
     "packages/connectors": {
       "name": "@almetia/connectors",
       "version": "0.0.0",
@@ -449,6 +471,8 @@
     "@almetia/tsconfig": ["@almetia/tsconfig@workspace:packages/tsconfig"],
 
     "@almetia/ui": ["@almetia/ui@workspace:packages/ui"],
+
+    "@almetia/web": ["@almetia/web@workspace:apps/web"],
 
     "@astrojs/compiler": ["@astrojs/compiler@4.0.0", "", {}, "sha512-eouss7G8ygdZqHuke033VMcVw5HTZUu+PXd/h06DGDUg/jt5btPYPqh66ENWw/mU78rBrf/oeC4oqoBwMtDMNA=="],
 
