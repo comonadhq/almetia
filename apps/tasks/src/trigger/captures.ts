@@ -105,6 +105,11 @@ export type CaptureReplayResult =
       readonly errorMessage: string;
     }
   | {
+      readonly outcome: "processing";
+      readonly captureEventId: string;
+      readonly resultDocumentId: string;
+    }
+  | {
       readonly outcome: "fenced_out";
       readonly captureEventId: string;
     }
@@ -945,6 +950,46 @@ export async function executeCaptureReplay(
             });
             return ok ? ("completed" as const) : ("fenced_out" as const);
           }
+          if (settled.error === "already_fetching") {
+            const docStatusRows = await tx
+              .select({
+                fetchStatus: documents.fetchStatus,
+                fetchError: documents.fetchError,
+              })
+              .from(documents)
+              .where(
+                and(
+                  eq(documents.spaceId, payload.spaceId),
+                  eq(documents.id, prepared.documentId),
+                  isNull(documents.deletedAt),
+                ),
+              )
+              .limit(1);
+            const currentDoc = docStatusRows[0];
+            if (currentDoc?.fetchStatus === "ready") {
+              const ok = await finishCaptureComplete(tx, {
+                spaceId: payload.spaceId,
+                eventId: payload.captureEventId,
+                claimToken: payload.claimToken,
+                resultDocumentId: prepared.documentId,
+                resolvedToInbox: prepared.resolvedToInbox,
+              });
+              return ok ? ("completed" as const) : ("fenced_out" as const);
+            }
+            if (currentDoc?.fetchStatus === "failed") {
+              const errorReason = currentDoc.fetchError ?? "fetch_failed";
+              const failOk = await finishCaptureFailed(tx, {
+                spaceId: payload.spaceId,
+                eventId: payload.captureEventId,
+                claimToken: payload.claimToken,
+                errorCode: errorReason,
+                errorMessage: errorReason,
+                resolvedToInbox: prepared.resolvedToInbox,
+              });
+              return failOk ? ("failed" as const) : ("fenced_out" as const);
+            }
+            return "processing" as const;
+          }
           const failOk = await finishCaptureFailed(tx, {
             spaceId: payload.spaceId,
             eventId: payload.captureEventId,
@@ -960,6 +1005,13 @@ export async function executeCaptureReplay(
       if (finalRow === "completed") {
         return {
           outcome: "completed",
+          captureEventId: payload.captureEventId,
+          resultDocumentId: prepared.documentId,
+        };
+      }
+      if (finalRow === "processing") {
+        return {
+          outcome: "processing",
           captureEventId: payload.captureEventId,
           resultDocumentId: prepared.documentId,
         };

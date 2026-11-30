@@ -1132,4 +1132,61 @@ describe("apps/tasks capture replay, URL status sync, and 30-day purge", () => {
       .where(eq(recallCards.highlightId, kindleHighlightId));
     expect(kindleCards).toEqual([{ mode: "passive_resurface" }]);
   });
+
+  test("keeps URL Capture Event processing when another fetch worker already holds the Document fetch lease", async () => {
+    const claimToken = randomUUID();
+    const uniq = Date.now();
+    const seeded = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const [doc] = await tx
+          .insert(documents)
+          .values({
+            spaceId,
+            kind: "web",
+            title: "Active Fetch Lease Doc",
+            canonicalUrl: `https://example.com/active-lease-${uniq}`,
+            readingStatus: "inbox",
+            brainStatus: "none",
+            fetchStatus: "fetching",
+          })
+          .returning({ id: documents.id });
+        if (doc === undefined) throw new Error("Failed to seed leased doc");
+
+        const inserted = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'web_clip', ${`lease-clip-${uniq}`}, 'dlease', ${JSON.stringify({ url: `https://example.com/active-lease-${uniq}` })}::jsonb)
+          returning id::text as id
+        `);
+        const eventId = String(Array.from(inserted)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${eventId}::uuid, ${claimToken}::uuid, 300)
+        `);
+        await tx.execute(sql`
+          select id from public.link_capture_event_result(${spaceId}::uuid, ${eventId}::uuid, ${claimToken}::uuid, ${doc.id}::uuid, false, false, 300)
+        `);
+        return { docId: doc.id, eventId };
+      },
+    );
+
+    const replayed = await executeCaptureReplay(
+      { spaceId, captureEventId: seeded.eventId, claimToken },
+      { spaceDb, webFetchLayer: makeFakeWebFetchLayer("ok") },
+    );
+    expect(replayed.outcome).toBe("processing");
+
+    const [afterRow] = await spaceDb.db
+      .select({
+        state: captureEvents.state,
+        claimToken: captureEvents.claimToken,
+        errorCode: captureEvents.errorCode,
+      })
+      .from(captureEvents)
+      .where(eq(captureEvents.id, seeded.eventId))
+      .limit(1);
+    expect(afterRow?.state).toBe("processing");
+    expect(afterRow?.claimToken).toBe(claimToken);
+    expect(afterRow?.errorCode).toBeNull();
+  });
 });
