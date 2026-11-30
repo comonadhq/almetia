@@ -276,6 +276,7 @@ export async function performMobileSpaceSwitch(
   notifyMobileSpaceMismatch(
     params.signal !== undefined ? { keepSignal: params.signal } : undefined,
   );
+  await params.resetWidget?.();
 
   const pendingCount = params.store.countPendingOutbox();
   if (pendingCount > 0 && params.force !== true) {
@@ -315,7 +316,6 @@ export async function performMobileSpaceSwitch(
       await params.storage?.clearAll();
     }
   } finally {
-    await params.resetWidget?.();
     notifyMobileLocalDataCleared();
   }
   const nextStore =

@@ -6,6 +6,7 @@ import { createLocalSpaceStore, openAutoSqlite } from "@almetia/sqlite-sync";
 import {
   createChunkedSecureStorage,
   performMobileLocalWipe,
+  performMobileSpaceSwitch,
   type SecureStoreBackend,
 } from "./auth/sign-out";
 import { discardFailedOutboxEntry } from "./failed-outbox";
@@ -17,9 +18,17 @@ import {
   resetMobileSpaceVerificationState,
   subscribeMobileSpaceView,
 } from "./mobile-space-view";
-import { queueOfflineReview, syncMobileSpace } from "./mobile-sync";
+import {
+  queueOfflineReview,
+  runActiveMobileSpaceSync,
+  syncMobileSpace,
+} from "./mobile-sync";
 import { syncMobileSessionUser } from "./sync-lifecycle";
-import { SIGNED_OUT_DAILY_RECALL_WIDGET_PROPS } from "./widget-props";
+import {
+  clearDailyRecallWidget,
+  type DailyRecallWidgetProps,
+  SIGNED_OUT_DAILY_RECALL_WIDGET_PROPS,
+} from "./widget-props";
 
 function createMemoryStorage() {
   const entries = new Map<string, string>();
@@ -1461,5 +1470,249 @@ describe("@almetia/mobile Library and Daily Recall Space isolation", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test("clears Daily Recall widget snapshot before Space switch prompt, keeps it cleared on Cancel, and clears it on pull or auth HTTP 403", async () => {
+    const store = await createPopulatedSpaceAStore();
+    store.setActiveSpaceOwner("space-a", "user-a");
+    store.enqueueOutbox(
+      "pending-widget-switch",
+      "save_url",
+      { url: "https://almetia.com/pending-widget" },
+      { spaceId: "space-a" },
+    );
+
+    const spaceASnapshot: DailyRecallWidgetProps = {
+      kind: "due",
+      dueCount: 1,
+      nextFront: "Secret Space A card text",
+      sourceTitle: "Secret Space A Title",
+      deepLinkUrl: "almetia://recall",
+    };
+    const recordedSnapshots: DailyRecallWidgetProps[] = [];
+    let currentSnapshot: DailyRecallWidgetProps = spaceASnapshot;
+    const readSnapshot = (): DailyRecallWidgetProps => currentSnapshot;
+    const widgetTarget = {
+      updateSnapshot(props: DailyRecallWidgetProps) {
+        currentSnapshot = props;
+        recordedSnapshots.push(props);
+      },
+    };
+    const resetWidget = () => {
+      clearDailyRecallWidget(widgetTarget);
+    };
+
+    let markPromptOpened: (() => void) | undefined;
+    const promptOpened = new Promise<void>((resolve) => {
+      markPromptOpened = resolve;
+    });
+    let resolvePrompt: ((confirmed: boolean) => void) | undefined;
+    const promptDecision = new Promise<boolean>((resolve) => {
+      resolvePrompt = resolve;
+    });
+
+    const switchPromise = executeActiveMobileSpaceSync(
+      {
+        getSession: async () => ({
+          access_token: "jwt-b",
+          user: { id: "user-b" },
+        }),
+        getStore: () => store,
+        getOpenStore: () => store,
+        apiBaseUrl: "http://api.local",
+        nowIso: "2026-11-30T01:00:00.000Z",
+        switchSpace: async (nextSpaceId, switchOptions) => {
+          const outcome = await performMobileSpaceSwitch({
+            store,
+            nextSpaceId,
+            clearSessionKeys: false,
+            signal: switchOptions.signal,
+            resetWidget,
+            ...(switchOptions.confirmPendingChanges !== undefined
+              ? { confirmDiscardPending: switchOptions.confirmPendingChanges }
+              : {}),
+          });
+          if (outcome.status === "cancelled") {
+            return { status: "cancelled", pendingCount: outcome.pendingCount };
+          }
+          return { status: outcome.status };
+        },
+        updateWidget: (props) => {
+          widgetTarget.updateSnapshot(props);
+        },
+        resetWidget,
+        fetchFn: async (url) => {
+          if (url.endsWith("/v1/space/me")) {
+            return new Response(JSON.stringify({ id: "space-b" }), {
+              status: 200,
+            });
+          }
+          return new Response("unexpected", { status: 500 });
+        },
+      },
+      {
+        confirmPendingChanges: () => {
+          markPromptOpened?.();
+          return promptDecision;
+        },
+      },
+    );
+
+    await promptOpened;
+    expect(readSnapshot()).toEqual(SIGNED_OUT_DAILY_RECALL_WIDGET_PROPS);
+    expect(recordedSnapshots).toEqual([SIGNED_OUT_DAILY_RECALL_WIDGET_PROPS]);
+
+    resolvePrompt?.(false);
+    const switchOutcome = await switchPromise;
+    expect(switchOutcome).toEqual({
+      ok: false,
+      reason: "pending_space_switch_confirmation",
+      pendingCount: 2,
+    });
+    expect(readSnapshot()).toEqual(SIGNED_OUT_DAILY_RECALL_WIDGET_PROPS);
+
+    widgetTarget.updateSnapshot(spaceASnapshot);
+    store.setActiveSpaceOwner("space-a", "user-a");
+
+    const pull403Outcome = await executeActiveMobileSpaceSync({
+      getSession: async () => ({
+        access_token: "jwt-a-revoked-pull",
+        user: { id: "user-a" },
+      }),
+      getStore: () => store,
+      getOpenStore: () => store,
+      apiBaseUrl: "http://api.local",
+      nowIso: "2026-11-30T01:05:00.000Z",
+      switchSpace: async () => ({ status: "unchanged" }),
+      updateWidget: (props) => {
+        widgetTarget.updateSnapshot(props);
+      },
+      resetWidget,
+      fetchFn: async (url) => {
+        if (url.endsWith("/v1/space/me")) {
+          return new Response(JSON.stringify({ id: "space-a" }), {
+            status: 200,
+          });
+        }
+        if (url.includes("/v1/documents/save-url")) {
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ message: "Forbidden" }), {
+          status: 403,
+        });
+      },
+    });
+    expect(pull403Outcome.ok).toBe(true);
+    if (pull403Outcome.ok) {
+      expect(pull403Outcome.result.requiresSignIn).toBe(true);
+      expect(pull403Outcome.result.widgetProps).toEqual(
+        SIGNED_OUT_DAILY_RECALL_WIDGET_PROPS,
+      );
+    }
+    expect(readSnapshot()).toEqual(SIGNED_OUT_DAILY_RECALL_WIDGET_PROPS);
+
+    widgetTarget.updateSnapshot(spaceASnapshot);
+    store.setActiveSpaceOwner("space-a", "user-a");
+    store.enqueueOutbox(
+      "pending-flush-403-widget",
+      "save_url",
+      { url: "https://almetia.com/flush-403-widget" },
+      { spaceId: "space-a", createdAtIso: "2026-11-30T01:05:30.000Z" },
+    );
+
+    const flush403Outcome = await executeActiveMobileSpaceSync({
+      getSession: async () => ({
+        access_token: "jwt-a-revoked-flush",
+        user: { id: "user-a" },
+      }),
+      getStore: () => store,
+      getOpenStore: () => store,
+      apiBaseUrl: "http://api.local",
+      nowIso: "2026-11-30T01:05:45.000Z",
+      switchSpace: async () => ({ status: "unchanged" }),
+      updateWidget: (props) => {
+        widgetTarget.updateSnapshot(props);
+      },
+      resetWidget,
+      fetchFn: async (url) => {
+        if (url.endsWith("/v1/space/me")) {
+          return new Response(JSON.stringify({ id: "space-a" }), {
+            status: 200,
+          });
+        }
+        return new Response(JSON.stringify({ message: "Forbidden" }), {
+          status: 403,
+        });
+      },
+    });
+    expect(flush403Outcome.ok).toBe(true);
+    if (flush403Outcome.ok) {
+      expect(flush403Outcome.result.requiresSignIn).toBe(true);
+    }
+    expect(readSnapshot()).toEqual(SIGNED_OUT_DAILY_RECALL_WIDGET_PROPS);
+
+    widgetTarget.updateSnapshot(spaceASnapshot);
+    store.setActiveSpaceOwner("space-a", "user-a");
+
+    const spaceMe401Outcome = await runActiveMobileSpaceSync({
+      getAccessToken: async () => "jwt-a-expired",
+      getStore: () => store,
+      apiBaseUrl: "http://api.local",
+      userId: "user-a",
+      nowIso: "2026-11-30T01:06:00.000Z",
+      switchSpace: async () => ({ status: "unchanged" }),
+      updateWidget: (props) => {
+        widgetTarget.updateSnapshot(props);
+      },
+      fetchFn: async () =>
+        new Response(JSON.stringify({ message: "Unauthorized" }), {
+          status: 401,
+        }),
+    });
+    expect(spaceMe401Outcome.ok).toBe(true);
+    if (spaceMe401Outcome.ok) {
+      expect(spaceMe401Outcome.result.requiresSignIn).toBe(true);
+    }
+    expect(readSnapshot()).toEqual(SIGNED_OUT_DAILY_RECALL_WIDGET_PROPS);
+
+    widgetTarget.updateSnapshot(SIGNED_OUT_DAILY_RECALL_WIDGET_PROPS);
+    const untrustedWrites: DailyRecallWidgetProps[] = [];
+    const untrustedOutcome = await runActiveMobileSpaceSync({
+      getAccessToken: async () => "jwt-a",
+      getStore: () => store,
+      apiBaseUrl: "http://api.local",
+      userId: "user-a",
+      nowIso: "2026-11-30T01:07:00.000Z",
+      switchSpace: async () => ({ status: "unchanged" }),
+      updateWidget: (props) => {
+        untrustedWrites.push(props);
+      },
+      fetchFn: async (url) => {
+        if (url.endsWith("/v1/space/me")) {
+          return new Response(JSON.stringify({ id: "space-a" }), {
+            status: 200,
+          });
+        }
+        store.clearVerifiedUserId();
+        return new Response(
+          JSON.stringify({
+            cursorXid: 40,
+            cursorSeq: 3,
+            nextCursor: { xid: 40, seq: 3 },
+            hasMore: false,
+            documents: [],
+            snapshots: [],
+            highlights: [],
+            recallCards: [],
+            notes: [],
+          }),
+          { status: 200 },
+        );
+      },
+    });
+    expect(untrustedOutcome.ok).toBe(true);
+    expect(untrustedWrites).toEqual([]);
+
+    store.close();
   });
 });

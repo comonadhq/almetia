@@ -7,8 +7,11 @@ import {
   type ActiveMobileSpaceSyncDependencies,
   type ActiveMobileSpaceSyncOptions,
   type ActiveMobileSpaceSyncOutcome,
+  isTrustedOfflineCache,
   runActiveMobileSpaceSync,
 } from "./mobile-sync";
+
+export { isTrustedOfflineCache };
 import {
   getActiveMobileSessionUserId,
   getMobileSyncEpoch,
@@ -91,20 +94,6 @@ export function subscribeMobileSpaceView(listener: () => void): () => void {
   return () => {
     viewListeners.delete(listener);
   };
-}
-
-export function isTrustedOfflineCache(
-  store: LocalSpaceStore,
-  sessionUserId: string | null,
-): boolean {
-  if (sessionUserId === null || sessionUserId.length === 0) {
-    return false;
-  }
-  const activeSpaceId = store.getActiveSpaceId();
-  if (activeSpaceId === null || activeSpaceId.length === 0) {
-    return false;
-  }
-  return store.getVerifiedUserId() === sessionUserId;
 }
 
 function revokeVerifiedSpaceOwner(
@@ -465,6 +454,7 @@ export interface ExecuteActiveMobileSpaceSyncDependencies {
   readonly apiBaseUrl: string;
   readonly switchSpace: ActiveMobileSpaceSyncDependencies["switchSpace"];
   readonly updateWidget: ActiveMobileSpaceSyncDependencies["updateWidget"];
+  readonly resetWidget?: () => Promise<void> | void;
   readonly fetchFn?: SyncFetch;
   readonly nowIso?: string;
 }
@@ -506,6 +496,9 @@ export async function executeActiveMobileSpaceSync(
       : {}),
     ...(deps.fetchFn !== undefined ? { fetchFn: deps.fetchFn } : {}),
     ...(deps.nowIso !== undefined ? { nowIso: deps.nowIso } : {}),
+    ...(deps.resetWidget !== undefined
+      ? { resetWidget: deps.resetWidget }
+      : {}),
     switchSpace: deps.switchSpace,
     updateWidget: deps.updateWidget,
   });

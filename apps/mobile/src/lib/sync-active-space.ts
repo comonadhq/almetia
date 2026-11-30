@@ -1,5 +1,8 @@
 import { Alert } from "react-native";
-import { dailyRecallWidget } from "../../widgets/daily-recall";
+import {
+  dailyRecallWidget,
+  resetDailyRecallWidget,
+} from "../../widgets/daily-recall";
 import {
   DEFAULT_MOBILE_API_URL,
   getMobileSession,
@@ -64,6 +67,7 @@ export async function syncActiveMobileSpace(
       updateWidget: (props) => {
         dailyRecallWidget.updateSnapshot(props);
       },
+      resetWidget: resetDailyRecallWidget,
     },
     options,
   );
