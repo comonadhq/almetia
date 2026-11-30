@@ -1150,4 +1150,92 @@ describe("pilot-m3 B08 Capture Events end-to-end journey", () => {
     expect(failed?.payload).not.toBeNull();
     expect(failed?.payloadPurgedAt).toBeNull();
   });
+
+  test("links Capture Events before dispatching document.cache_url on both created and existing_retried saves", async () => {
+    let behavior: "fail" | "ok" = "fail";
+    const eagerWebFetch = Layer.succeed(WebFetchService, {
+      fetchHtml: async (rawUrl: string) => {
+        if (behavior === "fail") {
+          throw new IngestionError({
+            url: rawUrl,
+            stage: "fetch",
+            code: "network_error",
+            message: "Simulated fast worker failure",
+          });
+        }
+        return "<html><head><title>Eager Worker Race</title></head><body><article><h1>Eager Worker Race</h1><p>This document settled synchronously inside job dispatch and must link the Capture Event first.</p></article></body></html>";
+      },
+    });
+    const eagerTransport = createInMemoryJobTransport(async (record) => {
+      if (record.taskId !== "document.cache_url") return;
+      const spaceId = record.payload.spaceId;
+      const documentId = record.payload.documentId;
+      if (spaceId === undefined || documentId === undefined) return;
+      await executeCacheDocumentUrl(
+        { spaceId, documentId },
+        {
+          spaceDb,
+          webFetchLayer: eagerWebFetch,
+        },
+      );
+    });
+
+    const eagerApp = createApiApp({
+      spaceDb,
+      jwks: {
+        jwksUrl: "https://jwks.local/b08-eager",
+        fetchFn: async () =>
+          new Response(JSON.stringify({ keys: [jwkPublic] }), { status: 200 }),
+      },
+      jobTransport: eagerTransport,
+    });
+
+    const firstRes = await eagerApp.request("/v1/documents/save-url", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwtA}`,
+      },
+      body: JSON.stringify({
+        url: "https://b08.example/eager-worker-race",
+        title: "Eager Worker Race",
+        idempotencyKey: "b08-eager-created-1",
+      }),
+    });
+    expect(firstRes.status).toBe(200);
+    const firstBody = SaveUrlResponseSchema.parse(await firstRes.json());
+
+    const [afterCreated] = await spaceDb.db
+      .select()
+      .from(captureEvents)
+      .where(eq(captureEvents.id, firstBody.captureEventId))
+      .limit(1);
+    expect(afterCreated?.state).toBe("failed");
+    expect(afterCreated?.errorCode).toBe("network_error");
+    expect(afterCreated?.resultDocumentId).toBe(firstBody.document.id);
+
+    behavior = "ok";
+    const retryRes = await eagerApp.request("/v1/documents/save-url", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwtA}`,
+      },
+      body: JSON.stringify({
+        url: "https://b08.example/eager-worker-race",
+        title: "Eager Worker Race",
+        idempotencyKey: "b08-eager-retried-2",
+      }),
+    });
+    expect(retryRes.status).toBe(200);
+    const retryBody = SaveUrlResponseSchema.parse(await retryRes.json());
+
+    const [afterRetried] = await spaceDb.db
+      .select()
+      .from(captureEvents)
+      .where(eq(captureEvents.id, retryBody.captureEventId))
+      .limit(1);
+    expect(afterRetried?.state).toBe("completed");
+    expect(afterRetried?.resultDocumentId).toBe(firstBody.document.id);
+  });
 });

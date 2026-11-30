@@ -1271,6 +1271,14 @@ export const appRouter = createTRPCRouter({
         const outcome = inserted.value;
         switch (outcome.kind) {
           case "created": {
+            if (recorded.kind === "claimed") {
+              await linkCaptureEventResult(ctx.spaceDb, actor, {
+                eventId: recorded.event.id,
+                claimToken: recorded.claimToken,
+                resultDocumentId: outcome.document.id,
+                resolvedToInbox,
+              });
+            }
             const dispatched = await Effect.runPromiseExit(
               dispatchJob(ctx.jobTransport, "document.cache_url", {
                 spaceId: ctx.principal.spaceId,
@@ -1278,14 +1286,6 @@ export const appRouter = createTRPCRouter({
               }),
             );
             if (Exit.isSuccess(dispatched)) {
-              if (recorded.kind === "claimed") {
-                await linkCaptureEventResult(ctx.spaceDb, actor, {
-                  eventId: recorded.event.id,
-                  claimToken: recorded.claimToken,
-                  resultDocumentId: outcome.document.id,
-                  resolvedToInbox,
-                });
-              }
               return {
                 document: outcome.document,
                 jobQueued: true,
@@ -1302,12 +1302,6 @@ export const appRouter = createTRPCRouter({
               dispatchError,
             );
             if (recorded.kind === "claimed") {
-              await linkCaptureEventResult(ctx.spaceDb, actor, {
-                eventId: recorded.event.id,
-                claimToken: recorded.claimToken,
-                resultDocumentId: outcome.document.id,
-                resolvedToInbox,
-              });
               await transitionCaptureEvent(ctx.spaceDb, actor, {
                 kind: "fail",
                 eventId: recorded.event.id,
@@ -1326,6 +1320,14 @@ export const appRouter = createTRPCRouter({
             };
           }
           case "existing_retried": {
+            if (recorded.kind === "claimed") {
+              await linkCaptureEventResult(ctx.spaceDb, actor, {
+                eventId: recorded.event.id,
+                claimToken: recorded.claimToken,
+                resultDocumentId: outcome.document.id,
+                resolvedToInbox,
+              });
+            }
             const dispatched = await dispatchRetryCacheJob(
               ctx.jobTransport,
               ctx.principal.spaceId,
@@ -1333,14 +1335,6 @@ export const appRouter = createTRPCRouter({
               outcome.document.fetchAttempts,
             );
             if (dispatched.jobQueued) {
-              if (recorded.kind === "claimed") {
-                await linkCaptureEventResult(ctx.spaceDb, actor, {
-                  eventId: recorded.event.id,
-                  claimToken: recorded.claimToken,
-                  resultDocumentId: outcome.document.id,
-                  resolvedToInbox,
-                });
-              }
               return {
                 document: outcome.document,
                 jobQueued: true,
@@ -1356,12 +1350,6 @@ export const appRouter = createTRPCRouter({
               dispatched.error,
             );
             if (recorded.kind === "claimed") {
-              await linkCaptureEventResult(ctx.spaceDb, actor, {
-                eventId: recorded.event.id,
-                claimToken: recorded.claimToken,
-                resultDocumentId: outcome.document.id,
-                resolvedToInbox,
-              });
               await transitionCaptureEvent(ctx.spaceDb, actor, {
                 kind: "fail",
                 eventId: recorded.event.id,
