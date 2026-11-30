@@ -22,7 +22,7 @@ _Avoid_: Team, organisation, workspace, account
 _Code_: `spaces`
 
 **Source**:
-An external or local origin that supplies documents and highlights into a Space, such as Kindle Cloud, Kindle USB clippings, Readwise export, or a web link.
+An external or local origin that supplies Documents and Highlights into a Space, such as Kindle Cloud, Kindle USB, Readwise, or a web link.
 _Avoid_: Integration, connector config, provider
 _Code_: `sources`
 
@@ -102,6 +102,6 @@ _Avoid_: Library tier, retention tier
 _Code_: `brain_status`
 
 **Sync Cursor**:
-A global sequence number on each synced record that Expo and Electron use to pull deltas without clock drift.
+One global sequence number and one writer transaction id on each synced record that Expo and Electron use to pull deltas in commit order.
 _Avoid_: Watermark, checkpoint timestamp
-_Code_: `sync_seq`
+_Code_: `sync_seq`, `sync_xid`
