@@ -75,6 +75,11 @@ const EXPIRY_OPTIONS: readonly {
   { id: "none", label: "No expiry", days: null },
 ];
 
+export function resolveExpiryDays(expiryId: string): number | null {
+  const option = EXPIRY_OPTIONS.find((item) => item.id === expiryId);
+  return option === undefined ? 90 : option.days;
+}
+
 function formatDate(iso: string | null): string {
   if (!iso) return "Never";
   return iso.slice(0, 10);
@@ -227,11 +232,10 @@ function CreateTokenForm({
   async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (name.trim().length === 0 || scopes.length === 0) return;
-    const option = EXPIRY_OPTIONS.find((item) => item.id === expiryId);
     await onCreate({
       name: name.trim(),
       scopes,
-      expiresInDays: option?.days ?? 90,
+      expiresInDays: resolveExpiryDays(expiryId),
     });
     setName("");
   }
