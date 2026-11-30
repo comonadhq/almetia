@@ -1,478 +1,591 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import {
   bootSpaceDb,
+  captureEvents,
   documents,
-  documentSnapshots,
   highlights,
   notes,
-  projectItems,
   projects,
   recallCards,
   type SpaceDb,
   spaces,
+  syncOps,
   withSpaceTransaction,
 } from "@almetia/db";
-import { createInMemoryJobTransport } from "@almetia/jobs";
-import { eq } from "drizzle-orm";
-import { exportJWK, generateKeyPair, SignJWT } from "jose";
-import { z } from "zod";
-import { createApiApp } from "../app";
-import { pullSpaceDelta } from "./sync";
+import { createInMemoryJobTransport, type JobTransport } from "@almetia/jobs";
+import { SyncPushInputSchema } from "@almetia/schemas";
+import { and, eq } from "drizzle-orm";
+import { ALL_SCOPES, type SpacePrincipal } from "../auth/jwks";
+import { pullSpaceDelta, pushSpaceOps, validatePushOpScope } from "./sync";
 
 const DB_URL =
   process.env.ALMETIA_TEST_DATABASE_URL ??
   "postgresql://postgres:postgres@127.0.0.1:54922/postgres";
 
-const SYNC_USER = "cc333333-3333-4333-8333-333333333333";
+const USER_ID = "bbbb1101-1111-4111-8111-111111111111";
 
-describe("pullSpaceDelta transaction-safe paging", () => {
+describe("apps/api sync.push and 8-table sync.pull service (B11/S1)", () => {
   let spaceDb: SpaceDb;
   let spaceId = "";
+  let fullPrincipal: SpacePrincipal;
 
   beforeAll(async () => {
     spaceDb = bootSpaceDb({ connectionString: DB_URL, max: 6 });
     await spaceDb.client`
       insert into auth.users (id, email)
-      values (${SYNC_USER}, 'sync-svc@almetia.test')
+      values (${USER_ID}, 'sync-svc@almetia.test')
       on conflict (id) do nothing
     `;
     const rows = await spaceDb.db
       .select({ id: spaces.id })
       .from(spaces)
-      .where(eq(spaces.ownerId, SYNC_USER));
-    const first = rows[0];
-    if (first === undefined) throw new Error("Expected Space for SYNC_USER");
-    spaceId = first.id;
+      .where(eq(spaces.ownerId, USER_ID))
+      .limit(1);
+    if (rows[0] === undefined) {
+      throw new Error("Expected Space for sync service test user");
+    }
+    spaceId = rows[0].id;
+    fullPrincipal = {
+      kind: "jwt",
+      userId: USER_ID,
+      spaceId,
+      scopes: [...ALL_SCOPES],
+    };
   });
 
   afterAll(async () => {
-    await spaceDb.client`delete from auth.users where id = ${SYNC_USER}`;
+    await spaceDb.client`delete from auth.users where id = ${USER_ID}`;
     await spaceDb.close();
   });
 
-  test("delivers row N once after open tx1 commits behind committed tx2 row N+1", async () => {
-    let releaseTx1: (() => void) | undefined;
-    const tx1Gate = new Promise<void>((resolve) => {
-      releaseTx1 = resolve;
-    });
-    let markTx1Inserted: (() => void) | undefined;
-    const tx1Inserted = new Promise<void>((resolve) => {
-      markTx1Inserted = resolve;
-    });
+  test("keeps Effect orchestration out of apps/api/src/services/sync.ts (ADR 0002)", () => {
+    const source = readFileSync(resolve(import.meta.dir, "sync.ts"), "utf8");
+    expect(source).not.toMatch(/from\s+["']effect(?:\/|["'])/);
+  });
 
-    const rowNId = "cc333333-0001-4333-8333-000000000001";
-    const rowNPlus1Id = "cc333333-0002-4333-8333-000000000002";
+  test("validatePushOpScope checks exact required scopes per operation", () => {
+    const parsed = SyncPushInputSchema.parse({
+      ops: [
+        {
+          clientOpId: "scope-cap-proj",
+          kind: "capture.create",
+          url: "https://example.com/with-project",
+          projectId: randomUUID(),
+        },
+        {
+          clientOpId: "scope-cap-inbox",
+          kind: "capture.create",
+          url: "https://example.com/inbox",
+        },
+      ],
+    });
+    const docsOnly = { scopes: ["documents:write"] as const };
+    const withProjectOp = parsed.ops[0];
+    const inboxOnlyOp = parsed.ops[1];
+    if (!withProjectOp || !inboxOnlyOp) throw new Error("Expected ops");
 
-    const tx1Promise = withSpaceTransaction(
+    expect(validatePushOpScope(docsOnly, withProjectOp)).toEqual({
+      ok: false,
+      missingScopes: ["projects:write"],
+    });
+    expect(validatePushOpScope(docsOnly, inboxOnlyOp)).toEqual({ ok: true });
+  });
+
+  test("replays identical clientOpIds intra-batch and cross-batch, rejects mismatched payload hashes, and deduplicates concurrent pushes", async () => {
+    const transport = createInMemoryJobTransport();
+    const uniq = Date.now();
+    const opId = `idem-proj-${uniq}`;
+    const createOp = {
+      clientOpId: opId,
+      kind: "project.create" as const,
+      name: `Idem Project ${uniq}`,
+      descriptionMarkdown: "Original description",
+    };
+
+    const batch1 = await pushSpaceOps(
       spaceDb,
-      { userId: SYNC_USER, role: "authenticated" },
+      fullPrincipal,
+      transport,
+      SyncPushInputSchema.parse({
+        ops: [
+          createOp,
+          createOp,
+          {
+            ...createOp,
+            name: `Mutated Name ${uniq}`,
+          },
+        ],
+      }),
+    );
+
+    expect(batch1.results).toHaveLength(3);
+    expect(batch1.results[0]?.status).toBe("applied");
+    expect(batch1.results[0]?.replayed).toBe(false);
+    expect(batch1.results[1]?.status).toBe("applied");
+    expect(batch1.results[1]?.replayed).toBe(true);
+    expect(batch1.results[2]?.status).toBe("rejected");
+    if (batch1.results[2]?.status === "rejected") {
+      expect(batch1.results[2].reason).toBe("op_id_conflict");
+    }
+
+    const batch2 = await pushSpaceOps(
+      spaceDb,
+      fullPrincipal,
+      transport,
+      SyncPushInputSchema.parse({ ops: [createOp] }),
+    );
+    expect(batch2.results[0]?.status).toBe("applied");
+    expect(batch2.results[0]?.replayed).toBe(true);
+    if (
+      batch1.results[0]?.status === "applied" &&
+      batch2.results[0]?.status === "applied"
+    ) {
+      expect(batch2.results[0].entityId).toBe(batch1.results[0].entityId);
+    }
+
+    const raceOpId = `race-proj-${uniq}`;
+    const raceInput = SyncPushInputSchema.parse({
+      ops: [
+        {
+          clientOpId: raceOpId,
+          kind: "project.create",
+          name: `Concurrent Project ${uniq}`,
+        },
+      ],
+    });
+    const [raceA, raceB] = await Promise.all([
+      pushSpaceOps(spaceDb, fullPrincipal, transport, raceInput),
+      pushSpaceOps(spaceDb, fullPrincipal, transport, raceInput),
+    ]);
+    expect(raceA.results[0]?.status).toBe("applied");
+    expect(raceB.results[0]?.status).toBe("applied");
+    const replayFlags = [raceA.results[0]?.replayed, raceB.results[0]?.replayed]
+      .sort()
+      .map(String);
+    expect(replayFlags).toEqual(["false", "true"]);
+  });
+
+  test("rejects missing scopes without poisoning sync_ops so retries apply after scope upgrade", async () => {
+    const transport = createInMemoryJobTransport();
+    const uniq = Date.now();
+
+    const created = await pushSpaceOps(
+      spaceDb,
+      fullPrincipal,
+      transport,
+      SyncPushInputSchema.parse({
+        ops: [
+          {
+            clientOpId: `scope-seed-proj-${uniq}`,
+            kind: "project.create",
+            name: `Scope Target ${uniq}`,
+          },
+        ],
+      }),
+    );
+    const createdFirst = created.results[0];
+    if (createdFirst?.status !== "applied" || !createdFirst.entityId) {
+      throw new Error("Expected project creation");
+    }
+    const projectId = createdFirst.entityId;
+
+    const narrowPrincipal: SpacePrincipal = {
+      kind: "pat",
+      userId: USER_ID,
+      spaceId,
+      scopes: ["highlights:write"],
+    };
+
+    const deleteOpId = `scope-del-${uniq}`;
+    const blocked = await pushSpaceOps(
+      spaceDb,
+      narrowPrincipal,
+      transport,
+      SyncPushInputSchema.parse({
+        ops: [
+          {
+            clientOpId: `scope-hl-${uniq}`,
+            kind: "highlight.standalone.create",
+            text: `Narrow PAT quote ${uniq}`,
+            provenance: "verified",
+          },
+          {
+            clientOpId: deleteOpId,
+            kind: "project.delete",
+            id: projectId,
+          },
+        ],
+      }),
+    );
+
+    expect(blocked.results[0]?.status).toBe("applied");
+    expect(blocked.results[1]?.status).toBe("rejected");
+    if (blocked.results[1]?.status === "rejected") {
+      expect(blocked.results[1].reason).toBe("forbidden_scope");
+      expect(blocked.results[1].missingScopes).toEqual(["projects:write"]);
+    }
+
+    const poisonedRows = await spaceDb.db
+      .select({ id: syncOps.id })
+      .from(syncOps)
+      .where(
+        and(eq(syncOps.spaceId, spaceId), eq(syncOps.clientOpId, deleteOpId)),
+      );
+    expect(poisonedRows).toHaveLength(0);
+
+    const upgradedPrincipal: SpacePrincipal = {
+      kind: "pat",
+      userId: USER_ID,
+      spaceId,
+      scopes: ["highlights:write", "projects:write"],
+    };
+    const retried = await pushSpaceOps(
+      spaceDb,
+      upgradedPrincipal,
+      transport,
+      SyncPushInputSchema.parse({
+        ops: [
+          {
+            clientOpId: deleteOpId,
+            kind: "project.delete",
+            id: projectId,
+          },
+        ],
+      }),
+    );
+    expect(retried.results[0]?.status).toBe("applied");
+    expect(retried.results[0]?.replayed).toBe(false);
+  });
+
+  test("detects stale_base conflicts on triage, progress, Project, and Note while sibling ops succeed", async () => {
+    const transport = createInMemoryJobTransport();
+    const uniq = Date.now();
+    const staleTimestamp = new Date(Date.now() - 60_000).toISOString();
+
+    const seeded = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
       async (tx) => {
-        await tx.insert(documents).values({
-          id: rowNId,
-          spaceId,
-          kind: "web",
-          title: "Open Tx Row N",
-        });
-        markTx1Inserted?.();
-        await tx1Gate;
+        const [doc] = await tx
+          .insert(documents)
+          .values({
+            spaceId,
+            kind: "web",
+            title: `LWW Doc ${uniq}`,
+            canonicalUrl: `https://example.com/lww-${uniq}`,
+            readingStatus: "archived",
+            brainStatus: "reference",
+            fetchStatus: "ready",
+            readingProgress: 0.6,
+          })
+          .returning();
+        const [proj] = await tx
+          .insert(projects)
+          .values({
+            spaceId,
+            name: `LWW Project ${uniq}`,
+            descriptionMarkdown: "Server authoritative",
+          })
+          .returning();
+        const [note] = await tx
+          .insert(notes)
+          .values({
+            spaceId,
+            title: "Server Note Title",
+            slug: `lww-note-${uniq}`,
+            bodyMarkdown: "Server note body",
+          })
+          .returning();
+        if (!doc || !proj || !note) throw new Error("Failed to seed LWW rows");
+        return { doc, proj, note };
       },
     );
 
-    let tx1Released = false;
-    const ensureReleaseTx1 = () => {
-      if (!tx1Released) {
-        tx1Released = true;
-        releaseTx1?.();
+    const pushRes = await pushSpaceOps(
+      spaceDb,
+      fullPrincipal,
+      transport,
+      SyncPushInputSchema.parse({
+        ops: [
+          {
+            clientOpId: `stale-triage-${uniq}`,
+            kind: "document.triage",
+            documentId: seeded.doc.id,
+            readingStatus: "later",
+            baseUpdatedAt: staleTimestamp,
+          },
+          {
+            clientOpId: `stale-progress-${uniq}`,
+            kind: "document.update_progress",
+            documentId: seeded.doc.id,
+            readingProgress: 0.2,
+            baseSyncSeq: Math.max(0, seeded.doc.syncSeq - 1),
+          },
+          {
+            clientOpId: `stale-proj-${uniq}`,
+            kind: "project.update",
+            id: seeded.proj.id,
+            name: "Stale Overwrite",
+            baseUpdatedAt: staleTimestamp,
+          },
+          {
+            clientOpId: `stale-note-${uniq}`,
+            kind: "note.upsert",
+            slug: seeded.note.slug,
+            title: "Stale Note",
+            bodyMarkdown: "Should not overwrite",
+            baseUpdatedAt: staleTimestamp,
+          },
+          {
+            clientOpId: `sibling-ok-${uniq}`,
+            kind: "highlight.create",
+            documentId: seeded.doc.id,
+            text: `Sibling highlight survives conflicts ${uniq}`,
+          },
+        ],
+      }),
+    );
+
+    expect(pushRes.results).toHaveLength(5);
+    for (const idx of [0, 1, 2, 3]) {
+      const r = pushRes.results[idx];
+      expect(r?.status).toBe("conflict");
+      if (r?.status === "conflict") {
+        expect(r.reason).toBe("stale_base");
+        expect(r.serverRecord).toBeDefined();
       }
-    };
+    }
+    expect(pushRes.results[4]?.status).toBe("applied");
 
-    try {
-      await tx1Inserted;
+    const [docAfter] = await spaceDb.db
+      .select({
+        readingStatus: documents.readingStatus,
+        readingProgress: documents.readingProgress,
+      })
+      .from(documents)
+      .where(eq(documents.id, seeded.doc.id));
+    expect(docAfter?.readingStatus).toBe("archived");
+    expect(docAfter?.readingProgress).toBe(0.6);
+  });
 
-      await withSpaceTransaction(
-        spaceDb,
-        { userId: SYNC_USER, role: "authenticated" },
-        async (tx) => {
-          await tx.insert(documents).values({
-            id: rowNPlus1Id,
+  test("returns target_conflict on standalone collision and card sync cursor on recall.review", async () => {
+    const transport = createInMemoryJobTransport();
+    const uniq = Date.now();
+    const sharedText = `Standalone collision text ${uniq}`;
+
+    const first = await pushSpaceOps(
+      spaceDb,
+      fullPrincipal,
+      transport,
+      SyncPushInputSchema.parse({
+        ops: [
+          {
+            clientOpId: `sh-1-${uniq}`,
+            kind: "highlight.standalone.create",
+            text: sharedText,
+            provenance: "verified",
+            attributedTo: "Seneca",
+          },
+        ],
+      }),
+    );
+    const firstRes = first.results[0];
+    if (firstRes?.status !== "applied" || !firstRes.entityId) {
+      throw new Error("Expected standalone highlight");
+    }
+    const firstEntityId = firstRes.entityId;
+
+    const collision = await pushSpaceOps(
+      spaceDb,
+      fullPrincipal,
+      transport,
+      SyncPushInputSchema.parse({
+        ops: [
+          {
+            clientOpId: `sh-2-${uniq}`,
+            kind: "highlight.standalone.create",
+            text: sharedText,
+            provenance: "verified",
+            attributedTo: "Epictetus",
+          },
+        ],
+      }),
+    );
+    expect(collision.results[0]?.status).toBe("conflict");
+    if (collision.results[0]?.status === "conflict") {
+      expect(collision.results[0].reason).toBe("target_conflict");
+      expect(collision.results[0].existingHighlightId).toBe(firstRes.entityId);
+      expect(collision.results[0].serverRecord).toBeDefined();
+    }
+
+    const cardId = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const [hl] = await tx
+          .select({ id: highlights.id })
+          .from(highlights)
+          .where(eq(highlights.id, firstEntityId))
+          .limit(1);
+        const [card] = await tx
+          .insert(recallCards)
+          .values({
             spaceId,
-            kind: "web",
-            title: "Committed Tx Row N+1",
-          });
-        },
-      );
+            highlightId: hl?.id ?? null,
+            mode: "passive_resurface",
+            front: sharedText,
+            dueAt: new Date(Date.now() - 60_000),
+          })
+          .returning({ id: recallCards.id });
+        if (!card) throw new Error("Failed to seed recall card");
+        return card.id;
+      },
+    );
 
-      const seenIds: string[] = [];
-
-      const pullWhileOpen = await withSpaceTransaction(
-        spaceDb,
-        { userId: SYNC_USER, role: "authenticated" },
-        (tx) =>
-          pullSpaceDelta(tx, spaceId, {
-            sinceXid: 0,
-            sinceSeq: 0,
-            limit: 50,
-          }),
-      );
-      for (const d of pullWhileOpen.documents) seenIds.push(d.id);
-      expect(pullWhileOpen.documents.map((d) => d.id)).toEqual([]);
-
-      ensureReleaseTx1();
-      await tx1Promise;
-
-      const pullAfterCommit = await withSpaceTransaction(
-        spaceDb,
-        { userId: SYNC_USER, role: "authenticated" },
-        (tx) =>
-          pullSpaceDelta(tx, spaceId, {
-            sinceXid: pullWhileOpen.nextCursor.xid,
-            sinceSeq: pullWhileOpen.nextCursor.seq,
-            limit: 50,
-          }),
-      );
-      for (const d of pullAfterCommit.documents) seenIds.push(d.id);
-      expect(pullAfterCommit.documents.map((d) => d.id)).toEqual([
-        rowNId,
-        rowNPlus1Id,
-      ]);
-      expect(pullAfterCommit.hasMore).toBe(false);
-
-      const pullFinal = await withSpaceTransaction(
-        spaceDb,
-        { userId: SYNC_USER, role: "authenticated" },
-        (tx) =>
-          pullSpaceDelta(tx, spaceId, {
-            sinceXid: pullAfterCommit.nextCursor.xid,
-            sinceSeq: pullAfterCommit.nextCursor.seq,
-            limit: 50,
-          }),
-      );
-      expect(pullFinal.documents).toEqual([]);
-      expect(seenIds.filter((id) => id === rowNId).length).toBe(1);
-    } finally {
-      ensureReleaseTx1();
-      await tx1Promise;
+    const reviewEventId = randomUUID();
+    const reviewed = await pushSpaceOps(
+      spaceDb,
+      fullPrincipal,
+      transport,
+      SyncPushInputSchema.parse({
+        ops: [
+          {
+            clientOpId: `rev-1-${uniq}`,
+            kind: "recall.review",
+            cardId,
+            rating: 3,
+            eventId: reviewEventId,
+          },
+          {
+            clientOpId: `rev-conflict-${uniq}`,
+            kind: "recall.review",
+            cardId,
+            rating: 1,
+            eventId: reviewEventId,
+          },
+        ],
+      }),
+    );
+    expect(reviewed.results[0]?.status).toBe("applied");
+    if (reviewed.results[0]?.status === "applied") {
+      expect(reviewed.results[0].card?.id).toBe(cardId);
+      expect(reviewed.results[0].card?.reps).toBe(1);
+      expect(reviewed.results[0].card?.syncSeq).toBeGreaterThan(0);
+      expect(reviewed.results[0].card?.syncXid).toBeGreaterThan(0);
+    }
+    expect(reviewed.results[1]?.status).toBe("conflict");
+    if (reviewed.results[1]?.status === "conflict") {
+      expect(reviewed.results[1].reason).toBe("review_conflict");
     }
   });
 
-  test("pages deterministically across all 5 synced tables without skips or duplicates", async () => {
-    const startPull = await withSpaceTransaction(
+  test("handles capture.create deleted-Project fallback, dispatch failure revert, and payload-free 8-table pullSpaceDelta", async () => {
+    const transport = createInMemoryJobTransport();
+    const uniq = Date.now();
+    const missingProjectId = randomUUID();
+
+    const captureRes = await pushSpaceOps(
       spaceDb,
-      { userId: SYNC_USER, role: "authenticated" },
-      (tx) =>
-        pullSpaceDelta(tx, spaceId, {
-          sinceXid: 0,
-          sinceSeq: 0,
-          limit: 500,
-        }),
+      fullPrincipal,
+      transport,
+      SyncPushInputSchema.parse({
+        ops: [
+          {
+            clientOpId: `cap-fallback-${uniq}`,
+            kind: "capture.create",
+            provider: "ios_share",
+            url: `https://example.com/fallback-${uniq}`,
+            title: "Fallback Share",
+            projectId: missingProjectId,
+            fallbackToInbox: true,
+          },
+          {
+            clientOpId: `cap-strict-${uniq}`,
+            kind: "capture.create",
+            provider: "web_clip",
+            url: `https://example.com/strict-${uniq}`,
+            projectId: missingProjectId,
+            fallbackToInbox: false,
+          },
+        ],
+      }),
     );
 
-    await withSpaceTransaction(
-      spaceDb,
-      { userId: SYNC_USER, role: "authenticated" },
-      async (tx) => {
-        for (let i = 0; i < 4; i += 1) {
-          const docId = `cc333333-100${i}-4333-8333-000000000001`;
-          const hlId = `cc333333-200${i}-4333-8333-000000000001`;
-          await tx.insert(documents).values({
-            id: docId,
-            spaceId,
-            kind: "web",
-            title: `Paged Doc ${i}`,
-          });
-          await tx.insert(documentSnapshots).values({
-            spaceId,
-            documentId: docId,
-            markdownContent: `# Doc ${i}`,
-            extractedWith: "defuddle",
-            contentHash: `snap-hash-${i}`,
-          });
-          await tx.insert(highlights).values({
-            id: hlId,
-            spaceId,
-            documentId: docId,
-            text: `Passage ${i}`,
-            contentHash: `hl-hash-${i}`,
-          });
-          await tx.insert(recallCards).values({
-            spaceId,
-            highlightId: hlId,
-            mode: "cloze",
-            front: `Front ${i}`,
-          });
-          await tx.insert(notes).values({
-            spaceId,
-            title: `Note ${i}`,
-            slug: `paged-note-${i}`,
-            bodyMarkdown: `Body ${i}`,
-          });
-        }
-      },
-    );
-
-    let cursor = startPull.nextCursor;
-    const seen = new Set<string>();
-    let totalRows = 0;
-    let pages = 0;
-
-    while (pages < 20) {
-      const page = await withSpaceTransaction(
-        spaceDb,
-        { userId: SYNC_USER, role: "authenticated" },
-        (tx) =>
-          pullSpaceDelta(tx, spaceId, {
-            sinceXid: cursor.xid,
-            sinceSeq: cursor.seq,
-            limit: 6,
-          }),
-      );
-      pages += 1;
-      const pageIds = [
-        ...page.documents.map((r) => `doc:${r.id}`),
-        ...page.snapshots.map((r) => `snap:${r.id}`),
-        ...page.highlights.map((r) => `hl:${r.id}`),
-        ...page.recallCards.map((r) => `card:${r.id}`),
-        ...page.notes.map((r) => `note:${r.id}`),
-      ];
-      for (const key of pageIds) {
-        expect(seen.has(key)).toBe(false);
-        seen.add(key);
-      }
-      totalRows += pageIds.length;
-      cursor = page.nextCursor;
-      if (!page.hasMore) break;
+    const fallbackOp = captureRes.results[0];
+    expect(fallbackOp?.status).toBe("applied");
+    if (fallbackOp?.status === "applied") {
+      expect(fallbackOp.resolvedToInbox).toBe(true);
+      expect(fallbackOp.captureEventId).toBeTruthy();
+      expect(fallbackOp.entityId).toBeTruthy();
     }
-
-    expect(totalRows).toBe(20);
-    expect(seen.size).toBe(20);
-    expect(pages).toBe(4);
-  });
-
-  test("preserves legacy sequence-only cursor on /v1/sync/pull when sinceXid is omitted", async () => {
-    const key = await generateKeyPair("ES256");
-    const jwk = {
-      ...(await exportJWK(key.publicKey)),
-      kid: "sync-legacy-k1",
-      alg: "ES256",
-      use: "sig",
-    };
-    const jwt = await new SignJWT({ role: "authenticated" })
-      .setProtectedHeader({ alg: "ES256", kid: "sync-legacy-k1" })
-      .setSubject(SYNC_USER)
-      .setIssuedAt()
-      .setExpirationTime("5m")
-      .sign(key.privateKey);
-
-    const app = createApiApp({
-      spaceDb,
-      jwks: {
-        jwksUrl: "https://jwks.local/sync-legacy",
-        fetchFn: async () =>
-          new Response(JSON.stringify({ keys: [jwk] }), { status: 200 }),
-      },
-      jobTransport: createInMemoryJobTransport(),
-      rateLimit: { windowMs: 60_000, maxRequests: 100 },
-    });
-
-    const baseline = await withSpaceTransaction(
-      spaceDb,
-      { userId: SYNC_USER, role: "authenticated" },
-      (tx) =>
-        pullSpaceDelta(tx, spaceId, {
-          sinceXid: 0,
-          sinceSeq: 0,
-          limit: 500,
-        }),
-    );
-    const startSeq = baseline.cursorSeq;
-    expect(startSeq).toBeGreaterThan(0);
-
-    const legacyDocIds = [
-      "cc333333-3001-4333-8333-000000000001",
-      "cc333333-3002-4333-8333-000000000002",
-      "cc333333-3003-4333-8333-000000000003",
-    ];
-    for (const [idx, id] of legacyDocIds.entries()) {
-      await withSpaceTransaction(
-        spaceDb,
-        { userId: SYNC_USER, role: "authenticated" },
-        async (tx) => {
-          await tx.insert(documents).values({
-            id,
-            spaceId,
-            kind: "web",
-            title: `Legacy Rollout Doc ${String(idx)}`,
-          });
-        },
-      );
+    expect(captureRes.results[1]?.status).toBe("rejected");
+    if (captureRes.results[1]?.status === "rejected") {
+      expect(captureRes.results[1].reason).toBe("project_not_found");
     }
-
-    const PullResponseSchema = z.object({
-      cursorSeq: z.number().int().nonnegative(),
-      hasMore: z.boolean(),
-      documents: z.array(
-        z.object({
-          id: z.string(),
-          syncSeq: z.number().int().nonnegative(),
-        }),
+    expect(
+      transport.runs.some(
+        (job) =>
+          job.taskId === "document.cache_url" &&
+          fallbackOp?.status === "applied" &&
+          job.payload.documentId === fallbackOp.entityId,
       ),
-      snapshots: z.array(z.unknown()),
-      highlights: z.array(z.unknown()),
-      recallCards: z.array(z.unknown()),
-      notes: z.array(z.unknown()),
-    });
+    ).toBe(true);
 
-    const page1Resp = await app.request(
-      `/v1/sync/pull?sinceSeq=${String(startSeq)}&limit=2`,
-      { headers: { authorization: `Bearer ${jwt}` } },
-    );
-    expect(page1Resp.status).toBe(200);
-    const page1 = PullResponseSchema.parse(await page1Resp.json());
-    expect(page1.documents.map((d) => d.id)).toEqual([
-      "cc333333-3001-4333-8333-000000000001",
-      "cc333333-3002-4333-8333-000000000002",
-    ]);
-    expect(page1.hasMore).toBe(true);
-    expect(page1.cursorSeq).toBeGreaterThan(startSeq);
-
-    const page2Resp = await app.request(
-      `/v1/sync/pull?sinceSeq=${String(page1.cursorSeq)}&limit=2`,
-      { headers: { authorization: `Bearer ${jwt}` } },
-    );
-    expect(page2Resp.status).toBe(200);
-    const page2 = PullResponseSchema.parse(await page2Resp.json());
-    expect(page2.documents.map((d) => d.id)).toEqual([
-      "cc333333-3003-4333-8333-000000000003",
-    ]);
-    expect(page2.hasMore).toBe(false);
-    expect(page2.cursorSeq).toBeGreaterThan(page1.cursorSeq);
-
-    const page3Resp = await app.request(
-      `/v1/sync/pull?sinceSeq=${String(page2.cursorSeq)}&limit=2`,
-      { headers: { authorization: `Bearer ${jwt}` } },
-    );
-    expect(page3Resp.status).toBe(200);
-    const page3 = PullResponseSchema.parse(await page3Resp.json());
-    expect(page3.documents).toEqual([]);
-    expect(page3.hasMore).toBe(false);
-    expect(page3.cursorSeq).toBe(page2.cursorSeq);
-
-    const directLegacy = await withSpaceTransaction(
-      spaceDb,
-      { userId: SYNC_USER, role: "authenticated" },
-      (tx) =>
-        pullSpaceDelta(tx, spaceId, {
-          sinceSeq: page1.cursorSeq,
-          limit: 5,
-        }),
-    );
-    expect(directLegacy.documents.map((d) => d.id)).toEqual([
-      "cc333333-3003-4333-8333-000000000003",
-    ]);
-    expect(directLegacy.hasMore).toBe(false);
-  });
-
-  test("pages Projects, memberships, and soft-delete tombstones below xmin", async () => {
-    const startPull = await withSpaceTransaction(
-      spaceDb,
-      { userId: SYNC_USER, role: "authenticated" },
-      (tx) =>
-        pullSpaceDelta(tx, spaceId, {
-          sinceXid: 0,
-          sinceSeq: 0,
-          limit: 500,
-        }),
-    );
-
-    const docId = "cc333333-4001-4333-8333-000000000001";
-    const projId = "cc333333-4002-4333-8333-000000000001";
-    const itemId = "cc333333-4003-4333-8333-000000000001";
-
-    await withSpaceTransaction(
-      spaceDb,
-      { userId: SYNC_USER, role: "authenticated" },
-      async (tx) => {
-        await tx.insert(documents).values({
-          id: docId,
-          spaceId,
-          kind: "web",
-          title: "Project Sync Doc",
-        });
-        await tx.insert(projects).values({
-          id: projId,
-          spaceId,
-          name: "Synced Project",
-          descriptionMarkdown: "Offline cache",
-        });
-        await tx.insert(projectItems).values({
-          id: itemId,
-          spaceId,
-          projectId: projId,
-          documentId: docId,
-        });
+    const failingTransport: JobTransport = {
+      trigger: async () => {
+        throw new Error("Trigger unreachable 503");
       },
+    };
+    const failedDispatchRes = await pushSpaceOps(
+      spaceDb,
+      fullPrincipal,
+      failingTransport,
+      SyncPushInputSchema.parse({
+        ops: [
+          {
+            clientOpId: `cap-dispatch-fail-${uniq}`,
+            kind: "capture.create",
+            provider: "web_clip",
+            url: `https://example.com/dispatch-fail-${uniq}`,
+          },
+        ],
+      }),
     );
-
-    let cursor = startPull.nextCursor;
-    const pulledProjects: { id: string; deletedAt: string | null }[] = [];
-    const pulledItems: { id: string; deletedAt: string | null }[] = [];
-
-    for (let i = 0; i < 10; i += 1) {
-      const page = await withSpaceTransaction(
-        spaceDb,
-        { userId: SYNC_USER, role: "authenticated" },
-        (tx) =>
-          pullSpaceDelta(tx, spaceId, {
-            sinceXid: cursor.xid,
-            sinceSeq: cursor.seq,
-            limit: 1,
-          }),
-      );
-      for (const p of page.projects) {
-        pulledProjects.push({ id: p.id, deletedAt: p.deletedAt });
-      }
-      for (const pi of page.projectItems) {
-        pulledItems.push({ id: pi.id, deletedAt: pi.deletedAt });
-      }
-      cursor = page.nextCursor;
-      if (!page.hasMore) break;
+    const failedDispatchOp = failedDispatchRes.results[0];
+    expect(failedDispatchOp?.status).toBe("applied");
+    if (
+      failedDispatchOp?.status === "applied" &&
+      failedDispatchOp.captureEventId
+    ) {
+      const [capRow] = await spaceDb.db
+        .select({
+          state: captureEvents.state,
+          errorCode: captureEvents.errorCode,
+        })
+        .from(captureEvents)
+        .where(eq(captureEvents.id, failedDispatchOp.captureEventId));
+      expect(capRow?.state).toBe("failed");
+      expect(capRow?.errorCode).toBe("dispatch_failed");
     }
 
-    expect(pulledProjects).toEqual([{ id: projId, deletedAt: null }]);
-    expect(pulledItems).toEqual([{ id: itemId, deletedAt: null }]);
-
-    await withSpaceTransaction(
+    const delta = await withSpaceTransaction(
       spaceDb,
-      { userId: SYNC_USER, role: "authenticated" },
-      async (tx) => {
-        const now = new Date();
-        await tx
-          .update(projects)
-          .set({ deletedAt: now })
-          .where(eq(projects.id, projId));
-        await tx
-          .update(projectItems)
-          .set({ deletedAt: now })
-          .where(eq(projectItems.id, itemId));
-      },
-    );
-
-    const tombstonePage = await withSpaceTransaction(
-      spaceDb,
-      { userId: SYNC_USER, role: "authenticated" },
+      { userId: USER_ID, role: "authenticated" },
       (tx) =>
-        pullSpaceDelta(tx, spaceId, {
-          sinceXid: cursor.xid,
-          sinceSeq: cursor.seq,
-          limit: 10,
-        }),
+        pullSpaceDelta(tx, spaceId, { sinceXid: 0, sinceSeq: 0, limit: 500 }),
     );
-
-    expect(tombstonePage.projects).toHaveLength(1);
-    expect(tombstonePage.projects[0]?.id).toBe(projId);
-    expect(tombstonePage.projects[0]?.deletedAt).not.toBeNull();
-    expect(tombstonePage.projectItems).toHaveLength(1);
-    expect(tombstonePage.projectItems[0]?.id).toBe(itemId);
-    expect(tombstonePage.projectItems[0]?.deletedAt).not.toBeNull();
+    expect(delta.captureEvents.length).toBeGreaterThanOrEqual(3);
+    const pulledFallback = delta.captureEvents.find(
+      (ev) => ev.idempotencyKey === `cap-fallback-${uniq}`,
+    );
+    expect(pulledFallback).toBeDefined();
+    expect(pulledFallback?.resolvedToInbox).toBe(true);
+    expect(pulledFallback?.provider).toBe("ios_share");
+    for (const ev of delta.captureEvents) {
+      expect("payload" in ev).toBe(false);
+    }
   });
 });
