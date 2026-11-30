@@ -1,9 +1,11 @@
 import { createHash } from "node:crypto";
-import type {
-  BrainState,
-  DocumentKind,
-  SourceKind,
-  TriageState,
+import {
+  type BrainState,
+  contentHashMaterial,
+  type DocumentKind,
+  normalizeHighlightText,
+  type SourceKind,
+  type TriageState,
 } from "@almetia/schemas";
 
 export interface CanonicalHighlight {
@@ -41,17 +43,20 @@ export interface CanonicalImportBatch {
   readonly documents: readonly CanonicalDocument[];
 }
 
-export function normalizeHighlightText(text: string): string {
-  return text.replace(/\s+/g, " ").trim();
-}
+export { normalizeHighlightText };
 
 export function computeHighlightHash(
   documentKey: string,
   text: string,
   locationStart: string | null,
 ): string {
-  const normalized = normalizeHighlightText(text).toLowerCase();
   return createHash("sha256")
-    .update(`${documentKey}\0${locationStart ?? ""}\0${normalized}`, "utf8")
+    .update(
+      contentHashMaterial(
+        { kind: "document", documentKey, locationStart },
+        text,
+      ),
+      "utf8",
+    )
     .digest("hex");
 }

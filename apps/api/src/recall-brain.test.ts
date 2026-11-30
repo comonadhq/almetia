@@ -558,4 +558,575 @@ describe("apps/api recall, highlights, notes, and hybrid brain search doors", ()
     expect(legacyBody.card.reps).toBe(1);
     expect(legacyBody.deduplicated).toBe(false);
   });
+
+  test("supports Standalone Highlights, 409 target_conflict across 3 doors, Snapshot anchors, Document delete conversion, and null-Document paths", async () => {
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/brain", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+    });
+
+    const StandaloneResponseSchema = z.object({
+      highlight: z.object({
+        id: z.uuid(),
+        documentId: z.string().nullable(),
+        text: z.string(),
+        note: z.string().nullable(),
+        provenance: z.string().nullable(),
+        attributedTo: z.string().nullable(),
+        attributedWork: z.string().nullable(),
+        attributedUrl: z.string().nullable(),
+        attributedLocator: z.string().nullable(),
+        convertedFromDocumentId: z.string().nullable(),
+      }),
+      deduplicated: z.boolean(),
+      recallCardCreated: z.boolean(),
+    });
+
+    const RestConflictSchema = z.object({
+      error: z.literal("conflict"),
+      reason: z.literal("target_conflict"),
+      existingHighlightId: z.uuid(),
+      message: z.string(),
+    });
+
+    const TrpcConflictSchema = z.object({
+      error: z.object({
+        json: z.object({
+          data: z.object({
+            code: z.literal("CONFLICT"),
+            httpStatus: z.literal(409),
+            reason: z.literal("target_conflict"),
+            existingHighlightId: z.uuid(),
+          }),
+        }),
+      }),
+    });
+
+    const McpConflictTextSchema = z.object({
+      error: z.literal("conflict"),
+      status: z.literal(409),
+      reason: z.literal("target_conflict"),
+      existingHighlightId: z.uuid(),
+      message: z.string(),
+    });
+
+    const sharedPassage =
+      "B06 astrolabe triangulation quote shared across direct and converted rows.";
+
+    const createdDirectResp = await app.request("/v1/highlights/standalone", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt1}`,
+      },
+      body: JSON.stringify({
+        text: sharedPassage,
+        note: "Direct standalone note",
+        provenance: "secondhand",
+        attributedTo: "Hipparchus",
+        attributedWork: "Star Catalogue",
+        attributedUrl: "https://example.com/star-catalogue",
+        attributedLocator: "Book II",
+      }),
+    });
+    expect(createdDirectResp.status).toBe(200);
+    const createdDirect = StandaloneResponseSchema.parse(
+      await createdDirectResp.json(),
+    );
+    expect(createdDirect.highlight.documentId).toBeNull();
+    expect(createdDirect.highlight.provenance).toBe("secondhand");
+    expect(createdDirect.deduplicated).toBe(false);
+    expect(createdDirect.recallCardCreated).toBe(false);
+
+    const idempotentRetry = await app.request("/v1/highlights/standalone", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt1}`,
+      },
+      body: JSON.stringify({
+        text: sharedPassage,
+        note: "Direct standalone note",
+        provenance: "secondhand",
+        attributedTo: "Hipparchus",
+        attributedWork: "Star Catalogue",
+        attributedUrl: "https://example.com/star-catalogue",
+        attributedLocator: "Book II",
+      }),
+    });
+    expect(idempotentRetry.status).toBe(200);
+    const retryBody = StandaloneResponseSchema.parse(
+      await idempotentRetry.json(),
+    );
+    expect(retryBody.deduplicated).toBe(true);
+    expect(retryBody.highlight.id).toBe(createdDirect.highlight.id);
+
+    const restConflictResp = await app.request("/v1/highlights/standalone", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt1}`,
+      },
+      body: JSON.stringify({
+        text: sharedPassage.toUpperCase(),
+        provenance: "disputed",
+        attributedTo: "Different Author",
+      }),
+    });
+    expect(restConflictResp.status).toBe(409);
+    const restConflict = RestConflictSchema.parse(
+      await restConflictResp.json(),
+    );
+    expect(restConflict.existingHighlightId).toBe(createdDirect.highlight.id);
+
+    const trpcConflictResp = await app.request(
+      "/trpc/highlights.createStandalone",
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${jwt1}`,
+        },
+        body: JSON.stringify({
+          json: {
+            text: sharedPassage,
+            provenance: "unverified",
+            attributedTo: "Changed Over tRPC",
+          },
+        }),
+      },
+    );
+    expect(trpcConflictResp.status).toBe(409);
+    const trpcConflict = TrpcConflictSchema.parse(
+      await trpcConflictResp.json(),
+    );
+    expect(trpcConflict.error.json.data.existingHighlightId).toBe(
+      createdDirect.highlight.id,
+    );
+
+    const mcpConflictResp = await app.request("/mcp", {
+      method: "POST",
+      headers: { ...MCP_HEADERS, authorization: `Bearer ${jwt1}` },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 11,
+        method: "tools/call",
+        params: {
+          name: "highlights_create_standalone",
+          arguments: {
+            text: sharedPassage,
+            provenance: "verified",
+            attributedTo: "Changed Over MCP",
+          },
+        },
+      }),
+    });
+    expect(mcpConflictResp.status).toBe(200);
+    const mcpConflictRaw = z
+      .object({
+        result: z.object({
+          isError: z.literal(true),
+          content: z.array(z.object({ text: z.string() })),
+        }),
+      })
+      .parse(await mcpConflictResp.json());
+    const mcpConflict = McpConflictTextSchema.parse(
+      JSON.parse(mcpConflictRaw.result.content[0]?.text ?? "{}"),
+    );
+    expect(mcpConflict.existingHighlightId).toBe(createdDirect.highlight.id);
+
+    const secondStandaloneResp = await app.request(
+      "/v1/highlights/standalone",
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${jwt1}`,
+        },
+        body: JSON.stringify({
+          text: "B06 secondary standalone highlight for update conflict check.",
+          provenance: "unverified",
+        }),
+      },
+    );
+    expect(secondStandaloneResp.status).toBe(200);
+    const secondStandalone = StandaloneResponseSchema.parse(
+      await secondStandaloneResp.json(),
+    );
+
+    const updateConflictResp = await app.request("/v1/highlights/standalone", {
+      method: "PATCH",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt1}`,
+      },
+      body: JSON.stringify({
+        id: secondStandalone.highlight.id,
+        text: sharedPassage,
+      }),
+    });
+    expect(updateConflictResp.status).toBe(409);
+    const updateConflict = RestConflictSchema.parse(
+      await updateConflictResp.json(),
+    );
+    expect(updateConflict.existingHighlightId).toBe(createdDirect.highlight.id);
+
+    const updateOkResp = await app.request("/v1/highlights/standalone", {
+      method: "PATCH",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt1}`,
+      },
+      body: JSON.stringify({
+        id: secondStandalone.highlight.id,
+        provenance: "verified",
+        attributedWork: "Longitude Notes",
+      }),
+    });
+    expect(updateOkResp.status).toBe(200);
+    const updatedStandalone = z
+      .object({
+        highlight: z.object({
+          id: z.uuid(),
+          provenance: z.string().nullable(),
+          attributedWork: z.string().nullable(),
+        }),
+      })
+      .parse(await updateOkResp.json());
+    expect(updatedStandalone.highlight.provenance).toBe("verified");
+    expect(updatedStandalone.highlight.attributedWork).toBe("Longitude Notes");
+
+    const raceText = "B06 concurrent race standalone highlight passage.";
+    const raceResults = await Promise.all([
+      app.request("/v1/highlights/standalone", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${jwt1}`,
+        },
+        body: JSON.stringify({
+          text: raceText,
+          provenance: "secondhand",
+          attributedTo: "Race Author A",
+        }),
+      }),
+      app.request("/v1/highlights/standalone", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${jwt1}`,
+        },
+        body: JSON.stringify({
+          text: raceText,
+          provenance: "disputed",
+          attributedTo: "Race Author B",
+        }),
+      }),
+    ]);
+    const raceStatuses = raceResults.map((r) => r.status).sort();
+    expect(raceStatuses).toEqual([200, 409]);
+
+    const readerDocResp = await app.request("/v1/ingestion/newsletter", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt1}`,
+      },
+      body: JSON.stringify({
+        to: "read+b06@inbox.almetia.com",
+        from: "Ada Lovelace <ada@example.com>",
+        subject: "B06 Anchor And Delete Subject",
+        html: "<p>Astrolabe triangulation guides ocean navigation cleanly.</p>",
+      }),
+    });
+    expect(readerDocResp.status).toBe(200);
+
+    const listDocsResp = await app.request("/v1/documents?limit=20", {
+      headers: { authorization: `Bearer ${jwt1}` },
+    });
+    expect(listDocsResp.status).toBe(200);
+    const docsList = z
+      .object({
+        documents: z.array(z.object({ id: z.uuid(), title: z.string() })),
+      })
+      .parse(await listDocsResp.json());
+    const targetDoc = docsList.documents.find(
+      (d) => d.title === "B06 Anchor And Delete Subject",
+    );
+    expect(targetDoc).toBeDefined();
+    if (targetDoc === undefined) return;
+
+    const docDetailResp = await app.request(
+      `/v1/documents/detail?documentId=${targetDoc.id}`,
+      { headers: { authorization: `Bearer ${jwt1}` } },
+    );
+    expect(docDetailResp.status).toBe(200);
+    const docDetail = z
+      .object({
+        snapshot: z.object({ id: z.uuid() }).nullable(),
+      })
+      .parse(await docDetailResp.json());
+    expect(docDetail.snapshot).not.toBeNull();
+    const validSnapId = docDetail.snapshot?.id;
+    if (validSnapId === undefined) return;
+
+    const foreignAnchorResp = await app.request("/v1/highlights", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt1}`,
+      },
+      body: JSON.stringify({
+        documentId: targetDoc.id,
+        text: "Foreign snapshot anchor must fail 400",
+        anchor: {
+          snapshotId: "99999999-9999-4999-8999-999999999999",
+          exact: "Foreign snapshot anchor must fail 400",
+          prefix: "",
+          suffix: "",
+          startOffset: 0,
+          endOffset: 37,
+        },
+      }),
+    });
+    expect(foreignAnchorResp.status).toBe(400);
+
+    await app.request("/v1/documents/triage", {
+      method: "PATCH",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt1}`,
+      },
+      body: JSON.stringify({
+        documentId: targetDoc.id,
+        readingStatus: "archived",
+        brainStatus: "evergreen",
+      }),
+    });
+
+    const anchoredHlResp = await app.request("/v1/highlights", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt1}`,
+      },
+      body: JSON.stringify({
+        documentId: targetDoc.id,
+        text: sharedPassage,
+        note: "Doc highlight note preserved across delete",
+        locationStart: "p. 42",
+        anchor: {
+          snapshotId: validSnapId,
+          exact: sharedPassage,
+          prefix: "",
+          suffix: "",
+          startOffset: 0,
+          endOffset: sharedPassage.length,
+        },
+      }),
+    });
+    expect(anchoredHlResp.status).toBe(200);
+    const anchoredHl = z
+      .object({
+        highlight: z.object({
+          id: z.uuid(),
+          anchor: z.object({ snapshotId: z.uuid() }).nullable(),
+        }),
+        recallCardCreated: z.boolean(),
+      })
+      .parse(await anchoredHlResp.json());
+    expect(anchoredHl.highlight.anchor?.snapshotId).toBe(validSnapId);
+    expect(anchoredHl.recallCardCreated).toBe(true);
+
+    const deleteDocResp = await app.request(
+      `/v1/documents?documentId=${targetDoc.id}`,
+      {
+        method: "DELETE",
+        headers: { authorization: `Bearer ${jwt1}` },
+      },
+    );
+    expect(deleteDocResp.status).toBe(200);
+    const deletedDoc = z
+      .object({
+        documentId: z.uuid(),
+        convertedHighlightCount: z.number(),
+        convertedHighlightIds: z.array(z.uuid()),
+      })
+      .parse(await deleteDocResp.json());
+    expect(deletedDoc.convertedHighlightCount).toBe(1);
+    expect(deletedDoc.convertedHighlightIds).toEqual([anchoredHl.highlight.id]);
+
+    const standaloneListResp = await app.request(
+      "/v1/highlights?origin=standalone&limit=50",
+      { headers: { authorization: `Bearer ${jwt1}` } },
+    );
+    expect(standaloneListResp.status).toBe(200);
+    const standaloneList = z
+      .object({
+        highlights: z.array(
+          z.object({
+            id: z.uuid(),
+            documentId: z.string().nullable(),
+            provenance: z.string().nullable(),
+            attributedWork: z.string().nullable(),
+            attributedLocator: z.string().nullable(),
+            convertedFromDocumentId: z.string().nullable(),
+            note: z.string().nullable(),
+          }),
+        ),
+      })
+      .parse(await standaloneListResp.json());
+    const convertedRow = standaloneList.highlights.find(
+      (h) => h.id === anchoredHl.highlight.id,
+    );
+    expect(convertedRow).toBeDefined();
+    expect(convertedRow?.documentId).toBeNull();
+    expect(convertedRow?.provenance).toBe("verified");
+    expect(convertedRow?.attributedWork).toBe("B06 Anchor And Delete Subject");
+    expect(convertedRow?.attributedLocator).toBe("p. 42");
+    expect(convertedRow?.convertedFromDocumentId).toBe(targetDoc.id);
+    expect(convertedRow?.note).toBe(
+      "Doc highlight note preserved across delete",
+    );
+
+    const directStillUnchanged = standaloneList.highlights.find(
+      (h) => h.id === createdDirect.highlight.id,
+    );
+    expect(directStillUnchanged?.provenance).toBe("secondhand");
+    expect(directStillUnchanged?.convertedFromDocumentId).toBeNull();
+
+    const searchStandaloneResp = await app.request(
+      "/v1/brain/search?query=triangulation&scope=evergreen",
+      { headers: { authorization: `Bearer ${jwt1}` } },
+    );
+    expect(searchStandaloneResp.status).toBe(200);
+    const searchStandalone = z
+      .object({
+        hits: z.array(
+          z.object({
+            highlightId: z.string().nullable(),
+            documentId: z.string().nullable(),
+          }),
+        ),
+      })
+      .parse(await searchStandaloneResp.json());
+    expect(
+      searchStandalone.hits.some(
+        (h) =>
+          h.highlightId === createdDirect.highlight.id && h.documentId === null,
+      ),
+    ).toBe(true);
+    expect(
+      searchStandalone.hits.some(
+        (h) =>
+          h.highlightId === anchoredHl.highlight.id && h.documentId === null,
+      ),
+    ).toBe(true);
+
+    const upgradeStandaloneResp = await app.request("/v1/recall/upgrade", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt1}`,
+      },
+      body: JSON.stringify({
+        highlightId: createdDirect.highlight.id,
+        mode: "cloze",
+      }),
+    });
+    expect(upgradeStandaloneResp.status).toBe(200);
+    const upgradedCard = z
+      .object({
+        card: z.object({
+          id: z.uuid(),
+          highlightId: z.uuid().nullable(),
+          mode: z.literal("cloze"),
+        }),
+      })
+      .parse(await upgradeStandaloneResp.json());
+    expect(upgradedCard.card.highlightId).toBe(createdDirect.highlight.id);
+
+    const readingDocResp = await app.request("/v1/documents/save-url", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt1}`,
+      },
+      body: JSON.stringify({
+        url: "https://almetia.com/b06/navigation-reader",
+        title: "Astrolabe Triangulation Reader",
+      }),
+    });
+    expect(readingDocResp.status).toBe(200);
+    const readingDocId = z
+      .object({ document: z.object({ id: z.uuid() }) })
+      .parse(await readingDocResp.json()).document.id;
+
+    const relatedResp = await app.request(
+      `/v1/brain/related-highlights?documentId=${readingDocId}&query=astrolabe%20triangulation`,
+      { headers: { authorization: `Bearer ${jwt1}` } },
+    );
+    expect(relatedResp.status).toBe(200);
+    const relatedBody = z
+      .object({
+        related: z.array(
+          z.object({
+            highlightId: z.uuid(),
+            documentId: z.string().nullable(),
+            documentTitle: z.string().nullable(),
+          }),
+        ),
+      })
+      .parse(await relatedResp.json());
+    expect(
+      relatedBody.related.some(
+        (item) =>
+          item.highlightId === createdDirect.highlight.id &&
+          item.documentId === null &&
+          item.documentTitle === "Star Catalogue",
+      ),
+    ).toBe(true);
+
+    const ghostResp = await app.request("/v1/brain/ghostreader", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt1}`,
+      },
+      body: JSON.stringify({
+        documentId: readingDocId,
+        prompt: "Connect astrolabe triangulation highlights",
+        includeRelated: true,
+      }),
+    });
+    expect(ghostResp.status).toBe(200);
+
+    const syncPullResp = await app.request(
+      "/v1/sync/pull?sinceXid=0&sinceSeq=0&limit=500",
+      { headers: { authorization: `Bearer ${jwt1}` } },
+    );
+    expect(syncPullResp.status).toBe(200);
+    const syncPull = z
+      .object({
+        highlights: z.array(
+          z.object({
+            id: z.uuid(),
+            documentId: z.string().nullable(),
+            provenance: z.string().nullable(),
+            convertedFromDocumentId: z.string().nullable(),
+          }),
+        ),
+      })
+      .parse(await syncPullResp.json());
+    const syncedConverted = syncPull.highlights.find(
+      (h) => h.id === anchoredHl.highlight.id,
+    );
+    expect(syncedConverted).toEqual({
+      id: anchoredHl.highlight.id,
+      documentId: null,
+      provenance: "verified",
+      convertedFromDocumentId: targetDoc.id,
+    });
+  });
 });

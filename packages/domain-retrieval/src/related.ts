@@ -18,8 +18,8 @@ export interface RelatedHighlightsInput {
 
 export interface RelatedHighlightHit {
   readonly highlightId: string;
-  readonly documentId: string;
-  readonly documentTitle: string;
+  readonly documentId: string | null;
+  readonly documentTitle: string | null;
   readonly documentAuthor: string | null;
   readonly sourceKind: string | null;
   readonly text: string;
@@ -97,8 +97,8 @@ export function buildOrTsQuery(text: string, maxTerms = 12): string {
 
 const RawRelatedRowSchema = z.object({
   highlight_id: z.string(),
-  document_id: z.string(),
-  document_title: z.string(),
+  document_id: z.string().nullable(),
+  document_title: z.string().nullable(),
   document_author: z.string().nullable(),
   source_kind: z.string().nullable(),
   text: z.string(),
@@ -141,21 +141,27 @@ export function findRelatedHighlights(
               select
                 h.id::text as highlight_id,
                 d.id::text as document_id,
-                d.title as document_title,
-                d.author as document_author,
+                coalesce(d.title, h.attributed_work, h.attributed_to) as document_title,
+                coalesce(d.author, h.attributed_to) as document_author,
                 s.kind as source_kind,
                 h.text as text,
                 h.note as note,
                 c.content as content
               from public.chunks c
               inner join public.highlights h on h.id = c.highlight_id
-              inner join public.documents d on d.id = h.document_id
+              left join public.documents d on d.id = h.document_id
               left join public.sources s on s.id = d.source_id
               where c.deleted_at is null
                 and h.deleted_at is null
-                and d.deleted_at is null
-                and d.id <> ${input.excludeDocumentId}::uuid
-                and d.brain_status = 'evergreen'
+                and (
+                  h.document_id is null
+                  or (
+                    d.id is not null
+                    and d.deleted_at is null
+                    and d.id <> ${input.excludeDocumentId}::uuid
+                    and d.brain_status = 'evergreen'
+                  )
+                )
                 and c.tsv @@ to_tsquery('english', ${orQuery})
               order by ts_rank_cd(c.tsv, to_tsquery('english', ${orQuery})) desc
               limit ${candidateLimit}
@@ -175,21 +181,27 @@ export function findRelatedHighlights(
               select
                 h.id::text as highlight_id,
                 d.id::text as document_id,
-                d.title as document_title,
-                d.author as document_author,
+                coalesce(d.title, h.attributed_work, h.attributed_to) as document_title,
+                coalesce(d.author, h.attributed_to) as document_author,
                 s.kind as source_kind,
                 h.text as text,
                 h.note as note,
                 c.content as content
               from public.chunks c
               inner join public.highlights h on h.id = c.highlight_id
-              inner join public.documents d on d.id = h.document_id
+              left join public.documents d on d.id = h.document_id
               left join public.sources s on s.id = d.source_id
               where c.deleted_at is null
                 and h.deleted_at is null
-                and d.deleted_at is null
-                and d.id <> ${input.excludeDocumentId}::uuid
-                and d.brain_status = 'evergreen'
+                and (
+                  h.document_id is null
+                  or (
+                    d.id is not null
+                    and d.deleted_at is null
+                    and d.id <> ${input.excludeDocumentId}::uuid
+                    and d.brain_status = 'evergreen'
+                  )
+                )
                 and c.embedding is not null
               order by c.embedding operator(extensions.<=>) ${vectorLiteral}::extensions.vector asc
               limit ${candidateLimit}

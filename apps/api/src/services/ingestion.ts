@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
 import { domainToUnicode } from "node:url";
-import type {
-  CanonicalContentFormat,
-  CanonicalImportBatch,
+import {
+  type CanonicalContentFormat,
+  type CanonicalImportBatch,
+  computeHighlightHash,
 } from "@almetia/connectors";
 import {
   type AlmetiaDb,
@@ -329,6 +330,24 @@ export async function persistImportBatch(
       documentsMatched += 1;
     }
 
+    if (doc.highlights.length > 0) {
+      const activeDocLock = await tx
+        .select({ id: documents.id })
+        .from(documents)
+        .where(
+          and(
+            eq(documents.spaceId, spaceId),
+            eq(documents.id, documentId),
+            isNull(documents.deletedAt),
+          ),
+        )
+        .limit(1)
+        .for("share");
+      if (activeDocLock[0] === undefined) {
+        continue;
+      }
+    }
+
     const newHighlightRows: {
       readonly id: string;
       readonly chunkText: string;
@@ -337,6 +356,11 @@ export async function persistImportBatch(
     }[] = [];
 
     for (const hl of doc.highlights) {
+      const contentHash = computeHighlightHash(
+        documentId,
+        hl.text,
+        hl.locationStart,
+      );
       const existingHl = await tx
         .select({ id: highlights.id })
         .from(highlights)
@@ -344,7 +368,7 @@ export async function persistImportBatch(
           and(
             eq(highlights.spaceId, spaceId),
             eq(highlights.documentId, documentId),
-            eq(highlights.contentHash, hl.contentHash),
+            eq(highlights.contentHash, contentHash),
             isNull(highlights.deletedAt),
           ),
         )
@@ -366,12 +390,16 @@ export async function persistImportBatch(
           locationStart: hl.locationStart,
           locationEnd: hl.locationEnd,
           chapter: hl.chapter,
-          contentHash: hl.contentHash,
+          contentHash,
         })
+        .onConflictDoNothing()
         .returning({ id: highlights.id });
 
       const hlRow = insertedHl[0];
-      if (hlRow === undefined) continue;
+      if (hlRow === undefined) {
+        highlightsSkipped += 1;
+        continue;
+      }
       highlightsCreated += 1;
 
       newHighlightRows.push({

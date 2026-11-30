@@ -14,6 +14,7 @@ import {
 import { makeSpaceDbLayer } from "@almetia/runtime";
 import { eq } from "drizzle-orm";
 import { Effect } from "effect";
+import { findRelatedHighlights } from "./related";
 import { hybridSearch } from "./search";
 
 const DB_URL =
@@ -310,5 +311,280 @@ describe("hybridSearch projectId filter", () => {
     expect(
       unfiltered.hits.some((h) => h.content.includes("soft-deleted")),
     ).toBe(false);
+  });
+});
+
+const USER_STANDALONE = "e5552222-2222-4222-8222-222222222222";
+
+describe("Standalone Highlights in hybridSearch and findRelatedHighlights", () => {
+  let spaceDb: SpaceDb;
+  let spaceId = "";
+  let readingDocId = "";
+  let nonEvergreenDocId = "";
+  let standaloneWorkHlId = "";
+  let standaloneUnattributedHlId = "";
+  let standaloneProjectId = "";
+
+  beforeAll(async () => {
+    spaceDb = bootSpaceDb({ connectionString: DB_URL, max: 3 });
+    await spaceDb.client`
+      insert into auth.users (id, email)
+      values (${USER_STANDALONE}, 'search-standalone@almetia.test')
+      on conflict (id) do nothing
+    `;
+    const spaceRows = await spaceDb.db
+      .select({ id: spaces.id })
+      .from(spaces)
+      .where(eq(spaces.ownerId, USER_STANDALONE));
+    const space = spaceRows[0];
+    if (space === undefined) throw new Error("Expected Space");
+    spaceId = space.id;
+
+    await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_STANDALONE, role: "authenticated" },
+      async (tx) => {
+        const [proj] = await tx
+          .insert(projects)
+          .values({ spaceId, name: "Standalone Research" })
+          .returning({ id: projects.id });
+        const [readingDoc] = await tx
+          .insert(documents)
+          .values({
+            spaceId,
+            kind: "book",
+            title: "Current Reading Document",
+            readingStatus: "later",
+            brainStatus: "evergreen",
+          })
+          .returning({ id: documents.id });
+        const [nonEvergreenDoc] = await tx
+          .insert(documents)
+          .values({
+            spaceId,
+            kind: "book",
+            title: "Unread Inbox Document",
+            readingStatus: "inbox",
+            brainStatus: "none",
+          })
+          .returning({ id: documents.id });
+        if (
+          proj === undefined ||
+          readingDoc === undefined ||
+          nonEvergreenDoc === undefined
+        ) {
+          throw new Error("Expected seed records");
+        }
+        standaloneProjectId = proj.id;
+        readingDocId = readingDoc.id;
+        nonEvergreenDocId = nonEvergreenDoc.id;
+
+        const [hlAttributed] = await tx
+          .insert(highlights)
+          .values({
+            spaceId,
+            documentId: null,
+            provenance: "secondhand",
+            attributedTo: "Maria Sibylla Merian",
+            attributedWork: "Metamorphosis Insectorum",
+            text: "Chronometer sextant observations recorded without a linked document",
+            contentHash: "standalone-search-work-hash",
+          })
+          .returning({ id: highlights.id });
+        const [hlUnattributed] = await tx
+          .insert(highlights)
+          .values({
+            spaceId,
+            documentId: null,
+            provenance: "unverified",
+            text: "Chronometer drift notes saved directly with null attribution",
+            contentHash: "standalone-search-unattr-hash",
+          })
+          .returning({ id: highlights.id });
+        const [hlDeleted] = await tx
+          .insert(highlights)
+          .values({
+            spaceId,
+            documentId: null,
+            provenance: "unverified",
+            text: "Chronometer deleted standalone highlight must not appear",
+            contentHash: "standalone-search-del-hash",
+            deletedAt: new Date(),
+          })
+          .returning({ id: highlights.id });
+        const [hlInboxDoc] = await tx
+          .insert(highlights)
+          .values({
+            spaceId,
+            documentId: nonEvergreenDoc.id,
+            text: "Chronometer quote inside unread non-evergreen document",
+            contentHash: "standalone-search-none-hash",
+          })
+          .returning({ id: highlights.id });
+        const [hlCurrentDoc] = await tx
+          .insert(highlights)
+          .values({
+            spaceId,
+            documentId: readingDoc.id,
+            text: "Chronometer quote inside current reading document",
+            contentHash: "standalone-search-current-hash",
+          })
+          .returning({ id: highlights.id });
+
+        if (
+          hlAttributed === undefined ||
+          hlUnattributed === undefined ||
+          hlDeleted === undefined ||
+          hlInboxDoc === undefined ||
+          hlCurrentDoc === undefined
+        ) {
+          throw new Error("Expected seed highlights");
+        }
+        standaloneWorkHlId = hlAttributed.id;
+        standaloneUnattributedHlId = hlUnattributed.id;
+
+        await tx.insert(projectItems).values({
+          spaceId,
+          projectId: proj.id,
+          highlightId: hlAttributed.id,
+        });
+
+        await tx.insert(chunks).values([
+          {
+            spaceId,
+            documentId: null,
+            highlightId: hlAttributed.id,
+            chunkIndex: 0,
+            content:
+              "Chronometer sextant observations recorded without a linked document",
+            embedding: unitVector(1),
+          },
+          {
+            spaceId,
+            documentId: null,
+            highlightId: hlUnattributed.id,
+            chunkIndex: 0,
+            content:
+              "Chronometer drift notes saved directly with null attribution",
+            embedding: unitVector(1),
+          },
+          {
+            spaceId,
+            documentId: null,
+            highlightId: hlDeleted.id,
+            chunkIndex: 0,
+            content: "Chronometer deleted standalone highlight must not appear",
+            embedding: unitVector(1),
+          },
+          {
+            spaceId,
+            documentId: nonEvergreenDoc.id,
+            highlightId: hlInboxDoc.id,
+            chunkIndex: 0,
+            content: "Chronometer quote inside unread non-evergreen document",
+            embedding: unitVector(1),
+          },
+          {
+            spaceId,
+            documentId: readingDoc.id,
+            highlightId: hlCurrentDoc.id,
+            chunkIndex: 0,
+            content: "Chronometer quote inside current reading document",
+            embedding: unitVector(1),
+          },
+        ]);
+      },
+    );
+  });
+
+  afterAll(async () => {
+    await spaceDb.client`delete from auth.users where id = ${USER_STANDALONE}`;
+    await spaceDb.close();
+  });
+
+  test("includes Standalone Highlights in evergreen search, Project filter, and related Highlights with nullable documentId", async () => {
+    const layer = makeSpaceDbLayer(spaceDb);
+    const evergreen = await Effect.runPromise(
+      Effect.provide(
+        hybridSearch({
+          userId: USER_STANDALONE,
+          spaceId,
+          query: "chronometer",
+          queryEmbedding: unitVector(1),
+          scope: "evergreen",
+          limit: 10,
+        }),
+        layer,
+      ),
+    );
+
+    const attributedHit = evergreen.hits.find(
+      (h) => h.highlightId === standaloneWorkHlId,
+    );
+    const unattributedHit = evergreen.hits.find(
+      (h) => h.highlightId === standaloneUnattributedHlId,
+    );
+    expect(attributedHit).toBeDefined();
+    expect(attributedHit?.documentId).toBeNull();
+    expect(attributedHit?.title).toBe("Metamorphosis Insectorum");
+    expect(unattributedHit).toBeDefined();
+    expect(unattributedHit?.documentId).toBeNull();
+    expect(unattributedHit?.title).toBeNull();
+    expect(evergreen.hits.some((h) => h.documentId === nonEvergreenDocId)).toBe(
+      false,
+    );
+    expect(
+      evergreen.hits.some((h) => h.content.includes("deleted standalone")),
+    ).toBe(false);
+
+    const projectFiltered = await Effect.runPromise(
+      Effect.provide(
+        hybridSearch({
+          userId: USER_STANDALONE,
+          spaceId,
+          query: "chronometer",
+          queryEmbedding: unitVector(1),
+          scope: "evergreen",
+          projectId: standaloneProjectId,
+          limit: 10,
+        }),
+        layer,
+      ),
+    );
+    expect(projectFiltered.hits.map((h) => h.highlightId)).toEqual([
+      standaloneWorkHlId,
+    ]);
+
+    const related = await Effect.runPromise(
+      Effect.provide(
+        findRelatedHighlights({
+          userId: USER_STANDALONE,
+          spaceId,
+          excludeDocumentId: readingDocId,
+          queryText: "chronometer sextant drift observations",
+          queryEmbedding: unitVector(1),
+          limit: 6,
+        }),
+        layer,
+      ),
+    );
+    const relatedAttributed = related.find(
+      (h) => h.highlightId === standaloneWorkHlId,
+    );
+    const relatedUnattributed = related.find(
+      (h) => h.highlightId === standaloneUnattributedHlId,
+    );
+    expect(relatedAttributed).toBeDefined();
+    expect(relatedAttributed?.documentId).toBeNull();
+    expect(relatedAttributed?.documentTitle).toBe("Metamorphosis Insectorum");
+    expect(relatedAttributed?.documentAuthor).toBe("Maria Sibylla Merian");
+    expect(relatedUnattributed).toBeDefined();
+    expect(relatedUnattributed?.documentId).toBeNull();
+    expect(relatedUnattributed?.documentTitle).toBeNull();
+    expect(related.some((h) => h.documentId === readingDocId)).toBe(false);
+    expect(related.some((h) => h.documentId === nonEvergreenDocId)).toBe(false);
+    expect(related.some((h) => h.text.includes("deleted standalone"))).toBe(
+      false,
+    );
   });
 });

@@ -3,9 +3,11 @@ import {
   type AlmetiaDb,
   chunks,
   documents,
+  documentSnapshots,
   highlights,
   knowledgeLinks,
   notes,
+  projectItems,
   recallCards,
   reviewLogs,
 } from "@almetia/db";
@@ -24,13 +26,31 @@ import {
   selectDailyQueue,
 } from "@almetia/domain-recall";
 import { logWarn } from "@almetia/logger";
-import type {
-  BrainState,
-  KnowledgeRelation,
-  RecallMode,
-  ReviewRating,
+import {
+  type BrainState,
+  contentHashMaterial,
+  type HighlightAnchor,
+  HighlightAnchorSchema,
+  type HighlightProvenance,
+  HighlightProvenanceSchema,
+  type KnowledgeRelation,
+  type PreparedHighlight,
+  prepareHighlight,
+  type RecallMode,
+  type ReviewRating,
+  type StandaloneHighlightCreateInput,
+  type StandaloneHighlightUpdateInput,
 } from "@almetia/schemas";
-import { and, desc, eq, isNull, TransactionRollbackError } from "drizzle-orm";
+import {
+  and,
+  asc,
+  desc,
+  eq,
+  isNotNull,
+  isNull,
+  ne,
+  TransactionRollbackError,
+} from "drizzle-orm";
 import { Data, Effect, type Layer } from "effect";
 import { z } from "zod";
 
@@ -127,10 +147,27 @@ export async function askGhostreaderWithAi(input: GhostreaderInput) {
   );
 }
 
-function hashHighlight(documentId: string, text: string): string {
-  return createHash("sha256")
-    .update(`${documentId}:${text.trim().toLowerCase()}`)
-    .digest("hex");
+function sha256Hex(material: string): string {
+  return createHash("sha256").update(material, "utf8").digest("hex");
+}
+
+function isPgErrorCode(error: unknown, code: string): boolean {
+  let current: unknown = error;
+  for (
+    let depth = 0;
+    depth < 4 && current !== null && current !== undefined;
+    depth += 1
+  ) {
+    if (typeof current === "object") {
+      if ("code" in current && current.code === code) {
+        return true;
+      }
+      current = "cause" in current ? current.cause : null;
+    } else {
+      break;
+    }
+  }
+  return false;
 }
 
 function asBrainState(value: string | null | undefined): BrainState | null {
@@ -145,6 +182,126 @@ function asRecallMode(value: string): RecallMode {
   return "passive_resurface";
 }
 
+function asHighlightProvenance(
+  value: string | null | undefined,
+): HighlightProvenance | null {
+  const parsed = HighlightProvenanceSchema.safeParse(value);
+  return parsed.success ? parsed.data : null;
+}
+
+function parseHighlightAnchor(value: unknown): HighlightAnchor | null {
+  const parsed = HighlightAnchorSchema.safeParse(value);
+  return parsed.success ? parsed.data : null;
+}
+
+export interface HighlightDto {
+  readonly id: string;
+  readonly documentId: string | null;
+  readonly text: string;
+  readonly note: string | null;
+  readonly color: string | null;
+  readonly locationStart: string | null;
+  readonly provenance: HighlightProvenance | null;
+  readonly attributedTo: string | null;
+  readonly attributedWork: string | null;
+  readonly attributedUrl: string | null;
+  readonly attributedLocator: string | null;
+  readonly convertedFromDocumentId: string | null;
+  readonly anchor: HighlightAnchor | null;
+  readonly createdAt: string;
+}
+
+export type CreateHighlightOutcome =
+  | {
+      readonly kind: "ok";
+      readonly value: {
+        readonly highlight: HighlightDto;
+        readonly deduplicated: boolean;
+        readonly recallCardCreated: boolean;
+      };
+    }
+  | { readonly kind: "not_found"; readonly message: string }
+  | { readonly kind: "invalid_anchor"; readonly message: string };
+
+export type StandaloneHighlightOutcome<T> =
+  | { readonly kind: "ok"; readonly value: T }
+  | { readonly kind: "not_found"; readonly message: string }
+  | { readonly kind: "bad_request"; readonly message: string }
+  | {
+      readonly kind: "conflict";
+      readonly reason: "target_conflict";
+      readonly existingHighlightId: string;
+      readonly message: string;
+    };
+
+export interface DocumentDeleteConversionResult {
+  readonly documentId: string;
+  readonly deletedAt: string;
+  readonly convertedHighlightCount: number;
+  readonly convertedHighlightIds: readonly string[];
+}
+
+function serializeHighlightRow(
+  row: typeof highlights.$inferSelect,
+): HighlightDto {
+  return {
+    id: row.id,
+    documentId: row.documentId,
+    text: row.text,
+    note: row.note,
+    color: row.color,
+    locationStart: row.locationStart,
+    provenance: asHighlightProvenance(row.provenance),
+    attributedTo: row.attributedTo,
+    attributedWork: row.attributedWork,
+    attributedUrl: row.attributedUrl,
+    attributedLocator: row.attributedLocator,
+    convertedFromDocumentId: row.convertedFromDocumentId,
+    anchor: parseHighlightAnchor(row.anchor),
+    createdAt: row.createdAt.toISOString(),
+  };
+}
+
+function matchesStandalonePayload(
+  existing: typeof highlights.$inferSelect,
+  prepared: PreparedHighlight,
+): boolean {
+  return (
+    existing.text === prepared.text &&
+    existing.note === prepared.note &&
+    existing.color === prepared.color &&
+    existing.provenance === prepared.originColumns.provenance &&
+    existing.attributedTo === prepared.originColumns.attributedTo &&
+    existing.attributedWork === prepared.originColumns.attributedWork &&
+    existing.attributedUrl === prepared.originColumns.attributedUrl &&
+    existing.attributedLocator === prepared.originColumns.attributedLocator
+  );
+}
+
+async function findActiveDirectStandaloneByHash(
+  tx: AlmetiaDb,
+  spaceId: string,
+  contentHash: string,
+  excludeId?: string,
+): Promise<typeof highlights.$inferSelect | undefined> {
+  const conditions = [
+    eq(highlights.spaceId, spaceId),
+    isNull(highlights.documentId),
+    isNull(highlights.convertedFromDocumentId),
+    eq(highlights.contentHash, contentHash),
+    isNull(highlights.deletedAt),
+  ];
+  if (excludeId !== undefined) {
+    conditions.push(ne(highlights.id, excludeId));
+  }
+  const rows = await tx
+    .select()
+    .from(highlights)
+    .where(and(...conditions))
+    .limit(1);
+  return rows[0];
+}
+
 export async function createHighlightAndIndex(
   tx: AlmetiaDb,
   spaceId: string,
@@ -156,8 +313,9 @@ export async function createHighlightAndIndex(
     readonly locationStart?: string | null | undefined;
     readonly locationEnd?: string | null | undefined;
     readonly chapter?: string | null | undefined;
+    readonly anchor?: HighlightAnchor | null | undefined;
   },
-) {
+): Promise<CreateHighlightOutcome> {
   const docRows = await tx
     .select({ id: documents.id, brainStatus: documents.brainStatus })
     .from(documents)
@@ -168,60 +326,119 @@ export async function createHighlightAndIndex(
         isNull(documents.deletedAt),
       ),
     )
-    .limit(1);
+    .limit(1)
+    .for("share");
   const doc = docRows[0];
-  if (doc === undefined) return null;
+  if (doc === undefined) {
+    return { kind: "not_found", message: "Document not found" };
+  }
 
-  const contentHash = hashHighlight(doc.id, input.text);
-  const existing = await tx
-    .select()
-    .from(highlights)
-    .where(
-      and(
-        eq(highlights.spaceId, spaceId),
-        eq(highlights.documentId, doc.id),
-        eq(highlights.contentHash, contentHash),
-        isNull(highlights.deletedAt),
-      ),
-    )
-    .limit(1);
-  if (existing[0] !== undefined) {
+  if (input.anchor !== undefined && input.anchor !== null) {
+    const snapRows = await tx
+      .select({ id: documentSnapshots.id })
+      .from(documentSnapshots)
+      .where(
+        and(
+          eq(documentSnapshots.spaceId, spaceId),
+          eq(documentSnapshots.id, input.anchor.snapshotId),
+          eq(documentSnapshots.documentId, doc.id),
+          isNull(documentSnapshots.deletedAt),
+        ),
+      )
+      .limit(1);
+    if (snapRows[0] === undefined) {
+      return {
+        kind: "invalid_anchor",
+        message: "Anchor snapshot does not belong to this Document",
+      };
+    }
+  }
+
+  const prepared = prepareHighlight({
+    kind: "document",
+    documentId: doc.id,
+    text: input.text,
+    note: input.note,
+    color: input.color,
+    locationStart: input.locationStart,
+    locationEnd: input.locationEnd,
+    chapter: input.chapter,
+    anchor: input.anchor,
+  });
+  const contentHash = sha256Hex(prepared.hashMaterial);
+
+  const findExisting = async () => {
+    const rows = await tx
+      .select()
+      .from(highlights)
+      .where(
+        and(
+          eq(highlights.spaceId, spaceId),
+          eq(highlights.documentId, doc.id),
+          eq(highlights.contentHash, contentHash),
+          isNull(highlights.deletedAt),
+        ),
+      )
+      .limit(1);
+    return rows[0];
+  };
+
+  const existing = await findExisting();
+  if (existing !== undefined) {
     return {
-      highlight: {
-        id: existing[0].id,
-        documentId: existing[0].documentId,
-        text: existing[0].text,
-        note: existing[0].note,
-        color: existing[0].color,
-        createdAt: existing[0].createdAt.toISOString(),
+      kind: "ok",
+      value: {
+        highlight: serializeHighlightRow(existing),
+        deduplicated: true,
+        recallCardCreated: false,
       },
-      deduplicated: true,
-      recallCardCreated: false,
     };
   }
 
-  const inserted = await tx
-    .insert(highlights)
-    .values({
-      spaceId,
-      documentId: doc.id,
-      text: input.text,
-      note: input.note ?? null,
-      color: input.color ?? null,
-      locationStart: input.locationStart ?? null,
-      locationEnd: input.locationEnd ?? null,
-      chapter: input.chapter ?? null,
-      contentHash,
-    })
-    .returning();
-  const row = inserted[0];
+  let row: typeof highlights.$inferSelect | undefined;
+  try {
+    const inserted = await tx.transaction(async (sp) =>
+      sp
+        .insert(highlights)
+        .values({
+          spaceId,
+          documentId: doc.id,
+          text: prepared.text,
+          note: prepared.note,
+          color: prepared.color,
+          locationStart: prepared.locationStart,
+          locationEnd: prepared.locationEnd,
+          chapter: prepared.chapter,
+          anchor: prepared.anchor ?? {},
+          contentHash,
+        })
+        .returning(),
+    );
+    row = inserted[0];
+  } catch (error) {
+    if (isPgErrorCode(error, "23505")) {
+      const raced = await findExisting();
+      if (raced !== undefined) {
+        return {
+          kind: "ok",
+          value: {
+            highlight: serializeHighlightRow(raced),
+            deduplicated: true,
+            recallCardCreated: false,
+          },
+        };
+      }
+    }
+    throw error;
+  }
+
   if (row === undefined) {
     throw new Error("Failed to insert highlight");
   }
 
-  const chunkContent = input.note
-    ? `${input.text}\n\nNote: ${input.note}`
-    : input.text;
+  const chunkContent = prepared.note
+    ? `${prepared.text}\n\nNote: ${prepared.note}`
+    : prepared.text;
   const embedding = await embedQueryText(chunkContent);
   await tx.insert(chunks).values({
     spaceId,
@@ -246,16 +463,415 @@ export async function createHighlightAndIndex(
   }
 
   return {
-    highlight: {
-      id: row.id,
-      documentId: row.documentId,
-      text: row.text,
-      note: row.note,
-      color: row.color,
-      createdAt: row.createdAt.toISOString(),
+    kind: "ok",
+    value: {
+      highlight: serializeHighlightRow(row),
+      deduplicated: false,
+      recallCardCreated,
     },
-    deduplicated: false,
-    recallCardCreated,
+  };
+}
+
+export async function createStandaloneHighlight(
+  tx: AlmetiaDb,
+  spaceId: string,
+  input: StandaloneHighlightCreateInput,
+): Promise<
+  StandaloneHighlightOutcome<{
+    readonly highlight: HighlightDto;
+    readonly deduplicated: boolean;
+    readonly recallCardCreated: false;
+  }>
+> {
+  const prepared = prepareHighlight({
+    kind: "standalone",
+    text: input.text,
+    note: input.note,
+    color: input.color,
+    provenance: input.provenance,
+    attribution: {
+      attributedTo: input.attributedTo,
+      attributedWork: input.attributedWork,
+      attributedUrl: input.attributedUrl,
+      attributedLocator: input.attributedLocator,
+    },
+  });
+  const contentHash = sha256Hex(prepared.hashMaterial);
+
+  const existing = await findActiveDirectStandaloneByHash(
+    tx,
+    spaceId,
+    contentHash,
+  );
+  if (existing !== undefined) {
+    if (matchesStandalonePayload(existing, prepared)) {
+      return {
+        kind: "ok",
+        value: {
+          highlight: serializeHighlightRow(existing),
+          deduplicated: true,
+          recallCardCreated: false,
+        },
+      };
+    }
+    return {
+      kind: "conflict",
+      reason: "target_conflict",
+      existingHighlightId: existing.id,
+      message:
+        "A Standalone Highlight with matching text already exists with different attributes",
+    };
+  }
+
+  let row: typeof highlights.$inferSelect | undefined;
+  try {
+    const inserted = await tx.transaction(async (sp) =>
+      sp
+        .insert(highlights)
+        .values({
+          spaceId,
+          documentId: null,
+          text: prepared.text,
+          note: prepared.note,
+          color: prepared.color,
+          provenance: prepared.originColumns.provenance,
+          attributedTo: prepared.originColumns.attributedTo,
+          attributedWork: prepared.originColumns.attributedWork,
+          attributedUrl: prepared.originColumns.attributedUrl,
+          attributedLocator: prepared.originColumns.attributedLocator,
+          convertedFromDocumentId: null,
+          anchor: {},
+          contentHash,
+        })
+        .returning(),
+    );
+    row = inserted[0];
+  } catch (error) {
+    if (isPgErrorCode(error, "23505")) {
+      const raced = await findActiveDirectStandaloneByHash(
+        tx,
+        spaceId,
+        contentHash,
+      );
+      if (raced !== undefined) {
+        if (matchesStandalonePayload(raced, prepared)) {
+          return {
+            kind: "ok",
+            value: {
+              highlight: serializeHighlightRow(raced),
+              deduplicated: true,
+              recallCardCreated: false,
+            },
+          };
+        }
+        return {
+          kind: "conflict",
+          reason: "target_conflict",
+          existingHighlightId: raced.id,
+          message:
+            "A Standalone Highlight with matching text already exists with different attributes",
+        };
+      }
+    }
+    throw error;
+  }
+
+  if (row === undefined) {
+    throw new Error("Failed to insert standalone highlight");
+  }
+
+  const chunkContent = prepared.note
+    ? `${prepared.text}\n\nNote: ${prepared.note}`
+    : prepared.text;
+  const embedding = await embedQueryText(chunkContent);
+  await tx.insert(chunks).values({
+    spaceId,
+    documentId: null,
+    highlightId: row.id,
+    chunkIndex: 0,
+    content: chunkContent,
+    embedding: embedding.length === 1536 ? [...embedding] : null,
+  });
+
+  return {
+    kind: "ok",
+    value: {
+      highlight: serializeHighlightRow(row),
+      deduplicated: false,
+      recallCardCreated: false,
+    },
+  };
+}
+
+export async function updateStandaloneHighlight(
+  tx: AlmetiaDb,
+  spaceId: string,
+  input: StandaloneHighlightUpdateInput,
+): Promise<StandaloneHighlightOutcome<{ readonly highlight: HighlightDto }>> {
+  const existingRows = await tx
+    .select()
+    .from(highlights)
+    .where(
+      and(
+        eq(highlights.spaceId, spaceId),
+        eq(highlights.id, input.id),
+        isNull(highlights.deletedAt),
+      ),
+    )
+    .limit(1)
+    .for("update");
+  const existing = existingRows[0];
+  if (existing === undefined) {
+    return { kind: "not_found", message: "Highlight not found" };
+  }
+  if (existing.documentId !== null) {
+    return {
+      kind: "bad_request",
+      message:
+        "Highlight belongs to a Document and cannot be updated as a Standalone Highlight",
+    };
+  }
+
+  const nextText = input.text !== undefined ? input.text.trim() : existing.text;
+  const nextNote = input.note !== undefined ? input.note : existing.note;
+  const nextColor = input.color !== undefined ? input.color : existing.color;
+  const nextProvenance =
+    input.provenance ??
+    asHighlightProvenance(existing.provenance) ??
+    "unverified";
+  const nextAttributedTo =
+    input.attributedTo !== undefined
+      ? input.attributedTo
+      : existing.attributedTo;
+  const nextAttributedWork =
+    input.attributedWork !== undefined
+      ? input.attributedWork
+      : existing.attributedWork;
+  const nextAttributedUrl =
+    input.attributedUrl !== undefined
+      ? input.attributedUrl
+      : existing.attributedUrl;
+  const nextAttributedLocator =
+    input.attributedLocator !== undefined
+      ? input.attributedLocator
+      : existing.attributedLocator;
+  const nextContentHash = sha256Hex(
+    contentHashMaterial({ kind: "standalone" }, nextText),
+  );
+
+  let updated: typeof highlights.$inferSelect | undefined;
+  try {
+    const rows = await tx.transaction(async (sp) =>
+      sp
+        .update(highlights)
+        .set({
+          text: nextText,
+          note: nextNote,
+          color: nextColor,
+          provenance: nextProvenance,
+          attributedTo: nextAttributedTo,
+          attributedWork: nextAttributedWork,
+          attributedUrl: nextAttributedUrl,
+          attributedLocator: nextAttributedLocator,
+          contentHash: nextContentHash,
+        })
+        .where(
+          and(
+            eq(highlights.spaceId, spaceId),
+            eq(highlights.id, existing.id),
+            isNull(highlights.deletedAt),
+          ),
+        )
+        .returning(),
+    );
+    updated = rows[0];
+  } catch (error) {
+    if (isPgErrorCode(error, "23505")) {
+      const collider = await findActiveDirectStandaloneByHash(
+        tx,
+        spaceId,
+        nextContentHash,
+        existing.id,
+      );
+      if (collider !== undefined) {
+        return {
+          kind: "conflict",
+          reason: "target_conflict",
+          existingHighlightId: collider.id,
+          message: "Another Standalone Highlight already uses this text",
+        };
+      }
+    }
+    throw error;
+  }
+
+  if (updated === undefined) {
+    return { kind: "not_found", message: "Highlight not found" };
+  }
+
+  if (nextText !== existing.text || nextNote !== existing.note) {
+    const chunkContent = nextNote
+      ? `${nextText}\n\nNote: ${nextNote}`
+      : nextText;
+    const embedding = await embedQueryText(chunkContent);
+    const updatedChunks = await tx
+      .update(chunks)
+      .set({
+        content: chunkContent,
+        embedding: embedding.length === 1536 ? [...embedding] : null,
+      })
+      .where(
+        and(
+          eq(chunks.spaceId, spaceId),
+          eq(chunks.highlightId, updated.id),
+          isNull(chunks.deletedAt),
+        ),
+      )
+      .returning({ id: chunks.id });
+    if (updatedChunks.length === 0) {
+      await tx.insert(chunks).values({
+        spaceId,
+        documentId: null,
+        highlightId: updated.id,
+        chunkIndex: 0,
+        content: chunkContent,
+        embedding: embedding.length === 1536 ? [...embedding] : null,
+      });
+    }
+  }
+
+  return {
+    kind: "ok",
+    value: { highlight: serializeHighlightRow(updated) },
+  };
+}
+
+export async function deleteDocumentConvertingHighlights(
+  tx: AlmetiaDb,
+  spaceId: string,
+  documentId: string,
+): Promise<DocumentDeleteConversionResult | null> {
+  const docRows = await tx
+    .select({
+      id: documents.id,
+      title: documents.title,
+      author: documents.author,
+      canonicalUrl: documents.canonicalUrl,
+    })
+    .from(documents)
+    .where(
+      and(
+        eq(documents.spaceId, spaceId),
+        eq(documents.id, documentId),
+        isNull(documents.deletedAt),
+      ),
+    )
+    .limit(1)
+    .for("update");
+  const doc = docRows[0];
+  if (doc === undefined) {
+    return null;
+  }
+
+  const docHighlights = await tx
+    .select({
+      id: highlights.id,
+      text: highlights.text,
+      locationStart: highlights.locationStart,
+      chapter: highlights.chapter,
+    })
+    .from(highlights)
+    .where(
+      and(
+        eq(highlights.spaceId, spaceId),
+        eq(highlights.documentId, doc.id),
+        isNull(highlights.deletedAt),
+      ),
+    )
+    .orderBy(asc(highlights.id))
+    .for("update");
+
+  for (const hl of docHighlights) {
+    const standaloneHash = sha256Hex(
+      contentHashMaterial({ kind: "standalone" }, hl.text),
+    );
+    await tx
+      .update(highlights)
+      .set({
+        documentId: null,
+        convertedFromDocumentId: doc.id,
+        provenance: "verified",
+        attributedTo: doc.author,
+        attributedWork: doc.title,
+        attributedUrl: doc.canonicalUrl,
+        attributedLocator: hl.locationStart ?? hl.chapter ?? null,
+        locationStart: null,
+        locationEnd: null,
+        chapter: null,
+        anchor: {},
+        contentHash: standaloneHash,
+      })
+      .where(and(eq(highlights.spaceId, spaceId), eq(highlights.id, hl.id)));
+  }
+
+  const now = new Date();
+
+  await tx
+    .update(chunks)
+    .set({ documentId: null })
+    .where(
+      and(
+        eq(chunks.spaceId, spaceId),
+        eq(chunks.documentId, doc.id),
+        isNotNull(chunks.highlightId),
+        isNull(chunks.deletedAt),
+      ),
+    );
+
+  await tx
+    .update(chunks)
+    .set({ deletedAt: now })
+    .where(
+      and(
+        eq(chunks.spaceId, spaceId),
+        eq(chunks.documentId, doc.id),
+        isNull(chunks.highlightId),
+        isNull(chunks.deletedAt),
+      ),
+    );
+
+  await tx
+    .update(documentSnapshots)
+    .set({ deletedAt: now })
+    .where(
+      and(
+        eq(documentSnapshots.spaceId, spaceId),
+        eq(documentSnapshots.documentId, doc.id),
+        isNull(documentSnapshots.deletedAt),
+      ),
+    );
+
+  await tx
+    .update(projectItems)
+    .set({ deletedAt: now })
+    .where(
+      and(
+        eq(projectItems.spaceId, spaceId),
+        eq(projectItems.documentId, doc.id),
+        isNull(projectItems.deletedAt),
+      ),
+    );
+
+  await tx
+    .update(documents)
+    .set({ deletedAt: now })
+    .where(and(eq(documents.spaceId, spaceId), eq(documents.id, doc.id)));
+
+  return {
+    documentId: doc.id,
+    deletedAt: now.toISOString(),
+    convertedHighlightCount: docHighlights.length,
+    convertedHighlightIds: docHighlights.map((hl) => hl.id),
   };
 }
 
@@ -361,6 +977,8 @@ export async function getDailyRecallQueue(
       card: recallCards,
       highlightText: highlights.text,
       highlightNote: highlights.note,
+      highlightAttributedWork: highlights.attributedWork,
+      highlightAttributedTo: highlights.attributedTo,
       documentId: documents.id,
       documentTitle: documents.title,
       documentAuthor: documents.author,
@@ -393,8 +1011,11 @@ export async function getDailyRecallQueue(
     highlightId: row.card.highlightId,
     highlightNote: row.highlightNote,
     documentId: row.documentId,
-    documentTitle: row.documentTitle,
-    documentAuthor: row.documentAuthor,
+    documentTitle:
+      row.documentTitle ??
+      row.highlightAttributedWork ??
+      row.highlightAttributedTo,
+    documentAuthor: row.documentAuthor ?? row.highlightAttributedTo,
   }));
 
   const selected = selectDailyQueue(candidates, { now, limit });
@@ -783,10 +1404,12 @@ export async function upgradeHighlightToActiveCard(
       id: highlights.id,
       text: highlights.text,
       note: highlights.note,
+      attributedWork: highlights.attributedWork,
+      attributedTo: highlights.attributedTo,
       documentTitle: documents.title,
     })
     .from(highlights)
-    .innerJoin(documents, eq(documents.id, highlights.documentId))
+    .leftJoin(documents, eq(documents.id, highlights.documentId))
     .where(
       and(
         eq(highlights.spaceId, spaceId),
@@ -801,12 +1424,17 @@ export async function upgradeHighlightToActiveCard(
   let front = input.front;
   let back = input.back ?? null;
   if (front === undefined) {
+    const context =
+      hl.documentTitle ??
+      hl.attributedWork ??
+      hl.attributedTo ??
+      "Standalone Highlight";
     const drafted = await Effect.runPromise(
       Effect.provide(
         Effect.flatMap(AiService, (svc) =>
           svc.draftRecallCard({
             highlightText: hl.text,
-            context: hl.documentTitle,
+            context,
             preferredMode: input.mode,
           }),
         ),

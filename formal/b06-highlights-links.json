@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "specs": ["formal/b06-highlights-contract.md"],
+  "tests": [
+    "tooling/e2e/pilot-m2/highlights.test.ts",
+    "packages/schemas/src/highlights.test.ts"
+  ],
+  "links": [
+    {
+      "criterion": "B06-HASH-1",
+      "controls": ["highlights-origin-hash"]
+    },
+    {
+      "criterion": "B06-CONV-1",
+      "controls": ["highlights-doc-delete-convert"]
+    },
+    {
+      "criterion": "B06-CONF-1",
+      "controls": ["highlights-conflict"]
+    },
+    {
+      "criterion": "B06-NULL-1",
+      "controls": ["highlights-null-doc"]
+    },
+    {
+      "criterion": "B06-SQLITE-1",
+      "controls": ["highlights-sqlite-rebuild"]
+    }
+  ],
+  "exemptions": []
+}

@@ -5,7 +5,7 @@ import type { PrincipalResolver } from "../auth/jwks";
 import type { SpaceDb } from "@almetia/db";
 import type { JobTransport } from "@almetia/jobs";
 import { currentRequestContext, logError } from "@almetia/logger";
-import { createCallerFactory } from "../trpc/init";
+import { createCallerFactory, extractTargetConflict } from "../trpc/init";
 import type { AppRouter } from "../trpc/router";
 
 function httpStatusForTrpc(
@@ -150,11 +150,18 @@ export function createRestApp(
               error: err.message,
             });
           }
+          const targetConflict = extractTargetConflict(err.cause);
           return c.json(
             {
               error: err.code.toLowerCase(),
               message: safeMessage,
               correlationId,
+              ...(targetConflict !== null
+                ? {
+                    reason: targetConflict.reason,
+                    existingHighlightId: targetConflict.existingHighlightId,
+                  }
+                : {}),
             },
             status,
           );

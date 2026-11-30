@@ -2016,4 +2016,368 @@ describe("@almetia/sqlite-sync", () => {
 
     store.close();
   });
+
+  test("rebuilds pre-B02 and post-B02 highlights tables atomically for nullable document_id and applies conversion deltas", async () => {
+    const preB02Driver = await openAutoSqlite(":memory:");
+    preB02Driver.exec(`
+      create table highlights (
+        id text primary key,
+        space_id text not null,
+        document_id text not null,
+        text text not null,
+        note text,
+        color text,
+        location_start text,
+        content_hash text not null,
+        sync_seq integer not null,
+        updated_at text not null,
+        deleted_at text
+      );
+      insert into highlights (
+        id, space_id, document_id, text, note, color, location_start,
+        content_hash, sync_seq, updated_at, deleted_at
+      ) values (
+        'hl-pre-b02', 'space-hl', 'doc-legacy', 'Legacy pre-B02 quote', 'Keep note',
+        'yellow', 'p. 12', 'hash-pre-b02', 5, '2026-11-29T10:00:00.000Z', null
+      );
+    `);
+
+    const preStore = createLocalSpaceStore(preB02Driver);
+    preStore.initSchema();
+
+    const preCols = preB02Driver
+      .all("pragma table_info(highlights)")
+      .map((row) =>
+        z.object({ name: z.string(), notnull: z.number() }).parse(row),
+      );
+    const preDocIdCol = preCols.find((col) => col.name === "document_id");
+    expect(preDocIdCol?.notnull).toBe(0);
+    expect(preStore.listHighlights()).toEqual([
+      {
+        id: "hl-pre-b02",
+        document_id: "doc-legacy",
+        text: "Legacy pre-B02 quote",
+        note: "Keep note",
+        provenance: null,
+        attributed_to: null,
+        attributed_work: null,
+        attributed_url: null,
+        attributed_locator: null,
+        converted_from_document_id: null,
+        anchor_json: null,
+        sync_seq: 5,
+      },
+    ]);
+    preStore.close();
+
+    const postB02Driver = await openAutoSqlite(":memory:");
+    postB02Driver.exec(`
+      create table documents (
+        id text primary key,
+        space_id text not null,
+        kind text not null,
+        title text not null,
+        author text,
+        canonical_url text,
+        reading_status text not null,
+        brain_status text not null,
+        fetch_status text not null,
+        reading_progress real not null default 0,
+        sync_seq integer not null,
+        sync_xid integer not null default 0,
+        updated_at text not null,
+        deleted_at text
+      );
+      create table highlights (
+        id text primary key,
+        space_id text not null,
+        document_id text not null,
+        text text not null,
+        note text,
+        color text,
+        location_start text,
+        content_hash text not null,
+        sync_seq integer not null,
+        sync_xid integer not null default 0,
+        updated_at text not null,
+        deleted_at text
+      );
+      create table recall_cards (
+        id text primary key,
+        space_id text not null,
+        highlight_id text,
+        mode text not null,
+        front text not null,
+        back text,
+        due_at text not null,
+        reps integer not null default 0,
+        muted integer not null default 0,
+        sync_seq integer not null,
+        sync_xid integer not null default 0,
+        updated_at text not null,
+        deleted_at text
+      );
+      insert into documents (
+        id, space_id, kind, title, author, canonical_url, reading_status,
+        brain_status, fetch_status, reading_progress, sync_seq, sync_xid, updated_at, deleted_at
+      ) values (
+        'doc-1', 'space-hl', 'book', 'Latitude', 'Dava Sobel', null, 'archived',
+        'evergreen', 'fetched', 1, 10, 50, '2026-11-30T01:00:00.000Z', null
+      );
+      insert into highlights (
+        id, space_id, document_id, text, note, color, location_start,
+        content_hash, sync_seq, sync_xid, updated_at, deleted_at
+      ) values (
+        'hl-conv', 'space-hl', 'doc-1', 'Harrison built H4 to solve longitude', 'Crucial note',
+        'amber', 'ch. 9', 'hash-doc', 11, 50, '2026-11-30T01:00:00.000Z', null
+      );
+      insert into recall_cards (
+        id, space_id, highlight_id, mode, front, back, due_at, reps, muted,
+        sync_seq, sync_xid, updated_at, deleted_at
+      ) values (
+        'card-conv', 'space-hl', 'hl-conv', 'qa', 'Who built H4?', 'John Harrison',
+        '2026-11-30T00:00:00.000Z', 1, 0, 12, 50, '2026-11-30T01:00:00.000Z', null
+      );
+    `);
+
+    const postStore = createLocalSpaceStore(postB02Driver);
+    postStore.initSchema();
+
+    const postCols = postB02Driver
+      .all("pragma table_info(highlights)")
+      .map((row) =>
+        z.object({ name: z.string(), notnull: z.number() }).parse(row),
+      );
+    expect(postCols.find((col) => col.name === "document_id")?.notnull).toBe(0);
+
+    postStore.applyDelta({
+      cursorXid: 51,
+      cursorSeq: 22,
+      nextCursor: { xid: 51, seq: 22 },
+      hasMore: false,
+      documents: [
+        {
+          id: "doc-1",
+          spaceId: "space-hl",
+          kind: "book",
+          title: "Latitude",
+          author: "Dava Sobel",
+          canonicalUrl: null,
+          readingStatus: "archived",
+          brainStatus: "evergreen",
+          fetchStatus: "fetched",
+          readingProgress: 1,
+          syncSeq: 20,
+          syncXid: 51,
+          updatedAt: "2026-11-30T02:00:00.000Z",
+          deletedAt: "2026-11-30T02:00:00.000Z",
+        },
+      ],
+      snapshots: [],
+      highlights: [
+        {
+          id: "hl-conv",
+          spaceId: "space-hl",
+          documentId: null,
+          text: "Harrison built H4 to solve longitude",
+          note: "Crucial note",
+          color: "amber",
+          locationStart: null,
+          provenance: "verified",
+          attributedTo: "Dava Sobel",
+          attributedWork: "Latitude",
+          attributedUrl: null,
+          attributedLocator: "ch. 9",
+          convertedFromDocumentId: "doc-1",
+          anchor: null,
+          contentHash: "hash-standalone",
+          syncSeq: 21,
+          syncXid: 51,
+          updatedAt: "2026-11-30T02:00:00.000Z",
+          deletedAt: null,
+        },
+        {
+          id: "hl-standalone",
+          spaceId: "space-hl",
+          documentId: null,
+          text: "Direct standalone quote",
+          note: null,
+          color: null,
+          locationStart: null,
+          provenance: "unverified",
+          attributedTo: "Ada Lovelace",
+          attributedWork: "Notes on the Analytical Engine",
+          attributedUrl: "https://example.com/notes",
+          attributedLocator: "Note G",
+          convertedFromDocumentId: null,
+          anchor: null,
+          contentHash: "hash-direct",
+          syncSeq: 22,
+          syncXid: 51,
+          updatedAt: "2026-11-30T02:01:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      recallCards: [],
+      notes: [],
+    });
+
+    expect(postStore.listHighlights("doc-1")).toEqual([]);
+    const allHighlights = postStore.listHighlights();
+    const converted = allHighlights.find((h) => h.id === "hl-conv");
+    expect(converted).toEqual({
+      id: "hl-conv",
+      document_id: null,
+      text: "Harrison built H4 to solve longitude",
+      note: "Crucial note",
+      provenance: "verified",
+      attributed_to: "Dava Sobel",
+      attributed_work: "Latitude",
+      attributed_url: null,
+      attributed_locator: "ch. 9",
+      converted_from_document_id: "doc-1",
+      anchor_json: null,
+      sync_seq: 21,
+    });
+
+    const due = postStore.listDueRecallCards("2026-11-30T03:00:00.000Z");
+    expect(due).toHaveLength(1);
+    expect(due[0]?.id).toBe("card-conv");
+    expect(due[0]?.document_title).toBe("Latitude");
+
+    postStore.close();
+  });
+
+  test("updates recall_cards.highlight_id on conflict so reassigned cards join the keeper Highlight", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+
+    store.applyDelta({
+      cursorXid: 60,
+      cursorSeq: 3,
+      nextCursor: { xid: 60, seq: 3 },
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [
+        {
+          id: "hl-dup",
+          spaceId: "space-reassign",
+          documentId: null,
+          text: "Shared text",
+          note: null,
+          color: null,
+          locationStart: null,
+          provenance: "unverified",
+          attributedTo: null,
+          attributedWork: "Old Duplicate Work",
+          attributedUrl: null,
+          attributedLocator: null,
+          convertedFromDocumentId: null,
+          anchor: null,
+          contentHash: "hash-dup",
+          syncSeq: 1,
+          syncXid: 60,
+          updatedAt: "2026-11-30T01:00:00.000Z",
+          deletedAt: null,
+        },
+        {
+          id: "hl-keeper",
+          spaceId: "space-reassign",
+          documentId: null,
+          text: "Shared text",
+          note: "Merged note",
+          color: null,
+          locationStart: null,
+          provenance: "verified",
+          attributedTo: "Keeper Author",
+          attributedWork: "Keeper Work",
+          attributedUrl: null,
+          attributedLocator: null,
+          convertedFromDocumentId: null,
+          anchor: null,
+          contentHash: "hash-keeper",
+          syncSeq: 2,
+          syncXid: 60,
+          updatedAt: "2026-11-30T01:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      recallCards: [
+        {
+          id: "card-reassigned",
+          spaceId: "space-reassign",
+          highlightId: "hl-dup",
+          mode: "qa",
+          front: "Question?",
+          back: "Answer",
+          dueAt: "2026-11-30T00:00:00.000Z",
+          reps: 1,
+          muted: false,
+          syncSeq: 3,
+          syncXid: 60,
+          updatedAt: "2026-11-30T01:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      notes: [],
+    });
+
+    store.applyDelta({
+      cursorXid: 61,
+      cursorSeq: 5,
+      nextCursor: { xid: 61, seq: 5 },
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [
+        {
+          id: "hl-dup",
+          spaceId: "space-reassign",
+          documentId: null,
+          text: "Shared text",
+          note: null,
+          color: null,
+          locationStart: null,
+          provenance: "unverified",
+          attributedTo: null,
+          attributedWork: "Old Duplicate Work",
+          attributedUrl: null,
+          attributedLocator: null,
+          convertedFromDocumentId: null,
+          anchor: null,
+          contentHash: "hash-dup",
+          syncSeq: 4,
+          syncXid: 61,
+          updatedAt: "2026-11-30T02:00:00.000Z",
+          deletedAt: "2026-11-30T02:00:00.000Z",
+        },
+      ],
+      recallCards: [
+        {
+          id: "card-reassigned",
+          spaceId: "space-reassign",
+          highlightId: "hl-keeper",
+          mode: "qa",
+          front: "Question?",
+          back: "Answer",
+          dueAt: "2026-11-30T00:00:00.000Z",
+          reps: 1,
+          muted: false,
+          syncSeq: 5,
+          syncXid: 61,
+          updatedAt: "2026-11-30T02:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      notes: [],
+    });
+
+    const due = store.listDueRecallCards("2026-11-30T03:00:00.000Z");
+    expect(due).toHaveLength(1);
+    expect(due[0]?.highlight_id).toBe("hl-keeper");
+    expect(due[0]?.document_title).toBe("Keeper Work");
+    store.close();
+  });
 });

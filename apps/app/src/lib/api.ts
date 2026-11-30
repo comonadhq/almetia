@@ -166,8 +166,8 @@ export type ImportSummaryResponse = z.infer<typeof ImportSummaryResponseSchema>;
 
 export const RelatedHighlightItemSchema = z.object({
   highlightId: z.string(),
-  documentId: z.string(),
-  documentTitle: z.string(),
+  documentId: z.string().nullable(),
+  documentTitle: z.string().nullable(),
   documentAuthor: z.string().nullable(),
   sourceKind: z.string().nullable(),
   text: z.string(),

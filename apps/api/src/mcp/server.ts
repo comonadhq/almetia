@@ -9,7 +9,7 @@ import { Hono } from "hono";
 import { z } from "zod";
 import { inspectDoorInventory, resolveDoorCaller } from "../api/registry";
 import { principalHasScope, type PrincipalResolver } from "../auth/jwks";
-import { createCallerFactory } from "../trpc/init";
+import { createCallerFactory, extractTargetConflict } from "../trpc/init";
 import type { AppRouter } from "../trpc/router";
 
 export function createMcpApp(
@@ -104,8 +104,19 @@ export function createMcpApp(
                 err.code === "NOT_FOUND" ||
                 err.code === "CONFLICT"
               ) {
+                const targetConflict = extractTargetConflict(err.cause);
+                const text =
+                  targetConflict !== null
+                    ? JSON.stringify({
+                        error: "conflict",
+                        status: 409,
+                        reason: targetConflict.reason,
+                        existingHighlightId: targetConflict.existingHighlightId,
+                        message: err.message,
+                      })
+                    : err.message;
                 return {
-                  content: [{ type: "text" as const, text: err.message }],
+                  content: [{ type: "text" as const, text }],
                   isError: true,
                 };
               }

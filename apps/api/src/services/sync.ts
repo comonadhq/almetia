@@ -70,11 +70,18 @@ interface SyncSnapshotDto {
 interface SyncHighlightDto {
   readonly id: string;
   readonly spaceId: string;
-  readonly documentId: string;
+  readonly documentId: string | null;
   readonly text: string;
   readonly note: string | null;
   readonly color: string | null;
   readonly locationStart: string | null;
+  readonly provenance: string | null;
+  readonly attributedTo: string | null;
+  readonly attributedWork: string | null;
+  readonly attributedUrl: string | null;
+  readonly attributedLocator: string | null;
+  readonly convertedFromDocumentId: string | null;
+  readonly anchor: Record<string, unknown> | null;
   readonly contentHash: string;
   readonly syncSeq: number;
   readonly syncXid: number;
@@ -495,6 +502,18 @@ export async function pullSpaceDelta(
         note: h.note,
         color: h.color,
         locationStart: h.locationStart,
+        provenance: h.provenance,
+        attributedTo: h.attributedTo,
+        attributedWork: h.attributedWork,
+        attributedUrl: h.attributedUrl,
+        attributedLocator: h.attributedLocator,
+        convertedFromDocumentId: h.convertedFromDocumentId,
+        anchor:
+          h.anchor !== null &&
+          typeof h.anchor === "object" &&
+          Object.keys(h.anchor).length > 0
+            ? h.anchor
+            : null,
         contentHash: h.contentHash,
         syncSeq: h.syncSeq,
         syncXid: h.syncXid,

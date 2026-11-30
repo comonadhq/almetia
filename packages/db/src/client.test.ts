@@ -311,4 +311,50 @@ describe("withSpaceTransaction", () => {
       ),
     ).rejects.toThrow();
   });
+
+  test("inserts Standalone Highlight with null documentId and enforces origin check via derived schema", async () => {
+    const inserted = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_A, role: "authenticated" },
+      async (tx) => {
+        const [hl] = await tx
+          .insert(highlights)
+          .values({
+            spaceId: spaceAId,
+            documentId: null,
+            text: "Standalone derived schema highlight",
+            provenance: "unverified",
+            attributedTo: "Marcus Aurelius",
+            contentHash: "db-standalone-hash-1",
+          })
+          .returning({
+            id: highlights.id,
+            documentId: highlights.documentId,
+            provenance: highlights.provenance,
+            attributedTo: highlights.attributedTo,
+          });
+        return hl;
+      },
+    );
+
+    expect(inserted?.documentId).toBeNull();
+    expect(inserted?.provenance).toBe("unverified");
+    expect(inserted?.attributedTo).toBe("Marcus Aurelius");
+
+    await expect(
+      withSpaceTransaction(
+        spaceDb,
+        { userId: USER_A, role: "authenticated" },
+        async (tx) => {
+          await tx.insert(highlights).values({
+            spaceId: spaceAId,
+            documentId: null,
+            text: "Missing provenance",
+            provenance: null,
+            contentHash: "db-standalone-hash-bad",
+          });
+        },
+      ),
+    ).rejects.toThrow();
+  });
 });

@@ -44,6 +44,34 @@ export interface TrpcContext {
   readonly correlationId: string;
 }
 
+export interface TargetConflictDetails {
+  readonly reason: "target_conflict";
+  readonly existingHighlightId: string;
+}
+
+export class TargetConflictCause extends Error {
+  readonly reason = "target_conflict" as const;
+  readonly existingHighlightId: string;
+
+  constructor(existingHighlightId: string, message: string) {
+    super(message);
+    this.name = "TargetConflictCause";
+    this.existingHighlightId = existingHighlightId;
+  }
+}
+
+export function extractTargetConflict(
+  cause: unknown,
+): TargetConflictDetails | null {
+  if (cause instanceof TargetConflictCause) {
+    return {
+      reason: cause.reason,
+      existingHighlightId: cause.existingHighlightId,
+    };
+  }
+  return null;
+}
+
 const t = initTRPC
   .context<TrpcContext>()
   .meta<DoorMeta>()
@@ -69,12 +97,19 @@ const t = initTRPC
           },
         };
       }
+      const targetConflict = extractTargetConflict(error.cause);
       return {
         ...shape,
         data: {
           code: shape.data.code,
           httpStatus: shape.data.httpStatus,
           correlationId,
+          ...(targetConflict !== null
+            ? {
+                reason: targetConflict.reason,
+                existingHighlightId: targetConflict.existingHighlightId,
+              }
+            : {}),
         },
       };
     },

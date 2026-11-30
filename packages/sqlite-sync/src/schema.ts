@@ -34,11 +34,18 @@ export const localSnapshots = sqliteTable("document_snapshots", {
 export const localHighlights = sqliteTable("highlights", {
   id: text("id").primaryKey(),
   spaceId: text("space_id").notNull(),
-  documentId: text("document_id").notNull(),
+  documentId: text("document_id"),
   text: text("text").notNull(),
   note: text("note"),
   color: text("color"),
   locationStart: text("location_start"),
+  provenance: text("provenance"),
+  attributedTo: text("attributed_to"),
+  attributedWork: text("attributed_work"),
+  attributedUrl: text("attributed_url"),
+  attributedLocator: text("attributed_locator"),
+  convertedFromDocumentId: text("converted_from_document_id"),
+  anchorJson: text("anchor_json"),
   contentHash: text("content_hash").notNull(),
   syncSeq: integer("sync_seq").notNull(),
   syncXid: integer("sync_xid").notNull().default(0),
@@ -169,11 +176,18 @@ export const SyncSnapshotSchema = z.object({
 export const SyncHighlightSchema = z.object({
   id: z.string(),
   spaceId: z.string(),
-  documentId: z.string(),
+  documentId: z.string().nullable(),
   text: z.string(),
   note: z.string().nullable(),
   color: z.string().nullable(),
   locationStart: z.string().nullable(),
+  provenance: z.string().nullable().default(null),
+  attributedTo: z.string().nullable().default(null),
+  attributedWork: z.string().nullable().default(null),
+  attributedUrl: z.string().nullable().default(null),
+  attributedLocator: z.string().nullable().default(null),
+  convertedFromDocumentId: z.string().nullable().default(null),
+  anchor: z.record(z.string(), z.unknown()).nullable().default(null),
   contentHash: z.string(),
   syncSeq: z.number().int().nonnegative(),
   syncXid: z.number().int().nonnegative().default(0),
@@ -284,11 +298,18 @@ create table if not exists document_snapshots (
 create table if not exists highlights (
   id text primary key,
   space_id text not null,
-  document_id text not null,
+  document_id text,
   text text not null,
   note text,
   color text,
   location_start text,
+  provenance text,
+  attributed_to text,
+  attributed_work text,
+  attributed_url text,
+  attributed_locator text,
+  converted_from_document_id text,
+  anchor_json text,
   content_hash text not null,
   sync_seq integer not null,
   sync_xid integer not null default 0,
@@ -382,6 +403,7 @@ export const LOCAL_SQLITE_INDEXES_DDL = `
 create index if not exists documents_space_seq_idx on documents (space_id, sync_seq);
 create index if not exists documents_space_xid_seq_idx on documents (space_id, sync_xid, sync_seq);
 create index if not exists highlights_doc_idx on highlights (document_id);
+create index if not exists highlights_space_xid_seq_idx on highlights (space_id, sync_xid, sync_seq);
 create index if not exists projects_space_xid_seq_idx on projects (space_id, sync_xid, sync_seq);
 create index if not exists project_items_space_xid_seq_idx on project_items (space_id, sync_xid, sync_seq);
 create index if not exists project_items_project_idx on project_items (project_id);

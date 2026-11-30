@@ -78,7 +78,7 @@ create trigger tags_bump_sync_seq
 create table public.highlights (
   id uuid not null default gen_random_uuid(),
   space_id uuid not null,
-  document_id uuid not null,
+  document_id uuid,
   text text not null,
   note text,
   color text,
@@ -86,6 +86,12 @@ create table public.highlights (
   location_end text,
   chapter text,
   anchor jsonb not null default '{}',
+  provenance text,
+  attributed_to text,
+  attributed_work text,
+  attributed_url text,
+  attributed_locator text,
+  converted_from_document_id uuid,
   content_hash text not null,
   is_favorite boolean not null default false,
   sync_seq bigint not null default util.next_sync_seq(),
@@ -96,15 +102,34 @@ create table public.highlights (
   constraint highlights_pkey primary key (id),
   constraint highlights_space_id_id_key unique (space_id, id),
   constraint highlights_space_id_fkey foreign key (space_id) references public.spaces (id) on delete cascade,
-  constraint highlights_document_id_fkey foreign key (document_id) references public.documents (id) on delete cascade
+  constraint highlights_document_fkey foreign key (space_id, document_id) references public.documents (space_id, id) on delete no action,
+  constraint highlights_provenance_check check (provenance in ('unverified', 'verified', 'secondhand', 'disputed')),
+  constraint highlights_origin_check check (
+    (
+      document_id is not null
+      and provenance is null
+      and converted_from_document_id is null
+      and num_nonnulls(attributed_to, attributed_work, attributed_url, attributed_locator) = 0
+    )
+    or (
+      document_id is null
+      and provenance is not null
+      and num_nonnulls(location_start, location_end, chapter) = 0
+      and anchor = '{}'::jsonb
+    )
+  )
 );
 
 create index highlights_space_sync_idx on public.highlights (space_id, sync_seq);
 create index highlights_space_sync_xid_idx on public.highlights (space_id, sync_xid, sync_seq);
 create index highlights_space_doc_idx on public.highlights (space_id, document_id) where deleted_at is null;
+create index highlights_space_provenance_idx on public.highlights (space_id, provenance) where document_id is null and deleted_at is null;
 create unique index highlights_space_doc_hash_uidx
   on public.highlights (space_id, document_id, content_hash)
-  where deleted_at is null;
+  where document_id is not null and deleted_at is null;
+create unique index highlights_space_standalone_hash_uidx
+  on public.highlights (space_id, content_hash)
+  where document_id is null and converted_from_document_id is null and deleted_at is null;
 
 alter table public.highlights enable row level security;
 alter table public.highlights force row level security;
