@@ -2349,7 +2349,7 @@ export const appRouter = createTRPCRouter({
         };
         const recorded = await recordCaptureEvent(ctx.spaceDb, actor, {
           provider: "note",
-          idempotencyKey: input.idempotencyKey ?? "",
+          idempotencyKey: input.idempotencyKey ?? `note:${randomUUID()}`,
           payload: { kind: "note", ...notePayload },
         });
         if (recorded.kind === "payload_conflict") {

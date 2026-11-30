@@ -5,6 +5,7 @@ import {
   bootSpaceDb,
   captureEvents,
   documents,
+  notes,
   projectItems,
   type SpaceDb,
   spaces,
@@ -1396,5 +1397,68 @@ describe("pilot-m3 B08 Capture Events end-to-end journey", () => {
     expect(retryBody.captureEventId).toBe(bodyA.captureEventId);
     expect(retryBody.note.id).toBe(bodyA.note.id);
     expect(retryBody.note.bodyMarkdown).toBe("Body B");
+  });
+
+  test("applies unkeyed Note edits when reverting A -> B -> A instead of deduplicating by content hash", async () => {
+    const authHeaders = {
+      "content-type": "application/json",
+      authorization: `Bearer ${jwtA}`,
+    };
+    const slug = `unkeyed-revert-${Date.now()}`;
+    const notePayloadSchema = z.object({
+      note: z.object({
+        id: z.uuid(),
+        title: z.string(),
+        bodyMarkdown: z.string(),
+      }),
+      captureEventId: z.uuid(),
+    });
+
+    const saveA = await app.request("/v1/notes", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        title: "Revertable Note",
+        slug,
+        bodyMarkdown: "Body A",
+      }),
+    });
+    expect(saveA.status).toBe(200);
+    const firstA = notePayloadSchema.parse(await saveA.json());
+    expect(firstA.note.bodyMarkdown).toBe("Body A");
+
+    const saveB = await app.request("/v1/notes", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        title: "Revertable Note",
+        slug,
+        bodyMarkdown: "Body B",
+      }),
+    });
+    expect(saveB.status).toBe(200);
+    const secondB = notePayloadSchema.parse(await saveB.json());
+    expect(secondB.note.bodyMarkdown).toBe("Body B");
+
+    const revertA = await app.request("/v1/notes", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        title: "Revertable Note",
+        slug,
+        bodyMarkdown: "Body A",
+      }),
+    });
+    expect(revertA.status).toBe(200);
+    const reverted = notePayloadSchema.parse(await revertA.json());
+    expect(reverted.captureEventId).not.toBe(firstA.captureEventId);
+    expect(reverted.note.id).toBe(firstA.note.id);
+    expect(reverted.note.bodyMarkdown).toBe("Body A");
+
+    const [persisted] = await spaceDb.db
+      .select({ bodyMarkdown: notes.bodyMarkdown })
+      .from(notes)
+      .where(eq(notes.id, firstA.note.id));
+    expect(persisted?.bodyMarkdown).toBe("Body A");
   });
 });
