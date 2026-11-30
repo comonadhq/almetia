@@ -121,6 +121,8 @@ export type HighlightCreateInput = z.infer<typeof HighlightCreateInputSchema>;
 export const RecallReviewInputSchema = z.strictObject({
   cardId: z.uuid(),
   rating: ReviewRatingSchema,
+  eventId: z.uuid().optional(),
+  reviewedAt: z.iso.datetime({ offset: true }).optional(),
   reviewDurationMs: z.number().int().nonnegative().max(3_600_000).optional(),
 });
 export type RecallReviewInput = z.infer<typeof RecallReviewInputSchema>;
