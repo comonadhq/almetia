@@ -255,6 +255,26 @@ export function projectMarkdownToReaderText(
   };
 }
 
+function isHighSurrogate(codeUnit: number): boolean {
+  return codeUnit >= 0xd800 && codeUnit <= 0xdbff;
+}
+
+function isLowSurrogate(codeUnit: number): boolean {
+  return codeUnit >= 0xdc00 && codeUnit <= 0xdfff;
+}
+
+function sliceSurrogateSafe(text: string, start: number, end: number): string {
+  let safeStart = Math.max(0, start);
+  let safeEnd = Math.min(text.length, end);
+  if (safeStart < safeEnd && isLowSurrogate(text.charCodeAt(safeStart))) {
+    safeStart += 1;
+  }
+  if (safeEnd > safeStart && isHighSurrogate(text.charCodeAt(safeEnd - 1))) {
+    safeEnd -= 1;
+  }
+  return text.slice(safeStart, safeEnd);
+}
+
 /** Builds a validated HighlightAnchor from exact UTF-16 offsets inside a projected reader plainText. */
 export function buildHighlightAnchor(input: {
   readonly snapshotId: string;
@@ -283,11 +303,13 @@ export function buildHighlightAnchor(input: {
     500,
     Math.max(0, input.contextLength ?? DEFAULT_ANCHOR_CONTEXT_LENGTH),
   );
-  const prefix = plainText.slice(
+  const prefix = sliceSurrogateSafe(
+    plainText,
     Math.max(0, startOffset - contextLength),
     startOffset,
   );
-  const suffix = plainText.slice(
+  const suffix = sliceSurrogateSafe(
+    plainText,
     endOffset,
     Math.min(plainText.length, endOffset + contextLength),
   );

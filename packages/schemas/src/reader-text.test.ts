@@ -194,6 +194,23 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
     expect(findReaderMatches(plain, "   ")).toEqual([]);
   });
 
+  test("never emits lone UTF-16 surrogates in prefix or suffix when emoji sits on the context slice boundary", () => {
+    const text = `🚀${"a".repeat(47)}TARGET${"b".repeat(47)}🚀`;
+    const startOffset = text.indexOf("TARGET");
+    const endOffset = startOffset + "TARGET".length;
+    const anchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: text,
+      startOffset,
+      endOffset,
+      contextLength: 48,
+    });
+    expect(anchor.ok).toBe(true);
+    if (!anchor.ok) return;
+    expect(anchor.value.prefix.isWellFormed()).toBe(true);
+    expect(anchor.value.suffix.isWellFormed()).toBe(true);
+  });
+
   test("rejects non-finite and out-of-range Document progress payloads", () => {
     expect(
       DocumentProgressUpdateInputSchema.safeParse({
