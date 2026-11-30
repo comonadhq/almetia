@@ -3,7 +3,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createLocalSpaceStore, openAutoSqlite } from "@almetia/sqlite-sync";
+import { z } from "zod";
 import { createCompanionApp, generateLaunchToken, pullDelta } from "./server";
+
+const ErrorResponseSchema = z.object({ error: z.string() });
+const StatusResponseSchema = z.object({
+  cloudSyncEnabled: z.boolean(),
+  cloudSyncDisabledReason: z.string().nullable(),
+});
 
 const SAMPLE_CLIPPINGS = `Cunning Intelligence (Detienne & Vernant)
 - Your Highlight on Location 101-104 | Added on Friday, November 29, 2026 10:00:00 AM
@@ -289,6 +296,78 @@ describe("@almetia/desktop loopback companion", () => {
     ]);
     expect(stats.documentsCount).toBe(2);
     expect(store.getSyncCursor()).toEqual({ xid: 51, seq: 11 });
+
+    store.close();
+  });
+
+  test("rejects cloud-backed routes with 409 when cloudSyncEnabled is false while keeping local reads available", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+
+    const token = generateLaunchToken();
+    const cloudCalls: string[] = [];
+    const app = createCompanionApp({
+      launchToken: token,
+      store,
+      cloudApiBaseUrl: "http://cloud.local",
+      cloudAuthToken: "",
+      cloudSyncEnabled: false,
+      cloudSyncDisabledReason: "Space switch was cancelled.",
+      kindleUsbPath: clippingsFile,
+      fetchFn: async (url) => {
+        cloudCalls.push(url);
+        return new Response("{}", { status: 200 });
+      },
+    });
+
+    const headers = {
+      authorization: `Bearer ${token}`,
+      "content-type": "application/json",
+    };
+
+    const statusResp = await app.request("/status", { headers });
+    expect(statusResp.status).toBe(200);
+    expect(StatusResponseSchema.parse(await statusResp.json())).toEqual({
+      cloudSyncEnabled: false,
+      cloudSyncDisabledReason: "Space switch was cancelled.",
+    });
+
+    const blockedRequests = [
+      app.request("/sync/now", { method: "POST", headers }),
+      app.request("/kindle/scan-usb", { method: "POST", headers }),
+      app.request("/kindle/import-clippings", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ clippingsText: SAMPLE_CLIPPINGS }),
+      }),
+      app.request("/kindle/import-cloud-html", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ books: [] }),
+      }),
+      app.request("/quick-capture", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ url: "https://almetia.com/blocked" }),
+      }),
+    ];
+
+    for (const resp of await Promise.all(blockedRequests)) {
+      expect(resp.status).toBe(409);
+      expect(ErrorResponseSchema.parse(await resp.json())).toEqual({
+        error: "Space switch was cancelled.",
+      });
+    }
+
+    expect(cloudCalls).toEqual([]);
+    expect(
+      (
+        await app.request("/local/documents", {
+          headers: { authorization: `Bearer ${token}` },
+        })
+      ).status,
+    ).toBe(200);
 
     store.close();
   });

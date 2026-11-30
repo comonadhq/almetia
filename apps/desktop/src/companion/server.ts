@@ -5,7 +5,7 @@ import {
   pullSpacePages,
   type SyncCursorState,
 } from "@almetia/sqlite-sync";
-import { Hono } from "hono";
+import { Hono, type MiddlewareHandler } from "hono";
 import { z } from "zod";
 import {
   DEFAULT_KINDLE_USB_CLIPPINGS_PATH,
@@ -22,6 +22,8 @@ export interface CompanionConfig {
   readonly store: LocalSpaceStore;
   readonly cloudApiBaseUrl: string;
   readonly cloudAuthToken: string;
+  readonly cloudSyncEnabled?: boolean;
+  readonly cloudSyncDisabledReason?: string;
   readonly kindleUsbPath?: string;
   readonly fetchFn?: CompanionFetch;
 }
@@ -84,9 +86,21 @@ export function createCompanionApp(config: CompanionConfig) {
   const fetchFn: CompanionFetch =
     config.fetchFn ?? ((url, init) => fetch(url, init));
   const cloudBase = config.cloudApiBaseUrl.replace(/\/$/, "");
+  const cloudSyncEnabled = config.cloudSyncEnabled ?? true;
+  const cloudSyncDisabledReason =
+    config.cloudSyncDisabledReason ??
+    "Cloud sync is disabled until the Space guard succeeds.";
   const kindleUsbPath =
     config.kindleUsbPath ?? DEFAULT_KINDLE_USB_CLIPPINGS_PATH;
   let lastUsbHash: string | null = null;
+
+  const requireCloudSync: MiddlewareHandler = async (c, next) => {
+    if (!cloudSyncEnabled) {
+      return c.json({ error: cloudSyncDisabledReason }, 409);
+    }
+    await next();
+    return undefined;
+  };
 
   app.get("/health", (c) => c.json({ status: "ok" }));
 
@@ -113,6 +127,10 @@ export function createCompanionApp(config: CompanionConfig) {
       ...stats,
       kindleUsbPath,
       lastUsbSha256: lastUsbHash,
+      cloudSyncEnabled,
+      cloudSyncDisabledReason: cloudSyncEnabled
+        ? null
+        : cloudSyncDisabledReason,
     });
   });
 
@@ -127,7 +145,7 @@ export function createCompanionApp(config: CompanionConfig) {
     });
   });
 
-  app.post("/sync/now", async (c) => {
+  app.post("/sync/now", requireCloudSync, async (c) => {
     try {
       const stats = await pullDelta({
         store: config.store,
@@ -144,7 +162,7 @@ export function createCompanionApp(config: CompanionConfig) {
     }
   });
 
-  app.post("/kindle/scan-usb", async (c) => {
+  app.post("/kindle/scan-usb", requireCloudSync, async (c) => {
     const scan = await scanKindleUsbFile(kindleUsbPath, lastUsbHash);
     if (scan.status !== "changed" || scan.clippingsText === null) {
       return c.json({ status: scan.status, sha256: scan.sha256 });
@@ -174,7 +192,7 @@ export function createCompanionApp(config: CompanionConfig) {
     return c.json({ status: "synced", sha256: scan.sha256, summary, stats });
   });
 
-  app.post("/kindle/import-clippings", async (c) => {
+  app.post("/kindle/import-clippings", requireCloudSync, async (c) => {
     const parsed = ImportClippingsBodySchema.safeParse(await c.req.json());
     if (!parsed.success) {
       return c.json({ error: "Invalid clippings payload" }, 400);
@@ -200,7 +218,7 @@ export function createCompanionApp(config: CompanionConfig) {
     return c.json({ summary, stats });
   });
 
-  app.post("/kindle/import-cloud-html", async (c) => {
+  app.post("/kindle/import-cloud-html", requireCloudSync, async (c) => {
     const parsed = ImportCloudHtmlBodySchema.safeParse(await c.req.json());
     if (!parsed.success) {
       return c.json({ error: "Invalid Kindle Cloud payload" }, 400);
@@ -246,7 +264,7 @@ export function createCompanionApp(config: CompanionConfig) {
     });
   });
 
-  app.post("/quick-capture", async (c) => {
+  app.post("/quick-capture", requireCloudSync, async (c) => {
     const parsed = QuickCaptureBodySchema.safeParse(await c.req.json());
     if (!parsed.success) {
       return c.json({ error: "Invalid URL payload" }, 400);

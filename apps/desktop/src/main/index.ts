@@ -7,6 +7,7 @@ import {
   createLocalSpaceStore,
   type LocalSpaceStore,
   openAutoSqlite,
+  type SyncCursorState,
   wipe,
 } from "@almetia/sqlite-sync";
 import type {
@@ -153,6 +154,167 @@ export async function spaceGuard(
   };
 }
 
+export type DesktopCloudSyncState =
+  | {
+      readonly status: "enabled";
+      readonly spaceId: string;
+      readonly guardStatus: "kept" | "wiped";
+    }
+  | {
+      readonly status: "disabled";
+      readonly reason:
+        "no_token" | "space_switch_cancelled" | "space_guard_failed";
+      readonly message: string;
+    };
+
+export interface DesktopCompanionBootstrapOptions {
+  readonly launchToken: string;
+  readonly store: LocalSpaceStore;
+  readonly dbPath?: string;
+  readonly cloudApiBaseUrl: string;
+  readonly cloudAuthToken: string;
+  readonly kindleUsbPath?: string;
+  readonly fetchFn?: CompanionFetch;
+  readonly confirmDiscardPending?: (
+    pendingCount: number,
+  ) => Promise<boolean> | boolean;
+  readonly force?: boolean;
+  readonly clearSessionKeys?: () => Promise<void> | void;
+  readonly startWatcher?: (
+    onClippings: (clippingsText: string) => Promise<void>,
+  ) => { readonly stop: () => void };
+  readonly onGuardError?: (error: unknown) => void;
+  readonly onStartupSyncError?: (error: unknown) => void;
+}
+
+export interface DesktopCompanionBootstrapResult {
+  readonly store: LocalSpaceStore;
+  readonly companion: ReturnType<typeof createCompanionApp>;
+  readonly cloudSyncState: DesktopCloudSyncState;
+  readonly startupSync: SyncCursorState | null;
+  readonly usbWatcherStarted: boolean;
+  readonly stopWatcher: () => void;
+}
+
+export async function initializeDesktopCompanion(
+  options: DesktopCompanionBootstrapOptions,
+): Promise<DesktopCompanionBootstrapResult> {
+  const fetchFn: CompanionFetch =
+    options.fetchFn ?? ((input, init) => fetch(input, init));
+  let store = options.store;
+  let cloudSyncState: DesktopCloudSyncState = {
+    status: "disabled",
+    reason: "no_token",
+    message: "Desktop cloud token is not configured.",
+  };
+
+  if (options.cloudAuthToken.length > 0) {
+    try {
+      const guardResult = await spaceGuard({
+        store,
+        ...(options.dbPath !== undefined ? { dbPath: options.dbPath } : {}),
+        cloudApiBaseUrl: options.cloudApiBaseUrl,
+        cloudAuthToken: options.cloudAuthToken,
+        fetchFn,
+        ...(options.confirmDiscardPending !== undefined
+          ? { confirmDiscardPending: options.confirmDiscardPending }
+          : {}),
+        ...(options.force !== undefined ? { force: options.force } : {}),
+        ...(options.clearSessionKeys !== undefined
+          ? { clearSessionKeys: options.clearSessionKeys }
+          : {}),
+      });
+      store = guardResult.store;
+      cloudSyncState =
+        guardResult.status === "cancelled"
+          ? {
+              status: "disabled",
+              reason: "space_switch_cancelled",
+              message:
+                "Space switch was cancelled; cloud sync is disabled until the Space guard succeeds.",
+            }
+          : {
+              status: "enabled",
+              spaceId: guardResult.spaceId,
+              guardStatus: guardResult.status,
+            };
+    } catch (error) {
+      options.onGuardError?.(error);
+      cloudSyncState = {
+        status: "disabled",
+        reason: "space_guard_failed",
+        message:
+          "Space verification failed; cloud sync is disabled until the Space guard succeeds.",
+      };
+    }
+  }
+
+  const companion = createCompanionApp({
+    launchToken: options.launchToken,
+    store,
+    cloudApiBaseUrl: options.cloudApiBaseUrl,
+    cloudAuthToken:
+      cloudSyncState.status === "enabled" ? options.cloudAuthToken : "",
+    cloudSyncEnabled: cloudSyncState.status === "enabled",
+    ...(cloudSyncState.status === "disabled"
+      ? { cloudSyncDisabledReason: cloudSyncState.message }
+      : {}),
+    ...(options.kindleUsbPath !== undefined
+      ? { kindleUsbPath: options.kindleUsbPath }
+      : {}),
+    fetchFn,
+  });
+
+  let startupSync: SyncCursorState | null = null;
+  let usbWatcher: { readonly stop: () => void } | null = null;
+
+  if (cloudSyncState.status === "enabled") {
+    try {
+      startupSync = await pullDelta({
+        store,
+        cloudApiBaseUrl: options.cloudApiBaseUrl,
+        cloudAuthToken: options.cloudAuthToken,
+        fetchFn,
+      });
+    } catch (error) {
+      options.onStartupSyncError?.(error);
+    }
+
+    const startWatcher =
+      options.startWatcher ??
+      ((onClippings: (clippingsText: string) => Promise<void>) =>
+        startKindleUsbWatcher({
+          ...(options.kindleUsbPath !== undefined
+            ? { filePath: options.kindleUsbPath }
+            : {}),
+          onClippings,
+        }));
+    usbWatcher = startWatcher(async (clippingsText) => {
+      await companion.fetch(
+        new Request("http://127.0.0.1/kindle/import-clippings", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${options.launchToken}`,
+          },
+          body: JSON.stringify({ clippingsText }),
+        }),
+      );
+    });
+  }
+
+  return {
+    store,
+    companion,
+    cloudSyncState,
+    startupSync,
+    usbWatcherStarted: usbWatcher !== null,
+    stopWatcher: () => {
+      usbWatcher?.stop();
+    },
+  };
+}
+
 function resolveAssetPaths(electronApp: ElectronApp): {
   readonly preloadPath: string;
   readonly iconPath: string;
@@ -255,88 +417,56 @@ async function bootDesktop() {
   const cloudAuthToken = process.env.ALMETIA_API_TOKEN?.trim() ?? "";
   const dbPath = join(app.getPath("userData"), "almetia-local.sqlite");
   const driver = await openAutoSqlite(dbPath);
-  let store = createLocalSpaceStore(driver);
-  store.initSchema();
+  const initialStore = createLocalSpaceStore(driver);
+  initialStore.initSchema();
 
-  let spaceAllowed = true;
-  if (cloudAuthToken.length > 0) {
-    try {
-      const guardResult = await spaceGuard({
-        store,
-        dbPath,
-        cloudApiBaseUrl: DEFAULT_CLOUD_API_URL,
-        cloudAuthToken,
-        fetchFn: (input, init) => fetch(input, init),
-        confirmDiscardPending: async (pendingCount) => {
-          const choice = await dialog.showMessageBox({
-            type: "warning",
-            buttons: ["Cancel", "Switch Space and wipe local data"],
-            defaultId: 0,
-            cancelId: 0,
-            message: "Desktop token belongs to a different Space.",
-            detail: `${String(pendingCount)} local change(s) wait to sync. Switching wipes local data.`,
-          });
-          return choice.response === 1;
-        },
+  const bootstrapped = await initializeDesktopCompanion({
+    launchToken,
+    store: initialStore,
+    dbPath,
+    cloudApiBaseUrl: DEFAULT_CLOUD_API_URL,
+    cloudAuthToken,
+    fetchFn: (input, init) => fetch(input, init),
+    confirmDiscardPending: async (pendingCount) => {
+      const choice = await dialog.showMessageBox({
+        type: "warning",
+        buttons: ["Cancel", "Switch Space and wipe local data"],
+        defaultId: 0,
+        cancelId: 0,
+        message: "Desktop token belongs to a different Space.",
+        detail: `${String(pendingCount)} local change(s) wait to sync. Switching wipes local data.`,
       });
-      store = guardResult.store;
-      spaceAllowed = guardResult.status !== "cancelled";
-    } catch (error) {
+      return choice.response === 1;
+    },
+    onGuardError: (error) => {
       logError("desktop.space_guard.failed", {
         message: error instanceof Error ? error.message : String(error),
       });
-    }
-  }
-
-  const companion = createCompanionApp({
-    launchToken,
-    store,
-    cloudApiBaseUrl: DEFAULT_CLOUD_API_URL,
-    cloudAuthToken,
+    },
+    onStartupSyncError: (error) => {
+      logError("desktop.sync.failed", {
+        message: error instanceof Error ? error.message : String(error),
+      });
+    },
   });
 
-  const loopback = await startLoopbackServer(companion);
+  const store = bootstrapped.store;
+  const loopback = await startLoopbackServer(bootstrapped.companion);
   logInfo("desktop.companion.started", {
     url: loopback.url,
     webUrl: DEFAULT_WEB_URL,
     cloudApiUrl: DEFAULT_CLOUD_API_URL,
     hasCloudToken: cloudAuthToken.length > 0,
+    cloudSyncStatus: bootstrapped.cloudSyncState.status,
   });
 
-  if (cloudAuthToken.length > 0 && spaceAllowed) {
-    try {
-      const synced = await pullDelta({
-        store,
-        cloudApiBaseUrl: DEFAULT_CLOUD_API_URL,
-        cloudAuthToken,
-        fetchFn: (input, init) => fetch(input, init),
-      });
-      logInfo("desktop.sync.ready", {
-        cursorSeq: synced.cursorSeq,
-        documentsCount: synced.documentsCount,
-        highlightsCount: synced.highlightsCount,
-      });
-    } catch (error) {
-      logError("desktop.sync.failed", {
-        message: error instanceof Error ? error.message : String(error),
-      });
-    }
+  if (bootstrapped.startupSync !== null) {
+    logInfo("desktop.sync.ready", {
+      cursorSeq: bootstrapped.startupSync.cursorSeq,
+      documentsCount: bootstrapped.startupSync.documentsCount,
+      highlightsCount: bootstrapped.startupSync.highlightsCount,
+    });
   }
-
-  const usbWatcher = startKindleUsbWatcher({
-    onClippings: async (clippingsText) => {
-      await companion.fetch(
-        new Request(`${loopback.url}/kindle/import-clippings`, {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            authorization: `Bearer ${launchToken}`,
-          },
-          body: JSON.stringify({ clippingsText }),
-        }),
-      );
-    },
-  });
 
   ipcMain.handle("almetia:open-kindle-sync", () => {
     openKindleNotebookWindow();
@@ -375,7 +505,7 @@ async function bootDesktop() {
 
   app.on("before-quit", () => {
     globalShortcut.unregisterAll();
-    usbWatcher.stop();
+    bootstrapped.stopWatcher();
     store.close();
     void loopback.close();
   });
