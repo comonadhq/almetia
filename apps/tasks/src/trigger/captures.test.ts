@@ -1,0 +1,306 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { randomUUID } from "node:crypto";
+import {
+  bootSpaceDb,
+  captureEvents,
+  documents,
+  notes,
+  type SpaceDb,
+  spaces,
+  withSpaceTransaction,
+} from "@almetia/db";
+import { IngestionError, WebFetchService } from "@almetia/domain-ingestion";
+import { eq, sql } from "drizzle-orm";
+import { Layer } from "effect";
+import {
+  executeCaptureReplay,
+  executePurgeCompletedCapturePayloads,
+} from "./captures";
+import { executeCacheDocumentUrl } from "./documents";
+
+const DB_URL =
+  process.env.ALMETIA_TEST_DATABASE_URL ??
+  "postgresql://postgres:postgres@127.0.0.1:54922/postgres";
+
+const USER_ID = "aaaa8101-1111-4111-8111-111111111111";
+
+function makeFakeWebFetchLayer(
+  behavior: "ok" | "fail",
+): Layer.Layer<WebFetchService> {
+  return Layer.succeed(WebFetchService, {
+    fetchHtml: async (rawUrl: string) => {
+      if (behavior === "fail") {
+        throw new IngestionError({
+          url: rawUrl,
+          stage: "fetch",
+          code: "network_error",
+          message: "Simulated upstream fetch failure",
+        });
+      }
+      return "<html><head><title>Replayed Essay</title></head><body><article><h1>Replayed Essay</h1><p>This essay cached cleanly during replay and contains enough words for clean extraction.</p></article></body></html>";
+    },
+  });
+}
+
+describe("apps/tasks capture replay, URL status sync, and 30-day purge", () => {
+  let spaceDb: SpaceDb;
+  let spaceId = "";
+
+  beforeAll(async () => {
+    spaceDb = bootSpaceDb({ connectionString: DB_URL, max: 4 });
+    await spaceDb.client`
+      insert into auth.users (id, email)
+      values (${USER_ID}, 'tasks-cap@almetia.test')
+      on conflict (id) do nothing
+    `;
+    const rows = await spaceDb.db
+      .select({ id: spaces.id })
+      .from(spaces)
+      .where(eq(spaces.ownerId, USER_ID))
+      .limit(1);
+    if (rows[0] === undefined) {
+      throw new Error("Expected Space for tasks capture test user");
+    }
+    spaceId = rows[0].id;
+  });
+
+  afterAll(async () => {
+    await spaceDb.client`delete from auth.users where id = ${USER_ID}`;
+    await spaceDb.close();
+  });
+
+  test("executeCacheDocumentUrl transitions linked Capture Events to failed on extraction failure and completed on ready", async () => {
+    const claimToken = randomUUID();
+    const seeded = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const [doc] = await tx
+          .insert(documents)
+          .values({
+            spaceId,
+            kind: "web",
+            title: "https://example.com/task-sync",
+            canonicalUrl: "https://example.com/task-sync",
+            readingStatus: "inbox",
+            brainStatus: "none",
+            fetchStatus: "pending",
+          })
+          .returning({ id: documents.id });
+        if (doc === undefined) throw new Error("Failed to seed doc");
+        const inserted = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'web_clip', ${`sync-${Date.now()}`}, 'd1', ${JSON.stringify({ kind: "web_clip", url: "https://example.com/task-sync" })}::jsonb)
+          returning id::text as id
+        `);
+        const eventId = String(Array.from(inserted)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${eventId}::uuid, ${claimToken}::uuid, 300)
+        `);
+        await tx.execute(sql`
+          select id from public.link_capture_event_result(${spaceId}::uuid, ${eventId}::uuid, ${claimToken}::uuid, ${doc.id}::uuid, false, false, 300)
+        `);
+        return { docId: doc.id, eventId };
+      },
+    );
+
+    const failedFetch = await executeCacheDocumentUrl(
+      { spaceId, documentId: seeded.docId },
+      { spaceDb, webFetchLayer: makeFakeWebFetchLayer("fail") },
+    );
+    expect(failedFetch.status).toBe("failed");
+
+    const afterFail = await spaceDb.db
+      .select()
+      .from(captureEvents)
+      .where(eq(captureEvents.id, seeded.eventId))
+      .limit(1);
+    expect(afterFail[0]?.state).toBe("failed");
+    expect(afterFail[0]?.errorCode).toBe("network_error");
+
+    const replayClaimToken = randomUUID();
+    await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        await tx.execute(sql`
+          select id from public.claim_capture_retry(${spaceId}::uuid, ${seeded.eventId}::uuid, ${replayClaimToken}::uuid, 5, 300)
+        `);
+      },
+    );
+
+    const replayed = await executeCaptureReplay(
+      {
+        spaceId,
+        captureEventId: seeded.eventId,
+        claimToken: replayClaimToken,
+      },
+      { spaceDb, webFetchLayer: makeFakeWebFetchLayer("ok") },
+    );
+    expect(replayed.outcome).toBe("completed");
+
+    const afterReplay = await spaceDb.db
+      .select()
+      .from(captureEvents)
+      .where(eq(captureEvents.id, seeded.eventId))
+      .limit(1);
+    expect(afterReplay[0]?.state).toBe("completed");
+    expect(afterReplay[0]?.completedAt).not.toBeNull();
+    expect(afterReplay[0]?.resultDocumentId).toBe(seeded.docId);
+  });
+
+  test("executeCaptureReplay fences out discarded captures and replays note captures", async () => {
+    const discardedClaim = randomUUID();
+    const noteClaim = randomUUID();
+    const seeded = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const dRes = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'note', ${`disc-${Date.now()}`}, 'd2', ${JSON.stringify({ title: "Discarded Note", slug: "discarded-note", bodyMarkdown: "skip" })}::jsonb)
+          returning id::text as id
+        `);
+        const discardedId = String(Array.from(dRes)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${discardedId}::uuid, ${discardedClaim}::uuid, 300)
+        `);
+        await tx.execute(sql`
+          select id from public.discard_capture_event(${spaceId}::uuid, ${discardedId}::uuid)
+        `);
+
+        const nRes = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'note', ${`note-${Date.now()}`}, 'd3', ${JSON.stringify({ title: "Replayed Note", slug: "replayed-note", bodyMarkdown: "Recovered body" })}::jsonb)
+          returning id::text as id
+        `);
+        const noteEventId = String(Array.from(nRes)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${noteEventId}::uuid, ${noteClaim}::uuid, 300)
+        `);
+        return { discardedId, noteEventId };
+      },
+    );
+
+    const fenced = await executeCaptureReplay(
+      {
+        spaceId,
+        captureEventId: seeded.discardedId,
+        claimToken: discardedClaim,
+      },
+      { spaceDb },
+    );
+    expect(fenced.outcome).toBe("fenced_out");
+
+    const noteReplay = await executeCaptureReplay(
+      {
+        spaceId,
+        captureEventId: seeded.noteEventId,
+        claimToken: noteClaim,
+      },
+      { spaceDb },
+    );
+    expect(noteReplay.outcome).toBe("completed");
+    if (noteReplay.outcome === "completed") {
+      expect(noteReplay.resultNoteId).toBeTruthy();
+    }
+    const storedNotes = await spaceDb.db
+      .select({ slug: notes.slug })
+      .from(notes)
+      .where(eq(notes.spaceId, spaceId));
+    expect(storedNotes.some((n) => n.slug === "replayed-note")).toBe(true);
+    expect(storedNotes.some((n) => n.slug === "discarded-note")).toBe(false);
+  });
+
+  test("[control:captures-purge-30d] executePurgeCompletedCapturePayloads clears only completed captures older than 30 days", async () => {
+    const oldClaim = randomUUID();
+    const recentClaim = randomUUID();
+    const failedClaim = randomUUID();
+
+    const ids = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const makeRow = async (
+          key: string,
+          payload: Record<string, unknown>,
+        ) => {
+          const res = await tx.execute(sql`
+            insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+            values (${spaceId}::uuid, 'note', ${key}, 'dp', ${JSON.stringify(payload)}::jsonb)
+            returning id::text as id
+          `);
+          return String(Array.from(res)[0]?.id ?? "");
+        };
+
+        const oldCompletedId = await makeRow(`old-${Date.now()}`, {
+          kind: "note",
+          slug: "old-one",
+        });
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${oldCompletedId}::uuid, ${oldClaim}::uuid, 300)
+        `);
+        await tx.execute(sql`
+          select id from public.complete_capture_event(${spaceId}::uuid, ${oldCompletedId}::uuid, ${oldClaim}::uuid, null, null, null, false, false)
+        `);
+
+        const recentCompletedId = await makeRow(`recent-${Date.now()}`, {
+          kind: "note",
+          slug: "recent-one",
+        });
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${recentCompletedId}::uuid, ${recentClaim}::uuid, 300)
+        `);
+        await tx.execute(sql`
+          select id from public.complete_capture_event(${spaceId}::uuid, ${recentCompletedId}::uuid, ${recentClaim}::uuid, null, null, null, false, false)
+        `);
+
+        const oldFailedId = await makeRow(`failed-${Date.now()}`, {
+          kind: "note",
+          slug: "failed-one",
+        });
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${oldFailedId}::uuid, ${failedClaim}::uuid, 300)
+        `);
+        await tx.execute(sql`
+          select id from public.fail_capture_event(${spaceId}::uuid, ${oldFailedId}::uuid, ${failedClaim}::uuid, 'err', 'still failed', false, false)
+        `);
+        return { oldCompletedId, recentCompletedId, oldFailedId };
+      },
+    );
+
+    await spaceDb.client`
+      update public.capture_events
+         set completed_at = now() - interval '31 days'
+       where id = ${ids.oldCompletedId}::uuid
+    `;
+    await spaceDb.client`
+      update public.capture_events
+         set updated_at = now() - interval '45 days', created_at = now() - interval '45 days'
+       where id = ${ids.oldFailedId}::uuid
+    `;
+
+    const purged = await executePurgeCompletedCapturePayloads(spaceDb, 30);
+    expect(purged.purgedCount).toBeGreaterThanOrEqual(1);
+
+    const [oldCompleted] = await spaceDb.db
+      .select()
+      .from(captureEvents)
+      .where(eq(captureEvents.id, ids.oldCompletedId));
+    const [recentCompleted] = await spaceDb.db
+      .select()
+      .from(captureEvents)
+      .where(eq(captureEvents.id, ids.recentCompletedId));
+    const [oldFailed] = await spaceDb.db
+      .select()
+      .from(captureEvents)
+      .where(eq(captureEvents.id, ids.oldFailedId));
+
+    expect(oldCompleted?.payload).toBeNull();
+    expect(oldCompleted?.payloadPurgedAt).not.toBeNull();
+    expect(recentCompleted?.payload).not.toBeNull();
+    expect(recentCompleted?.payloadPurgedAt).toBeNull();
+    expect(oldFailed?.payload).not.toBeNull();
+    expect(oldFailed?.payloadPurgedAt).toBeNull();
+  });
+});

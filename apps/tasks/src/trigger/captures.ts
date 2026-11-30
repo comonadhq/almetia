@@ -1,0 +1,1007 @@
+import { createHash } from "node:crypto";
+import {
+  AppleBooksImportPayloadSchema,
+  type CanonicalImportBatch,
+  InboundNewsletterPayloadSchema,
+  KoboImportPayloadSchema,
+  parseAppleBooksAnnotations,
+  parseInboundNewsletter,
+  parseKindleClippings,
+  parseKindleNotebookHighlightsHtml,
+  parseKoboBookmarks,
+  parseReadwiseCsv,
+  parseReadwiseReaderV3,
+  parseReadwiseV2Export,
+} from "@almetia/connectors";
+import {
+  type AlmetiaDb,
+  bootSpaceDb,
+  captureEvents,
+  documents,
+  documentSnapshots,
+  highlights,
+  notes,
+  projectItems,
+  projects,
+  type SpaceDb,
+  sources,
+  withSpaceTransaction,
+} from "@almetia/db";
+import {
+  canonicalizeUrl,
+  sanitize,
+  sanitizeMarkdown,
+  type WebFetchService,
+} from "@almetia/domain-ingestion";
+import { JOB_SCHEMAS } from "@almetia/jobs";
+import { logError, logInfo } from "@almetia/logger";
+import {
+  type CaptureProvider,
+  CaptureProviderSchema,
+  contentHashMaterial,
+  DEFAULT_CAPTURE_PURGE_DAYS,
+  HighlightAnchorSchema,
+  StandaloneHighlightCreateInputSchema,
+  TriageStateSchema,
+} from "@almetia/schemas";
+import { schedules, schemaTask } from "@trigger.dev/sdk/v3";
+import { and, eq, isNull, ne, or, sql } from "drizzle-orm";
+import type { Layer } from "effect";
+import { z } from "zod";
+import { almetiaDbQueue, executeCacheDocumentUrl } from "./documents";
+
+export interface CaptureReplayPayload {
+  readonly spaceId: string;
+  readonly captureEventId: string;
+  readonly claimToken: string;
+}
+
+export interface CaptureReplayDeps {
+  readonly spaceDb: SpaceDb;
+  readonly webFetchLayer?: Layer.Layer<WebFetchService>;
+}
+
+export type CaptureReplayResult =
+  | {
+      readonly outcome: "completed";
+      readonly captureEventId: string;
+      readonly resultDocumentId?: string | null;
+      readonly resultHighlightId?: string | null;
+      readonly resultNoteId?: string | null;
+    }
+  | {
+      readonly outcome: "failed";
+      readonly captureEventId: string;
+      readonly errorCode: string;
+      readonly errorMessage: string;
+    }
+  | {
+      readonly outcome: "fenced_out";
+      readonly captureEventId: string;
+    }
+  | {
+      readonly outcome: "not_found";
+      readonly captureEventId: string;
+    };
+
+const WebClipPayloadSchema = z.object({
+  url: z.url(),
+  title: z.string().min(1).max(500).nullable().optional(),
+  readingStatus: TriageStateSchema.default("inbox"),
+  requestedProjectId: z.uuid().nullable().optional(),
+  fallbackToInbox: z.boolean().default(true),
+});
+
+const HighlightPayloadSchema = z.object({
+  documentId: z.uuid(),
+  text: z.string().min(1).max(20_000),
+  note: z.string().max(20_000).nullable().optional(),
+  color: z.string().max(32).nullable().optional(),
+  locationStart: z.string().max(128).nullable().optional(),
+  locationEnd: z.string().max(128).nullable().optional(),
+  chapter: z.string().max(256).nullable().optional(),
+  anchor: HighlightAnchorSchema.nullable().optional(),
+});
+
+const StandaloneHighlightPayloadSchema =
+  StandaloneHighlightCreateInputSchema.extend({
+    kind: z.literal("standalone_highlight").optional(),
+  });
+
+const NotePayloadSchema = z.object({
+  title: z.string().min(1).max(300),
+  slug: z.string().min(1).max(120),
+  bodyMarkdown: z.string().max(200_000).default(""),
+});
+
+const ReadwisePayloadSchema = z.object({
+  format: z.enum(["v2_json", "csv", "reader_v3"]),
+  payload: z.unknown(),
+});
+
+const KindleClippingsPayloadSchema = z.object({
+  clippingsText: z.string().min(1),
+});
+
+const KindleCloudPayloadSchema = z.object({
+  asin: z.string().min(1),
+  title: z.string().min(1),
+  author: z.string().nullable().optional(),
+  annotationsHtml: z.string().min(1),
+});
+
+const EmailPayloadSchema = z.object({
+  newsletter: InboundNewsletterPayloadSchema,
+});
+
+const SqlUpdatedIdSchema = z.object({ id: z.string() });
+const SqlPurgedCountSchema = z.object({
+  purged_count: z.coerce.number().int().nonnegative(),
+});
+
+async function lookupSpaceOwnerId(
+  spaceDb: SpaceDb,
+  spaceId: string,
+): Promise<string | null> {
+  const rows = await spaceDb.client<{ readonly owner_id: string }[]>`
+    select owner_id from public.spaces where id = ${spaceId} limit 1
+  `;
+  return rows[0]?.owner_id ?? null;
+}
+
+async function finishCaptureComplete(
+  tx: AlmetiaDb,
+  input: {
+    readonly spaceId: string;
+    readonly eventId: string;
+    readonly claimToken: string;
+    readonly resultDocumentId?: string | null;
+    readonly resultHighlightId?: string | null;
+    readonly resultNoteId?: string | null;
+    readonly resolvedToInbox: boolean;
+  },
+): Promise<boolean> {
+  const raw = await tx.execute(sql`
+    select id::text as id
+    from public.complete_capture_event(
+      ${input.spaceId}::uuid,
+      ${input.eventId}::uuid,
+      ${input.claimToken}::uuid,
+      ${input.resultDocumentId ?? null}::uuid,
+      ${input.resultHighlightId ?? null}::uuid,
+      ${input.resultNoteId ?? null}::uuid,
+      ${input.resolvedToInbox}::boolean,
+      false::boolean
+    )
+  `);
+  return z.array(SqlUpdatedIdSchema).parse(Array.from(raw)).length > 0;
+}
+
+async function finishCaptureFailed(
+  tx: AlmetiaDb,
+  input: {
+    readonly spaceId: string;
+    readonly eventId: string;
+    readonly claimToken: string;
+    readonly errorCode: string;
+    readonly errorMessage: string;
+    readonly resolvedToInbox: boolean;
+  },
+): Promise<boolean> {
+  const raw = await tx.execute(sql`
+    select id::text as id
+    from public.fail_capture_event(
+      ${input.spaceId}::uuid,
+      ${input.eventId}::uuid,
+      ${input.claimToken}::uuid,
+      ${input.errorCode}::text,
+      ${input.errorMessage}::text,
+      ${input.resolvedToInbox}::boolean,
+      false::boolean
+    )
+  `);
+  return z.array(SqlUpdatedIdSchema).parse(Array.from(raw)).length > 0;
+}
+
+async function persistReplayImportBatch(
+  tx: AlmetiaDb,
+  spaceId: string,
+  batch: CanonicalImportBatch,
+): Promise<string | null> {
+  const existingSources = await tx
+    .select({ id: sources.id })
+    .from(sources)
+    .where(
+      and(
+        eq(sources.spaceId, spaceId),
+        eq(sources.kind, batch.sourceKind),
+        eq(sources.name, batch.sourceName),
+        isNull(sources.deletedAt),
+      ),
+    )
+    .limit(1);
+
+  let sourceId = existingSources[0]?.id;
+  if (sourceId === undefined) {
+    const [createdSource] = await tx
+      .insert(sources)
+      .values({
+        spaceId,
+        kind: batch.sourceKind,
+        name: batch.sourceName,
+      })
+      .returning({ id: sources.id });
+    if (createdSource === undefined) {
+      throw new Error("Failed to create import Source during capture replay");
+    }
+    sourceId = createdSource.id;
+  }
+
+  let firstDocumentId: string | null = null;
+
+  for (const doc of batch.documents) {
+    const normalizedUrl =
+      doc.canonicalUrl !== null ? canonicalizeUrl(doc.canonicalUrl) : null;
+    const existingDoc =
+      normalizedUrl !== null
+        ? (
+            await tx
+              .select({ id: documents.id })
+              .from(documents)
+              .where(
+                and(
+                  eq(documents.spaceId, spaceId),
+                  eq(documents.canonicalUrl, normalizedUrl),
+                  isNull(documents.deletedAt),
+                ),
+              )
+              .limit(1)
+          )[0]
+        : undefined;
+
+    let documentId = existingDoc?.id;
+    if (documentId === undefined) {
+      const [created] = await tx
+        .insert(documents)
+        .values({
+          spaceId,
+          sourceId,
+          kind: doc.kind,
+          title: doc.title,
+          author: doc.author,
+          canonicalUrl: normalizedUrl,
+          asin: doc.asin,
+          externalId: doc.externalId,
+          readingStatus: doc.readingStatus,
+          brainStatus: doc.brainStatus,
+          fetchStatus:
+            doc.htmlContent !== null && doc.htmlContent.trim().length > 0
+              ? "ready"
+              : "pending",
+        })
+        .onConflictDoNothing()
+        .returning({ id: documents.id });
+      documentId = created?.id;
+      if (documentId !== undefined && doc.htmlContent !== null) {
+        const sanitizedHtml = sanitize(doc.htmlContent);
+        const markdownContent = sanitizeMarkdown(doc.htmlContent);
+        const contentHash = createHash("sha256")
+          .update(`${markdownContent}\0${sanitizedHtml}`, "utf8")
+          .digest("hex");
+        await tx.insert(documentSnapshots).values({
+          spaceId,
+          documentId,
+          markdownContent,
+          sanitizedHtml,
+          contentHash,
+          extractedWith: batch.sourceKind,
+        });
+      }
+    }
+
+    if (documentId === undefined) continue;
+    if (firstDocumentId === null) {
+      firstDocumentId = documentId;
+    }
+
+    for (const hl of doc.highlights) {
+      const hash = createHash("sha256")
+        .update(
+          contentHashMaterial(
+            {
+              kind: "document",
+              documentKey: documentId,
+              locationStart: hl.locationStart,
+            },
+            hl.text,
+          ),
+          "utf8",
+        )
+        .digest("hex");
+      await tx
+        .insert(highlights)
+        .values({
+          spaceId,
+          documentId,
+          text: hl.text,
+          note: hl.note,
+          color: hl.color,
+          locationStart: hl.locationStart,
+          locationEnd: hl.locationEnd,
+          chapter: hl.chapter,
+          contentHash: hash,
+        })
+        .onConflictDoNothing();
+    }
+  }
+
+  return firstDocumentId;
+}
+
+function parseImportBatchFromCapture(
+  provider: CaptureProvider,
+  payload: Readonly<Record<string, unknown>>,
+): CanonicalImportBatch | null {
+  switch (provider) {
+    case "readwise": {
+      const parsed = ReadwisePayloadSchema.parse(payload);
+      if (parsed.format === "v2_json") {
+        return parseReadwiseV2Export(parsed.payload);
+      }
+      if (parsed.format === "csv") {
+        if (typeof parsed.payload !== "string") {
+          throw new Error("CSV payload must be a string");
+        }
+        return parseReadwiseCsv(parsed.payload);
+      }
+      return parseReadwiseReaderV3(parsed.payload);
+    }
+    case "kindle_clippings": {
+      const parsed = KindleClippingsPayloadSchema.parse(payload);
+      return parseKindleClippings(parsed.clippingsText);
+    }
+    case "kindle_cloud": {
+      const parsed = KindleCloudPayloadSchema.parse(payload);
+      const parsedHighlights = parseKindleNotebookHighlightsHtml(
+        parsed.annotationsHtml,
+        parsed.asin,
+      );
+      return {
+        sourceKind: "kindle_cloud",
+        sourceName: "Kindle Cloud Notebook",
+        documents: [
+          {
+            kind: "book",
+            title: parsed.title,
+            author: parsed.author ?? null,
+            canonicalUrl: null,
+            asin: parsed.asin,
+            externalId: `kindle:${parsed.asin}`,
+            readingStatus: "archived",
+            brainStatus: "evergreen",
+            tags: [],
+            htmlContent: null,
+            highlights: parsedHighlights,
+          },
+        ],
+      };
+    }
+    case "apple_books":
+      return parseAppleBooksAnnotations(
+        AppleBooksImportPayloadSchema.parse(payload),
+      );
+    case "kobo":
+      return parseKoboBookmarks(KoboImportPayloadSchema.parse(payload));
+    case "newsletter":
+      return parseInboundNewsletter(
+        InboundNewsletterPayloadSchema.parse(payload),
+      ).batch;
+    case "email": {
+      const parsed = EmailPayloadSchema.parse(payload);
+      return parseInboundNewsletter(parsed.newsletter).batch;
+    }
+    case "web_clip":
+    case "ios_share":
+    case "api":
+    case "highlight":
+    case "standalone_highlight":
+    case "note":
+      return null;
+    default: {
+      const exhaustive: never = provider;
+      return exhaustive;
+    }
+  }
+}
+
+export async function executeCaptureReplay(
+  payload: CaptureReplayPayload,
+  deps: CaptureReplayDeps,
+): Promise<CaptureReplayResult> {
+  const ownerId = await lookupSpaceOwnerId(deps.spaceDb, payload.spaceId);
+  if (ownerId === null) {
+    return { outcome: "not_found", captureEventId: payload.captureEventId };
+  }
+
+  const loaded = await withSpaceTransaction(
+    deps.spaceDb,
+    { userId: ownerId, role: "authenticated" },
+    async (tx) => {
+      const rows = await tx
+        .select()
+        .from(captureEvents)
+        .where(
+          and(
+            eq(captureEvents.spaceId, payload.spaceId),
+            eq(captureEvents.id, payload.captureEventId),
+          ),
+        )
+        .limit(1);
+      return rows[0] ?? null;
+    },
+  );
+
+  if (loaded === null) {
+    return { outcome: "not_found", captureEventId: payload.captureEventId };
+  }
+  if (
+    loaded.state !== "processing" ||
+    loaded.claimToken !== payload.claimToken
+  ) {
+    return { outcome: "fenced_out", captureEventId: payload.captureEventId };
+  }
+  if (loaded.payload === null) {
+    const failed = await withSpaceTransaction(
+      deps.spaceDb,
+      { userId: ownerId, role: "authenticated" },
+      (tx) =>
+        finishCaptureFailed(tx, {
+          spaceId: payload.spaceId,
+          eventId: payload.captureEventId,
+          claimToken: payload.claimToken,
+          errorCode: "payload_purged",
+          errorMessage: "Capture payload is no longer available for replay",
+          resolvedToInbox: loaded.resolvedToInbox,
+        }),
+    );
+    return failed
+      ? {
+          outcome: "failed",
+          captureEventId: payload.captureEventId,
+          errorCode: "payload_purged",
+          errorMessage: "Capture payload is no longer available for replay",
+        }
+      : { outcome: "fenced_out", captureEventId: payload.captureEventId };
+  }
+
+  const provider = CaptureProviderSchema.parse(loaded.provider);
+
+  try {
+    if (
+      provider === "web_clip" ||
+      provider === "ios_share" ||
+      provider === "api"
+    ) {
+      const clip = WebClipPayloadSchema.parse(loaded.payload);
+      const canonicalUrl = canonicalizeUrl(clip.url);
+
+      const prepared = await withSpaceTransaction(
+        deps.spaceDb,
+        { userId: ownerId, role: "authenticated" },
+        async (tx) => {
+          const requestedProjectId =
+            loaded.destinationProjectId ?? clip.requestedProjectId ?? null;
+          let activeProjectId: string | null = null;
+          let resolvedToInbox = loaded.resolvedToInbox;
+          if (requestedProjectId !== null) {
+            const projRows = await tx
+              .select({ id: projects.id })
+              .from(projects)
+              .where(
+                and(
+                  eq(projects.spaceId, payload.spaceId),
+                  eq(projects.id, requestedProjectId),
+                  isNull(projects.deletedAt),
+                ),
+              )
+              .limit(1);
+            if (projRows[0] !== undefined) {
+              activeProjectId = projRows[0].id;
+            } else if (clip.fallbackToInbox || loaded.fallbackToInbox) {
+              resolvedToInbox = true;
+            } else {
+              throw new Error("Destination Project not found");
+            }
+          }
+
+          let documentId = loaded.resultDocumentId;
+          if (documentId === null) {
+            const existingDocs = await tx
+              .select({ id: documents.id })
+              .from(documents)
+              .where(
+                and(
+                  eq(documents.spaceId, payload.spaceId),
+                  eq(documents.canonicalUrl, canonicalUrl),
+                  isNull(documents.deletedAt),
+                ),
+              )
+              .limit(1);
+            documentId = existingDocs[0]?.id ?? null;
+          }
+          if (documentId === null) {
+            const [created] = await tx
+              .insert(documents)
+              .values({
+                spaceId: payload.spaceId,
+                kind: "web",
+                title: clip.title ?? canonicalUrl,
+                canonicalUrl,
+                readingStatus: clip.readingStatus,
+                brainStatus: "none",
+                fetchStatus: "pending",
+              })
+              .returning({ id: documents.id });
+            if (created === undefined) {
+              throw new Error("Failed to create Document during replay");
+            }
+            documentId = created.id;
+          } else {
+            await tx
+              .update(documents)
+              .set({ fetchStatus: "pending", fetchError: null })
+              .where(
+                and(
+                  eq(documents.spaceId, payload.spaceId),
+                  eq(documents.id, documentId),
+                  eq(documents.fetchStatus, "failed"),
+                  or(
+                    isNull(documents.fetchError),
+                    ne(documents.fetchError, "blocked_target"),
+                  ),
+                  isNull(documents.deletedAt),
+                ),
+              );
+          }
+
+          if (activeProjectId !== null) {
+            await tx
+              .insert(projectItems)
+              .values({
+                spaceId: payload.spaceId,
+                projectId: activeProjectId,
+                documentId,
+                highlightId: null,
+                noteId: null,
+              })
+              .onConflictDoNothing();
+          }
+
+          const rawLinked = await tx.execute(sql`
+            select id::text as id
+            from public.link_capture_event_result(
+              ${payload.spaceId}::uuid,
+              ${payload.captureEventId}::uuid,
+              ${payload.claimToken}::uuid,
+              ${documentId}::uuid,
+              ${resolvedToInbox}::boolean,
+              ${activeProjectId === null && loaded.destinationProjectId !== null}::boolean,
+              300::integer
+            )
+          `);
+          const stillActive =
+            z.array(SqlUpdatedIdSchema).parse(Array.from(rawLinked)).length > 0;
+          return { documentId, resolvedToInbox, stillActive };
+        },
+      );
+
+      if (!prepared.stillActive) {
+        return {
+          outcome: "fenced_out",
+          captureEventId: payload.captureEventId,
+        };
+      }
+
+      const settled = await executeCacheDocumentUrl(
+        { spaceId: payload.spaceId, documentId: prepared.documentId },
+        deps,
+      );
+
+      const finalRow = await withSpaceTransaction(
+        deps.spaceDb,
+        { userId: ownerId, role: "authenticated" },
+        async (tx) => {
+          const rows = await tx
+            .select({ state: captureEvents.state })
+            .from(captureEvents)
+            .where(
+              and(
+                eq(captureEvents.spaceId, payload.spaceId),
+                eq(captureEvents.id, payload.captureEventId),
+              ),
+            )
+            .limit(1);
+          if (rows[0]?.state === "completed") {
+            return "completed" as const;
+          }
+          if (rows[0]?.state === "discarded") {
+            return "fenced_out" as const;
+          }
+          if (settled.status === "ready") {
+            const ok = await finishCaptureComplete(tx, {
+              spaceId: payload.spaceId,
+              eventId: payload.captureEventId,
+              claimToken: payload.claimToken,
+              resultDocumentId: prepared.documentId,
+              resolvedToInbox: prepared.resolvedToInbox,
+            });
+            return ok ? ("completed" as const) : ("fenced_out" as const);
+          }
+          const failOk = await finishCaptureFailed(tx, {
+            spaceId: payload.spaceId,
+            eventId: payload.captureEventId,
+            claimToken: payload.claimToken,
+            errorCode: settled.error,
+            errorMessage: settled.error,
+            resolvedToInbox: prepared.resolvedToInbox,
+          });
+          return failOk ? ("failed" as const) : ("fenced_out" as const);
+        },
+      );
+
+      if (finalRow === "completed") {
+        return {
+          outcome: "completed",
+          captureEventId: payload.captureEventId,
+          resultDocumentId: prepared.documentId,
+        };
+      }
+      if (finalRow === "fenced_out") {
+        return {
+          outcome: "fenced_out",
+          captureEventId: payload.captureEventId,
+        };
+      }
+      return {
+        outcome: "failed",
+        captureEventId: payload.captureEventId,
+        errorCode:
+          settled.status === "failed" ? settled.error : "replay_failed",
+        errorMessage:
+          settled.status === "failed" ? settled.error : "Capture replay failed",
+      };
+    }
+
+    if (provider === "note") {
+      const noteInput = NotePayloadSchema.parse(loaded.payload);
+      return await withSpaceTransaction(
+        deps.spaceDb,
+        { userId: ownerId, role: "authenticated" },
+        async (tx) => {
+          const existingNotes = await tx
+            .select({ id: notes.id })
+            .from(notes)
+            .where(
+              and(
+                eq(notes.spaceId, payload.spaceId),
+                eq(notes.slug, noteInput.slug),
+                isNull(notes.deletedAt),
+              ),
+            )
+            .limit(1);
+          let noteId = existingNotes[0]?.id;
+          if (noteId !== undefined) {
+            await tx
+              .update(notes)
+              .set({
+                title: noteInput.title,
+                bodyMarkdown: noteInput.bodyMarkdown,
+              })
+              .where(
+                and(eq(notes.spaceId, payload.spaceId), eq(notes.id, noteId)),
+              );
+          } else {
+            const [inserted] = await tx
+              .insert(notes)
+              .values({
+                spaceId: payload.spaceId,
+                title: noteInput.title,
+                slug: noteInput.slug,
+                bodyMarkdown: noteInput.bodyMarkdown,
+              })
+              .returning({ id: notes.id });
+            if (inserted === undefined) {
+              throw new Error("Failed to replay Note capture");
+            }
+            noteId = inserted.id;
+          }
+          const ok = await finishCaptureComplete(tx, {
+            spaceId: payload.spaceId,
+            eventId: payload.captureEventId,
+            claimToken: payload.claimToken,
+            resultNoteId: noteId,
+            resolvedToInbox: loaded.resolvedToInbox,
+          });
+          return ok
+            ? {
+                outcome: "completed",
+                captureEventId: payload.captureEventId,
+                resultNoteId: noteId,
+              }
+            : {
+                outcome: "fenced_out",
+                captureEventId: payload.captureEventId,
+              };
+        },
+      );
+    }
+
+    if (provider === "highlight") {
+      const hlInput = HighlightPayloadSchema.parse(loaded.payload);
+      return await withSpaceTransaction(
+        deps.spaceDb,
+        { userId: ownerId, role: "authenticated" },
+        async (tx) => {
+          const hash = createHash("sha256")
+            .update(
+              contentHashMaterial(
+                {
+                  kind: "document",
+                  documentKey: hlInput.documentId,
+                  locationStart: hlInput.locationStart ?? null,
+                },
+                hlInput.text,
+              ),
+              "utf8",
+            )
+            .digest("hex");
+          const inserted = await tx
+            .insert(highlights)
+            .values({
+              spaceId: payload.spaceId,
+              documentId: hlInput.documentId,
+              text: hlInput.text,
+              note: hlInput.note ?? null,
+              color: hlInput.color ?? null,
+              locationStart: hlInput.locationStart ?? null,
+              locationEnd: hlInput.locationEnd ?? null,
+              chapter: hlInput.chapter ?? null,
+              anchor: hlInput.anchor ?? {},
+              contentHash: hash,
+            })
+            .onConflictDoNothing()
+            .returning({ id: highlights.id });
+          const resultId =
+            inserted[0]?.id ??
+            (
+              await tx
+                .select({ id: highlights.id })
+                .from(highlights)
+                .where(
+                  and(
+                    eq(highlights.spaceId, payload.spaceId),
+                    eq(highlights.documentId, hlInput.documentId),
+                    eq(highlights.contentHash, hash),
+                    isNull(highlights.deletedAt),
+                  ),
+                )
+                .limit(1)
+            )[0]?.id ??
+            null;
+          const ok = await finishCaptureComplete(tx, {
+            spaceId: payload.spaceId,
+            eventId: payload.captureEventId,
+            claimToken: payload.claimToken,
+            resultDocumentId: hlInput.documentId,
+            resultHighlightId: resultId,
+            resolvedToInbox: loaded.resolvedToInbox,
+          });
+          return ok
+            ? {
+                outcome: "completed",
+                captureEventId: payload.captureEventId,
+                resultDocumentId: hlInput.documentId,
+                resultHighlightId: resultId,
+              }
+            : {
+                outcome: "fenced_out",
+                captureEventId: payload.captureEventId,
+              };
+        },
+      );
+    }
+
+    if (provider === "standalone_highlight") {
+      const standalone = StandaloneHighlightPayloadSchema.parse(loaded.payload);
+      return await withSpaceTransaction(
+        deps.spaceDb,
+        { userId: ownerId, role: "authenticated" },
+        async (tx) => {
+          const hash = createHash("sha256")
+            .update(
+              contentHashMaterial({ kind: "standalone" }, standalone.text),
+              "utf8",
+            )
+            .digest("hex");
+          const inserted = await tx
+            .insert(highlights)
+            .values({
+              spaceId: payload.spaceId,
+              documentId: null,
+              text: standalone.text,
+              note: standalone.note ?? null,
+              color: standalone.color ?? null,
+              provenance: standalone.provenance,
+              attributedTo: standalone.attributedTo ?? null,
+              attributedWork: standalone.attributedWork ?? null,
+              attributedUrl: standalone.attributedUrl ?? null,
+              attributedLocator: standalone.attributedLocator ?? null,
+              contentHash: hash,
+            })
+            .onConflictDoNothing()
+            .returning({ id: highlights.id });
+          const resultId =
+            inserted[0]?.id ??
+            (
+              await tx
+                .select({ id: highlights.id })
+                .from(highlights)
+                .where(
+                  and(
+                    eq(highlights.spaceId, payload.spaceId),
+                    isNull(highlights.documentId),
+                    isNull(highlights.convertedFromDocumentId),
+                    eq(highlights.contentHash, hash),
+                    isNull(highlights.deletedAt),
+                  ),
+                )
+                .limit(1)
+            )[0]?.id ??
+            null;
+          const ok = await finishCaptureComplete(tx, {
+            spaceId: payload.spaceId,
+            eventId: payload.captureEventId,
+            claimToken: payload.claimToken,
+            resultHighlightId: resultId,
+            resolvedToInbox: loaded.resolvedToInbox,
+          });
+          return ok
+            ? {
+                outcome: "completed",
+                captureEventId: payload.captureEventId,
+                resultHighlightId: resultId,
+              }
+            : {
+                outcome: "fenced_out",
+                captureEventId: payload.captureEventId,
+              };
+        },
+      );
+    }
+
+    const batch = parseImportBatchFromCapture(provider, loaded.payload);
+    if (batch === null) {
+      throw new Error(`Unsupported capture replay provider: ${provider}`);
+    }
+    return await withSpaceTransaction(
+      deps.spaceDb,
+      { userId: ownerId, role: "authenticated" },
+      async (tx) => {
+        const firstDocumentId = await persistReplayImportBatch(
+          tx,
+          payload.spaceId,
+          batch,
+        );
+        const ok = await finishCaptureComplete(tx, {
+          spaceId: payload.spaceId,
+          eventId: payload.captureEventId,
+          claimToken: payload.claimToken,
+          resultDocumentId: firstDocumentId,
+          resolvedToInbox: loaded.resolvedToInbox,
+        });
+        return ok
+          ? {
+              outcome: "completed",
+              captureEventId: payload.captureEventId,
+              resultDocumentId: firstDocumentId,
+            }
+          : {
+              outcome: "fenced_out",
+              captureEventId: payload.captureEventId,
+            };
+      },
+    );
+  } catch (err) {
+    const errorMessage = err instanceof Error ? err.message : String(err);
+    logError("task.capture.replay.failed", {
+      spaceId: payload.spaceId,
+      captureEventId: payload.captureEventId,
+      provider,
+      error: errorMessage,
+    });
+    const markedFailed = await withSpaceTransaction(
+      deps.spaceDb,
+      { userId: ownerId, role: "authenticated" },
+      (tx) =>
+        finishCaptureFailed(tx, {
+          spaceId: payload.spaceId,
+          eventId: payload.captureEventId,
+          claimToken: payload.claimToken,
+          errorCode: "replay_failed",
+          errorMessage,
+          resolvedToInbox: loaded.resolvedToInbox,
+        }),
+    );
+    return markedFailed
+      ? {
+          outcome: "failed",
+          captureEventId: payload.captureEventId,
+          errorCode: "replay_failed",
+          errorMessage,
+        }
+      : {
+          outcome: "fenced_out",
+          captureEventId: payload.captureEventId,
+        };
+  }
+}
+
+export const replayCaptureTask = schemaTask({
+  id: "capture.replay",
+  queue: almetiaDbQueue,
+  schema: JOB_SCHEMAS["capture.replay"],
+  run: async (payload) => {
+    logInfo("task.capture.replay.started", {
+      spaceId: payload.spaceId,
+      captureEventId: payload.captureEventId,
+    });
+    const databaseUrl = process.env.DATABASE_URL;
+    if (databaseUrl === undefined || databaseUrl.trim().length === 0) {
+      throw new Error("DATABASE_URL is required for capture.replay task");
+    }
+    const spaceDb = bootSpaceDb({ connectionString: databaseUrl, max: 2 });
+    try {
+      return await executeCaptureReplay(payload, { spaceDb });
+    } finally {
+      await spaceDb.close();
+    }
+  },
+});
+
+export async function executePurgeCompletedCapturePayloads(
+  spaceDb: SpaceDb,
+  olderThanDays: number = DEFAULT_CAPTURE_PURGE_DAYS,
+): Promise<{ readonly purgedCount: number }> {
+  const rows = await spaceDb.client`
+    select private.purge_completed_capture_payloads(${olderThanDays}::integer) as purged_count
+  `;
+  const parsed = z.array(SqlPurgedCountSchema).parse(Array.from(rows));
+  return { purgedCount: parsed[0]?.purged_count ?? 0 };
+}
+
+export const purgeCompletedCapturePayloadsTask = schedules.task({
+  id: "capture.purge_completed_payloads",
+  cron: "0 3 * * *",
+  queue: almetiaDbQueue,
+  run: async () => {
+    const databaseUrl = process.env.DATABASE_URL;
+    if (databaseUrl === undefined || databaseUrl.trim().length === 0) {
+      throw new Error(
+        "DATABASE_URL is required for capture.purge_completed_payloads task",
+      );
+    }
+    const spaceDb = bootSpaceDb({ connectionString: databaseUrl, max: 2 });
+    try {
+      const result = await executePurgeCompletedCapturePayloads(
+        spaceDb,
+        DEFAULT_CAPTURE_PURGE_DAYS,
+      );
+      logInfo("task.capture.purge_completed_payloads.done", {
+        purgedCount: result.purgedCount,
+      });
+      return result;
+    } finally {
+      await spaceDb.close();
+    }
+  },
+});

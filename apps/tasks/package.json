@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./captures": "./src/trigger/captures.ts",
     "./documents": "./src/trigger/documents.ts"
   },
   "scripts": {
@@ -14,11 +15,13 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@almetia/connectors": "workspace:*",
     "@almetia/db": "workspace:*",
     "@almetia/domain-ai": "workspace:*",
     "@almetia/domain-ingestion": "workspace:*",
     "@almetia/jobs": "workspace:*",
     "@almetia/logger": "workspace:*",
+    "@almetia/schemas": "workspace:*",
     "@trigger.dev/sdk": "catalog:",
     "drizzle-orm": "catalog:",
     "effect": "catalog:",

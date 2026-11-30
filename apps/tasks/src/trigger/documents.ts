@@ -1,6 +1,7 @@
 import {
   type AlmetiaDb,
   bootSpaceDb,
+  captureEvents,
   documents,
   documentSnapshots,
   type SpaceDb,
@@ -95,6 +96,65 @@ export interface CacheDocumentPayload {
 export interface CacheDocumentDeps {
   readonly spaceDb: SpaceDb;
   readonly webFetchLayer?: Layer.Layer<WebFetchService>;
+}
+
+async function syncLinkedCaptureEvents(
+  tx: AlmetiaDb,
+  spaceId: string,
+  documentId: string,
+  outcome:
+    | { readonly kind: "completed" }
+    | {
+        readonly kind: "failed";
+        readonly errorCode: string;
+        readonly errorMessage: string;
+      },
+): Promise<void> {
+  const linked = await tx
+    .select({
+      id: captureEvents.id,
+      claimToken: captureEvents.claimToken,
+      resolvedToInbox: captureEvents.resolvedToInbox,
+    })
+    .from(captureEvents)
+    .where(
+      and(
+        eq(captureEvents.spaceId, spaceId),
+        eq(captureEvents.resultDocumentId, documentId),
+        eq(captureEvents.state, "processing"),
+        isNotNull(captureEvents.claimToken),
+      ),
+    );
+
+  for (const row of linked) {
+    if (row.claimToken === null) continue;
+    if (outcome.kind === "completed") {
+      await tx.execute(sql`
+        select id from public.complete_capture_event(
+          ${spaceId}::uuid,
+          ${row.id}::uuid,
+          ${row.claimToken}::uuid,
+          ${documentId}::uuid,
+          null::uuid,
+          null::uuid,
+          ${row.resolvedToInbox}::boolean,
+          false::boolean
+        )
+      `);
+    } else {
+      await tx.execute(sql`
+        select id from public.fail_capture_event(
+          ${spaceId}::uuid,
+          ${row.id}::uuid,
+          ${row.claimToken}::uuid,
+          ${outcome.errorCode}::text,
+          ${outcome.errorMessage}::text,
+          ${row.resolvedToInbox}::boolean,
+          false::boolean
+        )
+      `);
+    }
+  }
 }
 
 async function lookupSpaceOwnerId(
@@ -424,6 +484,12 @@ export async function executeCacheDocumentUrl(
             claim.attempts,
           );
         }
+        const errorCode = fetchError.split(":")[0]?.trim() || fetchError;
+        await syncLinkedCaptureEvents(tx, payload.spaceId, payload.documentId, {
+          kind: "failed",
+          errorCode,
+          errorMessage: fetchError,
+        });
         return {
           status: "failed",
           documentId: payload.documentId,
@@ -504,6 +570,10 @@ export async function executeCacheDocumentUrl(
     if (snap === undefined) {
       throw new Error("Failed to persist document snapshot");
     }
+
+    await syncLinkedCaptureEvents(tx, payload.spaceId, payload.documentId, {
+      kind: "completed",
+    });
 
     return {
       outcome: {
