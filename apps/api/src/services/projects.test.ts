@@ -492,4 +492,52 @@ describe("Projects service", () => {
       expect(activeMemberships).toEqual([]);
     }
   });
+
+  test("inserts concurrent opposite-order addProjectItems batches deterministically without deadlocks", async () => {
+    for (let i = 0; i < 20; i += 1) {
+      const created = await withSpaceTransaction(
+        spaceDb,
+        { userId: USER_A, role: "authenticated" },
+        (tx) =>
+          createProject(tx, spaceAId, {
+            name: `Order Race Project ${i}`,
+            descriptionMarkdown: "",
+          }),
+      );
+      expect(created.kind).toBe("ok");
+      if (created.kind !== "ok") return;
+      const projectId = created.value.id;
+
+      const forward: readonly {
+        readonly kind: "document";
+        readonly documentId: string;
+      }[] = [{ kind: "document", documentId: docAId }];
+      const batchA = [
+        ...forward,
+        { kind: "highlight" as const, highlightId: hlInheritedId },
+        { kind: "highlight" as const, highlightId: hlExplicitOnlyId },
+        { kind: "note" as const, noteId: noteAId },
+      ];
+      const batchB = [...batchA].reverse();
+
+      const [resA, resB] = await Promise.all([
+        withSpaceTransaction(
+          spaceDb,
+          { userId: USER_A, role: "authenticated" },
+          (tx) => addProjectItems(tx, spaceAId, { projectId, items: batchA }),
+        ),
+        withSpaceTransaction(
+          spaceDb,
+          { userId: USER_A, role: "authenticated" },
+          (tx) => addProjectItems(tx, spaceAId, { projectId, items: batchB }),
+        ),
+      ]);
+
+      expect(resA.kind).toBe("ok");
+      expect(resB.kind).toBe("ok");
+      if (resA.kind === "ok" && resB.kind === "ok") {
+        expect(resA.value.addedCount + resB.value.addedCount).toBe(4);
+      }
+    }
+  });
 });

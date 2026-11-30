@@ -139,6 +139,13 @@ function deduplicateSubjects(items: readonly ItemSubject[]): ItemSubject[] {
     seen.add(key);
     unique.push(item);
   }
+  unique.sort((left, right) => {
+    const leftKey = subjectKey(left);
+    const rightKey = subjectKey(right);
+    if (leftKey < rightKey) return -1;
+    if (leftKey > rightKey) return 1;
+    return 0;
+  });
   return unique;
 }
 
