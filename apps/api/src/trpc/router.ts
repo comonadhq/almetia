@@ -82,7 +82,9 @@ import {
   getCapturedNoteById,
   getSpaceCaptureEvent,
   listSpaceCaptureEvents,
+  type ReclaimedDocumentCapture,
   reclaimFailedCaptureEvent,
+  reclaimFailedCapturesForDocumentInTx,
   recordCaptureEvent,
   retryCaptureEvent,
   runFencedCaptureLinkMutation,
@@ -1648,6 +1650,7 @@ export const appRouter = createTRPCRouter({
           | {
               readonly kind: "reset";
               readonly document: CanonicalUrlDocumentRow;
+              readonly reclaimedCaptures: readonly ReclaimedDocumentCapture[];
             };
 
         const layer = makeSpaceDbLayer(ctx.spaceDb);
@@ -1662,9 +1665,16 @@ export const appRouter = createTRPCRouter({
                   input.documentId,
                 );
                 if (updated !== undefined) {
+                  const reclaimedCaptures =
+                    await reclaimFailedCapturesForDocumentInTx(
+                      tx,
+                      ctx.principal.spaceId,
+                      updated.id,
+                    );
                   return {
                     kind: "reset",
                     document: updated,
+                    reclaimedCaptures,
                   };
                 }
 
@@ -1752,6 +1762,20 @@ export const appRouter = createTRPCRouter({
               outcome.document,
               dispatched.error,
             );
+            const actor = {
+              userId: ctx.principal.userId,
+              spaceId: ctx.principal.spaceId,
+            };
+            for (const reclaimed of outcome.reclaimedCaptures) {
+              await transitionCaptureEvent(ctx.spaceDb, actor, {
+                kind: "fail",
+                eventId: reclaimed.eventId,
+                claimToken: reclaimed.claimToken,
+                errorCode: "dispatch_failed",
+                errorMessage: dispatched.error,
+                resolvedToInbox: reclaimed.resolvedToInbox,
+              });
+            }
             return {
               document: toRetryDocumentView(failedDoc),
               jobQueued: false,

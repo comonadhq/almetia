@@ -2401,4 +2401,119 @@ describe("pilot-m3 B08 Capture Events end-to-end journey", () => {
     expect(retryLeakedItems).toHaveLength(0);
     expect(jobTransport.runs.length).toBe(jobsBeforeRetry);
   });
+
+  test("reclaims linked failed Capture Events during documents.retryCache so successful caching completes them without reviving discarded captures", async () => {
+    const authHeaders = {
+      "content-type": "application/json",
+      authorization: `Bearer ${jwtA}`,
+    };
+    const uniq = Date.now();
+    const url = `https://example.com/retry-cache-reconcile-${uniq}`;
+
+    const saveRes = await app.request("/v1/documents/save-url", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        url,
+        title: "Retry Cache Target",
+        idempotencyKey: `retry-cache-primary-${uniq}`,
+      }),
+    });
+    expect(saveRes.status).toBe(200);
+    const saved = SaveUrlResponseSchema.parse(await saveRes.json());
+
+    const failingFetchLayer = Layer.succeed(WebFetchService, {
+      fetchHtml: () =>
+        Promise.reject(
+          new IngestionError({
+            url,
+            stage: "fetch",
+            code: "network_error",
+            message: "Origin 502 before retryCache",
+          }),
+        ),
+    });
+    const succeedingFetchLayer = Layer.succeed(WebFetchService, {
+      fetchHtml: () =>
+        Promise.resolve(
+          "<html><head><title>Recovered via retryCache</title></head><body><article><h1>Recovered via retryCache</h1><p>Content recovered cleanly.</p></article></body></html>",
+        ),
+    });
+
+    await executeCacheDocumentUrl(
+      { spaceId: spaceAId, documentId: saved.document.id },
+      { spaceDb, webFetchLayer: failingFetchLayer },
+    );
+
+    const [failedBefore] = await spaceDb.db
+      .select({ state: captureEvents.state })
+      .from(captureEvents)
+      .where(eq(captureEvents.id, saved.captureEventId))
+      .limit(1);
+    expect(failedBefore?.state).toBe("failed");
+
+    const discardedCaptureRes = await app.request("/v1/documents/save-url", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        url,
+        title: "Retry Cache Target Discarded Duplicate",
+        idempotencyKey: `retry-cache-discarded-${uniq}`,
+      }),
+    });
+    expect(discardedCaptureRes.status).toBe(200);
+    const discardedSaved = SaveUrlResponseSchema.parse(
+      await discardedCaptureRes.json(),
+    );
+    const discardRes = await app.request("/v1/captures/discard", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ id: discardedSaved.captureEventId }),
+    });
+    expect(discardRes.status).toBe(200);
+
+    await executeCacheDocumentUrl(
+      { spaceId: spaceAId, documentId: saved.document.id },
+      { spaceDb, webFetchLayer: failingFetchLayer },
+    );
+
+    const retryCacheRes = await app.request("/v1/documents/retry-cache", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ documentId: saved.document.id }),
+    });
+    expect(retryCacheRes.status).toBe(200);
+
+    const [reclaimedMid] = await spaceDb.db
+      .select({ state: captureEvents.state })
+      .from(captureEvents)
+      .where(eq(captureEvents.id, saved.captureEventId))
+      .limit(1);
+    expect(reclaimedMid?.state).toBe("processing");
+
+    await executeCacheDocumentUrl(
+      { spaceId: spaceAId, documentId: saved.document.id },
+      { spaceDb, webFetchLayer: succeedingFetchLayer },
+    );
+
+    const [completedAfter] = await spaceDb.db
+      .select({
+        state: captureEvents.state,
+        completedAt: captureEvents.completedAt,
+        errorCode: captureEvents.errorCode,
+      })
+      .from(captureEvents)
+      .where(eq(captureEvents.id, saved.captureEventId))
+      .limit(1);
+    expect(completedAfter?.state).toBe("completed");
+    expect(completedAfter?.completedAt).not.toBeNull();
+    expect(completedAfter?.errorCode).toBeNull();
+
+    const [discardedAfter] = await spaceDb.db
+      .select({ state: captureEvents.state })
+      .from(captureEvents)
+      .where(eq(captureEvents.id, discardedSaved.captureEventId))
+      .limit(1);
+    expect(discardedAfter?.state).toBe("discarded");
+  });
 });

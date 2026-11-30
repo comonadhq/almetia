@@ -906,6 +906,61 @@ export async function getSpaceCaptureEvent(
   );
 }
 
+export interface ReclaimedDocumentCapture {
+  readonly eventId: string;
+  readonly claimToken: string;
+  readonly resolvedToInbox: boolean;
+}
+
+export async function reclaimFailedCapturesForDocumentInTx(
+  tx: AlmetiaDb,
+  spaceId: string,
+  documentId: string,
+  leaseSeconds = DEFAULT_CAPTURE_LEASE_SECONDS,
+): Promise<readonly ReclaimedDocumentCapture[]> {
+  const failedRows = await tx
+    .select({
+      id: captureEvents.id,
+      retryCount: captureEvents.retryCount,
+    })
+    .from(captureEvents)
+    .where(
+      and(
+        eq(captureEvents.spaceId, spaceId),
+        eq(captureEvents.resultDocumentId, documentId),
+        eq(captureEvents.state, "failed"),
+      ),
+    );
+
+  const reclaimed: ReclaimedDocumentCapture[] = [];
+  for (const row of failedRows) {
+    const claimToken = randomUUID();
+    const maxRetries = Math.max(
+      DEFAULT_CAPTURE_MAX_RETRIES,
+      row.retryCount + 1,
+    );
+    const raw = await tx.execute(sql`
+      select ${SQL_CAPTURE_COLUMNS}
+      from public.claim_capture_retry(
+        ${spaceId}::uuid,
+        ${row.id}::uuid,
+        ${claimToken}::uuid,
+        ${maxRetries}::integer,
+        ${leaseSeconds}::integer
+      )
+    `);
+    const claimed = z.array(SqlCaptureRowSchema).parse(Array.from(raw))[0];
+    if (claimed !== undefined) {
+      reclaimed.push({
+        eventId: claimed.id,
+        claimToken,
+        resolvedToInbox: claimed.resolved_to_inbox,
+      });
+    }
+  }
+  return reclaimed;
+}
+
 export async function reclaimFailedCaptureEvent(
   spaceDb: SpaceDb,
   actor: CaptureActor,
