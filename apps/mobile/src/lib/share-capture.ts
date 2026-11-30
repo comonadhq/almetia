@@ -6,6 +6,7 @@ import {
   type SyncFetch,
 } from "@almetia/sqlite-sync";
 import { z } from "zod";
+import { isTrustedOfflineCache } from "./mobile-space-view";
 
 export type MobileFetch = SyncFetch;
 
@@ -77,6 +78,12 @@ export type ShareCaptureResult =
       readonly reason: string;
     }
   | {
+      readonly mode: "space_switch_required";
+      readonly url: string;
+      readonly reason: string;
+      readonly spaceSwitchRequired: true;
+    }
+  | {
       readonly mode: "failed";
       readonly url: string;
       readonly reason: string;
@@ -87,9 +94,62 @@ export interface SaveShareOptions {
   readonly store: LocalSpaceStore;
   readonly apiBaseUrl: string;
   readonly authToken: string;
+  readonly userId?: string | null;
   readonly spaceId?: string;
   readonly nowIso?: string;
   readonly fetchFn?: MobileFetch;
+}
+
+const SPACE_SWITCH_REQUIRED_REASON =
+  "Open Library and finish switching Spaces before saving offline.";
+
+type OfflineShareTarget =
+  | { readonly kind: "allowed"; readonly spaceId: string }
+  | { readonly kind: "space_switch_required" };
+
+function resolveOfflineShareTarget(
+  options: Pick<SaveShareOptions, "store" | "spaceId" | "userId">,
+): OfflineShareTarget {
+  const cachedSpace = options.store.resolveCachedSpace();
+  switch (cachedSpace.kind) {
+    case "ambiguous":
+    case "unowned_data":
+      return { kind: "space_switch_required" };
+    case "empty":
+      return { kind: "allowed", spaceId: options.spaceId ?? "" };
+    case "assigned": {
+      const hasUserId =
+        options.userId !== undefined &&
+        options.userId !== null &&
+        options.userId.length > 0;
+      if (hasUserId) {
+        if (!isTrustedOfflineCache(options.store, options.userId ?? null)) {
+          return { kind: "space_switch_required" };
+        }
+        if (
+          options.spaceId !== undefined &&
+          options.spaceId.length > 0 &&
+          options.spaceId !== cachedSpace.spaceId
+        ) {
+          return { kind: "space_switch_required" };
+        }
+        return { kind: "allowed", spaceId: cachedSpace.spaceId };
+      }
+      if (
+        options.userId === undefined &&
+        options.spaceId !== undefined &&
+        options.spaceId.length > 0 &&
+        options.spaceId === cachedSpace.spaceId
+      ) {
+        return { kind: "allowed", spaceId: options.spaceId };
+      }
+      return { kind: "space_switch_required" };
+    }
+    default: {
+      const unhandled: never = cachedSpace;
+      return unhandled;
+    }
+  }
 }
 
 export async function saveShare(
@@ -102,7 +162,6 @@ export async function saveShare(
   const fetchFn: MobileFetch =
     options.fetchFn ?? ((url, init) => fetch(url, init));
   const base = options.apiBaseUrl.replace(/\/$/, "");
-  const spaceId = options.spaceId ?? options.store.getActiveSpaceId() ?? "";
   const nowIso = options.nowIso ?? new Date().toISOString();
   const outboxId = `url:${extracted.url}`;
   const outboxPayload = {
@@ -134,9 +193,40 @@ export async function saveShare(
 
     const reason = await readResponseReason(resp);
     const action = classifyOutboxReply(resp.status, reason);
+    const offlineTarget = resolveOfflineShareTarget(options);
+
+    if (offlineTarget.kind === "space_switch_required") {
+      switch (action.kind) {
+        case "succeeded":
+          return { mode: "uploaded", url: extracted.url };
+        case "failed":
+          return {
+            mode: "failed",
+            url: extracted.url,
+            reason: action.reason,
+          };
+        case "auth_required":
+          return {
+            mode: "sign_in_required",
+            url: extracted.url,
+            reason: action.reason,
+          };
+        case "retry_backoff":
+          return {
+            mode: "space_switch_required",
+            url: extracted.url,
+            reason: SPACE_SWITCH_REQUIRED_REASON,
+            spaceSwitchRequired: true,
+          };
+        default: {
+          const unhandled: never = action;
+          return unhandled;
+        }
+      }
+    }
 
     options.store.enqueueOutbox(outboxId, "save_url", outboxPayload, {
-      spaceId,
+      spaceId: offlineTarget.spaceId,
       createdAtIso: nowIso,
     });
 
@@ -178,8 +268,17 @@ export async function saveShare(
       }
     }
   } catch {
+    const offlineTarget = resolveOfflineShareTarget(options);
+    if (offlineTarget.kind === "space_switch_required") {
+      return {
+        mode: "space_switch_required",
+        url: extracted.url,
+        reason: SPACE_SWITCH_REQUIRED_REASON,
+        spaceSwitchRequired: true,
+      };
+    }
     options.store.enqueueOutbox(outboxId, "save_url", outboxPayload, {
-      spaceId,
+      spaceId: offlineTarget.spaceId,
       createdAtIso: nowIso,
     });
     return { mode: "queued_offline", url: extracted.url };

@@ -1337,4 +1337,172 @@ describe("@almetia/mobile offline sync, share capture, and widget props", () => 
 
     store.close();
   });
+
+  test("blocks offline share capture when Space switch is unresolved so User B never queues into Space A", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceOwner("space-a", "user-a");
+    store.enqueueOutbox(
+      "pending-a-only",
+      "save_url",
+      { url: "https://almetia.com/user-a-pending" },
+      { spaceId: "space-a", createdAtIso: "2026-11-30T00:01:00.000Z" },
+    );
+
+    const cancelledSwitch = await syncMobileSpace({
+      store,
+      userId: "user-b",
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-b",
+      nowIso: "2026-11-30T02:00:00.000Z",
+      confirmPendingChanges: () => false,
+      fetchFn: async (url) => {
+        if (url.endsWith("/v1/space/me")) {
+          return new Response(JSON.stringify({ id: "space-b" }), {
+            status: 200,
+          });
+        }
+        return new Response("unexpected", { status: 500 });
+      },
+    });
+    expect(cancelledSwitch.cancelled).toBe(true);
+    expect(cancelledSwitch.pendingSpaceSwitchCount).toBe(1);
+
+    const offlineShareB = await saveShare({
+      rawText: "User B secret https://almetia.com/user-b-secret",
+      store,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-b",
+      userId: "user-b",
+      nowIso: "2026-11-30T02:05:00.000Z",
+      fetchFn: async () => {
+        throw new Error("Network offline");
+      },
+    });
+    expect(offlineShareB).toEqual({
+      mode: "space_switch_required",
+      url: "https://almetia.com/user-b-secret",
+      reason: "Open Library and finish switching Spaces before saving offline.",
+      spaceSwitchRequired: true,
+    });
+    expect(store.listOutbox().map((item) => item.id)).toEqual([
+      "pending-a-only",
+    ]);
+
+    const transient503ShareB = await saveShare({
+      rawText: "User B retry https://almetia.com/user-b-503",
+      store,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-b",
+      userId: "user-b",
+      nowIso: "2026-11-30T02:06:00.000Z",
+      fetchFn: async () =>
+        new Response(JSON.stringify({ message: "Unavailable" }), {
+          status: 503,
+        }),
+    });
+    expect(transient503ShareB.mode).toBe("space_switch_required");
+    expect(store.listOutbox().map((item) => item.id)).toEqual([
+      "pending-a-only",
+    ]);
+
+    const untrustedWithoutUserId = await saveShare({
+      rawText: "No userId https://almetia.com/user-b-no-id",
+      store,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-b",
+      nowIso: "2026-11-30T02:07:00.000Z",
+      fetchFn: async () => {
+        throw new Error("Network offline");
+      },
+    });
+    expect(untrustedWithoutUserId.mode).toBe("space_switch_required");
+    expect(store.listOutbox().map((item) => item.id)).toEqual([
+      "pending-a-only",
+    ]);
+
+    const onlineUploadB = await saveShare({
+      rawText: "Online B https://almetia.com/user-b-online",
+      store,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-b",
+      userId: "user-b",
+      nowIso: "2026-11-30T02:08:00.000Z",
+      fetchFn: async () =>
+        new Response(JSON.stringify({ document: { id: "doc-b-online" } }), {
+          status: 200,
+        }),
+    });
+    expect(onlineUploadB).toEqual({
+      mode: "uploaded",
+      url: "https://almetia.com/user-b-online",
+      documentId: "doc-b-online",
+    });
+    expect(store.listOutbox().map((item) => item.id)).toEqual([
+      "pending-a-only",
+    ]);
+
+    const UrlPayloadSchema = z.object({ url: z.string() });
+    const urlsSentUnderUserA: string[] = [];
+    const userASync = await syncMobileSpace({
+      store,
+      userId: "user-a",
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-a",
+      nowIso: "2026-11-30T02:10:00.000Z",
+      fetchFn: async (url, init) => {
+        if (url.endsWith("/v1/space/me")) {
+          return new Response(JSON.stringify({ id: "space-a" }), {
+            status: 200,
+          });
+        }
+        if (url.includes("/v1/documents/save-url")) {
+          const parsed =
+            typeof init?.body === "string"
+              ? UrlPayloadSchema.parse(JSON.parse(init.body))
+              : { url: "" };
+          urlsSentUnderUserA.push(parsed.url);
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        return new Response(
+          JSON.stringify({
+            cursorXid: 1,
+            cursorSeq: 1,
+            nextCursor: { xid: 1, seq: 1 },
+            hasMore: false,
+            documents: [],
+            snapshots: [],
+            highlights: [],
+            recallCards: [],
+            notes: [],
+          }),
+          { status: 200 },
+        );
+      },
+    });
+    expect(userASync.flushedCount).toBe(1);
+    expect(urlsSentUnderUserA).toEqual(["https://almetia.com/user-a-pending"]);
+
+    const verifiedOfflineShareA = await saveShare({
+      rawText: "Verified A https://almetia.com/user-a-offline",
+      store,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-a",
+      userId: "user-a",
+      nowIso: "2026-11-30T02:12:00.000Z",
+      fetchFn: async () => {
+        throw new Error("Network offline");
+      },
+    });
+    expect(verifiedOfflineShareA).toEqual({
+      mode: "queued_offline",
+      url: "https://almetia.com/user-a-offline",
+    });
+    expect(
+      store.getOutboxItem("url:https://almetia.com/user-a-offline")?.space_id,
+    ).toBe("space-a");
+
+    store.close();
+  });
 });
