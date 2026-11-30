@@ -24,6 +24,12 @@
   --color-fd-ring: var(--ds-focus-color);
 }
 
+@theme inline {
+  --font-sans: var(--ds-font-sans);
+  --font-mono: var(--ds-font-mono);
+  --font-serif: var(--ds-font-serif);
+}
+
 @layer base {
   body {
     font-family: var(--ds-font-sans);
