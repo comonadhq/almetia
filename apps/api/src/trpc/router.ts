@@ -839,50 +839,62 @@ export const appRouter = createTRPCRouter({
                   )
                   .orderBy(desc(highlights.createdAt));
 
-                const projectRows = await tx
-                  .select({
-                    id: projects.id,
-                    name: projects.name,
-                    status: projects.status,
-                  })
-                  .from(projectItems)
-                  .innerJoin(
-                    projects,
-                    and(
-                      eq(projects.id, projectItems.projectId),
-                      eq(projects.spaceId, projectItems.spaceId),
-                      isNull(projects.deletedAt),
-                    ),
-                  )
-                  .where(
-                    and(
-                      eq(projectItems.spaceId, ctx.principal.spaceId),
-                      eq(projectItems.documentId, doc.id),
-                      isNull(projectItems.deletedAt),
-                    ),
-                  )
-                  .orderBy(desc(projects.updatedAt));
-
-                const assignedProjectsById = new Map<
-                  string,
-                  {
-                    readonly id: string;
-                    readonly name: string;
-                    readonly status: "active" | "archived";
-                  }
-                >();
-                for (const row of projectRows) {
-                  if (!assignedProjectsById.has(row.id)) {
-                    assignedProjectsById.set(row.id, {
-                      id: row.id,
-                      name: row.name,
-                      status: row.status === "archived" ? "archived" : "active",
-                    });
-                  }
-                }
-                const assignedProjects = Array.from(
-                  assignedProjectsById.values(),
+                const canReadProjects = principalHasScope(
+                  ctx.principal,
+                  "projects:read",
                 );
+                let assignedProjects:
+                  | {
+                      readonly id: string;
+                      readonly name: string;
+                      readonly status: "active" | "archived";
+                    }[]
+                  | undefined;
+                if (canReadProjects) {
+                  const projectRows = await tx
+                    .select({
+                      id: projects.id,
+                      name: projects.name,
+                      status: projects.status,
+                    })
+                    .from(projectItems)
+                    .innerJoin(
+                      projects,
+                      and(
+                        eq(projects.id, projectItems.projectId),
+                        eq(projects.spaceId, projectItems.spaceId),
+                        isNull(projects.deletedAt),
+                      ),
+                    )
+                    .where(
+                      and(
+                        eq(projectItems.spaceId, ctx.principal.spaceId),
+                        eq(projectItems.documentId, doc.id),
+                        isNull(projectItems.deletedAt),
+                      ),
+                    )
+                    .orderBy(desc(projects.updatedAt));
+
+                  const assignedProjectsById = new Map<
+                    string,
+                    {
+                      readonly id: string;
+                      readonly name: string;
+                      readonly status: "active" | "archived";
+                    }
+                  >();
+                  for (const row of projectRows) {
+                    if (!assignedProjectsById.has(row.id)) {
+                      assignedProjectsById.set(row.id, {
+                        id: row.id,
+                        name: row.name,
+                        status:
+                          row.status === "archived" ? "archived" : "active",
+                      });
+                    }
+                  }
+                  assignedProjects = Array.from(assignedProjectsById.values());
+                }
 
                 const latestSnap = snapRows[0] ?? null;
                 return {
@@ -926,8 +938,12 @@ export const appRouter = createTRPCRouter({
                       createdAt: h.createdAt.toISOString(),
                     };
                   }),
-                  projectIds: assignedProjects.map((row) => row.id),
-                  projects: assignedProjects,
+                  ...(assignedProjects !== undefined
+                    ? {
+                        projectIds: assignedProjects.map((row) => row.id),
+                        projects: assignedProjects,
+                      }
+                    : {}),
                 };
               }),
           ),

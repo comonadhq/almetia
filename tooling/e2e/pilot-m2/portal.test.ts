@@ -1,10 +1,12 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { createApiApp } from "@almetia/api";
 import { bootSpaceDb, documents, type SpaceDb, spaces } from "@almetia/db";
 import { createInMemoryJobTransport } from "@almetia/jobs";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
+import { z } from "zod";
 import {
   addProjectItems,
   ApiClientError,
@@ -363,5 +365,112 @@ describe("pilot-m2 B07 Portal M2 end-to-end journey", () => {
       true,
     );
     expect(requestedPaths.some((path) => path.startsWith("/v1/"))).toBe(false);
+  });
+
+  test("documents.get gates Project memberships on projects:read scope across REST and tRPC", async () => {
+    const jwtClient = createApiClient({
+      baseUrl: "http://almetia.test",
+      token: jwt,
+      fetchFn: async (url, init) => app.request(new Request(url, init)),
+    });
+
+    const saved = await saveUrl(jwtClient, {
+      url: "https://example.com/m2-b07-pat-scope-doc",
+      title: "Scoped Document",
+    });
+    const docId = saved.document.id;
+    const project = await createProject(jwtClient, {
+      name: "Secret Scope Project",
+      descriptionMarkdown: "Must stay hidden without projects:read",
+    });
+    await addProjectItems(jwtClient, {
+      projectId: project.project.id,
+      items: [{ kind: "document", documentId: docId }],
+    });
+
+    const spaceRows = await spaceDb.db
+      .select({ id: spaces.id, ownerId: spaces.ownerId })
+      .from(spaces);
+    const spaceRow = spaceRows.find((row) => row.ownerId === PORTAL_USER);
+    if (spaceRow === undefined) {
+      throw new Error("Expected Space for B07 portal test user");
+    }
+
+    const patDocsOnly = `alm_pat_docs_only_${Date.now()}`;
+    const patDocsAndProjects = `alm_pat_docs_projects_${Date.now()}`;
+    const sha256Hex = (value: string) =>
+      createHash("sha256").update(value).digest("hex");
+
+    await spaceDb.client`
+      insert into private.api_tokens (space_id, name, token_hash, scopes)
+      values
+        (${spaceRow.id}, 'b07-docs-only', ${sha256Hex(patDocsOnly)}, ${["documents:read"]}),
+        (${spaceRow.id}, 'b07-docs-projects', ${sha256Hex(patDocsAndProjects)}, ${["documents:read", "projects:read"]})
+    `;
+
+    const restDocsOnlyRes = await app.fetch(
+      new Request(
+        `http://api.local/v1/documents/detail?documentId=${encodeURIComponent(docId)}`,
+        {
+          headers: { authorization: `Bearer ${patDocsOnly}` },
+        },
+      ),
+    );
+    expect(restDocsOnlyRes.status).toBe(200);
+    const restDocsOnlyBody = z
+      .record(z.string(), z.unknown())
+      .parse(await restDocsOnlyRes.json());
+    expect(restDocsOnlyBody.document).toBeDefined();
+    expect("projectIds" in restDocsOnlyBody).toBe(false);
+    expect("projects" in restDocsOnlyBody).toBe(false);
+
+    const trpcInput = encodeURIComponent(
+      JSON.stringify({ json: { documentId: docId } }),
+    );
+    const trpcDocsOnlyRes = await app.fetch(
+      new Request(`http://api.local/trpc/documents.get?input=${trpcInput}`, {
+        headers: { authorization: `Bearer ${patDocsOnly}` },
+      }),
+    );
+    expect(trpcDocsOnlyRes.status).toBe(200);
+    const trpcDocsOnlyJson = z
+      .object({
+        result: z.object({
+          data: z.object({ json: z.record(z.string(), z.unknown()) }),
+        }),
+      })
+      .parse(await trpcDocsOnlyRes.json());
+    expect("projectIds" in trpcDocsOnlyJson.result.data.json).toBe(false);
+    expect("projects" in trpcDocsOnlyJson.result.data.json).toBe(false);
+
+    const restBothRes = await app.fetch(
+      new Request(
+        `http://api.local/v1/documents/detail?documentId=${encodeURIComponent(docId)}`,
+        {
+          headers: { authorization: `Bearer ${patDocsAndProjects}` },
+        },
+      ),
+    );
+    expect(restBothRes.status).toBe(200);
+    const restBothBody = z
+      .object({
+        projectIds: z.array(z.string()),
+        projects: z.array(
+          z.object({
+            id: z.string(),
+            name: z.string(),
+            status: z.string(),
+          }),
+        ),
+      })
+      .parse(await restBothRes.json());
+    expect(restBothBody.projectIds).toEqual([project.project.id]);
+    expect(restBothBody.projects).toEqual([
+      {
+        id: project.project.id,
+        name: "Secret Scope Project",
+        status: "active",
+      },
+    ]);
   });
 });
