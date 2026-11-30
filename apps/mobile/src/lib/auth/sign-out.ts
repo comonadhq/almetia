@@ -16,6 +16,7 @@ export interface MobileSignOutParams {
   ) => Promise<boolean> | boolean;
   readonly force?: boolean;
   readonly signOutRemote?: () => Promise<void>;
+  readonly onRemoteSignOutError?: (error: unknown) => void;
   readonly unregisterBackgroundSync?: () => Promise<void>;
 }
 
@@ -49,11 +50,16 @@ export async function performMobileSignOut(
     }
   }
 
-  wipe(params.store);
-  await params.deleteLocalDatabaseFile?.();
-  await params.storage.clearAll();
-  await params.unregisterBackgroundSync?.();
-  await params.signOutRemote?.();
+  try {
+    await params.signOutRemote?.();
+  } catch (error) {
+    params.onRemoteSignOutError?.(error);
+  } finally {
+    wipe(params.store);
+    await params.deleteLocalDatabaseFile?.();
+    await params.storage.clearAll();
+    await params.unregisterBackgroundSync?.();
+  }
 
   return {
     status: "signed_out",

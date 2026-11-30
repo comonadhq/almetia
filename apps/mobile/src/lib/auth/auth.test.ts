@@ -244,4 +244,156 @@ describe("@almetia/mobile auth storage and callback helpers", () => {
 
     store.close();
   });
+
+  test("invokes signOutRemote while session token is still in storage and still wipes local data if remote revocation throws", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceId("space-a");
+    store.applyDelta({
+      cursorXid: 15,
+      cursorSeq: 1,
+      nextCursor: { xid: 15, seq: 1 },
+      hasMore: false,
+      documents: [
+        {
+          id: "doc-revoke-1",
+          spaceId: "space-a",
+          kind: "web",
+          title: "Revoke Test Doc",
+          author: null,
+          canonicalUrl: null,
+          readingStatus: "inbox",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 1,
+          syncXid: 15,
+          updatedAt: "2026-11-30T00:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+    });
+
+    const { backend, map } = createLimitEnforcingBackend(2048);
+    const storage = createChunkedSecureStorage(backend);
+    const liveSession = '{"access_token":"jwt-live"}';
+    await storage.setItem("sb-almetia-auth-token", liveSession);
+
+    const tokensSeenOnline: (string | null)[] = [];
+    let deletedFileCount = 0;
+    let unregisteredCount = 0;
+
+    const onlineResult = await performMobileSignOut({
+      store,
+      storage,
+      deleteLocalDatabaseFile: () => {
+        deletedFileCount += 1;
+      },
+      unregisterBackgroundSync: async () => {
+        unregisteredCount += 1;
+      },
+      signOutRemote: async () => {
+        tokensSeenOnline.push(await storage.getItem("sb-almetia-auth-token"));
+      },
+    });
+
+    expect(onlineResult).toEqual({
+      status: "signed_out",
+      discardedPendingCount: 0,
+      warned: false,
+    });
+    expect(tokensSeenOnline).toEqual([liveSession]);
+    expect(map.size).toBe(0);
+    expect(deletedFileCount).toBe(1);
+    expect(unregisteredCount).toBe(1);
+    expect(store.getTableRowCounts()).toEqual({
+      documents: 0,
+      documentSnapshots: 0,
+      highlights: 0,
+      recallCards: 0,
+      notes: 0,
+      syncMeta: 0,
+      syncOutbox: 0,
+    });
+
+    store.setActiveSpaceId("space-a");
+    store.applyDelta({
+      cursorXid: 16,
+      cursorSeq: 2,
+      nextCursor: { xid: 16, seq: 2 },
+      hasMore: false,
+      documents: [
+        {
+          id: "doc-revoke-2",
+          spaceId: "space-a",
+          kind: "web",
+          title: "Offline Revoke Doc",
+          author: null,
+          canonicalUrl: null,
+          readingStatus: "inbox",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 2,
+          syncXid: 16,
+          updatedAt: "2026-11-30T00:01:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+    });
+
+    const offlineSession = '{"access_token":"jwt-offline"}';
+    await storage.setItem("sb-almetia-auth-token", offlineSession);
+
+    const tokensSeenOffline: (string | null)[] = [];
+    const remoteErrors: unknown[] = [];
+    const offlineResult = await performMobileSignOut({
+      store,
+      storage,
+      deleteLocalDatabaseFile: () => {
+        deletedFileCount += 1;
+      },
+      unregisterBackgroundSync: async () => {
+        unregisteredCount += 1;
+      },
+      onRemoteSignOutError: (error) => {
+        remoteErrors.push(error);
+      },
+      signOutRemote: async () => {
+        tokensSeenOffline.push(await storage.getItem("sb-almetia-auth-token"));
+        throw new Error("Network offline");
+      },
+    });
+
+    expect(offlineResult).toEqual({
+      status: "signed_out",
+      discardedPendingCount: 0,
+      warned: false,
+    });
+    expect(tokensSeenOffline).toEqual([offlineSession]);
+    expect(remoteErrors.length).toBe(1);
+    expect(map.size).toBe(0);
+    expect(deletedFileCount).toBe(2);
+    expect(unregisteredCount).toBe(2);
+    expect(store.getTableRowCounts()).toEqual({
+      documents: 0,
+      documentSnapshots: 0,
+      highlights: 0,
+      recallCards: 0,
+      notes: 0,
+      syncMeta: 0,
+      syncOutbox: 0,
+    });
+
+    store.close();
+  });
 });
