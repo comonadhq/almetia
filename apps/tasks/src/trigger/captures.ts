@@ -516,6 +516,30 @@ async function persistReplayImportBatch(
       }
     }
 
+    let docBrainStatus: string = doc.brainStatus;
+    if (doc.highlights.length > 0) {
+      const activeDocLock = await tx
+        .select({
+          id: documents.id,
+          brainStatus: documents.brainStatus,
+        })
+        .from(documents)
+        .where(
+          and(
+            eq(documents.spaceId, spaceId),
+            eq(documents.id, documentId),
+            isNull(documents.deletedAt),
+          ),
+        )
+        .limit(1)
+        .for("share");
+      const lockedDoc = activeDocLock[0];
+      if (lockedDoc === undefined) {
+        continue;
+      }
+      docBrainStatus = lockedDoc.brainStatus;
+    }
+
     if (firstDocumentId === null) {
       firstDocumentId = documentId;
     }
@@ -568,18 +592,7 @@ async function persistReplayImportBatch(
     }
 
     if (newHighlightRows.length > 0) {
-      const docStateRows = await tx
-        .select({ brainStatus: documents.brainStatus })
-        .from(documents)
-        .where(
-          and(
-            eq(documents.spaceId, spaceId),
-            eq(documents.id, documentId),
-            isNull(documents.deletedAt),
-          ),
-        )
-        .limit(1);
-      const isEvergreen = docStateRows[0]?.brainStatus === "evergreen";
+      const isEvergreen = docBrainStatus === "evergreen";
       const hlEmbeddings = await embedTextsWithFallback(
         newHighlightRows.map((item) => item.chunkText),
       );

@@ -1236,4 +1236,98 @@ describe("apps/tasks capture replay, URL status sync, and 30-day purge", () => {
       .limit(1);
     expect(createdDoc?.fetchStatus).toBe("ready");
   });
+
+  test("locks matched Documents FOR SHARE before replaying imported Highlights so soft-deleted Documents receive no Highlights", async () => {
+    const claimToken = randomUUID();
+    const uniq = Date.now();
+    const asin = `B08DEL${String(uniq).slice(-4)}`;
+    const seeded = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const [existingBook] = await tx
+          .insert(documents)
+          .values({
+            spaceId,
+            kind: "book",
+            title: "Book Deleted Mid-Replay",
+            author: "Marcus Aurelius",
+            canonicalUrl: null,
+            asin,
+            externalId: `kindle:${asin}`,
+            readingStatus: "archived",
+            brainStatus: "evergreen",
+            fetchStatus: "ready",
+          })
+          .returning({ id: documents.id });
+        if (existingBook === undefined) {
+          throw new Error("Failed to seed book for delete race");
+        }
+
+        const annotationsHtml = `
+          <div id="kp-notebook-annotations">
+            <div class="a-row a-spacing-base">
+              <span id="annotationHighlightHeader">Yellow highlight | Location: 99</span>
+              <span id="highlight">Highlight must not attach to a soft-deleted book ${uniq}.</span>
+            </div>
+          </div>
+        `;
+        const inserted = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'kindle_cloud', ${`k-del-race-${uniq}`}, 'dkdel', ${JSON.stringify({ asin, title: "Book Deleted Mid-Replay", author: "Marcus Aurelius", annotationsHtml })}::jsonb)
+          returning id::text as id
+        `);
+        const eventId = String(Array.from(inserted)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${eventId}::uuid, ${claimToken}::uuid, 300)
+        `);
+        return { bookId: existingBook.id, eventId };
+      },
+    );
+
+    const holdStarted = Promise.withResolvers<void>();
+    const releaseDelete = Promise.withResolvers<void>();
+    const deleterPromise = spaceDb.client.begin(async (txSql) => {
+      await txSql`select id from public.documents where id = ${seeded.bookId}::uuid for update`;
+      holdStarted.resolve();
+      await releaseDelete.promise;
+      await txSql`update public.documents set deleted_at = now() where id = ${seeded.bookId}::uuid`;
+    });
+
+    await holdStarted.promise;
+
+    const replayPromise = executeCaptureReplay(
+      { spaceId, captureEventId: seeded.eventId, claimToken },
+      { spaceDb },
+    );
+
+    let sawBlockedWaiter = false;
+    try {
+      const deadline = Date.now() + 5_000;
+      while (Date.now() < deadline) {
+        const blocked = await spaceDb.client<{ readonly count: string }[]>`
+          select count(*)::text as count
+          from pg_locks l
+          where l.locktype = 'transactionid' and not l.granted
+        `;
+        if (Number(blocked[0]?.count ?? "0") > 0) {
+          sawBlockedWaiter = true;
+          break;
+        }
+        await Bun.sleep(15);
+      }
+    } finally {
+      releaseDelete.resolve();
+    }
+
+    await deleterPromise;
+    await replayPromise;
+
+    expect(sawBlockedWaiter).toBe(true);
+    const attached = await spaceDb.db
+      .select({ id: highlights.id })
+      .from(highlights)
+      .where(eq(highlights.documentId, seeded.bookId));
+    expect(attached).toHaveLength(0);
+  });
 });
