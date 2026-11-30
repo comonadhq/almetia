@@ -107,6 +107,22 @@ export async function retryFailedOutboxEntry(options: {
   return listFailedOutboxEntries(options.store, options.spaceId);
 }
 
+export interface FailedOutboxControlState {
+  readonly isRetrying: boolean;
+  readonly isDisabled: boolean;
+}
+
+export function getFailedOutboxControlState(
+  itemId: string,
+  busyId: string | null,
+  isSyncing = false,
+): FailedOutboxControlState {
+  return {
+    isRetrying: busyId === itemId,
+    isDisabled: busyId !== null || isSyncing,
+  };
+}
+
 export function discardFailedOutboxEntry(
   store: LocalSpaceStore,
   id: string,

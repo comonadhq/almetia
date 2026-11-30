@@ -1,9 +1,13 @@
 import { Pressable, StyleSheet, Text, View } from "react-native";
-import type { FailedOutboxEntry } from "@/lib/failed-outbox";
+import {
+  type FailedOutboxEntry,
+  getFailedOutboxControlState,
+} from "@/lib/failed-outbox";
 
 export interface FailedSyncBannerProps {
   readonly items: readonly FailedOutboxEntry[];
   readonly busyId: string | null;
+  readonly isSyncing?: boolean;
   readonly onRetry: (id: string) => void;
   readonly onDiscard: (id: string) => void;
 }
@@ -11,6 +15,7 @@ export interface FailedSyncBannerProps {
 export function FailedSyncBanner({
   items,
   busyId,
+  isSyncing = false,
   onRetry,
   onDiscard,
 }: FailedSyncBannerProps) {
@@ -24,7 +29,11 @@ export function FailedSyncBanner({
         {items.length} failed sync {items.length === 1 ? "change" : "changes"}
       </Text>
       {items.map((item) => {
-        const isBusy = busyId === item.id;
+        const { isRetrying, isDisabled } = getFailedOutboxControlState(
+          item.id,
+          busyId,
+          isSyncing,
+        );
         return (
           <View key={item.id} style={styles.itemCard}>
             <Text style={styles.itemLabel}>{item.label}</Text>
@@ -36,17 +45,23 @@ export function FailedSyncBanner({
             <Text style={styles.itemReason}>{item.reason}</Text>
             <View style={styles.actions}>
               <Pressable
-                style={[styles.retryButton, isBusy && styles.disabledButton]}
-                disabled={isBusy}
+                style={[
+                  styles.retryButton,
+                  isDisabled && styles.disabledButton,
+                ]}
+                disabled={isDisabled}
                 onPress={() => onRetry(item.id)}
               >
                 <Text style={styles.retryText}>
-                  {isBusy ? "Retrying..." : "Retry"}
+                  {isRetrying ? "Retrying..." : "Retry"}
                 </Text>
               </Pressable>
               <Pressable
-                style={[styles.discardButton, isBusy && styles.disabledButton]}
-                disabled={isBusy}
+                style={[
+                  styles.discardButton,
+                  isDisabled && styles.disabledButton,
+                ]}
+                disabled={isDisabled}
                 onPress={() => onDiscard(item.id)}
               >
                 <Text style={styles.discardText}>Discard</Text>

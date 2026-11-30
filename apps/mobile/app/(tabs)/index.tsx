@@ -1,5 +1,5 @@
 import { Link, useFocusEffect } from "expo-router";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   FlatList,
   Pressable,
@@ -41,6 +41,7 @@ export default function LibraryScreen() {
   const [busyOutboxId, setBusyOutboxId] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
+  const retryInFlightRef = useRef(false);
 
   const reload = useCallback(() => {
     const store = getMobileSpaceStore();
@@ -78,6 +79,8 @@ export default function LibraryScreen() {
 
   const handleRetryFailed = useCallback(
     async (id: string) => {
+      if (retryInFlightRef.current) return;
+      retryInFlightRef.current = true;
       setBusyOutboxId(id);
       setSyncError(null);
       try {
@@ -93,6 +96,7 @@ export default function LibraryScreen() {
         setSyncError(err instanceof Error ? err.message : "Retry failed");
         reload();
       } finally {
+        retryInFlightRef.current = false;
         setBusyOutboxId(null);
       }
     },
@@ -100,6 +104,7 @@ export default function LibraryScreen() {
   );
 
   const handleDiscardFailed = useCallback((id: string) => {
+    if (retryInFlightRef.current) return;
     const store = getMobileSpaceStore();
     setFailedItems(discardFailedOutboxEntry(store, id));
   }, []);
@@ -133,6 +138,7 @@ export default function LibraryScreen() {
           <FailedSyncBanner
             items={failedItems}
             busyId={busyOutboxId}
+            isSyncing={refreshing}
             onRetry={(id) => void handleRetryFailed(id)}
             onDiscard={handleDiscardFailed}
           />

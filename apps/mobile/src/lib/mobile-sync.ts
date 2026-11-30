@@ -95,13 +95,18 @@ export function queueOfflineReview(
   );
 }
 
-export async function flushOutbox(
-  options: MobileSyncOptions,
-): Promise<OutboxReport> {
-  return flushSyncOutbox(options);
+let syncQueueTail: Promise<void> = Promise.resolve();
+
+function serializeMobileSync<T>(operation: () => Promise<T>): Promise<T> {
+  const next = syncQueueTail.then(operation, operation);
+  syncQueueTail = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  return next;
 }
 
-export async function pullMobileDelta(options: MobileSyncOptions): Promise<{
+async function pullMobileDeltaUnlocked(options: MobileSyncOptions): Promise<{
   readonly stats: SyncCursorState;
   readonly widgetProps: DailyRecallWidgetProps;
   readonly pagesPulled: number;
@@ -116,11 +121,11 @@ export async function pullMobileDelta(options: MobileSyncOptions): Promise<{
   };
 }
 
-export async function syncMobileSpace(
+async function syncMobileSpaceUnlocked(
   options: MobileSyncOptions,
 ): Promise<MobileSyncResult> {
-  const flushed = await flushOutbox(options);
-  const pulled = await pullMobileDelta(options);
+  const flushed = await flushSyncOutbox(options);
+  const pulled = await pullMobileDeltaUnlocked(options);
   return {
     flushedCount: flushed.flushedCount,
     failedCount: flushed.failedCount,
@@ -129,4 +134,24 @@ export async function syncMobileSpace(
     stats: pulled.stats,
     widgetProps: pulled.widgetProps,
   };
+}
+
+export async function flushOutbox(
+  options: MobileSyncOptions,
+): Promise<OutboxReport> {
+  return serializeMobileSync(() => flushSyncOutbox(options));
+}
+
+export async function pullMobileDelta(options: MobileSyncOptions): Promise<{
+  readonly stats: SyncCursorState;
+  readonly widgetProps: DailyRecallWidgetProps;
+  readonly pagesPulled: number;
+}> {
+  return serializeMobileSync(() => pullMobileDeltaUnlocked(options));
+}
+
+export async function syncMobileSpace(
+  options: MobileSyncOptions,
+): Promise<MobileSyncResult> {
+  return serializeMobileSync(() => syncMobileSpaceUnlocked(options));
 }
