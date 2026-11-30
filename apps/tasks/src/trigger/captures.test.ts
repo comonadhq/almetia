@@ -1715,4 +1715,110 @@ describe("apps/tasks capture replay, URL status sync, and 30-day purge", () => {
       .digest("hex");
     expect(rowA?.contentHash).toBe(expectedHashA);
   });
+
+  test("rejects Resend email replay with email_recipient_mismatch when fetched recipients do not match the Space inboxSlug", async () => {
+    const uniq = Date.now();
+    const attackerClaim = randomUUID();
+    const legitClaim = randomUUID();
+
+    const [spaceRow] = await spaceDb.db
+      .select({ inboxSlug: spaces.inboxSlug })
+      .from(spaces)
+      .where(eq(spaces.id, spaceId))
+      .limit(1);
+    if (spaceRow === undefined) {
+      throw new Error("Expected Space inboxSlug");
+    }
+
+    const forgedSubject = `Victim Private Newsletter ${uniq}`;
+    const legitSubject = `Legitimate Space Newsletter ${uniq}`;
+
+    const seeded = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const forgedPayload = {
+          kind: "email",
+          emailId: `victim-email-${uniq}`,
+          from: "private@example.com",
+          to: [`${spaceRow.inboxSlug}@inbox.almetia.com`],
+          subject: forgedSubject,
+        };
+        const resA = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'email', ${`forged-email-${uniq}`}, 'dforged', ${JSON.stringify(forgedPayload)}::jsonb)
+          returning id::text as id
+        `);
+        const forgedEventId = String(Array.from(resA)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${forgedEventId}::uuid, ${attackerClaim}::uuid, 300)
+        `);
+
+        const legitPayload = {
+          kind: "email",
+          emailId: `legit-email-${uniq}`,
+          from: "editor@example.com",
+          to: [`${spaceRow.inboxSlug}@inbox.almetia.com`],
+          subject: legitSubject,
+        };
+        const resB = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'email', ${`legit-email-${uniq}`}, 'dlegit', ${JSON.stringify(legitPayload)}::jsonb)
+          returning id::text as id
+        `);
+        const legitEventId = String(Array.from(resB)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${legitEventId}::uuid, ${legitClaim}::uuid, 300)
+        `);
+        return { forgedEventId, legitEventId };
+      },
+    );
+
+    const forgedReplay = await executeCaptureReplay(
+      {
+        spaceId,
+        captureEventId: seeded.forgedEventId,
+        claimToken: attackerClaim,
+      },
+      {
+        spaceDb,
+        fetchReceivedEmail: async (emailId) => ({
+          id: emailId,
+          from: "private@example.com",
+          to: ["zzzzzzzzzz@inbox.almetia.com"],
+          subject: forgedSubject,
+          html: "<p>Confidential victim body</p>",
+        }),
+      },
+    );
+    expect(forgedReplay.outcome).toBe("failed");
+    if (forgedReplay.outcome === "failed") {
+      expect(forgedReplay.errorCode).toBe("email_recipient_mismatch");
+    }
+
+    const leakedDocs = await spaceDb.db
+      .select({ id: documents.id })
+      .from(documents)
+      .where(eq(documents.title, forgedSubject));
+    expect(leakedDocs).toHaveLength(0);
+
+    const legitReplay = await executeCaptureReplay(
+      {
+        spaceId,
+        captureEventId: seeded.legitEventId,
+        claimToken: legitClaim,
+      },
+      {
+        spaceDb,
+        fetchReceivedEmail: async (emailId) => ({
+          id: emailId,
+          from: "editor@example.com",
+          to: [`${spaceRow.inboxSlug}@inbox.almetia.com`],
+          subject: legitSubject,
+          html: "<p>Legitimate newsletter body</p>",
+        }),
+      },
+    );
+    expect(legitReplay.outcome).toBe("completed");
+  });
 });

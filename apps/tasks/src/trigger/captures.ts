@@ -3,6 +3,7 @@ import { domainToUnicode } from "node:url";
 import {
   AppleBooksImportPayloadSchema,
   type CanonicalImportBatch,
+  extractInboxSlugFromRecipients,
   type InboundNewsletterPayload,
   InboundNewsletterPayloadSchema,
   KoboImportPayloadSchema,
@@ -282,14 +283,18 @@ async function embedReplaySearchText(text: string): Promise<readonly number[]> {
   return vectors[0] ?? [];
 }
 
-async function lookupSpaceOwnerId(
+async function lookupSpaceIdentity(
   spaceDb: SpaceDb,
   spaceId: string,
-): Promise<string | null> {
-  const rows = await spaceDb.client<{ readonly owner_id: string }[]>`
-    select owner_id from public.spaces where id = ${spaceId} limit 1
+): Promise<{ readonly ownerId: string; readonly inboxSlug: string } | null> {
+  const rows = await spaceDb.client<
+    { readonly owner_id: string; readonly inbox_slug: string }[]
+  >`
+    select owner_id, inbox_slug from public.spaces where id = ${spaceId} limit 1
   `;
-  return rows[0]?.owner_id ?? null;
+  const row = rows[0];
+  if (row === undefined) return null;
+  return { ownerId: row.owner_id, inboxSlug: row.inbox_slug };
 }
 
 async function finishCaptureComplete(
@@ -714,6 +719,7 @@ async function parseImportBatchFromCapture(
   provider: CaptureProvider,
   payload: Readonly<Record<string, unknown>>,
   deps: CaptureReplayDeps,
+  spaceInboxSlug: string,
 ): Promise<CanonicalImportBatch | null> {
   switch (provider) {
     case "readwise": {
@@ -793,13 +799,33 @@ async function parseImportBatchFromCapture(
         }
         fetched = await fetcher(parsed.emailId);
       }
-      const recipients = [
-        ...normalizeEmailRecipients(parsed.to),
-        ...normalizeEmailRecipients(fetched?.to),
-        ...(fetched?.cc ?? []),
-        ...(fetched?.bcc ?? []),
-        ...(fetched?.received_for ?? []),
-      ];
+      const fetchedRecipients =
+        fetched !== null
+          ? [
+              ...normalizeEmailRecipients(fetched.to),
+              ...(fetched.cc ?? []),
+              ...(fetched.bcc ?? []),
+              ...(fetched.received_for ?? []),
+            ]
+          : [];
+      if (fetched !== null) {
+        const matchesSpaceInbox = fetchedRecipients
+          .flatMap((entry) => entry.split(","))
+          .some(
+            (recipient) =>
+              extractInboxSlugFromRecipients(recipient) === spaceInboxSlug,
+          );
+        if (!matchesSpaceInbox) {
+          throw new CaptureReplayRejectedError(
+            "email_recipient_mismatch",
+            "Fetched Resend email does not belong to this Space",
+          );
+        }
+      }
+      const recipients =
+        fetched !== null
+          ? fetchedRecipients
+          : normalizeEmailRecipients(parsed.to);
       const newsletter: InboundNewsletterPayload = {
         from: fetched?.from ?? parsed.from,
         to: recipients.length > 0 ? recipients : parsed.to,
@@ -832,10 +858,14 @@ export async function executeCaptureReplay(
   payload: CaptureReplayPayload,
   deps: CaptureReplayDeps,
 ): Promise<CaptureReplayResult> {
-  const ownerId = await lookupSpaceOwnerId(deps.spaceDb, payload.spaceId);
-  if (ownerId === null) {
+  const spaceIdentity = await lookupSpaceIdentity(
+    deps.spaceDb,
+    payload.spaceId,
+  );
+  if (spaceIdentity === null) {
     return { outcome: "not_found", captureEventId: payload.captureEventId };
   }
+  const { ownerId, inboxSlug } = spaceIdentity;
 
   const loaded = await withSpaceTransaction(
     deps.spaceDb,
@@ -1455,6 +1485,7 @@ export async function executeCaptureReplay(
       provider,
       loaded.payload,
       deps,
+      inboxSlug,
     );
     if (batch === null) {
       throw new Error(`Unsupported capture replay provider: ${provider}`);
