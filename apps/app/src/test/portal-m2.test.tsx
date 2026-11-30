@@ -363,6 +363,7 @@ describe("B07 portal M2 regression guards", () => {
       ),
     );
 
+    const requestedHighlightIds: unknown[] = [];
     installFetchMock((url, init) => {
       if (url.includes("/trpc/projects.list")) {
         return trpcOk({ projects: [] });
@@ -381,6 +382,9 @@ describe("B07 portal M2 regression guards", () => {
           "highlightId" in parsed
             ? parsed.highlightId
             : undefined;
+        if (targetId !== undefined) {
+          requestedHighlightIds.push(targetId);
+        }
         if (targetId === olderHighlight.id) {
           return trpcOk({ highlights: [olderHighlight] });
         }
@@ -395,10 +399,9 @@ describe("B07 portal M2 regression guards", () => {
 
     await screen.findByText("Recent passage 1");
 
-    await user.type(
-      screen.getByRole("textbox", { name: "Passage text" }),
-      olderHighlight.text,
-    );
+    const passageInput = screen.getByRole("textbox", { name: "Passage text" });
+    await user.click(passageInput);
+    await user.paste(olderHighlight.text);
     await user.click(
       screen.getByRole("button", { name: "Save Standalone Highlight" }),
     );
@@ -410,6 +413,7 @@ describe("B07 portal M2 regression guards", () => {
     const dialog = await screen.findByRole("dialog", {
       name: "Edit Standalone Highlight",
     });
+    expect(requestedHighlightIds).toEqual([olderHighlight.id]);
     expect(
       within(dialog).getByRole("textbox", { name: "Passage text" }),
     ).toHaveProperty("value", "Archived passage number 101");
