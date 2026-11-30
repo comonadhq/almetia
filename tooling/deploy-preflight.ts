@@ -1,5 +1,6 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { parseEnv } from "node:util";
 import { bootSpaceDb } from "@almetia/db";
 import { z } from "zod";
 
@@ -46,40 +47,13 @@ export function parseFlySecretNames(rawJson: string): readonly string[] {
 export type VercelEnvContent = string;
 export type SensitiveEnvVarList = readonly string[];
 
-function stripMatchingQuotes(rawValue: string): string {
-  const trimmed = rawValue.trim();
-  if (trimmed.length >= 2) {
-    const first = trimmed[0];
-    const last = trimmed[trimmed.length - 1];
-    if ((first === '"' && last === '"') || (first === "'" && last === "'")) {
-      return trimmed.slice(1, -1).trim();
-    }
-  }
-  return trimmed;
-}
-
 export function findSensitiveEnvVars(
   content: VercelEnvContent,
 ): SensitiveEnvVarList {
+  const parsed = parseEnv(content);
   const offending: string[] = [];
-  for (const rawLine of content.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (line.length === 0 || line.startsWith("#")) {
-      continue;
-    }
-    const normalized = line.startsWith("export ")
-      ? line.slice("export ".length).trimStart()
-      : line;
-    const eqIdx = normalized.indexOf("=");
-    if (eqIdx <= 0) {
-      continue;
-    }
-    const varName = normalized.slice(0, eqIdx).trim();
-    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(varName)) {
-      continue;
-    }
-    const value = stripMatchingQuotes(normalized.slice(eqIdx + 1));
-    if (value === VERCEL_SENSITIVE_PLACEHOLDER) {
+  for (const [varName, value] of Object.entries(parsed)) {
+    if (value !== undefined && value.trim() === VERCEL_SENSITIVE_PLACEHOLDER) {
       offending.push(varName);
     }
   }

@@ -241,7 +241,7 @@ describe("tooling/deploy-preflight [control:deploy-preflight]", () => {
     const dirtyContent = [
       "# Created by Vercel CLI",
       'NEXT_PUBLIC_API_URL="[SENSITIVE]"',
-      "NEXT_PUBLIC_OTHER_KEY=[SENSITIVE]",
+      "NEXT_PUBLIC_OTHER_KEY=[SENSITIVE] # inline comment",
       "export EXPORTED_KEY='[SENSITIVE]'",
       'SUPABASE_ANON_KEY="SUPER_SECRET_TOKEN_DO_NOT_PRINT_98765"',
       'NEXT_PUBLIC_APP_URL="https://app.almetia.com"',
@@ -269,6 +269,7 @@ describe("tooling/deploy-preflight [control:deploy-preflight]", () => {
       'NEXT_PUBLIC_API_URL="https://api.almetia.com"',
       "NEXT_PUBLIC_APP_URL=https://app.almetia.com",
       'NEXT_PUBLIC_LABEL="not a placeholder [SENSITIVE] suffix"',
+      'MULTILINE_CERT="header\nEMBEDDED=[SENSITIVE]\nfooter"',
       "",
     ].join("\n");
     expect(findSensitiveEnvVars(cleanContent)).toEqual([]);
