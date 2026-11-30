@@ -3,6 +3,7 @@ import { bootSpaceDb, type SpaceDb, spaces } from "@almetia/db";
 import { createInMemoryJobTransport } from "@almetia/jobs";
 import { eq } from "drizzle-orm";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
+import { z } from "zod";
 import { createApiApp } from "./app";
 import { type FetchLike, sha256Hex } from "./auth/jwks";
 
@@ -212,6 +213,7 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       "/brain/search",
       "/documents",
       "/documents/detail",
+      "/documents/progress",
       "/documents/retry-cache",
       "/documents/save-url",
       "/documents/triage",
@@ -475,5 +477,218 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       headers: { authorization: `Bearer ${jwt1}` },
     });
     expect(deleteResp.status).toBe(200);
+  });
+
+  test("round-trips documents.updateProgress across 3 doors, exposes Snapshot sync metadata, and separates repeated anchored Highlights", async () => {
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/doors", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+    });
+
+    const [docRow] = await spaceDb.client<{ id: string }[]>`
+      insert into public.documents (space_id, kind, title, canonical_url, reading_status, brain_status, fetch_status)
+      values (${space1Id}, 'web', 'Reader Progress Doc', 'https://reader.example/progress', 'inbox', 'none', 'ready')
+      returning id
+    `;
+    if (docRow === undefined) throw new Error("Expected docRow");
+
+    const markdown =
+      "Repeated passage here.\n\nMiddle paragraph.\n\nRepeated passage here.";
+    const [snapRow] = await spaceDb.client<{ id: string }[]>`
+      insert into public.document_snapshots (
+        space_id,
+        document_id,
+        markdown_content,
+        sanitized_html,
+        extracted_with,
+        content_hash
+      )
+      values (
+        ${space1Id},
+        ${docRow.id},
+        ${markdown},
+        '<p>Repeated passage here.</p>',
+        'defuddle',
+        'reader-progress-snap-hash'
+      )
+      returning id
+    `;
+    if (snapRow === undefined) throw new Error("Expected snapRow");
+
+    const restPatch = await app.request("/v1/documents/progress", {
+      method: "PATCH",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt1}`,
+      },
+      body: JSON.stringify({
+        documentId: docRow.id,
+        readingProgress: 0.42,
+      }),
+    });
+    expect(restPatch.status).toBe(200);
+
+    const trpcPatch = await app.request("/trpc/documents.updateProgress", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt1}`,
+      },
+      body: JSON.stringify({
+        json: { documentId: docRow.id, readingProgress: 0.65 },
+      }),
+    });
+    expect(trpcPatch.status).toBe(200);
+
+    const mcpPatch = await app.request("/mcp", {
+      method: "POST",
+      headers: {
+        ...MCP_HEADERS,
+        authorization: `Bearer ${jwt1}`,
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 21,
+        method: "tools/call",
+        params: {
+          name: "documents_update_progress",
+          arguments: { documentId: docRow.id, readingProgress: 0.85 },
+        },
+      }),
+    });
+    expect(mcpPatch.status).toBe(200);
+
+    const detailResp = await app.request(
+      `/v1/documents/detail?documentId=${docRow.id}`,
+      { headers: { authorization: `Bearer ${jwt1}` } },
+    );
+    expect(detailResp.status).toBe(200);
+    const detail = z
+      .object({
+        document: z.object({ id: z.uuid(), readingProgress: z.number() }),
+        snapshot: z.object({
+          id: z.uuid(),
+          sanitizedHtml: z.string().nullable(),
+          contentHash: z.string(),
+          syncSeq: z.number(),
+          syncXid: z.number(),
+        }),
+      })
+      .parse(await detailResp.json());
+    expect(detail.document.id).toBe(docRow.id);
+    expect(detail.document.readingProgress).toBe(0.85);
+    expect(detail.snapshot.id).toBe(snapRow.id);
+    expect(detail.snapshot.sanitizedHtml).toBe("<p>Repeated passage here.</p>");
+    expect(detail.snapshot.contentHash).toBe("reader-progress-snap-hash");
+    expect(detail.snapshot.syncSeq).toBeGreaterThanOrEqual(0);
+    expect(detail.snapshot.syncXid).toBeGreaterThanOrEqual(0);
+
+    for (const invalid of [-0.1, 1.1, null, "NaN"]) {
+      const badResp = await app.request("/v1/documents/progress", {
+        method: "PATCH",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${jwt1}`,
+        },
+        body: JSON.stringify({
+          documentId: docRow.id,
+          readingProgress: invalid,
+        }),
+      });
+      expect(badResp.status).toBe(400);
+    }
+
+    const crossSpacePatch = await app.request("/v1/documents/progress", {
+      method: "PATCH",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt2}`,
+      },
+      body: JSON.stringify({
+        documentId: docRow.id,
+        readingProgress: 0.5,
+      }),
+    });
+    expect(crossSpacePatch.status).toBe(404);
+
+    const firstStart = markdown.indexOf("Repeated passage here.");
+    const secondStart = markdown.lastIndexOf("Repeated passage here.");
+    const hl1Resp = await app.request("/v1/highlights", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt1}`,
+      },
+      body: JSON.stringify({
+        documentId: docRow.id,
+        text: "Repeated passage here.",
+        anchor: {
+          snapshotId: snapRow.id,
+          exact: "Repeated passage here.",
+          prefix: "",
+          suffix: "\n\nMiddle paragraph.",
+          startOffset: firstStart,
+          endOffset: firstStart + "Repeated passage here.".length,
+        },
+      }),
+    });
+    expect(hl1Resp.status).toBe(200);
+    const HighlightRespSchema = z.object({
+      highlight: z.object({
+        id: z.uuid(),
+        locationStart: z.string().nullable(),
+      }),
+      deduplicated: z.boolean(),
+    });
+    const hl1 = HighlightRespSchema.parse(await hl1Resp.json());
+
+    const hl2Resp = await app.request("/v1/highlights", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt1}`,
+      },
+      body: JSON.stringify({
+        documentId: docRow.id,
+        text: "Repeated passage here.",
+        anchor: {
+          snapshotId: snapRow.id,
+          exact: "Repeated passage here.",
+          prefix: "Middle paragraph.\n\n",
+          suffix: "",
+          startOffset: secondStart,
+          endOffset: secondStart + "Repeated passage here.".length,
+        },
+      }),
+    });
+    expect(hl2Resp.status).toBe(200);
+    const hl2 = HighlightRespSchema.parse(await hl2Resp.json());
+    expect(hl1.highlight.id).not.toBe(hl2.highlight.id);
+    expect(hl1.highlight.locationStart).toBe(`offset:${firstStart}`);
+    expect(hl2.highlight.locationStart).toBe(`offset:${secondStart}`);
+    expect(hl2.deduplicated).toBe(false);
+
+    const deleteDocResp = await app.request(
+      `/v1/documents?documentId=${docRow.id}`,
+      {
+        method: "DELETE",
+        headers: { authorization: `Bearer ${jwt1}` },
+      },
+    );
+    expect(deleteDocResp.status).toBe(200);
+
+    const deletedPatch = await app.request("/v1/documents/progress", {
+      method: "PATCH",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt1}`,
+      },
+      body: JSON.stringify({
+        documentId: docRow.id,
+        readingProgress: 0.9,
+      }),
+    });
+    expect(deletedPatch.status).toBe(404);
   });
 });
