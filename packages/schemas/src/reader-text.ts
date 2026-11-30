@@ -485,6 +485,36 @@ export function resolveHighlightAnchor(
   };
 }
 
+function foldCaseWithOffsets(input: string): {
+  readonly folded: string;
+  readonly origStarts: readonly number[];
+  readonly origEnds: readonly number[];
+} {
+  const foldedChars: string[] = [];
+  const origStarts: number[] = [];
+  const origEnds: number[] = [];
+
+  for (let i = 0; i < input.length;) {
+    const codePoint = input.codePointAt(i);
+    if (codePoint === undefined) break;
+    const step = codePoint > 0xffff ? 2 : 1;
+    const raw = input.slice(i, i + step);
+    const lower = raw.toLowerCase().replaceAll("\u03c2", "\u03c3");
+    for (let j = 0; j < lower.length; j += 1) {
+      foldedChars.push(lower[j] ?? "");
+      origStarts.push(i);
+      origEnds.push(i + step);
+    }
+    i += step;
+  }
+
+  return {
+    folded: foldedChars.join(""),
+    origStarts,
+    origEnds,
+  };
+}
+
 /** Finds every case-insensitive match across plainText with exact UTF-16 offsets. */
 export function findReaderMatches(
   plainText: string,
@@ -495,33 +525,27 @@ export function findReaderMatches(
     return [];
   }
 
-  const foldedQuery = trimmed.toLowerCase();
-  const foldedChars: string[] = [];
-  const origIndices: number[] = [];
-
-  for (let i = 0; i < plainText.length; i += 1) {
-    const ch = plainText[i] ?? "";
-    const lower = ch.toLowerCase();
-    for (let j = 0; j < lower.length; j += 1) {
-      foldedChars.push(lower[j] ?? "");
-      origIndices.push(i);
-    }
+  const foldedQuery = foldCaseWithOffsets(trimmed).folded;
+  if (foldedQuery.length === 0) {
+    return [];
   }
-
-  const foldedPlain = foldedChars.join("");
+  const {
+    folded: foldedPlain,
+    origStarts,
+    origEnds,
+  } = foldCaseWithOffsets(plainText);
   const matches: ReaderTextMatch[] = [];
   let cursor = 0;
 
   while (cursor <= foldedPlain.length - foldedQuery.length) {
     const found = foldedPlain.indexOf(foldedQuery, cursor);
     if (found === -1) break;
-    const startOffset = origIndices[found];
+    const startOffset = origStarts[found];
     const lastFoldedIdx = found + foldedQuery.length - 1;
-    const lastOrigIdx = origIndices[lastFoldedIdx];
-    if (startOffset === undefined || lastOrigIdx === undefined) {
+    const endOffset = origEnds[lastFoldedIdx];
+    if (startOffset === undefined || endOffset === undefined) {
       break;
     }
-    const endOffset = lastOrigIdx + 1;
     matches.push({
       index: matches.length,
       startOffset,

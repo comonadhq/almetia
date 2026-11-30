@@ -194,6 +194,27 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
     expect(findReaderMatches(plain, "   ")).toEqual([]);
   });
 
+  test("applies consistent Unicode case folding in Find including Greek final sigma", () => {
+    const matchesUpper = findReaderMatches("ΚΟΣΜΟΣ και κοσμος", "ΚΟΣΜΟΣ");
+    expect(matchesUpper).toHaveLength(2);
+    expect(matchesUpper[0]).toEqual({
+      index: 0,
+      startOffset: 0,
+      endOffset: 6,
+      text: "ΚΟΣΜΟΣ",
+    });
+    expect(matchesUpper[1]).toEqual({
+      index: 1,
+      startOffset: 11,
+      endOffset: 17,
+      text: "κοσμος",
+    });
+
+    const matchesLower = findReaderMatches("ΚΟΣΜΟΣ", "κοσμος");
+    expect(matchesLower).toHaveLength(1);
+    expect(matchesLower[0]?.text).toBe("ΚΟΣΜΟΣ");
+  });
+
   test("never emits lone UTF-16 surrogates in prefix or suffix when emoji sits on the context slice boundary", () => {
     const text = `🚀${"a".repeat(47)}TARGET${"b".repeat(47)}🚀`;
     const startOffset = text.indexOf("TARGET");
