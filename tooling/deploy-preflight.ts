@@ -1,5 +1,6 @@
-import { readdirSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { parseEnv } from "node:util";
 import { bootSpaceDb } from "@almetia/db";
 import { z } from "zod";
 
@@ -8,6 +9,8 @@ export const MIGRATIONS_DIR = resolve(
   ROOT,
   "packages/supabase/supabase/migrations",
 );
+export const DEFAULT_VERCEL_ENV_FILE = ".vercel/.env.production.local";
+const VERCEL_SENSITIVE_PLACEHOLDER = "[SENSITIVE]";
 
 const REQUIRED_FLY_SECRETS = ["TRIGGER_SECRET_KEY"] as const;
 
@@ -41,12 +44,29 @@ export function parseFlySecretNames(rawJson: string): readonly string[] {
   return entries.map((entry) => entry.name);
 }
 
-export type DeployPreflightMode = "all" | "schema" | "api";
+export type VercelEnvContent = string;
+export type SensitiveEnvVarList = readonly string[];
+
+export function findSensitiveEnvVars(
+  content: VercelEnvContent,
+): SensitiveEnvVarList {
+  const parsed = parseEnv(content);
+  const offending: string[] = [];
+  for (const [varName, value] of Object.entries(parsed)) {
+    if (value !== undefined && value.trim() === VERCEL_SENSITIVE_PLACEHOLDER) {
+      offending.push(varName);
+    }
+  }
+  return offending;
+}
+
+export type DeployPreflightMode = "all" | "schema" | "api" | "vercel-env";
 
 const PREFLIGHT_MODES: readonly DeployPreflightMode[] = [
   "all",
   "schema",
   "api",
+  "vercel-env",
 ];
 
 function isDeployPreflightMode(value: string): value is DeployPreflightMode {
@@ -54,7 +74,12 @@ function isDeployPreflightMode(value: string): value is DeployPreflightMode {
 }
 
 export type ModeParseResult =
-  | { readonly ok: true; readonly mode: DeployPreflightMode }
+  | { readonly ok: true; readonly mode: "all" | "schema" | "api" }
+  | {
+      readonly ok: true;
+      readonly mode: "vercel-env";
+      readonly filePath: string;
+    }
   | { readonly ok: false; readonly reason: string };
 
 export function parseDeployPreflightMode(
@@ -63,40 +88,84 @@ export function parseDeployPreflightMode(
   if (argv.length === 0) {
     return { ok: true, mode: "all" };
   }
-  const first = argv[0];
-  if (first === undefined) {
-    return { ok: true, mode: "all" };
-  }
-  if (first === "--mode") {
-    const value = argv[1];
-    if (value === undefined || argv.length !== 2) {
-      return {
-        ok: false,
-        reason: "Expected --mode <all|schema|api>",
-      };
+
+  let mode: DeployPreflightMode | undefined;
+  let filePath: string | undefined;
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === undefined) {
+      continue;
     }
-    if (!isDeployPreflightMode(value)) {
-      return {
-        ok: false,
-        reason: `Unknown --mode value: ${value}`,
-      };
+    if (arg === "--mode") {
+      const value = argv[i + 1];
+      if (value === undefined) {
+        return {
+          ok: false,
+          reason: "Expected --mode <all|schema|api|vercel-env>",
+        };
+      }
+      if (!isDeployPreflightMode(value)) {
+        return { ok: false, reason: `Unknown --mode value: ${value}` };
+      }
+      mode = value;
+      i += 1;
+      continue;
     }
-    return { ok: true, mode: value };
-  }
-  if (first.startsWith("--mode=") && argv.length === 1) {
-    const value = first.slice("--mode=".length);
-    if (!isDeployPreflightMode(value)) {
-      return {
-        ok: false,
-        reason: `Unknown --mode value: ${value}`,
-      };
+    if (arg.startsWith("--mode=")) {
+      const value = arg.slice("--mode=".length);
+      if (!isDeployPreflightMode(value)) {
+        return { ok: false, reason: `Unknown --mode value: ${value}` };
+      }
+      mode = value;
+      continue;
     }
-    return { ok: true, mode: value };
+    if (arg === "--file") {
+      const value = argv[i + 1];
+      if (value === undefined || value.trim().length === 0) {
+        return { ok: false, reason: "Expected --file <path>" };
+      }
+      filePath = value;
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("--file=")) {
+      const value = arg.slice("--file=".length);
+      if (value.trim().length === 0) {
+        return { ok: false, reason: "Expected --file <path>" };
+      }
+      filePath = value;
+      continue;
+    }
+    return {
+      ok: false,
+      reason: `Unexpected arguments: ${argv.join(" ")}`,
+    };
   }
-  return {
-    ok: false,
-    reason: `Unexpected arguments: ${argv.join(" ")}`,
-  };
+
+  if (mode === undefined) {
+    return {
+      ok: false,
+      reason: `Unexpected arguments: ${argv.join(" ")}`,
+    };
+  }
+
+  if (mode === "vercel-env") {
+    return {
+      ok: true,
+      mode: "vercel-env",
+      filePath: filePath ?? DEFAULT_VERCEL_ENV_FILE,
+    };
+  }
+
+  if (filePath !== undefined) {
+    return {
+      ok: false,
+      reason: "--file is only supported with --mode vercel-env",
+    };
+  }
+
+  return { ok: true, mode };
 }
 
 export interface ApiPreflightInput {
@@ -143,6 +212,22 @@ export function evaluateSchemaPreflight(
     }
   }
   return reasons.length === 0 ? { ok: true } : { ok: false, reasons };
+}
+
+export function evaluateVercelEnvPreflight(
+  content: VercelEnvContent,
+): DeployPreflightVerdict {
+  const offending = findSensitiveEnvVars(content);
+  if (offending.length === 0) {
+    return { ok: true };
+  }
+  return {
+    ok: false,
+    reasons: offending.map(
+      (varName) =>
+        `Pulled Vercel env variable holds [SENSITIVE] placeholder: ${varName}`,
+    ),
+  };
 }
 
 export function evaluateDeployPreflight(
@@ -236,6 +321,22 @@ if (import.meta.main) {
       );
       break;
     }
+    case "vercel-env": {
+      if (!existsSync(parsedMode.filePath)) {
+        failVerdict([
+          `Pulled Vercel env file not found: ${parsedMode.filePath}`,
+        ]);
+      }
+      const content = readFileSync(parsedMode.filePath, "utf8");
+      const verdict = evaluateVercelEnvPreflight(content);
+      if (!verdict.ok) {
+        failVerdict(verdict.reasons);
+      }
+      process.stdout.write(
+        `deploy-preflight PASS: zero [SENSITIVE] placeholders in ${parsedMode.filePath}.\n`,
+      );
+      break;
+    }
     case "all": {
       const databaseUrl = process.env.DATABASE_URL?.trim() ?? "";
       if (databaseUrl.length === 0) {
@@ -258,7 +359,7 @@ if (import.meta.main) {
       break;
     }
     default: {
-      const unhandled: never = parsedMode.mode;
+      const unhandled: never = parsedMode;
       throw new Error(`Unhandled preflight mode: ${String(unhandled)}`);
     }
   }
