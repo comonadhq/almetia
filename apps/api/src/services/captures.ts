@@ -560,6 +560,56 @@ export async function getCaptureEvent(
   return drizzleRowToDetail(rows[0]);
 }
 
+export async function reclaimFailedCaptureEvent(
+  spaceDb: SpaceDb,
+  actor: CaptureActor,
+  eventId: string,
+  options?: {
+    readonly maxRetries?: number;
+    readonly leaseSeconds?: number;
+    readonly claimToken?: string;
+  },
+): Promise<
+  | {
+      readonly kind: "claimed";
+      readonly event: CaptureEventDetail;
+      readonly claimToken: string;
+    }
+  | { readonly kind: "blocked" }
+> {
+  const maxRetries = options?.maxRetries ?? DEFAULT_CAPTURE_MAX_RETRIES;
+  const leaseSeconds = options?.leaseSeconds ?? DEFAULT_CAPTURE_LEASE_SECONDS;
+  const claimToken = options?.claimToken ?? randomUUID();
+
+  return withSpaceTransaction(
+    spaceDb,
+    { userId: actor.userId, role: "authenticated" },
+    async (tx) => {
+      const rawClaimed = await tx.execute(sql`
+        select ${SQL_CAPTURE_COLUMNS}
+        from public.claim_capture_retry(
+          ${actor.spaceId}::uuid,
+          ${eventId}::uuid,
+          ${claimToken}::uuid,
+          ${maxRetries}::integer,
+          ${leaseSeconds}::integer
+        )
+      `);
+      const claimedRows = z
+        .array(SqlCaptureRowSchema)
+        .parse(Array.from(rawClaimed));
+      if (claimedRows[0] !== undefined) {
+        return {
+          kind: "claimed" as const,
+          event: sqlRowToDetail(claimedRows[0]),
+          claimToken,
+        };
+      }
+      return { kind: "blocked" as const };
+    },
+  );
+}
+
 export async function retryCaptureEvent(
   spaceDb: SpaceDb,
   actor: CaptureActor,

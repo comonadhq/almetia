@@ -1238,4 +1238,102 @@ describe("pilot-m3 B08 Capture Events end-to-end journey", () => {
     expect(afterRetried?.state).toBe("completed");
     expect(afterRetried?.resultDocumentId).toBe(firstBody.document.id);
   });
+
+  test("recovers a failed Resend inbound receive via both webhook redelivery (no 409) and capture replay refetch", async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    nextEmailFails = true;
+    const redeliverPayload = JSON.stringify({
+      type: "email.received",
+      data: {
+        email_id: "b08-email-redeliver-1",
+        from: "editor@example.com",
+        to: [`${inboxSlugA}@inbox.almetia.com`],
+        subject: "B08 Redelivered Newsletter",
+      },
+    });
+    const first502 = await app.request("/webhooks/resend/inbound", {
+      method: "POST",
+      headers: signSvix(redeliverPayload, "svix-b08-redel-1", nowSec),
+      body: redeliverPayload,
+    });
+    expect(first502.status).toBe(502);
+
+    nextEmailFails = false;
+    const secondDelivery = await app.request("/webhooks/resend/inbound", {
+      method: "POST",
+      headers: signSvix(redeliverPayload, "svix-b08-redel-2", nowSec),
+      body: redeliverPayload,
+    });
+    expect(secondDelivery.status).toBe(200);
+    const secondBody = z
+      .object({ ok: z.literal(true), captureEventId: z.uuid() })
+      .parse(await secondDelivery.json());
+    const [afterRedeliver] = await spaceDb.db
+      .select()
+      .from(captureEvents)
+      .where(eq(captureEvents.id, secondBody.captureEventId))
+      .limit(1);
+    expect(afterRedeliver?.state).toBe("completed");
+    expect(afterRedeliver?.resultDocumentId).not.toBeNull();
+
+    nextEmailFails = true;
+    const replayPayload = JSON.stringify({
+      type: "email.received",
+      data: {
+        email_id: "b08-email-replay-1",
+        from: "editor@example.com",
+        to: [`${inboxSlugA}@inbox.almetia.com`],
+        subject: "B08 Replayed Newsletter",
+      },
+    });
+    const failForReplay = await app.request("/webhooks/resend/inbound", {
+      method: "POST",
+      headers: signSvix(replayPayload, "svix-b08-rep-1", nowSec),
+      body: replayPayload,
+    });
+    nextEmailFails = false;
+    expect(failForReplay.status).toBe(502);
+
+    const [failedRow] = await spaceDb.db
+      .select()
+      .from(captureEvents)
+      .where(
+        and(
+          eq(captureEvents.spaceId, spaceAId),
+          eq(captureEvents.idempotencyKey, "b08-email-replay-1"),
+        ),
+      )
+      .limit(1);
+    expect(failedRow?.state).toBe("failed");
+    if (failedRow === undefined) throw new Error("Expected failed email row");
+
+    const retryReq = await app.request("/v1/captures/retry", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwtA}`,
+      },
+      body: JSON.stringify({ id: failedRow.id }),
+    });
+    expect(retryReq.status).toBe(200);
+    const replayJob = jobTransport.runs.at(-1);
+    expect(replayJob?.taskId).toBe("capture.replay");
+    const parsedJob = ReplayJobPayloadSchema.parse(replayJob?.payload);
+
+    const replayed = await executeCaptureReplay(parsedJob, {
+      spaceDb,
+      fetchReceivedEmail: async (emailId) => ({
+        id: emailId,
+        from: "editor@example.com",
+        to: [`${inboxSlugA}@inbox.almetia.com`],
+        subject: "B08 Replayed Newsletter",
+        html: "<p>Replayed body recovered from Resend Receiving API.</p>",
+      }),
+    });
+    expect(replayed.outcome).toBe("completed");
+    if (replayed.outcome === "completed") {
+      expect(replayed.resultDocumentId).not.toBeNull();
+    }
+  });
 });

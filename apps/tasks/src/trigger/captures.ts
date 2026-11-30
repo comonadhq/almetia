@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import {
   AppleBooksImportPayloadSchema,
   type CanonicalImportBatch,
+  type InboundNewsletterPayload,
   InboundNewsletterPayloadSchema,
   KoboImportPayloadSchema,
   parseAppleBooksAnnotations,
@@ -56,9 +57,29 @@ export interface CaptureReplayPayload {
   readonly claimToken: string;
 }
 
+export interface ReplayResendReceivedEmail {
+  readonly id: string;
+  readonly from?: string | undefined;
+  readonly to?: string | readonly string[] | undefined;
+  readonly cc?: readonly string[] | undefined;
+  readonly bcc?: readonly string[] | undefined;
+  readonly received_for?: readonly string[] | undefined;
+  readonly subject?: string | null | undefined;
+  readonly html?: string | null | undefined;
+  readonly text?: string | null | undefined;
+  readonly message_id?: string | null | undefined;
+  readonly created_at?: string | null | undefined;
+}
+
+export type ReplayFetchReceivedEmailFn = (
+  emailId: string,
+) => Promise<ReplayResendReceivedEmail>;
+
 export interface CaptureReplayDeps {
   readonly spaceDb: SpaceDb;
   readonly webFetchLayer?: Layer.Layer<WebFetchService>;
+  readonly fetchReceivedEmail?: ReplayFetchReceivedEmailFn;
+  readonly resendApiKey?: string;
 }
 
 export type CaptureReplayResult =
@@ -130,9 +151,73 @@ const KindleCloudPayloadSchema = z.object({
   annotationsHtml: z.string().min(1),
 });
 
-const EmailPayloadSchema = z.object({
-  newsletter: InboundNewsletterPayloadSchema,
+const EmailRecipientsSchema = z.union([
+  z.string().min(1),
+  z.array(z.string().min(1)),
+]);
+
+const ResendEnvelopeEmailPayloadSchema = z.object({
+  emailId: z.string().min(1),
+  from: z.string().min(1),
+  to: EmailRecipientsSchema,
+  subject: z.string().nullable().optional(),
+  html: z.string().nullable().optional(),
+  text: z.string().nullable().optional(),
+  messageId: z.string().nullable().optional(),
+  receivedAt: z.string().nullable().optional(),
 });
+
+const EmailPayloadSchema = z.union([
+  z.object({
+    newsletter: InboundNewsletterPayloadSchema,
+  }),
+  ResendEnvelopeEmailPayloadSchema,
+]);
+
+const ReplayResendReceivedEmailSchema = z.object({
+  id: z.string().min(1),
+  from: z.string().min(1).optional(),
+  to: EmailRecipientsSchema.optional(),
+  cc: z.array(z.string()).optional(),
+  bcc: z.array(z.string()).optional(),
+  received_for: z.array(z.string()).optional(),
+  subject: z.string().nullable().optional(),
+  html: z.string().nullable().optional(),
+  text: z.string().nullable().optional(),
+  message_id: z.string().nullable().optional(),
+  created_at: z.string().nullable().optional(),
+});
+
+async function fetchResendReceivedEmailForReplay(
+  emailId: string,
+  apiKey: string,
+): Promise<ReplayResendReceivedEmail> {
+  const response = await fetch(
+    `https://api.resend.com/emails/receiving/${encodeURIComponent(emailId)}`,
+    {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        Accept: "application/json",
+      },
+    },
+  );
+  if (!response.ok) {
+    throw new Error(
+      `Resend Receiving API returned HTTP ${String(response.status)}`,
+    );
+  }
+  const body: unknown = await response.json();
+  return ReplayResendReceivedEmailSchema.parse(body);
+}
+
+function normalizeEmailRecipients(
+  value: string | readonly string[] | undefined,
+): string[] {
+  if (typeof value === "string") return [value];
+  if (Array.isArray(value)) return [...value];
+  return [];
+}
 
 const SqlUpdatedIdSchema = z.object({ id: z.string() });
 const SqlPurgedCountSchema = z.object({
@@ -338,10 +423,11 @@ async function persistReplayImportBatch(
   return firstDocumentId;
 }
 
-function parseImportBatchFromCapture(
+async function parseImportBatchFromCapture(
   provider: CaptureProvider,
   payload: Readonly<Record<string, unknown>>,
-): CanonicalImportBatch | null {
+  deps: CaptureReplayDeps,
+): Promise<CanonicalImportBatch | null> {
   switch (provider) {
     case "readwise": {
       const parsed = ReadwisePayloadSchema.parse(payload);
@@ -398,7 +484,46 @@ function parseImportBatchFromCapture(
       ).batch;
     case "email": {
       const parsed = EmailPayloadSchema.parse(payload);
-      return parseInboundNewsletter(parsed.newsletter).batch;
+      if ("newsletter" in parsed) {
+        return parseInboundNewsletter(parsed.newsletter).batch;
+      }
+      const hasInlineBody = Boolean(parsed.html?.trim() || parsed.text?.trim());
+      let fetched: ReplayResendReceivedEmail | null = null;
+      if (!hasInlineBody) {
+        const apiKey = deps.resendApiKey ?? process.env.RESEND_API_KEY;
+        const fetcher =
+          deps.fetchReceivedEmail ??
+          (apiKey !== undefined && apiKey.trim().length > 0
+            ? (emailId: string) =>
+                fetchResendReceivedEmailForReplay(emailId, apiKey)
+            : null);
+        if (fetcher === null) {
+          throw new Error(
+            "Resend API key is not configured for email capture replay",
+          );
+        }
+        fetched = await fetcher(parsed.emailId);
+      }
+      const recipients = [
+        ...normalizeEmailRecipients(parsed.to),
+        ...normalizeEmailRecipients(fetched?.to),
+        ...(fetched?.cc ?? []),
+        ...(fetched?.bcc ?? []),
+        ...(fetched?.received_for ?? []),
+      ];
+      const newsletter: InboundNewsletterPayload = {
+        from: fetched?.from ?? parsed.from,
+        to: recipients.length > 0 ? recipients : parsed.to,
+        subject:
+          fetched?.subject?.trim() ||
+          parsed.subject?.trim() ||
+          "(Untitled newsletter)",
+        html: fetched?.html ?? parsed.html ?? null,
+        text: fetched?.text ?? parsed.text ?? null,
+        messageId: fetched?.message_id ?? parsed.messageId ?? null,
+        receivedAt: fetched?.created_at ?? parsed.receivedAt ?? null,
+      };
+      return parseInboundNewsletter(newsletter).batch;
     }
     case "web_clip":
     case "ios_share":
@@ -879,7 +1004,11 @@ export async function executeCaptureReplay(
       );
     }
 
-    const batch = parseImportBatchFromCapture(provider, loaded.payload);
+    const batch = await parseImportBatchFromCapture(
+      provider,
+      loaded.payload,
+      deps,
+    );
     if (batch === null) {
       throw new Error(`Unsupported capture replay provider: ${provider}`);
     }
