@@ -1,8 +1,11 @@
 {
   "version": 1,
   "change": "issue-42-portal-trpc",
-  "base": "e8a12abb881d6f2db042445b839e09cc4c67a2ad",
   "scope": [
+    {
+      "path": ".astack/proof/*",
+      "obligation": "I42-TRPC-ONLY"
+    },
     {
       "path": ".astack/proof/**",
       "obligation": "I42-TRPC-ONLY"
@@ -236,5 +239,6 @@
   "limits": [
     "Finite model checks /trpc door exclusivity, error status preservation, and retry eventId invariance.",
     "Full superjson wire format, CORS headers, browser network requests, and compile-time AppRouter checking are verified by bun test, tsc, and Playwright."
-  ]
+  ],
+  "base": "a17d19f7bcc9cb9ac0cd27bf66b94d96564e81d4"
 }
