@@ -18,19 +18,31 @@ export function createBackgroundSyncCoordinator(
   backend: BackgroundSyncBackend,
 ): BackgroundSyncCoordinator {
   let registered = false;
-  let inFlight: Promise<boolean> | null = null;
+  let generation = 0;
+  let inFlightRegister: Promise<boolean> | null = null;
+  let inFlightUnregister: Promise<void> | null = null;
 
   async function register(isSignedIn: boolean): Promise<boolean> {
-    if (!isSignedIn || registered) {
+    if (!isSignedIn) {
       return false;
     }
-    if (inFlight !== null) {
-      return inFlight;
+    const myGen = generation;
+    while (inFlightUnregister !== null) {
+      await inFlightUnregister.catch(() => undefined);
     }
-    const pending = (async () => {
+    if (myGen !== generation || registered) {
+      return false;
+    }
+    if (inFlightRegister !== null) {
+      return inFlightRegister;
+    }
+    const pending = (async (): Promise<boolean> => {
       const alreadyRegistered = await backend.isTaskRegisteredAsync(
         ALMETIA_BACKGROUND_SYNC_TASK,
       );
+      if (myGen !== generation) {
+        return false;
+      }
       if (alreadyRegistered) {
         registered = true;
         return false;
@@ -38,25 +50,48 @@ export function createBackgroundSyncCoordinator(
       await backend.registerTaskAsync(ALMETIA_BACKGROUND_SYNC_TASK, {
         minimumInterval: 15,
       });
+      if (myGen !== generation) {
+        return false;
+      }
       registered = true;
       return true;
     })();
-    inFlight = pending;
+    inFlightRegister = pending;
     try {
       return await pending;
     } finally {
-      inFlight = null;
+      if (inFlightRegister === pending) {
+        inFlightRegister = null;
+      }
     }
   }
 
   async function unregister(): Promise<void> {
+    generation += 1;
     registered = false;
-    inFlight = null;
-    const isRegistered = await backend.isTaskRegisteredAsync(
-      ALMETIA_BACKGROUND_SYNC_TASK,
-    );
-    if (isRegistered) {
-      await backend.unregisterTaskAsync(ALMETIA_BACKGROUND_SYNC_TASK);
+    const prevRegister = inFlightRegister;
+    const prevUnregister = inFlightUnregister;
+    const pending = (async (): Promise<void> => {
+      if (prevRegister !== null) {
+        await prevRegister.catch(() => undefined);
+      }
+      if (prevUnregister !== null) {
+        await prevUnregister.catch(() => undefined);
+      }
+      const isRegistered = await backend.isTaskRegisteredAsync(
+        ALMETIA_BACKGROUND_SYNC_TASK,
+      );
+      if (isRegistered) {
+        await backend.unregisterTaskAsync(ALMETIA_BACKGROUND_SYNC_TASK);
+      }
+    })();
+    inFlightUnregister = pending;
+    try {
+      await pending;
+    } finally {
+      if (inFlightUnregister === pending) {
+        inFlightUnregister = null;
+      }
     }
   }
 

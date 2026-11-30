@@ -92,4 +92,109 @@ describe("@almetia/mobile background sync registration", () => {
     expect(await coordinator.register(true)).toBe(false);
     expect(registerCalls).toEqual([]);
   });
+
+  test("waits for an in-flight registration and unregisters the native task when unregister runs mid-register", async () => {
+    let nativeRegistered = false;
+    const unregisterCalls: string[] = [];
+    let releaseRegisterTask: (() => void) | null = null;
+    const registerStarted = new Promise<void>((resolve) => {
+      releaseRegisterTask = resolve;
+    });
+    let finishRegisterTask: (() => void) | null = null;
+
+    const backend: BackgroundSyncBackend = {
+      async isTaskRegisteredAsync() {
+        return nativeRegistered;
+      },
+      async registerTaskAsync() {
+        releaseRegisterTask?.();
+        await new Promise<void>((resolve) => {
+          finishRegisterTask = resolve;
+        });
+        nativeRegistered = true;
+      },
+      async unregisterTaskAsync(taskName) {
+        unregisterCalls.push(taskName);
+        nativeRegistered = false;
+      },
+    };
+
+    const coordinator = createBackgroundSyncCoordinator(backend);
+    const registerPromise = coordinator.register(true);
+    await registerStarted;
+
+    let unregisterResolved = false;
+    const unregisterPromise = coordinator.unregister().then(() => {
+      unregisterResolved = true;
+    });
+
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(unregisterResolved).toBe(false);
+
+    if (finishRegisterTask === null) {
+      throw new Error("Expected deferred registerTaskAsync resolver");
+    }
+    const resolveRegister: () => void = finishRegisterTask;
+    resolveRegister();
+
+    const [registerResult] = await Promise.all([
+      registerPromise,
+      unregisterPromise,
+    ]);
+    expect(registerResult).toBe(false);
+    expect(unregisterResolved).toBe(true);
+    expect(nativeRegistered).toBe(false);
+    expect(unregisterCalls).toEqual([ALMETIA_BACKGROUND_SYNC_TASK]);
+  });
+
+  test("cancels registration before native registerTaskAsync when unregister runs during isTaskRegisteredAsync", async () => {
+    let nativeRegistered = false;
+    let registerTaskCalls = 0;
+    let finishCheck: (() => void) | null = null;
+    let signalCheckStarted: (() => void) | null = null;
+    const checkStarted = new Promise<void>((resolve) => {
+      signalCheckStarted = resolve;
+    });
+
+    const backend: BackgroundSyncBackend = {
+      async isTaskRegisteredAsync() {
+        if (signalCheckStarted !== null) {
+          const notify = signalCheckStarted;
+          signalCheckStarted = null;
+          notify();
+          await new Promise<void>((resolve) => {
+            finishCheck = resolve;
+          });
+        }
+        return nativeRegistered;
+      },
+      async registerTaskAsync() {
+        registerTaskCalls += 1;
+        nativeRegistered = true;
+      },
+      async unregisterTaskAsync() {
+        nativeRegistered = false;
+      },
+    };
+
+    const coordinator = createBackgroundSyncCoordinator(backend);
+    const registerPromise = coordinator.register(true);
+    await checkStarted;
+
+    const unregisterPromise = coordinator.unregister();
+    if (finishCheck === null) {
+      throw new Error("Expected deferred isTaskRegisteredAsync resolver");
+    }
+    const resolveCheck: () => void = finishCheck;
+    resolveCheck();
+
+    const [registerResult] = await Promise.all([
+      registerPromise,
+      unregisterPromise,
+    ]);
+    expect(registerResult).toBe(false);
+    expect(registerTaskCalls).toBe(0);
+    expect(nativeRegistered).toBe(false);
+  });
 });
