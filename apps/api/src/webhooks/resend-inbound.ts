@@ -14,6 +14,10 @@ import {
 import { Effect } from "effect";
 import { Hono } from "hono";
 import { z } from "zod";
+import {
+  recordCaptureEvent,
+  transitionCaptureEvent,
+} from "../services/captures";
 import { persistImportBatch } from "../services/ingestion";
 
 const SVIX_MAX_SKEW_SECONDS = 300;
@@ -248,6 +252,8 @@ export function createInboundWebhookApp(
 
     let newsletterInput: unknown = jsonBody;
     let targetSpace: SpaceOwnerRow | null = null;
+    let explicitCaptureKey: string | undefined =
+      svixHeaders.id?.trim() || undefined;
 
     const envelope = ResendEventEnvelopeSchema.safeParse(jsonBody);
     if (envelope.success) {
@@ -270,6 +276,10 @@ export function createInboundWebhookApp(
       }
 
       const eventData = receivedEvent.data;
+      explicitCaptureKey =
+        eventData.email_id.trim() ||
+        eventData.message_id?.trim() ||
+        explicitCaptureKey;
       let recipients = collectRecipients(eventData);
       let inboxSlug = extractInboxSlugFromRecipients(recipients);
 
@@ -309,10 +319,38 @@ export function createInboundWebhookApp(
         try {
           fetched = await fetcher(eventData.email_id);
         } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
           logError("webhooks.resend_receive_fetch_failed", {
             emailId: eventData.email_id,
-            error: err instanceof Error ? err.message : String(err),
+            error: message,
           });
+          if (targetSpace !== null) {
+            const actor = {
+              userId: targetSpace.owner_id,
+              spaceId: targetSpace.id,
+            };
+            const recorded = await recordCaptureEvent(spaceDb, actor, {
+              provider: "email",
+              idempotencyKey:
+                explicitCaptureKey ?? `resend:${eventData.email_id}`,
+              payload: {
+                kind: "email",
+                emailId: eventData.email_id,
+                from: eventData.from,
+                to: recipients,
+                subject: eventData.subject ?? "(Untitled newsletter)",
+              },
+            });
+            if (recorded.kind === "claimed") {
+              await transitionCaptureEvent(spaceDb, actor, {
+                kind: "fail",
+                eventId: recorded.event.id,
+                claimToken: recorded.claimToken,
+                errorCode: "resend_fetch_failed",
+                errorMessage: message,
+              });
+            }
+          }
           return c.json(
             {
               error: "upstream_error",
@@ -378,14 +416,58 @@ export function createInboundWebhookApp(
     const layer = makeSpaceDbLayer(spaceDb);
     const spaceId = targetSpace.id;
     const ownerId = targetSpace.owner_id;
+    const actor = { userId: ownerId, spaceId };
+    const capturePayload: Record<string, unknown> = {
+      kind: "email",
+      inboxSlug: parsed.inboxSlug,
+      newsletter:
+        typeof newsletterInput === "object" && newsletterInput !== null
+          ? newsletterInput
+          : { raw: newsletterInput },
+    };
+    const recorded = await recordCaptureEvent(spaceDb, actor, {
+      provider: "email",
+      idempotencyKey: explicitCaptureKey ?? "",
+      payload: capturePayload,
+    });
+    if (recorded.kind === "payload_conflict") {
+      return c.json(
+        {
+          error: "conflict",
+          message: recorded.message,
+          captureEventId: recorded.event.id,
+        },
+        409,
+      );
+    }
+    if (recorded.kind === "project_not_found") {
+      return c.json({ error: "not_found", message: recorded.message }, 404);
+    }
+
+    let firstDocumentId: string | null = null;
     const result = await runDomainEffect(
       withSpaceTxEffect({ userId: ownerId, role: "authenticated" }, (tx) =>
-        Effect.promise(() => persistImportBatch(tx, spaceId, parsed.batch)),
+        Effect.promise(() =>
+          persistImportBatch(tx, spaceId, parsed.batch, {
+            onFirstDocumentId: (docId) => {
+              firstDocumentId = docId;
+            },
+          }),
+        ),
       ),
       layer,
     );
 
     if (!result.ok) {
+      if (recorded.kind === "claimed") {
+        await transitionCaptureEvent(spaceDb, actor, {
+          kind: "fail",
+          eventId: recorded.event.id,
+          claimToken: recorded.claimToken,
+          errorCode: "inbound_persist_failed",
+          errorMessage: "Failed to persist inbound newsletter",
+        });
+      }
       return c.json(
         {
           error: "internal_error",
@@ -395,7 +477,21 @@ export function createInboundWebhookApp(
       );
     }
 
-    return c.json({ ok: true, inboxSlug: parsed.inboxSlug, ...result.value });
+    if (recorded.kind === "claimed") {
+      await transitionCaptureEvent(spaceDb, actor, {
+        kind: "complete",
+        eventId: recorded.event.id,
+        claimToken: recorded.claimToken,
+        resultDocumentId: firstDocumentId,
+      });
+    }
+
+    return c.json({
+      ok: true,
+      inboxSlug: parsed.inboxSlug,
+      captureEventId: recorded.event.id,
+      ...result.value,
+    });
   });
 
   return app;

@@ -34,6 +34,11 @@ import {
 } from "@almetia/runtime";
 import {
   BrainStateSchema,
+  CaptureDiscardInputSchema,
+  CaptureIdInputSchema,
+  CaptureListInputSchema,
+  type CaptureProvider,
+  CaptureRetryInputSchema,
   DocumentProgressUpdateInputSchema,
   HighlightAnchorSchema,
   HighlightProvenanceSchema,
@@ -67,6 +72,16 @@ import {
   upgradeHighlightToActiveCard,
   upsertEvergreenNote,
 } from "../services/brain";
+import {
+  attachDocumentToProject,
+  discardCaptureEvent,
+  getCaptureEvent,
+  linkCaptureEventResult,
+  listCaptureEvents,
+  recordCaptureEvent,
+  retryCaptureEvent,
+  transitionCaptureEvent,
+} from "../services/captures";
 import {
   CANONICAL_URL_DOCUMENT_FIELDS,
   type CanonicalUrlDocumentRow,
@@ -295,7 +310,13 @@ const CreateHighlightInputSchema = z.strictObject({
   locationEnd: z.string().max(128).nullable().optional(),
   chapter: z.string().max(256).nullable().optional(),
   anchor: HighlightAnchorSchema.nullable().optional(),
+  idempotencyKey: z.string().trim().min(1).max(256).optional(),
 });
+
+const StandaloneHighlightDoorInputSchema =
+  StandaloneHighlightCreateInputSchema.extend({
+    idempotencyKey: z.string().trim().min(1).max(256).optional(),
+  });
 
 const ListHighlightsInputSchema = z.strictObject({
   highlightId: z.uuid().optional(),
@@ -331,6 +352,75 @@ function unwrapStandaloneHighlightOutcome<T>(
   }
 }
 
+async function runCapturedImport(input: {
+  readonly spaceDb: SpaceDb;
+  readonly principal: { readonly userId: string; readonly spaceId: string };
+  readonly provider: CaptureProvider;
+  readonly payload: Readonly<Record<string, unknown>>;
+  readonly batch: CanonicalImportBatch;
+  readonly errorMessage: string;
+}) {
+  const actor = {
+    userId: input.principal.userId,
+    spaceId: input.principal.spaceId,
+  };
+  const recorded = await recordCaptureEvent(input.spaceDb, actor, {
+    provider: input.provider,
+    idempotencyKey: "",
+    payload: input.payload,
+  });
+  if (recorded.kind === "payload_conflict") {
+    throw new TRPCError({ code: "CONFLICT", message: recorded.message });
+  }
+  if (recorded.kind === "project_not_found") {
+    throw new TRPCError({ code: "NOT_FOUND", message: recorded.message });
+  }
+
+  let firstDocumentId: string | null = null;
+  const layer = makeSpaceDbLayer(input.spaceDb);
+  const result = await runDomainEffect(
+    withSpaceTxEffect(
+      { userId: input.principal.userId, role: "authenticated" },
+      (tx) =>
+        Effect.promise(() =>
+          persistImportBatch(tx, input.principal.spaceId, input.batch, {
+            onFirstDocumentId: (docId) => {
+              firstDocumentId = docId;
+            },
+          }),
+        ),
+    ),
+    layer,
+  );
+  if (!result.ok) {
+    if (recorded.kind === "claimed") {
+      await transitionCaptureEvent(input.spaceDb, actor, {
+        kind: "fail",
+        eventId: recorded.event.id,
+        claimToken: recorded.claimToken,
+        errorCode: "import_failed",
+        errorMessage: input.errorMessage,
+      });
+    }
+    throw new TRPCError({
+      code: "INTERNAL_SERVER_ERROR",
+      message: input.errorMessage,
+    });
+  }
+  if (recorded.kind === "claimed") {
+    await transitionCaptureEvent(input.spaceDb, actor, {
+      kind: "complete",
+      eventId: recorded.event.id,
+      claimToken: recorded.claimToken,
+      resultDocumentId: firstDocumentId,
+    });
+  }
+  return {
+    ...result.value,
+    captureEventId: recorded.event.id,
+  };
+}
+
 const UpsertNoteInputSchema = z.strictObject({
   title: z.string().min(1).max(300),
   slug: z
@@ -339,6 +429,7 @@ const UpsertNoteInputSchema = z.strictObject({
     .max(120)
     .regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/),
   bodyMarkdown: z.string().max(200_000).default(""),
+  idempotencyKey: z.string().trim().min(1).max(256).optional(),
   links: z
     .array(
       z.strictObject({
@@ -989,6 +1080,16 @@ export const appRouter = createTRPCRouter({
       })
       .input(SaveUrlInputSchema)
       .mutation(async ({ ctx, input }) => {
+        if (
+          input.projectId !== undefined &&
+          !principalHasScope(ctx.principal, "projects:write")
+        ) {
+          throw new TRPCError({
+            code: "FORBIDDEN",
+            message: "Missing required scope: projects:write",
+          });
+        }
+
         type SaveUrlOutcome =
           | {
               readonly kind: "created";
@@ -1010,6 +1111,48 @@ export const appRouter = createTRPCRouter({
             message: "Invalid URL",
           });
         }
+
+        const actor = {
+          userId: ctx.principal.userId,
+          spaceId: ctx.principal.spaceId,
+        };
+        const recorded = await recordCaptureEvent(ctx.spaceDb, actor, {
+          provider: "web_clip",
+          idempotencyKey: input.idempotencyKey ?? "",
+          destinationProjectId: input.projectId ?? null,
+          fallbackToInbox: input.fallbackToInbox,
+          payload: {
+            kind: "web_clip",
+            url: canonicalUrl,
+            title: input.title ?? null,
+            readingStatus: input.readingStatus,
+            tags: input.tags,
+            requestedProjectId: input.projectId ?? null,
+            fallbackToInbox: input.fallbackToInbox,
+          },
+        });
+        if (recorded.kind === "payload_conflict") {
+          throw new TRPCError({
+            code: "CONFLICT",
+            message: recorded.message,
+          });
+        }
+        if (recorded.kind === "project_not_found") {
+          throw new TRPCError({
+            code: "NOT_FOUND",
+            message: recorded.message,
+          });
+        }
+
+        const resolvedProjectId =
+          recorded.kind === "claimed"
+            ? recorded.destinationProjectId
+            : recorded.event.destinationProjectId;
+        const resolvedToInbox =
+          recorded.kind === "claimed"
+            ? recorded.resolvedToInbox
+            : recorded.event.resolvedToInbox;
+
         const resolveExisting = async (
           tx: AlmetiaDb,
           existing: CanonicalUrlDocumentRow,
@@ -1056,44 +1199,69 @@ export const appRouter = createTRPCRouter({
                   ctx.principal.spaceId,
                   canonicalUrl,
                 );
+                let saveOutcome: SaveUrlOutcome | undefined;
                 if (existingMatch !== undefined) {
-                  return resolveExisting(tx, existingMatch);
+                  saveOutcome = await resolveExisting(tx, existingMatch);
+                } else {
+                  const insertedRows = await tx
+                    .insert(documents)
+                    .values({
+                      spaceId: ctx.principal.spaceId,
+                      kind: "web",
+                      title: input.title ?? canonicalUrl,
+                      canonicalUrl,
+                      readingStatus: input.readingStatus,
+                      brainStatus: "none",
+                      fetchStatus: "pending",
+                    })
+                    .onConflictDoNothing()
+                    .returning(CANONICAL_URL_DOCUMENT_FIELDS);
+                  if (insertedRows[0] !== undefined) {
+                    saveOutcome = {
+                      kind: "created",
+                      document: insertedRows[0],
+                    };
+                  } else {
+                    const existingRows = await tx
+                      .select(CANONICAL_URL_DOCUMENT_FIELDS)
+                      .from(documents)
+                      .where(
+                        and(
+                          eq(documents.spaceId, ctx.principal.spaceId),
+                          eq(documents.canonicalUrl, canonicalUrl),
+                          isNull(documents.deletedAt),
+                        ),
+                      )
+                      .limit(1);
+                    if (existingRows[0] !== undefined) {
+                      saveOutcome = await resolveExisting(tx, existingRows[0]);
+                    }
+                  }
                 }
-
-                const insertedRows = await tx
-                  .insert(documents)
-                  .values({
-                    spaceId: ctx.principal.spaceId,
-                    kind: "web",
-                    title: input.title ?? canonicalUrl,
-                    canonicalUrl,
-                    readingStatus: input.readingStatus,
-                    brainStatus: "none",
-                    fetchStatus: "pending",
-                  })
-                  .onConflictDoNothing()
-                  .returning(CANONICAL_URL_DOCUMENT_FIELDS);
-                if (insertedRows[0] !== undefined) {
-                  return { kind: "created", document: insertedRows[0] };
+                if (saveOutcome !== undefined && resolvedProjectId !== null) {
+                  await attachDocumentToProject(
+                    tx,
+                    ctx.principal.spaceId,
+                    resolvedProjectId,
+                    saveOutcome.document.id,
+                  );
                 }
-                const existingRows = await tx
-                  .select(CANONICAL_URL_DOCUMENT_FIELDS)
-                  .from(documents)
-                  .where(
-                    and(
-                      eq(documents.spaceId, ctx.principal.spaceId),
-                      eq(documents.canonicalUrl, canonicalUrl),
-                      isNull(documents.deletedAt),
-                    ),
-                  )
-                  .limit(1);
-                if (existingRows[0] === undefined) return undefined;
-                return resolveExisting(tx, existingRows[0]);
+                return saveOutcome;
               }),
           ),
           layer,
         );
         if (!inserted.ok || inserted.value === undefined) {
+          if (recorded.kind === "claimed") {
+            await transitionCaptureEvent(ctx.spaceDb, actor, {
+              kind: "fail",
+              eventId: recorded.event.id,
+              claimToken: recorded.claimToken,
+              errorCode: "save_url_failed",
+              errorMessage: "Failed to save URL",
+              resolvedToInbox,
+            });
+          }
           throw new TRPCError({
             code: "INTERNAL_SERVER_ERROR",
             message: "Failed to save URL",
@@ -1110,22 +1278,51 @@ export const appRouter = createTRPCRouter({
               }),
             );
             if (Exit.isSuccess(dispatched)) {
+              if (recorded.kind === "claimed") {
+                await linkCaptureEventResult(ctx.spaceDb, actor, {
+                  eventId: recorded.event.id,
+                  claimToken: recorded.claimToken,
+                  resultDocumentId: outcome.document.id,
+                  resolvedToInbox,
+                });
+              }
               return {
                 document: outcome.document,
                 jobQueued: true,
                 deduplicated: false,
+                captureEventId: recorded.event.id,
+                resolvedToInbox,
               };
             }
+            const dispatchError = formatDispatchFailure(dispatched);
             const failedDoc = await markDispatchFailed(
               ctx.spaceDb,
               ctx.principal,
               outcome.document,
-              formatDispatchFailure(dispatched),
+              dispatchError,
             );
+            if (recorded.kind === "claimed") {
+              await linkCaptureEventResult(ctx.spaceDb, actor, {
+                eventId: recorded.event.id,
+                claimToken: recorded.claimToken,
+                resultDocumentId: outcome.document.id,
+                resolvedToInbox,
+              });
+              await transitionCaptureEvent(ctx.spaceDb, actor, {
+                kind: "fail",
+                eventId: recorded.event.id,
+                claimToken: recorded.claimToken,
+                errorCode: "dispatch_failed",
+                errorMessage: dispatchError,
+                resolvedToInbox,
+              });
+            }
             return {
               document: failedDoc,
               jobQueued: false,
               deduplicated: false,
+              captureEventId: recorded.event.id,
+              resolvedToInbox,
             };
           }
           case "existing_retried": {
@@ -1136,10 +1333,20 @@ export const appRouter = createTRPCRouter({
               outcome.document.fetchAttempts,
             );
             if (dispatched.jobQueued) {
+              if (recorded.kind === "claimed") {
+                await linkCaptureEventResult(ctx.spaceDb, actor, {
+                  eventId: recorded.event.id,
+                  claimToken: recorded.claimToken,
+                  resultDocumentId: outcome.document.id,
+                  resolvedToInbox,
+                });
+              }
               return {
                 document: outcome.document,
                 jobQueued: true,
                 deduplicated: true,
+                captureEventId: recorded.event.id,
+                resolvedToInbox,
               };
             }
             const failedDoc = await markDispatchFailed(
@@ -1148,17 +1355,71 @@ export const appRouter = createTRPCRouter({
               outcome.document,
               dispatched.error,
             );
+            if (recorded.kind === "claimed") {
+              await linkCaptureEventResult(ctx.spaceDb, actor, {
+                eventId: recorded.event.id,
+                claimToken: recorded.claimToken,
+                resultDocumentId: outcome.document.id,
+                resolvedToInbox,
+              });
+              await transitionCaptureEvent(ctx.spaceDb, actor, {
+                kind: "fail",
+                eventId: recorded.event.id,
+                claimToken: recorded.claimToken,
+                errorCode: "dispatch_failed",
+                errorMessage: dispatched.error,
+                resolvedToInbox,
+              });
+            }
             return {
               document: failedDoc,
               jobQueued: false,
               deduplicated: true,
+              captureEventId: recorded.event.id,
+              resolvedToInbox,
             };
           }
           case "existing_unchanged":
+            if (recorded.kind === "claimed") {
+              if (outcome.document.fetchStatus === "ready") {
+                await transitionCaptureEvent(ctx.spaceDb, actor, {
+                  kind: "complete",
+                  eventId: recorded.event.id,
+                  claimToken: recorded.claimToken,
+                  resultDocumentId: outcome.document.id,
+                  resolvedToInbox,
+                });
+              } else if (outcome.document.fetchStatus === "failed") {
+                await linkCaptureEventResult(ctx.spaceDb, actor, {
+                  eventId: recorded.event.id,
+                  claimToken: recorded.claimToken,
+                  resultDocumentId: outcome.document.id,
+                  resolvedToInbox,
+                });
+                await transitionCaptureEvent(ctx.spaceDb, actor, {
+                  kind: "fail",
+                  eventId: recorded.event.id,
+                  claimToken: recorded.claimToken,
+                  errorCode: outcome.document.fetchError ?? "fetch_failed",
+                  errorMessage:
+                    outcome.document.fetchError ?? "Document caching failed",
+                  resolvedToInbox,
+                });
+              } else {
+                await linkCaptureEventResult(ctx.spaceDb, actor, {
+                  eventId: recorded.event.id,
+                  claimToken: recorded.claimToken,
+                  resultDocumentId: outcome.document.id,
+                  resolvedToInbox,
+                });
+              }
+            }
             return {
               document: outcome.document,
               jobQueued: false,
               deduplicated: true,
+              captureEventId: recorded.event.id,
+              resolvedToInbox,
             };
           default: {
             const unhandled: never = outcome;
@@ -1543,24 +1804,18 @@ export const appRouter = createTRPCRouter({
           });
         }
 
-        const layer = makeSpaceDbLayer(ctx.spaceDb);
-        const result = await runDomainEffect(
-          withSpaceTxEffect(
-            { userId: ctx.principal.userId, role: "authenticated" },
-            (tx) =>
-              Effect.promise(() =>
-                persistImportBatch(tx, ctx.principal.spaceId, batch),
-              ),
-          ),
-          layer,
-        );
-        if (!result.ok) {
-          throw new TRPCError({
-            code: "INTERNAL_SERVER_ERROR",
-            message: "Readwise import failed",
-          });
-        }
-        return result.value;
+        return runCapturedImport({
+          spaceDb: ctx.spaceDb,
+          principal: ctx.principal,
+          provider: "readwise",
+          payload: {
+            kind: "readwise",
+            format: input.format,
+            payload: input.payload,
+          },
+          batch,
+          errorMessage: "Readwise import failed",
+        });
       }),
 
     importKindleClippings: scopedProcedure("documents:write")
@@ -1579,24 +1834,17 @@ export const appRouter = createTRPCRouter({
       .input(ImportKindleClippingsInputSchema)
       .mutation(async ({ ctx, input }) => {
         const batch = parseKindleClippings(input.clippingsText);
-        const layer = makeSpaceDbLayer(ctx.spaceDb);
-        const result = await runDomainEffect(
-          withSpaceTxEffect(
-            { userId: ctx.principal.userId, role: "authenticated" },
-            (tx) =>
-              Effect.promise(() =>
-                persistImportBatch(tx, ctx.principal.spaceId, batch),
-              ),
-          ),
-          layer,
-        );
-        if (!result.ok) {
-          throw new TRPCError({
-            code: "INTERNAL_SERVER_ERROR",
-            message: "Kindle clippings import failed",
-          });
-        }
-        return result.value;
+        return runCapturedImport({
+          spaceDb: ctx.spaceDb,
+          principal: ctx.principal,
+          provider: "kindle_clippings",
+          payload: {
+            kind: "kindle_clippings",
+            clippingsText: input.clippingsText,
+          },
+          batch,
+          errorMessage: "Kindle clippings import failed",
+        });
       }),
 
     importKindleCloudHtml: scopedProcedure("documents:write")
@@ -1637,24 +1885,20 @@ export const appRouter = createTRPCRouter({
             },
           ],
         };
-        const layer = makeSpaceDbLayer(ctx.spaceDb);
-        const result = await runDomainEffect(
-          withSpaceTxEffect(
-            { userId: ctx.principal.userId, role: "authenticated" },
-            (tx) =>
-              Effect.promise(() =>
-                persistImportBatch(tx, ctx.principal.spaceId, batch),
-              ),
-          ),
-          layer,
-        );
-        if (!result.ok) {
-          throw new TRPCError({
-            code: "INTERNAL_SERVER_ERROR",
-            message: "Kindle Cloud import failed",
-          });
-        }
-        return result.value;
+        return runCapturedImport({
+          spaceDb: ctx.spaceDb,
+          principal: ctx.principal,
+          provider: "kindle_cloud",
+          payload: {
+            kind: "kindle_cloud",
+            asin: input.asin,
+            title: input.title,
+            author: input.author ?? null,
+            annotationsHtml: input.annotationsHtml,
+          },
+          batch,
+          errorMessage: "Kindle Cloud import failed",
+        });
       }),
 
     importAppleBooks: scopedProcedure("documents:write")
@@ -1673,24 +1917,17 @@ export const appRouter = createTRPCRouter({
       .input(AppleBooksImportPayloadSchema)
       .mutation(async ({ ctx, input }) => {
         const batch = parseAppleBooksAnnotations(input);
-        const layer = makeSpaceDbLayer(ctx.spaceDb);
-        const result = await runDomainEffect(
-          withSpaceTxEffect(
-            { userId: ctx.principal.userId, role: "authenticated" },
-            (tx) =>
-              Effect.promise(() =>
-                persistImportBatch(tx, ctx.principal.spaceId, batch),
-              ),
-          ),
-          layer,
-        );
-        if (!result.ok) {
-          throw new TRPCError({
-            code: "INTERNAL_SERVER_ERROR",
-            message: "Apple Books import failed",
-          });
-        }
-        return result.value;
+        return runCapturedImport({
+          spaceDb: ctx.spaceDb,
+          principal: ctx.principal,
+          provider: "apple_books",
+          payload: {
+            kind: "apple_books",
+            ...input,
+          },
+          batch,
+          errorMessage: "Apple Books import failed",
+        });
       }),
 
     importKobo: scopedProcedure("documents:write")
@@ -1709,24 +1946,17 @@ export const appRouter = createTRPCRouter({
       .input(KoboImportPayloadSchema)
       .mutation(async ({ ctx, input }) => {
         const batch = parseKoboBookmarks(input);
-        const layer = makeSpaceDbLayer(ctx.spaceDb);
-        const result = await runDomainEffect(
-          withSpaceTxEffect(
-            { userId: ctx.principal.userId, role: "authenticated" },
-            (tx) =>
-              Effect.promise(() =>
-                persistImportBatch(tx, ctx.principal.spaceId, batch),
-              ),
-          ),
-          layer,
-        );
-        if (!result.ok) {
-          throw new TRPCError({
-            code: "INTERNAL_SERVER_ERROR",
-            message: "Kobo import failed",
-          });
-        }
-        return result.value;
+        return runCapturedImport({
+          spaceDb: ctx.spaceDb,
+          principal: ctx.principal,
+          provider: "kobo",
+          payload: {
+            kind: "kobo",
+            ...input,
+          },
+          batch,
+          errorMessage: "Kobo import failed",
+        });
       }),
 
     importNewsletter: scopedProcedure("documents:write")
@@ -1745,25 +1975,19 @@ export const appRouter = createTRPCRouter({
       .input(InboundNewsletterPayloadSchema)
       .mutation(async ({ ctx, input }) => {
         const parsed = parseInboundNewsletter(input);
-        const layer = makeSpaceDbLayer(ctx.spaceDb);
-        const result = await runDomainEffect(
-          withSpaceTxEffect(
-            { userId: ctx.principal.userId, role: "authenticated" },
-            (tx) =>
-              Effect.promise(() =>
-                persistImportBatch(tx, ctx.principal.spaceId, parsed.batch),
-              ),
-          ),
-          layer,
-        );
-        if (!result.ok) {
-          throw new TRPCError({
-            code: "INTERNAL_SERVER_ERROR",
-            message: "Newsletter import failed",
-          });
-        }
+        const imported = await runCapturedImport({
+          spaceDb: ctx.spaceDb,
+          principal: ctx.principal,
+          provider: "newsletter",
+          payload: {
+            kind: "newsletter",
+            ...input,
+          },
+          batch: parsed.batch,
+          errorMessage: "Newsletter import failed",
+        });
         return {
-          ...result.value,
+          ...imported,
           inboxSlug: parsed.inboxSlug,
         };
       }),
@@ -1785,18 +2009,48 @@ export const appRouter = createTRPCRouter({
       })
       .input(CreateHighlightInputSchema)
       .mutation(async ({ ctx, input }) => {
+        const actor = {
+          userId: ctx.principal.userId,
+          spaceId: ctx.principal.spaceId,
+        };
+        const { idempotencyKey, ...highlightInput } = input;
+        const recorded = await recordCaptureEvent(ctx.spaceDb, actor, {
+          provider: "highlight",
+          idempotencyKey: idempotencyKey ?? "",
+          payload: { kind: "highlight", ...highlightInput },
+        });
+        if (recorded.kind === "payload_conflict") {
+          throw new TRPCError({ code: "CONFLICT", message: recorded.message });
+        }
+        if (recorded.kind === "project_not_found") {
+          throw new TRPCError({ code: "NOT_FOUND", message: recorded.message });
+        }
+
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const result = await runDomainEffect(
           withSpaceTxEffect(
             { userId: ctx.principal.userId, role: "authenticated" },
             (tx) =>
               Effect.promise(() =>
-                createHighlightAndIndex(tx, ctx.principal.spaceId, input),
+                createHighlightAndIndex(
+                  tx,
+                  ctx.principal.spaceId,
+                  highlightInput,
+                ),
               ),
           ),
           layer,
         );
         if (!result.ok) {
+          if (recorded.kind === "claimed") {
+            await transitionCaptureEvent(ctx.spaceDb, actor, {
+              kind: "fail",
+              eventId: recorded.event.id,
+              claimToken: recorded.claimToken,
+              errorCode: "highlight_failed",
+              errorMessage: "Highlight creation failed",
+            });
+          }
           throw new TRPCError({
             code: "INTERNAL_SERVER_ERROR",
             message: "Highlight creation failed",
@@ -1804,13 +2058,43 @@ export const appRouter = createTRPCRouter({
         }
         switch (result.value.kind) {
           case "ok":
-            return result.value.value;
+            if (recorded.kind === "claimed") {
+              await transitionCaptureEvent(ctx.spaceDb, actor, {
+                kind: "complete",
+                eventId: recorded.event.id,
+                claimToken: recorded.claimToken,
+                resultDocumentId: highlightInput.documentId,
+                resultHighlightId: result.value.value.highlightId,
+              });
+            }
+            return {
+              ...result.value.value,
+              captureEventId: recorded.event.id,
+            };
           case "not_found":
+            if (recorded.kind === "claimed") {
+              await transitionCaptureEvent(ctx.spaceDb, actor, {
+                kind: "fail",
+                eventId: recorded.event.id,
+                claimToken: recorded.claimToken,
+                errorCode: "document_not_found",
+                errorMessage: result.value.message,
+              });
+            }
             throw new TRPCError({
               code: "NOT_FOUND",
               message: result.value.message,
             });
           case "invalid_anchor":
+            if (recorded.kind === "claimed") {
+              await transitionCaptureEvent(ctx.spaceDb, actor, {
+                kind: "fail",
+                eventId: recorded.event.id,
+                claimToken: recorded.claimToken,
+                errorCode: "invalid_anchor",
+                errorMessage: result.value.message,
+              });
+            }
             throw new TRPCError({
               code: "BAD_REQUEST",
               message: result.value.message,
@@ -1833,25 +2117,81 @@ export const appRouter = createTRPCRouter({
           readOnly: false,
         },
         scope: "highlights:write",
-        inputSchema: StandaloneHighlightCreateInputSchema,
+        inputSchema: StandaloneHighlightDoorInputSchema,
       })
-      .input(StandaloneHighlightCreateInputSchema)
+      .input(StandaloneHighlightDoorInputSchema)
       .mutation(async ({ ctx, input }) => {
+        const actor = {
+          userId: ctx.principal.userId,
+          spaceId: ctx.principal.spaceId,
+        };
+        const { idempotencyKey, ...standaloneInput } = input;
+        const recorded = await recordCaptureEvent(ctx.spaceDb, actor, {
+          provider: "standalone_highlight",
+          idempotencyKey: idempotencyKey ?? "",
+          payload: { kind: "standalone_highlight", ...standaloneInput },
+        });
+        if (recorded.kind === "payload_conflict") {
+          throw new TRPCError({ code: "CONFLICT", message: recorded.message });
+        }
+        if (recorded.kind === "project_not_found") {
+          throw new TRPCError({ code: "NOT_FOUND", message: recorded.message });
+        }
+
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const result = await runDomainEffect(
           withSpaceTxEffect(
             { userId: ctx.principal.userId, role: "authenticated" },
             (tx) =>
               Effect.promise(() =>
-                createStandaloneHighlight(tx, ctx.principal.spaceId, input),
+                createStandaloneHighlight(
+                  tx,
+                  ctx.principal.spaceId,
+                  standaloneInput,
+                ),
               ),
           ),
           layer,
         );
         if (!result.ok) {
+          if (recorded.kind === "claimed") {
+            await transitionCaptureEvent(ctx.spaceDb, actor, {
+              kind: "fail",
+              eventId: recorded.event.id,
+              claimToken: recorded.claimToken,
+              errorCode: "standalone_highlight_failed",
+              errorMessage: "Standalone Highlight creation failed",
+            });
+          }
           throw new TRPCError({
             code: "INTERNAL_SERVER_ERROR",
             message: "Standalone Highlight creation failed",
+          });
+        }
+        if (result.value.kind === "ok") {
+          if (recorded.kind === "claimed") {
+            await transitionCaptureEvent(ctx.spaceDb, actor, {
+              kind: "complete",
+              eventId: recorded.event.id,
+              claimToken: recorded.claimToken,
+              resultHighlightId: result.value.value.highlightId,
+            });
+          }
+          return {
+            ...result.value.value,
+            captureEventId: recorded.event.id,
+          };
+        }
+        if (recorded.kind === "claimed") {
+          await transitionCaptureEvent(ctx.spaceDb, actor, {
+            kind: "fail",
+            eventId: recorded.event.id,
+            claimToken: recorded.claimToken,
+            errorCode:
+              result.value.kind === "conflict"
+                ? "target_conflict"
+                : result.value.kind,
+            errorMessage: result.value.message,
           });
         }
         return unwrapStandaloneHighlightOutcome(result.value);
@@ -2009,29 +2349,66 @@ export const appRouter = createTRPCRouter({
       })
       .input(UpsertNoteInputSchema)
       .mutation(async ({ ctx, input }) => {
+        const actor = {
+          userId: ctx.principal.userId,
+          spaceId: ctx.principal.spaceId,
+        };
+        const notePayload = {
+          title: input.title,
+          slug: input.slug,
+          bodyMarkdown: input.bodyMarkdown,
+          ...(input.links !== undefined ? { links: input.links } : {}),
+        };
+        const recorded = await recordCaptureEvent(ctx.spaceDb, actor, {
+          provider: "note",
+          idempotencyKey: input.idempotencyKey ?? "",
+          payload: { kind: "note", ...notePayload },
+        });
+        if (recorded.kind === "payload_conflict") {
+          throw new TRPCError({ code: "CONFLICT", message: recorded.message });
+        }
+        if (recorded.kind === "project_not_found") {
+          throw new TRPCError({ code: "NOT_FOUND", message: recorded.message });
+        }
+
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const result = await runDomainEffect(
           withSpaceTxEffect(
             { userId: ctx.principal.userId, role: "authenticated" },
             (tx) =>
               Effect.promise(() =>
-                upsertEvergreenNote(tx, ctx.principal.spaceId, {
-                  title: input.title,
-                  slug: input.slug,
-                  bodyMarkdown: input.bodyMarkdown,
-                  ...(input.links !== undefined ? { links: input.links } : {}),
-                }),
+                upsertEvergreenNote(tx, ctx.principal.spaceId, notePayload),
               ),
           ),
           layer,
         );
         if (!result.ok) {
+          if (recorded.kind === "claimed") {
+            await transitionCaptureEvent(ctx.spaceDb, actor, {
+              kind: "fail",
+              eventId: recorded.event.id,
+              claimToken: recorded.claimToken,
+              errorCode: "note_upsert_failed",
+              errorMessage: "Note upsert failed",
+            });
+          }
           throw new TRPCError({
             code: "INTERNAL_SERVER_ERROR",
             message: "Note upsert failed",
           });
         }
-        return result.value;
+        if (recorded.kind === "claimed") {
+          await transitionCaptureEvent(ctx.spaceDb, actor, {
+            kind: "complete",
+            eventId: recorded.event.id,
+            claimToken: recorded.claimToken,
+            resultNoteId: result.value.noteId,
+          });
+        }
+        return {
+          ...result.value,
+          captureEventId: recorded.event.id,
+        };
       }),
 
     list: scopedProcedure("brain:read")
@@ -2766,6 +3143,180 @@ export const appRouter = createTRPCRouter({
           });
         }
         return unwrapProjectOutcome(result.value);
+      }),
+  }),
+
+  captures: createTRPCRouter({
+    list: scopedProcedure("capture:read")
+      .meta({
+        rest: { method: "GET", path: "/captures" },
+        mcp: {
+          tool: "captures_list",
+          title: "List Capture Events",
+          description:
+            "Lists Capture Events in the active Space, optionally filtered by state or provider.",
+          readOnly: true,
+        },
+        scope: "capture:read",
+        inputSchema: CaptureListInputSchema,
+      })
+      .input(CaptureListInputSchema.default({ limit: 50 }))
+      .query(async ({ ctx, input }) => {
+        const layer = makeSpaceDbLayer(ctx.spaceDb);
+        const result = await runDomainEffect(
+          withSpaceTxEffect(
+            { userId: ctx.principal.userId, role: "authenticated" },
+            (tx) =>
+              Effect.promise(() =>
+                listCaptureEvents(tx, ctx.principal.spaceId, input),
+              ),
+          ),
+          layer,
+        );
+        if (!result.ok) {
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Capture list failed",
+          });
+        }
+        return { captures: result.value };
+      }),
+
+    get: scopedProcedure("capture:read")
+      .meta({
+        rest: { method: "GET", path: "/captures/detail" },
+        mcp: {
+          tool: "captures_get",
+          title: "Get Capture Event Detail",
+          description:
+            "Returns a single Capture Event with its payload, state, errors, and result pointers.",
+          readOnly: true,
+        },
+        scope: "capture:read",
+        inputSchema: CaptureIdInputSchema,
+      })
+      .input(CaptureIdInputSchema)
+      .query(async ({ ctx, input }) => {
+        const layer = makeSpaceDbLayer(ctx.spaceDb);
+        const result = await runDomainEffect(
+          withSpaceTxEffect(
+            { userId: ctx.principal.userId, role: "authenticated" },
+            (tx) =>
+              Effect.promise(() =>
+                getCaptureEvent(tx, ctx.principal.spaceId, input.id),
+              ),
+          ),
+          layer,
+        );
+        if (!result.ok) {
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Capture detail lookup failed",
+          });
+        }
+        if (result.value === null) {
+          throw new TRPCError({
+            code: "NOT_FOUND",
+            message: "Capture Event not found",
+          });
+        }
+        return { capture: result.value };
+      }),
+
+    retry: scopedProcedure("capture:write")
+      .meta({
+        rest: { method: "POST", path: "/captures/retry" },
+        mcp: {
+          tool: "captures_retry",
+          title: "Retry a Failed Capture Event",
+          description:
+            "Atomically claims a failed or lease-expired Capture Event and enqueues an IDs-only replay job.",
+          readOnly: false,
+        },
+        scope: "capture:write",
+        inputSchema: CaptureRetryInputSchema,
+      })
+      .input(CaptureRetryInputSchema)
+      .mutation(async ({ ctx, input }) => {
+        const outcome = await retryCaptureEvent(
+          ctx.spaceDb,
+          { userId: ctx.principal.userId, spaceId: ctx.principal.spaceId },
+          ctx.jobTransport,
+          input.id,
+        );
+        switch (outcome.kind) {
+          case "ok":
+            return {
+              capture: outcome.event,
+              jobQueued: outcome.jobQueued,
+            };
+          case "not_found":
+            throw new TRPCError({
+              code: "NOT_FOUND",
+              message: outcome.message,
+            });
+          case "conflict":
+            throw new TRPCError({
+              code: "CONFLICT",
+              message: outcome.message,
+            });
+          default: {
+            const exhaustive: never = outcome;
+            return exhaustive;
+          }
+        }
+      }),
+
+    discard: scopedProcedure("capture:write")
+      .meta({
+        rest: { method: "POST", path: "/captures/discard" },
+        mcp: {
+          tool: "captures_discard",
+          title: "Discard a Capture Event",
+          description:
+            "Marks a non-completed Capture Event as discarded so in-flight replays cannot overwrite it.",
+          readOnly: false,
+        },
+        scope: "capture:write",
+        inputSchema: CaptureDiscardInputSchema,
+      })
+      .input(CaptureDiscardInputSchema)
+      .mutation(async ({ ctx, input }) => {
+        const layer = makeSpaceDbLayer(ctx.spaceDb);
+        const result = await runDomainEffect(
+          withSpaceTxEffect(
+            { userId: ctx.principal.userId, role: "authenticated" },
+            (tx) =>
+              Effect.promise(() =>
+                discardCaptureEvent(tx, ctx.principal.spaceId, input.id),
+              ),
+          ),
+          layer,
+        );
+        if (!result.ok) {
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Capture discard failed",
+          });
+        }
+        switch (result.value.kind) {
+          case "ok":
+            return { capture: result.value.event };
+          case "not_found":
+            throw new TRPCError({
+              code: "NOT_FOUND",
+              message: result.value.message,
+            });
+          case "conflict":
+            throw new TRPCError({
+              code: "CONFLICT",
+              message: result.value.message,
+            });
+          default: {
+            const exhaustive: never = result.value;
+            return exhaustive;
+          }
+        }
       }),
   }),
 
