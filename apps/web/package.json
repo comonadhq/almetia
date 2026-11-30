@@ -14,6 +14,7 @@
   "dependencies": {
     "@almetia/ui": "workspace:*",
     "@tailwindcss/postcss": "catalog:",
+    "geist": "catalog:",
     "lucide-react": "catalog:",
     "next": "catalog:",
     "react": "catalog:",
