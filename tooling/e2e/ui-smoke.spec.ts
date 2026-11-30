@@ -110,6 +110,46 @@ async function runSeriousAxeCheck(
     }));
 }
 
+async function applyTheme(page: Page, theme: "light" | "dark"): Promise<void> {
+  await page.emulateMedia({ colorScheme: theme });
+  await page.evaluate(async (nextScheme) => {
+    document.documentElement.setAttribute("data-color-scheme", nextScheme);
+    document.documentElement.getBoundingClientRect();
+    for (const animation of document.getAnimations()) {
+      if (animation instanceof CSSTransition) {
+        animation.finish();
+      }
+    }
+    await new Promise<void>((resolve) =>
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+    );
+  }, theme);
+}
+
+async function applyViewportAndCheck(
+  page: Page,
+  options?: Pick<SmokeVisitOptions, "viewport" | "screenshotPath">,
+): Promise<readonly AxeViolation[]> {
+  if (options?.viewport !== undefined) {
+    await page.setViewportSize(options.viewport);
+    await page.evaluate(async () => {
+      document.documentElement.getBoundingClientRect();
+      for (const animation of document.getAnimations()) {
+        if (animation instanceof CSSTransition) {
+          animation.finish();
+        }
+      }
+      await new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+      );
+    });
+  }
+  if (options?.screenshotPath !== undefined) {
+    await page.screenshot({ path: options.screenshotPath, fullPage: true });
+  }
+  return runSeriousAxeCheck(page);
+}
+
 export async function visit(
   page: Page,
   route: string,
@@ -123,16 +163,11 @@ export async function visit(
   }
   await page.goto(route, { waitUntil: "networkidle" });
   if (options?.theme !== undefined) {
-    const scheme = options.theme;
-    await page.evaluate((nextScheme) => {
-      document.documentElement.setAttribute("data-color-scheme", nextScheme);
-    }, scheme);
-    await page.waitForTimeout(100);
+    await applyTheme(page, options.theme);
   }
-  if (options?.screenshotPath !== undefined) {
-    await page.screenshot({ path: options.screenshotPath, fullPage: true });
-  }
-  return runSeriousAxeCheck(page);
+  return applyViewportAndCheck(page, {
+    screenshotPath: options?.screenshotPath,
+  });
 }
 
 export type SmokeRoutes = readonly string[];
@@ -158,16 +193,33 @@ export async function smokeRoutes(
   }
 
   for (const route of routes) {
+    const firstViewport = viewports[0];
+    if (firstViewport !== undefined) {
+      await options.page.setViewportSize({
+        width: firstViewport.width,
+        height: firstViewport.height,
+      });
+    }
+    await options.page.goto(route, { waitUntil: "networkidle" });
+
+    const currentPath = new URL(options.page.url()).pathname;
+    expect(
+      currentPath,
+      `Expected to stay on ${route}, ended on ${currentPath}`,
+    ).toBe(route);
+
+    const safeName =
+      route === "/"
+        ? "today"
+        : route.startsWith("/documents/")
+          ? "reader"
+          : route.startsWith("/projects/")
+            ? "project-detail"
+            : route.replace(/^\//, "").replace(/[^a-zA-Z0-9_-]+/g, "-");
+
     for (const theme of themes) {
+      await applyTheme(options.page, theme);
       for (const viewport of viewports) {
-        const safeName =
-          route === "/"
-            ? "today"
-            : route.startsWith("/documents/")
-              ? "reader"
-              : route.startsWith("/projects/")
-                ? "project-detail"
-                : route.replace(/^\//, "").replace(/[^a-zA-Z0-9_-]+/g, "-");
         const screenshotPath =
           options.screenshotDir !== undefined
             ? join(
@@ -175,17 +227,10 @@ export async function smokeRoutes(
                 `${safeName}-${theme}-${viewport.width}.png`,
               )
             : undefined;
-        const violations = await visit(options.page, route, {
-          theme,
+        const violations = await applyViewportAndCheck(options.page, {
           viewport: { width: viewport.width, height: viewport.height },
           screenshotPath,
         });
-
-        const currentPath = new URL(options.page.url()).pathname;
-        expect(
-          currentPath,
-          `Expected to stay on ${route}, ended on ${currentPath}`,
-        ).toBe(route);
 
         expect(
           violations,
@@ -211,7 +256,6 @@ export async function smokeRoutes(
 interface SeededSession {
   readonly userId: string;
   readonly email: string;
-  readonly loginTokenHash: string;
   readonly documentId: string;
   readonly standaloneHighlightId: string;
   readonly projectId: string;
@@ -276,22 +320,7 @@ async function createSeededUser(): Promise<SeededSession> {
   try {
     await mirrorSeededUser(created.id, email);
 
-    const seedLinkRes = await fetch(
-      `${SUPABASE_URL}/auth/v1/admin/generate_link`,
-      {
-        method: "POST",
-        headers: adminHeaders,
-        body: JSON.stringify({ type: "magiclink", email }),
-      },
-    );
-    if (!seedLinkRes.ok) {
-      throw new Error(`Failed to generate seed link: ${seedLinkRes.status}`);
-    }
-    const seedLink = GenerateLinkResponseSchema.parse(await seedLinkRes.json());
-    const seedHash = seedLink.properties?.hashed_token ?? seedLink.hashed_token;
-    if (seedHash === undefined) {
-      throw new Error("Supabase generate_link omitted hashed_token");
-    }
+    const seedHash = await generateMagicLinkHash(email);
 
     const verifyRes = await fetch(`${SUPABASE_URL}/auth/v1/verify`, {
       method: "POST",
@@ -405,30 +434,9 @@ async function createSeededUser(): Promise<SeededSession> {
       );
     }
 
-    const loginLinkRes = await fetch(
-      `${SUPABASE_URL}/auth/v1/admin/generate_link`,
-      {
-        method: "POST",
-        headers: adminHeaders,
-        body: JSON.stringify({ type: "magiclink", email }),
-      },
-    );
-    if (!loginLinkRes.ok) {
-      throw new Error(`Failed to generate login link: ${loginLinkRes.status}`);
-    }
-    const loginLink = GenerateLinkResponseSchema.parse(
-      await loginLinkRes.json(),
-    );
-    const loginTokenHash =
-      loginLink.properties?.hashed_token ?? loginLink.hashed_token;
-    if (loginTokenHash === undefined) {
-      throw new Error("Supabase generate_link omitted login hashed_token");
-    }
-
     return {
       userId: created.id,
       email,
-      loginTokenHash,
       documentId: savedDoc.document.id,
       standaloneHighlightId: savedStandalone.highlight.id,
       projectId: savedProject.project.id,
@@ -448,6 +456,38 @@ async function deleteSeededUser(userId: string): Promise<void> {
     },
   });
   await cleanupMirroredUser(userId);
+}
+
+async function generateMagicLinkHash(email: string): Promise<string> {
+  const adminHeaders = {
+    apikey: SUPABASE_SERVICE_ROLE_KEY,
+    authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`,
+    "content-type": "application/json",
+  };
+  const linkRes = await fetch(`${SUPABASE_URL}/auth/v1/admin/generate_link`, {
+    method: "POST",
+    headers: adminHeaders,
+    body: JSON.stringify({ type: "magiclink", email }),
+  });
+  if (!linkRes.ok) {
+    throw new Error(`Failed to generate magic link: ${linkRes.status}`);
+  }
+  const parsed = GenerateLinkResponseSchema.parse(await linkRes.json());
+  const hash = parsed.properties?.hashed_token ?? parsed.hashed_token;
+  if (hash === undefined) {
+    throw new Error("Supabase generate_link omitted hashed_token");
+  }
+  return hash;
+}
+
+async function signInPortal(page: Page, email: string): Promise<void> {
+  const tokenHash = await generateMagicLinkHash(email);
+  await page.goto(
+    `/auth/confirm?token_hash=${encodeURIComponent(tokenHash)}&type=magiclink&next=/`,
+    { waitUntil: "networkidle" },
+  );
+  await page.getByRole("button", { name: "Continue to Almetia" }).click();
+  await page.waitForURL((url) => url.pathname === "/", { timeout: 15_000 });
 }
 
 test.describe("Almetia UI axe smoke", () => {
@@ -495,12 +535,7 @@ test.describe("Almetia UI axe smoke", () => {
       checkSidewaysScroll: true,
     });
 
-    await page.goto(
-      `/auth/confirm?token_hash=${encodeURIComponent(seeded.loginTokenHash)}&type=magiclink&next=/`,
-      { waitUntil: "networkidle" },
-    );
-    await page.getByRole("button", { name: "Continue to Almetia" }).click();
-    await page.waitForURL((url) => url.pathname === "/", { timeout: 15_000 });
+    await signInPortal(page, seeded.email);
 
     const portalRoutes = [
       "/",
@@ -532,6 +567,25 @@ test.describe("Almetia UI axe smoke", () => {
 
     expect(trpcRequests.length).toBeGreaterThan(0);
     expect(v1Requests).toEqual([]);
+  });
+
+  test("seeded user completes M2 portal interactions with zero /v1 calls", async ({
+    page,
+  }) => {
+    expect(seeded).not.toBeNull();
+    if (seeded === null) {
+      return;
+    }
+
+    const trpcRequests: string[] = [];
+    const v1Requests: string[] = [];
+    page.on("request", (req) => {
+      const pathname = new URL(req.url()).pathname;
+      if (pathname.startsWith("/trpc/")) trpcRequests.push(pathname);
+      if (pathname.startsWith("/v1/")) v1Requests.push(pathname);
+    });
+
+    await signInPortal(page, seeded.email);
 
     await page.setViewportSize({ width: 375, height: 812 });
     await page.goto("/", { waitUntil: "networkidle" });
@@ -726,6 +780,7 @@ test.describe("Almetia UI axe smoke", () => {
     await page.keyboard.press("Escape");
     await expect(alertDialog).toBeHidden();
 
+    expect(trpcRequests.length).toBeGreaterThan(0);
     expect(v1Requests).toEqual([]);
   });
 });
