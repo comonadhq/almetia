@@ -29,15 +29,14 @@ import {
   sources,
   withSpaceTransaction,
 } from "@almetia/db";
-import { AiService, FakeAiLayer, makeGatewayAiLayer } from "@almetia/domain-ai";
+import { embedTextsWithFallback } from "@almetia/domain-ai";
 import {
   canonicalizeUrl,
   sanitize,
   sanitizeMarkdown,
-  type WebFetchService,
 } from "@almetia/domain-ingestion";
 import { JOB_SCHEMAS } from "@almetia/jobs";
-import { logError, logInfo, logWarn } from "@almetia/logger";
+import { logError, logInfo } from "@almetia/logger";
 import {
   type CaptureProvider,
   CaptureProviderSchema,
@@ -51,9 +50,12 @@ import {
 } from "@almetia/schemas";
 import { schedules, schemaTask } from "@trigger.dev/sdk/v3";
 import { and, eq, isNull, ne, or, sql } from "drizzle-orm";
-import { Effect, type Layer } from "effect";
 import { z } from "zod";
-import { almetiaDbQueue, executeCacheDocumentUrl } from "./documents";
+import {
+  almetiaDbQueue,
+  type CacheDocumentDeps,
+  executeCacheDocumentUrl,
+} from "./documents";
 
 export interface CaptureReplayPayload {
   readonly spaceId: string;
@@ -79,9 +81,7 @@ export type ReplayFetchReceivedEmailFn = (
   emailId: string,
 ) => Promise<ReplayResendReceivedEmail>;
 
-export interface CaptureReplayDeps {
-  readonly spaceDb: SpaceDb;
-  readonly webFetchLayer?: Layer.Layer<WebFetchService>;
+export interface CaptureReplayDeps extends CacheDocumentDeps {
   readonly fetchReceivedEmail?: ReplayFetchReceivedEmailFn;
   readonly resendApiKey?: string;
 }
@@ -260,33 +260,8 @@ function matchesStandaloneReplayPayload(
   );
 }
 
-function resolveReplayAiLayer(): Layer.Layer<AiService> {
-  const apiKey = process.env.AI_GATEWAY_API_KEY;
-  if (apiKey !== undefined && apiKey.trim().length > 0) {
-    return makeGatewayAiLayer({ apiKey });
-  }
-  return FakeAiLayer;
-}
-
 async function embedReplaySearchText(text: string): Promise<readonly number[]> {
-  const program = Effect.flatMap(AiService, (svc) =>
-    svc.embedTexts([text]),
-  ).pipe(
-    Effect.catchTag("AiError", (err) =>
-      Effect.sync(() => {
-        logWarn("ai.embed.degraded", {
-          count: 1,
-          operation: err.operation,
-          message: err.message,
-        });
-        const empty: readonly (readonly number[])[] = [[]];
-        return empty;
-      }),
-    ),
-  );
-  const vectors = await Effect.runPromise(
-    Effect.provide(program, resolveReplayAiLayer()),
-  );
+  const vectors = await embedTextsWithFallback([text]);
   return vectors[0] ?? [];
 }
 

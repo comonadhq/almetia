@@ -48,6 +48,10 @@
       "obligation": "B08-REPLAY-1"
     },
     {
+      "path": "packages/domain-ai/src/*",
+      "obligation": "B08-REPLAY-1"
+    },
+    {
       "path": "apps/api/src/auth/jwks.ts",
       "obligation": "B08-FALLBACK-1"
     },

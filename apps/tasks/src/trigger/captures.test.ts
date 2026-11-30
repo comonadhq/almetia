@@ -1,5 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import {
   bootSpaceDb,
   captureEvents,
@@ -737,5 +739,13 @@ describe("apps/tasks capture replay, URL status sync, and 30-day purge", () => {
     if (dupResult.outcome === "completed") {
       expect(dupResult.resultHighlightId).toBe(seeded.existingId);
     }
+  });
+
+  test("keeps Effect orchestration out of apps/tasks/src/trigger/captures.ts (ADR 0002)", () => {
+    const source = readFileSync(
+      resolve(import.meta.dir, "captures.ts"),
+      "utf8",
+    );
+    expect(source).not.toMatch(/from\s+["']effect(?:\/|["'])/);
   });
 });
