@@ -51,12 +51,18 @@ export function useReadingProgressSync({
 
   const [progress, setProgress] = useState(safeInitial);
   const activeDocIdRef = useRef<string | null>(null);
+  const initialProgressRef = useRef<number>(safeInitial);
   const lastPersistedRef = useRef<number>(safeInitial);
 
   useEffect(() => {
+    initialProgressRef.current = safeInitial;
+  }, [safeInitial]);
+
+  useEffect(() => {
+    const restoreTarget = initialProgressRef.current;
     activeDocIdRef.current = documentId;
-    setProgress(safeInitial);
-    lastPersistedRef.current = safeInitial;
+    setProgress(restoreTarget);
+    lastPersistedRef.current = restoreTarget;
 
     if (!ready || documentId === null) {
       return;
@@ -73,9 +79,9 @@ export function useReadingProgressSync({
       }
       const scrollHeight = document.documentElement.scrollHeight;
       const clientHeight = window.innerHeight;
-      if (safeInitial > 0) {
+      if (restoreTarget > 0) {
         const targetTop = computeTargetScrollTop(
-          safeInitial,
+          restoreTarget,
           scrollHeight,
           clientHeight,
         );
@@ -128,7 +134,7 @@ export function useReadingProgressSync({
       window.cancelAnimationFrame(rafId);
       window.removeEventListener("scroll", handleScroll);
     };
-  }, [debounceMs, documentId, ready, safeInitial]);
+  }, [debounceMs, documentId, ready]);
 
   return { progress };
 }

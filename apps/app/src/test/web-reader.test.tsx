@@ -899,4 +899,128 @@ describe("Web Reader mounted behavior", () => {
     });
     expect(savedNotes).toEqual(["Keep this reflection across retry"]);
   });
+
+  test("does not re-restore scroll position or cancel pending scroll writes when loadDocument refreshes the same Document", async () => {
+    const user = userEvent.setup();
+    let serverProgress = 0.2;
+    let brainStatus: "none" | "evergreen" = "none";
+    const progressWrites: number[] = [];
+    const scrollCalls: number[] = [];
+
+    Reflect.set(window, "scrollTo", (options?: ScrollToOptions | number) => {
+      if (
+        typeof options === "object" &&
+        options !== null &&
+        typeof options.top === "number"
+      ) {
+        scrollCalls.push(options.top);
+      }
+    });
+
+    setWindowScrollMetrics({
+      scrollY: 0,
+      scrollHeight: 2000,
+      innerHeight: 1000,
+    });
+    testNavigation.params = { id: DOC_A_ID };
+
+    installFetchMock((url, init) => {
+      if (url.includes("/trpc/documents.get")) {
+        return trpcOk({
+          document: {
+            id: DOC_A_ID,
+            spaceId: "99999999-9999-4999-8999-999999999999",
+            kind: "web",
+            title: "Refresh Stable Reader",
+            author: null,
+            canonicalUrl: null,
+            readingStatus: "inbox",
+            brainStatus,
+            fetchStatus: "ready",
+            readingProgress: serverProgress,
+            createdAt: "2026-11-30T10:00:00.000Z",
+            updatedAt: "2026-11-30T10:00:00.000Z",
+          },
+          snapshot: {
+            id: SNAP_A_V2,
+            markdownContent: MARKDOWN_A,
+            extractedWith: "defuddle",
+            capturedAt: "2026-11-30T10:00:00.000Z",
+          },
+          highlights: [],
+          projectIds: [],
+          projects: [],
+        });
+      }
+      if (url.includes("/trpc/documents.updateProgress")) {
+        const parsed = z
+          .object({ readingProgress: z.number() })
+          .parse(readTrpcInput(url, init));
+        serverProgress = parsed.readingProgress;
+        progressWrites.push(parsed.readingProgress);
+        return trpcOk({
+          document: {
+            id: DOC_A_ID,
+            readingProgress: parsed.readingProgress,
+            syncSeq: 25,
+            syncXid: 410,
+            updatedAt: "2026-11-30T10:06:00.000Z",
+          },
+        });
+      }
+      if (url.includes("/trpc/documents.triage")) {
+        brainStatus = "evergreen";
+        return trpcOk({
+          document: {
+            id: DOC_A_ID,
+            readingStatus: "inbox",
+            brainStatus: "evergreen",
+          },
+          recallCardsEnrolled: 0,
+        });
+      }
+      if (url.includes("/trpc/projects.list")) return trpcOk({ projects: [] });
+      if (url.includes("/trpc/brain.relatedHighlights")) {
+        return trpcOk({ documentId: DOC_A_ID, related: [] });
+      }
+      return trpcOk({});
+    });
+
+    render(<DocumentReaderPage />);
+    await waitFor(() => {
+      expect(scrollCalls).toEqual([200]);
+    });
+
+    setWindowScrollMetrics({
+      scrollY: 500,
+      scrollHeight: 2000,
+      innerHeight: 1000,
+    });
+    fireEvent.scroll(window);
+    await waitFor(
+      () => {
+        expect(progressWrites).toEqual([0.5]);
+      },
+      { timeout: 1500 },
+    );
+
+    setWindowScrollMetrics({
+      scrollY: 800,
+      scrollHeight: 2000,
+      innerHeight: 1000,
+    });
+    fireEvent.scroll(window);
+
+    await user.click(
+      screen.getByRole("button", { name: "Keep in Second Brain" }),
+    );
+
+    await waitFor(
+      () => {
+        expect(progressWrites).toEqual([0.5, 0.8]);
+      },
+      { timeout: 1500 },
+    );
+    expect(scrollCalls).toEqual([200]);
+  });
 });
