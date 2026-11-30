@@ -41,18 +41,82 @@ export function parseFlySecretNames(rawJson: string): readonly string[] {
   return entries.map((entry) => entry.name);
 }
 
-export interface DeployPreflightInput {
+export type DeployPreflightMode = "all" | "schema" | "api";
+
+const PREFLIGHT_MODES: readonly DeployPreflightMode[] = [
+  "all",
+  "schema",
+  "api",
+];
+
+function isDeployPreflightMode(value: string): value is DeployPreflightMode {
+  return PREFLIGHT_MODES.some((mode) => mode === value);
+}
+
+export type ModeParseResult =
+  | { readonly ok: true; readonly mode: DeployPreflightMode }
+  | { readonly ok: false; readonly reason: string };
+
+export function parseDeployPreflightMode(
+  argv: readonly string[],
+): ModeParseResult {
+  if (argv.length === 0) {
+    return { ok: true, mode: "all" };
+  }
+  const first = argv[0];
+  if (first === undefined) {
+    return { ok: true, mode: "all" };
+  }
+  if (first === "--mode") {
+    const value = argv[1];
+    if (value === undefined || argv.length !== 2) {
+      return {
+        ok: false,
+        reason: "Expected --mode <all|schema|api>",
+      };
+    }
+    if (!isDeployPreflightMode(value)) {
+      return {
+        ok: false,
+        reason: `Unknown --mode value: ${value}`,
+      };
+    }
+    return { ok: true, mode: value };
+  }
+  if (first.startsWith("--mode=") && argv.length === 1) {
+    const value = first.slice("--mode=".length);
+    if (!isDeployPreflightMode(value)) {
+      return {
+        ok: false,
+        reason: `Unknown --mode value: ${value}`,
+      };
+    }
+    return { ok: true, mode: value };
+  }
+  return {
+    ok: false,
+    reason: `Unexpected arguments: ${argv.join(" ")}`,
+  };
+}
+
+export interface ApiPreflightInput {
   readonly flySecrets: readonly string[];
+}
+
+export interface SchemaPreflightInput {
   readonly requiredMigrations: readonly string[];
   readonly appliedMigrations: readonly string[];
 }
+
+export interface DeployPreflightInput
+  extends ApiPreflightInput, SchemaPreflightInput {}
 
 export type DeployPreflightVerdict =
   | { readonly ok: true }
   | { readonly ok: false; readonly reasons: readonly string[] };
 
-export function evaluateDeployPreflight(
-  input: DeployPreflightInput,
+export function evaluateApiPreflight(
+  input: ApiPreflightInput,
 ): DeployPreflightVerdict {
   const reasons: string[] = [];
   const secretSet = new Set(input.flySecrets);
@@ -61,7 +125,13 @@ export function evaluateDeployPreflight(
       reasons.push(`Missing required Fly secret: ${secretName}`);
     }
   }
+  return reasons.length === 0 ? { ok: true } : { ok: false, reasons };
+}
 
+export function evaluateSchemaPreflight(
+  input: SchemaPreflightInput,
+): DeployPreflightVerdict {
+  const reasons: string[] = [];
   if (input.requiredMigrations.length === 0) {
     reasons.push("No migration files found in repository");
   }
@@ -72,7 +142,18 @@ export function evaluateDeployPreflight(
       reasons.push(`Pending schema migration not applied: ${version}`);
     }
   }
+  return reasons.length === 0 ? { ok: true } : { ok: false, reasons };
+}
 
+export function evaluateDeployPreflight(
+  input: DeployPreflightInput,
+): DeployPreflightVerdict {
+  const apiVerdict = evaluateApiPreflight(input);
+  const schemaVerdict = evaluateSchemaPreflight(input);
+  const reasons = [
+    ...(apiVerdict.ok ? [] : apiVerdict.reasons),
+    ...(schemaVerdict.ok ? [] : schemaVerdict.reasons),
+  ];
   return reasons.length === 0 ? { ok: true } : { ok: false, reasons };
 }
 
@@ -109,33 +190,76 @@ function listFlySecrets(configPath: string): readonly string[] {
 }
 
 if (import.meta.main) {
-  const databaseUrl = process.env.DATABASE_URL?.trim() ?? "";
-  if (databaseUrl.length === 0) {
-    process.stderr.write(
-      "deploy-preflight FAIL: DATABASE_URL is required to verify schema migrations\n",
-    );
+  const parsedMode = parseDeployPreflightMode(process.argv.slice(2));
+  if (!parsedMode.ok) {
+    process.stderr.write(`deploy-preflight FAIL: ${parsedMode.reason}\n`);
     process.exit(1);
   }
 
-  const flyConfig = resolve(ROOT, "apps/api/fly.toml");
-  const flySecrets = listFlySecrets(flyConfig);
-  const requiredMigrations = loadRequiredMigrationVersions();
-  const appliedMigrations = await queryAppliedMigrations(databaseUrl);
-
-  const verdict = evaluateDeployPreflight({
-    flySecrets,
-    requiredMigrations,
-    appliedMigrations,
-  });
-
-  if (!verdict.ok) {
-    for (const reason of verdict.reasons) {
+  const failVerdict = (reasons: readonly string[]): never => {
+    for (const reason of reasons) {
       process.stderr.write(`deploy-preflight FAIL: ${reason}\n`);
     }
     process.exit(1);
-  }
+  };
 
-  process.stdout.write(
-    `deploy-preflight PASS: TRIGGER_SECRET_KEY present and ${String(requiredMigrations.length)} migrations applied.\n`,
-  );
+  const flyConfig = resolve(ROOT, "apps/api/fly.toml");
+
+  switch (parsedMode.mode) {
+    case "schema": {
+      const databaseUrl = process.env.DATABASE_URL?.trim() ?? "";
+      if (databaseUrl.length === 0) {
+        failVerdict(["DATABASE_URL is required to verify schema migrations"]);
+      }
+      const requiredMigrations = loadRequiredMigrationVersions();
+      const appliedMigrations = await queryAppliedMigrations(databaseUrl);
+      const verdict = evaluateSchemaPreflight({
+        requiredMigrations,
+        appliedMigrations,
+      });
+      if (!verdict.ok) {
+        failVerdict(verdict.reasons);
+      }
+      process.stdout.write(
+        `deploy-preflight PASS: ${String(requiredMigrations.length)} migrations applied.\n`,
+      );
+      break;
+    }
+    case "api": {
+      const flySecrets = listFlySecrets(flyConfig);
+      const verdict = evaluateApiPreflight({ flySecrets });
+      if (!verdict.ok) {
+        failVerdict(verdict.reasons);
+      }
+      process.stdout.write(
+        "deploy-preflight PASS: TRIGGER_SECRET_KEY present.\n",
+      );
+      break;
+    }
+    case "all": {
+      const databaseUrl = process.env.DATABASE_URL?.trim() ?? "";
+      if (databaseUrl.length === 0) {
+        failVerdict(["DATABASE_URL is required to verify schema migrations"]);
+      }
+      const flySecrets = listFlySecrets(flyConfig);
+      const requiredMigrations = loadRequiredMigrationVersions();
+      const appliedMigrations = await queryAppliedMigrations(databaseUrl);
+      const verdict = evaluateDeployPreflight({
+        flySecrets,
+        requiredMigrations,
+        appliedMigrations,
+      });
+      if (!verdict.ok) {
+        failVerdict(verdict.reasons);
+      }
+      process.stdout.write(
+        `deploy-preflight PASS: TRIGGER_SECRET_KEY present and ${String(requiredMigrations.length)} migrations applied.\n`,
+      );
+      break;
+    }
+    default: {
+      const unhandled: never = parsedMode.mode;
+      throw new Error(`Unhandled preflight mode: ${String(unhandled)}`);
+    }
+  }
 }
