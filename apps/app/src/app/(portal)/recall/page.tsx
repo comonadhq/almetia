@@ -11,9 +11,10 @@ import {
   EmptyState,
 } from "@almetia/ui";
 import { CheckCircle2, Eye, RefreshCw, Sparkles } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   createApiClient,
+  createReviewEventId,
   fetchDailyRecall,
   type RecallCardItem,
   submitRecallReview,
@@ -60,12 +61,14 @@ function RecallCardView({
   card,
   remaining,
   revealed,
+  submitting,
   onReveal,
   onGrade,
 }: {
   readonly card: RecallCardItem;
   readonly remaining: number;
   readonly revealed: boolean;
+  readonly submitting: boolean;
   readonly onReveal: () => void;
   readonly onGrade: (rating: ReviewRating) => void;
 }) {
@@ -124,6 +127,7 @@ function RecallCardView({
               <Button
                 key={rating.value}
                 variant={rating.value === 3 ? "evergreen" : "outline"}
+                disabled={submitting}
                 onClick={() => onGrade(rating.value)}
               >
                 <span>{rating.label}</span>
@@ -144,11 +148,19 @@ export default function DailyRecallPage() {
   const [revealed, setRevealed] = useState(false);
   const [completedCount, setCompletedCount] = useState(0);
   const [loading, setLoading] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const pendingGradeRef = useRef<{
+    readonly cardId: string;
+    readonly rating: ReviewRating;
+    readonly eventId: string;
+    readonly reviewedAt: string;
+  } | null>(null);
 
   const loadDeck = useCallback(async () => {
     setLoading(true);
     setError(null);
+    pendingGradeRef.current = null;
     try {
       const client = createApiClient();
       const res = await fetchDailyRecall(client, 15);
@@ -170,16 +182,33 @@ export default function DailyRecallPage() {
   const current = cards[0];
 
   async function handleGrade(rating: ReviewRating) {
-    if (!current) return;
+    if (!current || submitting) return;
+    setSubmitting(true);
     setError(null);
+    const existing = pendingGradeRef.current;
+    const grade =
+      existing !== null &&
+      existing.cardId === current.id &&
+      existing.rating === rating
+        ? existing
+        : {
+            cardId: current.id,
+            rating,
+            eventId: createReviewEventId(),
+            reviewedAt: new Date().toISOString(),
+          };
+    pendingGradeRef.current = grade;
     try {
       const client = createApiClient();
-      await submitRecallReview(client, { cardId: current.id, rating });
+      await submitRecallReview(client, grade);
+      pendingGradeRef.current = null;
       setCards((prev) => prev.slice(1));
       setRevealed(false);
       setCompletedCount((prev) => prev + 1);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Review submission failed");
+    } finally {
+      setSubmitting(false);
     }
   }
 
@@ -223,6 +252,7 @@ export default function DailyRecallPage() {
           card={current}
           remaining={cards.length}
           revealed={revealed}
+          submitting={submitting}
           onReveal={() => setRevealed(true)}
           onGrade={(rating) => void handleGrade(rating)}
         />

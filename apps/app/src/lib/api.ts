@@ -366,22 +366,39 @@ export function fetchDailyRecall(
   );
 }
 
+export function createReviewEventId(): string {
+  return globalThis.crypto.randomUUID();
+}
+
 export function submitRecallReview(
   client: AlmetiaApiClient,
   input: {
     readonly cardId: string;
     readonly rating: ReviewRating;
+    readonly eventId?: string;
+    readonly reviewedAt?: string;
     readonly reviewDurationMs?: number;
   },
 ) {
+  const payload = {
+    cardId: input.cardId,
+    rating: input.rating,
+    eventId: input.eventId ?? createReviewEventId(),
+    reviewedAt: input.reviewedAt ?? new Date().toISOString(),
+    ...(input.reviewDurationMs !== undefined
+      ? { reviewDurationMs: input.reviewDurationMs }
+      : {}),
+  };
   return requestJson(
     client,
     "/recall/review",
     z.object({
       card: z.object({ id: z.string(), dueAt: z.string(), reps: z.number() }),
       reviewLogId: z.string(),
+      eventId: z.string().optional(),
+      deduplicated: z.boolean().optional(),
     }),
-    { method: "POST", body: JSON.stringify(input) },
+    { method: "POST", body: JSON.stringify(payload) },
   );
 }
 

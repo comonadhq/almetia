@@ -4,6 +4,8 @@ import {
   type LocalSpaceStore,
   type OutboxReport,
   pullSpacePages,
+  type RecordedReview,
+  recordReview,
   type SyncCursor,
   type SyncCursorState,
   type SyncFailed,
@@ -150,25 +152,24 @@ export function queueOfflineHighlight(
 export function queueOfflineReview(
   store: LocalSpaceStore,
   input: {
-    readonly id: string;
+    readonly id?: string | undefined;
     readonly cardId: string;
     readonly rating: ReviewRating;
-    readonly reviewDurationMs?: number;
-    readonly spaceId?: string;
+    readonly eventId?: string | undefined;
+    readonly reviewedAt?: string | undefined;
+    readonly reviewDurationMs?: number | undefined;
+    readonly spaceId?: string | undefined;
   },
-): void {
-  store.enqueueOutbox(
-    input.id,
-    "submit_review",
-    {
-      cardId: input.cardId,
-      rating: input.rating,
-      ...(input.reviewDurationMs !== undefined
-        ? { reviewDurationMs: input.reviewDurationMs }
-        : {}),
-    },
-    input.spaceId !== undefined ? { spaceId: input.spaceId } : undefined,
-  );
+): RecordedReview {
+  return recordReview(store, {
+    id: input.id,
+    cardId: input.cardId,
+    rating: input.rating,
+    eventId: input.eventId,
+    reviewedAt: input.reviewedAt,
+    reviewDurationMs: input.reviewDurationMs,
+    spaceId: input.spaceId,
+  });
 }
 
 export function isTrustedOfflineCache(

@@ -1,4 +1,5 @@
 import type { ReviewRating } from "@almetia/schemas";
+import { createReviewEventId } from "@almetia/sqlite-sync";
 import { useFocusEffect } from "expo-router";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
@@ -65,9 +66,10 @@ export default function MobileRecallScreen() {
     });
     if (spaceId === null) return;
     queueOfflineReview(store, {
-      id: `review:${current.id}:${Date.now()}`,
       cardId: current.id,
       rating,
+      eventId: createReviewEventId(),
+      reviewedAt: new Date().toISOString(),
       spaceId,
     });
     reload();

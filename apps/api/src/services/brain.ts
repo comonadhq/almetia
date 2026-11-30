@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   type AlmetiaDb,
   chunks,
@@ -17,7 +17,9 @@ import {
 } from "@almetia/domain-ai";
 import {
   canEnrollDocumentForRecall,
+  clampReviewedAt,
   type RecallCardState,
+  type ReviewInput,
   scheduleRecallCard,
   selectDailyQueue,
 } from "@almetia/domain-recall";
@@ -28,8 +30,58 @@ import type {
   RecallMode,
   ReviewRating,
 } from "@almetia/schemas";
-import { and, desc, eq, isNull } from "drizzle-orm";
-import { Effect, type Layer } from "effect";
+import { and, desc, eq, isNull, TransactionRollbackError } from "drizzle-orm";
+import { Data, Effect, type Layer } from "effect";
+import { z } from "zod";
+
+const StoredReviewCardSchema = z.object({
+  id: z.string(),
+  mode: z.enum(["passive_resurface", "cloze", "qa"]),
+  dueAt: z.string(),
+  stability: z.number(),
+  difficulty: z.number(),
+  scheduledDays: z.number(),
+  reps: z.number(),
+  lapses: z.number(),
+  state: z.number(),
+  syncSeq: z.number().int().nonnegative().optional(),
+  syncXid: z.number().int().nonnegative().optional(),
+});
+
+export type { ReviewInput };
+
+export class ReviewConflict extends Data.TaggedError("ReviewConflict")<{
+  readonly eventId: string;
+  readonly cardId: string;
+  readonly existingCardId: string;
+  readonly existingRating: number;
+  readonly rating: ReviewRating;
+  readonly message: string;
+}> {}
+
+export interface ReviewResult {
+  readonly card: {
+    readonly id: string;
+    readonly mode: RecallMode;
+    readonly dueAt: string;
+    readonly stability: number;
+    readonly difficulty: number;
+    readonly scheduledDays: number;
+    readonly reps: number;
+    readonly lapses: number;
+    readonly state: number;
+    readonly syncSeq?: number | undefined;
+    readonly syncXid?: number | undefined;
+  };
+  readonly reviewLogId: string;
+  readonly eventId: string;
+  readonly deduplicated: boolean;
+}
+
+export type SubmitRecallReviewOutcome =
+  | { readonly kind: "ok"; readonly value: ReviewResult }
+  | { readonly kind: "not_found" }
+  | { readonly kind: "conflict"; readonly error: ReviewConflict };
 
 function resolveAiLayer(): Layer.Layer<AiService> {
   const apiKey = process.env.AI_GATEWAY_API_KEY;
@@ -365,16 +417,83 @@ export async function getDailyRecallQueue(
   }));
 }
 
+function serializeCardResult(card: {
+  readonly id: string;
+  readonly mode: RecallMode;
+  readonly dueAt: Date;
+  readonly stability: number;
+  readonly difficulty: number;
+  readonly scheduledDays: number;
+  readonly reps: number;
+  readonly lapses: number;
+  readonly state: number;
+  readonly syncSeq?: number | undefined;
+  readonly syncXid?: number | undefined;
+}): ReviewResult["card"] {
+  return {
+    id: card.id,
+    mode: card.mode,
+    dueAt: card.dueAt.toISOString(),
+    stability: card.stability,
+    difficulty: card.difficulty,
+    scheduledDays: card.scheduledDays,
+    reps: card.reps,
+    lapses: card.lapses,
+    state: card.state,
+    ...(card.syncSeq !== undefined ? { syncSeq: card.syncSeq } : {}),
+    ...(card.syncXid !== undefined ? { syncXid: card.syncXid } : {}),
+  };
+}
+
+function resolveReplayCard(
+  fallback: {
+    readonly id: string;
+    readonly mode: RecallMode;
+    readonly dueAt: Date;
+    readonly stability: number;
+    readonly difficulty: number;
+    readonly scheduledDays: number;
+    readonly reps: number;
+    readonly lapses: number;
+    readonly state: number;
+    readonly syncSeq?: number | undefined;
+    readonly syncXid?: number | undefined;
+  },
+  storedSnapshot: Record<string, unknown> | null,
+): ReviewResult["card"] {
+  const parsed = StoredReviewCardSchema.safeParse(storedSnapshot);
+  if (parsed.success) {
+    return parsed.data;
+  }
+  return serializeCardResult(fallback);
+}
+
+function buildReviewResult(
+  card: ReviewResult["card"],
+  reviewLogId: string,
+  eventId: string,
+  deduplicated: boolean,
+): ReviewResult {
+  return {
+    card,
+    reviewLogId,
+    eventId,
+    deduplicated,
+  };
+}
+
 export async function submitRecallReview(
   tx: AlmetiaDb,
   spaceId: string,
   input: {
     readonly cardId: string;
     readonly rating: ReviewRating;
+    readonly eventId?: string | undefined;
+    readonly reviewedAt?: string | Date | undefined;
     readonly reviewDurationMs?: number | undefined;
   },
   now: Date = new Date(),
-) {
+): Promise<SubmitRecallReviewOutcome> {
   const rows = await tx
     .select()
     .from(recallCards)
@@ -385,13 +504,104 @@ export async function submitRecallReview(
         isNull(recallCards.deletedAt),
       ),
     )
-    .limit(1);
+    .limit(1)
+    .for("update");
   const existing = rows[0];
-  if (existing === undefined) return null;
+  if (existing === undefined) {
+    return { kind: "not_found" };
+  }
+
+  const existingMode = asRecallMode(existing.mode);
+
+  if (input.eventId !== undefined) {
+    const existingLogs = await tx
+      .select({
+        id: reviewLogs.id,
+        cardId: reviewLogs.cardId,
+        rating: reviewLogs.rating,
+        clientEventId: reviewLogs.clientEventId,
+        resultSnapshot: reviewLogs.resultSnapshot,
+      })
+      .from(reviewLogs)
+      .where(
+        and(
+          eq(reviewLogs.spaceId, spaceId),
+          eq(reviewLogs.clientEventId, input.eventId),
+        ),
+      )
+      .limit(1);
+    const existingLog = existingLogs[0];
+    if (existingLog !== undefined) {
+      if (
+        existingLog.cardId === existing.id &&
+        existingLog.rating === input.rating
+      ) {
+        return {
+          kind: "ok",
+          value: buildReviewResult(
+            resolveReplayCard(
+              {
+                id: existing.id,
+                mode: existingMode,
+                dueAt: existing.dueAt,
+                stability: existing.stability,
+                difficulty: existing.difficulty,
+                scheduledDays: existing.scheduledDays,
+                reps: existing.reps,
+                lapses: existing.lapses,
+                state: existing.state,
+                syncSeq: existing.syncSeq,
+                syncXid: existing.syncXid,
+              },
+              existingLog.resultSnapshot,
+            ),
+            existingLog.id,
+            existingLog.clientEventId,
+            true,
+          ),
+        };
+      }
+      return {
+        kind: "conflict",
+        error: new ReviewConflict({
+          eventId: input.eventId,
+          cardId: existing.id,
+          existingCardId: existingLog.cardId,
+          existingRating: existingLog.rating,
+          rating: input.rating,
+          message:
+            "Review eventId was already submitted for another card or rating",
+        }),
+      };
+    }
+  }
+
+  const resolvedEventId = input.eventId ?? randomUUID();
+  const parsedClientReviewedAt =
+    input.reviewedAt === undefined
+      ? undefined
+      : input.reviewedAt instanceof Date
+        ? input.reviewedAt
+        : new Date(input.reviewedAt);
+
+  const clamped = clampReviewedAt(
+    {
+      cardId: existing.id,
+      rating: input.rating,
+      eventId: resolvedEventId,
+      reviewedAt: parsedClientReviewedAt,
+      reviewDurationMs: input.reviewDurationMs,
+    },
+    {
+      cardCreatedAt: existing.createdAt,
+      lastReviewedAt: existing.lastReviewAt,
+      receivedAt: now,
+    },
+  );
 
   const state: RecallCardState = {
     id: existing.id,
-    mode: asRecallMode(existing.mode),
+    mode: existingMode,
     dueAt: existing.dueAt,
     stability: existing.stability,
     difficulty: existing.difficulty,
@@ -404,49 +614,157 @@ export async function submitRecallReview(
     muted: existing.muted,
   };
 
-  const scheduled = scheduleRecallCard(state, input.rating, now);
+  const scheduled = scheduleRecallCard(state, input.rating, clamped.reviewedAt);
 
-  await tx
-    .update(recallCards)
-    .set({
-      dueAt: scheduled.nextCard.dueAt,
-      stability: scheduled.nextCard.stability,
-      difficulty: scheduled.nextCard.difficulty,
-      elapsedDays: scheduled.nextCard.elapsedDays,
-      scheduledDays: scheduled.nextCard.scheduledDays,
-      reps: scheduled.nextCard.reps,
-      lapses: scheduled.nextCard.lapses,
-      state: scheduled.nextCard.state,
-      lastReviewAt: scheduled.nextCard.lastReviewAt,
-    })
-    .where(and(eq(recallCards.spaceId, spaceId), eq(recallCards.id, state.id)));
+  type ReviewWriteResult = {
+    readonly cardSnapshot: ReviewResult["card"];
+    readonly reviewLogId: string;
+    readonly clientEventId: string;
+  };
 
-  const insertedLogs = await tx
-    .insert(reviewLogs)
-    .values({
-      spaceId,
-      cardId: state.id,
-      rating: scheduled.reviewLog.rating,
-      reviewedAt: scheduled.reviewLog.reviewedAt,
-      elapsedDays: scheduled.reviewLog.elapsedDays,
-      scheduledDays: scheduled.reviewLog.scheduledDays,
-      reviewDurationMs: input.reviewDurationMs ?? null,
-    })
-    .returning({ id: reviewLogs.id });
+  let written: ReviewWriteResult | null = null;
+  try {
+    written = await tx.transaction(async (sp) => {
+      const updatedCards = await sp
+        .update(recallCards)
+        .set({
+          dueAt: scheduled.nextCard.dueAt,
+          stability: scheduled.nextCard.stability,
+          difficulty: scheduled.nextCard.difficulty,
+          elapsedDays: scheduled.nextCard.elapsedDays,
+          scheduledDays: scheduled.nextCard.scheduledDays,
+          reps: scheduled.nextCard.reps,
+          lapses: scheduled.nextCard.lapses,
+          state: scheduled.nextCard.state,
+          lastReviewAt: scheduled.nextCard.lastReviewAt,
+        })
+        .where(
+          and(eq(recallCards.spaceId, spaceId), eq(recallCards.id, state.id)),
+        )
+        .returning({
+          syncSeq: recallCards.syncSeq,
+          syncXid: recallCards.syncXid,
+        });
+      const updatedCard = updatedCards[0];
+      if (updatedCard === undefined) {
+        throw new Error("Recall card missing during review update");
+      }
+
+      const nextCardSnapshot = serializeCardResult({
+        ...scheduled.nextCard,
+        syncSeq: updatedCard.syncSeq,
+        syncXid: updatedCard.syncXid,
+      });
+
+      const insertedLogs = await sp
+        .insert(reviewLogs)
+        .values({
+          spaceId,
+          cardId: state.id,
+          clientEventId: resolvedEventId,
+          rating: scheduled.reviewLog.rating,
+          reviewedAt: scheduled.reviewLog.reviewedAt,
+          clientReviewedAt: clamped.clientReviewedAt,
+          resultSnapshot: nextCardSnapshot,
+          elapsedDays: scheduled.reviewLog.elapsedDays,
+          scheduledDays: scheduled.reviewLog.scheduledDays,
+          reviewDurationMs: input.reviewDurationMs ?? null,
+        })
+        .onConflictDoNothing({
+          target: [reviewLogs.spaceId, reviewLogs.clientEventId],
+        })
+        .returning({
+          id: reviewLogs.id,
+          clientEventId: reviewLogs.clientEventId,
+        });
+
+      const insertedLog = insertedLogs[0];
+      if (insertedLog === undefined) {
+        return sp.rollback();
+      }
+
+      return {
+        cardSnapshot: nextCardSnapshot,
+        reviewLogId: insertedLog.id,
+        clientEventId: insertedLog.clientEventId,
+      };
+    });
+  } catch (error) {
+    if (!(error instanceof TransactionRollbackError)) {
+      throw error;
+    }
+  }
+
+  if (written === null) {
+    const racedLogs = await tx
+      .select({
+        id: reviewLogs.id,
+        cardId: reviewLogs.cardId,
+        rating: reviewLogs.rating,
+        clientEventId: reviewLogs.clientEventId,
+        resultSnapshot: reviewLogs.resultSnapshot,
+      })
+      .from(reviewLogs)
+      .where(
+        and(
+          eq(reviewLogs.spaceId, spaceId),
+          eq(reviewLogs.clientEventId, resolvedEventId),
+        ),
+      )
+      .limit(1);
+    const racedLog = racedLogs[0];
+    if (
+      racedLog !== undefined &&
+      racedLog.cardId === existing.id &&
+      racedLog.rating === input.rating
+    ) {
+      return {
+        kind: "ok",
+        value: buildReviewResult(
+          resolveReplayCard(
+            {
+              id: existing.id,
+              mode: existingMode,
+              dueAt: existing.dueAt,
+              stability: existing.stability,
+              difficulty: existing.difficulty,
+              scheduledDays: existing.scheduledDays,
+              reps: existing.reps,
+              lapses: existing.lapses,
+              state: existing.state,
+              syncSeq: existing.syncSeq,
+              syncXid: existing.syncXid,
+            },
+            racedLog.resultSnapshot,
+          ),
+          racedLog.id,
+          racedLog.clientEventId,
+          true,
+        ),
+      };
+    }
+    return {
+      kind: "conflict",
+      error: new ReviewConflict({
+        eventId: resolvedEventId,
+        cardId: existing.id,
+        existingCardId: racedLog?.cardId ?? existing.id,
+        existingRating: racedLog?.rating ?? input.rating,
+        rating: input.rating,
+        message:
+          "Review eventId was already submitted for another card or rating",
+      }),
+    };
+  }
 
   return {
-    card: {
-      id: scheduled.nextCard.id,
-      mode: scheduled.nextCard.mode,
-      dueAt: scheduled.nextCard.dueAt.toISOString(),
-      stability: scheduled.nextCard.stability,
-      difficulty: scheduled.nextCard.difficulty,
-      scheduledDays: scheduled.nextCard.scheduledDays,
-      reps: scheduled.nextCard.reps,
-      lapses: scheduled.nextCard.lapses,
-      state: scheduled.nextCard.state,
-    },
-    reviewLogId: insertedLogs[0]?.id ?? "",
+    kind: "ok",
+    value: buildReviewResult(
+      written.cardSnapshot,
+      written.reviewLogId,
+      written.clientEventId,
+      false,
+    ),
   };
 }
 

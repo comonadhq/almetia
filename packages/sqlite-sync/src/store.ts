@@ -78,13 +78,16 @@ const SpaceIdRowSchema = z.object({ space_id: z.string() });
 const PayloadJsonRowSchema = z.object({ payload_json: z.string() });
 const ReviewOutboxPayloadSchema = z.object({ cardId: z.string().min(1) });
 const CardIdRowSchema = z.object({ card_id: z.string() });
-const CardCursorRowSchema = z.object({
+const LocalCardRevisionRowSchema = z.object({
   sync_xid: z.number(),
   sync_seq: z.number(),
+  reps: z.number(),
 });
 const AcknowledgedReviewCursorRowSchema = z.object({
   base_sync_xid: z.number(),
   base_sync_seq: z.number(),
+  reviewed_sync_xid: z.number().nullable(),
+  reviewed_sync_seq: z.number().nullable(),
 });
 
 export interface AcknowledgedRecallCardUpdate {
@@ -99,6 +102,8 @@ export interface AcknowledgeReviewOutboxItemParams {
   readonly spaceId: string;
   readonly acknowledgedAtIso: string;
   readonly cardUpdate?: AcknowledgedRecallCardUpdate;
+  readonly reviewedCursor?: SyncCursor;
+  readonly deduplicated?: boolean;
 }
 
 export type CachedSpaceState =
@@ -106,6 +111,47 @@ export type CachedSpaceState =
   | { readonly kind: "assigned"; readonly spaceId: string }
   | { readonly kind: "ambiguous"; readonly spaceIds: readonly string[] }
   | { readonly kind: "unowned_data" };
+
+const HEX_BYTES = Array.from({ length: 256 }, (_, i) =>
+  i.toString(16).padStart(2, "0"),
+);
+
+export function createReviewEventId(): string {
+  const webCrypto = globalThis.crypto;
+  if (typeof webCrypto?.randomUUID === "function") {
+    return webCrypto.randomUUID();
+  }
+  const bytes = new Uint8Array(16);
+  if (typeof webCrypto?.getRandomValues === "function") {
+    webCrypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i += 1) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  bytes[6] = ((bytes[6] ?? 0) & 0x0f) | 0x40;
+  bytes[8] = ((bytes[8] ?? 0) & 0x3f) | 0x80;
+  const hex = (index: number): string => HEX_BYTES[bytes[index] ?? 0] ?? "00";
+  return `${hex(0)}${hex(1)}${hex(2)}${hex(3)}-${hex(4)}${hex(5)}-${hex(6)}${hex(7)}-${hex(8)}${hex(9)}-${hex(10)}${hex(11)}${hex(12)}${hex(13)}${hex(14)}${hex(15)}`;
+}
+
+export interface LocalReviewInput {
+  readonly id?: string | undefined;
+  readonly cardId: string;
+  readonly rating: 1 | 2 | 3 | 4;
+  readonly eventId?: string | undefined;
+  readonly reviewedAt?: string | undefined;
+  readonly reviewDurationMs?: number | undefined;
+  readonly spaceId?: string | undefined;
+}
+export type ReviewInput = LocalReviewInput;
+
+export interface RecordedReview {
+  readonly eventId: string;
+  readonly reviewedAt: string;
+  readonly cardId: string;
+  readonly rating: 1 | 2 | 3 | 4;
+}
 
 export interface SyncCursorState {
   readonly cursorSeq: number;
@@ -164,6 +210,59 @@ export function compareSyncCursor(left: SyncCursor, right: SyncCursor): number {
   return 0;
 }
 
+function isCursorAtOrAfter(actual: SyncCursor, target: SyncCursor): boolean {
+  if (actual.xid > 0 && target.xid > 0) {
+    return compareSyncCursor(actual, target) >= 0;
+  }
+  if (target.seq > 0) {
+    return actual.seq >= target.seq;
+  }
+  return compareSyncCursor(actual, target) >= 0;
+}
+
+function extractAcknowledgedTargetCursor(
+  ack: z.infer<typeof AcknowledgedReviewCursorRowSchema>,
+): SyncCursor | null {
+  if (ack.reviewed_sync_xid === null && ack.reviewed_sync_seq === null) {
+    return null;
+  }
+  return {
+    xid: ack.reviewed_sync_xid ?? 0,
+    seq: ack.reviewed_sync_seq ?? 0,
+  };
+}
+
+function hasPulledReviewedRevision(params: {
+  readonly localCard: z.infer<typeof LocalCardRevisionRowSchema> | null;
+  readonly existingAck: z.infer<
+    typeof AcknowledgedReviewCursorRowSchema
+  > | null;
+  readonly reviewedCursor?: SyncCursor | undefined;
+  readonly responseReps?: number | undefined;
+  readonly deduplicated?: boolean | undefined;
+}): boolean {
+  if (params.localCard === null) {
+    return false;
+  }
+  if (params.reviewedCursor !== undefined) {
+    return isCursorAtOrAfter(
+      { xid: params.localCard.sync_xid, seq: params.localCard.sync_seq },
+      params.reviewedCursor,
+    );
+  }
+  if (params.responseReps === undefined) {
+    return false;
+  }
+  if (params.localCard.reps > params.responseReps) {
+    return true;
+  }
+  return (
+    params.deduplicated === true &&
+    params.existingAck === null &&
+    params.localCard.reps >= params.responseReps
+  );
+}
+
 export interface LocalSpaceStore {
   readonly initSchema: () => void;
   readonly getCursor: () => number;
@@ -190,6 +289,7 @@ export interface LocalSpaceStore {
     limit?: number,
   ) => readonly z.infer<typeof LocalRecallCardRowSchema>[];
   readonly listNotes: () => readonly z.infer<typeof LocalNoteRowSchema>[];
+  readonly recordReview: (input: LocalReviewInput) => RecordedReview;
   readonly enqueueOutbox: (
     id: string,
     kind: OutboxKind,
@@ -226,6 +326,13 @@ export function markFailed(
 
 export function wipe(store: LocalSpaceStore): void {
   store.wipe();
+}
+
+export function recordReview(
+  store: LocalSpaceStore,
+  input: LocalReviewInput,
+): RecordedReview {
+  return store.recordReview(input);
 }
 
 const SYNCED_TABLES = [
@@ -288,6 +395,17 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
       driver.run(
         "update sync_outbox set legacy_unowned = 1, space_id = '' where space_id is null",
       );
+      const ackCols = readTableColumns("acknowledged_reviews");
+      if (!ackCols.has("reviewed_sync_xid")) {
+        driver.exec(
+          "alter table acknowledged_reviews add column reviewed_sync_xid integer",
+        );
+      }
+      if (!ackCols.has("reviewed_sync_seq")) {
+        driver.exec(
+          "alter table acknowledged_reviews add column reviewed_sync_seq integer",
+        );
+      }
       driver.exec(LOCAL_SQLITE_INDEXES_DDL);
       resolveCachedSpace();
     });
@@ -674,18 +792,28 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
           ],
         );
         const ackRows = driver.all(
-          "select base_sync_xid, base_sync_seq from acknowledged_reviews where card_id = ? limit 1",
+          `select base_sync_xid, base_sync_seq, reviewed_sync_xid, reviewed_sync_seq
+           from acknowledged_reviews where card_id = ? limit 1`,
           [card.id],
         );
         const ackFirst = ackRows[0];
         if (ackFirst !== undefined) {
           const ackCursor = AcknowledgedReviewCursorRowSchema.parse(ackFirst);
-          const isNewerServerCard =
-            compareSyncCursor(
-              { xid: card.syncXid, seq: card.syncSeq },
-              { xid: ackCursor.base_sync_xid, seq: ackCursor.base_sync_seq },
-            ) > 0;
-          if (isNewerServerCard) {
+          const targetCursor = extractAcknowledgedTargetCursor(ackCursor);
+          const isReviewedRevisionDelivered =
+            targetCursor !== null
+              ? isCursorAtOrAfter(
+                  { xid: card.syncXid, seq: card.syncSeq },
+                  targetCursor,
+                )
+              : compareSyncCursor(
+                  { xid: card.syncXid, seq: card.syncSeq },
+                  {
+                    xid: ackCursor.base_sync_xid,
+                    seq: ackCursor.base_sync_seq,
+                  },
+                ) > 0;
+          if (isReviewedRevisionDelivered) {
             driver.run("delete from acknowledged_reviews where card_id = ?", [
               card.id,
             ]);
@@ -881,6 +1009,40 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
         )
         .map((row) => LocalNoteRowSchema.parse(row));
     },
+    recordReview(input) {
+      const eventId = input.eventId ?? createReviewEventId();
+      const outboxId = input.id ?? eventId;
+      const reviewedAt = input.reviewedAt ?? new Date().toISOString();
+      const spaceId = input.spaceId ?? getActiveSpaceId() ?? "";
+
+      driver.run(
+        `insert or ignore into sync_outbox (
+           id, space_id, legacy_unowned, kind, payload_json, status, error_reason,
+           attempt_count, next_attempt_at, created_at
+         ) values (?, ?, 0, 'submit_review', ?, 'queued', null, 0, null, ?)`,
+        [
+          outboxId,
+          spaceId,
+          JSON.stringify({
+            cardId: input.cardId,
+            rating: input.rating,
+            eventId,
+            reviewedAt,
+            ...(input.reviewDurationMs !== undefined
+              ? { reviewDurationMs: input.reviewDurationMs }
+              : {}),
+          }),
+          reviewedAt,
+        ],
+      );
+
+      return {
+        eventId,
+        reviewedAt,
+        cardId: input.cardId,
+        rating: input.rating,
+      };
+    },
     enqueueOutbox(id, kind, payload, options) {
       const spaceId = options?.spaceId ?? getActiveSpaceId() ?? "";
       const createdAtIso = options?.createdAtIso ?? new Date().toISOString();
@@ -969,34 +1131,91 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
     acknowledgeReviewOutboxItem(params) {
       driver.transaction(() => {
         const cardRows = driver.all(
-          "select sync_xid, sync_seq from recall_cards where id = ? limit 1",
+          "select sync_xid, sync_seq, reps from recall_cards where id = ? limit 1",
           [params.cardId],
         );
         const cardFirst = cardRows[0];
-        const cardCursor =
+        const localCard =
           cardFirst !== undefined
-            ? CardCursorRowSchema.parse(cardFirst)
-            : { sync_xid: 0, sync_seq: 0 };
+            ? LocalCardRevisionRowSchema.parse(cardFirst)
+            : null;
+        const existingAckRows = driver.all(
+          `select base_sync_xid, base_sync_seq, reviewed_sync_xid, reviewed_sync_seq
+           from acknowledged_reviews where card_id = ? limit 1`,
+          [params.cardId],
+        );
+        const existingAckFirst = existingAckRows[0];
+        const existingAck =
+          existingAckFirst !== undefined
+            ? AcknowledgedReviewCursorRowSchema.parse(existingAckFirst)
+            : null;
+
+        if (
+          hasPulledReviewedRevision({
+            localCard,
+            existingAck,
+            reviewedCursor: params.reviewedCursor,
+            responseReps: params.cardUpdate?.reps,
+            deduplicated: params.deduplicated,
+          })
+        ) {
+          driver.run("delete from sync_outbox where id = ?", [params.outboxId]);
+          return;
+        }
+
+        const existingAckTarget =
+          existingAck !== null
+            ? extractAcknowledgedTargetCursor(existingAck)
+            : null;
+        if (
+          params.reviewedCursor !== undefined &&
+          existingAckTarget !== null &&
+          isCursorAtOrAfter(existingAckTarget, params.reviewedCursor)
+        ) {
+          driver.run("delete from sync_outbox where id = ?", [params.outboxId]);
+          return;
+        }
+
+        const baseCursor: SyncCursor =
+          existingAck !== null
+            ? {
+                xid: existingAck.base_sync_xid,
+                seq: existingAck.base_sync_seq,
+              }
+            : localCard !== null
+              ? { xid: localCard.sync_xid, seq: localCard.sync_seq }
+              : { xid: 0, seq: 0 };
+        const nextReviewedCursor = params.reviewedCursor ?? existingAckTarget;
 
         driver.run(
           `insert into acknowledged_reviews (
-             card_id, space_id, base_sync_xid, base_sync_seq, acknowledged_at
-           ) values (?, ?, ?, ?, ?)
+             card_id, space_id, base_sync_xid, base_sync_seq,
+             reviewed_sync_xid, reviewed_sync_seq, acknowledged_at
+           ) values (?, ?, ?, ?, ?, ?, ?)
            on conflict(card_id) do update set
              space_id = excluded.space_id,
              base_sync_xid = excluded.base_sync_xid,
              base_sync_seq = excluded.base_sync_seq,
+             reviewed_sync_xid = excluded.reviewed_sync_xid,
+             reviewed_sync_seq = excluded.reviewed_sync_seq,
              acknowledged_at = excluded.acknowledged_at`,
           [
             params.cardId,
             params.spaceId,
-            cardCursor.sync_xid,
-            cardCursor.sync_seq,
+            baseCursor.xid,
+            baseCursor.seq,
+            nextReviewedCursor?.xid ?? null,
+            nextReviewedCursor?.seq ?? null,
             params.acknowledgedAtIso,
           ],
         );
 
-        if (params.cardUpdate !== undefined) {
+        const canApplyCardUpdate =
+          params.cardUpdate !== undefined &&
+          (localCard === null ||
+            params.cardUpdate.reps === undefined ||
+            params.cardUpdate.reps >= localCard.reps);
+        if (canApplyCardUpdate && params.cardUpdate !== undefined) {
           const updates: string[] = [];
           const updateParams: SqliteParam[] = [];
           if (params.cardUpdate.dueAt !== undefined) {

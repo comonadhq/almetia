@@ -34,9 +34,18 @@ const ReviewResponseSchema = z.object({
       dueAt: z.string().min(1).optional(),
       due: z.string().min(1).optional(),
       reps: z.number().int().nonnegative().optional(),
+      syncSeq: z.number().int().nonnegative().optional(),
+      syncXid: z.number().int().nonnegative().optional(),
     })
     .optional(),
+  deduplicated: z.boolean().optional(),
 });
+
+interface AcknowledgedReviewResponse {
+  readonly cardUpdate?: AcknowledgedRecallCardUpdate;
+  readonly reviewedCursor?: SyncCursor;
+  readonly deduplicated?: boolean;
+}
 
 function parseReviewOutboxCardId(payloadJson: string): string | undefined {
   try {
@@ -47,30 +56,39 @@ function parseReviewOutboxCardId(payloadJson: string): string | undefined {
   }
 }
 
-async function parseAcknowledgedReviewUpdate(
+async function parseAcknowledgedReviewResponse(
   resp: Response,
   signal?: AbortSignal,
-): Promise<AcknowledgedRecallCardUpdate | undefined> {
+): Promise<AcknowledgedReviewResponse | undefined> {
   try {
     const rawText = (await raceWithAbortSignal(resp.text(), signal)).trim();
     if (rawText.length === 0) {
       return undefined;
     }
     const parsed = ReviewResponseSchema.safeParse(JSON.parse(rawText));
-    if (!parsed.success || parsed.data.card === undefined) {
+    if (!parsed.success) {
       return undefined;
     }
-    const dueAt = parsed.data.card.dueAt ?? parsed.data.card.due;
-    const update: AcknowledgedRecallCardUpdate = {
+    const card = parsed.data.card;
+    const dueAt = card?.dueAt ?? card?.due;
+    const cardUpdate: AcknowledgedRecallCardUpdate = {
       ...(dueAt !== undefined ? { dueAt } : {}),
-      ...(parsed.data.card.reps !== undefined
-        ? { reps: parsed.data.card.reps }
-        : {}),
-      ...(parsed.data.card.mode !== undefined
-        ? { mode: parsed.data.card.mode }
+      ...(card?.reps !== undefined ? { reps: card.reps } : {}),
+      ...(card?.mode !== undefined ? { mode: card.mode } : {}),
+    };
+    const reviewedCursor: SyncCursor | undefined =
+      card !== undefined &&
+      (card.syncSeq !== undefined || card.syncXid !== undefined)
+        ? { xid: card.syncXid ?? 0, seq: card.syncSeq ?? 0 }
+        : undefined;
+    const response: AcknowledgedReviewResponse = {
+      ...(Object.keys(cardUpdate).length > 0 ? { cardUpdate } : {}),
+      ...(reviewedCursor !== undefined ? { reviewedCursor } : {}),
+      ...(parsed.data.deduplicated !== undefined
+        ? { deduplicated: parsed.data.deduplicated }
         : {}),
     };
-    return Object.keys(update).length > 0 ? update : undefined;
+    return Object.keys(response).length > 0 ? response : undefined;
   } catch (error) {
     if (signal?.aborted || error instanceof SyncClientAbortedError) {
       throw error;
@@ -84,7 +102,7 @@ function finalizeSucceededOutboxItem(params: {
   readonly item: OutboxItem;
   readonly activeSpaceId: string;
   readonly nowIso: string;
-  readonly cardUpdate?: AcknowledgedRecallCardUpdate | undefined;
+  readonly reviewAck?: AcknowledgedReviewResponse | undefined;
 }): void {
   if (params.item.kind === "submit_review") {
     const cardId = parseReviewOutboxCardId(params.item.payload_json);
@@ -98,8 +116,14 @@ function finalizeSucceededOutboxItem(params: {
         cardId,
         spaceId,
         acknowledgedAtIso: params.nowIso,
-        ...(params.cardUpdate !== undefined
-          ? { cardUpdate: params.cardUpdate }
+        ...(params.reviewAck?.cardUpdate !== undefined
+          ? { cardUpdate: params.reviewAck.cardUpdate }
+          : {}),
+        ...(params.reviewAck?.reviewedCursor !== undefined
+          ? { reviewedCursor: params.reviewAck.reviewedCursor }
+          : {}),
+        ...(params.reviewAck?.deduplicated !== undefined
+          ? { deduplicated: params.reviewAck.deduplicated }
           : {}),
       });
       return;
@@ -461,9 +485,9 @@ export async function flushOutbox(
         break;
       }
       if (resp.ok) {
-        const cardUpdate =
+        const reviewAck =
           item.kind === "submit_review"
-            ? await parseAcknowledgedReviewUpdate(resp, options.signal)
+            ? await parseAcknowledgedReviewResponse(resp, options.signal)
             : undefined;
         if (options.signal?.aborted) {
           break;
@@ -473,7 +497,7 @@ export async function flushOutbox(
           item,
           activeSpaceId,
           nowIso,
-          cardUpdate,
+          reviewAck,
         });
         flushedCount += 1;
         continue;

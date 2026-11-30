@@ -40,6 +40,17 @@ export interface RecallCardState {
   readonly muted: boolean;
 }
 
+export type RecallCard = RecallCardState;
+export type CardState = RecallCardState;
+
+export interface GradeCard {
+  readonly cardId: string;
+  readonly rating: ReviewRating;
+  readonly eventId?: string | undefined;
+  readonly reviewedAt?: Date | undefined;
+  readonly reviewDurationMs?: number | undefined;
+}
+
 export interface ReviewLogDelta {
   readonly rating: ReviewRating;
   readonly reviewedAt: Date;
@@ -50,6 +61,82 @@ export interface ReviewLogDelta {
 export interface ScheduledRecallResult {
   readonly nextCard: RecallCardState;
   readonly reviewLog: ReviewLogDelta;
+}
+
+export type CardReviewed = ScheduledRecallResult;
+
+export interface ClampReviewBounds {
+  readonly cardCreatedAt: Date;
+  readonly lastReviewedAt: Date | null;
+  readonly receivedAt: Date;
+}
+
+export interface ReviewInput {
+  readonly cardId: string;
+  readonly rating: ReviewRating;
+  readonly eventId?: string | undefined;
+  readonly reviewedAt?: Date | undefined;
+  readonly clientReviewedAt?: Date | null | undefined;
+  readonly reviewDurationMs?: number | undefined;
+  readonly bounds?: ClampReviewBounds | undefined;
+}
+
+export interface ClampedReviewInput extends ReviewInput {
+  readonly reviewedAt: Date;
+  readonly clientReviewedAt: Date | null;
+}
+
+export function clampReviewedAt(
+  input: ReviewInput,
+  bounds: ClampReviewBounds,
+): ClampedReviewInput;
+export function clampReviewedAt(
+  input: ReviewInput & { readonly bounds: ClampReviewBounds },
+): ClampedReviewInput;
+export function clampReviewedAt(input: ReviewInput): ReviewInput;
+export function clampReviewedAt(
+  input: ReviewInput,
+  bounds?: ClampReviewBounds,
+): ReviewInput {
+  const effectiveBounds = bounds ?? input.bounds;
+  const rawClientTime =
+    input.clientReviewedAt !== undefined
+      ? input.clientReviewedAt
+      : (input.reviewedAt ?? null);
+
+  if (effectiveBounds === undefined) {
+    return input.reviewedAt === undefined
+      ? input
+      : {
+          ...input,
+          reviewedAt: input.reviewedAt,
+          clientReviewedAt: rawClientTime,
+        };
+  }
+
+  const lowerBoundMs =
+    effectiveBounds.lastReviewedAt === null
+      ? effectiveBounds.cardCreatedAt.getTime()
+      : Math.max(
+          effectiveBounds.cardCreatedAt.getTime(),
+          effectiveBounds.lastReviewedAt.getTime(),
+        );
+  const upperBoundMs = Math.max(
+    lowerBoundMs,
+    effectiveBounds.receivedAt.getTime(),
+  );
+  const candidateMs =
+    input.reviewedAt !== undefined &&
+    Number.isFinite(input.reviewedAt.getTime())
+      ? input.reviewedAt.getTime()
+      : effectiveBounds.receivedAt.getTime();
+  const clampedMs = Math.min(upperBoundMs, Math.max(lowerBoundMs, candidateMs));
+
+  return {
+    ...input,
+    reviewedAt: new Date(clampedMs),
+    clientReviewedAt: rawClientTime,
+  };
 }
 
 function toFsrsState(value: number): State {

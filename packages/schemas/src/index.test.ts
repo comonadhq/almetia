@@ -47,6 +47,46 @@ describe("@almetia/schemas", () => {
     ).toBe(false);
   });
 
+  test("accepts optional eventId and reviewedAt on RecallReviewInputSchema and rejects malformed values", () => {
+    const withEvent = RecallReviewInputSchema.parse({
+      cardId: "11111111-1111-4111-8111-111111111111",
+      rating: 3,
+      eventId: "22222222-2222-4222-8222-222222222222",
+      reviewedAt: "2026-11-29T12:00:00.000Z",
+    });
+    expect(withEvent).toEqual({
+      cardId: "11111111-1111-4111-8111-111111111111",
+      rating: 3,
+      eventId: "22222222-2222-4222-8222-222222222222",
+      reviewedAt: "2026-11-29T12:00:00.000Z",
+    });
+
+    expect(
+      RecallReviewInputSchema.safeParse({
+        cardId: "11111111-1111-4111-8111-111111111111",
+        rating: 4,
+        eventId: "22222222-2222-4222-8222-222222222222",
+        reviewedAt: "2026-11-29T14:00:00+02:00",
+      }).success,
+    ).toBe(true);
+
+    expect(
+      RecallReviewInputSchema.safeParse({
+        cardId: "11111111-1111-4111-8111-111111111111",
+        rating: 3,
+        eventId: "not-a-uuid",
+      }).success,
+    ).toBe(false);
+
+    expect(
+      RecallReviewInputSchema.safeParse({
+        cardId: "11111111-1111-4111-8111-111111111111",
+        rating: 3,
+        reviewedAt: "2026-11-29",
+      }).success,
+    ).toBe(false);
+  });
+
   test("enforces 10-char Crockford inboxSlug on SpaceSummary", () => {
     expect(
       SpaceSummarySchema.safeParse({

@@ -15,6 +15,7 @@ import { createLocalSpaceStore, openAutoSqlite } from "@almetia/sqlite-sync";
 import { runCacheAndEnrichPipeline } from "@almetia/tasks/documents";
 import { Layer } from "effect";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
+import { z } from "zod";
 
 const DB_URL =
   process.env.ALMETIA_TEST_DATABASE_URL ??
@@ -288,6 +289,8 @@ describe("Almetia M1 End-to-End Journey", () => {
       .cards;
     expect(dailyCards.length).toBe(3);
 
+    const reviewEventId = "aa222222-2222-4222-8222-222222222222";
+    const reviewedAt = new Date().toISOString();
     const reviewResp = await apiApp.request("/v1/recall/review", {
       method: "POST",
       headers: {
@@ -297,19 +300,46 @@ describe("Almetia M1 End-to-End Journey", () => {
       body: JSON.stringify({
         cardId: dailyCards[0]?.id,
         rating: 3,
+        eventId: reviewEventId,
+        reviewedAt,
         reviewDurationMs: 1850,
       }),
     });
     expect(reviewResp.status).toBe(200);
-    const reviewBody = (await reviewResp.json()) as {
-      card: { reps: number; dueAt: string };
-      reviewLogId: string;
-    };
+    const M1ReviewSchema = z.object({
+      card: z.object({ reps: z.number(), dueAt: z.string() }),
+      reviewLogId: z.string(),
+      eventId: z.uuid(),
+      deduplicated: z.boolean(),
+    });
+    const reviewBody = M1ReviewSchema.parse(await reviewResp.json());
     expect(reviewBody.card.reps).toBe(1);
+    expect(reviewBody.eventId).toBe(reviewEventId);
+    expect(reviewBody.deduplicated).toBe(false);
     expect(new Date(reviewBody.card.dueAt).getTime()).toBeGreaterThan(
       Date.now(),
     );
     expect(reviewBody.reviewLogId.length).toBeGreaterThan(0);
+
+    const reviewReplay = await apiApp.request("/v1/recall/review", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        cardId: dailyCards[0]?.id,
+        rating: 3,
+        eventId: reviewEventId,
+        reviewedAt,
+        reviewDurationMs: 1850,
+      }),
+    });
+    expect(reviewReplay.status).toBe(200);
+    const replayBody = M1ReviewSchema.parse(await reviewReplay.json());
+    expect(replayBody.card.reps).toBe(1);
+    expect(replayBody.reviewLogId).toBe(reviewBody.reviewLogId);
+    expect(replayBody.deduplicated).toBe(true);
 
     // 5. Search Second Brain via MCP /mcp excluding unread inbox noise
     const mcpResp = await apiApp.request("/mcp", {

@@ -10,7 +10,7 @@ import type { AppRouter } from "../trpc/router";
 
 function httpStatusForTrpc(
   code: TRPCError["code"],
-): 400 | 401 | 403 | 404 | 429 | 500 | 503 {
+): 400 | 401 | 403 | 404 | 409 | 429 | 500 | 503 {
   switch (code) {
     case "BAD_REQUEST":
       return 400;
@@ -20,6 +20,8 @@ function httpStatusForTrpc(
       return 403;
     case "NOT_FOUND":
       return 404;
+    case "CONFLICT":
+      return 409;
     case "TOO_MANY_REQUESTS":
       return 429;
     case "SERVICE_UNAVAILABLE":

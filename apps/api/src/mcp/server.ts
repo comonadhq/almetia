@@ -99,7 +99,11 @@ export function createMcpApp(
               if (err.code === "BAD_REQUEST") {
                 throw new McpError(ErrorCode.InvalidParams, err.message);
               }
-              if (err.code === "FORBIDDEN" || err.code === "NOT_FOUND") {
+              if (
+                err.code === "FORBIDDEN" ||
+                err.code === "NOT_FOUND" ||
+                err.code === "CONFLICT"
+              ) {
                 return {
                   content: [{ type: "text" as const, text: err.message }],
                   isError: true,

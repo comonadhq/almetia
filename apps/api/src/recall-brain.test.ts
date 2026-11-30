@@ -1,7 +1,9 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bootSpaceDb, type SpaceDb } from "@almetia/db";
+import { bootSpaceDb, reviewLogs, type SpaceDb } from "@almetia/db";
 import { createInMemoryJobTransport } from "@almetia/jobs";
+import { eq } from "drizzle-orm";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
+import { z } from "zod";
 import { createApiApp } from "./app";
 import type { FetchLike } from "./auth/jwks";
 
@@ -281,5 +283,279 @@ describe("apps/api recall, highlights, notes, and hybrid brain search doors", ()
     expect(user2Search.status).toBe(200);
     const user2Body = (await user2Search.json()) as { hits: unknown[] };
     expect(user2Body.hits).toEqual([]);
+  });
+
+  test("deduplicates replayed reviews by eventId, rejects conflicts with 409/CONFLICT/MCP error, and clamps reverse-order review times", async () => {
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/brain", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+    });
+
+    const ReviewResponseSchema = z.object({
+      card: z.object({
+        id: z.string(),
+        reps: z.number(),
+        dueAt: z.string(),
+      }),
+      reviewLogId: z.string(),
+      eventId: z.uuid(),
+      deduplicated: z.boolean(),
+    });
+    const ErrorResponseSchema = z.object({
+      error: z.string(),
+      message: z.string(),
+    });
+    const McpToolResultSchema = z.object({
+      result: z.object({
+        isError: z.boolean().optional(),
+        content: z.array(z.object({ text: z.string() })),
+      }),
+    });
+
+    const docResp = await app.request("/v1/documents/save-url", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt2}`,
+      },
+      body: JSON.stringify({
+        url: "https://almetia.com/library/idempotent-recall",
+        title: "Idempotent Recall Study",
+      }),
+    });
+    expect(docResp.status).toBe(200);
+    const docId = z
+      .object({ document: z.object({ id: z.uuid() }) })
+      .parse(await docResp.json()).document.id;
+
+    const promote = await app.request("/v1/documents/triage", {
+      method: "PATCH",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt2}`,
+      },
+      body: JSON.stringify({
+        documentId: docId,
+        readingStatus: "archived",
+        brainStatus: "evergreen",
+      }),
+    });
+    expect(promote.status).toBe(200);
+
+    for (const passage of [
+      "First passage for idempotent recall grading.",
+      "Second passage for cross-card conflict testing.",
+    ]) {
+      const hl = await app.request("/v1/highlights", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${jwt2}`,
+        },
+        body: JSON.stringify({ documentId: docId, text: passage }),
+      });
+      expect(hl.status).toBe(200);
+    }
+
+    const dailyResp = await app.request("/v1/recall/daily", {
+      headers: { authorization: `Bearer ${jwt2}` },
+    });
+    expect(dailyResp.status).toBe(200);
+    const cards = z
+      .object({ cards: z.array(z.object({ id: z.uuid() })) })
+      .parse(await dailyResp.json()).cards;
+    const cardA = cards[0]?.id;
+    const cardB = cards[1]?.id;
+    expect(cardA).toBeDefined();
+    expect(cardB).toBeDefined();
+    if (cardA === undefined || cardB === undefined) return;
+
+    const event1 = "d1111111-1111-4111-8111-111111111111";
+    const newerTime = new Date(Date.now() - 5_000).toISOString();
+    const olderTime = new Date(Date.now() - 60_000).toISOString();
+
+    const first = await app.request("/v1/recall/review", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt2}`,
+      },
+      body: JSON.stringify({
+        cardId: cardA,
+        rating: 3,
+        eventId: event1,
+        reviewedAt: newerTime,
+      }),
+    });
+    expect(first.status).toBe(200);
+    const firstBody = ReviewResponseSchema.parse(await first.json());
+    expect(firstBody.card.reps).toBe(1);
+    expect(firstBody.eventId).toBe(event1);
+    expect(firstBody.deduplicated).toBe(false);
+
+    const replay = await app.request("/v1/recall/review", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt2}`,
+      },
+      body: JSON.stringify({
+        cardId: cardA,
+        rating: 3,
+        eventId: event1,
+        reviewedAt: newerTime,
+      }),
+    });
+    expect(replay.status).toBe(200);
+    const replayBody = ReviewResponseSchema.parse(await replay.json());
+    expect(replayBody.card.reps).toBe(1);
+    expect(replayBody.reviewLogId).toBe(firstBody.reviewLogId);
+    expect(replayBody.deduplicated).toBe(true);
+
+    const logCountRows = await spaceDb.client<{ count: string }[]>`
+      select count(*)::text as count from public.review_logs where client_event_id = ${event1}
+    `;
+    expect(Number(logCountRows[0]?.count ?? "0")).toBe(1);
+
+    const restConflict = await app.request("/v1/recall/review", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt2}`,
+      },
+      body: JSON.stringify({
+        cardId: cardA,
+        rating: 1,
+        eventId: event1,
+      }),
+    });
+    expect(restConflict.status).toBe(409);
+    const restConflictBody = ErrorResponseSchema.parse(
+      await restConflict.json(),
+    );
+    expect(restConflictBody.error).toBe("conflict");
+
+    const crossCardConflict = await app.request("/v1/recall/review", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt2}`,
+      },
+      body: JSON.stringify({
+        cardId: cardB,
+        rating: 3,
+        eventId: event1,
+      }),
+    });
+    expect(crossCardConflict.status).toBe(409);
+
+    const trpcConflict = await app.request("/trpc/recall.submitReview", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt2}`,
+      },
+      body: JSON.stringify({
+        json: {
+          cardId: cardA,
+          rating: 4,
+          eventId: event1,
+        },
+      }),
+    });
+    expect(trpcConflict.status).toBe(409);
+
+    const mcpConflict = await app.request("/mcp", {
+      method: "POST",
+      headers: { ...MCP_HEADERS, authorization: `Bearer ${jwt2}` },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "recall_submit_review",
+          arguments: {
+            cardId: cardA,
+            rating: 2,
+            eventId: event1,
+          },
+        },
+      }),
+    });
+    expect(mcpConflict.status).toBe(200);
+    const mcpConflictBody = McpToolResultSchema.parse(await mcpConflict.json());
+    expect(mcpConflictBody.result.isError).toBe(true);
+
+    const event2 = "d2222222-2222-4222-8222-222222222222";
+    const reverseOrder = await app.request("/v1/recall/review", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt2}`,
+      },
+      body: JSON.stringify({
+        cardId: cardA,
+        rating: 3,
+        eventId: event2,
+        reviewedAt: olderTime,
+      }),
+    });
+    expect(reverseOrder.status).toBe(200);
+    const reverseBody = ReviewResponseSchema.parse(await reverseOrder.json());
+    expect(reverseBody.card.reps).toBe(2);
+    expect(new Date(reverseBody.card.dueAt).getTime()).toBeGreaterThan(
+      new Date(newerTime).getTime(),
+    );
+
+    const savedLogRows = await spaceDb.db
+      .select({
+        reviewedAt: reviewLogs.reviewedAt,
+        clientReviewedAt: reviewLogs.clientReviewedAt,
+      })
+      .from(reviewLogs)
+      .where(eq(reviewLogs.clientEventId, event2));
+    const savedLog = savedLogRows[0];
+    expect(savedLog).toBeDefined();
+    expect(savedLog?.clientReviewedAt?.toISOString()).toBe(olderTime);
+    expect(savedLog?.reviewedAt.getTime()).toBeGreaterThanOrEqual(
+      new Date(newerTime).getTime(),
+    );
+
+    const lateReplay = await app.request("/v1/recall/review", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt2}`,
+      },
+      body: JSON.stringify({
+        cardId: cardA,
+        rating: 3,
+        eventId: event1,
+        reviewedAt: newerTime,
+      }),
+    });
+    expect(lateReplay.status).toBe(200);
+    const lateReplayBody = ReviewResponseSchema.parse(await lateReplay.json());
+    expect(lateReplayBody.reviewLogId).toBe(firstBody.reviewLogId);
+    expect(lateReplayBody.deduplicated).toBe(true);
+    expect(lateReplayBody.card.reps).toBe(firstBody.card.reps);
+    expect(lateReplayBody.card.dueAt).toBe(firstBody.card.dueAt);
+
+    const legacy = await app.request("/v1/recall/review", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt2}`,
+      },
+      body: JSON.stringify({
+        cardId: cardB,
+        rating: 3,
+      }),
+    });
+    expect(legacy.status).toBe(200);
+    const legacyBody = ReviewResponseSchema.parse(await legacy.json());
+    expect(legacyBody.card.reps).toBe(1);
+    expect(legacyBody.deduplicated).toBe(false);
   });
 });
