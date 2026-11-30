@@ -1387,4 +1387,109 @@ describe("apps/tasks capture replay, URL status sync, and 30-day purge", () => {
     expect(captureAfter?.state).toBe("failed");
     expect(captureAfter?.errorCode).toBe("stalled");
   });
+
+  test("matches legacy non-normalized canonicalUrl Documents in both web_clip and import capture replay", async () => {
+    const webClaim = randomUUID();
+    const importClaim = randomUUID();
+    const uniq = Date.now();
+    const legacyUrl = `https://example.com/legacy-replay-${uniq}/?utm_source=digest&utm_medium=email`;
+    const cleanUrl = `https://example.com/legacy-replay-${uniq}`;
+
+    const seeded = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const [legacyDoc] = await tx
+          .insert(documents)
+          .values({
+            spaceId,
+            kind: "web",
+            title: "Legacy Stored URL Doc",
+            canonicalUrl: legacyUrl,
+            readingStatus: "inbox",
+            brainStatus: "evergreen",
+            fetchStatus: "failed",
+            fetchError: "network_error",
+          })
+          .returning({ id: documents.id });
+        if (legacyDoc === undefined) {
+          throw new Error("Failed to seed legacy URL Document");
+        }
+
+        const webInserted = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'web_clip', ${`legacy-web-${uniq}`}, 'dlegw', ${JSON.stringify({ url: cleanUrl })}::jsonb)
+          returning id::text as id
+        `);
+        const webEventId = String(Array.from(webInserted)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${webEventId}::uuid, ${webClaim}::uuid, 300)
+        `);
+
+        const readwisePayload = {
+          format: "v2_json",
+          payload: [
+            {
+              user_book_id: uniq,
+              title: "Legacy Stored URL Doc",
+              author: "Ada",
+              category: "articles",
+              source_url: `${cleanUrl}/`,
+              highlights: [
+                {
+                  id: uniq + 1,
+                  text: `Legacy URL import highlight ${uniq}`,
+                  note: "",
+                  location: 10,
+                },
+              ],
+            },
+          ],
+        };
+        const importInserted = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'readwise', ${`legacy-rw-${uniq}`}, 'dlegr', ${JSON.stringify(readwisePayload)}::jsonb)
+          returning id::text as id
+        `);
+        const importEventId = String(Array.from(importInserted)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${importEventId}::uuid, ${importClaim}::uuid, 300)
+        `);
+
+        return { docId: legacyDoc.id, webEventId, importEventId };
+      },
+    );
+
+    const webReplayed = await executeCaptureReplay(
+      { spaceId, captureEventId: seeded.webEventId, claimToken: webClaim },
+      { spaceDb, webFetchLayer: makeFakeWebFetchLayer("ok") },
+    );
+    expect(webReplayed.outcome).toBe("completed");
+    if (webReplayed.outcome === "completed") {
+      expect(webReplayed.resultDocumentId).toBe(seeded.docId);
+    }
+
+    const importReplayed = await executeCaptureReplay(
+      {
+        spaceId,
+        captureEventId: seeded.importEventId,
+        claimToken: importClaim,
+      },
+      { spaceDb },
+    );
+    expect(importReplayed.outcome).toBe("completed");
+    if (importReplayed.outcome === "completed") {
+      expect(importReplayed.resultDocumentId).toBe(seeded.docId);
+    }
+
+    const attached = await spaceDb.db
+      .select({ text: highlights.text })
+      .from(highlights)
+      .where(eq(highlights.documentId, seeded.docId));
+    expect(
+      attached.some((row) =>
+        row.text.includes(`Legacy URL import highlight ${uniq}`),
+      ),
+    ).toBe(true);
+  });
 });

@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { domainToUnicode } from "node:url";
 import {
   AppleBooksImportPayloadSchema,
   type CanonicalImportBatch,
@@ -53,7 +54,7 @@ import {
   TriageStateSchema,
 } from "@almetia/schemas";
 import { schedules, schemaTask } from "@trigger.dev/sdk/v3";
-import { and, eq, isNull, ne, or, sql } from "drizzle-orm";
+import { and, eq, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   almetiaDbQueue,
@@ -345,6 +346,88 @@ async function finishCaptureFailed(
   return z.array(SqlUpdatedIdSchema).parse(Array.from(raw)).length > 0;
 }
 
+function tryCanonicalizeUrl(rawUrl: string): string | null {
+  try {
+    return canonicalizeUrl(rawUrl);
+  } catch {
+    return null;
+  }
+}
+
+function urlHostCandidates(canonicalUrl: string): readonly string[] {
+  const parsed = new URL(canonicalUrl);
+  const asciiHost = parsed.hostname.toLowerCase();
+  const unicodeHost = domainToUnicode(asciiHost).toLowerCase();
+  const hosts =
+    unicodeHost !== asciiHost ? [asciiHost, unicodeHost] : [asciiHost];
+  const defaultPort =
+    parsed.protocol === "https:"
+      ? "443"
+      : parsed.protocol === "http:"
+        ? "80"
+        : "";
+  const candidates = new Set<string>();
+  for (const host of hosts) {
+    if (parsed.port.length > 0) {
+      candidates.add(`${host}:${parsed.port}`);
+    } else {
+      candidates.add(host);
+      if (defaultPort.length > 0) {
+        candidates.add(`${host}:${defaultPort}`);
+      }
+    }
+  }
+  return Array.from(candidates);
+}
+
+async function findReplayDocumentIdByCanonicalUrl(
+  tx: AlmetiaDb,
+  spaceId: string,
+  canonicalUrl: string,
+): Promise<string | undefined> {
+  const exactRows = await tx
+    .select({ id: documents.id })
+    .from(documents)
+    .where(
+      and(
+        eq(documents.spaceId, spaceId),
+        eq(documents.canonicalUrl, canonicalUrl),
+        isNull(documents.deletedAt),
+      ),
+    )
+    .limit(1);
+  if (exactRows[0] !== undefined) {
+    return exactRows[0].id;
+  }
+
+  const parsedCanonical = tryCanonicalizeUrl(canonicalUrl);
+  if (parsedCanonical === null) {
+    return undefined;
+  }
+
+  const hostCandidates = urlHostCandidates(parsedCanonical);
+  const hostExpr = sql`rtrim(lower(substring(btrim(${documents.canonicalUrl}) from '^[a-zA-Z][a-zA-Z0-9+.-]*://(?:[^/?#\\\\@]*@)?([^/?#\\\\]+)')), ':')`;
+  const legacyCandidates = await tx
+    .select({ id: documents.id, canonicalUrl: documents.canonicalUrl })
+    .from(documents)
+    .where(
+      and(
+        eq(documents.spaceId, spaceId),
+        isNotNull(documents.canonicalUrl),
+        isNull(documents.deletedAt),
+        sql`${hostExpr} in (${sql.join(
+          hostCandidates.map((host) => sql`${host}`),
+          sql`, `,
+        )})`,
+      ),
+    );
+  return legacyCandidates.find(
+    (row) =>
+      row.canonicalUrl !== null &&
+      tryCanonicalizeUrl(row.canonicalUrl) === parsedCanonical,
+  )?.id;
+}
+
 async function findExistingReplayDocument(
   tx: AlmetiaDb,
   spaceId: string,
@@ -369,18 +452,12 @@ async function findExistingReplayDocument(
     if (byAsin[0] !== undefined) return byAsin[0].id;
   }
   if (normalizedUrl !== null) {
-    const byUrl = await tx
-      .select({ id: documents.id })
-      .from(documents)
-      .where(
-        and(
-          eq(documents.spaceId, spaceId),
-          eq(documents.canonicalUrl, normalizedUrl),
-          isNull(documents.deletedAt),
-        ),
-      )
-      .limit(1);
-    if (byUrl[0] !== undefined) return byUrl[0].id;
+    const byUrl = await findReplayDocumentIdByCanonicalUrl(
+      tx,
+      spaceId,
+      normalizedUrl,
+    );
+    if (byUrl !== undefined) return byUrl;
   }
   if (doc.externalId !== null) {
     const byExt = await tx
@@ -843,18 +920,12 @@ export async function executeCaptureReplay(
 
           let documentId = loaded.resultDocumentId;
           if (documentId === null) {
-            const existingDocs = await tx
-              .select({ id: documents.id })
-              .from(documents)
-              .where(
-                and(
-                  eq(documents.spaceId, payload.spaceId),
-                  eq(documents.canonicalUrl, canonicalUrl),
-                  isNull(documents.deletedAt),
-                ),
-              )
-              .limit(1);
-            documentId = existingDocs[0]?.id ?? null;
+            documentId =
+              (await findReplayDocumentIdByCanonicalUrl(
+                tx,
+                payload.spaceId,
+                canonicalUrl,
+              )) ?? null;
           }
           if (documentId === null) {
             const [created] = await tx
