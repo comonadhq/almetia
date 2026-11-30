@@ -1,10 +1,9 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { parseKindleNotebookBooksHtml } from "@almetia/connectors";
 import {
-  compareSyncCursor,
   type LocalSpaceStore,
+  pullSpacePages,
   type SyncCursorState,
-  SyncDeltaPayloadSchema,
 } from "@almetia/sqlite-sync";
 import { Hono } from "hono";
 import { z } from "zod";
@@ -69,42 +68,15 @@ export async function pullDelta(options: {
   readonly limit?: number;
   readonly maxPages?: number;
 }): Promise<SyncCursorState> {
-  const base = options.cloudApiBaseUrl.replace(/\/$/, "");
-  const limit = options.limit ?? 200;
-  const maxPages = options.maxPages ?? 1_000;
-
-  let cursor = options.store.getSyncCursor();
-  let stats = options.store.getStats();
-  let pagesPulled = 0;
-
-  while (pagesPulled < maxPages) {
-    const resp = await options.fetchFn(
-      `${base}/v1/sync/pull?sinceXid=${cursor.xid}&sinceSeq=${cursor.seq}&limit=${limit}`,
-      {
-        headers: {
-          authorization: `Bearer ${options.cloudAuthToken}`,
-        },
-      },
-    );
-    if (!resp.ok) {
-      throw new Error(`Cloud sync pull failed with HTTP ${resp.status}`);
-    }
-    const delta = SyncDeltaPayloadSchema.parse(await resp.json());
-    stats = options.store.applyDelta(delta);
-    pagesPulled += 1;
-    if (!delta.hasMore) {
-      return stats;
-    }
-    const nextCursor = options.store.getSyncCursor();
-    if (compareSyncCursor(nextCursor, cursor) <= 0) {
-      throw new Error(
-        "Cloud sync pull cursor did not advance while hasMore was true",
-      );
-    }
-    cursor = nextCursor;
-  }
-
-  throw new Error(`Cloud sync pull exceeded maximum page limit (${maxPages})`);
+  const result = await pullSpacePages({
+    store: options.store,
+    apiBaseUrl: options.cloudApiBaseUrl,
+    authToken: options.cloudAuthToken,
+    fetchFn: options.fetchFn,
+    ...(options.limit !== undefined ? { limit: options.limit } : {}),
+    ...(options.maxPages !== undefined ? { maxPages: options.maxPages } : {}),
+  });
+  return result.stats;
 }
 
 export function createCompanionApp(config: CompanionConfig) {

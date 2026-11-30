@@ -1,13 +1,13 @@
-import type { LocalSpaceStore } from "@almetia/sqlite-sync";
-import { z } from "zod";
 import {
   classifyOutboxReply,
   computeNextAttemptIso,
-  type MobileFetch,
+  type LocalSpaceStore,
   readResponseReason,
-} from "./outbox-policy";
+  type SyncFetch,
+} from "@almetia/sqlite-sync";
+import { z } from "zod";
 
-export type { MobileFetch } from "./outbox-policy";
+export type MobileFetch = SyncFetch;
 
 export interface ExtractedShare {
   readonly url: string;
