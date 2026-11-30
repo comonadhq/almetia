@@ -1078,4 +1078,232 @@ describe("pilot-m2 B06 Standalone Highlights end-to-end journey", () => {
       recallCardsCreated: 0,
     });
   });
+
+  test("reconciles colliding legacy Document Highlights during migration while preserving notes, Recall Cards, Project memberships, and links", async () => {
+    const migrationSql = readFileSync(
+      resolve(
+        import.meta.dir,
+        "../../../packages/supabase/supabase/migrations/20261130050000_standalone_highlights.sql",
+      ),
+      "utf8",
+    );
+    const schemaName = "b06_mig_reconcile";
+    const rewrittenMigration = migrationSql.replaceAll(
+      "public.",
+      `${schemaName}.`,
+    );
+
+    const outcome = await spaceDb.client.begin(async (tx) => {
+      await tx.unsafe(`
+        create schema ${schemaName};
+        create table ${schemaName}.spaces (
+          id uuid primary key
+        );
+        create table ${schemaName}.documents (
+          id uuid primary key,
+          space_id uuid not null references ${schemaName}.spaces (id) on delete cascade,
+          unique (space_id, id)
+        );
+        create table ${schemaName}.highlights (
+          id uuid primary key,
+          space_id uuid not null references ${schemaName}.spaces (id) on delete cascade,
+          document_id uuid not null references ${schemaName}.documents (id) on delete cascade,
+          text text not null,
+          note text,
+          color text,
+          location_start text,
+          location_end text,
+          chapter text,
+          anchor jsonb not null default '{}'::jsonb,
+          content_hash text not null,
+          is_favorite boolean not null default false,
+          created_at timestamptz not null default now(),
+          updated_at timestamptz not null default now(),
+          deleted_at timestamptz,
+          unique (space_id, id)
+        );
+        create unique index highlights_space_doc_hash_uidx
+          on ${schemaName}.highlights (space_id, document_id, content_hash)
+          where deleted_at is null;
+        create table ${schemaName}.recall_cards (
+          id uuid primary key,
+          space_id uuid not null,
+          highlight_id uuid references ${schemaName}.highlights (id) on delete cascade,
+          deleted_at timestamptz
+        );
+        create table ${schemaName}.projects (
+          id uuid primary key,
+          space_id uuid not null
+        );
+        create table ${schemaName}.project_items (
+          id uuid primary key,
+          space_id uuid not null,
+          project_id uuid not null references ${schemaName}.projects (id) on delete cascade,
+          highlight_id uuid,
+          created_at timestamptz not null default now(),
+          deleted_at timestamptz,
+          foreign key (space_id, highlight_id) references ${schemaName}.highlights (space_id, id) on delete cascade
+        );
+        create unique index project_items_highlight_uidx
+          on ${schemaName}.project_items (space_id, highlight_id, project_id)
+          where highlight_id is not null and deleted_at is null;
+        create table ${schemaName}.knowledge_links (
+          id uuid primary key,
+          space_id uuid not null,
+          from_type text not null,
+          from_id uuid not null,
+          to_type text not null,
+          to_id uuid not null
+        );
+        create table ${schemaName}.chunks (
+          id uuid primary key,
+          space_id uuid not null,
+          highlight_id uuid references ${schemaName}.highlights (id) on delete cascade,
+          content text not null,
+          deleted_at timestamptz
+        );
+
+        insert into ${schemaName}.spaces (id) values ('10000000-0000-4000-8000-000000000001');
+        insert into ${schemaName}.documents (id, space_id) values
+          ('20000000-0000-4000-8000-000000000001', '10000000-0000-4000-8000-000000000001');
+        insert into ${schemaName}.projects (id, space_id) values
+          ('30000000-0000-4000-8000-000000000001', '10000000-0000-4000-8000-000000000001'),
+          ('30000000-0000-4000-8000-000000000002', '10000000-0000-4000-8000-000000000001');
+
+        insert into ${schemaName}.highlights (
+          id, space_id, document_id, text, note, color, content_hash, is_favorite, created_at
+        ) values
+          (
+            '40000000-0000-4000-8000-000000000001',
+            '10000000-0000-4000-8000-000000000001',
+            '20000000-0000-4000-8000-000000000001',
+            'Hello world',
+            'Note A',
+            null,
+            'legacy-hash-1',
+            false,
+            '2026-11-29T01:00:00Z'
+          ),
+          (
+            '40000000-0000-4000-8000-000000000002',
+            '10000000-0000-4000-8000-000000000001',
+            '20000000-0000-4000-8000-000000000001',
+            'Hello   world',
+            'Note B',
+            'amber',
+            'legacy-hash-2',
+            true,
+            '2026-11-29T02:00:00Z'
+          ),
+          (
+            '40000000-0000-4000-8000-000000000003',
+            '10000000-0000-4000-8000-000000000001',
+            '20000000-0000-4000-8000-000000000001',
+            E'hello\tworld',
+            'Note A',
+            'yellow',
+            'legacy-hash-3',
+            false,
+            '2026-11-29T03:00:00Z'
+          );
+
+        insert into ${schemaName}.recall_cards (id, space_id, highlight_id) values
+          ('50000000-0000-4000-8000-000000000001', '10000000-0000-4000-8000-000000000001', '40000000-0000-4000-8000-000000000001'),
+          ('50000000-0000-4000-8000-000000000002', '10000000-0000-4000-8000-000000000001', '40000000-0000-4000-8000-000000000002'),
+          ('50000000-0000-4000-8000-000000000003', '10000000-0000-4000-8000-000000000001', '40000000-0000-4000-8000-000000000003');
+
+        insert into ${schemaName}.project_items (id, space_id, project_id, highlight_id, created_at) values
+          ('60000000-0000-4000-8000-000000000001', '10000000-0000-4000-8000-000000000001', '30000000-0000-4000-8000-000000000001', '40000000-0000-4000-8000-000000000001', '2026-11-29T01:00:00Z'),
+          ('60000000-0000-4000-8000-000000000002', '10000000-0000-4000-8000-000000000001', '30000000-0000-4000-8000-000000000001', '40000000-0000-4000-8000-000000000002', '2026-11-29T02:00:00Z'),
+          ('60000000-0000-4000-8000-000000000003', '10000000-0000-4000-8000-000000000001', '30000000-0000-4000-8000-000000000002', '40000000-0000-4000-8000-000000000002', '2026-11-29T02:01:00Z'),
+          ('60000000-0000-4000-8000-000000000004', '10000000-0000-4000-8000-000000000001', '30000000-0000-4000-8000-000000000002', '40000000-0000-4000-8000-000000000003', '2026-11-29T03:00:00Z');
+
+        insert into ${schemaName}.knowledge_links (id, space_id, from_type, from_id, to_type, to_id) values
+          ('70000000-0000-4000-8000-000000000001', '10000000-0000-4000-8000-000000000001', 'highlight', '40000000-0000-4000-8000-000000000002', 'note', '80000000-0000-4000-8000-000000000001'),
+          ('70000000-0000-4000-8000-000000000002', '10000000-0000-4000-8000-000000000001', 'note', '80000000-0000-4000-8000-000000000001', 'highlight', '40000000-0000-4000-8000-000000000003');
+
+        insert into ${schemaName}.chunks (id, space_id, highlight_id, content) values
+          ('90000000-0000-4000-8000-000000000001', '10000000-0000-4000-8000-000000000001', '40000000-0000-4000-8000-000000000001', 'Hello world'),
+          ('90000000-0000-4000-8000-000000000002', '10000000-0000-4000-8000-000000000001', '40000000-0000-4000-8000-000000000002', 'Hello   world'),
+          ('90000000-0000-4000-8000-000000000003', '10000000-0000-4000-8000-000000000001', '40000000-0000-4000-8000-000000000003', 'hello world');
+      `);
+
+      await tx.unsafe(rewrittenMigration);
+
+      const activeHls = await tx.unsafe<
+        {
+          id: string;
+          note: string | null;
+          is_favorite: boolean;
+          color: string | null;
+        }[]
+      >(`
+        select id, note, is_favorite, color
+        from ${schemaName}.highlights
+        where deleted_at is null
+      `);
+      const deletedHls = await tx.unsafe<{ id: string }[]>(`
+        select id from ${schemaName}.highlights where deleted_at is not null
+      `);
+      const cards = await tx.unsafe<{ highlight_id: string }[]>(`
+        select highlight_id from ${schemaName}.recall_cards order by id
+      `);
+      const activeProjectItems = await tx.unsafe<
+        { project_id: string; highlight_id: string }[]
+      >(`
+        select project_id, highlight_id
+        from ${schemaName}.project_items
+        where deleted_at is null
+        order by project_id
+      `);
+      const links = await tx.unsafe<{ from_id: string; to_id: string }[]>(`
+        select from_id, to_id from ${schemaName}.knowledge_links order by id
+      `);
+      const activeChunks = await tx.unsafe<
+        { highlight_id: string; content: string }[]
+      >(`
+        select highlight_id, content from ${schemaName}.chunks where deleted_at is null
+      `);
+
+      await tx.unsafe(`drop schema ${schemaName} cascade`);
+      return {
+        activeHls,
+        deletedHls,
+        cards,
+        activeProjectItems,
+        links,
+        activeChunks,
+      };
+    });
+
+    expect(outcome.activeHls).toHaveLength(1);
+    const keeper = outcome.activeHls[0];
+    expect(keeper).toBeDefined();
+    if (keeper === undefined) return;
+    expect(keeper.is_favorite).toBe(true);
+    expect(keeper.note).toContain("Note A");
+    expect(keeper.note).toContain("Note B");
+    expect(keeper.note?.split("Note A").length).toBe(2);
+    expect(outcome.deletedHls).toHaveLength(2);
+    expect(outcome.cards.map((c) => c.highlight_id)).toEqual([
+      keeper.id,
+      keeper.id,
+      keeper.id,
+    ]);
+    expect(Array.from(outcome.activeProjectItems)).toEqual([
+      {
+        project_id: "30000000-0000-4000-8000-000000000001",
+        highlight_id: keeper.id,
+      },
+      {
+        project_id: "30000000-0000-4000-8000-000000000002",
+        highlight_id: keeper.id,
+      },
+    ]);
+    expect(outcome.links[0]?.from_id).toBe(keeper.id);
+    expect(outcome.links[1]?.to_id).toBe(keeper.id);
+    expect(outcome.activeChunks).toHaveLength(1);
+    expect(outcome.activeChunks[0]?.highlight_id).toBe(keeper.id);
+    expect(outcome.activeChunks[0]?.content).toContain("Note B");
+  });
 });
