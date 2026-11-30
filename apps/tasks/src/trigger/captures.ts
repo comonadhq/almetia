@@ -26,6 +26,7 @@ import {
   notes,
   projectItems,
   projects,
+  recallCards,
   type SpaceDb,
   sources,
   withSpaceTransaction,
@@ -520,6 +521,8 @@ async function persistReplayImportBatch(
     const newHighlightRows: {
       readonly id: string;
       readonly chunkText: string;
+      readonly text: string;
+      readonly note: string | null;
     }[] = [];
 
     for (const hl of doc.highlights) {
@@ -556,11 +559,25 @@ async function persistReplayImportBatch(
         newHighlightRows.push({
           id: createdHl.id,
           chunkText: hl.note ? `${hl.text}\n\nNote: ${hl.note}` : hl.text,
+          text: hl.text,
+          note: hl.note,
         });
       }
     }
 
     if (newHighlightRows.length > 0) {
+      const docStateRows = await tx
+        .select({ brainStatus: documents.brainStatus })
+        .from(documents)
+        .where(
+          and(
+            eq(documents.spaceId, spaceId),
+            eq(documents.id, documentId),
+            isNull(documents.deletedAt),
+          ),
+        )
+        .limit(1);
+      const isEvergreen = docStateRows[0]?.brainStatus === "evergreen";
       const hlEmbeddings = await embedTextsWithFallback(
         newHighlightRows.map((item) => item.chunkText),
       );
@@ -577,6 +594,15 @@ async function persistReplayImportBatch(
               ? [...embedding]
               : null,
         });
+        if (isEvergreen) {
+          await tx.insert(recallCards).values({
+            spaceId,
+            highlightId: hlRow.id,
+            mode: "passive_resurface",
+            front: hlRow.text,
+            back: hlRow.note,
+          });
+        }
       }
     }
   }
@@ -1054,7 +1080,7 @@ export async function executeCaptureReplay(
         { userId: ownerId, role: "authenticated" },
         async (tx) => {
           const docRows = await tx
-            .select({ id: documents.id })
+            .select({ id: documents.id, brainStatus: documents.brainStatus })
             .from(documents)
             .where(
               and(
@@ -1065,7 +1091,8 @@ export async function executeCaptureReplay(
             )
             .limit(1)
             .for("share");
-          if (docRows[0] === undefined) {
+          const targetDoc = docRows[0];
+          if (targetDoc === undefined) {
             throw new CaptureReplayRejectedError(
               "document_not_found",
               "Document not found",
@@ -1129,6 +1156,15 @@ export async function executeCaptureReplay(
               content: chunkContent,
               embedding: embedding.length === 1536 ? [...embedding] : null,
             });
+            if (targetDoc.brainStatus === "evergreen") {
+              await tx.insert(recallCards).values({
+                spaceId: payload.spaceId,
+                highlightId: inserted[0].id,
+                mode: "passive_resurface",
+                front: hlInput.text,
+                back: hlInput.note ?? null,
+              });
+            }
           }
           const resultId =
             inserted[0]?.id ??

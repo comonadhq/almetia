@@ -11,6 +11,7 @@ import {
   highlights,
   knowledgeLinks,
   notes,
+  recallCards,
   type SpaceDb,
   spaces,
   withSpaceTransaction,
@@ -988,5 +989,147 @@ describe("apps/tasks capture replay, URL status sync, and 30-day purge", () => {
     expect(impChunks[0]?.content).toContain(
       `Searchable newsletter chunk body ${uniq}.`,
     );
+  });
+
+  test("enrolls replayed Evergreen Document and Kindle Highlights in recallCards while skipping unread none Documents", async () => {
+    const egClaim = randomUUID();
+    const noneClaim = randomUUID();
+    const kindleClaim = randomUUID();
+    const uniq = Date.now();
+    const asin = `B08RC${String(uniq).slice(-5)}`;
+
+    const seeded = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const [egDoc] = await tx
+          .insert(documents)
+          .values({
+            spaceId,
+            kind: "web",
+            title: "Evergreen Recall Doc",
+            canonicalUrl: `https://example.com/eg-recall-${uniq}`,
+            readingStatus: "archived",
+            brainStatus: "evergreen",
+            fetchStatus: "ready",
+          })
+          .returning({ id: documents.id });
+        const [noneDoc] = await tx
+          .insert(documents)
+          .values({
+            spaceId,
+            kind: "web",
+            title: "Unread Inbox Doc",
+            canonicalUrl: `https://example.com/none-recall-${uniq}`,
+            readingStatus: "inbox",
+            brainStatus: "none",
+            fetchStatus: "ready",
+          })
+          .returning({ id: documents.id });
+        if (egDoc === undefined || noneDoc === undefined) {
+          throw new Error("Failed to seed recall docs");
+        }
+
+        const egRes = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'highlight', ${`eg-rc-${uniq}`}, 'degrc', ${JSON.stringify({ documentId: egDoc.id, text: `Evergreen replayed passage ${uniq}`, note: "Remember this" })}::jsonb)
+          returning id::text as id
+        `);
+        const egEventId = String(Array.from(egRes)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${egEventId}::uuid, ${egClaim}::uuid, 300)
+        `);
+
+        const noneRes = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'highlight', ${`none-rc-${uniq}`}, 'dnonerc', ${JSON.stringify({ documentId: noneDoc.id, text: `Unread replayed passage ${uniq}` })}::jsonb)
+          returning id::text as id
+        `);
+        const noneEventId = String(Array.from(noneRes)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${noneEventId}::uuid, ${noneClaim}::uuid, 300)
+        `);
+
+        const annotationsHtml = `
+          <div id="kp-notebook-annotations">
+            <div class="a-row a-spacing-base">
+              <span id="annotationHighlightHeader">Yellow highlight | Location: 108</span>
+              <span id="highlight">Kindle evergreen recall highlight ${uniq}.</span>
+            </div>
+          </div>
+        `;
+        const kindleRes = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'kindle_cloud', ${`k-rc-${uniq}`}, 'dkrc', ${JSON.stringify({ asin, title: "Kindle Recall Book", author: "Seneca", annotationsHtml })}::jsonb)
+          returning id::text as id
+        `);
+        const kindleEventId = String(Array.from(kindleRes)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${kindleEventId}::uuid, ${kindleClaim}::uuid, 300)
+        `);
+
+        return { egEventId, noneEventId, kindleEventId };
+      },
+    );
+
+    const egReplay = await executeCaptureReplay(
+      { spaceId, captureEventId: seeded.egEventId, claimToken: egClaim },
+      { spaceDb },
+    );
+    expect(egReplay.outcome).toBe("completed");
+    if (egReplay.outcome !== "completed" || !egReplay.resultHighlightId) {
+      throw new Error("Expected evergreen highlight replay id");
+    }
+    const egCards = await spaceDb.db
+      .select({ mode: recallCards.mode, front: recallCards.front })
+      .from(recallCards)
+      .where(eq(recallCards.highlightId, egReplay.resultHighlightId));
+    expect(egCards).toEqual([
+      {
+        mode: "passive_resurface",
+        front: `Evergreen replayed passage ${uniq}`,
+      },
+    ]);
+
+    const noneReplay = await executeCaptureReplay(
+      { spaceId, captureEventId: seeded.noneEventId, claimToken: noneClaim },
+      { spaceDb },
+    );
+    expect(noneReplay.outcome).toBe("completed");
+    if (noneReplay.outcome !== "completed" || !noneReplay.resultHighlightId) {
+      throw new Error("Expected unread highlight replay id");
+    }
+    const noneCards = await spaceDb.db
+      .select({ id: recallCards.id })
+      .from(recallCards)
+      .where(eq(recallCards.highlightId, noneReplay.resultHighlightId));
+    expect(noneCards).toHaveLength(0);
+
+    const kindleReplay = await executeCaptureReplay(
+      {
+        spaceId,
+        captureEventId: seeded.kindleEventId,
+        claimToken: kindleClaim,
+      },
+      { spaceDb },
+    );
+    expect(kindleReplay.outcome).toBe("completed");
+    if (
+      kindleReplay.outcome !== "completed" ||
+      !kindleReplay.resultDocumentId
+    ) {
+      throw new Error("Expected kindle replay document id");
+    }
+    const kindleHighlights = await spaceDb.db
+      .select({ id: highlights.id })
+      .from(highlights)
+      .where(eq(highlights.documentId, kindleReplay.resultDocumentId));
+    expect(kindleHighlights).toHaveLength(1);
+    const kindleHighlightId = kindleHighlights[0]?.id ?? "";
+    const kindleCards = await spaceDb.db
+      .select({ mode: recallCards.mode })
+      .from(recallCards)
+      .where(eq(recallCards.highlightId, kindleHighlightId));
+    expect(kindleCards).toEqual([{ mode: "passive_resurface" }]);
   });
 });
