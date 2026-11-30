@@ -1261,4 +1261,108 @@ describe("Web Reader mounted behavior", () => {
       "Second draft note",
     );
   });
+
+  test("measures and restores readingProgress against reader prose height regardless of tall sidebar content", async () => {
+    const progressWrites: number[] = [];
+    const scrollCalls: number[] = [];
+    Object.defineProperty(window, "scrollTo", {
+      configurable: true,
+      writable: true,
+      value: (options: ScrollToOptions | number) => {
+        if (typeof options === "object" && typeof options.top === "number") {
+          scrollCalls.push(options.top);
+        }
+      },
+    });
+    setWindowScrollMetrics({
+      scrollY: 0,
+      scrollHeight: 8000,
+      innerHeight: 1000,
+    });
+    testNavigation.params = { id: DOC_A_ID };
+
+    const originalGetBoundingClientRect =
+      HTMLElement.prototype.getBoundingClientRect;
+    HTMLElement.prototype.getBoundingClientRect = function mockProseRect() {
+      if (this.getAttribute("data-slot") === "reader-prose") {
+        const top = 200 - window.scrollY;
+        return new DOMRect(0, top, 600, 2000);
+      }
+      return originalGetBoundingClientRect.call(this);
+    };
+
+    try {
+      installFetchMock((url, init) => {
+        if (url.includes("/trpc/documents.get")) {
+          return trpcOk({
+            document: {
+              id: DOC_A_ID,
+              spaceId: "99999999-9999-4999-8999-999999999999",
+              kind: "web",
+              title: "Mobile Stacked Sidebar Reader",
+              author: null,
+              canonicalUrl: null,
+              readingStatus: "inbox",
+              brainStatus: "none",
+              fetchStatus: "ready",
+              readingProgress: 0.5,
+              createdAt: "2026-11-30T10:00:00.000Z",
+              updatedAt: "2026-11-30T10:00:00.000Z",
+            },
+            snapshot: {
+              id: SNAP_A_V2,
+              markdownContent: MARKDOWN_A,
+              extractedWith: "defuddle",
+              capturedAt: "2026-11-30T10:00:00.000Z",
+            },
+            highlights: [],
+            projectIds: [],
+            projects: [],
+          });
+        }
+        if (url.includes("/trpc/documents.updateProgress")) {
+          const parsed = z
+            .object({ readingProgress: z.number() })
+            .parse(readTrpcInput(url, init));
+          progressWrites.push(parsed.readingProgress);
+          return trpcOk({
+            document: {
+              id: DOC_A_ID,
+              readingProgress: parsed.readingProgress,
+              syncSeq: 26,
+              syncXid: 411,
+              updatedAt: "2026-11-30T10:07:00.000Z",
+            },
+          });
+        }
+        if (url.includes("/trpc/projects.list"))
+          return trpcOk({ projects: [] });
+        if (url.includes("/trpc/brain.relatedHighlights")) {
+          return trpcOk({ documentId: DOC_A_ID, related: [] });
+        }
+        return trpcOk({});
+      });
+
+      render(<DocumentReaderPage />);
+      await waitFor(() => {
+        expect(scrollCalls).toEqual([700]);
+      });
+
+      setWindowScrollMetrics({
+        scrollY: 1200,
+        scrollHeight: 16000,
+        innerHeight: 1000,
+      });
+      fireEvent.scroll(window);
+      await waitFor(
+        () => {
+          expect(progressWrites).toEqual([1]);
+        },
+        { timeout: 1500 },
+      );
+    } finally {
+      HTMLElement.prototype.getBoundingClientRect =
+        originalGetBoundingClientRect;
+    }
+  });
 });

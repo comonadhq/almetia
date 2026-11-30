@@ -26,7 +26,7 @@ import {
 import { ArrowLeft, FolderKanban, Plus, Sprout, X } from "lucide-react";
 import Link from "next/link";
 import { useParams } from "next/navigation";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ReaderMarginIntelligence } from "@/components/ghostreader/reader-margin-intelligence";
 import { DocumentHighlightsSidebar } from "@/components/reader/document-highlights-sidebar";
 import { resolveHighlightsAgainstProjection } from "@/components/reader/reader-anchors";
@@ -355,10 +355,12 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
   const safeActiveMatchIndex =
     findMatches.length === 0 ? 0 : activeMatchIndex % findMatches.length;
 
+  const readerProseRef = useRef<HTMLDivElement | null>(null);
   const { progress: readingProgress } = useReadingProgressSync({
     documentId: detail?.document.id ?? null,
     initialProgress: detail?.document.readingProgress,
     ready: detail !== null && detail.snapshot !== null,
+    contentRef: readerProseRef,
   });
 
   async function handlePromoteEvergreen() {
@@ -514,6 +516,7 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
                 activeMatchIndex={safeActiveMatchIndex}
                 focusedHighlightId={locateRequest?.highlightId ?? null}
                 locateRequestSeq={locateRequest?.seq ?? 0}
+                proseContainerRef={readerProseRef}
                 savingSelection={savingSelection}
                 onSaveSelectionHighlight={handleSaveSelectionHighlight}
               />

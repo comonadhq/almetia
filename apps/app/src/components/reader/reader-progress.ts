@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { type RefObject, useEffect, useRef, useState } from "react";
 import { createApiClient, updateDocumentProgress } from "@/lib/api";
 import {
   computeScrollProgress,
@@ -8,6 +8,35 @@ import {
 } from "./reader-anchors";
 
 export const DEFAULT_PROGRESS_DEBOUNCE_MS = 400;
+
+function readProgressGeometry(contentEl: HTMLElement | null): {
+  readonly scrollTop: number;
+  readonly contentTop: number;
+  readonly contentHeight: number;
+  readonly viewportHeight: number;
+} {
+  const viewportHeight = window.innerHeight;
+  const scrollY = window.scrollY;
+  if (contentEl !== null) {
+    const rect = contentEl.getBoundingClientRect();
+    const measuredHeight =
+      rect.height > 0 ? rect.height : contentEl.scrollHeight;
+    if (measuredHeight > 0) {
+      return {
+        scrollTop: -rect.top,
+        contentTop: rect.top + scrollY,
+        contentHeight: measuredHeight,
+        viewportHeight,
+      };
+    }
+  }
+  return {
+    scrollTop: scrollY,
+    contentTop: 0,
+    contentHeight: document.documentElement.scrollHeight,
+    viewportHeight,
+  };
+}
 
 function createDebouncedProgressSaver(debounceMs: number) {
   let timer: ReturnType<typeof setTimeout> | null = null;
@@ -34,11 +63,13 @@ export function useReadingProgressSync({
   documentId,
   initialProgress,
   ready,
+  contentRef,
   debounceMs = DEFAULT_PROGRESS_DEBOUNCE_MS,
 }: {
   readonly documentId: string | null;
   readonly initialProgress: number | undefined;
   readonly ready: boolean;
+  readonly contentRef?: RefObject<HTMLElement | null>;
   readonly debounceMs?: number;
 }): { readonly progress: number } {
   const safeInitial =
@@ -128,16 +159,18 @@ export function useReadingProgressSync({
       if (cancelled || activeDocIdRef.current !== targetDocId) {
         return;
       }
-      const scrollHeight = document.documentElement.scrollHeight;
-      const clientHeight = window.innerHeight;
+      const geom = readProgressGeometry(contentRef?.current ?? null);
       if (restoreTarget > 0) {
-        const targetTop = computeTargetScrollTop(
+        const targetOffset = computeTargetScrollTop(
           restoreTarget,
-          scrollHeight,
-          clientHeight,
+          geom.contentHeight,
+          geom.viewportHeight,
         );
-        if (targetTop !== null && typeof window.scrollTo === "function") {
-          window.scrollTo({ top: targetTop, behavior: "auto" });
+        if (targetOffset !== null && typeof window.scrollTo === "function") {
+          window.scrollTo({
+            top: Math.max(0, Math.round(geom.contentTop + targetOffset)),
+            behavior: "auto",
+          });
         }
       }
       armed = true;
@@ -147,10 +180,11 @@ export function useReadingProgressSync({
       if (cancelled || !armed || activeDocIdRef.current !== targetDocId) {
         return;
       }
+      const geom = readProgressGeometry(contentRef?.current ?? null);
       const next = computeScrollProgress(
-        window.scrollY,
-        document.documentElement.scrollHeight,
-        window.innerHeight,
+        geom.scrollTop,
+        geom.contentHeight,
+        geom.viewportHeight,
       );
       if (next === null) {
         return;
@@ -171,7 +205,7 @@ export function useReadingProgressSync({
       window.cancelAnimationFrame(rafId);
       window.removeEventListener("scroll", handleScroll);
     };
-  }, [debounceMs, documentId, ready]);
+  }, [contentRef, debounceMs, documentId, ready]);
 
   return { progress };
 }

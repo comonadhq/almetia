@@ -194,6 +194,7 @@ export function ReaderSurface({
   activeMatchIndex,
   focusedHighlightId,
   locateRequestSeq = 0,
+  proseContainerRef,
   savingSelection,
   onSaveSelectionHighlight,
 }: {
@@ -205,6 +206,7 @@ export function ReaderSurface({
   readonly activeMatchIndex: number;
   readonly focusedHighlightId: string | null;
   readonly locateRequestSeq?: number;
+  readonly proseContainerRef?: React.RefObject<HTMLDivElement | null>;
   readonly savingSelection: boolean;
   readonly onSaveSelectionHighlight: (input: {
     readonly anchor: HighlightAnchor;
@@ -212,6 +214,15 @@ export function ReaderSurface({
   }) => Promise<boolean>;
 }) {
   const proseRef = useRef<HTMLDivElement | null>(null);
+  const setProseNode = useCallback(
+    (node: HTMLDivElement | null) => {
+      proseRef.current = node;
+      if (proseContainerRef !== undefined) {
+        proseContainerRef.current = node;
+      }
+    },
+    [proseContainerRef],
+  );
   const pendingAnchorRef = useRef<HighlightAnchor | null>(null);
   const selectionDraftVersionRef = useRef(0);
   const [pendingAnchor, setPendingAnchor] = useState<HighlightAnchor | null>(
@@ -427,7 +438,7 @@ export function ReaderSurface({
         ) : null}
 
         <div
-          ref={proseRef}
+          ref={setProseNode}
           data-slot="reader-prose"
           className={cn(
             "space-y-4 text-foreground",
