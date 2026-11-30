@@ -23,6 +23,7 @@ import {
   projects,
   type SpaceDb,
   spaces,
+  withSpaceTransaction,
 } from "@almetia/db";
 import { findRelatedHighlights, hybridSearch } from "@almetia/domain-retrieval";
 import { dispatchJob, type JobError, type JobTransport } from "@almetia/jobs";
@@ -84,6 +85,7 @@ import {
   reclaimFailedCaptureEvent,
   recordCaptureEvent,
   retryCaptureEvent,
+  runFencedCaptureMutation,
   transitionCaptureEvent,
 } from "../services/captures";
 import {
@@ -433,24 +435,38 @@ async function runCapturedImport(input: {
     recorded,
   );
 
-  let firstDocumentId: string | null = null;
-  const layer = makeSpaceDbLayer(input.spaceDb);
-  const result = await runDomainEffect(
-    withSpaceTxEffect(
-      { userId: input.principal.userId, role: "authenticated" },
-      (tx) =>
-        Effect.promise(() =>
-          persistImportBatch(tx, input.principal.spaceId, input.batch, {
-            onFirstDocumentId: (docId) => {
-              firstDocumentId = docId;
+  if (activeCapture.kind === "claimed") {
+    let fenced: Awaited<
+      ReturnType<
+        typeof runFencedCaptureMutation<
+          Awaited<ReturnType<typeof persistImportBatch>>
+        >
+      >
+    >;
+    try {
+      fenced = await runFencedCaptureMutation(input.spaceDb, actor, {
+        eventId: activeCapture.event.id,
+        claimToken: activeCapture.claimToken,
+        mutate: async (tx) => {
+          let firstDocumentId: string | null = null;
+          const persisted = await persistImportBatch(
+            tx,
+            input.principal.spaceId,
+            input.batch,
+            {
+              onFirstDocumentId: (docId) => {
+                firstDocumentId = docId;
+              },
             },
-          }),
-        ),
-    ),
-    layer,
-  );
-  if (!result.ok) {
-    if (activeCapture.kind === "claimed") {
+          );
+          return {
+            complete: true,
+            value: persisted,
+            resultDocumentId: firstDocumentId,
+          };
+        },
+      });
+    } catch {
       await transitionCaptureEvent(input.spaceDb, actor, {
         kind: "fail",
         eventId: activeCapture.event.id,
@@ -458,22 +474,38 @@ async function runCapturedImport(input: {
         errorCode: "import_failed",
         errorMessage: input.errorMessage,
       });
+      throw new TRPCError({
+        code: "INTERNAL_SERVER_ERROR",
+        message: input.errorMessage,
+      });
     }
+    if (fenced.kind === "fenced_out") {
+      throw new TRPCError({
+        code: "CONFLICT",
+        message: "Capture Event claim is no longer active",
+      });
+    }
+    return {
+      ...fenced.value,
+      captureEventId: activeCapture.event.id,
+    };
+  }
+
+  let persisted: Awaited<ReturnType<typeof persistImportBatch>>;
+  try {
+    persisted = await withSpaceTransaction(
+      input.spaceDb,
+      { userId: input.principal.userId, role: "authenticated" },
+      (tx) => persistImportBatch(tx, input.principal.spaceId, input.batch),
+    );
+  } catch {
     throw new TRPCError({
       code: "INTERNAL_SERVER_ERROR",
       message: input.errorMessage,
     });
   }
-  if (activeCapture.kind === "claimed") {
-    await transitionCaptureEvent(input.spaceDb, actor, {
-      kind: "complete",
-      eventId: activeCapture.event.id,
-      claimToken: activeCapture.claimToken,
-      resultDocumentId: firstDocumentId,
-    });
-  }
   return {
-    ...result.value,
+    ...persisted,
     captureEventId: activeCapture.event.id,
   };
 }
@@ -2121,22 +2153,52 @@ export const appRouter = createTRPCRouter({
           recorded,
         );
 
-        const layer = makeSpaceDbLayer(ctx.spaceDb);
-        const result = await runDomainEffect(
-          withSpaceTxEffect(
-            { userId: ctx.principal.userId, role: "authenticated" },
-            (tx) =>
-              Effect.promise(() =>
+        let outcome: Awaited<ReturnType<typeof createHighlightAndIndex>>;
+        try {
+          if (activeCapture.kind === "claimed") {
+            const fenced = await runFencedCaptureMutation(ctx.spaceDb, actor, {
+              eventId: activeCapture.event.id,
+              claimToken: activeCapture.claimToken,
+              mutate: async (tx) => {
+                const created = await createHighlightAndIndex(
+                  tx,
+                  ctx.principal.spaceId,
+                  highlightInput,
+                );
+                if (created.kind === "ok") {
+                  return {
+                    complete: true,
+                    value: created,
+                    resultDocumentId: highlightInput.documentId,
+                    resultHighlightId: created.value.highlight.id,
+                  };
+                }
+                return { complete: false, value: created };
+              },
+            });
+            if (fenced.kind === "fenced_out") {
+              throw new TRPCError({
+                code: "CONFLICT",
+                message: "Capture Event claim is no longer active",
+              });
+            }
+            outcome = fenced.value;
+          } else {
+            outcome = await withSpaceTransaction(
+              ctx.spaceDb,
+              { userId: ctx.principal.userId, role: "authenticated" },
+              (tx) =>
                 createHighlightAndIndex(
                   tx,
                   ctx.principal.spaceId,
                   highlightInput,
                 ),
-              ),
-          ),
-          layer,
-        );
-        if (!result.ok) {
+            );
+          }
+        } catch (error) {
+          if (error instanceof TRPCError) {
+            throw error;
+          }
           if (activeCapture.kind === "claimed") {
             await transitionCaptureEvent(ctx.spaceDb, actor, {
               kind: "fail",
@@ -2151,19 +2213,10 @@ export const appRouter = createTRPCRouter({
             message: "Highlight creation failed",
           });
         }
-        switch (result.value.kind) {
+        switch (outcome.kind) {
           case "ok":
-            if (activeCapture.kind === "claimed") {
-              await transitionCaptureEvent(ctx.spaceDb, actor, {
-                kind: "complete",
-                eventId: activeCapture.event.id,
-                claimToken: activeCapture.claimToken,
-                resultDocumentId: highlightInput.documentId,
-                resultHighlightId: result.value.value.highlight.id,
-              });
-            }
             return {
-              ...result.value.value,
+              ...outcome.value,
               captureEventId: activeCapture.event.id,
             };
           case "not_found":
@@ -2173,12 +2226,12 @@ export const appRouter = createTRPCRouter({
                 eventId: activeCapture.event.id,
                 claimToken: activeCapture.claimToken,
                 errorCode: "document_not_found",
-                errorMessage: result.value.message,
+                errorMessage: outcome.message,
               });
             }
             throw new TRPCError({
               code: "NOT_FOUND",
-              message: result.value.message,
+              message: outcome.message,
             });
           case "invalid_anchor":
             if (activeCapture.kind === "claimed") {
@@ -2187,15 +2240,15 @@ export const appRouter = createTRPCRouter({
                 eventId: activeCapture.event.id,
                 claimToken: activeCapture.claimToken,
                 errorCode: "invalid_anchor",
-                errorMessage: result.value.message,
+                errorMessage: outcome.message,
               });
             }
             throw new TRPCError({
               code: "BAD_REQUEST",
-              message: result.value.message,
+              message: outcome.message,
             });
           default: {
-            const exhaustive: never = result.value;
+            const exhaustive: never = outcome;
             return exhaustive;
           }
         }
@@ -2238,22 +2291,51 @@ export const appRouter = createTRPCRouter({
           recorded,
         );
 
-        const layer = makeSpaceDbLayer(ctx.spaceDb);
-        const result = await runDomainEffect(
-          withSpaceTxEffect(
-            { userId: ctx.principal.userId, role: "authenticated" },
-            (tx) =>
-              Effect.promise(() =>
+        let outcome: Awaited<ReturnType<typeof createStandaloneHighlight>>;
+        try {
+          if (activeCapture.kind === "claimed") {
+            const fenced = await runFencedCaptureMutation(ctx.spaceDb, actor, {
+              eventId: activeCapture.event.id,
+              claimToken: activeCapture.claimToken,
+              mutate: async (tx) => {
+                const created = await createStandaloneHighlight(
+                  tx,
+                  ctx.principal.spaceId,
+                  standaloneInput,
+                );
+                if (created.kind === "ok") {
+                  return {
+                    complete: true,
+                    value: created,
+                    resultHighlightId: created.value.highlight.id,
+                  };
+                }
+                return { complete: false, value: created };
+              },
+            });
+            if (fenced.kind === "fenced_out") {
+              throw new TRPCError({
+                code: "CONFLICT",
+                message: "Capture Event claim is no longer active",
+              });
+            }
+            outcome = fenced.value;
+          } else {
+            outcome = await withSpaceTransaction(
+              ctx.spaceDb,
+              { userId: ctx.principal.userId, role: "authenticated" },
+              (tx) =>
                 createStandaloneHighlight(
                   tx,
                   ctx.principal.spaceId,
                   standaloneInput,
                 ),
-              ),
-          ),
-          layer,
-        );
-        if (!result.ok) {
+            );
+          }
+        } catch (error) {
+          if (error instanceof TRPCError) {
+            throw error;
+          }
           if (activeCapture.kind === "claimed") {
             await transitionCaptureEvent(ctx.spaceDb, actor, {
               kind: "fail",
@@ -2268,17 +2350,9 @@ export const appRouter = createTRPCRouter({
             message: "Standalone Highlight creation failed",
           });
         }
-        if (result.value.kind === "ok") {
-          if (activeCapture.kind === "claimed") {
-            await transitionCaptureEvent(ctx.spaceDb, actor, {
-              kind: "complete",
-              eventId: activeCapture.event.id,
-              claimToken: activeCapture.claimToken,
-              resultHighlightId: result.value.value.highlight.id,
-            });
-          }
+        if (outcome.kind === "ok") {
           return {
-            ...result.value.value,
+            ...outcome.value,
             captureEventId: activeCapture.event.id,
           };
         }
@@ -2288,13 +2362,11 @@ export const appRouter = createTRPCRouter({
             eventId: activeCapture.event.id,
             claimToken: activeCapture.claimToken,
             errorCode:
-              result.value.kind === "conflict"
-                ? "target_conflict"
-                : result.value.kind,
-            errorMessage: result.value.message,
+              outcome.kind === "conflict" ? "target_conflict" : outcome.kind,
+            errorMessage: outcome.message,
           });
         }
-        return unwrapStandaloneHighlightOutcome(result.value);
+        return unwrapStandaloneHighlightOutcome(outcome);
       }),
 
     updateStandalone: scopedProcedure("highlights:write")
@@ -2471,8 +2543,6 @@ export const appRouter = createTRPCRouter({
           throw new TRPCError({ code: "NOT_FOUND", message: recorded.message });
         }
 
-        const layer = makeSpaceDbLayer(ctx.spaceDb);
-
         if (recorded.kind === "existing") {
           if (
             recorded.event.state !== "completed" ||
@@ -2510,17 +2580,31 @@ export const appRouter = createTRPCRouter({
           };
         }
 
-        const result = await runDomainEffect(
-          withSpaceTxEffect(
-            { userId: ctx.principal.userId, role: "authenticated" },
-            (tx) =>
-              Effect.promise(() =>
-                upsertEvergreenNote(tx, ctx.principal.spaceId, notePayload),
-              ),
-          ),
-          layer,
-        );
-        if (!result.ok) {
+        let fenced: Awaited<
+          ReturnType<
+            typeof runFencedCaptureMutation<
+              Awaited<ReturnType<typeof upsertEvergreenNote>>
+            >
+          >
+        >;
+        try {
+          fenced = await runFencedCaptureMutation(ctx.spaceDb, actor, {
+            eventId: recorded.event.id,
+            claimToken: recorded.claimToken,
+            mutate: async (tx) => {
+              const upserted = await upsertEvergreenNote(
+                tx,
+                ctx.principal.spaceId,
+                notePayload,
+              );
+              return {
+                complete: true,
+                value: upserted,
+                resultNoteId: upserted.note.id,
+              };
+            },
+          });
+        } catch {
           await transitionCaptureEvent(ctx.spaceDb, actor, {
             kind: "fail",
             eventId: recorded.event.id,
@@ -2533,14 +2617,14 @@ export const appRouter = createTRPCRouter({
             message: "Note upsert failed",
           });
         }
-        await transitionCaptureEvent(ctx.spaceDb, actor, {
-          kind: "complete",
-          eventId: recorded.event.id,
-          claimToken: recorded.claimToken,
-          resultNoteId: result.value.note.id,
-        });
+        if (fenced.kind === "fenced_out") {
+          throw new TRPCError({
+            code: "CONFLICT",
+            message: "Capture Event claim is no longer active",
+          });
+        }
         return {
-          ...result.value,
+          ...fenced.value,
           captureEventId: recorded.event.id,
         };
       }),

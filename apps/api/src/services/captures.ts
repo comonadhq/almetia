@@ -56,17 +56,18 @@ export type CaptureRecordOutcome =
       readonly message: string;
     };
 
+export type CaptureCompleteInput = {
+  readonly eventId: string;
+  readonly claimToken: string;
+  readonly resultDocumentId?: string | null;
+  readonly resultHighlightId?: string | null;
+  readonly resultNoteId?: string | null;
+  readonly resolvedToInbox?: boolean;
+  readonly clearDestinationProject?: boolean;
+};
+
 export type CaptureTransitionInput =
-  | {
-      readonly kind: "complete";
-      readonly eventId: string;
-      readonly claimToken: string;
-      readonly resultDocumentId?: string | null;
-      readonly resultHighlightId?: string | null;
-      readonly resultNoteId?: string | null;
-      readonly resolvedToInbox?: boolean;
-      readonly clearDestinationProject?: boolean;
-    }
+  | ({ readonly kind: "complete" } & CaptureCompleteInput)
   | {
       readonly kind: "fail";
       readonly eventId: string;
@@ -76,6 +77,40 @@ export type CaptureTransitionInput =
       readonly resolvedToInbox?: boolean;
       readonly clearDestinationProject?: boolean;
     };
+
+export type FencedCaptureMutationResult<
+  TCompleted,
+  TNotCompleted = TCompleted,
+> =
+  | {
+      readonly complete: true;
+      readonly value: TCompleted;
+      readonly resultDocumentId?: string | null;
+      readonly resultHighlightId?: string | null;
+      readonly resultNoteId?: string | null;
+      readonly resolvedToInbox?: boolean;
+      readonly clearDestinationProject?: boolean;
+    }
+  | { readonly complete: false; readonly value: TNotCompleted };
+
+export type FencedCaptureMutationOutcome<
+  TCompleted,
+  TNotCompleted = TCompleted,
+> =
+  | {
+      readonly kind: "completed";
+      readonly value: TCompleted;
+      readonly event: CaptureEventDetail;
+    }
+  | { readonly kind: "not_completed"; readonly value: TNotCompleted }
+  | { readonly kind: "fenced_out" };
+
+class CaptureClaimFencedError extends Error {
+  constructor() {
+    super("Capture Event claim is no longer active");
+    this.name = "CaptureClaimFencedError";
+  }
+}
 
 export type CaptureTransitionOutcome =
   | { readonly kind: "updated"; readonly event: CaptureEventDetail }
@@ -594,6 +629,91 @@ export async function linkCaptureEventAndReconcileDocument(
   );
 }
 
+export async function completeCaptureEventInTx(
+  tx: AlmetiaDb,
+  spaceId: string,
+  input: CaptureCompleteInput,
+): Promise<CaptureTransitionOutcome> {
+  const raw = await tx.execute(sql`
+    select ${SQL_CAPTURE_COLUMNS}
+    from public.complete_capture_event(
+      ${spaceId}::uuid,
+      ${input.eventId}::uuid,
+      ${input.claimToken}::uuid,
+      ${input.resultDocumentId ?? null}::uuid,
+      ${input.resultHighlightId ?? null}::uuid,
+      ${input.resultNoteId ?? null}::uuid,
+      ${input.resolvedToInbox ?? false}::boolean,
+      ${input.clearDestinationProject ?? false}::boolean
+    )
+  `);
+  const rows = z.array(SqlCaptureRowSchema).parse(Array.from(raw));
+  if (rows[0] === undefined) {
+    return { kind: "fenced_out" };
+  }
+  return { kind: "updated", event: sqlRowToDetail(rows[0]) };
+}
+
+export async function runFencedCaptureMutation<
+  TCompleted,
+  TNotCompleted = TCompleted,
+>(
+  spaceDb: SpaceDb,
+  actor: CaptureActor,
+  input: {
+    readonly eventId: string;
+    readonly claimToken: string;
+    readonly mutate: (
+      tx: AlmetiaDb,
+    ) => Promise<FencedCaptureMutationResult<TCompleted, TNotCompleted>>;
+  },
+): Promise<FencedCaptureMutationOutcome<TCompleted, TNotCompleted>> {
+  try {
+    return await withSpaceTransaction(
+      spaceDb,
+      { userId: actor.userId, role: "authenticated" },
+      async (tx) => {
+        const outcome = await input.mutate(tx);
+        if (!outcome.complete) {
+          return { kind: "not_completed" as const, value: outcome.value };
+        }
+        const completed = await completeCaptureEventInTx(tx, actor.spaceId, {
+          eventId: input.eventId,
+          claimToken: input.claimToken,
+          ...(outcome.resultDocumentId !== undefined
+            ? { resultDocumentId: outcome.resultDocumentId }
+            : {}),
+          ...(outcome.resultHighlightId !== undefined
+            ? { resultHighlightId: outcome.resultHighlightId }
+            : {}),
+          ...(outcome.resultNoteId !== undefined
+            ? { resultNoteId: outcome.resultNoteId }
+            : {}),
+          ...(outcome.resolvedToInbox !== undefined
+            ? { resolvedToInbox: outcome.resolvedToInbox }
+            : {}),
+          ...(outcome.clearDestinationProject !== undefined
+            ? { clearDestinationProject: outcome.clearDestinationProject }
+            : {}),
+        });
+        if (completed.kind === "fenced_out") {
+          throw new CaptureClaimFencedError();
+        }
+        return {
+          kind: "completed" as const,
+          value: outcome.value,
+          event: completed.event,
+        };
+      },
+    );
+  } catch (error) {
+    if (error instanceof CaptureClaimFencedError) {
+      return { kind: "fenced_out" };
+    }
+    throw error;
+  }
+}
+
 export async function transitionCaptureEvent(
   spaceDb: SpaceDb,
   actor: CaptureActor,
@@ -604,26 +724,8 @@ export async function transitionCaptureEvent(
     { userId: actor.userId, role: "authenticated" },
     async (tx) => {
       switch (input.kind) {
-        case "complete": {
-          const raw = await tx.execute(sql`
-            select ${SQL_CAPTURE_COLUMNS}
-            from public.complete_capture_event(
-              ${actor.spaceId}::uuid,
-              ${input.eventId}::uuid,
-              ${input.claimToken}::uuid,
-              ${input.resultDocumentId ?? null}::uuid,
-              ${input.resultHighlightId ?? null}::uuid,
-              ${input.resultNoteId ?? null}::uuid,
-              ${input.resolvedToInbox ?? false}::boolean,
-              ${input.clearDestinationProject ?? false}::boolean
-            )
-          `);
-          const rows = z.array(SqlCaptureRowSchema).parse(Array.from(raw));
-          if (rows[0] === undefined) {
-            return { kind: "fenced_out" };
-          }
-          return { kind: "updated", event: sqlRowToDetail(rows[0]) };
-        }
+        case "complete":
+          return completeCaptureEventInTx(tx, actor.spaceId, input);
         case "fail": {
           const raw = await tx.execute(sql`
             select ${SQL_CAPTURE_COLUMNS}

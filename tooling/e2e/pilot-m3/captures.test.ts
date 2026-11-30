@@ -1798,4 +1798,96 @@ describe("pilot-m3 B08 Capture Events end-to-end journey", () => {
     expect(secondCapture?.state).toBe("failed");
     expect(secondCapture?.errorCode).toBe("network_error");
   });
+
+  test("rolls back synchronous Note writes and returns 409 when a processing Capture Event is discarded mid-flight", async () => {
+    const authHeaders = {
+      "content-type": "application/json",
+      authorization: `Bearer ${jwtA}`,
+    };
+    const uniq = Date.now();
+    const slug = `fenced-note-${uniq}`;
+
+    const seedRes = await app.request("/v1/notes", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        slug,
+        title: "Original Title",
+        bodyMarkdown: "Original Body",
+      }),
+    });
+    expect(seedRes.status).toBe(200);
+    const seeded = NoteUpsertResponseSchema.parse(await seedRes.json());
+
+    const holdStarted = Promise.withResolvers<void>();
+    const releaseLock = Promise.withResolvers<void>();
+    const lockerPromise = spaceDb.client.begin(async (txSql) => {
+      await txSql`select id from public.notes where id = ${seeded.note.id}::uuid for update`;
+      holdStarted.resolve();
+      await releaseLock.promise;
+    });
+
+    await holdStarted.promise;
+
+    const fencedKey = `fenced-note-key-${uniq}`;
+    const upsertPromise = app.request("/v1/notes", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        slug,
+        title: "Superseded Title",
+        bodyMarkdown: "Superseded Body",
+        idempotencyKey: fencedKey,
+      }),
+    });
+
+    let captureId: string | undefined;
+    try {
+      const deadline = Date.now() + 5_000;
+      while (Date.now() < deadline) {
+        const rows = await spaceDb.db
+          .select({ id: captureEvents.id, state: captureEvents.state })
+          .from(captureEvents)
+          .where(
+            and(
+              eq(captureEvents.spaceId, spaceAId),
+              eq(captureEvents.idempotencyKey, fencedKey),
+            ),
+          )
+          .limit(1);
+        if (rows[0]?.state === "processing") {
+          captureId = rows[0].id;
+          break;
+        }
+        await Bun.sleep(15);
+      }
+      if (captureId === undefined) {
+        throw new Error("Expected processing capture event before discard");
+      }
+
+      const discardRes = await app.request("/v1/captures/discard", {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ id: captureId }),
+      });
+      expect(discardRes.status).toBe(200);
+    } finally {
+      releaseLock.resolve();
+    }
+
+    await lockerPromise;
+    const upsertRes = await upsertPromise;
+    expect(upsertRes.status).toBe(409);
+
+    const [persisted] = await spaceDb.db
+      .select({
+        title: notes.title,
+        bodyMarkdown: notes.bodyMarkdown,
+      })
+      .from(notes)
+      .where(eq(notes.id, seeded.note.id))
+      .limit(1);
+    expect(persisted?.title).toBe("Original Title");
+    expect(persisted?.bodyMarkdown).toBe("Original Body");
+  });
 });
