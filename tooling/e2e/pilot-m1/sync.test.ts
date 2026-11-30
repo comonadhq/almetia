@@ -18,6 +18,7 @@ import {
 } from "@almetia/db";
 import { pullDelta } from "@almetia/desktop/companion";
 import { spaceGuard } from "@almetia/desktop/main";
+import { createInMemoryJobTransport } from "@almetia/jobs";
 import {
   createChunkedSecureStorage,
   performMobileSignOut,
@@ -136,6 +137,7 @@ describe("Almetia B02 pilot-m1 sync journey", () => {
     const apiApp = createApiApp({
       spaceDb,
       jwks: { jwksUrl: "https://jwks.local/b02-race", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
       rateLimit: { windowMs: 60_000, maxRequests: 1_000 },
     });
 
@@ -539,6 +541,7 @@ describe("Almetia B02 pilot-m1 sync journey", () => {
     const apiApp = createApiApp({
       spaceDb,
       jwks: { jwksUrl: "https://jwks.local/b02-wipe", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
       rateLimit: { windowMs: 60_000, maxRequests: 1_000 },
     });
     const apiFetch = async (url: string, init?: RequestInit) => {
@@ -666,6 +669,7 @@ describe("Almetia B02 pilot-m1 sync journey", () => {
         jwksUrl: "https://jwks.local/b02-ack-review",
         fetchFn: jwksFetch,
       },
+      jobTransport: createInMemoryJobTransport(),
       rateLimit: { windowMs: 60_000, maxRequests: 1_000 },
     });
     const apiFetch = async (url: string, init?: RequestInit) => {

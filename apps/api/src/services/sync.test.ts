@@ -10,6 +10,7 @@ import {
   spaces,
   withSpaceTransaction,
 } from "@almetia/db";
+import { createInMemoryJobTransport } from "@almetia/jobs";
 import { eq } from "drizzle-orm";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { z } from "zod";
@@ -267,6 +268,7 @@ describe("pullSpaceDelta transaction-safe paging", () => {
         fetchFn: async () =>
           new Response(JSON.stringify({ keys: [jwk] }), { status: 200 }),
       },
+      jobTransport: createInMemoryJobTransport(),
       rateLimit: { windowMs: 60_000, maxRequests: 100 },
     });
 
