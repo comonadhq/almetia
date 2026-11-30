@@ -72,16 +72,33 @@ interface RawBlock {
 }
 
 function stripInlineMarkdown(raw: string): string {
-  let text = raw;
+  const codeSpans: string[] = [];
+  let marker = "\uE000ALMETIACODE";
+  while (raw.includes(marker)) {
+    marker += "_";
+  }
+
+  let text = raw.replace(
+    /(?<!\\)(`+)([^\n]+?)\1/g,
+    (_match, _ticks: string, body: string) => {
+      const idx = codeSpans.length;
+      codeSpans.push(body);
+      return `${marker}${idx}\uE001`;
+    },
+  );
   text = text.replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1");
   text = text.replace(/\[([^\]]+)\]\([^)]*\)/g, "$1");
-  text = text.replace(/`([^`]+)`/g, "$1");
   text = text.replace(/(\*\*|__)([\s\S]+?)\1/g, "$2");
   text = text.replace(/~~([\s\S]+?)~~/g, "$1");
   text = text.replace(/(^|[^\w])\*([^*\n]+)\*(?=[^\w]|$)/g, "$1$2");
   text = text.replace(/(^|[^\w])_([^_\n]+)_(?=[^\w]|$)/g, "$1$2");
   text = text.replace(/\\([\\`*_{}[\]()#+\-.!>~|])/g, "$1");
   text = text.replace(/[ \t]+/g, " ");
+
+  for (let i = 0; i < codeSpans.length; i += 1) {
+    const span = codeSpans[i] ?? "";
+    text = text.replaceAll(`${marker}${i}\uE001`, span);
+  }
   return text.trim();
 }
 

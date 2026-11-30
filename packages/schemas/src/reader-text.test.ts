@@ -211,6 +211,15 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
     expect(anchor.value.suffix.isWellFormed()).toBe(true);
   });
 
+  test("preserves literal Markdown operators inside inline code spans", () => {
+    const md =
+      "Compute `a * b * c` and `**bold**` and `_x_` and `~~y~~` with **real bold** and [`d * e`](https://example.com).";
+    const projected = projectMarkdownToReaderText(md);
+    expect(projected.plainText).toBe(
+      "Compute a * b * c and **bold** and _x_ and ~~y~~ with real bold and d * e.",
+    );
+  });
+
   test("rejects non-finite and out-of-range Document progress payloads", () => {
     expect(
       DocumentProgressUpdateInputSchema.safeParse({
