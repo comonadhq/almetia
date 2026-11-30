@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import http from "node:http";
 import net from "node:net";
+import zlib from "node:zlib";
 import { Cause, Effect, Exit, Layer, Option } from "effect";
 import { chunkMarkdown } from "./chunker";
 import {
@@ -9,6 +10,7 @@ import {
   fetchGuarded,
   fetchPage,
   guardTarget,
+  MAX_FETCH_BODY_BYTES,
   makeGuardedWebFetchLayer,
   rewriteMarkdownImageUrls,
   sanitize,
@@ -404,6 +406,179 @@ describe("@almetia/domain-ingestion", () => {
       }
       expect(rebindSocketOpened).toBe(0);
       expect(secretHits).toEqual([]);
+    } finally {
+      server.close();
+    }
+  });
+
+  test("decodes gzip, deflate, and br responses before extraction and rejects oversized compressed or decompressed bodies", async () => {
+    const gzipArticle = zlib.gzipSync(Buffer.from(SAMPLE_ARTICLE_HTML, "utf8"));
+    const deflateArticle = zlib.deflateSync(
+      Buffer.from(SAMPLE_ARTICLE_HTML, "utf8"),
+    );
+    const brArticle = zlib.brotliCompressSync(
+      Buffer.from(SAMPLE_ARTICLE_HTML, "utf8"),
+    );
+    const stackedArticle = zlib.brotliCompressSync(gzipArticle);
+    const gzipBomb = zlib.gzipSync(
+      Buffer.alloc(MAX_FETCH_BODY_BYTES + 1024 * 1024, 0x61),
+    );
+    const oversizedWire = Buffer.alloc(2048, 0x42);
+
+    const server = http.createServer((req, res) => {
+      const urlPath = req.url ?? "/";
+      if (urlPath === "/gzip") {
+        res.writeHead(200, {
+          "content-type": "text/html; charset=utf-8",
+          "content-encoding": "gzip",
+        });
+        res.end(gzipArticle);
+        return;
+      }
+      if (urlPath === "/deflate") {
+        res.writeHead(200, {
+          "content-type": "text/html; charset=utf-8",
+          "content-encoding": "deflate",
+        });
+        res.end(deflateArticle);
+        return;
+      }
+      if (urlPath === "/br") {
+        res.writeHead(200, {
+          "content-type": "text/html; charset=utf-8",
+          "content-encoding": "br",
+        });
+        res.end(brArticle);
+        return;
+      }
+      if (urlPath === "/stacked") {
+        res.writeHead(200, {
+          "content-type": "text/html; charset=utf-8",
+          "content-encoding": "gzip, br",
+        });
+        res.end(stackedArticle);
+        return;
+      }
+      if (urlPath === "/gzip-bomb") {
+        res.writeHead(200, {
+          "content-type": "text/html; charset=utf-8",
+          "content-encoding": "gzip",
+        });
+        res.end(gzipBomb);
+        return;
+      }
+      if (urlPath === "/wire-oversized") {
+        res.writeHead(200, {
+          "content-type": "text/html; charset=utf-8",
+          "content-encoding": "gzip",
+        });
+        res.write(oversizedWire);
+        res.end();
+        return;
+      }
+      if (urlPath === "/unsupported") {
+        res.writeHead(200, {
+          "content-type": "text/html; charset=utf-8",
+          "content-encoding": "zstd",
+        });
+        res.end(Buffer.from("compressed-unknown"));
+        return;
+      }
+      res.writeHead(404);
+      res.end("Not found");
+    });
+
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", resolve),
+    );
+    const addr = server.address();
+    const port = typeof addr === "object" && addr !== null ? addr.port : 0;
+
+    try {
+      const layer = makeGuardedWebFetchLayer({
+        lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+        createConnection: () => net.connect({ host: "127.0.0.1", port }),
+      });
+
+      const extractedGzip = await Effect.runPromise(
+        Effect.provide(
+          extractUrl(`http://compressed.example:${port}/gzip`),
+          layer,
+        ),
+      );
+      expect(extractedGzip.title).toBe("Metis and Memory");
+      expect(extractedGzip.markdown).toContain("Resourceful intelligence");
+
+      const deflateBody = await Effect.runPromise(
+        Effect.provide(
+          fetchPage(`http://compressed.example:${port}/deflate`),
+          layer,
+        ),
+      );
+      expect(deflateBody).toContain("<title>Metis and Memory</title>");
+
+      const brBody = await Effect.runPromise(
+        Effect.provide(
+          fetchPage(`http://compressed.example:${port}/br`),
+          layer,
+        ),
+      );
+      expect(brBody).toContain("<title>Metis and Memory</title>");
+
+      const stackedBody = await Effect.runPromise(
+        Effect.provide(
+          fetchPage(`http://compressed.example:${port}/stacked`),
+          layer,
+        ),
+      );
+      expect(stackedBody).toContain("<title>Metis and Memory</title>");
+
+      expect(gzipBomb.byteLength).toBeLessThan(MAX_FETCH_BODY_BYTES);
+      const bombExit = await Effect.runPromiseExit(
+        Effect.provide(
+          fetchPage(`http://compressed.example:${port}/gzip-bomb`),
+          layer,
+        ),
+      );
+      expect(Exit.isFailure(bombExit)).toBe(true);
+      if (Exit.isFailure(bombExit)) {
+        const err = Option.getOrUndefined(Cause.failureOption(bombExit.cause));
+        expect(err?.code).toBe("body_too_large");
+        expect(err?.retryable).toBe(false);
+      }
+
+      const tightLayer = makeGuardedWebFetchLayer({
+        lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+        createConnection: () => net.connect({ host: "127.0.0.1", port }),
+        maxBytes: 1024,
+      });
+      const wireExit = await Effect.runPromiseExit(
+        Effect.provide(
+          fetchPage(`http://compressed.example:${port}/wire-oversized`),
+          tightLayer,
+        ),
+      );
+      expect(Exit.isFailure(wireExit)).toBe(true);
+      if (Exit.isFailure(wireExit)) {
+        const err = Option.getOrUndefined(Cause.failureOption(wireExit.cause));
+        expect(err?.code).toBe("body_too_large");
+        expect(err?.retryable).toBe(false);
+      }
+
+      const unsupportedExit = await Effect.runPromiseExit(
+        Effect.provide(
+          fetchPage(`http://compressed.example:${port}/unsupported`),
+          layer,
+        ),
+      );
+      expect(Exit.isFailure(unsupportedExit)).toBe(true);
+      if (Exit.isFailure(unsupportedExit)) {
+        const err = Option.getOrUndefined(
+          Cause.failureOption(unsupportedExit.cause),
+        );
+        expect(err?.code).not.toBe("blocked_target");
+        expect(err?.retryable).toBe(false);
+      }
     } finally {
       server.close();
     }

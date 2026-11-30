@@ -3,8 +3,9 @@ import { lookup as dnsLookup } from "node:dns/promises";
 import http from "node:http";
 import https from "node:https";
 import net from "node:net";
-import type { Duplex } from "node:stream";
+import { type Duplex, Transform } from "node:stream";
 import tls from "node:tls";
+import zlib from "node:zlib";
 import { Defuddle } from "defuddle/node";
 import { Context, Data, Effect, Layer } from "effect";
 import { parseHTML } from "linkedom";
@@ -462,6 +463,105 @@ async function resolveAndValidateTarget(
 }
 
 const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308]);
+const MAX_CONTENT_ENCODINGS = 3;
+
+type SupportedContentEncoding = "gzip" | "deflate" | "br";
+
+function parseContentEncodings(
+  rawHeader: string | readonly string[] | undefined,
+):
+  | {
+      readonly ok: true;
+      readonly encodings: readonly SupportedContentEncoding[];
+    }
+  | { readonly ok: false; readonly reason: string } {
+  if (rawHeader === undefined) {
+    return { ok: true, encodings: [] };
+  }
+  const values = typeof rawHeader === "string" ? [rawHeader] : rawHeader;
+  const encodings: SupportedContentEncoding[] = [];
+  for (const value of values) {
+    for (const token of value.split(",")) {
+      const normalized = token.trim().toLowerCase();
+      if (normalized.length === 0 || normalized === "identity") {
+        continue;
+      }
+      if (normalized === "gzip" || normalized === "x-gzip") {
+        encodings.push("gzip");
+      } else if (normalized === "deflate") {
+        encodings.push("deflate");
+      } else if (normalized === "br") {
+        encodings.push("br");
+      } else {
+        return {
+          ok: false,
+          reason: `Unsupported content-encoding: ${normalized}`,
+        };
+      }
+      if (encodings.length > MAX_CONTENT_ENCODINGS) {
+        return {
+          ok: false,
+          reason: `Too many content-encoding layers (max ${String(MAX_CONTENT_ENCODINGS)})`,
+        };
+      }
+    }
+  }
+  return { ok: true, encodings };
+}
+
+function createDecompressor(
+  encoding: SupportedContentEncoding,
+  maxBytes: number,
+): Transform {
+  const maxOutputLength = maxBytes + 1;
+  switch (encoding) {
+    case "gzip":
+      return zlib.createGunzip({ maxOutputLength });
+    case "deflate":
+      return zlib.createInflate({ maxOutputLength });
+    case "br":
+      return zlib.createBrotliDecompress({ maxOutputLength });
+    default: {
+      const unhandled: never = encoding;
+      return unhandled;
+    }
+  }
+}
+
+function createByteLimitStream(
+  maxBytes: number,
+  onLimitExceeded: () => void,
+): Transform {
+  let totalBytes = 0;
+  let exceeded = false;
+  return new Transform({
+    transform(chunk: Buffer | string, _encoding, callback) {
+      if (exceeded) {
+        callback();
+        return;
+      }
+      const buf =
+        typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+      totalBytes += buf.byteLength;
+      if (totalBytes > maxBytes) {
+        exceeded = true;
+        onLimitExceeded();
+        callback();
+        return;
+      }
+      callback(null, buf);
+    },
+  });
+}
+
+function isBufferTooLargeError(err: unknown): boolean {
+  return (
+    typeof err === "object" &&
+    err !== null &&
+    "code" in err &&
+    err.code === "ERR_BUFFER_TOO_LARGE"
+  );
+}
 
 interface SingleHopResult {
   readonly statusCode: number;
@@ -477,10 +577,28 @@ function sendPinnedRequest(
 ): Promise<SingleHopResult> {
   return new Promise((resolve, reject) => {
     let settled = false;
+    let activeRes: http.IncomingMessage | undefined;
+    const activeStreams: Transform[] = [];
+
+    const destroyAll = () => {
+      for (const stream of activeStreams) {
+        if (!stream.destroyed) {
+          stream.destroy();
+        }
+      }
+      if (activeRes !== undefined && !activeRes.destroyed) {
+        activeRes.destroy();
+      }
+      if (!req.destroyed) {
+        req.destroy();
+      }
+    };
+
     const finishError = (error: FetchFailed) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      destroyAll();
       reject(error);
     };
     const finishOk = (result: SingleHopResult) => {
@@ -500,6 +618,7 @@ function sendPinnedRequest(
         host: target.url.host,
         "user-agent": "AlmetiaBot/0.1 (+https://almetia.com)",
         accept: "text/html,application/xhtml+xml",
+        "accept-encoding": "gzip, deflate, br",
         connection: "close",
       },
       createConnection: () =>
@@ -513,6 +632,7 @@ function sendPinnedRequest(
     };
 
     const handleResponse = (res: http.IncomingMessage) => {
+      activeRes = res;
       const statusCode = res.statusCode ?? 0;
       const rawLocation = res.headers.location;
       const location =
@@ -529,7 +649,6 @@ function sendPinnedRequest(
       }
 
       if (statusCode < 200 || statusCode >= 300) {
-        res.destroy();
         finishError(
           new FetchFailed({
             url: target.url.toString(),
@@ -545,8 +664,6 @@ function sendPinnedRequest(
       if (typeof contentLengthHeader === "string") {
         const declared = Number(contentLengthHeader);
         if (Number.isFinite(declared) && declared > maxBytes) {
-          res.destroy();
-          req.destroy();
           finishError(
             new FetchFailed({
               url: target.url.toString(),
@@ -559,36 +676,39 @@ function sendPinnedRequest(
         }
       }
 
-      const chunks: Buffer[] = [];
-      let totalBytes = 0;
+      const parsedEncodings = parseContentEncodings(
+        res.headers["content-encoding"],
+      );
+      if (!parsedEncodings.ok) {
+        finishError(
+          new FetchFailed({
+            url: target.url.toString(),
+            code: "extract_error",
+            reason: parsedEncodings.reason,
+            retryable: false,
+          }),
+        );
+        return;
+      }
 
-      res.on("data", (chunk: Buffer | string) => {
-        const buf =
-          typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
-        totalBytes += buf.byteLength;
-        if (totalBytes > maxBytes) {
-          res.destroy();
-          req.destroy();
-          finishError(
-            new FetchFailed({
-              url: target.url.toString(),
-              code: "body_too_large",
-              reason: `Response exceeds ${String(maxBytes)} bytes`,
-              retryable: false,
-            }),
-          );
-          return;
-        }
-        chunks.push(buf);
-      });
+      const abortOversized = () => {
+        finishError(
+          new FetchFailed({
+            url: target.url.toString(),
+            code: "body_too_large",
+            reason: `Response exceeds ${String(maxBytes)} bytes`,
+            retryable: false,
+          }),
+        );
+      };
 
-      res.on("end", () => {
-        finishOk({
-          statusCode,
-          location: undefined,
-          body: Buffer.concat(chunks).toString("utf8"),
-        });
-      });
+      const wireLimiter = createByteLimitStream(maxBytes, abortOversized);
+      activeStreams.push(wireLimiter);
+
+      for (const encoding of [...parsedEncodings.encodings].reverse()) {
+        activeStreams.push(createDecompressor(encoding, maxBytes));
+        activeStreams.push(createByteLimitStream(maxBytes, abortOversized));
+      }
 
       res.on("error", (err) => {
         finishError(
@@ -600,6 +720,47 @@ function sendPinnedRequest(
           }),
         );
       });
+
+      for (const stream of activeStreams) {
+        stream.on("error", (err: unknown) => {
+          if (isBufferTooLargeError(err)) {
+            abortOversized();
+            return;
+          }
+          finishError(
+            new FetchFailed({
+              url: target.url.toString(),
+              code: "network_error",
+              reason:
+                err instanceof Error
+                  ? err.message
+                  : "Failed to decode response body",
+              retryable: true,
+            }),
+          );
+        });
+      }
+
+      let current: NodeJS.ReadableStream = res;
+      for (const stream of activeStreams) {
+        current = current.pipe(stream);
+      }
+
+      const chunks: Buffer[] = [];
+      current.on("data", (chunk: Buffer | string) => {
+        if (settled) return;
+        const buf =
+          typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+        chunks.push(buf);
+      });
+
+      current.on("end", () => {
+        finishOk({
+          statusCode,
+          location: undefined,
+          body: Buffer.concat(chunks).toString("utf8"),
+        });
+      });
     };
 
     const req =
@@ -608,7 +769,6 @@ function sendPinnedRequest(
         : http.request(requestOptions, handleResponse);
 
     const timer = setTimeout(() => {
-      req.destroy();
       finishError(
         new FetchFailed({
           url: target.url.toString(),
