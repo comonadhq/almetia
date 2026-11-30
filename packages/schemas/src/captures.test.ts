@@ -39,6 +39,13 @@ describe("capture schemas", () => {
 
   test("CaptureListInputSchema and CaptureRetryInputSchema enforce bounds and UUID ids", () => {
     expect(CaptureListInputSchema.parse({}).limit).toBe(50);
+    expect(CaptureListInputSchema.parse({ limit: "20" }).limit).toBe(20);
+    expect(CaptureListInputSchema.safeParse({ limit: "0" }).success).toBe(
+      false,
+    );
+    expect(CaptureListInputSchema.safeParse({ limit: "abc" }).success).toBe(
+      false,
+    );
     expect(CaptureListInputSchema.safeParse({ state: "unknown" }).success).toBe(
       false,
     );

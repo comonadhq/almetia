@@ -40,7 +40,7 @@ export const DEFAULT_CAPTURE_PURGE_DAYS = 30;
 export const CaptureListInputSchema = z.strictObject({
   state: CaptureEventStateSchema.optional(),
   provider: CaptureProviderSchema.optional(),
-  limit: z.number().int().min(1).max(100).default(50),
+  limit: z.coerce.number().int().min(1).max(100).default(50),
 });
 export type CaptureListInput = z.infer<typeof CaptureListInputSchema>;
 

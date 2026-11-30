@@ -786,7 +786,7 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       projDetail.documents.some((doc) => doc.id === firstBody.document.id),
     ).toBe(true);
 
-    const listRest = await app.request("/v1/captures", {
+    const listRest = await app.request("/v1/captures?limit=20", {
       headers: { authorization: `Bearer ${patCaptureReadOnly}` },
     });
     expect(listRest.status).toBe(200);
