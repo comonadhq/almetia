@@ -35,6 +35,7 @@ import {
 import {
   BrainStateSchema,
   CaptureDiscardInputSchema,
+  type CaptureEventDetail,
   CaptureIdInputSchema,
   CaptureListInputSchema,
   type CaptureProvider,
@@ -353,6 +354,54 @@ function unwrapStandaloneHighlightOutcome<T>(
   }
 }
 
+type ActiveCaptureOutcome =
+  | {
+      readonly kind: "claimed";
+      readonly event: CaptureEventDetail;
+      readonly claimToken: string;
+      readonly destinationProjectId: string | null;
+      readonly resolvedToInbox: boolean;
+    }
+  | { readonly kind: "existing"; readonly event: CaptureEventDetail };
+
+async function reclaimExistingFailedCapture(
+  spaceDb: SpaceDb,
+  actor: { readonly userId: string; readonly spaceId: string },
+  recorded: ActiveCaptureOutcome,
+): Promise<ActiveCaptureOutcome> {
+  if (recorded.kind !== "existing" || recorded.event.state !== "failed") {
+    return recorded;
+  }
+  const reclaimed = await reclaimFailedCaptureEvent(
+    spaceDb,
+    actor,
+    recorded.event.id,
+  );
+  if (reclaimed.kind === "claimed") {
+    return {
+      kind: "claimed",
+      event: reclaimed.event,
+      claimToken: reclaimed.claimToken,
+      destinationProjectId: reclaimed.event.destinationProjectId,
+      resolvedToInbox: reclaimed.event.resolvedToInbox,
+    };
+  }
+  if (
+    reclaimed.event !== null &&
+    (reclaimed.event.state === "processing" ||
+      reclaimed.event.state === "completed")
+  ) {
+    return {
+      kind: "existing",
+      event: reclaimed.event,
+    };
+  }
+  throw new TRPCError({
+    code: "CONFLICT",
+    message: "Capture Event cannot be retried; inspect or retry it from Inbox",
+  });
+}
+
 async function runCapturedImport(input: {
   readonly spaceDb: SpaceDb;
   readonly principal: { readonly userId: string; readonly spaceId: string };
@@ -376,6 +425,11 @@ async function runCapturedImport(input: {
   if (recorded.kind === "project_not_found") {
     throw new TRPCError({ code: "NOT_FOUND", message: recorded.message });
   }
+  const activeCapture = await reclaimExistingFailedCapture(
+    input.spaceDb,
+    actor,
+    recorded,
+  );
 
   let firstDocumentId: string | null = null;
   const layer = makeSpaceDbLayer(input.spaceDb);
@@ -394,11 +448,11 @@ async function runCapturedImport(input: {
     layer,
   );
   if (!result.ok) {
-    if (recorded.kind === "claimed") {
+    if (activeCapture.kind === "claimed") {
       await transitionCaptureEvent(input.spaceDb, actor, {
         kind: "fail",
-        eventId: recorded.event.id,
-        claimToken: recorded.claimToken,
+        eventId: activeCapture.event.id,
+        claimToken: activeCapture.claimToken,
         errorCode: "import_failed",
         errorMessage: input.errorMessage,
       });
@@ -408,17 +462,17 @@ async function runCapturedImport(input: {
       message: input.errorMessage,
     });
   }
-  if (recorded.kind === "claimed") {
+  if (activeCapture.kind === "claimed") {
     await transitionCaptureEvent(input.spaceDb, actor, {
       kind: "complete",
-      eventId: recorded.event.id,
-      claimToken: recorded.claimToken,
+      eventId: activeCapture.event.id,
+      claimToken: activeCapture.claimToken,
       resultDocumentId: firstDocumentId,
     });
   }
   return {
     ...result.value,
-    captureEventId: recorded.event.id,
+    captureEventId: activeCapture.event.id,
   };
 }
 
@@ -1145,41 +1199,11 @@ export const appRouter = createTRPCRouter({
           });
         }
 
-        let activeCapture = recorded;
-        if (
-          activeCapture.kind === "existing" &&
-          activeCapture.event.state === "failed"
-        ) {
-          const reclaimed = await reclaimFailedCaptureEvent(
-            ctx.spaceDb,
-            actor,
-            activeCapture.event.id,
-          );
-          if (reclaimed.kind === "claimed") {
-            activeCapture = {
-              kind: "claimed",
-              event: reclaimed.event,
-              claimToken: reclaimed.claimToken,
-              destinationProjectId: reclaimed.event.destinationProjectId,
-              resolvedToInbox: reclaimed.event.resolvedToInbox,
-            };
-          } else if (
-            reclaimed.event !== null &&
-            (reclaimed.event.state === "processing" ||
-              reclaimed.event.state === "completed")
-          ) {
-            activeCapture = {
-              kind: "existing",
-              event: reclaimed.event,
-            };
-          } else {
-            throw new TRPCError({
-              code: "CONFLICT",
-              message:
-                "Capture Event cannot be retried; inspect or retry it from Inbox",
-            });
-          }
-        }
+        const activeCapture = await reclaimExistingFailedCapture(
+          ctx.spaceDb,
+          actor,
+          recorded,
+        );
 
         const resolvedProjectId =
           activeCapture.kind === "claimed"
@@ -2115,6 +2139,11 @@ export const appRouter = createTRPCRouter({
         if (recorded.kind === "project_not_found") {
           throw new TRPCError({ code: "NOT_FOUND", message: recorded.message });
         }
+        const activeCapture = await reclaimExistingFailedCapture(
+          ctx.spaceDb,
+          actor,
+          recorded,
+        );
 
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const result = await runDomainEffect(
@@ -2132,11 +2161,11 @@ export const appRouter = createTRPCRouter({
           layer,
         );
         if (!result.ok) {
-          if (recorded.kind === "claimed") {
+          if (activeCapture.kind === "claimed") {
             await transitionCaptureEvent(ctx.spaceDb, actor, {
               kind: "fail",
-              eventId: recorded.event.id,
-              claimToken: recorded.claimToken,
+              eventId: activeCapture.event.id,
+              claimToken: activeCapture.claimToken,
               errorCode: "highlight_failed",
               errorMessage: "Highlight creation failed",
             });
@@ -2148,25 +2177,25 @@ export const appRouter = createTRPCRouter({
         }
         switch (result.value.kind) {
           case "ok":
-            if (recorded.kind === "claimed") {
+            if (activeCapture.kind === "claimed") {
               await transitionCaptureEvent(ctx.spaceDb, actor, {
                 kind: "complete",
-                eventId: recorded.event.id,
-                claimToken: recorded.claimToken,
+                eventId: activeCapture.event.id,
+                claimToken: activeCapture.claimToken,
                 resultDocumentId: highlightInput.documentId,
                 resultHighlightId: result.value.value.highlight.id,
               });
             }
             return {
               ...result.value.value,
-              captureEventId: recorded.event.id,
+              captureEventId: activeCapture.event.id,
             };
           case "not_found":
-            if (recorded.kind === "claimed") {
+            if (activeCapture.kind === "claimed") {
               await transitionCaptureEvent(ctx.spaceDb, actor, {
                 kind: "fail",
-                eventId: recorded.event.id,
-                claimToken: recorded.claimToken,
+                eventId: activeCapture.event.id,
+                claimToken: activeCapture.claimToken,
                 errorCode: "document_not_found",
                 errorMessage: result.value.message,
               });
@@ -2176,11 +2205,11 @@ export const appRouter = createTRPCRouter({
               message: result.value.message,
             });
           case "invalid_anchor":
-            if (recorded.kind === "claimed") {
+            if (activeCapture.kind === "claimed") {
               await transitionCaptureEvent(ctx.spaceDb, actor, {
                 kind: "fail",
-                eventId: recorded.event.id,
-                claimToken: recorded.claimToken,
+                eventId: activeCapture.event.id,
+                claimToken: activeCapture.claimToken,
                 errorCode: "invalid_anchor",
                 errorMessage: result.value.message,
               });
@@ -2227,6 +2256,11 @@ export const appRouter = createTRPCRouter({
         if (recorded.kind === "project_not_found") {
           throw new TRPCError({ code: "NOT_FOUND", message: recorded.message });
         }
+        const activeCapture = await reclaimExistingFailedCapture(
+          ctx.spaceDb,
+          actor,
+          recorded,
+        );
 
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const result = await runDomainEffect(
@@ -2244,11 +2278,11 @@ export const appRouter = createTRPCRouter({
           layer,
         );
         if (!result.ok) {
-          if (recorded.kind === "claimed") {
+          if (activeCapture.kind === "claimed") {
             await transitionCaptureEvent(ctx.spaceDb, actor, {
               kind: "fail",
-              eventId: recorded.event.id,
-              claimToken: recorded.claimToken,
+              eventId: activeCapture.event.id,
+              claimToken: activeCapture.claimToken,
               errorCode: "standalone_highlight_failed",
               errorMessage: "Standalone Highlight creation failed",
             });
@@ -2259,24 +2293,24 @@ export const appRouter = createTRPCRouter({
           });
         }
         if (result.value.kind === "ok") {
-          if (recorded.kind === "claimed") {
+          if (activeCapture.kind === "claimed") {
             await transitionCaptureEvent(ctx.spaceDb, actor, {
               kind: "complete",
-              eventId: recorded.event.id,
-              claimToken: recorded.claimToken,
+              eventId: activeCapture.event.id,
+              claimToken: activeCapture.claimToken,
               resultHighlightId: result.value.value.highlight.id,
             });
           }
           return {
             ...result.value.value,
-            captureEventId: recorded.event.id,
+            captureEventId: activeCapture.event.id,
           };
         }
-        if (recorded.kind === "claimed") {
+        if (activeCapture.kind === "claimed") {
           await transitionCaptureEvent(ctx.spaceDb, actor, {
             kind: "fail",
-            eventId: recorded.event.id,
-            claimToken: recorded.claimToken,
+            eventId: activeCapture.event.id,
+            claimToken: activeCapture.claimToken,
             errorCode:
               result.value.kind === "conflict"
                 ? "target_conflict"

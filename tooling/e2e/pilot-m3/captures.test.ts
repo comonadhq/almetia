@@ -1629,4 +1629,93 @@ describe("pilot-m3 B08 Capture Events end-to-end journey", () => {
       .where(eq(projectItems.projectId, strictProjId));
     expect(strictItems).toHaveLength(0);
   });
+
+  test("reclaims failed import Capture Events when the same import payload is resubmitted and returns 409 once retry cap is reached", async () => {
+    const authHeaders = {
+      "content-type": "application/json",
+      authorization: `Bearer ${jwtA}`,
+    };
+    const uniq = Date.now();
+    const readwiseBody = {
+      format: "v2_json" as const,
+      payload: [
+        {
+          user_book_id: uniq,
+          title: `Import Reclaim Book ${uniq}`,
+          author: "Seneca",
+          category: "books",
+          source_url: `https://b08.example/import-reclaim-${uniq}`,
+          highlights: [
+            {
+              id: uniq + 1,
+              text: `Transiently failed import highlight ${uniq}`,
+              note: "",
+              location: 12,
+            },
+          ],
+        },
+      ],
+    };
+
+    const firstRes = await app.request("/v1/ingestion/readwise", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify(readwiseBody),
+    });
+    expect(firstRes.status).toBe(200);
+    const firstParsed = z
+      .object({ captureEventId: z.uuid() })
+      .parse(await firstRes.json());
+
+    await spaceDb.client`
+      update public.capture_events
+      set state = 'failed',
+          result_document_id = null,
+          error_code = 'import_failed',
+          error_message = 'Simulated transient DB failure',
+          completed_at = null,
+          claim_token = null,
+          lease_expires_at = null
+      where id = ${firstParsed.captureEventId}::uuid
+    `;
+
+    const resubmitRes = await app.request("/v1/ingestion/readwise", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify(readwiseBody),
+    });
+    expect(resubmitRes.status).toBe(200);
+    const resubmitParsed = z
+      .object({ captureEventId: z.uuid() })
+      .parse(await resubmitRes.json());
+    expect(resubmitParsed.captureEventId).toBe(firstParsed.captureEventId);
+
+    const [recoveredRow] = await spaceDb.db
+      .select({
+        state: captureEvents.state,
+        resultDocumentId: captureEvents.resultDocumentId,
+      })
+      .from(captureEvents)
+      .where(eq(captureEvents.id, firstParsed.captureEventId))
+      .limit(1);
+    expect(recoveredRow?.state).toBe("completed");
+    expect(recoveredRow?.resultDocumentId).not.toBeNull();
+
+    await spaceDb.client`
+      update public.capture_events
+      set state = 'failed',
+          retry_count = 5,
+          completed_at = null,
+          claim_token = null,
+          lease_expires_at = null
+      where id = ${firstParsed.captureEventId}::uuid
+    `;
+
+    const cappedRes = await app.request("/v1/ingestion/readwise", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify(readwiseBody),
+    });
+    expect(cappedRes.status).toBe(409);
+  });
 });
