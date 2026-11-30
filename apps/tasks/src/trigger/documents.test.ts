@@ -1,8 +1,61 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import http from "node:http";
+import net from "node:net";
+import {
+  bootSpaceDb,
+  documents,
+  documentSnapshots,
+  type SpaceDb,
+  spaces,
+} from "@almetia/db";
 import { FakeAiLayer } from "@almetia/domain-ai";
-import { WebFetchService } from "@almetia/domain-ingestion";
+import {
+  makeGuardedWebFetchLayer,
+  WebFetchService,
+} from "@almetia/domain-ingestion";
+import { and, eq } from "drizzle-orm";
 import { Layer } from "effect";
-import { runCacheAndEnrichPipeline } from "./documents";
+import {
+  executeCacheDocumentUrl,
+  runCacheAndEnrichPipeline,
+} from "./documents";
+
+const DB_URL =
+  process.env.ALMETIA_TEST_DATABASE_URL ??
+  "postgresql://postgres:postgres@127.0.0.1:54922/postgres";
+const TASK_USER = "d6666666-6666-4666-8666-666666666666";
+
+const FIXTURE_PAGES: readonly {
+  readonly slug: string;
+  readonly title: string;
+  readonly body: string;
+}[] = [
+  {
+    slug: "essay-1",
+    title: "Commonplace Books in Practice",
+    body: "A personal commonplace book collects excerpts and observations across books, essays, and conversations so ideas compound across years of reading.",
+  },
+  {
+    slug: "essay-2",
+    title: "Spaced Repetition and Retrieval",
+    body: "Active recall spaced across expanding intervals builds durable memory traces far better than highlighting passively and never revisiting passages.",
+  },
+  {
+    slug: "essay-3",
+    title: "Offline Reading Architectures",
+    body: "Local SQLite mirrors paired with monotonic sync sequences let readers open cached Snapshots on airplanes without waiting for cloud round trips.",
+  },
+  {
+    slug: "essay-4",
+    title: "Guarded Web Extraction",
+    body: "Pinning the validated IP address at socket creation blocks DNS rebinding attacks while keeping normal article extraction reliable and fast.",
+  },
+  {
+    slug: "essay-5",
+    title: "Evergreen Synthesis Notes",
+    body: "Linking atomic notes back to exact Highlight passages preserves provenance while helping readers refine rough thoughts into clear arguments.",
+  },
+];
 
 describe("apps/tasks cache and enrich pipeline", () => {
   test("extracts Markdown, chunks passages, enriches summary, and returns 1536-dim embeddings", async () => {
@@ -39,5 +92,169 @@ describe("apps/tasks cache and enrich pipeline", () => {
     expect(result.enrichment.summaryBullets.length).toBeGreaterThanOrEqual(1);
     expect(result.embeddings.length).toBe(result.chunks.length);
     expect(result.embeddings[0]?.length).toBe(1536);
+  });
+});
+
+describe("apps/tasks cacheDocumentUrlTask [control:cache-terminal]", () => {
+  let spaceDb: SpaceDb;
+  let spaceId = "";
+  let server: http.Server;
+  let port = 0;
+
+  beforeAll(async () => {
+    spaceDb = bootSpaceDb({ connectionString: DB_URL, max: 3 });
+    await spaceDb.client`
+      insert into auth.users (id, email)
+      values (${TASK_USER}, 'tasks-b01@almetia.test')
+      on conflict (id) do nothing
+    `;
+    const rows = await spaceDb.db
+      .select({ id: spaces.id })
+      .from(spaces)
+      .where(eq(spaces.ownerId, TASK_USER));
+    const first = rows[0];
+    if (first === undefined) throw new Error("Expected Space for TASK_USER");
+    spaceId = first.id;
+
+    server = http.createServer((req, res) => {
+      const urlPath = req.url ?? "/";
+      if (urlPath === "/fail-500") {
+        res.writeHead(500, { "content-type": "text/plain" });
+        res.end("upstream error");
+        return;
+      }
+      const page = FIXTURE_PAGES.find((p) => `/${p.slug}` === urlPath);
+      if (page === undefined) {
+        res.writeHead(404);
+        res.end("Not found");
+        return;
+      }
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(
+        `<!doctype html><html><head><title>${page.title}</title></head><body><article><h1>${page.title}</h1><p>${page.body}</p><script>evil()</script><img src="https://cdn.example.com/a.png" onerror="alert(1)" /></article></body></html>`,
+      );
+    });
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", resolve),
+    );
+    const addr = server.address();
+    port = typeof addr === "object" && addr !== null ? addr.port : 0;
+  });
+
+  afterAll(async () => {
+    server.close();
+    await spaceDb.client`delete from auth.users where id = ${TASK_USER}`;
+    await spaceDb.close();
+  });
+
+  test("caches 5 of 5 fixture pages into sanitized Snapshots and records failed attempts on errors", async () => {
+    const webFetchLayer = makeGuardedWebFetchLayer({
+      lookup: async (hostname) => {
+        if (hostname === "fixtures.almetia.test") {
+          return [{ address: "93.184.216.34", family: 4 }];
+        }
+        return [{ address: "127.0.0.1", family: 4 }];
+      },
+      createConnection: () => net.connect({ host: "127.0.0.1", port }),
+    });
+
+    let readyCount = 0;
+    for (const page of FIXTURE_PAGES) {
+      const inserted = await spaceDb.db
+        .insert(documents)
+        .values({
+          spaceId,
+          kind: "web",
+          title: `http://fixtures.almetia.test:${port}/${page.slug}`,
+          canonicalUrl: `http://fixtures.almetia.test:${port}/${page.slug}`,
+          fetchStatus: "pending",
+        })
+        .returning({ id: documents.id });
+      const docId = inserted[0]?.id;
+      expect(docId).toBeDefined();
+      if (docId === undefined) continue;
+
+      const settled = await executeCacheDocumentUrl(
+        { spaceId, documentId: docId },
+        { spaceDb, webFetchLayer },
+      );
+      expect(settled.status).toBe("ready");
+      if (settled.status === "ready") {
+        readyCount += 1;
+      }
+
+      const [updatedDoc] = await spaceDb.db
+        .select({
+          title: documents.title,
+          fetchStatus: documents.fetchStatus,
+          fetchError: documents.fetchError,
+          fetchAttempts: documents.fetchAttempts,
+        })
+        .from(documents)
+        .where(eq(documents.id, docId));
+      expect(updatedDoc?.fetchStatus).toBe("ready");
+      expect(updatedDoc?.fetchError).toBeNull();
+      expect(updatedDoc?.fetchAttempts).toBe(1);
+      expect(updatedDoc?.title).toBe(page.title);
+
+      const snaps = await spaceDb.db
+        .select({
+          markdownContent: documentSnapshots.markdownContent,
+          sanitizedHtml: documentSnapshots.sanitizedHtml,
+        })
+        .from(documentSnapshots)
+        .where(
+          and(
+            eq(documentSnapshots.spaceId, spaceId),
+            eq(documentSnapshots.documentId, docId),
+          ),
+        );
+      expect(snaps.length).toBe(1);
+      expect(snaps[0]?.markdownContent).toContain(page.body);
+      expect(snaps[0]?.sanitizedHtml).not.toContain("<script");
+      expect(snaps[0]?.sanitizedHtml).not.toContain("onerror");
+    }
+    expect(readyCount).toBe(5);
+
+    const [blockedDoc] = await spaceDb.db
+      .insert(documents)
+      .values({
+        spaceId,
+        kind: "web",
+        title: "Loopback Target",
+        canonicalUrl: `http://127.0.0.1:${port}/essay-1`,
+        fetchStatus: "pending",
+      })
+      .returning({ id: documents.id });
+    const blockedResult = await executeCacheDocumentUrl(
+      { spaceId, documentId: blockedDoc?.id ?? "" },
+      { spaceDb, webFetchLayer },
+    );
+    expect(blockedResult).toEqual({
+      status: "failed",
+      documentId: blockedDoc?.id ?? "",
+      error: "blocked_target",
+      attempts: 1,
+    });
+
+    const [httpFailDoc] = await spaceDb.db
+      .insert(documents)
+      .values({
+        spaceId,
+        kind: "web",
+        title: "Server Error Target",
+        canonicalUrl: `http://fixtures.almetia.test:${port}/fail-500`,
+        fetchStatus: "pending",
+      })
+      .returning({ id: documents.id });
+    const httpFailResult = await executeCacheDocumentUrl(
+      { spaceId, documentId: httpFailDoc?.id ?? "" },
+      { spaceDb, webFetchLayer },
+    );
+    expect(httpFailResult.status).toBe("failed");
+    if (httpFailResult.status === "failed") {
+      expect(httpFailResult.attempts).toBe(1);
+      expect(httpFailResult.error).toContain("500");
+    }
   });
 });

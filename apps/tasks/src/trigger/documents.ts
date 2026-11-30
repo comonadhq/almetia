@@ -1,4 +1,11 @@
 import {
+  bootSpaceDb,
+  documents,
+  documentSnapshots,
+  type SpaceDb,
+  withSpaceTransaction,
+} from "@almetia/db";
+import {
   AiService,
   enrichDocument,
   FakeAiLayer,
@@ -7,16 +14,21 @@ import {
 import {
   chunkMarkdown,
   extractUrl,
+  type FetchSettled,
+  IngestionError,
   makeDefaultWebFetchLayer,
+  sanitize,
+  type WebFetchService,
 } from "@almetia/domain-ingestion";
 import {
   DB_QUEUE_CONCURRENCY_LIMIT,
   DB_QUEUE_NAME,
   JOB_SCHEMAS,
 } from "@almetia/jobs";
-import { logInfo } from "@almetia/logger";
+import { logError, logInfo } from "@almetia/logger";
 import { queue, schemaTask } from "@trigger.dev/sdk/v3";
-import { Effect } from "effect";
+import { and, eq, isNull, sql } from "drizzle-orm";
+import { Cause, Effect, Exit, type Layer, Option } from "effect";
 
 export const almetiaDbQueue = queue({
   name: DB_QUEUE_NAME,
@@ -34,7 +46,7 @@ function resolveAiLayer() {
 export async function runCacheAndEnrichPipeline(
   rawUrl: string,
   options?: {
-    readonly webFetchLayer?: ReturnType<typeof makeDefaultWebFetchLayer>;
+    readonly webFetchLayer?: Layer.Layer<WebFetchService>;
     readonly aiLayer?: ReturnType<typeof resolveAiLayer>;
   },
 ) {
@@ -63,6 +75,284 @@ export async function runCacheAndEnrichPipeline(
   return { extracted, chunks, enrichment, embeddings };
 }
 
+export interface CacheDocumentPayload {
+  readonly spaceId: string;
+  readonly documentId: string;
+}
+
+export interface CacheDocumentDeps {
+  readonly spaceDb: SpaceDb;
+  readonly webFetchLayer?: Layer.Layer<WebFetchService>;
+}
+
+async function lookupSpaceOwnerId(
+  spaceDb: SpaceDb,
+  spaceId: string,
+): Promise<string | null> {
+  const rows = await spaceDb.client<{ readonly owner_id: string }[]>`
+    select owner_id from public.spaces where id = ${spaceId} limit 1
+  `;
+  return rows[0]?.owner_id ?? null;
+}
+
+type ClaimResult =
+  | { readonly kind: "missing" }
+  | { readonly kind: "already_blocked"; readonly attempts: number }
+  | { readonly kind: "missing_url"; readonly attempts: number }
+  | {
+      readonly kind: "claimed";
+      readonly title: string;
+      readonly author: string | null;
+      readonly canonicalUrl: string;
+      readonly attempts: number;
+    };
+
+function formatFetchError(err: IngestionError | undefined): string {
+  if (err === undefined) return "fetch_failed";
+  const code = err.code;
+  if (
+    code === "blocked_target" ||
+    code === "body_too_large" ||
+    code === "too_many_redirects" ||
+    code === "invalid_redirect"
+  ) {
+    return code;
+  }
+  const detail = code !== undefined ? `${code}: ${err.message}` : err.message;
+  return detail.slice(0, 500);
+}
+
+export async function executeCacheDocumentUrl(
+  payload: CacheDocumentPayload,
+  deps: CacheDocumentDeps,
+): Promise<FetchSettled> {
+  const ownerId = await lookupSpaceOwnerId(deps.spaceDb, payload.spaceId);
+  if (ownerId === null) {
+    return {
+      status: "failed",
+      documentId: payload.documentId,
+      error: "space_not_found",
+      attempts: 0,
+    };
+  }
+
+  const claim = await withSpaceTransaction<ClaimResult>(
+    deps.spaceDb,
+    { userId: ownerId, role: "authenticated" },
+    async (tx) => {
+      const existingRows = await tx
+        .select({
+          id: documents.id,
+          title: documents.title,
+          author: documents.author,
+          canonicalUrl: documents.canonicalUrl,
+          fetchError: documents.fetchError,
+          fetchAttempts: documents.fetchAttempts,
+        })
+        .from(documents)
+        .where(
+          and(
+            eq(documents.spaceId, payload.spaceId),
+            eq(documents.id, payload.documentId),
+            isNull(documents.deletedAt),
+          ),
+        )
+        .limit(1);
+
+      const doc = existingRows[0];
+      if (doc === undefined) {
+        return { kind: "missing" };
+      }
+
+      if (doc.fetchError === "blocked_target") {
+        return { kind: "already_blocked", attempts: doc.fetchAttempts };
+      }
+
+      if (doc.canonicalUrl === null || doc.canonicalUrl.trim().length === 0) {
+        const updated = await tx
+          .update(documents)
+          .set({
+            fetchStatus: "failed",
+            fetchError: "missing_url",
+            fetchAttempts: sql`${documents.fetchAttempts} + 1`,
+          })
+          .where(
+            and(
+              eq(documents.spaceId, payload.spaceId),
+              eq(documents.id, payload.documentId),
+              isNull(documents.deletedAt),
+            ),
+          )
+          .returning({ fetchAttempts: documents.fetchAttempts });
+        return {
+          kind: "missing_url",
+          attempts: updated[0]?.fetchAttempts ?? doc.fetchAttempts + 1,
+        };
+      }
+
+      const claimed = await tx
+        .update(documents)
+        .set({
+          fetchStatus: "fetching",
+          fetchError: null,
+          fetchAttempts: sql`${documents.fetchAttempts} + 1`,
+        })
+        .where(
+          and(
+            eq(documents.spaceId, payload.spaceId),
+            eq(documents.id, payload.documentId),
+            isNull(documents.deletedAt),
+          ),
+        )
+        .returning({ fetchAttempts: documents.fetchAttempts });
+
+      return {
+        kind: "claimed",
+        title: doc.title,
+        author: doc.author,
+        canonicalUrl: doc.canonicalUrl,
+        attempts: claimed[0]?.fetchAttempts ?? doc.fetchAttempts + 1,
+      };
+    },
+  );
+
+  switch (claim.kind) {
+    case "missing":
+      return {
+        status: "failed",
+        documentId: payload.documentId,
+        error: "document_not_found",
+        attempts: 0,
+      };
+    case "already_blocked":
+      return {
+        status: "failed",
+        documentId: payload.documentId,
+        error: "blocked_target",
+        attempts: claim.attempts,
+      };
+    case "missing_url":
+      return {
+        status: "failed",
+        documentId: payload.documentId,
+        error: "missing_url",
+        attempts: claim.attempts,
+      };
+    case "claimed":
+      break;
+    default: {
+      const unhandled: never = claim;
+      return unhandled;
+    }
+  }
+
+  const exit = await Effect.runPromiseExit(
+    Effect.provide(
+      extractUrl(claim.canonicalUrl),
+      deps.webFetchLayer ?? makeDefaultWebFetchLayer(),
+    ),
+  );
+
+  if (Exit.isFailure(exit)) {
+    const failure = Option.getOrUndefined(Cause.failureOption(exit.cause));
+    const fetchError = formatFetchError(
+      failure instanceof IngestionError ? failure : undefined,
+    );
+    await withSpaceTransaction(
+      deps.spaceDb,
+      { userId: ownerId, role: "authenticated" },
+      async (tx) => {
+        await tx
+          .update(documents)
+          .set({
+            fetchStatus: "failed",
+            fetchError,
+          })
+          .where(
+            and(
+              eq(documents.spaceId, payload.spaceId),
+              eq(documents.id, payload.documentId),
+              isNull(documents.deletedAt),
+            ),
+          );
+      },
+    );
+    logError("task.document.cache_url.failed", {
+      spaceId: payload.spaceId,
+      documentId: payload.documentId,
+      attempts: claim.attempts,
+      error: fetchError,
+    });
+    return {
+      status: "failed",
+      documentId: payload.documentId,
+      error: fetchError,
+      attempts: claim.attempts,
+    };
+  }
+
+  const extracted = exit.value;
+  const sanitizedHtml = sanitize(extracted.sanitizedHtml);
+
+  const snapshotId = await withSpaceTransaction(
+    deps.spaceDb,
+    { userId: ownerId, role: "authenticated" },
+    async (tx) => {
+      const insertedSnaps = await tx
+        .insert(documentSnapshots)
+        .values({
+          spaceId: payload.spaceId,
+          documentId: payload.documentId,
+          markdownContent: extracted.markdown,
+          sanitizedHtml,
+          extractedWith: extracted.extractedWith,
+          contentHash: extracted.contentHash,
+        })
+        .returning({ id: documentSnapshots.id });
+
+      const snap = insertedSnaps[0];
+      if (snap === undefined) {
+        throw new Error("Failed to persist document snapshot");
+      }
+
+      const nextTitle =
+        claim.title === claim.canonicalUrl ? extracted.title : claim.title;
+
+      await tx
+        .update(documents)
+        .set({
+          title: nextTitle,
+          author: claim.author ?? extracted.author,
+          fetchStatus: "ready",
+          fetchError: null,
+          wordCount: extracted.wordCount,
+        })
+        .where(
+          and(
+            eq(documents.spaceId, payload.spaceId),
+            eq(documents.id, payload.documentId),
+            isNull(documents.deletedAt),
+          ),
+        );
+
+      return snap.id;
+    },
+  );
+
+  logInfo("task.document.cache_url.ready", {
+    spaceId: payload.spaceId,
+    documentId: payload.documentId,
+    snapshotId,
+    attempts: claim.attempts,
+  });
+
+  return {
+    status: "ready",
+    documentId: payload.documentId,
+    snapshotId,
+  };
+}
+
 export const cacheDocumentUrlTask = schemaTask({
   id: "document.cache_url",
   queue: almetiaDbQueue,
@@ -72,7 +362,16 @@ export const cacheDocumentUrlTask = schemaTask({
       spaceId: payload.spaceId,
       documentId: payload.documentId,
     });
-    return { status: "dispatched", documentId: payload.documentId };
+    const databaseUrl = process.env.DATABASE_URL;
+    if (databaseUrl === undefined || databaseUrl.trim().length === 0) {
+      throw new Error("DATABASE_URL is required for document.cache_url task");
+    }
+    const spaceDb = bootSpaceDb({ connectionString: databaseUrl, max: 2 });
+    try {
+      return await executeCacheDocumentUrl(payload, { spaceDb });
+    } finally {
+      await spaceDb.close();
+    }
   },
 });
 
