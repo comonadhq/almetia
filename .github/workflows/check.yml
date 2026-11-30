@@ -87,12 +87,12 @@ jobs:
         run: |
           set -eo pipefail
           if [ "${{ github.event_name }}" = "pull_request" ]; then
-            git fetch --no-tags --depth=0 origin "refs/heads/${{ github.base_ref }}:refs/remotes/origin/${{ github.base_ref }}"
+            git fetch --no-tags origin "refs/heads/${{ github.base_ref }}:refs/remotes/origin/${{ github.base_ref }}"
             echo "base=origin/${{ github.base_ref }}" >> "$GITHUB_OUTPUT"
           elif [ "${{ github.event_name }}" = "push" ] && [ "${{ github.ref }}" = "refs/heads/main" ]; then
             echo "base=HEAD^1" >> "$GITHUB_OUTPUT"
           else
-            git fetch --no-tags --depth=0 origin "refs/heads/main:refs/remotes/origin/main" || true
+            git fetch --no-tags origin "refs/heads/main:refs/remotes/origin/main" || true
             echo "base=origin/main" >> "$GITHUB_OUTPUT"
           fi
       - name: Run ChangeProof gate
