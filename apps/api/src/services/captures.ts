@@ -575,7 +575,7 @@ export async function reclaimFailedCaptureEvent(
       readonly event: CaptureEventDetail;
       readonly claimToken: string;
     }
-  | { readonly kind: "blocked" }
+  | { readonly kind: "blocked"; readonly event: CaptureEventDetail | null }
 > {
   const maxRetries = options?.maxRetries ?? DEFAULT_CAPTURE_MAX_RETRIES;
   const leaseSeconds = options?.leaseSeconds ?? DEFAULT_CAPTURE_LEASE_SECONDS;
@@ -605,7 +605,8 @@ export async function reclaimFailedCaptureEvent(
           claimToken,
         };
       }
-      return { kind: "blocked" as const };
+      const latest = await getCaptureEvent(tx, actor.spaceId, eventId);
+      return { kind: "blocked" as const, event: latest };
     },
   );
 }

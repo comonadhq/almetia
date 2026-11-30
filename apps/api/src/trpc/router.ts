@@ -1155,20 +1155,30 @@ export const appRouter = createTRPCRouter({
             actor,
             activeCapture.event.id,
           );
-          if (reclaimed.kind !== "claimed") {
+          if (reclaimed.kind === "claimed") {
+            activeCapture = {
+              kind: "claimed",
+              event: reclaimed.event,
+              claimToken: reclaimed.claimToken,
+              destinationProjectId: reclaimed.event.destinationProjectId,
+              resolvedToInbox: reclaimed.event.resolvedToInbox,
+            };
+          } else if (
+            reclaimed.event !== null &&
+            (reclaimed.event.state === "processing" ||
+              reclaimed.event.state === "completed")
+          ) {
+            activeCapture = {
+              kind: "existing",
+              event: reclaimed.event,
+            };
+          } else {
             throw new TRPCError({
               code: "CONFLICT",
               message:
                 "Capture Event cannot be retried; inspect or retry it from Inbox",
             });
           }
-          activeCapture = {
-            kind: "claimed",
-            event: reclaimed.event,
-            claimToken: reclaimed.claimToken,
-            destinationProjectId: reclaimed.event.destinationProjectId,
-            resolvedToInbox: reclaimed.event.resolvedToInbox,
-          };
         }
 
         const resolvedProjectId =
@@ -1185,6 +1195,7 @@ export const appRouter = createTRPCRouter({
           existing: CanonicalUrlDocumentRow,
         ): Promise<SaveUrlOutcome> => {
           if (
+            activeCapture.kind === "claimed" &&
             existing.fetchStatus === "failed" &&
             existing.fetchError !== "blocked_target"
           ) {
