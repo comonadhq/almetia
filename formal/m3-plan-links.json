@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "specs": ["formal/m3-plan-contract.md"],
+  "tests": ["tooling/m3-plan.test.ts"],
+  "links": [
+    {
+      "criterion": "M3-PLAN-EXIT",
+      "controls": ["m3-plan-exit"]
+    },
+    {
+      "criterion": "M3-PLAN-WAVES",
+      "controls": ["m3-plan-waves"]
+    }
+  ]
+}

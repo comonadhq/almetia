@@ -1,0 +1,196 @@
+{
+  "version": 1,
+  "change": "m3-plan",
+  "base": "ee0dd9210d48ac069a5946b25ba2928ee7fbe178",
+  "scope": [
+    {
+      "path": ".astack/proof/*",
+      "obligation": "M3-PLAN-EXIT"
+    },
+    {
+      "path": "docs/plans/almetia-pilot/*",
+      "obligation": "M3-PLAN-WAVES"
+    },
+    {
+      "path": "formal/M3Plan.tla",
+      "obligation": "M3-PLAN-WAVES"
+    },
+    {
+      "path": "formal/M3Plan.cfg",
+      "obligation": "M3-PLAN-WAVES"
+    },
+    {
+      "path": "formal/m3-plan-contract.md",
+      "obligation": "M3-PLAN-EXIT"
+    },
+    {
+      "path": "formal/m3-plan-links.json",
+      "obligation": "M3-PLAN-WAVES"
+    },
+    {
+      "path": "tooling/m3-plan.test.ts",
+      "obligation": "M3-PLAN-WAVES"
+    }
+  ],
+  "domain": {
+    "context": "Almetia",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "tooling/m3-plan.test.ts",
+      "symbol": "checkM3PlanWaveGate"
+    },
+    "terms": [
+      "Space",
+      "Document",
+      "Snapshot",
+      "Highlight",
+      "Standalone Highlight",
+      "Project",
+      "Project Membership",
+      "Capture Event",
+      "Sync Cursor"
+    ],
+    "invariants": [
+      {
+        "name": "Wave 1 execution requires M2 exit and passed S6 spec review",
+        "modelRef": "Wave1RequiresM2ExitAndS6"
+      },
+      {
+        "name": "Dependent waves B11, B10, and B12 remain gated while Wave 1 runs",
+        "modelRef": "DependentWavesWaitForWave1"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0009-each-capture-writes-a-capture-event-first.md",
+        "decision": "D1"
+      }
+    ],
+    "controls": {
+      "matrix": "formal/m3-plan-links.json",
+      "criteria": ["M3-PLAN-EXIT", "M3-PLAN-WAVES"]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "pure"
+    },
+    "objects": [
+      {
+        "name": "PlanDocumentText",
+        "link": {
+          "path": "tooling/m3-plan.test.ts",
+          "symbol": "PlanDocumentText"
+        }
+      },
+      {
+        "name": "M3WaveGateVerdict",
+        "link": {
+          "path": "tooling/m3-plan.test.ts",
+          "symbol": "M3WaveGateVerdict"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "readPlanDocument",
+        "from": "PlanDocumentText",
+        "to": "PlanDocumentText",
+        "link": {
+          "path": "tooling/m3-plan.test.ts",
+          "symbol": "readPlanDocument"
+        },
+        "effects": []
+      },
+      {
+        "name": "checkM3PlanWaveGate",
+        "from": "PlanDocumentText",
+        "to": "M3WaveGateVerdict",
+        "link": {
+          "path": "tooling/m3-plan.test.ts",
+          "symbol": "checkM3PlanWaveGate"
+        },
+        "effects": []
+      }
+    ],
+    "composites": [],
+    "equality": "Structural equality of M3WaveGateVerdict flags and validated strict plan files",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:m3-plan-exit"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:m3-plan-waves"
+      }
+    ],
+    "typedWitness": "tooling/m3-plan.test.ts"
+  },
+  "abstraction": {
+    "hides": "Plan file reading and markdown section matching behind checkM3PlanWaveGate.",
+    "callersKnow": [
+      "M2 is marked exited and its finished briefs B05.md to B07.md are removed from docs/plans/almetia-pilot.",
+      "M3 is marked active with briefs B08.md to B12.md linked to GitHub issues 52 to 56.",
+      "Only Wave 1 sessions B08/S1 and B09/S1 carry execute grants while B11/S1, B10/S1, and B12/S1 wait on their dependencies."
+    ],
+    "deletionTest": "Removing the M3 plan gate lets Wave 2 or Wave 3 start before B08/S1 and B09/S1 merge or leaves stale M2 briefs in the repo.",
+    "alternatives": [
+      {
+        "name": "Start all five M3 blocks in one wave",
+        "rejectedBecause": "B11 depends on B08 capture_events, B10 depends on B09 projection and B11 sync.push, and B12 depends on B08 and B11."
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "tooling/m3-plan.test.ts",
+          "symbol": "readPlanDocument"
+        },
+        "modelAction": "ExitM2"
+      },
+      {
+        "concrete": {
+          "path": "tooling/m3-plan.test.ts",
+          "symbol": "checkM3PlanWaveGate"
+        },
+        "modelAction": "ActivateWave1"
+      }
+    ],
+    "omitted": [
+      "GitHub issue graph API side effects from astack plan export are external to the static plan file check."
+    ]
+  },
+  "model": {
+    "module": "formal/M3Plan.tla",
+    "config": "formal/M3Plan.cfg",
+    "dependencies": [],
+    "bounds": [
+      "Single M2-to-M3 boundary lifecycle transitioning through exit, S6 review, ticket export, and Wave 1 activation."
+    ],
+    "fairness": ["Weak fairness on ProgressAction"],
+    "invariants": [
+      "TypeOK",
+      "Wave1RequiresM2ExitAndS6",
+      "DependentWavesWaitForWave1"
+    ],
+    "properties": ["EventuallyWave1Ready"]
+  },
+  "negative": {
+    "file": "formal/M3Plan.tla",
+    "action": "ExportM3Tickets",
+    "original": "  /\\ s6Passed = TRUE",
+    "replacement": "  /\\ TRUE",
+    "defect": "Removing the S6 spec review guard lets ticket export and Wave 1 activation bypass S6 spec review.",
+    "expect": {
+      "kind": "invariant",
+      "name": "Wave1RequiresM2ExitAndS6"
+    }
+  },
+  "limits": [
+    "Finite model checks M2 exit, S6 review ordering, and Wave 1 gating before dependent M3 waves.",
+    "Exact markdown grammar, STE compliance, and file-level wave dependency assertions are verified by astack check-plan and bun test."
+  ]
+}
