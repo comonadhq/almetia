@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "specs": ["formal/issue-43-vercel-env-guard-contract.md"],
+  "tests": ["tooling/deploy-preflight.test.ts"],
+  "links": [
+    {
+      "criterion": "I43-PLACEHOLDER",
+      "controls": ["vercel-env-placeholder"]
+    },
+    {
+      "criterion": "I43-WORKFLOW",
+      "controls": ["vercel-env-workflow"]
+    }
+  ],
+  "exemptions": [
+    {
+      "control": "deploy-preflight",
+      "kind": "regression",
+      "reason": "Preserves existing Fly secret and schema migration preflight checks in tooling/deploy-preflight.test.ts."
+    }
+  ]
+}

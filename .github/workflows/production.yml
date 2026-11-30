@@ -216,6 +216,7 @@ jobs:
       - name: Deploy web to Vercel (prebuilt)
         run: |
           bunx vercel pull --yes --environment=production --token=${{ secrets.VERCEL_TOKEN }}
+          bun tooling/deploy-preflight.ts --mode vercel-env --file .vercel/.env.production.local
           jq '.settings.rootDirectory = "apps/web"' .vercel/project.json > .vercel/project.tmp.json
           mv .vercel/project.tmp.json .vercel/project.json
           bunx vercel build --prod --token=${{ secrets.VERCEL_TOKEN }}
@@ -247,6 +248,7 @@ jobs:
       - name: Deploy app to Vercel (prebuilt)
         run: |
           bunx vercel pull --yes --environment=production --token=${{ secrets.VERCEL_TOKEN }}
+          bun tooling/deploy-preflight.ts --mode vercel-env --file .vercel/.env.production.local
           jq '.settings.rootDirectory = "apps/app"' .vercel/project.json > .vercel/project.tmp.json
           mv .vercel/project.tmp.json .vercel/project.json
           bunx vercel build --prod --token=${{ secrets.VERCEL_TOKEN }}
@@ -278,6 +280,7 @@ jobs:
       - name: Deploy docs to Vercel (prebuilt)
         run: |
           bunx vercel pull --yes --environment=production --token=${{ secrets.VERCEL_TOKEN }}
+          bun tooling/deploy-preflight.ts --mode vercel-env --file .vercel/.env.production.local
           jq '.settings.rootDirectory = "apps/docs"' .vercel/project.json > .vercel/project.tmp.json
           mv .vercel/project.tmp.json .vercel/project.json
           bunx vercel build --prod --token=${{ secrets.VERCEL_TOKEN }}

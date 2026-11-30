@@ -1,12 +1,15 @@
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { z } from "zod";
 import {
   evaluateApiPreflight,
   evaluateDeployPreflight,
   evaluateSchemaPreflight,
+  evaluateVercelEnvPreflight,
   extractMigrationVersions,
+  findSensitiveEnvVars,
   loadRequiredMigrationVersions,
   parseDeployPreflightMode,
   parseFlySecretNames,
@@ -152,6 +155,24 @@ describe("tooling/deploy-preflight [control:deploy-preflight]", () => {
       ok: true,
       mode: "api",
     });
+    expect(parseDeployPreflightMode(["--mode", "vercel-env"])).toEqual({
+      ok: true,
+      mode: "vercel-env",
+      filePath: ".vercel/.env.production.local",
+    });
+    expect(
+      parseDeployPreflightMode(["--mode=vercel-env", "--file=/tmp/custom.env"]),
+    ).toEqual({
+      ok: true,
+      mode: "vercel-env",
+      filePath: "/tmp/custom.env",
+    });
+    expect(
+      parseDeployPreflightMode(["--mode", "api", "--file", "/tmp/a"]).ok,
+    ).toBe(false);
+    expect(
+      parseDeployPreflightMode(["--mode", "vercel-env", "--file"]).ok,
+    ).toBe(false);
     expect(parseDeployPreflightMode(["--mode", "invalid"]).ok).toBe(false);
     expect(parseDeployPreflightMode(["--mode"]).ok).toBe(false);
     expect(parseDeployPreflightMode(["--unknown"]).ok).toBe(false);
@@ -214,5 +235,108 @@ describe("tooling/deploy-preflight [control:deploy-preflight]", () => {
     expect(new TextDecoder().decode(invalidModeRun.stderr)).toContain(
       "Unknown --mode value: bogus",
     );
+  });
+
+  test("rejects pulled Vercel env files containing [SENSITIVE] placeholders without leaking values [control:vercel-env-placeholder]", () => {
+    const dirtyContent = [
+      "# Created by Vercel CLI",
+      'NEXT_PUBLIC_API_URL="[SENSITIVE]"',
+      "NEXT_PUBLIC_OTHER_KEY=[SENSITIVE]",
+      "export EXPORTED_KEY='[SENSITIVE]'",
+      'SUPABASE_ANON_KEY="SUPER_SECRET_TOKEN_DO_NOT_PRINT_98765"',
+      'NEXT_PUBLIC_APP_URL="https://app.almetia.com"',
+      "",
+    ].join("\n");
+
+    expect(findSensitiveEnvVars(dirtyContent)).toEqual([
+      "NEXT_PUBLIC_API_URL",
+      "NEXT_PUBLIC_OTHER_KEY",
+      "EXPORTED_KEY",
+    ]);
+
+    const dirtyVerdict = evaluateVercelEnvPreflight(dirtyContent);
+    expect(dirtyVerdict.ok).toBe(false);
+    if (!dirtyVerdict.ok) {
+      const joined = dirtyVerdict.reasons.join("\n");
+      expect(joined).toContain("NEXT_PUBLIC_API_URL");
+      expect(joined).toContain("NEXT_PUBLIC_OTHER_KEY");
+      expect(joined).toContain("EXPORTED_KEY");
+      expect(joined).not.toContain("SUPER_SECRET_TOKEN_DO_NOT_PRINT_98765");
+    }
+
+    const cleanContent = [
+      "# Created by Vercel CLI",
+      'NEXT_PUBLIC_API_URL="https://api.almetia.com"',
+      "NEXT_PUBLIC_APP_URL=https://app.almetia.com",
+      'NEXT_PUBLIC_LABEL="not a placeholder [SENSITIVE] suffix"',
+      "",
+    ].join("\n");
+    expect(findSensitiveEnvVars(cleanContent)).toEqual([]);
+    expect(evaluateVercelEnvPreflight(cleanContent)).toEqual({ ok: true });
+
+    const dir = mkdtempSync(join(tmpdir(), "almetia-vercel-env-"));
+    try {
+      const dirtyPath = join(dir, ".env.dirty");
+      const cleanPath = join(dir, ".env.clean");
+      const missingPath = join(dir, ".env.missing");
+      writeFileSync(dirtyPath, dirtyContent, "utf8");
+      writeFileSync(cleanPath, cleanContent, "utf8");
+
+      const preflightScript = resolve(import.meta.dir, "./deploy-preflight.ts");
+
+      const dirtyRun = Bun.spawnSync(
+        ["bun", preflightScript, "--mode", "vercel-env", "--file", dirtyPath],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+      expect(dirtyRun.exitCode).toBe(1);
+      const dirtyStderr = new TextDecoder().decode(dirtyRun.stderr);
+      const dirtyStdout = new TextDecoder().decode(dirtyRun.stdout);
+      expect(dirtyStderr).toContain("NEXT_PUBLIC_API_URL");
+      expect(dirtyStderr).toContain("NEXT_PUBLIC_OTHER_KEY");
+      expect(dirtyStderr).toContain("EXPORTED_KEY");
+      expect(dirtyStderr + dirtyStdout).not.toContain(
+        "SUPER_SECRET_TOKEN_DO_NOT_PRINT_98765",
+      );
+
+      const cleanRun = Bun.spawnSync(
+        ["bun", preflightScript, "--mode", "vercel-env", "--file", cleanPath],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+      expect(cleanRun.exitCode).toBe(0);
+
+      const missingRun = Bun.spawnSync(
+        ["bun", preflightScript, "--mode", "vercel-env", "--file", missingPath],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+      expect(missingRun.exitCode).toBe(1);
+      expect(new TextDecoder().decode(missingRun.stderr)).toContain(
+        missingPath,
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("production workflow guards deploy-web, deploy-app, and deploy-docs between vercel pull and vercel build [control:vercel-env-workflow]", () => {
+    const rawWorkflow = readFileSync(PRODUCTION_WORKFLOW_PATH, "utf8");
+    const parsed = ProductionWorkflowSchema.parse(Bun.YAML.parse(rawWorkflow));
+
+    for (const jobName of ["deploy-web", "deploy-app", "deploy-docs"]) {
+      const job = parsed.jobs[jobName];
+      expect(job).toBeDefined();
+      const deployStep = job?.steps.find(
+        (step) => step.run !== undefined && step.run.includes("vercel pull"),
+      );
+      expect(deployStep?.run).toBeDefined();
+      const script = deployStep?.run ?? "";
+      const pullIdx = script.indexOf("vercel pull");
+      const guardIdx = script.indexOf(
+        "bun tooling/deploy-preflight.ts --mode vercel-env --file .vercel/.env.production.local",
+      );
+      const buildIdx = script.indexOf("vercel build");
+      expect(pullIdx).toBeGreaterThan(-1);
+      expect(guardIdx).toBeGreaterThan(pullIdx);
+      expect(buildIdx).toBeGreaterThan(guardIdx);
+    }
   });
 });
