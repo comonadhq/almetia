@@ -159,7 +159,18 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
       - uses: superfly/flyctl-actions/setup-flyctl@master
+      - name: Preflight secret and schema migration check
+        id: preflight
+        run: bun tooling/deploy-preflight.ts
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
       - name: Deploy API to Fly.io
         run: flyctl deploy "$GITHUB_WORKSPACE" --remote-only --config apps/api/fly.toml
         env:
