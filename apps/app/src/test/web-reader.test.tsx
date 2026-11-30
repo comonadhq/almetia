@@ -581,4 +581,107 @@ describe("Web Reader mounted behavior", () => {
     expect(matchedSegments).toBe(20_000);
     expect(elapsedMs).toBeLessThan(150);
   });
+
+  test("retries failed 100% readingProgress writes because lastPersistedRef advances only after success", async () => {
+    let attempts = 0;
+    Reflect.set(window, "scrollTo", () => {});
+    setWindowScrollMetrics({
+      scrollY: 0,
+      scrollHeight: 2000,
+      innerHeight: 1000,
+    });
+    testNavigation.params = { id: DOC_A_ID };
+
+    installFetchMock((url) => {
+      if (url.includes("/trpc/documents.get")) {
+        return trpcOk({
+          document: {
+            id: DOC_A_ID,
+            spaceId: "99999999-9999-4999-8999-999999999999",
+            kind: "web",
+            title: "Retry Progress Doc",
+            author: null,
+            canonicalUrl: null,
+            readingStatus: "inbox",
+            brainStatus: "none",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            createdAt: "2026-11-30T10:00:00.000Z",
+            updatedAt: "2026-11-30T10:00:00.000Z",
+          },
+          snapshot: {
+            id: SNAP_A_V2,
+            markdownContent: MARKDOWN_A,
+            extractedWith: "defuddle",
+            capturedAt: "2026-11-30T10:00:00.000Z",
+          },
+          highlights: [],
+          projectIds: [],
+          projects: [],
+        });
+      }
+      if (url.includes("/trpc/documents.updateProgress")) {
+        attempts += 1;
+        if (attempts === 1) {
+          return new Response(
+            JSON.stringify({
+              error: {
+                json: {
+                  message: "Transient network error",
+                  code: -32603,
+                  data: { code: "INTERNAL_SERVER_ERROR", httpStatus: 500 },
+                },
+              },
+            }),
+            { status: 500, headers: { "content-type": "application/json" } },
+          );
+        }
+        return trpcOk({
+          document: {
+            id: DOC_A_ID,
+            readingProgress: 1,
+            syncSeq: 22,
+            syncXid: 405,
+            updatedAt: "2026-11-30T10:06:00.000Z",
+          },
+        });
+      }
+      if (url.includes("/trpc/projects.list")) return trpcOk({ projects: [] });
+      if (url.includes("/trpc/brain.relatedHighlights")) {
+        return trpcOk({ documentId: DOC_A_ID, related: [] });
+      }
+      return trpcOk({});
+    });
+
+    render(<DocumentReaderPage />);
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { level: 1 }).textContent).toBe(
+        "Retry Progress Doc",
+      );
+    });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    setWindowScrollMetrics({
+      scrollY: 1000,
+      scrollHeight: 2000,
+      innerHeight: 1000,
+    });
+    fireEvent.scroll(window);
+
+    await waitFor(
+      () => {
+        expect(attempts).toBe(1);
+      },
+      { timeout: 1500 },
+    );
+
+    fireEvent.scroll(window);
+
+    await waitFor(
+      () => {
+        expect(attempts).toBe(2);
+      },
+      { timeout: 1500 },
+    );
+  });
 });

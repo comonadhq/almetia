@@ -106,12 +106,17 @@ export function useReadingProgressSync({
         if (Math.abs(next - lastPersistedRef.current) < 0.01) {
           return;
         }
-        lastPersistedRef.current = next;
         const client = createApiClient();
         void updateDocumentProgress(client, {
           documentId: targetDocId,
           readingProgress: next,
-        }).catch(() => {});
+        })
+          .then(() => {
+            if (!cancelled && activeDocIdRef.current === targetDocId) {
+              lastPersistedRef.current = next;
+            }
+          })
+          .catch(() => {});
       });
     }
 
