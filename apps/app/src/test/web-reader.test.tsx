@@ -759,4 +759,137 @@ describe("Web Reader mounted behavior", () => {
       HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
     }
   });
+
+  test("preserves pending selection anchor and reflection note when highlights.create fails so the user can retry", async () => {
+    const user = userEvent.setup();
+    let createAttempts = 0;
+    const savedNotes: (string | undefined)[] = [];
+
+    testNavigation.params = { id: DOC_A_ID };
+    installFetchMock((url, init) => {
+      if (url.includes("/trpc/documents.get")) {
+        return trpcOk({
+          document: {
+            id: DOC_A_ID,
+            spaceId: "99999999-9999-4999-8999-999999999999",
+            kind: "web",
+            title: "Systems Memory",
+            author: null,
+            canonicalUrl: null,
+            readingStatus: "inbox",
+            brainStatus: "evergreen",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            createdAt: "2026-11-30T10:00:00.000Z",
+            updatedAt: "2026-11-30T10:00:00.000Z",
+          },
+          snapshot: {
+            id: SNAP_A_V2,
+            markdownContent: MARKDOWN_A,
+            extractedWith: "defuddle",
+            capturedAt: "2026-11-30T10:00:00.000Z",
+          },
+          highlights: [],
+          projectIds: [],
+          projects: [],
+        });
+      }
+      if (url.includes("/trpc/highlights.create")) {
+        createAttempts += 1;
+        const input = z
+          .object({ note: z.string().optional() })
+          .parse(readTrpcInput(url, init));
+        if (createAttempts === 1) {
+          return new Response(
+            JSON.stringify({
+              error: {
+                json: {
+                  message: "Transient server failure",
+                  code: -32603,
+                  data: { code: "INTERNAL_SERVER_ERROR", httpStatus: 500 },
+                },
+              },
+            }),
+            { status: 500, headers: { "content-type": "application/json" } },
+          );
+        }
+        savedNotes.push(input.note);
+        return trpcOk({
+          highlight: {
+            id: "55555555-5555-4555-8555-555555555701",
+            documentId: DOC_A_ID,
+            text: "Alpha memory shapes",
+            note: input.note ?? null,
+            color: "amber",
+            locationStart: "offset:16",
+            anchor: null,
+            createdAt: "2026-11-30T10:06:00.000Z",
+          },
+          deduplicated: false,
+          recallCardCreated: true,
+        });
+      }
+      if (url.includes("/trpc/projects.list")) return trpcOk({ projects: [] });
+      if (url.includes("/trpc/brain.relatedHighlights")) {
+        return trpcOk({ documentId: DOC_A_ID, related: [] });
+      }
+      return trpcOk({});
+    });
+
+    render(<DocumentReaderPage />);
+    await waitFor(() => {
+      expect(
+        document.querySelector('[data-reader-block-id="block-1"]'),
+      ).toBeTruthy();
+    });
+
+    const block1 = document.querySelector('[data-reader-block-id="block-1"]');
+    if (!(block1 instanceof HTMLElement)) return;
+    const walker = document.createTreeWalker(block1, NodeFilter.SHOW_TEXT);
+    const firstText = walker.nextNode();
+    if (!(firstText instanceof Text)) return;
+    const range = document.createRange();
+    range.setStart(firstText, 0);
+    range.setEnd(firstText, 19);
+    const selection = window.getSelection();
+    selection?.removeAllRanges();
+    selection?.addRange(range);
+    fireEvent.mouseUp(block1);
+
+    await waitFor(() => {
+      expect(
+        document.querySelector('[data-slot="selection-highlight-popover"]'),
+      ).toBeTruthy();
+    });
+
+    const noteField = screen.getByRole("textbox", { name: "Selection note" });
+    await user.type(noteField, "Keep this reflection across retry");
+    await user.click(
+      screen.getByRole("button", { name: "Highlight selection" }),
+    );
+
+    await waitFor(() => {
+      expect(createAttempts).toBe(1);
+    });
+    expect(
+      document.querySelector('[data-slot="selection-highlight-popover"]'),
+    ).toBeTruthy();
+    const preservedNote = screen.getByRole("textbox", {
+      name: "Selection note",
+    });
+    expect(
+      preservedNote instanceof HTMLInputElement ? preservedNote.value : null,
+    ).toBe("Keep this reflection across retry");
+
+    await user.click(
+      screen.getByRole("button", { name: "Highlight selection" }),
+    );
+    await waitFor(() => {
+      expect(createAttempts).toBe(2);
+      expect(
+        document.querySelector('[data-slot="selection-highlight-popover"]'),
+      ).toBeNull();
+    });
+    expect(savedNotes).toEqual(["Keep this reflection across retry"]);
+  });
 });

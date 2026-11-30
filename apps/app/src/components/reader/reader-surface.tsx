@@ -207,7 +207,7 @@ export function ReaderSurface({
   readonly onSaveSelectionHighlight: (input: {
     readonly anchor: HighlightAnchor;
     readonly note?: string;
-  }) => Promise<void>;
+  }) => Promise<boolean>;
 }) {
   const proseRef = useRef<HTMLDivElement | null>(null);
   const [pendingAnchor, setPendingAnchor] = useState<HighlightAnchor | null>(
@@ -330,10 +330,13 @@ export function ReaderSurface({
   async function handleConfirmSelection() {
     if (pendingAnchor === null) return;
     const trimmedNote = selectionNote.trim();
-    await onSaveSelectionHighlight({
+    const saved = await onSaveSelectionHighlight({
       anchor: pendingAnchor,
       ...(trimmedNote.length > 0 ? { note: trimmedNote } : {}),
     });
+    if (!saved) {
+      return;
+    }
     setPendingAnchor(null);
     setSelectionNote("");
     window.getSelection()?.removeAllRanges();

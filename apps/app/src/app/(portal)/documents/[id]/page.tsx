@@ -380,8 +380,8 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
   async function handleSaveSelectionHighlight(input: {
     readonly anchor: HighlightAnchor;
     readonly note?: string;
-  }) {
-    if (!detail) return;
+  }): Promise<boolean> {
+    if (!detail) return false;
     setSavingSelection(true);
     try {
       const client = createApiClient();
@@ -398,10 +398,12 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
           : "Highlight anchored.",
       );
       await loadDocument();
+      return true;
     } catch (err) {
       toast.error(
         err instanceof Error ? err.message : "Failed to save Highlight.",
       );
+      return false;
     } finally {
       setSavingSelection(false);
     }
