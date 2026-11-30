@@ -1,4 +1,12 @@
-import type { ReviewRating } from "@almetia/schemas";
+import type {
+  BrainState,
+  HighlightAnchor,
+  ItemSubject,
+  ProjectStatus,
+  ReviewRating,
+  SyncPushOpInput,
+  TriageState,
+} from "@almetia/schemas";
 import {
   flushOutbox as flushSyncOutbox,
   type LocalSpaceStore,
@@ -125,6 +133,14 @@ export interface MobilePullResult {
   readonly pendingSpaceSwitchCount?: number;
 }
 
+export function queueOfflineSyncOp(
+  store: LocalSpaceStore,
+  op: SyncPushOpInput,
+  options?: { readonly spaceId?: string; readonly createdAtIso?: string },
+): void {
+  store.enqueueSyncOp(op, options);
+}
+
 export function queueOfflineHighlight(
   store: LocalSpaceStore,
   input: {
@@ -133,17 +149,201 @@ export function queueOfflineHighlight(
     readonly text: string;
     readonly note?: string;
     readonly color?: string;
+    readonly locationStart?: string;
+    readonly locationEnd?: string;
+    readonly chapter?: string;
+    readonly anchor?: HighlightAnchor;
     readonly spaceId?: string;
   },
 ): void {
-  store.enqueueOutbox(
-    input.id,
-    "create_highlight",
+  store.enqueueSyncOp(
     {
+      clientOpId: input.id,
+      kind: "highlight.create",
       documentId: input.documentId,
       text: input.text,
       ...(input.note !== undefined ? { note: input.note } : {}),
       ...(input.color !== undefined ? { color: input.color } : {}),
+      ...(input.locationStart !== undefined
+        ? { locationStart: input.locationStart }
+        : {}),
+      ...(input.locationEnd !== undefined
+        ? { locationEnd: input.locationEnd }
+        : {}),
+      ...(input.chapter !== undefined ? { chapter: input.chapter } : {}),
+      ...(input.anchor !== undefined ? { anchor: input.anchor } : {}),
+    },
+    input.spaceId !== undefined ? { spaceId: input.spaceId } : undefined,
+  );
+}
+
+export function queueOfflineCapture(
+  store: LocalSpaceStore,
+  input: {
+    readonly id: string;
+    readonly url: string;
+    readonly provider?: "web_clip" | "ios_share";
+    readonly title?: string;
+    readonly readingStatus?: TriageState;
+    readonly tags?: readonly string[];
+    readonly projectId?: string;
+    readonly fallbackToInbox?: boolean;
+    readonly spaceId?: string;
+  },
+): void {
+  store.enqueueSyncOp(
+    {
+      clientOpId: input.id,
+      kind: "capture.create",
+      provider: input.provider ?? "ios_share",
+      url: input.url,
+      ...(input.title !== undefined ? { title: input.title } : {}),
+      ...(input.readingStatus !== undefined
+        ? { readingStatus: input.readingStatus }
+        : {}),
+      ...(input.tags !== undefined ? { tags: [...input.tags] } : {}),
+      ...(input.projectId !== undefined ? { projectId: input.projectId } : {}),
+      ...(input.fallbackToInbox !== undefined
+        ? { fallbackToInbox: input.fallbackToInbox }
+        : {}),
+    },
+    input.spaceId !== undefined ? { spaceId: input.spaceId } : undefined,
+  );
+}
+
+export function queueOfflineProjectCreate(
+  store: LocalSpaceStore,
+  input: {
+    readonly id: string;
+    readonly name: string;
+    readonly descriptionMarkdown?: string;
+    readonly spaceId?: string;
+  },
+): void {
+  store.enqueueSyncOp(
+    {
+      clientOpId: input.id,
+      kind: "project.create",
+      name: input.name,
+      ...(input.descriptionMarkdown !== undefined
+        ? { descriptionMarkdown: input.descriptionMarkdown }
+        : {}),
+    },
+    input.spaceId !== undefined ? { spaceId: input.spaceId } : undefined,
+  );
+}
+
+export function queueOfflineProjectUpdate(
+  store: LocalSpaceStore,
+  input: {
+    readonly clientOpId: string;
+    readonly id: string;
+    readonly name?: string;
+    readonly descriptionMarkdown?: string;
+    readonly status?: ProjectStatus;
+    readonly baseUpdatedAt?: string;
+    readonly baseSyncSeq?: number;
+    readonly spaceId?: string;
+  },
+): void {
+  store.enqueueSyncOp(
+    {
+      clientOpId: input.clientOpId,
+      kind: "project.update",
+      id: input.id,
+      ...(input.name !== undefined ? { name: input.name } : {}),
+      ...(input.descriptionMarkdown !== undefined
+        ? { descriptionMarkdown: input.descriptionMarkdown }
+        : {}),
+      ...(input.status !== undefined ? { status: input.status } : {}),
+      ...(input.baseUpdatedAt !== undefined
+        ? { baseUpdatedAt: input.baseUpdatedAt }
+        : {}),
+      ...(input.baseSyncSeq !== undefined
+        ? { baseSyncSeq: input.baseSyncSeq }
+        : {}),
+    },
+    input.spaceId !== undefined ? { spaceId: input.spaceId } : undefined,
+  );
+}
+
+export function queueOfflineProjectItemsAdd(
+  store: LocalSpaceStore,
+  input: {
+    readonly id: string;
+    readonly projectId: string;
+    readonly items: readonly ItemSubject[];
+    readonly spaceId?: string;
+  },
+): void {
+  store.enqueueSyncOp(
+    {
+      clientOpId: input.id,
+      kind: "project.items.add",
+      projectId: input.projectId,
+      items: [...input.items],
+    },
+    input.spaceId !== undefined ? { spaceId: input.spaceId } : undefined,
+  );
+}
+
+export function queueOfflineDocumentProgress(
+  store: LocalSpaceStore,
+  input: {
+    readonly id: string;
+    readonly documentId: string;
+    readonly readingProgress: number;
+    readonly baseUpdatedAt?: string;
+    readonly baseSyncSeq?: number;
+    readonly spaceId?: string;
+  },
+): void {
+  store.enqueueSyncOp(
+    {
+      clientOpId: input.id,
+      kind: "document.update_progress",
+      documentId: input.documentId,
+      readingProgress: input.readingProgress,
+      ...(input.baseUpdatedAt !== undefined
+        ? { baseUpdatedAt: input.baseUpdatedAt }
+        : {}),
+      ...(input.baseSyncSeq !== undefined
+        ? { baseSyncSeq: input.baseSyncSeq }
+        : {}),
+    },
+    input.spaceId !== undefined ? { spaceId: input.spaceId } : undefined,
+  );
+}
+
+export function queueOfflineDocumentTriage(
+  store: LocalSpaceStore,
+  input: {
+    readonly id: string;
+    readonly documentId: string;
+    readonly readingStatus?: TriageState;
+    readonly brainStatus?: BrainState;
+    readonly baseUpdatedAt?: string;
+    readonly baseSyncSeq?: number;
+    readonly spaceId?: string;
+  },
+): void {
+  store.enqueueSyncOp(
+    {
+      clientOpId: input.id,
+      kind: "document.triage",
+      documentId: input.documentId,
+      ...(input.readingStatus !== undefined
+        ? { readingStatus: input.readingStatus }
+        : {}),
+      ...(input.brainStatus !== undefined
+        ? { brainStatus: input.brainStatus }
+        : {}),
+      ...(input.baseUpdatedAt !== undefined
+        ? { baseUpdatedAt: input.baseUpdatedAt }
+        : {}),
+      ...(input.baseSyncSeq !== undefined
+        ? { baseSyncSeq: input.baseSyncSeq }
+        : {}),
     },
     input.spaceId !== undefined ? { spaceId: input.spaceId } : undefined,
   );

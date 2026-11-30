@@ -41,27 +41,56 @@ describe("@almetia/mobile failed outbox inspection and recovery", () => {
     );
     store.markFailed("url-other-space", "HTTP 400: Other space failure");
 
+    const PushBodySchema = z.object({
+      ops: z.array(
+        z.object({
+          clientOpId: z.string(),
+          kind: z.string(),
+        }),
+      ),
+    });
+
     const initialFlush = await flushOutbox({
       store,
       spaceId: "space-a",
       apiBaseUrl: "http://api.local",
       authToken: "jwt-a",
       nowIso: "2026-11-30T10:00:00.000Z",
-      fetchFn: async (url) => {
+      fetchFn: async (url, init) => {
         if (url.endsWith("/v1/space/me")) {
           return new Response(JSON.stringify({ id: "space-a" }), {
             status: 200,
           });
         }
-        if (url.endsWith("/v1/highlights")) {
-          return new Response(
-            JSON.stringify({ message: "Document not found" }),
-            { status: 404 },
-          );
-        }
-        return new Response(JSON.stringify({ message: "Invalid card state" }), {
-          status: 422,
-        });
+        const parsed =
+          typeof init?.body === "string"
+            ? PushBodySchema.parse(JSON.parse(init.body))
+            : { ops: [] };
+        return new Response(
+          JSON.stringify({
+            results: parsed.ops.map((op) =>
+              op.kind === "highlight.create"
+                ? {
+                    clientOpId: op.clientOpId,
+                    kind: op.kind,
+                    status: "rejected",
+                    replayed: false,
+                    reason: "not_found",
+                    message: "Document not found",
+                  }
+                : {
+                    clientOpId: op.clientOpId,
+                    kind: op.kind,
+                    status: "rejected",
+                    replayed: false,
+                    reason: "bad_request",
+                    message: "Invalid card state",
+                  },
+            ),
+            serverTime: "2026-11-30T10:00:00.000Z",
+          }),
+          { status: 200 },
+        );
       },
     });
     expect(initialFlush.failedCount).toBe(2);
@@ -70,17 +99,17 @@ describe("@almetia/mobile failed outbox inspection and recovery", () => {
     expect(failed.map((item) => item.id)).toEqual(["hl-bad-1", "rev-bad-1"]);
     expect(failed[0]).toMatchObject({
       id: "hl-bad-1",
-      kind: "create_highlight",
+      kind: "highlight.create",
       label: "Highlight",
       detail: "Rejected offline passage",
-      reason: "HTTP 404: Document not found",
+      reason: "not_found: Document not found",
     });
     expect(failed[1]).toMatchObject({
       id: "rev-bad-1",
       kind: "submit_review",
       label: "Recall review",
       detail: "Card card-9",
-      reason: "HTTP 422: Invalid card state",
+      reason: "bad_request: Invalid card state",
     });
 
     const afterRetry = await retryFailedOutboxEntry({
@@ -93,13 +122,28 @@ describe("@almetia/mobile failed outbox inspection and recovery", () => {
           apiBaseUrl: "http://api.local",
           authToken: "jwt-a",
           nowIso: "2026-11-30T10:01:00.000Z",
-          fetchFn: async (url) => {
+          fetchFn: async (url, init) => {
             if (url.endsWith("/v1/space/me")) {
               return new Response(JSON.stringify({ id: "space-a" }), {
                 status: 200,
               });
             }
-            return new Response(JSON.stringify({ ok: true }), { status: 200 });
+            const parsed =
+              typeof init?.body === "string"
+                ? PushBodySchema.parse(JSON.parse(init.body))
+                : { ops: [] };
+            return new Response(
+              JSON.stringify({
+                results: parsed.ops.map((op) => ({
+                  clientOpId: op.clientOpId,
+                  kind: op.kind,
+                  status: "applied",
+                  replayed: false,
+                })),
+                serverTime: "2026-11-30T10:01:00.000Z",
+              }),
+              { status: 200 },
+            );
           },
         });
       },
@@ -162,7 +206,15 @@ describe("@almetia/mobile failed outbox inspection and recovery", () => {
     store.markFailed("rev-a", "HTTP 422: Retry A");
     store.markFailed("rev-b", "HTTP 422: Retry B");
 
-    const ReviewBodySchema = z.object({ cardId: z.string() });
+    const PushReviewBatchSchema = z.object({
+      ops: z.array(
+        z.object({
+          clientOpId: z.string(),
+          kind: z.literal("recall.review"),
+          cardId: z.string(),
+        }),
+      ),
+    });
     const sentCardIds: string[] = [];
 
     let markFirstStarted: (() => void) | undefined;
@@ -198,14 +250,27 @@ describe("@almetia/mobile failed outbox inspection and recovery", () => {
       }
       const parsed =
         typeof init?.body === "string"
-          ? ReviewBodySchema.parse(JSON.parse(init.body))
-          : { cardId: "" };
-      sentCardIds.push(parsed.cardId);
-      if (parsed.cardId === "card-a" && sentCardIds.length === 1) {
+          ? PushReviewBatchSchema.parse(JSON.parse(init.body))
+          : { ops: [] };
+      for (const op of parsed.ops) {
+        sentCardIds.push(op.cardId);
+      }
+      if (parsed.ops[0]?.cardId === "card-a" && sentCardIds.length === 1) {
         markFirstStarted?.();
         await firstGate;
       }
-      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      return new Response(
+        JSON.stringify({
+          results: parsed.ops.map((op) => ({
+            clientOpId: op.clientOpId,
+            kind: op.kind,
+            status: "applied",
+            replayed: false,
+          })),
+          serverTime: "2026-11-30T10:05:00.000Z",
+        }),
+        { status: 200 },
+      );
     };
 
     const runSync = async () => {
@@ -283,10 +348,23 @@ describe("@almetia/mobile failed outbox inspection and recovery", () => {
         }
         const parsed =
           typeof init?.body === "string"
-            ? ReviewBodySchema.parse(JSON.parse(init.body))
-            : { cardId: "" };
-        sentCardIds.push(parsed.cardId);
-        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+            ? PushReviewBatchSchema.parse(JSON.parse(init.body))
+            : { ops: [] };
+        for (const op of parsed.ops) {
+          sentCardIds.push(op.cardId);
+        }
+        return new Response(
+          JSON.stringify({
+            results: parsed.ops.map((op) => ({
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "applied",
+              replayed: false,
+            })),
+            serverTime: "2026-11-30T10:10:00.000Z",
+          }),
+          { status: 200 },
+        );
       },
     });
     await expect(failedPull).rejects.toThrow("HTTP 500");

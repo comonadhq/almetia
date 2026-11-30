@@ -8,8 +8,14 @@ import { z } from "zod";
 const OutboxPayloadSummarySchema = z.object({
   url: z.string().min(1).optional(),
   title: z.string().min(1).optional(),
+  name: z.string().min(1).optional(),
+  slug: z.string().min(1).optional(),
   text: z.string().min(1).optional(),
   cardId: z.string().min(1).optional(),
+  documentId: z.string().min(1).optional(),
+  projectId: z.string().min(1).optional(),
+  id: z.string().min(1).optional(),
+  readingProgress: z.number().optional(),
 });
 
 export interface FailedOutboxEntry {
@@ -21,12 +27,9 @@ export interface FailedOutboxEntry {
   readonly createdAt: string;
 }
 
-function parsePayloadSummary(payloadJson: string): {
-  readonly url?: string | undefined;
-  readonly title?: string | undefined;
-  readonly text?: string | undefined;
-  readonly cardId?: string | undefined;
-} {
+type ParsedPayloadSummary = z.infer<typeof OutboxPayloadSummarySchema>;
+
+function parsePayloadSummary(payloadJson: string): ParsedPayloadSummary {
   try {
     const parsed = OutboxPayloadSummarySchema.safeParse(
       JSON.parse(payloadJson),
@@ -37,12 +40,18 @@ function parsePayloadSummary(payloadJson: string): {
   }
 }
 
+function truncateExcerpt(text: string | undefined): string | null {
+  if (text === undefined) return null;
+  return text.length > 120 ? `${text.slice(0, 117)}...` : text;
+}
+
 export function formatFailedOutboxEntry(item: OutboxItem): FailedOutboxEntry {
   const payload = parsePayloadSummary(item.payload_json);
   const reason = item.error_reason ?? "Sync rejected this change.";
 
   switch (item.kind) {
     case "save_url":
+    case "capture.create":
       return {
         id: item.id,
         kind: item.kind,
@@ -52,25 +61,116 @@ export function formatFailedOutboxEntry(item: OutboxItem): FailedOutboxEntry {
         createdAt: item.created_at,
       };
     case "create_highlight":
+    case "highlight.create":
+    case "highlight.standalone.create":
       return {
         id: item.id,
         kind: item.kind,
         label: "Highlight",
-        detail:
-          payload.text !== undefined
-            ? payload.text.length > 120
-              ? `${payload.text.slice(0, 117)}...`
-              : payload.text
-            : null,
+        detail: truncateExcerpt(payload.text),
+        reason,
+        createdAt: item.created_at,
+      };
+    case "highlight.standalone.update":
+      return {
+        id: item.id,
+        kind: item.kind,
+        label: "Highlight edit",
+        detail: truncateExcerpt(payload.text) ?? payload.id ?? null,
         reason,
         createdAt: item.created_at,
       };
     case "submit_review":
+    case "recall.review":
       return {
         id: item.id,
         kind: item.kind,
         label: "Recall review",
         detail: payload.cardId !== undefined ? `Card ${payload.cardId}` : null,
+        reason,
+        createdAt: item.created_at,
+      };
+    case "project.create":
+      return {
+        id: item.id,
+        kind: item.kind,
+        label: "New Project",
+        detail: payload.name ?? null,
+        reason,
+        createdAt: item.created_at,
+      };
+    case "project.update":
+      return {
+        id: item.id,
+        kind: item.kind,
+        label: "Project edit",
+        detail: payload.name ?? payload.id ?? null,
+        reason,
+        createdAt: item.created_at,
+      };
+    case "project.delete":
+      return {
+        id: item.id,
+        kind: item.kind,
+        label: "Delete Project",
+        detail: payload.id ?? null,
+        reason,
+        createdAt: item.created_at,
+      };
+    case "project.items.add":
+      return {
+        id: item.id,
+        kind: item.kind,
+        label: "Add to Project",
+        detail: payload.projectId ?? null,
+        reason,
+        createdAt: item.created_at,
+      };
+    case "project.items.remove":
+      return {
+        id: item.id,
+        kind: item.kind,
+        label: "Remove from Project",
+        detail: payload.projectId ?? null,
+        reason,
+        createdAt: item.created_at,
+      };
+    case "document.triage":
+      return {
+        id: item.id,
+        kind: item.kind,
+        label: "Document triage",
+        detail: payload.documentId ?? null,
+        reason,
+        createdAt: item.created_at,
+      };
+    case "document.update_progress":
+      return {
+        id: item.id,
+        kind: item.kind,
+        label: "Reading progress",
+        detail:
+          payload.readingProgress !== undefined
+            ? `${Math.round(payload.readingProgress * 100)}%`
+            : (payload.documentId ?? null),
+        reason,
+        createdAt: item.created_at,
+      };
+    case "document.delete":
+      return {
+        id: item.id,
+        kind: item.kind,
+        label: "Delete Document",
+        detail: payload.documentId ?? null,
+        reason,
+        createdAt: item.created_at,
+      };
+    case "note.upsert":
+      return {
+        id: item.id,
+        kind: item.kind,
+        label: "Evergreen Note",
+        detail: payload.title ?? payload.slug ?? null,
         reason,
         createdAt: item.created_at,
       };

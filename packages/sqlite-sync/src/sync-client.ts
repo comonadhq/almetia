@@ -287,11 +287,13 @@ function extractReviewAckFromOpResult(
     (card.syncSeq !== undefined || card.syncXid !== undefined)
       ? { xid: card.syncXid ?? 0, seq: card.syncSeq ?? 0 }
       : undefined;
+  const isDeduplicated =
+    opResult.deduplicated === true || opResult.replayed === true;
   const response: AcknowledgedReviewResponse = {
     ...(Object.keys(cardUpdate).length > 0 ? { cardUpdate } : {}),
     ...(reviewedCursor !== undefined ? { reviewedCursor } : {}),
-    ...(opResult.deduplicated !== undefined
-      ? { deduplicated: opResult.deduplicated }
+    ...(isDeduplicated || opResult.deduplicated !== undefined
+      ? { deduplicated: isDeduplicated }
       : {}),
   };
   return Object.keys(response).length > 0 ? response : undefined;

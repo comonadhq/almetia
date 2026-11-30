@@ -79,24 +79,44 @@ describe("@almetia/mobile offline sync, share capture, and widget props", () => 
     expect(store.listOutbox().length).toBe(2);
 
     // Reconnect and sync
-    const posted: string[] = [];
+    const postedOps: { clientOpId: string; kind: string }[] = [];
+    const PushRequestSchema = z.object({
+      ops: z.array(
+        z.object({
+          clientOpId: z.string(),
+          kind: z.string(),
+        }),
+      ),
+    });
     const syncRes = await syncMobileSpace({
       store,
       apiBaseUrl: "http://api.local",
       authToken: "jwt-mobile",
       nowIso: "2026-11-29T12:00:00.000Z",
-      fetchFn: async (url) => {
+      fetchFn: async (url, init) => {
         if (url.endsWith("/v1/space/me")) {
           return new Response(JSON.stringify({ id: "space-1" }), {
             status: 200,
           });
         }
-        if (
-          url.includes("/v1/documents/save-url") ||
-          url.includes("/v1/highlights")
-        ) {
-          posted.push(url);
-          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        if (url.includes("/v1/sync/push")) {
+          const parsed =
+            typeof init?.body === "string"
+              ? PushRequestSchema.parse(JSON.parse(init.body))
+              : { ops: [] };
+          postedOps.push(...parsed.ops);
+          return new Response(
+            JSON.stringify({
+              results: parsed.ops.map((op) => ({
+                clientOpId: op.clientOpId,
+                kind: op.kind,
+                status: "applied",
+                replayed: false,
+              })),
+              serverTime: "2026-11-29T12:00:00.000Z",
+            }),
+            { status: 200 },
+          );
         }
         return new Response(
           JSON.stringify({
@@ -158,7 +178,10 @@ describe("@almetia/mobile offline sync, share capture, and widget props", () => 
       },
     });
 
-    expect(posted.length).toBe(2);
+    expect(postedOps.map((op) => op.kind)).toEqual([
+      "capture.create",
+      "highlight.create",
+    ]);
     expect(syncRes.flushedCount).toBe(2);
     expect(store.listOutbox().length).toBe(0);
     expect(syncRes.widgetProps).toEqual({
@@ -180,15 +203,15 @@ describe("@almetia/mobile offline sync, share capture, and widget props", () => 
     store.setActiveSpaceId("space-a");
 
     const nowIso = "2026-11-30T10:00:00.000Z";
-    const statusesById: Record<string, number> = {
-      "https://almetia.com/bad-400": 400,
-      "https://almetia.com/unauth-401": 401,
-      "https://almetia.com/timeout-408": 408,
-      "https://almetia.com/rate-429": 429,
-      "https://almetia.com/down-503": 503,
-    };
+    const batchUrls = [
+      "https://almetia.com/bad-400",
+      "https://almetia.com/unauth-401",
+      "https://almetia.com/timeout-408",
+      "https://almetia.com/rate-429",
+      "https://almetia.com/down-503",
+    ];
 
-    for (const [idx, url] of Object.keys(statusesById).entries()) {
+    for (const [idx, url] of batchUrls.entries()) {
       store.enqueueOutbox(
         `item-${idx}`,
         "save_url",
@@ -204,7 +227,15 @@ describe("@almetia/mobile offline sync, share capture, and widget props", () => 
       { spaceId: "space-b", createdAtIso: "2026-11-30T09:09:00.000Z" },
     );
 
-    const UrlBodySchema = z.object({ url: z.string().optional() });
+    const PushCaptureBatchSchema = z.object({
+      ops: z.array(
+        z.object({
+          clientOpId: z.string(),
+          kind: z.literal("capture.create"),
+          url: z.string(),
+        }),
+      ),
+    });
     const sentUrls: string[] = [];
     const report = await flushOutbox({
       store,
@@ -220,17 +251,36 @@ describe("@almetia/mobile offline sync, share capture, and widget props", () => 
         }
         const body =
           typeof init?.body === "string"
-            ? UrlBodySchema.parse(JSON.parse(init.body))
-            : {};
-        const targetUrl = body.url ?? "";
-        sentUrls.push(targetUrl);
-        const status = statusesById[targetUrl] ?? 500;
+            ? PushCaptureBatchSchema.parse(JSON.parse(init.body))
+            : { ops: [] };
+        for (const op of body.ops) {
+          sentUrls.push(op.url);
+        }
         return new Response(
-          JSON.stringify({ message: `Status ${String(status)}` }),
-          {
-            status,
-            headers: status === 429 ? { "retry-after": "30" } : {},
-          },
+          JSON.stringify({
+            results: body.ops.map((op) => {
+              if (op.url === "https://almetia.com/bad-400") {
+                return {
+                  clientOpId: op.clientOpId,
+                  kind: op.kind,
+                  status: "rejected",
+                  replayed: false,
+                  reason: "bad_request",
+                  message: "HTTP 400: Status 400",
+                };
+              }
+              return {
+                clientOpId: op.clientOpId,
+                kind: op.kind,
+                status: "rejected",
+                replayed: false,
+                reason: "forbidden_scope",
+                message: "Status 403",
+              };
+            }),
+            serverTime: nowIso,
+          }),
+          { status: 200 },
         );
       },
     });
@@ -259,6 +309,39 @@ describe("@almetia/mobile offline sync, share capture, and widget props", () => 
       expect(item.attempt_count).toBe(1);
       expect(item.next_attempt_at).not.toBeNull();
       expect((item.next_attempt_at ?? "") > nowIso).toBe(true);
+    }
+
+    for (const [offsetMin, status] of [
+      [1, 401],
+      [2, 408],
+      [3, 429],
+      [4, 503],
+    ] as const) {
+      const retryAt = `2026-11-30T10:0${offsetMin}:00.000Z`;
+      const statusReport = await flushOutbox({
+        store,
+        spaceId: "space-a",
+        apiBaseUrl: "http://api.local",
+        authToken: "jwt-a",
+        nowIso: retryAt,
+        fetchFn: async (url) => {
+          if (url.endsWith("/v1/space/me")) {
+            return new Response(JSON.stringify({ id: "space-a" }), {
+              status: 200,
+            });
+          }
+          return new Response(
+            JSON.stringify({ message: `Status ${String(status)}` }),
+            {
+              status,
+              headers: status === 429 ? { "retry-after": "30" } : {},
+            },
+          );
+        },
+      });
+      expect(statusReport.flushedCount).toBe(0);
+      expect(statusReport.queuedCount).toBe(4);
+      expect(statusReport.requiresSignIn).toBe(status === 401);
     }
 
     const immediateReflush = await flushOutbox({
@@ -1444,7 +1527,15 @@ describe("@almetia/mobile offline sync, share capture, and widget props", () => 
       "pending-a-only",
     ]);
 
-    const UrlPayloadSchema = z.object({ url: z.string() });
+    const PushCapturePayloadSchema = z.object({
+      ops: z.array(
+        z.object({
+          clientOpId: z.string(),
+          kind: z.literal("capture.create"),
+          url: z.string(),
+        }),
+      ),
+    });
     const urlsSentUnderUserA: string[] = [];
     const userASync = await syncMobileSpace({
       store,
@@ -1458,13 +1549,26 @@ describe("@almetia/mobile offline sync, share capture, and widget props", () => 
             status: 200,
           });
         }
-        if (url.includes("/v1/documents/save-url")) {
+        if (url.includes("/v1/sync/push")) {
           const parsed =
             typeof init?.body === "string"
-              ? UrlPayloadSchema.parse(JSON.parse(init.body))
-              : { url: "" };
-          urlsSentUnderUserA.push(parsed.url);
-          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+              ? PushCapturePayloadSchema.parse(JSON.parse(init.body))
+              : { ops: [] };
+          for (const op of parsed.ops) {
+            urlsSentUnderUserA.push(op.url);
+          }
+          return new Response(
+            JSON.stringify({
+              results: parsed.ops.map((op) => ({
+                clientOpId: op.clientOpId,
+                kind: op.kind,
+                status: "applied",
+                replayed: false,
+              })),
+              serverTime: "2026-11-29T12:00:00.000Z",
+            }),
+            { status: 200 },
+          );
         }
         return new Response(
           JSON.stringify({
@@ -1591,7 +1695,7 @@ describe("@almetia/mobile offline sync, share capture, and widget props", () => 
             status: 200,
           });
         }
-        if (url.includes("/v1/recall/review")) {
+        if (url.includes("/v1/sync/push")) {
           reviewAttempts += 1;
           if (typeof init?.body === "string") {
             reviewBodies.push(init.body);
@@ -1604,15 +1708,22 @@ describe("@almetia/mobile offline sync, share capture, and widget props", () => 
           }
           return new Response(
             JSON.stringify({
-              card: {
-                id: cardId,
-                mode: "passive_resurface",
-                dueAt: "2026-11-30T12:00:00.000Z",
-                reps: 1,
-              },
-              reviewLogId: "99999999-9999-4999-8999-999999999999",
-              eventId: queued.eventId,
-              deduplicated: true,
+              results: [
+                {
+                  clientOpId: queued.eventId,
+                  kind: "recall.review",
+                  status: "applied",
+                  replayed: false,
+                  card: {
+                    id: cardId,
+                    mode: "passive_resurface",
+                    dueAt: "2026-11-30T12:00:00.000Z",
+                    reps: 1,
+                  },
+                  deduplicated: true,
+                },
+              ],
+              serverTime: retryIso,
             }),
             { status: 200 },
           );
@@ -1651,19 +1762,27 @@ describe("@almetia/mobile offline sync, share capture, and widget props", () => 
     expect(retrySync.flushedCount).toBe(1);
     expect(reviewBodies.length).toBe(2);
 
-    const SentReviewSchema = z.object({
-      cardId: z.uuid(),
-      rating: z.number(),
-      eventId: z.uuid(),
-      reviewedAt: z.iso.datetime(),
+    const SentPushBatchSchema = z.object({
+      ops: z.array(
+        z.object({
+          clientOpId: z.string(),
+          kind: z.literal("recall.review"),
+          cardId: z.uuid(),
+          rating: z.number(),
+          eventId: z.uuid(),
+          reviewedAt: z.iso.datetime(),
+        }),
+      ),
     });
-    const firstSent = SentReviewSchema.parse(
+    const firstSent = SentPushBatchSchema.parse(
       JSON.parse(reviewBodies[0] ?? "{}"),
-    );
-    const retrySent = SentReviewSchema.parse(
+    ).ops[0];
+    const retrySent = SentPushBatchSchema.parse(
       JSON.parse(reviewBodies[1] ?? "{}"),
-    );
+    ).ops[0];
     expect(firstSent).toEqual({
+      clientOpId: queued.eventId,
+      kind: "recall.review",
       cardId,
       rating: 3,
       eventId: queued.eventId,

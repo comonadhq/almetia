@@ -42,10 +42,6 @@ const DB_URL =
 const USER_A = "dd111111-1111-4111-8111-111111111111";
 const USER_B = "dd222222-2222-4222-8222-222222222222";
 
-const UrlBodySchema = z.object({
-  url: z.string().optional(),
-});
-
 function createMemorySecureStore(): {
   readonly backend: SecureStoreBackend;
   readonly entries: Map<string, string>;
@@ -436,6 +432,16 @@ describe("Almetia B02 pilot-m1 sync journey", () => {
 
     store.setActiveSpaceId(spaceAId);
 
+    const PushUrlBatchSchema = z.object({
+      ops: z.array(
+        z.object({
+          clientOpId: z.string(),
+          kind: z.literal("capture.create"),
+          url: z.string(),
+        }),
+      ),
+    });
+
     const flushA = await flushOutbox({
       store,
       apiBaseUrl: "http://api.local",
@@ -449,14 +455,32 @@ describe("Almetia B02 pilot-m1 sync journey", () => {
         }
         const body =
           typeof init?.body === "string"
-            ? UrlBodySchema.parse(JSON.parse(init.body))
-            : {};
-        const code = statusByUrl[body.url ?? ""] ?? 500;
+            ? PushUrlBatchSchema.parse(JSON.parse(init.body))
+            : { ops: [] };
         return new Response(
-          JSON.stringify({ message: `Reply ${String(code)}` }),
-          {
-            status: code,
-          },
+          JSON.stringify({
+            results: body.ops.map((op) =>
+              op.url === "https://almetia.com/e2e-400"
+                ? {
+                    clientOpId: op.clientOpId,
+                    kind: op.kind,
+                    status: "rejected",
+                    replayed: false,
+                    reason: "bad_request",
+                    message: "Reply 400",
+                  }
+                : {
+                    clientOpId: op.clientOpId,
+                    kind: op.kind,
+                    status: "rejected",
+                    replayed: false,
+                    reason: "forbidden_scope",
+                    message: "Reply 403",
+                  },
+            ),
+            serverTime: nowIso,
+          }),
+          { status: 200 },
         );
       },
     });
@@ -476,6 +500,34 @@ describe("Almetia B02 pilot-m1 sync journey", () => {
         .listOutbox({ spaceId: spaceAId, status: "queued" })
         .map((i) => i.id),
     ).toEqual(["e2e-a-1", "e2e-a-2", "e2e-a-3", "e2e-a-4"]);
+
+    for (const [offsetMin, code] of [
+      [1, 401],
+      [2, 408],
+      [3, 429],
+      [4, 503],
+    ] as const) {
+      const retryReport = await flushOutbox({
+        store,
+        apiBaseUrl: "http://api.local",
+        authToken: jwtA,
+        nowIso: `2026-11-30T12:0${String(offsetMin)}:00.000Z`,
+        fetchFn: async (url) => {
+          if (url.endsWith("/v1/space/me")) {
+            return new Response(JSON.stringify({ id: spaceAId }), {
+              status: 200,
+            });
+          }
+          return new Response(
+            JSON.stringify({ message: `Reply ${String(code)}` }),
+            { status: code },
+          );
+        },
+      });
+      expect(retryReport.flushedCount).toBe(0);
+      expect(retryReport.queuedCount).toBe(4);
+      expect(retryReport.requiresSignIn).toBe(code === 401);
+    }
 
     const share401 = await saveShare({
       rawText: "Auth Needed https://almetia.com/e2e-share-401",
@@ -504,10 +556,14 @@ describe("Almetia B02 pilot-m1 sync journey", () => {
         });
       }
       if (typeof init?.body === "string") {
-        const parsed = UrlBodySchema.parse(JSON.parse(init.body));
-        if (parsed.url !== undefined) sentForB.push(parsed.url);
+        const parsed = PushUrlBatchSchema.parse(JSON.parse(init.body));
+        for (const op of parsed.ops) {
+          sentForB.push(op.url);
+        }
       }
-      return new Response("{}", { status: 200 });
+      return new Response(JSON.stringify({ results: [], serverTime: nowIso }), {
+        status: 200,
+      });
     };
 
     const deferredFlushB = await flushOutbox({
@@ -616,6 +672,7 @@ describe("Almetia B02 pilot-m1 sync journey", () => {
       notes: 0,
       projects: 0,
       projectItems: 0,
+      captureEvents: 0,
       syncMeta: 0,
       syncOutbox: 0,
     });
@@ -660,6 +717,7 @@ describe("Almetia B02 pilot-m1 sync journey", () => {
       notes: 0,
       projects: 0,
       projectItems: 0,
+      captureEvents: 0,
       syncMeta: 1,
       syncOutbox: 0,
     });
