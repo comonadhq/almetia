@@ -1,6 +1,6 @@
 "use client";
 
-import { Button } from "@almetia/ui";
+import { Button, Input } from "@almetia/ui";
 import { useEffect, useState } from "react";
 
 export function ContinueForm({
@@ -38,9 +38,14 @@ export function ContinueForm({
         setSent(true);
       }}
     >
-      <input type="hidden" name="token_hash" value={tokenHash} />
-      <input type="hidden" name="type" value={type} />
-      <input type="hidden" name="next" value={next} />
+      <Input
+        type="hidden"
+        name="token_hash"
+        value={tokenHash}
+        className="hidden"
+      />
+      <Input type="hidden" name="type" value={type} className="hidden" />
+      <Input type="hidden" name="next" value={next} className="hidden" />
       <Button type="submit" size="lg" className="w-full" disabled={sent}>
         {sent ? "Signing you in..." : "Continue to Almetia"}
       </Button>

@@ -1,5 +1,6 @@
 "use client";
 
+import { Button } from "@almetia/ui";
 import { useEffect, useState } from "react";
 import {
   cooldownRemaining,
@@ -82,14 +83,15 @@ export function ResendCode({
           </span>
         </p>
       ) : (
-        <button
+        <Button
           type="button"
+          variant="ghost"
+          size="sm"
           disabled={disabled || sending}
           onClick={() => void handleResend()}
-          className="font-medium text-primary underline-offset-4 hover:underline disabled:opacity-50"
         >
           {sending ? "Sending..." : "Send a new code"}
-        </button>
+        </Button>
       )}
     </div>
   );
