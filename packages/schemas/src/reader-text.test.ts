@@ -1,0 +1,223 @@
+import { describe, expect, test } from "bun:test";
+import { prepareHighlight } from "./highlights";
+import {
+  buildHighlightAnchor,
+  DocumentProgressUpdateInputSchema,
+  findReaderMatches,
+  projectMarkdownToReaderText,
+  resolveHighlightAnchor,
+} from "./reader-text";
+
+const SNAPSHOT_V1 = "11111111-1111-4111-8111-111111111111";
+const SNAPSHOT_V2 = "22222222-2222-4222-8222-222222222222";
+const DOC_ID = "33333333-3333-4333-8333-333333333333";
+
+describe("reader-text shared Markdown projection, anchors, and Find", () => {
+  test("projects headings, links, lists, blockquotes, code, and emoji with exact UTF-16 block slices [control:reader-anchor-roundtrip]", () => {
+    const markdown = [
+      "# Reading Notes 📖",
+      "",
+      "First **bold** line with a [shared link](https://example.com) and `inline` code.",
+      "",
+      "> A quiet commonplace quote 🚀 persists across devices.",
+      "",
+      "- First bullet",
+      "1. Numbered point",
+      "",
+      "```ts",
+      "const x = 42;",
+      "```",
+    ].join("\n");
+
+    const projection = projectMarkdownToReaderText(markdown);
+    expect(projection.blocks.map((b) => b.kind)).toEqual([
+      "heading",
+      "paragraph",
+      "blockquote",
+      "list_item",
+      "list_item",
+      "code",
+    ]);
+
+    for (const block of projection.blocks) {
+      expect(
+        projection.plainText.slice(block.startOffset, block.endOffset),
+      ).toBe(block.text);
+    }
+
+    const emojiStart = projection.plainText.indexOf("🚀 persists");
+    const emojiEnd = emojiStart + "🚀 persists".length;
+    const anchorResult = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: projection.plainText,
+      startOffset: emojiStart,
+      endOffset: emojiEnd,
+    });
+    expect(anchorResult.ok).toBe(true);
+    if (!anchorResult.ok) return;
+
+    expect(
+      projection.plainText.slice(
+        anchorResult.value.startOffset,
+        anchorResult.value.endOffset,
+      ),
+    ).toBe("🚀 persists");
+
+    const resolved = resolveHighlightAnchor(
+      projection.plainText,
+      anchorResult.value,
+      SNAPSHOT_V1,
+    );
+    expect(resolved).toEqual({
+      status: "exact",
+      startOffset: emojiStart,
+      endOffset: emojiEnd,
+      exact: "🚀 persists",
+    });
+  });
+
+  test("assigns offset:<startOffset> locationStart so identical repeated passages produce distinct hashMaterial [control:reader-anchor-roundtrip]", () => {
+    const text = "Repeat phrase once.\n\nRepeat phrase once.";
+    const projection = projectMarkdownToReaderText(text);
+    const firstStart = projection.plainText.indexOf("Repeat phrase once.");
+    const secondStart = projection.plainText.lastIndexOf("Repeat phrase once.");
+
+    const firstAnchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: projection.plainText,
+      startOffset: firstStart,
+      endOffset: firstStart + "Repeat phrase once.".length,
+    });
+    const secondAnchor = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: projection.plainText,
+      startOffset: secondStart,
+      endOffset: secondStart + "Repeat phrase once.".length,
+    });
+    expect(firstAnchor.ok && secondAnchor.ok).toBe(true);
+    if (!firstAnchor.ok || !secondAnchor.ok) return;
+
+    const firstPrepared = prepareHighlight({
+      kind: "document",
+      documentId: DOC_ID,
+      text: "Repeat phrase once.",
+      anchor: firstAnchor.value,
+    });
+    const secondPrepared = prepareHighlight({
+      kind: "document",
+      documentId: DOC_ID,
+      text: "Repeat phrase once.",
+      anchor: secondAnchor.value,
+    });
+
+    expect(firstPrepared.locationStart).toBe(`offset:${firstStart}`);
+    expect(secondPrepared.locationStart).toBe(`offset:${secondStart}`);
+    expect(firstPrepared.hashMaterial).not.toBe(secondPrepared.hashMaterial);
+  });
+
+  test("re-anchors edited Snapshots by prefix+suffix score and nearest-offset tie-breaker or marks unanchored [control:reader-reanchor-states]", () => {
+    const v1 = projectMarkdownToReaderText(
+      [
+        "Alpha prelude: shared sentence lives here. Alpha epilogue.",
+        "",
+        "Beta prelude: shared sentence lives here. Beta epilogue.",
+      ].join("\n"),
+    );
+
+    const betaStart = v1.plainText.lastIndexOf("shared sentence");
+    const betaAnchorRes = buildHighlightAnchor({
+      snapshotId: SNAPSHOT_V1,
+      plainText: v1.plainText,
+      startOffset: betaStart,
+      endOffset: betaStart + "shared sentence".length,
+    });
+    expect(betaAnchorRes.ok).toBe(true);
+    if (!betaAnchorRes.ok) return;
+
+    const v2Edited = projectMarkdownToReaderText(
+      [
+        "Brand new introduction shifts every character forward.",
+        "",
+        "Alpha prelude: shared sentence lives here. Alpha epilogue.",
+        "",
+        "Beta prelude: shared sentence lives here. Beta epilogue.",
+      ].join("\n"),
+    );
+
+    const reanchored = resolveHighlightAnchor(
+      v2Edited.plainText,
+      betaAnchorRes.value,
+      SNAPSHOT_V2,
+    );
+    expect(reanchored.status).toBe("reanchored");
+    if (reanchored.status === "reanchored") {
+      expect(reanchored.startOffset).toBe(
+        v2Edited.plainText.lastIndexOf("shared sentence"),
+      );
+    }
+
+    const tieText = "same token gap same token gap same token";
+    const tieAnchor = {
+      snapshotId: SNAPSHOT_V1,
+      exact: "same token",
+      prefix: "zzz",
+      suffix: "qqq",
+      startOffset: 16,
+      endOffset: 26,
+    };
+    const nearest = resolveHighlightAnchor(tieText, tieAnchor, SNAPSHOT_V2);
+    expect(nearest.status).toBe("reanchored");
+    if (nearest.status === "reanchored") {
+      expect(nearest.startOffset).toBe(15);
+    }
+
+    const removed = resolveHighlightAnchor(
+      "Completely rewritten essay with none of the original words.",
+      betaAnchorRes.value,
+      SNAPSHOT_V2,
+    );
+    expect(removed).toEqual({
+      status: "unanchored",
+      exact: "shared sentence",
+    });
+  });
+
+  test("finds every case-insensitive match across the full Document with exact UTF-16 offsets", () => {
+    const plain =
+      "Memory shapes memory. Even İstanbul MEMORY holds memory twice.";
+    const matches = findReaderMatches(plain, "memory");
+    expect(matches).toHaveLength(4);
+    for (const match of matches) {
+      expect(plain.slice(match.startOffset, match.endOffset)).toBe(match.text);
+      expect(match.text.toLowerCase()).toBe("memory");
+    }
+    expect(findReaderMatches(plain, "   ")).toEqual([]);
+  });
+
+  test("rejects non-finite and out-of-range Document progress payloads", () => {
+    expect(
+      DocumentProgressUpdateInputSchema.safeParse({
+        documentId: DOC_ID,
+        readingProgress: 0.45,
+      }).success,
+    ).toBe(true);
+    expect(
+      DocumentProgressUpdateInputSchema.safeParse({
+        documentId: DOC_ID,
+        readingProgress: Number.NaN,
+      }).success,
+    ).toBe(false);
+    expect(
+      DocumentProgressUpdateInputSchema.safeParse({
+        documentId: DOC_ID,
+        readingProgress: -0.1,
+      }).success,
+    ).toBe(false);
+    expect(
+      DocumentProgressUpdateInputSchema.safeParse({
+        documentId: DOC_ID,
+        readingProgress: 1.1,
+      }).success,
+    ).toBe(false);
+  });
+});
