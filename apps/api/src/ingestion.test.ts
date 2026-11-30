@@ -11,6 +11,7 @@ import {
 import { createInMemoryJobTransport } from "@almetia/jobs";
 import { and, eq } from "drizzle-orm";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
+import { z } from "zod";
 import { createApiApp } from "./app";
 import type { FetchLike } from "./auth/jwks";
 
@@ -331,5 +332,85 @@ describe("apps/api ingestion and triage doors [control:ingestion-idempotent]", (
       expect(combined).not.toContain("onclick");
       expect(combined).not.toContain("javascript:");
     }
+  });
+
+  test("canonicalizes saved URLs and matches an older row holding a raw utm_source URL [control:canonical-url]", async () => {
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/ing", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+    });
+
+    const seeded = await spaceDb.db
+      .insert(documents)
+      .values({
+        spaceId,
+        kind: "web",
+        title: "Legacy Raw Row",
+        canonicalUrl:
+          "https://Legacy.Example.COM/essays/canon/?utm_source=newsletter&b=2&a=1#top",
+        readingStatus: "inbox",
+        brainStatus: "none",
+        fetchStatus: "ready",
+      })
+      .returning({ id: documents.id });
+    const legacyId = seeded[0]?.id;
+    expect(legacyId).toBeDefined();
+
+    const SaveUrlRespSchema = z.object({
+      document: z.object({
+        id: z.string(),
+        canonicalUrl: z.string().nullable(),
+      }),
+      deduplicated: z.boolean(),
+    });
+
+    const canonicalSave = await app.request("/v1/documents/save-url", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        url: "https://legacy.example.com/essays/canon?a=1&b=2",
+      }),
+    });
+    expect(canonicalSave.status).toBe(200);
+    const canonicalBody = SaveUrlRespSchema.parse(await canonicalSave.json());
+    expect(canonicalBody.document.id).toBe(legacyId ?? "");
+    expect(canonicalBody.deduplicated).toBe(true);
+
+    const form1 = await app.request("/v1/documents/save-url", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        url: "https://Almetia.Example/posts/single/?utm_medium=email&z=9&a=1#frag",
+        title: "Single Document",
+      }),
+    });
+    expect(form1.status).toBe(200);
+    const body1 = SaveUrlRespSchema.parse(await form1.json());
+    expect(body1.document.canonicalUrl).toBe(
+      "https://almetia.example/posts/single?a=1&z=9",
+    );
+    expect(body1.deduplicated).toBe(false);
+
+    const form2 = await app.request("/v1/documents/save-url", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        url: "https://almetia.example/posts/single?a=1&z=9&fbclid=abc123",
+      }),
+    });
+    expect(form2.status).toBe(200);
+    const body2 = SaveUrlRespSchema.parse(await form2.json());
+    expect(body2.document.id).toBe(body1.document.id);
+    expect(body2.deduplicated).toBe(true);
   });
 });

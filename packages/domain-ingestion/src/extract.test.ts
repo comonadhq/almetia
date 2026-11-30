@@ -34,12 +34,24 @@ const SAMPLE_ARTICLE_HTML = `<!doctype html>
 </html>`;
 
 describe("@almetia/domain-ingestion", () => {
-  test("canonicalizes URLs by stripping tracking parameters, hashes, and trailing slashes", () => {
-    expect(
-      canonicalizeUrl(
+  test("canonicalizes URLs idempotently by stripping tracking parameters, hashes, and trailing slashes", () => {
+    const cases = [
+      [
         "https://Example.COM/essays/metis/?utm_source=twitter&b=2&fbclid=xyz&a=1#section",
-      ),
-    ).toBe("https://example.com/essays/metis?a=1&b=2");
+        "https://example.com/essays/metis?a=1&b=2",
+      ],
+      [
+        "https://Example.COM/essays/metis///?utm_campaign=launch&ref=hn#top",
+        "https://example.com/essays/metis",
+      ],
+      ["https://Example.COM:443/?gclid=123#frag", "https://example.com/"],
+    ] as const;
+
+    for (const [raw, expected] of cases) {
+      const once = canonicalizeUrl(raw);
+      expect(once).toBe(expected);
+      expect(canonicalizeUrl(once)).toBe(once);
+    }
   });
 
   test("extracts Markdown with code blocks, image URLs, and passage chunks via defuddle", async () => {

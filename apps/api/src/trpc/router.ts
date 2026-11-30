@@ -20,6 +20,7 @@ import {
   notes,
   spaces,
 } from "@almetia/db";
+import { canonicalizeUrl } from "@almetia/domain-ingestion";
 import { findRelatedHighlights, hybridSearch } from "@almetia/domain-retrieval";
 import { dispatchJob } from "@almetia/jobs";
 import {
@@ -35,7 +36,7 @@ import {
   TriageStateSchema,
 } from "@almetia/schemas";
 import { TRPCError } from "@trpc/server";
-import { and, desc, eq, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, isNotNull, isNull, sql } from "drizzle-orm";
 import { Effect } from "effect";
 import { z } from "zod";
 import { ALL_SCOPES, sha256Hex } from "../auth/jwks";
@@ -218,6 +219,38 @@ const RotatedInboxRowSchema = z.object({
   inbox_slug: z.string(),
   inbox_slug_rotated_at: z.string(),
 });
+
+function urlBaseKeyCandidates(canonicalUrl: string): readonly [string, string] {
+  const parsed = new URL(canonicalUrl);
+  parsed.hash = "";
+  parsed.search = "";
+  let base = parsed.toString().toLowerCase();
+  while (base.endsWith("/")) {
+    base = base.slice(0, -1);
+  }
+  const defaultPort =
+    parsed.protocol === "https:"
+      ? "443"
+      : parsed.protocol === "http:"
+        ? "80"
+        : "";
+  const withPort =
+    parsed.port.length === 0 && defaultPort.length > 0
+      ? `${parsed.protocol}//${parsed.hostname.toLowerCase()}:${defaultPort}${parsed.pathname.toLowerCase()}`.replace(
+          /\/+$/,
+          "",
+        )
+      : base;
+  return [base, withPort];
+}
+
+function tryCanonicalizeUrl(rawUrl: string): string | null {
+  try {
+    return canonicalizeUrl(rawUrl);
+  } catch {
+    return null;
+  }
+}
 
 export const appRouter = createTRPCRouter({
   space: createTRPCRouter({
@@ -658,51 +691,88 @@ export const appRouter = createTRPCRouter({
       })
       .input(SaveUrlInputSchema)
       .mutation(async ({ ctx, input }) => {
+        const canonicalUrl = tryCanonicalizeUrl(input.url);
+        if (canonicalUrl === null) {
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message: "Invalid URL",
+          });
+        }
+        const [baseKey, baseKeyWithDefaultPort] =
+          urlBaseKeyCandidates(canonicalUrl);
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const inserted = await runDomainEffect(
           withSpaceTxEffect(
             { userId: ctx.principal.userId, role: "authenticated" },
             (tx) =>
               Effect.promise(async () => {
+                const selectFields = {
+                  id: documents.id,
+                  spaceId: documents.spaceId,
+                  title: documents.title,
+                  canonicalUrl: documents.canonicalUrl,
+                  readingStatus: documents.readingStatus,
+                  brainStatus: documents.brainStatus,
+                  fetchStatus: documents.fetchStatus,
+                };
+                const exactRows = await tx
+                  .select(selectFields)
+                  .from(documents)
+                  .where(
+                    and(
+                      eq(documents.spaceId, ctx.principal.spaceId),
+                      eq(documents.canonicalUrl, canonicalUrl),
+                      isNull(documents.deletedAt),
+                    ),
+                  )
+                  .limit(1);
+                if (exactRows[0] !== undefined) {
+                  return { document: exactRows[0], deduplicated: true };
+                }
+
+                const legacyCandidates = await tx
+                  .select(selectFields)
+                  .from(documents)
+                  .where(
+                    and(
+                      eq(documents.spaceId, ctx.principal.spaceId),
+                      isNotNull(documents.canonicalUrl),
+                      isNull(documents.deletedAt),
+                      sql`rtrim(lower(split_part(split_part(${documents.canonicalUrl}, '#', 1), '?', 1)), '/') in (${baseKey}, ${baseKeyWithDefaultPort})`,
+                    ),
+                  );
+                const legacyMatch = legacyCandidates.find(
+                  (row) =>
+                    row.canonicalUrl !== null &&
+                    tryCanonicalizeUrl(row.canonicalUrl) === canonicalUrl,
+                );
+                if (legacyMatch !== undefined) {
+                  return { document: legacyMatch, deduplicated: true };
+                }
+
                 const insertedRows = await tx
                   .insert(documents)
                   .values({
                     spaceId: ctx.principal.spaceId,
                     kind: "web",
-                    title: input.title ?? input.url,
-                    canonicalUrl: input.url,
+                    title: input.title ?? canonicalUrl,
+                    canonicalUrl,
                     readingStatus: input.readingStatus,
                     brainStatus: "none",
                     fetchStatus: "pending",
                   })
                   .onConflictDoNothing()
-                  .returning({
-                    id: documents.id,
-                    spaceId: documents.spaceId,
-                    title: documents.title,
-                    canonicalUrl: documents.canonicalUrl,
-                    readingStatus: documents.readingStatus,
-                    brainStatus: documents.brainStatus,
-                    fetchStatus: documents.fetchStatus,
-                  });
+                  .returning(selectFields);
                 if (insertedRows[0] !== undefined) {
                   return { document: insertedRows[0], deduplicated: false };
                 }
                 const existingRows = await tx
-                  .select({
-                    id: documents.id,
-                    spaceId: documents.spaceId,
-                    title: documents.title,
-                    canonicalUrl: documents.canonicalUrl,
-                    readingStatus: documents.readingStatus,
-                    brainStatus: documents.brainStatus,
-                    fetchStatus: documents.fetchStatus,
-                  })
+                  .select(selectFields)
                   .from(documents)
                   .where(
                     and(
                       eq(documents.spaceId, ctx.principal.spaceId),
-                      eq(documents.canonicalUrl, input.url),
+                      eq(documents.canonicalUrl, canonicalUrl),
                       isNull(documents.deletedAt),
                     ),
                   )
