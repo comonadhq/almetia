@@ -181,7 +181,35 @@ function sqlRowToDetail(row: SqlCaptureRow): CaptureEventDetail {
   };
 }
 
-function drizzleRowToSummary(row: CaptureEventsRow): CaptureEventSummary {
+const CAPTURE_SUMMARY_COLUMNS = {
+  id: captureEvents.id,
+  spaceId: captureEvents.spaceId,
+  provider: captureEvents.provider,
+  idempotencyKey: captureEvents.idempotencyKey,
+  state: captureEvents.state,
+  destinationProjectId: captureEvents.destinationProjectId,
+  fallbackToInbox: captureEvents.fallbackToInbox,
+  resolvedToInbox: captureEvents.resolvedToInbox,
+  resultDocumentId: captureEvents.resultDocumentId,
+  resultHighlightId: captureEvents.resultHighlightId,
+  resultNoteId: captureEvents.resultNoteId,
+  errorCode: captureEvents.errorCode,
+  errorMessage: captureEvents.errorMessage,
+  retryCount: captureEvents.retryCount,
+  payloadPurgedAt: captureEvents.payloadPurgedAt,
+  syncSeq: captureEvents.syncSeq,
+  syncXid: captureEvents.syncXid,
+  createdAt: captureEvents.createdAt,
+  updatedAt: captureEvents.updatedAt,
+  completedAt: captureEvents.completedAt,
+};
+
+type CaptureSummaryRow = Pick<
+  CaptureEventsRow,
+  keyof typeof CAPTURE_SUMMARY_COLUMNS
+>;
+
+function drizzleRowToSummary(row: CaptureSummaryRow): CaptureEventSummary {
   const provider = CaptureProviderSchema.parse(row.provider);
   const state = CaptureEventStateSchema.parse(row.state);
   return {
@@ -533,7 +561,7 @@ export async function listCaptureEvents(
   }
 
   const rows = await tx
-    .select()
+    .select(CAPTURE_SUMMARY_COLUMNS)
     .from(captureEvents)
     .where(and(...conditions))
     .orderBy(desc(captureEvents.updatedAt), desc(captureEvents.id))

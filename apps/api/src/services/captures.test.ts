@@ -380,4 +380,43 @@ describe("Capture Events service", () => {
       .where(eq(projectItems.projectId, deletedProjectId));
     expect(memberships).toHaveLength(0);
   });
+
+  test("listCaptureEvents projects only summary columns and excludes raw payload JSONB", async () => {
+    await recordCaptureEvent(
+      spaceDb,
+      { userId: USER_A, spaceId },
+      {
+        provider: "web_clip",
+        idempotencyKey: `summary-proj-${Date.now()}`,
+        payload: { kind: "web_clip", url: "https://example.com/big-payload" },
+      },
+    );
+    let selectedFields: unknown = "not-called";
+    const rows = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_A, role: "authenticated" },
+      async (tx) => {
+        const observedTx = new Proxy(tx, {
+          get(target, prop, receiver) {
+            if (prop === "select") {
+              return (...args: unknown[]) => {
+                selectedFields = args[0];
+                return Reflect.apply(target.select, target, args);
+              };
+            }
+            return Reflect.get(target, prop, receiver);
+          },
+        });
+        return listCaptureEvents(observedTx, spaceId, { limit: 20 });
+      },
+    );
+    expect(rows.length).toBeGreaterThan(0);
+    expect(typeof selectedFields).toBe("object");
+    expect(selectedFields).not.toBeNull();
+    if (typeof selectedFields === "object" && selectedFields !== null) {
+      expect("payload" in selectedFields).toBe(false);
+      expect("id" in selectedFields).toBe(true);
+      expect("state" in selectedFields).toBe(true);
+    }
+  });
 });
