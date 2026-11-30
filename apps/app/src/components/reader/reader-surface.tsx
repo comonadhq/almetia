@@ -285,9 +285,19 @@ export function ReaderSurface({
     };
   }, [captureCurrentSelection]);
 
+  const activeMatch =
+    activeMatchIndex >= 0 ? findMatches[activeMatchIndex] : undefined;
+  const activeMatchStart = activeMatch?.startOffset ?? null;
+  const activeMatchEnd = activeMatch?.endOffset ?? null;
+
   useEffect(() => {
     const proseEl = proseRef.current;
-    if (proseEl === null || activeMatchIndex < 0 || findMatches.length === 0) {
+    if (
+      proseEl === null ||
+      activeMatchIndex < 0 ||
+      activeMatchStart === null ||
+      activeMatchEnd === null
+    ) {
       return;
     }
     const matchNode = proseEl.querySelector(
@@ -299,7 +309,7 @@ export function ReaderSurface({
     ) {
       matchNode.scrollIntoView({ block: "center" });
     }
-  }, [activeMatchIndex, findMatches.length]);
+  }, [activeMatchEnd, activeMatchIndex, activeMatchStart]);
 
   useEffect(() => {
     const proseEl = proseRef.current;

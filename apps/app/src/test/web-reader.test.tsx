@@ -684,4 +684,79 @@ describe("Web Reader mounted behavior", () => {
       { timeout: 1500 },
     );
   });
+
+  test("scrolls to the updated Find result when a new query keeps the same match count", async () => {
+    const user = userEvent.setup();
+    const scrolledTexts: string[] = [];
+    const originalScrollIntoView = HTMLElement.prototype.scrollIntoView;
+    HTMLElement.prototype.scrollIntoView = function (this: HTMLElement) {
+      scrolledTexts.push(this.textContent ?? "");
+    };
+
+    try {
+      testNavigation.params = { id: DOC_A_ID };
+      installFetchMock((url) => {
+        if (url.includes("/trpc/documents.get")) {
+          return trpcOk({
+            document: {
+              id: DOC_A_ID,
+              spaceId: "99999999-9999-4999-8999-999999999999",
+              kind: "web",
+              title: "Systems Memory",
+              author: null,
+              canonicalUrl: null,
+              readingStatus: "inbox",
+              brainStatus: "none",
+              fetchStatus: "ready",
+              readingProgress: 0,
+              createdAt: "2026-11-30T10:00:00.000Z",
+              updatedAt: "2026-11-30T10:00:00.000Z",
+            },
+            snapshot: {
+              id: SNAP_A_V2,
+              markdownContent: MARKDOWN_A,
+              extractedWith: "defuddle",
+              capturedAt: "2026-11-30T10:00:00.000Z",
+            },
+            highlights: [],
+            projectIds: [],
+            projects: [],
+          });
+        }
+        if (url.includes("/trpc/projects.list"))
+          return trpcOk({ projects: [] });
+        if (url.includes("/trpc/brain.relatedHighlights")) {
+          return trpcOk({ documentId: DOC_A_ID, related: [] });
+        }
+        return trpcOk({});
+      });
+
+      render(<DocumentReaderPage />);
+      await waitFor(() => {
+        expect(
+          screen.getByRole("button", { name: "Find in Document" }),
+        ).toBeTruthy();
+      });
+
+      await user.click(
+        screen.getByRole("button", { name: "Find in Document" }),
+      );
+      const findInput = screen.getByRole("textbox", {
+        name: "Search passage text",
+      });
+      await user.type(findInput, "Alpha");
+      await waitFor(() => {
+        expect(screen.getByText("1 / 1")).toBeTruthy();
+        expect(scrolledTexts).toContain("Alpha");
+      });
+
+      fireEvent.change(findInput, { target: { value: "devices" } });
+      await waitFor(() => {
+        expect(screen.getByText("1 / 1")).toBeTruthy();
+        expect(scrolledTexts).toContain("devices");
+      });
+    } finally {
+      HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
+    }
+  });
 });
