@@ -390,16 +390,48 @@ function HighlightCard({
   );
 }
 
+function TargetConflictAlert({
+  conflict,
+  onOpenExisting,
+}: {
+  readonly conflict: TargetConflictInfo;
+  readonly onOpenExisting: (highlightId: string) => void;
+}) {
+  return (
+    <div
+      role="alert"
+      className="flex flex-col gap-2 rounded-material-base bg-destructive-surface px-3.5 py-3 text-sm text-destructive sm:flex-row sm:items-center sm:justify-between"
+    >
+      <div className="flex items-start gap-2">
+        <AlertCircle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+        <span>{conflict.message}</span>
+      </div>
+      <Link
+        href={`/highlights?edit=${encodeURIComponent(conflict.existingHighlightId)}`}
+        onClick={(event) => {
+          event.preventDefault();
+          onOpenExisting(conflict.existingHighlightId);
+        }}
+        className="shrink-0 font-medium underline underline-offset-4 hover:opacity-80"
+      >
+        Edit existing Highlight
+      </Link>
+    </div>
+  );
+}
+
 function EditStandaloneDialog({
   highlight,
   open,
   onOpenChange,
   onSaved,
+  onOpenExisting,
 }: {
   readonly highlight: HighlightItem | null;
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
   readonly onSaved: () => Promise<void>;
+  readonly onOpenExisting: (highlightId: string) => void;
 }) {
   const [draft, setDraft] = useState<StandaloneDraft>(() =>
     highlight !== null ? draftFromHighlight(highlight) : EMPTY_DRAFT,
@@ -456,16 +488,10 @@ function EditStandaloneDialog({
           className="flex flex-col gap-3"
         >
           {conflict !== null ? (
-            <div
-              role="alert"
-              className="flex items-start gap-2 rounded-material-base bg-destructive-surface px-3 py-2.5 text-sm text-destructive"
-            >
-              <AlertCircle
-                className="mt-0.5 size-4 shrink-0"
-                aria-hidden="true"
-              />
-              <span>{conflict.message}</span>
-            </div>
+            <TargetConflictAlert
+              conflict={conflict}
+              onOpenExisting={onOpenExisting}
+            />
           ) : null}
 
           <StandaloneHighlightFields
@@ -632,28 +658,10 @@ function StandaloneCaptureCard({
         <CardContent>
           <form onSubmit={onSubmit} className="flex flex-col gap-4">
             {conflict !== null ? (
-              <div
-                role="alert"
-                className="flex flex-col gap-2 rounded-material-base bg-destructive-surface px-3.5 py-3 text-sm text-destructive sm:flex-row sm:items-center sm:justify-between"
-              >
-                <div className="flex items-start gap-2">
-                  <AlertCircle
-                    className="mt-0.5 size-4 shrink-0"
-                    aria-hidden="true"
-                  />
-                  <span>{conflict.message}</span>
-                </div>
-                <Link
-                  href={`/highlights?edit=${encodeURIComponent(conflict.existingHighlightId)}`}
-                  onClick={(event) => {
-                    event.preventDefault();
-                    onOpenExisting(conflict.existingHighlightId);
-                  }}
-                  className="shrink-0 font-medium underline underline-offset-4 hover:opacity-80"
-                >
-                  Edit existing Highlight
-                </Link>
-              </div>
+              <TargetConflictAlert
+                conflict={conflict}
+                onOpenExisting={onOpenExisting}
+              />
             ) : null}
 
             <StandaloneHighlightFields
@@ -1075,6 +1083,7 @@ export default function HighlightsPage() {
           setEditDialogOpen(nextOpen);
         }}
         onSaved={() => loadHighlightsForView(activeViewKey)}
+        onOpenExisting={(id) => void openEditById(id)}
       />
 
       <AssignHighlightProjectDialog

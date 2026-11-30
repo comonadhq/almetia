@@ -459,4 +459,68 @@ describe("B07 portal M2 regression guards", () => {
       screen.queryByRole("dialog", { name: "Edit Standalone Highlight" }),
     ).toBeNull();
   });
+
+  test("EditStandaloneDialog renders an edit recovery link on 409 target_conflict", async () => {
+    const user = userEvent.setup();
+    const hlA = makeStandaloneHighlight(
+      "40000000-0000-4000-8000-000000000301",
+      "First standalone passage",
+    );
+    const hlB = makeStandaloneHighlight(
+      "40000000-0000-4000-8000-000000000302",
+      "Second standalone passage",
+    );
+
+    installFetchMock((url) => {
+      if (url.includes("/trpc/projects.list")) {
+        return trpcOk({ projects: [] });
+      }
+      if (url.includes("/trpc/highlights.list")) {
+        return trpcOk({ highlights: [hlA, hlB] });
+      }
+      if (url.includes("/trpc/highlights.updateStandalone")) {
+        return trpcConflict("Conflicting highlight text", hlB.id);
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+
+    const { default: HighlightsPage } =
+      await import("../app/(portal)/highlights/page");
+    render(<HighlightsPage />);
+
+    await screen.findByText("First standalone passage");
+    const editButtons = screen.getAllByRole("button", { name: "Edit" });
+    const firstEditButton = editButtons[0];
+    if (firstEditButton === undefined) {
+      throw new Error("Expected first Edit button");
+    }
+    await user.click(firstEditButton);
+
+    const dialog = await screen.findByRole("dialog", {
+      name: "Edit Standalone Highlight",
+    });
+    const dialogTextarea = within(dialog).getByRole("textbox", {
+      name: "Passage text",
+    });
+    await user.clear(dialogTextarea);
+    await user.type(dialogTextarea, hlB.text);
+    await user.click(
+      within(dialog).getByRole("button", { name: "Save changes" }),
+    );
+
+    const recoveryLink = await within(dialog).findByRole("link", {
+      name: "Edit existing Highlight",
+    });
+    expect(recoveryLink.getAttribute("href")).toBe(
+      `/highlights?edit=${encodeURIComponent(hlB.id)}`,
+    );
+    await user.click(recoveryLink);
+
+    const switchedDialog = await screen.findByRole("dialog", {
+      name: "Edit Standalone Highlight",
+    });
+    expect(
+      within(switchedDialog).getByRole("textbox", { name: "Passage text" }),
+    ).toHaveProperty("value", hlB.text);
+  });
 });
