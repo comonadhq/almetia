@@ -241,6 +241,18 @@ export function isBlockedIpAddress(address: string): boolean {
   return true;
 }
 
+function validatedAddressKey(record: ResolvedAddress): string {
+  const ipv4 = parseIpv4(record.address.trim());
+  if (ipv4 !== null) {
+    return `4:${String(ipv4)}`;
+  }
+  const ipv6 = parseIpv6(record.address);
+  if (ipv6 !== null) {
+    return `6:${ipv6.join(":")}`;
+  }
+  return `${String(record.family)}:${record.address.trim().toLowerCase()}`;
+}
+
 function normalizeBareHostname(rawHostname: string): string {
   let host = rawHostname.trim().toLowerCase();
   if (host.startsWith("[") && host.endsWith("]")) {
@@ -294,8 +306,7 @@ interface CheckedTarget {
   readonly protocol: "http:" | "https:";
   readonly hostname: string;
   readonly port: number;
-  readonly address: string;
-  readonly family: 4 | 6;
+  readonly addresses: readonly [ResolvedAddress, ...ResolvedAddress[]];
 }
 
 function parseHttpUrl(rawUrl: string):
@@ -410,8 +421,7 @@ async function resolveAndValidateTarget(
         protocol: syncCheck.protocol,
         hostname: syncCheck.hostname,
         port: syncCheck.port,
-        address: syncCheck.literal.address,
-        family: syncCheck.literal.family,
+        addresses: [syncCheck.literal],
       },
     };
   }
@@ -436,6 +446,8 @@ async function resolveAndValidateTarget(
     };
   }
 
+  const validatedAddresses: ResolvedAddress[] = [];
+  const seenAddresses = new Set<string>();
   for (const record of addresses) {
     if (isBlockedIpAddress(record.address)) {
       return {
@@ -444,9 +456,14 @@ async function resolveAndValidateTarget(
         reason: `Blocked resolved address: ${record.address}`,
       };
     }
+    const key = validatedAddressKey(record);
+    if (!seenAddresses.has(key)) {
+      seenAddresses.add(key);
+      validatedAddresses.push(record);
+    }
   }
 
-  const first = addresses[0];
+  const [first, ...rest] = validatedAddresses;
   if (first === undefined) {
     return {
       ok: false,
@@ -462,8 +479,7 @@ async function resolveAndValidateTarget(
       protocol: syncCheck.protocol,
       hostname: syncCheck.hostname,
       port: syncCheck.port,
-      address: first.address,
-      family: first.family,
+      addresses: [first, ...rest],
     },
   };
 }
@@ -575,16 +591,53 @@ interface SingleHopResult {
   readonly body: string;
 }
 
-function sendPinnedRequest(
+type SingleAttemptOutcome =
+  | { readonly ok: true; readonly result: SingleHopResult }
+  | {
+      readonly ok: false;
+      readonly kind: "connect_failed" | "request_failed";
+      readonly error: FetchFailed;
+    };
+
+function sendPinnedRequestAttempt(
   target: CheckedTarget,
+  resolved: ResolvedAddress,
   connectFn: PinnedSocketConnectFn,
   maxBytes: number,
-  timeoutMs: number,
-): Promise<SingleHopResult> {
-  return new Promise((resolve, reject) => {
+  remainingMs: number,
+  totalTimeoutMs: number,
+  connectTimeoutMs: number | undefined,
+): Promise<SingleAttemptOutcome> {
+  return new Promise((resolve) => {
     let settled = false;
+    let connected = false;
+    let responseReceived = false;
+    let activeSocket: Duplex | undefined;
     let activeRes: http.IncomingMessage | undefined;
+    let req: http.ClientRequest | undefined;
+    let overallTimer: ReturnType<typeof setTimeout> | undefined;
+    let connectTimer: ReturnType<typeof setTimeout> | undefined;
     const activeStreams: Transform[] = [];
+
+    const clearConnectTimer = () => {
+      if (connectTimer !== undefined) {
+        clearTimeout(connectTimer);
+        connectTimer = undefined;
+      }
+    };
+
+    const clearTimers = () => {
+      clearConnectTimer();
+      if (overallTimer !== undefined) {
+        clearTimeout(overallTimer);
+        overallTimer = undefined;
+      }
+    };
+
+    const markConnected = () => {
+      connected = true;
+      clearConnectTimer();
+    };
 
     const destroyAll = () => {
       for (const stream of activeStreams) {
@@ -595,28 +648,34 @@ function sendPinnedRequest(
       if (activeRes !== undefined && !activeRes.destroyed) {
         activeRes.destroy();
       }
-      if (!req.destroyed) {
+      if (req !== undefined && !req.destroyed) {
         req.destroy();
+      }
+      if (activeSocket !== undefined && !activeSocket.destroyed) {
+        activeSocket.destroy();
       }
     };
 
-    const finishError = (error: FetchFailed) => {
+    const finishFailure = (
+      kind: "connect_failed" | "request_failed",
+      error: FetchFailed,
+    ) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      clearTimers();
       destroyAll();
-      reject(error);
+      resolve({ ok: false, kind, error });
     };
     const finishOk = (result: SingleHopResult) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
-      resolve(result);
+      clearTimers();
+      resolve({ ok: true, result });
     };
 
     const requestOptions = {
       protocol: target.protocol,
-      hostname: target.address,
+      hostname: resolved.address,
       port: target.port,
       path: `${target.url.pathname}${target.url.search}`,
       method: "GET",
@@ -627,17 +686,23 @@ function sendPinnedRequest(
         "accept-encoding": "gzip, deflate, br",
         connection: "close",
       },
-      createConnection: () =>
-        connectFn({
+      createConnection: () => {
+        const socket = connectFn({
           protocol: target.protocol,
           hostname: target.hostname,
           port: target.port,
-          address: target.address,
-          family: target.family,
-        }),
+          address: resolved.address,
+          family: resolved.family,
+        });
+        activeSocket = socket;
+        socket.once("connect", markConnected);
+        return socket;
+      },
     };
 
     const handleResponse = (res: http.IncomingMessage) => {
+      responseReceived = true;
+      clearConnectTimer();
       activeRes = res;
       const statusCode = res.statusCode ?? 0;
       const rawLocation = res.headers.location;
@@ -655,7 +720,8 @@ function sendPinnedRequest(
       }
 
       if (statusCode < 200 || statusCode >= 300) {
-        finishError(
+        finishFailure(
+          "request_failed",
           new FetchFailed({
             url: target.url.toString(),
             code: "http_error",
@@ -670,7 +736,8 @@ function sendPinnedRequest(
       if (typeof contentLengthHeader === "string") {
         const declared = Number(contentLengthHeader);
         if (Number.isFinite(declared) && declared > maxBytes) {
-          finishError(
+          finishFailure(
+            "request_failed",
             new FetchFailed({
               url: target.url.toString(),
               code: "body_too_large",
@@ -686,7 +753,8 @@ function sendPinnedRequest(
         res.headers["content-encoding"],
       );
       if (!parsedEncodings.ok) {
-        finishError(
+        finishFailure(
+          "request_failed",
           new FetchFailed({
             url: target.url.toString(),
             code: "extract_error",
@@ -698,7 +766,8 @@ function sendPinnedRequest(
       }
 
       const abortOversized = () => {
-        finishError(
+        finishFailure(
+          "request_failed",
           new FetchFailed({
             url: target.url.toString(),
             code: "body_too_large",
@@ -717,7 +786,8 @@ function sendPinnedRequest(
       }
 
       res.on("error", (err) => {
-        finishError(
+        finishFailure(
+          "request_failed",
           new FetchFailed({
             url: target.url.toString(),
             code: "network_error",
@@ -733,7 +803,8 @@ function sendPinnedRequest(
             abortOversized();
             return;
           }
-          finishError(
+          finishFailure(
+            "request_failed",
             new FetchFailed({
               url: target.url.toString(),
               code: "network_error",
@@ -769,24 +840,61 @@ function sendPinnedRequest(
       });
     };
 
-    const req =
-      target.protocol === "https:"
-        ? https.request(requestOptions, handleResponse)
-        : http.request(requestOptions, handleResponse);
+    try {
+      req =
+        target.protocol === "https:"
+          ? https.request(requestOptions, handleResponse)
+          : http.request(requestOptions, handleResponse);
+    } catch (err) {
+      finishFailure(
+        err instanceof FetchFailed ? "request_failed" : "connect_failed",
+        err instanceof FetchFailed
+          ? err
+          : new FetchFailed({
+              url: target.url.toString(),
+              code: "network_error",
+              reason: err instanceof Error ? err.message : "Connection failed",
+              retryable: true,
+            }),
+      );
+      return;
+    }
 
-    const timer = setTimeout(() => {
-      finishError(
+    overallTimer = setTimeout(() => {
+      finishFailure(
+        "request_failed",
         new FetchFailed({
           url: target.url.toString(),
           code: "network_error",
-          reason: `Request timed out after ${String(timeoutMs)}ms`,
+          reason: `Request timed out after ${String(totalTimeoutMs)}ms`,
           retryable: true,
         }),
       );
-    }, timeoutMs);
+    }, remainingMs);
+
+    if (
+      !connected &&
+      !responseReceived &&
+      connectTimeoutMs !== undefined &&
+      connectTimeoutMs < remainingMs
+    ) {
+      connectTimer = setTimeout(() => {
+        if (connected || responseReceived) return;
+        finishFailure(
+          "connect_failed",
+          new FetchFailed({
+            url: target.url.toString(),
+            code: "network_error",
+            reason: `Connection timed out after ${String(connectTimeoutMs)}ms`,
+            retryable: true,
+          }),
+        );
+      }, connectTimeoutMs);
+    }
 
     req.on("error", (err) => {
-      finishError(
+      finishFailure(
+        connected || responseReceived ? "request_failed" : "connect_failed",
         new FetchFailed({
           url: target.url.toString(),
           code: "network_error",
@@ -796,8 +904,92 @@ function sendPinnedRequest(
       );
     });
 
-    req.end();
+    try {
+      req.end();
+    } catch (err) {
+      finishFailure(
+        connected || responseReceived || err instanceof FetchFailed
+          ? "request_failed"
+          : "connect_failed",
+        err instanceof FetchFailed
+          ? err
+          : new FetchFailed({
+              url: target.url.toString(),
+              code: "network_error",
+              reason: err instanceof Error ? err.message : "Connection failed",
+              retryable: true,
+            }),
+      );
+    }
   });
+}
+
+async function sendPinnedRequest(
+  target: CheckedTarget,
+  connectFn: PinnedSocketConnectFn,
+  maxBytes: number,
+  deadlineMs: number,
+  totalTimeoutMs: number,
+): Promise<SingleHopResult> {
+  let lastError: FetchFailed | undefined;
+  const totalAddresses = target.addresses.length;
+
+  for (let idx = 0; idx < totalAddresses; idx += 1) {
+    const resolved = target.addresses[idx];
+    if (resolved === undefined) continue;
+
+    const remainingMs = deadlineMs - Date.now();
+    if (remainingMs <= 0) {
+      throw new FetchFailed({
+        url: target.url.toString(),
+        code: "network_error",
+        reason: `Request timed out after ${String(totalTimeoutMs)}ms`,
+        retryable: true,
+      });
+    }
+
+    const remainingAddresses = totalAddresses - idx;
+    const connectTimeoutMs =
+      remainingAddresses > 1
+        ? Math.max(1, Math.floor(remainingMs / remainingAddresses))
+        : undefined;
+
+    const attempt = await sendPinnedRequestAttempt(
+      target,
+      resolved,
+      connectFn,
+      maxBytes,
+      remainingMs,
+      totalTimeoutMs,
+      connectTimeoutMs,
+    );
+
+    if (attempt.ok) {
+      return attempt.result;
+    }
+
+    switch (attempt.kind) {
+      case "request_failed":
+        throw attempt.error;
+      case "connect_failed":
+        lastError = attempt.error;
+        break;
+      default: {
+        const unhandled: never = attempt.kind;
+        return unhandled;
+      }
+    }
+  }
+
+  throw (
+    lastError ??
+    new FetchFailed({
+      url: target.url.toString(),
+      code: "network_error",
+      reason: "Failed to connect to any validated address",
+      retryable: true,
+    })
+  );
 }
 
 export interface GuardedFetchOptions {
@@ -818,6 +1010,7 @@ async function fetchGuardedHtml(
   const maxBytes = options.maxBytes ?? MAX_FETCH_BODY_BYTES;
   const maxRedirects = options.maxRedirects ?? MAX_FETCH_REDIRECTS;
   const timeoutMs = options.timeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS;
+  const deadlineMs = Date.now() + timeoutMs;
 
   let currentUrl = initialUrl;
   for (let redirects = 0; redirects <= maxRedirects; redirects += 1) {
@@ -849,6 +1042,7 @@ async function fetchGuardedHtml(
       validated.target,
       connectFn,
       maxBytes,
+      deadlineMs,
       timeoutMs,
     );
 
