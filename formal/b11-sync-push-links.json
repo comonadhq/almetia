@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "specs": ["formal/b11-sync-push-contract.md"],
+  "tests": ["tooling/e2e/pilot-m3/sync-push.test.ts"],
+  "links": [
+    {
+      "criterion": "B11-IDEM-1",
+      "controls": ["sync-push-idempotent"]
+    },
+    {
+      "criterion": "B11-SCOPE-1",
+      "controls": ["sync-push-scopes"]
+    },
+    {
+      "criterion": "B11-CONFLICT-1",
+      "controls": ["sync-push-conflicts"]
+    },
+    {
+      "criterion": "B11-CAPTURE-1",
+      "controls": ["sync-pull-captures"]
+    },
+    {
+      "criterion": "B11-SQLITE-1",
+      "controls": ["sqlite-push-outbox"]
+    }
+  ],
+  "exemptions": []
+}
