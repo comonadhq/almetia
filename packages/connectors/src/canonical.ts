@@ -18,6 +18,8 @@ export interface CanonicalHighlight {
   readonly highlightedAt: string | null;
 }
 
+export type CanonicalContentFormat = "html" | "text";
+
 export interface CanonicalDocument {
   readonly externalId: string | null;
   readonly kind: DocumentKind;
@@ -28,6 +30,7 @@ export interface CanonicalDocument {
   readonly readingStatus: TriageState;
   readonly brainStatus: BrainState;
   readonly htmlContent: string | null;
+  readonly contentFormat?: CanonicalContentFormat;
   readonly tags: readonly string[];
   readonly highlights: readonly CanonicalHighlight[];
 }

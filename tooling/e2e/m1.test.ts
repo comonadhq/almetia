@@ -10,6 +10,7 @@ import {
 } from "@almetia/desktop/companion";
 import { FakeAiLayer } from "@almetia/domain-ai";
 import { WebFetchService } from "@almetia/domain-ingestion";
+import { createInMemoryJobTransport } from "@almetia/jobs";
 import { createLocalSpaceStore, openAutoSqlite } from "@almetia/sqlite-sync";
 import { runCacheAndEnrichPipeline } from "@almetia/tasks/documents";
 import { Layer } from "effect";
@@ -118,6 +119,7 @@ describe("Almetia M1 End-to-End Journey", () => {
     const apiApp = createApiApp({
       spaceDb,
       jwks: { jwksUrl: "https://jwks.local/m1", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
     });
 
     // 1. Idempotent Readwise import

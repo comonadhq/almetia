@@ -30,6 +30,7 @@ import {
   createApiClient,
   type DocumentItem,
   fetchTriageQueue,
+  retryDocumentCache,
   saveUrl,
   triageDocument,
 } from "@/lib/api";
@@ -59,6 +60,7 @@ export default function TriageQueuePage() {
   const [urlInput, setUrlInput] = useState("");
   const [titleInput, setTitleInput] = useState("");
   const [saving, setSaving] = useState(false);
+  const [retryingId, setRetryingId] = useState<string | null>(null);
 
   const loadQueue = useCallback(async (tab: TriageState) => {
     setLoading(true);
@@ -118,6 +120,20 @@ export default function TriageQueuePage() {
       await loadQueue(activeTab);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to update triage");
+    }
+  }
+
+  async function handleRetryCache(documentId: string) {
+    setRetryingId(documentId);
+    setError(null);
+    try {
+      const client = createApiClient();
+      await retryDocumentCache(client, documentId);
+      await loadQueue(activeTab);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to retry cache");
+    } finally {
+      setRetryingId(null);
     }
   }
 
@@ -237,6 +253,11 @@ export default function TriageQueuePage() {
                           <div className="mt-1 flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
                             {doc.author ? <span>{doc.author}</span> : null}
                             <span>Cache: {doc.fetchStatus}</span>
+                            {doc.fetchStatus === "failed" && doc.fetchError ? (
+                              <span className="text-destructive">
+                                Reason: {doc.fetchError}
+                              </span>
+                            ) : null}
                             {doc.canonicalUrl ? (
                               <a
                                 href={doc.canonicalUrl}
@@ -252,6 +273,22 @@ export default function TriageQueuePage() {
                         </div>
 
                         <div className="flex flex-wrap items-center gap-2">
+                          {doc.fetchStatus === "failed" &&
+                          doc.fetchError !== "blocked_target" ? (
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              disabled={retryingId === doc.id}
+                              onClick={() => void handleRetryCache(doc.id)}
+                            >
+                              <RefreshCw className="size-3.5" />
+                              <span>
+                                {retryingId === doc.id
+                                  ? "Retrying..."
+                                  : "Retry cache"}
+                              </span>
+                            </Button>
+                          ) : null}
                           {doc.readingStatus !== "later" ? (
                             <Button
                               size="sm"

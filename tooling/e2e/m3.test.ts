@@ -2,6 +2,7 @@ import { createHmac } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createApiApp } from "@almetia/api";
 import { bootSpaceDb, type SpaceDb, spaces } from "@almetia/db";
+import { createInMemoryJobTransport } from "@almetia/jobs";
 import { GhostreaderResponseSchema } from "@almetia/schemas";
 import { eq } from "drizzle-orm";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
@@ -95,6 +96,7 @@ describe("Almetia M3 Deep Second Brain End-to-End Journey", () => {
     const apiApp = createApiApp({
       spaceDb,
       jwks: { jwksUrl: "https://jwks.local/m3", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
       resendWebhookSecret: WEBHOOK_SECRET,
     });
 

@@ -1,6 +1,86 @@
 import { createHash } from "node:crypto";
+import { lookup as dnsLookup } from "node:dns/promises";
+import http from "node:http";
+import https from "node:https";
+import net from "node:net";
+import { type Duplex, Transform } from "node:stream";
+import tls from "node:tls";
+import zlib from "node:zlib";
 import { Defuddle } from "defuddle/node";
 import { Context, Data, Effect, Layer } from "effect";
+import { parseHTML } from "linkedom";
+
+export const MAX_FETCH_BODY_BYTES = 5 * 1024 * 1024;
+export const MAX_FETCH_REDIRECTS = 5;
+export const DEFAULT_FETCH_TIMEOUT_MS = 15_000;
+
+export type FetchStatus = "pending" | "fetching" | "ready" | "failed";
+export type DocumentId = string;
+export type RawUrl = string;
+export type SafeUrl = string;
+export type PageHtml = string;
+
+export interface CacheUrl {
+  readonly spaceId: string;
+  readonly documentId: DocumentId;
+  readonly url: string;
+}
+
+export type FetchSettled =
+  | {
+      readonly status: "ready";
+      readonly documentId: DocumentId;
+      readonly snapshotId: string;
+    }
+  | {
+      readonly status: "failed";
+      readonly documentId: DocumentId;
+      readonly error: string;
+      readonly attempts: number;
+    };
+
+export type FetchErrorCode =
+  | "blocked_target"
+  | "dns_lookup_failed"
+  | "body_too_large"
+  | "too_many_redirects"
+  | "invalid_redirect"
+  | "http_error"
+  | "network_error"
+  | "extract_error"
+  | "stalled";
+
+export class BlockedTarget extends Data.TaggedError("BlockedTarget")<{
+  readonly url: string;
+  readonly code: "blocked_target";
+  readonly reason: string;
+}> {}
+
+export class FetchFailed extends Data.TaggedError("FetchFailed")<{
+  readonly url: string;
+  readonly code: FetchErrorCode;
+  readonly reason: string;
+  readonly retryable: boolean;
+}> {}
+
+export interface ResolvedAddress {
+  readonly address: string;
+  readonly family: 4 | 6;
+}
+
+export type DnsLookupFn = (
+  hostname: string,
+) => Promise<readonly ResolvedAddress[]>;
+
+export interface PinnedSocketTarget {
+  readonly protocol: "http:" | "https:";
+  readonly hostname: string;
+  readonly port: number;
+  readonly address: string;
+  readonly family: 4 | 6;
+}
+
+export type PinnedSocketConnectFn = (target: PinnedSocketTarget) => Duplex;
 
 const STRIP_QUERY_PARAMS = new Set([
   "fbclid",
@@ -26,16 +106,993 @@ export function canonicalizeUrl(raw: string): string {
     }
   }
   url.searchParams.sort();
-  if (url.pathname.length > 1 && url.pathname.endsWith("/")) {
+  while (url.pathname.length > 1 && url.pathname.endsWith("/")) {
     url.pathname = url.pathname.slice(0, -1);
   }
   return url.toString();
+}
+
+function parseIpv4(raw: string): number | null {
+  const parts = raw.split(".");
+  if (parts.length !== 4) return null;
+  let value = 0;
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    if (part.length > 1 && part.startsWith("0")) return null;
+    const octet = Number(part);
+    if (!Number.isInteger(octet) || octet < 0 || octet > 255) return null;
+    value = ((value << 8) | octet) >>> 0;
+  }
+  return value;
+}
+
+function isBlockedIpv4(ip: number): boolean {
+  const firstOctet = ip >>> 24;
+  if (firstOctet === 0 || firstOctet === 10 || firstOctet === 127) return true;
+  if (firstOctet >= 224) return true;
+  if ((ip & 0xffc0_0000) >>> 0 === 0x6440_0000) return true;
+  if ((ip & 0xfff0_0000) >>> 0 === 0xac10_0000) return true;
+  const firstTwo = ip >>> 16;
+  if (firstTwo === 0xa9fe || firstTwo === 0xc0a8) return true;
+  return false;
+}
+
+function stripIpv6Decorations(raw: string): string {
+  let text = raw.trim().toLowerCase();
+  if (text.startsWith("[") && text.endsWith("]")) {
+    text = text.slice(1, -1);
+  }
+  const zoneIdx = text.indexOf("%");
+  if (zoneIdx >= 0) {
+    text = text.slice(0, zoneIdx);
+  }
+  return text;
+}
+
+function parseHexGroup(part: string): number | null {
+  if (!/^[0-9a-f]{1,4}$/.test(part)) return null;
+  return Number.parseInt(part, 16);
+}
+
+function expandIpv6Part(segment: string): number[] | null {
+  if (segment.length === 0) return [];
+  const rawParts = segment.split(":");
+  const out: number[] = [];
+  for (let idx = 0; idx < rawParts.length; idx += 1) {
+    const part = rawParts[idx];
+    if (part === undefined) return null;
+    if (part.includes(".")) {
+      if (idx !== rawParts.length - 1) return null;
+      const ipv4 = parseIpv4(part);
+      if (ipv4 === null) return null;
+      out.push((ipv4 >>> 16) & 0xffff, ipv4 & 0xffff);
+    } else {
+      const hex = parseHexGroup(part);
+      if (hex === null) return null;
+      out.push(hex);
+    }
+  }
+  return out;
+}
+
+function parseIpv6(raw: string): readonly number[] | null {
+  const text = stripIpv6Decorations(raw);
+  if (!text.includes(":")) return null;
+
+  const halves = text.split("::");
+  if (halves.length > 2) return null;
+
+  if (halves.length === 1) {
+    const groups = expandIpv6Part(text);
+    return groups !== null && groups.length === 8 ? groups : null;
+  }
+
+  const leftRaw = halves[0] ?? "";
+  const rightRaw = halves[1] ?? "";
+  const left = expandIpv6Part(leftRaw);
+  const right = expandIpv6Part(rightRaw);
+  if (left === null || right === null) return null;
+  const missing = 8 - left.length - right.length;
+  if (missing < 1) return null;
+
+  return [...left, ...Array.from({ length: missing }, () => 0), ...right];
+}
+
+function isBlockedIpv6(groups: readonly number[]): boolean {
+  const g0 = groups[0] ?? 0;
+  const g1 = groups[1] ?? 0;
+  const g2 = groups[2] ?? 0;
+  const g3 = groups[3] ?? 0;
+  const g4 = groups[4] ?? 0;
+  const g5 = groups[5] ?? 0;
+  const g6 = groups[6] ?? 0;
+  const g7 = groups[7] ?? 0;
+
+  const firstFiveZero =
+    g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0;
+  if (firstFiveZero && g5 === 0) return true;
+  if (firstFiveZero && g5 === 0xffff) return true;
+  if (
+    g0 === 0x0064 &&
+    g1 === 0xff9b &&
+    g2 === 0 &&
+    g3 === 0 &&
+    g4 === 0 &&
+    g5 === 0
+  ) {
+    const embedded = ((g6 << 16) | g7) >>> 0;
+    return isBlockedIpv4(embedded);
+  }
+  if ((g0 & 0xfe00) === 0xfc00) return true;
+  if ((g0 & 0xffc0) === 0xfe80) return true;
+  if ((g0 & 0xff00) === 0xff00) return true;
+  return false;
+}
+
+export function isBlockedIpAddress(address: string): boolean {
+  const ipv4 = parseIpv4(address.trim());
+  if (ipv4 !== null) {
+    return isBlockedIpv4(ipv4);
+  }
+  const ipv6 = parseIpv6(address);
+  if (ipv6 !== null) {
+    return isBlockedIpv6(ipv6);
+  }
+  return true;
+}
+
+function validatedAddressKey(record: ResolvedAddress): string {
+  const ipv4 = parseIpv4(record.address.trim());
+  if (ipv4 !== null) {
+    return `4:${String(ipv4)}`;
+  }
+  const ipv6 = parseIpv6(record.address);
+  if (ipv6 !== null) {
+    return `6:${ipv6.join(":")}`;
+  }
+  return `${String(record.family)}:${record.address.trim().toLowerCase()}`;
+}
+
+function normalizeBareHostname(rawHostname: string): string {
+  let host = rawHostname.trim().toLowerCase();
+  if (host.startsWith("[") && host.endsWith("]")) {
+    host = host.slice(1, -1);
+  }
+  while (host.endsWith(".")) {
+    host = host.slice(0, -1);
+  }
+  return host;
+}
+
+function isBlockedHostname(hostname: string): boolean {
+  if (hostname.length === 0) return true;
+  return hostname === "localhost" || hostname.endsWith(".localhost");
+}
+
+export async function defaultDnsLookup(
+  hostname: string,
+): Promise<readonly ResolvedAddress[]> {
+  const records = await dnsLookup(hostname, { all: true, verbatim: true });
+  return records.map((entry) => ({
+    address: entry.address,
+    family: entry.family === 6 ? 6 : 4,
+  }));
+}
+
+export function buildPinnedTlsConnectOptions(
+  target: PinnedSocketTarget,
+  socket: Duplex,
+): tls.ConnectionOptions {
+  const isIpLiteral = net.isIP(target.hostname) !== 0;
+  return isIpLiteral
+    ? { socket, host: target.hostname }
+    : { socket, servername: target.hostname };
+}
+
+function defaultPinnedConnect(target: PinnedSocketTarget): Duplex {
+  const socket = net.connect({
+    host: target.address,
+    port: target.port,
+    family: target.family,
+  });
+  if (target.protocol === "https:") {
+    return tls.connect(buildPinnedTlsConnectOptions(target, socket));
+  }
+  return socket;
+}
+
+interface CheckedTarget {
+  readonly url: URL;
+  readonly protocol: "http:" | "https:";
+  readonly hostname: string;
+  readonly port: number;
+  readonly addresses: readonly [ResolvedAddress, ...ResolvedAddress[]];
+}
+
+function parseHttpUrl(rawUrl: string):
+  | {
+      readonly ok: true;
+      readonly url: URL;
+      readonly protocol: "http:" | "https:";
+    }
+  | { readonly ok: false; readonly reason: string } {
+  let url: URL;
+  try {
+    url = new URL(rawUrl.trim());
+  } catch {
+    return { ok: false, reason: "Invalid URL" };
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    return { ok: false, reason: `Blocked scheme: ${url.protocol}` };
+  }
+  return { ok: true, url, protocol: url.protocol };
+}
+
+function resolveTargetSyncCheck(rawUrl: string):
+  | {
+      readonly ok: true;
+      readonly url: URL;
+      readonly protocol: "http:" | "https:";
+      readonly hostname: string;
+      readonly port: number;
+      readonly literal: ResolvedAddress | null;
+    }
+  | { readonly ok: false; readonly reason: string } {
+  const parsed = parseHttpUrl(rawUrl);
+  if (!parsed.ok) return parsed;
+
+  const hostname = normalizeBareHostname(parsed.url.hostname);
+  if (isBlockedHostname(hostname)) {
+    return { ok: false, reason: `Blocked host: ${hostname}` };
+  }
+
+  const port =
+    parsed.url.port.length > 0
+      ? Number(parsed.url.port)
+      : parsed.protocol === "https:"
+        ? 443
+        : 80;
+  if (!Number.isInteger(port) || port < 1 || port > 65_535) {
+    return { ok: false, reason: "Invalid port" };
+  }
+
+  const ipv4 = parseIpv4(hostname);
+  if (ipv4 !== null) {
+    if (isBlockedIpv4(ipv4)) {
+      return { ok: false, reason: `Blocked IPv4 target: ${hostname}` };
+    }
+    return {
+      ok: true,
+      url: parsed.url,
+      protocol: parsed.protocol,
+      hostname,
+      port,
+      literal: { address: hostname, family: 4 },
+    };
+  }
+
+  const ipv6 = parseIpv6(hostname);
+  if (ipv6 !== null) {
+    if (isBlockedIpv6(ipv6)) {
+      return { ok: false, reason: `Blocked IPv6 target: ${hostname}` };
+    }
+    return {
+      ok: true,
+      url: parsed.url,
+      protocol: parsed.protocol,
+      hostname,
+      port,
+      literal: { address: hostname, family: 6 },
+    };
+  }
+
+  return {
+    ok: true,
+    url: parsed.url,
+    protocol: parsed.protocol,
+    hostname,
+    port,
+    literal: null,
+  };
+}
+
+type TargetValidationResult =
+  | { readonly ok: true; readonly target: CheckedTarget }
+  | {
+      readonly ok: false;
+      readonly kind: "blocked_target" | "dns_lookup_failed";
+      readonly reason: string;
+    };
+
+async function resolveAndValidateTarget(
+  rawUrl: string,
+  lookup: DnsLookupFn,
+): Promise<TargetValidationResult> {
+  const syncCheck = resolveTargetSyncCheck(rawUrl);
+  if (!syncCheck.ok) {
+    return { ok: false, kind: "blocked_target", reason: syncCheck.reason };
+  }
+
+  if (syncCheck.literal !== null) {
+    return {
+      ok: true,
+      target: {
+        url: syncCheck.url,
+        protocol: syncCheck.protocol,
+        hostname: syncCheck.hostname,
+        port: syncCheck.port,
+        addresses: [syncCheck.literal],
+      },
+    };
+  }
+
+  let addresses: readonly ResolvedAddress[];
+  try {
+    addresses = await lookup(syncCheck.hostname);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "DNS lookup failed";
+    return {
+      ok: false,
+      kind: "dns_lookup_failed",
+      reason: `DNS lookup failed: ${message}`,
+    };
+  }
+
+  if (addresses.length === 0) {
+    return {
+      ok: false,
+      kind: "dns_lookup_failed",
+      reason: `DNS returned no addresses for ${syncCheck.hostname}`,
+    };
+  }
+
+  const validatedAddresses: ResolvedAddress[] = [];
+  const seenAddresses = new Set<string>();
+  for (const record of addresses) {
+    if (isBlockedIpAddress(record.address)) {
+      return {
+        ok: false,
+        kind: "blocked_target",
+        reason: `Blocked resolved address: ${record.address}`,
+      };
+    }
+    const key = validatedAddressKey(record);
+    if (!seenAddresses.has(key)) {
+      seenAddresses.add(key);
+      validatedAddresses.push(record);
+    }
+  }
+
+  const [first, ...rest] = validatedAddresses;
+  if (first === undefined) {
+    return {
+      ok: false,
+      kind: "dns_lookup_failed",
+      reason: "DNS returned no addresses",
+    };
+  }
+
+  return {
+    ok: true,
+    target: {
+      url: syncCheck.url,
+      protocol: syncCheck.protocol,
+      hostname: syncCheck.hostname,
+      port: syncCheck.port,
+      addresses: [first, ...rest],
+    },
+  };
+}
+
+const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308]);
+const MAX_CONTENT_ENCODINGS = 3;
+
+type SupportedContentEncoding = "gzip" | "deflate" | "br";
+
+function parseContentEncodings(
+  rawHeader: string | readonly string[] | undefined,
+):
+  | {
+      readonly ok: true;
+      readonly encodings: readonly SupportedContentEncoding[];
+    }
+  | { readonly ok: false; readonly reason: string } {
+  if (rawHeader === undefined) {
+    return { ok: true, encodings: [] };
+  }
+  const values = typeof rawHeader === "string" ? [rawHeader] : rawHeader;
+  const encodings: SupportedContentEncoding[] = [];
+  for (const value of values) {
+    for (const token of value.split(",")) {
+      const normalized = token.trim().toLowerCase();
+      if (normalized.length === 0 || normalized === "identity") {
+        continue;
+      }
+      if (normalized === "gzip" || normalized === "x-gzip") {
+        encodings.push("gzip");
+      } else if (normalized === "deflate") {
+        encodings.push("deflate");
+      } else if (normalized === "br") {
+        encodings.push("br");
+      } else {
+        return {
+          ok: false,
+          reason: `Unsupported content-encoding: ${normalized}`,
+        };
+      }
+      if (encodings.length > MAX_CONTENT_ENCODINGS) {
+        return {
+          ok: false,
+          reason: `Too many content-encoding layers (max ${String(MAX_CONTENT_ENCODINGS)})`,
+        };
+      }
+    }
+  }
+  return { ok: true, encodings };
+}
+
+function createDecompressor(
+  encoding: SupportedContentEncoding,
+  maxBytes: number,
+): Transform {
+  const maxOutputLength = maxBytes + 1;
+  switch (encoding) {
+    case "gzip":
+      return zlib.createGunzip({ maxOutputLength });
+    case "deflate":
+      return zlib.createInflate({ maxOutputLength });
+    case "br":
+      return zlib.createBrotliDecompress({ maxOutputLength });
+    default: {
+      const unhandled: never = encoding;
+      return unhandled;
+    }
+  }
+}
+
+function createByteLimitStream(
+  maxBytes: number,
+  onLimitExceeded: () => void,
+): Transform {
+  let totalBytes = 0;
+  let exceeded = false;
+  return new Transform({
+    transform(chunk: Buffer | string, _encoding, callback) {
+      if (exceeded) {
+        callback();
+        return;
+      }
+      const buf =
+        typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+      totalBytes += buf.byteLength;
+      if (totalBytes > maxBytes) {
+        exceeded = true;
+        onLimitExceeded();
+        callback();
+        return;
+      }
+      callback(null, buf);
+    },
+  });
+}
+
+function isBufferTooLargeError(err: unknown): boolean {
+  return (
+    typeof err === "object" &&
+    err !== null &&
+    "code" in err &&
+    err.code === "ERR_BUFFER_TOO_LARGE"
+  );
+}
+
+interface SingleHopResult {
+  readonly statusCode: number;
+  readonly location: string | undefined;
+  readonly body: string;
+}
+
+type SingleAttemptOutcome =
+  | { readonly ok: true; readonly result: SingleHopResult }
+  | {
+      readonly ok: false;
+      readonly kind: "connect_failed" | "request_failed";
+      readonly error: FetchFailed;
+    };
+
+function sendPinnedRequestAttempt(
+  target: CheckedTarget,
+  resolved: ResolvedAddress,
+  connectFn: PinnedSocketConnectFn,
+  maxBytes: number,
+  remainingMs: number,
+  totalTimeoutMs: number,
+  connectTimeoutMs: number | undefined,
+): Promise<SingleAttemptOutcome> {
+  return new Promise((resolve) => {
+    let settled = false;
+    let connected = false;
+    let responseReceived = false;
+    let activeSocket: Duplex | undefined;
+    let activeRes: http.IncomingMessage | undefined;
+    let req: http.ClientRequest | undefined;
+    let overallTimer: ReturnType<typeof setTimeout> | undefined;
+    let connectTimer: ReturnType<typeof setTimeout> | undefined;
+    const activeStreams: Transform[] = [];
+
+    const clearConnectTimer = () => {
+      if (connectTimer !== undefined) {
+        clearTimeout(connectTimer);
+        connectTimer = undefined;
+      }
+    };
+
+    const clearTimers = () => {
+      clearConnectTimer();
+      if (overallTimer !== undefined) {
+        clearTimeout(overallTimer);
+        overallTimer = undefined;
+      }
+    };
+
+    const markConnected = () => {
+      connected = true;
+      clearConnectTimer();
+    };
+
+    const destroyAll = () => {
+      for (const stream of activeStreams) {
+        if (!stream.destroyed) {
+          stream.destroy();
+        }
+      }
+      if (activeRes !== undefined && !activeRes.destroyed) {
+        activeRes.destroy();
+      }
+      if (req !== undefined && !req.destroyed) {
+        req.destroy();
+      }
+      if (activeSocket !== undefined && !activeSocket.destroyed) {
+        activeSocket.destroy();
+      }
+    };
+
+    const finishFailure = (
+      kind: "connect_failed" | "request_failed",
+      error: FetchFailed,
+    ) => {
+      if (settled) return;
+      settled = true;
+      clearTimers();
+      destroyAll();
+      resolve({ ok: false, kind, error });
+    };
+    const finishOk = (result: SingleHopResult) => {
+      if (settled) return;
+      settled = true;
+      clearTimers();
+      resolve({ ok: true, result });
+    };
+
+    const requestOptions = {
+      protocol: target.protocol,
+      hostname: resolved.address,
+      port: target.port,
+      path: `${target.url.pathname}${target.url.search}`,
+      method: "GET",
+      headers: {
+        host: target.url.host,
+        "user-agent": "AlmetiaBot/0.1 (+https://almetia.com)",
+        accept: "text/html,application/xhtml+xml",
+        "accept-encoding": "gzip, deflate, br",
+        connection: "close",
+      },
+      createConnection: () => {
+        const socket = connectFn({
+          protocol: target.protocol,
+          hostname: target.hostname,
+          port: target.port,
+          address: resolved.address,
+          family: resolved.family,
+        });
+        activeSocket = socket;
+        socket.once("connect", markConnected);
+        return socket;
+      },
+    };
+
+    const handleResponse = (res: http.IncomingMessage) => {
+      responseReceived = true;
+      clearConnectTimer();
+      activeRes = res;
+      const statusCode = res.statusCode ?? 0;
+      const rawLocation = res.headers.location;
+      const location =
+        typeof rawLocation === "string"
+          ? rawLocation
+          : Array.isArray(rawLocation)
+            ? rawLocation[0]
+            : undefined;
+
+      if (REDIRECT_STATUS_CODES.has(statusCode)) {
+        res.destroy();
+        finishOk({ statusCode, location, body: "" });
+        return;
+      }
+
+      if (statusCode < 200 || statusCode >= 300) {
+        finishFailure(
+          "request_failed",
+          new FetchFailed({
+            url: target.url.toString(),
+            code: "http_error",
+            reason: `HTTP ${String(statusCode)}`,
+            retryable: statusCode >= 500 || statusCode === 429,
+          }),
+        );
+        return;
+      }
+
+      const contentLengthHeader = res.headers["content-length"];
+      if (typeof contentLengthHeader === "string") {
+        const declared = Number(contentLengthHeader);
+        if (Number.isFinite(declared) && declared > maxBytes) {
+          finishFailure(
+            "request_failed",
+            new FetchFailed({
+              url: target.url.toString(),
+              code: "body_too_large",
+              reason: `Response exceeds ${String(maxBytes)} bytes`,
+              retryable: false,
+            }),
+          );
+          return;
+        }
+      }
+
+      const parsedEncodings = parseContentEncodings(
+        res.headers["content-encoding"],
+      );
+      if (!parsedEncodings.ok) {
+        finishFailure(
+          "request_failed",
+          new FetchFailed({
+            url: target.url.toString(),
+            code: "extract_error",
+            reason: parsedEncodings.reason,
+            retryable: false,
+          }),
+        );
+        return;
+      }
+
+      const abortOversized = () => {
+        finishFailure(
+          "request_failed",
+          new FetchFailed({
+            url: target.url.toString(),
+            code: "body_too_large",
+            reason: `Response exceeds ${String(maxBytes)} bytes`,
+            retryable: false,
+          }),
+        );
+      };
+
+      const wireLimiter = createByteLimitStream(maxBytes, abortOversized);
+      activeStreams.push(wireLimiter);
+
+      for (const encoding of [...parsedEncodings.encodings].reverse()) {
+        activeStreams.push(createDecompressor(encoding, maxBytes));
+        activeStreams.push(createByteLimitStream(maxBytes, abortOversized));
+      }
+
+      res.on("error", (err) => {
+        finishFailure(
+          "request_failed",
+          new FetchFailed({
+            url: target.url.toString(),
+            code: "network_error",
+            reason: err.message,
+            retryable: true,
+          }),
+        );
+      });
+
+      for (const stream of activeStreams) {
+        stream.on("error", (err: unknown) => {
+          if (isBufferTooLargeError(err)) {
+            abortOversized();
+            return;
+          }
+          finishFailure(
+            "request_failed",
+            new FetchFailed({
+              url: target.url.toString(),
+              code: "network_error",
+              reason:
+                err instanceof Error
+                  ? err.message
+                  : "Failed to decode response body",
+              retryable: true,
+            }),
+          );
+        });
+      }
+
+      let current: NodeJS.ReadableStream = res;
+      for (const stream of activeStreams) {
+        current = current.pipe(stream);
+      }
+
+      const chunks: Buffer[] = [];
+      current.on("data", (chunk: Buffer | string) => {
+        if (settled) return;
+        const buf =
+          typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+        chunks.push(buf);
+      });
+
+      current.on("end", () => {
+        finishOk({
+          statusCode,
+          location: undefined,
+          body: Buffer.concat(chunks).toString("utf8"),
+        });
+      });
+    };
+
+    try {
+      req =
+        target.protocol === "https:"
+          ? https.request(requestOptions, handleResponse)
+          : http.request(requestOptions, handleResponse);
+    } catch (err) {
+      finishFailure(
+        err instanceof FetchFailed ? "request_failed" : "connect_failed",
+        err instanceof FetchFailed
+          ? err
+          : new FetchFailed({
+              url: target.url.toString(),
+              code: "network_error",
+              reason: err instanceof Error ? err.message : "Connection failed",
+              retryable: true,
+            }),
+      );
+      return;
+    }
+
+    overallTimer = setTimeout(() => {
+      finishFailure(
+        "request_failed",
+        new FetchFailed({
+          url: target.url.toString(),
+          code: "network_error",
+          reason: `Request timed out after ${String(totalTimeoutMs)}ms`,
+          retryable: true,
+        }),
+      );
+    }, remainingMs);
+
+    if (
+      !connected &&
+      !responseReceived &&
+      connectTimeoutMs !== undefined &&
+      connectTimeoutMs < remainingMs
+    ) {
+      connectTimer = setTimeout(() => {
+        if (connected || responseReceived) return;
+        finishFailure(
+          "connect_failed",
+          new FetchFailed({
+            url: target.url.toString(),
+            code: "network_error",
+            reason: `Connection timed out after ${String(connectTimeoutMs)}ms`,
+            retryable: true,
+          }),
+        );
+      }, connectTimeoutMs);
+    }
+
+    req.on("error", (err) => {
+      finishFailure(
+        connected || responseReceived ? "request_failed" : "connect_failed",
+        new FetchFailed({
+          url: target.url.toString(),
+          code: "network_error",
+          reason: err.message,
+          retryable: true,
+        }),
+      );
+    });
+
+    try {
+      req.end();
+    } catch (err) {
+      finishFailure(
+        connected || responseReceived || err instanceof FetchFailed
+          ? "request_failed"
+          : "connect_failed",
+        err instanceof FetchFailed
+          ? err
+          : new FetchFailed({
+              url: target.url.toString(),
+              code: "network_error",
+              reason: err instanceof Error ? err.message : "Connection failed",
+              retryable: true,
+            }),
+      );
+    }
+  });
+}
+
+async function sendPinnedRequest(
+  target: CheckedTarget,
+  connectFn: PinnedSocketConnectFn,
+  maxBytes: number,
+  deadlineMs: number,
+  totalTimeoutMs: number,
+): Promise<SingleHopResult> {
+  let lastError: FetchFailed | undefined;
+  const totalAddresses = target.addresses.length;
+
+  for (let idx = 0; idx < totalAddresses; idx += 1) {
+    const resolved = target.addresses[idx];
+    if (resolved === undefined) continue;
+
+    const remainingMs = deadlineMs - Date.now();
+    if (remainingMs <= 0) {
+      throw new FetchFailed({
+        url: target.url.toString(),
+        code: "network_error",
+        reason: `Request timed out after ${String(totalTimeoutMs)}ms`,
+        retryable: true,
+      });
+    }
+
+    const remainingAddresses = totalAddresses - idx;
+    const connectTimeoutMs =
+      remainingAddresses > 1
+        ? Math.max(1, Math.floor(remainingMs / remainingAddresses))
+        : undefined;
+
+    const attempt = await sendPinnedRequestAttempt(
+      target,
+      resolved,
+      connectFn,
+      maxBytes,
+      remainingMs,
+      totalTimeoutMs,
+      connectTimeoutMs,
+    );
+
+    if (attempt.ok) {
+      return attempt.result;
+    }
+
+    switch (attempt.kind) {
+      case "request_failed":
+        throw attempt.error;
+      case "connect_failed":
+        lastError = attempt.error;
+        break;
+      default: {
+        const unhandled: never = attempt.kind;
+        return unhandled;
+      }
+    }
+  }
+
+  throw (
+    lastError ??
+    new FetchFailed({
+      url: target.url.toString(),
+      code: "network_error",
+      reason: "Failed to connect to any validated address",
+      retryable: true,
+    })
+  );
+}
+
+export interface GuardedFetchOptions {
+  readonly lookup?: DnsLookupFn;
+  readonly createConnection?: PinnedSocketConnectFn;
+  readonly timeoutMs?: number;
+  readonly maxBytes?: number;
+  readonly maxRedirects?: number;
+  readonly renderedFallback?: (url: string) => Promise<string>;
+}
+
+async function fetchGuardedHtml(
+  initialUrl: string,
+  options: GuardedFetchOptions = {},
+): Promise<string> {
+  const lookup = options.lookup ?? defaultDnsLookup;
+  const connectFn = options.createConnection ?? defaultPinnedConnect;
+  const maxBytes = options.maxBytes ?? MAX_FETCH_BODY_BYTES;
+  const maxRedirects = options.maxRedirects ?? MAX_FETCH_REDIRECTS;
+  const timeoutMs = options.timeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS;
+  const deadlineMs = Date.now() + timeoutMs;
+
+  let currentUrl = initialUrl;
+  for (let redirects = 0; redirects <= maxRedirects; redirects += 1) {
+    const validated = await resolveAndValidateTarget(currentUrl, lookup);
+    if (!validated.ok) {
+      switch (validated.kind) {
+        case "blocked_target":
+          throw new FetchFailed({
+            url: currentUrl,
+            code: "blocked_target",
+            reason: validated.reason,
+            retryable: false,
+          });
+        case "dns_lookup_failed":
+          throw new FetchFailed({
+            url: currentUrl,
+            code: "dns_lookup_failed",
+            reason: validated.reason,
+            retryable: true,
+          });
+        default: {
+          const unhandled: never = validated.kind;
+          return unhandled;
+        }
+      }
+    }
+
+    const hop = await sendPinnedRequest(
+      validated.target,
+      connectFn,
+      maxBytes,
+      deadlineMs,
+      timeoutMs,
+    );
+
+    if (!REDIRECT_STATUS_CODES.has(hop.statusCode)) {
+      return hop.body;
+    }
+
+    if (redirects >= maxRedirects) {
+      throw new FetchFailed({
+        url: currentUrl,
+        code: "too_many_redirects",
+        reason: `Exceeded ${String(maxRedirects)} redirects`,
+        retryable: false,
+      });
+    }
+
+    if (hop.location === undefined || hop.location.trim().length === 0) {
+      throw new FetchFailed({
+        url: currentUrl,
+        code: "invalid_redirect",
+        reason: "Redirect response missing Location header",
+        retryable: false,
+      });
+    }
+
+    try {
+      currentUrl = new URL(hop.location.trim(), currentUrl).toString();
+    } catch {
+      throw new FetchFailed({
+        url: currentUrl,
+        code: "invalid_redirect",
+        reason: "Redirect Location is not a valid URL",
+        retryable: false,
+      });
+    }
+  }
+
+  throw new FetchFailed({
+    url: currentUrl,
+    code: "too_many_redirects",
+    reason: `Exceeded ${String(maxRedirects)} redirects`,
+    retryable: false,
+  });
 }
 
 export class IngestionError extends Data.TaggedError("IngestionError")<{
   readonly url: string;
   readonly stage: "fetch" | "extract" | "fallback";
   readonly message: string;
+  readonly code?: FetchErrorCode;
 }> {}
 
 export interface ExtractedDocument {
@@ -53,39 +1110,114 @@ export interface ExtractedDocument {
 export interface WebFetcher {
   readonly fetchHtml: (url: string) => Promise<string>;
   readonly fetchRenderedHtml?: (url: string) => Promise<string>;
+  readonly lookup?: DnsLookupFn;
+  readonly createConnection?: PinnedSocketConnectFn;
 }
 
 export class WebFetchService extends Context.Tag(
   "@almetia/domain-ingestion/WebFetchService",
 )<WebFetchService, WebFetcher>() {}
 
+export type Web = WebFetchService;
+
+export function makeGuardedWebFetchLayer(
+  options: GuardedFetchOptions = {},
+): Layer.Layer<WebFetchService> {
+  const lookup = options.lookup ?? defaultDnsLookup;
+  const connectFn = options.createConnection ?? defaultPinnedConnect;
+  return Layer.succeed(WebFetchService, {
+    lookup,
+    createConnection: connectFn,
+    fetchHtml: (url: string) =>
+      fetchGuardedHtml(url, {
+        ...options,
+        lookup,
+        createConnection: connectFn,
+      }),
+    ...(options.renderedFallback !== undefined
+      ? { fetchRenderedHtml: options.renderedFallback }
+      : {}),
+  });
+}
+
 export function makeDefaultWebFetchLayer(
   renderedFallback?: (url: string) => Promise<string>,
 ): Layer.Layer<WebFetchService> {
-  return Layer.succeed(WebFetchService, {
-    async fetchHtml(url: string): Promise<string> {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 15_000);
-      try {
-        const resp = await fetch(url, {
-          signal: controller.signal,
-          headers: {
-            "user-agent": "AlmetiaBot/0.1 (+https://almetia.com)",
-            accept: "text/html,application/xhtml+xml",
-          },
-        });
-        if (!resp.ok) {
-          throw new Error(`HTTP ${resp.status}`);
+  return makeGuardedWebFetchLayer(
+    renderedFallback !== undefined ? { renderedFallback } : {},
+  );
+}
+
+export function guardTarget(
+  rawUrl: string,
+): Effect.Effect<string, BlockedTarget | FetchFailed, Web> {
+  return Effect.gen(function* () {
+    const web = yield* WebFetchService;
+    const lookup = web.lookup ?? defaultDnsLookup;
+    const result = yield* Effect.promise(() =>
+      resolveAndValidateTarget(rawUrl, lookup),
+    );
+    if (!result.ok) {
+      switch (result.kind) {
+        case "blocked_target":
+          return yield* Effect.fail(
+            new BlockedTarget({
+              url: rawUrl,
+              code: "blocked_target",
+              reason: result.reason,
+            }),
+          );
+        case "dns_lookup_failed":
+          return yield* Effect.fail(
+            new FetchFailed({
+              url: rawUrl,
+              code: "dns_lookup_failed",
+              reason: result.reason,
+              retryable: true,
+            }),
+          );
+        default: {
+          const unhandled: never = result.kind;
+          return unhandled;
         }
-        return await resp.text();
-      } finally {
-        clearTimeout(timer);
       }
-    },
-    ...(renderedFallback !== undefined
-      ? { fetchRenderedHtml: renderedFallback }
-      : {}),
+    }
+    return result.target.url.toString();
   });
+}
+
+export function fetchPage(
+  rawUrl: string,
+): Effect.Effect<string, FetchFailed, Web> {
+  return Effect.gen(function* () {
+    const web = yield* WebFetchService;
+    return yield* Effect.tryPromise({
+      try: () => web.fetchHtml(rawUrl),
+      catch: (err) => {
+        if (err instanceof FetchFailed) return err;
+        if (err instanceof BlockedTarget) {
+          return new FetchFailed({
+            url: rawUrl,
+            code: "blocked_target",
+            reason: err.reason,
+            retryable: false,
+          });
+        }
+        return new FetchFailed({
+          url: rawUrl,
+          code: "network_error",
+          reason: err instanceof Error ? err.message : "Failed to fetch URL",
+          retryable: true,
+        });
+      },
+    });
+  });
+}
+
+export function fetchGuarded(
+  rawUrl: string,
+): Effect.Effect<string, BlockedTarget | FetchFailed, Web> {
+  return Effect.flatMap(guardTarget(rawUrl), fetchPage);
 }
 
 const IMAGE_MD_RE = /!\[[^\]]*\]\((https?:\/\/[^)\s]+)\)/g;
@@ -110,14 +1242,1080 @@ export function rewriteMarkdownImageUrls(
   });
 }
 
+const ALLOWED_HTML_TAGS = new Set([
+  "a",
+  "abbr",
+  "article",
+  "aside",
+  "b",
+  "blockquote",
+  "br",
+  "caption",
+  "cite",
+  "code",
+  "dd",
+  "del",
+  "details",
+  "dfn",
+  "div",
+  "dl",
+  "dt",
+  "em",
+  "figcaption",
+  "figure",
+  "h1",
+  "h2",
+  "h3",
+  "h4",
+  "h5",
+  "h6",
+  "hr",
+  "i",
+  "img",
+  "ins",
+  "kbd",
+  "li",
+  "main",
+  "mark",
+  "ol",
+  "p",
+  "pre",
+  "q",
+  "s",
+  "samp",
+  "section",
+  "small",
+  "span",
+  "strong",
+  "sub",
+  "summary",
+  "sup",
+  "table",
+  "tbody",
+  "td",
+  "tfoot",
+  "th",
+  "thead",
+  "time",
+  "tr",
+  "u",
+  "ul",
+  "var",
+  "wbr",
+]);
+
+const DROP_WITH_CONTENT_TAGS = new Set([
+  "applet",
+  "base",
+  "button",
+  "embed",
+  "form",
+  "frame",
+  "frameset",
+  "head",
+  "iframe",
+  "input",
+  "link",
+  "math",
+  "meta",
+  "noscript",
+  "object",
+  "option",
+  "script",
+  "select",
+  "style",
+  "svg",
+  "template",
+  "textarea",
+  "title",
+]);
+
+const VOID_HTML_TAGS = new Set(["br", "hr", "img", "wbr"]);
+
+const GLOBAL_ALLOWED_ATTRS = new Set(["title", "lang", "dir"]);
+
+const TAG_ALLOWED_ATTRS: Readonly<Record<string, ReadonlySet<string>>> = {
+  a: new Set(["href", "rel", "target"]),
+  blockquote: new Set(["cite"]),
+  code: new Set(["class"]),
+  del: new Set(["cite"]),
+  img: new Set(["src", "alt", "width", "height"]),
+  ins: new Set(["cite"]),
+  ol: new Set(["start", "type"]),
+  pre: new Set(["class"]),
+  q: new Set(["cite"]),
+  td: new Set(["colspan", "rowspan", "scope"]),
+  th: new Set(["colspan", "rowspan", "scope"]),
+  time: new Set(["datetime"]),
+};
+
+function escapeHtmlText(text: string): string {
+  return text
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;");
+}
+
+function escapeHtmlAttr(value: string): string {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;");
+}
+
+function toAsciiLowerCase(value: string): string {
+  return value.replace(/[A-Z]/g, (ch) =>
+    String.fromCharCode(ch.charCodeAt(0) + 32),
+  );
+}
+
+function normalizeSchemeProbe(value: string): string {
+  let out = "";
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x20 || code === 0x7f) continue;
+    out += value[i] ?? "";
+  }
+  return toAsciiLowerCase(out);
+}
+
+function isSafeHtmlUrl(raw: string, allowMailto: boolean): boolean {
+  const probe = normalizeSchemeProbe(raw);
+  if (probe.length === 0) return false;
+  if (
+    probe.startsWith("/") ||
+    probe.startsWith("./") ||
+    probe.startsWith("../") ||
+    probe.startsWith("#") ||
+    probe.startsWith("?")
+  ) {
+    return !probe.startsWith("//");
+  }
+  const colonIdx = probe.indexOf(":");
+  if (colonIdx === -1) {
+    return true;
+  }
+  const slashIdx = probe.indexOf("/");
+  const queryIdx = probe.indexOf("?");
+  const hashIdx = probe.indexOf("#");
+  const delimiter = Math.min(
+    slashIdx === -1 ? probe.length : slashIdx,
+    queryIdx === -1 ? probe.length : queryIdx,
+    hashIdx === -1 ? probe.length : hashIdx,
+  );
+  if (colonIdx > delimiter) {
+    return true;
+  }
+  const scheme = probe.slice(0, colonIdx + 1);
+  if (scheme === "http:" || scheme === "https:") return true;
+  if (allowMailto && scheme === "mailto:") return true;
+  return false;
+}
+
+function sanitizeClassAttr(value: string): string | null {
+  const safeTokens = value
+    .split(/\s+/)
+    .filter((token) => /^[a-z0-9_-]{1,64}$/i.test(token));
+  return safeTokens.length > 0 ? safeTokens.join(" ") : null;
+}
+
+interface SanitizeDomAttr {
+  readonly name: string;
+  readonly value: string;
+}
+
+interface SanitizeDomNode {
+  readonly nodeType: number;
+  readonly nodeValue?: string | null;
+  readonly tagName?: string;
+  readonly attributes?: Iterable<SanitizeDomAttr>;
+  readonly childNodes?: Iterable<SanitizeDomNode>;
+}
+
+function sanitizeAttribute(
+  tag: string,
+  rawName: string,
+  rawValue: string,
+): string | null {
+  const name = toAsciiLowerCase(rawName);
+  if (name.startsWith("on")) return null;
+  const tagAllowed = TAG_ALLOWED_ATTRS[tag];
+  if (!GLOBAL_ALLOWED_ATTRS.has(name) && !(tagAllowed?.has(name) ?? false)) {
+    return null;
+  }
+  if (name === "href" || name === "cite") {
+    return isSafeHtmlUrl(rawValue, name === "href") ? rawValue.trim() : null;
+  }
+  if (name === "src") {
+    return isSafeHtmlUrl(rawValue, false) ? rawValue.trim() : null;
+  }
+  if (name === "target") {
+    const trimmed = rawValue.trim();
+    return trimmed === "_blank" || trimmed === "_self" ? trimmed : null;
+  }
+  if (name === "class") {
+    return sanitizeClassAttr(rawValue);
+  }
+  if (
+    name === "width" ||
+    name === "height" ||
+    name === "colspan" ||
+    name === "rowspan" ||
+    name === "start"
+  ) {
+    const trimmed = rawValue.trim();
+    return /^\d{1,5}$/.test(trimmed) ? trimmed : null;
+  }
+  return rawValue;
+}
+
+function serializeSanitizedChildren(node: SanitizeDomNode): string {
+  if (node.childNodes === undefined) return "";
+  let out = "";
+  for (const child of node.childNodes) {
+    out += serializeSanitizedNode(child);
+  }
+  return out;
+}
+
+function serializeSanitizedNode(node: SanitizeDomNode): string {
+  if (node.nodeType === 3) {
+    return escapeHtmlText(node.nodeValue ?? "");
+  }
+  if (node.nodeType !== 1 || node.tagName === undefined) {
+    return "";
+  }
+
+  const tag = toAsciiLowerCase(node.tagName);
+  if (DROP_WITH_CONTENT_TAGS.has(tag)) {
+    return "";
+  }
+
+  const childrenHtml = serializeSanitizedChildren(node);
+  if (!ALLOWED_HTML_TAGS.has(tag)) {
+    return childrenHtml;
+  }
+
+  const attrs: string[] = [];
+  let hasTargetBlank = false;
+  let hasRel = false;
+  if (node.attributes !== undefined) {
+    for (const attr of node.attributes) {
+      const cleaned = sanitizeAttribute(tag, attr.name, attr.value);
+      if (cleaned === null) continue;
+      const lowerName = toAsciiLowerCase(attr.name);
+      if (lowerName === "target" && cleaned === "_blank") {
+        hasTargetBlank = true;
+      }
+      if (lowerName === "rel") {
+        hasRel = true;
+      }
+      attrs.push(` ${lowerName}="${escapeHtmlAttr(cleaned)}"`);
+    }
+  }
+  if (tag === "a" && hasTargetBlank && !hasRel) {
+    attrs.push(' rel="noopener noreferrer"');
+  }
+
+  const attrStr = attrs.join("");
+  if (VOID_HTML_TAGS.has(tag)) {
+    return `<${tag}${attrStr}>`;
+  }
+  return `<${tag}${attrStr}>${childrenHtml}</${tag}>`;
+}
+
+function sanitizeHtmlFragment(html: string): string {
+  const withoutUnclosedRaw = stripUnclosedRawOpenTags(html);
+  const { document } = parseHTML(
+    `<!doctype html><html><body>${withoutUnclosedRaw}</body></html>`,
+  );
+  const body: SanitizeDomNode | null = document.body;
+  if (body === null) return "";
+  return serializeSanitizedChildren(body);
+}
+
+export function sanitize(html: string): string {
+  return sanitizeHtmlFragment(html).trim();
+}
+
+const RAW_HTML_BLOCK_TAGS = new Set([
+  "iframe",
+  "math",
+  "noscript",
+  "script",
+  "style",
+  "svg",
+  "template",
+  "textarea",
+  "title",
+]);
+
+const FOREIGN_RAW_HTML_TAGS = new Set(["math", "svg"]);
+
+function isUnclosedSensitiveRawTag(openTag: MatchedHtmlOpenTag): boolean {
+  return (
+    RAW_HTML_BLOCK_TAGS.has(openTag.tagName) &&
+    !(openTag.selfClosing && FOREIGN_RAW_HTML_TAGS.has(openTag.tagName))
+  );
+}
+
+function isAsciiLetter(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function isTagNameChar(code: number): boolean {
+  return isAsciiLetter(code) || (code >= 48 && code <= 57) || code === 45;
+}
+
+function isAttrNameStart(code: number): boolean {
+  return isAsciiLetter(code) || code === 95 || code === 58;
+}
+
+function isAttrNameChar(code: number): boolean {
+  return (
+    isAttrNameStart(code) ||
+    (code >= 48 && code <= 57) ||
+    code === 45 ||
+    code === 46
+  );
+}
+
+function isHtmlSpace(ch: string | undefined): boolean {
+  return ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f";
+}
+
+function matchHtmlCommentEnd(input: string, start: number): number | null {
+  if (!input.startsWith("<!--", start)) return null;
+  const closeIdx = input.indexOf("-->", start + 4);
+  return closeIdx === -1 ? input.length : closeIdx + 3;
+}
+
+function matchHtmlCloseTagEnd(input: string, start: number): number | null {
+  if (input[start] !== "<" || input[start + 1] !== "/") return null;
+  const firstCode = input.charCodeAt(start + 2);
+  if (!isAsciiLetter(firstCode)) return null;
+  let i = start + 3;
+  while (i < input.length && isTagNameChar(input.charCodeAt(i))) {
+    i += 1;
+  }
+  while (i < input.length && isHtmlSpace(input[i])) {
+    i += 1;
+  }
+  return input[i] === ">" ? i + 1 : null;
+}
+
+interface MatchedHtmlOpenTag {
+  readonly end: number;
+  readonly tagName: string;
+  readonly selfClosing: boolean;
+}
+
+function matchHtmlOpenTag(
+  input: string,
+  start: number,
+): MatchedHtmlOpenTag | null {
+  if (input[start] !== "<") return null;
+  const firstCode = input.charCodeAt(start + 1);
+  if (!isAsciiLetter(firstCode)) return null;
+  let i = start + 2;
+  while (i < input.length && isTagNameChar(input.charCodeAt(i))) {
+    i += 1;
+  }
+  const tagName = toAsciiLowerCase(input.slice(start + 1, i));
+  let needsSeparator = true;
+
+  while (i < input.length) {
+    const ch = input[i];
+    if (ch === ">") {
+      return { end: i + 1, tagName, selfClosing: false };
+    }
+    if (ch === "/" && input[i + 1] === ">") {
+      return { end: i + 2, tagName, selfClosing: true };
+    }
+    if (isHtmlSpace(ch) || ch === "/") {
+      needsSeparator = false;
+      i += 1;
+      continue;
+    }
+    if (needsSeparator) {
+      return null;
+    }
+    if (!isAttrNameStart(input.charCodeAt(i))) {
+      return null;
+    }
+    i += 1;
+    while (i < input.length && isAttrNameChar(input.charCodeAt(i))) {
+      i += 1;
+    }
+    let afterName = i;
+    while (afterName < input.length && isHtmlSpace(input[afterName])) {
+      afterName += 1;
+    }
+    if (input[afterName] !== "=") {
+      const hadWhitespace = afterName > i;
+      i = afterName;
+      needsSeparator = !hadWhitespace;
+      continue;
+    }
+    i = afterName + 1;
+    while (i < input.length && isHtmlSpace(input[i])) {
+      i += 1;
+    }
+    const quote = input[i];
+    if (quote === '"' || quote === "'") {
+      const closeQuote = input.indexOf(quote, i + 1);
+      if (closeQuote === -1) return null;
+      i = closeQuote + 1;
+      needsSeparator = false;
+      continue;
+    }
+    let valEnd = i;
+    while (valEnd < input.length) {
+      const vch = input[valEnd];
+      if (
+        isHtmlSpace(vch) ||
+        vch === ">" ||
+        vch === "<" ||
+        vch === '"' ||
+        vch === "'"
+      ) {
+        break;
+      }
+      valEnd += 1;
+    }
+    if (valEnd === i) return null;
+    i = valEnd;
+    needsSeparator = true;
+  }
+  return null;
+}
+
+function findClosingRawElementEnd(
+  input: string,
+  from: number,
+  tagName: string,
+): number | null {
+  const lowerTail = toAsciiLowerCase(input.slice(from));
+  const needle = `</${tagName}`;
+  let pos = 0;
+  while (pos < lowerTail.length) {
+    const idx = lowerTail.indexOf(needle, pos);
+    if (idx === -1) return null;
+    let end = idx + needle.length;
+    while (end < lowerTail.length && isHtmlSpace(lowerTail[end])) {
+      end += 1;
+    }
+    if (lowerTail[end] === ">") {
+      return from + end + 1;
+    }
+    pos = idx + needle.length;
+  }
+  return null;
+}
+
+function stripUnclosedRawOpenTagsOnce(html: string): string {
+  let out = "";
+  let i = 0;
+  let lastCopied = 0;
+
+  while (i < html.length) {
+    if (html[i] !== "<") {
+      i += 1;
+      continue;
+    }
+
+    const commentEnd = matchHtmlCommentEnd(html, i);
+    if (commentEnd !== null) {
+      i = commentEnd;
+      continue;
+    }
+
+    const closeEnd = matchHtmlCloseTagEnd(html, i);
+    if (closeEnd !== null) {
+      i = closeEnd;
+      continue;
+    }
+
+    const openTag = matchHtmlOpenTag(html, i);
+    if (openTag === null) {
+      i += 1;
+      continue;
+    }
+
+    if (isUnclosedSensitiveRawTag(openTag)) {
+      const closingEnd = findClosingRawElementEnd(
+        html,
+        openTag.end,
+        openTag.tagName,
+      );
+      if (closingEnd !== null) {
+        i = closingEnd;
+        continue;
+      }
+      out += html.slice(lastCopied, i);
+      lastCopied = openTag.end;
+      i = openTag.end;
+      continue;
+    }
+
+    i = openTag.end;
+  }
+
+  if (lastCopied === 0) {
+    return html;
+  }
+  return out + html.slice(lastCopied);
+}
+
+function stripUnclosedRawOpenTags(html: string): string {
+  let current = html;
+  while (true) {
+    const next = stripUnclosedRawOpenTagsOnce(current);
+    if (next === current) {
+      return current;
+    }
+    current = next;
+  }
+}
+
+function findRawHtmlEnd(input: string, start: number): number | null {
+  const commentEnd = matchHtmlCommentEnd(input, start);
+  if (commentEnd !== null) return commentEnd;
+
+  const closeEnd = matchHtmlCloseTagEnd(input, start);
+  if (closeEnd !== null) return closeEnd;
+
+  const openTag = matchHtmlOpenTag(input, start);
+  if (openTag === null) return null;
+
+  if (isUnclosedSensitiveRawTag(openTag)) {
+    return (
+      findClosingRawElementEnd(input, openTag.end, openTag.tagName) ??
+      openTag.end
+    );
+  }
+  return openTag.end;
+}
+
+function containsRawHtml(input: string): boolean {
+  let pos = input.indexOf("<");
+  while (pos !== -1) {
+    if (
+      countPrecedingBackslashes(input, pos) % 2 === 0 &&
+      findRawHtmlEnd(input, pos) !== null
+    ) {
+      return true;
+    }
+    pos = input.indexOf("<", pos + 1);
+  }
+  return false;
+}
+
+interface FenceOpen {
+  readonly char: "`" | "~";
+  readonly length: number;
+  readonly lineEnd: number;
+}
+
+function matchFenceOpen(input: string, lineStart: number): FenceOpen | null {
+  let i = lineStart;
+  let spaces = 0;
+  while (i < input.length && input[i] === " " && spaces < 3) {
+    i += 1;
+    spaces += 1;
+  }
+  const fenceChar = input[i];
+  if (fenceChar !== "`" && fenceChar !== "~") return null;
+  let length = 0;
+  while (i < input.length && input[i] === fenceChar) {
+    i += 1;
+    length += 1;
+  }
+  if (length < 3) return null;
+  let lineEnd = input.indexOf("\n", i);
+  if (lineEnd === -1) lineEnd = input.length;
+  const info = input.slice(i, lineEnd);
+  if (fenceChar === "`" && info.includes("`")) {
+    return null;
+  }
+  return { char: fenceChar, length, lineEnd };
+}
+
+function isFenceCloseLine(
+  input: string,
+  lineStart: number,
+  lineEnd: number,
+  char: "`" | "~",
+  minLength: number,
+): boolean {
+  let i = lineStart;
+  let spaces = 0;
+  while (i < lineEnd && input[i] === " " && spaces < 3) {
+    i += 1;
+    spaces += 1;
+  }
+  let count = 0;
+  while (i < lineEnd && input[i] === char) {
+    i += 1;
+    count += 1;
+  }
+  if (count < minLength) return false;
+  while (i < lineEnd) {
+    const ch = input[i];
+    if (ch !== " " && ch !== "\t" && ch !== "\r") return false;
+    i += 1;
+  }
+  return true;
+}
+
+function findFenceBlockEnd(input: string, open: FenceOpen): number {
+  let pos = open.lineEnd;
+  while (pos < input.length) {
+    const lineStart = pos + 1;
+    if (lineStart >= input.length) return input.length;
+    let lineEnd = input.indexOf("\n", lineStart);
+    if (lineEnd === -1) lineEnd = input.length;
+    if (isFenceCloseLine(input, lineStart, lineEnd, open.char, open.length)) {
+      return lineEnd;
+    }
+    pos = lineEnd;
+  }
+  return input.length;
+}
+
+function countPrecedingBackslashes(input: string, index: number): number {
+  let count = 0;
+  let i = index - 1;
+  while (i >= 0 && input[i] === "\\") {
+    count += 1;
+    i -= 1;
+  }
+  return count;
+}
+
+function findInlineCodeSpanEnd(
+  input: string,
+  start: number,
+  tickCount: number,
+): number | null {
+  let i = start + tickCount;
+  while (i < input.length) {
+    const ch = input[i];
+    if (ch === "\n") {
+      let j = i + 1;
+      while (
+        j < input.length &&
+        (input[j] === " " || input[j] === "\t" || input[j] === "\r")
+      ) {
+        j += 1;
+      }
+      if (j < input.length && input[j] === "\n") {
+        return null;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === "`") {
+      let run = 0;
+      while (i + run < input.length && input[i + run] === "`") {
+        run += 1;
+      }
+      if (run === tickCount) {
+        return i + run;
+      }
+      i += run;
+      continue;
+    }
+    i += 1;
+  }
+  return null;
+}
+
+type MarkdownSegment = {
+  readonly kind: "code" | "prose";
+  readonly text: string;
+};
+
+function splitMarkdownCodeSegments(
+  content: string,
+): readonly MarkdownSegment[] {
+  const segments: MarkdownSegment[] = [];
+  let proseStart = 0;
+  let i = 0;
+  let atLineStart = true;
+
+  const flushProse = (end: number) => {
+    if (end > proseStart) {
+      segments.push({ kind: "prose", text: content.slice(proseStart, end) });
+    }
+  };
+
+  while (i < content.length) {
+    if (atLineStart) {
+      const fence = matchFenceOpen(content, i);
+      if (fence !== null) {
+        flushProse(i);
+        const fenceEnd = findFenceBlockEnd(content, fence);
+        segments.push({ kind: "code", text: content.slice(i, fenceEnd) });
+        i = fenceEnd;
+        proseStart = i;
+        atLineStart = false;
+        continue;
+      }
+    }
+
+    const ch = content[i];
+    if (ch === "<" && countPrecedingBackslashes(content, i) % 2 === 0) {
+      const htmlEnd = findRawHtmlEnd(content, i);
+      if (htmlEnd !== null) {
+        atLineStart = content[htmlEnd - 1] === "\n";
+        i = htmlEnd;
+        continue;
+      }
+    }
+
+    if (ch === "`" && countPrecedingBackslashes(content, i) % 2 === 0) {
+      let tickCount = 0;
+      while (i + tickCount < content.length && content[i + tickCount] === "`") {
+        tickCount += 1;
+      }
+      const spanEnd = findInlineCodeSpanEnd(content, i, tickCount);
+      if (spanEnd !== null) {
+        flushProse(i);
+        segments.push({ kind: "code", text: content.slice(i, spanEnd) });
+        i = spanEnd;
+        proseStart = i;
+        atLineStart = false;
+        continue;
+      }
+      i += tickCount;
+      atLineStart = false;
+      continue;
+    }
+
+    atLineStart = ch === "\n";
+    i += 1;
+  }
+
+  flushProse(content.length);
+  return segments;
+}
+
+function extractMarkdownLinkTarget(rawDest: string): string {
+  const trimmed = rawDest.trim();
+  if (trimmed.startsWith("<")) {
+    const close = trimmed.indexOf(">");
+    if (close !== -1) {
+      return trimmed.slice(1, close).trim();
+    }
+  }
+  const spaceIdx = trimmed.search(/\s/);
+  return spaceIdx === -1 ? trimmed : trimmed.slice(0, spaceIdx);
+}
+
+const AUTOLINK_URI_RE = /^<([a-zA-Z][a-zA-Z0-9+.-]{1,31}:[^\s<>]*)>/;
+
+function stripUnsafeMarkdownLinks(prose: string): string {
+  let out = "";
+  let i = 0;
+  while (i < prose.length) {
+    if (prose[i] === "<" && countPrecedingBackslashes(prose, i) % 2 === 0) {
+      const autoMatch = AUTOLINK_URI_RE.exec(prose.slice(i));
+      if (autoMatch !== null && autoMatch[1] !== undefined) {
+        if (!isSafeHtmlUrl(autoMatch[1], true)) {
+          i += autoMatch[0].length;
+          continue;
+        }
+        out += autoMatch[0];
+        i += autoMatch[0].length;
+        continue;
+      }
+    }
+    const isImage = prose[i] === "!" && prose[i + 1] === "[";
+    const bracketStart = isImage ? i + 1 : prose[i] === "[" ? i : -1;
+    if (bracketStart === -1) {
+      out += prose[i] ?? "";
+      i += 1;
+      continue;
+    }
+    const closeBracket = prose.indexOf("]", bracketStart + 1);
+    if (
+      closeBracket === -1 ||
+      prose[closeBracket + 1] !== "(" ||
+      prose.slice(bracketStart + 1, closeBracket).includes("\n")
+    ) {
+      out += prose[i] ?? "";
+      i += 1;
+      continue;
+    }
+    let j = closeBracket + 2;
+    let depth = 1;
+    while (j < prose.length && depth > 0 && prose[j] !== "\n") {
+      if (prose[j] === "(") depth += 1;
+      else if (prose[j] === ")") depth -= 1;
+      j += 1;
+    }
+    if (depth !== 0) {
+      out += prose[i] ?? "";
+      i += 1;
+      continue;
+    }
+    const label = prose.slice(bracketStart + 1, closeBracket);
+    const dest = prose.slice(closeBracket + 2, j - 1);
+    const target = extractMarkdownLinkTarget(dest);
+    if (target.length > 0 && !isSafeHtmlUrl(target, !isImage)) {
+      out += isImage ? "" : label;
+    } else {
+      out += prose.slice(i, j);
+    }
+    i = j;
+  }
+  return out;
+}
+
+function splitProseBlocks(
+  prose: string,
+): readonly { readonly text: string; readonly separator: string }[] {
+  const blocks: { readonly text: string; readonly separator: string }[] = [];
+  let blockStart = 0;
+  let i = 0;
+
+  while (i < prose.length) {
+    if (prose[i] === "<" && countPrecedingBackslashes(prose, i) % 2 === 0) {
+      const htmlEnd = findRawHtmlEnd(prose, i);
+      if (htmlEnd !== null) {
+        i = htmlEnd;
+        continue;
+      }
+    }
+
+    if (prose[i] === "\n") {
+      let sepEnd = i + 1;
+      let newlines = 1;
+      let k = sepEnd;
+      while (k < prose.length) {
+        if (prose[k] === " " || prose[k] === "\t" || prose[k] === "\r") {
+          k += 1;
+          continue;
+        }
+        if (prose[k] === "\n") {
+          newlines += 1;
+          k += 1;
+          sepEnd = k;
+          continue;
+        }
+        break;
+      }
+      if (newlines >= 2) {
+        blocks.push({
+          text: prose.slice(blockStart, i),
+          separator: prose.slice(i, sepEnd),
+        });
+        blockStart = sepEnd;
+        i = sepEnd;
+        continue;
+      }
+    }
+
+    i += 1;
+  }
+
+  if (blockStart < prose.length) {
+    blocks.push({ text: prose.slice(blockStart), separator: "" });
+  }
+  return blocks;
+}
+
+function protectEscapedLessThan(input: string): {
+  readonly text: string;
+  readonly placeholder: string | null;
+} {
+  let hasEscaped = false;
+  let probe = input.indexOf("<");
+  while (probe !== -1) {
+    if (countPrecedingBackslashes(input, probe) % 2 === 1) {
+      hasEscaped = true;
+      break;
+    }
+    probe = input.indexOf("<", probe + 1);
+  }
+  if (!hasEscaped) {
+    return { text: input, placeholder: null };
+  }
+
+  let seq = 0;
+  let placeholder = "\uE000ALMETIA_ESC_LT_0\uE001";
+  while (input.includes(placeholder)) {
+    seq += 1;
+    placeholder = `\uE000ALMETIA_ESC_LT_${String(seq)}\uE001`;
+  }
+
+  let out = "";
+  let lastCopied = 0;
+  let pos = input.indexOf("<");
+  while (pos !== -1) {
+    if (countPrecedingBackslashes(input, pos) % 2 === 1) {
+      out += input.slice(lastCopied, pos);
+      out += placeholder;
+      lastCopied = pos + 1;
+    }
+    pos = input.indexOf("<", pos + 1);
+  }
+  return { text: out + input.slice(lastCopied), placeholder };
+}
+
+function sanitizeProseBlock(block: string): string {
+  if (!containsRawHtml(block)) {
+    return block;
+  }
+  const leadingMatch = /^\s*/.exec(block);
+  const trailingMatch = /\s*$/.exec(block);
+  const leading = leadingMatch?.[0] ?? "";
+  const trailing = trailingMatch?.[0] ?? "";
+  const innerEnd = Math.max(leading.length, block.length - trailing.length);
+  const inner = block.slice(leading.length, innerEnd);
+  const protectedInner = protectEscapedLessThan(inner);
+  const cleanedRaw = sanitizeHtmlFragment(protectedInner.text);
+  const cleaned =
+    protectedInner.placeholder !== null
+      ? cleanedRaw.replaceAll(protectedInner.placeholder, "<")
+      : cleanedRaw;
+  if (cleaned.trim().length === 0) {
+    if (leading.includes("\n") || trailing.includes("\n")) {
+      return "";
+    }
+    return leading.length > 0 || trailing.length > 0 ? " " : "";
+  }
+  return `${leading}${cleaned}${trailing}`;
+}
+
+function sanitizeProseSegment(prose: string): string {
+  const withoutUnsafeLinks = stripUnsafeMarkdownLinks(prose);
+  if (!containsRawHtml(withoutUnsafeLinks)) {
+    return withoutUnsafeLinks;
+  }
+  const blocks = splitProseBlocks(withoutUnsafeLinks);
+  let out = "";
+  for (const block of blocks) {
+    const cleaned = sanitizeProseBlock(block.text);
+    if (cleaned.length === 0 && block.text.length > 0) {
+      if (out.length === 0) {
+        out += block.separator;
+      }
+      continue;
+    }
+    out += cleaned;
+    out += block.separator;
+  }
+  return out.replace(/\n{3,}/g, "\n\n");
+}
+
+function escapePlainTextHtml(text: string): string {
+  return text
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+function plainTextToSanitizedHtml(content: string): string {
+  const normalized = content.replace(/\r\n?/g, "\n").trim();
+  if (normalized.length === 0) return "";
+  return normalized
+    .split(/\n{2,}/)
+    .map((paragraph) => paragraph.trim())
+    .filter((paragraph) => paragraph.length > 0)
+    .map(
+      (paragraph) =>
+        `<p>${paragraph.split("\n").map(escapePlainTextHtml).join("<br>")}</p>`,
+    )
+    .join("\n");
+}
+
+function escapeMarkdownHtmlTagsInProse(prose: string): string {
+  let out = "";
+  let lastCopied = 0;
+  let pos = prose.indexOf("<");
+  while (pos !== -1) {
+    const nextCh = prose[pos + 1];
+    if (
+      countPrecedingBackslashes(prose, pos) % 2 === 0 &&
+      (nextCh === "!" || nextCh === "?" || findRawHtmlEnd(prose, pos) !== null)
+    ) {
+      out += prose.slice(lastCopied, pos);
+      out += "\\<";
+      lastCopied = pos + 1;
+    }
+    pos = prose.indexOf("<", pos + 1);
+  }
+  if (lastCopied === 0) return prose;
+  return out + prose.slice(lastCopied);
+}
+
+function escapeMarkdownHtmlTags(content: string): string {
+  const segments = splitMarkdownCodeSegments(content);
+  let out = "";
+  for (const segment of segments) {
+    switch (segment.kind) {
+      case "code":
+        out += segment.text;
+        break;
+      case "prose":
+        out += escapeMarkdownHtmlTagsInProse(segment.text);
+        break;
+      default: {
+        const unhandled: never = segment.kind;
+        return unhandled;
+      }
+    }
+  }
+  return out;
+}
+
+export interface SanitizedSnapshotContent {
+  readonly sanitizedHtml: string;
+  readonly markdownContent: string;
+}
+
+export function sanitizePlainTextSnapshot(
+  content: string,
+): SanitizedSnapshotContent {
+  return {
+    sanitizedHtml: plainTextToSanitizedHtml(content),
+    markdownContent: sanitizeMarkdown(escapeMarkdownHtmlTags(content)),
+  };
+}
+
+export function sanitizeMarkdown(content: string): string {
+  const segments = splitMarkdownCodeSegments(content);
+  let out = "";
+  for (const segment of segments) {
+    switch (segment.kind) {
+      case "code":
+        out += segment.text;
+        break;
+      case "prose":
+        out += sanitizeProseSegment(segment.text);
+        break;
+      default: {
+        const unhandled: never = segment.kind;
+        return unhandled;
+      }
+    }
+  }
+  return out.trim();
+}
+
 async function runDefuddle(html: string, url: string) {
   const mdResult = await Defuddle(html, url, { markdown: true });
   const htmlResult = await Defuddle(html, url, { markdown: false });
   return {
     title: mdResult.title || htmlResult.title || url,
     author: mdResult.author || htmlResult.author || null,
-    markdown: mdResult.content.trim(),
-    sanitizedHtml: htmlResult.content.trim(),
+    markdown: sanitizeMarkdown(mdResult.content),
+    sanitizedHtml: sanitize(htmlResult.content),
     wordCount: mdResult.wordCount,
   };
 }
@@ -128,6 +2326,18 @@ export function extractUrl(
   rawUrl: string,
 ): Effect.Effect<ExtractedDocument, IngestionError, WebFetchService> {
   return Effect.gen(function* () {
+    const syncCheck = resolveTargetSyncCheck(rawUrl);
+    if (!syncCheck.ok) {
+      return yield* Effect.fail(
+        new IngestionError({
+          url: rawUrl,
+          stage: "fetch",
+          message: syncCheck.reason,
+          code: "blocked_target",
+        }),
+      );
+    }
+
     const canonicalUrl = yield* Effect.try({
       try: () => canonicalizeUrl(rawUrl),
       catch: () =>
@@ -135,18 +2345,51 @@ export function extractUrl(
           url: rawUrl,
           stage: "fetch",
           message: "Invalid URL",
+          code: "blocked_target",
         }),
     });
 
     const fetcher = yield* WebFetchService;
+    if (fetcher.lookup !== undefined) {
+      yield* guardTarget(canonicalUrl).pipe(
+        Effect.mapError(
+          (err) =>
+            new IngestionError({
+              url: canonicalUrl,
+              stage: "fetch",
+              message: err.reason,
+              code: err.code,
+            }),
+        ),
+      );
+    }
+
     const rawHtml = yield* Effect.tryPromise({
       try: () => fetcher.fetchHtml(canonicalUrl),
-      catch: (err) =>
-        new IngestionError({
+      catch: (err) => {
+        if (err instanceof FetchFailed) {
+          return new IngestionError({
+            url: canonicalUrl,
+            stage: "fetch",
+            message: err.reason,
+            code: err.code,
+          });
+        }
+        if (err instanceof BlockedTarget) {
+          return new IngestionError({
+            url: canonicalUrl,
+            stage: "fetch",
+            message: err.reason,
+            code: "blocked_target",
+          });
+        }
+        return new IngestionError({
           url: canonicalUrl,
           stage: "fetch",
           message: err instanceof Error ? err.message : "Failed to fetch URL",
-        }),
+          code: "network_error",
+        });
+      },
     });
 
     let extracted = yield* Effect.tryPromise({
@@ -157,6 +2400,7 @@ export function extractUrl(
           stage: "extract",
           message:
             err instanceof Error ? err.message : "Defuddle extraction failed",
+          code: "extract_error",
         }),
     });
 
@@ -175,6 +2419,7 @@ export function extractUrl(
             stage: "fallback",
             message:
               err instanceof Error ? err.message : "Rendered fallback failed",
+            code: "network_error",
           }),
       });
       if (renderedHtml.trim().length > 0) {
@@ -188,6 +2433,7 @@ export function extractUrl(
                 err instanceof Error
                   ? err.message
                   : "Fallback extraction failed",
+              code: "extract_error",
             }),
         });
         if (fallbackResult.wordCount > extracted.wordCount) {

@@ -7,6 +7,7 @@ import {
   spaces,
   withSpaceTransaction,
 } from "@almetia/db";
+import { createInMemoryJobTransport } from "@almetia/jobs";
 import { captureSharedLink } from "@almetia/mobile/share";
 import { queueOfflineHighlight, syncMobileSpace } from "@almetia/mobile/sync";
 import { createLocalSpaceStore, openAutoSqlite } from "@almetia/sqlite-sync";
@@ -67,6 +68,7 @@ describe("Almetia M2 Mobile Offline End-to-End Journey", () => {
     const apiApp = createApiApp({
       spaceDb,
       jwks: { jwksUrl: "https://jwks.local/m2", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
     });
 
     const apiFetch = async (url: string, init?: RequestInit) => {

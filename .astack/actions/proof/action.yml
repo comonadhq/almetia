@@ -1,0 +1,31 @@
+name: Almetia change proof
+description: Check the current Almetia proof contract on every candidate.
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-java@dded0888837ed1f317902acf8a20df0ad188d165
+      if: ${{ !cancelled() }}
+      with:
+        distribution: temurin
+        java-version: "17"
+    - name: Prepare pinned proof CLI
+      if: ${{ !cancelled() }}
+      shell: bash
+      run: |
+        set -eo pipefail
+        proof_bin=$(mktemp -d "$RUNNER_TEMP/almetia-proof.XXXXXXXX")
+        curl --fail --silent --show-error --location \
+          https://raw.githubusercontent.com/vahaah/astack/dce01358b33b81dd94ef23e1b731ee52fad8160d/dist/cli/astack.js \
+          --output "$proof_bin/astack"
+        expected="1693272289a657beeb090cec6c3d98f9bed9251355dadd79841abe71828342ee"
+        actual=$(sha256sum "$proof_bin/astack" 2>/dev/null || shasum -a 256 "$proof_bin/astack")
+        if [ "${actual%% *}" != "$expected" ]; then
+          echo "astack checksum mismatch: expected $expected, got ${actual%% *}" >&2
+          exit 1
+        fi
+        chmod 700 "$proof_bin/astack"
+        echo "$proof_bin" >> "$GITHUB_PATH"
+    - name: change-proof
+      if: ${{ !cancelled() }}
+      shell: bash
+      run: astack check proof --base "$PROOF_BASE"

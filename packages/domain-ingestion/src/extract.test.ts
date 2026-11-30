@@ -1,10 +1,29 @@
 import { describe, expect, test } from "bun:test";
-import { Effect, Layer } from "effect";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import http from "node:http";
+import https from "node:https";
+import net from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Duplex } from "node:stream";
+import tls from "node:tls";
+import zlib from "node:zlib";
+import { Cause, Effect, Exit, Layer, Option } from "effect";
 import { chunkMarkdown } from "./chunker";
 import {
+  buildPinnedTlsConnectOptions,
   canonicalizeUrl,
   extractUrl,
+  fetchGuarded,
+  fetchPage,
+  guardTarget,
+  MAX_FETCH_BODY_BYTES,
+  makeGuardedWebFetchLayer,
   rewriteMarkdownImageUrls,
+  sanitize,
+  sanitizeMarkdown,
+  sanitizePlainTextSnapshot,
   WebFetchService,
 } from "./extract";
 
@@ -27,12 +46,24 @@ const SAMPLE_ARTICLE_HTML = `<!doctype html>
 </html>`;
 
 describe("@almetia/domain-ingestion", () => {
-  test("canonicalizes URLs by stripping tracking parameters, hashes, and trailing slashes", () => {
-    expect(
-      canonicalizeUrl(
+  test("canonicalizes URLs idempotently by stripping tracking parameters, hashes, and trailing slashes", () => {
+    const cases = [
+      [
         "https://Example.COM/essays/metis/?utm_source=twitter&b=2&fbclid=xyz&a=1#section",
-      ),
-    ).toBe("https://example.com/essays/metis?a=1&b=2");
+        "https://example.com/essays/metis?a=1&b=2",
+      ],
+      [
+        "https://Example.COM/essays/metis///?utm_campaign=launch&ref=hn#top",
+        "https://example.com/essays/metis",
+      ],
+      ["https://Example.COM:443/?gclid=123#frag", "https://example.com/"],
+    ] as const;
+
+    for (const [raw, expected] of cases) {
+      const once = canonicalizeUrl(raw);
+      expect(once).toBe(expected);
+      expect(canonicalizeUrl(once)).toBe(once);
+    }
   });
 
   test("extracts Markdown with code blocks, image URLs, and passage chunks via defuddle", async () => {
@@ -87,5 +118,1105 @@ describe("@almetia/domain-ingestion", () => {
     expect(fallbackCalled).toBe(1);
     expect(doc.extractedWith).toBe("defuddle_playwright");
     expect(doc.wordCount).toBeGreaterThan(25);
+  });
+
+  test("guardTarget refuses non-HTTP schemes, blocked IPv4/IPv6 ranges, and multi-answer DNS [control:blocked-targets]", async () => {
+    const blockedUrls = [
+      "file:///etc/passwd",
+      "ftp://example.com/archive.zip",
+      "gopher://example.com/1",
+      "javascript:alert(1)",
+      "http://localhost/admin",
+      "http://sub.localhost/admin",
+      "http://127.0.0.1/secret",
+      "http://127.255.255.254/secret",
+      "http://10.0.0.1/internal",
+      "http://172.16.0.1/internal",
+      "http://172.31.255.254/internal",
+      "http://192.168.1.1/router",
+      "http://169.254.169.254/latest/meta-data",
+      "http://100.64.0.1/cgnat",
+      "http://100.127.255.254/cgnat",
+      "http://0.0.0.0/",
+      "http://[::1]/",
+      "http://[::]/",
+      "http://[fc00::1]/",
+      "http://[fd12:3456::1]/",
+      "http://[fe80::1]/",
+      "http://[::ffff:127.0.0.1]/",
+      "http://[::ffff:169.254.169.254]/",
+      "http://[::ffff:93.184.216.34]/",
+    ];
+
+    const layer = makeGuardedWebFetchLayer({
+      lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+    });
+
+    for (const target of blockedUrls) {
+      const exit = await Effect.runPromiseExit(
+        Effect.provide(guardTarget(target), layer),
+      );
+      expect(Exit.isFailure(exit)).toBe(true);
+      if (Exit.isFailure(exit)) {
+        const err = Option.getOrUndefined(Cause.failureOption(exit.cause));
+        expect(err?.code).toBe("blocked_target");
+      }
+    }
+
+    const multiAnswerLayer = makeGuardedWebFetchLayer({
+      lookup: async () => [
+        { address: "93.184.216.34", family: 4 },
+        { address: "127.0.0.1", family: 4 },
+      ],
+    });
+    const multiExit = await Effect.runPromiseExit(
+      Effect.provide(
+        guardTarget("https://dual.example/page"),
+        multiAnswerLayer,
+      ),
+    );
+    expect(Exit.isFailure(multiExit)).toBe(true);
+    if (Exit.isFailure(multiExit)) {
+      const err = Option.getOrUndefined(Cause.failureOption(multiExit.cause));
+      expect(err?.code).toBe("blocked_target");
+    }
+
+    const allowedExit = await Effect.runPromiseExit(
+      Effect.provide(guardTarget("https://public.example/essay"), layer),
+    );
+    expect(Exit.isSuccess(allowedExit)).toBe(true);
+  });
+
+  test("keeps transient DNS lookup errors retryable while blocking private targets", async () => {
+    const transientLayer = makeGuardedWebFetchLayer({
+      lookup: async (hostname) => {
+        const err = new Error(`getaddrinfo EAI_AGAIN ${hostname}`);
+        throw Object.assign(err, { code: "EAI_AGAIN" });
+      },
+    });
+
+    const guardExit = await Effect.runPromiseExit(
+      Effect.provide(
+        guardTarget("https://transient.example/article"),
+        transientLayer,
+      ),
+    );
+    expect(Exit.isFailure(guardExit)).toBe(true);
+    if (Exit.isFailure(guardExit)) {
+      const err = Option.getOrUndefined(Cause.failureOption(guardExit.cause));
+      expect(err?._tag).toBe("FetchFailed");
+      expect(err?.code).toBe("dns_lookup_failed");
+      if (err?._tag === "FetchFailed") {
+        expect(err.retryable).toBe(true);
+      }
+    }
+
+    const pageExit = await Effect.runPromiseExit(
+      Effect.provide(
+        fetchPage("https://transient.example/article"),
+        transientLayer,
+      ),
+    );
+    expect(Exit.isFailure(pageExit)).toBe(true);
+    if (Exit.isFailure(pageExit)) {
+      const err = Option.getOrUndefined(Cause.failureOption(pageExit.cause));
+      expect(err?.code).toBe("dns_lookup_failed");
+      expect(err?.retryable).toBe(true);
+    }
+
+    const extractExit = await Effect.runPromiseExit(
+      Effect.provide(
+        extractUrl("https://transient.example/article"),
+        transientLayer,
+      ),
+    );
+    expect(Exit.isFailure(extractExit)).toBe(true);
+    if (Exit.isFailure(extractExit)) {
+      const err = Option.getOrUndefined(Cause.failureOption(extractExit.cause));
+      expect(err?.code).toBe("dns_lookup_failed");
+    }
+
+    const emptyDnsLayer = makeGuardedWebFetchLayer({
+      lookup: async () => [],
+    });
+    const emptyExit = await Effect.runPromiseExit(
+      Effect.provide(
+        guardTarget("https://empty.example/article"),
+        emptyDnsLayer,
+      ),
+    );
+    expect(Exit.isFailure(emptyExit)).toBe(true);
+    if (Exit.isFailure(emptyExit)) {
+      const err = Option.getOrUndefined(Cause.failureOption(emptyExit.cause));
+      expect(err?._tag).toBe("FetchFailed");
+      expect(err?.code).toBe("dns_lookup_failed");
+    }
+
+    const privateExit = await Effect.runPromiseExit(
+      Effect.provide(guardTarget("http://127.0.0.1/secret"), transientLayer),
+    );
+    expect(Exit.isFailure(privateExit)).toBe(true);
+    if (Exit.isFailure(privateExit)) {
+      const err = Option.getOrUndefined(Cause.failureOption(privateExit.cause));
+      expect(err?._tag).toBe("BlockedTarget");
+      expect(err?.code).toBe("blocked_target");
+    }
+  });
+
+  test("fetchGuarded pins resolved IP, blocks DNS rebinding to loopback, enforces 5 redirects and 5 MB limit", async () => {
+    const secretHits: string[] = [];
+    const server = http.createServer((req, res) => {
+      const urlPath = req.url ?? "/";
+      if (urlPath === "/ok") {
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+        res.end("<html><body><p>Pinned fetch ok</p></body></html>");
+        return;
+      }
+      if (urlPath === "/redirect-to-loopback") {
+        res.writeHead(302, { location: `http://127.0.0.1:${port}/secret` });
+        res.end();
+        return;
+      }
+      if (urlPath === "/secret") {
+        secretHits.push(urlPath);
+        res.writeHead(200, { "content-type": "text/plain" });
+        res.end("TOP SECRET");
+        return;
+      }
+      if (urlPath.startsWith("/hop/")) {
+        const hop = Number(urlPath.slice("/hop/".length));
+        if (hop < 6) {
+          res.writeHead(302, { location: `/hop/${hop + 1}` });
+          res.end();
+          return;
+        }
+        res.writeHead(200, { "content-type": "text/html" });
+        res.end("<p>Reached hop 6</p>");
+        return;
+      }
+      if (urlPath === "/oversized") {
+        res.writeHead(200, { "content-type": "text/html" });
+        const chunk = Buffer.alloc(1024 * 1024, 0x61);
+        for (let i = 0; i < 6; i += 1) {
+          res.write(chunk);
+        }
+        res.end();
+        return;
+      }
+      res.writeHead(404);
+      res.end("Not found");
+    });
+
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", resolve),
+    );
+    const addr = server.address();
+    const port = typeof addr === "object" && addr !== null ? addr.port : 0;
+
+    try {
+      const pinnedTargets: string[] = [];
+      const fixtureLayer = makeGuardedWebFetchLayer({
+        lookup: async (hostname) => {
+          if (hostname === "fixtures.example") {
+            return [{ address: "93.184.216.34", family: 4 }];
+          }
+          return [{ address: "127.0.0.1", family: 4 }];
+        },
+        createConnection: (target) => {
+          pinnedTargets.push(`${target.address}:${target.port}`);
+          return net.connect({ host: "127.0.0.1", port });
+        },
+      });
+
+      const okBody = await Effect.runPromise(
+        Effect.provide(
+          fetchGuarded(`http://fixtures.example:${port}/ok`),
+          fixtureLayer,
+        ),
+      );
+      expect(okBody).toContain("Pinned fetch ok");
+      expect(pinnedTargets).toEqual([`93.184.216.34:${port}`]);
+
+      const redirectBlocked = await Effect.runPromiseExit(
+        Effect.provide(
+          fetchPage(`http://fixtures.example:${port}/redirect-to-loopback`),
+          fixtureLayer,
+        ),
+      );
+      expect(Exit.isFailure(redirectBlocked)).toBe(true);
+      if (Exit.isFailure(redirectBlocked)) {
+        const err = Option.getOrUndefined(
+          Cause.failureOption(redirectBlocked.cause),
+        );
+        expect(err?.code).toBe("blocked_target");
+      }
+      expect(secretHits).toEqual([]);
+
+      const okFiveHops = await Effect.runPromise(
+        Effect.provide(
+          fetchPage(`http://fixtures.example:${port}/hop/1`),
+          fixtureLayer,
+        ),
+      );
+      expect(okFiveHops).toContain("Reached hop 6");
+
+      const tooManyRedirects = await Effect.runPromiseExit(
+        Effect.provide(
+          fetchPage(`http://fixtures.example:${port}/hop/0`),
+          fixtureLayer,
+        ),
+      );
+      expect(Exit.isFailure(tooManyRedirects)).toBe(true);
+      if (Exit.isFailure(tooManyRedirects)) {
+        const err = Option.getOrUndefined(
+          Cause.failureOption(tooManyRedirects.cause),
+        );
+        expect(err?.code).toBe("too_many_redirects");
+      }
+
+      const oversized = await Effect.runPromiseExit(
+        Effect.provide(
+          fetchPage(`http://fixtures.example:${port}/oversized`),
+          fixtureLayer,
+        ),
+      );
+      expect(Exit.isFailure(oversized)).toBe(true);
+      if (Exit.isFailure(oversized)) {
+        const err = Option.getOrUndefined(Cause.failureOption(oversized.cause));
+        expect(err?.code).toBe("body_too_large");
+      }
+
+      let dnsCalls = 0;
+      let rebindSocketOpened = 0;
+      const rebindLayer = makeGuardedWebFetchLayer({
+        lookup: async () => {
+          dnsCalls += 1;
+          if (dnsCalls === 1) {
+            return [{ address: "93.184.216.34", family: 4 }];
+          }
+          return [{ address: "127.0.0.1", family: 4 }];
+        },
+        createConnection: () => {
+          rebindSocketOpened += 1;
+          return net.connect({ host: "127.0.0.1", port });
+        },
+      });
+      const rebindExit = await Effect.runPromiseExit(
+        Effect.provide(
+          fetchGuarded(`http://rebind.example:${port}/secret`),
+          rebindLayer,
+        ),
+      );
+      expect(Exit.isFailure(rebindExit)).toBe(true);
+      if (Exit.isFailure(rebindExit)) {
+        const err = Option.getOrUndefined(
+          Cause.failureOption(rebindExit.cause),
+        );
+        expect(err?.code).toBe("blocked_target");
+      }
+      expect(rebindSocketOpened).toBe(0);
+      expect(secretHits).toEqual([]);
+    } finally {
+      server.close();
+    }
+  });
+
+  test("decodes gzip, deflate, and br responses before extraction and rejects oversized compressed or decompressed bodies", async () => {
+    const gzipArticle = zlib.gzipSync(Buffer.from(SAMPLE_ARTICLE_HTML, "utf8"));
+    const deflateArticle = zlib.deflateSync(
+      Buffer.from(SAMPLE_ARTICLE_HTML, "utf8"),
+    );
+    const brArticle = zlib.brotliCompressSync(
+      Buffer.from(SAMPLE_ARTICLE_HTML, "utf8"),
+    );
+    const stackedArticle = zlib.brotliCompressSync(gzipArticle);
+    const gzipBomb = zlib.gzipSync(
+      Buffer.alloc(MAX_FETCH_BODY_BYTES + 1024 * 1024, 0x61),
+    );
+    const oversizedWire = Buffer.alloc(2048, 0x42);
+
+    const server = http.createServer((req, res) => {
+      const urlPath = req.url ?? "/";
+      if (urlPath === "/gzip") {
+        res.writeHead(200, {
+          "content-type": "text/html; charset=utf-8",
+          "content-encoding": "gzip",
+        });
+        res.end(gzipArticle);
+        return;
+      }
+      if (urlPath === "/deflate") {
+        res.writeHead(200, {
+          "content-type": "text/html; charset=utf-8",
+          "content-encoding": "deflate",
+        });
+        res.end(deflateArticle);
+        return;
+      }
+      if (urlPath === "/br") {
+        res.writeHead(200, {
+          "content-type": "text/html; charset=utf-8",
+          "content-encoding": "br",
+        });
+        res.end(brArticle);
+        return;
+      }
+      if (urlPath === "/stacked") {
+        res.writeHead(200, {
+          "content-type": "text/html; charset=utf-8",
+          "content-encoding": "gzip, br",
+        });
+        res.end(stackedArticle);
+        return;
+      }
+      if (urlPath === "/gzip-bomb") {
+        res.writeHead(200, {
+          "content-type": "text/html; charset=utf-8",
+          "content-encoding": "gzip",
+        });
+        res.end(gzipBomb);
+        return;
+      }
+      if (urlPath === "/wire-oversized") {
+        res.writeHead(200, {
+          "content-type": "text/html; charset=utf-8",
+          "content-encoding": "gzip",
+        });
+        res.write(oversizedWire);
+        res.end();
+        return;
+      }
+      if (urlPath === "/unsupported") {
+        res.writeHead(200, {
+          "content-type": "text/html; charset=utf-8",
+          "content-encoding": "zstd",
+        });
+        res.end(Buffer.from("compressed-unknown"));
+        return;
+      }
+      res.writeHead(404);
+      res.end("Not found");
+    });
+
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", resolve),
+    );
+    const addr = server.address();
+    const port = typeof addr === "object" && addr !== null ? addr.port : 0;
+
+    try {
+      const layer = makeGuardedWebFetchLayer({
+        lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+        createConnection: () => net.connect({ host: "127.0.0.1", port }),
+      });
+
+      const extractedGzip = await Effect.runPromise(
+        Effect.provide(
+          extractUrl(`http://compressed.example:${port}/gzip`),
+          layer,
+        ),
+      );
+      expect(extractedGzip.title).toBe("Metis and Memory");
+      expect(extractedGzip.markdown).toContain("Resourceful intelligence");
+
+      const deflateBody = await Effect.runPromise(
+        Effect.provide(
+          fetchPage(`http://compressed.example:${port}/deflate`),
+          layer,
+        ),
+      );
+      expect(deflateBody).toContain("<title>Metis and Memory</title>");
+
+      const brBody = await Effect.runPromise(
+        Effect.provide(
+          fetchPage(`http://compressed.example:${port}/br`),
+          layer,
+        ),
+      );
+      expect(brBody).toContain("<title>Metis and Memory</title>");
+
+      const stackedBody = await Effect.runPromise(
+        Effect.provide(
+          fetchPage(`http://compressed.example:${port}/stacked`),
+          layer,
+        ),
+      );
+      expect(stackedBody).toContain("<title>Metis and Memory</title>");
+
+      expect(gzipBomb.byteLength).toBeLessThan(MAX_FETCH_BODY_BYTES);
+      const bombExit = await Effect.runPromiseExit(
+        Effect.provide(
+          fetchPage(`http://compressed.example:${port}/gzip-bomb`),
+          layer,
+        ),
+      );
+      expect(Exit.isFailure(bombExit)).toBe(true);
+      if (Exit.isFailure(bombExit)) {
+        const err = Option.getOrUndefined(Cause.failureOption(bombExit.cause));
+        expect(err?.code).toBe("body_too_large");
+        expect(err?.retryable).toBe(false);
+      }
+
+      const tightLayer = makeGuardedWebFetchLayer({
+        lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+        createConnection: () => net.connect({ host: "127.0.0.1", port }),
+        maxBytes: 1024,
+      });
+      const wireExit = await Effect.runPromiseExit(
+        Effect.provide(
+          fetchPage(`http://compressed.example:${port}/wire-oversized`),
+          tightLayer,
+        ),
+      );
+      expect(Exit.isFailure(wireExit)).toBe(true);
+      if (Exit.isFailure(wireExit)) {
+        const err = Option.getOrUndefined(Cause.failureOption(wireExit.cause));
+        expect(err?.code).toBe("body_too_large");
+        expect(err?.retryable).toBe(false);
+      }
+
+      const unsupportedExit = await Effect.runPromiseExit(
+        Effect.provide(
+          fetchPage(`http://compressed.example:${port}/unsupported`),
+          layer,
+        ),
+      );
+      expect(Exit.isFailure(unsupportedExit)).toBe(true);
+      if (Exit.isFailure(unsupportedExit)) {
+        const err = Option.getOrUndefined(
+          Cause.failureOption(unsupportedExit.cause),
+        );
+        expect(err?.code).not.toBe("blocked_target");
+        expect(err?.retryable).toBe(false);
+      }
+    } finally {
+      server.close();
+    }
+  });
+
+  test("sanitize strips script, iframe, event attributes, and javascript links across fetch extraction", async () => {
+    const dirty = `<!doctype html>
+      <html>
+        <head><title>Safe Reading</title></head>
+        <body>
+          <article>
+            <h1>Safe Reading</h1>
+            <script>window.pwned = true;</script>
+            <iframe src="https://evil.example/frame"></iframe>
+            <p onclick="steal()">Spaced repetition works best when every archived Snapshot strips unsafe markup before storage in the reader database.</p>
+            <p><img src="https://cdn.example.com/chart.png" alt="Chart" onerror="alert(1)" /></p>
+            <p><a href="javascript:alert(2)" onmouseover="evil()">Bad link</a> and <a href="java&#x09;script:alert(3)">Obfuscated</a> and <a href="https://almetia.com/guide">Good link</a>.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const cleaned = sanitize(dirty);
+    expect(cleaned).not.toContain("<script");
+    expect(cleaned).not.toContain("window.pwned");
+    expect(cleaned).not.toContain("<iframe");
+    expect(cleaned).not.toContain("onerror");
+    expect(cleaned).not.toContain("onclick");
+    expect(cleaned).not.toContain("onmouseover");
+    expect(cleaned).not.toContain("javascript:");
+    expect(cleaned).toContain("https://almetia.com/guide");
+    expect(cleaned).toContain("https://cdn.example.com/chart.png");
+    expect(sanitize(cleaned)).toBe(cleaned);
+
+    const stubLayer = Layer.succeed(WebFetchService, {
+      fetchHtml: async () => dirty,
+    });
+    const extracted = await Effect.runPromise(
+      Effect.provide(extractUrl("https://safe.example/post"), stubLayer),
+    );
+    expect(extracted.sanitizedHtml).not.toContain("<script");
+    expect(extracted.sanitizedHtml).not.toContain("<iframe");
+    expect(extracted.sanitizedHtml).not.toContain("onerror");
+    expect(extracted.sanitizedHtml).not.toContain("onclick");
+    expect(extracted.sanitizedHtml).not.toContain("javascript:");
+    expect(extracted.markdown).not.toContain("javascript:");
+    expect(extracted.markdown).not.toContain("<script");
+    expect(extracted.markdown).not.toContain("onerror");
+  });
+
+  test("preserves literal HTML inside Markdown code spans and fences while stripping raw HTML outside code", async () => {
+    const markdownArticle = [
+      "# Button Component Guide",
+      "",
+      "> Keep Markdown blockquotes intact.",
+      "",
+      "Render a form action with a fenced example:",
+      "",
+      "```html",
+      "<button>Save</button>",
+      '<script>console.log("fence-example")</script>',
+      "```",
+      "",
+      "<script>window.pwned = true;</script>",
+      '<iframe src="https://evil.example/embed"></iframe>',
+      "<script>alert(`template-xss`)</script>",
+      '<img src="https://cdn.example.com/a.png" onerror="alert(`attr-xss`)" />',
+      "",
+      'Inline example `<button>Cancel</button>` and ``Use `<input type="text">` here``.',
+      "",
+      "If x<y then render `<button>Go</button>` safely.",
+      "",
+      "~~~html",
+      '<iframe src="https://docs.example/frame"></iframe>',
+      "~~~",
+      "",
+      "Avoid [bad link](javascript:alert(1)) and <javascript:alert(2)> outside code, keep <https://almetia.com>.",
+    ].join("\n");
+
+    const cleaned = sanitizeMarkdown(markdownArticle);
+
+    expect(cleaned).toContain("```html\n<button>Save</button>");
+    expect(cleaned).toContain('<script>console.log("fence-example")</script>');
+    expect(cleaned).toContain("`<button>Cancel</button>`");
+    expect(cleaned).toContain('``Use `<input type="text">` here``');
+    expect(cleaned).toContain("`<button>Go</button>`");
+    expect(cleaned).toContain(
+      '~~~html\n<iframe src="https://docs.example/frame"></iframe>\n~~~',
+    );
+    expect(cleaned).toContain("> Keep Markdown blockquotes intact.");
+    expect(cleaned).toContain("<https://almetia.com>");
+    expect(cleaned).not.toContain("window.pwned");
+    expect(cleaned).not.toContain("evil.example");
+    expect(cleaned).not.toContain("template-xss");
+    expect(cleaned).not.toContain("attr-xss");
+    expect(cleaned).not.toContain("onerror");
+    expect(cleaned).not.toContain("javascript:alert(1)");
+    expect(cleaned).not.toContain("javascript:alert(2)");
+    expect(sanitizeMarkdown(cleaned)).toBe(cleaned);
+
+    const htmlWithCodeExample = `<!doctype html>
+      <html>
+        <head><title>HTML Components</title></head>
+        <body>
+          <article>
+            <h1>HTML Components</h1>
+            <p>Technical articles often include literal markup snippets inside fenced code blocks and inline code spans so readers can copy exact tags.</p>
+            <pre><code class="language-html">&lt;button&gt;Save&lt;/button&gt;</code></pre>
+            <p>Use <code>&lt;button&gt;Cancel&lt;/button&gt;</code> for secondary actions in dialogs and forms.</p>
+            <script>window.pwned = true;</script>
+            <iframe src="https://evil.example/frame"></iframe>
+          </article>
+        </body>
+      </html>`;
+
+    const stubLayer = Layer.succeed(WebFetchService, {
+      fetchHtml: async () => htmlWithCodeExample,
+    });
+    const extracted = await Effect.runPromise(
+      Effect.provide(extractUrl("https://docs.example/buttons"), stubLayer),
+    );
+    expect(extracted.markdown).toContain("<button>Save</button>");
+    expect(extracted.markdown).toContain("<button>Cancel</button>");
+    expect(extracted.markdown).not.toContain("window.pwned");
+    expect(extracted.markdown).not.toContain("evil.example");
+  });
+
+  test("preserves IP literal hostname for TLS certificate verification while omitting SNI", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "almetia-tls-ip-san-"));
+    const keyPath = join(dir, "key.pem");
+    const certPath = join(dir, "cert.pem");
+    execFileSync("openssl", [
+      "req",
+      "-x509",
+      "-newkey",
+      "ec",
+      "-pkeyopt",
+      "ec_paramgen_curve:prime256v1",
+      "-nodes",
+      "-keyout",
+      keyPath,
+      "-out",
+      certPath,
+      "-days",
+      "1",
+      "-subj",
+      "/CN=tls.example",
+      "-addext",
+      "subjectAltName=IP:93.184.216.34,IP:2001:db8::1,DNS:tls.example",
+    ]);
+    const key = readFileSync(keyPath);
+    const cert = readFileSync(certPath);
+
+    const seenSni: (string | null)[] = [];
+    const server = https.createServer({ key, cert }, (req, res) => {
+      const servername =
+        "servername" in req.socket && typeof req.socket.servername === "string"
+          ? req.socket.servername
+          : null;
+      seenSni.push(servername);
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end("<html><body><p>Verified IP SAN</p></body></html>");
+    });
+
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", resolve),
+    );
+    const addr = server.address();
+    const port = typeof addr === "object" && addr !== null ? addr.port : 0;
+
+    try {
+      const dummySocket = new net.Socket();
+      const ipv4Opts = buildPinnedTlsConnectOptions(
+        {
+          protocol: "https:",
+          hostname: "93.184.216.34",
+          port,
+          address: "93.184.216.34",
+          family: 4,
+        },
+        dummySocket,
+      );
+      expect(ipv4Opts.host).toBe("93.184.216.34");
+      expect(ipv4Opts.servername).toBeUndefined();
+
+      const ipv6Opts = buildPinnedTlsConnectOptions(
+        {
+          protocol: "https:",
+          hostname: "2001:db8::1",
+          port,
+          address: "2001:db8::1",
+          family: 6,
+        },
+        dummySocket,
+      );
+      expect(ipv6Opts.host).toBe("2001:db8::1");
+      expect(ipv6Opts.servername).toBeUndefined();
+
+      const dnsOpts = buildPinnedTlsConnectOptions(
+        {
+          protocol: "https:",
+          hostname: "tls.example",
+          port,
+          address: "93.184.216.34",
+          family: 4,
+        },
+        dummySocket,
+      );
+      expect(dnsOpts.servername).toBe("tls.example");
+      dummySocket.destroy();
+
+      const layer = makeGuardedWebFetchLayer({
+        lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+        createConnection: (target) => {
+          const rawSocket = net.connect({ host: "127.0.0.1", port, family: 4 });
+          return tls.connect({
+            ...buildPinnedTlsConnectOptions(target, rawSocket),
+            ca: cert,
+          });
+        },
+      });
+
+      const ipv4Body = await Effect.runPromise(
+        Effect.provide(fetchGuarded(`https://93.184.216.34:${port}/ok`), layer),
+      );
+      expect(ipv4Body).toContain("Verified IP SAN");
+
+      const ipv6Body = await Effect.runPromise(
+        Effect.provide(fetchGuarded(`https://[2001:db8::1]:${port}/ok`), layer),
+      );
+      expect(ipv6Body).toContain("Verified IP SAN");
+
+      const wrongIpExit = await Effect.runPromiseExit(
+        Effect.provide(fetchGuarded(`https://198.51.100.10:${port}/ok`), layer),
+      );
+      expect(Exit.isFailure(wrongIpExit)).toBe(true);
+      if (Exit.isFailure(wrongIpExit)) {
+        const err = Option.getOrUndefined(
+          Cause.failureOption(wrongIpExit.cause),
+        );
+        expect(err?.code).toBe("network_error");
+        expect(err?.reason).toContain("198.51.100.10");
+      }
+
+      const dnsBody = await Effect.runPromise(
+        Effect.provide(fetchGuarded(`https://tls.example:${port}/ok`), layer),
+      );
+      expect(dnsBody).toContain("Verified IP SAN");
+      expect(seenSni).toEqual([null, null, "tls.example"]);
+    } finally {
+      server.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("preserves backslash-escaped raw-text tags, unclosed tag prose, and extractUrl paragraphs while still stripping closed XSS", async () => {
+    const rawTags = [
+      "script",
+      "style",
+      "title",
+      "textarea",
+      "template",
+      "iframe",
+      "noscript",
+      "svg",
+      "math",
+    ] as const;
+
+    for (const tag of rawTags) {
+      const escapedInput = `Put a \\<${tag}> tag in the head.\n\nSecond paragraph after ${tag}.`;
+      const cleanedEscaped = sanitizeMarkdown(escapedInput);
+      expect(cleanedEscaped).toBe(escapedInput);
+      expect(sanitizeMarkdown(cleanedEscaped)).toBe(cleanedEscaped);
+
+      const unclosedInput = `This week: why the <${tag}> tag blocks rendering.\n\nSecond paragraph after ${tag}.`;
+      const cleanedHtml = sanitize(unclosedInput);
+      expect(cleanedHtml).toBe(
+        `This week: why the  tag blocks rendering.\n\nSecond paragraph after ${tag}.`,
+      );
+      expect(cleanedHtml).not.toContain(`<${tag}`);
+
+      const cleanedMd = sanitizeMarkdown(unclosedInput);
+      expect(cleanedMd).toBe(
+        `This week: why the  tag blocks rendering.\n\nSecond paragraph after ${tag}.`,
+      );
+      expect(cleanedMd).not.toContain(`<${tag}`);
+    }
+
+    expect(
+      sanitizeMarkdown(
+        "Keep \\<script> here and <script>alert(1)</script> keep tail.",
+      ),
+    ).toBe("Keep \\<script&gt; here and  keep tail.");
+    expect(
+      sanitizeMarkdown(
+        "Literal backslash before real \\\\<script>alert(1)</script> tail.",
+      ),
+    ).toBe("Literal backslash before real \\\\ tail.");
+
+    expect(sanitize("<p>Before</p><script>alert(1)</script><p>After</p>")).toBe(
+      "<p>Before</p><p>After</p>",
+    );
+    expect(
+      sanitizeMarkdown("Before\n\n<script>alert(1)</script>\n\nAfter"),
+    ).toBe("Before\n\nAfter");
+    expect(sanitize("<scr<script>ipt>alert(1)")).toBe("alert(1)");
+    expect(sanitize("<scr<style>ipt>alert(1)</script>")).toBe("");
+    expect(sanitize("Before <script/>alert(1)</script> after")).toBe(
+      "Before  after",
+    );
+    expect(sanitize("Before <script/> still here.\n\nSecond paragraph.")).toBe(
+      "Before  still here.\n\nSecond paragraph.",
+    );
+
+    const htmlWithEscapedScriptProse = `<!doctype html>
+      <html>
+        <head><title>Script Loading Guide</title></head>
+        <body>
+          <article>
+            <h1>Script Loading Guide</h1>
+            <p>When browsers encounter a &lt;script&gt; tag in the document head, parsing pauses until the script downloads and executes unless defer is present.</p>
+            <p>Second paragraph explains how defer preserves execution order across multiple external scripts while letting HTML parsing proceed without blocking.</p>
+            <p>Third paragraph covers async scripts for independent analytics widgets that do not depend on DOM construction or other modules.</p>
+            <script>window.pwned = true;</script>
+          </article>
+        </body>
+      </html>`;
+
+    const stubLayer = Layer.succeed(WebFetchService, {
+      fetchHtml: async () => htmlWithEscapedScriptProse,
+    });
+    const extracted = await Effect.runPromise(
+      Effect.provide(
+        extractUrl("https://docs.example/script-loading"),
+        stubLayer,
+      ),
+    );
+    expect(extracted.sanitizedHtml).toContain("&lt;script&gt;");
+    expect(extracted.sanitizedHtml).toContain(
+      "Second paragraph explains how defer preserves execution order",
+    );
+    expect(extracted.sanitizedHtml).toContain(
+      "Third paragraph covers async scripts",
+    );
+    expect(extracted.sanitizedHtml).not.toContain("window.pwned");
+    expect(extracted.markdown).toContain("\\<script>");
+    expect(extracted.markdown).toContain(
+      "Second paragraph explains how defer preserves execution order",
+    );
+    expect(extracted.markdown).toContain(
+      "Third paragraph covers async scripts",
+    );
+    expect(extracted.markdown).not.toContain("window.pwned");
+  });
+
+  test("sanitizePlainTextSnapshot escapes plain text into paragraph HTML and safe Markdown without dropping tag pairs or emitting img elements", () => {
+    const plainText =
+      'Use <script>example</script>.\n\nMention <img> and <img src="x" onerror="alert(1)"> & \'quotes\' here.';
+    const result = sanitizePlainTextSnapshot(plainText);
+
+    expect(result.sanitizedHtml).toBe(
+      "<p>Use &lt;script&gt;example&lt;/script&gt;.</p>\n<p>Mention &lt;img&gt; and &lt;img src=&quot;x&quot; onerror=&quot;alert(1)&quot;&gt; &amp; &#39;quotes&#39; here.</p>",
+    );
+    expect(result.sanitizedHtml).not.toContain("<script");
+    expect(result.sanitizedHtml).not.toContain("<img");
+    expect(result.markdownContent).toBe(
+      'Use \\<script>example\\</script>.\n\nMention \\<img> and \\<img src="x" onerror="alert(1)"> & \'quotes\' here.',
+    );
+    expect(sanitizeMarkdown(result.markdownContent)).toBe(
+      result.markdownContent,
+    );
+  });
+
+  test("preserves content after closed raw blocks and unclosed raw tags when earlier text contains İ", () => {
+    const htmlWithDottedI =
+      "<p>İstanbul</p><style>p{color:red}</style><script><p>Second paragraph.</p>";
+    expect(sanitize(htmlWithDottedI)).toBe(
+      "<p>İstanbul</p><p>Second paragraph.</p>",
+    );
+    expect(sanitizeMarkdown(htmlWithDottedI)).toBe(
+      "<p>İstanbul</p><p>Second paragraph.</p>",
+    );
+
+    const htmlWithDottedIInsideStyle =
+      "<p>İstanbul</p><style>/* İstanbul */</STYLE><script><p>Second paragraph.</p>";
+    expect(sanitize(htmlWithDottedIInsideStyle)).toBe(
+      "<p>İstanbul</p><p>Second paragraph.</p>",
+    );
+    expect(sanitizeMarkdown(htmlWithDottedIInsideStyle)).toBe(
+      "<p>İstanbul</p><p>Second paragraph.</p>",
+    );
+
+    expect(
+      sanitizeMarkdown(
+        "İstanbul<style>/* İstanbul */</style>`<script>keep</script>`",
+      ),
+    ).toBe("İstanbul`<script>keep</script>`");
+  });
+
+  test("falls back across deduplicated validated DNS addresses on connection failure while blocking mixed private answers and never retrying HTTP failures", async () => {
+    const server = http.createServer((req, res) => {
+      const urlPath = req.url ?? "/";
+      if (urlPath === "/article") {
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+        res.end(SAMPLE_ARTICLE_HTML);
+        return;
+      }
+      if (urlPath === "/server-error") {
+        res.writeHead(500, { "content-type": "text/plain" });
+        res.end("upstream failure");
+        return;
+      }
+      if (urlPath === "/oversized") {
+        res.writeHead(200, { "content-type": "text/html" });
+        res.end(Buffer.alloc(2048, 0x61));
+        return;
+      }
+      if (urlPath === "/bad-redirect") {
+        res.writeHead(302);
+        res.end();
+        return;
+      }
+      res.writeHead(404);
+      res.end("Not found");
+    });
+
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", resolve),
+    );
+    const liveAddr = server.address();
+    const livePort =
+      typeof liveAddr === "object" && liveAddr !== null ? liveAddr.port : 0;
+
+    const closedServer = net.createServer();
+    await new Promise<void>((resolve) =>
+      closedServer.listen(0, "127.0.0.1", resolve),
+    );
+    const closedAddr = closedServer.address();
+    const closedPort =
+      typeof closedAddr === "object" && closedAddr !== null
+        ? closedAddr.port
+        : 0;
+    await new Promise<void>((resolve) => closedServer.close(() => resolve()));
+
+    const createHangingSocket = (): Duplex =>
+      new Duplex({
+        read() {},
+        write(_chunk, _encoding, callback) {
+          callback();
+        },
+      });
+
+    try {
+      let lookupCalls = 0;
+      const attemptedTargets: string[] = [];
+      const dualStackLayer = makeGuardedWebFetchLayer({
+        lookup: async () => {
+          lookupCalls += 1;
+          return [
+            { address: "2001:db8::1", family: 6 },
+            { address: "2001:DB8::1", family: 6 },
+            { address: "93.184.216.34", family: 4 },
+          ];
+        },
+        createConnection: (target) => {
+          attemptedTargets.push(`${target.address}:${String(target.family)}`);
+          if (target.address === "93.184.216.34") {
+            return net.connect({ host: "127.0.0.1", port: livePort });
+          }
+          return net.connect({ host: "127.0.0.1", port: closedPort });
+        },
+      });
+
+      const pageHtml = await Effect.runPromise(
+        Effect.provide(
+          fetchPage(`http://dualstack.example:${livePort}/article`),
+          dualStackLayer,
+        ),
+      );
+      expect(pageHtml).toContain("<title>Metis and Memory</title>");
+      expect(lookupCalls).toBe(1);
+      expect(attemptedTargets).toEqual(["2001:db8::1:6", "93.184.216.34:4"]);
+
+      attemptedTargets.length = 0;
+      const extracted = await Effect.runPromise(
+        Effect.provide(
+          extractUrl(`http://dualstack.example:${livePort}/article`),
+          dualStackLayer,
+        ),
+      );
+      expect(extracted.title).toBe("Metis and Memory");
+      expect(extracted.markdown).toContain("Resourceful intelligence");
+      expect(attemptedTargets).toEqual(["2001:db8::1:6", "93.184.216.34:4"]);
+
+      let stallLookupCalls = 0;
+      const stallAttempts: string[] = [];
+      const stalledFirstLayer = makeGuardedWebFetchLayer({
+        timeoutMs: 400,
+        lookup: async () => {
+          stallLookupCalls += 1;
+          return [
+            { address: "2001:db8::2", family: 6 },
+            { address: "93.184.216.34", family: 4 },
+          ];
+        },
+        createConnection: (target) => {
+          stallAttempts.push(`${target.address}:${String(target.family)}`);
+          if (target.address === "93.184.216.34") {
+            return net.connect({ host: "127.0.0.1", port: livePort });
+          }
+          return createHangingSocket();
+        },
+      });
+      const recoveredHtml = await Effect.runPromise(
+        Effect.provide(
+          fetchPage(`http://blackhole.example:${livePort}/article`),
+          stalledFirstLayer,
+        ),
+      );
+      expect(recoveredHtml).toContain("<title>Metis and Memory</title>");
+      expect(stallLookupCalls).toBe(1);
+      expect(stallAttempts).toEqual(["2001:db8::2:6", "93.184.216.34:4"]);
+
+      const allStalledAttempts: string[] = [];
+      const allStalledLayer = makeGuardedWebFetchLayer({
+        timeoutMs: 300,
+        lookup: async () => [
+          { address: "2001:db8::3", family: 6 },
+          { address: "2001:db8::4", family: 6 },
+        ],
+        createConnection: (target) => {
+          allStalledAttempts.push(target.address);
+          return createHangingSocket();
+        },
+      });
+      const allStalledExit = await Effect.runPromiseExit(
+        Effect.provide(
+          fetchPage(`http://all-stalled.example:${livePort}/article`),
+          allStalledLayer,
+        ),
+      );
+      expect(Exit.isFailure(allStalledExit)).toBe(true);
+      if (Exit.isFailure(allStalledExit)) {
+        const err = Option.getOrUndefined(
+          Cause.failureOption(allStalledExit.cause),
+        );
+        expect(err?.code).toBe("network_error");
+        expect(err?.retryable).toBe(true);
+        expect(err?.reason).toContain("300ms");
+      }
+      expect(allStalledAttempts).toEqual(["2001:db8::3", "2001:db8::4"]);
+
+      const noRetryAttempts: string[] = [];
+      const noRetryLayer = makeGuardedWebFetchLayer({
+        maxBytes: 1024,
+        lookup: async () => [
+          { address: "93.184.216.34", family: 4 },
+          { address: "93.184.216.35", family: 4 },
+        ],
+        createConnection: (target) => {
+          noRetryAttempts.push(target.address);
+          return net.connect({ host: "127.0.0.1", port: livePort });
+        },
+      });
+
+      const nonRetryCases = [
+        ["/server-error", "http_error"],
+        ["/oversized", "body_too_large"],
+        ["/bad-redirect", "invalid_redirect"],
+      ] as const;
+
+      for (const [path, expectedCode] of nonRetryCases) {
+        noRetryAttempts.length = 0;
+        const exit = await Effect.runPromiseExit(
+          Effect.provide(
+            fetchPage(`http://no-retry.example:${livePort}${path}`),
+            noRetryLayer,
+          ),
+        );
+        expect(Exit.isFailure(exit)).toBe(true);
+        if (Exit.isFailure(exit)) {
+          const err = Option.getOrUndefined(Cause.failureOption(exit.cause));
+          expect(err?.code).toBe(expectedCode);
+        }
+        expect(noRetryAttempts).toEqual(["93.184.216.34"]);
+      }
+
+      let mixedConnects = 0;
+      const mixedLayer = makeGuardedWebFetchLayer({
+        lookup: async () => [
+          { address: "93.184.216.34", family: 4 },
+          { address: "127.0.0.1", family: 4 },
+        ],
+        createConnection: () => {
+          mixedConnects += 1;
+          return net.connect({ host: "127.0.0.1", port: livePort });
+        },
+      });
+
+      const mixedPageExit = await Effect.runPromiseExit(
+        Effect.provide(
+          fetchPage(`http://mixed.example:${livePort}/article`),
+          mixedLayer,
+        ),
+      );
+      expect(Exit.isFailure(mixedPageExit)).toBe(true);
+      if (Exit.isFailure(mixedPageExit)) {
+        const err = Option.getOrUndefined(
+          Cause.failureOption(mixedPageExit.cause),
+        );
+        expect(err?.code).toBe("blocked_target");
+      }
+
+      const mixedExtractExit = await Effect.runPromiseExit(
+        Effect.provide(
+          extractUrl(`http://mixed.example:${livePort}/article`),
+          mixedLayer,
+        ),
+      );
+      expect(Exit.isFailure(mixedExtractExit)).toBe(true);
+      if (Exit.isFailure(mixedExtractExit)) {
+        const err = Option.getOrUndefined(
+          Cause.failureOption(mixedExtractExit.cause),
+        );
+        expect(err?.code).toBe("blocked_target");
+      }
+      expect(mixedConnects).toBe(0);
+    } finally {
+      server.close();
+    }
   });
 });

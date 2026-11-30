@@ -1,0 +1,302 @@
+{
+  "version": 1,
+  "change": "B01/S1 Saved links cache through a real transport with guarded fetches",
+  "base": "ae6405ff960d05e22fc86f9d94bfc722f5cb417c",
+  "scope": [
+    {
+      "path": ".astack/**",
+      "obligation": "B01-PREFLIGHT"
+    },
+    {
+      "path": ".github/workflows/check.yml",
+      "obligation": "B01-PREFLIGHT"
+    },
+    {
+      "path": ".github/workflows/production.yml",
+      "obligation": "B01-PREFLIGHT"
+    },
+    {
+      "path": "formal/*",
+      "obligation": "B01-PREFLIGHT"
+    },
+    {
+      "path": "package.json",
+      "obligation": "B01-CACHE"
+    },
+    {
+      "path": "bun.lock",
+      "obligation": "B01-CACHE"
+    },
+    {
+      "path": "packages/jobs/src/**",
+      "obligation": "B01-TRANSPORT"
+    },
+    {
+      "path": "packages/connectors/src/**",
+      "obligation": "B01-SANITIZE"
+    },
+    {
+      "path": "packages/domain-ingestion/src/**",
+      "obligation": "B01-GUARD"
+    },
+    {
+      "path": "packages/supabase/supabase/**",
+      "obligation": "B01-CACHE"
+    },
+    {
+      "path": "packages/db/src/**",
+      "obligation": "B01-CACHE"
+    },
+    {
+      "path": "apps/api/**",
+      "obligation": "B01-RETRY"
+    },
+    {
+      "path": "apps/tasks/**",
+      "obligation": "B01-CACHE"
+    },
+    {
+      "path": "apps/app/**",
+      "obligation": "B01-RETRY"
+    },
+    {
+      "path": "tooling/**",
+      "obligation": "B01-PREFLIGHT"
+    }
+  ],
+  "domain": {
+    "context": "Almetia",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "packages/domain-ingestion/src/extract.ts",
+      "symbol": "extractUrl"
+    },
+    "terms": [
+      "Space",
+      "Source",
+      "Document",
+      "Snapshot",
+      "Triage State",
+      "Brain State"
+    ],
+    "invariants": [
+      {
+        "name": "No fetch opens a private, loopback, link-local, or rebinding socket",
+        "modelRef": "NoBlockedSocketOpened"
+      },
+      {
+        "name": "Every ready Document holds a sanitized Snapshot for a public target",
+        "modelRef": "ReadyHasSafeSnapshot"
+      },
+      {
+        "name": "A blocked_target failure never retries",
+        "modelRef": "BlockedNeverRetried"
+      },
+      {
+        "name": "Each retry dispatches a fresh idempotency key",
+        "modelRef": "RetryUsesFreshKey"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0001-the-tenant-is-the-space-one-per-user.md",
+        "decision": "D2"
+      },
+      {
+        "file": "docs/adr/0002-effect-stays-inside-domain-and-runtime-packages.md",
+        "decision": "D2"
+      },
+      {
+        "file": "docs/adr/0005-every-capability-ships-across-trpc-rest-and-mcp-from-one-registry.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0005-every-capability-ships-across-trpc-rest-and-mcp-from-one-registry.md",
+        "decision": "D2"
+      }
+    ],
+    "controls": {
+      "matrix": "formal/b01-capture-links.json",
+      "criteria": [
+        "B01-TRANSPORT",
+        "B01-GUARD",
+        "B01-SANITIZE",
+        "B01-CANONICAL",
+        "B01-CACHE",
+        "B01-RETRY",
+        "B01-PREFLIGHT"
+      ]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "promise-result",
+      "error": "BlockedTarget | FetchFailed",
+      "observation": "Structural equality of Effect Exit value or typed error code plus persisted Document and Snapshot state",
+      "rejection": "Expected failures surface as typed Effect failures BlockedTarget or FetchFailed and never escape as uncaught promise rejections"
+    },
+    "objects": [
+      {
+        "name": "RawUrl",
+        "link": {
+          "path": "packages/domain-ingestion/src/extract.ts",
+          "symbol": "RawUrl"
+        }
+      },
+      {
+        "name": "SafeUrl",
+        "link": {
+          "path": "packages/domain-ingestion/src/extract.ts",
+          "symbol": "SafeUrl"
+        }
+      },
+      {
+        "name": "PageHtml",
+        "link": {
+          "path": "packages/domain-ingestion/src/extract.ts",
+          "symbol": "PageHtml"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "guardTarget",
+        "from": "RawUrl",
+        "to": "SafeUrl",
+        "link": {
+          "path": "packages/domain-ingestion/src/extract.ts",
+          "symbol": "guardTarget"
+        },
+        "effects": ["network"]
+      },
+      {
+        "name": "fetchPage",
+        "from": "SafeUrl",
+        "to": "PageHtml",
+        "link": {
+          "path": "packages/domain-ingestion/src/extract.ts",
+          "symbol": "fetchPage"
+        },
+        "effects": ["network"]
+      }
+    ],
+    "composites": [
+      {
+        "arrows": ["guardTarget", "fetchPage"],
+        "op": ">=>"
+      }
+    ],
+    "equality": "Structural equality of Effect Exit outcomes, sanitized HTML strings, canonical URLs, and persisted Document status rows",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:blocked-targets"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:blocked-targets"
+      },
+      {
+        "law": "assoc",
+        "status": "witnessed",
+        "witness": "control:blocked-targets"
+      },
+      {
+        "law": "monad-left",
+        "status": "witnessed",
+        "witness": "control:blocked-targets"
+      },
+      {
+        "law": "monad-right",
+        "status": "witnessed",
+        "witness": "control:blocked-targets"
+      },
+      {
+        "law": "monad-assoc",
+        "status": "witnessed",
+        "witness": "control:blocked-targets"
+      }
+    ],
+    "typedWitness": "packages/domain-ingestion/src/extract.test.ts"
+  },
+  "abstraction": {
+    "hides": "IPv4/IPv6 CIDR parsing, DNS resolution, pinned TCP/TLS socket creation, redirect hop tracking, streaming byte limits, and linkedom allow-list HTML serialization behind @almetia/domain-ingestion.",
+    "callersKnow": [
+      "guardTarget and fetchPage fail with blocked_target for every blocked scheme, private or special IP range, and DNS rebinding answer.",
+      "sanitize strips script, iframe, event handler attributes, and javascript links from every Snapshot write across fetch and import.",
+      "canonicalizeUrl is idempotent and saveUrl matches legacy raw-URL rows with no backfill.",
+      "executeCacheDocumentUrl and sweepStalled settle pending or fetching Documents to ready or failed with fetch_error and fetch_attempts."
+    ],
+    "deletionTest": "Removing guardTarget and pinned socket creation forces every fetcher and worker caller to repeat CIDR checks and leaves redirect and DNS rebinding gaps.",
+    "alternatives": [
+      {
+        "name": "Hostname deny list with standard fetch()",
+        "rejectedBecause": "Hostname lists miss numeric IPs, IPv4-mapped IPv6, redirects to internal hosts, and DNS rebinding between lookup and connect."
+      },
+      {
+        "name": "Silent no-op default job transport in production",
+        "rejectedBecause": "Missing TRIGGER_SECRET_KEY silently drops cache jobs and leaves saved links stuck in pending."
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "packages/domain-ingestion/src/extract.ts",
+          "symbol": "guardTarget"
+        },
+        "modelAction": "GuardAndFetchReady"
+      },
+      {
+        "concrete": {
+          "path": "apps/tasks/src/trigger/documents.ts",
+          "symbol": "executeCacheDocumentUrl"
+        },
+        "modelAction": "ClaimFetch"
+      },
+      {
+        "concrete": {
+          "path": "apps/tasks/src/trigger/documents.ts",
+          "symbol": "sweepStalled"
+        },
+        "modelAction": "SweepStalled"
+      }
+    ],
+    "omitted": [
+      "HTTP wire parsing, TLS handshakes, Defuddle DOM heuristics, PostgreSQL RLS enforcement, and HTML entity decoding are checked directly by bun test and pgTAP."
+    ]
+  },
+  "model": {
+    "module": "formal/B01Capture.tla",
+    "config": "formal/B01Capture.cfg",
+    "dependencies": [],
+    "bounds": [
+      "One Document across 3 target classes (public, blocked, rebind) and MaxAttempts = 2 retry budget."
+    ],
+    "fairness": ["Weak fairness on ProgressAction"],
+    "invariants": [
+      "TypeOK",
+      "NoBlockedSocketOpened",
+      "ReadyHasSafeSnapshot",
+      "BlockedNeverRetried",
+      "RetryUsesFreshKey"
+    ],
+    "properties": ["EventuallySettled"]
+  },
+  "negative": {
+    "file": "formal/B01Capture.tla",
+    "action": "GuardAndFetchReady",
+    "original": "  /\\ target = \"public\"",
+    "replacement": "  /\\ TRUE",
+    "defect": "Removing the public target guard in GuardAndFetchReady allows a blocked or rebinding target to open a socket.",
+    "expect": {
+      "kind": "invariant",
+      "name": "NoBlockedSocketOpened"
+    }
+  },
+  "limits": [
+    "Finite model checks state transitions, target blocking, retry key generation, and terminal settlement for one Document up to 2 attempts.",
+    "Socket IP pinning, CIDR parsing, redirect chains, 5 MB body streaming, allow-list HTML sanitization, canonical URL matching, RLS policies, and production boot exit code 1 are verified by bun test and pgTAP."
+  ]
+}

@@ -1,7 +1,15 @@
 import { bootSpaceDb } from "@almetia/db";
-import { logInfo } from "@almetia/logger";
+import { selectTransport } from "@almetia/jobs";
+import { logError, logInfo } from "@almetia/logger";
 import { createApiApp } from "./app";
 
+const transportSelection = selectTransport(process.env);
+if (!transportSelection.ok) {
+  logError("api.missing_job_transport", { error: transportSelection.message });
+  process.exit(1);
+}
+
+const transport = transportSelection.transport;
 const port = Number(process.env.ALMETIA_API_PORT ?? process.env.PORT ?? 3602);
 const databaseUrl =
   process.env.DATABASE_URL ??
@@ -29,6 +37,7 @@ const app = createApiApp({
   jwks: { jwksUrl },
   issuerBaseUrl,
   corsOrigins,
+  jobTransport: transport,
 });
 
 const hostname = process.env.HOST ?? "0.0.0.0";
@@ -39,4 +48,10 @@ Bun.serve({
   fetch: app.fetch,
 });
 
-logInfo("api.started", { hostname, port, issuerBaseUrl, corsOrigins });
+logInfo("api.started", {
+  hostname,
+  port,
+  issuerBaseUrl,
+  corsOrigins,
+  jobTransport: transportSelection.kind,
+});

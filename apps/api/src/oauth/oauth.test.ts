@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { bootSpaceDb, type SpaceDb } from "@almetia/db";
+import { createInMemoryJobTransport } from "@almetia/jobs";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { createApiApp } from "../app";
 
@@ -44,6 +45,7 @@ describe("apps/api OAuth2 PKCE flow", () => {
     const app = createApiApp({
       spaceDb,
       issuerBaseUrl: "http://localhost:3602",
+      jobTransport: createInMemoryJobTransport(),
       jwks: {
         jwksUrl: "https://jwks.local/oauth",
         fetchFn: async () =>

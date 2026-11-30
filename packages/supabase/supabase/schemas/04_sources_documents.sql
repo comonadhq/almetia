@@ -54,6 +54,8 @@ create table public.documents (
   reading_status text not null default 'inbox',
   brain_status text not null default 'none',
   fetch_status text not null default 'ready',
+  fetch_error text,
+  fetch_attempts integer not null default 0,
   reading_progress real not null default 0,
   word_count integer,
   ai_summary text,
@@ -69,11 +71,15 @@ create table public.documents (
   constraint documents_reading_status_check check (reading_status in ('inbox', 'later', 'archived', 'discarded')),
   constraint documents_brain_status_check check (brain_status in ('none', 'reference', 'evergreen')),
   constraint documents_fetch_status_check check (fetch_status in ('pending', 'fetching', 'ready', 'failed')),
+  constraint documents_fetch_attempts_check check (fetch_attempts >= 0),
   constraint documents_progress_check check (reading_progress >= 0 and reading_progress <= 1)
 );
 
 create index documents_space_sync_idx on public.documents (space_id, sync_seq);
 create index documents_space_triage_idx on public.documents (space_id, reading_status, brain_status) where deleted_at is null;
+create index documents_fetch_stalled_idx
+  on public.documents (fetch_status, updated_at)
+  where fetch_status in ('pending', 'fetching') and deleted_at is null;
 create unique index documents_space_url_uidx
   on public.documents (space_id, canonical_url)
   where canonical_url is not null and deleted_at is null;

@@ -1,6 +1,6 @@
 begin;
 
-select plan(48);
+select plan(52);
 
 -- [control:pgtap-space-isolation] [criterion:RLS-1]
 -- 1. All 12 public tables enforce FORCE ROW LEVEL SECURITY.
@@ -313,6 +313,44 @@ select lives_ok(
   $$insert into public.documents (space_id, kind, title) values ((select bob_space from _probe_ids), 'web', 'Bob Article')$$,
   'Bob can insert into his own Space'
 );
+
+reset role;
+select set_config('request.jwt.claim.sub', '11111111-1111-4111-8111-111111111111', true);
+select set_config('request.jwt.claims', '{"sub":"11111111-1111-4111-8111-111111111111","role":"authenticated"}', true);
+set local role authenticated;
+
+select ok(
+  (
+    select fetch_error is null and fetch_attempts = 0
+    from public.documents
+    where id = 'aaaaaaaa-0002-4000-8000-000000000002'
+  ),
+  'documents defaults fetch_error to null and fetch_attempts to 0'
+);
+
+select lives_ok(
+  $$update public.documents set fetch_status = 'failed', fetch_error = 'blocked_target', fetch_attempts = 1 where id = 'aaaaaaaa-0002-4000-8000-000000000002'$$,
+  'Alice can update fetch_error and fetch_attempts on her own Document'
+);
+
+select throws_ok(
+  $$update public.documents set fetch_attempts = -1 where id = 'aaaaaaaa-0002-4000-8000-000000000002'$$,
+  '23514',
+  null,
+  'negative fetch_attempts violates check constraint'
+);
+
+reset role;
+select set_config('request.jwt.claim.sub', '22222222-2222-4222-8222-222222222222', true);
+select set_config('request.jwt.claims', '{"sub":"22222222-2222-4222-8222-222222222222","role":"authenticated"}', true);
+set local role authenticated;
+
+with upd as (
+  update public.documents set fetch_error = 'tampered', fetch_attempts = 9
+  where id = 'aaaaaaaa-0002-4000-8000-000000000002'
+  returning id
+)
+select is((select count(*)::integer from upd), 0, 'Bob cannot update Alice fetch_error or fetch_attempts');
 
 select * from finish();
 rollback;

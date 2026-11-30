@@ -49,11 +49,15 @@ export interface JobTransport {
 export function computeJobIdempotencyKey<K extends JobName>(
   jobName: K,
   payload: JobPayloadFor<K>,
+  retryNonce?: string,
 ): string {
   const entries = Object.entries(payload).sort(([a], [b]) =>
     a.localeCompare(b),
   );
-  const canonical = JSON.stringify([jobName, entries]);
+  const canonical =
+    retryNonce !== undefined
+      ? JSON.stringify([jobName, entries, retryNonce])
+      : JSON.stringify([jobName, entries]);
   return createHash("sha256")
     .update(canonical, "utf8")
     .digest("hex")
@@ -76,6 +80,8 @@ export function parseJobPayload<K extends JobName>(
 
 export interface DispatchOptions {
   readonly timeoutMs?: number;
+  readonly idempotencyKey?: string;
+  readonly retryNonce?: string;
 }
 
 export function dispatchJob<K extends JobName>(
@@ -94,7 +100,11 @@ export function dispatchJob<K extends JobName>(
     );
   }
 
-  const idempotencyKey = computeJobIdempotencyKey(jobName, parsed.payload);
+  const idempotencyKey =
+    options.idempotencyKey !== undefined &&
+    options.idempotencyKey.trim().length > 0
+      ? options.idempotencyKey.trim()
+      : computeJobIdempotencyKey(jobName, parsed.payload, options.retryNonce);
   const timeoutMs = options.timeoutMs ?? 5_000;
 
   return Effect.tryPromise({
@@ -130,10 +140,144 @@ export function dispatchJob<K extends JobName>(
   });
 }
 
-export function createNoopJobTransport(): JobTransport {
+export interface DispatchedJobRecord {
+  readonly taskId: JobName;
+  readonly payload: Readonly<Record<string, string>>;
+  readonly idempotencyKey: string;
+  readonly runId: string;
+}
+
+export interface InMemoryJobTransport extends JobTransport {
+  readonly runs: readonly DispatchedJobRecord[];
+}
+
+export function createInMemoryJobTransport(
+  onTrigger?: (record: DispatchedJobRecord) => void | Promise<void>,
+): InMemoryJobTransport {
+  const runs: DispatchedJobRecord[] = [];
+  let seq = 0;
   return {
-    async trigger({ idempotencyKey }) {
-      return { runId: `local_${idempotencyKey}` };
+    runs,
+    async trigger({ taskId, payload, idempotencyKey }) {
+      seq += 1;
+      const runId = `mem_${seq}_${idempotencyKey}`;
+      const record: DispatchedJobRecord = {
+        taskId,
+        payload: { ...payload },
+        idempotencyKey,
+        runId,
+      };
+      runs.push(record);
+      if (onTrigger !== undefined) {
+        await onTrigger(record);
+      }
+      return { runId };
     },
+  };
+}
+
+export type TriggerFetchFn = (
+  input: string,
+  init: RequestInit,
+) => Promise<Response>;
+
+export interface TriggerTransportOptions {
+  readonly secretKey: string;
+  readonly apiUrl?: string;
+  readonly fetchFn?: TriggerFetchFn;
+}
+
+const DEFAULT_TRIGGER_API_URL = "https://api.trigger.dev";
+
+const TriggerResponseSchema = z.object({
+  id: z.string().min(1),
+});
+
+export function createTriggerJobTransport(
+  options: TriggerTransportOptions,
+): JobTransport {
+  const secretKey = options.secretKey.trim();
+  const baseUrl = (options.apiUrl ?? DEFAULT_TRIGGER_API_URL).replace(
+    /\/+$/,
+    "",
+  );
+  const fetchFn: TriggerFetchFn =
+    options.fetchFn ?? ((url, init) => fetch(url, init));
+
+  return {
+    async trigger({ taskId, payload, idempotencyKey, signal }) {
+      const endpoint = `${baseUrl}/api/v1/tasks/${encodeURIComponent(taskId)}/trigger`;
+      const response = await fetchFn(endpoint, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${secretKey}`,
+          "content-type": "application/json",
+          accept: "application/json",
+        },
+        body: JSON.stringify({
+          payload,
+          options: {
+            idempotencyKey,
+            queue: { name: DB_QUEUE_NAME },
+          },
+        }),
+        signal,
+      });
+
+      if (!response.ok) {
+        throw new Error(`Trigger.dev returned HTTP ${String(response.status)}`);
+      }
+
+      const raw: unknown = await response.json();
+      const parsed = TriggerResponseSchema.safeParse(raw);
+      if (!parsed.success) {
+        throw new Error("Invalid Trigger.dev trigger response");
+      }
+
+      return { runId: parsed.data.id };
+    },
+  };
+}
+
+export type TransportSelection =
+  | {
+      readonly ok: true;
+      readonly kind: "trigger" | "memory";
+      readonly transport: JobTransport;
+    }
+  | {
+      readonly ok: false;
+      readonly message: string;
+    };
+
+export function selectTransport(
+  env: Readonly<Record<string, string | undefined>>,
+  options?: { readonly fetchFn?: TriggerFetchFn },
+): TransportSelection {
+  const secretKey = env.TRIGGER_SECRET_KEY?.trim() ?? "";
+  if (secretKey.length > 0) {
+    const apiUrl = env.TRIGGER_API_URL?.trim();
+    return {
+      ok: true,
+      kind: "trigger",
+      transport: createTriggerJobTransport({
+        secretKey,
+        ...(apiUrl !== undefined && apiUrl.length > 0 ? { apiUrl } : {}),
+        ...(options?.fetchFn !== undefined ? { fetchFn: options.fetchFn } : {}),
+      }),
+    };
+  }
+
+  if (env.NODE_ENV === "production") {
+    return {
+      ok: false,
+      message: "TRIGGER_SECRET_KEY is required when NODE_ENV=production",
+    };
+  }
+
+  return {
+    ok: true,
+    kind: "memory",
+    transport: createInMemoryJobTransport(),
   };
 }

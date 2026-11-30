@@ -18,6 +18,7 @@
     "@almetia/connectors": "workspace:*",
     "@almetia/db": "workspace:*",
     "@almetia/domain-ai": "workspace:*",
+    "@almetia/domain-ingestion": "workspace:*",
     "@almetia/domain-recall": "workspace:*",
     "@almetia/domain-retrieval": "workspace:*",
     "@almetia/jobs": "workspace:*",

@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import {
   AppleBooksImportPayloadSchema,
   type CanonicalImportBatch,
@@ -14,14 +14,17 @@ import {
   parseReadwiseV2Export,
 } from "@almetia/connectors";
 import {
+  type AlmetiaDb,
   documents,
   documentSnapshots,
   highlights,
   notes,
+  type SpaceDb,
   spaces,
 } from "@almetia/db";
 import { findRelatedHighlights, hybridSearch } from "@almetia/domain-retrieval";
-import { dispatchJob } from "@almetia/jobs";
+import { dispatchJob, type JobError, type JobTransport } from "@almetia/jobs";
+import { logError } from "@almetia/logger";
 import {
   makeSpaceDbLayer,
   runDomainEffect,
@@ -35,8 +38,8 @@ import {
   TriageStateSchema,
 } from "@almetia/schemas";
 import { TRPCError } from "@trpc/server";
-import { and, desc, eq, isNull, sql } from "drizzle-orm";
-import { Effect } from "effect";
+import { and, desc, eq, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
+import { Cause, Effect, Exit, Option } from "effect";
 import { z } from "zod";
 import { ALL_SCOPES, sha256Hex } from "../auth/jwks";
 import {
@@ -49,11 +52,165 @@ import {
   upsertEvergreenNote,
 } from "../services/brain";
 import {
+  CANONICAL_URL_DOCUMENT_FIELDS,
+  type CanonicalUrlDocumentRow,
   enrollDocumentHighlightsForRecall,
+  findDocumentByCanonicalUrl,
   persistImportBatch,
+  tryCanonicalizeUrl,
 } from "../services/ingestion";
 import { pullSpaceDelta } from "../services/sync";
 import { createTRPCRouter, scopedProcedure } from "./init";
+
+async function resetFailedDocumentToPending(
+  tx: AlmetiaDb,
+  spaceId: string,
+  documentId: string,
+): Promise<CanonicalUrlDocumentRow | undefined> {
+  const updatedRows = await tx
+    .update(documents)
+    .set({
+      fetchStatus: "pending",
+      fetchError: null,
+    })
+    .where(
+      and(
+        eq(documents.spaceId, spaceId),
+        eq(documents.id, documentId),
+        eq(documents.fetchStatus, "failed"),
+        or(
+          isNull(documents.fetchError),
+          ne(documents.fetchError, "blocked_target"),
+        ),
+        isNotNull(documents.canonicalUrl),
+        sql`btrim(${documents.canonicalUrl}) <> ''`,
+        isNull(documents.deletedAt),
+      ),
+    )
+    .returning(CANONICAL_URL_DOCUMENT_FIELDS);
+  return updatedRows[0];
+}
+
+function formatDispatchFailure(exit: Exit.Failure<unknown, JobError>): string {
+  const failure = Option.getOrUndefined(Cause.failureOption(exit.cause));
+  const detail =
+    failure !== undefined && failure.message.trim().length > 0
+      ? failure.message.trim()
+      : "Failed to enqueue background job";
+  return `dispatch_failed: ${detail}`.slice(0, 500);
+}
+
+async function markDispatchFailed(
+  spaceDb: SpaceDb,
+  principal: { readonly userId: string; readonly spaceId: string },
+  document: CanonicalUrlDocumentRow,
+  fetchError: string,
+): Promise<CanonicalUrlDocumentRow> {
+  const layer = makeSpaceDbLayer(spaceDb);
+  const updated = await runDomainEffect(
+    withSpaceTxEffect(
+      { userId: principal.userId, role: "authenticated" },
+      (tx) =>
+        Effect.promise<CanonicalUrlDocumentRow>(async () => {
+          const failedRows = await tx
+            .update(documents)
+            .set({
+              fetchStatus: "failed",
+              fetchError,
+            })
+            .where(
+              and(
+                eq(documents.spaceId, principal.spaceId),
+                eq(documents.id, document.id),
+                eq(documents.fetchStatus, "pending"),
+                eq(documents.fetchAttempts, document.fetchAttempts),
+                isNull(documents.deletedAt),
+              ),
+            )
+            .returning(CANONICAL_URL_DOCUMENT_FIELDS);
+          if (failedRows[0] !== undefined) {
+            return failedRows[0];
+          }
+          const latestRows = await tx
+            .select(CANONICAL_URL_DOCUMENT_FIELDS)
+            .from(documents)
+            .where(
+              and(
+                eq(documents.spaceId, principal.spaceId),
+                eq(documents.id, document.id),
+                isNull(documents.deletedAt),
+              ),
+            )
+            .limit(1);
+          return latestRows[0] ?? document;
+        }),
+    ),
+    layer,
+  );
+  if (!updated.ok) {
+    logError("documents.mark_dispatch_failed", {
+      spaceId: principal.spaceId,
+      documentId: document.id,
+      error:
+        updated.kind === "failure"
+          ? updated.error.message
+          : updated.correlationId,
+    });
+    return document;
+  }
+  return updated.value;
+}
+
+type RetryDispatchResult =
+  | {
+      readonly jobQueued: true;
+      readonly idempotencyKey: string;
+    }
+  | {
+      readonly jobQueued: false;
+      readonly idempotencyKey: null;
+      readonly error: string;
+    };
+
+async function dispatchRetryCacheJob(
+  jobTransport: JobTransport,
+  spaceId: string,
+  documentId: string,
+  fetchAttempts: number,
+): Promise<RetryDispatchResult> {
+  const retryNonce = `retry:${String(fetchAttempts)}:${randomUUID()}`;
+  const dispatched = await Effect.runPromiseExit(
+    dispatchJob(
+      jobTransport,
+      "document.cache_url",
+      { spaceId, documentId },
+      { retryNonce },
+    ),
+  );
+  if (Exit.isSuccess(dispatched)) {
+    return {
+      jobQueued: true,
+      idempotencyKey: dispatched.value.idempotencyKey,
+    };
+  }
+  return {
+    jobQueued: false,
+    idempotencyKey: null,
+    error: formatDispatchFailure(dispatched),
+  };
+}
+
+function toRetryDocumentView(document: CanonicalUrlDocumentRow) {
+  return {
+    id: document.id,
+    spaceId: document.spaceId,
+    title: document.title,
+    canonicalUrl: document.canonicalUrl,
+    fetchStatus: document.fetchStatus,
+    fetchError: document.fetchError,
+    fetchAttempts: document.fetchAttempts,
+  };
+}
 
 const EmptyInputSchema = z.strictObject({});
 
@@ -64,6 +221,10 @@ const ListDocumentsInputSchema = z.strictObject({
 });
 
 const GetDocumentInputSchema = z.strictObject({
+  documentId: z.uuid(),
+});
+
+const RetryCacheInputSchema = z.strictObject({
   documentId: z.uuid(),
 });
 
@@ -493,6 +654,8 @@ export const appRouter = createTRPCRouter({
                     readingStatus: documents.readingStatus,
                     brainStatus: documents.brainStatus,
                     fetchStatus: documents.fetchStatus,
+                    fetchError: documents.fetchError,
+                    fetchAttempts: documents.fetchAttempts,
                     readingProgress: documents.readingProgress,
                     syncSeq: documents.syncSeq,
                     createdAt: documents.createdAt,
@@ -606,6 +769,8 @@ export const appRouter = createTRPCRouter({
                     readingStatus: doc.readingStatus,
                     brainStatus: doc.brainStatus,
                     fetchStatus: doc.fetchStatus,
+                    fetchError: doc.fetchError,
+                    fetchAttempts: doc.fetchAttempts,
                     aiSummary: doc.aiSummary,
                     createdAt: doc.createdAt.toISOString(),
                     updatedAt: doc.updatedAt.toISOString(),
@@ -658,57 +823,106 @@ export const appRouter = createTRPCRouter({
       })
       .input(SaveUrlInputSchema)
       .mutation(async ({ ctx, input }) => {
+        type SaveUrlOutcome =
+          | {
+              readonly kind: "created";
+              readonly document: CanonicalUrlDocumentRow;
+            }
+          | {
+              readonly kind: "existing_retried";
+              readonly document: CanonicalUrlDocumentRow;
+            }
+          | {
+              readonly kind: "existing_unchanged";
+              readonly document: CanonicalUrlDocumentRow;
+            };
+
+        const canonicalUrl = tryCanonicalizeUrl(input.url);
+        if (canonicalUrl === null) {
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message: "Invalid URL",
+          });
+        }
+        const resolveExisting = async (
+          tx: AlmetiaDb,
+          existing: CanonicalUrlDocumentRow,
+        ): Promise<SaveUrlOutcome> => {
+          if (
+            existing.fetchStatus === "failed" &&
+            existing.fetchError !== "blocked_target"
+          ) {
+            const resetDoc = await resetFailedDocumentToPending(
+              tx,
+              ctx.principal.spaceId,
+              existing.id,
+            );
+            if (resetDoc !== undefined) {
+              return { kind: "existing_retried", document: resetDoc };
+            }
+            const latestRows = await tx
+              .select(CANONICAL_URL_DOCUMENT_FIELDS)
+              .from(documents)
+              .where(
+                and(
+                  eq(documents.spaceId, ctx.principal.spaceId),
+                  eq(documents.id, existing.id),
+                  isNull(documents.deletedAt),
+                ),
+              )
+              .limit(1);
+            return {
+              kind: "existing_unchanged",
+              document: latestRows[0] ?? existing,
+            };
+          }
+          return { kind: "existing_unchanged", document: existing };
+        };
+
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const inserted = await runDomainEffect(
           withSpaceTxEffect(
             { userId: ctx.principal.userId, role: "authenticated" },
             (tx) =>
-              Effect.promise(async () => {
+              Effect.promise<SaveUrlOutcome | undefined>(async () => {
+                const existingMatch = await findDocumentByCanonicalUrl(
+                  tx,
+                  ctx.principal.spaceId,
+                  canonicalUrl,
+                );
+                if (existingMatch !== undefined) {
+                  return resolveExisting(tx, existingMatch);
+                }
+
                 const insertedRows = await tx
                   .insert(documents)
                   .values({
                     spaceId: ctx.principal.spaceId,
                     kind: "web",
-                    title: input.title ?? input.url,
-                    canonicalUrl: input.url,
+                    title: input.title ?? canonicalUrl,
+                    canonicalUrl,
                     readingStatus: input.readingStatus,
                     brainStatus: "none",
                     fetchStatus: "pending",
                   })
                   .onConflictDoNothing()
-                  .returning({
-                    id: documents.id,
-                    spaceId: documents.spaceId,
-                    title: documents.title,
-                    canonicalUrl: documents.canonicalUrl,
-                    readingStatus: documents.readingStatus,
-                    brainStatus: documents.brainStatus,
-                    fetchStatus: documents.fetchStatus,
-                  });
+                  .returning(CANONICAL_URL_DOCUMENT_FIELDS);
                 if (insertedRows[0] !== undefined) {
-                  return { document: insertedRows[0], deduplicated: false };
+                  return { kind: "created", document: insertedRows[0] };
                 }
                 const existingRows = await tx
-                  .select({
-                    id: documents.id,
-                    spaceId: documents.spaceId,
-                    title: documents.title,
-                    canonicalUrl: documents.canonicalUrl,
-                    readingStatus: documents.readingStatus,
-                    brainStatus: documents.brainStatus,
-                    fetchStatus: documents.fetchStatus,
-                  })
+                  .select(CANONICAL_URL_DOCUMENT_FIELDS)
                   .from(documents)
                   .where(
                     and(
                       eq(documents.spaceId, ctx.principal.spaceId),
-                      eq(documents.canonicalUrl, input.url),
+                      eq(documents.canonicalUrl, canonicalUrl),
                       isNull(documents.deletedAt),
                     ),
                   )
                   .limit(1);
                 if (existingRows[0] === undefined) return undefined;
-                return { document: existingRows[0], deduplicated: true };
+                return resolveExisting(tx, existingRows[0]);
               }),
           ),
           layer,
@@ -720,27 +934,211 @@ export const appRouter = createTRPCRouter({
           });
         }
 
-        const { document: savedDocument, deduplicated } = inserted.value;
-        const shouldQueueCache =
-          !deduplicated ||
-          savedDocument.fetchStatus === "pending" ||
-          savedDocument.fetchStatus === "failed";
-        let jobQueued = false;
-        if (shouldQueueCache) {
-          const dispatched = await Effect.runPromiseExit(
-            dispatchJob(ctx.jobTransport, "document.cache_url", {
-              spaceId: ctx.principal.spaceId,
-              documentId: savedDocument.id,
-            }),
-          );
-          jobQueued = dispatched._tag === "Success";
+        const outcome = inserted.value;
+        switch (outcome.kind) {
+          case "created": {
+            const dispatched = await Effect.runPromiseExit(
+              dispatchJob(ctx.jobTransport, "document.cache_url", {
+                spaceId: ctx.principal.spaceId,
+                documentId: outcome.document.id,
+              }),
+            );
+            if (Exit.isSuccess(dispatched)) {
+              return {
+                document: outcome.document,
+                jobQueued: true,
+                deduplicated: false,
+              };
+            }
+            const failedDoc = await markDispatchFailed(
+              ctx.spaceDb,
+              ctx.principal,
+              outcome.document,
+              formatDispatchFailure(dispatched),
+            );
+            return {
+              document: failedDoc,
+              jobQueued: false,
+              deduplicated: false,
+            };
+          }
+          case "existing_retried": {
+            const dispatched = await dispatchRetryCacheJob(
+              ctx.jobTransport,
+              ctx.principal.spaceId,
+              outcome.document.id,
+              outcome.document.fetchAttempts,
+            );
+            if (dispatched.jobQueued) {
+              return {
+                document: outcome.document,
+                jobQueued: true,
+                deduplicated: true,
+              };
+            }
+            const failedDoc = await markDispatchFailed(
+              ctx.spaceDb,
+              ctx.principal,
+              outcome.document,
+              dispatched.error,
+            );
+            return {
+              document: failedDoc,
+              jobQueued: false,
+              deduplicated: true,
+            };
+          }
+          case "existing_unchanged":
+            return {
+              document: outcome.document,
+              jobQueued: false,
+              deduplicated: true,
+            };
+          default: {
+            const unhandled: never = outcome;
+            return unhandled;
+          }
+        }
+      }),
+
+    retryCache: scopedProcedure("documents:write")
+      .meta({
+        rest: { method: "POST", path: "/documents/retry-cache" },
+        mcp: {
+          tool: "documents_retry_cache",
+          title: "Retry Document background cache",
+          description:
+            "Resets a failed Document to pending and dispatches a new cache job with a fresh idempotency key unless blocked.",
+          readOnly: false,
+        },
+        scope: "documents:write",
+        inputSchema: RetryCacheInputSchema,
+      })
+      .input(RetryCacheInputSchema)
+      .mutation(async ({ ctx, input }) => {
+        type RetryOutcome =
+          | { readonly kind: "not_found" }
+          | { readonly kind: "missing_url" }
+          | { readonly kind: "blocked_target" }
+          | { readonly kind: "not_failed" }
+          | {
+              readonly kind: "reset";
+              readonly document: CanonicalUrlDocumentRow;
+            };
+
+        const layer = makeSpaceDbLayer(ctx.spaceDb);
+        const result = await runDomainEffect(
+          withSpaceTxEffect(
+            { userId: ctx.principal.userId, role: "authenticated" },
+            (tx) =>
+              Effect.promise<RetryOutcome>(async () => {
+                const updated = await resetFailedDocumentToPending(
+                  tx,
+                  ctx.principal.spaceId,
+                  input.documentId,
+                );
+                if (updated !== undefined) {
+                  return {
+                    kind: "reset",
+                    document: updated,
+                  };
+                }
+
+                const rows = await tx
+                  .select({
+                    id: documents.id,
+                    canonicalUrl: documents.canonicalUrl,
+                    fetchStatus: documents.fetchStatus,
+                    fetchError: documents.fetchError,
+                  })
+                  .from(documents)
+                  .where(
+                    and(
+                      eq(documents.spaceId, ctx.principal.spaceId),
+                      eq(documents.id, input.documentId),
+                      isNull(documents.deletedAt),
+                    ),
+                  )
+                  .limit(1);
+                const doc = rows[0];
+                if (doc === undefined) {
+                  return { kind: "not_found" };
+                }
+                if (
+                  doc.canonicalUrl === null ||
+                  doc.canonicalUrl.trim().length === 0
+                ) {
+                  return { kind: "missing_url" };
+                }
+                if (doc.fetchError === "blocked_target") {
+                  return { kind: "blocked_target" };
+                }
+                return { kind: "not_failed" };
+              }),
+          ),
+          layer,
+        );
+
+        if (!result.ok) {
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Failed to retry Document cache",
+          });
         }
 
-        return {
-          document: savedDocument,
-          jobQueued,
-          deduplicated,
-        };
+        const outcome = result.value;
+        switch (outcome.kind) {
+          case "not_found":
+            throw new TRPCError({
+              code: "NOT_FOUND",
+              message: "Document not found",
+            });
+          case "missing_url":
+            throw new TRPCError({
+              code: "BAD_REQUEST",
+              message: "Document has no URL to cache",
+            });
+          case "blocked_target":
+            throw new TRPCError({
+              code: "BAD_REQUEST",
+              message: "Blocked targets cannot be retried",
+            });
+          case "not_failed":
+            throw new TRPCError({
+              code: "BAD_REQUEST",
+              message: "Only failed Documents can be retried",
+            });
+          case "reset": {
+            const dispatched = await dispatchRetryCacheJob(
+              ctx.jobTransport,
+              ctx.principal.spaceId,
+              outcome.document.id,
+              outcome.document.fetchAttempts,
+            );
+            if (dispatched.jobQueued) {
+              return {
+                document: toRetryDocumentView(outcome.document),
+                jobQueued: true,
+                idempotencyKey: dispatched.idempotencyKey,
+              };
+            }
+            const failedDoc = await markDispatchFailed(
+              ctx.spaceDb,
+              ctx.principal,
+              outcome.document,
+              dispatched.error,
+            );
+            return {
+              document: toRetryDocumentView(failedDoc),
+              jobQueued: false,
+              idempotencyKey: null,
+            };
+          }
+          default: {
+            const unhandled: never = outcome;
+            return unhandled;
+          }
+        }
       }),
 
     triage: scopedProcedure("documents:write")

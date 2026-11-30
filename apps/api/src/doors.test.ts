@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { bootSpaceDb, type SpaceDb, spaces } from "@almetia/db";
+import { createInMemoryJobTransport } from "@almetia/jobs";
 import { eq } from "drizzle-orm";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { createApiApp } from "./app";
@@ -81,6 +82,7 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
     const app = createApiApp({
       spaceDb,
       jwks: { jwksUrl: "https://jwks.local/doors", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
     });
 
     // Save a URL via REST /v1
@@ -210,6 +212,7 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       "/brain/search",
       "/documents",
       "/documents/detail",
+      "/documents/retry-cache",
       "/documents/save-url",
       "/documents/triage",
       "/highlights",
@@ -337,6 +340,7 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
     const app = createApiApp({
       spaceDb,
       jwks: { jwksUrl: "https://jwks.local/doors", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
       rateLimit: { windowMs: 60_000, maxRequests: 2 },
     });
 

@@ -69,16 +69,47 @@ jobs:
       - name: Build all apps
         run: bun run build
 
+  proof:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+      - name: Resolve proof base
+        id: proof-base
+        shell: bash
+        run: |
+          set -eo pipefail
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            git fetch --no-tags origin "refs/heads/${{ github.base_ref }}:refs/remotes/origin/${{ github.base_ref }}"
+            echo "base=origin/${{ github.base_ref }}" >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.event_name }}" = "push" ] && [ "${{ github.ref }}" = "refs/heads/main" ]; then
+            echo "base=HEAD^1" >> "$GITHUB_OUTPUT"
+          else
+            git fetch --no-tags origin "refs/heads/main:refs/remotes/origin/main" || true
+            echo "base=origin/main" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Run ChangeProof gate
+        uses: ./.astack/actions/proof
+        env:
+          PROOF_BASE: ${{ steps.proof-base.outputs.base }}
+
   check:
-    needs: [static, test, build]
+    needs: [static, test, build, proof]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Verify all required checks passed
         run: |
-          if [ "${{ needs.static.result }}" != "success" ] || [ "${{ needs.test.result }}" != "success" ] || [ "${{ needs.build.result }}" != "success" ]; then
-            echo "static=${{ needs.static.result }} test=${{ needs.test.result }} build=${{ needs.build.result }}"
+          if [ "${{ needs.static.result }}" != "success" ] || [ "${{ needs.test.result }}" != "success" ] || [ "${{ needs.build.result }}" != "success" ] || [ "${{ needs.proof.result }}" != "success" ]; then
+            echo "static=${{ needs.static.result }} test=${{ needs.test.result }} build=${{ needs.build.result }} proof=${{ needs.proof.result }}"
             exit 1
           fi
           echo "All check gates passed."

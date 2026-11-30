@@ -14,6 +14,7 @@
     "@almetia/desktop": "workspace:*",
     "@almetia/domain-ai": "workspace:*",
     "@almetia/domain-ingestion": "workspace:*",
+    "@almetia/jobs": "workspace:*",
     "@almetia/mobile": "workspace:*",
     "@almetia/schemas": "workspace:*",
     "@almetia/sqlite-sync": "workspace:*",

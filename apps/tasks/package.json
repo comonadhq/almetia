@@ -14,11 +14,13 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@almetia/db": "workspace:*",
     "@almetia/domain-ai": "workspace:*",
     "@almetia/domain-ingestion": "workspace:*",
     "@almetia/jobs": "workspace:*",
     "@almetia/logger": "workspace:*",
     "@trigger.dev/sdk": "catalog:",
+    "drizzle-orm": "catalog:",
     "effect": "catalog:",
     "zod": "catalog:"
   },

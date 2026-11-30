@@ -50,11 +50,17 @@ describe("withSpaceTransaction", () => {
             brainStatus: "none",
             fetchStatus: "ready",
           })
-          .returning({ id: documents.id });
+          .returning({
+            id: documents.id,
+            fetchError: documents.fetchError,
+            fetchAttempts: documents.fetchAttempts,
+          });
         return rows[0];
       },
     );
     expect(inserted?.id).toBeDefined();
+    expect(inserted?.fetchError).toBeNull();
+    expect(inserted?.fetchAttempts).toBe(0);
 
     const bobRows = await withSpaceTransaction(
       spaceDb,

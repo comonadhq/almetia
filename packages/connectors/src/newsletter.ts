@@ -26,6 +26,12 @@ export interface ParsedNewsletterResult {
 const SLUG_ADDRESS_RE =
   /([0-9a-hjkmnp-tv-z]{10})@(?:mail|inbox)\.almetia\.com/i;
 
+function toAsciiLowerCase(value: string): string {
+  return value.replace(/[A-Z]/g, (ch) =>
+    String.fromCharCode(ch.charCodeAt(0) + 32),
+  );
+}
+
 export function extractInboxSlugFromRecipients(
   to: string | readonly string[],
 ): string | null {
@@ -34,7 +40,7 @@ export function extractInboxSlugFromRecipients(
     const match = SLUG_ADDRESS_RE.exec(recipient);
     const slug = match?.[1];
     if (slug !== undefined) {
-      return slug.toLowerCase();
+      return toAsciiLowerCase(slug);
     }
   }
   return null;
@@ -53,9 +59,236 @@ function parseSenderName(from: string): string {
   return trimmed.replace(/[<>]/g, "");
 }
 
+const RAW_HTML_BLOCK_TAGS = new Set([
+  "iframe",
+  "math",
+  "noscript",
+  "script",
+  "style",
+  "svg",
+  "template",
+  "textarea",
+  "title",
+]);
+
+const FOREIGN_RAW_HTML_TAGS = new Set(["math", "svg"]);
+
+function isAsciiLetter(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function isTagNameChar(code: number): boolean {
+  return isAsciiLetter(code) || (code >= 48 && code <= 57) || code === 45;
+}
+
+function isAttrNameStart(code: number): boolean {
+  return isAsciiLetter(code) || code === 95 || code === 58;
+}
+
+function isAttrNameChar(code: number): boolean {
+  return (
+    isAttrNameStart(code) ||
+    (code >= 48 && code <= 57) ||
+    code === 45 ||
+    code === 46
+  );
+}
+
+function isHtmlSpace(ch: string | undefined): boolean {
+  return ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f";
+}
+
+function matchHtmlCommentEnd(input: string, start: number): number | null {
+  if (!input.startsWith("<!--", start)) return null;
+  const closeIdx = input.indexOf("-->", start + 4);
+  return closeIdx === -1 ? input.length : closeIdx + 3;
+}
+
+function matchHtmlCloseTagEnd(input: string, start: number): number | null {
+  if (input[start] !== "<" || input[start + 1] !== "/") return null;
+  if (!isAsciiLetter(input.charCodeAt(start + 2))) return null;
+  let i = start + 3;
+  while (i < input.length && isTagNameChar(input.charCodeAt(i))) {
+    i += 1;
+  }
+  while (i < input.length && isHtmlSpace(input[i])) {
+    i += 1;
+  }
+  return input[i] === ">" ? i + 1 : null;
+}
+
+interface MatchedHtmlOpenTag {
+  readonly end: number;
+  readonly tagName: string;
+  readonly selfClosing: boolean;
+}
+
+function matchHtmlOpenTag(
+  input: string,
+  start: number,
+): MatchedHtmlOpenTag | null {
+  if (input[start] !== "<") return null;
+  if (!isAsciiLetter(input.charCodeAt(start + 1))) return null;
+  let i = start + 2;
+  while (i < input.length && isTagNameChar(input.charCodeAt(i))) {
+    i += 1;
+  }
+  const tagName = toAsciiLowerCase(input.slice(start + 1, i));
+  let needsSeparator = true;
+
+  while (i < input.length) {
+    const ch = input[i];
+    if (ch === ">") {
+      return { end: i + 1, tagName, selfClosing: false };
+    }
+    if (ch === "/" && input[i + 1] === ">") {
+      return { end: i + 2, tagName, selfClosing: true };
+    }
+    if (isHtmlSpace(ch) || ch === "/") {
+      needsSeparator = false;
+      i += 1;
+      continue;
+    }
+    if (needsSeparator || !isAttrNameStart(input.charCodeAt(i))) {
+      return null;
+    }
+    i += 1;
+    while (i < input.length && isAttrNameChar(input.charCodeAt(i))) {
+      i += 1;
+    }
+    let afterName = i;
+    while (afterName < input.length && isHtmlSpace(input[afterName])) {
+      afterName += 1;
+    }
+    if (input[afterName] !== "=") {
+      const hadWhitespace = afterName > i;
+      i = afterName;
+      needsSeparator = !hadWhitespace;
+      continue;
+    }
+    i = afterName + 1;
+    while (i < input.length && isHtmlSpace(input[i])) {
+      i += 1;
+    }
+    const quote = input[i];
+    if (quote === '"' || quote === "'") {
+      const closeQuote = input.indexOf(quote, i + 1);
+      if (closeQuote === -1) return null;
+      i = closeQuote + 1;
+      needsSeparator = false;
+      continue;
+    }
+    let valEnd = i;
+    while (valEnd < input.length) {
+      const vch = input[valEnd];
+      if (
+        isHtmlSpace(vch) ||
+        vch === ">" ||
+        vch === "<" ||
+        vch === '"' ||
+        vch === "'"
+      ) {
+        break;
+      }
+      valEnd += 1;
+    }
+    if (valEnd === i) return null;
+    i = valEnd;
+    needsSeparator = true;
+  }
+  return null;
+}
+
+function findClosingRawElementEnd(
+  input: string,
+  from: number,
+  tagName: string,
+): number | null {
+  const lowerTail = toAsciiLowerCase(input.slice(from));
+  const needle = `</${tagName}`;
+  let pos = 0;
+  while (pos < lowerTail.length) {
+    const idx = lowerTail.indexOf(needle, pos);
+    if (idx === -1) return null;
+    let end = idx + needle.length;
+    while (end < lowerTail.length && isHtmlSpace(lowerTail[end])) {
+      end += 1;
+    }
+    if (lowerTail[end] === ">") {
+      return from + end + 1;
+    }
+    pos = idx + needle.length;
+  }
+  return null;
+}
+
+function isUnclosedSensitiveRawTag(openTag: MatchedHtmlOpenTag): boolean {
+  return (
+    RAW_HTML_BLOCK_TAGS.has(openTag.tagName) &&
+    !(openTag.selfClosing && FOREIGN_RAW_HTML_TAGS.has(openTag.tagName))
+  );
+}
+
+function stripUnclosedRawOpenTagsOnce(html: string): string {
+  let out = "";
+  let i = 0;
+  let lastCopied = 0;
+
+  while (i < html.length) {
+    if (html[i] !== "<") {
+      i += 1;
+      continue;
+    }
+    const commentEnd = matchHtmlCommentEnd(html, i);
+    if (commentEnd !== null) {
+      i = commentEnd;
+      continue;
+    }
+    const closeEnd = matchHtmlCloseTagEnd(html, i);
+    if (closeEnd !== null) {
+      i = closeEnd;
+      continue;
+    }
+    const openTag = matchHtmlOpenTag(html, i);
+    if (openTag === null) {
+      i += 1;
+      continue;
+    }
+    if (isUnclosedSensitiveRawTag(openTag)) {
+      const closingEnd = findClosingRawElementEnd(
+        html,
+        openTag.end,
+        openTag.tagName,
+      );
+      if (closingEnd !== null) {
+        i = closingEnd;
+        continue;
+      }
+      out += html.slice(lastCopied, i);
+      lastCopied = openTag.end;
+      i = openTag.end;
+      continue;
+    }
+    i = openTag.end;
+  }
+
+  if (lastCopied === 0) return html;
+  return out + html.slice(lastCopied);
+}
+
+function stripUnclosedRawOpenTags(html: string): string {
+  let current = html;
+  while (true) {
+    const next = stripUnclosedRawOpenTagsOnce(current);
+    if (next === current) return current;
+    current = next;
+  }
+}
+
 function htmlToCleanMarkdown(html: string): string {
+  const safeInput = stripUnclosedRawOpenTags(html);
   const { document } = parseHTML(
-    `<!doctype html><html><body>${html}</body></html>`,
+    `<!doctype html><html><body>${safeInput}</body></html>`,
   );
 
   for (const selector of [
@@ -63,6 +296,14 @@ function htmlToCleanMarkdown(html: string): string {
     "style",
     "noscript",
     "iframe",
+    "object",
+    "embed",
+    "applet",
+    "svg",
+    "math",
+    "template",
+    "textarea",
+    "title",
     "img[width='1']",
     "img[height='1']",
   ]) {
@@ -79,7 +320,7 @@ function htmlToCleanMarkdown(html: string): string {
     for (const node of blockNodes) {
       const raw = (node.textContent ?? "").replace(/\s+/g, " ").trim();
       if (raw.length === 0) continue;
-      const tag = node.tagName.toLowerCase();
+      const tag = toAsciiLowerCase(node.tagName);
       if (tag === "h1") blocks.push(`# ${raw}`);
       else if (tag === "h2") blocks.push(`## ${raw}`);
       else if (tag === "h3" || tag === "h4") blocks.push(`### ${raw}`);
@@ -132,6 +373,7 @@ export function parseInboundNewsletter(
         readingStatus: "inbox",
         brainStatus: "none",
         htmlContent: markdownBody.length > 0 ? markdownBody : null,
+        contentFormat: "text",
         tags: ["newsletter"],
         highlights: [],
       },

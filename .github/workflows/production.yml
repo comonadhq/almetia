@@ -133,9 +133,27 @@ jobs:
       - name: Every gate passed
         run: echo "static, test, and build succeeded"
 
-  deploy-tasks:
+  preflight-schema:
     needs: [changes, gates]
-    if: ${{ !cancelled() && needs.gates.result == 'success' && (needs.changes.outputs.tasks == 'true' || github.event_name == 'workflow_dispatch') }}
+    if: ${{ !cancelled() && needs.gates.result == 'success' && (needs.changes.outputs.tasks == 'true' || needs.changes.outputs.api == 'true' || github.event_name == 'workflow_dispatch') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+      - name: Preflight schema migration check
+        id: preflight-schema
+        run: bun tooling/deploy-preflight.ts --mode schema
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+
+  deploy-tasks:
+    needs: [changes, gates, preflight-schema]
+    if: ${{ !cancelled() && needs.gates.result == 'success' && needs.preflight-schema.result == 'success' && (needs.changes.outputs.tasks == 'true' || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -153,13 +171,23 @@ jobs:
           TRIGGER_PROJECT_REF: ${{ secrets.TRIGGER_PROJECT_REF }}
 
   deploy-api:
-    needs: [changes, gates, deploy-tasks]
-    if: ${{ !cancelled() && needs.gates.result == 'success' && (needs.deploy-tasks.result == 'success' || needs.deploy-tasks.result == 'skipped') && (needs.changes.outputs.api == 'true' || github.event_name == 'workflow_dispatch') }}
+    needs: [changes, gates, preflight-schema, deploy-tasks]
+    if: ${{ !cancelled() && needs.gates.result == 'success' && needs.preflight-schema.result == 'success' && (needs.deploy-tasks.result == 'success' || (needs.deploy-tasks.result == 'skipped' && needs.changes.outputs.tasks != 'true' && github.event_name != 'workflow_dispatch')) && (needs.changes.outputs.api == 'true' || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
       - uses: superfly/flyctl-actions/setup-flyctl@master
+      - name: Preflight Fly secret check
+        id: preflight
+        run: bun tooling/deploy-preflight.ts --mode api
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
       - name: Deploy API to Fly.io
         run: flyctl deploy "$GITHUB_WORKSPACE" --remote-only --config apps/api/fly.toml
         env:
@@ -205,8 +233,8 @@ jobs:
           echo "web health check failed" && exit 1
 
   deploy-app:
-    needs: [changes, gates, deploy-api]
-    if: ${{ !cancelled() && needs.gates.result == 'success' && (needs.deploy-api.result == 'success' || needs.deploy-api.result == 'skipped') && (needs.changes.outputs.app == 'true' || github.event_name == 'workflow_dispatch') }}
+    needs: [changes, gates, preflight-schema, deploy-api]
+    if: ${{ !cancelled() && needs.gates.result == 'success' && (needs.preflight-schema.result == 'success' || needs.preflight-schema.result == 'skipped') && (needs.deploy-api.result == 'success' || (needs.deploy-api.result == 'skipped' && needs.changes.outputs.api != 'true' && github.event_name != 'workflow_dispatch')) && (needs.changes.outputs.app == 'true' || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
