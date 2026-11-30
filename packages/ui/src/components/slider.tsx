@@ -21,7 +21,7 @@ export function Slider<Value extends number | number[] = number>({
   return (
     <SdkSlider
       className={partClass(
-        "flex w-full flex-col gap-2 select-none data-disabled:opacity-50",
+        "flex w-full min-w-0 flex-col gap-2 select-none data-disabled:opacity-50",
         className,
       )}
       {...props}

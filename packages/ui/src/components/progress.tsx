@@ -16,7 +16,7 @@ export function Progress({
 }: React.ComponentProps<typeof SdkProgress>) {
   return (
     <SdkProgress
-      className={partClass("flex w-full flex-col gap-1.5", className)}
+      className={partClass("flex w-full min-w-0 flex-col gap-1.5", className)}
       {...props}
     />
   );
