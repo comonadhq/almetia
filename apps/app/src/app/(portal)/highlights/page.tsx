@@ -40,7 +40,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import Link from "next/link";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   addProjectItems,
   createApiClient,
@@ -674,6 +674,13 @@ export default function HighlightsPage() {
   const [requestGuard] = useState(() =>
     createLatestRequestGuard<string>("all:all"),
   );
+  const editLookupSeqRef = useRef(0);
+
+  useEffect(() => {
+    return () => {
+      editLookupSeqRef.current += 1;
+    };
+  }, []);
 
   const loadHighlightsForView = useCallback(
     async (viewKey: string) => {
@@ -744,6 +751,7 @@ export default function HighlightsPage() {
 
   const openEditById = useCallback(
     async (highlightId: string) => {
+      const seq = ++editLookupSeqRef.current;
       const inCurrent = selectViewItems(loadedHighlights, activeViewKey).find(
         (item) => item.id === highlightId,
       );
@@ -758,6 +766,9 @@ export default function HighlightsPage() {
           origin: "standalone",
           limit: 100,
         });
+        if (seq !== editLookupSeqRef.current) {
+          return;
+        }
         const match = res.highlights.find((item) => item.id === highlightId);
         if (match !== undefined) {
           setEditingHighlight(match);
@@ -766,6 +777,9 @@ export default function HighlightsPage() {
           toast.error("Stored Highlight could not be found.");
         }
       } catch (err) {
+        if (seq !== editLookupSeqRef.current) {
+          return;
+        }
         toast.error(
           err instanceof Error
             ? err.message
@@ -979,6 +993,7 @@ export default function HighlightsPage() {
                 <HighlightCard
                   item={item}
                   onEdit={(target) => {
+                    editLookupSeqRef.current += 1;
                     setEditingHighlight(target);
                     setEditDialogOpen(true);
                   }}
@@ -998,7 +1013,12 @@ export default function HighlightsPage() {
         key={editingHighlight?.id ?? "none"}
         highlight={editingHighlight}
         open={editDialogOpen}
-        onOpenChange={setEditDialogOpen}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen) {
+            editLookupSeqRef.current += 1;
+          }
+          setEditDialogOpen(nextOpen);
+        }}
         onSaved={() => loadHighlightsForView(activeViewKey)}
       />
 

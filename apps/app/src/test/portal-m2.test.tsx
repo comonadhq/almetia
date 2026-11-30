@@ -5,9 +5,11 @@ import {
   render,
   screen,
   testNavigation,
+  trpcConflict,
   trpcOk,
   userEvent,
   waitFor,
+  within,
 } from "./setup";
 
 const ORIGINAL_FETCH = globalThis.fetch;
@@ -42,6 +44,31 @@ function makeProjectSummary(index: number) {
     syncXid: 1,
     createdAt: "2026-11-30T10:00:00.000Z",
     updatedAt: "2026-11-30T10:00:00.000Z",
+  };
+}
+
+function makeStandaloneHighlight(
+  id: string,
+  text: string,
+  provenance:
+    "unverified" | "verified" | "secondhand" | "disputed" = "verified",
+) {
+  return {
+    id,
+    documentId: null,
+    text,
+    note: null,
+    color: null,
+    locationStart: null,
+    provenance,
+    attributedTo: null,
+    attributedWork: null,
+    attributedUrl: null,
+    attributedLocator: null,
+    convertedFromDocumentId: null,
+    anchor: null,
+    isFavorite: false,
+    createdAt: "2026-11-30T10:00:00.000Z",
   };
 }
 
@@ -174,5 +201,87 @@ describe("B07 portal M2 regression guards", () => {
     });
 
     expect(screen.queryByText("Stale Project 1 Hit")).toBeNull();
+  });
+
+  test("Highlights drops stale async edit lookup so it cannot replace a later open editor", async () => {
+    const user = userEvent.setup();
+    const hlA = makeStandaloneHighlight(
+      "40000000-0000-4000-8000-000000000001",
+      "Older conflicting highlight A",
+    );
+    const hlB = makeStandaloneHighlight(
+      "40000000-0000-4000-8000-000000000002",
+      "Visible highlight B",
+    );
+    let resolveLookupA: ((response: Response) => void) | undefined;
+    let listCallCount = 0;
+
+    installFetchMock((url) => {
+      if (url.includes("/trpc/projects.list")) {
+        return trpcOk({ projects: [] });
+      }
+      if (url.includes("/trpc/highlights.createStandalone")) {
+        return trpcConflict("Duplicate standalone highlight", hlA.id);
+      }
+      if (url.includes("/trpc/highlights.list")) {
+        listCallCount += 1;
+        if (listCallCount === 1) {
+          return trpcOk({ highlights: [hlB] });
+        }
+        return new Promise<Response>((resolve) => {
+          resolveLookupA = resolve;
+        });
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+
+    const { default: HighlightsPage } =
+      await import("../app/(portal)/highlights/page");
+    render(<HighlightsPage />);
+
+    await screen.findByText("Visible highlight B");
+
+    await user.type(
+      screen.getByRole("textbox", { name: "Passage text" }),
+      hlA.text,
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Save Standalone Highlight" }),
+    );
+
+    const editExistingLink = await screen.findByRole("link", {
+      name: "Edit existing Highlight",
+    });
+    await user.click(editExistingLink);
+
+    await waitFor(() => {
+      expect(resolveLookupA).toBeDefined();
+    });
+
+    await user.click(screen.getByRole("button", { name: "Edit" }));
+    const dialog = await screen.findByRole("dialog", {
+      name: "Edit Standalone Highlight",
+    });
+    const dialogTextarea = within(dialog).getByRole("textbox", {
+      name: "Passage text",
+    });
+    await user.type(dialogTextarea, " edited");
+    expect(dialogTextarea).toHaveProperty(
+      "value",
+      "Visible highlight B edited",
+    );
+
+    await act(async () => {
+      resolveLookupA?.(trpcOk({ highlights: [hlA] }));
+      await Promise.resolve();
+    });
+
+    const afterDialog = screen.getByRole("dialog", {
+      name: "Edit Standalone Highlight",
+    });
+    const afterTextarea = within(afterDialog).getByRole("textbox", {
+      name: "Passage text",
+    });
+    expect(afterTextarea).toHaveProperty("value", "Visible highlight B edited");
   });
 });
