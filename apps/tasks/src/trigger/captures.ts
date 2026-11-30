@@ -224,6 +224,13 @@ const SqlPurgedCountSchema = z.object({
   purged_count: z.coerce.number().int().nonnegative(),
 });
 
+class CaptureFencedOutError extends Error {
+  constructor() {
+    super("Capture Event claim fenced out");
+    this.name = "CaptureFencedOutError";
+  }
+}
+
 async function lookupSpaceOwnerId(
   spaceDb: SpaceDb,
   spaceId: string,
@@ -716,16 +723,12 @@ export async function executeCaptureReplay(
           `);
           const stillActive =
             z.array(SqlUpdatedIdSchema).parse(Array.from(rawLinked)).length > 0;
-          return { documentId, resolvedToInbox, stillActive };
+          if (!stillActive) {
+            throw new CaptureFencedOutError();
+          }
+          return { documentId, resolvedToInbox };
         },
       );
-
-      if (!prepared.stillActive) {
-        return {
-          outcome: "fenced_out",
-          captureEventId: payload.captureEventId,
-        };
-      }
 
       const settled = await executeCacheDocumentUrl(
         { spaceId: payload.spaceId, documentId: prepared.documentId },
@@ -847,16 +850,14 @@ export async function executeCaptureReplay(
             resultNoteId: noteId,
             resolvedToInbox: loaded.resolvedToInbox,
           });
-          return ok
-            ? {
-                outcome: "completed",
-                captureEventId: payload.captureEventId,
-                resultNoteId: noteId,
-              }
-            : {
-                outcome: "fenced_out",
-                captureEventId: payload.captureEventId,
-              };
+          if (!ok) {
+            throw new CaptureFencedOutError();
+          }
+          return {
+            outcome: "completed",
+            captureEventId: payload.captureEventId,
+            resultNoteId: noteId,
+          };
         },
       );
     }
@@ -921,17 +922,15 @@ export async function executeCaptureReplay(
             resultHighlightId: resultId,
             resolvedToInbox: loaded.resolvedToInbox,
           });
-          return ok
-            ? {
-                outcome: "completed",
-                captureEventId: payload.captureEventId,
-                resultDocumentId: hlInput.documentId,
-                resultHighlightId: resultId,
-              }
-            : {
-                outcome: "fenced_out",
-                captureEventId: payload.captureEventId,
-              };
+          if (!ok) {
+            throw new CaptureFencedOutError();
+          }
+          return {
+            outcome: "completed",
+            captureEventId: payload.captureEventId,
+            resultDocumentId: hlInput.documentId,
+            resultHighlightId: resultId,
+          };
         },
       );
     }
@@ -990,16 +989,14 @@ export async function executeCaptureReplay(
             resultHighlightId: resultId,
             resolvedToInbox: loaded.resolvedToInbox,
           });
-          return ok
-            ? {
-                outcome: "completed",
-                captureEventId: payload.captureEventId,
-                resultHighlightId: resultId,
-              }
-            : {
-                outcome: "fenced_out",
-                captureEventId: payload.captureEventId,
-              };
+          if (!ok) {
+            throw new CaptureFencedOutError();
+          }
+          return {
+            outcome: "completed",
+            captureEventId: payload.captureEventId,
+            resultHighlightId: resultId,
+          };
         },
       );
     }
@@ -1028,19 +1025,23 @@ export async function executeCaptureReplay(
           resultDocumentId: firstDocumentId,
           resolvedToInbox: loaded.resolvedToInbox,
         });
-        return ok
-          ? {
-              outcome: "completed",
-              captureEventId: payload.captureEventId,
-              resultDocumentId: firstDocumentId,
-            }
-          : {
-              outcome: "fenced_out",
-              captureEventId: payload.captureEventId,
-            };
+        if (!ok) {
+          throw new CaptureFencedOutError();
+        }
+        return {
+          outcome: "completed",
+          captureEventId: payload.captureEventId,
+          resultDocumentId: firstDocumentId,
+        };
       },
     );
   } catch (err) {
+    if (err instanceof CaptureFencedOutError) {
+      return {
+        outcome: "fenced_out",
+        captureEventId: payload.captureEventId,
+      };
+    }
     const errorMessage = err instanceof Error ? err.message : String(err);
     logError("task.capture.replay.failed", {
       spaceId: payload.spaceId,

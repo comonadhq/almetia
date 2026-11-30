@@ -303,4 +303,88 @@ describe("apps/tasks capture replay, URL status sync, and 30-day purge", () => {
     expect(oldFailed?.payload).not.toBeNull();
     expect(oldFailed?.payloadPurgedAt).toBeNull();
   });
+
+  test("rolls back Note writes when a Capture Event is discarded before replay commits", async () => {
+    const claimToken = randomUUID();
+    const slug = `fenced-rollback-${Date.now()}`;
+    const seeded = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const [existingNote] = await tx
+          .insert(notes)
+          .values({
+            spaceId,
+            title: "Original Safe Title",
+            slug,
+            bodyMarkdown: "Original safe body",
+          })
+          .returning({ id: notes.id });
+        if (existingNote === undefined) throw new Error("Failed to seed note");
+        const inserted = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'note', ${`fence-race-${Date.now()}`}, 'dfence', ${JSON.stringify({ title: "Stale Discarded Title", slug, bodyMarkdown: "OVERWRITTEN BY DISCARDED REPLAY" })}::jsonb)
+          returning id::text as id
+        `);
+        const eventId = String(Array.from(inserted)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${eventId}::uuid, ${claimToken}::uuid, 300)
+        `);
+        return { noteId: existingNote.id, eventId };
+      },
+    );
+
+    const holdStarted = Promise.withResolvers<void>();
+    const releaseHold = Promise.withResolvers<void>();
+    const lockerPromise = spaceDb.client.begin(async (txSql) => {
+      await txSql`select id from public.notes where id = ${seeded.noteId}::uuid for update`;
+      holdStarted.resolve();
+      await releaseHold.promise;
+    });
+
+    await holdStarted.promise;
+
+    const replayPromise = executeCaptureReplay(
+      { spaceId, captureEventId: seeded.eventId, claimToken },
+      { spaceDb },
+    );
+
+    const deadline = Date.now() + 5_000;
+    while (Date.now() < deadline) {
+      const blocked = await spaceDb.client<{ readonly count: string }[]>`
+        select count(*)::text as count
+        from pg_locks l
+        where l.locktype = 'transactionid' and not l.granted
+      `;
+      if (Number(blocked[0]?.count ?? "0") > 0) break;
+      await Bun.sleep(15);
+    }
+
+    await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        await tx.execute(sql`
+          select id from public.discard_capture_event(${spaceId}::uuid, ${seeded.eventId}::uuid)
+        `);
+      },
+    );
+
+    releaseHold.resolve();
+    await lockerPromise;
+    const replayResult = await replayPromise;
+
+    expect(replayResult.outcome).toBe("fenced_out");
+
+    const [afterNote] = await spaceDb.db
+      .select({
+        title: notes.title,
+        bodyMarkdown: notes.bodyMarkdown,
+      })
+      .from(notes)
+      .where(eq(notes.id, seeded.noteId))
+      .limit(1);
+    expect(afterNote?.title).toBe("Original Safe Title");
+    expect(afterNote?.bodyMarkdown).toBe("Original safe body");
+  });
 });
