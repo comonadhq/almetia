@@ -35,7 +35,7 @@ import {
   RefreshCw,
 } from "lucide-react";
 import Link from "next/link";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ApiClientError,
   createApiClient,
@@ -160,31 +160,49 @@ function CreateProjectDialog({
   const [descriptionInput, setDescriptionInput] = useState("");
   const [createError, setCreateError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const trimmedName = nameInput.trim();
+    const submittedName = nameInput;
+    const submittedDescription = descriptionInput;
+    const trimmedName = submittedName.trim();
     if (trimmedName.length === 0) return;
     setCreating(true);
     setCreateError(null);
     try {
       await onCreate({
         name: trimmedName,
-        descriptionMarkdown: descriptionInput.trim(),
+        descriptionMarkdown: submittedDescription.trim(),
       });
-      setNameInput("");
-      setDescriptionInput("");
-      onOpenChange(false);
+      if (mountedRef.current) {
+        setNameInput((current) => (current === submittedName ? "" : current));
+        setDescriptionInput((current) =>
+          current === submittedDescription ? "" : current,
+        );
+        onOpenChange(false);
+      }
     } catch (err) {
       if (err instanceof ApiClientError && err.status === 409) {
-        setCreateError(err.message);
+        if (mountedRef.current) {
+          setCreateError(err.message);
+        }
       } else {
         toast.error(
           err instanceof Error ? err.message : "Could not create Project.",
         );
       }
     } finally {
-      setCreating(false);
+      if (mountedRef.current) {
+        setCreating(false);
+      }
     }
   }
 
@@ -218,6 +236,7 @@ function CreateProjectDialog({
             <FieldLabel>Project name</FieldLabel>
             <Input
               required
+              disabled={creating}
               value={nameInput}
               onValueChange={setNameInput}
               placeholder="Commonplace Essay Draft"
@@ -227,6 +246,7 @@ function CreateProjectDialog({
           <Field>
             <FieldLabel>Description</FieldLabel>
             <Textarea
+              disabled={creating}
               value={descriptionInput}
               onValueChange={setDescriptionInput}
               placeholder="Optional research questions or framing notes..."
@@ -252,7 +272,16 @@ export default function ProjectsPage() {
   >({ view: "active", items: [] });
   const [loading, setLoading] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
+  const [createSessionId, setCreateSessionId] = useState(0);
+  const activeCreateSessionRef = useRef(0);
   const [updatingId, setUpdatingId] = useState<string | null>(null);
+
+  function openCreateDialog() {
+    const nextSession = activeCreateSessionRef.current + 1;
+    activeCreateSessionRef.current = nextSession;
+    setCreateSessionId(nextSession);
+    setCreateOpen(true);
+  }
 
   const [requestGuard] = useState(() =>
     createLatestRequestGuard<ProjectStatus>("active"),
@@ -359,7 +388,7 @@ export default function ProjectsPage() {
             <RefreshCw className="size-3.5" aria-hidden="true" />
             <span>Refresh</span>
           </Button>
-          <Button type="button" size="sm" onClick={() => setCreateOpen(true)}>
+          <Button type="button" size="sm" onClick={openCreateDialog}>
             <Plus className="size-4" aria-hidden="true" />
             <span>New Project</span>
           </Button>
@@ -401,7 +430,7 @@ export default function ProjectsPage() {
                       <Button
                         type="button"
                         size="sm"
-                        onClick={() => setCreateOpen(true)}
+                        onClick={openCreateDialog}
                       >
                         <Plus className="size-4" aria-hidden="true" />
                         <span>New Project</span>
@@ -430,8 +459,17 @@ export default function ProjectsPage() {
       </Tabs>
 
       <CreateProjectDialog
+        key={String(createSessionId)}
         open={createOpen}
-        onOpenChange={setCreateOpen}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen) {
+            if (activeCreateSessionRef.current !== createSessionId) {
+              return;
+            }
+            activeCreateSessionRef.current += 1;
+          }
+          setCreateOpen(nextOpen);
+        }}
         onCreate={handleCreate}
       />
     </div>

@@ -46,7 +46,7 @@ import {
 } from "lucide-react";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   addProjectItems,
   ApiClientError,
@@ -361,32 +361,48 @@ function EditProjectDialog({
   const [description, setDescription] = useState(initialDescription);
   const [editError, setEditError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (name.trim().length === 0) return;
+    const submittedName = name;
+    const submittedDescription = description;
+    if (submittedName.trim().length === 0) return;
     setSaving(true);
     setEditError(null);
     try {
       const client = createApiClient();
       await updateProject(client, {
         id: projectId,
-        name: name.trim(),
-        descriptionMarkdown: description.trim(),
+        name: submittedName.trim(),
+        descriptionMarkdown: submittedDescription.trim(),
       });
       toast.success("Project updated.");
-      onOpenChange(false);
+      if (mountedRef.current) {
+        onOpenChange(false);
+      }
       await onSaved();
     } catch (err) {
       if (err instanceof ApiClientError && err.status === 409) {
-        setEditError(err.message);
+        if (mountedRef.current) {
+          setEditError(err.message);
+        }
       } else {
         toast.error(
           err instanceof Error ? err.message : "Could not update Project.",
         );
       }
     } finally {
-      setSaving(false);
+      if (mountedRef.current) {
+        setSaving(false);
+      }
     }
   }
 
@@ -417,11 +433,20 @@ function EditProjectDialog({
 
           <Field>
             <FieldLabel>Project name</FieldLabel>
-            <Input required value={name} onValueChange={setName} />
+            <Input
+              required
+              disabled={saving}
+              value={name}
+              onValueChange={setName}
+            />
           </Field>
           <Field>
             <FieldLabel>Description</FieldLabel>
-            <Textarea value={description} onValueChange={setDescription} />
+            <Textarea
+              disabled={saving}
+              value={description}
+              onValueChange={setDescription}
+            />
           </Field>
           <div className="flex justify-end gap-2">
             <DialogClose disabled={saving}>Cancel</DialogClose>
@@ -696,7 +721,16 @@ export default function ProjectDetailPage() {
   const [detail, setDetail] = useState<ProjectDetail | null>(null);
   const [errorMessage, setErrorMessage] = useState<string>("");
   const [editOpen, setEditOpen] = useState(false);
+  const [editSessionId, setEditSessionId] = useState(0);
+  const activeEditSessionRef = useRef(0);
   const [addOpen, setAddOpen] = useState(false);
+
+  function openEditDialog() {
+    const nextSession = activeEditSessionRef.current + 1;
+    activeEditSessionRef.current = nextSession;
+    setEditSessionId(nextSession);
+    setEditOpen(true);
+  }
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [detailGuard] = useState(() =>
@@ -704,12 +738,14 @@ export default function ProjectDetailPage() {
   );
 
   const loadDetailForId = useCallback(
-    async (targetId: string) => {
+    async (targetId: string, options?: { readonly background?: boolean }) => {
       const token = detailGuard.begin(targetId);
       if (!detailGuard.isCurrent(token, targetId)) {
         return;
       }
-      setStatus("loading");
+      if (!options?.background) {
+        setStatus("loading");
+      }
       setErrorMessage("");
       try {
         const client = createApiClient();
@@ -741,6 +777,11 @@ export default function ProjectDetailPage() {
     [loadDetailForId, projectId],
   );
 
+  const refreshDetail = useCallback(
+    () => loadDetailForId(projectId, { background: true }),
+    [loadDetailForId, projectId],
+  );
+
   useEffect(() => {
     detailGuard.setActiveView(projectId);
     void loadDetailForId(projectId);
@@ -765,7 +806,7 @@ export default function ProjectDetailPage() {
           ? "Project archived."
           : "Project restored to Active.",
       );
-      await loadDetail();
+      await refreshDetail();
     } catch (err) {
       toast.error(
         err instanceof Error ? err.message : "Could not update Project status.",
@@ -802,7 +843,7 @@ export default function ProjectDetailPage() {
         items: [item],
       });
       toast.success("Removed from Project.");
-      await loadDetail();
+      await refreshDetail();
     } catch (err) {
       toast.error(
         err instanceof Error ? err.message : "Could not remove item.",
@@ -909,7 +950,7 @@ export default function ProjectDetailPage() {
             type="button"
             variant="outline"
             size="sm"
-            onClick={() => setEditOpen(true)}
+            onClick={openEditDialog}
           >
             <Pencil className="size-3.5" aria-hidden="true" />
             <span>Edit</span>
@@ -1012,13 +1053,21 @@ export default function ProjectDetailPage() {
       />
 
       <EditProjectDialog
-        key={`${detail.project.id}:${detail.project.updatedAt}`}
+        key={`${detail.project.id}:${String(editSessionId)}`}
         projectId={detail.project.id}
         initialName={detail.project.name}
         initialDescription={detail.project.descriptionMarkdown}
         open={editOpen}
-        onOpenChange={setEditOpen}
-        onSaved={loadDetail}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen) {
+            if (activeEditSessionRef.current !== editSessionId) {
+              return;
+            }
+            activeEditSessionRef.current += 1;
+          }
+          setEditOpen(nextOpen);
+        }}
+        onSaved={refreshDetail}
       />
 
       <AddItemsDialog
@@ -1028,7 +1077,7 @@ export default function ProjectDetailPage() {
         existingNoteIds={existingNoteIds}
         open={addOpen}
         onOpenChange={setAddOpen}
-        onChanged={loadDetail}
+        onChanged={refreshDetail}
       />
     </div>
   );
