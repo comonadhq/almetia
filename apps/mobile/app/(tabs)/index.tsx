@@ -1,4 +1,4 @@
-import { Link } from "expo-router";
+import { Link, useFocusEffect } from "expo-router";
 import { useCallback, useEffect, useState } from "react";
 import {
   FlatList,
@@ -8,11 +8,18 @@ import {
   Text,
   View,
 } from "react-native";
+import { FailedSyncBanner } from "@/components/FailedSyncBanner";
 import { useMobileAuth } from "@/lib/auth/auth-context";
 import {
   DEFAULT_MOBILE_API_URL,
   getMobileAccessToken,
 } from "@/lib/auth/supabase";
+import {
+  discardFailedOutboxEntry,
+  type FailedOutboxEntry,
+  listFailedOutboxEntries,
+  retryFailedOutboxEntry,
+} from "@/lib/failed-outbox";
 import { getMobileSpaceStore } from "@/lib/local-db";
 import { syncMobileSpace } from "@/lib/mobile-sync";
 import { dailyRecallWidget } from "../../widgets/daily-recall";
@@ -28,38 +35,80 @@ interface LocalDocRow {
 export default function LibraryScreen() {
   const { userEmail } = useMobileAuth();
   const [docs, setDocs] = useState<readonly LocalDocRow[]>([]);
+  const [failedItems, setFailedItems] = useState<readonly FailedOutboxEntry[]>(
+    [],
+  );
+  const [busyOutboxId, setBusyOutboxId] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
 
   const reload = useCallback(() => {
     const store = getMobileSpaceStore();
     setDocs(store.listDocuments());
+    setFailedItems(listFailedOutboxEntries(store));
+  }, []);
+
+  const syncIfSignedIn = useCallback(async () => {
+    const token = await getMobileAccessToken();
+    if (token.length === 0) return;
+    const result = await syncMobileSpace({
+      store: getMobileSpaceStore(),
+      apiBaseUrl: DEFAULT_MOBILE_API_URL,
+      authToken: token,
+    });
+    dailyRecallWidget.updateSnapshot(result.widgetProps);
+    if (result.requiresSignIn) {
+      setSyncError("Sign in to sync queued changes.");
+    }
   }, []);
 
   const handleRefresh = useCallback(async () => {
     setRefreshing(true);
     setSyncError(null);
     try {
-      const token = await getMobileAccessToken();
-      if (token.length > 0) {
-        const result = await syncMobileSpace({
-          store: getMobileSpaceStore(),
-          apiBaseUrl: DEFAULT_MOBILE_API_URL,
-          authToken: token,
-        });
-        dailyRecallWidget.updateSnapshot(result.widgetProps);
-      }
+      await syncIfSignedIn();
       reload();
     } catch (err) {
       setSyncError(err instanceof Error ? err.message : "Sync failed");
+      reload();
     } finally {
       setRefreshing(false);
     }
-  }, [reload]);
+  }, [reload, syncIfSignedIn]);
 
-  useEffect(() => {
-    reload();
-  }, [reload]);
+  const handleRetryFailed = useCallback(
+    async (id: string) => {
+      setBusyOutboxId(id);
+      setSyncError(null);
+      try {
+        const store = getMobileSpaceStore();
+        const remaining = await retryFailedOutboxEntry({
+          store,
+          id,
+          sync: syncIfSignedIn,
+        });
+        setDocs(store.listDocuments());
+        setFailedItems(remaining);
+      } catch (err) {
+        setSyncError(err instanceof Error ? err.message : "Retry failed");
+        reload();
+      } finally {
+        setBusyOutboxId(null);
+      }
+    },
+    [reload, syncIfSignedIn],
+  );
+
+  const handleDiscardFailed = useCallback((id: string) => {
+    const store = getMobileSpaceStore();
+    setFailedItems(discardFailedOutboxEntry(store, id));
+  }, []);
+
+  useFocusEffect(
+    useCallback(() => {
+      reload();
+    }, [reload]),
+  );
 
   useEffect(() => {
     if (userEmail !== null) {
@@ -78,6 +127,14 @@ export default function LibraryScreen() {
           <RefreshControl
             refreshing={refreshing}
             onRefresh={() => void handleRefresh()}
+          />
+        }
+        ListHeaderComponent={
+          <FailedSyncBanner
+            items={failedItems}
+            busyId={busyOutboxId}
+            onRetry={(id) => void handleRetryFailed(id)}
+            onDiscard={handleDiscardFailed}
           />
         }
         ListEmptyComponent={
