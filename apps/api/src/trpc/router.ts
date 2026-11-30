@@ -77,6 +77,7 @@ import {
 import {
   attachDocumentToProject,
   discardSpaceCaptureEvent,
+  getCapturedHighlightById,
   getCapturedNoteById,
   getSpaceCaptureEvent,
   linkCaptureEventAndReconcileDocument,
@@ -489,6 +490,13 @@ async function runCapturedImport(input: {
       ...fenced.value,
       captureEventId: activeCapture.event.id,
     };
+  }
+
+  if (activeCapture.event.state !== "completed") {
+    throw new TRPCError({
+      code: "CONFLICT",
+      message: `Capture Event is already ${activeCapture.event.state}`,
+    });
   }
 
   let persisted: Awaited<ReturnType<typeof persistImportBatch>>;
@@ -2153,61 +2161,85 @@ export const appRouter = createTRPCRouter({
           recorded,
         );
 
+        if (activeCapture.kind === "existing") {
+          if (
+            activeCapture.event.state !== "completed" ||
+            activeCapture.event.resultHighlightId === null
+          ) {
+            throw new TRPCError({
+              code: "CONFLICT",
+              message: `Capture Event is already ${activeCapture.event.state}`,
+            });
+          }
+          let existingHighlight: Awaited<
+            ReturnType<typeof getCapturedHighlightById>
+          >;
+          try {
+            existingHighlight = await getCapturedHighlightById(
+              ctx.spaceDb,
+              actor,
+              activeCapture.event.resultHighlightId,
+            );
+          } catch {
+            throw new TRPCError({
+              code: "INTERNAL_SERVER_ERROR",
+              message: "Failed to load existing Highlight",
+            });
+          }
+          if (existingHighlight === null) {
+            throw new TRPCError({
+              code: "NOT_FOUND",
+              message: "Completed capture Highlight no longer exists",
+            });
+          }
+          return {
+            highlight: existingHighlight,
+            deduplicated: true,
+            recallCardCreated: false,
+            captureEventId: activeCapture.event.id,
+          };
+        }
+
         let outcome: Awaited<ReturnType<typeof createHighlightAndIndex>>;
         try {
-          if (activeCapture.kind === "claimed") {
-            const fenced = await runFencedCaptureMutation(ctx.spaceDb, actor, {
-              eventId: activeCapture.event.id,
-              claimToken: activeCapture.claimToken,
-              mutate: async (tx) => {
-                const created = await createHighlightAndIndex(
-                  tx,
-                  ctx.principal.spaceId,
-                  highlightInput,
-                );
-                if (created.kind === "ok") {
-                  return {
-                    complete: true,
-                    value: created,
-                    resultDocumentId: highlightInput.documentId,
-                    resultHighlightId: created.value.highlight.id,
-                  };
-                }
-                return { complete: false, value: created };
-              },
+          const fenced = await runFencedCaptureMutation(ctx.spaceDb, actor, {
+            eventId: activeCapture.event.id,
+            claimToken: activeCapture.claimToken,
+            mutate: async (tx) => {
+              const created = await createHighlightAndIndex(
+                tx,
+                ctx.principal.spaceId,
+                highlightInput,
+              );
+              if (created.kind === "ok") {
+                return {
+                  complete: true,
+                  value: created,
+                  resultDocumentId: highlightInput.documentId,
+                  resultHighlightId: created.value.highlight.id,
+                };
+              }
+              return { complete: false, value: created };
+            },
+          });
+          if (fenced.kind === "fenced_out") {
+            throw new TRPCError({
+              code: "CONFLICT",
+              message: "Capture Event claim is no longer active",
             });
-            if (fenced.kind === "fenced_out") {
-              throw new TRPCError({
-                code: "CONFLICT",
-                message: "Capture Event claim is no longer active",
-              });
-            }
-            outcome = fenced.value;
-          } else {
-            outcome = await withSpaceTransaction(
-              ctx.spaceDb,
-              { userId: ctx.principal.userId, role: "authenticated" },
-              (tx) =>
-                createHighlightAndIndex(
-                  tx,
-                  ctx.principal.spaceId,
-                  highlightInput,
-                ),
-            );
           }
+          outcome = fenced.value;
         } catch (error) {
           if (error instanceof TRPCError) {
             throw error;
           }
-          if (activeCapture.kind === "claimed") {
-            await transitionCaptureEvent(ctx.spaceDb, actor, {
-              kind: "fail",
-              eventId: activeCapture.event.id,
-              claimToken: activeCapture.claimToken,
-              errorCode: "highlight_failed",
-              errorMessage: "Highlight creation failed",
-            });
-          }
+          await transitionCaptureEvent(ctx.spaceDb, actor, {
+            kind: "fail",
+            eventId: activeCapture.event.id,
+            claimToken: activeCapture.claimToken,
+            errorCode: "highlight_failed",
+            errorMessage: "Highlight creation failed",
+          });
           throw new TRPCError({
             code: "INTERNAL_SERVER_ERROR",
             message: "Highlight creation failed",
@@ -2220,29 +2252,25 @@ export const appRouter = createTRPCRouter({
               captureEventId: activeCapture.event.id,
             };
           case "not_found":
-            if (activeCapture.kind === "claimed") {
-              await transitionCaptureEvent(ctx.spaceDb, actor, {
-                kind: "fail",
-                eventId: activeCapture.event.id,
-                claimToken: activeCapture.claimToken,
-                errorCode: "document_not_found",
-                errorMessage: outcome.message,
-              });
-            }
+            await transitionCaptureEvent(ctx.spaceDb, actor, {
+              kind: "fail",
+              eventId: activeCapture.event.id,
+              claimToken: activeCapture.claimToken,
+              errorCode: "document_not_found",
+              errorMessage: outcome.message,
+            });
             throw new TRPCError({
               code: "NOT_FOUND",
               message: outcome.message,
             });
           case "invalid_anchor":
-            if (activeCapture.kind === "claimed") {
-              await transitionCaptureEvent(ctx.spaceDb, actor, {
-                kind: "fail",
-                eventId: activeCapture.event.id,
-                claimToken: activeCapture.claimToken,
-                errorCode: "invalid_anchor",
-                errorMessage: outcome.message,
-              });
-            }
+            await transitionCaptureEvent(ctx.spaceDb, actor, {
+              kind: "fail",
+              eventId: activeCapture.event.id,
+              claimToken: activeCapture.claimToken,
+              errorCode: "invalid_anchor",
+              errorMessage: outcome.message,
+            });
             throw new TRPCError({
               code: "BAD_REQUEST",
               message: outcome.message,
@@ -2291,60 +2319,84 @@ export const appRouter = createTRPCRouter({
           recorded,
         );
 
+        if (activeCapture.kind === "existing") {
+          if (
+            activeCapture.event.state !== "completed" ||
+            activeCapture.event.resultHighlightId === null
+          ) {
+            throw new TRPCError({
+              code: "CONFLICT",
+              message: `Capture Event is already ${activeCapture.event.state}`,
+            });
+          }
+          let existingHighlight: Awaited<
+            ReturnType<typeof getCapturedHighlightById>
+          >;
+          try {
+            existingHighlight = await getCapturedHighlightById(
+              ctx.spaceDb,
+              actor,
+              activeCapture.event.resultHighlightId,
+            );
+          } catch {
+            throw new TRPCError({
+              code: "INTERNAL_SERVER_ERROR",
+              message: "Failed to load existing Standalone Highlight",
+            });
+          }
+          if (existingHighlight === null) {
+            throw new TRPCError({
+              code: "NOT_FOUND",
+              message: "Completed capture Highlight no longer exists",
+            });
+          }
+          return {
+            highlight: existingHighlight,
+            deduplicated: true,
+            recallCardCreated: false as const,
+            captureEventId: activeCapture.event.id,
+          };
+        }
+
         let outcome: Awaited<ReturnType<typeof createStandaloneHighlight>>;
         try {
-          if (activeCapture.kind === "claimed") {
-            const fenced = await runFencedCaptureMutation(ctx.spaceDb, actor, {
-              eventId: activeCapture.event.id,
-              claimToken: activeCapture.claimToken,
-              mutate: async (tx) => {
-                const created = await createStandaloneHighlight(
-                  tx,
-                  ctx.principal.spaceId,
-                  standaloneInput,
-                );
-                if (created.kind === "ok") {
-                  return {
-                    complete: true,
-                    value: created,
-                    resultHighlightId: created.value.highlight.id,
-                  };
-                }
-                return { complete: false, value: created };
-              },
+          const fenced = await runFencedCaptureMutation(ctx.spaceDb, actor, {
+            eventId: activeCapture.event.id,
+            claimToken: activeCapture.claimToken,
+            mutate: async (tx) => {
+              const created = await createStandaloneHighlight(
+                tx,
+                ctx.principal.spaceId,
+                standaloneInput,
+              );
+              if (created.kind === "ok") {
+                return {
+                  complete: true,
+                  value: created,
+                  resultHighlightId: created.value.highlight.id,
+                };
+              }
+              return { complete: false, value: created };
+            },
+          });
+          if (fenced.kind === "fenced_out") {
+            throw new TRPCError({
+              code: "CONFLICT",
+              message: "Capture Event claim is no longer active",
             });
-            if (fenced.kind === "fenced_out") {
-              throw new TRPCError({
-                code: "CONFLICT",
-                message: "Capture Event claim is no longer active",
-              });
-            }
-            outcome = fenced.value;
-          } else {
-            outcome = await withSpaceTransaction(
-              ctx.spaceDb,
-              { userId: ctx.principal.userId, role: "authenticated" },
-              (tx) =>
-                createStandaloneHighlight(
-                  tx,
-                  ctx.principal.spaceId,
-                  standaloneInput,
-                ),
-            );
           }
+          outcome = fenced.value;
         } catch (error) {
           if (error instanceof TRPCError) {
             throw error;
           }
-          if (activeCapture.kind === "claimed") {
-            await transitionCaptureEvent(ctx.spaceDb, actor, {
-              kind: "fail",
-              eventId: activeCapture.event.id,
-              claimToken: activeCapture.claimToken,
-              errorCode: "standalone_highlight_failed",
-              errorMessage: "Standalone Highlight creation failed",
-            });
-          }
+          await transitionCaptureEvent(ctx.spaceDb, actor, {
+            kind: "fail",
+            eventId: activeCapture.event.id,
+            claimToken: activeCapture.claimToken,
+            errorCode: "standalone_highlight_failed",
+            errorMessage: "Standalone Highlight creation failed",
+          });
           throw new TRPCError({
             code: "INTERNAL_SERVER_ERROR",
             message: "Standalone Highlight creation failed",
@@ -2356,16 +2408,14 @@ export const appRouter = createTRPCRouter({
             captureEventId: activeCapture.event.id,
           };
         }
-        if (activeCapture.kind === "claimed") {
-          await transitionCaptureEvent(ctx.spaceDb, actor, {
-            kind: "fail",
-            eventId: activeCapture.event.id,
-            claimToken: activeCapture.claimToken,
-            errorCode:
-              outcome.kind === "conflict" ? "target_conflict" : outcome.kind,
-            errorMessage: outcome.message,
-          });
-        }
+        await transitionCaptureEvent(ctx.spaceDb, actor, {
+          kind: "fail",
+          eventId: activeCapture.event.id,
+          claimToken: activeCapture.claimToken,
+          errorCode:
+            outcome.kind === "conflict" ? "target_conflict" : outcome.kind,
+          errorMessage: outcome.message,
+        });
         return unwrapStandaloneHighlightOutcome(outcome);
       }),
 

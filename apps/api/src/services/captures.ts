@@ -4,6 +4,7 @@ import {
   type CaptureEventsRow,
   captureEvents,
   documents,
+  highlights,
   notes,
   projectItems,
   projects,
@@ -24,6 +25,10 @@ import {
   canonicalizeCaptureValue,
   DEFAULT_CAPTURE_LEASE_SECONDS,
   DEFAULT_CAPTURE_MAX_RETRIES,
+  type HighlightAnchor,
+  HighlightAnchorSchema,
+  type HighlightProvenance,
+  HighlightProvenanceSchema,
 } from "@almetia/schemas";
 import { and, desc, eq, isNull, sql } from "drizzle-orm";
 import { z } from "zod";
@@ -1068,6 +1073,71 @@ export async function getCapturedNoteById(
         bodyMarkdown: row.bodyMarkdown,
         createdAt: row.createdAt.toISOString(),
         updatedAt: row.updatedAt.toISOString(),
+      };
+    },
+  );
+}
+
+export interface CapturedHighlightRecord {
+  readonly id: string;
+  readonly documentId: string | null;
+  readonly text: string;
+  readonly note: string | null;
+  readonly color: string | null;
+  readonly locationStart: string | null;
+  readonly provenance: HighlightProvenance | null;
+  readonly attributedTo: string | null;
+  readonly attributedWork: string | null;
+  readonly attributedUrl: string | null;
+  readonly attributedLocator: string | null;
+  readonly convertedFromDocumentId: string | null;
+  readonly anchor: HighlightAnchor | null;
+  readonly createdAt: string;
+}
+
+export async function getCapturedHighlightById(
+  spaceDb: SpaceDb,
+  actor: CaptureActor,
+  highlightId: string,
+): Promise<CapturedHighlightRecord | null> {
+  return withSpaceTransaction(
+    spaceDb,
+    { userId: actor.userId, role: "authenticated" },
+    async (tx) => {
+      const rows = await tx
+        .select()
+        .from(highlights)
+        .where(
+          and(
+            eq(highlights.spaceId, actor.spaceId),
+            eq(highlights.id, highlightId),
+            isNull(highlights.deletedAt),
+          ),
+        )
+        .limit(1);
+      const row = rows[0];
+      if (row === undefined) {
+        return null;
+      }
+      const parsedProvenance = HighlightProvenanceSchema.safeParse(
+        row.provenance,
+      );
+      const parsedAnchor = HighlightAnchorSchema.safeParse(row.anchor);
+      return {
+        id: row.id,
+        documentId: row.documentId,
+        text: row.text,
+        note: row.note,
+        color: row.color,
+        locationStart: row.locationStart,
+        provenance: parsedProvenance.success ? parsedProvenance.data : null,
+        attributedTo: row.attributedTo,
+        attributedWork: row.attributedWork,
+        attributedUrl: row.attributedUrl,
+        attributedLocator: row.attributedLocator,
+        convertedFromDocumentId: row.convertedFromDocumentId,
+        anchor: parsedAnchor.success ? parsedAnchor.data : null,
+        createdAt: row.createdAt.toISOString(),
       };
     },
   );

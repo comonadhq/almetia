@@ -1890,4 +1890,67 @@ describe("pilot-m3 B08 Capture Events end-to-end journey", () => {
     expect(persisted?.title).toBe("Original Title");
     expect(persisted?.bodyMarkdown).toBe("Original Body");
   });
+
+  test("returns the existing Standalone Highlight instead of inserting a duplicate when a completed capture is retried after text edit", async () => {
+    const authHeaders = {
+      "content-type": "application/json",
+      authorization: `Bearer ${jwtA}`,
+    };
+    const uniq = Date.now();
+    const key = `standalone-edited-retry-${uniq}`;
+    const originalText = `Original standalone quote ${uniq}`;
+    const editedText = `Edited standalone quote ${uniq}`;
+
+    const createRes = await app.request("/v1/highlights/standalone", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        text: originalText,
+        attributedWork: "Meditationes",
+        idempotencyKey: key,
+      }),
+    });
+    expect(createRes.status).toBe(200);
+    const created = z
+      .object({
+        highlight: z.object({ id: z.uuid(), text: z.string() }),
+        deduplicated: z.boolean(),
+        captureEventId: z.uuid(),
+      })
+      .parse(await createRes.json());
+    expect(created.deduplicated).toBe(false);
+
+    const updateRes = await app.request("/v1/highlights/standalone", {
+      method: "PATCH",
+      headers: authHeaders,
+      body: JSON.stringify({
+        id: created.highlight.id,
+        text: editedText,
+      }),
+    });
+    expect(updateRes.status).toBe(200);
+
+    const retryRes = await app.request("/v1/highlights/standalone", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        text: originalText,
+        attributedWork: "Meditationes",
+        idempotencyKey: key,
+      }),
+    });
+    expect(retryRes.status).toBe(200);
+    const retried = z
+      .object({
+        highlight: z.object({ id: z.uuid(), text: z.string() }),
+        deduplicated: z.boolean(),
+        recallCardCreated: z.literal(false),
+        captureEventId: z.uuid(),
+      })
+      .parse(await retryRes.json());
+    expect(retried.captureEventId).toBe(created.captureEventId);
+    expect(retried.highlight.id).toBe(created.highlight.id);
+    expect(retried.highlight.text).toBe(editedText);
+    expect(retried.deduplicated).toBe(true);
+  });
 });
