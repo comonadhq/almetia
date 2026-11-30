@@ -570,6 +570,18 @@ export async function listCaptureEvents(
   return rows.map(drizzleRowToSummary);
 }
 
+export async function listSpaceCaptureEvents(
+  spaceDb: SpaceDb,
+  actor: CaptureActor,
+  input: CaptureListInput,
+): Promise<readonly CaptureEventSummary[]> {
+  return withSpaceTransaction(
+    spaceDb,
+    { userId: actor.userId, role: "authenticated" },
+    (tx) => listCaptureEvents(tx, actor.spaceId, input),
+  );
+}
+
 export async function getCaptureEvent(
   tx: AlmetiaDb,
   spaceId: string,
@@ -586,6 +598,18 @@ export async function getCaptureEvent(
     return null;
   }
   return drizzleRowToDetail(rows[0]);
+}
+
+export async function getSpaceCaptureEvent(
+  spaceDb: SpaceDb,
+  actor: CaptureActor,
+  eventId: string,
+): Promise<CaptureEventDetail | null> {
+  return withSpaceTransaction(
+    spaceDb,
+    { userId: actor.userId, role: "authenticated" },
+    (tx) => getCaptureEvent(tx, actor.spaceId, eventId),
+  );
 }
 
 export async function reclaimFailedCaptureEvent(
@@ -776,6 +800,18 @@ export async function discardCaptureEvent(
     kind: "conflict",
     message: `Cannot discard a ${existing.state} Capture Event`,
   };
+}
+
+export async function discardSpaceCaptureEvent(
+  spaceDb: SpaceDb,
+  actor: CaptureActor,
+  eventId: string,
+): Promise<CaptureDiscardOutcome> {
+  return withSpaceTransaction(
+    spaceDb,
+    { userId: actor.userId, role: "authenticated" },
+    (tx) => discardCaptureEvent(tx, actor.spaceId, eventId),
+  );
 }
 
 export async function attachDocumentToProject(

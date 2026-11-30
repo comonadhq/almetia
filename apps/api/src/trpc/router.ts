@@ -75,10 +75,10 @@ import {
 } from "../services/brain";
 import {
   attachDocumentToProject,
-  discardCaptureEvent,
-  getCaptureEvent,
+  discardSpaceCaptureEvent,
+  getSpaceCaptureEvent,
   linkCaptureEventResult,
-  listCaptureEvents,
+  listSpaceCaptureEvents,
   reclaimFailedCaptureEvent,
   recordCaptureEvent,
   retryCaptureEvent,
@@ -3348,24 +3348,19 @@ export const appRouter = createTRPCRouter({
       })
       .input(CaptureListInputSchema.default({ limit: 50 }))
       .query(async ({ ctx, input }) => {
-        const layer = makeSpaceDbLayer(ctx.spaceDb);
-        const result = await runDomainEffect(
-          withSpaceTxEffect(
-            { userId: ctx.principal.userId, role: "authenticated" },
-            (tx) =>
-              Effect.promise(() =>
-                listCaptureEvents(tx, ctx.principal.spaceId, input),
-              ),
-          ),
-          layer,
-        );
-        if (!result.ok) {
+        try {
+          const captures = await listSpaceCaptureEvents(
+            ctx.spaceDb,
+            { userId: ctx.principal.userId, spaceId: ctx.principal.spaceId },
+            input,
+          );
+          return { captures };
+        } catch {
           throw new TRPCError({
             code: "INTERNAL_SERVER_ERROR",
             message: "Capture list failed",
           });
         }
-        return { captures: result.value };
       }),
 
     get: scopedProcedure("capture:read")
@@ -3383,30 +3378,26 @@ export const appRouter = createTRPCRouter({
       })
       .input(CaptureIdInputSchema)
       .query(async ({ ctx, input }) => {
-        const layer = makeSpaceDbLayer(ctx.spaceDb);
-        const result = await runDomainEffect(
-          withSpaceTxEffect(
-            { userId: ctx.principal.userId, role: "authenticated" },
-            (tx) =>
-              Effect.promise(() =>
-                getCaptureEvent(tx, ctx.principal.spaceId, input.id),
-              ),
-          ),
-          layer,
-        );
-        if (!result.ok) {
+        let capture: CaptureEventDetail | null;
+        try {
+          capture = await getSpaceCaptureEvent(
+            ctx.spaceDb,
+            { userId: ctx.principal.userId, spaceId: ctx.principal.spaceId },
+            input.id,
+          );
+        } catch {
           throw new TRPCError({
             code: "INTERNAL_SERVER_ERROR",
             message: "Capture detail lookup failed",
           });
         }
-        if (result.value === null) {
+        if (capture === null) {
           throw new TRPCError({
             code: "NOT_FOUND",
             message: "Capture Event not found",
           });
         }
-        return { capture: result.value };
+        return { capture };
       }),
 
     retry: scopedProcedure("capture:write")
@@ -3468,38 +3459,34 @@ export const appRouter = createTRPCRouter({
       })
       .input(CaptureDiscardInputSchema)
       .mutation(async ({ ctx, input }) => {
-        const layer = makeSpaceDbLayer(ctx.spaceDb);
-        const result = await runDomainEffect(
-          withSpaceTxEffect(
-            { userId: ctx.principal.userId, role: "authenticated" },
-            (tx) =>
-              Effect.promise(() =>
-                discardCaptureEvent(tx, ctx.principal.spaceId, input.id),
-              ),
-          ),
-          layer,
-        );
-        if (!result.ok) {
+        let outcome: Awaited<ReturnType<typeof discardSpaceCaptureEvent>>;
+        try {
+          outcome = await discardSpaceCaptureEvent(
+            ctx.spaceDb,
+            { userId: ctx.principal.userId, spaceId: ctx.principal.spaceId },
+            input.id,
+          );
+        } catch {
           throw new TRPCError({
             code: "INTERNAL_SERVER_ERROR",
             message: "Capture discard failed",
           });
         }
-        switch (result.value.kind) {
+        switch (outcome.kind) {
           case "ok":
-            return { capture: result.value.event };
+            return { capture: outcome.event };
           case "not_found":
             throw new TRPCError({
               code: "NOT_FOUND",
-              message: result.value.message,
+              message: outcome.message,
             });
           case "conflict":
             throw new TRPCError({
               code: "CONFLICT",
-              message: result.value.message,
+              message: outcome.message,
             });
           default: {
-            const exhaustive: never = result.value;
+            const exhaustive: never = outcome;
             return exhaustive;
           }
         }

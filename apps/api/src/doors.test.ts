@@ -837,11 +837,24 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
     expect(captureDetail.capture.id).toBe(firstBody.captureEventId);
   });
 
-  test("keeps Effect orchestration out of apps/api/src/services/captures.ts (ADR 0002)", () => {
-    const source = readFileSync(
+  test("keeps Effect orchestration out of apps/api/src/services/captures.ts and captures router doors (ADR 0002)", () => {
+    const serviceSource = readFileSync(
       resolve(import.meta.dir, "services/captures.ts"),
       "utf8",
     );
-    expect(source).not.toMatch(/from\s+["']effect(?:\/|["'])/);
+    expect(serviceSource).not.toMatch(/from\s+["']effect(?:\/|["'])/);
+
+    const routerSource = readFileSync(
+      resolve(import.meta.dir, "trpc/router.ts"),
+      "utf8",
+    );
+    const capturesRouterMatch =
+      /captures:\s*createTRPCRouter\(\{[\s\S]*?\n  \}\),/.exec(routerSource);
+    expect(capturesRouterMatch).not.toBeNull();
+    const capturesBlock = capturesRouterMatch?.[0] ?? "";
+    expect(capturesBlock).toContain("discard:");
+    expect(capturesBlock).not.toMatch(
+      /\bEffect\.|\bwithSpaceTxEffect\b|\brunDomainEffect\b/,
+    );
   });
 });
