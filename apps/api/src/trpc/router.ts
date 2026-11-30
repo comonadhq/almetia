@@ -251,6 +251,7 @@ const ImportKindleCloudHtmlInputSchema = z.strictObject({
 });
 
 const SyncPullInputSchema = z.strictObject({
+  sinceXid: z.coerce.number().int().nonnegative().optional(),
   sinceSeq: z.coerce.number().int().nonnegative().default(0),
   limit: z.coerce.number().int().min(1).max(500).default(100),
 });
@@ -2106,7 +2107,7 @@ export const appRouter = createTRPCRouter({
           tool: "sync_pull",
           title: "Pull Space Sync Delta",
           description:
-            "Returns monotonic sync_seq deltas for Documents, Snapshots, Highlights, Recall Cards, and Notes since sinceSeq.",
+            "Returns transaction-safe paged deltas ordered by sync_xid and sync_seq below snapshot xmin.",
           readOnly: true,
         },
         scope: "space:read",
@@ -2120,12 +2121,13 @@ export const appRouter = createTRPCRouter({
             { userId: ctx.principal.userId, role: "authenticated" },
             (tx) =>
               Effect.promise(() =>
-                pullSpaceDelta(
-                  tx,
-                  ctx.principal.spaceId,
-                  input.sinceSeq,
-                  input.limit,
-                ),
+                pullSpaceDelta(tx, ctx.principal.spaceId, {
+                  ...(input.sinceXid !== undefined
+                    ? { sinceXid: input.sinceXid }
+                    : {}),
+                  sinceSeq: input.sinceSeq,
+                  limit: input.limit,
+                }),
               ),
           ),
           layer,

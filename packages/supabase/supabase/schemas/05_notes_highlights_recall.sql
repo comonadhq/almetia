@@ -5,6 +5,7 @@ create table public.notes (
   slug text not null,
   body_markdown text not null default '',
   sync_seq bigint not null default util.next_sync_seq(),
+  sync_xid bigint not null default (pg_current_xact_id()::text::bigint),
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
   deleted_at timestamptz,
@@ -13,6 +14,7 @@ create table public.notes (
 );
 
 create index notes_space_sync_idx on public.notes (space_id, sync_seq);
+create index notes_space_sync_xid_idx on public.notes (space_id, sync_xid, sync_seq);
 create unique index notes_space_slug_uidx on public.notes (space_id, slug) where deleted_at is null;
 
 alter table public.notes enable row level security;
@@ -41,6 +43,7 @@ create table public.tags (
   slug text not null,
   color text,
   sync_seq bigint not null default util.next_sync_seq(),
+  sync_xid bigint not null default (pg_current_xact_id()::text::bigint),
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
   deleted_at timestamptz,
@@ -49,6 +52,7 @@ create table public.tags (
 );
 
 create index tags_space_sync_idx on public.tags (space_id, sync_seq);
+create index tags_space_sync_xid_idx on public.tags (space_id, sync_xid, sync_seq);
 create unique index tags_space_slug_uidx on public.tags (space_id, slug) where deleted_at is null;
 
 alter table public.tags enable row level security;
@@ -84,6 +88,7 @@ create table public.highlights (
   content_hash text not null,
   is_favorite boolean not null default false,
   sync_seq bigint not null default util.next_sync_seq(),
+  sync_xid bigint not null default (pg_current_xact_id()::text::bigint),
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
   deleted_at timestamptz,
@@ -93,6 +98,7 @@ create table public.highlights (
 );
 
 create index highlights_space_sync_idx on public.highlights (space_id, sync_seq);
+create index highlights_space_sync_xid_idx on public.highlights (space_id, sync_xid, sync_seq);
 create index highlights_space_doc_idx on public.highlights (space_id, document_id) where deleted_at is null;
 create unique index highlights_space_doc_hash_uidx
   on public.highlights (space_id, document_id, content_hash)
@@ -136,6 +142,7 @@ create table public.recall_cards (
   last_review_at timestamptz,
   muted boolean not null default false,
   sync_seq bigint not null default util.next_sync_seq(),
+  sync_xid bigint not null default (pg_current_xact_id()::text::bigint),
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
   deleted_at timestamptz,
@@ -150,6 +157,7 @@ create table public.recall_cards (
 
 create index recall_cards_space_due_idx on public.recall_cards (space_id, due_at) where muted = false and deleted_at is null;
 create index recall_cards_space_sync_idx on public.recall_cards (space_id, sync_seq);
+create index recall_cards_space_sync_xid_idx on public.recall_cards (space_id, sync_xid, sync_seq);
 
 alter table public.recall_cards enable row level security;
 alter table public.recall_cards force row level security;
@@ -180,6 +188,7 @@ create table public.review_logs (
   scheduled_days integer not null default 0,
   review_duration_ms integer,
   sync_seq bigint not null default util.next_sync_seq(),
+  sync_xid bigint not null default (pg_current_xact_id()::text::bigint),
   created_at timestamptz not null default now(),
   constraint review_logs_pkey primary key (id),
   constraint review_logs_space_id_fkey foreign key (space_id) references public.spaces (id) on delete cascade,
@@ -189,6 +198,7 @@ create table public.review_logs (
 
 create index review_logs_space_card_idx on public.review_logs (space_id, card_id, reviewed_at desc);
 create index review_logs_space_sync_idx on public.review_logs (space_id, sync_seq);
+create index review_logs_space_sync_xid_idx on public.review_logs (space_id, sync_xid, sync_seq);
 
 alter table public.review_logs enable row level security;
 alter table public.review_logs force row level security;

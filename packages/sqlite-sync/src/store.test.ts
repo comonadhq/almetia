@@ -1,7 +1,101 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { z } from "zod";
 import { openAutoSqlite } from "./driver";
+import type { SqliteDriver } from "./expo-driver";
 import type { SyncDeltaPayload } from "./schema";
-import { createLocalSpaceStore } from "./store";
+import { createLocalSpaceStore, markFailed, wipe } from "./store";
+import { flushOutbox, pullSpacePages } from "./sync-client";
+
+const PRE_B02_LEGACY_DDL = `
+create table if not exists documents (
+  id text primary key,
+  space_id text not null,
+  kind text not null,
+  title text not null,
+  author text,
+  canonical_url text,
+  reading_status text not null,
+  brain_status text not null,
+  fetch_status text not null,
+  reading_progress real not null default 0,
+  sync_seq integer not null,
+  updated_at text not null,
+  deleted_at text
+);
+create index if not exists documents_space_seq_idx on documents (space_id, sync_seq);
+
+create table if not exists document_snapshots (
+  id text primary key,
+  space_id text not null,
+  document_id text not null,
+  markdown_content text not null,
+  extracted_with text not null,
+  content_hash text not null,
+  sync_seq integer not null,
+  captured_at text not null,
+  deleted_at text
+);
+
+create table if not exists highlights (
+  id text primary key,
+  space_id text not null,
+  document_id text not null,
+  text text not null,
+  note text,
+  color text,
+  location_start text,
+  content_hash text not null,
+  sync_seq integer not null,
+  updated_at text not null,
+  deleted_at text
+);
+create index if not exists highlights_doc_idx on highlights (document_id);
+
+create table if not exists recall_cards (
+  id text primary key,
+  space_id text not null,
+  highlight_id text,
+  mode text not null,
+  front text not null,
+  back text,
+  due_at text not null,
+  reps integer not null default 0,
+  muted integer not null default 0,
+  sync_seq integer not null,
+  updated_at text not null,
+  deleted_at text
+);
+
+create table if not exists notes (
+  id text primary key,
+  space_id text not null,
+  title text not null,
+  slug text not null,
+  body_markdown text not null,
+  sync_seq integer not null,
+  updated_at text not null,
+  deleted_at text
+);
+
+create table if not exists sync_meta (
+  key text primary key,
+  value text not null
+);
+
+create table if not exists sync_outbox (
+  id text primary key,
+  kind text not null,
+  payload_json text not null,
+  created_at text not null
+);
+`;
+
+const IndexNameRowSchema = z.object({ name: z.string() });
+const LegacyFlagRowSchema = z.object({ legacy_unowned: z.number() });
+const TableColumnRowSchema = z.object({ name: z.string() });
 
 describe("@almetia/sqlite-sync", () => {
   test("applies monotonic sync_seq deltas idempotently and propagates soft deletes [control:sqlite-sync-idempotent]", async () => {
@@ -116,6 +210,1076 @@ describe("@almetia/sqlite-sync", () => {
     expect(store.listOutbox().length).toBe(1);
     store.deleteOutboxItem("ob-1");
     expect(store.listOutbox().length).toBe(0);
+
+    store.close();
+  });
+
+  test("stores Space on outbox items, marks rejected items failed with reason, retries, discards, and filters by Space", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+
+    store.enqueueOutbox(
+      "ob-a-1",
+      "save_url",
+      { url: "https://almetia.com/a" },
+      { spaceId: "space-a", createdAtIso: "2026-11-30T01:00:00.000Z" },
+    );
+    store.enqueueOutbox(
+      "ob-b-1",
+      "save_url",
+      { url: "https://almetia.com/b" },
+      { spaceId: "space-b", createdAtIso: "2026-11-30T01:01:00.000Z" },
+    );
+
+    expect(
+      store.listOutbox({ spaceId: "space-a" }).map((item) => item.id),
+    ).toEqual(["ob-a-1"]);
+    expect(
+      store.listOutbox({ spaceId: "space-b" }).map((item) => item.id),
+    ).toEqual(["ob-b-1"]);
+
+    markFailed(store, "ob-a-1", "HTTP 400: Invalid URL");
+    const failedItems = store.listOutbox({
+      spaceId: "space-a",
+      status: "failed",
+    });
+    expect(failedItems).toEqual([
+      {
+        id: "ob-a-1",
+        space_id: "space-a",
+        kind: "save_url",
+        payload_json: JSON.stringify({ url: "https://almetia.com/a" }),
+        status: "failed",
+        error_reason: "HTTP 400: Invalid URL",
+        attempt_count: 1,
+        next_attempt_at: null,
+        created_at: "2026-11-30T01:00:00.000Z",
+      },
+    ]);
+    expect(store.listOutbox({ spaceId: "space-a", status: "queued" })).toEqual(
+      [],
+    );
+
+    store.retry("ob-a-1");
+    expect(
+      store.listOutbox({ spaceId: "space-a", status: "queued" })[0],
+    ).toMatchObject({
+      id: "ob-a-1",
+      status: "queued",
+      error_reason: null,
+      next_attempt_at: null,
+    });
+
+    store.scheduleRetry(
+      "ob-a-1",
+      "2026-11-30T01:05:00.000Z",
+      "HTTP 503: Unavailable",
+    );
+    expect(
+      store.listOutbox({
+        spaceId: "space-a",
+        status: "queued",
+        dueBeforeIso: "2026-11-30T01:02:00.000Z",
+      }),
+    ).toEqual([]);
+    expect(
+      store
+        .listOutbox({
+          spaceId: "space-a",
+          status: "queued",
+          dueBeforeIso: "2026-11-30T01:05:00.000Z",
+        })
+        .map((item) => item.id),
+    ).toEqual(["ob-a-1"]);
+
+    store.discard("ob-a-1");
+    expect(store.listOutbox({ spaceId: "space-a" })).toEqual([]);
+    expect(store.listOutbox({ spaceId: "space-b" }).length).toBe(1);
+
+    store.close();
+  });
+
+  test("advances tuple (xid, seq) cursor without skipping lower seq at higher xid", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+
+    expect(store.getSyncCursor()).toEqual({ xid: 0, seq: 0 });
+
+    store.applyDelta({
+      cursorXid: 100,
+      cursorSeq: 12,
+      nextCursor: { xid: 100, seq: 12 },
+      hasMore: true,
+      documents: [],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+    });
+    expect(store.getSyncCursor()).toEqual({ xid: 100, seq: 12 });
+
+    store.applyDelta({
+      cursorXid: 101,
+      cursorSeq: 11,
+      nextCursor: { xid: 101, seq: 11 },
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+    });
+    expect(store.getSyncCursor()).toEqual({ xid: 101, seq: 11 });
+
+    store.close();
+  });
+
+  test("wipes every synced table, sync_meta, and sync_outbox to zero rows [control:wipe-empty]", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+
+    store.applyDelta({
+      cursorXid: 20,
+      cursorSeq: 5,
+      nextCursor: { xid: 20, seq: 5 },
+      hasMore: false,
+      documents: [
+        {
+          id: "doc-wipe-1",
+          spaceId: "space-a",
+          kind: "web",
+          title: "Doc",
+          author: null,
+          canonicalUrl: null,
+          readingStatus: "inbox",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 1,
+          syncXid: 20,
+          updatedAt: "2026-11-30T00:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      snapshots: [
+        {
+          id: "snap-wipe-1",
+          spaceId: "space-a",
+          documentId: "doc-wipe-1",
+          markdownContent: "# Body",
+          extractedWith: "defuddle",
+          contentHash: "h1",
+          syncSeq: 2,
+          syncXid: 20,
+          capturedAt: "2026-11-30T00:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      highlights: [
+        {
+          id: "hl-wipe-1",
+          spaceId: "space-a",
+          documentId: "doc-wipe-1",
+          text: "Passage",
+          note: null,
+          color: null,
+          locationStart: null,
+          contentHash: "h2",
+          syncSeq: 3,
+          syncXid: 20,
+          updatedAt: "2026-11-30T00:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      recallCards: [
+        {
+          id: "card-wipe-1",
+          spaceId: "space-a",
+          highlightId: "hl-wipe-1",
+          mode: "cloze",
+          front: "Front",
+          back: null,
+          dueAt: "2026-11-30T00:00:00.000Z",
+          reps: 0,
+          muted: false,
+          syncSeq: 4,
+          syncXid: 20,
+          updatedAt: "2026-11-30T00:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      notes: [
+        {
+          id: "note-wipe-1",
+          spaceId: "space-a",
+          title: "Note",
+          slug: "note-wipe",
+          bodyMarkdown: "Body",
+          syncSeq: 5,
+          syncXid: 20,
+          updatedAt: "2026-11-30T00:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+    });
+    store.enqueueOutbox(
+      "ob-wipe-1",
+      "save_url",
+      { url: "https://almetia.com/wipe" },
+      { spaceId: "space-a" },
+    );
+
+    expect(store.getTableRowCounts()).toEqual({
+      documents: 1,
+      documentSnapshots: 1,
+      highlights: 1,
+      recallCards: 1,
+      notes: 1,
+      syncMeta: 3,
+      syncOutbox: 1,
+    });
+
+    wipe(store);
+
+    expect(store.getTableRowCounts()).toEqual({
+      documents: 0,
+      documentSnapshots: 0,
+      highlights: 0,
+      recallCards: 0,
+      notes: 0,
+      syncMeta: 0,
+      syncOutbox: 0,
+    });
+    expect(store.getSyncCursor()).toEqual({ xid: 0, seq: 0 });
+    expect(store.getActiveSpaceId()).toBeNull();
+
+    store.close();
+  });
+
+  test("migrates a pre-B02 SQLite schema before creating indexes that reference sync_xid and outbox columns", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    driver.exec(PRE_B02_LEGACY_DDL);
+    driver.run(
+      `insert into documents (
+         id, space_id, kind, title, author, canonical_url,
+         reading_status, brain_status, fetch_status, reading_progress,
+         sync_seq, updated_at, deleted_at
+       ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        "legacy-doc-1",
+        "space-legacy",
+        "web",
+        "Legacy Article",
+        null,
+        "https://almetia.com/legacy",
+        "inbox",
+        "none",
+        "ready",
+        0,
+        4,
+        "2026-11-29T00:00:00.000Z",
+        null,
+      ],
+    );
+    driver.run(
+      `insert into sync_outbox (id, kind, payload_json, created_at)
+       values (?, ?, ?, ?)`,
+      [
+        "legacy-ob-1",
+        "save_url",
+        JSON.stringify({ url: "https://almetia.com/queued" }),
+        "2026-11-29T00:01:00.000Z",
+      ],
+    );
+
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+
+    const indexNames = driver
+      .all("select name from sqlite_master where type = 'index'")
+      .map((row) => IndexNameRowSchema.parse(row).name);
+    expect(indexNames).toContain("documents_space_xid_seq_idx");
+    expect(indexNames).toContain("sync_outbox_space_status_idx");
+
+    expect(store.getActiveSpaceId()).toBe("space-legacy");
+    expect(store.listDocuments().map((doc) => doc.id)).toEqual([
+      "legacy-doc-1",
+    ]);
+    expect(store.listOutbox({ status: "queued" })).toEqual([
+      {
+        id: "legacy-ob-1",
+        space_id: "",
+        kind: "save_url",
+        payload_json: JSON.stringify({ url: "https://almetia.com/queued" }),
+        status: "queued",
+        error_reason: null,
+        attempt_count: 0,
+        next_attempt_at: null,
+        created_at: "2026-11-29T00:01:00.000Z",
+      },
+    ]);
+
+    store.close();
+  });
+
+  test("binds pre-sign-in unassigned outbox captures to active Space after transient failure and pull without adopting another Space", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+
+    const startIso = "2026-11-30T10:00:00.000Z";
+    const afterBackoffIso = "2026-11-30T10:05:00.000Z";
+
+    store.enqueueOutbox(
+      "pre-signin-link",
+      "save_url",
+      { url: "https://almetia.com/pre-signin" },
+      { spaceId: "", createdAtIso: startIso },
+    );
+    store.enqueueOutbox(
+      "other-space-link",
+      "save_url",
+      { url: "https://almetia.com/space-a-only" },
+      { spaceId: "space-a", createdAtIso: startIso },
+    );
+
+    const firstFlush = await flushOutbox({
+      store,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-b",
+      nowIso: startIso,
+      fetchFn: async () =>
+        new Response(JSON.stringify({ message: "Temporarily unavailable" }), {
+          status: 503,
+        }),
+    });
+    expect(firstFlush).toEqual({
+      flushedCount: 0,
+      failedCount: 0,
+      queuedCount: 1,
+      requiresSignIn: false,
+    });
+
+    await pullSpacePages({
+      store,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-b",
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            cursorXid: 30,
+            cursorSeq: 1,
+            nextCursor: { xid: 30, seq: 1 },
+            hasMore: false,
+            documents: [
+              {
+                id: "doc-space-b",
+                spaceId: "space-b",
+                kind: "web",
+                title: "Space B Doc",
+                author: null,
+                canonicalUrl: null,
+                readingStatus: "inbox",
+                brainStatus: "none",
+                fetchStatus: "ready",
+                readingProgress: 0,
+                syncSeq: 1,
+                syncXid: 30,
+                updatedAt: startIso,
+                deletedAt: null,
+              },
+            ],
+            snapshots: [],
+            highlights: [],
+            recallCards: [],
+            notes: [],
+          }),
+          { status: 200 },
+        ),
+    });
+
+    expect(store.getActiveSpaceId()).toBe("space-b");
+    expect(store.getOutboxItem("pre-signin-link")?.space_id).toBe("space-b");
+    expect(store.getOutboxItem("other-space-link")?.space_id).toBe("space-a");
+
+    const sentPayloads: string[] = [];
+    const secondFlush = await flushOutbox({
+      store,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-b",
+      nowIso: afterBackoffIso,
+      fetchFn: async (_url, init) => {
+        if (typeof init?.body === "string") {
+          sentPayloads.push(init.body);
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+    });
+
+    expect(secondFlush).toEqual({
+      flushedCount: 1,
+      failedCount: 0,
+      queuedCount: 0,
+      requiresSignIn: false,
+    });
+    expect(sentPayloads).toEqual([
+      JSON.stringify({ url: "https://almetia.com/pre-signin" }),
+    ]);
+    expect(store.getOutboxItem("pre-signin-link")).toBeNull();
+    expect(store.getOutboxItem("other-space-link")?.space_id).toBe("space-a");
+
+    store.enqueueOutbox(
+      "pre-signin-explicit",
+      "save_url",
+      { url: "https://almetia.com/explicit-bind" },
+      { spaceId: "", createdAtIso: afterBackoffIso },
+    );
+    const explicitSent: string[] = [];
+    const thirdFlush = await flushOutbox({
+      store,
+      spaceId: "space-b",
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-b",
+      nowIso: afterBackoffIso,
+      fetchFn: async (_url, init) => {
+        if (typeof init?.body === "string") {
+          explicitSent.push(init.body);
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+    });
+    expect(thirdFlush.flushedCount).toBe(1);
+    expect(explicitSent).toEqual([
+      JSON.stringify({ url: "https://almetia.com/explicit-bind" }),
+    ]);
+    expect(store.getOutboxItem("other-space-link")?.space_id).toBe("space-a");
+
+    store.close();
+  });
+
+  test("resolves cached Space from existing rows and flags ambiguous or unowned data when active_space_id is absent", async () => {
+    const emptyDriver = await openAutoSqlite(":memory:");
+    const emptyStore = createLocalSpaceStore(emptyDriver);
+    emptyStore.initSchema();
+    expect(emptyStore.resolveCachedSpace()).toEqual({ kind: "empty" });
+    emptyStore.close();
+
+    const noteDriver = await openAutoSqlite(":memory:");
+    const noteStore = createLocalSpaceStore(noteDriver);
+    noteStore.initSchema();
+    noteDriver.run(
+      `insert into notes (
+         id, space_id, title, slug, body_markdown,
+         sync_seq, sync_xid, updated_at, deleted_at
+       ) values (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        "note-1",
+        "space-recovered",
+        "Recovered",
+        "recovered",
+        "Body",
+        1,
+        5,
+        "2026-11-30T00:00:00.000Z",
+        null,
+      ],
+    );
+    expect(noteStore.resolveCachedSpace()).toEqual({
+      kind: "assigned",
+      spaceId: "space-recovered",
+    });
+    expect(noteStore.getActiveSpaceId()).toBe("space-recovered");
+    noteStore.close();
+
+    const mixedDriver = await openAutoSqlite(":memory:");
+    const mixedStore = createLocalSpaceStore(mixedDriver);
+    mixedStore.initSchema();
+    mixedStore.enqueueOutbox(
+      "ob-a",
+      "save_url",
+      { url: "https://almetia.com/a" },
+      { spaceId: "space-a" },
+    );
+    mixedStore.enqueueOutbox(
+      "ob-b",
+      "save_url",
+      { url: "https://almetia.com/b" },
+      { spaceId: "space-b" },
+    );
+    expect(mixedStore.resolveCachedSpace()).toEqual({
+      kind: "ambiguous",
+      spaceIds: ["space-a", "space-b"],
+    });
+    expect(mixedStore.getActiveSpaceId()).toBeNull();
+    mixedStore.close();
+
+    const unownedDriver = await openAutoSqlite(":memory:");
+    const unownedStore = createLocalSpaceStore(unownedDriver);
+    unownedStore.initSchema();
+    unownedDriver.run(
+      `insert into highlights (
+         id, space_id, document_id, text, note, color,
+         location_start, content_hash, sync_seq, sync_xid, updated_at, deleted_at
+       ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        "hl-empty-space",
+        "",
+        "doc-1",
+        "Orphan passage",
+        null,
+        null,
+        null,
+        "hash-orphan",
+        1,
+        5,
+        "2026-11-30T00:00:00.000Z",
+        null,
+      ],
+    );
+    expect(unownedStore.resolveCachedSpace()).toEqual({ kind: "unowned_data" });
+    unownedStore.close();
+
+    const cursorOnlyDriver = await openAutoSqlite(":memory:");
+    const cursorOnlyStore = createLocalSpaceStore(cursorOnlyDriver);
+    cursorOnlyStore.initSchema();
+    cursorOnlyDriver.run(`insert into sync_meta (key, value) values (?, ?)`, [
+      "cursor_seq",
+      "9",
+    ]);
+    expect(cursorOnlyStore.resolveCachedSpace()).toEqual({
+      kind: "unowned_data",
+    });
+    cursorOnlyStore.close();
+  });
+
+  test("treats a pre-B02 fixture with unowned queued save_url and no docs or cursor as unowned_data and never assigns or flushes it to Space B", async () => {
+    const legacyDriver = await openAutoSqlite(":memory:");
+    legacyDriver.exec(PRE_B02_LEGACY_DDL);
+    legacyDriver.run(
+      `insert into sync_outbox (id, kind, payload_json, created_at)
+       values (?, ?, ?, ?)`,
+      [
+        "legacy-unowned-save",
+        "save_url",
+        JSON.stringify({ url: "https://almetia.com/user-a-legacy-only" }),
+        "2026-11-29T00:01:00.000Z",
+      ],
+    );
+
+    const legacyStore = createLocalSpaceStore(legacyDriver);
+    legacyStore.initSchema();
+
+    expect(legacyStore.resolveCachedSpace()).toEqual({ kind: "unowned_data" });
+    expect(legacyStore.getActiveSpaceId()).toBeNull();
+    expect(legacyStore.countPendingOutbox()).toBe(1);
+
+    const sentForB: string[] = [];
+    const flushRes = await flushOutbox({
+      store: legacyStore,
+      spaceId: "space-b",
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-b",
+      nowIso: "2026-11-30T10:00:00.000Z",
+      fetchFn: async (url) => {
+        sentForB.push(url);
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+    });
+    expect(flushRes.flushedCount).toBe(0);
+    expect(sentForB).toEqual([]);
+    expect(legacyStore.getOutboxItem("legacy-unowned-save")?.space_id).toBe("");
+
+    legacyStore.initSchema();
+    expect(legacyStore.resolveCachedSpace()).toEqual({ kind: "unowned_data" });
+    legacyStore.close();
+
+    const nullableDriver = await openAutoSqlite(":memory:");
+    nullableDriver.exec(`
+      create table documents (
+        id text primary key,
+        space_id text not null,
+        kind text not null,
+        title text not null,
+        author text,
+        canonical_url text,
+        reading_status text not null,
+        brain_status text not null,
+        fetch_status text not null,
+        reading_progress real not null default 0,
+        sync_seq integer not null,
+        sync_xid integer not null default 0,
+        updated_at text not null,
+        deleted_at text
+      );
+      create table document_snapshots (
+        id text primary key,
+        space_id text not null,
+        document_id text not null,
+        markdown_content text not null,
+        extracted_with text not null,
+        content_hash text not null,
+        sync_seq integer not null,
+        sync_xid integer not null default 0,
+        captured_at text not null,
+        deleted_at text
+      );
+      create table highlights (
+        id text primary key,
+        space_id text not null,
+        document_id text not null,
+        text text not null,
+        note text,
+        color text,
+        location_start text,
+        content_hash text not null,
+        sync_seq integer not null,
+        sync_xid integer not null default 0,
+        updated_at text not null,
+        deleted_at text
+      );
+      create table recall_cards (
+        id text primary key,
+        space_id text not null,
+        highlight_id text,
+        mode text not null,
+        front text not null,
+        back text,
+        due_at text not null,
+        reps integer not null default 0,
+        muted integer not null default 0,
+        sync_seq integer not null,
+        sync_xid integer not null default 0,
+        updated_at text not null,
+        deleted_at text
+      );
+      create table notes (
+        id text primary key,
+        space_id text not null,
+        title text not null,
+        slug text not null,
+        body_markdown text not null,
+        sync_seq integer not null,
+        sync_xid integer not null default 0,
+        updated_at text not null,
+        deleted_at text
+      );
+      create table sync_meta (
+        key text primary key,
+        value text not null
+      );
+      create table sync_outbox (
+        id text primary key,
+        space_id text,
+        kind text not null,
+        payload_json text not null,
+        status text not null default 'queued',
+        error_reason text,
+        attempt_count integer not null default 0,
+        next_attempt_at text,
+        created_at text not null
+      );
+    `);
+    nullableDriver.run(
+      `insert into sync_outbox (id, space_id, kind, payload_json, created_at)
+       values (?, null, ?, ?, ?)`,
+      [
+        "null-space-save",
+        "save_url",
+        JSON.stringify({ url: "https://almetia.com/null-space-legacy" }),
+        "2026-11-29T00:02:00.000Z",
+      ],
+    );
+    const nullableStore = createLocalSpaceStore(nullableDriver);
+    nullableStore.initSchema();
+
+    expect(nullableStore.resolveCachedSpace()).toEqual({
+      kind: "unowned_data",
+    });
+    expect(nullableStore.countPendingOutbox()).toBe(1);
+    const sentForNullTest: string[] = [];
+    await flushOutbox({
+      store: nullableStore,
+      spaceId: "space-b",
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-b",
+      nowIso: "2026-11-30T10:00:00.000Z",
+      fetchFn: async (url) => {
+        sentForNullTest.push(url);
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+    });
+    expect(sentForNullTest).toEqual([]);
+    nullableStore.close();
+  });
+
+  test("persists verified active_user_id alongside active_space_id and clears it on Space change, explicit clear, or wipe", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+
+    expect(store.getVerifiedUserId()).toBeNull();
+
+    store.setActiveSpaceOwner("space-a", "user-a");
+    expect(store.getActiveSpaceId()).toBe("space-a");
+    expect(store.getVerifiedUserId()).toBe("user-a");
+
+    store.setActiveSpaceId("space-a");
+    expect(store.getVerifiedUserId()).toBe("user-a");
+
+    store.setActiveSpaceId("space-b");
+    expect(store.getActiveSpaceId()).toBe("space-b");
+    expect(store.getVerifiedUserId()).toBeNull();
+
+    store.setActiveSpaceOwner("space-b", "user-b");
+    expect(store.getVerifiedUserId()).toBe("user-b");
+
+    store.setActiveSpaceOwner("space-b", "user-a");
+    expect(store.getActiveSpaceId()).toBe("space-b");
+    expect(store.getVerifiedUserId()).toBe("user-b");
+
+    store.setActiveSpaceOwner("space-a", "user-a");
+    expect(store.getActiveSpaceId()).toBe("space-b");
+    expect(store.getVerifiedUserId()).toBe("user-b");
+
+    store.clearVerifiedUserId();
+    expect(store.getActiveSpaceId()).toBe("space-b");
+    expect(store.getVerifiedUserId()).toBeNull();
+
+    store.setActiveSpaceOwner("space-b", "user-b");
+    wipe(store);
+    expect(store.getActiveSpaceId()).toBeNull();
+    expect(store.getVerifiedUserId()).toBeNull();
+
+    store.close();
+  });
+
+  test("marks pre-existing outbox rows legacy_unowned = 1 even when reopening a partially-upgraded DB that already added space_id", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "almetia-sqlite-partial-upgrade-"));
+    const dbPath = join(dir, "partial.db");
+    try {
+      const legacyDriver = await openAutoSqlite(dbPath);
+      legacyDriver.exec(PRE_B02_LEGACY_DDL);
+      legacyDriver.run(
+        `insert into sync_outbox (id, kind, payload_json, created_at)
+         values (?, ?, ?, ?)`,
+        [
+          "legacy-partial-save",
+          "save_url",
+          JSON.stringify({ url: "https://almetia.com/user-a-partial" }),
+          "2026-11-29T00:01:00.000Z",
+        ],
+      );
+      legacyDriver.exec(
+        "alter table sync_outbox add column space_id text not null default ''",
+      );
+      legacyDriver.close();
+
+      const reopenedDriver = await openAutoSqlite(dbPath);
+      const reopenedStore = createLocalSpaceStore(reopenedDriver);
+      reopenedStore.initSchema();
+
+      const legacyRows = reopenedDriver
+        .all("select legacy_unowned from sync_outbox where id = ?", [
+          "legacy-partial-save",
+        ])
+        .map((row) => LegacyFlagRowSchema.parse(row).legacy_unowned);
+      expect(legacyRows).toEqual([1]);
+      expect(reopenedStore.resolveCachedSpace()).toEqual({
+        kind: "unowned_data",
+      });
+      expect(reopenedStore.getActiveSpaceId()).toBeNull();
+
+      const sentUrls: string[] = [];
+      const flushResult = await flushOutbox({
+        store: reopenedStore,
+        spaceId: "space-b",
+        apiBaseUrl: "http://api.local",
+        authToken: "jwt-b",
+        nowIso: "2026-11-30T10:00:00.000Z",
+        fetchFn: async (url) => {
+          sentUrls.push(url);
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        },
+      });
+      expect(flushResult.flushedCount).toBe(0);
+      expect(sentUrls).toEqual([]);
+
+      reopenedStore.enqueueOutbox(
+        "fresh-after-migration",
+        "save_url",
+        { url: "https://almetia.com/fresh-pre-signin" },
+        { spaceId: "" },
+      );
+      const freshRows = reopenedDriver
+        .all("select legacy_unowned from sync_outbox where id = ?", [
+          "fresh-after-migration",
+        ])
+        .map((row) => LegacyFlagRowSchema.parse(row).legacy_unowned);
+      expect(freshRows).toEqual([0]);
+
+      reopenedStore.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("rolls back initSchema atomically when an error interrupts migration after adding space_id", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "almetia-sqlite-atomic-upgrade-"));
+    const dbPath = join(dir, "atomic.db");
+    try {
+      const setupDriver = await openAutoSqlite(dbPath);
+      setupDriver.exec(PRE_B02_LEGACY_DDL);
+      setupDriver.run(
+        `insert into sync_outbox (id, kind, payload_json, created_at)
+         values (?, ?, ?, ?)`,
+        [
+          "legacy-rollback-save",
+          "save_url",
+          JSON.stringify({ url: "https://almetia.com/user-a-rollback" }),
+          "2026-11-29T00:02:00.000Z",
+        ],
+      );
+      setupDriver.close();
+
+      const rawDriver = await openAutoSqlite(dbPath);
+      let sawSpaceIdAlter = false;
+      const crashingDriver: SqliteDriver = {
+        exec(sqlText) {
+          if (sawSpaceIdAlter) {
+            throw new Error("Simulated crash mid-migration");
+          }
+          rawDriver.exec(sqlText);
+          if (
+            sqlText.includes("alter table sync_outbox add column space_id ")
+          ) {
+            sawSpaceIdAlter = true;
+          }
+        },
+        run(sqlText, params) {
+          if (sawSpaceIdAlter) {
+            throw new Error("Simulated crash mid-migration");
+          }
+          rawDriver.run(sqlText, params);
+        },
+        all(sqlText, params) {
+          return rawDriver.all(sqlText, params);
+        },
+        transaction(fn) {
+          return rawDriver.transaction(fn);
+        },
+        close() {
+          rawDriver.close();
+        },
+      };
+
+      const crashingStore = createLocalSpaceStore(crashingDriver);
+      expect(() => crashingStore.initSchema()).toThrow(
+        "Simulated crash mid-migration",
+      );
+      expect(sawSpaceIdAlter).toBe(true);
+
+      const colsAfterRollback = rawDriver
+        .all("pragma table_info(sync_outbox)")
+        .map((row) => TableColumnRowSchema.parse(row).name);
+      expect(colsAfterRollback).not.toContain("space_id");
+      expect(colsAfterRollback).not.toContain("legacy_unowned");
+      rawDriver.close();
+
+      const recoveredDriver = await openAutoSqlite(dbPath);
+      const recoveredStore = createLocalSpaceStore(recoveredDriver);
+      recoveredStore.initSchema();
+
+      const legacyRows = recoveredDriver
+        .all("select legacy_unowned from sync_outbox where id = ?", [
+          "legacy-rollback-save",
+        ])
+        .map((row) => LegacyFlagRowSchema.parse(row).legacy_unowned);
+      expect(legacyRows).toEqual([1]);
+      expect(recoveredStore.resolveCachedSpace()).toEqual({
+        kind: "unowned_data",
+      });
+
+      const sentUrls: string[] = [];
+      const flushResult = await flushOutbox({
+        store: recoveredStore,
+        spaceId: "space-b",
+        apiBaseUrl: "http://api.local",
+        authToken: "jwt-b",
+        nowIso: "2026-11-30T10:00:00.000Z",
+        fetchFn: async (url) => {
+          sentUrls.push(url);
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        },
+      });
+      expect(flushResult.flushedCount).toBe(0);
+      expect(sentUrls).toEqual([]);
+
+      recoveredStore.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("suppresses acknowledged reviews across minimal POST responses and stale delta replays until a newer card revision arrives or store wipes", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+
+    const initialDelta: SyncDeltaPayload = {
+      cursorXid: 100,
+      cursorSeq: 10,
+      nextCursor: { xid: 100, seq: 10 },
+      hasMore: false,
+      documents: [
+        {
+          id: "doc-ack-1",
+          spaceId: "space-a",
+          kind: "web",
+          title: "Evergreen Book",
+          author: null,
+          canonicalUrl: null,
+          readingStatus: "archived",
+          brainStatus: "evergreen",
+          fetchStatus: "ready",
+          readingProgress: 1,
+          syncSeq: 8,
+          syncXid: 100,
+          updatedAt: "2026-11-30T00:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      snapshots: [],
+      highlights: [
+        {
+          id: "hl-ack-1",
+          spaceId: "space-a",
+          documentId: "doc-ack-1",
+          text: "Keep acknowledged reviews suppressed until pulled.",
+          note: null,
+          color: null,
+          locationStart: null,
+          contentHash: "hash-ack-1",
+          syncSeq: 9,
+          syncXid: 100,
+          updatedAt: "2026-11-30T00:00:01.000Z",
+          deletedAt: null,
+        },
+      ],
+      recallCards: [
+        {
+          id: "card-ack-1",
+          spaceId: "space-a",
+          highlightId: "hl-ack-1",
+          mode: "cloze",
+          front: "Keep acknowledged reviews {{c1::suppressed}}.",
+          back: "suppressed",
+          dueAt: "2026-11-30T00:00:00.000Z",
+          reps: 0,
+          muted: false,
+          syncSeq: 10,
+          syncXid: 100,
+          updatedAt: "2026-11-30T00:00:02.000Z",
+          deletedAt: null,
+        },
+      ],
+      notes: [],
+    };
+    store.applyDelta(initialDelta);
+
+    const nowIso = "2026-11-30T01:00:00.000Z";
+    expect(store.listDueRecallCards(nowIso, 15).map((c) => c.id)).toEqual([
+      "card-ack-1",
+    ]);
+
+    store.enqueueOutbox(
+      "review:card-ack-1:1",
+      "submit_review",
+      { cardId: "card-ack-1", rating: 3 },
+      { spaceId: "space-a", createdAtIso: nowIso },
+    );
+
+    const flushedMinimal = await flushOutbox({
+      store,
+      spaceId: "space-a",
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-a",
+      nowIso,
+      fetchFn: async () =>
+        new Response(JSON.stringify({ ok: true }), { status: 200 }),
+    });
+    expect(flushedMinimal).toEqual({
+      flushedCount: 1,
+      failedCount: 0,
+      queuedCount: 0,
+      requiresSignIn: false,
+    });
+    expect(store.countPendingOutbox()).toBe(0);
+    expect(store.listOutbox()).toEqual([]);
+    expect(store.listDueRecallCards(nowIso, 15)).toEqual([]);
+
+    store.applyDelta(initialDelta);
+    expect(store.listDueRecallCards(nowIso, 15)).toEqual([]);
+
+    store.applyDelta({
+      cursorXid: 102,
+      cursorSeq: 12,
+      nextCursor: { xid: 102, seq: 12 },
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [],
+      recallCards: [
+        {
+          id: "card-ack-1",
+          spaceId: "space-a",
+          highlightId: "hl-ack-1",
+          mode: "cloze",
+          front: "Keep acknowledged reviews {{c1::suppressed}}.",
+          back: "suppressed",
+          dueAt: "2026-12-03T01:00:00.000Z",
+          reps: 1,
+          muted: false,
+          syncSeq: 12,
+          syncXid: 102,
+          updatedAt: "2026-11-30T01:00:05.000Z",
+          deletedAt: null,
+        },
+      ],
+      notes: [],
+    });
+    expect(store.listDueRecallCards(nowIso, 15)).toEqual([]);
+    expect(
+      store
+        .listDueRecallCards("2026-12-03T02:00:00.000Z", 15)
+        .map((c) => ({ id: c.id, reps: c.reps })),
+    ).toEqual([{ id: "card-ack-1", reps: 1 }]);
+
+    store.enqueueOutbox(
+      "review:card-ack-1:2",
+      "submit_review",
+      { cardId: "card-ack-1", rating: 3 },
+      { spaceId: "space-a", createdAtIso: "2026-12-03T02:00:00.000Z" },
+    );
+    await flushOutbox({
+      store,
+      spaceId: "space-a",
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-a",
+      nowIso: "2026-12-03T02:00:00.000Z",
+      fetchFn: async () =>
+        new Response(JSON.stringify({ ok: true }), { status: 200 }),
+    });
+    expect(driver.all("select card_id from acknowledged_reviews").length).toBe(
+      1,
+    );
+
+    wipe(store);
+    expect(driver.all("select card_id from acknowledged_reviews").length).toBe(
+      0,
+    );
 
     store.close();
   });

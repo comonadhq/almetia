@@ -1,5 +1,5 @@
-import { Link } from "expo-router";
-import { useCallback, useEffect, useState } from "react";
+import { Link, useFocusEffect } from "expo-router";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   FlatList,
   Pressable,
@@ -8,64 +8,166 @@ import {
   Text,
   View,
 } from "react-native";
+import { FailedSyncBanner } from "@/components/FailedSyncBanner";
 import { useMobileAuth } from "@/lib/auth/auth-context";
 import {
-  DEFAULT_MOBILE_API_URL,
-  getMobileAccessToken,
-} from "@/lib/auth/supabase";
+  discardFailedOutboxEntry,
+  type FailedOutboxEntry,
+  retryFailedOutboxEntry,
+} from "@/lib/failed-outbox";
 import { getMobileSpaceStore } from "@/lib/local-db";
-import { syncMobileSpace } from "@/lib/mobile-sync";
-import { dailyRecallWidget } from "../../widgets/daily-recall";
-
-interface LocalDocRow {
-  readonly id: string;
-  readonly title: string;
-  readonly author: string | null;
-  readonly reading_status: string;
-  readonly brain_status: string;
-}
+import {
+  type LibraryDocumentRow,
+  readVerifiedLibraryView,
+  refreshLibraryView,
+  resolveAuthorizedMobileSpaceId,
+  subscribeMobileSpaceView,
+} from "@/lib/mobile-space-view";
+import {
+  confirmPendingSpaceSwitchChanges,
+  syncActiveMobileSpace,
+} from "@/lib/sync-active-space";
 
 export default function LibraryScreen() {
-  const { userEmail } = useMobileAuth();
-  const [docs, setDocs] = useState<readonly LocalDocRow[]>([]);
+  const { session, userEmail } = useMobileAuth();
+  const sessionUserId = session?.user.id ?? userEmail ?? null;
+  const sessionUserIdRef = useRef<string | null>(sessionUserId);
+  sessionUserIdRef.current = sessionUserId;
+
+  const [docs, setDocs] = useState<readonly LibraryDocumentRow[]>([]);
+  const [failedItems, setFailedItems] = useState<readonly FailedOutboxEntry[]>(
+    [],
+  );
+  const [busyOutboxId, setBusyOutboxId] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
+  const retryInFlightRef = useRef(false);
 
-  const reload = useCallback(() => {
-    const store = getMobileSpaceStore();
-    setDocs(store.listDocuments());
+  const reloadVerified = useCallback(() => {
+    const view = readVerifiedLibraryView({
+      sessionUserId: sessionUserIdRef.current,
+      getStore: getMobileSpaceStore,
+    });
+    setDocs(view.docs);
+    setFailedItems(view.failedItems);
   }, []);
 
   const handleRefresh = useCallback(async () => {
+    const activeUserId = sessionUserIdRef.current;
+    if (activeUserId === null) {
+      setDocs([]);
+      setFailedItems([]);
+      setSyncError(null);
+      return;
+    }
     setRefreshing(true);
     setSyncError(null);
     try {
-      const token = await getMobileAccessToken();
-      if (token.length > 0) {
-        const result = await syncMobileSpace({
-          store: getMobileSpaceStore(),
-          apiBaseUrl: DEFAULT_MOBILE_API_URL,
-          authToken: token,
-        });
-        dailyRecallWidget.updateSnapshot(result.widgetProps);
+      const outcome = await refreshLibraryView({
+        sessionUserId: activeUserId,
+        getCurrentSessionUserId: () => sessionUserIdRef.current,
+        getStore: getMobileSpaceStore,
+        sync: () =>
+          syncActiveMobileSpace({
+            expectedUserId: activeUserId,
+            confirmPendingChanges: confirmPendingSpaceSwitchChanges,
+          }),
+      });
+      if (sessionUserIdRef.current !== activeUserId) {
+        setDocs([]);
+        setFailedItems([]);
+        return;
       }
-      reload();
-    } catch (err) {
-      setSyncError(err instanceof Error ? err.message : "Sync failed");
+      setDocs(outcome.docs);
+      setFailedItems(outcome.failedItems);
+      setSyncError(outcome.syncError);
     } finally {
       setRefreshing(false);
     }
-  }, [reload]);
+  }, []);
+
+  const handleRetryFailed = useCallback(async (id: string) => {
+    const activeUserId = sessionUserIdRef.current;
+    if (retryInFlightRef.current || activeUserId === null) return;
+    retryInFlightRef.current = true;
+    setBusyOutboxId(id);
+    setSyncError(null);
+    try {
+      const store = getMobileSpaceStore();
+      await retryFailedOutboxEntry({
+        store,
+        id,
+        sync: async () => {
+          const outcome = await refreshLibraryView({
+            sessionUserId: activeUserId,
+            getCurrentSessionUserId: () => sessionUserIdRef.current,
+            getStore: getMobileSpaceStore,
+            sync: () =>
+              syncActiveMobileSpace({
+                expectedUserId: activeUserId,
+                confirmPendingChanges: confirmPendingSpaceSwitchChanges,
+              }),
+          });
+          if (sessionUserIdRef.current !== activeUserId) {
+            setDocs([]);
+            setFailedItems([]);
+            return;
+          }
+          setDocs(outcome.docs);
+          setFailedItems(outcome.failedItems);
+          setSyncError(outcome.syncError);
+        },
+      });
+    } catch (err) {
+      const view = readVerifiedLibraryView({
+        sessionUserId: sessionUserIdRef.current,
+        getStore: getMobileSpaceStore,
+      });
+      setDocs(view.docs);
+      setFailedItems(view.failedItems);
+      setSyncError(err instanceof Error ? err.message : "Retry failed");
+    } finally {
+      retryInFlightRef.current = false;
+      setBusyOutboxId(null);
+    }
+  }, []);
+
+  const handleDiscardFailed = useCallback((id: string) => {
+    const activeUserId = sessionUserIdRef.current;
+    if (retryInFlightRef.current || activeUserId === null) return;
+    const store = getMobileSpaceStore();
+    const spaceId = resolveAuthorizedMobileSpaceId({
+      sessionUserId: activeUserId,
+      getStore: () => store,
+    });
+    if (spaceId === null) {
+      setDocs([]);
+      setFailedItems([]);
+      return;
+    }
+    setFailedItems(discardFailedOutboxEntry(store, id, spaceId));
+  }, []);
+
+  useEffect(() => subscribeMobileSpaceView(reloadVerified), [reloadVerified]);
+
+  useFocusEffect(
+    useCallback(() => {
+      reloadVerified();
+    }, [reloadVerified]),
+  );
 
   useEffect(() => {
-    reload();
-  }, [reload]);
-
-  useEffect(() => {
-    if (userEmail !== null) {
+    const view = readVerifiedLibraryView({
+      sessionUserId,
+      getStore: getMobileSpaceStore,
+    });
+    setDocs(view.docs);
+    setFailedItems(view.failedItems);
+    setSyncError(null);
+    if (sessionUserId !== null) {
       void handleRefresh();
     }
-  }, [userEmail, handleRefresh]);
+  }, [sessionUserId, handleRefresh]);
 
   return (
     <View style={styles.container}>
@@ -78,6 +180,15 @@ export default function LibraryScreen() {
           <RefreshControl
             refreshing={refreshing}
             onRefresh={() => void handleRefresh()}
+          />
+        }
+        ListHeaderComponent={
+          <FailedSyncBanner
+            items={failedItems}
+            busyId={busyOutboxId}
+            isSyncing={refreshing}
+            onRetry={(id) => void handleRetryFailed(id)}
+            onDiscard={handleDiscardFailed}
           />
         }
         ListEmptyComponent={

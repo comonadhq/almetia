@@ -6,12 +6,32 @@ import {
 import * as Linking from "expo-linking";
 import * as SecureStore from "expo-secure-store";
 import * as WebBrowser from "expo-web-browser";
+import { resetDailyRecallWidget } from "../../../widgets/daily-recall";
+import { unregisterAlmetiaBackgroundSync } from "../background-sync";
+import {
+  deleteMobileSpaceDatabase,
+  getMobileSpaceStore,
+  getOpenMobileSpaceStore,
+} from "../local-db";
 import {
   createChunkedSecureStorage,
+  deriveSupabaseAuthKeys,
+  type MobileAuthStorage,
   normalizeMobileEmail,
   parseMobileAuthCallback,
   sanitizeMobileOtpCode,
+  SECURE_STORE_CHUNK_SIZE,
 } from "./secure-storage";
+import {
+  createMobileSignOutCoordinator,
+  type MobileSpaceSwitchResult,
+  performMobileLocalWipe,
+  performMobileSpaceSwitch,
+  revokeSupabaseSessionWithLocalFallback,
+  type SignOutMobileResult,
+} from "./sign-out";
+
+export type { MobileSpaceSwitchResult, SignOutMobileResult } from "./sign-out";
 
 WebBrowser.maybeCompleteAuthSession();
 
@@ -38,6 +58,29 @@ export function getMobileRedirectUrl(): string {
 }
 
 let cachedClient: SupabaseClient | null = null;
+let cachedStorage: MobileAuthStorage | null = null;
+const signOutCoordinator = createMobileSignOutCoordinator();
+
+export function isMobileSignOutInFlight(): boolean {
+  return signOutCoordinator.isSignOutInFlight();
+}
+
+function getMobileAuthStorage(): MobileAuthStorage {
+  if (cachedStorage === null) {
+    const env = readMobileSupabaseEnv();
+    const knownKeys = env !== null ? deriveSupabaseAuthKeys(env.url) : [];
+    cachedStorage = createChunkedSecureStorage(
+      {
+        getItemAsync: (key) => SecureStore.getItemAsync(key),
+        setItemAsync: (key, value) => SecureStore.setItemAsync(key, value),
+        deleteItemAsync: (key) => SecureStore.deleteItemAsync(key),
+      },
+      SECURE_STORE_CHUNK_SIZE,
+      knownKeys,
+    );
+  }
+  return cachedStorage;
+}
 
 export function getMobileSupabaseClient(): SupabaseClient | null {
   const env = readMobileSupabaseEnv();
@@ -45,11 +88,7 @@ export function getMobileSupabaseClient(): SupabaseClient | null {
     return null;
   }
   if (cachedClient === null) {
-    const storage = createChunkedSecureStorage({
-      getItemAsync: (key) => SecureStore.getItemAsync(key),
-      setItemAsync: (key, value) => SecureStore.setItemAsync(key, value),
-      deleteItemAsync: (key) => SecureStore.deleteItemAsync(key),
-    });
+    const storage = getMobileAuthStorage();
     cachedClient = createClient(env.url, env.publishableKey, {
       auth: {
         storage,
@@ -183,10 +222,69 @@ export async function signInWithMobileGoogle(): Promise<Session | null> {
   return exchangeMobileAuthCallbackUrl(result.url);
 }
 
-export async function signOutMobile(): Promise<void> {
+export interface SignOutMobileOptions {
+  readonly confirmDiscardPending?: (
+    pendingCount: number,
+  ) => Promise<boolean> | boolean;
+  readonly force?: boolean;
+}
+
+export interface SwitchMobileSpaceOptions extends SignOutMobileOptions {
+  readonly clearSessionKeys?: boolean;
+  readonly signal?: AbortSignal;
+}
+
+export async function wipeMobileLocalData(): Promise<void> {
+  await performMobileLocalWipe({
+    getStore: getOpenMobileSpaceStore,
+    storage: getMobileAuthStorage(),
+    deleteLocalDatabaseFile: deleteMobileSpaceDatabase,
+    unregisterBackgroundSync: unregisterAlmetiaBackgroundSync,
+    resetWidget: resetDailyRecallWidget,
+  });
+}
+
+export async function signOutMobile(
+  options?: SignOutMobileOptions,
+): Promise<SignOutMobileResult> {
   const client = getMobileSupabaseClient();
-  if (client === null) {
-    return;
-  }
-  await client.auth.signOut();
+  return signOutCoordinator.signOut({
+    getPendingCount: () => getMobileSpaceStore().countPendingOutbox(),
+    getStore: getOpenMobileSpaceStore,
+    storage: getMobileAuthStorage(),
+    deleteLocalDatabaseFile: deleteMobileSpaceDatabase,
+    unregisterBackgroundSync: unregisterAlmetiaBackgroundSync,
+    resetWidget: resetDailyRecallWidget,
+    ...(options?.confirmDiscardPending !== undefined
+      ? { confirmDiscardPending: options.confirmDiscardPending }
+      : {}),
+    ...(options?.force !== undefined ? { force: options.force } : {}),
+    signOutRemote: async () => {
+      if (client !== null) {
+        await revokeSupabaseSessionWithLocalFallback(client.auth);
+      }
+    },
+  });
+}
+
+export async function switchMobileSpace(
+  nextSpaceId: string,
+  options?: SwitchMobileSpaceOptions,
+): Promise<MobileSpaceSwitchResult> {
+  return performMobileSpaceSwitch({
+    store: getMobileSpaceStore(),
+    storage: getMobileAuthStorage(),
+    nextSpaceId,
+    deleteLocalDatabaseFile: deleteMobileSpaceDatabase,
+    reopenStore: getMobileSpaceStore,
+    resetWidget: resetDailyRecallWidget,
+    ...(options?.clearSessionKeys !== undefined
+      ? { clearSessionKeys: options.clearSessionKeys }
+      : {}),
+    ...(options?.confirmDiscardPending !== undefined
+      ? { confirmDiscardPending: options.confirmDiscardPending }
+      : {}),
+    ...(options?.force !== undefined ? { force: options.force } : {}),
+    ...(options?.signal !== undefined ? { signal: options.signal } : {}),
+  });
 }

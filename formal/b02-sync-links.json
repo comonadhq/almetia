@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "specs": ["formal/b02-sync-contract.md"],
+  "tests": [
+    "tooling/e2e/pilot-m1/sync.test.ts",
+    "apps/mobile/src/lib/mobile.test.ts",
+    "packages/sqlite-sync/src/store.test.ts"
+  ],
+  "links": [
+    { "criterion": "SYNC-1", "controls": ["paged-pull"] },
+    { "criterion": "SYNC-2", "controls": ["paged-pull"] },
+    { "criterion": "SYNC-3", "controls": ["outbox-replies"] },
+    { "criterion": "SYNC-4", "controls": ["wipe-empty"] }
+  ],
+  "exemptions": [
+    {
+      "control": "mobile-outbox-flush",
+      "kind": "regression",
+      "reason": "Preserves the existing offline mobile share and Highlight flush test."
+    },
+    {
+      "control": "sqlite-sync-idempotent",
+      "kind": "regression",
+      "reason": "Preserves the existing monotonic SQLite upsert and soft-delete idempotency test."
+    }
+  ]
+}

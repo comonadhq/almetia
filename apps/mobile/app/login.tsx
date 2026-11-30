@@ -1,6 +1,7 @@
 import { useRouter } from "expo-router";
 import { useState } from "react";
 import {
+  Alert,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -12,14 +13,14 @@ import { useMobileAuth } from "@/lib/auth/auth-context";
 import { sanitizeMobileOtpCode } from "@/lib/auth/secure-storage";
 import {
   DEFAULT_MOBILE_API_URL,
-  getMobileAccessToken,
   sendMobileEmailOtp,
   signInWithMobileGoogle,
   verifyMobileEmailOtp,
 } from "@/lib/auth/supabase";
-import { getMobileSpaceStore } from "@/lib/local-db";
-import { syncMobileSpace } from "@/lib/mobile-sync";
-import { dailyRecallWidget } from "../widgets/daily-recall";
+import {
+  confirmPendingSpaceSwitchChanges,
+  syncActiveMobileSpace,
+} from "@/lib/sync-active-space";
 
 export default function MobileLoginScreen() {
   const router = useRouter();
@@ -32,14 +33,9 @@ export default function MobileLoginScreen() {
   const [notice, setNotice] = useState<string | null>(null);
 
   async function runInitialSync() {
-    const token = await getMobileAccessToken();
-    if (token.length === 0) return;
-    const result = await syncMobileSpace({
-      store: getMobileSpaceStore(),
-      apiBaseUrl: DEFAULT_MOBILE_API_URL,
-      authToken: token,
+    return syncActiveMobileSpace({
+      confirmPendingChanges: confirmPendingSpaceSwitchChanges,
     });
-    dailyRecallWidget.updateSnapshot(result.widgetProps);
   }
 
   async function handleGoogle() {
@@ -49,7 +45,16 @@ export default function MobileLoginScreen() {
     try {
       const session = await signInWithMobileGoogle();
       if (session !== null) {
-        await runInitialSync();
+        const outcome = await runInitialSync();
+        if (
+          !outcome.ok &&
+          outcome.reason === "pending_space_switch_confirmation"
+        ) {
+          setError(
+            `Space switch cancelled. ${String(outcome.pendingCount)} local change(s) remain on this device.`,
+          );
+          return;
+        }
         router.back();
       }
     } catch (err) {
@@ -80,7 +85,16 @@ export default function MobileLoginScreen() {
     setNotice(null);
     try {
       await verifyMobileEmailOtp(email, code);
-      await runInitialSync();
+      const outcome = await runInitialSync();
+      if (
+        !outcome.ok &&
+        outcome.reason === "pending_space_switch_confirmation"
+      ) {
+        setError(
+          `Space switch cancelled. ${String(outcome.pendingCount)} local change(s) remain on this device.`,
+        );
+        return;
+      }
       router.back();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Invalid code");
@@ -94,8 +108,30 @@ export default function MobileLoginScreen() {
     setError(null);
     setNotice(null);
     try {
-      await runInitialSync();
-      setNotice("Synced with Almetia.");
+      const outcome = await runInitialSync();
+      if (!outcome.ok) {
+        switch (outcome.reason) {
+          case "pending_space_switch_confirmation":
+            setError(
+              `Space switch cancelled. ${String(outcome.pendingCount)} local change(s) remain on this device.`,
+            );
+            return;
+          case "signed_out":
+            setError("Sign in to sync your Space.");
+            return;
+          case "cancelled":
+            return;
+          default: {
+            const unhandled: never = outcome;
+            return unhandled;
+          }
+        }
+      }
+      if (outcome.result.requiresSignIn) {
+        setError("Sign in to sync your Space.");
+      } else {
+        setNotice("Synced with Almetia.");
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Sync failed");
     } finally {
@@ -107,9 +143,31 @@ export default function MobileLoginScreen() {
     setBusy(true);
     setError(null);
     try {
-      await signOut();
-      setAwaitingCode(false);
-      setCode("");
+      const outcome = await signOut({
+        confirmDiscardPending: (pendingCount) =>
+          new Promise<boolean>((resolve) => {
+            Alert.alert(
+              "Pending changes will be deleted",
+              `${String(pendingCount)} local change(s) have not synced yet. Sign out and wipe local data?`,
+              [
+                {
+                  text: "Cancel",
+                  style: "cancel",
+                  onPress: () => resolve(false),
+                },
+                {
+                  text: "Sign out",
+                  style: "destructive",
+                  onPress: () => resolve(true),
+                },
+              ],
+            );
+          }),
+      });
+      if (outcome.status === "signed_out") {
+        setAwaitingCode(false);
+        setCode("");
+      }
     } finally {
       setBusy(false);
     }

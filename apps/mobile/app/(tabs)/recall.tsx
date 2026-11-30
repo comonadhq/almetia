@@ -1,15 +1,16 @@
 import type { ReviewRating } from "@almetia/schemas";
-import { useCallback, useEffect, useState } from "react";
+import { useFocusEffect } from "expo-router";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
+import { useMobileAuth } from "@/lib/auth/auth-context";
 import { getMobileSpaceStore } from "@/lib/local-db";
+import {
+  readAuthorizedRecallCards,
+  type RecallDueCardRow,
+  resolveAuthorizedMobileSpaceId,
+  subscribeMobileSpaceView,
+} from "@/lib/mobile-space-view";
 import { queueOfflineReview } from "@/lib/mobile-sync";
-
-interface DueCard {
-  readonly id: string;
-  readonly front: string;
-  readonly back: string | null;
-  readonly document_title: string | null;
-}
 
 const RATINGS: readonly {
   readonly value: ReviewRating;
@@ -22,28 +23,54 @@ const RATINGS: readonly {
 ];
 
 export default function MobileRecallScreen() {
-  const [cards, setCards] = useState<readonly DueCard[]>([]);
+  const { session, userEmail } = useMobileAuth();
+  const sessionUserId = session?.user.id ?? userEmail ?? null;
+  const sessionUserIdRef = useRef<string | null>(sessionUserId);
+  sessionUserIdRef.current = sessionUserId;
+  const [cards, setCards] = useState<readonly RecallDueCardRow[]>([]);
 
   const reload = useCallback(() => {
-    const store = getMobileSpaceStore();
-    setCards(store.listDueRecallCards(new Date().toISOString(), 15));
+    const nextCards = readAuthorizedRecallCards({
+      sessionUserId: sessionUserIdRef.current,
+      getStore: getMobileSpaceStore,
+    });
+    setCards(nextCards);
   }, []);
 
+  useEffect(() => subscribeMobileSpaceView(reload), [reload]);
+
+  useFocusEffect(
+    useCallback(() => {
+      reload();
+    }, [reload]),
+  );
+
   useEffect(() => {
+    if (sessionUserId === null) {
+      setCards([]);
+      return;
+    }
     reload();
-  }, [reload]);
+  }, [sessionUserId, reload]);
 
   const current = cards[0];
 
   function handleRate(rating: ReviewRating) {
-    if (current === undefined) return;
+    const activeUserId = sessionUserIdRef.current;
+    if (current === undefined || activeUserId === null) return;
     const store = getMobileSpaceStore();
+    const spaceId = resolveAuthorizedMobileSpaceId({
+      sessionUserId: activeUserId,
+      getStore: () => store,
+    });
+    if (spaceId === null) return;
     queueOfflineReview(store, {
       id: `review:${current.id}:${Date.now()}`,
       cardId: current.id,
       rating,
+      spaceId,
     });
-    setCards((prev) => prev.slice(1));
+    reload();
   }
 
   return (

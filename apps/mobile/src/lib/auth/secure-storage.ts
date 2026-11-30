@@ -1,4 +1,8 @@
+import { z } from "zod";
+
 export const SECURE_STORE_CHUNK_SIZE = 1800;
+const TRACKED_KEYS_STORAGE_KEY = "almetia.auth.tracked_keys";
+const TrackedKeysSchema = z.array(z.string());
 
 export interface SecureStoreBackend {
   readonly getItemAsync: (key: string) => Promise<string | null>;
@@ -10,6 +14,7 @@ export interface MobileAuthStorage {
   readonly getItem: (key: string) => Promise<string | null>;
   readonly setItem: (key: string, value: string) => Promise<void>;
   readonly removeItem: (key: string) => Promise<void>;
+  readonly clearAll: () => Promise<void>;
 }
 
 function countKey(baseKey: string): string {
@@ -20,10 +25,71 @@ function chunkKey(baseKey: string, index: number): string {
   return `${baseKey}.__${String(index)}`;
 }
 
+export function deriveSupabaseStorageKey(supabaseUrl: string): string | null {
+  try {
+    const parsed = new URL(supabaseUrl);
+    const [firstLabel] = parsed.hostname.split(".");
+    if (firstLabel === undefined || firstLabel.length === 0) {
+      return null;
+    }
+    return `sb-${firstLabel}-auth-token`;
+  } catch {
+    return null;
+  }
+}
+
+export function deriveSupabaseAuthKeys(supabaseUrl: string): readonly string[] {
+  const baseKey = deriveSupabaseStorageKey(supabaseUrl);
+  if (baseKey === null) {
+    return [];
+  }
+  return [
+    baseKey,
+    `${baseKey}-user`,
+    `${baseKey}-code-verifier`,
+    `${baseKey}-flows-code-verifier`,
+  ];
+}
+
 export function createChunkedSecureStorage(
   backend: SecureStoreBackend,
   chunkSize = SECURE_STORE_CHUNK_SIZE,
+  knownKeys: readonly string[] = [],
 ): MobileAuthStorage {
+  async function readTrackedKeys(): Promise<Set<string>> {
+    const raw = await backend.getItemAsync(TRACKED_KEYS_STORAGE_KEY);
+    if (raw === null) return new Set();
+    try {
+      const parsed = TrackedKeysSchema.safeParse(JSON.parse(raw));
+      return parsed.success ? new Set(parsed.data) : new Set();
+    } catch {
+      return new Set();
+    }
+  }
+
+  async function writeTrackedKeys(keys: Set<string>): Promise<void> {
+    if (keys.size === 0) {
+      await backend.deleteItemAsync(TRACKED_KEYS_STORAGE_KEY);
+      return;
+    }
+    await backend.setItemAsync(
+      TRACKED_KEYS_STORAGE_KEY,
+      JSON.stringify(Array.from(keys)),
+    );
+  }
+
+  async function removeSingleKey(key: string): Promise<void> {
+    const rawCount = await backend.getItemAsync(countKey(key));
+    const total = rawCount !== null ? Number.parseInt(rawCount, 10) : 0;
+    if (Number.isFinite(total) && total > 0) {
+      for (let i = 0; i < total; i += 1) {
+        await backend.deleteItemAsync(chunkKey(key, i));
+      }
+    }
+    await backend.deleteItemAsync(countKey(key));
+    await backend.deleteItemAsync(key);
+  }
+
   return {
     async getItem(key: string): Promise<string | null> {
       const rawCount = await backend.getItemAsync(countKey(key));
@@ -72,18 +138,28 @@ export function createChunkedSecureStorage(
           await backend.deleteItemAsync(chunkKey(key, i));
         }
       }
+
+      const tracked = await readTrackedKeys();
+      tracked.add(key);
+      await writeTrackedKeys(tracked);
     },
 
     async removeItem(key: string): Promise<void> {
-      const rawCount = await backend.getItemAsync(countKey(key));
-      const total = rawCount !== null ? Number.parseInt(rawCount, 10) : 0;
-      if (Number.isFinite(total) && total > 0) {
-        for (let i = 0; i < total; i += 1) {
-          await backend.deleteItemAsync(chunkKey(key, i));
-        }
+      await removeSingleKey(key);
+      const tracked = await readTrackedKeys();
+      tracked.delete(key);
+      await writeTrackedKeys(tracked);
+    },
+
+    async clearAll(): Promise<void> {
+      const keysToRemove = await readTrackedKeys();
+      for (const key of knownKeys) {
+        keysToRemove.add(key);
       }
-      await backend.deleteItemAsync(countKey(key));
-      await backend.deleteItemAsync(key);
+      for (const key of keysToRemove) {
+        await removeSingleKey(key);
+      }
+      await backend.deleteItemAsync(TRACKED_KEYS_STORAGE_KEY);
     },
   };
 }

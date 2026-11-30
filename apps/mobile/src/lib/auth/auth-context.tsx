@@ -7,14 +7,25 @@ import {
   useState,
 } from "react";
 import { AppState } from "react-native";
-import { getMobileSupabaseClient, signOutMobile } from "./supabase";
+import { syncMobileSessionUser } from "../sync-lifecycle";
+import { createAuthStateChangeHandler } from "./sign-out";
+import {
+  getMobileSupabaseClient,
+  isMobileSignOutInFlight,
+  signOutMobile,
+  type SignOutMobileOptions,
+  type SignOutMobileResult,
+  wipeMobileLocalData,
+} from "./supabase";
 
 interface MobileAuthState {
   readonly session: Session | null;
   readonly userEmail: string | null;
   readonly loading: boolean;
   readonly configured: boolean;
-  readonly signOut: () => Promise<void>;
+  readonly signOut: (
+    options?: SignOutMobileOptions,
+  ) => Promise<SignOutMobileResult>;
 }
 
 const MobileAuthContext = createContext<MobileAuthState>({
@@ -22,7 +33,11 @@ const MobileAuthContext = createContext<MobileAuthState>({
   userEmail: null,
   loading: false,
   configured: false,
-  signOut: async () => {},
+  signOut: async () => ({
+    status: "signed_out",
+    discardedPendingCount: 0,
+    warned: false,
+  }),
 });
 
 export function MobileAuthProvider({
@@ -45,6 +60,7 @@ export function MobileAuthProvider({
       .getSession()
       .then(({ data }) => {
         if (active) {
+          syncMobileSessionUser(data.session?.user.id ?? null);
           setSession(data.session);
         }
       })
@@ -54,9 +70,19 @@ export function MobileAuthProvider({
         }
       });
 
+    const handleAuthChange = createAuthStateChangeHandler({
+      onSessionChange: (nextSession) => {
+        if (active) {
+          setSession(nextSession);
+        }
+      },
+      isSignOutInFlight: isMobileSignOutInFlight,
+      wipeLocalData: wipeMobileLocalData,
+    });
+
     const { data: authSub } = client.auth.onAuthStateChange(
-      (_event, nextSession) => {
-        setSession(nextSession);
+      (event, nextSession) => {
+        void handleAuthChange(event, nextSession);
       },
     );
 

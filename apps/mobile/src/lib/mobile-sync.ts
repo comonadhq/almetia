@@ -1,33 +1,126 @@
 import type { ReviewRating } from "@almetia/schemas";
 import {
+  flushOutbox as flushSyncOutbox,
   type LocalSpaceStore,
+  type OutboxReport,
+  pullSpacePages,
+  type SyncCursor,
   type SyncCursorState,
-  SyncDeltaPayloadSchema,
+  type SyncFailed,
+  type SyncFetch,
 } from "@almetia/sqlite-sync";
-import type { MobileFetch } from "./share-capture";
+import { z } from "zod";
+import { performMobileSpaceSwitch } from "./auth/sign-out";
+import {
+  getActiveMobileSyncEpoch,
+  getMobileSyncEpoch,
+  getMobileSyncResultEpoch,
+  invalidateMobileSync,
+  invalidateMobileSyncForAuth,
+  isMobileSyncInvalidated,
+  isMobileSyncSignalInvalidated,
+  MobileSyncAbortedError,
+  raceMobileSyncWithAbort,
+  recordMobileSyncResultEpoch,
+  runWithMobileSyncAbort,
+  serializeMobileSync,
+  withMobileSyncSuspended,
+} from "./sync-lifecycle";
 import {
   buildDailyRecallWidgetProps,
   type DailyRecallWidgetProps,
+  SIGNED_OUT_DAILY_RECALL_WIDGET_PROPS,
 } from "./widget-props";
 
-export interface MobileSyncOptions {
-  readonly store: LocalSpaceStore;
+export type { OutboxReport, SyncCursor, SyncFailed };
+export {
+  classifyOutboxReply,
+  computeNextAttemptIso,
+  computeOutboxBackoffMs,
+  OUTBOX_BASE_BACKOFF_MS,
+  OUTBOX_MAX_BACKOFF_ATTEMPTS,
+  OUTBOX_MAX_BACKOFF_MS,
+  type OutboxReplyAction,
+} from "@almetia/sqlite-sync";
+export {
+  getMobileSyncEpoch,
+  invalidateMobileSync,
+  isMobileSyncInvalidated,
+  MobileSyncAbortedError,
+  withMobileSyncSuspended,
+};
+
+const SpaceMeResponseSchema = z.object({
+  id: z.string().min(1),
+});
+
+const EMPTY_SYNC_STATS: SyncCursorState = {
+  cursorSeq: 0,
+  documentsCount: 0,
+  highlightsCount: 0,
+  notesCount: 0,
+};
+
+export type MobileSyncSpaceSwitchResult =
+  | { readonly status: "unchanged"; readonly store: LocalSpaceStore }
+  | { readonly status: "switched"; readonly store: LocalSpaceStore }
+  | { readonly status: "cancelled"; readonly pendingCount?: number };
+
+export type MobileSyncStoreSource =
+  | {
+      readonly store: LocalSpaceStore;
+      readonly getStore?: undefined;
+    }
+  | {
+      readonly store?: undefined;
+      readonly getStore: () => LocalSpaceStore;
+    };
+
+export type MobileSyncOptions = MobileSyncStoreSource & {
   readonly apiBaseUrl: string;
   readonly authToken: string;
-  readonly fetchFn?: MobileFetch;
+  readonly userId?: string;
+  readonly getCurrentSessionUserId?: () =>
+    Promise<string | null> | string | null;
+  readonly spaceId?: string;
+  readonly fetchFn?: SyncFetch;
   readonly nowIso?: string;
-}
+  readonly limit?: number;
+  readonly maxPages?: number;
+  readonly syncEpoch?: number;
+  readonly confirmPendingChanges?: (
+    pendingCount: number,
+  ) => Promise<boolean> | boolean;
+  readonly forceSpaceSwitch?: boolean;
+  readonly switchSpace?: (
+    nextSpaceId: string,
+    context: { readonly signal: AbortSignal },
+  ) => Promise<MobileSyncSpaceSwitchResult> | MobileSyncSpaceSwitchResult;
+  readonly resetWidget?: () => Promise<void> | void;
+};
 
-export interface FlushedOutboxResult {
-  readonly flushedCount: number;
-  readonly failedCount: number;
-}
+export type FlushedOutboxResult = OutboxReport;
 
 export interface MobileSyncResult {
   readonly flushedCount: number;
   readonly failedCount: number;
+  readonly queuedCount: number;
+  readonly requiresSignIn: boolean;
+  readonly cancelled?: true;
+  readonly pendingSpaceSwitchCount?: number;
+  readonly spaceId?: string;
+  readonly userId?: string;
   readonly stats: SyncCursorState;
   readonly widgetProps: DailyRecallWidgetProps;
+}
+
+export interface MobilePullResult {
+  readonly stats: SyncCursorState;
+  readonly widgetProps: DailyRecallWidgetProps;
+  readonly pagesPulled: number;
+  readonly requiresSignIn: boolean;
+  readonly cancelled?: true;
+  readonly pendingSpaceSwitchCount?: number;
 }
 
 export function queueOfflineHighlight(
@@ -38,14 +131,20 @@ export function queueOfflineHighlight(
     readonly text: string;
     readonly note?: string;
     readonly color?: string;
+    readonly spaceId?: string;
   },
 ): void {
-  store.enqueueOutbox(input.id, "create_highlight", {
-    documentId: input.documentId,
-    text: input.text,
-    ...(input.note !== undefined ? { note: input.note } : {}),
-    ...(input.color !== undefined ? { color: input.color } : {}),
-  });
+  store.enqueueOutbox(
+    input.id,
+    "create_highlight",
+    {
+      documentId: input.documentId,
+      text: input.text,
+      ...(input.note !== undefined ? { note: input.note } : {}),
+      ...(input.color !== undefined ? { color: input.color } : {}),
+    },
+    input.spaceId !== undefined ? { spaceId: input.spaceId } : undefined,
+  );
 }
 
 export function queueOfflineReview(
@@ -55,92 +154,697 @@ export function queueOfflineReview(
     readonly cardId: string;
     readonly rating: ReviewRating;
     readonly reviewDurationMs?: number;
+    readonly spaceId?: string;
   },
 ): void {
-  store.enqueueOutbox(input.id, "submit_review", {
-    cardId: input.cardId,
-    rating: input.rating,
-    ...(input.reviewDurationMs !== undefined
-      ? { reviewDurationMs: input.reviewDurationMs }
+  store.enqueueOutbox(
+    input.id,
+    "submit_review",
+    {
+      cardId: input.cardId,
+      rating: input.rating,
+      ...(input.reviewDurationMs !== undefined
+        ? { reviewDurationMs: input.reviewDurationMs }
+        : {}),
+    },
+    input.spaceId !== undefined ? { spaceId: input.spaceId } : undefined,
+  );
+}
+
+export function isTrustedOfflineCache(
+  store: LocalSpaceStore,
+  sessionUserId: string | null,
+): boolean {
+  if (sessionUserId === null || sessionUserId.length === 0) {
+    return false;
+  }
+  const activeSpaceId = store.getActiveSpaceId();
+  if (activeSpaceId === null || activeSpaceId.length === 0) {
+    return false;
+  }
+  return store.getVerifiedUserId() === sessionUserId;
+}
+
+function assertSyncValid(epoch: number, signal: AbortSignal): void {
+  if (isMobileSyncSignalInvalidated(signal, epoch)) {
+    throw new MobileSyncAbortedError();
+  }
+}
+
+function resolveCurrentSyncEpoch(
+  signal: AbortSignal,
+  fallbackEpoch: number,
+): number {
+  return getActiveMobileSyncEpoch(signal) ?? fallbackEpoch;
+}
+
+function resolveOptionsStore(options: MobileSyncStoreSource): LocalSpaceStore {
+  return options.store !== undefined ? options.store : options.getStore();
+}
+
+function createCancelledMobileSyncResult(
+  pendingSpaceSwitchCount?: number,
+): MobileSyncResult {
+  return {
+    flushedCount: 0,
+    failedCount: 0,
+    queuedCount: 0,
+    requiresSignIn: false,
+    cancelled: true,
+    ...(pendingSpaceSwitchCount !== undefined
+      ? { pendingSpaceSwitchCount }
+      : {}),
+    stats: EMPTY_SYNC_STATS,
+    widgetProps: SIGNED_OUT_DAILY_RECALL_WIDGET_PROPS,
+  };
+}
+
+function createCancelledMobilePullResult(
+  pendingSpaceSwitchCount?: number,
+): MobilePullResult {
+  return {
+    stats: EMPTY_SYNC_STATS,
+    widgetProps: SIGNED_OUT_DAILY_RECALL_WIDGET_PROPS,
+    pagesPulled: 0,
+    requiresSignIn: false,
+    cancelled: true,
+    ...(pendingSpaceSwitchCount !== undefined
+      ? { pendingSpaceSwitchCount }
+      : {}),
+  };
+}
+
+function createCancelledOutboxReport(): OutboxReport {
+  return {
+    flushedCount: 0,
+    failedCount: 0,
+    queuedCount: 0,
+    requiresSignIn: false,
+  };
+}
+
+type ResolvedMobileSpace =
+  | { readonly kind: "resolved"; readonly spaceId: string }
+  | { readonly kind: "auth_required"; readonly status: 401 | 403 };
+
+async function resolveAuthenticatedSpace(
+  options: Pick<MobileSyncOptions, "apiBaseUrl" | "authToken" | "fetchFn">,
+  epoch: number,
+  signal: AbortSignal,
+): Promise<ResolvedMobileSpace> {
+  assertSyncValid(epoch, signal);
+  const fetchFn: SyncFetch =
+    options.fetchFn ?? ((url, init) => fetch(url, init));
+  const base = options.apiBaseUrl.replace(/\/$/, "");
+  const resp = await raceMobileSyncWithAbort(
+    fetchFn(`${base}/v1/space/me`, {
+      headers: {
+        authorization: `Bearer ${options.authToken}`,
+      },
+      signal,
+    }),
+    signal,
+  );
+  assertSyncValid(epoch, signal);
+  if (resp.status === 401 || resp.status === 403) {
+    return { kind: "auth_required", status: resp.status };
+  }
+  if (!resp.ok) {
+    throw new Error(`Mobile Space lookup failed with HTTP ${resp.status}`);
+  }
+  const rawBody: unknown = await raceMobileSyncWithAbort(resp.json(), signal);
+  assertSyncValid(epoch, signal);
+  const parsed = SpaceMeResponseSchema.parse(rawBody);
+  return { kind: "resolved", spaceId: parsed.id };
+}
+
+type PreparedMobileSpace =
+  | {
+      readonly kind: "ready";
+      readonly spaceId: string;
+      readonly store: LocalSpaceStore;
+    }
+  | { readonly kind: "auth_required" }
+  | { readonly kind: "pending_confirmation"; readonly pendingCount: number };
+
+function revokeStoreOwnerIfMatched(
+  store: LocalSpaceStore,
+  userId: string | undefined,
+): void {
+  if (
+    userId !== undefined &&
+    userId.length > 0 &&
+    store.getVerifiedUserId() === userId
+  ) {
+    store.clearVerifiedUserId();
+  }
+}
+
+function revokeStoreOwnerForSpace(
+  store: LocalSpaceStore,
+  spaceId: string,
+  userId: string | undefined,
+): void {
+  if (store.getActiveSpaceId() !== spaceId) {
+    return;
+  }
+  if (
+    userId === undefined ||
+    userId.length === 0 ||
+    store.getVerifiedUserId() === userId
+  ) {
+    store.clearVerifiedUserId();
+  }
+}
+
+async function writeVerifiedStoreOwner(
+  store: LocalSpaceStore,
+  spaceId: string,
+  options: Pick<MobileSyncOptions, "userId" | "getCurrentSessionUserId">,
+  epoch: number,
+  signal: AbortSignal,
+): Promise<void> {
+  if (options.userId === undefined || options.userId.length === 0) {
+    return;
+  }
+  assertSyncValid(epoch, signal);
+  if (options.getCurrentSessionUserId !== undefined) {
+    const currentSessionUserId = await raceMobileSyncWithAbort(
+      Promise.resolve(options.getCurrentSessionUserId()),
+      signal,
+    );
+    assertSyncValid(epoch, signal);
+    if (currentSessionUserId !== options.userId) {
+      throw new MobileSyncAbortedError();
+    }
+  }
+  if (store.getActiveSpaceId() !== spaceId) {
+    throw new MobileSyncAbortedError();
+  }
+  store.setActiveSpaceOwner(spaceId, options.userId);
+}
+
+async function prepareMobileSyncSpace(
+  options: MobileSyncOptions,
+  epoch: number,
+  signal: AbortSignal,
+): Promise<PreparedMobileSpace> {
+  const resolved = await resolveAuthenticatedSpace(options, epoch, signal);
+  assertSyncValid(epoch, signal);
+  if (resolved.kind === "auth_required") {
+    return { kind: "auth_required" };
+  }
+  if (options.switchSpace !== undefined) {
+    const switched = await options.switchSpace(resolved.spaceId, { signal });
+    assertSyncValid(epoch, signal);
+    if (switched.status === "cancelled") {
+      return {
+        kind: "pending_confirmation",
+        pendingCount: switched.pendingCount ?? 0,
+      };
+    }
+    await writeVerifiedStoreOwner(
+      switched.store,
+      resolved.spaceId,
+      options,
+      epoch,
+      signal,
+    );
+    return {
+      kind: "ready",
+      spaceId: resolved.spaceId,
+      store: switched.store,
+    };
+  }
+  const store = resolveOptionsStore(options);
+  assertSyncValid(epoch, signal);
+  const outcome = await performMobileSpaceSwitch({
+    store,
+    nextSpaceId: resolved.spaceId,
+    clearSessionKeys: false,
+    signal,
+    ...(options.forceSpaceSwitch === true ? { force: true } : {}),
+    ...(options.confirmPendingChanges !== undefined
+      ? { confirmDiscardPending: options.confirmPendingChanges }
+      : {}),
+    ...(options.resetWidget !== undefined
+      ? { resetWidget: options.resetWidget }
       : {}),
   });
+  assertSyncValid(epoch, signal);
+  if (outcome.status === "cancelled") {
+    return {
+      kind: "pending_confirmation",
+      pendingCount: outcome.pendingCount,
+    };
+  }
+  await writeVerifiedStoreOwner(
+    store,
+    resolved.spaceId,
+    options,
+    epoch,
+    signal,
+  );
+  return {
+    kind: "ready",
+    spaceId: resolved.spaceId,
+    store,
+  };
+}
+
+async function pullMobileDeltaPrepared(
+  options: MobileSyncOptions,
+  store: LocalSpaceStore,
+  epoch: number,
+  signal: AbortSignal,
+): Promise<MobilePullResult> {
+  assertSyncValid(epoch, signal);
+  const result = await pullSpacePages({ ...options, store, signal });
+  assertSyncValid(epoch, signal);
+  const widgetProps = result.requiresSignIn
+    ? SIGNED_OUT_DAILY_RECALL_WIDGET_PROPS
+    : buildDailyRecallWidgetProps(store.listDueRecallCards(options.nowIso, 15));
+  return {
+    stats: result.stats,
+    widgetProps,
+    pagesPulled: result.pagesPulled,
+    requiresSignIn: result.requiresSignIn,
+  };
+}
+
+async function syncMobileSpaceUnlocked(
+  options: MobileSyncOptions,
+  epoch: number,
+  signal: AbortSignal,
+): Promise<MobileSyncResult> {
+  const prepared = await prepareMobileSyncSpace(options, epoch, signal);
+  assertSyncValid(epoch, signal);
+  if (prepared.kind === "pending_confirmation") {
+    const cancelled = createCancelledMobileSyncResult(prepared.pendingCount);
+    recordMobileSyncResultEpoch(
+      cancelled,
+      resolveCurrentSyncEpoch(signal, epoch),
+    );
+    return cancelled;
+  }
+  if (prepared.kind === "auth_required") {
+    if (options.store !== undefined) {
+      revokeStoreOwnerIfMatched(options.store, options.userId);
+    } else if (options.userId !== undefined && options.userId.length > 0) {
+      revokeStoreOwnerIfMatched(options.getStore(), options.userId);
+    }
+    const authEpoch = invalidateMobileSyncForAuth({ keepSignal: signal });
+    await options.resetWidget?.();
+    const result: MobileSyncResult = {
+      flushedCount: 0,
+      failedCount: 0,
+      queuedCount: 0,
+      requiresSignIn: true,
+      ...(options.userId !== undefined ? { userId: options.userId } : {}),
+      stats:
+        options.store === undefined
+          ? EMPTY_SYNC_STATS
+          : options.store.getStats(),
+      widgetProps: SIGNED_OUT_DAILY_RECALL_WIDGET_PROPS,
+    };
+    recordMobileSyncResultEpoch(result, authEpoch);
+    return result;
+  }
+  const flushed = await flushSyncOutbox({
+    ...options,
+    store: prepared.store,
+    spaceId: prepared.spaceId,
+    signal,
+  });
+  assertSyncValid(epoch, signal);
+  if (flushed.requiresSignIn) {
+    revokeStoreOwnerForSpace(prepared.store, prepared.spaceId, options.userId);
+    const authEpoch = invalidateMobileSyncForAuth({ keepSignal: signal });
+    await options.resetWidget?.();
+    const result: MobileSyncResult = {
+      flushedCount: flushed.flushedCount,
+      failedCount: flushed.failedCount,
+      queuedCount: flushed.queuedCount,
+      requiresSignIn: true,
+      ...(options.userId !== undefined ? { userId: options.userId } : {}),
+      stats: prepared.store.getStats(),
+      widgetProps: SIGNED_OUT_DAILY_RECALL_WIDGET_PROPS,
+    };
+    recordMobileSyncResultEpoch(result, authEpoch);
+    return result;
+  }
+  const pulled = await pullMobileDeltaPrepared(
+    options,
+    prepared.store,
+    epoch,
+    signal,
+  );
+  assertSyncValid(epoch, signal);
+  let completionEpoch = resolveCurrentSyncEpoch(signal, epoch);
+  if (pulled.requiresSignIn) {
+    revokeStoreOwnerForSpace(prepared.store, prepared.spaceId, options.userId);
+    completionEpoch = invalidateMobileSyncForAuth({ keepSignal: signal });
+    await options.resetWidget?.();
+  }
+  const result: MobileSyncResult = {
+    flushedCount: flushed.flushedCount,
+    failedCount: flushed.failedCount,
+    queuedCount: flushed.queuedCount,
+    requiresSignIn: pulled.requiresSignIn,
+    ...(!pulled.requiresSignIn ? { spaceId: prepared.spaceId } : {}),
+    ...(options.userId !== undefined ? { userId: options.userId } : {}),
+    stats: pulled.stats,
+    widgetProps: pulled.requiresSignIn
+      ? SIGNED_OUT_DAILY_RECALL_WIDGET_PROPS
+      : pulled.widgetProps,
+  };
+  recordMobileSyncResultEpoch(result, completionEpoch);
+  return result;
 }
 
 export async function flushOutbox(
   options: MobileSyncOptions,
-): Promise<FlushedOutboxResult> {
-  const fetchFn: MobileFetch =
-    options.fetchFn ?? ((url, init) => fetch(url, init));
-  const base = options.apiBaseUrl.replace(/\/$/, "");
-  const items = options.store.listOutbox();
-  let flushedCount = 0;
-  let failedCount = 0;
-
-  for (const item of items) {
-    const endpoint =
-      item.kind === "save_url"
-        ? "/v1/documents/save-url"
-        : item.kind === "create_highlight"
-          ? "/v1/highlights"
-          : "/v1/recall/review";
-    try {
-      const resp = await fetchFn(`${base}${endpoint}`, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          authorization: `Bearer ${options.authToken}`,
-        },
-        body: item.payload_json,
-      });
-      if (resp.ok) {
-        options.store.deleteOutboxItem(item.id);
-        flushedCount += 1;
-      } else {
-        failedCount += 1;
-      }
-    } catch {
-      failedCount += 1;
-    }
+): Promise<OutboxReport> {
+  const epoch = options.syncEpoch ?? getMobileSyncEpoch();
+  if (isMobileSyncInvalidated(epoch)) {
+    return createCancelledOutboxReport();
   }
-
-  return { flushedCount, failedCount };
+  return serializeMobileSync(async () => {
+    if (isMobileSyncInvalidated(epoch)) {
+      return createCancelledOutboxReport();
+    }
+    let currentEpoch = epoch;
+    try {
+      return await runWithMobileSyncAbort(epoch, async (signal) => {
+        try {
+          const prepared = await prepareMobileSyncSpace(options, epoch, signal);
+          currentEpoch = resolveCurrentSyncEpoch(signal, epoch);
+          assertSyncValid(epoch, signal);
+          if (prepared.kind === "pending_confirmation") {
+            return createCancelledOutboxReport();
+          }
+          if (prepared.kind === "auth_required") {
+            if (options.store !== undefined) {
+              revokeStoreOwnerIfMatched(options.store, options.userId);
+            } else if (
+              options.userId !== undefined &&
+              options.userId.length > 0
+            ) {
+              revokeStoreOwnerIfMatched(options.getStore(), options.userId);
+            }
+            currentEpoch = invalidateMobileSyncForAuth({ keepSignal: signal });
+            await options.resetWidget?.();
+            return {
+              flushedCount: 0,
+              failedCount: 0,
+              queuedCount: 0,
+              requiresSignIn: true,
+            };
+          }
+          const report = await flushSyncOutbox({
+            ...options,
+            store: prepared.store,
+            spaceId: prepared.spaceId,
+            signal,
+          });
+          currentEpoch = resolveCurrentSyncEpoch(signal, epoch);
+          assertSyncValid(epoch, signal);
+          if (report.requiresSignIn) {
+            revokeStoreOwnerForSpace(
+              prepared.store,
+              prepared.spaceId,
+              options.userId,
+            );
+            currentEpoch = invalidateMobileSyncForAuth({ keepSignal: signal });
+            await options.resetWidget?.();
+          }
+          return report;
+        } finally {
+          currentEpoch = resolveCurrentSyncEpoch(signal, currentEpoch);
+        }
+      });
+    } catch (error) {
+      if (
+        error instanceof MobileSyncAbortedError ||
+        isMobileSyncInvalidated(currentEpoch)
+      ) {
+        return createCancelledOutboxReport();
+      }
+      throw error;
+    }
+  });
 }
 
-export async function pullMobileDelta(options: MobileSyncOptions): Promise<{
-  readonly stats: SyncCursorState;
-  readonly widgetProps: DailyRecallWidgetProps;
-}> {
-  const fetchFn: MobileFetch =
-    options.fetchFn ?? ((url, init) => fetch(url, init));
-  const base = options.apiBaseUrl.replace(/\/$/, "");
-  const sinceSeq = options.store.getCursor();
-  const resp = await fetchFn(
-    `${base}/v1/sync/pull?sinceSeq=${sinceSeq}&limit=200`,
-    {
-      headers: {
-        authorization: `Bearer ${options.authToken}`,
-      },
-    },
-  );
-  if (!resp.ok) {
-    throw new Error(`Mobile sync pull failed with HTTP ${resp.status}`);
+export async function pullMobileDelta(
+  options: MobileSyncOptions,
+): Promise<MobilePullResult> {
+  const epoch = options.syncEpoch ?? getMobileSyncEpoch();
+  if (isMobileSyncInvalidated(epoch)) {
+    return createCancelledMobilePullResult();
   }
-  const delta = SyncDeltaPayloadSchema.parse(await resp.json());
-  const stats = options.store.applyDelta(delta);
-  const dueCards = options.store.listDueRecallCards(options.nowIso, 15);
-  const widgetProps = buildDailyRecallWidgetProps(dueCards);
-  return { stats, widgetProps };
+  return serializeMobileSync(async () => {
+    if (isMobileSyncInvalidated(epoch)) {
+      return createCancelledMobilePullResult();
+    }
+    let currentEpoch = epoch;
+    try {
+      return await runWithMobileSyncAbort(epoch, async (signal) => {
+        try {
+          const prepared = await prepareMobileSyncSpace(options, epoch, signal);
+          currentEpoch = resolveCurrentSyncEpoch(signal, epoch);
+          assertSyncValid(epoch, signal);
+          if (prepared.kind === "pending_confirmation") {
+            const cancelled = createCancelledMobilePullResult(
+              prepared.pendingCount,
+            );
+            recordMobileSyncResultEpoch(cancelled, currentEpoch);
+            return cancelled;
+          }
+          if (prepared.kind === "auth_required") {
+            if (options.store !== undefined) {
+              revokeStoreOwnerIfMatched(options.store, options.userId);
+            } else if (
+              options.userId !== undefined &&
+              options.userId.length > 0
+            ) {
+              revokeStoreOwnerIfMatched(options.getStore(), options.userId);
+            }
+            currentEpoch = invalidateMobileSyncForAuth({ keepSignal: signal });
+            await options.resetWidget?.();
+            const result: MobilePullResult = {
+              stats:
+                options.store === undefined
+                  ? EMPTY_SYNC_STATS
+                  : options.store.getStats(),
+              widgetProps: SIGNED_OUT_DAILY_RECALL_WIDGET_PROPS,
+              pagesPulled: 0,
+              requiresSignIn: true,
+            };
+            recordMobileSyncResultEpoch(result, currentEpoch);
+            return result;
+          }
+          const pulled = await pullMobileDeltaPrepared(
+            options,
+            prepared.store,
+            epoch,
+            signal,
+          );
+          currentEpoch = resolveCurrentSyncEpoch(signal, epoch);
+          if (pulled.requiresSignIn) {
+            revokeStoreOwnerForSpace(
+              prepared.store,
+              prepared.spaceId,
+              options.userId,
+            );
+            currentEpoch = invalidateMobileSyncForAuth({ keepSignal: signal });
+            await options.resetWidget?.();
+          }
+          recordMobileSyncResultEpoch(pulled, currentEpoch);
+          return pulled;
+        } finally {
+          currentEpoch = resolveCurrentSyncEpoch(signal, currentEpoch);
+        }
+      });
+    } catch (error) {
+      if (
+        error instanceof MobileSyncAbortedError ||
+        isMobileSyncInvalidated(currentEpoch)
+      ) {
+        return createCancelledMobilePullResult();
+      }
+      throw error;
+    }
+  });
 }
 
 export async function syncMobileSpace(
   options: MobileSyncOptions,
 ): Promise<MobileSyncResult> {
-  const flushed = await flushOutbox(options);
-  const pulled = await pullMobileDelta(options);
-  return {
-    flushedCount: flushed.flushedCount,
-    failedCount: flushed.failedCount,
-    stats: pulled.stats,
-    widgetProps: pulled.widgetProps,
-  };
+  const epoch = options.syncEpoch ?? getMobileSyncEpoch();
+  if (isMobileSyncInvalidated(epoch)) {
+    return createCancelledMobileSyncResult();
+  }
+  return serializeMobileSync(async () => {
+    if (isMobileSyncInvalidated(epoch)) {
+      return createCancelledMobileSyncResult();
+    }
+    let currentEpoch = epoch;
+    try {
+      return await runWithMobileSyncAbort(epoch, async (signal) => {
+        try {
+          return await syncMobileSpaceUnlocked(options, epoch, signal);
+        } finally {
+          currentEpoch = resolveCurrentSyncEpoch(signal, currentEpoch);
+        }
+      });
+    } catch (error) {
+      if (
+        error instanceof MobileSyncAbortedError ||
+        isMobileSyncInvalidated(currentEpoch)
+      ) {
+        return createCancelledMobileSyncResult();
+      }
+      throw error;
+    }
+  });
+}
+
+export interface ActiveMobileSpaceSyncOptions {
+  readonly expectedUserId?: string;
+  readonly confirmPendingChanges?: (
+    pendingCount: number,
+  ) => Promise<boolean> | boolean;
+}
+
+export type ActiveMobileSpaceSyncOutcome =
+  | {
+      readonly ok: true;
+      readonly result: MobileSyncResult;
+    }
+  | {
+      readonly ok: false;
+      readonly reason: "signed_out";
+    }
+  | {
+      readonly ok: false;
+      readonly reason: "cancelled";
+    }
+  | {
+      readonly ok: false;
+      readonly reason: "pending_space_switch_confirmation";
+      readonly pendingCount: number;
+    };
+
+export interface ActiveMobileSpaceSyncDependencies {
+  readonly getAccessToken: () => Promise<string>;
+  readonly getStore: () => LocalSpaceStore;
+  readonly apiBaseUrl: string;
+  readonly userId?: string;
+  readonly getCurrentSessionUserId?: () =>
+    Promise<string | null> | string | null;
+  readonly switchSpace: (
+    nextSpaceId: string,
+    options: {
+      readonly confirmPendingChanges?: (
+        pendingCount: number,
+      ) => Promise<boolean> | boolean;
+      readonly signal: AbortSignal;
+    },
+  ) => Promise<
+    | { readonly status: "unchanged" }
+    | { readonly status: "switched" }
+    | { readonly status: "cancelled"; readonly pendingCount: number }
+  >;
+  readonly updateWidget: (props: DailyRecallWidgetProps) => void;
+  readonly resetWidget?: () => Promise<void> | void;
+  readonly fetchFn?: SyncFetch;
+  readonly nowIso?: string;
+  readonly syncEpoch?: number;
+  readonly confirmPendingChanges?: (
+    pendingCount: number,
+  ) => Promise<boolean> | boolean;
+}
+
+export async function runActiveMobileSpaceSync(
+  deps: ActiveMobileSpaceSyncDependencies,
+): Promise<ActiveMobileSpaceSyncOutcome> {
+  const epoch = deps.syncEpoch ?? getMobileSyncEpoch();
+  if (isMobileSyncInvalidated(epoch)) {
+    return { ok: false, reason: "cancelled" };
+  }
+  const authToken = await deps.getAccessToken();
+  if (isMobileSyncInvalidated(epoch)) {
+    return { ok: false, reason: "cancelled" };
+  }
+  if (authToken.length === 0) {
+    return { ok: false, reason: "signed_out" };
+  }
+  const result = await syncMobileSpace({
+    getStore: deps.getStore,
+    apiBaseUrl: deps.apiBaseUrl,
+    authToken,
+    syncEpoch: epoch,
+    ...(deps.userId !== undefined ? { userId: deps.userId } : {}),
+    ...(deps.getCurrentSessionUserId !== undefined
+      ? { getCurrentSessionUserId: deps.getCurrentSessionUserId }
+      : {}),
+    ...(deps.fetchFn !== undefined ? { fetchFn: deps.fetchFn } : {}),
+    ...(deps.nowIso !== undefined ? { nowIso: deps.nowIso } : {}),
+    ...(deps.resetWidget !== undefined
+      ? { resetWidget: deps.resetWidget }
+      : {}),
+    switchSpace: async (nextSpaceId, { signal }) => {
+      if (isMobileSyncSignalInvalidated(signal, epoch)) {
+        throw new MobileSyncAbortedError();
+      }
+      const outcome = await deps.switchSpace(nextSpaceId, {
+        signal,
+        ...(deps.confirmPendingChanges !== undefined
+          ? { confirmPendingChanges: deps.confirmPendingChanges }
+          : {}),
+      });
+      if (isMobileSyncSignalInvalidated(signal, epoch)) {
+        throw new MobileSyncAbortedError();
+      }
+      if (outcome.status === "cancelled") {
+        return { status: "cancelled", pendingCount: outcome.pendingCount };
+      }
+      return {
+        status: outcome.status,
+        store: deps.getStore(),
+      };
+    },
+  });
+  const effectiveEpoch = getMobileSyncResultEpoch(result) ?? epoch;
+  if (isMobileSyncInvalidated(effectiveEpoch)) {
+    return { ok: false, reason: "cancelled" };
+  }
+  if (result.pendingSpaceSwitchCount !== undefined) {
+    const outcome: ActiveMobileSpaceSyncOutcome = {
+      ok: false,
+      reason: "pending_space_switch_confirmation",
+      pendingCount: result.pendingSpaceSwitchCount,
+    };
+    recordMobileSyncResultEpoch(outcome, effectiveEpoch);
+    return outcome;
+  }
+  if (result.cancelled === true) {
+    return { ok: false, reason: "cancelled" };
+  }
+  if (result.requiresSignIn) {
+    if (deps.resetWidget === undefined) {
+      deps.updateWidget(SIGNED_OUT_DAILY_RECALL_WIDGET_PROPS);
+    }
+  } else if (result.spaceId !== undefined && result.spaceId.length > 0) {
+    const store = deps.getStore();
+    const isTrustedStore =
+      store.getActiveSpaceId() === result.spaceId &&
+      (deps.userId === undefined || isTrustedOfflineCache(store, deps.userId));
+    if (!isMobileSyncInvalidated(effectiveEpoch) && isTrustedStore) {
+      deps.updateWidget(result.widgetProps);
+    }
+  }
+  const outcome: ActiveMobileSpaceSyncOutcome = { ok: true, result };
+  recordMobileSyncResultEpoch(outcome, effectiveEpoch);
+  return outcome;
 }

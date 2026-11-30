@@ -1,6 +1,6 @@
 begin;
 
-select plan(52);
+select plan(57);
 
 -- [control:pgtap-space-isolation] [criterion:RLS-1]
 -- 1. All 12 public tables enforce FORCE ROW LEVEL SECURITY.
@@ -351,6 +351,79 @@ with upd as (
   returning id
 )
 select is((select count(*)::integer from upd), 0, 'Bob cannot update Alice fetch_error or fetch_attempts');
+
+reset role;
+
+select is(
+  (
+    select count(*)::integer
+    from pg_indexes
+    where schemaname = 'public'
+      and indexname in (
+        'sources_space_sync_xid_idx',
+        'documents_space_sync_xid_idx',
+        'document_snapshots_space_sync_xid_idx',
+        'notes_space_sync_xid_idx',
+        'tags_space_sync_xid_idx',
+        'highlights_space_sync_xid_idx',
+        'recall_cards_space_sync_xid_idx',
+        'review_logs_space_sync_xid_idx',
+        'knowledge_links_space_sync_xid_idx'
+      )
+  ),
+  9,
+  'all 9 synced tables carry composite (space_id, sync_xid, sync_seq) indexes'
+);
+
+select ok(
+  (select sync_xid = pg_current_xact_id()::text::bigint from public.sources where id = 'aaaaaaaa-0001-4000-8000-000000000001')
+  and (select sync_xid = pg_current_xact_id()::text::bigint from public.documents where id = 'aaaaaaaa-0002-4000-8000-000000000002')
+  and (select sync_xid = pg_current_xact_id()::text::bigint from public.document_snapshots where document_id = 'aaaaaaaa-0002-4000-8000-000000000002')
+  and (select sync_xid = pg_current_xact_id()::text::bigint from public.notes where id = 'aaaaaaaa-0003-4000-8000-000000000003')
+  and (select sync_xid = pg_current_xact_id()::text::bigint from public.tags where slug = 'classics')
+  and (select sync_xid = pg_current_xact_id()::text::bigint from public.highlights where id = 'aaaaaaaa-0004-4000-8000-000000000004')
+  and (select sync_xid = pg_current_xact_id()::text::bigint from public.recall_cards where id = 'aaaaaaaa-0005-4000-8000-000000000005')
+  and (select sync_xid = pg_current_xact_id()::text::bigint from public.review_logs where card_id = 'aaaaaaaa-0005-4000-8000-000000000005')
+  and (select sync_xid = pg_current_xact_id()::text::bigint from public.knowledge_links where from_id = 'aaaaaaaa-0003-4000-8000-000000000003'),
+  'all 9 synced tables store writer transaction id on insert'
+);
+
+alter table public.documents disable trigger documents_bump_sync_seq;
+update public.documents set sync_xid = 1 where id = 'aaaaaaaa-0002-4000-8000-000000000002';
+alter table public.documents enable trigger documents_bump_sync_seq;
+
+alter table public.highlights disable trigger highlights_bump_sync_seq;
+update public.highlights set sync_xid = 1 where id = 'aaaaaaaa-0004-4000-8000-000000000004';
+alter table public.highlights enable trigger highlights_bump_sync_seq;
+
+alter table public.knowledge_links disable trigger knowledge_links_bump_sync_seq;
+update public.knowledge_links set sync_xid = 1 where from_id = 'aaaaaaaa-0003-4000-8000-000000000003';
+alter table public.knowledge_links enable trigger knowledge_links_bump_sync_seq;
+
+select set_config('request.jwt.claim.sub', '11111111-1111-4111-8111-111111111111', true);
+select set_config('request.jwt.claims', '{"sub":"11111111-1111-4111-8111-111111111111","role":"authenticated"}', true);
+set local role authenticated;
+
+update public.documents set title = 'The Odyssey Revised' where id = 'aaaaaaaa-0002-4000-8000-000000000002';
+select is(
+  (select sync_xid from public.documents where id = 'aaaaaaaa-0002-4000-8000-000000000002'),
+  pg_current_xact_id()::text::bigint,
+  'document update bumps sync_xid to current transaction id'
+);
+
+update public.highlights set note = 'Updated note' where id = 'aaaaaaaa-0004-4000-8000-000000000004';
+select is(
+  (select sync_xid from public.highlights where id = 'aaaaaaaa-0004-4000-8000-000000000004'),
+  pg_current_xact_id()::text::bigint,
+  'highlight update bumps sync_xid to current transaction id'
+);
+
+update public.knowledge_links set relation = 'supports' where from_id = 'aaaaaaaa-0003-4000-8000-000000000003';
+select is(
+  (select sync_xid from public.knowledge_links where from_id = 'aaaaaaaa-0003-4000-8000-000000000003'),
+  pg_current_xact_id()::text::bigint,
+  'knowledge_links update bumps sync_xid to current transaction id'
+);
 
 select * from finish();
 rollback;

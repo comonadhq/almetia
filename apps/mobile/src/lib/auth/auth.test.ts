@@ -1,11 +1,28 @@
 import { describe, expect, test } from "bun:test";
+import { createLocalSpaceStore, openAutoSqlite } from "@almetia/sqlite-sync";
+import { createClient, type Session } from "@supabase/supabase-js";
+import {
+  clearDailyRecallWidget,
+  type DailyRecallWidgetProps,
+  SIGNED_OUT_DAILY_RECALL_WIDGET_PROPS,
+} from "../widget-props";
 import {
   createChunkedSecureStorage,
+  deriveSupabaseAuthKeys,
   normalizeMobileEmail,
   parseMobileAuthCallback,
   sanitizeMobileOtpCode,
+  SECURE_STORE_CHUNK_SIZE,
   type SecureStoreBackend,
 } from "./secure-storage";
+import {
+  createAuthStateChangeHandler,
+  createMobileSignOutCoordinator,
+  performMobileLocalWipe,
+  performMobileSignOut,
+  performMobileSpaceSwitch,
+  revokeSupabaseSessionWithLocalFallback,
+} from "./sign-out";
 
 function createLimitEnforcingBackend(maxBytes = 2048): {
   readonly backend: SecureStoreBackend;
@@ -91,5 +108,818 @@ describe("@almetia/mobile auth storage and callback helpers", () => {
       "alex@almetia.com",
     );
     expect(sanitizeMobileOtpCode("Code: 123 456 789")).toBe("123456");
+  });
+
+  test("warns when pending changes wait and wipes synced tables, file, and session keys on sign-out and Space switch", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceId("space-a");
+    store.applyDelta({
+      cursorXid: 10,
+      cursorSeq: 1,
+      nextCursor: { xid: 10, seq: 1 },
+      hasMore: false,
+      documents: [
+        {
+          id: "doc-mobile-a",
+          spaceId: "space-a",
+          kind: "web",
+          title: "Space A Doc",
+          author: null,
+          canonicalUrl: null,
+          readingStatus: "inbox",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 1,
+          syncXid: 10,
+          updatedAt: "2026-11-30T00:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+    });
+    store.enqueueOutbox(
+      "pending-a-1",
+      "save_url",
+      { url: "https://almetia.com/pending" },
+      { spaceId: "space-a" },
+    );
+
+    const { backend, map } = createLimitEnforcingBackend(2048);
+    const storage = createChunkedSecureStorage(backend);
+    await storage.setItem("sb-almetia-auth-token", '{"access_token":"jwt-a"}');
+
+    let deletedFileCount = 0;
+    let remoteSignOutCount = 0;
+    let unregisteredCount = 0;
+
+    const cancelled = await performMobileSignOut({
+      store,
+      storage,
+      deleteLocalDatabaseFile: () => {
+        deletedFileCount += 1;
+      },
+      signOutRemote: async () => {
+        remoteSignOutCount += 1;
+      },
+      unregisterBackgroundSync: async () => {
+        unregisteredCount += 1;
+      },
+      confirmDiscardPending: () => false,
+    });
+    expect(cancelled).toEqual({
+      status: "cancelled",
+      pendingCount: 1,
+      warned: true,
+    });
+    expect(store.listDocuments().length).toBe(1);
+    expect(map.size).toBeGreaterThan(0);
+
+    const signedOut = await performMobileSignOut({
+      store,
+      storage,
+      deleteLocalDatabaseFile: () => {
+        deletedFileCount += 1;
+      },
+      signOutRemote: async () => {
+        remoteSignOutCount += 1;
+      },
+      unregisterBackgroundSync: async () => {
+        unregisteredCount += 1;
+      },
+      confirmDiscardPending: (count) => count === 1,
+    });
+    expect(signedOut).toEqual({
+      status: "signed_out",
+      discardedPendingCount: 1,
+      warned: true,
+    });
+    expect(deletedFileCount).toBe(1);
+    expect(remoteSignOutCount).toBe(1);
+    expect(unregisteredCount).toBe(1);
+    expect(map.size).toBe(0);
+    expect(store.getTableRowCounts()).toEqual({
+      documents: 0,
+      documentSnapshots: 0,
+      highlights: 0,
+      recallCards: 0,
+      notes: 0,
+      syncMeta: 0,
+      syncOutbox: 0,
+    });
+
+    store.setActiveSpaceId("space-a");
+    store.applyDelta({
+      cursorXid: 12,
+      cursorSeq: 2,
+      nextCursor: { xid: 12, seq: 2 },
+      hasMore: false,
+      documents: [
+        {
+          id: "doc-mobile-a2",
+          spaceId: "space-a",
+          kind: "web",
+          title: "Space A Doc 2",
+          author: null,
+          canonicalUrl: null,
+          readingStatus: "inbox",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 2,
+          syncXid: 12,
+          updatedAt: "2026-11-30T00:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+    });
+
+    const switched = await performMobileSpaceSwitch({
+      store,
+      storage,
+      nextSpaceId: "space-b",
+    });
+    expect(switched).toEqual({
+      status: "switched",
+      wiped: true,
+      discardedPendingCount: 0,
+      warned: false,
+    });
+    expect(store.listDocuments()).toEqual([]);
+    expect(store.getActiveSpaceId()).toBe("space-b");
+
+    store.close();
+  });
+
+  test("invokes signOutRemote while session token is still in storage and still wipes local data if remote revocation throws", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceId("space-a");
+    store.applyDelta({
+      cursorXid: 15,
+      cursorSeq: 1,
+      nextCursor: { xid: 15, seq: 1 },
+      hasMore: false,
+      documents: [
+        {
+          id: "doc-revoke-1",
+          spaceId: "space-a",
+          kind: "web",
+          title: "Revoke Test Doc",
+          author: null,
+          canonicalUrl: null,
+          readingStatus: "inbox",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 1,
+          syncXid: 15,
+          updatedAt: "2026-11-30T00:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+    });
+
+    const { backend, map } = createLimitEnforcingBackend(2048);
+    const storage = createChunkedSecureStorage(backend);
+    const liveSession = '{"access_token":"jwt-live"}';
+    await storage.setItem("sb-almetia-auth-token", liveSession);
+
+    const tokensSeenOnline: (string | null)[] = [];
+    let deletedFileCount = 0;
+    let unregisteredCount = 0;
+
+    const onlineResult = await performMobileSignOut({
+      store,
+      storage,
+      deleteLocalDatabaseFile: () => {
+        deletedFileCount += 1;
+      },
+      unregisterBackgroundSync: async () => {
+        unregisteredCount += 1;
+      },
+      signOutRemote: async () => {
+        tokensSeenOnline.push(await storage.getItem("sb-almetia-auth-token"));
+      },
+    });
+
+    expect(onlineResult).toEqual({
+      status: "signed_out",
+      discardedPendingCount: 0,
+      warned: false,
+    });
+    expect(tokensSeenOnline).toEqual([liveSession]);
+    expect(map.size).toBe(0);
+    expect(deletedFileCount).toBe(1);
+    expect(unregisteredCount).toBe(1);
+    expect(store.getTableRowCounts()).toEqual({
+      documents: 0,
+      documentSnapshots: 0,
+      highlights: 0,
+      recallCards: 0,
+      notes: 0,
+      syncMeta: 0,
+      syncOutbox: 0,
+    });
+
+    store.setActiveSpaceId("space-a");
+    store.applyDelta({
+      cursorXid: 16,
+      cursorSeq: 2,
+      nextCursor: { xid: 16, seq: 2 },
+      hasMore: false,
+      documents: [
+        {
+          id: "doc-revoke-2",
+          spaceId: "space-a",
+          kind: "web",
+          title: "Offline Revoke Doc",
+          author: null,
+          canonicalUrl: null,
+          readingStatus: "inbox",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 2,
+          syncXid: 16,
+          updatedAt: "2026-11-30T00:01:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+    });
+
+    const offlineSession = '{"access_token":"jwt-offline"}';
+    await storage.setItem("sb-almetia-auth-token", offlineSession);
+
+    const tokensSeenOffline: (string | null)[] = [];
+    const remoteErrors: unknown[] = [];
+    const offlineResult = await performMobileSignOut({
+      store,
+      storage,
+      deleteLocalDatabaseFile: () => {
+        deletedFileCount += 1;
+      },
+      unregisterBackgroundSync: async () => {
+        unregisteredCount += 1;
+      },
+      onRemoteSignOutError: (error) => {
+        remoteErrors.push(error);
+      },
+      signOutRemote: async () => {
+        tokensSeenOffline.push(await storage.getItem("sb-almetia-auth-token"));
+        throw new Error("Network offline");
+      },
+    });
+
+    expect(offlineResult).toEqual({
+      status: "signed_out",
+      discardedPendingCount: 0,
+      warned: false,
+    });
+    expect(tokensSeenOffline).toEqual([offlineSession]);
+    expect(remoteErrors.length).toBe(1);
+    expect(map.size).toBe(0);
+    expect(deletedFileCount).toBe(2);
+    expect(unregisteredCount).toBe(2);
+    expect(store.getTableRowCounts()).toEqual({
+      documents: 0,
+      documentSnapshots: 0,
+      highlights: 0,
+      recallCards: 0,
+      notes: 0,
+      syncMeta: 0,
+      syncOutbox: 0,
+    });
+
+    store.close();
+  });
+
+  test("wipes local Space data on remote SIGNED_OUT event without recursing or colliding with in-flight sign-out", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceId("space-a");
+    store.applyDelta({
+      cursorXid: 22,
+      cursorSeq: 3,
+      nextCursor: { xid: 22, seq: 3 },
+      hasMore: false,
+      documents: [
+        {
+          id: "doc-remote-signout",
+          spaceId: "space-a",
+          kind: "web",
+          title: "Remote Signout Doc",
+          author: null,
+          canonicalUrl: null,
+          readingStatus: "inbox",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 3,
+          syncXid: 22,
+          updatedAt: "2026-11-30T00:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+    });
+    store.enqueueOutbox(
+      "outbox-remote-signout",
+      "save_url",
+      { url: "https://almetia.com/stale" },
+      { spaceId: "space-a" },
+    );
+
+    const { backend, map } = createLimitEnforcingBackend(2048);
+    const storage = createChunkedSecureStorage(backend);
+    await storage.setItem("sb-almetia-auth-token", '{"access_token":"jwt-a"}');
+
+    let signOutInFlight = true;
+    let deletedFileCount = 0;
+    let unregisteredCount = 0;
+    const seenSessionTokens: (string | null)[] = [];
+    const refreshedSession: Session = {
+      access_token: "jwt-a-refreshed",
+      refresh_token: "refresh-a",
+      expires_in: 3600,
+      token_type: "bearer",
+      user: {
+        id: "user-a",
+        app_metadata: {},
+        user_metadata: {},
+        aud: "authenticated",
+        created_at: "2026-11-30T00:00:00.000Z",
+        email: "user-a@almetia.test",
+      },
+    };
+
+    const handleAuthChange = createAuthStateChangeHandler({
+      onSessionChange: (nextSession) => {
+        seenSessionTokens.push(nextSession?.access_token ?? null);
+      },
+      isSignOutInFlight: () => signOutInFlight,
+      wipeLocalData: () =>
+        performMobileLocalWipe({
+          store,
+          storage,
+          deleteLocalDatabaseFile: () => {
+            deletedFileCount += 1;
+          },
+          unregisterBackgroundSync: async () => {
+            unregisteredCount += 1;
+          },
+        }),
+    });
+
+    await handleAuthChange("SIGNED_OUT", null);
+    expect(seenSessionTokens).toEqual([null]);
+    expect(deletedFileCount).toBe(0);
+    expect(store.listDocuments().length).toBe(1);
+
+    signOutInFlight = false;
+    await handleAuthChange("TOKEN_REFRESHED", refreshedSession);
+    expect(seenSessionTokens).toEqual([null, "jwt-a-refreshed"]);
+    expect(deletedFileCount).toBe(0);
+
+    await handleAuthChange("SIGNED_OUT", null);
+    expect(seenSessionTokens).toEqual([null, "jwt-a-refreshed", null]);
+    expect(deletedFileCount).toBe(1);
+    expect(unregisteredCount).toBe(1);
+    expect(map.size).toBe(0);
+    expect(store.getTableRowCounts()).toEqual({
+      documents: 0,
+      documentSnapshots: 0,
+      highlights: 0,
+      recallCards: 0,
+      notes: 0,
+      syncMeta: 0,
+      syncOutbox: 0,
+    });
+
+    store.close();
+  });
+
+  test("resets Daily Recall widget snapshot on sign-out, remote sign-out failure, SIGNED_OUT event, and Space switch", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceId("space-a");
+
+    const { backend } = createLimitEnforcingBackend(2048);
+    const storage = createChunkedSecureStorage(backend);
+
+    const spaceAWidget: DailyRecallWidgetProps = {
+      kind: "due",
+      dueCount: 3,
+      nextFront: "Secret Space A card front",
+      sourceTitle: "Private Space A Book",
+      deepLinkUrl: "almetia://recall",
+    };
+
+    let persistedWidget: DailyRecallWidgetProps = spaceAWidget;
+    const readWidget = (): DailyRecallWidgetProps => persistedWidget;
+    let snapshotWrites = 0;
+    const widgetTarget = {
+      updateSnapshot(props: DailyRecallWidgetProps) {
+        persistedWidget = props;
+        snapshotWrites += 1;
+      },
+    };
+    const resetWidget = () => {
+      clearDailyRecallWidget(widgetTarget);
+    };
+
+    store.enqueueOutbox(
+      "pending-widget-1",
+      "save_url",
+      { url: "https://almetia.com/pending" },
+      { spaceId: "space-a" },
+    );
+
+    const cancelled = await performMobileSignOut({
+      store,
+      storage,
+      confirmDiscardPending: () => false,
+      resetWidget,
+    });
+    expect(cancelled.status).toBe("cancelled");
+    expect(readWidget()).toEqual(spaceAWidget);
+    expect(snapshotWrites).toBe(0);
+
+    await performMobileSignOut({
+      store,
+      storage,
+      confirmDiscardPending: () => true,
+      signOutRemote: async () => {
+        throw new Error("Offline sign-out");
+      },
+      resetWidget,
+    });
+    expect(readWidget()).toEqual(SIGNED_OUT_DAILY_RECALL_WIDGET_PROPS);
+    expect(readWidget().kind).toBe("clear");
+    expect(snapshotWrites).toBe(1);
+
+    widgetTarget.updateSnapshot(spaceAWidget);
+    store.setActiveSpaceId("space-a");
+    const handleAuthChange = createAuthStateChangeHandler({
+      onSessionChange: () => {},
+      wipeLocalData: () =>
+        performMobileLocalWipe({
+          store,
+          storage,
+          resetWidget,
+        }),
+    });
+    await handleAuthChange("SIGNED_OUT", null);
+    expect(readWidget()).toEqual(SIGNED_OUT_DAILY_RECALL_WIDGET_PROPS);
+    expect(snapshotWrites).toBe(3);
+
+    widgetTarget.updateSnapshot(spaceAWidget);
+    store.setActiveSpaceId("space-a");
+    const switched = await performMobileSpaceSwitch({
+      store,
+      storage,
+      nextSpaceId: "space-b",
+      resetWidget,
+    });
+    expect(switched.status).toBe("switched");
+    expect(readWidget()).toEqual(SIGNED_OUT_DAILY_RECALL_WIDGET_PROPS);
+    expect(snapshotWrites).toBe(5);
+
+    const spaceBWidget: DailyRecallWidgetProps = {
+      kind: "due",
+      dueCount: 1,
+      nextFront: "Space B card front",
+      sourceTitle: "Space B Book",
+      deepLinkUrl: "almetia://recall",
+    };
+    widgetTarget.updateSnapshot(spaceBWidget);
+    const unchanged = await performMobileSpaceSwitch({
+      store,
+      storage,
+      nextSpaceId: "space-b",
+      resetWidget,
+    });
+    expect(unchanged.status).toBe("unchanged");
+    expect(readWidget()).toEqual(spaceBWidget);
+    expect(snapshotWrites).toBe(6);
+
+    store.close();
+  });
+
+  test("falls back to local Supabase sign-out on offline or 5xx error so GoTrueClient clears session and emits SIGNED_OUT", async () => {
+    const { backend } = createLimitEnforcingBackend(2048);
+    const supabaseUrl = "https://almetia.supabase.co";
+    const storage = createChunkedSecureStorage(
+      backend,
+      SECURE_STORE_CHUNK_SIZE,
+      deriveSupabaseAuthKeys(supabaseUrl),
+    );
+    const futureExpiry = Math.floor(Date.now() / 1000) + 3600;
+    const storedSession = JSON.stringify({
+      access_token: "jwt-offline-user-a",
+      refresh_token: "refresh-offline-user-a",
+      expires_in: 3600,
+      expires_at: futureExpiry,
+      token_type: "bearer",
+      user: {
+        id: "user-offline-a",
+        app_metadata: {},
+        user_metadata: {},
+        aud: "authenticated",
+        created_at: "2026-11-30T00:00:00.000Z",
+        email: "offline-a@almetia.test",
+      },
+    });
+    await storage.setItem("sb-almetia-auth-token", storedSession);
+
+    const logoutScopes: string[] = [];
+    const offlineFetch: typeof fetch = Object.assign(
+      async (input: string | URL | Request): Promise<Response> => {
+        const rawUrl =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        const scope = new URL(rawUrl).searchParams.get("scope") ?? "global";
+        logoutScopes.push(scope);
+        return new Response(JSON.stringify({ message: "Gateway error" }), {
+          status: 503,
+          headers: { "content-type": "application/json" },
+        });
+      },
+      { preconnect: fetch.preconnect },
+    );
+    const client = createClient(supabaseUrl, "publishable-key", {
+      auth: {
+        storage,
+        persistSession: true,
+        autoRefreshToken: false,
+        detectSessionInUrl: false,
+      },
+      global: {
+        fetch: offlineFetch,
+      },
+    });
+
+    const events: string[] = [];
+    const { data: sub } = client.auth.onAuthStateChange((event) => {
+      events.push(event);
+    });
+
+    const before = await client.auth.getSession();
+    expect(before.data.session?.access_token).toBe("jwt-offline-user-a");
+
+    await revokeSupabaseSessionWithLocalFallback(client.auth);
+
+    const after = await client.auth.getSession();
+    expect(after.data.session).toBeNull();
+    expect(events).toContain("SIGNED_OUT");
+    expect(logoutScopes).toEqual(["global", "local"]);
+
+    sub.subscription.unsubscribe();
+
+    const onlineScopes: string[] = [];
+    await revokeSupabaseSessionWithLocalFallback({
+      signOut: async (options) => {
+        onlineScopes.push(options?.scope ?? "global");
+        return { error: null };
+      },
+    });
+    expect(onlineScopes).toEqual(["global"]);
+
+    const thrownScopes: string[] = [];
+    await revokeSupabaseSessionWithLocalFallback({
+      signOut: async (options) => {
+        const scope = options?.scope ?? "global";
+        thrownScopes.push(scope);
+        if (scope === "global") {
+          throw new Error("Network offline");
+        }
+        return { error: null };
+      },
+    });
+    expect(thrownScopes).toEqual(["global", "local"]);
+  });
+
+  test("clearAll removes pre-PR untracked Supabase session chunks and legacy single keys", async () => {
+    const { backend, map } = createLimitEnforcingBackend(2048);
+    const supabaseUrl = "https://almetia.supabase.co";
+    const storageKey = "sb-almetia-auth-token";
+
+    map.set(`${storageKey}.__n`, "2");
+    map.set(`${storageKey}.__0`, '{"access_token":"legacy-chunk-0"');
+    map.set(`${storageKey}.__1`, ',"refresh_token":"legacy-chunk-1"}');
+    map.set(`${storageKey}-user`, '{"id":"legacy-user"}');
+    map.set(`${storageKey}-code-verifier`, "legacy-verifier");
+
+    const storage = createChunkedSecureStorage(
+      backend,
+      SECURE_STORE_CHUNK_SIZE,
+      deriveSupabaseAuthKeys(supabaseUrl),
+    );
+    expect(await storage.getItem(storageKey)).toBe(
+      '{"access_token":"legacy-chunk-0","refresh_token":"legacy-chunk-1"}',
+    );
+
+    await storage.clearAll();
+
+    expect(await storage.getItem(storageKey)).toBeNull();
+    expect(map.size).toBe(0);
+  });
+
+  test("wipes SQLite, outbox, and widget when remote SIGNED_OUT fires during manual sign-out confirmation and user cancels", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    let openStore: ReturnType<typeof createLocalSpaceStore> | null =
+      createLocalSpaceStore(driver);
+    openStore.initSchema();
+    openStore.setActiveSpaceId("space-a");
+    openStore.applyDelta({
+      cursorXid: 30,
+      cursorSeq: 4,
+      nextCursor: { xid: 30, seq: 4 },
+      hasMore: false,
+      documents: [
+        {
+          id: "doc-confirm-race",
+          spaceId: "space-a",
+          kind: "web",
+          title: "Space A Pending Doc",
+          author: null,
+          canonicalUrl: null,
+          readingStatus: "inbox",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 4,
+          syncXid: 30,
+          updatedAt: "2026-11-30T00:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+    });
+    openStore.enqueueOutbox(
+      "pending-confirm-race",
+      "save_url",
+      { url: "https://almetia.com/pending-race" },
+      { spaceId: "space-a" },
+    );
+
+    const { backend, map } = createLimitEnforcingBackend(2048);
+    const storage = createChunkedSecureStorage(backend);
+    await storage.setItem("sb-almetia-auth-token", '{"access_token":"jwt-a"}');
+
+    let persistedWidget: DailyRecallWidgetProps = {
+      kind: "due",
+      dueCount: 1,
+      nextFront: "Space A card during prompt",
+      sourceTitle: "Space A Pending Doc",
+      deepLinkUrl: "almetia://recall",
+    };
+    const readWidget = (): DailyRecallWidgetProps => persistedWidget;
+    const widgetTarget = {
+      updateSnapshot(props: DailyRecallWidgetProps) {
+        persistedWidget = props;
+      },
+    };
+    const resetWidget = () => {
+      clearDailyRecallWidget(widgetTarget);
+    };
+
+    const coordinator = createMobileSignOutCoordinator();
+    let wipeCount = 0;
+    const seenSessions: (string | null)[] = [];
+    const handleAuthChange = coordinator.createAuthStateChangeHandler({
+      onSessionChange: (nextSession) => {
+        seenSessions.push(nextSession?.access_token ?? null);
+      },
+      wipeLocalData: async () => {
+        wipeCount += 1;
+        await performMobileLocalWipe({
+          getStore: () => openStore,
+          storage,
+          resetWidget,
+        });
+      },
+    });
+
+    let resolveConfirm: (confirmed: boolean) => void = () => {};
+    let promptOpened: () => void = () => {};
+    const promptReady = new Promise<void>((resolve) => {
+      promptOpened = resolve;
+    });
+    const confirmPromise = new Promise<boolean>((resolve) => {
+      resolveConfirm = resolve;
+    });
+
+    let remoteSignOutCalls = 0;
+    const manualSignOut = coordinator.signOut({
+      getPendingCount: () => openStore?.countPendingOutbox() ?? 0,
+      getStore: () => openStore,
+      storage,
+      resetWidget,
+      confirmDiscardPending: async () => {
+        promptOpened();
+        return confirmPromise;
+      },
+      signOutRemote: async () => {
+        remoteSignOutCalls += 1;
+        await handleAuthChange("SIGNED_OUT", null);
+      },
+    });
+
+    await promptReady;
+    expect(coordinator.isSignOutInFlight()).toBe(false);
+
+    await handleAuthChange("SIGNED_OUT", null);
+    expect(seenSessions).toEqual([null]);
+    expect(wipeCount).toBe(1);
+    expect(openStore.listDocuments()).toEqual([]);
+    expect(openStore.listOutbox()).toEqual([]);
+    expect(map.size).toBe(0);
+    expect(readWidget()).toEqual(SIGNED_OUT_DAILY_RECALL_WIDGET_PROPS);
+
+    resolveConfirm(false);
+    const cancelledOutcome = await manualSignOut;
+    expect(cancelledOutcome).toEqual({
+      status: "cancelled",
+      pendingCount: 1,
+      warned: true,
+    });
+    expect(remoteSignOutCalls).toBe(0);
+    expect(openStore.listDocuments()).toEqual([]);
+    expect(openStore.listOutbox()).toEqual([]);
+    expect(readWidget()).toEqual(SIGNED_OUT_DAILY_RECALL_WIDGET_PROPS);
+
+    openStore.setActiveSpaceId("space-a");
+    openStore.enqueueOutbox(
+      "pending-confirmed-path",
+      "save_url",
+      { url: "https://almetia.com/confirmed" },
+      { spaceId: "space-a" },
+    );
+    await storage.setItem("sb-almetia-auth-token", '{"access_token":"jwt-a2"}');
+    widgetTarget.updateSnapshot({
+      kind: "due",
+      dueCount: 1,
+      nextFront: "Space A confirmed card",
+      sourceTitle: "Space A Confirmed Doc",
+      deepLinkUrl: "almetia://recall",
+    });
+
+    let confirmedPromptInFlightDuringRemote = false;
+    const confirmedOutcome = await coordinator.signOut({
+      getPendingCount: () => openStore?.countPendingOutbox() ?? 0,
+      getStore: () => openStore,
+      storage,
+      resetWidget,
+      confirmDiscardPending: async () => true,
+      signOutRemote: async () => {
+        confirmedPromptInFlightDuringRemote = coordinator.isSignOutInFlight();
+        await handleAuthChange("SIGNED_OUT", null);
+      },
+    });
+
+    expect(confirmedOutcome).toEqual({
+      status: "signed_out",
+      discardedPendingCount: 1,
+      warned: true,
+    });
+    expect(confirmedPromptInFlightDuringRemote).toBe(true);
+    expect(coordinator.isSignOutInFlight()).toBe(false);
+    expect(wipeCount).toBe(1);
+    expect(openStore.listOutbox()).toEqual([]);
+    expect(map.size).toBe(0);
+    expect(readWidget()).toEqual(SIGNED_OUT_DAILY_RECALL_WIDGET_PROPS);
+
+    openStore.close();
+    openStore = null;
   });
 });

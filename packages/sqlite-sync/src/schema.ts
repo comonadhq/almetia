@@ -13,6 +13,7 @@ export const localDocuments = sqliteTable("documents", {
   fetchStatus: text("fetch_status").notNull(),
   readingProgress: real("reading_progress").notNull().default(0),
   syncSeq: integer("sync_seq").notNull(),
+  syncXid: integer("sync_xid").notNull().default(0),
   updatedAt: text("updated_at").notNull(),
   deletedAt: text("deleted_at"),
 });
@@ -25,6 +26,7 @@ export const localSnapshots = sqliteTable("document_snapshots", {
   extractedWith: text("extracted_with").notNull(),
   contentHash: text("content_hash").notNull(),
   syncSeq: integer("sync_seq").notNull(),
+  syncXid: integer("sync_xid").notNull().default(0),
   capturedAt: text("captured_at").notNull(),
   deletedAt: text("deleted_at"),
 });
@@ -39,6 +41,7 @@ export const localHighlights = sqliteTable("highlights", {
   locationStart: text("location_start"),
   contentHash: text("content_hash").notNull(),
   syncSeq: integer("sync_seq").notNull(),
+  syncXid: integer("sync_xid").notNull().default(0),
   updatedAt: text("updated_at").notNull(),
   deletedAt: text("deleted_at"),
 });
@@ -54,6 +57,7 @@ export const localRecallCards = sqliteTable("recall_cards", {
   reps: integer("reps").notNull().default(0),
   muted: integer("muted").notNull().default(0),
   syncSeq: integer("sync_seq").notNull(),
+  syncXid: integer("sync_xid").notNull().default(0),
   updatedAt: text("updated_at").notNull(),
   deletedAt: text("deleted_at"),
 });
@@ -65,6 +69,7 @@ export const localNotes = sqliteTable("notes", {
   slug: text("slug").notNull(),
   bodyMarkdown: text("body_markdown").notNull(),
   syncSeq: integer("sync_seq").notNull(),
+  syncXid: integer("sync_xid").notNull().default(0),
   updatedAt: text("updated_at").notNull(),
   deletedAt: text("deleted_at"),
 });
@@ -73,6 +78,36 @@ export const syncMeta = sqliteTable("sync_meta", {
   key: text("key").primaryKey(),
   value: text("value").notNull(),
 });
+
+export const localSyncOutbox = sqliteTable("sync_outbox", {
+  id: text("id").primaryKey(),
+  spaceId: text("space_id").notNull().default(""),
+  legacyUnowned: integer("legacy_unowned").notNull().default(0),
+  kind: text("kind").notNull(),
+  payloadJson: text("payload_json").notNull(),
+  status: text("status").notNull().default("queued"),
+  errorReason: text("error_reason"),
+  attemptCount: integer("attempt_count").notNull().default(0),
+  nextAttemptAt: text("next_attempt_at"),
+  createdAt: text("created_at").notNull(),
+});
+
+export const localAcknowledgedReviews = sqliteTable("acknowledged_reviews", {
+  cardId: text("card_id").primaryKey(),
+  spaceId: text("space_id").notNull().default(""),
+  baseSyncXid: integer("base_sync_xid").notNull().default(0),
+  baseSyncSeq: integer("base_sync_seq").notNull().default(0),
+  acknowledgedAt: text("acknowledged_at").notNull(),
+});
+
+export const SyncCursorSchema = z.object({
+  xid: z.number().int().nonnegative(),
+  seq: z.number().int().nonnegative(),
+});
+export type SyncCursor = z.infer<typeof SyncCursorSchema>;
+
+export const OutboxStatusSchema = z.enum(["queued", "failed"]);
+export type OutboxStatus = z.infer<typeof OutboxStatusSchema>;
 
 export const SyncDocumentSchema = z.object({
   id: z.string(),
@@ -86,6 +121,7 @@ export const SyncDocumentSchema = z.object({
   fetchStatus: z.string(),
   readingProgress: z.number(),
   syncSeq: z.number().int().nonnegative(),
+  syncXid: z.number().int().nonnegative().default(0),
   updatedAt: z.string(),
   deletedAt: z.string().nullable(),
 });
@@ -98,6 +134,7 @@ export const SyncSnapshotSchema = z.object({
   extractedWith: z.string(),
   contentHash: z.string(),
   syncSeq: z.number().int().nonnegative(),
+  syncXid: z.number().int().nonnegative().default(0),
   capturedAt: z.string(),
   deletedAt: z.string().nullable(),
 });
@@ -112,6 +149,7 @@ export const SyncHighlightSchema = z.object({
   locationStart: z.string().nullable(),
   contentHash: z.string(),
   syncSeq: z.number().int().nonnegative(),
+  syncXid: z.number().int().nonnegative().default(0),
   updatedAt: z.string(),
   deletedAt: z.string().nullable(),
 });
@@ -127,6 +165,7 @@ export const SyncRecallCardSchema = z.object({
   reps: z.number().int().nonnegative(),
   muted: z.boolean(),
   syncSeq: z.number().int().nonnegative(),
+  syncXid: z.number().int().nonnegative().default(0),
   updatedAt: z.string(),
   deletedAt: z.string().nullable(),
 });
@@ -138,12 +177,15 @@ export const SyncNoteSchema = z.object({
   slug: z.string(),
   bodyMarkdown: z.string(),
   syncSeq: z.number().int().nonnegative(),
+  syncXid: z.number().int().nonnegative().default(0),
   updatedAt: z.string(),
   deletedAt: z.string().nullable(),
 });
 
 export const SyncDeltaPayloadSchema = z.object({
   cursorSeq: z.number().int().nonnegative(),
+  cursorXid: z.number().int().nonnegative().default(0),
+  nextCursor: SyncCursorSchema.optional(),
   hasMore: z.boolean(),
   documents: z.array(SyncDocumentSchema),
   snapshots: z.array(SyncSnapshotSchema),
@@ -151,9 +193,10 @@ export const SyncDeltaPayloadSchema = z.object({
   recallCards: z.array(SyncRecallCardSchema),
   notes: z.array(SyncNoteSchema),
 });
-export type SyncDeltaPayload = z.infer<typeof SyncDeltaPayloadSchema>;
+export type SyncDeltaPayload = z.input<typeof SyncDeltaPayloadSchema>;
+export type ParsedSyncDeltaPayload = z.infer<typeof SyncDeltaPayloadSchema>;
 
-export const LOCAL_SQLITE_DDL = `
+export const LOCAL_SQLITE_TABLES_DDL = `
 create table if not exists documents (
   id text primary key,
   space_id text not null,
@@ -166,10 +209,10 @@ create table if not exists documents (
   fetch_status text not null,
   reading_progress real not null default 0,
   sync_seq integer not null,
+  sync_xid integer not null default 0,
   updated_at text not null,
   deleted_at text
 );
-create index if not exists documents_space_seq_idx on documents (space_id, sync_seq);
 
 create table if not exists document_snapshots (
   id text primary key,
@@ -179,6 +222,7 @@ create table if not exists document_snapshots (
   extracted_with text not null,
   content_hash text not null,
   sync_seq integer not null,
+  sync_xid integer not null default 0,
   captured_at text not null,
   deleted_at text
 );
@@ -193,10 +237,10 @@ create table if not exists highlights (
   location_start text,
   content_hash text not null,
   sync_seq integer not null,
+  sync_xid integer not null default 0,
   updated_at text not null,
   deleted_at text
 );
-create index if not exists highlights_doc_idx on highlights (document_id);
 
 create table if not exists recall_cards (
   id text primary key,
@@ -209,6 +253,7 @@ create table if not exists recall_cards (
   reps integer not null default 0,
   muted integer not null default 0,
   sync_seq integer not null,
+  sync_xid integer not null default 0,
   updated_at text not null,
   deleted_at text
 );
@@ -220,6 +265,7 @@ create table if not exists notes (
   slug text not null,
   body_markdown text not null,
   sync_seq integer not null,
+  sync_xid integer not null default 0,
   updated_at text not null,
   deleted_at text
 );
@@ -231,8 +277,31 @@ create table if not exists sync_meta (
 
 create table if not exists sync_outbox (
   id text primary key,
+  space_id text not null default '',
+  legacy_unowned integer not null default 0,
   kind text not null,
   payload_json text not null,
+  status text not null default 'queued',
+  error_reason text,
+  attempt_count integer not null default 0,
+  next_attempt_at text,
   created_at text not null
 );
+
+create table if not exists acknowledged_reviews (
+  card_id text primary key,
+  space_id text not null default '',
+  base_sync_xid integer not null default 0,
+  base_sync_seq integer not null default 0,
+  acknowledged_at text not null
+);
 `;
+
+export const LOCAL_SQLITE_INDEXES_DDL = `
+create index if not exists documents_space_seq_idx on documents (space_id, sync_seq);
+create index if not exists documents_space_xid_seq_idx on documents (space_id, sync_xid, sync_seq);
+create index if not exists highlights_doc_idx on highlights (document_id);
+create index if not exists sync_outbox_space_status_idx on sync_outbox (space_id, status, created_at);
+`;
+
+export const LOCAL_SQLITE_DDL = `${LOCAL_SQLITE_TABLES_DDL}\n${LOCAL_SQLITE_INDEXES_DDL}`;

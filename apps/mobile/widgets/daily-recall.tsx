@@ -13,6 +13,7 @@ import {
 import { createWidget, type WidgetEnvironment } from "expo-widgets";
 import { PlatformColor } from "react-native";
 import {
+  clearDailyRecallWidget,
   type DailyRecallWidgetProps,
   EMPTY_DAILY_RECALL_WIDGET_PROPS,
 } from "../src/lib/widget-props";
@@ -101,3 +102,7 @@ export const dailyRecallWidget = createWidget(
   DailyRecallLayout,
   EMPTY_DAILY_RECALL_WIDGET_PROPS,
 );
+
+export function resetDailyRecallWidget(): void {
+  clearDailyRecallWidget(dailyRecallWidget);
+}

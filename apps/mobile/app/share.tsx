@@ -8,10 +8,7 @@ import {
   Text,
   TextInput,
 } from "react-native";
-import {
-  DEFAULT_MOBILE_API_URL,
-  getMobileAccessToken,
-} from "@/lib/auth/supabase";
+import { DEFAULT_MOBILE_API_URL, getMobileSession } from "@/lib/auth/supabase";
 import { getMobileSpaceStore } from "@/lib/local-db";
 import { captureSharedLink, extractShareIntentText } from "@/lib/share-capture";
 
@@ -34,21 +31,40 @@ export default function ShareExtensionScreen() {
 
   async function handleSave() {
     try {
-      const authToken = await getMobileAccessToken();
+      const session = await getMobileSession();
+      const authToken = session?.access_token ?? "";
+      const userId = session?.user.id ?? null;
       const result = await captureSharedLink({
         rawText: text,
         store: getMobileSpaceStore(),
         apiBaseUrl: DEFAULT_MOBILE_API_URL,
         authToken,
+        userId,
       });
-      if (hasShareIntent) {
+      if (hasShareIntent && result.mode !== "space_switch_required") {
         resetShareIntent();
       }
-      setStatus(
-        result.mode === "uploaded"
-          ? `Saved ${result.url}`
-          : `Queued offline: ${result.url}`,
-      );
+      switch (result.mode) {
+        case "uploaded":
+          setStatus(`Saved ${result.url}`);
+          break;
+        case "sign_in_required":
+          setStatus(`Sign in to sync: ${result.url}`);
+          break;
+        case "space_switch_required":
+          setStatus(result.reason);
+          break;
+        case "failed":
+          setStatus(`Failed to save: ${result.reason}`);
+          break;
+        case "queued_offline":
+          setStatus(`Queued offline: ${result.url}`);
+          break;
+        default: {
+          const unhandled: never = result;
+          return unhandled;
+        }
+      }
     } catch (err) {
       setStatus(err instanceof Error ? err.message : "Could not capture URL");
     }

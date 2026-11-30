@@ -5,6 +5,7 @@
   "type": "module",
   "main": "expo-router/entry",
   "exports": {
+    "./auth": "./src/lib/auth/sign-out.ts",
     "./share": "./src/lib/share-capture.ts",
     "./sync": "./src/lib/mobile-sync.ts",
     "./widget-props": "./src/lib/widget-props.ts"

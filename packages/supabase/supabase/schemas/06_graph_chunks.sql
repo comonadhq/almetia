@@ -7,6 +7,7 @@ create table public.knowledge_links (
   to_id uuid not null,
   relation text not null,
   sync_seq bigint not null default util.next_sync_seq(),
+  sync_xid bigint not null default (pg_current_xact_id()::text::bigint),
   created_at timestamptz not null default now(),
   deleted_at timestamptz,
   constraint knowledge_links_pkey primary key (id),
@@ -19,6 +20,7 @@ create table public.knowledge_links (
 create index knowledge_links_space_from_idx on public.knowledge_links (space_id, from_type, from_id) where deleted_at is null;
 create index knowledge_links_space_to_idx on public.knowledge_links (space_id, to_type, to_id) where deleted_at is null;
 create index knowledge_links_space_sync_idx on public.knowledge_links (space_id, sync_seq);
+create index knowledge_links_space_sync_xid_idx on public.knowledge_links (space_id, sync_xid, sync_seq);
 
 alter table public.knowledge_links enable row level security;
 alter table public.knowledge_links force row level security;

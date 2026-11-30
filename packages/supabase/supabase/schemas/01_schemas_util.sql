@@ -66,6 +66,7 @@ set search_path = ''
 as $$
 begin
   new.sync_seq := nextval('util.sync_seq_counter');
+  new.sync_xid := pg_current_xact_id()::text::bigint;
   return new;
 end;
 $$;

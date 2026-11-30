@@ -1,10 +1,16 @@
 import { z } from "zod";
-import type { SqliteDriver } from "./expo-driver";
+import type { SqliteDriver, SqliteParam } from "./expo-driver";
 import {
-  LOCAL_SQLITE_DDL,
+  LOCAL_SQLITE_INDEXES_DDL,
+  LOCAL_SQLITE_TABLES_DDL,
+  type OutboxStatus,
+  OutboxStatusSchema,
+  type SyncCursor,
   type SyncDeltaPayload,
   SyncDeltaPayloadSchema,
 } from "./schema";
+
+export type { SyncCursor };
 
 const LocalDocRowSchema = z.object({
   id: z.string(),
@@ -54,14 +60,52 @@ export type OutboxKind = "save_url" | "create_highlight" | "submit_review";
 
 const OutboxRowSchema = z.object({
   id: z.string(),
+  space_id: z.string(),
   kind: z.enum(["save_url", "create_highlight", "submit_review"]),
   payload_json: z.string(),
+  status: OutboxStatusSchema,
+  error_reason: z.string().nullable(),
+  attempt_count: z.number().int().nonnegative(),
+  next_attempt_at: z.string().nullable(),
   created_at: z.string(),
 });
 export type OutboxItem = z.infer<typeof OutboxRowSchema>;
 
 const MetaRowSchema = z.object({ value: z.string() });
 const CountRowSchema = z.object({ count: z.number() });
+const TableInfoRowSchema = z.object({ name: z.string() });
+const SpaceIdRowSchema = z.object({ space_id: z.string() });
+const PayloadJsonRowSchema = z.object({ payload_json: z.string() });
+const ReviewOutboxPayloadSchema = z.object({ cardId: z.string().min(1) });
+const CardIdRowSchema = z.object({ card_id: z.string() });
+const CardCursorRowSchema = z.object({
+  sync_xid: z.number(),
+  sync_seq: z.number(),
+});
+const AcknowledgedReviewCursorRowSchema = z.object({
+  base_sync_xid: z.number(),
+  base_sync_seq: z.number(),
+});
+
+export interface AcknowledgedRecallCardUpdate {
+  readonly dueAt?: string;
+  readonly reps?: number;
+  readonly mode?: string;
+}
+
+export interface AcknowledgeReviewOutboxItemParams {
+  readonly outboxId: string;
+  readonly cardId: string;
+  readonly spaceId: string;
+  readonly acknowledgedAtIso: string;
+  readonly cardUpdate?: AcknowledgedRecallCardUpdate;
+}
+
+export type CachedSpaceState =
+  | { readonly kind: "empty" }
+  | { readonly kind: "assigned"; readonly spaceId: string }
+  | { readonly kind: "ambiguous"; readonly spaceIds: readonly string[] }
+  | { readonly kind: "unowned_data" };
 
 export interface SyncCursorState {
   readonly cursorSeq: number;
@@ -70,9 +114,69 @@ export interface SyncCursorState {
   readonly notesCount: number;
 }
 
+export interface SyncState {
+  readonly cursor: SyncCursor;
+  readonly activeSpaceId: string | null;
+  readonly documentsCount: number;
+  readonly highlightsCount: number;
+  readonly notesCount: number;
+}
+
+export interface Pull {
+  readonly cursor: SyncCursor;
+  readonly limit: number;
+}
+
+export interface PageApplied {
+  readonly cursor: SyncCursor;
+  readonly hasMore: boolean;
+  readonly stats: SyncCursorState;
+}
+
+export interface EnqueueOutboxOptions {
+  readonly spaceId?: string;
+  readonly createdAtIso?: string;
+}
+
+export interface ListOutboxFilter {
+  readonly spaceId?: string;
+  readonly status?: OutboxStatus;
+  readonly dueBeforeIso?: string;
+}
+
+export interface LocalTableCounts {
+  readonly documents: number;
+  readonly documentSnapshots: number;
+  readonly highlights: number;
+  readonly recallCards: number;
+  readonly notes: number;
+  readonly syncMeta: number;
+  readonly syncOutbox: number;
+}
+
+export function compareSyncCursor(left: SyncCursor, right: SyncCursor): number {
+  if (left.xid !== right.xid) {
+    return left.xid < right.xid ? -1 : 1;
+  }
+  if (left.seq !== right.seq) {
+    return left.seq < right.seq ? -1 : 1;
+  }
+  return 0;
+}
+
 export interface LocalSpaceStore {
   readonly initSchema: () => void;
   readonly getCursor: () => number;
+  readonly getSyncCursor: () => SyncCursor;
+  readonly getSyncState: () => SyncState;
+  readonly getActiveSpaceId: () => string | null;
+  readonly getVerifiedUserId: () => string | null;
+  readonly resolveCachedSpace: () => CachedSpaceState;
+  readonly setActiveSpaceId: (spaceId: string) => void;
+  readonly setActiveSpaceOwner: (spaceId: string, userId: string) => void;
+  readonly clearVerifiedUserId: () => void;
+  readonly assignUnassignedOutboxSpace: (spaceId: string) => void;
+  readonly getTableRowCounts: () => LocalTableCounts;
   readonly applyDelta: (payload: SyncDeltaPayload) => SyncCursorState;
   readonly listDocuments: () => readonly z.infer<typeof LocalDocRowSchema>[];
   readonly getLatestSnapshot: (
@@ -90,28 +194,281 @@ export interface LocalSpaceStore {
     id: string,
     kind: OutboxKind,
     payload: Record<string, unknown>,
-    createdAtIso?: string,
+    options?: EnqueueOutboxOptions,
   ) => void;
-  readonly listOutbox: () => readonly OutboxItem[];
+  readonly listOutbox: (filter?: ListOutboxFilter) => readonly OutboxItem[];
+  readonly getOutboxItem: (id: string) => OutboxItem | null;
+  readonly markFailed: (id: string, reason: string) => void;
+  readonly scheduleRetry: (
+    id: string,
+    nextAttemptAtIso: string,
+    reason?: string,
+  ) => void;
+  readonly retry: (id: string) => void;
+  readonly discard: (id: string) => void;
   readonly deleteOutboxItem: (id: string) => void;
+  readonly acknowledgeReviewOutboxItem: (
+    params: AcknowledgeReviewOutboxItemParams,
+  ) => void;
+  readonly countPendingOutbox: (spaceId?: string) => number;
+  readonly wipe: () => void;
   readonly getStats: () => SyncCursorState;
   readonly close: () => void;
 }
 
+export function markFailed(
+  store: LocalSpaceStore,
+  id: string,
+  reason: string,
+): void {
+  store.markFailed(id, reason);
+}
+
+export function wipe(store: LocalSpaceStore): void {
+  store.wipe();
+}
+
+const SYNCED_TABLES = [
+  "documents",
+  "document_snapshots",
+  "highlights",
+  "recall_cards",
+  "notes",
+] as const;
+
+const OUTBOX_MIGRATION_COLUMNS: readonly {
+  readonly name: string;
+  readonly ddl: string;
+}[] = [
+  { name: "space_id", ddl: "text not null default ''" },
+  { name: "legacy_unowned", ddl: "integer not null default 1" },
+  { name: "status", ddl: "text not null default 'queued'" },
+  { name: "error_reason", ddl: "text" },
+  { name: "attempt_count", ddl: "integer not null default 0" },
+  { name: "next_attempt_at", ddl: "text" },
+];
+
 export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
-  function initSchema(): void {
-    driver.exec(LOCAL_SQLITE_DDL);
+  function readTableColumns(table: string): Set<string> {
+    const rows = driver.all(`pragma table_info(${table})`);
+    return new Set(rows.map((row) => TableInfoRowSchema.parse(row).name));
   }
 
-  function getCursor(): number {
+  function initSchema(): void {
+    driver.transaction(() => {
+      driver.exec(LOCAL_SQLITE_TABLES_DDL);
+      for (const table of SYNCED_TABLES) {
+        const cols = readTableColumns(table);
+        if (!cols.has("sync_xid")) {
+          driver.exec(
+            `alter table ${table} add column sync_xid integer not null default 0`,
+          );
+        }
+      }
+      const outboxCols = readTableColumns("sync_outbox");
+      const hadSpaceIdColumn = outboxCols.has("space_id");
+      const hadLegacyUnownedColumn = outboxCols.has("legacy_unowned");
+      for (const col of OUTBOX_MIGRATION_COLUMNS) {
+        if (!outboxCols.has(col.name)) {
+          driver.exec(
+            `alter table sync_outbox add column ${col.name} ${col.ddl}`,
+          );
+        }
+      }
+      if (!hadSpaceIdColumn) {
+        driver.run(
+          "update sync_outbox set legacy_unowned = 1 where space_id = '' or space_id is null",
+        );
+      }
+      if (!hadLegacyUnownedColumn) {
+        driver.run(
+          "update sync_outbox set legacy_unowned = 0 where space_id is not null and space_id <> ''",
+        );
+      }
+      driver.run(
+        "update sync_outbox set legacy_unowned = 1, space_id = '' where space_id is null",
+      );
+      driver.exec(LOCAL_SQLITE_INDEXES_DDL);
+      resolveCachedSpace();
+    });
+  }
+
+  function readMetaNumber(key: string): number {
     const rows = driver.all(
-      "select value from sync_meta where key = 'cursor_seq' limit 1",
+      "select value from sync_meta where key = ? limit 1",
+      [key],
     );
     const first = rows[0];
     if (first === undefined) return 0;
     const parsed = MetaRowSchema.parse(first);
     const n = Number(parsed.value);
     return Number.isFinite(n) && n >= 0 ? n : 0;
+  }
+
+  function writeMeta(key: string, value: string): void {
+    driver.run(
+      `insert into sync_meta (key, value) values (?, ?)
+       on conflict(key) do update set value = excluded.value`,
+      [key, value],
+    );
+  }
+
+  function getCursor(): number {
+    return readMetaNumber("cursor_seq");
+  }
+
+  function getSyncCursor(): SyncCursor {
+    return {
+      xid: readMetaNumber("cursor_xid"),
+      seq: readMetaNumber("cursor_seq"),
+    };
+  }
+
+  function getActiveSpaceId(): string | null {
+    const rows = driver.all(
+      "select value from sync_meta where key = 'active_space_id' limit 1",
+    );
+    const first = rows[0];
+    if (first === undefined) return null;
+    const value = MetaRowSchema.parse(first).value;
+    return value.length > 0 ? value : null;
+  }
+
+  function getVerifiedUserId(): string | null {
+    const rows = driver.all(
+      "select value from sync_meta where key = 'active_user_id' limit 1",
+    );
+    const first = rows[0];
+    if (first === undefined) return null;
+    const value = MetaRowSchema.parse(first).value;
+    return value.length > 0 ? value : null;
+  }
+
+  function clearVerifiedUserId(): void {
+    driver.run("delete from sync_meta where key = 'active_user_id'");
+  }
+
+  function resolveCachedSpace(): CachedSpaceState {
+    const existing = getActiveSpaceId();
+    if (existing !== null) {
+      return { kind: "assigned", spaceId: existing };
+    }
+
+    const discoveredSpaceIds = new Set<string>();
+    let hasEmptySyncedRow = false;
+
+    for (const table of SYNCED_TABLES) {
+      const rows = driver.all(`select distinct space_id from ${table}`);
+      for (const row of rows) {
+        const spaceId = SpaceIdRowSchema.parse(row).space_id;
+        if (spaceId.length === 0) {
+          hasEmptySyncedRow = true;
+        } else {
+          discoveredSpaceIds.add(spaceId);
+        }
+      }
+    }
+
+    const outboxRows = driver.all(
+      "select distinct space_id from sync_outbox where space_id is not null and space_id <> ''",
+    );
+    for (const row of outboxRows) {
+      discoveredSpaceIds.add(SpaceIdRowSchema.parse(row).space_id);
+    }
+
+    const ackRows = driver.all(
+      "select distinct space_id from acknowledged_reviews where space_id is not null and space_id <> ''",
+    );
+    for (const row of ackRows) {
+      discoveredSpaceIds.add(SpaceIdRowSchema.parse(row).space_id);
+    }
+
+    if (hasEmptySyncedRow) {
+      return { kind: "unowned_data" };
+    }
+
+    if (discoveredSpaceIds.size > 1) {
+      return {
+        kind: "ambiguous",
+        spaceIds: Array.from(discoveredSpaceIds).sort(),
+      };
+    }
+
+    const [onlySpaceId] = Array.from(discoveredSpaceIds);
+    if (onlySpaceId !== undefined) {
+      writeMeta("active_space_id", onlySpaceId);
+      clearVerifiedUserId();
+      return { kind: "assigned", spaceId: onlySpaceId };
+    }
+
+    const cursor = getSyncCursor();
+    if (cursor.xid > 0 || cursor.seq > 0) {
+      return { kind: "unowned_data" };
+    }
+
+    const unownedOutboxRows = driver.all(
+      "select count(*) as count from sync_outbox where legacy_unowned = 1 or space_id is null",
+    );
+    const unownedOutboxFirst = unownedOutboxRows[0];
+    if (
+      unownedOutboxFirst !== undefined &&
+      CountRowSchema.parse(unownedOutboxFirst).count > 0
+    ) {
+      return { kind: "unowned_data" };
+    }
+
+    return { kind: "empty" };
+  }
+
+  function assignUnassignedOutboxSpace(spaceId: string): void {
+    if (spaceId.length === 0) return;
+    driver.run(
+      "update sync_outbox set space_id = ? where space_id = '' and legacy_unowned = 0",
+      [spaceId],
+    );
+  }
+
+  function setActiveSpaceId(spaceId: string): void {
+    const previousActiveSpaceId = getActiveSpaceId();
+    writeMeta("active_space_id", spaceId);
+    if (previousActiveSpaceId !== spaceId) {
+      clearVerifiedUserId();
+    }
+    assignUnassignedOutboxSpace(spaceId);
+    if (previousActiveSpaceId === spaceId && spaceId.length > 0) {
+      driver.run(
+        "update sync_outbox set space_id = ?, legacy_unowned = 0 where (space_id = '' or space_id is null) and legacy_unowned = 1",
+        [spaceId],
+      );
+    }
+  }
+
+  function setActiveSpaceOwner(spaceId: string, userId: string): void {
+    if (spaceId.length === 0 || userId.length === 0) {
+      return;
+    }
+    driver.transaction(() => {
+      const currentSpaceId = getActiveSpaceId();
+      if (currentSpaceId !== null && currentSpaceId !== spaceId) {
+        return;
+      }
+      const currentUserId = getVerifiedUserId();
+      if (currentUserId !== null && currentUserId !== userId) {
+        return;
+      }
+      if (currentSpaceId === null) {
+        const cachedSpace = resolveCachedSpace();
+        if (
+          cachedSpace.kind === "ambiguous" ||
+          cachedSpace.kind === "unowned_data" ||
+          (cachedSpace.kind === "assigned" && cachedSpace.spaceId !== spaceId)
+        ) {
+          return;
+        }
+        setActiveSpaceId(spaceId);
+      }
+      writeMeta("active_user_id", userId);
+    });
   }
 
   function countTable(table: "documents" | "highlights" | "notes"): number {
@@ -123,6 +480,34 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
     return CountRowSchema.parse(first).count;
   }
 
+  function countAllRows(
+    table:
+      | "documents"
+      | "document_snapshots"
+      | "highlights"
+      | "recall_cards"
+      | "notes"
+      | "sync_meta"
+      | "sync_outbox",
+  ): number {
+    const rows = driver.all(`select count(*) as count from ${table}`);
+    const first = rows[0];
+    if (first === undefined) return 0;
+    return CountRowSchema.parse(first).count;
+  }
+
+  function getTableRowCounts(): LocalTableCounts {
+    return {
+      documents: countAllRows("documents"),
+      documentSnapshots: countAllRows("document_snapshots"),
+      highlights: countAllRows("highlights"),
+      recallCards: countAllRows("recall_cards"),
+      notes: countAllRows("notes"),
+      syncMeta: countAllRows("sync_meta"),
+      syncOutbox: countAllRows("sync_outbox"),
+    };
+  }
+
   function getStats(): SyncCursorState {
     return {
       cursorSeq: getCursor(),
@@ -132,16 +517,30 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
     };
   }
 
+  function getSyncState(): SyncState {
+    const stats = getStats();
+    return {
+      cursor: getSyncCursor(),
+      activeSpaceId: getActiveSpaceId(),
+      documentsCount: stats.documentsCount,
+      highlightsCount: stats.highlightsCount,
+      notesCount: stats.notesCount,
+    };
+  }
+
   function applyDelta(rawPayload: SyncDeltaPayload): SyncCursorState {
     const payload = SyncDeltaPayloadSchema.parse(rawPayload);
     return driver.transaction(() => {
+      let observedSpaceId: string | null = null;
+
       for (const doc of payload.documents) {
+        observedSpaceId ??= doc.spaceId;
         driver.run(
           `insert into documents (
             id, space_id, kind, title, author, canonical_url,
             reading_status, brain_status, fetch_status, reading_progress,
-            sync_seq, updated_at, deleted_at
-          ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            sync_seq, sync_xid, updated_at, deleted_at
+          ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           on conflict(id) do update set
             title = excluded.title,
             author = excluded.author,
@@ -151,9 +550,11 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
             fetch_status = excluded.fetch_status,
             reading_progress = excluded.reading_progress,
             sync_seq = excluded.sync_seq,
+            sync_xid = excluded.sync_xid,
             updated_at = excluded.updated_at,
             deleted_at = excluded.deleted_at
-          where excluded.sync_seq >= documents.sync_seq`,
+          where excluded.sync_xid > documents.sync_xid
+             or (excluded.sync_xid = documents.sync_xid and excluded.sync_seq >= documents.sync_seq)`,
           [
             doc.id,
             doc.spaceId,
@@ -166,6 +567,7 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
             doc.fetchStatus,
             doc.readingProgress,
             doc.syncSeq,
+            doc.syncXid,
             doc.updatedAt,
             doc.deletedAt,
           ],
@@ -173,16 +575,19 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
       }
 
       for (const snap of payload.snapshots) {
+        observedSpaceId ??= snap.spaceId;
         driver.run(
           `insert into document_snapshots (
             id, space_id, document_id, markdown_content, extracted_with,
-            content_hash, sync_seq, captured_at, deleted_at
-          ) values (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            content_hash, sync_seq, sync_xid, captured_at, deleted_at
+          ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           on conflict(id) do update set
             markdown_content = excluded.markdown_content,
             sync_seq = excluded.sync_seq,
+            sync_xid = excluded.sync_xid,
             deleted_at = excluded.deleted_at
-          where excluded.sync_seq >= document_snapshots.sync_seq`,
+          where excluded.sync_xid > document_snapshots.sync_xid
+             or (excluded.sync_xid = document_snapshots.sync_xid and excluded.sync_seq >= document_snapshots.sync_seq)`,
           [
             snap.id,
             snap.spaceId,
@@ -191,6 +596,7 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
             snap.extractedWith,
             snap.contentHash,
             snap.syncSeq,
+            snap.syncXid,
             snap.capturedAt,
             snap.deletedAt,
           ],
@@ -198,19 +604,22 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
       }
 
       for (const hl of payload.highlights) {
+        observedSpaceId ??= hl.spaceId;
         driver.run(
           `insert into highlights (
             id, space_id, document_id, text, note, color,
-            location_start, content_hash, sync_seq, updated_at, deleted_at
-          ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            location_start, content_hash, sync_seq, sync_xid, updated_at, deleted_at
+          ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           on conflict(id) do update set
             text = excluded.text,
             note = excluded.note,
             color = excluded.color,
             sync_seq = excluded.sync_seq,
+            sync_xid = excluded.sync_xid,
             updated_at = excluded.updated_at,
             deleted_at = excluded.deleted_at
-          where excluded.sync_seq >= highlights.sync_seq`,
+          where excluded.sync_xid > highlights.sync_xid
+             or (excluded.sync_xid = highlights.sync_xid and excluded.sync_seq >= highlights.sync_seq)`,
           [
             hl.id,
             hl.spaceId,
@@ -221,6 +630,7 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
             hl.locationStart,
             hl.contentHash,
             hl.syncSeq,
+            hl.syncXid,
             hl.updatedAt,
             hl.deletedAt,
           ],
@@ -228,11 +638,12 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
       }
 
       for (const card of payload.recallCards) {
+        observedSpaceId ??= card.spaceId;
         driver.run(
           `insert into recall_cards (
             id, space_id, highlight_id, mode, front, back,
-            due_at, reps, muted, sync_seq, updated_at, deleted_at
-          ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            due_at, reps, muted, sync_seq, sync_xid, updated_at, deleted_at
+          ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           on conflict(id) do update set
             mode = excluded.mode,
             front = excluded.front,
@@ -241,9 +652,11 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
             reps = excluded.reps,
             muted = excluded.muted,
             sync_seq = excluded.sync_seq,
+            sync_xid = excluded.sync_xid,
             updated_at = excluded.updated_at,
             deleted_at = excluded.deleted_at
-          where excluded.sync_seq >= recall_cards.sync_seq`,
+          where excluded.sync_xid > recall_cards.sync_xid
+             or (excluded.sync_xid = recall_cards.sync_xid and excluded.sync_seq >= recall_cards.sync_seq)`,
           [
             card.id,
             card.spaceId,
@@ -255,25 +668,47 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
             card.reps,
             card.muted ? 1 : 0,
             card.syncSeq,
+            card.syncXid,
             card.updatedAt,
             card.deletedAt,
           ],
         );
+        const ackRows = driver.all(
+          "select base_sync_xid, base_sync_seq from acknowledged_reviews where card_id = ? limit 1",
+          [card.id],
+        );
+        const ackFirst = ackRows[0];
+        if (ackFirst !== undefined) {
+          const ackCursor = AcknowledgedReviewCursorRowSchema.parse(ackFirst);
+          const isNewerServerCard =
+            compareSyncCursor(
+              { xid: card.syncXid, seq: card.syncSeq },
+              { xid: ackCursor.base_sync_xid, seq: ackCursor.base_sync_seq },
+            ) > 0;
+          if (isNewerServerCard) {
+            driver.run("delete from acknowledged_reviews where card_id = ?", [
+              card.id,
+            ]);
+          }
+        }
       }
 
       for (const note of payload.notes) {
+        observedSpaceId ??= note.spaceId;
         driver.run(
           `insert into notes (
             id, space_id, title, slug, body_markdown,
-            sync_seq, updated_at, deleted_at
-          ) values (?, ?, ?, ?, ?, ?, ?, ?)
+            sync_seq, sync_xid, updated_at, deleted_at
+          ) values (?, ?, ?, ?, ?, ?, ?, ?, ?)
           on conflict(id) do update set
             title = excluded.title,
             body_markdown = excluded.body_markdown,
             sync_seq = excluded.sync_seq,
+            sync_xid = excluded.sync_xid,
             updated_at = excluded.updated_at,
             deleted_at = excluded.deleted_at
-          where excluded.sync_seq >= notes.sync_seq`,
+          where excluded.sync_xid > notes.sync_xid
+             or (excluded.sync_xid = notes.sync_xid and excluded.sync_seq >= notes.sync_seq)`,
           [
             note.id,
             note.spaceId,
@@ -281,26 +716,99 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
             note.slug,
             note.bodyMarkdown,
             note.syncSeq,
+            note.syncXid,
             note.updatedAt,
             note.deletedAt,
           ],
         );
       }
 
-      const nextCursor = Math.max(getCursor(), payload.cursorSeq);
-      driver.run(
-        `insert into sync_meta (key, value) values ('cursor_seq', ?)
-         on conflict(key) do update set value = excluded.value`,
-        [String(nextCursor)],
-      );
+      if (observedSpaceId !== null && getActiveSpaceId() === null) {
+        setActiveSpaceId(observedSpaceId);
+      }
+
+      const currentCursor = getSyncCursor();
+      const incomingCursor: SyncCursor = payload.nextCursor ?? {
+        xid: payload.cursorXid,
+        seq: payload.cursorSeq,
+      };
+      const nextCursor =
+        compareSyncCursor(incomingCursor, currentCursor) > 0
+          ? incomingCursor
+          : currentCursor;
+      writeMeta("cursor_xid", String(nextCursor.xid));
+      writeMeta("cursor_seq", String(nextCursor.seq));
 
       return getStats();
     });
   }
 
+  function readSuppressedReviewCardIds(): ReadonlySet<string> {
+    const activeSpaceId = getActiveSpaceId();
+    const rows =
+      activeSpaceId !== null
+        ? driver.all(
+            `select payload_json
+             from sync_outbox
+             where kind = 'submit_review'
+               and status in ('queued', 'failed')
+               and legacy_unowned = 0
+               and (space_id = ? or space_id = '')`,
+            [activeSpaceId],
+          )
+        : driver.all(
+            `select payload_json
+             from sync_outbox
+             where kind = 'submit_review'
+               and status in ('queued', 'failed')
+               and legacy_unowned = 0`,
+          );
+    const cardIds = new Set<string>();
+    for (const row of rows) {
+      const parsedRow = PayloadJsonRowSchema.safeParse(row);
+      if (!parsedRow.success) continue;
+      try {
+        const parsedPayload = ReviewOutboxPayloadSchema.safeParse(
+          JSON.parse(parsedRow.data.payload_json),
+        );
+        if (parsedPayload.success) {
+          cardIds.add(parsedPayload.data.cardId);
+        }
+      } catch {
+        continue;
+      }
+    }
+    const ackRows =
+      activeSpaceId !== null
+        ? driver.all(
+            `select card_id
+             from acknowledged_reviews
+             where space_id = ? or space_id = ''`,
+            [activeSpaceId],
+          )
+        : driver.all("select card_id from acknowledged_reviews");
+    for (const row of ackRows) {
+      const parsedRow = CardIdRowSchema.safeParse(row);
+      if (parsedRow.success) {
+        cardIds.add(parsedRow.data.card_id);
+      }
+    }
+    return cardIds;
+  }
+
   return {
     initSchema,
     getCursor,
+    getSyncCursor,
+    getSyncState,
+    getActiveSpaceId,
+    getVerifiedUserId,
+    resolveCachedSpace,
+    setActiveSpaceId,
+    setActiveSpaceOwner,
+    clearVerifiedUserId,
+    assignUnassignedOutboxSpace,
+    getTableRowCounts,
     applyDelta,
     listDocuments() {
       return driver
@@ -337,7 +845,11 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
       return rows.map((row) => LocalHighlightRowSchema.parse(row));
     },
     listDueRecallCards(nowIso = new Date().toISOString(), limit = 15) {
-      return driver
+      if (limit <= 0) {
+        return [];
+      }
+      const suppressedCardIds = readSuppressedReviewCardIds();
+      const rows = driver
         .all(
           `select
              rc.id, rc.highlight_id, rc.mode, rc.front, rc.back, rc.due_at, rc.reps,
@@ -351,9 +863,15 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
              and (d.id is null or d.brain_status = 'evergreen')
            order by rc.due_at asc
            limit ?`,
-          [nowIso, limit],
+          [nowIso, limit + suppressedCardIds.size],
         )
         .map((row) => LocalRecallCardRowSchema.parse(row));
+      if (suppressedCardIds.size === 0) {
+        return rows;
+      }
+      return rows
+        .filter((row) => !suppressedCardIds.has(row.id))
+        .slice(0, limit);
     },
     listNotes() {
       return driver
@@ -363,23 +881,171 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
         )
         .map((row) => LocalNoteRowSchema.parse(row));
     },
-    enqueueOutbox(id, kind, payload, createdAtIso = new Date().toISOString()) {
+    enqueueOutbox(id, kind, payload, options) {
+      const spaceId = options?.spaceId ?? getActiveSpaceId() ?? "";
+      const createdAtIso = options?.createdAtIso ?? new Date().toISOString();
       driver.run(
-        `insert or ignore into sync_outbox (id, kind, payload_json, created_at)
-         values (?, ?, ?, ?)`,
-        [id, kind, JSON.stringify(payload), createdAtIso],
+        `insert or ignore into sync_outbox (
+           id, space_id, legacy_unowned, kind, payload_json, status, error_reason,
+           attempt_count, next_attempt_at, created_at
+         ) values (?, ?, 0, ?, ?, 'queued', null, 0, null, ?)`,
+        [id, spaceId, kind, JSON.stringify(payload), createdAtIso],
       );
     },
-    listOutbox() {
+    listOutbox(filter) {
+      const clauses: string[] = [];
+      const params: SqliteParam[] = [];
+      if (filter?.spaceId !== undefined) {
+        clauses.push("space_id = ? and legacy_unowned = 0");
+        params.push(filter.spaceId);
+      }
+      if (filter?.status !== undefined) {
+        clauses.push("status = ?");
+        params.push(filter.status);
+      }
+      if (filter?.dueBeforeIso !== undefined) {
+        clauses.push("(next_attempt_at is null or next_attempt_at <= ?)");
+        params.push(filter.dueBeforeIso);
+      }
+      const whereClause =
+        clauses.length > 0 ? `where ${clauses.join(" and ")}` : "";
       return driver
         .all(
-          `select id, kind, payload_json, created_at
-           from sync_outbox order by created_at asc`,
+          `select id, coalesce(space_id, '') as space_id, kind, payload_json, status, error_reason,
+                  attempt_count, next_attempt_at, created_at
+           from sync_outbox ${whereClause} order by created_at asc`,
+          params,
         )
         .map((row) => OutboxRowSchema.parse(row));
     },
+    getOutboxItem(id) {
+      const rows = driver.all(
+        `select id, coalesce(space_id, '') as space_id, kind, payload_json, status, error_reason,
+                attempt_count, next_attempt_at, created_at
+         from sync_outbox where id = ? limit 1`,
+        [id],
+      );
+      const first = rows[0];
+      return first === undefined ? null : OutboxRowSchema.parse(first);
+    },
+    markFailed(id, reason) {
+      driver.run(
+        `update sync_outbox
+         set status = 'failed',
+             error_reason = ?,
+             attempt_count = attempt_count + 1,
+             next_attempt_at = null
+         where id = ?`,
+        [reason, id],
+      );
+    },
+    scheduleRetry(id, nextAttemptAtIso, reason) {
+      driver.run(
+        `update sync_outbox
+         set status = 'queued',
+             error_reason = ?,
+             attempt_count = attempt_count + 1,
+             next_attempt_at = ?
+         where id = ?`,
+        [reason ?? null, nextAttemptAtIso, id],
+      );
+    },
+    retry(id) {
+      driver.run(
+        `update sync_outbox
+         set status = 'queued',
+             error_reason = null,
+             next_attempt_at = null
+         where id = ?`,
+        [id],
+      );
+    },
+    discard(id) {
+      driver.run("delete from sync_outbox where id = ?", [id]);
+    },
     deleteOutboxItem(id) {
       driver.run("delete from sync_outbox where id = ?", [id]);
+    },
+    acknowledgeReviewOutboxItem(params) {
+      driver.transaction(() => {
+        const cardRows = driver.all(
+          "select sync_xid, sync_seq from recall_cards where id = ? limit 1",
+          [params.cardId],
+        );
+        const cardFirst = cardRows[0];
+        const cardCursor =
+          cardFirst !== undefined
+            ? CardCursorRowSchema.parse(cardFirst)
+            : { sync_xid: 0, sync_seq: 0 };
+
+        driver.run(
+          `insert into acknowledged_reviews (
+             card_id, space_id, base_sync_xid, base_sync_seq, acknowledged_at
+           ) values (?, ?, ?, ?, ?)
+           on conflict(card_id) do update set
+             space_id = excluded.space_id,
+             base_sync_xid = excluded.base_sync_xid,
+             base_sync_seq = excluded.base_sync_seq,
+             acknowledged_at = excluded.acknowledged_at`,
+          [
+            params.cardId,
+            params.spaceId,
+            cardCursor.sync_xid,
+            cardCursor.sync_seq,
+            params.acknowledgedAtIso,
+          ],
+        );
+
+        if (params.cardUpdate !== undefined) {
+          const updates: string[] = [];
+          const updateParams: SqliteParam[] = [];
+          if (params.cardUpdate.dueAt !== undefined) {
+            updates.push("due_at = ?");
+            updateParams.push(params.cardUpdate.dueAt);
+          }
+          if (params.cardUpdate.reps !== undefined) {
+            updates.push("reps = ?");
+            updateParams.push(params.cardUpdate.reps);
+          }
+          if (params.cardUpdate.mode !== undefined) {
+            updates.push("mode = ?");
+            updateParams.push(params.cardUpdate.mode);
+          }
+          if (updates.length > 0) {
+            updateParams.push(params.cardId);
+            driver.run(
+              `update recall_cards set ${updates.join(", ")} where id = ?`,
+              updateParams,
+            );
+          }
+        }
+
+        driver.run("delete from sync_outbox where id = ?", [params.outboxId]);
+      });
+    },
+    countPendingOutbox(spaceId) {
+      const rows =
+        spaceId !== undefined
+          ? driver.all(
+              "select count(*) as count from sync_outbox where space_id = ?",
+              [spaceId],
+            )
+          : driver.all("select count(*) as count from sync_outbox");
+      const first = rows[0];
+      if (first === undefined) return 0;
+      return CountRowSchema.parse(first).count;
+    },
+    wipe() {
+      driver.transaction(() => {
+        driver.run("delete from documents");
+        driver.run("delete from document_snapshots");
+        driver.run("delete from highlights");
+        driver.run("delete from recall_cards");
+        driver.run("delete from notes");
+        driver.run("delete from sync_meta");
+        driver.run("delete from sync_outbox");
+        driver.run("delete from acknowledged_reviews");
+      });
     },
     getStats,
     close() {

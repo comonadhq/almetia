@@ -5,7 +5,8 @@
   "type": "module",
   "main": "./dist/main/index.cjs",
   "exports": {
-    "./companion": "./src/companion/server.ts"
+    "./companion": "./src/companion/server.ts",
+    "./main": "./src/main/index.ts"
   },
   "scripts": {
     "build": "bun scripts/build.ts",

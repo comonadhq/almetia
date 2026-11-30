@@ -1,4 +1,14 @@
-import type { LocalSpaceStore } from "@almetia/sqlite-sync";
+import {
+  classifyOutboxReply,
+  computeNextAttemptIso,
+  type LocalSpaceStore,
+  readResponseReason,
+  type SyncFetch,
+} from "@almetia/sqlite-sync";
+import { z } from "zod";
+import { isTrustedOfflineCache } from "./mobile-space-view";
+
+export type MobileFetch = SyncFetch;
 
 export interface ExtractedShare {
   readonly url: string;
@@ -6,6 +16,14 @@ export interface ExtractedShare {
 }
 
 const URL_IN_TEXT_RE = /https?:\/\/[^\s<>"{}|\\^`[\]]+/i;
+
+const SaveUrlResponseSchema = z.object({
+  document: z
+    .object({
+      id: z.string().min(1).optional(),
+    })
+    .optional(),
+});
 
 export interface IncomingShareIntentPayload {
   readonly webUrl?: string | null;
@@ -43,24 +61,100 @@ export function extractSharedUrl(rawText: string): ExtractedShare | null {
     : { url: parsed.toString() };
 }
 
-export type MobileFetch = (
-  input: string,
-  init?: RequestInit,
-) => Promise<Response>;
+export type ShareCaptureResult =
+  | {
+      readonly mode: "uploaded";
+      readonly url: string;
+      readonly documentId?: string;
+    }
+  | {
+      readonly mode: "queued_offline";
+      readonly url: string;
+      readonly reason?: string;
+    }
+  | {
+      readonly mode: "sign_in_required";
+      readonly url: string;
+      readonly reason: string;
+    }
+  | {
+      readonly mode: "space_switch_required";
+      readonly url: string;
+      readonly reason: string;
+      readonly spaceSwitchRequired: true;
+    }
+  | {
+      readonly mode: "failed";
+      readonly url: string;
+      readonly reason: string;
+    };
 
-export interface ShareCaptureResult {
-  readonly mode: "uploaded" | "queued_offline";
-  readonly url: string;
-  readonly documentId?: string;
-}
-
-export async function captureSharedLink(options: {
+export interface SaveShareOptions {
   readonly rawText: string;
   readonly store: LocalSpaceStore;
   readonly apiBaseUrl: string;
   readonly authToken: string;
+  readonly userId?: string | null;
+  readonly spaceId?: string;
+  readonly nowIso?: string;
   readonly fetchFn?: MobileFetch;
-}): Promise<ShareCaptureResult> {
+}
+
+const SPACE_SWITCH_REQUIRED_REASON =
+  "Open Library and finish switching Spaces before saving offline.";
+
+type OfflineShareTarget =
+  | { readonly kind: "allowed"; readonly spaceId: string }
+  | { readonly kind: "space_switch_required" };
+
+function resolveOfflineShareTarget(
+  options: Pick<SaveShareOptions, "store" | "spaceId" | "userId">,
+): OfflineShareTarget {
+  const cachedSpace = options.store.resolveCachedSpace();
+  switch (cachedSpace.kind) {
+    case "ambiguous":
+    case "unowned_data":
+      return { kind: "space_switch_required" };
+    case "empty":
+      return { kind: "allowed", spaceId: options.spaceId ?? "" };
+    case "assigned": {
+      const hasUserId =
+        options.userId !== undefined &&
+        options.userId !== null &&
+        options.userId.length > 0;
+      if (hasUserId) {
+        if (!isTrustedOfflineCache(options.store, options.userId ?? null)) {
+          return { kind: "space_switch_required" };
+        }
+        if (
+          options.spaceId !== undefined &&
+          options.spaceId.length > 0 &&
+          options.spaceId !== cachedSpace.spaceId
+        ) {
+          return { kind: "space_switch_required" };
+        }
+        return { kind: "allowed", spaceId: cachedSpace.spaceId };
+      }
+      if (
+        options.userId === undefined &&
+        options.spaceId !== undefined &&
+        options.spaceId.length > 0 &&
+        options.spaceId === cachedSpace.spaceId
+      ) {
+        return { kind: "allowed", spaceId: options.spaceId };
+      }
+      return { kind: "space_switch_required" };
+    }
+    default: {
+      const unhandled: never = cachedSpace;
+      return unhandled;
+    }
+  }
+}
+
+export async function saveShare(
+  options: SaveShareOptions,
+): Promise<ShareCaptureResult> {
   const extracted = extractSharedUrl(options.rawText);
   if (extracted === null) {
     throw new Error("No valid HTTP or HTTPS URL found in shared text");
@@ -68,6 +162,12 @@ export async function captureSharedLink(options: {
   const fetchFn: MobileFetch =
     options.fetchFn ?? ((url, init) => fetch(url, init));
   const base = options.apiBaseUrl.replace(/\/$/, "");
+  const nowIso = options.nowIso ?? new Date().toISOString();
+  const outboxId = `url:${extracted.url}`;
+  const outboxPayload = {
+    url: extracted.url,
+    ...(extracted.title !== undefined ? { title: extracted.title } : {}),
+  };
 
   try {
     const resp = await fetchFn(`${base}/v1/documents/save-url`, {
@@ -78,24 +178,115 @@ export async function captureSharedLink(options: {
       },
       body: JSON.stringify(extracted),
     });
+
     if (resp.ok) {
-      const body = (await resp.json()) as { document?: { id?: string } };
+      const parsedBody = SaveUrlResponseSchema.safeParse(await resp.json());
+      const documentId = parsedBody.success
+        ? parsedBody.data.document?.id
+        : undefined;
       return {
         mode: "uploaded",
         url: extracted.url,
-        ...(body.document?.id !== undefined
-          ? { documentId: body.document.id }
-          : {}),
+        ...(documentId !== undefined ? { documentId } : {}),
       };
     }
-  } catch {
-    // Offline fallback queues into SQLite outbox below.
-  }
 
-  const outboxId = `url:${extracted.url}`;
-  options.store.enqueueOutbox(outboxId, "save_url", {
-    url: extracted.url,
-    ...(extracted.title !== undefined ? { title: extracted.title } : {}),
-  });
-  return { mode: "queued_offline", url: extracted.url };
+    const reason = await readResponseReason(resp);
+    const action = classifyOutboxReply(resp.status, reason);
+    const offlineTarget = resolveOfflineShareTarget(options);
+
+    if (offlineTarget.kind === "space_switch_required") {
+      switch (action.kind) {
+        case "succeeded":
+          return { mode: "uploaded", url: extracted.url };
+        case "failed":
+          return {
+            mode: "failed",
+            url: extracted.url,
+            reason: action.reason,
+          };
+        case "auth_required":
+          return {
+            mode: "sign_in_required",
+            url: extracted.url,
+            reason: action.reason,
+          };
+        case "retry_backoff":
+          return {
+            mode: "space_switch_required",
+            url: extracted.url,
+            reason: SPACE_SWITCH_REQUIRED_REASON,
+            spaceSwitchRequired: true,
+          };
+        default: {
+          const unhandled: never = action;
+          return unhandled;
+        }
+      }
+    }
+
+    options.store.enqueueOutbox(outboxId, "save_url", outboxPayload, {
+      spaceId: offlineTarget.spaceId,
+      createdAtIso: nowIso,
+    });
+
+    switch (action.kind) {
+      case "succeeded":
+        return { mode: "uploaded", url: extracted.url };
+      case "failed":
+        options.store.markFailed(outboxId, action.reason);
+        return {
+          mode: "failed",
+          url: extracted.url,
+          reason: action.reason,
+        };
+      case "auth_required": {
+        const nextAttempt = computeNextAttemptIso(nowIso, 0);
+        options.store.scheduleRetry(outboxId, nextAttempt, action.reason);
+        return {
+          mode: "sign_in_required",
+          url: extracted.url,
+          reason: action.reason,
+        };
+      }
+      case "retry_backoff": {
+        const nextAttempt = computeNextAttemptIso(
+          nowIso,
+          0,
+          resp.headers.get("retry-after"),
+        );
+        options.store.scheduleRetry(outboxId, nextAttempt, action.reason);
+        return {
+          mode: "queued_offline",
+          url: extracted.url,
+          reason: action.reason,
+        };
+      }
+      default: {
+        const unhandled: never = action;
+        return unhandled;
+      }
+    }
+  } catch {
+    const offlineTarget = resolveOfflineShareTarget(options);
+    if (offlineTarget.kind === "space_switch_required") {
+      return {
+        mode: "space_switch_required",
+        url: extracted.url,
+        reason: SPACE_SWITCH_REQUIRED_REASON,
+        spaceSwitchRequired: true,
+      };
+    }
+    options.store.enqueueOutbox(outboxId, "save_url", outboxPayload, {
+      spaceId: offlineTarget.spaceId,
+      createdAtIso: nowIso,
+    });
+    return { mode: "queued_offline", url: extracted.url };
+  }
+}
+
+export async function captureSharedLink(
+  options: SaveShareOptions,
+): Promise<ShareCaptureResult> {
+  return saveShare(options);
 }

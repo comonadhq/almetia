@@ -126,6 +126,7 @@ export const RecallReviewInputSchema = z.strictObject({
 export type RecallReviewInput = z.infer<typeof RecallReviewInputSchema>;
 
 export const SyncPullQuerySchema = z.strictObject({
+  sinceXid: z.number().int().nonnegative().optional(),
   sinceSeq: z.number().int().nonnegative().default(0),
   limit: z.number().int().min(1).max(500).default(100),
 });

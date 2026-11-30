@@ -1,0 +1,229 @@
+{
+  "version": 1,
+  "change": "b02-s1",
+  "base": "ae6405ff960d05e22fc86f9d94bfc722f5cb417c",
+  "scope": [
+    { "path": ".astack/proof/b02-s1.json", "obligation": "SYNC-1" },
+    { "path": "formal/*", "obligation": "SYNC-1" },
+    { "path": "CONTEXT.md", "obligation": "SYNC-1" },
+    { "path": "packages/supabase/supabase/**", "obligation": "SYNC-1" },
+    { "path": "packages/db/src/**", "obligation": "SYNC-1" },
+    { "path": "packages/schemas/src/index.ts", "obligation": "SYNC-1" },
+    { "path": "packages/sqlite-sync/src/**", "obligation": "SYNC-2" },
+    { "path": "apps/api/src/**", "obligation": "SYNC-1" },
+    { "path": "apps/mobile/**", "obligation": "SYNC-3" },
+    { "path": "apps/desktop/**", "obligation": "SYNC-4" },
+    { "path": "tooling/e2e/**", "obligation": "SYNC-2" },
+    { "path": "turbo.json", "obligation": "SYNC-1" }
+  ],
+  "domain": {
+    "context": "Almetia",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "packages/sqlite-sync/src/store.ts",
+      "symbol": "SyncCursor"
+    },
+    "terms": [
+      "Space",
+      "Document",
+      "Snapshot",
+      "Highlight",
+      "Recall Card",
+      "Evergreen Note",
+      "Sync Cursor"
+    ],
+    "invariants": [
+      {
+        "name": "each committed row reaches the client once, even when its transaction commits after a later row",
+        "modelRef": "NoSkippedCommit"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0001-the-tenant-is-the-space-one-per-user.md",
+        "decision": "D2"
+      },
+      {
+        "file": "docs/adr/0003-electron-runs-a-local-companion-server-and-isolated-kindle-session.md",
+        "decision": "D1"
+      }
+    ],
+    "controls": {
+      "matrix": "formal/b02-sync-links.json",
+      "criteria": ["SYNC-1", "SYNC-2", "SYNC-3", "SYNC-4"]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "promise-result",
+      "error": "SyncFailed",
+      "observation": "structural equality of SyncCycleReport and resulting SQLite cursor and table state",
+      "rejection": "rejects only on unrecoverable HTTP pull errors, stalled pagination cursors, or exceeded page caps"
+    },
+    "objects": [
+      {
+        "name": "SyncSession",
+        "link": {
+          "path": "packages/sqlite-sync/src/sync-client.ts",
+          "symbol": "SyncSession"
+        }
+      },
+      {
+        "name": "PulledSession",
+        "link": {
+          "path": "packages/sqlite-sync/src/sync-client.ts",
+          "symbol": "PulledSession"
+        }
+      },
+      {
+        "name": "SyncCycleReport",
+        "link": {
+          "path": "packages/sqlite-sync/src/sync-client.ts",
+          "symbol": "SyncCycleReport"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "pull",
+        "from": "SyncSession",
+        "to": "PulledSession",
+        "link": {
+          "path": "packages/sqlite-sync/src/sync-client.ts",
+          "symbol": "pullSyncSession"
+        },
+        "effects": ["network", "fs-write"]
+      },
+      {
+        "name": "flush",
+        "from": "PulledSession",
+        "to": "SyncCycleReport",
+        "link": {
+          "path": "packages/sqlite-sync/src/sync-client.ts",
+          "symbol": "flushPulledSession"
+        },
+        "effects": ["network", "fs-write"]
+      }
+    ],
+    "composites": [
+      {
+        "arrows": ["pull", "flush"],
+        "op": ">=>"
+      }
+    ],
+    "equality": "structural equality of the resolved SyncCycleReport and SQLite table counts",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:paged-pull"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:outbox-replies"
+      },
+      {
+        "law": "assoc",
+        "status": "witnessed",
+        "witness": "control:paged-pull"
+      },
+      {
+        "law": "monad-left",
+        "status": "witnessed",
+        "witness": "control:paged-pull"
+      },
+      {
+        "law": "monad-right",
+        "status": "witnessed",
+        "witness": "control:outbox-replies"
+      },
+      {
+        "law": "monad-assoc",
+        "status": "witnessed",
+        "witness": "control:wipe-empty"
+      }
+    ],
+    "typedWitness": "packages/sqlite-sync/src/sync-witness.ts"
+  },
+  "abstraction": {
+    "hides": "writer transaction id ordering below snapshot xmin, outbox retry backoff, and SQLite wipe mechanics",
+    "callersKnow": [
+      "pulls advance one (sync_xid, sync_seq) cursor until hasMore is false",
+      "4xx replies other than 401, 408, and 429 mark outbox items failed with a reason",
+      "sign-out and Space switch empty local synced tables and session keys"
+    ],
+    "deletionTest": "without the sync store and sync client modules, each mobile and desktop caller would reimplement tuple cursor ordering, HTTP status classification, backoff bounds, and SQLite wipes",
+    "alternatives": [
+      {
+        "name": "page by sync_seq only",
+        "rejectedBecause": "an open transaction with a lower sequence commits after a later row and gets skipped"
+      },
+      {
+        "name": "one device outbox without Space scoping",
+        "rejectedBecause": "items queued for Space A can flush under Space B credentials"
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "apps/api/src/services/sync.ts",
+          "symbol": "pullSpaceDelta"
+        },
+        "modelAction": "PullPage"
+      },
+      {
+        "concrete": {
+          "path": "packages/sqlite-sync/src/sync-client.ts",
+          "symbol": "flushOutbox"
+        },
+        "modelAction": "ApplyOutboxReply"
+      },
+      {
+        "concrete": {
+          "path": "packages/sqlite-sync/src/store.ts",
+          "symbol": "wipe"
+        },
+        "modelAction": "WipeOnSwitch"
+      }
+    ],
+    "omitted": [
+      "HTTP transport framing",
+      "exponential wall-clock millisecond backoff arithmetic",
+      "OS Keychain chunking"
+    ]
+  },
+  "model": {
+    "module": "formal/B02Sync.tla",
+    "config": "formal/B02Sync.cfg",
+    "dependencies": [],
+    "bounds": [
+      "two concurrent writer transactions Tx = {1, 2}",
+      "one outbox item across six reply codes",
+      "two Spaces spaceA and spaceB"
+    ],
+    "fairness": ["weak fairness on CommitTx(1), CommitTx(2), and PullPage"],
+    "invariants": [
+      "TypeOK",
+      "NoSkippedCommit",
+      "DeliverOnce",
+      "OutboxClassificationValid",
+      "WipeLeavesEmpty"
+    ],
+    "properties": ["EventuallyDelivered"]
+  },
+  "negative": {
+    "file": "formal/B02Sync.tla",
+    "action": "PullPage",
+    "original": "txState[u] = \"committed\" /\\ u > cursor /\\ u < Xmin",
+    "replacement": "txState[u] = \"committed\" /\\ u > cursor",
+    "defect": "pull skips the snapshot xmin guard and advances cursor past an open transaction",
+    "expect": {
+      "kind": "invariant",
+      "name": "NoSkippedCommit"
+    }
+  },
+  "limits": [
+    "the finite model checks two concurrent transactions and does not prove SQL index plans or disk I/O atomicity"
+  ]
+}
