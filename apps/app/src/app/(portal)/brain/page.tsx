@@ -115,12 +115,16 @@ export default function SecondBrainPage() {
       nextProjectFilter: string,
     ) => {
       const trimmed = rawQuery.trim();
-      if (trimmed.length === 0) return;
-
       const viewKey = buildSearchViewKey(trimmed, nextScope, nextProjectFilter);
       searchGuard.setActiveView(viewKey);
       setActiveSearchKey(viewKey);
       setLoadedHits((prev) => switchViewItems(prev, viewKey));
+
+      if (trimmed.length === 0) {
+        setSearching(false);
+        setSearched(false);
+        return;
+      }
 
       const token = searchGuard.begin(viewKey);
       if (!searchGuard.isCurrent(token, viewKey)) {
@@ -234,9 +238,7 @@ export default function SecondBrainPage() {
                     onValueChange={(next) => {
                       if (next === "evergreen" || next === "all") {
                         setScope(next);
-                        if (query.trim().length > 0) {
-                          void executeSearch(query, next, projectFilter);
-                        }
+                        void executeSearch(query, next, projectFilter);
                       }
                     }}
                   >
@@ -259,9 +261,7 @@ export default function SecondBrainPage() {
                     onValueChange={(next) => {
                       if (typeof next === "string") {
                         setProjectFilter(next);
-                        if (query.trim().length > 0) {
-                          void executeSearch(query, scope, next);
-                        }
+                        void executeSearch(query, scope, next);
                       }
                     }}
                   >

@@ -1,10 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
+  act,
   cleanup,
   render,
   screen,
   testNavigation,
   trpcOk,
+  userEvent,
   waitFor,
 } from "./setup";
 
@@ -105,5 +107,72 @@ describe("B07 portal M2 regression guards", () => {
         screen.getByRole("button", { name: "Remove from Project 26" }),
       ).toBeTruthy();
     });
+  });
+
+  test("Search drops pending results when query is cleared and Project filter changes", async () => {
+    const user = userEvent.setup();
+    const projectA = makeProjectSummary(1);
+    const projectB = makeProjectSummary(2);
+    let resolveSearch: ((response: Response) => void) | undefined;
+
+    installFetchMock((url) => {
+      if (url.includes("/trpc/notes.list")) {
+        return trpcOk({ notes: [] });
+      }
+      if (url.includes("/trpc/projects.list")) {
+        return trpcOk({ projects: [projectA, projectB] });
+      }
+      if (url.includes("/trpc/brain.search")) {
+        return new Promise<Response>((resolve) => {
+          resolveSearch = resolve;
+        });
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+
+    const { default: SecondBrainPage } =
+      await import("../app/(portal)/brain/page");
+    render(<SecondBrainPage />);
+
+    const queryInput = screen.getByRole("textbox", { name: "Search query" });
+    await user.type(queryInput, "metis");
+    await user.click(screen.getByRole("button", { name: "Search" }));
+
+    await waitFor(() => {
+      expect(resolveSearch).toBeDefined();
+    });
+
+    await user.clear(queryInput);
+
+    const projectSelect = screen.getByRole("combobox", {
+      name: "Project filter",
+    });
+    await user.click(projectSelect);
+    const optionB = await screen.findByRole("option", { name: "Project 2" });
+    await user.click(optionB);
+
+    await act(async () => {
+      resolveSearch?.(
+        trpcOk({
+          query: "metis",
+          scope: "evergreen",
+          hits: [
+            {
+              chunkId: "chunk-stale-1",
+              documentId: null,
+              highlightId: null,
+              noteId: null,
+              title: "Stale Project 1 Hit",
+              content: "Should not appear under Project 2.",
+              score: 0.9,
+              sources: ["fts"],
+            },
+          ],
+        }),
+      );
+      await Promise.resolve();
+    });
+
+    expect(screen.queryByText("Stale Project 1 Hit")).toBeNull();
   });
 });
