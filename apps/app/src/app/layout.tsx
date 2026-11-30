@@ -1,3 +1,4 @@
+import { ThemePreferences } from "@almetia/ui";
 import { GeistMono } from "geist/font/mono";
 import { GeistSans } from "geist/font/sans";
 import type { Metadata } from "next";
@@ -36,8 +37,11 @@ export default function RootLayout({
     <html
       lang="en"
       className={`${newsreader.variable} ${GeistSans.variable} ${GeistMono.variable}`}
+      suppressHydrationWarning
     >
-      <body className="font-sans antialiased">{children}</body>
+      <body className="font-sans antialiased">
+        <ThemePreferences>{children}</ThemePreferences>
+      </body>
     </html>
   );
 }

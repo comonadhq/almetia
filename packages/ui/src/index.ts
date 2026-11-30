@@ -13,4 +13,12 @@ export {
   EmptyState,
 } from "./components/surface";
 export { Tabs, TabsList, TabsPanel, TabsTab } from "./components/tabs";
+export {
+  colorScheme,
+  createThemePreference,
+  THEME_STORAGE_KEY,
+  type ThemeChoice,
+  ThemePreferences,
+  ThemeSwitch,
+} from "./components/theme";
 export { cn, type PartClassName, partClass } from "./lib/utils";
