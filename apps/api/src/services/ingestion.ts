@@ -9,6 +9,7 @@ import {
   recallCards,
   sources,
 } from "@almetia/db";
+import { sanitize, sanitizeMarkdown } from "@almetia/domain-ingestion";
 import { and, eq, isNull } from "drizzle-orm";
 import { embedBatchTexts } from "./brain";
 
@@ -142,25 +143,28 @@ export async function persistImportBatch(
       documentsCreated += 1;
 
       if (doc.htmlContent !== null && doc.htmlContent.trim().length > 0) {
+        const sanitizedHtml = sanitize(doc.htmlContent);
+        const markdownContent = sanitizeMarkdown(doc.htmlContent);
         const snapshotHash = createHash("sha256")
-          .update(doc.htmlContent, "utf8")
+          .update(`${markdownContent}\0${sanitizedHtml}`, "utf8")
           .digest("hex");
         await tx.insert(documentSnapshots).values({
           spaceId,
           documentId,
-          markdownContent: doc.htmlContent,
+          markdownContent,
+          sanitizedHtml,
           contentHash: snapshotHash,
           extractedWith: batch.sourceKind,
         });
         const docVectors = await embedBatchTexts([
-          `${doc.title}\n\n${doc.htmlContent.slice(0, 6_000)}`,
+          `${doc.title}\n\n${markdownContent.slice(0, 6_000)}`,
         ]);
         const docEmbedding = docVectors[0];
         await tx.insert(chunks).values({
           spaceId,
           documentId,
           chunkIndex: 0,
-          content: doc.htmlContent.slice(0, 12_000),
+          content: markdownContent.slice(0, 12_000),
           embedding:
             docEmbedding !== undefined && docEmbedding.length === 1536
               ? [...docEmbedding]

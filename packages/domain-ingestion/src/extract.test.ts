@@ -11,6 +11,7 @@ import {
   guardTarget,
   makeGuardedWebFetchLayer,
   rewriteMarkdownImageUrls,
+  sanitize,
   WebFetchService,
 } from "./extract";
 
@@ -318,5 +319,49 @@ describe("@almetia/domain-ingestion", () => {
     } finally {
       server.close();
     }
+  });
+
+  test("sanitize strips script, iframe, event attributes, and javascript links across fetch extraction", async () => {
+    const dirty = `<!doctype html>
+      <html>
+        <head><title>Safe Reading</title></head>
+        <body>
+          <article>
+            <h1>Safe Reading</h1>
+            <script>window.pwned = true;</script>
+            <iframe src="https://evil.example/frame"></iframe>
+            <p onclick="steal()">Spaced repetition works best when every archived Snapshot strips unsafe markup before storage in the reader database.</p>
+            <p><img src="https://cdn.example.com/chart.png" alt="Chart" onerror="alert(1)" /></p>
+            <p><a href="javascript:alert(2)" onmouseover="evil()">Bad link</a> and <a href="java&#x09;script:alert(3)">Obfuscated</a> and <a href="https://almetia.com/guide">Good link</a>.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const cleaned = sanitize(dirty);
+    expect(cleaned).not.toContain("<script");
+    expect(cleaned).not.toContain("window.pwned");
+    expect(cleaned).not.toContain("<iframe");
+    expect(cleaned).not.toContain("onerror");
+    expect(cleaned).not.toContain("onclick");
+    expect(cleaned).not.toContain("onmouseover");
+    expect(cleaned).not.toContain("javascript:");
+    expect(cleaned).toContain("https://almetia.com/guide");
+    expect(cleaned).toContain("https://cdn.example.com/chart.png");
+    expect(sanitize(cleaned)).toBe(cleaned);
+
+    const stubLayer = Layer.succeed(WebFetchService, {
+      fetchHtml: async () => dirty,
+    });
+    const extracted = await Effect.runPromise(
+      Effect.provide(extractUrl("https://safe.example/post"), stubLayer),
+    );
+    expect(extracted.sanitizedHtml).not.toContain("<script");
+    expect(extracted.sanitizedHtml).not.toContain("<iframe");
+    expect(extracted.sanitizedHtml).not.toContain("onerror");
+    expect(extracted.sanitizedHtml).not.toContain("onclick");
+    expect(extracted.sanitizedHtml).not.toContain("javascript:");
+    expect(extracted.markdown).not.toContain("javascript:");
+    expect(extracted.markdown).not.toContain("<script");
+    expect(extracted.markdown).not.toContain("onerror");
   });
 });

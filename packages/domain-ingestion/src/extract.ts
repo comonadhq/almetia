@@ -7,6 +7,7 @@ import type { Duplex } from "node:stream";
 import tls from "node:tls";
 import { Defuddle } from "defuddle/node";
 import { Context, Data, Effect, Layer } from "effect";
+import { parseHTML } from "linkedom";
 
 export const MAX_FETCH_BODY_BYTES = 5 * 1024 * 1024;
 export const MAX_FETCH_REDIRECTS = 5;
@@ -830,14 +831,315 @@ export function rewriteMarkdownImageUrls(
   });
 }
 
+const ALLOWED_HTML_TAGS = new Set([
+  "a",
+  "abbr",
+  "article",
+  "aside",
+  "b",
+  "blockquote",
+  "br",
+  "caption",
+  "cite",
+  "code",
+  "dd",
+  "del",
+  "details",
+  "dfn",
+  "div",
+  "dl",
+  "dt",
+  "em",
+  "figcaption",
+  "figure",
+  "h1",
+  "h2",
+  "h3",
+  "h4",
+  "h5",
+  "h6",
+  "hr",
+  "i",
+  "img",
+  "ins",
+  "kbd",
+  "li",
+  "main",
+  "mark",
+  "ol",
+  "p",
+  "pre",
+  "q",
+  "s",
+  "samp",
+  "section",
+  "small",
+  "span",
+  "strong",
+  "sub",
+  "summary",
+  "sup",
+  "table",
+  "tbody",
+  "td",
+  "tfoot",
+  "th",
+  "thead",
+  "time",
+  "tr",
+  "u",
+  "ul",
+  "var",
+  "wbr",
+]);
+
+const DROP_WITH_CONTENT_TAGS = new Set([
+  "applet",
+  "base",
+  "button",
+  "embed",
+  "form",
+  "frame",
+  "frameset",
+  "head",
+  "iframe",
+  "input",
+  "link",
+  "math",
+  "meta",
+  "noscript",
+  "object",
+  "option",
+  "script",
+  "select",
+  "style",
+  "svg",
+  "template",
+  "textarea",
+  "title",
+]);
+
+const VOID_HTML_TAGS = new Set(["br", "hr", "img", "wbr"]);
+
+const GLOBAL_ALLOWED_ATTRS = new Set(["title", "lang", "dir"]);
+
+const TAG_ALLOWED_ATTRS: Readonly<Record<string, ReadonlySet<string>>> = {
+  a: new Set(["href", "rel", "target"]),
+  blockquote: new Set(["cite"]),
+  code: new Set(["class"]),
+  del: new Set(["cite"]),
+  img: new Set(["src", "alt", "width", "height"]),
+  ins: new Set(["cite"]),
+  ol: new Set(["start", "type"]),
+  pre: new Set(["class"]),
+  q: new Set(["cite"]),
+  td: new Set(["colspan", "rowspan", "scope"]),
+  th: new Set(["colspan", "rowspan", "scope"]),
+  time: new Set(["datetime"]),
+};
+
+function escapeHtmlText(text: string): string {
+  return text
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;");
+}
+
+function escapeHtmlAttr(value: string): string {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;");
+}
+
+function normalizeSchemeProbe(value: string): string {
+  let out = "";
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x20 || code === 0x7f) continue;
+    out += value[i] ?? "";
+  }
+  return out.toLowerCase();
+}
+
+function isSafeHtmlUrl(raw: string, allowMailto: boolean): boolean {
+  const probe = normalizeSchemeProbe(raw);
+  if (probe.length === 0) return false;
+  if (
+    probe.startsWith("/") ||
+    probe.startsWith("./") ||
+    probe.startsWith("../") ||
+    probe.startsWith("#") ||
+    probe.startsWith("?")
+  ) {
+    return !probe.startsWith("//");
+  }
+  const colonIdx = probe.indexOf(":");
+  if (colonIdx === -1) {
+    return true;
+  }
+  const slashIdx = probe.indexOf("/");
+  const queryIdx = probe.indexOf("?");
+  const hashIdx = probe.indexOf("#");
+  const delimiter = Math.min(
+    slashIdx === -1 ? probe.length : slashIdx,
+    queryIdx === -1 ? probe.length : queryIdx,
+    hashIdx === -1 ? probe.length : hashIdx,
+  );
+  if (colonIdx > delimiter) {
+    return true;
+  }
+  const scheme = probe.slice(0, colonIdx + 1);
+  if (scheme === "http:" || scheme === "https:") return true;
+  if (allowMailto && scheme === "mailto:") return true;
+  return false;
+}
+
+function sanitizeClassAttr(value: string): string | null {
+  const safeTokens = value
+    .split(/\s+/)
+    .filter((token) => /^[a-z0-9_-]{1,64}$/i.test(token));
+  return safeTokens.length > 0 ? safeTokens.join(" ") : null;
+}
+
+interface SanitizeDomAttr {
+  readonly name: string;
+  readonly value: string;
+}
+
+interface SanitizeDomNode {
+  readonly nodeType: number;
+  readonly nodeValue?: string | null;
+  readonly tagName?: string;
+  readonly attributes?: Iterable<SanitizeDomAttr>;
+  readonly childNodes?: Iterable<SanitizeDomNode>;
+}
+
+function sanitizeAttribute(
+  tag: string,
+  rawName: string,
+  rawValue: string,
+): string | null {
+  const name = rawName.toLowerCase();
+  if (name.startsWith("on")) return null;
+  const tagAllowed = TAG_ALLOWED_ATTRS[tag];
+  if (!GLOBAL_ALLOWED_ATTRS.has(name) && !(tagAllowed?.has(name) ?? false)) {
+    return null;
+  }
+  if (name === "href" || name === "cite") {
+    return isSafeHtmlUrl(rawValue, name === "href") ? rawValue.trim() : null;
+  }
+  if (name === "src") {
+    return isSafeHtmlUrl(rawValue, false) ? rawValue.trim() : null;
+  }
+  if (name === "target") {
+    const trimmed = rawValue.trim();
+    return trimmed === "_blank" || trimmed === "_self" ? trimmed : null;
+  }
+  if (name === "class") {
+    return sanitizeClassAttr(rawValue);
+  }
+  if (
+    name === "width" ||
+    name === "height" ||
+    name === "colspan" ||
+    name === "rowspan" ||
+    name === "start"
+  ) {
+    const trimmed = rawValue.trim();
+    return /^\d{1,5}$/.test(trimmed) ? trimmed : null;
+  }
+  return rawValue;
+}
+
+function serializeSanitizedChildren(node: SanitizeDomNode): string {
+  if (node.childNodes === undefined) return "";
+  let out = "";
+  for (const child of node.childNodes) {
+    out += serializeSanitizedNode(child);
+  }
+  return out;
+}
+
+function serializeSanitizedNode(node: SanitizeDomNode): string {
+  if (node.nodeType === 3) {
+    return escapeHtmlText(node.nodeValue ?? "");
+  }
+  if (node.nodeType !== 1 || node.tagName === undefined) {
+    return "";
+  }
+
+  const tag = node.tagName.toLowerCase();
+  if (DROP_WITH_CONTENT_TAGS.has(tag)) {
+    return "";
+  }
+
+  const childrenHtml = serializeSanitizedChildren(node);
+  if (!ALLOWED_HTML_TAGS.has(tag)) {
+    return childrenHtml;
+  }
+
+  const attrs: string[] = [];
+  let hasTargetBlank = false;
+  let hasRel = false;
+  if (node.attributes !== undefined) {
+    for (const attr of node.attributes) {
+      const cleaned = sanitizeAttribute(tag, attr.name, attr.value);
+      if (cleaned === null) continue;
+      const lowerName = attr.name.toLowerCase();
+      if (lowerName === "target" && cleaned === "_blank") {
+        hasTargetBlank = true;
+      }
+      if (lowerName === "rel") {
+        hasRel = true;
+      }
+      attrs.push(` ${lowerName}="${escapeHtmlAttr(cleaned)}"`);
+    }
+  }
+  if (tag === "a" && hasTargetBlank && !hasRel) {
+    attrs.push(' rel="noopener noreferrer"');
+  }
+
+  const attrStr = attrs.join("");
+  if (VOID_HTML_TAGS.has(tag)) {
+    return `<${tag}${attrStr}>`;
+  }
+  return `<${tag}${attrStr}>${childrenHtml}</${tag}>`;
+}
+
+export function sanitize(html: string): string {
+  const { document } = parseHTML(
+    `<!doctype html><html><body>${html}</body></html>`,
+  );
+  const body: SanitizeDomNode | null = document.body;
+  if (body === null) return "";
+  return serializeSanitizedChildren(body).trim();
+}
+
+const RAW_HTML_TAG_RE = /<\/?[a-z][a-z0-9-]*[\s/>]/i;
+const UNSAFE_MARKDOWN_LINK_RE =
+  /\[([^\]]*)\]\(\s*(?:javascript|vbscript|data):[^)]*\)/gi;
+
+export function sanitizeMarkdown(content: string): string {
+  const withoutUnsafeLinks = content.replace(
+    UNSAFE_MARKDOWN_LINK_RE,
+    (_, label: string) => label,
+  );
+  if (!RAW_HTML_TAG_RE.test(withoutUnsafeLinks)) {
+    return withoutUnsafeLinks.trim();
+  }
+  return sanitize(withoutUnsafeLinks);
+}
+
 async function runDefuddle(html: string, url: string) {
   const mdResult = await Defuddle(html, url, { markdown: true });
   const htmlResult = await Defuddle(html, url, { markdown: false });
   return {
     title: mdResult.title || htmlResult.title || url,
     author: mdResult.author || htmlResult.author || null,
-    markdown: mdResult.content.trim(),
-    sanitizedHtml: htmlResult.content.trim(),
+    markdown: sanitizeMarkdown(mdResult.content),
+    sanitizedHtml: sanitize(htmlResult.content),
     wordCount: mdResult.wordCount,
   };
 }

@@ -1,13 +1,15 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import {
   bootSpaceDb,
+  documents,
+  documentSnapshots,
   highlights,
   recallCards,
   type SpaceDb,
   spaces,
 } from "@almetia/db";
 import { createInMemoryJobTransport } from "@almetia/jobs";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { createApiApp } from "./app";
 import type { FetchLike } from "./auth/jwks";
@@ -244,5 +246,90 @@ describe("apps/api ingestion and triage doors [control:ingestion-idempotent]", (
     expect(detail.highlights[0]?.text).toBe(
       "Separate inbox triage from evergreen recall.",
     );
+  });
+
+  test("sanitizes newsletter and Readwise Reader Snapshots to remove scripts, iframes, event attributes, and javascript links", async () => {
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/ing", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+    });
+
+    const nlResp = await app.request("/v1/ingestion/newsletter", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        from: "Security Weekly <sec@example.com>",
+        to: "abc1234567@inbox.almetia.com",
+        subject: "Sanitised Newsletter Issue",
+        text: '<p>Safe newsletter prose.</p><script>evil()</script><img src="https://cdn.example.com/p.png" onerror="alert(1)" /><iframe src="https://evil.example"></iframe><a href="javascript:alert(2)">Click</a>',
+      }),
+    });
+    expect(nlResp.status).toBe(200);
+
+    const rwResp = await app.request("/v1/ingestion/readwise", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        format: "reader_v3",
+        payload: {
+          results: [
+            {
+              id: "rw-dirty-1",
+              title: "Dirty Reader Article",
+              url: "https://reader.example/dirty",
+              category: "article",
+              location: "new",
+              html_content:
+                '<article><p onclick="bad()">Clean body</p><script>steal()</script><iframe src="https://evil.example/x"></iframe><img src="https://cdn.example.com/a.png" onerror="xss()" /><a href="javascript:void(0)">Trap</a></article>',
+            },
+          ],
+        },
+      }),
+    });
+    expect(rwResp.status).toBe(200);
+
+    const storedDocs = await spaceDb.db
+      .select({ id: documents.id, title: documents.title })
+      .from(documents)
+      .where(and(eq(documents.spaceId, spaceId)));
+
+    const nlDoc = storedDocs.find(
+      (d) => d.title === "Sanitised Newsletter Issue",
+    );
+    const rwDoc = storedDocs.find((d) => d.title === "Dirty Reader Article");
+    expect(nlDoc).toBeDefined();
+    expect(rwDoc).toBeDefined();
+
+    for (const docId of [nlDoc?.id, rwDoc?.id]) {
+      if (docId === undefined) continue;
+      const snaps = await spaceDb.db
+        .select({
+          markdownContent: documentSnapshots.markdownContent,
+          sanitizedHtml: documentSnapshots.sanitizedHtml,
+        })
+        .from(documentSnapshots)
+        .where(
+          and(
+            eq(documentSnapshots.spaceId, spaceId),
+            eq(documentSnapshots.documentId, docId),
+          ),
+        );
+      expect(snaps.length).toBe(1);
+      const snap = snaps[0];
+      expect(snap?.sanitizedHtml).not.toBeNull();
+      const combined = `${snap?.markdownContent ?? ""}\n${snap?.sanitizedHtml ?? ""}`;
+      expect(combined).not.toContain("<script");
+      expect(combined).not.toContain("<iframe");
+      expect(combined).not.toContain("onerror");
+      expect(combined).not.toContain("onclick");
+      expect(combined).not.toContain("javascript:");
+    }
   });
 });
