@@ -401,10 +401,54 @@ test.describe("Almetia UI axe smoke", () => {
     await page.keyboard.press("Escape");
     await expect(drawer).toBeHidden();
 
+    const mobilePaletteTrigger = page.getByRole("button", {
+      name: "Open command palette",
+    });
+    await mobilePaletteTrigger.click();
+    const mobilePalette = page.getByRole("dialog", { name: "Command palette" });
+    await expect(mobilePalette).toBeVisible();
+    const mobilePaletteBox = await mobilePalette.boundingBox();
+    expect(mobilePaletteBox).not.toBeNull();
+    if (mobilePaletteBox !== null) {
+      const centerX = mobilePaletteBox.x + mobilePaletteBox.width / 2;
+      expect(Math.abs(centerX - 375 / 2)).toBeLessThanOrEqual(2);
+      expect(mobilePaletteBox.x).toBeGreaterThanOrEqual(0);
+      expect(mobilePaletteBox.x + mobilePaletteBox.width).toBeLessThanOrEqual(
+        375,
+      );
+    }
+    await page.keyboard.press("Escape");
+    await expect(mobilePalette).toBeHidden();
+
+    const laterButton = page.getByRole("button", { name: "Later" }).first();
+    await expect(laterButton).toBeVisible();
+    await laterButton.click();
+    const toastNotice = page.locator("[data-slot='toast']").first();
+    await expect(toastNotice).toBeVisible();
+    await expect(toastNotice).toContainText("Document updated.");
+    const toastBox = await toastNotice.boundingBox();
+    expect(toastBox).not.toBeNull();
+    if (toastBox !== null) {
+      expect(toastBox.x).toBeGreaterThanOrEqual(0);
+      expect(toastBox.x + toastBox.width).toBeLessThanOrEqual(375);
+    }
+    const toastOverflow = await page.evaluate(
+      () =>
+        document.documentElement.scrollWidth -
+        document.documentElement.clientWidth,
+    );
+    expect(toastOverflow).toBeLessThanOrEqual(1);
+
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.keyboard.press("ControlOrMeta+k");
     const palette = page.getByRole("dialog", { name: "Command palette" });
     await expect(palette).toBeVisible();
+    const desktopPaletteBox = await palette.boundingBox();
+    expect(desktopPaletteBox).not.toBeNull();
+    if (desktopPaletteBox !== null) {
+      const centerX = desktopPaletteBox.x + desktopPaletteBox.width / 2;
+      expect(Math.abs(centerX - 1440 / 2)).toBeLessThanOrEqual(2);
+    }
     for (const target of [
       "Inbox",
       "Library",
@@ -417,5 +461,32 @@ test.describe("Almetia UI axe smoke", () => {
     }
     await page.keyboard.press("Escape");
     await expect(palette).toBeHidden();
+
+    await page.goto("/import", { waitUntil: "networkidle" });
+    await page.getByRole("tab", { name: "Newsletter" }).click();
+    const rotateTrigger = page.getByRole("button", { name: "Rotate address" });
+    await expect(rotateTrigger).toBeEnabled();
+    await rotateTrigger.click();
+    const alertDialog = page.getByRole("alertdialog", {
+      name: "Rotate inbox address?",
+    });
+    await expect(alertDialog).toBeVisible();
+    const alertDesktopBox = await alertDialog.boundingBox();
+    expect(alertDesktopBox).not.toBeNull();
+    if (alertDesktopBox !== null) {
+      const centerX = alertDesktopBox.x + alertDesktopBox.width / 2;
+      expect(Math.abs(centerX - 1440 / 2)).toBeLessThanOrEqual(2);
+    }
+    await page.setViewportSize({ width: 375, height: 812 });
+    const alertMobileBox = await alertDialog.boundingBox();
+    expect(alertMobileBox).not.toBeNull();
+    if (alertMobileBox !== null) {
+      const centerX = alertMobileBox.x + alertMobileBox.width / 2;
+      expect(Math.abs(centerX - 375 / 2)).toBeLessThanOrEqual(2);
+      expect(alertMobileBox.x).toBeGreaterThanOrEqual(0);
+      expect(alertMobileBox.x + alertMobileBox.width).toBeLessThanOrEqual(375);
+    }
+    await page.keyboard.press("Escape");
+    await expect(alertDialog).toBeHidden();
   });
 });

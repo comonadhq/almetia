@@ -83,7 +83,7 @@ export function SelectContent({
     <SdkSelectContent
       sideOffset={sideOffset}
       className={partClass(
-        "z-50 min-w-(--anchor-width) overflow-hidden rounded-material-menu border border-border bg-background p-1 text-foreground shadow-menu outline-none",
+        "z-50 min-w-(--anchor-width) overflow-x-hidden overflow-y-auto rounded-material-menu border border-border bg-background p-1 text-foreground shadow-menu outline-none",
         className,
       )}
       {...props}

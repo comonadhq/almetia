@@ -24,10 +24,7 @@ export function ToastRegion({
   return (
     <SdkToastRegion
       data-agent-hidden=""
-      className={partClass(
-        "fixed right-4 bottom-4 z-50 flex w-full max-w-sm flex-col gap-2 outline-none",
-        className,
-      )}
+      className={partClass("outline-none", className)}
       {...props}
     />
   );
