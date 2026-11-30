@@ -5,7 +5,7 @@ import {
   getMobileSession,
   switchMobileSpace,
 } from "./auth/supabase";
-import { getMobileSpaceStore } from "./local-db";
+import { getMobileSpaceStore, getOpenMobileSpaceStore } from "./local-db";
 import {
   markMobileSpaceBlocked,
   markMobileSpaceVerified,
@@ -61,57 +61,60 @@ export async function syncActiveMobileSpace(
   if (authToken.length === 0) {
     return { ok: false, reason: "signed_out" };
   }
-  try {
-    const outcome = await runActiveMobileSpaceSync({
-      getAccessToken: async () => authToken,
-      getStore: getMobileSpaceStore,
-      apiBaseUrl: DEFAULT_MOBILE_API_URL,
-      syncEpoch: startEpoch,
-      ...(options?.confirmPendingChanges !== undefined
-        ? { confirmPendingChanges: options.confirmPendingChanges }
-        : {}),
-      switchSpace: async (nextSpaceId, switchOptions) => {
-        const switched = await switchMobileSpace(nextSpaceId, {
-          clearSessionKeys: false,
-          signal: switchOptions.signal,
-          ...(switchOptions.confirmPendingChanges !== undefined
-            ? { confirmDiscardPending: switchOptions.confirmPendingChanges }
-            : {}),
-        });
-        if (switched.status === "cancelled") {
-          return { status: "cancelled", pendingCount: switched.pendingCount };
-        }
-        return { status: switched.status };
-      },
-      updateWidget: (props) => {
-        dailyRecallWidget.updateSnapshot(props);
-      },
-    });
-    if (isMobileSyncInvalidated(startEpoch)) {
-      return { ok: false, reason: "cancelled" };
-    }
-    if (!outcome.ok) {
-      if (outcome.reason === "pending_space_switch_confirmation") {
-        markMobileSpaceBlocked("switch_cancelled");
-      }
-      return outcome;
-    }
-    if (outcome.result.requiresSignIn) {
-      markMobileSpaceBlocked("auth_required");
-      return outcome;
-    }
-    if (userId !== null && outcome.result.spaceId !== undefined) {
-      markMobileSpaceVerified({
-        userId,
-        spaceId: outcome.result.spaceId,
-        syncEpoch: startEpoch,
+  const outcome = await runActiveMobileSpaceSync({
+    getAccessToken: async () => authToken,
+    getStore: getMobileSpaceStore,
+    apiBaseUrl: DEFAULT_MOBILE_API_URL,
+    syncEpoch: startEpoch,
+    ...(userId !== null ? { userId } : {}),
+    ...(options?.confirmPendingChanges !== undefined
+      ? { confirmPendingChanges: options.confirmPendingChanges }
+      : {}),
+    switchSpace: async (nextSpaceId, switchOptions) => {
+      const switched = await switchMobileSpace(nextSpaceId, {
+        clearSessionKeys: false,
+        signal: switchOptions.signal,
+        ...(switchOptions.confirmPendingChanges !== undefined
+          ? { confirmDiscardPending: switchOptions.confirmPendingChanges }
+          : {}),
       });
+      if (switched.status === "cancelled") {
+        return { status: "cancelled", pendingCount: switched.pendingCount };
+      }
+      return { status: switched.status };
+    },
+    updateWidget: (props) => {
+      dailyRecallWidget.updateSnapshot(props);
+    },
+  });
+  if (isMobileSyncInvalidated(startEpoch)) {
+    return { ok: false, reason: "cancelled" };
+  }
+  if (!outcome.ok) {
+    if (outcome.reason === "pending_space_switch_confirmation") {
+      markMobileSpaceBlocked("switch_cancelled");
     }
     return outcome;
-  } catch (error) {
-    if (!isMobileSyncInvalidated(startEpoch)) {
-      markMobileSpaceBlocked("lookup_failed");
-    }
-    throw error;
   }
+  if (outcome.result.requiresSignIn) {
+    const openStore = getOpenMobileSpaceStore();
+    if (
+      openStore !== null &&
+      userId !== null &&
+      openStore.getVerifiedUserId() === userId
+    ) {
+      openStore.clearVerifiedUserId();
+    }
+    markMobileSpaceBlocked("auth_required");
+    return outcome;
+  }
+  if (userId !== null && outcome.result.spaceId !== undefined) {
+    markMobileSpaceVerified({
+      userId,
+      spaceId: outcome.result.spaceId,
+      syncEpoch: startEpoch,
+      store: getMobileSpaceStore(),
+    });
+  }
+  return outcome;
 }

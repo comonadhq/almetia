@@ -5,9 +5,9 @@ import { Pressable, StyleSheet, Text, View } from "react-native";
 import { useMobileAuth } from "@/lib/auth/auth-context";
 import { getMobileSpaceStore } from "@/lib/local-db";
 import {
-  getMobileSpaceVerificationState,
   readAuthorizedRecallCards,
   type RecallDueCardRow,
+  resolveAuthorizedMobileSpaceId,
   subscribeMobileSpaceView,
 } from "@/lib/mobile-space-view";
 import { queueOfflineReview } from "@/lib/mobile-sync";
@@ -27,13 +27,11 @@ export default function MobileRecallScreen() {
   const sessionUserId = session?.user.id ?? userEmail ?? null;
   const sessionUserIdRef = useRef<string | null>(sessionUserId);
   sessionUserIdRef.current = sessionUserId;
-  const lastUserIdRef = useRef<string | null>(sessionUserId);
   const [cards, setCards] = useState<readonly RecallDueCardRow[]>([]);
 
   const reload = useCallback(() => {
     const nextCards = readAuthorizedRecallCards({
       sessionUserId: sessionUserIdRef.current,
-      previousUserId: lastUserIdRef.current,
       getStore: getMobileSpaceStore,
     });
     setCards(nextCards);
@@ -50,33 +48,27 @@ export default function MobileRecallScreen() {
   useEffect(() => {
     if (sessionUserId === null) {
       setCards([]);
-      lastUserIdRef.current = null;
       return;
     }
-    if (
-      lastUserIdRef.current !== null &&
-      lastUserIdRef.current !== sessionUserId
-    ) {
-      setCards([]);
-    }
     reload();
-    lastUserIdRef.current = sessionUserId;
   }, [sessionUserId, reload]);
 
   const current = cards[0];
 
   function handleRate(rating: ReviewRating) {
-    if (current === undefined || sessionUserIdRef.current === null) return;
-    const verification = getMobileSpaceVerificationState();
-    if (verification.status === "blocked") return;
+    const activeUserId = sessionUserIdRef.current;
+    if (current === undefined || activeUserId === null) return;
     const store = getMobileSpaceStore();
+    const spaceId = resolveAuthorizedMobileSpaceId({
+      sessionUserId: activeUserId,
+      getStore: () => store,
+    });
+    if (spaceId === null) return;
     queueOfflineReview(store, {
       id: `review:${current.id}:${Date.now()}`,
       cardId: current.id,
       rating,
-      ...(verification.status === "verified"
-        ? { spaceId: verification.spaceId }
-        : {}),
+      spaceId,
     });
     setCards((prev) => prev.slice(1));
   }

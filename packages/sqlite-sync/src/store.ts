@@ -145,8 +145,11 @@ export interface LocalSpaceStore {
   readonly getSyncCursor: () => SyncCursor;
   readonly getSyncState: () => SyncState;
   readonly getActiveSpaceId: () => string | null;
+  readonly getVerifiedUserId: () => string | null;
   readonly resolveCachedSpace: () => CachedSpaceState;
   readonly setActiveSpaceId: (spaceId: string) => void;
+  readonly setActiveSpaceOwner: (spaceId: string, userId: string) => void;
+  readonly clearVerifiedUserId: () => void;
   readonly assignUnassignedOutboxSpace: (spaceId: string) => void;
   readonly getTableRowCounts: () => LocalTableCounts;
   readonly applyDelta: (payload: SyncDeltaPayload) => SyncCursorState;
@@ -295,6 +298,20 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
     return value.length > 0 ? value : null;
   }
 
+  function getVerifiedUserId(): string | null {
+    const rows = driver.all(
+      "select value from sync_meta where key = 'active_user_id' limit 1",
+    );
+    const first = rows[0];
+    if (first === undefined) return null;
+    const value = MetaRowSchema.parse(first).value;
+    return value.length > 0 ? value : null;
+  }
+
+  function clearVerifiedUserId(): void {
+    driver.run("delete from sync_meta where key = 'active_user_id'");
+  }
+
   function resolveCachedSpace(): CachedSpaceState {
     const existing = getActiveSpaceId();
     if (existing !== null) {
@@ -337,6 +354,7 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
     const [onlySpaceId] = Array.from(discoveredSpaceIds);
     if (onlySpaceId !== undefined) {
       writeMeta("active_space_id", onlySpaceId);
+      clearVerifiedUserId();
       return { kind: "assigned", spaceId: onlySpaceId };
     }
 
@@ -370,6 +388,9 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
   function setActiveSpaceId(spaceId: string): void {
     const previousActiveSpaceId = getActiveSpaceId();
     writeMeta("active_space_id", spaceId);
+    if (previousActiveSpaceId !== spaceId) {
+      clearVerifiedUserId();
+    }
     assignUnassignedOutboxSpace(spaceId);
     if (previousActiveSpaceId === spaceId && spaceId.length > 0) {
       driver.run(
@@ -377,6 +398,16 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
         [spaceId],
       );
     }
+  }
+
+  function setActiveSpaceOwner(spaceId: string, userId: string): void {
+    if (spaceId.length === 0 || userId.length === 0) {
+      return;
+    }
+    driver.transaction(() => {
+      setActiveSpaceId(spaceId);
+      writeMeta("active_user_id", userId);
+    });
   }
 
   function countTable(table: "documents" | "highlights" | "notes"): number {
@@ -639,8 +670,11 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
     getSyncCursor,
     getSyncState,
     getActiveSpaceId,
+    getVerifiedUserId,
     resolveCachedSpace,
     setActiveSpaceId,
+    setActiveSpaceOwner,
+    clearVerifiedUserId,
     assignUnassignedOutboxSpace,
     getTableRowCounts,
     applyDelta,

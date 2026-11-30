@@ -18,9 +18,9 @@ import {
 import { getMobileSpaceStore } from "@/lib/local-db";
 import {
   type LibraryDocumentRow,
-  markMobileSpaceBlocked,
   readVerifiedLibraryView,
   refreshLibraryView,
+  resolveAuthorizedMobileSpaceId,
   subscribeMobileSpaceView,
 } from "@/lib/mobile-space-view";
 import {
@@ -115,9 +115,12 @@ export default function LibraryScreen() {
         },
       });
     } catch (err) {
-      markMobileSpaceBlocked("lookup_failed");
-      setDocs([]);
-      setFailedItems([]);
+      const view = readVerifiedLibraryView({
+        sessionUserId: sessionUserIdRef.current,
+        getStore: getMobileSpaceStore,
+      });
+      setDocs(view.docs);
+      setFailedItems(view.failedItems);
       setSyncError(err instanceof Error ? err.message : "Retry failed");
     } finally {
       retryInFlightRef.current = false;
@@ -126,9 +129,19 @@ export default function LibraryScreen() {
   }, []);
 
   const handleDiscardFailed = useCallback((id: string) => {
-    if (retryInFlightRef.current || sessionUserIdRef.current === null) return;
+    const activeUserId = sessionUserIdRef.current;
+    if (retryInFlightRef.current || activeUserId === null) return;
     const store = getMobileSpaceStore();
-    setFailedItems(discardFailedOutboxEntry(store, id));
+    const spaceId = resolveAuthorizedMobileSpaceId({
+      sessionUserId: activeUserId,
+      getStore: () => store,
+    });
+    if (spaceId === null) {
+      setDocs([]);
+      setFailedItems([]);
+      return;
+    }
+    setFailedItems(discardFailedOutboxEntry(store, id, spaceId));
   }, []);
 
   useEffect(() => subscribeMobileSpaceView(reloadVerified), [reloadVerified]);
@@ -140,8 +153,12 @@ export default function LibraryScreen() {
   );
 
   useEffect(() => {
-    setDocs([]);
-    setFailedItems([]);
+    const view = readVerifiedLibraryView({
+      sessionUserId,
+      getStore: getMobileSpaceStore,
+    });
+    setDocs(view.docs);
+    setFailedItems(view.failedItems);
     setSyncError(null);
     if (sessionUserId !== null) {
       void handleRefresh();

@@ -74,6 +74,7 @@ export type MobileSyncStoreSource =
 export type MobileSyncOptions = MobileSyncStoreSource & {
   readonly apiBaseUrl: string;
   readonly authToken: string;
+  readonly userId?: string;
   readonly spaceId?: string;
   readonly fetchFn?: SyncFetch;
   readonly nowIso?: string;
@@ -257,6 +258,19 @@ type PreparedMobileSpace =
   | { readonly kind: "auth_required" }
   | { readonly kind: "pending_confirmation"; readonly pendingCount: number };
 
+function revokeStoreOwnerIfMatched(
+  store: LocalSpaceStore,
+  userId: string | undefined,
+): void {
+  if (
+    userId !== undefined &&
+    userId.length > 0 &&
+    store.getVerifiedUserId() === userId
+  ) {
+    store.clearVerifiedUserId();
+  }
+}
+
 async function prepareMobileSyncSpace(
   options: MobileSyncOptions,
   epoch: number,
@@ -275,6 +289,9 @@ async function prepareMobileSyncSpace(
         kind: "pending_confirmation",
         pendingCount: switched.pendingCount ?? 0,
       };
+    }
+    if (options.userId !== undefined && options.userId.length > 0) {
+      switched.store.setActiveSpaceOwner(resolved.spaceId, options.userId);
     }
     return {
       kind: "ready",
@@ -303,6 +320,9 @@ async function prepareMobileSyncSpace(
       kind: "pending_confirmation",
       pendingCount: outcome.pendingCount,
     };
+  }
+  if (options.userId !== undefined && options.userId.length > 0) {
+    store.setActiveSpaceOwner(resolved.spaceId, options.userId);
   }
   return {
     kind: "ready",
@@ -351,6 +371,7 @@ async function syncMobileSpaceUnlocked(
         widgetProps: SIGNED_OUT_DAILY_RECALL_WIDGET_PROPS,
       };
     }
+    revokeStoreOwnerIfMatched(options.store, options.userId);
     const dueCards = options.store.listDueRecallCards(options.nowIso, 15);
     return {
       flushedCount: 0,
@@ -369,6 +390,7 @@ async function syncMobileSpaceUnlocked(
   });
   assertSyncValid(epoch, signal);
   if (flushed.requiresSignIn) {
+    revokeStoreOwnerIfMatched(prepared.store, options.userId);
     const dueCards = prepared.store.listDueRecallCards(options.nowIso, 15);
     return {
       flushedCount: flushed.flushedCount,
@@ -386,6 +408,9 @@ async function syncMobileSpaceUnlocked(
     signal,
   );
   assertSyncValid(epoch, signal);
+  if (pulled.requiresSignIn) {
+    revokeStoreOwnerIfMatched(prepared.store, options.userId);
+  }
   return {
     flushedCount: flushed.flushedCount,
     failedCount: flushed.failedCount,
@@ -416,6 +441,9 @@ export async function flushOutbox(
           return createCancelledOutboxReport();
         }
         if (prepared.kind === "auth_required") {
+          if (options.store !== undefined) {
+            revokeStoreOwnerIfMatched(options.store, options.userId);
+          }
           return {
             flushedCount: 0,
             failedCount: 0,
@@ -430,6 +458,9 @@ export async function flushOutbox(
           signal,
         });
         assertSyncValid(epoch, signal);
+        if (report.requiresSignIn) {
+          revokeStoreOwnerIfMatched(prepared.store, options.userId);
+        }
         return report;
       });
     } catch (error) {
@@ -471,6 +502,7 @@ export async function pullMobileDelta(
               requiresSignIn: true,
             };
           }
+          revokeStoreOwnerIfMatched(options.store, options.userId);
           const dueCards = options.store.listDueRecallCards(options.nowIso, 15);
           return {
             stats: options.store.getStats(),
@@ -479,7 +511,16 @@ export async function pullMobileDelta(
             requiresSignIn: true,
           };
         }
-        return pullMobileDeltaPrepared(options, prepared.store, epoch, signal);
+        const pulled = await pullMobileDeltaPrepared(
+          options,
+          prepared.store,
+          epoch,
+          signal,
+        );
+        if (pulled.requiresSignIn) {
+          revokeStoreOwnerIfMatched(prepared.store, options.userId);
+        }
+        return pulled;
       });
     } catch (error) {
       if (
@@ -549,6 +590,7 @@ export interface ActiveMobileSpaceSyncDependencies {
   readonly getAccessToken: () => Promise<string>;
   readonly getStore: () => LocalSpaceStore;
   readonly apiBaseUrl: string;
+  readonly userId?: string;
   readonly switchSpace: (
     nextSpaceId: string,
     options: {
@@ -590,6 +632,7 @@ export async function runActiveMobileSpaceSync(
     apiBaseUrl: deps.apiBaseUrl,
     authToken,
     syncEpoch: epoch,
+    ...(deps.userId !== undefined ? { userId: deps.userId } : {}),
     ...(deps.fetchFn !== undefined ? { fetchFn: deps.fetchFn } : {}),
     ...(deps.nowIso !== undefined ? { nowIso: deps.nowIso } : {}),
     switchSpace: async (nextSpaceId, { signal }) => {

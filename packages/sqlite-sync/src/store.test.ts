@@ -908,4 +908,37 @@ describe("@almetia/sqlite-sync", () => {
     expect(sentForNullTest).toEqual([]);
     nullableStore.close();
   });
+
+  test("persists verified active_user_id alongside active_space_id and clears it on Space change, explicit clear, or wipe", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+
+    expect(store.getVerifiedUserId()).toBeNull();
+
+    store.setActiveSpaceOwner("space-a", "user-a");
+    expect(store.getActiveSpaceId()).toBe("space-a");
+    expect(store.getVerifiedUserId()).toBe("user-a");
+
+    store.setActiveSpaceId("space-a");
+    expect(store.getVerifiedUserId()).toBe("user-a");
+
+    store.setActiveSpaceId("space-b");
+    expect(store.getActiveSpaceId()).toBe("space-b");
+    expect(store.getVerifiedUserId()).toBeNull();
+
+    store.setActiveSpaceOwner("space-b", "user-b");
+    expect(store.getVerifiedUserId()).toBe("user-b");
+
+    store.clearVerifiedUserId();
+    expect(store.getActiveSpaceId()).toBe("space-b");
+    expect(store.getVerifiedUserId()).toBeNull();
+
+    store.setActiveSpaceOwner("space-b", "user-b");
+    wipe(store);
+    expect(store.getActiveSpaceId()).toBeNull();
+    expect(store.getVerifiedUserId()).toBeNull();
+
+    store.close();
+  });
 });

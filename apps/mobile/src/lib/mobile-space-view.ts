@@ -81,14 +81,43 @@ export function subscribeMobileSpaceView(listener: () => void): () => void {
   };
 }
 
+export function isTrustedOfflineCache(
+  store: LocalSpaceStore,
+  sessionUserId: string | null,
+): boolean {
+  if (sessionUserId === null || sessionUserId.length === 0) {
+    return false;
+  }
+  const activeSpaceId = store.getActiveSpaceId();
+  if (activeSpaceId === null || activeSpaceId.length === 0) {
+    return false;
+  }
+  return store.getVerifiedUserId() === sessionUserId;
+}
+
+function revokeVerifiedSpaceOwner(
+  store: LocalSpaceStore,
+  sessionUserId: string | null,
+): void {
+  if (
+    sessionUserId !== null &&
+    sessionUserId.length > 0 &&
+    store.getVerifiedUserId() === sessionUserId
+  ) {
+    store.clearVerifiedUserId();
+  }
+}
+
 export function markMobileSpaceVerified(params: {
   readonly userId: string;
   readonly spaceId: string;
   readonly syncEpoch: number;
+  readonly store?: LocalSpaceStore;
 }): void {
   if (isMobileSyncInvalidated(params.syncEpoch)) {
     return;
   }
+  params.store?.setActiveSpaceOwner(params.spaceId, params.userId);
   verificationState = {
     status: "verified",
     userId: params.userId,
@@ -112,32 +141,89 @@ export function resetMobileSpaceVerificationState(): void {
   emitMobileSpaceViewChange();
 }
 
+export function resolveAuthorizedMobileSpaceId(params: {
+  readonly sessionUserId: string | null;
+  readonly previousUserId?: string | null;
+  readonly getStore: () => LocalSpaceStore;
+  readonly verification?: MobileSpaceVerificationState;
+  readonly currentSyncEpoch?: number;
+}): string | null {
+  if (params.sessionUserId === null || params.sessionUserId.length === 0) {
+    return null;
+  }
+  if (
+    params.previousUserId !== undefined &&
+    params.previousUserId !== null &&
+    params.previousUserId !== params.sessionUserId
+  ) {
+    return null;
+  }
+  const verification = params.verification ?? verificationState;
+  const epoch = params.currentSyncEpoch ?? getMobileSyncEpoch();
+  if (isMobileSyncInvalidated(epoch)) {
+    return null;
+  }
+  switch (verification.status) {
+    case "blocked":
+      return null;
+    case "verified": {
+      if (
+        verification.userId !== params.sessionUserId ||
+        verification.syncEpoch !== epoch
+      ) {
+        return null;
+      }
+      const store = params.getStore();
+      if (
+        !isTrustedOfflineCache(store, params.sessionUserId) ||
+        store.getActiveSpaceId() !== verification.spaceId
+      ) {
+        return null;
+      }
+      return verification.spaceId;
+    }
+    case "idle": {
+      const store = params.getStore();
+      if (!isTrustedOfflineCache(store, params.sessionUserId)) {
+        return null;
+      }
+      return store.getActiveSpaceId();
+    }
+    default: {
+      const unhandled: never = verification;
+      return unhandled;
+    }
+  }
+}
+
 export function readVerifiedLibraryView(params: {
   readonly sessionUserId: string | null;
   readonly getStore: () => LocalSpaceStore;
   readonly verification?: MobileSpaceVerificationState;
   readonly currentSyncEpoch?: number;
 }): LibraryViewSnapshot {
-  if (params.sessionUserId === null) {
+  let cachedStore: LocalSpaceStore | undefined;
+  const getStoreOnce = (): LocalSpaceStore => {
+    cachedStore ??= params.getStore();
+    return cachedStore;
+  };
+  const spaceId = resolveAuthorizedMobileSpaceId({
+    sessionUserId: params.sessionUserId,
+    getStore: getStoreOnce,
+    ...(params.verification !== undefined
+      ? { verification: params.verification }
+      : {}),
+    ...(params.currentSyncEpoch !== undefined
+      ? { currentSyncEpoch: params.currentSyncEpoch }
+      : {}),
+  });
+  if (spaceId === null) {
     return { docs: [], failedItems: [] };
   }
-  const verification = params.verification ?? verificationState;
-  const epoch = params.currentSyncEpoch ?? getMobileSyncEpoch();
-  if (
-    verification.status !== "verified" ||
-    verification.userId !== params.sessionUserId ||
-    verification.syncEpoch !== epoch ||
-    isMobileSyncInvalidated(epoch)
-  ) {
-    return { docs: [], failedItems: [] };
-  }
-  const store = params.getStore();
-  if (store.getActiveSpaceId() !== verification.spaceId) {
-    return { docs: [], failedItems: [] };
-  }
+  const store = getStoreOnce();
   return {
     docs: store.listDocuments(),
-    failedItems: listFailedOutboxEntries(store, verification.spaceId),
+    failedItems: listFailedOutboxEntries(store, spaceId),
   };
 }
 
@@ -154,11 +240,33 @@ export async function refreshLibraryView(params: {
   try {
     outcome = await params.sync();
   } catch (err) {
-    markMobileSpaceBlocked("lookup_failed");
+    if (isMobileSyncInvalidated(startEpoch)) {
+      return { docs: [], failedItems: [], syncError: null, verified: false };
+    }
+    const syncError = err instanceof Error ? err.message : "Sync failed";
+    let cachedStore: LocalSpaceStore | undefined;
+    const getStoreOnce = (): LocalSpaceStore => {
+      cachedStore ??= params.getStore();
+      return cachedStore;
+    };
+    const trustedSpaceId = resolveAuthorizedMobileSpaceId({
+      sessionUserId: params.sessionUserId,
+      getStore: getStoreOnce,
+      currentSyncEpoch: startEpoch,
+    });
+    if (trustedSpaceId !== null) {
+      const store = getStoreOnce();
+      return {
+        docs: store.listDocuments(),
+        failedItems: listFailedOutboxEntries(store, trustedSpaceId),
+        syncError,
+        verified: true,
+      };
+    }
     return {
       docs: [],
       failedItems: [],
-      syncError: err instanceof Error ? err.message : "Sync failed",
+      syncError,
       verified: false,
     };
   }
@@ -189,6 +297,7 @@ export async function refreshLibraryView(params: {
     return { docs: [], failedItems: [], syncError: null, verified: false };
   }
   if (result.requiresSignIn) {
+    revokeVerifiedSpaceOwner(params.getStore(), params.sessionUserId);
     markMobileSpaceBlocked("auth_required");
     return {
       docs: [],
@@ -198,12 +307,17 @@ export async function refreshLibraryView(params: {
     };
   }
   const store = params.getStore();
-  const spaceId = result.spaceId ?? store.getActiveSpaceId();
+  const activeSpaceId = store.getActiveSpaceId();
+  const spaceId = result.spaceId ?? activeSpaceId;
   if (
     spaceId === null ||
     spaceId.length === 0 ||
+    (result.spaceId !== undefined &&
+      activeSpaceId !== null &&
+      activeSpaceId !== result.spaceId) ||
     isMobileSyncInvalidated(startEpoch)
   ) {
+    revokeVerifiedSpaceOwner(store, params.sessionUserId);
     markMobileSpaceBlocked("lookup_failed");
     return {
       docs: [],
@@ -216,6 +330,7 @@ export async function refreshLibraryView(params: {
     userId: params.sessionUserId,
     spaceId,
     syncEpoch: startEpoch,
+    store,
   });
   const snapshot = readVerifiedLibraryView({
     sessionUserId: params.sessionUserId,
@@ -238,53 +353,29 @@ export function readAuthorizedRecallCards(params: {
   readonly verification?: MobileSpaceVerificationState;
   readonly currentSyncEpoch?: number;
 }): readonly RecallDueCardRow[] {
-  if (params.sessionUserId === null) {
+  let cachedStore: LocalSpaceStore | undefined;
+  const getStoreOnce = (): LocalSpaceStore => {
+    cachedStore ??= params.getStore();
+    return cachedStore;
+  };
+  const spaceId = resolveAuthorizedMobileSpaceId({
+    sessionUserId: params.sessionUserId,
+    ...(params.previousUserId !== undefined
+      ? { previousUserId: params.previousUserId }
+      : {}),
+    getStore: getStoreOnce,
+    ...(params.verification !== undefined
+      ? { verification: params.verification }
+      : {}),
+    ...(params.currentSyncEpoch !== undefined
+      ? { currentSyncEpoch: params.currentSyncEpoch }
+      : {}),
+  });
+  if (spaceId === null) {
     return [];
   }
-  const verification = params.verification ?? verificationState;
-  const epoch = params.currentSyncEpoch ?? getMobileSyncEpoch();
-  if (isMobileSyncInvalidated(epoch)) {
-    return [];
-  }
-  switch (verification.status) {
-    case "blocked":
-      return [];
-    case "verified": {
-      if (
-        verification.userId !== params.sessionUserId ||
-        verification.syncEpoch !== epoch
-      ) {
-        return [];
-      }
-      const store = params.getStore();
-      if (store.getActiveSpaceId() !== verification.spaceId) {
-        return [];
-      }
-      return store.listDueRecallCards(
-        params.nowIso ?? new Date().toISOString(),
-        params.limit ?? 15,
-      );
-    }
-    case "idle": {
-      if (
-        params.previousUserId !== undefined &&
-        params.previousUserId !== null &&
-        params.previousUserId !== params.sessionUserId
-      ) {
-        return [];
-      }
-      const store = params.getStore();
-      if (store.getActiveSpaceId() === null) {
-        return [];
-      }
-      return store.listDueRecallCards(
-        params.nowIso ?? new Date().toISOString(),
-        params.limit ?? 15,
-      );
-    }
-    default: {
-      const unhandled: never = verification;
-      return unhandled;
-    }
-  }
+  return getStoreOnce().listDueRecallCards(
+    params.nowIso ?? new Date().toISOString(),
+    params.limit ?? 15,
+  );
 }
