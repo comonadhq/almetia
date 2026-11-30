@@ -223,6 +223,10 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       "/ingestion/newsletter",
       "/ingestion/readwise",
       "/notes",
+      "/projects",
+      "/projects/detail",
+      "/projects/items",
+      "/projects/items/remove",
       "/recall/daily",
       "/recall/review",
       "/recall/upgrade",
@@ -370,5 +374,105 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
     expect(Number(limited.headers.get("retry-after"))).toBeGreaterThanOrEqual(
       1,
     );
+  });
+
+  test("round-trips projects across /trpc, /v1, and /mcp and enforces projects:read on brain.search projectId", async () => {
+    const patBrainOnly = "alm_pat_brain_only_project_scope_probe_1234";
+    const patBrainAndProjects = "alm_pat_brain_and_projects_scope_probe_1234";
+    await spaceDb.client`
+      insert into private.api_tokens (space_id, name, token_hash, scopes)
+      values
+        (${space1Id}, 'brain-only', ${sha256Hex(patBrainOnly)}, ${["brain:read"]}),
+        (${space1Id}, 'brain-and-projects', ${sha256Hex(patBrainAndProjects)}, ${["brain:read", "projects:read"]})
+    `;
+
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/doors", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+    });
+
+    const createResp = await app.request("/v1/projects", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt1}`,
+      },
+      body: JSON.stringify({
+        name: "Doors Project",
+        descriptionMarkdown: "Three-door parity check",
+      }),
+    });
+    expect(createResp.status).toBe(200);
+    const created = (await createResp.json()) as {
+      project: { id: string; name: string };
+    };
+    const projectId = created.project.id;
+
+    const dupResp = await app.request("/v1/projects", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt1}`,
+      },
+      body: JSON.stringify({ name: "  doors project  " }),
+    });
+    expect(dupResp.status).toBe(409);
+
+    const trpcListResp = await app.request("/trpc/projects.list", {
+      headers: { authorization: `Bearer ${jwt1}` },
+    });
+    expect(trpcListResp.status).toBe(200);
+    const trpcList = (await trpcListResp.json()) as {
+      result: { data: { json: { projects: { id: string }[] } } };
+    };
+    expect(
+      trpcList.result.data.json.projects.some((p) => p.id === projectId),
+    ).toBe(true);
+
+    const mcpGetResp = await app.request("/mcp", {
+      method: "POST",
+      headers: {
+        ...MCP_HEADERS,
+        authorization: `Bearer ${patBrainAndProjects}`,
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 10,
+        method: "tools/call",
+        params: { name: "projects_get", arguments: { id: projectId } },
+      }),
+    });
+    expect(mcpGetResp.status).toBe(200);
+    const mcpGetBody = (await mcpGetResp.json()) as {
+      result: { content: { type: string; text: string }[] };
+    };
+    expect(
+      JSON.parse(mcpGetBody.result.content[0]?.text ?? "{}"),
+    ).toMatchObject({ project: { id: projectId, name: "Doors Project" } });
+
+    const brainOnlySearch = await app.request(
+      `/v1/brain/search?query=doors&projectId=${projectId}`,
+      { headers: { authorization: `Bearer ${patBrainOnly}` } },
+    );
+    expect(brainOnlySearch.status).toBe(403);
+
+    const scopedSearch = await app.request(
+      `/v1/brain/search?query=doors&projectId=${projectId}`,
+      { headers: { authorization: `Bearer ${patBrainAndProjects}` } },
+    );
+    expect(scopedSearch.status).toBe(200);
+
+    const user2ProjectsResp = await app.request("/v1/projects", {
+      headers: { authorization: `Bearer ${jwt2}` },
+    });
+    expect(user2ProjectsResp.status).toBe(200);
+    expect(await user2ProjectsResp.json()).toEqual({ projects: [] });
+
+    const deleteResp = await app.request(`/v1/projects?id=${projectId}`, {
+      method: "DELETE",
+      headers: { authorization: `Bearer ${jwt1}` },
+    });
+    expect(deleteResp.status).toBe(200);
   });
 });
