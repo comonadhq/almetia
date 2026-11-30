@@ -15,6 +15,9 @@ export const DEFAULT_FETCH_TIMEOUT_MS = 15_000;
 
 export type FetchStatus = "pending" | "fetching" | "ready" | "failed";
 export type DocumentId = string;
+export type RawUrl = string;
+export type SafeUrl = string;
+export type PageHtml = string;
 
 export interface CacheUrl {
   readonly spaceId: string;

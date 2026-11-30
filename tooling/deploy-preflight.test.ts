@@ -13,7 +13,7 @@ const PRODUCTION_WORKFLOW_PATH = resolve(
   "../.github/workflows/production.yml",
 );
 
-describe("tooling/deploy-preflight", () => {
+describe("tooling/deploy-preflight [control:deploy-preflight]", () => {
   test("stops API deploy when TRIGGER_SECRET_KEY or a required migration is missing", () => {
     const missingSecret = evaluateDeployPreflight({
       flySecrets: ["DATABASE_URL", "SUPABASE_JWKS_URL"],

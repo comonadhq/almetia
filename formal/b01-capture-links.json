@@ -1,0 +1,48 @@
+{
+  "version": 1,
+  "specs": ["formal/b01-capture-contract.md"],
+  "tests": [
+    "packages/domain-ingestion/src/extract.test.ts",
+    "apps/tasks/src/trigger/documents.test.ts",
+    "apps/api/src/ingestion.test.ts",
+    "tooling/deploy-preflight.test.ts",
+    "tooling/e2e/pilot-m1/capture.test.ts"
+  ],
+  "links": [
+    {
+      "criterion": "B01-TRANSPORT",
+      "controls": ["pilot-m1-prod-boot"]
+    },
+    {
+      "criterion": "B01-GUARD",
+      "controls": ["blocked-targets", "pilot-m1-blocked-targets"]
+    },
+    {
+      "criterion": "B01-SANITIZE",
+      "controls": ["pilot-m1-newsletter-sanitize"]
+    },
+    {
+      "criterion": "B01-CANONICAL",
+      "controls": ["canonical-url", "pilot-m1-canonical-save"]
+    },
+    {
+      "criterion": "B01-CACHE",
+      "controls": ["cache-terminal", "pilot-m1-fixture-cache"]
+    },
+    {
+      "criterion": "B01-RETRY",
+      "controls": ["pilot-m1-retry-cache"]
+    },
+    {
+      "criterion": "B01-PREFLIGHT",
+      "controls": ["deploy-preflight"]
+    }
+  ],
+  "exemptions": [
+    {
+      "control": "ingestion-idempotent",
+      "kind": "regression",
+      "reason": "Preserves existing idempotent Readwise and Kindle import coverage in apps/api/src/ingestion.test.ts."
+    }
+  ]
+}
