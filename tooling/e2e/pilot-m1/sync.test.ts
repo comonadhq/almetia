@@ -614,6 +614,8 @@ describe("Almetia B02 pilot-m1 sync journey", () => {
       highlights: 0,
       recallCards: 0,
       notes: 0,
+      projects: 0,
+      projectItems: 0,
       syncMeta: 0,
       syncOutbox: 0,
     });
@@ -656,6 +658,8 @@ describe("Almetia B02 pilot-m1 sync journey", () => {
       highlights: 0,
       recallCards: 0,
       notes: 0,
+      projects: 0,
+      projectItems: 0,
       syncMeta: 1,
       syncOutbox: 0,
     });

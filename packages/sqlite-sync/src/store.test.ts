@@ -438,6 +438,8 @@ describe("@almetia/sqlite-sync", () => {
       highlights: 1,
       recallCards: 1,
       notes: 1,
+      projects: 0,
+      projectItems: 0,
       syncMeta: 3,
       syncOutbox: 1,
     });
@@ -450,6 +452,8 @@ describe("@almetia/sqlite-sync", () => {
       highlights: 0,
       recallCards: 0,
       notes: 0,
+      projects: 0,
+      projectItems: 0,
       syncMeta: 0,
       syncOutbox: 0,
     });
@@ -1879,6 +1883,136 @@ describe("@almetia/sqlite-sync", () => {
       .map((row) => TableColumnRowSchema.parse(row).name);
     expect(cols).toContain("reviewed_sync_xid");
     expect(cols).toContain("reviewed_sync_seq");
+
+    store.close();
+  });
+
+  test("syncs Projects and memberships with tombstones, detects Space from Project-only DB, and wipes both tables", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+
+    store.applyDelta({
+      cursorXid: 201,
+      cursorSeq: 10,
+      nextCursor: { xid: 201, seq: 10 },
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [
+        {
+          id: "proj-1",
+          spaceId: "space-proj-only",
+          name: "Stoicism",
+          descriptionMarkdown: "Daily notes",
+          status: "active",
+          syncSeq: 9,
+          syncXid: 201,
+          updatedAt: "2026-11-30T01:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      projectItems: [
+        {
+          id: "pi-1",
+          spaceId: "space-proj-only",
+          projectId: "proj-1",
+          documentId: "doc-1",
+          highlightId: null,
+          noteId: null,
+          syncSeq: 10,
+          syncXid: 201,
+          updatedAt: "2026-11-30T01:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+    });
+
+    expect(store.listProjects()).toEqual([
+      {
+        id: "proj-1",
+        name: "Stoicism",
+        description_markdown: "Daily notes",
+        status: "active",
+        sync_seq: 9,
+      },
+    ]);
+    expect(store.listProjectItems("proj-1")).toEqual([
+      {
+        id: "pi-1",
+        project_id: "proj-1",
+        document_id: "doc-1",
+        highlight_id: null,
+        note_id: null,
+        sync_seq: 10,
+      },
+    ]);
+
+    driver.run("delete from sync_meta where key = 'active_space_id'");
+    expect(store.resolveCachedSpace()).toEqual({
+      kind: "assigned",
+      spaceId: "space-proj-only",
+    });
+
+    store.applyDelta({
+      cursorXid: 202,
+      cursorSeq: 12,
+      nextCursor: { xid: 202, seq: 12 },
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [
+        {
+          id: "proj-1",
+          spaceId: "space-proj-only",
+          name: "Stoicism",
+          descriptionMarkdown: "Daily notes",
+          status: "active",
+          syncSeq: 11,
+          syncXid: 202,
+          updatedAt: "2026-11-30T01:05:00.000Z",
+          deletedAt: "2026-11-30T01:05:00.000Z",
+        },
+      ],
+      projectItems: [
+        {
+          id: "pi-1",
+          spaceId: "space-proj-only",
+          projectId: "proj-1",
+          documentId: "doc-1",
+          highlightId: null,
+          noteId: null,
+          syncSeq: 12,
+          syncXid: 202,
+          updatedAt: "2026-11-30T01:05:00.000Z",
+          deletedAt: "2026-11-30T01:05:00.000Z",
+        },
+      ],
+    });
+
+    expect(store.listProjects()).toEqual([]);
+    expect(store.listProjectItems()).toEqual([]);
+    expect(store.getTableRowCounts().projects).toBe(1);
+    expect(store.getTableRowCounts().projectItems).toBe(1);
+
+    wipe(store);
+    expect(store.getTableRowCounts()).toEqual({
+      documents: 0,
+      documentSnapshots: 0,
+      highlights: 0,
+      recallCards: 0,
+      notes: 0,
+      projects: 0,
+      projectItems: 0,
+      syncMeta: 0,
+      syncOutbox: 0,
+    });
 
     store.close();
   });

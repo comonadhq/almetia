@@ -74,6 +74,31 @@ export const localNotes = sqliteTable("notes", {
   deletedAt: text("deleted_at"),
 });
 
+export const localProjects = sqliteTable("projects", {
+  id: text("id").primaryKey(),
+  spaceId: text("space_id").notNull(),
+  name: text("name").notNull(),
+  descriptionMarkdown: text("description_markdown").notNull().default(""),
+  status: text("status").notNull().default("active"),
+  syncSeq: integer("sync_seq").notNull(),
+  syncXid: integer("sync_xid").notNull().default(0),
+  updatedAt: text("updated_at").notNull(),
+  deletedAt: text("deleted_at"),
+});
+
+export const localProjectItems = sqliteTable("project_items", {
+  id: text("id").primaryKey(),
+  spaceId: text("space_id").notNull(),
+  projectId: text("project_id").notNull(),
+  documentId: text("document_id"),
+  highlightId: text("highlight_id"),
+  noteId: text("note_id"),
+  syncSeq: integer("sync_seq").notNull(),
+  syncXid: integer("sync_xid").notNull().default(0),
+  updatedAt: text("updated_at").notNull(),
+  deletedAt: text("deleted_at"),
+});
+
 export const syncMeta = sqliteTable("sync_meta", {
   key: text("key").primaryKey(),
   value: text("value").notNull(),
@@ -184,6 +209,31 @@ export const SyncNoteSchema = z.object({
   deletedAt: z.string().nullable(),
 });
 
+export const SyncProjectSchema = z.object({
+  id: z.string(),
+  spaceId: z.string(),
+  name: z.string(),
+  descriptionMarkdown: z.string(),
+  status: z.string(),
+  syncSeq: z.number().int().nonnegative(),
+  syncXid: z.number().int().nonnegative().default(0),
+  updatedAt: z.string(),
+  deletedAt: z.string().nullable(),
+});
+
+export const SyncProjectItemSchema = z.object({
+  id: z.string(),
+  spaceId: z.string(),
+  projectId: z.string(),
+  documentId: z.string().nullable(),
+  highlightId: z.string().nullable(),
+  noteId: z.string().nullable(),
+  syncSeq: z.number().int().nonnegative(),
+  syncXid: z.number().int().nonnegative().default(0),
+  updatedAt: z.string(),
+  deletedAt: z.string().nullable(),
+});
+
 export const SyncDeltaPayloadSchema = z.object({
   cursorSeq: z.number().int().nonnegative(),
   cursorXid: z.number().int().nonnegative().default(0),
@@ -194,6 +244,8 @@ export const SyncDeltaPayloadSchema = z.object({
   highlights: z.array(SyncHighlightSchema),
   recallCards: z.array(SyncRecallCardSchema),
   notes: z.array(SyncNoteSchema),
+  projects: z.array(SyncProjectSchema).default([]),
+  projectItems: z.array(SyncProjectItemSchema).default([]),
 });
 export type SyncDeltaPayload = z.input<typeof SyncDeltaPayloadSchema>;
 export type ParsedSyncDeltaPayload = z.infer<typeof SyncDeltaPayloadSchema>;
@@ -272,6 +324,31 @@ create table if not exists notes (
   deleted_at text
 );
 
+create table if not exists projects (
+  id text primary key,
+  space_id text not null,
+  name text not null,
+  description_markdown text not null default '',
+  status text not null default 'active',
+  sync_seq integer not null,
+  sync_xid integer not null default 0,
+  updated_at text not null,
+  deleted_at text
+);
+
+create table if not exists project_items (
+  id text primary key,
+  space_id text not null,
+  project_id text not null,
+  document_id text,
+  highlight_id text,
+  note_id text,
+  sync_seq integer not null,
+  sync_xid integer not null default 0,
+  updated_at text not null,
+  deleted_at text
+);
+
 create table if not exists sync_meta (
   key text primary key,
   value text not null
@@ -305,6 +382,9 @@ export const LOCAL_SQLITE_INDEXES_DDL = `
 create index if not exists documents_space_seq_idx on documents (space_id, sync_seq);
 create index if not exists documents_space_xid_seq_idx on documents (space_id, sync_xid, sync_seq);
 create index if not exists highlights_doc_idx on highlights (document_id);
+create index if not exists projects_space_xid_seq_idx on projects (space_id, sync_xid, sync_seq);
+create index if not exists project_items_space_xid_seq_idx on project_items (space_id, sync_xid, sync_seq);
+create index if not exists project_items_project_idx on project_items (project_id);
 create index if not exists sync_outbox_space_status_idx on sync_outbox (space_id, status, created_at);
 `;
 
