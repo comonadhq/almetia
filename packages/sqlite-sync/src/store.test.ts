@@ -2247,4 +2247,137 @@ describe("@almetia/sqlite-sync", () => {
 
     postStore.close();
   });
+
+  test("updates recall_cards.highlight_id on conflict so reassigned cards join the keeper Highlight", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+
+    store.applyDelta({
+      cursorXid: 60,
+      cursorSeq: 3,
+      nextCursor: { xid: 60, seq: 3 },
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [
+        {
+          id: "hl-dup",
+          spaceId: "space-reassign",
+          documentId: null,
+          text: "Shared text",
+          note: null,
+          color: null,
+          locationStart: null,
+          provenance: "unverified",
+          attributedTo: null,
+          attributedWork: "Old Duplicate Work",
+          attributedUrl: null,
+          attributedLocator: null,
+          convertedFromDocumentId: null,
+          anchor: null,
+          contentHash: "hash-dup",
+          syncSeq: 1,
+          syncXid: 60,
+          updatedAt: "2026-11-30T01:00:00.000Z",
+          deletedAt: null,
+        },
+        {
+          id: "hl-keeper",
+          spaceId: "space-reassign",
+          documentId: null,
+          text: "Shared text",
+          note: "Merged note",
+          color: null,
+          locationStart: null,
+          provenance: "verified",
+          attributedTo: "Keeper Author",
+          attributedWork: "Keeper Work",
+          attributedUrl: null,
+          attributedLocator: null,
+          convertedFromDocumentId: null,
+          anchor: null,
+          contentHash: "hash-keeper",
+          syncSeq: 2,
+          syncXid: 60,
+          updatedAt: "2026-11-30T01:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      recallCards: [
+        {
+          id: "card-reassigned",
+          spaceId: "space-reassign",
+          highlightId: "hl-dup",
+          mode: "qa",
+          front: "Question?",
+          back: "Answer",
+          dueAt: "2026-11-30T00:00:00.000Z",
+          reps: 1,
+          muted: false,
+          syncSeq: 3,
+          syncXid: 60,
+          updatedAt: "2026-11-30T01:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      notes: [],
+    });
+
+    store.applyDelta({
+      cursorXid: 61,
+      cursorSeq: 5,
+      nextCursor: { xid: 61, seq: 5 },
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [
+        {
+          id: "hl-dup",
+          spaceId: "space-reassign",
+          documentId: null,
+          text: "Shared text",
+          note: null,
+          color: null,
+          locationStart: null,
+          provenance: "unverified",
+          attributedTo: null,
+          attributedWork: "Old Duplicate Work",
+          attributedUrl: null,
+          attributedLocator: null,
+          convertedFromDocumentId: null,
+          anchor: null,
+          contentHash: "hash-dup",
+          syncSeq: 4,
+          syncXid: 61,
+          updatedAt: "2026-11-30T02:00:00.000Z",
+          deletedAt: "2026-11-30T02:00:00.000Z",
+        },
+      ],
+      recallCards: [
+        {
+          id: "card-reassigned",
+          spaceId: "space-reassign",
+          highlightId: "hl-keeper",
+          mode: "qa",
+          front: "Question?",
+          back: "Answer",
+          dueAt: "2026-11-30T00:00:00.000Z",
+          reps: 1,
+          muted: false,
+          syncSeq: 5,
+          syncXid: 61,
+          updatedAt: "2026-11-30T02:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      notes: [],
+    });
+
+    const due = store.listDueRecallCards("2026-11-30T03:00:00.000Z");
+    expect(due).toHaveLength(1);
+    expect(due[0]?.highlight_id).toBe("hl-keeper");
+    expect(due[0]?.document_title).toBe("Keeper Work");
+    store.close();
+  });
 });

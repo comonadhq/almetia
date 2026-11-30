@@ -911,6 +911,7 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
             due_at, reps, muted, sync_seq, sync_xid, updated_at, deleted_at
           ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           on conflict(id) do update set
+            highlight_id = excluded.highlight_id,
             mode = excluded.mode,
             front = excluded.front,
             back = excluded.back,
