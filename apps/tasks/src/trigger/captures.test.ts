@@ -4,6 +4,7 @@ import {
   bootSpaceDb,
   captureEvents,
   documents,
+  highlights,
   notes,
   type SpaceDb,
   spaces,
@@ -386,5 +387,70 @@ describe("apps/tasks capture replay, URL status sync, and 30-day purge", () => {
       .limit(1);
     expect(afterNote?.title).toBe("Original Safe Title");
     expect(afterNote?.bodyMarkdown).toBe("Original safe body");
+  });
+
+  test("attaches replayed Kindle highlights to an existing book matched by ASIN instead of skipping", async () => {
+    const claimToken = randomUUID();
+    const asin = "B08MATCH99";
+    const seeded = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const [existingBook] = await tx
+          .insert(documents)
+          .values({
+            spaceId,
+            kind: "book",
+            title: "Existing Kindle Book",
+            author: "Seneca",
+            canonicalUrl: null,
+            asin,
+            externalId: `kindle:${asin}`,
+            readingStatus: "archived",
+            brainStatus: "evergreen",
+            fetchStatus: "ready",
+          })
+          .returning({ id: documents.id });
+        if (existingBook === undefined) throw new Error("Failed to seed book");
+
+        const annotationsHtml = `
+          <div id="kp-notebook-annotations">
+            <div class="a-row a-spacing-base">
+              <span id="annotationHighlightHeader">Yellow highlight | Location: 412</span>
+              <span id="highlight">Replay must attach to the existing ASIN book instead of skipping.</span>
+            </div>
+          </div>
+        `;
+        const inserted = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'kindle_cloud', ${`kindle-match-${Date.now()}`}, 'dkindle', ${JSON.stringify({ asin, title: "Existing Kindle Book", author: "Seneca", annotationsHtml })}::jsonb)
+          returning id::text as id
+        `);
+        const eventId = String(Array.from(inserted)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${eventId}::uuid, ${claimToken}::uuid, 300)
+        `);
+        return { bookId: existingBook.id, eventId };
+      },
+    );
+
+    const replayed = await executeCaptureReplay(
+      { spaceId, captureEventId: seeded.eventId, claimToken },
+      { spaceDb },
+    );
+    expect(replayed.outcome).toBe("completed");
+    if (replayed.outcome === "completed") {
+      expect(replayed.resultDocumentId).toBe(seeded.bookId);
+    }
+
+    const attached = await spaceDb.db
+      .select({ text: highlights.text })
+      .from(highlights)
+      .where(eq(highlights.documentId, seeded.bookId));
+    expect(
+      attached.some((row) =>
+        row.text.includes("Replay must attach to the existing ASIN book"),
+      ),
+    ).toBe(true);
   });
 });

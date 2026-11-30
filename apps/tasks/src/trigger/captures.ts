@@ -295,6 +295,60 @@ async function finishCaptureFailed(
   return z.array(SqlUpdatedIdSchema).parse(Array.from(raw)).length > 0;
 }
 
+async function findExistingReplayDocument(
+  tx: AlmetiaDb,
+  spaceId: string,
+  doc: {
+    readonly asin: string | null;
+    readonly externalId: string | null;
+  },
+  normalizedUrl: string | null,
+): Promise<string | undefined> {
+  if (doc.asin !== null) {
+    const byAsin = await tx
+      .select({ id: documents.id })
+      .from(documents)
+      .where(
+        and(
+          eq(documents.spaceId, spaceId),
+          eq(documents.asin, doc.asin),
+          isNull(documents.deletedAt),
+        ),
+      )
+      .limit(1);
+    if (byAsin[0] !== undefined) return byAsin[0].id;
+  }
+  if (normalizedUrl !== null) {
+    const byUrl = await tx
+      .select({ id: documents.id })
+      .from(documents)
+      .where(
+        and(
+          eq(documents.spaceId, spaceId),
+          eq(documents.canonicalUrl, normalizedUrl),
+          isNull(documents.deletedAt),
+        ),
+      )
+      .limit(1);
+    if (byUrl[0] !== undefined) return byUrl[0].id;
+  }
+  if (doc.externalId !== null) {
+    const byExt = await tx
+      .select({ id: documents.id })
+      .from(documents)
+      .where(
+        and(
+          eq(documents.spaceId, spaceId),
+          eq(documents.externalId, doc.externalId),
+          isNull(documents.deletedAt),
+        ),
+      )
+      .limit(1);
+    if (byExt[0] !== undefined) return byExt[0].id;
+  }
+  return undefined;
+}
+
 async function persistReplayImportBatch(
   tx: AlmetiaDb,
   spaceId: string,
@@ -334,24 +388,12 @@ async function persistReplayImportBatch(
   for (const doc of batch.documents) {
     const normalizedUrl =
       doc.canonicalUrl !== null ? canonicalizeUrl(doc.canonicalUrl) : null;
-    const existingDoc =
-      normalizedUrl !== null
-        ? (
-            await tx
-              .select({ id: documents.id })
-              .from(documents)
-              .where(
-                and(
-                  eq(documents.spaceId, spaceId),
-                  eq(documents.canonicalUrl, normalizedUrl),
-                  isNull(documents.deletedAt),
-                ),
-              )
-              .limit(1)
-          )[0]
-        : undefined;
-
-    let documentId = existingDoc?.id;
+    let documentId = await findExistingReplayDocument(
+      tx,
+      spaceId,
+      doc,
+      normalizedUrl,
+    );
     if (documentId === undefined) {
       const [created] = await tx
         .insert(documents)
@@ -373,25 +415,38 @@ async function persistReplayImportBatch(
         })
         .onConflictDoNothing()
         .returning({ id: documents.id });
-      documentId = created?.id;
-      if (documentId !== undefined && doc.htmlContent !== null) {
-        const sanitizedHtml = sanitize(doc.htmlContent);
-        const markdownContent = sanitizeMarkdown(doc.htmlContent);
-        const contentHash = createHash("sha256")
-          .update(`${markdownContent}\0${sanitizedHtml}`, "utf8")
-          .digest("hex");
-        await tx.insert(documentSnapshots).values({
+      if (created === undefined) {
+        documentId = await findExistingReplayDocument(
+          tx,
           spaceId,
-          documentId,
-          markdownContent,
-          sanitizedHtml,
-          contentHash,
-          extractedWith: batch.sourceKind,
-        });
+          doc,
+          normalizedUrl,
+        );
+        if (documentId === undefined) {
+          throw new Error(
+            "Failed to insert or match Document during capture replay",
+          );
+        }
+      } else {
+        documentId = created.id;
+        if (doc.htmlContent !== null) {
+          const sanitizedHtml = sanitize(doc.htmlContent);
+          const markdownContent = sanitizeMarkdown(doc.htmlContent);
+          const contentHash = createHash("sha256")
+            .update(`${markdownContent}\0${sanitizedHtml}`, "utf8")
+            .digest("hex");
+          await tx.insert(documentSnapshots).values({
+            spaceId,
+            documentId,
+            markdownContent,
+            sanitizedHtml,
+            contentHash,
+            extractedWith: batch.sourceKind,
+          });
+        }
       }
     }
 
-    if (documentId === undefined) continue;
     if (firstDocumentId === null) {
       firstDocumentId = documentId;
     }
