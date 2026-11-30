@@ -1215,12 +1215,44 @@ export const appRouter = createTRPCRouter({
           return { kind: "existing_unchanged", document: existing };
         };
 
+        type SaveUrlTxOutcome =
+          | { readonly kind: "project_not_found" }
+          | {
+              readonly kind: "saved";
+              readonly outcome: SaveUrlOutcome;
+              readonly effectiveResolvedToInbox: boolean;
+            };
+
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const inserted = await runDomainEffect(
           withSpaceTxEffect(
             { userId: ctx.principal.userId, role: "authenticated" },
             (tx) =>
-              Effect.promise<SaveUrlOutcome | undefined>(async () => {
+              Effect.promise<SaveUrlTxOutcome | undefined>(async () => {
+                let effectiveResolvedToInbox = resolvedToInbox;
+                let activeProjectId: string | null = null;
+                if (resolvedProjectId !== null) {
+                  const activeProject = await tx
+                    .select({ id: projects.id })
+                    .from(projects)
+                    .where(
+                      and(
+                        eq(projects.spaceId, ctx.principal.spaceId),
+                        eq(projects.id, resolvedProjectId),
+                        isNull(projects.deletedAt),
+                      ),
+                    )
+                    .limit(1)
+                    .for("share");
+                  if (activeProject[0] !== undefined) {
+                    activeProjectId = activeProject[0].id;
+                  } else if (input.fallbackToInbox) {
+                    effectiveResolvedToInbox = true;
+                  } else {
+                    return { kind: "project_not_found" };
+                  }
+                }
+
                 const existingMatch = await findDocumentByCanonicalUrl(
                   tx,
                   ctx.principal.spaceId,
@@ -1265,15 +1297,29 @@ export const appRouter = createTRPCRouter({
                     }
                   }
                 }
-                if (saveOutcome !== undefined && resolvedProjectId !== null) {
-                  await attachDocumentToProject(
+                if (saveOutcome === undefined) {
+                  return undefined;
+                }
+                if (activeProjectId !== null) {
+                  const attached = await attachDocumentToProject(
                     tx,
                     ctx.principal.spaceId,
-                    resolvedProjectId,
+                    activeProjectId,
                     saveOutcome.document.id,
                   );
+                  if (attached === "project_not_found") {
+                    if (input.fallbackToInbox) {
+                      effectiveResolvedToInbox = true;
+                    } else {
+                      return { kind: "project_not_found" };
+                    }
+                  }
                 }
-                return saveOutcome;
+                return {
+                  kind: "saved",
+                  outcome: saveOutcome,
+                  effectiveResolvedToInbox,
+                };
               }),
           ),
           layer,
@@ -1294,8 +1340,26 @@ export const appRouter = createTRPCRouter({
             message: "Failed to save URL",
           });
         }
+        if (inserted.value.kind === "project_not_found") {
+          if (activeCapture.kind === "claimed") {
+            await transitionCaptureEvent(ctx.spaceDb, actor, {
+              kind: "fail",
+              eventId: activeCapture.event.id,
+              claimToken: activeCapture.claimToken,
+              errorCode: "project_not_found",
+              errorMessage: "Destination Project not found",
+              resolvedToInbox: false,
+            });
+          }
+          throw new TRPCError({
+            code: "NOT_FOUND",
+            message: "Destination Project not found",
+          });
+        }
 
-        const outcome = inserted.value;
+        const outcome = inserted.value.outcome;
+        const effectiveResolvedToInbox =
+          inserted.value.effectiveResolvedToInbox;
         switch (outcome.kind) {
           case "created": {
             if (activeCapture.kind === "claimed") {
@@ -1303,7 +1367,7 @@ export const appRouter = createTRPCRouter({
                 eventId: activeCapture.event.id,
                 claimToken: activeCapture.claimToken,
                 resultDocumentId: outcome.document.id,
-                resolvedToInbox,
+                resolvedToInbox: effectiveResolvedToInbox,
               });
             }
             const dispatched = await Effect.runPromiseExit(
@@ -1318,7 +1382,7 @@ export const appRouter = createTRPCRouter({
                 jobQueued: true,
                 deduplicated: false,
                 captureEventId: activeCapture.event.id,
-                resolvedToInbox,
+                resolvedToInbox: effectiveResolvedToInbox,
               };
             }
             const dispatchError = formatDispatchFailure(dispatched);
@@ -1335,7 +1399,7 @@ export const appRouter = createTRPCRouter({
                 claimToken: activeCapture.claimToken,
                 errorCode: "dispatch_failed",
                 errorMessage: dispatchError,
-                resolvedToInbox,
+                resolvedToInbox: effectiveResolvedToInbox,
               });
             }
             return {
@@ -1343,7 +1407,7 @@ export const appRouter = createTRPCRouter({
               jobQueued: false,
               deduplicated: false,
               captureEventId: activeCapture.event.id,
-              resolvedToInbox,
+              resolvedToInbox: effectiveResolvedToInbox,
             };
           }
           case "existing_retried": {
@@ -1352,7 +1416,7 @@ export const appRouter = createTRPCRouter({
                 eventId: activeCapture.event.id,
                 claimToken: activeCapture.claimToken,
                 resultDocumentId: outcome.document.id,
-                resolvedToInbox,
+                resolvedToInbox: effectiveResolvedToInbox,
               });
             }
             const dispatched = await dispatchRetryCacheJob(
@@ -1367,7 +1431,7 @@ export const appRouter = createTRPCRouter({
                 jobQueued: true,
                 deduplicated: true,
                 captureEventId: activeCapture.event.id,
-                resolvedToInbox,
+                resolvedToInbox: effectiveResolvedToInbox,
               };
             }
             const failedDoc = await markDispatchFailed(
@@ -1383,7 +1447,7 @@ export const appRouter = createTRPCRouter({
                 claimToken: activeCapture.claimToken,
                 errorCode: "dispatch_failed",
                 errorMessage: dispatched.error,
-                resolvedToInbox,
+                resolvedToInbox: effectiveResolvedToInbox,
               });
             }
             return {
@@ -1391,7 +1455,7 @@ export const appRouter = createTRPCRouter({
               jobQueued: false,
               deduplicated: true,
               captureEventId: activeCapture.event.id,
-              resolvedToInbox,
+              resolvedToInbox: effectiveResolvedToInbox,
             };
           }
           case "existing_unchanged":
@@ -1402,14 +1466,14 @@ export const appRouter = createTRPCRouter({
                   eventId: activeCapture.event.id,
                   claimToken: activeCapture.claimToken,
                   resultDocumentId: outcome.document.id,
-                  resolvedToInbox,
+                  resolvedToInbox: effectiveResolvedToInbox,
                 });
               } else if (outcome.document.fetchStatus === "failed") {
                 await linkCaptureEventResult(ctx.spaceDb, actor, {
                   eventId: activeCapture.event.id,
                   claimToken: activeCapture.claimToken,
                   resultDocumentId: outcome.document.id,
-                  resolvedToInbox,
+                  resolvedToInbox: effectiveResolvedToInbox,
                 });
                 await transitionCaptureEvent(ctx.spaceDb, actor, {
                   kind: "fail",
@@ -1418,14 +1482,14 @@ export const appRouter = createTRPCRouter({
                   errorCode: outcome.document.fetchError ?? "fetch_failed",
                   errorMessage:
                     outcome.document.fetchError ?? "Document caching failed",
-                  resolvedToInbox,
+                  resolvedToInbox: effectiveResolvedToInbox,
                 });
               } else {
                 await linkCaptureEventResult(ctx.spaceDb, actor, {
                   eventId: activeCapture.event.id,
                   claimToken: activeCapture.claimToken,
                   resultDocumentId: outcome.document.id,
-                  resolvedToInbox,
+                  resolvedToInbox: effectiveResolvedToInbox,
                 });
               }
             }
@@ -1434,7 +1498,7 @@ export const appRouter = createTRPCRouter({
               jobQueued: false,
               deduplicated: true,
               captureEventId: activeCapture.event.id,
-              resolvedToInbox,
+              resolvedToInbox: effectiveResolvedToInbox,
             };
           default: {
             const unhandled: never = outcome;

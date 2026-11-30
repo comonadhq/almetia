@@ -3,6 +3,7 @@ import {
   bootSpaceDb,
   captureEvents,
   documents,
+  projectItems,
   projects,
   type SpaceDb,
   spaces,
@@ -11,6 +12,7 @@ import {
 import { createInMemoryJobTransport, type JobTransport } from "@almetia/jobs";
 import { eq, sql } from "drizzle-orm";
 import {
+  attachDocumentToProject,
   discardCaptureEvent,
   getCaptureEvent,
   listCaptureEvents,
@@ -362,5 +364,20 @@ describe("Capture Events service", () => {
     if (capped.kind === "conflict") {
       expect(capped.code).toBe("retry_limit_reached");
     }
+  });
+
+  test("attachDocumentToProject locks and rejects soft-deleted Projects without inserting project_items", async () => {
+    const result = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_A, role: "authenticated" },
+      (tx) => attachDocumentToProject(tx, spaceId, deletedProjectId, docId),
+    );
+    expect(result).toBe("project_not_found");
+
+    const memberships = await spaceDb.db
+      .select({ id: projectItems.id })
+      .from(projectItems)
+      .where(eq(projectItems.projectId, deletedProjectId));
+    expect(memberships).toHaveLength(0);
   });
 });

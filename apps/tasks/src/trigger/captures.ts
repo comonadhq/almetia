@@ -908,7 +908,8 @@ export async function executeCaptureReplay(
                   isNull(projects.deletedAt),
                 ),
               )
-              .limit(1);
+              .limit(1)
+              .for("share");
             if (projRows[0] !== undefined) {
               activeProjectId = projRows[0].id;
             } else if (clip.fallbackToInbox || loaded.fallbackToInbox) {

@@ -1537,4 +1537,96 @@ describe("pilot-m3 B08 Capture Events end-to-end journey", () => {
       .limit(1);
     expect(completedCapture?.state).toBe("completed");
   });
+
+  test("revalidates destination Project inside saveUrl transaction so concurrent soft-delete honors fallbackToInbox true and false", async () => {
+    const authHeaders = {
+      "content-type": "application/json",
+      authorization: `Bearer ${jwtA}`,
+    };
+    const uniq = Date.now();
+
+    const makeProject = async (name: string): Promise<string> => {
+      const res = await app.request("/v1/projects", {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ name }),
+      });
+      expect(res.status).toBe(200);
+      return ProjectResponseSchema.parse(await res.json()).project.id;
+    };
+
+    const runDeleteRace = async (
+      projectId: string,
+      fallbackToInbox: boolean,
+    ) => {
+      const holdStarted = Promise.withResolvers<void>();
+      const releaseDelete = Promise.withResolvers<void>();
+      const deleterPromise = spaceDb.client.begin(async (txSql) => {
+        await txSql`select id from public.projects where id = ${projectId}::uuid for update`;
+        holdStarted.resolve();
+        await releaseDelete.promise;
+        await txSql`update public.projects set deleted_at = now() where id = ${projectId}::uuid`;
+      });
+
+      await holdStarted.promise;
+
+      const savePromise = app.request("/v1/documents/save-url", {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          url: `https://b08.example/proj-race-${fallbackToInbox ? "fb" : "strict"}-${uniq}`,
+          title: "Project Race URL",
+          projectId,
+          fallbackToInbox,
+        }),
+      });
+
+      let sawBlocked = false;
+      try {
+        const deadline = Date.now() + 5_000;
+        while (Date.now() < deadline) {
+          const blocked = await spaceDb.client<{ readonly count: string }[]>`
+            select count(*)::text as count
+            from pg_locks l
+            where l.locktype = 'transactionid' and not l.granted
+          `;
+          if (Number(blocked[0]?.count ?? "0") > 0) {
+            sawBlocked = true;
+            break;
+          }
+          await Bun.sleep(15);
+        }
+      } finally {
+        releaseDelete.resolve();
+      }
+
+      await deleterPromise;
+      const response = await savePromise;
+      return { response, sawBlocked };
+    };
+
+    const fallbackProjId = await makeProject(`Race Fallback ${uniq}`);
+    const fallbackRace = await runDeleteRace(fallbackProjId, true);
+    expect(fallbackRace.sawBlocked).toBe(true);
+    expect(fallbackRace.response.status).toBe(200);
+    const fallbackBody = SaveUrlResponseSchema.parse(
+      await fallbackRace.response.json(),
+    );
+    expect(fallbackBody.resolvedToInbox).toBe(true);
+    const fallbackItems = await spaceDb.db
+      .select({ id: projectItems.id })
+      .from(projectItems)
+      .where(eq(projectItems.projectId, fallbackProjId));
+    expect(fallbackItems).toHaveLength(0);
+
+    const strictProjId = await makeProject(`Race Strict ${uniq}`);
+    const strictRace = await runDeleteRace(strictProjId, false);
+    expect(strictRace.sawBlocked).toBe(true);
+    expect(strictRace.response.status).toBe(404);
+    const strictItems = await spaceDb.db
+      .select({ id: projectItems.id })
+      .from(projectItems)
+      .where(eq(projectItems.projectId, strictProjId));
+    expect(strictItems).toHaveLength(0);
+  });
 });

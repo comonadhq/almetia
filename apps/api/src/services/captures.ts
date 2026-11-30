@@ -754,7 +754,22 @@ export async function attachDocumentToProject(
   spaceId: string,
   projectId: string,
   documentId: string,
-): Promise<void> {
+): Promise<"attached" | "project_not_found"> {
+  const activeProject = await tx
+    .select({ id: projects.id })
+    .from(projects)
+    .where(
+      and(
+        eq(projects.spaceId, spaceId),
+        eq(projects.id, projectId),
+        isNull(projects.deletedAt),
+      ),
+    )
+    .limit(1)
+    .for("share");
+  if (activeProject[0] === undefined) {
+    return "project_not_found";
+  }
   await tx
     .insert(projectItems)
     .values({
@@ -765,4 +780,5 @@ export async function attachDocumentToProject(
       noteId: null,
     })
     .onConflictDoNothing();
+  return "attached";
 }
