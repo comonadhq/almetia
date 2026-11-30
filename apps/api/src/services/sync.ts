@@ -4,6 +4,8 @@ import {
   documentSnapshots,
   highlights,
   notes,
+  projectItems,
+  projects,
   recallCards,
 } from "@almetia/db";
 import { and, asc, eq, gt, lt, sql } from "drizzle-orm";
@@ -108,6 +110,31 @@ interface SyncNoteDto {
   readonly deletedAt: string | null;
 }
 
+interface SyncProjectDto {
+  readonly id: string;
+  readonly spaceId: string;
+  readonly name: string;
+  readonly descriptionMarkdown: string;
+  readonly status: string;
+  readonly syncSeq: number;
+  readonly syncXid: number;
+  readonly updatedAt: string;
+  readonly deletedAt: string | null;
+}
+
+interface SyncProjectItemDto {
+  readonly id: string;
+  readonly spaceId: string;
+  readonly projectId: string;
+  readonly documentId: string | null;
+  readonly highlightId: string | null;
+  readonly noteId: string | null;
+  readonly syncSeq: number;
+  readonly syncXid: number;
+  readonly updatedAt: string;
+  readonly deletedAt: string | null;
+}
+
 type TaggedSyncEntry =
   | {
       readonly kind: "document";
@@ -143,6 +170,20 @@ type TaggedSyncEntry =
       readonly syncSeq: number;
       readonly id: string;
       readonly row: SyncNoteDto;
+    }
+  | {
+      readonly kind: "project";
+      readonly syncXid: number;
+      readonly syncSeq: number;
+      readonly id: string;
+      readonly row: SyncProjectDto;
+    }
+  | {
+      readonly kind: "projectItem";
+      readonly syncXid: number;
+      readonly syncSeq: number;
+      readonly id: string;
+      readonly row: SyncProjectItemDto;
     };
 
 type SyncXidColumn =
@@ -150,21 +191,27 @@ type SyncXidColumn =
   | typeof documentSnapshots.syncXid
   | typeof highlights.syncXid
   | typeof recallCards.syncXid
-  | typeof notes.syncXid;
+  | typeof notes.syncXid
+  | typeof projects.syncXid
+  | typeof projectItems.syncXid;
 
 type SyncSeqColumn =
   | typeof documents.syncSeq
   | typeof documentSnapshots.syncSeq
   | typeof highlights.syncSeq
   | typeof recallCards.syncSeq
-  | typeof notes.syncSeq;
+  | typeof notes.syncSeq
+  | typeof projects.syncSeq
+  | typeof projectItems.syncSeq;
 
 type SyncIdColumn =
   | typeof documents.id
   | typeof documentSnapshots.id
   | typeof highlights.id
   | typeof recallCards.id
-  | typeof notes.id;
+  | typeof notes.id
+  | typeof projects.id
+  | typeof projectItems.id;
 
 function cursorPredicate(
   cursorMode: PullCursorMode,
@@ -354,6 +401,46 @@ export async function pullSpaceDelta(
     )
     .limit(fetchLimit);
 
+  const projectRows = await tx
+    .select()
+    .from(projects)
+    .where(
+      and(
+        eq(projects.spaceId, spaceId),
+        lt(projects.syncXid, snapshotXmin),
+        cursorPredicate(cursorMode, projects.syncXid, projects.syncSeq),
+      ),
+    )
+    .orderBy(
+      ...cursorOrderBy(
+        cursorMode,
+        projects.syncXid,
+        projects.syncSeq,
+        projects.id,
+      ),
+    )
+    .limit(fetchLimit);
+
+  const projectItemRows = await tx
+    .select()
+    .from(projectItems)
+    .where(
+      and(
+        eq(projectItems.spaceId, spaceId),
+        lt(projectItems.syncXid, snapshotXmin),
+        cursorPredicate(cursorMode, projectItems.syncXid, projectItems.syncSeq),
+      ),
+    )
+    .orderBy(
+      ...cursorOrderBy(
+        cursorMode,
+        projectItems.syncXid,
+        projectItems.syncSeq,
+        projectItems.id,
+      ),
+    )
+    .limit(fetchLimit);
+
   const merged: TaggedSyncEntry[] = [
     ...docRows.map((d) => ({
       kind: "document" as const,
@@ -453,6 +540,41 @@ export async function pullSpaceDelta(
         deletedAt: n.deletedAt?.toISOString() ?? null,
       },
     })),
+    ...projectRows.map((p) => ({
+      kind: "project" as const,
+      syncXid: p.syncXid,
+      syncSeq: p.syncSeq,
+      id: p.id,
+      row: {
+        id: p.id,
+        spaceId: p.spaceId,
+        name: p.name,
+        descriptionMarkdown: p.descriptionMarkdown,
+        status: p.status,
+        syncSeq: p.syncSeq,
+        syncXid: p.syncXid,
+        updatedAt: p.updatedAt.toISOString(),
+        deletedAt: p.deletedAt?.toISOString() ?? null,
+      },
+    })),
+    ...projectItemRows.map((pi) => ({
+      kind: "projectItem" as const,
+      syncXid: pi.syncXid,
+      syncSeq: pi.syncSeq,
+      id: pi.id,
+      row: {
+        id: pi.id,
+        spaceId: pi.spaceId,
+        projectId: pi.projectId,
+        documentId: pi.documentId,
+        highlightId: pi.highlightId,
+        noteId: pi.noteId,
+        syncSeq: pi.syncSeq,
+        syncXid: pi.syncXid,
+        updatedAt: pi.updatedAt.toISOString(),
+        deletedAt: pi.deletedAt?.toISOString() ?? null,
+      },
+    })),
   ];
 
   merged.sort((left, right) =>
@@ -467,6 +589,8 @@ export async function pullSpaceDelta(
   const pageHighlights: SyncHighlightDto[] = [];
   const pageRecallCards: SyncRecallCardDto[] = [];
   const pageNotes: SyncNoteDto[] = [];
+  const pageProjects: SyncProjectDto[] = [];
+  const pageProjectItems: SyncProjectItemDto[] = [];
 
   for (const entry of page) {
     switch (entry.kind) {
@@ -484,6 +608,12 @@ export async function pullSpaceDelta(
         break;
       case "note":
         pageNotes.push(entry.row);
+        break;
+      case "project":
+        pageProjects.push(entry.row);
+        break;
+      case "projectItem":
+        pageProjectItems.push(entry.row);
         break;
       default: {
         const unhandled: never = entry;
@@ -511,5 +641,7 @@ export async function pullSpaceDelta(
     highlights: pageHighlights,
     recallCards: pageRecallCards,
     notes: pageNotes,
+    projects: pageProjects,
+    projectItems: pageProjectItems,
   };
 }
