@@ -115,4 +115,49 @@ describe("withSpaceTransaction", () => {
     expect(claimCheck?.sub).toBe("");
     await spaceDb.db.execute(sql`select 1`);
   });
+
+  test("stores writer transaction id on insert and advances syncXid on update in a new transaction", async () => {
+    const inserted = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_A, role: "authenticated" },
+      async (tx) => {
+        const rows = await tx
+          .insert(documents)
+          .values({
+            spaceId: spaceAId,
+            kind: "web",
+            title: "Sync Xid Probe",
+          })
+          .returning({
+            id: documents.id,
+            syncSeq: documents.syncSeq,
+            syncXid: documents.syncXid,
+          });
+        return rows[0];
+      },
+    );
+    expect(inserted).toBeDefined();
+    if (inserted === undefined) return;
+    expect(inserted.syncXid).toBeGreaterThan(0);
+
+    const updated = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_A, role: "authenticated" },
+      async (tx) => {
+        const rows = await tx
+          .update(documents)
+          .set({ title: "Sync Xid Probe Updated" })
+          .where(eq(documents.id, inserted.id))
+          .returning({
+            syncSeq: documents.syncSeq,
+            syncXid: documents.syncXid,
+          });
+        return rows[0];
+      },
+    );
+    expect(updated).toBeDefined();
+    if (updated === undefined) return;
+    expect(updated.syncXid).toBeGreaterThan(inserted.syncXid);
+    expect(updated.syncSeq).toBeGreaterThan(inserted.syncSeq);
+  });
 });

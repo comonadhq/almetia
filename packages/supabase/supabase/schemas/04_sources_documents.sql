@@ -7,6 +7,7 @@ create table public.sources (
   cursor jsonb not null default '{}',
   last_synced_at timestamptz,
   sync_seq bigint not null default util.next_sync_seq(),
+  sync_xid bigint not null default (pg_current_xact_id()::text::bigint),
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
   deleted_at timestamptz,
@@ -18,6 +19,7 @@ create table public.sources (
 );
 
 create index sources_space_sync_idx on public.sources (space_id, sync_seq);
+create index sources_space_sync_xid_idx on public.sources (space_id, sync_xid, sync_seq);
 create unique index sources_space_kind_ext_uidx
   on public.sources (space_id, kind, external_id)
   where external_id is not null and deleted_at is null;
@@ -61,6 +63,7 @@ create table public.documents (
   ai_summary text,
   metadata jsonb not null default '{}',
   sync_seq bigint not null default util.next_sync_seq(),
+  sync_xid bigint not null default (pg_current_xact_id()::text::bigint),
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
   deleted_at timestamptz,
@@ -76,6 +79,7 @@ create table public.documents (
 );
 
 create index documents_space_sync_idx on public.documents (space_id, sync_seq);
+create index documents_space_sync_xid_idx on public.documents (space_id, sync_xid, sync_seq);
 create index documents_space_triage_idx on public.documents (space_id, reading_status, brain_status) where deleted_at is null;
 create index documents_fetch_stalled_idx
   on public.documents (fetch_status, updated_at)
@@ -117,6 +121,7 @@ create table public.document_snapshots (
   content_hash text not null,
   captured_at timestamptz not null default now(),
   sync_seq bigint not null default util.next_sync_seq(),
+  sync_xid bigint not null default (pg_current_xact_id()::text::bigint),
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
   deleted_at timestamptz,
@@ -127,6 +132,7 @@ create table public.document_snapshots (
 
 create index document_snapshots_space_doc_idx on public.document_snapshots (space_id, document_id, captured_at desc);
 create index document_snapshots_space_sync_idx on public.document_snapshots (space_id, sync_seq);
+create index document_snapshots_space_sync_xid_idx on public.document_snapshots (space_id, sync_xid, sync_seq);
 
 alter table public.document_snapshots enable row level security;
 alter table public.document_snapshots force row level security;
