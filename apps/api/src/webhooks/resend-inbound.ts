@@ -6,17 +6,12 @@ import {
 } from "@almetia/connectors";
 import type { SpaceDb } from "@almetia/db";
 import { logError } from "@almetia/logger";
-import {
-  makeSpaceDbLayer,
-  runDomainEffect,
-  withSpaceTxEffect,
-} from "@almetia/runtime";
-import { Effect } from "effect";
 import { Hono } from "hono";
 import { z } from "zod";
 import {
   reclaimFailedCaptureEvent,
   recordCaptureEvent,
+  runFencedCaptureMutation,
   transitionCaptureEvent,
 } from "../services/captures";
 import { persistImportBatch } from "../services/ingestion";
@@ -512,7 +507,6 @@ export function createInboundWebhookApp(
       return c.json({ error: "not_found", message: "Inbox not found" }, 404);
     }
 
-    const layer = makeSpaceDbLayer(spaceDb);
     const spaceId = targetSpace.id;
     const ownerId = targetSpace.owner_id;
     const actor = { userId: ownerId, spaceId };
@@ -582,21 +576,37 @@ export function createInboundWebhookApp(
       }
     }
 
-    let firstDocumentId: string | null = null;
-    const result = await runDomainEffect(
-      withSpaceTxEffect({ userId: ownerId, role: "authenticated" }, (tx) =>
-        Effect.promise(() =>
-          persistImportBatch(tx, spaceId, parsed.batch, {
-            onFirstDocumentId: (docId) => {
-              firstDocumentId = docId;
+    let fenced: Awaited<
+      ReturnType<
+        typeof runFencedCaptureMutation<
+          Awaited<ReturnType<typeof persistImportBatch>>
+        >
+      >
+    >;
+    try {
+      fenced = await runFencedCaptureMutation(spaceDb, actor, {
+        eventId: claimedCapture.eventId,
+        claimToken: claimedCapture.claimToken,
+        mutate: async (tx) => {
+          let firstDocumentId: string | null = null;
+          const persisted = await persistImportBatch(
+            tx,
+            spaceId,
+            parsed.batch,
+            {
+              onFirstDocumentId: (docId) => {
+                firstDocumentId = docId;
+              },
             },
-          }),
-        ),
-      ),
-      layer,
-    );
-
-    if (!result.ok) {
+          );
+          return {
+            complete: true,
+            value: persisted,
+            resultDocumentId: firstDocumentId,
+          };
+        },
+      });
+    } catch {
       await transitionCaptureEvent(spaceDb, actor, {
         kind: "fail",
         eventId: claimedCapture.eventId,
@@ -613,18 +623,22 @@ export function createInboundWebhookApp(
       );
     }
 
-    await transitionCaptureEvent(spaceDb, actor, {
-      kind: "complete",
-      eventId: claimedCapture.eventId,
-      claimToken: claimedCapture.claimToken,
-      resultDocumentId: firstDocumentId,
-    });
+    if (fenced.kind === "fenced_out") {
+      return c.json(
+        {
+          error: "conflict",
+          message: "Capture Event claim is no longer active",
+          captureEventId,
+        },
+        409,
+      );
+    }
 
     return c.json({
       ok: true,
       inboxSlug: parsed.inboxSlug,
       captureEventId,
-      ...result.value,
+      ...fenced.value,
     });
   });
 

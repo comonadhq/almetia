@@ -1953,4 +1953,103 @@ describe("pilot-m3 B08 Capture Events end-to-end journey", () => {
     expect(retried.highlight.text).toBe(editedText);
     expect(retried.deduplicated).toBe(true);
   });
+
+  test("rolls back Resend inbound email persistence and returns 409 when its Capture Event is discarded during fetchReceivedEmail", async () => {
+    const authHeaders = {
+      "content-type": "application/json",
+      authorization: `Bearer ${jwtA}`,
+    };
+    const uniq = Date.now();
+    const emailId = `b08-email-fenced-${uniq}`;
+    const subject = `Fenced Inbound Subject ${uniq}`;
+
+    const fencedApp = createApiApp({
+      spaceDb,
+      jwks: {
+        jwksUrl: "https://jwks.local/m3-b08-fenced",
+        fetchFn: async () =>
+          new Response(JSON.stringify({ keys: [jwkPublic] }), { status: 200 }),
+      },
+      jobTransport,
+      rateLimit: { windowMs: 60_000, maxRequests: 600 },
+      resendWebhookSecret: SVIX_SECRET,
+      resendApiKey: "re_test_b08_fenced",
+      fetchReceivedEmail: async (id) => {
+        const [processingRow] = await spaceDb.db
+          .select({ id: captureEvents.id, state: captureEvents.state })
+          .from(captureEvents)
+          .where(
+            and(
+              eq(captureEvents.spaceId, spaceAId),
+              eq(captureEvents.idempotencyKey, id),
+            ),
+          )
+          .limit(1);
+        if (
+          processingRow === undefined ||
+          processingRow.state !== "processing"
+        ) {
+          throw new Error(
+            "Expected processing email Capture Event before discard",
+          );
+        }
+        const discardRes = await app.request("/v1/captures/discard", {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({ id: processingRow.id }),
+        });
+        expect(discardRes.status).toBe(200);
+        return {
+          id,
+          from: "editor@example.com",
+          to: [`${inboxSlugA}@inbox.almetia.com`],
+          subject,
+          html: "<article><h1>Should Roll Back</h1><p>Discarded capture must not persist.</p></article>",
+          text: "Discarded capture must not persist.",
+          message_id: `<${id}@example.com>`,
+        };
+      },
+    });
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const rawBody = JSON.stringify({
+      type: "email.received",
+      data: {
+        email_id: emailId,
+        from: "editor@example.com",
+        to: [`${inboxSlugA}@inbox.almetia.com`],
+        subject,
+      },
+    });
+    const res = await fencedApp.request("/webhooks/resend/inbound", {
+      method: "POST",
+      headers: signSvix(rawBody, `svix-fenced-${uniq}`, nowSec),
+      body: rawBody,
+    });
+    expect(res.status).toBe(409);
+
+    const persistedDocs = await spaceDb.db
+      .select({ id: documents.id })
+      .from(documents)
+      .where(
+        and(eq(documents.spaceId, spaceAId), eq(documents.title, subject)),
+      );
+    expect(persistedDocs).toHaveLength(0);
+
+    const [finalCapture] = await spaceDb.db
+      .select({
+        state: captureEvents.state,
+        resultDocumentId: captureEvents.resultDocumentId,
+      })
+      .from(captureEvents)
+      .where(
+        and(
+          eq(captureEvents.spaceId, spaceAId),
+          eq(captureEvents.idempotencyKey, emailId),
+        ),
+      )
+      .limit(1);
+    expect(finalCapture?.state).toBe("discarded");
+    expect(finalCapture?.resultDocumentId).toBeNull();
+  });
 });
