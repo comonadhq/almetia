@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { SpaceDb } from "@almetia/db";
-import { createNoopJobTransport, type JobTransport } from "@almetia/jobs";
+import type { JobTransport } from "@almetia/jobs";
 import {
   CORRELATION_ID_HEADER,
   type DoorVia,
@@ -29,7 +29,7 @@ export interface CreateApiAppOptions {
   readonly spaceDb: SpaceDb;
   readonly jwks: JwksResolverOptions;
   readonly issuerBaseUrl?: string;
-  readonly jobTransport?: JobTransport;
+  readonly jobTransport: JobTransport;
   readonly rateLimit?: RateLimitOptions;
   readonly router?: AppRouter;
   readonly corsOrigins?: string[];
@@ -48,7 +48,7 @@ function viaForPath(pathname: string): DoorVia | null {
 export function createApiApp(options: CreateApiAppOptions): Hono {
   const app = new Hono();
   const router = options.router ?? appRouter;
-  const jobTransport = options.jobTransport ?? createNoopJobTransport();
+  const jobTransport = options.jobTransport;
   const issuerBaseUrl = options.issuerBaseUrl ?? "http://localhost:3602";
   const jwksVerifier = new Es256JwksVerifier(options.jwks);
   const resolver = createPrincipalResolver(options.spaceDb, jwksVerifier);

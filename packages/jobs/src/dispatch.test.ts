@@ -2,9 +2,11 @@ import { describe, expect, test } from "bun:test";
 import { Effect, Exit } from "effect";
 import {
   computeJobIdempotencyKey,
+  createInMemoryJobTransport,
   dispatchJob,
   type JobTransport,
   parseJobPayload,
+  selectTransport,
 } from "./dispatch";
 
 const SPACE_ID = "11111111-1111-4111-8111-111111111111";
@@ -92,5 +94,86 @@ describe("@almetia/jobs [criterion:JOB-1] [control:trigger-ids-only]", () => {
     );
 
     expect(Exit.isFailure(exit)).toBe(true);
+  });
+
+  test("selectTransport refuses production boot without TRIGGER_SECRET_KEY", () => {
+    const missing = selectTransport({ NODE_ENV: "production" });
+    expect(missing).toEqual({
+      ok: false,
+      message: "TRIGGER_SECRET_KEY is required when NODE_ENV=production",
+    });
+
+    const blank = selectTransport({
+      NODE_ENV: "production",
+      TRIGGER_SECRET_KEY: "   ",
+    });
+    expect(blank.ok).toBe(false);
+  });
+
+  test("selectTransport builds Trigger.dev HTTP transport when TRIGGER_SECRET_KEY is set", async () => {
+    const requests: { url: string; auth: string | null; body: string }[] = [];
+    const selection = selectTransport(
+      {
+        NODE_ENV: "production",
+        TRIGGER_SECRET_KEY: "tr_prod_secret_key",
+        TRIGGER_API_URL: "https://trigger.example.test",
+      },
+      {
+        fetchFn: async (url, init) => {
+          const headers = new Headers(init.headers);
+          requests.push({
+            url,
+            auth: headers.get("authorization"),
+            body: typeof init.body === "string" ? init.body : "",
+          });
+          return new Response(JSON.stringify({ id: "run_abc123" }), {
+            status: 200,
+          });
+        },
+      },
+    );
+
+    expect(selection.ok).toBe(true);
+    if (!selection.ok) return;
+    expect(selection.kind).toBe("trigger");
+
+    const dispatched = await Effect.runPromise(
+      dispatchJob(selection.transport, "document.cache_url", {
+        spaceId: SPACE_ID,
+        documentId: DOC_ID,
+      }),
+    );
+
+    expect(dispatched.runId).toBe("run_abc123");
+    expect(requests.length).toBe(1);
+    expect(requests[0]?.url).toBe(
+      "https://trigger.example.test/api/v1/tasks/document.cache_url/trigger",
+    );
+    expect(requests[0]?.auth).toBe("Bearer tr_prod_secret_key");
+    expect(JSON.parse(requests[0]?.body ?? "{}")).toEqual({
+      payload: { spaceId: SPACE_ID, documentId: DOC_ID },
+      options: {
+        idempotencyKey: dispatched.idempotencyKey,
+        queue: { name: "almetia-db" },
+      },
+    });
+  });
+
+  test("createInMemoryJobTransport records dispatched payloads and idempotency keys", async () => {
+    const transport = createInMemoryJobTransport();
+    const res = await Effect.runPromise(
+      dispatchJob(transport, "document.cache_url", {
+        spaceId: SPACE_ID,
+        documentId: DOC_ID,
+      }),
+    );
+    expect(transport.runs).toEqual([
+      {
+        taskId: "document.cache_url",
+        payload: { spaceId: SPACE_ID, documentId: DOC_ID },
+        idempotencyKey: res.idempotencyKey,
+        runId: res.runId,
+      },
+    ]);
   });
 });

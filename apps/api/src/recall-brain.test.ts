@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { bootSpaceDb, type SpaceDb } from "@almetia/db";
+import { createInMemoryJobTransport } from "@almetia/jobs";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { createApiApp } from "./app";
 import type { FetchLike } from "./auth/jwks";
@@ -63,6 +64,7 @@ describe("apps/api recall, highlights, notes, and hybrid brain search doors", ()
     const app = createApiApp({
       spaceDb,
       jwks: { jwksUrl: "https://jwks.local/brain", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
     });
 
     // 1. Save an unread inbox link (brainStatus = none) and highlight it

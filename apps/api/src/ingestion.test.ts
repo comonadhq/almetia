@@ -6,6 +6,7 @@ import {
   type SpaceDb,
   spaces,
 } from "@almetia/db";
+import { createInMemoryJobTransport } from "@almetia/jobs";
 import { eq } from "drizzle-orm";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { createApiApp } from "./app";
@@ -63,6 +64,7 @@ describe("apps/api ingestion and triage doors [control:ingestion-idempotent]", (
     const app = createApiApp({
       spaceDb,
       jwks: { jwksUrl: "https://jwks.local/ing", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
     });
 
     const rwPayload = {
@@ -166,6 +168,7 @@ describe("apps/api ingestion and triage doors [control:ingestion-idempotent]", (
     const app = createApiApp({
       spaceDb,
       jwks: { jwksUrl: "https://jwks.local/ing", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
     });
 
     const saveResp = await app.request("/v1/documents/save-url", {
