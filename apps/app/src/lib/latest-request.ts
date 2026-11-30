@@ -1,46 +1,61 @@
-export interface LatestRequestGuard {
-  begin(): number;
-  isCurrent(token: number): boolean;
-  captureView(): number;
-  isViewCurrent(viewToken: number): boolean;
+export interface LatestRequestGuard<T> {
+  begin(view: T): number;
+  isCurrent(token: number, view: T): boolean;
+  getActiveView(): T;
+  setActiveView(view: T): void;
+  isActive(): boolean;
   invalidate(): void;
 }
 
-export function createLatestRequestGuard(): LatestRequestGuard {
+export function createLatestRequestGuard<T>(
+  initialView: T,
+): LatestRequestGuard<T> {
   let latestToken = 0;
-  let viewToken = 0;
+  let activeView: T = initialView;
+  let active = true;
 
   return {
-    begin() {
+    begin(view: T) {
+      if (!active || view !== activeView) {
+        return 0;
+      }
       latestToken += 1;
       return latestToken;
     },
-    isCurrent(token: number) {
-      return token === latestToken;
+    isCurrent(token: number, view: T) {
+      return (
+        active && token > 0 && token === latestToken && view === activeView
+      );
     },
-    captureView() {
-      return viewToken;
+    getActiveView() {
+      return activeView;
     },
-    isViewCurrent(token: number) {
-      return token === viewToken;
+    setActiveView(view: T) {
+      if (view !== activeView) {
+        activeView = view;
+        latestToken += 1;
+      }
+      active = true;
+    },
+    isActive() {
+      return active;
     },
     invalidate() {
       latestToken += 1;
-      viewToken += 1;
+      active = false;
     },
   };
 }
 
-export async function runWithViewRefresh(
-  guard: LatestRequestGuard,
+export async function runWithViewRefresh<T>(
+  guard: LatestRequestGuard<T>,
   mutate: () => Promise<void>,
-  refresh: () => Promise<void>,
+  refresh: (view: T) => Promise<void>,
 ): Promise<boolean> {
-  const viewToken = guard.captureView();
   await mutate();
-  if (!guard.isViewCurrent(viewToken)) {
+  if (!guard.isActive()) {
     return false;
   }
-  await refresh();
+  await refresh(guard.getActiveView());
   return true;
 }

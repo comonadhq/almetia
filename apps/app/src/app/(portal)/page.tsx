@@ -50,11 +50,16 @@ export default function TriageQueuePage() {
   const [titleInput, setTitleInput] = useState("");
   const [saving, setSaving] = useState(false);
   const [retryingId, setRetryingId] = useState<string | null>(null);
-  const [requestGuard] = useState(createLatestRequestGuard);
+  const [requestGuard] = useState(() =>
+    createLatestRequestGuard<TriageState>("inbox"),
+  );
 
   const loadQueue = useCallback(
     async (tab: TriageState) => {
-      const token = requestGuard.begin();
+      const token = requestGuard.begin(tab);
+      if (!requestGuard.isCurrent(token, tab)) {
+        return;
+      }
       setLoading(true);
       try {
         const client = createApiClient();
@@ -62,11 +67,11 @@ export default function TriageQueuePage() {
           readingStatus: tab,
           limit: 50,
         });
-        if (requestGuard.isCurrent(token)) {
+        if (requestGuard.isCurrent(token, tab)) {
           setDocuments(res.documents);
         }
       } catch (err) {
-        if (requestGuard.isCurrent(token)) {
+        if (requestGuard.isCurrent(token, tab)) {
           toast.error(
             err instanceof Error
               ? err.message
@@ -74,13 +79,16 @@ export default function TriageQueuePage() {
           );
         }
       } finally {
-        setLoading((prev) => (requestGuard.isCurrent(token) ? false : prev));
+        setLoading((prev) =>
+          requestGuard.isCurrent(token, tab) ? false : prev,
+        );
       }
     },
     [requestGuard],
   );
 
   useEffect(() => {
+    requestGuard.setActiveView(activeTab);
     void loadQueue(activeTab);
     return () => {
       requestGuard.invalidate();
@@ -107,7 +115,7 @@ export default function TriageQueuePage() {
           setTitleInput("");
           toast.success("Link saved to Inbox.");
         },
-        () => loadQueue(activeTab),
+        loadQueue,
       );
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Failed to save URL.");
@@ -128,7 +136,7 @@ export default function TriageQueuePage() {
           await triageDocument(client, { documentId, ...patch });
           toast.success("Document updated.");
         },
-        () => loadQueue(activeTab),
+        loadQueue,
       );
     } catch (err) {
       toast.error(
@@ -140,16 +148,21 @@ export default function TriageQueuePage() {
   async function handleRetryCache(documentId: string) {
     setRetryingId(documentId);
     try {
-      const client = createApiClient();
-      await retryDocumentCache(client, documentId);
-      toast.success("Cache retry queued.");
-      await loadQueue(activeTab);
+      await runWithViewRefresh(
+        requestGuard,
+        async () => {
+          const client = createApiClient();
+          await retryDocumentCache(client, documentId);
+          toast.success("Cache retry queued.");
+        },
+        loadQueue,
+      );
     } catch (err) {
       toast.error(
         err instanceof Error ? err.message : "Failed to retry cache.",
       );
     } finally {
-      setRetryingId(null);
+      setRetryingId((prev) => (prev === documentId ? null : prev));
     }
   }
 
@@ -219,9 +232,7 @@ export default function TriageQueuePage() {
         value={activeTab}
         onValueChange={(value) => {
           if (value === "inbox" || value === "later" || value === "archived") {
-            if (value !== activeTab) {
-              requestGuard.invalidate();
-            }
+            requestGuard.setActiveView(value);
             setActiveTab(value);
           }
         }}

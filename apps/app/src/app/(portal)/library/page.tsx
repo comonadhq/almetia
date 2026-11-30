@@ -38,11 +38,16 @@ export default function LibraryPage() {
   const [documents, setDocuments] = useState<readonly DocumentItem[]>([]);
   const [loading, setLoading] = useState(false);
   const [retryingId, setRetryingId] = useState<string | null>(null);
-  const [requestGuard] = useState(createLatestRequestGuard);
+  const [requestGuard] = useState(() =>
+    createLatestRequestGuard<"later" | "archived">("later"),
+  );
 
   const loadLibrary = useCallback(
     async (tab: "later" | "archived") => {
-      const token = requestGuard.begin();
+      const token = requestGuard.begin(tab);
+      if (!requestGuard.isCurrent(token, tab)) {
+        return;
+      }
       setLoading(true);
       try {
         const client = createApiClient();
@@ -50,11 +55,11 @@ export default function LibraryPage() {
           readingStatus: tab,
           limit: 50,
         });
-        if (requestGuard.isCurrent(token)) {
+        if (requestGuard.isCurrent(token, tab)) {
           setDocuments(res.documents);
         }
       } catch (err) {
-        if (requestGuard.isCurrent(token)) {
+        if (requestGuard.isCurrent(token, tab)) {
           toast.error(
             err instanceof Error
               ? err.message
@@ -62,13 +67,16 @@ export default function LibraryPage() {
           );
         }
       } finally {
-        setLoading((prev) => (requestGuard.isCurrent(token) ? false : prev));
+        setLoading((prev) =>
+          requestGuard.isCurrent(token, tab) ? false : prev,
+        );
       }
     },
     [requestGuard],
   );
 
   useEffect(() => {
+    requestGuard.setActiveView(activeTab);
     void loadLibrary(activeTab);
     return () => {
       requestGuard.invalidate();
@@ -87,7 +95,7 @@ export default function LibraryPage() {
           await triageDocument(client, { documentId, ...patch });
           toast.success("Document updated.");
         },
-        () => loadLibrary(activeTab),
+        loadLibrary,
       );
     } catch (err) {
       toast.error(
@@ -99,16 +107,21 @@ export default function LibraryPage() {
   async function handleRetryCache(documentId: string) {
     setRetryingId(documentId);
     try {
-      const client = createApiClient();
-      await retryDocumentCache(client, documentId);
-      toast.success("Cache retry queued.");
-      await loadLibrary(activeTab);
+      await runWithViewRefresh(
+        requestGuard,
+        async () => {
+          const client = createApiClient();
+          await retryDocumentCache(client, documentId);
+          toast.success("Cache retry queued.");
+        },
+        loadLibrary,
+      );
     } catch (err) {
       toast.error(
         err instanceof Error ? err.message : "Failed to retry cache.",
       );
     } finally {
-      setRetryingId(null);
+      setRetryingId((prev) => (prev === documentId ? null : prev));
     }
   }
 
@@ -139,9 +152,7 @@ export default function LibraryPage() {
         value={activeTab}
         onValueChange={(value) => {
           if (value === "later" || value === "archived") {
-            if (value !== activeTab) {
-              requestGuard.invalidate();
-            }
+            requestGuard.setActiveView(value);
             setActiveTab(value);
           }
         }}
