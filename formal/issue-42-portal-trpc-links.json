@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "specs": ["formal/issue-42-portal-trpc-contract.md"],
+  "tests": ["apps/app/src/lib/api.test.ts", "tooling/e2e/ui-smoke.spec.ts"],
+  "links": [
+    {
+      "criterion": "I42-TRPC-ONLY",
+      "controls": ["portal-trpc-client"]
+    },
+    {
+      "criterion": "I42-ERRORS",
+      "controls": ["portal-trpc-errors"]
+    },
+    {
+      "criterion": "I42-REVIEW-RETRY",
+      "controls": ["portal-trpc-review-retry"]
+    },
+    {
+      "criterion": "I42-TYPECHECK",
+      "controls": ["portal-trpc-typecheck"]
+    },
+    {
+      "criterion": "I42-UI-SMOKE",
+      "controls": ["ui-smoke"]
+    }
+  ],
+  "exemptions": []
+}

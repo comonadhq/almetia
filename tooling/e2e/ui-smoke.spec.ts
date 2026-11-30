@@ -434,11 +434,22 @@ test.describe("Almetia UI axe smoke", () => {
       "/settings",
     ] as const;
 
+    const trpcRequests: string[] = [];
+    const v1Requests: string[] = [];
+    page.on("request", (req) => {
+      const pathname = new URL(req.url()).pathname;
+      if (pathname.startsWith("/trpc/")) trpcRequests.push(pathname);
+      if (pathname.startsWith("/v1/")) v1Requests.push(pathname);
+    });
+
     await smokeRoutes(portalRoutes, {
       page,
       screenshotDir,
       checkSidewaysScroll: true,
     });
+
+    expect(trpcRequests.length).toBeGreaterThan(0);
+    expect(v1Requests).toEqual([]);
 
     await page.setViewportSize({ width: 375, height: 812 });
     await page.goto("/", { waitUntil: "networkidle" });
