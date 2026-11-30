@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
+import superjson from "superjson";
 import { z } from "zod";
 import {
+  ApiClientError,
   buildMcpConfigSnippet,
   createApiClient,
   createApiToken,
@@ -8,6 +10,7 @@ import {
   fetchTriageQueue,
   formatSpaceInboxAddress,
   listApiTokens,
+  mapTrpcError,
   retryDocumentCache,
   revokeApiToken,
   rotateSpaceInboxSlug,
@@ -16,7 +19,50 @@ import {
 } from "./api";
 import { parseClozeFront } from "./cloze";
 
-describe("@almetia/app client helpers", () => {
+function trpcOkResponse(data: unknown): Response {
+  return new Response(
+    JSON.stringify({ result: { data: superjson.serialize(data) } }),
+    {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    },
+  );
+}
+
+function trpcErrorResponse(
+  code: number,
+  httpStatus: number,
+  trpcCode: string,
+  message: string,
+): Response {
+  return new Response(
+    JSON.stringify({
+      error: superjson.serialize({
+        code,
+        message,
+        data: { code: trpcCode, httpStatus },
+      }),
+    }),
+    {
+      status: httpStatus,
+      headers: { "content-type": "application/json" },
+    },
+  );
+}
+
+function readTrpcInput(url: string, init?: RequestInit): unknown {
+  const method = (init?.method ?? "GET").toUpperCase();
+  if (method === "GET") {
+    const parsedUrl = new URL(url);
+    const rawInput = parsedUrl.searchParams.get("input");
+    if (rawInput === null) return undefined;
+    return superjson.parse(rawInput);
+  }
+  const body = typeof init?.body === "string" ? init.body : "{}";
+  return superjson.parse(body);
+}
+
+describe("@almetia/app client helpers [control:portal-trpc-client]", () => {
   test("parses Cloze front segments cleanly without dropping surrounding prose", () => {
     const parts = parseClozeFront(
       "In Greek thought, {{c1::metis}} pairs foresight with {{c2::craft}}.",
@@ -30,40 +76,38 @@ describe("@almetia/app client helpers", () => {
     ]);
   });
 
-  test("sends Bearer auth and parses typed REST /v1 responses", async () => {
-    const calls: { url: string; auth: string | null }[] = [];
+  test("sends Bearer auth and targets /trpc with zero /v1 requests", async () => {
+    const calls: { url: string; auth: string | null; input: unknown }[] = [];
     const client = createApiClient({
       baseUrl: "http://127.0.0.1:3602",
       token: "alm_pat_test_123",
       fetchFn: async (url, init) => {
         const headers = new Headers(init?.headers);
-        calls.push({ url, auth: headers.get("authorization") });
-        if (url.includes("/v1/documents")) {
-          return new Response(
-            JSON.stringify({
-              documents: [
-                {
-                  id: "11111111-1111-4111-8111-111111111111",
-                  spaceId: "22222222-2222-4222-8222-222222222222",
-                  kind: "web",
-                  title: "On Metis",
-                  author: null,
-                  canonicalUrl: "https://almetia.com/metis",
-                  readingStatus: "inbox",
-                  brainStatus: "none",
-                  fetchStatus: "ready",
-                  createdAt: "2026-11-29T12:00:00.000Z",
-                  updatedAt: "2026-11-29T12:00:00.000Z",
-                },
-              ],
-            }),
-            { status: 200 },
-          );
+        calls.push({
+          url,
+          auth: headers.get("authorization"),
+          input: readTrpcInput(url, init),
+        });
+        if (url.includes("/trpc/documents.list")) {
+          return trpcOkResponse({
+            documents: [
+              {
+                id: "11111111-1111-4111-8111-111111111111",
+                spaceId: "22222222-2222-4222-8222-222222222222",
+                kind: "web",
+                title: "On Metis",
+                author: null,
+                canonicalUrl: "https://almetia.com/metis",
+                readingStatus: "inbox",
+                brainStatus: "none",
+                fetchStatus: "ready",
+                createdAt: "2026-11-29T12:00:00.000Z",
+                updatedAt: "2026-11-29T12:00:00.000Z",
+              },
+            ],
+          });
         }
-        return new Response(
-          JSON.stringify({ query: "metis", scope: "evergreen", hits: [] }),
-          { status: 200 },
-        );
+        return trpcOkResponse({ query: "metis", scope: "evergreen", hits: [] });
       },
     });
 
@@ -77,31 +121,66 @@ describe("@almetia/app client helpers", () => {
     });
     expect(search.scope).toBe("evergreen");
     expect(calls[0]?.auth).toBe("Bearer alm_pat_test_123");
-    expect(calls[0]?.url).toBe(
-      "http://127.0.0.1:3602/v1/documents?readingStatus=inbox",
-    );
-    expect(calls[1]?.url).toBe(
-      "http://127.0.0.1:3602/v1/brain/search?query=metis&scope=evergreen&limit=12",
-    );
+    expect(
+      calls[0]?.url.startsWith("http://127.0.0.1:3602/trpc/documents.list"),
+    ).toBe(true);
+    expect(calls[0]?.input).toEqual({ readingStatus: "inbox" });
+    expect(
+      calls[1]?.url.startsWith("http://127.0.0.1:3602/trpc/brain.search"),
+    ).toBe(true);
+    expect(calls[1]?.input).toEqual({
+      query: "metis",
+      scope: "evergreen",
+      limit: 12,
+    });
+    for (const call of calls) {
+      expect(call.url).not.toContain("/v1/");
+    }
   });
 
-  test("fetches Space metadata and formats the personal inbox.almetia.com address", async () => {
+  test("maps tRPC HTTP errors to ApiClientError with exact status and message [control:portal-trpc-errors]", async () => {
+    const client = createApiClient({
+      baseUrl: "https://api.almetia.com",
+      token: "jwt-test",
+      fetchFn: async () =>
+        trpcErrorResponse(-32009, 409, "CONFLICT", "Event id conflict"),
+    });
+
+    let caught: unknown;
+    try {
+      await fetchSpaceMe(client);
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(ApiClientError);
+    if (caught instanceof ApiClientError) {
+      expect(caught.status).toBe(409);
+      expect(caught.message).toBe("Event id conflict");
+    }
+
+    const fallback = mapTrpcError(new Error("Network down"));
+    expect(fallback).toBeInstanceOf(ApiClientError);
+    expect(fallback.status).toBe(500);
+    expect(fallback.message).toBe("Network down");
+  });
+
+  test("fetches Space metadata and rotates inbox slug over /trpc", async () => {
     const client = createApiClient({
       baseUrl: "https://api.almetia.com",
       token: "jwt-test",
       fetchFn: async (url) => {
-        expect(url).toBe("https://api.almetia.com/v1/space/me");
-        return new Response(
-          JSON.stringify({
-            id: "space-1",
-            ownerId: "user-1",
-            name: "Personal",
-            inboxSlug: "k7m9p2q4x8",
-            plan: "personal",
-            createdAt: "2026-11-29T12:00:00.000Z",
-          }),
-          { status: 200 },
+        expect(url.startsWith("https://api.almetia.com/trpc/space.me")).toBe(
+          true,
         );
+        return trpcOkResponse({
+          id: "space-1",
+          ownerId: "user-1",
+          name: "Personal",
+          inboxSlug: "k7m9p2q4x8",
+          inboxSlugRotatedAt: null,
+          plan: "personal",
+          createdAt: "2026-11-29T12:00:00.000Z",
+        });
       },
     });
 
@@ -115,17 +194,15 @@ describe("@almetia/app client helpers", () => {
       baseUrl: "https://api.almetia.com",
       token: "jwt-test",
       fetchFn: async () =>
-        new Response(
-          JSON.stringify({
-            id: "space-2",
-            ownerId: "user-2",
-            name: null,
-            inboxSlug: "k7m9p2q4x8",
-            plan: "personal",
-            createdAt: "2026-11-29T12:00:00.000Z",
-          }),
-          { status: 200 },
-        ),
+        trpcOkResponse({
+          id: "space-2",
+          ownerId: "user-2",
+          name: null,
+          inboxSlug: "k7m9p2q4x8",
+          inboxSlugRotatedAt: null,
+          plan: "personal",
+          createdAt: "2026-11-29T12:00:00.000Z",
+        }),
     });
     const unnamedSpace = await fetchSpaceMe(nullNameClient);
     expect(unnamedSpace.name).toBeNull();
@@ -134,16 +211,13 @@ describe("@almetia/app client helpers", () => {
       baseUrl: "https://api.almetia.com",
       token: "jwt-test",
       fetchFn: async (url, init) => {
-        expect(url).toBe("https://api.almetia.com/v1/space/rotate-inbox-slug");
+        expect(url).toBe("https://api.almetia.com/trpc/space.rotateInboxSlug");
         expect(init?.method).toBe("POST");
-        return new Response(
-          JSON.stringify({
-            id: "space-1",
-            inboxSlug: "m4n6p8q2r9",
-            inboxSlugRotatedAt: "2026-11-29T19:20:00.000Z",
-          }),
-          { status: 200 },
-        );
+        return trpcOkResponse({
+          id: "space-1",
+          inboxSlug: "m4n6p8q2r9",
+          inboxSlugRotatedAt: "2026-11-29T19:20:00.000Z",
+        });
       },
     });
     const rotated = await rotateSpaceInboxSlug(rotateClient);
@@ -152,38 +226,36 @@ describe("@almetia/app client helpers", () => {
     );
   });
 
-  test("manages Personal Access Tokens and formats MCP config snippet", async () => {
+  test("manages Personal Access Tokens over /trpc and formats MCP config snippet", async () => {
     const client = createApiClient({
       baseUrl: "https://api.almetia.com",
       token: "jwt-test",
       fetchFn: async (url, init) => {
-        if (url.endsWith("/v1/space/tokens") && init?.method === "POST") {
-          return new Response(
-            JSON.stringify({
-              token: {
-                id: "tok-1",
-                name: "Claude MCP",
-                scopes: ["space:read", "brain:read"],
-                expiresAt: null,
-                revokedAt: null,
-                lastUsedAt: null,
-                createdAt: "2026-11-29T19:50:00.000Z",
-              },
-              rawToken: "alm_pat_demo_123",
-            }),
-            { status: 200 },
-          );
-        }
-        if (url.endsWith("/v1/space/tokens/revoke")) {
-          return new Response(
-            JSON.stringify({
+        expect(url).toContain("/trpc/space.");
+        if (
+          url.includes("/trpc/space.createToken") &&
+          init?.method === "POST"
+        ) {
+          return trpcOkResponse({
+            token: {
               id: "tok-1",
-              revokedAt: "2026-11-29T19:55:00.000Z",
-            }),
-            { status: 200 },
-          );
+              name: "Claude MCP",
+              scopes: ["space:read", "brain:read"],
+              expiresAt: null,
+              revokedAt: null,
+              lastUsedAt: null,
+              createdAt: "2026-11-29T19:50:00.000Z",
+            },
+            rawToken: "alm_pat_demo_123",
+          });
         }
-        return new Response(JSON.stringify({ tokens: [] }), { status: 200 });
+        if (url.includes("/trpc/space.revokeToken")) {
+          return trpcOkResponse({
+            id: "tok-1",
+            revokedAt: "2026-11-29T19:55:00.000Z",
+          });
+        }
+        return trpcOkResponse({ tokens: [] });
       },
     });
 
@@ -214,27 +286,27 @@ describe("@almetia/app client helpers", () => {
     });
   });
 
-  test("retryDocumentCache posts documentId and parses pending response", async () => {
+  test("retryDocumentCache calls /trpc/documents.retryCache with documentId", async () => {
     const client = createApiClient({
       baseUrl: "https://api.almetia.com",
       token: "jwt-test",
       fetchFn: async (url, init) => {
-        expect(url).toBe("https://api.almetia.com/v1/documents/retry-cache");
+        expect(url).toBe("https://api.almetia.com/trpc/documents.retryCache");
         expect(init?.method).toBe("POST");
-        expect(init?.body).toBe(JSON.stringify({ documentId: "doc-1" }));
-        return new Response(
-          JSON.stringify({
-            document: {
-              id: "doc-1",
-              fetchStatus: "pending",
-              fetchError: null,
-              fetchAttempts: 1,
-            },
-            jobQueued: true,
-            idempotencyKey: "key-retry-2",
-          }),
-          { status: 200 },
-        );
+        expect(readTrpcInput(url, init)).toEqual({ documentId: "doc-1" });
+        return trpcOkResponse({
+          document: {
+            id: "doc-1",
+            spaceId: "space-1",
+            title: "Cached doc",
+            canonicalUrl: "https://example.com",
+            fetchStatus: "pending",
+            fetchError: null,
+            fetchAttempts: 1,
+          },
+          jobQueued: true,
+          idempotencyKey: "key-retry-2",
+        });
       },
     });
 
@@ -244,28 +316,25 @@ describe("@almetia/app client helpers", () => {
     expect(retried.idempotencyKey).toBe("key-retry-2");
   });
 
-  test("sends UUID eventId and ISO reviewedAt on recall review submissions", async () => {
+  test("sends UUID eventId and ISO reviewedAt on /trpc/recall.submitReview retries [control:portal-trpc-review-retry]", async () => {
     const sentBodies: unknown[] = [];
     const client = createApiClient({
       baseUrl: "https://api.almetia.com",
       token: "jwt-test",
       fetchFn: async (url, init) => {
-        expect(url).toBe("https://api.almetia.com/v1/recall/review");
+        expect(url).toBe("https://api.almetia.com/trpc/recall.submitReview");
         expect(init?.method).toBe("POST");
-        const body =
-          typeof init?.body === "string" ? JSON.parse(init.body) : {};
-        sentBodies.push(body);
-        return new Response(
-          JSON.stringify({
-            card: {
-              id: "11111111-1111-4111-8111-111111111111",
-              dueAt: "2026-12-01T12:00:00.000Z",
-              reps: 1,
-            },
-            reviewLogId: "99999999-9999-4999-8999-999999999999",
-          }),
-          { status: 200 },
-        );
+        sentBodies.push(readTrpcInput(url, init));
+        return trpcOkResponse({
+          card: {
+            id: "11111111-1111-4111-8111-111111111111",
+            dueAt: "2026-12-01T12:00:00.000Z",
+            reps: 1,
+          },
+          reviewLogId: "99999999-9999-4999-8999-999999999999",
+          eventId: "22222222-2222-4222-8222-222222222222",
+          deduplicated: false,
+        });
       },
     });
 
@@ -305,5 +374,17 @@ describe("@almetia/app client helpers", () => {
       eventId: fixedEventId,
       reviewedAt: fixedReviewedAt,
     });
+  });
+
+  test("enforces compile-time AppRouter contract on the typed tRPC client [control:portal-trpc-typecheck]", () => {
+    const client = createApiClient({
+      baseUrl: "http://127.0.0.1:3602",
+      token: "jwt-test",
+    });
+    const assertRouterContract = () => {
+      // @ts-expect-error readingStatus must match TriageState enum from AppRouter
+      void client.trpc.documents.list.query({ readingStatus: "not_a_state" });
+    };
+    expect(typeof assertRouterContract).toBe("function");
   });
 });

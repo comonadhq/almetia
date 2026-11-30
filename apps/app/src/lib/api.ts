@@ -1,3 +1,4 @@
+import type { AppRouter } from "@almetia/api/trpc";
 import {
   BrainStateSchema,
   type BrainState,
@@ -7,9 +8,21 @@ import {
   TriageStateSchema,
   type TriageState,
 } from "@almetia/schemas";
+import {
+  createTRPCClient,
+  httpLink,
+  TRPCClientError,
+  type TRPCClient,
+} from "@trpc/client";
+import type { inferRouterInputs } from "@trpc/server";
+import superjson from "superjson";
 import { z } from "zod";
 import { createBrowserSupabaseClient } from "./supabase/browser";
 import { readSupabasePublicEnv } from "./supabase/env";
+
+type RouterInputs = inferRouterInputs<AppRouter>;
+
+export type AlmetiaTrpcClient = TRPCClient<AppRouter>;
 
 export const DEFAULT_API_BASE_URL =
   process.env.NEXT_PUBLIC_API_URL ?? "http://127.0.0.1:3602";
@@ -172,29 +185,54 @@ export type RelatedHighlightsResponse = z.infer<
   typeof RelatedHighlightsResponseSchema
 >;
 
+const AppleBooksImportInputSchema = z.strictObject({
+  annotations: z
+    .array(
+      z.strictObject({
+        assetId: z.string().min(1),
+        title: z.string().min(1),
+        author: z.string().nullable().optional(),
+        selectedText: z.string(),
+        note: z.string().nullable().optional(),
+        chapter: z.string().nullable().optional(),
+        location: z.string().nullable().optional(),
+        style: z.number().int().min(0).max(5).nullable().optional(),
+        createdAt: z.string().nullable().optional(),
+      }),
+    )
+    .max(50_000),
+}) satisfies z.ZodType<RouterInputs["ingestion"]["importAppleBooks"]>;
+
+const KoboImportInputSchema = z.strictObject({
+  bookmarks: z
+    .array(
+      z.strictObject({
+        volumeId: z.string().min(1),
+        title: z.string().min(1),
+        author: z.string().nullable().optional(),
+        text: z.string(),
+        annotation: z.string().nullable().optional(),
+        chapter: z.string().nullable().optional(),
+        location: z.string().nullable().optional(),
+        color: z.number().int().min(0).max(4).nullable().optional(),
+        dateCreated: z.string().nullable().optional(),
+      }),
+    )
+    .max(50_000),
+}) satisfies z.ZodType<RouterInputs["ingestion"]["importKobo"]>;
+
 export type FetchFn = (input: string, init?: RequestInit) => Promise<Response>;
 
 export interface AlmetiaApiClient {
   readonly baseUrl: string;
   readonly token: string;
   readonly fetchFn: FetchFn;
+  readonly trpc: AlmetiaTrpcClient;
 }
 
-export function createApiClient(options?: {
-  readonly baseUrl?: string;
-  readonly token?: string;
-  readonly fetchFn?: FetchFn;
-}): AlmetiaApiClient {
-  return {
-    baseUrl: (options?.baseUrl ?? DEFAULT_API_BASE_URL).replace(/\/$/, ""),
-    token: options?.token ?? readStoredApiToken(),
-    fetchFn: options?.fetchFn ?? ((url, init) => fetch(url, init)),
-  };
-}
-
-async function resolveBearerToken(client: AlmetiaApiClient): Promise<string> {
-  if (client.token.length > 0) {
-    return client.token;
+async function resolveBearerToken(token: string): Promise<string> {
+  if (token.length > 0) {
+    return token;
   }
   if (typeof window === "undefined" || readSupabasePublicEnv() === null) {
     return "";
@@ -206,33 +244,94 @@ async function resolveBearerToken(client: AlmetiaApiClient): Promise<string> {
   return session?.access_token ?? "";
 }
 
-async function requestJson<T>(
-  client: AlmetiaApiClient,
-  path: string,
-  schema: z.ZodType<T>,
-  init?: RequestInit,
-): Promise<T> {
-  const headers = new Headers(init?.headers);
-  const bearer = await resolveBearerToken(client);
-  if (bearer.length > 0) {
-    headers.set("authorization", `Bearer ${bearer}`);
+function requestInputToUrl(input: URL | RequestInfo): string {
+  if (typeof input === "string") {
+    return input;
   }
-  if (init?.body !== undefined && !headers.has("content-type")) {
-    headers.set("content-type", "application/json");
+  if (input instanceof URL) {
+    return input.toString();
   }
-  const resp = await client.fetchFn(`${client.baseUrl}/v1${path}`, {
-    ...init,
-    headers,
+  return input.url;
+}
+
+export function createApiClient(options?: {
+  readonly baseUrl?: string;
+  readonly token?: string;
+  readonly fetchFn?: FetchFn;
+}): AlmetiaApiClient {
+  const baseUrl = (options?.baseUrl ?? DEFAULT_API_BASE_URL).replace(/\/$/, "");
+  const token = options?.token ?? readStoredApiToken();
+  const fetchFn: FetchFn =
+    options?.fetchFn ?? ((url, init) => fetch(url, init));
+
+  const trpc = createTRPCClient<AppRouter>({
+    links: [
+      httpLink({
+        url: `${baseUrl}/trpc`,
+        transformer: superjson,
+        headers: async () => {
+          const bearer = await resolveBearerToken(token);
+          if (bearer.length === 0) {
+            return {};
+          }
+          return { authorization: `Bearer ${bearer}` };
+        },
+        fetch: (input, init) => fetchFn(requestInputToUrl(input), init),
+      }),
+    ],
   });
-  const text = await resp.text();
-  if (!resp.ok) {
-    throw new ApiClientError(
-      resp.status,
-      text.length > 0 ? text : `HTTP ${resp.status}`,
-    );
+
+  return { baseUrl, token, fetchFn, trpc };
+}
+
+const TrpcErrorDataSchema = z.object({
+  httpStatus: z.number().int().optional(),
+});
+
+const TrpcErrorMetaSchema = z.object({
+  response: z
+    .object({
+      status: z.number().int(),
+    })
+    .optional(),
+});
+
+export function mapTrpcError(error: unknown): ApiClientError {
+  if (error instanceof ApiClientError) {
+    return error;
   }
-  const parsed: unknown = text.length > 0 ? JSON.parse(text) : {};
-  return schema.parse(parsed);
+  if (error instanceof TRPCClientError) {
+    const parsedData = TrpcErrorDataSchema.safeParse(error.data);
+    const parsedMeta = TrpcErrorMetaSchema.safeParse(error.meta);
+    const status =
+      parsedData.success && parsedData.data.httpStatus !== undefined
+        ? parsedData.data.httpStatus
+        : parsedMeta.success && parsedMeta.data.response !== undefined
+          ? parsedMeta.data.response.status
+          : 500;
+    const message =
+      error.message.length > 0 ? error.message : `HTTP ${String(status)}`;
+    return new ApiClientError(status, message);
+  }
+  if (error instanceof Error) {
+    return new ApiClientError(500, error.message);
+  }
+  return new ApiClientError(500, "API request failed");
+}
+
+async function runTrpc<T>(
+  invoke: () => Promise<unknown>,
+  schema: z.ZodType<T>,
+): Promise<T> {
+  try {
+    const data = await invoke();
+    return schema.parse(data);
+  } catch (error) {
+    if (error instanceof z.ZodError) {
+      throw error;
+    }
+    throw mapTrpcError(error);
+  }
 }
 
 export interface TriageFilter {
@@ -245,20 +344,17 @@ export function fetchTriageQueue(
   client: AlmetiaApiClient,
   filter: TriageFilter = {},
 ): Promise<DocumentListResponse> {
-  const params = new URLSearchParams();
-  if (filter.readingStatus !== undefined) {
-    params.set("readingStatus", filter.readingStatus);
-  }
-  if (filter.brainStatus !== undefined) {
-    params.set("brainStatus", filter.brainStatus);
-  }
-  if (filter.limit !== undefined) {
-    params.set("limit", String(filter.limit));
-  }
-  const qs = params.toString();
-  return requestJson(
-    client,
-    `/documents${qs.length > 0 ? `?${qs}` : ""}`,
+  const input: RouterInputs["documents"]["list"] = {
+    ...(filter.readingStatus !== undefined
+      ? { readingStatus: filter.readingStatus }
+      : {}),
+    ...(filter.brainStatus !== undefined
+      ? { brainStatus: filter.brainStatus }
+      : {}),
+    ...(filter.limit !== undefined ? { limit: filter.limit } : {}),
+  };
+  return runTrpc(
+    () => client.trpc.documents.list.query(input),
     DocumentListResponseSchema,
   );
 }
@@ -267,10 +363,8 @@ export function getDocumentDetail(
   client: AlmetiaApiClient,
   documentId: string,
 ): Promise<DocumentDetailResponse> {
-  const params = new URLSearchParams({ documentId });
-  return requestJson(
-    client,
-    `/documents/detail?${params.toString()}`,
+  return runTrpc(
+    () => client.trpc.documents.get.query({ documentId }),
     DocumentDetailResponseSchema,
   );
 }
@@ -279,14 +373,12 @@ export function saveUrl(
   client: AlmetiaApiClient,
   input: { readonly url: string; readonly title?: string },
 ) {
-  return requestJson(
-    client,
-    "/documents/save-url",
+  return runTrpc(
+    () => client.trpc.documents.saveUrl.mutate(input),
     z.object({
       document: z.object({ id: z.string(), title: z.string() }),
       jobQueued: z.boolean(),
     }),
-    { method: "POST", body: JSON.stringify(input) },
   );
 }
 
@@ -294,9 +386,8 @@ export function retryDocumentCache(
   client: AlmetiaApiClient,
   documentId: string,
 ) {
-  return requestJson(
-    client,
-    "/documents/retry-cache",
+  return runTrpc(
+    () => client.trpc.documents.retryCache.mutate({ documentId }),
     z.object({
       document: z.object({
         id: z.string(),
@@ -307,7 +398,6 @@ export function retryDocumentCache(
       jobQueued: z.boolean(),
       idempotencyKey: z.string().nullable(),
     }),
-    { method: "POST", body: JSON.stringify({ documentId }) },
   );
 }
 
@@ -319,9 +409,8 @@ export function triageDocument(
     readonly brainStatus?: BrainState;
   },
 ) {
-  return requestJson(
-    client,
-    "/documents/triage",
+  return runTrpc(
+    () => client.trpc.documents.triage.mutate(input),
     z.object({
       document: z.object({
         id: z.string(),
@@ -330,7 +419,6 @@ export function triageDocument(
       }),
       recallCardsEnrolled: z.number(),
     }),
-    { method: "PATCH", body: JSON.stringify(input) },
   );
 }
 
@@ -343,15 +431,13 @@ export function createHighlight(
     readonly color?: string;
   },
 ) {
-  return requestJson(
-    client,
-    "/highlights",
+  return runTrpc(
+    () => client.trpc.highlights.create.mutate(input),
     z.object({
       highlight: HighlightItemSchema,
       deduplicated: z.boolean(),
       recallCardCreated: z.boolean(),
     }),
-    { method: "POST", body: JSON.stringify(input) },
   );
 }
 
@@ -359,9 +445,8 @@ export function fetchDailyRecall(
   client: AlmetiaApiClient,
   limit = 15,
 ): Promise<RecallQueueResponse> {
-  return requestJson(
-    client,
-    `/recall/daily?limit=${limit}`,
+  return runTrpc(
+    () => client.trpc.recall.dailyGet.query({ limit }),
     RecallQueueResponseSchema,
   );
 }
@@ -380,7 +465,7 @@ export function submitRecallReview(
     readonly reviewDurationMs?: number;
   },
 ) {
-  const payload = {
+  const payload: RouterInputs["recall"]["submitReview"] = {
     cardId: input.cardId,
     rating: input.rating,
     eventId: input.eventId ?? createReviewEventId(),
@@ -389,16 +474,14 @@ export function submitRecallReview(
       ? { reviewDurationMs: input.reviewDurationMs }
       : {}),
   };
-  return requestJson(
-    client,
-    "/recall/review",
+  return runTrpc(
+    () => client.trpc.recall.submitReview.mutate(payload),
     z.object({
       card: z.object({ id: z.string(), dueAt: z.string(), reps: z.number() }),
       reviewLogId: z.string(),
       eventId: z.string().optional(),
       deduplicated: z.boolean().optional(),
     }),
-    { method: "POST", body: JSON.stringify(payload) },
   );
 }
 
@@ -406,9 +489,8 @@ export function upgradeRecallCard(
   client: AlmetiaApiClient,
   input: { readonly highlightId: string; readonly mode: "cloze" | "qa" },
 ) {
-  return requestJson(
-    client,
-    "/recall/upgrade",
+  return runTrpc(
+    () => client.trpc.recall.upgradeToActiveCard.mutate(input),
     z.object({
       card: z.object({
         id: z.string(),
@@ -417,7 +499,6 @@ export function upgradeRecallCard(
         back: z.string().nullable(),
       }),
     }),
-    { method: "POST", body: JSON.stringify(input) },
   );
 }
 
@@ -429,20 +510,22 @@ export function searchBrain(
     readonly limit?: number;
   },
 ): Promise<BrainSearchResponse> {
-  const params = new URLSearchParams({
-    query: input.query,
-    scope: input.scope,
-    limit: String(input.limit ?? 12),
-  });
-  return requestJson(
-    client,
-    `/brain/search?${params.toString()}`,
+  return runTrpc(
+    () =>
+      client.trpc.brain.search.query({
+        query: input.query,
+        scope: input.scope,
+        limit: input.limit ?? 12,
+      }),
     BrainSearchResponseSchema,
   );
 }
 
 export function listNotes(client: AlmetiaApiClient) {
-  return requestJson(client, "/notes", NoteListResponseSchema);
+  return runTrpc(
+    () => client.trpc.notes.list.query({}),
+    NoteListResponseSchema,
+  );
 }
 
 export function upsertNote(
@@ -453,11 +536,9 @@ export function upsertNote(
     readonly bodyMarkdown: string;
   },
 ) {
-  return requestJson(
-    client,
-    "/notes",
+  return runTrpc(
+    () => client.trpc.notes.upsert.mutate(input),
     z.object({ note: NoteItemSchema, linksCreated: z.number() }),
-    { method: "POST", body: JSON.stringify(input) },
   );
 }
 
@@ -468,11 +549,9 @@ export function importReadwise(
     readonly payload: unknown;
   },
 ): Promise<ImportSummaryResponse> {
-  return requestJson(
-    client,
-    "/ingestion/readwise",
+  return runTrpc(
+    () => client.trpc.ingestion.importReadwise.mutate(input),
     ImportSummaryResponseSchema,
-    { method: "POST", body: JSON.stringify(input) },
   );
 }
 
@@ -480,11 +559,9 @@ export function importKindleClippings(
   client: AlmetiaApiClient,
   clippingsText: string,
 ): Promise<ImportSummaryResponse> {
-  return requestJson(
-    client,
-    "/ingestion/kindle-clippings",
+  return runTrpc(
+    () => client.trpc.ingestion.importKindleClippings.mutate({ clippingsText }),
     ImportSummaryResponseSchema,
-    { method: "POST", body: JSON.stringify({ clippingsText }) },
   );
 }
 
@@ -492,11 +569,10 @@ export function importAppleBooks(
   client: AlmetiaApiClient,
   payload: unknown,
 ): Promise<ImportSummaryResponse> {
-  return requestJson(
-    client,
-    "/ingestion/apple-books",
+  const parsed = AppleBooksImportInputSchema.parse(payload);
+  return runTrpc(
+    () => client.trpc.ingestion.importAppleBooks.mutate(parsed),
     ImportSummaryResponseSchema,
-    { method: "POST", body: JSON.stringify(payload) },
   );
 }
 
@@ -504,10 +580,11 @@ export function importKobo(
   client: AlmetiaApiClient,
   payload: unknown,
 ): Promise<ImportSummaryResponse> {
-  return requestJson(client, "/ingestion/kobo", ImportSummaryResponseSchema, {
-    method: "POST",
-    body: JSON.stringify(payload),
-  });
+  const parsed = KoboImportInputSchema.parse(payload);
+  return runTrpc(
+    () => client.trpc.ingestion.importKobo.mutate(parsed),
+    ImportSummaryResponseSchema,
+  );
 }
 
 export function importNewsletter(
@@ -520,11 +597,9 @@ export function importNewsletter(
     readonly text?: string;
   },
 ): Promise<ImportSummaryResponse> {
-  return requestJson(
-    client,
-    "/ingestion/newsletter",
+  return runTrpc(
+    () => client.trpc.ingestion.importNewsletter.mutate(input),
     ImportSummaryResponseSchema,
-    { method: "POST", body: JSON.stringify(input) },
   );
 }
 
@@ -557,17 +632,15 @@ export function formatSpaceInboxAddress(inboxSlug: string): string {
 export function fetchSpaceMe(
   client: AlmetiaApiClient,
 ): Promise<SpaceMeResponse> {
-  return requestJson(client, "/space/me", SpaceMeResponseSchema);
+  return runTrpc(() => client.trpc.space.me.query({}), SpaceMeResponseSchema);
 }
 
 export function rotateSpaceInboxSlug(
   client: AlmetiaApiClient,
 ): Promise<RotateInboxSlugResponse> {
-  return requestJson(
-    client,
-    "/space/rotate-inbox-slug",
+  return runTrpc(
+    () => client.trpc.space.rotateInboxSlug.mutate({}),
     RotateInboxSlugResponseSchema,
-    { method: "POST" },
   );
 }
 
@@ -620,7 +693,10 @@ export type RevokeApiTokenResponse = z.infer<
 export function listApiTokens(
   client: AlmetiaApiClient,
 ): Promise<ListApiTokensResponse> {
-  return requestJson(client, "/space/tokens", ListApiTokensResponseSchema);
+  return runTrpc(
+    () => client.trpc.space.listTokens.query({}),
+    ListApiTokensResponseSchema,
+  );
 }
 
 export function createApiToken(
@@ -631,24 +707,26 @@ export function createApiToken(
     readonly expiresInDays?: number | null;
   },
 ): Promise<CreateApiTokenResponse> {
-  return requestJson(client, "/space/tokens", CreateApiTokenResponseSchema, {
-    method: "POST",
-    body: JSON.stringify(input),
-  });
+  return runTrpc(
+    () =>
+      client.trpc.space.createToken.mutate({
+        name: input.name,
+        scopes: [...input.scopes],
+        ...(input.expiresInDays !== undefined
+          ? { expiresInDays: input.expiresInDays }
+          : {}),
+      }),
+    CreateApiTokenResponseSchema,
+  );
 }
 
 export function revokeApiToken(
   client: AlmetiaApiClient,
   tokenId: string,
 ): Promise<RevokeApiTokenResponse> {
-  return requestJson(
-    client,
-    "/space/tokens/revoke",
+  return runTrpc(
+    () => client.trpc.space.revokeToken.mutate({ tokenId }),
     RevokeApiTokenResponseSchema,
-    {
-      method: "POST",
-      body: JSON.stringify({ tokenId }),
-    },
   );
 }
 
@@ -681,12 +759,13 @@ export function fetchRelatedHighlights(
     readonly limit?: number;
   },
 ): Promise<RelatedHighlightsResponse> {
-  const params = new URLSearchParams({ documentId: input.documentId });
-  if (input.query) params.set("query", input.query);
-  if (input.limit !== undefined) params.set("limit", String(input.limit));
-  return requestJson(
-    client,
-    `/brain/related-highlights?${params.toString()}`,
+  return runTrpc(
+    () =>
+      client.trpc.brain.relatedHighlights.query({
+        documentId: input.documentId,
+        ...(input.query !== undefined ? { query: input.query } : {}),
+        ...(input.limit !== undefined ? { limit: input.limit } : {}),
+      }),
     RelatedHighlightsResponseSchema,
   );
 }
@@ -699,8 +778,15 @@ export function askGhostreader(
     readonly includeRelated?: boolean;
   },
 ): Promise<GhostreaderResponse> {
-  return requestJson(client, "/brain/ghostreader", GhostreaderResponseSchema, {
-    method: "POST",
-    body: JSON.stringify(input),
-  });
+  return runTrpc(
+    () =>
+      client.trpc.brain.ghostreader.mutate({
+        documentId: input.documentId,
+        prompt: input.prompt,
+        ...(input.includeRelated !== undefined
+          ? { includeRelated: input.includeRelated }
+          : {}),
+      }),
+    GhostreaderResponseSchema,
+  );
 }

@@ -62,6 +62,7 @@ export function createApiApp(options: CreateApiAppOptions): Hono {
         "Content-Type",
         CORRELATION_ID_HEADER,
         "Mcp-Session-Id",
+        "trpc-accept",
       ],
       allowMethods: ["GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"],
       credentials: true,
