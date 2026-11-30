@@ -72,6 +72,10 @@
       "obligation": "B07-UI-1"
     },
     {
+      "path": "tooling/e2e/playwright.config.ts",
+      "obligation": "B07-UI-1"
+    },
+    {
       "path": "tooling/e2e/ui-smoke.spec.ts",
       "obligation": "B07-UI-1"
     },
