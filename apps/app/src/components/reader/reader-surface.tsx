@@ -18,11 +18,13 @@ import {
   usePreference,
 } from "@almetia/ui";
 import { Highlighter, X } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   type AnchoredHighlightSpan,
   buildBlockSegments,
+  indexMatchesByBlock,
   mapSelectionToAnchor,
+  type ReaderBlockSegment,
   resolveRangeOffsetsInProse,
 } from "./reader-anchors";
 import {
@@ -34,25 +36,12 @@ import {
 } from "./reader-preferences";
 
 function ReaderBlockContent({
-  block,
-  highlights,
-  findMatches,
-  activeMatchIndex,
+  segments,
   focusedHighlightId,
 }: {
-  readonly block: ReaderBlock;
-  readonly highlights: readonly AnchoredHighlightSpan[];
-  readonly findMatches: readonly ReaderTextMatch[];
-  readonly activeMatchIndex: number;
+  readonly segments: readonly ReaderBlockSegment[];
   readonly focusedHighlightId: string | null;
 }) {
-  const segments = buildBlockSegments(
-    block,
-    highlights,
-    findMatches,
-    activeMatchIndex,
-  );
-
   return (
     <>
       {segments.map((segment) => {
@@ -105,15 +94,11 @@ function ReaderBlockContent({
 
 function ReaderBlockElement({
   block,
-  highlights,
-  findMatches,
-  activeMatchIndex,
+  segments,
   focusedHighlightId,
 }: {
   readonly block: ReaderBlock;
-  readonly highlights: readonly AnchoredHighlightSpan[];
-  readonly findMatches: readonly ReaderTextMatch[];
-  readonly activeMatchIndex: number;
+  readonly segments: readonly ReaderBlockSegment[];
   readonly focusedHighlightId: string | null;
 }) {
   const commonProps = {
@@ -123,10 +108,7 @@ function ReaderBlockElement({
   };
   const content = (
     <ReaderBlockContent
-      block={block}
-      highlights={highlights}
-      findMatches={findMatches}
-      activeMatchIndex={activeMatchIndex}
+      segments={segments}
       focusedHighlightId={focusedHighlightId}
     />
   );
@@ -237,6 +219,27 @@ export function ReaderSurface({
   const { value: fontSize } = usePreference(preferences.fontSize);
   const { value: lineHeight } = usePreference(preferences.lineHeight);
   const { value: measure } = usePreference(preferences.measure);
+
+  const matchesByBlock = useMemo(
+    () => indexMatchesByBlock(projection.blocks, findMatches),
+    [projection.blocks, findMatches],
+  );
+
+  const segmentsByBlockId = useMemo(() => {
+    const map = new Map<string, readonly ReaderBlockSegment[]>();
+    for (const block of projection.blocks) {
+      map.set(
+        block.id,
+        buildBlockSegments(
+          block,
+          highlightSpans,
+          matchesByBlock.get(block.id) ?? [],
+          activeMatchIndex,
+        ),
+      );
+    }
+    return map;
+  }, [projection.blocks, highlightSpans, matchesByBlock, activeMatchIndex]);
 
   const captureCurrentSelection = useCallback(() => {
     const proseEl = proseRef.current;
@@ -395,9 +398,7 @@ export function ReaderSurface({
             <ReaderBlockElement
               key={block.id}
               block={block}
-              highlights={highlightSpans}
-              findMatches={findMatches}
-              activeMatchIndex={activeMatchIndex}
+              segments={segmentsByBlockId.get(block.id) ?? []}
               focusedHighlightId={focusedHighlightId}
             />
           ))}

@@ -1,6 +1,10 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { projectMarkdownToReaderText } from "@almetia/schemas";
+import {
+  findReaderMatches,
+  projectMarkdownToReaderText,
+} from "@almetia/schemas";
 import { z } from "zod";
+import { buildBlockSegments } from "../components/reader/reader-anchors";
 import {
   act,
   cleanup,
@@ -553,5 +557,28 @@ describe("Web Reader mounted behavior", () => {
     } finally {
       HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
     }
+  });
+
+  test("segments 20,000 Find matches across a 260 KB Document in linear time", () => {
+    const paragraph = "alpha memory ".repeat(100).trim();
+    const markdown = Array.from({ length: 200 }, () => paragraph).join("\n\n");
+    const projection = projectMarkdownToReaderText(markdown);
+    const matches = findReaderMatches(projection.plainText, "memory");
+    expect(matches).toHaveLength(20_000);
+
+    const startMs = performance.now();
+    let matchedSegments = 0;
+    for (const block of projection.blocks) {
+      const segs = buildBlockSegments(block, [], matches, 12_345);
+      for (const seg of segs) {
+        if (seg.findMatchIndex !== null) {
+          matchedSegments += 1;
+        }
+      }
+    }
+    const elapsedMs = performance.now() - startMs;
+
+    expect(matchedSegments).toBe(20_000);
+    expect(elapsedMs).toBeLessThan(150);
   });
 });

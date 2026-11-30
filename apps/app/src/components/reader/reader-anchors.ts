@@ -85,6 +85,60 @@ export function resolveHighlightsAgainstProjection(
   return { byHighlightId, spans };
 }
 
+function findFirstOverlappingMatchIndex(
+  matches: readonly ReaderTextMatch[],
+  blockStart: number,
+): number {
+  let lo = 0;
+  let hi = matches.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    const candidate = matches[mid];
+    if (candidate !== undefined && candidate.endOffset <= blockStart) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
+}
+
+export function indexMatchesByBlock(
+  blocks: readonly ReaderBlock[],
+  findMatches: readonly ReaderTextMatch[],
+): ReadonlyMap<string, readonly ReaderTextMatch[]> {
+  const byBlockId = new Map<string, readonly ReaderTextMatch[]>();
+  if (findMatches.length === 0) {
+    return byBlockId;
+  }
+  let cursor = 0;
+  for (const block of blocks) {
+    while (cursor < findMatches.length) {
+      const candidate = findMatches[cursor];
+      if (candidate === undefined || candidate.endOffset > block.startOffset) {
+        break;
+      }
+      cursor += 1;
+    }
+    const blockMatches: ReaderTextMatch[] = [];
+    let scan = cursor;
+    while (scan < findMatches.length) {
+      const candidate = findMatches[scan];
+      if (candidate === undefined || candidate.startOffset >= block.endOffset) {
+        break;
+      }
+      if (candidate.endOffset > block.startOffset) {
+        blockMatches.push(candidate);
+      }
+      scan += 1;
+    }
+    if (blockMatches.length > 0) {
+      byBlockId.set(block.id, blockMatches);
+    }
+  }
+  return byBlockId;
+}
+
 export function buildBlockSegments(
   block: ReaderBlock,
   highlights: readonly AnchoredHighlightSpan[],
@@ -92,20 +146,32 @@ export function buildBlockSegments(
   activeMatchIndex: number,
 ): readonly ReaderBlockSegment[] {
   const points = new Set<number>([block.startOffset, block.endOffset]);
+  const blockHighlights: AnchoredHighlightSpan[] = [];
 
   for (const span of highlights) {
     const start = Math.max(block.startOffset, span.startOffset);
     const end = Math.min(block.endOffset, span.endOffset);
     if (start < end) {
+      blockHighlights.push(span);
       points.add(start);
       points.add(end);
     }
   }
 
-  for (const match of findMatches) {
+  const blockMatches: ReaderTextMatch[] = [];
+  const firstIdx = findFirstOverlappingMatchIndex(
+    findMatches,
+    block.startOffset,
+  );
+  for (let idx = firstIdx; idx < findMatches.length; idx += 1) {
+    const match = findMatches[idx];
+    if (match === undefined || match.startOffset >= block.endOffset) {
+      break;
+    }
     const start = Math.max(block.startOffset, match.startOffset);
     const end = Math.min(block.endOffset, match.endOffset);
     if (start < end) {
+      blockMatches.push(match);
       points.add(start);
       points.add(end);
     }
@@ -113,6 +179,7 @@ export function buildBlockSegments(
 
   const sorted = Array.from(points).sort((a, b) => a - b);
   const segments: ReaderBlockSegment[] = [];
+  let matchCursor = 0;
 
   for (let i = 0; i < sorted.length - 1; i += 1) {
     const segStart = sorted[i];
@@ -121,13 +188,28 @@ export function buildBlockSegments(
       continue;
     }
 
-    const coveringHighlights = highlights.filter(
-      (span) => span.startOffset <= segStart && span.endOffset >= segEnd,
-    );
+    while (matchCursor < blockMatches.length) {
+      const candidate = blockMatches[matchCursor];
+      if (candidate === undefined || candidate.endOffset > segStart) {
+        break;
+      }
+      matchCursor += 1;
+    }
+    const candidateMatch = blockMatches[matchCursor];
+    const coveringMatch =
+      candidateMatch !== undefined &&
+      candidateMatch.startOffset <= segStart &&
+      candidateMatch.endOffset >= segEnd
+        ? candidateMatch
+        : undefined;
+
+    const coveringHighlights =
+      blockHighlights.length === 0
+        ? []
+        : blockHighlights.filter(
+            (span) => span.startOffset <= segStart && span.endOffset >= segEnd,
+          );
     const coveringHighlight = coveringHighlights[0];
-    const coveringMatch = findMatches.find(
-      (match) => match.startOffset <= segStart && match.endOffset >= segEnd,
-    );
 
     segments.push({
       startOffset: segStart,
