@@ -107,6 +107,47 @@ export type CachedSpaceState =
   | { readonly kind: "ambiguous"; readonly spaceIds: readonly string[] }
   | { readonly kind: "unowned_data" };
 
+const HEX_BYTES = Array.from({ length: 256 }, (_, i) =>
+  i.toString(16).padStart(2, "0"),
+);
+
+export function createReviewEventId(): string {
+  const webCrypto = globalThis.crypto;
+  if (typeof webCrypto?.randomUUID === "function") {
+    return webCrypto.randomUUID();
+  }
+  const bytes = new Uint8Array(16);
+  if (typeof webCrypto?.getRandomValues === "function") {
+    webCrypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i += 1) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  bytes[6] = ((bytes[6] ?? 0) & 0x0f) | 0x40;
+  bytes[8] = ((bytes[8] ?? 0) & 0x3f) | 0x80;
+  const hex = (index: number): string => HEX_BYTES[bytes[index] ?? 0] ?? "00";
+  return `${hex(0)}${hex(1)}${hex(2)}${hex(3)}-${hex(4)}${hex(5)}-${hex(6)}${hex(7)}-${hex(8)}${hex(9)}-${hex(10)}${hex(11)}${hex(12)}${hex(13)}${hex(14)}${hex(15)}`;
+}
+
+export interface LocalReviewInput {
+  readonly id?: string | undefined;
+  readonly cardId: string;
+  readonly rating: 1 | 2 | 3 | 4;
+  readonly eventId?: string | undefined;
+  readonly reviewedAt?: string | undefined;
+  readonly reviewDurationMs?: number | undefined;
+  readonly spaceId?: string | undefined;
+}
+export type ReviewInput = LocalReviewInput;
+
+export interface RecordedReview {
+  readonly eventId: string;
+  readonly reviewedAt: string;
+  readonly cardId: string;
+  readonly rating: 1 | 2 | 3 | 4;
+}
+
 export interface SyncCursorState {
   readonly cursorSeq: number;
   readonly documentsCount: number;
@@ -190,6 +231,7 @@ export interface LocalSpaceStore {
     limit?: number,
   ) => readonly z.infer<typeof LocalRecallCardRowSchema>[];
   readonly listNotes: () => readonly z.infer<typeof LocalNoteRowSchema>[];
+  readonly recordReview: (input: LocalReviewInput) => RecordedReview;
   readonly enqueueOutbox: (
     id: string,
     kind: OutboxKind,
@@ -226,6 +268,13 @@ export function markFailed(
 
 export function wipe(store: LocalSpaceStore): void {
   store.wipe();
+}
+
+export function recordReview(
+  store: LocalSpaceStore,
+  input: LocalReviewInput,
+): RecordedReview {
+  return store.recordReview(input);
 }
 
 const SYNCED_TABLES = [
@@ -880,6 +929,40 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
            from notes where deleted_at is null order by updated_at desc`,
         )
         .map((row) => LocalNoteRowSchema.parse(row));
+    },
+    recordReview(input) {
+      const eventId = input.eventId ?? createReviewEventId();
+      const outboxId = input.id ?? eventId;
+      const reviewedAt = input.reviewedAt ?? new Date().toISOString();
+      const spaceId = input.spaceId ?? getActiveSpaceId() ?? "";
+
+      driver.run(
+        `insert or ignore into sync_outbox (
+           id, space_id, legacy_unowned, kind, payload_json, status, error_reason,
+           attempt_count, next_attempt_at, created_at
+         ) values (?, ?, 0, 'submit_review', ?, 'queued', null, 0, null, ?)`,
+        [
+          outboxId,
+          spaceId,
+          JSON.stringify({
+            cardId: input.cardId,
+            rating: input.rating,
+            eventId,
+            reviewedAt,
+            ...(input.reviewDurationMs !== undefined
+              ? { reviewDurationMs: input.reviewDurationMs }
+              : {}),
+          }),
+          reviewedAt,
+        ],
+      );
+
+      return {
+        eventId,
+        reviewedAt,
+        cardId: input.cardId,
+        rating: input.rating,
+      };
     },
     enqueueOutbox(id, kind, payload, options) {
       const spaceId = options?.spaceId ?? getActiveSpaceId() ?? "";

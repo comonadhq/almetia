@@ -12,6 +12,7 @@ import {
   flushOutbox,
   pullMobileDelta,
   queueOfflineHighlight,
+  queueOfflineReview,
   runActiveMobileSpaceSync,
   syncMobileSpace,
 } from "./mobile-sync";
@@ -1503,6 +1504,177 @@ describe("@almetia/mobile offline sync, share capture, and widget props", () => 
       store.getOutboxItem("url:https://almetia.com/user-a-offline")?.space_id,
     ).toBe("space-a");
 
+    store.close();
+  });
+
+  test("queues offline mobile recall grade with UUID eventId, hides card locally, and flushes eventId and reviewedAt across retries and deduplicated replay", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+
+    const nowIso = "2026-11-29T12:00:00.000Z";
+    const retryIso = "2026-11-29T12:05:00.000Z";
+    const cardId = "77777777-7777-4777-8777-777777777777";
+    store.applyDelta({
+      cursorSeq: 3,
+      hasMore: false,
+      documents: [
+        {
+          id: "11111111-1111-4111-8111-111111111111",
+          spaceId: "space-1",
+          kind: "web",
+          title: "Offline Craft",
+          author: null,
+          canonicalUrl: "https://almetia.com/offline-essay",
+          readingStatus: "archived",
+          brainStatus: "evergreen",
+          fetchStatus: "ready",
+          readingProgress: 0.4,
+          syncSeq: 1,
+          updatedAt: "2026-11-29T11:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      snapshots: [],
+      highlights: [
+        {
+          id: "hl-1",
+          spaceId: "space-1",
+          documentId: "11111111-1111-4111-8111-111111111111",
+          text: "Offline reading works with local SQLite.",
+          note: null,
+          color: "amber",
+          locationStart: null,
+          contentHash: "hash-offline-review",
+          syncSeq: 2,
+          updatedAt: "2026-11-29T11:01:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      recallCards: [
+        {
+          id: cardId,
+          spaceId: "space-1",
+          highlightId: "hl-1",
+          mode: "passive_resurface",
+          front: "Offline reading works with local SQLite.",
+          back: null,
+          dueAt: "2026-11-29T09:00:00.000Z",
+          reps: 0,
+          muted: false,
+          syncSeq: 3,
+          updatedAt: "2026-11-29T11:02:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      notes: [],
+    });
+
+    expect(store.listDueRecallCards(nowIso, 15).length).toBe(1);
+
+    const queued = queueOfflineReview(store, {
+      cardId,
+      rating: 3,
+      reviewedAt: nowIso,
+      spaceId: "space-1",
+    });
+    expect(z.uuid().safeParse(queued.eventId).success).toBe(true);
+    expect(store.listDueRecallCards(nowIso, 15)).toEqual([]);
+
+    const reviewBodies: string[] = [];
+    let reviewAttempts = 0;
+    const makeFetch =
+      (): ((url: string, init?: RequestInit) => Promise<Response>) =>
+      async (url, init) => {
+        if (url.endsWith("/v1/space/me")) {
+          return new Response(JSON.stringify({ id: "space-1" }), {
+            status: 200,
+          });
+        }
+        if (url.includes("/v1/recall/review")) {
+          reviewAttempts += 1;
+          if (typeof init?.body === "string") {
+            reviewBodies.push(init.body);
+          }
+          if (reviewAttempts === 1) {
+            return new Response(
+              JSON.stringify({ message: "Temporary outage" }),
+              { status: 503 },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              card: {
+                id: cardId,
+                mode: "passive_resurface",
+                dueAt: "2026-11-30T12:00:00.000Z",
+                reps: 1,
+              },
+              reviewLogId: "99999999-9999-4999-8999-999999999999",
+              eventId: queued.eventId,
+              deduplicated: true,
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            cursorSeq: 4,
+            hasMore: false,
+            documents: [],
+            snapshots: [],
+            highlights: [],
+            recallCards: [],
+            notes: [],
+          }),
+          { status: 200 },
+        );
+      };
+
+    const firstSync = await syncMobileSpace({
+      store,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-mobile",
+      nowIso,
+      fetchFn: makeFetch(),
+    });
+    expect(firstSync.flushedCount).toBe(0);
+    expect(firstSync.queuedCount).toBe(1);
+
+    const retrySync = await syncMobileSpace({
+      store,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-mobile",
+      nowIso: retryIso,
+      fetchFn: makeFetch(),
+    });
+    expect(retrySync.flushedCount).toBe(1);
+    expect(reviewBodies.length).toBe(2);
+
+    const SentReviewSchema = z.object({
+      cardId: z.uuid(),
+      rating: z.number(),
+      eventId: z.uuid(),
+      reviewedAt: z.iso.datetime(),
+    });
+    const firstSent = SentReviewSchema.parse(
+      JSON.parse(reviewBodies[0] ?? "{}"),
+    );
+    const retrySent = SentReviewSchema.parse(
+      JSON.parse(reviewBodies[1] ?? "{}"),
+    );
+    expect(firstSent).toEqual({
+      cardId,
+      rating: 3,
+      eventId: queued.eventId,
+      reviewedAt: nowIso,
+    });
+    expect(retrySent).toEqual(firstSent);
+    expect(store.listOutbox()).toEqual([]);
+    expect(store.listDueRecallCards(retryIso, 15)).toEqual([]);
+    expect(driver.all("select card_id from acknowledged_reviews")).toEqual([
+      { card_id: cardId },
+    ]);
     store.close();
   });
 });

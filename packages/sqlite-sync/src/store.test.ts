@@ -6,7 +6,7 @@ import { z } from "zod";
 import { openAutoSqlite } from "./driver";
 import type { SqliteDriver } from "./expo-driver";
 import type { SyncDeltaPayload } from "./schema";
-import { createLocalSpaceStore, markFailed, wipe } from "./store";
+import { createLocalSpaceStore, markFailed, recordReview, wipe } from "./store";
 import { flushOutbox, pullSpacePages } from "./sync-client";
 
 const PRE_B02_LEGACY_DDL = `
@@ -1279,6 +1279,138 @@ describe("@almetia/sqlite-sync", () => {
     wipe(store);
     expect(driver.all("select card_id from acknowledged_reviews").length).toBe(
       0,
+    );
+
+    store.close();
+  });
+
+  test("records a local review with stable UUID eventId as outbox op id and removes graded card from due queue offline [control:local-graded]", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+
+    const nowIso = "2026-11-29T12:00:00.000Z";
+    const cardId = "33333333-3333-4333-8333-333333333333";
+    const eventId = "44444444-4444-4444-8444-444444444444";
+
+    store.applyDelta({
+      cursorSeq: 20,
+      hasMore: false,
+      documents: [
+        {
+          id: "doc-1",
+          spaceId: "space-1",
+          kind: "book",
+          title: "Cunning Intelligence",
+          author: "Detienne & Vernant",
+          canonicalUrl: null,
+          readingStatus: "archived",
+          brainStatus: "evergreen",
+          fetchStatus: "ready",
+          readingProgress: 1,
+          syncSeq: 18,
+          updatedAt: "2026-11-29T10:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      snapshots: [],
+      highlights: [
+        {
+          id: "hl-1",
+          spaceId: "space-1",
+          documentId: "doc-1",
+          text: "Metis operates in shifting terrain.",
+          note: null,
+          color: "amber",
+          locationStart: null,
+          contentHash: "hash-hl-1",
+          syncSeq: 19,
+          updatedAt: "2026-11-29T10:01:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      recallCards: [
+        {
+          id: cardId,
+          spaceId: "space-1",
+          highlightId: "hl-1",
+          mode: "passive_resurface",
+          front: "Metis operates in shifting terrain.",
+          back: null,
+          dueAt: "2026-11-29T09:00:00.000Z",
+          reps: 0,
+          muted: false,
+          syncSeq: 20,
+          updatedAt: "2026-11-29T10:02:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      notes: [],
+    });
+
+    expect(store.listDueRecallCards(nowIso, 15).map((c) => c.id)).toEqual([
+      cardId,
+    ]);
+
+    const recorded = recordReview(store, {
+      cardId,
+      rating: 3,
+      eventId,
+      reviewedAt: nowIso,
+      reviewDurationMs: 1500,
+    });
+    expect(recorded).toEqual({
+      cardId,
+      rating: 3,
+      eventId,
+      reviewedAt: nowIso,
+    });
+
+    recordReview(store, {
+      cardId,
+      rating: 3,
+      eventId,
+      reviewedAt: nowIso,
+      reviewDurationMs: 1500,
+    });
+
+    const outbox = store.listOutbox();
+    expect(outbox.length).toBe(1);
+    expect(outbox[0]?.id).toBe(eventId);
+    expect(outbox[0]?.kind).toBe("submit_review");
+    const parsedPayload = z
+      .object({
+        cardId: z.uuid(),
+        rating: z.number(),
+        eventId: z.uuid(),
+        reviewedAt: z.iso.datetime(),
+        reviewDurationMs: z.number(),
+      })
+      .parse(JSON.parse(outbox[0]?.payload_json ?? "{}"));
+    expect(parsedPayload).toEqual({
+      cardId,
+      rating: 3,
+      eventId,
+      reviewedAt: nowIso,
+      reviewDurationMs: 1500,
+    });
+
+    expect(store.listDueRecallCards(nowIso, 15)).toEqual([]);
+
+    store.markFailed(eventId, "HTTP 409: conflict");
+    expect(store.listDueRecallCards(nowIso, 15)).toEqual([]);
+    store.discard(eventId);
+    expect(store.listDueRecallCards(nowIso, 15).map((c) => c.id)).toEqual([
+      cardId,
+    ]);
+
+    const generated = recordReview(store, {
+      cardId: "55555555-5555-4555-8555-555555555555",
+      rating: 4,
+    });
+    expect(z.uuid().safeParse(generated.eventId).success).toBe(true);
+    expect(store.listOutbox().some((o) => o.id === generated.eventId)).toBe(
+      true,
     );
 
     store.close();
