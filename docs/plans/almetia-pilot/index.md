@@ -74,6 +74,7 @@ Done when. `bun run test:e2e:pilot` passes 5 of 5 journey stages, from a share i
 | D21 | tech | The tracker is GitHub Issues on `vahaah/almetia`, which `astack plan export` writes | Linear | two-way | user R3 | plan |
 | D22 | decision | Ship `#43` (Vercel env guard) and `#42` (portal `/trpc` client) in parallel with B05 and B06, before B07 starts | Defer `#42` and `#43` past M2 | two-way | user R4 | plan |
 | D23 | rule | Borderless tonal form fields keep tonal fill contrast rather than a 3:1 outline while preserving visible focus rings | Re-add 3:1 box borders | two-way | user R4 | plan |
+| D24 | decision | M3 runs in three waves (`B08` with `B09`, then `B11`, then `B10` with `B12`), proves contracts in `test:e2e:pilot-m3` and Simulator, and exits after a recorded physical iPhone walk | Defer physical iPhone testing until M5 | two-way | user R5 | plan |
 
 ## Milestones
 
@@ -97,11 +98,11 @@ Demo. On an iPhone, you share into a Project with no app launch, read offline, a
 Proof. `bun run test:e2e:pilot-m3`
 Depends on. M2.
 Blocks.
-- B08 Each entry door writes a capture event first, with retry, a failed list and replay (A05). Lane. b. Brief. stub. Ticket. 10.
-- B09 The web reader adds preferences, progress, find, and selection to anchored Highlights (A07). Lane. d. Brief. stub. Ticket. 11.
-- B10 The Expo reader turns native selection into anchored Highlights, labels download state, and evicts Snapshots past 500 MB (A07). Lane. e. Depends on. B11. Brief. stub. Ticket. 13.
-- B11 A `sync.push` door with op ids and conflict rules syncs Projects, Highlights and events (A08). Lane. e. Brief. stub. Ticket. 12.
-- B12 A native iOS Share Extension saves into Inbox or a Project, and a deleted Project falls back to Inbox (A09). Lane. e. Depends on. B08, B11. Brief. stub. Ticket. 14.
+- B08 Each entry door writes a capture event first, with retry, a failed list and replay (A05). Lane. b. Brief. B08.md. Ticket. 10.
+- B09 The web reader adds preferences, progress, find, and selection to anchored Highlights (A07). Lane. d. Brief. B09.md. Ticket. 11.
+- B10 The Expo reader turns native selection into anchored Highlights, labels download state, and evicts Snapshots past 500 MB (A07). Lane. e. Depends on. B09, B11. Brief. B10.md. Ticket. 13.
+- B11 A `sync.push` door with op ids and conflict rules syncs Projects, Highlights and events (A08). Lane. e. Depends on. B08. Brief. B11.md. Ticket. 12.
+- B12 A native iOS Share Extension saves into Inbox or a Project, and a deleted Project falls back to Inbox (A09). Lane. e. Depends on. B08, B11. Brief. B12.md. Ticket. 14.
 
 ### M4 Daily review runs Rediscover, Recall and Reflect, and notes cite Highlights
 
