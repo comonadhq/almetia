@@ -438,4 +438,120 @@ describe("Web Reader mounted behavior", () => {
 
     expect(seenUrls.some((u) => u.includes("/v1/"))).toBe(false);
   });
+
+  test("locates an inner nested Highlight even when a newer enclosing Highlight appears first", async () => {
+    const user = userEvent.setup();
+    const projectionA = projectMarkdownToReaderText(MARKDOWN_A);
+    const outerStart = projectionA.plainText.indexOf(
+      "Alpha memory shapes daily recall across memory links.",
+    );
+    const outerEnd =
+      outerStart +
+      "Alpha memory shapes daily recall across memory links.".length;
+    const innerStart = projectionA.plainText.indexOf("daily recall");
+    const innerEnd = innerStart + "daily recall".length;
+
+    const outerId = "55555555-5555-4555-8555-555555555601";
+    const innerId = "55555555-5555-4555-8555-555555555602";
+
+    const scrolledTexts: string[] = [];
+    const originalScrollIntoView = HTMLElement.prototype.scrollIntoView;
+    HTMLElement.prototype.scrollIntoView = function (this: HTMLElement) {
+      scrolledTexts.push(this.textContent ?? "");
+    };
+
+    try {
+      testNavigation.params = { id: DOC_A_ID };
+      installFetchMock((url) => {
+        if (url.includes("/trpc/documents.get")) {
+          return trpcOk({
+            document: {
+              id: DOC_A_ID,
+              spaceId: "99999999-9999-4999-8999-999999999999",
+              kind: "web",
+              title: "Systems Memory",
+              author: null,
+              canonicalUrl: null,
+              readingStatus: "inbox",
+              brainStatus: "evergreen",
+              fetchStatus: "ready",
+              readingProgress: 0,
+              createdAt: "2026-11-30T10:00:00.000Z",
+              updatedAt: "2026-11-30T10:00:00.000Z",
+            },
+            snapshot: {
+              id: SNAP_A_V2,
+              markdownContent: MARKDOWN_A,
+              extractedWith: "defuddle",
+              capturedAt: "2026-11-30T10:00:00.000Z",
+            },
+            highlights: [
+              {
+                id: outerId,
+                documentId: DOC_A_ID,
+                text: "Alpha memory shapes daily recall across memory links.",
+                note: "Outer enclosing highlight",
+                color: "amber",
+                locationStart: `offset:${outerStart}`,
+                anchor: {
+                  snapshotId: SNAP_A_V2,
+                  exact:
+                    "Alpha memory shapes daily recall across memory links.",
+                  prefix: "",
+                  suffix: "",
+                  startOffset: outerStart,
+                  endOffset: outerEnd,
+                },
+                createdAt: "2026-11-30T10:05:00.000Z",
+              },
+              {
+                id: innerId,
+                documentId: DOC_A_ID,
+                text: "daily recall",
+                note: "Inner nested highlight",
+                color: "amber",
+                locationStart: `offset:${innerStart}`,
+                anchor: {
+                  snapshotId: SNAP_A_V2,
+                  exact: "daily recall",
+                  prefix: "Alpha memory shapes ",
+                  suffix: " across memory links.",
+                  startOffset: innerStart,
+                  endOffset: innerEnd,
+                },
+                createdAt: "2026-11-30T10:00:00.000Z",
+              },
+            ],
+            projectIds: [],
+            projects: [],
+          });
+        }
+        if (url.includes("/trpc/projects.list"))
+          return trpcOk({ projects: [] });
+        if (url.includes("/trpc/brain.relatedHighlights")) {
+          return trpcOk({ documentId: DOC_A_ID, related: [] });
+        }
+        return trpcOk({});
+      });
+
+      render(<DocumentReaderPage />);
+      await waitFor(() => {
+        expect(screen.getAllByRole("button", { name: "Locate" })).toHaveLength(
+          2,
+        );
+      });
+
+      const locateButtons = screen.getAllByRole("button", { name: "Locate" });
+      const innerLocate = locateButtons[1];
+      expect(innerLocate).toBeDefined();
+      if (innerLocate === undefined) return;
+      await user.click(innerLocate);
+
+      await waitFor(() => {
+        expect(scrolledTexts).toContain("daily recall");
+      });
+    } finally {
+      HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
+    }
+  });
 });

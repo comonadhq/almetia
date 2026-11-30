@@ -57,12 +57,20 @@ function ReaderBlockContent({
     <>
       {segments.map((segment) => {
         const key = `${segment.startOffset}-${segment.endOffset}`;
+        const highlightIdsAttr =
+          segment.highlightIds.length > 0
+            ? segment.highlightIds.join(" ")
+            : undefined;
+        const isFocusedHighlight =
+          focusedHighlightId !== null &&
+          segment.highlightIds.includes(focusedHighlightId);
         if (segment.findMatchIndex !== null) {
           return (
             <mark
               key={key}
               data-find-match-index={segment.findMatchIndex}
               data-highlight-id={segment.highlightId ?? undefined}
+              data-highlight-ids={highlightIdsAttr}
               data-anchor-status={segment.highlightStatus ?? undefined}
               className={cn(
                 "rounded-xs bg-amber-300/60 px-0.5 text-foreground dark:bg-amber-400/35",
@@ -78,11 +86,11 @@ function ReaderBlockContent({
             <mark
               key={key}
               data-highlight-id={segment.highlightId}
+              data-highlight-ids={highlightIdsAttr}
               data-anchor-status={segment.highlightStatus ?? undefined}
               className={cn(
                 "rounded-xs bg-highlight px-0.5 text-highlight-foreground",
-                focusedHighlightId === segment.highlightId &&
-                  "ring-1 ring-foreground",
+                isFocusedHighlight && "ring-1 ring-foreground",
               )}
             >
               {segment.text}
@@ -296,7 +304,7 @@ export function ReaderSurface({
       return;
     }
     const hlNode = proseEl.querySelector(
-      `[data-highlight-id="${focusedHighlightId}"]`,
+      `[data-highlight-ids~="${focusedHighlightId}"]`,
     );
     if (
       hlNode instanceof HTMLElement &&

@@ -33,6 +33,7 @@ export interface ReaderBlockSegment {
   readonly endOffset: number;
   readonly text: string;
   readonly highlightId: string | null;
+  readonly highlightIds: readonly string[];
   readonly highlightStatus: "exact" | "reanchored" | null;
   readonly findMatchIndex: number | null;
   readonly isActiveMatch: boolean;
@@ -120,9 +121,10 @@ export function buildBlockSegments(
       continue;
     }
 
-    const coveringHighlight = highlights.find(
+    const coveringHighlights = highlights.filter(
       (span) => span.startOffset <= segStart && span.endOffset >= segEnd,
     );
+    const coveringHighlight = coveringHighlights[0];
     const coveringMatch = findMatches.find(
       (match) => match.startOffset <= segStart && match.endOffset >= segEnd,
     );
@@ -135,6 +137,7 @@ export function buildBlockSegments(
         segEnd - block.startOffset,
       ),
       highlightId: coveringHighlight?.highlightId ?? null,
+      highlightIds: coveringHighlights.map((span) => span.highlightId),
       highlightStatus: coveringHighlight?.status ?? null,
       findMatchIndex: coveringMatch?.index ?? null,
       isActiveMatch:
