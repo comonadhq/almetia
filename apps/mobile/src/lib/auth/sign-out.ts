@@ -13,15 +13,20 @@ export interface MobileLocalWipeParams {
   readonly storage: MobileAuthStorage;
   readonly deleteLocalDatabaseFile?: () => Promise<void> | void;
   readonly unregisterBackgroundSync?: () => Promise<void>;
+  readonly resetWidget?: () => Promise<void> | void;
 }
 
 export async function performMobileLocalWipe(
   params: MobileLocalWipeParams,
 ): Promise<void> {
-  wipe(params.store);
-  await params.deleteLocalDatabaseFile?.();
-  await params.storage.clearAll();
-  await params.unregisterBackgroundSync?.();
+  try {
+    wipe(params.store);
+    await params.deleteLocalDatabaseFile?.();
+    await params.storage.clearAll();
+    await params.unregisterBackgroundSync?.();
+  } finally {
+    await params.resetWidget?.();
+  }
 }
 
 export interface MobileSignOutParams extends MobileLocalWipeParams {
@@ -110,6 +115,7 @@ export interface MobileSpaceSwitchParams {
   readonly clearSessionKeys?: boolean;
   readonly deleteLocalDatabaseFile?: () => Promise<void> | void;
   readonly reopenStore?: () => LocalSpaceStore;
+  readonly resetWidget?: () => Promise<void> | void;
   readonly confirmDiscardPending?: (
     pendingCount: number,
   ) => Promise<boolean> | boolean;
@@ -183,10 +189,14 @@ export async function performMobileSpaceSwitch(
     }
   }
 
-  wipe(params.store);
-  await params.deleteLocalDatabaseFile?.();
-  if (params.clearSessionKeys !== false) {
-    await params.storage?.clearAll();
+  try {
+    wipe(params.store);
+    await params.deleteLocalDatabaseFile?.();
+    if (params.clearSessionKeys !== false) {
+      await params.storage?.clearAll();
+    }
+  } finally {
+    await params.resetWidget?.();
   }
   const nextStore =
     params.reopenStore !== undefined ? params.reopenStore() : params.store;

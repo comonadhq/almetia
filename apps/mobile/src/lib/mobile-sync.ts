@@ -48,6 +48,7 @@ export interface MobileSyncOptions {
   readonly switchSpace?: (
     nextSpaceId: string,
   ) => Promise<MobileSyncSpaceSwitchResult> | MobileSyncSpaceSwitchResult;
+  readonly resetWidget?: () => Promise<void> | void;
 }
 
 export type FlushedOutboxResult = OutboxReport;
@@ -183,6 +184,9 @@ async function prepareMobileSyncSpace(
     nextSpaceId: resolved.spaceId,
     force: true,
     clearSessionKeys: false,
+    ...(options.resetWidget !== undefined
+      ? { resetWidget: options.resetWidget }
+      : {}),
   });
   if (outcome.status === "cancelled") {
     throw new Error("Mobile Space switch was cancelled");

@@ -18,6 +18,20 @@ export const EMPTY_DAILY_RECALL_WIDGET_PROPS: DailyRecallWidgetProps = {
   deepLinkUrl: "almetia://recall",
 };
 
+export const SIGNED_OUT_DAILY_RECALL_WIDGET_PROPS: DailyRecallWidgetProps = {
+  kind: "clear",
+  message: "Sign in to view Daily Recall.",
+  deepLinkUrl: "almetia://login",
+};
+
+export interface DailyRecallWidgetTarget {
+  readonly updateSnapshot: (props: DailyRecallWidgetProps) => void;
+}
+
+export function clearDailyRecallWidget(target: DailyRecallWidgetTarget): void {
+  target.updateSnapshot(SIGNED_OUT_DAILY_RECALL_WIDGET_PROPS);
+}
+
 export interface DueRecallSummary {
   readonly id: string;
   readonly front: string;

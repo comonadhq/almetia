@@ -6,6 +6,7 @@ import {
 import * as Linking from "expo-linking";
 import * as SecureStore from "expo-secure-store";
 import * as WebBrowser from "expo-web-browser";
+import { resetDailyRecallWidget } from "../../../widgets/daily-recall";
 import { unregisterAlmetiaBackgroundSync } from "../background-sync";
 import { deleteMobileSpaceDatabase, getMobileSpaceStore } from "../local-db";
 import {
@@ -225,6 +226,7 @@ export async function wipeMobileLocalData(): Promise<void> {
     storage: getMobileAuthStorage(),
     deleteLocalDatabaseFile: deleteMobileSpaceDatabase,
     unregisterBackgroundSync: unregisterAlmetiaBackgroundSync,
+    resetWidget: resetDailyRecallWidget,
   });
 }
 
@@ -239,6 +241,7 @@ export async function signOutMobile(
       storage: getMobileAuthStorage(),
       deleteLocalDatabaseFile: deleteMobileSpaceDatabase,
       unregisterBackgroundSync: unregisterAlmetiaBackgroundSync,
+      resetWidget: resetDailyRecallWidget,
       ...(options?.confirmDiscardPending !== undefined
         ? { confirmDiscardPending: options.confirmDiscardPending }
         : {}),
@@ -264,6 +267,7 @@ export async function switchMobileSpace(
     nextSpaceId,
     deleteLocalDatabaseFile: deleteMobileSpaceDatabase,
     reopenStore: getMobileSpaceStore,
+    resetWidget: resetDailyRecallWidget,
     ...(options?.clearSessionKeys !== undefined
       ? { clearSessionKeys: options.clearSessionKeys }
       : {}),

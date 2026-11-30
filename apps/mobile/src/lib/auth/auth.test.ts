@@ -2,6 +2,11 @@ import { describe, expect, test } from "bun:test";
 import { createLocalSpaceStore, openAutoSqlite } from "@almetia/sqlite-sync";
 import type { Session } from "@supabase/supabase-js";
 import {
+  clearDailyRecallWidget,
+  type DailyRecallWidgetProps,
+  SIGNED_OUT_DAILY_RECALL_WIDGET_PROPS,
+} from "../widget-props";
+import {
   createChunkedSecureStorage,
   normalizeMobileEmail,
   parseMobileAuthCallback,
@@ -508,6 +513,114 @@ describe("@almetia/mobile auth storage and callback helpers", () => {
       syncMeta: 0,
       syncOutbox: 0,
     });
+
+    store.close();
+  });
+
+  test("resets Daily Recall widget snapshot on sign-out, remote sign-out failure, SIGNED_OUT event, and Space switch", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceId("space-a");
+
+    const { backend } = createLimitEnforcingBackend(2048);
+    const storage = createChunkedSecureStorage(backend);
+
+    const spaceAWidget: DailyRecallWidgetProps = {
+      kind: "due",
+      dueCount: 3,
+      nextFront: "Secret Space A card front",
+      sourceTitle: "Private Space A Book",
+      deepLinkUrl: "almetia://recall",
+    };
+
+    let persistedWidget: DailyRecallWidgetProps = spaceAWidget;
+    const readWidget = (): DailyRecallWidgetProps => persistedWidget;
+    let snapshotWrites = 0;
+    const widgetTarget = {
+      updateSnapshot(props: DailyRecallWidgetProps) {
+        persistedWidget = props;
+        snapshotWrites += 1;
+      },
+    };
+    const resetWidget = () => {
+      clearDailyRecallWidget(widgetTarget);
+    };
+
+    store.enqueueOutbox(
+      "pending-widget-1",
+      "save_url",
+      { url: "https://almetia.com/pending" },
+      { spaceId: "space-a" },
+    );
+
+    const cancelled = await performMobileSignOut({
+      store,
+      storage,
+      confirmDiscardPending: () => false,
+      resetWidget,
+    });
+    expect(cancelled.status).toBe("cancelled");
+    expect(readWidget()).toEqual(spaceAWidget);
+    expect(snapshotWrites).toBe(0);
+
+    await performMobileSignOut({
+      store,
+      storage,
+      confirmDiscardPending: () => true,
+      signOutRemote: async () => {
+        throw new Error("Offline sign-out");
+      },
+      resetWidget,
+    });
+    expect(readWidget()).toEqual(SIGNED_OUT_DAILY_RECALL_WIDGET_PROPS);
+    expect(readWidget().kind).toBe("clear");
+    expect(snapshotWrites).toBe(1);
+
+    widgetTarget.updateSnapshot(spaceAWidget);
+    store.setActiveSpaceId("space-a");
+    const handleAuthChange = createAuthStateChangeHandler({
+      onSessionChange: () => {},
+      wipeLocalData: () =>
+        performMobileLocalWipe({
+          store,
+          storage,
+          resetWidget,
+        }),
+    });
+    await handleAuthChange("SIGNED_OUT", null);
+    expect(readWidget()).toEqual(SIGNED_OUT_DAILY_RECALL_WIDGET_PROPS);
+    expect(snapshotWrites).toBe(3);
+
+    widgetTarget.updateSnapshot(spaceAWidget);
+    store.setActiveSpaceId("space-a");
+    const switched = await performMobileSpaceSwitch({
+      store,
+      storage,
+      nextSpaceId: "space-b",
+      resetWidget,
+    });
+    expect(switched.status).toBe("switched");
+    expect(readWidget()).toEqual(SIGNED_OUT_DAILY_RECALL_WIDGET_PROPS);
+    expect(snapshotWrites).toBe(5);
+
+    const spaceBWidget: DailyRecallWidgetProps = {
+      kind: "due",
+      dueCount: 1,
+      nextFront: "Space B card front",
+      sourceTitle: "Space B Book",
+      deepLinkUrl: "almetia://recall",
+    };
+    widgetTarget.updateSnapshot(spaceBWidget);
+    const unchanged = await performMobileSpaceSwitch({
+      store,
+      storage,
+      nextSpaceId: "space-b",
+      resetWidget,
+    });
+    expect(unchanged.status).toBe("unchanged");
+    expect(readWidget()).toEqual(spaceBWidget);
+    expect(snapshotWrites).toBe(6);
 
     store.close();
   });
