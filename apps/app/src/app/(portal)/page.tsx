@@ -28,6 +28,7 @@ import {
   saveUrl,
   triageDocument,
 } from "@/lib/api";
+import { createLatestRequestGuard } from "@/lib/latest-request";
 
 const TRIAGE_TABS: readonly {
   readonly value: TriageState;
@@ -46,30 +47,42 @@ export default function TriageQueuePage() {
   const [titleInput, setTitleInput] = useState("");
   const [saving, setSaving] = useState(false);
   const [retryingId, setRetryingId] = useState<string | null>(null);
+  const [requestGuard] = useState(createLatestRequestGuard);
 
-  const loadQueue = useCallback(async (tab: TriageState) => {
-    setLoading(true);
-    try {
-      const client = createApiClient();
-      const res = await fetchTriageQueue(client, {
-        readingStatus: tab,
-        limit: 50,
-      });
-      setDocuments(res.documents);
-    } catch (err) {
-      toast.error(
-        err instanceof Error
-          ? err.message
-          : "Could not load Documents. Check your connection.",
-      );
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+  const loadQueue = useCallback(
+    async (tab: TriageState) => {
+      const token = requestGuard.begin();
+      setLoading(true);
+      try {
+        const client = createApiClient();
+        const res = await fetchTriageQueue(client, {
+          readingStatus: tab,
+          limit: 50,
+        });
+        if (requestGuard.isCurrent(token)) {
+          setDocuments(res.documents);
+        }
+      } catch (err) {
+        if (requestGuard.isCurrent(token)) {
+          toast.error(
+            err instanceof Error
+              ? err.message
+              : "Could not load Documents. Check your connection.",
+          );
+        }
+      } finally {
+        setLoading((prev) => (requestGuard.isCurrent(token) ? false : prev));
+      }
+    },
+    [requestGuard],
+  );
 
   useEffect(() => {
     void loadQueue(activeTab);
-  }, [activeTab, loadQueue]);
+    return () => {
+      requestGuard.invalidate();
+    };
+  }, [activeTab, loadQueue, requestGuard]);
 
   async function handleSaveUrl(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();

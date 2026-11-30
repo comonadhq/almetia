@@ -20,6 +20,7 @@ import {
   retryDocumentCache,
   triageDocument,
 } from "@/lib/api";
+import { createLatestRequestGuard } from "@/lib/latest-request";
 
 const LIBRARY_TABS: readonly {
   readonly value: "later" | "archived";
@@ -34,30 +35,42 @@ export default function LibraryPage() {
   const [documents, setDocuments] = useState<readonly DocumentItem[]>([]);
   const [loading, setLoading] = useState(false);
   const [retryingId, setRetryingId] = useState<string | null>(null);
+  const [requestGuard] = useState(createLatestRequestGuard);
 
-  const loadLibrary = useCallback(async (tab: "later" | "archived") => {
-    setLoading(true);
-    try {
-      const client = createApiClient();
-      const res = await fetchTriageQueue(client, {
-        readingStatus: tab,
-        limit: 50,
-      });
-      setDocuments(res.documents);
-    } catch (err) {
-      toast.error(
-        err instanceof Error
-          ? err.message
-          : "Could not load Library documents.",
-      );
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+  const loadLibrary = useCallback(
+    async (tab: "later" | "archived") => {
+      const token = requestGuard.begin();
+      setLoading(true);
+      try {
+        const client = createApiClient();
+        const res = await fetchTriageQueue(client, {
+          readingStatus: tab,
+          limit: 50,
+        });
+        if (requestGuard.isCurrent(token)) {
+          setDocuments(res.documents);
+        }
+      } catch (err) {
+        if (requestGuard.isCurrent(token)) {
+          toast.error(
+            err instanceof Error
+              ? err.message
+              : "Could not load Library documents.",
+          );
+        }
+      } finally {
+        setLoading((prev) => (requestGuard.isCurrent(token) ? false : prev));
+      }
+    },
+    [requestGuard],
+  );
 
   useEffect(() => {
     void loadLibrary(activeTab);
-  }, [activeTab, loadLibrary]);
+    return () => {
+      requestGuard.invalidate();
+    };
+  }, [activeTab, loadLibrary, requestGuard]);
 
   async function handleTriage(
     documentId: string,
