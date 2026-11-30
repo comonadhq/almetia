@@ -11,7 +11,7 @@ import {
   spaces,
 } from "@almetia/db";
 import { makeGuardedWebFetchLayer } from "@almetia/domain-ingestion";
-import { createInMemoryJobTransport } from "@almetia/jobs";
+import { createInMemoryJobTransport, type JobTransport } from "@almetia/jobs";
 import {
   executeCacheDocumentUrl,
   STALL_TIMEOUT_MS,
@@ -631,6 +631,94 @@ describe("Almetia Pilot M1 B01/S1 Capture Journey", () => {
 
     const detailResp = await apiApp.request(
       `/v1/documents/detail?documentId=${savedInitial.document.id}`,
+      { headers: { authorization: `Bearer ${jwt}` } },
+    );
+    expect(detailResp.status).toBe(200);
+    const detail = DetailRespSchema.parse(await detailResp.json());
+    expect(detail.document.fetchStatus).toBe("ready");
+    expect(detail.document.fetchError).toBeNull();
+    expect(detail.snapshot).not.toBeNull();
+  });
+
+  test("recovers immediately when initial saveUrl transport fails and caches to ready after recovery", async () => {
+    let shouldFail = true;
+    const runs: { readonly idempotencyKey: string; readonly ok: boolean }[] =
+      [];
+    let seq = 0;
+    const transport: JobTransport = {
+      async trigger({ idempotencyKey }) {
+        if (shouldFail) {
+          runs.push({ idempotencyKey, ok: false });
+          throw new Error("Simulated queue outage");
+        }
+        seq += 1;
+        runs.push({ idempotencyKey, ok: true });
+        return { runId: `pilot_recover_${String(seq)}` };
+      },
+    };
+    const apiApp = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/pilot-b01", fetchFn: jwksFetch },
+      jobTransport: transport,
+    });
+    const webFetchLayer = makeGuardedWebFetchLayer({
+      lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+      createConnection: () => net.connect({ host: "127.0.0.1", port }),
+    });
+
+    const recoveryUrl = `http://fixtures.almetia.test:${port}/flaky?case=dispatch-recovery`;
+    const failedInit = await apiApp.request("/v1/documents/save-url", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({ url: recoveryUrl }),
+    });
+    expect(failedInit.status).toBe(200);
+    const failedBody = SaveUrlRespSchema.parse(await failedInit.json());
+    expect(failedBody.jobQueued).toBe(false);
+    expect(failedBody.document.fetchStatus).toBe("failed");
+    expect(failedBody.document.fetchError).toBe(
+      "dispatch_failed: Failed to enqueue background job",
+    );
+    expect(runs.length).toBe(1);
+    const initialKey = runs[0]?.idempotencyKey;
+
+    shouldFail = false;
+    flakyShouldPass = true;
+    const concurrentRepeats = await Promise.all(
+      Array.from({ length: 4 }, () =>
+        apiApp.request("/v1/documents/save-url", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${jwt}`,
+          },
+          body: JSON.stringify({ url: recoveryUrl }),
+        }),
+      ),
+    );
+    const parsedRepeats = await Promise.all(
+      concurrentRepeats.map(async (resp) => {
+        expect(resp.status).toBe(200);
+        return SaveUrlRespSchema.parse(await resp.json());
+      }),
+    );
+    expect(parsedRepeats.filter((item) => item.jobQueued).length).toBe(1);
+    expect(parsedRepeats.filter((item) => !item.jobQueued).length).toBe(3);
+    expect(runs.length).toBe(2);
+    expect(runs[1]?.ok).toBe(true);
+    expect(runs[1]?.idempotencyKey).not.toBe(initialKey);
+
+    const settled = await executeCacheDocumentUrl(
+      { spaceId, documentId: failedBody.document.id },
+      { spaceDb, webFetchLayer },
+    );
+    expect(settled.status).toBe("ready");
+
+    const detailResp = await apiApp.request(
+      `/v1/documents/detail?documentId=${failedBody.document.id}`,
       { headers: { authorization: `Bearer ${jwt}` } },
     );
     expect(detailResp.status).toBe(200);

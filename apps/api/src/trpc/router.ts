@@ -19,10 +19,12 @@ import {
   documentSnapshots,
   highlights,
   notes,
+  type SpaceDb,
   spaces,
 } from "@almetia/db";
 import { findRelatedHighlights, hybridSearch } from "@almetia/domain-retrieval";
-import { dispatchJob, type JobTransport } from "@almetia/jobs";
+import { dispatchJob, type JobError, type JobTransport } from "@almetia/jobs";
+import { logError } from "@almetia/logger";
 import {
   makeSpaceDbLayer,
   runDomainEffect,
@@ -37,7 +39,7 @@ import {
 } from "@almetia/schemas";
 import { TRPCError } from "@trpc/server";
 import { and, desc, eq, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
-import { Effect } from "effect";
+import { Cause, Effect, Exit, Option } from "effect";
 import { z } from "zod";
 import { ALL_SCOPES, sha256Hex } from "../auth/jwks";
 import {
@@ -89,15 +91,93 @@ async function resetFailedDocumentToPending(
   return updatedRows[0];
 }
 
+function formatDispatchFailure(exit: Exit.Failure<unknown, JobError>): string {
+  const failure = Option.getOrUndefined(Cause.failureOption(exit.cause));
+  const detail =
+    failure !== undefined && failure.message.trim().length > 0
+      ? failure.message.trim()
+      : "Failed to enqueue background job";
+  return `dispatch_failed: ${detail}`.slice(0, 500);
+}
+
+async function markDispatchFailed(
+  spaceDb: SpaceDb,
+  principal: { readonly userId: string; readonly spaceId: string },
+  document: CanonicalUrlDocumentRow,
+  fetchError: string,
+): Promise<CanonicalUrlDocumentRow> {
+  const layer = makeSpaceDbLayer(spaceDb);
+  const updated = await runDomainEffect(
+    withSpaceTxEffect(
+      { userId: principal.userId, role: "authenticated" },
+      (tx) =>
+        Effect.promise<CanonicalUrlDocumentRow>(async () => {
+          const failedRows = await tx
+            .update(documents)
+            .set({
+              fetchStatus: "failed",
+              fetchError,
+            })
+            .where(
+              and(
+                eq(documents.spaceId, principal.spaceId),
+                eq(documents.id, document.id),
+                eq(documents.fetchStatus, "pending"),
+                eq(documents.fetchAttempts, document.fetchAttempts),
+                isNull(documents.deletedAt),
+              ),
+            )
+            .returning(CANONICAL_URL_DOCUMENT_FIELDS);
+          if (failedRows[0] !== undefined) {
+            return failedRows[0];
+          }
+          const latestRows = await tx
+            .select(CANONICAL_URL_DOCUMENT_FIELDS)
+            .from(documents)
+            .where(
+              and(
+                eq(documents.spaceId, principal.spaceId),
+                eq(documents.id, document.id),
+                isNull(documents.deletedAt),
+              ),
+            )
+            .limit(1);
+          return latestRows[0] ?? document;
+        }),
+    ),
+    layer,
+  );
+  if (!updated.ok) {
+    logError("documents.mark_dispatch_failed", {
+      spaceId: principal.spaceId,
+      documentId: document.id,
+      error:
+        updated.kind === "failure"
+          ? updated.error.message
+          : updated.correlationId,
+    });
+    return document;
+  }
+  return updated.value;
+}
+
+type RetryDispatchResult =
+  | {
+      readonly jobQueued: true;
+      readonly idempotencyKey: string;
+    }
+  | {
+      readonly jobQueued: false;
+      readonly idempotencyKey: null;
+      readonly error: string;
+    };
+
 async function dispatchRetryCacheJob(
   jobTransport: JobTransport,
   spaceId: string,
   documentId: string,
   fetchAttempts: number,
-): Promise<{
-  readonly jobQueued: boolean;
-  readonly idempotencyKey: string | null;
-}> {
+): Promise<RetryDispatchResult> {
   const retryNonce = `retry:${String(fetchAttempts)}:${randomUUID()}`;
   const dispatched = await Effect.runPromiseExit(
     dispatchJob(
@@ -107,7 +187,7 @@ async function dispatchRetryCacheJob(
       { retryNonce },
     ),
   );
-  if (dispatched._tag === "Success") {
+  if (Exit.isSuccess(dispatched)) {
     return {
       jobQueued: true,
       idempotencyKey: dispatched.value.idempotencyKey,
@@ -116,6 +196,19 @@ async function dispatchRetryCacheJob(
   return {
     jobQueued: false,
     idempotencyKey: null,
+    error: formatDispatchFailure(dispatched),
+  };
+}
+
+function toRetryDocumentView(document: CanonicalUrlDocumentRow) {
+  return {
+    id: document.id,
+    spaceId: document.spaceId,
+    title: document.title,
+    canonicalUrl: document.canonicalUrl,
+    fetchStatus: document.fetchStatus,
+    fetchError: document.fetchError,
+    fetchAttempts: document.fetchAttempts,
   };
 }
 
@@ -850,9 +943,22 @@ export const appRouter = createTRPCRouter({
                 documentId: outcome.document.id,
               }),
             );
+            if (Exit.isSuccess(dispatched)) {
+              return {
+                document: outcome.document,
+                jobQueued: true,
+                deduplicated: false,
+              };
+            }
+            const failedDoc = await markDispatchFailed(
+              ctx.spaceDb,
+              ctx.principal,
+              outcome.document,
+              formatDispatchFailure(dispatched),
+            );
             return {
-              document: outcome.document,
-              jobQueued: dispatched._tag === "Success",
+              document: failedDoc,
+              jobQueued: false,
               deduplicated: false,
             };
           }
@@ -863,9 +969,22 @@ export const appRouter = createTRPCRouter({
               outcome.document.id,
               outcome.document.fetchAttempts,
             );
+            if (dispatched.jobQueued) {
+              return {
+                document: outcome.document,
+                jobQueued: true,
+                deduplicated: true,
+              };
+            }
+            const failedDoc = await markDispatchFailed(
+              ctx.spaceDb,
+              ctx.principal,
+              outcome.document,
+              dispatched.error,
+            );
             return {
-              document: outcome.document,
-              jobQueued: dispatched.jobQueued,
+              document: failedDoc,
+              jobQueued: false,
               deduplicated: true,
             };
           }
@@ -904,15 +1023,7 @@ export const appRouter = createTRPCRouter({
           | { readonly kind: "not_failed" }
           | {
               readonly kind: "reset";
-              readonly document: {
-                readonly id: string;
-                readonly spaceId: string;
-                readonly title: string;
-                readonly canonicalUrl: string | null;
-                readonly fetchStatus: string;
-                readonly fetchError: string | null;
-                readonly fetchAttempts: number;
-              };
+              readonly document: CanonicalUrlDocumentRow;
             };
 
         const layer = makeSpaceDbLayer(ctx.spaceDb);
@@ -929,15 +1040,7 @@ export const appRouter = createTRPCRouter({
                 if (updated !== undefined) {
                   return {
                     kind: "reset",
-                    document: {
-                      id: updated.id,
-                      spaceId: updated.spaceId,
-                      title: updated.title,
-                      canonicalUrl: updated.canonicalUrl,
-                      fetchStatus: updated.fetchStatus,
-                      fetchError: updated.fetchError,
-                      fetchAttempts: updated.fetchAttempts,
-                    },
+                    document: updated,
                   };
                 }
 
@@ -1012,10 +1115,23 @@ export const appRouter = createTRPCRouter({
               outcome.document.id,
               outcome.document.fetchAttempts,
             );
+            if (dispatched.jobQueued) {
+              return {
+                document: toRetryDocumentView(outcome.document),
+                jobQueued: true,
+                idempotencyKey: dispatched.idempotencyKey,
+              };
+            }
+            const failedDoc = await markDispatchFailed(
+              ctx.spaceDb,
+              ctx.principal,
+              outcome.document,
+              dispatched.error,
+            );
             return {
-              document: outcome.document,
-              jobQueued: dispatched.jobQueued,
-              idempotencyKey: dispatched.idempotencyKey,
+              document: toRetryDocumentView(failedDoc),
+              jobQueued: false,
+              idempotencyKey: null,
             };
           }
           default: {

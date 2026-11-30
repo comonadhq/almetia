@@ -10,7 +10,7 @@ import {
   spaces,
   withSpaceTransaction,
 } from "@almetia/db";
-import { createInMemoryJobTransport } from "@almetia/jobs";
+import { createInMemoryJobTransport, type JobTransport } from "@almetia/jobs";
 import { and, eq } from "drizzle-orm";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { z } from "zod";
@@ -1391,5 +1391,283 @@ describe("apps/api ingestion and triage doors [control:ingestion-idempotent]", (
     expect(parsedNew.filter((item) => !item.jobQueued).length).toBe(3);
     expect(parsedNew.filter((item) => !item.deduplicated).length).toBe(1);
     expect(transport.runs.length).toBe(3);
+  });
+
+  test("marks pending Documents failed when initial or retry transport dispatch fails so repeats recover immediately without clobbering a racing worker", async () => {
+    let shouldFail = true;
+    const dispatchedCalls: {
+      readonly documentId: string;
+      readonly idempotencyKey: string;
+      readonly succeeded: boolean;
+    }[] = [];
+    let onTriggerHook: ((documentId: string) => Promise<void>) | null = null;
+    let seq = 0;
+
+    const flakyTransport: JobTransport = {
+      async trigger({ payload, idempotencyKey }) {
+        const documentId = payload.documentId ?? "";
+        if (onTriggerHook !== null) {
+          await onTriggerHook(documentId);
+        }
+        if (shouldFail) {
+          dispatchedCalls.push({
+            documentId,
+            idempotencyKey,
+            succeeded: false,
+          });
+          throw new Error("Simulated transport outage");
+        }
+        seq += 1;
+        dispatchedCalls.push({ documentId, idempotencyKey, succeeded: true });
+        return { runId: `flaky_${String(seq)}_${idempotencyKey}` };
+      },
+    };
+
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/ing", fetchFn: jwksFetch },
+      jobTransport: flakyTransport,
+    });
+
+    const SaveUrlStateSchema = z.object({
+      document: z.object({
+        id: z.string(),
+        fetchStatus: z.string(),
+        fetchError: z.string().nullable(),
+        fetchAttempts: z.number(),
+      }),
+      jobQueued: z.boolean(),
+      deduplicated: z.boolean(),
+    });
+    const RetryStateSchema = z.object({
+      document: z.object({
+        id: z.string(),
+        fetchStatus: z.string(),
+        fetchError: z.string().nullable(),
+        fetchAttempts: z.number(),
+      }),
+      jobQueued: z.boolean(),
+      idempotencyKey: z.string().nullable(),
+    });
+
+    const singleUrl = "https://dispatch-recovery.example/single";
+    const firstSave = await app.request("/v1/documents/save-url", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({ url: singleUrl, title: "Single Recovery" }),
+    });
+    expect(firstSave.status).toBe(200);
+    const firstBody = SaveUrlStateSchema.parse(await firstSave.json());
+    expect(firstBody.jobQueued).toBe(false);
+    expect(firstBody.deduplicated).toBe(false);
+    expect(firstBody.document.fetchStatus).toBe("failed");
+    expect(firstBody.document.fetchError).toBe(
+      "dispatch_failed: Failed to enqueue background job",
+    );
+    expect(firstBody.document.fetchAttempts).toBe(0);
+    const firstKey = dispatchedCalls[0]?.idempotencyKey;
+    expect(firstKey).toBeDefined();
+
+    const [singleRowAfterFail] = await spaceDb.db
+      .select({
+        fetchStatus: documents.fetchStatus,
+        fetchError: documents.fetchError,
+        fetchAttempts: documents.fetchAttempts,
+      })
+      .from(documents)
+      .where(eq(documents.id, firstBody.document.id));
+    expect(singleRowAfterFail).toEqual({
+      fetchStatus: "failed",
+      fetchError: "dispatch_failed: Failed to enqueue background job",
+      fetchAttempts: 0,
+    });
+
+    shouldFail = false;
+    const immediateRepeat = await app.request("/v1/documents/save-url", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({ url: singleUrl }),
+    });
+    expect(immediateRepeat.status).toBe(200);
+    const repeatBody = SaveUrlStateSchema.parse(await immediateRepeat.json());
+    expect(repeatBody.deduplicated).toBe(true);
+    expect(repeatBody.jobQueued).toBe(true);
+    expect(repeatBody.document.fetchStatus).toBe("pending");
+    expect(repeatBody.document.fetchError).toBeNull();
+    expect(dispatchedCalls.length).toBe(2);
+    expect(dispatchedCalls[1]?.succeeded).toBe(true);
+    expect(dispatchedCalls[1]?.idempotencyKey).not.toBe(firstKey);
+
+    const repeatWhilePending = await app.request("/v1/documents/save-url", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({ url: singleUrl }),
+    });
+    expect(repeatWhilePending.status).toBe(200);
+    const pendingBody = SaveUrlStateSchema.parse(
+      await repeatWhilePending.json(),
+    );
+    expect(pendingBody.jobQueued).toBe(false);
+    expect(dispatchedCalls.length).toBe(2);
+
+    const concurrentUrl = "https://dispatch-recovery.example/concurrent";
+    shouldFail = true;
+    const failedConcurrentInit = await app.request("/v1/documents/save-url", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({ url: concurrentUrl }),
+    });
+    expect(failedConcurrentInit.status).toBe(200);
+    const failedConcurrentBody = SaveUrlStateSchema.parse(
+      await failedConcurrentInit.json(),
+    );
+    expect(failedConcurrentBody.jobQueued).toBe(false);
+    expect(failedConcurrentBody.document.fetchStatus).toBe("failed");
+    const concurrentInitKey =
+      dispatchedCalls[dispatchedCalls.length - 1]?.idempotencyKey;
+
+    const callsBeforeBurst = dispatchedCalls.length;
+    shouldFail = false;
+    const burst = await Promise.all(
+      Array.from({ length: 4 }, () =>
+        app.request("/v1/documents/save-url", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${jwt}`,
+          },
+          body: JSON.stringify({ url: concurrentUrl }),
+        }),
+      ),
+    );
+    const parsedBurst = await Promise.all(
+      burst.map(async (resp) => {
+        expect(resp.status).toBe(200);
+        return SaveUrlStateSchema.parse(await resp.json());
+      }),
+    );
+    expect(parsedBurst.filter((item) => item.jobQueued).length).toBe(1);
+    expect(parsedBurst.filter((item) => !item.jobQueued).length).toBe(3);
+    expect(dispatchedCalls.length).toBe(callsBeforeBurst + 1);
+    expect(
+      dispatchedCalls[dispatchedCalls.length - 1]?.idempotencyKey,
+    ).not.toBe(concurrentInitKey);
+
+    await spaceDb.db
+      .update(documents)
+      .set({
+        fetchStatus: "failed",
+        fetchError: "http_error: HTTP 503",
+        fetchAttempts: 1,
+      })
+      .where(eq(documents.id, firstBody.document.id));
+
+    shouldFail = true;
+    const failedRetryDoor = await app.request("/v1/documents/retry-cache", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({ documentId: firstBody.document.id }),
+    });
+    expect(failedRetryDoor.status).toBe(200);
+    const failedRetryBody = RetryStateSchema.parse(
+      await failedRetryDoor.json(),
+    );
+    expect(failedRetryBody.jobQueued).toBe(false);
+    expect(failedRetryBody.idempotencyKey).toBeNull();
+    expect(failedRetryBody.document.fetchStatus).toBe("failed");
+    expect(failedRetryBody.document.fetchError).toBe(
+      "dispatch_failed: Failed to enqueue background job",
+    );
+
+    const failedSaveRetry = await app.request("/v1/documents/save-url", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({ url: singleUrl }),
+    });
+    expect(failedSaveRetry.status).toBe(200);
+    const failedSaveRetryBody = SaveUrlStateSchema.parse(
+      await failedSaveRetry.json(),
+    );
+    expect(failedSaveRetryBody.jobQueued).toBe(false);
+    expect(failedSaveRetryBody.document.fetchStatus).toBe("failed");
+    expect(failedSaveRetryBody.document.fetchError).toBe(
+      "dispatch_failed: Failed to enqueue background job",
+    );
+
+    shouldFail = false;
+    const recoveredRetryDoor = await app.request("/v1/documents/retry-cache", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({ documentId: firstBody.document.id }),
+    });
+    expect(recoveredRetryDoor.status).toBe(200);
+    const recoveredRetryBody = RetryStateSchema.parse(
+      await recoveredRetryDoor.json(),
+    );
+    expect(recoveredRetryBody.jobQueued).toBe(true);
+    expect(recoveredRetryBody.idempotencyKey).not.toBeNull();
+    expect(recoveredRetryBody.document.fetchStatus).toBe("pending");
+    expect(recoveredRetryBody.document.fetchError).toBeNull();
+
+    shouldFail = true;
+    onTriggerHook = async (documentId) => {
+      await spaceDb.db
+        .update(documents)
+        .set({
+          fetchStatus: "fetching",
+          fetchError: null,
+          fetchAttempts: 1,
+        })
+        .where(eq(documents.id, documentId));
+    };
+    const racedSave = await app.request("/v1/documents/save-url", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({ url: "https://dispatch-recovery.example/raced" }),
+    });
+    onTriggerHook = null;
+    expect(racedSave.status).toBe(200);
+    const racedBody = SaveUrlStateSchema.parse(await racedSave.json());
+    expect(racedBody.jobQueued).toBe(false);
+    expect(racedBody.document.fetchStatus).toBe("fetching");
+    expect(racedBody.document.fetchAttempts).toBe(1);
+
+    const [racedRow] = await spaceDb.db
+      .select({
+        fetchStatus: documents.fetchStatus,
+        fetchError: documents.fetchError,
+        fetchAttempts: documents.fetchAttempts,
+      })
+      .from(documents)
+      .where(eq(documents.id, racedBody.document.id));
+    expect(racedRow).toEqual({
+      fetchStatus: "fetching",
+      fetchError: null,
+      fetchAttempts: 1,
+    });
   });
 });
