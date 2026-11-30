@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { z } from "zod";
 import {
   buildMcpConfigSnippet,
   createApiClient,
@@ -11,6 +12,7 @@ import {
   revokeApiToken,
   rotateSpaceInboxSlug,
   searchBrain,
+  submitRecallReview,
 } from "./api";
 import { parseClozeFront } from "./cloze";
 
@@ -240,5 +242,68 @@ describe("@almetia/app client helpers", () => {
     expect(retried.document.fetchStatus).toBe("pending");
     expect(retried.jobQueued).toBe(true);
     expect(retried.idempotencyKey).toBe("key-retry-2");
+  });
+
+  test("sends UUID eventId and ISO reviewedAt on recall review submissions", async () => {
+    const sentBodies: unknown[] = [];
+    const client = createApiClient({
+      baseUrl: "https://api.almetia.com",
+      token: "jwt-test",
+      fetchFn: async (url, init) => {
+        expect(url).toBe("https://api.almetia.com/v1/recall/review");
+        expect(init?.method).toBe("POST");
+        const body =
+          typeof init?.body === "string" ? JSON.parse(init.body) : {};
+        sentBodies.push(body);
+        return new Response(
+          JSON.stringify({
+            card: {
+              id: "11111111-1111-4111-8111-111111111111",
+              dueAt: "2026-12-01T12:00:00.000Z",
+              reps: 1,
+            },
+            reviewLogId: "99999999-9999-4999-8999-999999999999",
+          }),
+          { status: 200 },
+        );
+      },
+    });
+
+    const PayloadSchema = z.object({
+      cardId: z.uuid(),
+      rating: z.number(),
+      eventId: z.uuid(),
+      reviewedAt: z.iso.datetime(),
+    });
+
+    await submitRecallReview(client, {
+      cardId: "11111111-1111-4111-8111-111111111111",
+      rating: 3,
+    });
+    await submitRecallReview(client, {
+      cardId: "11111111-1111-4111-8111-111111111111",
+      rating: 4,
+    });
+
+    const fixedEventId = "22222222-2222-4222-8222-222222222222";
+    const fixedReviewedAt = "2026-11-29T12:00:00.000Z";
+    await submitRecallReview(client, {
+      cardId: "11111111-1111-4111-8111-111111111111",
+      rating: 2,
+      eventId: fixedEventId,
+      reviewedAt: fixedReviewedAt,
+    });
+
+    const first = PayloadSchema.parse(sentBodies[0]);
+    const second = PayloadSchema.parse(sentBodies[1]);
+    const third = PayloadSchema.parse(sentBodies[2]);
+
+    expect(first.eventId).not.toBe(second.eventId);
+    expect(third).toEqual({
+      cardId: "11111111-1111-4111-8111-111111111111",
+      rating: 2,
+      eventId: fixedEventId,
+      reviewedAt: fixedReviewedAt,
+    });
   });
 });
