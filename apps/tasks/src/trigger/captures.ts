@@ -35,6 +35,7 @@ import {
   canonicalizeUrl,
   sanitize,
   sanitizeMarkdown,
+  sanitizePlainTextSnapshot,
 } from "@almetia/domain-ingestion";
 import { JOB_SCHEMAS } from "@almetia/jobs";
 import { logError, logInfo } from "@almetia/logger";
@@ -472,9 +473,17 @@ async function persistReplayImportBatch(
         }
       } else {
         documentId = created.id;
-        if (doc.htmlContent !== null) {
-          const sanitizedHtml = sanitize(doc.htmlContent);
-          const markdownContent = sanitizeMarkdown(doc.htmlContent);
+        if (doc.htmlContent !== null && doc.htmlContent.trim().length > 0) {
+          const bodyFormat =
+            doc.contentFormat ??
+            (batch.sourceKind === "newsletter" ? "text" : "html");
+          const { sanitizedHtml, markdownContent } =
+            bodyFormat === "text"
+              ? sanitizePlainTextSnapshot(doc.htmlContent)
+              : {
+                  sanitizedHtml: sanitize(doc.htmlContent),
+                  markdownContent: sanitizeMarkdown(doc.htmlContent),
+                };
           const contentHash = createHash("sha256")
             .update(`${markdownContent}\0${sanitizedHtml}`, "utf8")
             .digest("hex");

@@ -821,4 +821,56 @@ describe("apps/tasks capture replay, URL status sync, and 30-day purge", () => {
       },
     ]);
   });
+
+  test("preserves literal script and img text via sanitizePlainTextSnapshot during text-only newsletter replay", async () => {
+    const claimToken = randomUUID();
+    const seeded = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const payload = {
+          from: "Plain Author <plain@example.com>",
+          to: "abc1234567@inbox.almetia.com",
+          subject: "Plain Text Newsletter Replay",
+          text: "Use <script>example</script> and <img> literally.",
+          html: null,
+          messageId: `<plain-replay-${Date.now()}@example.com>`,
+        };
+        const inserted = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'newsletter', ${`nl-plain-${Date.now()}`}, 'dnlplain', ${JSON.stringify(payload)}::jsonb)
+          returning id::text as id
+        `);
+        const eventId = String(Array.from(inserted)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${eventId}::uuid, ${claimToken}::uuid, 300)
+        `);
+        return { eventId };
+      },
+    );
+
+    const replayed = await executeCaptureReplay(
+      { spaceId, captureEventId: seeded.eventId, claimToken },
+      { spaceDb },
+    );
+    expect(replayed.outcome).toBe("completed");
+    if (replayed.outcome !== "completed" || !replayed.resultDocumentId) {
+      throw new Error("Expected newsletter replay to complete with doc ID");
+    }
+
+    const [snap] = await spaceDb.db
+      .select({
+        markdownContent: documentSnapshots.markdownContent,
+        sanitizedHtml: documentSnapshots.sanitizedHtml,
+      })
+      .from(documentSnapshots)
+      .where(eq(documentSnapshots.documentId, replayed.resultDocumentId))
+      .limit(1);
+    expect(snap?.markdownContent).toContain("\\<script>example\\</script>");
+    expect(snap?.markdownContent).toContain("\\<img>");
+    expect(snap?.sanitizedHtml).toContain(
+      "&lt;script&gt;example&lt;/script&gt;",
+    );
+    expect(snap?.sanitizedHtml).not.toContain("<img");
+  });
 });
