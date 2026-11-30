@@ -1,5 +1,6 @@
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
+import { bootSpaceDb } from "@almetia/db";
 import AxeBuilder from "@axe-core/playwright";
 import { expect, type Page, test } from "@playwright/test";
 import { z } from "zod";
@@ -14,6 +15,10 @@ const SUPABASE_SERVICE_ROLE_KEY =
 const API_BASE_URL =
   process.env.NEXT_PUBLIC_API_URL ??
   `http://127.0.0.1:${process.env.ALMETIA_UI_SMOKE_API_PORT ?? 3602}`;
+const OVERRIDE_DATABASE_URL =
+  process.env.ALMETIA_TEST_DATABASE_URL?.trim() ||
+  process.env.DATABASE_URL?.trim() ||
+  undefined;
 
 export interface AxeViolation {
   readonly id: string;
@@ -194,6 +199,42 @@ interface SeededSession {
   readonly documentId: string;
 }
 
+async function mirrorSeededUser(userId: string, email: string): Promise<void> {
+  if (OVERRIDE_DATABASE_URL === undefined) {
+    return;
+  }
+  const spaceDb = bootSpaceDb({
+    connectionString: OVERRIDE_DATABASE_URL,
+    max: 1,
+  });
+  try {
+    await spaceDb.client`
+      insert into auth.users (id, email)
+      values (${userId}, ${email})
+      on conflict (id) do nothing
+    `;
+  } finally {
+    await spaceDb.close();
+  }
+}
+
+async function cleanupMirroredUser(userId: string): Promise<void> {
+  if (OVERRIDE_DATABASE_URL === undefined) {
+    return;
+  }
+  const spaceDb = bootSpaceDb({
+    connectionString: OVERRIDE_DATABASE_URL,
+    max: 1,
+  });
+  try {
+    await spaceDb.client`
+      delete from auth.users where id = ${userId}
+    `;
+  } finally {
+    await spaceDb.close();
+  }
+}
+
 async function createSeededUser(): Promise<SeededSession> {
   const unique = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const email = `ui-smoke-${unique}@almetia.test`;
@@ -214,102 +255,110 @@ async function createSeededUser(): Promise<SeededSession> {
     );
   }
   const created = AdminUserResponseSchema.parse(await createRes.json());
+  try {
+    await mirrorSeededUser(created.id, email);
 
-  const seedLinkRes = await fetch(
-    `${SUPABASE_URL}/auth/v1/admin/generate_link`,
-    {
+    const seedLinkRes = await fetch(
+      `${SUPABASE_URL}/auth/v1/admin/generate_link`,
+      {
+        method: "POST",
+        headers: adminHeaders,
+        body: JSON.stringify({ type: "magiclink", email }),
+      },
+    );
+    if (!seedLinkRes.ok) {
+      throw new Error(`Failed to generate seed link: ${seedLinkRes.status}`);
+    }
+    const seedLink = GenerateLinkResponseSchema.parse(await seedLinkRes.json());
+    const seedHash = seedLink.properties?.hashed_token ?? seedLink.hashed_token;
+    if (seedHash === undefined) {
+      throw new Error("Supabase generate_link omitted hashed_token");
+    }
+
+    const verifyRes = await fetch(`${SUPABASE_URL}/auth/v1/verify`, {
       method: "POST",
-      headers: adminHeaders,
-      body: JSON.stringify({ type: "magiclink", email }),
-    },
-  );
-  if (!seedLinkRes.ok) {
-    throw new Error(`Failed to generate seed link: ${seedLinkRes.status}`);
-  }
-  const seedLink = GenerateLinkResponseSchema.parse(await seedLinkRes.json());
-  const seedHash = seedLink.properties?.hashed_token ?? seedLink.hashed_token;
-  if (seedHash === undefined) {
-    throw new Error("Supabase generate_link omitted hashed_token");
-  }
-
-  const verifyRes = await fetch(`${SUPABASE_URL}/auth/v1/verify`, {
-    method: "POST",
-    headers: {
-      apikey: SUPABASE_ANON_KEY,
+      headers: {
+        apikey: SUPABASE_ANON_KEY,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ type: "magiclink", token_hash: seedHash }),
+    });
+    if (!verifyRes.ok) {
+      throw new Error(
+        `Failed to verify seed token: ${verifyRes.status} ${await verifyRes.text()}`,
+      );
+    }
+    const verified = VerifyTokenResponseSchema.parse(await verifyRes.json());
+    const apiHeaders = {
+      authorization: `Bearer ${verified.access_token}`,
       "content-type": "application/json",
-    },
-    body: JSON.stringify({ type: "magiclink", token_hash: seedHash }),
-  });
-  if (!verifyRes.ok) {
-    throw new Error(
-      `Failed to verify seed token: ${verifyRes.status} ${await verifyRes.text()}`,
-    );
-  }
-  const verified = VerifyTokenResponseSchema.parse(await verifyRes.json());
-  const apiHeaders = {
-    authorization: `Bearer ${verified.access_token}`,
-    "content-type": "application/json",
-  };
+    };
 
-  const saveRes = await fetch(`${API_BASE_URL}/v1/documents/save-url`, {
-    method: "POST",
-    headers: apiHeaders,
-    body: JSON.stringify({
-      url: `https://almetia.com/smoke/${unique}`,
-      title: "Spaced Memory and Commonplace Reading",
-    }),
-  });
-  if (!saveRes.ok) {
-    throw new Error(
-      `Failed to seed smoke document: ${saveRes.status} ${await saveRes.text()}`,
-    );
-  }
-  const savedDoc = SaveUrlResponseSchema.parse(await saveRes.json());
-
-  await fetch(`${API_BASE_URL}/v1/documents/triage`, {
-    method: "PATCH",
-    headers: apiHeaders,
-    body: JSON.stringify({
-      documentId: savedDoc.document.id,
-      readingStatus: "inbox",
-      brainStatus: "evergreen",
-    }),
-  });
-
-  await fetch(`${API_BASE_URL}/v1/highlights`, {
-    method: "POST",
-    headers: apiHeaders,
-    body: JSON.stringify({
-      documentId: savedDoc.document.id,
-      text: "Clear visual contrast keeps daily reading and recall calm across light and dark modes.",
-      note: "Smoke verification passage",
-    }),
-  });
-
-  const loginLinkRes = await fetch(
-    `${SUPABASE_URL}/auth/v1/admin/generate_link`,
-    {
+    const saveRes = await fetch(`${API_BASE_URL}/v1/documents/save-url`, {
       method: "POST",
-      headers: adminHeaders,
-      body: JSON.stringify({ type: "magiclink", email }),
-    },
-  );
-  if (!loginLinkRes.ok) {
-    throw new Error(`Failed to generate login link: ${loginLinkRes.status}`);
-  }
-  const loginLink = GenerateLinkResponseSchema.parse(await loginLinkRes.json());
-  const loginTokenHash =
-    loginLink.properties?.hashed_token ?? loginLink.hashed_token;
-  if (loginTokenHash === undefined) {
-    throw new Error("Supabase generate_link omitted login hashed_token");
-  }
+      headers: apiHeaders,
+      body: JSON.stringify({
+        url: `https://almetia.com/smoke/${unique}`,
+        title: "Spaced Memory and Commonplace Reading",
+      }),
+    });
+    if (!saveRes.ok) {
+      throw new Error(
+        `Failed to seed smoke document: ${saveRes.status} ${await saveRes.text()}`,
+      );
+    }
+    const savedDoc = SaveUrlResponseSchema.parse(await saveRes.json());
 
-  return {
-    userId: created.id,
-    email,
-    loginTokenHash,
-    documentId: savedDoc.document.id,
-  };
+    await fetch(`${API_BASE_URL}/v1/documents/triage`, {
+      method: "PATCH",
+      headers: apiHeaders,
+      body: JSON.stringify({
+        documentId: savedDoc.document.id,
+        readingStatus: "inbox",
+        brainStatus: "evergreen",
+      }),
+    });
+
+    await fetch(`${API_BASE_URL}/v1/highlights`, {
+      method: "POST",
+      headers: apiHeaders,
+      body: JSON.stringify({
+        documentId: savedDoc.document.id,
+        text: "Clear visual contrast keeps daily reading and recall calm across light and dark modes.",
+        note: "Smoke verification passage",
+      }),
+    });
+
+    const loginLinkRes = await fetch(
+      `${SUPABASE_URL}/auth/v1/admin/generate_link`,
+      {
+        method: "POST",
+        headers: adminHeaders,
+        body: JSON.stringify({ type: "magiclink", email }),
+      },
+    );
+    if (!loginLinkRes.ok) {
+      throw new Error(`Failed to generate login link: ${loginLinkRes.status}`);
+    }
+    const loginLink = GenerateLinkResponseSchema.parse(
+      await loginLinkRes.json(),
+    );
+    const loginTokenHash =
+      loginLink.properties?.hashed_token ?? loginLink.hashed_token;
+    if (loginTokenHash === undefined) {
+      throw new Error("Supabase generate_link omitted login hashed_token");
+    }
+
+    return {
+      userId: created.id,
+      email,
+      loginTokenHash,
+      documentId: savedDoc.document.id,
+    };
+  } catch (err) {
+    await deleteSeededUser(created.id);
+    throw err;
+  }
 }
 
 async function deleteSeededUser(userId: string): Promise<void> {
@@ -320,6 +369,7 @@ async function deleteSeededUser(userId: string): Promise<void> {
       authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`,
     },
   });
+  await cleanupMirroredUser(userId);
 }
 
 test.describe("Almetia UI axe smoke", () => {
