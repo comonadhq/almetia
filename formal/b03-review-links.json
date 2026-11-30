@@ -1,0 +1,42 @@
+{
+  "version": 1,
+  "specs": ["formal/b03-review-contract.md"],
+  "tests": [
+    "tooling/e2e/pilot-m1/review.test.ts",
+    "packages/sqlite-sync/src/store.test.ts"
+  ],
+  "links": [
+    {
+      "criterion": "B03-REPLAY",
+      "controls": ["review-replay"]
+    },
+    {
+      "criterion": "B03-CONFLICT",
+      "controls": ["review-conflict"]
+    },
+    {
+      "criterion": "B03-ORDER",
+      "controls": ["review-order"]
+    },
+    {
+      "criterion": "B03-LEGACY",
+      "controls": ["review-legacy-doors"]
+    },
+    {
+      "criterion": "B03-LOCAL",
+      "controls": ["local-graded", "mobile-local-queue"]
+    }
+  ],
+  "exemptions": [
+    {
+      "control": "sqlite-sync-idempotent",
+      "kind": "regression",
+      "reason": "Guards existing sync delta idempotency outside the B03 review contract."
+    },
+    {
+      "control": "wipe-empty",
+      "kind": "regression",
+      "reason": "Guards the B02 sign-out wipe contract outside the B03 review contract."
+    }
+  ]
+}

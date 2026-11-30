@@ -1,0 +1,315 @@
+{
+  "version": 1,
+  "change": "b03-s1-review-idempotency",
+  "base": "ae6405ff960d05e22fc86f9d94bfc722f5cb417c",
+  "scope": [
+    {
+      "path": ".astack/proof/b03-s1.json",
+      "obligation": "B03-REPLAY"
+    },
+    {
+      "path": "formal/*",
+      "obligation": "B03-REPLAY"
+    },
+    {
+      "path": "packages/supabase/supabase/schemas/05_notes_highlights_recall.sql",
+      "obligation": "B03-REPLAY"
+    },
+    {
+      "path": "packages/supabase/supabase/migrations/20261130030000_review_logs_event_id.sql",
+      "obligation": "B03-REPLAY"
+    },
+    {
+      "path": "packages/supabase/supabase/tests/spaces.test.sql",
+      "obligation": "B03-REPLAY"
+    },
+    {
+      "path": "packages/db/src/schema/index.generated.ts",
+      "obligation": "B03-REPLAY"
+    },
+    {
+      "path": "packages/db/src/client.test.ts",
+      "obligation": "B03-REPLAY"
+    },
+    {
+      "path": "packages/domain-recall/src/*",
+      "obligation": "B03-ORDER"
+    },
+    {
+      "path": "packages/schemas/src/*",
+      "obligation": "B03-LEGACY"
+    },
+    {
+      "path": "apps/api/src/services/brain.ts",
+      "obligation": "B03-REPLAY"
+    },
+    {
+      "path": "apps/api/src/trpc/router.ts",
+      "obligation": "B03-CONFLICT"
+    },
+    {
+      "path": "apps/api/src/rest/router.ts",
+      "obligation": "B03-CONFLICT"
+    },
+    {
+      "path": "apps/api/src/mcp/server.ts",
+      "obligation": "B03-CONFLICT"
+    },
+    {
+      "path": "apps/api/src/recall-brain.test.ts",
+      "obligation": "B03-REPLAY"
+    },
+    {
+      "path": "packages/sqlite-sync/src/*",
+      "obligation": "B03-LOCAL"
+    },
+    {
+      "path": "apps/mobile/src/lib/*",
+      "obligation": "B03-LOCAL"
+    },
+    {
+      "path": "apps/mobile/app/(tabs)/recall.tsx",
+      "obligation": "B03-LOCAL"
+    },
+    {
+      "path": "apps/app/src/lib/*",
+      "obligation": "B03-REPLAY"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/recall/page.tsx",
+      "obligation": "B03-REPLAY"
+    },
+    {
+      "path": "tooling/e2e/m1.test.ts",
+      "obligation": "B03-REPLAY"
+    },
+    {
+      "path": "tooling/e2e/pilot-m1/*",
+      "obligation": "B03-REPLAY"
+    }
+  ],
+  "domain": {
+    "context": "Almetia",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "packages/domain-recall/src/scheduler.ts",
+      "symbol": "RecallCard"
+    },
+    "terms": ["Space", "Recall Card", "Review Log"],
+    "invariants": [
+      {
+        "name": "one client event id moves FSRS at most once",
+        "modelRef": "ReplayIdempotent"
+      },
+      {
+        "name": "no FSRS step uses a time before the last review of its card",
+        "modelRef": "MonotonicReviewTime"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0001-the-tenant-is-the-space-one-per-user.md",
+        "decision": "D2"
+      },
+      {
+        "file": "docs/adr/0005-every-capability-ships-across-trpc-rest-and-mcp-from-one-registry.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0008-learning-enrolment-is-its-own-axis-and-only-graded-recall-moves-fsrs.md",
+        "decision": "D3"
+      }
+    ],
+    "controls": {
+      "matrix": "formal/b03-review-links.json",
+      "criteria": [
+        "B03-REPLAY",
+        "B03-CONFLICT",
+        "B03-ORDER",
+        "B03-LEGACY",
+        "B03-LOCAL"
+      ]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "promise-result",
+      "error": "ReviewConflict",
+      "observation": "structural equality of ReviewResult and Postgres recall_cards plus review_logs state",
+      "rejection": "unexpected database defects reject the promise and roll back the Space transaction"
+    },
+    "objects": [
+      {
+        "name": "ReviewInput",
+        "link": {
+          "path": "packages/domain-recall/src/scheduler.ts",
+          "symbol": "ReviewInput"
+        }
+      },
+      {
+        "name": "ClampedReviewInput",
+        "link": {
+          "path": "packages/domain-recall/src/scheduler.ts",
+          "symbol": "ClampedReviewInput"
+        }
+      },
+      {
+        "name": "ReviewResult",
+        "link": {
+          "path": "apps/api/src/services/brain.ts",
+          "symbol": "ReviewResult"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "clamp",
+        "from": "ReviewInput",
+        "to": "ClampedReviewInput",
+        "link": {
+          "path": "packages/domain-recall/src/scheduler.ts",
+          "symbol": "clampReviewedAt"
+        },
+        "effects": []
+      },
+      {
+        "name": "submit",
+        "from": "ClampedReviewInput",
+        "to": "ReviewResult",
+        "link": {
+          "path": "apps/api/src/services/brain.ts",
+          "symbol": "submitRecallReview"
+        },
+        "effects": ["network"]
+      }
+    ],
+    "composites": [
+      {
+        "arrows": ["clamp", "submit"],
+        "op": ">=>"
+      }
+    ],
+    "equality": "structural equality of returned ReviewResult and database card reps plus review_logs count",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:review-replay"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:review-order"
+      },
+      {
+        "law": "assoc",
+        "status": "witnessed",
+        "witness": "control:review-replay"
+      },
+      {
+        "law": "monad-left",
+        "status": "witnessed",
+        "witness": "control:review-replay"
+      },
+      {
+        "law": "monad-right",
+        "status": "witnessed",
+        "witness": "control:review-conflict"
+      },
+      {
+        "law": "monad-assoc",
+        "status": "witnessed",
+        "witness": "control:review-order"
+      }
+    ],
+    "typedWitness": "tooling/e2e/pilot-m1/review-witness.ts"
+  },
+  "abstraction": {
+    "hides": "row-level card locking, review_logs deduplication by (space_id, client_event_id), client timestamp clamping, and local outbox queue filtering",
+    "callersKnow": [
+      "a replayed eventId with the same card and rating returns the stored result without moving FSRS",
+      "a reused eventId with another card or rating fails with conflict",
+      "a review request without eventId saves once with a server UUID",
+      "a graded local card leaves the offline Daily Recall queue at once"
+    ],
+    "deletionTest": "without submitRecallReview, clampReviewedAt, and recordReview, every API door and client would repeat locking, dedupe, clamping, and local queue updates",
+    "alternatives": [
+      {
+        "name": "dedupe by card and minute window",
+        "rejectedBecause": "rapid legitimate reviews collide and delayed offline retries duplicate"
+      },
+      {
+        "name": "last write wins on conflict",
+        "rejectedBecause": "silently corrupting a conflicting rating hides client bugs and moves FSRS twice"
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "packages/domain-recall/src/scheduler.ts",
+          "symbol": "clampReviewedAt"
+        },
+        "modelAction": "SubmitNew"
+      },
+      {
+        "concrete": {
+          "path": "apps/api/src/services/brain.ts",
+          "symbol": "submitRecallReview"
+        },
+        "modelAction": "SubmitNew"
+      },
+      {
+        "concrete": {
+          "path": "apps/api/src/services/brain.ts",
+          "symbol": "submitRecallReview"
+        },
+        "modelAction": "ReplaySame"
+      },
+      {
+        "concrete": {
+          "path": "apps/api/src/services/brain.ts",
+          "symbol": "submitRecallReview"
+        },
+        "modelAction": "RejectConflict"
+      },
+      {
+        "concrete": {
+          "path": "packages/sqlite-sync/src/store.ts",
+          "symbol": "recordReview"
+        },
+        "modelAction": "RecordLocalReview"
+      }
+    ],
+    "omitted": [
+      "FSRS stability and difficulty floating-point formulas",
+      "HTTP, tRPC, and MCP transport framing",
+      "Postgres RLS policy evaluation"
+    ]
+  },
+  "model": {
+    "module": "formal/B03Review.tla",
+    "config": "formal/B03Review.cfg",
+    "dependencies": [],
+    "bounds": [
+      "2 Recall Cards, 2 client event ids, 2 ratings, 2 timestamps, and at most 3 steps"
+    ],
+    "fairness": ["weak fairness on Next"],
+    "invariants": ["TypeOK", "ReplayIdempotent", "MonotonicReviewTime"],
+    "properties": ["Ends"]
+  },
+  "negative": {
+    "file": "formal/B03Review.tla",
+    "action": "SubmitNew",
+    "original": "/\\ ~logs[e].present",
+    "replacement": "/\\ TRUE",
+    "defect": "review submission skips the existing client_event_id check and moves FSRS twice on replay",
+    "expect": {
+      "kind": "invariant",
+      "name": "ReplayIdempotent"
+    }
+  },
+  "limits": [
+    "the TLA+ model checks finite event counts and abstract monotonic timestamps rather than FSRS float curves",
+    "the model does not prove SQL concurrency behavior, which Postgres integration and pgTAP tests verify"
+  ]
+}
