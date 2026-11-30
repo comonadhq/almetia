@@ -39,7 +39,6 @@ import {
   type DocumentDetailResponse,
   getDocumentDetail,
   listProjects,
-  loadProjectDetail,
   type ProjectSummary,
   removeProjectItems,
   triageDocument,
@@ -47,17 +46,22 @@ import {
 } from "@/lib/api";
 import { createLatestRequestGuard } from "@/lib/latest-request";
 
-function DocumentProjectsCard({ documentId }: { readonly documentId: string }) {
+function DocumentProjectsCard({
+  documentId,
+  assignedProjectIds,
+  onMembershipChanged,
+}: {
+  readonly documentId: string;
+  readonly assignedProjectIds: readonly string[];
+  readonly onMembershipChanged: () => Promise<void>;
+}) {
   const [projects, setProjects] = useState<readonly ProjectSummary[]>([]);
-  const [assignedIds, setAssignedIds] = useState<ReadonlySet<string>>(
-    () => new Set(),
-  );
   const [selectedProjectId, setSelectedProjectId] = useState<string>("");
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [guard] = useState(() => createLatestRequestGuard<string>(documentId));
 
-  const loadAssignments = useCallback(
+  const loadProjects = useCallback(
     async (targetDocumentId: string) => {
       const token = guard.begin(targetDocumentId);
       if (!guard.isCurrent(token, targetDocumentId)) {
@@ -66,29 +70,17 @@ function DocumentProjectsCard({ documentId }: { readonly documentId: string }) {
       setLoading(true);
       try {
         const client = createApiClient();
-        const res = await listProjects(client, { status: "active", limit: 50 });
-        const inspected = res.projects.slice(0, 25);
-        const details = await Promise.allSettled(
-          inspected.map((project) => loadProjectDetail(client, project.id)),
-        );
+        const res = await listProjects(client, {
+          status: "active",
+          limit: 100,
+        });
         if (!guard.isCurrent(token, targetDocumentId)) {
           return;
         }
-        const nextAssigned = new Set<string>();
-        for (const outcome of details) {
-          if (outcome.status !== "fulfilled") continue;
-          if (
-            outcome.value.documents.some((doc) => doc.id === targetDocumentId)
-          ) {
-            nextAssigned.add(outcome.value.project.id);
-          }
-        }
         setProjects(res.projects);
-        setAssignedIds(nextAssigned);
       } catch {
         if (guard.isCurrent(token, targetDocumentId)) {
           setProjects([]);
-          setAssignedIds(new Set());
         }
       } finally {
         setLoading((prev) =>
@@ -101,12 +93,13 @@ function DocumentProjectsCard({ documentId }: { readonly documentId: string }) {
 
   useEffect(() => {
     guard.setActiveView(documentId);
-    void loadAssignments(documentId);
+    void loadProjects(documentId);
     return () => {
       guard.invalidate();
     };
-  }, [documentId, guard, loadAssignments]);
+  }, [documentId, guard, loadProjects]);
 
+  const assignedIds = new Set(assignedProjectIds);
   const assignedProjects = projects.filter((project) =>
     assignedIds.has(project.id),
   );
@@ -129,7 +122,7 @@ function DocumentProjectsCard({ documentId }: { readonly documentId: string }) {
         items: [{ kind: "document", documentId }],
       });
       toast.success("Document added to Project.");
-      await loadAssignments(documentId);
+      await onMembershipChanged();
     } catch (err) {
       toast.error(
         err instanceof Error
@@ -150,7 +143,7 @@ function DocumentProjectsCard({ documentId }: { readonly documentId: string }) {
         items: [{ kind: "document", documentId }],
       });
       toast.success("Document removed from Project.");
-      await loadAssignments(documentId);
+      await onMembershipChanged();
     } catch (err) {
       toast.error(
         err instanceof Error
@@ -422,7 +415,11 @@ export default function DocumentReaderPage() {
           </article>
 
           <aside className="flex flex-col gap-4">
-            <DocumentProjectsCard documentId={detail.document.id} />
+            <DocumentProjectsCard
+              documentId={detail.document.id}
+              assignedProjectIds={detail.projectIds}
+              onMembershipChanged={loadDocument}
+            />
 
             <Card>
               <CardHeader>

@@ -19,6 +19,8 @@ import {
   documentSnapshots,
   highlights,
   notes,
+  projectItems,
+  projects,
   type SpaceDb,
   spaces,
 } from "@almetia/db";
@@ -836,6 +838,25 @@ export const appRouter = createTRPCRouter({
                   )
                   .orderBy(desc(highlights.createdAt));
 
+                const projectRows = await tx
+                  .select({ projectId: projectItems.projectId })
+                  .from(projectItems)
+                  .innerJoin(
+                    projects,
+                    and(
+                      eq(projects.id, projectItems.projectId),
+                      eq(projects.spaceId, projectItems.spaceId),
+                      isNull(projects.deletedAt),
+                    ),
+                  )
+                  .where(
+                    and(
+                      eq(projectItems.spaceId, ctx.principal.spaceId),
+                      eq(projectItems.documentId, doc.id),
+                      isNull(projectItems.deletedAt),
+                    ),
+                  );
+
                 const latestSnap = snapRows[0] ?? null;
                 return {
                   document: {
@@ -878,6 +899,9 @@ export const appRouter = createTRPCRouter({
                       createdAt: h.createdAt.toISOString(),
                     };
                   }),
+                  projectIds: Array.from(
+                    new Set(projectRows.map((row) => row.projectId)),
+                  ),
                 };
               }),
           ),

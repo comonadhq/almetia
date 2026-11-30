@@ -265,6 +265,7 @@ export const DocumentDetailResponseSchema = z.object({
     })
     .nullable(),
   highlights: z.array(HighlightItemSchema),
+  projectIds: z.array(z.string()).optional().default([]),
 });
 export type DocumentDetailResponse = z.infer<
   typeof DocumentDetailResponseSchema

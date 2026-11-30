@@ -16,6 +16,7 @@ import {
   fetchDailyRecall,
   fetchRelatedHighlights,
   fetchTriageQueue,
+  getDocumentDetail,
   listHighlights,
   listProjects,
   loadProjectDetail,
@@ -253,6 +254,9 @@ describe("pilot-m2 B07 Portal M2 end-to-end journey", () => {
 
     const stillInB = await loadProjectDetail(client, projectB.project.id);
     expect(stillInB.documents.map((doc) => doc.id)).toEqual([docId]);
+
+    const docDetail = await getDocumentDetail(client, docId);
+    expect(docDetail.projectIds).toEqual([projectB.project.id]);
 
     const libraryDocs = await fetchTriageQueue(client, {
       readingStatus: "inbox",
