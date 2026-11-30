@@ -162,6 +162,33 @@ describe("@almetia/app client helpers [control:portal-trpc-client]", () => {
     expect(fallback).toBeInstanceOf(ApiClientError);
     expect(fallback.status).toBe(500);
     expect(fallback.message).toBe("Network down");
+
+    for (const [status, contentType, body] of [
+      [401, "text/plain", "Unauthorized"],
+      [409, "application/json", '{"message":"Conflict without tRPC envelope"}'],
+      [502, "text/html", "<html><body>Bad Gateway</body></html>"],
+    ] as const) {
+      const nonJsonClient = createApiClient({
+        baseUrl: "https://api.almetia.com",
+        token: "jwt-test",
+        fetchFn: async () =>
+          new Response(body, {
+            status,
+            headers: { "content-type": contentType },
+          }),
+      });
+      let nonJsonErr: unknown;
+      try {
+        await fetchSpaceMe(nonJsonClient);
+      } catch (error) {
+        nonJsonErr = error;
+      }
+      expect(nonJsonErr).toBeInstanceOf(ApiClientError);
+      if (nonJsonErr instanceof ApiClientError) {
+        expect(nonJsonErr.status).toBe(status);
+        expect(nonJsonErr.message).toBe(body);
+      }
+    }
   });
 
   test("fetches Space metadata and rotates inbox slug over /trpc", async () => {

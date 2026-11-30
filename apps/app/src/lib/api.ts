@@ -276,7 +276,42 @@ export function createApiClient(options?: {
           }
           return { authorization: `Bearer ${bearer}` };
         },
-        fetch: (input, init) => fetchFn(requestInputToUrl(input), init),
+        fetch: async (input, init) => {
+          const response = await fetchFn(requestInputToUrl(input), init);
+          if (!response.ok) {
+            const contentType = response.headers.get("content-type") ?? "";
+            if (!contentType.toLowerCase().includes("application/json")) {
+              const body = (await response.text()).trim();
+              throw new ApiClientError(
+                response.status,
+                body.length > 0 ? body : `HTTP ${String(response.status)}`,
+              );
+            }
+            const cloneText = await response.clone().text();
+            let parsed: unknown;
+            try {
+              parsed = JSON.parse(cloneText);
+            } catch {
+              const body = cloneText.trim();
+              throw new ApiClientError(
+                response.status,
+                body.length > 0 ? body : `HTTP ${String(response.status)}`,
+              );
+            }
+            if (
+              typeof parsed !== "object" ||
+              parsed === null ||
+              !("error" in parsed)
+            ) {
+              const body = cloneText.trim();
+              throw new ApiClientError(
+                response.status,
+                body.length > 0 ? body : `HTTP ${String(response.status)}`,
+              );
+            }
+          }
+          return response;
+        },
       }),
     ],
   });
@@ -301,6 +336,9 @@ export function mapTrpcError(error: unknown): ApiClientError {
     return error;
   }
   if (error instanceof TRPCClientError) {
+    if (error.cause instanceof ApiClientError) {
+      return error.cause;
+    }
     const parsedData = TrpcErrorDataSchema.safeParse(error.data);
     const parsedMeta = TrpcErrorMetaSchema.safeParse(error.meta);
     const status =
