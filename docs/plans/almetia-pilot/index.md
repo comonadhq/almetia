@@ -44,7 +44,7 @@ Done when. `bun run test:e2e:pilot` passes 5 of 5 journey stages, from a share i
 - a. Platform. Files. packages/supabase/, packages/db/, packages/schemas/, packages/runtime/, apps/api/.
 - b. Capture. Files. packages/connectors/, packages/domain-ingestion/, packages/jobs/, apps/tasks/, apps/extension/.
 - c. Learning. Files. packages/domain-recall/, packages/domain-retrieval/, packages/domain-ai/.
-- d. Web. Files. packages/ui/, apps/app/, apps/web/.
+- d. Web. Files. packages/ui/, apps/app/, apps/web/, apps/docs/.
 - e. Device. Files. packages/sqlite-sync/, apps/mobile/, apps/desktop/.
 
 ## Decisions
