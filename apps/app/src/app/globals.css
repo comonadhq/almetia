@@ -1,11 +1,2 @@
 @import "@almetia/ui/styles/globals.css";
 @source "../../../../packages/ui/src";
-
-@theme inline {
-  --font-serif:
-    var(--font-newsreader), Georgia, Cambria, "Times New Roman", serif;
-  --font-sans:
-    var(--font-inter), ui-sans-serif, system-ui, -apple-system, sans-serif;
-  --font-mono:
-    var(--font-jetbrains-mono), ui-monospace, SFMono-Regular, monospace;
-}
