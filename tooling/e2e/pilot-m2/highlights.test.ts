@@ -1077,6 +1077,31 @@ describe("pilot-m2 B06 Standalone Highlights end-to-end journey", () => {
       highlightsSkipped: 1,
       recallCardsCreated: 0,
     });
+
+    await spaceDb.client`
+      update public.highlights
+      set
+        location_start = ${"\u0085140\u0085"},
+        text = ${"\u0085NEL stays literal\u0085"},
+        content_hash = 'legacy-nel-hash'
+      where space_id = ${spaceAId} and document_id = ${importedDocId} and deleted_at is null
+    `;
+    await spaceDb.client.unsafe(scopedBackfill);
+    const nelRows = await spaceDb.client<{ content_hash: string }[]>`
+      select content_hash from public.highlights
+      where space_id = ${spaceAId} and document_id = ${importedDocId} and deleted_at is null
+    `;
+    const expectedNelHash = sha256Hex(
+      contentHashMaterial(
+        {
+          kind: "document",
+          documentKey: importedDocId,
+          locationStart: "\u0085140\u0085",
+        },
+        "\u0085NEL stays literal\u0085",
+      ),
+    );
+    expect(nelRows[0]?.content_hash).toBe(expectedNelHash);
   });
 
   test("reconciles colliding legacy Document Highlights during migration while preserving notes, Recall Cards, Project memberships, and links", async () => {
