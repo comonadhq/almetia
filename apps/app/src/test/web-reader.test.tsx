@@ -85,7 +85,7 @@ const { default: DocumentReaderPage } =
   await import("../app/(portal)/documents/[id]/page");
 
 describe("Web Reader mounted behavior", () => {
-  test("maps selection across split <mark> nodes to an exact HighlightAnchor, rejects outside-prose selection, iterates full-document Find, and renders re-anchor badges [control:reader-anchor-roundtrip] [control:reader-reanchor-states]", async () => {
+  test("maps selection across split <mark> nodes to an exact HighlightAnchor, rejects outside-prose selection, iterates full-document Find, and renders re-anchor badges [control:b09-reader-selection-marks]", async () => {
     const user = userEvent.setup();
     const projectionA = projectMarkdownToReaderText(MARKDOWN_A);
     const existingStart = projectionA.plainText.indexOf("daily recall");

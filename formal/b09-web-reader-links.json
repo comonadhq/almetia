@@ -1,0 +1,32 @@
+{
+  "version": 1,
+  "specs": ["formal/b09-web-reader-contract.md"],
+  "tests": [
+    "tooling/e2e/pilot-m3/web-reader.test.ts",
+    "apps/app/src/test/web-reader.test.tsx",
+    "tooling/e2e/ui-smoke.spec.ts"
+  ],
+  "links": [
+    {
+      "criterion": "B09-ANCHOR-1",
+      "controls": ["reader-anchor-roundtrip"]
+    },
+    {
+      "criterion": "B09-REANCHOR-1",
+      "controls": ["reader-reanchor-states"]
+    },
+    {
+      "criterion": "B09-PROGRESS-1",
+      "controls": ["b09-progress-doors"]
+    },
+    {
+      "criterion": "B09-UI-1",
+      "controls": ["b09-trpc-reader", "b09-reader-selection-marks"]
+    },
+    {
+      "criterion": "B09-AXE-1",
+      "controls": ["b09-ui-smoke", "ui-smoke"]
+    }
+  ],
+  "exemptions": []
+}
