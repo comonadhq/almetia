@@ -375,4 +375,227 @@ describe("@almetia/desktop spaceGuard", () => {
     approvedBoot.stopWatcher();
     approvedBoot.store.close();
   });
+
+  test("recovers Space A from a pre-B02 database without active_space_id and wipes before binding Space B", async () => {
+    const dbPath = join(tempDir, "almetia-pre-b02-upgrade.sqlite");
+    const legacyDriver = await openAutoSqlite(dbPath);
+    legacyDriver.exec(`
+      create table documents (
+        id text primary key,
+        space_id text not null,
+        kind text not null,
+        title text not null,
+        author text,
+        canonical_url text,
+        reading_status text not null,
+        brain_status text not null,
+        fetch_status text not null,
+        reading_progress real not null default 0,
+        sync_seq integer not null,
+        updated_at text not null,
+        deleted_at text
+      );
+      create table document_snapshots (
+        id text primary key,
+        space_id text not null,
+        document_id text not null,
+        markdown_content text not null,
+        extracted_with text not null,
+        content_hash text not null,
+        sync_seq integer not null,
+        captured_at text not null,
+        deleted_at text
+      );
+      create table highlights (
+        id text primary key,
+        space_id text not null,
+        document_id text not null,
+        text text not null,
+        note text,
+        color text,
+        location_start text,
+        content_hash text not null,
+        sync_seq integer not null,
+        updated_at text not null,
+        deleted_at text
+      );
+      create table recall_cards (
+        id text primary key,
+        space_id text not null,
+        highlight_id text,
+        mode text not null,
+        front text not null,
+        back text,
+        due_at text not null,
+        reps integer not null default 0,
+        muted integer not null default 0,
+        sync_seq integer not null,
+        updated_at text not null,
+        deleted_at text
+      );
+      create table notes (
+        id text primary key,
+        space_id text not null,
+        title text not null,
+        slug text not null,
+        body_markdown text not null,
+        sync_seq integer not null,
+        updated_at text not null,
+        deleted_at text
+      );
+      create table sync_meta (
+        key text primary key,
+        value text not null
+      );
+      create table sync_outbox (
+        id text primary key,
+        kind text not null,
+        payload_json text not null,
+        created_at text not null
+      );
+    `);
+    legacyDriver.run(
+      `insert into documents (
+         id, space_id, kind, title, author, canonical_url,
+         reading_status, brain_status, fetch_status, reading_progress,
+         sync_seq, updated_at, deleted_at
+       ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        "legacy-doc-space-a",
+        "space-a",
+        "book",
+        "Pre-B02 Space A Book",
+        "Homer",
+        null,
+        "archived",
+        "evergreen",
+        "ready",
+        0.5,
+        10,
+        "2026-11-29T00:00:00.000Z",
+        null,
+      ],
+    );
+    legacyDriver.run(
+      `insert into sync_outbox (id, kind, payload_json, created_at)
+       values (?, ?, ?, ?)`,
+      [
+        "legacy-outbox-space-a",
+        "save_url",
+        JSON.stringify({ url: "https://almetia.com/legacy-space-a" }),
+        "2026-11-29T00:01:00.000Z",
+      ],
+    );
+    legacyDriver.run(`insert into sync_meta (key, value) values (?, ?)`, [
+      "cursor_seq",
+      "10",
+    ]);
+
+    const upgradedStore = createLocalSpaceStore(legacyDriver);
+    upgradedStore.initSchema();
+    expect(upgradedStore.getActiveSpaceId()).toBe("space-a");
+
+    const fetchSpaceB = async () =>
+      new Response(JSON.stringify({ id: "space-b" }), { status: 200 });
+
+    const declined = await spaceGuard({
+      store: upgradedStore,
+      dbPath,
+      cloudApiBaseUrl: "http://cloud.local",
+      cloudAuthToken: "token-b",
+      fetchFn: fetchSpaceB,
+      confirmDiscardPending: () => false,
+    });
+    expect(declined.status).toBe("cancelled");
+    expect(declined.previousSpaceId).toBe("space-a");
+    expect(declined.store.listDocuments().map((d) => d.id)).toEqual([
+      "legacy-doc-space-a",
+    ]);
+    expect(
+      declined.store.getOutboxItem("legacy-outbox-space-a")?.space_id,
+    ).toBe("");
+
+    const accepted = await spaceGuard({
+      store: declined.store,
+      dbPath,
+      cloudApiBaseUrl: "http://cloud.local",
+      cloudAuthToken: "token-b",
+      fetchFn: fetchSpaceB,
+      confirmDiscardPending: (count) => count === 1,
+    });
+    expect(accepted.status).toBe("wiped");
+    expect(accepted.previousSpaceId).toBe("space-a");
+    expect(accepted.spaceId).toBe("space-b");
+    expect(accepted.store.listDocuments()).toEqual([]);
+    expect(accepted.store.listOutbox()).toEqual([]);
+    expect(accepted.store.getActiveSpaceId()).toBe("space-b");
+    expect(accepted.store.getSyncCursor()).toEqual({ xid: 0, seq: 0 });
+    accepted.store.close();
+  });
+
+  test("wipes an unassigned store containing mixed or corrupt Space rows before binding a new Space", async () => {
+    const dbPath = join(tempDir, "almetia-mixed-unassigned.sqlite");
+    const driver = await openAutoSqlite(dbPath);
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+
+    driver.run(
+      `insert into documents (
+         id, space_id, kind, title, author, canonical_url,
+         reading_status, brain_status, fetch_status, reading_progress,
+         sync_seq, sync_xid, updated_at, deleted_at
+       ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        "mixed-doc-a",
+        "space-a",
+        "web",
+        "Mixed A",
+        null,
+        null,
+        "inbox",
+        "none",
+        "ready",
+        0,
+        1,
+        10,
+        "2026-11-30T00:00:00.000Z",
+        null,
+      ],
+    );
+    driver.run(
+      `insert into notes (
+         id, space_id, title, slug, body_markdown,
+         sync_seq, sync_xid, updated_at, deleted_at
+       ) values (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        "mixed-note-b",
+        "space-b",
+        "Mixed B",
+        "mixed-b",
+        "Body",
+        2,
+        11,
+        "2026-11-30T00:01:00.000Z",
+        null,
+      ],
+    );
+
+    expect(store.getActiveSpaceId()).toBeNull();
+
+    const guarded = await spaceGuard({
+      store,
+      dbPath,
+      cloudApiBaseUrl: "http://cloud.local",
+      cloudAuthToken: "token-b",
+      fetchFn: async () =>
+        new Response(JSON.stringify({ id: "space-b" }), { status: 200 }),
+    });
+    expect(guarded.status).toBe("wiped");
+    expect(guarded.previousSpaceId).toBeNull();
+    expect(guarded.spaceId).toBe("space-b");
+    expect(guarded.store.listDocuments()).toEqual([]);
+    expect(guarded.store.listNotes()).toEqual([]);
+    expect(guarded.store.getActiveSpaceId()).toBe("space-b");
+    guarded.store.close();
+  });
 });

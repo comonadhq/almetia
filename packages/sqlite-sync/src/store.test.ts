@@ -498,6 +498,7 @@ describe("@almetia/sqlite-sync", () => {
     expect(indexNames).toContain("documents_space_xid_seq_idx");
     expect(indexNames).toContain("sync_outbox_space_status_idx");
 
+    expect(store.getActiveSpaceId()).toBe("space-legacy");
     expect(store.listDocuments().map((doc) => doc.id)).toEqual([
       "legacy-doc-1",
     ]);
@@ -651,5 +652,100 @@ describe("@almetia/sqlite-sync", () => {
     expect(store.getOutboxItem("other-space-link")?.space_id).toBe("space-a");
 
     store.close();
+  });
+
+  test("resolves cached Space from existing rows and flags ambiguous or unowned data when active_space_id is absent", async () => {
+    const emptyDriver = await openAutoSqlite(":memory:");
+    const emptyStore = createLocalSpaceStore(emptyDriver);
+    emptyStore.initSchema();
+    expect(emptyStore.resolveCachedSpace()).toEqual({ kind: "empty" });
+    emptyStore.close();
+
+    const noteDriver = await openAutoSqlite(":memory:");
+    const noteStore = createLocalSpaceStore(noteDriver);
+    noteStore.initSchema();
+    noteDriver.run(
+      `insert into notes (
+         id, space_id, title, slug, body_markdown,
+         sync_seq, sync_xid, updated_at, deleted_at
+       ) values (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        "note-1",
+        "space-recovered",
+        "Recovered",
+        "recovered",
+        "Body",
+        1,
+        5,
+        "2026-11-30T00:00:00.000Z",
+        null,
+      ],
+    );
+    expect(noteStore.resolveCachedSpace()).toEqual({
+      kind: "assigned",
+      spaceId: "space-recovered",
+    });
+    expect(noteStore.getActiveSpaceId()).toBe("space-recovered");
+    noteStore.close();
+
+    const mixedDriver = await openAutoSqlite(":memory:");
+    const mixedStore = createLocalSpaceStore(mixedDriver);
+    mixedStore.initSchema();
+    mixedStore.enqueueOutbox(
+      "ob-a",
+      "save_url",
+      { url: "https://almetia.com/a" },
+      { spaceId: "space-a" },
+    );
+    mixedStore.enqueueOutbox(
+      "ob-b",
+      "save_url",
+      { url: "https://almetia.com/b" },
+      { spaceId: "space-b" },
+    );
+    expect(mixedStore.resolveCachedSpace()).toEqual({
+      kind: "ambiguous",
+      spaceIds: ["space-a", "space-b"],
+    });
+    expect(mixedStore.getActiveSpaceId()).toBeNull();
+    mixedStore.close();
+
+    const unownedDriver = await openAutoSqlite(":memory:");
+    const unownedStore = createLocalSpaceStore(unownedDriver);
+    unownedStore.initSchema();
+    unownedDriver.run(
+      `insert into highlights (
+         id, space_id, document_id, text, note, color,
+         location_start, content_hash, sync_seq, sync_xid, updated_at, deleted_at
+       ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        "hl-empty-space",
+        "",
+        "doc-1",
+        "Orphan passage",
+        null,
+        null,
+        null,
+        "hash-orphan",
+        1,
+        5,
+        "2026-11-30T00:00:00.000Z",
+        null,
+      ],
+    );
+    expect(unownedStore.resolveCachedSpace()).toEqual({ kind: "unowned_data" });
+    unownedStore.close();
+
+    const cursorOnlyDriver = await openAutoSqlite(":memory:");
+    const cursorOnlyStore = createLocalSpaceStore(cursorOnlyDriver);
+    cursorOnlyStore.initSchema();
+    cursorOnlyDriver.run(`insert into sync_meta (key, value) values (?, ?)`, [
+      "cursor_seq",
+      "9",
+    ]);
+    expect(cursorOnlyStore.resolveCachedSpace()).toEqual({
+      kind: "unowned_data",
+    });
+    cursorOnlyStore.close();
   });
 });

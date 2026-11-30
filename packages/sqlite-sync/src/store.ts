@@ -74,6 +74,13 @@ export type OutboxItem = z.infer<typeof OutboxRowSchema>;
 const MetaRowSchema = z.object({ value: z.string() });
 const CountRowSchema = z.object({ count: z.number() });
 const TableInfoRowSchema = z.object({ name: z.string() });
+const SpaceIdRowSchema = z.object({ space_id: z.string() });
+
+export type CachedSpaceState =
+  | { readonly kind: "empty" }
+  | { readonly kind: "assigned"; readonly spaceId: string }
+  | { readonly kind: "ambiguous"; readonly spaceIds: readonly string[] }
+  | { readonly kind: "unowned_data" };
 
 export interface SyncCursorState {
   readonly cursorSeq: number;
@@ -138,6 +145,7 @@ export interface LocalSpaceStore {
   readonly getSyncCursor: () => SyncCursor;
   readonly getSyncState: () => SyncState;
   readonly getActiveSpaceId: () => string | null;
+  readonly resolveCachedSpace: () => CachedSpaceState;
   readonly setActiveSpaceId: (spaceId: string) => void;
   readonly assignUnassignedOutboxSpace: (spaceId: string) => void;
   readonly getTableRowCounts: () => LocalTableCounts;
@@ -233,6 +241,7 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
       }
     }
     driver.exec(LOCAL_SQLITE_INDEXES_DDL);
+    resolveCachedSpace();
   }
 
   function readMetaNumber(key: string): number {
@@ -274,6 +283,59 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
     if (first === undefined) return null;
     const value = MetaRowSchema.parse(first).value;
     return value.length > 0 ? value : null;
+  }
+
+  function resolveCachedSpace(): CachedSpaceState {
+    const existing = getActiveSpaceId();
+    if (existing !== null) {
+      return { kind: "assigned", spaceId: existing };
+    }
+
+    const discoveredSpaceIds = new Set<string>();
+    let hasEmptySyncedRow = false;
+
+    for (const table of SYNCED_TABLES) {
+      const rows = driver.all(`select distinct space_id from ${table}`);
+      for (const row of rows) {
+        const spaceId = SpaceIdRowSchema.parse(row).space_id;
+        if (spaceId.length === 0) {
+          hasEmptySyncedRow = true;
+        } else {
+          discoveredSpaceIds.add(spaceId);
+        }
+      }
+    }
+
+    const outboxRows = driver.all(
+      "select distinct space_id from sync_outbox where space_id <> ''",
+    );
+    for (const row of outboxRows) {
+      discoveredSpaceIds.add(SpaceIdRowSchema.parse(row).space_id);
+    }
+
+    if (hasEmptySyncedRow) {
+      return { kind: "unowned_data" };
+    }
+
+    if (discoveredSpaceIds.size > 1) {
+      return {
+        kind: "ambiguous",
+        spaceIds: Array.from(discoveredSpaceIds).sort(),
+      };
+    }
+
+    const [onlySpaceId] = Array.from(discoveredSpaceIds);
+    if (onlySpaceId !== undefined) {
+      writeMeta("active_space_id", onlySpaceId);
+      return { kind: "assigned", spaceId: onlySpaceId };
+    }
+
+    const cursor = getSyncCursor();
+    if (cursor.xid > 0 || cursor.seq > 0) {
+      return { kind: "unowned_data" };
+    }
+
+    return { kind: "empty" };
   }
 
   function assignUnassignedOutboxSpace(spaceId: string): void {
@@ -548,6 +610,7 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
     getSyncCursor,
     getSyncState,
     getActiveSpaceId,
+    resolveCachedSpace,
     setActiveSpaceId,
     assignUnassignedOutboxSpace,
     getTableRowCounts,

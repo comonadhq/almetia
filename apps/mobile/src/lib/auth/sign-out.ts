@@ -96,15 +96,34 @@ export type MobileSpaceSwitchResult =
 export async function performMobileSpaceSwitch(
   params: MobileSpaceSwitchParams,
 ): Promise<MobileSpaceSwitchResult> {
-  const currentSpaceId = params.store.getActiveSpaceId();
-  if (currentSpaceId === null || currentSpaceId === params.nextSpaceId) {
-    params.store.setActiveSpaceId(params.nextSpaceId);
-    return {
-      status: "unchanged",
-      wiped: false,
-      discardedPendingCount: 0,
-      warned: false,
-    };
+  const cachedSpace = params.store.resolveCachedSpace();
+  switch (cachedSpace.kind) {
+    case "empty":
+      params.store.setActiveSpaceId(params.nextSpaceId);
+      return {
+        status: "unchanged",
+        wiped: false,
+        discardedPendingCount: 0,
+        warned: false,
+      };
+    case "assigned":
+      if (cachedSpace.spaceId === params.nextSpaceId) {
+        params.store.setActiveSpaceId(params.nextSpaceId);
+        return {
+          status: "unchanged",
+          wiped: false,
+          discardedPendingCount: 0,
+          warned: false,
+        };
+      }
+      break;
+    case "ambiguous":
+    case "unowned_data":
+      break;
+    default: {
+      const unhandled: never = cachedSpace;
+      return unhandled;
+    }
   }
 
   const pendingCount = params.store.countPendingOutbox();

@@ -59,7 +59,7 @@ export type SpaceGuardResult =
   | {
       readonly status: "wiped";
       readonly spaceId: string;
-      readonly previousSpaceId: string;
+      readonly previousSpaceId: string | null;
       readonly wiped: true;
       readonly warned: boolean;
       readonly discardedPendingCount: number;
@@ -68,7 +68,7 @@ export type SpaceGuardResult =
   | {
       readonly status: "cancelled";
       readonly spaceId: string;
-      readonly previousSpaceId: string;
+      readonly previousSpaceId: string | null;
       readonly wiped: false;
       readonly warned: true;
       readonly pendingCount: number;
@@ -96,20 +96,45 @@ export async function spaceGuard(
     throw new Error(`Desktop Space lookup failed with HTTP ${resp.status}`);
   }
   const { id: nextSpaceId } = SpaceMeResponseSchema.parse(await resp.json());
-  const previousSpaceId = options.store.getActiveSpaceId();
+  const cachedSpace = options.store.resolveCachedSpace();
 
-  if (previousSpaceId === null || previousSpaceId === nextSpaceId) {
-    options.store.setActiveSpaceId(nextSpaceId);
-    return {
-      status: "kept",
-      spaceId: nextSpaceId,
-      previousSpaceId,
-      wiped: false,
-      warned: false,
-      discardedPendingCount: 0,
-      store: options.store,
-    };
+  switch (cachedSpace.kind) {
+    case "empty":
+      options.store.setActiveSpaceId(nextSpaceId);
+      return {
+        status: "kept",
+        spaceId: nextSpaceId,
+        previousSpaceId: null,
+        wiped: false,
+        warned: false,
+        discardedPendingCount: 0,
+        store: options.store,
+      };
+    case "assigned":
+      if (cachedSpace.spaceId === nextSpaceId) {
+        options.store.setActiveSpaceId(nextSpaceId);
+        return {
+          status: "kept",
+          spaceId: nextSpaceId,
+          previousSpaceId: cachedSpace.spaceId,
+          wiped: false,
+          warned: false,
+          discardedPendingCount: 0,
+          store: options.store,
+        };
+      }
+      break;
+    case "ambiguous":
+    case "unowned_data":
+      break;
+    default: {
+      const unhandled: never = cachedSpace;
+      return unhandled;
+    }
   }
+
+  const previousSpaceId =
+    cachedSpace.kind === "assigned" ? cachedSpace.spaceId : null;
 
   const pendingCount = options.store.countPendingOutbox();
   if (pendingCount > 0 && options.force !== true) {
