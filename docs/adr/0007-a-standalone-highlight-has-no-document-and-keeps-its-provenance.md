@@ -21,13 +21,15 @@ The design sketch on branch `sketch/almetia-pilot` compared a nullable column, a
 A check needs a Document or a provenance, never both and never neither.
 The provenance values are `unverified`, `verified`, `secondhand` and `disputed`.
 The optional attribution columns hold the person, the work, the URL and the locator, and only standalone Highlights carry them.
-Dedupe uses `(space_id, document_id, content_hash)` for Document Highlights and `(space_id, content_hash)` for standalone Highlights, with partial unique indexes.
+Dedupe uses `(space_id, document_id, content_hash)` for Document Highlights and `(space_id, content_hash)` for direct standalone Highlights with no `converted_from_document_id`, with partial unique indexes.
 Each door computes `content_hash` with one function.
 
 ### D2. Deleting a Document keeps its Highlights as standalone Highlights
 
-A Document delete sets `document_id` to null on each of its Highlights.
+A Document delete sets `document_id` to null and records the deleted Document id in `converted_from_document_id` (with no foreign key) on each Highlight.
 The same change sets provenance `verified`, and copies the title, the author, the URL and the location into the attribution columns.
+Converted rows sit outside the unique index for direct standalone Highlights, so matching passages never block Document deletion.
+Each converted Highlight keeps its id, attribution, notes and dependent records.
 The delete never removes knowledge with no warning.
 
 ## Domain and effects
