@@ -5,7 +5,9 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
-    "./styles/globals.css": "./src/styles/globals.css"
+    "./tokens": "./src/tokens.ts",
+    "./styles/globals.css": "./src/styles/globals.css",
+    "./styles/tokens.css": "./src/styles/tokens.css"
   },
   "scripts": {
     "lint": "bunx --no-install oxlint --deny-warnings . && bunx --no-install react-doctor . --blocking error --no-score --no-supply-chain --yes --no-respect-inline-disables",
