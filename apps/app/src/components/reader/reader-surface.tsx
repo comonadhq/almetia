@@ -301,14 +301,16 @@ export function ReaderSurface({
   }, [projection, snapshotId]);
 
   useEffect(() => {
-    const handlePointerOrKeyEnd = () => {
+    const handleSelectionEvent = () => {
       captureCurrentSelection();
     };
-    document.addEventListener("mouseup", handlePointerOrKeyEnd);
-    document.addEventListener("keyup", handlePointerOrKeyEnd);
+    document.addEventListener("mouseup", handleSelectionEvent);
+    document.addEventListener("keyup", handleSelectionEvent);
+    document.addEventListener("selectionchange", handleSelectionEvent);
     return () => {
-      document.removeEventListener("mouseup", handlePointerOrKeyEnd);
-      document.removeEventListener("keyup", handlePointerOrKeyEnd);
+      document.removeEventListener("mouseup", handleSelectionEvent);
+      document.removeEventListener("keyup", handleSelectionEvent);
+      document.removeEventListener("selectionchange", handleSelectionEvent);
     };
   }, [captureCurrentSelection]);
 

@@ -1365,4 +1365,74 @@ describe("Web Reader mounted behavior", () => {
         originalGetBoundingClientRect;
     }
   });
+
+  test("captures touch selections via selectionchange without requiring mouseup or keyup", async () => {
+    testNavigation.params = { id: DOC_A_ID };
+    installFetchMock((url) => {
+      if (url.includes("/trpc/documents.get")) {
+        return trpcOk({
+          document: {
+            id: DOC_A_ID,
+            spaceId: "99999999-9999-4999-8999-999999999999",
+            kind: "web",
+            title: "Touch Selection Reader",
+            author: null,
+            canonicalUrl: null,
+            readingStatus: "inbox",
+            brainStatus: "none",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            createdAt: "2026-11-30T10:00:00.000Z",
+            updatedAt: "2026-11-30T10:00:00.000Z",
+          },
+          snapshot: {
+            id: SNAP_A_V2,
+            markdownContent: MARKDOWN_A,
+            extractedWith: "defuddle",
+            capturedAt: "2026-11-30T10:00:00.000Z",
+          },
+          highlights: [],
+          projectIds: [],
+          projects: [],
+        });
+      }
+      if (url.includes("/trpc/projects.list")) return trpcOk({ projects: [] });
+      if (url.includes("/trpc/brain.relatedHighlights")) {
+        return trpcOk({ documentId: DOC_A_ID, related: [] });
+      }
+      return trpcOk({});
+    });
+
+    render(<DocumentReaderPage />);
+    const blockOne = await waitFor(() => {
+      const node = document.querySelector(
+        '[data-slot="reader-prose"] [data-reader-block-id="block-1"]',
+      );
+      expect(node).not.toBeNull();
+      return node;
+    });
+    if (!(blockOne instanceof HTMLElement)) {
+      throw new Error("Expected prose block");
+    }
+    const walker = document.createTreeWalker(blockOne, NodeFilter.SHOW_TEXT);
+    const firstText = walker.nextNode();
+    if (!(firstText instanceof Text)) {
+      throw new Error("Expected text node");
+    }
+    const range = document.createRange();
+    range.setStart(firstText, 0);
+    range.setEnd(firstText, Math.min(20, firstText.data.length));
+    const selection = window.getSelection();
+    selection?.removeAllRanges();
+    selection?.addRange(range);
+
+    fireEvent(document, new Event("selectionchange"));
+
+    await waitFor(() => {
+      const popover = document.querySelector(
+        '[data-slot="selection-highlight-popover"]',
+      );
+      expect(popover).not.toBeNull();
+    });
+  });
 });
