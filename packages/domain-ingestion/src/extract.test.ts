@@ -175,6 +175,82 @@ describe("@almetia/domain-ingestion", () => {
     expect(Exit.isSuccess(allowedExit)).toBe(true);
   });
 
+  test("keeps transient DNS lookup errors retryable while blocking private targets", async () => {
+    const transientLayer = makeGuardedWebFetchLayer({
+      lookup: async (hostname) => {
+        const err = new Error(`getaddrinfo EAI_AGAIN ${hostname}`);
+        throw Object.assign(err, { code: "EAI_AGAIN" });
+      },
+    });
+
+    const guardExit = await Effect.runPromiseExit(
+      Effect.provide(
+        guardTarget("https://transient.example/article"),
+        transientLayer,
+      ),
+    );
+    expect(Exit.isFailure(guardExit)).toBe(true);
+    if (Exit.isFailure(guardExit)) {
+      const err = Option.getOrUndefined(Cause.failureOption(guardExit.cause));
+      expect(err?._tag).toBe("FetchFailed");
+      expect(err?.code).toBe("dns_lookup_failed");
+      if (err?._tag === "FetchFailed") {
+        expect(err.retryable).toBe(true);
+      }
+    }
+
+    const pageExit = await Effect.runPromiseExit(
+      Effect.provide(
+        fetchPage("https://transient.example/article"),
+        transientLayer,
+      ),
+    );
+    expect(Exit.isFailure(pageExit)).toBe(true);
+    if (Exit.isFailure(pageExit)) {
+      const err = Option.getOrUndefined(Cause.failureOption(pageExit.cause));
+      expect(err?.code).toBe("dns_lookup_failed");
+      expect(err?.retryable).toBe(true);
+    }
+
+    const extractExit = await Effect.runPromiseExit(
+      Effect.provide(
+        extractUrl("https://transient.example/article"),
+        transientLayer,
+      ),
+    );
+    expect(Exit.isFailure(extractExit)).toBe(true);
+    if (Exit.isFailure(extractExit)) {
+      const err = Option.getOrUndefined(Cause.failureOption(extractExit.cause));
+      expect(err?.code).toBe("dns_lookup_failed");
+    }
+
+    const emptyDnsLayer = makeGuardedWebFetchLayer({
+      lookup: async () => [],
+    });
+    const emptyExit = await Effect.runPromiseExit(
+      Effect.provide(
+        guardTarget("https://empty.example/article"),
+        emptyDnsLayer,
+      ),
+    );
+    expect(Exit.isFailure(emptyExit)).toBe(true);
+    if (Exit.isFailure(emptyExit)) {
+      const err = Option.getOrUndefined(Cause.failureOption(emptyExit.cause));
+      expect(err?._tag).toBe("FetchFailed");
+      expect(err?.code).toBe("dns_lookup_failed");
+    }
+
+    const privateExit = await Effect.runPromiseExit(
+      Effect.provide(guardTarget("http://127.0.0.1/secret"), transientLayer),
+    );
+    expect(Exit.isFailure(privateExit)).toBe(true);
+    if (Exit.isFailure(privateExit)) {
+      const err = Option.getOrUndefined(Cause.failureOption(privateExit.cause));
+      expect(err?._tag).toBe("BlockedTarget");
+      expect(err?.code).toBe("blocked_target");
+    }
+  });
+
   test("fetchGuarded pins resolved IP, blocks DNS rebinding to loopback, enforces 5 redirects and 5 MB limit", async () => {
     const secretHits: string[] = [];
     const server = http.createServer((req, res) => {

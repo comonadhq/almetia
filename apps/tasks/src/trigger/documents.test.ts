@@ -378,4 +378,49 @@ describe("apps/tasks cacheDocumentUrlTask [control:cache-terminal]", () => {
       attempts: 1,
     });
   });
+
+  test("keeps transient DNS lookup errors retryable in executeCacheDocumentUrl until DNS recovers", async () => {
+    let dnsRecovered = false;
+    const flakyDnsLayer = makeGuardedWebFetchLayer({
+      lookup: async (hostname) => {
+        if (!dnsRecovered) {
+          const err = new Error(`getaddrinfo EAI_AGAIN ${hostname}`);
+          throw Object.assign(err, { code: "EAI_AGAIN" });
+        }
+        return [{ address: "93.184.216.34", family: 4 }];
+      },
+      createConnection: () => net.connect({ host: "127.0.0.1", port }),
+    });
+
+    const [doc] = await spaceDb.db
+      .insert(documents)
+      .values({
+        spaceId,
+        kind: "web",
+        title: "Transient DNS Target",
+        canonicalUrl: `http://transient-dns.almetia.test:${port}/essay-1`,
+        fetchStatus: "pending",
+      })
+      .returning({ id: documents.id });
+    const docId = doc?.id ?? "";
+    expect(docId.length).toBeGreaterThan(0);
+
+    const firstAttempt = await executeCacheDocumentUrl(
+      { spaceId, documentId: docId },
+      { spaceDb, webFetchLayer: flakyDnsLayer },
+    );
+    expect(firstAttempt.status).toBe("failed");
+    if (firstAttempt.status === "failed") {
+      expect(firstAttempt.error).toContain("dns_lookup_failed");
+      expect(firstAttempt.error).not.toBe("blocked_target");
+      expect(firstAttempt.attempts).toBe(1);
+    }
+
+    dnsRecovered = true;
+    const retryAttempt = await executeCacheDocumentUrl(
+      { spaceId, documentId: docId },
+      { spaceDb, webFetchLayer: flakyDnsLayer },
+    );
+    expect(retryAttempt.status).toBe("ready");
+  });
 });

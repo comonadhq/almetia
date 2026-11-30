@@ -40,6 +40,7 @@ export type FetchSettled =
 
 export type FetchErrorCode =
   | "blocked_target"
+  | "dns_lookup_failed"
   | "body_too_large"
   | "too_many_redirects"
   | "invalid_redirect"
@@ -377,15 +378,22 @@ function resolveTargetSyncCheck(rawUrl: string):
   };
 }
 
+type TargetValidationResult =
+  | { readonly ok: true; readonly target: CheckedTarget }
+  | {
+      readonly ok: false;
+      readonly kind: "blocked_target" | "dns_lookup_failed";
+      readonly reason: string;
+    };
+
 async function resolveAndValidateTarget(
   rawUrl: string,
   lookup: DnsLookupFn,
-): Promise<
-  | { readonly ok: true; readonly target: CheckedTarget }
-  | { readonly ok: false; readonly reason: string }
-> {
+): Promise<TargetValidationResult> {
   const syncCheck = resolveTargetSyncCheck(rawUrl);
-  if (!syncCheck.ok) return syncCheck;
+  if (!syncCheck.ok) {
+    return { ok: false, kind: "blocked_target", reason: syncCheck.reason };
+  }
 
   if (syncCheck.literal !== null) {
     return {
@@ -406,12 +414,17 @@ async function resolveAndValidateTarget(
     addresses = await lookup(syncCheck.hostname);
   } catch (err) {
     const message = err instanceof Error ? err.message : "DNS lookup failed";
-    return { ok: false, reason: `DNS lookup failed: ${message}` };
+    return {
+      ok: false,
+      kind: "dns_lookup_failed",
+      reason: `DNS lookup failed: ${message}`,
+    };
   }
 
   if (addresses.length === 0) {
     return {
       ok: false,
+      kind: "dns_lookup_failed",
       reason: `DNS returned no addresses for ${syncCheck.hostname}`,
     };
   }
@@ -420,6 +433,7 @@ async function resolveAndValidateTarget(
     if (isBlockedIpAddress(record.address)) {
       return {
         ok: false,
+        kind: "blocked_target",
         reason: `Blocked resolved address: ${record.address}`,
       };
     }
@@ -427,7 +441,11 @@ async function resolveAndValidateTarget(
 
   const first = addresses[0];
   if (first === undefined) {
-    return { ok: false, reason: "DNS returned no addresses" };
+    return {
+      ok: false,
+      kind: "dns_lookup_failed",
+      reason: "DNS returned no addresses",
+    };
   }
 
   return {
@@ -639,12 +657,26 @@ async function fetchGuardedHtml(
   for (let redirects = 0; redirects <= maxRedirects; redirects += 1) {
     const validated = await resolveAndValidateTarget(currentUrl, lookup);
     if (!validated.ok) {
-      throw new FetchFailed({
-        url: currentUrl,
-        code: "blocked_target",
-        reason: validated.reason,
-        retryable: false,
-      });
+      switch (validated.kind) {
+        case "blocked_target":
+          throw new FetchFailed({
+            url: currentUrl,
+            code: "blocked_target",
+            reason: validated.reason,
+            retryable: false,
+          });
+        case "dns_lookup_failed":
+          throw new FetchFailed({
+            url: currentUrl,
+            code: "dns_lookup_failed",
+            reason: validated.reason,
+            retryable: true,
+          });
+        default: {
+          const unhandled: never = validated.kind;
+          return unhandled;
+        }
+      }
     }
 
     const hop = await sendPinnedRequest(
@@ -758,7 +790,7 @@ export function makeDefaultWebFetchLayer(
 
 export function guardTarget(
   rawUrl: string,
-): Effect.Effect<string, BlockedTarget, Web> {
+): Effect.Effect<string, BlockedTarget | FetchFailed, Web> {
   return Effect.gen(function* () {
     const web = yield* WebFetchService;
     const lookup = web.lookup ?? defaultDnsLookup;
@@ -766,13 +798,29 @@ export function guardTarget(
       resolveAndValidateTarget(rawUrl, lookup),
     );
     if (!result.ok) {
-      return yield* Effect.fail(
-        new BlockedTarget({
-          url: rawUrl,
-          code: "blocked_target",
-          reason: result.reason,
-        }),
-      );
+      switch (result.kind) {
+        case "blocked_target":
+          return yield* Effect.fail(
+            new BlockedTarget({
+              url: rawUrl,
+              code: "blocked_target",
+              reason: result.reason,
+            }),
+          );
+        case "dns_lookup_failed":
+          return yield* Effect.fail(
+            new FetchFailed({
+              url: rawUrl,
+              code: "dns_lookup_failed",
+              reason: result.reason,
+              retryable: true,
+            }),
+          );
+        default: {
+          const unhandled: never = result.kind;
+          return unhandled;
+        }
+      }
     }
     return result.target.url.toString();
   });
@@ -1185,7 +1233,7 @@ export function extractUrl(
               url: canonicalUrl,
               stage: "fetch",
               message: err.reason,
-              code: "blocked_target",
+              code: err.code,
             }),
         ),
       );
