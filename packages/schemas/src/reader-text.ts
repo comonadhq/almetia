@@ -93,10 +93,17 @@ function stripInlineMarkdown(raw: string): string {
   );
   text = text.replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1");
   text = text.replace(/\[([^\]]+)\]\([^)]*\)/g, "$1");
-  text = text.replace(/(\*\*|__)([\s\S]+?)\1/g, "$2");
-  text = text.replace(/~~([\s\S]+?)~~/g, "$1");
-  text = text.replace(/(^|[^\w])\*([^*\n]+)\*(?=[^\w]|$)/g, "$1$2");
-  text = text.replace(/(^|[^\w])_([^_\n]+)_(?=[^\w]|$)/g, "$1$2");
+  text = text.replace(/\*\*(?!\s)([^\n]*?\S)\*\*/g, "$1");
+  text = text.replace(/(^|[^\w])__(?!\s)([^\n]*?\S)__(?=[^\w]|$)/g, "$1$2");
+  text = text.replace(/~~(?!\s)([^\n]*?\S)~~/g, "$1");
+  text = text.replace(
+    /(^|[^\w])\*(?!\s)([^*\n]*?[^*\s\n])\*(?=[^\w]|$)/g,
+    "$1$2",
+  );
+  text = text.replace(
+    /(^|[^\w])_(?!\s)([^_\n]*?[^_\s\n])_(?=[^\w]|$)/g,
+    "$1$2",
+  );
   text = text.replace(/[ \t]+/g, " ");
 
   for (let i = 0; i < literals.length; i += 1) {

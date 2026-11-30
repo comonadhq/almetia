@@ -269,6 +269,15 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
     ]);
   });
 
+  test("preserves arithmetic asterisks and intraword underscores while stripping real Markdown emphasis", () => {
+    const md =
+      "Multiply 2 * 3 * 4 and inspect snake__case__name and foo_bar_baz with **bold**, __strong__, *italic*, _em_, ***both***, and ~~cut~~.";
+    const projected = projectMarkdownToReaderText(md);
+    expect(projected.plainText).toBe(
+      "Multiply 2 * 3 * 4 and inspect snake__case__name and foo_bar_baz with bold, strong, italic, em, both, and cut.",
+    );
+  });
+
   test("rejects non-finite and out-of-range Document progress payloads", () => {
     expect(
       DocumentProgressUpdateInputSchema.safeParse({
