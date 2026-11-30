@@ -1,15 +1,15 @@
 ---
 plan: almetia-pilot
 tier: programme
-status: draft
+status: active
 home: repo
 tracker: none
-delegate: off
+delegate: on
 checkpoints: report
 owner-gates: [production merge, hosted migration, money, legal, accounts, secrets, client messages, destructive resets]
 execute: none
 reviewed: 2026-11-30
-terms: [Space, Source, Document, Snapshot, Highlight, Recall Card, Review Log, Evergreen Note, Triage State, Brain State, Sync Cursor]
+terms: [Space, Source, Document, Snapshot, Highlight, Standalone Highlight, Project, Project Membership, Capture Event, Recall Card, Review Log, Review Event, Learning Enrolment, Agent Grant, Evergreen Note, Triage State, Brain State, Sync Cursor]
 supersedes: almetia-v1
 ---
 
@@ -17,7 +17,7 @@ supersedes: almetia-v1
 
 The product spec adds Projects, standalone Highlights, capture, review modes, notes, export and agent grants to the finished `almetia-v1`.
 M1 to M5 reach the paid pilot. M6 and M7 add P1 agents and channels. M8 holds the P2 gates.
-Each screen moves to a Geist kit built from UI SDK parts.
+Each portal, site and clipper screen moves to a Geist kit built from UI SDK parts.
 
 ## Context
 
@@ -52,20 +52,25 @@ Done when. `bun run test:e2e:pilot` passes 5 of 5 journey stages, from a share i
 | # | Kind | Decision | Rejected | Door | Settled | Record |
 |---|---|---|---|---|---|---|
 | D1 | goal | Scope is reading, Highlights, digest and learning, agents stay external, and the core loop ships before new Sources | Agents or channels first | two-way | user R1 | spec section 14 |
-| D2 | rule | Web, desktop and extension UI use `@ui-sdk/react` parts from `packages/ui` with Geist tokens and Geist fonts | Hand-rolled controls or a second kit | two-way | user R1 | plan |
+| D2 | | Superseded by D20 | | | | |
 | D3 | tech | Expo screens use `@expo/ui` and React Native with the same Geist token values | UI SDK in a WebView | two-way | evidence | research/almetia-pilot-ui-sdk-geist |
-| D4 | tech | M1 fixes the five found defects before new features | Features on a path that never caches | two-way | default | plan |
-| D5 | decision | Projects are a third axis in one `project_items` table, and deleting a Project removes memberships only | Three join tables, `tags` | one-way | evidence | sketch/almetia-pilot |
-| D6 | decision | A Project shows the Highlights of its member Documents as inherited at read time, apart from explicit membership | Stored inherited rows | one-way | evidence | sketch/almetia-pilot |
-| D7 | tech | A standalone Highlight has no Document, and it has provenance, attribution and partial unique indexes | A separate table | one-way | evidence | sketch/almetia-pilot |
-| D8 | rule | Rediscover and exposure events never move FSRS, and only Recall events carry a 1 to 4 rating | Passive FSRS cards of v1 D7 | one-way | default | plan |
-| D9 | tech | `review_events` are unique by Space and client event id, and a pure FSRS fold is the only writer of the card cache | A card version column | two-way | evidence | sketch/almetia-pilot |
-| D10 | tech | Learning enrolment lives in `learning_enrolments`, apart from `brain_status` and Project membership | Enrol by `evergreen` | one-way | evidence | sketch/almetia-pilot |
-| D11 | tech | Each entry door writes a `capture_events` row first, with an idempotency key, a lease and replay | Dedupe in each door | two-way | evidence | sketch/almetia-pilot |
-| D12 | tech | Agent grants use an `almetia_agent` role and a grant claim read by RLS, and owner sessions keep the whole Space | Checks in TypeScript only | one-way | evidence | sketch/almetia-pilot |
-| D13 | tech | A Highlight anchor stores the Snapshot id, the exact text with its prefix and suffix, and text positions | Offsets only | two-way | default | plan |
-| D14 | tech | The iOS Share Extension is native Swift with an App Group queue and saves with no app launch | A deep link into the app | two-way | default | spec section 6.3 |
-| D15 | tech | Notes store canonical Markdown with typed references, and a round-trip spike picks the editor | Two editable formats | two-way | default | spec section 9 |
+| D4 | tech | M1 fixes the four defects of the Context section before new features | Features on a path that never caches | two-way | user R2 | plan |
+| D5 | | Graduated to ADR 0006 D1 | | | | |
+| D6 | | Graduated to ADR 0006 D2 | | | | |
+| D7 | | Graduated to ADR 0007 D1 | | | | |
+| D8 | | Graduated to ADR 0008 D2 | | | | |
+| D9 | | Graduated to ADR 0008 D3 | | | | |
+| D10 | | Graduated to ADR 0008 D1 | | | | |
+| D11 | | Graduated to ADR 0009 D1 | | | | |
+| D12 | | Graduated to ADR 0010 D1 | | | | |
+| D13 | tech | A Highlight anchor stores the Snapshot id, the exact text with its prefix and suffix, and text positions | Offsets only | two-way | user R2 | plan |
+| D14 | tech | The iOS Share Extension is native Swift with an App Group queue and saves with no app launch | A deep link into the app | two-way | user R2 | spec section 6.3 |
+| D15 | tech | Notes store canonical Markdown with typed references, and a round-trip spike picks the editor | Two editable formats | two-way | user R2 | spec section 9 |
+| D16 | goal | A reader finishes the loop in a week with a capture or read, a Highlight, and one Recall or Reflect event | App opens as the metric | two-way | user R2 | spec section 13 |
+| D17 | decision | The pilot costs 10 USD a month or 96 USD a year on Stripe, with a 14-day trial and no free tier | A free tier | two-way | user R2 | spec section 13 |
+| D18 | tech | Device SQLite stays in app data under iOS data protection or desktop disk encryption, with a 500 MB cap that evicts the oldest read Snapshots | A custom cipher | two-way | user R2 | plan |
+| D19 | decision | iOS ships first, and Android starts after the pilot shows demand | Android in M3 | two-way | user R2 | spec section 14 |
+| D20 | rule | Portal, site, desktop and clipper UI use `@ui-sdk/react` parts from `packages/ui` with Geist tokens and fonts, and the Fumadocs site takes only the tokens and fonts | Hand-rolled controls or a second kit in an app | two-way | user R2 | B04 D11 |
 
 ## Milestones
 
@@ -101,7 +106,7 @@ Depends on. M2.
 Blocks.
 - B08 Each entry door writes a capture event first, with retry, a failed list and replay (A05). Lane. b. Depends on. B01, B05. Brief. stub.
 - B09 The web reader adds preferences, progress, find, and selection to anchored Highlights (A07). Lane. d. Depends on. B07. Brief. stub.
-- B10 The Expo reader turns native selection into anchored Highlights and labels download state (A07). Lane. e. Depends on. B11. Brief. stub.
+- B10 The Expo reader turns native selection into anchored Highlights, labels download state, and evicts Snapshots past 500 MB (A07). Lane. e. Depends on. B11. Brief. stub.
 - B11 A `sync.push` door with op ids and conflict rules syncs Projects, Highlights and events (A08). Lane. e. Depends on. B06. Brief. stub.
 - B12 A native iOS Share Extension saves into Inbox or a Project, and a deleted Project falls back to Inbox (A09). Lane. e. Depends on. B08, B11. Brief. stub.
 
@@ -185,18 +190,4 @@ Blocks.
 
 ## Unresolved questions
 
-1. Ratify the domain shape on `sketch/almetia-pilot`? Recommended. Yes, because each fork beat two or more candidates and 31 SQL checks pass (principle exhaust-the-design-space). Rejected. Three join tables. Settles. D5, D6, D7, D9, D10, D11, D12. Binds. B05, B06, B08, B13, B19. Decide by. M2.
-2. Reverse v1 D7 so only graded Recall moves FSRS, with an ADR that supersedes ADR 0004 D2? Recommended. Yes, because spec section 8 says exposure is not recall (principle model-the-domain). Rejected. Passive FSRS cards. Settles. D8, D10. Binds. B13. Decide by. M4.
-3. Keep the defaults D4, D13, D14 and D15? Recommended. Yes, because each is cheap to reverse (principle fix-root-causes). Rejected. Features on a path that never caches. Settles. D4, D13, D14, D15.
-4. Do PATs made before M6 keep whole-Space access, while each new MCP consent creates a Project grant? Recommended. Yes, so the desktop and clipper keep working (principle experience-first). Rejected. Revoke all PATs. Binds. B19. Decide by. M6.
-5. Does a Project grant share Highlights only, with full source text as a second permission? Recommended. Yes, as spec section 5 proposes, with a preview (principle experience-first). Rejected. Full text by default. Binds. B19. Decide by. M6.
-6. Can a grant with `learning:write` submit Recall ratings with evidence, with unclear grades held for you? Recommended. Yes, because recipe A23 reports real answers (principle model-the-domain). Rejected. Agents never grade. Binds. B21. Decide by. M6.
-7. Keep the Highlights of a deleted Document as standalone Highlights with their provenance? Recommended. Yes, because deletion must not lose knowledge silently (principle experience-first). Rejected. A cascade delete. Binds. B06, B17. Decide by. M2.
-8. Define "finish the loop" as a capture or read plus a Highlight plus one Recall or Reflect event in a week? Recommended. Yes, as spec section 13 asks (principle prove-it-works). Rejected. App opens as the metric. Binds. B18. Decide by. M5.
-9. Price the Stripe pilot at 10 USD a month or 96 USD a year, with a 14-day trial and no free tier? Recommended. Yes, as the spec experiment (principle experience-first). Rejected. A free tier. Binds. B18. Decide by. M5.
-10. Keep device SQLite in app data with OS encryption, under a 500 MB cap that evicts the oldest read Snapshots? Recommended. Yes, because iOS encrypts app data at rest (principle subtract-before-you-add). Rejected. A custom cipher. Binds. B11. Decide by. M3.
-11. Purge raw capture payloads 30 days after completion? Recommended. Yes, because they hold private text (principle subtract-before-you-add). Rejected. Keep them. Binds. B08. Decide by. M3.
-12. Add Project, Project Membership, Standalone Highlight, Capture Event, Learning Enrolment, Review Event and Agent Grant to `CONTEXT.md`? Recommended. Yes, with the sketch definitions (principle model-the-domain). Rejected. A term for each spec word. Binds. B05. Decide by. M2.
-13. Build iOS first and Android after the pilot? Recommended. Yes, as the spec proposes (principle experience-first). Rejected. Android in M3. Binds. B10, B12. Decide by. M3.
-14. Carry the `almetia-v1` delegation grant here, and export the blocks to Linear after a dry run? Recommended. Yes, because you asked only for big questions (principle never-block-on-the-human). Rejected. A round for each agent call.
-15. Activate the plan and grant `execute` for B01/S1, B02/S1, B03/S1 and B04/S1? Recommended. Yes, because they run in four lanes and merge in a fixed order (principle never-block-on-the-human). Rejected. Wait for M2 answers.
+1. Will you create a Linear `team` named Almetia with key `ALM`, so the approved export can run? Recommended. Yes, because Linear has none for Almetia, and its five `teams` serve other products (principle never-block-on-the-human). Rejected. Export to GitHub Issues on `vahaah/almetia`, which `astack board` reads less well.

@@ -37,12 +37,47 @@ _Avoid_: Cache blob, page archive, raw body
 _Code_: `document_snapshots`
 
 **Highlight**:
-A passage captured from a Document together with its passage anchor, content hash, optional note, and tags.
+A passage from a Document or saved alone, with its anchor or provenance, content hash, and optional note.
 _Avoid_: Clipping, excerpt, quote, annotation
 _Code_: `highlights`
 
+**Standalone Highlight**:
+A Highlight with no Document that keeps its verbatim passage, a provenance status, and optional attribution to a person, work, URL, or locator.
+_Avoid_: Quote, orphan highlight
+_Code_: `highlights` with no `document_id`
+
+**Project**:
+An optional named collection inside a Space that groups Documents, Highlights, and Evergreen Notes by topic, apart from triage, curation, and learning.
+_Avoid_: Collection, topic folder
+_Code_: `projects`
+
+**Project Membership**:
+The link that puts one Document, Highlight, or Evergreen Note in one Project and never changes the linked record.
+_Avoid_: Project item, project link
+_Code_: `project_items`
+
+**Capture Event**:
+The first record of one capture from any entry door, which holds its idempotency key, destination Project, state, and retry count.
+_Avoid_: Capture job, inbox entry
+_Code_: `capture_events`
+
+**Learning Enrolment**:
+The opt-in that puts one Highlight or Evergreen Note into daily review, apart from Brain State and Project Membership.
+_Avoid_: Subscription, deck membership
+_Code_: `learning_enrolments`
+
+**Review Event**:
+An immutable record of one review in the Rediscover, Recall, Reflect, or exposure mode. Only a Recall event carries a rating that moves FSRS.
+_Avoid_: Review attempt, review record
+_Code_: `review_events`
+
+**Agent Grant**:
+A revocable permission with an end date that lets one external agent use only named Projects and operations of a Space.
+_Avoid_: Agent permission, token scope
+_Code_: `agent_grants`
+
 **Recall Card**:
-A schedulable unit governed by FSRS memory parameters in either passive resurface mode or active Cloze and Q&A mode.
+A schedulable Cloze or Q&A unit. Its FSRS state comes only from its Recall events.
 _Avoid_: Flashcard, prompt, review item
 _Code_: `recall_cards`
 
@@ -67,6 +102,6 @@ _Avoid_: Library tier, retention tier
 _Code_: `brain_status`
 
 **Sync Cursor**:
-A monotonic per-Space sequence number attached to every synced record so Expo and Electron pull exact deltas without clock drift.
+A global sequence number on each synced record that Expo and Electron use to pull deltas without clock drift.
 _Avoid_: Watermark, checkpoint timestamp
 _Code_: `sync_seq`
