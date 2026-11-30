@@ -29,10 +29,13 @@ function walkMarkupFiles(dir: string, out: string[]): void {
   }
 }
 
+export type ScanTargets = readonly string[];
+export type ControlHits = string[];
+
 export function scanRawControls(
-  paths: readonly string[],
+  paths: ScanTargets,
   rootDir: string = ROOT,
-): string[] {
+): ControlHits {
   const files: string[] = [];
   for (const target of paths) {
     const abs = resolve(rootDir, target);

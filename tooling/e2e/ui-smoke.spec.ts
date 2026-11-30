@@ -116,10 +116,13 @@ export async function visit(
   return runSeriousAxeCheck(page);
 }
 
+export type SmokeRoutes = readonly string[];
+export type SmokeVerdict = Promise<void>;
+
 export async function smokeRoutes(
-  routes: readonly string[],
+  routes: SmokeRoutes,
   options?: SmokeRoutesOptions,
-): Promise<void> {
+): SmokeVerdict {
   if (options === undefined) {
     return;
   }

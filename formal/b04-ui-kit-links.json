@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "specs": ["formal/b04-ui-kit-contract.md"],
+  "tests": [
+    "tooling/ui-tokens.test.ts",
+    "tooling/ui-controls.test.ts",
+    "tooling/e2e/ui-smoke.spec.ts"
+  ],
+  "links": [
+    {
+      "criterion": "B04-TOKENS",
+      "controls": ["token-drift"]
+    },
+    {
+      "criterion": "B04-IDEMPOTENT",
+      "controls": ["token-idempotent"]
+    },
+    {
+      "criterion": "B04-CONTROLS",
+      "controls": ["raw-controls"]
+    },
+    {
+      "criterion": "B04-SMOKE",
+      "controls": ["ui-smoke"]
+    }
+  ],
+  "exemptions": []
+}

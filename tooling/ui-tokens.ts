@@ -59,7 +59,9 @@ function formatColorBlock(
   return lines;
 }
 
-export function renderTokenCss(tokens: ThemeTokens = GEIST_TOKENS): string {
+export type TokenCss = string;
+
+export function renderTokenCss(tokens: ThemeTokens = GEIST_TOKENS): TokenCss {
   const lightLines = formatColorBlock(tokens, "light", "  ");
   const darkLines = formatColorBlock(tokens, "dark", "  ");
   const mediaDarkLines = formatColorBlock(tokens, "dark", "    ");
@@ -165,6 +167,29 @@ export interface HexColorViolation {
   readonly hex: string;
 }
 
+export type HexColorViolations = readonly HexColorViolation[];
+
+export function scanTextForHexColors(
+  content: TokenCss,
+  file = "tokens.css",
+): HexColorViolations {
+  const violations: HexColorViolation[] = [];
+  const lines = content.split("\n");
+  for (let i = 0; i < lines.length; i += 1) {
+    const lineText = lines[i];
+    if (lineText === undefined) continue;
+    HEX_COLOR_RE.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = HEX_COLOR_RE.exec(lineText)) !== null) {
+      const hex = match[0];
+      if (hex.length === 4 || hex.length === 7 || hex.length === 9) {
+        violations.push({ file, line: i + 1, hex });
+      }
+    }
+  }
+  return violations;
+}
+
 const IGNORED_DIRS = new Set([
   "node_modules",
   ".next",
@@ -210,19 +235,7 @@ export function findHexColorViolations(
   for (const file of files) {
     const rel = relative(rootDir, file).replaceAll("\\", "/");
     if (excludedRelPaths.has(rel)) continue;
-    const lines = readFileSync(file, "utf8").split("\n");
-    for (let i = 0; i < lines.length; i += 1) {
-      const lineText = lines[i];
-      if (lineText === undefined) continue;
-      HEX_COLOR_RE.lastIndex = 0;
-      let match: RegExpExecArray | null;
-      while ((match = HEX_COLOR_RE.exec(lineText)) !== null) {
-        const hex = match[0];
-        if (hex.length === 4 || hex.length === 7 || hex.length === 9) {
-          violations.push({ file: rel, line: i + 1, hex });
-        }
-      }
-    }
+    violations.push(...scanTextForHexColors(readFileSync(file, "utf8"), rel));
   }
   return violations;
 }
