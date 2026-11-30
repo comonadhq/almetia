@@ -10,6 +10,7 @@ create table public.notes (
   updated_at timestamptz not null default now(),
   deleted_at timestamptz,
   constraint notes_pkey primary key (id),
+  constraint notes_space_id_id_key unique (space_id, id),
   constraint notes_space_id_fkey foreign key (space_id) references public.spaces (id) on delete cascade
 );
 
@@ -93,6 +94,7 @@ create table public.highlights (
   updated_at timestamptz not null default now(),
   deleted_at timestamptz,
   constraint highlights_pkey primary key (id),
+  constraint highlights_space_id_id_key unique (space_id, id),
   constraint highlights_space_id_fkey foreign key (space_id) references public.spaces (id) on delete cascade,
   constraint highlights_document_id_fkey foreign key (document_id) references public.documents (id) on delete cascade
 );

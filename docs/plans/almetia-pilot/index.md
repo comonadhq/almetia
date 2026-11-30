@@ -72,43 +72,38 @@ Done when. `bun run test:e2e:pilot` passes 5 of 5 journey stages, from a share i
 | D19 | decision | iOS ships first, and Android starts after the pilot shows demand | Android in M3 | two-way | user R2 | spec section 14 |
 | D20 | rule | Portal, site, desktop and clipper UI use `@ui-sdk/react` parts from `packages/ui` with Geist tokens and fonts, and the Fumadocs site takes only the tokens and fonts | Hand-rolled controls or a second kit in an app | two-way | user R2 | B04 D11 |
 | D21 | tech | The tracker is GitHub Issues on `vahaah/almetia`, which `astack plan export` writes | Linear | two-way | user R3 | plan |
+| D22 | decision | Ship `#43` (Vercel env guard) and `#42` (portal `/trpc` client) in parallel with B05 and B06, before B07 starts | Defer `#42` and `#43` past M2 | two-way | user R4 | plan |
+| D23 | rule | Borderless tonal form fields keep tonal fill contrast rather than a 3:1 outline while preserving visible focus rings | Re-add 3:1 box borders | two-way | user R4 | plan |
 
 ## Milestones
 
 ### M1 Saved links cache, sync and review stay correct, and the portal runs on a Geist kit
 
-State. now
+State. exited
 Ticket. 1
 Demo. A clipped link reaches `ready`, a review sent twice moves its card once, and each portal route renders on kit parts.
-Proof. `bun run test:e2e:pilot-m1 && bun run test:e2e:ui`
-Depends on. None.
-Blocks.
-- B01 Saved links reach `ready` or `failed` through a real job transport and guarded fetches (A05). Lane. b. Brief. B01.md. Ticket. 3.
-- B02 Sync pulls each committed row once, failed changes show, and sign-out wipes local data (A08). Lane. e. Brief. B02.md. Ticket. 4.
-- B03 A replayed review moves its card once, keyed by a client event id (A11). Lane. c. Brief. B03.md. Ticket. 5.
-- B04 A Geist kit on UI SDK runs each portal, web and extension screen (A03). Lane. d. Brief. B04.md. Ticket. 6.
 
 ### M2 Projects and a Highlights library that puts passages first
 
-State. next
+State. now
 Ticket. 2
 Demo. One Document sits in two Projects, a standalone Highlight sits in a third, and removing one membership keeps the others.
 Proof. `bun run test:e2e:pilot-m2`
 Depends on. M1.
 Blocks.
-- B05 Projects ship with RLS, pgTAP, three doors and search filters (A02, A04). Lane. a. Depends on. B02. Brief. stub. Ticket. 7.
-- B06 Standalone Highlights and text anchors ship in SQL, doors, sync and search (A10). Lane. a. Depends on. B05. Brief. stub. Ticket. 8.
-- B07 Projects, Highlights and Today screens ship on the kit (A03, A10). Lane. d. Depends on. B04, B06. Brief. stub. Ticket. 9.
+- B05 Projects ship with RLS, pgTAP, three doors and search filters (A02, A04). Lane. a. Brief. B05.md. Ticket. 7.
+- B06 Standalone Highlights and text anchors ship in SQL, doors, sync and search (A10). Lane. a. Depends on. B05. Brief. B06.md. Ticket. 8.
+- B07 Projects, Highlights and Today screens ship on the kit (A03, A10). Lane. d. Depends on. B06. Brief. B07.md. Ticket. 9.
 
 ### M3 Capture into Projects and read offline on a phone
 
-State. later
+State. next
 Ticket. 3
 Demo. On an iPhone, you share into a Project with no app launch, read offline, and see one anchored Highlight on the web.
 Proof. `bun run test:e2e:pilot-m3`
 Depends on. M2.
 Blocks.
-- B08 Each entry door writes a capture event first, with retry, a failed list and replay (A05). Lane. b. Depends on. B01, B05. Brief. stub. Ticket. 10.
+- B08 Each entry door writes a capture event first, with retry, a failed list and replay (A05). Lane. b. Depends on. B05. Brief. stub. Ticket. 10.
 - B09 The web reader adds preferences, progress, find, and selection to anchored Highlights (A07). Lane. d. Depends on. B07. Brief. stub. Ticket. 11.
 - B10 The Expo reader turns native selection into anchored Highlights, labels download state, and evicts Snapshots past 500 MB (A07). Lane. e. Depends on. B11. Brief. stub. Ticket. 13.
 - B11 A `sync.push` door with op ids and conflict rules syncs Projects, Highlights and events (A08). Lane. e. Depends on. B06. Brief. stub. Ticket. 12.
@@ -122,7 +117,7 @@ Demo. A five-minute session mixes Rediscover and Recall offline, a replay moves 
 Proof. `bun run test:e2e:pilot-m4`
 Depends on. M3.
 Blocks.
-- B13 Learning enrolments and review events replace passive FSRS cards, with Project review and pause (A11). Lane. c. Depends on. B03, B06. Brief. stub. Ticket. 15.
+- B13 Learning enrolments and review events replace passive FSRS cards, with Project review and pause (A11). Lane. c. Depends on. B06. Brief. stub. Ticket. 15.
 - B14 Web and mobile review run Rediscover, Recall and Reflect offline (A11). Lane. d. Depends on. B13, B10. Brief. stub. Ticket. 16.
 - B15 Markdown notes keep typed references, @ mentions and offline drafts (A12). Lane. d. Depends on. B06. Brief. stub. Ticket. 17.
 

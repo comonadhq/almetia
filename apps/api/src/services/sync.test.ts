@@ -5,6 +5,8 @@ import {
   documentSnapshots,
   highlights,
   notes,
+  projectItems,
+  projects,
   recallCards,
   type SpaceDb,
   spaces,
@@ -368,5 +370,109 @@ describe("pullSpaceDelta transaction-safe paging", () => {
       "cc333333-3003-4333-8333-000000000003",
     ]);
     expect(directLegacy.hasMore).toBe(false);
+  });
+
+  test("pages Projects, memberships, and soft-delete tombstones below xmin", async () => {
+    const startPull = await withSpaceTransaction(
+      spaceDb,
+      { userId: SYNC_USER, role: "authenticated" },
+      (tx) =>
+        pullSpaceDelta(tx, spaceId, {
+          sinceXid: 0,
+          sinceSeq: 0,
+          limit: 500,
+        }),
+    );
+
+    const docId = "cc333333-4001-4333-8333-000000000001";
+    const projId = "cc333333-4002-4333-8333-000000000001";
+    const itemId = "cc333333-4003-4333-8333-000000000001";
+
+    await withSpaceTransaction(
+      spaceDb,
+      { userId: SYNC_USER, role: "authenticated" },
+      async (tx) => {
+        await tx.insert(documents).values({
+          id: docId,
+          spaceId,
+          kind: "web",
+          title: "Project Sync Doc",
+        });
+        await tx.insert(projects).values({
+          id: projId,
+          spaceId,
+          name: "Synced Project",
+          descriptionMarkdown: "Offline cache",
+        });
+        await tx.insert(projectItems).values({
+          id: itemId,
+          spaceId,
+          projectId: projId,
+          documentId: docId,
+        });
+      },
+    );
+
+    let cursor = startPull.nextCursor;
+    const pulledProjects: { id: string; deletedAt: string | null }[] = [];
+    const pulledItems: { id: string; deletedAt: string | null }[] = [];
+
+    for (let i = 0; i < 10; i += 1) {
+      const page = await withSpaceTransaction(
+        spaceDb,
+        { userId: SYNC_USER, role: "authenticated" },
+        (tx) =>
+          pullSpaceDelta(tx, spaceId, {
+            sinceXid: cursor.xid,
+            sinceSeq: cursor.seq,
+            limit: 1,
+          }),
+      );
+      for (const p of page.projects) {
+        pulledProjects.push({ id: p.id, deletedAt: p.deletedAt });
+      }
+      for (const pi of page.projectItems) {
+        pulledItems.push({ id: pi.id, deletedAt: pi.deletedAt });
+      }
+      cursor = page.nextCursor;
+      if (!page.hasMore) break;
+    }
+
+    expect(pulledProjects).toEqual([{ id: projId, deletedAt: null }]);
+    expect(pulledItems).toEqual([{ id: itemId, deletedAt: null }]);
+
+    await withSpaceTransaction(
+      spaceDb,
+      { userId: SYNC_USER, role: "authenticated" },
+      async (tx) => {
+        const now = new Date();
+        await tx
+          .update(projects)
+          .set({ deletedAt: now })
+          .where(eq(projects.id, projId));
+        await tx
+          .update(projectItems)
+          .set({ deletedAt: now })
+          .where(eq(projectItems.id, itemId));
+      },
+    );
+
+    const tombstonePage = await withSpaceTransaction(
+      spaceDb,
+      { userId: SYNC_USER, role: "authenticated" },
+      (tx) =>
+        pullSpaceDelta(tx, spaceId, {
+          sinceXid: cursor.xid,
+          sinceSeq: cursor.seq,
+          limit: 10,
+        }),
+    );
+
+    expect(tombstonePage.projects).toHaveLength(1);
+    expect(tombstonePage.projects[0]?.id).toBe(projId);
+    expect(tombstonePage.projects[0]?.deletedAt).not.toBeNull();
+    expect(tombstonePage.projectItems).toHaveLength(1);
+    expect(tombstonePage.projectItems[0]?.id).toBe(itemId);
+    expect(tombstonePage.projectItems[0]?.deletedAt).not.toBeNull();
   });
 });

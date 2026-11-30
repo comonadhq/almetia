@@ -4,6 +4,8 @@ import { bootSpaceDb, type SpaceDb, withSpaceTransaction } from "./client";
 import {
   documents,
   highlights,
+  projectItems,
+  projects,
   recallCards,
   reviewLogs,
   spaces,
@@ -241,6 +243,69 @@ describe("withSpaceTransaction", () => {
             cardId,
             clientEventId: eventId,
             rating: 4,
+          });
+        },
+      ),
+    ).rejects.toThrow();
+  });
+
+  test("enforces Projects active name uniqueness and syncXid via derived schema", async () => {
+    const created = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_A, role: "authenticated" },
+      async (tx) => {
+        const [doc] = await tx
+          .insert(documents)
+          .values({
+            spaceId: spaceAId,
+            kind: "web",
+            title: "Project Schema Doc",
+          })
+          .returning({ id: documents.id });
+        if (doc === undefined) throw new Error("Expected document row");
+
+        const [project] = await tx
+          .insert(projects)
+          .values({
+            spaceId: spaceAId,
+            name: "Derived Schema Project",
+          })
+          .returning({
+            id: projects.id,
+            syncSeq: projects.syncSeq,
+            syncXid: projects.syncXid,
+          });
+        if (project === undefined) throw new Error("Expected project row");
+
+        const [membership] = await tx
+          .insert(projectItems)
+          .values({
+            spaceId: spaceAId,
+            projectId: project.id,
+            documentId: doc.id,
+          })
+          .returning({
+            id: projectItems.id,
+            syncXid: projectItems.syncXid,
+          });
+        if (membership === undefined) {
+          throw new Error("Expected project item row");
+        }
+        return { project, membership };
+      },
+    );
+
+    expect(created.project.syncXid).toBeGreaterThan(0);
+    expect(created.membership.syncXid).toBeGreaterThan(0);
+
+    await expect(
+      withSpaceTransaction(
+        spaceDb,
+        { userId: USER_A, role: "authenticated" },
+        async (tx) => {
+          await tx.insert(projects).values({
+            spaceId: spaceAId,
+            name: "  derived schema project ",
           });
         },
       ),

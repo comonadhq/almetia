@@ -68,6 +68,7 @@ create table public.documents (
   updated_at timestamptz not null default now(),
   deleted_at timestamptz,
   constraint documents_pkey primary key (id),
+  constraint documents_space_id_id_key unique (space_id, id),
   constraint documents_space_id_fkey foreign key (space_id) references public.spaces (id) on delete cascade,
   constraint documents_source_id_fkey foreign key (source_id) references public.sources (id) on delete set null,
   constraint documents_kind_check check (kind in ('book', 'web', 'pdf', 'epub', 'newsletter', 'video', 'podcast')),

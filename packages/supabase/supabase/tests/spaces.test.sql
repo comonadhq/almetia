@@ -1,9 +1,9 @@
 begin;
 
-select plan(60);
+select plan(82);
 
 -- [control:pgtap-space-isolation] [criterion:RLS-1]
--- 1. All 12 public tables enforce FORCE ROW LEVEL SECURITY.
+-- 1. All 14 public tables enforce FORCE ROW LEVEL SECURITY.
 select is(
   (
     select count(*)::integer
@@ -14,13 +14,13 @@ select is(
       and c.relname in (
         'users', 'spaces', 'sources', 'documents', 'document_snapshots',
         'notes', 'tags', 'highlights', 'recall_cards', 'review_logs',
-        'knowledge_links', 'chunks'
+        'knowledge_links', 'chunks', 'projects', 'project_items'
       )
       and c.relrowsecurity = true
       and c.relforcerowsecurity = true
   ),
-  12,
-  'all 12 public tables enable and force RLS'
+  14,
+  'all 14 public tables enable and force RLS'
 );
 
 -- 2. Private credential tables grant zero privileges to anon and authenticated.
@@ -172,6 +172,8 @@ declare
   note_id uuid := 'aaaaaaaa-0003-4000-8000-000000000003';
   hl_id uuid := 'aaaaaaaa-0004-4000-8000-000000000004';
   card_id uuid := 'aaaaaaaa-0005-4000-8000-000000000005';
+  proj_id uuid := 'aaaaaaaa-0007-4000-8000-000000000007';
+  proj_item_id uuid := 'aaaaaaaa-0008-4000-8000-000000000008';
 begin
   select id into alice_space from public.spaces;
   insert into public.sources (id, space_id, kind, name) values (src_id, alice_space, 'kindle_cloud', 'Kindle');
@@ -193,6 +195,10 @@ begin
     values (alice_space, 'note', note_id, 'highlight', hl_id, 'backlink');
   insert into public.chunks (space_id, document_id, highlight_id, content)
     values (alice_space, doc_id, hl_id, 'Tell me, Muse, of the man of many turns');
+  insert into public.projects (id, space_id, name, description_markdown)
+    values (proj_id, alice_space, 'Greek Epics', 'Homeric studies');
+  insert into public.project_items (id, space_id, project_id, document_id)
+    values (proj_item_id, alice_space, proj_id, doc_id);
 end $$;
 
 -- Verify Alice sees her own rows (positive control).
@@ -207,6 +213,8 @@ select is((select count(*)::integer from public.recall_cards), 1, 'Alice reads h
 select is((select count(*)::integer from public.review_logs), 1, 'Alice reads her 1 Review Log');
 select is((select count(*)::integer from public.knowledge_links), 1, 'Alice reads her 1 Knowledge Link');
 select is((select count(*)::integer from public.chunks), 1, 'Alice reads her 1 Chunk');
+select is((select count(*)::integer from public.projects), 1, 'Alice reads her 1 Project');
+select is((select count(*)::integer from public.project_items), 1, 'Alice reads her 1 Project Membership');
 
 -- Capture Space IDs as postgres for cross-Space write probes.
 reset role;
@@ -232,6 +240,8 @@ select is((select count(*)::integer from public.recall_cards), 0, 'Bob reads 0 A
 select is((select count(*)::integer from public.review_logs), 0, 'Bob reads 0 Alice review_logs');
 select is((select count(*)::integer from public.knowledge_links), 0, 'Bob reads 0 Alice knowledge_links');
 select is((select count(*)::integer from public.chunks), 0, 'Bob reads 0 Alice chunks');
+select is((select count(*)::integer from public.projects), 0, 'Bob reads 0 Alice projects');
+select is((select count(*)::integer from public.project_items), 0, 'Bob reads 0 Alice project_items');
 
 -- Bob cannot INSERT into Alice's Space.
 select throws_ok(
@@ -241,6 +251,13 @@ select throws_ok(
   'Bob INSERT into Alice Space fails RLS WITH CHECK'
 );
 
+select throws_ok(
+  $$insert into public.projects (space_id, name) values ((select alice_space from _probe_ids), 'Injected Project')$$,
+  '42501',
+  null,
+  'Bob INSERT into Alice projects fails RLS WITH CHECK'
+);
+
 -- Bob UPDATE / DELETE targeting Alice's Document affects 0 rows.
 with upd as (
   update public.documents set title = 'Hijacked'
@@ -248,6 +265,13 @@ with upd as (
   returning id
 )
 select is((select count(*)::integer from upd), 0, 'Bob UPDATE on Alice document affects 0 rows');
+
+with upd_proj as (
+  update public.projects set name = 'Hijacked Project'
+  where id = 'aaaaaaaa-0007-4000-8000-000000000007'
+  returning id
+)
+select is((select count(*)::integer from upd_proj), 0, 'Bob UPDATE on Alice project affects 0 rows');
 
 with del as (
   delete from public.documents
@@ -269,6 +293,20 @@ select throws_ok(
   'Alice cannot rewrite space_id to Bob Space'
 );
 
+select throws_ok(
+  $$update public.projects set space_id = (select bob_space from _probe_ids) where id = 'aaaaaaaa-0007-4000-8000-000000000007'$$,
+  '42501',
+  null,
+  'Alice cannot rewrite projects.space_id to Bob Space'
+);
+
+select throws_ok(
+  $$update public.project_items set space_id = (select bob_space from _probe_ids) where id = 'aaaaaaaa-0008-4000-8000-000000000008'$$,
+  '42501',
+  null,
+  'Alice cannot rewrite project_items.space_id to Bob Space'
+);
+
 -- Alice cannot update restricted column `plan` on spaces.
 select throws_ok(
   $$update public.spaces set plan = 'pro'$$,
@@ -288,6 +326,8 @@ select is((select count(*)::integer from public.documents), 0, 'empty claims rea
 select is((select count(*)::integer from public.highlights), 0, 'empty claims read 0 highlights');
 select is((select count(*)::integer from public.recall_cards), 0, 'empty claims read 0 recall_cards');
 select is((select count(*)::integer from public.chunks), 0, 'empty claims read 0 chunks');
+select is((select count(*)::integer from public.projects), 0, 'empty claims read 0 projects');
+select is((select count(*)::integer from public.project_items), 0, 'empty claims read 0 project_items');
 
 select throws_ok(
   $$insert into public.documents (space_id, kind, title) values ((select alice_space from _probe_ids), 'web', 'NoClaims')$$,
@@ -368,11 +408,13 @@ select is(
         'highlights_space_sync_xid_idx',
         'recall_cards_space_sync_xid_idx',
         'review_logs_space_sync_xid_idx',
-        'knowledge_links_space_sync_xid_idx'
+        'knowledge_links_space_sync_xid_idx',
+        'projects_space_sync_xid_idx',
+        'project_items_space_sync_xid_idx'
       )
   ),
-  9,
-  'all 9 synced tables carry composite (space_id, sync_xid, sync_seq) indexes'
+  11,
+  'all 11 synced tables carry composite (space_id, sync_xid, sync_seq) indexes'
 );
 
 select ok(
@@ -384,8 +426,10 @@ select ok(
   and (select sync_xid = pg_current_xact_id()::text::bigint from public.highlights where id = 'aaaaaaaa-0004-4000-8000-000000000004')
   and (select sync_xid = pg_current_xact_id()::text::bigint from public.recall_cards where id = 'aaaaaaaa-0005-4000-8000-000000000005')
   and (select sync_xid = pg_current_xact_id()::text::bigint from public.review_logs where card_id = 'aaaaaaaa-0005-4000-8000-000000000005')
-  and (select sync_xid = pg_current_xact_id()::text::bigint from public.knowledge_links where from_id = 'aaaaaaaa-0003-4000-8000-000000000003'),
-  'all 9 synced tables store writer transaction id on insert'
+  and (select sync_xid = pg_current_xact_id()::text::bigint from public.knowledge_links where from_id = 'aaaaaaaa-0003-4000-8000-000000000003')
+  and (select sync_xid = pg_current_xact_id()::text::bigint from public.projects where id = 'aaaaaaaa-0007-4000-8000-000000000007')
+  and (select sync_xid = pg_current_xact_id()::text::bigint from public.project_items where id = 'aaaaaaaa-0008-4000-8000-000000000008'),
+  'all 11 synced tables store writer transaction id on insert'
 );
 
 alter table public.documents disable trigger documents_bump_sync_seq;
@@ -399,6 +443,14 @@ alter table public.highlights enable trigger highlights_bump_sync_seq;
 alter table public.knowledge_links disable trigger knowledge_links_bump_sync_seq;
 update public.knowledge_links set sync_xid = 1 where from_id = 'aaaaaaaa-0003-4000-8000-000000000003';
 alter table public.knowledge_links enable trigger knowledge_links_bump_sync_seq;
+
+alter table public.projects disable trigger projects_bump_sync_seq;
+update public.projects set sync_xid = 1 where id = 'aaaaaaaa-0007-4000-8000-000000000007';
+alter table public.projects enable trigger projects_bump_sync_seq;
+
+alter table public.project_items disable trigger project_items_bump_sync_seq;
+update public.project_items set sync_xid = 1 where id = 'aaaaaaaa-0008-4000-8000-000000000008';
+alter table public.project_items enable trigger project_items_bump_sync_seq;
 
 select set_config('request.jwt.claim.sub', '11111111-1111-4111-8111-111111111111', true);
 select set_config('request.jwt.claims', '{"sub":"11111111-1111-4111-8111-111111111111","role":"authenticated"}', true);
@@ -423,6 +475,20 @@ select is(
   (select sync_xid from public.knowledge_links where from_id = 'aaaaaaaa-0003-4000-8000-000000000003'),
   pg_current_xact_id()::text::bigint,
   'knowledge_links update bumps sync_xid to current transaction id'
+);
+
+update public.projects set description_markdown = 'Updated studies' where id = 'aaaaaaaa-0007-4000-8000-000000000007';
+select is(
+  (select sync_xid from public.projects where id = 'aaaaaaaa-0007-4000-8000-000000000007'),
+  pg_current_xact_id()::text::bigint,
+  'projects update bumps sync_xid to current transaction id'
+);
+
+update public.project_items set deleted_at = null where id = 'aaaaaaaa-0008-4000-8000-000000000008';
+select is(
+  (select sync_xid from public.project_items where id = 'aaaaaaaa-0008-4000-8000-000000000008'),
+  pg_current_xact_id()::text::bigint,
+  'project_items update bumps sync_xid to current transaction id'
 );
 
 select throws_ok(
@@ -459,6 +525,103 @@ select lives_ok(
   end $bob$;
   $$,
   'another Space can reuse the same client_event_id on review_logs'
+);
+
+select lives_ok(
+  $$
+  do $bob_proj$
+  declare
+    b_space uuid := (select bob_space from _probe_ids);
+  begin
+    insert into public.notes (id, space_id, title, slug, body_markdown)
+      values ('bbbbbbbb-0003-4000-8000-000000000003', b_space, 'Bob Note', 'bob-note', 'Bob synthesis');
+    insert into public.projects (id, space_id, name)
+      values ('bbbbbbbb-0007-4000-8000-000000000007', b_space, 'Greek Epics');
+  end $bob_proj$;
+  $$,
+  'Bob can create his own Note and Project reusing a Project name from Alice Space'
+);
+
+reset role;
+select set_config('request.jwt.claim.sub', '11111111-1111-4111-8111-111111111111', true);
+select set_config('request.jwt.claims', '{"sub":"11111111-1111-4111-8111-111111111111","role":"authenticated"}', true);
+set local role authenticated;
+
+select throws_ok(
+  $$insert into public.projects (space_id, name) values ((select alice_space from _probe_ids), '  greek epics  ')$$,
+  '23505',
+  null,
+  'duplicate trimmed case-insensitive active Project name fails with unique_violation'
+);
+
+select throws_ok(
+  $$insert into public.projects (space_id, name) values ((select alice_space from _probe_ids), '   ')$$,
+  '23514',
+  null,
+  'whitespace-only Project name violates projects_name_check'
+);
+
+select lives_ok(
+  $$
+  do $reuse$
+  declare
+    a_space uuid := (select alice_space from _probe_ids);
+  begin
+    update public.projects set deleted_at = now() where id = 'aaaaaaaa-0007-4000-8000-000000000007';
+    insert into public.projects (id, space_id, name)
+      values ('aaaaaaaa-0009-4000-8000-000000000009', a_space, 'Greek Epics');
+  end $reuse$;
+  $$,
+  'soft-deleted Project name can be reused inside the same Space'
+);
+
+select throws_ok(
+  $$insert into public.project_items (space_id, project_id) values ((select alice_space from _probe_ids), 'aaaaaaaa-0009-4000-8000-000000000009')$$,
+  '23514',
+  null,
+  'project_items with zero subjects violates project_items_subject_check'
+);
+
+select throws_ok(
+  $$insert into public.project_items (space_id, project_id, document_id, highlight_id)
+    values ((select alice_space from _probe_ids), 'aaaaaaaa-0009-4000-8000-000000000009', 'aaaaaaaa-0002-4000-8000-000000000002', 'aaaaaaaa-0004-4000-8000-000000000004')$$,
+  '23514',
+  null,
+  'project_items with two subjects violates project_items_subject_check'
+);
+
+reset role;
+
+select throws_ok(
+  $$insert into public.project_items (space_id, project_id, document_id)
+    values ((select alice_space from _probe_ids), 'bbbbbbbb-0007-4000-8000-000000000007', 'aaaaaaaa-0002-4000-8000-000000000002')$$,
+  '23503',
+  null,
+  'cross-Space project_id on project_items fails composite FK with 23503'
+);
+
+select throws_ok(
+  $$insert into public.project_items (space_id, project_id, document_id)
+    values ((select alice_space from _probe_ids), 'aaaaaaaa-0009-4000-8000-000000000009', 'bbbbbbbb-0002-4000-8000-000000000002')$$,
+  '23503',
+  null,
+  'cross-Space document_id on project_items fails composite FK with 23503'
+);
+
+select throws_ok(
+  $$insert into public.project_items (space_id, project_id, highlight_id)
+    values ((select alice_space from _probe_ids), 'aaaaaaaa-0009-4000-8000-000000000009', 'bbbbbbbb-0004-4000-8000-000000000004')$$,
+  '23503',
+  null,
+  'cross-Space highlight_id on project_items fails composite FK with 23503'
+);
+
+select throws_ok(
+  $$insert into public.project_items (space_id, project_id, note_id)
+    values ((select alice_space from _probe_ids), 'aaaaaaaa-0009-4000-8000-000000000009', 'bbbbbbbb-0003-4000-8000-000000000003')$$,
+  '23503',
+  null,
+  'cross-Space note_id on project_items fails composite FK with 23503'
 );
 
 select * from finish();

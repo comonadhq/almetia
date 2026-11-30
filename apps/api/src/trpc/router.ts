@@ -33,6 +33,11 @@ import {
 import {
   BrainStateSchema,
   KnowledgeRelationSchema,
+  ProjectCreateInputSchema,
+  ProjectIdInputSchema,
+  ProjectItemsChangeInputSchema,
+  ProjectStatusSchema,
+  ProjectUpdateInputSchema,
   RecallReviewInputSchema,
   SaveUrlInputSchema,
   TriageStateSchema,
@@ -41,7 +46,7 @@ import { TRPCError } from "@trpc/server";
 import { and, desc, eq, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
 import { Cause, Effect, Exit, Option } from "effect";
 import { z } from "zod";
-import { ALL_SCOPES, sha256Hex } from "../auth/jwks";
+import { ALL_SCOPES, principalHasScope, sha256Hex } from "../auth/jwks";
 import {
   askGhostreaderWithAi,
   createHighlightAndIndex,
@@ -59,6 +64,16 @@ import {
   persistImportBatch,
   tryCanonicalizeUrl,
 } from "../services/ingestion";
+import {
+  addProjectItems,
+  createProject,
+  deleteProject,
+  getProjectDetail,
+  listProjects,
+  type ProjectOutcome,
+  removeProjectItems,
+  updateProject,
+} from "../services/projects";
 import { pullSpaceDelta } from "../services/sync";
 import { createTRPCRouter, scopedProcedure } from "./init";
 
@@ -309,8 +324,29 @@ const UpgradeActiveCardInputSchema = z.strictObject({
 const BrainSearchInputSchema = z.strictObject({
   query: z.string().min(1).max(500),
   scope: z.enum(["evergreen", "all"]).default("evergreen"),
+  projectId: z.uuid().optional(),
   limit: z.coerce.number().int().min(1).max(30).default(10),
 });
+
+const ListProjectsInputSchema = z.strictObject({
+  status: ProjectStatusSchema.optional(),
+  limit: z.coerce.number().int().min(1).max(100).default(50),
+});
+
+function unwrapProjectOutcome<T>(outcome: ProjectOutcome<T>): T {
+  switch (outcome.kind) {
+    case "ok":
+      return outcome.value;
+    case "not_found":
+      throw new TRPCError({ code: "NOT_FOUND", message: outcome.message });
+    case "conflict":
+      throw new TRPCError({ code: "CONFLICT", message: outcome.message });
+    default: {
+      const exhaustive: never = outcome;
+      return exhaustive;
+    }
+  }
+}
 
 const RelatedHighlightsInputSchema = z.strictObject({
   documentId: z.uuid(),
@@ -1840,6 +1876,15 @@ export const appRouter = createTRPCRouter({
       })
       .input(BrainSearchInputSchema)
       .query(async ({ ctx, input }) => {
+        if (
+          input.projectId !== undefined &&
+          !principalHasScope(ctx.principal, "projects:read")
+        ) {
+          throw new TRPCError({
+            code: "FORBIDDEN",
+            message: "Missing required scope: projects:read",
+          });
+        }
         const queryEmbedding = await embedQueryText(input.query);
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const result = await runDomainEffect(
@@ -1849,6 +1894,9 @@ export const appRouter = createTRPCRouter({
             query: input.query,
             queryEmbedding,
             scope: input.scope,
+            ...(input.projectId !== undefined
+              ? { projectId: input.projectId }
+              : {}),
             limit: input.limit,
           }),
           layer,
@@ -2107,6 +2155,255 @@ export const appRouter = createTRPCRouter({
           documentHighlights: contextResult.value.highlights,
           relatedHighlights,
         });
+      }),
+  }),
+
+  projects: createTRPCRouter({
+    list: scopedProcedure("projects:read")
+      .meta({
+        rest: { method: "GET", path: "/projects" },
+        mcp: {
+          tool: "projects_list",
+          title: "List Projects",
+          description:
+            "Lists non-deleted Projects in the active Space with member counts.",
+          readOnly: true,
+        },
+        scope: "projects:read",
+        inputSchema: ListProjectsInputSchema,
+      })
+      .input(ListProjectsInputSchema.default({ limit: 50 }))
+      .query(async ({ ctx, input }) => {
+        const layer = makeSpaceDbLayer(ctx.spaceDb);
+        const result = await runDomainEffect(
+          withSpaceTxEffect(
+            { userId: ctx.principal.userId, role: "authenticated" },
+            (tx) =>
+              Effect.promise(() =>
+                listProjects(tx, ctx.principal.spaceId, {
+                  status: input.status,
+                  limit: input.limit,
+                }),
+              ),
+          ),
+          layer,
+        );
+        if (!result.ok) {
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Project list failed",
+          });
+        }
+        return { projects: result.value };
+      }),
+
+    get: scopedProcedure("projects:read")
+      .meta({
+        rest: { method: "GET", path: "/projects/detail" },
+        mcp: {
+          tool: "projects_get",
+          title: "Get Project Detail",
+          description:
+            "Returns a Project with its active member Documents, Notes, and resolved explicit or inherited Highlights.",
+          readOnly: true,
+        },
+        scope: "projects:read",
+        inputSchema: ProjectIdInputSchema,
+      })
+      .input(ProjectIdInputSchema)
+      .query(async ({ ctx, input }) => {
+        const layer = makeSpaceDbLayer(ctx.spaceDb);
+        const result = await runDomainEffect(
+          withSpaceTxEffect(
+            { userId: ctx.principal.userId, role: "authenticated" },
+            (tx) =>
+              Effect.promise(() =>
+                getProjectDetail(tx, ctx.principal.spaceId, input.id),
+              ),
+          ),
+          layer,
+        );
+        if (!result.ok) {
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Project detail lookup failed",
+          });
+        }
+        return unwrapProjectOutcome(result.value);
+      }),
+
+    create: scopedProcedure("projects:write")
+      .meta({
+        rest: { method: "POST", path: "/projects" },
+        mcp: {
+          tool: "projects_create",
+          title: "Create Project",
+          description: "Creates a new Project inside the active Space.",
+          readOnly: false,
+        },
+        scope: "projects:write",
+        inputSchema: ProjectCreateInputSchema,
+      })
+      .input(ProjectCreateInputSchema)
+      .mutation(async ({ ctx, input }) => {
+        const layer = makeSpaceDbLayer(ctx.spaceDb);
+        const result = await runDomainEffect(
+          withSpaceTxEffect(
+            { userId: ctx.principal.userId, role: "authenticated" },
+            (tx) =>
+              Effect.promise(() =>
+                createProject(tx, ctx.principal.spaceId, input),
+              ),
+          ),
+          layer,
+        );
+        if (!result.ok) {
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Project creation failed",
+          });
+        }
+        return { project: unwrapProjectOutcome(result.value) };
+      }),
+
+    update: scopedProcedure("projects:write")
+      .meta({
+        rest: { method: "PATCH", path: "/projects" },
+        mcp: {
+          tool: "projects_update",
+          title: "Update Project",
+          description:
+            "Updates a Project name, descriptionMarkdown, or status.",
+          readOnly: false,
+        },
+        scope: "projects:write",
+        inputSchema: ProjectUpdateInputSchema,
+      })
+      .input(ProjectUpdateInputSchema)
+      .mutation(async ({ ctx, input }) => {
+        const layer = makeSpaceDbLayer(ctx.spaceDb);
+        const result = await runDomainEffect(
+          withSpaceTxEffect(
+            { userId: ctx.principal.userId, role: "authenticated" },
+            (tx) =>
+              Effect.promise(() =>
+                updateProject(tx, ctx.principal.spaceId, input),
+              ),
+          ),
+          layer,
+        );
+        if (!result.ok) {
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Project update failed",
+          });
+        }
+        return { project: unwrapProjectOutcome(result.value) };
+      }),
+
+    delete: scopedProcedure("projects:write")
+      .meta({
+        rest: { method: "DELETE", path: "/projects" },
+        mcp: {
+          tool: "projects_delete",
+          title: "Delete Project",
+          description:
+            "Soft-deletes a Project and tombstones its memberships while keeping all member Documents, Highlights, and Notes intact.",
+          readOnly: false,
+        },
+        scope: "projects:write",
+        inputSchema: ProjectIdInputSchema,
+      })
+      .input(ProjectIdInputSchema)
+      .mutation(async ({ ctx, input }) => {
+        const layer = makeSpaceDbLayer(ctx.spaceDb);
+        const result = await runDomainEffect(
+          withSpaceTxEffect(
+            { userId: ctx.principal.userId, role: "authenticated" },
+            (tx) =>
+              Effect.promise(() =>
+                deleteProject(tx, ctx.principal.spaceId, input.id),
+              ),
+          ),
+          layer,
+        );
+        if (!result.ok) {
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Project deletion failed",
+          });
+        }
+        return unwrapProjectOutcome(result.value);
+      }),
+
+    addItems: scopedProcedure("projects:write")
+      .meta({
+        rest: { method: "POST", path: "/projects/items" },
+        mcp: {
+          tool: "projects_add_items",
+          title: "Add Items to Project",
+          description:
+            "Adds Documents, Highlights, or Notes to a Project atomically and idempotently.",
+          readOnly: false,
+        },
+        scope: "projects:write",
+        inputSchema: ProjectItemsChangeInputSchema,
+      })
+      .input(ProjectItemsChangeInputSchema)
+      .mutation(async ({ ctx, input }) => {
+        const layer = makeSpaceDbLayer(ctx.spaceDb);
+        const result = await runDomainEffect(
+          withSpaceTxEffect(
+            { userId: ctx.principal.userId, role: "authenticated" },
+            (tx) =>
+              Effect.promise(() =>
+                addProjectItems(tx, ctx.principal.spaceId, input),
+              ),
+          ),
+          layer,
+        );
+        if (!result.ok) {
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Adding Project items failed",
+          });
+        }
+        return unwrapProjectOutcome(result.value);
+      }),
+
+    removeItems: scopedProcedure("projects:write")
+      .meta({
+        rest: { method: "POST", path: "/projects/items/remove" },
+        mcp: {
+          tool: "projects_remove_items",
+          title: "Remove Items from Project",
+          description:
+            "Soft-deletes Project memberships for the given items without modifying the items themselves.",
+          readOnly: false,
+        },
+        scope: "projects:write",
+        inputSchema: ProjectItemsChangeInputSchema,
+      })
+      .input(ProjectItemsChangeInputSchema)
+      .mutation(async ({ ctx, input }) => {
+        const layer = makeSpaceDbLayer(ctx.spaceDb);
+        const result = await runDomainEffect(
+          withSpaceTxEffect(
+            { userId: ctx.principal.userId, role: "authenticated" },
+            (tx) =>
+              Effect.promise(() =>
+                removeProjectItems(tx, ctx.principal.spaceId, input),
+              ),
+          ),
+          layer,
+        );
+        if (!result.ok) {
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Removing Project items failed",
+          });
+        }
+        return unwrapProjectOutcome(result.value);
       }),
   }),
 

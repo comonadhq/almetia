@@ -37,6 +37,23 @@ const LocalNoteRowSchema = z.object({
   sync_seq: z.number(),
 });
 
+const LocalProjectRowSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  description_markdown: z.string(),
+  status: z.string(),
+  sync_seq: z.number(),
+});
+
+const LocalProjectItemRowSchema = z.object({
+  id: z.string(),
+  project_id: z.string(),
+  document_id: z.string().nullable(),
+  highlight_id: z.string().nullable(),
+  note_id: z.string().nullable(),
+  sync_seq: z.number(),
+});
+
 const LocalSnapshotRowSchema = z.object({
   id: z.string(),
   document_id: z.string(),
@@ -196,6 +213,8 @@ export interface LocalTableCounts {
   readonly highlights: number;
   readonly recallCards: number;
   readonly notes: number;
+  readonly projects: number;
+  readonly projectItems: number;
   readonly syncMeta: number;
   readonly syncOutbox: number;
 }
@@ -289,6 +308,10 @@ export interface LocalSpaceStore {
     limit?: number,
   ) => readonly z.infer<typeof LocalRecallCardRowSchema>[];
   readonly listNotes: () => readonly z.infer<typeof LocalNoteRowSchema>[];
+  readonly listProjects: () => readonly z.infer<typeof LocalProjectRowSchema>[];
+  readonly listProjectItems: (
+    projectId?: string,
+  ) => readonly z.infer<typeof LocalProjectItemRowSchema>[];
   readonly recordReview: (input: LocalReviewInput) => RecordedReview;
   readonly enqueueOutbox: (
     id: string,
@@ -341,6 +364,8 @@ const SYNCED_TABLES = [
   "highlights",
   "recall_cards",
   "notes",
+  "projects",
+  "project_items",
 ] as const;
 
 const OUTBOX_MIGRATION_COLUMNS: readonly {
@@ -605,6 +630,8 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
       | "highlights"
       | "recall_cards"
       | "notes"
+      | "projects"
+      | "project_items"
       | "sync_meta"
       | "sync_outbox",
   ): number {
@@ -621,6 +648,8 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
       highlights: countAllRows("highlights"),
       recallCards: countAllRows("recall_cards"),
       notes: countAllRows("notes"),
+      projects: countAllRows("projects"),
+      projectItems: countAllRows("project_items"),
       syncMeta: countAllRows("sync_meta"),
       syncOutbox: countAllRows("sync_outbox"),
     };
@@ -851,6 +880,70 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
         );
       }
 
+      for (const project of payload.projects) {
+        observedSpaceId ??= project.spaceId;
+        driver.run(
+          `insert into projects (
+            id, space_id, name, description_markdown, status,
+            sync_seq, sync_xid, updated_at, deleted_at
+          ) values (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          on conflict(id) do update set
+            name = excluded.name,
+            description_markdown = excluded.description_markdown,
+            status = excluded.status,
+            sync_seq = excluded.sync_seq,
+            sync_xid = excluded.sync_xid,
+            updated_at = excluded.updated_at,
+            deleted_at = excluded.deleted_at
+          where excluded.sync_xid > projects.sync_xid
+             or (excluded.sync_xid = projects.sync_xid and excluded.sync_seq >= projects.sync_seq)`,
+          [
+            project.id,
+            project.spaceId,
+            project.name,
+            project.descriptionMarkdown,
+            project.status,
+            project.syncSeq,
+            project.syncXid,
+            project.updatedAt,
+            project.deletedAt,
+          ],
+        );
+      }
+
+      for (const item of payload.projectItems) {
+        observedSpaceId ??= item.spaceId;
+        driver.run(
+          `insert into project_items (
+            id, space_id, project_id, document_id, highlight_id, note_id,
+            sync_seq, sync_xid, updated_at, deleted_at
+          ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          on conflict(id) do update set
+            project_id = excluded.project_id,
+            document_id = excluded.document_id,
+            highlight_id = excluded.highlight_id,
+            note_id = excluded.note_id,
+            sync_seq = excluded.sync_seq,
+            sync_xid = excluded.sync_xid,
+            updated_at = excluded.updated_at,
+            deleted_at = excluded.deleted_at
+          where excluded.sync_xid > project_items.sync_xid
+             or (excluded.sync_xid = project_items.sync_xid and excluded.sync_seq >= project_items.sync_seq)`,
+          [
+            item.id,
+            item.spaceId,
+            item.projectId,
+            item.documentId,
+            item.highlightId,
+            item.noteId,
+            item.syncSeq,
+            item.syncXid,
+            item.updatedAt,
+            item.deletedAt,
+          ],
+        );
+      }
+
       if (observedSpaceId !== null && getActiveSpaceId() === null) {
         setActiveSpaceId(observedSpaceId);
       }
@@ -1008,6 +1101,29 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
            from notes where deleted_at is null order by updated_at desc`,
         )
         .map((row) => LocalNoteRowSchema.parse(row));
+    },
+    listProjects() {
+      return driver
+        .all(
+          `select id, name, description_markdown, status, sync_seq
+           from projects where deleted_at is null order by updated_at desc`,
+        )
+        .map((row) => LocalProjectRowSchema.parse(row));
+    },
+    listProjectItems(projectId) {
+      const rows =
+        projectId !== undefined
+          ? driver.all(
+              `select id, project_id, document_id, highlight_id, note_id, sync_seq
+               from project_items where deleted_at is null and project_id = ?
+               order by updated_at desc`,
+              [projectId],
+            )
+          : driver.all(
+              `select id, project_id, document_id, highlight_id, note_id, sync_seq
+               from project_items where deleted_at is null order by updated_at desc`,
+            );
+      return rows.map((row) => LocalProjectItemRowSchema.parse(row));
     },
     recordReview(input) {
       const eventId = input.eventId ?? createReviewEventId();
@@ -1261,6 +1377,8 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
         driver.run("delete from highlights");
         driver.run("delete from recall_cards");
         driver.run("delete from notes");
+        driver.run("delete from projects");
+        driver.run("delete from project_items");
         driver.run("delete from sync_meta");
         driver.run("delete from sync_outbox");
         driver.run("delete from acknowledged_reviews");

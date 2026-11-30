@@ -17,6 +17,7 @@ export interface HybridSearchInput {
   readonly query: string;
   readonly queryEmbedding?: readonly number[];
   readonly scope?: SearchScope;
+  readonly projectId?: string | undefined;
   readonly limit?: number;
   readonly maxPerDocument?: number;
 }
@@ -75,6 +76,32 @@ export function hybridSearch(
               ? sql`and (c.note_id is not null or d.brain_status = 'evergreen')`
               : sql`and (d.reading_status is null or d.reading_status <> 'discarded')`;
 
+          const activeSubjectPredicate = sql`
+            and (c.document_id is null or (d.id is not null and d.deleted_at is null))
+            and (c.highlight_id is null or (h.id is not null and h.deleted_at is null))
+            and (c.note_id is null or (n.id is not null and n.deleted_at is null))
+          `;
+
+          const projectPredicate =
+            input.projectId !== undefined
+              ? sql`and exists (
+                  select 1
+                  from public.projects p
+                  join public.project_items pi
+                    on pi.space_id = p.space_id
+                   and pi.project_id = p.id
+                   and pi.deleted_at is null
+                  where p.id = ${input.projectId}::uuid
+                    and p.space_id = ${input.spaceId}::uuid
+                    and p.deleted_at is null
+                    and (
+                      (c.document_id is not null and pi.document_id = c.document_id)
+                      or (c.highlight_id is not null and pi.highlight_id = c.highlight_id)
+                      or (c.note_id is not null and pi.note_id = c.note_id)
+                    )
+                )`
+              : sql``;
+
           const ftsRaw = await tx.execute(sql`
           select
             c.id::text as chunk_id,
@@ -85,9 +112,12 @@ export function hybridSearch(
             c.content as content
           from public.chunks c
           left join public.documents d on d.id = c.document_id
+          left join public.highlights h on h.id = c.highlight_id
           left join public.notes n on n.id = c.note_id
           where c.deleted_at is null
             ${scopePredicate}
+            ${activeSubjectPredicate}
+            ${projectPredicate}
             and c.tsv @@ websearch_to_tsquery('english', ${query})
           order by ts_rank_cd(c.tsv, websearch_to_tsquery('english', ${query})) desc
           limit ${candidateLimit}
@@ -113,10 +143,13 @@ export function hybridSearch(
               c.content as content
             from public.chunks c
             left join public.documents d on d.id = c.document_id
+            left join public.highlights h on h.id = c.highlight_id
             left join public.notes n on n.id = c.note_id
             where c.deleted_at is null
               and c.embedding is not null
               ${scopePredicate}
+              ${activeSubjectPredicate}
+              ${projectPredicate}
             order by c.embedding operator(extensions.<=>) ${vectorLiteral}::extensions.vector asc
             limit ${candidateLimit}
           `);

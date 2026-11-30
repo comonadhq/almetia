@@ -129,6 +129,8 @@ describe("@almetia/desktop spaceGuard", () => {
       highlights: 0,
       recallCards: 0,
       notes: 0,
+      projects: 0,
+      projectItems: 0,
       syncMeta: 1,
       syncOutbox: 0,
     });
