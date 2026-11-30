@@ -230,4 +230,29 @@ describe("Inbound newsletter connector", () => {
     );
     expect(plainText.batch.documents[0]?.contentFormat).toBe("text");
   });
+
+  test("preserves paragraphs after a closed style block and unclosed script tag when earlier prose contains İ", () => {
+    const parsed = parseInboundNewsletter({
+      from: "Global Dispatch <dispatch@example.com>",
+      to: "k7m9p2q4x8@inbox.almetia.com",
+      subject: "Istanbul Style Script Scanner",
+      html: "<p>İstanbul</p><style>p{color:red}</style><script><p>Second paragraph.</p>",
+      messageId: "<msg-istanbul-style-script@example.com>",
+    });
+    expect(parsed.markdownBody).toBe("İstanbul\n\nSecond paragraph.");
+    expect(parsed.markdownBody).not.toContain("<script");
+    expect(parsed.markdownBody).not.toContain("color:red");
+
+    const parsedInsideStyle = parseInboundNewsletter({
+      from: "Global Dispatch <dispatch@example.com>",
+      to: "k7m9p2q4x8@inbox.almetia.com",
+      subject: "Istanbul Inside Style Tag",
+      html: "<p>İstanbul</p><style>/* İstanbul */</STYLE><script><p>Second paragraph.</p>",
+      messageId: "<msg-istanbul-inside-style@example.com>",
+    });
+    expect(parsedInsideStyle.markdownBody).toBe(
+      "İstanbul\n\nSecond paragraph.",
+    );
+    expect(parsedInsideStyle.markdownBody).not.toContain("<script");
+  });
 });

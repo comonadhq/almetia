@@ -26,6 +26,12 @@ export interface ParsedNewsletterResult {
 const SLUG_ADDRESS_RE =
   /([0-9a-hjkmnp-tv-z]{10})@(?:mail|inbox)\.almetia\.com/i;
 
+function toAsciiLowerCase(value: string): string {
+  return value.replace(/[A-Z]/g, (ch) =>
+    String.fromCharCode(ch.charCodeAt(0) + 32),
+  );
+}
+
 export function extractInboxSlugFromRecipients(
   to: string | readonly string[],
 ): string | null {
@@ -34,7 +40,7 @@ export function extractInboxSlugFromRecipients(
     const match = SLUG_ADDRESS_RE.exec(recipient);
     const slug = match?.[1];
     if (slug !== undefined) {
-      return slug.toLowerCase();
+      return toAsciiLowerCase(slug);
     }
   }
   return null;
@@ -127,7 +133,7 @@ function matchHtmlOpenTag(
   while (i < input.length && isTagNameChar(input.charCodeAt(i))) {
     i += 1;
   }
-  const tagName = input.slice(start + 1, i).toLowerCase();
+  const tagName = toAsciiLowerCase(input.slice(start + 1, i));
   let needsSeparator = true;
 
   while (i < input.length) {
@@ -198,18 +204,18 @@ function findClosingRawElementEnd(
   from: number,
   tagName: string,
 ): number | null {
-  const lower = input.toLowerCase();
+  const lowerTail = toAsciiLowerCase(input.slice(from));
   const needle = `</${tagName}`;
-  let pos = from;
-  while (pos < lower.length) {
-    const idx = lower.indexOf(needle, pos);
+  let pos = 0;
+  while (pos < lowerTail.length) {
+    const idx = lowerTail.indexOf(needle, pos);
     if (idx === -1) return null;
     let end = idx + needle.length;
-    while (end < lower.length && isHtmlSpace(lower[end])) {
+    while (end < lowerTail.length && isHtmlSpace(lowerTail[end])) {
       end += 1;
     }
-    if (lower[end] === ">") {
-      return end + 1;
+    if (lowerTail[end] === ">") {
+      return from + end + 1;
     }
     pos = idx + needle.length;
   }
@@ -314,7 +320,7 @@ function htmlToCleanMarkdown(html: string): string {
     for (const node of blockNodes) {
       const raw = (node.textContent ?? "").replace(/\s+/g, " ").trim();
       if (raw.length === 0) continue;
-      const tag = node.tagName.toLowerCase();
+      const tag = toAsciiLowerCase(node.tagName);
       if (tag === "h1") blocks.push(`# ${raw}`);
       else if (tag === "h2") blocks.push(`## ${raw}`);
       else if (tag === "h3" || tag === "h4") blocks.push(`### ${raw}`);

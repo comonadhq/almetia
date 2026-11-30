@@ -959,4 +959,30 @@ describe("@almetia/domain-ingestion", () => {
       result.markdownContent,
     );
   });
+
+  test("preserves content after closed raw blocks and unclosed raw tags when earlier text contains İ", () => {
+    const htmlWithDottedI =
+      "<p>İstanbul</p><style>p{color:red}</style><script><p>Second paragraph.</p>";
+    expect(sanitize(htmlWithDottedI)).toBe(
+      "<p>İstanbul</p><p>Second paragraph.</p>",
+    );
+    expect(sanitizeMarkdown(htmlWithDottedI)).toBe(
+      "<p>İstanbul</p><p>Second paragraph.</p>",
+    );
+
+    const htmlWithDottedIInsideStyle =
+      "<p>İstanbul</p><style>/* İstanbul */</STYLE><script><p>Second paragraph.</p>";
+    expect(sanitize(htmlWithDottedIInsideStyle)).toBe(
+      "<p>İstanbul</p><p>Second paragraph.</p>",
+    );
+    expect(sanitizeMarkdown(htmlWithDottedIInsideStyle)).toBe(
+      "<p>İstanbul</p><p>Second paragraph.</p>",
+    );
+
+    expect(
+      sanitizeMarkdown(
+        "İstanbul<style>/* İstanbul */</style>`<script>keep</script>`",
+      ),
+    ).toBe("İstanbul`<script>keep</script>`");
+  });
 });

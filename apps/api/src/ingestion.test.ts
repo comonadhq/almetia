@@ -1100,6 +1100,58 @@ describe("apps/api ingestion and triage doors [control:ingestion-idempotent]", (
     expect(explicitHtmlSnap?.markdownContent).not.toContain("<script");
   });
 
+  test("preserves both paragraphs in REST newsletter Snapshots when İ precedes a closed style block and unclosed script tag", async () => {
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/ing", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+    });
+
+    const resp = await app.request("/v1/ingestion/newsletter", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        from: "Global Dispatch <dispatch@example.com>",
+        to: "abc1234567@inbox.almetia.com",
+        subject: "REST Istanbul Style Script Newsletter",
+        html: "<p>İstanbul</p><style>p{color:red}</style><script><p>Second paragraph.</p>",
+        messageId: "<newsletter-istanbul-rest-1@example.com>",
+      }),
+    });
+    expect(resp.status).toBe(200);
+
+    const [doc] = await spaceDb.db
+      .select({ id: documents.id })
+      .from(documents)
+      .where(
+        and(
+          eq(documents.spaceId, spaceId),
+          eq(documents.title, "REST Istanbul Style Script Newsletter"),
+        ),
+      );
+    expect(doc?.id).toBeDefined();
+
+    const [snap] = await spaceDb.db
+      .select({
+        markdownContent: documentSnapshots.markdownContent,
+        sanitizedHtml: documentSnapshots.sanitizedHtml,
+      })
+      .from(documentSnapshots)
+      .where(
+        and(
+          eq(documentSnapshots.spaceId, spaceId),
+          eq(documentSnapshots.documentId, doc?.id ?? ""),
+        ),
+      );
+    expect(snap?.sanitizedHtml).toBe(
+      "<p>İstanbul</p>\n<p>Second paragraph.</p>",
+    );
+    expect(snap?.markdownContent).toBe("İstanbul\n\nSecond paragraph.");
+  });
+
   test("documents.saveUrl atomically resets a retryable failed Document to pending with a fresh key and keeps blocked_target failed", async () => {
     const transport = createInMemoryJobTransport();
     const app = createApiApp({

@@ -1170,6 +1170,12 @@ function escapeHtmlAttr(value: string): string {
     .replaceAll(">", "&gt;");
 }
 
+function toAsciiLowerCase(value: string): string {
+  return value.replace(/[A-Z]/g, (ch) =>
+    String.fromCharCode(ch.charCodeAt(0) + 32),
+  );
+}
+
 function normalizeSchemeProbe(value: string): string {
   let out = "";
   for (let i = 0; i < value.length; i += 1) {
@@ -1177,7 +1183,7 @@ function normalizeSchemeProbe(value: string): string {
     if (code <= 0x20 || code === 0x7f) continue;
     out += value[i] ?? "";
   }
-  return out.toLowerCase();
+  return toAsciiLowerCase(out);
 }
 
 function isSafeHtmlUrl(raw: string, allowMailto: boolean): boolean {
@@ -1238,7 +1244,7 @@ function sanitizeAttribute(
   rawName: string,
   rawValue: string,
 ): string | null {
-  const name = rawName.toLowerCase();
+  const name = toAsciiLowerCase(rawName);
   if (name.startsWith("on")) return null;
   const tagAllowed = TAG_ALLOWED_ATTRS[tag];
   if (!GLOBAL_ALLOWED_ATTRS.has(name) && !(tagAllowed?.has(name) ?? false)) {
@@ -1287,7 +1293,7 @@ function serializeSanitizedNode(node: SanitizeDomNode): string {
     return "";
   }
 
-  const tag = node.tagName.toLowerCase();
+  const tag = toAsciiLowerCase(node.tagName);
   if (DROP_WITH_CONTENT_TAGS.has(tag)) {
     return "";
   }
@@ -1304,7 +1310,7 @@ function serializeSanitizedNode(node: SanitizeDomNode): string {
     for (const attr of node.attributes) {
       const cleaned = sanitizeAttribute(tag, attr.name, attr.value);
       if (cleaned === null) continue;
-      const lowerName = attr.name.toLowerCase();
+      const lowerName = toAsciiLowerCase(attr.name);
       if (lowerName === "target" && cleaned === "_blank") {
         hasTargetBlank = true;
       }
@@ -1422,7 +1428,7 @@ function matchHtmlOpenTag(
   while (i < input.length && isTagNameChar(input.charCodeAt(i))) {
     i += 1;
   }
-  const tagName = input.slice(start + 1, i).toLowerCase();
+  const tagName = toAsciiLowerCase(input.slice(start + 1, i));
   let needsSeparator = true;
 
   while (i < input.length) {
@@ -1496,18 +1502,18 @@ function findClosingRawElementEnd(
   from: number,
   tagName: string,
 ): number | null {
-  const lower = input.toLowerCase();
+  const lowerTail = toAsciiLowerCase(input.slice(from));
   const needle = `</${tagName}`;
-  let pos = from;
-  while (pos < lower.length) {
-    const idx = lower.indexOf(needle, pos);
+  let pos = 0;
+  while (pos < lowerTail.length) {
+    const idx = lowerTail.indexOf(needle, pos);
     if (idx === -1) return null;
     let end = idx + needle.length;
-    while (end < lower.length && isHtmlSpace(lower[end])) {
+    while (end < lowerTail.length && isHtmlSpace(lowerTail[end])) {
       end += 1;
     }
-    if (lower[end] === ">") {
-      return end + 1;
+    if (lowerTail[end] === ">") {
+      return from + end + 1;
     }
     pos = idx + needle.length;
   }
