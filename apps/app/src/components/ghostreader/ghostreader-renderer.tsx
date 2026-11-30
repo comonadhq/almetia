@@ -100,7 +100,7 @@ const { registry: ghostreaderRegistry } = defineRegistry(ghostreaderCatalog, {
               </Badge>
             ) : null}
           </div>
-          <blockquote className="rounded-material-small border-l-2 border-evergreen bg-highlight px-2.5 py-1.5 text-xs leading-relaxed text-highlight-foreground">
+          <blockquote className="rounded-material-small bg-highlight px-2.5 py-1.5 text-xs leading-relaxed text-highlight-foreground">
             {props.excerpt}
           </blockquote>
           {props.note ? (

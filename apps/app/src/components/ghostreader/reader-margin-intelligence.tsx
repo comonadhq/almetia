@@ -188,9 +188,13 @@ export function ReaderMarginIntelligence({
                     <Badge variant="outline" className="text-[10px]">
                       {item.sourceKind}
                     </Badge>
+                  ) : item.documentId === null ? (
+                    <Badge variant="primary" className="text-[10px]">
+                      Standalone
+                    </Badge>
                   ) : null}
                 </div>
-                <blockquote className="rounded-material-small border-l-2 border-evergreen bg-highlight px-2.5 py-1.5 text-xs leading-relaxed text-highlight-foreground">
+                <blockquote className="rounded-material-small bg-highlight px-2.5 py-1.5 text-xs leading-relaxed text-highlight-foreground">
                   {item.text}
                 </blockquote>
                 {item.note ? (

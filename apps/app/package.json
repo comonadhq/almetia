@@ -32,11 +32,16 @@
   "devDependencies": {
     "@almetia/api": "workspace:*",
     "@almetia/tsconfig": "workspace:*",
+    "@testing-library/dom": "catalog:",
+    "@testing-library/react": "catalog:",
+    "@testing-library/user-event": "catalog:",
     "@trpc/server": "catalog:",
     "@types/bun": "catalog:",
+    "@types/jsdom": "catalog:",
     "@types/node": "catalog:",
     "@types/react": "catalog:",
     "@types/react-dom": "catalog:",
+    "jsdom": "catalog:",
     "react-doctor": "catalog:",
     "typescript": "catalog:"
   }

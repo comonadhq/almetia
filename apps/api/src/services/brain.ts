@@ -1018,24 +1018,31 @@ export async function getDailyRecallQueue(
     documentAuthor: row.documentAuthor ?? row.highlightAttributedTo,
   }));
 
-  const selected = selectDailyQueue(candidates, { now, limit });
-  return selected.map((item) => ({
-    id: item.card.id,
-    mode: item.card.mode,
-    front: item.front,
-    back: item.back,
-    dueAt: item.card.dueAt.toISOString(),
-    reps: item.card.reps,
-    lapses: item.card.lapses,
-    stability: item.card.stability,
-    difficulty: item.card.difficulty,
-    state: item.card.state,
-    highlightId: item.highlightId,
-    highlightNote: item.highlightNote,
-    documentId: item.documentId,
-    documentTitle: item.documentTitle,
-    documentAuthor: item.documentAuthor,
-  }));
+  const allDue = selectDailyQueue(candidates, {
+    now,
+    limit: candidates.length,
+  });
+  const selected = allDue.slice(0, Math.max(0, limit));
+  return {
+    totalDue: allDue.length,
+    cards: selected.map((item) => ({
+      id: item.card.id,
+      mode: item.card.mode,
+      front: item.front,
+      back: item.back,
+      dueAt: item.card.dueAt.toISOString(),
+      reps: item.card.reps,
+      lapses: item.card.lapses,
+      stability: item.card.stability,
+      difficulty: item.card.difficulty,
+      state: item.card.state,
+      highlightId: item.highlightId,
+      highlightNote: item.highlightNote,
+      documentId: item.documentId,
+      documentTitle: item.documentTitle,
+      documentAuthor: item.documentAuthor,
+    })),
+  };
 }
 
 function serializeCardResult(card: {

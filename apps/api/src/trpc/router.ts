@@ -19,6 +19,8 @@ import {
   documentSnapshots,
   highlights,
   notes,
+  projectItems,
+  projects,
   type SpaceDb,
   spaces,
 } from "@almetia/db";
@@ -295,6 +297,7 @@ const CreateHighlightInputSchema = z.strictObject({
 });
 
 const ListHighlightsInputSchema = z.strictObject({
+  highlightId: z.uuid().optional(),
   documentId: z.uuid().optional(),
   origin: z.enum(["document", "standalone"]).optional(),
   provenance: HighlightProvenanceSchema.optional(),
@@ -836,6 +839,63 @@ export const appRouter = createTRPCRouter({
                   )
                   .orderBy(desc(highlights.createdAt));
 
+                const canReadProjects = principalHasScope(
+                  ctx.principal,
+                  "projects:read",
+                );
+                let assignedProjects:
+                  | {
+                      readonly id: string;
+                      readonly name: string;
+                      readonly status: "active" | "archived";
+                    }[]
+                  | undefined;
+                if (canReadProjects) {
+                  const projectRows = await tx
+                    .select({
+                      id: projects.id,
+                      name: projects.name,
+                      status: projects.status,
+                    })
+                    .from(projectItems)
+                    .innerJoin(
+                      projects,
+                      and(
+                        eq(projects.id, projectItems.projectId),
+                        eq(projects.spaceId, projectItems.spaceId),
+                        isNull(projects.deletedAt),
+                      ),
+                    )
+                    .where(
+                      and(
+                        eq(projectItems.spaceId, ctx.principal.spaceId),
+                        eq(projectItems.documentId, doc.id),
+                        isNull(projectItems.deletedAt),
+                      ),
+                    )
+                    .orderBy(desc(projects.updatedAt));
+
+                  const assignedProjectsById = new Map<
+                    string,
+                    {
+                      readonly id: string;
+                      readonly name: string;
+                      readonly status: "active" | "archived";
+                    }
+                  >();
+                  for (const row of projectRows) {
+                    if (!assignedProjectsById.has(row.id)) {
+                      assignedProjectsById.set(row.id, {
+                        id: row.id,
+                        name: row.name,
+                        status:
+                          row.status === "archived" ? "archived" : "active",
+                      });
+                    }
+                  }
+                  assignedProjects = Array.from(assignedProjectsById.values());
+                }
+
                 const latestSnap = snapRows[0] ?? null;
                 return {
                   document: {
@@ -878,6 +938,12 @@ export const appRouter = createTRPCRouter({
                       createdAt: h.createdAt.toISOString(),
                     };
                   }),
+                  ...(assignedProjects !== undefined
+                    ? {
+                        projectIds: assignedProjects.map((row) => row.id),
+                        projects: assignedProjects,
+                      }
+                    : {}),
                 };
               }),
           ),
@@ -1773,6 +1839,9 @@ export const appRouter = createTRPCRouter({
                   eq(highlights.spaceId, ctx.principal.spaceId),
                   isNull(highlights.deletedAt),
                 ];
+                if (input.highlightId !== undefined) {
+                  conditions.push(eq(highlights.id, input.highlightId));
+                }
                 if (input.documentId !== undefined) {
                   conditions.push(eq(highlights.documentId, input.documentId));
                 }
@@ -1978,7 +2047,7 @@ export const appRouter = createTRPCRouter({
             message: "Daily recall query failed",
           });
         }
-        return { cards: result.value };
+        return result.value;
       }),
 
     submitReview: scopedProcedure("recall:write")

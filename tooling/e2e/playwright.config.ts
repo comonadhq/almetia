@@ -47,7 +47,7 @@ export default defineConfig({
       },
     },
     {
-      command: `bunx --no-install next dev -p ${APP_PORT} --hostname 127.0.0.1`,
+      command: `bunx --no-install next build && bunx --no-install next start -p ${APP_PORT} --hostname 127.0.0.1`,
       cwd: resolve(ROOT, "apps/app"),
       url: `http://127.0.0.1:${APP_PORT}/login`,
       reuseExistingServer: !process.env.CI,
