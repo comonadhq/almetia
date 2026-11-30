@@ -9,6 +9,7 @@ import {
   withSpaceTransaction,
 } from "@almetia/db";
 import { dispatchJob, type JobTransport } from "@almetia/jobs";
+import { runPlainEffect } from "@almetia/runtime";
 import {
   type CaptureCreateInput,
   type CaptureEventDetail,
@@ -23,7 +24,6 @@ import {
   DEFAULT_CAPTURE_MAX_RETRIES,
 } from "@almetia/schemas";
 import { and, desc, eq, isNull, sql } from "drizzle-orm";
-import { Cause, Effect, Exit, Option } from "effect";
 import { z } from "zod";
 
 export interface CaptureActor {
@@ -234,22 +234,6 @@ export function deriveCaptureIdempotencyKey(
   }
   const digest = computeCapturePayloadDigest(payload).slice(0, 40);
   return `auto:${provider}:${digest}`;
-}
-
-function formatDispatchFailure(exit: Exit.Failure<unknown, unknown>): string {
-  const failure = Cause.failureOption(exit.cause);
-  if (Option.isSome(failure)) {
-    const err = failure.value;
-    if (
-      typeof err === "object" &&
-      err !== null &&
-      "message" in err &&
-      typeof err.message === "string"
-    ) {
-      return err.message;
-    }
-  }
-  return Cause.pretty(exit.cause);
 }
 
 async function resolveProjectForCapture(
@@ -650,7 +634,7 @@ export async function retryCaptureEvent(
     };
   }
 
-  const dispatched = await Effect.runPromiseExit(
+  const dispatched = await runPlainEffect(
     dispatchJob(
       jobTransport,
       "capture.replay",
@@ -663,7 +647,7 @@ export async function retryCaptureEvent(
     ),
   );
 
-  if (Exit.isSuccess(dispatched)) {
+  if (dispatched.ok) {
     return {
       kind: "ok",
       event: claimResult.event,
@@ -671,7 +655,7 @@ export async function retryCaptureEvent(
     };
   }
 
-  const errorMessage = formatDispatchFailure(dispatched);
+  const errorMessage = dispatched.message;
   const reverted = await transitionCaptureEvent(spaceDb, actor, {
     kind: "fail",
     eventId,

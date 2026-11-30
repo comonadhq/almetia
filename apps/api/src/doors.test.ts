@@ -1,4 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { bootSpaceDb, type SpaceDb, spaces } from "@almetia/db";
 import { createInMemoryJobTransport } from "@almetia/jobs";
 import { eq } from "drizzle-orm";
@@ -833,5 +835,13 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       .object({ capture: z.object({ id: z.string() }) })
       .parse(JSON.parse(mcpCaptureBody.result.content[0]?.text ?? "{}"));
     expect(captureDetail.capture.id).toBe(firstBody.captureEventId);
+  });
+
+  test("keeps Effect orchestration out of apps/api/src/services/captures.ts (ADR 0002)", () => {
+    const source = readFileSync(
+      resolve(import.meta.dir, "services/captures.ts"),
+      "utf8",
+    );
+    expect(source).not.toMatch(/from\s+["']effect(?:\/|["'])/);
   });
 });
