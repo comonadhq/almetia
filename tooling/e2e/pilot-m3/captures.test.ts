@@ -2052,4 +2052,64 @@ describe("pilot-m3 B08 Capture Events end-to-end journey", () => {
     expect(finalCapture?.state).toBe("discarded");
     expect(finalCapture?.resultDocumentId).toBeNull();
   });
+
+  test("creates a new Standalone Highlight on an unkeyed request after the earlier Highlight was edited to different text", async () => {
+    const authHeaders = {
+      "content-type": "application/json",
+      authorization: `Bearer ${jwtA}`,
+    };
+    const uniq = Date.now();
+    const textA = `Unkeyed standalone text A ${uniq}`;
+    const textB = `Unkeyed standalone text B ${uniq}`;
+
+    const firstRes = await app.request("/v1/highlights/standalone", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        text: textA,
+        attributedWork: "Enchiridion",
+      }),
+    });
+    expect(firstRes.status).toBe(200);
+    const first = z
+      .object({
+        highlight: z.object({ id: z.uuid(), text: z.string() }),
+        deduplicated: z.boolean(),
+        captureEventId: z.uuid(),
+      })
+      .parse(await firstRes.json());
+    expect(first.deduplicated).toBe(false);
+    expect(first.highlight.text).toBe(textA);
+
+    const updateRes = await app.request("/v1/highlights/standalone", {
+      method: "PATCH",
+      headers: authHeaders,
+      body: JSON.stringify({
+        id: first.highlight.id,
+        text: textB,
+      }),
+    });
+    expect(updateRes.status).toBe(200);
+
+    const secondRes = await app.request("/v1/highlights/standalone", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        text: textA,
+        attributedWork: "Enchiridion",
+      }),
+    });
+    expect(secondRes.status).toBe(200);
+    const second = z
+      .object({
+        highlight: z.object({ id: z.uuid(), text: z.string() }),
+        deduplicated: z.boolean(),
+        captureEventId: z.uuid(),
+      })
+      .parse(await secondRes.json());
+    expect(second.deduplicated).toBe(false);
+    expect(second.highlight.id).not.toBe(first.highlight.id);
+    expect(second.highlight.text).toBe(textA);
+    expect(second.captureEventId).not.toBe(first.captureEventId);
+  });
 });

@@ -2146,7 +2146,7 @@ export const appRouter = createTRPCRouter({
         const { idempotencyKey, ...highlightInput } = input;
         const recorded = await recordCaptureEvent(ctx.spaceDb, actor, {
           provider: "highlight",
-          idempotencyKey: idempotencyKey ?? "",
+          idempotencyKey: idempotencyKey ?? `highlight:${randomUUID()}`,
           payload: { kind: "highlight", ...highlightInput },
         });
         if (recorded.kind === "payload_conflict") {
@@ -2304,7 +2304,8 @@ export const appRouter = createTRPCRouter({
         const { idempotencyKey, ...standaloneInput } = input;
         const recorded = await recordCaptureEvent(ctx.spaceDb, actor, {
           provider: "standalone_highlight",
-          idempotencyKey: idempotencyKey ?? "",
+          idempotencyKey:
+            idempotencyKey ?? `standalone_highlight:${randomUUID()}`,
           payload: { kind: "standalone_highlight", ...standaloneInput },
         });
         if (recorded.kind === "payload_conflict") {
