@@ -1,0 +1,396 @@
+{
+  "version": 1,
+  "change": "b08-s1-capture-events",
+  "base": "ee0dd9210d48ac069a5946b25ba2928ee7fbe178",
+  "scope": [
+    {
+      "path": ".astack/proof/*",
+      "obligation": "B08-IDEM-1"
+    },
+    {
+      "path": "formal/*",
+      "obligation": "B08-IDEM-1"
+    },
+    {
+      "path": "bun.lock",
+      "obligation": "B08-REPLAY-1"
+    },
+    {
+      "path": "package.json",
+      "obligation": "B08-IDEM-1"
+    },
+    {
+      "path": "packages/supabase/supabase/schemas/08_capture_events.sql",
+      "obligation": "B08-RLS-1"
+    },
+    {
+      "path": "packages/supabase/supabase/migrations/20261130060000_capture_events.sql",
+      "obligation": "B08-RLS-1"
+    },
+    {
+      "path": "packages/supabase/supabase/tests/spaces.test.sql",
+      "obligation": "B08-RLS-1"
+    },
+    {
+      "path": "packages/db/src/schema/index.generated.ts",
+      "obligation": "B08-RLS-1"
+    },
+    {
+      "path": "packages/schemas/src/*",
+      "obligation": "B08-IDEM-1"
+    },
+    {
+      "path": "packages/jobs/src/*",
+      "obligation": "B08-REPLAY-1"
+    },
+    {
+      "path": "apps/api/src/auth/jwks.ts",
+      "obligation": "B08-FALLBACK-1"
+    },
+    {
+      "path": "apps/api/src/services/captures.ts",
+      "obligation": "B08-IDEM-1"
+    },
+    {
+      "path": "apps/api/src/services/captures.test.ts",
+      "obligation": "B08-IDEM-1"
+    },
+    {
+      "path": "apps/api/src/services/ingestion.ts",
+      "obligation": "B08-IDEM-1"
+    },
+    {
+      "path": "apps/api/src/trpc/router.ts",
+      "obligation": "B08-FALLBACK-1"
+    },
+    {
+      "path": "apps/api/src/webhooks/resend-inbound.ts",
+      "obligation": "B08-IDEM-1"
+    },
+    {
+      "path": "apps/api/src/doors.test.ts",
+      "obligation": "B08-FALLBACK-1"
+    },
+    {
+      "path": "apps/tasks/package.json",
+      "obligation": "B08-REPLAY-1"
+    },
+    {
+      "path": "apps/tasks/src/trigger/*",
+      "obligation": "B08-REPLAY-1"
+    },
+    {
+      "path": "apps/app/src/lib/api.ts",
+      "obligation": "B08-UI-1"
+    },
+    {
+      "path": "apps/app/src/components/settings/tokens-manager.tsx",
+      "obligation": "B08-UI-1"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/inbox/page.tsx",
+      "obligation": "B08-UI-1"
+    },
+    {
+      "path": "apps/app/src/test/captures-inbox.test.tsx",
+      "obligation": "B08-UI-1"
+    },
+    {
+      "path": "tooling/e2e/pilot-m3/*",
+      "obligation": "B08-IDEM-1"
+    }
+  ],
+  "domain": {
+    "context": "Almetia",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "packages/schemas/src/captures.ts",
+      "symbol": "CaptureEventDetail"
+    },
+    "terms": [
+      "Space",
+      "Document",
+      "Highlight",
+      "Standalone Highlight",
+      "Project",
+      "Project Membership",
+      "Capture Event",
+      "Evergreen Note",
+      "Sync Cursor"
+    ],
+    "invariants": [
+      {
+        "name": "authenticated sessions never mutate capture_events state columns directly and fail with 42501",
+        "modelRef": "ClientNeverMutatesState"
+      },
+      {
+        "name": "completed payload purge clears raw payload only when state is completed and payload_purged_at is set",
+        "modelRef": "PurgeOnlyCompleted"
+      },
+      {
+        "name": "claim-token fencing blocks stale replay workers from overwriting a discarded Capture Event",
+        "modelRef": "FencedWorkerNeverOverwrites"
+      },
+      {
+        "name": "capture retries remain bounded by max_retries and terminal states reject further retries with 409",
+        "modelRef": "RetryWithinBound"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0001-the-tenant-is-the-space-one-per-user.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0005-every-capability-ships-across-trpc-rest-and-mcp-from-one-registry.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0009-each-capture-writes-a-capture-event-first.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0009-each-capture-writes-a-capture-event-first.md",
+        "decision": "D2"
+      }
+    ],
+    "controls": {
+      "matrix": "formal/b08-captures-links.json",
+      "criteria": [
+        "B08-RLS-1",
+        "B08-IDEM-1",
+        "B08-FALLBACK-1",
+        "B08-REPLAY-1",
+        "B08-PURGE-1",
+        "B08-UI-1"
+      ]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "promise-result",
+      "error": "CaptureRecordOutcome | CaptureTransitionOutcome | CaptureRetryOutcome | CaptureDiscardOutcome",
+      "observation": "structural equality of persisted capture_events rows, state transitions, result pointers, and HTTP door responses",
+      "rejection": "payload digest mismatches and terminal retry races map to conflict outcomes (HTTP 409), missing targets to not_found (HTTP 404), and unauthorized SQL writes to Postgres 42501"
+    },
+    "objects": [
+      {
+        "name": "CaptureCreateInput",
+        "link": {
+          "path": "packages/schemas/src/captures.ts",
+          "symbol": "CaptureCreateInput"
+        }
+      },
+      {
+        "name": "CaptureEventId",
+        "link": {
+          "path": "packages/schemas/src/captures.ts",
+          "symbol": "CaptureEventId"
+        }
+      },
+      {
+        "name": "CaptureEventDetail",
+        "link": {
+          "path": "packages/schemas/src/captures.ts",
+          "symbol": "CaptureEventDetail"
+        }
+      },
+      {
+        "name": "CaptureRetryOutcome",
+        "link": {
+          "path": "apps/api/src/services/captures.ts",
+          "symbol": "CaptureRetryOutcome"
+        }
+      },
+      {
+        "name": "CaptureDiscardOutcome",
+        "link": {
+          "path": "apps/api/src/services/captures.ts",
+          "symbol": "CaptureDiscardOutcome"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "recordCaptureEvent",
+        "from": "CaptureCreateInput",
+        "to": "CaptureEventId",
+        "link": {
+          "path": "apps/api/src/services/captures.ts",
+          "symbol": "recordCaptureEvent"
+        },
+        "effects": ["network"]
+      },
+      {
+        "name": "getCaptureEvent",
+        "from": "CaptureEventId",
+        "to": "CaptureEventDetail",
+        "link": {
+          "path": "apps/api/src/services/captures.ts",
+          "symbol": "getCaptureEvent"
+        },
+        "effects": ["network"]
+      },
+      {
+        "name": "retryCaptureEvent",
+        "from": "CaptureEventId",
+        "to": "CaptureRetryOutcome",
+        "link": {
+          "path": "apps/api/src/services/captures.ts",
+          "symbol": "retryCaptureEvent"
+        },
+        "effects": ["network"]
+      },
+      {
+        "name": "discardCaptureEvent",
+        "from": "CaptureEventId",
+        "to": "CaptureDiscardOutcome",
+        "link": {
+          "path": "apps/api/src/services/captures.ts",
+          "symbol": "discardCaptureEvent"
+        },
+        "effects": ["network"]
+      }
+    ],
+    "composites": [
+      {
+        "arrows": ["recordCaptureEvent", "getCaptureEvent"],
+        "op": ">=>"
+      }
+    ],
+    "equality": "structural equality of capture_events state, claim_token fencing, payload digest, result pointers, and 3-door responses",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:captures-rls-42501"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:captures-idempotent"
+      },
+      {
+        "law": "assoc",
+        "status": "witnessed",
+        "witness": "control:captures-fallback"
+      },
+      {
+        "law": "monad-left",
+        "status": "witnessed",
+        "witness": "control:captures-replay-bounds"
+      },
+      {
+        "law": "monad-right",
+        "status": "witnessed",
+        "witness": "control:captures-purge-30d"
+      },
+      {
+        "law": "monad-assoc",
+        "status": "witnessed",
+        "witness": "control:b08-inbox-ui"
+      }
+    ],
+    "typedWitness": "tooling/e2e/pilot-m3/captures-witness.ts"
+  },
+  "abstraction": {
+    "hides": "Postgres column-level INSERT grants, owner-checked security definer transition functions, canonical JSON payload hashing, claim-token lease expiry SQL, and Trigger.dev IDs-only job dispatch",
+    "callersKnow": [
+      "every capture door commits a Capture Event first and returns captureEventId alongside its synchronous result",
+      "duplicate (space_id, provider, idempotency_key) calls return the stored Capture Event on identical digest and 409 on payload mismatch",
+      "saveUrl with projectId requires projects:write, attaches active or archived Projects, and falls back to Inbox or 404 when deleted",
+      "captures.{list,get,retry,discard} work across tRPC, REST, and MCP with claim-token fencing and 30-day completed payload purge"
+    ],
+    "deletionTest": "without the capture_events ledger, owner-checked transition functions, and replay worker, failed link extractions and inbound webhooks vanish silently with no idempotent retry or failed queue UI",
+    "alternatives": [
+      {
+        "name": "grant authenticated full UPDATE on capture_events",
+        "rejectedBecause": "ADR 0009 D1 requires client SQL mutations of state columns to fail 42501 and route through owner-checked transition functions"
+      },
+      {
+        "name": "send raw capture payloads inside Trigger.dev jobs",
+        "rejectedBecause": "ADR 0005 D2 and ADR 0009 D1 require IDs-only job payloads so replay reads state from PostgreSQL with claim-token fencing"
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "apps/api/src/services/captures.ts",
+          "symbol": "recordCaptureEvent"
+        },
+        "modelAction": "RecordCapture"
+      },
+      {
+        "concrete": {
+          "path": "apps/api/src/services/captures.ts",
+          "symbol": "transitionCaptureEvent"
+        },
+        "modelAction": "FailCapture"
+      },
+      {
+        "concrete": {
+          "path": "apps/api/src/services/captures.ts",
+          "symbol": "retryCaptureEvent"
+        },
+        "modelAction": "RetryCapture"
+      },
+      {
+        "concrete": {
+          "path": "apps/api/src/services/captures.ts",
+          "symbol": "discardCaptureEvent"
+        },
+        "modelAction": "DiscardCapture"
+      },
+      {
+        "concrete": {
+          "path": "apps/tasks/src/trigger/captures.ts",
+          "symbol": "executeCaptureReplay"
+        },
+        "modelAction": "WorkerComplete"
+      },
+      {
+        "concrete": {
+          "path": "apps/tasks/src/trigger/captures.ts",
+          "symbol": "executePurgeCompletedCapturePayloads"
+        },
+        "modelAction": "PurgeCompletedPayload"
+      }
+    ],
+    "omitted": [
+      "HTTP transport framing, TLS handshakes, and Svix HMAC cryptographic primitives",
+      "PostgreSQL WAL internals and Trigger.dev queue scheduler implementation"
+    ]
+  },
+  "model": {
+    "module": "formal/B08Captures.tla",
+    "config": "formal/B08Captures.cfg",
+    "dependencies": [],
+    "bounds": [
+      "1 Capture Event lifecycle, at most 2 retries, and 1 claim-token replay fence"
+    ],
+    "fairness": ["weak fairness on Next"],
+    "invariants": [
+      "TypeOK",
+      "ClientNeverMutatesState",
+      "PurgeOnlyCompleted",
+      "FencedWorkerNeverOverwrites",
+      "RetryWithinBound"
+    ],
+    "properties": ["EventuallyTerminal"]
+  },
+  "negative": {
+    "file": "formal/B08Captures.tla",
+    "action": "WorkerComplete",
+    "original": "  /\\ workerClaim = activeClaim",
+    "replacement": "  /\\ workerClaim > 0",
+    "defect": "replay worker completes a Capture Event without verifying its claim token matches activeClaim, overwriting a discarded event",
+    "expect": {
+      "kind": "invariant",
+      "name": "FencedWorkerNeverOverwrites"
+    }
+  },
+  "limits": [
+    "the TLA+ model checks finite single-event state transitions, claim-token fencing, retry bounds, and purge preconditions rather than Postgres MVCC concurrency",
+    "SQL RLS, 42501 column grants, 23503 composite foreign keys, Space delete cascade, and 3-door HTTP parity are verified by pgTAP and live Postgres E2E tests"
+  ]
+}

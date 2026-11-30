@@ -1,0 +1,35 @@
+{
+  "version": 1,
+  "specs": ["formal/b08-captures-contract.md"],
+  "tests": [
+    "tooling/e2e/pilot-m3/captures.test.ts",
+    "apps/app/src/test/captures-inbox.test.tsx"
+  ],
+  "links": [
+    {
+      "criterion": "B08-RLS-1",
+      "controls": ["captures-rls-42501"]
+    },
+    {
+      "criterion": "B08-IDEM-1",
+      "controls": ["captures-idempotent"]
+    },
+    {
+      "criterion": "B08-FALLBACK-1",
+      "controls": ["captures-fallback"]
+    },
+    {
+      "criterion": "B08-REPLAY-1",
+      "controls": ["captures-replay-bounds"]
+    },
+    {
+      "criterion": "B08-PURGE-1",
+      "controls": ["captures-purge-30d"]
+    },
+    {
+      "criterion": "B08-UI-1",
+      "controls": ["b08-inbox-ui"]
+    }
+  ],
+  "exemptions": []
+}
