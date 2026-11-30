@@ -73,6 +73,14 @@ function makeStandaloneHighlight(
   };
 }
 
+function createDeferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
+}
+
 afterEach(() => {
   cleanup();
   globalThis.fetch = ORIGINAL_FETCH;
@@ -613,5 +621,84 @@ describe("B07 portal M2 regression guards", () => {
     expect(
       within(reopenedDialog).getByRole("textbox", { name: "Passage text" }),
     ).toHaveProperty("value", "Saved standalone passage");
+  });
+
+  test("Highlights prevents a late Highlight save from closing another open editor", async () => {
+    const user = userEvent.setup();
+    const hlA = makeStandaloneHighlight(
+      "61000000-0000-4000-8000-000000000001",
+      "Passage Alpha",
+    );
+    const hlB = makeStandaloneHighlight(
+      "61000000-0000-4000-8000-000000000002",
+      "Passage Beta",
+    );
+    const pendingSaveA = createDeferred<Response>();
+
+    let refreshCount = 0;
+    installFetchMock((url) => {
+      if (url.includes("/trpc/highlights.list")) {
+        refreshCount += 1;
+        return trpcOk({ highlights: [hlA, hlB] });
+      }
+      if (url.includes("/trpc/projects.list")) {
+        return trpcOk({ projects: [] });
+      }
+      if (url.includes("/trpc/highlights.updateStandalone")) {
+        return pendingSaveA.promise;
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+
+    const { default: HighlightsPage } =
+      await import("../app/(portal)/highlights/page");
+    render(<HighlightsPage />);
+
+    await screen.findByText("Passage Alpha");
+    const editButtons = screen.getAllByRole("button", { name: "Edit" });
+    const editA = editButtons[0];
+    const editB = editButtons[1];
+    if (editA === undefined || editB === undefined) {
+      throw new Error("Expected both Edit buttons");
+    }
+
+    await user.click(editA);
+    const dialogA = await screen.findByRole("dialog", {
+      name: "Edit Standalone Highlight",
+    });
+    await user.click(
+      within(dialogA).getByRole("button", { name: "Save changes" }),
+    );
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", { name: "Edit Standalone Highlight" }),
+      ).toBeNull();
+    });
+
+    await user.click(editB);
+    const dialogB = await screen.findByRole("dialog", {
+      name: "Edit Standalone Highlight",
+    });
+    const textareaB = within(dialogB).getByRole("textbox", {
+      name: "Passage text",
+    });
+    await user.clear(textareaB);
+    await user.type(textareaB, "Unsaved B draft");
+
+    const beforeResolveRefreshCount = refreshCount;
+    await act(async () => {
+      pendingSaveA.resolve(trpcOk({ highlight: hlA }));
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(refreshCount).toBeGreaterThan(beforeResolveRefreshCount);
+    });
+    const activeDialog = screen.getByRole("dialog", {
+      name: "Edit Standalone Highlight",
+    });
+    expect(
+      within(activeDialog).getByRole("textbox", { name: "Passage text" }),
+    ).toHaveProperty("value", "Unsaved B draft");
   });
 });
