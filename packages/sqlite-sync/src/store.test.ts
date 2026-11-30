@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { openAutoSqlite } from "./driver";
 import type { SyncDeltaPayload } from "./schema";
-import { createLocalSpaceStore } from "./store";
+import { createLocalSpaceStore, markFailed } from "./store";
 
 describe("@almetia/sqlite-sync", () => {
   test("applies monotonic sync_seq deltas idempotently and propagates soft deletes [control:sqlite-sync-idempotent]", async () => {
@@ -116,6 +116,128 @@ describe("@almetia/sqlite-sync", () => {
     expect(store.listOutbox().length).toBe(1);
     store.deleteOutboxItem("ob-1");
     expect(store.listOutbox().length).toBe(0);
+
+    store.close();
+  });
+
+  test("stores Space on outbox items, marks rejected items failed with reason, retries, discards, and filters by Space", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+
+    store.enqueueOutbox(
+      "ob-a-1",
+      "save_url",
+      { url: "https://almetia.com/a" },
+      { spaceId: "space-a", createdAtIso: "2026-11-30T01:00:00.000Z" },
+    );
+    store.enqueueOutbox(
+      "ob-b-1",
+      "save_url",
+      { url: "https://almetia.com/b" },
+      { spaceId: "space-b", createdAtIso: "2026-11-30T01:01:00.000Z" },
+    );
+
+    expect(
+      store.listOutbox({ spaceId: "space-a" }).map((item) => item.id),
+    ).toEqual(["ob-a-1"]);
+    expect(
+      store.listOutbox({ spaceId: "space-b" }).map((item) => item.id),
+    ).toEqual(["ob-b-1"]);
+
+    markFailed(store, "ob-a-1", "HTTP 400: Invalid URL");
+    const failedItems = store.listOutbox({
+      spaceId: "space-a",
+      status: "failed",
+    });
+    expect(failedItems).toEqual([
+      {
+        id: "ob-a-1",
+        space_id: "space-a",
+        kind: "save_url",
+        payload_json: JSON.stringify({ url: "https://almetia.com/a" }),
+        status: "failed",
+        error_reason: "HTTP 400: Invalid URL",
+        attempt_count: 1,
+        next_attempt_at: null,
+        created_at: "2026-11-30T01:00:00.000Z",
+      },
+    ]);
+    expect(store.listOutbox({ spaceId: "space-a", status: "queued" })).toEqual(
+      [],
+    );
+
+    store.retry("ob-a-1");
+    expect(
+      store.listOutbox({ spaceId: "space-a", status: "queued" })[0],
+    ).toMatchObject({
+      id: "ob-a-1",
+      status: "queued",
+      error_reason: null,
+      next_attempt_at: null,
+    });
+
+    store.scheduleRetry(
+      "ob-a-1",
+      "2026-11-30T01:05:00.000Z",
+      "HTTP 503: Unavailable",
+    );
+    expect(
+      store.listOutbox({
+        spaceId: "space-a",
+        status: "queued",
+        dueBeforeIso: "2026-11-30T01:02:00.000Z",
+      }),
+    ).toEqual([]);
+    expect(
+      store
+        .listOutbox({
+          spaceId: "space-a",
+          status: "queued",
+          dueBeforeIso: "2026-11-30T01:05:00.000Z",
+        })
+        .map((item) => item.id),
+    ).toEqual(["ob-a-1"]);
+
+    store.discard("ob-a-1");
+    expect(store.listOutbox({ spaceId: "space-a" })).toEqual([]);
+    expect(store.listOutbox({ spaceId: "space-b" }).length).toBe(1);
+
+    store.close();
+  });
+
+  test("advances tuple (xid, seq) cursor without skipping lower seq at higher xid", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+
+    expect(store.getSyncCursor()).toEqual({ xid: 0, seq: 0 });
+
+    store.applyDelta({
+      cursorXid: 100,
+      cursorSeq: 12,
+      nextCursor: { xid: 100, seq: 12 },
+      hasMore: true,
+      documents: [],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+    });
+    expect(store.getSyncCursor()).toEqual({ xid: 100, seq: 12 });
+
+    store.applyDelta({
+      cursorXid: 101,
+      cursorSeq: 11,
+      nextCursor: { xid: 101, seq: 11 },
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+    });
+    expect(store.getSyncCursor()).toEqual({ xid: 101, seq: 11 });
 
     store.close();
   });
