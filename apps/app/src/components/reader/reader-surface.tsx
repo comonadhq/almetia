@@ -1,0 +1,400 @@
+"use client";
+
+import type {
+  HighlightAnchor,
+  ReaderBlock,
+  ReaderProjection,
+  ReaderTextMatch,
+} from "@almetia/schemas";
+import {
+  Button,
+  Card,
+  CardContent,
+  cn,
+  Field,
+  FieldLabel,
+  Input,
+  Preferences,
+  usePreference,
+} from "@almetia/ui";
+import { Highlighter, X } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  type AnchoredHighlightSpan,
+  buildBlockSegments,
+  mapSelectionToAnchor,
+  resolveRangeOffsetsInProse,
+} from "./reader-anchors";
+import {
+  type ReaderPreferenceSet,
+  readerFontClass,
+  readerFontSizeClass,
+  readerLineHeightClass,
+  readerMeasureClass,
+} from "./reader-preferences";
+
+function ReaderBlockContent({
+  block,
+  highlights,
+  findMatches,
+  activeMatchIndex,
+  focusedHighlightId,
+}: {
+  readonly block: ReaderBlock;
+  readonly highlights: readonly AnchoredHighlightSpan[];
+  readonly findMatches: readonly ReaderTextMatch[];
+  readonly activeMatchIndex: number;
+  readonly focusedHighlightId: string | null;
+}) {
+  const segments = buildBlockSegments(
+    block,
+    highlights,
+    findMatches,
+    activeMatchIndex,
+  );
+
+  return (
+    <>
+      {segments.map((segment) => {
+        const key = `${segment.startOffset}-${segment.endOffset}`;
+        if (segment.findMatchIndex !== null) {
+          return (
+            <mark
+              key={key}
+              data-find-match-index={segment.findMatchIndex}
+              data-highlight-id={segment.highlightId ?? undefined}
+              data-anchor-status={segment.highlightStatus ?? undefined}
+              className={cn(
+                "rounded-xs bg-amber-300/60 px-0.5 text-foreground dark:bg-amber-400/35",
+                segment.isActiveMatch && "bg-amber-400 ring-1 ring-foreground",
+              )}
+            >
+              {segment.text}
+            </mark>
+          );
+        }
+        if (segment.highlightId !== null) {
+          return (
+            <mark
+              key={key}
+              data-highlight-id={segment.highlightId}
+              data-anchor-status={segment.highlightStatus ?? undefined}
+              className={cn(
+                "rounded-xs bg-highlight px-0.5 text-highlight-foreground",
+                focusedHighlightId === segment.highlightId &&
+                  "ring-1 ring-foreground",
+              )}
+            >
+              {segment.text}
+            </mark>
+          );
+        }
+        return <span key={key}>{segment.text}</span>;
+      })}
+    </>
+  );
+}
+
+function ReaderBlockElement({
+  block,
+  highlights,
+  findMatches,
+  activeMatchIndex,
+  focusedHighlightId,
+}: {
+  readonly block: ReaderBlock;
+  readonly highlights: readonly AnchoredHighlightSpan[];
+  readonly findMatches: readonly ReaderTextMatch[];
+  readonly activeMatchIndex: number;
+  readonly focusedHighlightId: string | null;
+}) {
+  const commonProps = {
+    "data-reader-block-id": block.id,
+    "data-block-start": block.startOffset,
+    "data-block-end": block.endOffset,
+  };
+  const content = (
+    <ReaderBlockContent
+      block={block}
+      highlights={highlights}
+      findMatches={findMatches}
+      activeMatchIndex={activeMatchIndex}
+      focusedHighlightId={focusedHighlightId}
+    />
+  );
+
+  switch (block.kind) {
+    case "heading":
+      if (block.level === 1) {
+        return (
+          <h2
+            {...commonProps}
+            className="pt-2 text-2xl font-semibold tracking-tight text-foreground"
+          >
+            {content}
+          </h2>
+        );
+      }
+      if (block.level === 2) {
+        return (
+          <h3
+            {...commonProps}
+            className="pt-2 text-xl font-semibold tracking-tight text-foreground"
+          >
+            {content}
+          </h3>
+        );
+      }
+      return (
+        <h4
+          {...commonProps}
+          className="pt-1 text-lg font-semibold text-foreground"
+        >
+          {content}
+        </h4>
+      );
+    case "blockquote":
+      return (
+        <blockquote
+          {...commonProps}
+          className="rounded-material-base bg-gray-alpha-100 px-4 py-3 text-foreground"
+        >
+          {content}
+        </blockquote>
+      );
+    case "code":
+      return (
+        <pre className="overflow-x-auto rounded-material-base bg-gray-alpha-100 p-4 font-mono text-sm leading-relaxed text-foreground">
+          <code {...commonProps}>{content}</code>
+        </pre>
+      );
+    case "list_item":
+      return (
+        <div className="flex items-baseline gap-2.5 pl-2">
+          <span
+            aria-hidden="true"
+            className="shrink-0 text-sm text-muted-foreground select-none"
+          >
+            {block.ordered ? `${block.orderIndex ?? 1}.` : "•"}
+          </span>
+          <p {...commonProps} className="min-w-0 flex-1">
+            {content}
+          </p>
+        </div>
+      );
+    case "paragraph":
+      return (
+        <p {...commonProps} className="whitespace-pre-wrap">
+          {content}
+        </p>
+      );
+    default: {
+      const exhaustive: never = block.kind;
+      return exhaustive;
+    }
+  }
+}
+
+export function ReaderSurface({
+  snapshotId,
+  projection,
+  preferences,
+  highlightSpans,
+  findMatches,
+  activeMatchIndex,
+  focusedHighlightId,
+  savingSelection,
+  onSaveSelectionHighlight,
+}: {
+  readonly snapshotId: string;
+  readonly projection: ReaderProjection;
+  readonly preferences: ReaderPreferenceSet;
+  readonly highlightSpans: readonly AnchoredHighlightSpan[];
+  readonly findMatches: readonly ReaderTextMatch[];
+  readonly activeMatchIndex: number;
+  readonly focusedHighlightId: string | null;
+  readonly savingSelection: boolean;
+  readonly onSaveSelectionHighlight: (input: {
+    readonly anchor: HighlightAnchor;
+    readonly note?: string;
+  }) => Promise<void>;
+}) {
+  const proseRef = useRef<HTMLDivElement | null>(null);
+  const [pendingAnchor, setPendingAnchor] = useState<HighlightAnchor | null>(
+    null,
+  );
+  const [selectionNote, setSelectionNote] = useState("");
+
+  const { value: fontFamily } = usePreference(preferences.fontFamily);
+  const { value: fontSize } = usePreference(preferences.fontSize);
+  const { value: lineHeight } = usePreference(preferences.lineHeight);
+  const { value: measure } = usePreference(preferences.measure);
+
+  const captureCurrentSelection = useCallback(() => {
+    const proseEl = proseRef.current;
+    if (proseEl === null) return;
+    const selection = window.getSelection();
+    if (
+      selection === null ||
+      selection.rangeCount === 0 ||
+      selection.isCollapsed
+    ) {
+      return;
+    }
+    const range = selection.getRangeAt(0);
+    const offsets = resolveRangeOffsetsInProse(
+      proseEl,
+      range,
+      projection.blocks,
+    );
+    if (offsets === null) {
+      return;
+    }
+    const built = mapSelectionToAnchor({
+      snapshotId,
+      projection,
+      startOffset: offsets.startOffset,
+      endOffset: offsets.endOffset,
+    });
+    if (!built.ok) {
+      return;
+    }
+    setPendingAnchor(built.value);
+  }, [projection, snapshotId]);
+
+  useEffect(() => {
+    const handlePointerOrKeyEnd = () => {
+      captureCurrentSelection();
+    };
+    document.addEventListener("mouseup", handlePointerOrKeyEnd);
+    document.addEventListener("keyup", handlePointerOrKeyEnd);
+    return () => {
+      document.removeEventListener("mouseup", handlePointerOrKeyEnd);
+      document.removeEventListener("keyup", handlePointerOrKeyEnd);
+    };
+  }, [captureCurrentSelection]);
+
+  useEffect(() => {
+    const proseEl = proseRef.current;
+    if (proseEl === null || activeMatchIndex < 0 || findMatches.length === 0) {
+      return;
+    }
+    const matchNode = proseEl.querySelector(
+      `[data-find-match-index="${activeMatchIndex}"]`,
+    );
+    if (
+      matchNode instanceof HTMLElement &&
+      typeof matchNode.scrollIntoView === "function"
+    ) {
+      matchNode.scrollIntoView({ block: "center" });
+    }
+  }, [activeMatchIndex, findMatches.length]);
+
+  useEffect(() => {
+    const proseEl = proseRef.current;
+    if (proseEl === null || focusedHighlightId === null) {
+      return;
+    }
+    const hlNode = proseEl.querySelector(
+      `[data-highlight-id="${focusedHighlightId}"]`,
+    );
+    if (
+      hlNode instanceof HTMLElement &&
+      typeof hlNode.scrollIntoView === "function"
+    ) {
+      hlNode.scrollIntoView({ block: "center" });
+    }
+  }, [focusedHighlightId]);
+
+  async function handleConfirmSelection() {
+    if (pendingAnchor === null) return;
+    const trimmedNote = selectionNote.trim();
+    await onSaveSelectionHighlight({
+      anchor: pendingAnchor,
+      ...(trimmedNote.length > 0 ? { note: trimmedNote } : {}),
+    });
+    setPendingAnchor(null);
+    setSelectionNote("");
+    window.getSelection()?.removeAllRanges();
+  }
+
+  return (
+    <Preferences preferences={preferences.all}>
+      <div className="flex flex-col gap-4">
+        {pendingAnchor !== null ? (
+          <Card data-slot="selection-highlight-popover">
+            <CardContent className="flex flex-col gap-3 pt-4">
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0 flex-1">
+                  <p className="text-xs font-medium text-muted-foreground">
+                    Selected passage
+                  </p>
+                  <blockquote className="mt-1 rounded-material-small bg-highlight px-3 py-2 text-sm text-highlight-foreground">
+                    {pendingAnchor.exact}
+                  </blockquote>
+                </div>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  aria-label="Dismiss selection"
+                  onClick={() => {
+                    setPendingAnchor(null);
+                    setSelectionNote("");
+                  }}
+                >
+                  <X className="size-3.5" aria-hidden="true" />
+                </Button>
+              </div>
+              <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
+                <Field className="min-w-0 flex-1">
+                  <FieldLabel className="sr-only">Selection note</FieldLabel>
+                  <Input
+                    aria-label="Selection note"
+                    value={selectionNote}
+                    onValueChange={setSelectionNote}
+                    placeholder="Optional reflection note..."
+                  />
+                </Field>
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={savingSelection}
+                  onClick={() => void handleConfirmSelection()}
+                >
+                  <Highlighter className="size-3.5" aria-hidden="true" />
+                  <span>
+                    {savingSelection ? "Saving..." : "Highlight selection"}
+                  </span>
+                </Button>
+              </div>
+            </CardContent>
+          </Card>
+        ) : null}
+
+        <div
+          ref={proseRef}
+          data-slot="reader-prose"
+          className={cn(
+            "space-y-4 text-foreground",
+            readerFontClass(fontFamily),
+            readerFontSizeClass(fontSize),
+            readerLineHeightClass(lineHeight),
+            readerMeasureClass(measure),
+          )}
+        >
+          {projection.blocks.map((block) => (
+            <ReaderBlockElement
+              key={block.id}
+              block={block}
+              highlights={highlightSpans}
+              findMatches={findMatches}
+              activeMatchIndex={activeMatchIndex}
+              focusedHighlightId={focusedHighlightId}
+            />
+          ))}
+        </div>
+      </div>
+    </Preferences>
+  );
+}

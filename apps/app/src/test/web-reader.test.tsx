@@ -1,0 +1,441 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { projectMarkdownToReaderText } from "@almetia/schemas";
+import { z } from "zod";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  readTrpcInput,
+  render,
+  screen,
+  testNavigation,
+  trpcOk,
+  userEvent,
+  waitFor,
+} from "./setup";
+
+const ORIGINAL_FETCH = globalThis.fetch;
+const ORIGINAL_SCROLL_TO = window.scrollTo;
+
+const DOC_A_ID = "11111111-1111-4111-8111-111111111111";
+const DOC_B_ID = "22222222-2222-4222-8222-222222222222";
+const SNAP_A_V1 = "33333333-3333-4333-8333-333333333331";
+const SNAP_A_V2 = "33333333-3333-4333-8333-333333333332";
+const SNAP_B = "44444444-4444-4444-8444-444444444444";
+
+const MARKDOWN_A = [
+  "# Systems Memory",
+  "",
+  "Alpha memory shapes daily recall across memory links.",
+  "",
+  "Second paragraph keeps memory durable across devices.",
+].join("\n");
+
+const MARKDOWN_B = [
+  "# Second Document",
+  "",
+  "Fresh essay content for route switch check.",
+].join("\n");
+
+function installFetchMock(
+  handler: (url: string, init?: RequestInit) => Promise<Response> | Response,
+): void {
+  const mocked = async (input: string | URL | Request, init?: RequestInit) => {
+    const url =
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.toString()
+          : input.url;
+    return handler(url, init);
+  };
+  Reflect.set(globalThis, "fetch", mocked);
+}
+
+function setWindowScrollMetrics(metrics: {
+  readonly scrollY: number;
+  readonly scrollHeight: number;
+  readonly innerHeight: number;
+}): void {
+  Object.defineProperty(window, "scrollY", {
+    configurable: true,
+    value: metrics.scrollY,
+  });
+  Object.defineProperty(window, "innerHeight", {
+    configurable: true,
+    value: metrics.innerHeight,
+  });
+  Object.defineProperty(document.documentElement, "scrollHeight", {
+    configurable: true,
+    value: metrics.scrollHeight,
+  });
+}
+
+afterEach(() => {
+  cleanup();
+  globalThis.fetch = ORIGINAL_FETCH;
+  Reflect.set(window, "scrollTo", ORIGINAL_SCROLL_TO);
+  testNavigation.params = {};
+  testNavigation.pathname = "/";
+  testNavigation.pushed = [];
+  window.localStorage.clear();
+});
+
+const { default: DocumentReaderPage } =
+  await import("../app/(portal)/documents/[id]/page");
+
+describe("Web Reader mounted behavior", () => {
+  test("maps selection across split <mark> nodes to an exact HighlightAnchor, rejects outside-prose selection, iterates full-document Find, and renders re-anchor badges [control:reader-anchor-roundtrip] [control:reader-reanchor-states]", async () => {
+    const user = userEvent.setup();
+    const projectionA = projectMarkdownToReaderText(MARKDOWN_A);
+    const existingStart = projectionA.plainText.indexOf("daily recall");
+    const existingEnd = existingStart + "daily recall".length;
+
+    const seenUrls: string[] = [];
+    const createdHighlights: unknown[] = [];
+
+    testNavigation.params = { id: DOC_A_ID };
+    installFetchMock((url, init) => {
+      seenUrls.push(url);
+      if (url.includes("/trpc/documents.get")) {
+        return trpcOk({
+          document: {
+            id: DOC_A_ID,
+            spaceId: "99999999-9999-4999-8999-999999999999",
+            kind: "web",
+            title: "Systems Memory",
+            author: "Ada Lovelace",
+            canonicalUrl: "https://example.com/systems-memory",
+            readingStatus: "inbox",
+            brainStatus: "evergreen",
+            fetchStatus: "ready",
+            readingProgress: 0.25,
+            createdAt: "2026-11-30T10:00:00.000Z",
+            updatedAt: "2026-11-30T10:00:00.000Z",
+          },
+          snapshot: {
+            id: SNAP_A_V2,
+            markdownContent: MARKDOWN_A,
+            sanitizedHtml: "<p>Systems Memory</p>",
+            contentHash: "snap-a-v2-hash",
+            extractedWith: "defuddle",
+            syncSeq: 12,
+            syncXid: 400,
+            capturedAt: "2026-11-30T10:00:00.000Z",
+          },
+          highlights: [
+            {
+              id: "55555555-5555-4555-8555-555555555551",
+              documentId: DOC_A_ID,
+              text: "daily recall",
+              note: null,
+              color: "amber",
+              locationStart: `offset:${existingStart}`,
+              anchor: {
+                snapshotId: SNAP_A_V1,
+                exact: "daily recall",
+                prefix: "Alpha memory shapes ",
+                suffix: " across memory links.",
+                startOffset: Math.max(0, existingStart - 5),
+                endOffset: Math.max(1, existingEnd - 5),
+              },
+              createdAt: "2026-11-30T10:00:00.000Z",
+            },
+            {
+              id: "55555555-5555-4555-8555-555555555552",
+              documentId: DOC_A_ID,
+              text: "removed sentence no longer present",
+              note: null,
+              color: "amber",
+              locationStart: "offset:2",
+              anchor: {
+                snapshotId: SNAP_A_V1,
+                exact: "removed sentence no longer present",
+                prefix: "",
+                suffix: "",
+                startOffset: 2,
+                endOffset: 36,
+              },
+              createdAt: "2026-11-30T10:00:00.000Z",
+            },
+          ],
+          projectIds: [],
+          projects: [],
+        });
+      }
+      if (url.includes("/trpc/projects.list")) {
+        return trpcOk({ projects: [] });
+      }
+      if (url.includes("/trpc/brain.relatedHighlights")) {
+        return trpcOk({ documentId: DOC_A_ID, related: [] });
+      }
+      if (url.includes("/trpc/highlights.create")) {
+        const input = readTrpcInput(url, init);
+        createdHighlights.push(input);
+        return trpcOk({
+          highlight: {
+            id: "55555555-5555-4555-8555-555555555599",
+            documentId: DOC_A_ID,
+            text: "shapes daily recall across",
+            note: "Spans mark boundary",
+            color: "amber",
+            locationStart: "offset:29",
+            anchor: null,
+            createdAt: "2026-11-30T10:05:00.000Z",
+          },
+          deduplicated: false,
+          recallCardCreated: true,
+        });
+      }
+      return trpcOk({});
+    });
+
+    render(<DocumentReaderPage />);
+
+    await waitFor(() => {
+      expect(screen.getByText("Re-anchored")).toBeTruthy();
+      expect(screen.getByText("Unanchored")).toBeTruthy();
+    });
+
+    await user.click(screen.getByRole("button", { name: "Find in Document" }));
+    const findInput = screen.getByRole("textbox", {
+      name: "Search passage text",
+    });
+    await user.type(findInput, "memory");
+
+    await waitFor(() => {
+      expect(screen.getByText("1 / 4")).toBeTruthy();
+    });
+    await user.click(screen.getByRole("button", { name: "Next match" }));
+    expect(screen.getByText("2 / 4")).toBeTruthy();
+
+    const proseEl = document.querySelector('[data-slot="reader-prose"]');
+    expect(proseEl).toBeTruthy();
+    if (!(proseEl instanceof HTMLElement)) return;
+
+    const headerHeading = screen.getByRole("heading", { level: 1 });
+    const outsideRange = document.createRange();
+    outsideRange.selectNodeContents(headerHeading);
+    const selection = window.getSelection();
+    selection?.removeAllRanges();
+    selection?.addRange(outsideRange);
+    fireEvent.mouseUp(proseEl);
+    expect(
+      document.querySelector('[data-slot="selection-highlight-popover"]'),
+    ).toBeNull();
+
+    const block1 = proseEl.querySelector('[data-reader-block-id="block-1"]');
+    expect(block1).toBeTruthy();
+    if (!(block1 instanceof HTMLElement)) return;
+
+    const walker = document.createTreeWalker(block1, NodeFilter.SHOW_TEXT);
+    const textNodes: Text[] = [];
+    let current = walker.nextNode();
+    while (current !== null) {
+      if (current instanceof Text) {
+        textNodes.push(current);
+      }
+      current = walker.nextNode();
+    }
+    expect(textNodes.length).toBeGreaterThanOrEqual(4);
+
+    const startNode = textNodes.find((n) => n.data.includes("shapes "));
+    const endNode = textNodes.find((n) => n.data.includes(" across "));
+    expect(startNode).toBeDefined();
+    expect(endNode).toBeDefined();
+    if (startNode === undefined || endNode === undefined) return;
+
+    const splitRange = document.createRange();
+    splitRange.setStart(startNode, startNode.data.indexOf("shapes "));
+    splitRange.setEnd(
+      endNode,
+      endNode.data.indexOf(" across ") + " across".length,
+    );
+    selection?.removeAllRanges();
+    selection?.addRange(splitRange);
+
+    fireEvent.mouseUp(proseEl);
+
+    await waitFor(() => {
+      expect(
+        document.querySelector('[data-slot="selection-highlight-popover"]'),
+      ).toBeTruthy();
+    });
+
+    const noteField = screen.getByRole("textbox", { name: "Selection note" });
+    await user.type(noteField, "Spans mark boundary");
+    await user.click(
+      screen.getByRole("button", { name: "Highlight selection" }),
+    );
+
+    await waitFor(() => {
+      expect(createdHighlights).toHaveLength(1);
+    });
+
+    const SavedSchema = z.object({
+      documentId: z.string(),
+      text: z.string(),
+      note: z.string().optional(),
+      anchor: z.object({
+        snapshotId: z.string(),
+        exact: z.string(),
+        startOffset: z.number(),
+        endOffset: z.number(),
+      }),
+    });
+    const parsedSaved = SavedSchema.parse(createdHighlights[0]);
+    expect(parsedSaved.anchor.snapshotId).toBe(SNAP_A_V2);
+    expect(parsedSaved.anchor.exact).toBe("shapes daily recall across");
+    expect(
+      projectionA.plainText.slice(
+        parsedSaved.anchor.startOffset,
+        parsedSaved.anchor.endOffset,
+      ),
+    ).toBe(parsedSaved.anchor.exact);
+
+    expect(seenUrls.some((u) => u.includes("/v1/"))).toBe(false);
+  });
+
+  test("restores progress before arming scroll writes, guards short Documents, and cancels timers on route switch [control:b09-trpc-reader]", async () => {
+    const progressWrites: {
+      readonly documentId: string;
+      readonly readingProgress: number;
+    }[] = [];
+    const seenUrls: string[] = [];
+    const scrollCalls: number[] = [];
+
+    Reflect.set(window, "scrollTo", (options?: ScrollToOptions | number) => {
+      if (
+        typeof options === "object" &&
+        options !== null &&
+        typeof options.top === "number"
+      ) {
+        scrollCalls.push(options.top);
+      }
+    });
+
+    setWindowScrollMetrics({
+      scrollY: 0,
+      scrollHeight: 2000,
+      innerHeight: 1000,
+    });
+    testNavigation.params = { id: DOC_A_ID };
+
+    installFetchMock((url, init) => {
+      seenUrls.push(url);
+      if (url.includes("/trpc/documents.get")) {
+        const input = z
+          .object({ documentId: z.string() })
+          .parse(readTrpcInput(url, init));
+        const isDocA = input.documentId === DOC_A_ID;
+        return trpcOk({
+          document: {
+            id: input.documentId,
+            spaceId: "99999999-9999-4999-8999-999999999999",
+            kind: "web",
+            title: isDocA ? "Doc A" : "Doc B",
+            author: null,
+            canonicalUrl: null,
+            readingStatus: "inbox",
+            brainStatus: "none",
+            fetchStatus: "ready",
+            readingProgress: isDocA ? 0.65 : 0.1,
+            createdAt: "2026-11-30T10:00:00.000Z",
+            updatedAt: "2026-11-30T10:00:00.000Z",
+          },
+          snapshot: {
+            id: isDocA ? SNAP_A_V2 : SNAP_B,
+            markdownContent: isDocA ? MARKDOWN_A : MARKDOWN_B,
+            extractedWith: "defuddle",
+            capturedAt: "2026-11-30T10:00:00.000Z",
+          },
+          highlights: [],
+          projectIds: [],
+          projects: [],
+        });
+      }
+      if (url.includes("/trpc/documents.updateProgress")) {
+        const parsed = z
+          .object({ documentId: z.string(), readingProgress: z.number() })
+          .parse(readTrpcInput(url, init));
+        progressWrites.push(parsed);
+        return trpcOk({
+          document: {
+            id: parsed.documentId,
+            readingProgress: parsed.readingProgress,
+            syncSeq: 20,
+            syncXid: 401,
+            updatedAt: "2026-11-30T10:05:00.000Z",
+          },
+        });
+      }
+      if (url.includes("/trpc/projects.list")) {
+        return trpcOk({ projects: [] });
+      }
+      if (url.includes("/trpc/brain.relatedHighlights")) {
+        return trpcOk({ documentId: DOC_A_ID, related: [] });
+      }
+      return trpcOk({});
+    });
+
+    const view = render(<DocumentReaderPage />);
+
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { level: 1 }).textContent).toBe(
+        "Doc A",
+      );
+    });
+
+    await waitFor(() => {
+      expect(scrollCalls).toContain(650);
+    });
+    expect(progressWrites).toHaveLength(0);
+
+    setWindowScrollMetrics({
+      scrollY: 0,
+      scrollHeight: 800,
+      innerHeight: 1000,
+    });
+    fireEvent.scroll(window);
+    await new Promise((resolve) => setTimeout(resolve, 460));
+    expect(progressWrites).toHaveLength(0);
+
+    setWindowScrollMetrics({
+      scrollY: 800,
+      scrollHeight: 2000,
+      innerHeight: 1000,
+    });
+    fireEvent.scroll(window);
+
+    testNavigation.params = { id: DOC_B_ID };
+    await act(async () => {
+      view.rerender(<DocumentReaderPage />);
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { level: 1 }).textContent).toBe(
+        "Doc B",
+      );
+    });
+    await new Promise((resolve) => setTimeout(resolve, 460));
+    expect(progressWrites.some((w) => w.documentId === DOC_A_ID)).toBe(false);
+
+    setWindowScrollMetrics({
+      scrollY: 500,
+      scrollHeight: 2000,
+      innerHeight: 1000,
+    });
+    fireEvent.scroll(window);
+
+    await waitFor(
+      () => {
+        expect(progressWrites).toEqual([
+          { documentId: DOC_B_ID, readingProgress: 0.5 },
+        ]);
+      },
+      { timeout: 1500 },
+    );
+
+    expect(seenUrls.some((u) => u.includes("/v1/"))).toBe(false);
+  });
+});
