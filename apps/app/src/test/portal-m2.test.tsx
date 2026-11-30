@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import {
   act,
   cleanup,
+  readTrpcInput,
   render,
   screen,
   testNavigation,
@@ -339,5 +340,70 @@ describe("B07 portal M2 regression guards", () => {
       expect(passageInput).toHaveProperty("disabled", false);
       expect(passageInput).toHaveProperty("value", "");
     });
+  });
+
+  test("Highlights resolves conflict edit targets directly by highlightId beyond the first 100 rows", async () => {
+    const user = userEvent.setup();
+    const olderHighlight = makeStandaloneHighlight(
+      "40000000-0000-4000-8000-000000000101",
+      "Archived passage number 101",
+    );
+    const newerHighlights = Array.from({ length: 100 }, (_, idx) =>
+      makeStandaloneHighlight(
+        `40000000-0000-4000-8000-${String(idx + 1).padStart(12, "0")}`,
+        `Recent passage ${String(idx + 1)}`,
+      ),
+    );
+
+    installFetchMock((url, init) => {
+      if (url.includes("/trpc/projects.list")) {
+        return trpcOk({ projects: [] });
+      }
+      if (url.includes("/trpc/highlights.createStandalone")) {
+        return trpcConflict(
+          "Duplicate standalone highlight",
+          olderHighlight.id,
+        );
+      }
+      if (url.includes("/trpc/highlights.list")) {
+        const parsed = readTrpcInput(url, init);
+        const targetId =
+          typeof parsed === "object" &&
+          parsed !== null &&
+          "highlightId" in parsed
+            ? parsed.highlightId
+            : undefined;
+        if (targetId === olderHighlight.id) {
+          return trpcOk({ highlights: [olderHighlight] });
+        }
+        return trpcOk({ highlights: newerHighlights });
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+
+    const { default: HighlightsPage } =
+      await import("../app/(portal)/highlights/page");
+    render(<HighlightsPage />);
+
+    await screen.findByText("Recent passage 1");
+
+    await user.type(
+      screen.getByRole("textbox", { name: "Passage text" }),
+      olderHighlight.text,
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Save Standalone Highlight" }),
+    );
+    const editLink = await screen.findByRole("link", {
+      name: "Edit existing Highlight",
+    });
+    await user.click(editLink);
+
+    const dialog = await screen.findByRole("dialog", {
+      name: "Edit Standalone Highlight",
+    });
+    expect(
+      within(dialog).getByRole("textbox", { name: "Passage text" }),
+    ).toHaveProperty("value", "Archived passage number 101");
   });
 });

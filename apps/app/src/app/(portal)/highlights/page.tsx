@@ -792,13 +792,16 @@ export default function HighlightsPage() {
       try {
         const client = createApiClient();
         const res = await listHighlights(client, {
+          highlightId,
           origin: "standalone",
-          limit: 100,
+          limit: 1,
         });
         if (seq !== editLookupSeqRef.current) {
           return;
         }
-        const match = res.highlights.find((item) => item.id === highlightId);
+        const match = res.highlights.find(
+          (item) => item.id === highlightId && item.documentId === null,
+        );
         if (match !== undefined) {
           setEditingHighlight(match);
           setEditDialogOpen(true);

@@ -296,6 +296,15 @@ describe("pilot-m2 B07 Portal M2 end-to-end journey", () => {
       ),
     ).toBe(true);
 
+    const directLookup = await listHighlights(client, {
+      highlightId: standalone.highlight.id,
+      origin: "standalone",
+      limit: 1,
+    });
+    expect(directLookup.highlights.map((item) => item.id)).toEqual([
+      standalone.highlight.id,
+    ]);
+
     const todayRecall = await fetchDailyRecall(client, 5);
     expect(todayRecall.cards.length).toBeGreaterThanOrEqual(1);
 

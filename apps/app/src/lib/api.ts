@@ -712,6 +712,7 @@ export function createHighlight(
 }
 
 export interface HighlightFilter {
+  readonly highlightId?: string;
   readonly documentId?: string;
   readonly origin?: "document" | "standalone";
   readonly provenance?: HighlightProvenance;
@@ -723,6 +724,9 @@ export function listHighlights(
   filter: HighlightFilter = {},
 ): Promise<HighlightListResponse> {
   const input: RouterInputs["highlights"]["list"] = {
+    ...(filter.highlightId !== undefined
+      ? { highlightId: filter.highlightId }
+      : {}),
     ...(filter.documentId !== undefined
       ? { documentId: filter.documentId }
       : {}),

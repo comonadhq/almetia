@@ -297,6 +297,7 @@ const CreateHighlightInputSchema = z.strictObject({
 });
 
 const ListHighlightsInputSchema = z.strictObject({
+  highlightId: z.uuid().optional(),
   documentId: z.uuid().optional(),
   origin: z.enum(["document", "standalone"]).optional(),
   provenance: HighlightProvenanceSchema.optional(),
@@ -1797,6 +1798,9 @@ export const appRouter = createTRPCRouter({
                   eq(highlights.spaceId, ctx.principal.spaceId),
                   isNull(highlights.deletedAt),
                 ];
+                if (input.highlightId !== undefined) {
+                  conditions.push(eq(highlights.id, input.highlightId));
+                }
                 if (input.documentId !== undefined) {
                   conditions.push(eq(highlights.documentId, input.documentId));
                 }
