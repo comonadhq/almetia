@@ -91,9 +91,9 @@ Demo. One Document sits in two Projects, a standalone Highlight sits in a third,
 Proof. `bun run test:e2e:pilot-m2`
 Depends on. M1.
 Blocks.
-- B05 Projects ship with RLS, pgTAP, three doors and search filters (A02, A04). Lane. a. Brief. stub. Ticket. 7.
-- B06 Standalone Highlights and text anchors ship in SQL, doors, sync and search (A10). Lane. a. Depends on. B05. Brief. stub. Ticket. 8.
-- B07 Projects, Highlights and Today screens ship on the kit (A03, A10). Lane. d. Depends on. B06. Brief. stub. Ticket. 9.
+- B05 Projects ship with RLS, pgTAP, three doors and search filters (A02, A04). Lane. a. Brief. B05.md. Ticket. 7.
+- B06 Standalone Highlights and text anchors ship in SQL, doors, sync and search (A10). Lane. a. Depends on. B05. Brief. B06.md. Ticket. 8.
+- B07 Projects, Highlights and Today screens ship on the kit (A03, A10). Lane. d. Depends on. B06. Brief. B07.md. Ticket. 9.
 
 ### M3 Capture into Projects and read offline on a phone
 
