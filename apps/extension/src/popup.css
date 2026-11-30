@@ -1,0 +1,11 @@
+@import "@almetia/ui/styles/globals.css";
+@source "../../../packages/ui/src";
+@source "./";
+
+html,
+body {
+  width: 360px;
+  min-height: 220px;
+  margin: 0;
+  font-family: var(--ds-font-sans);
+}

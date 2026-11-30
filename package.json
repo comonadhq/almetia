@@ -76,6 +76,7 @@
       "next": "16.2.6",
       "oxlint": "1.94.0",
       "papaparse": "5.7.1",
+      "postcss": "8.5.34",
       "postgres": "3.4.9",
       "react": "19.3.0",
       "react-doctor": "0.9.23",
