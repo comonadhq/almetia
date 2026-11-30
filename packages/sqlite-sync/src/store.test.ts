@@ -1,7 +1,94 @@
 import { describe, expect, test } from "bun:test";
+import { z } from "zod";
 import { openAutoSqlite } from "./driver";
 import type { SyncDeltaPayload } from "./schema";
 import { createLocalSpaceStore, markFailed, wipe } from "./store";
+
+const PRE_B02_LEGACY_DDL = `
+create table if not exists documents (
+  id text primary key,
+  space_id text not null,
+  kind text not null,
+  title text not null,
+  author text,
+  canonical_url text,
+  reading_status text not null,
+  brain_status text not null,
+  fetch_status text not null,
+  reading_progress real not null default 0,
+  sync_seq integer not null,
+  updated_at text not null,
+  deleted_at text
+);
+create index if not exists documents_space_seq_idx on documents (space_id, sync_seq);
+
+create table if not exists document_snapshots (
+  id text primary key,
+  space_id text not null,
+  document_id text not null,
+  markdown_content text not null,
+  extracted_with text not null,
+  content_hash text not null,
+  sync_seq integer not null,
+  captured_at text not null,
+  deleted_at text
+);
+
+create table if not exists highlights (
+  id text primary key,
+  space_id text not null,
+  document_id text not null,
+  text text not null,
+  note text,
+  color text,
+  location_start text,
+  content_hash text not null,
+  sync_seq integer not null,
+  updated_at text not null,
+  deleted_at text
+);
+create index if not exists highlights_doc_idx on highlights (document_id);
+
+create table if not exists recall_cards (
+  id text primary key,
+  space_id text not null,
+  highlight_id text,
+  mode text not null,
+  front text not null,
+  back text,
+  due_at text not null,
+  reps integer not null default 0,
+  muted integer not null default 0,
+  sync_seq integer not null,
+  updated_at text not null,
+  deleted_at text
+);
+
+create table if not exists notes (
+  id text primary key,
+  space_id text not null,
+  title text not null,
+  slug text not null,
+  body_markdown text not null,
+  sync_seq integer not null,
+  updated_at text not null,
+  deleted_at text
+);
+
+create table if not exists sync_meta (
+  key text primary key,
+  value text not null
+);
+
+create table if not exists sync_outbox (
+  id text primary key,
+  kind text not null,
+  payload_json text not null,
+  created_at text not null
+);
+`;
+
+const IndexNameRowSchema = z.object({ name: z.string() });
 
 describe("@almetia/sqlite-sync", () => {
   test("applies monotonic sync_seq deltas idempotently and propagates soft deletes [control:sqlite-sync-idempotent]", async () => {
@@ -361,6 +448,71 @@ describe("@almetia/sqlite-sync", () => {
     });
     expect(store.getSyncCursor()).toEqual({ xid: 0, seq: 0 });
     expect(store.getActiveSpaceId()).toBeNull();
+
+    store.close();
+  });
+
+  test("migrates a pre-B02 SQLite schema before creating indexes that reference sync_xid and outbox columns", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    driver.exec(PRE_B02_LEGACY_DDL);
+    driver.run(
+      `insert into documents (
+         id, space_id, kind, title, author, canonical_url,
+         reading_status, brain_status, fetch_status, reading_progress,
+         sync_seq, updated_at, deleted_at
+       ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        "legacy-doc-1",
+        "space-legacy",
+        "web",
+        "Legacy Article",
+        null,
+        "https://almetia.com/legacy",
+        "inbox",
+        "none",
+        "ready",
+        0,
+        4,
+        "2026-11-29T00:00:00.000Z",
+        null,
+      ],
+    );
+    driver.run(
+      `insert into sync_outbox (id, kind, payload_json, created_at)
+       values (?, ?, ?, ?)`,
+      [
+        "legacy-ob-1",
+        "save_url",
+        JSON.stringify({ url: "https://almetia.com/queued" }),
+        "2026-11-29T00:01:00.000Z",
+      ],
+    );
+
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+
+    const indexNames = driver
+      .all("select name from sqlite_master where type = 'index'")
+      .map((row) => IndexNameRowSchema.parse(row).name);
+    expect(indexNames).toContain("documents_space_xid_seq_idx");
+    expect(indexNames).toContain("sync_outbox_space_status_idx");
+
+    expect(store.listDocuments().map((doc) => doc.id)).toEqual([
+      "legacy-doc-1",
+    ]);
+    expect(store.listOutbox({ status: "queued" })).toEqual([
+      {
+        id: "legacy-ob-1",
+        space_id: "",
+        kind: "save_url",
+        payload_json: JSON.stringify({ url: "https://almetia.com/queued" }),
+        status: "queued",
+        error_reason: null,
+        attempt_count: 0,
+        next_attempt_at: null,
+        created_at: "2026-11-29T00:01:00.000Z",
+      },
+    ]);
 
     store.close();
   });

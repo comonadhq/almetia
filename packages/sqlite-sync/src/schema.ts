@@ -187,7 +187,7 @@ export const SyncDeltaPayloadSchema = z.object({
 export type SyncDeltaPayload = z.input<typeof SyncDeltaPayloadSchema>;
 export type ParsedSyncDeltaPayload = z.infer<typeof SyncDeltaPayloadSchema>;
 
-export const LOCAL_SQLITE_DDL = `
+export const LOCAL_SQLITE_TABLES_DDL = `
 create table if not exists documents (
   id text primary key,
   space_id text not null,
@@ -204,8 +204,6 @@ create table if not exists documents (
   updated_at text not null,
   deleted_at text
 );
-create index if not exists documents_space_seq_idx on documents (space_id, sync_seq);
-create index if not exists documents_space_xid_seq_idx on documents (space_id, sync_xid, sync_seq);
 
 create table if not exists document_snapshots (
   id text primary key,
@@ -234,7 +232,6 @@ create table if not exists highlights (
   updated_at text not null,
   deleted_at text
 );
-create index if not exists highlights_doc_idx on highlights (document_id);
 
 create table if not exists recall_cards (
   id text primary key,
@@ -280,5 +277,13 @@ create table if not exists sync_outbox (
   next_attempt_at text,
   created_at text not null
 );
+`;
+
+export const LOCAL_SQLITE_INDEXES_DDL = `
+create index if not exists documents_space_seq_idx on documents (space_id, sync_seq);
+create index if not exists documents_space_xid_seq_idx on documents (space_id, sync_xid, sync_seq);
+create index if not exists highlights_doc_idx on highlights (document_id);
 create index if not exists sync_outbox_space_status_idx on sync_outbox (space_id, status, created_at);
 `;
+
+export const LOCAL_SQLITE_DDL = `${LOCAL_SQLITE_TABLES_DDL}\n${LOCAL_SQLITE_INDEXES_DDL}`;

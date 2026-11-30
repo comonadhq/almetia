@@ -1,7 +1,8 @@
 import { z } from "zod";
 import type { SqliteDriver, SqliteParam } from "./expo-driver";
 import {
-  LOCAL_SQLITE_DDL,
+  LOCAL_SQLITE_INDEXES_DDL,
+  LOCAL_SQLITE_TABLES_DDL,
   type OutboxStatus,
   OutboxStatusSchema,
   type SyncCursor,
@@ -213,7 +214,7 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
   }
 
   function initSchema(): void {
-    driver.exec(LOCAL_SQLITE_DDL);
+    driver.exec(LOCAL_SQLITE_TABLES_DDL);
     for (const table of SYNCED_TABLES) {
       const cols = readTableColumns(table);
       if (!cols.has("sync_xid")) {
@@ -230,6 +231,7 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
         );
       }
     }
+    driver.exec(LOCAL_SQLITE_INDEXES_DDL);
   }
 
   function readMetaNumber(key: string): number {
