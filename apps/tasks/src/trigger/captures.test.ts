@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   bootSpaceDb,
   captureEvents,
@@ -13,6 +13,7 @@ import {
   withSpaceTransaction,
 } from "@almetia/db";
 import { IngestionError, WebFetchService } from "@almetia/domain-ingestion";
+import { contentHashMaterial } from "@almetia/schemas";
 import { eq, sql } from "drizzle-orm";
 import { Layer } from "effect";
 import {
@@ -624,5 +625,117 @@ describe("apps/tasks capture replay, URL status sync, and 30-day purge", () => {
       .limit(1);
     expect(eventAfter?.state).toBe("failed");
     expect(eventAfter?.errorCode).toBe("invalid_anchor");
+  });
+
+  test("preserves target_conflict on conflicting Standalone Highlight replay while deduplicating exact matches", async () => {
+    const conflictClaim = randomUUID();
+    const dupClaim = randomUUID();
+    const sharedText = `Standalone conflict replay passage ${Date.now()}.`;
+
+    const seeded = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const hash = createHash("sha256")
+          .update(
+            contentHashMaterial({ kind: "standalone" }, sharedText),
+            "utf8",
+          )
+          .digest("hex");
+        const [existing] = await tx
+          .insert(highlights)
+          .values({
+            spaceId,
+            documentId: null,
+            text: sharedText,
+            note: "Original reflection",
+            color: null,
+            provenance: "verified",
+            attributedTo: "Seneca",
+            attributedWork: "Letters",
+            attributedUrl: null,
+            attributedLocator: null,
+            contentHash: hash,
+          })
+          .returning({ id: highlights.id });
+        if (existing === undefined) {
+          throw new Error("Failed to seed standalone highlight");
+        }
+
+        const conflictPayload = {
+          text: sharedText,
+          note: "Different conflicting reflection",
+          provenance: "verified",
+          attributedTo: "Epictetus",
+          attributedWork: "Enchiridion",
+        };
+        const res1 = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'standalone_highlight', ${`sh-conflict-${Date.now()}`}, 'dsh1', ${JSON.stringify(conflictPayload)}::jsonb)
+          returning id::text as id
+        `);
+        const conflictEventId = String(Array.from(res1)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${conflictEventId}::uuid, ${conflictClaim}::uuid, 300)
+        `);
+
+        const dupPayload = {
+          text: sharedText,
+          note: "Original reflection",
+          provenance: "verified",
+          attributedTo: "Seneca",
+          attributedWork: "Letters",
+        };
+        const res2 = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'standalone_highlight', ${`sh-dup-${Date.now()}`}, 'dsh2', ${JSON.stringify(dupPayload)}::jsonb)
+          returning id::text as id
+        `);
+        const dupEventId = String(Array.from(res2)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${dupEventId}::uuid, ${dupClaim}::uuid, 300)
+        `);
+        return { existingId: existing.id, conflictEventId, dupEventId };
+      },
+    );
+
+    const conflictResult = await executeCaptureReplay(
+      {
+        spaceId,
+        captureEventId: seeded.conflictEventId,
+        claimToken: conflictClaim,
+      },
+      { spaceDb },
+    );
+    expect(conflictResult.outcome).toBe("failed");
+    if (conflictResult.outcome === "failed") {
+      expect(conflictResult.errorCode).toBe("target_conflict");
+    }
+
+    const [conflictRow] = await spaceDb.db
+      .select({
+        state: captureEvents.state,
+        errorCode: captureEvents.errorCode,
+        resultHighlightId: captureEvents.resultHighlightId,
+      })
+      .from(captureEvents)
+      .where(eq(captureEvents.id, seeded.conflictEventId))
+      .limit(1);
+    expect(conflictRow?.state).toBe("failed");
+    expect(conflictRow?.errorCode).toBe("target_conflict");
+    expect(conflictRow?.resultHighlightId).toBeNull();
+
+    const dupResult = await executeCaptureReplay(
+      {
+        spaceId,
+        captureEventId: seeded.dupEventId,
+        claimToken: dupClaim,
+      },
+      { spaceDb },
+    );
+    expect(dupResult.outcome).toBe("completed");
+    if (dupResult.outcome === "completed") {
+      expect(dupResult.resultHighlightId).toBe(seeded.existingId);
+    }
   });
 });

@@ -44,6 +44,8 @@ import {
   contentHashMaterial,
   DEFAULT_CAPTURE_PURGE_DAYS,
   HighlightAnchorSchema,
+  type PreparedHighlight,
+  prepareHighlight,
   StandaloneHighlightCreateInputSchema,
   TriageStateSchema,
 } from "@almetia/schemas";
@@ -240,6 +242,22 @@ class CaptureReplayRejectedError extends Error {
     this.name = "CaptureReplayRejectedError";
     this.errorCode = errorCode;
   }
+}
+
+function matchesStandaloneReplayPayload(
+  existing: typeof highlights.$inferSelect,
+  prepared: PreparedHighlight,
+): boolean {
+  return (
+    existing.text === prepared.text &&
+    existing.note === prepared.note &&
+    existing.color === prepared.color &&
+    existing.provenance === prepared.originColumns.provenance &&
+    existing.attributedTo === prepared.originColumns.attributedTo &&
+    existing.attributedWork === prepared.originColumns.attributedWork &&
+    existing.attributedUrl === prepared.originColumns.attributedUrl &&
+    existing.attributedLocator === prepared.originColumns.attributedLocator
+  );
 }
 
 function resolveReplayAiLayer(): Layer.Layer<AiService> {
@@ -1088,51 +1106,75 @@ export async function executeCaptureReplay(
 
     if (provider === "standalone_highlight") {
       const standalone = StandaloneHighlightPayloadSchema.parse(loaded.payload);
+      const prepared = prepareHighlight({
+        kind: "standalone",
+        text: standalone.text,
+        note: standalone.note,
+        color: standalone.color,
+        provenance: standalone.provenance,
+        attribution: {
+          attributedTo: standalone.attributedTo,
+          attributedWork: standalone.attributedWork,
+          attributedUrl: standalone.attributedUrl,
+          attributedLocator: standalone.attributedLocator,
+        },
+      });
       return await withSpaceTransaction(
         deps.spaceDb,
         { userId: ownerId, role: "authenticated" },
         async (tx) => {
           const hash = createHash("sha256")
-            .update(
-              contentHashMaterial({ kind: "standalone" }, standalone.text),
-              "utf8",
-            )
+            .update(prepared.hashMaterial, "utf8")
             .digest("hex");
           const inserted = await tx
             .insert(highlights)
             .values({
               spaceId: payload.spaceId,
               documentId: null,
-              text: standalone.text,
-              note: standalone.note ?? null,
-              color: standalone.color ?? null,
-              provenance: standalone.provenance,
-              attributedTo: standalone.attributedTo ?? null,
-              attributedWork: standalone.attributedWork ?? null,
-              attributedUrl: standalone.attributedUrl ?? null,
-              attributedLocator: standalone.attributedLocator ?? null,
+              text: prepared.text,
+              note: prepared.note,
+              color: prepared.color,
+              provenance: prepared.originColumns.provenance,
+              attributedTo: prepared.originColumns.attributedTo,
+              attributedWork: prepared.originColumns.attributedWork,
+              attributedUrl: prepared.originColumns.attributedUrl,
+              attributedLocator: prepared.originColumns.attributedLocator,
               contentHash: hash,
             })
             .onConflictDoNothing()
             .returning({ id: highlights.id });
-          const resultId =
-            inserted[0]?.id ??
-            (
-              await tx
-                .select({ id: highlights.id })
-                .from(highlights)
-                .where(
-                  and(
-                    eq(highlights.spaceId, payload.spaceId),
-                    isNull(highlights.documentId),
-                    isNull(highlights.convertedFromDocumentId),
-                    eq(highlights.contentHash, hash),
-                    isNull(highlights.deletedAt),
-                  ),
-                )
-                .limit(1)
-            )[0]?.id ??
-            null;
+
+          let resultId: string;
+          if (inserted[0] !== undefined) {
+            resultId = inserted[0].id;
+          } else {
+            const existingRows = await tx
+              .select()
+              .from(highlights)
+              .where(
+                and(
+                  eq(highlights.spaceId, payload.spaceId),
+                  isNull(highlights.documentId),
+                  isNull(highlights.convertedFromDocumentId),
+                  eq(highlights.contentHash, hash),
+                  isNull(highlights.deletedAt),
+                ),
+              )
+              .limit(1);
+            const existing = existingRows[0];
+            if (existing === undefined) {
+              throw new Error(
+                "Standalone Highlight insert conflict did not resolve row",
+              );
+            }
+            if (!matchesStandaloneReplayPayload(existing, prepared)) {
+              throw new CaptureReplayRejectedError(
+                "target_conflict",
+                "Standalone Highlight text already exists with different metadata",
+              );
+            }
+            resultId = existing.id;
+          }
           const ok = await finishCaptureComplete(tx, {
             spaceId: payload.spaceId,
             eventId: payload.captureEventId,
