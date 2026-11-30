@@ -1,6 +1,6 @@
 begin;
 
-select plan(57);
+select plan(60);
 
 -- [control:pgtap-space-isolation] [criterion:RLS-1]
 -- 1. All 12 public tables enforce FORCE ROW LEVEL SECURITY.
@@ -187,8 +187,8 @@ begin
     values (hl_id, alice_space, doc_id, 'Tell me, Muse, of the man of many turns', 'hash-hl-1');
   insert into public.recall_cards (id, space_id, highlight_id, mode, front)
     values (card_id, alice_space, hl_id, 'passive_resurface', 'Tell me, Muse');
-  insert into public.review_logs (space_id, card_id, rating)
-    values (alice_space, card_id, 3);
+  insert into public.review_logs (space_id, card_id, client_event_id, rating, client_reviewed_at)
+    values (alice_space, card_id, 'aaaaaaaa-0006-4000-8000-000000000006', 3, '2026-11-29T12:00:00Z');
   insert into public.knowledge_links (space_id, from_type, from_id, to_type, to_id, relation)
     values (alice_space, 'note', note_id, 'highlight', hl_id, 'backlink');
   insert into public.chunks (space_id, document_id, highlight_id, content)
@@ -310,7 +310,7 @@ select set_config('request.jwt.claims', '{"sub":"22222222-2222-4222-8222-2222222
 set local role authenticated;
 
 select lives_ok(
-  $$insert into public.documents (space_id, kind, title) values ((select bob_space from _probe_ids), 'web', 'Bob Article')$$,
+  $$insert into public.documents (id, space_id, kind, title) values ('bbbbbbbb-0002-4000-8000-000000000002', (select bob_space from _probe_ids), 'web', 'Bob Article')$$,
   'Bob can insert into his own Space'
 );
 
@@ -423,6 +423,42 @@ select is(
   (select sync_xid from public.knowledge_links where from_id = 'aaaaaaaa-0003-4000-8000-000000000003'),
   pg_current_xact_id()::text::bigint,
   'knowledge_links update bumps sync_xid to current transaction id'
+);
+
+select throws_ok(
+  $$insert into public.review_logs (space_id, card_id, client_event_id, rating)
+    values ((select alice_space from _probe_ids), 'aaaaaaaa-0005-4000-8000-000000000005', 'aaaaaaaa-0006-4000-8000-000000000006', 4)$$,
+  '23505',
+  null,
+  'duplicate (space_id, client_event_id) on review_logs fails with unique_violation'
+);
+
+select lives_ok(
+  $$insert into public.review_logs (space_id, card_id, rating)
+    values ((select alice_space from _probe_ids), 'aaaaaaaa-0005-4000-8000-000000000005', 4)$$,
+  'review_logs accepts another review with default client_event_id'
+);
+
+reset role;
+select set_config('request.jwt.claim.sub', '22222222-2222-4222-8222-222222222222', true);
+select set_config('request.jwt.claims', '{"sub":"22222222-2222-4222-8222-222222222222","role":"authenticated"}', true);
+set local role authenticated;
+
+select lives_ok(
+  $$
+  do $bob$
+  declare
+    b_space uuid := (select bob_space from _probe_ids);
+  begin
+    insert into public.highlights (id, space_id, document_id, text, content_hash)
+      values ('bbbbbbbb-0004-4000-8000-000000000004', b_space, 'bbbbbbbb-0002-4000-8000-000000000002', 'Bob quote', 'bob-hash-1');
+    insert into public.recall_cards (id, space_id, highlight_id, mode, front)
+      values ('bbbbbbbb-0005-4000-8000-000000000005', b_space, 'bbbbbbbb-0004-4000-8000-000000000004', 'passive_resurface', 'Bob quote');
+    insert into public.review_logs (space_id, card_id, client_event_id, rating)
+      values (b_space, 'bbbbbbbb-0005-4000-8000-000000000005', 'aaaaaaaa-0006-4000-8000-000000000006', 3);
+  end $bob$;
+  $$,
+  'another Space can reuse the same client_event_id on review_logs'
 );
 
 select * from finish();

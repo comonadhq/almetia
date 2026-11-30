@@ -182,8 +182,10 @@ create table public.review_logs (
   id uuid not null default gen_random_uuid(),
   space_id uuid not null,
   card_id uuid not null,
+  client_event_id uuid not null default gen_random_uuid(),
   rating smallint not null,
   reviewed_at timestamptz not null default now(),
+  client_reviewed_at timestamptz,
   elapsed_days integer not null default 0,
   scheduled_days integer not null default 0,
   review_duration_ms integer,
@@ -196,6 +198,7 @@ create table public.review_logs (
   constraint review_logs_rating_check check (rating between 1 and 4)
 );
 
+create unique index review_logs_space_event_uidx on public.review_logs (space_id, client_event_id);
 create index review_logs_space_card_idx on public.review_logs (space_id, card_id, reviewed_at desc);
 create index review_logs_space_sync_idx on public.review_logs (space_id, sync_seq);
 create index review_logs_space_sync_xid_idx on public.review_logs (space_id, sync_xid, sync_seq);

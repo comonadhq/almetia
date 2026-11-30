@@ -1,7 +1,13 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { eq, sql } from "drizzle-orm";
 import { bootSpaceDb, type SpaceDb, withSpaceTransaction } from "./client";
-import { documents, spaces } from "./schema/index.generated";
+import {
+  documents,
+  highlights,
+  recallCards,
+  reviewLogs,
+  spaces,
+} from "./schema/index.generated";
 
 const DB_URL =
   process.env.ALMETIA_TEST_DATABASE_URL ??
@@ -159,5 +165,85 @@ describe("withSpaceTransaction", () => {
     if (updated === undefined) return;
     expect(updated.syncXid).toBeGreaterThan(inserted.syncXid);
     expect(updated.syncSeq).toBeGreaterThan(inserted.syncSeq);
+  });
+
+  test("enforces unique (space_id, client_event_id) on reviewLogs via derived schema", async () => {
+    const eventId = "cccc1111-1111-4111-8111-111111111111";
+    const clientReviewedAt = new Date("2026-11-29T12:00:00.000Z");
+
+    const cardId = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_A, role: "authenticated" },
+      async (tx) => {
+        const [doc] = await tx
+          .insert(documents)
+          .values({
+            spaceId: spaceAId,
+            kind: "web",
+            title: "Review Event Id Doc",
+            readingStatus: "archived",
+            brainStatus: "evergreen",
+            fetchStatus: "ready",
+          })
+          .returning({ id: documents.id });
+        if (doc === undefined) throw new Error("Expected document row");
+
+        const [hl] = await tx
+          .insert(highlights)
+          .values({
+            spaceId: spaceAId,
+            documentId: doc.id,
+            text: "Review Event Id Highlight",
+            contentHash: "hash-review-event-id-1",
+          })
+          .returning({ id: highlights.id });
+        if (hl === undefined) throw new Error("Expected highlight row");
+
+        const [card] = await tx
+          .insert(recallCards)
+          .values({
+            spaceId: spaceAId,
+            highlightId: hl.id,
+            mode: "passive_resurface",
+            front: "Review Event Id Highlight",
+          })
+          .returning({ id: recallCards.id });
+        if (card === undefined) throw new Error("Expected recall card row");
+
+        const [log] = await tx
+          .insert(reviewLogs)
+          .values({
+            spaceId: spaceAId,
+            cardId: card.id,
+            clientEventId: eventId,
+            rating: 3,
+            clientReviewedAt,
+          })
+          .returning({
+            clientEventId: reviewLogs.clientEventId,
+            clientReviewedAt: reviewLogs.clientReviewedAt,
+          });
+        expect(log?.clientEventId).toBe(eventId);
+        expect(log?.clientReviewedAt?.toISOString()).toBe(
+          clientReviewedAt.toISOString(),
+        );
+        return card.id;
+      },
+    );
+
+    await expect(
+      withSpaceTransaction(
+        spaceDb,
+        { userId: USER_A, role: "authenticated" },
+        async (tx) => {
+          await tx.insert(reviewLogs).values({
+            spaceId: spaceAId,
+            cardId,
+            clientEventId: eventId,
+            rating: 4,
+          });
+        },
+      ),
+    ).rejects.toThrow();
   });
 });
