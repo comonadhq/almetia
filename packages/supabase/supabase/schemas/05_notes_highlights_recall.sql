@@ -186,6 +186,7 @@ create table public.review_logs (
   rating smallint not null,
   reviewed_at timestamptz not null default now(),
   client_reviewed_at timestamptz,
+  result_snapshot jsonb,
   elapsed_days integer not null default 0,
   scheduled_days integer not null default 0,
   review_duration_ms integer,

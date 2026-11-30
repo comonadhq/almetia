@@ -522,6 +522,26 @@ describe("apps/api recall, highlights, notes, and hybrid brain search doors", ()
       new Date(newerTime).getTime(),
     );
 
+    const lateReplay = await app.request("/v1/recall/review", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt2}`,
+      },
+      body: JSON.stringify({
+        cardId: cardA,
+        rating: 3,
+        eventId: event1,
+        reviewedAt: newerTime,
+      }),
+    });
+    expect(lateReplay.status).toBe(200);
+    const lateReplayBody = ReviewResponseSchema.parse(await lateReplay.json());
+    expect(lateReplayBody.reviewLogId).toBe(firstBody.reviewLogId);
+    expect(lateReplayBody.deduplicated).toBe(true);
+    expect(lateReplayBody.card.reps).toBe(firstBody.card.reps);
+    expect(lateReplayBody.card.dueAt).toBe(firstBody.card.dueAt);
+
     const legacy = await app.request("/v1/recall/review", {
       method: "POST",
       headers: {

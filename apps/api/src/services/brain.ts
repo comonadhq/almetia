@@ -32,6 +32,19 @@ import type {
 } from "@almetia/schemas";
 import { and, desc, eq, isNull } from "drizzle-orm";
 import { Data, Effect, type Layer } from "effect";
+import { z } from "zod";
+
+const StoredReviewCardSchema = z.object({
+  id: z.string(),
+  mode: z.enum(["passive_resurface", "cloze", "qa"]),
+  dueAt: z.string(),
+  stability: z.number(),
+  difficulty: z.number(),
+  scheduledDays: z.number(),
+  reps: z.number(),
+  lapses: z.number(),
+  state: z.number(),
+});
 
 export type { ReviewInput };
 
@@ -400,8 +413,32 @@ export async function getDailyRecallQueue(
   }));
 }
 
-function buildReviewResult(
-  card: {
+function serializeCardResult(card: {
+  readonly id: string;
+  readonly mode: RecallMode;
+  readonly dueAt: Date;
+  readonly stability: number;
+  readonly difficulty: number;
+  readonly scheduledDays: number;
+  readonly reps: number;
+  readonly lapses: number;
+  readonly state: number;
+}): ReviewResult["card"] {
+  return {
+    id: card.id,
+    mode: card.mode,
+    dueAt: card.dueAt.toISOString(),
+    stability: card.stability,
+    difficulty: card.difficulty,
+    scheduledDays: card.scheduledDays,
+    reps: card.reps,
+    lapses: card.lapses,
+    state: card.state,
+  };
+}
+
+function resolveReplayCard(
+  fallback: {
     readonly id: string;
     readonly mode: RecallMode;
     readonly dueAt: Date;
@@ -412,22 +449,23 @@ function buildReviewResult(
     readonly lapses: number;
     readonly state: number;
   },
+  storedSnapshot: Record<string, unknown> | null,
+): ReviewResult["card"] {
+  const parsed = StoredReviewCardSchema.safeParse(storedSnapshot);
+  if (parsed.success) {
+    return parsed.data;
+  }
+  return serializeCardResult(fallback);
+}
+
+function buildReviewResult(
+  card: ReviewResult["card"],
   reviewLogId: string,
   eventId: string,
   deduplicated: boolean,
 ): ReviewResult {
   return {
-    card: {
-      id: card.id,
-      mode: card.mode,
-      dueAt: card.dueAt.toISOString(),
-      stability: card.stability,
-      difficulty: card.difficulty,
-      scheduledDays: card.scheduledDays,
-      reps: card.reps,
-      lapses: card.lapses,
-      state: card.state,
-    },
+    card,
     reviewLogId,
     eventId,
     deduplicated,
@@ -472,6 +510,7 @@ export async function submitRecallReview(
         cardId: reviewLogs.cardId,
         rating: reviewLogs.rating,
         clientEventId: reviewLogs.clientEventId,
+        resultSnapshot: reviewLogs.resultSnapshot,
       })
       .from(reviewLogs)
       .where(
@@ -490,17 +529,20 @@ export async function submitRecallReview(
         return {
           kind: "ok",
           value: buildReviewResult(
-            {
-              id: existing.id,
-              mode: existingMode,
-              dueAt: existing.dueAt,
-              stability: existing.stability,
-              difficulty: existing.difficulty,
-              scheduledDays: existing.scheduledDays,
-              reps: existing.reps,
-              lapses: existing.lapses,
-              state: existing.state,
-            },
+            resolveReplayCard(
+              {
+                id: existing.id,
+                mode: existingMode,
+                dueAt: existing.dueAt,
+                stability: existing.stability,
+                difficulty: existing.difficulty,
+                scheduledDays: existing.scheduledDays,
+                reps: existing.reps,
+                lapses: existing.lapses,
+                state: existing.state,
+              },
+              existingLog.resultSnapshot,
+            ),
             existingLog.id,
             existingLog.clientEventId,
             true,
@@ -561,6 +603,7 @@ export async function submitRecallReview(
   };
 
   const scheduled = scheduleRecallCard(state, input.rating, clamped.reviewedAt);
+  const nextCardSnapshot = serializeCardResult(scheduled.nextCard);
 
   const insertedLogs = await tx
     .insert(reviewLogs)
@@ -571,6 +614,7 @@ export async function submitRecallReview(
       rating: scheduled.reviewLog.rating,
       reviewedAt: scheduled.reviewLog.reviewedAt,
       clientReviewedAt: clamped.clientReviewedAt,
+      resultSnapshot: nextCardSnapshot,
       elapsedDays: scheduled.reviewLog.elapsedDays,
       scheduledDays: scheduled.reviewLog.scheduledDays,
       reviewDurationMs: input.reviewDurationMs ?? null,
@@ -591,6 +635,7 @@ export async function submitRecallReview(
         cardId: reviewLogs.cardId,
         rating: reviewLogs.rating,
         clientEventId: reviewLogs.clientEventId,
+        resultSnapshot: reviewLogs.resultSnapshot,
       })
       .from(reviewLogs)
       .where(
@@ -609,17 +654,20 @@ export async function submitRecallReview(
       return {
         kind: "ok",
         value: buildReviewResult(
-          {
-            id: existing.id,
-            mode: existingMode,
-            dueAt: existing.dueAt,
-            stability: existing.stability,
-            difficulty: existing.difficulty,
-            scheduledDays: existing.scheduledDays,
-            reps: existing.reps,
-            lapses: existing.lapses,
-            state: existing.state,
-          },
+          resolveReplayCard(
+            {
+              id: existing.id,
+              mode: existingMode,
+              dueAt: existing.dueAt,
+              stability: existing.stability,
+              difficulty: existing.difficulty,
+              scheduledDays: existing.scheduledDays,
+              reps: existing.reps,
+              lapses: existing.lapses,
+              state: existing.state,
+            },
+            racedLog.resultSnapshot,
+          ),
           racedLog.id,
           racedLog.clientEventId,
           true,
@@ -658,7 +706,7 @@ export async function submitRecallReview(
   return {
     kind: "ok",
     value: buildReviewResult(
-      scheduled.nextCard,
+      nextCardSnapshot,
       insertedLog.id,
       insertedLog.clientEventId,
       false,
