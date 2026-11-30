@@ -17,7 +17,7 @@ import {
   withSpaceTransaction,
 } from "@almetia/db";
 import { IngestionError, WebFetchService } from "@almetia/domain-ingestion";
-import { contentHashMaterial } from "@almetia/schemas";
+import { contentHashMaterial, prepareHighlight } from "@almetia/schemas";
 import { eq, sql } from "drizzle-orm";
 import { Layer } from "effect";
 import {
@@ -1575,5 +1575,144 @@ describe("apps/tasks capture replay, URL status sync, and 30-day purge", () => {
         expect(replayed.resultDocumentId).not.toBeNull();
       }
     }
+  });
+
+  test("derives anchored highlight locations and hashes via prepareHighlight during replay", async () => {
+    const uniq = Date.now();
+    const claimA = randomUUID();
+    const claimB = randomUUID();
+    const sharedText = `Repeated anchored passage ${uniq}`;
+
+    const seeded = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const [doc] = await tx
+          .insert(documents)
+          .values({
+            spaceId,
+            kind: "web",
+            title: `Anchored Replay Doc ${uniq}`,
+            canonicalUrl: `https://example.com/anchored-replay-${uniq}`,
+            readingStatus: "inbox",
+            brainStatus: "none",
+            fetchStatus: "ready",
+          })
+          .returning({ id: documents.id });
+        if (doc === undefined) throw new Error("Failed to seed doc");
+        const [snap] = await tx
+          .insert(documentSnapshots)
+          .values({
+            spaceId,
+            documentId: doc.id,
+            markdownContent: `${sharedText} ... ${sharedText}`,
+            sanitizedHtml: `<p>${sharedText}</p><p>${sharedText}</p>`,
+            extractedWith: "defuddle",
+            contentHash: `anchored-snap-${uniq}`,
+          })
+          .returning({ id: documentSnapshots.id });
+        if (snap === undefined) throw new Error("Failed to seed snapshot");
+
+        const payloadA = {
+          documentId: doc.id,
+          text: `  ${sharedText}  `,
+          anchor: {
+            snapshotId: snap.id,
+            exact: sharedText,
+            prefix: "",
+            suffix: "",
+            startOffset: 10,
+            endOffset: 10 + sharedText.length,
+          },
+        };
+        const payloadB = {
+          documentId: doc.id,
+          text: sharedText,
+          anchor: {
+            snapshotId: snap.id,
+            exact: sharedText,
+            prefix: "",
+            suffix: "",
+            startOffset: 80,
+            endOffset: 80 + sharedText.length,
+          },
+        };
+
+        const resA = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'highlight', ${`hl-anchor-a-${uniq}`}, 'dha', ${JSON.stringify(payloadA)}::jsonb)
+          returning id::text as id
+        `);
+        const eventAId = String(Array.from(resA)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${eventAId}::uuid, ${claimA}::uuid, 300)
+        `);
+
+        const resB = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'highlight', ${`hl-anchor-b-${uniq}`}, 'dhb', ${JSON.stringify(payloadB)}::jsonb)
+          returning id::text as id
+        `);
+        const eventBId = String(Array.from(resB)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${eventBId}::uuid, ${claimB}::uuid, 300)
+        `);
+
+        return { docId: doc.id, snapId: snap.id, eventAId, eventBId };
+      },
+    );
+
+    const replayA = await executeCaptureReplay(
+      { spaceId, captureEventId: seeded.eventAId, claimToken: claimA },
+      { spaceDb },
+    );
+    const replayB = await executeCaptureReplay(
+      { spaceId, captureEventId: seeded.eventBId, claimToken: claimB },
+      { spaceDb },
+    );
+
+    expect(replayA.outcome).toBe("completed");
+    expect(replayB.outcome).toBe("completed");
+    if (replayA.outcome !== "completed" || replayB.outcome !== "completed") {
+      throw new Error("Expected both anchored highlight replays to complete");
+    }
+    expect(replayA.resultHighlightId).not.toBeNull();
+    expect(replayB.resultHighlightId).not.toBeNull();
+    expect(replayA.resultHighlightId).not.toBe(replayB.resultHighlightId);
+
+    const stored = await spaceDb.db
+      .select({
+        id: highlights.id,
+        text: highlights.text,
+        locationStart: highlights.locationStart,
+        contentHash: highlights.contentHash,
+      })
+      .from(highlights)
+      .where(eq(highlights.documentId, seeded.docId));
+
+    expect(stored).toHaveLength(2);
+    const rowA = stored.find((row) => row.id === replayA.resultHighlightId);
+    const rowB = stored.find((row) => row.id === replayB.resultHighlightId);
+    expect(rowA?.text).toBe(sharedText);
+    expect(rowA?.locationStart).toBe("offset:10");
+    expect(rowB?.locationStart).toBe("offset:80");
+
+    const expectedPreparedA = prepareHighlight({
+      kind: "document",
+      documentId: seeded.docId,
+      text: `  ${sharedText}  `,
+      anchor: {
+        snapshotId: seeded.snapId,
+        exact: sharedText,
+        prefix: "",
+        suffix: "",
+        startOffset: 10,
+        endOffset: 10 + sharedText.length,
+      },
+    });
+    const expectedHashA = createHash("sha256")
+      .update(expectedPreparedA.hashMaterial, "utf8")
+      .digest("hex");
+    expect(rowA?.contentHash).toBe(expectedHashA);
   });
 });

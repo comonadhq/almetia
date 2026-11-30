@@ -1215,9 +1215,20 @@ export async function executeCaptureReplay(
 
     if (provider === "highlight") {
       const hlInput = HighlightPayloadSchema.parse(loaded.payload);
-      const chunkContent = hlInput.note
-        ? `${hlInput.text}\n\nNote: ${hlInput.note}`
-        : hlInput.text;
+      const prepared = prepareHighlight({
+        kind: "document",
+        documentId: hlInput.documentId,
+        text: hlInput.text,
+        note: hlInput.note,
+        color: hlInput.color,
+        locationStart: hlInput.locationStart,
+        locationEnd: hlInput.locationEnd,
+        chapter: hlInput.chapter,
+        anchor: hlInput.anchor,
+      });
+      const chunkContent = prepared.note
+        ? `${prepared.text}\n\nNote: ${prepared.note}`
+        : prepared.text;
       const embedding = await embedReplaySearchText(chunkContent);
       return await withSpaceTransaction(
         deps.spaceDb,
@@ -1242,14 +1253,14 @@ export async function executeCaptureReplay(
               "Document not found",
             );
           }
-          if (hlInput.anchor !== undefined && hlInput.anchor !== null) {
+          if (prepared.anchor !== null) {
             const snapRows = await tx
               .select({ id: documentSnapshots.id })
               .from(documentSnapshots)
               .where(
                 and(
                   eq(documentSnapshots.spaceId, payload.spaceId),
-                  eq(documentSnapshots.id, hlInput.anchor.snapshotId),
+                  eq(documentSnapshots.id, prepared.anchor.snapshotId),
                   eq(documentSnapshots.documentId, hlInput.documentId),
                   isNull(documentSnapshots.deletedAt),
                 ),
@@ -1263,30 +1274,20 @@ export async function executeCaptureReplay(
             }
           }
           const hash = createHash("sha256")
-            .update(
-              contentHashMaterial(
-                {
-                  kind: "document",
-                  documentKey: hlInput.documentId,
-                  locationStart: hlInput.locationStart ?? null,
-                },
-                hlInput.text,
-              ),
-              "utf8",
-            )
+            .update(prepared.hashMaterial, "utf8")
             .digest("hex");
           const inserted = await tx
             .insert(highlights)
             .values({
               spaceId: payload.spaceId,
               documentId: hlInput.documentId,
-              text: hlInput.text,
-              note: hlInput.note ?? null,
-              color: hlInput.color ?? null,
-              locationStart: hlInput.locationStart ?? null,
-              locationEnd: hlInput.locationEnd ?? null,
-              chapter: hlInput.chapter ?? null,
-              anchor: hlInput.anchor ?? {},
+              text: prepared.text,
+              note: prepared.note,
+              color: prepared.color,
+              locationStart: prepared.locationStart,
+              locationEnd: prepared.locationEnd,
+              chapter: prepared.chapter,
+              anchor: prepared.anchor ?? {},
               contentHash: hash,
             })
             .onConflictDoNothing()
@@ -1305,8 +1306,8 @@ export async function executeCaptureReplay(
                 spaceId: payload.spaceId,
                 highlightId: inserted[0].id,
                 mode: "passive_resurface",
-                front: hlInput.text,
-                back: hlInput.note ?? null,
+                front: prepared.text,
+                back: prepared.note,
               });
             }
           }
