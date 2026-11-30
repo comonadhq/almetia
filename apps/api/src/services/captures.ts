@@ -236,7 +236,7 @@ export function deriveCaptureIdempotencyKey(
   return `auto:${provider}:${digest}`;
 }
 
-function formatDispatchFailure(exit: Exit.Failure<unknown>): string {
+function formatDispatchFailure(exit: Exit.Failure<unknown, unknown>): string {
   const failure = Cause.failureOption(exit.cause);
   if (Option.isSome(failure)) {
     const err = failure.value;

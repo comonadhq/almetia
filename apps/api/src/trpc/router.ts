@@ -2064,7 +2064,7 @@ export const appRouter = createTRPCRouter({
                 eventId: recorded.event.id,
                 claimToken: recorded.claimToken,
                 resultDocumentId: highlightInput.documentId,
-                resultHighlightId: result.value.value.highlightId,
+                resultHighlightId: result.value.value.highlight.id,
               });
             }
             return {
@@ -2174,7 +2174,7 @@ export const appRouter = createTRPCRouter({
               kind: "complete",
               eventId: recorded.event.id,
               claimToken: recorded.claimToken,
-              resultHighlightId: result.value.value.highlightId,
+              resultHighlightId: result.value.value.highlight.id,
             });
           }
           return {
@@ -2402,7 +2402,7 @@ export const appRouter = createTRPCRouter({
             kind: "complete",
             eventId: recorded.event.id,
             claimToken: recorded.claimToken,
-            resultNoteId: result.value.noteId,
+            resultNoteId: result.value.note.id,
           });
         }
         return {
