@@ -47,9 +47,23 @@ set content_hash = encode(
       || chr(31)
       || document_id::text
       || chr(31)
-      || coalesce(btrim(location_start), '')
+      || regexp_replace(
+        coalesce(location_start, ''),
+        E'^[\\s\u00a0\ufeff\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+|[\\s\u00a0\ufeff\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$',
+        '',
+        'g'
+      )
       || chr(31)
-      || lower(btrim(regexp_replace(text, E'\\s+', ' ', 'g'))),
+      || lower(
+        btrim(
+          regexp_replace(
+            text,
+            E'[\\s\u00a0\ufeff\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+',
+            ' ',
+            'g'
+          )
+        )
+      ),
       'UTF8'
     )
   ),

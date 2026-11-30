@@ -1,5 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { createApiApp } from "@almetia/api";
 import {
   bootSpaceDb,
@@ -971,5 +973,109 @@ describe("pilot-m2 B06 Standalone Highlights end-to-end journey", () => {
     ).toBe("B06 Offline Conversion Book");
 
     store.close();
+  });
+
+  test("matches SQL backfill hash with JS contentHashMaterial across tabs, newlines, NBSP, and BOM and avoids duplicate re-imports", async () => {
+    const migrationSql = readFileSync(
+      resolve(
+        import.meta.dir,
+        "../../../packages/supabase/supabase/migrations/20261130050000_standalone_highlights.sql",
+      ),
+      "utf8",
+    );
+    const updateMatch = migrationSql.match(
+      /update public\.highlights\s+set content_hash = [\s\S]*?where document_id is not null;/,
+    );
+    expect(updateMatch).not.toBeNull();
+    const backfillSql = updateMatch?.[0];
+    if (backfillSql === undefined) return;
+
+    const clippings = [
+      "Whitespace Parity Book (Ada Lovelace)",
+      "- Your Highlight on Location 140-142 | Added on Monday, January 1, 2026 10:00:00 AM",
+      "",
+      "Tabs and unicode spaces must match on backfill.",
+      "==========",
+    ].join("\n");
+
+    const firstImport = await app.request("/v1/ingestion/kindle-clippings", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwtA}`,
+      },
+      body: JSON.stringify({ clippingsText: clippings }),
+    });
+    expect(firstImport.status).toBe(200);
+    const firstSummary = z
+      .object({
+        highlightsCreated: z.number(),
+        highlightsSkipped: z.number(),
+        recallCardsCreated: z.number(),
+      })
+      .parse(await firstImport.json());
+    expect(firstSummary.highlightsCreated).toBe(1);
+
+    const importedDocs = await spaceDb.client<{ id: string }[]>`
+      select id from public.documents
+      where space_id = ${spaceAId} and title = 'Whitespace Parity Book' and deleted_at is null
+      limit 1
+    `;
+    const importedDocId = importedDocs[0]?.id;
+    expect(importedDocId).toBeDefined();
+    if (importedDocId === undefined) return;
+
+    await spaceDb.client`
+      update public.highlights
+      set
+        location_start = ${"\t140\t"},
+        text = ${"\ufeffTabs\u00a0and\tunicode\u3000spaces must match on backfill.\ufeff"},
+        content_hash = 'legacy-pre-b06-hash'
+      where space_id = ${spaceAId} and document_id = ${importedDocId} and deleted_at is null
+    `;
+
+    const scopedBackfill = backfillSql.replace(
+      "where document_id is not null;",
+      `where space_id = '${spaceAId}' and document_id = '${importedDocId}';`,
+    );
+    await spaceDb.client.unsafe(scopedBackfill);
+
+    const updatedRows = await spaceDb.client<{ content_hash: string }[]>`
+      select content_hash from public.highlights
+      where space_id = ${spaceAId} and document_id = ${importedDocId} and deleted_at is null
+    `;
+    const expectedHash = sha256Hex(
+      contentHashMaterial(
+        {
+          kind: "document",
+          documentKey: importedDocId,
+          locationStart: "\t140\t",
+        },
+        "\ufeffTabs\u00a0and\tunicode\u3000spaces must match on backfill.\ufeff",
+      ),
+    );
+    expect(updatedRows[0]?.content_hash).toBe(expectedHash);
+
+    const secondImport = await app.request("/v1/ingestion/kindle-clippings", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwtA}`,
+      },
+      body: JSON.stringify({ clippingsText: clippings }),
+    });
+    expect(secondImport.status).toBe(200);
+    const secondSummary = z
+      .object({
+        highlightsCreated: z.number(),
+        highlightsSkipped: z.number(),
+        recallCardsCreated: z.number(),
+      })
+      .parse(await secondImport.json());
+    expect(secondSummary).toEqual({
+      highlightsCreated: 0,
+      highlightsSkipped: 1,
+      recallCardsCreated: 0,
+    });
   });
 });
