@@ -40,7 +40,7 @@
       "obligation": "B07-UI-1"
     },
     {
-      "path": "apps/app/src/components/ghostreader/reader-margin-intelligence.tsx",
+      "path": "apps/app/src/components/ghostreader/*",
       "obligation": "B07-UI-1"
     },
     {

@@ -194,7 +194,7 @@ export function ReaderMarginIntelligence({
                     </Badge>
                   ) : null}
                 </div>
-                <blockquote className="rounded-material-small border-l-2 border-evergreen bg-highlight px-2.5 py-1.5 text-xs leading-relaxed text-highlight-foreground">
+                <blockquote className="rounded-material-small bg-highlight px-2.5 py-1.5 text-xs leading-relaxed text-highlight-foreground">
                   {item.text}
                 </blockquote>
                 {item.note ? (

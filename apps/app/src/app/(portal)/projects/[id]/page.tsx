@@ -600,7 +600,7 @@ function ProjectHighlightsSection({
                       )}
                     </div>
 
-                    <blockquote className="rounded-material-small border-l-2 border-accent bg-highlight px-3 py-2 text-sm leading-relaxed text-highlight-foreground">
+                    <blockquote className="rounded-material-small bg-highlight px-3 py-2 text-sm leading-relaxed text-highlight-foreground">
                       {hl.text}
                     </blockquote>
 

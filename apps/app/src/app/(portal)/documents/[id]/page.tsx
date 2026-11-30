@@ -467,7 +467,7 @@ export default function DocumentReaderPage() {
               {detail.highlights.map((hl) => (
                 <Card key={hl.id}>
                   <CardContent className="flex flex-col gap-2.5 pt-4">
-                    <blockquote className="rounded-material-small border-l-2 border-accent bg-highlight px-3 py-2 text-sm text-highlight-foreground">
+                    <blockquote className="rounded-material-small bg-highlight px-3 py-2 text-sm text-highlight-foreground">
                       {hl.text}
                     </blockquote>
                     {hl.note ? (

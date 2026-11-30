@@ -178,7 +178,7 @@ function DueRecallSection({
           </CardHeader>
           <CardContent className="flex flex-col gap-2">
             {state.data.cards[0] !== undefined ? (
-              <blockquote className="rounded-material-small border-l-2 border-evergreen bg-highlight px-3 py-2 text-sm leading-relaxed text-highlight-foreground">
+              <blockquote className="rounded-material-small bg-highlight px-3 py-2 text-sm leading-relaxed text-highlight-foreground">
                 {state.data.cards[0].front}
               </blockquote>
             ) : null}
@@ -284,7 +284,7 @@ function RecentHighlightsSection({
                     ) : null}
                   </div>
 
-                  <blockquote className="line-clamp-3 rounded-material-small border-l-2 border-accent bg-highlight px-3 py-2 text-sm leading-relaxed text-highlight-foreground">
+                  <blockquote className="line-clamp-3 rounded-material-small bg-highlight px-3 py-2 text-sm leading-relaxed text-highlight-foreground">
                     {item.text}
                   </blockquote>
 
