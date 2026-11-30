@@ -285,7 +285,9 @@ describe("pilot-m2 B05 Projects end-to-end journey", () => {
     const projectOne = (
       (await okRaceResp.json()) as { project: { id: string; name: string } }
     ).project;
-    expect(projectOne.name).toBe("Navigation");
+    expect(projectOne.name).toBe(
+      race1.status === 200 ? "Navigation" : "navigation",
+    );
 
     const createTwo = await app.request("/v1/projects", {
       method: "POST",
@@ -313,7 +315,6 @@ describe("pilot-m2 B05 Projects end-to-end journey", () => {
       (await createThree.json()) as { project: { id: string } }
     ).project.id;
 
-    // Cross-Space direct composite FK insert rejects with 23503 even as postgres superuser
     let fkErrorCode = "";
     try {
       await spaceDb.client`
@@ -327,7 +328,6 @@ describe("pilot-m2 B05 Projects end-to-end journey", () => {
     }
     expect(fkErrorCode).toBe("23503");
 
-    // Atomic batch rollback when one target belongs to another Space
     const badBatchResp = await app.request("/v1/projects/items", {
       method: "POST",
       headers: {
@@ -344,7 +344,6 @@ describe("pilot-m2 B05 Projects end-to-end journey", () => {
     });
     expect(badBatchResp.status).toBe(404);
 
-    // Assign Document to Project 1 & Project 2; Highlight explicitly to Project 1 & Project 3
     const addOne = await app.request("/v1/projects/items", {
       method: "POST",
       headers: {
@@ -409,7 +408,6 @@ describe("pilot-m2 B05 Projects end-to-end journey", () => {
       }),
     });
 
-    // Verify detail labels across REST and MCP with 0 duplicate Highlights
     const detailResp = await app.request(
       `/v1/projects/detail?id=${projectOne.id}`,
       { headers: { authorization: `Bearer ${jwtA}` } },
@@ -430,14 +428,12 @@ describe("pilot-m2 B05 Projects end-to-end journey", () => {
     expect(membershipById.get(hlBothId)).toBe("explicit_and_inherited");
     expect(membershipById.get(hlExplicitId)).toBe("explicit");
 
-    // Bob reads 0 Projects via REST and MCP
     const bobListResp = await app.request("/v1/projects", {
       headers: { authorization: `Bearer ${jwtB}` },
     });
     expect(bobListResp.status).toBe(200);
     expect(await bobListResp.json()).toEqual({ projects: [] });
 
-    // brain.search with projectId enforces projects:read across REST and MCP
     const forbiddenSearch = await app.request(
       `/v1/brain/search?query=sextant&projectId=${projectOne.id}`,
       { headers: { authorization: `Bearer ${patBrainOnly}` } },
@@ -478,7 +474,6 @@ describe("pilot-m2 B05 Projects end-to-end journey", () => {
       searchHits.some((h) => h.content.includes("outside every Project")),
     ).toBe(false);
 
-    // Sync into SQLite store before and after soft deletion of Project 1
     const driver = await openAutoSqlite(":memory:");
     const store = createLocalSpaceStore(driver);
     store.initSchema();
@@ -503,7 +498,6 @@ describe("pilot-m2 B05 Projects end-to-end journey", () => {
     ).toEqual([projectOne.id, projectTwoId, projectThreeId].sort());
     expect(store.listProjectItems(projectOne.id)).toHaveLength(4);
 
-    // Remove one membership and soft-delete Project 1; verify Project 2, Project 3, and all subjects survive
     const removeResp = await app.request("/v1/projects/items/remove", {
       method: "POST",
       headers: {
@@ -523,7 +517,6 @@ describe("pilot-m2 B05 Projects end-to-end journey", () => {
     });
     expect(deleteResp.status).toBe(200);
 
-    // Deleted Project returns 0 search hits
     const deletedSearch = await app.request(
       `/v1/brain/search?query=sextant&projectId=${projectOne.id}`,
       { headers: { authorization: `Bearer ${patBrainProjects}` } },
@@ -533,7 +526,6 @@ describe("pilot-m2 B05 Projects end-to-end journey", () => {
       hits: [],
     });
 
-    // Project 2 still holds Document; Project 3 still holds Highlight; deleted Project name can be reused
     const p2Detail = await app.request(
       `/v1/projects/detail?id=${projectTwoId}`,
       { headers: { authorization: `Bearer ${jwtA}` } },
@@ -567,7 +559,6 @@ describe("pilot-m2 B05 Projects end-to-end journey", () => {
       (await reuseResp.json()) as { project: { id: string } }
     ).project.id;
 
-    // Pull tombstones into SQLite and confirm wipe clears both tables
     await pullSpacePages({
       store,
       apiBaseUrl: "http://api.local",
