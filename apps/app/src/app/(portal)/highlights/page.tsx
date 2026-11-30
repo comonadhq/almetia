@@ -131,13 +131,30 @@ function parseFilterKey(key: string): {
   return { origin, provenance };
 }
 
+function isSameStandaloneDraft(
+  left: StandaloneDraft,
+  right: StandaloneDraft,
+): boolean {
+  return (
+    left.text === right.text &&
+    left.note === right.note &&
+    left.provenance === right.provenance &&
+    left.attributedTo === right.attributedTo &&
+    left.attributedWork === right.attributedWork &&
+    left.attributedUrl === right.attributedUrl &&
+    left.attributedLocator === right.attributedLocator
+  );
+}
+
 function StandaloneHighlightFields({
   draft,
   onChange,
+  disabled = false,
   passagePlaceholder,
 }: {
   readonly draft: StandaloneDraft;
   readonly onChange: React.Dispatch<React.SetStateAction<StandaloneDraft>>;
+  readonly disabled?: boolean;
   readonly passagePlaceholder?: string;
 }) {
   return (
@@ -146,6 +163,7 @@ function StandaloneHighlightFields({
         <FieldLabel>Passage text</FieldLabel>
         <Textarea
           required
+          disabled={disabled}
           value={draft.text}
           onValueChange={(value) =>
             onChange((prev) => ({ ...prev, text: value }))
@@ -159,6 +177,7 @@ function StandaloneHighlightFields({
           <FieldLabel>Provenance</FieldLabel>
           <Select
             items={[...PROVENANCE_OPTIONS]}
+            disabled={disabled}
             value={draft.provenance}
             onValueChange={(value) => {
               if (typeof value === "string" && isHighlightProvenance(value)) {
@@ -182,6 +201,7 @@ function StandaloneHighlightFields({
         <Field>
           <FieldLabel>Reflection note</FieldLabel>
           <Input
+            disabled={disabled}
             value={draft.note}
             onValueChange={(value) =>
               onChange((prev) => ({ ...prev, note: value }))
@@ -193,6 +213,7 @@ function StandaloneHighlightFields({
         <Field>
           <FieldLabel>Attributed to</FieldLabel>
           <Input
+            disabled={disabled}
             value={draft.attributedTo}
             onValueChange={(value) =>
               onChange((prev) => ({ ...prev, attributedTo: value }))
@@ -204,6 +225,7 @@ function StandaloneHighlightFields({
         <Field>
           <FieldLabel>Work or source</FieldLabel>
           <Input
+            disabled={disabled}
             value={draft.attributedWork}
             onValueChange={(value) =>
               onChange((prev) => ({ ...prev, attributedWork: value }))
@@ -216,6 +238,7 @@ function StandaloneHighlightFields({
           <FieldLabel>Source URL</FieldLabel>
           <Input
             type="url"
+            disabled={disabled}
             value={draft.attributedUrl}
             onValueChange={(value) =>
               onChange((prev) => ({ ...prev, attributedUrl: value }))
@@ -227,6 +250,7 @@ function StandaloneHighlightFields({
         <Field>
           <FieldLabel>Locator</FieldLabel>
           <Input
+            disabled={disabled}
             value={draft.attributedLocator}
             onValueChange={(value) =>
               onChange((prev) => ({ ...prev, attributedLocator: value }))
@@ -444,7 +468,11 @@ function EditStandaloneDialog({
             </div>
           ) : null}
 
-          <StandaloneHighlightFields draft={draft} onChange={setDraft} />
+          <StandaloneHighlightFields
+            draft={draft}
+            onChange={setDraft}
+            disabled={saving}
+          />
 
           <div className="mt-2 flex justify-end gap-2">
             <DialogClose disabled={saving}>Cancel</DialogClose>
@@ -631,6 +659,7 @@ function StandaloneCaptureCard({
             <StandaloneHighlightFields
               draft={draft}
               onChange={onDraftChange}
+              disabled={saving}
               passagePlaceholder="Save a quote, excerpt, or passage without needing a full Document..."
             />
 
@@ -818,7 +847,8 @@ export default function HighlightsPage() {
 
   async function handleCaptureSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const trimmedText = draft.text.trim();
+    const submittedDraft = draft;
+    const trimmedText = submittedDraft.text.trim();
     if (trimmedText.length === 0) return;
     setSaving(true);
     setConflict(null);
@@ -829,14 +859,22 @@ export default function HighlightsPage() {
           const client = createApiClient();
           const res = await createStandaloneHighlight(client, {
             text: trimmedText,
-            note: normalizeOptionalText(draft.note),
-            provenance: draft.provenance,
-            attributedTo: normalizeOptionalText(draft.attributedTo),
-            attributedWork: normalizeOptionalText(draft.attributedWork),
-            attributedUrl: normalizeOptionalText(draft.attributedUrl),
-            attributedLocator: normalizeOptionalText(draft.attributedLocator),
+            note: normalizeOptionalText(submittedDraft.note),
+            provenance: submittedDraft.provenance,
+            attributedTo: normalizeOptionalText(submittedDraft.attributedTo),
+            attributedWork: normalizeOptionalText(
+              submittedDraft.attributedWork,
+            ),
+            attributedUrl: normalizeOptionalText(submittedDraft.attributedUrl),
+            attributedLocator: normalizeOptionalText(
+              submittedDraft.attributedLocator,
+            ),
           });
-          setDraft(EMPTY_DRAFT);
+          setDraft((current) =>
+            isSameStandaloneDraft(current, submittedDraft)
+              ? EMPTY_DRAFT
+              : current,
+          );
           setConflict(null);
           toast.success(
             res.deduplicated

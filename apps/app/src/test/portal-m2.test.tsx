@@ -284,4 +284,60 @@ describe("B07 portal M2 regression guards", () => {
     });
     expect(afterTextarea).toHaveProperty("value", "Visible highlight B edited");
   });
+
+  test("Highlights disables capture inputs while saving and never wipes newer text", async () => {
+    const user = userEvent.setup();
+    let resolveCreate: ((response: Response) => void) | undefined;
+
+    installFetchMock((url) => {
+      if (url.includes("/trpc/projects.list")) {
+        return trpcOk({ projects: [] });
+      }
+      if (url.includes("/trpc/highlights.list")) {
+        return trpcOk({ highlights: [] });
+      }
+      if (url.includes("/trpc/highlights.createStandalone")) {
+        return new Promise<Response>((resolve) => {
+          resolveCreate = resolve;
+        });
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+
+    const { default: HighlightsPage } =
+      await import("../app/(portal)/highlights/page");
+    render(<HighlightsPage />);
+
+    const passageInput = screen.getByRole("textbox", { name: "Passage text" });
+    await user.type(passageInput, "Draft A");
+    await user.click(
+      screen.getByRole("button", { name: "Save Standalone Highlight" }),
+    );
+
+    await waitFor(() => {
+      expect(resolveCreate).toBeDefined();
+    });
+
+    expect(passageInput).toHaveProperty("disabled", true);
+
+    await act(async () => {
+      resolveCreate?.(
+        trpcOk({
+          highlight: makeStandaloneHighlight(
+            "40000000-0000-4000-8000-000000000010",
+            "Draft A",
+            "unverified",
+          ),
+          deduplicated: false,
+          recallCardCreated: false,
+        }),
+      );
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(passageInput).toHaveProperty("disabled", false);
+      expect(passageInput).toHaveProperty("value", "");
+    });
+  });
 });
