@@ -267,6 +267,16 @@ export async function defaultDnsLookup(
   }));
 }
 
+export function buildPinnedTlsConnectOptions(
+  target: PinnedSocketTarget,
+  socket: Duplex,
+): tls.ConnectionOptions {
+  const isIpLiteral = net.isIP(target.hostname) !== 0;
+  return isIpLiteral
+    ? { socket, host: target.hostname }
+    : { socket, servername: target.hostname };
+}
+
 function defaultPinnedConnect(target: PinnedSocketTarget): Duplex {
   const socket = net.connect({
     host: target.address,
@@ -274,11 +284,7 @@ function defaultPinnedConnect(target: PinnedSocketTarget): Duplex {
     family: target.family,
   });
   if (target.protocol === "https:") {
-    const isIpLiteral = net.isIP(target.hostname) !== 0;
-    return tls.connect({
-      socket,
-      ...(isIpLiteral ? {} : { servername: target.hostname }),
-    });
+    return tls.connect(buildPinnedTlsConnectOptions(target, socket));
   }
   return socket;
 }

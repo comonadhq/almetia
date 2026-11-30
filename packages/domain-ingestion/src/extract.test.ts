@@ -1,10 +1,17 @@
 import { describe, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import http from "node:http";
+import https from "node:https";
 import net from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import tls from "node:tls";
 import zlib from "node:zlib";
 import { Cause, Effect, Exit, Layer, Option } from "effect";
 import { chunkMarkdown } from "./chunker";
 import {
+  buildPinnedTlsConnectOptions,
   canonicalizeUrl,
   extractUrl,
   fetchGuarded,
@@ -704,5 +711,133 @@ describe("@almetia/domain-ingestion", () => {
     expect(extracted.markdown).toContain("<button>Cancel</button>");
     expect(extracted.markdown).not.toContain("window.pwned");
     expect(extracted.markdown).not.toContain("evil.example");
+  });
+
+  test("preserves IP literal hostname for TLS certificate verification while omitting SNI", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "almetia-tls-ip-san-"));
+    const keyPath = join(dir, "key.pem");
+    const certPath = join(dir, "cert.pem");
+    execFileSync("openssl", [
+      "req",
+      "-x509",
+      "-newkey",
+      "ec",
+      "-pkeyopt",
+      "ec_paramgen_curve:prime256v1",
+      "-nodes",
+      "-keyout",
+      keyPath,
+      "-out",
+      certPath,
+      "-days",
+      "1",
+      "-subj",
+      "/CN=tls.example",
+      "-addext",
+      "subjectAltName=IP:93.184.216.34,IP:2001:db8::1,DNS:tls.example",
+    ]);
+    const key = readFileSync(keyPath);
+    const cert = readFileSync(certPath);
+
+    const seenSni: (string | null)[] = [];
+    const server = https.createServer({ key, cert }, (req, res) => {
+      const servername =
+        "servername" in req.socket && typeof req.socket.servername === "string"
+          ? req.socket.servername
+          : null;
+      seenSni.push(servername);
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end("<html><body><p>Verified IP SAN</p></body></html>");
+    });
+
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", resolve),
+    );
+    const addr = server.address();
+    const port = typeof addr === "object" && addr !== null ? addr.port : 0;
+
+    try {
+      const dummySocket = new net.Socket();
+      const ipv4Opts = buildPinnedTlsConnectOptions(
+        {
+          protocol: "https:",
+          hostname: "93.184.216.34",
+          port,
+          address: "93.184.216.34",
+          family: 4,
+        },
+        dummySocket,
+      );
+      expect(ipv4Opts.host).toBe("93.184.216.34");
+      expect(ipv4Opts.servername).toBeUndefined();
+
+      const ipv6Opts = buildPinnedTlsConnectOptions(
+        {
+          protocol: "https:",
+          hostname: "2001:db8::1",
+          port,
+          address: "2001:db8::1",
+          family: 6,
+        },
+        dummySocket,
+      );
+      expect(ipv6Opts.host).toBe("2001:db8::1");
+      expect(ipv6Opts.servername).toBeUndefined();
+
+      const dnsOpts = buildPinnedTlsConnectOptions(
+        {
+          protocol: "https:",
+          hostname: "tls.example",
+          port,
+          address: "93.184.216.34",
+          family: 4,
+        },
+        dummySocket,
+      );
+      expect(dnsOpts.servername).toBe("tls.example");
+      dummySocket.destroy();
+
+      const layer = makeGuardedWebFetchLayer({
+        lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+        createConnection: (target) => {
+          const rawSocket = net.connect({ host: "127.0.0.1", port, family: 4 });
+          return tls.connect({
+            ...buildPinnedTlsConnectOptions(target, rawSocket),
+            ca: cert,
+          });
+        },
+      });
+
+      const ipv4Body = await Effect.runPromise(
+        Effect.provide(fetchGuarded(`https://93.184.216.34:${port}/ok`), layer),
+      );
+      expect(ipv4Body).toContain("Verified IP SAN");
+
+      const ipv6Body = await Effect.runPromise(
+        Effect.provide(fetchGuarded(`https://[2001:db8::1]:${port}/ok`), layer),
+      );
+      expect(ipv6Body).toContain("Verified IP SAN");
+
+      const wrongIpExit = await Effect.runPromiseExit(
+        Effect.provide(fetchGuarded(`https://198.51.100.10:${port}/ok`), layer),
+      );
+      expect(Exit.isFailure(wrongIpExit)).toBe(true);
+      if (Exit.isFailure(wrongIpExit)) {
+        const err = Option.getOrUndefined(
+          Cause.failureOption(wrongIpExit.cause),
+        );
+        expect(err?.code).toBe("network_error");
+        expect(err?.reason).toContain("198.51.100.10");
+      }
+
+      const dnsBody = await Effect.runPromise(
+        Effect.provide(fetchGuarded(`https://tls.example:${port}/ok`), layer),
+      );
+      expect(dnsBody).toContain("Verified IP SAN");
+      expect(seenSni).toEqual([null, null, "tls.example"]);
+    } finally {
+      server.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
