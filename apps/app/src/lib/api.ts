@@ -427,6 +427,42 @@ function requestInputToUrl(input: URL | RequestInfo): string {
   return input.url;
 }
 
+function normalizeRequestInit(
+  init:
+    | RequestInit
+    | {
+        readonly body?: BodyInit | null | undefined;
+        readonly cache?: RequestCache | undefined;
+        readonly credentials?: RequestCredentials | undefined;
+        readonly headers?: HeadersInit | undefined;
+        readonly method?: string | undefined;
+        readonly mode?: RequestMode | undefined;
+        readonly redirect?: RequestRedirect | undefined;
+        readonly referrer?: string | undefined;
+        readonly referrerPolicy?: ReferrerPolicy | undefined;
+        readonly signal?: AbortSignal | null | undefined;
+      }
+    | undefined,
+): RequestInit | undefined {
+  if (init === undefined) {
+    return undefined;
+  }
+  const normalized: RequestInit = {};
+  if (init.body !== undefined) normalized.body = init.body;
+  if (init.cache !== undefined) normalized.cache = init.cache;
+  if (init.credentials !== undefined) normalized.credentials = init.credentials;
+  if (init.headers !== undefined) normalized.headers = init.headers;
+  if (init.method !== undefined) normalized.method = init.method;
+  if (init.mode !== undefined) normalized.mode = init.mode;
+  if (init.redirect !== undefined) normalized.redirect = init.redirect;
+  if (init.referrer !== undefined) normalized.referrer = init.referrer;
+  if (init.referrerPolicy !== undefined) {
+    normalized.referrerPolicy = init.referrerPolicy;
+  }
+  if (init.signal !== undefined) normalized.signal = init.signal;
+  return normalized;
+}
+
 export function createApiClient(options?: {
   readonly baseUrl?: string;
   readonly token?: string;
@@ -450,7 +486,10 @@ export function createApiClient(options?: {
           return { authorization: `Bearer ${bearer}` };
         },
         fetch: async (input, init) => {
-          const response = await fetchFn(requestInputToUrl(input), init);
+          const response = await fetchFn(
+            requestInputToUrl(input),
+            normalizeRequestInit(init),
+          );
           if (!response.ok) {
             const contentType = response.headers.get("content-type") ?? "";
             if (!contentType.toLowerCase().includes("application/json")) {
