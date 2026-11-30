@@ -713,11 +713,12 @@ export default function HighlightsPage() {
   );
   const editLookupSeqRef = useRef(0);
   const consumedEditParamRef = useRef<string | null>(null);
+  const visibleHighlights = selectViewItems(loadedHighlights, activeViewKey);
   const visibleHighlightsRef = useRef<readonly HighlightItem[]>([]);
-  visibleHighlightsRef.current = selectViewItems(
-    loadedHighlights,
-    activeViewKey,
-  );
+
+  useEffect(() => {
+    visibleHighlightsRef.current = visibleHighlights;
+  }, [visibleHighlights]);
 
   useEffect(() => {
     return () => {
@@ -938,8 +939,6 @@ export default function HighlightsPage() {
       );
     }
   }
-
-  const visibleHighlights = selectViewItems(loadedHighlights, activeViewKey);
 
   return (
     <div className="flex flex-col gap-6">
