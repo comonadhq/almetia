@@ -6,7 +6,7 @@ import {
   notes,
   recallCards,
 } from "@almetia/db";
-import { and, asc, eq, lt, sql } from "drizzle-orm";
+import { and, asc, eq, gt, lt, sql } from "drizzle-orm";
 import { z } from "zod";
 
 const SnapshotXminRowSchema = z.object({
@@ -19,10 +19,21 @@ export interface SyncPullCursor {
 }
 
 export interface PullSpaceDeltaParams {
-  readonly sinceXid: number;
+  readonly sinceXid?: number | undefined;
   readonly sinceSeq: number;
   readonly limit: number;
 }
+
+type PullCursorMode =
+  | {
+      readonly kind: "composite";
+      readonly sinceXid: number;
+      readonly sinceSeq: number;
+    }
+  | {
+      readonly kind: "sequence_only";
+      readonly sinceSeq: number;
+    };
 
 interface SyncDocumentDto {
   readonly id: string;
@@ -134,15 +145,88 @@ type TaggedSyncEntry =
       readonly row: SyncNoteDto;
     };
 
+type SyncXidColumn =
+  | typeof documents.syncXid
+  | typeof documentSnapshots.syncXid
+  | typeof highlights.syncXid
+  | typeof recallCards.syncXid
+  | typeof notes.syncXid;
+
+type SyncSeqColumn =
+  | typeof documents.syncSeq
+  | typeof documentSnapshots.syncSeq
+  | typeof highlights.syncSeq
+  | typeof recallCards.syncSeq
+  | typeof notes.syncSeq;
+
+type SyncIdColumn =
+  | typeof documents.id
+  | typeof documentSnapshots.id
+  | typeof highlights.id
+  | typeof recallCards.id
+  | typeof notes.id;
+
+function cursorPredicate(
+  cursorMode: PullCursorMode,
+  syncXidCol: SyncXidColumn,
+  syncSeqCol: SyncSeqColumn,
+) {
+  switch (cursorMode.kind) {
+    case "composite":
+      return sql`(${syncXidCol}, ${syncSeqCol}) > (${String(cursorMode.sinceXid)}::bigint, ${String(cursorMode.sinceSeq)}::bigint)`;
+    case "sequence_only":
+      return gt(syncSeqCol, cursorMode.sinceSeq);
+    default: {
+      const unhandled: never = cursorMode;
+      return unhandled;
+    }
+  }
+}
+
+function cursorOrderBy(
+  cursorMode: PullCursorMode,
+  syncXidCol: SyncXidColumn,
+  syncSeqCol: SyncSeqColumn,
+  idCol: SyncIdColumn,
+) {
+  switch (cursorMode.kind) {
+    case "composite":
+      return [asc(syncXidCol), asc(syncSeqCol), asc(idCol)];
+    case "sequence_only":
+      return [asc(syncSeqCol), asc(idCol)];
+    default: {
+      const unhandled: never = cursorMode;
+      return unhandled;
+    }
+  }
+}
+
 function compareTaggedSyncEntry(
+  mode: PullCursorMode["kind"],
   left: TaggedSyncEntry,
   right: TaggedSyncEntry,
 ): number {
-  if (left.syncXid !== right.syncXid) {
-    return left.syncXid < right.syncXid ? -1 : 1;
-  }
-  if (left.syncSeq !== right.syncSeq) {
-    return left.syncSeq < right.syncSeq ? -1 : 1;
+  switch (mode) {
+    case "composite":
+      if (left.syncXid !== right.syncXid) {
+        return left.syncXid < right.syncXid ? -1 : 1;
+      }
+      if (left.syncSeq !== right.syncSeq) {
+        return left.syncSeq < right.syncSeq ? -1 : 1;
+      }
+      break;
+    case "sequence_only":
+      if (left.syncSeq !== right.syncSeq) {
+        return left.syncSeq < right.syncSeq ? -1 : 1;
+      }
+      if (left.syncXid !== right.syncXid) {
+        return left.syncXid < right.syncXid ? -1 : 1;
+      }
+      break;
+    default: {
+      const unhandled: never = mode;
+      return unhandled;
+    }
   }
   if (left.kind !== right.kind) {
     return left.kind < right.kind ? -1 : 1;
@@ -160,8 +244,10 @@ export async function pullSpaceDelta(
 ) {
   const { sinceXid, sinceSeq, limit } = params;
   const fetchLimit = limit + 1;
-  const sinceXidParam = String(sinceXid);
-  const sinceSeqParam = String(sinceSeq);
+  const cursorMode: PullCursorMode =
+    sinceXid !== undefined
+      ? { kind: "composite", sinceXid, sinceSeq }
+      : { kind: "sequence_only", sinceSeq };
 
   const rawXmin = await tx.execute(
     sql`select pg_snapshot_xmin(pg_current_snapshot())::text::bigint as xmin`,
@@ -176,10 +262,17 @@ export async function pullSpaceDelta(
       and(
         eq(documents.spaceId, spaceId),
         lt(documents.syncXid, snapshotXmin),
-        sql`(${documents.syncXid}, ${documents.syncSeq}) > (${sinceXidParam}::bigint, ${sinceSeqParam}::bigint)`,
+        cursorPredicate(cursorMode, documents.syncXid, documents.syncSeq),
       ),
     )
-    .orderBy(asc(documents.syncXid), asc(documents.syncSeq), asc(documents.id))
+    .orderBy(
+      ...cursorOrderBy(
+        cursorMode,
+        documents.syncXid,
+        documents.syncSeq,
+        documents.id,
+      ),
+    )
     .limit(fetchLimit);
 
   const snapRows = await tx
@@ -189,13 +282,20 @@ export async function pullSpaceDelta(
       and(
         eq(documentSnapshots.spaceId, spaceId),
         lt(documentSnapshots.syncXid, snapshotXmin),
-        sql`(${documentSnapshots.syncXid}, ${documentSnapshots.syncSeq}) > (${sinceXidParam}::bigint, ${sinceSeqParam}::bigint)`,
+        cursorPredicate(
+          cursorMode,
+          documentSnapshots.syncXid,
+          documentSnapshots.syncSeq,
+        ),
       ),
     )
     .orderBy(
-      asc(documentSnapshots.syncXid),
-      asc(documentSnapshots.syncSeq),
-      asc(documentSnapshots.id),
+      ...cursorOrderBy(
+        cursorMode,
+        documentSnapshots.syncXid,
+        documentSnapshots.syncSeq,
+        documentSnapshots.id,
+      ),
     )
     .limit(fetchLimit);
 
@@ -206,13 +306,16 @@ export async function pullSpaceDelta(
       and(
         eq(highlights.spaceId, spaceId),
         lt(highlights.syncXid, snapshotXmin),
-        sql`(${highlights.syncXid}, ${highlights.syncSeq}) > (${sinceXidParam}::bigint, ${sinceSeqParam}::bigint)`,
+        cursorPredicate(cursorMode, highlights.syncXid, highlights.syncSeq),
       ),
     )
     .orderBy(
-      asc(highlights.syncXid),
-      asc(highlights.syncSeq),
-      asc(highlights.id),
+      ...cursorOrderBy(
+        cursorMode,
+        highlights.syncXid,
+        highlights.syncSeq,
+        highlights.id,
+      ),
     )
     .limit(fetchLimit);
 
@@ -223,13 +326,16 @@ export async function pullSpaceDelta(
       and(
         eq(recallCards.spaceId, spaceId),
         lt(recallCards.syncXid, snapshotXmin),
-        sql`(${recallCards.syncXid}, ${recallCards.syncSeq}) > (${sinceXidParam}::bigint, ${sinceSeqParam}::bigint)`,
+        cursorPredicate(cursorMode, recallCards.syncXid, recallCards.syncSeq),
       ),
     )
     .orderBy(
-      asc(recallCards.syncXid),
-      asc(recallCards.syncSeq),
-      asc(recallCards.id),
+      ...cursorOrderBy(
+        cursorMode,
+        recallCards.syncXid,
+        recallCards.syncSeq,
+        recallCards.id,
+      ),
     )
     .limit(fetchLimit);
 
@@ -240,10 +346,12 @@ export async function pullSpaceDelta(
       and(
         eq(notes.spaceId, spaceId),
         lt(notes.syncXid, snapshotXmin),
-        sql`(${notes.syncXid}, ${notes.syncSeq}) > (${sinceXidParam}::bigint, ${sinceSeqParam}::bigint)`,
+        cursorPredicate(cursorMode, notes.syncXid, notes.syncSeq),
       ),
     )
-    .orderBy(asc(notes.syncXid), asc(notes.syncSeq), asc(notes.id))
+    .orderBy(
+      ...cursorOrderBy(cursorMode, notes.syncXid, notes.syncSeq, notes.id),
+    )
     .limit(fetchLimit);
 
   const merged: TaggedSyncEntry[] = [
@@ -347,7 +455,9 @@ export async function pullSpaceDelta(
     })),
   ];
 
-  merged.sort(compareTaggedSyncEntry);
+  merged.sort((left, right) =>
+    compareTaggedSyncEntry(cursorMode.kind, left, right),
+  );
 
   const hasMore = merged.length > limit;
   const page = merged.slice(0, limit);
@@ -386,7 +496,10 @@ export async function pullSpaceDelta(
   const nextCursor: SyncPullCursor =
     lastEntry !== undefined
       ? { xid: lastEntry.syncXid, seq: lastEntry.syncSeq }
-      : { xid: sinceXid, seq: sinceSeq };
+      : {
+          xid: cursorMode.kind === "composite" ? cursorMode.sinceXid : 0,
+          seq: cursorMode.sinceSeq,
+        };
 
   return {
     cursorXid: nextCursor.xid,

@@ -11,6 +11,9 @@ import {
   withSpaceTransaction,
 } from "@almetia/db";
 import { eq } from "drizzle-orm";
+import { exportJWK, generateKeyPair, SignJWT } from "jose";
+import { z } from "zod";
+import { createApiApp } from "../app";
 import { pullSpaceDelta } from "./sync";
 
 const DB_URL =
@@ -240,5 +243,128 @@ describe("pullSpaceDelta transaction-safe paging", () => {
     expect(totalRows).toBe(20);
     expect(seen.size).toBe(20);
     expect(pages).toBe(4);
+  });
+
+  test("preserves legacy sequence-only cursor on /v1/sync/pull when sinceXid is omitted", async () => {
+    const key = await generateKeyPair("ES256");
+    const jwk = {
+      ...(await exportJWK(key.publicKey)),
+      kid: "sync-legacy-k1",
+      alg: "ES256",
+      use: "sig",
+    };
+    const jwt = await new SignJWT({ role: "authenticated" })
+      .setProtectedHeader({ alg: "ES256", kid: "sync-legacy-k1" })
+      .setSubject(SYNC_USER)
+      .setIssuedAt()
+      .setExpirationTime("5m")
+      .sign(key.privateKey);
+
+    const app = createApiApp({
+      spaceDb,
+      jwks: {
+        jwksUrl: "https://jwks.local/sync-legacy",
+        fetchFn: async () =>
+          new Response(JSON.stringify({ keys: [jwk] }), { status: 200 }),
+      },
+      rateLimit: { windowMs: 60_000, maxRequests: 100 },
+    });
+
+    const baseline = await withSpaceTransaction(
+      spaceDb,
+      { userId: SYNC_USER, role: "authenticated" },
+      (tx) =>
+        pullSpaceDelta(tx, spaceId, {
+          sinceXid: 0,
+          sinceSeq: 0,
+          limit: 500,
+        }),
+    );
+    const startSeq = baseline.cursorSeq;
+    expect(startSeq).toBeGreaterThan(0);
+
+    const legacyDocIds = [
+      "cc333333-3001-4333-8333-000000000001",
+      "cc333333-3002-4333-8333-000000000002",
+      "cc333333-3003-4333-8333-000000000003",
+    ];
+    for (const [idx, id] of legacyDocIds.entries()) {
+      await withSpaceTransaction(
+        spaceDb,
+        { userId: SYNC_USER, role: "authenticated" },
+        async (tx) => {
+          await tx.insert(documents).values({
+            id,
+            spaceId,
+            kind: "web",
+            title: `Legacy Rollout Doc ${String(idx)}`,
+          });
+        },
+      );
+    }
+
+    const PullResponseSchema = z.object({
+      cursorSeq: z.number().int().nonnegative(),
+      hasMore: z.boolean(),
+      documents: z.array(
+        z.object({
+          id: z.string(),
+          syncSeq: z.number().int().nonnegative(),
+        }),
+      ),
+      snapshots: z.array(z.unknown()),
+      highlights: z.array(z.unknown()),
+      recallCards: z.array(z.unknown()),
+      notes: z.array(z.unknown()),
+    });
+
+    const page1Resp = await app.request(
+      `/v1/sync/pull?sinceSeq=${String(startSeq)}&limit=2`,
+      { headers: { authorization: `Bearer ${jwt}` } },
+    );
+    expect(page1Resp.status).toBe(200);
+    const page1 = PullResponseSchema.parse(await page1Resp.json());
+    expect(page1.documents.map((d) => d.id)).toEqual([
+      "cc333333-3001-4333-8333-000000000001",
+      "cc333333-3002-4333-8333-000000000002",
+    ]);
+    expect(page1.hasMore).toBe(true);
+    expect(page1.cursorSeq).toBeGreaterThan(startSeq);
+
+    const page2Resp = await app.request(
+      `/v1/sync/pull?sinceSeq=${String(page1.cursorSeq)}&limit=2`,
+      { headers: { authorization: `Bearer ${jwt}` } },
+    );
+    expect(page2Resp.status).toBe(200);
+    const page2 = PullResponseSchema.parse(await page2Resp.json());
+    expect(page2.documents.map((d) => d.id)).toEqual([
+      "cc333333-3003-4333-8333-000000000003",
+    ]);
+    expect(page2.hasMore).toBe(false);
+    expect(page2.cursorSeq).toBeGreaterThan(page1.cursorSeq);
+
+    const page3Resp = await app.request(
+      `/v1/sync/pull?sinceSeq=${String(page2.cursorSeq)}&limit=2`,
+      { headers: { authorization: `Bearer ${jwt}` } },
+    );
+    expect(page3Resp.status).toBe(200);
+    const page3 = PullResponseSchema.parse(await page3Resp.json());
+    expect(page3.documents).toEqual([]);
+    expect(page3.hasMore).toBe(false);
+    expect(page3.cursorSeq).toBe(page2.cursorSeq);
+
+    const directLegacy = await withSpaceTransaction(
+      spaceDb,
+      { userId: SYNC_USER, role: "authenticated" },
+      (tx) =>
+        pullSpaceDelta(tx, spaceId, {
+          sinceSeq: page1.cursorSeq,
+          limit: 5,
+        }),
+    );
+    expect(directLegacy.documents.map((d) => d.id)).toEqual([
+      "cc333333-3003-4333-8333-000000000003",
+    ]);
+    expect(directLegacy.hasMore).toBe(false);
   });
 });

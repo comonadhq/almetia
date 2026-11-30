@@ -251,7 +251,7 @@ const ImportKindleCloudHtmlInputSchema = z.strictObject({
 });
 
 const SyncPullInputSchema = z.strictObject({
-  sinceXid: z.coerce.number().int().nonnegative().default(0),
+  sinceXid: z.coerce.number().int().nonnegative().optional(),
   sinceSeq: z.coerce.number().int().nonnegative().default(0),
   limit: z.coerce.number().int().min(1).max(500).default(100),
 });
@@ -2113,9 +2113,7 @@ export const appRouter = createTRPCRouter({
         scope: "space:read",
         inputSchema: SyncPullInputSchema,
       })
-      .input(
-        SyncPullInputSchema.default({ sinceXid: 0, sinceSeq: 0, limit: 100 }),
-      )
+      .input(SyncPullInputSchema.default({ sinceSeq: 0, limit: 100 }))
       .query(async ({ ctx, input }) => {
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const result = await runDomainEffect(
@@ -2124,7 +2122,9 @@ export const appRouter = createTRPCRouter({
             (tx) =>
               Effect.promise(() =>
                 pullSpaceDelta(tx, ctx.principal.spaceId, {
-                  sinceXid: input.sinceXid,
+                  ...(input.sinceXid !== undefined
+                    ? { sinceXid: input.sinceXid }
+                    : {}),
                   sinceSeq: input.sinceSeq,
                   limit: input.limit,
                 }),
