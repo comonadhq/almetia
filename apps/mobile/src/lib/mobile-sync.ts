@@ -1,5 +1,6 @@
 import type { ReviewRating } from "@almetia/schemas";
 import {
+  compareSyncCursor,
   type LocalSpaceStore,
   type SyncCursor,
   type SyncCursorState,
@@ -201,28 +202,48 @@ export async function flushOutbox(
 export async function pullMobileDelta(options: MobileSyncOptions): Promise<{
   readonly stats: SyncCursorState;
   readonly widgetProps: DailyRecallWidgetProps;
+  readonly pagesPulled: number;
 }> {
   const fetchFn: MobileFetch =
     options.fetchFn ?? ((url, init) => fetch(url, init));
   const base = options.apiBaseUrl.replace(/\/$/, "");
-  const sinceSeq = options.store.getCursor();
   const limit = options.limit ?? 200;
-  const resp = await fetchFn(
-    `${base}/v1/sync/pull?sinceSeq=${sinceSeq}&limit=${limit}`,
-    {
-      headers: {
-        authorization: `Bearer ${options.authToken}`,
+  const maxPages = options.maxPages ?? 1_000;
+
+  let cursor = options.store.getSyncCursor();
+  let stats = options.store.getStats();
+  let pagesPulled = 0;
+
+  while (pagesPulled < maxPages) {
+    const resp = await fetchFn(
+      `${base}/v1/sync/pull?sinceXid=${cursor.xid}&sinceSeq=${cursor.seq}&limit=${limit}`,
+      {
+        headers: {
+          authorization: `Bearer ${options.authToken}`,
+        },
       },
-    },
-  );
-  if (!resp.ok) {
-    throw new Error(`Mobile sync pull failed with HTTP ${resp.status}`);
+    );
+    if (!resp.ok) {
+      throw new Error(`Mobile sync pull failed with HTTP ${resp.status}`);
+    }
+    const delta = SyncDeltaPayloadSchema.parse(await resp.json());
+    stats = options.store.applyDelta(delta);
+    pagesPulled += 1;
+    if (!delta.hasMore) {
+      const dueCards = options.store.listDueRecallCards(options.nowIso, 15);
+      const widgetProps = buildDailyRecallWidgetProps(dueCards);
+      return { stats, widgetProps, pagesPulled };
+    }
+    const nextCursor = options.store.getSyncCursor();
+    if (compareSyncCursor(nextCursor, cursor) <= 0) {
+      throw new Error(
+        "Mobile sync pull cursor did not advance while hasMore was true",
+      );
+    }
+    cursor = nextCursor;
   }
-  const delta = SyncDeltaPayloadSchema.parse(await resp.json());
-  const stats = options.store.applyDelta(delta);
-  const dueCards = options.store.listDueRecallCards(options.nowIso, 15);
-  const widgetProps = buildDailyRecallWidgetProps(dueCards);
-  return { stats, widgetProps };
+
+  throw new Error(`Mobile sync pull exceeded maximum page limit (${maxPages})`);
 }
 
 export async function syncMobileSpace(

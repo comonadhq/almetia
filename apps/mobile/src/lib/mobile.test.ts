@@ -3,6 +3,7 @@ import { createLocalSpaceStore, openAutoSqlite } from "@almetia/sqlite-sync";
 import { z } from "zod";
 import {
   flushOutbox,
+  pullMobileDelta,
   queueOfflineHighlight,
   syncMobileSpace,
 } from "./mobile-sync";
@@ -278,6 +279,119 @@ describe("@almetia/mobile offline sync, share capture, and widget props", () => 
     expect(
       store.getOutboxItem("url:https://almetia.com/share-400")?.status,
     ).toBe("failed");
+
+    store.close();
+  });
+
+  test("loops pullMobileDelta across multiple pages using (sinceXid, sinceSeq) until hasMore is false", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+
+    const requestedUrls: string[] = [];
+    const pages = [
+      {
+        cursorXid: 100,
+        cursorSeq: 1,
+        nextCursor: { xid: 100, seq: 1 },
+        hasMore: true,
+        documents: [
+          {
+            id: "doc-p1",
+            spaceId: "space-a",
+            kind: "web",
+            title: "Page 1 Doc",
+            author: null,
+            canonicalUrl: null,
+            readingStatus: "inbox",
+            brainStatus: "none",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            syncSeq: 1,
+            syncXid: 100,
+            updatedAt: "2026-11-30T00:00:01.000Z",
+            deletedAt: null,
+          },
+        ],
+        snapshots: [],
+        highlights: [],
+        recallCards: [],
+        notes: [],
+      },
+      {
+        cursorXid: 101,
+        cursorSeq: 2,
+        nextCursor: { xid: 101, seq: 2 },
+        hasMore: false,
+        documents: [
+          {
+            id: "doc-p2",
+            spaceId: "space-a",
+            kind: "web",
+            title: "Page 2 Doc",
+            author: null,
+            canonicalUrl: null,
+            readingStatus: "inbox",
+            brainStatus: "none",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            syncSeq: 2,
+            syncXid: 101,
+            updatedAt: "2026-11-30T00:00:02.000Z",
+            deletedAt: null,
+          },
+        ],
+        snapshots: [],
+        highlights: [],
+        recallCards: [],
+        notes: [],
+      },
+    ];
+
+    let index = 0;
+    const pulled = await pullMobileDelta({
+      store,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-a",
+      limit: 1,
+      fetchFn: async (url) => {
+        requestedUrls.push(url);
+        const page = pages[index];
+        index += 1;
+        return new Response(JSON.stringify(page), { status: 200 });
+      },
+    });
+
+    expect(requestedUrls).toEqual([
+      "http://api.local/v1/sync/pull?sinceXid=0&sinceSeq=0&limit=1",
+      "http://api.local/v1/sync/pull?sinceXid=100&sinceSeq=1&limit=1",
+    ]);
+    expect(pulled.stats.documentsCount).toBe(2);
+    expect(store.getSyncCursor()).toEqual({ xid: 101, seq: 2 });
+
+    await expect(
+      pullMobileDelta({
+        store,
+        apiBaseUrl: "http://api.local",
+        authToken: "jwt-a",
+        limit: 1,
+        fetchFn: async () =>
+          new Response(
+            JSON.stringify({
+              cursorXid: 101,
+              cursorSeq: 2,
+              nextCursor: { xid: 101, seq: 2 },
+              hasMore: true,
+              documents: [],
+              snapshots: [],
+              highlights: [],
+              recallCards: [],
+              notes: [],
+            }),
+            { status: 200 },
+          ),
+      }),
+    ).rejects.toThrow("cursor did not advance");
 
     store.close();
   });

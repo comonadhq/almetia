@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createLocalSpaceStore, openAutoSqlite } from "@almetia/sqlite-sync";
-import { createCompanionApp, generateLaunchToken } from "./server";
+import { createCompanionApp, generateLaunchToken, pullDelta } from "./server";
 
 const SAMPLE_CLIPPINGS = `Cunning Intelligence (Detienne & Vernant)
 - Your Highlight on Location 101-104 | Added on Friday, November 29, 2026 10:00:00 AM
@@ -200,6 +200,95 @@ describe("@almetia/desktop loopback companion", () => {
       cloudCalls.filter((u) => u.includes("/v1/ingestion/kindle-clippings"))
         .length,
     ).toBe(1);
+
+    store.close();
+  });
+
+  test("loops pullDelta across pages using (sinceXid, sinceSeq) until hasMore is false", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+
+    const requestedUrls: string[] = [];
+    const pages = [
+      {
+        cursorXid: 50,
+        cursorSeq: 10,
+        nextCursor: { xid: 50, seq: 10 },
+        hasMore: true,
+        documents: [
+          {
+            id: "desk-doc-1",
+            spaceId: "space-desk",
+            kind: "web",
+            title: "Desktop Page 1",
+            author: null,
+            canonicalUrl: null,
+            readingStatus: "inbox",
+            brainStatus: "none",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            syncSeq: 10,
+            syncXid: 50,
+            updatedAt: "2026-11-30T00:00:01.000Z",
+            deletedAt: null,
+          },
+        ],
+        snapshots: [],
+        highlights: [],
+        recallCards: [],
+        notes: [],
+      },
+      {
+        cursorXid: 51,
+        cursorSeq: 11,
+        nextCursor: { xid: 51, seq: 11 },
+        hasMore: false,
+        documents: [
+          {
+            id: "desk-doc-2",
+            spaceId: "space-desk",
+            kind: "web",
+            title: "Desktop Page 2",
+            author: null,
+            canonicalUrl: null,
+            readingStatus: "inbox",
+            brainStatus: "none",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            syncSeq: 11,
+            syncXid: 51,
+            updatedAt: "2026-11-30T00:00:02.000Z",
+            deletedAt: null,
+          },
+        ],
+        snapshots: [],
+        highlights: [],
+        recallCards: [],
+        notes: [],
+      },
+    ];
+
+    let idx = 0;
+    const stats = await pullDelta({
+      store,
+      cloudApiBaseUrl: "http://cloud.local",
+      cloudAuthToken: "token-desk",
+      limit: 1,
+      fetchFn: async (url) => {
+        requestedUrls.push(url);
+        const page = pages[idx];
+        idx += 1;
+        return new Response(JSON.stringify(page), { status: 200 });
+      },
+    });
+
+    expect(requestedUrls).toEqual([
+      "http://cloud.local/v1/sync/pull?sinceXid=0&sinceSeq=0&limit=1",
+      "http://cloud.local/v1/sync/pull?sinceXid=50&sinceSeq=10&limit=1",
+    ]);
+    expect(stats.documentsCount).toBe(2);
+    expect(store.getSyncCursor()).toEqual({ xid: 51, seq: 11 });
 
     store.close();
   });

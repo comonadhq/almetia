@@ -1,6 +1,7 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { parseKindleNotebookBooksHtml } from "@almetia/connectors";
 import {
+  compareSyncCursor,
   type LocalSpaceStore,
   type SyncCursorState,
   SyncDeltaPayloadSchema,
@@ -65,22 +66,45 @@ export async function pullDelta(options: {
   readonly cloudApiBaseUrl: string;
   readonly cloudAuthToken: string;
   readonly fetchFn: CompanionFetch;
+  readonly limit?: number;
+  readonly maxPages?: number;
 }): Promise<SyncCursorState> {
-  const sinceSeq = options.store.getCursor();
   const base = options.cloudApiBaseUrl.replace(/\/$/, "");
-  const resp = await options.fetchFn(
-    `${base}/v1/sync/pull?sinceSeq=${sinceSeq}&limit=200`,
-    {
-      headers: {
-        authorization: `Bearer ${options.cloudAuthToken}`,
+  const limit = options.limit ?? 200;
+  const maxPages = options.maxPages ?? 1_000;
+
+  let cursor = options.store.getSyncCursor();
+  let stats = options.store.getStats();
+  let pagesPulled = 0;
+
+  while (pagesPulled < maxPages) {
+    const resp = await options.fetchFn(
+      `${base}/v1/sync/pull?sinceXid=${cursor.xid}&sinceSeq=${cursor.seq}&limit=${limit}`,
+      {
+        headers: {
+          authorization: `Bearer ${options.cloudAuthToken}`,
+        },
       },
-    },
-  );
-  if (!resp.ok) {
-    throw new Error(`Cloud sync pull failed with HTTP ${resp.status}`);
+    );
+    if (!resp.ok) {
+      throw new Error(`Cloud sync pull failed with HTTP ${resp.status}`);
+    }
+    const delta = SyncDeltaPayloadSchema.parse(await resp.json());
+    stats = options.store.applyDelta(delta);
+    pagesPulled += 1;
+    if (!delta.hasMore) {
+      return stats;
+    }
+    const nextCursor = options.store.getSyncCursor();
+    if (compareSyncCursor(nextCursor, cursor) <= 0) {
+      throw new Error(
+        "Cloud sync pull cursor did not advance while hasMore was true",
+      );
+    }
+    cursor = nextCursor;
   }
-  const delta = SyncDeltaPayloadSchema.parse(await resp.json());
-  return options.store.applyDelta(delta);
+
+  throw new Error(`Cloud sync pull exceeded maximum page limit (${maxPages})`);
 }
 
 export function createCompanionApp(config: CompanionConfig) {
