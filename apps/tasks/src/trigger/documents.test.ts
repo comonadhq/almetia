@@ -104,7 +104,7 @@ describe("apps/tasks cacheDocumentUrlTask [control:cache-terminal]", () => {
   let port = 0;
 
   beforeAll(async () => {
-    spaceDb = bootSpaceDb({ connectionString: DB_URL, max: 3 });
+    spaceDb = bootSpaceDb({ connectionString: DB_URL, max: 6 });
     await spaceDb.client`
       insert into auth.users (id, email)
       values (${TASK_USER}, 'tasks-b01@almetia.test')
@@ -416,11 +416,215 @@ describe("apps/tasks cacheDocumentUrlTask [control:cache-terminal]", () => {
       expect(firstAttempt.attempts).toBe(1);
     }
 
+    await spaceDb.db
+      .update(documents)
+      .set({ fetchStatus: "pending", fetchError: null })
+      .where(eq(documents.id, docId));
+
     dnsRecovered = true;
     const retryAttempt = await executeCacheDocumentUrl(
       { spaceId, documentId: docId },
       { spaceDb, webFetchLayer: flakyDnsLayer },
     );
     expect(retryAttempt.status).toBe("ready");
+  });
+
+  test("claims only pending Documents atomically and never overwrites a ready Document from a stale worker", async () => {
+    const [readyDoc] = await spaceDb.db
+      .insert(documents)
+      .values({
+        spaceId,
+        kind: "web",
+        title: "Already Ready Article",
+        canonicalUrl: `http://fixtures.almetia.test:${port}/race-ready`,
+        fetchStatus: "ready",
+        fetchError: null,
+        fetchAttempts: 1,
+      })
+      .returning({ id: documents.id });
+    const readyDocId = readyDoc?.id ?? "";
+    expect(readyDocId.length).toBeGreaterThan(0);
+
+    const [existingSnap] = await spaceDb.db
+      .insert(documentSnapshots)
+      .values({
+        spaceId,
+        documentId: readyDocId,
+        markdownContent: "Existing archived snapshot body.",
+        sanitizedHtml: "<p>Existing archived snapshot body.</p>",
+        extractedWith: "defuddle",
+        contentHash: "ready-doc-hash-1",
+      })
+      .returning({ id: documentSnapshots.id });
+    const existingSnapId = existingSnap?.id ?? "";
+    expect(existingSnapId.length).toBeGreaterThan(0);
+
+    let readyFetchCalls = 0;
+    const failingLayer = Layer.succeed(WebFetchService, {
+      fetchHtml: async () => {
+        readyFetchCalls += 1;
+        throw new Error("stale upstream failure");
+      },
+    });
+
+    const staleReadyRun = await executeCacheDocumentUrl(
+      { spaceId, documentId: readyDocId },
+      { spaceDb, webFetchLayer: failingLayer },
+    );
+    expect(staleReadyRun).toEqual({
+      status: "ready",
+      documentId: readyDocId,
+      snapshotId: existingSnapId,
+    });
+    expect(readyFetchCalls).toBe(0);
+
+    const [readyDocAfter] = await spaceDb.db
+      .select({
+        fetchStatus: documents.fetchStatus,
+        fetchError: documents.fetchError,
+        fetchAttempts: documents.fetchAttempts,
+      })
+      .from(documents)
+      .where(eq(documents.id, readyDocId));
+    expect(readyDocAfter).toEqual({
+      fetchStatus: "ready",
+      fetchError: null,
+      fetchAttempts: 1,
+    });
+
+    const [concurrentDoc] = await spaceDb.db
+      .insert(documents)
+      .values({
+        spaceId,
+        kind: "web",
+        title: "Concurrent Claim Target",
+        canonicalUrl: `http://fixtures.almetia.test:${port}/race-concurrent`,
+        fetchStatus: "pending",
+      })
+      .returning({ id: documents.id });
+    const concurrentDocId = concurrentDoc?.id ?? "";
+    expect(concurrentDocId.length).toBeGreaterThan(0);
+
+    let concurrentFetchCalls = 0;
+    let notifyFirstFetchStarted: (() => void) | undefined;
+    const firstFetchStarted = new Promise<void>((resolve) => {
+      notifyFirstFetchStarted = resolve;
+    });
+    let releaseFirstFetch: (() => void) | undefined;
+    const firstFetchGate = new Promise<void>((resolve) => {
+      releaseFirstFetch = resolve;
+    });
+    const concurrentLayer = Layer.succeed(WebFetchService, {
+      fetchHtml: async () => {
+        concurrentFetchCalls += 1;
+        notifyFirstFetchStarted?.();
+        await firstFetchGate;
+        return `<!doctype html><html><head><title>Concurrent Winner</title></head><body><article><h1>Concurrent Winner</h1><p>${FIXTURE_PAGES[1]?.body ?? ""}</p></article></body></html>`;
+      },
+    });
+
+    const firstRunPromise = executeCacheDocumentUrl(
+      { spaceId, documentId: concurrentDocId },
+      { spaceDb, webFetchLayer: concurrentLayer },
+    );
+    await firstFetchStarted;
+
+    const secondRunResult = await executeCacheDocumentUrl(
+      { spaceId, documentId: concurrentDocId },
+      { spaceDb, webFetchLayer: concurrentLayer },
+    );
+    expect(secondRunResult).toEqual({
+      status: "failed",
+      documentId: concurrentDocId,
+      error: "already_fetching",
+      attempts: 1,
+    });
+
+    releaseFirstFetch?.();
+    const firstRunResult = await firstRunPromise;
+
+    expect(concurrentFetchCalls).toBe(1);
+    expect(firstRunResult.status).toBe("ready");
+    const [concurrentDocAfter] = await spaceDb.db
+      .select({
+        fetchStatus: documents.fetchStatus,
+        fetchError: documents.fetchError,
+        fetchAttempts: documents.fetchAttempts,
+      })
+      .from(documents)
+      .where(eq(documents.id, concurrentDocId));
+    expect(concurrentDocAfter).toEqual({
+      fetchStatus: "ready",
+      fetchError: null,
+      fetchAttempts: 1,
+    });
+
+    const [staleRaceDoc] = await spaceDb.db
+      .insert(documents)
+      .values({
+        spaceId,
+        kind: "web",
+        title: "Stale Worker Race Target",
+        canonicalUrl: `http://fixtures.almetia.test:${port}/race-stale`,
+        fetchStatus: "pending",
+      })
+      .returning({ id: documents.id });
+    const staleRaceDocId = staleRaceDoc?.id ?? "";
+    expect(staleRaceDocId.length).toBeGreaterThan(0);
+
+    let notifyWorkerAClaimed: (() => void) | undefined;
+    const workerAClaimed = new Promise<void>((resolve) => {
+      notifyWorkerAClaimed = resolve;
+    });
+    let releaseWorkerA: (() => void) | undefined;
+    const workerAGate = new Promise<void>((resolve) => {
+      releaseWorkerA = resolve;
+    });
+
+    const staleWorkerALayer = Layer.succeed(WebFetchService, {
+      fetchHtml: async () => {
+        notifyWorkerAClaimed?.();
+        await workerAGate;
+        throw new Error("worker A timed out after retry succeeded");
+      },
+    });
+    const freshWorkerBLayer = Layer.succeed(WebFetchService, {
+      fetchHtml: async () =>
+        `<!doctype html><html><head><title>Fresh Retry Winner</title></head><body><article><h1>Fresh Retry Winner</h1><p>${FIXTURE_PAGES[2]?.body ?? ""}</p></article></body></html>`,
+    });
+
+    const workerAPromise = executeCacheDocumentUrl(
+      { spaceId, documentId: staleRaceDocId },
+      { spaceDb, webFetchLayer: staleWorkerALayer },
+    );
+    await workerAClaimed;
+
+    await spaceDb.db
+      .update(documents)
+      .set({ fetchStatus: "pending", fetchError: null })
+      .where(eq(documents.id, staleRaceDocId));
+
+    const workerBResult = await executeCacheDocumentUrl(
+      { spaceId, documentId: staleRaceDocId },
+      { spaceDb, webFetchLayer: freshWorkerBLayer },
+    );
+    expect(workerBResult.status).toBe("ready");
+
+    releaseWorkerA?.();
+    await workerAPromise;
+
+    const [staleRaceAfter] = await spaceDb.db
+      .select({
+        fetchStatus: documents.fetchStatus,
+        fetchError: documents.fetchError,
+        fetchAttempts: documents.fetchAttempts,
+      })
+      .from(documents)
+      .where(eq(documents.id, staleRaceDocId));
+    expect(staleRaceAfter).toEqual({
+      fetchStatus: "ready",
+      fetchError: null,
+      fetchAttempts: 2,
+    });
   });
 });

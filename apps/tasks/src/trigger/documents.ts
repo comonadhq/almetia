@@ -1,4 +1,5 @@
 import {
+  type AlmetiaDb,
   bootSpaceDb,
   documents,
   documentSnapshots,
@@ -27,7 +28,18 @@ import {
 } from "@almetia/jobs";
 import { logError, logInfo } from "@almetia/logger";
 import { queue, schedules, schemaTask } from "@trigger.dev/sdk/v3";
-import { and, eq, inArray, isNull, lt, sql } from "drizzle-orm";
+import {
+  and,
+  desc,
+  eq,
+  inArray,
+  isNotNull,
+  isNull,
+  lt,
+  ne,
+  or,
+  sql,
+} from "drizzle-orm";
 import { Cause, Effect, Exit, type Layer, Option } from "effect";
 
 export const almetiaDbQueue = queue({
@@ -95,9 +107,74 @@ async function lookupSpaceOwnerId(
   return rows[0]?.owner_id ?? null;
 }
 
+async function findLatestSnapshotId(
+  tx: AlmetiaDb,
+  spaceId: string,
+  documentId: string,
+): Promise<string> {
+  const latestSnaps = await tx
+    .select({ id: documentSnapshots.id })
+    .from(documentSnapshots)
+    .where(
+      and(
+        eq(documentSnapshots.spaceId, spaceId),
+        eq(documentSnapshots.documentId, documentId),
+        isNull(documentSnapshots.deletedAt),
+      ),
+    )
+    .orderBy(desc(documentSnapshots.capturedAt))
+    .limit(1);
+  return latestSnaps[0]?.id ?? "";
+}
+
+async function resolveStaleOutcome(
+  tx: AlmetiaDb,
+  spaceId: string,
+  documentId: string,
+  fallbackAttempts: number,
+): Promise<FetchSettled> {
+  const currentRows = await tx
+    .select({
+      fetchStatus: documents.fetchStatus,
+      fetchError: documents.fetchError,
+      fetchAttempts: documents.fetchAttempts,
+    })
+    .from(documents)
+    .where(
+      and(
+        eq(documents.spaceId, spaceId),
+        eq(documents.id, documentId),
+        isNull(documents.deletedAt),
+      ),
+    )
+    .limit(1);
+  const current = currentRows[0];
+  if (current?.fetchStatus === "ready") {
+    const snapshotId = await findLatestSnapshotId(tx, spaceId, documentId);
+    return {
+      status: "ready",
+      documentId,
+      snapshotId,
+    };
+  }
+  return {
+    status: "failed",
+    documentId,
+    error: "stale_attempt",
+    attempts: current?.fetchAttempts ?? fallbackAttempts,
+  };
+}
+
 type ClaimResult =
   | { readonly kind: "missing" }
+  | { readonly kind: "already_ready"; readonly snapshotId: string }
+  | { readonly kind: "already_fetching"; readonly attempts: number }
   | { readonly kind: "already_blocked"; readonly attempts: number }
+  | {
+      readonly kind: "already_failed";
+      readonly error: string;
+      readonly attempts: number;
+    }
   | { readonly kind: "missing_url"; readonly attempts: number }
   | {
       readonly kind: "claimed";
@@ -140,12 +217,50 @@ export async function executeCacheDocumentUrl(
     deps.spaceDb,
     { userId: ownerId, role: "authenticated" },
     async (tx) => {
-      const existingRows = await tx
-        .select({
-          id: documents.id,
+      const claimedRows = await tx
+        .update(documents)
+        .set({
+          fetchStatus: "fetching",
+          fetchError: null,
+          fetchAttempts: sql`${documents.fetchAttempts} + 1`,
+        })
+        .where(
+          and(
+            eq(documents.spaceId, payload.spaceId),
+            eq(documents.id, payload.documentId),
+            eq(documents.fetchStatus, "pending"),
+            or(
+              isNull(documents.fetchError),
+              ne(documents.fetchError, "blocked_target"),
+            ),
+            isNotNull(documents.canonicalUrl),
+            sql`btrim(${documents.canonicalUrl}) <> ''`,
+            isNull(documents.deletedAt),
+          ),
+        )
+        .returning({
           title: documents.title,
           author: documents.author,
           canonicalUrl: documents.canonicalUrl,
+          fetchAttempts: documents.fetchAttempts,
+        });
+
+      const claimed = claimedRows[0];
+      if (claimed !== undefined && claimed.canonicalUrl !== null) {
+        return {
+          kind: "claimed",
+          title: claimed.title,
+          author: claimed.author,
+          canonicalUrl: claimed.canonicalUrl,
+          attempts: claimed.fetchAttempts,
+        };
+      }
+
+      const existingRows = await tx
+        .select({
+          id: documents.id,
+          canonicalUrl: documents.canonicalUrl,
+          fetchStatus: documents.fetchStatus,
           fetchError: documents.fetchError,
           fetchAttempts: documents.fetchAttempts,
         })
@@ -164,8 +279,29 @@ export async function executeCacheDocumentUrl(
         return { kind: "missing" };
       }
 
+      if (doc.fetchStatus === "ready") {
+        const snapshotId = await findLatestSnapshotId(
+          tx,
+          payload.spaceId,
+          payload.documentId,
+        );
+        return { kind: "already_ready", snapshotId };
+      }
+
+      if (doc.fetchStatus === "fetching") {
+        return { kind: "already_fetching", attempts: doc.fetchAttempts };
+      }
+
       if (doc.fetchError === "blocked_target") {
         return { kind: "already_blocked", attempts: doc.fetchAttempts };
+      }
+
+      if (doc.fetchStatus === "failed") {
+        return {
+          kind: "already_failed",
+          error: doc.fetchError ?? "fetch_failed",
+          attempts: doc.fetchAttempts,
+        };
       }
 
       if (doc.canonicalUrl === null || doc.canonicalUrl.trim().length === 0) {
@@ -180,39 +316,21 @@ export async function executeCacheDocumentUrl(
             and(
               eq(documents.spaceId, payload.spaceId),
               eq(documents.id, payload.documentId),
+              eq(documents.fetchStatus, "pending"),
               isNull(documents.deletedAt),
             ),
           )
           .returning({ fetchAttempts: documents.fetchAttempts });
+        if (updated[0] === undefined) {
+          return { kind: "already_fetching", attempts: doc.fetchAttempts };
+        }
         return {
           kind: "missing_url",
-          attempts: updated[0]?.fetchAttempts ?? doc.fetchAttempts + 1,
+          attempts: updated[0].fetchAttempts,
         };
       }
 
-      const claimed = await tx
-        .update(documents)
-        .set({
-          fetchStatus: "fetching",
-          fetchError: null,
-          fetchAttempts: sql`${documents.fetchAttempts} + 1`,
-        })
-        .where(
-          and(
-            eq(documents.spaceId, payload.spaceId),
-            eq(documents.id, payload.documentId),
-            isNull(documents.deletedAt),
-          ),
-        )
-        .returning({ fetchAttempts: documents.fetchAttempts });
-
-      return {
-        kind: "claimed",
-        title: doc.title,
-        author: doc.author,
-        canonicalUrl: doc.canonicalUrl,
-        attempts: claimed[0]?.fetchAttempts ?? doc.fetchAttempts + 1,
-      };
+      return { kind: "already_fetching", attempts: doc.fetchAttempts };
     },
   );
 
@@ -224,11 +342,31 @@ export async function executeCacheDocumentUrl(
         error: "document_not_found",
         attempts: 0,
       };
+    case "already_ready":
+      return {
+        status: "ready",
+        documentId: payload.documentId,
+        snapshotId: claim.snapshotId,
+      };
+    case "already_fetching":
+      return {
+        status: "failed",
+        documentId: payload.documentId,
+        error: "already_fetching",
+        attempts: claim.attempts,
+      };
     case "already_blocked":
       return {
         status: "failed",
         documentId: payload.documentId,
         error: "blocked_target",
+        attempts: claim.attempts,
+      };
+    case "already_failed":
+      return {
+        status: "failed",
+        documentId: payload.documentId,
+        error: claim.error,
         attempts: claim.attempts,
       };
     case "missing_url":
@@ -258,11 +396,11 @@ export async function executeCacheDocumentUrl(
     const fetchError = formatFetchError(
       failure instanceof IngestionError ? failure : undefined,
     );
-    await withSpaceTransaction(
+    const settledFailure = await withSpaceTransaction<FetchSettled>(
       deps.spaceDb,
       { userId: ownerId, role: "authenticated" },
       async (tx) => {
-        await tx
+        const failedRows = await tx
           .update(documents)
           .set({
             fetchStatus: "failed",
@@ -272,85 +410,121 @@ export async function executeCacheDocumentUrl(
             and(
               eq(documents.spaceId, payload.spaceId),
               eq(documents.id, payload.documentId),
+              eq(documents.fetchStatus, "fetching"),
+              eq(documents.fetchAttempts, claim.attempts),
               isNull(documents.deletedAt),
             ),
+          )
+          .returning({ id: documents.id });
+        if (failedRows[0] === undefined) {
+          return resolveStaleOutcome(
+            tx,
+            payload.spaceId,
+            payload.documentId,
+            claim.attempts,
           );
+        }
+        return {
+          status: "failed",
+          documentId: payload.documentId,
+          error: fetchError,
+          attempts: claim.attempts,
+        };
       },
     );
-    logError("task.document.cache_url.failed", {
-      spaceId: payload.spaceId,
-      documentId: payload.documentId,
-      attempts: claim.attempts,
-      error: fetchError,
-    });
-    return {
-      status: "failed",
-      documentId: payload.documentId,
-      error: fetchError,
-      attempts: claim.attempts,
-    };
+    if (
+      settledFailure.status === "failed" &&
+      settledFailure.error === fetchError
+    ) {
+      logError("task.document.cache_url.failed", {
+        spaceId: payload.spaceId,
+        documentId: payload.documentId,
+        attempts: claim.attempts,
+        error: fetchError,
+      });
+    }
+    return settledFailure;
   }
 
   const extracted = exit.value;
   const sanitizedHtml = sanitize(extracted.sanitizedHtml);
 
-  const snapshotId = await withSpaceTransaction(
-    deps.spaceDb,
-    { userId: ownerId, role: "authenticated" },
-    async (tx) => {
-      const insertedSnaps = await tx
-        .insert(documentSnapshots)
-        .values({
-          spaceId: payload.spaceId,
-          documentId: payload.documentId,
-          markdownContent: extracted.markdown,
-          sanitizedHtml,
-          extractedWith: extracted.extractedWith,
-          contentHash: extracted.contentHash,
-        })
-        .returning({ id: documentSnapshots.id });
+  const settledReady = await withSpaceTransaction<{
+    readonly outcome: FetchSettled;
+    readonly committed: boolean;
+  }>(deps.spaceDb, { userId: ownerId, role: "authenticated" }, async (tx) => {
+    const nextTitle =
+      claim.title === claim.canonicalUrl ? extracted.title : claim.title;
 
-      const snap = insertedSnaps[0];
-      if (snap === undefined) {
-        throw new Error("Failed to persist document snapshot");
-      }
+    const updatedRows = await tx
+      .update(documents)
+      .set({
+        title: nextTitle,
+        author: claim.author ?? extracted.author,
+        fetchStatus: "ready",
+        fetchError: null,
+        wordCount: extracted.wordCount,
+      })
+      .where(
+        and(
+          eq(documents.spaceId, payload.spaceId),
+          eq(documents.id, payload.documentId),
+          eq(documents.fetchStatus, "fetching"),
+          eq(documents.fetchAttempts, claim.attempts),
+          isNull(documents.deletedAt),
+        ),
+      )
+      .returning({ id: documents.id });
 
-      const nextTitle =
-        claim.title === claim.canonicalUrl ? extracted.title : claim.title;
+    if (updatedRows[0] === undefined) {
+      return {
+        outcome: await resolveStaleOutcome(
+          tx,
+          payload.spaceId,
+          payload.documentId,
+          claim.attempts,
+        ),
+        committed: false,
+      };
+    }
 
-      await tx
-        .update(documents)
-        .set({
-          title: nextTitle,
-          author: claim.author ?? extracted.author,
-          fetchStatus: "ready",
-          fetchError: null,
-          wordCount: extracted.wordCount,
-        })
-        .where(
-          and(
-            eq(documents.spaceId, payload.spaceId),
-            eq(documents.id, payload.documentId),
-            isNull(documents.deletedAt),
-          ),
-        );
+    const insertedSnaps = await tx
+      .insert(documentSnapshots)
+      .values({
+        spaceId: payload.spaceId,
+        documentId: payload.documentId,
+        markdownContent: extracted.markdown,
+        sanitizedHtml,
+        extractedWith: extracted.extractedWith,
+        contentHash: extracted.contentHash,
+      })
+      .returning({ id: documentSnapshots.id });
 
-      return snap.id;
-    },
-  );
+    const snap = insertedSnaps[0];
+    if (snap === undefined) {
+      throw new Error("Failed to persist document snapshot");
+    }
 
-  logInfo("task.document.cache_url.ready", {
-    spaceId: payload.spaceId,
-    documentId: payload.documentId,
-    snapshotId,
-    attempts: claim.attempts,
+    return {
+      outcome: {
+        status: "ready",
+        documentId: payload.documentId,
+        snapshotId: snap.id,
+      },
+      committed: true,
+    };
   });
 
-  return {
-    status: "ready",
-    documentId: payload.documentId,
-    snapshotId,
-  };
+  if (settledReady.committed && settledReady.outcome.status === "ready") {
+    logInfo("task.document.cache_url.ready", {
+      spaceId: payload.spaceId,
+      documentId: payload.documentId,
+      snapshotId: settledReady.outcome.snapshotId,
+      attempts: claim.attempts,
+    });
+  }
+
+  return settledReady.outcome;
 }
 
 export const cacheDocumentUrlTask = schemaTask({

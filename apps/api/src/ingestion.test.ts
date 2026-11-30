@@ -27,7 +27,7 @@ describe("apps/api ingestion and triage doors [control:ingestion-idempotent]", (
   let jwksFetch: FetchLike;
 
   beforeAll(async () => {
-    spaceDb = bootSpaceDb({ connectionString: DB_URL, max: 3 });
+    spaceDb = bootSpaceDb({ connectionString: DB_URL, max: 8 });
     await spaceDb.client`
       insert into auth.users (id, email)
       values (${USER_ING}, 'ingestion-test@almetia.test')
@@ -615,5 +615,59 @@ describe("apps/api ingestion and triage doors [control:ingestion-idempotent]", (
     });
     expect(blockedRetry.status).toBe(400);
     expect(transport.runs.length).toBe(2);
+  });
+
+  test("documents.retryCache atomically transitions failed to pending once across overlapping retry requests", async () => {
+    const transport = createInMemoryJobTransport();
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/ing", fetchFn: jwksFetch },
+      jobTransport: transport,
+    });
+
+    const [failedDoc] = await spaceDb.db
+      .insert(documents)
+      .values({
+        spaceId,
+        kind: "web",
+        title: "Concurrent Retry Target",
+        canonicalUrl: "https://retry.example/concurrent-race",
+        fetchStatus: "failed",
+        fetchError: "http_error: HTTP 503",
+        fetchAttempts: 1,
+      })
+      .returning({ id: documents.id });
+    const docId = failedDoc?.id ?? "";
+    expect(docId.length).toBeGreaterThan(0);
+
+    const responses = await Promise.all(
+      Array.from({ length: 6 }, () =>
+        app.request("/v1/documents/retry-cache", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${jwt}`,
+          },
+          body: JSON.stringify({ documentId: docId }),
+        }),
+      ),
+    );
+
+    const statuses = responses.map((resp) => resp.status);
+    expect(statuses.filter((code) => code === 200).length).toBe(1);
+    expect(statuses.filter((code) => code === 400).length).toBe(5);
+    expect(transport.runs.length).toBe(1);
+
+    const [docAfter] = await spaceDb.db
+      .select({
+        fetchStatus: documents.fetchStatus,
+        fetchError: documents.fetchError,
+      })
+      .from(documents)
+      .where(eq(documents.id, docId));
+    expect(docAfter).toEqual({
+      fetchStatus: "pending",
+      fetchError: null,
+    });
   });
 });

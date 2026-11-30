@@ -37,7 +37,7 @@ import {
   TriageStateSchema,
 } from "@almetia/schemas";
 import { TRPCError } from "@trpc/server";
-import { and, desc, eq, isNotNull, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
 import { Effect } from "effect";
 import { z } from "zod";
 import { ALL_SCOPES, sha256Hex } from "../auth/jwks";
@@ -872,13 +872,46 @@ export const appRouter = createTRPCRouter({
             { userId: ctx.principal.userId, role: "authenticated" },
             (tx) =>
               Effect.promise<RetryOutcome>(async () => {
+                const updatedRows = await tx
+                  .update(documents)
+                  .set({
+                    fetchStatus: "pending",
+                    fetchError: null,
+                  })
+                  .where(
+                    and(
+                      eq(documents.spaceId, ctx.principal.spaceId),
+                      eq(documents.id, input.documentId),
+                      eq(documents.fetchStatus, "failed"),
+                      or(
+                        isNull(documents.fetchError),
+                        ne(documents.fetchError, "blocked_target"),
+                      ),
+                      isNotNull(documents.canonicalUrl),
+                      sql`btrim(${documents.canonicalUrl}) <> ''`,
+                      isNull(documents.deletedAt),
+                    ),
+                  )
+                  .returning({
+                    id: documents.id,
+                    spaceId: documents.spaceId,
+                    title: documents.title,
+                    canonicalUrl: documents.canonicalUrl,
+                    fetchStatus: documents.fetchStatus,
+                    fetchError: documents.fetchError,
+                    fetchAttempts: documents.fetchAttempts,
+                  });
+                const updated = updatedRows[0];
+                if (updated !== undefined) {
+                  return { kind: "reset", document: updated };
+                }
+
                 const rows = await tx
                   .select({
                     id: documents.id,
                     canonicalUrl: documents.canonicalUrl,
                     fetchStatus: documents.fetchStatus,
                     fetchError: documents.fetchError,
-                    fetchAttempts: documents.fetchAttempts,
                   })
                   .from(documents)
                   .where(
@@ -902,36 +935,7 @@ export const appRouter = createTRPCRouter({
                 if (doc.fetchError === "blocked_target") {
                   return { kind: "blocked_target" };
                 }
-                if (doc.fetchStatus !== "failed") {
-                  return { kind: "not_failed" };
-                }
-                const updatedRows = await tx
-                  .update(documents)
-                  .set({
-                    fetchStatus: "pending",
-                    fetchError: null,
-                  })
-                  .where(
-                    and(
-                      eq(documents.spaceId, ctx.principal.spaceId),
-                      eq(documents.id, input.documentId),
-                      isNull(documents.deletedAt),
-                    ),
-                  )
-                  .returning({
-                    id: documents.id,
-                    spaceId: documents.spaceId,
-                    title: documents.title,
-                    canonicalUrl: documents.canonicalUrl,
-                    fetchStatus: documents.fetchStatus,
-                    fetchError: documents.fetchError,
-                    fetchAttempts: documents.fetchAttempts,
-                  });
-                const updated = updatedRows[0];
-                if (updated === undefined) {
-                  return { kind: "not_found" };
-                }
-                return { kind: "reset", document: updated };
+                return { kind: "not_failed" };
               }),
           ),
           layer,
