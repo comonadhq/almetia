@@ -873,4 +873,120 @@ describe("apps/tasks capture replay, URL status sync, and 30-day purge", () => {
     );
     expect(snap?.sanitizedHtml).not.toContain("<img");
   });
+
+  test("creates search chunks for replayed Document Highlights, Standalone Highlights, and import batches", async () => {
+    const hlClaim = randomUUID();
+    const shClaim = randomUUID();
+    const impClaim = randomUUID();
+    const uniq = Date.now();
+
+    const seeded = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const [doc] = await tx
+          .insert(documents)
+          .values({
+            spaceId,
+            kind: "web",
+            title: "Indexed Highlight Parent",
+            canonicalUrl: `https://example.com/hl-idx-${uniq}`,
+            readingStatus: "inbox",
+            brainStatus: "none",
+            fetchStatus: "ready",
+          })
+          .returning({ id: documents.id });
+        if (doc === undefined) throw new Error("Failed to seed doc");
+
+        const hlRes = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'highlight', ${`hl-chunk-${uniq}`}, 'dhlc', ${JSON.stringify({ documentId: doc.id, text: `Replayed doc highlight ${uniq}`, note: "Doc hl note" })}::jsonb)
+          returning id::text as id
+        `);
+        const hlEventId = String(Array.from(hlRes)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${hlEventId}::uuid, ${hlClaim}::uuid, 300)
+        `);
+
+        const shRes = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'standalone_highlight', ${`sh-chunk-${uniq}`}, 'dshc', ${JSON.stringify({ text: `Replayed standalone highlight ${uniq}`, note: "Standalone note", provenance: "verified", attributedTo: "Seneca" })}::jsonb)
+          returning id::text as id
+        `);
+        const shEventId = String(Array.from(shRes)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${shEventId}::uuid, ${shClaim}::uuid, 300)
+        `);
+
+        const impPayload = {
+          from: "Essayist <essay@example.com>",
+          to: "abc1234567@inbox.almetia.com",
+          subject: `Indexed Newsletter ${uniq}`,
+          text: `Searchable newsletter chunk body ${uniq}.`,
+          html: null,
+          messageId: `<idx-nl-${uniq}@example.com>`,
+        };
+        const impRes = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'newsletter', ${`imp-chunk-${uniq}`}, 'dimpc', ${JSON.stringify(impPayload)}::jsonb)
+          returning id::text as id
+        `);
+        const impEventId = String(Array.from(impRes)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${impEventId}::uuid, ${impClaim}::uuid, 300)
+        `);
+
+        return { hlEventId, shEventId, impEventId };
+      },
+    );
+
+    const hlReplay = await executeCaptureReplay(
+      { spaceId, captureEventId: seeded.hlEventId, claimToken: hlClaim },
+      { spaceDb },
+    );
+    expect(hlReplay.outcome).toBe("completed");
+    if (hlReplay.outcome !== "completed" || !hlReplay.resultHighlightId) {
+      throw new Error("Expected highlight replay resultHighlightId");
+    }
+    const hlChunks = await spaceDb.db
+      .select({ content: chunks.content })
+      .from(chunks)
+      .where(eq(chunks.highlightId, hlReplay.resultHighlightId));
+    expect(hlChunks.map((c) => c.content)).toEqual([
+      `Replayed doc highlight ${uniq}\n\nNote: Doc hl note`,
+    ]);
+
+    const shReplay = await executeCaptureReplay(
+      { spaceId, captureEventId: seeded.shEventId, claimToken: shClaim },
+      { spaceDb },
+    );
+    expect(shReplay.outcome).toBe("completed");
+    if (shReplay.outcome !== "completed" || !shReplay.resultHighlightId) {
+      throw new Error("Expected standalone replay resultHighlightId");
+    }
+    const shChunks = await spaceDb.db
+      .select({ content: chunks.content })
+      .from(chunks)
+      .where(eq(chunks.highlightId, shReplay.resultHighlightId));
+    expect(shChunks.map((c) => c.content)).toEqual([
+      `Replayed standalone highlight ${uniq}\n\nNote: Standalone note`,
+    ]);
+
+    const impReplay = await executeCaptureReplay(
+      { spaceId, captureEventId: seeded.impEventId, claimToken: impClaim },
+      { spaceDb },
+    );
+    expect(impReplay.outcome).toBe("completed");
+    if (impReplay.outcome !== "completed" || !impReplay.resultDocumentId) {
+      throw new Error("Expected newsletter replay resultDocumentId");
+    }
+    const impChunks = await spaceDb.db
+      .select({ content: chunks.content })
+      .from(chunks)
+      .where(eq(chunks.documentId, impReplay.resultDocumentId));
+    expect(impChunks.length).toBeGreaterThanOrEqual(1);
+    expect(impChunks[0]?.content).toContain(
+      `Searchable newsletter chunk body ${uniq}.`,
+    );
+  });
 });

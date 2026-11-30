@@ -495,6 +495,20 @@ async function persistReplayImportBatch(
             contentHash,
             extractedWith: batch.sourceKind,
           });
+          const docVectors = await embedTextsWithFallback([
+            `${doc.title}\n\n${markdownContent.slice(0, 6_000)}`,
+          ]);
+          const docEmbedding = docVectors[0];
+          await tx.insert(chunks).values({
+            spaceId,
+            documentId,
+            chunkIndex: 0,
+            content: markdownContent.slice(0, 12_000),
+            embedding:
+              docEmbedding !== undefined && docEmbedding.length === 1536
+                ? [...docEmbedding]
+                : null,
+          });
         }
       }
     }
@@ -502,6 +516,11 @@ async function persistReplayImportBatch(
     if (firstDocumentId === null) {
       firstDocumentId = documentId;
     }
+
+    const newHighlightRows: {
+      readonly id: string;
+      readonly chunkText: string;
+    }[] = [];
 
     for (const hl of doc.highlights) {
       const hash = createHash("sha256")
@@ -517,7 +536,7 @@ async function persistReplayImportBatch(
           "utf8",
         )
         .digest("hex");
-      await tx
+      const insertedHl = await tx
         .insert(highlights)
         .values({
           spaceId,
@@ -530,7 +549,35 @@ async function persistReplayImportBatch(
           chapter: hl.chapter,
           contentHash: hash,
         })
-        .onConflictDoNothing();
+        .onConflictDoNothing()
+        .returning({ id: highlights.id });
+      const createdHl = insertedHl[0];
+      if (createdHl !== undefined) {
+        newHighlightRows.push({
+          id: createdHl.id,
+          chunkText: hl.note ? `${hl.text}\n\nNote: ${hl.note}` : hl.text,
+        });
+      }
+    }
+
+    if (newHighlightRows.length > 0) {
+      const hlEmbeddings = await embedTextsWithFallback(
+        newHighlightRows.map((item) => item.chunkText),
+      );
+      for (const [idx, hlRow] of newHighlightRows.entries()) {
+        const embedding = hlEmbeddings[idx];
+        await tx.insert(chunks).values({
+          spaceId,
+          documentId,
+          highlightId: hlRow.id,
+          chunkIndex: 0,
+          content: hlRow.chunkText,
+          embedding:
+            embedding !== undefined && embedding.length === 1536
+              ? [...embedding]
+              : null,
+        });
+      }
     }
   }
 
@@ -998,6 +1045,10 @@ export async function executeCaptureReplay(
 
     if (provider === "highlight") {
       const hlInput = HighlightPayloadSchema.parse(loaded.payload);
+      const chunkContent = hlInput.note
+        ? `${hlInput.text}\n\nNote: ${hlInput.note}`
+        : hlInput.text;
+      const embedding = await embedReplaySearchText(chunkContent);
       return await withSpaceTransaction(
         deps.spaceDb,
         { userId: ownerId, role: "authenticated" },
@@ -1069,6 +1120,16 @@ export async function executeCaptureReplay(
             })
             .onConflictDoNothing()
             .returning({ id: highlights.id });
+          if (inserted[0] !== undefined) {
+            await tx.insert(chunks).values({
+              spaceId: payload.spaceId,
+              documentId: hlInput.documentId,
+              highlightId: inserted[0].id,
+              chunkIndex: 0,
+              content: chunkContent,
+              embedding: embedding.length === 1536 ? [...embedding] : null,
+            });
+          }
           const resultId =
             inserted[0]?.id ??
             (
@@ -1122,6 +1183,10 @@ export async function executeCaptureReplay(
           attributedLocator: standalone.attributedLocator,
         },
       });
+      const chunkContent = prepared.note
+        ? `${prepared.text}\n\nNote: ${prepared.note}`
+        : prepared.text;
+      const embedding = await embedReplaySearchText(chunkContent);
       return await withSpaceTransaction(
         deps.spaceDb,
         { userId: ownerId, role: "authenticated" },
@@ -1150,6 +1215,14 @@ export async function executeCaptureReplay(
           let resultId: string;
           if (inserted[0] !== undefined) {
             resultId = inserted[0].id;
+            await tx.insert(chunks).values({
+              spaceId: payload.spaceId,
+              documentId: null,
+              highlightId: resultId,
+              chunkIndex: 0,
+              content: chunkContent,
+              embedding: embedding.length === 1536 ? [...embedding] : null,
+            });
           } else {
             const existingRows = await tx
               .select()
