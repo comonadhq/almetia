@@ -702,6 +702,14 @@ async function persistReplayImportBatch(
   return firstDocumentId;
 }
 
+function stripCaptureEnvelopeKind(
+  payload: Readonly<Record<string, unknown>>,
+): Record<string, unknown> {
+  return Object.fromEntries(
+    Object.entries(payload).filter(([key]) => key !== "kind"),
+  );
+}
+
 async function parseImportBatchFromCapture(
   provider: CaptureProvider,
   payload: Readonly<Record<string, unknown>>,
@@ -753,13 +761,15 @@ async function parseImportBatchFromCapture(
     }
     case "apple_books":
       return parseAppleBooksAnnotations(
-        AppleBooksImportPayloadSchema.parse(payload),
+        AppleBooksImportPayloadSchema.parse(stripCaptureEnvelopeKind(payload)),
       );
     case "kobo":
-      return parseKoboBookmarks(KoboImportPayloadSchema.parse(payload));
+      return parseKoboBookmarks(
+        KoboImportPayloadSchema.parse(stripCaptureEnvelopeKind(payload)),
+      );
     case "newsletter":
       return parseInboundNewsletter(
-        InboundNewsletterPayloadSchema.parse(payload),
+        InboundNewsletterPayloadSchema.parse(stripCaptureEnvelopeKind(payload)),
       ).batch;
     case "email": {
       const parsed = EmailPayloadSchema.parse(payload);

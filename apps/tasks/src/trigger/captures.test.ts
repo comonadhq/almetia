@@ -1492,4 +1492,88 @@ describe("apps/tasks capture replay, URL status sync, and 30-day purge", () => {
       ),
     ).toBe(true);
   });
+
+  test("strips top-level capture envelope kind before strict Apple Books, Kobo, and Newsletter replay validation", async () => {
+    const uniq = Date.now();
+    const cases: {
+      readonly provider: "apple_books" | "kobo" | "newsletter";
+      readonly claimToken: string;
+      readonly payload: Record<string, unknown>;
+    }[] = [
+      {
+        provider: "apple_books",
+        claimToken: randomUUID(),
+        payload: {
+          kind: "apple_books",
+          annotations: [
+            {
+              assetId: `ab-${uniq}`,
+              title: `Apple Books Replay ${uniq}`,
+              author: "Ada",
+              selectedText: `Apple Books highlight ${uniq}`,
+              note: "Margin thought",
+              chapter: "Ch 1",
+              location: "loc-1",
+            },
+          ],
+        },
+      },
+      {
+        provider: "kobo",
+        claimToken: randomUUID(),
+        payload: {
+          kind: "kobo",
+          bookmarks: [
+            {
+              volumeId: `kobo-${uniq}`,
+              title: `Kobo Replay ${uniq}`,
+              author: "Grace",
+              text: `Kobo highlight ${uniq}`,
+              annotation: "Bookmark note",
+              location: "loc-kobo-1",
+            },
+          ],
+        },
+      },
+      {
+        provider: "newsletter",
+        claimToken: randomUUID(),
+        payload: {
+          kind: "newsletter",
+          from: "editor@example.com",
+          to: "inbox-test@inbox.almetia.com",
+          subject: `Newsletter Envelope Replay ${uniq}`,
+          text: "Plain body saved through the API door.",
+        },
+      },
+    ];
+
+    for (const item of cases) {
+      const eventId = await withSpaceTransaction(
+        spaceDb,
+        { userId: USER_ID, role: "authenticated" },
+        async (tx) => {
+          const res = await tx.execute(sql`
+            insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+            values (${spaceId}::uuid, ${item.provider}, ${`env-${item.provider}-${uniq}`}, ${`d-${item.provider}`}, ${JSON.stringify(item.payload)}::jsonb)
+            returning id::text as id
+          `);
+          const id = String(Array.from(res)[0]?.id ?? "");
+          await tx.execute(sql`
+            select id from public.begin_capture_processing(${spaceId}::uuid, ${id}::uuid, ${item.claimToken}::uuid, 300)
+          `);
+          return id;
+        },
+      );
+
+      const replayed = await executeCaptureReplay(
+        { spaceId, captureEventId: eventId, claimToken: item.claimToken },
+        { spaceDb },
+      );
+      expect(replayed.outcome).toBe("completed");
+      if (replayed.outcome === "completed") {
+        expect(replayed.resultDocumentId).not.toBeNull();
+      }
+    }
+  });
 });
