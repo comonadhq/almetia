@@ -78,7 +78,7 @@ export function TwoAxisSection() {
     <section id="two-axes" className="mx-auto max-w-6xl px-6 py-20">
       <div className="max-w-2xl">
         <Badge variant="evergreen">Architectural Principle</Badge>
-        <h2 className="mt-4 font-serif text-3xl font-medium tracking-tight text-foreground sm:text-4xl">
+        <h2 className="mt-4 text-3xl font-semibold tracking-tight text-foreground sm:text-4xl">
           Reading queue state and Second Brain state do not belong in the same
           column.
         </h2>
@@ -103,19 +103,19 @@ export function TwoAxisSection() {
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-3 text-sm">
-            <div className="flex items-center justify-between rounded-lg border border-border bg-background px-3.5 py-2.5">
+            <div className="flex items-center justify-between rounded-material-base border border-border bg-background px-3.5 py-2.5">
               <span className="font-mono text-xs text-foreground">inbox</span>
               <span className="text-muted-foreground">
                 Fresh captures awaiting triage
               </span>
             </div>
-            <div className="flex items-center justify-between rounded-lg border border-border bg-background px-3.5 py-2.5">
+            <div className="flex items-center justify-between rounded-material-base border border-border bg-background px-3.5 py-2.5">
               <span className="font-mono text-xs text-foreground">later</span>
               <span className="text-muted-foreground">
                 Intentional deep-reading shortlist
               </span>
             </div>
-            <div className="flex items-center justify-between rounded-lg border border-border bg-background px-3.5 py-2.5">
+            <div className="flex items-center justify-between rounded-material-base border border-border bg-background px-3.5 py-2.5">
               <span className="font-mono text-xs text-foreground">
                 archived
               </span>
@@ -126,7 +126,7 @@ export function TwoAxisSection() {
           </CardContent>
         </Card>
 
-        <Card className="border-evergreen/35">
+        <Card className="border-evergreen/40">
           <CardHeader>
             <div className="flex items-center justify-between">
               <CardTitle className="font-mono text-sm">brain_status</CardTitle>
@@ -137,26 +137,26 @@ export function TwoAxisSection() {
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-3 text-sm">
-            <div className="flex items-center justify-between rounded-lg border border-border bg-background px-3.5 py-2.5">
+            <div className="flex items-center justify-between rounded-material-base border border-border bg-background px-3.5 py-2.5">
               <span className="font-mono text-xs text-foreground">none</span>
               <span className="text-muted-foreground">
                 Excluded from Second Brain search
               </span>
             </div>
-            <div className="flex items-center justify-between rounded-lg border border-border bg-background px-3.5 py-2.5">
+            <div className="flex items-center justify-between rounded-material-base border border-border bg-background px-3.5 py-2.5">
               <span className="font-mono text-xs text-foreground">
                 reference
               </span>
               <span className="text-muted-foreground">
-                Working notes & active project references
+                Working notes &amp; active project references
               </span>
             </div>
-            <div className="flex items-center justify-between rounded-lg border border-evergreen/35 bg-evergreen/6 px-3.5 py-2.5">
+            <div className="flex items-center justify-between rounded-material-base border border-evergreen/40 bg-evergreen-surface px-3.5 py-2.5">
               <span className="font-mono text-xs font-medium text-evergreen">
                 evergreen
               </span>
               <span className="text-foreground">
-                Default scope for hybrid search & AI agents
+                Default scope for hybrid search &amp; AI agents
               </span>
             </div>
           </CardContent>
@@ -170,12 +170,12 @@ export function SurfacesSection() {
   return (
     <section
       id="surfaces"
-      className="border-y border-border/80 bg-muted/25 py-20"
+      className="border-y border-border bg-background-subtle py-20"
     >
       <div className="mx-auto max-w-6xl px-6">
         <div className="max-w-2xl">
           <Badge variant="primary">Four Synchronized Surfaces</Badge>
-          <h2 className="mt-4 font-serif text-3xl font-medium tracking-tight text-foreground sm:text-4xl">
+          <h2 className="mt-4 text-3xl font-semibold tracking-tight text-foreground sm:text-4xl">
             Built for quiet reading on mobile, fast triage on desktop, and
             structured access for agents.
           </h2>
@@ -188,12 +188,12 @@ export function SurfacesSection() {
               <Card key={surface.id}>
                 <CardHeader>
                   <div className="flex items-center justify-between gap-2">
-                    <div className="inline-flex size-9 items-center justify-center rounded-lg border border-border bg-background text-primary">
-                      <Icon className="size-4" />
+                    <div className="inline-flex size-9 items-center justify-center rounded-material-base border border-border bg-background text-foreground">
+                      <Icon className="size-4" aria-hidden="true" />
                     </div>
                     <Badge variant="outline">{surface.badge}</Badge>
                   </div>
-                  <CardTitle className="mt-3 font-serif text-xl font-medium">
+                  <CardTitle className="mt-3 text-xl font-semibold">
                     {surface.title}
                   </CardTitle>
                   <CardDescription className="leading-relaxed">
@@ -224,8 +224,8 @@ export function OpenDoorsSection() {
     <section id="open-doors" className="mx-auto max-w-6xl px-6 py-20">
       <div className="grid items-start gap-10 lg:grid-cols-[1fr_1.1fr]">
         <div>
-          <Badge variant="outline">Open Protocol & Data Sovereignty</Badge>
-          <h2 className="mt-4 font-serif text-3xl font-medium tracking-tight text-foreground sm:text-4xl">
+          <Badge variant="outline">Open Protocol &amp; Data Sovereignty</Badge>
+          <h2 className="mt-4 text-3xl font-semibold tracking-tight text-foreground sm:text-4xl">
             Your library belongs in Postgres and SQLite, never trapped inside a
             walled garden.
           </h2>
@@ -243,24 +243,24 @@ export function OpenDoorsSection() {
               rel="noopener noreferrer"
               className={buttonVariants({ variant: "outline" })}
             >
-              <Layers className="size-4" />
-              Inspect OpenAPI 3.1
-              <ArrowUpRight className="size-4" />
+              <Layers className="size-4" aria-hidden="true" />
+              <span>Inspect OpenAPI 3.1</span>
+              <ArrowUpRight className="size-4" aria-hidden="true" />
             </a>
             <a
               href={SITE.portalUrl}
               className={buttonVariants({ variant: "default" })}
             >
-              Launch Portal
-              <ArrowUpRight className="size-4" />
+              <span>Launch Portal</span>
+              <ArrowUpRight className="size-4" aria-hidden="true" />
             </a>
           </div>
         </div>
 
         <Card className="overflow-hidden">
-          <div className="flex items-center justify-between border-b border-border bg-muted/40 px-4 py-2.5 text-xs text-muted-foreground">
+          <div className="flex items-center justify-between border-b border-border bg-background-subtle px-4 py-2.5 text-xs text-muted-foreground">
             <span className="inline-flex items-center gap-1.5 font-mono">
-              <Cpu className="size-3.5 text-primary" />
+              <Cpu className="size-3.5 text-foreground" aria-hidden="true" />
               Live Production Doors
             </span>
             <Badge variant="evergreen">api.almetia.com</Badge>
@@ -268,7 +268,7 @@ export function OpenDoorsSection() {
           <CardContent className="space-y-4 pt-4 font-mono text-xs leading-relaxed">
             <div>
               <p className="text-muted-foreground"># Check API health</p>
-              <pre className="mt-1.5 overflow-x-auto rounded-lg border border-border bg-background p-3 text-foreground">
+              <pre className="mt-1.5 overflow-x-auto rounded-material-base border border-border bg-background p-3 text-foreground">
                 {`curl -s https://api.almetia.com/health\n# {"service":"almetia-api","status":"ok"}`}
               </pre>
             </div>
@@ -276,7 +276,7 @@ export function OpenDoorsSection() {
               <p className="text-muted-foreground">
                 # Search your Evergreen Second Brain via REST
               </p>
-              <pre className="mt-1.5 overflow-x-auto rounded-lg border border-border bg-background p-3 text-foreground">
+              <pre className="mt-1.5 overflow-x-auto rounded-material-base border border-border bg-background p-3 text-foreground">
                 {`curl -s "https://api.almetia.com/v1/brain/search?q=spaced+repetition" \\
   -H "Authorization: Bearer alm_pat_..."`}
               </pre>
@@ -285,7 +285,7 @@ export function OpenDoorsSection() {
               <p className="text-muted-foreground">
                 # Connect any MCP client (OAuth2 PKCE or PAT)
               </p>
-              <pre className="mt-1.5 overflow-x-auto rounded-lg border border-border bg-background p-3 text-foreground">
+              <pre className="mt-1.5 overflow-x-auto rounded-material-base border border-border bg-background p-3 text-foreground">
                 {`https://api.almetia.com/mcp`}
               </pre>
             </div>
@@ -299,9 +299,9 @@ export function OpenDoorsSection() {
 export function FinalCtaSection() {
   return (
     <section className="mx-auto max-w-6xl px-6 pb-24">
-      <div className="rounded-2xl border border-border bg-card px-8 py-12 text-center shadow-xs sm:px-14">
+      <Card className="px-8 py-12 text-center sm:px-14">
         <Badge variant="highlight">Ready on app.almetia.com</Badge>
-        <h2 className="mx-auto mt-4 max-w-2xl font-serif text-3xl font-medium tracking-tight text-foreground sm:text-4xl">
+        <h2 className="mx-auto mt-4 max-w-2xl text-3xl font-semibold tracking-tight text-foreground sm:text-4xl">
           Bring your Kindle clippings, Readwise archive, and daily reading into
           one calm space.
         </h2>
@@ -314,8 +314,8 @@ export function FinalCtaSection() {
             href={SITE.portalUrl}
             className={buttonVariants({ variant: "default", size: "lg" })}
           >
-            Open app.almetia.com
-            <ArrowUpRight className="size-4" />
+            <span>Open app.almetia.com</span>
+            <ArrowUpRight className="size-4" aria-hidden="true" />
           </a>
           <a
             href="#workflow"
@@ -324,7 +324,7 @@ export function FinalCtaSection() {
             Try the Interactive Preview
           </a>
         </div>
-      </div>
+      </Card>
     </section>
   );
 }

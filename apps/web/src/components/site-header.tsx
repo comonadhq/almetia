@@ -12,14 +12,14 @@ const NAV_LINKS = [
 
 export function SiteHeader() {
   return (
-    <header className="sticky top-0 z-40 border-b border-border/80 bg-background/85 backdrop-blur-md">
+    <header className="sticky top-0 z-40 border-b border-border bg-background/90 backdrop-blur-md">
       <div className="mx-auto flex h-16 max-w-6xl items-center justify-between px-6">
         <Link
           href="/"
           className="inline-flex items-center gap-2.5 text-foreground transition-opacity hover:opacity-85"
         >
           <AlmetiaMark className="size-6 text-foreground" />
-          <span className="font-serif text-xl font-medium tracking-tight">
+          <span className="text-lg font-semibold tracking-tight">
             {SITE.name}
           </span>
         </Link>
@@ -52,8 +52,8 @@ export function SiteHeader() {
             href={SITE.portalUrl}
             className={buttonVariants({ variant: "default", size: "default" })}
           >
-            Open Portal
-            <ArrowUpRight className="size-4" />
+            <span>Open Portal</span>
+            <ArrowUpRight className="size-4" aria-hidden="true" />
           </a>
         </div>
       </div>

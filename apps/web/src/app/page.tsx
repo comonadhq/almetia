@@ -33,21 +33,16 @@ const HERO_PILLARS = [
 export default function HomePage() {
   return (
     <>
-      <section className="relative overflow-hidden border-b border-border/80">
-        <div
-          aria-hidden="true"
-          className="pointer-events-none absolute inset-x-0 top-0 -z-10 h-96 bg-[radial-gradient(ellipse_at_top,color-mix(in_srgb,var(--primary)_11%,transparent),transparent_70%)]"
-        />
-
+      <section className="relative overflow-hidden border-b border-border">
         <div className="mx-auto max-w-6xl px-6 pt-16 pb-20 sm:pt-24 sm:pb-24">
           <div className="mx-auto max-w-3xl text-center">
             <Badge variant="evergreen">
               Personal Reading · Recall · Second Brain
             </Badge>
 
-            <h1 className="mt-6 font-serif text-4xl font-medium tracking-tight text-foreground sm:text-6xl sm:leading-[1.08]">
+            <h1 className="mt-6 text-4xl font-semibold tracking-tight text-foreground sm:text-6xl sm:leading-[1.08]">
               Read deliberately.{" "}
-              <span className="italic text-primary">Keep what lasts.</span>
+              <span className="text-accent">Keep what lasts.</span>
             </h1>
 
             <p className="mx-auto mt-6 max-w-2xl text-base leading-relaxed text-muted-foreground sm:text-lg">
@@ -61,15 +56,15 @@ export default function HomePage() {
                 href={SITE.portalUrl}
                 className={buttonVariants({ variant: "default", size: "lg" })}
               >
-                Open Portal
-                <ArrowUpRight className="size-4" />
+                <span>Open Portal</span>
+                <ArrowUpRight className="size-4" aria-hidden="true" />
               </a>
               <a
                 href="#workflow"
                 className={buttonVariants({ variant: "outline", size: "lg" })}
               >
-                Explore the Workflow
-                <ArrowRight className="size-4" />
+                <span>Explore the Workflow</span>
+                <ArrowRight className="size-4" aria-hidden="true" />
               </a>
             </div>
 
@@ -81,7 +76,10 @@ export default function HomePage() {
                     key={pillar.text}
                     className="inline-flex items-center gap-2"
                   >
-                    <Icon className="size-4 text-evergreen" />
+                    <Icon
+                      className="size-4 text-evergreen"
+                      aria-hidden="true"
+                    />
                     {pillar.text}
                   </span>
                 );
