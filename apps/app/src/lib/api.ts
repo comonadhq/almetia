@@ -1,12 +1,22 @@
 import type { AppRouter } from "@almetia/api/trpc";
 import {
-  BrainStateSchema,
   type BrainState,
+  BrainStateSchema,
   type GhostreaderResponse,
   GhostreaderResponseSchema,
+  HighlightAnchorSchema,
+  type HighlightProjectMembership,
+  HighlightProjectMembershipSchema,
+  type HighlightProvenance,
+  HighlightProvenanceSchema,
+  type ItemSubject,
+  type ProjectId,
+  ProjectIdSchema,
+  type ProjectStatus,
+  ProjectStatusSchema,
   type ReviewRating,
-  TriageStateSchema,
   type TriageState,
+  TriageStateSchema,
 } from "@almetia/schemas";
 import {
   createTRPCClient,
@@ -37,12 +47,25 @@ export function writeStoredApiToken(token: string): void {
   inMemoryApiToken = token.trim();
 }
 
+export interface ApiClientErrorDetails {
+  readonly reason?: string | undefined;
+  readonly existingHighlightId?: string | undefined;
+}
+
 export class ApiClientError extends Error {
   readonly status: number;
-  constructor(status: number, message: string) {
+  readonly reason: string | undefined;
+  readonly existingHighlightId: string | undefined;
+  constructor(
+    status: number,
+    message: string,
+    details?: ApiClientErrorDetails,
+  ) {
     super(message);
     this.name = "ApiClientError";
     this.status = status;
+    this.reason = details?.reason;
+    this.existingHighlightId = details?.existingHighlightId;
   }
 }
 
@@ -72,14 +95,164 @@ export type DocumentListResponse = z.infer<typeof DocumentListResponseSchema>;
 
 export const HighlightItemSchema = z.object({
   id: z.string(),
+  documentId: z.string().nullable().optional().default(null),
   text: z.string(),
   note: z.string().nullable(),
   color: z.string().nullable(),
   locationStart: z.string().nullable().optional().default(null),
+  provenance: HighlightProvenanceSchema.nullable().optional().default(null),
+  attributedTo: z.string().nullable().optional().default(null),
+  attributedWork: z.string().nullable().optional().default(null),
+  attributedUrl: z.string().nullable().optional().default(null),
+  attributedLocator: z.string().nullable().optional().default(null),
+  convertedFromDocumentId: z.string().nullable().optional().default(null),
+  anchor: HighlightAnchorSchema.nullable().optional().default(null),
   isFavorite: z.boolean().optional(),
   createdAt: z.string(),
 });
 export type HighlightItem = z.infer<typeof HighlightItemSchema>;
+
+export const HighlightListResponseSchema = z.object({
+  highlights: z.array(HighlightItemSchema),
+});
+export type HighlightListResponse = z.infer<typeof HighlightListResponseSchema>;
+
+export const StandaloneHighlightCreateResponseSchema = z.object({
+  highlight: HighlightItemSchema,
+  deduplicated: z.boolean(),
+  recallCardCreated: z.boolean(),
+});
+export type StandaloneHighlightCreateResponse = z.infer<
+  typeof StandaloneHighlightCreateResponseSchema
+>;
+
+export const StandaloneHighlightUpdateResponseSchema = z.object({
+  highlight: HighlightItemSchema,
+});
+export type StandaloneHighlightUpdateResponse = z.infer<
+  typeof StandaloneHighlightUpdateResponseSchema
+>;
+
+export const DocumentDeleteResponseSchema = z.object({
+  documentId: z.string(),
+  deletedAt: z.string(),
+  convertedHighlightCount: z.number().int().nonnegative(),
+  convertedHighlightIds: z.array(z.string()),
+});
+export type DocumentDeleteResponse = z.infer<
+  typeof DocumentDeleteResponseSchema
+>;
+
+export const ProjectSummarySchema = z.object({
+  id: z.string(),
+  spaceId: z.string(),
+  name: z.string(),
+  descriptionMarkdown: z.string(),
+  status: ProjectStatusSchema,
+  documentCount: z.number().int().nonnegative(),
+  highlightCount: z.number().int().nonnegative(),
+  noteCount: z.number().int().nonnegative(),
+  syncSeq: z.number().int().nonnegative(),
+  syncXid: z.number().int().nonnegative(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type ProjectSummary = z.infer<typeof ProjectSummarySchema>;
+
+export const ProjectListResponseSchema = z.object({
+  projects: z.array(ProjectSummarySchema),
+});
+export type ProjectListResponse = z.infer<typeof ProjectListResponseSchema>;
+
+export const ProjectMutationResponseSchema = z.object({
+  project: ProjectSummarySchema,
+});
+export type ProjectMutationResponse = z.infer<
+  typeof ProjectMutationResponseSchema
+>;
+
+export const ProjectDetailDocumentSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  author: z.string().nullable(),
+  kind: z.string(),
+  readingStatus: z.string(),
+  brainStatus: z.string(),
+  fetchStatus: z.string(),
+  updatedAt: z.string(),
+});
+export type ProjectDetailDocument = z.infer<typeof ProjectDetailDocumentSchema>;
+
+export const ProjectDetailHighlightSchema = z.object({
+  id: z.string(),
+  documentId: z.string().nullable(),
+  documentTitle: z.string().nullable(),
+  text: z.string(),
+  note: z.string().nullable(),
+  color: z.string().nullable(),
+  locationStart: z.string().nullable(),
+  isFavorite: z.boolean(),
+  membership: HighlightProjectMembershipSchema,
+  createdAt: z.string(),
+});
+export type ProjectDetailHighlight = z.infer<
+  typeof ProjectDetailHighlightSchema
+>;
+
+export const ProjectDetailNoteSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  slug: z.string(),
+  bodyMarkdown: z.string(),
+  updatedAt: z.string(),
+});
+export type ProjectDetailNote = z.infer<typeof ProjectDetailNoteSchema>;
+
+export const ProjectDetailSchema = z.object({
+  project: ProjectSummarySchema,
+  documents: z.array(ProjectDetailDocumentSchema),
+  highlights: z.array(ProjectDetailHighlightSchema),
+  notes: z.array(ProjectDetailNoteSchema),
+});
+export type ProjectDetail = z.infer<typeof ProjectDetailSchema>;
+
+export const ProjectDeleteResponseSchema = z.object({
+  id: z.string(),
+  deletedAt: z.string(),
+  removedMembershipCount: z.number().int().nonnegative(),
+});
+export type ProjectDeleteResponse = z.infer<typeof ProjectDeleteResponseSchema>;
+
+export const ProjectItemsAddResponseSchema = z.object({
+  projectId: z.string(),
+  addedCount: z.number().int().nonnegative(),
+  alreadyPresentCount: z.number().int().nonnegative(),
+});
+export type ProjectItemsAddResponse = z.infer<
+  typeof ProjectItemsAddResponseSchema
+>;
+
+export const ProjectItemsRemoveResponseSchema = z.object({
+  projectId: z.string(),
+  removedCount: z.number().int().nonnegative(),
+});
+export type ProjectItemsRemoveResponse = z.infer<
+  typeof ProjectItemsRemoveResponseSchema
+>;
+
+export type ProjectMembershipAction =
+  | {
+      readonly kind: "add";
+      readonly projectId: string;
+      readonly items: readonly ItemSubject[];
+    }
+  | {
+      readonly kind: "remove";
+      readonly projectId: string;
+      readonly items: readonly ItemSubject[];
+    };
+
+export type { HighlightProjectMembership, HighlightProvenance, ProjectStatus };
 
 export const DocumentDetailResponseSchema = z.object({
   document: DocumentItemSchema,
@@ -321,6 +494,8 @@ export function createApiClient(options?: {
 
 const TrpcErrorDataSchema = z.object({
   httpStatus: z.number().int().optional(),
+  reason: z.string().optional(),
+  existingHighlightId: z.string().optional(),
 });
 
 const TrpcErrorMetaSchema = z.object({
@@ -349,7 +524,14 @@ export function mapTrpcError(error: unknown): ApiClientError {
           : 500;
     const message =
       error.message.length > 0 ? error.message : `HTTP ${String(status)}`;
-    return new ApiClientError(status, message);
+    const reason = parsedData.success ? parsedData.data.reason : undefined;
+    const existingHighlightId = parsedData.success
+      ? parsedData.data.existingHighlightId
+      : undefined;
+    return new ApiClientError(status, message, {
+      reason,
+      existingHighlightId,
+    });
   }
   if (error instanceof Error) {
     return new ApiClientError(500, error.message);
@@ -460,6 +642,16 @@ export function triageDocument(
   );
 }
 
+export function deleteDocument(
+  client: AlmetiaApiClient,
+  documentId: string,
+): Promise<DocumentDeleteResponse> {
+  return runTrpc(
+    () => client.trpc.documents.delete.mutate({ documentId }),
+    DocumentDeleteResponseSchema,
+  );
+}
+
 export function createHighlight(
   client: AlmetiaApiClient,
   input: {
@@ -476,6 +668,109 @@ export function createHighlight(
       deduplicated: z.boolean(),
       recallCardCreated: z.boolean(),
     }),
+  );
+}
+
+export interface HighlightFilter {
+  readonly documentId?: string;
+  readonly origin?: "document" | "standalone";
+  readonly provenance?: HighlightProvenance;
+  readonly limit?: number;
+}
+
+export function listHighlights(
+  client: AlmetiaApiClient,
+  filter: HighlightFilter = {},
+): Promise<HighlightListResponse> {
+  const input: RouterInputs["highlights"]["list"] = {
+    ...(filter.documentId !== undefined
+      ? { documentId: filter.documentId }
+      : {}),
+    ...(filter.origin !== undefined ? { origin: filter.origin } : {}),
+    ...(filter.provenance !== undefined
+      ? { provenance: filter.provenance }
+      : {}),
+    ...(filter.limit !== undefined ? { limit: filter.limit } : {}),
+  };
+  return runTrpc(
+    () => client.trpc.highlights.list.query(input),
+    HighlightListResponseSchema,
+  );
+}
+
+export function createStandaloneHighlight(
+  client: AlmetiaApiClient,
+  input: {
+    readonly text: string;
+    readonly note?: string | null;
+    readonly color?: string | null;
+    readonly provenance?: HighlightProvenance;
+    readonly attributedTo?: string | null;
+    readonly attributedWork?: string | null;
+    readonly attributedUrl?: string | null;
+    readonly attributedLocator?: string | null;
+  },
+): Promise<StandaloneHighlightCreateResponse> {
+  const payload: RouterInputs["highlights"]["createStandalone"] = {
+    text: input.text,
+    ...(input.note !== undefined ? { note: input.note } : {}),
+    ...(input.color !== undefined ? { color: input.color } : {}),
+    ...(input.provenance !== undefined ? { provenance: input.provenance } : {}),
+    ...(input.attributedTo !== undefined
+      ? { attributedTo: input.attributedTo }
+      : {}),
+    ...(input.attributedWork !== undefined
+      ? { attributedWork: input.attributedWork }
+      : {}),
+    ...(input.attributedUrl !== undefined
+      ? { attributedUrl: input.attributedUrl }
+      : {}),
+    ...(input.attributedLocator !== undefined
+      ? { attributedLocator: input.attributedLocator }
+      : {}),
+  };
+  return runTrpc(
+    () => client.trpc.highlights.createStandalone.mutate(payload),
+    StandaloneHighlightCreateResponseSchema,
+  );
+}
+
+export function updateStandaloneHighlight(
+  client: AlmetiaApiClient,
+  input: {
+    readonly id: string;
+    readonly text?: string;
+    readonly note?: string | null;
+    readonly color?: string | null;
+    readonly provenance?: HighlightProvenance;
+    readonly attributedTo?: string | null;
+    readonly attributedWork?: string | null;
+    readonly attributedUrl?: string | null;
+    readonly attributedLocator?: string | null;
+  },
+): Promise<StandaloneHighlightUpdateResponse> {
+  const payload: RouterInputs["highlights"]["updateStandalone"] = {
+    id: input.id,
+    ...(input.text !== undefined ? { text: input.text } : {}),
+    ...(input.note !== undefined ? { note: input.note } : {}),
+    ...(input.color !== undefined ? { color: input.color } : {}),
+    ...(input.provenance !== undefined ? { provenance: input.provenance } : {}),
+    ...(input.attributedTo !== undefined
+      ? { attributedTo: input.attributedTo }
+      : {}),
+    ...(input.attributedWork !== undefined
+      ? { attributedWork: input.attributedWork }
+      : {}),
+    ...(input.attributedUrl !== undefined
+      ? { attributedUrl: input.attributedUrl }
+      : {}),
+    ...(input.attributedLocator !== undefined
+      ? { attributedLocator: input.attributedLocator }
+      : {}),
+  };
+  return runTrpc(
+    () => client.trpc.highlights.updateStandalone.mutate(payload),
+    StandaloneHighlightUpdateResponseSchema,
   );
 }
 
@@ -545,6 +840,7 @@ export function searchBrain(
   input: {
     readonly query: string;
     readonly scope: "evergreen" | "all";
+    readonly projectId?: string;
     readonly limit?: number;
   },
 ): Promise<BrainSearchResponse> {
@@ -553,9 +849,146 @@ export function searchBrain(
       client.trpc.brain.search.query({
         query: input.query,
         scope: input.scope,
+        ...(input.projectId !== undefined
+          ? { projectId: input.projectId }
+          : {}),
         limit: input.limit ?? 12,
       }),
     BrainSearchResponseSchema,
+  );
+}
+
+function parseProjectIdOrThrow(
+  id: string,
+  invalidStatus: 400 | 404,
+): ProjectId {
+  const parsed = ProjectIdSchema.safeParse(id);
+  if (!parsed.success) {
+    throw new ApiClientError(
+      invalidStatus,
+      invalidStatus === 404 ? "Project not found" : "Invalid Project ID",
+    );
+  }
+  return parsed.data;
+}
+
+export interface ProjectFilter {
+  readonly status?: ProjectStatus;
+  readonly limit?: number;
+}
+
+export function listProjects(
+  client: AlmetiaApiClient,
+  filter: ProjectFilter = {},
+): Promise<ProjectListResponse> {
+  const input: RouterInputs["projects"]["list"] = {
+    ...(filter.status !== undefined ? { status: filter.status } : {}),
+    ...(filter.limit !== undefined ? { limit: filter.limit } : {}),
+  };
+  return runTrpc(
+    () => client.trpc.projects.list.query(input),
+    ProjectListResponseSchema,
+  );
+}
+
+export function loadProjectDetail(
+  client: AlmetiaApiClient,
+  id: string,
+): Promise<ProjectDetail> {
+  const projectId = parseProjectIdOrThrow(id, 404);
+  return runTrpc(
+    () => client.trpc.projects.get.query({ id: projectId }),
+    ProjectDetailSchema,
+  );
+}
+
+export function createProject(
+  client: AlmetiaApiClient,
+  input: {
+    readonly name: string;
+    readonly descriptionMarkdown?: string;
+  },
+): Promise<ProjectMutationResponse> {
+  const payload: RouterInputs["projects"]["create"] = {
+    name: input.name,
+    ...(input.descriptionMarkdown !== undefined
+      ? { descriptionMarkdown: input.descriptionMarkdown }
+      : {}),
+  };
+  return runTrpc(
+    () => client.trpc.projects.create.mutate(payload),
+    ProjectMutationResponseSchema,
+  );
+}
+
+export function updateProject(
+  client: AlmetiaApiClient,
+  input: {
+    readonly id: string;
+    readonly name?: string;
+    readonly descriptionMarkdown?: string;
+    readonly status?: ProjectStatus;
+  },
+): Promise<ProjectMutationResponse> {
+  const projectId = parseProjectIdOrThrow(input.id, 400);
+  const payload: RouterInputs["projects"]["update"] = {
+    id: projectId,
+    ...(input.name !== undefined ? { name: input.name } : {}),
+    ...(input.descriptionMarkdown !== undefined
+      ? { descriptionMarkdown: input.descriptionMarkdown }
+      : {}),
+    ...(input.status !== undefined ? { status: input.status } : {}),
+  };
+  return runTrpc(
+    () => client.trpc.projects.update.mutate(payload),
+    ProjectMutationResponseSchema,
+  );
+}
+
+export function deleteProject(
+  client: AlmetiaApiClient,
+  id: string,
+): Promise<ProjectDeleteResponse> {
+  const projectId = parseProjectIdOrThrow(id, 404);
+  return runTrpc(
+    () => client.trpc.projects.delete.mutate({ id: projectId }),
+    ProjectDeleteResponseSchema,
+  );
+}
+
+export function addProjectItems(
+  client: AlmetiaApiClient,
+  input: {
+    readonly projectId: string;
+    readonly items: readonly ItemSubject[];
+  },
+): Promise<ProjectItemsAddResponse> {
+  const projectId = parseProjectIdOrThrow(input.projectId, 400);
+  return runTrpc(
+    () =>
+      client.trpc.projects.addItems.mutate({
+        projectId,
+        items: [...input.items],
+      }),
+    ProjectItemsAddResponseSchema,
+  );
+}
+
+export function removeProjectItems(
+  client: AlmetiaApiClient,
+  input: {
+    readonly projectId: string;
+    readonly items: readonly ItemSubject[];
+  },
+): Promise<ProjectItemsRemoveResponse> {
+  const projectId = parseProjectIdOrThrow(input.projectId, 400);
+  return runTrpc(
+    () =>
+      client.trpc.projects.removeItems.mutate({
+        projectId,
+        items: [...input.items],
+      }),
+    ProjectItemsRemoveResponseSchema,
   );
 }
 

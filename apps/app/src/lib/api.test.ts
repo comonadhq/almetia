@@ -2,21 +2,33 @@ import { describe, expect, test } from "bun:test";
 import superjson from "superjson";
 import { z } from "zod";
 import {
+  addProjectItems,
   ApiClientError,
   buildMcpConfigSnippet,
   createApiClient,
   createApiToken,
   createHighlight,
+  createProject,
+  createStandaloneHighlight,
+  deleteDocument,
+  deleteProject,
+  fetchRelatedHighlights,
   fetchSpaceMe,
   fetchTriageQueue,
   formatSpaceInboxAddress,
   listApiTokens,
+  listHighlights,
+  listProjects,
+  loadProjectDetail,
   mapTrpcError,
+  removeProjectItems,
   retryDocumentCache,
   revokeApiToken,
   rotateSpaceInboxSlug,
   searchBrain,
   submitRecallReview,
+  updateProject,
+  updateStandaloneHighlight,
 } from "./api";
 import { parseClozeFront } from "./cloze";
 
@@ -35,13 +47,14 @@ function trpcErrorResponse(
   httpStatus: number,
   trpcCode: string,
   message: string,
+  extraData?: Record<string, unknown>,
 ): Response {
   return new Response(
     JSON.stringify({
       error: superjson.serialize({
         code,
         message,
-        data: { code: trpcCode, httpStatus },
+        data: { code: trpcCode, httpStatus, ...extraData },
       }),
     }),
     {
@@ -433,6 +446,320 @@ describe("@almetia/app client helpers [control:portal-trpc-client]", () => {
       eventId: fixedEventId,
       reviewedAt: fixedReviewedAt,
     });
+  });
+
+  test("manages Projects and memberships over typed /trpc and rejects invalid IDs with 404", async () => {
+    const projectId = "11111111-1111-4111-8111-111111111111";
+    const documentId = "22222222-2222-4222-8222-222222222222";
+    const highlightId = "33333333-3333-4333-8333-333333333333";
+    const summary = {
+      id: projectId,
+      spaceId: "44444444-4444-4444-8444-444444444444",
+      name: "Ancient Philosophy",
+      descriptionMarkdown: "Notes on metis and craft.",
+      status: "active",
+      documentCount: 1,
+      highlightCount: 1,
+      noteCount: 0,
+      syncSeq: 12,
+      syncXid: 4,
+      createdAt: "2026-11-30T10:00:00.000Z",
+      updatedAt: "2026-11-30T10:05:00.000Z",
+    };
+
+    const calls: { url: string; input: unknown }[] = [];
+    const client = createApiClient({
+      baseUrl: "https://api.almetia.com",
+      token: "jwt-test",
+      fetchFn: async (url, init) => {
+        calls.push({ url, input: readTrpcInput(url, init) });
+        if (url.includes("/trpc/projects.create")) {
+          return trpcOkResponse({ project: summary });
+        }
+        if (url.includes("/trpc/projects.list")) {
+          return trpcOkResponse({ projects: [summary] });
+        }
+        if (url.includes("/trpc/projects.get")) {
+          return trpcOkResponse({
+            project: summary,
+            documents: [
+              {
+                id: documentId,
+                title: "Seeing Like a State",
+                author: "James C. Scott",
+                kind: "book",
+                readingStatus: "archived",
+                brainStatus: "evergreen",
+                fetchStatus: "ready",
+                updatedAt: "2026-11-30T10:01:00.000Z",
+              },
+            ],
+            highlights: [
+              {
+                id: highlightId,
+                documentId: null,
+                documentTitle: "Metis Essay",
+                text: "Practical craft resists rigid standardization.",
+                note: null,
+                color: "amber",
+                locationStart: null,
+                isFavorite: false,
+                membership: "explicit",
+                createdAt: "2026-11-30T10:02:00.000Z",
+              },
+            ],
+            notes: [],
+          });
+        }
+        if (url.includes("/trpc/projects.update")) {
+          return trpcOkResponse({
+            project: { ...summary, status: "archived" },
+          });
+        }
+        if (url.includes("/trpc/projects.addItems")) {
+          return trpcOkResponse({
+            projectId,
+            addedCount: 1,
+            alreadyPresentCount: 0,
+          });
+        }
+        if (url.includes("/trpc/projects.removeItems")) {
+          return trpcOkResponse({ projectId, removedCount: 1 });
+        }
+        if (url.includes("/trpc/projects.delete")) {
+          return trpcOkResponse({
+            id: projectId,
+            deletedAt: "2026-11-30T10:10:00.000Z",
+            removedMembershipCount: 2,
+          });
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      },
+    });
+
+    const created = await createProject(client, {
+      name: "Ancient Philosophy",
+      descriptionMarkdown: "Notes on metis and craft.",
+    });
+    expect(created.project.id).toBe(projectId);
+
+    const listed = await listProjects(client, { status: "active", limit: 20 });
+    expect(listed.projects.length).toBe(1);
+
+    const detail = await loadProjectDetail(client, projectId);
+    expect(detail.documents[0]?.id).toBe(documentId);
+    expect(detail.highlights[0]?.membership).toBe("explicit");
+    expect(detail.highlights[0]?.documentId).toBeNull();
+
+    const added = await addProjectItems(client, {
+      projectId,
+      items: [{ kind: "highlight", highlightId }],
+    });
+    expect(added.addedCount).toBe(1);
+
+    const removed = await removeProjectItems(client, {
+      projectId,
+      items: [{ kind: "highlight", highlightId }],
+    });
+    expect(removed.removedCount).toBe(1);
+
+    const updated = await updateProject(client, {
+      id: projectId,
+      status: "archived",
+    });
+    expect(updated.project.status).toBe("archived");
+
+    const deleted = await deleteProject(client, projectId);
+    expect(deleted.removedMembershipCount).toBe(2);
+
+    for (const call of calls) {
+      expect(call.url).toContain("/trpc/projects.");
+      expect(call.url).not.toContain("/v1/");
+    }
+
+    let invalidErr: unknown;
+    try {
+      await loadProjectDetail(client, "not-a-uuid");
+    } catch (error) {
+      invalidErr = error;
+    }
+    expect(invalidErr).toBeInstanceOf(ApiClientError);
+    if (invalidErr instanceof ApiClientError) {
+      expect(invalidErr.status).toBe(404);
+    }
+  });
+
+  test("preserves 409 target_conflict reason and existingHighlightId on Standalone Highlight mutations", async () => {
+    const existingId = "55555555-5555-4555-8555-555555555555";
+    const client = createApiClient({
+      baseUrl: "https://api.almetia.com",
+      token: "jwt-test",
+      fetchFn: async (url, init) => {
+        if (url.includes("/trpc/highlights.createStandalone")) {
+          return trpcErrorResponse(
+            -32009,
+            409,
+            "CONFLICT",
+            "A Standalone Highlight with matching text already exists with different attributes",
+            {
+              reason: "target_conflict",
+              existingHighlightId: existingId,
+            },
+          );
+        }
+        if (url.includes("/trpc/highlights.updateStandalone")) {
+          expect(readTrpcInput(url, init)).toEqual({
+            id: existingId,
+            provenance: "verified",
+            attributedTo: "Seneca",
+          });
+          return trpcOkResponse({
+            highlight: {
+              id: existingId,
+              documentId: null,
+              text: "Luck is what happens when preparation meets opportunity.",
+              note: "Updated reflection",
+              color: "amber",
+              locationStart: null,
+              provenance: "verified",
+              attributedTo: "Seneca",
+              attributedWork: null,
+              attributedUrl: null,
+              attributedLocator: null,
+              convertedFromDocumentId: null,
+              anchor: null,
+              createdAt: "2026-11-30T10:15:00.000Z",
+            },
+          });
+        }
+        if (url.includes("/trpc/highlights.list")) {
+          expect(readTrpcInput(url, init)).toEqual({
+            origin: "standalone",
+            provenance: "verified",
+            limit: 25,
+          });
+          return trpcOkResponse({
+            highlights: [
+              {
+                id: existingId,
+                documentId: null,
+                text: "Luck is what happens when preparation meets opportunity.",
+                note: "Updated reflection",
+                color: "amber",
+                locationStart: null,
+                provenance: "verified",
+                attributedTo: "Seneca",
+                attributedWork: null,
+                attributedUrl: null,
+                attributedLocator: null,
+                convertedFromDocumentId: null,
+                anchor: null,
+                isFavorite: false,
+                createdAt: "2026-11-30T10:15:00.000Z",
+              },
+            ],
+          });
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      },
+    });
+
+    let caught: unknown;
+    try {
+      await createStandaloneHighlight(client, {
+        text: "Luck is what happens when preparation meets opportunity.",
+        provenance: "secondhand",
+      });
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(ApiClientError);
+    if (caught instanceof ApiClientError) {
+      expect(caught.status).toBe(409);
+      expect(caught.reason).toBe("target_conflict");
+      expect(caught.existingHighlightId).toBe(existingId);
+    }
+
+    const updated = await updateStandaloneHighlight(client, {
+      id: existingId,
+      provenance: "verified",
+      attributedTo: "Seneca",
+    });
+    expect(updated.highlight.provenance).toBe("verified");
+    expect(updated.highlight.documentId).toBeNull();
+
+    const listed = await listHighlights(client, {
+      origin: "standalone",
+      provenance: "verified",
+      limit: 25,
+    });
+    expect(listed.highlights[0]?.attributedTo).toBe("Seneca");
+  });
+
+  test("forwards projectId to brain.search and parses nullable related highlights and document deletion", async () => {
+    const projectId = "66666666-6666-4666-8666-666666666666";
+    const documentId = "77777777-7777-4777-8777-777777777777";
+    const client = createApiClient({
+      baseUrl: "https://api.almetia.com",
+      token: "jwt-test",
+      fetchFn: async (url, init) => {
+        if (url.includes("/trpc/brain.search")) {
+          expect(readTrpcInput(url, init)).toEqual({
+            query: "metis",
+            scope: "evergreen",
+            projectId,
+            limit: 12,
+          });
+          return trpcOkResponse({
+            query: "metis",
+            scope: "evergreen",
+            hits: [],
+          });
+        }
+        if (url.includes("/trpc/brain.relatedHighlights")) {
+          return trpcOkResponse({
+            documentId,
+            related: [
+              {
+                highlightId: "88888888-8888-4888-8888-888888888888",
+                documentId: null,
+                documentTitle: null,
+                documentAuthor: null,
+                sourceKind: null,
+                text: "Standalone insight without an attached Document.",
+                note: null,
+                score: 0.91,
+                sources: ["fts"],
+              },
+            ],
+          });
+        }
+        if (url.includes("/trpc/documents.delete")) {
+          expect(readTrpcInput(url, init)).toEqual({ documentId });
+          return trpcOkResponse({
+            documentId,
+            deletedAt: "2026-11-30T10:20:00.000Z",
+            convertedHighlightCount: 1,
+            convertedHighlightIds: ["88888888-8888-4888-8888-888888888888"],
+          });
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      },
+    });
+
+    const searched = await searchBrain(client, {
+      query: "metis",
+      scope: "evergreen",
+      projectId,
+    });
+    expect(searched.hits).toEqual([]);
+
+    const related = await fetchRelatedHighlights(client, { documentId });
+    expect(related.related[0]?.documentId).toBeNull();
+    expect(related.related[0]?.documentTitle).toBeNull();
+
+    const deleted = await deleteDocument(client, documentId);
+    expect(deleted.convertedHighlightCount).toBe(1);
   });
 
   test("enforces compile-time AppRouter contract on the typed tRPC client [control:portal-trpc-typecheck]", () => {
