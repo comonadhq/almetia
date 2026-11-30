@@ -1,0 +1,388 @@
+import { describe, expect, test } from "bun:test";
+import { z } from "zod";
+import { openAutoSqlite } from "./driver";
+import { createLocalSpaceStore, wipe } from "./store";
+import { flushOutbox, translateOutboxItemToSyncPushOp } from "./sync-client";
+
+const SPACE_ID = "11111111-1111-4111-8111-111111111111";
+const DOC_ID = "22222222-2222-4222-8222-222222222222";
+const CARD_ID = "33333333-3333-4333-8333-333333333333";
+const EVENT_ID = "44444444-4444-4444-8444-444444444444";
+
+describe("@almetia/sqlite-sync B11 sync.push batching and capture_events pull", () => {
+  test("translates legacy M2 outbox rows cleanly (stripping extra legacy fields) and flushes with typed ops in one batch", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceId(SPACE_ID);
+
+    const nowIso = "2026-11-30T12:00:00.000Z";
+    store.applyDelta({
+      cursorXid: 10,
+      cursorSeq: 2,
+      nextCursor: { xid: 10, seq: 2 },
+      hasMore: false,
+      documents: [
+        {
+          id: DOC_ID,
+          spaceId: SPACE_ID,
+          kind: "web",
+          title: "Tracked Progress Doc",
+          author: null,
+          canonicalUrl: "https://example.com/tracked",
+          readingStatus: "inbox",
+          brainStatus: "evergreen",
+          fetchStatus: "ready",
+          readingProgress: 0.42,
+          syncSeq: 1,
+          syncXid: 10,
+          updatedAt: nowIso,
+          deletedAt: null,
+        },
+      ],
+      snapshots: [],
+      highlights: [],
+      recallCards: [
+        {
+          id: CARD_ID,
+          spaceId: SPACE_ID,
+          highlightId: null,
+          mode: "passive_resurface",
+          front: "Recall prompt",
+          back: null,
+          dueAt: "2026-11-30T11:00:00.000Z",
+          reps: 0,
+          muted: false,
+          syncSeq: 2,
+          syncXid: 10,
+          updatedAt: nowIso,
+          deletedAt: null,
+        },
+      ],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [
+        {
+          id: EVENT_ID,
+          spaceId: SPACE_ID,
+          provider: "ios_share",
+          idempotencyKey: "cap-meta-1",
+          state: "completed",
+          destinationProjectId: null,
+          fallbackToInbox: true,
+          resolvedToInbox: true,
+          resultDocumentId: DOC_ID,
+          resultHighlightId: null,
+          resultNoteId: null,
+          errorCode: null,
+          errorMessage: null,
+          retryCount: 0,
+          payloadPurgedAt: null,
+          syncSeq: 2,
+          syncXid: 10,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          completedAt: nowIso,
+        },
+      ],
+    });
+
+    const docs = store.listDocuments();
+    expect(docs[0]?.reading_progress).toBe(0.42);
+
+    const captureRows = store.listCaptureEvents();
+    expect(captureRows).toHaveLength(1);
+    expect(captureRows[0]?.resolved_to_inbox).toBe(1);
+    const captureCols = driver
+      .all("pragma table_info(capture_events)")
+      .map((row) => z.object({ name: z.string() }).parse(row).name);
+    expect(captureCols).not.toContain("payload");
+
+    store.enqueueOutbox(
+      "legacy-url-1",
+      "save_url",
+      {
+        url: "https://example.com/legacy-url",
+        title: "Legacy URL",
+        idempotencyKey: "extra-legacy-key-must-be-stripped",
+      },
+      { spaceId: SPACE_ID, createdAtIso: "2026-11-30T12:00:01.000Z" },
+    );
+    store.enqueueOutbox(
+      "legacy-hl-1",
+      "create_highlight",
+      {
+        documentId: DOC_ID,
+        text: "Legacy highlight",
+        contentHash: "legacy-hash-must-be-stripped",
+      },
+      { spaceId: SPACE_ID, createdAtIso: "2026-11-30T12:00:02.000Z" },
+    );
+    store.enqueueOutbox(
+      "legacy-rev-1",
+      "submit_review",
+      {
+        cardId: CARD_ID,
+        rating: 3,
+        eventId: "55555555-5555-4555-8555-555555555555",
+      },
+      { spaceId: SPACE_ID, createdAtIso: "2026-11-30T12:00:03.000Z" },
+    );
+    store.enqueueSyncOp(
+      {
+        clientOpId: "typed-proj-1",
+        kind: "project.create",
+        name: "Typed Sync Project",
+      },
+      { spaceId: SPACE_ID, createdAtIso: "2026-11-30T12:00:04.000Z" },
+    );
+
+    const legacyItem = store.getOutboxItem("legacy-hl-1");
+    if (!legacyItem) throw new Error("Expected legacy item");
+    const translatedHl = translateOutboxItemToSyncPushOp(legacyItem);
+    expect(translatedHl.ok).toBe(true);
+    if (translatedHl.ok) {
+      expect("contentHash" in translatedHl.op).toBe(false);
+    }
+
+    const requestBodies: Record<string, unknown>[] = [];
+    const report = await flushOutbox({
+      store,
+      spaceId: SPACE_ID,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-1",
+      nowIso: "2026-11-30T12:00:10.000Z",
+      fetchFn: async (url, init) => {
+        expect(url).toBe("http://api.local/v1/sync/push");
+        const body = z
+          .object({
+            ops: z.array(
+              z.object({
+                clientOpId: z.string(),
+                kind: z.string(),
+              }),
+            ),
+          })
+          .parse(JSON.parse(typeof init?.body === "string" ? init.body : "{}"));
+        requestBodies.push(body);
+        return new Response(
+          JSON.stringify({
+            results: body.ops.map((op) =>
+              op.kind === "recall.review"
+                ? {
+                    clientOpId: op.clientOpId,
+                    kind: op.kind,
+                    status: "applied",
+                    replayed: false,
+                    card: {
+                      id: CARD_ID,
+                      mode: "passive_resurface",
+                      dueAt: "2026-12-03T12:00:00.000Z",
+                      reps: 1,
+                      syncSeq: 9,
+                      syncXid: 14,
+                    },
+                  }
+                : {
+                    clientOpId: op.clientOpId,
+                    kind: op.kind,
+                    status: "applied",
+                    replayed: false,
+                  },
+            ),
+          }),
+          { status: 200 },
+        );
+      },
+    });
+
+    expect(requestBodies).toHaveLength(1);
+    expect(report).toEqual({
+      flushedCount: 4,
+      failedCount: 0,
+      queuedCount: 0,
+      requiresSignIn: false,
+    });
+    expect(store.listOutbox()).toEqual([]);
+    expect(store.listDueRecallCards("2026-11-30T12:00:10.000Z", 15)).toEqual(
+      [],
+    );
+
+    wipe(store);
+    expect(store.getTableRowCounts()).toEqual({
+      documents: 0,
+      documentSnapshots: 0,
+      highlights: 0,
+      recallCards: 0,
+      notes: 0,
+      projects: 0,
+      projectItems: 0,
+      captureEvents: 0,
+      syncMeta: 0,
+      syncOutbox: 0,
+    });
+    store.close();
+  });
+
+  test("chunks batches at 100 ops, surfaces conflicts as failed, schedules forbidden_scope with requiresSignIn, and writes 0 rows on AbortSignal", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceId(SPACE_ID);
+
+    for (let i = 0; i < 105; i += 1) {
+      store.enqueueSyncOp(
+        {
+          clientOpId: `chunk-op-${String(i).padStart(3, "0")}`,
+          kind: "project.create",
+          name: `Project ${i}`,
+        },
+        {
+          spaceId: SPACE_ID,
+          createdAtIso: new Date(
+            Date.parse("2026-11-30T12:00:00.000Z") + i * 1_000,
+          ).toISOString(),
+        },
+      );
+    }
+
+    const chunkSizes: number[] = [];
+    const chunkReport = await flushOutbox({
+      store,
+      spaceId: SPACE_ID,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-1",
+      nowIso: "2026-11-30T12:10:00.000Z",
+      fetchFn: async (_url, init) => {
+        const body = z
+          .object({
+            ops: z.array(
+              z.object({ clientOpId: z.string(), kind: z.string() }),
+            ),
+          })
+          .parse(JSON.parse(typeof init?.body === "string" ? init.body : "{}"));
+        chunkSizes.push(body.ops.length);
+        return new Response(
+          JSON.stringify({
+            results: body.ops.map((op) => ({
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "applied",
+              replayed: false,
+            })),
+          }),
+          { status: 200 },
+        );
+      },
+    });
+    expect(chunkSizes).toEqual([100, 5]);
+    expect(chunkReport.flushedCount).toBe(105);
+
+    store.enqueueSyncOp(
+      {
+        clientOpId: "op-conflict",
+        kind: "document.triage",
+        documentId: DOC_ID,
+        readingStatus: "later",
+        baseUpdatedAt: "2026-11-30T09:00:00.000Z",
+      },
+      { spaceId: SPACE_ID, createdAtIso: "2026-11-30T12:11:00.000Z" },
+    );
+    store.enqueueSyncOp(
+      {
+        clientOpId: "op-scope",
+        kind: "project.delete",
+        id: DOC_ID,
+      },
+      { spaceId: SPACE_ID, createdAtIso: "2026-11-30T12:11:01.000Z" },
+    );
+
+    const mixedReport = await flushOutbox({
+      store,
+      spaceId: SPACE_ID,
+      apiBaseUrl: "http://api.local",
+      authToken: "pat-narrow",
+      nowIso: "2026-11-30T12:12:00.000Z",
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            results: [
+              {
+                clientOpId: "op-conflict",
+                kind: "document.triage",
+                status: "conflict",
+                replayed: false,
+                reason: "stale_base",
+                message: "Document has a newer version on the server",
+              },
+              {
+                clientOpId: "op-scope",
+                kind: "project.delete",
+                status: "rejected",
+                replayed: false,
+                reason: "forbidden_scope",
+                message: "Missing required scope: projects:write",
+                missingScopes: ["projects:write"],
+              },
+            ],
+          }),
+          { status: 200 },
+        ),
+    });
+    expect(mixedReport).toEqual({
+      flushedCount: 0,
+      failedCount: 1,
+      queuedCount: 1,
+      requiresSignIn: true,
+    });
+    const failed = store.listOutbox({ spaceId: SPACE_ID, status: "failed" });
+    expect(failed.map((row) => row.id)).toEqual(["op-conflict"]);
+    expect(failed[0]?.error_reason).toContain("stale_base");
+    expect(store.getOutboxItem("op-scope")?.status).toBe("queued");
+
+    store.enqueueSyncOp(
+      {
+        clientOpId: "op-abort",
+        kind: "project.create",
+        name: "Aborted Project",
+      },
+      { spaceId: SPACE_ID, createdAtIso: "2026-11-30T12:13:00.000Z" },
+    );
+    const controller = new AbortController();
+    const abortedReport = await flushOutbox({
+      store,
+      spaceId: SPACE_ID,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-1",
+      nowIso: "2026-11-30T12:13:05.000Z",
+      signal: controller.signal,
+      fetchFn: async () => {
+        controller.abort();
+        return new Response(
+          JSON.stringify({
+            results: [
+              {
+                clientOpId: "op-abort",
+                kind: "project.create",
+                status: "applied",
+                replayed: false,
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      },
+    });
+    expect(abortedReport).toEqual({
+      flushedCount: 0,
+      failedCount: 0,
+      queuedCount: 0,
+      requiresSignIn: false,
+    });
+    expect(store.getOutboxItem("op-abort")?.status).toBe("queued");
+    expect(store.getOutboxItem("op-abort")?.attempt_count).toBe(0);
+
+    store.close();
+  });
+});

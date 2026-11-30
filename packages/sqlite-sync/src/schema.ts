@@ -1,5 +1,8 @@
+import { SyncCaptureEventSchema } from "@almetia/schemas";
 import { integer, real, sqliteTable, text } from "drizzle-orm/sqlite-core";
 import { z } from "zod";
+
+export { SyncCaptureEventSchema };
 
 export const localDocuments = sqliteTable("documents", {
   id: text("id").primaryKey(),
@@ -104,6 +107,29 @@ export const localProjectItems = sqliteTable("project_items", {
   syncXid: integer("sync_xid").notNull().default(0),
   updatedAt: text("updated_at").notNull(),
   deletedAt: text("deleted_at"),
+});
+
+export const localCaptureEvents = sqliteTable("capture_events", {
+  id: text("id").primaryKey(),
+  spaceId: text("space_id").notNull(),
+  provider: text("provider").notNull(),
+  idempotencyKey: text("idempotency_key").notNull(),
+  state: text("state").notNull(),
+  destinationProjectId: text("destination_project_id"),
+  fallbackToInbox: integer("fallback_to_inbox").notNull().default(1),
+  resolvedToInbox: integer("resolved_to_inbox").notNull().default(0),
+  resultDocumentId: text("result_document_id"),
+  resultHighlightId: text("result_highlight_id"),
+  resultNoteId: text("result_note_id"),
+  errorCode: text("error_code"),
+  errorMessage: text("error_message"),
+  retryCount: integer("retry_count").notNull().default(0),
+  payloadPurgedAt: text("payload_purged_at"),
+  syncSeq: integer("sync_seq").notNull(),
+  syncXid: integer("sync_xid").notNull().default(0),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+  completedAt: text("completed_at"),
 });
 
 export const syncMeta = sqliteTable("sync_meta", {
@@ -260,6 +286,7 @@ export const SyncDeltaPayloadSchema = z.object({
   notes: z.array(SyncNoteSchema),
   projects: z.array(SyncProjectSchema).default([]),
   projectItems: z.array(SyncProjectItemSchema).default([]),
+  captureEvents: z.array(SyncCaptureEventSchema).default([]),
 });
 export type SyncDeltaPayload = z.input<typeof SyncDeltaPayloadSchema>;
 export type ParsedSyncDeltaPayload = z.infer<typeof SyncDeltaPayloadSchema>;
@@ -370,6 +397,29 @@ create table if not exists project_items (
   deleted_at text
 );
 
+create table if not exists capture_events (
+  id text primary key,
+  space_id text not null,
+  provider text not null,
+  idempotency_key text not null,
+  state text not null,
+  destination_project_id text,
+  fallback_to_inbox integer not null default 1,
+  resolved_to_inbox integer not null default 0,
+  result_document_id text,
+  result_highlight_id text,
+  result_note_id text,
+  error_code text,
+  error_message text,
+  retry_count integer not null default 0,
+  payload_purged_at text,
+  sync_seq integer not null,
+  sync_xid integer not null default 0,
+  created_at text not null,
+  updated_at text not null,
+  completed_at text
+);
+
 create table if not exists sync_meta (
   key text primary key,
   value text not null
@@ -407,6 +457,8 @@ create index if not exists highlights_space_xid_seq_idx on highlights (space_id,
 create index if not exists projects_space_xid_seq_idx on projects (space_id, sync_xid, sync_seq);
 create index if not exists project_items_space_xid_seq_idx on project_items (space_id, sync_xid, sync_seq);
 create index if not exists project_items_project_idx on project_items (project_id);
+create index if not exists capture_events_space_xid_seq_idx on capture_events (space_id, sync_xid, sync_seq);
+create index if not exists capture_events_space_state_idx on capture_events (space_id, state, updated_at);
 create index if not exists sync_outbox_space_status_idx on sync_outbox (space_id, status, created_at);
 `;
 

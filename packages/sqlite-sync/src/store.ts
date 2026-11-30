@@ -1,3 +1,4 @@
+import { SYNC_PUSH_OP_KINDS, type SyncPushOpInput } from "@almetia/schemas";
 import { z } from "zod";
 import type { SqliteDriver, SqliteParam } from "./expo-driver";
 import {
@@ -18,6 +19,7 @@ const LocalDocRowSchema = z.object({
   author: z.string().nullable(),
   reading_status: z.string(),
   brain_status: z.string(),
+  reading_progress: z.number(),
   sync_seq: z.number(),
 });
 
@@ -80,12 +82,47 @@ const LocalRecallCardRowSchema = z.object({
   document_title: z.string().nullable(),
 });
 
-export type OutboxKind = "save_url" | "create_highlight" | "submit_review";
+const LocalCaptureEventRowSchema = z.object({
+  id: z.string(),
+  space_id: z.string(),
+  provider: z.string(),
+  idempotency_key: z.string(),
+  state: z.string(),
+  destination_project_id: z.string().nullable(),
+  fallback_to_inbox: z.number(),
+  resolved_to_inbox: z.number(),
+  result_document_id: z.string().nullable(),
+  result_highlight_id: z.string().nullable(),
+  result_note_id: z.string().nullable(),
+  error_code: z.string().nullable(),
+  error_message: z.string().nullable(),
+  retry_count: z.number(),
+  payload_purged_at: z.string().nullable(),
+  sync_seq: z.number(),
+  sync_xid: z.number(),
+  created_at: z.string(),
+  updated_at: z.string(),
+  completed_at: z.string().nullable(),
+});
+export type LocalCaptureEventRow = z.infer<typeof LocalCaptureEventRowSchema>;
+
+export const LEGACY_OUTBOX_KINDS = [
+  "save_url",
+  "create_highlight",
+  "submit_review",
+] as const;
+export type LegacyOutboxKind = (typeof LEGACY_OUTBOX_KINDS)[number];
+
+export const OUTBOX_KINDS = [
+  ...LEGACY_OUTBOX_KINDS,
+  ...SYNC_PUSH_OP_KINDS,
+] as const;
+export type OutboxKind = (typeof OUTBOX_KINDS)[number];
 
 const OutboxRowSchema = z.object({
   id: z.string(),
   space_id: z.string(),
-  kind: z.enum(["save_url", "create_highlight", "submit_review"]),
+  kind: z.enum(OUTBOX_KINDS),
   payload_json: z.string(),
   status: OutboxStatusSchema,
   error_reason: z.string().nullable(),
@@ -225,6 +262,7 @@ export interface LocalTableCounts {
   readonly notes: number;
   readonly projects: number;
   readonly projectItems: number;
+  readonly captureEvents: number;
   readonly syncMeta: number;
   readonly syncOutbox: number;
 }
@@ -322,7 +360,14 @@ export interface LocalSpaceStore {
   readonly listProjectItems: (
     projectId?: string,
   ) => readonly z.infer<typeof LocalProjectItemRowSchema>[];
+  readonly listCaptureEvents: (
+    state?: string,
+  ) => readonly LocalCaptureEventRow[];
   readonly recordReview: (input: LocalReviewInput) => RecordedReview;
+  readonly enqueueSyncOp: (
+    op: SyncPushOpInput,
+    options?: EnqueueOutboxOptions,
+  ) => void;
   readonly enqueueOutbox: (
     id: string,
     kind: OutboxKind,
@@ -376,6 +421,7 @@ const SYNCED_TABLES = [
   "notes",
   "projects",
   "project_items",
+  "capture_events",
 ] as const;
 
 const OUTBOX_MIGRATION_COLUMNS: readonly {
@@ -491,6 +537,12 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
             `alter table ${table} add column sync_xid integer not null default 0`,
           );
         }
+      }
+      const docCols = readTableColumns("documents");
+      if (!docCols.has("reading_progress")) {
+        driver.exec(
+          "alter table documents add column reading_progress real not null default 0",
+        );
       }
       migrateHighlightsTable();
       const outboxCols = readTableColumns("sync_outbox");
@@ -728,6 +780,7 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
       | "notes"
       | "projects"
       | "project_items"
+      | "capture_events"
       | "sync_meta"
       | "sync_outbox",
   ): number {
@@ -746,6 +799,7 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
       notes: countAllRows("notes"),
       projects: countAllRows("projects"),
       projectItems: countAllRows("project_items"),
+      captureEvents: countAllRows("capture_events"),
       syncMeta: countAllRows("sync_meta"),
       syncOutbox: countAllRows("sync_outbox"),
     };
@@ -1064,6 +1118,59 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
         );
       }
 
+      for (const ev of payload.captureEvents) {
+        observedSpaceId ??= ev.spaceId;
+        driver.run(
+          `insert into capture_events (
+            id, space_id, provider, idempotency_key, state,
+            destination_project_id, fallback_to_inbox, resolved_to_inbox,
+            result_document_id, result_highlight_id, result_note_id,
+            error_code, error_message, retry_count, payload_purged_at,
+            sync_seq, sync_xid, created_at, updated_at, completed_at
+          ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          on conflict(id) do update set
+            state = excluded.state,
+            destination_project_id = excluded.destination_project_id,
+            fallback_to_inbox = excluded.fallback_to_inbox,
+            resolved_to_inbox = excluded.resolved_to_inbox,
+            result_document_id = excluded.result_document_id,
+            result_highlight_id = excluded.result_highlight_id,
+            result_note_id = excluded.result_note_id,
+            error_code = excluded.error_code,
+            error_message = excluded.error_message,
+            retry_count = excluded.retry_count,
+            payload_purged_at = excluded.payload_purged_at,
+            sync_seq = excluded.sync_seq,
+            sync_xid = excluded.sync_xid,
+            updated_at = excluded.updated_at,
+            completed_at = excluded.completed_at
+          where excluded.sync_xid > capture_events.sync_xid
+             or (excluded.sync_xid = capture_events.sync_xid and excluded.sync_seq >= capture_events.sync_seq)`,
+          [
+            ev.id,
+            ev.spaceId,
+            ev.provider,
+            ev.idempotencyKey,
+            ev.state,
+            ev.destinationProjectId,
+            ev.fallbackToInbox ? 1 : 0,
+            ev.resolvedToInbox ? 1 : 0,
+            ev.resultDocumentId,
+            ev.resultHighlightId,
+            ev.resultNoteId,
+            ev.errorCode,
+            ev.errorMessage,
+            ev.retryCount,
+            ev.payloadPurgedAt,
+            ev.syncSeq,
+            ev.syncXid,
+            ev.createdAt,
+            ev.updatedAt,
+            ev.completedAt,
+          ],
+        );
+      }
+
       if (observedSpaceId !== null && getActiveSpaceId() === null) {
         setActiveSpaceId(observedSpaceId);
       }
@@ -1091,7 +1198,7 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
         ? driver.all(
             `select payload_json
              from sync_outbox
-             where kind = 'submit_review'
+             where kind in ('submit_review', 'recall.review')
                and status in ('queued', 'failed')
                and legacy_unowned = 0
                and (space_id = ? or space_id = '')`,
@@ -1100,7 +1207,7 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
         : driver.all(
             `select payload_json
              from sync_outbox
-             where kind = 'submit_review'
+             where kind in ('submit_review', 'recall.review')
                and status in ('queued', 'failed')
                and legacy_unowned = 0`,
           );
@@ -1154,7 +1261,7 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
     listDocuments() {
       return driver
         .all(
-          `select id, title, author, reading_status, brain_status, sync_seq
+          `select id, title, author, reading_status, brain_status, reading_progress, sync_seq
            from documents where deleted_at is null order by updated_at desc`,
         )
         .map((row) => LocalDocRowSchema.parse(row));
@@ -1252,6 +1359,44 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
                from project_items where deleted_at is null order by updated_at desc`,
             );
       return rows.map((row) => LocalProjectItemRowSchema.parse(row));
+    },
+    listCaptureEvents(state) {
+      const rows =
+        state !== undefined
+          ? driver.all(
+              `select
+                 id, space_id, provider, idempotency_key, state,
+                 destination_project_id, fallback_to_inbox, resolved_to_inbox,
+                 result_document_id, result_highlight_id, result_note_id,
+                 error_code, error_message, retry_count, payload_purged_at,
+                 sync_seq, sync_xid, created_at, updated_at, completed_at
+               from capture_events
+               where state = ?
+               order by updated_at desc, id desc`,
+              [state],
+            )
+          : driver.all(
+              `select
+                 id, space_id, provider, idempotency_key, state,
+                 destination_project_id, fallback_to_inbox, resolved_to_inbox,
+                 result_document_id, result_highlight_id, result_note_id,
+                 error_code, error_message, retry_count, payload_purged_at,
+                 sync_seq, sync_xid, created_at, updated_at, completed_at
+               from capture_events
+               order by updated_at desc, id desc`,
+            );
+      return rows.map((row) => LocalCaptureEventRowSchema.parse(row));
+    },
+    enqueueSyncOp(op, options) {
+      const spaceId = options?.spaceId ?? getActiveSpaceId() ?? "";
+      const createdAtIso = options?.createdAtIso ?? new Date().toISOString();
+      driver.run(
+        `insert or ignore into sync_outbox (
+           id, space_id, legacy_unowned, kind, payload_json, status, error_reason,
+           attempt_count, next_attempt_at, created_at
+         ) values (?, ?, 0, ?, ?, 'queued', null, 0, null, ?)`,
+        [op.clientOpId, spaceId, op.kind, JSON.stringify(op), createdAtIso],
+      );
     },
     recordReview(input) {
       const eventId = input.eventId ?? createReviewEventId();
@@ -1507,6 +1652,7 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
         driver.run("delete from notes");
         driver.run("delete from projects");
         driver.run("delete from project_items");
+        driver.run("delete from capture_events");
         driver.run("delete from sync_meta");
         driver.run("delete from sync_outbox");
         driver.run("delete from acknowledged_reviews");

@@ -1,3 +1,8 @@
+import {
+  SYNC_PUSH_MAX_BATCH_SIZE,
+  SYNC_PUSH_OP_KINDS,
+  type SyncPushOpKind,
+} from "@almetia/schemas";
 import { z } from "zod";
 import { type SyncCursor, SyncDeltaPayloadSchema } from "./schema";
 import {
@@ -26,25 +31,233 @@ const ReviewOutboxPayloadSchema = z.object({
   cardId: z.string().min(1),
 });
 
-const ReviewResponseSchema = z.object({
-  card: z
-    .object({
-      id: z.string().min(1).optional(),
-      mode: z.string().min(1).optional(),
-      dueAt: z.string().min(1).optional(),
-      due: z.string().min(1).optional(),
-      reps: z.number().int().nonnegative().optional(),
-      syncSeq: z.number().int().nonnegative().optional(),
-      syncXid: z.number().int().nonnegative().optional(),
-    })
-    .optional(),
-  deduplicated: z.boolean().optional(),
+const JsonRecordSchema = z.record(z.string(), z.unknown());
+
+const SyncPushResponseCardSchema = z.object({
+  id: z.string().min(1).optional(),
+  mode: z.string().min(1).optional(),
+  dueAt: z.string().min(1).optional(),
+  due: z.string().min(1).optional(),
+  reps: z.number().int().nonnegative().optional(),
+  syncSeq: z.number().int().nonnegative().optional(),
+  syncXid: z.number().int().nonnegative().optional(),
+});
+
+const SyncPushResponseItemSchema = z.discriminatedUnion("status", [
+  z.object({
+    clientOpId: z.string().min(1),
+    kind: z.enum(SYNC_PUSH_OP_KINDS).optional(),
+    status: z.literal("applied"),
+    replayed: z.boolean().optional(),
+    entityId: z.string().nullable().optional(),
+    captureEventId: z.string().nullable().optional(),
+    resolvedToInbox: z.boolean().optional(),
+    deduplicated: z.boolean().optional(),
+    card: SyncPushResponseCardSchema.optional(),
+    serverRecord: z.record(z.string(), z.unknown()).optional(),
+  }),
+  z.object({
+    clientOpId: z.string().min(1),
+    kind: z.enum(SYNC_PUSH_OP_KINDS).optional(),
+    status: z.literal("conflict"),
+    replayed: z.boolean().optional(),
+    reason: z.string().min(1),
+    message: z.string().min(1),
+    existingHighlightId: z.string().optional(),
+    serverRecord: z.record(z.string(), z.unknown()).optional(),
+  }),
+  z.object({
+    clientOpId: z.string().min(1),
+    kind: z.enum(SYNC_PUSH_OP_KINDS).optional(),
+    status: z.literal("rejected"),
+    replayed: z.boolean().optional(),
+    reason: z.string().min(1),
+    message: z.string().min(1),
+    missingScopes: z.array(z.string()).optional(),
+  }),
+]);
+
+const SyncPushResponseSchema = z.object({
+  results: z.array(SyncPushResponseItemSchema),
+  serverTime: z.string().optional(),
 });
 
 interface AcknowledgedReviewResponse {
   readonly cardUpdate?: AcknowledgedRecallCardUpdate;
   readonly reviewedCursor?: SyncCursor;
   readonly deduplicated?: boolean;
+}
+
+export interface TranslatedSyncPushOp {
+  readonly clientOpId: string;
+  readonly kind: SyncPushOpKind;
+  readonly [key: string]: unknown;
+}
+
+export type OutboxTranslationResult =
+  | { readonly ok: true; readonly op: TranslatedSyncPushOp }
+  | { readonly ok: false; readonly reason: string };
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+/** Translates legacy M2 outbox rows and typed sync ops into wire `sync.push` operations. */
+export function translateOutboxItemToSyncPushOp(
+  item: OutboxItem,
+): OutboxTranslationResult {
+  let parsedRaw: unknown;
+  try {
+    parsedRaw = JSON.parse(item.payload_json);
+  } catch {
+    return {
+      ok: false,
+      reason: "invalid_payload: Outbox payload is not valid JSON",
+    };
+  }
+  const recordResult = JsonRecordSchema.safeParse(parsedRaw);
+  if (!recordResult.success) {
+    return {
+      ok: false,
+      reason: "invalid_payload: Outbox payload must be a JSON object",
+    };
+  }
+  const raw = recordResult.data;
+
+  switch (item.kind) {
+    case "save_url": {
+      if (!isNonEmptyString(raw.url)) {
+        return {
+          ok: false,
+          reason: "invalid_payload: save_url requires a URL",
+        };
+      }
+      const provider = raw.provider === "ios_share" ? "ios_share" : "web_clip";
+      const op: Record<string, unknown> = {
+        clientOpId: item.id,
+        kind: "capture.create",
+        provider,
+        url: raw.url,
+      };
+      if (isNonEmptyString(raw.title)) op.title = raw.title;
+      if (typeof raw.readingStatus === "string") {
+        op.readingStatus = raw.readingStatus;
+      }
+      if (Array.isArray(raw.tags)) op.tags = raw.tags;
+      if (isNonEmptyString(raw.projectId)) op.projectId = raw.projectId;
+      if (typeof raw.fallbackToInbox === "boolean") {
+        op.fallbackToInbox = raw.fallbackToInbox;
+      }
+      return {
+        ok: true,
+        op: {
+          ...op,
+          clientOpId: item.id,
+          kind: "capture.create",
+        },
+      };
+    }
+
+    case "create_highlight": {
+      if (!isNonEmptyString(raw.documentId) || !isNonEmptyString(raw.text)) {
+        return {
+          ok: false,
+          reason:
+            "invalid_payload: create_highlight requires documentId and text",
+        };
+      }
+      const op: Record<string, unknown> = {
+        clientOpId: item.id,
+        kind: "highlight.create",
+        documentId: raw.documentId,
+        text: raw.text,
+      };
+      if (raw.note !== undefined) op.note = raw.note;
+      if (raw.color !== undefined) op.color = raw.color;
+      if (raw.locationStart !== undefined) op.locationStart = raw.locationStart;
+      if (raw.locationEnd !== undefined) op.locationEnd = raw.locationEnd;
+      if (raw.chapter !== undefined) op.chapter = raw.chapter;
+      if (raw.anchor !== undefined) op.anchor = raw.anchor;
+      return {
+        ok: true,
+        op: {
+          ...op,
+          clientOpId: item.id,
+          kind: "highlight.create",
+        },
+      };
+    }
+
+    case "submit_review": {
+      if (!isNonEmptyString(raw.cardId)) {
+        return {
+          ok: false,
+          reason: "invalid_payload: submit_review requires cardId",
+        };
+      }
+      if (
+        raw.rating !== 1 &&
+        raw.rating !== 2 &&
+        raw.rating !== 3 &&
+        raw.rating !== 4
+      ) {
+        return {
+          ok: false,
+          reason: "invalid_payload: submit_review requires rating 1..4",
+        };
+      }
+      const op: Record<string, unknown> = {
+        clientOpId: item.id,
+        kind: "recall.review",
+        cardId: raw.cardId,
+        rating: raw.rating,
+      };
+      if (isNonEmptyString(raw.eventId)) op.eventId = raw.eventId;
+      if (isNonEmptyString(raw.reviewedAt)) op.reviewedAt = raw.reviewedAt;
+      if (typeof raw.reviewDurationMs === "number") {
+        op.reviewDurationMs = raw.reviewDurationMs;
+      }
+      return {
+        ok: true,
+        op: {
+          ...op,
+          clientOpId: item.id,
+          kind: "recall.review",
+        },
+      };
+    }
+
+    case "project.create":
+    case "project.update":
+    case "project.delete":
+    case "project.items.add":
+    case "project.items.remove":
+    case "highlight.create":
+    case "highlight.standalone.create":
+    case "highlight.standalone.update":
+    case "document.triage":
+    case "document.update_progress":
+    case "document.delete":
+    case "note.upsert":
+    case "recall.review":
+    case "capture.create":
+      return {
+        ok: true,
+        op: {
+          ...raw,
+          clientOpId: item.id,
+          kind: item.kind,
+        },
+      };
+
+    default: {
+      const exhaustive: never = item.kind;
+      return {
+        ok: false,
+        reason: `invalid_payload: Unsupported outbox kind ${String(exhaustive)}`,
+      };
+    }
+  }
 }
 
 function parseReviewOutboxCardId(payloadJson: string): string | undefined {
@@ -56,45 +269,32 @@ function parseReviewOutboxCardId(payloadJson: string): string | undefined {
   }
 }
 
-async function parseAcknowledgedReviewResponse(
-  resp: Response,
-  signal?: AbortSignal,
-): Promise<AcknowledgedReviewResponse | undefined> {
-  try {
-    const rawText = (await raceWithAbortSignal(resp.text(), signal)).trim();
-    if (rawText.length === 0) {
-      return undefined;
-    }
-    const parsed = ReviewResponseSchema.safeParse(JSON.parse(rawText));
-    if (!parsed.success) {
-      return undefined;
-    }
-    const card = parsed.data.card;
-    const dueAt = card?.dueAt ?? card?.due;
-    const cardUpdate: AcknowledgedRecallCardUpdate = {
-      ...(dueAt !== undefined ? { dueAt } : {}),
-      ...(card?.reps !== undefined ? { reps: card.reps } : {}),
-      ...(card?.mode !== undefined ? { mode: card.mode } : {}),
-    };
-    const reviewedCursor: SyncCursor | undefined =
-      card !== undefined &&
-      (card.syncSeq !== undefined || card.syncXid !== undefined)
-        ? { xid: card.syncXid ?? 0, seq: card.syncSeq ?? 0 }
-        : undefined;
-    const response: AcknowledgedReviewResponse = {
-      ...(Object.keys(cardUpdate).length > 0 ? { cardUpdate } : {}),
-      ...(reviewedCursor !== undefined ? { reviewedCursor } : {}),
-      ...(parsed.data.deduplicated !== undefined
-        ? { deduplicated: parsed.data.deduplicated }
-        : {}),
-    };
-    return Object.keys(response).length > 0 ? response : undefined;
-  } catch (error) {
-    if (signal?.aborted || error instanceof SyncClientAbortedError) {
-      throw error;
-    }
-    return undefined;
-  }
+function extractReviewAckFromOpResult(
+  opResult: Extract<
+    z.infer<typeof SyncPushResponseItemSchema>,
+    { readonly status: "applied" }
+  >,
+): AcknowledgedReviewResponse | undefined {
+  const card = opResult.card;
+  const dueAt = card?.dueAt ?? card?.due;
+  const cardUpdate: AcknowledgedRecallCardUpdate = {
+    ...(dueAt !== undefined ? { dueAt } : {}),
+    ...(card?.reps !== undefined ? { reps: card.reps } : {}),
+    ...(card?.mode !== undefined ? { mode: card.mode } : {}),
+  };
+  const reviewedCursor: SyncCursor | undefined =
+    card !== undefined &&
+    (card.syncSeq !== undefined || card.syncXid !== undefined)
+      ? { xid: card.syncXid ?? 0, seq: card.syncSeq ?? 0 }
+      : undefined;
+  const response: AcknowledgedReviewResponse = {
+    ...(Object.keys(cardUpdate).length > 0 ? { cardUpdate } : {}),
+    ...(reviewedCursor !== undefined ? { reviewedCursor } : {}),
+    ...(opResult.deduplicated !== undefined
+      ? { deduplicated: opResult.deduplicated }
+      : {}),
+  };
+  return Object.keys(response).length > 0 ? response : undefined;
 }
 
 function finalizeSucceededOutboxItem(params: {
@@ -104,7 +304,10 @@ function finalizeSucceededOutboxItem(params: {
   readonly nowIso: string;
   readonly reviewAck?: AcknowledgedReviewResponse | undefined;
 }): void {
-  if (params.item.kind === "submit_review") {
+  if (
+    params.item.kind === "submit_review" ||
+    params.item.kind === "recall.review"
+  ) {
     const cardId = parseReviewOutboxCardId(params.item.payload_json);
     if (cardId !== undefined) {
       const spaceId =
@@ -458,25 +661,42 @@ export async function flushOutbox(
   let queuedCount = 0;
   let requiresSignIn = false;
 
+  const readyEntries: {
+    readonly item: OutboxItem;
+    readonly op: TranslatedSyncPushOp;
+  }[] = [];
+
   for (const item of items) {
+    if (options.signal?.aborted) {
+      return { flushedCount, failedCount, queuedCount, requiresSignIn };
+    }
+    const translated = translateOutboxItemToSyncPushOp(item);
+    if (!translated.ok) {
+      options.store.markFailed(item.id, translated.reason);
+      failedCount += 1;
+      continue;
+    }
+    readyEntries.push({ item, op: translated.op });
+  }
+
+  for (
+    let offset = 0;
+    offset < readyEntries.length;
+    offset += SYNC_PUSH_MAX_BATCH_SIZE
+  ) {
     if (options.signal?.aborted) {
       break;
     }
-    const endpoint =
-      item.kind === "save_url"
-        ? "/v1/documents/save-url"
-        : item.kind === "create_highlight"
-          ? "/v1/highlights"
-          : "/v1/recall/review";
+    const chunk = readyEntries.slice(offset, offset + SYNC_PUSH_MAX_BATCH_SIZE);
     try {
       const resp = await raceWithAbortSignal(
-        fetchFn(`${base}${endpoint}`, {
+        fetchFn(`${base}/v1/sync/push`, {
           method: "POST",
           headers: {
             "content-type": "application/json",
             authorization: `Bearer ${options.authToken}`,
           },
-          body: item.payload_json,
+          body: JSON.stringify({ ops: chunk.map((entry) => entry.op) }),
           ...(options.signal !== undefined ? { signal: options.signal } : {}),
         }),
         options.signal,
@@ -484,22 +704,120 @@ export async function flushOutbox(
       if (options.signal?.aborted) {
         break;
       }
+
       if (resp.ok) {
-        const reviewAck =
-          item.kind === "submit_review"
-            ? await parseAcknowledgedReviewResponse(resp, options.signal)
-            : undefined;
+        const rawText = (
+          await raceWithAbortSignal(resp.text(), options.signal)
+        ).trim();
         if (options.signal?.aborted) {
           break;
         }
-        finalizeSucceededOutboxItem({
-          store: options.store,
-          item,
-          activeSpaceId,
-          nowIso,
-          reviewAck,
-        });
-        flushedCount += 1;
+        let parsedPush: z.infer<typeof SyncPushResponseSchema> | null = null;
+        if (rawText.length > 0) {
+          try {
+            const candidate = SyncPushResponseSchema.safeParse(
+              JSON.parse(rawText),
+            );
+            if (candidate.success) {
+              parsedPush = candidate.data;
+            }
+          } catch {
+            parsedPush = null;
+          }
+        }
+        if (parsedPush === null) {
+          for (const entry of chunk) {
+            if (options.signal?.aborted) break;
+            const nextAttempt = computeNextAttemptIso(
+              nowIso,
+              entry.item.attempt_count,
+            );
+            options.store.scheduleRetry(
+              entry.item.id,
+              nextAttempt,
+              "Invalid sync.push response payload",
+            );
+            queuedCount += 1;
+          }
+          break;
+        }
+
+        const resultsByOpId = new Map(
+          parsedPush.results.map((entry) => [entry.clientOpId, entry]),
+        );
+
+        for (const entry of chunk) {
+          if (options.signal?.aborted) {
+            break;
+          }
+          const opResult = resultsByOpId.get(entry.op.clientOpId);
+          if (opResult === undefined) {
+            const nextAttempt = computeNextAttemptIso(
+              nowIso,
+              entry.item.attempt_count,
+            );
+            options.store.scheduleRetry(
+              entry.item.id,
+              nextAttempt,
+              "Missing op result in sync.push response",
+            );
+            queuedCount += 1;
+            continue;
+          }
+
+          switch (opResult.status) {
+            case "applied": {
+              const reviewAck =
+                entry.item.kind === "submit_review" ||
+                entry.item.kind === "recall.review"
+                  ? extractReviewAckFromOpResult(opResult)
+                  : undefined;
+              finalizeSucceededOutboxItem({
+                store: options.store,
+                item: entry.item,
+                activeSpaceId,
+                nowIso,
+                reviewAck,
+              });
+              flushedCount += 1;
+              break;
+            }
+            case "conflict": {
+              options.store.markFailed(
+                entry.item.id,
+                `${opResult.reason}: ${opResult.message}`,
+              );
+              failedCount += 1;
+              break;
+            }
+            case "rejected": {
+              if (opResult.reason === "forbidden_scope") {
+                const nextAttempt = computeNextAttemptIso(
+                  nowIso,
+                  entry.item.attempt_count,
+                );
+                options.store.scheduleRetry(
+                  entry.item.id,
+                  nextAttempt,
+                  `forbidden_scope: ${opResult.message}`,
+                );
+                queuedCount += 1;
+                requiresSignIn = true;
+              } else {
+                options.store.markFailed(
+                  entry.item.id,
+                  `${opResult.reason}: ${opResult.message}`,
+                );
+                failedCount += 1;
+              }
+              break;
+            }
+            default: {
+              const unhandled: never = opResult;
+              return unhandled;
+            }
+          }
+        }
         continue;
       }
 
@@ -514,34 +832,58 @@ export async function flushOutbox(
 
       switch (action.kind) {
         case "succeeded":
-          finalizeSucceededOutboxItem({
-            store: options.store,
-            item,
-            activeSpaceId,
-            nowIso,
-          });
-          flushedCount += 1;
+          for (const entry of chunk) {
+            if (options.signal?.aborted) break;
+            finalizeSucceededOutboxItem({
+              store: options.store,
+              item: entry.item,
+              activeSpaceId,
+              nowIso,
+            });
+            flushedCount += 1;
+          }
           break;
         case "failed":
-          options.store.markFailed(item.id, action.reason);
-          failedCount += 1;
+          for (const entry of chunk) {
+            if (options.signal?.aborted) break;
+            options.store.markFailed(entry.item.id, action.reason);
+            failedCount += 1;
+          }
           break;
         case "auth_required": {
-          const nextAttempt = computeNextAttemptIso(nowIso, item.attempt_count);
-          options.store.scheduleRetry(item.id, nextAttempt, action.reason);
-          queuedCount += 1;
+          for (const entry of chunk) {
+            if (options.signal?.aborted) break;
+            const nextAttempt = computeNextAttemptIso(
+              nowIso,
+              entry.item.attempt_count,
+            );
+            options.store.scheduleRetry(
+              entry.item.id,
+              nextAttempt,
+              action.reason,
+            );
+            queuedCount += 1;
+          }
           requiresSignIn = true;
-          break;
+          return { flushedCount, failedCount, queuedCount, requiresSignIn };
         }
         case "retry_backoff": {
-          const nextAttempt = computeNextAttemptIso(
-            nowIso,
-            item.attempt_count,
-            resp.headers.get("retry-after"),
-          );
-          options.store.scheduleRetry(item.id, nextAttempt, action.reason);
-          queuedCount += 1;
-          break;
+          const retryAfter = resp.headers.get("retry-after");
+          for (const entry of chunk) {
+            if (options.signal?.aborted) break;
+            const nextAttempt = computeNextAttemptIso(
+              nowIso,
+              entry.item.attempt_count,
+              retryAfter,
+            );
+            options.store.scheduleRetry(
+              entry.item.id,
+              nextAttempt,
+              action.reason,
+            );
+            queuedCount += 1;
+          }
+          return { flushedCount, failedCount, queuedCount, requiresSignIn };
         }
         default: {
           const unhandled: never = action;
@@ -554,9 +896,16 @@ export async function flushOutbox(
       }
       const reason =
         error instanceof Error ? error.message : "Network request failed";
-      const nextAttempt = computeNextAttemptIso(nowIso, item.attempt_count);
-      options.store.scheduleRetry(item.id, nextAttempt, reason);
-      queuedCount += 1;
+      for (const entry of chunk) {
+        if (options.signal?.aborted) break;
+        const nextAttempt = computeNextAttemptIso(
+          nowIso,
+          entry.item.attempt_count,
+        );
+        options.store.scheduleRetry(entry.item.id, nextAttempt, reason);
+        queuedCount += 1;
+      }
+      break;
     }
   }
 

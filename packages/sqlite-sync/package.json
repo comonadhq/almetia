@@ -16,6 +16,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@almetia/schemas": "workspace:*",
     "drizzle-orm": "catalog:",
     "zod": "catalog:"
   },

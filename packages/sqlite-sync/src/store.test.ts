@@ -440,6 +440,7 @@ describe("@almetia/sqlite-sync", () => {
       notes: 1,
       projects: 0,
       projectItems: 0,
+      captureEvents: 0,
       syncMeta: 3,
       syncOutbox: 1,
     });
@@ -454,6 +455,7 @@ describe("@almetia/sqlite-sync", () => {
       notes: 0,
       projects: 0,
       projectItems: 0,
+      captureEvents: 0,
       syncMeta: 0,
       syncOutbox: 0,
     });
@@ -618,8 +620,26 @@ describe("@almetia/sqlite-sync", () => {
       fetchFn: async (_url, init) => {
         if (typeof init?.body === "string") {
           sentPayloads.push(init.body);
+          const parsed = z
+            .object({
+              ops: z.array(
+                z.object({ clientOpId: z.string(), kind: z.string() }),
+              ),
+            })
+            .parse(JSON.parse(init.body));
+          return new Response(
+            JSON.stringify({
+              results: parsed.ops.map((op) => ({
+                clientOpId: op.clientOpId,
+                kind: op.kind,
+                status: "applied",
+                replayed: false,
+              })),
+            }),
+            { status: 200 },
+          );
         }
-        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        return new Response(JSON.stringify({ results: [] }), { status: 200 });
       },
     });
 
@@ -630,7 +650,16 @@ describe("@almetia/sqlite-sync", () => {
       requiresSignIn: false,
     });
     expect(sentPayloads).toEqual([
-      JSON.stringify({ url: "https://almetia.com/pre-signin" }),
+      JSON.stringify({
+        ops: [
+          {
+            clientOpId: "pre-signin-link",
+            kind: "capture.create",
+            provider: "web_clip",
+            url: "https://almetia.com/pre-signin",
+          },
+        ],
+      }),
     ]);
     expect(store.getOutboxItem("pre-signin-link")).toBeNull();
     expect(store.getOutboxItem("other-space-link")?.space_id).toBe("space-a");
@@ -651,13 +680,40 @@ describe("@almetia/sqlite-sync", () => {
       fetchFn: async (_url, init) => {
         if (typeof init?.body === "string") {
           explicitSent.push(init.body);
+          const parsed = z
+            .object({
+              ops: z.array(
+                z.object({ clientOpId: z.string(), kind: z.string() }),
+              ),
+            })
+            .parse(JSON.parse(init.body));
+          return new Response(
+            JSON.stringify({
+              results: parsed.ops.map((op) => ({
+                clientOpId: op.clientOpId,
+                kind: op.kind,
+                status: "applied",
+                replayed: false,
+              })),
+            }),
+            { status: 200 },
+          );
         }
-        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        return new Response(JSON.stringify({ results: [] }), { status: 200 });
       },
     });
     expect(thirdFlush.flushedCount).toBe(1);
     expect(explicitSent).toEqual([
-      JSON.stringify({ url: "https://almetia.com/explicit-bind" }),
+      JSON.stringify({
+        ops: [
+          {
+            clientOpId: "pre-signin-explicit",
+            kind: "capture.create",
+            provider: "web_clip",
+            url: "https://almetia.com/explicit-bind",
+          },
+        ],
+      }),
     ]);
     expect(store.getOutboxItem("other-space-link")?.space_id).toBe("space-a");
 
@@ -1212,7 +1268,19 @@ describe("@almetia/sqlite-sync", () => {
       authToken: "jwt-a",
       nowIso,
       fetchFn: async () =>
-        new Response(JSON.stringify({ ok: true }), { status: 200 }),
+        new Response(
+          JSON.stringify({
+            results: [
+              {
+                clientOpId: "review:card-ack-1:1",
+                kind: "recall.review",
+                status: "applied",
+                replayed: false,
+              },
+            ],
+          }),
+          { status: 200 },
+        ),
     });
     expect(flushedMinimal).toEqual({
       flushedCount: 1,
@@ -1274,7 +1342,19 @@ describe("@almetia/sqlite-sync", () => {
       authToken: "jwt-a",
       nowIso: "2026-12-03T02:00:00.000Z",
       fetchFn: async () =>
-        new Response(JSON.stringify({ ok: true }), { status: 200 }),
+        new Response(
+          JSON.stringify({
+            results: [
+              {
+                clientOpId: "review:card-ack-1:2",
+                kind: "recall.review",
+                status: "applied",
+                replayed: false,
+              },
+            ],
+          }),
+          { status: 200 },
+        ),
     });
     expect(driver.all("select card_id from acknowledged_reviews").length).toBe(
       1,
@@ -1641,11 +1721,22 @@ describe("@almetia/sqlite-sync", () => {
       nowIso: reviewTime,
       fetchFn: async (_url, init) => {
         const body = z
-          .object({ cardId: z.string(), eventId: z.string() })
+          .object({
+            ops: z.array(
+              z.object({
+                clientOpId: z.string(),
+                cardId: z.string(),
+              }),
+            ),
+          })
           .parse(JSON.parse(typeof init?.body === "string" ? init.body : "{}"));
-        if (body.cardId === cardId) {
-          return new Response(
-            JSON.stringify({
+        const results = body.ops.map((op) => {
+          if (op.cardId === cardId) {
+            return {
+              clientOpId: op.clientOpId,
+              kind: "recall.review",
+              status: "applied",
+              replayed: false,
               card: {
                 id: cardId,
                 mode: "cloze",
@@ -1654,16 +1745,15 @@ describe("@almetia/sqlite-sync", () => {
                 syncSeq: 16,
                 syncXid: 102,
               },
-              reviewLogId: "88888888-8888-4888-8888-888888888881",
-              eventId: body.eventId,
               deduplicated: true,
-            }),
-            { status: 200 },
-          );
-        }
-        if (body.cardId === exactCardId) {
-          return new Response(
-            JSON.stringify({
+            };
+          }
+          if (op.cardId === exactCardId) {
+            return {
+              clientOpId: op.clientOpId,
+              kind: "recall.review",
+              status: "applied",
+              replayed: false,
               card: {
                 id: exactCardId,
                 mode: "cloze",
@@ -1672,31 +1762,29 @@ describe("@almetia/sqlite-sync", () => {
                 syncSeq: 18,
                 syncXid: 103,
               },
-              reviewLogId: "88888888-8888-4888-8888-888888888882",
-              eventId: body.eventId,
               deduplicated: true,
-            }),
-            { status: 200 },
-          );
-        }
-        if (body.cardId === legacyCardId) {
-          return new Response(
-            JSON.stringify({
+            };
+          }
+          if (op.cardId === legacyCardId) {
+            return {
+              clientOpId: op.clientOpId,
+              kind: "recall.review",
+              status: "applied",
+              replayed: false,
               card: {
                 id: legacyCardId,
                 mode: "cloze",
                 dueAt: dueAfterReview1,
                 reps: 1,
               },
-              reviewLogId: "88888888-8888-4888-8888-888888888883",
-              eventId: body.eventId,
               deduplicated: true,
-            }),
-            { status: 200 },
-          );
-        }
-        return new Response(
-          JSON.stringify({
+            };
+          }
+          return {
+            clientOpId: op.clientOpId,
+            kind: "recall.review",
+            status: "applied",
+            replayed: false,
             card: {
               id: laggedCardId,
               mode: "cloze",
@@ -1705,12 +1793,10 @@ describe("@almetia/sqlite-sync", () => {
               syncSeq: 30,
               syncXid: 110,
             },
-            reviewLogId: "88888888-8888-4888-8888-888888888884",
-            eventId: body.eventId,
             deduplicated: false,
-          }),
-          { status: 200 },
-        );
+          };
+        });
+        return new Response(JSON.stringify({ results }), { status: 200 });
       },
     });
 
@@ -2010,6 +2096,7 @@ describe("@almetia/sqlite-sync", () => {
       notes: 0,
       projects: 0,
       projectItems: 0,
+      captureEvents: 0,
       syncMeta: 0,
       syncOutbox: 0,
     });
