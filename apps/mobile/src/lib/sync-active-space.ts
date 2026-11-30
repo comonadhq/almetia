@@ -5,17 +5,13 @@ import {
   switchMobileSpace,
 } from "./auth/supabase";
 import { getMobileSpaceStore } from "./local-db";
-import { type MobileSyncResult, syncMobileSpace } from "./mobile-sync";
+import { type MobileSyncResult, runActiveMobileSpaceSync } from "./mobile-sync";
 
 export async function syncActiveMobileSpace(): Promise<MobileSyncResult | null> {
-  const authToken = await getMobileAccessToken();
-  if (authToken.length === 0) {
-    return null;
-  }
-  const result = await syncMobileSpace({
-    store: getMobileSpaceStore(),
+  return runActiveMobileSpaceSync({
+    getAccessToken: getMobileAccessToken,
+    getStore: getMobileSpaceStore,
     apiBaseUrl: DEFAULT_MOBILE_API_URL,
-    authToken,
     switchSpace: async (nextSpaceId) => {
       const outcome = await switchMobileSpace(nextSpaceId, {
         force: true,
@@ -24,14 +20,10 @@ export async function syncActiveMobileSpace(): Promise<MobileSyncResult | null> 
       if (outcome.status === "cancelled") {
         return { status: "cancelled" };
       }
-      return {
-        status: outcome.status,
-        store: getMobileSpaceStore(),
-      };
+      return { status: outcome.status };
+    },
+    updateWidget: (props) => {
+      dailyRecallWidget.updateSnapshot(props);
     },
   });
-  if (!result.requiresSignIn) {
-    dailyRecallWidget.updateSnapshot(result.widgetProps);
-  }
-  return result;
 }

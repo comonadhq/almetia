@@ -56,6 +56,7 @@ export interface PullPagesOptions {
   readonly apiBaseUrl: string;
   readonly authToken: string;
   readonly fetchFn?: SyncFetch;
+  readonly signal?: AbortSignal;
   readonly limit?: number;
   readonly maxPages?: number;
 }
@@ -73,6 +74,7 @@ export interface FlushOutboxOptions {
   readonly authToken: string;
   readonly spaceId?: string;
   readonly fetchFn?: SyncFetch;
+  readonly signal?: AbortSignal;
   readonly nowIso?: string;
 }
 
@@ -82,6 +84,7 @@ export interface SyncSession {
   readonly authToken: string;
   readonly spaceId?: string;
   readonly fetchFn?: SyncFetch;
+  readonly signal?: AbortSignal;
   readonly nowIso?: string;
   readonly limit?: number;
   readonly maxPages?: number;
@@ -169,9 +172,63 @@ export function computeNextAttemptIso(
   return new Date(baseMs + delayMs).toISOString();
 }
 
+class SyncClientAbortedError extends Error {
+  constructor() {
+    super("Sync aborted");
+    this.name = "SyncClientAbortedError";
+  }
+}
+
+const EMPTY_SYNC_CURSOR_STATE: SyncCursorState = {
+  cursorSeq: 0,
+  documentsCount: 0,
+  highlightsCount: 0,
+  notesCount: 0,
+};
+
+function raceWithAbortSignal<T>(
+  promise: Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (signal === undefined) {
+    return promise;
+  }
+  if (signal.aborted) {
+    void promise.then(
+      () => undefined,
+      () => undefined,
+    );
+    return Promise.reject(new SyncClientAbortedError());
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(new SyncClientAbortedError());
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
 export async function pullSpacePages(
   options: PullPagesOptions,
 ): Promise<PullPagesResult> {
+  if (options.signal?.aborted) {
+    return {
+      stats: EMPTY_SYNC_CURSOR_STATE,
+      cursor: { xid: 0, seq: 0 },
+      pagesPulled: 0,
+      requiresSignIn: false,
+    };
+  }
   const fetchFn: SyncFetch =
     options.fetchFn ?? ((url, init) => fetch(url, init));
   const base = options.apiBaseUrl.replace(/\/$/, "");
@@ -183,21 +240,51 @@ export async function pullSpacePages(
   let pagesPulled = 0;
 
   while (pagesPulled < maxPages) {
-    const resp = await fetchFn(
-      `${base}/v1/sync/pull?sinceXid=${cursor.xid}&sinceSeq=${cursor.seq}&limit=${limit}`,
-      {
-        headers: {
-          authorization: `Bearer ${options.authToken}`,
-        },
-      },
-    );
+    if (options.signal?.aborted) {
+      return { stats, cursor, pagesPulled, requiresSignIn: false };
+    }
+    let resp: Response;
+    try {
+      resp = await raceWithAbortSignal(
+        fetchFn(
+          `${base}/v1/sync/pull?sinceXid=${cursor.xid}&sinceSeq=${cursor.seq}&limit=${limit}`,
+          {
+            headers: {
+              authorization: `Bearer ${options.authToken}`,
+            },
+            ...(options.signal !== undefined ? { signal: options.signal } : {}),
+          },
+        ),
+        options.signal,
+      );
+    } catch (error) {
+      if (options.signal?.aborted || error instanceof SyncClientAbortedError) {
+        return { stats, cursor, pagesPulled, requiresSignIn: false };
+      }
+      throw error;
+    }
+    if (options.signal?.aborted) {
+      return { stats, cursor, pagesPulled, requiresSignIn: false };
+    }
     if (resp.status === 401) {
       return { stats, cursor, pagesPulled, requiresSignIn: true };
     }
     if (!resp.ok) {
       throw new Error(`Sync pull failed with HTTP ${resp.status}`);
     }
-    const delta = SyncDeltaPayloadSchema.parse(await resp.json());
+    let rawDelta: unknown;
+    try {
+      rawDelta = await raceWithAbortSignal(resp.json(), options.signal);
+    } catch (error) {
+      if (options.signal?.aborted || error instanceof SyncClientAbortedError) {
+        return { stats, cursor, pagesPulled, requiresSignIn: false };
+      }
+      throw error;
+    }
+    if (options.signal?.aborted) {
+      return { stats, cursor, pagesPulled, requiresSignIn: false };
+    }
+    const delta = SyncDeltaPayloadSchema.parse(rawDelta);
     stats = options.store.applyDelta(delta);
     pagesPulled += 1;
     const nextCursor = options.store.getSyncCursor();
@@ -224,6 +311,14 @@ export async function pullMobileDelta(
 export async function flushOutbox(
   options: FlushOutboxOptions,
 ): Promise<OutboxReport> {
+  if (options.signal?.aborted) {
+    return {
+      flushedCount: 0,
+      failedCount: 0,
+      queuedCount: 0,
+      requiresSignIn: false,
+    };
+  }
   const fetchFn: SyncFetch =
     options.fetchFn ?? ((url, init) => fetch(url, init));
   const base = options.apiBaseUrl.replace(/\/$/, "");
@@ -245,6 +340,9 @@ export async function flushOutbox(
   let requiresSignIn = false;
 
   for (const item of items) {
+    if (options.signal?.aborted) {
+      break;
+    }
     const endpoint =
       item.kind === "save_url"
         ? "/v1/documents/save-url"
@@ -252,21 +350,34 @@ export async function flushOutbox(
           ? "/v1/highlights"
           : "/v1/recall/review";
     try {
-      const resp = await fetchFn(`${base}${endpoint}`, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          authorization: `Bearer ${options.authToken}`,
-        },
-        body: item.payload_json,
-      });
+      const resp = await raceWithAbortSignal(
+        fetchFn(`${base}${endpoint}`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${options.authToken}`,
+          },
+          body: item.payload_json,
+          ...(options.signal !== undefined ? { signal: options.signal } : {}),
+        }),
+        options.signal,
+      );
+      if (options.signal?.aborted) {
+        break;
+      }
       if (resp.ok) {
         options.store.deleteOutboxItem(item.id);
         flushedCount += 1;
         continue;
       }
 
-      const reason = await readResponseReason(resp);
+      const reason = await raceWithAbortSignal(
+        readResponseReason(resp),
+        options.signal,
+      );
+      if (options.signal?.aborted) {
+        break;
+      }
       const action = classifyOutboxReply(resp.status, reason);
 
       switch (action.kind) {
@@ -301,6 +412,9 @@ export async function flushOutbox(
         }
       }
     } catch (error) {
+      if (options.signal?.aborted || error instanceof SyncClientAbortedError) {
+        break;
+      }
       const reason =
         error instanceof Error ? error.message : "Network request failed";
       const nextAttempt = computeNextAttemptIso(nowIso, item.attempt_count);

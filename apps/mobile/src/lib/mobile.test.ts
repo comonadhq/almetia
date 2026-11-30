@@ -2,9 +2,16 @@ import { describe, expect, test } from "bun:test";
 import { createLocalSpaceStore, openAutoSqlite } from "@almetia/sqlite-sync";
 import { z } from "zod";
 import {
+  createChunkedSecureStorage,
+  performMobileLocalWipe,
+  performMobileSignOut,
+  type SecureStoreBackend,
+} from "./auth/sign-out";
+import {
   flushOutbox,
   pullMobileDelta,
   queueOfflineHighlight,
+  runActiveMobileSpaceSync,
   syncMobileSpace,
 } from "./mobile-sync";
 import {
@@ -13,7 +20,12 @@ import {
   extractShareIntentText,
   saveShare,
 } from "./share-capture";
-import { buildDailyRecallWidgetProps } from "./widget-props";
+import {
+  buildDailyRecallWidgetProps,
+  clearDailyRecallWidget,
+  type DailyRecallWidgetProps,
+  SIGNED_OUT_DAILY_RECALL_WIDGET_PROPS,
+} from "./widget-props";
 
 describe("@almetia/mobile offline sync, share capture, and widget props", () => {
   test("extracts clean HTTP/HTTPS URL and optional title from Safari shared text", () => {
@@ -700,5 +712,295 @@ describe("@almetia/mobile offline sync, share capture, and widget props", () => 
     expect(syncResult.failedCount).toBe(0);
 
     store.close();
+  });
+
+  test("invalidates in-flight /v1/space/me and /v1/sync/pull syncs on sign-out so SQLite, cursor, and widget stay empty", async () => {
+    const createStorage = () => {
+      const entries = new Map<string, string>();
+      const backend: SecureStoreBackend = {
+        async getItemAsync(key) {
+          return entries.get(key) ?? null;
+        },
+        async setItemAsync(key, value) {
+          entries.set(key, value);
+        },
+        async deleteItemAsync(key) {
+          entries.delete(key);
+        },
+      };
+      return createChunkedSecureStorage(backend);
+    };
+
+    const spaceADelta = {
+      cursorXid: 80,
+      cursorSeq: 12,
+      nextCursor: { xid: 80, seq: 12 },
+      hasMore: false,
+      documents: [
+        {
+          id: "doc-race-a",
+          spaceId: "space-a",
+          kind: "web",
+          title: "Private Space A Doc",
+          author: null,
+          canonicalUrl: "https://almetia.com/private-a",
+          readingStatus: "archived",
+          brainStatus: "evergreen",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 10,
+          syncXid: 80,
+          updatedAt: "2026-11-30T00:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      snapshots: [],
+      highlights: [
+        {
+          id: "hl-race-a",
+          spaceId: "space-a",
+          documentId: "doc-race-a",
+          text: "Private highlight",
+          note: null,
+          color: null,
+          locationStart: null,
+          contentHash: "hash-race-a",
+          syncSeq: 11,
+          syncXid: 80,
+          updatedAt: "2026-11-30T00:00:01.000Z",
+          deletedAt: null,
+        },
+      ],
+      recallCards: [
+        {
+          id: "card-race-a",
+          spaceId: "space-a",
+          highlightId: "hl-race-a",
+          mode: "cloze",
+          front: "Secret Space A card text",
+          back: "Secret",
+          dueAt: "2026-11-30T00:00:00.000Z",
+          reps: 0,
+          muted: false,
+          syncSeq: 12,
+          syncXid: 80,
+          updatedAt: "2026-11-30T00:00:02.000Z",
+          deletedAt: null,
+        },
+      ],
+      notes: [],
+    };
+
+    const createDeferred = <T>(): {
+      readonly promise: Promise<T>;
+      readonly resolve: (value: T) => void;
+    } => {
+      let resolveFn: (value: T) => void = () => {};
+      const promise = new Promise<T>((resolve) => {
+        resolveFn = resolve;
+      });
+      return {
+        promise,
+        resolve: (value) => {
+          resolveFn(value);
+        },
+      };
+    };
+
+    const driver1 = await openAutoSqlite(":memory:");
+    let activeStore: ReturnType<typeof createLocalSpaceStore> | null =
+      createLocalSpaceStore(driver1);
+    activeStore.initSchema();
+    activeStore.applyDelta(spaceADelta);
+
+    let persistedWidget: DailyRecallWidgetProps = {
+      kind: "due",
+      dueCount: 1,
+      nextFront: "Secret Space A card text",
+      sourceTitle: "Private Space A Doc",
+      deepLinkUrl: "almetia://recall",
+    };
+    const readWidget = (): DailyRecallWidgetProps => persistedWidget;
+    const widgetTarget = {
+      updateSnapshot(props: DailyRecallWidgetProps) {
+        persistedWidget = props;
+      },
+    };
+    const resetWidget = () => {
+      clearDailyRecallWidget(widgetTarget);
+    };
+
+    const spaceMeStarted = createDeferred<void>();
+    const spaceMeResponse = createDeferred<Response>();
+
+    let reopenCount = 0;
+    let pullRequestsAfterSpaceMe = 0;
+    const reopenedStores: ReturnType<typeof createLocalSpaceStore>[] = [];
+
+    const inFlightSpaceMeSync = syncMobileSpace({
+      store: activeStore,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-a",
+      nowIso: "2026-11-30T01:00:00.000Z",
+      switchSpace: async (nextSpaceId) => {
+        reopenCount += 1;
+        const freshDriver = await openAutoSqlite(":memory:");
+        const freshStore = createLocalSpaceStore(freshDriver);
+        freshStore.initSchema();
+        freshStore.setActiveSpaceId(nextSpaceId);
+        activeStore = freshStore;
+        reopenedStores.push(freshStore);
+        return { status: "switched", store: freshStore };
+      },
+      fetchFn: async (url) => {
+        if (url.endsWith("/v1/space/me")) {
+          spaceMeStarted.resolve(undefined);
+          return spaceMeResponse.promise;
+        }
+        pullRequestsAfterSpaceMe += 1;
+        return new Response(JSON.stringify(spaceADelta), { status: 200 });
+      },
+    }).then((result) => {
+      if (!result.requiresSignIn) {
+        widgetTarget.updateSnapshot(result.widgetProps);
+      }
+      return result;
+    });
+
+    await spaceMeStarted.promise;
+
+    const storage1 = createStorage();
+    await storage1.setItem("sb-session", '{"access_token":"jwt-a"}');
+    const storeToWipe = activeStore;
+    await performMobileSignOut({
+      store: storeToWipe,
+      storage: storage1,
+      force: true,
+      deleteLocalDatabaseFile: () => {
+        storeToWipe.close();
+        activeStore = null;
+      },
+      resetWidget,
+    });
+
+    expect(activeStore).toBeNull();
+    expect(readWidget()).toEqual(SIGNED_OUT_DAILY_RECALL_WIDGET_PROPS);
+
+    spaceMeResponse.resolve(
+      new Response(JSON.stringify({ id: "space-a" }), { status: 200 }),
+    );
+    await inFlightSpaceMeSync;
+
+    expect(reopenCount).toBe(0);
+    expect(pullRequestsAfterSpaceMe).toBe(0);
+    expect(activeStore).toBeNull();
+    expect(readWidget()).toEqual(SIGNED_OUT_DAILY_RECALL_WIDGET_PROPS);
+    for (const s of reopenedStores) {
+      s.close();
+    }
+
+    const driver2 = await openAutoSqlite(":memory:");
+    const store2 = createLocalSpaceStore(driver2);
+    store2.initSchema();
+    store2.setActiveSpaceId("space-a");
+
+    const pullStarted = createDeferred<void>();
+    const pullResponse = createDeferred<Response>();
+
+    const inFlightPullSync = syncMobileSpace({
+      store: store2,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-a",
+      nowIso: "2026-11-30T01:00:00.000Z",
+      fetchFn: async (url) => {
+        if (url.endsWith("/v1/space/me")) {
+          return new Response(JSON.stringify({ id: "space-a" }), {
+            status: 200,
+          });
+        }
+        pullStarted.resolve(undefined);
+        return pullResponse.promise;
+      },
+    }).then((result) => {
+      if (!result.requiresSignIn) {
+        widgetTarget.updateSnapshot(result.widgetProps);
+      }
+      return result;
+    });
+
+    await pullStarted.promise;
+
+    const storage2 = createStorage();
+    await performMobileLocalWipe({
+      store: store2,
+      storage: storage2,
+      resetWidget,
+    });
+
+    pullResponse.resolve(
+      new Response(JSON.stringify(spaceADelta), { status: 200 }),
+    );
+    await inFlightPullSync;
+
+    expect(store2.listDocuments()).toEqual([]);
+    expect(store2.getSyncCursor()).toEqual({ xid: 0, seq: 0 });
+    expect(store2.getActiveSpaceId()).toBeNull();
+    expect(readWidget()).toEqual(SIGNED_OUT_DAILY_RECALL_WIDGET_PROPS);
+
+    const activeSpaceMeStarted = createDeferred<void>();
+    const activeSpaceMeResponse = createDeferred<Response>();
+
+    let activeGetStoreCalls = 0;
+    let activeWidgetWrites = 0;
+    let activeFetchCalls = 0;
+
+    const runOneActiveSync = () =>
+      runActiveMobileSpaceSync({
+        getAccessToken: async () => "jwt-a",
+        getStore: () => {
+          activeGetStoreCalls += 1;
+          return store2;
+        },
+        apiBaseUrl: "http://api.local",
+        switchSpace: async () => ({ status: "unchanged" }),
+        updateWidget: (props) => {
+          activeWidgetWrites += 1;
+          widgetTarget.updateSnapshot(props);
+        },
+        fetchFn: async (url) => {
+          activeFetchCalls += 1;
+          if (url.endsWith("/v1/space/me")) {
+            activeSpaceMeStarted.resolve(undefined);
+            return activeSpaceMeResponse.promise;
+          }
+          return new Response(JSON.stringify(spaceADelta), { status: 200 });
+        },
+      });
+
+    const activeSync1 = runOneActiveSync();
+    await activeSpaceMeStarted.promise;
+    const activeSync2 = runOneActiveSync();
+
+    await performMobileSignOut({
+      store: store2,
+      storage: createStorage(),
+      force: true,
+      resetWidget,
+    });
+
+    activeSpaceMeResponse.resolve(
+      new Response(JSON.stringify({ id: "space-a" }), { status: 200 }),
+    );
+    const [res1, res2] = await Promise.all([activeSync1, activeSync2]);
+
+    expect(res1).toBeNull();
+    expect(res2).toBeNull();
+    expect(activeGetStoreCalls).toBe(0);
+    expect(activeWidgetWrites).toBe(0);
+    expect(activeFetchCalls).toBe(1);
+    expect(store2.listDocuments()).toEqual([]);
+    expect(readWidget()).toEqual(SIGNED_OUT_DAILY_RECALL_WIDGET_PROPS);
+
+    store2.close();
   });
 });

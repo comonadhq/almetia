@@ -1,5 +1,6 @@
 import { type LocalSpaceStore, wipe } from "@almetia/sqlite-sync";
 import type { Session } from "@supabase/supabase-js";
+import { withMobileSyncSuspended } from "../sync-lifecycle";
 import type { MobileAuthStorage } from "./secure-storage";
 
 export {
@@ -42,14 +43,16 @@ export interface MobileLocalWipeParams {
 export async function performMobileLocalWipe(
   params: MobileLocalWipeParams,
 ): Promise<void> {
-  try {
-    wipe(params.store);
-    await params.deleteLocalDatabaseFile?.();
-    await params.storage.clearAll();
-    await params.unregisterBackgroundSync?.();
-  } finally {
-    await params.resetWidget?.();
-  }
+  await withMobileSyncSuspended(async () => {
+    try {
+      wipe(params.store);
+      await params.deleteLocalDatabaseFile?.();
+      await params.storage.clearAll();
+      await params.unregisterBackgroundSync?.();
+    } finally {
+      await params.resetWidget?.();
+    }
+  });
 }
 
 export interface MobileSignOutParams extends MobileLocalWipeParams {
@@ -91,13 +94,15 @@ export async function performMobileSignOut(
     }
   }
 
-  try {
-    await params.signOutRemote?.();
-  } catch (error) {
-    params.onRemoteSignOutError?.(error);
-  } finally {
-    await performMobileLocalWipe(params);
-  }
+  await withMobileSyncSuspended(async () => {
+    try {
+      await params.signOutRemote?.();
+    } catch (error) {
+      params.onRemoteSignOutError?.(error);
+    } finally {
+      await performMobileLocalWipe(params);
+    }
+  });
 
   return {
     status: "signed_out",
