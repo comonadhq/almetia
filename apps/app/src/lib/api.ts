@@ -2,6 +2,11 @@ import type { AppRouter } from "@almetia/api/trpc";
 import {
   type BrainState,
   BrainStateSchema,
+  CaptureEventDetailSchema,
+  CaptureEventIdSchema,
+  type CaptureEventState,
+  CaptureEventSummarySchema,
+  type CaptureProvider,
   type GhostreaderResponse,
   GhostreaderResponseSchema,
   type HighlightAnchor,
@@ -1216,6 +1221,8 @@ export const API_SCOPES = [
   "brain:write",
   "projects:read",
   "projects:write",
+  "capture:read",
+  "capture:write",
 ] as const;
 export type ApiScope = (typeof API_SCOPES)[number];
 
@@ -1349,5 +1356,65 @@ export function askGhostreader(
           : {}),
       }),
     GhostreaderResponseSchema,
+  );
+}
+
+export const CaptureListResponseSchema = z.object({
+  captures: z.array(CaptureEventSummarySchema),
+});
+export type CaptureListResponse = z.infer<typeof CaptureListResponseSchema>;
+export type CaptureListItem = CaptureListResponse["captures"][number];
+
+export const CaptureRetryResponseSchema = z.object({
+  capture: CaptureEventDetailSchema,
+  jobQueued: z.boolean(),
+});
+export type CaptureRetryResponse = z.infer<typeof CaptureRetryResponseSchema>;
+
+export const CaptureDiscardResponseSchema = z.object({
+  capture: CaptureEventDetailSchema,
+});
+export type CaptureDiscardResponse = z.infer<
+  typeof CaptureDiscardResponseSchema
+>;
+
+export function listCaptures(
+  client: AlmetiaApiClient,
+  input?: {
+    readonly state?: CaptureEventState;
+    readonly provider?: CaptureProvider;
+    readonly limit?: number;
+  },
+): Promise<CaptureListResponse> {
+  return runTrpc(
+    () =>
+      client.trpc.captures.list.query({
+        ...(input?.state !== undefined ? { state: input.state } : {}),
+        ...(input?.provider !== undefined ? { provider: input.provider } : {}),
+        limit: input?.limit ?? 50,
+      }),
+    CaptureListResponseSchema,
+  );
+}
+
+export function retryCapture(
+  client: AlmetiaApiClient,
+  captureId: string,
+): Promise<CaptureRetryResponse> {
+  const id = CaptureEventIdSchema.parse(captureId);
+  return runTrpc(
+    () => client.trpc.captures.retry.mutate({ id }),
+    CaptureRetryResponseSchema,
+  );
+}
+
+export function discardCapture(
+  client: AlmetiaApiClient,
+  captureId: string,
+): Promise<CaptureDiscardResponse> {
+  const id = CaptureEventIdSchema.parse(captureId);
+  return runTrpc(
+    () => client.trpc.captures.discard.mutate({ id }),
+    CaptureDiscardResponseSchema,
   );
 }
