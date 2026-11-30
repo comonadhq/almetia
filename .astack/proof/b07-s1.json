@@ -12,7 +12,27 @@
       "obligation": "B07-UI-1"
     },
     {
+      "path": "bun.lock",
+      "obligation": "B07-UI-1"
+    },
+    {
+      "path": "apps/api/src/trpc/router.ts",
+      "obligation": "B07-UI-1"
+    },
+    {
+      "path": "apps/api/src/services/brain.ts",
+      "obligation": "B07-UI-1"
+    },
+    {
+      "path": "apps/app/package.json",
+      "obligation": "B07-UI-1"
+    },
+    {
       "path": "apps/app/src/lib/*",
+      "obligation": "B07-UI-1"
+    },
+    {
+      "path": "apps/app/src/test/*",
       "obligation": "B07-UI-1"
     },
     {
