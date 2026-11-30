@@ -761,6 +761,10 @@ export default function ProjectDetailPage() {
         if (err instanceof ApiClientError && err.status === 404) {
           setDetail(null);
           setStatus("not_found");
+        } else if (options?.background) {
+          toast.error(
+            err instanceof Error ? err.message : "Could not refresh Project.",
+          );
         } else {
           setErrorMessage(
             err instanceof Error ? err.message : "Could not load Project.",

@@ -938,4 +938,95 @@ describe("B07 portal M2 regression guards", () => {
       within(activeDialog).getByRole("textbox", { name: "Project name" }),
     ).toHaveProperty("value", "Draft Name B");
   });
+
+  test("Project detail keeps a reopened EditProjectDialog draft when background refresh fails", async () => {
+    const user = userEvent.setup();
+    const project = makeProjectSummary(2);
+    const pendingUpdate = createDeferred<Response>();
+    let getCalls = 0;
+    testNavigation.params = { id: project.id };
+
+    installFetchMock((url) => {
+      if (url.includes("/trpc/projects.get")) {
+        getCalls += 1;
+        if (getCalls > 1) {
+          return new Response(
+            JSON.stringify({
+              error: {
+                json: {
+                  message: "Transient background outage",
+                  code: -32603,
+                  data: { httpStatus: 500 },
+                },
+              },
+            }),
+            {
+              status: 500,
+              headers: { "content-type": "application/json" },
+            },
+          );
+        }
+        return trpcOk({
+          project,
+          documents: [],
+          highlights: [],
+          notes: [],
+        });
+      }
+      if (url.includes("/trpc/projects.update")) {
+        return pendingUpdate.promise;
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+
+    const { default: ProjectDetailPage } =
+      await import("../app/(portal)/projects/[id]/page");
+    render(<ProjectDetailPage />);
+
+    await screen.findByRole("heading", { name: "Project 2" });
+    await user.click(screen.getByRole("button", { name: "Edit" }));
+    const dialogA = await screen.findByRole("dialog", { name: "Edit Project" });
+    const nameInputA = within(dialogA).getByRole("textbox", {
+      name: "Project name",
+    });
+    await user.clear(nameInputA);
+    await user.type(nameInputA, "Saved Name A");
+    await user.click(
+      within(dialogA).getByRole("button", { name: "Save changes" }),
+    );
+
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog", { name: "Edit Project" })).toBeNull();
+    });
+
+    await user.click(screen.getByRole("button", { name: "Edit" }));
+    const dialogB = await screen.findByRole("dialog", { name: "Edit Project" });
+    const nameInputB = within(dialogB).getByRole("textbox", {
+      name: "Project name",
+    });
+    await user.clear(nameInputB);
+    await user.type(nameInputB, "Draft Name B");
+
+    await act(async () => {
+      pendingUpdate.resolve(
+        trpcOk({
+          project: {
+            ...project,
+            name: "Saved Name A",
+            updatedAt: "2026-11-30T11:00:00.000Z",
+          },
+        }),
+      );
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(getCalls).toBeGreaterThan(1);
+    });
+    const activeDialog = screen.getByRole("dialog", { name: "Edit Project" });
+    expect(
+      within(activeDialog).getByRole("textbox", { name: "Project name" }),
+    ).toHaveProperty("value", "Draft Name B");
+  });
 });
