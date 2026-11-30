@@ -1,0 +1,1438 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import {
+  findReaderMatches,
+  projectMarkdownToReaderText,
+} from "@almetia/schemas";
+import { z } from "zod";
+import { buildBlockSegments } from "../components/reader/reader-anchors";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  readTrpcInput,
+  render,
+  screen,
+  testNavigation,
+  trpcOk,
+  userEvent,
+  waitFor,
+} from "./setup";
+
+const ORIGINAL_FETCH = globalThis.fetch;
+const ORIGINAL_SCROLL_TO = window.scrollTo;
+
+const DOC_A_ID = "11111111-1111-4111-8111-111111111111";
+const DOC_B_ID = "22222222-2222-4222-8222-222222222222";
+const SNAP_A_V1 = "33333333-3333-4333-8333-333333333331";
+const SNAP_A_V2 = "33333333-3333-4333-8333-333333333332";
+const SNAP_B = "44444444-4444-4444-8444-444444444444";
+
+const MARKDOWN_A = [
+  "# Systems Memory",
+  "",
+  "Alpha memory shapes daily recall across memory links.",
+  "",
+  "Second paragraph keeps memory durable across devices.",
+].join("\n");
+
+const MARKDOWN_B = [
+  "# Second Document",
+  "",
+  "Fresh essay content for route switch check.",
+].join("\n");
+
+function installFetchMock(
+  handler: (url: string, init?: RequestInit) => Promise<Response> | Response,
+): void {
+  const mocked = async (input: string | URL | Request, init?: RequestInit) => {
+    const url =
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.toString()
+          : input.url;
+    return handler(url, init);
+  };
+  Reflect.set(globalThis, "fetch", mocked);
+}
+
+function setWindowScrollMetrics(metrics: {
+  readonly scrollY: number;
+  readonly scrollHeight: number;
+  readonly innerHeight: number;
+}): void {
+  Object.defineProperty(window, "scrollY", {
+    configurable: true,
+    value: metrics.scrollY,
+  });
+  Object.defineProperty(window, "innerHeight", {
+    configurable: true,
+    value: metrics.innerHeight,
+  });
+  Object.defineProperty(document.documentElement, "scrollHeight", {
+    configurable: true,
+    value: metrics.scrollHeight,
+  });
+}
+
+afterEach(() => {
+  cleanup();
+  globalThis.fetch = ORIGINAL_FETCH;
+  Reflect.set(window, "scrollTo", ORIGINAL_SCROLL_TO);
+  testNavigation.params = {};
+  testNavigation.pathname = "/";
+  testNavigation.pushed = [];
+  window.localStorage.clear();
+});
+
+const { default: DocumentReaderPage } =
+  await import("../app/(portal)/documents/[id]/page");
+
+describe("Web Reader mounted behavior", () => {
+  test("maps selection across split <mark> nodes to an exact HighlightAnchor, rejects outside-prose selection, iterates full-document Find, and renders re-anchor badges [control:b09-reader-selection-marks]", async () => {
+    const user = userEvent.setup();
+    const projectionA = projectMarkdownToReaderText(MARKDOWN_A);
+    const existingStart = projectionA.plainText.indexOf("daily recall");
+    const existingEnd = existingStart + "daily recall".length;
+
+    const seenUrls: string[] = [];
+    const createdHighlights: unknown[] = [];
+
+    testNavigation.params = { id: DOC_A_ID };
+    installFetchMock((url, init) => {
+      seenUrls.push(url);
+      if (url.includes("/trpc/documents.get")) {
+        return trpcOk({
+          document: {
+            id: DOC_A_ID,
+            spaceId: "99999999-9999-4999-8999-999999999999",
+            kind: "web",
+            title: "Systems Memory",
+            author: "Ada Lovelace",
+            canonicalUrl: "https://example.com/systems-memory",
+            readingStatus: "inbox",
+            brainStatus: "evergreen",
+            fetchStatus: "ready",
+            readingProgress: 0.25,
+            createdAt: "2026-11-30T10:00:00.000Z",
+            updatedAt: "2026-11-30T10:00:00.000Z",
+          },
+          snapshot: {
+            id: SNAP_A_V2,
+            markdownContent: MARKDOWN_A,
+            sanitizedHtml: "<p>Systems Memory</p>",
+            contentHash: "snap-a-v2-hash",
+            extractedWith: "defuddle",
+            syncSeq: 12,
+            syncXid: 400,
+            capturedAt: "2026-11-30T10:00:00.000Z",
+          },
+          highlights: [
+            {
+              id: "55555555-5555-4555-8555-555555555551",
+              documentId: DOC_A_ID,
+              text: "daily recall",
+              note: null,
+              color: "amber",
+              locationStart: `offset:${existingStart}`,
+              anchor: {
+                snapshotId: SNAP_A_V1,
+                exact: "daily recall",
+                prefix: "Alpha memory shapes ",
+                suffix: " across memory links.",
+                startOffset: Math.max(0, existingStart - 5),
+                endOffset: Math.max(1, existingEnd - 5),
+              },
+              createdAt: "2026-11-30T10:00:00.000Z",
+            },
+            {
+              id: "55555555-5555-4555-8555-555555555552",
+              documentId: DOC_A_ID,
+              text: "removed sentence no longer present",
+              note: null,
+              color: "amber",
+              locationStart: "offset:2",
+              anchor: {
+                snapshotId: SNAP_A_V1,
+                exact: "removed sentence no longer present",
+                prefix: "",
+                suffix: "",
+                startOffset: 2,
+                endOffset: 36,
+              },
+              createdAt: "2026-11-30T10:00:00.000Z",
+            },
+          ],
+          projectIds: [],
+          projects: [],
+        });
+      }
+      if (url.includes("/trpc/projects.list")) {
+        return trpcOk({ projects: [] });
+      }
+      if (url.includes("/trpc/brain.relatedHighlights")) {
+        return trpcOk({ documentId: DOC_A_ID, related: [] });
+      }
+      if (url.includes("/trpc/highlights.create")) {
+        const input = readTrpcInput(url, init);
+        createdHighlights.push(input);
+        return trpcOk({
+          highlight: {
+            id: "55555555-5555-4555-8555-555555555599",
+            documentId: DOC_A_ID,
+            text: "shapes daily recall across",
+            note: "Spans mark boundary",
+            color: "amber",
+            locationStart: "offset:29",
+            anchor: null,
+            createdAt: "2026-11-30T10:05:00.000Z",
+          },
+          deduplicated: false,
+          recallCardCreated: true,
+        });
+      }
+      return trpcOk({});
+    });
+
+    render(<DocumentReaderPage />);
+
+    await waitFor(() => {
+      expect(screen.getByText("Re-anchored")).toBeTruthy();
+      expect(screen.getByText("Unanchored")).toBeTruthy();
+    });
+
+    await user.click(screen.getByRole("button", { name: "Find in Document" }));
+    const findInput = screen.getByRole("textbox", {
+      name: "Search passage text",
+    });
+    await user.type(findInput, "memory");
+
+    await waitFor(() => {
+      expect(screen.getByText("1 / 4")).toBeTruthy();
+    });
+    await user.click(screen.getByRole("button", { name: "Next match" }));
+    expect(screen.getByText("2 / 4")).toBeTruthy();
+
+    const proseEl = document.querySelector('[data-slot="reader-prose"]');
+    expect(proseEl).toBeTruthy();
+    if (!(proseEl instanceof HTMLElement)) return;
+
+    const headerHeading = screen.getByRole("heading", { level: 1 });
+    const outsideRange = document.createRange();
+    outsideRange.selectNodeContents(headerHeading);
+    const selection = window.getSelection();
+    selection?.removeAllRanges();
+    selection?.addRange(outsideRange);
+    fireEvent.mouseUp(proseEl);
+    expect(
+      document.querySelector('[data-slot="selection-highlight-popover"]'),
+    ).toBeNull();
+
+    const block1 = proseEl.querySelector('[data-reader-block-id="block-1"]');
+    expect(block1).toBeTruthy();
+    if (!(block1 instanceof HTMLElement)) return;
+
+    const walker = document.createTreeWalker(block1, NodeFilter.SHOW_TEXT);
+    const textNodes: Text[] = [];
+    let current = walker.nextNode();
+    while (current !== null) {
+      if (current instanceof Text) {
+        textNodes.push(current);
+      }
+      current = walker.nextNode();
+    }
+    expect(textNodes.length).toBeGreaterThanOrEqual(4);
+
+    const startNode = textNodes.find((n) => n.data.includes("shapes "));
+    const endNode = textNodes.find((n) => n.data.includes(" across "));
+    expect(startNode).toBeDefined();
+    expect(endNode).toBeDefined();
+    if (startNode === undefined || endNode === undefined) return;
+
+    const splitRange = document.createRange();
+    splitRange.setStart(startNode, startNode.data.indexOf("shapes "));
+    splitRange.setEnd(
+      endNode,
+      endNode.data.indexOf(" across ") + " across".length,
+    );
+    selection?.removeAllRanges();
+    selection?.addRange(splitRange);
+
+    fireEvent.mouseUp(proseEl);
+
+    await waitFor(() => {
+      expect(
+        document.querySelector('[data-slot="selection-highlight-popover"]'),
+      ).toBeTruthy();
+    });
+
+    const noteField = screen.getByRole("textbox", { name: "Selection note" });
+    await user.type(noteField, "Spans mark boundary");
+    await user.click(
+      screen.getByRole("button", { name: "Highlight selection" }),
+    );
+
+    await waitFor(() => {
+      expect(createdHighlights).toHaveLength(1);
+    });
+
+    const SavedSchema = z.object({
+      documentId: z.string(),
+      text: z.string(),
+      note: z.string().optional(),
+      anchor: z.object({
+        snapshotId: z.string(),
+        exact: z.string(),
+        startOffset: z.number(),
+        endOffset: z.number(),
+      }),
+    });
+    const parsedSaved = SavedSchema.parse(createdHighlights[0]);
+    expect(parsedSaved.anchor.snapshotId).toBe(SNAP_A_V2);
+    expect(parsedSaved.anchor.exact).toBe("shapes daily recall across");
+    expect(
+      projectionA.plainText.slice(
+        parsedSaved.anchor.startOffset,
+        parsedSaved.anchor.endOffset,
+      ),
+    ).toBe(parsedSaved.anchor.exact);
+
+    expect(seenUrls.some((u) => u.includes("/v1/"))).toBe(false);
+  });
+
+  test("restores progress before arming scroll writes, guards short Documents, and cancels timers on route switch [control:b09-trpc-reader]", async () => {
+    const progressWrites: {
+      readonly documentId: string;
+      readonly readingProgress: number;
+    }[] = [];
+    const seenUrls: string[] = [];
+    const scrollCalls: number[] = [];
+
+    Reflect.set(window, "scrollTo", (options?: ScrollToOptions | number) => {
+      if (
+        typeof options === "object" &&
+        options !== null &&
+        typeof options.top === "number"
+      ) {
+        scrollCalls.push(options.top);
+      }
+    });
+
+    setWindowScrollMetrics({
+      scrollY: 0,
+      scrollHeight: 2000,
+      innerHeight: 1000,
+    });
+    testNavigation.params = { id: DOC_A_ID };
+
+    installFetchMock((url, init) => {
+      seenUrls.push(url);
+      if (url.includes("/trpc/documents.get")) {
+        const input = z
+          .object({ documentId: z.string() })
+          .parse(readTrpcInput(url, init));
+        const isDocA = input.documentId === DOC_A_ID;
+        return trpcOk({
+          document: {
+            id: input.documentId,
+            spaceId: "99999999-9999-4999-8999-999999999999",
+            kind: "web",
+            title: isDocA ? "Doc A" : "Doc B",
+            author: null,
+            canonicalUrl: null,
+            readingStatus: "inbox",
+            brainStatus: "none",
+            fetchStatus: "ready",
+            readingProgress: isDocA ? 0.65 : 0.1,
+            createdAt: "2026-11-30T10:00:00.000Z",
+            updatedAt: "2026-11-30T10:00:00.000Z",
+          },
+          snapshot: {
+            id: isDocA ? SNAP_A_V2 : SNAP_B,
+            markdownContent: isDocA ? MARKDOWN_A : MARKDOWN_B,
+            extractedWith: "defuddle",
+            capturedAt: "2026-11-30T10:00:00.000Z",
+          },
+          highlights: [],
+          projectIds: [],
+          projects: [],
+        });
+      }
+      if (url.includes("/trpc/documents.updateProgress")) {
+        const parsed = z
+          .object({ documentId: z.string(), readingProgress: z.number() })
+          .parse(readTrpcInput(url, init));
+        progressWrites.push(parsed);
+        return trpcOk({
+          document: {
+            id: parsed.documentId,
+            readingProgress: parsed.readingProgress,
+            syncSeq: 20,
+            syncXid: 401,
+            updatedAt: "2026-11-30T10:05:00.000Z",
+          },
+        });
+      }
+      if (url.includes("/trpc/projects.list")) {
+        return trpcOk({ projects: [] });
+      }
+      if (url.includes("/trpc/brain.relatedHighlights")) {
+        return trpcOk({ documentId: DOC_A_ID, related: [] });
+      }
+      return trpcOk({});
+    });
+
+    const view = render(<DocumentReaderPage />);
+
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { level: 1 }).textContent).toBe(
+        "Doc A",
+      );
+    });
+
+    await waitFor(() => {
+      expect(scrollCalls).toContain(650);
+    });
+    expect(progressWrites).toHaveLength(0);
+
+    setWindowScrollMetrics({
+      scrollY: 0,
+      scrollHeight: 800,
+      innerHeight: 1000,
+    });
+    fireEvent.scroll(window);
+    await new Promise((resolve) => setTimeout(resolve, 460));
+    expect(progressWrites).toHaveLength(0);
+
+    setWindowScrollMetrics({
+      scrollY: 800,
+      scrollHeight: 2000,
+      innerHeight: 1000,
+    });
+    fireEvent.scroll(window);
+
+    testNavigation.params = { id: DOC_B_ID };
+    await act(async () => {
+      view.rerender(<DocumentReaderPage />);
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { level: 1 }).textContent).toBe(
+        "Doc B",
+      );
+    });
+    await new Promise((resolve) => setTimeout(resolve, 460));
+    expect(progressWrites.some((w) => w.documentId === DOC_A_ID)).toBe(false);
+
+    setWindowScrollMetrics({
+      scrollY: 500,
+      scrollHeight: 2000,
+      innerHeight: 1000,
+    });
+    fireEvent.scroll(window);
+
+    await waitFor(
+      () => {
+        expect(progressWrites).toEqual([
+          { documentId: DOC_B_ID, readingProgress: 0.5 },
+        ]);
+      },
+      { timeout: 1500 },
+    );
+
+    expect(seenUrls.some((u) => u.includes("/v1/"))).toBe(false);
+  });
+
+  test("locates an inner nested Highlight even when a newer enclosing Highlight appears first", async () => {
+    const user = userEvent.setup();
+    const projectionA = projectMarkdownToReaderText(MARKDOWN_A);
+    const outerStart = projectionA.plainText.indexOf(
+      "Alpha memory shapes daily recall across memory links.",
+    );
+    const outerEnd =
+      outerStart +
+      "Alpha memory shapes daily recall across memory links.".length;
+    const innerStart = projectionA.plainText.indexOf("daily recall");
+    const innerEnd = innerStart + "daily recall".length;
+
+    const outerId = "55555555-5555-4555-8555-555555555601";
+    const innerId = "55555555-5555-4555-8555-555555555602";
+
+    const scrolledTexts: string[] = [];
+    const originalScrollIntoView = HTMLElement.prototype.scrollIntoView;
+    HTMLElement.prototype.scrollIntoView = function (this: HTMLElement) {
+      scrolledTexts.push(this.textContent ?? "");
+    };
+
+    try {
+      testNavigation.params = { id: DOC_A_ID };
+      installFetchMock((url) => {
+        if (url.includes("/trpc/documents.get")) {
+          return trpcOk({
+            document: {
+              id: DOC_A_ID,
+              spaceId: "99999999-9999-4999-8999-999999999999",
+              kind: "web",
+              title: "Systems Memory",
+              author: null,
+              canonicalUrl: null,
+              readingStatus: "inbox",
+              brainStatus: "evergreen",
+              fetchStatus: "ready",
+              readingProgress: 0,
+              createdAt: "2026-11-30T10:00:00.000Z",
+              updatedAt: "2026-11-30T10:00:00.000Z",
+            },
+            snapshot: {
+              id: SNAP_A_V2,
+              markdownContent: MARKDOWN_A,
+              extractedWith: "defuddle",
+              capturedAt: "2026-11-30T10:00:00.000Z",
+            },
+            highlights: [
+              {
+                id: outerId,
+                documentId: DOC_A_ID,
+                text: "Alpha memory shapes daily recall across memory links.",
+                note: "Outer enclosing highlight",
+                color: "amber",
+                locationStart: `offset:${outerStart}`,
+                anchor: {
+                  snapshotId: SNAP_A_V2,
+                  exact:
+                    "Alpha memory shapes daily recall across memory links.",
+                  prefix: "",
+                  suffix: "",
+                  startOffset: outerStart,
+                  endOffset: outerEnd,
+                },
+                createdAt: "2026-11-30T10:05:00.000Z",
+              },
+              {
+                id: innerId,
+                documentId: DOC_A_ID,
+                text: "daily recall",
+                note: "Inner nested highlight",
+                color: "amber",
+                locationStart: `offset:${innerStart}`,
+                anchor: {
+                  snapshotId: SNAP_A_V2,
+                  exact: "daily recall",
+                  prefix: "Alpha memory shapes ",
+                  suffix: " across memory links.",
+                  startOffset: innerStart,
+                  endOffset: innerEnd,
+                },
+                createdAt: "2026-11-30T10:00:00.000Z",
+              },
+            ],
+            projectIds: [],
+            projects: [],
+          });
+        }
+        if (url.includes("/trpc/projects.list"))
+          return trpcOk({ projects: [] });
+        if (url.includes("/trpc/brain.relatedHighlights")) {
+          return trpcOk({ documentId: DOC_A_ID, related: [] });
+        }
+        return trpcOk({});
+      });
+
+      render(<DocumentReaderPage />);
+      await waitFor(() => {
+        expect(screen.getAllByRole("button", { name: "Locate" })).toHaveLength(
+          2,
+        );
+      });
+
+      const locateButtons = screen.getAllByRole("button", { name: "Locate" });
+      const innerLocate = locateButtons[1];
+      expect(innerLocate).toBeDefined();
+      if (innerLocate === undefined) return;
+      await user.click(innerLocate);
+
+      await waitFor(() => {
+        expect(scrolledTexts).toContain("daily recall");
+      });
+
+      await user.click(innerLocate);
+      await waitFor(() => {
+        expect(
+          scrolledTexts.filter((text) => text === "daily recall"),
+        ).toHaveLength(2);
+      });
+    } finally {
+      HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
+    }
+  });
+
+  test("segments 20,000 Find matches across a 260 KB Document in linear time", () => {
+    const paragraph = "alpha memory ".repeat(100).trim();
+    const markdown = Array.from({ length: 200 }, () => paragraph).join("\n\n");
+    const projection = projectMarkdownToReaderText(markdown);
+    const matches = findReaderMatches(projection.plainText, "memory");
+    expect(matches).toHaveLength(20_000);
+
+    const startMs = performance.now();
+    let matchedSegments = 0;
+    for (const block of projection.blocks) {
+      const segs = buildBlockSegments(block, [], matches, 12_345);
+      for (const seg of segs) {
+        if (seg.findMatchIndex !== null) {
+          matchedSegments += 1;
+        }
+      }
+    }
+    const elapsedMs = performance.now() - startMs;
+
+    expect(matchedSegments).toBe(20_000);
+    expect(elapsedMs).toBeLessThan(150);
+  });
+
+  test("retries failed 100% readingProgress writes because lastPersistedRef advances only after success", async () => {
+    let attempts = 0;
+    Reflect.set(window, "scrollTo", () => {});
+    setWindowScrollMetrics({
+      scrollY: 0,
+      scrollHeight: 2000,
+      innerHeight: 1000,
+    });
+    testNavigation.params = { id: DOC_A_ID };
+
+    installFetchMock((url) => {
+      if (url.includes("/trpc/documents.get")) {
+        return trpcOk({
+          document: {
+            id: DOC_A_ID,
+            spaceId: "99999999-9999-4999-8999-999999999999",
+            kind: "web",
+            title: "Retry Progress Doc",
+            author: null,
+            canonicalUrl: null,
+            readingStatus: "inbox",
+            brainStatus: "none",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            createdAt: "2026-11-30T10:00:00.000Z",
+            updatedAt: "2026-11-30T10:00:00.000Z",
+          },
+          snapshot: {
+            id: SNAP_A_V2,
+            markdownContent: MARKDOWN_A,
+            extractedWith: "defuddle",
+            capturedAt: "2026-11-30T10:00:00.000Z",
+          },
+          highlights: [],
+          projectIds: [],
+          projects: [],
+        });
+      }
+      if (url.includes("/trpc/documents.updateProgress")) {
+        attempts += 1;
+        if (attempts === 1) {
+          return new Response(
+            JSON.stringify({
+              error: {
+                json: {
+                  message: "Transient network error",
+                  code: -32603,
+                  data: { code: "INTERNAL_SERVER_ERROR", httpStatus: 500 },
+                },
+              },
+            }),
+            { status: 500, headers: { "content-type": "application/json" } },
+          );
+        }
+        return trpcOk({
+          document: {
+            id: DOC_A_ID,
+            readingProgress: 1,
+            syncSeq: 22,
+            syncXid: 405,
+            updatedAt: "2026-11-30T10:06:00.000Z",
+          },
+        });
+      }
+      if (url.includes("/trpc/projects.list")) return trpcOk({ projects: [] });
+      if (url.includes("/trpc/brain.relatedHighlights")) {
+        return trpcOk({ documentId: DOC_A_ID, related: [] });
+      }
+      return trpcOk({});
+    });
+
+    render(<DocumentReaderPage />);
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { level: 1 }).textContent).toBe(
+        "Retry Progress Doc",
+      );
+    });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    setWindowScrollMetrics({
+      scrollY: 1000,
+      scrollHeight: 2000,
+      innerHeight: 1000,
+    });
+    fireEvent.scroll(window);
+
+    await waitFor(
+      () => {
+        expect(attempts).toBe(1);
+      },
+      { timeout: 1500 },
+    );
+
+    fireEvent.scroll(window);
+
+    await waitFor(
+      () => {
+        expect(attempts).toBe(2);
+      },
+      { timeout: 1500 },
+    );
+  });
+
+  test("scrolls to the updated Find result when a new query keeps the same match count", async () => {
+    const user = userEvent.setup();
+    const scrolledTexts: string[] = [];
+    const originalScrollIntoView = HTMLElement.prototype.scrollIntoView;
+    HTMLElement.prototype.scrollIntoView = function (this: HTMLElement) {
+      scrolledTexts.push(this.textContent ?? "");
+    };
+
+    try {
+      testNavigation.params = { id: DOC_A_ID };
+      installFetchMock((url) => {
+        if (url.includes("/trpc/documents.get")) {
+          return trpcOk({
+            document: {
+              id: DOC_A_ID,
+              spaceId: "99999999-9999-4999-8999-999999999999",
+              kind: "web",
+              title: "Systems Memory",
+              author: null,
+              canonicalUrl: null,
+              readingStatus: "inbox",
+              brainStatus: "none",
+              fetchStatus: "ready",
+              readingProgress: 0,
+              createdAt: "2026-11-30T10:00:00.000Z",
+              updatedAt: "2026-11-30T10:00:00.000Z",
+            },
+            snapshot: {
+              id: SNAP_A_V2,
+              markdownContent: MARKDOWN_A,
+              extractedWith: "defuddle",
+              capturedAt: "2026-11-30T10:00:00.000Z",
+            },
+            highlights: [],
+            projectIds: [],
+            projects: [],
+          });
+        }
+        if (url.includes("/trpc/projects.list"))
+          return trpcOk({ projects: [] });
+        if (url.includes("/trpc/brain.relatedHighlights")) {
+          return trpcOk({ documentId: DOC_A_ID, related: [] });
+        }
+        return trpcOk({});
+      });
+
+      render(<DocumentReaderPage />);
+      await waitFor(() => {
+        expect(
+          screen.getByRole("button", { name: "Find in Document" }),
+        ).toBeTruthy();
+      });
+
+      await user.click(
+        screen.getByRole("button", { name: "Find in Document" }),
+      );
+      const findInput = screen.getByRole("textbox", {
+        name: "Search passage text",
+      });
+      await user.type(findInput, "Alpha");
+      await waitFor(() => {
+        expect(screen.getByText("1 / 1")).toBeTruthy();
+        expect(scrolledTexts).toContain("Alpha");
+      });
+
+      fireEvent.change(findInput, { target: { value: "devices" } });
+      await waitFor(() => {
+        expect(screen.getByText("1 / 1")).toBeTruthy();
+        expect(scrolledTexts).toContain("devices");
+      });
+    } finally {
+      HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
+    }
+  });
+
+  test("preserves pending selection anchor and reflection note when highlights.create fails so the user can retry", async () => {
+    const user = userEvent.setup();
+    let createAttempts = 0;
+    const savedNotes: (string | undefined)[] = [];
+
+    testNavigation.params = { id: DOC_A_ID };
+    installFetchMock((url, init) => {
+      if (url.includes("/trpc/documents.get")) {
+        return trpcOk({
+          document: {
+            id: DOC_A_ID,
+            spaceId: "99999999-9999-4999-8999-999999999999",
+            kind: "web",
+            title: "Systems Memory",
+            author: null,
+            canonicalUrl: null,
+            readingStatus: "inbox",
+            brainStatus: "evergreen",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            createdAt: "2026-11-30T10:00:00.000Z",
+            updatedAt: "2026-11-30T10:00:00.000Z",
+          },
+          snapshot: {
+            id: SNAP_A_V2,
+            markdownContent: MARKDOWN_A,
+            extractedWith: "defuddle",
+            capturedAt: "2026-11-30T10:00:00.000Z",
+          },
+          highlights: [],
+          projectIds: [],
+          projects: [],
+        });
+      }
+      if (url.includes("/trpc/highlights.create")) {
+        createAttempts += 1;
+        const input = z
+          .object({ note: z.string().optional() })
+          .parse(readTrpcInput(url, init));
+        if (createAttempts === 1) {
+          return new Response(
+            JSON.stringify({
+              error: {
+                json: {
+                  message: "Transient server failure",
+                  code: -32603,
+                  data: { code: "INTERNAL_SERVER_ERROR", httpStatus: 500 },
+                },
+              },
+            }),
+            { status: 500, headers: { "content-type": "application/json" } },
+          );
+        }
+        savedNotes.push(input.note);
+        return trpcOk({
+          highlight: {
+            id: "55555555-5555-4555-8555-555555555701",
+            documentId: DOC_A_ID,
+            text: "Alpha memory shapes",
+            note: input.note ?? null,
+            color: "amber",
+            locationStart: "offset:16",
+            anchor: null,
+            createdAt: "2026-11-30T10:06:00.000Z",
+          },
+          deduplicated: false,
+          recallCardCreated: true,
+        });
+      }
+      if (url.includes("/trpc/projects.list")) return trpcOk({ projects: [] });
+      if (url.includes("/trpc/brain.relatedHighlights")) {
+        return trpcOk({ documentId: DOC_A_ID, related: [] });
+      }
+      return trpcOk({});
+    });
+
+    render(<DocumentReaderPage />);
+    await waitFor(() => {
+      expect(
+        document.querySelector('[data-reader-block-id="block-1"]'),
+      ).toBeTruthy();
+    });
+
+    const block1 = document.querySelector('[data-reader-block-id="block-1"]');
+    if (!(block1 instanceof HTMLElement)) return;
+    const walker = document.createTreeWalker(block1, NodeFilter.SHOW_TEXT);
+    const firstText = walker.nextNode();
+    if (!(firstText instanceof Text)) return;
+    const range = document.createRange();
+    range.setStart(firstText, 0);
+    range.setEnd(firstText, 19);
+    const selection = window.getSelection();
+    selection?.removeAllRanges();
+    selection?.addRange(range);
+    fireEvent.mouseUp(block1);
+
+    await waitFor(() => {
+      expect(
+        document.querySelector('[data-slot="selection-highlight-popover"]'),
+      ).toBeTruthy();
+    });
+
+    const noteField = screen.getByRole("textbox", { name: "Selection note" });
+    await user.type(noteField, "Keep this reflection across retry");
+    await user.click(
+      screen.getByRole("button", { name: "Highlight selection" }),
+    );
+
+    await waitFor(() => {
+      expect(createAttempts).toBe(1);
+    });
+    expect(
+      document.querySelector('[data-slot="selection-highlight-popover"]'),
+    ).toBeTruthy();
+    const preservedNote = screen.getByRole("textbox", {
+      name: "Selection note",
+    });
+    expect(
+      preservedNote instanceof HTMLInputElement ? preservedNote.value : null,
+    ).toBe("Keep this reflection across retry");
+
+    await user.click(
+      screen.getByRole("button", { name: "Highlight selection" }),
+    );
+    await waitFor(() => {
+      expect(createAttempts).toBe(2);
+      expect(
+        document.querySelector('[data-slot="selection-highlight-popover"]'),
+      ).toBeNull();
+    });
+    expect(savedNotes).toEqual(["Keep this reflection across retry"]);
+  });
+
+  test("does not re-restore scroll position or cancel pending scroll writes when loadDocument refreshes the same Document", async () => {
+    const user = userEvent.setup();
+    let serverProgress = 0.2;
+    let brainStatus: "none" | "evergreen" = "none";
+    const progressWrites: number[] = [];
+    const scrollCalls: number[] = [];
+
+    Reflect.set(window, "scrollTo", (options?: ScrollToOptions | number) => {
+      if (
+        typeof options === "object" &&
+        options !== null &&
+        typeof options.top === "number"
+      ) {
+        scrollCalls.push(options.top);
+      }
+    });
+
+    setWindowScrollMetrics({
+      scrollY: 0,
+      scrollHeight: 2000,
+      innerHeight: 1000,
+    });
+    testNavigation.params = { id: DOC_A_ID };
+
+    installFetchMock((url, init) => {
+      if (url.includes("/trpc/documents.get")) {
+        return trpcOk({
+          document: {
+            id: DOC_A_ID,
+            spaceId: "99999999-9999-4999-8999-999999999999",
+            kind: "web",
+            title: "Refresh Stable Reader",
+            author: null,
+            canonicalUrl: null,
+            readingStatus: "inbox",
+            brainStatus,
+            fetchStatus: "ready",
+            readingProgress: serverProgress,
+            createdAt: "2026-11-30T10:00:00.000Z",
+            updatedAt: "2026-11-30T10:00:00.000Z",
+          },
+          snapshot: {
+            id: SNAP_A_V2,
+            markdownContent: MARKDOWN_A,
+            extractedWith: "defuddle",
+            capturedAt: "2026-11-30T10:00:00.000Z",
+          },
+          highlights: [],
+          projectIds: [],
+          projects: [],
+        });
+      }
+      if (url.includes("/trpc/documents.updateProgress")) {
+        const parsed = z
+          .object({ readingProgress: z.number() })
+          .parse(readTrpcInput(url, init));
+        serverProgress = parsed.readingProgress;
+        progressWrites.push(parsed.readingProgress);
+        return trpcOk({
+          document: {
+            id: DOC_A_ID,
+            readingProgress: parsed.readingProgress,
+            syncSeq: 25,
+            syncXid: 410,
+            updatedAt: "2026-11-30T10:06:00.000Z",
+          },
+        });
+      }
+      if (url.includes("/trpc/documents.triage")) {
+        brainStatus = "evergreen";
+        return trpcOk({
+          document: {
+            id: DOC_A_ID,
+            readingStatus: "inbox",
+            brainStatus: "evergreen",
+          },
+          recallCardsEnrolled: 0,
+        });
+      }
+      if (url.includes("/trpc/projects.list")) return trpcOk({ projects: [] });
+      if (url.includes("/trpc/brain.relatedHighlights")) {
+        return trpcOk({ documentId: DOC_A_ID, related: [] });
+      }
+      return trpcOk({});
+    });
+
+    render(<DocumentReaderPage />);
+    await waitFor(() => {
+      expect(scrollCalls).toEqual([200]);
+    });
+
+    setWindowScrollMetrics({
+      scrollY: 500,
+      scrollHeight: 2000,
+      innerHeight: 1000,
+    });
+    fireEvent.scroll(window);
+    await waitFor(
+      () => {
+        expect(progressWrites).toEqual([0.5]);
+      },
+      { timeout: 1500 },
+    );
+
+    setWindowScrollMetrics({
+      scrollY: 800,
+      scrollHeight: 2000,
+      innerHeight: 1000,
+    });
+    fireEvent.scroll(window);
+
+    await user.click(
+      screen.getByRole("button", { name: "Keep in Second Brain" }),
+    );
+
+    await waitFor(
+      () => {
+        expect(progressWrites).toEqual([0.5, 0.8]);
+      },
+      { timeout: 1500 },
+    );
+    expect(scrollCalls).toEqual([200]);
+  });
+
+  test("reconciles scrolling back to previously saved progress while an earlier write is still in flight", async () => {
+    const progressWrites: number[] = [];
+    const firstWriteStarted = Promise.withResolvers<void>();
+    const firstWriteGate = Promise.withResolvers<Response>();
+    const scrollCalls: number[] = [];
+    Object.defineProperty(window, "scrollTo", {
+      configurable: true,
+      writable: true,
+      value: (options: ScrollToOptions | number) => {
+        if (typeof options === "object" && typeof options.top === "number") {
+          scrollCalls.push(options.top);
+        }
+      },
+    });
+    setWindowScrollMetrics({
+      scrollY: 0,
+      scrollHeight: 2000,
+      innerHeight: 1000,
+    });
+    testNavigation.params = { id: DOC_A_ID };
+
+    installFetchMock((url, init) => {
+      if (url.includes("/trpc/documents.get")) {
+        return trpcOk({
+          document: {
+            id: DOC_A_ID,
+            spaceId: "99999999-9999-4999-8999-999999999999",
+            kind: "web",
+            title: "In-Flight Progress Reader",
+            author: null,
+            canonicalUrl: null,
+            readingStatus: "inbox",
+            brainStatus: "none",
+            fetchStatus: "ready",
+            readingProgress: 0.2,
+            createdAt: "2026-11-30T10:00:00.000Z",
+            updatedAt: "2026-11-30T10:00:00.000Z",
+          },
+          snapshot: {
+            id: SNAP_A_V2,
+            markdownContent: MARKDOWN_A,
+            extractedWith: "defuddle",
+            capturedAt: "2026-11-30T10:00:00.000Z",
+          },
+          highlights: [],
+          projectIds: [],
+          projects: [],
+        });
+      }
+      if (url.includes("/trpc/documents.updateProgress")) {
+        const parsed = z
+          .object({ readingProgress: z.number() })
+          .parse(readTrpcInput(url, init));
+        progressWrites.push(parsed.readingProgress);
+        if (progressWrites.length === 1) {
+          firstWriteStarted.resolve();
+          return firstWriteGate.promise;
+        }
+        return trpcOk({
+          document: {
+            id: DOC_A_ID,
+            readingProgress: parsed.readingProgress,
+            syncSeq: 26,
+            syncXid: 411,
+            updatedAt: "2026-11-30T10:07:00.000Z",
+          },
+        });
+      }
+      if (url.includes("/trpc/projects.list")) return trpcOk({ projects: [] });
+      if (url.includes("/trpc/brain.relatedHighlights")) {
+        return trpcOk({ documentId: DOC_A_ID, related: [] });
+      }
+      return trpcOk({});
+    });
+
+    render(<DocumentReaderPage />);
+    await waitFor(() => {
+      expect(scrollCalls).toEqual([200]);
+    });
+
+    setWindowScrollMetrics({
+      scrollY: 800,
+      scrollHeight: 2000,
+      innerHeight: 1000,
+    });
+    fireEvent.scroll(window);
+    await firstWriteStarted.promise;
+    expect(progressWrites).toEqual([0.8]);
+
+    setWindowScrollMetrics({
+      scrollY: 200,
+      scrollHeight: 2000,
+      innerHeight: 1000,
+    });
+    fireEvent.scroll(window);
+    await Bun.sleep(450);
+
+    firstWriteGate.resolve(
+      trpcOk({
+        document: {
+          id: DOC_A_ID,
+          readingProgress: 0.8,
+          syncSeq: 25,
+          syncXid: 410,
+          updatedAt: "2026-11-30T10:06:00.000Z",
+        },
+      }),
+    );
+
+    await waitFor(
+      () => {
+        expect(progressWrites).toEqual([0.8, 0.2]);
+      },
+      { timeout: 1500 },
+    );
+  });
+
+  test("preserves a newer selection passage and note when an earlier Highlight save completes", async () => {
+    const user = userEvent.setup();
+    const saveStarted = Promise.withResolvers<void>();
+    const saveGate = Promise.withResolvers<Response>();
+    testNavigation.params = { id: DOC_A_ID };
+
+    installFetchMock((url) => {
+      if (url.includes("/trpc/documents.get")) {
+        return trpcOk({
+          document: {
+            id: DOC_A_ID,
+            spaceId: "99999999-9999-4999-8999-999999999999",
+            kind: "web",
+            title: "Concurrent Selection Draft",
+            author: null,
+            canonicalUrl: null,
+            readingStatus: "inbox",
+            brainStatus: "none",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            createdAt: "2026-11-30T10:00:00.000Z",
+            updatedAt: "2026-11-30T10:00:00.000Z",
+          },
+          snapshot: {
+            id: SNAP_A_V2,
+            markdownContent: MARKDOWN_A,
+            extractedWith: "defuddle",
+            capturedAt: "2026-11-30T10:00:00.000Z",
+          },
+          highlights: [],
+          projectIds: [],
+          projects: [],
+        });
+      }
+      if (url.includes("/trpc/highlights.create")) {
+        saveStarted.resolve();
+        return saveGate.promise;
+      }
+      if (url.includes("/trpc/projects.list")) return trpcOk({ projects: [] });
+      if (url.includes("/trpc/brain.relatedHighlights")) {
+        return trpcOk({ documentId: DOC_A_ID, related: [] });
+      }
+      return trpcOk({});
+    });
+
+    render(<DocumentReaderPage />);
+    const blockOne = await waitFor(() => {
+      const node = document.querySelector(
+        '[data-slot="reader-prose"] [data-reader-block-id="block-1"]',
+      );
+      expect(node).not.toBeNull();
+      return node;
+    });
+    const blockTwo = document.querySelector(
+      '[data-slot="reader-prose"] [data-reader-block-id="block-2"]',
+    );
+    if (
+      !(blockOne instanceof HTMLElement) ||
+      !(blockTwo instanceof HTMLElement)
+    ) {
+      throw new Error("Expected prose blocks");
+    }
+
+    const selectBlockText = (blockEl: HTMLElement) => {
+      const walker = document.createTreeWalker(blockEl, NodeFilter.SHOW_TEXT);
+      const firstText = walker.nextNode();
+      if (!(firstText instanceof Text)) {
+        throw new Error("Expected text node");
+      }
+      const range = document.createRange();
+      range.setStart(firstText, 0);
+      range.setEnd(firstText, Math.min(18, firstText.data.length));
+      const selection = window.getSelection();
+      selection?.removeAllRanges();
+      selection?.addRange(range);
+      fireEvent.mouseUp(document);
+    };
+
+    selectBlockText(blockOne);
+    const noteInput = await screen.findByLabelText("Selection note");
+    await user.type(noteInput, "First note");
+    await user.click(
+      screen.getByRole("button", { name: "Highlight selection" }),
+    );
+    await saveStarted.promise;
+
+    selectBlockText(blockTwo);
+    await user.clear(noteInput);
+    await user.type(noteInput, "Second draft note");
+
+    saveGate.resolve(
+      trpcOk({
+        highlight: {
+          id: "66666666-6666-4666-8666-666666666666",
+          documentId: DOC_A_ID,
+          text: "First passage",
+          note: "First note",
+          color: "amber",
+          locationStart: "offset:16",
+          anchor: null,
+          createdAt: "2026-11-30T10:06:00.000Z",
+        },
+        deduplicated: false,
+        recallCardCreated: false,
+      }),
+    );
+
+    await waitFor(() => {
+      const btn = screen.queryByRole("button", { name: "Highlight selection" });
+      expect(btn).not.toBeNull();
+      expect(btn?.hasAttribute("disabled")).toBe(false);
+    });
+    expect(
+      document.querySelector('[data-slot="selection-highlight-popover"]'),
+    ).not.toBeNull();
+    const noteAfter = screen.getByLabelText("Selection note");
+    expect(noteAfter instanceof HTMLInputElement ? noteAfter.value : "").toBe(
+      "Second draft note",
+    );
+  });
+
+  test("measures and restores readingProgress against reader prose height regardless of tall sidebar content", async () => {
+    const progressWrites: number[] = [];
+    const scrollCalls: number[] = [];
+    Object.defineProperty(window, "scrollTo", {
+      configurable: true,
+      writable: true,
+      value: (options: ScrollToOptions | number) => {
+        if (typeof options === "object" && typeof options.top === "number") {
+          scrollCalls.push(options.top);
+        }
+      },
+    });
+    setWindowScrollMetrics({
+      scrollY: 0,
+      scrollHeight: 8000,
+      innerHeight: 1000,
+    });
+    testNavigation.params = { id: DOC_A_ID };
+
+    const originalGetBoundingClientRect =
+      HTMLElement.prototype.getBoundingClientRect;
+    HTMLElement.prototype.getBoundingClientRect = function mockProseRect() {
+      if (this.getAttribute("data-slot") === "reader-prose") {
+        const top = 200 - window.scrollY;
+        return new DOMRect(0, top, 600, 2000);
+      }
+      return originalGetBoundingClientRect.call(this);
+    };
+
+    try {
+      installFetchMock((url, init) => {
+        if (url.includes("/trpc/documents.get")) {
+          return trpcOk({
+            document: {
+              id: DOC_A_ID,
+              spaceId: "99999999-9999-4999-8999-999999999999",
+              kind: "web",
+              title: "Mobile Stacked Sidebar Reader",
+              author: null,
+              canonicalUrl: null,
+              readingStatus: "inbox",
+              brainStatus: "none",
+              fetchStatus: "ready",
+              readingProgress: 0.5,
+              createdAt: "2026-11-30T10:00:00.000Z",
+              updatedAt: "2026-11-30T10:00:00.000Z",
+            },
+            snapshot: {
+              id: SNAP_A_V2,
+              markdownContent: MARKDOWN_A,
+              extractedWith: "defuddle",
+              capturedAt: "2026-11-30T10:00:00.000Z",
+            },
+            highlights: [],
+            projectIds: [],
+            projects: [],
+          });
+        }
+        if (url.includes("/trpc/documents.updateProgress")) {
+          const parsed = z
+            .object({ readingProgress: z.number() })
+            .parse(readTrpcInput(url, init));
+          progressWrites.push(parsed.readingProgress);
+          return trpcOk({
+            document: {
+              id: DOC_A_ID,
+              readingProgress: parsed.readingProgress,
+              syncSeq: 26,
+              syncXid: 411,
+              updatedAt: "2026-11-30T10:07:00.000Z",
+            },
+          });
+        }
+        if (url.includes("/trpc/projects.list"))
+          return trpcOk({ projects: [] });
+        if (url.includes("/trpc/brain.relatedHighlights")) {
+          return trpcOk({ documentId: DOC_A_ID, related: [] });
+        }
+        return trpcOk({});
+      });
+
+      render(<DocumentReaderPage />);
+      await waitFor(() => {
+        expect(scrollCalls).toEqual([700]);
+      });
+
+      setWindowScrollMetrics({
+        scrollY: 1200,
+        scrollHeight: 16000,
+        innerHeight: 1000,
+      });
+      fireEvent.scroll(window);
+      await waitFor(
+        () => {
+          expect(progressWrites).toEqual([1]);
+        },
+        { timeout: 1500 },
+      );
+    } finally {
+      HTMLElement.prototype.getBoundingClientRect =
+        originalGetBoundingClientRect;
+    }
+  });
+
+  test("captures touch selections via selectionchange without requiring mouseup or keyup", async () => {
+    testNavigation.params = { id: DOC_A_ID };
+    installFetchMock((url) => {
+      if (url.includes("/trpc/documents.get")) {
+        return trpcOk({
+          document: {
+            id: DOC_A_ID,
+            spaceId: "99999999-9999-4999-8999-999999999999",
+            kind: "web",
+            title: "Touch Selection Reader",
+            author: null,
+            canonicalUrl: null,
+            readingStatus: "inbox",
+            brainStatus: "none",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            createdAt: "2026-11-30T10:00:00.000Z",
+            updatedAt: "2026-11-30T10:00:00.000Z",
+          },
+          snapshot: {
+            id: SNAP_A_V2,
+            markdownContent: MARKDOWN_A,
+            extractedWith: "defuddle",
+            capturedAt: "2026-11-30T10:00:00.000Z",
+          },
+          highlights: [],
+          projectIds: [],
+          projects: [],
+        });
+      }
+      if (url.includes("/trpc/projects.list")) return trpcOk({ projects: [] });
+      if (url.includes("/trpc/brain.relatedHighlights")) {
+        return trpcOk({ documentId: DOC_A_ID, related: [] });
+      }
+      return trpcOk({});
+    });
+
+    render(<DocumentReaderPage />);
+    const blockOne = await waitFor(() => {
+      const node = document.querySelector(
+        '[data-slot="reader-prose"] [data-reader-block-id="block-1"]',
+      );
+      expect(node).not.toBeNull();
+      return node;
+    });
+    if (!(blockOne instanceof HTMLElement)) {
+      throw new Error("Expected prose block");
+    }
+    const walker = document.createTreeWalker(blockOne, NodeFilter.SHOW_TEXT);
+    const firstText = walker.nextNode();
+    if (!(firstText instanceof Text)) {
+      throw new Error("Expected text node");
+    }
+    const range = document.createRange();
+    range.setStart(firstText, 0);
+    range.setEnd(firstText, Math.min(20, firstText.data.length));
+    const selection = window.getSelection();
+    selection?.removeAllRanges();
+    selection?.addRange(range);
+
+    fireEvent(document, new Event("selectionchange"));
+
+    await waitFor(() => {
+      const popover = document.querySelector(
+        '[data-slot="selection-highlight-popover"]',
+      );
+      expect(popover).not.toBeNull();
+    });
+  });
+});

@@ -242,6 +242,20 @@ export type PrepareHighlightInput =
       readonly attribution?: HighlightAttributionInput | undefined;
     };
 
+export function resolveHighlightLocationStart(
+  locationStart: string | null | undefined,
+  anchor: HighlightAnchor | null | undefined,
+): string | null {
+  const explicit = locationStart?.trim();
+  if (explicit !== undefined && explicit.length > 0) {
+    return explicit;
+  }
+  if (anchor !== undefined && anchor !== null) {
+    return `offset:${anchor.startOffset}`;
+  }
+  return null;
+}
+
 /** Normalizes a Document or Standalone Highlight into origin columns and canonical hash material. */
 export function prepareHighlight(
   input: PrepareHighlightInput,
@@ -252,7 +266,11 @@ export function prepareHighlight(
         kind: "document",
         documentId: input.documentId,
       };
-      const locationStart = input.locationStart?.trim() || null;
+      const anchor = input.anchor ?? null;
+      const locationStart = resolveHighlightLocationStart(
+        input.locationStart,
+        anchor,
+      );
       const locationEnd = input.locationEnd?.trim() || null;
       const chapter = input.chapter?.trim() || null;
       return {
@@ -264,7 +282,7 @@ export function prepareHighlight(
         locationStart,
         locationEnd,
         chapter,
-        anchor: input.anchor ?? null,
+        anchor,
         hashMaterial: contentHashMaterial(
           {
             kind: "document",

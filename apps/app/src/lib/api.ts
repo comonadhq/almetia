@@ -4,6 +4,7 @@ import {
   BrainStateSchema,
   type GhostreaderResponse,
   GhostreaderResponseSchema,
+  type HighlightAnchor,
   HighlightAnchorSchema,
   type HighlightProjectMembership,
   HighlightProjectMembershipSchema,
@@ -269,7 +270,11 @@ export const DocumentDetailResponseSchema = z.object({
     .object({
       id: z.string(),
       markdownContent: z.string(),
+      sanitizedHtml: z.string().nullable().optional(),
+      contentHash: z.string().optional(),
       extractedWith: z.string(),
+      syncSeq: z.number().int().nonnegative().optional(),
+      syncXid: z.number().int().nonnegative().optional(),
       capturedAt: z.string(),
     })
     .nullable(),
@@ -280,6 +285,22 @@ export const DocumentDetailResponseSchema = z.object({
 export type DocumentDetailResponse = z.infer<
   typeof DocumentDetailResponseSchema
 >;
+
+export const ReadingProgressResultSchema = z.object({
+  document: z.object({
+    id: z.string(),
+    readingProgress: z.number().min(0).max(1),
+    syncSeq: z.number().int().nonnegative(),
+    syncXid: z.number().int().nonnegative(),
+    updatedAt: z.string(),
+  }),
+});
+export type ReadingProgressResult = z.infer<typeof ReadingProgressResultSchema>;
+
+export interface ReadingProgressInput {
+  readonly documentId: string;
+  readonly readingProgress: number;
+}
 
 export const RecallCardItemSchema = z.object({
   id: z.string(),
@@ -693,6 +714,16 @@ export function triageDocument(
   );
 }
 
+export function updateDocumentProgress(
+  client: AlmetiaApiClient,
+  input: ReadingProgressInput,
+): Promise<ReadingProgressResult> {
+  return runTrpc(
+    () => client.trpc.documents.updateProgress.mutate(input),
+    ReadingProgressResultSchema,
+  );
+}
+
 export function deleteDocument(
   client: AlmetiaApiClient,
   documentId: string,
@@ -710,6 +741,8 @@ export function createHighlight(
     readonly text: string;
     readonly note?: string;
     readonly color?: string;
+    readonly locationStart?: string;
+    readonly anchor?: HighlightAnchor;
   },
 ) {
   return runTrpc(

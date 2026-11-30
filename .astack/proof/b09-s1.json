@@ -1,0 +1,324 @@
+{
+  "version": 1,
+  "change": "b09-s1-web-reader",
+  "base": "ee0dd9210d48ac069a5946b25ba2928ee7fbe178",
+  "scope": [
+    {
+      "path": ".astack/proof/*",
+      "obligation": "B09-ANCHOR-1"
+    },
+    {
+      "path": "formal/*",
+      "obligation": "B09-ANCHOR-1"
+    },
+    {
+      "path": "package.json",
+      "obligation": "B09-ANCHOR-1"
+    },
+    {
+      "path": "packages/schemas/src/*",
+      "obligation": "B09-ANCHOR-1"
+    },
+    {
+      "path": "packages/ui/src/*",
+      "obligation": "B09-AXE-1"
+    },
+    {
+      "path": "packages/ui/src/components/*",
+      "obligation": "B09-AXE-1"
+    },
+    {
+      "path": "packages/ui/src/lib/*",
+      "obligation": "B09-AXE-1"
+    },
+    {
+      "path": "apps/api/src/trpc/router.ts",
+      "obligation": "B09-PROGRESS-1"
+    },
+    {
+      "path": "apps/api/src/doors.test.ts",
+      "obligation": "B09-PROGRESS-1"
+    },
+    {
+      "path": "apps/app/src/lib/api.ts",
+      "obligation": "B09-UI-1"
+    },
+    {
+      "path": "apps/app/src/components/reader/*",
+      "obligation": "B09-UI-1"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/documents/[id]/page.tsx",
+      "obligation": "B09-UI-1"
+    },
+    {
+      "path": "apps/app/src/test/web-reader.test.tsx",
+      "obligation": "B09-UI-1"
+    },
+    {
+      "path": "tooling/e2e/pilot-m3/*",
+      "obligation": "B09-ANCHOR-1"
+    },
+    {
+      "path": "tooling/e2e/ui-smoke.spec.ts",
+      "obligation": "B09-AXE-1"
+    }
+  ],
+  "domain": {
+    "context": "Almetia",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "apps/app/src/components/reader/reader-anchors.ts",
+      "symbol": "ReaderSelectionInput"
+    },
+    "terms": [
+      "Space",
+      "Document",
+      "Snapshot",
+      "Highlight",
+      "Project",
+      "Sync Cursor"
+    ],
+    "invariants": [
+      {
+        "name": "web reader sends all mutations and queries through /trpc with zero /v1 portal calls",
+        "modelRef": "ZeroV1Calls"
+      },
+      {
+        "name": "scroll progress sync arms only after restoring saved readingProgress",
+        "modelRef": "RestoreBeforeWrite"
+      },
+      {
+        "name": "initial render or short Documents never overwrite saved readingProgress with 0",
+        "modelRef": "NeverClobbersSavedProgress"
+      },
+      {
+        "name": "every reader view renders zero raw HTML controls and zero serious axe violations",
+        "modelRef": "VerifiedRequiresCleanGates"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0005-every-capability-ships-across-trpc-rest-and-mcp-from-one-registry.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0007-a-standalone-highlight-has-no-document-and-keeps-its-provenance.md",
+        "decision": "D1"
+      }
+    ],
+    "controls": {
+      "matrix": "formal/b09-web-reader-links.json",
+      "criteria": [
+        "B09-ANCHOR-1",
+        "B09-REANCHOR-1",
+        "B09-PROGRESS-1",
+        "B09-UI-1",
+        "B09-AXE-1"
+      ]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "promise-result",
+      "error": "ApiClientError",
+      "observation": "structural equality of UTF-16 anchor offsets, re-anchor resolution status, persisted readingProgress, and axe-clean DOM state",
+      "rejection": "invalid selection ranges return ok=false without API calls, out-of-range readingProgress returns 400, and deleted Documents return 404"
+    },
+    "objects": [
+      {
+        "name": "ReaderSelectionInput",
+        "link": {
+          "path": "apps/app/src/components/reader/reader-anchors.ts",
+          "symbol": "ReaderSelectionInput"
+        }
+      },
+      {
+        "name": "HighlightAnchor",
+        "link": {
+          "path": "packages/schemas/src/highlights.ts",
+          "symbol": "HighlightAnchor"
+        }
+      },
+      {
+        "name": "ReadingProgressInput",
+        "link": {
+          "path": "apps/app/src/lib/api.ts",
+          "symbol": "ReadingProgressInput"
+        }
+      },
+      {
+        "name": "ReadingProgressResult",
+        "link": {
+          "path": "apps/app/src/lib/api.ts",
+          "symbol": "ReadingProgressResult"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "mapSelectionToAnchor",
+        "from": "ReaderSelectionInput",
+        "to": "HighlightAnchor",
+        "link": {
+          "path": "apps/app/src/components/reader/reader-anchors.ts",
+          "symbol": "mapSelectionToAnchor"
+        },
+        "effects": []
+      },
+      {
+        "name": "saveAnchoredHighlight",
+        "from": "HighlightAnchor",
+        "to": "HighlightAnchor",
+        "link": {
+          "path": "apps/app/src/lib/api.ts",
+          "symbol": "createHighlight"
+        },
+        "effects": ["network"]
+      },
+      {
+        "name": "updateDocumentProgress",
+        "from": "ReadingProgressInput",
+        "to": "ReadingProgressResult",
+        "link": {
+          "path": "apps/app/src/lib/api.ts",
+          "symbol": "updateDocumentProgress"
+        },
+        "effects": ["network"]
+      }
+    ],
+    "composites": [
+      {
+        "arrows": ["mapSelectionToAnchor", "saveAnchoredHighlight"],
+        "op": ">=>"
+      }
+    ],
+    "equality": "structural equality of UTF-16 plain-text projection slices, anchor resolution states, readingProgress ratios, and zero serious axe violations",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:reader-anchor-roundtrip"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:reader-reanchor-states"
+      },
+      {
+        "law": "assoc",
+        "status": "witnessed",
+        "witness": "control:b09-progress-doors"
+      },
+      {
+        "law": "monad-left",
+        "status": "witnessed",
+        "witness": "control:b09-trpc-reader"
+      },
+      {
+        "law": "monad-right",
+        "status": "witnessed",
+        "witness": "control:b09-ui-smoke"
+      },
+      {
+        "law": "monad-assoc",
+        "status": "witnessed",
+        "witness": "control:reader-anchor-roundtrip"
+      }
+    ],
+    "typedWitness": "tooling/e2e/pilot-m3/web-reader-witness.ts"
+  },
+  "abstraction": {
+    "hides": "DOM TreeWalker traversal across split mark nodes, UTF-16 surrogate-safe context slicing, @ui-sdk/core local preference storage, and debounced scroll progress restoration",
+    "callersKnow": [
+      "one pure Markdown projection in @almetia/schemas defines UTF-16 offsets shared by web and Expo",
+      "anchored Highlights default locationStart to offset:<startOffset> so repeated passages persist separately",
+      "documents.updateProgress works across REST, tRPC, and MCP and documents.get returns readingProgress plus Snapshot sync metadata",
+      "all reader controls come from @almetia/ui and Highlight cards omit left accent borders"
+    ],
+    "deletionTest": "without the shared Markdown projection, split-mark selection mapper, progress door, and @almetia/ui reader controls, readers cannot customize typography, search inside a Document, sync scroll progress safely, or create anchored Highlights from selected prose",
+    "alternatives": [
+      {
+        "name": "anchor web Highlights directly against sanitizedHtml DOM offsets",
+        "rejectedBecause": "B09 D1 requires one pure Markdown plain-text projection so web and Expo Highlight offsets interoperate identically"
+      },
+      {
+        "name": "store reader typography settings in spaces.settings",
+        "rejectedBecause": "B09 D1 keeps typography preferences per device via @ui-sdk/core createPreference while syncing only readingProgress to Postgres"
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "apps/app/src/lib/api.ts",
+          "symbol": "getDocumentDetail"
+        },
+        "modelAction": "LoadDocument"
+      },
+      {
+        "concrete": {
+          "path": "apps/app/src/components/reader/reader-progress.ts",
+          "symbol": "useReadingProgressSync"
+        },
+        "modelAction": "RestoreScroll"
+      },
+      {
+        "concrete": {
+          "path": "apps/app/src/lib/api.ts",
+          "symbol": "updateDocumentProgress"
+        },
+        "modelAction": "SaveProgress"
+      },
+      {
+        "concrete": {
+          "path": "apps/app/src/components/reader/reader-anchors.ts",
+          "symbol": "mapSelectionToAnchor"
+        },
+        "modelAction": "CreateAnchor"
+      },
+      {
+        "concrete": {
+          "path": "packages/schemas/src/reader-text.ts",
+          "symbol": "resolveHighlightAnchor"
+        },
+        "modelAction": "ReanchorSnapshot"
+      }
+    ],
+    "omitted": [
+      "browser layout engine glyph metrics and CSS cascade internals",
+      "Next.js App Router hydration scheduling internals"
+    ]
+  },
+  "model": {
+    "module": "formal/B09WebReader.tla",
+    "config": "formal/B09WebReader.cfg",
+    "dependencies": [],
+    "bounds": [
+      "1 Document load, 1 scroll restore lifecycle, 1 anchor re-anchor transition, and at most 6 tRPC calls"
+    ],
+    "fairness": ["weak fairness on Next"],
+    "invariants": [
+      "TypeOK",
+      "ZeroV1Calls",
+      "RestoreBeforeWrite",
+      "NeverClobbersSavedProgress",
+      "VerifiedRequiresCleanGates"
+    ],
+    "properties": ["EventuallyVerified"]
+  },
+  "negative": {
+    "file": "formal/B09WebReader.tla",
+    "action": "LoadDocument",
+    "original": "  /\\ UNCHANGED <<restored, armed, savedProgress, clobberedZero, anchorState, v1Calls, rawControls, axeErrors, verified>>",
+    "replacement": "  /\\ armed' = TRUE\n  /\\ UNCHANGED <<restored, savedProgress, clobberedZero, anchorState, v1Calls, rawControls, axeErrors, verified>>",
+    "defect": "scroll progress listener arms on Document load before restoring saved scrollTop, allowing an initial scroll event to clobber savedProgress with 0",
+    "expect": {
+      "kind": "invariant",
+      "name": "RestoreBeforeWrite"
+    }
+  },
+  "limits": [
+    "the TLA+ model verifies restore-before-write progress arming, zero /v1 calls, and anchor lifecycle states rather than pixel layout geometry",
+    "Playwright Chromium axe smoke and mounted React tests verify split-mark DOM ranges, WCAG 2.1 AA contrast, 375 px overflow, and light/dark rendering"
+  ]
+}

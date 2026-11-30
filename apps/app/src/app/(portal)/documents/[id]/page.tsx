@@ -1,6 +1,12 @@
 "use client";
 
 import {
+  findReaderMatches,
+  type HighlightAnchor,
+  projectMarkdownToReaderText,
+  type ResolvedHighlightAnchor,
+} from "@almetia/schemas";
+import {
   Badge,
   Button,
   Card,
@@ -10,28 +16,25 @@ import {
   EmptyState,
   Field,
   FieldLabel,
-  Input,
   Select,
   SelectContent,
   SelectItem,
   SelectTrigger,
   SelectValue,
-  Textarea,
   toast,
 } from "@almetia/ui";
-import {
-  ArrowLeft,
-  FolderKanban,
-  Highlighter,
-  Plus,
-  Sparkles,
-  Sprout,
-  X,
-} from "lucide-react";
+import { ArrowLeft, FolderKanban, Plus, Sprout, X } from "lucide-react";
 import Link from "next/link";
 import { useParams } from "next/navigation";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ReaderMarginIntelligence } from "@/components/ghostreader/reader-margin-intelligence";
+import { DocumentHighlightsSidebar } from "@/components/reader/document-highlights-sidebar";
+import { resolveHighlightsAgainstProjection } from "@/components/reader/reader-anchors";
+import { ReaderFindBar } from "@/components/reader/reader-find-bar";
+import { READER_PREFERENCES } from "@/components/reader/reader-preferences";
+import { useReadingProgressSync } from "@/components/reader/reader-progress";
+import { ReaderSurface } from "@/components/reader/reader-surface";
+import { ReaderToolbar } from "@/components/reader/reader-toolbar";
 import {
   addProjectItems,
   createApiClient,
@@ -43,7 +46,6 @@ import {
   type ProjectSummary,
   removeProjectItems,
   triageDocument,
-  upgradeRecallCard,
 } from "@/lib/api";
 import { createLatestRequestGuard } from "@/lib/latest-request";
 
@@ -280,30 +282,86 @@ function DocumentProjectsCard({
   );
 }
 
-export default function DocumentReaderPage() {
-  const params = useParams<{ id: string }>();
-  const documentId = params.id;
-
+function DocumentReaderView({ documentId }: { readonly documentId: string }) {
   const [detail, setDetail] = useState<DocumentDetailResponse | null>(null);
-  const [highlightText, setHighlightText] = useState("");
-  const [highlightNote, setHighlightNote] = useState("");
-  const [submitting, setSubmitting] = useState(false);
+  const [savingSelection, setSavingSelection] = useState(false);
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState("");
+  const [activeMatchIndex, setActiveMatchIndex] = useState(0);
+  const [locateRequest, setLocateRequest] = useState<{
+    readonly highlightId: string;
+    readonly seq: number;
+  } | null>(null);
+  const [requestGuard] = useState(() =>
+    createLatestRequestGuard<string>(documentId),
+  );
 
   const loadDocument = useCallback(async () => {
+    const token = requestGuard.begin(documentId);
+    if (!requestGuard.isCurrent(token, documentId)) {
+      return;
+    }
     try {
       const client = createApiClient();
       const data = await getDocumentDetail(client, documentId);
-      setDetail(data);
+      if (requestGuard.isCurrent(token, documentId)) {
+        setDetail(data);
+      }
     } catch (err) {
-      toast.error(
-        err instanceof Error ? err.message : "Failed to load Document.",
-      );
+      if (requestGuard.isCurrent(token, documentId)) {
+        toast.error(
+          err instanceof Error ? err.message : "Failed to load Document.",
+        );
+      }
     }
-  }, [documentId]);
+  }, [documentId, requestGuard]);
 
   useEffect(() => {
+    requestGuard.setActiveView(documentId);
     void loadDocument();
-  }, [loadDocument]);
+    return () => {
+      requestGuard.invalidate();
+    };
+  }, [documentId, loadDocument, requestGuard]);
+
+  const projection = useMemo(() => {
+    if (detail?.snapshot === null || detail?.snapshot === undefined) {
+      return null;
+    }
+    return projectMarkdownToReaderText(detail.snapshot.markdownContent);
+  }, [detail?.snapshot]);
+
+  const { byHighlightId, spans: highlightSpans } = useMemo(() => {
+    if (projection === null || detail === null) {
+      return {
+        byHighlightId: new Map<string, ResolvedHighlightAnchor>(),
+        spans: [],
+      };
+    }
+    return resolveHighlightsAgainstProjection(
+      projection.plainText,
+      detail.highlights,
+      detail.snapshot?.id ?? null,
+    );
+  }, [detail, projection]);
+
+  const findMatches = useMemo(() => {
+    if (!findOpen || projection === null) {
+      return [];
+    }
+    return findReaderMatches(projection.plainText, findQuery);
+  }, [findOpen, findQuery, projection]);
+
+  const safeActiveMatchIndex =
+    findMatches.length === 0 ? 0 : activeMatchIndex % findMatches.length;
+
+  const readerProseRef = useRef<HTMLDivElement | null>(null);
+  const { progress: readingProgress } = useReadingProgressSync({
+    documentId: detail?.document.id ?? null,
+    initialProgress: detail?.document.readingProgress,
+    ready: detail !== null && detail.snapshot !== null,
+    contentRef: readerProseRef,
+  });
 
   async function handlePromoteEvergreen() {
     if (!detail) return;
@@ -322,48 +380,35 @@ export default function DocumentReaderPage() {
     }
   }
 
-  async function handleAddHighlight(event: React.FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (!detail || highlightText.trim().length === 0) return;
-    setSubmitting(true);
+  async function handleSaveSelectionHighlight(input: {
+    readonly anchor: HighlightAnchor;
+    readonly note?: string;
+  }): Promise<boolean> {
+    if (!detail) return false;
+    setSavingSelection(true);
     try {
       const client = createApiClient();
       const res = await createHighlight(client, {
         documentId: detail.document.id,
-        text: highlightText.trim(),
-        ...(highlightNote.trim().length > 0
-          ? { note: highlightNote.trim() }
-          : {}),
+        text: input.anchor.exact,
+        anchor: input.anchor,
+        ...(input.note !== undefined ? { note: input.note } : {}),
         color: "amber",
       });
-      setHighlightText("");
-      setHighlightNote("");
       toast.success(
         res.recallCardCreated
-          ? "Highlight saved and enrolled in Review."
-          : "Highlight saved.",
+          ? "Highlight anchored and enrolled in Review."
+          : "Highlight anchored.",
       );
       await loadDocument();
+      return true;
     } catch (err) {
       toast.error(
         err instanceof Error ? err.message : "Failed to save Highlight.",
       );
+      return false;
     } finally {
-      setSubmitting(false);
-    }
-  }
-
-  async function handleUpgrade(highlightId: string, mode: "cloze" | "qa") {
-    try {
-      const client = createApiClient();
-      const res = await upgradeRecallCard(client, { highlightId, mode });
-      toast.success(
-        `Created active ${res.card.mode} Recall Card: ${res.card.front.slice(0, 72)}`,
-      );
-    } catch (err) {
-      toast.error(
-        err instanceof Error ? err.message : "Failed to upgrade card.",
-      );
+      setSavingSelection(false);
     }
   }
 
@@ -392,7 +437,7 @@ export default function DocumentReaderPage() {
 
       {detail ? (
         <div className="grid gap-8 lg:grid-cols-[minmax(0,1fr)_320px]">
-          <article className="min-w-0">
+          <article className="flex min-w-0 flex-col gap-5">
             <header className="border-b border-gray-alpha-100 pb-5">
               <div className="flex flex-wrap items-center gap-2">
                 <Badge
@@ -417,23 +462,70 @@ export default function DocumentReaderPage() {
               ) : null}
             </header>
 
-            <div className="mt-6 max-w-prose space-y-4 font-serif text-lg leading-relaxed text-foreground">
-              {detail.snapshot ? (
-                detail.snapshot.markdownContent
-                  .split(/\n{2,}/)
-                  .filter((block) => block.trim().length > 0)
-                  .map((block) => (
-                    <p key={block.slice(0, 48)} className="whitespace-pre-wrap">
-                      {block}
-                    </p>
-                  ))
-              ) : (
-                <EmptyState
-                  title="Snapshot pending"
-                  description="Background caching archives a clean Markdown copy of this Document here. You can still capture Highlights on the right."
-                />
-              )}
-            </div>
+            <ReaderToolbar
+              preferences={READER_PREFERENCES}
+              readingProgress={readingProgress}
+              findOpen={findOpen}
+              onFindOpenChange={(open) => {
+                setFindOpen(open);
+                if (!open) {
+                  setFindQuery("");
+                  setActiveMatchIndex(0);
+                }
+              }}
+            />
+
+            {findOpen ? (
+              <ReaderFindBar
+                query={findQuery}
+                matchCount={findMatches.length}
+                activeMatchIndex={safeActiveMatchIndex}
+                onQueryChange={(next) => {
+                  setFindQuery(next);
+                  setActiveMatchIndex(0);
+                }}
+                onPrevious={() => {
+                  if (findMatches.length === 0) return;
+                  setActiveMatchIndex(
+                    (prev) =>
+                      (prev - 1 + findMatches.length) % findMatches.length,
+                  );
+                }}
+                onNext={() => {
+                  if (findMatches.length === 0) return;
+                  setActiveMatchIndex(
+                    (prev) => (prev + 1) % findMatches.length,
+                  );
+                }}
+                onClose={() => {
+                  setFindOpen(false);
+                  setFindQuery("");
+                  setActiveMatchIndex(0);
+                }}
+              />
+            ) : null}
+
+            {detail.snapshot !== null && projection !== null ? (
+              <ReaderSurface
+                key={detail.snapshot.id}
+                snapshotId={detail.snapshot.id}
+                projection={projection}
+                preferences={READER_PREFERENCES}
+                highlightSpans={highlightSpans}
+                findMatches={findMatches}
+                activeMatchIndex={safeActiveMatchIndex}
+                focusedHighlightId={locateRequest?.highlightId ?? null}
+                locateRequestSeq={locateRequest?.seq ?? 0}
+                proseContainerRef={readerProseRef}
+                savingSelection={savingSelection}
+                onSaveSelectionHighlight={handleSaveSelectionHighlight}
+              />
+            ) : (
+              <EmptyState
+                title="Snapshot pending"
+                description="Background caching archives a clean Markdown copy of this Document here. You can still capture Highlights on the right."
+              />
+            )}
           </article>
 
           <aside className="flex flex-col gap-4">
@@ -444,81 +536,18 @@ export default function DocumentReaderPage() {
               onMembershipChanged={loadDocument}
             />
 
-            <Card>
-              <CardHeader>
-                <CardTitle className="flex items-center gap-2 text-sm">
-                  <Highlighter
-                    className="size-4 text-foreground"
-                    aria-hidden="true"
-                  />
-                  <span>Capture Highlight</span>
-                </CardTitle>
-              </CardHeader>
-              <CardContent>
-                <form
-                  onSubmit={(event) => void handleAddHighlight(event)}
-                  className="flex flex-col gap-3"
-                >
-                  <Field>
-                    <FieldLabel>Highlight passage</FieldLabel>
-                    <Textarea
-                      required
-                      value={highlightText}
-                      onValueChange={setHighlightText}
-                      placeholder="Paste or type a passage worth keeping..."
-                    />
-                  </Field>
-                  <Field>
-                    <FieldLabel>Reflection note</FieldLabel>
-                    <Input
-                      value={highlightNote}
-                      onValueChange={setHighlightNote}
-                      placeholder="Optional reflection note"
-                    />
-                  </Field>
-                  <Button type="submit" size="sm" disabled={submitting}>
-                    {submitting ? "Saving..." : "Save Highlight"}
-                  </Button>
-                </form>
-              </CardContent>
-            </Card>
-
-            <div className="flex flex-col gap-3">
-              <h2 className="text-sm font-semibold text-muted-foreground">
-                Highlights ({detail.highlights.length})
-              </h2>
-              {detail.highlights.map((hl) => (
-                <Card key={hl.id}>
-                  <CardContent className="flex flex-col gap-2.5 pt-4">
-                    <blockquote className="rounded-material-small bg-highlight px-3 py-2 text-sm text-highlight-foreground">
-                      {hl.text}
-                    </blockquote>
-                    {hl.note ? (
-                      <p className="text-xs text-muted-foreground">{hl.note}</p>
-                    ) : null}
-                    <div className="flex flex-wrap gap-1.5">
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="outline"
-                        onClick={() => void handleUpgrade(hl.id, "cloze")}
-                      >
-                        <Sparkles className="size-3" aria-hidden="true" />
-                        <span>Make Cloze</span>
-                      </Button>
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="ghost"
-                        onClick={() => void handleUpgrade(hl.id, "qa")}
-                      >
-                        <span>Make Q&amp;A</span>
-                      </Button>
-                    </div>
-                  </CardContent>
-                </Card>
-              ))}
-            </div>
+            <DocumentHighlightsSidebar
+              documentId={detail.document.id}
+              highlights={detail.highlights}
+              resolvedByHighlightId={byHighlightId}
+              onLocateHighlight={(highlightId) =>
+                setLocateRequest((prev) => ({
+                  highlightId,
+                  seq: (prev?.seq ?? 0) + 1,
+                }))
+              }
+              onHighlightsChanged={loadDocument}
+            />
 
             <ReaderMarginIntelligence documentId={detail.document.id} />
           </aside>
@@ -526,4 +555,9 @@ export default function DocumentReaderPage() {
       ) : null}
     </div>
   );
+}
+
+export default function DocumentReaderPage() {
+  const params = useParams<{ id: string }>();
+  return <DocumentReaderView key={params.id} documentId={params.id} />;
 }

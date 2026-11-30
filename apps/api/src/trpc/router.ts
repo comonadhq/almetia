@@ -34,6 +34,7 @@ import {
 } from "@almetia/runtime";
 import {
   BrainStateSchema,
+  DocumentProgressUpdateInputSchema,
   HighlightAnchorSchema,
   HighlightProvenanceSchema,
   KnowledgeRelationSchema,
@@ -804,7 +805,11 @@ export const appRouter = createTRPCRouter({
                   .select({
                     id: documentSnapshots.id,
                     markdownContent: documentSnapshots.markdownContent,
+                    sanitizedHtml: documentSnapshots.sanitizedHtml,
+                    contentHash: documentSnapshots.contentHash,
                     extractedWith: documentSnapshots.extractedWith,
+                    syncSeq: documentSnapshots.syncSeq,
+                    syncXid: documentSnapshots.syncXid,
                     capturedAt: documentSnapshots.capturedAt,
                   })
                   .from(documentSnapshots)
@@ -910,6 +915,7 @@ export const appRouter = createTRPCRouter({
                     fetchStatus: doc.fetchStatus,
                     fetchError: doc.fetchError,
                     fetchAttempts: doc.fetchAttempts,
+                    readingProgress: doc.readingProgress,
                     aiSummary: doc.aiSummary,
                     createdAt: doc.createdAt.toISOString(),
                     updatedAt: doc.updatedAt.toISOString(),
@@ -920,7 +926,11 @@ export const appRouter = createTRPCRouter({
                       : {
                           id: latestSnap.id,
                           markdownContent: latestSnap.markdownContent,
+                          sanitizedHtml: latestSnap.sanitizedHtml,
+                          contentHash: latestSnap.contentHash,
                           extractedWith: latestSnap.extractedWith,
+                          syncSeq: latestSnap.syncSeq,
+                          syncXid: latestSnap.syncXid,
                           capturedAt: latestSnap.capturedAt.toISOString(),
                         },
                   highlights: hlRows.map((h) => {
@@ -1372,6 +1382,74 @@ export const appRouter = createTRPCRouter({
           throw new TRPCError({
             code: "INTERNAL_SERVER_ERROR",
             message: "Triage failed",
+          });
+        }
+        if (result.value === null) {
+          throw new TRPCError({
+            code: "NOT_FOUND",
+            message: "Document not found",
+          });
+        }
+        return result.value;
+      }),
+
+    updateProgress: scopedProcedure("documents:write")
+      .meta({
+        rest: { method: "PATCH", path: "/documents/progress" },
+        mcp: {
+          tool: "documents_update_progress",
+          title: "Update Document reading progress",
+          description:
+            "Persists the reader scroll progress fraction between 0 and 1 for one Document in the active Space.",
+          readOnly: false,
+        },
+        scope: "documents:write",
+        inputSchema: DocumentProgressUpdateInputSchema,
+      })
+      .input(DocumentProgressUpdateInputSchema)
+      .mutation(async ({ ctx, input }) => {
+        const layer = makeSpaceDbLayer(ctx.spaceDb);
+        const result = await runDomainEffect(
+          withSpaceTxEffect(
+            { userId: ctx.principal.userId, role: "authenticated" },
+            (tx) =>
+              Effect.promise(async () => {
+                const updatedRows = await tx
+                  .update(documents)
+                  .set({ readingProgress: input.readingProgress })
+                  .where(
+                    and(
+                      eq(documents.spaceId, ctx.principal.spaceId),
+                      eq(documents.id, input.documentId),
+                      isNull(documents.deletedAt),
+                    ),
+                  )
+                  .returning({
+                    id: documents.id,
+                    readingProgress: documents.readingProgress,
+                    syncSeq: documents.syncSeq,
+                    syncXid: documents.syncXid,
+                    updatedAt: documents.updatedAt,
+                  });
+                const updated = updatedRows[0];
+                if (updated === undefined) return null;
+                return {
+                  document: {
+                    id: updated.id,
+                    readingProgress: updated.readingProgress,
+                    syncSeq: updated.syncSeq,
+                    syncXid: updated.syncXid,
+                    updatedAt: updated.updatedAt.toISOString(),
+                  },
+                };
+              }),
+          ),
+          layer,
+        );
+        if (!result.ok) {
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Reading progress update failed",
           });
         }
         if (result.value === null) {
