@@ -2,10 +2,7 @@
 
 import type { BrainState, TriageState } from "@almetia/schemas";
 import {
-  Badge,
   Button,
-  Card,
-  CardContent,
   EmptyState,
   Tabs,
   TabsList,
@@ -13,20 +10,14 @@ import {
   TabsTab,
   toast,
 } from "@almetia/ui";
-import {
-  Archive,
-  BookMarked,
-  ExternalLink,
-  Inbox,
-  RefreshCw,
-  Sprout,
-} from "lucide-react";
-import Link from "next/link";
+import { RefreshCw } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
+import { DocumentListCard } from "@/components/document-list-card";
 import {
   createApiClient,
   type DocumentItem,
   fetchTriageQueue,
+  retryDocumentCache,
   triageDocument,
 } from "@/lib/api";
 
@@ -38,18 +29,11 @@ const LIBRARY_TABS: readonly {
   { value: "archived", label: "Archived" },
 ];
 
-function brainBadgeVariant(
-  state: BrainState,
-): "evergreen" | "primary" | "default" {
-  if (state === "evergreen") return "evergreen";
-  if (state === "reference") return "primary";
-  return "default";
-}
-
 export default function LibraryPage() {
   const [activeTab, setActiveTab] = useState<"later" | "archived">("later");
   const [documents, setDocuments] = useState<readonly DocumentItem[]>([]);
   const [loading, setLoading] = useState(false);
+  const [retryingId, setRetryingId] = useState<string | null>(null);
 
   const loadLibrary = useCallback(async (tab: "later" | "archived") => {
     setLoading(true);
@@ -82,11 +66,28 @@ export default function LibraryPage() {
     try {
       const client = createApiClient();
       await triageDocument(client, { documentId, ...patch });
+      toast.success("Document updated.");
       await loadLibrary(activeTab);
     } catch (err) {
       toast.error(
         err instanceof Error ? err.message : "Could not update Document state.",
       );
+    }
+  }
+
+  async function handleRetryCache(documentId: string) {
+    setRetryingId(documentId);
+    try {
+      const client = createApiClient();
+      await retryDocumentCache(client, documentId);
+      toast.success("Cache retry queued.");
+      await loadLibrary(activeTab);
+    } catch (err) {
+      toast.error(
+        err instanceof Error ? err.message : "Failed to retry cache.",
+      );
+    } finally {
+      setRetryingId(null);
     }
   }
 
@@ -140,97 +141,13 @@ export default function LibraryPage() {
               <ul className="flex flex-col gap-3">
                 {documents.map((doc) => (
                   <li key={doc.id}>
-                    <Card>
-                      <CardContent className="flex flex-col gap-3 pt-5 sm:flex-row sm:items-center sm:justify-between">
-                        <div className="min-w-0 flex-1">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <Link
-                              href={`/documents/${doc.id}`}
-                              className="truncate text-base font-medium text-foreground hover:underline"
-                            >
-                              {doc.title}
-                            </Link>
-                            <Badge variant={brainBadgeVariant(doc.brainStatus)}>
-                              {doc.brainStatus === "evergreen" ? (
-                                <Sprout className="size-3" aria-hidden="true" />
-                              ) : null}
-                              <span>{doc.brainStatus}</span>
-                            </Badge>
-                            <Badge variant="outline">{doc.kind}</Badge>
-                          </div>
-                          <div className="mt-1 flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
-                            {doc.author ? <span>{doc.author}</span> : null}
-                            <span>Cache: {doc.fetchStatus}</span>
-                            {doc.canonicalUrl ? (
-                              <a
-                                href={doc.canonicalUrl}
-                                target="_blank"
-                                rel="noreferrer"
-                                className="inline-flex items-center gap-1 hover:text-foreground hover:underline"
-                              >
-                                <ExternalLink
-                                  className="size-3"
-                                  aria-hidden="true"
-                                />
-                                <span>Source</span>
-                              </a>
-                            ) : null}
-                          </div>
-                        </div>
-
-                        <div className="flex flex-wrap items-center gap-2">
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="outline"
-                            onClick={() =>
-                              void handleTriage(doc.id, {
-                                readingStatus: "inbox",
-                              })
-                            }
-                          >
-                            <Inbox className="size-3.5" aria-hidden="true" />
-                            <span>Inbox</span>
-                          </Button>
-                          {doc.readingStatus !== "archived" ? (
-                            <Button
-                              type="button"
-                              size="sm"
-                              variant="secondary"
-                              onClick={() =>
-                                void handleTriage(doc.id, {
-                                  readingStatus: "archived",
-                                })
-                              }
-                            >
-                              <Archive
-                                className="size-3.5"
-                                aria-hidden="true"
-                              />
-                              <span>Archive</span>
-                            </Button>
-                          ) : null}
-                          {doc.brainStatus !== "evergreen" ? (
-                            <Button
-                              type="button"
-                              size="sm"
-                              variant="evergreen"
-                              onClick={() =>
-                                void handleTriage(doc.id, {
-                                  brainStatus: "evergreen",
-                                })
-                              }
-                            >
-                              <BookMarked
-                                className="size-3.5"
-                                aria-hidden="true"
-                              />
-                              <span>Keep in Second Brain</span>
-                            </Button>
-                          ) : null}
-                        </div>
-                      </CardContent>
-                    </Card>
+                    <DocumentListCard
+                      doc={doc}
+                      showInboxAction
+                      retrying={retryingId === doc.id}
+                      onRetryCache={(id) => void handleRetryCache(id)}
+                      onTriage={(id, patch) => void handleTriage(id, patch)}
+                    />
                   </li>
                 ))}
               </ul>

@@ -66,13 +66,13 @@ const { registry: ghostreaderRegistry } = defineRegistry(ghostreaderCatalog, {
     KeyTakeawaysCard: ({ props }) => (
       <Card>
         <CardHeader className="pb-2">
-          <CardTitle className="flex items-center gap-1.5 text-xs uppercase tracking-wider text-primary">
-            <Lightbulb className="size-3.5" />
+          <CardTitle className="flex items-center gap-1.5 text-xs uppercase tracking-wider text-accent">
+            <Lightbulb className="size-3.5" aria-hidden="true" />
             <span>{props.heading}</span>
           </CardTitle>
         </CardHeader>
         <CardContent>
-          <ul className="space-y-1.5 text-xs leading-relaxed text-foreground/90">
+          <ul className="space-y-1.5 text-xs leading-relaxed text-foreground">
             {props.bullets.map((bullet) => (
               <li key={bullet} className="flex items-start gap-2">
                 <span className="mt-1.5 size-1 shrink-0 rounded-full bg-evergreen" />
@@ -84,11 +84,14 @@ const { registry: ghostreaderRegistry } = defineRegistry(ghostreaderCatalog, {
       </Card>
     ),
     CitationCard: ({ props }) => (
-      <Card className="border-evergreen/30">
+      <Card className="border-evergreen/40">
         <CardContent className="space-y-2 pt-3.5">
           <div className="flex items-center justify-between gap-2">
             <span className="inline-flex items-center gap-1.5 text-xs font-medium text-foreground">
-              <BookMarked className="size-3.5 text-evergreen" />
+              <BookMarked
+                className="size-3.5 text-evergreen"
+                aria-hidden="true"
+              />
               <span className="truncate">{props.sourceTitle}</span>
             </span>
             {props.sourceKind ? (
@@ -97,7 +100,7 @@ const { registry: ghostreaderRegistry } = defineRegistry(ghostreaderCatalog, {
               </Badge>
             ) : null}
           </div>
-          <blockquote className="border-l-2 border-evergreen/50 bg-highlight/50 px-2.5 py-1.5 text-xs leading-relaxed text-highlight-foreground">
+          <blockquote className="rounded-material-small border-l-2 border-evergreen bg-highlight px-2.5 py-1.5 text-xs leading-relaxed text-highlight-foreground">
             {props.excerpt}
           </blockquote>
           {props.note ? (
@@ -110,28 +113,31 @@ const { registry: ghostreaderRegistry } = defineRegistry(ghostreaderCatalog, {
       <Card>
         <CardHeader className="pb-2">
           <CardTitle className="flex items-center gap-1.5 text-xs uppercase tracking-wider text-muted-foreground">
-            <GitCompareArrows className="size-3.5 text-primary" />
+            <GitCompareArrows
+              className="size-3.5 text-accent"
+              aria-hidden="true"
+            />
             <span>{props.heading}</span>
           </CardTitle>
         </CardHeader>
         <CardContent className="space-y-2 text-xs leading-relaxed">
-          <div className="rounded-md bg-evergreen/10 p-2 text-foreground">
+          <div className="rounded-material-base bg-evergreen-surface p-2 text-foreground">
             <span className="font-semibold text-evergreen">Supports: </span>
             {props.supports}
           </div>
-          <div className="rounded-md bg-muted/60 p-2 text-foreground">
-            <span className="font-semibold text-primary">Tension: </span>
+          <div className="rounded-material-base bg-muted p-2 text-foreground">
+            <span className="font-semibold text-accent">Tension: </span>
             {props.tension}
           </div>
         </CardContent>
       </Card>
     ),
     ActionPromptCard: ({ props }) => (
-      <Card className="border-primary/30">
+      <Card className="border-accent/40">
         <CardHeader className="pb-2">
           <div className="flex items-center justify-between gap-2">
-            <CardTitle className="flex items-center gap-1.5 text-xs text-primary">
-              <Sparkles className="size-3.5" />
+            <CardTitle className="flex items-center gap-1.5 text-xs text-accent">
+              <Sparkles className="size-3.5" aria-hidden="true" />
               <span>{props.heading}</span>
             </CardTitle>
             <Badge variant="primary" className="text-[10px]">
