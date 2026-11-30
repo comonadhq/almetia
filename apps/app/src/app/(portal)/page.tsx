@@ -1,283 +1,538 @@
 "use client";
 
-import type { BrainState, TriageState } from "@almetia/schemas";
 import {
+  Badge,
   Button,
+  buttonVariants,
   Card,
   CardContent,
   CardHeader,
   CardTitle,
   EmptyState,
-  Field,
-  FieldLabel,
-  Input,
-  Tabs,
-  TabsList,
-  TabsPanel,
-  TabsTab,
-  toast,
 } from "@almetia/ui";
-import { Plus, RefreshCw } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
-import { DocumentListCard } from "@/components/document-list-card";
+import {
+  AlertCircle,
+  ArrowRight,
+  BookOpen,
+  FolderKanban,
+  Highlighter,
+  Inbox,
+  RefreshCw,
+  Sparkles,
+} from "lucide-react";
+import Link from "next/link";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   createApiClient,
-  type DocumentItem,
-  fetchTriageQueue,
-  retryDocumentCache,
-  saveUrl,
-  triageDocument,
+  fetchDailyRecall,
+  type HighlightItem,
+  listHighlights,
+  listProjects,
+  type ProjectSummary,
+  type RecallCardItem,
 } from "@/lib/api";
-import {
-  createLatestRequestGuard,
-  runWithViewRefresh,
-  selectViewItems,
-  switchViewItems,
-  type ViewItems,
-} from "@/lib/latest-request";
+import { formatProvenanceLabel, provenanceBadgeVariant } from "@/lib/portal-m2";
 
-const TRIAGE_TABS: readonly {
-  readonly value: TriageState;
-  readonly label: string;
-}[] = [
-  { value: "inbox", label: "Inbox" },
-  { value: "later", label: "Later" },
-  { value: "archived", label: "Archived" },
-];
+type SectionState<T> =
+  | { readonly kind: "loading" }
+  | { readonly kind: "ready"; readonly data: readonly T[] }
+  | { readonly kind: "error"; readonly message: string };
 
-export default function TriageQueuePage() {
-  const [activeTab, setActiveTab] = useState<TriageState>("inbox");
-  const [loadedDocuments, setLoadedDocuments] = useState<
-    ViewItems<TriageState, DocumentItem>
-  >({ view: "inbox", items: [] });
-  const [loading, setLoading] = useState(false);
-  const [urlInput, setUrlInput] = useState("");
-  const [titleInput, setTitleInput] = useState("");
-  const [saving, setSaving] = useState(false);
-  const [retryingId, setRetryingId] = useState<string | null>(null);
-  const [requestGuard] = useState(() =>
-    createLatestRequestGuard<TriageState>("inbox"),
+function SectionErrorCard({
+  sectionLabel,
+  message,
+  onRetry,
+}: {
+  readonly sectionLabel: string;
+  readonly message: string;
+  readonly onRetry: () => void;
+}) {
+  return (
+    <Card>
+      <CardContent className="flex flex-col gap-3 pt-5 sm:flex-row sm:items-center sm:justify-between">
+        <div role="alert" className="flex items-start gap-2.5 text-sm">
+          <AlertCircle
+            className="mt-0.5 size-4 shrink-0 text-destructive"
+            aria-hidden="true"
+          />
+          <div>
+            <p className="font-medium text-foreground">
+              Could not load {sectionLabel}
+            </p>
+            <p className="mt-0.5 text-xs text-muted-foreground">{message}</p>
+          </div>
+        </div>
+        <Button type="button" variant="outline" size="sm" onClick={onRetry}>
+          <RefreshCw className="size-3.5" aria-hidden="true" />
+          <span>Retry {sectionLabel}</span>
+        </Button>
+      </CardContent>
+    </Card>
   );
+}
 
-  const loadQueue = useCallback(
-    async (tab: TriageState) => {
-      const token = requestGuard.begin(tab);
-      if (!requestGuard.isCurrent(token, tab)) {
-        return;
+function DueRecallSection({
+  state,
+  onRetry,
+}: {
+  readonly state: SectionState<RecallCardItem>;
+  readonly onRetry: () => void;
+}) {
+  return (
+    <section
+      aria-labelledby="today-recall-heading"
+      className="flex flex-col gap-3"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <h2
+            id="today-recall-heading"
+            className="text-base font-semibold tracking-tight text-foreground"
+          >
+            Due for Review
+          </h2>
+          {state.kind === "ready" ? (
+            <Badge variant={state.data.length > 0 ? "evergreen" : "default"}>
+              {state.data.length} due
+            </Badge>
+          ) : null}
+        </div>
+        <Link
+          href="/recall"
+          className="inline-flex items-center gap-1 text-xs font-medium text-accent hover:underline"
+        >
+          <span>Open Review</span>
+          <ArrowRight className="size-3.5" aria-hidden="true" />
+        </Link>
+      </div>
+
+      {state.kind === "error" ? (
+        <SectionErrorCard
+          sectionLabel="Daily Recall"
+          message={state.message}
+          onRetry={onRetry}
+        />
+      ) : state.kind === "loading" ? (
+        <Card>
+          <CardContent className="pt-5 text-sm text-muted-foreground">
+            Checking your daily review queue...
+          </CardContent>
+        </Card>
+      ) : state.data.length === 0 ? (
+        <Card>
+          <CardContent className="flex flex-wrap items-center justify-between gap-4 pt-5">
+            <div>
+              <p className="text-sm font-medium text-foreground">
+                No Recall Cards due right now
+              </p>
+              <p className="mt-0.5 text-xs text-muted-foreground">
+                Promote keepers to Evergreen or upgrade Highlights to active
+                Cloze and Q&amp;A cards.
+              </p>
+            </div>
+            <Link
+              href="/inbox"
+              className={buttonVariants({ variant: "outline", size: "sm" })}
+            >
+              <Inbox className="size-3.5" aria-hidden="true" />
+              <span>Triage Inbox</span>
+            </Link>
+          </CardContent>
+        </Card>
+      ) : (
+        <Card>
+          <CardHeader>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <CardTitle className="flex items-center gap-2 text-sm">
+                <Sparkles
+                  className="size-4 text-evergreen"
+                  aria-hidden="true"
+                />
+                <span>
+                  {state.data.length === 1
+                    ? "1 card ready for review"
+                    : `${state.data.length} cards ready for review`}
+                </span>
+              </CardTitle>
+              <Link
+                href="/recall"
+                className={buttonVariants({ variant: "evergreen", size: "sm" })}
+              >
+                Start Review
+              </Link>
+            </div>
+          </CardHeader>
+          <CardContent className="flex flex-col gap-2">
+            {state.data[0] !== undefined ? (
+              <blockquote className="rounded-material-small border-l-2 border-evergreen bg-highlight px-3 py-2 text-sm leading-relaxed text-highlight-foreground">
+                {state.data[0].front}
+              </blockquote>
+            ) : null}
+            {state.data[0]?.documentTitle ? (
+              <p className="text-xs text-muted-foreground">
+                From {state.data[0].documentTitle}
+              </p>
+            ) : null}
+          </CardContent>
+        </Card>
+      )}
+    </section>
+  );
+}
+
+function RecentHighlightsSection({
+  state,
+  onRetry,
+}: {
+  readonly state: SectionState<HighlightItem>;
+  readonly onRetry: () => void;
+}) {
+  return (
+    <section
+      aria-labelledby="today-highlights-heading"
+      className="flex flex-col gap-3"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2
+          id="today-highlights-heading"
+          className="text-base font-semibold tracking-tight text-foreground"
+        >
+          Recent Highlights
+        </h2>
+        <Link
+          href="/highlights"
+          className="inline-flex items-center gap-1 text-xs font-medium text-accent hover:underline"
+        >
+          <span>All Highlights</span>
+          <ArrowRight className="size-3.5" aria-hidden="true" />
+        </Link>
+      </div>
+
+      {state.kind === "error" ? (
+        <SectionErrorCard
+          sectionLabel="Highlights"
+          message={state.message}
+          onRetry={onRetry}
+        />
+      ) : state.kind === "loading" ? (
+        <Card>
+          <CardContent className="pt-5 text-sm text-muted-foreground">
+            Loading recent passages...
+          </CardContent>
+        </Card>
+      ) : state.data.length === 0 ? (
+        <EmptyState
+          title="No Highlights yet"
+          description="Save a Standalone Highlight or highlight passages while reading Documents."
+          action={
+            <Link
+              href="/highlights"
+              className={buttonVariants({ variant: "outline", size: "sm" })}
+            >
+              <Highlighter className="size-3.5" aria-hidden="true" />
+              <span>Capture Highlight</span>
+            </Link>
+          }
+        />
+      ) : (
+        <ul className="flex flex-col gap-3">
+          {state.data.map((item) => (
+            <li key={item.id}>
+              <Card>
+                <CardContent className="flex flex-col gap-2.5 pt-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {item.documentId !== null ? (
+                        <Badge variant="outline">Document</Badge>
+                      ) : (
+                        <Badge variant="primary">Standalone</Badge>
+                      )}
+                      {item.provenance !== null ? (
+                        <Badge
+                          variant={provenanceBadgeVariant(item.provenance)}
+                        >
+                          {formatProvenanceLabel(item.provenance)}
+                        </Badge>
+                      ) : null}
+                    </div>
+                    {item.documentId !== null ? (
+                      <Link
+                        href={`/documents/${item.documentId}`}
+                        className="inline-flex items-center gap-1 text-xs font-medium text-accent hover:underline"
+                      >
+                        <BookOpen className="size-3.5" aria-hidden="true" />
+                        <span>Open Document</span>
+                      </Link>
+                    ) : item.attributedWork || item.attributedTo ? (
+                      <span className="truncate text-xs text-muted-foreground">
+                        {item.attributedWork ?? item.attributedTo}
+                      </span>
+                    ) : null}
+                  </div>
+
+                  <blockquote className="line-clamp-3 rounded-material-small border-l-2 border-accent bg-highlight px-3 py-2 text-sm leading-relaxed text-highlight-foreground">
+                    {item.text}
+                  </blockquote>
+
+                  {item.note ? (
+                    <p className="line-clamp-2 text-xs text-muted-foreground">
+                      {item.note}
+                    </p>
+                  ) : null}
+                </CardContent>
+              </Card>
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
+
+function ActiveProjectsSection({
+  state,
+  onRetry,
+}: {
+  readonly state: SectionState<ProjectSummary>;
+  readonly onRetry: () => void;
+}) {
+  return (
+    <section
+      aria-labelledby="today-projects-heading"
+      className="flex flex-col gap-3"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2
+          id="today-projects-heading"
+          className="text-base font-semibold tracking-tight text-foreground"
+        >
+          Active Projects
+        </h2>
+        <Link
+          href="/projects"
+          className="inline-flex items-center gap-1 text-xs font-medium text-accent hover:underline"
+        >
+          <span>All Projects</span>
+          <ArrowRight className="size-3.5" aria-hidden="true" />
+        </Link>
+      </div>
+
+      {state.kind === "error" ? (
+        <SectionErrorCard
+          sectionLabel="Projects"
+          message={state.message}
+          onRetry={onRetry}
+        />
+      ) : state.kind === "loading" ? (
+        <Card>
+          <CardContent className="pt-5 text-sm text-muted-foreground">
+            Loading active Projects...
+          </CardContent>
+        </Card>
+      ) : state.data.length === 0 ? (
+        <EmptyState
+          title="No active Projects"
+          description="Group Documents, Highlights, and Evergreen Notes into a focused Project workspace."
+          action={
+            <Link
+              href="/projects"
+              className={buttonVariants({ variant: "outline", size: "sm" })}
+            >
+              <FolderKanban className="size-3.5" aria-hidden="true" />
+              <span>Create Project</span>
+            </Link>
+          }
+        />
+      ) : (
+        <ul className="flex flex-col gap-3">
+          {state.data.map((project) => (
+            <li key={project.id}>
+              <Card>
+                <CardContent className="flex flex-col gap-2.5 pt-4">
+                  <div className="flex items-start justify-between gap-2">
+                    <Link
+                      href={`/projects/${project.id}`}
+                      className="inline-flex min-w-0 items-center gap-2 text-sm font-semibold text-foreground hover:underline"
+                    >
+                      <FolderKanban
+                        className="size-4 shrink-0 text-muted-foreground"
+                        aria-hidden="true"
+                      />
+                      <span className="truncate">{project.name}</span>
+                    </Link>
+                    <Badge variant="evergreen">active</Badge>
+                  </div>
+                  {project.descriptionMarkdown.trim().length > 0 ? (
+                    <p className="line-clamp-2 text-xs text-muted-foreground">
+                      {project.descriptionMarkdown}
+                    </p>
+                  ) : null}
+                  <div className="flex flex-wrap gap-1.5">
+                    <Badge variant="outline">
+                      {project.documentCount} Documents
+                    </Badge>
+                    <Badge variant="outline">
+                      {project.highlightCount} Highlights
+                    </Badge>
+                    <Badge variant="outline">{project.noteCount} Notes</Badge>
+                  </div>
+                </CardContent>
+              </Card>
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
+
+export default function TodayPage() {
+  const [recallState, setRecallState] = useState<SectionState<RecallCardItem>>({
+    kind: "loading",
+  });
+  const [highlightsState, setHighlightsState] = useState<
+    SectionState<HighlightItem>
+  >({ kind: "loading" });
+  const [projectsState, setProjectsState] = useState<
+    SectionState<ProjectSummary>
+  >({ kind: "loading" });
+
+  const mountedRef = useRef(true);
+  const recallSeqRef = useRef(0);
+  const highlightsSeqRef = useRef(0);
+  const projectsSeqRef = useRef(0);
+
+  const loadRecall = useCallback(async () => {
+    const seq = ++recallSeqRef.current;
+    setRecallState({ kind: "loading" });
+    try {
+      const client = createApiClient();
+      const res = await fetchDailyRecall(client, 5);
+      if (mountedRef.current && seq === recallSeqRef.current) {
+        setRecallState({ kind: "ready", data: res.cards });
       }
-      setLoading(true);
-      try {
-        const client = createApiClient();
-        const res = await fetchTriageQueue(client, {
-          readingStatus: tab,
-          limit: 50,
-        });
-        if (requestGuard.isCurrent(token, tab)) {
-          setLoadedDocuments({ view: tab, items: res.documents });
-        }
-      } catch (err) {
-        if (requestGuard.isCurrent(token, tab)) {
-          toast.error(
+    } catch (err) {
+      if (mountedRef.current && seq === recallSeqRef.current) {
+        setRecallState({
+          kind: "error",
+          message:
             err instanceof Error
               ? err.message
-              : "Could not load Documents. Check your connection.",
-          );
-        }
-      } finally {
-        setLoading((prev) =>
-          requestGuard.isCurrent(token, tab) ? false : prev,
-        );
+              : "Could not load Daily Recall queue.",
+        });
       }
-    },
-    [requestGuard],
-  );
+    }
+  }, []);
+
+  const loadHighlights = useCallback(async () => {
+    const seq = ++highlightsSeqRef.current;
+    setHighlightsState({ kind: "loading" });
+    try {
+      const client = createApiClient();
+      const res = await listHighlights(client, { limit: 6 });
+      if (mountedRef.current && seq === highlightsSeqRef.current) {
+        setHighlightsState({ kind: "ready", data: res.highlights });
+      }
+    } catch (err) {
+      if (mountedRef.current && seq === highlightsSeqRef.current) {
+        setHighlightsState({
+          kind: "error",
+          message:
+            err instanceof Error ? err.message : "Could not load Highlights.",
+        });
+      }
+    }
+  }, []);
+
+  const loadProjects = useCallback(async () => {
+    const seq = ++projectsSeqRef.current;
+    setProjectsState({ kind: "loading" });
+    try {
+      const client = createApiClient();
+      const res = await listProjects(client, { status: "active", limit: 6 });
+      if (mountedRef.current && seq === projectsSeqRef.current) {
+        setProjectsState({ kind: "ready", data: res.projects });
+      }
+    } catch (err) {
+      if (mountedRef.current && seq === projectsSeqRef.current) {
+        setProjectsState({
+          kind: "error",
+          message:
+            err instanceof Error ? err.message : "Could not load Projects.",
+        });
+      }
+    }
+  }, []);
+
+  const refreshAll = useCallback(() => {
+    void Promise.allSettled([loadRecall(), loadHighlights(), loadProjects()]);
+  }, [loadHighlights, loadProjects, loadRecall]);
 
   useEffect(() => {
-    requestGuard.setActiveView(activeTab);
-    void loadQueue(activeTab);
+    mountedRef.current = true;
+    refreshAll();
     return () => {
-      requestGuard.invalidate();
+      mountedRef.current = false;
     };
-  }, [activeTab, loadQueue, requestGuard]);
+  }, [refreshAll]);
 
-  async function handleSaveUrl(event: React.FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const trimmedUrl = urlInput.trim();
-    if (trimmedUrl.length === 0) return;
-    setSaving(true);
-    try {
-      await runWithViewRefresh(
-        requestGuard,
-        async () => {
-          const client = createApiClient();
-          await saveUrl(client, {
-            url: trimmedUrl,
-            ...(titleInput.trim().length > 0
-              ? { title: titleInput.trim() }
-              : {}),
-          });
-          setUrlInput("");
-          setTitleInput("");
-          toast.success("Link saved to Inbox.");
-        },
-        loadQueue,
-      );
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Failed to save URL.");
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  async function handleTriage(
-    documentId: string,
-    patch: { readingStatus?: TriageState; brainStatus?: BrainState },
-  ) {
-    try {
-      await runWithViewRefresh(
-        requestGuard,
-        async () => {
-          const client = createApiClient();
-          await triageDocument(client, { documentId, ...patch });
-          toast.success("Document updated.");
-        },
-        loadQueue,
-      );
-    } catch (err) {
-      toast.error(
-        err instanceof Error ? err.message : "Failed to update Document.",
-      );
-    }
-  }
-
-  async function handleRetryCache(documentId: string) {
-    setRetryingId(documentId);
-    try {
-      await runWithViewRefresh(
-        requestGuard,
-        async () => {
-          const client = createApiClient();
-          await retryDocumentCache(client, documentId);
-          toast.success("Cache retry queued.");
-        },
-        loadQueue,
-      );
-    } catch (err) {
-      toast.error(
-        err instanceof Error ? err.message : "Failed to retry cache.",
-      );
-    } finally {
-      setRetryingId((prev) => (prev === documentId ? null : prev));
-    }
-  }
+  const anyLoading =
+    recallState.kind === "loading" ||
+    highlightsState.kind === "loading" ||
+    projectsState.kind === "loading";
 
   return (
     <div className="flex flex-col gap-6">
       <header className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <h1 className="text-2xl font-semibold tracking-tight text-foreground">
-            Inbox
+            Today
           </h1>
           <p className="mt-1 text-sm text-muted-foreground">
-            Archive fleeting reads freely. Promote keepers to Evergreen to
-            enroll their Highlights into daily review.
+            Your daily review queue, recent passages, and active research
+            Projects.
           </p>
         </div>
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          onClick={() => void loadQueue(activeTab)}
-          disabled={loading}
-        >
-          <RefreshCw className="size-3.5" aria-hidden="true" />
-          <span>Refresh</span>
-        </Button>
+        <div className="flex flex-wrap items-center gap-2">
+          <Link
+            href="/inbox"
+            className={buttonVariants({ variant: "outline", size: "sm" })}
+          >
+            <Inbox className="size-3.5" aria-hidden="true" />
+            <span>Inbox</span>
+          </Link>
+          <Link
+            href="/highlights"
+            className={buttonVariants({ variant: "outline", size: "sm" })}
+          >
+            <Highlighter className="size-3.5" aria-hidden="true" />
+            <span>Save Highlight</span>
+          </Link>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={anyLoading}
+            onClick={refreshAll}
+          >
+            <RefreshCw className="size-3.5" aria-hidden="true" />
+            <span>Refresh</span>
+          </Button>
+        </div>
       </header>
 
-      <Card>
-        <CardHeader>
-          <CardTitle className="text-sm font-medium">
-            Save link for background caching
-          </CardTitle>
-        </CardHeader>
-        <CardContent>
-          <form
-            onSubmit={(event) => void handleSaveUrl(event)}
-            className="flex flex-col gap-3 sm:flex-row sm:items-end"
-          >
-            <Field className="min-w-0 flex-1">
-              <FieldLabel>URL to cache</FieldLabel>
-              <Input
-                type="url"
-                required
-                value={urlInput}
-                onValueChange={setUrlInput}
-                placeholder="https://example.com/essay-worth-reading"
-              />
-            </Field>
-            <Field className="sm:w-56">
-              <FieldLabel>Optional title</FieldLabel>
-              <Input
-                type="text"
-                value={titleInput}
-                onValueChange={setTitleInput}
-                placeholder="Optional title"
-              />
-            </Field>
-            <Button type="submit" disabled={saving}>
-              <Plus className="size-4" aria-hidden="true" />
-              <span>{saving ? "Saving..." : "Save Link"}</span>
-            </Button>
-          </form>
-        </CardContent>
-      </Card>
+      <DueRecallSection state={recallState} onRetry={() => void loadRecall()} />
 
-      <Tabs
-        value={activeTab}
-        onValueChange={(value) => {
-          if (value === "inbox" || value === "later" || value === "archived") {
-            requestGuard.setActiveView(value);
-            setLoadedDocuments((prev) => switchViewItems(prev, value));
-            setActiveTab(value);
-          }
-        }}
-      >
-        <TabsList aria-label="Reading queue views">
-          {TRIAGE_TABS.map((tab) => (
-            <TabsTab key={tab.value} value={tab.value}>
-              {tab.label}
-            </TabsTab>
-          ))}
-        </TabsList>
-
-        {TRIAGE_TABS.map((tab) => {
-          const tabDocuments = selectViewItems(loadedDocuments, tab.value);
-          return (
-            <TabsPanel key={tab.value} value={tab.value}>
-              {tabDocuments.length === 0 ? (
-                <EmptyState
-                  title={`No Documents in ${tab.label}`}
-                  description="Save a link above or import your Readwise and Kindle libraries from Import."
-                />
-              ) : (
-                <ul className="flex flex-col gap-3">
-                  {tabDocuments.map((doc) => (
-                    <li key={doc.id}>
-                      <DocumentListCard
-                        doc={doc}
-                        retrying={retryingId === doc.id}
-                        onRetryCache={(id) => void handleRetryCache(id)}
-                        onTriage={(id, patch) => void handleTriage(id, patch)}
-                      />
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </TabsPanel>
-          );
-        })}
-      </Tabs>
+      <div className="grid gap-6 lg:grid-cols-2">
+        <RecentHighlightsSection
+          state={highlightsState}
+          onRetry={() => void loadHighlights()}
+        />
+        <ActiveProjectsSection
+          state={projectsState}
+          onRetry={() => void loadProjects()}
+        />
+      </div>
     </div>
   );
 }

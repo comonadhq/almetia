@@ -31,6 +31,8 @@ import {
   useShortcutHint,
 } from "@almetia/ui";
 import {
+  FolderKanban,
+  Highlighter,
   Inbox,
   Library,
   LogOut,
@@ -41,6 +43,7 @@ import {
   Settings,
   Sparkles,
   Sun,
+  Sunrise,
   Upload,
   User,
   X,
@@ -59,8 +62,16 @@ interface NavItem {
 }
 
 const NAV_ITEMS: readonly NavItem[] = [
-  { id: "inbox", href: "/", label: "Inbox", icon: Inbox },
+  { id: "today", href: "/", label: "Today", icon: Sunrise },
+  { id: "inbox", href: "/inbox", label: "Inbox", icon: Inbox },
   { id: "library", href: "/library", label: "Library", icon: Library },
+  {
+    id: "highlights",
+    href: "/highlights",
+    label: "Highlights",
+    icon: Highlighter,
+  },
+  { id: "projects", href: "/projects", label: "Projects", icon: FolderKanban },
   { id: "review", href: "/recall", label: "Review", icon: Sparkles },
   { id: "search", href: "/brain", label: "Search", icon: Search },
   { id: "import", href: "/import", label: "Import", icon: Upload },
@@ -69,7 +80,14 @@ const NAV_ITEMS: readonly NavItem[] = [
 
 function isNavActive(pathname: string, item: NavItem): boolean {
   if (item.href === "/") {
-    return pathname === "/" || pathname.startsWith("/documents");
+    return pathname === "/";
+  }
+  if (item.href === "/inbox") {
+    return (
+      pathname === "/inbox" ||
+      pathname.startsWith("/inbox/") ||
+      pathname.startsWith("/documents")
+    );
   }
   return pathname === item.href || pathname.startsWith(`${item.href}/`);
 }
@@ -332,7 +350,7 @@ export function AppShell({
           <Command onAction={handleCommandAction}>
             <CommandInput
               aria-label="Search commands"
-              placeholder="Jump to Inbox, Library, Review, Search, Import, Settings..."
+              placeholder="Jump to Today, Inbox, Library, Highlights, Projects, Review..."
             />
             <CommandEmpty>No matching destination.</CommandEmpty>
             <CommandList>
