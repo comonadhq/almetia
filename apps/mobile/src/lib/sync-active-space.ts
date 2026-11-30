@@ -1,3 +1,4 @@
+import { Alert } from "react-native";
 import { dailyRecallWidget } from "../../widgets/daily-recall";
 import {
   DEFAULT_MOBILE_API_URL,
@@ -10,64 +11,103 @@ import {
   markMobileSpaceVerified,
 } from "./mobile-space-view";
 import {
+  type ActiveMobileSpaceSyncOptions,
+  type ActiveMobileSpaceSyncOutcome,
   getMobileSyncEpoch,
   isMobileSyncInvalidated,
-  type MobileSyncResult,
   runActiveMobileSpaceSync,
 } from "./mobile-sync";
 
-export async function syncActiveMobileSpace(): Promise<MobileSyncResult | null> {
+export function confirmPendingSpaceSwitchChanges(
+  pendingCount: number,
+): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    Alert.alert(
+      "Pending changes will be deleted",
+      `${String(pendingCount)} local change(s) from another Space have not synced yet. Wipe local data and switch Spaces?`,
+      [
+        {
+          text: "Cancel",
+          style: "cancel",
+          onPress: () => resolve(false),
+        },
+        {
+          text: "Wipe and switch",
+          style: "destructive",
+          onPress: () => resolve(true),
+        },
+      ],
+      {
+        cancelable: true,
+        onDismiss: () => resolve(false),
+      },
+    );
+  });
+}
+
+export async function syncActiveMobileSpace(
+  options?: ActiveMobileSpaceSyncOptions,
+): Promise<ActiveMobileSpaceSyncOutcome> {
   const startEpoch = getMobileSyncEpoch();
   if (isMobileSyncInvalidated(startEpoch)) {
-    return null;
+    return { ok: false, reason: "cancelled" };
   }
   const session = await getMobileSession();
   if (isMobileSyncInvalidated(startEpoch)) {
-    return null;
+    return { ok: false, reason: "cancelled" };
   }
   const userId = session?.user.id ?? null;
   const authToken = session?.access_token ?? "";
   if (authToken.length === 0) {
-    return null;
+    return { ok: false, reason: "signed_out" };
   }
   try {
-    const result = await runActiveMobileSpaceSync({
+    const outcome = await runActiveMobileSpaceSync({
       getAccessToken: async () => authToken,
       getStore: getMobileSpaceStore,
       apiBaseUrl: DEFAULT_MOBILE_API_URL,
-      switchSpace: async (nextSpaceId) => {
-        const outcome = await switchMobileSpace(nextSpaceId, {
-          force: true,
+      syncEpoch: startEpoch,
+      ...(options?.confirmPendingChanges !== undefined
+        ? { confirmPendingChanges: options.confirmPendingChanges }
+        : {}),
+      switchSpace: async (nextSpaceId, switchOptions) => {
+        const switched = await switchMobileSpace(nextSpaceId, {
           clearSessionKeys: false,
+          signal: switchOptions.signal,
+          ...(switchOptions.confirmPendingChanges !== undefined
+            ? { confirmDiscardPending: switchOptions.confirmPendingChanges }
+            : {}),
         });
-        if (outcome.status === "cancelled") {
-          return { status: "cancelled" };
+        if (switched.status === "cancelled") {
+          return { status: "cancelled", pendingCount: switched.pendingCount };
         }
-        return { status: outcome.status };
+        return { status: switched.status };
       },
       updateWidget: (props) => {
         dailyRecallWidget.updateSnapshot(props);
       },
     });
-    if (
-      result === null ||
-      result.cancelled === true ||
-      isMobileSyncInvalidated(startEpoch)
-    ) {
-      return null;
+    if (isMobileSyncInvalidated(startEpoch)) {
+      return { ok: false, reason: "cancelled" };
     }
-    if (result.requiresSignIn) {
+    if (!outcome.ok) {
+      if (outcome.reason === "pending_space_switch_confirmation") {
+        markMobileSpaceBlocked("switch_cancelled");
+      }
+      return outcome;
+    }
+    if (outcome.result.requiresSignIn) {
       markMobileSpaceBlocked("auth_required");
-      return result;
+      return outcome;
     }
-    if (userId !== null && result.spaceId !== undefined) {
+    if (userId !== null && outcome.result.spaceId !== undefined) {
       markMobileSpaceVerified({
         userId,
-        spaceId: result.spaceId,
+        spaceId: outcome.result.spaceId,
         syncEpoch: startEpoch,
       });
     }
-    return result;
+    return outcome;
   } catch (error) {
     if (!isMobileSyncInvalidated(startEpoch)) {
       markMobileSpaceBlocked("lookup_failed");

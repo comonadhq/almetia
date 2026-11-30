@@ -23,7 +23,10 @@ import {
   refreshLibraryView,
   subscribeMobileSpaceView,
 } from "@/lib/mobile-space-view";
-import { syncActiveMobileSpace } from "@/lib/sync-active-space";
+import {
+  confirmPendingSpaceSwitchChanges,
+  syncActiveMobileSpace,
+} from "@/lib/sync-active-space";
 
 export default function LibraryScreen() {
   const { session, userEmail } = useMobileAuth();
@@ -63,7 +66,10 @@ export default function LibraryScreen() {
       const outcome = await refreshLibraryView({
         sessionUserId: activeUserId,
         getStore: getMobileSpaceStore,
-        sync: syncActiveMobileSpace,
+        sync: () =>
+          syncActiveMobileSpace({
+            confirmPendingChanges: confirmPendingSpaceSwitchChanges,
+          }),
       });
       if (sessionUserIdRef.current !== activeUserId) {
         setDocs([]);
@@ -93,7 +99,10 @@ export default function LibraryScreen() {
           const outcome = await refreshLibraryView({
             sessionUserId: activeUserId,
             getStore: getMobileSpaceStore,
-            sync: syncActiveMobileSpace,
+            sync: () =>
+              syncActiveMobileSpace({
+                confirmPendingChanges: confirmPendingSpaceSwitchChanges,
+              }),
           });
           if (sessionUserIdRef.current !== activeUserId) {
             setDocs([]);

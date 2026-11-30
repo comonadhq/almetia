@@ -17,7 +17,10 @@ import {
   signInWithMobileGoogle,
   verifyMobileEmailOtp,
 } from "@/lib/auth/supabase";
-import { syncActiveMobileSpace } from "@/lib/sync-active-space";
+import {
+  confirmPendingSpaceSwitchChanges,
+  syncActiveMobileSpace,
+} from "@/lib/sync-active-space";
 
 export default function MobileLoginScreen() {
   const router = useRouter();
@@ -30,7 +33,9 @@ export default function MobileLoginScreen() {
   const [notice, setNotice] = useState<string | null>(null);
 
   async function runInitialSync() {
-    return syncActiveMobileSpace();
+    return syncActiveMobileSpace({
+      confirmPendingChanges: confirmPendingSpaceSwitchChanges,
+    });
   }
 
   async function handleGoogle() {
@@ -40,7 +45,16 @@ export default function MobileLoginScreen() {
     try {
       const session = await signInWithMobileGoogle();
       if (session !== null) {
-        await runInitialSync();
+        const outcome = await runInitialSync();
+        if (
+          !outcome.ok &&
+          outcome.reason === "pending_space_switch_confirmation"
+        ) {
+          setError(
+            `Space switch cancelled. ${String(outcome.pendingCount)} local change(s) remain on this device.`,
+          );
+          return;
+        }
         router.back();
       }
     } catch (err) {
@@ -71,7 +85,16 @@ export default function MobileLoginScreen() {
     setNotice(null);
     try {
       await verifyMobileEmailOtp(email, code);
-      await runInitialSync();
+      const outcome = await runInitialSync();
+      if (
+        !outcome.ok &&
+        outcome.reason === "pending_space_switch_confirmation"
+      ) {
+        setError(
+          `Space switch cancelled. ${String(outcome.pendingCount)} local change(s) remain on this device.`,
+        );
+        return;
+      }
       router.back();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Invalid code");
@@ -85,8 +108,26 @@ export default function MobileLoginScreen() {
     setError(null);
     setNotice(null);
     try {
-      const result = await runInitialSync();
-      if (result?.requiresSignIn) {
+      const outcome = await runInitialSync();
+      if (!outcome.ok) {
+        switch (outcome.reason) {
+          case "pending_space_switch_confirmation":
+            setError(
+              `Space switch cancelled. ${String(outcome.pendingCount)} local change(s) remain on this device.`,
+            );
+            return;
+          case "signed_out":
+            setError("Sign in to sync your Space.");
+            return;
+          case "cancelled":
+            return;
+          default: {
+            const unhandled: never = outcome;
+            return unhandled;
+          }
+        }
+      }
+      if (outcome.result.requiresSignIn) {
         setError("Sign in to sync your Space.");
       } else {
         setNotice("Synced with Almetia.");

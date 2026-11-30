@@ -231,6 +231,7 @@ export interface SignOutMobileOptions {
 
 export interface SwitchMobileSpaceOptions extends SignOutMobileOptions {
   readonly clearSessionKeys?: boolean;
+  readonly signal?: AbortSignal;
 }
 
 export async function wipeMobileLocalData(): Promise<void> {
@@ -284,5 +285,6 @@ export async function switchMobileSpace(
       ? { confirmDiscardPending: options.confirmDiscardPending }
       : {}),
     ...(options?.force !== undefined ? { force: options.force } : {}),
+    ...(options?.signal !== undefined ? { signal: options.signal } : {}),
   });
 }

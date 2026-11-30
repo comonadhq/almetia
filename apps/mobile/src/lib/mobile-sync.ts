@@ -59,7 +59,7 @@ const EMPTY_SYNC_STATS: SyncCursorState = {
 export type MobileSyncSpaceSwitchResult =
   | { readonly status: "unchanged"; readonly store: LocalSpaceStore }
   | { readonly status: "switched"; readonly store: LocalSpaceStore }
-  | { readonly status: "cancelled" };
+  | { readonly status: "cancelled"; readonly pendingCount?: number };
 
 export type MobileSyncStoreSource =
   | {
@@ -80,6 +80,10 @@ export type MobileSyncOptions = MobileSyncStoreSource & {
   readonly limit?: number;
   readonly maxPages?: number;
   readonly syncEpoch?: number;
+  readonly confirmPendingChanges?: (
+    pendingCount: number,
+  ) => Promise<boolean> | boolean;
+  readonly forceSpaceSwitch?: boolean;
   readonly switchSpace?: (
     nextSpaceId: string,
     context: { readonly signal: AbortSignal },
@@ -95,6 +99,7 @@ export interface MobileSyncResult {
   readonly queuedCount: number;
   readonly requiresSignIn: boolean;
   readonly cancelled?: true;
+  readonly pendingSpaceSwitchCount?: number;
   readonly spaceId?: string;
   readonly stats: SyncCursorState;
   readonly widgetProps: DailyRecallWidgetProps;
@@ -106,6 +111,7 @@ export interface MobilePullResult {
   readonly pagesPulled: number;
   readonly requiresSignIn: boolean;
   readonly cancelled?: true;
+  readonly pendingSpaceSwitchCount?: number;
 }
 
 export function queueOfflineHighlight(
@@ -166,25 +172,35 @@ function resolveOptionsStore(options: MobileSyncStoreSource): LocalSpaceStore {
   return options.store !== undefined ? options.store : options.getStore();
 }
 
-function createCancelledMobileSyncResult(): MobileSyncResult {
+function createCancelledMobileSyncResult(
+  pendingSpaceSwitchCount?: number,
+): MobileSyncResult {
   return {
     flushedCount: 0,
     failedCount: 0,
     queuedCount: 0,
     requiresSignIn: false,
     cancelled: true,
+    ...(pendingSpaceSwitchCount !== undefined
+      ? { pendingSpaceSwitchCount }
+      : {}),
     stats: EMPTY_SYNC_STATS,
     widgetProps: SIGNED_OUT_DAILY_RECALL_WIDGET_PROPS,
   };
 }
 
-function createCancelledMobilePullResult(): MobilePullResult {
+function createCancelledMobilePullResult(
+  pendingSpaceSwitchCount?: number,
+): MobilePullResult {
   return {
     stats: EMPTY_SYNC_STATS,
     widgetProps: SIGNED_OUT_DAILY_RECALL_WIDGET_PROPS,
     pagesPulled: 0,
     requiresSignIn: false,
     cancelled: true,
+    ...(pendingSpaceSwitchCount !== undefined
+      ? { pendingSpaceSwitchCount }
+      : {}),
   };
 }
 
@@ -238,7 +254,8 @@ type PreparedMobileSpace =
       readonly spaceId: string;
       readonly store: LocalSpaceStore;
     }
-  | { readonly kind: "auth_required" };
+  | { readonly kind: "auth_required" }
+  | { readonly kind: "pending_confirmation"; readonly pendingCount: number };
 
 async function prepareMobileSyncSpace(
   options: MobileSyncOptions,
@@ -254,7 +271,10 @@ async function prepareMobileSyncSpace(
     const switched = await options.switchSpace(resolved.spaceId, { signal });
     assertSyncValid(epoch, signal);
     if (switched.status === "cancelled") {
-      throw new Error("Mobile Space switch was cancelled");
+      return {
+        kind: "pending_confirmation",
+        pendingCount: switched.pendingCount ?? 0,
+      };
     }
     return {
       kind: "ready",
@@ -267,15 +287,22 @@ async function prepareMobileSyncSpace(
   const outcome = await performMobileSpaceSwitch({
     store,
     nextSpaceId: resolved.spaceId,
-    force: true,
     clearSessionKeys: false,
+    signal,
+    ...(options.forceSpaceSwitch === true ? { force: true } : {}),
+    ...(options.confirmPendingChanges !== undefined
+      ? { confirmDiscardPending: options.confirmPendingChanges }
+      : {}),
     ...(options.resetWidget !== undefined
       ? { resetWidget: options.resetWidget }
       : {}),
   });
   assertSyncValid(epoch, signal);
   if (outcome.status === "cancelled") {
-    throw new Error("Mobile Space switch was cancelled");
+    return {
+      kind: "pending_confirmation",
+      pendingCount: outcome.pendingCount,
+    };
   }
   return {
     kind: "ready",
@@ -310,6 +337,9 @@ async function syncMobileSpaceUnlocked(
 ): Promise<MobileSyncResult> {
   const prepared = await prepareMobileSyncSpace(options, epoch, signal);
   assertSyncValid(epoch, signal);
+  if (prepared.kind === "pending_confirmation") {
+    return createCancelledMobileSyncResult(prepared.pendingCount);
+  }
   if (prepared.kind === "auth_required") {
     if (options.store === undefined) {
       return {
@@ -382,6 +412,9 @@ export async function flushOutbox(
       return await runWithMobileSyncAbort(epoch, async (signal) => {
         const prepared = await prepareMobileSyncSpace(options, epoch, signal);
         assertSyncValid(epoch, signal);
+        if (prepared.kind === "pending_confirmation") {
+          return createCancelledOutboxReport();
+        }
         if (prepared.kind === "auth_required") {
           return {
             flushedCount: 0,
@@ -426,6 +459,9 @@ export async function pullMobileDelta(
       return await runWithMobileSyncAbort(epoch, async (signal) => {
         const prepared = await prepareMobileSyncSpace(options, epoch, signal);
         assertSyncValid(epoch, signal);
+        if (prepared.kind === "pending_confirmation") {
+          return createCancelledMobilePullResult(prepared.pendingCount);
+        }
         if (prepared.kind === "auth_required") {
           if (options.store === undefined) {
             return {
@@ -484,33 +520,70 @@ export async function syncMobileSpace(
   });
 }
 
+export interface ActiveMobileSpaceSyncOptions {
+  readonly confirmPendingChanges?: (
+    pendingCount: number,
+  ) => Promise<boolean> | boolean;
+}
+
+export type ActiveMobileSpaceSyncOutcome =
+  | {
+      readonly ok: true;
+      readonly result: MobileSyncResult;
+    }
+  | {
+      readonly ok: false;
+      readonly reason: "signed_out";
+    }
+  | {
+      readonly ok: false;
+      readonly reason: "cancelled";
+    }
+  | {
+      readonly ok: false;
+      readonly reason: "pending_space_switch_confirmation";
+      readonly pendingCount: number;
+    };
+
 export interface ActiveMobileSpaceSyncDependencies {
   readonly getAccessToken: () => Promise<string>;
   readonly getStore: () => LocalSpaceStore;
   readonly apiBaseUrl: string;
   readonly switchSpace: (
     nextSpaceId: string,
-    signal: AbortSignal,
+    options: {
+      readonly confirmPendingChanges?: (
+        pendingCount: number,
+      ) => Promise<boolean> | boolean;
+      readonly signal: AbortSignal;
+    },
   ) => Promise<
     | { readonly status: "unchanged" }
     | { readonly status: "switched" }
-    | { readonly status: "cancelled" }
+    | { readonly status: "cancelled"; readonly pendingCount: number }
   >;
   readonly updateWidget: (props: DailyRecallWidgetProps) => void;
   readonly fetchFn?: SyncFetch;
   readonly nowIso?: string;
+  readonly syncEpoch?: number;
+  readonly confirmPendingChanges?: (
+    pendingCount: number,
+  ) => Promise<boolean> | boolean;
 }
 
 export async function runActiveMobileSpaceSync(
   deps: ActiveMobileSpaceSyncDependencies,
-): Promise<MobileSyncResult | null> {
-  const epoch = getMobileSyncEpoch();
+): Promise<ActiveMobileSpaceSyncOutcome> {
+  const epoch = deps.syncEpoch ?? getMobileSyncEpoch();
   if (isMobileSyncInvalidated(epoch)) {
-    return null;
+    return { ok: false, reason: "cancelled" };
   }
   const authToken = await deps.getAccessToken();
-  if (isMobileSyncInvalidated(epoch) || authToken.length === 0) {
-    return null;
+  if (isMobileSyncInvalidated(epoch)) {
+    return { ok: false, reason: "cancelled" };
+  }
+  if (authToken.length === 0) {
+    return { ok: false, reason: "signed_out" };
   }
   const result = await syncMobileSpace({
     getStore: deps.getStore,
@@ -523,12 +596,17 @@ export async function runActiveMobileSpaceSync(
       if (isMobileSyncInvalidated(epoch) || signal.aborted) {
         throw new MobileSyncAbortedError();
       }
-      const outcome = await deps.switchSpace(nextSpaceId, signal);
+      const outcome = await deps.switchSpace(nextSpaceId, {
+        signal,
+        ...(deps.confirmPendingChanges !== undefined
+          ? { confirmPendingChanges: deps.confirmPendingChanges }
+          : {}),
+      });
       if (isMobileSyncInvalidated(epoch) || signal.aborted) {
         throw new MobileSyncAbortedError();
       }
       if (outcome.status === "cancelled") {
-        return { status: "cancelled" };
+        return { status: "cancelled", pendingCount: outcome.pendingCount };
       }
       return {
         status: outcome.status,
@@ -536,11 +614,21 @@ export async function runActiveMobileSpaceSync(
       };
     },
   });
-  if (result.cancelled === true || isMobileSyncInvalidated(epoch)) {
-    return null;
+  if (isMobileSyncInvalidated(epoch)) {
+    return { ok: false, reason: "cancelled" };
+  }
+  if (result.pendingSpaceSwitchCount !== undefined) {
+    return {
+      ok: false,
+      reason: "pending_space_switch_confirmation",
+      pendingCount: result.pendingSpaceSwitchCount,
+    };
+  }
+  if (result.cancelled === true) {
+    return { ok: false, reason: "cancelled" };
   }
   if (!result.requiresSignIn) {
     deps.updateWidget(result.widgetProps);
   }
-  return result;
+  return { ok: true, result };
 }

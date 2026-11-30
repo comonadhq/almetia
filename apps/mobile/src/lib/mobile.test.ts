@@ -548,6 +548,7 @@ describe("@almetia/mobile offline sync, share capture, and widget props", () => 
       apiBaseUrl: "http://api.local",
       authToken: "jwt-b",
       nowIso: "2026-11-30T01:05:00.000Z",
+      confirmPendingChanges: () => true,
       fetchFn: async (url, init) => {
         if (url.endsWith("/v1/space/me")) {
           expect(init?.headers).toMatchObject({
@@ -994,8 +995,8 @@ describe("@almetia/mobile offline sync, share capture, and widget props", () => 
     );
     const [res1, res2] = await Promise.all([activeSync1, activeSync2]);
 
-    expect(res1).toBeNull();
-    expect(res2).toBeNull();
+    expect(res1).toEqual({ ok: false, reason: "cancelled" });
+    expect(res2).toEqual({ ok: false, reason: "cancelled" });
     expect(activeGetStoreCalls).toBe(0);
     expect(activeWidgetWrites).toBe(0);
     expect(activeFetchCalls).toBe(1);
@@ -1115,6 +1116,7 @@ describe("@almetia/mobile offline sync, share capture, and widget props", () => 
       apiBaseUrl: "http://api.local",
       authToken: "jwt-b",
       nowIso: "2026-11-30T10:00:00.000Z",
+      confirmPendingChanges: () => true,
       fetchFn: async (url) => {
         if (url.endsWith("/v1/space/me")) {
           return new Response(JSON.stringify({ id: "space-b" }), {
@@ -1145,6 +1147,192 @@ describe("@almetia/mobile offline sync, share capture, and widget props", () => 
     expect(syncRes.flushedCount).toBe(0);
     expect(sentSaveUrls).toEqual([]);
     expect(store.getActiveSpaceId()).toBe("space-b");
+    expect(store.listOutbox()).toEqual([]);
+
+    store.close();
+  });
+
+  test("defers background Space switch with pending changes and requires foreground confirmation before wiping Space A", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceId("space-a");
+    store.applyDelta({
+      cursorXid: 45,
+      cursorSeq: 2,
+      nextCursor: { xid: 45, seq: 2 },
+      hasMore: false,
+      documents: [
+        {
+          id: "doc-d5-a",
+          spaceId: "space-a",
+          kind: "web",
+          title: "Space A Cached Doc",
+          author: null,
+          canonicalUrl: null,
+          readingStatus: "inbox",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 2,
+          syncXid: 45,
+          updatedAt: "2026-11-30T00:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+    });
+    store.enqueueOutbox(
+      "pending-d5-a",
+      "save_url",
+      { url: "https://almetia.com/unsynced-a" },
+      { spaceId: "space-a", createdAtIso: "2026-11-30T00:01:00.000Z" },
+    );
+
+    const postedUrls: string[] = [];
+    const pullUrls: string[] = [];
+    const spaceBFetch = async (url: string): Promise<Response> => {
+      if (url.endsWith("/v1/space/me")) {
+        return new Response(JSON.stringify({ id: "space-b" }), { status: 200 });
+      }
+      if (url.includes("/v1/documents/save-url")) {
+        postedUrls.push(url);
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (url.includes("/v1/sync/pull")) {
+        pullUrls.push(url);
+        return new Response(
+          JSON.stringify({
+            cursorXid: 50,
+            cursorSeq: 1,
+            nextCursor: { xid: 50, seq: 1 },
+            hasMore: false,
+            documents: [
+              {
+                id: "doc-d5-b",
+                spaceId: "space-b",
+                kind: "web",
+                title: "Space B Doc",
+                author: null,
+                canonicalUrl: null,
+                readingStatus: "inbox",
+                brainStatus: "none",
+                fetchStatus: "ready",
+                readingProgress: 0,
+                syncSeq: 1,
+                syncXid: 50,
+                updatedAt: "2026-11-30T01:00:00.000Z",
+                deletedAt: null,
+              },
+            ],
+            snapshots: [],
+            highlights: [],
+            recallCards: [],
+            notes: [],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response("unexpected", { status: 404 });
+    };
+
+    const bgResult = await syncMobileSpace({
+      store,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-b",
+      nowIso: "2026-11-30T02:00:00.000Z",
+      fetchFn: spaceBFetch,
+    });
+
+    expect(bgResult.cancelled).toBe(true);
+    expect(bgResult.pendingSpaceSwitchCount).toBe(1);
+    expect(postedUrls).toEqual([]);
+    expect(pullUrls).toEqual([]);
+    expect(store.getActiveSpaceId()).toBe("space-a");
+    expect(store.listDocuments().map((d) => d.id)).toEqual(["doc-d5-a"]);
+    expect(store.listOutbox().map((item) => item.id)).toEqual(["pending-d5-a"]);
+
+    let widgetUpdates = 0;
+    const runWithSwitch = (
+      confirmPendingChanges?: (
+        pendingCount: number,
+      ) => Promise<boolean> | boolean,
+    ) =>
+      runActiveMobileSpaceSync({
+        getAccessToken: async () => "jwt-b",
+        getStore: () => store,
+        apiBaseUrl: "http://api.local",
+        nowIso: "2026-11-30T02:00:00.000Z",
+        fetchFn: spaceBFetch,
+        ...(confirmPendingChanges !== undefined
+          ? { confirmPendingChanges }
+          : {}),
+        switchSpace: async (nextSpaceId, switchOptions) => {
+          const outcome = await performMobileSpaceSwitch({
+            store,
+            nextSpaceId,
+            clearSessionKeys: false,
+            signal: switchOptions.signal,
+            ...(switchOptions.confirmPendingChanges !== undefined
+              ? { confirmDiscardPending: switchOptions.confirmPendingChanges }
+              : {}),
+          });
+          if (outcome.status === "cancelled") {
+            return { status: "cancelled", pendingCount: outcome.pendingCount };
+          }
+          return { status: outcome.status };
+        },
+        updateWidget: () => {
+          widgetUpdates += 1;
+        },
+      });
+
+    const bgActiveOutcome = await runWithSwitch();
+    expect(bgActiveOutcome).toEqual({
+      ok: false,
+      reason: "pending_space_switch_confirmation",
+      pendingCount: 1,
+    });
+    expect(postedUrls).toEqual([]);
+    expect(pullUrls).toEqual([]);
+    expect(widgetUpdates).toBe(0);
+    expect(store.getActiveSpaceId()).toBe("space-a");
+    expect(store.listOutbox().map((item) => item.id)).toEqual(["pending-d5-a"]);
+
+    const seenPendingCounts: number[] = [];
+    const fgCancelledOutcome = await runWithSwitch((count) => {
+      seenPendingCounts.push(count);
+      return false;
+    });
+    expect(seenPendingCounts).toEqual([1]);
+    expect(fgCancelledOutcome).toEqual({
+      ok: false,
+      reason: "pending_space_switch_confirmation",
+      pendingCount: 1,
+    });
+    expect(postedUrls).toEqual([]);
+    expect(pullUrls).toEqual([]);
+    expect(widgetUpdates).toBe(0);
+    expect(store.getActiveSpaceId()).toBe("space-a");
+    expect(store.listDocuments().map((d) => d.id)).toEqual(["doc-d5-a"]);
+    expect(store.listOutbox().map((item) => item.id)).toEqual(["pending-d5-a"]);
+
+    const fgConfirmedOutcome = await runWithSwitch((count) => {
+      seenPendingCounts.push(count);
+      return true;
+    });
+    expect(seenPendingCounts).toEqual([1, 1]);
+    expect(fgConfirmedOutcome.ok).toBe(true);
+    expect(postedUrls).toEqual([]);
+    expect(pullUrls).toEqual([
+      "http://api.local/v1/sync/pull?sinceXid=0&sinceSeq=0&limit=200",
+    ]);
+    expect(widgetUpdates).toBe(1);
+    expect(store.getActiveSpaceId()).toBe("space-b");
+    expect(store.listDocuments().map((d) => d.id)).toEqual(["doc-d5-b"]);
     expect(store.listOutbox()).toEqual([]);
 
     store.close();

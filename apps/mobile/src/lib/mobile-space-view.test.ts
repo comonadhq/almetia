@@ -120,8 +120,9 @@ describe("@almetia/mobile Library and Daily Recall Space isolation", () => {
     const outcome401 = await refreshLibraryView({
       sessionUserId: "user-b",
       getStore: () => store,
-      sync: () =>
-        syncMobileSpace({
+      sync: async () => ({
+        ok: true,
+        result: await syncMobileSpace({
           store,
           apiBaseUrl: "http://api.local",
           authToken: "expired-b",
@@ -130,6 +131,7 @@ describe("@almetia/mobile Library and Daily Recall Space isolation", () => {
               status: 401,
             }),
         }),
+      }),
     });
     expect(outcome401.verified).toBe(false);
     expect(outcome401.docs).toEqual([]);
@@ -145,13 +147,15 @@ describe("@almetia/mobile Library and Daily Recall Space isolation", () => {
     const outcome500 = await refreshLibraryView({
       sessionUserId: "user-b",
       getStore: () => store,
-      sync: () =>
-        syncMobileSpace({
+      sync: async () => ({
+        ok: true,
+        result: await syncMobileSpace({
           store,
           apiBaseUrl: "http://api.local",
           authToken: "jwt-b",
           fetchFn: async () => new Response("upstream down", { status: 500 }),
         }),
+      }),
     });
     expect(outcome500.verified).toBe(false);
     expect(outcome500.docs).toEqual([]);
@@ -165,15 +169,31 @@ describe("@almetia/mobile Library and Daily Recall Space isolation", () => {
     });
     expect(recallAfterFailedLookup).toEqual([]);
 
+    const outcomeCancelledSwitch = await refreshLibraryView({
+      sessionUserId: "user-b",
+      getStore: () => store,
+      sync: async () => ({
+        ok: false,
+        reason: "pending_space_switch_confirmation",
+        pendingCount: 1,
+      }),
+    });
+    expect(outcomeCancelledSwitch.verified).toBe(false);
+    expect(outcomeCancelledSwitch.docs).toEqual([]);
+    expect(outcomeCancelledSwitch.failedItems).toEqual([]);
+    expect(outcomeCancelledSwitch.syncError).toContain("1 pending change");
+
     const outcomeB = await refreshLibraryView({
       sessionUserId: "user-b",
       getStore: () => store,
-      sync: () =>
-        syncMobileSpace({
+      sync: async () => ({
+        ok: true,
+        result: await syncMobileSpace({
           store,
           apiBaseUrl: "http://api.local",
           authToken: "jwt-b",
           nowIso: "2026-11-30T01:00:00.000Z",
+          confirmPendingChanges: () => true,
           fetchFn: async (url) => {
             if (url.endsWith("/v1/space/me")) {
               return new Response(JSON.stringify({ id: "space-b" }), {
@@ -213,6 +233,7 @@ describe("@almetia/mobile Library and Daily Recall Space isolation", () => {
             );
           },
         }),
+      }),
     });
     expect(outcomeB.verified).toBe(true);
     expect(outcomeB.docs.map((d) => d.title)).toEqual(["User B Doc"]);

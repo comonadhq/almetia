@@ -490,23 +490,37 @@ describe("Almetia B02 pilot-m1 sync journey", () => {
     expect(store.getOutboxItem("e2e-a-0")).toBeNull();
 
     const sentForB: string[] = [];
+    const fetchForB = async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/v1/space/me")) {
+        return new Response(JSON.stringify({ id: spaceBId }), {
+          status: 200,
+        });
+      }
+      if (typeof init?.body === "string") {
+        const parsed = UrlBodySchema.parse(JSON.parse(init.body));
+        if (parsed.url !== undefined) sentForB.push(parsed.url);
+      }
+      return new Response("{}", { status: 200 });
+    };
+
+    const deferredFlushB = await flushOutbox({
+      store,
+      apiBaseUrl: "http://api.local",
+      authToken: jwtB,
+      nowIso,
+      fetchFn: fetchForB,
+    });
+    expect(sentForB).toEqual([]);
+    expect(deferredFlushB.flushedCount).toBe(0);
+    expect(store.getActiveSpaceId()).toBe(spaceAId);
+
     const flushB = await flushOutbox({
       store,
       apiBaseUrl: "http://api.local",
       authToken: jwtB,
       nowIso,
-      fetchFn: async (url, init) => {
-        if (url.endsWith("/v1/space/me")) {
-          return new Response(JSON.stringify({ id: spaceBId }), {
-            status: 200,
-          });
-        }
-        if (typeof init?.body === "string") {
-          const parsed = UrlBodySchema.parse(JSON.parse(init.body));
-          if (parsed.url !== undefined) sentForB.push(parsed.url);
-        }
-        return new Response("{}", { status: 200 });
-      },
+      confirmPendingChanges: () => true,
+      fetchFn: fetchForB,
     });
     expect(sentForB).toEqual([]);
     expect(flushB.flushedCount).toBe(0);

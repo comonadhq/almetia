@@ -3,7 +3,7 @@ import {
   type FailedOutboxEntry,
   listFailedOutboxEntries,
 } from "./failed-outbox";
-import type { MobileSyncResult } from "./mobile-sync";
+import type { ActiveMobileSpaceSyncOutcome } from "./mobile-sync";
 import {
   getMobileSyncEpoch,
   isMobileSyncInvalidated,
@@ -144,15 +144,15 @@ export function readVerifiedLibraryView(params: {
 export async function refreshLibraryView(params: {
   readonly sessionUserId: string | null;
   readonly getStore: () => LocalSpaceStore;
-  readonly sync: () => Promise<MobileSyncResult | null>;
+  readonly sync: () => Promise<ActiveMobileSpaceSyncOutcome>;
 }): Promise<LibraryRefreshOutcome> {
   if (params.sessionUserId === null) {
     return { docs: [], failedItems: [], syncError: null, verified: false };
   }
   const startEpoch = getMobileSyncEpoch();
-  let result: MobileSyncResult | null;
+  let outcome: ActiveMobileSpaceSyncOutcome;
   try {
-    result = await params.sync();
+    outcome = await params.sync();
   } catch (err) {
     markMobileSpaceBlocked("lookup_failed");
     return {
@@ -162,11 +162,30 @@ export async function refreshLibraryView(params: {
       verified: false,
     };
   }
-  if (
-    isMobileSyncInvalidated(startEpoch) ||
-    result === null ||
-    result.cancelled === true
-  ) {
+  if (isMobileSyncInvalidated(startEpoch)) {
+    return { docs: [], failedItems: [], syncError: null, verified: false };
+  }
+  if (!outcome.ok) {
+    switch (outcome.reason) {
+      case "pending_space_switch_confirmation":
+        markMobileSpaceBlocked("switch_cancelled");
+        return {
+          docs: [],
+          failedItems: [],
+          syncError: `Space switch cancelled. Pull to refresh to confirm wiping ${String(outcome.pendingCount)} pending change(s).`,
+          verified: false,
+        };
+      case "signed_out":
+      case "cancelled":
+        return { docs: [], failedItems: [], syncError: null, verified: false };
+      default: {
+        const unhandled: never = outcome;
+        return unhandled;
+      }
+    }
+  }
+  const result = outcome.result;
+  if (result.cancelled === true) {
     return { docs: [], failedItems: [], syncError: null, verified: false };
   }
   if (result.requiresSignIn) {

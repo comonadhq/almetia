@@ -1,7 +1,9 @@
 import { type LocalSpaceStore, wipe } from "@almetia/sqlite-sync";
 import type { Session } from "@supabase/supabase-js";
 import {
+  MobileSyncAbortedError,
   notifyMobileLocalDataCleared,
+  raceMobileSyncWithAbort,
   withMobileSyncSuspended,
 } from "../sync-lifecycle";
 import type { MobileAuthStorage } from "./secure-storage";
@@ -211,6 +213,7 @@ export interface MobileSpaceSwitchParams {
     pendingCount: number,
   ) => Promise<boolean> | boolean;
   readonly force?: boolean;
+  readonly signal?: AbortSignal;
 }
 
 export type MobileSpaceSwitchResult =
@@ -267,10 +270,22 @@ export async function performMobileSpaceSwitch(
 
   const pendingCount = params.store.countPendingOutbox();
   if (pendingCount > 0 && params.force !== true) {
-    const confirmed =
-      params.confirmDiscardPending !== undefined
-        ? await params.confirmDiscardPending(pendingCount)
-        : false;
+    if (params.signal?.aborted) {
+      throw new MobileSyncAbortedError();
+    }
+    let confirmed = false;
+    if (params.confirmDiscardPending !== undefined) {
+      const confirmationPromise = Promise.resolve(
+        params.confirmDiscardPending(pendingCount),
+      );
+      confirmed =
+        params.signal !== undefined
+          ? await raceMobileSyncWithAbort(confirmationPromise, params.signal)
+          : await confirmationPromise;
+    }
+    if (params.signal?.aborted) {
+      throw new MobileSyncAbortedError();
+    }
     if (!confirmed) {
       return {
         status: "cancelled",
@@ -278,6 +293,10 @@ export async function performMobileSpaceSwitch(
         warned: true,
       };
     }
+  }
+
+  if (params.signal?.aborted) {
+    throw new MobileSyncAbortedError();
   }
 
   try {
