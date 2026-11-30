@@ -17,7 +17,7 @@ import {
   executePurgeCompletedCapturePayloads,
 } from "@almetia/tasks/captures";
 import { executeCacheDocumentUrl } from "@almetia/tasks/documents";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import { Layer } from "effect";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { z } from "zod";
@@ -2111,5 +2111,84 @@ describe("pilot-m3 B08 Capture Events end-to-end journey", () => {
     expect(second.highlight.id).not.toBe(first.highlight.id);
     expect(second.highlight.text).toBe(textA);
     expect(second.captureEventId).not.toBe(first.captureEventId);
+  });
+
+  test("stops keyed saveUrl retry with 409 when its Document was deleted while unkeyed saveUrl creates a fresh Document", async () => {
+    const authHeaders = {
+      "content-type": "application/json",
+      authorization: `Bearer ${jwtA}`,
+    };
+    const uniq = Date.now();
+    const url = `https://example.com/deleted-save-url-${uniq}`;
+    const key = `save-url-deleted-${uniq}`;
+
+    const firstRes = await app.request("/v1/documents/save-url", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        url,
+        title: "Original URL Doc",
+        idempotencyKey: key,
+      }),
+    });
+    expect(firstRes.status).toBe(200);
+    const first = SaveUrlResponseSchema.parse(await firstRes.json());
+
+    await spaceDb.client`
+      update public.capture_events
+         set state = 'completed',
+             completed_at = now(),
+             claim_token = null,
+             lease_expires_at = null
+       where id = ${first.captureEventId}::uuid
+    `;
+
+    const deleteRes = await app.request(
+      `/v1/documents?documentId=${encodeURIComponent(first.document.id)}`,
+      {
+        method: "DELETE",
+        headers: { authorization: `Bearer ${jwtA}` },
+      },
+    );
+    expect(deleteRes.status).toBe(200);
+
+    const retryKeyedRes = await app.request("/v1/documents/save-url", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        url,
+        title: "Original URL Doc",
+        idempotencyKey: key,
+      }),
+    });
+    expect(retryKeyedRes.status).toBe(409);
+
+    const activeAfterKeyedRetry = await spaceDb.db
+      .select({ id: documents.id })
+      .from(documents)
+      .where(
+        and(
+          eq(documents.spaceId, spaceAId),
+          eq(documents.canonicalUrl, url),
+          isNull(documents.deletedAt),
+        ),
+      );
+    expect(activeAfterKeyedRetry).toHaveLength(0);
+
+    const freshUnkeyedRes = await app.request("/v1/documents/save-url", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        url,
+        title: "Re-saved URL Doc",
+      }),
+    });
+    expect(freshUnkeyedRes.status).toBe(200);
+    const fresh = SaveUrlResponseSchema.extend({
+      deduplicated: z.boolean(),
+    }).parse(await freshUnkeyedRes.json());
+    expect(fresh.document.id).not.toBe(first.document.id);
+    expect(fresh.captureEventId).not.toBe(first.captureEventId);
+    expect(fresh.deduplicated).toBe(false);
   });
 });

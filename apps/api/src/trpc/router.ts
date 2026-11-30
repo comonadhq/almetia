@@ -77,6 +77,7 @@ import {
 import {
   attachDocumentToProject,
   discardSpaceCaptureEvent,
+  getCapturedDocumentById,
   getCapturedHighlightById,
   getCapturedNoteById,
   getSpaceCaptureEvent,
@@ -1213,20 +1214,21 @@ export const appRouter = createTRPCRouter({
           userId: ctx.principal.userId,
           spaceId: ctx.principal.spaceId,
         };
+        const capturePayload = {
+          kind: "web_clip",
+          url: canonicalUrl,
+          title: input.title ?? null,
+          readingStatus: input.readingStatus,
+          tags: input.tags,
+          requestedProjectId: input.projectId ?? null,
+          fallbackToInbox: input.fallbackToInbox,
+        };
         const recorded = await recordCaptureEvent(ctx.spaceDb, actor, {
           provider: "web_clip",
           idempotencyKey: input.idempotencyKey ?? "",
           destinationProjectId: input.projectId ?? null,
           fallbackToInbox: input.fallbackToInbox,
-          payload: {
-            kind: "web_clip",
-            url: canonicalUrl,
-            title: input.title ?? null,
-            readingStatus: input.readingStatus,
-            tags: input.tags,
-            requestedProjectId: input.projectId ?? null,
-            fallbackToInbox: input.fallbackToInbox,
-          },
+          payload: capturePayload,
         });
         if (recorded.kind === "payload_conflict") {
           throw new TRPCError({
@@ -1241,27 +1243,82 @@ export const appRouter = createTRPCRouter({
           });
         }
 
-        const activeCapture = await reclaimExistingFailedCapture(
+        let activeCapture = await reclaimExistingFailedCapture(
           ctx.spaceDb,
           actor,
           recorded,
         );
 
-        const resolvedProjectId =
-          activeCapture.kind === "claimed"
-            ? activeCapture.destinationProjectId
-            : activeCapture.event.destinationProjectId;
-        const resolvedToInbox =
-          activeCapture.kind === "claimed"
-            ? activeCapture.resolvedToInbox
-            : activeCapture.event.resolvedToInbox;
+        if (activeCapture.kind === "existing") {
+          if (
+            activeCapture.event.state !== "discarded" &&
+            activeCapture.event.resultDocumentId !== null
+          ) {
+            let existingDoc: Awaited<
+              ReturnType<typeof getCapturedDocumentById>
+            >;
+            try {
+              existingDoc = await getCapturedDocumentById(
+                ctx.spaceDb,
+                actor,
+                activeCapture.event.resultDocumentId,
+              );
+            } catch {
+              throw new TRPCError({
+                code: "INTERNAL_SERVER_ERROR",
+                message: "Failed to load existing Document",
+              });
+            }
+            if (existingDoc !== null) {
+              return {
+                document: existingDoc,
+                jobQueued: false,
+                deduplicated: true,
+                captureEventId: activeCapture.event.id,
+                resolvedToInbox: activeCapture.event.resolvedToInbox,
+              };
+            }
+          }
+          if (input.idempotencyKey !== undefined) {
+            throw new TRPCError({
+              code: "CONFLICT",
+              message:
+                activeCapture.event.state === "discarded" ||
+                activeCapture.event.resultDocumentId === null
+                  ? `Capture Event is already ${activeCapture.event.state}`
+                  : "Completed capture Document was deleted",
+            });
+          }
+          const freshRecorded = await recordCaptureEvent(ctx.spaceDb, actor, {
+            provider: "web_clip",
+            idempotencyKey: `web_clip:${randomUUID()}`,
+            destinationProjectId: input.projectId ?? null,
+            fallbackToInbox: input.fallbackToInbox,
+            payload: capturePayload,
+          });
+          if (freshRecorded.kind === "project_not_found") {
+            throw new TRPCError({
+              code: "NOT_FOUND",
+              message: freshRecorded.message,
+            });
+          }
+          if (freshRecorded.kind !== "claimed") {
+            throw new TRPCError({
+              code: "CONFLICT",
+              message: "Failed to claim fresh Capture Event",
+            });
+          }
+          activeCapture = freshRecorded;
+        }
+
+        const resolvedProjectId = activeCapture.destinationProjectId;
+        const resolvedToInbox = activeCapture.resolvedToInbox;
 
         const resolveExisting = async (
           tx: AlmetiaDb,
           existing: CanonicalUrlDocumentRow,
         ): Promise<SaveUrlOutcome> => {
           if (
-            activeCapture.kind === "claimed" &&
             existing.fetchStatus === "failed" &&
             existing.fetchError !== "blocked_target"
           ) {

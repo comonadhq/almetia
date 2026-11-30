@@ -32,6 +32,10 @@ import {
 } from "@almetia/schemas";
 import { and, desc, eq, isNull, sql } from "drizzle-orm";
 import { z } from "zod";
+import {
+  CANONICAL_URL_DOCUMENT_FIELDS,
+  type CanonicalUrlDocumentRow,
+} from "./ingestion";
 
 export interface CaptureActor {
   readonly userId: string;
@@ -1139,6 +1143,31 @@ export async function getCapturedHighlightById(
         anchor: parsedAnchor.success ? parsedAnchor.data : null,
         createdAt: row.createdAt.toISOString(),
       };
+    },
+  );
+}
+
+export async function getCapturedDocumentById(
+  spaceDb: SpaceDb,
+  actor: CaptureActor,
+  documentId: string,
+): Promise<CanonicalUrlDocumentRow | null> {
+  return withSpaceTransaction(
+    spaceDb,
+    { userId: actor.userId, role: "authenticated" },
+    async (tx) => {
+      const rows = await tx
+        .select(CANONICAL_URL_DOCUMENT_FIELDS)
+        .from(documents)
+        .where(
+          and(
+            eq(documents.spaceId, actor.spaceId),
+            eq(documents.id, documentId),
+            isNull(documents.deletedAt),
+          ),
+        )
+        .limit(1);
+      return rows[0] ?? null;
     },
   );
 }
