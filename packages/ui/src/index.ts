@@ -80,6 +80,13 @@ export {
   PopoverTrigger,
 } from "./components/popover";
 export {
+  Progress,
+  ProgressIndicator,
+  ProgressLabel,
+  ProgressTrack,
+  ProgressValue,
+} from "./components/progress";
+export {
   SegmentedControl,
   SegmentedControlIndicator,
   SegmentedControlItem,
@@ -96,6 +103,15 @@ export {
   SelectTrigger,
   SelectValue,
 } from "./components/select";
+export {
+  createSliderController,
+  Slider,
+  SliderControl,
+  SliderIndicator,
+  SliderThumb,
+  SliderTrack,
+  SliderValue,
+} from "./components/slider";
 export {
   Badge,
   Card,
@@ -126,12 +142,36 @@ export {
   toast,
 } from "./components/toast";
 export {
+  createToggleController,
+  createToggleGroupController,
+  Toggle,
+  ToggleGroup,
+  ToggleIcon,
+} from "./components/toggle";
+export {
+  createToolbarController,
+  Toolbar,
+  ToolbarButton,
+  ToolbarGroup,
+  ToolbarInput,
+  ToolbarLink,
+  ToolbarSeparator,
+} from "./components/toolbar";
+export {
   Tooltip,
   TooltipArrow,
   TooltipContent,
   TooltipShortcut,
   TooltipTrigger,
 } from "./components/tooltip";
+export {
+  createLocalStorage,
+  createPreference,
+  type Preference,
+  type PreferenceLike,
+  Preferences,
+  usePreference,
+} from "./lib/preferences";
 export { cn, type PartClassName, partClass } from "./lib/utils";
 export {
   type ColorPair,
