@@ -13,7 +13,8 @@
     { "path": "apps/api/src/**", "obligation": "SYNC-1" },
     { "path": "apps/mobile/**", "obligation": "SYNC-3" },
     { "path": "apps/desktop/**", "obligation": "SYNC-4" },
-    { "path": "tooling/e2e/**", "obligation": "SYNC-2" }
+    { "path": "tooling/e2e/**", "obligation": "SYNC-2" },
+    { "path": "turbo.json", "obligation": "SYNC-1" }
   ],
   "domain": {
     "context": "Almetia",
