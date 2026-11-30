@@ -18,6 +18,8 @@ import { Layer } from "effect";
 import {
   executeCacheDocumentUrl,
   runCacheAndEnrichPipeline,
+  STALL_TIMEOUT_MS,
+  sweepStalled,
 } from "./documents";
 
 const DB_URL =
@@ -256,5 +258,124 @@ describe("apps/tasks cacheDocumentUrlTask [control:cache-terminal]", () => {
       expect(httpFailResult.attempts).toBe(1);
       expect(httpFailResult.error).toContain("500");
     }
+  });
+
+  test("sweepStalled marks pending and fetching Documents past 15 minutes failed with stalled and leaves fresh or blocked_target rows untouched", async () => {
+    const now = new Date();
+    const sixteenMinutesAgo = new Date(
+      now.getTime() - STALL_TIMEOUT_MS - 60_000,
+    );
+    const fiveMinutesAgo = new Date(now.getTime() - 5 * 60 * 1000);
+
+    const [stalledFetching] = await spaceDb.db
+      .insert(documents)
+      .values({
+        spaceId,
+        kind: "web",
+        title: "Stalled Fetching",
+        canonicalUrl: "https://stalled.example/fetching",
+        fetchStatus: "fetching",
+        updatedAt: sixteenMinutesAgo,
+      })
+      .returning({ id: documents.id });
+
+    const [stalledPending] = await spaceDb.db
+      .insert(documents)
+      .values({
+        spaceId,
+        kind: "web",
+        title: "Stalled Pending",
+        canonicalUrl: "https://stalled.example/pending",
+        fetchStatus: "pending",
+        updatedAt: sixteenMinutesAgo,
+      })
+      .returning({ id: documents.id });
+
+    const [freshFetching] = await spaceDb.db
+      .insert(documents)
+      .values({
+        spaceId,
+        kind: "web",
+        title: "Fresh Fetching",
+        canonicalUrl: "https://stalled.example/fresh",
+        fetchStatus: "fetching",
+        updatedAt: fiveMinutesAgo,
+      })
+      .returning({ id: documents.id });
+
+    const [blockedOld] = await spaceDb.db
+      .insert(documents)
+      .values({
+        spaceId,
+        kind: "web",
+        title: "Blocked Old",
+        canonicalUrl: "http://127.0.0.1/blocked-old",
+        fetchStatus: "failed",
+        fetchError: "blocked_target",
+        fetchAttempts: 1,
+        updatedAt: sixteenMinutesAgo,
+      })
+      .returning({ id: documents.id });
+
+    const sweep = await sweepStalled(spaceDb, { now, spaceId });
+    expect([...sweep.stalledDocumentIds].sort()).toEqual(
+      [stalledFetching?.id ?? "", stalledPending?.id ?? ""].sort(),
+    );
+
+    const [fetchingAfter] = await spaceDb.db
+      .select({
+        fetchStatus: documents.fetchStatus,
+        fetchError: documents.fetchError,
+      })
+      .from(documents)
+      .where(eq(documents.id, stalledFetching?.id ?? ""));
+    expect(fetchingAfter).toEqual({
+      fetchStatus: "failed",
+      fetchError: "stalled",
+    });
+
+    const [pendingAfter] = await spaceDb.db
+      .select({
+        fetchStatus: documents.fetchStatus,
+        fetchError: documents.fetchError,
+      })
+      .from(documents)
+      .where(eq(documents.id, stalledPending?.id ?? ""));
+    expect(pendingAfter).toEqual({
+      fetchStatus: "failed",
+      fetchError: "stalled",
+    });
+
+    const [freshAfter] = await spaceDb.db
+      .select({
+        fetchStatus: documents.fetchStatus,
+        fetchError: documents.fetchError,
+      })
+      .from(documents)
+      .where(eq(documents.id, freshFetching?.id ?? ""));
+    expect(freshAfter).toEqual({ fetchStatus: "fetching", fetchError: null });
+
+    const [blockedAfter] = await spaceDb.db
+      .select({
+        fetchStatus: documents.fetchStatus,
+        fetchError: documents.fetchError,
+      })
+      .from(documents)
+      .where(eq(documents.id, blockedOld?.id ?? ""));
+    expect(blockedAfter).toEqual({
+      fetchStatus: "failed",
+      fetchError: "blocked_target",
+    });
+
+    const blockedRetryAttempt = await executeCacheDocumentUrl(
+      { spaceId, documentId: blockedOld?.id ?? "" },
+      { spaceDb },
+    );
+    expect(blockedRetryAttempt).toEqual({
+      status: "failed",
+      documentId: blockedOld?.id ?? "",
+      error: "blocked_target",
+      attempts: 1,
+    });
   });
 });

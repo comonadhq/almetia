@@ -26,8 +26,8 @@ import {
   JOB_SCHEMAS,
 } from "@almetia/jobs";
 import { logError, logInfo } from "@almetia/logger";
-import { queue, schemaTask } from "@trigger.dev/sdk/v3";
-import { and, eq, isNull, sql } from "drizzle-orm";
+import { queue, schedules, schemaTask } from "@trigger.dev/sdk/v3";
+import { and, eq, inArray, isNull, lt, sql } from "drizzle-orm";
 import { Cause, Effect, Exit, type Layer, Option } from "effect";
 
 export const almetiaDbQueue = queue({
@@ -369,6 +369,103 @@ export const cacheDocumentUrlTask = schemaTask({
     const spaceDb = bootSpaceDb({ connectionString: databaseUrl, max: 2 });
     try {
       return await executeCacheDocumentUrl(payload, { spaceDb });
+    } finally {
+      await spaceDb.close();
+    }
+  },
+});
+
+export const STALL_TIMEOUT_MS = 15 * 60 * 1000;
+
+export interface SweepStalledOptions {
+  readonly now?: Date;
+  readonly timeoutMs?: number;
+  readonly spaceId?: string;
+}
+
+export async function sweepStalled(
+  spaceDb: SpaceDb,
+  options: SweepStalledOptions = {},
+): Promise<{ readonly stalledDocumentIds: readonly string[] }> {
+  const now = options.now ?? new Date();
+  const timeoutMs = options.timeoutMs ?? STALL_TIMEOUT_MS;
+  const cutoff = new Date(now.getTime() - timeoutMs);
+  const cutoffIso = cutoff.toISOString();
+
+  const spaceRows =
+    options.spaceId !== undefined
+      ? await spaceDb.client<
+          { readonly space_id: string; readonly owner_id: string }[]
+        >`
+          select distinct s.id as space_id, s.owner_id
+          from public.spaces s
+          join public.documents d on d.space_id = s.id
+          where s.id = ${options.spaceId}
+            and d.deleted_at is null
+            and d.fetch_status in ('pending', 'fetching')
+            and d.updated_at < ${cutoffIso}::timestamptz
+        `
+      : await spaceDb.client<
+          { readonly space_id: string; readonly owner_id: string }[]
+        >`
+          select distinct s.id as space_id, s.owner_id
+          from public.spaces s
+          join public.documents d on d.space_id = s.id
+          where d.deleted_at is null
+            and d.fetch_status in ('pending', 'fetching')
+            and d.updated_at < ${cutoffIso}::timestamptz
+        `;
+
+  const stalledDocumentIds: string[] = [];
+  for (const row of spaceRows) {
+    const updated = await withSpaceTransaction(
+      spaceDb,
+      { userId: row.owner_id, role: "authenticated" },
+      async (tx) =>
+        tx
+          .update(documents)
+          .set({
+            fetchStatus: "failed",
+            fetchError: "stalled",
+          })
+          .where(
+            and(
+              eq(documents.spaceId, row.space_id),
+              inArray(documents.fetchStatus, ["pending", "fetching"]),
+              lt(documents.updatedAt, cutoff),
+              isNull(documents.deletedAt),
+            ),
+          )
+          .returning({ id: documents.id }),
+    );
+    for (const item of updated) {
+      stalledDocumentIds.push(item.id);
+    }
+  }
+
+  if (stalledDocumentIds.length > 0) {
+    logInfo("task.document.sweep_stalled.completed", {
+      count: stalledDocumentIds.length,
+    });
+  }
+
+  return { stalledDocumentIds };
+}
+
+export const sweepStalledDocumentsTask = schedules.task({
+  id: "document.sweep_stalled",
+  cron: "*/5 * * * *",
+  queue: almetiaDbQueue,
+  run: async () => {
+    const databaseUrl = process.env.DATABASE_URL;
+    if (databaseUrl === undefined || databaseUrl.trim().length === 0) {
+      throw new Error(
+        "DATABASE_URL is required for document.sweep_stalled task",
+      );
+    }
+    const spaceDb = bootSpaceDb({ connectionString: databaseUrl, max: 2 });
+    try {
+      return await sweepStalled(spaceDb);
     } finally {
       await spaceDb.close();
     }
