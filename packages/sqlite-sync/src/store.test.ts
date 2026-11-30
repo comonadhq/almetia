@@ -1,6 +1,10 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { z } from "zod";
 import { openAutoSqlite } from "./driver";
+import type { SqliteDriver } from "./expo-driver";
 import type { SyncDeltaPayload } from "./schema";
 import { createLocalSpaceStore, markFailed, wipe } from "./store";
 import { flushOutbox, pullSpacePages } from "./sync-client";
@@ -90,6 +94,8 @@ create table if not exists sync_outbox (
 `;
 
 const IndexNameRowSchema = z.object({ name: z.string() });
+const LegacyFlagRowSchema = z.object({ legacy_unowned: z.number() });
+const TableColumnRowSchema = z.object({ name: z.string() });
 
 describe("@almetia/sqlite-sync", () => {
   test("applies monotonic sync_seq deltas idempotently and propagates soft deletes [control:sqlite-sync-idempotent]", async () => {
@@ -940,5 +946,172 @@ describe("@almetia/sqlite-sync", () => {
     expect(store.getVerifiedUserId()).toBeNull();
 
     store.close();
+  });
+
+  test("marks pre-existing outbox rows legacy_unowned = 1 even when reopening a partially-upgraded DB that already added space_id", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "almetia-sqlite-partial-upgrade-"));
+    const dbPath = join(dir, "partial.db");
+    try {
+      const legacyDriver = await openAutoSqlite(dbPath);
+      legacyDriver.exec(PRE_B02_LEGACY_DDL);
+      legacyDriver.run(
+        `insert into sync_outbox (id, kind, payload_json, created_at)
+         values (?, ?, ?, ?)`,
+        [
+          "legacy-partial-save",
+          "save_url",
+          JSON.stringify({ url: "https://almetia.com/user-a-partial" }),
+          "2026-11-29T00:01:00.000Z",
+        ],
+      );
+      legacyDriver.exec(
+        "alter table sync_outbox add column space_id text not null default ''",
+      );
+      legacyDriver.close();
+
+      const reopenedDriver = await openAutoSqlite(dbPath);
+      const reopenedStore = createLocalSpaceStore(reopenedDriver);
+      reopenedStore.initSchema();
+
+      const legacyRows = reopenedDriver
+        .all("select legacy_unowned from sync_outbox where id = ?", [
+          "legacy-partial-save",
+        ])
+        .map((row) => LegacyFlagRowSchema.parse(row).legacy_unowned);
+      expect(legacyRows).toEqual([1]);
+      expect(reopenedStore.resolveCachedSpace()).toEqual({
+        kind: "unowned_data",
+      });
+      expect(reopenedStore.getActiveSpaceId()).toBeNull();
+
+      const sentUrls: string[] = [];
+      const flushResult = await flushOutbox({
+        store: reopenedStore,
+        spaceId: "space-b",
+        apiBaseUrl: "http://api.local",
+        authToken: "jwt-b",
+        nowIso: "2026-11-30T10:00:00.000Z",
+        fetchFn: async (url) => {
+          sentUrls.push(url);
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        },
+      });
+      expect(flushResult.flushedCount).toBe(0);
+      expect(sentUrls).toEqual([]);
+
+      reopenedStore.enqueueOutbox(
+        "fresh-after-migration",
+        "save_url",
+        { url: "https://almetia.com/fresh-pre-signin" },
+        { spaceId: "" },
+      );
+      const freshRows = reopenedDriver
+        .all("select legacy_unowned from sync_outbox where id = ?", [
+          "fresh-after-migration",
+        ])
+        .map((row) => LegacyFlagRowSchema.parse(row).legacy_unowned);
+      expect(freshRows).toEqual([0]);
+
+      reopenedStore.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("rolls back initSchema atomically when an error interrupts migration after adding space_id", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "almetia-sqlite-atomic-upgrade-"));
+    const dbPath = join(dir, "atomic.db");
+    try {
+      const setupDriver = await openAutoSqlite(dbPath);
+      setupDriver.exec(PRE_B02_LEGACY_DDL);
+      setupDriver.run(
+        `insert into sync_outbox (id, kind, payload_json, created_at)
+         values (?, ?, ?, ?)`,
+        [
+          "legacy-rollback-save",
+          "save_url",
+          JSON.stringify({ url: "https://almetia.com/user-a-rollback" }),
+          "2026-11-29T00:02:00.000Z",
+        ],
+      );
+      setupDriver.close();
+
+      const rawDriver = await openAutoSqlite(dbPath);
+      let sawSpaceIdAlter = false;
+      const crashingDriver: SqliteDriver = {
+        exec(sqlText) {
+          if (sawSpaceIdAlter) {
+            throw new Error("Simulated crash mid-migration");
+          }
+          rawDriver.exec(sqlText);
+          if (
+            sqlText.includes("alter table sync_outbox add column space_id ")
+          ) {
+            sawSpaceIdAlter = true;
+          }
+        },
+        run(sqlText, params) {
+          if (sawSpaceIdAlter) {
+            throw new Error("Simulated crash mid-migration");
+          }
+          rawDriver.run(sqlText, params);
+        },
+        all(sqlText, params) {
+          return rawDriver.all(sqlText, params);
+        },
+        transaction(fn) {
+          return rawDriver.transaction(fn);
+        },
+        close() {
+          rawDriver.close();
+        },
+      };
+
+      const crashingStore = createLocalSpaceStore(crashingDriver);
+      expect(() => crashingStore.initSchema()).toThrow(
+        "Simulated crash mid-migration",
+      );
+      expect(sawSpaceIdAlter).toBe(true);
+
+      const colsAfterRollback = rawDriver
+        .all("pragma table_info(sync_outbox)")
+        .map((row) => TableColumnRowSchema.parse(row).name);
+      expect(colsAfterRollback).not.toContain("space_id");
+      expect(colsAfterRollback).not.toContain("legacy_unowned");
+      rawDriver.close();
+
+      const recoveredDriver = await openAutoSqlite(dbPath);
+      const recoveredStore = createLocalSpaceStore(recoveredDriver);
+      recoveredStore.initSchema();
+
+      const legacyRows = recoveredDriver
+        .all("select legacy_unowned from sync_outbox where id = ?", [
+          "legacy-rollback-save",
+        ])
+        .map((row) => LegacyFlagRowSchema.parse(row).legacy_unowned);
+      expect(legacyRows).toEqual([1]);
+      expect(recoveredStore.resolveCachedSpace()).toEqual({
+        kind: "unowned_data",
+      });
+
+      const sentUrls: string[] = [];
+      const flushResult = await flushOutbox({
+        store: recoveredStore,
+        spaceId: "space-b",
+        apiBaseUrl: "http://api.local",
+        authToken: "jwt-b",
+        nowIso: "2026-11-30T10:00:00.000Z",
+        fetchFn: async (url) => {
+          sentUrls.push(url);
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        },
+      });
+      expect(flushResult.flushedCount).toBe(0);
+      expect(sentUrls).toEqual([]);
+
+      recoveredStore.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

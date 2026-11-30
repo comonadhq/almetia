@@ -21,7 +21,7 @@ export async function openBunSqlite(filename: string): Promise<SqliteDriver> {
       );
     },
     transaction(fn) {
-      return db.transaction(fn)();
+      return db.transaction(fn).immediate();
     },
     close() {
       db.close();
@@ -44,7 +44,7 @@ export async function openNodeSqlite(filename: string): Promise<SqliteDriver> {
       return db.prepare(sqlText).all(...params);
     },
     transaction(fn) {
-      db.exec("BEGIN");
+      db.exec("BEGIN IMMEDIATE");
       try {
         const result = fn();
         db.exec("COMMIT");

@@ -213,7 +213,7 @@ const OUTBOX_MIGRATION_COLUMNS: readonly {
   readonly ddl: string;
 }[] = [
   { name: "space_id", ddl: "text not null default ''" },
-  { name: "legacy_unowned", ddl: "integer not null default 0" },
+  { name: "legacy_unowned", ddl: "integer not null default 1" },
   { name: "status", ddl: "text not null default 'queued'" },
   { name: "error_reason", ddl: "text" },
   { name: "attempt_count", ddl: "integer not null default 0" },
@@ -227,34 +227,42 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
   }
 
   function initSchema(): void {
-    driver.exec(LOCAL_SQLITE_TABLES_DDL);
-    for (const table of SYNCED_TABLES) {
-      const cols = readTableColumns(table);
-      if (!cols.has("sync_xid")) {
-        driver.exec(
-          `alter table ${table} add column sync_xid integer not null default 0`,
+    driver.transaction(() => {
+      driver.exec(LOCAL_SQLITE_TABLES_DDL);
+      for (const table of SYNCED_TABLES) {
+        const cols = readTableColumns(table);
+        if (!cols.has("sync_xid")) {
+          driver.exec(
+            `alter table ${table} add column sync_xid integer not null default 0`,
+          );
+        }
+      }
+      const outboxCols = readTableColumns("sync_outbox");
+      const hadSpaceIdColumn = outboxCols.has("space_id");
+      const hadLegacyUnownedColumn = outboxCols.has("legacy_unowned");
+      for (const col of OUTBOX_MIGRATION_COLUMNS) {
+        if (!outboxCols.has(col.name)) {
+          driver.exec(
+            `alter table sync_outbox add column ${col.name} ${col.ddl}`,
+          );
+        }
+      }
+      if (!hadSpaceIdColumn) {
+        driver.run(
+          "update sync_outbox set legacy_unowned = 1 where space_id = '' or space_id is null",
         );
       }
-    }
-    const outboxCols = readTableColumns("sync_outbox");
-    const hadSpaceIdColumn = outboxCols.has("space_id");
-    for (const col of OUTBOX_MIGRATION_COLUMNS) {
-      if (!outboxCols.has(col.name)) {
-        driver.exec(
-          `alter table sync_outbox add column ${col.name} ${col.ddl}`,
+      if (!hadLegacyUnownedColumn) {
+        driver.run(
+          "update sync_outbox set legacy_unowned = 0 where space_id is not null and space_id <> ''",
         );
       }
-    }
-    if (!hadSpaceIdColumn) {
       driver.run(
-        "update sync_outbox set legacy_unowned = 1 where space_id = '' or space_id is null",
+        "update sync_outbox set legacy_unowned = 1, space_id = '' where space_id is null",
       );
-    }
-    driver.run(
-      "update sync_outbox set legacy_unowned = 1, space_id = '' where space_id is null",
-    );
-    driver.exec(LOCAL_SQLITE_INDEXES_DDL);
-    resolveCachedSpace();
+      driver.exec(LOCAL_SQLITE_INDEXES_DDL);
+      resolveCachedSpace();
+    });
   }
 
   function readMetaNumber(key: string): number {
