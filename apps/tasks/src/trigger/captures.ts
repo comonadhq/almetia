@@ -233,6 +233,15 @@ class CaptureFencedOutError extends Error {
   }
 }
 
+class CaptureReplayRejectedError extends Error {
+  readonly errorCode: string;
+  constructor(errorCode: string, message: string) {
+    super(message);
+    this.name = "CaptureReplayRejectedError";
+    this.errorCode = errorCode;
+  }
+}
+
 function resolveReplayAiLayer(): Layer.Layer<AiService> {
   const apiKey = process.env.AI_GATEWAY_API_KEY;
   if (apiKey !== undefined && apiKey.trim().length > 0) {
@@ -972,6 +981,44 @@ export async function executeCaptureReplay(
         deps.spaceDb,
         { userId: ownerId, role: "authenticated" },
         async (tx) => {
+          const docRows = await tx
+            .select({ id: documents.id })
+            .from(documents)
+            .where(
+              and(
+                eq(documents.spaceId, payload.spaceId),
+                eq(documents.id, hlInput.documentId),
+                isNull(documents.deletedAt),
+              ),
+            )
+            .limit(1)
+            .for("share");
+          if (docRows[0] === undefined) {
+            throw new CaptureReplayRejectedError(
+              "document_not_found",
+              "Document not found",
+            );
+          }
+          if (hlInput.anchor !== undefined && hlInput.anchor !== null) {
+            const snapRows = await tx
+              .select({ id: documentSnapshots.id })
+              .from(documentSnapshots)
+              .where(
+                and(
+                  eq(documentSnapshots.spaceId, payload.spaceId),
+                  eq(documentSnapshots.id, hlInput.anchor.snapshotId),
+                  eq(documentSnapshots.documentId, hlInput.documentId),
+                  isNull(documentSnapshots.deletedAt),
+                ),
+              )
+              .limit(1);
+            if (snapRows[0] === undefined) {
+              throw new CaptureReplayRejectedError(
+                "invalid_anchor",
+                "Anchor snapshot does not belong to this Document",
+              );
+            }
+          }
           const hash = createHash("sha256")
             .update(
               contentHashMaterial(
@@ -1146,11 +1193,16 @@ export async function executeCaptureReplay(
         captureEventId: payload.captureEventId,
       };
     }
+    const errorCode =
+      err instanceof CaptureReplayRejectedError
+        ? err.errorCode
+        : "replay_failed";
     const errorMessage = err instanceof Error ? err.message : String(err);
     logError("task.capture.replay.failed", {
       spaceId: payload.spaceId,
       captureEventId: payload.captureEventId,
       provider,
+      errorCode,
       error: errorMessage,
     });
     const markedFailed = await withSpaceTransaction(
@@ -1161,7 +1213,7 @@ export async function executeCaptureReplay(
           spaceId: payload.spaceId,
           eventId: payload.captureEventId,
           claimToken: payload.claimToken,
-          errorCode: "replay_failed",
+          errorCode,
           errorMessage,
           resolvedToInbox: loaded.resolvedToInbox,
         }),
@@ -1170,7 +1222,7 @@ export async function executeCaptureReplay(
       ? {
           outcome: "failed",
           captureEventId: payload.captureEventId,
-          errorCode: "replay_failed",
+          errorCode,
           errorMessage,
         }
       : {

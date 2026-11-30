@@ -5,6 +5,7 @@ import {
   captureEvents,
   chunks,
   documents,
+  documentSnapshots,
   highlights,
   notes,
   type SpaceDb,
@@ -525,5 +526,103 @@ describe("apps/tasks capture replay, URL status sync, and 30-day purge", () => {
     expect(chunksAfterUpdate.map((c) => c.content)).toEqual([
       "Indexed Title v2\n\nRefreshed searchable body v2",
     ]);
+  });
+
+  test("rejects Highlight capture replay with invalid_anchor when anchor snapshot belongs to another Document", async () => {
+    const claimToken = randomUUID();
+    const seeded = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const [docA] = await tx
+          .insert(documents)
+          .values({
+            spaceId,
+            kind: "web",
+            title: "Anchor Target Doc A",
+            canonicalUrl: `https://example.com/anchor-a-${Date.now()}`,
+            readingStatus: "inbox",
+            brainStatus: "none",
+            fetchStatus: "ready",
+          })
+          .returning({ id: documents.id });
+        const [docB] = await tx
+          .insert(documents)
+          .values({
+            spaceId,
+            kind: "web",
+            title: "Anchor Owner Doc B",
+            canonicalUrl: `https://example.com/anchor-b-${Date.now()}`,
+            readingStatus: "inbox",
+            brainStatus: "none",
+            fetchStatus: "ready",
+          })
+          .returning({ id: documents.id });
+        if (docA === undefined || docB === undefined) {
+          throw new Error("Failed to seed anchor docs");
+        }
+        const [snapB] = await tx
+          .insert(documentSnapshots)
+          .values({
+            spaceId,
+            documentId: docB.id,
+            markdownContent: "Doc B body text",
+            sanitizedHtml: "<p>Doc B body text</p>",
+            extractedWith: "defuddle",
+            contentHash: `snap-b-${Date.now()}`,
+          })
+          .returning({ id: documentSnapshots.id });
+        if (snapB === undefined) throw new Error("Failed to seed snapshot B");
+
+        const payload = {
+          documentId: docA.id,
+          text: "Cross doc anchor",
+          anchor: {
+            snapshotId: snapB.id,
+            exact: "Cross doc anchor",
+            prefix: "",
+            suffix: "",
+            startOffset: 0,
+            endOffset: 16,
+          },
+        };
+        const inserted = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'highlight', ${`hl-bad-anchor-${Date.now()}`}, 'danchor', ${JSON.stringify(payload)}::jsonb)
+          returning id::text as id
+        `);
+        const eventId = String(Array.from(inserted)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${eventId}::uuid, ${claimToken}::uuid, 300)
+        `);
+        return { docAId: docA.id, eventId };
+      },
+    );
+
+    const replayed = await executeCaptureReplay(
+      { spaceId, captureEventId: seeded.eventId, claimToken },
+      { spaceDb },
+    );
+    expect(replayed.outcome).toBe("failed");
+    if (replayed.outcome === "failed") {
+      expect(replayed.errorCode).toBe("invalid_anchor");
+    }
+
+    const insertedHighlights = await spaceDb.db
+      .select({ id: highlights.id })
+      .from(highlights)
+      .where(eq(highlights.documentId, seeded.docAId));
+    expect(insertedHighlights).toHaveLength(0);
+
+    const [eventAfter] = await spaceDb.db
+      .select({
+        state: captureEvents.state,
+        errorCode: captureEvents.errorCode,
+      })
+      .from(captureEvents)
+      .where(eq(captureEvents.id, seeded.eventId))
+      .limit(1);
+    expect(eventAfter?.state).toBe("failed");
+    expect(eventAfter?.errorCode).toBe("invalid_anchor");
   });
 });
