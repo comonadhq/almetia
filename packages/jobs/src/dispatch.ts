@@ -19,6 +19,11 @@ export const JOB_SCHEMAS = {
   "recall.daily_digest": z.strictObject({
     spaceId: z.uuid(),
   }),
+  "capture.replay": z.strictObject({
+    spaceId: z.uuid(),
+    captureEventId: z.uuid(),
+    claimToken: z.uuid(),
+  }),
 } as const;
 
 export type JobName = keyof typeof JOB_SCHEMAS;
