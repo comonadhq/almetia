@@ -1336,4 +1336,65 @@ describe("pilot-m3 B08 Capture Events end-to-end journey", () => {
       expect(replayed.resultDocumentId).not.toBeNull();
     }
   });
+
+  test("does not overwrite newer Note edits when an older idempotencyKey is retried", async () => {
+    const authHeaders = {
+      "content-type": "application/json",
+      authorization: `Bearer ${jwtA}`,
+    };
+    const slug = `idem-no-clobber-${Date.now()}`;
+
+    const saveA = await app.request("/v1/notes", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        title: "Note Version A",
+        slug,
+        bodyMarkdown: "Body A",
+        idempotencyKey: `key-a-${slug}`,
+      }),
+    });
+    expect(saveA.status).toBe(200);
+    const bodyA = NoteUpsertResponseSchema.parse(await saveA.json());
+
+    const saveB = await app.request("/v1/notes", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        title: "Note Version B",
+        slug,
+        bodyMarkdown: "Body B",
+        idempotencyKey: `key-b-${slug}`,
+      }),
+    });
+    expect(saveB.status).toBe(200);
+    const bodyB = NoteUpsertResponseSchema.parse(await saveB.json());
+    expect(bodyB.note.id).toBe(bodyA.note.id);
+
+    const delayedRetryA = await app.request("/v1/notes", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        title: "Note Version A",
+        slug,
+        bodyMarkdown: "Body A",
+        idempotencyKey: `key-a-${slug}`,
+      }),
+    });
+    expect(delayedRetryA.status).toBe(200);
+    const retryBody = z
+      .object({
+        note: z.object({
+          id: z.uuid(),
+          title: z.string(),
+          bodyMarkdown: z.string(),
+        }),
+        captureEventId: z.uuid(),
+      })
+      .parse(await delayedRetryA.json());
+
+    expect(retryBody.captureEventId).toBe(bodyA.captureEventId);
+    expect(retryBody.note.id).toBe(bodyA.note.id);
+    expect(retryBody.note.bodyMarkdown).toBe("Body B");
+  });
 });

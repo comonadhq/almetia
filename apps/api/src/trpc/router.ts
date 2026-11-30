@@ -2360,6 +2360,72 @@ export const appRouter = createTRPCRouter({
         }
 
         const layer = makeSpaceDbLayer(ctx.spaceDb);
+
+        if (recorded.kind === "existing") {
+          if (
+            recorded.event.state !== "completed" ||
+            recorded.event.resultNoteId === null
+          ) {
+            throw new TRPCError({
+              code: "CONFLICT",
+              message: `Capture Event is already ${recorded.event.state}`,
+            });
+          }
+          const resultNoteId = recorded.event.resultNoteId;
+          const existingNote = await runDomainEffect(
+            withSpaceTxEffect(
+              { userId: ctx.principal.userId, role: "authenticated" },
+              (tx) =>
+                Effect.promise(async () => {
+                  const rows = await tx
+                    .select({
+                      id: notes.id,
+                      title: notes.title,
+                      slug: notes.slug,
+                      bodyMarkdown: notes.bodyMarkdown,
+                      createdAt: notes.createdAt,
+                      updatedAt: notes.updatedAt,
+                    })
+                    .from(notes)
+                    .where(
+                      and(
+                        eq(notes.spaceId, ctx.principal.spaceId),
+                        eq(notes.id, resultNoteId),
+                        isNull(notes.deletedAt),
+                      ),
+                    )
+                    .limit(1);
+                  return rows[0] ?? null;
+                }),
+            ),
+            layer,
+          );
+          if (!existingNote.ok) {
+            throw new TRPCError({
+              code: "INTERNAL_SERVER_ERROR",
+              message: "Failed to load existing Note",
+            });
+          }
+          if (existingNote.value === null) {
+            throw new TRPCError({
+              code: "NOT_FOUND",
+              message: "Completed capture Note no longer exists",
+            });
+          }
+          return {
+            note: {
+              id: existingNote.value.id,
+              title: existingNote.value.title,
+              slug: existingNote.value.slug,
+              bodyMarkdown: existingNote.value.bodyMarkdown,
+              createdAt: existingNote.value.createdAt.toISOString(),
+              updatedAt: existingNote.value.updatedAt.toISOString(),
+            },
+            linksCreated: 0,
+            captureEventId: recorded.event.id,
+          };
+        }
+
         const result = await runDomainEffect(
           withSpaceTxEffect(
             { userId: ctx.principal.userId, role: "authenticated" },
@@ -2371,28 +2437,24 @@ export const appRouter = createTRPCRouter({
           layer,
         );
         if (!result.ok) {
-          if (recorded.kind === "claimed") {
-            await transitionCaptureEvent(ctx.spaceDb, actor, {
-              kind: "fail",
-              eventId: recorded.event.id,
-              claimToken: recorded.claimToken,
-              errorCode: "note_upsert_failed",
-              errorMessage: "Note upsert failed",
-            });
-          }
+          await transitionCaptureEvent(ctx.spaceDb, actor, {
+            kind: "fail",
+            eventId: recorded.event.id,
+            claimToken: recorded.claimToken,
+            errorCode: "note_upsert_failed",
+            errorMessage: "Note upsert failed",
+          });
           throw new TRPCError({
             code: "INTERNAL_SERVER_ERROR",
             message: "Note upsert failed",
           });
         }
-        if (recorded.kind === "claimed") {
-          await transitionCaptureEvent(ctx.spaceDb, actor, {
-            kind: "complete",
-            eventId: recorded.event.id,
-            claimToken: recorded.claimToken,
-            resultNoteId: result.value.note.id,
-          });
-        }
+        await transitionCaptureEvent(ctx.spaceDb, actor, {
+          kind: "complete",
+          eventId: recorded.event.id,
+          claimToken: recorded.claimToken,
+          resultNoteId: result.value.note.id,
+        });
         return {
           ...result.value,
           captureEventId: recorded.event.id,
