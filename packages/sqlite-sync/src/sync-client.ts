@@ -24,7 +24,7 @@ export type OutboxReplyAction =
   | { readonly kind: "succeeded" }
   | {
       readonly kind: "auth_required";
-      readonly status: 401;
+      readonly status: 401 | 403;
       readonly reason: string;
     }
   | {
@@ -66,6 +66,7 @@ export interface PullPagesResult {
   readonly cursor: SyncCursor;
   readonly pagesPulled: number;
   readonly requiresSignIn: boolean;
+  readonly authErrorStatus?: 401 | 403;
 }
 
 export interface FlushOutboxOptions {
@@ -129,8 +130,8 @@ export function classifyOutboxReply(
   if (status >= 200 && status < 300) {
     return { kind: "succeeded" };
   }
-  if (status === 401) {
-    return { kind: "auth_required", status: 401, reason };
+  if (status === 401 || status === 403) {
+    return { kind: "auth_required", status, reason };
   }
   if (status === 408 || status === 429 || status >= 500) {
     return { kind: "retry_backoff", status, reason };
@@ -266,8 +267,14 @@ export async function pullSpacePages(
     if (options.signal?.aborted) {
       return { stats, cursor, pagesPulled, requiresSignIn: false };
     }
-    if (resp.status === 401) {
-      return { stats, cursor, pagesPulled, requiresSignIn: true };
+    if (resp.status === 401 || resp.status === 403) {
+      return {
+        stats,
+        cursor,
+        pagesPulled,
+        requiresSignIn: true,
+        authErrorStatus: resp.status,
+      };
     }
     if (!resp.ok) {
       throw new Error(`Sync pull failed with HTTP ${resp.status}`);

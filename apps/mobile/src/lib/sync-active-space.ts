@@ -17,6 +17,7 @@ import {
   isMobileSyncInvalidated,
   runActiveMobileSpaceSync,
 } from "./mobile-sync";
+import { syncMobileSessionUser } from "./sync-lifecycle";
 
 export function confirmPendingSpaceSwitchChanges(
   pendingCount: number,
@@ -57,16 +58,25 @@ export async function syncActiveMobileSpace(
     return { ok: false, reason: "cancelled" };
   }
   const userId = session?.user.id ?? null;
+  if (
+    options?.expectedUserId !== undefined &&
+    userId !== options.expectedUserId
+  ) {
+    return { ok: false, reason: "cancelled" };
+  }
   const authToken = session?.access_token ?? "";
   if (authToken.length === 0) {
     return { ok: false, reason: "signed_out" };
   }
+  const activeEpoch = syncMobileSessionUser(userId);
   const outcome = await runActiveMobileSpaceSync({
     getAccessToken: async () => authToken,
     getStore: getMobileSpaceStore,
     apiBaseUrl: DEFAULT_MOBILE_API_URL,
-    syncEpoch: startEpoch,
+    syncEpoch: activeEpoch,
     ...(userId !== null ? { userId } : {}),
+    getCurrentSessionUserId: async () =>
+      (await getMobileSession())?.user.id ?? null,
     ...(options?.confirmPendingChanges !== undefined
       ? { confirmPendingChanges: options.confirmPendingChanges }
       : {}),
@@ -87,14 +97,22 @@ export async function syncActiveMobileSpace(
       dailyRecallWidget.updateSnapshot(props);
     },
   });
-  if (isMobileSyncInvalidated(startEpoch)) {
+  if (isMobileSyncInvalidated(activeEpoch)) {
     return { ok: false, reason: "cancelled" };
   }
   if (!outcome.ok) {
     if (outcome.reason === "pending_space_switch_confirmation") {
+      getOpenMobileSpaceStore()?.clearVerifiedUserId();
       markMobileSpaceBlocked("switch_cancelled");
     }
     return outcome;
+  }
+  const currentSession = await getMobileSession();
+  if (
+    isMobileSyncInvalidated(activeEpoch) ||
+    (currentSession?.user.id ?? null) !== userId
+  ) {
+    return { ok: false, reason: "cancelled" };
   }
   if (outcome.result.requiresSignIn) {
     const openStore = getOpenMobileSpaceStore();
@@ -109,12 +127,15 @@ export async function syncActiveMobileSpace(
     return outcome;
   }
   if (userId !== null && outcome.result.spaceId !== undefined) {
-    markMobileSpaceVerified({
-      userId,
-      spaceId: outcome.result.spaceId,
-      syncEpoch: startEpoch,
-      store: getMobileSpaceStore(),
-    });
+    const store = getMobileSpaceStore();
+    if (store.getActiveSpaceId() === outcome.result.spaceId) {
+      markMobileSpaceVerified({
+        userId,
+        spaceId: outcome.result.spaceId,
+        syncEpoch: activeEpoch,
+        store,
+      });
+    }
   }
   return outcome;
 }

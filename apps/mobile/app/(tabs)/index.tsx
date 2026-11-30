@@ -65,9 +65,11 @@ export default function LibraryScreen() {
     try {
       const outcome = await refreshLibraryView({
         sessionUserId: activeUserId,
+        getCurrentSessionUserId: () => sessionUserIdRef.current,
         getStore: getMobileSpaceStore,
         sync: () =>
           syncActiveMobileSpace({
+            expectedUserId: activeUserId,
             confirmPendingChanges: confirmPendingSpaceSwitchChanges,
           }),
       });
@@ -98,9 +100,11 @@ export default function LibraryScreen() {
         sync: async () => {
           const outcome = await refreshLibraryView({
             sessionUserId: activeUserId,
+            getCurrentSessionUserId: () => sessionUserIdRef.current,
             getStore: getMobileSpaceStore,
             sync: () =>
               syncActiveMobileSpace({
+                expectedUserId: activeUserId,
                 confirmPendingChanges: confirmPendingSpaceSwitchChanges,
               }),
           });

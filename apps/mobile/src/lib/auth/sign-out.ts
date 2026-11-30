@@ -3,7 +3,9 @@ import type { Session } from "@supabase/supabase-js";
 import {
   MobileSyncAbortedError,
   notifyMobileLocalDataCleared,
+  notifyMobileSpaceMismatch,
   raceMobileSyncWithAbort,
+  syncMobileSessionUser,
   withMobileSyncSuspended,
 } from "../sync-lifecycle";
 import type { MobileAuthStorage } from "./secure-storage";
@@ -152,6 +154,7 @@ export function createAuthStateChangeHandler(
   let activeWipe: Promise<void> | null = null;
   return async (event, nextSession) => {
     if (event === "SIGNED_OUT" && params.isSignOutInFlight?.() !== true) {
+      syncMobileSessionUser(null);
       if (activeWipe === null) {
         activeWipe = params.wipeLocalData().finally(() => {
           activeWipe = null;
@@ -161,6 +164,7 @@ export function createAuthStateChangeHandler(
       await activeWipe;
       return;
     }
+    syncMobileSessionUser(nextSession?.user.id ?? null);
     params.onSessionChange(nextSession);
   };
 }
@@ -267,6 +271,9 @@ export async function performMobileSpaceSwitch(
       return unhandled;
     }
   }
+
+  params.store.clearVerifiedUserId();
+  notifyMobileSpaceMismatch();
 
   const pendingCount = params.store.countPendingOutbox();
   if (pendingCount > 0 && params.force !== true) {

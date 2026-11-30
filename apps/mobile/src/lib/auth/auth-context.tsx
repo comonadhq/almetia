@@ -7,6 +7,7 @@ import {
   useState,
 } from "react";
 import { AppState } from "react-native";
+import { syncMobileSessionUser } from "../sync-lifecycle";
 import { createAuthStateChangeHandler } from "./sign-out";
 import {
   getMobileSupabaseClient,
@@ -59,6 +60,7 @@ export function MobileAuthProvider({
       .getSession()
       .then(({ data }) => {
         if (active) {
+          syncMobileSessionUser(data.session?.user.id ?? null);
           setSession(data.session);
         }
       })

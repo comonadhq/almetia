@@ -5,8 +5,10 @@ import {
 } from "./failed-outbox";
 import type { ActiveMobileSpaceSyncOutcome } from "./mobile-sync";
 import {
+  getActiveMobileSessionUserId,
   getMobileSyncEpoch,
   isMobileSyncInvalidated,
+  resetMobileSessionUser,
   subscribeMobileSyncInvalidation,
 } from "./sync-lifecycle";
 
@@ -53,6 +55,7 @@ export interface RecallDueCardRow {
 }
 
 let verificationState: MobileSpaceVerificationState = { status: "idle" };
+let latestRefreshToken = 0;
 const viewListeners = new Set<() => void>();
 
 function emitMobileSpaceViewChange(): void {
@@ -61,10 +64,10 @@ function emitMobileSpaceViewChange(): void {
   }
 }
 
-subscribeMobileSyncInvalidation(() => {
+subscribeMobileSyncInvalidation((reason) => {
   verificationState = {
     status: "blocked",
-    reason: "wiped",
+    reason,
     syncEpoch: getMobileSyncEpoch(),
   };
   emitMobileSpaceViewChange();
@@ -113,11 +116,33 @@ export function markMobileSpaceVerified(params: {
   readonly spaceId: string;
   readonly syncEpoch: number;
   readonly store?: LocalSpaceStore;
-}): void {
+}): boolean {
   if (isMobileSyncInvalidated(params.syncEpoch)) {
-    return;
+    return false;
   }
-  params.store?.setActiveSpaceOwner(params.spaceId, params.userId);
+  const activeSessionUserId = getActiveMobileSessionUserId();
+  if (
+    activeSessionUserId !== undefined &&
+    activeSessionUserId !== params.userId
+  ) {
+    return false;
+  }
+  if (params.store !== undefined) {
+    if (params.store.getActiveSpaceId() !== params.spaceId) {
+      return false;
+    }
+    const existingOwner = params.store.getVerifiedUserId();
+    if (existingOwner !== null && existingOwner !== params.userId) {
+      return false;
+    }
+    params.store.setActiveSpaceOwner(params.spaceId, params.userId);
+    if (
+      params.store.getActiveSpaceId() !== params.spaceId ||
+      params.store.getVerifiedUserId() !== params.userId
+    ) {
+      return false;
+    }
+  }
   verificationState = {
     status: "verified",
     userId: params.userId,
@@ -125,6 +150,7 @@ export function markMobileSpaceVerified(params: {
     syncEpoch: params.syncEpoch,
   };
   emitMobileSpaceViewChange();
+  return true;
 }
 
 export function markMobileSpaceBlocked(reason: MobileSpaceBlockReason): void {
@@ -137,6 +163,8 @@ export function markMobileSpaceBlocked(reason: MobileSpaceBlockReason): void {
 }
 
 export function resetMobileSpaceVerificationState(): void {
+  latestRefreshToken += 1;
+  resetMobileSessionUser();
   verificationState = { status: "idle" };
   emitMobileSpaceViewChange();
 }
@@ -231,16 +259,38 @@ export async function refreshLibraryView(params: {
   readonly sessionUserId: string | null;
   readonly getStore: () => LocalSpaceStore;
   readonly sync: () => Promise<ActiveMobileSpaceSyncOutcome>;
+  readonly getCurrentSessionUserId?: () =>
+    Promise<string | null> | string | null;
 }): Promise<LibraryRefreshOutcome> {
   if (params.sessionUserId === null) {
     return { docs: [], failedItems: [], syncError: null, verified: false };
   }
   const startEpoch = getMobileSyncEpoch();
+  const refreshToken = ++latestRefreshToken;
+  const isStaleRefresh = async (): Promise<boolean> => {
+    if (
+      isMobileSyncInvalidated(startEpoch) ||
+      refreshToken !== latestRefreshToken
+    ) {
+      return true;
+    }
+    const trackedUserId = getActiveMobileSessionUserId();
+    if (trackedUserId !== undefined && trackedUserId !== params.sessionUserId) {
+      return true;
+    }
+    if (params.getCurrentSessionUserId !== undefined) {
+      const currentUserId = await params.getCurrentSessionUserId();
+      if (currentUserId !== params.sessionUserId) {
+        return true;
+      }
+    }
+    return false;
+  };
   let outcome: ActiveMobileSpaceSyncOutcome;
   try {
     outcome = await params.sync();
   } catch (err) {
-    if (isMobileSyncInvalidated(startEpoch)) {
+    if (await isStaleRefresh()) {
       return { docs: [], failedItems: [], syncError: null, verified: false };
     }
     const syncError = err instanceof Error ? err.message : "Sync failed";
@@ -270,12 +320,13 @@ export async function refreshLibraryView(params: {
       verified: false,
     };
   }
-  if (isMobileSyncInvalidated(startEpoch)) {
+  if (await isStaleRefresh()) {
     return { docs: [], failedItems: [], syncError: null, verified: false };
   }
   if (!outcome.ok) {
     switch (outcome.reason) {
       case "pending_space_switch_confirmation":
+        params.getStore().clearVerifiedUserId();
         markMobileSpaceBlocked("switch_cancelled");
         return {
           docs: [],
@@ -293,7 +344,10 @@ export async function refreshLibraryView(params: {
     }
   }
   const result = outcome.result;
-  if (result.cancelled === true) {
+  if (
+    result.cancelled === true ||
+    (result.userId !== undefined && result.userId !== params.sessionUserId)
+  ) {
     return { docs: [], failedItems: [], syncError: null, verified: false };
   }
   if (result.requiresSignIn) {
@@ -308,14 +362,17 @@ export async function refreshLibraryView(params: {
   }
   const store = params.getStore();
   const activeSpaceId = store.getActiveSpaceId();
+  const existingOwner = store.getVerifiedUserId();
+  if (existingOwner !== null && existingOwner !== params.sessionUserId) {
+    return { docs: [], failedItems: [], syncError: null, verified: false };
+  }
   const spaceId = result.spaceId ?? activeSpaceId;
   if (
     spaceId === null ||
     spaceId.length === 0 ||
-    (result.spaceId !== undefined &&
-      activeSpaceId !== null &&
-      activeSpaceId !== result.spaceId) ||
-    isMobileSyncInvalidated(startEpoch)
+    activeSpaceId === null ||
+    activeSpaceId !== spaceId ||
+    (await isStaleRefresh())
   ) {
     revokeVerifiedSpaceOwner(store, params.sessionUserId);
     markMobileSpaceBlocked("lookup_failed");
@@ -326,12 +383,15 @@ export async function refreshLibraryView(params: {
       verified: false,
     };
   }
-  markMobileSpaceVerified({
+  const verified = markMobileSpaceVerified({
     userId: params.sessionUserId,
     spaceId,
     syncEpoch: startEpoch,
     store,
   });
+  if (!verified) {
+    return { docs: [], failedItems: [], syncError: null, verified: false };
+  }
   const snapshot = readVerifiedLibraryView({
     sessionUserId: params.sessionUserId,
     getStore: () => store,

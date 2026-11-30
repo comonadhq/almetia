@@ -5,11 +5,16 @@ export class MobileSyncAbortedError extends Error {
   }
 }
 
+export type MobileSyncInvalidationReason = "wiped" | "switch_cancelled";
+
 let syncEpoch = 0;
 let activeInvalidationCount = 0;
+let activeSessionUserId: string | null | undefined;
 let syncQueueTail: Promise<void> = Promise.resolve();
 const activeControllers = new Set<AbortController>();
-const invalidationListeners = new Set<() => void>();
+const invalidationListeners = new Set<
+  (reason: MobileSyncInvalidationReason) => void
+>();
 
 function abortActiveMobileSyncControllers(): void {
   for (const controller of activeControllers) {
@@ -17,8 +22,16 @@ function abortActiveMobileSyncControllers(): void {
   }
 }
 
+function emitMobileSyncInvalidation(
+  reason: MobileSyncInvalidationReason,
+): void {
+  for (const listener of invalidationListeners) {
+    listener(reason);
+  }
+}
+
 export function subscribeMobileSyncInvalidation(
-  listener: () => void,
+  listener: (reason: MobileSyncInvalidationReason) => void,
 ): () => void {
   invalidationListeners.add(listener);
   return () => {
@@ -27,9 +40,36 @@ export function subscribeMobileSyncInvalidation(
 }
 
 export function notifyMobileLocalDataCleared(): void {
-  for (const listener of invalidationListeners) {
-    listener();
+  emitMobileSyncInvalidation("wiped");
+}
+
+export function notifyMobileSpaceMismatch(): void {
+  emitMobileSyncInvalidation("switch_cancelled");
+}
+
+export function getActiveMobileSessionUserId(): string | null | undefined {
+  return activeSessionUserId;
+}
+
+export function syncMobileSessionUser(userId: string | null): number {
+  const normalized = userId !== null && userId.length > 0 ? userId : null;
+  if (
+    activeSessionUserId !== undefined &&
+    activeSessionUserId !== null &&
+    activeSessionUserId !== normalized
+  ) {
+    syncEpoch += 1;
+    abortActiveMobileSyncControllers();
+    emitMobileSyncInvalidation(
+      normalized === null ? "wiped" : "switch_cancelled",
+    );
   }
+  activeSessionUserId = normalized;
+  return syncEpoch;
+}
+
+export function resetMobileSessionUser(): void {
+  activeSessionUserId = undefined;
 }
 
 export function getMobileSyncEpoch(): number {

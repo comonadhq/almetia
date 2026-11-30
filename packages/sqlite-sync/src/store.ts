@@ -413,7 +413,25 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
       return;
     }
     driver.transaction(() => {
-      setActiveSpaceId(spaceId);
+      const currentSpaceId = getActiveSpaceId();
+      if (currentSpaceId !== null && currentSpaceId !== spaceId) {
+        return;
+      }
+      const currentUserId = getVerifiedUserId();
+      if (currentUserId !== null && currentUserId !== userId) {
+        return;
+      }
+      if (currentSpaceId === null) {
+        const cachedSpace = resolveCachedSpace();
+        if (
+          cachedSpace.kind === "ambiguous" ||
+          cachedSpace.kind === "unowned_data" ||
+          (cachedSpace.kind === "assigned" && cachedSpace.spaceId !== spaceId)
+        ) {
+          return;
+        }
+        setActiveSpaceId(spaceId);
+      }
       writeMeta("active_user_id", userId);
     });
   }

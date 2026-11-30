@@ -936,6 +936,14 @@ describe("@almetia/sqlite-sync", () => {
     store.setActiveSpaceOwner("space-b", "user-b");
     expect(store.getVerifiedUserId()).toBe("user-b");
 
+    store.setActiveSpaceOwner("space-b", "user-a");
+    expect(store.getActiveSpaceId()).toBe("space-b");
+    expect(store.getVerifiedUserId()).toBe("user-b");
+
+    store.setActiveSpaceOwner("space-a", "user-a");
+    expect(store.getActiveSpaceId()).toBe("space-b");
+    expect(store.getVerifiedUserId()).toBe("user-b");
+
     store.clearVerifiedUserId();
     expect(store.getActiveSpaceId()).toBe("space-b");
     expect(store.getVerifiedUserId()).toBeNull();

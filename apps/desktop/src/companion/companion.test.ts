@@ -297,6 +297,24 @@ describe("@almetia/desktop loopback companion", () => {
     expect(stats.documentsCount).toBe(2);
     expect(store.getSyncCursor()).toEqual({ xid: 51, seq: 11 });
 
+    await expect(
+      pullDelta({
+        store,
+        cloudApiBaseUrl: "http://cloud.local",
+        cloudAuthToken: "expired-desk",
+        fetchFn: async () => new Response("Unauthorized", { status: 401 }),
+      }),
+    ).rejects.toThrow("Sync pull failed with HTTP 401");
+
+    await expect(
+      pullDelta({
+        store,
+        cloudApiBaseUrl: "http://cloud.local",
+        cloudAuthToken: "forbidden-desk",
+        fetchFn: async () => new Response("Forbidden", { status: 403 }),
+      }),
+    ).rejects.toThrow("Sync pull failed with HTTP 403");
+
     store.close();
   });
 

@@ -16,6 +16,8 @@ import {
   subscribeMobileSpaceView,
 } from "./mobile-space-view";
 import { syncMobileSpace } from "./mobile-sync";
+import { syncMobileSessionUser } from "./sync-lifecycle";
+import { SIGNED_OUT_DAILY_RECALL_WIDGET_PROPS } from "./widget-props";
 
 function createMemoryStorage() {
   const entries = new Map<string, string>();
@@ -673,6 +675,468 @@ describe("@almetia/mobile Library and Daily Recall Space isolation", () => {
 
       after401Store.close();
     } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("prevents a stale Library refresh from overwriting active_user_id when the account switches to User B", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "almetia-mobile-stale-refresh-"));
+    const dbPath = join(dir, "mobile.db");
+    try {
+      const store = await createPopulatedSpaceAStore(dbPath);
+      store.setActiveSpaceOwner("space-a", "user-a");
+
+      const spaceBDelta = {
+        cursorXid: 60,
+        cursorSeq: 3,
+        nextCursor: { xid: 60, seq: 3 },
+        hasMore: false,
+        documents: [
+          {
+            id: "doc-space-b",
+            spaceId: "space-b",
+            kind: "web",
+            title: "Secret Space B Title",
+            author: "User B",
+            canonicalUrl: "https://almetia.com/space-b",
+            readingStatus: "archived",
+            brainStatus: "evergreen",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            syncSeq: 1,
+            syncXid: 60,
+            updatedAt: "2026-11-30T02:00:00.000Z",
+            deletedAt: null,
+          },
+        ],
+        snapshots: [],
+        highlights: [
+          {
+            id: "hl-space-b",
+            spaceId: "space-b",
+            documentId: "doc-space-b",
+            text: "Space B private highlight",
+            note: null,
+            color: null,
+            locationStart: null,
+            contentHash: "hash-b",
+            syncSeq: 2,
+            syncXid: 60,
+            updatedAt: "2026-11-30T02:00:01.000Z",
+            deletedAt: null,
+          },
+        ],
+        recallCards: [
+          {
+            id: "card-space-b",
+            spaceId: "space-b",
+            highlightId: "hl-space-b",
+            mode: "cloze",
+            front: "Space B Recall prompt",
+            back: "Secret Space B answer",
+            dueAt: "2026-11-30T00:00:00.000Z",
+            reps: 0,
+            muted: false,
+            syncSeq: 3,
+            syncXid: 60,
+            updatedAt: "2026-11-30T02:00:02.000Z",
+            deletedAt: null,
+          },
+        ],
+        notes: [],
+      };
+
+      const staleRefreshA = await refreshLibraryView({
+        sessionUserId: "user-a",
+        getStore: () => store,
+        sync: async () => ({
+          ok: true,
+          result: await syncMobileSpace({
+            store,
+            userId: "user-b",
+            apiBaseUrl: "http://api.local",
+            authToken: "jwt-b",
+            nowIso: "2026-11-30T02:05:00.000Z",
+            confirmPendingChanges: () => true,
+            fetchFn: async (url) => {
+              if (url.endsWith("/v1/space/me")) {
+                return new Response(JSON.stringify({ id: "space-b" }), {
+                  status: 200,
+                });
+              }
+              return new Response(JSON.stringify(spaceBDelta), { status: 200 });
+            },
+          }),
+        }),
+      });
+
+      expect(staleRefreshA).toEqual({
+        docs: [],
+        failedItems: [],
+        syncError: null,
+        verified: false,
+      });
+      expect(store.getActiveSpaceId()).toBe("space-b");
+      expect(store.getVerifiedUserId()).toBe("user-b");
+
+      let releaseStaleSync: (() => void) | undefined;
+      const staleSyncGate = new Promise<void>((resolve) => {
+        releaseStaleSync = resolve;
+      });
+      syncMobileSessionUser("user-a");
+      const concurrentRefreshA = refreshLibraryView({
+        sessionUserId: "user-a",
+        getStore: () => store,
+        sync: async () => {
+          await staleSyncGate;
+          return {
+            ok: true,
+            result: {
+              flushedCount: 0,
+              failedCount: 0,
+              queuedCount: 0,
+              requiresSignIn: false,
+              spaceId: "space-b",
+              userId: "user-a",
+              stats: store.getStats(),
+              widgetProps: SIGNED_OUT_DAILY_RECALL_WIDGET_PROPS,
+            },
+          };
+        },
+      });
+      syncMobileSessionUser("user-b");
+      releaseStaleSync?.();
+      expect(await concurrentRefreshA).toEqual({
+        docs: [],
+        failedItems: [],
+        syncError: null,
+        verified: false,
+      });
+      expect(store.getActiveSpaceId()).toBe("space-b");
+      expect(store.getVerifiedUserId()).toBe("user-b");
+
+      store.close();
+      resetMobileSpaceVerificationState();
+
+      const reopenedDriver = await openAutoSqlite(dbPath);
+      const reopenedStore = createLocalSpaceStore(reopenedDriver);
+      reopenedStore.initSchema();
+
+      expect(reopenedStore.getActiveSpaceId()).toBe("space-b");
+      expect(reopenedStore.getVerifiedUserId()).toBe("user-b");
+      expect(
+        readVerifiedLibraryView({
+          sessionUserId: "user-a",
+          getStore: () => reopenedStore,
+        }),
+      ).toEqual({ docs: [], failedItems: [] });
+      expect(
+        readAuthorizedRecallCards({
+          sessionUserId: "user-a",
+          getStore: () => reopenedStore,
+          nowIso: "2026-11-30T02:10:00.000Z",
+        }),
+      ).toEqual([]);
+      expect(
+        readVerifiedLibraryView({
+          sessionUserId: "user-b",
+          getStore: () => reopenedStore,
+        }).docs.map((d) => d.title),
+      ).toEqual(["Secret Space B Title"]);
+      expect(
+        readAuthorizedRecallCards({
+          sessionUserId: "user-b",
+          getStore: () => reopenedStore,
+          nowIso: "2026-11-30T02:10:00.000Z",
+        }).map((c) => c.back),
+      ).toEqual(["Secret Space B answer"]);
+
+      reopenedStore.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("clears active_user_id and both views immediately on HTTP 403 from sync pull and outbox flush", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "almetia-mobile-403-pull-"));
+    const dbPath = join(dir, "mobile.db");
+    let unsubscribe = () => {};
+    try {
+      const store = await createPopulatedSpaceAStore(dbPath);
+      store.setActiveSpaceOwner("space-a", "user-a");
+
+      let liveDocs = readVerifiedLibraryView({
+        sessionUserId: "user-a",
+        getStore: () => store,
+      }).docs;
+      let liveCards = readAuthorizedRecallCards({
+        sessionUserId: "user-a",
+        getStore: () => store,
+        nowIso: "2026-11-30T01:00:00.000Z",
+      });
+      expect(liveDocs.map((d) => d.title)).toEqual(["Secret Space A Title"]);
+      expect(liveCards.map((c) => c.front)).toEqual([
+        "Secret Space A card text",
+      ]);
+
+      unsubscribe = subscribeMobileSpaceView(() => {
+        liveDocs = readVerifiedLibraryView({
+          sessionUserId: "user-a",
+          getStore: () => store,
+        }).docs;
+        liveCards = readAuthorizedRecallCards({
+          sessionUserId: "user-a",
+          getStore: () => store,
+          nowIso: "2026-11-30T01:00:00.000Z",
+        });
+      });
+
+      const outcome403Pull = await refreshLibraryView({
+        sessionUserId: "user-a",
+        getStore: () => store,
+        sync: async () => ({
+          ok: true,
+          result: await syncMobileSpace({
+            store,
+            userId: "user-a",
+            apiBaseUrl: "http://api.local",
+            authToken: "revoked-on-pull",
+            nowIso: "2026-11-30T01:00:00.000Z",
+            fetchFn: async (url) => {
+              if (url.endsWith("/v1/space/me")) {
+                return new Response(JSON.stringify({ id: "space-a" }), {
+                  status: 200,
+                });
+              }
+              return new Response(JSON.stringify({ message: "Forbidden" }), {
+                status: 403,
+              });
+            },
+          }),
+        }),
+      });
+
+      expect(outcome403Pull.verified).toBe(false);
+      expect(outcome403Pull.docs).toEqual([]);
+      expect(outcome403Pull.failedItems).toEqual([]);
+      expect(outcome403Pull.syncError).toBe("Sign in to sync your Space.");
+      expect(liveDocs).toEqual([]);
+      expect(liveCards).toEqual([]);
+      expect(store.getVerifiedUserId()).toBeNull();
+
+      unsubscribe();
+      unsubscribe = () => {};
+      store.close();
+      resetMobileSpaceVerificationState();
+
+      const reopenedDriver = await openAutoSqlite(dbPath);
+      const reopenedStore = createLocalSpaceStore(reopenedDriver);
+      reopenedStore.initSchema();
+      expect(reopenedStore.getVerifiedUserId()).toBeNull();
+      expect(
+        readVerifiedLibraryView({
+          sessionUserId: "user-a",
+          getStore: () => reopenedStore,
+        }),
+      ).toEqual({ docs: [], failedItems: [] });
+      expect(
+        readAuthorizedRecallCards({
+          sessionUserId: "user-a",
+          getStore: () => reopenedStore,
+          nowIso: "2026-11-30T01:05:00.000Z",
+        }),
+      ).toEqual([]);
+
+      reopenedStore.setActiveSpaceOwner("space-a", "user-a");
+      reopenedStore.enqueueOutbox(
+        "pending-403-flush",
+        "save_url",
+        { url: "https://almetia.com/flush-403" },
+        { spaceId: "space-a", createdAtIso: "2026-11-30T01:00:00.000Z" },
+      );
+
+      const outcome403Flush = await refreshLibraryView({
+        sessionUserId: "user-a",
+        getStore: () => reopenedStore,
+        sync: async () => ({
+          ok: true,
+          result: await syncMobileSpace({
+            store: reopenedStore,
+            userId: "user-a",
+            apiBaseUrl: "http://api.local",
+            authToken: "revoked-on-flush",
+            nowIso: "2026-11-30T01:05:00.000Z",
+            fetchFn: async (url) => {
+              if (url.endsWith("/v1/space/me")) {
+                return new Response(JSON.stringify({ id: "space-a" }), {
+                  status: 200,
+                });
+              }
+              return new Response(JSON.stringify({ message: "Forbidden" }), {
+                status: 403,
+              });
+            },
+          }),
+        }),
+      });
+
+      expect(outcome403Flush.verified).toBe(false);
+      expect(outcome403Flush.docs).toEqual([]);
+      expect(outcome403Flush.syncError).toBe("Sign in to sync your Space.");
+      expect(reopenedStore.getVerifiedUserId()).toBeNull();
+      expect(reopenedStore.getOutboxItem("pending-403-flush")?.status).toBe(
+        "queued",
+      );
+
+      reopenedStore.close();
+    } finally {
+      unsubscribe();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("clears active_user_id and both views before confirmation on Space mismatch and keeps obsolete Space closed after Cancel and restart", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "almetia-mobile-space-mismatch-"));
+    const dbPath = join(dir, "mobile.db");
+    let unsubscribe = () => {};
+    try {
+      const store = await createPopulatedSpaceAStore(dbPath);
+      store.setActiveSpaceOwner("space-a", "user-a");
+      store.enqueueOutbox(
+        "pending-a-keep",
+        "save_url",
+        { url: "https://almetia.com/keep-pending" },
+        { spaceId: "space-a" },
+      );
+
+      let liveDocs = readVerifiedLibraryView({
+        sessionUserId: "user-a",
+        getStore: () => store,
+      }).docs;
+      let liveCards = readAuthorizedRecallCards({
+        sessionUserId: "user-a",
+        getStore: () => store,
+        nowIso: "2026-11-30T01:00:00.000Z",
+      });
+      expect(liveDocs.map((d) => d.title)).toEqual(["Secret Space A Title"]);
+      expect(liveCards.map((c) => c.front)).toEqual([
+        "Secret Space A card text",
+      ]);
+
+      unsubscribe = subscribeMobileSpaceView(() => {
+        liveDocs = readVerifiedLibraryView({
+          sessionUserId: "user-a",
+          getStore: () => store,
+        }).docs;
+        liveCards = readAuthorizedRecallCards({
+          sessionUserId: "user-a",
+          getStore: () => store,
+          nowIso: "2026-11-30T01:00:00.000Z",
+        });
+      });
+
+      let markPromptOpened: (() => void) | undefined;
+      const promptOpened = new Promise<void>((resolve) => {
+        markPromptOpened = resolve;
+      });
+      let resolvePrompt: ((confirmed: boolean) => void) | undefined;
+      const promptDecision = new Promise<boolean>((resolve) => {
+        resolvePrompt = resolve;
+      });
+
+      const refreshPromise = refreshLibraryView({
+        sessionUserId: "user-a",
+        getStore: () => store,
+        sync: async () => {
+          const result = await syncMobileSpace({
+            store,
+            userId: "user-a",
+            apiBaseUrl: "http://api.local",
+            authToken: "jwt-a-reassigned",
+            nowIso: "2026-11-30T01:10:00.000Z",
+            confirmPendingChanges: () => {
+              markPromptOpened?.();
+              return promptDecision;
+            },
+            fetchFn: async (url) => {
+              if (url.endsWith("/v1/space/me")) {
+                return new Response(
+                  JSON.stringify({ id: "space-a-reassigned" }),
+                  { status: 200 },
+                );
+              }
+              return new Response("unexpected", { status: 500 });
+            },
+          });
+          if (result.pendingSpaceSwitchCount !== undefined) {
+            return {
+              ok: false,
+              reason: "pending_space_switch_confirmation",
+              pendingCount: result.pendingSpaceSwitchCount,
+            };
+          }
+          return { ok: true, result };
+        },
+      });
+
+      await promptOpened;
+
+      expect(store.getVerifiedUserId()).toBeNull();
+      expect(liveDocs).toEqual([]);
+      expect(liveCards).toEqual([]);
+      expect(
+        readVerifiedLibraryView({
+          sessionUserId: "user-a",
+          getStore: () => store,
+        }),
+      ).toEqual({ docs: [], failedItems: [] });
+      expect(
+        readAuthorizedRecallCards({
+          sessionUserId: "user-a",
+          getStore: () => store,
+          nowIso: "2026-11-30T01:10:00.000Z",
+        }),
+      ).toEqual([]);
+      expect(store.getActiveSpaceId()).toBe("space-a");
+      expect(store.listDocuments().map((d) => d.id)).toEqual(["doc-space-a"]);
+      expect(store.getOutboxItem("pending-a-keep")).not.toBeNull();
+
+      resolvePrompt?.(false);
+      const outcome = await refreshPromise;
+      expect(outcome.verified).toBe(false);
+      expect(outcome.docs).toEqual([]);
+      expect(outcome.failedItems).toEqual([]);
+      expect(store.getVerifiedUserId()).toBeNull();
+
+      unsubscribe();
+      unsubscribe = () => {};
+      store.close();
+      resetMobileSpaceVerificationState();
+
+      const reopenedDriver = await openAutoSqlite(dbPath);
+      const reopenedStore = createLocalSpaceStore(reopenedDriver);
+      reopenedStore.initSchema();
+
+      expect(reopenedStore.getActiveSpaceId()).toBe("space-a");
+      expect(reopenedStore.getVerifiedUserId()).toBeNull();
+      expect(reopenedStore.getOutboxItem("pending-a-keep")).not.toBeNull();
+      expect(
+        readVerifiedLibraryView({
+          sessionUserId: "user-a",
+          getStore: () => reopenedStore,
+        }),
+      ).toEqual({ docs: [], failedItems: [] });
+      expect(
+        readAuthorizedRecallCards({
+          sessionUserId: "user-a",
+          getStore: () => reopenedStore,
+          nowIso: "2026-11-30T01:15:00.000Z",
+        }),
+      ).toEqual([]);
+
+      reopenedStore.close();
+    } finally {
+      unsubscribe();
       rmSync(dir, { recursive: true, force: true });
     }
   });
