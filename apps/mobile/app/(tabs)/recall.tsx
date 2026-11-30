@@ -1,15 +1,16 @@
 import type { ReviewRating } from "@almetia/schemas";
-import { useCallback, useEffect, useState } from "react";
+import { useFocusEffect } from "expo-router";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
+import { useMobileAuth } from "@/lib/auth/auth-context";
 import { getMobileSpaceStore } from "@/lib/local-db";
+import {
+  getMobileSpaceVerificationState,
+  readAuthorizedRecallCards,
+  type RecallDueCardRow,
+  subscribeMobileSpaceView,
+} from "@/lib/mobile-space-view";
 import { queueOfflineReview } from "@/lib/mobile-sync";
-
-interface DueCard {
-  readonly id: string;
-  readonly front: string;
-  readonly back: string | null;
-  readonly document_title: string | null;
-}
 
 const RATINGS: readonly {
   readonly value: ReviewRating;
@@ -22,26 +23,60 @@ const RATINGS: readonly {
 ];
 
 export default function MobileRecallScreen() {
-  const [cards, setCards] = useState<readonly DueCard[]>([]);
+  const { session, userEmail } = useMobileAuth();
+  const sessionUserId = session?.user.id ?? userEmail ?? null;
+  const sessionUserIdRef = useRef<string | null>(sessionUserId);
+  sessionUserIdRef.current = sessionUserId;
+  const lastUserIdRef = useRef<string | null>(sessionUserId);
+  const [cards, setCards] = useState<readonly RecallDueCardRow[]>([]);
 
   const reload = useCallback(() => {
-    const store = getMobileSpaceStore();
-    setCards(store.listDueRecallCards(new Date().toISOString(), 15));
+    const nextCards = readAuthorizedRecallCards({
+      sessionUserId: sessionUserIdRef.current,
+      previousUserId: lastUserIdRef.current,
+      getStore: getMobileSpaceStore,
+    });
+    setCards(nextCards);
   }, []);
 
+  useEffect(() => subscribeMobileSpaceView(reload), [reload]);
+
+  useFocusEffect(
+    useCallback(() => {
+      reload();
+    }, [reload]),
+  );
+
   useEffect(() => {
+    if (sessionUserId === null) {
+      setCards([]);
+      lastUserIdRef.current = null;
+      return;
+    }
+    if (
+      lastUserIdRef.current !== null &&
+      lastUserIdRef.current !== sessionUserId
+    ) {
+      setCards([]);
+    }
     reload();
-  }, [reload]);
+    lastUserIdRef.current = sessionUserId;
+  }, [sessionUserId, reload]);
 
   const current = cards[0];
 
   function handleRate(rating: ReviewRating) {
-    if (current === undefined) return;
+    if (current === undefined || sessionUserIdRef.current === null) return;
+    const verification = getMobileSpaceVerificationState();
+    if (verification.status === "blocked") return;
     const store = getMobileSpaceStore();
     queueOfflineReview(store, {
       id: `review:${current.id}:${Date.now()}`,
       cardId: current.id,
       rating,
+      ...(verification.status === "verified"
+        ? { spaceId: verification.spaceId }
+        : {}),
     });
     setCards((prev) => prev.slice(1));
   }

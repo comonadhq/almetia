@@ -1,6 +1,9 @@
 import { type LocalSpaceStore, wipe } from "@almetia/sqlite-sync";
 import type { Session } from "@supabase/supabase-js";
-import { withMobileSyncSuspended } from "../sync-lifecycle";
+import {
+  notifyMobileLocalDataCleared,
+  withMobileSyncSuspended,
+} from "../sync-lifecycle";
 import type { MobileAuthStorage } from "./secure-storage";
 
 export {
@@ -285,6 +288,7 @@ export async function performMobileSpaceSwitch(
     }
   } finally {
     await params.resetWidget?.();
+    notifyMobileLocalDataCleared();
   }
   const nextStore =
     params.reopenStore !== undefined ? params.reopenStore() : params.store;

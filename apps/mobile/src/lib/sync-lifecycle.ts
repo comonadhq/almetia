@@ -9,10 +9,26 @@ let syncEpoch = 0;
 let activeInvalidationCount = 0;
 let syncQueueTail: Promise<void> = Promise.resolve();
 const activeControllers = new Set<AbortController>();
+const invalidationListeners = new Set<() => void>();
 
 function abortActiveMobileSyncControllers(): void {
   for (const controller of activeControllers) {
     controller.abort();
+  }
+}
+
+export function subscribeMobileSyncInvalidation(
+  listener: () => void,
+): () => void {
+  invalidationListeners.add(listener);
+  return () => {
+    invalidationListeners.delete(listener);
+  };
+}
+
+export function notifyMobileLocalDataCleared(): void {
+  for (const listener of invalidationListeners) {
+    listener();
   }
 }
 
@@ -87,6 +103,7 @@ export async function runWithMobileSyncAbort<T>(
 export async function invalidateMobileSync(): Promise<number> {
   syncEpoch += 1;
   abortActiveMobileSyncControllers();
+  notifyMobileLocalDataCleared();
   await syncQueueTail;
   return syncEpoch;
 }
@@ -97,6 +114,7 @@ export async function withMobileSyncSuspended<T>(
   activeInvalidationCount += 1;
   syncEpoch += 1;
   abortActiveMobileSyncControllers();
+  notifyMobileLocalDataCleared();
   try {
     await syncQueueTail;
     return await operation();
@@ -104,5 +122,6 @@ export async function withMobileSyncSuspended<T>(
     syncEpoch += 1;
     abortActiveMobileSyncControllers();
     activeInvalidationCount = Math.max(0, activeInvalidationCount - 1);
+    notifyMobileLocalDataCleared();
   }
 }

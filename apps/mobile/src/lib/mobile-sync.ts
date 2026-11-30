@@ -95,6 +95,7 @@ export interface MobileSyncResult {
   readonly queuedCount: number;
   readonly requiresSignIn: boolean;
   readonly cancelled?: true;
+  readonly spaceId?: string;
   readonly stats: SyncCursorState;
   readonly widgetProps: DailyRecallWidgetProps;
 }
@@ -360,6 +361,7 @@ async function syncMobileSpaceUnlocked(
     failedCount: flushed.failedCount,
     queuedCount: flushed.queuedCount,
     requiresSignIn: pulled.requiresSignIn,
+    ...(!pulled.requiresSignIn ? { spaceId: prepared.spaceId } : {}),
     stats: pulled.stats,
     widgetProps: pulled.widgetProps,
   };
