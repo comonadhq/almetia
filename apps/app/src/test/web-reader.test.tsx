@@ -1023,4 +1023,121 @@ describe("Web Reader mounted behavior", () => {
     );
     expect(scrollCalls).toEqual([200]);
   });
+
+  test("reconciles scrolling back to previously saved progress while an earlier write is still in flight", async () => {
+    const progressWrites: number[] = [];
+    const firstWriteStarted = Promise.withResolvers<void>();
+    const firstWriteGate = Promise.withResolvers<Response>();
+    const scrollCalls: number[] = [];
+    Object.defineProperty(window, "scrollTo", {
+      configurable: true,
+      writable: true,
+      value: (options: ScrollToOptions | number) => {
+        if (typeof options === "object" && typeof options.top === "number") {
+          scrollCalls.push(options.top);
+        }
+      },
+    });
+    setWindowScrollMetrics({
+      scrollY: 0,
+      scrollHeight: 2000,
+      innerHeight: 1000,
+    });
+    testNavigation.params = { id: DOC_A_ID };
+
+    installFetchMock((url, init) => {
+      if (url.includes("/trpc/documents.get")) {
+        return trpcOk({
+          document: {
+            id: DOC_A_ID,
+            spaceId: "99999999-9999-4999-8999-999999999999",
+            kind: "web",
+            title: "In-Flight Progress Reader",
+            author: null,
+            canonicalUrl: null,
+            readingStatus: "inbox",
+            brainStatus: "none",
+            fetchStatus: "ready",
+            readingProgress: 0.2,
+            createdAt: "2026-11-30T10:00:00.000Z",
+            updatedAt: "2026-11-30T10:00:00.000Z",
+          },
+          snapshot: {
+            id: SNAP_A_V2,
+            markdownContent: MARKDOWN_A,
+            extractedWith: "defuddle",
+            capturedAt: "2026-11-30T10:00:00.000Z",
+          },
+          highlights: [],
+          projectIds: [],
+          projects: [],
+        });
+      }
+      if (url.includes("/trpc/documents.updateProgress")) {
+        const parsed = z
+          .object({ readingProgress: z.number() })
+          .parse(readTrpcInput(url, init));
+        progressWrites.push(parsed.readingProgress);
+        if (progressWrites.length === 1) {
+          firstWriteStarted.resolve();
+          return firstWriteGate.promise;
+        }
+        return trpcOk({
+          document: {
+            id: DOC_A_ID,
+            readingProgress: parsed.readingProgress,
+            syncSeq: 26,
+            syncXid: 411,
+            updatedAt: "2026-11-30T10:07:00.000Z",
+          },
+        });
+      }
+      if (url.includes("/trpc/projects.list")) return trpcOk({ projects: [] });
+      if (url.includes("/trpc/brain.relatedHighlights")) {
+        return trpcOk({ documentId: DOC_A_ID, related: [] });
+      }
+      return trpcOk({});
+    });
+
+    render(<DocumentReaderPage />);
+    await waitFor(() => {
+      expect(scrollCalls).toEqual([200]);
+    });
+
+    setWindowScrollMetrics({
+      scrollY: 800,
+      scrollHeight: 2000,
+      innerHeight: 1000,
+    });
+    fireEvent.scroll(window);
+    await firstWriteStarted.promise;
+    expect(progressWrites).toEqual([0.8]);
+
+    setWindowScrollMetrics({
+      scrollY: 200,
+      scrollHeight: 2000,
+      innerHeight: 1000,
+    });
+    fireEvent.scroll(window);
+    await Bun.sleep(450);
+
+    firstWriteGate.resolve(
+      trpcOk({
+        document: {
+          id: DOC_A_ID,
+          readingProgress: 0.8,
+          syncSeq: 25,
+          syncXid: 410,
+          updatedAt: "2026-11-30T10:06:00.000Z",
+        },
+      }),
+    );
+
+    await waitFor(
+      () => {
+        expect(progressWrites).toEqual([0.8, 0.2]);
+      },
+      { timeout: 1500 },
+    );
+  });
 });

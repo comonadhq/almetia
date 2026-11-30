@@ -70,8 +70,59 @@ export function useReadingProgressSync({
 
     let cancelled = false;
     let armed = false;
+    let inFlight = false;
+    let desiredProgress: number | null = null;
+    let scrollUpdatedDuringFlight = false;
     const targetDocId = documentId;
     const saver = createDebouncedProgressSaver(debounceMs);
+
+    function flushProgress() {
+      if (cancelled || activeDocIdRef.current !== targetDocId || inFlight) {
+        return;
+      }
+      const target = desiredProgress;
+      if (target === null) {
+        return;
+      }
+      if (Math.abs(target - lastPersistedRef.current) < 0.01) {
+        desiredProgress = null;
+        return;
+      }
+      inFlight = true;
+      scrollUpdatedDuringFlight = false;
+      const client = createApiClient();
+      void updateDocumentProgress(client, {
+        documentId: targetDocId,
+        readingProgress: target,
+      })
+        .then(() => {
+          if (cancelled || activeDocIdRef.current !== targetDocId) {
+            return;
+          }
+          lastPersistedRef.current = target;
+          if (!scrollUpdatedDuringFlight) {
+            desiredProgress = null;
+          }
+        })
+        .catch(() => {
+          if (!scrollUpdatedDuringFlight) {
+            desiredProgress = null;
+          }
+        })
+        .finally(() => {
+          inFlight = false;
+          if (
+            !cancelled &&
+            activeDocIdRef.current === targetDocId &&
+            scrollUpdatedDuringFlight &&
+            desiredProgress !== null &&
+            Math.abs(desiredProgress - lastPersistedRef.current) >= 0.01
+          ) {
+            scrollUpdatedDuringFlight = false;
+            saver.schedule(flushProgress);
+          }
+        });
+    }
 
     const rafId = window.requestAnimationFrame(() => {
       if (cancelled || activeDocIdRef.current !== targetDocId) {
@@ -105,25 +156,11 @@ export function useReadingProgressSync({
         return;
       }
       setProgress(next);
-      saver.schedule(() => {
-        if (cancelled || activeDocIdRef.current !== targetDocId) {
-          return;
-        }
-        if (Math.abs(next - lastPersistedRef.current) < 0.01) {
-          return;
-        }
-        const client = createApiClient();
-        void updateDocumentProgress(client, {
-          documentId: targetDocId,
-          readingProgress: next,
-        })
-          .then(() => {
-            if (!cancelled && activeDocIdRef.current === targetDocId) {
-              lastPersistedRef.current = next;
-            }
-          })
-          .catch(() => {});
-      });
+      desiredProgress = next;
+      if (inFlight) {
+        scrollUpdatedDuringFlight = true;
+      }
+      saver.schedule(flushProgress);
     }
 
     window.addEventListener("scroll", handleScroll, { passive: true });
