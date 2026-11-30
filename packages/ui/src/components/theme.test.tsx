@@ -1,6 +1,8 @@
-import { describe, expect, test } from "bun:test";
-import { render, screen, userEvent, waitFor } from "../test/setup";
+import { afterEach, describe, expect, test } from "bun:test";
+import { cleanup, render, screen, userEvent, waitFor } from "../test/setup";
 import { createThemePreference, ThemePreferences, ThemeSwitch } from "./theme";
+
+afterEach(cleanup);
 
 describe("ThemeSwitch and ThemePreferences", () => {
   test("switches between light, dark, and system and persists across reload", async () => {

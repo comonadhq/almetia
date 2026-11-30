@@ -1,4 +1,3 @@
-import { afterEach } from "bun:test";
 import { JSDOM } from "jsdom";
 
 declare global {
@@ -6,6 +5,51 @@ declare global {
 }
 
 let initialized = false;
+
+const FORCE_WINDOW_GLOBALS = new Set([
+  "window",
+  "document",
+  "navigator",
+  "AbortController",
+  "AbortSignal",
+  "Event",
+  "EventTarget",
+  "CustomEvent",
+  "getComputedStyle",
+  "localStorage",
+  "sessionStorage",
+]);
+
+const SKIP_WINDOW_GLOBALS = new Set([
+  "globalThis",
+  "self",
+  "top",
+  "parent",
+  "frames",
+  "length",
+  "name",
+  "location",
+  "history",
+  "console",
+  "setTimeout",
+  "clearTimeout",
+  "setInterval",
+  "clearInterval",
+  "queueMicrotask",
+  "fetch",
+  "Request",
+  "Response",
+  "Headers",
+  "URL",
+  "URLSearchParams",
+  "TextEncoder",
+  "TextDecoder",
+  "atob",
+  "btoa",
+  "structuredClone",
+  "performance",
+  "crypto",
+]);
 
 export function ensureDom(): void {
   if (initialized) {
@@ -20,58 +64,25 @@ export function ensureDom(): void {
         url: "http://localhost/",
       },
     );
-    const keys = [
-      "window",
-      "Window",
-      "document",
-      "Document",
-      "ShadowRoot",
-      "AbortController",
-      "AbortSignal",
-      "navigator",
-      "HTMLElement",
-      "HTMLButtonElement",
-      "HTMLInputElement",
-      "HTMLTextAreaElement",
-      "HTMLSelectElement",
-      "HTMLFormElement",
-      "HTMLLabelElement",
-      "HTMLAnchorElement",
-      "HTMLDivElement",
-      "HTMLSpanElement",
-      "HTMLFieldSetElement",
-      "HTMLDialogElement",
-      "SVGElement",
-      "Element",
-      "Node",
-      "Text",
-      "DocumentFragment",
-      "Event",
-      "CustomEvent",
-      "MouseEvent",
-      "KeyboardEvent",
-      "FocusEvent",
-      "InputEvent",
-      "MutationObserver",
-      "DOMParser",
-      "NodeFilter",
-      "Range",
-      "Selection",
-      "CSSStyleSheet",
-      "CSS",
-      "DOMRect",
-      "getComputedStyle",
-      "localStorage",
-      "sessionStorage",
-      "requestAnimationFrame",
-      "cancelAnimationFrame",
-    ] as const;
 
-    for (const key of keys) {
+    for (const key of Object.getOwnPropertyNames(dom.window)) {
+      if (SKIP_WINDOW_GLOBALS.has(key)) {
+        continue;
+      }
+      const shouldCopy =
+        FORCE_WINDOW_GLOBALS.has(key) ||
+        (/^[A-Z]/.test(key) && Reflect.get(globalThis, key) === undefined);
+      if (!shouldCopy) {
+        continue;
+      }
       const value: unknown = Reflect.get(dom.window, key);
       if (value !== undefined) {
         Reflect.set(globalThis, key, value);
       }
+    }
+
+    if (typeof Reflect.get(globalThis, "PointerEvent") === "undefined") {
+      Reflect.set(globalThis, "PointerEvent", dom.window.MouseEvent);
     }
 
     if (
@@ -86,10 +97,6 @@ export function ensureDom(): void {
       Reflect.set(dom.window, "cancelAnimationFrame", caf);
       Reflect.set(globalThis, "requestAnimationFrame", raf);
       Reflect.set(globalThis, "cancelAnimationFrame", caf);
-    }
-
-    if (typeof Reflect.get(globalThis, "PointerEvent") === "undefined") {
-      Reflect.set(globalThis, "PointerEvent", dom.window.MouseEvent);
     }
 
     Reflect.set(dom.window, "matchMedia", (query: string) => ({
@@ -141,7 +148,3 @@ const userEventModule = await import("@testing-library/user-event");
 export const { act, cleanup, fireEvent, render, screen, waitFor, within } =
   testingLibrary;
 export const userEvent = userEventModule.default;
-
-afterEach(() => {
-  cleanup();
-});

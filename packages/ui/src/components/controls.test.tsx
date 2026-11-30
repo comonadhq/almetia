@@ -1,6 +1,6 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { useState } from "react";
-import { render, screen, userEvent } from "../test/setup";
+import { cleanup, render, screen, userEvent } from "../test/setup";
 import { Field, FieldDescription, FieldError, FieldLabel } from "./field";
 import { Input } from "./input";
 import { OTPInput, OTPInputGroup, OTPInputSlot } from "./otp-input";
@@ -16,6 +16,8 @@ import {
   SelectTrigger,
   SelectValue,
 } from "./select";
+
+afterEach(cleanup);
 
 describe("Form controls", () => {
   test("Field links label, input, description, and error by accessible name", async () => {

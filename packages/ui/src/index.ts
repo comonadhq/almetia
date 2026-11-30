@@ -1,6 +1,33 @@
+export {
+  AlertDialog,
+  AlertDialogBackdrop,
+  AlertDialogClose,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+} from "./components/alert-dialog";
 export { AlmetiaMark } from "./components/almetia-mark";
 export { Button } from "./components/button";
 export { buttonVariants } from "./components/button-variants";
+export {
+  Dialog,
+  DialogBackdrop,
+  DialogClose,
+  DialogContent,
+  DialogDescription,
+  DialogTitle,
+  DialogTrigger,
+} from "./components/dialog";
+export {
+  Drawer,
+  DrawerBackdrop,
+  DrawerClose,
+  DrawerContent,
+  DrawerDescription,
+  DrawerTitle,
+  DrawerTrigger,
+} from "./components/drawer";
 export {
   Field,
   FieldDescription,
@@ -17,6 +44,15 @@ export {
   OTPInputSeparator,
   OTPInputSlot,
 } from "./components/otp-input";
+export {
+  Popover,
+  PopoverArrow,
+  PopoverClose,
+  PopoverContent,
+  PopoverDescription,
+  PopoverTitle,
+  PopoverTrigger,
+} from "./components/popover";
 export {
   SegmentedControl,
   SegmentedControlIndicator,
