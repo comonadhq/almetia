@@ -258,6 +258,17 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
     );
   });
 
+  test("preserves trailing hashes in heading text unless separated by whitespace as ATX closing hashes", () => {
+    const projected = projectMarkdownToReaderText(
+      ["# C#", "", "## F#", "", "### C# Guide ###", "", "# ###"].join("\n"),
+    );
+    expect(projected.blocks.map((block) => block.text)).toEqual([
+      "C#",
+      "F#",
+      "C# Guide",
+    ]);
+  });
+
   test("rejects non-finite and out-of-range Document progress payloads", () => {
     expect(
       DocumentProgressUpdateInputSchema.safeParse({

@@ -155,10 +155,11 @@ export function projectMarkdownToReaderText(
       continue;
     }
 
-    const headingMatch = /^(#{1,6})\s+(.+?)\s*#*$/.exec(trimmed);
+    const headingMatch = /^(#{1,6})\s+(.+)$/.exec(trimmed);
     if (headingMatch !== null) {
       const hashes = headingMatch[1] ?? "#";
-      const content = stripInlineMarkdown(headingMatch[2] ?? "");
+      const rawHeading = (headingMatch[2] ?? "").replace(/(?:^|\s+)#+\s*$/, "");
+      const content = stripInlineMarkdown(rawHeading);
       if (content.length > 0) {
         rawBlocks.push({
           kind: "heading",
