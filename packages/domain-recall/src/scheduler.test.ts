@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   canEnrollDocumentForRecall,
+  clampReviewedAt,
   type RecallCardState,
   scheduleRecallCard,
   selectDailyQueue,
@@ -107,5 +108,131 @@ describe("@almetia/domain-recall", () => {
       "active-due",
       "passive-due",
     ]);
+  });
+
+  test("clamps client review times to [max(cardCreatedAt, lastReviewedAt), receivedAt] while keeping raw client time", () => {
+    const cardId = "11111111-1111-4111-8111-111111111111";
+    const cardCreatedAt = new Date("2026-11-29T08:00:00.000Z");
+    const lastReviewedAt = new Date("2026-11-29T10:00:00.000Z");
+    const receivedAt = new Date("2026-11-29T12:00:00.000Z");
+
+    const inRangeTime = new Date("2026-11-29T11:00:00.000Z");
+    const inRange = clampReviewedAt(
+      { cardId, rating: 3, reviewedAt: inRangeTime },
+      { cardCreatedAt, lastReviewedAt, receivedAt },
+    );
+    expect(inRange.reviewedAt.toISOString()).toBe(inRangeTime.toISOString());
+    expect(inRange.clientReviewedAt?.toISOString()).toBe(
+      inRangeTime.toISOString(),
+    );
+
+    const beforeCreationTime = new Date("2026-11-29T07:00:00.000Z");
+    const beforeCreation = clampReviewedAt(
+      { cardId, rating: 3, reviewedAt: beforeCreationTime },
+      { cardCreatedAt, lastReviewedAt: null, receivedAt },
+    );
+    expect(beforeCreation.reviewedAt.toISOString()).toBe(
+      cardCreatedAt.toISOString(),
+    );
+    expect(beforeCreation.clientReviewedAt?.toISOString()).toBe(
+      beforeCreationTime.toISOString(),
+    );
+
+    const beforeLastReviewTime = new Date("2026-11-29T09:00:00.000Z");
+    const beforeLastReview = clampReviewedAt(
+      { cardId, rating: 2, reviewedAt: beforeLastReviewTime },
+      { cardCreatedAt, lastReviewedAt, receivedAt },
+    );
+    expect(beforeLastReview.reviewedAt.toISOString()).toBe(
+      lastReviewedAt.toISOString(),
+    );
+    expect(beforeLastReview.clientReviewedAt?.toISOString()).toBe(
+      beforeLastReviewTime.toISOString(),
+    );
+
+    const futureTime = new Date("2026-11-29T15:00:00.000Z");
+    const afterReceipt = clampReviewedAt(
+      { cardId, rating: 4, reviewedAt: futureTime },
+      { cardCreatedAt, lastReviewedAt, receivedAt },
+    );
+    expect(afterReceipt.reviewedAt.toISOString()).toBe(
+      receivedAt.toISOString(),
+    );
+    expect(afterReceipt.clientReviewedAt?.toISOString()).toBe(
+      futureTime.toISOString(),
+    );
+
+    const omitted = clampReviewedAt(
+      { cardId, rating: 3 },
+      { cardCreatedAt, lastReviewedAt, receivedAt },
+    );
+    expect(omitted.reviewedAt.toISOString()).toBe(receivedAt.toISOString());
+    expect(omitted.clientReviewedAt).toBeNull();
+
+    const skewedLastReview = new Date("2026-11-29T13:00:00.000Z");
+    const skewed = clampReviewedAt(
+      { cardId, rating: 3, reviewedAt: inRangeTime },
+      { cardCreatedAt, lastReviewedAt: skewedLastReview, receivedAt },
+    );
+    expect(skewed.reviewedAt.toISOString()).toBe(
+      skewedLastReview.toISOString(),
+    );
+    expect(skewed.clientReviewedAt?.toISOString()).toBe(
+      inRangeTime.toISOString(),
+    );
+
+    const reclamped = clampReviewedAt(beforeLastReview, {
+      cardCreatedAt,
+      lastReviewedAt,
+      receivedAt,
+    });
+    expect(reclamped).toEqual(beforeLastReview);
+  });
+
+  test("keeps due date after the newer grade when an older grade arrives last", () => {
+    const cardCreatedAt = new Date("2026-11-29T08:00:00.000Z");
+    const olderGradeTime = new Date("2026-11-29T10:00:00.000Z");
+    const newerGradeTime = new Date("2026-11-29T11:00:00.000Z");
+    const receivedAt = new Date("2026-11-29T12:00:00.000Z");
+
+    const initialCard = makeNewCard({ dueAt: cardCreatedAt });
+    const firstClamped = clampReviewedAt(
+      { cardId: initialCard.id, rating: 3, reviewedAt: newerGradeTime },
+      { cardCreatedAt, lastReviewedAt: initialCard.lastReviewAt, receivedAt },
+    );
+    const afterNewer = scheduleRecallCard(
+      initialCard,
+      3,
+      firstClamped.reviewedAt,
+      { disableFuzz: true },
+    );
+
+    const secondClamped = clampReviewedAt(
+      { cardId: initialCard.id, rating: 3, reviewedAt: olderGradeTime },
+      {
+        cardCreatedAt,
+        lastReviewedAt: afterNewer.nextCard.lastReviewAt,
+        receivedAt,
+      },
+    );
+    const afterOlder = scheduleRecallCard(
+      afterNewer.nextCard,
+      3,
+      secondClamped.reviewedAt,
+      { disableFuzz: true },
+    );
+
+    expect(secondClamped.reviewedAt.toISOString()).toBe(
+      newerGradeTime.toISOString(),
+    );
+    expect(secondClamped.clientReviewedAt?.toISOString()).toBe(
+      olderGradeTime.toISOString(),
+    );
+    expect(afterOlder.nextCard.lastReviewAt?.getTime()).toBeGreaterThanOrEqual(
+      newerGradeTime.getTime(),
+    );
+    expect(afterOlder.nextCard.dueAt.getTime()).toBeGreaterThan(
+      newerGradeTime.getTime(),
+    );
   });
 });
