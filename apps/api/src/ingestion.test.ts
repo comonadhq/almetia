@@ -937,4 +937,126 @@ describe("apps/api ingestion and triage doors [control:ingestion-idempotent]", (
       "Compare \\<script> and \\</script> tags carefully.\n\nSecond paragraph remains intact.",
     );
   });
+
+  test("documents.saveUrl atomically resets a retryable failed Document to pending with a fresh key and keeps blocked_target failed", async () => {
+    const transport = createInMemoryJobTransport();
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/ing", fetchFn: jwksFetch },
+      jobTransport: transport,
+    });
+
+    const SaveUrlStateSchema = z.object({
+      document: z.object({
+        id: z.string(),
+        fetchStatus: z.string(),
+        fetchError: z.string().nullable(),
+      }),
+      jobQueued: z.boolean(),
+      deduplicated: z.boolean(),
+    });
+
+    const url = "https://resave.example/retryable-failure";
+    const initialResp = await app.request("/v1/documents/save-url", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({ url, title: "Retryable Resave" }),
+    });
+    expect(initialResp.status).toBe(200);
+    const initialBody = SaveUrlStateSchema.parse(await initialResp.json());
+    expect(initialBody.jobQueued).toBe(true);
+    expect(initialBody.deduplicated).toBe(false);
+    expect(transport.runs.length).toBe(1);
+    const firstKey = transport.runs[0]?.idempotencyKey;
+    expect(firstKey).toBeDefined();
+
+    await spaceDb.db
+      .update(documents)
+      .set({
+        fetchStatus: "failed",
+        fetchError: "http_error: HTTP 503",
+        fetchAttempts: 1,
+      })
+      .where(eq(documents.id, initialBody.document.id));
+
+    const concurrentResaves = await Promise.all(
+      Array.from({ length: 4 }, () =>
+        app.request("/v1/documents/save-url", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${jwt}`,
+          },
+          body: JSON.stringify({ url }),
+        }),
+      ),
+    );
+    const parsedResaves = await Promise.all(
+      concurrentResaves.map(async (resp) => {
+        expect(resp.status).toBe(200);
+        return SaveUrlStateSchema.parse(await resp.json());
+      }),
+    );
+    const queuedResaves = parsedResaves.filter((item) => item.jobQueued);
+    const skippedResaves = parsedResaves.filter((item) => !item.jobQueued);
+    expect(queuedResaves.length).toBe(1);
+    expect(skippedResaves.length).toBe(3);
+    expect(queuedResaves[0]?.deduplicated).toBe(true);
+    expect(queuedResaves[0]?.document.fetchStatus).toBe("pending");
+    expect(queuedResaves[0]?.document.fetchError).toBeNull();
+    expect(transport.runs.length).toBe(2);
+    expect(transport.runs[1]?.idempotencyKey).not.toBe(firstKey);
+
+    const [rowAfterResave] = await spaceDb.db
+      .select({
+        fetchStatus: documents.fetchStatus,
+        fetchError: documents.fetchError,
+      })
+      .from(documents)
+      .where(eq(documents.id, initialBody.document.id));
+    expect(rowAfterResave).toEqual({
+      fetchStatus: "pending",
+      fetchError: null,
+    });
+
+    await spaceDb.db
+      .update(documents)
+      .set({
+        fetchStatus: "failed",
+        fetchError: "blocked_target",
+        fetchAttempts: 2,
+      })
+      .where(eq(documents.id, initialBody.document.id));
+
+    const blockedResave = await app.request("/v1/documents/save-url", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({ url }),
+    });
+    expect(blockedResave.status).toBe(200);
+    const blockedBody = SaveUrlStateSchema.parse(await blockedResave.json());
+    expect(blockedBody.deduplicated).toBe(true);
+    expect(blockedBody.jobQueued).toBe(false);
+    expect(blockedBody.document.fetchStatus).toBe("failed");
+    expect(blockedBody.document.fetchError).toBe("blocked_target");
+    expect(transport.runs.length).toBe(2);
+
+    const [rowAfterBlocked] = await spaceDb.db
+      .select({
+        fetchStatus: documents.fetchStatus,
+        fetchError: documents.fetchError,
+      })
+      .from(documents)
+      .where(eq(documents.id, initialBody.document.id));
+    expect(rowAfterBlocked).toEqual({
+      fetchStatus: "failed",
+      fetchError: "blocked_target",
+    });
+  });
 });

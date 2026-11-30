@@ -14,6 +14,7 @@ import {
   parseReadwiseV2Export,
 } from "@almetia/connectors";
 import {
+  type AlmetiaDb,
   documents,
   documentSnapshots,
   highlights,
@@ -21,7 +22,7 @@ import {
   spaces,
 } from "@almetia/db";
 import { findRelatedHighlights, hybridSearch } from "@almetia/domain-retrieval";
-import { dispatchJob } from "@almetia/jobs";
+import { dispatchJob, type JobTransport } from "@almetia/jobs";
 import {
   makeSpaceDbLayer,
   runDomainEffect,
@@ -50,6 +51,7 @@ import {
 } from "../services/brain";
 import {
   CANONICAL_URL_DOCUMENT_FIELDS,
+  type CanonicalUrlDocumentRow,
   enrollDocumentHighlightsForRecall,
   findDocumentByCanonicalUrl,
   persistImportBatch,
@@ -57,6 +59,65 @@ import {
 } from "../services/ingestion";
 import { pullSpaceDelta } from "../services/sync";
 import { createTRPCRouter, scopedProcedure } from "./init";
+
+async function resetFailedDocumentToPending(
+  tx: AlmetiaDb,
+  spaceId: string,
+  documentId: string,
+): Promise<CanonicalUrlDocumentRow | undefined> {
+  const updatedRows = await tx
+    .update(documents)
+    .set({
+      fetchStatus: "pending",
+      fetchError: null,
+    })
+    .where(
+      and(
+        eq(documents.spaceId, spaceId),
+        eq(documents.id, documentId),
+        eq(documents.fetchStatus, "failed"),
+        or(
+          isNull(documents.fetchError),
+          ne(documents.fetchError, "blocked_target"),
+        ),
+        isNotNull(documents.canonicalUrl),
+        sql`btrim(${documents.canonicalUrl}) <> ''`,
+        isNull(documents.deletedAt),
+      ),
+    )
+    .returning(CANONICAL_URL_DOCUMENT_FIELDS);
+  return updatedRows[0];
+}
+
+async function dispatchRetryCacheJob(
+  jobTransport: JobTransport,
+  spaceId: string,
+  documentId: string,
+  fetchAttempts: number,
+): Promise<{
+  readonly jobQueued: boolean;
+  readonly idempotencyKey: string | null;
+}> {
+  const retryNonce = `retry:${String(fetchAttempts)}:${randomUUID()}`;
+  const dispatched = await Effect.runPromiseExit(
+    dispatchJob(
+      jobTransport,
+      "document.cache_url",
+      { spaceId, documentId },
+      { retryNonce },
+    ),
+  );
+  if (dispatched._tag === "Success") {
+    return {
+      jobQueued: true,
+      idempotencyKey: dispatched.value.idempotencyKey,
+    };
+  }
+  return {
+    jobQueued: false,
+    idempotencyKey: null,
+  };
+}
 
 const EmptyInputSchema = z.strictObject({});
 
@@ -669,6 +730,24 @@ export const appRouter = createTRPCRouter({
       })
       .input(SaveUrlInputSchema)
       .mutation(async ({ ctx, input }) => {
+        type SaveUrlOutcome =
+          | {
+              readonly kind: "created";
+              readonly document: CanonicalUrlDocumentRow;
+            }
+          | {
+              readonly kind: "existing_pending";
+              readonly document: CanonicalUrlDocumentRow;
+            }
+          | {
+              readonly kind: "existing_retried";
+              readonly document: CanonicalUrlDocumentRow;
+            }
+          | {
+              readonly kind: "existing_settled";
+              readonly document: CanonicalUrlDocumentRow;
+            };
+
         const canonicalUrl = tryCanonicalizeUrl(input.url);
         if (canonicalUrl === null) {
           throw new TRPCError({
@@ -676,19 +755,60 @@ export const appRouter = createTRPCRouter({
             message: "Invalid URL",
           });
         }
+        const resolveExisting = async (
+          tx: AlmetiaDb,
+          existing: CanonicalUrlDocumentRow,
+        ): Promise<SaveUrlOutcome> => {
+          if (
+            existing.fetchStatus === "pending" &&
+            existing.fetchAttempts === 0
+          ) {
+            return { kind: "existing_pending", document: existing };
+          }
+          if (
+            existing.fetchStatus === "failed" &&
+            existing.fetchError !== "blocked_target"
+          ) {
+            const resetDoc = await resetFailedDocumentToPending(
+              tx,
+              ctx.principal.spaceId,
+              existing.id,
+            );
+            if (resetDoc !== undefined) {
+              return { kind: "existing_retried", document: resetDoc };
+            }
+            const latestRows = await tx
+              .select(CANONICAL_URL_DOCUMENT_FIELDS)
+              .from(documents)
+              .where(
+                and(
+                  eq(documents.spaceId, ctx.principal.spaceId),
+                  eq(documents.id, existing.id),
+                  isNull(documents.deletedAt),
+                ),
+              )
+              .limit(1);
+            return {
+              kind: "existing_settled",
+              document: latestRows[0] ?? existing,
+            };
+          }
+          return { kind: "existing_settled", document: existing };
+        };
+
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const inserted = await runDomainEffect(
           withSpaceTxEffect(
             { userId: ctx.principal.userId, role: "authenticated" },
             (tx) =>
-              Effect.promise(async () => {
+              Effect.promise<SaveUrlOutcome | undefined>(async () => {
                 const existingMatch = await findDocumentByCanonicalUrl(
                   tx,
                   ctx.principal.spaceId,
                   canonicalUrl,
                 );
                 if (existingMatch !== undefined) {
-                  return { document: existingMatch, deduplicated: true };
+                  return resolveExisting(tx, existingMatch);
                 }
 
                 const insertedRows = await tx
@@ -705,7 +825,7 @@ export const appRouter = createTRPCRouter({
                   .onConflictDoNothing()
                   .returning(CANONICAL_URL_DOCUMENT_FIELDS);
                 if (insertedRows[0] !== undefined) {
-                  return { document: insertedRows[0], deduplicated: false };
+                  return { kind: "created", document: insertedRows[0] };
                 }
                 const existingRows = await tx
                   .select(CANONICAL_URL_DOCUMENT_FIELDS)
@@ -719,7 +839,7 @@ export const appRouter = createTRPCRouter({
                   )
                   .limit(1);
                 if (existingRows[0] === undefined) return undefined;
-                return { document: existingRows[0], deduplicated: true };
+                return resolveExisting(tx, existingRows[0]);
               }),
           ),
           layer,
@@ -731,31 +851,46 @@ export const appRouter = createTRPCRouter({
           });
         }
 
-        const { document: savedDocument, deduplicated } = inserted.value;
-        const isBlockedTarget =
-          savedDocument.fetchStatus === "failed" &&
-          savedDocument.fetchError === "blocked_target";
-        const shouldQueueCache =
-          !isBlockedTarget &&
-          (!deduplicated ||
-            savedDocument.fetchStatus === "pending" ||
-            savedDocument.fetchStatus === "failed");
-        let jobQueued = false;
-        if (shouldQueueCache) {
-          const dispatched = await Effect.runPromiseExit(
-            dispatchJob(ctx.jobTransport, "document.cache_url", {
-              spaceId: ctx.principal.spaceId,
-              documentId: savedDocument.id,
-            }),
-          );
-          jobQueued = dispatched._tag === "Success";
+        const outcome = inserted.value;
+        switch (outcome.kind) {
+          case "created":
+          case "existing_pending": {
+            const dispatched = await Effect.runPromiseExit(
+              dispatchJob(ctx.jobTransport, "document.cache_url", {
+                spaceId: ctx.principal.spaceId,
+                documentId: outcome.document.id,
+              }),
+            );
+            return {
+              document: outcome.document,
+              jobQueued: dispatched._tag === "Success",
+              deduplicated: outcome.kind === "existing_pending",
+            };
+          }
+          case "existing_retried": {
+            const dispatched = await dispatchRetryCacheJob(
+              ctx.jobTransport,
+              ctx.principal.spaceId,
+              outcome.document.id,
+              outcome.document.fetchAttempts,
+            );
+            return {
+              document: outcome.document,
+              jobQueued: dispatched.jobQueued,
+              deduplicated: true,
+            };
+          }
+          case "existing_settled":
+            return {
+              document: outcome.document,
+              jobQueued: false,
+              deduplicated: true,
+            };
+          default: {
+            const unhandled: never = outcome;
+            return unhandled;
+          }
         }
-
-        return {
-          document: savedDocument,
-          jobQueued,
-          deduplicated,
-        };
       }),
 
     retryCache: scopedProcedure("documents:write")
@@ -797,38 +932,24 @@ export const appRouter = createTRPCRouter({
             { userId: ctx.principal.userId, role: "authenticated" },
             (tx) =>
               Effect.promise<RetryOutcome>(async () => {
-                const updatedRows = await tx
-                  .update(documents)
-                  .set({
-                    fetchStatus: "pending",
-                    fetchError: null,
-                  })
-                  .where(
-                    and(
-                      eq(documents.spaceId, ctx.principal.spaceId),
-                      eq(documents.id, input.documentId),
-                      eq(documents.fetchStatus, "failed"),
-                      or(
-                        isNull(documents.fetchError),
-                        ne(documents.fetchError, "blocked_target"),
-                      ),
-                      isNotNull(documents.canonicalUrl),
-                      sql`btrim(${documents.canonicalUrl}) <> ''`,
-                      isNull(documents.deletedAt),
-                    ),
-                  )
-                  .returning({
-                    id: documents.id,
-                    spaceId: documents.spaceId,
-                    title: documents.title,
-                    canonicalUrl: documents.canonicalUrl,
-                    fetchStatus: documents.fetchStatus,
-                    fetchError: documents.fetchError,
-                    fetchAttempts: documents.fetchAttempts,
-                  });
-                const updated = updatedRows[0];
+                const updated = await resetFailedDocumentToPending(
+                  tx,
+                  ctx.principal.spaceId,
+                  input.documentId,
+                );
                 if (updated !== undefined) {
-                  return { kind: "reset", document: updated };
+                  return {
+                    kind: "reset",
+                    document: {
+                      id: updated.id,
+                      spaceId: updated.spaceId,
+                      title: updated.title,
+                      canonicalUrl: updated.canonicalUrl,
+                      fetchStatus: updated.fetchStatus,
+                      fetchError: updated.fetchError,
+                      fetchAttempts: updated.fetchAttempts,
+                    },
+                  };
                 }
 
                 const rows = await tx
@@ -896,26 +1017,16 @@ export const appRouter = createTRPCRouter({
               message: "Only failed Documents can be retried",
             });
           case "reset": {
-            const retryNonce = `retry:${String(outcome.document.fetchAttempts)}:${randomUUID()}`;
-            const dispatched = await Effect.runPromiseExit(
-              dispatchJob(
-                ctx.jobTransport,
-                "document.cache_url",
-                {
-                  spaceId: ctx.principal.spaceId,
-                  documentId: outcome.document.id,
-                },
-                { retryNonce },
-              ),
+            const dispatched = await dispatchRetryCacheJob(
+              ctx.jobTransport,
+              ctx.principal.spaceId,
+              outcome.document.id,
+              outcome.document.fetchAttempts,
             );
-            const jobQueued = dispatched._tag === "Success";
             return {
               document: outcome.document,
-              jobQueued,
-              idempotencyKey:
-                dispatched._tag === "Success"
-                  ? dispatched.value.idempotencyKey
-                  : null,
+              jobQueued: dispatched.jobQueued,
+              idempotencyKey: dispatched.idempotencyKey,
             };
           }
           default: {

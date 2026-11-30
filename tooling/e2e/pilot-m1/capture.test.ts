@@ -138,7 +138,7 @@ describe("Almetia Pilot M1 B01/S1 Capture Journey", () => {
       .sign(key.privateKey);
 
     server = http.createServer((req, res) => {
-      const urlPath = req.url ?? "/";
+      const urlPath = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
       if (urlPath === "/secret-blocked") {
         blockedHits.push(urlPath);
         res.writeHead(200, { "content-type": "text/plain" });
@@ -452,6 +452,104 @@ describe("Almetia Pilot M1 B01/S1 Capture Journey", () => {
       .returning({ id: documents.id });
     const swept = await sweepStalled(spaceDb, { now, spaceId });
     expect(swept.stalledDocumentIds).toContain(stalledDoc?.id ?? "");
+  });
+
+  test("re-saving a retryable failed URL resets it to pending so executeCacheDocumentUrl caches it to ready while blocked_target stays failed", async () => {
+    const transport = createInMemoryJobTransport();
+    const apiApp = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/pilot-b01", fetchFn: jwksFetch },
+      jobTransport: transport,
+    });
+    const webFetchLayer = makeGuardedWebFetchLayer({
+      lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+      createConnection: () => net.connect({ host: "127.0.0.1", port }),
+    });
+
+    flakyShouldPass = false;
+    const resaveUrl = `http://fixtures.almetia.test:${port}/flaky?case=resave`;
+    const firstSave = await apiApp.request("/v1/documents/save-url", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({ url: resaveUrl }),
+    });
+    expect(firstSave.status).toBe(200);
+    const savedFirst = SaveUrlRespSchema.parse(await firstSave.json());
+    expect(transport.runs.length).toBe(1);
+    const firstKey = transport.runs[0]?.idempotencyKey;
+
+    const failedAttempt = await executeCacheDocumentUrl(
+      { spaceId, documentId: savedFirst.document.id },
+      { spaceDb, webFetchLayer },
+    );
+    expect(failedAttempt.status).toBe("failed");
+
+    flakyShouldPass = true;
+    const secondSave = await apiApp.request("/v1/documents/save-url", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({ url: resaveUrl }),
+    });
+    expect(secondSave.status).toBe(200);
+    const savedSecond = SaveUrlRespSchema.parse(await secondSave.json());
+    expect(savedSecond.deduplicated).toBe(true);
+    expect(savedSecond.jobQueued).toBe(true);
+    expect(savedSecond.document.fetchStatus).toBe("pending");
+    expect(savedSecond.document.fetchError).toBeNull();
+    expect(transport.runs.length).toBe(2);
+    expect(transport.runs[1]?.idempotencyKey).not.toBe(firstKey);
+
+    const recoveredAttempt = await executeCacheDocumentUrl(
+      { spaceId, documentId: savedFirst.document.id },
+      { spaceDb, webFetchLayer },
+    );
+    expect(recoveredAttempt.status).toBe("ready");
+
+    const blockedSave = await apiApp.request("/v1/documents/save-url", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        url: `http://127.0.0.1:${port}/secret-blocked?case=resave-blocked`,
+      }),
+    });
+    expect(blockedSave.status).toBe(200);
+    const blockedDoc = SaveUrlRespSchema.parse(await blockedSave.json());
+    const blockedRun = await executeCacheDocumentUrl(
+      { spaceId, documentId: blockedDoc.document.id },
+      { spaceDb, webFetchLayer },
+    );
+    expect(blockedRun).toEqual({
+      status: "failed",
+      documentId: blockedDoc.document.id,
+      error: "blocked_target",
+      attempts: 1,
+    });
+    const runsBeforeBlockedResave = transport.runs.length;
+    const blockedResave = await apiApp.request("/v1/documents/save-url", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        url: `http://127.0.0.1:${port}/secret-blocked?case=resave-blocked`,
+      }),
+    });
+    expect(blockedResave.status).toBe(200);
+    const blockedResaved = SaveUrlRespSchema.parse(await blockedResave.json());
+    expect(blockedResaved.jobQueued).toBe(false);
+    expect(blockedResaved.document.fetchStatus).toBe("failed");
+    expect(blockedResaved.document.fetchError).toBe("blocked_target");
+    expect(transport.runs.length).toBe(runsBeforeBlockedResave);
   });
 
   test("strips script and onerror from newsletter import Snapshots [control:pilot-m1-newsletter-sanitize]", async () => {
