@@ -11,6 +11,7 @@ import {
   highlights,
   notes,
   recallCards,
+  reviewLogs,
   type SpaceDb,
   spaces,
   withSpaceTransaction,
@@ -23,7 +24,11 @@ import {
   type SecureStoreBackend,
 } from "@almetia/mobile/auth";
 import { saveShare } from "@almetia/mobile/share";
-import { flushOutbox, pullMobileDelta } from "@almetia/mobile/sync";
+import {
+  flushOutbox,
+  pullMobileDelta,
+  queueOfflineReview,
+} from "@almetia/mobile/sync";
 import { createLocalSpaceStore, openAutoSqlite } from "@almetia/sqlite-sync";
 import { eq } from "drizzle-orm";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
@@ -652,5 +657,232 @@ describe("Almetia B02 pilot-m1 sync journey", () => {
       syncOutbox: 0,
     });
     guardB.store.close();
+  });
+
+  test("keeps an acknowledged Recall review hidden while an open writer holds back Postgres xmin until the updated card pulls", async () => {
+    const apiApp = createApiApp({
+      spaceDb,
+      jwks: {
+        jwksUrl: "https://jwks.local/b02-ack-review",
+        fetchFn: jwksFetch,
+      },
+      rateLimit: { windowMs: 60_000, maxRequests: 1_000 },
+    });
+    const apiFetch = async (url: string, init?: RequestInit) => {
+      const parsed = new URL(url);
+      return apiApp.request(`${parsed.pathname}${parsed.search}`, init);
+    };
+
+    const docId = "dd111111-9001-4111-8111-000000000001";
+    const hlId = "dd111111-9002-4111-8111-000000000002";
+    const cardId = "dd111111-9003-4111-8111-000000000003";
+    const unrelatedDocId = "dd111111-9004-4111-8111-000000000004";
+    const pastDue = new Date(Date.now() - 60_000);
+
+    await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_A, role: "authenticated" },
+      async (tx) => {
+        await tx.insert(documents).values({
+          id: docId,
+          spaceId: spaceAId,
+          kind: "web",
+          title: "Evergreen Recall Doc",
+          readingStatus: "archived",
+          brainStatus: "evergreen",
+        });
+        await tx.insert(highlights).values({
+          id: hlId,
+          spaceId: spaceAId,
+          documentId: docId,
+          text: "Acknowledged reviews must stay hidden across xmin lag.",
+          contentHash: "ack-review-xmin-hash",
+        });
+        await tx.insert(recallCards).values({
+          id: cardId,
+          spaceId: spaceAId,
+          highlightId: hlId,
+          mode: "cloze",
+          front: "Acknowledged reviews stay {{c1::hidden}} until pulled.",
+          back: "hidden",
+          dueAt: pastDue,
+        });
+      },
+    );
+
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+
+    await pullMobileDelta({
+      store,
+      apiBaseUrl: "http://api.local",
+      authToken: jwtA,
+      limit: 50,
+      fetchFn: apiFetch,
+    });
+
+    const reviewNowIso = new Date().toISOString();
+    expect(
+      store.listDueRecallCards(reviewNowIso, 15).map((card) => card.id),
+    ).toContain(cardId);
+
+    queueOfflineReview(store, {
+      id: `review:${cardId}:ack-1`,
+      cardId,
+      rating: 3,
+      spaceId: spaceAId,
+    });
+
+    let releaseHolder: (() => void) | undefined;
+    const holderGate = new Promise<void>((resolve) => {
+      releaseHolder = resolve;
+    });
+    let markHolderOpen: (() => void) | undefined;
+    const holderOpen = new Promise<void>((resolve) => {
+      markHolderOpen = resolve;
+    });
+
+    const holderTx = withSpaceTransaction(
+      spaceDb,
+      { userId: USER_B, role: "authenticated" },
+      async (tx) => {
+        await tx.insert(documents).values({
+          id: unrelatedDocId,
+          spaceId: spaceBId,
+          kind: "web",
+          title: "Unrelated Open Writer",
+        });
+        markHolderOpen?.();
+        await holderGate;
+      },
+    );
+
+    let holderReleased = false;
+    const releaseHolderOnce = () => {
+      if (!holderReleased) {
+        holderReleased = true;
+        releaseHolder?.();
+      }
+    };
+
+    try {
+      await holderOpen;
+
+      const flushed = await flushOutbox({
+        store,
+        apiBaseUrl: "http://api.local",
+        authToken: jwtA,
+        nowIso: reviewNowIso,
+        fetchFn: apiFetch,
+      });
+      expect(flushed).toEqual({
+        flushedCount: 1,
+        failedCount: 0,
+        queuedCount: 0,
+        requiresSignIn: false,
+      });
+      expect(store.countPendingOutbox()).toBe(0);
+      expect(store.listOutbox()).toEqual([]);
+
+      const pulledCardIdsWhileHeld: string[] = [];
+      await pullMobileDelta({
+        store,
+        apiBaseUrl: "http://api.local",
+        authToken: jwtA,
+        limit: 50,
+        fetchFn: async (url, init) => {
+          const resp = await apiFetch(url, init);
+          const text = await resp.text();
+          if (new URL(url).pathname === "/v1/sync/pull") {
+            const body = z
+              .object({
+                recallCards: z.array(z.object({ id: z.string() })),
+              })
+              .parse(JSON.parse(text));
+            for (const c of body.recallCards) {
+              pulledCardIdsWhileHeld.push(c.id);
+            }
+          }
+          return new Response(text, {
+            status: resp.status,
+            headers: resp.headers,
+          });
+        },
+      });
+      expect(pulledCardIdsWhileHeld).not.toContain(cardId);
+      expect(
+        store.listDueRecallCards(reviewNowIso, 15).map((card) => card.id),
+      ).not.toContain(cardId);
+
+      releaseHolderOnce();
+      await holderTx;
+
+      const pulledCardsAfterCommit: {
+        readonly id: string;
+        readonly dueAt: string;
+        readonly reps: number;
+      }[] = [];
+      await pullMobileDelta({
+        store,
+        apiBaseUrl: "http://api.local",
+        authToken: jwtA,
+        limit: 50,
+        fetchFn: async (url, init) => {
+          const resp = await apiFetch(url, init);
+          const text = await resp.text();
+          if (new URL(url).pathname === "/v1/sync/pull") {
+            const body = z
+              .object({
+                recallCards: z.array(
+                  z.object({
+                    id: z.string(),
+                    dueAt: z.string(),
+                    reps: z.number(),
+                  }),
+                ),
+              })
+              .parse(JSON.parse(text));
+            for (const c of body.recallCards) {
+              pulledCardsAfterCommit.push(c);
+            }
+          }
+          return new Response(text, {
+            status: resp.status,
+            headers: resp.headers,
+          });
+        },
+      });
+
+      const updatedCard = pulledCardsAfterCommit.find((c) => c.id === cardId);
+      expect(updatedCard).toBeDefined();
+      expect(updatedCard?.reps).toBe(1);
+      expect(
+        store.listDueRecallCards(reviewNowIso, 15).map((card) => card.id),
+      ).not.toContain(cardId);
+
+      const futureIso = new Date(
+        Date.parse(updatedCard?.dueAt ?? reviewNowIso) + 60_000,
+      ).toISOString();
+      const dueInFuture = store
+        .listDueRecallCards(futureIso, 15)
+        .find((card) => card.id === cardId);
+      expect(dueInFuture?.reps).toBe(1);
+
+      const serverLogs = await withSpaceTransaction(
+        spaceDb,
+        { userId: USER_A, role: "authenticated" },
+        (tx) =>
+          tx
+            .select({ id: reviewLogs.id })
+            .from(reviewLogs)
+            .where(eq(reviewLogs.cardId, cardId)),
+      );
+      expect(serverLogs.length).toBe(1);
+    } finally {
+      releaseHolderOnce();
+      await holderTx;
+      store.close();
+    }
   });
 });

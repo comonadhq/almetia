@@ -1122,4 +1122,165 @@ describe("@almetia/sqlite-sync", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("suppresses acknowledged reviews across minimal POST responses and stale delta replays until a newer card revision arrives or store wipes", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+
+    const initialDelta: SyncDeltaPayload = {
+      cursorXid: 100,
+      cursorSeq: 10,
+      nextCursor: { xid: 100, seq: 10 },
+      hasMore: false,
+      documents: [
+        {
+          id: "doc-ack-1",
+          spaceId: "space-a",
+          kind: "web",
+          title: "Evergreen Book",
+          author: null,
+          canonicalUrl: null,
+          readingStatus: "archived",
+          brainStatus: "evergreen",
+          fetchStatus: "ready",
+          readingProgress: 1,
+          syncSeq: 8,
+          syncXid: 100,
+          updatedAt: "2026-11-30T00:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      snapshots: [],
+      highlights: [
+        {
+          id: "hl-ack-1",
+          spaceId: "space-a",
+          documentId: "doc-ack-1",
+          text: "Keep acknowledged reviews suppressed until pulled.",
+          note: null,
+          color: null,
+          locationStart: null,
+          contentHash: "hash-ack-1",
+          syncSeq: 9,
+          syncXid: 100,
+          updatedAt: "2026-11-30T00:00:01.000Z",
+          deletedAt: null,
+        },
+      ],
+      recallCards: [
+        {
+          id: "card-ack-1",
+          spaceId: "space-a",
+          highlightId: "hl-ack-1",
+          mode: "cloze",
+          front: "Keep acknowledged reviews {{c1::suppressed}}.",
+          back: "suppressed",
+          dueAt: "2026-11-30T00:00:00.000Z",
+          reps: 0,
+          muted: false,
+          syncSeq: 10,
+          syncXid: 100,
+          updatedAt: "2026-11-30T00:00:02.000Z",
+          deletedAt: null,
+        },
+      ],
+      notes: [],
+    };
+    store.applyDelta(initialDelta);
+
+    const nowIso = "2026-11-30T01:00:00.000Z";
+    expect(store.listDueRecallCards(nowIso, 15).map((c) => c.id)).toEqual([
+      "card-ack-1",
+    ]);
+
+    store.enqueueOutbox(
+      "review:card-ack-1:1",
+      "submit_review",
+      { cardId: "card-ack-1", rating: 3 },
+      { spaceId: "space-a", createdAtIso: nowIso },
+    );
+
+    const flushedMinimal = await flushOutbox({
+      store,
+      spaceId: "space-a",
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-a",
+      nowIso,
+      fetchFn: async () =>
+        new Response(JSON.stringify({ ok: true }), { status: 200 }),
+    });
+    expect(flushedMinimal).toEqual({
+      flushedCount: 1,
+      failedCount: 0,
+      queuedCount: 0,
+      requiresSignIn: false,
+    });
+    expect(store.countPendingOutbox()).toBe(0);
+    expect(store.listOutbox()).toEqual([]);
+    expect(store.listDueRecallCards(nowIso, 15)).toEqual([]);
+
+    store.applyDelta(initialDelta);
+    expect(store.listDueRecallCards(nowIso, 15)).toEqual([]);
+
+    store.applyDelta({
+      cursorXid: 102,
+      cursorSeq: 12,
+      nextCursor: { xid: 102, seq: 12 },
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [],
+      recallCards: [
+        {
+          id: "card-ack-1",
+          spaceId: "space-a",
+          highlightId: "hl-ack-1",
+          mode: "cloze",
+          front: "Keep acknowledged reviews {{c1::suppressed}}.",
+          back: "suppressed",
+          dueAt: "2026-12-03T01:00:00.000Z",
+          reps: 1,
+          muted: false,
+          syncSeq: 12,
+          syncXid: 102,
+          updatedAt: "2026-11-30T01:00:05.000Z",
+          deletedAt: null,
+        },
+      ],
+      notes: [],
+    });
+    expect(store.listDueRecallCards(nowIso, 15)).toEqual([]);
+    expect(
+      store
+        .listDueRecallCards("2026-12-03T02:00:00.000Z", 15)
+        .map((c) => ({ id: c.id, reps: c.reps })),
+    ).toEqual([{ id: "card-ack-1", reps: 1 }]);
+
+    store.enqueueOutbox(
+      "review:card-ack-1:2",
+      "submit_review",
+      { cardId: "card-ack-1", rating: 3 },
+      { spaceId: "space-a", createdAtIso: "2026-12-03T02:00:00.000Z" },
+    );
+    await flushOutbox({
+      store,
+      spaceId: "space-a",
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-a",
+      nowIso: "2026-12-03T02:00:00.000Z",
+      fetchFn: async () =>
+        new Response(JSON.stringify({ ok: true }), { status: 200 }),
+    });
+    expect(driver.all("select card_id from acknowledged_reviews").length).toBe(
+      1,
+    );
+
+    wipe(store);
+    expect(driver.all("select card_id from acknowledged_reviews").length).toBe(
+      0,
+    );
+
+    store.close();
+  });
 });

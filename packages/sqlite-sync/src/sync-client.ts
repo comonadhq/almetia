@@ -1,8 +1,10 @@
 import { z } from "zod";
 import { type SyncCursor, SyncDeltaPayloadSchema } from "./schema";
 import {
+  type AcknowledgedRecallCardUpdate,
   compareSyncCursor,
   type LocalSpaceStore,
+  type OutboxItem,
   type SyncCursorState,
 } from "./store";
 
@@ -19,6 +21,92 @@ const ErrorPayloadSchema = z.object({
   message: z.string().min(1).optional(),
   error: z.string().min(1).optional(),
 });
+
+const ReviewOutboxPayloadSchema = z.object({
+  cardId: z.string().min(1),
+});
+
+const ReviewResponseSchema = z.object({
+  card: z
+    .object({
+      id: z.string().min(1).optional(),
+      mode: z.string().min(1).optional(),
+      dueAt: z.string().min(1).optional(),
+      due: z.string().min(1).optional(),
+      reps: z.number().int().nonnegative().optional(),
+    })
+    .optional(),
+});
+
+function parseReviewOutboxCardId(payloadJson: string): string | undefined {
+  try {
+    const parsed = ReviewOutboxPayloadSchema.safeParse(JSON.parse(payloadJson));
+    return parsed.success ? parsed.data.cardId : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function parseAcknowledgedReviewUpdate(
+  resp: Response,
+  signal?: AbortSignal,
+): Promise<AcknowledgedRecallCardUpdate | undefined> {
+  try {
+    const rawText = (await raceWithAbortSignal(resp.text(), signal)).trim();
+    if (rawText.length === 0) {
+      return undefined;
+    }
+    const parsed = ReviewResponseSchema.safeParse(JSON.parse(rawText));
+    if (!parsed.success || parsed.data.card === undefined) {
+      return undefined;
+    }
+    const dueAt = parsed.data.card.dueAt ?? parsed.data.card.due;
+    const update: AcknowledgedRecallCardUpdate = {
+      ...(dueAt !== undefined ? { dueAt } : {}),
+      ...(parsed.data.card.reps !== undefined
+        ? { reps: parsed.data.card.reps }
+        : {}),
+      ...(parsed.data.card.mode !== undefined
+        ? { mode: parsed.data.card.mode }
+        : {}),
+    };
+    return Object.keys(update).length > 0 ? update : undefined;
+  } catch (error) {
+    if (signal?.aborted || error instanceof SyncClientAbortedError) {
+      throw error;
+    }
+    return undefined;
+  }
+}
+
+function finalizeSucceededOutboxItem(params: {
+  readonly store: LocalSpaceStore;
+  readonly item: OutboxItem;
+  readonly activeSpaceId: string;
+  readonly nowIso: string;
+  readonly cardUpdate?: AcknowledgedRecallCardUpdate | undefined;
+}): void {
+  if (params.item.kind === "submit_review") {
+    const cardId = parseReviewOutboxCardId(params.item.payload_json);
+    if (cardId !== undefined) {
+      const spaceId =
+        params.item.space_id.length > 0
+          ? params.item.space_id
+          : params.activeSpaceId;
+      params.store.acknowledgeReviewOutboxItem({
+        outboxId: params.item.id,
+        cardId,
+        spaceId,
+        acknowledgedAtIso: params.nowIso,
+        ...(params.cardUpdate !== undefined
+          ? { cardUpdate: params.cardUpdate }
+          : {}),
+      });
+      return;
+    }
+  }
+  params.store.deleteOutboxItem(params.item.id);
+}
 
 export type OutboxReplyAction =
   | { readonly kind: "succeeded" }
@@ -373,7 +461,20 @@ export async function flushOutbox(
         break;
       }
       if (resp.ok) {
-        options.store.deleteOutboxItem(item.id);
+        const cardUpdate =
+          item.kind === "submit_review"
+            ? await parseAcknowledgedReviewUpdate(resp, options.signal)
+            : undefined;
+        if (options.signal?.aborted) {
+          break;
+        }
+        finalizeSucceededOutboxItem({
+          store: options.store,
+          item,
+          activeSpaceId,
+          nowIso,
+          cardUpdate,
+        });
         flushedCount += 1;
         continue;
       }
@@ -389,7 +490,12 @@ export async function flushOutbox(
 
       switch (action.kind) {
         case "succeeded":
-          options.store.deleteOutboxItem(item.id);
+          finalizeSucceededOutboxItem({
+            store: options.store,
+            item,
+            activeSpaceId,
+            nowIso,
+          });
           flushedCount += 1;
           break;
         case "failed":

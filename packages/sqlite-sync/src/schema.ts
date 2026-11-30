@@ -92,6 +92,14 @@ export const localSyncOutbox = sqliteTable("sync_outbox", {
   createdAt: text("created_at").notNull(),
 });
 
+export const localAcknowledgedReviews = sqliteTable("acknowledged_reviews", {
+  cardId: text("card_id").primaryKey(),
+  spaceId: text("space_id").notNull().default(""),
+  baseSyncXid: integer("base_sync_xid").notNull().default(0),
+  baseSyncSeq: integer("base_sync_seq").notNull().default(0),
+  acknowledgedAt: text("acknowledged_at").notNull(),
+});
+
 export const SyncCursorSchema = z.object({
   xid: z.number().int().nonnegative(),
   seq: z.number().int().nonnegative(),
@@ -278,6 +286,14 @@ create table if not exists sync_outbox (
   attempt_count integer not null default 0,
   next_attempt_at text,
   created_at text not null
+);
+
+create table if not exists acknowledged_reviews (
+  card_id text primary key,
+  space_id text not null default '',
+  base_sync_xid integer not null default 0,
+  base_sync_seq integer not null default 0,
+  acknowledged_at text not null
 );
 `;
 

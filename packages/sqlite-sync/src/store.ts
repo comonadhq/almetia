@@ -77,6 +77,29 @@ const TableInfoRowSchema = z.object({ name: z.string() });
 const SpaceIdRowSchema = z.object({ space_id: z.string() });
 const PayloadJsonRowSchema = z.object({ payload_json: z.string() });
 const ReviewOutboxPayloadSchema = z.object({ cardId: z.string().min(1) });
+const CardIdRowSchema = z.object({ card_id: z.string() });
+const CardCursorRowSchema = z.object({
+  sync_xid: z.number(),
+  sync_seq: z.number(),
+});
+const AcknowledgedReviewCursorRowSchema = z.object({
+  base_sync_xid: z.number(),
+  base_sync_seq: z.number(),
+});
+
+export interface AcknowledgedRecallCardUpdate {
+  readonly dueAt?: string;
+  readonly reps?: number;
+  readonly mode?: string;
+}
+
+export interface AcknowledgeReviewOutboxItemParams {
+  readonly outboxId: string;
+  readonly cardId: string;
+  readonly spaceId: string;
+  readonly acknowledgedAtIso: string;
+  readonly cardUpdate?: AcknowledgedRecallCardUpdate;
+}
 
 export type CachedSpaceState =
   | { readonly kind: "empty" }
@@ -184,6 +207,9 @@ export interface LocalSpaceStore {
   readonly retry: (id: string) => void;
   readonly discard: (id: string) => void;
   readonly deleteOutboxItem: (id: string) => void;
+  readonly acknowledgeReviewOutboxItem: (
+    params: AcknowledgeReviewOutboxItemParams,
+  ) => void;
   readonly countPendingOutbox: (spaceId?: string) => number;
   readonly wipe: () => void;
   readonly getStats: () => SyncCursorState;
@@ -347,6 +373,13 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
       "select distinct space_id from sync_outbox where space_id is not null and space_id <> ''",
     );
     for (const row of outboxRows) {
+      discoveredSpaceIds.add(SpaceIdRowSchema.parse(row).space_id);
+    }
+
+    const ackRows = driver.all(
+      "select distinct space_id from acknowledged_reviews where space_id is not null and space_id <> ''",
+    );
+    for (const row of ackRows) {
       discoveredSpaceIds.add(SpaceIdRowSchema.parse(row).space_id);
     }
 
@@ -640,6 +673,24 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
             card.deletedAt,
           ],
         );
+        const ackRows = driver.all(
+          "select base_sync_xid, base_sync_seq from acknowledged_reviews where card_id = ? limit 1",
+          [card.id],
+        );
+        const ackFirst = ackRows[0];
+        if (ackFirst !== undefined) {
+          const ackCursor = AcknowledgedReviewCursorRowSchema.parse(ackFirst);
+          const isNewerServerCard =
+            compareSyncCursor(
+              { xid: card.syncXid, seq: card.syncSeq },
+              { xid: ackCursor.base_sync_xid, seq: ackCursor.base_sync_seq },
+            ) > 0;
+          if (isNewerServerCard) {
+            driver.run("delete from acknowledged_reviews where card_id = ?", [
+              card.id,
+            ]);
+          }
+        }
       }
 
       for (const note of payload.notes) {
@@ -692,7 +743,7 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
     });
   }
 
-  function readPendingReviewCardIds(): ReadonlySet<string> {
+  function readSuppressedReviewCardIds(): ReadonlySet<string> {
     const activeSpaceId = getActiveSpaceId();
     const rows =
       activeSpaceId !== null
@@ -725,6 +776,21 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
         }
       } catch {
         continue;
+      }
+    }
+    const ackRows =
+      activeSpaceId !== null
+        ? driver.all(
+            `select card_id
+             from acknowledged_reviews
+             where space_id = ? or space_id = ''`,
+            [activeSpaceId],
+          )
+        : driver.all("select card_id from acknowledged_reviews");
+    for (const row of ackRows) {
+      const parsedRow = CardIdRowSchema.safeParse(row);
+      if (parsedRow.success) {
+        cardIds.add(parsedRow.data.card_id);
       }
     }
     return cardIds;
@@ -782,7 +848,7 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
       if (limit <= 0) {
         return [];
       }
-      const pendingCardIds = readPendingReviewCardIds();
+      const suppressedCardIds = readSuppressedReviewCardIds();
       const rows = driver
         .all(
           `select
@@ -797,13 +863,15 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
              and (d.id is null or d.brain_status = 'evergreen')
            order by rc.due_at asc
            limit ?`,
-          [nowIso, limit + pendingCardIds.size],
+          [nowIso, limit + suppressedCardIds.size],
         )
         .map((row) => LocalRecallCardRowSchema.parse(row));
-      if (pendingCardIds.size === 0) {
+      if (suppressedCardIds.size === 0) {
         return rows;
       }
-      return rows.filter((row) => !pendingCardIds.has(row.id)).slice(0, limit);
+      return rows
+        .filter((row) => !suppressedCardIds.has(row.id))
+        .slice(0, limit);
     },
     listNotes() {
       return driver
@@ -898,6 +966,63 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
     deleteOutboxItem(id) {
       driver.run("delete from sync_outbox where id = ?", [id]);
     },
+    acknowledgeReviewOutboxItem(params) {
+      driver.transaction(() => {
+        const cardRows = driver.all(
+          "select sync_xid, sync_seq from recall_cards where id = ? limit 1",
+          [params.cardId],
+        );
+        const cardFirst = cardRows[0];
+        const cardCursor =
+          cardFirst !== undefined
+            ? CardCursorRowSchema.parse(cardFirst)
+            : { sync_xid: 0, sync_seq: 0 };
+
+        driver.run(
+          `insert into acknowledged_reviews (
+             card_id, space_id, base_sync_xid, base_sync_seq, acknowledged_at
+           ) values (?, ?, ?, ?, ?)
+           on conflict(card_id) do update set
+             space_id = excluded.space_id,
+             base_sync_xid = excluded.base_sync_xid,
+             base_sync_seq = excluded.base_sync_seq,
+             acknowledged_at = excluded.acknowledged_at`,
+          [
+            params.cardId,
+            params.spaceId,
+            cardCursor.sync_xid,
+            cardCursor.sync_seq,
+            params.acknowledgedAtIso,
+          ],
+        );
+
+        if (params.cardUpdate !== undefined) {
+          const updates: string[] = [];
+          const updateParams: SqliteParam[] = [];
+          if (params.cardUpdate.dueAt !== undefined) {
+            updates.push("due_at = ?");
+            updateParams.push(params.cardUpdate.dueAt);
+          }
+          if (params.cardUpdate.reps !== undefined) {
+            updates.push("reps = ?");
+            updateParams.push(params.cardUpdate.reps);
+          }
+          if (params.cardUpdate.mode !== undefined) {
+            updates.push("mode = ?");
+            updateParams.push(params.cardUpdate.mode);
+          }
+          if (updates.length > 0) {
+            updateParams.push(params.cardId);
+            driver.run(
+              `update recall_cards set ${updates.join(", ")} where id = ?`,
+              updateParams,
+            );
+          }
+        }
+
+        driver.run("delete from sync_outbox where id = ?", [params.outboxId]);
+      });
+    },
     countPendingOutbox(spaceId) {
       const rows =
         spaceId !== undefined
@@ -919,6 +1044,7 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
         driver.run("delete from notes");
         driver.run("delete from sync_meta");
         driver.run("delete from sync_outbox");
+        driver.run("delete from acknowledged_reviews");
       });
     },
     getStats,
