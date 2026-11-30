@@ -101,7 +101,7 @@ function stripInlineMarkdown(raw: string): string {
 
   for (let i = 0; i < literals.length; i += 1) {
     const literal = literals[i] ?? "";
-    text = text.replaceAll(`${marker}${i}\uE001`, literal);
+    text = text.replaceAll(`${marker}${i}\uE001`, () => literal);
   }
   return text.trim();
 }

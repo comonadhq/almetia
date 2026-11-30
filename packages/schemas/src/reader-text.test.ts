@@ -250,6 +250,14 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
     );
   });
 
+  test("restores inline code spans containing dollar replacement patterns verbatim", () => {
+    const md = "Use `echo $$` and `$&` and `$'` and ``$` `` literally.";
+    const projected = projectMarkdownToReaderText(md);
+    expect(projected.plainText).toBe(
+      "Use echo $$ and $& and $' and $`  literally.",
+    );
+  });
+
   test("rejects non-finite and out-of-range Document progress payloads", () => {
     expect(
       DocumentProgressUpdateInputSchema.safeParse({
