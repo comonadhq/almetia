@@ -1,5 +1,4 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { domainToUnicode } from "node:url";
 import {
   AppleBooksImportPayloadSchema,
   type CanonicalImportBatch,
@@ -21,7 +20,6 @@ import {
   notes,
   spaces,
 } from "@almetia/db";
-import { canonicalizeUrl } from "@almetia/domain-ingestion";
 import { findRelatedHighlights, hybridSearch } from "@almetia/domain-retrieval";
 import { dispatchJob } from "@almetia/jobs";
 import {
@@ -51,8 +49,11 @@ import {
   upsertEvergreenNote,
 } from "../services/brain";
 import {
+  CANONICAL_URL_DOCUMENT_FIELDS,
   enrollDocumentHighlightsForRecall,
+  findDocumentByCanonicalUrl,
   persistImportBatch,
+  tryCanonicalizeUrl,
 } from "../services/ingestion";
 import { pullSpaceDelta } from "../services/sync";
 import { createTRPCRouter, scopedProcedure } from "./init";
@@ -224,40 +225,6 @@ const RotatedInboxRowSchema = z.object({
   inbox_slug: z.string(),
   inbox_slug_rotated_at: z.string(),
 });
-
-function urlHostCandidates(canonicalUrl: string): readonly string[] {
-  const parsed = new URL(canonicalUrl);
-  const asciiHost = parsed.hostname.toLowerCase();
-  const unicodeHost = domainToUnicode(asciiHost).toLowerCase();
-  const hosts =
-    unicodeHost !== asciiHost ? [asciiHost, unicodeHost] : [asciiHost];
-  const defaultPort =
-    parsed.protocol === "https:"
-      ? "443"
-      : parsed.protocol === "http:"
-        ? "80"
-        : "";
-  const candidates = new Set<string>();
-  for (const host of hosts) {
-    if (parsed.port.length > 0) {
-      candidates.add(`${host}:${parsed.port}`);
-    } else {
-      candidates.add(host);
-      if (defaultPort.length > 0) {
-        candidates.add(`${host}:${defaultPort}`);
-      }
-    }
-  }
-  return Array.from(candidates);
-}
-
-function tryCanonicalizeUrl(rawUrl: string): string | null {
-  try {
-    return canonicalizeUrl(rawUrl);
-  } catch {
-    return null;
-  }
-}
 
 export const appRouter = createTRPCRouter({
   space: createTRPCRouter({
@@ -709,61 +676,19 @@ export const appRouter = createTRPCRouter({
             message: "Invalid URL",
           });
         }
-        const hostCandidates = urlHostCandidates(canonicalUrl);
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const inserted = await runDomainEffect(
           withSpaceTxEffect(
             { userId: ctx.principal.userId, role: "authenticated" },
             (tx) =>
               Effect.promise(async () => {
-                const selectFields = {
-                  id: documents.id,
-                  spaceId: documents.spaceId,
-                  title: documents.title,
-                  canonicalUrl: documents.canonicalUrl,
-                  readingStatus: documents.readingStatus,
-                  brainStatus: documents.brainStatus,
-                  fetchStatus: documents.fetchStatus,
-                  fetchError: documents.fetchError,
-                  fetchAttempts: documents.fetchAttempts,
-                };
-                const exactRows = await tx
-                  .select(selectFields)
-                  .from(documents)
-                  .where(
-                    and(
-                      eq(documents.spaceId, ctx.principal.spaceId),
-                      eq(documents.canonicalUrl, canonicalUrl),
-                      isNull(documents.deletedAt),
-                    ),
-                  )
-                  .limit(1);
-                if (exactRows[0] !== undefined) {
-                  return { document: exactRows[0], deduplicated: true };
-                }
-
-                const hostExpr = sql`rtrim(lower(substring(btrim(${documents.canonicalUrl}) from '^[a-zA-Z][a-zA-Z0-9+.-]*://(?:[^/?#\\\\@]*@)?([^/?#\\\\]+)')), ':')`;
-                const legacyCandidates = await tx
-                  .select(selectFields)
-                  .from(documents)
-                  .where(
-                    and(
-                      eq(documents.spaceId, ctx.principal.spaceId),
-                      isNotNull(documents.canonicalUrl),
-                      isNull(documents.deletedAt),
-                      sql`${hostExpr} in (${sql.join(
-                        hostCandidates.map((host) => sql`${host}`),
-                        sql`, `,
-                      )})`,
-                    ),
-                  );
-                const legacyMatch = legacyCandidates.find(
-                  (row) =>
-                    row.canonicalUrl !== null &&
-                    tryCanonicalizeUrl(row.canonicalUrl) === canonicalUrl,
+                const existingMatch = await findDocumentByCanonicalUrl(
+                  tx,
+                  ctx.principal.spaceId,
+                  canonicalUrl,
                 );
-                if (legacyMatch !== undefined) {
-                  return { document: legacyMatch, deduplicated: true };
+                if (existingMatch !== undefined) {
+                  return { document: existingMatch, deduplicated: true };
                 }
 
                 const insertedRows = await tx
@@ -778,12 +703,12 @@ export const appRouter = createTRPCRouter({
                     fetchStatus: "pending",
                   })
                   .onConflictDoNothing()
-                  .returning(selectFields);
+                  .returning(CANONICAL_URL_DOCUMENT_FIELDS);
                 if (insertedRows[0] !== undefined) {
                   return { document: insertedRows[0], deduplicated: false };
                 }
                 const existingRows = await tx
-                  .select(selectFields)
+                  .select(CANONICAL_URL_DOCUMENT_FIELDS)
                   .from(documents)
                   .where(
                     and(

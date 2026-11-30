@@ -670,4 +670,171 @@ describe("apps/api ingestion and triage doors [control:ingestion-idempotent]", (
       fetchError: null,
     });
   });
+
+  test("deduplicates saved URLs and Readwise imports under one canonical URL rule regardless of order", async () => {
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/ing", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+    });
+
+    const SaveUrlRespSchema = z.object({
+      document: z.object({
+        id: z.string(),
+        canonicalUrl: z.string().nullable(),
+      }),
+      deduplicated: z.boolean(),
+    });
+    const ImportRespSchema = z.object({
+      documentsCreated: z.number(),
+      documentsMatched: z.number(),
+    });
+
+    const saveFirst = await app.request("/v1/documents/save-url", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        url: "https://example.com/readwise-dedup?utm_source=rss",
+        title: "Saved Article",
+      }),
+    });
+    expect(saveFirst.status).toBe(200);
+    const savedDoc = SaveUrlRespSchema.parse(await saveFirst.json());
+    expect(savedDoc.document.canonicalUrl).toBe(
+      "https://example.com/readwise-dedup",
+    );
+
+    const importAfterSave = await app.request("/v1/ingestion/readwise", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        format: "reader_v3",
+        payload: {
+          results: [
+            {
+              id: "rw-dedup-1",
+              title: "Saved Article From Readwise",
+              url: "https://example.com/readwise-dedup?utm_source=rss",
+              category: "article",
+              location: "new",
+            },
+          ],
+        },
+      }),
+    });
+    expect(importAfterSave.status).toBe(200);
+    expect(ImportRespSchema.parse(await importAfterSave.json())).toEqual({
+      documentsCreated: 0,
+      documentsMatched: 1,
+    });
+
+    const importFirst = await app.request("/v1/ingestion/readwise", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        format: "reader_v3",
+        payload: {
+          results: [
+            {
+              id: "rw-import-first-1",
+              title: "Imported First Article",
+              url: "https://Example.COM/import-first/?utm_campaign=digest&b=2&a=1#frag",
+              category: "article",
+              location: "new",
+            },
+          ],
+        },
+      }),
+    });
+    expect(importFirst.status).toBe(200);
+    expect(ImportRespSchema.parse(await importFirst.json())).toEqual({
+      documentsCreated: 1,
+      documentsMatched: 0,
+    });
+
+    const saveAfterImport = await app.request("/v1/documents/save-url", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        url: "https://example.com/import-first?a=1&b=2&fbclid=xyz",
+      }),
+    });
+    expect(saveAfterImport.status).toBe(200);
+    const savedAfter = SaveUrlRespSchema.parse(await saveAfterImport.json());
+    expect(savedAfter.deduplicated).toBe(true);
+    expect(savedAfter.document.canonicalUrl).toBe(
+      "https://example.com/import-first?a=1&b=2",
+    );
+
+    const [legacyRow] = await spaceDb.db
+      .insert(documents)
+      .values({
+        spaceId,
+        kind: "web",
+        title: "Legacy Raw Import Target",
+        canonicalUrl: "https://Legacy.Import.Example/café/?utm_source=old",
+        readingStatus: "inbox",
+        brainStatus: "none",
+        fetchStatus: "ready",
+      })
+      .returning({ id: documents.id });
+    expect(legacyRow?.id).toBeDefined();
+
+    const importLegacy = await app.request("/v1/ingestion/readwise", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        format: "reader_v3",
+        payload: {
+          results: [
+            {
+              id: "rw-legacy-match-1",
+              title: "Readwise Legacy Match",
+              url: "https://legacy.import.example/caf%C3%A9?utm_source=readwise",
+              category: "article",
+              location: "new",
+            },
+          ],
+        },
+      }),
+    });
+    expect(importLegacy.status).toBe(200);
+    expect(ImportRespSchema.parse(await importLegacy.json())).toEqual({
+      documentsCreated: 0,
+      documentsMatched: 1,
+    });
+
+    const allDocs = await spaceDb.db
+      .select({ id: documents.id, canonicalUrl: documents.canonicalUrl })
+      .from(documents)
+      .where(eq(documents.spaceId, spaceId));
+    expect(
+      allDocs.filter(
+        (d) =>
+          d.canonicalUrl !== null && d.canonicalUrl.includes("readwise-dedup"),
+      ).length,
+    ).toBe(1);
+    expect(
+      allDocs.filter(
+        (d) =>
+          d.canonicalUrl !== null &&
+          d.canonicalUrl.toLowerCase().includes("import-first"),
+      ).length,
+    ).toBe(1);
+  });
 });
