@@ -1140,4 +1140,125 @@ describe("Web Reader mounted behavior", () => {
       { timeout: 1500 },
     );
   });
+
+  test("preserves a newer selection passage and note when an earlier Highlight save completes", async () => {
+    const user = userEvent.setup();
+    const saveStarted = Promise.withResolvers<void>();
+    const saveGate = Promise.withResolvers<Response>();
+    testNavigation.params = { id: DOC_A_ID };
+
+    installFetchMock((url) => {
+      if (url.includes("/trpc/documents.get")) {
+        return trpcOk({
+          document: {
+            id: DOC_A_ID,
+            spaceId: "99999999-9999-4999-8999-999999999999",
+            kind: "web",
+            title: "Concurrent Selection Draft",
+            author: null,
+            canonicalUrl: null,
+            readingStatus: "inbox",
+            brainStatus: "none",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            createdAt: "2026-11-30T10:00:00.000Z",
+            updatedAt: "2026-11-30T10:00:00.000Z",
+          },
+          snapshot: {
+            id: SNAP_A_V2,
+            markdownContent: MARKDOWN_A,
+            extractedWith: "defuddle",
+            capturedAt: "2026-11-30T10:00:00.000Z",
+          },
+          highlights: [],
+          projectIds: [],
+          projects: [],
+        });
+      }
+      if (url.includes("/trpc/highlights.create")) {
+        saveStarted.resolve();
+        return saveGate.promise;
+      }
+      if (url.includes("/trpc/projects.list")) return trpcOk({ projects: [] });
+      if (url.includes("/trpc/brain.relatedHighlights")) {
+        return trpcOk({ documentId: DOC_A_ID, related: [] });
+      }
+      return trpcOk({});
+    });
+
+    render(<DocumentReaderPage />);
+    const blockOne = await waitFor(() => {
+      const node = document.querySelector(
+        '[data-slot="reader-prose"] [data-reader-block-id="block-1"]',
+      );
+      expect(node).not.toBeNull();
+      return node;
+    });
+    const blockTwo = document.querySelector(
+      '[data-slot="reader-prose"] [data-reader-block-id="block-2"]',
+    );
+    if (
+      !(blockOne instanceof HTMLElement) ||
+      !(blockTwo instanceof HTMLElement)
+    ) {
+      throw new Error("Expected prose blocks");
+    }
+
+    const selectBlockText = (blockEl: HTMLElement) => {
+      const walker = document.createTreeWalker(blockEl, NodeFilter.SHOW_TEXT);
+      const firstText = walker.nextNode();
+      if (!(firstText instanceof Text)) {
+        throw new Error("Expected text node");
+      }
+      const range = document.createRange();
+      range.setStart(firstText, 0);
+      range.setEnd(firstText, Math.min(18, firstText.data.length));
+      const selection = window.getSelection();
+      selection?.removeAllRanges();
+      selection?.addRange(range);
+      fireEvent.mouseUp(document);
+    };
+
+    selectBlockText(blockOne);
+    const noteInput = await screen.findByLabelText("Selection note");
+    await user.type(noteInput, "First note");
+    await user.click(
+      screen.getByRole("button", { name: "Highlight selection" }),
+    );
+    await saveStarted.promise;
+
+    selectBlockText(blockTwo);
+    await user.clear(noteInput);
+    await user.type(noteInput, "Second draft note");
+
+    saveGate.resolve(
+      trpcOk({
+        highlight: {
+          id: "66666666-6666-4666-8666-666666666666",
+          documentId: DOC_A_ID,
+          text: "First passage",
+          note: "First note",
+          color: "amber",
+          locationStart: "offset:16",
+          anchor: null,
+          createdAt: "2026-11-30T10:06:00.000Z",
+        },
+        deduplicated: false,
+        recallCardCreated: false,
+      }),
+    );
+
+    await waitFor(() => {
+      const btn = screen.queryByRole("button", { name: "Highlight selection" });
+      expect(btn).not.toBeNull();
+      expect(btn?.hasAttribute("disabled")).toBe(false);
+    });
+    expect(
+      document.querySelector('[data-slot="selection-highlight-popover"]'),
+    ).not.toBeNull();
+    const noteAfter = screen.getByLabelText("Selection note");
+    expect(noteAfter instanceof HTMLInputElement ? noteAfter.value : "").toBe(
+      "Second draft note",
+    );
+  });
 });

@@ -212,6 +212,8 @@ export function ReaderSurface({
   }) => Promise<boolean>;
 }) {
   const proseRef = useRef<HTMLDivElement | null>(null);
+  const pendingAnchorRef = useRef<HighlightAnchor | null>(null);
+  const selectionDraftVersionRef = useRef(0);
   const [pendingAnchor, setPendingAnchor] = useState<HighlightAnchor | null>(
     null,
   );
@@ -272,6 +274,18 @@ export function ReaderSurface({
     if (!built.ok) {
       return;
     }
+    const prev = pendingAnchorRef.current;
+    if (
+      prev !== null &&
+      prev.snapshotId === built.value.snapshotId &&
+      prev.startOffset === built.value.startOffset &&
+      prev.endOffset === built.value.endOffset &&
+      prev.exact === built.value.exact
+    ) {
+      return;
+    }
+    pendingAnchorRef.current = built.value;
+    selectionDraftVersionRef.current += 1;
     setPendingAnchor(built.value);
   }, [projection, snapshotId]);
 
@@ -334,18 +348,26 @@ export function ReaderSurface({
   }, [focusedHighlightId, locateRequestSeq]);
 
   async function handleConfirmSelection() {
-    if (pendingAnchor === null) return;
+    if (pendingAnchor === null || savingSelection) return;
+    const submittedVersion = selectionDraftVersionRef.current;
     const trimmedNote = selectionNote.trim();
     const saved = await onSaveSelectionHighlight({
       anchor: pendingAnchor,
       ...(trimmedNote.length > 0 ? { note: trimmedNote } : {}),
     });
-    if (!saved) {
+    if (!saved || selectionDraftVersionRef.current !== submittedVersion) {
       return;
     }
+    pendingAnchorRef.current = null;
+    selectionDraftVersionRef.current += 1;
     setPendingAnchor(null);
     setSelectionNote("");
     window.getSelection()?.removeAllRanges();
+  }
+
+  function handleSelectionNoteChange(nextNote: string) {
+    selectionDraftVersionRef.current += 1;
+    setSelectionNote(nextNote);
   }
 
   return (
@@ -369,6 +391,8 @@ export function ReaderSurface({
                   variant="ghost"
                   aria-label="Dismiss selection"
                   onClick={() => {
+                    pendingAnchorRef.current = null;
+                    selectionDraftVersionRef.current += 1;
                     setPendingAnchor(null);
                     setSelectionNote("");
                   }}
@@ -382,7 +406,7 @@ export function ReaderSurface({
                   <Input
                     aria-label="Selection note"
                     value={selectionNote}
-                    onValueChange={setSelectionNote}
+                    onValueChange={handleSelectionNoteChange}
                     placeholder="Optional reflection note..."
                   />
                 </Field>
