@@ -1762,13 +1762,24 @@ export const appRouter = createTRPCRouter({
             message: "Review submission failed",
           });
         }
-        if (result.value === null) {
-          throw new TRPCError({
-            code: "NOT_FOUND",
-            message: "Recall card not found",
-          });
+        switch (result.value.kind) {
+          case "ok":
+            return result.value.value;
+          case "not_found":
+            throw new TRPCError({
+              code: "NOT_FOUND",
+              message: "Recall card not found",
+            });
+          case "conflict":
+            throw new TRPCError({
+              code: "CONFLICT",
+              message: result.value.error.message,
+            });
+          default: {
+            const unhandled: never = result.value;
+            return unhandled;
+          }
         }
-        return result.value;
       }),
 
     upgradeToActiveCard: scopedProcedure("recall:write")
