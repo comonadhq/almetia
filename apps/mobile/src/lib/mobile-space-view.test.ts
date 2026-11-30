@@ -10,6 +10,7 @@ import {
 } from "./auth/sign-out";
 import { discardFailedOutboxEntry } from "./failed-outbox";
 import {
+  executeActiveMobileSpaceSync,
   readAuthorizedRecallCards,
   readVerifiedLibraryView,
   refreshLibraryView,
@@ -1217,5 +1218,248 @@ describe("@almetia/mobile Library and Daily Recall Space isolation", () => {
     ).toEqual(["card-space-a", "card-space-a-2"]);
 
     store.close();
+  });
+
+  test("prevents an older Library sync paused at its final session read from restoring active_user_id and views after a newer HTTP 403", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "almetia-mobile-stale-403-"));
+    const dbPath = join(dir, "mobile.db");
+    try {
+      const store = await createPopulatedSpaceAStore(dbPath);
+      store.setActiveSpaceOwner("space-a", "user-a");
+
+      const emptyDelta = {
+        cursorXid: 40,
+        cursorSeq: 3,
+        nextCursor: { xid: 40, seq: 3 },
+        hasMore: false,
+        documents: [],
+        snapshots: [],
+        highlights: [],
+        recallCards: [],
+        notes: [],
+      };
+
+      let markFinalReadPaused: (() => void) | undefined;
+      const finalReadPaused = new Promise<void>((resolve) => {
+        markFinalReadPaused = resolve;
+      });
+      let releaseFinalRead: ((userId: string | null) => void) | undefined;
+      const finalReadGate = new Promise<string | null>((resolve) => {
+        releaseFinalRead = resolve;
+      });
+
+      let sync1NetworkDone = false;
+      const sync1Promise = refreshLibraryView({
+        sessionUserId: "user-a",
+        getStore: () => store,
+        getCurrentSessionUserId: () => {
+          if (sync1NetworkDone) {
+            markFinalReadPaused?.();
+            return finalReadGate;
+          }
+          return "user-a";
+        },
+        sync: async () => {
+          const result = await syncMobileSpace({
+            store,
+            userId: "user-a",
+            apiBaseUrl: "http://api.local",
+            authToken: "jwt-a-ok",
+            nowIso: "2026-11-30T01:00:00.000Z",
+            fetchFn: async (url) => {
+              if (url.endsWith("/v1/space/me")) {
+                return new Response(JSON.stringify({ id: "space-a" }), {
+                  status: 200,
+                });
+              }
+              return new Response(JSON.stringify(emptyDelta), { status: 200 });
+            },
+          });
+          sync1NetworkDone = true;
+          return { ok: true, result };
+        },
+      });
+
+      await finalReadPaused;
+
+      const sync2Result = await syncMobileSpace({
+        store,
+        userId: "user-a",
+        apiBaseUrl: "http://api.local",
+        authToken: "jwt-a-revoked",
+        nowIso: "2026-11-30T01:01:00.000Z",
+        fetchFn: async (url) => {
+          if (url.endsWith("/v1/space/me")) {
+            return new Response(JSON.stringify({ id: "space-a" }), {
+              status: 200,
+            });
+          }
+          return new Response(JSON.stringify({ message: "Forbidden" }), {
+            status: 403,
+          });
+        },
+      });
+      expect(sync2Result.requiresSignIn).toBe(true);
+      expect(store.getVerifiedUserId()).toBeNull();
+
+      releaseFinalRead?.("user-a");
+      const sync1Outcome = await sync1Promise;
+
+      expect(sync1Outcome).toEqual({
+        docs: [],
+        failedItems: [],
+        syncError: null,
+        verified: false,
+      });
+      expect(store.getVerifiedUserId()).toBeNull();
+      expect(
+        readVerifiedLibraryView({
+          sessionUserId: "user-a",
+          getStore: () => store,
+        }),
+      ).toEqual({ docs: [], failedItems: [] });
+      expect(
+        readAuthorizedRecallCards({
+          sessionUserId: "user-a",
+          getStore: () => store,
+          nowIso: "2026-11-30T01:02:00.000Z",
+        }),
+      ).toEqual([]);
+
+      store.close();
+      resetMobileSpaceVerificationState();
+
+      const reopenedDriver = await openAutoSqlite(dbPath);
+      const reopenedStore = createLocalSpaceStore(reopenedDriver);
+      reopenedStore.initSchema();
+
+      expect(reopenedStore.getVerifiedUserId()).toBeNull();
+      expect(
+        readVerifiedLibraryView({
+          sessionUserId: "user-a",
+          getStore: () => reopenedStore,
+        }),
+      ).toEqual({ docs: [], failedItems: [] });
+      expect(
+        readAuthorizedRecallCards({
+          sessionUserId: "user-a",
+          getStore: () => reopenedStore,
+          nowIso: "2026-11-30T01:03:00.000Z",
+        }),
+      ).toEqual([]);
+
+      reopenedStore.setActiveSpaceOwner("space-a", "user-a");
+
+      let markActiveFinalReadPaused: (() => void) | undefined;
+      const activeFinalReadPaused = new Promise<void>((resolve) => {
+        markActiveFinalReadPaused = resolve;
+      });
+      let releaseActiveFinalRead: (() => void) | undefined;
+      const activeFinalReadGate = new Promise<void>((resolve) => {
+        releaseActiveFinalRead = resolve;
+      });
+      let sync1SessionCalls = 0;
+
+      const activeSync1Promise = executeActiveMobileSpaceSync({
+        getSession: async () => {
+          sync1SessionCalls += 1;
+          if (sync1SessionCalls === 3) {
+            markActiveFinalReadPaused?.();
+            await activeFinalReadGate;
+          }
+          return {
+            access_token: "jwt-a-ok",
+            user: { id: "user-a" },
+          };
+        },
+        getStore: () => reopenedStore,
+        getOpenStore: () => reopenedStore,
+        apiBaseUrl: "http://api.local",
+        nowIso: "2026-11-30T01:05:00.000Z",
+        switchSpace: async () => ({ status: "unchanged" }),
+        updateWidget: () => {},
+        fetchFn: async (url) => {
+          if (url.endsWith("/v1/space/me")) {
+            return new Response(JSON.stringify({ id: "space-a" }), {
+              status: 200,
+            });
+          }
+          return new Response(JSON.stringify(emptyDelta), { status: 200 });
+        },
+      });
+
+      await activeFinalReadPaused;
+
+      const activeSync2Outcome = await executeActiveMobileSpaceSync({
+        getSession: async () => ({
+          access_token: "jwt-a-revoked",
+          user: { id: "user-a" },
+        }),
+        getStore: () => reopenedStore,
+        getOpenStore: () => reopenedStore,
+        apiBaseUrl: "http://api.local",
+        nowIso: "2026-11-30T01:06:00.000Z",
+        switchSpace: async () => ({ status: "unchanged" }),
+        updateWidget: () => {},
+        fetchFn: async (url) => {
+          if (url.endsWith("/v1/space/me")) {
+            return new Response(JSON.stringify({ id: "space-a" }), {
+              status: 200,
+            });
+          }
+          return new Response(JSON.stringify({ message: "Forbidden" }), {
+            status: 403,
+          });
+        },
+      });
+      expect(activeSync2Outcome.ok).toBe(true);
+      if (activeSync2Outcome.ok) {
+        expect(activeSync2Outcome.result.requiresSignIn).toBe(true);
+      }
+      expect(reopenedStore.getVerifiedUserId()).toBeNull();
+
+      releaseActiveFinalRead?.();
+      const activeSync1Outcome = await activeSync1Promise;
+      expect(activeSync1Outcome).toEqual({ ok: false, reason: "cancelled" });
+      expect(reopenedStore.getVerifiedUserId()).toBeNull();
+      expect(
+        readVerifiedLibraryView({
+          sessionUserId: "user-a",
+          getStore: () => reopenedStore,
+        }),
+      ).toEqual({ docs: [], failedItems: [] });
+      expect(
+        readAuthorizedRecallCards({
+          sessionUserId: "user-a",
+          getStore: () => reopenedStore,
+          nowIso: "2026-11-30T01:07:00.000Z",
+        }),
+      ).toEqual([]);
+
+      reopenedStore.close();
+      resetMobileSpaceVerificationState();
+
+      const restartedDriver = await openAutoSqlite(dbPath);
+      const restartedStore = createLocalSpaceStore(restartedDriver);
+      restartedStore.initSchema();
+      expect(restartedStore.getVerifiedUserId()).toBeNull();
+      expect(
+        readVerifiedLibraryView({
+          sessionUserId: "user-a",
+          getStore: () => restartedStore,
+        }),
+      ).toEqual({ docs: [], failedItems: [] });
+      expect(
+        readAuthorizedRecallCards({
+          sessionUserId: "user-a",
+          getStore: () => restartedStore,
+          nowIso: "2026-11-30T01:08:00.000Z",
+        }),
+      ).toEqual([]);
+
+      restartedStore.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

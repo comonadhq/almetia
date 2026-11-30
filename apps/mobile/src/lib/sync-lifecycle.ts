@@ -5,21 +5,47 @@ export class MobileSyncAbortedError extends Error {
   }
 }
 
-export type MobileSyncInvalidationReason = "wiped" | "switch_cancelled";
+export type MobileSyncInvalidationReason =
+  "auth_required" | "switch_cancelled" | "wiped";
+
+interface ActiveMobileSyncEntry {
+  readonly controller: AbortController;
+  currentEpoch: number;
+}
 
 let syncEpoch = 0;
 let activeInvalidationCount = 0;
 let activeSessionUserId: string | null | undefined;
 let syncQueueTail: Promise<void> = Promise.resolve();
-const activeControllers = new Set<AbortController>();
+const activeSyncs = new Map<AbortSignal, ActiveMobileSyncEntry>();
+const syncResultEpochs = new WeakMap<object, number>();
 const invalidationListeners = new Set<
   (reason: MobileSyncInvalidationReason) => void
 >();
 
-function abortActiveMobileSyncControllers(): void {
-  for (const controller of activeControllers) {
-    controller.abort();
+function abortActiveMobileSyncControllers(keepSignal?: AbortSignal): void {
+  for (const [signal, entry] of activeSyncs) {
+    if (keepSignal !== undefined && signal === keepSignal) {
+      continue;
+    }
+    entry.controller.abort();
   }
+}
+
+function advanceEpochForInvalidation(
+  reason: MobileSyncInvalidationReason,
+  keepSignal?: AbortSignal,
+): number {
+  syncEpoch += 1;
+  if (keepSignal !== undefined) {
+    const entry = activeSyncs.get(keepSignal);
+    if (entry !== undefined) {
+      entry.currentEpoch = syncEpoch;
+    }
+  }
+  abortActiveMobileSyncControllers(keepSignal);
+  emitMobileSyncInvalidation(reason);
+  return syncEpoch;
 }
 
 function emitMobileSyncInvalidation(
@@ -43,8 +69,46 @@ export function notifyMobileLocalDataCleared(): void {
   emitMobileSyncInvalidation("wiped");
 }
 
-export function notifyMobileSpaceMismatch(): void {
-  emitMobileSyncInvalidation("switch_cancelled");
+export function notifyMobileSpaceMismatch(options?: {
+  readonly keepSignal?: AbortSignal;
+}): number {
+  return advanceEpochForInvalidation("switch_cancelled", options?.keepSignal);
+}
+
+export function invalidateMobileSyncForAuth(options?: {
+  readonly keepSignal?: AbortSignal;
+}): number {
+  return advanceEpochForInvalidation("auth_required", options?.keepSignal);
+}
+
+export function recordMobileSyncResultEpoch(
+  result: object,
+  epoch: number,
+): void {
+  syncResultEpochs.set(result, epoch);
+}
+
+export function getMobileSyncResultEpoch(result: object): number | undefined {
+  return syncResultEpochs.get(result);
+}
+
+export function getActiveMobileSyncEpoch(
+  signal: AbortSignal,
+): number | undefined {
+  return activeSyncs.get(signal)?.currentEpoch;
+}
+
+export function isMobileSyncSignalInvalidated(
+  signal: AbortSignal,
+  fallbackEpoch: number,
+): boolean {
+  if (activeInvalidationCount > 0 || signal.aborted) {
+    return true;
+  }
+  const entry = activeSyncs.get(signal);
+  const expectedEpoch =
+    entry !== undefined ? entry.currentEpoch : fallbackEpoch;
+  return expectedEpoch !== syncEpoch;
 }
 
 export function getActiveMobileSessionUserId(): string | null | undefined {
@@ -128,7 +192,7 @@ export async function runWithMobileSyncAbort<T>(
     throw new MobileSyncAbortedError();
   }
   const controller = new AbortController();
-  activeControllers.add(controller);
+  activeSyncs.set(controller.signal, { controller, currentEpoch: epoch });
   try {
     if (isMobileSyncInvalidated(epoch)) {
       controller.abort();
@@ -136,7 +200,7 @@ export async function runWithMobileSyncAbort<T>(
     }
     return await operation(controller.signal);
   } finally {
-    activeControllers.delete(controller);
+    activeSyncs.delete(controller.signal);
   }
 }
 

@@ -273,7 +273,9 @@ export async function performMobileSpaceSwitch(
   }
 
   params.store.clearVerifiedUserId();
-  notifyMobileSpaceMismatch();
+  notifyMobileSpaceMismatch(
+    params.signal !== undefined ? { keepSignal: params.signal } : undefined,
+  );
 
   const pendingCount = params.store.countPendingOutbox();
   if (pendingCount > 0 && params.force !== true) {
