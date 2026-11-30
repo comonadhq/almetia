@@ -114,10 +114,45 @@ export type FencedCaptureMutationOutcome<
   | { readonly kind: "not_completed"; readonly value: TNotCompleted }
   | { readonly kind: "fenced_out" };
 
+export type FencedCaptureLinkResult<TLinked, TNotLinked = TLinked> =
+  | {
+      readonly link: true;
+      readonly reconcileDocument?: boolean;
+      readonly value: TLinked;
+      readonly resultDocumentId: string;
+      readonly resolvedToInbox?: boolean;
+      readonly clearDestinationProject?: boolean;
+      readonly leaseSeconds?: number;
+    }
+  | {
+      readonly link: false;
+      readonly value: TNotLinked;
+      readonly rollback?: boolean;
+    };
+
+export type FencedCaptureLinkOutcome<TLinked, TNotLinked = TLinked> =
+  | {
+      readonly kind: "linked";
+      readonly value: TLinked;
+      readonly event: CaptureEventDetail;
+    }
+  | { readonly kind: "not_linked"; readonly value: TNotLinked }
+  | { readonly kind: "fenced_out" };
+
 class CaptureClaimFencedError extends Error {
   constructor() {
     super("Capture Event claim is no longer active");
     this.name = "CaptureClaimFencedError";
+  }
+}
+
+class CaptureRollbackValueError<T> extends Error {
+  readonly value: T;
+
+  constructor(value: T) {
+    super("Capture transaction rolled back without linking");
+    this.name = "CaptureRollbackValueError";
+    this.value = value;
   }
 }
 
@@ -497,9 +532,9 @@ export async function recordCaptureEvent(
   );
 }
 
-export async function linkCaptureEventResult(
-  spaceDb: SpaceDb,
-  actor: CaptureActor,
+async function linkCaptureEventResultInTx(
+  tx: AlmetiaDb,
+  spaceId: string,
   input: {
     readonly eventId: string;
     readonly claimToken: string;
@@ -510,34 +545,28 @@ export async function linkCaptureEventResult(
   },
 ): Promise<CaptureTransitionOutcome> {
   const leaseSeconds = input.leaseSeconds ?? DEFAULT_CAPTURE_LEASE_SECONDS;
-  return withSpaceTransaction(
-    spaceDb,
-    { userId: actor.userId, role: "authenticated" },
-    async (tx) => {
-      const raw = await tx.execute(sql`
-        select ${SQL_CAPTURE_COLUMNS}
-        from public.link_capture_event_result(
-          ${actor.spaceId}::uuid,
-          ${input.eventId}::uuid,
-          ${input.claimToken}::uuid,
-          ${input.resultDocumentId ?? null}::uuid,
-          ${input.resolvedToInbox ?? false}::boolean,
-          ${input.clearDestinationProject ?? false}::boolean,
-          ${leaseSeconds}::integer
-        )
-      `);
-      const rows = z.array(SqlCaptureRowSchema).parse(Array.from(raw));
-      if (rows[0] === undefined) {
-        return { kind: "fenced_out" };
-      }
-      return { kind: "updated", event: sqlRowToDetail(rows[0]) };
-    },
-  );
+  const raw = await tx.execute(sql`
+    select ${SQL_CAPTURE_COLUMNS}
+    from public.link_capture_event_result(
+      ${spaceId}::uuid,
+      ${input.eventId}::uuid,
+      ${input.claimToken}::uuid,
+      ${input.resultDocumentId ?? null}::uuid,
+      ${input.resolvedToInbox ?? false}::boolean,
+      ${input.clearDestinationProject ?? false}::boolean,
+      ${leaseSeconds}::integer
+    )
+  `);
+  const rows = z.array(SqlCaptureRowSchema).parse(Array.from(raw));
+  if (rows[0] === undefined) {
+    return { kind: "fenced_out" };
+  }
+  return { kind: "updated", event: sqlRowToDetail(rows[0]) };
 }
 
-export async function linkCaptureEventAndReconcileDocument(
-  spaceDb: SpaceDb,
-  actor: CaptureActor,
+async function linkCaptureEventAndReconcileDocumentInTx(
+  tx: AlmetiaDb,
+  spaceId: string,
   input: {
     readonly eventId: string;
     readonly claimToken: string;
@@ -550,92 +579,141 @@ export async function linkCaptureEventAndReconcileDocument(
   const leaseSeconds = input.leaseSeconds ?? DEFAULT_CAPTURE_LEASE_SECONDS;
   const resolvedToInbox = input.resolvedToInbox ?? false;
   const clearDestinationProject = input.clearDestinationProject ?? false;
-  return withSpaceTransaction(
-    spaceDb,
-    { userId: actor.userId, role: "authenticated" },
-    async (tx) => {
-      const docRows = await tx
-        .select({
-          fetchStatus: documents.fetchStatus,
-          fetchError: documents.fetchError,
-        })
-        .from(documents)
-        .where(
-          and(
-            eq(documents.spaceId, actor.spaceId),
-            eq(documents.id, input.resultDocumentId),
-            isNull(documents.deletedAt),
-          ),
-        )
-        .limit(1)
-        .for("share");
+  const docRows = await tx
+    .select({
+      fetchStatus: documents.fetchStatus,
+      fetchError: documents.fetchError,
+    })
+    .from(documents)
+    .where(
+      and(
+        eq(documents.spaceId, spaceId),
+        eq(documents.id, input.resultDocumentId),
+        isNull(documents.deletedAt),
+      ),
+    )
+    .limit(1)
+    .for("share");
 
-      const linkedRaw = await tx.execute(sql`
-        select ${SQL_CAPTURE_COLUMNS}
-        from public.link_capture_event_result(
-          ${actor.spaceId}::uuid,
-          ${input.eventId}::uuid,
-          ${input.claimToken}::uuid,
-          ${input.resultDocumentId}::uuid,
-          ${resolvedToInbox}::boolean,
-          ${clearDestinationProject}::boolean,
-          ${leaseSeconds}::integer
-        )
-      `);
-      const linkedRows = z
-        .array(SqlCaptureRowSchema)
-        .parse(Array.from(linkedRaw));
-      if (linkedRows[0] === undefined) {
-        return { kind: "fenced_out" };
-      }
+  const linked = await linkCaptureEventResultInTx(tx, spaceId, {
+    eventId: input.eventId,
+    claimToken: input.claimToken,
+    resultDocumentId: input.resultDocumentId,
+    resolvedToInbox,
+    clearDestinationProject,
+    leaseSeconds,
+  });
+  if (linked.kind === "fenced_out") {
+    return { kind: "fenced_out" };
+  }
 
-      const docState = docRows[0];
-      if (docState?.fetchStatus === "ready") {
-        const completedRaw = await tx.execute(sql`
-          select ${SQL_CAPTURE_COLUMNS}
-          from public.complete_capture_event(
-            ${actor.spaceId}::uuid,
-            ${input.eventId}::uuid,
-            ${input.claimToken}::uuid,
-            ${input.resultDocumentId}::uuid,
-            null::uuid,
-            null::uuid,
-            ${resolvedToInbox}::boolean,
-            ${clearDestinationProject}::boolean
-          )
-        `);
-        const completedRows = z
-          .array(SqlCaptureRowSchema)
-          .parse(Array.from(completedRaw));
-        return completedRows[0] === undefined
-          ? { kind: "fenced_out" }
-          : { kind: "updated", event: sqlRowToDetail(completedRows[0]) };
-      }
-      if (docState?.fetchStatus === "failed") {
-        const errorMessage = docState.fetchError ?? "Document caching failed";
-        const errorCode = errorMessage.split(":")[0]?.trim() || errorMessage;
-        const failedRaw = await tx.execute(sql`
-          select ${SQL_CAPTURE_COLUMNS}
-          from public.fail_capture_event(
-            ${actor.spaceId}::uuid,
-            ${input.eventId}::uuid,
-            ${input.claimToken}::uuid,
-            ${errorCode}::text,
-            ${errorMessage}::text,
-            ${resolvedToInbox}::boolean,
-            ${clearDestinationProject}::boolean
-          )
-        `);
-        const failedRows = z
-          .array(SqlCaptureRowSchema)
-          .parse(Array.from(failedRaw));
-        return failedRows[0] === undefined
-          ? { kind: "fenced_out" }
-          : { kind: "updated", event: sqlRowToDetail(failedRows[0]) };
-      }
-      return { kind: "updated", event: sqlRowToDetail(linkedRows[0]) };
-    },
-  );
+  const docState = docRows[0];
+  if (docState?.fetchStatus === "ready") {
+    return completeCaptureEventInTx(tx, spaceId, {
+      eventId: input.eventId,
+      claimToken: input.claimToken,
+      resultDocumentId: input.resultDocumentId,
+      resolvedToInbox,
+      clearDestinationProject,
+    });
+  }
+  if (docState?.fetchStatus === "failed") {
+    const errorMessage = docState.fetchError ?? "Document caching failed";
+    const errorCode = errorMessage.split(":")[0]?.trim() || errorMessage;
+    const failedRaw = await tx.execute(sql`
+      select ${SQL_CAPTURE_COLUMNS}
+      from public.fail_capture_event(
+        ${spaceId}::uuid,
+        ${input.eventId}::uuid,
+        ${input.claimToken}::uuid,
+        ${errorCode}::text,
+        ${errorMessage}::text,
+        ${resolvedToInbox}::boolean,
+        ${clearDestinationProject}::boolean
+      )
+    `);
+    const failedRows = z
+      .array(SqlCaptureRowSchema)
+      .parse(Array.from(failedRaw));
+    return failedRows[0] === undefined
+      ? { kind: "fenced_out" }
+      : { kind: "updated", event: sqlRowToDetail(failedRows[0]) };
+  }
+  return linked;
+}
+
+export async function runFencedCaptureLinkMutation<
+  TLinked,
+  TNotLinked = TLinked,
+>(
+  spaceDb: SpaceDb,
+  actor: CaptureActor,
+  input: {
+    readonly eventId: string;
+    readonly claimToken: string;
+    readonly mutate: (
+      tx: AlmetiaDb,
+    ) => Promise<FencedCaptureLinkResult<TLinked, TNotLinked>>;
+  },
+): Promise<FencedCaptureLinkOutcome<TLinked, TNotLinked>> {
+  let rollbackResult: { readonly value: TNotLinked } | undefined;
+  try {
+    return await withSpaceTransaction(
+      spaceDb,
+      { userId: actor.userId, role: "authenticated" },
+      async (tx) => {
+        const outcome = await input.mutate(tx);
+        if (!outcome.link) {
+          if (outcome.rollback === true) {
+            rollbackResult = { value: outcome.value };
+            throw new CaptureRollbackValueError(outcome.value);
+          }
+          return { kind: "not_linked" as const, value: outcome.value };
+        }
+        const linkParams = {
+          eventId: input.eventId,
+          claimToken: input.claimToken,
+          resultDocumentId: outcome.resultDocumentId,
+          ...(outcome.resolvedToInbox !== undefined
+            ? { resolvedToInbox: outcome.resolvedToInbox }
+            : {}),
+          ...(outcome.clearDestinationProject !== undefined
+            ? { clearDestinationProject: outcome.clearDestinationProject }
+            : {}),
+          ...(outcome.leaseSeconds !== undefined
+            ? { leaseSeconds: outcome.leaseSeconds }
+            : {}),
+        };
+        const linked =
+          outcome.reconcileDocument === true
+            ? await linkCaptureEventAndReconcileDocumentInTx(
+                tx,
+                actor.spaceId,
+                linkParams,
+              )
+            : await linkCaptureEventResultInTx(tx, actor.spaceId, linkParams);
+        if (linked.kind === "fenced_out") {
+          throw new CaptureClaimFencedError();
+        }
+        return {
+          kind: "linked" as const,
+          value: outcome.value,
+          event: linked.event,
+        };
+      },
+    );
+  } catch (error) {
+    if (error instanceof CaptureClaimFencedError) {
+      return { kind: "fenced_out" };
+    }
+    if (
+      error instanceof CaptureRollbackValueError &&
+      rollbackResult !== undefined
+    ) {
+      return { kind: "not_linked", value: rollbackResult.value };
+    }
+    throw error;
+  }
 }
 
 export async function completeCaptureEventInTx(

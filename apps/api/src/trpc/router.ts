@@ -81,12 +81,11 @@ import {
   getCapturedHighlightById,
   getCapturedNoteById,
   getSpaceCaptureEvent,
-  linkCaptureEventAndReconcileDocument,
-  linkCaptureEventResult,
   listSpaceCaptureEvents,
   reclaimFailedCaptureEvent,
   recordCaptureEvent,
   retryCaptureEvent,
+  runFencedCaptureLinkMutation,
   runFencedCaptureMutation,
   transitionCaptureEvent,
 } from "../services/captures";
@@ -1349,133 +1348,161 @@ export const appRouter = createTRPCRouter({
           return { kind: "existing_unchanged", document: existing };
         };
 
-        type SaveUrlTxOutcome =
+        type SaveUrlLinked = {
+          readonly outcome: SaveUrlOutcome;
+          readonly effectiveResolvedToInbox: boolean;
+        };
+        type SaveUrlNotLinked =
           | { readonly kind: "project_not_found" }
-          | {
-              readonly kind: "saved";
-              readonly outcome: SaveUrlOutcome;
-              readonly effectiveResolvedToInbox: boolean;
-            };
+          | { readonly kind: "save_failed" };
 
-        const layer = makeSpaceDbLayer(ctx.spaceDb);
-        const inserted = await runDomainEffect(
-          withSpaceTxEffect(
-            { userId: ctx.principal.userId, role: "authenticated" },
-            (tx) =>
-              Effect.promise<SaveUrlTxOutcome | undefined>(async () => {
-                let effectiveResolvedToInbox = resolvedToInbox;
-                let activeProjectId: string | null = null;
-                if (resolvedProjectId !== null) {
-                  const activeProject = await tx
-                    .select({ id: projects.id })
-                    .from(projects)
+        let fenced: Awaited<
+          ReturnType<
+            typeof runFencedCaptureLinkMutation<SaveUrlLinked, SaveUrlNotLinked>
+          >
+        >;
+        try {
+          fenced = await runFencedCaptureLinkMutation<
+            SaveUrlLinked,
+            SaveUrlNotLinked
+          >(ctx.spaceDb, actor, {
+            eventId: activeCapture.event.id,
+            claimToken: activeCapture.claimToken,
+            mutate: async (tx) => {
+              let effectiveResolvedToInbox = resolvedToInbox;
+              let activeProjectId: string | null = null;
+              if (resolvedProjectId !== null) {
+                const activeProject = await tx
+                  .select({ id: projects.id })
+                  .from(projects)
+                  .where(
+                    and(
+                      eq(projects.spaceId, ctx.principal.spaceId),
+                      eq(projects.id, resolvedProjectId),
+                      isNull(projects.deletedAt),
+                    ),
+                  )
+                  .limit(1)
+                  .for("share");
+                if (activeProject[0] !== undefined) {
+                  activeProjectId = activeProject[0].id;
+                } else if (input.fallbackToInbox) {
+                  effectiveResolvedToInbox = true;
+                } else {
+                  return {
+                    link: false,
+                    value: { kind: "project_not_found" },
+                  };
+                }
+              }
+
+              const existingMatch = await findDocumentByCanonicalUrl(
+                tx,
+                ctx.principal.spaceId,
+                canonicalUrl,
+              );
+              let saveOutcome: SaveUrlOutcome | undefined;
+              if (existingMatch !== undefined) {
+                saveOutcome = await resolveExisting(tx, existingMatch);
+              } else {
+                const insertedRows = await tx
+                  .insert(documents)
+                  .values({
+                    spaceId: ctx.principal.spaceId,
+                    kind: "web",
+                    title: input.title ?? canonicalUrl,
+                    canonicalUrl,
+                    readingStatus: input.readingStatus,
+                    brainStatus: "none",
+                    fetchStatus: "pending",
+                  })
+                  .onConflictDoNothing()
+                  .returning(CANONICAL_URL_DOCUMENT_FIELDS);
+                if (insertedRows[0] !== undefined) {
+                  saveOutcome = {
+                    kind: "created",
+                    document: insertedRows[0],
+                  };
+                } else {
+                  const existingRows = await tx
+                    .select(CANONICAL_URL_DOCUMENT_FIELDS)
+                    .from(documents)
                     .where(
                       and(
-                        eq(projects.spaceId, ctx.principal.spaceId),
-                        eq(projects.id, resolvedProjectId),
-                        isNull(projects.deletedAt),
+                        eq(documents.spaceId, ctx.principal.spaceId),
+                        eq(documents.canonicalUrl, canonicalUrl),
+                        isNull(documents.deletedAt),
                       ),
                     )
-                    .limit(1)
-                    .for("share");
-                  if (activeProject[0] !== undefined) {
-                    activeProjectId = activeProject[0].id;
-                  } else if (input.fallbackToInbox) {
-                    effectiveResolvedToInbox = true;
-                  } else {
-                    return { kind: "project_not_found" };
+                    .limit(1);
+                  if (existingRows[0] !== undefined) {
+                    saveOutcome = await resolveExisting(tx, existingRows[0]);
                   }
                 }
-
-                const existingMatch = await findDocumentByCanonicalUrl(
+              }
+              if (saveOutcome === undefined) {
+                return {
+                  link: false,
+                  value: { kind: "save_failed" },
+                };
+              }
+              if (activeProjectId !== null) {
+                const attached = await attachDocumentToProject(
                   tx,
                   ctx.principal.spaceId,
-                  canonicalUrl,
+                  activeProjectId,
+                  saveOutcome.document.id,
                 );
-                let saveOutcome: SaveUrlOutcome | undefined;
-                if (existingMatch !== undefined) {
-                  saveOutcome = await resolveExisting(tx, existingMatch);
-                } else {
-                  const insertedRows = await tx
-                    .insert(documents)
-                    .values({
-                      spaceId: ctx.principal.spaceId,
-                      kind: "web",
-                      title: input.title ?? canonicalUrl,
-                      canonicalUrl,
-                      readingStatus: input.readingStatus,
-                      brainStatus: "none",
-                      fetchStatus: "pending",
-                    })
-                    .onConflictDoNothing()
-                    .returning(CANONICAL_URL_DOCUMENT_FIELDS);
-                  if (insertedRows[0] !== undefined) {
-                    saveOutcome = {
-                      kind: "created",
-                      document: insertedRows[0],
-                    };
+                if (attached === "project_not_found") {
+                  if (input.fallbackToInbox) {
+                    effectiveResolvedToInbox = true;
+                    activeProjectId = null;
                   } else {
-                    const existingRows = await tx
-                      .select(CANONICAL_URL_DOCUMENT_FIELDS)
-                      .from(documents)
-                      .where(
-                        and(
-                          eq(documents.spaceId, ctx.principal.spaceId),
-                          eq(documents.canonicalUrl, canonicalUrl),
-                          isNull(documents.deletedAt),
-                        ),
-                      )
-                      .limit(1);
-                    if (existingRows[0] !== undefined) {
-                      saveOutcome = await resolveExisting(tx, existingRows[0]);
-                    }
+                    return {
+                      link: false,
+                      rollback: true,
+                      value: { kind: "project_not_found" },
+                    };
                   }
                 }
-                if (saveOutcome === undefined) {
-                  return undefined;
-                }
-                if (activeProjectId !== null) {
-                  const attached = await attachDocumentToProject(
-                    tx,
-                    ctx.principal.spaceId,
-                    activeProjectId,
-                    saveOutcome.document.id,
-                  );
-                  if (attached === "project_not_found") {
-                    if (input.fallbackToInbox) {
-                      effectiveResolvedToInbox = true;
-                    } else {
-                      return { kind: "project_not_found" };
-                    }
-                  }
-                }
-                return {
-                  kind: "saved",
+              }
+              return {
+                link: true,
+                reconcileDocument: saveOutcome.kind === "existing_unchanged",
+                resultDocumentId: saveOutcome.document.id,
+                resolvedToInbox: effectiveResolvedToInbox,
+                clearDestinationProject:
+                  activeProjectId === null && resolvedProjectId !== null,
+                value: {
                   outcome: saveOutcome,
                   effectiveResolvedToInbox,
-                };
-              }),
-          ),
-          layer,
-        );
-        if (!inserted.ok || inserted.value === undefined) {
-          if (activeCapture.kind === "claimed") {
-            await transitionCaptureEvent(ctx.spaceDb, actor, {
-              kind: "fail",
-              eventId: activeCapture.event.id,
-              claimToken: activeCapture.claimToken,
-              errorCode: "save_url_failed",
-              errorMessage: "Failed to save URL",
-              resolvedToInbox,
-            });
-          }
+                },
+              };
+            },
+          });
+        } catch {
+          await transitionCaptureEvent(ctx.spaceDb, actor, {
+            kind: "fail",
+            eventId: activeCapture.event.id,
+            claimToken: activeCapture.claimToken,
+            errorCode: "save_url_failed",
+            errorMessage: "Failed to save URL",
+            resolvedToInbox,
+          });
           throw new TRPCError({
             code: "INTERNAL_SERVER_ERROR",
             message: "Failed to save URL",
           });
         }
-        if (inserted.value.kind === "project_not_found") {
-          if (activeCapture.kind === "claimed") {
+
+        if (fenced.kind === "fenced_out") {
+          throw new TRPCError({
+            code: "CONFLICT",
+            message: "Capture Event claim is no longer active",
+          });
+        }
+        if (fenced.kind === "not_linked") {
+          if (fenced.value.kind === "project_not_found") {
             await transitionCaptureEvent(ctx.spaceDb, actor, {
               kind: "fail",
               eventId: activeCapture.event.id,
@@ -1484,26 +1511,29 @@ export const appRouter = createTRPCRouter({
               errorMessage: "Destination Project not found",
               resolvedToInbox: false,
             });
+            throw new TRPCError({
+              code: "NOT_FOUND",
+              message: "Destination Project not found",
+            });
           }
+          await transitionCaptureEvent(ctx.spaceDb, actor, {
+            kind: "fail",
+            eventId: activeCapture.event.id,
+            claimToken: activeCapture.claimToken,
+            errorCode: "save_url_failed",
+            errorMessage: "Failed to save URL",
+            resolvedToInbox,
+          });
           throw new TRPCError({
-            code: "NOT_FOUND",
-            message: "Destination Project not found",
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Failed to save URL",
           });
         }
 
-        const outcome = inserted.value.outcome;
-        const effectiveResolvedToInbox =
-          inserted.value.effectiveResolvedToInbox;
+        const outcome = fenced.value.outcome;
+        const effectiveResolvedToInbox = fenced.value.effectiveResolvedToInbox;
         switch (outcome.kind) {
           case "created": {
-            if (activeCapture.kind === "claimed") {
-              await linkCaptureEventResult(ctx.spaceDb, actor, {
-                eventId: activeCapture.event.id,
-                claimToken: activeCapture.claimToken,
-                resultDocumentId: outcome.document.id,
-                resolvedToInbox: effectiveResolvedToInbox,
-              });
-            }
             const dispatched = await Effect.runPromiseExit(
               dispatchJob(ctx.jobTransport, "document.cache_url", {
                 spaceId: ctx.principal.spaceId,
@@ -1526,16 +1556,14 @@ export const appRouter = createTRPCRouter({
               outcome.document,
               dispatchError,
             );
-            if (activeCapture.kind === "claimed") {
-              await transitionCaptureEvent(ctx.spaceDb, actor, {
-                kind: "fail",
-                eventId: activeCapture.event.id,
-                claimToken: activeCapture.claimToken,
-                errorCode: "dispatch_failed",
-                errorMessage: dispatchError,
-                resolvedToInbox: effectiveResolvedToInbox,
-              });
-            }
+            await transitionCaptureEvent(ctx.spaceDb, actor, {
+              kind: "fail",
+              eventId: activeCapture.event.id,
+              claimToken: activeCapture.claimToken,
+              errorCode: "dispatch_failed",
+              errorMessage: dispatchError,
+              resolvedToInbox: effectiveResolvedToInbox,
+            });
             return {
               document: failedDoc,
               jobQueued: false,
@@ -1545,14 +1573,6 @@ export const appRouter = createTRPCRouter({
             };
           }
           case "existing_retried": {
-            if (activeCapture.kind === "claimed") {
-              await linkCaptureEventResult(ctx.spaceDb, actor, {
-                eventId: activeCapture.event.id,
-                claimToken: activeCapture.claimToken,
-                resultDocumentId: outcome.document.id,
-                resolvedToInbox: effectiveResolvedToInbox,
-              });
-            }
             const dispatched = await dispatchRetryCacheJob(
               ctx.jobTransport,
               ctx.principal.spaceId,
@@ -1574,16 +1594,14 @@ export const appRouter = createTRPCRouter({
               outcome.document,
               dispatched.error,
             );
-            if (activeCapture.kind === "claimed") {
-              await transitionCaptureEvent(ctx.spaceDb, actor, {
-                kind: "fail",
-                eventId: activeCapture.event.id,
-                claimToken: activeCapture.claimToken,
-                errorCode: "dispatch_failed",
-                errorMessage: dispatched.error,
-                resolvedToInbox: effectiveResolvedToInbox,
-              });
-            }
+            await transitionCaptureEvent(ctx.spaceDb, actor, {
+              kind: "fail",
+              eventId: activeCapture.event.id,
+              claimToken: activeCapture.claimToken,
+              errorCode: "dispatch_failed",
+              errorMessage: dispatched.error,
+              resolvedToInbox: effectiveResolvedToInbox,
+            });
             return {
               document: failedDoc,
               jobQueued: false,
@@ -1593,14 +1611,6 @@ export const appRouter = createTRPCRouter({
             };
           }
           case "existing_unchanged":
-            if (activeCapture.kind === "claimed") {
-              await linkCaptureEventAndReconcileDocument(ctx.spaceDb, actor, {
-                eventId: activeCapture.event.id,
-                claimToken: activeCapture.claimToken,
-                resultDocumentId: outcome.document.id,
-                resolvedToInbox: effectiveResolvedToInbox,
-              });
-            }
             return {
               document: outcome.document,
               jobQueued: false,

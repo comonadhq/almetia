@@ -2191,4 +2191,214 @@ describe("pilot-m3 B08 Capture Events end-to-end journey", () => {
     expect(fresh.captureEventId).not.toBe(first.captureEventId);
     expect(fresh.deduplicated).toBe(false);
   });
+
+  test("rolls back created and retried URL writes and skips cache dispatch when a processing Capture Event is discarded mid-flight", async () => {
+    const authHeaders = {
+      "content-type": "application/json",
+      authorization: `Bearer ${jwtA}`,
+    };
+    const uniq = Date.now();
+
+    const projRes = await app.request("/v1/projects", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        name: `Fenced URL Project ${uniq}`,
+      }),
+    });
+    expect(projRes.status).toBe(200);
+    const { project } = ProjectResponseSchema.parse(await projRes.json());
+
+    const createdUrl = `https://example.com/fenced-created-${uniq}`;
+    const createdKey = `fenced-url-created-${uniq}`;
+    const jobsBeforeCreated = jobTransport.runs.length;
+
+    const createHoldStarted = Promise.withResolvers<void>();
+    const createReleaseLock = Promise.withResolvers<void>();
+    const createLocker = spaceDb.client.begin(async (txSql) => {
+      await txSql`select id from public.projects where id = ${project.id}::uuid for no key update`;
+      createHoldStarted.resolve();
+      await createReleaseLock.promise;
+    });
+
+    await createHoldStarted.promise;
+
+    const createSavePromise = app.request("/v1/documents/save-url", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        url: createdUrl,
+        title: "Should Roll Back Created URL",
+        projectId: project.id,
+        idempotencyKey: createdKey,
+      }),
+    });
+
+    try {
+      let createdCaptureId: string | undefined;
+      const deadline = Date.now() + 5_000;
+      while (Date.now() < deadline) {
+        const rows = await spaceDb.db
+          .select({ id: captureEvents.id, state: captureEvents.state })
+          .from(captureEvents)
+          .where(
+            and(
+              eq(captureEvents.spaceId, spaceAId),
+              eq(captureEvents.idempotencyKey, createdKey),
+            ),
+          )
+          .limit(1);
+        if (rows[0]?.state === "processing") {
+          createdCaptureId = rows[0].id;
+          break;
+        }
+        await Bun.sleep(15);
+      }
+      if (createdCaptureId === undefined) {
+        throw new Error(
+          "Expected processing URL capture event before discard (created)",
+        );
+      }
+      const discardRes = await app.request("/v1/captures/discard", {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ id: createdCaptureId }),
+      });
+      expect(discardRes.status).toBe(200);
+    } finally {
+      createReleaseLock.resolve();
+    }
+
+    await createLocker;
+    const createSaveRes = await createSavePromise;
+    expect(createSaveRes.status).toBe(409);
+
+    const leakedDocs = await spaceDb.db
+      .select({ id: documents.id })
+      .from(documents)
+      .where(
+        and(
+          eq(documents.spaceId, spaceAId),
+          eq(documents.canonicalUrl, createdUrl),
+          isNull(documents.deletedAt),
+        ),
+      );
+    expect(leakedDocs).toHaveLength(0);
+
+    const leakedItems = await spaceDb.db
+      .select({ id: projectItems.id })
+      .from(projectItems)
+      .where(eq(projectItems.projectId, project.id));
+    expect(leakedItems).toHaveLength(0);
+    expect(jobTransport.runs.length).toBe(jobsBeforeCreated);
+
+    const retryUrl = `https://example.com/fenced-retried-${uniq}`;
+    const seedRes = await app.request("/v1/documents/save-url", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        url: retryUrl,
+        title: "Failed URL Before Fenced Retry",
+        idempotencyKey: `fenced-url-seed-${uniq}`,
+      }),
+    });
+    expect(seedRes.status).toBe(200);
+    const seeded = SaveUrlResponseSchema.parse(await seedRes.json());
+
+    await spaceDb.client`
+      update public.documents
+         set fetch_status = 'failed',
+             fetch_error = 'network_error',
+             fetch_attempts = 1
+       where id = ${seeded.document.id}::uuid
+    `;
+    await spaceDb.client`
+      update public.capture_events
+         set state = 'completed',
+             completed_at = now(),
+             claim_token = null,
+             lease_expires_at = null
+       where id = ${seeded.captureEventId}::uuid
+    `;
+
+    const retryKey = `fenced-url-retry-${uniq}`;
+    const jobsBeforeRetry = jobTransport.runs.length;
+    const retryHoldStarted = Promise.withResolvers<void>();
+    const retryReleaseLock = Promise.withResolvers<void>();
+    const retryLocker = spaceDb.client.begin(async (txSql) => {
+      await txSql`select id from public.documents where id = ${seeded.document.id}::uuid for update`;
+      retryHoldStarted.resolve();
+      await retryReleaseLock.promise;
+    });
+
+    await retryHoldStarted.promise;
+
+    const retrySavePromise = app.request("/v1/documents/save-url", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        url: retryUrl,
+        title: "Failed URL Before Fenced Retry",
+        projectId: project.id,
+        idempotencyKey: retryKey,
+      }),
+    });
+
+    try {
+      let retryCaptureId: string | undefined;
+      const deadline = Date.now() + 5_000;
+      while (Date.now() < deadline) {
+        const rows = await spaceDb.db
+          .select({ id: captureEvents.id, state: captureEvents.state })
+          .from(captureEvents)
+          .where(
+            and(
+              eq(captureEvents.spaceId, spaceAId),
+              eq(captureEvents.idempotencyKey, retryKey),
+            ),
+          )
+          .limit(1);
+        if (rows[0]?.state === "processing") {
+          retryCaptureId = rows[0].id;
+          break;
+        }
+        await Bun.sleep(15);
+      }
+      if (retryCaptureId === undefined) {
+        throw new Error(
+          "Expected processing URL capture event before discard (existing_retried)",
+        );
+      }
+      const discardRes = await app.request("/v1/captures/discard", {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ id: retryCaptureId }),
+      });
+      expect(discardRes.status).toBe(200);
+    } finally {
+      retryReleaseLock.resolve();
+    }
+
+    await retryLocker;
+    const retrySaveRes = await retrySavePromise;
+    expect(retrySaveRes.status).toBe(409);
+
+    const [docAfterFencedRetry] = await spaceDb.db
+      .select({
+        fetchStatus: documents.fetchStatus,
+        fetchError: documents.fetchError,
+      })
+      .from(documents)
+      .where(eq(documents.id, seeded.document.id))
+      .limit(1);
+    expect(docAfterFencedRetry?.fetchStatus).toBe("failed");
+    expect(docAfterFencedRetry?.fetchError).toBe("network_error");
+
+    const retryLeakedItems = await spaceDb.db
+      .select({ id: projectItems.id })
+      .from(projectItems)
+      .where(eq(projectItems.projectId, project.id));
+    expect(retryLeakedItems).toHaveLength(0);
+    expect(jobTransport.runs.length).toBe(jobsBeforeRetry);
+  });
 });
