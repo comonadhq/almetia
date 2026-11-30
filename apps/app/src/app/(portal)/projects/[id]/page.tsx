@@ -67,7 +67,11 @@ import {
   updateProject,
 } from "@/lib/api";
 import { createLatestRequestGuard } from "@/lib/latest-request";
-import { formatMembershipLabel, membershipBadgeVariant } from "@/lib/portal-m2";
+import {
+  formatCount,
+  formatMembershipLabel,
+  membershipBadgeVariant,
+} from "@/lib/portal-m2";
 
 type LoadStatus = "loading" | "ready" | "not_found" | "error";
 
@@ -462,11 +466,11 @@ function ProjectDocumentsSection({
             return (
               <li key={doc.id}>
                 <Card>
-                  <CardContent className="flex flex-wrap items-center justify-between gap-3 pt-4">
+                  <CardContent className="flex flex-col gap-3 pt-4 sm:flex-row sm:items-center sm:justify-between">
                     <div className="min-w-0 flex-1">
                       <Link
                         href={`/documents/${doc.id}`}
-                        className="inline-flex items-center gap-2 text-sm font-semibold text-foreground hover:underline"
+                        className="flex min-w-0 items-center gap-2 text-sm font-semibold text-foreground hover:underline"
                       >
                         <BookOpen
                           className="size-4 shrink-0 text-muted-foreground"
@@ -497,6 +501,7 @@ function ProjectDocumentsSection({
                       type="button"
                       variant="ghost"
                       size="sm"
+                      className="self-start sm:self-center"
                       disabled={busyKey === key}
                       onClick={() =>
                         onRemove({ kind: "document", documentId: doc.id }, key)
@@ -976,9 +981,15 @@ export default function ProjectDetailPage() {
           </p>
         ) : null}
         <div className="mt-1 flex flex-wrap gap-1.5">
-          <Badge variant="outline">{detail.documents.length} Documents</Badge>
-          <Badge variant="outline">{detail.highlights.length} Highlights</Badge>
-          <Badge variant="outline">{detail.notes.length} Notes</Badge>
+          <Badge variant="outline">
+            {formatCount(detail.documents.length, "Document", "Documents")}
+          </Badge>
+          <Badge variant="outline">
+            {formatCount(detail.highlights.length, "Highlight", "Highlights")}
+          </Badge>
+          <Badge variant="outline">
+            {formatCount(detail.notes.length, "Note", "Notes")}
+          </Badge>
         </div>
       </header>
 

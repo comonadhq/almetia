@@ -34,6 +34,14 @@ export function normalizeOptionalText(raw: string): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
+export function formatCount(
+  count: number,
+  singular: string,
+  plural: string,
+): string {
+  return `${String(count)} ${count === 1 ? singular : plural}`;
+}
+
 export function formatProvenanceLabel(
   provenance: HighlightProvenance | null,
 ): string {

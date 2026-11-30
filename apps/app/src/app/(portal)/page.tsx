@@ -31,7 +31,11 @@ import {
   type ProjectSummary,
   type RecallCardItem,
 } from "@/lib/api";
-import { formatProvenanceLabel, provenanceBadgeVariant } from "@/lib/portal-m2";
+import {
+  formatCount,
+  formatProvenanceLabel,
+  provenanceBadgeVariant,
+} from "@/lib/portal-m2";
 
 type SectionState<T> =
   | { readonly kind: "loading" }
@@ -369,12 +373,22 @@ function ActiveProjectsSection({
                   ) : null}
                   <div className="flex flex-wrap gap-1.5">
                     <Badge variant="outline">
-                      {project.documentCount} Documents
+                      {formatCount(
+                        project.documentCount,
+                        "Document",
+                        "Documents",
+                      )}
                     </Badge>
                     <Badge variant="outline">
-                      {project.highlightCount} Highlights
+                      {formatCount(
+                        project.highlightCount,
+                        "Highlight",
+                        "Highlights",
+                      )}
                     </Badge>
-                    <Badge variant="outline">{project.noteCount} Notes</Badge>
+                    <Badge variant="outline">
+                      {formatCount(project.noteCount, "Note", "Notes")}
+                    </Badge>
                   </div>
                 </CardContent>
               </Card>

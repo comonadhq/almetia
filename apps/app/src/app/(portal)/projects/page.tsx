@@ -51,6 +51,7 @@ import {
   switchViewItems,
   type ViewItems,
 } from "@/lib/latest-request";
+import { formatCount } from "@/lib/portal-m2";
 
 const PROJECT_TABS: readonly {
   readonly value: ProjectStatus;
@@ -100,9 +101,15 @@ function ProjectSummaryCard({
         ) : null}
 
         <div className="flex flex-wrap gap-1.5">
-          <Badge variant="outline">{project.documentCount} Documents</Badge>
-          <Badge variant="outline">{project.highlightCount} Highlights</Badge>
-          <Badge variant="outline">{project.noteCount} Notes</Badge>
+          <Badge variant="outline">
+            {formatCount(project.documentCount, "Document", "Documents")}
+          </Badge>
+          <Badge variant="outline">
+            {formatCount(project.highlightCount, "Highlight", "Highlights")}
+          </Badge>
+          <Badge variant="outline">
+            {formatCount(project.noteCount, "Note", "Notes")}
+          </Badge>
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-2">
