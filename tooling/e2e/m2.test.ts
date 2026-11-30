@@ -71,8 +71,12 @@ describe("Almetia M2 Mobile Offline End-to-End Journey", () => {
       jobTransport: createInMemoryJobTransport(),
     });
 
+    let syncPullRequests = 0;
     const apiFetch = async (url: string, init?: RequestInit) => {
       const parsed = new URL(url);
+      if (parsed.pathname === "/v1/sync/pull") {
+        syncPullRequests += 1;
+      }
       return apiApp.request(`${parsed.pathname}${parsed.search}`, init);
     };
 
@@ -125,21 +129,22 @@ describe("Almetia M2 Mobile Offline End-to-End Journey", () => {
     });
     expect(promoteResp.status).toBe(200);
 
-    // 3. Mobile pulls delta before going offline
     const syncBeforeOffline = await syncMobileSpace({
       store: mobileStore,
+      spaceId,
       apiBaseUrl: "http://api.local",
       authToken: jwt,
+      limit: 1,
       fetchFn: apiFetch,
     });
     expect(syncBeforeOffline.stats.documentsCount).toBe(1);
 
-    // 4. Airplane mode (zero network): read cached Snapshot from local SQLite & save Highlight offline
     const cachedSnapshot = mobileStore.getLatestSnapshot(documentId);
     expect(cachedSnapshot?.markdown_content).toContain("Metis adapts");
 
     queueOfflineHighlight(mobileStore, {
       id: "offline-hl-m2-1",
+      spaceId,
       documentId,
       text: "Metis adapts to shifting currents on every voyage.",
       note: "Saved offline on a flight",
@@ -147,11 +152,12 @@ describe("Almetia M2 Mobile Offline End-to-End Journey", () => {
     });
     expect(mobileStore.listOutbox().length).toBe(1);
 
-    // 5. Reconnect: flush offline Highlight, pull enrolled Recall Card, and verify Daily Recall widget props
     const syncAfterReconnect = await syncMobileSpace({
       store: mobileStore,
+      spaceId,
       apiBaseUrl: "http://api.local",
       authToken: jwt,
+      limit: 1,
       fetchFn: apiFetch,
       nowIso: new Date(Date.now() + 60_000).toISOString(),
     });
@@ -165,6 +171,7 @@ describe("Almetia M2 Mobile Offline End-to-End Journey", () => {
       sourceTitle: "Cunning Craft",
       deepLinkUrl: "almetia://recall",
     });
+    expect(syncPullRequests).toBeGreaterThanOrEqual(4);
 
     mobileStore.close();
   });
