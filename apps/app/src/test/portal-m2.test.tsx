@@ -701,4 +701,64 @@ describe("B07 portal M2 regression guards", () => {
       within(activeDialog).getByRole("textbox", { name: "Passage text" }),
     ).toHaveProperty("value", "Unsaved B draft");
   });
+
+  test("Reader displays assigned Projects outside the first 100 active Projects", async () => {
+    const docId = "30000000-0000-4000-8000-000000000101";
+    const topHundredProjects = Array.from({ length: 100 }, (_, idx) =>
+      makeProjectSummary(idx + 1),
+    );
+    const project101 = makeProjectSummary(101);
+    testNavigation.params = { id: docId };
+
+    installFetchMock((url) => {
+      if (url.includes("/trpc/documents.get")) {
+        return trpcOk({
+          document: {
+            id: docId,
+            spaceId: "20000000-0000-4000-8000-000000000001",
+            kind: "web",
+            title: "Project 101 Document",
+            author: null,
+            canonicalUrl: "https://example.com/project-101",
+            readingStatus: "inbox",
+            brainStatus: "evergreen",
+            fetchStatus: "ready",
+            fetchError: null,
+            fetchAttempts: 1,
+            aiSummary: null,
+            createdAt: "2026-11-30T10:00:00.000Z",
+            updatedAt: "2026-11-30T10:00:00.000Z",
+          },
+          snapshot: null,
+          highlights: [],
+          projectIds: [project101.id],
+          projects: [
+            {
+              id: project101.id,
+              name: project101.name,
+              status: project101.status,
+            },
+          ],
+        });
+      }
+      if (url.includes("/trpc/projects.list")) {
+        return trpcOk({ projects: topHundredProjects });
+      }
+      if (url.includes("/trpc/ghostreader.related")) {
+        return trpcOk({ related: [] });
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+
+    const { default: DocumentReaderPage } =
+      await import("../app/(portal)/documents/[id]/page");
+    render(<DocumentReaderPage />);
+
+    const removeButton = await screen.findByRole("button", {
+      name: "Remove from Project 101",
+    });
+    expect(removeButton).toBeTruthy();
+    expect(screen.getByRole("link", { name: "Project 101" })).toBeTruthy();
+    expect(screen.queryByText("Not assigned to any Project yet.")).toBeNull();
+  });
 });

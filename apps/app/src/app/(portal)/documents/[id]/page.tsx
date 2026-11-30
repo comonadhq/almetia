@@ -36,6 +36,7 @@ import {
   addProjectItems,
   createApiClient,
   createHighlight,
+  type DocumentAssignedProject,
   type DocumentDetailResponse,
   getDocumentDetail,
   listProjects,
@@ -49,10 +50,12 @@ import { createLatestRequestGuard } from "@/lib/latest-request";
 function DocumentProjectsCard({
   documentId,
   assignedProjectIds,
+  assignedProjectSummaries,
   onMembershipChanged,
 }: {
   readonly documentId: string;
   readonly assignedProjectIds: readonly string[];
+  readonly assignedProjectSummaries: readonly DocumentAssignedProject[];
   readonly onMembershipChanged: () => Promise<void>;
 }) {
   const [projects, setProjects] = useState<readonly ProjectSummary[]>([]);
@@ -99,10 +102,24 @@ function DocumentProjectsCard({
     };
   }, [documentId, guard, loadProjects]);
 
-  const assignedIds = new Set(assignedProjectIds);
-  const assignedProjects = projects.filter((project) =>
-    assignedIds.has(project.id),
-  );
+  const assignedById = new Map<string, DocumentAssignedProject>();
+  for (const project of assignedProjectSummaries) {
+    assignedById.set(project.id, project);
+  }
+  const assignedIds = new Set<string>([
+    ...assignedProjectIds,
+    ...assignedById.keys(),
+  ]);
+  for (const project of projects) {
+    if (assignedIds.has(project.id) && !assignedById.has(project.id)) {
+      assignedById.set(project.id, {
+        id: project.id,
+        name: project.name,
+        status: project.status,
+      });
+    }
+  }
+  const assignedProjects = Array.from(assignedById.values());
   const availableProjects = projects.filter(
     (project) => !assignedIds.has(project.id),
   );
@@ -164,9 +181,9 @@ function DocumentProjectsCard({
         </CardTitle>
       </CardHeader>
       <CardContent className="flex flex-col gap-3">
-        {loading ? (
+        {loading && assignedProjects.length === 0 ? (
           <p className="text-xs text-muted-foreground">Loading Projects...</p>
-        ) : projects.length === 0 ? (
+        ) : projects.length === 0 && assignedProjects.length === 0 ? (
           <p className="text-xs text-muted-foreground">
             No active Projects yet.{" "}
             <Link
@@ -186,12 +203,17 @@ function DocumentProjectsCard({
                     key={project.id}
                     className="flex items-center justify-between gap-2 rounded-material-small bg-background px-2.5 py-1.5"
                   >
-                    <Link
-                      href={`/projects/${project.id}`}
-                      className="truncate text-xs font-medium text-foreground hover:underline"
-                    >
-                      {project.name}
-                    </Link>
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <Link
+                        href={`/projects/${project.id}`}
+                        className="truncate text-xs font-medium text-foreground hover:underline"
+                      >
+                        {project.name}
+                      </Link>
+                      {project.status === "archived" ? (
+                        <Badge variant="outline">archived</Badge>
+                      ) : null}
+                    </div>
                     <Button
                       type="button"
                       variant="ghost"
@@ -418,6 +440,7 @@ export default function DocumentReaderPage() {
             <DocumentProjectsCard
               documentId={detail.document.id}
               assignedProjectIds={detail.projectIds}
+              assignedProjectSummaries={detail.projects}
               onMembershipChanged={loadDocument}
             />
 

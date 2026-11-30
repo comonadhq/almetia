@@ -254,6 +254,15 @@ export type ProjectMembershipAction =
 
 export type { HighlightProjectMembership, HighlightProvenance, ProjectStatus };
 
+export const DocumentAssignedProjectSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  status: ProjectStatusSchema,
+});
+export type DocumentAssignedProject = z.infer<
+  typeof DocumentAssignedProjectSchema
+>;
+
 export const DocumentDetailResponseSchema = z.object({
   document: DocumentItemSchema,
   snapshot: z
@@ -266,6 +275,7 @@ export const DocumentDetailResponseSchema = z.object({
     .nullable(),
   highlights: z.array(HighlightItemSchema),
   projectIds: z.array(z.string()).optional().default([]),
+  projects: z.array(DocumentAssignedProjectSchema).optional().default([]),
 });
 export type DocumentDetailResponse = z.infer<
   typeof DocumentDetailResponseSchema

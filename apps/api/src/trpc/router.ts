@@ -840,7 +840,11 @@ export const appRouter = createTRPCRouter({
                   .orderBy(desc(highlights.createdAt));
 
                 const projectRows = await tx
-                  .select({ projectId: projectItems.projectId })
+                  .select({
+                    id: projects.id,
+                    name: projects.name,
+                    status: projects.status,
+                  })
                   .from(projectItems)
                   .innerJoin(
                     projects,
@@ -856,7 +860,29 @@ export const appRouter = createTRPCRouter({
                       eq(projectItems.documentId, doc.id),
                       isNull(projectItems.deletedAt),
                     ),
-                  );
+                  )
+                  .orderBy(desc(projects.updatedAt));
+
+                const assignedProjectsById = new Map<
+                  string,
+                  {
+                    readonly id: string;
+                    readonly name: string;
+                    readonly status: "active" | "archived";
+                  }
+                >();
+                for (const row of projectRows) {
+                  if (!assignedProjectsById.has(row.id)) {
+                    assignedProjectsById.set(row.id, {
+                      id: row.id,
+                      name: row.name,
+                      status: row.status === "archived" ? "archived" : "active",
+                    });
+                  }
+                }
+                const assignedProjects = Array.from(
+                  assignedProjectsById.values(),
+                );
 
                 const latestSnap = snapRows[0] ?? null;
                 return {
@@ -900,9 +926,8 @@ export const appRouter = createTRPCRouter({
                       createdAt: h.createdAt.toISOString(),
                     };
                   }),
-                  projectIds: Array.from(
-                    new Set(projectRows.map((row) => row.projectId)),
-                  ),
+                  projectIds: assignedProjects.map((row) => row.id),
+                  projects: assignedProjects,
                 };
               }),
           ),
