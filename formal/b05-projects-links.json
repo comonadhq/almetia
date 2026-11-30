@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "specs": ["formal/b05-projects-contract.md"],
+  "tests": [
+    "tooling/e2e/pilot-m2/projects.test.ts",
+    "packages/schemas/src/projects.test.ts"
+  ],
+  "links": [
+    {
+      "criterion": "B05-RLS-1",
+      "controls": ["projects-rls-fk"]
+    },
+    {
+      "criterion": "B05-CONC-1",
+      "controls": ["projects-conc"]
+    },
+    {
+      "criterion": "B05-SYNC-1",
+      "controls": ["projects-sync-tombstones"]
+    },
+    {
+      "criterion": "B05-INHERITED",
+      "controls": ["projects-inherited"]
+    }
+  ],
+  "exemptions": []
+}

@@ -255,7 +255,7 @@ describe("pilot-m2 B05 Projects end-to-end journey", () => {
     await spaceDb.close();
   });
 
-  test("proves multi-Project membership, inherited labels, concurrency, search scopes, 23503 FK, and sync tombstones [criterion:B05-RLS-1] [criterion:B05-CONC-1] [criterion:B05-SYNC-1]", async () => {
+  test("proves multi-Project membership, inherited labels, concurrency, search scopes, 23503 FK, and sync tombstones [criterion:B05-RLS-1] [criterion:B05-CONC-1] [criterion:B05-SYNC-1] [control:projects-rls-fk] [control:projects-conc] [control:projects-sync-tombstones]", async () => {
     const [race1, race2] = await Promise.all([
       app.request("/v1/projects", {
         method: "POST",

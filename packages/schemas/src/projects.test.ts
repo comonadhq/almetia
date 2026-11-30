@@ -79,7 +79,7 @@ describe("Project schemas", () => {
 });
 
 describe("resolveProjectHighlights", () => {
-  test("labels explicit, inherited, and explicit_and_inherited Highlights with zero duplicates", () => {
+  test("labels explicit, inherited, and explicit_and_inherited Highlights with zero duplicates [criterion:B05-INHERITED] [control:projects-inherited]", () => {
     const result = resolveProjectHighlights({
       items: [
         { kind: "document", documentId: DOC_A },
