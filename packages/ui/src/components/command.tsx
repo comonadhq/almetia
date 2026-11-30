@@ -22,7 +22,7 @@ export function Command({
   return (
     <SdkCommand
       className={partClass(
-        "flex w-full flex-col overflow-hidden rounded-material-modal bg-background text-foreground",
+        "flex w-full flex-col overflow-hidden rounded-material-modal border-0 bg-background text-foreground",
         className,
       )}
       {...props}

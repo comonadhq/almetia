@@ -141,7 +141,7 @@ export default function DocumentReaderPage() {
       {detail ? (
         <div className="grid gap-8 lg:grid-cols-[minmax(0,1fr)_320px]">
           <article className="min-w-0">
-            <header className="border-b border-border pb-5">
+            <header className="border-b border-gray-alpha-100 pb-5">
               <div className="flex flex-wrap items-center gap-2">
                 <Badge
                   variant={

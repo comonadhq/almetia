@@ -6,7 +6,7 @@ import type * as React from "react";
 import { partClass } from "../lib/utils";
 
 const FIELD_BASE =
-  "w-full min-w-0 rounded-material-base border border-input bg-background px-3 py-2 text-sm text-foreground shadow-small transition-colors outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/30 data-invalid:border-destructive disabled:cursor-not-allowed disabled:opacity-50";
+  "w-full min-w-0 rounded-material-base border-0 bg-gray-alpha-100 px-3 py-2 text-sm text-foreground transition-colors outline-none placeholder:text-muted-foreground hover:bg-gray-alpha-200 focus-visible:bg-background focus-visible:ring-2 focus-visible:ring-ring data-invalid:ring-2 data-invalid:ring-destructive disabled:cursor-not-allowed disabled:opacity-50";
 
 export function Input({
   className,

@@ -49,7 +49,7 @@ export function DialogContent({
   return (
     <SdkDialogContent
       className={partClass(
-        "z-50 flex w-[calc(100%-2rem)] max-w-lg flex-col gap-4 rounded-material-modal border border-border bg-background p-6 text-foreground shadow-menu outline-none transition-[opacity,scale] duration-150 data-ending-style:scale-96 data-ending-style:opacity-0 data-starting-style:scale-96 data-starting-style:opacity-0",
+        "z-50 flex w-[calc(100%-2rem)] max-w-lg flex-col gap-4 rounded-material-modal border-0 bg-background p-6 text-foreground shadow-menu outline-none transition-[opacity,scale] duration-150 data-ending-style:scale-96 data-ending-style:opacity-0 data-starting-style:scale-96 data-starting-style:opacity-0",
         className,
       )}
       {...props}

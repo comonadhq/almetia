@@ -151,7 +151,7 @@ export function ReaderMarginIntelligence({
         </div>
 
         {related.length === 0 ? (
-          <p className="rounded-material-base border border-dashed border-input bg-background-subtle px-3 py-3 text-xs text-muted-foreground">
+          <p className="rounded-material-base bg-gray-alpha-100 px-3 py-3 text-xs text-muted-foreground">
             Related highlights from Kindle, Apple Books, Kobo, and your
             Evergreen library appear here as you read.
           </p>

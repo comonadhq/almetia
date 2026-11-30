@@ -46,7 +46,7 @@ export function MenuContent({
     <SdkMenuContent
       sideOffset={sideOffset}
       className={partClass(
-        "z-50 min-w-44 overflow-x-hidden overflow-y-auto rounded-material-menu border border-border bg-background p-1 text-foreground shadow-menu outline-none",
+        "z-50 min-w-44 overflow-x-hidden overflow-y-auto rounded-material-menu border-0 bg-background p-1 text-foreground shadow-menu outline-none",
         className,
       )}
       {...props}
@@ -155,7 +155,7 @@ export function MenuSubContent({
   return (
     <SdkMenuSubContent
       className={partClass(
-        "z-50 min-w-44 overflow-x-hidden overflow-y-auto rounded-material-menu border border-border bg-background p-1 text-foreground shadow-menu outline-none",
+        "z-50 min-w-44 overflow-x-hidden overflow-y-auto rounded-material-menu border-0 bg-background p-1 text-foreground shadow-menu outline-none",
         className,
       )}
       {...props}

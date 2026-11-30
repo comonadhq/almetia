@@ -84,7 +84,7 @@ const { registry: ghostreaderRegistry } = defineRegistry(ghostreaderCatalog, {
       </Card>
     ),
     CitationCard: ({ props }) => (
-      <Card className="border-evergreen/40">
+      <Card className="bg-evergreen-surface">
         <CardContent className="space-y-2 pt-3.5">
           <div className="flex items-center justify-between gap-2">
             <span className="inline-flex items-center gap-1.5 text-xs font-medium text-foreground">
@@ -133,7 +133,7 @@ const { registry: ghostreaderRegistry } = defineRegistry(ghostreaderCatalog, {
       </Card>
     ),
     ActionPromptCard: ({ props }) => (
-      <Card className="border-accent/40">
+      <Card className="bg-accent-surface">
         <CardHeader className="pb-2">
           <div className="flex items-center justify-between gap-2">
             <CardTitle className="flex items-center gap-1.5 text-xs text-accent">

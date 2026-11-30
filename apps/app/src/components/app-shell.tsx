@@ -119,11 +119,11 @@ function AccountPanel({
   readonly onSignOut: () => void;
 }) {
   return (
-    <div className="mt-4 flex flex-col gap-3 border-t border-border pt-4">
+    <div className="mt-4 flex flex-col gap-3 border-t border-gray-alpha-100 pt-4">
       <ThemeSwitch className="w-full" />
       {userEmail ? (
         <div className="flex flex-col gap-1.5">
-          <div className="flex items-center gap-2 rounded-material-base border border-border bg-background-subtle px-2.5 py-2 text-xs">
+          <div className="flex items-center gap-2 rounded-material-base px-2.5 py-1.5 text-xs">
             <User
               className="size-3.5 shrink-0 text-evergreen"
               aria-hidden="true"
@@ -209,7 +209,7 @@ export function AppShell({
 
   return (
     <div className="flex min-h-screen flex-col overflow-x-clip bg-background text-foreground md:flex-row">
-      <header className="flex items-center justify-between border-b border-border bg-background px-4 py-3 md:hidden">
+      <header className="flex items-center justify-between border-b border-gray-alpha-100 bg-background px-4 py-3 md:hidden">
         <div className="flex items-center gap-2.5">
           <Drawer side="left" open={drawerOpen} onOpenChange={setDrawerOpen}>
             <DrawerTrigger
@@ -273,7 +273,7 @@ export function AppShell({
         </Button>
       </header>
 
-      <aside className="hidden w-64 shrink-0 flex-col border-r border-border bg-background-subtle px-4 py-5 md:flex">
+      <aside className="hidden w-64 shrink-0 flex-col border-r border-gray-alpha-100 bg-background-subtle px-4 py-5 md:flex">
         <Link
           href="/"
           className="flex items-center gap-2.5 rounded-material-base px-2 py-1.5 text-foreground transition-colors hover:bg-muted"
@@ -301,7 +301,7 @@ export function AppShell({
           </span>
           <kbd
             aria-hidden="true"
-            className="rounded-sm border border-border bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground"
+            className="rounded-sm border-0 bg-gray-alpha-100 px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground"
           >
             {paletteShortcut.text}
           </kbd>

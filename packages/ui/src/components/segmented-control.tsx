@@ -15,7 +15,7 @@ export function SegmentedControl({
   return (
     <SdkSegmentedControl
       className={partClass(
-        "relative isolate inline-flex h-9 items-center rounded-material-base border border-input bg-muted p-0.5 text-muted-foreground data-[orientation=vertical]:h-auto data-[orientation=vertical]:flex-col",
+        "relative isolate inline-flex h-9 items-center rounded-material-base border-0 bg-gray-alpha-100 p-0.5 text-muted-foreground data-[orientation=vertical]:h-auto data-[orientation=vertical]:flex-col",
         className,
       )}
       {...props}
@@ -30,7 +30,7 @@ export function SegmentedControlIndicator({
   return (
     <SdkSegmentedControlIndicator
       className={partClass(
-        "pointer-events-none absolute top-(--segmented-control-indicator-top) left-(--segmented-control-indicator-left) -z-10 h-(--segmented-control-indicator-height) w-(--segmented-control-indicator-width) rounded-sm bg-background shadow-small transition-[top,left,width,height] duration-150 data-[activation-direction=none]:transition-none",
+        "pointer-events-none absolute top-(--segmented-control-indicator-top) left-(--segmented-control-indicator-left) -z-10 h-(--segmented-control-indicator-height) w-(--segmented-control-indicator-width) rounded-sm border-0 bg-background shadow-small transition-[top,left,width,height] duration-150 data-[activation-direction=none]:transition-none dark:bg-gray-alpha-200",
         className,
       )}
       {...props}
@@ -45,7 +45,7 @@ export function SegmentedControlItem({
   return (
     <SdkSegmentedControlItem
       className={partClass(
-        "inline-flex h-7.5 cursor-pointer items-center justify-center gap-1.5 rounded-sm px-2.5 text-xs font-medium whitespace-nowrap text-muted-foreground transition-colors outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring data-checked:text-foreground data-disabled:pointer-events-none data-disabled:opacity-50",
+        "inline-flex h-7.5 cursor-pointer items-center justify-center gap-1.5 rounded-sm border-0 bg-transparent px-2.5 text-xs font-medium whitespace-nowrap text-muted-foreground transition-colors outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring data-checked:text-foreground data-disabled:pointer-events-none data-disabled:opacity-50",
         className,
       )}
       {...props}

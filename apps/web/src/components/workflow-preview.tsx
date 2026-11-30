@@ -42,7 +42,7 @@ function TriagePreview() {
           <Badge variant="outline">reading_status</Badge>
         </div>
 
-        <div className="rounded-material-medium border border-border bg-background p-4">
+        <div className="rounded-material-medium bg-background p-4">
           <div className="flex items-start justify-between gap-3">
             <div>
               <p className="font-serif text-lg font-medium text-foreground">
@@ -77,7 +77,7 @@ function TriagePreview() {
           </div>
         </div>
 
-        <div className="rounded-material-medium border border-border bg-background-subtle p-3.5">
+        <div className="rounded-material-medium bg-background p-3.5">
           <div className="flex items-center justify-between gap-2">
             <p className="text-sm font-medium text-foreground">
               The Art of Doing Science and Engineering · Kindle Clippings
@@ -90,7 +90,7 @@ function TriagePreview() {
         </div>
       </div>
 
-      <div className="flex flex-col justify-between rounded-material-medium border border-border bg-background-subtle p-4">
+      <div className="flex flex-col justify-between rounded-material-medium bg-background p-4">
         <div>
           <p className="font-mono text-xs uppercase tracking-wider text-muted-foreground">
             Why two axes matter
@@ -126,7 +126,7 @@ function ReaderPreview() {
 
   return (
     <div className="grid gap-5 md:grid-cols-[1.35fr_0.85fr]">
-      <article className="rounded-material-medium border border-border bg-background p-5">
+      <article className="rounded-material-medium bg-background p-5">
         <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
           <span>Clean Reader · Defuddle extraction</span>
           <Badge variant="highlight">1 Highlight</Badge>
@@ -146,7 +146,7 @@ function ReaderPreview() {
         </p>
       </article>
 
-      <div className="flex flex-col justify-between rounded-material-medium border border-border bg-background-subtle p-4">
+      <div className="flex flex-col justify-between rounded-material-medium bg-background p-4">
         <div>
           <div className="flex items-center justify-between">
             <span className="font-mono text-xs uppercase tracking-wider text-muted-foreground">
@@ -190,7 +190,7 @@ function RecallPreview() {
   const scheduled = rating ? nextScheduleForRating(rating) : null;
 
   return (
-    <div className="rounded-material-medium border border-border bg-background p-5">
+    <div className="rounded-material-medium bg-background p-5">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <Badge variant="evergreen">Active FSRS · 0.90 retention</Badge>
@@ -220,7 +220,7 @@ function RecallPreview() {
           ) : (
             <span
               key={`cloze-${segment.index}`}
-              className="mx-0.5 inline-block rounded-material-small border border-dashed border-input bg-accent-surface px-3 py-0.5 font-mono text-base text-accent"
+              className="mx-0.5 inline-block rounded-material-small bg-accent-surface px-3 py-0.5 font-mono text-base text-accent"
             >
               [...]
             </span>
@@ -270,8 +270,8 @@ function RecallPreview() {
 function BrainPreview() {
   return (
     <div className="grid gap-4 md:grid-cols-[1.2fr_0.9fr]">
-      <div className="space-y-3 rounded-material-medium border border-border bg-background p-4">
-        <div className="flex items-center gap-2 rounded-material-base border border-border bg-background-subtle px-3 py-2 text-sm text-foreground">
+      <div className="space-y-3 rounded-material-medium bg-background p-4">
+        <div className="flex items-center gap-2 rounded-material-base bg-gray-alpha-100 px-3 py-2 text-sm text-foreground">
           <Search className="size-4 text-muted-foreground" aria-hidden="true" />
           <span className="font-mono text-xs">
             fsrs retention passive vs active
@@ -282,7 +282,7 @@ function BrainPreview() {
         </div>
 
         <div className="space-y-2">
-          <div className="rounded-material-base border border-border bg-card p-3">
+          <div className="rounded-material-base bg-gray-alpha-100 p-3">
             <div className="flex items-center justify-between text-xs">
               <span className="font-medium text-foreground">
                 Dual-track FSRS memory policy
@@ -294,7 +294,7 @@ function BrainPreview() {
               retention; promoted cloze cards schedule at 0.90.
             </p>
           </div>
-          <div className="rounded-material-base border border-border bg-card p-3">
+          <div className="rounded-material-base bg-gray-alpha-100 p-3">
             <div className="flex items-center justify-between text-xs">
               <span className="font-medium text-foreground">
                 Kindle Highlight · Augmenting Long-Term Memory
@@ -309,7 +309,7 @@ function BrainPreview() {
         </div>
       </div>
 
-      <div className="flex flex-col justify-between rounded-material-medium border border-border bg-background-subtle p-4 font-mono text-xs">
+      <div className="flex flex-col justify-between rounded-material-medium bg-background p-4 font-mono text-xs">
         <div>
           <div className="flex items-center gap-1.5 text-muted-foreground">
             <Terminal className="size-3.5" aria-hidden="true" />
@@ -368,11 +368,11 @@ function StageIcon({ stage }: { readonly stage: WorkflowStageId }) {
 
 export function WorkflowPreview() {
   return (
-    <Card className="overflow-hidden border-border bg-card shadow-small">
+    <Card className="overflow-hidden">
       <Tabs defaultValue="recall" className="gap-0">
         <TabsList
           aria-label="Workflow preview stages"
-          className="grid h-auto w-full grid-cols-2 rounded-none border-x-0 border-t-0 border-b border-border bg-background-subtle p-1.5 lg:grid-cols-4"
+          className="grid h-auto w-full grid-cols-2 rounded-none border-0 bg-gray-alpha-100 p-1.5 lg:grid-cols-4"
         >
           {WORKFLOW_STAGES.map((stage) => (
             <TabsTab

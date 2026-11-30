@@ -146,7 +146,7 @@ function NewTokenRevealCard({
   const desktopSnippet = `ALMETIA_API_URL=${DEFAULT_API_BASE_URL}\nALMETIA_API_TOKEN=${rawToken}`;
 
   return (
-    <Card className="border-evergreen/40 bg-evergreen-surface">
+    <Card className="bg-evergreen-surface">
       <CardHeader className="flex flex-row items-start justify-between gap-4">
         <div>
           <CardTitle className="flex items-center gap-2 text-base">
@@ -169,7 +169,7 @@ function NewTokenRevealCard({
         </Button>
       </CardHeader>
       <CardContent className="space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-material-base border border-border bg-background px-3 py-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-material-base bg-background px-3 py-2.5">
           <code className="break-all font-mono text-xs text-foreground">
             {rawToken}
           </code>
@@ -183,7 +183,7 @@ function NewTokenRevealCard({
             </p>
             <CopyButton value={mcpSnippet} label="Copy MCP JSON" />
           </div>
-          <pre className="overflow-x-auto rounded-material-base border border-border bg-background p-3 font-mono text-xs text-foreground">
+          <pre className="overflow-x-auto rounded-material-base bg-background p-3 font-mono text-xs text-foreground">
             {mcpSnippet}
           </pre>
         </div>
@@ -195,7 +195,7 @@ function NewTokenRevealCard({
             </p>
             <CopyButton value={desktopSnippet} label="Copy env" />
           </div>
-          <pre className="overflow-x-auto rounded-material-base border border-border bg-background p-3 font-mono text-xs text-foreground">
+          <pre className="overflow-x-auto rounded-material-base bg-background p-3 font-mono text-xs text-foreground">
             {desktopSnippet}
           </pre>
         </div>
@@ -343,7 +343,7 @@ function TokenRow({
   const isRevoked = token.revokedAt !== null;
 
   return (
-    <div className="flex flex-col gap-2 rounded-material-base border border-border bg-background px-4 py-3">
+    <div className="flex flex-col gap-2 rounded-material-base bg-background px-4 py-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <p className="text-sm font-medium text-foreground">{token.name}</p>

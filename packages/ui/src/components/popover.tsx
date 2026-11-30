@@ -40,7 +40,7 @@ export function PopoverContent({
     <SdkPopoverContent
       sideOffset={sideOffset}
       className={partClass(
-        "z-50 flex w-72 flex-col gap-3 rounded-material-menu border border-border bg-background p-4 text-foreground shadow-menu outline-none origin-(--transform-origin) transition-[opacity,scale] duration-150 data-ending-style:scale-96 data-ending-style:opacity-0 data-starting-style:scale-96 data-starting-style:opacity-0",
+        "z-50 flex w-72 flex-col gap-3 rounded-material-menu border-0 bg-background p-4 text-foreground shadow-menu outline-none origin-(--transform-origin) transition-[opacity,scale] duration-150 data-ending-style:scale-96 data-ending-style:opacity-0 data-starting-style:scale-96 data-starting-style:opacity-0",
         className,
       )}
       {...props}
@@ -54,7 +54,7 @@ export function PopoverArrow({
 }: React.ComponentProps<typeof SdkPopoverArrow>) {
   return (
     <SdkPopoverArrow
-      className={partClass("fill-background stroke-border", className)}
+      className={partClass("fill-background", className)}
       {...props}
     />
   );

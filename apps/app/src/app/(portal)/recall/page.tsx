@@ -98,7 +98,7 @@ function RecallCardView({
       </CardHeader>
 
       <CardContent className="flex flex-col gap-5">
-        <div className="rounded-material-base border border-border bg-background-subtle p-6 font-serif text-xl leading-relaxed text-foreground">
+        <div className="rounded-material-base bg-background p-6 font-serif text-xl leading-relaxed text-foreground">
           {card.mode === "cloze" ? (
             <ClozePrompt text={card.front} revealed={revealed} />
           ) : (
@@ -119,7 +119,7 @@ function RecallCardView({
         ) : null}
 
         {showBack && noteOrAnswer ? (
-          <div className="rounded-material-base border border-border bg-card p-4 text-sm text-muted-foreground">
+          <div className="rounded-material-base bg-gray-alpha-100 p-4 text-sm text-muted-foreground">
             <p className="font-medium text-foreground">
               {isActive ? "Answer" : "Your Note"}
             </p>
@@ -140,7 +140,7 @@ function RecallCardView({
                 <span>{rating.label}</span>
                 <kbd
                   aria-hidden="true"
-                  className="ml-1 rounded-sm border border-current/25 px-1 font-mono text-[10px]"
+                  className="ml-1 rounded-sm border-0 bg-current/10 px-1.5 py-0.5 font-mono text-[10px]"
                 >
                   {rating.hint}
                 </kbd>

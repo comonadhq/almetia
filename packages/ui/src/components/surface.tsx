@@ -3,16 +3,16 @@ import type * as React from "react";
 import { cn } from "../lib/utils";
 
 const badgeVariants = cva(
-  "inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-xs font-medium whitespace-nowrap",
+  "inline-flex items-center gap-1 rounded-full border-0 px-2.5 py-0.5 text-xs font-medium whitespace-nowrap",
   {
     variants: {
       variant: {
-        default: "bg-muted text-muted-foreground",
+        default: "bg-gray-alpha-100 text-muted-foreground",
         primary: "bg-accent-surface text-accent",
         evergreen: "bg-evergreen-surface text-evergreen",
         highlight: "bg-highlight text-highlight-foreground",
         destructive: "bg-destructive-surface text-destructive",
-        outline: "border border-input bg-background text-foreground",
+        outline: "border-0 bg-gray-alpha-100 text-muted-foreground",
       },
     },
     defaultVariants: {
@@ -44,7 +44,7 @@ export function Card({
     <div
       data-slot="card"
       className={cn(
-        "rounded-material-medium border border-border bg-card text-card-foreground shadow-small",
+        "rounded-material-medium border-0 bg-gray-alpha-100 text-card-foreground",
         className,
       )}
       {...props}
@@ -122,7 +122,7 @@ export function EmptyState({
     <div
       data-slot="empty-state"
       className={cn(
-        "flex flex-col items-center justify-center rounded-material-medium border border-dashed border-input bg-background-subtle px-6 py-12 text-center",
+        "flex flex-col items-center justify-center rounded-material-medium border-0 bg-gray-alpha-100 px-6 py-12 text-center",
         className,
       )}
     >

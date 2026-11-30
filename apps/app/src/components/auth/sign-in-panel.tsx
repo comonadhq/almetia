@@ -99,15 +99,10 @@ function GoogleSignInSection({
         ) : null}
       </div>
 
-      <div className="relative">
-        <div className="absolute inset-0 flex items-center">
-          <span className="w-full border-t border-border" />
-        </div>
-        <div className="relative flex justify-center text-xs uppercase tracking-wider">
-          <span className="bg-card px-2.5 text-muted-foreground">
-            or continue with email
-          </span>
-        </div>
+      <div className="flex items-center gap-3 text-xs uppercase tracking-wider text-muted-foreground">
+        <span className="h-px flex-1 bg-border" />
+        <span>or continue with email</span>
+        <span className="h-px flex-1 bg-border" />
       </div>
     </>
   );
@@ -249,7 +244,7 @@ export function SignInPanel({
   const linkAlert = hasLinkError ? (
     <div
       role="alert"
-      className="rounded-material-base border border-destructive bg-destructive-surface px-4 py-3 text-sm text-destructive"
+      className="rounded-material-base bg-destructive-surface px-4 py-3 text-sm text-destructive"
     >
       <p className="font-medium">This sign-in link is no longer valid.</p>
       <p className="mt-1 text-xs">

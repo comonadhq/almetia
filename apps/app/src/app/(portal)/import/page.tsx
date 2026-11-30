@@ -163,7 +163,7 @@ function SpaceInboxAddressBox({
   }
 
   return (
-    <div className="mb-5 flex flex-col gap-3 rounded-material-base border border-border bg-background-subtle px-4 py-3">
+    <div className="mb-5 flex flex-col gap-3 rounded-material-base bg-background px-4 py-3">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0">
           <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">

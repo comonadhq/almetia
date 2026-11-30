@@ -31,8 +31,8 @@
   --ui-foreground: var(--ds-gray-1000);
   --ui-muted: var(--ds-gray-100);
   --ui-muted-foreground: var(--ds-gray-900);
-  --ui-border: var(--ds-gray-alpha-400);
-  --ui-input: var(--ds-gray-700);
+  --ui-border: var(--ds-gray-alpha-200);
+  --ui-input: var(--ds-gray-alpha-200);
   --ui-primary: var(--ds-gray-1000);
   --ui-primary-foreground: var(--ds-background-100);
   --ui-destructive: var(--ds-red-900);
@@ -50,12 +50,12 @@
   --background: var(--ds-background-100);
   --background-subtle: var(--ds-background-200);
   --foreground: var(--ds-gray-1000);
-  --card: var(--ds-background-100);
+  --card: var(--ds-gray-alpha-100);
   --card-foreground: var(--ds-gray-1000);
   --muted: var(--ds-gray-100);
   --muted-foreground: var(--ds-gray-900);
-  --border: var(--ds-gray-alpha-400);
-  --input: var(--ds-gray-700);
+  --border: var(--ds-gray-alpha-200);
+  --input: var(--ds-gray-alpha-200);
   --primary: var(--ds-gray-1000);
   --primary-foreground: var(--ds-background-100);
   --secondary: var(--ds-gray-100);
@@ -151,6 +151,10 @@
   a {
     color: inherit;
     text-decoration: none;
+  }
+
+  kbd {
+    border: 0;
   }
 }
 

@@ -14,7 +14,7 @@
   --color-fd-popover-foreground: var(--ds-gray-1000);
   --color-fd-card: var(--ds-background-200);
   --color-fd-card-foreground: var(--ds-gray-1000);
-  --color-fd-border: var(--ds-gray-alpha-400);
+  --color-fd-border: var(--ds-gray-alpha-200);
   --color-fd-primary: var(--ds-gray-1000);
   --color-fd-primary-foreground: var(--ds-background-100);
   --color-fd-secondary: var(--ds-gray-100);

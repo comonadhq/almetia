@@ -335,7 +335,7 @@ export function ClipperPopup({ fetchImpl = fetch }: ClipperPopupProps) {
           </section>
         ) : (
           <section className="flex flex-col gap-3">
-            <Card className="bg-background-subtle shadow-none">
+            <Card>
               <CardContent className="flex flex-col gap-1 p-3">
                 <p className="truncate text-sm font-medium text-foreground">
                   {urlCheck.ok
@@ -391,7 +391,7 @@ export function ClipperPopup({ fetchImpl = fetch }: ClipperPopupProps) {
             </form>
 
             {outcome !== null && (
-              <Card className="border-evergreen/30 bg-evergreen-surface shadow-none">
+              <Card className="bg-evergreen-surface">
                 <CardContent className="flex items-center justify-between gap-2 p-3 text-xs">
                   <span className="font-medium text-evergreen">
                     {outcome.message}

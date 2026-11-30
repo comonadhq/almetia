@@ -44,7 +44,7 @@ export function OTPInputSlot({
   return (
     <SdkOTPInputSlot
       className={partClass(
-        "relative flex h-12 w-11 items-center justify-center rounded-material-base border border-input bg-background font-mono text-lg font-medium text-foreground tabular-nums shadow-small transition-all data-active:z-10 data-active:border-ring data-active:ring-2 data-active:ring-ring/30 data-invalid:border-destructive data-invalid:text-destructive",
+        "relative ml-0 flex h-12 w-11 items-center justify-center rounded-material-base border-0 bg-gray-alpha-100 font-mono text-lg font-medium text-foreground tabular-nums transition-all data-active:z-10 data-active:bg-background data-active:ring-2 data-active:ring-ring data-invalid:ring-2 data-invalid:ring-destructive data-invalid:text-destructive",
         className,
       )}
       {...props}

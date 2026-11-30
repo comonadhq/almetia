@@ -50,7 +50,7 @@ export function DrawerContent({
   return (
     <SdkDrawerContent
       className={partClass(
-        "z-50 flex flex-col gap-4 border-border bg-background p-5 text-foreground shadow-menu outline-none data-[side=bottom]:rounded-t-material-modal data-[side=bottom]:border-t data-[side=left]:h-full data-[side=left]:w-72 data-[side=left]:max-w-[85vw] data-[side=left]:border-r data-[side=right]:h-full data-[side=right]:w-72 data-[side=right]:max-w-[85vw] data-[side=right]:border-l data-[side=top]:rounded-b-material-modal data-[side=top]:border-b",
+        "z-50 flex flex-col gap-4 border-0 bg-background p-5 text-foreground shadow-menu outline-none data-[side=bottom]:rounded-t-material-modal data-[side=left]:h-full data-[side=left]:w-72 data-[side=left]:max-w-[85vw] data-[side=right]:h-full data-[side=right]:w-72 data-[side=right]:max-w-[85vw] data-[side=top]:rounded-b-material-modal",
         className,
       )}
       {...props}

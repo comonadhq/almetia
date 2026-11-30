@@ -37,7 +37,7 @@ export function Toast({
   return (
     <SdkToast
       className={partClass(
-        "flex items-start justify-between gap-3 rounded-material-medium border border-border bg-background px-4 py-3 text-foreground shadow-menu data-[type=error]:border-destructive data-[type=error]:bg-destructive-surface data-[type=success]:border-evergreen",
+        "flex items-start justify-between gap-3 rounded-material-medium border-0 bg-background px-4 py-3 text-foreground shadow-menu data-[type=error]:bg-destructive-surface data-[type=success]:bg-evergreen-surface",
         className,
       )}
       {...props}

@@ -41,7 +41,7 @@ export function SelectTrigger({
   return (
     <SdkSelectTrigger
       className={partClass(
-        "inline-flex h-9 w-full items-center justify-between gap-2 rounded-material-base border border-input bg-background px-3 text-sm text-foreground transition-colors outline-none hover:bg-muted focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/30 disabled:cursor-not-allowed disabled:opacity-50",
+        "inline-flex h-9 w-full items-center justify-between gap-2 rounded-material-base border-0 bg-gray-alpha-100 px-3 text-sm text-foreground transition-colors outline-none hover:bg-gray-alpha-200 focus-visible:bg-background focus-visible:ring-2 focus-visible:ring-ring data-invalid:ring-2 data-invalid:ring-destructive disabled:cursor-not-allowed disabled:opacity-50",
         className,
       )}
       {...props}
@@ -83,7 +83,7 @@ export function SelectContent({
     <SdkSelectContent
       sideOffset={sideOffset}
       className={partClass(
-        "z-50 min-w-(--anchor-width) overflow-x-hidden overflow-y-auto rounded-material-menu border border-border bg-background p-1 text-foreground shadow-menu outline-none",
+        "z-50 min-w-(--anchor-width) overflow-x-hidden overflow-y-auto rounded-material-menu border-0 bg-background p-1 text-foreground shadow-menu outline-none",
         className,
       )}
       {...props}

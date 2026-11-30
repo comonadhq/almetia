@@ -38,7 +38,7 @@ export function AuthCard({
 
           <div>{children}</div>
 
-          <footer className="border-t border-border pt-4 text-center text-xs text-muted-foreground">
+          <footer className="border-t border-gray-alpha-100 pt-4 text-center text-xs text-muted-foreground">
             <a
               href="https://almetia.com"
               className="transition-colors hover:text-foreground hover:underline"
