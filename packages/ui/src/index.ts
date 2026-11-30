@@ -1,3 +1,4 @@
+export { useShortcut, useShortcutHint } from "@ui-sdk/react/shortcuts";
 export {
   AlertDialog,
   AlertDialogBackdrop,
@@ -132,3 +133,9 @@ export {
   TooltipTrigger,
 } from "./components/tooltip";
 export { cn, type PartClassName, partClass } from "./lib/utils";
+export {
+  type ColorPair,
+  type ExtensionBadgeColors,
+  GEIST_TOKENS,
+  type ThemeTokens,
+} from "./tokens";

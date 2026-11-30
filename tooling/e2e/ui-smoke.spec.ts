@@ -370,6 +370,7 @@ test.describe("Almetia UI axe smoke", () => {
 
     const portalRoutes = [
       "/",
+      "/library",
       `/documents/${seeded.documentId}`,
       "/recall",
       "/brain",
@@ -380,6 +381,35 @@ test.describe("Almetia UI axe smoke", () => {
     await smokeRoutes(portalRoutes, {
       page,
       screenshotDir,
+      checkSidewaysScroll: true,
     });
+
+    await page.setViewportSize({ width: 375, height: 812 });
+    await page.goto("/", { waitUntil: "networkidle" });
+    const navTrigger = page.getByRole("button", { name: "Open navigation" });
+    await expect(navTrigger).toBeVisible();
+    await navTrigger.click();
+    const drawer = page.getByRole("dialog", { name: "Almetia" });
+    await expect(drawer).toBeVisible();
+    await expect(drawer.getByRole("link", { name: "Library" })).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(drawer).toBeHidden();
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.keyboard.press("ControlOrMeta+k");
+    const palette = page.getByRole("dialog", { name: "Command palette" });
+    await expect(palette).toBeVisible();
+    for (const target of [
+      "Inbox",
+      "Library",
+      "Review",
+      "Search",
+      "Import",
+      "Settings",
+    ]) {
+      await expect(palette.getByText(target, { exact: true })).toBeVisible();
+    }
+    await page.keyboard.press("Escape");
+    await expect(palette).toBeHidden();
   });
 });

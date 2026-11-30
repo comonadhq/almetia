@@ -1,34 +1,161 @@
 "use client";
 
-import { AlmetiaMark, Button } from "@almetia/ui";
 import {
-  Brain,
+  AlmetiaMark,
+  Button,
+  Command,
+  CommandEmpty,
+  CommandGroup,
+  CommandGroupLabel,
+  CommandInput,
+  CommandItem,
+  CommandItemIcon,
+  CommandList,
+  CommandSeparator,
+  colorScheme,
+  Dialog,
+  DialogBackdrop,
+  DialogContent,
+  DialogDescription,
+  DialogTitle,
+  Drawer,
+  DrawerBackdrop,
+  DrawerClose,
+  DrawerContent,
+  DrawerDescription,
+  DrawerTitle,
+  DrawerTrigger,
+  ThemeSwitch,
+  Toaster,
+  useShortcut,
+  useShortcutHint,
+} from "@almetia/ui";
+import {
   Inbox,
+  Library,
   LogOut,
+  Menu as MenuIcon,
+  Monitor,
+  Moon,
+  Search,
   Settings,
   Sparkles,
+  Sun,
   Upload,
   User,
+  X,
 } from "lucide-react";
 import type { Route } from "next";
 import Link from "next/link";
-import { usePathname } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import { useState } from "react";
 import { signOutAccount } from "@/lib/auth/sign-in";
 
 interface NavItem {
+  readonly id: string;
   readonly href: Route;
   readonly label: string;
   readonly icon: React.ComponentType<{ readonly className?: string }>;
 }
 
 const NAV_ITEMS: readonly NavItem[] = [
-  { href: "/", label: "Triage Queue", icon: Inbox },
-  { href: "/recall", label: "Daily Recall", icon: Sparkles },
-  { href: "/brain", label: "Second Brain", icon: Brain },
-  { href: "/import", label: "Import Sources", icon: Upload },
-  { href: "/settings", label: "Settings", icon: Settings },
+  { id: "inbox", href: "/", label: "Inbox", icon: Inbox },
+  { id: "library", href: "/library", label: "Library", icon: Library },
+  { id: "review", href: "/recall", label: "Review", icon: Sparkles },
+  { id: "search", href: "/brain", label: "Search", icon: Search },
+  { id: "import", href: "/import", label: "Import", icon: Upload },
+  { id: "settings", href: "/settings", label: "Settings", icon: Settings },
 ];
+
+function isNavActive(pathname: string, item: NavItem): boolean {
+  if (item.href === "/") {
+    return pathname === "/" || pathname.startsWith("/documents");
+  }
+  return pathname === item.href || pathname.startsWith(`${item.href}/`);
+}
+
+function NavList({
+  pathname,
+  ariaLabel,
+  onNavigate,
+}: {
+  readonly pathname: string;
+  readonly ariaLabel: string;
+  readonly onNavigate?: () => void;
+}) {
+  return (
+    <nav aria-label={ariaLabel} className="flex flex-1 flex-col gap-1">
+      {NAV_ITEMS.map((item) => {
+        const Icon = item.icon;
+        const active = isNavActive(pathname, item);
+        return (
+          <Link
+            key={item.href}
+            href={item.href}
+            aria-current={active ? "page" : undefined}
+            onClick={onNavigate}
+            className={`flex items-center gap-2.5 rounded-material-base px-3 py-2 text-sm transition-colors ${
+              active
+                ? "bg-muted font-medium text-foreground"
+                : "text-muted-foreground hover:bg-muted hover:text-foreground"
+            }`}
+          >
+            <Icon className="size-4 shrink-0" aria-hidden="true" />
+            <span>{item.label}</span>
+          </Link>
+        );
+      })}
+    </nav>
+  );
+}
+
+function AccountPanel({
+  userEmail,
+  signingOut,
+  onSignOut,
+}: {
+  readonly userEmail: string | null;
+  readonly signingOut: boolean;
+  readonly onSignOut: () => void;
+}) {
+  return (
+    <div className="mt-4 flex flex-col gap-3 border-t border-border pt-4">
+      <ThemeSwitch className="w-full" />
+      {userEmail ? (
+        <div className="flex flex-col gap-1.5">
+          <div className="flex items-center gap-2 rounded-material-base border border-border bg-background-subtle px-2.5 py-2 text-xs">
+            <User
+              className="size-3.5 shrink-0 text-evergreen"
+              aria-hidden="true"
+            />
+            <span className="truncate text-foreground" title={userEmail}>
+              {userEmail}
+            </span>
+          </div>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="w-full justify-start text-muted-foreground hover:text-foreground"
+            disabled={signingOut}
+            onClick={onSignOut}
+          >
+            <LogOut className="size-4" aria-hidden="true" />
+            <span>{signingOut ? "Signing out..." : "Sign out"}</span>
+          </Button>
+        </div>
+      ) : (
+        <Link
+          href="/login"
+          className="flex items-center gap-2 rounded-material-base px-2.5 py-2 text-sm font-medium text-foreground hover:bg-muted"
+        >
+          <User className="size-4" aria-hidden="true" />
+          <span>Sign in</span>
+        </Link>
+      )}
+    </div>
+  );
+}
 
 export function AppShell({
   userEmail,
@@ -38,7 +165,19 @@ export function AppShell({
   readonly children: React.ReactNode;
 }) {
   const pathname = usePathname();
+  const router = useRouter();
   const [signingOut, setSigningOut] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+
+  const paletteShortcut = useShortcutHint("mod+k");
+  useShortcut(
+    "mod+k",
+    () => {
+      setPaletteOpen((current) => !current);
+    },
+    { description: "Open command palette" },
+  );
 
   async function handleSignOut() {
     setSigningOut(true);
@@ -49,87 +188,196 @@ export function AppShell({
     }
   }
 
+  function handleCommandAction(value: string) {
+    const navMatch = NAV_ITEMS.find((item) => item.id === value);
+    if (navMatch !== undefined) {
+      setPaletteOpen(false);
+      router.push(navMatch.href);
+      return;
+    }
+    if (value === "theme-light") {
+      colorScheme.set("light");
+      setPaletteOpen(false);
+    } else if (value === "theme-dark") {
+      colorScheme.set("dark");
+      setPaletteOpen(false);
+    } else if (value === "theme-system") {
+      colorScheme.set("system");
+      setPaletteOpen(false);
+    }
+  }
+
   return (
-    <div className="flex min-h-screen bg-background text-foreground">
-      <aside className="flex w-64 shrink-0 flex-col border-r border-border bg-card/60 px-4 py-5">
+    <div className="flex min-h-screen flex-col overflow-x-clip bg-background text-foreground md:flex-row">
+      <header className="flex items-center justify-between border-b border-border bg-background px-4 py-3 md:hidden">
+        <div className="flex items-center gap-2.5">
+          <Drawer side="left" open={drawerOpen} onOpenChange={setDrawerOpen}>
+            <DrawerTrigger
+              variant="outline"
+              size="icon"
+              aria-label="Open navigation"
+            >
+              <MenuIcon className="size-4" aria-hidden="true" />
+            </DrawerTrigger>
+            <DrawerBackdrop />
+            <DrawerContent className="justify-between">
+              <div className="flex flex-col gap-4">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <AlmetiaMark className="size-6 text-foreground" />
+                    <DrawerTitle>Almetia</DrawerTitle>
+                  </div>
+                  <DrawerClose
+                    variant="ghost"
+                    size="icon"
+                    aria-label="Close navigation"
+                  >
+                    <X className="size-4" aria-hidden="true" />
+                  </DrawerClose>
+                </div>
+                <DrawerDescription className="sr-only">
+                  Portal navigation and theme controls.
+                </DrawerDescription>
+                <NavList
+                  pathname={pathname}
+                  ariaLabel="Mobile navigation"
+                  onNavigate={() => setDrawerOpen(false)}
+                />
+              </div>
+              <AccountPanel
+                userEmail={userEmail}
+                signingOut={signingOut}
+                onSignOut={() => void handleSignOut()}
+              />
+            </DrawerContent>
+          </Drawer>
+
+          <Link
+            href="/"
+            className="flex items-center gap-2 text-sm font-semibold tracking-tight text-foreground"
+          >
+            <AlmetiaMark className="size-6 text-foreground" />
+            <span>Almetia</span>
+          </Link>
+        </div>
+
+        <Button
+          type="button"
+          variant="outline"
+          size="icon"
+          aria-label="Open command palette"
+          aria-keyshortcuts={paletteShortcut.ariaKeyshortcuts}
+          onClick={() => setPaletteOpen(true)}
+        >
+          <Search className="size-4" aria-hidden="true" />
+        </Button>
+      </header>
+
+      <aside className="hidden w-64 shrink-0 flex-col border-r border-border bg-background-subtle px-4 py-5 md:flex">
         <Link
           href="/"
-          className="flex items-center gap-2.5 rounded-lg px-2 py-1.5 text-foreground transition-colors hover:bg-muted"
+          className="flex items-center gap-2.5 rounded-material-base px-2 py-1.5 text-foreground transition-colors hover:bg-muted"
         >
           <AlmetiaMark className="size-7 text-foreground" />
           <div>
-            <p className="font-serif text-base font-semibold tracking-tight">
+            <p className="text-sm font-semibold tracking-tight text-foreground">
               Almetia
             </p>
-            <p className="text-[11px] text-muted-foreground">
-              Reading & Second Brain
-            </p>
+            <p className="text-xs text-muted-foreground">Reading and Recall</p>
           </div>
         </Link>
 
-        <nav
-          aria-label="Main navigation"
-          className="mt-6 flex flex-1 flex-col gap-1"
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          className="mt-4 w-full justify-between text-muted-foreground hover:text-foreground"
+          aria-keyshortcuts={paletteShortcut.ariaKeyshortcuts}
+          onClick={() => setPaletteOpen(true)}
         >
-          {NAV_ITEMS.map((item) => {
-            const Icon = item.icon;
-            const active =
-              item.href === "/"
-                ? pathname === "/" || pathname.startsWith("/documents")
-                : pathname.startsWith(item.href);
-            return (
-              <Link
-                key={item.href}
-                href={item.href}
-                className={`flex items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium transition-colors ${
-                  active
-                    ? "bg-primary/12 text-primary"
-                    : "text-muted-foreground hover:bg-muted hover:text-foreground"
-                }`}
-              >
-                <Icon className="size-4" />
-                <span>{item.label}</span>
-              </Link>
-            );
-          })}
-        </nav>
+          <span className="inline-flex items-center gap-2">
+            <Search className="size-3.5" aria-hidden="true" />
+            <span>Jump to...</span>
+          </span>
+          <kbd
+            aria-hidden="true"
+            className="rounded-sm border border-border bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground"
+          >
+            {paletteShortcut.text}
+          </kbd>
+        </Button>
 
-        <div className="mt-4 space-y-2 border-t border-border pt-4">
-          {userEmail ? (
-            <>
-              <div className="flex items-center gap-2 rounded-lg bg-muted/50 px-2.5 py-2 text-xs">
-                <User className="size-3.5 shrink-0 text-evergreen" />
-                <span className="truncate text-foreground" title={userEmail}>
-                  {userEmail}
-                </span>
-              </div>
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                className="w-full justify-start text-muted-foreground hover:text-foreground"
-                disabled={signingOut}
-                onClick={() => void handleSignOut()}
-              >
-                <LogOut className="size-4" />
-                <span>{signingOut ? "Signing out..." : "Sign out"}</span>
-              </Button>
-            </>
-          ) : (
-            <Link
-              href="/login"
-              className="flex items-center gap-2 rounded-lg px-2.5 py-2 text-sm font-medium text-primary hover:bg-muted"
-            >
-              <User className="size-4" />
-              <span>Sign in</span>
-            </Link>
-          )}
+        <div className="mt-5 flex flex-1 flex-col">
+          <NavList pathname={pathname} ariaLabel="Main navigation" />
         </div>
+
+        <AccountPanel
+          userEmail={userEmail}
+          signingOut={signingOut}
+          onSignOut={() => void handleSignOut()}
+        />
       </aside>
 
-      <main className="min-w-0 flex-1 overflow-y-auto px-6 py-8 md:px-10">
+      <main className="min-w-0 flex-1 overflow-y-auto px-4 py-6 sm:px-6 md:px-10 md:py-8">
         <div className="mx-auto max-w-5xl">{children}</div>
       </main>
+
+      <Dialog open={paletteOpen} onOpenChange={setPaletteOpen}>
+        <DialogBackdrop />
+        <DialogContent className="max-w-lg gap-0 overflow-hidden p-0">
+          <DialogTitle className="sr-only">Command palette</DialogTitle>
+          <DialogDescription className="sr-only">
+            Search portal navigation targets and theme actions.
+          </DialogDescription>
+          <Command onAction={handleCommandAction}>
+            <CommandInput
+              aria-label="Search commands"
+              placeholder="Jump to Inbox, Library, Review, Search, Import, Settings..."
+            />
+            <CommandEmpty>No matching destination.</CommandEmpty>
+            <CommandList>
+              <CommandGroup>
+                <CommandGroupLabel>Navigation</CommandGroupLabel>
+                {NAV_ITEMS.map((item) => {
+                  const Icon = item.icon;
+                  return (
+                    <CommandItem key={item.id} value={item.id}>
+                      <CommandItemIcon>
+                        <Icon aria-hidden="true" />
+                      </CommandItemIcon>
+                      <span>{item.label}</span>
+                    </CommandItem>
+                  );
+                })}
+              </CommandGroup>
+              <CommandSeparator />
+              <CommandGroup>
+                <CommandGroupLabel>Theme</CommandGroupLabel>
+                <CommandItem value="theme-light">
+                  <CommandItemIcon>
+                    <Sun aria-hidden="true" />
+                  </CommandItemIcon>
+                  <span>Theme: Light</span>
+                </CommandItem>
+                <CommandItem value="theme-dark">
+                  <CommandItemIcon>
+                    <Moon aria-hidden="true" />
+                  </CommandItemIcon>
+                  <span>Theme: Dark</span>
+                </CommandItem>
+                <CommandItem value="theme-system">
+                  <CommandItemIcon>
+                    <Monitor aria-hidden="true" />
+                  </CommandItemIcon>
+                  <span>Theme: System</span>
+                </CommandItem>
+              </CommandGroup>
+            </CommandList>
+          </Command>
+        </DialogContent>
+      </Dialog>
+
+      <Toaster />
     </div>
   );
 }
