@@ -1,0 +1,128 @@
+import { describe, expect, test } from "bun:test";
+import {
+  contentHashMaterial,
+  HighlightAnchorSchema,
+  highlightOriginFromColumns,
+  highlightOriginToColumns,
+  prepareHighlight,
+  StandaloneHighlightCreateInputSchema,
+} from "./index";
+
+const DOC_1 = "11111111-1111-4111-8111-111111111111";
+const SNAP_1 = "22222222-2222-4222-8222-222222222222";
+
+describe("Highlight origin, anchor, and hash material", () => {
+  test("round-trips Document and Standalone Highlight origin columns and rejects invalid combinations", () => {
+    const docOrigin = { kind: "document", documentId: DOC_1 } as const;
+    expect(
+      highlightOriginFromColumns(highlightOriginToColumns(docOrigin)),
+    ).toEqual({
+      ok: true,
+      value: docOrigin,
+    });
+
+    const standaloneOrigin = {
+      kind: "standalone",
+      provenance: "secondhand",
+      attribution: {
+        attributedTo: "Seneca",
+        attributedWork: "Letters",
+        attributedUrl: "https://almetia.com/seneca",
+        attributedLocator: "Letter 2",
+      },
+    } as const;
+    expect(
+      highlightOriginFromColumns(highlightOriginToColumns(standaloneOrigin)),
+    ).toEqual({
+      ok: true,
+      value: standaloneOrigin,
+    });
+
+    expect(
+      highlightOriginFromColumns({
+        documentId: DOC_1,
+        provenance: "verified",
+        attributedTo: null,
+        attributedWork: null,
+        attributedUrl: null,
+        attributedLocator: null,
+      }),
+    ).toEqual({ ok: false, error: "origin_columns_invalid" });
+
+    expect(
+      highlightOriginFromColumns({
+        documentId: null,
+        provenance: null,
+        attributedTo: null,
+        attributedWork: null,
+        attributedUrl: null,
+        attributedLocator: null,
+      }),
+    ).toEqual({ ok: false, error: "origin_columns_invalid" });
+
+    expect(
+      highlightOriginFromColumns({
+        documentId: DOC_1,
+        provenance: null,
+        attributedTo: "Seneca",
+        attributedWork: null,
+        attributedUrl: null,
+        attributedLocator: null,
+      }),
+    ).toEqual({ ok: false, error: "origin_columns_invalid" });
+  });
+
+  test("validates HighlightAnchor offsets and http/https attribution URLs", () => {
+    const parsed = HighlightAnchorSchema.parse({
+      snapshotId: SNAP_1,
+      exact: "man of many turns",
+      startOffset: 10,
+      endOffset: 27,
+    });
+    expect(parsed.prefix).toBe("");
+    expect(parsed.suffix).toBe("");
+
+    expect(
+      HighlightAnchorSchema.safeParse({
+        snapshotId: SNAP_1,
+        exact: "x",
+        startOffset: 10,
+        endOffset: 10,
+      }).success,
+    ).toBe(false);
+
+    expect(
+      StandaloneHighlightCreateInputSchema.safeParse({
+        text: "Unsafe url test",
+        attributedUrl: "javascript:alert(1)",
+      }).success,
+    ).toBe(false);
+  });
+
+  test("computes identical canonical hash material across whitespace variants and distinguishes locationStart", () => {
+    const a = contentHashMaterial(
+      { kind: "document", documentKey: DOC_1, locationStart: "loc-10" },
+      "  The  obstacle   is the way ",
+    );
+    const b = contentHashMaterial(
+      { kind: "document", documentKey: DOC_1, locationStart: "loc-10" },
+      "the obstacle is the way",
+    );
+    const c = contentHashMaterial(
+      { kind: "document", documentKey: DOC_1, locationStart: "loc-20" },
+      "the obstacle is the way",
+    );
+    expect(a).toBe(b);
+    expect(a).not.toBe(c);
+
+    const standalone = prepareHighlight({
+      kind: "standalone",
+      text: "  Begin  at  once ",
+      provenance: "unverified",
+      attribution: { attributedTo: "Seneca" },
+    });
+    expect(standalone.originColumns.documentId).toBeNull();
+    expect(standalone.originColumns.provenance).toBe("unverified");
+    expect(standalone.hashMaterial).toBe("standalone\x1fbegin at once");
+  });
+});
