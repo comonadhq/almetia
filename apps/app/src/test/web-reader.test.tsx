@@ -554,6 +554,13 @@ describe("Web Reader mounted behavior", () => {
       await waitFor(() => {
         expect(scrolledTexts).toContain("daily recall");
       });
+
+      await user.click(innerLocate);
+      await waitFor(() => {
+        expect(
+          scrolledTexts.filter((text) => text === "daily recall"),
+        ).toHaveLength(2);
+      });
     } finally {
       HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
     }

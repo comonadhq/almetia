@@ -193,6 +193,7 @@ export function ReaderSurface({
   findMatches,
   activeMatchIndex,
   focusedHighlightId,
+  locateRequestSeq = 0,
   savingSelection,
   onSaveSelectionHighlight,
 }: {
@@ -203,6 +204,7 @@ export function ReaderSurface({
   readonly findMatches: readonly ReaderTextMatch[];
   readonly activeMatchIndex: number;
   readonly focusedHighlightId: string | null;
+  readonly locateRequestSeq?: number;
   readonly savingSelection: boolean;
   readonly onSaveSelectionHighlight: (input: {
     readonly anchor: HighlightAnchor;
@@ -313,7 +315,11 @@ export function ReaderSurface({
 
   useEffect(() => {
     const proseEl = proseRef.current;
-    if (proseEl === null || focusedHighlightId === null) {
+    if (
+      proseEl === null ||
+      focusedHighlightId === null ||
+      locateRequestSeq <= 0
+    ) {
       return;
     }
     const hlNode = proseEl.querySelector(
@@ -325,7 +331,7 @@ export function ReaderSurface({
     ) {
       hlNode.scrollIntoView({ block: "center" });
     }
-  }, [focusedHighlightId]);
+  }, [focusedHighlightId, locateRequestSeq]);
 
   async function handleConfirmSelection() {
     if (pendingAnchor === null) return;

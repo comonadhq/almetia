@@ -288,9 +288,10 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
   const [findOpen, setFindOpen] = useState(false);
   const [findQuery, setFindQuery] = useState("");
   const [activeMatchIndex, setActiveMatchIndex] = useState(0);
-  const [focusedHighlightId, setFocusedHighlightId] = useState<string | null>(
-    null,
-  );
+  const [locateRequest, setLocateRequest] = useState<{
+    readonly highlightId: string;
+    readonly seq: number;
+  } | null>(null);
   const [requestGuard] = useState(() =>
     createLatestRequestGuard<string>(documentId),
   );
@@ -511,7 +512,8 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
                 highlightSpans={highlightSpans}
                 findMatches={findMatches}
                 activeMatchIndex={safeActiveMatchIndex}
-                focusedHighlightId={focusedHighlightId}
+                focusedHighlightId={locateRequest?.highlightId ?? null}
+                locateRequestSeq={locateRequest?.seq ?? 0}
                 savingSelection={savingSelection}
                 onSaveSelectionHighlight={handleSaveSelectionHighlight}
               />
@@ -535,7 +537,12 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
               documentId={detail.document.id}
               highlights={detail.highlights}
               resolvedByHighlightId={byHighlightId}
-              onLocateHighlight={setFocusedHighlightId}
+              onLocateHighlight={(highlightId) =>
+                setLocateRequest((prev) => ({
+                  highlightId,
+                  seq: (prev?.seq ?? 0) + 1,
+                }))
+              }
               onHighlightsChanged={loadDocument}
             />
 
