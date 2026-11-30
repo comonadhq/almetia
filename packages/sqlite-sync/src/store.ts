@@ -23,9 +23,16 @@ const LocalDocRowSchema = z.object({
 
 const LocalHighlightRowSchema = z.object({
   id: z.string(),
-  document_id: z.string(),
+  document_id: z.string().nullable(),
   text: z.string(),
   note: z.string().nullable(),
+  provenance: z.string().nullable(),
+  attributed_to: z.string().nullable(),
+  attributed_work: z.string().nullable(),
+  attributed_url: z.string().nullable(),
+  attributed_locator: z.string().nullable(),
+  converted_from_document_id: z.string().nullable(),
+  anchor_json: z.string().nullable(),
   sync_seq: z.number(),
 });
 
@@ -90,7 +97,10 @@ export type OutboxItem = z.infer<typeof OutboxRowSchema>;
 
 const MetaRowSchema = z.object({ value: z.string() });
 const CountRowSchema = z.object({ count: z.number() });
-const TableInfoRowSchema = z.object({ name: z.string() });
+const TableInfoRowSchema = z.object({
+  name: z.string(),
+  notnull: z.number().optional(),
+});
 const SpaceIdRowSchema = z.object({ space_id: z.string() });
 const PayloadJsonRowSchema = z.object({ payload_json: z.string() });
 const ReviewOutboxPayloadSchema = z.object({ cardId: z.string().min(1) });
@@ -380,10 +390,95 @@ const OUTBOX_MIGRATION_COLUMNS: readonly {
   { name: "next_attempt_at", ddl: "text" },
 ];
 
+const HIGHLIGHTS_B06_COLUMNS = [
+  "provenance",
+  "attributed_to",
+  "attributed_work",
+  "attributed_url",
+  "attributed_locator",
+  "converted_from_document_id",
+  "anchor_json",
+] as const;
+
 export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
+  function readTableInfo(
+    table: string,
+  ): readonly z.infer<typeof TableInfoRowSchema>[] {
+    return driver
+      .all(`pragma table_info(${table})`)
+      .map((row) => TableInfoRowSchema.parse(row));
+  }
+
   function readTableColumns(table: string): Set<string> {
-    const rows = driver.all(`pragma table_info(${table})`);
-    return new Set(rows.map((row) => TableInfoRowSchema.parse(row).name));
+    return new Set(readTableInfo(table).map((row) => row.name));
+  }
+
+  function migrateHighlightsTable(): void {
+    const info = readTableInfo("highlights");
+    const cols = new Set(info.map((row) => row.name));
+    const docIdCol = info.find((row) => row.name === "document_id");
+    const needsRebuild =
+      docIdCol?.notnull === 1 ||
+      HIGHLIGHTS_B06_COLUMNS.some((col) => !cols.has(col));
+    if (!needsRebuild) {
+      return;
+    }
+
+    const selectOrNull = (col: string): string =>
+      cols.has(col) ? col : "null";
+    driver.exec(`
+      drop table if exists highlights_b06_new;
+      create table highlights_b06_new (
+        id text primary key,
+        space_id text not null,
+        document_id text,
+        text text not null,
+        note text,
+        color text,
+        location_start text,
+        provenance text,
+        attributed_to text,
+        attributed_work text,
+        attributed_url text,
+        attributed_locator text,
+        converted_from_document_id text,
+        anchor_json text,
+        content_hash text not null,
+        sync_seq integer not null,
+        sync_xid integer not null default 0,
+        updated_at text not null,
+        deleted_at text
+      );
+      insert into highlights_b06_new (
+        id, space_id, document_id, text, note, color, location_start,
+        provenance, attributed_to, attributed_work, attributed_url,
+        attributed_locator, converted_from_document_id, anchor_json,
+        content_hash, sync_seq, sync_xid, updated_at, deleted_at
+      )
+      select
+        id,
+        space_id,
+        document_id,
+        text,
+        note,
+        color,
+        location_start,
+        ${selectOrNull("provenance")},
+        ${selectOrNull("attributed_to")},
+        ${selectOrNull("attributed_work")},
+        ${selectOrNull("attributed_url")},
+        ${selectOrNull("attributed_locator")},
+        ${selectOrNull("converted_from_document_id")},
+        ${selectOrNull("anchor_json")},
+        content_hash,
+        sync_seq,
+        ${cols.has("sync_xid") ? "sync_xid" : "0"},
+        updated_at,
+        deleted_at
+      from highlights;
+      drop table highlights;
+      alter table highlights_b06_new rename to highlights;
+    `);
   }
 
   function initSchema(): void {
@@ -397,6 +492,7 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
           );
         }
       }
+      migrateHighlightsTable();
       const outboxCols = readTableColumns("sync_outbox");
       const hadSpaceIdColumn = outboxCols.has("space_id");
       const hadLegacyUnownedColumn = outboxCols.has("legacy_unowned");
@@ -752,15 +848,31 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
 
       for (const hl of payload.highlights) {
         observedSpaceId ??= hl.spaceId;
+        const anchorJson =
+          hl.anchor !== null && Object.keys(hl.anchor).length > 0
+            ? JSON.stringify(hl.anchor)
+            : null;
         driver.run(
           `insert into highlights (
             id, space_id, document_id, text, note, color,
-            location_start, content_hash, sync_seq, sync_xid, updated_at, deleted_at
-          ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            location_start, provenance, attributed_to, attributed_work,
+            attributed_url, attributed_locator, converted_from_document_id,
+            anchor_json, content_hash, sync_seq, sync_xid, updated_at, deleted_at
+          ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           on conflict(id) do update set
+            document_id = excluded.document_id,
             text = excluded.text,
             note = excluded.note,
             color = excluded.color,
+            location_start = excluded.location_start,
+            provenance = excluded.provenance,
+            attributed_to = excluded.attributed_to,
+            attributed_work = excluded.attributed_work,
+            attributed_url = excluded.attributed_url,
+            attributed_locator = excluded.attributed_locator,
+            converted_from_document_id = excluded.converted_from_document_id,
+            anchor_json = excluded.anchor_json,
+            content_hash = excluded.content_hash,
             sync_seq = excluded.sync_seq,
             sync_xid = excluded.sync_xid,
             updated_at = excluded.updated_at,
@@ -775,6 +887,13 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
             hl.note,
             hl.color,
             hl.locationStart,
+            hl.provenance,
+            hl.attributedTo,
+            hl.attributedWork,
+            hl.attributedUrl,
+            hl.attributedLocator,
+            hl.convertedFromDocumentId,
+            anchorJson,
             hl.contentHash,
             hl.syncSeq,
             hl.syncXid,
@@ -1054,13 +1173,21 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
       const rows =
         documentId !== undefined
           ? driver.all(
-              `select id, document_id, text, note, sync_seq
+              `select
+                 id, document_id, text, note, provenance,
+                 attributed_to, attributed_work, attributed_url,
+                 attributed_locator, converted_from_document_id,
+                 anchor_json, sync_seq
                from highlights where deleted_at is null and document_id = ?
                order by updated_at desc`,
               [documentId],
             )
           : driver.all(
-              `select id, document_id, text, note, sync_seq
+              `select
+                 id, document_id, text, note, provenance,
+                 attributed_to, attributed_work, attributed_url,
+                 attributed_locator, converted_from_document_id,
+                 anchor_json, sync_seq
                from highlights where deleted_at is null order by updated_at desc`,
             );
       return rows.map((row) => LocalHighlightRowSchema.parse(row));
@@ -1074,7 +1201,7 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
         .all(
           `select
              rc.id, rc.highlight_id, rc.mode, rc.front, rc.back, rc.due_at, rc.reps,
-             d.title as document_title
+             coalesce(d.title, h.attributed_work, h.attributed_to) as document_title
            from recall_cards rc
            left join highlights h on h.id = rc.highlight_id
            left join documents d on d.id = h.document_id
