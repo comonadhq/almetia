@@ -239,7 +239,8 @@ export async function updateProject(
         isNull(projects.deletedAt),
       ),
     )
-    .limit(1);
+    .limit(1)
+    .for("update");
   const existing = existingRows[0];
   if (existing === undefined) {
     return { kind: "not_found", message: "Project not found" };
@@ -580,7 +581,8 @@ export async function addProjectItems(
             isNull(projects.deletedAt),
           ),
         )
-        .limit(1);
+        .limit(1)
+        .for("share");
       if (projectRows[0] === undefined) {
         return { kind: "not_found", message: "Project not found" } as const;
       }
@@ -616,7 +618,9 @@ export async function addProjectItems(
               inArray(documents.id, docIds),
               isNull(documents.deletedAt),
             ),
-          );
+          )
+          .orderBy(asc(documents.id))
+          .for("share");
         if (foundDocs.length !== docIds.length) {
           return {
             kind: "not_found",
@@ -635,7 +639,9 @@ export async function addProjectItems(
               inArray(highlights.id, hlIds),
               isNull(highlights.deletedAt),
             ),
-          );
+          )
+          .orderBy(asc(highlights.id))
+          .for("share");
         if (foundHighlights.length !== hlIds.length) {
           return {
             kind: "not_found",
@@ -654,7 +660,9 @@ export async function addProjectItems(
               inArray(notes.id, noteIds),
               isNull(notes.deletedAt),
             ),
-          );
+          )
+          .orderBy(asc(notes.id))
+          .for("share");
         if (foundNotes.length !== noteIds.length) {
           return {
             kind: "not_found",
@@ -725,7 +733,8 @@ export async function removeProjectItems(
         isNull(projects.deletedAt),
       ),
     )
-    .limit(1);
+    .limit(1)
+    .for("share");
   if (projectRows[0] === undefined) {
     return { kind: "not_found", message: "Project not found" };
   }

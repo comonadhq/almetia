@@ -9,7 +9,7 @@ import {
   spaces,
   withSpaceTransaction,
 } from "@almetia/db";
-import { and, eq } from "drizzle-orm";
+import { and, eq, isNull } from "drizzle-orm";
 import {
   addProjectItems,
   createProject,
@@ -435,6 +435,61 @@ describe("Projects service", () => {
     expect(surviving.otherDetail.kind).toBe("ok");
     if (surviving.otherDetail.kind === "ok") {
       expect(surviving.otherDetail.value.documents).toHaveLength(1);
+    }
+  });
+
+  test("serializes addProjectItems against concurrent deleteProject so deleted Projects never retain active memberships", async () => {
+    for (let i = 0; i < 30; i += 1) {
+      const created = await withSpaceTransaction(
+        spaceDb,
+        { userId: USER_A, role: "authenticated" },
+        (tx) =>
+          createProject(tx, spaceAId, {
+            name: `Delete Race Project ${i}`,
+            descriptionMarkdown: "",
+          }),
+      );
+      expect(created.kind).toBe("ok");
+      if (created.kind !== "ok") return;
+      const projectId = created.value.id;
+
+      await Promise.all([
+        withSpaceTransaction(
+          spaceDb,
+          { userId: USER_A, role: "authenticated" },
+          (tx) =>
+            addProjectItems(tx, spaceAId, {
+              projectId,
+              items: [
+                { kind: "document", documentId: docAId },
+                { kind: "highlight", highlightId: hlExplicitOnlyId },
+                { kind: "note", noteId: noteAId },
+              ],
+            }),
+        ),
+        withSpaceTransaction(
+          spaceDb,
+          { userId: USER_A, role: "authenticated" },
+          (tx) => deleteProject(tx, spaceAId, projectId),
+        ),
+      ]);
+
+      const activeMemberships = await withSpaceTransaction(
+        spaceDb,
+        { userId: USER_A, role: "authenticated" },
+        (tx) =>
+          tx
+            .select({ id: projectItems.id })
+            .from(projectItems)
+            .where(
+              and(
+                eq(projectItems.spaceId, spaceAId),
+                eq(projectItems.projectId, projectId),
+                isNull(projectItems.deletedAt),
+              ),
+            ),
+      );
+      expect(activeMemberships).toEqual([]);
     }
   });
 });
