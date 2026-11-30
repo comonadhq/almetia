@@ -75,7 +75,7 @@ export const HighlightItemSchema = z.object({
   text: z.string(),
   note: z.string().nullable(),
   color: z.string().nullable(),
-  locationStart: z.string().nullable(),
+  locationStart: z.string().nullable().optional().default(null),
   isFavorite: z.boolean().optional(),
   createdAt: z.string(),
 });

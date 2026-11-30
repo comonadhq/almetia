@@ -6,6 +6,7 @@ import {
   buildMcpConfigSnippet,
   createApiClient,
   createApiToken,
+  createHighlight,
   fetchSpaceMe,
   fetchTriageQueue,
   formatSpaceInboxAddress,
@@ -189,6 +190,37 @@ describe("@almetia/app client helpers [control:portal-trpc-client]", () => {
         expect(nonJsonErr.message).toBe(body);
       }
     }
+  });
+
+  test("createHighlight accepts server response without locationStart", async () => {
+    const client = createApiClient({
+      baseUrl: "https://api.almetia.com",
+      token: "jwt-test",
+      fetchFn: async (url, init) => {
+        expect(url).toBe("https://api.almetia.com/trpc/highlights.create");
+        expect(init?.method).toBe("POST");
+        return trpcOkResponse({
+          highlight: {
+            id: "hl-1",
+            documentId: "doc-1",
+            text: "A saved passage",
+            note: null,
+            color: "yellow",
+            createdAt: "2026-11-30T10:00:00.000Z",
+          },
+          deduplicated: false,
+          recallCardCreated: true,
+        });
+      },
+    });
+    const created = await createHighlight(client, {
+      documentId: "doc-1",
+      text: "A saved passage",
+      color: "yellow",
+    });
+    expect(created.highlight.id).toBe("hl-1");
+    expect(created.highlight.locationStart).toBeNull();
+    expect(created.recallCardCreated).toBe(true);
   });
 
   test("fetches Space metadata and rotates inbox slug over /trpc", async () => {
