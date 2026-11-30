@@ -1,8 +1,39 @@
 export { AlmetiaMark } from "./components/almetia-mark";
 export { Button } from "./components/button";
 export { buttonVariants } from "./components/button-variants";
+export {
+  Field,
+  FieldDescription,
+  FieldError,
+  FieldGroup,
+  FieldLabel,
+  FieldLegend,
+  FieldSet,
+} from "./components/field";
 export { Input, Textarea } from "./components/input";
-export { InputOTP, InputOTPGroup, InputOTPSlot } from "./components/input-otp";
+export {
+  OTPInput,
+  OTPInputGroup,
+  OTPInputSeparator,
+  OTPInputSlot,
+} from "./components/otp-input";
+export {
+  SegmentedControl,
+  SegmentedControlIndicator,
+  SegmentedControlItem,
+} from "./components/segmented-control";
+export {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectGroupLabel,
+  SelectItem,
+  SelectLabel,
+  type SelectListData,
+  SelectSeparator,
+  SelectTrigger,
+  SelectValue,
+} from "./components/select";
 export {
   Badge,
   Card,

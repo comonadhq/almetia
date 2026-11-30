@@ -7,14 +7,14 @@ import {
   createLocalStorage,
 } from "@ui-sdk/core";
 import { Preferences, usePreference } from "@ui-sdk/react/preferences";
-import {
-  SegmentedControl as SdkSegmentedControl,
-  SegmentedControlIndicator as SdkSegmentedControlIndicator,
-  SegmentedControlItem as SdkSegmentedControlItem,
-} from "@ui-sdk/react/segmented-control";
 import { Monitor, Moon, Sun } from "lucide-react";
 import type * as React from "react";
 import { cn } from "../lib/utils";
+import {
+  SegmentedControl,
+  SegmentedControlIndicator,
+  SegmentedControlItem,
+} from "./segmented-control";
 
 export const THEME_STORAGE_KEY = "almetia-color-scheme";
 
@@ -73,7 +73,7 @@ export function ThemeSwitch({
   const { value } = usePreference(preference);
 
   return (
-    <SdkSegmentedControl
+    <SegmentedControl
       aria-label={label}
       value={value}
       onValueChange={(next, details) => {
@@ -84,25 +84,22 @@ export function ThemeSwitch({
           });
         }
       }}
-      className={cn(
-        "relative isolate inline-flex h-8 items-center rounded-material-base border border-input bg-muted p-0.5 text-muted-foreground",
-        className,
-      )}
+      className={cn("h-8", className)}
     >
-      <SdkSegmentedControlIndicator className="pointer-events-none absolute top-(--segmented-control-indicator-top) left-(--segmented-control-indicator-left) -z-10 h-(--segmented-control-indicator-height) w-(--segmented-control-indicator-width) rounded-sm bg-background shadow-small transition-[top,left,width,height] duration-150 data-[activation-direction=none]:transition-none" />
+      <SegmentedControlIndicator />
       {THEME_OPTIONS.map((option) => {
         const Icon = option.icon;
         return (
-          <SdkSegmentedControlItem
+          <SegmentedControlItem
             key={option.value}
             value={option.value}
-            className="inline-flex h-7 flex-1 cursor-pointer items-center justify-center gap-1 rounded-sm px-2 text-xs font-medium text-muted-foreground transition-colors outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring data-checked:text-foreground"
+            className="h-7 flex-1 gap-1 px-2"
           >
             <Icon className="size-3.5 shrink-0" aria-hidden="true" />
             <span>{option.label}</span>
-          </SdkSegmentedControlItem>
+          </SegmentedControlItem>
         );
       })}
-    </SdkSegmentedControl>
+    </SegmentedControl>
   );
 }

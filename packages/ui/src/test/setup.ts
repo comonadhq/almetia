@@ -22,7 +22,12 @@ export function ensureDom(): void {
     );
     const keys = [
       "window",
+      "Window",
       "document",
+      "Document",
+      "ShadowRoot",
+      "AbortController",
+      "AbortSignal",
       "navigator",
       "HTMLElement",
       "HTMLButtonElement",
@@ -35,6 +40,7 @@ export function ensureDom(): void {
       "HTMLDivElement",
       "HTMLSpanElement",
       "HTMLFieldSetElement",
+      "HTMLDialogElement",
       "SVGElement",
       "Element",
       "Node",
@@ -52,6 +58,8 @@ export function ensureDom(): void {
       "Range",
       "Selection",
       "CSSStyleSheet",
+      "CSS",
+      "DOMRect",
       "getComputedStyle",
       "localStorage",
       "sessionStorage",
@@ -64,6 +72,20 @@ export function ensureDom(): void {
       if (value !== undefined) {
         Reflect.set(globalThis, key, value);
       }
+    }
+
+    if (
+      typeof Reflect.get(globalThis, "requestAnimationFrame") === "undefined"
+    ) {
+      const raf = (cb: FrameRequestCallback): number =>
+        Number(setTimeout(() => cb(Date.now()), 0));
+      const caf = (id: number): void => {
+        clearTimeout(id);
+      };
+      Reflect.set(dom.window, "requestAnimationFrame", raf);
+      Reflect.set(dom.window, "cancelAnimationFrame", caf);
+      Reflect.set(globalThis, "requestAnimationFrame", raf);
+      Reflect.set(globalThis, "cancelAnimationFrame", caf);
     }
 
     if (typeof Reflect.get(globalThis, "PointerEvent") === "undefined") {
