@@ -28,7 +28,10 @@ import {
   saveUrl,
   triageDocument,
 } from "@/lib/api";
-import { createLatestRequestGuard } from "@/lib/latest-request";
+import {
+  createLatestRequestGuard,
+  runWithViewRefresh,
+} from "@/lib/latest-request";
 
 const TRIAGE_TABS: readonly {
   readonly value: TriageState;
@@ -90,15 +93,22 @@ export default function TriageQueuePage() {
     if (trimmedUrl.length === 0) return;
     setSaving(true);
     try {
-      const client = createApiClient();
-      await saveUrl(client, {
-        url: trimmedUrl,
-        ...(titleInput.trim().length > 0 ? { title: titleInput.trim() } : {}),
-      });
-      setUrlInput("");
-      setTitleInput("");
-      toast.success("Link saved to Inbox.");
-      await loadQueue(activeTab);
+      await runWithViewRefresh(
+        requestGuard,
+        async () => {
+          const client = createApiClient();
+          await saveUrl(client, {
+            url: trimmedUrl,
+            ...(titleInput.trim().length > 0
+              ? { title: titleInput.trim() }
+              : {}),
+          });
+          setUrlInput("");
+          setTitleInput("");
+          toast.success("Link saved to Inbox.");
+        },
+        () => loadQueue(activeTab),
+      );
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Failed to save URL.");
     } finally {
@@ -111,10 +121,15 @@ export default function TriageQueuePage() {
     patch: { readingStatus?: TriageState; brainStatus?: BrainState },
   ) {
     try {
-      const client = createApiClient();
-      await triageDocument(client, { documentId, ...patch });
-      toast.success("Document updated.");
-      await loadQueue(activeTab);
+      await runWithViewRefresh(
+        requestGuard,
+        async () => {
+          const client = createApiClient();
+          await triageDocument(client, { documentId, ...patch });
+          toast.success("Document updated.");
+        },
+        () => loadQueue(activeTab),
+      );
     } catch (err) {
       toast.error(
         err instanceof Error ? err.message : "Failed to update Document.",
@@ -204,6 +219,9 @@ export default function TriageQueuePage() {
         value={activeTab}
         onValueChange={(value) => {
           if (value === "inbox" || value === "later" || value === "archived") {
+            if (value !== activeTab) {
+              requestGuard.invalidate();
+            }
             setActiveTab(value);
           }
         }}

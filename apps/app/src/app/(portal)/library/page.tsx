@@ -20,7 +20,10 @@ import {
   retryDocumentCache,
   triageDocument,
 } from "@/lib/api";
-import { createLatestRequestGuard } from "@/lib/latest-request";
+import {
+  createLatestRequestGuard,
+  runWithViewRefresh,
+} from "@/lib/latest-request";
 
 const LIBRARY_TABS: readonly {
   readonly value: "later" | "archived";
@@ -77,10 +80,15 @@ export default function LibraryPage() {
     patch: { readingStatus?: TriageState; brainStatus?: BrainState },
   ) {
     try {
-      const client = createApiClient();
-      await triageDocument(client, { documentId, ...patch });
-      toast.success("Document updated.");
-      await loadLibrary(activeTab);
+      await runWithViewRefresh(
+        requestGuard,
+        async () => {
+          const client = createApiClient();
+          await triageDocument(client, { documentId, ...patch });
+          toast.success("Document updated.");
+        },
+        () => loadLibrary(activeTab),
+      );
     } catch (err) {
       toast.error(
         err instanceof Error ? err.message : "Could not update Document state.",
@@ -131,6 +139,9 @@ export default function LibraryPage() {
         value={activeTab}
         onValueChange={(value) => {
           if (value === "later" || value === "archived") {
+            if (value !== activeTab) {
+              requestGuard.invalidate();
+            }
             setActiveTab(value);
           }
         }}
