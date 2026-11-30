@@ -72,19 +72,24 @@ interface RawBlock {
 }
 
 function stripInlineMarkdown(raw: string): string {
-  const codeSpans: string[] = [];
-  let marker = "\uE000ALMETIACODE";
+  const literals: string[] = [];
+  let marker = "\uE000ALMETIALIT";
   while (raw.includes(marker)) {
     marker += "_";
   }
+  const protect = (value: string): string => {
+    const idx = literals.length;
+    literals.push(value);
+    return `${marker}${idx}\uE001`;
+  };
 
   let text = raw.replace(
     /(?<!\\)(`+)([^\n]+?)\1/g,
-    (_match, _ticks: string, body: string) => {
-      const idx = codeSpans.length;
-      codeSpans.push(body);
-      return `${marker}${idx}\uE001`;
-    },
+    (_match, _ticks: string, body: string) => protect(body),
+  );
+  text = text.replace(
+    /\\([\\`*_{}[\]()#+\-.!>~|])/g,
+    (_match, escaped: string) => protect(escaped),
   );
   text = text.replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1");
   text = text.replace(/\[([^\]]+)\]\([^)]*\)/g, "$1");
@@ -92,12 +97,11 @@ function stripInlineMarkdown(raw: string): string {
   text = text.replace(/~~([\s\S]+?)~~/g, "$1");
   text = text.replace(/(^|[^\w])\*([^*\n]+)\*(?=[^\w]|$)/g, "$1$2");
   text = text.replace(/(^|[^\w])_([^_\n]+)_(?=[^\w]|$)/g, "$1$2");
-  text = text.replace(/\\([\\`*_{}[\]()#+\-.!>~|])/g, "$1");
   text = text.replace(/[ \t]+/g, " ");
 
-  for (let i = 0; i < codeSpans.length; i += 1) {
-    const span = codeSpans[i] ?? "";
-    text = text.replaceAll(`${marker}${i}\uE001`, span);
+  for (let i = 0; i < literals.length; i += 1) {
+    const literal = literals[i] ?? "";
+    text = text.replaceAll(`${marker}${i}\uE001`, literal);
   }
   return text.trim();
 }
