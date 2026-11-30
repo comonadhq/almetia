@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "lint": "bunx --no-install oxlint --deny-warnings .",
-    "test": "bun test",
+    "test": "bun test --path-ignore-patterns='**/*.spec.ts'",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
@@ -26,6 +26,8 @@
   },
   "devDependencies": {
     "@almetia/tsconfig": "workspace:*",
+    "@axe-core/playwright": "catalog:",
+    "@playwright/test": "catalog:",
     "@types/bun": "catalog:",
     "@types/node": "catalog:",
     "typescript": "catalog:"

@@ -1,6 +1,13 @@
 "use client";
 
 import {
+  AlertDialog,
+  AlertDialogBackdrop,
+  AlertDialogClose,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogTitle,
+  AlertDialogTrigger,
   Badge,
   Button,
   Card,
@@ -8,7 +15,13 @@ import {
   CardDescription,
   CardHeader,
   CardTitle,
+  Field,
+  FieldLabel,
   Input,
+  SegmentedControl,
+  SegmentedControlIndicator,
+  SegmentedControlItem,
+  toast,
 } from "@almetia/ui";
 import { Check, Copy, KeyRound, Trash2, X } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
@@ -52,22 +65,24 @@ const SCOPE_PRESETS: readonly {
 ];
 
 const EXPIRY_OPTIONS: readonly {
+  readonly id: string;
   readonly label: string;
   readonly days: number | null;
 }[] = [
-  { label: "30 days", days: 30 },
-  { label: "90 days", days: 90 },
-  { label: "1 year", days: 365 },
-  { label: "No expiry", days: null },
+  { id: "30", label: "30 days", days: 30 },
+  { id: "90", label: "90 days", days: 90 },
+  { id: "365", label: "1 year", days: 365 },
+  { id: "none", label: "No expiry", days: null },
 ];
+
+export function resolveExpiryDays(expiryId: string): number | null {
+  const option = EXPIRY_OPTIONS.find((item) => item.id === expiryId);
+  return option === undefined ? 90 : option.days;
+}
 
 function formatDate(iso: string | null): string {
   if (!iso) return "Never";
-  return new Date(iso).toLocaleDateString(undefined, {
-    year: "numeric",
-    month: "short",
-    day: "numeric",
-  });
+  return iso.slice(0, 10);
 }
 
 function CopyButton({
@@ -89,21 +104,28 @@ function CopyButton({
     try {
       await navigator.clipboard.writeText(value);
       setCopied(true);
+      toast.success("Copied to clipboard.");
     } catch {
       setCopied(false);
+      toast.error("Could not copy to clipboard.");
     }
   }
 
   return (
-    <Button type="button" variant="outline" size="sm" onClick={handleCopy}>
+    <Button
+      type="button"
+      variant="outline"
+      size="sm"
+      onClick={() => void handleCopy()}
+    >
       {copied ? (
         <>
-          <Check className="size-3.5" />
+          <Check className="size-3.5" aria-hidden="true" />
           <span>Copied</span>
         </>
       ) : (
         <>
-          <Copy className="size-3.5" />
+          <Copy className="size-3.5" aria-hidden="true" />
           <span>{label}</span>
         </>
       )}
@@ -124,11 +146,11 @@ function NewTokenRevealCard({
   const desktopSnippet = `ALMETIA_API_URL=${DEFAULT_API_BASE_URL}\nALMETIA_API_TOKEN=${rawToken}`;
 
   return (
-    <Card className="border-evergreen/40 bg-evergreen/5">
+    <Card className="bg-evergreen-surface">
       <CardHeader className="flex flex-row items-start justify-between gap-4">
         <div>
           <CardTitle className="flex items-center gap-2 text-base">
-            <KeyRound className="size-4 text-evergreen" />
+            <KeyRound className="size-4 text-evergreen" aria-hidden="true" />
             <span>Token created: {name}</span>
           </CardTitle>
           <CardDescription>
@@ -139,15 +161,15 @@ function NewTokenRevealCard({
         <Button
           type="button"
           variant="ghost"
-          size="sm"
+          size="icon"
           aria-label="Dismiss token secret"
           onClick={onDismiss}
         >
-          <X className="size-4" />
+          <X className="size-4" aria-hidden="true" />
         </Button>
       </CardHeader>
       <CardContent className="space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-background px-3 py-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-material-base bg-background px-3 py-2.5">
           <code className="break-all font-mono text-xs text-foreground">
             {rawToken}
           </code>
@@ -161,7 +183,7 @@ function NewTokenRevealCard({
             </p>
             <CopyButton value={mcpSnippet} label="Copy MCP JSON" />
           </div>
-          <pre className="overflow-x-auto rounded-lg border border-border bg-background p-3 font-mono text-xs text-foreground">
+          <pre className="overflow-x-auto rounded-material-base bg-background p-3 font-mono text-xs text-foreground">
             {mcpSnippet}
           </pre>
         </div>
@@ -173,7 +195,7 @@ function NewTokenRevealCard({
             </p>
             <CopyButton value={desktopSnippet} label="Copy env" />
           </div>
-          <pre className="overflow-x-auto rounded-lg border border-border bg-background p-3 font-mono text-xs text-foreground">
+          <pre className="overflow-x-auto rounded-material-base bg-background p-3 font-mono text-xs text-foreground">
             {desktopSnippet}
           </pre>
         </div>
@@ -197,7 +219,7 @@ function CreateTokenForm({
   const [scopes, setScopes] = useState<readonly ApiScope[]>(
     SCOPE_PRESETS[0]?.scopes ?? API_SCOPES,
   );
-  const [expiresInDays, setExpiresInDays] = useState<number | null>(90);
+  const [expiryId, setExpiryId] = useState("90");
 
   function toggleScope(scope: ApiScope) {
     setScopes((prev) =>
@@ -210,7 +232,11 @@ function CreateTokenForm({
   async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (name.trim().length === 0 || scopes.length === 0) return;
-    await onCreate({ name: name.trim(), scopes, expiresInDays });
+    await onCreate({
+      name: name.trim(),
+      scopes,
+      expiresInDays: resolveExpiryDays(expiryId),
+    });
     setName("");
   }
 
@@ -224,26 +250,23 @@ function CreateTokenForm({
         </CardDescription>
       </CardHeader>
       <CardContent>
-        <form onSubmit={handleSubmit} className="space-y-4">
-          <div className="space-y-1.5">
-            <label
-              htmlFor="pat-name"
-              className="text-xs font-medium text-foreground"
-            >
-              Token label
-            </label>
+        <form
+          onSubmit={(event) => void handleSubmit(event)}
+          className="space-y-4"
+        >
+          <Field>
+            <FieldLabel>Token label</FieldLabel>
             <Input
-              id="pat-name"
               required
               maxLength={80}
               value={name}
-              onChange={(event) => setName(event.target.value)}
-              placeholder='For example: "Claude Desktop MCP" or "MacBook Companion"'
+              onValueChange={setName}
+              placeholder="Claude Desktop MCP or MacBook Companion"
             />
-          </div>
+          </Field>
 
           <div className="space-y-2">
-            <p className="text-xs font-medium text-foreground">Scope presets</p>
+            <p className="text-sm font-medium text-foreground">Scope presets</p>
             <div className="flex flex-wrap gap-2">
               {SCOPE_PRESETS.map((preset) => (
                 <Button
@@ -276,24 +299,25 @@ function CreateTokenForm({
             </div>
           </div>
 
-          <div className="space-y-2">
-            <p className="text-xs font-medium text-foreground">Expiration</p>
-            <div className="flex flex-wrap gap-2">
+          <Field>
+            <FieldLabel>Expiration</FieldLabel>
+            <SegmentedControl
+              value={expiryId}
+              onValueChange={(next) => {
+                if (next !== null) {
+                  setExpiryId(next);
+                }
+              }}
+              className="flex-wrap h-auto"
+            >
+              <SegmentedControlIndicator />
               {EXPIRY_OPTIONS.map((option) => (
-                <Button
-                  key={option.label}
-                  type="button"
-                  size="sm"
-                  variant={
-                    expiresInDays === option.days ? "default" : "outline"
-                  }
-                  onClick={() => setExpiresInDays(option.days)}
-                >
+                <SegmentedControlItem key={option.id} value={option.id}>
                   {option.label}
-                </Button>
+                </SegmentedControlItem>
               ))}
-            </div>
-          </div>
+            </SegmentedControl>
+          </Field>
 
           <Button
             type="submit"
@@ -316,11 +340,10 @@ function TokenRow({
   readonly revoking: boolean;
   readonly onRevoke: (tokenId: string) => Promise<void>;
 }) {
-  const [confirming, setConfirming] = useState(false);
   const isRevoked = token.revokedAt !== null;
 
   return (
-    <div className="flex flex-col gap-2 rounded-lg border border-border bg-background px-4 py-3">
+    <div className="flex flex-col gap-2 rounded-material-base bg-background px-4 py-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <p className="text-sm font-medium text-foreground">{token.name}</p>
@@ -329,49 +352,45 @@ function TokenRow({
           </Badge>
         </div>
 
-        {isRevoked ? null : confirming ? (
-          <div className="flex items-center gap-2">
-            <Button
-              type="button"
-              size="sm"
-              variant="ghost"
-              disabled={revoking}
-              onClick={() => setConfirming(false)}
-            >
-              Cancel
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              variant="destructive"
-              disabled={revoking}
-              onClick={() => void onRevoke(token.id)}
-            >
-              {revoking ? "Revoking..." : "Confirm revoke"}
-            </Button>
-          </div>
-        ) : (
-          <Button
-            type="button"
-            size="sm"
-            variant="ghost"
-            disabled={revoking}
-            onClick={() => setConfirming(true)}
-          >
-            <Trash2 className="size-3.5" />
-            <span>Revoke</span>
-          </Button>
+        {isRevoked ? null : (
+          <AlertDialog>
+            <AlertDialogTrigger variant="ghost" size="sm" disabled={revoking}>
+              <Trash2 className="size-3.5" aria-hidden="true" />
+              <span>Revoke</span>
+            </AlertDialogTrigger>
+            <AlertDialogBackdrop />
+            <AlertDialogContent>
+              <AlertDialogTitle>Revoke {token.name}?</AlertDialogTitle>
+              <AlertDialogDescription>
+                Clients using this token will lose access immediately on REST,
+                tRPC, and MCP endpoints.
+              </AlertDialogDescription>
+              <div className="flex justify-end gap-2">
+                <AlertDialogClose variant="outline">Cancel</AlertDialogClose>
+                <AlertDialogClose
+                  variant="destructive"
+                  value="confirm"
+                  data-agent-confirm={`Revokes access token ${token.name} immediately`}
+                  disabled={revoking}
+                  onClick={() => void onRevoke(token.id)}
+                >
+                  {revoking ? "Revoking..." : "Revoke permanently"}
+                </AlertDialogClose>
+              </div>
+            </AlertDialogContent>
+          </AlertDialog>
         )}
       </div>
 
       <div className="flex flex-wrap gap-1.5">
         {token.scopes.map((scope) => (
-          <span
+          <Badge
             key={scope}
-            className="rounded bg-muted px-2 py-0.5 font-mono text-[11px] text-muted-foreground"
+            variant="default"
+            className="font-mono text-[11px]"
           >
             {scope}
-          </span>
+          </Badge>
         ))}
       </div>
 
@@ -389,20 +408,18 @@ export function TokensManager() {
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [revokingId, setRevokingId] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
   const [freshToken, setFreshToken] = useState<{
     readonly name: string;
     readonly rawToken: string;
   } | null>(null);
 
   const loadTokens = useCallback(async () => {
-    setError(null);
     try {
       const resp = await listApiTokens(createApiClient());
       setTokens(resp.tokens);
     } catch (err) {
-      setError(
-        err instanceof Error ? err.message : "Failed to load access tokens",
+      toast.error(
+        err instanceof Error ? err.message : "Failed to load access tokens.",
       );
     } finally {
       setLoading(false);
@@ -419,13 +436,15 @@ export function TokensManager() {
     readonly expiresInDays: number | null;
   }) {
     setBusy(true);
-    setError(null);
     try {
       const created = await createApiToken(createApiClient(), input);
       setFreshToken({ name: created.token.name, rawToken: created.rawToken });
       setTokens((prev) => [created.token, ...prev]);
+      toast.success(`Token "${created.token.name}" created.`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to create token");
+      toast.error(
+        err instanceof Error ? err.message : "Failed to create token.",
+      );
     } finally {
       setBusy(false);
     }
@@ -433,7 +452,6 @@ export function TokensManager() {
 
   async function handleRevoke(tokenId: string) {
     setRevokingId(tokenId);
-    setError(null);
     try {
       const revoked = await revokeApiToken(createApiClient(), tokenId);
       setTokens((prev) =>
@@ -443,8 +461,11 @@ export function TokensManager() {
             : item,
         ),
       );
+      toast.success("Access token revoked.");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to revoke token");
+      toast.error(
+        err instanceof Error ? err.message : "Failed to revoke token.",
+      );
     } finally {
       setRevokingId(null);
     }
@@ -452,15 +473,6 @@ export function TokensManager() {
 
   return (
     <div className="space-y-6">
-      {error ? (
-        <div
-          role="alert"
-          className="rounded-lg border border-destructive/30 bg-destructive/10 px-4 py-3 text-sm text-destructive"
-        >
-          {error}
-        </div>
-      ) : null}
-
       {freshToken ? (
         <NewTokenRevealCard
           name={freshToken.name}

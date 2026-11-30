@@ -29,6 +29,8 @@ jobs:
         run: bun install --frozen-lockfile
       - name: Lint
         run: bun run lint
+      - name: React Doctor
+        run: bun run lint:react-doctor
       - name: Format check
         run: bun run format:check
       - name: Boundaries check
@@ -38,7 +40,7 @@ jobs:
 
   test:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: supabase/setup-cli@v2
@@ -55,6 +57,11 @@ jobs:
       - name: Test suite, pgTAP, schema drift, and boundaries
         timeout-minutes: 12
         run: bun run test
+      - name: Install Playwright Chromium
+        run: bunx --no-install playwright install --with-deps chromium
+      - name: UI axe smoke
+        timeout-minutes: 10
+        run: bun run test:e2e:ui
 
   build:
     runs-on: ubuntu-24.04

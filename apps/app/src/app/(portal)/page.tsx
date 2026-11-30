@@ -2,30 +2,24 @@
 
 import type { BrainState, TriageState } from "@almetia/schemas";
 import {
-  Badge,
   Button,
   Card,
   CardContent,
   CardHeader,
   CardTitle,
   EmptyState,
+  Field,
+  FieldLabel,
   Input,
   Tabs,
   TabsList,
   TabsPanel,
   TabsTab,
+  toast,
 } from "@almetia/ui";
-import {
-  Archive,
-  BookMarked,
-  Clock,
-  ExternalLink,
-  Plus,
-  RefreshCw,
-  Sprout,
-} from "lucide-react";
-import Link from "next/link";
+import { Plus, RefreshCw } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
+import { DocumentListCard } from "@/components/document-list-card";
 import {
   createApiClient,
   type DocumentItem,
@@ -34,6 +28,13 @@ import {
   saveUrl,
   triageDocument,
 } from "@/lib/api";
+import {
+  createLatestRequestGuard,
+  runWithViewRefresh,
+  selectViewItems,
+  switchViewItems,
+  type ViewItems,
+} from "@/lib/latest-request";
 
 const TRIAGE_TABS: readonly {
   readonly value: TriageState;
@@ -44,66 +45,85 @@ const TRIAGE_TABS: readonly {
   { value: "archived", label: "Archived" },
 ];
 
-function brainBadgeVariant(
-  state: BrainState,
-): "evergreen" | "primary" | "default" {
-  if (state === "evergreen") return "evergreen";
-  if (state === "reference") return "primary";
-  return "default";
-}
-
 export default function TriageQueuePage() {
   const [activeTab, setActiveTab] = useState<TriageState>("inbox");
-  const [documents, setDocuments] = useState<readonly DocumentItem[]>([]);
+  const [loadedDocuments, setLoadedDocuments] = useState<
+    ViewItems<TriageState, DocumentItem>
+  >({ view: "inbox", items: [] });
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const [urlInput, setUrlInput] = useState("");
   const [titleInput, setTitleInput] = useState("");
   const [saving, setSaving] = useState(false);
   const [retryingId, setRetryingId] = useState<string | null>(null);
+  const [requestGuard] = useState(() =>
+    createLatestRequestGuard<TriageState>("inbox"),
+  );
 
-  const loadQueue = useCallback(async (tab: TriageState) => {
-    setLoading(true);
-    setError(null);
-    try {
-      const client = createApiClient();
-      const res = await fetchTriageQueue(client, {
-        readingStatus: tab,
-        limit: 50,
-      });
-      setDocuments(res.documents);
-    } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : "Could not load Documents. Check Space Token and API server.",
-      );
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+  const loadQueue = useCallback(
+    async (tab: TriageState) => {
+      const token = requestGuard.begin(tab);
+      if (!requestGuard.isCurrent(token, tab)) {
+        return;
+      }
+      setLoading(true);
+      try {
+        const client = createApiClient();
+        const res = await fetchTriageQueue(client, {
+          readingStatus: tab,
+          limit: 50,
+        });
+        if (requestGuard.isCurrent(token, tab)) {
+          setLoadedDocuments({ view: tab, items: res.documents });
+        }
+      } catch (err) {
+        if (requestGuard.isCurrent(token, tab)) {
+          toast.error(
+            err instanceof Error
+              ? err.message
+              : "Could not load Documents. Check your connection.",
+          );
+        }
+      } finally {
+        setLoading((prev) =>
+          requestGuard.isCurrent(token, tab) ? false : prev,
+        );
+      }
+    },
+    [requestGuard],
+  );
 
   useEffect(() => {
+    requestGuard.setActiveView(activeTab);
     void loadQueue(activeTab);
-  }, [activeTab, loadQueue]);
+    return () => {
+      requestGuard.invalidate();
+    };
+  }, [activeTab, loadQueue, requestGuard]);
 
   async function handleSaveUrl(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const trimmedUrl = urlInput.trim();
     if (trimmedUrl.length === 0) return;
     setSaving(true);
-    setError(null);
     try {
-      const client = createApiClient();
-      await saveUrl(client, {
-        url: trimmedUrl,
-        ...(titleInput.trim().length > 0 ? { title: titleInput.trim() } : {}),
-      });
-      setUrlInput("");
-      setTitleInput("");
-      await loadQueue(activeTab);
+      await runWithViewRefresh(
+        requestGuard,
+        async () => {
+          const client = createApiClient();
+          await saveUrl(client, {
+            url: trimmedUrl,
+            ...(titleInput.trim().length > 0
+              ? { title: titleInput.trim() }
+              : {}),
+          });
+          setUrlInput("");
+          setTitleInput("");
+          toast.success("Link saved to Inbox.");
+        },
+        loadQueue,
+      );
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to save URL");
+      toast.error(err instanceof Error ? err.message : "Failed to save URL.");
     } finally {
       setSaving(false);
     }
@@ -113,27 +133,41 @@ export default function TriageQueuePage() {
     documentId: string,
     patch: { readingStatus?: TriageState; brainStatus?: BrainState },
   ) {
-    setError(null);
     try {
-      const client = createApiClient();
-      await triageDocument(client, { documentId, ...patch });
-      await loadQueue(activeTab);
+      await runWithViewRefresh(
+        requestGuard,
+        async () => {
+          const client = createApiClient();
+          await triageDocument(client, { documentId, ...patch });
+          toast.success("Document updated.");
+        },
+        loadQueue,
+      );
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to update triage");
+      toast.error(
+        err instanceof Error ? err.message : "Failed to update Document.",
+      );
     }
   }
 
   async function handleRetryCache(documentId: string) {
     setRetryingId(documentId);
-    setError(null);
     try {
-      const client = createApiClient();
-      await retryDocumentCache(client, documentId);
-      await loadQueue(activeTab);
+      await runWithViewRefresh(
+        requestGuard,
+        async () => {
+          const client = createApiClient();
+          await retryDocumentCache(client, documentId);
+          toast.success("Cache retry queued.");
+        },
+        loadQueue,
+      );
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to retry cache");
+      toast.error(
+        err instanceof Error ? err.message : "Failed to retry cache.",
+      );
     } finally {
-      setRetryingId(null);
+      setRetryingId((prev) => (prev === documentId ? null : prev));
     }
   }
 
@@ -141,21 +175,22 @@ export default function TriageQueuePage() {
     <div className="flex flex-col gap-6">
       <header className="flex flex-wrap items-end justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-semibold tracking-tight">
-            Triage Queue
+          <h1 className="text-2xl font-semibold tracking-tight text-foreground">
+            Inbox
           </h1>
           <p className="mt-1 text-sm text-muted-foreground">
             Archive fleeting reads freely. Promote keepers to Evergreen to
-            enroll their Highlights into daily recall.
+            enroll their Highlights into daily review.
           </p>
         </div>
         <Button
+          type="button"
           variant="outline"
           size="sm"
           onClick={() => void loadQueue(activeTab)}
           disabled={loading}
         >
-          <RefreshCw className="size-3.5" />
+          <RefreshCw className="size-3.5" aria-hidden="true" />
           <span>Refresh</span>
         </Button>
       </header>
@@ -168,52 +203,47 @@ export default function TriageQueuePage() {
         </CardHeader>
         <CardContent>
           <form
-            onSubmit={handleSaveUrl}
-            className="flex flex-col gap-2 sm:flex-row"
+            onSubmit={(event) => void handleSaveUrl(event)}
+            className="flex flex-col gap-3 sm:flex-row sm:items-end"
           >
-            <Input
-              type="url"
-              required
-              value={urlInput}
-              onChange={(event) => setUrlInput(event.target.value)}
-              placeholder="https://example.com/essay-worth-reading"
-              aria-label="URL to cache"
-              className="flex-1"
-            />
-            <Input
-              type="text"
-              value={titleInput}
-              onChange={(event) => setTitleInput(event.target.value)}
-              placeholder="Optional title"
-              aria-label="Optional title"
-              className="sm:w-56"
-            />
+            <Field className="min-w-0 flex-1">
+              <FieldLabel>URL to cache</FieldLabel>
+              <Input
+                type="url"
+                required
+                value={urlInput}
+                onValueChange={setUrlInput}
+                placeholder="https://example.com/essay-worth-reading"
+              />
+            </Field>
+            <Field className="sm:w-56">
+              <FieldLabel>Optional title</FieldLabel>
+              <Input
+                type="text"
+                value={titleInput}
+                onValueChange={setTitleInput}
+                placeholder="Optional title"
+              />
+            </Field>
             <Button type="submit" disabled={saving}>
-              <Plus className="size-4" />
+              <Plus className="size-4" aria-hidden="true" />
               <span>{saving ? "Saving..." : "Save Link"}</span>
             </Button>
           </form>
         </CardContent>
       </Card>
 
-      {error ? (
-        <div
-          role="alert"
-          className="rounded-lg border border-destructive/30 bg-destructive/10 px-4 py-3 text-sm text-destructive"
-        >
-          {error}
-        </div>
-      ) : null}
-
       <Tabs
         value={activeTab}
         onValueChange={(value) => {
           if (value === "inbox" || value === "later" || value === "archived") {
+            requestGuard.setActiveView(value);
+            setLoadedDocuments((prev) => switchViewItems(prev, value));
             setActiveTab(value);
           }
         }}
       >
-        <TabsList>
+        <TabsList aria-label="Reading queue views">
           {TRIAGE_TABS.map((tab) => (
             <TabsTab key={tab.value} value={tab.value}>
               {tab.label}
@@ -221,125 +251,32 @@ export default function TriageQueuePage() {
           ))}
         </TabsList>
 
-        {TRIAGE_TABS.map((tab) => (
-          <TabsPanel key={tab.value} value={tab.value}>
-            {documents.length === 0 ? (
-              <EmptyState
-                title={`No Documents in ${tab.label}`}
-                description="Save a link above or import your Readwise and Kindle libraries from Import Sources."
-              />
-            ) : (
-              <ul className="flex flex-col gap-3">
-                {documents.map((doc) => (
-                  <li key={doc.id}>
-                    <Card>
-                      <CardContent className="flex flex-col gap-3 pt-5 sm:flex-row sm:items-center sm:justify-between">
-                        <div className="min-w-0 flex-1">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <Link
-                              href={`/documents/${doc.id}`}
-                              className="truncate text-base font-medium text-foreground hover:text-primary hover:underline"
-                            >
-                              {doc.title}
-                            </Link>
-                            <Badge variant={brainBadgeVariant(doc.brainStatus)}>
-                              {doc.brainStatus === "evergreen" ? (
-                                <Sprout className="size-3" />
-                              ) : null}
-                              <span>{doc.brainStatus}</span>
-                            </Badge>
-                            <Badge variant="outline">{doc.kind}</Badge>
-                          </div>
-                          <div className="mt-1 flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
-                            {doc.author ? <span>{doc.author}</span> : null}
-                            <span>Cache: {doc.fetchStatus}</span>
-                            {doc.fetchStatus === "failed" && doc.fetchError ? (
-                              <span className="text-destructive">
-                                Reason: {doc.fetchError}
-                              </span>
-                            ) : null}
-                            {doc.canonicalUrl ? (
-                              <a
-                                href={doc.canonicalUrl}
-                                target="_blank"
-                                rel="noreferrer"
-                                className="inline-flex items-center gap-1 hover:text-foreground"
-                              >
-                                <ExternalLink className="size-3" />
-                                <span>Source</span>
-                              </a>
-                            ) : null}
-                          </div>
-                        </div>
-
-                        <div className="flex flex-wrap items-center gap-2">
-                          {doc.fetchStatus === "failed" &&
-                          doc.fetchError !== "blocked_target" ? (
-                            <Button
-                              size="sm"
-                              variant="outline"
-                              disabled={retryingId === doc.id}
-                              onClick={() => void handleRetryCache(doc.id)}
-                            >
-                              <RefreshCw className="size-3.5" />
-                              <span>
-                                {retryingId === doc.id
-                                  ? "Retrying..."
-                                  : "Retry cache"}
-                              </span>
-                            </Button>
-                          ) : null}
-                          {doc.readingStatus !== "later" ? (
-                            <Button
-                              size="sm"
-                              variant="outline"
-                              onClick={() =>
-                                void handleTriage(doc.id, {
-                                  readingStatus: "later",
-                                })
-                              }
-                            >
-                              <Clock className="size-3.5" />
-                              <span>Later</span>
-                            </Button>
-                          ) : null}
-                          {doc.readingStatus !== "archived" ? (
-                            <Button
-                              size="sm"
-                              variant="secondary"
-                              onClick={() =>
-                                void handleTriage(doc.id, {
-                                  readingStatus: "archived",
-                                })
-                              }
-                            >
-                              <Archive className="size-3.5" />
-                              <span>Archive</span>
-                            </Button>
-                          ) : null}
-                          {doc.brainStatus !== "evergreen" ? (
-                            <Button
-                              size="sm"
-                              variant="evergreen"
-                              onClick={() =>
-                                void handleTriage(doc.id, {
-                                  brainStatus: "evergreen",
-                                })
-                              }
-                            >
-                              <BookMarked className="size-3.5" />
-                              <span>Keep in Second Brain</span>
-                            </Button>
-                          ) : null}
-                        </div>
-                      </CardContent>
-                    </Card>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </TabsPanel>
-        ))}
+        {TRIAGE_TABS.map((tab) => {
+          const tabDocuments = selectViewItems(loadedDocuments, tab.value);
+          return (
+            <TabsPanel key={tab.value} value={tab.value}>
+              {tabDocuments.length === 0 ? (
+                <EmptyState
+                  title={`No Documents in ${tab.label}`}
+                  description="Save a link above or import your Readwise and Kindle libraries from Import."
+                />
+              ) : (
+                <ul className="flex flex-col gap-3">
+                  {tabDocuments.map((doc) => (
+                    <li key={doc.id}>
+                      <DocumentListCard
+                        doc={doc}
+                        retrying={retryingId === doc.id}
+                        onRetryCache={(id) => void handleRetryCache(id)}
+                        onTriage={(id, patch) => void handleTriage(id, patch)}
+                      />
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </TabsPanel>
+          );
+        })}
       </Tabs>
     </div>
   );

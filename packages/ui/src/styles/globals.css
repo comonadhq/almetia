@@ -1,68 +1,161 @@
-@import "tailwindcss";
+@layer ui-sdk;
 
-:root {
-  --background: #faf8f4;
-  --foreground: #1a1c1e;
-  --card: #ffffff;
-  --card-foreground: #1a1c1e;
-  --muted: #f0ece3;
-  --muted-foreground: #5f6368;
-  --border: #e4ded2;
-  --primary: #1d5b79;
-  --primary-foreground: #ffffff;
-  --secondary: #eae4d8;
-  --secondary-foreground: #1a1c1e;
-  --evergreen: #2d6a4f;
-  --evergreen-foreground: #ffffff;
-  --highlight: #fef3c7;
-  --highlight-foreground: #78350f;
-  --destructive: #b91c1c;
-  --destructive-foreground: #ffffff;
-  --ring: #1d5b79;
+@import "tailwindcss";
+@import "@ui-sdk/core/web.css" layer(components);
+@import "./tokens.css";
+
+@custom-variant dark {
+  &:where(
+    [data-color-scheme="dark"],
+    [data-color-scheme="dark"] *,
+    .dark,
+    .dark *
+  ) {
+    @slot;
+  }
+  @media (prefers-color-scheme: dark) {
+    &:where(
+      :root:not([data-color-scheme="light"]):not(.light),
+      :root:not([data-color-scheme="light"]):not(.light) *,
+      [data-color-scheme="system"],
+      [data-color-scheme="system"] *
+    ) {
+      @slot;
+    }
+  }
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #111214;
-    --foreground: #edeae2;
-    --card: #181a1d;
-    --card-foreground: #edeae2;
-    --muted: #22252a;
-    --muted-foreground: #9ba1a8;
-    --border: #2b2f36;
-    --primary: #5ba4c4;
-    --primary-foreground: #0c171d;
-    --secondary: #252930;
-    --secondary-foreground: #edeae2;
-    --evergreen: #52b788;
-    --evergreen-foreground: #091d14;
-    --highlight: #4a3b14;
-    --highlight-foreground: #fde68a;
-    --destructive: #ef4444;
-    --destructive-foreground: #ffffff;
-    --ring: #5ba4c4;
-  }
+:root,
+[data-color-scheme] {
+  --ui-background: var(--ds-background-100);
+  --ui-foreground: var(--ds-gray-1000);
+  --ui-muted: var(--ds-gray-100);
+  --ui-muted-foreground: var(--ds-gray-900);
+  --ui-border: var(--ds-gray-alpha-200);
+  --ui-input: var(--ds-gray-alpha-200);
+  --ui-primary: var(--ds-gray-1000);
+  --ui-primary-foreground: var(--ds-background-100);
+  --ui-destructive: var(--ds-red-900);
+  --ui-ring: var(--ds-focus-color);
+  --ui-ring-border: var(--ds-focus-color);
+  --ui-overlay: var(--ds-overlay);
+  --ui-shadow: var(--ds-shadow-menu);
+  --ui-radius: var(--ds-radius-material-base);
+  --ui-spacing: var(--ds-space-unit);
+  --ui-font-size: var(--ds-font-size);
+  --ui-line-height: var(--ds-line-height);
+  --ui-font-sans: var(--ds-font-sans);
+  --ui-font-mono: var(--ds-font-mono);
+
+  --background: var(--ds-background-100);
+  --background-subtle: var(--ds-background-200);
+  --foreground: var(--ds-gray-1000);
+  --card: var(--ds-gray-alpha-100);
+  --card-foreground: var(--ds-gray-1000);
+  --muted: var(--ds-gray-100);
+  --muted-foreground: var(--ds-gray-900);
+  --border: var(--ds-gray-alpha-200);
+  --input: var(--ds-gray-alpha-200);
+  --primary: var(--ds-gray-1000);
+  --primary-foreground: var(--ds-background-100);
+  --secondary: var(--ds-gray-100);
+  --secondary-foreground: var(--ds-gray-1000);
+  --accent: var(--ds-blue-900);
+  --accent-surface: var(--ds-blue-100);
+  --accent-foreground: var(--ds-on-accent);
+  --evergreen: var(--ds-green-900);
+  --evergreen-surface: var(--ds-green-100);
+  --evergreen-foreground: var(--ds-on-accent);
+  --highlight: var(--ds-amber-100);
+  --highlight-foreground: var(--ds-amber-900);
+  --destructive: var(--ds-red-900);
+  --destructive-surface: var(--ds-red-100);
+  --destructive-foreground: var(--ds-on-accent);
+  --ring: var(--ds-focus-color);
 }
 
 @theme inline {
   --color-background: var(--background);
+  --color-background-subtle: var(--background-subtle);
+  --color-background-100: var(--ds-background-100);
+  --color-background-200: var(--ds-background-200);
   --color-foreground: var(--foreground);
   --color-card: var(--card);
   --color-card-foreground: var(--card-foreground);
   --color-muted: var(--muted);
   --color-muted-foreground: var(--muted-foreground);
   --color-border: var(--border);
+  --color-input: var(--input);
   --color-primary: var(--primary);
   --color-primary-foreground: var(--primary-foreground);
   --color-secondary: var(--secondary);
   --color-secondary-foreground: var(--secondary-foreground);
+  --color-accent: var(--accent);
+  --color-accent-surface: var(--accent-surface);
+  --color-accent-foreground: var(--accent-foreground);
   --color-evergreen: var(--evergreen);
+  --color-evergreen-surface: var(--evergreen-surface);
   --color-evergreen-foreground: var(--evergreen-foreground);
   --color-highlight: var(--highlight);
   --color-highlight-foreground: var(--highlight-foreground);
   --color-destructive: var(--destructive);
+  --color-destructive-surface: var(--destructive-surface);
   --color-destructive-foreground: var(--destructive-foreground);
   --color-ring: var(--ring);
+
+  --color-gray-100: var(--ds-gray-100);
+  --color-gray-200: var(--ds-gray-200);
+  --color-gray-300: var(--ds-gray-300);
+  --color-gray-400: var(--ds-gray-400);
+  --color-gray-500: var(--ds-gray-500);
+  --color-gray-600: var(--ds-gray-600);
+  --color-gray-700: var(--ds-gray-700);
+  --color-gray-800: var(--ds-gray-800);
+  --color-gray-900: var(--ds-gray-900);
+  --color-gray-1000: var(--ds-gray-1000);
+  --color-gray-alpha-100: var(--ds-gray-alpha-100);
+  --color-gray-alpha-200: var(--ds-gray-alpha-200);
+  --color-gray-alpha-400: var(--ds-gray-alpha-400);
+  --color-blue-100: var(--ds-blue-100);
+  --color-blue-700: var(--ds-blue-700);
+  --color-blue-900: var(--ds-blue-900);
+  --color-red-100: var(--ds-red-100);
+  --color-red-700: var(--ds-red-700);
+  --color-red-900: var(--ds-red-900);
+  --color-amber-100: var(--ds-amber-100);
+  --color-amber-700: var(--ds-amber-700);
+  --color-amber-900: var(--ds-amber-900);
+  --color-green-100: var(--ds-green-100);
+  --color-green-700: var(--ds-green-700);
+  --color-green-900: var(--ds-green-900);
+
+  --radius-material-base: var(--ds-radius-material-base);
+  --radius-material-small: var(--ds-radius-material-small);
+  --radius-material-medium: var(--ds-radius-material-medium);
+  --radius-material-large: var(--ds-radius-material-large);
+  --radius-material-tooltip: var(--ds-radius-material-tooltip);
+  --radius-material-menu: var(--ds-radius-material-menu);
+  --radius-material-modal: var(--ds-radius-material-modal);
+  --radius-material-fullscreen: var(--ds-radius-material-fullscreen);
+
+  --shadow-border: var(--ds-shadow-border);
+  --shadow-small: var(--ds-shadow-small);
+  --shadow-menu: var(--ds-shadow-menu);
+
+  --font-sans: var(--ds-font-sans);
+  --font-mono: var(--ds-font-mono);
+  --font-serif: var(--ds-font-serif);
+}
+
+@layer components {
+  a {
+    color: inherit;
+    text-decoration: none;
+  }
+
+  kbd {
+    border: 0;
+  }
 }
 
 body {

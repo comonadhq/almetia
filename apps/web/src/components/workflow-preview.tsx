@@ -1,6 +1,14 @@
 "use client";
 
-import { Badge, Button, Card } from "@almetia/ui";
+import {
+  Badge,
+  Button,
+  Card,
+  Tabs,
+  TabsList,
+  TabsPanel,
+  TabsTab,
+} from "@almetia/ui";
 import {
   BookOpen,
   Brain,
@@ -34,7 +42,7 @@ function TriagePreview() {
           <Badge variant="outline">reading_status</Badge>
         </div>
 
-        <div className="rounded-xl border border-border bg-background p-4">
+        <div className="rounded-material-medium bg-background p-4">
           <div className="flex items-start justify-between gap-3">
             <div>
               <p className="font-serif text-lg font-medium text-foreground">
@@ -50,14 +58,15 @@ function TriagePreview() {
           </div>
           <div className="mt-4 flex flex-wrap items-center gap-2">
             <Button
+              type="button"
               size="sm"
               variant={promoted ? "evergreen" : "default"}
               onClick={() => setPromoted((current) => !current)}
             >
               {promoted ? (
                 <>
-                  <Check className="size-3.5" />
-                  Promoted to Second Brain
+                  <Check className="size-3.5" aria-hidden="true" />
+                  <span>Promoted to Second Brain</span>
                 </>
               ) : (
                 "Promote to Evergreen"
@@ -68,10 +77,10 @@ function TriagePreview() {
           </div>
         </div>
 
-        <div className="rounded-xl border border-border/70 bg-background/60 p-3.5 opacity-80">
+        <div className="rounded-material-medium bg-background p-3.5">
           <div className="flex items-center justify-between gap-2">
             <p className="text-sm font-medium text-foreground">
-              The Art of Doing Science and Engineering — Kindle Clippings
+              The Art of Doing Science and Engineering · Kindle Clippings
             </p>
             <Badge variant="highlight">42 highlights</Badge>
           </div>
@@ -81,7 +90,7 @@ function TriagePreview() {
         </div>
       </div>
 
-      <div className="flex flex-col justify-between rounded-xl border border-border bg-muted/40 p-4">
+      <div className="flex flex-col justify-between rounded-material-medium bg-background p-4">
         <div>
           <p className="font-mono text-xs uppercase tracking-wider text-muted-foreground">
             Why two axes matter
@@ -117,7 +126,7 @@ function ReaderPreview() {
 
   return (
     <div className="grid gap-5 md:grid-cols-[1.35fr_0.85fr]">
-      <article className="rounded-xl border border-border bg-background p-5">
+      <article className="rounded-material-medium bg-background p-5">
         <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
           <span>Clean Reader · Defuddle extraction</span>
           <Badge variant="highlight">1 Highlight</Badge>
@@ -125,7 +134,7 @@ function ReaderPreview() {
         <h4 className="mt-3 font-serif text-xl font-medium text-foreground">
           Notes on Evergreen Knowledge Systems
         </h4>
-        <p className="mt-3 font-serif text-[15px] leading-7 text-foreground/90">
+        <p className="mt-3 font-serif text-[15px] leading-7 text-foreground">
           Most read-it-later tools treat every saved link as an equal entry in
           search. Over time,{" "}
           <mark className="rounded-sm bg-highlight px-1 py-0.5 text-highlight-foreground">
@@ -137,7 +146,7 @@ function ReaderPreview() {
         </p>
       </article>
 
-      <div className="flex flex-col justify-between rounded-xl border border-border bg-muted/40 p-4">
+      <div className="flex flex-col justify-between rounded-material-medium bg-background p-4">
         <div>
           <div className="flex items-center justify-between">
             <span className="font-mono text-xs uppercase tracking-wider text-muted-foreground">
@@ -154,15 +163,18 @@ function ReaderPreview() {
         </div>
         <div className="mt-4 border-t border-border pt-3">
           <Button
+            type="button"
             size="sm"
             variant={upgraded ? "evergreen" : "default"}
             className="w-full"
             onClick={() => setUpgraded((current) => !current)}
           >
-            <Sparkles className="size-3.5" />
-            {upgraded
-              ? "Upgraded to Active Cloze Card"
-              : "Upgrade to Active Recall Card"}
+            <Sparkles className="size-3.5" aria-hidden="true" />
+            <span>
+              {upgraded
+                ? "Upgraded to Active Cloze Card"
+                : "Upgrade to Active Recall Card"}
+            </span>
           </Button>
         </div>
       </div>
@@ -178,7 +190,7 @@ function RecallPreview() {
   const scheduled = rating ? nextScheduleForRating(rating) : null;
 
   return (
-    <div className="rounded-xl border border-border bg-background p-5">
+    <div className="rounded-material-medium bg-background p-5">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <Badge variant="evergreen">Active FSRS · 0.90 retention</Badge>
@@ -201,16 +213,16 @@ function RecallPreview() {
           return revealed ? (
             <span
               key={`cloze-${segment.index}`}
-              className="mx-0.5 rounded-md bg-evergreen/15 px-2 py-0.5 font-mono text-base font-medium text-evergreen"
+              className="mx-0.5 rounded-material-small bg-evergreen-surface px-2 py-0.5 font-mono text-base font-medium text-evergreen"
             >
               {segment.answer}
             </span>
           ) : (
             <span
               key={`cloze-${segment.index}`}
-              className="mx-0.5 inline-block rounded-md border border-dashed border-primary/50 bg-primary/8 px-3 py-0.5 font-mono text-base text-primary"
+              className="mx-0.5 inline-block rounded-material-small bg-accent-surface px-3 py-0.5 font-mono text-base text-accent"
             >
-              […]
+              [...]
             </span>
           );
         })}
@@ -222,6 +234,7 @@ function RecallPreview() {
             {RECALL_RATINGS.map((option) => (
               <Button
                 key={option.rating}
+                type="button"
                 size="sm"
                 variant={rating === option.rating ? "evergreen" : "outline"}
                 onClick={() => setRating(option.rating)}
@@ -233,6 +246,7 @@ function RecallPreview() {
               </Button>
             ))}
             <Button
+              type="button"
               size="sm"
               variant="ghost"
               onClick={() => {
@@ -244,7 +258,7 @@ function RecallPreview() {
             </Button>
           </>
         ) : (
-          <Button size="sm" onClick={() => setRevealed(true)}>
+          <Button type="button" size="sm" onClick={() => setRevealed(true)}>
             Reveal Cloze Answer
           </Button>
         )}
@@ -256,9 +270,9 @@ function RecallPreview() {
 function BrainPreview() {
   return (
     <div className="grid gap-4 md:grid-cols-[1.2fr_0.9fr]">
-      <div className="space-y-3 rounded-xl border border-border bg-background p-4">
-        <div className="flex items-center gap-2 rounded-lg border border-border bg-muted/40 px-3 py-2 text-sm text-foreground">
-          <Search className="size-4 text-muted-foreground" />
+      <div className="space-y-3 rounded-material-medium bg-background p-4">
+        <div className="flex items-center gap-2 rounded-material-base bg-gray-alpha-100 px-3 py-2 text-sm text-foreground">
+          <Search className="size-4 text-muted-foreground" aria-hidden="true" />
           <span className="font-mono text-xs">
             fsrs retention passive vs active
           </span>
@@ -268,7 +282,7 @@ function BrainPreview() {
         </div>
 
         <div className="space-y-2">
-          <div className="rounded-lg border border-border/80 bg-card p-3">
+          <div className="rounded-material-base bg-gray-alpha-100 p-3">
             <div className="flex items-center justify-between text-xs">
               <span className="font-medium text-foreground">
                 Dual-track FSRS memory policy
@@ -280,10 +294,10 @@ function BrainPreview() {
               retention; promoted cloze cards schedule at 0.90.
             </p>
           </div>
-          <div className="rounded-lg border border-border/80 bg-card p-3">
+          <div className="rounded-material-base bg-gray-alpha-100 p-3">
             <div className="flex items-center justify-between text-xs">
               <span className="font-medium text-foreground">
-                Kindle Highlight — Augmenting Long-Term Memory
+                Kindle Highlight · Augmenting Long-Term Memory
               </span>
               <span className="font-mono text-evergreen">RRF 0.88</span>
             </div>
@@ -295,10 +309,10 @@ function BrainPreview() {
         </div>
       </div>
 
-      <div className="flex flex-col justify-between rounded-xl border border-border bg-muted/40 p-4 font-mono text-xs">
+      <div className="flex flex-col justify-between rounded-material-medium bg-background p-4 font-mono text-xs">
         <div>
           <div className="flex items-center gap-1.5 text-muted-foreground">
-            <Terminal className="size-3.5" />
+            <Terminal className="size-3.5" aria-hidden="true" />
             <span>MCP · Streamable HTTP</span>
           </div>
           <pre className="mt-3 overflow-x-auto leading-relaxed text-foreground">
@@ -338,13 +352,13 @@ function StageContent({ stage }: { readonly stage: WorkflowStageId }) {
 function StageIcon({ stage }: { readonly stage: WorkflowStageId }) {
   switch (stage) {
     case "triage":
-      return <Inbox className="size-4" />;
+      return <Inbox className="size-4" aria-hidden="true" />;
     case "reader":
-      return <BookOpen className="size-4" />;
+      return <BookOpen className="size-4" aria-hidden="true" />;
     case "recall":
-      return <Sparkles className="size-4" />;
+      return <Sparkles className="size-4" aria-hidden="true" />;
     case "brain":
-      return <Brain className="size-4" />;
+      return <Brain className="size-4" aria-hidden="true" />;
     default: {
       const exhaustive: never = stage;
       throw new Error(`Unhandled stage icon: ${String(exhaustive)}`);
@@ -353,46 +367,37 @@ function StageIcon({ stage }: { readonly stage: WorkflowStageId }) {
 }
 
 export function WorkflowPreview() {
-  const [activeStage, setActiveStage] = useState<WorkflowStageId>("recall");
-  const currentMeta =
-    WORKFLOW_STAGES.find((item) => item.id === activeStage) ??
-    WORKFLOW_STAGES[0];
-
   return (
-    <Card className="overflow-hidden border-border bg-card shadow-sm">
-      <div className="grid grid-cols-2 border-b border-border bg-muted/35 lg:grid-cols-4">
-        {WORKFLOW_STAGES.map((stage) => {
-          const isActive = stage.id === activeStage;
-          return (
-            <button
+    <Card className="overflow-hidden">
+      <Tabs defaultValue="recall" className="gap-0">
+        <TabsList
+          aria-label="Workflow preview stages"
+          className="grid h-auto w-full grid-cols-2 rounded-none border-0 bg-gray-alpha-100 p-1.5 lg:grid-cols-4"
+        >
+          {WORKFLOW_STAGES.map((stage) => (
+            <TabsTab
               key={stage.id}
-              type="button"
-              aria-pressed={isActive}
-              onClick={() => setActiveStage(stage.id)}
-              className={
-                isActive
-                  ? "flex items-center gap-2.5 border-b-2 border-primary bg-card px-4 py-3.5 text-left text-sm font-medium text-foreground transition-colors"
-                  : "flex items-center gap-2.5 border-b-2 border-transparent px-4 py-3.5 text-left text-sm text-muted-foreground transition-colors hover:bg-muted/50 hover:text-foreground"
-              }
+              value={stage.id}
+              className="h-10 justify-start gap-2.5 px-3"
             >
               <span className="font-mono text-xs text-muted-foreground">
                 {stage.step}
               </span>
               <StageIcon stage={stage.id} />
               <span className="truncate">{stage.label}</span>
-            </button>
-          );
-        })}
-      </div>
+            </TabsTab>
+          ))}
+        </TabsList>
 
-      <div className="p-5 sm:p-6">
-        {currentMeta ? (
-          <p className="mb-5 text-sm text-muted-foreground">
-            {currentMeta.summary}
-          </p>
-        ) : null}
-        <StageContent stage={activeStage} />
-      </div>
+        {WORKFLOW_STAGES.map((stage) => (
+          <TabsPanel key={stage.id} value={stage.id} className="p-5 sm:p-6">
+            <p className="mb-5 text-sm text-muted-foreground">
+              {stage.summary}
+            </p>
+            <StageContent stage={stage.id} />
+          </TabsPanel>
+        ))}
+      </Tabs>
     </Card>
   );
 }

@@ -1,18 +1,24 @@
 "use client";
 
-import { Button, InputOTP, InputOTPGroup, InputOTPSlot } from "@almetia/ui";
-import { type ReactNode, useId, useState } from "react";
+import {
+  Button,
+  Field,
+  FieldDescription,
+  FieldError,
+  FieldLabel,
+  OTPInput,
+  OTPInputGroup,
+  OTPInputSlot,
+} from "@almetia/ui";
+import { type ReactNode, useState } from "react";
 import {
   CODE_INPUT_LENGTH,
-  codeDigits,
   completesCode,
   sanitiseCode,
 } from "@/lib/auth/code-helpers";
 import { ResendCode } from "./resend-code";
 
 export type CodeVerdict = "retry" | "done";
-
-const DIGITS_PATTERN = "^\\d*$";
 
 export function CodeEntry({
   onVerify,
@@ -31,18 +37,12 @@ export function CodeEntry({
   readonly onEdit?: () => void;
   readonly children?: ReactNode;
 }) {
-  const fieldId = useId();
-  const hintId = `${fieldId}-hint`;
-  const errorId = `${fieldId}-error`;
   const [code, setCode] = useState("");
   const [attempt, setAttempt] = useState(0);
   const [verifying, setVerifying] = useState(false);
   const [threw, setThrew] = useState(false);
 
   const invalid = Boolean(error);
-  const describedBy = [hintId, invalid ? errorId : null]
-    .filter((part): part is string => part !== null)
-    .join(" ");
 
   async function submitCode(typed: string) {
     if (verifying || locked || typed.length !== CODE_INPUT_LENGTH) {
@@ -75,27 +75,19 @@ export function CodeEntry({
         void submitCode(code);
       }}
     >
-      <div className="flex flex-col items-center gap-2.5">
-        <label
-          htmlFor={fieldId}
-          className="text-sm font-medium text-foreground"
-        >
-          6-digit code
-        </label>
-        <InputOTP
+      <Field
+        invalid={invalid || undefined}
+        className="items-center gap-2.5 text-center"
+      >
+        <FieldLabel>6-digit code</FieldLabel>
+        <OTPInput
           key={attempt}
-          id={fieldId}
           maxLength={CODE_INPUT_LENGTH}
           value={code}
-          pattern={DIGITS_PATTERN}
-          pasteTransformer={codeDigits}
-          autoFocus={!locked && !verifying}
-          autoComplete="one-time-code"
+          pattern="digits"
           inputMode="numeric"
           disabled={locked || verifying}
-          aria-invalid={invalid ? true : undefined}
-          aria-describedby={describedBy}
-          onChange={(raw) => {
+          onValueChange={(raw) => {
             const next = sanitiseCode(raw);
             setCode(next);
             setThrew(false);
@@ -105,25 +97,21 @@ export function CodeEntry({
             }
           }}
         >
-          <InputOTPGroup invalid={invalid}>
+          <OTPInputGroup>
             {Array.from({ length: CODE_INPUT_LENGTH }, (_, index) => (
-              <InputOTPSlot key={`slot-${index}`} index={index} />
+              <OTPInputSlot key={`slot-${index}`} index={index} />
             ))}
-          </InputOTPGroup>
-        </InputOTP>
-        <p id={hintId} className="text-center text-xs text-muted-foreground">
+          </OTPInputGroup>
+        </OTPInput>
+        <FieldDescription className="text-center">
           The code is checked as soon as all six digits are entered.
-        </p>
+        </FieldDescription>
         {error ? (
-          <p
-            id={errorId}
-            role="alert"
-            className="text-center text-sm text-destructive"
-          >
+          <FieldError match className="text-center text-sm">
             {error}
-          </p>
+          </FieldError>
         ) : null}
-      </div>
+      </Field>
 
       {formError || threw ? (
         <p role="alert" className="text-center text-sm text-destructive">

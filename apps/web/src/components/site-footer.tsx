@@ -1,4 +1,4 @@
-import { AlmetiaMark } from "@almetia/ui";
+import { AlmetiaMark, ThemeSwitch } from "@almetia/ui";
 import Link from "next/link";
 import { SITE } from "@/lib/site";
 
@@ -9,16 +9,14 @@ export function SiteFooter() {
         <div className="flex items-center gap-2.5">
           <AlmetiaMark className="size-6 text-foreground" />
           <div>
-            <p className="font-serif text-base font-medium text-foreground">
-              {SITE.name}
-            </p>
+            <p className="text-sm font-semibold text-foreground">{SITE.name}</p>
             <p className="text-xs text-muted-foreground">
-              Built by Comonad · Personal reading, recall & Second Brain.
+              Built by Comonad · Personal reading, recall, and Second Brain.
             </p>
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-6 text-sm text-muted-foreground">
+        <div className="flex flex-wrap items-center gap-5 text-sm text-muted-foreground">
           <a
             href={SITE.portalUrl}
             className="transition-colors hover:text-foreground"
@@ -53,6 +51,7 @@ export function SiteFooter() {
           >
             Terms
           </Link>
+          <ThemeSwitch label="Site theme" />
         </div>
       </div>
     </footer>

@@ -9,6 +9,7 @@ import {
   CardHeader,
   CardTitle,
   EmptyState,
+  toast,
 } from "@almetia/ui";
 import { CheckCircle2, Eye, RefreshCw, Sparkles } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -45,7 +46,7 @@ function ClozePrompt({
         part.kind === "cloze" ? (
           <span
             key={`${part.kind}-${part.text}`}
-            className="rounded bg-highlight px-1.5 py-0.5 font-sans text-base font-semibold text-highlight-foreground"
+            className="rounded-material-small bg-highlight px-1.5 py-0.5 font-sans text-base font-semibold text-highlight-foreground"
           >
             {revealed ? part.text : "[...]"}
           </span>
@@ -79,9 +80,9 @@ function RecallCardView({
   return (
     <Card className="mx-auto w-full max-w-2xl">
       <CardHeader>
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <Badge variant={isActive ? "primary" : "evergreen"}>
-            <Sparkles className="size-3" />
+            <Sparkles className="size-3" aria-hidden="true" />
             <span>{card.mode.replace("_", " ")}</span>
           </Badge>
           <span className="text-xs text-muted-foreground">
@@ -91,13 +92,13 @@ function RecallCardView({
         {card.documentTitle ? (
           <CardTitle className="mt-2 text-sm font-medium text-muted-foreground">
             {card.documentTitle}
-            {card.documentAuthor ? ` — ${card.documentAuthor}` : ""}
+            {card.documentAuthor ? ` · ${card.documentAuthor}` : ""}
           </CardTitle>
         ) : null}
       </CardHeader>
 
       <CardContent className="flex flex-col gap-5">
-        <div className="rounded-lg bg-muted/50 p-6 font-serif text-xl leading-relaxed">
+        <div className="rounded-material-base bg-background p-6 font-serif text-xl leading-relaxed text-foreground">
           {card.mode === "cloze" ? (
             <ClozePrompt text={card.front} revealed={revealed} />
           ) : (
@@ -106,14 +107,19 @@ function RecallCardView({
         </div>
 
         {isActive && !revealed ? (
-          <Button variant="secondary" className="self-start" onClick={onReveal}>
-            <Eye className="size-4" />
+          <Button
+            type="button"
+            variant="secondary"
+            className="self-start"
+            onClick={onReveal}
+          >
+            <Eye className="size-4" aria-hidden="true" />
             <span>Reveal Answer</span>
           </Button>
         ) : null}
 
         {showBack && noteOrAnswer ? (
-          <div className="rounded-lg border border-border bg-card p-4 text-sm text-muted-foreground">
+          <div className="rounded-material-base bg-gray-alpha-100 p-4 text-sm text-muted-foreground">
             <p className="font-medium text-foreground">
               {isActive ? "Answer" : "Your Note"}
             </p>
@@ -122,16 +128,20 @@ function RecallCardView({
         ) : null}
 
         {showBack ? (
-          <div className="grid grid-cols-4 gap-2 pt-2">
+          <div className="grid grid-cols-2 gap-2 pt-2 sm:grid-cols-4">
             {RATINGS.map((rating) => (
               <Button
                 key={rating.value}
+                type="button"
                 variant={rating.value === 3 ? "evergreen" : "outline"}
                 disabled={submitting}
                 onClick={() => onGrade(rating.value)}
               >
                 <span>{rating.label}</span>
-                <kbd className="ml-1 rounded bg-background/40 px-1 text-[10px]">
+                <kbd
+                  aria-hidden="true"
+                  className="ml-1 rounded-sm border-0 bg-current/10 px-1.5 py-0.5 font-mono text-[10px]"
+                >
                   {rating.hint}
                 </kbd>
               </Button>
@@ -149,7 +159,6 @@ export default function DailyRecallPage() {
   const [completedCount, setCompletedCount] = useState(0);
   const [loading, setLoading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const pendingGradeRef = useRef<{
     readonly cardId: string;
     readonly rating: ReviewRating;
@@ -159,7 +168,6 @@ export default function DailyRecallPage() {
 
   const loadDeck = useCallback(async () => {
     setLoading(true);
-    setError(null);
     pendingGradeRef.current = null;
     try {
       const client = createApiClient();
@@ -167,8 +175,8 @@ export default function DailyRecallPage() {
       setCards(res.cards);
       setRevealed(false);
     } catch (err) {
-      setError(
-        err instanceof Error ? err.message : "Failed to load Daily Recall",
+      toast.error(
+        err instanceof Error ? err.message : "Failed to load Review deck.",
       );
     } finally {
       setLoading(false);
@@ -184,7 +192,6 @@ export default function DailyRecallPage() {
   async function handleGrade(rating: ReviewRating) {
     if (!current || submitting) return;
     setSubmitting(true);
-    setError(null);
     const existing = pendingGradeRef.current;
     const grade =
       existing !== null &&
@@ -206,7 +213,9 @@ export default function DailyRecallPage() {
       setRevealed(false);
       setCompletedCount((prev) => prev + 1);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Review submission failed");
+      toast.error(
+        err instanceof Error ? err.message : "Review submission failed.",
+      );
     } finally {
       setSubmitting(false);
     }
@@ -216,36 +225,28 @@ export default function DailyRecallPage() {
     <div className="flex flex-col gap-6">
       <header className="flex flex-wrap items-end justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-semibold tracking-tight">
-            Daily Recall
+          <h1 className="text-2xl font-semibold tracking-tight text-foreground">
+            Review
           </h1>
           <p className="mt-1 text-sm text-muted-foreground">
             Dual-track FSRS review across curated Evergreen Highlights and
-            active Cloze or Q&A cards.
+            active Cloze or Q&amp;A cards.
           </p>
         </div>
         <div className="flex items-center gap-2">
           <Badge variant="evergreen">{completedCount} reviewed today</Badge>
           <Button
+            type="button"
             variant="outline"
             size="sm"
             onClick={() => void loadDeck()}
             disabled={loading}
           >
-            <RefreshCw className="size-3.5" />
+            <RefreshCw className="size-3.5" aria-hidden="true" />
             <span>Reload</span>
           </Button>
         </div>
       </header>
-
-      {error ? (
-        <div
-          role="alert"
-          className="rounded-lg border border-destructive/30 bg-destructive/10 px-4 py-3 text-sm text-destructive"
-        >
-          {error}
-        </div>
-      ) : null}
 
       {current ? (
         <RecallCardView
@@ -262,7 +263,7 @@ export default function DailyRecallPage() {
           description="Zero Recall Cards are due right now. Promote a Document to Evergreen or import your Kindle highlights to grow your daily review deck."
           action={
             <div className="flex items-center gap-2 text-sm text-evergreen">
-              <CheckCircle2 className="size-4" />
+              <CheckCircle2 className="size-4" aria-hidden="true" />
               <span>FSRS schedule clear</span>
             </div>
           }

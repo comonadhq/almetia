@@ -8,8 +8,11 @@ import {
   CardHeader,
   CardTitle,
   EmptyState,
+  Field,
+  FieldLabel,
   Input,
   Textarea,
+  toast,
 } from "@almetia/ui";
 import { ArrowLeft, Highlighter, Sparkles, Sprout } from "lucide-react";
 import Link from "next/link";
@@ -30,20 +33,19 @@ export default function DocumentReaderPage() {
   const documentId = params.id;
 
   const [detail, setDetail] = useState<DocumentDetailResponse | null>(null);
-  const [error, setError] = useState<string | null>(null);
   const [highlightText, setHighlightText] = useState("");
   const [highlightNote, setHighlightNote] = useState("");
   const [submitting, setSubmitting] = useState(false);
-  const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
   const loadDocument = useCallback(async () => {
-    setError(null);
     try {
       const client = createApiClient();
       const data = await getDocumentDetail(client, documentId);
       setDetail(data);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load Document");
+      toast.error(
+        err instanceof Error ? err.message : "Failed to load Document.",
+      );
     }
   }, [documentId]);
 
@@ -53,19 +55,18 @@ export default function DocumentReaderPage() {
 
   async function handlePromoteEvergreen() {
     if (!detail) return;
-    setError(null);
     try {
       const client = createApiClient();
       const res = await triageDocument(client, {
         documentId: detail.document.id,
         brainStatus: "evergreen",
       });
-      setStatusMessage(
+      toast.success(
         `Promoted to Evergreen (${res.recallCardsEnrolled} Recall Cards enrolled).`,
       );
       await loadDocument();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Promotion failed");
+      toast.error(err instanceof Error ? err.message : "Promotion failed.");
     }
   }
 
@@ -73,7 +74,6 @@ export default function DocumentReaderPage() {
     event.preventDefault();
     if (!detail || highlightText.trim().length === 0) return;
     setSubmitting(true);
-    setError(null);
     try {
       const client = createApiClient();
       const res = await createHighlight(client, {
@@ -86,29 +86,32 @@ export default function DocumentReaderPage() {
       });
       setHighlightText("");
       setHighlightNote("");
-      setStatusMessage(
+      toast.success(
         res.recallCardCreated
-          ? "Highlight saved and enrolled in Daily Recall."
+          ? "Highlight saved and enrolled in Review."
           : "Highlight saved.",
       );
       await loadDocument();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to save Highlight");
+      toast.error(
+        err instanceof Error ? err.message : "Failed to save Highlight.",
+      );
     } finally {
       setSubmitting(false);
     }
   }
 
   async function handleUpgrade(highlightId: string, mode: "cloze" | "qa") {
-    setError(null);
     try {
       const client = createApiClient();
       const res = await upgradeRecallCard(client, { highlightId, mode });
-      setStatusMessage(
+      toast.success(
         `Created active ${res.card.mode} Recall Card: ${res.card.front.slice(0, 72)}`,
       );
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to upgrade card");
+      toast.error(
+        err instanceof Error ? err.message : "Failed to upgrade card.",
+      );
     }
   }
 
@@ -117,42 +120,28 @@ export default function DocumentReaderPage() {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <Link
           href="/"
-          className="inline-flex items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground"
+          className="inline-flex items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground hover:underline"
         >
-          <ArrowLeft className="size-4" />
-          <span>Back to Triage Queue</span>
+          <ArrowLeft className="size-4" aria-hidden="true" />
+          <span>Back to Inbox</span>
         </Link>
         {detail && detail.document.brainStatus !== "evergreen" ? (
           <Button
+            type="button"
             size="sm"
             variant="evergreen"
             onClick={() => void handlePromoteEvergreen()}
           >
-            <Sprout className="size-4" />
+            <Sprout className="size-4" aria-hidden="true" />
             <span>Keep in Second Brain</span>
           </Button>
         ) : null}
       </div>
 
-      {error ? (
-        <div
-          role="alert"
-          className="rounded-lg border border-destructive/30 bg-destructive/10 px-4 py-3 text-sm text-destructive"
-        >
-          {error}
-        </div>
-      ) : null}
-
-      {statusMessage ? (
-        <div className="rounded-lg border border-evergreen/30 bg-evergreen/10 px-4 py-2.5 text-sm text-evergreen">
-          {statusMessage}
-        </div>
-      ) : null}
-
       {detail ? (
         <div className="grid gap-8 lg:grid-cols-[minmax(0,1fr)_320px]">
           <article className="min-w-0">
-            <header className="border-b border-border pb-5">
+            <header className="border-b border-gray-alpha-100 pb-5">
               <div className="flex flex-wrap items-center gap-2">
                 <Badge
                   variant={
@@ -166,7 +155,7 @@ export default function DocumentReaderPage() {
                 <Badge variant="outline">{detail.document.readingStatus}</Badge>
                 <Badge variant="outline">{detail.document.kind}</Badge>
               </div>
-              <h1 className="mt-3 font-serif text-3xl leading-tight font-semibold tracking-tight">
+              <h1 className="mt-3 font-serif text-3xl leading-tight font-semibold tracking-tight text-foreground">
                 {detail.document.title}
               </h1>
               {detail.document.author ? (
@@ -176,7 +165,7 @@ export default function DocumentReaderPage() {
               ) : null}
             </header>
 
-            <div className="mt-6 max-w-prose space-y-4 font-serif text-lg leading-relaxed text-foreground/95">
+            <div className="mt-6 max-w-prose space-y-4 font-serif text-lg leading-relaxed text-foreground">
               {detail.snapshot ? (
                 detail.snapshot.markdownContent
                   .split(/\n{2,}/)
@@ -199,28 +188,35 @@ export default function DocumentReaderPage() {
             <Card>
               <CardHeader>
                 <CardTitle className="flex items-center gap-2 text-sm">
-                  <Highlighter className="size-4 text-primary" />
+                  <Highlighter
+                    className="size-4 text-foreground"
+                    aria-hidden="true"
+                  />
                   <span>Capture Highlight</span>
                 </CardTitle>
               </CardHeader>
               <CardContent>
                 <form
-                  onSubmit={handleAddHighlight}
-                  className="flex flex-col gap-2.5"
+                  onSubmit={(event) => void handleAddHighlight(event)}
+                  className="flex flex-col gap-3"
                 >
-                  <Textarea
-                    required
-                    value={highlightText}
-                    onChange={(event) => setHighlightText(event.target.value)}
-                    placeholder="Paste or type a passage worth keeping..."
-                    aria-label="Highlight passage"
-                  />
-                  <Input
-                    value={highlightNote}
-                    onChange={(event) => setHighlightNote(event.target.value)}
-                    placeholder="Optional reflection note"
-                    aria-label="Reflection note"
-                  />
+                  <Field>
+                    <FieldLabel>Highlight passage</FieldLabel>
+                    <Textarea
+                      required
+                      value={highlightText}
+                      onValueChange={setHighlightText}
+                      placeholder="Paste or type a passage worth keeping..."
+                    />
+                  </Field>
+                  <Field>
+                    <FieldLabel>Reflection note</FieldLabel>
+                    <Input
+                      value={highlightNote}
+                      onValueChange={setHighlightNote}
+                      placeholder="Optional reflection note"
+                    />
+                  </Field>
                   <Button type="submit" size="sm" disabled={submitting}>
                     {submitting ? "Saving..." : "Save Highlight"}
                   </Button>
@@ -235,7 +231,7 @@ export default function DocumentReaderPage() {
               {detail.highlights.map((hl) => (
                 <Card key={hl.id}>
                   <CardContent className="flex flex-col gap-2.5 pt-4">
-                    <blockquote className="border-l-2 border-primary/50 bg-highlight/60 px-3 py-2 text-sm text-highlight-foreground">
+                    <blockquote className="rounded-material-small border-l-2 border-accent bg-highlight px-3 py-2 text-sm text-highlight-foreground">
                       {hl.text}
                     </blockquote>
                     {hl.note ? (
@@ -243,19 +239,21 @@ export default function DocumentReaderPage() {
                     ) : null}
                     <div className="flex flex-wrap gap-1.5">
                       <Button
+                        type="button"
                         size="sm"
                         variant="outline"
                         onClick={() => void handleUpgrade(hl.id, "cloze")}
                       >
-                        <Sparkles className="size-3" />
+                        <Sparkles className="size-3" aria-hidden="true" />
                         <span>Make Cloze</span>
                       </Button>
                       <Button
+                        type="button"
                         size="sm"
                         variant="ghost"
                         onClick={() => void handleUpgrade(hl.id, "qa")}
                       >
-                        <span>Make Q&A</span>
+                        <span>Make Q&amp;A</span>
                       </Button>
                     </div>
                   </CardContent>

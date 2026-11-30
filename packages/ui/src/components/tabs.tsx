@@ -28,7 +28,7 @@ export function TabsList({
   return (
     <SdkTabsList
       className={partClass(
-        "inline-flex h-9 w-fit items-center gap-1 rounded-lg bg-muted p-1 text-muted-foreground",
+        "inline-flex h-9 w-fit max-w-full items-center gap-1 overflow-x-auto rounded-material-base border-0 bg-gray-alpha-100 p-1 text-muted-foreground",
         className,
       )}
       {...props}
@@ -43,7 +43,7 @@ export function TabsTab({
   return (
     <SdkTabsTab
       className={partClass(
-        "inline-flex h-7 items-center justify-center gap-1.5 rounded-md px-3 text-sm font-medium whitespace-nowrap text-muted-foreground transition-colors outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring data-[selected]:bg-background data-[selected]:text-foreground data-[selected]:shadow-xs",
+        "m-0 inline-flex h-7 cursor-pointer items-center justify-center gap-1.5 rounded-material-small border-0 bg-transparent px-3 text-sm font-medium whitespace-nowrap text-muted-foreground transition-colors outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring data-selected:border-0 data-selected:bg-background data-selected:text-foreground data-selected:shadow-small dark:data-selected:bg-gray-alpha-200",
         className,
       )}
       {...props}

@@ -1,6 +1,13 @@
 "use client";
 
 import {
+  AlertDialog,
+  AlertDialogBackdrop,
+  AlertDialogClose,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogTitle,
+  AlertDialogTrigger,
   Badge,
   Button,
   Card,
@@ -8,12 +15,18 @@ import {
   CardDescription,
   CardHeader,
   CardTitle,
+  Field,
+  FieldLabel,
   Input,
+  SegmentedControl,
+  SegmentedControlIndicator,
+  SegmentedControlItem,
   Tabs,
   TabsList,
   TabsPanel,
   TabsTab,
   Textarea,
+  toast,
 } from "@almetia/ui";
 import {
   BookMarked,
@@ -30,13 +43,13 @@ import {
   createApiClient,
   fetchSpaceMe,
   formatSpaceInboxAddress,
+  type ImportSummaryResponse,
   importAppleBooks,
   importKindleClippings,
   importKobo,
   importNewsletter,
   importReadwise,
   rotateSpaceInboxSlug,
-  type ImportSummaryResponse,
 } from "@/lib/api";
 
 interface ImportCallbacks {
@@ -51,7 +64,7 @@ function JsonSourceForm({
   title,
   description,
   placeholder,
-  ariaLabel,
+  fieldLabel,
   submitLabel,
   onSubmitPayload,
   callbacks,
@@ -59,7 +72,7 @@ function JsonSourceForm({
   readonly title: string;
   readonly description: string;
   readonly placeholder: string;
-  readonly ariaLabel: string;
+  readonly fieldLabel: string;
   readonly submitLabel: string;
   readonly onSubmitPayload: (
     payload: unknown,
@@ -77,7 +90,7 @@ function JsonSourceForm({
       callbacks.onDone(result);
     } catch (err) {
       callbacks.onError(
-        err instanceof Error ? err.message : "Source import failed",
+        err instanceof Error ? err.message : "Source import failed.",
       );
     } finally {
       callbacks.onFinish();
@@ -91,15 +104,20 @@ function JsonSourceForm({
         <CardDescription>{description}</CardDescription>
       </CardHeader>
       <CardContent>
-        <form onSubmit={handleSubmit} className="flex flex-col gap-3">
-          <Textarea
-            required
-            value={text}
-            onChange={(event) => setText(event.target.value)}
-            placeholder={placeholder}
-            aria-label={ariaLabel}
-            className="min-h-48 font-mono text-xs"
-          />
+        <form
+          onSubmit={(event) => void handleSubmit(event)}
+          className="flex flex-col gap-3"
+        >
+          <Field>
+            <FieldLabel>{fieldLabel}</FieldLabel>
+            <Textarea
+              required
+              value={text}
+              onValueChange={setText}
+              placeholder={placeholder}
+              className="min-h-48 font-mono text-xs"
+            />
+          </Field>
           <Button
             type="submit"
             disabled={callbacks.busy}
@@ -117,17 +135,14 @@ function SpaceInboxAddressBox({
   inboxAddress,
   loading,
   rotating,
-  rotateError,
   onRotate,
 }: {
   readonly inboxAddress: string | null;
   readonly loading: boolean;
   readonly rotating: boolean;
-  readonly rotateError: string | null;
   readonly onRotate: () => Promise<void>;
 }) {
   const [copied, setCopied] = useState(false);
-  const [confirmingRotate, setConfirmingRotate] = useState(false);
 
   useEffect(() => {
     if (!copied) return;
@@ -140,19 +155,15 @@ function SpaceInboxAddressBox({
     try {
       await navigator.clipboard.writeText(inboxAddress);
       setCopied(true);
+      toast.success("Inbox address copied.");
     } catch {
       setCopied(false);
+      toast.error("Could not copy inbox address.");
     }
   }
 
-  async function handleConfirmRotate() {
-    await onRotate();
-    setConfirmingRotate(false);
-    setCopied(false);
-  }
-
   return (
-    <div className="mb-5 flex flex-col gap-3 rounded-lg border border-border bg-muted/40 px-4 py-3">
+    <div className="mb-5 flex flex-col gap-3 rounded-material-base bg-background px-4 py-3">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0">
           <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
@@ -171,69 +182,55 @@ function SpaceInboxAddressBox({
             variant="outline"
             size="sm"
             disabled={!inboxAddress || rotating}
-            onClick={handleCopy}
+            onClick={() => void handleCopy()}
           >
             {copied ? (
               <>
-                <Check className="size-3.5" />
+                <Check className="size-3.5" aria-hidden="true" />
                 <span>Copied</span>
               </>
             ) : (
               <>
-                <Copy className="size-3.5" />
+                <Copy className="size-3.5" aria-hidden="true" />
                 <span>Copy address</span>
               </>
             )}
           </Button>
-          {confirmingRotate ? null : (
-            <Button
-              type="button"
+          <AlertDialog>
+            <AlertDialogTrigger
               variant="ghost"
               size="sm"
               disabled={!inboxAddress || rotating}
-              onClick={() => setConfirmingRotate(true)}
             >
-              <RefreshCw className="size-3.5" />
+              <RefreshCw className="size-3.5" aria-hidden="true" />
               <span>Rotate address</span>
-            </Button>
-          )}
+            </AlertDialogTrigger>
+            <AlertDialogBackdrop />
+            <AlertDialogContent>
+              <AlertDialogTitle>Rotate inbox address?</AlertDialogTitle>
+              <AlertDialogDescription>
+                Rotating replaces your current newsletter address immediately so
+                senders using the old address stop reaching your Inbox.
+              </AlertDialogDescription>
+              <div className="flex justify-end gap-2">
+                <AlertDialogClose variant="outline">Cancel</AlertDialogClose>
+                <AlertDialogClose
+                  variant="destructive"
+                  value="confirm"
+                  data-agent-confirm="Rotates the personal newsletter inbox address immediately"
+                  disabled={rotating}
+                  onClick={() => {
+                    void onRotate();
+                    setCopied(false);
+                  }}
+                >
+                  {rotating ? "Rotating..." : "Replace address"}
+                </AlertDialogClose>
+              </div>
+            </AlertDialogContent>
+          </AlertDialog>
         </div>
       </div>
-
-      {confirmingRotate ? (
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/70 pt-2.5 text-xs">
-          <span className="text-muted-foreground">
-            Rotating invalidates the current address immediately so spam stops
-            reaching your inbox.
-          </span>
-          <div className="flex items-center gap-2">
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              disabled={rotating}
-              onClick={() => setConfirmingRotate(false)}
-            >
-              Cancel
-            </Button>
-            <Button
-              type="button"
-              variant="destructive"
-              size="sm"
-              disabled={rotating}
-              onClick={() => void handleConfirmRotate()}
-            >
-              {rotating ? "Rotating..." : "Confirm rotate"}
-            </Button>
-          </div>
-        </div>
-      ) : null}
-
-      {rotateError ? (
-        <p role="alert" className="text-xs text-destructive">
-          {rotateError}
-        </p>
-      ) : null}
     </div>
   );
 }
@@ -246,7 +243,6 @@ function NewsletterImportForm({
   const [inboxAddress, setInboxAddress] = useState<string | null>(null);
   const [loadingAddress, setLoadingAddress] = useState(true);
   const [rotatingAddress, setRotatingAddress] = useState(false);
-  const [rotateError, setRotateError] = useState<string | null>(null);
   const [from, setFrom] = useState("");
   const [subject, setSubject] = useState("");
   const [body, setBody] = useState("");
@@ -277,13 +273,13 @@ function NewsletterImportForm({
 
   async function handleRotateAddress() {
     setRotatingAddress(true);
-    setRotateError(null);
     try {
       const rotated = await rotateSpaceInboxSlug(createApiClient());
       setInboxAddress(formatSpaceInboxAddress(rotated.inboxSlug));
+      toast.success("Newsletter inbox address rotated.");
     } catch (err) {
-      setRotateError(
-        err instanceof Error ? err.message : "Could not rotate inbox address",
+      toast.error(
+        err instanceof Error ? err.message : "Could not rotate inbox address.",
       );
     } finally {
       setRotatingAddress(false);
@@ -304,7 +300,7 @@ function NewsletterImportForm({
       callbacks.onDone(result);
     } catch (err) {
       callbacks.onError(
-        err instanceof Error ? err.message : "Newsletter import failed",
+        err instanceof Error ? err.message : "Newsletter import failed.",
       );
     } finally {
       callbacks.onFinish();
@@ -318,7 +314,7 @@ function NewsletterImportForm({
         <CardDescription>
           Subscribe with or forward newsletters to your personal{" "}
           <code>inbox.almetia.com</code> address, or paste an HTML issue below.
-          Issues arrive in your Triage Inbox without auto-enrolling recall.
+          Issues arrive in your Inbox without auto-enrolling recall.
         </CardDescription>
       </CardHeader>
       <CardContent>
@@ -326,32 +322,40 @@ function NewsletterImportForm({
           inboxAddress={inboxAddress}
           loading={loadingAddress}
           rotating={rotatingAddress}
-          rotateError={rotateError}
           onRotate={handleRotateAddress}
         />
-        <form onSubmit={handleSubmit} className="flex flex-col gap-3">
-          <Input
-            required
-            value={from}
-            onChange={(event) => setFrom(event.target.value)}
-            placeholder='Sender (for example: "Stratechery <ben@stratechery.com>")'
-            aria-label="Newsletter sender"
-          />
-          <Input
-            required
-            value={subject}
-            onChange={(event) => setSubject(event.target.value)}
-            placeholder="Issue subject"
-            aria-label="Newsletter subject"
-          />
-          <Textarea
-            required
-            value={body}
-            onChange={(event) => setBody(event.target.value)}
-            placeholder="Paste newsletter HTML or plain text..."
-            aria-label="Newsletter content"
-            className="min-h-40 font-mono text-xs"
-          />
+        <form
+          onSubmit={(event) => void handleSubmit(event)}
+          className="flex flex-col gap-3"
+        >
+          <Field>
+            <FieldLabel>Newsletter sender</FieldLabel>
+            <Input
+              required
+              value={from}
+              onValueChange={setFrom}
+              placeholder="Stratechery <ben@stratechery.com>"
+            />
+          </Field>
+          <Field>
+            <FieldLabel>Newsletter subject</FieldLabel>
+            <Input
+              required
+              value={subject}
+              onValueChange={setSubject}
+              placeholder="Issue subject"
+            />
+          </Field>
+          <Field>
+            <FieldLabel>Newsletter content</FieldLabel>
+            <Textarea
+              required
+              value={body}
+              onValueChange={setBody}
+              placeholder="Paste newsletter HTML or plain text..."
+              className="min-h-40 font-mono text-xs"
+            />
+          </Field>
           <Button
             type="submit"
             disabled={callbacks.busy}
@@ -372,18 +376,21 @@ export default function ImportSourcesPage() {
   const [readwiseText, setReadwiseText] = useState("");
   const [clippingsText, setClippingsText] = useState("");
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const [summary, setSummary] = useState<ImportSummaryResponse | null>(null);
 
   const callbacks: ImportCallbacks = {
     busy,
     onStart: () => {
       setBusy(true);
-      setError(null);
       setSummary(null);
     },
-    onDone: (result) => setSummary(result),
-    onError: (message) => setError(message),
+    onDone: (result) => {
+      setSummary(result);
+      toast.success(
+        `Imported ${result.documentsCreated} Documents and ${result.highlightsCreated} Highlights.`,
+      );
+    },
+    onError: (message) => toast.error(message),
     onFinish: () => setBusy(false),
   };
 
@@ -401,7 +408,7 @@ export default function ImportSourcesPage() {
       callbacks.onDone(result);
     } catch (err) {
       callbacks.onError(
-        err instanceof Error ? err.message : "Readwise import failed",
+        err instanceof Error ? err.message : "Readwise import failed.",
       );
     } finally {
       callbacks.onFinish();
@@ -417,7 +424,7 @@ export default function ImportSourcesPage() {
       callbacks.onDone(result);
     } catch (err) {
       callbacks.onError(
-        err instanceof Error ? err.message : "Kindle import failed",
+        err instanceof Error ? err.message : "Kindle import failed.",
       );
     } finally {
       callbacks.onFinish();
@@ -427,23 +434,14 @@ export default function ImportSourcesPage() {
   return (
     <div className="flex flex-col gap-6">
       <header>
-        <h1 className="text-2xl font-semibold tracking-tight">
-          Import Sources
+        <h1 className="text-2xl font-semibold tracking-tight text-foreground">
+          Import
         </h1>
         <p className="mt-1 text-sm text-muted-foreground">
           Bring Readwise, Kindle, Apple Books, Kobo, and newsletters into
           Almetia. Re-importing is idempotent with zero duplicate Highlights.
         </p>
       </header>
-
-      {error ? (
-        <div
-          role="alert"
-          className="rounded-lg border border-destructive/30 bg-destructive/10 px-4 py-3 text-sm text-destructive"
-        >
-          {error}
-        </div>
-      ) : null}
 
       {summary ? (
         <Card>
@@ -459,25 +457,25 @@ export default function ImportSourcesPage() {
       ) : null}
 
       <Tabs defaultValue="readwise">
-        <TabsList>
+        <TabsList aria-label="Import source tabs">
           <TabsTab value="readwise">
-            <Upload className="size-3.5" />
+            <Upload className="size-3.5" aria-hidden="true" />
             <span>Readwise</span>
           </TabsTab>
           <TabsTab value="kindle">
-            <BookOpen className="size-3.5" />
+            <BookOpen className="size-3.5" aria-hidden="true" />
             <span>Kindle</span>
           </TabsTab>
           <TabsTab value="apple-books">
-            <BookMarked className="size-3.5" />
+            <BookMarked className="size-3.5" aria-hidden="true" />
             <span>Apple Books</span>
           </TabsTab>
           <TabsTab value="kobo">
-            <Tablet className="size-3.5" />
+            <Tablet className="size-3.5" aria-hidden="true" />
             <span>Kobo</span>
           </TabsTab>
           <TabsTab value="newsletter">
-            <Mail className="size-3.5" />
+            <Mail className="size-3.5" aria-hidden="true" />
             <span>Newsletter</span>
           </TabsTab>
         </TabsList>
@@ -492,30 +490,43 @@ export default function ImportSourcesPage() {
             </CardHeader>
             <CardContent>
               <form
-                onSubmit={handleReadwiseSubmit}
+                onSubmit={(event) => void handleReadwiseSubmit(event)}
                 className="flex flex-col gap-3"
               >
-                <div className="flex flex-wrap gap-2">
-                  {(["v2_json", "csv", "reader_v3"] as const).map((fmt) => (
-                    <Button
-                      key={fmt}
-                      type="button"
-                      size="sm"
-                      variant={readwiseFormat === fmt ? "default" : "outline"}
-                      onClick={() => setReadwiseFormat(fmt)}
-                    >
-                      {fmt}
-                    </Button>
-                  ))}
-                </div>
-                <Textarea
-                  required
-                  value={readwiseText}
-                  onChange={(event) => setReadwiseText(event.target.value)}
-                  placeholder="Paste Readwise JSON or CSV..."
-                  aria-label="Readwise export payload"
-                  className="min-h-48 font-mono text-xs"
-                />
+                <Field>
+                  <FieldLabel>Export format</FieldLabel>
+                  <SegmentedControl
+                    value={readwiseFormat}
+                    onValueChange={(next) => {
+                      if (
+                        next === "v2_json" ||
+                        next === "csv" ||
+                        next === "reader_v3"
+                      ) {
+                        setReadwiseFormat(next);
+                      }
+                    }}
+                  >
+                    <SegmentedControlIndicator />
+                    <SegmentedControlItem value="v2_json">
+                      v2 JSON
+                    </SegmentedControlItem>
+                    <SegmentedControlItem value="csv">CSV</SegmentedControlItem>
+                    <SegmentedControlItem value="reader_v3">
+                      Reader v3
+                    </SegmentedControlItem>
+                  </SegmentedControl>
+                </Field>
+                <Field>
+                  <FieldLabel>Readwise export payload</FieldLabel>
+                  <Textarea
+                    required
+                    value={readwiseText}
+                    onValueChange={setReadwiseText}
+                    placeholder="Paste Readwise JSON or CSV..."
+                    className="min-h-48 font-mono text-xs"
+                  />
+                </Field>
                 <Button type="submit" disabled={busy} className="self-start">
                   {busy ? "Importing..." : "Import Readwise Archive"}
                 </Button>
@@ -537,17 +548,19 @@ export default function ImportSourcesPage() {
             </CardHeader>
             <CardContent>
               <form
-                onSubmit={handleKindleSubmit}
+                onSubmit={(event) => void handleKindleSubmit(event)}
                 className="flex flex-col gap-3"
               >
-                <Textarea
-                  required
-                  value={clippingsText}
-                  onChange={(event) => setClippingsText(event.target.value)}
-                  placeholder="Paste My Clippings.txt contents..."
-                  aria-label="Kindle My Clippings text"
-                  className="min-h-48 font-mono text-xs"
-                />
+                <Field>
+                  <FieldLabel>Kindle My Clippings text</FieldLabel>
+                  <Textarea
+                    required
+                    value={clippingsText}
+                    onValueChange={setClippingsText}
+                    placeholder="Paste My Clippings.txt contents..."
+                    className="min-h-48 font-mono text-xs"
+                  />
+                </Field>
                 <Button type="submit" disabled={busy} className="self-start">
                   {busy ? "Importing..." : "Import Kindle Clippings"}
                 </Button>
@@ -561,7 +574,7 @@ export default function ImportSourcesPage() {
             title="Apple Books Annotations JSON"
             description="Paste extracted Apple Books annotations JSON ({ annotations: [...] }) from macOS Books SQLite."
             placeholder='{"annotations":[{"assetId":"...","title":"...","selectedText":"..."}]}'
-            ariaLabel="Apple Books annotations JSON"
+            fieldLabel="Apple Books annotations JSON"
             submitLabel="Import Apple Books"
             onSubmitPayload={(payload) =>
               importAppleBooks(createApiClient(), payload)
@@ -575,7 +588,7 @@ export default function ImportSourcesPage() {
             title="Kobo Reader Bookmarks JSON"
             description="Paste extracted Kobo bookmarks JSON ({ bookmarks: [...] }) from KoboReader.sqlite."
             placeholder='{"bookmarks":[{"volumeId":"...","title":"...","text":"..."}]}'
-            ariaLabel="Kobo bookmarks JSON"
+            fieldLabel="Kobo bookmarks JSON"
             submitLabel="Import Kobo"
             onSubmitPayload={(payload) =>
               importKobo(createApiClient(), payload)

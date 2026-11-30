@@ -1,3 +1,4 @@
+import { GEIST_TOKENS } from "@almetia/ui/tokens";
 import {
   clipPageAndOptionalHighlight,
   type ExtensionConfig,
@@ -53,11 +54,11 @@ async function clipFromBackground(
 ): Promise<void> {
   const config = await readStoredConfig();
   if (config === null) {
-    await flashBadge(tab.id, "KEY", "#B45309");
+    await flashBadge(tab.id, "KEY", GEIST_TOKENS.badgeColors.warn);
     return;
   }
   if (tab.url === undefined) {
-    await flashBadge(tab.id, "ERR", "#9F1239");
+    await flashBadge(tab.id, "ERR", GEIST_TOKENS.badgeColors.error);
     return;
   }
 
@@ -67,9 +68,9 @@ async function clipFromBackground(
       title: tab.title,
       selectionText,
     });
-    await flashBadge(tab.id, "OK", "#166534");
+    await flashBadge(tab.id, "OK", GEIST_TOKENS.badgeColors.ok);
   } catch {
-    await flashBadge(tab.id, "ERR", "#9F1239");
+    await flashBadge(tab.id, "ERR", GEIST_TOKENS.badgeColors.error);
   }
 }
 
