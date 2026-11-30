@@ -307,6 +307,9 @@ describe("pilot-m2 B07 Portal M2 end-to-end journey", () => {
 
     const todayRecall = await fetchDailyRecall(client, 5);
     expect(todayRecall.cards.length).toBeGreaterThanOrEqual(1);
+    expect(todayRecall.totalDue).toBeGreaterThanOrEqual(
+      todayRecall.cards.length,
+    );
 
     const scopedSearch = await searchBrain(client, {
       query: "practical craft",

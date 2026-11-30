@@ -523,4 +523,45 @@ describe("B07 portal M2 regression guards", () => {
       within(switchedDialog).getByRole("textbox", { name: "Passage text" }),
     ).toHaveProperty("value", hlB.text);
   });
+
+  test("Today displays the true totalDue count when more than 5 Recall Cards are due", async () => {
+    const previewCards = Array.from({ length: 5 }, (_, idx) => ({
+      id: `50000000-0000-4000-8000-${String(idx + 1).padStart(12, "0")}`,
+      mode: "passive_resurface" as const,
+      front: `Due card ${String(idx + 1)}`,
+      back: null,
+      dueAt: "2026-11-30T09:00:00.000Z",
+      reps: 1,
+      lapses: 0,
+      stability: 2,
+      difficulty: 5,
+      state: 2,
+      highlightId: null,
+      highlightNote: null,
+      documentId: null,
+      documentTitle: null,
+      documentAuthor: null,
+    }));
+
+    installFetchMock((url) => {
+      if (url.includes("/trpc/recall.dailyGet")) {
+        return trpcOk({ cards: previewCards, totalDue: 6 });
+      }
+      if (url.includes("/trpc/highlights.list")) {
+        return trpcOk({ highlights: [] });
+      }
+      if (url.includes("/trpc/projects.list")) {
+        return trpcOk({ projects: [] });
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+
+    const { default: TodayPage } = await import("../app/(portal)/page");
+    render(<TodayPage />);
+
+    await waitFor(() => {
+      expect(screen.getByText("6 due")).toBeTruthy();
+      expect(screen.getByText("6 cards ready for review")).toBeTruthy();
+    });
+  });
 });

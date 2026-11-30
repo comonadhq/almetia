@@ -42,6 +42,16 @@ type SectionState<T> =
   | { readonly kind: "ready"; readonly data: readonly T[] }
   | { readonly kind: "error"; readonly message: string };
 
+interface TodayRecallData {
+  readonly cards: readonly RecallCardItem[];
+  readonly totalDue: number;
+}
+
+type RecallSectionState =
+  | { readonly kind: "loading" }
+  | { readonly kind: "ready"; readonly data: TodayRecallData }
+  | { readonly kind: "error"; readonly message: string };
+
 function SectionErrorCard({
   sectionLabel,
   message,
@@ -79,7 +89,7 @@ function DueRecallSection({
   state,
   onRetry,
 }: {
-  readonly state: SectionState<RecallCardItem>;
+  readonly state: RecallSectionState;
   readonly onRetry: () => void;
 }) {
   return (
@@ -96,8 +106,8 @@ function DueRecallSection({
             Due for Review
           </h2>
           {state.kind === "ready" ? (
-            <Badge variant={state.data.length > 0 ? "evergreen" : "default"}>
-              {state.data.length} due
+            <Badge variant={state.data.totalDue > 0 ? "evergreen" : "default"}>
+              {state.data.totalDue} due
             </Badge>
           ) : null}
         </div>
@@ -122,7 +132,7 @@ function DueRecallSection({
             Checking your daily review queue...
           </CardContent>
         </Card>
-      ) : state.data.length === 0 ? (
+      ) : state.data.totalDue === 0 ? (
         <Card>
           <CardContent className="flex flex-wrap items-center justify-between gap-4 pt-5">
             <div>
@@ -153,9 +163,9 @@ function DueRecallSection({
                   aria-hidden="true"
                 />
                 <span>
-                  {state.data.length === 1
+                  {state.data.totalDue === 1
                     ? "1 card ready for review"
-                    : `${state.data.length} cards ready for review`}
+                    : `${state.data.totalDue} cards ready for review`}
                 </span>
               </CardTitle>
               <Link
@@ -167,14 +177,14 @@ function DueRecallSection({
             </div>
           </CardHeader>
           <CardContent className="flex flex-col gap-2">
-            {state.data[0] !== undefined ? (
+            {state.data.cards[0] !== undefined ? (
               <blockquote className="rounded-material-small border-l-2 border-evergreen bg-highlight px-3 py-2 text-sm leading-relaxed text-highlight-foreground">
-                {state.data[0].front}
+                {state.data.cards[0].front}
               </blockquote>
             ) : null}
-            {state.data[0]?.documentTitle ? (
+            {state.data.cards[0]?.documentTitle ? (
               <p className="text-xs text-muted-foreground">
-                From {state.data[0].documentTitle}
+                From {state.data.cards[0].documentTitle}
               </p>
             ) : null}
           </CardContent>
@@ -401,7 +411,7 @@ function ActiveProjectsSection({
 }
 
 export default function TodayPage() {
-  const [recallState, setRecallState] = useState<SectionState<RecallCardItem>>({
+  const [recallState, setRecallState] = useState<RecallSectionState>({
     kind: "loading",
   });
   const [highlightsState, setHighlightsState] = useState<
@@ -423,7 +433,13 @@ export default function TodayPage() {
       const client = createApiClient();
       const res = await fetchDailyRecall(client, 5);
       if (mountedRef.current && seq === recallSeqRef.current) {
-        setRecallState({ kind: "ready", data: res.cards });
+        setRecallState({
+          kind: "ready",
+          data: {
+            cards: res.cards,
+            totalDue: res.totalDue ?? res.cards.length,
+          },
+        });
       }
     } catch (err) {
       if (mountedRef.current && seq === recallSeqRef.current) {

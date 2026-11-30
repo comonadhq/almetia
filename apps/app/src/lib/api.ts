@@ -292,6 +292,7 @@ export type RecallCardItem = z.infer<typeof RecallCardItemSchema>;
 
 export const RecallQueueResponseSchema = z.object({
   cards: z.array(RecallCardItemSchema),
+  totalDue: z.number().int().nonnegative().optional(),
 });
 export type RecallQueueResponse = z.infer<typeof RecallQueueResponseSchema>;
 

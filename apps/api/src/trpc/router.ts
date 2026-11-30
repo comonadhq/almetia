@@ -2006,7 +2006,7 @@ export const appRouter = createTRPCRouter({
             message: "Daily recall query failed",
           });
         }
-        return { cards: result.value };
+        return result.value;
       }),
 
     submitReview: scopedProcedure("recall:write")
