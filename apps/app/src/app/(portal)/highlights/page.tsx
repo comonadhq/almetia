@@ -704,6 +704,12 @@ export default function HighlightsPage() {
     createLatestRequestGuard<string>("all:all"),
   );
   const editLookupSeqRef = useRef(0);
+  const consumedEditParamRef = useRef<string | null>(null);
+  const visibleHighlightsRef = useRef<readonly HighlightItem[]>([]);
+  visibleHighlightsRef.current = selectViewItems(
+    loadedHighlights,
+    activeViewKey,
+  );
 
   useEffect(() => {
     return () => {
@@ -778,53 +784,61 @@ export default function HighlightsPage() {
     };
   }, []);
 
-  const openEditById = useCallback(
-    async (highlightId: string) => {
-      const seq = ++editLookupSeqRef.current;
-      const inCurrent = selectViewItems(loadedHighlights, activeViewKey).find(
-        (item) => item.id === highlightId,
-      );
-      if (inCurrent !== undefined && inCurrent.documentId === null) {
-        setEditingHighlight(inCurrent);
-        setEditDialogOpen(true);
+  const openEditById = useCallback(async (highlightId: string) => {
+    const seq = ++editLookupSeqRef.current;
+    const inCurrent = visibleHighlightsRef.current.find(
+      (item) => item.id === highlightId,
+    );
+    if (inCurrent !== undefined && inCurrent.documentId === null) {
+      setEditingHighlight(inCurrent);
+      setEditDialogOpen(true);
+      return;
+    }
+    try {
+      const client = createApiClient();
+      const res = await listHighlights(client, {
+        highlightId,
+        origin: "standalone",
+        limit: 1,
+      });
+      if (seq !== editLookupSeqRef.current) {
         return;
       }
-      try {
-        const client = createApiClient();
-        const res = await listHighlights(client, {
-          highlightId,
-          origin: "standalone",
-          limit: 1,
-        });
-        if (seq !== editLookupSeqRef.current) {
-          return;
-        }
-        const match = res.highlights.find(
-          (item) => item.id === highlightId && item.documentId === null,
-        );
-        if (match !== undefined) {
-          setEditingHighlight(match);
-          setEditDialogOpen(true);
-        } else {
-          toast.error("Stored Highlight could not be found.");
-        }
-      } catch (err) {
-        if (seq !== editLookupSeqRef.current) {
-          return;
-        }
-        toast.error(
-          err instanceof Error
-            ? err.message
-            : "Could not load stored Highlight.",
-        );
+      const match = res.highlights.find(
+        (item) => item.id === highlightId && item.documentId === null,
+      );
+      if (match !== undefined) {
+        setEditingHighlight(match);
+        setEditDialogOpen(true);
+      } else {
+        toast.error("Stored Highlight could not be found.");
       }
-    },
-    [activeViewKey, loadedHighlights],
-  );
+    } catch (err) {
+      if (seq !== editLookupSeqRef.current) {
+        return;
+      }
+      toast.error(
+        err instanceof Error ? err.message : "Could not load stored Highlight.",
+      );
+    }
+  }, []);
 
   useEffect(() => {
-    const editParam = new URLSearchParams(window.location.search).get("edit");
-    if (editParam !== null && editParam.length > 0) {
+    const params = new URLSearchParams(window.location.search);
+    const editParam = params.get("edit");
+    if (
+      editParam !== null &&
+      editParam.length > 0 &&
+      consumedEditParamRef.current !== editParam
+    ) {
+      consumedEditParamRef.current = editParam;
+      params.delete("edit");
+      const nextSearch = params.toString();
+      const nextUrl =
+        nextSearch.length > 0
+          ? `${window.location.pathname}?${nextSearch}`
+          : window.location.pathname;
+      window.history.replaceState(null, "", nextUrl);
       void openEditById(editParam);
     }
   }, [openEditById]);

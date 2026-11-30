@@ -406,4 +406,57 @@ describe("B07 portal M2 regression guards", () => {
       within(dialog).getByRole("textbox", { name: "Passage text" }),
     ).toHaveProperty("value", "Archived passage number 101");
   });
+
+  test("Highlights consumes ?edit=<id> once so saving or refreshing does not reopen the dialog", async () => {
+    const user = userEvent.setup();
+    const hlA = makeStandaloneHighlight(
+      "40000000-0000-4000-8000-000000000201",
+      "Deep-linked passage",
+    );
+    let currentText = hlA.text;
+
+    window.history.replaceState(null, "", `/highlights?edit=${hlA.id}`);
+
+    installFetchMock((url) => {
+      if (url.includes("/trpc/projects.list")) {
+        return trpcOk({ projects: [] });
+      }
+      if (url.includes("/trpc/highlights.list")) {
+        return trpcOk({
+          highlights: [{ ...hlA, text: currentText }],
+        });
+      }
+      if (url.includes("/trpc/highlights.updateStandalone")) {
+        currentText = "Deep-linked passage updated";
+        return trpcOk({
+          highlight: { ...hlA, text: currentText },
+        });
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+
+    const { default: HighlightsPage } =
+      await import("../app/(portal)/highlights/page");
+    render(<HighlightsPage />);
+
+    const dialog = await screen.findByRole("dialog", {
+      name: "Edit Standalone Highlight",
+    });
+    const dialogTextarea = within(dialog).getByRole("textbox", {
+      name: "Passage text",
+    });
+    await user.clear(dialogTextarea);
+    await user.type(dialogTextarea, "Deep-linked passage updated");
+    await user.click(
+      within(dialog).getByRole("button", { name: "Save changes" }),
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Deep-linked passage updated")).toBeTruthy();
+    });
+
+    expect(
+      screen.queryByRole("dialog", { name: "Edit Standalone Highlight" }),
+    ).toBeNull();
+  });
 });
