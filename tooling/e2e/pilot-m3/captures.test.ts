@@ -1461,4 +1461,80 @@ describe("pilot-m3 B08 Capture Events end-to-end journey", () => {
       .where(eq(notes.id, firstA.note.id));
     expect(persisted?.bodyMarkdown).toBe("Body A");
   });
+
+  test("reclaims an existing failed Capture Event when the same saveUrl request is resubmitted so recovery settles to completed", async () => {
+    const authHeaders = {
+      "content-type": "application/json",
+      authorization: `Bearer ${jwtA}`,
+    };
+    const url = `https://b08.example/resubmit-failed-${Date.now()}`;
+
+    const firstRes = await app.request("/v1/documents/save-url", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ url, title: "Resubmit Failed URL" }),
+    });
+    expect(firstRes.status).toBe(200);
+    const first = SaveUrlResponseSchema.parse(await firstRes.json());
+
+    const failingFetchLayer = Layer.succeed(WebFetchService, {
+      fetchHtml: (target) =>
+        Promise.reject(
+          new IngestionError({
+            url: target,
+            stage: "fetch",
+            code: "network_error",
+            message: "Origin 503 during initial fetch",
+          }),
+        ),
+    });
+    await executeCacheDocumentUrl(
+      { spaceId: spaceAId, documentId: first.document.id },
+      { spaceDb, webFetchLayer: failingFetchLayer },
+    );
+
+    const [failedCapture] = await spaceDb.db
+      .select({ state: captureEvents.state })
+      .from(captureEvents)
+      .where(eq(captureEvents.id, first.captureEventId))
+      .limit(1);
+    expect(failedCapture?.state).toBe("failed");
+
+    const secondRes = await app.request("/v1/documents/save-url", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ url, title: "Resubmit Failed URL" }),
+    });
+    expect(secondRes.status).toBe(200);
+    const second = SaveUrlResponseSchema.extend({
+      jobQueued: z.boolean(),
+    }).parse(await secondRes.json());
+    expect(second.captureEventId).toBe(first.captureEventId);
+    expect(second.jobQueued).toBe(true);
+
+    const [reclaimedCapture] = await spaceDb.db
+      .select({ state: captureEvents.state })
+      .from(captureEvents)
+      .where(eq(captureEvents.id, first.captureEventId))
+      .limit(1);
+    expect(reclaimedCapture?.state).toBe("processing");
+
+    const succeedingFetchLayer = Layer.succeed(WebFetchService, {
+      fetchHtml: () =>
+        Promise.resolve(
+          "<html><head><title>Resubmit Failed URL</title></head><body><article><h1>Recovered</h1><p>Content recovered after resubmit.</p></article></body></html>",
+        ),
+    });
+    await executeCacheDocumentUrl(
+      { spaceId: spaceAId, documentId: first.document.id },
+      { spaceDb, webFetchLayer: succeedingFetchLayer },
+    );
+
+    const [completedCapture] = await spaceDb.db
+      .select({ state: captureEvents.state })
+      .from(captureEvents)
+      .where(eq(captureEvents.id, first.captureEventId))
+      .limit(1);
+    expect(completedCapture?.state).toBe("completed");
+  });
 });

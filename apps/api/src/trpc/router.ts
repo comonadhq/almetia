@@ -78,6 +78,7 @@ import {
   getCaptureEvent,
   linkCaptureEventResult,
   listCaptureEvents,
+  reclaimFailedCaptureEvent,
   recordCaptureEvent,
   retryCaptureEvent,
   transitionCaptureEvent,
@@ -1144,14 +1145,40 @@ export const appRouter = createTRPCRouter({
           });
         }
 
+        let activeCapture = recorded;
+        if (
+          activeCapture.kind === "existing" &&
+          activeCapture.event.state === "failed"
+        ) {
+          const reclaimed = await reclaimFailedCaptureEvent(
+            ctx.spaceDb,
+            actor,
+            activeCapture.event.id,
+          );
+          if (reclaimed.kind !== "claimed") {
+            throw new TRPCError({
+              code: "CONFLICT",
+              message:
+                "Capture Event cannot be retried; inspect or retry it from Inbox",
+            });
+          }
+          activeCapture = {
+            kind: "claimed",
+            event: reclaimed.event,
+            claimToken: reclaimed.claimToken,
+            destinationProjectId: reclaimed.event.destinationProjectId,
+            resolvedToInbox: reclaimed.event.resolvedToInbox,
+          };
+        }
+
         const resolvedProjectId =
-          recorded.kind === "claimed"
-            ? recorded.destinationProjectId
-            : recorded.event.destinationProjectId;
+          activeCapture.kind === "claimed"
+            ? activeCapture.destinationProjectId
+            : activeCapture.event.destinationProjectId;
         const resolvedToInbox =
-          recorded.kind === "claimed"
-            ? recorded.resolvedToInbox
-            : recorded.event.resolvedToInbox;
+          activeCapture.kind === "claimed"
+            ? activeCapture.resolvedToInbox
+            : activeCapture.event.resolvedToInbox;
 
         const resolveExisting = async (
           tx: AlmetiaDb,
@@ -1252,11 +1279,11 @@ export const appRouter = createTRPCRouter({
           layer,
         );
         if (!inserted.ok || inserted.value === undefined) {
-          if (recorded.kind === "claimed") {
+          if (activeCapture.kind === "claimed") {
             await transitionCaptureEvent(ctx.spaceDb, actor, {
               kind: "fail",
-              eventId: recorded.event.id,
-              claimToken: recorded.claimToken,
+              eventId: activeCapture.event.id,
+              claimToken: activeCapture.claimToken,
               errorCode: "save_url_failed",
               errorMessage: "Failed to save URL",
               resolvedToInbox,
@@ -1271,10 +1298,10 @@ export const appRouter = createTRPCRouter({
         const outcome = inserted.value;
         switch (outcome.kind) {
           case "created": {
-            if (recorded.kind === "claimed") {
+            if (activeCapture.kind === "claimed") {
               await linkCaptureEventResult(ctx.spaceDb, actor, {
-                eventId: recorded.event.id,
-                claimToken: recorded.claimToken,
+                eventId: activeCapture.event.id,
+                claimToken: activeCapture.claimToken,
                 resultDocumentId: outcome.document.id,
                 resolvedToInbox,
               });
@@ -1290,7 +1317,7 @@ export const appRouter = createTRPCRouter({
                 document: outcome.document,
                 jobQueued: true,
                 deduplicated: false,
-                captureEventId: recorded.event.id,
+                captureEventId: activeCapture.event.id,
                 resolvedToInbox,
               };
             }
@@ -1301,11 +1328,11 @@ export const appRouter = createTRPCRouter({
               outcome.document,
               dispatchError,
             );
-            if (recorded.kind === "claimed") {
+            if (activeCapture.kind === "claimed") {
               await transitionCaptureEvent(ctx.spaceDb, actor, {
                 kind: "fail",
-                eventId: recorded.event.id,
-                claimToken: recorded.claimToken,
+                eventId: activeCapture.event.id,
+                claimToken: activeCapture.claimToken,
                 errorCode: "dispatch_failed",
                 errorMessage: dispatchError,
                 resolvedToInbox,
@@ -1315,15 +1342,15 @@ export const appRouter = createTRPCRouter({
               document: failedDoc,
               jobQueued: false,
               deduplicated: false,
-              captureEventId: recorded.event.id,
+              captureEventId: activeCapture.event.id,
               resolvedToInbox,
             };
           }
           case "existing_retried": {
-            if (recorded.kind === "claimed") {
+            if (activeCapture.kind === "claimed") {
               await linkCaptureEventResult(ctx.spaceDb, actor, {
-                eventId: recorded.event.id,
-                claimToken: recorded.claimToken,
+                eventId: activeCapture.event.id,
+                claimToken: activeCapture.claimToken,
                 resultDocumentId: outcome.document.id,
                 resolvedToInbox,
               });
@@ -1339,7 +1366,7 @@ export const appRouter = createTRPCRouter({
                 document: outcome.document,
                 jobQueued: true,
                 deduplicated: true,
-                captureEventId: recorded.event.id,
+                captureEventId: activeCapture.event.id,
                 resolvedToInbox,
               };
             }
@@ -1349,11 +1376,11 @@ export const appRouter = createTRPCRouter({
               outcome.document,
               dispatched.error,
             );
-            if (recorded.kind === "claimed") {
+            if (activeCapture.kind === "claimed") {
               await transitionCaptureEvent(ctx.spaceDb, actor, {
                 kind: "fail",
-                eventId: recorded.event.id,
-                claimToken: recorded.claimToken,
+                eventId: activeCapture.event.id,
+                claimToken: activeCapture.claimToken,
                 errorCode: "dispatch_failed",
                 errorMessage: dispatched.error,
                 resolvedToInbox,
@@ -1363,31 +1390,31 @@ export const appRouter = createTRPCRouter({
               document: failedDoc,
               jobQueued: false,
               deduplicated: true,
-              captureEventId: recorded.event.id,
+              captureEventId: activeCapture.event.id,
               resolvedToInbox,
             };
           }
           case "existing_unchanged":
-            if (recorded.kind === "claimed") {
+            if (activeCapture.kind === "claimed") {
               if (outcome.document.fetchStatus === "ready") {
                 await transitionCaptureEvent(ctx.spaceDb, actor, {
                   kind: "complete",
-                  eventId: recorded.event.id,
-                  claimToken: recorded.claimToken,
+                  eventId: activeCapture.event.id,
+                  claimToken: activeCapture.claimToken,
                   resultDocumentId: outcome.document.id,
                   resolvedToInbox,
                 });
               } else if (outcome.document.fetchStatus === "failed") {
                 await linkCaptureEventResult(ctx.spaceDb, actor, {
-                  eventId: recorded.event.id,
-                  claimToken: recorded.claimToken,
+                  eventId: activeCapture.event.id,
+                  claimToken: activeCapture.claimToken,
                   resultDocumentId: outcome.document.id,
                   resolvedToInbox,
                 });
                 await transitionCaptureEvent(ctx.spaceDb, actor, {
                   kind: "fail",
-                  eventId: recorded.event.id,
-                  claimToken: recorded.claimToken,
+                  eventId: activeCapture.event.id,
+                  claimToken: activeCapture.claimToken,
                   errorCode: outcome.document.fetchError ?? "fetch_failed",
                   errorMessage:
                     outcome.document.fetchError ?? "Document caching failed",
@@ -1395,8 +1422,8 @@ export const appRouter = createTRPCRouter({
                 });
               } else {
                 await linkCaptureEventResult(ctx.spaceDb, actor, {
-                  eventId: recorded.event.id,
-                  claimToken: recorded.claimToken,
+                  eventId: activeCapture.event.id,
+                  claimToken: activeCapture.claimToken,
                   resultDocumentId: outcome.document.id,
                   resolvedToInbox,
                 });
@@ -1406,7 +1433,7 @@ export const appRouter = createTRPCRouter({
               document: outcome.document,
               jobQueued: false,
               deduplicated: true,
-              captureEventId: recorded.event.id,
+              captureEventId: activeCapture.event.id,
               resolvedToInbox,
             };
           default: {
