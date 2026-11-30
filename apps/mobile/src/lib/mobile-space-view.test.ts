@@ -8,6 +8,7 @@ import {
   performMobileLocalWipe,
   type SecureStoreBackend,
 } from "./auth/sign-out";
+import { discardFailedOutboxEntry } from "./failed-outbox";
 import {
   readAuthorizedRecallCards,
   readVerifiedLibraryView,
@@ -15,7 +16,7 @@ import {
   resetMobileSpaceVerificationState,
   subscribeMobileSpaceView,
 } from "./mobile-space-view";
-import { syncMobileSpace } from "./mobile-sync";
+import { queueOfflineReview, syncMobileSpace } from "./mobile-sync";
 import { syncMobileSessionUser } from "./sync-lifecycle";
 import { SIGNED_OUT_DAILY_RECALL_WIDGET_PROPS } from "./widget-props";
 
@@ -1139,5 +1140,82 @@ describe("@almetia/mobile Library and Daily Recall Space isolation", () => {
       unsubscribe();
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test("excludes cards with queued or failed offline reviews from focus-triggered Recall reloads and restores them on discard", async () => {
+    const store = await createPopulatedSpaceAStore();
+    store.setActiveSpaceOwner("space-a", "user-a");
+    store.applyDelta({
+      cursorXid: 41,
+      cursorSeq: 4,
+      nextCursor: { xid: 41, seq: 4 },
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [],
+      recallCards: [
+        {
+          id: "card-space-a-2",
+          spaceId: "space-a",
+          highlightId: "hl-space-a",
+          mode: "cloze",
+          front: "Second due card",
+          back: "Second answer",
+          dueAt: "2026-11-30T00:05:00.000Z",
+          reps: 0,
+          muted: false,
+          syncSeq: 4,
+          syncXid: 41,
+          updatedAt: "2026-11-30T00:05:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      notes: [],
+    });
+
+    const nowIso = "2026-11-30T01:00:00.000Z";
+    expect(
+      readAuthorizedRecallCards({
+        sessionUserId: "user-a",
+        getStore: () => store,
+        nowIso,
+      }).map((c) => c.id),
+    ).toEqual(["card-space-a", "card-space-a-2"]);
+
+    queueOfflineReview(store, {
+      id: "review:card-space-a:1",
+      cardId: "card-space-a",
+      rating: 3,
+      spaceId: "space-a",
+    });
+
+    expect(
+      readAuthorizedRecallCards({
+        sessionUserId: "user-a",
+        getStore: () => store,
+        nowIso,
+        limit: 1,
+      }).map((c) => c.id),
+    ).toEqual(["card-space-a-2"]);
+
+    store.markFailed("review:card-space-a:1", "HTTP 422: Invalid card state");
+    expect(
+      readAuthorizedRecallCards({
+        sessionUserId: "user-a",
+        getStore: () => store,
+        nowIso,
+      }).map((c) => c.id),
+    ).toEqual(["card-space-a-2"]);
+
+    discardFailedOutboxEntry(store, "review:card-space-a:1", "space-a");
+    expect(
+      readAuthorizedRecallCards({
+        sessionUserId: "user-a",
+        getStore: () => store,
+        nowIso,
+      }).map((c) => c.id),
+    ).toEqual(["card-space-a", "card-space-a-2"]);
+
+    store.close();
   });
 });

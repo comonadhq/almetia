@@ -70,7 +70,7 @@ export default function MobileRecallScreen() {
       rating,
       spaceId,
     });
-    setCards((prev) => prev.slice(1));
+    reload();
   }
 
   return (

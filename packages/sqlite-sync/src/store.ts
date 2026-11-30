@@ -75,6 +75,8 @@ const MetaRowSchema = z.object({ value: z.string() });
 const CountRowSchema = z.object({ count: z.number() });
 const TableInfoRowSchema = z.object({ name: z.string() });
 const SpaceIdRowSchema = z.object({ space_id: z.string() });
+const PayloadJsonRowSchema = z.object({ payload_json: z.string() });
+const ReviewOutboxPayloadSchema = z.object({ cardId: z.string().min(1) });
 
 export type CachedSpaceState =
   | { readonly kind: "empty" }
@@ -690,6 +692,44 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
     });
   }
 
+  function readPendingReviewCardIds(): ReadonlySet<string> {
+    const activeSpaceId = getActiveSpaceId();
+    const rows =
+      activeSpaceId !== null
+        ? driver.all(
+            `select payload_json
+             from sync_outbox
+             where kind = 'submit_review'
+               and status in ('queued', 'failed')
+               and legacy_unowned = 0
+               and (space_id = ? or space_id = '')`,
+            [activeSpaceId],
+          )
+        : driver.all(
+            `select payload_json
+             from sync_outbox
+             where kind = 'submit_review'
+               and status in ('queued', 'failed')
+               and legacy_unowned = 0`,
+          );
+    const cardIds = new Set<string>();
+    for (const row of rows) {
+      const parsedRow = PayloadJsonRowSchema.safeParse(row);
+      if (!parsedRow.success) continue;
+      try {
+        const parsedPayload = ReviewOutboxPayloadSchema.safeParse(
+          JSON.parse(parsedRow.data.payload_json),
+        );
+        if (parsedPayload.success) {
+          cardIds.add(parsedPayload.data.cardId);
+        }
+      } catch {
+        continue;
+      }
+    }
+    return cardIds;
+  }
+
   return {
     initSchema,
     getCursor,
@@ -739,7 +779,11 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
       return rows.map((row) => LocalHighlightRowSchema.parse(row));
     },
     listDueRecallCards(nowIso = new Date().toISOString(), limit = 15) {
-      return driver
+      if (limit <= 0) {
+        return [];
+      }
+      const pendingCardIds = readPendingReviewCardIds();
+      const rows = driver
         .all(
           `select
              rc.id, rc.highlight_id, rc.mode, rc.front, rc.back, rc.due_at, rc.reps,
@@ -753,9 +797,13 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
              and (d.id is null or d.brain_status = 'evergreen')
            order by rc.due_at asc
            limit ?`,
-          [nowIso, limit],
+          [nowIso, limit + pendingCardIds.size],
         )
         .map((row) => LocalRecallCardRowSchema.parse(row));
+      if (pendingCardIds.size === 0) {
+        return rows;
+      }
+      return rows.filter((row) => !pendingCardIds.has(row.id)).slice(0, limit);
     },
     listNotes() {
       return driver
