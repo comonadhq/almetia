@@ -665,8 +665,8 @@ export async function sweepStalled(
     const updated = await withSpaceTransaction(
       spaceDb,
       { userId: row.owner_id, role: "authenticated" },
-      async (tx) =>
-        tx
+      async (tx) => {
+        const stalledRows = await tx
           .update(documents)
           .set({
             fetchStatus: "failed",
@@ -680,7 +680,16 @@ export async function sweepStalled(
               isNull(documents.deletedAt),
             ),
           )
-          .returning({ id: documents.id }),
+          .returning({ id: documents.id });
+        for (const item of stalledRows) {
+          await syncLinkedCaptureEvents(tx, row.space_id, item.id, {
+            kind: "failed",
+            errorCode: "stalled",
+            errorMessage: "stalled",
+          });
+        }
+        return stalledRows;
+      },
     );
     for (const item of updated) {
       stalledDocumentIds.push(item.id);
