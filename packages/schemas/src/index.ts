@@ -1,4 +1,9 @@
 import { z } from "zod";
+import {
+  BrainStateSchema,
+  ReviewRatingSchema,
+  TriageStateSchema,
+} from "./sync";
 
 export const SpacePlanSchema = z.enum([
   "beta",
@@ -33,17 +38,6 @@ export const DocumentKindSchema = z.enum([
 ]);
 export type DocumentKind = z.infer<typeof DocumentKindSchema>;
 
-export const TriageStateSchema = z.enum([
-  "inbox",
-  "later",
-  "archived",
-  "discarded",
-]);
-export type TriageState = z.infer<typeof TriageStateSchema>;
-
-export const BrainStateSchema = z.enum(["none", "reference", "evergreen"]);
-export type BrainState = z.infer<typeof BrainStateSchema>;
-
 export const FetchStatusSchema = z.enum([
   "pending",
   "fetching",
@@ -51,25 +45,6 @@ export const FetchStatusSchema = z.enum([
   "failed",
 ]);
 export type FetchStatus = z.infer<typeof FetchStatusSchema>;
-
-export const RecallModeSchema = z.enum(["passive_resurface", "cloze", "qa"]);
-export type RecallMode = z.infer<typeof RecallModeSchema>;
-
-export const ReviewRatingSchema = z.union([
-  z.literal(1),
-  z.literal(2),
-  z.literal(3),
-  z.literal(4),
-]);
-export type ReviewRating = z.infer<typeof ReviewRatingSchema>;
-
-export const KnowledgeRelationSchema = z.enum([
-  "backlink",
-  "supports",
-  "contradicts",
-  "related_ai",
-]);
-export type KnowledgeRelation = z.infer<typeof KnowledgeRelationSchema>;
 
 export const SpaceSummarySchema = z.strictObject({
   id: z.uuid(),
@@ -144,3 +119,4 @@ export * from "./projects";
 export * from "./reader-text";
 export * from "./result";
 export * from "./subjects";
+export * from "./sync";

@@ -1,0 +1,357 @@
+import { z } from "zod";
+import {
+  CaptureEventSummarySchema,
+  canonicalizeCaptureValue,
+} from "./captures";
+import {
+  HighlightAnchorSchema,
+  StandaloneHighlightCreateInputSchema,
+  StandaloneHighlightUpdateInputSchema,
+} from "./highlights";
+import { ProjectStatusSchema } from "./projects";
+import { ItemSubjectSchema } from "./subjects";
+
+export const TriageStateSchema = z.enum([
+  "inbox",
+  "later",
+  "archived",
+  "discarded",
+]);
+export type TriageState = z.infer<typeof TriageStateSchema>;
+
+export const BrainStateSchema = z.enum(["none", "reference", "evergreen"]);
+export type BrainState = z.infer<typeof BrainStateSchema>;
+
+export const RecallModeSchema = z.enum(["passive_resurface", "cloze", "qa"]);
+export type RecallMode = z.infer<typeof RecallModeSchema>;
+
+export const ReviewRatingSchema = z.union([
+  z.literal(1),
+  z.literal(2),
+  z.literal(3),
+  z.literal(4),
+]);
+export type ReviewRating = z.infer<typeof ReviewRatingSchema>;
+
+export const KnowledgeRelationSchema = z.enum([
+  "backlink",
+  "supports",
+  "contradicts",
+  "related_ai",
+]);
+export type KnowledgeRelation = z.infer<typeof KnowledgeRelationSchema>;
+
+export const SYNC_PUSH_MAX_BATCH_SIZE = 100;
+
+export const SYNC_PUSH_WRITE_SCOPES = [
+  "documents:write",
+  "highlights:write",
+  "recall:write",
+  "brain:write",
+  "projects:write",
+] as const;
+export type SyncPushWriteScope = (typeof SYNC_PUSH_WRITE_SCOPES)[number];
+
+export const SYNC_PUSH_OP_KINDS = [
+  "project.create",
+  "project.update",
+  "project.delete",
+  "project.items.add",
+  "project.items.remove",
+  "highlight.create",
+  "highlight.standalone.create",
+  "highlight.standalone.update",
+  "document.triage",
+  "document.update_progress",
+  "document.delete",
+  "note.upsert",
+  "recall.review",
+  "capture.create",
+] as const;
+export type SyncPushOpKind = (typeof SYNC_PUSH_OP_KINDS)[number];
+
+const ClientOpIdSchema = z.string().trim().min(1).max(256);
+const BaseUpdatedAtSchema = z.iso.datetime({ offset: true }).optional();
+const BaseSyncSeqSchema = z.number().int().nonnegative().optional();
+
+const NoteSlugSchema = z
+  .string()
+  .min(1)
+  .max(120)
+  .regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/);
+
+const NoteLinkInputSchema = z.strictObject({
+  toType: z.enum(["document", "highlight", "note"]),
+  toId: z.uuid(),
+  relation: KnowledgeRelationSchema.default("backlink"),
+});
+
+export const ProjectCreateSyncOpSchema = z.strictObject({
+  clientOpId: ClientOpIdSchema,
+  kind: z.literal("project.create"),
+  name: z.string().trim().min(1).max(200),
+  descriptionMarkdown: z.string().max(100_000).default(""),
+});
+
+export const ProjectUpdateSyncOpSchema = z.strictObject({
+  clientOpId: ClientOpIdSchema,
+  kind: z.literal("project.update"),
+  id: z.uuid(),
+  name: z.string().trim().min(1).max(200).optional(),
+  descriptionMarkdown: z.string().max(100_000).optional(),
+  status: ProjectStatusSchema.optional(),
+  baseUpdatedAt: BaseUpdatedAtSchema,
+  baseSyncSeq: BaseSyncSeqSchema,
+});
+
+export const ProjectDeleteSyncOpSchema = z.strictObject({
+  clientOpId: ClientOpIdSchema,
+  kind: z.literal("project.delete"),
+  id: z.uuid(),
+});
+
+export const ProjectItemsAddSyncOpSchema = z.strictObject({
+  clientOpId: ClientOpIdSchema,
+  kind: z.literal("project.items.add"),
+  projectId: z.uuid(),
+  items: z.array(ItemSubjectSchema).min(1).max(100),
+});
+
+export const ProjectItemsRemoveSyncOpSchema = z.strictObject({
+  clientOpId: ClientOpIdSchema,
+  kind: z.literal("project.items.remove"),
+  projectId: z.uuid(),
+  items: z.array(ItemSubjectSchema).min(1).max(100),
+});
+
+export const HighlightCreateSyncOpSchema = z.strictObject({
+  clientOpId: ClientOpIdSchema,
+  kind: z.literal("highlight.create"),
+  documentId: z.uuid(),
+  text: z.string().min(1).max(20_000),
+  note: z.string().max(20_000).nullable().optional(),
+  color: z.string().max(32).nullable().optional(),
+  locationStart: z.string().max(128).nullable().optional(),
+  locationEnd: z.string().max(128).nullable().optional(),
+  chapter: z.string().max(256).nullable().optional(),
+  anchor: HighlightAnchorSchema.nullable().optional(),
+});
+
+export const StandaloneHighlightCreateSyncOpSchema =
+  StandaloneHighlightCreateInputSchema.extend({
+    clientOpId: ClientOpIdSchema,
+    kind: z.literal("highlight.standalone.create"),
+  });
+
+export const StandaloneHighlightUpdateSyncOpSchema =
+  StandaloneHighlightUpdateInputSchema.extend({
+    clientOpId: ClientOpIdSchema,
+    kind: z.literal("highlight.standalone.update"),
+    baseUpdatedAt: BaseUpdatedAtSchema,
+    baseSyncSeq: BaseSyncSeqSchema,
+  });
+
+export const DocumentTriageSyncOpSchema = z
+  .strictObject({
+    clientOpId: ClientOpIdSchema,
+    kind: z.literal("document.triage"),
+    documentId: z.uuid(),
+    readingStatus: TriageStateSchema.optional(),
+    brainStatus: BrainStateSchema.optional(),
+    baseUpdatedAt: BaseUpdatedAtSchema,
+    baseSyncSeq: BaseSyncSeqSchema,
+  })
+  .refine(
+    (op) => op.readingStatus !== undefined || op.brainStatus !== undefined,
+    { message: "Provide readingStatus or brainStatus" },
+  );
+
+export const DocumentUpdateProgressSyncOpSchema = z.strictObject({
+  clientOpId: ClientOpIdSchema,
+  kind: z.literal("document.update_progress"),
+  documentId: z.uuid(),
+  readingProgress: z.number().min(0).max(1),
+  baseUpdatedAt: BaseUpdatedAtSchema,
+  baseSyncSeq: BaseSyncSeqSchema,
+});
+
+export const DocumentDeleteSyncOpSchema = z.strictObject({
+  clientOpId: ClientOpIdSchema,
+  kind: z.literal("document.delete"),
+  documentId: z.uuid(),
+});
+
+export const NoteUpsertSyncOpSchema = z.strictObject({
+  clientOpId: ClientOpIdSchema,
+  kind: z.literal("note.upsert"),
+  slug: NoteSlugSchema,
+  title: z.string().min(1).max(300),
+  bodyMarkdown: z.string().max(200_000).default(""),
+  links: z.array(NoteLinkInputSchema).max(50).optional(),
+  baseUpdatedAt: BaseUpdatedAtSchema,
+  baseSyncSeq: BaseSyncSeqSchema,
+});
+
+export const RecallReviewSyncOpSchema = z.strictObject({
+  clientOpId: ClientOpIdSchema,
+  kind: z.literal("recall.review"),
+  cardId: z.uuid(),
+  rating: ReviewRatingSchema,
+  eventId: z.uuid().optional(),
+  reviewedAt: z.iso.datetime({ offset: true }).optional(),
+  reviewDurationMs: z.number().int().nonnegative().max(3_600_000).optional(),
+});
+
+export const CaptureCreateSyncOpSchema = z.strictObject({
+  clientOpId: ClientOpIdSchema,
+  kind: z.literal("capture.create"),
+  provider: z.enum(["web_clip", "ios_share"]).default("web_clip"),
+  url: z.url(),
+  title: z.string().min(1).max(500).optional(),
+  readingStatus: TriageStateSchema.default("inbox"),
+  tags: z.array(z.string().min(1).max(64)).max(20).default([]),
+  projectId: z.uuid().optional(),
+  fallbackToInbox: z.boolean().default(true),
+});
+
+export const SyncPushOpSchema = z.discriminatedUnion("kind", [
+  ProjectCreateSyncOpSchema,
+  ProjectUpdateSyncOpSchema,
+  ProjectDeleteSyncOpSchema,
+  ProjectItemsAddSyncOpSchema,
+  ProjectItemsRemoveSyncOpSchema,
+  HighlightCreateSyncOpSchema,
+  StandaloneHighlightCreateSyncOpSchema,
+  StandaloneHighlightUpdateSyncOpSchema,
+  DocumentTriageSyncOpSchema,
+  DocumentUpdateProgressSyncOpSchema,
+  DocumentDeleteSyncOpSchema,
+  NoteUpsertSyncOpSchema,
+  RecallReviewSyncOpSchema,
+  CaptureCreateSyncOpSchema,
+]);
+export type SyncPushOp = z.infer<typeof SyncPushOpSchema>;
+export type SyncPushOpInput = z.input<typeof SyncPushOpSchema>;
+
+export const SyncPushInputSchema = z.strictObject({
+  ops: z.array(SyncPushOpSchema).min(1).max(SYNC_PUSH_MAX_BATCH_SIZE),
+});
+export type SyncPushInput = z.infer<typeof SyncPushInputSchema>;
+export type SyncPushRawInput = z.input<typeof SyncPushInputSchema>;
+
+export const SyncConflictReasonSchema = z.enum([
+  "stale_base",
+  "target_conflict",
+  "duplicate_name",
+  "review_conflict",
+]);
+export type SyncConflictReason = z.infer<typeof SyncConflictReasonSchema>;
+
+export const SyncRejectedReasonSchema = z.enum([
+  "op_id_conflict",
+  "forbidden_scope",
+  "not_found",
+  "bad_request",
+  "project_not_found",
+  "invalid_anchor",
+]);
+export type SyncRejectedReason = z.infer<typeof SyncRejectedReasonSchema>;
+
+export const SyncPushReviewCardSchema = z.strictObject({
+  id: z.uuid(),
+  mode: RecallModeSchema,
+  dueAt: z.iso.datetime(),
+  reps: z.number().int().nonnegative(),
+  syncSeq: z.number().int().nonnegative().optional(),
+  syncXid: z.number().int().nonnegative().optional(),
+});
+export type SyncPushReviewCard = z.infer<typeof SyncPushReviewCardSchema>;
+
+export const SyncPushOpResultSchema = z.discriminatedUnion("status", [
+  z.strictObject({
+    clientOpId: ClientOpIdSchema,
+    kind: z.enum(SYNC_PUSH_OP_KINDS),
+    status: z.literal("applied"),
+    replayed: z.boolean(),
+    entityId: z.string().nullable().optional(),
+    captureEventId: z.uuid().nullable().optional(),
+    resolvedToInbox: z.boolean().optional(),
+    deduplicated: z.boolean().optional(),
+    card: SyncPushReviewCardSchema.optional(),
+    serverRecord: z.record(z.string(), z.unknown()).optional(),
+  }),
+  z.strictObject({
+    clientOpId: ClientOpIdSchema,
+    kind: z.enum(SYNC_PUSH_OP_KINDS),
+    status: z.literal("conflict"),
+    replayed: z.boolean(),
+    reason: SyncConflictReasonSchema,
+    message: z.string().min(1),
+    existingHighlightId: z.uuid().optional(),
+    serverRecord: z.record(z.string(), z.unknown()).optional(),
+  }),
+  z.strictObject({
+    clientOpId: ClientOpIdSchema,
+    kind: z.enum(SYNC_PUSH_OP_KINDS),
+    status: z.literal("rejected"),
+    replayed: z.boolean(),
+    reason: SyncRejectedReasonSchema,
+    message: z.string().min(1),
+    missingScopes: z.array(z.string().min(1)).optional(),
+  }),
+]);
+export type SyncPushOpResult = z.infer<typeof SyncPushOpResultSchema>;
+
+export const SyncPushResultSchema = z.strictObject({
+  results: z.array(SyncPushOpResultSchema),
+  serverTime: z.iso.datetime(),
+});
+export type SyncPushResult = z.infer<typeof SyncPushResultSchema>;
+
+export interface SyncBatchState {
+  readonly spaceId: string;
+  readonly processedCount: number;
+  readonly results: readonly SyncPushOpResult[];
+}
+
+export const SyncCaptureEventSchema = CaptureEventSummarySchema;
+export type SyncCaptureEvent = z.infer<typeof SyncCaptureEventSchema>;
+
+/** Returns the exact entity write scopes required to execute one `sync.push` operation. */
+export function requiredScopesForSyncPushOp(
+  op: SyncPushOp,
+): readonly SyncPushWriteScope[] {
+  switch (op.kind) {
+    case "project.create":
+    case "project.update":
+    case "project.delete":
+    case "project.items.add":
+    case "project.items.remove":
+      return ["projects:write"];
+    case "highlight.create":
+    case "highlight.standalone.create":
+    case "highlight.standalone.update":
+      return ["highlights:write"];
+    case "document.triage":
+    case "document.update_progress":
+    case "document.delete":
+      return ["documents:write"];
+    case "note.upsert":
+      return ["brain:write"];
+    case "recall.review":
+      return ["recall:write"];
+    case "capture.create":
+      return op.projectId !== undefined
+        ? ["documents:write", "projects:write"]
+        : ["documents:write"];
+    default: {
+      const exhaustive: never = op;
+      return exhaustive;
+    }
+  }
+}
+
+/** Returns canonical JSON text for one `sync.push` op so payload hashes detect mismatched replays deterministically. */
+export function canonicalSyncPushOpMaterial(op: SyncPushOp): string {
+  return canonicalizeCaptureValue(op);
+}

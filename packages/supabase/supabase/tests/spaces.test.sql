@@ -1,9 +1,9 @@
 begin;
 
-select plan(115);
+select plan(124);
 
 -- [control:pgtap-space-isolation] [criterion:RLS-1]
--- 1. All 15 public tables enforce FORCE ROW LEVEL SECURITY.
+-- 1. All 16 public tables enforce FORCE ROW LEVEL SECURITY.
 select is(
   (
     select count(*)::integer
@@ -14,13 +14,14 @@ select is(
       and c.relname in (
         'users', 'spaces', 'sources', 'documents', 'document_snapshots',
         'notes', 'tags', 'highlights', 'recall_cards', 'review_logs',
-        'knowledge_links', 'chunks', 'projects', 'project_items', 'capture_events'
+        'knowledge_links', 'chunks', 'projects', 'project_items', 'capture_events',
+        'sync_ops'
       )
       and c.relrowsecurity = true
       and c.relforcerowsecurity = true
   ),
-  15,
-  'all 15 public tables enable and force RLS'
+  16,
+  'all 16 public tables enable and force RLS'
 );
 
 -- 2. Private credential tables grant zero privileges to anon and authenticated.
@@ -207,6 +208,8 @@ begin
     values (proj_item_id, alice_space, proj_id, doc_id);
   insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload, destination_project_id)
     values (alice_space, 'web_clip', 'seed-key-1', 'seed-digest-1', '{"kind":"web_clip","url":"https://example.com/odyssey"}'::jsonb, proj_id);
+  insert into public.sync_ops (space_id, client_op_id, op_kind, payload_hash, status, result_json)
+    values (alice_space, 'seed-op-1', 'project.create', 'seed-op-hash-1', 'applied', '{"status":"applied"}'::jsonb);
 end $$;
 
 -- Verify Alice sees her own rows (positive control).
@@ -224,6 +227,7 @@ select is((select count(*)::integer from public.chunks), 1, 'Alice reads her 1 C
 select is((select count(*)::integer from public.projects), 1, 'Alice reads her 1 Project');
 select is((select count(*)::integer from public.project_items), 1, 'Alice reads her 1 Project Membership');
 select is((select count(*)::integer from public.capture_events), 1, 'Alice reads her 1 Capture Event');
+select is((select count(*)::integer from public.sync_ops), 1, 'Alice reads her 1 Sync Op');
 
 -- Capture Space IDs as postgres for cross-Space write probes.
 reset role;
@@ -252,6 +256,7 @@ select is((select count(*)::integer from public.chunks), 0, 'Bob reads 0 Alice c
 select is((select count(*)::integer from public.projects), 0, 'Bob reads 0 Alice projects');
 select is((select count(*)::integer from public.project_items), 0, 'Bob reads 0 Alice project_items');
 select is((select count(*)::integer from public.capture_events), 0, 'Bob reads 0 Alice capture_events');
+select is((select count(*)::integer from public.sync_ops), 0, 'Bob reads 0 Alice sync_ops');
 
 -- Bob cannot INSERT into Alice's Space.
 select throws_ok(
@@ -273,6 +278,13 @@ select throws_ok(
   '42501',
   null,
   'Bob INSERT into Alice capture_events fails RLS WITH CHECK'
+);
+
+select throws_ok(
+  $$insert into public.sync_ops (space_id, client_op_id, op_kind, payload_hash, status) values ((select alice_space from _probe_ids), 'bob-op-inject', 'project.create', 'h1', 'applied')$$,
+  '42501',
+  null,
+  'Bob INSERT into Alice sync_ops fails RLS WITH CHECK'
 );
 
 -- Bob UPDATE / DELETE targeting Alice's Document affects 0 rows.
@@ -346,6 +358,7 @@ select is((select count(*)::integer from public.chunks), 0, 'empty claims read 0
 select is((select count(*)::integer from public.projects), 0, 'empty claims read 0 projects');
 select is((select count(*)::integer from public.project_items), 0, 'empty claims read 0 project_items');
 select is((select count(*)::integer from public.capture_events), 0, 'empty claims read 0 capture_events');
+select is((select count(*)::integer from public.sync_ops), 0, 'empty claims read 0 sync_ops');
 
 select throws_ok(
   $$insert into public.documents (space_id, kind, title) values ((select alice_space from _probe_ids), 'web', 'NoClaims')$$,
@@ -928,11 +941,61 @@ select lives_ok(
       c_space, 'web_clip', 'carol-cap-1', 'carol-digest', '{"kind":"web_clip"}'::jsonb,
       c_proj, c_doc, c_hl, c_note
     );
+    insert into public.sync_ops (space_id, client_op_id, op_kind, payload_hash, status)
+      values (c_space, 'carol-op-1', 'project.create', 'carol-hash-1', 'applied');
     delete from public.spaces where id = c_space;
   end $carol_cascade$;
   $$,
   'Space delete cascades cleanly across documents, highlights, projects, notes, and populated capture_events FKs'
 );
+
+-- [control:sync-ops-rls-42501] Sync ops uniqueness, cross-Space reuse, status constraint, and 42501 UPDATE/DELETE lock.
+select set_config('request.jwt.claim.sub', '11111111-1111-4111-8111-111111111111', true);
+select set_config('request.jwt.claims', '{"sub":"11111111-1111-4111-8111-111111111111","role":"authenticated"}', true);
+set local role authenticated;
+
+select throws_ok(
+  $$insert into public.sync_ops (space_id, client_op_id, op_kind, payload_hash, status)
+    values ((select alice_space from _probe_ids), 'seed-op-1', 'project.create', 'seed-op-hash-1', 'applied')$$,
+  '23505',
+  null,
+  'duplicate (space_id, client_op_id) on sync_ops fails with unique_violation'
+);
+
+select throws_ok(
+  $$update public.sync_ops set status = 'rejected' where client_op_id = 'seed-op-1'$$,
+  '42501',
+  null,
+  'authenticated direct UPDATE on sync_ops fails with 42501'
+);
+
+select throws_ok(
+  $$delete from public.sync_ops where client_op_id = 'seed-op-1'$$,
+  '42501',
+  null,
+  'authenticated direct DELETE on sync_ops fails with 42501'
+);
+
+select throws_ok(
+  $$insert into public.sync_ops (space_id, client_op_id, op_kind, payload_hash, status)
+    values ((select alice_space from _probe_ids), 'seed-op-forbid', 'project.delete', 'hash-f', 'forbidden_scope')$$,
+  '23514',
+  null,
+  'sync_ops rejects non-terminal status forbidden_scope with check_violation'
+);
+
+reset role;
+select set_config('request.jwt.claim.sub', '22222222-2222-4222-8222-222222222222', true);
+select set_config('request.jwt.claims', '{"sub":"22222222-2222-4222-8222-222222222222","role":"authenticated"}', true);
+set local role authenticated;
+
+select lives_ok(
+  $$insert into public.sync_ops (space_id, client_op_id, op_kind, payload_hash, status)
+    values ((select bob_space from _probe_ids), 'seed-op-1', 'project.create', 'bob-op-hash-1', 'applied')$$,
+  'another Space can reuse the same client_op_id on sync_ops'
+);
+
+reset role;
 
 select * from finish();
 rollback;
