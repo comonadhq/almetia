@@ -139,6 +139,7 @@ export interface LocalSpaceStore {
   readonly getSyncState: () => SyncState;
   readonly getActiveSpaceId: () => string | null;
   readonly setActiveSpaceId: (spaceId: string) => void;
+  readonly assignUnassignedOutboxSpace: (spaceId: string) => void;
   readonly getTableRowCounts: () => LocalTableCounts;
   readonly applyDelta: (payload: SyncDeltaPayload) => SyncCursorState;
   readonly listDocuments: () => readonly z.infer<typeof LocalDocRowSchema>[];
@@ -275,8 +276,16 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
     return value.length > 0 ? value : null;
   }
 
+  function assignUnassignedOutboxSpace(spaceId: string): void {
+    if (spaceId.length === 0) return;
+    driver.run("update sync_outbox set space_id = ? where space_id = ''", [
+      spaceId,
+    ]);
+  }
+
   function setActiveSpaceId(spaceId: string): void {
     writeMeta("active_space_id", spaceId);
+    assignUnassignedOutboxSpace(spaceId);
   }
 
   function countTable(table: "documents" | "highlights" | "notes"): number {
@@ -540,6 +549,7 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
     getSyncState,
     getActiveSpaceId,
     setActiveSpaceId,
+    assignUnassignedOutboxSpace,
     getTableRowCounts,
     applyDelta,
     listDocuments() {

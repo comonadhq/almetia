@@ -3,6 +3,7 @@ import { z } from "zod";
 import { openAutoSqlite } from "./driver";
 import type { SyncDeltaPayload } from "./schema";
 import { createLocalSpaceStore, markFailed, wipe } from "./store";
+import { flushOutbox, pullSpacePages } from "./sync-client";
 
 const PRE_B02_LEGACY_DDL = `
 create table if not exists documents (
@@ -513,6 +514,141 @@ describe("@almetia/sqlite-sync", () => {
         created_at: "2026-11-29T00:01:00.000Z",
       },
     ]);
+
+    store.close();
+  });
+
+  test("binds pre-sign-in unassigned outbox captures to active Space after transient failure and pull without adopting another Space", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+
+    const startIso = "2026-11-30T10:00:00.000Z";
+    const afterBackoffIso = "2026-11-30T10:05:00.000Z";
+
+    store.enqueueOutbox(
+      "pre-signin-link",
+      "save_url",
+      { url: "https://almetia.com/pre-signin" },
+      { spaceId: "", createdAtIso: startIso },
+    );
+    store.enqueueOutbox(
+      "other-space-link",
+      "save_url",
+      { url: "https://almetia.com/space-a-only" },
+      { spaceId: "space-a", createdAtIso: startIso },
+    );
+
+    const firstFlush = await flushOutbox({
+      store,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-b",
+      nowIso: startIso,
+      fetchFn: async () =>
+        new Response(JSON.stringify({ message: "Temporarily unavailable" }), {
+          status: 503,
+        }),
+    });
+    expect(firstFlush).toEqual({
+      flushedCount: 0,
+      failedCount: 0,
+      queuedCount: 1,
+      requiresSignIn: false,
+    });
+
+    await pullSpacePages({
+      store,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-b",
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            cursorXid: 30,
+            cursorSeq: 1,
+            nextCursor: { xid: 30, seq: 1 },
+            hasMore: false,
+            documents: [
+              {
+                id: "doc-space-b",
+                spaceId: "space-b",
+                kind: "web",
+                title: "Space B Doc",
+                author: null,
+                canonicalUrl: null,
+                readingStatus: "inbox",
+                brainStatus: "none",
+                fetchStatus: "ready",
+                readingProgress: 0,
+                syncSeq: 1,
+                syncXid: 30,
+                updatedAt: startIso,
+                deletedAt: null,
+              },
+            ],
+            snapshots: [],
+            highlights: [],
+            recallCards: [],
+            notes: [],
+          }),
+          { status: 200 },
+        ),
+    });
+
+    expect(store.getActiveSpaceId()).toBe("space-b");
+    expect(store.getOutboxItem("pre-signin-link")?.space_id).toBe("space-b");
+    expect(store.getOutboxItem("other-space-link")?.space_id).toBe("space-a");
+
+    const sentPayloads: string[] = [];
+    const secondFlush = await flushOutbox({
+      store,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-b",
+      nowIso: afterBackoffIso,
+      fetchFn: async (_url, init) => {
+        if (typeof init?.body === "string") {
+          sentPayloads.push(init.body);
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+    });
+
+    expect(secondFlush).toEqual({
+      flushedCount: 1,
+      failedCount: 0,
+      queuedCount: 0,
+      requiresSignIn: false,
+    });
+    expect(sentPayloads).toEqual([
+      JSON.stringify({ url: "https://almetia.com/pre-signin" }),
+    ]);
+    expect(store.getOutboxItem("pre-signin-link")).toBeNull();
+    expect(store.getOutboxItem("other-space-link")?.space_id).toBe("space-a");
+
+    store.enqueueOutbox(
+      "pre-signin-explicit",
+      "save_url",
+      { url: "https://almetia.com/explicit-bind" },
+      { spaceId: "", createdAtIso: afterBackoffIso },
+    );
+    const explicitSent: string[] = [];
+    const thirdFlush = await flushOutbox({
+      store,
+      spaceId: "space-b",
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-b",
+      nowIso: afterBackoffIso,
+      fetchFn: async (_url, init) => {
+        if (typeof init?.body === "string") {
+          explicitSent.push(init.body);
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+    });
+    expect(thirdFlush.flushedCount).toBe(1);
+    expect(explicitSent).toEqual([
+      JSON.stringify({ url: "https://almetia.com/explicit-bind" }),
+    ]);
+    expect(store.getOutboxItem("other-space-link")?.space_id).toBe("space-a");
 
     store.close();
   });

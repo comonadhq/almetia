@@ -225,6 +225,9 @@ export async function flushOutbox(
   const base = options.apiBaseUrl.replace(/\/$/, "");
   const activeSpaceId =
     options.spaceId ?? options.store.getActiveSpaceId() ?? "";
+  if (activeSpaceId.length > 0) {
+    options.store.assignUnassignedOutboxSpace(activeSpaceId);
+  }
   const nowIso = options.nowIso ?? new Date().toISOString();
   const items = options.store.listOutbox({
     spaceId: activeSpaceId,
