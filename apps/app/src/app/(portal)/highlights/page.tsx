@@ -702,6 +702,7 @@ export default function HighlightsPage() {
   const [editingHighlight, setEditingHighlight] =
     useState<HighlightItem | null>(null);
   const [editDialogOpen, setEditDialogOpen] = useState(false);
+  const [editSessionId, setEditSessionId] = useState(0);
   const [projects, setProjects] = useState<readonly ProjectSummary[]>([]);
   const [assignHighlight, setAssignHighlight] = useState<HighlightItem | null>(
     null,
@@ -799,6 +800,7 @@ export default function HighlightsPage() {
       (item) => item.id === highlightId,
     );
     if (inCurrent !== undefined && inCurrent.documentId === null) {
+      setEditSessionId((prev) => prev + 1);
       setEditingHighlight(inCurrent);
       setEditDialogOpen(true);
       return;
@@ -817,6 +819,7 @@ export default function HighlightsPage() {
         (item) => item.id === highlightId && item.documentId === null,
       );
       if (match !== undefined) {
+        setEditSessionId((prev) => prev + 1);
         setEditingHighlight(match);
         setEditDialogOpen(true);
       } else {
@@ -1056,6 +1059,7 @@ export default function HighlightsPage() {
                   item={item}
                   onEdit={(target) => {
                     editLookupSeqRef.current += 1;
+                    setEditSessionId((prev) => prev + 1);
                     setEditingHighlight(target);
                     setEditDialogOpen(true);
                   }}
@@ -1072,7 +1076,7 @@ export default function HighlightsPage() {
       </section>
 
       <EditStandaloneDialog
-        key={editingHighlight?.id ?? "none"}
+        key={`${editingHighlight?.id ?? "none"}:${String(editSessionId)}`}
         highlight={editingHighlight}
         open={editDialogOpen}
         onOpenChange={(nextOpen) => {

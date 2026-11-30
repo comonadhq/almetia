@@ -564,4 +564,54 @@ describe("B07 portal M2 regression guards", () => {
       expect(screen.getByText("6 cards ready for review")).toBeTruthy();
     });
   });
+
+  test("Highlights resets EditStandaloneDialog draft when reopened after Cancel", async () => {
+    const user = userEvent.setup();
+    const hlA = makeStandaloneHighlight(
+      "60000000-0000-4000-8000-000000000001",
+      "Saved standalone passage",
+    );
+
+    installFetchMock((url) => {
+      if (url.includes("/trpc/highlights.list")) {
+        return trpcOk({ highlights: [hlA] });
+      }
+      if (url.includes("/trpc/projects.list")) {
+        return trpcOk({ projects: [] });
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+
+    const { default: HighlightsPage } =
+      await import("../app/(portal)/highlights/page");
+    render(<HighlightsPage />);
+
+    await screen.findByText("Saved standalone passage");
+    await user.click(screen.getByRole("button", { name: "Edit" }));
+
+    const firstDialog = await screen.findByRole("dialog", {
+      name: "Edit Standalone Highlight",
+    });
+    const firstTextarea = within(firstDialog).getByRole("textbox", {
+      name: "Passage text",
+    });
+    await user.clear(firstTextarea);
+    await user.type(firstTextarea, "Canceled draft text");
+    await user.click(
+      within(firstDialog).getByRole("button", { name: "Cancel" }),
+    );
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", { name: "Edit Standalone Highlight" }),
+      ).toBeNull();
+    });
+
+    await user.click(screen.getByRole("button", { name: "Edit" }));
+    const reopenedDialog = await screen.findByRole("dialog", {
+      name: "Edit Standalone Highlight",
+    });
+    expect(
+      within(reopenedDialog).getByRole("textbox", { name: "Passage text" }),
+    ).toHaveProperty("value", "Saved standalone passage");
+  });
 });
