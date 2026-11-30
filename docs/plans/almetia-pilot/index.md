@@ -71,6 +71,7 @@ Done when. `bun run test:e2e:pilot` passes 5 of 5 journey stages, from a share i
 | D18 | tech | Device SQLite stays in app data under iOS data protection or desktop disk encryption, with a 500 MB cap that evicts the oldest read Snapshots | A custom cipher | two-way | user R2 | plan |
 | D19 | decision | iOS ships first, and Android starts after the pilot shows demand | Android in M3 | two-way | user R2 | spec section 14 |
 | D20 | rule | Portal, site, desktop and clipper UI use `@ui-sdk/react` parts from `packages/ui` with Geist tokens and fonts, and the Fumadocs site takes only the tokens and fonts | Hand-rolled controls or a second kit in an app | two-way | user R2 | B04 D11 |
+| D21 | tech | The tracker is GitHub Issues on `vahaah/almetia`, which `astack plan export` writes | Linear | two-way | user R3 | plan |
 
 ## Milestones
 
@@ -190,4 +191,4 @@ Blocks.
 
 ## Unresolved questions
 
-1. Will you create a Linear `team` named Almetia with key `ALM`, so the approved export can run? Recommended. Yes, because Linear has none for Almetia, and its five `teams` serve other products (principle never-block-on-the-human). Rejected. Export to GitHub Issues on `vahaah/almetia`, which `astack board` reads less well.
+None.
