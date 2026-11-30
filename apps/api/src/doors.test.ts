@@ -212,6 +212,7 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       "/brain/search",
       "/documents",
       "/documents/detail",
+      "/documents/retry-cache",
       "/documents/save-url",
       "/documents/triage",
       "/highlights",

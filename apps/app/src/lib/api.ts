@@ -43,6 +43,8 @@ export const DocumentItemSchema = z.object({
   readingStatus: TriageStateSchema,
   brainStatus: BrainStateSchema,
   fetchStatus: z.string(),
+  fetchError: z.string().nullable().optional(),
+  fetchAttempts: z.number().int().nonnegative().optional(),
   readingProgress: z.number().optional(),
   aiSummary: z.string().nullable().optional(),
   createdAt: z.string(),
@@ -285,6 +287,27 @@ export function saveUrl(
       jobQueued: z.boolean(),
     }),
     { method: "POST", body: JSON.stringify(input) },
+  );
+}
+
+export function retryDocumentCache(
+  client: AlmetiaApiClient,
+  documentId: string,
+) {
+  return requestJson(
+    client,
+    "/documents/retry-cache",
+    z.object({
+      document: z.object({
+        id: z.string(),
+        fetchStatus: z.string(),
+        fetchError: z.string().nullable(),
+        fetchAttempts: z.number().int().nonnegative(),
+      }),
+      jobQueued: z.boolean(),
+      idempotencyKey: z.string().nullable(),
+    }),
+    { method: "POST", body: JSON.stringify({ documentId }) },
   );
 }
 

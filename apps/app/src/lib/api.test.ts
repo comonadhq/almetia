@@ -7,6 +7,7 @@ import {
   fetchTriageQueue,
   formatSpaceInboxAddress,
   listApiTokens,
+  retryDocumentCache,
   revokeApiToken,
   rotateSpaceInboxSlug,
   searchBrain,
@@ -209,5 +210,35 @@ describe("@almetia/app client helpers", () => {
         },
       },
     });
+  });
+
+  test("retryDocumentCache posts documentId and parses pending response", async () => {
+    const client = createApiClient({
+      baseUrl: "https://api.almetia.com",
+      token: "jwt-test",
+      fetchFn: async (url, init) => {
+        expect(url).toBe("https://api.almetia.com/v1/documents/retry-cache");
+        expect(init?.method).toBe("POST");
+        expect(init?.body).toBe(JSON.stringify({ documentId: "doc-1" }));
+        return new Response(
+          JSON.stringify({
+            document: {
+              id: "doc-1",
+              fetchStatus: "pending",
+              fetchError: null,
+              fetchAttempts: 1,
+            },
+            jobQueued: true,
+            idempotencyKey: "key-retry-2",
+          }),
+          { status: 200 },
+        );
+      },
+    });
+
+    const retried = await retryDocumentCache(client, "doc-1");
+    expect(retried.document.fetchStatus).toBe("pending");
+    expect(retried.jobQueued).toBe(true);
+    expect(retried.idempotencyKey).toBe("key-retry-2");
   });
 });

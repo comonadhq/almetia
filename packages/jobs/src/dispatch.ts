@@ -49,11 +49,15 @@ export interface JobTransport {
 export function computeJobIdempotencyKey<K extends JobName>(
   jobName: K,
   payload: JobPayloadFor<K>,
+  retryNonce?: string,
 ): string {
   const entries = Object.entries(payload).sort(([a], [b]) =>
     a.localeCompare(b),
   );
-  const canonical = JSON.stringify([jobName, entries]);
+  const canonical =
+    retryNonce !== undefined
+      ? JSON.stringify([jobName, entries, retryNonce])
+      : JSON.stringify([jobName, entries]);
   return createHash("sha256")
     .update(canonical, "utf8")
     .digest("hex")
@@ -76,6 +80,8 @@ export function parseJobPayload<K extends JobName>(
 
 export interface DispatchOptions {
   readonly timeoutMs?: number;
+  readonly idempotencyKey?: string;
+  readonly retryNonce?: string;
 }
 
 export function dispatchJob<K extends JobName>(
@@ -94,7 +100,11 @@ export function dispatchJob<K extends JobName>(
     );
   }
 
-  const idempotencyKey = computeJobIdempotencyKey(jobName, parsed.payload);
+  const idempotencyKey =
+    options.idempotencyKey !== undefined &&
+    options.idempotencyKey.trim().length > 0
+      ? options.idempotencyKey.trim()
+      : computeJobIdempotencyKey(jobName, parsed.payload, options.retryNonce);
   const timeoutMs = options.timeoutMs ?? 5_000;
 
   return Effect.tryPromise({

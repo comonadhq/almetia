@@ -413,4 +413,90 @@ describe("apps/api ingestion and triage doors [control:ingestion-idempotent]", (
     expect(body2.document.id).toBe(body1.document.id);
     expect(body2.deduplicated).toBe(true);
   });
+
+  test("documents.retryCache resets a failed Document to pending with a fresh idempotency key and refuses blocked_target", async () => {
+    const transport = createInMemoryJobTransport();
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/ing", fetchFn: jwksFetch },
+      jobTransport: transport,
+    });
+
+    const saveResp = await app.request("/v1/documents/save-url", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        url: "https://retry.example/transient-failure",
+        title: "Transient Failure",
+      }),
+    });
+    expect(saveResp.status).toBe(200);
+    const saved = z
+      .object({ document: z.object({ id: z.string() }) })
+      .parse(await saveResp.json());
+    expect(transport.runs.length).toBe(1);
+    const firstKey = transport.runs[0]?.idempotencyKey;
+    expect(firstKey).toBeDefined();
+
+    await spaceDb.db
+      .update(documents)
+      .set({
+        fetchStatus: "failed",
+        fetchError: "http_error: HTTP 503",
+        fetchAttempts: 1,
+      })
+      .where(eq(documents.id, saved.document.id));
+
+    const retryResp = await app.request("/v1/documents/retry-cache", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({ documentId: saved.document.id }),
+    });
+    expect(retryResp.status).toBe(200);
+    const retried = z
+      .object({
+        document: z.object({
+          id: z.string(),
+          fetchStatus: z.string(),
+          fetchError: z.string().nullable(),
+        }),
+        jobQueued: z.boolean(),
+        idempotencyKey: z.string().nullable(),
+      })
+      .parse(await retryResp.json());
+    expect(retried.document.fetchStatus).toBe("pending");
+    expect(retried.document.fetchError).toBeNull();
+    expect(retried.jobQueued).toBe(true);
+    expect(transport.runs.length).toBe(2);
+    expect(transport.runs[1]?.idempotencyKey).not.toBe(firstKey);
+    expect(retried.idempotencyKey).toBe(
+      transport.runs[1]?.idempotencyKey ?? null,
+    );
+
+    await spaceDb.db
+      .update(documents)
+      .set({
+        fetchStatus: "failed",
+        fetchError: "blocked_target",
+        fetchAttempts: 2,
+      })
+      .where(eq(documents.id, saved.document.id));
+
+    const blockedRetry = await app.request("/v1/documents/retry-cache", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({ documentId: saved.document.id }),
+    });
+    expect(blockedRetry.status).toBe(400);
+    expect(transport.runs.length).toBe(2);
+  });
 });

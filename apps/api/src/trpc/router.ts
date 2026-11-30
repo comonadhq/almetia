@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import {
   AppleBooksImportPayloadSchema,
   type CanonicalImportBatch,
@@ -65,6 +65,10 @@ const ListDocumentsInputSchema = z.strictObject({
 });
 
 const GetDocumentInputSchema = z.strictObject({
+  documentId: z.uuid(),
+});
+
+const RetryCacheInputSchema = z.strictObject({
   documentId: z.uuid(),
 });
 
@@ -526,6 +530,8 @@ export const appRouter = createTRPCRouter({
                     readingStatus: documents.readingStatus,
                     brainStatus: documents.brainStatus,
                     fetchStatus: documents.fetchStatus,
+                    fetchError: documents.fetchError,
+                    fetchAttempts: documents.fetchAttempts,
                     readingProgress: documents.readingProgress,
                     syncSeq: documents.syncSeq,
                     createdAt: documents.createdAt,
@@ -639,6 +645,8 @@ export const appRouter = createTRPCRouter({
                     readingStatus: doc.readingStatus,
                     brainStatus: doc.brainStatus,
                     fetchStatus: doc.fetchStatus,
+                    fetchError: doc.fetchError,
+                    fetchAttempts: doc.fetchAttempts,
                     aiSummary: doc.aiSummary,
                     createdAt: doc.createdAt.toISOString(),
                     updatedAt: doc.updatedAt.toISOString(),
@@ -714,6 +722,8 @@ export const appRouter = createTRPCRouter({
                   readingStatus: documents.readingStatus,
                   brainStatus: documents.brainStatus,
                   fetchStatus: documents.fetchStatus,
+                  fetchError: documents.fetchError,
+                  fetchAttempts: documents.fetchAttempts,
                 };
                 const exactRows = await tx
                   .select(selectFields)
@@ -791,10 +801,14 @@ export const appRouter = createTRPCRouter({
         }
 
         const { document: savedDocument, deduplicated } = inserted.value;
+        const isBlockedTarget =
+          savedDocument.fetchStatus === "failed" &&
+          savedDocument.fetchError === "blocked_target";
         const shouldQueueCache =
-          !deduplicated ||
-          savedDocument.fetchStatus === "pending" ||
-          savedDocument.fetchStatus === "failed";
+          !isBlockedTarget &&
+          (!deduplicated ||
+            savedDocument.fetchStatus === "pending" ||
+            savedDocument.fetchStatus === "failed");
         let jobQueued = false;
         if (shouldQueueCache) {
           const dispatched = await Effect.runPromiseExit(
@@ -811,6 +825,169 @@ export const appRouter = createTRPCRouter({
           jobQueued,
           deduplicated,
         };
+      }),
+
+    retryCache: scopedProcedure("documents:write")
+      .meta({
+        rest: { method: "POST", path: "/documents/retry-cache" },
+        mcp: {
+          tool: "documents_retry_cache",
+          title: "Retry Document background cache",
+          description:
+            "Resets a failed Document to pending and dispatches a new cache job with a fresh idempotency key unless blocked.",
+          readOnly: false,
+        },
+        scope: "documents:write",
+        inputSchema: RetryCacheInputSchema,
+      })
+      .input(RetryCacheInputSchema)
+      .mutation(async ({ ctx, input }) => {
+        type RetryOutcome =
+          | { readonly kind: "not_found" }
+          | { readonly kind: "missing_url" }
+          | { readonly kind: "blocked_target" }
+          | { readonly kind: "not_failed" }
+          | {
+              readonly kind: "reset";
+              readonly document: {
+                readonly id: string;
+                readonly spaceId: string;
+                readonly title: string;
+                readonly canonicalUrl: string | null;
+                readonly fetchStatus: string;
+                readonly fetchError: string | null;
+                readonly fetchAttempts: number;
+              };
+            };
+
+        const layer = makeSpaceDbLayer(ctx.spaceDb);
+        const result = await runDomainEffect(
+          withSpaceTxEffect(
+            { userId: ctx.principal.userId, role: "authenticated" },
+            (tx) =>
+              Effect.promise<RetryOutcome>(async () => {
+                const rows = await tx
+                  .select({
+                    id: documents.id,
+                    canonicalUrl: documents.canonicalUrl,
+                    fetchStatus: documents.fetchStatus,
+                    fetchError: documents.fetchError,
+                    fetchAttempts: documents.fetchAttempts,
+                  })
+                  .from(documents)
+                  .where(
+                    and(
+                      eq(documents.spaceId, ctx.principal.spaceId),
+                      eq(documents.id, input.documentId),
+                      isNull(documents.deletedAt),
+                    ),
+                  )
+                  .limit(1);
+                const doc = rows[0];
+                if (doc === undefined) {
+                  return { kind: "not_found" };
+                }
+                if (
+                  doc.canonicalUrl === null ||
+                  doc.canonicalUrl.trim().length === 0
+                ) {
+                  return { kind: "missing_url" };
+                }
+                if (doc.fetchError === "blocked_target") {
+                  return { kind: "blocked_target" };
+                }
+                if (doc.fetchStatus !== "failed") {
+                  return { kind: "not_failed" };
+                }
+                const updatedRows = await tx
+                  .update(documents)
+                  .set({
+                    fetchStatus: "pending",
+                    fetchError: null,
+                  })
+                  .where(
+                    and(
+                      eq(documents.spaceId, ctx.principal.spaceId),
+                      eq(documents.id, input.documentId),
+                      isNull(documents.deletedAt),
+                    ),
+                  )
+                  .returning({
+                    id: documents.id,
+                    spaceId: documents.spaceId,
+                    title: documents.title,
+                    canonicalUrl: documents.canonicalUrl,
+                    fetchStatus: documents.fetchStatus,
+                    fetchError: documents.fetchError,
+                    fetchAttempts: documents.fetchAttempts,
+                  });
+                const updated = updatedRows[0];
+                if (updated === undefined) {
+                  return { kind: "not_found" };
+                }
+                return { kind: "reset", document: updated };
+              }),
+          ),
+          layer,
+        );
+
+        if (!result.ok) {
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Failed to retry Document cache",
+          });
+        }
+
+        const outcome = result.value;
+        switch (outcome.kind) {
+          case "not_found":
+            throw new TRPCError({
+              code: "NOT_FOUND",
+              message: "Document not found",
+            });
+          case "missing_url":
+            throw new TRPCError({
+              code: "BAD_REQUEST",
+              message: "Document has no URL to cache",
+            });
+          case "blocked_target":
+            throw new TRPCError({
+              code: "BAD_REQUEST",
+              message: "Blocked targets cannot be retried",
+            });
+          case "not_failed":
+            throw new TRPCError({
+              code: "BAD_REQUEST",
+              message: "Only failed Documents can be retried",
+            });
+          case "reset": {
+            const retryNonce = `retry:${String(outcome.document.fetchAttempts)}:${randomUUID()}`;
+            const dispatched = await Effect.runPromiseExit(
+              dispatchJob(
+                ctx.jobTransport,
+                "document.cache_url",
+                {
+                  spaceId: ctx.principal.spaceId,
+                  documentId: outcome.document.id,
+                },
+                { retryNonce },
+              ),
+            );
+            const jobQueued = dispatched._tag === "Success";
+            return {
+              document: outcome.document,
+              jobQueued,
+              idempotencyKey:
+                dispatched._tag === "Success"
+                  ? dispatched.value.idempotencyKey
+                  : null,
+            };
+          }
+          default: {
+            const unhandled: never = outcome;
+            return unhandled;
+          }
+        }
       }),
 
     triage: scopedProcedure("documents:write")

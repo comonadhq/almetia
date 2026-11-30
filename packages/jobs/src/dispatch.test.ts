@@ -176,4 +176,39 @@ describe("@almetia/jobs [criterion:JOB-1] [control:trigger-ids-only]", () => {
       },
     ]);
   });
+
+  test("retryNonce generates a fresh idempotencyKey per retry while keeping payload IDs-only", async () => {
+    const transport = createInMemoryJobTransport();
+    const initial = await Effect.runPromise(
+      dispatchJob(transport, "document.cache_url", {
+        spaceId: SPACE_ID,
+        documentId: DOC_ID,
+      }),
+    );
+    const retry1 = await Effect.runPromise(
+      dispatchJob(
+        transport,
+        "document.cache_url",
+        { spaceId: SPACE_ID, documentId: DOC_ID },
+        { retryNonce: "retry:1:a" },
+      ),
+    );
+    const retry2 = await Effect.runPromise(
+      dispatchJob(
+        transport,
+        "document.cache_url",
+        { spaceId: SPACE_ID, documentId: DOC_ID },
+        { retryNonce: "retry:2:b" },
+      ),
+    );
+
+    expect(retry1.idempotencyKey).not.toBe(initial.idempotencyKey);
+    expect(retry2.idempotencyKey).not.toBe(retry1.idempotencyKey);
+    expect(retry2.idempotencyKey).not.toBe(initial.idempotencyKey);
+    expect(transport.runs.map((r) => r.payload)).toEqual([
+      { spaceId: SPACE_ID, documentId: DOC_ID },
+      { spaceId: SPACE_ID, documentId: DOC_ID },
+      { spaceId: SPACE_ID, documentId: DOC_ID },
+    ]);
+  });
 });
