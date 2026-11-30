@@ -141,7 +141,9 @@ export async function smokeRoutes(
         const safeName =
           route === "/"
             ? "inbox"
-            : route.replace(/^\//, "").replace(/[^a-zA-Z0-9_-]+/g, "-");
+            : route.startsWith("/documents/")
+              ? "reader"
+              : route.replace(/^\//, "").replace(/[^a-zA-Z0-9_-]+/g, "-");
         const screenshotPath =
           options.screenshotDir !== undefined
             ? join(
@@ -359,6 +361,7 @@ test.describe("Almetia UI axe smoke", () => {
     await smokeRoutes(["/login"], {
       page,
       screenshotDir,
+      checkSidewaysScroll: true,
     });
 
     await page.goto(

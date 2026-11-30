@@ -40,7 +40,14 @@ describe("Geist UI tokens", () => {
     }
 
     expect(
-      findHexColorViolations(["packages/ui/src/styles/tokens.css"]),
+      findHexColorViolations([
+        "packages/ui/src",
+        "apps/app/src",
+        "apps/web/src",
+        "apps/docs/src",
+        "apps/extension/src",
+        "apps/extension/public",
+      ]),
     ).toEqual([]);
   });
 
