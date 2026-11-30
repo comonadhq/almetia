@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { openAutoSqlite } from "./driver";
 import type { SyncDeltaPayload } from "./schema";
-import { createLocalSpaceStore, markFailed } from "./store";
+import { createLocalSpaceStore, markFailed, wipe } from "./store";
 
 describe("@almetia/sqlite-sync", () => {
   test("applies monotonic sync_seq deltas idempotently and propagates soft deletes [control:sqlite-sync-idempotent]", async () => {
@@ -238,6 +238,129 @@ describe("@almetia/sqlite-sync", () => {
       notes: [],
     });
     expect(store.getSyncCursor()).toEqual({ xid: 101, seq: 11 });
+
+    store.close();
+  });
+
+  test("wipes every synced table, sync_meta, and sync_outbox to zero rows [control:wipe-empty]", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+
+    store.applyDelta({
+      cursorXid: 20,
+      cursorSeq: 5,
+      nextCursor: { xid: 20, seq: 5 },
+      hasMore: false,
+      documents: [
+        {
+          id: "doc-wipe-1",
+          spaceId: "space-a",
+          kind: "web",
+          title: "Doc",
+          author: null,
+          canonicalUrl: null,
+          readingStatus: "inbox",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 1,
+          syncXid: 20,
+          updatedAt: "2026-11-30T00:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      snapshots: [
+        {
+          id: "snap-wipe-1",
+          spaceId: "space-a",
+          documentId: "doc-wipe-1",
+          markdownContent: "# Body",
+          extractedWith: "defuddle",
+          contentHash: "h1",
+          syncSeq: 2,
+          syncXid: 20,
+          capturedAt: "2026-11-30T00:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      highlights: [
+        {
+          id: "hl-wipe-1",
+          spaceId: "space-a",
+          documentId: "doc-wipe-1",
+          text: "Passage",
+          note: null,
+          color: null,
+          locationStart: null,
+          contentHash: "h2",
+          syncSeq: 3,
+          syncXid: 20,
+          updatedAt: "2026-11-30T00:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      recallCards: [
+        {
+          id: "card-wipe-1",
+          spaceId: "space-a",
+          highlightId: "hl-wipe-1",
+          mode: "cloze",
+          front: "Front",
+          back: null,
+          dueAt: "2026-11-30T00:00:00.000Z",
+          reps: 0,
+          muted: false,
+          syncSeq: 4,
+          syncXid: 20,
+          updatedAt: "2026-11-30T00:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      notes: [
+        {
+          id: "note-wipe-1",
+          spaceId: "space-a",
+          title: "Note",
+          slug: "note-wipe",
+          bodyMarkdown: "Body",
+          syncSeq: 5,
+          syncXid: 20,
+          updatedAt: "2026-11-30T00:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+    });
+    store.enqueueOutbox(
+      "ob-wipe-1",
+      "save_url",
+      { url: "https://almetia.com/wipe" },
+      { spaceId: "space-a" },
+    );
+
+    expect(store.getTableRowCounts()).toEqual({
+      documents: 1,
+      documentSnapshots: 1,
+      highlights: 1,
+      recallCards: 1,
+      notes: 1,
+      syncMeta: 3,
+      syncOutbox: 1,
+    });
+
+    wipe(store);
+
+    expect(store.getTableRowCounts()).toEqual({
+      documents: 0,
+      documentSnapshots: 0,
+      highlights: 0,
+      recallCards: 0,
+      notes: 0,
+      syncMeta: 0,
+      syncOutbox: 0,
+    });
+    expect(store.getSyncCursor()).toEqual({ xid: 0, seq: 0 });
+    expect(store.getActiveSpaceId()).toBeNull();
 
     store.close();
   });

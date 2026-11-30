@@ -170,6 +170,7 @@ export interface LocalSpaceStore {
   readonly discard: (id: string) => void;
   readonly deleteOutboxItem: (id: string) => void;
   readonly countPendingOutbox: (spaceId?: string) => number;
+  readonly wipe: () => void;
   readonly getStats: () => SyncCursorState;
   readonly close: () => void;
 }
@@ -180,6 +181,10 @@ export function markFailed(
   reason: string,
 ): void {
   store.markFailed(id, reason);
+}
+
+export function wipe(store: LocalSpaceStore): void {
+  store.wipe();
 }
 
 const SYNCED_TABLES = [
@@ -692,6 +697,17 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
       const first = rows[0];
       if (first === undefined) return 0;
       return CountRowSchema.parse(first).count;
+    },
+    wipe() {
+      driver.transaction(() => {
+        driver.run("delete from documents");
+        driver.run("delete from document_snapshots");
+        driver.run("delete from highlights");
+        driver.run("delete from recall_cards");
+        driver.run("delete from notes");
+        driver.run("delete from sync_meta");
+        driver.run("delete from sync_outbox");
+      });
     },
     getStats,
     close() {

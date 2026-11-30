@@ -7,14 +7,21 @@ import {
   useState,
 } from "react";
 import { AppState } from "react-native";
-import { getMobileSupabaseClient, signOutMobile } from "./supabase";
+import {
+  getMobileSupabaseClient,
+  signOutMobile,
+  type SignOutMobileOptions,
+  type SignOutMobileResult,
+} from "./supabase";
 
 interface MobileAuthState {
   readonly session: Session | null;
   readonly userEmail: string | null;
   readonly loading: boolean;
   readonly configured: boolean;
-  readonly signOut: () => Promise<void>;
+  readonly signOut: (
+    options?: SignOutMobileOptions,
+  ) => Promise<SignOutMobileResult>;
 }
 
 const MobileAuthContext = createContext<MobileAuthState>({
@@ -22,7 +29,11 @@ const MobileAuthContext = createContext<MobileAuthState>({
   userEmail: null,
   loading: false,
   configured: false,
-  signOut: async () => {},
+  signOut: async () => ({
+    status: "signed_out",
+    discardedPendingCount: 0,
+    warned: false,
+  }),
 });
 
 export function MobileAuthProvider({

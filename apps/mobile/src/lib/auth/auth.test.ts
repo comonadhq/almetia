@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { createLocalSpaceStore, openAutoSqlite } from "@almetia/sqlite-sync";
 import {
   createChunkedSecureStorage,
   normalizeMobileEmail,
@@ -6,6 +7,7 @@ import {
   sanitizeMobileOtpCode,
   type SecureStoreBackend,
 } from "./secure-storage";
+import { performMobileSignOut, performMobileSpaceSwitch } from "./sign-out";
 
 function createLimitEnforcingBackend(maxBytes = 2048): {
   readonly backend: SecureStoreBackend;
@@ -91,5 +93,155 @@ describe("@almetia/mobile auth storage and callback helpers", () => {
       "alex@almetia.com",
     );
     expect(sanitizeMobileOtpCode("Code: 123 456 789")).toBe("123456");
+  });
+
+  test("warns when pending changes wait and wipes synced tables, file, and session keys on sign-out and Space switch", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceId("space-a");
+    store.applyDelta({
+      cursorXid: 10,
+      cursorSeq: 1,
+      nextCursor: { xid: 10, seq: 1 },
+      hasMore: false,
+      documents: [
+        {
+          id: "doc-mobile-a",
+          spaceId: "space-a",
+          kind: "web",
+          title: "Space A Doc",
+          author: null,
+          canonicalUrl: null,
+          readingStatus: "inbox",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 1,
+          syncXid: 10,
+          updatedAt: "2026-11-30T00:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+    });
+    store.enqueueOutbox(
+      "pending-a-1",
+      "save_url",
+      { url: "https://almetia.com/pending" },
+      { spaceId: "space-a" },
+    );
+
+    const { backend, map } = createLimitEnforcingBackend(2048);
+    const storage = createChunkedSecureStorage(backend);
+    await storage.setItem("sb-almetia-auth-token", '{"access_token":"jwt-a"}');
+
+    let deletedFileCount = 0;
+    let remoteSignOutCount = 0;
+    let unregisteredCount = 0;
+
+    const cancelled = await performMobileSignOut({
+      store,
+      storage,
+      deleteLocalDatabaseFile: () => {
+        deletedFileCount += 1;
+      },
+      signOutRemote: async () => {
+        remoteSignOutCount += 1;
+      },
+      unregisterBackgroundSync: async () => {
+        unregisteredCount += 1;
+      },
+      confirmDiscardPending: () => false,
+    });
+    expect(cancelled).toEqual({
+      status: "cancelled",
+      pendingCount: 1,
+      warned: true,
+    });
+    expect(store.listDocuments().length).toBe(1);
+    expect(map.size).toBeGreaterThan(0);
+
+    const signedOut = await performMobileSignOut({
+      store,
+      storage,
+      deleteLocalDatabaseFile: () => {
+        deletedFileCount += 1;
+      },
+      signOutRemote: async () => {
+        remoteSignOutCount += 1;
+      },
+      unregisterBackgroundSync: async () => {
+        unregisteredCount += 1;
+      },
+      confirmDiscardPending: (count) => count === 1,
+    });
+    expect(signedOut).toEqual({
+      status: "signed_out",
+      discardedPendingCount: 1,
+      warned: true,
+    });
+    expect(deletedFileCount).toBe(1);
+    expect(remoteSignOutCount).toBe(1);
+    expect(unregisteredCount).toBe(1);
+    expect(map.size).toBe(0);
+    expect(store.getTableRowCounts()).toEqual({
+      documents: 0,
+      documentSnapshots: 0,
+      highlights: 0,
+      recallCards: 0,
+      notes: 0,
+      syncMeta: 0,
+      syncOutbox: 0,
+    });
+
+    store.setActiveSpaceId("space-a");
+    store.applyDelta({
+      cursorXid: 12,
+      cursorSeq: 2,
+      nextCursor: { xid: 12, seq: 2 },
+      hasMore: false,
+      documents: [
+        {
+          id: "doc-mobile-a2",
+          spaceId: "space-a",
+          kind: "web",
+          title: "Space A Doc 2",
+          author: null,
+          canonicalUrl: null,
+          readingStatus: "inbox",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 2,
+          syncXid: 12,
+          updatedAt: "2026-11-30T00:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+    });
+
+    const switched = await performMobileSpaceSwitch({
+      store,
+      storage,
+      nextSpaceId: "space-b",
+    });
+    expect(switched).toEqual({
+      status: "switched",
+      wiped: true,
+      discardedPendingCount: 0,
+      warned: false,
+    });
+    expect(store.listDocuments()).toEqual([]);
+    expect(store.getActiveSpaceId()).toBe("space-b");
+
+    store.close();
   });
 });

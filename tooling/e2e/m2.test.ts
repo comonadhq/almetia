@@ -89,6 +89,9 @@ describe("Almetia M2 Mobile Offline End-to-End Journey", () => {
       fetchFn: apiFetch,
     });
     expect(shareRes.mode).toBe("uploaded");
+    if (shareRes.mode !== "uploaded") {
+      throw new Error("Expected shareRes to upload");
+    }
     expect(shareRes.documentId).toBeDefined();
     const documentId = shareRes.documentId ?? "";
 

@@ -6,12 +6,23 @@ import {
 import * as Linking from "expo-linking";
 import * as SecureStore from "expo-secure-store";
 import * as WebBrowser from "expo-web-browser";
+import { unregisterAlmetiaBackgroundSync } from "../background-sync";
+import { deleteMobileSpaceDatabase, getMobileSpaceStore } from "../local-db";
 import {
   createChunkedSecureStorage,
+  type MobileAuthStorage,
   normalizeMobileEmail,
   parseMobileAuthCallback,
   sanitizeMobileOtpCode,
 } from "./secure-storage";
+import {
+  type MobileSpaceSwitchResult,
+  performMobileSignOut,
+  performMobileSpaceSwitch,
+  type SignOutMobileResult,
+} from "./sign-out";
+
+export type { MobileSpaceSwitchResult, SignOutMobileResult } from "./sign-out";
 
 WebBrowser.maybeCompleteAuthSession();
 
@@ -38,6 +49,18 @@ export function getMobileRedirectUrl(): string {
 }
 
 let cachedClient: SupabaseClient | null = null;
+let cachedStorage: MobileAuthStorage | null = null;
+
+function getMobileAuthStorage(): MobileAuthStorage {
+  if (cachedStorage === null) {
+    cachedStorage = createChunkedSecureStorage({
+      getItemAsync: (key) => SecureStore.getItemAsync(key),
+      setItemAsync: (key, value) => SecureStore.setItemAsync(key, value),
+      deleteItemAsync: (key) => SecureStore.deleteItemAsync(key),
+    });
+  }
+  return cachedStorage;
+}
 
 export function getMobileSupabaseClient(): SupabaseClient | null {
   const env = readMobileSupabaseEnv();
@@ -45,11 +68,7 @@ export function getMobileSupabaseClient(): SupabaseClient | null {
     return null;
   }
   if (cachedClient === null) {
-    const storage = createChunkedSecureStorage({
-      getItemAsync: (key) => SecureStore.getItemAsync(key),
-      setItemAsync: (key, value) => SecureStore.setItemAsync(key, value),
-      deleteItemAsync: (key) => SecureStore.deleteItemAsync(key),
-    });
+    const storage = getMobileAuthStorage();
     cachedClient = createClient(env.url, env.publishableKey, {
       auth: {
         storage,
@@ -183,10 +202,47 @@ export async function signInWithMobileGoogle(): Promise<Session | null> {
   return exchangeMobileAuthCallbackUrl(result.url);
 }
 
-export async function signOutMobile(): Promise<void> {
+export interface SignOutMobileOptions {
+  readonly confirmDiscardPending?: (
+    pendingCount: number,
+  ) => Promise<boolean> | boolean;
+  readonly force?: boolean;
+}
+
+export async function signOutMobile(
+  options?: SignOutMobileOptions,
+): Promise<SignOutMobileResult> {
   const client = getMobileSupabaseClient();
-  if (client === null) {
-    return;
-  }
-  await client.auth.signOut();
+  return performMobileSignOut({
+    store: getMobileSpaceStore(),
+    storage: getMobileAuthStorage(),
+    deleteLocalDatabaseFile: deleteMobileSpaceDatabase,
+    unregisterBackgroundSync: unregisterAlmetiaBackgroundSync,
+    ...(options?.confirmDiscardPending !== undefined
+      ? { confirmDiscardPending: options.confirmDiscardPending }
+      : {}),
+    ...(options?.force !== undefined ? { force: options.force } : {}),
+    signOutRemote: async () => {
+      if (client !== null) {
+        await client.auth.signOut();
+      }
+    },
+  });
+}
+
+export async function switchMobileSpace(
+  nextSpaceId: string,
+  options?: SignOutMobileOptions,
+): Promise<MobileSpaceSwitchResult> {
+  return performMobileSpaceSwitch({
+    store: getMobileSpaceStore(),
+    storage: getMobileAuthStorage(),
+    nextSpaceId,
+    deleteLocalDatabaseFile: deleteMobileSpaceDatabase,
+    reopenStore: getMobileSpaceStore,
+    ...(options?.confirmDiscardPending !== undefined
+      ? { confirmDiscardPending: options.confirmDiscardPending }
+      : {}),
+    ...(options?.force !== undefined ? { force: options.force } : {}),
+  });
 }

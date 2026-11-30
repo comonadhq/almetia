@@ -1,6 +1,7 @@
 import { useRouter } from "expo-router";
 import { useState } from "react";
 import {
+  Alert,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -107,9 +108,31 @@ export default function MobileLoginScreen() {
     setBusy(true);
     setError(null);
     try {
-      await signOut();
-      setAwaitingCode(false);
-      setCode("");
+      const outcome = await signOut({
+        confirmDiscardPending: (pendingCount) =>
+          new Promise<boolean>((resolve) => {
+            Alert.alert(
+              "Pending changes will be deleted",
+              `${String(pendingCount)} local change(s) have not synced yet. Sign out and wipe local data?`,
+              [
+                {
+                  text: "Cancel",
+                  style: "cancel",
+                  onPress: () => resolve(false),
+                },
+                {
+                  text: "Sign out",
+                  style: "destructive",
+                  onPress: () => resolve(true),
+                },
+              ],
+            );
+          }),
+      });
+      if (outcome.status === "signed_out") {
+        setAwaitingCode(false);
+        setCode("");
+      }
     } finally {
       setBusy(false);
     }
