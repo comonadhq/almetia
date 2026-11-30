@@ -4,6 +4,7 @@ import {
   type CaptureEventsRow,
   captureEvents,
   documents,
+  notes,
   projectItems,
   projects,
   type SpaceDb,
@@ -915,6 +916,58 @@ export async function discardSpaceCaptureEvent(
     spaceDb,
     { userId: actor.userId, role: "authenticated" },
     (tx) => discardCaptureEvent(tx, actor.spaceId, eventId),
+  );
+}
+
+export interface CapturedNoteRecord {
+  readonly id: string;
+  readonly title: string;
+  readonly slug: string;
+  readonly bodyMarkdown: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export async function getCapturedNoteById(
+  spaceDb: SpaceDb,
+  actor: CaptureActor,
+  noteId: string,
+): Promise<CapturedNoteRecord | null> {
+  return withSpaceTransaction(
+    spaceDb,
+    { userId: actor.userId, role: "authenticated" },
+    async (tx) => {
+      const rows = await tx
+        .select({
+          id: notes.id,
+          title: notes.title,
+          slug: notes.slug,
+          bodyMarkdown: notes.bodyMarkdown,
+          createdAt: notes.createdAt,
+          updatedAt: notes.updatedAt,
+        })
+        .from(notes)
+        .where(
+          and(
+            eq(notes.spaceId, actor.spaceId),
+            eq(notes.id, noteId),
+            isNull(notes.deletedAt),
+          ),
+        )
+        .limit(1);
+      const row = rows[0];
+      if (row === undefined) {
+        return null;
+      }
+      return {
+        id: row.id,
+        title: row.title,
+        slug: row.slug,
+        bodyMarkdown: row.bodyMarkdown,
+        createdAt: row.createdAt.toISOString(),
+        updatedAt: row.updatedAt.toISOString(),
+      };
+    },
   );
 }
 

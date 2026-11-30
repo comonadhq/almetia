@@ -856,5 +856,16 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
     expect(capturesBlock).not.toMatch(
       /\bEffect\.|\bwithSpaceTxEffect\b|\brunDomainEffect\b/,
     );
+
+    const existingNoteBranchMatch =
+      /if\s*\(recorded\.kind === "existing"\)\s*\{[\s\S]*?return\s*\{[\s\S]*?captureEventId:\s*recorded\.event\.id,[\s\S]*?\};[\s\S]*?\}/.exec(
+        routerSource,
+      );
+    expect(existingNoteBranchMatch).not.toBeNull();
+    const existingNoteBranch = existingNoteBranchMatch?.[0] ?? "";
+    expect(existingNoteBranch).toContain("resultNoteId");
+    expect(existingNoteBranch).not.toMatch(
+      /\bEffect\.|\bwithSpaceTxEffect\b|\brunDomainEffect\b/,
+    );
   });
 });

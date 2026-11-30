@@ -76,6 +76,7 @@ import {
 import {
   attachDocumentToProject,
   discardSpaceCaptureEvent,
+  getCapturedNoteById,
   getSpaceCaptureEvent,
   linkCaptureEventAndReconcileDocument,
   linkCaptureEventResult,
@@ -2483,55 +2484,27 @@ export const appRouter = createTRPCRouter({
             });
           }
           const resultNoteId = recorded.event.resultNoteId;
-          const existingNote = await runDomainEffect(
-            withSpaceTxEffect(
-              { userId: ctx.principal.userId, role: "authenticated" },
-              (tx) =>
-                Effect.promise(async () => {
-                  const rows = await tx
-                    .select({
-                      id: notes.id,
-                      title: notes.title,
-                      slug: notes.slug,
-                      bodyMarkdown: notes.bodyMarkdown,
-                      createdAt: notes.createdAt,
-                      updatedAt: notes.updatedAt,
-                    })
-                    .from(notes)
-                    .where(
-                      and(
-                        eq(notes.spaceId, ctx.principal.spaceId),
-                        eq(notes.id, resultNoteId),
-                        isNull(notes.deletedAt),
-                      ),
-                    )
-                    .limit(1);
-                  return rows[0] ?? null;
-                }),
-            ),
-            layer,
-          );
-          if (!existingNote.ok) {
+          let existingNote: Awaited<ReturnType<typeof getCapturedNoteById>>;
+          try {
+            existingNote = await getCapturedNoteById(
+              ctx.spaceDb,
+              actor,
+              resultNoteId,
+            );
+          } catch {
             throw new TRPCError({
               code: "INTERNAL_SERVER_ERROR",
               message: "Failed to load existing Note",
             });
           }
-          if (existingNote.value === null) {
+          if (existingNote === null) {
             throw new TRPCError({
               code: "NOT_FOUND",
               message: "Completed capture Note no longer exists",
             });
           }
           return {
-            note: {
-              id: existingNote.value.id,
-              title: existingNote.value.title,
-              slug: existingNote.value.slug,
-              bodyMarkdown: existingNote.value.bodyMarkdown,
-              createdAt: existingNote.value.createdAt.toISOString(),
-              updatedAt: existingNote.value.updatedAt.toISOString(),
-            },
+            note: existingNote,
             linksCreated: 0,
             captureEventId: recorded.event.id,
           };
