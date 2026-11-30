@@ -1,0 +1,734 @@
+import { createHash, randomUUID } from "node:crypto";
+import {
+  type AlmetiaDb,
+  type CaptureEventsRow,
+  captureEvents,
+  projectItems,
+  projects,
+  type SpaceDb,
+  withSpaceTransaction,
+} from "@almetia/db";
+import { dispatchJob, type JobTransport } from "@almetia/jobs";
+import {
+  type CaptureCreateInput,
+  type CaptureEventDetail,
+  type CaptureEventState,
+  CaptureEventStateSchema,
+  type CaptureEventSummary,
+  type CaptureListInput,
+  type CaptureProvider,
+  CaptureProviderSchema,
+  canonicalizeCaptureValue,
+  DEFAULT_CAPTURE_LEASE_SECONDS,
+  DEFAULT_CAPTURE_MAX_RETRIES,
+} from "@almetia/schemas";
+import { and, desc, eq, isNull, sql } from "drizzle-orm";
+import { Cause, Effect, Exit, Option } from "effect";
+import { z } from "zod";
+
+export interface CaptureActor {
+  readonly userId: string;
+  readonly spaceId: string;
+}
+
+export type CaptureRecordOutcome =
+  | {
+      readonly kind: "claimed";
+      readonly event: CaptureEventDetail;
+      readonly claimToken: string;
+      readonly destinationProjectId: string | null;
+      readonly resolvedToInbox: boolean;
+    }
+  | {
+      readonly kind: "existing";
+      readonly event: CaptureEventDetail;
+    }
+  | {
+      readonly kind: "payload_conflict";
+      readonly event: CaptureEventDetail;
+      readonly message: string;
+    }
+  | {
+      readonly kind: "project_not_found";
+      readonly event: CaptureEventDetail;
+      readonly message: string;
+    };
+
+export type CaptureTransitionInput =
+  | {
+      readonly kind: "complete";
+      readonly eventId: string;
+      readonly claimToken: string;
+      readonly resultDocumentId?: string | null;
+      readonly resultHighlightId?: string | null;
+      readonly resultNoteId?: string | null;
+      readonly resolvedToInbox?: boolean;
+      readonly clearDestinationProject?: boolean;
+    }
+  | {
+      readonly kind: "fail";
+      readonly eventId: string;
+      readonly claimToken: string;
+      readonly errorCode: string;
+      readonly errorMessage: string;
+      readonly resolvedToInbox?: boolean;
+      readonly clearDestinationProject?: boolean;
+    };
+
+export type CaptureTransitionOutcome =
+  | { readonly kind: "updated"; readonly event: CaptureEventDetail }
+  | { readonly kind: "fenced_out" };
+
+export type CaptureRetryOutcome =
+  | {
+      readonly kind: "ok";
+      readonly event: CaptureEventDetail;
+      readonly jobQueued: boolean;
+    }
+  | { readonly kind: "not_found"; readonly message: string }
+  | {
+      readonly kind: "conflict";
+      readonly code:
+        "capture_terminal" | "retry_limit_reached" | "capture_in_progress";
+      readonly message: string;
+    };
+
+export type CaptureDiscardOutcome =
+  | { readonly kind: "ok"; readonly event: CaptureEventDetail }
+  | { readonly kind: "not_found"; readonly message: string }
+  | { readonly kind: "conflict"; readonly message: string };
+
+const SqlCaptureRowSchema = z.object({
+  id: z.string(),
+  space_id: z.string(),
+  provider: CaptureProviderSchema,
+  idempotency_key: z.string(),
+  payload_digest: z.string(),
+  state: CaptureEventStateSchema,
+  payload: z.record(z.string(), z.unknown()).nullable(),
+  payload_purged_at: z.string().nullable(),
+  destination_project_id: z.string().nullable(),
+  fallback_to_inbox: z.boolean(),
+  resolved_to_inbox: z.boolean(),
+  result_document_id: z.string().nullable(),
+  result_highlight_id: z.string().nullable(),
+  result_note_id: z.string().nullable(),
+  error_code: z.string().nullable(),
+  error_message: z.string().nullable(),
+  retry_count: z.coerce.number().int().nonnegative(),
+  claim_token: z.string().nullable(),
+  lease_expires_at: z.string().nullable(),
+  sync_seq: z.coerce.number().int().nonnegative(),
+  sync_xid: z.coerce.number().int().nonnegative(),
+  created_at: z.string(),
+  updated_at: z.string(),
+  completed_at: z.string().nullable(),
+});
+
+type SqlCaptureRow = z.infer<typeof SqlCaptureRowSchema>;
+
+const SQL_CAPTURE_COLUMNS = sql`
+  id::text as id,
+  space_id::text as space_id,
+  provider,
+  idempotency_key,
+  payload_digest,
+  state,
+  payload,
+  to_char(payload_purged_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') as payload_purged_at,
+  destination_project_id::text as destination_project_id,
+  fallback_to_inbox,
+  resolved_to_inbox,
+  result_document_id::text as result_document_id,
+  result_highlight_id::text as result_highlight_id,
+  result_note_id::text as result_note_id,
+  error_code,
+  error_message,
+  retry_count,
+  claim_token::text as claim_token,
+  to_char(lease_expires_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') as lease_expires_at,
+  sync_seq,
+  sync_xid,
+  to_char(created_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') as created_at,
+  to_char(updated_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') as updated_at,
+  to_char(completed_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') as completed_at
+`;
+
+function sqlRowToDetail(row: SqlCaptureRow): CaptureEventDetail {
+  return {
+    id: row.id,
+    spaceId: row.space_id,
+    provider: row.provider,
+    idempotencyKey: row.idempotency_key,
+    state: row.state,
+    destinationProjectId: row.destination_project_id,
+    fallbackToInbox: row.fallback_to_inbox,
+    resolvedToInbox: row.resolved_to_inbox,
+    resultDocumentId: row.result_document_id,
+    resultHighlightId: row.result_highlight_id,
+    resultNoteId: row.result_note_id,
+    errorCode: row.error_code,
+    errorMessage: row.error_message,
+    retryCount: row.retry_count,
+    payloadPurgedAt: row.payload_purged_at,
+    syncSeq: row.sync_seq,
+    syncXid: row.sync_xid,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    completedAt: row.completed_at,
+    payload: row.payload,
+    leaseExpiresAt: row.lease_expires_at,
+  };
+}
+
+function drizzleRowToSummary(row: CaptureEventsRow): CaptureEventSummary {
+  const provider = CaptureProviderSchema.parse(row.provider);
+  const state = CaptureEventStateSchema.parse(row.state);
+  return {
+    id: row.id,
+    spaceId: row.spaceId,
+    provider,
+    idempotencyKey: row.idempotencyKey,
+    state,
+    destinationProjectId: row.destinationProjectId,
+    fallbackToInbox: row.fallbackToInbox,
+    resolvedToInbox: row.resolvedToInbox,
+    resultDocumentId: row.resultDocumentId,
+    resultHighlightId: row.resultHighlightId,
+    resultNoteId: row.resultNoteId,
+    errorCode: row.errorCode,
+    errorMessage: row.errorMessage,
+    retryCount: row.retryCount,
+    payloadPurgedAt: row.payloadPurgedAt?.toISOString() ?? null,
+    syncSeq: row.syncSeq,
+    syncXid: row.syncXid,
+    createdAt: row.createdAt.toISOString(),
+    updatedAt: row.updatedAt.toISOString(),
+    completedAt: row.completedAt?.toISOString() ?? null,
+  };
+}
+
+function drizzleRowToDetail(row: CaptureEventsRow): CaptureEventDetail {
+  return {
+    ...drizzleRowToSummary(row),
+    payload: row.payload,
+    leaseExpiresAt: row.leaseExpiresAt?.toISOString() ?? null,
+  };
+}
+
+export function computeCapturePayloadDigest(
+  payload: Readonly<Record<string, unknown>>,
+): string {
+  return createHash("sha256")
+    .update(canonicalizeCaptureValue(payload), "utf8")
+    .digest("hex");
+}
+
+export function deriveCaptureIdempotencyKey(
+  provider: CaptureProvider,
+  payload: Readonly<Record<string, unknown>>,
+  explicitKey?: string,
+): string {
+  if (explicitKey !== undefined && explicitKey.trim().length > 0) {
+    return explicitKey.trim().slice(0, 256);
+  }
+  const digest = computeCapturePayloadDigest(payload).slice(0, 40);
+  return `auto:${provider}:${digest}`;
+}
+
+function formatDispatchFailure(exit: Exit.Failure<unknown>): string {
+  const failure = Cause.failureOption(exit.cause);
+  if (Option.isSome(failure)) {
+    const err = failure.value;
+    if (
+      typeof err === "object" &&
+      err !== null &&
+      "message" in err &&
+      typeof err.message === "string"
+    ) {
+      return err.message;
+    }
+  }
+  return Cause.pretty(exit.cause);
+}
+
+async function resolveProjectForCapture(
+  tx: AlmetiaDb,
+  spaceId: string,
+  requestedProjectId: string | null | undefined,
+): Promise<
+  | { readonly status: "none" }
+  | { readonly status: "valid"; readonly projectId: string }
+  | { readonly status: "missing" }
+> {
+  if (requestedProjectId === undefined || requestedProjectId === null) {
+    return { status: "none" };
+  }
+  const rows = await tx
+    .select({ id: projects.id })
+    .from(projects)
+    .where(
+      and(
+        eq(projects.spaceId, spaceId),
+        eq(projects.id, requestedProjectId),
+        isNull(projects.deletedAt),
+      ),
+    )
+    .limit(1);
+  if (rows[0] !== undefined) {
+    return { status: "valid", projectId: rows[0].id };
+  }
+  return { status: "missing" };
+}
+
+export async function recordCaptureEvent(
+  spaceDb: SpaceDb,
+  actor: CaptureActor,
+  input: CaptureCreateInput,
+  options?: {
+    readonly leaseSeconds?: number;
+    readonly claimToken?: string;
+  },
+): Promise<CaptureRecordOutcome> {
+  const leaseSeconds = options?.leaseSeconds ?? DEFAULT_CAPTURE_LEASE_SECONDS;
+  const claimToken = options?.claimToken ?? randomUUID();
+  const fallbackToInbox = input.fallbackToInbox ?? true;
+  const payloadDigest = computeCapturePayloadDigest(input.payload);
+  const idempotencyKey = deriveCaptureIdempotencyKey(
+    input.provider,
+    input.payload,
+    input.idempotencyKey,
+  );
+
+  return withSpaceTransaction(
+    spaceDb,
+    { userId: actor.userId, role: "authenticated" },
+    async (tx) => {
+      const projectCheck = await resolveProjectForCapture(
+        tx,
+        actor.spaceId,
+        input.destinationProjectId,
+      );
+      const storedProjectId =
+        projectCheck.status === "valid" ? projectCheck.projectId : null;
+      const missingProject = projectCheck.status === "missing";
+      const resolvedToInbox = missingProject && fallbackToInbox;
+
+      const rawInserted = await tx.execute(sql`
+        insert into public.capture_events (
+          space_id,
+          provider,
+          idempotency_key,
+          payload_digest,
+          payload,
+          destination_project_id,
+          fallback_to_inbox
+        ) values (
+          ${actor.spaceId}::uuid,
+          ${input.provider}::text,
+          ${idempotencyKey}::text,
+          ${payloadDigest}::text,
+          ${JSON.stringify(input.payload)}::jsonb,
+          ${storedProjectId}::uuid,
+          ${fallbackToInbox}::boolean
+        )
+        on conflict (space_id, provider, idempotency_key) do nothing
+        returning ${SQL_CAPTURE_COLUMNS}
+      `);
+      const insertedRows = z
+        .array(SqlCaptureRowSchema)
+        .parse(Array.from(rawInserted));
+
+      let targetRow: SqlCaptureRow | undefined = insertedRows[0];
+      const insertedFresh = targetRow !== undefined;
+
+      if (targetRow === undefined) {
+        const rawExisting = await tx.execute(sql`
+          select ${SQL_CAPTURE_COLUMNS}
+          from public.capture_events
+          where space_id = ${actor.spaceId}::uuid
+            and provider = ${input.provider}::text
+            and idempotency_key = ${idempotencyKey}::text
+          limit 1
+        `);
+        const existingRows = z
+          .array(SqlCaptureRowSchema)
+          .parse(Array.from(rawExisting));
+        targetRow = existingRows[0];
+      }
+
+      if (targetRow === undefined) {
+        throw new Error("Capture event insert conflict did not resolve row");
+      }
+
+      if (!insertedFresh) {
+        if (targetRow.payload_digest !== payloadDigest) {
+          return {
+            kind: "payload_conflict",
+            event: sqlRowToDetail(targetRow),
+            message:
+              "Idempotency key was already used with a different capture payload",
+          };
+        }
+        const leaseExpired =
+          targetRow.state === "processing" &&
+          targetRow.lease_expires_at !== null &&
+          Date.parse(targetRow.lease_expires_at) < Date.now();
+        if (targetRow.state !== "received" && !leaseExpired) {
+          return {
+            kind: "existing",
+            event: sqlRowToDetail(targetRow),
+          };
+        }
+      }
+
+      const rawClaimed = await tx.execute(sql`
+        select ${SQL_CAPTURE_COLUMNS}
+        from public.begin_capture_processing(
+          ${actor.spaceId}::uuid,
+          ${targetRow.id}::uuid,
+          ${claimToken}::uuid,
+          ${leaseSeconds}::integer
+        )
+      `);
+      const claimedRows = z
+        .array(SqlCaptureRowSchema)
+        .parse(Array.from(rawClaimed));
+      const claimed = claimedRows[0];
+
+      if (claimed === undefined) {
+        const latest = await getCaptureEvent(tx, actor.spaceId, targetRow.id);
+        return {
+          kind: "existing",
+          event: latest ?? sqlRowToDetail(targetRow),
+        };
+      }
+
+      if (missingProject && !fallbackToInbox) {
+        const rawFailed = await tx.execute(sql`
+          select ${SQL_CAPTURE_COLUMNS}
+          from public.fail_capture_event(
+            ${actor.spaceId}::uuid,
+            ${claimed.id}::uuid,
+            ${claimToken}::uuid,
+            ${"project_not_found"}::text,
+            ${"Destination Project not found or deleted"}::text,
+            ${false}::boolean,
+            ${true}::boolean
+          )
+        `);
+        const failedRows = z
+          .array(SqlCaptureRowSchema)
+          .parse(Array.from(rawFailed));
+        const failedRow = failedRows[0] ?? claimed;
+        return {
+          kind: "project_not_found",
+          event: sqlRowToDetail(failedRow),
+          message: "Destination Project not found",
+        };
+      }
+
+      return {
+        kind: "claimed",
+        event: sqlRowToDetail(claimed),
+        claimToken,
+        destinationProjectId: storedProjectId,
+        resolvedToInbox,
+      };
+    },
+  );
+}
+
+export async function linkCaptureEventResult(
+  spaceDb: SpaceDb,
+  actor: CaptureActor,
+  input: {
+    readonly eventId: string;
+    readonly claimToken: string;
+    readonly resultDocumentId?: string | null;
+    readonly resolvedToInbox?: boolean;
+    readonly clearDestinationProject?: boolean;
+    readonly leaseSeconds?: number;
+  },
+): Promise<CaptureTransitionOutcome> {
+  const leaseSeconds = input.leaseSeconds ?? DEFAULT_CAPTURE_LEASE_SECONDS;
+  return withSpaceTransaction(
+    spaceDb,
+    { userId: actor.userId, role: "authenticated" },
+    async (tx) => {
+      const raw = await tx.execute(sql`
+        select ${SQL_CAPTURE_COLUMNS}
+        from public.link_capture_event_result(
+          ${actor.spaceId}::uuid,
+          ${input.eventId}::uuid,
+          ${input.claimToken}::uuid,
+          ${input.resultDocumentId ?? null}::uuid,
+          ${input.resolvedToInbox ?? false}::boolean,
+          ${input.clearDestinationProject ?? false}::boolean,
+          ${leaseSeconds}::integer
+        )
+      `);
+      const rows = z.array(SqlCaptureRowSchema).parse(Array.from(raw));
+      if (rows[0] === undefined) {
+        return { kind: "fenced_out" };
+      }
+      return { kind: "updated", event: sqlRowToDetail(rows[0]) };
+    },
+  );
+}
+
+export async function transitionCaptureEvent(
+  spaceDb: SpaceDb,
+  actor: CaptureActor,
+  input: CaptureTransitionInput,
+): Promise<CaptureTransitionOutcome> {
+  return withSpaceTransaction(
+    spaceDb,
+    { userId: actor.userId, role: "authenticated" },
+    async (tx) => {
+      switch (input.kind) {
+        case "complete": {
+          const raw = await tx.execute(sql`
+            select ${SQL_CAPTURE_COLUMNS}
+            from public.complete_capture_event(
+              ${actor.spaceId}::uuid,
+              ${input.eventId}::uuid,
+              ${input.claimToken}::uuid,
+              ${input.resultDocumentId ?? null}::uuid,
+              ${input.resultHighlightId ?? null}::uuid,
+              ${input.resultNoteId ?? null}::uuid,
+              ${input.resolvedToInbox ?? false}::boolean,
+              ${input.clearDestinationProject ?? false}::boolean
+            )
+          `);
+          const rows = z.array(SqlCaptureRowSchema).parse(Array.from(raw));
+          if (rows[0] === undefined) {
+            return { kind: "fenced_out" };
+          }
+          return { kind: "updated", event: sqlRowToDetail(rows[0]) };
+        }
+        case "fail": {
+          const raw = await tx.execute(sql`
+            select ${SQL_CAPTURE_COLUMNS}
+            from public.fail_capture_event(
+              ${actor.spaceId}::uuid,
+              ${input.eventId}::uuid,
+              ${input.claimToken}::uuid,
+              ${input.errorCode}::text,
+              ${input.errorMessage}::text,
+              ${input.resolvedToInbox ?? false}::boolean,
+              ${input.clearDestinationProject ?? false}::boolean
+            )
+          `);
+          const rows = z.array(SqlCaptureRowSchema).parse(Array.from(raw));
+          if (rows[0] === undefined) {
+            return { kind: "fenced_out" };
+          }
+          return { kind: "updated", event: sqlRowToDetail(rows[0]) };
+        }
+        default: {
+          const exhaustive: never = input;
+          return exhaustive;
+        }
+      }
+    },
+  );
+}
+
+export async function listCaptureEvents(
+  tx: AlmetiaDb,
+  spaceId: string,
+  input: CaptureListInput,
+): Promise<readonly CaptureEventSummary[]> {
+  const conditions = [eq(captureEvents.spaceId, spaceId)];
+  if (input.state !== undefined) {
+    conditions.push(eq(captureEvents.state, input.state));
+  }
+  if (input.provider !== undefined) {
+    conditions.push(eq(captureEvents.provider, input.provider));
+  }
+
+  const rows = await tx
+    .select()
+    .from(captureEvents)
+    .where(and(...conditions))
+    .orderBy(desc(captureEvents.updatedAt), desc(captureEvents.id))
+    .limit(input.limit);
+
+  return rows.map(drizzleRowToSummary);
+}
+
+export async function getCaptureEvent(
+  tx: AlmetiaDb,
+  spaceId: string,
+  eventId: string,
+): Promise<CaptureEventDetail | null> {
+  const rows = await tx
+    .select()
+    .from(captureEvents)
+    .where(
+      and(eq(captureEvents.spaceId, spaceId), eq(captureEvents.id, eventId)),
+    )
+    .limit(1);
+  if (rows[0] === undefined) {
+    return null;
+  }
+  return drizzleRowToDetail(rows[0]);
+}
+
+export async function retryCaptureEvent(
+  spaceDb: SpaceDb,
+  actor: CaptureActor,
+  jobTransport: JobTransport,
+  eventId: string,
+  options?: {
+    readonly maxRetries?: number;
+    readonly leaseSeconds?: number;
+    readonly claimToken?: string;
+  },
+): Promise<CaptureRetryOutcome> {
+  const maxRetries = options?.maxRetries ?? DEFAULT_CAPTURE_MAX_RETRIES;
+  const leaseSeconds = options?.leaseSeconds ?? DEFAULT_CAPTURE_LEASE_SECONDS;
+  const claimToken = options?.claimToken ?? randomUUID();
+
+  const claimResult = await withSpaceTransaction(
+    spaceDb,
+    { userId: actor.userId, role: "authenticated" },
+    async (tx) => {
+      const rawClaimed = await tx.execute(sql`
+        select ${SQL_CAPTURE_COLUMNS}
+        from public.claim_capture_retry(
+          ${actor.spaceId}::uuid,
+          ${eventId}::uuid,
+          ${claimToken}::uuid,
+          ${maxRetries}::integer,
+          ${leaseSeconds}::integer
+        )
+      `);
+      const claimedRows = z
+        .array(SqlCaptureRowSchema)
+        .parse(Array.from(rawClaimed));
+      if (claimedRows[0] !== undefined) {
+        return {
+          kind: "claimed" as const,
+          event: sqlRowToDetail(claimedRows[0]),
+        };
+      }
+
+      const existing = await getCaptureEvent(tx, actor.spaceId, eventId);
+      if (existing === null) {
+        return { kind: "not_found" as const };
+      }
+      return { kind: "blocked" as const, existing };
+    },
+  );
+
+  if (claimResult.kind === "not_found") {
+    return { kind: "not_found", message: "Capture Event not found" };
+  }
+
+  if (claimResult.kind === "blocked") {
+    const state: CaptureEventState = claimResult.existing.state;
+    if (state === "completed" || state === "discarded") {
+      return {
+        kind: "conflict",
+        code: "capture_terminal",
+        message: `Cannot retry a ${state} Capture Event`,
+      };
+    }
+    if (claimResult.existing.retryCount >= maxRetries) {
+      return {
+        kind: "conflict",
+        code: "retry_limit_reached",
+        message: `Capture Event reached the retry limit (${maxRetries})`,
+      };
+    }
+    return {
+      kind: "conflict",
+      code: "capture_in_progress",
+      message: "Capture Event is already processing",
+    };
+  }
+
+  const dispatched = await Effect.runPromiseExit(
+    dispatchJob(
+      jobTransport,
+      "capture.replay",
+      {
+        spaceId: actor.spaceId,
+        captureEventId: eventId,
+        claimToken,
+      },
+      { retryNonce: claimToken },
+    ),
+  );
+
+  if (Exit.isSuccess(dispatched)) {
+    return {
+      kind: "ok",
+      event: claimResult.event,
+      jobQueued: true,
+    };
+  }
+
+  const errorMessage = formatDispatchFailure(dispatched);
+  const reverted = await transitionCaptureEvent(spaceDb, actor, {
+    kind: "fail",
+    eventId,
+    claimToken,
+    errorCode: "dispatch_failed",
+    errorMessage,
+    resolvedToInbox: claimResult.event.resolvedToInbox,
+  });
+
+  return {
+    kind: "ok",
+    event: reverted.kind === "updated" ? reverted.event : claimResult.event,
+    jobQueued: false,
+  };
+}
+
+export async function discardCaptureEvent(
+  tx: AlmetiaDb,
+  spaceId: string,
+  eventId: string,
+): Promise<CaptureDiscardOutcome> {
+  const raw = await tx.execute(sql`
+    select ${SQL_CAPTURE_COLUMNS}
+    from public.discard_capture_event(
+      ${spaceId}::uuid,
+      ${eventId}::uuid
+    )
+  `);
+  const rows = z.array(SqlCaptureRowSchema).parse(Array.from(raw));
+  if (rows[0] !== undefined) {
+    return { kind: "ok", event: sqlRowToDetail(rows[0]) };
+  }
+
+  const existing = await getCaptureEvent(tx, spaceId, eventId);
+  if (existing === null) {
+    return { kind: "not_found", message: "Capture Event not found" };
+  }
+  return {
+    kind: "conflict",
+    message: `Cannot discard a ${existing.state} Capture Event`,
+  };
+}
+
+export async function attachDocumentToProject(
+  tx: AlmetiaDb,
+  spaceId: string,
+  projectId: string,
+  documentId: string,
+): Promise<void> {
+  await tx
+    .insert(projectItems)
+    .values({
+      spaceId,
+      projectId,
+      documentId,
+      highlightId: null,
+      noteId: null,
+    })
+    .onConflictDoNothing();
+}
