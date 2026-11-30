@@ -14,6 +14,8 @@ import {
   canonicalizeUrl,
   sanitize,
   sanitizeMarkdown,
+  sanitizeNewsletterSnapshot,
+  sanitizePlainTextSnapshot,
 } from "@almetia/domain-ingestion";
 import { and, eq, isNotNull, isNull, sql } from "drizzle-orm";
 import { embedBatchTexts } from "./brain";
@@ -133,10 +135,15 @@ export interface ImportSummary {
   readonly recallCardsCreated: number;
 }
 
+export interface PersistImportBatchOptions {
+  readonly plainTextContent?: boolean;
+}
+
 export async function persistImportBatch(
   tx: AlmetiaDb,
   spaceId: string,
   batch: CanonicalImportBatch,
+  options?: PersistImportBatchOptions,
 ): Promise<ImportSummary> {
   const existingSources = await tx
     .select({ id: sources.id })
@@ -277,8 +284,16 @@ export async function persistImportBatch(
         documentsCreated += 1;
 
         if (doc.htmlContent !== null && doc.htmlContent.trim().length > 0) {
-          const sanitizedHtml = sanitize(doc.htmlContent);
-          const markdownContent = sanitizeMarkdown(doc.htmlContent);
+          const snapshotContent =
+            options?.plainTextContent === true
+              ? sanitizePlainTextSnapshot(doc.htmlContent)
+              : batch.sourceKind === "newsletter"
+                ? sanitizeNewsletterSnapshot(doc.htmlContent)
+                : {
+                    sanitizedHtml: sanitize(doc.htmlContent),
+                    markdownContent: sanitizeMarkdown(doc.htmlContent),
+                  };
+          const { sanitizedHtml, markdownContent } = snapshotContent;
           const snapshotHash = createHash("sha256")
             .update(`${markdownContent}\0${sanitizedHtml}`, "utf8")
             .digest("hex");

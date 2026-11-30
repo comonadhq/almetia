@@ -1326,8 +1326,9 @@ function serializeSanitizedNode(node: SanitizeDomNode): string {
 }
 
 function sanitizeHtmlFragment(html: string): string {
+  const withoutUnclosedRaw = stripUnclosedRawOpenTags(html);
   const { document } = parseHTML(
-    `<!doctype html><html><body>${html}</body></html>`,
+    `<!doctype html><html><body>${withoutUnclosedRaw}</body></html>`,
   );
   const body: SanitizeDomNode | null = document.body;
   if (body === null) return "";
@@ -1349,6 +1350,15 @@ const RAW_HTML_BLOCK_TAGS = new Set([
   "textarea",
   "title",
 ]);
+
+const FOREIGN_RAW_HTML_TAGS = new Set(["math", "svg"]);
+
+function isUnclosedSensitiveRawTag(openTag: MatchedHtmlOpenTag): boolean {
+  return (
+    RAW_HTML_BLOCK_TAGS.has(openTag.tagName) &&
+    !(openTag.selfClosing && FOREIGN_RAW_HTML_TAGS.has(openTag.tagName))
+  );
+}
 
 function isAsciiLetter(code: number): boolean {
   return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
@@ -1485,13 +1495,13 @@ function findClosingRawElementEnd(
   input: string,
   from: number,
   tagName: string,
-): number {
+): number | null {
   const lower = input.toLowerCase();
   const needle = `</${tagName}`;
   let pos = from;
   while (pos < lower.length) {
     const idx = lower.indexOf(needle, pos);
-    if (idx === -1) return input.length;
+    if (idx === -1) return null;
     let end = idx + needle.length;
     while (end < lower.length && isHtmlSpace(lower[end])) {
       end += 1;
@@ -1501,7 +1511,72 @@ function findClosingRawElementEnd(
     }
     pos = idx + needle.length;
   }
-  return input.length;
+  return null;
+}
+
+function stripUnclosedRawOpenTagsOnce(html: string): string {
+  let out = "";
+  let i = 0;
+  let lastCopied = 0;
+
+  while (i < html.length) {
+    if (html[i] !== "<") {
+      i += 1;
+      continue;
+    }
+
+    const commentEnd = matchHtmlCommentEnd(html, i);
+    if (commentEnd !== null) {
+      i = commentEnd;
+      continue;
+    }
+
+    const closeEnd = matchHtmlCloseTagEnd(html, i);
+    if (closeEnd !== null) {
+      i = closeEnd;
+      continue;
+    }
+
+    const openTag = matchHtmlOpenTag(html, i);
+    if (openTag === null) {
+      i += 1;
+      continue;
+    }
+
+    if (isUnclosedSensitiveRawTag(openTag)) {
+      const closingEnd = findClosingRawElementEnd(
+        html,
+        openTag.end,
+        openTag.tagName,
+      );
+      if (closingEnd !== null) {
+        i = closingEnd;
+        continue;
+      }
+      out += html.slice(lastCopied, i);
+      lastCopied = openTag.end;
+      i = openTag.end;
+      continue;
+    }
+
+    i = openTag.end;
+  }
+
+  if (lastCopied === 0) {
+    return html;
+  }
+  return out + html.slice(lastCopied);
+}
+
+function stripUnclosedRawOpenTags(html: string): string {
+  let current = html;
+  while (true) {
+    const next = stripUnclosedRawOpenTagsOnce(current);
+    if (next === current) {
+      return current;
+    }
+    current = next;
+  }
 }
 
 function findRawHtmlEnd(input: string, start: number): number | null {
@@ -1514,8 +1589,11 @@ function findRawHtmlEnd(input: string, start: number): number | null {
   const openTag = matchHtmlOpenTag(input, start);
   if (openTag === null) return null;
 
-  if (!openTag.selfClosing && RAW_HTML_BLOCK_TAGS.has(openTag.tagName)) {
-    return findClosingRawElementEnd(input, openTag.end, openTag.tagName);
+  if (isUnclosedSensitiveRawTag(openTag)) {
+    return (
+      findClosingRawElementEnd(input, openTag.end, openTag.tagName) ??
+      openTag.end
+    );
   }
   return openTag.end;
 }
@@ -1523,7 +1601,10 @@ function findRawHtmlEnd(input: string, start: number): number | null {
 function containsRawHtml(input: string): boolean {
   let pos = input.indexOf("<");
   while (pos !== -1) {
-    if (findRawHtmlEnd(input, pos) !== null) {
+    if (
+      countPrecedingBackslashes(input, pos) % 2 === 0 &&
+      findRawHtmlEnd(input, pos) !== null
+    ) {
       return true;
     }
     pos = input.indexOf("<", pos + 1);
@@ -1685,7 +1766,7 @@ function splitMarkdownCodeSegments(
     }
 
     const ch = content[i];
-    if (ch === "<") {
+    if (ch === "<" && countPrecedingBackslashes(content, i) % 2 === 0) {
       const htmlEnd = findRawHtmlEnd(content, i);
       if (htmlEnd !== null) {
         atLineStart = content[htmlEnd - 1] === "\n";
@@ -1739,7 +1820,7 @@ function stripUnsafeMarkdownLinks(prose: string): string {
   let out = "";
   let i = 0;
   while (i < prose.length) {
-    if (prose[i] === "<") {
+    if (prose[i] === "<" && countPrecedingBackslashes(prose, i) % 2 === 0) {
       const autoMatch = AUTOLINK_URI_RE.exec(prose.slice(i));
       if (autoMatch !== null && autoMatch[1] !== undefined) {
         if (!isSafeHtmlUrl(autoMatch[1], true)) {
@@ -1801,7 +1882,7 @@ function splitProseBlocks(
   let i = 0;
 
   while (i < prose.length) {
-    if (prose[i] === "<") {
+    if (prose[i] === "<" && countPrecedingBackslashes(prose, i) % 2 === 0) {
       const htmlEnd = findRawHtmlEnd(prose, i);
       if (htmlEnd !== null) {
         i = htmlEnd;
@@ -1846,6 +1927,44 @@ function splitProseBlocks(
   return blocks;
 }
 
+function protectEscapedLessThan(input: string): {
+  readonly text: string;
+  readonly placeholder: string | null;
+} {
+  let hasEscaped = false;
+  let probe = input.indexOf("<");
+  while (probe !== -1) {
+    if (countPrecedingBackslashes(input, probe) % 2 === 1) {
+      hasEscaped = true;
+      break;
+    }
+    probe = input.indexOf("<", probe + 1);
+  }
+  if (!hasEscaped) {
+    return { text: input, placeholder: null };
+  }
+
+  let seq = 0;
+  let placeholder = "\uE000ALMETIA_ESC_LT_0\uE001";
+  while (input.includes(placeholder)) {
+    seq += 1;
+    placeholder = `\uE000ALMETIA_ESC_LT_${String(seq)}\uE001`;
+  }
+
+  let out = "";
+  let lastCopied = 0;
+  let pos = input.indexOf("<");
+  while (pos !== -1) {
+    if (countPrecedingBackslashes(input, pos) % 2 === 1) {
+      out += input.slice(lastCopied, pos);
+      out += placeholder;
+      lastCopied = pos + 1;
+    }
+    pos = input.indexOf("<", pos + 1);
+  }
+  return { text: out + input.slice(lastCopied), placeholder };
+}
+
 function sanitizeProseBlock(block: string): string {
   if (!containsRawHtml(block)) {
     return block;
@@ -1856,7 +1975,12 @@ function sanitizeProseBlock(block: string): string {
   const trailing = trailingMatch?.[0] ?? "";
   const innerEnd = Math.max(leading.length, block.length - trailing.length);
   const inner = block.slice(leading.length, innerEnd);
-  const cleaned = sanitizeHtmlFragment(inner);
+  const protectedInner = protectEscapedLessThan(inner);
+  const cleanedRaw = sanitizeHtmlFragment(protectedInner.text);
+  const cleaned =
+    protectedInner.placeholder !== null
+      ? cleanedRaw.replaceAll(protectedInner.placeholder, "<")
+      : cleanedRaw;
   if (cleaned.trim().length === 0) {
     if (leading.includes("\n") || trailing.includes("\n")) {
       return "";
@@ -1885,6 +2009,156 @@ function sanitizeProseSegment(prose: string): string {
     out += block.separator;
   }
   return out.replace(/\n{3,}/g, "\n\n");
+}
+
+function escapeMarkdownHtmlTagsInProse(prose: string): string {
+  let out = "";
+  let lastCopied = 0;
+  let pos = prose.indexOf("<");
+  while (pos !== -1) {
+    if (
+      countPrecedingBackslashes(prose, pos) % 2 === 0 &&
+      findRawHtmlEnd(prose, pos) !== null
+    ) {
+      out += prose.slice(lastCopied, pos);
+      out += "\\<";
+      lastCopied = pos + 1;
+    }
+    pos = prose.indexOf("<", pos + 1);
+  }
+  if (lastCopied === 0) return prose;
+  return out + prose.slice(lastCopied);
+}
+
+function escapeMarkdownHtmlTags(content: string): string {
+  const segments = splitMarkdownCodeSegments(content);
+  let out = "";
+  for (const segment of segments) {
+    switch (segment.kind) {
+      case "code":
+        out += segment.text;
+        break;
+      case "prose":
+        out += escapeMarkdownHtmlTagsInProse(segment.text);
+        break;
+      default: {
+        const unhandled: never = segment.kind;
+        return unhandled;
+      }
+    }
+  }
+  return out;
+}
+
+const BARE_OPEN_TAG_RE = /^<[a-z]+>$/i;
+
+function escapeUnclosedBareRawTagsInText(
+  text: string,
+  format: "html" | "markdown",
+): string {
+  let out = "";
+  let i = 0;
+  let lastCopied = 0;
+
+  while (i < text.length) {
+    if (text[i] !== "<") {
+      i += 1;
+      continue;
+    }
+    if (format === "markdown" && countPrecedingBackslashes(text, i) % 2 === 1) {
+      i += 1;
+      continue;
+    }
+
+    const commentEnd = matchHtmlCommentEnd(text, i);
+    if (commentEnd !== null) {
+      i = commentEnd;
+      continue;
+    }
+
+    const closeEnd = matchHtmlCloseTagEnd(text, i);
+    if (closeEnd !== null) {
+      i = closeEnd;
+      continue;
+    }
+
+    const openTag = matchHtmlOpenTag(text, i);
+    if (openTag === null) {
+      i += 1;
+      continue;
+    }
+
+    if (isUnclosedSensitiveRawTag(openTag)) {
+      const closingEnd = findClosingRawElementEnd(
+        text,
+        openTag.end,
+        openTag.tagName,
+      );
+      if (closingEnd !== null) {
+        i = closingEnd;
+        continue;
+      }
+      const rawTag = text.slice(i, openTag.end);
+      if (BARE_OPEN_TAG_RE.test(rawTag)) {
+        out += text.slice(lastCopied, i);
+        out +=
+          format === "html" ? `&lt;${rawTag.slice(1, -1)}&gt;` : `\\${rawTag}`;
+        lastCopied = openTag.end;
+      }
+      i = openTag.end;
+      continue;
+    }
+
+    i = openTag.end;
+  }
+
+  if (lastCopied === 0) return text;
+  return out + text.slice(lastCopied);
+}
+
+function escapeUnclosedBareRawTagsForMarkdown(content: string): string {
+  const segments = splitMarkdownCodeSegments(content);
+  let out = "";
+  for (const segment of segments) {
+    switch (segment.kind) {
+      case "code":
+        out += segment.text;
+        break;
+      case "prose":
+        out += escapeUnclosedBareRawTagsInText(segment.text, "markdown");
+        break;
+      default: {
+        const unhandled: never = segment.kind;
+        return unhandled;
+      }
+    }
+  }
+  return out;
+}
+
+export interface SanitizedSnapshotContent {
+  readonly sanitizedHtml: string;
+  readonly markdownContent: string;
+}
+
+export function sanitizePlainTextSnapshot(
+  content: string,
+): SanitizedSnapshotContent {
+  return {
+    sanitizedHtml: sanitize(escapeHtmlText(content)),
+    markdownContent: sanitizeMarkdown(escapeMarkdownHtmlTags(content)),
+  };
+}
+
+export function sanitizeNewsletterSnapshot(
+  content: string,
+): SanitizedSnapshotContent {
+  return {
+    sanitizedHtml: sanitize(escapeUnclosedBareRawTagsInText(content, "html")),
+    markdownContent: sanitizeMarkdown(
+      escapeUnclosedBareRawTagsForMarkdown(content),
+    ),
+  };
 }
 
 export function sanitizeMarkdown(content: string): string {

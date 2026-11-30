@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { parseInboundNewsletter } from "@almetia/connectors";
 import {
   bootSpaceDb,
   documents,
@@ -7,6 +8,7 @@ import {
   recallCards,
   type SpaceDb,
   spaces,
+  withSpaceTransaction,
 } from "@almetia/db";
 import { createInMemoryJobTransport } from "@almetia/jobs";
 import { and, eq } from "drizzle-orm";
@@ -14,6 +16,7 @@ import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { z } from "zod";
 import { createApiApp } from "./app";
 import type { FetchLike } from "./auth/jwks";
+import { persistImportBatch } from "./services/ingestion";
 
 const DB_URL =
   process.env.ALMETIA_TEST_DATABASE_URL ??
@@ -836,5 +839,102 @@ describe("apps/api ingestion and triage doors [control:ingestion-idempotent]", (
           d.canonicalUrl.toLowerCase().includes("import-first"),
       ).length,
     ).toBe(1);
+  });
+
+  test("preserves full text in both sanitized_html and markdown_content for inbound newsletters mentioning raw-text HTML tags", async () => {
+    const parsedFromHtml = parseInboundNewsletter({
+      from: "Frontend Weekly <fe@example.com>",
+      to: "abc1234567@inbox.almetia.com",
+      subject: "Why the Script Tag Blocks Parsing",
+      html: "<p>This week: why the &lt;script&gt; tag blocks rendering.</p><p>Second paragraph explains defer and module loading.</p>",
+      messageId: "<newsletter-script-prose-1@example.com>",
+    });
+
+    await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ING, role: "authenticated" },
+      (tx) => persistImportBatch(tx, spaceId, parsedFromHtml.batch),
+    );
+
+    const [htmlDoc] = await spaceDb.db
+      .select({ id: documents.id })
+      .from(documents)
+      .where(
+        and(
+          eq(documents.spaceId, spaceId),
+          eq(documents.title, "Why the Script Tag Blocks Parsing"),
+        ),
+      );
+    expect(htmlDoc?.id).toBeDefined();
+
+    const [htmlSnap] = await spaceDb.db
+      .select({
+        markdownContent: documentSnapshots.markdownContent,
+        sanitizedHtml: documentSnapshots.sanitizedHtml,
+      })
+      .from(documentSnapshots)
+      .where(
+        and(
+          eq(documentSnapshots.spaceId, spaceId),
+          eq(documentSnapshots.documentId, htmlDoc?.id ?? ""),
+        ),
+      );
+    expect(htmlSnap?.sanitizedHtml).toBe(
+      "This week: why the &lt;script&gt; tag blocks rendering.\n\nSecond paragraph explains defer and module loading.",
+    );
+    expect(htmlSnap?.sanitizedHtml).not.toContain("<script");
+    expect(htmlSnap?.markdownContent).toBe(
+      "This week: why the \\<script> tag blocks rendering.\n\nSecond paragraph explains defer and module loading.",
+    );
+
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/ing", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+    });
+    const pairedResp = await app.request("/v1/ingestion/newsletter", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        from: "Frontend Weekly <fe@example.com>",
+        to: "abc1234567@inbox.almetia.com",
+        subject: "Paired Script Tag Mention",
+        html: "<p>Compare &lt;script&gt; and &lt;/script&gt; tags carefully.</p><p>Second paragraph remains intact.</p>",
+        messageId: "<newsletter-script-prose-2@example.com>",
+      }),
+    });
+    expect(pairedResp.status).toBe(200);
+
+    const [pairedDoc] = await spaceDb.db
+      .select({ id: documents.id })
+      .from(documents)
+      .where(
+        and(
+          eq(documents.spaceId, spaceId),
+          eq(documents.title, "Paired Script Tag Mention"),
+        ),
+      );
+    const [pairedSnap] = await spaceDb.db
+      .select({
+        markdownContent: documentSnapshots.markdownContent,
+        sanitizedHtml: documentSnapshots.sanitizedHtml,
+      })
+      .from(documentSnapshots)
+      .where(
+        and(
+          eq(documentSnapshots.spaceId, spaceId),
+          eq(documentSnapshots.documentId, pairedDoc?.id ?? ""),
+        ),
+      );
+    expect(pairedSnap?.sanitizedHtml).toBe(
+      "Compare &lt;script&gt; and &lt;/script&gt; tags carefully.\n\nSecond paragraph remains intact.",
+    );
+    expect(pairedSnap?.sanitizedHtml).not.toContain("<script");
+    expect(pairedSnap?.markdownContent).toBe(
+      "Compare \\<script> and \\</script> tags carefully.\n\nSecond paragraph remains intact.",
+    );
   });
 });

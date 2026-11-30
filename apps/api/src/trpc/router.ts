@@ -1250,13 +1250,19 @@ export const appRouter = createTRPCRouter({
       .input(InboundNewsletterPayloadSchema)
       .mutation(async ({ ctx, input }) => {
         const parsed = parseInboundNewsletter(input);
+        const hasHtmlBody =
+          input.html !== null &&
+          input.html !== undefined &&
+          input.html.trim().length > 0;
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const result = await runDomainEffect(
           withSpaceTxEffect(
             { userId: ctx.principal.userId, role: "authenticated" },
             (tx) =>
               Effect.promise(() =>
-                persistImportBatch(tx, ctx.principal.spaceId, parsed.batch),
+                persistImportBatch(tx, ctx.principal.spaceId, parsed.batch, {
+                  plainTextContent: hasHtmlBody,
+                }),
               ),
           ),
           layer,

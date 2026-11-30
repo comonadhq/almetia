@@ -840,4 +840,104 @@ describe("@almetia/domain-ingestion", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("preserves backslash-escaped raw-text tags, unclosed tag prose, and extractUrl paragraphs while still stripping closed XSS", async () => {
+    const rawTags = [
+      "script",
+      "style",
+      "title",
+      "textarea",
+      "template",
+      "iframe",
+      "noscript",
+      "svg",
+      "math",
+    ] as const;
+
+    for (const tag of rawTags) {
+      const escapedInput = `Put a \\<${tag}> tag in the head.\n\nSecond paragraph after ${tag}.`;
+      const cleanedEscaped = sanitizeMarkdown(escapedInput);
+      expect(cleanedEscaped).toBe(escapedInput);
+      expect(sanitizeMarkdown(cleanedEscaped)).toBe(cleanedEscaped);
+
+      const unclosedInput = `This week: why the <${tag}> tag blocks rendering.\n\nSecond paragraph after ${tag}.`;
+      const cleanedHtml = sanitize(unclosedInput);
+      expect(cleanedHtml).toBe(
+        `This week: why the  tag blocks rendering.\n\nSecond paragraph after ${tag}.`,
+      );
+      expect(cleanedHtml).not.toContain(`<${tag}`);
+
+      const cleanedMd = sanitizeMarkdown(unclosedInput);
+      expect(cleanedMd).toBe(
+        `This week: why the  tag blocks rendering.\n\nSecond paragraph after ${tag}.`,
+      );
+      expect(cleanedMd).not.toContain(`<${tag}`);
+    }
+
+    expect(
+      sanitizeMarkdown(
+        "Keep \\<script> here and <script>alert(1)</script> keep tail.",
+      ),
+    ).toBe("Keep \\<script&gt; here and  keep tail.");
+    expect(
+      sanitizeMarkdown(
+        "Literal backslash before real \\\\<script>alert(1)</script> tail.",
+      ),
+    ).toBe("Literal backslash before real \\\\ tail.");
+
+    expect(sanitize("<p>Before</p><script>alert(1)</script><p>After</p>")).toBe(
+      "<p>Before</p><p>After</p>",
+    );
+    expect(
+      sanitizeMarkdown("Before\n\n<script>alert(1)</script>\n\nAfter"),
+    ).toBe("Before\n\nAfter");
+    expect(sanitize("<scr<script>ipt>alert(1)")).toBe("alert(1)");
+    expect(sanitize("<scr<style>ipt>alert(1)</script>")).toBe("");
+    expect(sanitize("Before <script/>alert(1)</script> after")).toBe(
+      "Before  after",
+    );
+    expect(sanitize("Before <script/> still here.\n\nSecond paragraph.")).toBe(
+      "Before  still here.\n\nSecond paragraph.",
+    );
+
+    const htmlWithEscapedScriptProse = `<!doctype html>
+      <html>
+        <head><title>Script Loading Guide</title></head>
+        <body>
+          <article>
+            <h1>Script Loading Guide</h1>
+            <p>When browsers encounter a &lt;script&gt; tag in the document head, parsing pauses until the script downloads and executes unless defer is present.</p>
+            <p>Second paragraph explains how defer preserves execution order across multiple external scripts while letting HTML parsing proceed without blocking.</p>
+            <p>Third paragraph covers async scripts for independent analytics widgets that do not depend on DOM construction or other modules.</p>
+            <script>window.pwned = true;</script>
+          </article>
+        </body>
+      </html>`;
+
+    const stubLayer = Layer.succeed(WebFetchService, {
+      fetchHtml: async () => htmlWithEscapedScriptProse,
+    });
+    const extracted = await Effect.runPromise(
+      Effect.provide(
+        extractUrl("https://docs.example/script-loading"),
+        stubLayer,
+      ),
+    );
+    expect(extracted.sanitizedHtml).toContain("&lt;script&gt;");
+    expect(extracted.sanitizedHtml).toContain(
+      "Second paragraph explains how defer preserves execution order",
+    );
+    expect(extracted.sanitizedHtml).toContain(
+      "Third paragraph covers async scripts",
+    );
+    expect(extracted.sanitizedHtml).not.toContain("window.pwned");
+    expect(extracted.markdown).toContain("\\<script>");
+    expect(extracted.markdown).toContain(
+      "Second paragraph explains how defer preserves execution order",
+    );
+    expect(extracted.markdown).toContain(
+      "Third paragraph covers async scripts",
+    );
+    expect(extracted.markdown).not.toContain("window.pwned");
+  });
 });
