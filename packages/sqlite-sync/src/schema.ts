@@ -82,6 +82,7 @@ export const syncMeta = sqliteTable("sync_meta", {
 export const localSyncOutbox = sqliteTable("sync_outbox", {
   id: text("id").primaryKey(),
   spaceId: text("space_id").notNull().default(""),
+  legacyUnowned: integer("legacy_unowned").notNull().default(0),
   kind: text("kind").notNull(),
   payloadJson: text("payload_json").notNull(),
   status: text("status").notNull().default("queued"),
@@ -269,6 +270,7 @@ create table if not exists sync_meta (
 create table if not exists sync_outbox (
   id text primary key,
   space_id text not null default '',
+  legacy_unowned integer not null default 0,
   kind text not null,
   payload_json text not null,
   status text not null default 'queued',

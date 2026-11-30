@@ -748,4 +748,164 @@ describe("@almetia/sqlite-sync", () => {
     });
     cursorOnlyStore.close();
   });
+
+  test("treats a pre-B02 fixture with unowned queued save_url and no docs or cursor as unowned_data and never assigns or flushes it to Space B", async () => {
+    const legacyDriver = await openAutoSqlite(":memory:");
+    legacyDriver.exec(PRE_B02_LEGACY_DDL);
+    legacyDriver.run(
+      `insert into sync_outbox (id, kind, payload_json, created_at)
+       values (?, ?, ?, ?)`,
+      [
+        "legacy-unowned-save",
+        "save_url",
+        JSON.stringify({ url: "https://almetia.com/user-a-legacy-only" }),
+        "2026-11-29T00:01:00.000Z",
+      ],
+    );
+
+    const legacyStore = createLocalSpaceStore(legacyDriver);
+    legacyStore.initSchema();
+
+    expect(legacyStore.resolveCachedSpace()).toEqual({ kind: "unowned_data" });
+    expect(legacyStore.getActiveSpaceId()).toBeNull();
+    expect(legacyStore.countPendingOutbox()).toBe(1);
+
+    const sentForB: string[] = [];
+    const flushRes = await flushOutbox({
+      store: legacyStore,
+      spaceId: "space-b",
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-b",
+      nowIso: "2026-11-30T10:00:00.000Z",
+      fetchFn: async (url) => {
+        sentForB.push(url);
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+    });
+    expect(flushRes.flushedCount).toBe(0);
+    expect(sentForB).toEqual([]);
+    expect(legacyStore.getOutboxItem("legacy-unowned-save")?.space_id).toBe("");
+
+    legacyStore.initSchema();
+    expect(legacyStore.resolveCachedSpace()).toEqual({ kind: "unowned_data" });
+    legacyStore.close();
+
+    const nullableDriver = await openAutoSqlite(":memory:");
+    nullableDriver.exec(`
+      create table documents (
+        id text primary key,
+        space_id text not null,
+        kind text not null,
+        title text not null,
+        author text,
+        canonical_url text,
+        reading_status text not null,
+        brain_status text not null,
+        fetch_status text not null,
+        reading_progress real not null default 0,
+        sync_seq integer not null,
+        sync_xid integer not null default 0,
+        updated_at text not null,
+        deleted_at text
+      );
+      create table document_snapshots (
+        id text primary key,
+        space_id text not null,
+        document_id text not null,
+        markdown_content text not null,
+        extracted_with text not null,
+        content_hash text not null,
+        sync_seq integer not null,
+        sync_xid integer not null default 0,
+        captured_at text not null,
+        deleted_at text
+      );
+      create table highlights (
+        id text primary key,
+        space_id text not null,
+        document_id text not null,
+        text text not null,
+        note text,
+        color text,
+        location_start text,
+        content_hash text not null,
+        sync_seq integer not null,
+        sync_xid integer not null default 0,
+        updated_at text not null,
+        deleted_at text
+      );
+      create table recall_cards (
+        id text primary key,
+        space_id text not null,
+        highlight_id text,
+        mode text not null,
+        front text not null,
+        back text,
+        due_at text not null,
+        reps integer not null default 0,
+        muted integer not null default 0,
+        sync_seq integer not null,
+        sync_xid integer not null default 0,
+        updated_at text not null,
+        deleted_at text
+      );
+      create table notes (
+        id text primary key,
+        space_id text not null,
+        title text not null,
+        slug text not null,
+        body_markdown text not null,
+        sync_seq integer not null,
+        sync_xid integer not null default 0,
+        updated_at text not null,
+        deleted_at text
+      );
+      create table sync_meta (
+        key text primary key,
+        value text not null
+      );
+      create table sync_outbox (
+        id text primary key,
+        space_id text,
+        kind text not null,
+        payload_json text not null,
+        status text not null default 'queued',
+        error_reason text,
+        attempt_count integer not null default 0,
+        next_attempt_at text,
+        created_at text not null
+      );
+    `);
+    nullableDriver.run(
+      `insert into sync_outbox (id, space_id, kind, payload_json, created_at)
+       values (?, null, ?, ?, ?)`,
+      [
+        "null-space-save",
+        "save_url",
+        JSON.stringify({ url: "https://almetia.com/null-space-legacy" }),
+        "2026-11-29T00:02:00.000Z",
+      ],
+    );
+    const nullableStore = createLocalSpaceStore(nullableDriver);
+    nullableStore.initSchema();
+
+    expect(nullableStore.resolveCachedSpace()).toEqual({
+      kind: "unowned_data",
+    });
+    expect(nullableStore.countPendingOutbox()).toBe(1);
+    const sentForNullTest: string[] = [];
+    await flushOutbox({
+      store: nullableStore,
+      spaceId: "space-b",
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-b",
+      nowIso: "2026-11-30T10:00:00.000Z",
+      fetchFn: async (url) => {
+        sentForNullTest.push(url);
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+    });
+    expect(sentForNullTest).toEqual([]);
+    nullableStore.close();
+  });
 });

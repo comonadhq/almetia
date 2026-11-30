@@ -210,6 +210,7 @@ const OUTBOX_MIGRATION_COLUMNS: readonly {
   readonly ddl: string;
 }[] = [
   { name: "space_id", ddl: "text not null default ''" },
+  { name: "legacy_unowned", ddl: "integer not null default 0" },
   { name: "status", ddl: "text not null default 'queued'" },
   { name: "error_reason", ddl: "text" },
   { name: "attempt_count", ddl: "integer not null default 0" },
@@ -233,6 +234,7 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
       }
     }
     const outboxCols = readTableColumns("sync_outbox");
+    const hadSpaceIdColumn = outboxCols.has("space_id");
     for (const col of OUTBOX_MIGRATION_COLUMNS) {
       if (!outboxCols.has(col.name)) {
         driver.exec(
@@ -240,6 +242,14 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
         );
       }
     }
+    if (!hadSpaceIdColumn) {
+      driver.run(
+        "update sync_outbox set legacy_unowned = 1 where space_id = '' or space_id is null",
+      );
+    }
+    driver.run(
+      "update sync_outbox set legacy_unowned = 1, space_id = '' where space_id is null",
+    );
     driver.exec(LOCAL_SQLITE_INDEXES_DDL);
     resolveCachedSpace();
   }
@@ -307,7 +317,7 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
     }
 
     const outboxRows = driver.all(
-      "select distinct space_id from sync_outbox where space_id <> ''",
+      "select distinct space_id from sync_outbox where space_id is not null and space_id <> ''",
     );
     for (const row of outboxRows) {
       discoveredSpaceIds.add(SpaceIdRowSchema.parse(row).space_id);
@@ -335,19 +345,38 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
       return { kind: "unowned_data" };
     }
 
+    const unownedOutboxRows = driver.all(
+      "select count(*) as count from sync_outbox where legacy_unowned = 1 or space_id is null",
+    );
+    const unownedOutboxFirst = unownedOutboxRows[0];
+    if (
+      unownedOutboxFirst !== undefined &&
+      CountRowSchema.parse(unownedOutboxFirst).count > 0
+    ) {
+      return { kind: "unowned_data" };
+    }
+
     return { kind: "empty" };
   }
 
   function assignUnassignedOutboxSpace(spaceId: string): void {
     if (spaceId.length === 0) return;
-    driver.run("update sync_outbox set space_id = ? where space_id = ''", [
-      spaceId,
-    ]);
+    driver.run(
+      "update sync_outbox set space_id = ? where space_id = '' and legacy_unowned = 0",
+      [spaceId],
+    );
   }
 
   function setActiveSpaceId(spaceId: string): void {
+    const previousActiveSpaceId = getActiveSpaceId();
     writeMeta("active_space_id", spaceId);
     assignUnassignedOutboxSpace(spaceId);
+    if (previousActiveSpaceId === spaceId && spaceId.length > 0) {
+      driver.run(
+        "update sync_outbox set space_id = ?, legacy_unowned = 0 where (space_id = '' or space_id is null) and legacy_unowned = 1",
+        [spaceId],
+      );
+    }
   }
 
   function countTable(table: "documents" | "highlights" | "notes"): number {
@@ -681,9 +710,9 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
       const createdAtIso = options?.createdAtIso ?? new Date().toISOString();
       driver.run(
         `insert or ignore into sync_outbox (
-           id, space_id, kind, payload_json, status, error_reason,
+           id, space_id, legacy_unowned, kind, payload_json, status, error_reason,
            attempt_count, next_attempt_at, created_at
-         ) values (?, ?, ?, ?, 'queued', null, 0, null, ?)`,
+         ) values (?, ?, 0, ?, ?, 'queued', null, 0, null, ?)`,
         [id, spaceId, kind, JSON.stringify(payload), createdAtIso],
       );
     },
@@ -691,7 +720,7 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
       const clauses: string[] = [];
       const params: SqliteParam[] = [];
       if (filter?.spaceId !== undefined) {
-        clauses.push("space_id = ?");
+        clauses.push("space_id = ? and legacy_unowned = 0");
         params.push(filter.spaceId);
       }
       if (filter?.status !== undefined) {
@@ -706,7 +735,7 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
         clauses.length > 0 ? `where ${clauses.join(" and ")}` : "";
       return driver
         .all(
-          `select id, space_id, kind, payload_json, status, error_reason,
+          `select id, coalesce(space_id, '') as space_id, kind, payload_json, status, error_reason,
                   attempt_count, next_attempt_at, created_at
            from sync_outbox ${whereClause} order by created_at asc`,
           params,
@@ -715,7 +744,7 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
     },
     getOutboxItem(id) {
       const rows = driver.all(
-        `select id, space_id, kind, payload_json, status, error_reason,
+        `select id, coalesce(space_id, '') as space_id, kind, payload_json, status, error_reason,
                 attempt_count, next_attempt_at, created_at
          from sync_outbox where id = ? limit 1`,
         [id],

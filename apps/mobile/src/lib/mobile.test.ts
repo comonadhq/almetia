@@ -5,6 +5,7 @@ import {
   createChunkedSecureStorage,
   performMobileLocalWipe,
   performMobileSignOut,
+  performMobileSpaceSwitch,
   type SecureStoreBackend,
 } from "./auth/sign-out";
 import {
@@ -1002,5 +1003,150 @@ describe("@almetia/mobile offline sync, share capture, and widget props", () => 
     expect(readWidget()).toEqual(SIGNED_OUT_DAILY_RECALL_WIDGET_PROPS);
 
     store2.close();
+  });
+
+  test("wipes a legacy pre-B02 queued save_url with no docs or cursor instead of sending it with User B token", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    driver.exec(`
+      create table documents (
+        id text primary key,
+        space_id text not null,
+        kind text not null,
+        title text not null,
+        author text,
+        canonical_url text,
+        reading_status text not null,
+        brain_status text not null,
+        fetch_status text not null,
+        reading_progress real not null default 0,
+        sync_seq integer not null,
+        updated_at text not null,
+        deleted_at text
+      );
+      create table document_snapshots (
+        id text primary key,
+        space_id text not null,
+        document_id text not null,
+        markdown_content text not null,
+        extracted_with text not null,
+        content_hash text not null,
+        sync_seq integer not null,
+        captured_at text not null,
+        deleted_at text
+      );
+      create table highlights (
+        id text primary key,
+        space_id text not null,
+        document_id text not null,
+        text text not null,
+        note text,
+        color text,
+        location_start text,
+        content_hash text not null,
+        sync_seq integer not null,
+        updated_at text not null,
+        deleted_at text
+      );
+      create table recall_cards (
+        id text primary key,
+        space_id text not null,
+        highlight_id text,
+        mode text not null,
+        front text not null,
+        back text,
+        due_at text not null,
+        reps integer not null default 0,
+        muted integer not null default 0,
+        sync_seq integer not null,
+        updated_at text not null,
+        deleted_at text
+      );
+      create table notes (
+        id text primary key,
+        space_id text not null,
+        title text not null,
+        slug text not null,
+        body_markdown text not null,
+        sync_seq integer not null,
+        updated_at text not null,
+        deleted_at text
+      );
+      create table sync_meta (
+        key text primary key,
+        value text not null
+      );
+      create table sync_outbox (
+        id text primary key,
+        kind text not null,
+        payload_json text not null,
+        created_at text not null
+      );
+    `);
+    driver.run(
+      `insert into sync_outbox (id, kind, payload_json, created_at)
+       values (?, ?, ?, ?)`,
+      [
+        "legacy-a-save",
+        "save_url",
+        JSON.stringify({ url: "https://almetia.com/user-a-secret-legacy" }),
+        "2026-11-29T00:05:00.000Z",
+      ],
+    );
+
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+
+    const cancelled = await performMobileSpaceSwitch({
+      store,
+      nextSpaceId: "space-b",
+      confirmDiscardPending: () => false,
+    });
+    expect(cancelled).toEqual({
+      status: "cancelled",
+      pendingCount: 1,
+      warned: true,
+    });
+    expect(store.getActiveSpaceId()).toBeNull();
+    expect(store.getOutboxItem("legacy-a-save")?.space_id).toBe("");
+
+    const sentSaveUrls: string[] = [];
+    const syncRes = await syncMobileSpace({
+      store,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-b",
+      nowIso: "2026-11-30T10:00:00.000Z",
+      fetchFn: async (url) => {
+        if (url.endsWith("/v1/space/me")) {
+          return new Response(JSON.stringify({ id: "space-b" }), {
+            status: 200,
+          });
+        }
+        if (url.includes("/v1/documents/save-url")) {
+          sentSaveUrls.push(url);
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        return new Response(
+          JSON.stringify({
+            cursorXid: 1,
+            cursorSeq: 1,
+            nextCursor: { xid: 1, seq: 1 },
+            hasMore: false,
+            documents: [],
+            snapshots: [],
+            highlights: [],
+            recallCards: [],
+            notes: [],
+          }),
+          { status: 200 },
+        );
+      },
+    });
+
+    expect(syncRes.flushedCount).toBe(0);
+    expect(sentSaveUrls).toEqual([]);
+    expect(store.getActiveSpaceId()).toBe("space-b");
+    expect(store.listOutbox()).toEqual([]);
+
+    store.close();
   });
 });
