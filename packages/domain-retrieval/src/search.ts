@@ -73,7 +73,7 @@ export function hybridSearch(
         try: async () => {
           const scopePredicate =
             scope === "evergreen"
-              ? sql`and (c.note_id is not null or d.brain_status = 'evergreen')`
+              ? sql`and (c.note_id is not null or d.brain_status = 'evergreen' or (c.highlight_id is not null and h.document_id is null))`
               : sql`and (d.reading_status is null or d.reading_status <> 'discarded')`;
 
           const activeSubjectPredicate = sql`
@@ -108,7 +108,7 @@ export function hybridSearch(
             c.document_id::text as document_id,
             c.highlight_id::text as highlight_id,
             c.note_id::text as note_id,
-            coalesce(d.title, n.title) as title,
+            coalesce(d.title, n.title, h.attributed_work, h.attributed_to) as title,
             c.content as content
           from public.chunks c
           left join public.documents d on d.id = c.document_id
@@ -139,7 +139,7 @@ export function hybridSearch(
               c.document_id::text as document_id,
               c.highlight_id::text as highlight_id,
               c.note_id::text as note_id,
-              coalesce(d.title, n.title) as title,
+              coalesce(d.title, n.title, h.attributed_work, h.attributed_to) as title,
               c.content as content
             from public.chunks c
             left join public.documents d on d.id = c.document_id
