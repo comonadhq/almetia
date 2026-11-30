@@ -1718,4 +1718,84 @@ describe("pilot-m3 B08 Capture Events end-to-end journey", () => {
     });
     expect(cappedRes.status).toBe(409);
   });
+
+  test("atomically reconciles Capture Event state when a fetching Document settles before existing_unchanged link commits", async () => {
+    const authHeaders = {
+      "content-type": "application/json",
+      authorization: `Bearer ${jwtA}`,
+    };
+    const uniq = Date.now();
+    const url = `https://b08.example/reconcile-existing-fetch-${uniq}`;
+
+    const firstRes = await app.request("/v1/documents/save-url", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ url, idempotencyKey: `first-fetch-${uniq}` }),
+    });
+    expect(firstRes.status).toBe(200);
+    const first = SaveUrlResponseSchema.parse(await firstRes.json());
+
+    await spaceDb.client`
+      update public.documents
+      set fetch_status = 'fetching'
+      where id = ${first.document.id}::uuid
+    `;
+
+    const holdStarted = Promise.withResolvers<void>();
+    const releaseWorker = Promise.withResolvers<void>();
+    const workerPromise = spaceDb.client.begin(async (txSql) => {
+      await txSql`
+        update public.documents
+        set fetch_status = 'failed',
+            fetch_error = 'network_error: settled before second save linked'
+        where id = ${first.document.id}::uuid
+      `;
+      holdStarted.resolve();
+      await releaseWorker.promise;
+    });
+
+    await holdStarted.promise;
+
+    const secondPromise = app.request("/v1/documents/save-url", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ url, idempotencyKey: `second-fetch-${uniq}` }),
+    });
+
+    try {
+      const deadline = Date.now() + 300;
+      while (Date.now() < deadline) {
+        const blocked = await spaceDb.client<{ readonly count: string }[]>`
+          select count(*)::text as count
+          from pg_locks l
+          where l.locktype = 'transactionid' and not l.granted
+        `;
+        if (Number(blocked[0]?.count ?? "0") > 0) {
+          break;
+        }
+        await Bun.sleep(15);
+      }
+    } finally {
+      releaseWorker.resolve();
+    }
+
+    await workerPromise;
+    const secondRes = await secondPromise;
+    expect(secondRes.status).toBe(200);
+    const second = SaveUrlResponseSchema.parse(await secondRes.json());
+    expect(second.captureEventId).not.toBe(first.captureEventId);
+
+    const [secondCapture] = await spaceDb.db
+      .select({
+        state: captureEvents.state,
+        errorCode: captureEvents.errorCode,
+        resultDocumentId: captureEvents.resultDocumentId,
+      })
+      .from(captureEvents)
+      .where(eq(captureEvents.id, second.captureEventId))
+      .limit(1);
+    expect(secondCapture?.resultDocumentId).toBe(first.document.id);
+    expect(secondCapture?.state).toBe("failed");
+    expect(secondCapture?.errorCode).toBe("network_error");
+  });
 });

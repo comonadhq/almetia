@@ -3,6 +3,7 @@ import {
   type AlmetiaDb,
   type CaptureEventsRow,
   captureEvents,
+  documents,
   projectItems,
   projects,
   type SpaceDb,
@@ -485,6 +486,109 @@ export async function linkCaptureEventResult(
         return { kind: "fenced_out" };
       }
       return { kind: "updated", event: sqlRowToDetail(rows[0]) };
+    },
+  );
+}
+
+export async function linkCaptureEventAndReconcileDocument(
+  spaceDb: SpaceDb,
+  actor: CaptureActor,
+  input: {
+    readonly eventId: string;
+    readonly claimToken: string;
+    readonly resultDocumentId: string;
+    readonly resolvedToInbox?: boolean;
+    readonly clearDestinationProject?: boolean;
+    readonly leaseSeconds?: number;
+  },
+): Promise<CaptureTransitionOutcome> {
+  const leaseSeconds = input.leaseSeconds ?? DEFAULT_CAPTURE_LEASE_SECONDS;
+  const resolvedToInbox = input.resolvedToInbox ?? false;
+  const clearDestinationProject = input.clearDestinationProject ?? false;
+  return withSpaceTransaction(
+    spaceDb,
+    { userId: actor.userId, role: "authenticated" },
+    async (tx) => {
+      const docRows = await tx
+        .select({
+          fetchStatus: documents.fetchStatus,
+          fetchError: documents.fetchError,
+        })
+        .from(documents)
+        .where(
+          and(
+            eq(documents.spaceId, actor.spaceId),
+            eq(documents.id, input.resultDocumentId),
+            isNull(documents.deletedAt),
+          ),
+        )
+        .limit(1)
+        .for("share");
+
+      const linkedRaw = await tx.execute(sql`
+        select ${SQL_CAPTURE_COLUMNS}
+        from public.link_capture_event_result(
+          ${actor.spaceId}::uuid,
+          ${input.eventId}::uuid,
+          ${input.claimToken}::uuid,
+          ${input.resultDocumentId}::uuid,
+          ${resolvedToInbox}::boolean,
+          ${clearDestinationProject}::boolean,
+          ${leaseSeconds}::integer
+        )
+      `);
+      const linkedRows = z
+        .array(SqlCaptureRowSchema)
+        .parse(Array.from(linkedRaw));
+      if (linkedRows[0] === undefined) {
+        return { kind: "fenced_out" };
+      }
+
+      const docState = docRows[0];
+      if (docState?.fetchStatus === "ready") {
+        const completedRaw = await tx.execute(sql`
+          select ${SQL_CAPTURE_COLUMNS}
+          from public.complete_capture_event(
+            ${actor.spaceId}::uuid,
+            ${input.eventId}::uuid,
+            ${input.claimToken}::uuid,
+            ${input.resultDocumentId}::uuid,
+            null::uuid,
+            null::uuid,
+            ${resolvedToInbox}::boolean,
+            ${clearDestinationProject}::boolean
+          )
+        `);
+        const completedRows = z
+          .array(SqlCaptureRowSchema)
+          .parse(Array.from(completedRaw));
+        return completedRows[0] === undefined
+          ? { kind: "fenced_out" }
+          : { kind: "updated", event: sqlRowToDetail(completedRows[0]) };
+      }
+      if (docState?.fetchStatus === "failed") {
+        const errorMessage = docState.fetchError ?? "Document caching failed";
+        const errorCode = errorMessage.split(":")[0]?.trim() || errorMessage;
+        const failedRaw = await tx.execute(sql`
+          select ${SQL_CAPTURE_COLUMNS}
+          from public.fail_capture_event(
+            ${actor.spaceId}::uuid,
+            ${input.eventId}::uuid,
+            ${input.claimToken}::uuid,
+            ${errorCode}::text,
+            ${errorMessage}::text,
+            ${resolvedToInbox}::boolean,
+            ${clearDestinationProject}::boolean
+          )
+        `);
+        const failedRows = z
+          .array(SqlCaptureRowSchema)
+          .parse(Array.from(failedRaw));
+        return failedRows[0] === undefined
+          ? { kind: "fenced_out" }
+          : { kind: "updated", event: sqlRowToDetail(failedRows[0]) };
+      }
+      return { kind: "updated", event: sqlRowToDetail(linkedRows[0]) };
     },
   );
 }

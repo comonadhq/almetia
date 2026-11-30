@@ -77,6 +77,7 @@ import {
   attachDocumentToProject,
   discardSpaceCaptureEvent,
   getSpaceCaptureEvent,
+  linkCaptureEventAndReconcileDocument,
   linkCaptureEventResult,
   listSpaceCaptureEvents,
   reclaimFailedCaptureEvent,
@@ -1495,38 +1496,12 @@ export const appRouter = createTRPCRouter({
           }
           case "existing_unchanged":
             if (activeCapture.kind === "claimed") {
-              if (outcome.document.fetchStatus === "ready") {
-                await transitionCaptureEvent(ctx.spaceDb, actor, {
-                  kind: "complete",
-                  eventId: activeCapture.event.id,
-                  claimToken: activeCapture.claimToken,
-                  resultDocumentId: outcome.document.id,
-                  resolvedToInbox: effectiveResolvedToInbox,
-                });
-              } else if (outcome.document.fetchStatus === "failed") {
-                await linkCaptureEventResult(ctx.spaceDb, actor, {
-                  eventId: activeCapture.event.id,
-                  claimToken: activeCapture.claimToken,
-                  resultDocumentId: outcome.document.id,
-                  resolvedToInbox: effectiveResolvedToInbox,
-                });
-                await transitionCaptureEvent(ctx.spaceDb, actor, {
-                  kind: "fail",
-                  eventId: activeCapture.event.id,
-                  claimToken: activeCapture.claimToken,
-                  errorCode: outcome.document.fetchError ?? "fetch_failed",
-                  errorMessage:
-                    outcome.document.fetchError ?? "Document caching failed",
-                  resolvedToInbox: effectiveResolvedToInbox,
-                });
-              } else {
-                await linkCaptureEventResult(ctx.spaceDb, actor, {
-                  eventId: activeCapture.event.id,
-                  claimToken: activeCapture.claimToken,
-                  resultDocumentId: outcome.document.id,
-                  resolvedToInbox: effectiveResolvedToInbox,
-                });
-              }
+              await linkCaptureEventAndReconcileDocument(ctx.spaceDb, actor, {
+                eventId: activeCapture.event.id,
+                claimToken: activeCapture.claimToken,
+                resultDocumentId: outcome.document.id,
+                resolvedToInbox: effectiveResolvedToInbox,
+              });
             }
             return {
               document: outcome.document,
