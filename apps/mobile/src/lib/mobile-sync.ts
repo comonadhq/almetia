@@ -1,31 +1,63 @@
 import type { ReviewRating } from "@almetia/schemas";
 import {
   type LocalSpaceStore,
+  type SyncCursor,
   type SyncCursorState,
   SyncDeltaPayloadSchema,
 } from "@almetia/sqlite-sync";
-import type { MobileFetch } from "./share-capture";
+import {
+  classifyOutboxReply,
+  computeNextAttemptIso,
+  type MobileFetch,
+  readResponseReason,
+} from "./outbox-policy";
 import {
   buildDailyRecallWidgetProps,
   type DailyRecallWidgetProps,
 } from "./widget-props";
 
+export type { SyncCursor };
+export {
+  classifyOutboxReply,
+  computeNextAttemptIso,
+  computeOutboxBackoffMs,
+  OUTBOX_BASE_BACKOFF_MS,
+  OUTBOX_MAX_BACKOFF_ATTEMPTS,
+  OUTBOX_MAX_BACKOFF_MS,
+  type OutboxReplyAction,
+} from "./outbox-policy";
+
+export interface SyncFailed {
+  readonly kind: "sync_failed";
+  readonly status: number;
+  readonly message: string;
+}
+
 export interface MobileSyncOptions {
   readonly store: LocalSpaceStore;
   readonly apiBaseUrl: string;
   readonly authToken: string;
+  readonly spaceId?: string;
   readonly fetchFn?: MobileFetch;
   readonly nowIso?: string;
+  readonly limit?: number;
+  readonly maxPages?: number;
 }
 
-export interface FlushedOutboxResult {
+export interface OutboxReport {
   readonly flushedCount: number;
   readonly failedCount: number;
+  readonly queuedCount: number;
+  readonly requiresSignIn: boolean;
 }
+
+export type FlushedOutboxResult = OutboxReport;
 
 export interface MobileSyncResult {
   readonly flushedCount: number;
   readonly failedCount: number;
+  readonly queuedCount: number;
+  readonly requiresSignIn: boolean;
   readonly stats: SyncCursorState;
   readonly widgetProps: DailyRecallWidgetProps;
 }
@@ -38,14 +70,20 @@ export function queueOfflineHighlight(
     readonly text: string;
     readonly note?: string;
     readonly color?: string;
+    readonly spaceId?: string;
   },
 ): void {
-  store.enqueueOutbox(input.id, "create_highlight", {
-    documentId: input.documentId,
-    text: input.text,
-    ...(input.note !== undefined ? { note: input.note } : {}),
-    ...(input.color !== undefined ? { color: input.color } : {}),
-  });
+  store.enqueueOutbox(
+    input.id,
+    "create_highlight",
+    {
+      documentId: input.documentId,
+      text: input.text,
+      ...(input.note !== undefined ? { note: input.note } : {}),
+      ...(input.color !== undefined ? { color: input.color } : {}),
+    },
+    input.spaceId !== undefined ? { spaceId: input.spaceId } : undefined,
+  );
 }
 
 export function queueOfflineReview(
@@ -55,26 +93,42 @@ export function queueOfflineReview(
     readonly cardId: string;
     readonly rating: ReviewRating;
     readonly reviewDurationMs?: number;
+    readonly spaceId?: string;
   },
 ): void {
-  store.enqueueOutbox(input.id, "submit_review", {
-    cardId: input.cardId,
-    rating: input.rating,
-    ...(input.reviewDurationMs !== undefined
-      ? { reviewDurationMs: input.reviewDurationMs }
-      : {}),
-  });
+  store.enqueueOutbox(
+    input.id,
+    "submit_review",
+    {
+      cardId: input.cardId,
+      rating: input.rating,
+      ...(input.reviewDurationMs !== undefined
+        ? { reviewDurationMs: input.reviewDurationMs }
+        : {}),
+    },
+    input.spaceId !== undefined ? { spaceId: input.spaceId } : undefined,
+  );
 }
 
 export async function flushOutbox(
   options: MobileSyncOptions,
-): Promise<FlushedOutboxResult> {
+): Promise<OutboxReport> {
   const fetchFn: MobileFetch =
     options.fetchFn ?? ((url, init) => fetch(url, init));
   const base = options.apiBaseUrl.replace(/\/$/, "");
-  const items = options.store.listOutbox();
+  const activeSpaceId =
+    options.spaceId ?? options.store.getActiveSpaceId() ?? "";
+  const nowIso = options.nowIso ?? new Date().toISOString();
+  const items = options.store.listOutbox({
+    spaceId: activeSpaceId,
+    status: "queued",
+    dueBeforeIso: nowIso,
+  });
+
   let flushedCount = 0;
   let failedCount = 0;
+  let queuedCount = 0;
+  let requiresSignIn = false;
 
   for (const item of items) {
     const endpoint =
@@ -95,15 +149,53 @@ export async function flushOutbox(
       if (resp.ok) {
         options.store.deleteOutboxItem(item.id);
         flushedCount += 1;
-      } else {
-        failedCount += 1;
+        continue;
       }
-    } catch {
-      failedCount += 1;
+
+      const reason = await readResponseReason(resp);
+      const action = classifyOutboxReply(resp.status, reason);
+
+      switch (action.kind) {
+        case "succeeded":
+          options.store.deleteOutboxItem(item.id);
+          flushedCount += 1;
+          break;
+        case "failed":
+          options.store.markFailed(item.id, action.reason);
+          failedCount += 1;
+          break;
+        case "auth_required": {
+          const nextAttempt = computeNextAttemptIso(nowIso, item.attempt_count);
+          options.store.scheduleRetry(item.id, nextAttempt, action.reason);
+          queuedCount += 1;
+          requiresSignIn = true;
+          break;
+        }
+        case "retry_backoff": {
+          const nextAttempt = computeNextAttemptIso(
+            nowIso,
+            item.attempt_count,
+            resp.headers.get("retry-after"),
+          );
+          options.store.scheduleRetry(item.id, nextAttempt, action.reason);
+          queuedCount += 1;
+          break;
+        }
+        default: {
+          const unhandled: never = action;
+          return unhandled;
+        }
+      }
+    } catch (error) {
+      const reason =
+        error instanceof Error ? error.message : "Network request failed";
+      const nextAttempt = computeNextAttemptIso(nowIso, item.attempt_count);
+      options.store.scheduleRetry(item.id, nextAttempt, reason);
+      queuedCount += 1;
     }
   }
 
-  return { flushedCount, failedCount };
+  return { flushedCount, failedCount, queuedCount, requiresSignIn };
 }
 
 export async function pullMobileDelta(options: MobileSyncOptions): Promise<{
@@ -114,8 +206,9 @@ export async function pullMobileDelta(options: MobileSyncOptions): Promise<{
     options.fetchFn ?? ((url, init) => fetch(url, init));
   const base = options.apiBaseUrl.replace(/\/$/, "");
   const sinceSeq = options.store.getCursor();
+  const limit = options.limit ?? 200;
   const resp = await fetchFn(
-    `${base}/v1/sync/pull?sinceSeq=${sinceSeq}&limit=200`,
+    `${base}/v1/sync/pull?sinceSeq=${sinceSeq}&limit=${limit}`,
     {
       headers: {
         authorization: `Bearer ${options.authToken}`,
@@ -140,6 +233,8 @@ export async function syncMobileSpace(
   return {
     flushedCount: flushed.flushedCount,
     failedCount: flushed.failedCount,
+    queuedCount: flushed.queuedCount,
+    requiresSignIn: flushed.requiresSignIn,
     stats: pulled.stats,
     widgetProps: pulled.widgetProps,
   };

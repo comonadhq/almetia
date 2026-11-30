@@ -47,7 +47,11 @@ export default function ShareExtensionScreen() {
       setStatus(
         result.mode === "uploaded"
           ? `Saved ${result.url}`
-          : `Queued offline: ${result.url}`,
+          : result.mode === "sign_in_required"
+            ? `Sign in to sync: ${result.url}`
+            : result.mode === "failed"
+              ? `Failed to save: ${result.reason}`
+              : `Queued offline: ${result.url}`,
       );
     } catch (err) {
       setStatus(err instanceof Error ? err.message : "Could not capture URL");

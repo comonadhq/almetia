@@ -1,10 +1,16 @@
 import { describe, expect, test } from "bun:test";
 import { createLocalSpaceStore, openAutoSqlite } from "@almetia/sqlite-sync";
-import { queueOfflineHighlight, syncMobileSpace } from "./mobile-sync";
+import { z } from "zod";
+import {
+  flushOutbox,
+  queueOfflineHighlight,
+  syncMobileSpace,
+} from "./mobile-sync";
 import {
   captureSharedLink,
   extractSharedUrl,
   extractShareIntentText,
+  saveShare,
 } from "./share-capture";
 import { buildDailyRecallWidgetProps } from "./widget-props";
 
@@ -144,6 +150,135 @@ describe("@almetia/mobile offline sync, share capture, and widget props", () => 
     });
 
     expect(buildDailyRecallWidgetProps([]).kind).toBe("clear");
+    store.close();
+  });
+
+  test("classifies 400 failed, 401 sign-in required, 408/429/503 queued with bounded backoff, and isolates Spaces [control:outbox-replies]", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+
+    const nowIso = "2026-11-30T10:00:00.000Z";
+    const statusesById: Record<string, number> = {
+      "https://almetia.com/bad-400": 400,
+      "https://almetia.com/unauth-401": 401,
+      "https://almetia.com/timeout-408": 408,
+      "https://almetia.com/rate-429": 429,
+      "https://almetia.com/down-503": 503,
+    };
+
+    for (const [idx, url] of Object.keys(statusesById).entries()) {
+      store.enqueueOutbox(
+        `item-${idx}`,
+        "save_url",
+        { url },
+        { spaceId: "space-a", createdAtIso: `2026-11-30T09:0${idx}:00.000Z` },
+      );
+    }
+
+    store.enqueueOutbox(
+      "item-other-space",
+      "save_url",
+      { url: "https://almetia.com/space-b-only" },
+      { spaceId: "space-b", createdAtIso: "2026-11-30T09:09:00.000Z" },
+    );
+
+    const UrlBodySchema = z.object({ url: z.string().optional() });
+    const sentUrls: string[] = [];
+    const report = await flushOutbox({
+      store,
+      spaceId: "space-a",
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-a",
+      nowIso,
+      fetchFn: async (_url, init) => {
+        const body =
+          typeof init?.body === "string"
+            ? UrlBodySchema.parse(JSON.parse(init.body))
+            : {};
+        const targetUrl = body.url ?? "";
+        sentUrls.push(targetUrl);
+        const status = statusesById[targetUrl] ?? 500;
+        return new Response(
+          JSON.stringify({ message: `Status ${String(status)}` }),
+          {
+            status,
+            headers: status === 429 ? { "retry-after": "30" } : {},
+          },
+        );
+      },
+    });
+
+    expect(sentUrls).not.toContain("https://almetia.com/space-b-only");
+    expect(report).toEqual({
+      flushedCount: 0,
+      failedCount: 1,
+      queuedCount: 4,
+      requiresSignIn: true,
+    });
+
+    const failed = store.listOutbox({ spaceId: "space-a", status: "failed" });
+    expect(failed.length).toBe(1);
+    expect(failed[0]?.id).toBe("item-0");
+    expect(failed[0]?.error_reason).toContain("400");
+
+    const queuedA = store.listOutbox({ spaceId: "space-a", status: "queued" });
+    expect(queuedA.map((i) => i.id)).toEqual([
+      "item-1",
+      "item-2",
+      "item-3",
+      "item-4",
+    ]);
+    for (const item of queuedA) {
+      expect(item.attempt_count).toBe(1);
+      expect(item.next_attempt_at).not.toBeNull();
+      expect((item.next_attempt_at ?? "") > nowIso).toBe(true);
+    }
+
+    const immediateReflush = await flushOutbox({
+      store,
+      spaceId: "space-a",
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-a",
+      nowIso,
+      fetchFn: async () => new Response("{}", { status: 200 }),
+    });
+    expect(immediateReflush.flushedCount).toBe(0);
+
+    const share401 = await saveShare({
+      rawText: "Needs Auth https://almetia.com/share-401",
+      store,
+      spaceId: "space-a",
+      apiBaseUrl: "http://api.local",
+      authToken: "expired-jwt",
+      nowIso,
+      fetchFn: async () =>
+        new Response(JSON.stringify({ message: "Expired token" }), {
+          status: 401,
+        }),
+    });
+    expect(share401.mode).toBe("sign_in_required");
+    expect(
+      store.getOutboxItem("url:https://almetia.com/share-401")?.status,
+    ).toBe("queued");
+
+    const share400 = await saveShare({
+      rawText: "Rejected https://almetia.com/share-400",
+      store,
+      spaceId: "space-a",
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-a",
+      nowIso,
+      fetchFn: async () =>
+        new Response(JSON.stringify({ message: "Blocked URL" }), {
+          status: 400,
+        }),
+    });
+    expect(share400.mode).toBe("failed");
+    expect(
+      store.getOutboxItem("url:https://almetia.com/share-400")?.status,
+    ).toBe("failed");
+
     store.close();
   });
 });
