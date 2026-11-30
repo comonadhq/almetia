@@ -458,10 +458,7 @@ async function persistReplayImportBatch(
           externalId: doc.externalId,
           readingStatus: doc.readingStatus,
           brainStatus: doc.brainStatus,
-          fetchStatus:
-            doc.htmlContent !== null && doc.htmlContent.trim().length > 0
-              ? "ready"
-              : "pending",
+          fetchStatus: "ready",
         })
         .onConflictDoNothing()
         .returning({ id: documents.id });

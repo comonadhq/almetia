@@ -1189,4 +1189,51 @@ describe("apps/tasks capture replay, URL status sync, and 30-day purge", () => {
     expect(afterRow?.claimToken).toBe(claimToken);
     expect(afterRow?.errorCode).toBeNull();
   });
+
+  test("marks highlight-only import replay Documents as ready instead of pending", async () => {
+    const claimToken = randomUUID();
+    const uniq = Date.now();
+    const asin = `B08RDY${String(uniq).slice(-4)}`;
+    const annotationsHtml = `
+      <div id="kp-notebook-annotations">
+        <div class="a-row a-spacing-base">
+          <span id="annotationHighlightHeader">Yellow highlight | Location: 42</span>
+          <span id="highlight">Highlight-only book replay stays ready ${uniq}.</span>
+        </div>
+      </div>
+    `;
+
+    const eventId = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const res = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'kindle_cloud', ${`k-rdy-${uniq}`}, 'dkrdy', ${JSON.stringify({ asin, title: "Highlight-Only Replay Book", author: "Epictetus", annotationsHtml })}::jsonb)
+          returning id::text as id
+        `);
+        const id = String(Array.from(res)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${id}::uuid, ${claimToken}::uuid, 300)
+        `);
+        return id;
+      },
+    );
+
+    const replayed = await executeCaptureReplay(
+      { spaceId, captureEventId: eventId, claimToken },
+      { spaceDb },
+    );
+    expect(replayed.outcome).toBe("completed");
+    if (replayed.outcome !== "completed" || !replayed.resultDocumentId) {
+      throw new Error("Expected highlight-only import replay Document id");
+    }
+
+    const [createdDoc] = await spaceDb.db
+      .select({ fetchStatus: documents.fetchStatus })
+      .from(documents)
+      .where(eq(documents.id, replayed.resultDocumentId))
+      .limit(1);
+    expect(createdDoc?.fetchStatus).toBe("ready");
+  });
 });
