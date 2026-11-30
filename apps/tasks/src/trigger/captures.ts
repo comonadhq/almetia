@@ -18,6 +18,7 @@ import {
   type AlmetiaDb,
   bootSpaceDb,
   captureEvents,
+  chunks,
   documents,
   documentSnapshots,
   highlights,
@@ -28,6 +29,7 @@ import {
   sources,
   withSpaceTransaction,
 } from "@almetia/db";
+import { AiService, FakeAiLayer, makeGatewayAiLayer } from "@almetia/domain-ai";
 import {
   canonicalizeUrl,
   sanitize,
@@ -35,7 +37,7 @@ import {
   type WebFetchService,
 } from "@almetia/domain-ingestion";
 import { JOB_SCHEMAS } from "@almetia/jobs";
-import { logError, logInfo } from "@almetia/logger";
+import { logError, logInfo, logWarn } from "@almetia/logger";
 import {
   type CaptureProvider,
   CaptureProviderSchema,
@@ -47,7 +49,7 @@ import {
 } from "@almetia/schemas";
 import { schedules, schemaTask } from "@trigger.dev/sdk/v3";
 import { and, eq, isNull, ne, or, sql } from "drizzle-orm";
-import type { Layer } from "effect";
+import { Effect, type Layer } from "effect";
 import { z } from "zod";
 import { almetiaDbQueue, executeCacheDocumentUrl } from "./documents";
 
@@ -229,6 +231,36 @@ class CaptureFencedOutError extends Error {
     super("Capture Event claim fenced out");
     this.name = "CaptureFencedOutError";
   }
+}
+
+function resolveReplayAiLayer(): Layer.Layer<AiService> {
+  const apiKey = process.env.AI_GATEWAY_API_KEY;
+  if (apiKey !== undefined && apiKey.trim().length > 0) {
+    return makeGatewayAiLayer({ apiKey });
+  }
+  return FakeAiLayer;
+}
+
+async function embedReplaySearchText(text: string): Promise<readonly number[]> {
+  const program = Effect.flatMap(AiService, (svc) =>
+    svc.embedTexts([text]),
+  ).pipe(
+    Effect.catchTag("AiError", (err) =>
+      Effect.sync(() => {
+        logWarn("ai.embed.degraded", {
+          count: 1,
+          operation: err.operation,
+          message: err.message,
+        });
+        const empty: readonly (readonly number[])[] = [[]];
+        return empty;
+      }),
+    ),
+  );
+  const vectors = await Effect.runPromise(
+    Effect.provide(program, resolveReplayAiLayer()),
+  );
+  return vectors[0] ?? [];
 }
 
 async function lookupSpaceOwnerId(
@@ -857,6 +889,8 @@ export async function executeCaptureReplay(
 
     if (provider === "note") {
       const noteInput = NotePayloadSchema.parse(loaded.payload);
+      const searchable = `${noteInput.title}\n\n${noteInput.bodyMarkdown}`;
+      const embedding = await embedReplaySearchText(searchable);
       return await withSpaceTransaction(
         deps.spaceDb,
         { userId: ownerId, role: "authenticated" },
@@ -898,6 +932,21 @@ export async function executeCaptureReplay(
             }
             noteId = inserted.id;
           }
+          await tx
+            .delete(chunks)
+            .where(
+              and(
+                eq(chunks.spaceId, payload.spaceId),
+                eq(chunks.noteId, noteId),
+              ),
+            );
+          await tx.insert(chunks).values({
+            spaceId: payload.spaceId,
+            noteId,
+            chunkIndex: 0,
+            content: searchable,
+            embedding: embedding.length === 1536 ? [...embedding] : null,
+          });
           const ok = await finishCaptureComplete(tx, {
             spaceId: payload.spaceId,
             eventId: payload.captureEventId,

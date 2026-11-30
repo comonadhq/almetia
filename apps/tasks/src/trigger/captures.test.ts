@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import {
   bootSpaceDb,
   captureEvents,
+  chunks,
   documents,
   highlights,
   notes,
@@ -452,5 +453,77 @@ describe("apps/tasks capture replay, URL status sync, and 30-day purge", () => {
         row.text.includes("Replay must attach to the existing ASIN book"),
       ),
     ).toBe(true);
+  });
+
+  test("rebuilds the Note search chunks row when replaying created and updated Note captures", async () => {
+    const createClaim = randomUUID();
+    const updateClaim = randomUUID();
+    const slug = `indexed-note-${Date.now()}`;
+
+    const seeded = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const res1 = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'note', ${`note-idx-1-${Date.now()}`}, 'didx1', ${JSON.stringify({ title: "Indexed Title v1", slug, bodyMarkdown: "Searchable body v1" })}::jsonb)
+          returning id::text as id
+        `);
+        const createEventId = String(Array.from(res1)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${createEventId}::uuid, ${createClaim}::uuid, 300)
+        `);
+
+        const res2 = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'note', ${`note-idx-2-${Date.now()}`}, 'didx2', ${JSON.stringify({ title: "Indexed Title v2", slug, bodyMarkdown: "Refreshed searchable body v2" })}::jsonb)
+          returning id::text as id
+        `);
+        const updateEventId = String(Array.from(res2)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${updateEventId}::uuid, ${updateClaim}::uuid, 300)
+        `);
+        return { createEventId, updateEventId };
+      },
+    );
+
+    const first = await executeCaptureReplay(
+      {
+        spaceId,
+        captureEventId: seeded.createEventId,
+        claimToken: createClaim,
+      },
+      { spaceDb },
+    );
+    expect(first.outcome).toBe("completed");
+    if (first.outcome !== "completed" || !first.resultNoteId) {
+      throw new Error("Expected note replay to return resultNoteId");
+    }
+
+    const chunksAfterCreate = await spaceDb.db
+      .select({ content: chunks.content })
+      .from(chunks)
+      .where(eq(chunks.noteId, first.resultNoteId));
+    expect(chunksAfterCreate.map((c) => c.content)).toEqual([
+      "Indexed Title v1\n\nSearchable body v1",
+    ]);
+
+    const second = await executeCaptureReplay(
+      {
+        spaceId,
+        captureEventId: seeded.updateEventId,
+        claimToken: updateClaim,
+      },
+      { spaceDb },
+    );
+    expect(second.outcome).toBe("completed");
+
+    const chunksAfterUpdate = await spaceDb.db
+      .select({ content: chunks.content })
+      .from(chunks)
+      .where(eq(chunks.noteId, first.resultNoteId));
+    expect(chunksAfterUpdate.map((c) => c.content)).toEqual([
+      "Indexed Title v2\n\nRefreshed searchable body v2",
+    ]);
   });
 });
