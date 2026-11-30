@@ -1319,28 +1319,586 @@ function serializeSanitizedNode(node: SanitizeDomNode): string {
   return `<${tag}${attrStr}>${childrenHtml}</${tag}>`;
 }
 
-export function sanitize(html: string): string {
+function sanitizeHtmlFragment(html: string): string {
   const { document } = parseHTML(
     `<!doctype html><html><body>${html}</body></html>`,
   );
   const body: SanitizeDomNode | null = document.body;
   if (body === null) return "";
-  return serializeSanitizedChildren(body).trim();
+  return serializeSanitizedChildren(body);
 }
 
-const RAW_HTML_TAG_RE = /<\/?[a-z][a-z0-9-]*[\s/>]/i;
-const UNSAFE_MARKDOWN_LINK_RE =
-  /\[([^\]]*)\]\(\s*(?:javascript|vbscript|data):[^)]*\)/gi;
+export function sanitize(html: string): string {
+  return sanitizeHtmlFragment(html).trim();
+}
+
+const RAW_HTML_BLOCK_TAGS = new Set([
+  "iframe",
+  "math",
+  "noscript",
+  "script",
+  "style",
+  "svg",
+  "template",
+  "textarea",
+  "title",
+]);
+
+function isAsciiLetter(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function isTagNameChar(code: number): boolean {
+  return isAsciiLetter(code) || (code >= 48 && code <= 57) || code === 45;
+}
+
+function isAttrNameStart(code: number): boolean {
+  return isAsciiLetter(code) || code === 95 || code === 58;
+}
+
+function isAttrNameChar(code: number): boolean {
+  return (
+    isAttrNameStart(code) ||
+    (code >= 48 && code <= 57) ||
+    code === 45 ||
+    code === 46
+  );
+}
+
+function isHtmlSpace(ch: string | undefined): boolean {
+  return ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f";
+}
+
+function matchHtmlCommentEnd(input: string, start: number): number | null {
+  if (!input.startsWith("<!--", start)) return null;
+  const closeIdx = input.indexOf("-->", start + 4);
+  return closeIdx === -1 ? input.length : closeIdx + 3;
+}
+
+function matchHtmlCloseTagEnd(input: string, start: number): number | null {
+  if (input[start] !== "<" || input[start + 1] !== "/") return null;
+  const firstCode = input.charCodeAt(start + 2);
+  if (!isAsciiLetter(firstCode)) return null;
+  let i = start + 3;
+  while (i < input.length && isTagNameChar(input.charCodeAt(i))) {
+    i += 1;
+  }
+  while (i < input.length && isHtmlSpace(input[i])) {
+    i += 1;
+  }
+  return input[i] === ">" ? i + 1 : null;
+}
+
+interface MatchedHtmlOpenTag {
+  readonly end: number;
+  readonly tagName: string;
+  readonly selfClosing: boolean;
+}
+
+function matchHtmlOpenTag(
+  input: string,
+  start: number,
+): MatchedHtmlOpenTag | null {
+  if (input[start] !== "<") return null;
+  const firstCode = input.charCodeAt(start + 1);
+  if (!isAsciiLetter(firstCode)) return null;
+  let i = start + 2;
+  while (i < input.length && isTagNameChar(input.charCodeAt(i))) {
+    i += 1;
+  }
+  const tagName = input.slice(start + 1, i).toLowerCase();
+  let needsSeparator = true;
+
+  while (i < input.length) {
+    const ch = input[i];
+    if (ch === ">") {
+      return { end: i + 1, tagName, selfClosing: false };
+    }
+    if (ch === "/" && input[i + 1] === ">") {
+      return { end: i + 2, tagName, selfClosing: true };
+    }
+    if (isHtmlSpace(ch) || ch === "/") {
+      needsSeparator = false;
+      i += 1;
+      continue;
+    }
+    if (needsSeparator) {
+      return null;
+    }
+    if (!isAttrNameStart(input.charCodeAt(i))) {
+      return null;
+    }
+    i += 1;
+    while (i < input.length && isAttrNameChar(input.charCodeAt(i))) {
+      i += 1;
+    }
+    let afterName = i;
+    while (afterName < input.length && isHtmlSpace(input[afterName])) {
+      afterName += 1;
+    }
+    if (input[afterName] !== "=") {
+      const hadWhitespace = afterName > i;
+      i = afterName;
+      needsSeparator = !hadWhitespace;
+      continue;
+    }
+    i = afterName + 1;
+    while (i < input.length && isHtmlSpace(input[i])) {
+      i += 1;
+    }
+    const quote = input[i];
+    if (quote === '"' || quote === "'") {
+      const closeQuote = input.indexOf(quote, i + 1);
+      if (closeQuote === -1) return null;
+      i = closeQuote + 1;
+      needsSeparator = false;
+      continue;
+    }
+    let valEnd = i;
+    while (valEnd < input.length) {
+      const vch = input[valEnd];
+      if (
+        isHtmlSpace(vch) ||
+        vch === ">" ||
+        vch === "<" ||
+        vch === '"' ||
+        vch === "'"
+      ) {
+        break;
+      }
+      valEnd += 1;
+    }
+    if (valEnd === i) return null;
+    i = valEnd;
+    needsSeparator = true;
+  }
+  return null;
+}
+
+function findClosingRawElementEnd(
+  input: string,
+  from: number,
+  tagName: string,
+): number {
+  const lower = input.toLowerCase();
+  const needle = `</${tagName}`;
+  let pos = from;
+  while (pos < lower.length) {
+    const idx = lower.indexOf(needle, pos);
+    if (idx === -1) return input.length;
+    let end = idx + needle.length;
+    while (end < lower.length && isHtmlSpace(lower[end])) {
+      end += 1;
+    }
+    if (lower[end] === ">") {
+      return end + 1;
+    }
+    pos = idx + needle.length;
+  }
+  return input.length;
+}
+
+function findRawHtmlEnd(input: string, start: number): number | null {
+  const commentEnd = matchHtmlCommentEnd(input, start);
+  if (commentEnd !== null) return commentEnd;
+
+  const closeEnd = matchHtmlCloseTagEnd(input, start);
+  if (closeEnd !== null) return closeEnd;
+
+  const openTag = matchHtmlOpenTag(input, start);
+  if (openTag === null) return null;
+
+  if (!openTag.selfClosing && RAW_HTML_BLOCK_TAGS.has(openTag.tagName)) {
+    return findClosingRawElementEnd(input, openTag.end, openTag.tagName);
+  }
+  return openTag.end;
+}
+
+function containsRawHtml(input: string): boolean {
+  let pos = input.indexOf("<");
+  while (pos !== -1) {
+    if (findRawHtmlEnd(input, pos) !== null) {
+      return true;
+    }
+    pos = input.indexOf("<", pos + 1);
+  }
+  return false;
+}
+
+interface FenceOpen {
+  readonly char: "`" | "~";
+  readonly length: number;
+  readonly lineEnd: number;
+}
+
+function matchFenceOpen(input: string, lineStart: number): FenceOpen | null {
+  let i = lineStart;
+  let spaces = 0;
+  while (i < input.length && input[i] === " " && spaces < 3) {
+    i += 1;
+    spaces += 1;
+  }
+  const fenceChar = input[i];
+  if (fenceChar !== "`" && fenceChar !== "~") return null;
+  let length = 0;
+  while (i < input.length && input[i] === fenceChar) {
+    i += 1;
+    length += 1;
+  }
+  if (length < 3) return null;
+  let lineEnd = input.indexOf("\n", i);
+  if (lineEnd === -1) lineEnd = input.length;
+  const info = input.slice(i, lineEnd);
+  if (fenceChar === "`" && info.includes("`")) {
+    return null;
+  }
+  return { char: fenceChar, length, lineEnd };
+}
+
+function isFenceCloseLine(
+  input: string,
+  lineStart: number,
+  lineEnd: number,
+  char: "`" | "~",
+  minLength: number,
+): boolean {
+  let i = lineStart;
+  let spaces = 0;
+  while (i < lineEnd && input[i] === " " && spaces < 3) {
+    i += 1;
+    spaces += 1;
+  }
+  let count = 0;
+  while (i < lineEnd && input[i] === char) {
+    i += 1;
+    count += 1;
+  }
+  if (count < minLength) return false;
+  while (i < lineEnd) {
+    const ch = input[i];
+    if (ch !== " " && ch !== "\t" && ch !== "\r") return false;
+    i += 1;
+  }
+  return true;
+}
+
+function findFenceBlockEnd(input: string, open: FenceOpen): number {
+  let pos = open.lineEnd;
+  while (pos < input.length) {
+    const lineStart = pos + 1;
+    if (lineStart >= input.length) return input.length;
+    let lineEnd = input.indexOf("\n", lineStart);
+    if (lineEnd === -1) lineEnd = input.length;
+    if (isFenceCloseLine(input, lineStart, lineEnd, open.char, open.length)) {
+      return lineEnd;
+    }
+    pos = lineEnd;
+  }
+  return input.length;
+}
+
+function countPrecedingBackslashes(input: string, index: number): number {
+  let count = 0;
+  let i = index - 1;
+  while (i >= 0 && input[i] === "\\") {
+    count += 1;
+    i -= 1;
+  }
+  return count;
+}
+
+function findInlineCodeSpanEnd(
+  input: string,
+  start: number,
+  tickCount: number,
+): number | null {
+  let i = start + tickCount;
+  while (i < input.length) {
+    const ch = input[i];
+    if (ch === "\n") {
+      let j = i + 1;
+      while (
+        j < input.length &&
+        (input[j] === " " || input[j] === "\t" || input[j] === "\r")
+      ) {
+        j += 1;
+      }
+      if (j < input.length && input[j] === "\n") {
+        return null;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === "`") {
+      let run = 0;
+      while (i + run < input.length && input[i + run] === "`") {
+        run += 1;
+      }
+      if (run === tickCount) {
+        return i + run;
+      }
+      i += run;
+      continue;
+    }
+    i += 1;
+  }
+  return null;
+}
+
+type MarkdownSegment = {
+  readonly kind: "code" | "prose";
+  readonly text: string;
+};
+
+function splitMarkdownCodeSegments(
+  content: string,
+): readonly MarkdownSegment[] {
+  const segments: MarkdownSegment[] = [];
+  let proseStart = 0;
+  let i = 0;
+  let atLineStart = true;
+
+  const flushProse = (end: number) => {
+    if (end > proseStart) {
+      segments.push({ kind: "prose", text: content.slice(proseStart, end) });
+    }
+  };
+
+  while (i < content.length) {
+    if (atLineStart) {
+      const fence = matchFenceOpen(content, i);
+      if (fence !== null) {
+        flushProse(i);
+        const fenceEnd = findFenceBlockEnd(content, fence);
+        segments.push({ kind: "code", text: content.slice(i, fenceEnd) });
+        i = fenceEnd;
+        proseStart = i;
+        atLineStart = false;
+        continue;
+      }
+    }
+
+    const ch = content[i];
+    if (ch === "<") {
+      const htmlEnd = findRawHtmlEnd(content, i);
+      if (htmlEnd !== null) {
+        atLineStart = content[htmlEnd - 1] === "\n";
+        i = htmlEnd;
+        continue;
+      }
+    }
+
+    if (ch === "`" && countPrecedingBackslashes(content, i) % 2 === 0) {
+      let tickCount = 0;
+      while (i + tickCount < content.length && content[i + tickCount] === "`") {
+        tickCount += 1;
+      }
+      const spanEnd = findInlineCodeSpanEnd(content, i, tickCount);
+      if (spanEnd !== null) {
+        flushProse(i);
+        segments.push({ kind: "code", text: content.slice(i, spanEnd) });
+        i = spanEnd;
+        proseStart = i;
+        atLineStart = false;
+        continue;
+      }
+      i += tickCount;
+      atLineStart = false;
+      continue;
+    }
+
+    atLineStart = ch === "\n";
+    i += 1;
+  }
+
+  flushProse(content.length);
+  return segments;
+}
+
+function extractMarkdownLinkTarget(rawDest: string): string {
+  const trimmed = rawDest.trim();
+  if (trimmed.startsWith("<")) {
+    const close = trimmed.indexOf(">");
+    if (close !== -1) {
+      return trimmed.slice(1, close).trim();
+    }
+  }
+  const spaceIdx = trimmed.search(/\s/);
+  return spaceIdx === -1 ? trimmed : trimmed.slice(0, spaceIdx);
+}
+
+const AUTOLINK_URI_RE = /^<([a-zA-Z][a-zA-Z0-9+.-]{1,31}:[^\s<>]*)>/;
+
+function stripUnsafeMarkdownLinks(prose: string): string {
+  let out = "";
+  let i = 0;
+  while (i < prose.length) {
+    if (prose[i] === "<") {
+      const autoMatch = AUTOLINK_URI_RE.exec(prose.slice(i));
+      if (autoMatch !== null && autoMatch[1] !== undefined) {
+        if (!isSafeHtmlUrl(autoMatch[1], true)) {
+          i += autoMatch[0].length;
+          continue;
+        }
+        out += autoMatch[0];
+        i += autoMatch[0].length;
+        continue;
+      }
+    }
+    const isImage = prose[i] === "!" && prose[i + 1] === "[";
+    const bracketStart = isImage ? i + 1 : prose[i] === "[" ? i : -1;
+    if (bracketStart === -1) {
+      out += prose[i] ?? "";
+      i += 1;
+      continue;
+    }
+    const closeBracket = prose.indexOf("]", bracketStart + 1);
+    if (
+      closeBracket === -1 ||
+      prose[closeBracket + 1] !== "(" ||
+      prose.slice(bracketStart + 1, closeBracket).includes("\n")
+    ) {
+      out += prose[i] ?? "";
+      i += 1;
+      continue;
+    }
+    let j = closeBracket + 2;
+    let depth = 1;
+    while (j < prose.length && depth > 0 && prose[j] !== "\n") {
+      if (prose[j] === "(") depth += 1;
+      else if (prose[j] === ")") depth -= 1;
+      j += 1;
+    }
+    if (depth !== 0) {
+      out += prose[i] ?? "";
+      i += 1;
+      continue;
+    }
+    const label = prose.slice(bracketStart + 1, closeBracket);
+    const dest = prose.slice(closeBracket + 2, j - 1);
+    const target = extractMarkdownLinkTarget(dest);
+    if (target.length > 0 && !isSafeHtmlUrl(target, !isImage)) {
+      out += isImage ? "" : label;
+    } else {
+      out += prose.slice(i, j);
+    }
+    i = j;
+  }
+  return out;
+}
+
+function splitProseBlocks(
+  prose: string,
+): readonly { readonly text: string; readonly separator: string }[] {
+  const blocks: { readonly text: string; readonly separator: string }[] = [];
+  let blockStart = 0;
+  let i = 0;
+
+  while (i < prose.length) {
+    if (prose[i] === "<") {
+      const htmlEnd = findRawHtmlEnd(prose, i);
+      if (htmlEnd !== null) {
+        i = htmlEnd;
+        continue;
+      }
+    }
+
+    if (prose[i] === "\n") {
+      let sepEnd = i + 1;
+      let newlines = 1;
+      let k = sepEnd;
+      while (k < prose.length) {
+        if (prose[k] === " " || prose[k] === "\t" || prose[k] === "\r") {
+          k += 1;
+          continue;
+        }
+        if (prose[k] === "\n") {
+          newlines += 1;
+          k += 1;
+          sepEnd = k;
+          continue;
+        }
+        break;
+      }
+      if (newlines >= 2) {
+        blocks.push({
+          text: prose.slice(blockStart, i),
+          separator: prose.slice(i, sepEnd),
+        });
+        blockStart = sepEnd;
+        i = sepEnd;
+        continue;
+      }
+    }
+
+    i += 1;
+  }
+
+  if (blockStart < prose.length) {
+    blocks.push({ text: prose.slice(blockStart), separator: "" });
+  }
+  return blocks;
+}
+
+function sanitizeProseBlock(block: string): string {
+  if (!containsRawHtml(block)) {
+    return block;
+  }
+  const leadingMatch = /^\s*/.exec(block);
+  const trailingMatch = /\s*$/.exec(block);
+  const leading = leadingMatch?.[0] ?? "";
+  const trailing = trailingMatch?.[0] ?? "";
+  const innerEnd = Math.max(leading.length, block.length - trailing.length);
+  const inner = block.slice(leading.length, innerEnd);
+  const cleaned = sanitizeHtmlFragment(inner);
+  if (cleaned.trim().length === 0) {
+    if (leading.includes("\n") || trailing.includes("\n")) {
+      return "";
+    }
+    return leading.length > 0 || trailing.length > 0 ? " " : "";
+  }
+  return `${leading}${cleaned}${trailing}`;
+}
+
+function sanitizeProseSegment(prose: string): string {
+  const withoutUnsafeLinks = stripUnsafeMarkdownLinks(prose);
+  if (!containsRawHtml(withoutUnsafeLinks)) {
+    return withoutUnsafeLinks;
+  }
+  const blocks = splitProseBlocks(withoutUnsafeLinks);
+  let out = "";
+  for (const block of blocks) {
+    const cleaned = sanitizeProseBlock(block.text);
+    if (cleaned.length === 0 && block.text.length > 0) {
+      if (out.length === 0) {
+        out += block.separator;
+      }
+      continue;
+    }
+    out += cleaned;
+    out += block.separator;
+  }
+  return out.replace(/\n{3,}/g, "\n\n");
+}
 
 export function sanitizeMarkdown(content: string): string {
-  const withoutUnsafeLinks = content.replace(
-    UNSAFE_MARKDOWN_LINK_RE,
-    (_, label: string) => label,
-  );
-  if (!RAW_HTML_TAG_RE.test(withoutUnsafeLinks)) {
-    return withoutUnsafeLinks.trim();
+  const segments = splitMarkdownCodeSegments(content);
+  let out = "";
+  for (const segment of segments) {
+    switch (segment.kind) {
+      case "code":
+        out += segment.text;
+        break;
+      case "prose":
+        out += sanitizeProseSegment(segment.text);
+        break;
+      default: {
+        const unhandled: never = segment.kind;
+        return unhandled;
+      }
+    }
   }
-  return sanitize(withoutUnsafeLinks);
+  return out.trim();
 }
 
 async function runDefuddle(html: string, url: string) {

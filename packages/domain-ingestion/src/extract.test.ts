@@ -14,6 +14,7 @@ import {
   makeGuardedWebFetchLayer,
   rewriteMarkdownImageUrls,
   sanitize,
+  sanitizeMarkdown,
   WebFetchService,
 } from "./extract";
 
@@ -626,5 +627,82 @@ describe("@almetia/domain-ingestion", () => {
     expect(extracted.markdown).not.toContain("javascript:");
     expect(extracted.markdown).not.toContain("<script");
     expect(extracted.markdown).not.toContain("onerror");
+  });
+
+  test("preserves literal HTML inside Markdown code spans and fences while stripping raw HTML outside code", async () => {
+    const markdownArticle = [
+      "# Button Component Guide",
+      "",
+      "> Keep Markdown blockquotes intact.",
+      "",
+      "Render a form action with a fenced example:",
+      "",
+      "```html",
+      "<button>Save</button>",
+      '<script>console.log("fence-example")</script>',
+      "```",
+      "",
+      "<script>window.pwned = true;</script>",
+      '<iframe src="https://evil.example/embed"></iframe>',
+      "<script>alert(`template-xss`)</script>",
+      '<img src="https://cdn.example.com/a.png" onerror="alert(`attr-xss`)" />',
+      "",
+      'Inline example `<button>Cancel</button>` and ``Use `<input type="text">` here``.',
+      "",
+      "If x<y then render `<button>Go</button>` safely.",
+      "",
+      "~~~html",
+      '<iframe src="https://docs.example/frame"></iframe>',
+      "~~~",
+      "",
+      "Avoid [bad link](javascript:alert(1)) and <javascript:alert(2)> outside code, keep <https://almetia.com>.",
+    ].join("\n");
+
+    const cleaned = sanitizeMarkdown(markdownArticle);
+
+    expect(cleaned).toContain("```html\n<button>Save</button>");
+    expect(cleaned).toContain('<script>console.log("fence-example")</script>');
+    expect(cleaned).toContain("`<button>Cancel</button>`");
+    expect(cleaned).toContain('``Use `<input type="text">` here``');
+    expect(cleaned).toContain("`<button>Go</button>`");
+    expect(cleaned).toContain(
+      '~~~html\n<iframe src="https://docs.example/frame"></iframe>\n~~~',
+    );
+    expect(cleaned).toContain("> Keep Markdown blockquotes intact.");
+    expect(cleaned).toContain("<https://almetia.com>");
+    expect(cleaned).not.toContain("window.pwned");
+    expect(cleaned).not.toContain("evil.example");
+    expect(cleaned).not.toContain("template-xss");
+    expect(cleaned).not.toContain("attr-xss");
+    expect(cleaned).not.toContain("onerror");
+    expect(cleaned).not.toContain("javascript:alert(1)");
+    expect(cleaned).not.toContain("javascript:alert(2)");
+    expect(sanitizeMarkdown(cleaned)).toBe(cleaned);
+
+    const htmlWithCodeExample = `<!doctype html>
+      <html>
+        <head><title>HTML Components</title></head>
+        <body>
+          <article>
+            <h1>HTML Components</h1>
+            <p>Technical articles often include literal markup snippets inside fenced code blocks and inline code spans so readers can copy exact tags.</p>
+            <pre><code class="language-html">&lt;button&gt;Save&lt;/button&gt;</code></pre>
+            <p>Use <code>&lt;button&gt;Cancel&lt;/button&gt;</code> for secondary actions in dialogs and forms.</p>
+            <script>window.pwned = true;</script>
+            <iframe src="https://evil.example/frame"></iframe>
+          </article>
+        </body>
+      </html>`;
+
+    const stubLayer = Layer.succeed(WebFetchService, {
+      fetchHtml: async () => htmlWithCodeExample,
+    });
+    const extracted = await Effect.runPromise(
+      Effect.provide(extractUrl("https://docs.example/buttons"), stubLayer),
+    );
+    expect(extracted.markdown).toContain("<button>Save</button>");
+    expect(extracted.markdown).toContain("<button>Cancel</button>");
+    expect(extracted.markdown).not.toContain("window.pwned");
+    expect(extracted.markdown).not.toContain("evil.example");
   });
 });
