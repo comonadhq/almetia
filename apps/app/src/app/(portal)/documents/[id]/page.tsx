@@ -11,22 +11,259 @@ import {
   Field,
   FieldLabel,
   Input,
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
   Textarea,
   toast,
 } from "@almetia/ui";
-import { ArrowLeft, Highlighter, Sparkles, Sprout } from "lucide-react";
+import {
+  ArrowLeft,
+  FolderKanban,
+  Highlighter,
+  Plus,
+  Sparkles,
+  Sprout,
+  X,
+} from "lucide-react";
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 import { ReaderMarginIntelligence } from "@/components/ghostreader/reader-margin-intelligence";
 import {
+  addProjectItems,
   createApiClient,
   createHighlight,
   type DocumentDetailResponse,
   getDocumentDetail,
+  listProjects,
+  loadProjectDetail,
+  type ProjectSummary,
+  removeProjectItems,
   triageDocument,
   upgradeRecallCard,
 } from "@/lib/api";
+import { createLatestRequestGuard } from "@/lib/latest-request";
+
+function DocumentProjectsCard({ documentId }: { readonly documentId: string }) {
+  const [projects, setProjects] = useState<readonly ProjectSummary[]>([]);
+  const [assignedIds, setAssignedIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const [selectedProjectId, setSelectedProjectId] = useState<string>("");
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [guard] = useState(() => createLatestRequestGuard<string>(documentId));
+
+  const loadAssignments = useCallback(
+    async (targetDocumentId: string) => {
+      const token = guard.begin(targetDocumentId);
+      if (!guard.isCurrent(token, targetDocumentId)) {
+        return;
+      }
+      setLoading(true);
+      try {
+        const client = createApiClient();
+        const res = await listProjects(client, { status: "active", limit: 50 });
+        const inspected = res.projects.slice(0, 25);
+        const details = await Promise.allSettled(
+          inspected.map((project) => loadProjectDetail(client, project.id)),
+        );
+        if (!guard.isCurrent(token, targetDocumentId)) {
+          return;
+        }
+        const nextAssigned = new Set<string>();
+        for (const outcome of details) {
+          if (outcome.status !== "fulfilled") continue;
+          if (
+            outcome.value.documents.some((doc) => doc.id === targetDocumentId)
+          ) {
+            nextAssigned.add(outcome.value.project.id);
+          }
+        }
+        setProjects(res.projects);
+        setAssignedIds(nextAssigned);
+      } catch {
+        if (guard.isCurrent(token, targetDocumentId)) {
+          setProjects([]);
+          setAssignedIds(new Set());
+        }
+      } finally {
+        setLoading((prev) =>
+          guard.isCurrent(token, targetDocumentId) ? false : prev,
+        );
+      }
+    },
+    [guard],
+  );
+
+  useEffect(() => {
+    guard.setActiveView(documentId);
+    void loadAssignments(documentId);
+    return () => {
+      guard.invalidate();
+    };
+  }, [documentId, guard, loadAssignments]);
+
+  const assignedProjects = projects.filter((project) =>
+    assignedIds.has(project.id),
+  );
+  const availableProjects = projects.filter(
+    (project) => !assignedIds.has(project.id),
+  );
+  const effectiveProjectId = availableProjects.some(
+    (project) => project.id === selectedProjectId,
+  )
+    ? selectedProjectId
+    : (availableProjects[0]?.id ?? "");
+
+  async function handleAssign() {
+    if (effectiveProjectId.length === 0) return;
+    setBusy(true);
+    try {
+      const client = createApiClient();
+      await addProjectItems(client, {
+        projectId: effectiveProjectId,
+        items: [{ kind: "document", documentId }],
+      });
+      toast.success("Document added to Project.");
+      await loadAssignments(documentId);
+    } catch (err) {
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : "Could not add Document to Project.",
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleRemove(projectId: string) {
+    setBusy(true);
+    try {
+      const client = createApiClient();
+      await removeProjectItems(client, {
+        projectId,
+        items: [{ kind: "document", documentId }],
+      });
+      toast.success("Document removed from Project.");
+      await loadAssignments(documentId);
+    } catch (err) {
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : "Could not remove Document from Project.",
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2 text-sm">
+          <FolderKanban className="size-4 text-foreground" aria-hidden="true" />
+          <span>Projects</span>
+        </CardTitle>
+      </CardHeader>
+      <CardContent className="flex flex-col gap-3">
+        {loading ? (
+          <p className="text-xs text-muted-foreground">Loading Projects...</p>
+        ) : projects.length === 0 ? (
+          <p className="text-xs text-muted-foreground">
+            No active Projects yet.{" "}
+            <Link
+              href="/projects"
+              className="font-medium text-accent hover:underline"
+            >
+              Create one
+            </Link>
+            .
+          </p>
+        ) : (
+          <>
+            {assignedProjects.length > 0 ? (
+              <ul className="flex flex-col gap-1.5">
+                {assignedProjects.map((project) => (
+                  <li
+                    key={project.id}
+                    className="flex items-center justify-between gap-2 rounded-material-small bg-background px-2.5 py-1.5"
+                  >
+                    <Link
+                      href={`/projects/${project.id}`}
+                      className="truncate text-xs font-medium text-foreground hover:underline"
+                    >
+                      {project.name}
+                    </Link>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      aria-label={`Remove from ${project.name}`}
+                      disabled={busy}
+                      onClick={() => void handleRemove(project.id)}
+                    >
+                      <X className="size-3.5" aria-hidden="true" />
+                    </Button>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="text-xs text-muted-foreground">
+                Not assigned to any Project yet.
+              </p>
+            )}
+
+            {availableProjects.length > 0 ? (
+              <div className="flex items-end gap-2">
+                <Field className="min-w-0 flex-1">
+                  <FieldLabel className="sr-only">Assign Project</FieldLabel>
+                  <Select
+                    items={availableProjects.map((project) => ({
+                      value: project.id,
+                      label: project.name,
+                    }))}
+                    value={effectiveProjectId}
+                    onValueChange={(value) => {
+                      if (typeof value === "string") {
+                        setSelectedProjectId(value);
+                      }
+                    }}
+                  >
+                    <SelectTrigger aria-label="Assign Project">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {availableProjects.map((project) => (
+                        <SelectItem key={project.id} value={project.id}>
+                          {project.name}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </Field>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={busy || effectiveProjectId.length === 0}
+                  onClick={() => void handleAssign()}
+                >
+                  <Plus className="size-3.5" aria-hidden="true" />
+                  <span>Add</span>
+                </Button>
+              </div>
+            ) : null}
+          </>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
 
 export default function DocumentReaderPage() {
   const params = useParams<{ id: string }>();
@@ -185,6 +422,8 @@ export default function DocumentReaderPage() {
           </article>
 
           <aside className="flex flex-col gap-4">
+            <DocumentProjectsCard documentId={detail.document.id} />
+
             <Card>
               <CardHeader>
                 <CardTitle className="flex items-center gap-2 text-sm">

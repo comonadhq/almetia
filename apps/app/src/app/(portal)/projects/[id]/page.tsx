@@ -66,6 +66,7 @@ import {
   removeProjectItems,
   updateProject,
 } from "@/lib/api";
+import { createLatestRequestGuard } from "@/lib/latest-request";
 import { formatMembershipLabel, membershipBadgeVariant } from "@/lib/portal-m2";
 
 type LoadStatus = "loading" | "ready" | "not_found" | "error";
@@ -693,31 +694,55 @@ export default function ProjectDetailPage() {
   const [addOpen, setAddOpen] = useState(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [detailGuard] = useState(() =>
+    createLatestRequestGuard<string>(projectId),
+  );
 
-  const loadDetail = useCallback(async () => {
-    setStatus("loading");
-    setErrorMessage("");
-    try {
-      const client = createApiClient();
-      const loaded = await loadProjectDetail(client, projectId);
-      setDetail(loaded);
-      setStatus("ready");
-    } catch (err) {
-      if (err instanceof ApiClientError && err.status === 404) {
-        setDetail(null);
-        setStatus("not_found");
-      } else {
-        setErrorMessage(
-          err instanceof Error ? err.message : "Could not load Project.",
-        );
-        setStatus("error");
+  const loadDetailForId = useCallback(
+    async (targetId: string) => {
+      const token = detailGuard.begin(targetId);
+      if (!detailGuard.isCurrent(token, targetId)) {
+        return;
       }
-    }
-  }, [projectId]);
+      setStatus("loading");
+      setErrorMessage("");
+      try {
+        const client = createApiClient();
+        const loaded = await loadProjectDetail(client, targetId);
+        if (detailGuard.isCurrent(token, targetId)) {
+          setDetail(loaded);
+          setStatus("ready");
+        }
+      } catch (err) {
+        if (!detailGuard.isCurrent(token, targetId)) {
+          return;
+        }
+        if (err instanceof ApiClientError && err.status === 404) {
+          setDetail(null);
+          setStatus("not_found");
+        } else {
+          setErrorMessage(
+            err instanceof Error ? err.message : "Could not load Project.",
+          );
+          setStatus("error");
+        }
+      }
+    },
+    [detailGuard],
+  );
+
+  const loadDetail = useCallback(
+    () => loadDetailForId(projectId),
+    [loadDetailForId, projectId],
+  );
 
   useEffect(() => {
-    void loadDetail();
-  }, [loadDetail]);
+    detailGuard.setActiveView(projectId);
+    void loadDetailForId(projectId);
+    return () => {
+      detailGuard.invalidate();
+    };
+  }, [detailGuard, loadDetailForId, projectId]);
 
   async function handleToggleStatus() {
     if (detail === null) return;
