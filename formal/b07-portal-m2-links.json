@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "specs": ["formal/b07-portal-m2-contract.md"],
+  "tests": ["tooling/e2e/pilot-m2/portal.test.ts"],
+  "links": [
+    {
+      "criterion": "B07-UI-1",
+      "controls": ["b07-ui-smoke", "b07-trpc-only", "pilot-m2-ui-journey"]
+    }
+  ],
+  "exemptions": []
+}

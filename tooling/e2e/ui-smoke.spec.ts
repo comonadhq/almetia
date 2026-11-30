@@ -73,6 +73,20 @@ const SaveUrlResponseSchema = z.object({
   }),
 });
 
+const StandaloneHighlightResponseSchema = z.object({
+  highlight: z.object({
+    id: z.string(),
+    text: z.string(),
+  }),
+});
+
+const ProjectCreateResponseSchema = z.object({
+  project: z.object({
+    id: z.string(),
+    name: z.string(),
+  }),
+});
+
 const SERIOUS_IMPACTS = new Set(["serious", "critical"]);
 
 async function runSeriousAxeCheck(
@@ -148,10 +162,12 @@ export async function smokeRoutes(
       for (const viewport of viewports) {
         const safeName =
           route === "/"
-            ? "inbox"
+            ? "today"
             : route.startsWith("/documents/")
               ? "reader"
-              : route.replace(/^\//, "").replace(/[^a-zA-Z0-9_-]+/g, "-");
+              : route.startsWith("/projects/")
+                ? "project-detail"
+                : route.replace(/^\//, "").replace(/[^a-zA-Z0-9_-]+/g, "-");
         const screenshotPath =
           options.screenshotDir !== undefined
             ? join(
@@ -197,6 +213,8 @@ interface SeededSession {
   readonly email: string;
   readonly loginTokenHash: string;
   readonly documentId: string;
+  readonly standaloneHighlightId: string;
+  readonly projectId: string;
 }
 
 async function mirrorSeededUser(userId: string, email: string): Promise<void> {
@@ -329,6 +347,64 @@ async function createSeededUser(): Promise<SeededSession> {
       }),
     });
 
+    const standaloneRes = await fetch(
+      `${API_BASE_URL}/v1/highlights/standalone`,
+      {
+        method: "POST",
+        headers: apiHeaders,
+        body: JSON.stringify({
+          text: "A commonplace book turns fleeting passages into durable synthesis.",
+          note: "Seeded standalone highlight",
+          provenance: "verified",
+          attributedTo: "Seneca",
+          attributedWork: "Letters from a Stoic",
+        }),
+      },
+    );
+    if (!standaloneRes.ok) {
+      throw new Error(
+        `Failed to seed standalone highlight: ${standaloneRes.status} ${await standaloneRes.text()}`,
+      );
+    }
+    const savedStandalone = StandaloneHighlightResponseSchema.parse(
+      await standaloneRes.json(),
+    );
+
+    const projectRes = await fetch(`${API_BASE_URL}/v1/projects`, {
+      method: "POST",
+      headers: apiHeaders,
+      body: JSON.stringify({
+        name: "Commonplace Craft",
+        descriptionMarkdown:
+          "Research passages on commonplace reading and spaced memory.",
+      }),
+    });
+    if (!projectRes.ok) {
+      throw new Error(
+        `Failed to seed smoke project: ${projectRes.status} ${await projectRes.text()}`,
+      );
+    }
+    const savedProject = ProjectCreateResponseSchema.parse(
+      await projectRes.json(),
+    );
+
+    const addItemsRes = await fetch(`${API_BASE_URL}/v1/projects/items`, {
+      method: "POST",
+      headers: apiHeaders,
+      body: JSON.stringify({
+        projectId: savedProject.project.id,
+        items: [
+          { kind: "document", documentId: savedDoc.document.id },
+          { kind: "highlight", highlightId: savedStandalone.highlight.id },
+        ],
+      }),
+    });
+    if (!addItemsRes.ok) {
+      throw new Error(
+        `Failed to attach smoke project items: ${addItemsRes.status} ${await addItemsRes.text()}`,
+      );
+    }
+
     const loginLinkRes = await fetch(
       `${SUPABASE_URL}/auth/v1/admin/generate_link`,
       {
@@ -354,6 +430,8 @@ async function createSeededUser(): Promise<SeededSession> {
       email,
       loginTokenHash,
       documentId: savedDoc.document.id,
+      standaloneHighlightId: savedStandalone.highlight.id,
+      projectId: savedProject.project.id,
     };
   } catch (err) {
     await deleteSeededUser(created.id);
@@ -402,7 +480,7 @@ test.describe("Almetia UI axe smoke", () => {
     expect(violations.length).toBeGreaterThan(0);
   });
 
-  test("seeded user visits portal routes in light and dark with zero serious axe issues [control:ui-smoke]", async ({
+  test("seeded user visits all M2 portal routes in light and dark with zero serious axe issues and zero /v1 calls [control:ui-smoke]", async ({
     page,
   }) => {
     expect(seeded).not.toBeNull();
@@ -426,7 +504,11 @@ test.describe("Almetia UI axe smoke", () => {
 
     const portalRoutes = [
       "/",
+      "/inbox",
       "/library",
+      "/highlights",
+      "/projects",
+      `/projects/${seeded.projectId}`,
       `/documents/${seeded.documentId}`,
       "/recall",
       "/brain",
@@ -453,12 +535,21 @@ test.describe("Almetia UI axe smoke", () => {
 
     await page.setViewportSize({ width: 375, height: 812 });
     await page.goto("/", { waitUntil: "networkidle" });
+    await expect(page.getByRole("heading", { name: "Today" })).toBeVisible();
     const navTrigger = page.getByRole("button", { name: "Open navigation" });
     await expect(navTrigger).toBeVisible();
     await navTrigger.click();
     const drawer = page.getByRole("dialog", { name: "Almetia" });
     await expect(drawer).toBeVisible();
-    await expect(drawer.getByRole("link", { name: "Library" })).toBeVisible();
+    for (const navLabel of [
+      "Today",
+      "Inbox",
+      "Library",
+      "Highlights",
+      "Projects",
+    ]) {
+      await expect(drawer.getByRole("link", { name: navLabel })).toBeVisible();
+    }
     await page.keyboard.press("Escape");
     await expect(drawer).toBeHidden();
 
@@ -481,6 +572,7 @@ test.describe("Almetia UI axe smoke", () => {
     await page.keyboard.press("Escape");
     await expect(mobilePalette).toBeHidden();
 
+    await page.goto("/inbox", { waitUntil: "networkidle" });
     const laterButton = page.getByRole("button", { name: "Later" }).first();
     await expect(laterButton).toBeVisible();
     await laterButton.click();
@@ -511,8 +603,11 @@ test.describe("Almetia UI axe smoke", () => {
       expect(Math.abs(centerX - 1440 / 2)).toBeLessThanOrEqual(2);
     }
     for (const target of [
+      "Today",
       "Inbox",
       "Library",
+      "Highlights",
+      "Projects",
       "Review",
       "Search",
       "Import",
@@ -522,6 +617,87 @@ test.describe("Almetia UI axe smoke", () => {
     }
     await page.keyboard.press("Escape");
     await expect(palette).toBeHidden();
+
+    await page.route("**/trpc/projects.list*", async (route) => {
+      await route.fulfill({
+        status: 500,
+        contentType: "application/json",
+        body: JSON.stringify({ message: "Simulated Projects outage" }),
+      });
+    });
+    await page.goto("/", { waitUntil: "networkidle" });
+    await expect(
+      page.getByRole("heading", { name: "Due for Review" }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("heading", { name: "Recent Highlights" }),
+    ).toBeVisible();
+    await expect(page.getByText("Could not load Projects")).toBeVisible();
+    await page.unroute("**/trpc/projects.list*");
+    await page.getByRole("button", { name: "Retry Projects" }).click();
+    await expect(page.getByText("Commonplace Craft")).toBeVisible();
+
+    await page.goto("/highlights", { waitUntil: "networkidle" });
+    const passageField = page.getByLabel("Passage text");
+    const noteField = page.getByLabel("Reflection note");
+    await passageField.fill(
+      "A commonplace book turns fleeting passages into durable synthesis.",
+    );
+    await noteField.fill("Conflicting draft reflection");
+    await page
+      .getByRole("button", { name: "Save Standalone Highlight" })
+      .click();
+    const conflictAlert = page.getByRole("alert").first();
+    await expect(conflictAlert).toBeVisible();
+    await expect(passageField).toHaveValue(
+      "A commonplace book turns fleeting passages into durable synthesis.",
+    );
+    await expect(noteField).toHaveValue("Conflicting draft reflection");
+    const editLink = page.getByRole("link", {
+      name: "Edit existing Highlight",
+    });
+    await expect(editLink).toBeVisible();
+    await editLink.click();
+    const editDialog = page.getByRole("dialog", {
+      name: "Edit Standalone Highlight",
+    });
+    await expect(editDialog).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(editDialog).toBeHidden();
+
+    await page.goto(`/documents/${seeded.documentId}`, {
+      waitUntil: "networkidle",
+    });
+    const backToInbox = page.getByRole("link", { name: "Back to Inbox" });
+    await expect(backToInbox).toHaveAttribute("href", "/inbox");
+    await expect(
+      page.getByRole("link", { name: "Commonplace Craft" }),
+    ).toBeVisible();
+
+    await page.goto(`/projects/${seeded.projectId}`, {
+      waitUntil: "networkidle",
+    });
+    await expect(page.getByText("Explicit", { exact: true })).toBeVisible();
+    await expect(
+      page.getByText("Inherited from Document", { exact: true }),
+    ).toBeVisible();
+
+    await page.goto("/projects/99999999-9999-4999-8999-999999999999", {
+      waitUntil: "networkidle",
+    });
+    await expect(page.getByText("Project not found")).toBeVisible();
+    await expect(
+      page.getByRole("link", { name: "Return to Projects" }),
+    ).toHaveAttribute("href", "/projects");
+
+    await page.goto("/brain", { waitUntil: "networkidle" });
+    await page.getByLabel("Search query").fill("Commonplace");
+    await page.getByRole("button", { name: "Search" }).click();
+    await expect(
+      page.getByText(
+        "A commonplace book turns fleeting passages into durable synthesis.",
+      ),
+    ).toBeVisible();
 
     await page.goto("/import", { waitUntil: "networkidle" });
     await page.getByRole("tab", { name: "Newsletter" }).click();
@@ -549,5 +725,7 @@ test.describe("Almetia UI axe smoke", () => {
     }
     await page.keyboard.press("Escape");
     await expect(alertDialog).toBeHidden();
+
+    expect(v1Requests).toEqual([]);
   });
 });
