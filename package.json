@@ -102,6 +102,7 @@
     "format:check": "bun fmt --no-script --check --ignore-path .gitignore --ignore-path .formatignore .",
     "hooks:install": "lefthook install",
     "lint": "bun tooling/gates.ts \"oxlint=bunx --no-install oxlint --deny-warnings .\" \"manypkg=bunx --no-install manypkg check\"",
+    "lint:react-doctor": "bun tooling/gates.ts \"react-doctor ui=bun run --cwd packages/ui lint\" \"react-doctor app=bun run --cwd apps/app lint\" \"react-doctor web=bun run --cwd apps/web lint\"",
     "parity:doors": "bun test tooling/parity/doors.test.ts",
     "schema:derive": "bun tooling/schema-derive.ts",
     "schema:drift": "bun tooling/schema-drift.ts",
@@ -112,6 +113,7 @@
     "test:e2e:m2": "bun test tooling/e2e/m2.test.ts",
     "test:e2e:m3": "bun test tooling/e2e/m3.test.ts",
     "test:e2e:pilot-m1": "bun test tooling/e2e/pilot-m1",
+    "test:e2e:ui": "bunx --no-install playwright test -c tooling/e2e/playwright.config.ts",
     "test:pgtap": "supabase test db --workdir packages/supabase",
     "test": "bun tooling/gates.ts \"turbo test=turbo run test --continue\" \"pgtap=bun run test:pgtap\" \"schema drift=bun run schema:drift\" \"boundaries=bun run boundaries:check\"",
     "typecheck": "turbo run typecheck"
