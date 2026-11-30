@@ -375,22 +375,12 @@ export function createInboundWebhookApp(
       return c.json({ error: "not_found", message: "Inbox not found" }, 404);
     }
 
-    const hasHtmlBody =
-      typeof newsletterInput === "object" &&
-      newsletterInput !== null &&
-      "html" in newsletterInput &&
-      typeof newsletterInput.html === "string" &&
-      newsletterInput.html.trim().length > 0;
     const layer = makeSpaceDbLayer(spaceDb);
     const spaceId = targetSpace.id;
     const ownerId = targetSpace.owner_id;
     const result = await runDomainEffect(
       withSpaceTxEffect({ userId: ownerId, role: "authenticated" }, (tx) =>
-        Effect.promise(() =>
-          persistImportBatch(tx, spaceId, parsed.batch, {
-            plainTextContent: hasHtmlBody,
-          }),
-        ),
+        Effect.promise(() => persistImportBatch(tx, spaceId, parsed.batch)),
       ),
       layer,
     );

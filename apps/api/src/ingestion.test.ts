@@ -269,7 +269,7 @@ describe("apps/api ingestion and triage doors [control:ingestion-idempotent]", (
         from: "Security Weekly <sec@example.com>",
         to: "abc1234567@inbox.almetia.com",
         subject: "Sanitised Newsletter Issue",
-        text: '<p>Safe newsletter prose.</p><script>evil()</script><img src="https://cdn.example.com/p.png" onerror="alert(1)" /><iframe src="https://evil.example"></iframe><a href="javascript:alert(2)">Click</a>',
+        html: '<p>Safe newsletter prose.</p><script>evil()</script><img src="https://cdn.example.com/p.png" onerror="alert(1)" /><iframe src="https://evil.example"></iframe><a href="javascript:alert(2)">Click</a>',
       }),
     });
     expect(nlResp.status).toBe(200);
@@ -880,7 +880,7 @@ describe("apps/api ingestion and triage doors [control:ingestion-idempotent]", (
         ),
       );
     expect(htmlSnap?.sanitizedHtml).toBe(
-      "This week: why the &lt;script&gt; tag blocks rendering.\n\nSecond paragraph explains defer and module loading.",
+      "<p>This week: why the &lt;script&gt; tag blocks rendering.</p>\n<p>Second paragraph explains defer and module loading.</p>",
     );
     expect(htmlSnap?.sanitizedHtml).not.toContain("<script");
     expect(htmlSnap?.markdownContent).toBe(
@@ -930,12 +930,174 @@ describe("apps/api ingestion and triage doors [control:ingestion-idempotent]", (
         ),
       );
     expect(pairedSnap?.sanitizedHtml).toBe(
-      "Compare &lt;script&gt; and &lt;/script&gt; tags carefully.\n\nSecond paragraph remains intact.",
+      "<p>Compare &lt;script&gt; and &lt;/script&gt; tags carefully.</p>\n<p>Second paragraph remains intact.</p>",
     );
     expect(pairedSnap?.sanitizedHtml).not.toContain("<script");
     expect(pairedSnap?.markdownContent).toBe(
       "Compare \\<script> and \\</script> tags carefully.\n\nSecond paragraph remains intact.",
     );
+  });
+
+  test("preserves literal script tag pairs and bare img mentions in text-only and decoded HTML newsletters across direct service and REST paths", async () => {
+    const textOnlyBody =
+      'Use <script>example</script>.\n\nMention <img> and <img src="x" onerror="alert(1)"> here.';
+    const expectedSanitizedHtml =
+      "<p>Use &lt;script&gt;example&lt;/script&gt;.</p>\n<p>Mention &lt;img&gt; and &lt;img src=&quot;x&quot; onerror=&quot;alert(1)&quot;&gt; here.</p>";
+    const expectedMarkdown =
+      'Use \\<script>example\\</script>.\n\nMention \\<img> and \\<img src="x" onerror="alert(1)"> here.';
+
+    const parsedTextOnly = parseInboundNewsletter({
+      from: "Plain Weekly <plain@example.com>",
+      to: "abc1234567@inbox.almetia.com",
+      subject: "Direct Text-Only Script Pair",
+      text: textOnlyBody,
+      messageId: "<newsletter-text-direct-1@example.com>",
+    });
+    await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ING, role: "authenticated" },
+      (tx) => persistImportBatch(tx, spaceId, parsedTextOnly.batch),
+    );
+
+    const parsedHtmlPaired = parseInboundNewsletter({
+      from: "HTML Weekly <html@example.com>",
+      to: "abc1234567@inbox.almetia.com",
+      subject: "Direct HTML Decoded Script Pair",
+      html: "<p>Use &lt;script&gt;example&lt;/script&gt; &amp; verify.</p><p>Second paragraph remains intact.</p>",
+      messageId: "<newsletter-html-direct-pair-1@example.com>",
+    });
+    await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ING, role: "authenticated" },
+      (tx) => persistImportBatch(tx, spaceId, parsedHtmlPaired.batch),
+    );
+
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/ing", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+    });
+
+    const restTextResp = await app.request("/v1/ingestion/newsletter", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        from: "Plain Weekly <plain@example.com>",
+        to: "abc1234567@inbox.almetia.com",
+        subject: "REST Text-Only Script Pair",
+        text: textOnlyBody,
+        messageId: "<newsletter-text-rest-1@example.com>",
+      }),
+    });
+    expect(restTextResp.status).toBe(200);
+
+    const restUnclosedHtmlResp = await app.request("/v1/ingestion/newsletter", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        from: "HTML Weekly <html@example.com>",
+        to: "abc1234567@inbox.almetia.com",
+        subject: "REST Unclosed HTML Script Tag",
+        html: "<p>First paragraph with <script> mention.</p><p>Second paragraph survives.</p>",
+        messageId: "<newsletter-html-unclosed-1@example.com>",
+      }),
+    });
+    expect(restUnclosedHtmlResp.status).toBe(200);
+
+    const loadSnapByTitle = async (title: string) => {
+      const [doc] = await spaceDb.db
+        .select({ id: documents.id })
+        .from(documents)
+        .where(and(eq(documents.spaceId, spaceId), eq(documents.title, title)));
+      expect(doc?.id).toBeDefined();
+      const [snap] = await spaceDb.db
+        .select({
+          markdownContent: documentSnapshots.markdownContent,
+          sanitizedHtml: documentSnapshots.sanitizedHtml,
+        })
+        .from(documentSnapshots)
+        .where(
+          and(
+            eq(documentSnapshots.spaceId, spaceId),
+            eq(documentSnapshots.documentId, doc?.id ?? ""),
+          ),
+        );
+      return snap;
+    };
+
+    for (const title of [
+      "Direct Text-Only Script Pair",
+      "REST Text-Only Script Pair",
+    ]) {
+      const snap = await loadSnapByTitle(title);
+      expect(snap?.sanitizedHtml).toBe(expectedSanitizedHtml);
+      expect(snap?.sanitizedHtml).not.toContain("<script");
+      expect(snap?.sanitizedHtml).not.toContain("<img");
+      expect(snap?.markdownContent).toBe(expectedMarkdown);
+    }
+
+    const directHtmlSnap = await loadSnapByTitle(
+      "Direct HTML Decoded Script Pair",
+    );
+    expect(directHtmlSnap?.sanitizedHtml).toBe(
+      "<p>Use &lt;script&gt;example&lt;/script&gt; &amp; verify.</p>\n<p>Second paragraph remains intact.</p>",
+    );
+    expect(directHtmlSnap?.sanitizedHtml).not.toContain("&amp;lt;");
+    expect(directHtmlSnap?.markdownContent).toBe(
+      "Use \\<script>example\\</script> & verify.\n\nSecond paragraph remains intact.",
+    );
+
+    const unclosedHtmlSnap = await loadSnapByTitle(
+      "REST Unclosed HTML Script Tag",
+    );
+    expect(unclosedHtmlSnap?.sanitizedHtml).toBe(
+      "<p>First paragraph with mention.</p>\n<p>Second paragraph survives.</p>",
+    );
+    expect(unclosedHtmlSnap?.markdownContent).toBe(
+      "First paragraph with mention.\n\nSecond paragraph survives.",
+    );
+
+    await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ING, role: "authenticated" },
+      (tx) =>
+        persistImportBatch(
+          tx,
+          spaceId,
+          {
+            sourceKind: "newsletter",
+            sourceName: "Newsletter: Explicit HTML",
+            documents: [
+              {
+                externalId: "newsletter:explicit-html-override",
+                kind: "newsletter",
+                title: "Explicit HTML BodyFormat Override",
+                author: "HTML Sender",
+                canonicalUrl: null,
+                asin: null,
+                readingStatus: "inbox",
+                brainStatus: "none",
+                htmlContent: "<p>Kept</p><script>evil()</script>",
+                tags: ["newsletter"],
+                highlights: [],
+              },
+            ],
+          },
+          { bodyFormat: "html" },
+        ),
+    );
+    const explicitHtmlSnap = await loadSnapByTitle(
+      "Explicit HTML BodyFormat Override",
+    );
+    expect(explicitHtmlSnap?.sanitizedHtml).toBe("<p>Kept</p>");
+    expect(explicitHtmlSnap?.markdownContent).toBe("<p>Kept</p>");
+    expect(explicitHtmlSnap?.markdownContent).not.toContain("<script");
   });
 
   test("documents.saveUrl atomically resets a retryable failed Document to pending with a fresh key and keeps blocked_target failed", async () => {

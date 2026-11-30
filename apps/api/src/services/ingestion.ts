@@ -1,6 +1,9 @@
 import { createHash } from "node:crypto";
 import { domainToUnicode } from "node:url";
-import type { CanonicalImportBatch } from "@almetia/connectors";
+import type {
+  CanonicalContentFormat,
+  CanonicalImportBatch,
+} from "@almetia/connectors";
 import {
   type AlmetiaDb,
   chunks,
@@ -14,7 +17,6 @@ import {
   canonicalizeUrl,
   sanitize,
   sanitizeMarkdown,
-  sanitizeNewsletterSnapshot,
   sanitizePlainTextSnapshot,
 } from "@almetia/domain-ingestion";
 import { and, eq, isNotNull, isNull, sql } from "drizzle-orm";
@@ -136,7 +138,7 @@ export interface ImportSummary {
 }
 
 export interface PersistImportBatchOptions {
-  readonly plainTextContent?: boolean;
+  readonly bodyFormat?: CanonicalContentFormat;
 }
 
 export async function persistImportBatch(
@@ -284,15 +286,17 @@ export async function persistImportBatch(
         documentsCreated += 1;
 
         if (doc.htmlContent !== null && doc.htmlContent.trim().length > 0) {
+          const bodyFormat: CanonicalContentFormat =
+            options?.bodyFormat ??
+            doc.contentFormat ??
+            (batch.sourceKind === "newsletter" ? "text" : "html");
           const snapshotContent =
-            options?.plainTextContent === true
+            bodyFormat === "text"
               ? sanitizePlainTextSnapshot(doc.htmlContent)
-              : batch.sourceKind === "newsletter"
-                ? sanitizeNewsletterSnapshot(doc.htmlContent)
-                : {
-                    sanitizedHtml: sanitize(doc.htmlContent),
-                    markdownContent: sanitizeMarkdown(doc.htmlContent),
-                  };
+              : {
+                  sanitizedHtml: sanitize(doc.htmlContent),
+                  markdownContent: sanitizeMarkdown(doc.htmlContent),
+                };
           const { sanitizedHtml, markdownContent } = snapshotContent;
           const snapshotHash = createHash("sha256")
             .update(`${markdownContent}\0${sanitizedHtml}`, "utf8")

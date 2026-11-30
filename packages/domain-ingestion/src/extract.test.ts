@@ -22,6 +22,7 @@ import {
   rewriteMarkdownImageUrls,
   sanitize,
   sanitizeMarkdown,
+  sanitizePlainTextSnapshot,
   WebFetchService,
 } from "./extract";
 
@@ -939,5 +940,23 @@ describe("@almetia/domain-ingestion", () => {
       "Third paragraph covers async scripts",
     );
     expect(extracted.markdown).not.toContain("window.pwned");
+  });
+
+  test("sanitizePlainTextSnapshot escapes plain text into paragraph HTML and safe Markdown without dropping tag pairs or emitting img elements", () => {
+    const plainText =
+      'Use <script>example</script>.\n\nMention <img> and <img src="x" onerror="alert(1)"> & \'quotes\' here.';
+    const result = sanitizePlainTextSnapshot(plainText);
+
+    expect(result.sanitizedHtml).toBe(
+      "<p>Use &lt;script&gt;example&lt;/script&gt;.</p>\n<p>Mention &lt;img&gt; and &lt;img src=&quot;x&quot; onerror=&quot;alert(1)&quot;&gt; &amp; &#39;quotes&#39; here.</p>",
+    );
+    expect(result.sanitizedHtml).not.toContain("<script");
+    expect(result.sanitizedHtml).not.toContain("<img");
+    expect(result.markdownContent).toBe(
+      'Use \\<script>example\\</script>.\n\nMention \\<img> and \\<img src="x" onerror="alert(1)"> & \'quotes\' here.',
+    );
+    expect(sanitizeMarkdown(result.markdownContent)).toBe(
+      result.markdownContent,
+    );
   });
 });

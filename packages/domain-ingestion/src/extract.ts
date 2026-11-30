@@ -2011,14 +2011,38 @@ function sanitizeProseSegment(prose: string): string {
   return out.replace(/\n{3,}/g, "\n\n");
 }
 
+function escapePlainTextHtml(text: string): string {
+  return text
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+function plainTextToSanitizedHtml(content: string): string {
+  const normalized = content.replace(/\r\n?/g, "\n").trim();
+  if (normalized.length === 0) return "";
+  return normalized
+    .split(/\n{2,}/)
+    .map((paragraph) => paragraph.trim())
+    .filter((paragraph) => paragraph.length > 0)
+    .map(
+      (paragraph) =>
+        `<p>${paragraph.split("\n").map(escapePlainTextHtml).join("<br>")}</p>`,
+    )
+    .join("\n");
+}
+
 function escapeMarkdownHtmlTagsInProse(prose: string): string {
   let out = "";
   let lastCopied = 0;
   let pos = prose.indexOf("<");
   while (pos !== -1) {
+    const nextCh = prose[pos + 1];
     if (
       countPrecedingBackslashes(prose, pos) % 2 === 0 &&
-      findRawHtmlEnd(prose, pos) !== null
+      (nextCh === "!" || nextCh === "?" || findRawHtmlEnd(prose, pos) !== null)
     ) {
       out += prose.slice(lastCopied, pos);
       out += "\\<";
@@ -2050,92 +2074,6 @@ function escapeMarkdownHtmlTags(content: string): string {
   return out;
 }
 
-const BARE_OPEN_TAG_RE = /^<[a-z]+>$/i;
-
-function escapeUnclosedBareRawTagsInText(
-  text: string,
-  format: "html" | "markdown",
-): string {
-  let out = "";
-  let i = 0;
-  let lastCopied = 0;
-
-  while (i < text.length) {
-    if (text[i] !== "<") {
-      i += 1;
-      continue;
-    }
-    if (format === "markdown" && countPrecedingBackslashes(text, i) % 2 === 1) {
-      i += 1;
-      continue;
-    }
-
-    const commentEnd = matchHtmlCommentEnd(text, i);
-    if (commentEnd !== null) {
-      i = commentEnd;
-      continue;
-    }
-
-    const closeEnd = matchHtmlCloseTagEnd(text, i);
-    if (closeEnd !== null) {
-      i = closeEnd;
-      continue;
-    }
-
-    const openTag = matchHtmlOpenTag(text, i);
-    if (openTag === null) {
-      i += 1;
-      continue;
-    }
-
-    if (isUnclosedSensitiveRawTag(openTag)) {
-      const closingEnd = findClosingRawElementEnd(
-        text,
-        openTag.end,
-        openTag.tagName,
-      );
-      if (closingEnd !== null) {
-        i = closingEnd;
-        continue;
-      }
-      const rawTag = text.slice(i, openTag.end);
-      if (BARE_OPEN_TAG_RE.test(rawTag)) {
-        out += text.slice(lastCopied, i);
-        out +=
-          format === "html" ? `&lt;${rawTag.slice(1, -1)}&gt;` : `\\${rawTag}`;
-        lastCopied = openTag.end;
-      }
-      i = openTag.end;
-      continue;
-    }
-
-    i = openTag.end;
-  }
-
-  if (lastCopied === 0) return text;
-  return out + text.slice(lastCopied);
-}
-
-function escapeUnclosedBareRawTagsForMarkdown(content: string): string {
-  const segments = splitMarkdownCodeSegments(content);
-  let out = "";
-  for (const segment of segments) {
-    switch (segment.kind) {
-      case "code":
-        out += segment.text;
-        break;
-      case "prose":
-        out += escapeUnclosedBareRawTagsInText(segment.text, "markdown");
-        break;
-      default: {
-        const unhandled: never = segment.kind;
-        return unhandled;
-      }
-    }
-  }
-  return out;
-}
-
 export interface SanitizedSnapshotContent {
   readonly sanitizedHtml: string;
   readonly markdownContent: string;
@@ -2145,19 +2083,8 @@ export function sanitizePlainTextSnapshot(
   content: string,
 ): SanitizedSnapshotContent {
   return {
-    sanitizedHtml: sanitize(escapeHtmlText(content)),
+    sanitizedHtml: plainTextToSanitizedHtml(content),
     markdownContent: sanitizeMarkdown(escapeMarkdownHtmlTags(content)),
-  };
-}
-
-export function sanitizeNewsletterSnapshot(
-  content: string,
-): SanitizedSnapshotContent {
-  return {
-    sanitizedHtml: sanitize(escapeUnclosedBareRawTagsInText(content, "html")),
-    markdownContent: sanitizeMarkdown(
-      escapeUnclosedBareRawTagsForMarkdown(content),
-    ),
   };
 }
 

@@ -32,6 +32,10 @@
       "obligation": "B01-TRANSPORT"
     },
     {
+      "path": "packages/connectors/src/**",
+      "obligation": "B01-SANITIZE"
+    },
+    {
       "path": "packages/domain-ingestion/src/**",
       "obligation": "B01-GUARD"
     },

@@ -180,4 +180,54 @@ describe("Inbound newsletter connector", () => {
     );
     expect(doc?.htmlContent).not.toContain("pixel.gif");
   });
+
+  test("preserves paragraphs after an unclosed raw-text tag in HTML newsletters while removing closed script payloads", () => {
+    const unclosedScript = parseInboundNewsletter({
+      from: "Frontend Weekly <fe@example.com>",
+      to: "k7m9p2q4x8@inbox.almetia.com",
+      subject: "Unclosed Script Mention",
+      html: "<p>Intro mentions <script> before closing.</p><p>Second paragraph survives.</p>",
+      messageId: "<msg-unclosed-script@example.com>",
+    });
+    expect(unclosedScript.markdownBody).toBe(
+      "Intro mentions before closing.\n\nSecond paragraph survives.",
+    );
+    expect(unclosedScript.markdownBody).not.toContain("<script");
+
+    const unclosedStyle = parseInboundNewsletter({
+      from: "Frontend Weekly <fe@example.com>",
+      to: "k7m9p2q4x8@inbox.almetia.com",
+      subject: "Unclosed Style Mention",
+      html: "<p>Intro mentions <style> inline.</p><p>After style survives.</p>",
+      messageId: "<msg-unclosed-style@example.com>",
+    });
+    expect(unclosedStyle.markdownBody).toBe(
+      "Intro mentions inline.\n\nAfter style survives.",
+    );
+    expect(unclosedStyle.markdownBody).not.toContain("<style");
+
+    const closedScript = parseInboundNewsletter({
+      from: "Frontend Weekly <fe@example.com>",
+      to: "k7m9p2q4x8@inbox.almetia.com",
+      subject: "Closed Script Payload",
+      html: "<p>Safe opening.</p><script>alert(1)</script><p>Safe closing.</p>",
+      messageId: "<msg-closed-script@example.com>",
+    });
+    expect(closedScript.markdownBody).toBe("Safe opening.\n\nSafe closing.");
+    expect(closedScript.markdownBody).not.toContain("alert(1)");
+    expect(closedScript.markdownBody).not.toContain("<script");
+    expect(closedScript.batch.documents[0]?.contentFormat).toBe("text");
+
+    const plainText = parseInboundNewsletter({
+      from: "Plain Weekly <plain@example.com>",
+      to: "k7m9p2q4x8@inbox.almetia.com",
+      subject: "Plain Text Script Mention",
+      text: 'Use <script>example</script>.\n\nMention <img src="x" onerror="alert(1)"> here.',
+      messageId: "<msg-plain-text@example.com>",
+    });
+    expect(plainText.markdownBody).toBe(
+      'Use <script>example</script>.\n\nMention <img src="x" onerror="alert(1)"> here.',
+    );
+    expect(plainText.batch.documents[0]?.contentFormat).toBe("text");
+  });
 });

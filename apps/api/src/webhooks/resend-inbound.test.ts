@@ -1,7 +1,13 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createHmac } from "node:crypto";
-import { bootSpaceDb, documents, type SpaceDb, spaces } from "@almetia/db";
-import { eq } from "drizzle-orm";
+import {
+  bootSpaceDb,
+  documents,
+  documentSnapshots,
+  type SpaceDb,
+  spaces,
+} from "@almetia/db";
+import { and, eq } from "drizzle-orm";
 import {
   createInboundWebhookApp,
   type ResendReceivedEmail,
@@ -250,5 +256,75 @@ describe("apps/api resend inbound webhook (Svix + inbox.almetia.com)", () => {
       body: '{"type":"email.received"}',
     });
     expect(badRes.status).toBe(401);
+  });
+
+  test("preserves literal script tag pairs and bare img mentions in text-only newsletters delivered via Resend webhook", async () => {
+    const app = createInboundWebhookApp(spaceDb, {
+      webhookSecret: SVIX_SECRET,
+      fetchReceivedEmail: async (emailId): Promise<ResendReceivedEmail> => ({
+        id: emailId,
+        from: '"Plain Digest" <digest@example.com>',
+        to: [`${inboxSlug}@inbox.almetia.com`],
+        subject: "Resend Text-Only Script Pair",
+        html: null,
+        text: 'Use <script>example</script>.\n\nMention <img> and <img src="x" onerror="alert(1)"> here.',
+        message_id: "<resend-text-only-script-1@example.com>",
+        created_at: "2026-11-30T06:00:00.000Z",
+      }),
+    });
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const rawBody = JSON.stringify({
+      type: "email.received",
+      created_at: "2026-11-30T06:00:01.000Z",
+      data: {
+        email_id: "56761188-7520-42d8-8898-ff6fc54ce699",
+        created_at: "2026-11-30T06:00:00.000Z",
+        from: '"Plain Digest" <digest@example.com>',
+        to: [`${inboxSlug}@inbox.almetia.com`],
+        subject: "Resend Text-Only Script Pair",
+        message_id: "<resend-text-only-script-1@example.com>",
+        attachments: [],
+      },
+    });
+
+    const res = await app.request("/resend/inbound", {
+      method: "POST",
+      headers: signSvix(rawBody, "msg_svix_text_1", nowSec),
+      body: rawBody,
+    });
+    expect(res.status).toBe(200);
+
+    const [doc] = await spaceDb.db
+      .select({ id: documents.id })
+      .from(documents)
+      .where(
+        and(
+          eq(documents.spaceId, spaceId),
+          eq(documents.title, "Resend Text-Only Script Pair"),
+        ),
+      );
+    expect(doc?.id).toBeDefined();
+
+    const [snap] = await spaceDb.db
+      .select({
+        markdownContent: documentSnapshots.markdownContent,
+        sanitizedHtml: documentSnapshots.sanitizedHtml,
+      })
+      .from(documentSnapshots)
+      .where(
+        and(
+          eq(documentSnapshots.spaceId, spaceId),
+          eq(documentSnapshots.documentId, doc?.id ?? ""),
+        ),
+      );
+    expect(snap?.sanitizedHtml).toBe(
+      "<p>Use &lt;script&gt;example&lt;/script&gt;.</p>\n<p>Mention &lt;img&gt; and &lt;img src=&quot;x&quot; onerror=&quot;alert(1)&quot;&gt; here.</p>",
+    );
+    expect(snap?.sanitizedHtml).not.toContain("<script");
+    expect(snap?.sanitizedHtml).not.toContain("<img");
+    expect(snap?.markdownContent).toBe(
+      'Use \\<script>example\\</script>.\n\nMention \\<img> and \\<img src="x" onerror="alert(1)"> here.',
+    );
   });
 });

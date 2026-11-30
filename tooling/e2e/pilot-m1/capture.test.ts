@@ -569,7 +569,7 @@ describe("Almetia Pilot M1 B01/S1 Capture Journey", () => {
         from: "Digest <digest@almetia.test>",
         to: "abc1234567@inbox.almetia.com",
         subject: "Pilot Newsletter Safety Check",
-        text: '<p>Readable newsletter text.</p><script>alert("xss")</script><img src="https://cdn.example.com/a.png" onerror="steal()" /><iframe src="https://evil.test"></iframe><a href="javascript:evil()">Link</a>',
+        html: '<p>Readable newsletter text.</p><script>alert("xss")</script><img src="https://cdn.example.com/a.png" onerror="steal()" /><iframe src="https://evil.test"></iframe><a href="javascript:evil()">Link</a>',
       }),
     });
     expect(resp.status).toBe(200);
