@@ -1,4 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
+import { domainToUnicode } from "node:url";
 import {
   AppleBooksImportPayloadSchema,
   type CanonicalImportBatch,
@@ -224,28 +225,30 @@ const RotatedInboxRowSchema = z.object({
   inbox_slug_rotated_at: z.string(),
 });
 
-function urlBaseKeyCandidates(canonicalUrl: string): readonly [string, string] {
+function urlHostCandidates(canonicalUrl: string): readonly string[] {
   const parsed = new URL(canonicalUrl);
-  parsed.hash = "";
-  parsed.search = "";
-  let base = parsed.toString().toLowerCase();
-  while (base.endsWith("/")) {
-    base = base.slice(0, -1);
-  }
+  const asciiHost = parsed.hostname.toLowerCase();
+  const unicodeHost = domainToUnicode(asciiHost).toLowerCase();
+  const hosts =
+    unicodeHost !== asciiHost ? [asciiHost, unicodeHost] : [asciiHost];
   const defaultPort =
     parsed.protocol === "https:"
       ? "443"
       : parsed.protocol === "http:"
         ? "80"
         : "";
-  const withPort =
-    parsed.port.length === 0 && defaultPort.length > 0
-      ? `${parsed.protocol}//${parsed.hostname.toLowerCase()}:${defaultPort}${parsed.pathname.toLowerCase()}`.replace(
-          /\/+$/,
-          "",
-        )
-      : base;
-  return [base, withPort];
+  const candidates = new Set<string>();
+  for (const host of hosts) {
+    if (parsed.port.length > 0) {
+      candidates.add(`${host}:${parsed.port}`);
+    } else {
+      candidates.add(host);
+      if (defaultPort.length > 0) {
+        candidates.add(`${host}:${defaultPort}`);
+      }
+    }
+  }
+  return Array.from(candidates);
 }
 
 function tryCanonicalizeUrl(rawUrl: string): string | null {
@@ -706,8 +709,7 @@ export const appRouter = createTRPCRouter({
             message: "Invalid URL",
           });
         }
-        const [baseKey, baseKeyWithDefaultPort] =
-          urlBaseKeyCandidates(canonicalUrl);
+        const hostCandidates = urlHostCandidates(canonicalUrl);
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const inserted = await runDomainEffect(
           withSpaceTxEffect(
@@ -740,6 +742,7 @@ export const appRouter = createTRPCRouter({
                   return { document: exactRows[0], deduplicated: true };
                 }
 
+                const hostExpr = sql`rtrim(lower(substring(btrim(${documents.canonicalUrl}) from '^[a-zA-Z][a-zA-Z0-9+.-]*://(?:[^/?#\\\\@]*@)?([^/?#\\\\]+)')), ':')`;
                 const legacyCandidates = await tx
                   .select(selectFields)
                   .from(documents)
@@ -748,7 +751,10 @@ export const appRouter = createTRPCRouter({
                       eq(documents.spaceId, ctx.principal.spaceId),
                       isNotNull(documents.canonicalUrl),
                       isNull(documents.deletedAt),
-                      sql`rtrim(lower(split_part(split_part(${documents.canonicalUrl}, '#', 1), '?', 1)), '/') in (${baseKey}, ${baseKeyWithDefaultPort})`,
+                      sql`${hostExpr} in (${sql.join(
+                        hostCandidates.map((host) => sql`${host}`),
+                        sql`, `,
+                      )})`,
                     ),
                   );
                 const legacyMatch = legacyCandidates.find(

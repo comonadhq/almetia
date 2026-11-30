@@ -414,6 +414,123 @@ describe("apps/api ingestion and triage doors [control:ingestion-idempotent]", (
     expect(body2.deduplicated).toBe(true);
   });
 
+  test("deduplicates legacy raw URLs with Unicode paths and encoded equivalents without creating duplicate Documents", async () => {
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/ing", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+    });
+
+    const SaveUrlRespSchema = z.object({
+      document: z.object({
+        id: z.string(),
+        canonicalUrl: z.string().nullable(),
+      }),
+      deduplicated: z.boolean(),
+    });
+
+    const [legacyUnicode] = await spaceDb.db
+      .insert(documents)
+      .values({
+        spaceId,
+        kind: "web",
+        title: "Legacy Unicode Path Row",
+        canonicalUrl: "https://example.com/café?utm_source=rss",
+        readingStatus: "inbox",
+        brainStatus: "none",
+        fetchStatus: "ready",
+      })
+      .returning({ id: documents.id });
+    const legacyUnicodeId = legacyUnicode?.id;
+    expect(legacyUnicodeId).toBeDefined();
+
+    const saveCanonical = await app.request("/v1/documents/save-url", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        url: "https://example.com/caf%C3%A9",
+      }),
+    });
+    expect(saveCanonical.status).toBe(200);
+    const canonicalBody = SaveUrlRespSchema.parse(await saveCanonical.json());
+    expect(canonicalBody.document.id).toBe(legacyUnicodeId ?? "");
+    expect(canonicalBody.deduplicated).toBe(true);
+
+    const saveRawAgain = await app.request("/v1/documents/save-url", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        url: "https://example.com/café?utm_source=rss",
+      }),
+    });
+    expect(saveRawAgain.status).toBe(200);
+    const rawAgainBody = SaveUrlRespSchema.parse(await saveRawAgain.json());
+    expect(rawAgainBody.document.id).toBe(legacyUnicodeId ?? "");
+    expect(rawAgainBody.deduplicated).toBe(true);
+
+    const [legacyIdn] = await spaceDb.db
+      .insert(documents)
+      .values({
+        spaceId,
+        kind: "web",
+        title: "Legacy IDN Host Row",
+        canonicalUrl: "https://bücher.example/café?utm_source=rss",
+        readingStatus: "inbox",
+        brainStatus: "none",
+        fetchStatus: "ready",
+      })
+      .returning({ id: documents.id });
+    const legacyIdnId = legacyIdn?.id;
+    expect(legacyIdnId).toBeDefined();
+
+    const saveIdnCanonical = await app.request("/v1/documents/save-url", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        url: "https://xn--bcher-kva.example/caf%C3%A9",
+      }),
+    });
+    expect(saveIdnCanonical.status).toBe(200);
+    const idnBody = SaveUrlRespSchema.parse(await saveIdnCanonical.json());
+    expect(idnBody.document.id).toBe(legacyIdnId ?? "");
+    expect(idnBody.deduplicated).toBe(true);
+
+    const saveDifferentPath = await app.request("/v1/documents/save-url", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        url: "https://example.com/tea",
+      }),
+    });
+    expect(saveDifferentPath.status).toBe(200);
+    const diffBody = SaveUrlRespSchema.parse(await saveDifferentPath.json());
+    expect(diffBody.document.id).not.toBe(legacyUnicodeId ?? "");
+    expect(diffBody.deduplicated).toBe(false);
+
+    const cafeRows = await spaceDb.db
+      .select({ id: documents.id, canonicalUrl: documents.canonicalUrl })
+      .from(documents)
+      .where(and(eq(documents.spaceId, spaceId)));
+    const matchingCafeRows = cafeRows.filter(
+      (r) =>
+        r.canonicalUrl === "https://example.com/café?utm_source=rss" ||
+        r.canonicalUrl === "https://example.com/caf%C3%A9",
+    );
+    expect(matchingCafeRows.length).toBe(1);
+  });
+
   test("documents.retryCache resets a failed Document to pending with a fresh idempotency key and refuses blocked_target", async () => {
     const transport = createInMemoryJobTransport();
     const app = createApiApp({
