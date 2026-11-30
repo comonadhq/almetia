@@ -78,6 +78,9 @@ export async function pullDelta(options: {
     ...(options.limit !== undefined ? { limit: options.limit } : {}),
     ...(options.maxPages !== undefined ? { maxPages: options.maxPages } : {}),
   });
+  if (result.requiresSignIn) {
+    throw new Error("Sync pull failed with HTTP 401");
+  }
   return result.stats;
 }
 

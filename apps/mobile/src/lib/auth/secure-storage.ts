@@ -25,9 +25,36 @@ function chunkKey(baseKey: string, index: number): string {
   return `${baseKey}.__${String(index)}`;
 }
 
+export function deriveSupabaseStorageKey(supabaseUrl: string): string | null {
+  try {
+    const parsed = new URL(supabaseUrl);
+    const [firstLabel] = parsed.hostname.split(".");
+    if (firstLabel === undefined || firstLabel.length === 0) {
+      return null;
+    }
+    return `sb-${firstLabel}-auth-token`;
+  } catch {
+    return null;
+  }
+}
+
+export function deriveSupabaseAuthKeys(supabaseUrl: string): readonly string[] {
+  const baseKey = deriveSupabaseStorageKey(supabaseUrl);
+  if (baseKey === null) {
+    return [];
+  }
+  return [
+    baseKey,
+    `${baseKey}-user`,
+    `${baseKey}-code-verifier`,
+    `${baseKey}-flows-code-verifier`,
+  ];
+}
+
 export function createChunkedSecureStorage(
   backend: SecureStoreBackend,
   chunkSize = SECURE_STORE_CHUNK_SIZE,
+  knownKeys: readonly string[] = [],
 ): MobileAuthStorage {
   async function readTrackedKeys(): Promise<Set<string>> {
     const raw = await backend.getItemAsync(TRACKED_KEYS_STORAGE_KEY);
@@ -125,8 +152,11 @@ export function createChunkedSecureStorage(
     },
 
     async clearAll(): Promise<void> {
-      const tracked = await readTrackedKeys();
-      for (const key of tracked) {
+      const keysToRemove = await readTrackedKeys();
+      for (const key of knownKeys) {
+        keysToRemove.add(key);
+      }
+      for (const key of keysToRemove) {
         await removeSingleKey(key);
       }
       await backend.deleteItemAsync(TRACKED_KEYS_STORAGE_KEY);

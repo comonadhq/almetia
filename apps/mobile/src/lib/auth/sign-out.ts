@@ -4,9 +4,32 @@ import type { MobileAuthStorage } from "./secure-storage";
 
 export {
   createChunkedSecureStorage,
+  deriveSupabaseAuthKeys,
+  deriveSupabaseStorageKey,
   type MobileAuthStorage,
   type SecureStoreBackend,
 } from "./secure-storage";
+
+export interface SupabaseSignOutClient {
+  readonly signOut: (options?: {
+    readonly scope?: "global" | "local" | "others";
+  }) => Promise<{ readonly error: { readonly message: string } | null }>;
+}
+
+export async function revokeSupabaseSessionWithLocalFallback(
+  auth: SupabaseSignOutClient,
+): Promise<void> {
+  try {
+    const { error } = await auth.signOut();
+    if (error === null) {
+      return;
+    }
+  } catch {
+    await auth.signOut({ scope: "local" });
+    return;
+  }
+  await auth.signOut({ scope: "local" });
+}
 
 export interface MobileLocalWipeParams {
   readonly store: LocalSpaceStore;

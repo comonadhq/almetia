@@ -64,6 +64,7 @@ export interface PullPagesResult {
   readonly stats: SyncCursorState;
   readonly cursor: SyncCursor;
   readonly pagesPulled: number;
+  readonly requiresSignIn: boolean;
 }
 
 export interface FlushOutboxOptions {
@@ -190,6 +191,9 @@ export async function pullSpacePages(
         },
       },
     );
+    if (resp.status === 401) {
+      return { stats, cursor, pagesPulled, requiresSignIn: true };
+    }
     if (!resp.ok) {
       throw new Error(`Sync pull failed with HTTP ${resp.status}`);
     }
@@ -198,7 +202,7 @@ export async function pullSpacePages(
     pagesPulled += 1;
     const nextCursor = options.store.getSyncCursor();
     if (!delta.hasMore) {
-      return { stats, cursor: nextCursor, pagesPulled };
+      return { stats, cursor: nextCursor, pagesPulled, requiresSignIn: false };
     }
     if (compareSyncCursor(nextCursor, cursor) <= 0) {
       throw new Error(

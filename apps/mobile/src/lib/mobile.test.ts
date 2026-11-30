@@ -659,4 +659,46 @@ describe("@almetia/mobile offline sync, share capture, and widget props", () => 
     ]);
     reopenedStore?.close();
   });
+
+  test("surfaces requiresSignIn instead of throwing when /v1/sync/pull returns HTTP 401", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceId("space-a");
+
+    const fetch401Pull = async (url: string): Promise<Response> => {
+      if (url.endsWith("/v1/space/me")) {
+        return new Response(JSON.stringify({ id: "space-a" }), {
+          status: 200,
+        });
+      }
+      if (url.includes("/v1/sync/pull")) {
+        return new Response(JSON.stringify({ message: "Token expired" }), {
+          status: 401,
+        });
+      }
+      return new Response("unexpected", { status: 500 });
+    };
+
+    const pullResult = await pullMobileDelta({
+      store,
+      apiBaseUrl: "http://api.local",
+      authToken: "expired-on-pull-jwt",
+      fetchFn: fetch401Pull,
+    });
+    expect(pullResult.requiresSignIn).toBe(true);
+    expect(pullResult.pagesPulled).toBe(0);
+
+    const syncResult = await syncMobileSpace({
+      store,
+      apiBaseUrl: "http://api.local",
+      authToken: "expired-on-pull-jwt",
+      fetchFn: fetch401Pull,
+    });
+    expect(syncResult.requiresSignIn).toBe(true);
+    expect(syncResult.flushedCount).toBe(0);
+    expect(syncResult.failedCount).toBe(0);
+
+    store.close();
+  });
 });

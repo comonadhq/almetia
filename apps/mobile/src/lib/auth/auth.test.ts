@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { createLocalSpaceStore, openAutoSqlite } from "@almetia/sqlite-sync";
-import type { Session } from "@supabase/supabase-js";
+import { createClient, type Session } from "@supabase/supabase-js";
 import {
   clearDailyRecallWidget,
   type DailyRecallWidgetProps,
@@ -8,9 +8,11 @@ import {
 } from "../widget-props";
 import {
   createChunkedSecureStorage,
+  deriveSupabaseAuthKeys,
   normalizeMobileEmail,
   parseMobileAuthCallback,
   sanitizeMobileOtpCode,
+  SECURE_STORE_CHUNK_SIZE,
   type SecureStoreBackend,
 } from "./secure-storage";
 import {
@@ -18,6 +20,7 @@ import {
   performMobileLocalWipe,
   performMobileSignOut,
   performMobileSpaceSwitch,
+  revokeSupabaseSessionWithLocalFallback,
 } from "./sign-out";
 
 function createLimitEnforcingBackend(maxBytes = 2048): {
@@ -623,5 +626,127 @@ describe("@almetia/mobile auth storage and callback helpers", () => {
     expect(snapshotWrites).toBe(6);
 
     store.close();
+  });
+
+  test("falls back to local Supabase sign-out on offline or 5xx error so GoTrueClient clears session and emits SIGNED_OUT", async () => {
+    const { backend } = createLimitEnforcingBackend(2048);
+    const supabaseUrl = "https://almetia.supabase.co";
+    const storage = createChunkedSecureStorage(
+      backend,
+      SECURE_STORE_CHUNK_SIZE,
+      deriveSupabaseAuthKeys(supabaseUrl),
+    );
+    const futureExpiry = Math.floor(Date.now() / 1000) + 3600;
+    const storedSession = JSON.stringify({
+      access_token: "jwt-offline-user-a",
+      refresh_token: "refresh-offline-user-a",
+      expires_in: 3600,
+      expires_at: futureExpiry,
+      token_type: "bearer",
+      user: {
+        id: "user-offline-a",
+        app_metadata: {},
+        user_metadata: {},
+        aud: "authenticated",
+        created_at: "2026-11-30T00:00:00.000Z",
+        email: "offline-a@almetia.test",
+      },
+    });
+    await storage.setItem("sb-almetia-auth-token", storedSession);
+
+    const logoutScopes: string[] = [];
+    const offlineFetch: typeof fetch = Object.assign(
+      async (input: string | URL | Request): Promise<Response> => {
+        const rawUrl =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        const scope = new URL(rawUrl).searchParams.get("scope") ?? "global";
+        logoutScopes.push(scope);
+        return new Response(JSON.stringify({ message: "Gateway error" }), {
+          status: 503,
+          headers: { "content-type": "application/json" },
+        });
+      },
+      { preconnect: fetch.preconnect },
+    );
+    const client = createClient(supabaseUrl, "publishable-key", {
+      auth: {
+        storage,
+        persistSession: true,
+        autoRefreshToken: false,
+        detectSessionInUrl: false,
+      },
+      global: {
+        fetch: offlineFetch,
+      },
+    });
+
+    const events: string[] = [];
+    const { data: sub } = client.auth.onAuthStateChange((event) => {
+      events.push(event);
+    });
+
+    const before = await client.auth.getSession();
+    expect(before.data.session?.access_token).toBe("jwt-offline-user-a");
+
+    await revokeSupabaseSessionWithLocalFallback(client.auth);
+
+    const after = await client.auth.getSession();
+    expect(after.data.session).toBeNull();
+    expect(events).toContain("SIGNED_OUT");
+    expect(logoutScopes).toEqual(["global", "local"]);
+
+    sub.subscription.unsubscribe();
+
+    const onlineScopes: string[] = [];
+    await revokeSupabaseSessionWithLocalFallback({
+      signOut: async (options) => {
+        onlineScopes.push(options?.scope ?? "global");
+        return { error: null };
+      },
+    });
+    expect(onlineScopes).toEqual(["global"]);
+
+    const thrownScopes: string[] = [];
+    await revokeSupabaseSessionWithLocalFallback({
+      signOut: async (options) => {
+        const scope = options?.scope ?? "global";
+        thrownScopes.push(scope);
+        if (scope === "global") {
+          throw new Error("Network offline");
+        }
+        return { error: null };
+      },
+    });
+    expect(thrownScopes).toEqual(["global", "local"]);
+  });
+
+  test("clearAll removes pre-PR untracked Supabase session chunks and legacy single keys", async () => {
+    const { backend, map } = createLimitEnforcingBackend(2048);
+    const supabaseUrl = "https://almetia.supabase.co";
+    const storageKey = "sb-almetia-auth-token";
+
+    map.set(`${storageKey}.__n`, "2");
+    map.set(`${storageKey}.__0`, '{"access_token":"legacy-chunk-0"');
+    map.set(`${storageKey}.__1`, ',"refresh_token":"legacy-chunk-1"}');
+    map.set(`${storageKey}-user`, '{"id":"legacy-user"}');
+    map.set(`${storageKey}-code-verifier`, "legacy-verifier");
+
+    const storage = createChunkedSecureStorage(
+      backend,
+      SECURE_STORE_CHUNK_SIZE,
+      deriveSupabaseAuthKeys(supabaseUrl),
+    );
+    expect(await storage.getItem(storageKey)).toBe(
+      '{"access_token":"legacy-chunk-0","refresh_token":"legacy-chunk-1"}',
+    );
+
+    await storage.clearAll();
+
+    expect(await storage.getItem(storageKey)).toBeNull();
+    expect(map.size).toBe(0);
   });
 });

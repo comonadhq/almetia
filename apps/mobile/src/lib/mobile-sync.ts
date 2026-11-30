@@ -209,7 +209,7 @@ async function pullMobileDeltaPrepared(
     stats: result.stats,
     widgetProps,
     pagesPulled: result.pagesPulled,
-    requiresSignIn: false,
+    requiresSignIn: result.requiresSignIn,
   };
 }
 

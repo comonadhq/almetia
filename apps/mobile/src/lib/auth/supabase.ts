@@ -11,16 +11,19 @@ import { unregisterAlmetiaBackgroundSync } from "../background-sync";
 import { deleteMobileSpaceDatabase, getMobileSpaceStore } from "../local-db";
 import {
   createChunkedSecureStorage,
+  deriveSupabaseAuthKeys,
   type MobileAuthStorage,
   normalizeMobileEmail,
   parseMobileAuthCallback,
   sanitizeMobileOtpCode,
+  SECURE_STORE_CHUNK_SIZE,
 } from "./secure-storage";
 import {
   type MobileSpaceSwitchResult,
   performMobileLocalWipe,
   performMobileSignOut,
   performMobileSpaceSwitch,
+  revokeSupabaseSessionWithLocalFallback,
   type SignOutMobileResult,
 } from "./sign-out";
 
@@ -60,11 +63,17 @@ export function isMobileSignOutInFlight(): boolean {
 
 function getMobileAuthStorage(): MobileAuthStorage {
   if (cachedStorage === null) {
-    cachedStorage = createChunkedSecureStorage({
-      getItemAsync: (key) => SecureStore.getItemAsync(key),
-      setItemAsync: (key, value) => SecureStore.setItemAsync(key, value),
-      deleteItemAsync: (key) => SecureStore.deleteItemAsync(key),
-    });
+    const env = readMobileSupabaseEnv();
+    const knownKeys = env !== null ? deriveSupabaseAuthKeys(env.url) : [];
+    cachedStorage = createChunkedSecureStorage(
+      {
+        getItemAsync: (key) => SecureStore.getItemAsync(key),
+        setItemAsync: (key, value) => SecureStore.setItemAsync(key, value),
+        deleteItemAsync: (key) => SecureStore.deleteItemAsync(key),
+      },
+      SECURE_STORE_CHUNK_SIZE,
+      knownKeys,
+    );
   }
   return cachedStorage;
 }
@@ -248,7 +257,7 @@ export async function signOutMobile(
       ...(options?.force !== undefined ? { force: options.force } : {}),
       signOutRemote: async () => {
         if (client !== null) {
-          await client.auth.signOut();
+          await revokeSupabaseSessionWithLocalFallback(client.auth);
         }
       },
     });
