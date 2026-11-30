@@ -31,6 +31,9 @@ import {
 import {
   createLatestRequestGuard,
   runWithViewRefresh,
+  selectViewItems,
+  switchViewItems,
+  type ViewItems,
 } from "@/lib/latest-request";
 
 const TRIAGE_TABS: readonly {
@@ -44,7 +47,9 @@ const TRIAGE_TABS: readonly {
 
 export default function TriageQueuePage() {
   const [activeTab, setActiveTab] = useState<TriageState>("inbox");
-  const [documents, setDocuments] = useState<readonly DocumentItem[]>([]);
+  const [loadedDocuments, setLoadedDocuments] = useState<
+    ViewItems<TriageState, DocumentItem>
+  >({ view: "inbox", items: [] });
   const [loading, setLoading] = useState(false);
   const [urlInput, setUrlInput] = useState("");
   const [titleInput, setTitleInput] = useState("");
@@ -68,7 +73,7 @@ export default function TriageQueuePage() {
           limit: 50,
         });
         if (requestGuard.isCurrent(token, tab)) {
-          setDocuments(res.documents);
+          setLoadedDocuments({ view: tab, items: res.documents });
         }
       } catch (err) {
         if (requestGuard.isCurrent(token, tab)) {
@@ -233,6 +238,7 @@ export default function TriageQueuePage() {
         onValueChange={(value) => {
           if (value === "inbox" || value === "later" || value === "archived") {
             requestGuard.setActiveView(value);
+            setLoadedDocuments((prev) => switchViewItems(prev, value));
             setActiveTab(value);
           }
         }}
@@ -245,29 +251,32 @@ export default function TriageQueuePage() {
           ))}
         </TabsList>
 
-        {TRIAGE_TABS.map((tab) => (
-          <TabsPanel key={tab.value} value={tab.value}>
-            {documents.length === 0 ? (
-              <EmptyState
-                title={`No Documents in ${tab.label}`}
-                description="Save a link above or import your Readwise and Kindle libraries from Import."
-              />
-            ) : (
-              <ul className="flex flex-col gap-3">
-                {documents.map((doc) => (
-                  <li key={doc.id}>
-                    <DocumentListCard
-                      doc={doc}
-                      retrying={retryingId === doc.id}
-                      onRetryCache={(id) => void handleRetryCache(id)}
-                      onTriage={(id, patch) => void handleTriage(id, patch)}
-                    />
-                  </li>
-                ))}
-              </ul>
-            )}
-          </TabsPanel>
-        ))}
+        {TRIAGE_TABS.map((tab) => {
+          const tabDocuments = selectViewItems(loadedDocuments, tab.value);
+          return (
+            <TabsPanel key={tab.value} value={tab.value}>
+              {tabDocuments.length === 0 ? (
+                <EmptyState
+                  title={`No Documents in ${tab.label}`}
+                  description="Save a link above or import your Readwise and Kindle libraries from Import."
+                />
+              ) : (
+                <ul className="flex flex-col gap-3">
+                  {tabDocuments.map((doc) => (
+                    <li key={doc.id}>
+                      <DocumentListCard
+                        doc={doc}
+                        retrying={retryingId === doc.id}
+                        onRetryCache={(id) => void handleRetryCache(id)}
+                        onTriage={(id, patch) => void handleTriage(id, patch)}
+                      />
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </TabsPanel>
+          );
+        })}
       </Tabs>
     </div>
   );

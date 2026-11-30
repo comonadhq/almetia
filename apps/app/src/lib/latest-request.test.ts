@@ -1,5 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { createLatestRequestGuard, runWithViewRefresh } from "./latest-request";
+import {
+  createLatestRequestGuard,
+  runWithViewRefresh,
+  selectViewItems,
+  switchViewItems,
+  type ViewItems,
+} from "./latest-request";
 
 type QueueTab = "inbox" | "later" | "archived";
 
@@ -259,4 +265,99 @@ describe("createLatestRequestGuard", () => {
     ]);
     expect(visibleDocs).toBe("later:post-mutation");
   });
+});
+
+describe("view-scoped items", () => {
+  test("returns items only for their owning view and clears on tab switch while preserving same-tab state", () => {
+    const laterLoaded: ViewItems<QueueTab, string> = {
+      view: "later",
+      items: ["later-doc"],
+    };
+
+    expect(selectViewItems(laterLoaded, "later")).toEqual(["later-doc"]);
+    expect(selectViewItems(laterLoaded, "archived")).toEqual([]);
+    expect(switchViewItems(laterLoaded, "later")).toBe(laterLoaded);
+
+    const switched = switchViewItems(laterLoaded, "archived");
+    expect(switched).toEqual({ view: "archived", items: [] });
+    expect(selectViewItems(switched, "archived")).toEqual([]);
+  });
+
+  test.each([
+    {
+      label: "Library switch from later to archived",
+      from: "later" as const,
+      to: "archived" as const,
+    },
+    {
+      label: "Inbox switch from inbox to later",
+      from: "inbox" as const,
+      to: "later" as const,
+    },
+  ])(
+    "keeps the destination tab empty while loading and after a failed request during $label",
+    async ({ from, to }) => {
+      const guard = createLatestRequestGuard<QueueTab>(from);
+      let loaded: ViewItems<QueueTab, string> = { view: from, items: [] };
+      let loading = false;
+      const errors: string[] = [];
+
+      const loadTab = async (
+        tab: QueueTab,
+        fetcher: () => Promise<readonly string[]>,
+      ) => {
+        const token = guard.begin(tab);
+        if (!guard.isCurrent(token, tab)) {
+          return;
+        }
+        loading = true;
+        try {
+          const items = await fetcher();
+          if (guard.isCurrent(token, tab)) {
+            loaded = { view: tab, items };
+          }
+        } catch (err) {
+          if (guard.isCurrent(token, tab)) {
+            errors.push(err instanceof Error ? err.message : "unknown");
+          }
+        } finally {
+          if (guard.isCurrent(token, tab)) {
+            loading = false;
+          }
+        }
+      };
+
+      await loadTab(from, async () => [`${from}-doc`]);
+      expect(selectViewItems(loaded, from)).toEqual([`${from}-doc`]);
+      expect(selectViewItems(loaded, to)).toEqual([]);
+
+      await loadTab(from, async () => {
+        throw new Error("refresh failed");
+      });
+      expect(errors).toEqual(["refresh failed"]);
+      expect(selectViewItems(loaded, from)).toEqual([`${from}-doc`]);
+      expect(loading).toBe(false);
+
+      let rejectDestination: ((reason: Error) => void) | undefined;
+      const destinationFetch = new Promise<readonly string[]>(
+        (_resolve, reject) => {
+          rejectDestination = reject;
+        },
+      );
+
+      guard.setActiveView(to);
+      loaded = switchViewItems(loaded, to);
+      const destinationRun = loadTab(to, () => destinationFetch);
+
+      expect(loading).toBe(true);
+      expect(selectViewItems(loaded, to)).toEqual([]);
+
+      rejectDestination?.(new Error("network down"));
+      await destinationRun;
+
+      expect(loading).toBe(false);
+      expect(errors).toEqual(["refresh failed", "network down"]);
+      expect(selectViewItems(loaded, to)).toEqual([]);
+    },
+  );
 });

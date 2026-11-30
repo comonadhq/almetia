@@ -23,6 +23,9 @@ import {
 import {
   createLatestRequestGuard,
   runWithViewRefresh,
+  selectViewItems,
+  switchViewItems,
+  type ViewItems,
 } from "@/lib/latest-request";
 
 const LIBRARY_TABS: readonly {
@@ -35,7 +38,9 @@ const LIBRARY_TABS: readonly {
 
 export default function LibraryPage() {
   const [activeTab, setActiveTab] = useState<"later" | "archived">("later");
-  const [documents, setDocuments] = useState<readonly DocumentItem[]>([]);
+  const [loadedDocuments, setLoadedDocuments] = useState<
+    ViewItems<"later" | "archived", DocumentItem>
+  >({ view: "later", items: [] });
   const [loading, setLoading] = useState(false);
   const [retryingId, setRetryingId] = useState<string | null>(null);
   const [requestGuard] = useState(() =>
@@ -56,7 +61,7 @@ export default function LibraryPage() {
           limit: 50,
         });
         if (requestGuard.isCurrent(token, tab)) {
-          setDocuments(res.documents);
+          setLoadedDocuments({ view: tab, items: res.documents });
         }
       } catch (err) {
         if (requestGuard.isCurrent(token, tab)) {
@@ -153,6 +158,7 @@ export default function LibraryPage() {
         onValueChange={(value) => {
           if (value === "later" || value === "archived") {
             requestGuard.setActiveView(value);
+            setLoadedDocuments((prev) => switchViewItems(prev, value));
             setActiveTab(value);
           }
         }}
@@ -165,30 +171,33 @@ export default function LibraryPage() {
           ))}
         </TabsList>
 
-        {LIBRARY_TABS.map((tab) => (
-          <TabsPanel key={tab.value} value={tab.value}>
-            {documents.length === 0 ? (
-              <EmptyState
-                title={`No Documents in ${tab.label}`}
-                description="Move reads out of Inbox or import from Kindle and Readwise to fill your Library."
-              />
-            ) : (
-              <ul className="flex flex-col gap-3">
-                {documents.map((doc) => (
-                  <li key={doc.id}>
-                    <DocumentListCard
-                      doc={doc}
-                      showInboxAction
-                      retrying={retryingId === doc.id}
-                      onRetryCache={(id) => void handleRetryCache(id)}
-                      onTriage={(id, patch) => void handleTriage(id, patch)}
-                    />
-                  </li>
-                ))}
-              </ul>
-            )}
-          </TabsPanel>
-        ))}
+        {LIBRARY_TABS.map((tab) => {
+          const tabDocuments = selectViewItems(loadedDocuments, tab.value);
+          return (
+            <TabsPanel key={tab.value} value={tab.value}>
+              {tabDocuments.length === 0 ? (
+                <EmptyState
+                  title={`No Documents in ${tab.label}`}
+                  description="Move reads out of Inbox or import from Kindle and Readwise to fill your Library."
+                />
+              ) : (
+                <ul className="flex flex-col gap-3">
+                  {tabDocuments.map((doc) => (
+                    <li key={doc.id}>
+                      <DocumentListCard
+                        doc={doc}
+                        showInboxAction
+                        retrying={retryingId === doc.id}
+                        onRetryCache={(id) => void handleRetryCache(id)}
+                        onTriage={(id, patch) => void handleTriage(id, patch)}
+                      />
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </TabsPanel>
+          );
+        })}
       </Tabs>
     </div>
   );

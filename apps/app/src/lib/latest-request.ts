@@ -59,3 +59,26 @@ export async function runWithViewRefresh<T>(
   await refresh(guard.getActiveView());
   return true;
 }
+
+export interface ViewItems<TView, TItem> {
+  readonly view: TView;
+  readonly items: readonly TItem[];
+}
+
+const EMPTY_ITEMS: readonly never[] = [];
+
+export function switchViewItems<TView, TItem>(
+  current: ViewItems<TView, TItem>,
+  nextView: TView,
+): ViewItems<TView, TItem> {
+  return current.view === nextView
+    ? current
+    : { view: nextView, items: EMPTY_ITEMS };
+}
+
+export function selectViewItems<TView, TItem>(
+  loaded: ViewItems<TView, TItem>,
+  view: TView,
+): readonly TItem[] {
+  return loaded.view === view ? loaded.items : EMPTY_ITEMS;
+}
