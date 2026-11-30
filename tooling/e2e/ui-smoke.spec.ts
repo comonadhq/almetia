@@ -945,20 +945,17 @@ test.describe("Almetia UI axe smoke", () => {
       page.getByRole("heading", { name: "Reading appearance" }),
     ).toBeVisible();
     await page.getByRole("button", { name: "Sans" }).click();
-    if (screenshotDir !== undefined) {
-      await applyTheme(page, "light");
-      await page.screenshot({
-        path: join(screenshotDir, "b09-reader-prefs-light-1440.png"),
-        fullPage: true,
-      });
-      await applyTheme(page, "dark");
-      await page.screenshot({
-        path: join(screenshotDir, "b09-reader-prefs-dark-1440.png"),
-        fullPage: true,
-      });
-      await applyTheme(page, "light");
+    for (const theme of ["light", "dark"] as const) {
+      await applyTheme(page, theme);
+      if (screenshotDir !== undefined) {
+        await page.screenshot({
+          path: join(screenshotDir, `b09-reader-prefs-${theme}-1440.png`),
+          fullPage: true,
+        });
+      }
+      expect(await runSeriousAxeCheck(page)).toEqual([]);
     }
-    expect(await runSeriousAxeCheck(page)).toEqual([]);
+    await applyTheme(page, "light");
     await page.keyboard.press("Escape");
 
     await page.reload({ waitUntil: "networkidle" });
