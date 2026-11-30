@@ -8,7 +8,11 @@ import * as SecureStore from "expo-secure-store";
 import * as WebBrowser from "expo-web-browser";
 import { resetDailyRecallWidget } from "../../../widgets/daily-recall";
 import { unregisterAlmetiaBackgroundSync } from "../background-sync";
-import { deleteMobileSpaceDatabase, getMobileSpaceStore } from "../local-db";
+import {
+  deleteMobileSpaceDatabase,
+  getMobileSpaceStore,
+  getOpenMobileSpaceStore,
+} from "../local-db";
 import {
   createChunkedSecureStorage,
   deriveSupabaseAuthKeys,
@@ -19,9 +23,9 @@ import {
   SECURE_STORE_CHUNK_SIZE,
 } from "./secure-storage";
 import {
+  createMobileSignOutCoordinator,
   type MobileSpaceSwitchResult,
   performMobileLocalWipe,
-  performMobileSignOut,
   performMobileSpaceSwitch,
   revokeSupabaseSessionWithLocalFallback,
   type SignOutMobileResult,
@@ -55,10 +59,10 @@ export function getMobileRedirectUrl(): string {
 
 let cachedClient: SupabaseClient | null = null;
 let cachedStorage: MobileAuthStorage | null = null;
-let signOutInFlightCount = 0;
+const signOutCoordinator = createMobileSignOutCoordinator();
 
 export function isMobileSignOutInFlight(): boolean {
-  return signOutInFlightCount > 0;
+  return signOutCoordinator.isSignOutInFlight();
 }
 
 function getMobileAuthStorage(): MobileAuthStorage {
@@ -231,7 +235,7 @@ export interface SwitchMobileSpaceOptions extends SignOutMobileOptions {
 
 export async function wipeMobileLocalData(): Promise<void> {
   await performMobileLocalWipe({
-    store: getMobileSpaceStore(),
+    getStore: getOpenMobileSpaceStore,
     storage: getMobileAuthStorage(),
     deleteLocalDatabaseFile: deleteMobileSpaceDatabase,
     unregisterBackgroundSync: unregisterAlmetiaBackgroundSync,
@@ -243,27 +247,23 @@ export async function signOutMobile(
   options?: SignOutMobileOptions,
 ): Promise<SignOutMobileResult> {
   const client = getMobileSupabaseClient();
-  signOutInFlightCount += 1;
-  try {
-    return await performMobileSignOut({
-      store: getMobileSpaceStore(),
-      storage: getMobileAuthStorage(),
-      deleteLocalDatabaseFile: deleteMobileSpaceDatabase,
-      unregisterBackgroundSync: unregisterAlmetiaBackgroundSync,
-      resetWidget: resetDailyRecallWidget,
-      ...(options?.confirmDiscardPending !== undefined
-        ? { confirmDiscardPending: options.confirmDiscardPending }
-        : {}),
-      ...(options?.force !== undefined ? { force: options.force } : {}),
-      signOutRemote: async () => {
-        if (client !== null) {
-          await revokeSupabaseSessionWithLocalFallback(client.auth);
-        }
-      },
-    });
-  } finally {
-    signOutInFlightCount -= 1;
-  }
+  return signOutCoordinator.signOut({
+    getPendingCount: () => getMobileSpaceStore().countPendingOutbox(),
+    getStore: getOpenMobileSpaceStore,
+    storage: getMobileAuthStorage(),
+    deleteLocalDatabaseFile: deleteMobileSpaceDatabase,
+    unregisterBackgroundSync: unregisterAlmetiaBackgroundSync,
+    resetWidget: resetDailyRecallWidget,
+    ...(options?.confirmDiscardPending !== undefined
+      ? { confirmDiscardPending: options.confirmDiscardPending }
+      : {}),
+    ...(options?.force !== undefined ? { force: options.force } : {}),
+    signOutRemote: async () => {
+      if (client !== null) {
+        await revokeSupabaseSessionWithLocalFallback(client.auth);
+      }
+    },
+  });
 }
 
 export async function switchMobileSpace(

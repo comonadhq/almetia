@@ -33,11 +33,21 @@ export async function revokeSupabaseSessionWithLocalFallback(
 }
 
 export interface MobileLocalWipeParams {
-  readonly store: LocalSpaceStore;
+  readonly store?: LocalSpaceStore | null;
+  readonly getStore?: () => LocalSpaceStore | null;
   readonly storage: MobileAuthStorage;
   readonly deleteLocalDatabaseFile?: () => Promise<void> | void;
   readonly unregisterBackgroundSync?: () => Promise<void>;
   readonly resetWidget?: () => Promise<void> | void;
+}
+
+function resolveWipeStore(
+  params: Pick<MobileLocalWipeParams, "store" | "getStore">,
+): LocalSpaceStore | null {
+  if (params.getStore !== undefined) {
+    return params.getStore();
+  }
+  return params.store ?? null;
 }
 
 export async function performMobileLocalWipe(
@@ -45,7 +55,10 @@ export async function performMobileLocalWipe(
 ): Promise<void> {
   await withMobileSyncSuspended(async () => {
     try {
-      wipe(params.store);
+      const store = resolveWipeStore(params);
+      if (store !== null) {
+        wipe(store);
+      }
       await params.deleteLocalDatabaseFile?.();
       await params.storage.clearAll();
       await params.unregisterBackgroundSync?.();
@@ -56,12 +69,15 @@ export async function performMobileLocalWipe(
 }
 
 export interface MobileSignOutParams extends MobileLocalWipeParams {
+  readonly getPendingCount?: () => number;
   readonly confirmDiscardPending?: (
     pendingCount: number,
   ) => Promise<boolean> | boolean;
   readonly force?: boolean;
   readonly signOutRemote?: () => Promise<void>;
   readonly onRemoteSignOutError?: (error: unknown) => void;
+  readonly onExecutionStart?: () => void;
+  readonly onExecutionEnd?: () => void;
 }
 
 export type SignOutMobileResult =
@@ -79,7 +95,10 @@ export type SignOutMobileResult =
 export async function performMobileSignOut(
   params: MobileSignOutParams,
 ): Promise<SignOutMobileResult> {
-  const pendingCount = params.store.countPendingOutbox();
+  const pendingCount =
+    params.getPendingCount !== undefined
+      ? params.getPendingCount()
+      : (resolveWipeStore(params)?.countPendingOutbox() ?? 0);
   if (pendingCount > 0 && params.force !== true) {
     const confirmed =
       params.confirmDiscardPending !== undefined
@@ -94,15 +113,20 @@ export async function performMobileSignOut(
     }
   }
 
-  await withMobileSyncSuspended(async () => {
-    try {
-      await params.signOutRemote?.();
-    } catch (error) {
-      params.onRemoteSignOutError?.(error);
-    } finally {
-      await performMobileLocalWipe(params);
-    }
-  });
+  params.onExecutionStart?.();
+  try {
+    await withMobileSyncSuspended(async () => {
+      try {
+        await params.signOutRemote?.();
+      } catch (error) {
+        params.onRemoteSignOutError?.(error);
+      } finally {
+        await performMobileLocalWipe(params);
+      }
+    });
+  } finally {
+    params.onExecutionEnd?.();
+  }
 
   return {
     status: "signed_out",
@@ -133,6 +157,42 @@ export function createAuthStateChangeHandler(
       return;
     }
     params.onSessionChange(nextSession);
+  };
+}
+
+export interface MobileSignOutCoordinator {
+  readonly isSignOutInFlight: () => boolean;
+  readonly signOut: (
+    params: Omit<MobileSignOutParams, "onExecutionStart" | "onExecutionEnd">,
+  ) => Promise<SignOutMobileResult>;
+  readonly createAuthStateChangeHandler: (
+    params: Omit<AuthStateChangeHandlerParams, "isSignOutInFlight">,
+  ) => (event: string, nextSession: Session | null) => Promise<void>;
+}
+
+export function createMobileSignOutCoordinator(): MobileSignOutCoordinator {
+  let activeExecutionCount = 0;
+  const isSignOutInFlight = () => activeExecutionCount > 0;
+
+  return {
+    isSignOutInFlight,
+    signOut(params) {
+      return performMobileSignOut({
+        ...params,
+        onExecutionStart: () => {
+          activeExecutionCount += 1;
+        },
+        onExecutionEnd: () => {
+          activeExecutionCount = Math.max(0, activeExecutionCount - 1);
+        },
+      });
+    },
+    createAuthStateChangeHandler(params) {
+      return createAuthStateChangeHandler({
+        ...params,
+        isSignOutInFlight,
+      });
+    },
   };
 }
 

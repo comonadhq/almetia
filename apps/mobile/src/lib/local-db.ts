@@ -20,11 +20,22 @@ export function getMobileSpaceStore(): LocalSpaceStore {
   return singletonStore;
 }
 
+export function getOpenMobileSpaceStore(): LocalSpaceStore | null {
+  return singletonStore;
+}
+
 export function deleteMobileSpaceDatabase(): void {
   if (singletonStore !== null) {
     singletonStore.wipe();
     singletonStore.close();
     singletonStore = null;
   }
-  deleteDatabaseSync(MOBILE_SQLITE_DB_NAME);
+  try {
+    deleteDatabaseSync(MOBILE_SQLITE_DB_NAME);
+  } catch (error) {
+    if (error instanceof Error && /not found/i.test(error.message)) {
+      return;
+    }
+    throw error;
+  }
 }
