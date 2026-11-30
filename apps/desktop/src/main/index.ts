@@ -1,27 +1,163 @@
 import { existsSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { logError, logInfo } from "@almetia/logger";
-import { createLocalSpaceStore, openAutoSqlite } from "@almetia/sqlite-sync";
-import { app, BrowserWindow, globalShortcut, ipcMain } from "electron";
+import {
+  createLocalSpaceStore,
+  type LocalSpaceStore,
+  openAutoSqlite,
+  wipe,
+} from "@almetia/sqlite-sync";
+import type {
+  App as ElectronApp,
+  BrowserWindow as ElectronBrowserWindow,
+  BrowserWindowConstructorOptions,
+} from "electron";
+import { z } from "zod";
 import { startKindleUsbWatcher } from "../companion/kindle-usb";
 import {
+  type CompanionFetch,
   createCompanionApp,
   generateLaunchToken,
   pullDelta,
 } from "../companion/server";
-import { openKindleNotebookWindow } from "./kindle-window";
 
 const DEFAULT_WEB_URL =
   process.env.ALMETIA_WEB_URL ?? "https://app.almetia.com";
 const DEFAULT_CLOUD_API_URL =
   process.env.ALMETIA_API_URL ?? "https://api.almetia.com";
 
-function resolveAssetPaths(): {
+const SpaceMeResponseSchema = z.object({
+  id: z.string().min(1),
+});
+
+export interface SpaceGuardOptions {
+  readonly store: LocalSpaceStore;
+  readonly dbPath?: string;
+  readonly cloudApiBaseUrl: string;
+  readonly cloudAuthToken: string;
+  readonly fetchFn?: CompanionFetch;
+  readonly confirmDiscardPending?: (
+    pendingCount: number,
+  ) => Promise<boolean> | boolean;
+  readonly force?: boolean;
+  readonly clearSessionKeys?: () => Promise<void> | void;
+}
+
+export type SpaceGuardResult =
+  | {
+      readonly status: "kept";
+      readonly spaceId: string;
+      readonly previousSpaceId: string | null;
+      readonly wiped: false;
+      readonly warned: false;
+      readonly discardedPendingCount: 0;
+      readonly store: LocalSpaceStore;
+    }
+  | {
+      readonly status: "wiped";
+      readonly spaceId: string;
+      readonly previousSpaceId: string;
+      readonly wiped: true;
+      readonly warned: boolean;
+      readonly discardedPendingCount: number;
+      readonly store: LocalSpaceStore;
+    }
+  | {
+      readonly status: "cancelled";
+      readonly spaceId: string;
+      readonly previousSpaceId: string;
+      readonly wiped: false;
+      readonly warned: true;
+      readonly pendingCount: number;
+      readonly store: LocalSpaceStore;
+    };
+
+async function removeSqliteFiles(dbPath: string): Promise<void> {
+  await rm(dbPath, { force: true });
+  await rm(`${dbPath}-wal`, { force: true });
+  await rm(`${dbPath}-shm`, { force: true });
+}
+
+export async function spaceGuard(
+  options: SpaceGuardOptions,
+): Promise<SpaceGuardResult> {
+  const fetchFn: CompanionFetch =
+    options.fetchFn ?? ((url, init) => fetch(url, init));
+  const cloudBase = options.cloudApiBaseUrl.replace(/\/$/, "");
+  const resp = await fetchFn(`${cloudBase}/v1/space/me`, {
+    headers: {
+      authorization: `Bearer ${options.cloudAuthToken}`,
+    },
+  });
+  if (!resp.ok) {
+    throw new Error(`Desktop Space lookup failed with HTTP ${resp.status}`);
+  }
+  const { id: nextSpaceId } = SpaceMeResponseSchema.parse(await resp.json());
+  const previousSpaceId = options.store.getActiveSpaceId();
+
+  if (previousSpaceId === null || previousSpaceId === nextSpaceId) {
+    options.store.setActiveSpaceId(nextSpaceId);
+    return {
+      status: "kept",
+      spaceId: nextSpaceId,
+      previousSpaceId,
+      wiped: false,
+      warned: false,
+      discardedPendingCount: 0,
+      store: options.store,
+    };
+  }
+
+  const pendingCount = options.store.countPendingOutbox();
+  if (pendingCount > 0 && options.force !== true) {
+    const confirmed =
+      options.confirmDiscardPending !== undefined
+        ? await options.confirmDiscardPending(pendingCount)
+        : false;
+    if (!confirmed) {
+      return {
+        status: "cancelled",
+        spaceId: nextSpaceId,
+        previousSpaceId,
+        wiped: false,
+        warned: true,
+        pendingCount,
+        store: options.store,
+      };
+    }
+  }
+
+  wipe(options.store);
+  await options.clearSessionKeys?.();
+
+  let activeStore = options.store;
+  if (options.dbPath !== undefined && options.dbPath !== ":memory:") {
+    options.store.close();
+    await removeSqliteFiles(options.dbPath);
+    const freshDriver = await openAutoSqlite(options.dbPath);
+    activeStore = createLocalSpaceStore(freshDriver);
+    activeStore.initSchema();
+  }
+  activeStore.setActiveSpaceId(nextSpaceId);
+
+  return {
+    status: "wiped",
+    spaceId: nextSpaceId,
+    previousSpaceId,
+    wiped: true,
+    warned: pendingCount > 0,
+    discardedPendingCount: pendingCount,
+    store: activeStore,
+  };
+}
+
+function resolveAssetPaths(electronApp: ElectronApp): {
   readonly preloadPath: string;
   readonly iconPath: string;
 } {
-  const appRoot = app.getAppPath();
+  const appRoot = electronApp.getAppPath();
   return {
     preloadPath: join(appRoot, "dist/preload/index.cjs"),
     iconPath: join(appRoot, "assets/icon.png"),
@@ -81,10 +217,13 @@ async function startLoopbackServer(
 }
 
 function createMainWindow(
+  BrowserWindowCtor: new (
+    options?: BrowserWindowConstructorOptions,
+  ) => ElectronBrowserWindow,
   preloadPath: string,
   iconPath: string,
-): BrowserWindow {
-  const win = new BrowserWindow({
+): ElectronBrowserWindow {
+  const win = new BrowserWindowCtor({
     width: 1280,
     height: 860,
     title: "Almetia",
@@ -101,7 +240,13 @@ function createMainWindow(
 }
 
 async function bootDesktop() {
-  const { preloadPath, iconPath } = resolveAssetPaths();
+  const electron = await import("electron");
+  const { app, BrowserWindow, dialog, globalShortcut, ipcMain } = electron;
+  const { openKindleNotebookWindow } = await import("./kindle-window");
+
+  await app.whenReady();
+
+  const { preloadPath, iconPath } = resolveAssetPaths(app);
   if (process.platform === "darwin" && existsSync(iconPath)) {
     app.dock?.setIcon(iconPath);
   }
@@ -110,8 +255,38 @@ async function bootDesktop() {
   const cloudAuthToken = process.env.ALMETIA_API_TOKEN?.trim() ?? "";
   const dbPath = join(app.getPath("userData"), "almetia-local.sqlite");
   const driver = await openAutoSqlite(dbPath);
-  const store = createLocalSpaceStore(driver);
+  let store = createLocalSpaceStore(driver);
   store.initSchema();
+
+  let spaceAllowed = true;
+  if (cloudAuthToken.length > 0) {
+    try {
+      const guardResult = await spaceGuard({
+        store,
+        dbPath,
+        cloudApiBaseUrl: DEFAULT_CLOUD_API_URL,
+        cloudAuthToken,
+        fetchFn: (input, init) => fetch(input, init),
+        confirmDiscardPending: async (pendingCount) => {
+          const choice = await dialog.showMessageBox({
+            type: "warning",
+            buttons: ["Cancel", "Switch Space and wipe local data"],
+            defaultId: 0,
+            cancelId: 0,
+            message: "Desktop token belongs to a different Space.",
+            detail: `${String(pendingCount)} local change(s) wait to sync. Switching wipes local data.`,
+          });
+          return choice.response === 1;
+        },
+      });
+      store = guardResult.store;
+      spaceAllowed = guardResult.status !== "cancelled";
+    } catch (error) {
+      logError("desktop.space_guard.failed", {
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
 
   const companion = createCompanionApp({
     launchToken,
@@ -128,7 +303,7 @@ async function bootDesktop() {
     hasCloudToken: cloudAuthToken.length > 0,
   });
 
-  if (cloudAuthToken.length > 0) {
+  if (cloudAuthToken.length > 0 && spaceAllowed) {
     try {
       const synced = await pullDelta({
         store,
@@ -173,11 +348,11 @@ async function bootDesktop() {
     token: launchToken,
   }));
 
-  let mainWindow = createMainWindow(preloadPath, iconPath);
+  let mainWindow = createMainWindow(BrowserWindow, preloadPath, iconPath);
 
   app.on("activate", () => {
     if (BrowserWindow.getAllWindows().length === 0) {
-      mainWindow = createMainWindow(preloadPath, iconPath);
+      mainWindow = createMainWindow(BrowserWindow, preloadPath, iconPath);
     } else {
       mainWindow.show();
     }
@@ -191,7 +366,7 @@ async function bootDesktop() {
 
   globalShortcut.register("CommandOrControl+Shift+K", () => {
     if (mainWindow.isDestroyed()) {
-      mainWindow = createMainWindow(preloadPath, iconPath);
+      mainWindow = createMainWindow(BrowserWindow, preloadPath, iconPath);
       return;
     }
     mainWindow.show();
@@ -206,4 +381,6 @@ async function bootDesktop() {
   });
 }
 
-void app.whenReady().then(() => bootDesktop());
+if (typeof process.versions.electron === "string") {
+  void bootDesktop();
+}
