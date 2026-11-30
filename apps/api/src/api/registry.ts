@@ -1,5 +1,5 @@
 import type { z } from "zod";
-import type { ApiScope } from "../auth/jwks";
+import type { DoorScopeRequirement } from "../auth/jwks";
 import type { DoorMeta, McpDoorMeta, RestDoorMeta } from "../trpc/init";
 import type { AppRouter } from "../trpc/router";
 
@@ -8,7 +8,7 @@ export interface ExposedDoorDescriptor {
   readonly type: "query" | "mutation";
   readonly rest: RestDoorMeta;
   readonly mcp: McpDoorMeta;
-  readonly scope: ApiScope;
+  readonly scope: DoorScopeRequirement;
   readonly inputSchema?: z.ZodType;
 }
 

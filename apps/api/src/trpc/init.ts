@@ -5,8 +5,9 @@ import { initTRPC, TRPCError } from "@trpc/server";
 import superjson from "superjson";
 import { z } from "zod";
 import {
-  type ApiScope,
-  principalHasScope,
+  type DoorScopeRequirement,
+  formatDoorScopeRequirement,
+  principalSatisfiesDoorScope,
   type SpacePrincipal,
 } from "../auth/jwks";
 
@@ -27,7 +28,7 @@ export type DoorMeta =
       readonly portalOnly?: false;
       readonly rest: RestDoorMeta;
       readonly mcp: McpDoorMeta;
-      readonly scope: ApiScope;
+      readonly scope: DoorScopeRequirement;
       readonly inputSchema?: z.ZodType;
     }
   | {
@@ -119,7 +120,7 @@ export const createTRPCRouter = t.router;
 export const createCallerFactory = t.createCallerFactory;
 export const publicProcedure = t.procedure;
 
-export function scopedProcedure(requiredScope: ApiScope) {
+export function scopedProcedure(requiredScope: DoorScopeRequirement) {
   return t.procedure.use(async ({ ctx, next }) => {
     if (ctx.principal === null) {
       if (ctx.authFailureStatus === 503) {
@@ -134,10 +135,10 @@ export function scopedProcedure(requiredScope: ApiScope) {
         message: ctx.authFailureMessage ?? "Unauthorized",
       });
     }
-    if (!principalHasScope(ctx.principal, requiredScope)) {
+    if (!principalSatisfiesDoorScope(ctx.principal, requiredScope)) {
       throw new TRPCError({
         code: "FORBIDDEN",
-        message: `Missing required scope: ${requiredScope}`,
+        message: `Missing required scope: ${formatDoorScopeRequirement(requiredScope)}`,
       });
     }
     return next({

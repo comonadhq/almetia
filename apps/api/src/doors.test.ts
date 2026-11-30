@@ -244,6 +244,7 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       "/space/tokens",
       "/space/tokens/revoke",
       "/sync/pull",
+      "/sync/push",
     ]);
 
     const meBeforeResp = await app.request("/v1/space/me", {
@@ -865,6 +866,189 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
     const existingNoteBranch = existingNoteBranchMatch?.[0] ?? "";
     expect(existingNoteBranch).toContain("resultNoteId");
     expect(existingNoteBranch).not.toMatch(
+      /\bEffect\.|\bwithSpaceTxEffect\b|\brunDomainEffect\b/,
+    );
+  });
+
+  test("serves sync.push across tRPC, REST, and MCP for narrow highlights:write PAT while blocking space:read PATs with 403", async () => {
+    const patHighlightsOnly = "alm_pat_sync_push_highlights_only_1234";
+    const patSpaceReadOnly = "alm_pat_sync_push_space_read_only_1234";
+    await spaceDb.client`
+      insert into private.api_tokens (space_id, name, token_hash, scopes)
+      values
+        (${space1Id}, 'Sync Push Highlights PAT', ${sha256Hex(patHighlightsOnly)}, ARRAY['highlights:write']),
+        (${space1Id}, 'Sync Push ReadOnly PAT', ${sha256Hex(patSpaceReadOnly)}, ARRAY['space:read'])
+    `;
+
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/doors", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+    });
+
+    const forbiddenRest = await app.request("/v1/sync/push", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${patSpaceReadOnly}`,
+      },
+      body: JSON.stringify({
+        ops: [
+          {
+            clientOpId: "ro-blocked-1",
+            kind: "project.delete",
+            id: "11111111-1111-4111-8111-111111111111",
+          },
+        ],
+      }),
+    });
+    expect(forbiddenRest.status).toBe(403);
+
+    const mcpReadOnlyList = await app.request("/mcp", {
+      method: "POST",
+      headers: {
+        ...MCP_HEADERS,
+        authorization: `Bearer ${patSpaceReadOnly}`,
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 31,
+        method: "tools/list",
+        params: {},
+      }),
+    });
+    expect(mcpReadOnlyList.status).toBe(200);
+    const roTools = z
+      .object({
+        result: z.object({
+          tools: z.array(z.object({ name: z.string() })),
+        }),
+      })
+      .parse(await mcpReadOnlyList.json());
+    expect(roTools.result.tools.map((tool) => tool.name).sort()).toEqual([
+      "space_me",
+      "sync_pull",
+    ]);
+
+    const uniq = Date.now();
+    const restPush = await app.request("/v1/sync/push", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${patHighlightsOnly}`,
+      },
+      body: JSON.stringify({
+        ops: [
+          {
+            clientOpId: `door-rest-hl-${uniq}`,
+            kind: "highlight.standalone.create",
+            text: `REST sync push quote ${uniq}`,
+            provenance: "verified",
+          },
+          {
+            clientOpId: `door-rest-proj-${uniq}`,
+            kind: "project.delete",
+            id: "11111111-1111-4111-8111-111111111111",
+          },
+        ],
+      }),
+    });
+    expect(restPush.status).toBe(200);
+    const restBody = z
+      .object({
+        results: z.array(
+          z.object({
+            clientOpId: z.string(),
+            status: z.string(),
+            reason: z.string().optional(),
+          }),
+        ),
+      })
+      .parse(await restPush.json());
+    expect(restBody.results[0]?.status).toBe("applied");
+    expect(restBody.results[1]?.status).toBe("rejected");
+    expect(restBody.results[1]?.reason).toBe("forbidden_scope");
+
+    const trpcPush = await app.request("/trpc/sync.push", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${patHighlightsOnly}`,
+      },
+      body: JSON.stringify({
+        json: {
+          ops: [
+            {
+              clientOpId: `door-trpc-hl-${uniq}`,
+              kind: "highlight.standalone.create",
+              text: `tRPC sync push quote ${uniq}`,
+              provenance: "verified",
+            },
+          ],
+        },
+      }),
+    });
+    expect(trpcPush.status).toBe(200);
+    const trpcBody = z
+      .object({
+        result: z.object({
+          data: z.object({
+            json: z.object({
+              results: z.array(z.object({ status: z.string() })),
+            }),
+          }),
+        }),
+      })
+      .parse(await trpcPush.json());
+    expect(trpcBody.result.data.json.results[0]?.status).toBe("applied");
+
+    const mcpPush = await app.request("/mcp", {
+      method: "POST",
+      headers: {
+        ...MCP_HEADERS,
+        authorization: `Bearer ${patHighlightsOnly}`,
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 32,
+        method: "tools/call",
+        params: {
+          name: "sync_push",
+          arguments: {
+            ops: [
+              {
+                clientOpId: `door-mcp-hl-${uniq}`,
+                kind: "highlight.standalone.create",
+                text: `MCP sync push quote ${uniq}`,
+                provenance: "verified",
+              },
+            ],
+          },
+        },
+      }),
+    });
+    expect(mcpPush.status).toBe(200);
+    const mcpBody = z
+      .object({
+        result: z.object({
+          content: z.array(z.object({ text: z.string() })),
+        }),
+      })
+      .parse(await mcpPush.json());
+    const mcpData = z
+      .object({ results: z.array(z.object({ status: z.string() })) })
+      .parse(JSON.parse(mcpBody.result.content[0]?.text ?? "{}"));
+    expect(mcpData.results[0]?.status).toBe("applied");
+
+    const routerSource = readFileSync(
+      resolve(import.meta.dir, "trpc/router.ts"),
+      "utf8",
+    );
+    const syncPushMatch = /push:\s*scopedProcedure\([\s\S]*?\n  \}\),/.exec(
+      routerSource,
+    );
+    expect(syncPushMatch).not.toBeNull();
+    expect(syncPushMatch?.[0] ?? "").not.toMatch(
       /\bEffect\.|\bwithSpaceTxEffect\b|\brunDomainEffect\b/,
     );
   });

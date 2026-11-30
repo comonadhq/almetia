@@ -26,6 +26,12 @@ describe("parity:doors [control:parity-doors]", () => {
 
       expect(mcpNames.has(door.mcp.tool)).toBe(false);
       mcpNames.add(door.mcp.tool);
+
+      if (typeof door.scope === "string") {
+        expect(door.scope.trim().length).toBeGreaterThan(0);
+      } else {
+        expect(door.scope.anyOf.length).toBeGreaterThan(0);
+      }
     }
   });
 });

@@ -8,7 +8,10 @@ import { TRPCError } from "@trpc/server";
 import { Hono } from "hono";
 import { z } from "zod";
 import { inspectDoorInventory, resolveDoorCaller } from "../api/registry";
-import { principalHasScope, type PrincipalResolver } from "../auth/jwks";
+import {
+  type PrincipalResolver,
+  principalSatisfiesDoorScope,
+} from "../auth/jwks";
 import { createCallerFactory, extractTargetConflict } from "../trpc/init";
 import type { AppRouter } from "../trpc/router";
 
@@ -56,7 +59,7 @@ export function createMcpApp(
     });
 
     for (const door of exposed) {
-      if (!principalHasScope(auth.principal, door.scope)) {
+      if (!principalSatisfiesDoorScope(auth.principal, door.scope)) {
         continue;
       }
 

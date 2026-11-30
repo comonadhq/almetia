@@ -357,9 +357,32 @@ export function createPrincipalResolver(
   };
 }
 
+export type DoorScopeRequirement =
+  ApiScope | { readonly anyOf: readonly ApiScope[] };
+
 export function principalHasScope(
   principal: SpacePrincipal,
   required: ApiScope,
 ): boolean {
   return principal.scopes.includes(required);
+}
+
+/** Evaluates whether a principal satisfies a single scope or an `anyOf` scope set. */
+export function principalSatisfiesDoorScope(
+  principal: Pick<SpacePrincipal, "scopes">,
+  requirement: DoorScopeRequirement,
+): boolean {
+  if (typeof requirement === "string") {
+    return principal.scopes.includes(requirement);
+  }
+  return requirement.anyOf.some((scope) => principal.scopes.includes(scope));
+}
+
+export function formatDoorScopeRequirement(
+  requirement: DoorScopeRequirement,
+): string {
+  if (typeof requirement === "string") {
+    return requirement;
+  }
+  return `one of [${requirement.anyOf.join(", ")}]`;
 }
