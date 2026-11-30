@@ -9,6 +9,7 @@ import {
   documents,
   documentSnapshots,
   highlights,
+  knowledgeLinks,
   notes,
   type SpaceDb,
   spaces,
@@ -747,5 +748,77 @@ describe("apps/tasks capture replay, URL status sync, and 30-day purge", () => {
       "utf8",
     );
     expect(source).not.toMatch(/from\s+["']effect(?:\/|["'])/);
+  });
+
+  test("persists requested knowledgeLinks when replaying a Note capture", async () => {
+    const claimToken = randomUUID();
+    const slug = `linked-note-${Date.now()}`;
+
+    const seeded = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const [targetDoc] = await tx
+          .insert(documents)
+          .values({
+            spaceId,
+            kind: "web",
+            title: "Linked Reference Doc",
+            canonicalUrl: `https://example.com/linked-note-target-${Date.now()}`,
+            readingStatus: "inbox",
+            brainStatus: "evergreen",
+            fetchStatus: "ready",
+          })
+          .returning({ id: documents.id });
+        if (targetDoc === undefined) throw new Error("Failed to seed doc");
+        const notePayload = {
+          title: "Synthesis Note With Link",
+          slug,
+          bodyMarkdown: "Connects to the reference document.",
+          links: [
+            {
+              toType: "document",
+              toId: targetDoc.id,
+              relation: "supports",
+            },
+          ],
+        };
+        const inserted = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'note', ${`note-links-${Date.now()}`}, 'dlinks', ${JSON.stringify(notePayload)}::jsonb)
+          returning id::text as id
+        `);
+        const eventId = String(Array.from(inserted)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${eventId}::uuid, ${claimToken}::uuid, 300)
+        `);
+        return { targetDocId: targetDoc.id, eventId };
+      },
+    );
+
+    const replayed = await executeCaptureReplay(
+      { spaceId, captureEventId: seeded.eventId, claimToken },
+      { spaceDb },
+    );
+    expect(replayed.outcome).toBe("completed");
+    if (replayed.outcome !== "completed" || !replayed.resultNoteId) {
+      throw new Error("Expected note replay to complete with resultNoteId");
+    }
+
+    const storedLinks = await spaceDb.db
+      .select({
+        toType: knowledgeLinks.toType,
+        toId: knowledgeLinks.toId,
+        relation: knowledgeLinks.relation,
+      })
+      .from(knowledgeLinks)
+      .where(eq(knowledgeLinks.fromId, replayed.resultNoteId));
+    expect(storedLinks).toEqual([
+      {
+        toType: "document",
+        toId: seeded.targetDocId,
+        relation: "supports",
+      },
+    ]);
   });
 });

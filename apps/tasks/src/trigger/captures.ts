@@ -22,6 +22,7 @@ import {
   documents,
   documentSnapshots,
   highlights,
+  knowledgeLinks,
   notes,
   projectItems,
   projects,
@@ -43,6 +44,7 @@ import {
   contentHashMaterial,
   DEFAULT_CAPTURE_PURGE_DAYS,
   HighlightAnchorSchema,
+  KnowledgeRelationSchema,
   type PreparedHighlight,
   prepareHighlight,
   StandaloneHighlightCreateInputSchema,
@@ -133,10 +135,17 @@ const StandaloneHighlightPayloadSchema =
     kind: z.literal("standalone_highlight").optional(),
   });
 
+const NoteLinkPayloadSchema = z.object({
+  toType: z.enum(["document", "highlight", "note"]),
+  toId: z.uuid(),
+  relation: KnowledgeRelationSchema,
+});
+
 const NotePayloadSchema = z.object({
   title: z.string().min(1).max(300),
   slug: z.string().min(1).max(120),
   bodyMarkdown: z.string().max(200_000).default(""),
+  links: z.array(NoteLinkPayloadSchema).max(50).optional(),
 });
 
 const ReadwisePayloadSchema = z.object({
@@ -949,6 +958,16 @@ export async function executeCaptureReplay(
             content: searchable,
             embedding: embedding.length === 1536 ? [...embedding] : null,
           });
+          for (const link of noteInput.links ?? []) {
+            await tx.insert(knowledgeLinks).values({
+              spaceId: payload.spaceId,
+              fromType: "note",
+              fromId: noteId,
+              toType: link.toType,
+              toId: link.toId,
+              relation: link.relation,
+            });
+          }
           const ok = await finishCaptureComplete(tx, {
             spaceId: payload.spaceId,
             eventId: payload.captureEventId,
