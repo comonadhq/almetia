@@ -736,15 +736,11 @@ export const appRouter = createTRPCRouter({
               readonly document: CanonicalUrlDocumentRow;
             }
           | {
-              readonly kind: "existing_pending";
-              readonly document: CanonicalUrlDocumentRow;
-            }
-          | {
               readonly kind: "existing_retried";
               readonly document: CanonicalUrlDocumentRow;
             }
           | {
-              readonly kind: "existing_settled";
+              readonly kind: "existing_unchanged";
               readonly document: CanonicalUrlDocumentRow;
             };
 
@@ -759,12 +755,6 @@ export const appRouter = createTRPCRouter({
           tx: AlmetiaDb,
           existing: CanonicalUrlDocumentRow,
         ): Promise<SaveUrlOutcome> => {
-          if (
-            existing.fetchStatus === "pending" &&
-            existing.fetchAttempts === 0
-          ) {
-            return { kind: "existing_pending", document: existing };
-          }
           if (
             existing.fetchStatus === "failed" &&
             existing.fetchError !== "blocked_target"
@@ -789,11 +779,11 @@ export const appRouter = createTRPCRouter({
               )
               .limit(1);
             return {
-              kind: "existing_settled",
+              kind: "existing_unchanged",
               document: latestRows[0] ?? existing,
             };
           }
-          return { kind: "existing_settled", document: existing };
+          return { kind: "existing_unchanged", document: existing };
         };
 
         const layer = makeSpaceDbLayer(ctx.spaceDb);
@@ -853,8 +843,7 @@ export const appRouter = createTRPCRouter({
 
         const outcome = inserted.value;
         switch (outcome.kind) {
-          case "created":
-          case "existing_pending": {
+          case "created": {
             const dispatched = await Effect.runPromiseExit(
               dispatchJob(ctx.jobTransport, "document.cache_url", {
                 spaceId: ctx.principal.spaceId,
@@ -864,7 +853,7 @@ export const appRouter = createTRPCRouter({
             return {
               document: outcome.document,
               jobQueued: dispatched._tag === "Success",
-              deduplicated: outcome.kind === "existing_pending",
+              deduplicated: false,
             };
           }
           case "existing_retried": {
@@ -880,7 +869,7 @@ export const appRouter = createTRPCRouter({
               deduplicated: true,
             };
           }
-          case "existing_settled":
+          case "existing_unchanged":
             return {
               document: outcome.document,
               jobQueued: false,

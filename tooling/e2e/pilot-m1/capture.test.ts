@@ -552,6 +552,94 @@ describe("Almetia Pilot M1 B01/S1 Capture Journey", () => {
     expect(transport.runs.length).toBe(runsBeforeBlockedResave);
   });
 
+  test("re-saving a Document stalled before its first fetch dispatches once across 4 concurrent calls and caches to ready", async () => {
+    const transport = createInMemoryJobTransport();
+    const apiApp = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/pilot-b01", fetchFn: jwksFetch },
+      jobTransport: transport,
+    });
+    const webFetchLayer = makeGuardedWebFetchLayer({
+      lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+      createConnection: () => net.connect({ host: "127.0.0.1", port }),
+    });
+
+    const stalledUrl = `http://fixtures.almetia.test:${port}/flaky?case=stalled-zero-attempts`;
+    const initialSave = await apiApp.request("/v1/documents/save-url", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({ url: stalledUrl }),
+    });
+    expect(initialSave.status).toBe(200);
+    const savedInitial = SaveUrlRespSchema.parse(await initialSave.json());
+    expect(savedInitial.jobQueued).toBe(true);
+    expect(transport.runs.length).toBe(1);
+    const firstKey = transport.runs[0]?.idempotencyKey;
+    expect(firstKey).toBeDefined();
+
+    const futureNow = new Date(Date.now() + STALL_TIMEOUT_MS + 60_000);
+    const swept = await sweepStalled(spaceDb, { now: futureNow, spaceId });
+    expect(swept.stalledDocumentIds).toContain(savedInitial.document.id);
+
+    const [stalledRow] = await spaceDb.db
+      .select({
+        fetchStatus: documents.fetchStatus,
+        fetchError: documents.fetchError,
+        fetchAttempts: documents.fetchAttempts,
+      })
+      .from(documents)
+      .where(eq(documents.id, savedInitial.document.id));
+    expect(stalledRow).toEqual({
+      fetchStatus: "failed",
+      fetchError: "stalled",
+      fetchAttempts: 0,
+    });
+
+    flakyShouldPass = true;
+    const concurrentResaves = await Promise.all(
+      Array.from({ length: 4 }, () =>
+        apiApp.request("/v1/documents/save-url", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${jwt}`,
+          },
+          body: JSON.stringify({ url: stalledUrl }),
+        }),
+      ),
+    );
+    const parsedResaves = await Promise.all(
+      concurrentResaves.map(async (resp) => {
+        expect(resp.status).toBe(200);
+        return SaveUrlRespSchema.parse(await resp.json());
+      }),
+    );
+
+    expect(parsedResaves.filter((item) => item.jobQueued).length).toBe(1);
+    expect(parsedResaves.filter((item) => !item.jobQueued).length).toBe(3);
+    expect(transport.runs.length).toBe(2);
+    expect(transport.runs[1]?.idempotencyKey).not.toBe(firstKey);
+
+    const settled = await executeCacheDocumentUrl(
+      { spaceId, documentId: savedInitial.document.id },
+      { spaceDb, webFetchLayer },
+    );
+    expect(settled.status).toBe("ready");
+
+    const detailResp = await apiApp.request(
+      `/v1/documents/detail?documentId=${savedInitial.document.id}`,
+      { headers: { authorization: `Bearer ${jwt}` } },
+    );
+    expect(detailResp.status).toBe(200);
+    const detail = DetailRespSchema.parse(await detailResp.json());
+    expect(detail.document.fetchStatus).toBe("ready");
+    expect(detail.document.fetchError).toBeNull();
+    expect(detail.snapshot).not.toBeNull();
+  });
+
   test("strips script and onerror from newsletter import Snapshots [control:pilot-m1-newsletter-sanitize]", async () => {
     const apiApp = createApiApp({
       spaceDb,

@@ -1221,4 +1221,123 @@ describe("apps/api ingestion and triage doors [control:ingestion-idempotent]", (
       fetchError: "blocked_target",
     });
   });
+
+  test("documents.saveUrl dispatches once across 4 concurrent saves on a Document stalled before its first fetch and skips dispatch for pending rows", async () => {
+    const transport = createInMemoryJobTransport();
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/ing", fetchFn: jwksFetch },
+      jobTransport: transport,
+    });
+
+    const SaveUrlStateSchema = z.object({
+      document: z.object({
+        id: z.string(),
+        fetchStatus: z.string(),
+        fetchError: z.string().nullable(),
+        fetchAttempts: z.number(),
+      }),
+      jobQueued: z.boolean(),
+      deduplicated: z.boolean(),
+    });
+
+    const stalledUrl = "https://resave.example/stalled-zero-attempts";
+    const firstResp = await app.request("/v1/documents/save-url", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        url: stalledUrl,
+        title: "Stalled Zero Attempts",
+      }),
+    });
+    expect(firstResp.status).toBe(200);
+    const firstBody = SaveUrlStateSchema.parse(await firstResp.json());
+    expect(firstBody.jobQueued).toBe(true);
+    expect(firstBody.deduplicated).toBe(false);
+    expect(firstBody.document.fetchAttempts).toBe(0);
+    expect(transport.runs.length).toBe(1);
+    const firstKey = transport.runs[0]?.idempotencyKey;
+    expect(firstKey).toBeDefined();
+
+    await spaceDb.db
+      .update(documents)
+      .set({
+        fetchStatus: "failed",
+        fetchError: "stalled",
+        fetchAttempts: 0,
+      })
+      .where(eq(documents.id, firstBody.document.id));
+
+    const concurrentStalledSaves = await Promise.all(
+      Array.from({ length: 4 }, () =>
+        app.request("/v1/documents/save-url", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${jwt}`,
+          },
+          body: JSON.stringify({ url: stalledUrl }),
+        }),
+      ),
+    );
+    const parsedStalledSaves = await Promise.all(
+      concurrentStalledSaves.map(async (resp) => {
+        expect(resp.status).toBe(200);
+        return SaveUrlStateSchema.parse(await resp.json());
+      }),
+    );
+
+    const queuedStalled = parsedStalledSaves.filter((item) => item.jobQueued);
+    const skippedStalled = parsedStalledSaves.filter((item) => !item.jobQueued);
+    expect(queuedStalled.length).toBe(1);
+    expect(skippedStalled.length).toBe(3);
+    expect(queuedStalled[0]?.deduplicated).toBe(true);
+    expect(queuedStalled[0]?.document.fetchStatus).toBe("pending");
+    expect(queuedStalled[0]?.document.fetchError).toBeNull();
+    expect(transport.runs.length).toBe(2);
+    expect(transport.runs[1]?.idempotencyKey).not.toBe(firstKey);
+
+    const repeatWhilePending = await app.request("/v1/documents/save-url", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({ url: stalledUrl }),
+    });
+    expect(repeatWhilePending.status).toBe(200);
+    const repeatBody = SaveUrlStateSchema.parse(
+      await repeatWhilePending.json(),
+    );
+    expect(repeatBody.deduplicated).toBe(true);
+    expect(repeatBody.jobQueued).toBe(false);
+    expect(transport.runs.length).toBe(2);
+
+    const brandNewUrl = "https://resave.example/concurrent-brand-new";
+    const concurrentNew = await Promise.all(
+      Array.from({ length: 4 }, () =>
+        app.request("/v1/documents/save-url", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${jwt}`,
+          },
+          body: JSON.stringify({ url: brandNewUrl }),
+        }),
+      ),
+    );
+    const parsedNew = await Promise.all(
+      concurrentNew.map(async (resp) => {
+        expect(resp.status).toBe(200);
+        return SaveUrlStateSchema.parse(await resp.json());
+      }),
+    );
+    expect(parsedNew.filter((item) => item.jobQueued).length).toBe(1);
+    expect(parsedNew.filter((item) => !item.jobQueued).length).toBe(3);
+    expect(parsedNew.filter((item) => !item.deduplicated).length).toBe(1);
+    expect(transport.runs.length).toBe(3);
+  });
 });
