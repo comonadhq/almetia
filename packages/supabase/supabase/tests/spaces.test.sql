@@ -1,6 +1,6 @@
 begin;
 
-select plan(82);
+select plan(93);
 
 -- [control:pgtap-space-isolation] [criterion:RLS-1]
 -- 1. All 14 public tables enforce FORCE ROW LEVEL SECURITY.
@@ -622,6 +622,110 @@ select throws_ok(
   '23503',
   null,
   'cross-Space note_id on project_items fails composite FK with 23503'
+);
+
+select throws_ok(
+  $$insert into public.highlights (space_id, document_id, text, content_hash)
+    values ((select alice_space from _probe_ids), 'bbbbbbbb-0002-4000-8000-000000000002', 'Cross-space highlight', 'hash-cross-hl')$$,
+  '23503',
+  null,
+  'cross-Space document_id on highlights fails composite FK with 23503'
+);
+
+select set_config('request.jwt.claim.sub', '11111111-1111-4111-8111-111111111111', true);
+select set_config('request.jwt.claims', '{"sub":"11111111-1111-4111-8111-111111111111","role":"authenticated"}', true);
+set local role authenticated;
+
+select lives_ok(
+  $$insert into public.highlights (id, space_id, text, provenance, attributed_to, content_hash)
+    values ('aaaaaaaa-0010-4000-8000-000000000010', (select alice_space from _probe_ids), 'Begin at once to live.', 'unverified', 'Seneca', 'standalone-hash-1')$$,
+  'valid Standalone Highlight with provenance inserts cleanly'
+);
+
+select throws_ok(
+  $$insert into public.highlights (space_id, document_id, text, provenance, content_hash)
+    values ((select alice_space from _probe_ids), 'aaaaaaaa-0002-4000-8000-000000000002', 'Both origins', 'verified', 'bad-origin-1')$$,
+  '23514',
+  null,
+  'Highlight with both document_id and provenance violates highlights_origin_check'
+);
+
+select throws_ok(
+  $$insert into public.highlights (space_id, text, content_hash)
+    values ((select alice_space from _probe_ids), 'Neither origin', 'bad-origin-2')$$,
+  '23514',
+  null,
+  'Highlight with neither document_id nor provenance violates highlights_origin_check'
+);
+
+select throws_ok(
+  $$insert into public.highlights (space_id, document_id, text, attributed_to, content_hash)
+    values ((select alice_space from _probe_ids), 'aaaaaaaa-0002-4000-8000-000000000002', 'Doc with attr', 'Seneca', 'bad-origin-3')$$,
+  '23514',
+  null,
+  'Document Highlight with attribution violates highlights_origin_check'
+);
+
+select throws_ok(
+  $$insert into public.highlights (space_id, text, provenance, anchor, content_hash)
+    values ((select alice_space from _probe_ids), 'Standalone with anchor', 'unverified', '{"exact":"x"}'::jsonb, 'bad-origin-4')$$,
+  '23514',
+  null,
+  'Standalone Highlight with non-empty anchor violates highlights_origin_check'
+);
+
+select throws_ok(
+  $$insert into public.highlights (space_id, text, provenance, content_hash)
+    values ((select alice_space from _probe_ids), 'Begin at once to live.', 'verified', 'standalone-hash-1')$$,
+  '23505',
+  null,
+  'duplicate direct Standalone Highlight content_hash fails with unique_violation'
+);
+
+select lives_ok(
+  $$insert into public.highlights (space_id, text, provenance, converted_from_document_id, content_hash)
+    values ((select alice_space from _probe_ids), 'Begin at once to live.', 'verified', 'aaaaaaaa-0002-4000-8000-000000000002', 'standalone-hash-1')$$,
+  'converted Standalone Highlight bypasses direct standalone unique index cleanly'
+);
+
+select throws_ok(
+  $$delete from public.documents where id = 'aaaaaaaa-0002-4000-8000-000000000002'$$,
+  '23503',
+  null,
+  'direct Document delete fails with 23503 while Highlights still reference it'
+);
+
+reset role;
+
+select is(
+  encode(
+    sha256(
+      convert_to(
+        'document' || chr(31) || 'aaaaaaaa-0002-4000-8000-000000000002' || chr(31) || '' || chr(31) || 'tell me, muse, of the man of many turns',
+        'UTF8'
+      )
+    ),
+    'hex'
+  ),
+  'fd434930b1f6b053ffb1a628109338fe9d08c25a025eab5f268ea6b5a3d1e7ff',
+  'PostgreSQL sha256 backfill formula produces deterministic hex digest'
+);
+
+select lives_ok(
+  $$
+  do $carol_cascade$
+  declare
+    c_space uuid;
+    c_doc uuid := 'cccccccc-0002-4000-8000-000000000002';
+  begin
+    select id into c_space from public.spaces where owner_id = '33333333-3333-4333-8333-333333333333';
+    insert into public.documents (id, space_id, kind, title) values (c_doc, c_space, 'book', 'Carol Book');
+    insert into public.highlights (space_id, document_id, text, content_hash)
+      values (c_space, c_doc, 'Carol Highlight', 'carol-hash-1');
+    delete from public.spaces where id = c_space;
+  end $carol_cascade$;
+  $$,
+  'Space delete cascades cleanly across documents and highlights with highlights_document_fkey'
 );
 
 select * from finish();
