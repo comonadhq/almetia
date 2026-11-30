@@ -9,6 +9,7 @@ import {
 import { createInMemoryJobTransport } from "@almetia/jobs";
 import {
   flushOutbox,
+  pullMobileDelta,
   queueOfflineReview,
   syncMobileSpace,
 } from "@almetia/mobile/sync";
@@ -34,6 +35,8 @@ const ReviewResponseSchema = z.object({
     reps: z.number(),
     dueAt: z.string(),
     stability: z.number(),
+    syncSeq: z.number().int().positive().optional(),
+    syncXid: z.number().int().positive().optional(),
   }),
   reviewLogId: z.uuid(),
   eventId: z.uuid(),
@@ -142,6 +145,7 @@ describe("B03/S1 pilot M1 idempotent recall review", () => {
       "Card two verifies reverse arrival order clamping preserves schedule monotonicity.",
       "Card three verifies legacy clients with no eventId across REST, tRPC, and MCP.",
       "Card four verifies mobile offline grading leaves the local queue at once.",
+      "Card five verifies a lost review response followed by a newer pull keeps the newer revision.",
     ];
     for (const text of passages) {
       const hlResp = await apiApp.request("/v1/highlights", {
@@ -163,7 +167,7 @@ describe("B03/S1 pilot M1 idempotent recall review", () => {
       .object({ cards: z.array(z.object({ id: z.uuid() })) })
       .parse(await dailyResp.json())
       .cards.map((c) => c.id);
-    expect(cardIds.length).toBe(4);
+    expect(cardIds.length).toBe(5);
   });
 
   afterAll(async () => {
@@ -605,6 +609,195 @@ describe("B03/S1 pilot M1 idempotent recall review", () => {
       .from(reviewLogs)
       .where(eq(reviewLogs.clientEventId, recorded.eventId));
     expect(logs.length).toBe(1);
+
+    localStore.close();
+  });
+
+  test("keeps a newer pulled revision and surfaces the card when due after a lost review response retries", async () => {
+    const cardId = cardIds[4];
+    expect(cardId).toBeDefined();
+    if (cardId === undefined) return;
+
+    const apiApp = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/b03", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+    });
+    const apiFetch = async (url: string, init?: RequestInit) => {
+      const parsed = new URL(url);
+      return apiApp.request(`${parsed.pathname}${parsed.search}`, init);
+    };
+
+    const driver = await openAutoSqlite(":memory:");
+    const localStore = createLocalSpaceStore(driver);
+    localStore.initSchema();
+
+    const t1Iso = new Date().toISOString();
+    await syncMobileSpace({
+      store: localStore,
+      apiBaseUrl: "http://api.local",
+      authToken: jwt,
+      nowIso: t1Iso,
+      fetchFn: apiFetch,
+    });
+
+    const recorded = queueOfflineReview(localStore, {
+      cardId,
+      rating: 3,
+      eventId: "e5555555-5555-4555-8555-555555555551",
+      reviewedAt: t1Iso,
+    });
+
+    let droppedFirstResponse = false;
+    let firstReviewRevision: {
+      readonly syncSeq: number;
+      readonly syncXid: number;
+    } | null = null;
+    const lostFlush = await flushOutbox({
+      store: localStore,
+      apiBaseUrl: "http://api.local",
+      authToken: jwt,
+      nowIso: t1Iso,
+      fetchFn: async (url, init) => {
+        const resp = await apiFetch(url, init);
+        if (
+          new URL(url).pathname === "/v1/recall/review" &&
+          !droppedFirstResponse
+        ) {
+          expect(resp.status).toBe(200);
+          const committedFirst = ReviewResponseSchema.parse(await resp.json());
+          expect(committedFirst.card.reps).toBe(1);
+          expect(committedFirst.deduplicated).toBe(false);
+          expect(committedFirst.card.syncSeq).toBeDefined();
+          expect(committedFirst.card.syncXid).toBeDefined();
+          if (
+            committedFirst.card.syncSeq !== undefined &&
+            committedFirst.card.syncXid !== undefined
+          ) {
+            firstReviewRevision = {
+              syncSeq: committedFirst.card.syncSeq,
+              syncXid: committedFirst.card.syncXid,
+            };
+          }
+          droppedFirstResponse = true;
+          throw new Error("Simulated lost response after server commit");
+        }
+        return resp;
+      },
+    });
+    expect(droppedFirstResponse).toBe(true);
+    expect(firstReviewRevision).not.toBeNull();
+    expect(lostFlush.flushedCount).toBe(0);
+    expect(lostFlush.queuedCount).toBe(1);
+    expect(localStore.listOutbox().map((item) => item.id)).toEqual([
+      recorded.eventId,
+    ]);
+
+    const t2Iso = new Date(Date.parse(t1Iso) + 5_000).toISOString();
+    const secondClientResp = await apiApp.request("/v1/recall/review", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        cardId,
+        rating: 4,
+        eventId: "e5555555-5555-4555-8555-555555555552",
+        reviewedAt: t2Iso,
+      }),
+    });
+    expect(secondClientResp.status).toBe(200);
+    const secondClient = ReviewResponseSchema.parse(
+      await secondClientResp.json(),
+    );
+    expect(secondClient.card.reps).toBe(2);
+    expect(secondClient.deduplicated).toBe(false);
+    expect(secondClient.card.syncSeq).toBeDefined();
+    expect(secondClient.card.syncXid).toBeDefined();
+
+    await pullMobileDelta({
+      store: localStore,
+      apiBaseUrl: "http://api.local",
+      authToken: jwt,
+      nowIso: t2Iso,
+      fetchFn: apiFetch,
+    });
+
+    const retryNowIso = new Date(Date.parse(t2Iso) + 10_000).toISOString();
+    let replayObserved = false;
+    const retryFlush = await flushOutbox({
+      store: localStore,
+      apiBaseUrl: "http://api.local",
+      authToken: jwt,
+      nowIso: retryNowIso,
+      fetchFn: async (url, init) => {
+        const resp = await apiFetch(url, init);
+        if (new URL(url).pathname === "/v1/recall/review") {
+          const text = await resp.text();
+          const replayBody = ReviewResponseSchema.parse(JSON.parse(text));
+          expect(replayBody.deduplicated).toBe(true);
+          expect(replayBody.card.reps).toBe(1);
+          expect(replayBody.card.syncSeq).toBe(firstReviewRevision?.syncSeq);
+          expect(replayBody.card.syncXid).toBe(firstReviewRevision?.syncXid);
+          replayObserved = true;
+          return new Response(text, {
+            status: resp.status,
+            headers: resp.headers,
+          });
+        }
+        return resp;
+      },
+    });
+    expect(replayObserved).toBe(true);
+    expect(retryFlush.flushedCount).toBe(1);
+    expect(localStore.listOutbox()).toEqual([]);
+
+    const localRow = z
+      .object({
+        reps: z.number(),
+        due_at: z.string(),
+        sync_xid: z.number(),
+        sync_seq: z.number(),
+      })
+      .parse(
+        driver.all(
+          "select reps, due_at, sync_xid, sync_seq from recall_cards where id = ?",
+          [cardId],
+        )[0],
+      );
+    expect(localRow).toEqual({
+      reps: 2,
+      due_at: secondClient.card.dueAt,
+      sync_xid: secondClient.card.syncXid ?? 0,
+      sync_seq: secondClient.card.syncSeq ?? 0,
+    });
+
+    expect(
+      driver.all("select card_id from acknowledged_reviews where card_id = ?", [
+        cardId,
+      ]),
+    ).toEqual([]);
+
+    const afterDue2Iso = new Date(
+      Date.parse(secondClient.card.dueAt) + 60_000,
+    ).toISOString();
+    const dueCards = localStore.listDueRecallCards(afterDue2Iso, 15);
+    const resurfaced = dueCards.find((card) => card.id === cardId);
+    expect(resurfaced?.reps).toBe(2);
+    expect(resurfaced?.due_at).toBe(secondClient.card.dueAt);
+
+    const serverLogs = await spaceDb.db
+      .select({ id: reviewLogs.id })
+      .from(reviewLogs)
+      .where(eq(reviewLogs.cardId, cardId));
+    expect(serverLogs.length).toBe(2);
+
+    const [serverCard] = await spaceDb.db
+      .select({ reps: recallCards.reps })
+      .from(recallCards)
+      .where(eq(recallCards.id, cardId));
+    expect(serverCard?.reps).toBe(2);
 
     localStore.close();
   });

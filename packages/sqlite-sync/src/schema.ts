@@ -97,6 +97,8 @@ export const localAcknowledgedReviews = sqliteTable("acknowledged_reviews", {
   spaceId: text("space_id").notNull().default(""),
   baseSyncXid: integer("base_sync_xid").notNull().default(0),
   baseSyncSeq: integer("base_sync_seq").notNull().default(0),
+  reviewedSyncXid: integer("reviewed_sync_xid"),
+  reviewedSyncSeq: integer("reviewed_sync_seq"),
   acknowledgedAt: text("acknowledged_at").notNull(),
 });
 
@@ -293,6 +295,8 @@ create table if not exists acknowledged_reviews (
   space_id text not null default '',
   base_sync_xid integer not null default 0,
   base_sync_seq integer not null default 0,
+  reviewed_sync_xid integer,
+  reviewed_sync_seq integer,
   acknowledged_at text not null
 );
 `;

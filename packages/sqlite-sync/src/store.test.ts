@@ -1415,4 +1415,471 @@ describe("@almetia/sqlite-sync", () => {
 
     store.close();
   });
+
+  test("keeps a newer pulled recall card and skips the acknowledgement marker when a deduplicated review retry arrives late", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+
+    const cardId = "66666666-6666-4666-8666-666666666661";
+    const exactCardId = "66666666-6666-4666-8666-666666666662";
+    const legacyCardId = "66666666-6666-4666-8666-666666666663";
+    const laggedCardId = "66666666-6666-4666-8666-666666666664";
+    const eventId1 = "77777777-7777-4777-8777-777777777771";
+    const eventIdExact = "77777777-7777-4777-8777-777777777772";
+    const eventIdLegacy = "77777777-7777-4777-8777-777777777773";
+    const eventIdLagged = "77777777-7777-4777-8777-777777777774";
+
+    const dueInitial = "2026-11-30T00:00:00.000Z";
+    const reviewTime = "2026-11-30T01:00:00.000Z";
+    const dueAfterReview1 = "2026-12-02T01:00:00.000Z";
+    const dueAfterReview2 = "2026-12-06T01:00:00.000Z";
+    const afterDue1 = "2026-12-02T02:00:00.000Z";
+    const afterDue2 = "2026-12-06T02:00:00.000Z";
+
+    store.applyDelta({
+      cursorXid: 100,
+      cursorSeq: 14,
+      nextCursor: { xid: 100, seq: 14 },
+      hasMore: false,
+      documents: [
+        {
+          id: "doc-replay-ack",
+          spaceId: "space-a",
+          kind: "web",
+          title: "Replay Ack Doc",
+          author: null,
+          canonicalUrl: null,
+          readingStatus: "archived",
+          brainStatus: "evergreen",
+          fetchStatus: "ready",
+          readingProgress: 1,
+          syncSeq: 8,
+          syncXid: 100,
+          updatedAt: dueInitial,
+          deletedAt: null,
+        },
+      ],
+      snapshots: [],
+      highlights: [
+        {
+          id: "hl-replay-ack",
+          spaceId: "space-a",
+          documentId: "doc-replay-ack",
+          text: "Do not revert pulled recall revisions on deduplicated retries.",
+          note: null,
+          color: null,
+          locationStart: null,
+          contentHash: "hash-replay-ack",
+          syncSeq: 9,
+          syncXid: 100,
+          updatedAt: dueInitial,
+          deletedAt: null,
+        },
+      ],
+      recallCards: [
+        {
+          id: cardId,
+          spaceId: "space-a",
+          highlightId: "hl-replay-ack",
+          mode: "cloze",
+          front: "Newer pull wins over replayed snapshot.",
+          back: "wins",
+          dueAt: dueInitial,
+          reps: 0,
+          muted: false,
+          syncSeq: 10,
+          syncXid: 100,
+          updatedAt: dueInitial,
+          deletedAt: null,
+        },
+        {
+          id: exactCardId,
+          spaceId: "space-a",
+          highlightId: "hl-replay-ack",
+          mode: "cloze",
+          front: "Exact pulled revision skips marker.",
+          back: "skips",
+          dueAt: dueInitial,
+          reps: 0,
+          muted: false,
+          syncSeq: 11,
+          syncXid: 100,
+          updatedAt: dueInitial,
+          deletedAt: null,
+        },
+        {
+          id: legacyCardId,
+          spaceId: "space-a",
+          highlightId: "hl-replay-ack",
+          mode: "cloze",
+          front: "Legacy replay without cursor keeps higher reps.",
+          back: "keeps",
+          dueAt: dueInitial,
+          reps: 0,
+          muted: false,
+          syncSeq: 12,
+          syncXid: 100,
+          updatedAt: dueInitial,
+          deletedAt: null,
+        },
+        {
+          id: laggedCardId,
+          spaceId: "space-a",
+          highlightId: "hl-replay-ack",
+          mode: "cloze",
+          front: "Lagged revision stays hidden across older intermediate pull.",
+          back: "hidden",
+          dueAt: dueInitial,
+          reps: 0,
+          muted: false,
+          syncSeq: 13,
+          syncXid: 100,
+          updatedAt: dueInitial,
+          deletedAt: null,
+        },
+      ],
+      notes: [],
+    });
+
+    recordReview(store, {
+      cardId,
+      rating: 3,
+      eventId: eventId1,
+      reviewedAt: reviewTime,
+      spaceId: "space-a",
+    });
+    recordReview(store, {
+      cardId: exactCardId,
+      rating: 3,
+      eventId: eventIdExact,
+      reviewedAt: reviewTime,
+      spaceId: "space-a",
+    });
+    recordReview(store, {
+      cardId: legacyCardId,
+      rating: 3,
+      eventId: eventIdLegacy,
+      reviewedAt: reviewTime,
+      spaceId: "space-a",
+    });
+    recordReview(store, {
+      cardId: laggedCardId,
+      rating: 3,
+      eventId: eventIdLagged,
+      reviewedAt: reviewTime,
+      spaceId: "space-a",
+    });
+
+    store.applyDelta({
+      cursorXid: 105,
+      cursorSeq: 22,
+      nextCursor: { xid: 105, seq: 22 },
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [],
+      recallCards: [
+        {
+          id: cardId,
+          spaceId: "space-a",
+          highlightId: "hl-replay-ack",
+          mode: "cloze",
+          front: "Newer pull wins over replayed snapshot.",
+          back: "wins",
+          dueAt: dueAfterReview2,
+          reps: 2,
+          muted: false,
+          syncSeq: 20,
+          syncXid: 105,
+          updatedAt: reviewTime,
+          deletedAt: null,
+        },
+        {
+          id: exactCardId,
+          spaceId: "space-a",
+          highlightId: "hl-replay-ack",
+          mode: "cloze",
+          front: "Exact pulled revision skips marker.",
+          back: "skips",
+          dueAt: dueAfterReview1,
+          reps: 1,
+          muted: false,
+          syncSeq: 18,
+          syncXid: 103,
+          updatedAt: reviewTime,
+          deletedAt: null,
+        },
+        {
+          id: legacyCardId,
+          spaceId: "space-a",
+          highlightId: "hl-replay-ack",
+          mode: "cloze",
+          front: "Legacy replay without cursor keeps higher reps.",
+          back: "keeps",
+          dueAt: dueAfterReview2,
+          reps: 2,
+          muted: false,
+          syncSeq: 21,
+          syncXid: 105,
+          updatedAt: reviewTime,
+          deletedAt: null,
+        },
+      ],
+      notes: [],
+    });
+
+    const flushResult = await flushOutbox({
+      store,
+      spaceId: "space-a",
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-a",
+      nowIso: reviewTime,
+      fetchFn: async (_url, init) => {
+        const body = z
+          .object({ cardId: z.string(), eventId: z.string() })
+          .parse(JSON.parse(typeof init?.body === "string" ? init.body : "{}"));
+        if (body.cardId === cardId) {
+          return new Response(
+            JSON.stringify({
+              card: {
+                id: cardId,
+                mode: "cloze",
+                dueAt: dueAfterReview1,
+                reps: 1,
+                syncSeq: 16,
+                syncXid: 102,
+              },
+              reviewLogId: "88888888-8888-4888-8888-888888888881",
+              eventId: body.eventId,
+              deduplicated: true,
+            }),
+            { status: 200 },
+          );
+        }
+        if (body.cardId === exactCardId) {
+          return new Response(
+            JSON.stringify({
+              card: {
+                id: exactCardId,
+                mode: "cloze",
+                dueAt: dueAfterReview1,
+                reps: 1,
+                syncSeq: 18,
+                syncXid: 103,
+              },
+              reviewLogId: "88888888-8888-4888-8888-888888888882",
+              eventId: body.eventId,
+              deduplicated: true,
+            }),
+            { status: 200 },
+          );
+        }
+        if (body.cardId === legacyCardId) {
+          return new Response(
+            JSON.stringify({
+              card: {
+                id: legacyCardId,
+                mode: "cloze",
+                dueAt: dueAfterReview1,
+                reps: 1,
+              },
+              reviewLogId: "88888888-8888-4888-8888-888888888883",
+              eventId: body.eventId,
+              deduplicated: true,
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            card: {
+              id: laggedCardId,
+              mode: "cloze",
+              dueAt: dueAfterReview1,
+              reps: 1,
+              syncSeq: 30,
+              syncXid: 110,
+            },
+            reviewLogId: "88888888-8888-4888-8888-888888888884",
+            eventId: body.eventId,
+            deduplicated: false,
+          }),
+          { status: 200 },
+        );
+      },
+    });
+
+    expect(flushResult).toEqual({
+      flushedCount: 4,
+      failedCount: 0,
+      queuedCount: 0,
+      requiresSignIn: false,
+    });
+    expect(store.listOutbox()).toEqual([]);
+
+    const CardStateRowSchema = z.object({
+      id: z.string(),
+      reps: z.number(),
+      due_at: z.string(),
+      sync_xid: z.number(),
+      sync_seq: z.number(),
+    });
+    const storedCards = driver
+      .all(
+        `select id, reps, due_at, sync_xid, sync_seq
+         from recall_cards
+         where id in (?, ?, ?)
+         order by id asc`,
+        [cardId, exactCardId, legacyCardId],
+      )
+      .map((row) => CardStateRowSchema.parse(row));
+
+    expect(storedCards).toEqual([
+      {
+        id: cardId,
+        reps: 2,
+        due_at: dueAfterReview2,
+        sync_xid: 105,
+        sync_seq: 20,
+      },
+      {
+        id: exactCardId,
+        reps: 1,
+        due_at: dueAfterReview1,
+        sync_xid: 103,
+        sync_seq: 18,
+      },
+      {
+        id: legacyCardId,
+        reps: 2,
+        due_at: dueAfterReview2,
+        sync_xid: 105,
+        sync_seq: 21,
+      },
+    ]);
+
+    const ackRows = driver
+      .all("select card_id from acknowledged_reviews order by card_id asc")
+      .map((row) => z.object({ card_id: z.string() }).parse(row).card_id);
+    expect(ackRows).toEqual([laggedCardId]);
+
+    expect(
+      store
+        .listDueRecallCards(afterDue1, 15)
+        .map((card) => ({ id: card.id, reps: card.reps, due_at: card.due_at })),
+    ).toEqual([{ id: exactCardId, reps: 1, due_at: dueAfterReview1 }]);
+    expect(
+      store
+        .listDueRecallCards(afterDue2, 15)
+        .map((card) => ({ id: card.id, reps: card.reps, due_at: card.due_at })),
+    ).toEqual([
+      { id: exactCardId, reps: 1, due_at: dueAfterReview1 },
+      { id: cardId, reps: 2, due_at: dueAfterReview2 },
+      { id: legacyCardId, reps: 2, due_at: dueAfterReview2 },
+    ]);
+
+    store.applyDelta({
+      cursorXid: 108,
+      cursorSeq: 26,
+      nextCursor: { xid: 108, seq: 26 },
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [],
+      recallCards: [
+        {
+          id: laggedCardId,
+          spaceId: "space-a",
+          highlightId: "hl-replay-ack",
+          mode: "cloze",
+          front: "Lagged revision stays hidden across older intermediate pull.",
+          back: "hidden",
+          dueAt: dueInitial,
+          reps: 0,
+          muted: false,
+          syncSeq: 26,
+          syncXid: 108,
+          updatedAt: reviewTime,
+          deletedAt: null,
+        },
+      ],
+      notes: [],
+    });
+    expect(
+      store.listDueRecallCards(reviewTime, 15).map((card) => card.id),
+    ).not.toContain(laggedCardId);
+    expect(
+      driver
+        .all("select card_id from acknowledged_reviews")
+        .map((row) => z.object({ card_id: z.string() }).parse(row).card_id),
+    ).toEqual([laggedCardId]);
+
+    store.applyDelta({
+      cursorXid: 110,
+      cursorSeq: 30,
+      nextCursor: { xid: 110, seq: 30 },
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [],
+      recallCards: [
+        {
+          id: laggedCardId,
+          spaceId: "space-a",
+          highlightId: "hl-replay-ack",
+          mode: "cloze",
+          front: "Lagged revision stays hidden across older intermediate pull.",
+          back: "hidden",
+          dueAt: dueAfterReview1,
+          reps: 1,
+          muted: false,
+          syncSeq: 30,
+          syncXid: 110,
+          updatedAt: reviewTime,
+          deletedAt: null,
+        },
+      ],
+      notes: [],
+    });
+    expect(driver.all("select card_id from acknowledged_reviews")).toEqual([]);
+    expect(
+      store
+        .listDueRecallCards(afterDue1, 15)
+        .filter((card) => card.id === laggedCardId)
+        .map((card) => ({ id: card.id, reps: card.reps, due_at: card.due_at })),
+    ).toEqual([{ id: laggedCardId, reps: 1, due_at: dueAfterReview1 }]);
+
+    store.close();
+  });
+
+  test("migrates an existing acknowledged_reviews table missing reviewed revision columns", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    driver.exec(`
+      create table acknowledged_reviews (
+        card_id text primary key,
+        space_id text not null default '',
+        base_sync_xid integer not null default 0,
+        base_sync_seq integer not null default 0,
+        acknowledged_at text not null
+      );
+    `);
+    driver.run(
+      `insert into acknowledged_reviews (
+         card_id, space_id, base_sync_xid, base_sync_seq, acknowledged_at
+       ) values (?, ?, ?, ?, ?)`,
+      ["card-legacy-ack", "space-a", 100, 10, "2026-11-30T01:00:00.000Z"],
+    );
+
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+
+    const cols = driver
+      .all("pragma table_info(acknowledged_reviews)")
+      .map((row) => TableColumnRowSchema.parse(row).name);
+    expect(cols).toContain("reviewed_sync_xid");
+    expect(cols).toContain("reviewed_sync_seq");
+
+    store.close();
+  });
 });
