@@ -17,6 +17,7 @@ import {
 } from "./secure-storage";
 import {
   type MobileSpaceSwitchResult,
+  performMobileLocalWipe,
   performMobileSignOut,
   performMobileSpaceSwitch,
   type SignOutMobileResult,
@@ -50,6 +51,11 @@ export function getMobileRedirectUrl(): string {
 
 let cachedClient: SupabaseClient | null = null;
 let cachedStorage: MobileAuthStorage | null = null;
+let signOutInFlightCount = 0;
+
+export function isMobileSignOutInFlight(): boolean {
+  return signOutInFlightCount > 0;
+}
 
 function getMobileAuthStorage(): MobileAuthStorage {
   if (cachedStorage === null) {
@@ -209,30 +215,48 @@ export interface SignOutMobileOptions {
   readonly force?: boolean;
 }
 
-export async function signOutMobile(
-  options?: SignOutMobileOptions,
-): Promise<SignOutMobileResult> {
-  const client = getMobileSupabaseClient();
-  return performMobileSignOut({
+export interface SwitchMobileSpaceOptions extends SignOutMobileOptions {
+  readonly clearSessionKeys?: boolean;
+}
+
+export async function wipeMobileLocalData(): Promise<void> {
+  await performMobileLocalWipe({
     store: getMobileSpaceStore(),
     storage: getMobileAuthStorage(),
     deleteLocalDatabaseFile: deleteMobileSpaceDatabase,
     unregisterBackgroundSync: unregisterAlmetiaBackgroundSync,
-    ...(options?.confirmDiscardPending !== undefined
-      ? { confirmDiscardPending: options.confirmDiscardPending }
-      : {}),
-    ...(options?.force !== undefined ? { force: options.force } : {}),
-    signOutRemote: async () => {
-      if (client !== null) {
-        await client.auth.signOut();
-      }
-    },
   });
+}
+
+export async function signOutMobile(
+  options?: SignOutMobileOptions,
+): Promise<SignOutMobileResult> {
+  const client = getMobileSupabaseClient();
+  signOutInFlightCount += 1;
+  try {
+    return await performMobileSignOut({
+      store: getMobileSpaceStore(),
+      storage: getMobileAuthStorage(),
+      deleteLocalDatabaseFile: deleteMobileSpaceDatabase,
+      unregisterBackgroundSync: unregisterAlmetiaBackgroundSync,
+      ...(options?.confirmDiscardPending !== undefined
+        ? { confirmDiscardPending: options.confirmDiscardPending }
+        : {}),
+      ...(options?.force !== undefined ? { force: options.force } : {}),
+      signOutRemote: async () => {
+        if (client !== null) {
+          await client.auth.signOut();
+        }
+      },
+    });
+  } finally {
+    signOutInFlightCount -= 1;
+  }
 }
 
 export async function switchMobileSpace(
   nextSpaceId: string,
-  options?: SignOutMobileOptions,
+  options?: SwitchMobileSpaceOptions,
 ): Promise<MobileSpaceSwitchResult> {
   return performMobileSpaceSwitch({
     store: getMobileSpaceStore(),
@@ -240,6 +264,9 @@ export async function switchMobileSpace(
     nextSpaceId,
     deleteLocalDatabaseFile: deleteMobileSpaceDatabase,
     reopenStore: getMobileSpaceStore,
+    ...(options?.clearSessionKeys !== undefined
+      ? { clearSessionKeys: options.clearSessionKeys }
+      : {}),
     ...(options?.confirmDiscardPending !== undefined
       ? { confirmDiscardPending: options.confirmDiscardPending }
       : {}),

@@ -1,4 +1,5 @@
 import { type LocalSpaceStore, wipe } from "@almetia/sqlite-sync";
+import type { Session } from "@supabase/supabase-js";
 import type { MobileAuthStorage } from "./secure-storage";
 
 export {
@@ -7,17 +8,29 @@ export {
   type SecureStoreBackend,
 } from "./secure-storage";
 
-export interface MobileSignOutParams {
+export interface MobileLocalWipeParams {
   readonly store: LocalSpaceStore;
   readonly storage: MobileAuthStorage;
   readonly deleteLocalDatabaseFile?: () => Promise<void> | void;
+  readonly unregisterBackgroundSync?: () => Promise<void>;
+}
+
+export async function performMobileLocalWipe(
+  params: MobileLocalWipeParams,
+): Promise<void> {
+  wipe(params.store);
+  await params.deleteLocalDatabaseFile?.();
+  await params.storage.clearAll();
+  await params.unregisterBackgroundSync?.();
+}
+
+export interface MobileSignOutParams extends MobileLocalWipeParams {
   readonly confirmDiscardPending?: (
     pendingCount: number,
   ) => Promise<boolean> | boolean;
   readonly force?: boolean;
   readonly signOutRemote?: () => Promise<void>;
   readonly onRemoteSignOutError?: (error: unknown) => void;
-  readonly unregisterBackgroundSync?: () => Promise<void>;
 }
 
 export type SignOutMobileResult =
@@ -55,10 +68,7 @@ export async function performMobileSignOut(
   } catch (error) {
     params.onRemoteSignOutError?.(error);
   } finally {
-    wipe(params.store);
-    await params.deleteLocalDatabaseFile?.();
-    await params.storage.clearAll();
-    await params.unregisterBackgroundSync?.();
+    await performMobileLocalWipe(params);
   }
 
   return {
@@ -68,10 +78,36 @@ export async function performMobileSignOut(
   };
 }
 
+export interface AuthStateChangeHandlerParams {
+  readonly onSessionChange: (session: Session | null) => void;
+  readonly wipeLocalData: () => Promise<void>;
+  readonly isSignOutInFlight?: () => boolean;
+}
+
+export function createAuthStateChangeHandler(
+  params: AuthStateChangeHandlerParams,
+): (event: string, nextSession: Session | null) => Promise<void> {
+  let activeWipe: Promise<void> | null = null;
+  return async (event, nextSession) => {
+    if (event === "SIGNED_OUT" && params.isSignOutInFlight?.() !== true) {
+      if (activeWipe === null) {
+        activeWipe = params.wipeLocalData().finally(() => {
+          activeWipe = null;
+        });
+      }
+      params.onSessionChange(null);
+      await activeWipe;
+      return;
+    }
+    params.onSessionChange(nextSession);
+  };
+}
+
 export interface MobileSpaceSwitchParams {
   readonly store: LocalSpaceStore;
-  readonly storage: MobileAuthStorage;
+  readonly storage?: MobileAuthStorage;
   readonly nextSpaceId: string;
+  readonly clearSessionKeys?: boolean;
   readonly deleteLocalDatabaseFile?: () => Promise<void> | void;
   readonly reopenStore?: () => LocalSpaceStore;
   readonly confirmDiscardPending?: (
@@ -149,7 +185,9 @@ export async function performMobileSpaceSwitch(
 
   wipe(params.store);
   await params.deleteLocalDatabaseFile?.();
-  await params.storage.clearAll();
+  if (params.clearSessionKeys !== false) {
+    await params.storage?.clearAll();
+  }
   const nextStore =
     params.reopenStore !== undefined ? params.reopenStore() : params.store;
   nextStore.setActiveSpaceId(params.nextSpaceId);

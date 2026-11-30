@@ -198,10 +198,12 @@ describe("Almetia B02 pilot-m1 sync journey", () => {
       const trackingFetch = async (url: string, init?: RequestInit) => {
         const resp = await apiFetch(url, init);
         const payloadText = await resp.text();
-        const body = z
-          .object({ documents: z.array(z.object({ id: z.string() })) })
-          .parse(JSON.parse(payloadText));
-        for (const d of body.documents) deliveredIds.push(d.id);
+        if (new URL(url).pathname === "/v1/sync/pull") {
+          const body = z
+            .object({ documents: z.array(z.object({ id: z.string() })) })
+            .parse(JSON.parse(payloadText));
+          for (const d of body.documents) deliveredIds.push(d.id);
+        }
         return new Response(payloadText, {
           status: resp.status,
           headers: resp.headers,
@@ -425,31 +427,19 @@ describe("Almetia B02 pilot-m1 sync journey", () => {
       );
     }
 
-    const sentForB: string[] = [];
-    const flushB = await flushOutbox({
-      store,
-      spaceId: spaceBId,
-      apiBaseUrl: "http://api.local",
-      authToken: jwtB,
-      nowIso,
-      fetchFn: async (_url, init) => {
-        if (typeof init?.body === "string") {
-          const parsed = UrlBodySchema.parse(JSON.parse(init.body));
-          if (parsed.url !== undefined) sentForB.push(parsed.url);
-        }
-        return new Response("{}", { status: 200 });
-      },
-    });
-    expect(sentForB).toEqual([]);
-    expect(flushB.flushedCount).toBe(0);
+    store.setActiveSpaceId(spaceAId);
 
     const flushA = await flushOutbox({
       store,
-      spaceId: spaceAId,
       apiBaseUrl: "http://api.local",
       authToken: jwtA,
       nowIso,
-      fetchFn: async (_url, init) => {
+      fetchFn: async (url, init) => {
+        if (url.endsWith("/v1/space/me")) {
+          return new Response(JSON.stringify({ id: spaceAId }), {
+            status: 200,
+          });
+        }
         const body =
           typeof init?.body === "string"
             ? UrlBodySchema.parse(JSON.parse(init.body))
@@ -498,6 +488,30 @@ describe("Almetia B02 pilot-m1 sync journey", () => {
     expect(store.getOutboxItem("e2e-a-0")?.status).toBe("queued");
     store.discard("e2e-a-0");
     expect(store.getOutboxItem("e2e-a-0")).toBeNull();
+
+    const sentForB: string[] = [];
+    const flushB = await flushOutbox({
+      store,
+      apiBaseUrl: "http://api.local",
+      authToken: jwtB,
+      nowIso,
+      fetchFn: async (url, init) => {
+        if (url.endsWith("/v1/space/me")) {
+          return new Response(JSON.stringify({ id: spaceBId }), {
+            status: 200,
+          });
+        }
+        if (typeof init?.body === "string") {
+          const parsed = UrlBodySchema.parse(JSON.parse(init.body));
+          if (parsed.url !== undefined) sentForB.push(parsed.url);
+        }
+        return new Response("{}", { status: 200 });
+      },
+    });
+    expect(sentForB).toEqual([]);
+    expect(flushB.flushedCount).toBe(0);
+    expect(store.getActiveSpaceId()).toBe(spaceBId);
+    expect(store.listOutbox()).toEqual([]);
 
     store.close();
   });

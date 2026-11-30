@@ -1,13 +1,10 @@
 import * as BackgroundTask from "expo-background-task";
 import * as TaskManager from "expo-task-manager";
-import { dailyRecallWidget } from "../../widgets/daily-recall";
-import { DEFAULT_MOBILE_API_URL, getMobileAccessToken } from "./auth/supabase";
 import {
   ALMETIA_BACKGROUND_SYNC_TASK,
   createBackgroundSyncCoordinator,
 } from "./background-sync-registry";
-import { getMobileSpaceStore } from "./local-db";
-import { syncMobileSpace } from "./mobile-sync";
+import { syncActiveMobileSpace } from "./sync-active-space";
 
 export {
   ALMETIA_BACKGROUND_SYNC_TASK,
@@ -19,16 +16,7 @@ export {
 
 TaskManager.defineTask(ALMETIA_BACKGROUND_SYNC_TASK, async () => {
   try {
-    const authToken = await getMobileAccessToken();
-    if (authToken.length === 0) {
-      return BackgroundTask.BackgroundTaskResult.Success;
-    }
-    const result = await syncMobileSpace({
-      store: getMobileSpaceStore(),
-      apiBaseUrl: DEFAULT_MOBILE_API_URL,
-      authToken,
-    });
-    dailyRecallWidget.updateSnapshot(result.widgetProps);
+    await syncActiveMobileSpace();
     return BackgroundTask.BackgroundTaskResult.Success;
   } catch {
     return BackgroundTask.BackgroundTaskResult.Failed;

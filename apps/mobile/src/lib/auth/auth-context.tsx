@@ -7,11 +7,14 @@ import {
   useState,
 } from "react";
 import { AppState } from "react-native";
+import { createAuthStateChangeHandler } from "./sign-out";
 import {
   getMobileSupabaseClient,
+  isMobileSignOutInFlight,
   signOutMobile,
   type SignOutMobileOptions,
   type SignOutMobileResult,
+  wipeMobileLocalData,
 } from "./supabase";
 
 interface MobileAuthState {
@@ -65,9 +68,19 @@ export function MobileAuthProvider({
         }
       });
 
+    const handleAuthChange = createAuthStateChangeHandler({
+      onSessionChange: (nextSession) => {
+        if (active) {
+          setSession(nextSession);
+        }
+      },
+      isSignOutInFlight: isMobileSignOutInFlight,
+      wipeLocalData: wipeMobileLocalData,
+    });
+
     const { data: authSub } = client.auth.onAuthStateChange(
-      (_event, nextSession) => {
-        setSession(nextSession);
+      (event, nextSession) => {
+        void handleAuthChange(event, nextSession);
       },
     );
 

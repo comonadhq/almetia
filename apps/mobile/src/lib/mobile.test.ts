@@ -72,6 +72,11 @@ describe("@almetia/mobile offline sync, share capture, and widget props", () => 
       authToken: "jwt-mobile",
       nowIso: "2026-11-29T12:00:00.000Z",
       fetchFn: async (url) => {
+        if (url.endsWith("/v1/space/me")) {
+          return new Response(JSON.stringify({ id: "space-1" }), {
+            status: 200,
+          });
+        }
         if (
           url.includes("/v1/documents/save-url") ||
           url.includes("/v1/highlights")
@@ -158,6 +163,7 @@ describe("@almetia/mobile offline sync, share capture, and widget props", () => 
     const driver = await openAutoSqlite(":memory:");
     const store = createLocalSpaceStore(driver);
     store.initSchema();
+    store.setActiveSpaceId("space-a");
 
     const nowIso = "2026-11-30T10:00:00.000Z";
     const statusesById: Record<string, number> = {
@@ -192,7 +198,12 @@ describe("@almetia/mobile offline sync, share capture, and widget props", () => 
       apiBaseUrl: "http://api.local",
       authToken: "jwt-a",
       nowIso,
-      fetchFn: async (_url, init) => {
+      fetchFn: async (url, init) => {
+        if (url.endsWith("/v1/space/me")) {
+          return new Response(JSON.stringify({ id: "space-a" }), {
+            status: 200,
+          });
+        }
         const body =
           typeof init?.body === "string"
             ? UrlBodySchema.parse(JSON.parse(init.body))
@@ -242,7 +253,14 @@ describe("@almetia/mobile offline sync, share capture, and widget props", () => 
       apiBaseUrl: "http://api.local",
       authToken: "jwt-a",
       nowIso,
-      fetchFn: async () => new Response("{}", { status: 200 }),
+      fetchFn: async (url) => {
+        if (url.endsWith("/v1/space/me")) {
+          return new Response(JSON.stringify({ id: "space-a" }), {
+            status: 200,
+          });
+        }
+        return new Response("{}", { status: 200 });
+      },
     });
     expect(immediateReflush.flushedCount).toBe(0);
 
@@ -355,6 +373,11 @@ describe("@almetia/mobile offline sync, share capture, and widget props", () => 
       authToken: "jwt-a",
       limit: 1,
       fetchFn: async (url) => {
+        if (url.endsWith("/v1/space/me")) {
+          return new Response(JSON.stringify({ id: "space-a" }), {
+            status: 200,
+          });
+        }
         requestedUrls.push(url);
         const page = pages[index];
         index += 1;
@@ -375,8 +398,13 @@ describe("@almetia/mobile offline sync, share capture, and widget props", () => 
         apiBaseUrl: "http://api.local",
         authToken: "jwt-a",
         limit: 1,
-        fetchFn: async () =>
-          new Response(
+        fetchFn: async (url) => {
+          if (url.endsWith("/v1/space/me")) {
+            return new Response(JSON.stringify({ id: "space-a" }), {
+              status: 200,
+            });
+          }
+          return new Response(
             JSON.stringify({
               cursorXid: 101,
               cursorSeq: 2,
@@ -389,10 +417,246 @@ describe("@almetia/mobile offline sync, share capture, and widget props", () => 
               notes: [],
             }),
             { status: 200 },
-          ),
+          );
+        },
       }),
     ).rejects.toThrow("cursor did not advance");
 
     store.close();
+  });
+
+  test("verifies token Space before sync, wipes Space A data and outbox when user B signs in without spaceId, and aborts on /v1/space/me failure", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceId("space-a");
+    store.applyDelta({
+      cursorXid: 900,
+      cursorSeq: 40,
+      nextCursor: { xid: 900, seq: 40 },
+      hasMore: false,
+      documents: [
+        {
+          id: "doc-a-1",
+          spaceId: "space-a",
+          kind: "web",
+          title: "User A Secret Doc",
+          author: null,
+          canonicalUrl: "https://almetia.com/user-a-doc",
+          readingStatus: "inbox",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 40,
+          syncXid: 900,
+          updatedAt: "2026-11-30T00:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+    });
+    store.enqueueOutbox(
+      "url:https://almetia.com/user-a-secret",
+      "save_url",
+      { url: "https://almetia.com/user-a-secret" },
+      { spaceId: "space-a", createdAtIso: "2026-11-30T00:01:00.000Z" },
+    );
+
+    const abortCalls: string[] = [];
+    const auth401 = await syncMobileSpace({
+      store,
+      apiBaseUrl: "http://api.local",
+      authToken: "expired-jwt",
+      nowIso: "2026-11-30T01:00:00.000Z",
+      fetchFn: async (url) => {
+        abortCalls.push(url);
+        if (url.endsWith("/v1/space/me")) {
+          return new Response(JSON.stringify({ message: "Unauthorized" }), {
+            status: 401,
+          });
+        }
+        return new Response("unexpected", { status: 500 });
+      },
+    });
+    expect(auth401.requiresSignIn).toBe(true);
+    expect(abortCalls).toEqual(["http://api.local/v1/space/me"]);
+    expect(store.listDocuments().map((d) => d.id)).toEqual(["doc-a-1"]);
+    expect(store.listOutbox().length).toBe(1);
+
+    const forbidden403 = await syncMobileSpace({
+      store,
+      apiBaseUrl: "http://api.local",
+      authToken: "forbidden-jwt",
+      nowIso: "2026-11-30T01:01:00.000Z",
+      fetchFn: async (url) => {
+        abortCalls.push(url);
+        if (url.endsWith("/v1/space/me")) {
+          return new Response(JSON.stringify({ message: "Forbidden" }), {
+            status: 403,
+          });
+        }
+        return new Response("unexpected", { status: 500 });
+      },
+    });
+    expect(forbidden403.requiresSignIn).toBe(true);
+    expect(abortCalls).toEqual([
+      "http://api.local/v1/space/me",
+      "http://api.local/v1/space/me",
+    ]);
+
+    await expect(
+      syncMobileSpace({
+        store,
+        apiBaseUrl: "http://api.local",
+        authToken: "jwt-b",
+        nowIso: "2026-11-30T01:02:00.000Z",
+        fetchFn: async (url) => {
+          abortCalls.push(url);
+          if (url.endsWith("/v1/space/me")) {
+            return new Response("upstream down", { status: 503 });
+          }
+          return new Response("unexpected", { status: 500 });
+        },
+      }),
+    ).rejects.toThrow("503");
+    expect(abortCalls).toEqual([
+      "http://api.local/v1/space/me",
+      "http://api.local/v1/space/me",
+      "http://api.local/v1/space/me",
+    ]);
+
+    const postedSaveUrls: string[] = [];
+    const pullUrls: string[] = [];
+    const resultB = await syncMobileSpace({
+      store,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-b",
+      nowIso: "2026-11-30T01:05:00.000Z",
+      fetchFn: async (url, init) => {
+        if (url.endsWith("/v1/space/me")) {
+          expect(init?.headers).toMatchObject({
+            authorization: "Bearer jwt-b",
+          });
+          return new Response(JSON.stringify({ id: "space-b" }), {
+            status: 200,
+          });
+        }
+        if (url.includes("/v1/documents/save-url")) {
+          postedSaveUrls.push(url);
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        if (url.includes("/v1/sync/pull")) {
+          pullUrls.push(url);
+          return new Response(
+            JSON.stringify({
+              cursorXid: 120,
+              cursorSeq: 5,
+              nextCursor: { xid: 120, seq: 5 },
+              hasMore: false,
+              documents: [
+                {
+                  id: "doc-b-1",
+                  spaceId: "space-b",
+                  kind: "web",
+                  title: "User B Doc",
+                  author: null,
+                  canonicalUrl: "https://almetia.com/user-b-doc",
+                  readingStatus: "inbox",
+                  brainStatus: "none",
+                  fetchStatus: "ready",
+                  readingProgress: 0,
+                  syncSeq: 5,
+                  syncXid: 120,
+                  updatedAt: "2026-11-30T01:04:00.000Z",
+                  deletedAt: null,
+                },
+              ],
+              snapshots: [],
+              highlights: [],
+              recallCards: [],
+              notes: [],
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response("unexpected", { status: 404 });
+      },
+    });
+
+    expect(resultB.requiresSignIn).toBe(false);
+    expect(postedSaveUrls).toEqual([]);
+    expect(pullUrls).toEqual([
+      "http://api.local/v1/sync/pull?sinceXid=0&sinceSeq=0&limit=200",
+    ]);
+    expect(store.getActiveSpaceId()).toBe("space-b");
+    expect(store.listDocuments().map((d) => d.id)).toEqual(["doc-b-1"]);
+    expect(store.listOutbox()).toEqual([]);
+
+    const switchedStores: ReturnType<typeof createLocalSpaceStore>[] = [];
+    const reopenedResult = await syncMobileSpace({
+      store,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-c",
+      nowIso: "2026-11-30T01:10:00.000Z",
+      switchSpace: async (nextSpaceId) => {
+        store.wipe();
+        store.close();
+        const freshDriver = await openAutoSqlite(":memory:");
+        const freshStore = createLocalSpaceStore(freshDriver);
+        freshStore.initSchema();
+        freshStore.setActiveSpaceId(nextSpaceId);
+        switchedStores.push(freshStore);
+        return { status: "switched", store: freshStore };
+      },
+      fetchFn: async (url) => {
+        if (url.endsWith("/v1/space/me")) {
+          return new Response(JSON.stringify({ id: "space-c" }), {
+            status: 200,
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            cursorXid: 1,
+            cursorSeq: 1,
+            nextCursor: { xid: 1, seq: 1 },
+            hasMore: false,
+            documents: [
+              {
+                id: "doc-c-1",
+                spaceId: "space-c",
+                kind: "web",
+                title: "User C Doc",
+                author: null,
+                canonicalUrl: null,
+                readingStatus: "inbox",
+                brainStatus: "none",
+                fetchStatus: "ready",
+                readingProgress: 0,
+                syncSeq: 1,
+                syncXid: 1,
+                updatedAt: "2026-11-30T01:09:00.000Z",
+                deletedAt: null,
+              },
+            ],
+            snapshots: [],
+            highlights: [],
+            recallCards: [],
+            notes: [],
+          }),
+          { status: 200 },
+        );
+      },
+    });
+    expect(reopenedResult.stats.documentsCount).toBe(1);
+    expect(switchedStores.length).toBe(1);
+    const [reopenedStore] = switchedStores;
+    expect(reopenedStore?.getActiveSpaceId()).toBe("space-c");
+    expect(reopenedStore?.listDocuments().map((d) => d.id)).toEqual([
+      "doc-c-1",
+    ]);
+    reopenedStore?.close();
   });
 });

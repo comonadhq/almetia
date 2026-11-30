@@ -13,14 +13,11 @@ import { useMobileAuth } from "@/lib/auth/auth-context";
 import { sanitizeMobileOtpCode } from "@/lib/auth/secure-storage";
 import {
   DEFAULT_MOBILE_API_URL,
-  getMobileAccessToken,
   sendMobileEmailOtp,
   signInWithMobileGoogle,
   verifyMobileEmailOtp,
 } from "@/lib/auth/supabase";
-import { getMobileSpaceStore } from "@/lib/local-db";
-import { syncMobileSpace } from "@/lib/mobile-sync";
-import { dailyRecallWidget } from "../widgets/daily-recall";
+import { syncActiveMobileSpace } from "@/lib/sync-active-space";
 
 export default function MobileLoginScreen() {
   const router = useRouter();
@@ -33,14 +30,7 @@ export default function MobileLoginScreen() {
   const [notice, setNotice] = useState<string | null>(null);
 
   async function runInitialSync() {
-    const token = await getMobileAccessToken();
-    if (token.length === 0) return;
-    const result = await syncMobileSpace({
-      store: getMobileSpaceStore(),
-      apiBaseUrl: DEFAULT_MOBILE_API_URL,
-      authToken: token,
-    });
-    dailyRecallWidget.updateSnapshot(result.widgetProps);
+    return syncActiveMobileSpace();
   }
 
   async function handleGoogle() {
@@ -95,8 +85,12 @@ export default function MobileLoginScreen() {
     setError(null);
     setNotice(null);
     try {
-      await runInitialSync();
-      setNotice("Synced with Almetia.");
+      const result = await runInitialSync();
+      if (result?.requiresSignIn) {
+        setError("Sign in to sync your Space.");
+      } else {
+        setNotice("Synced with Almetia.");
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Sync failed");
     } finally {

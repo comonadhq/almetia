@@ -48,6 +48,11 @@ describe("@almetia/mobile failed outbox inspection and recovery", () => {
       authToken: "jwt-a",
       nowIso: "2026-11-30T10:00:00.000Z",
       fetchFn: async (url) => {
+        if (url.endsWith("/v1/space/me")) {
+          return new Response(JSON.stringify({ id: "space-a" }), {
+            status: 200,
+          });
+        }
         if (url.endsWith("/v1/highlights")) {
           return new Response(
             JSON.stringify({ message: "Document not found" }),
@@ -88,8 +93,14 @@ describe("@almetia/mobile failed outbox inspection and recovery", () => {
           apiBaseUrl: "http://api.local",
           authToken: "jwt-a",
           nowIso: "2026-11-30T10:01:00.000Z",
-          fetchFn: async () =>
-            new Response(JSON.stringify({ ok: true }), { status: 200 }),
+          fetchFn: async (url) => {
+            if (url.endsWith("/v1/space/me")) {
+              return new Response(JSON.stringify({ id: "space-a" }), {
+                status: 200,
+              });
+            }
+            return new Response(JSON.stringify({ ok: true }), { status: 200 });
+          },
         });
       },
     });
@@ -179,6 +190,9 @@ describe("@almetia/mobile failed outbox inspection and recovery", () => {
       url: string,
       init?: RequestInit,
     ): Promise<Response> => {
+      if (url.endsWith("/v1/space/me")) {
+        return new Response(JSON.stringify({ id: "space-a" }), { status: 200 });
+      }
       if (url.includes("/v1/sync/pull")) {
         return new Response(JSON.stringify(emptyDelta), { status: 200 });
       }
@@ -244,6 +258,11 @@ describe("@almetia/mobile failed outbox inspection and recovery", () => {
       authToken: "jwt-a",
       nowIso: "2026-11-30T10:06:00.000Z",
       fetchFn: async (url) => {
+        if (url.endsWith("/v1/space/me")) {
+          return new Response(JSON.stringify({ id: "space-a" }), {
+            status: 200,
+          });
+        }
         if (url.includes("/v1/sync/pull")) {
           return new Response("upstream failure", { status: 500 });
         }
@@ -256,7 +275,12 @@ describe("@almetia/mobile failed outbox inspection and recovery", () => {
       apiBaseUrl: "http://api.local",
       authToken: "jwt-a",
       nowIso: "2026-11-30T10:10:00.000Z",
-      fetchFn: async (_url, init) => {
+      fetchFn: async (url, init) => {
+        if (url.endsWith("/v1/space/me")) {
+          return new Response(JSON.stringify({ id: "space-a" }), {
+            status: 200,
+          });
+        }
         const parsed =
           typeof init?.body === "string"
             ? ReviewBodySchema.parse(JSON.parse(init.body))

@@ -11,18 +11,13 @@ import {
 import { FailedSyncBanner } from "@/components/FailedSyncBanner";
 import { useMobileAuth } from "@/lib/auth/auth-context";
 import {
-  DEFAULT_MOBILE_API_URL,
-  getMobileAccessToken,
-} from "@/lib/auth/supabase";
-import {
   discardFailedOutboxEntry,
   type FailedOutboxEntry,
   listFailedOutboxEntries,
   retryFailedOutboxEntry,
 } from "@/lib/failed-outbox";
 import { getMobileSpaceStore } from "@/lib/local-db";
-import { syncMobileSpace } from "@/lib/mobile-sync";
-import { dailyRecallWidget } from "../../widgets/daily-recall";
+import { syncActiveMobileSpace } from "@/lib/sync-active-space";
 
 interface LocalDocRow {
   readonly id: string;
@@ -50,16 +45,9 @@ export default function LibraryScreen() {
   }, []);
 
   const syncIfSignedIn = useCallback(async () => {
-    const token = await getMobileAccessToken();
-    if (token.length === 0) return;
-    const result = await syncMobileSpace({
-      store: getMobileSpaceStore(),
-      apiBaseUrl: DEFAULT_MOBILE_API_URL,
-      authToken: token,
-    });
-    dailyRecallWidget.updateSnapshot(result.widgetProps);
-    if (result.requiresSignIn) {
-      setSyncError("Sign in to sync queued changes.");
+    const result = await syncActiveMobileSpace();
+    if (result?.requiresSignIn) {
+      setSyncError("Sign in to sync your Space.");
     }
   }, []);
 
@@ -118,8 +106,10 @@ export default function LibraryScreen() {
   useEffect(() => {
     if (userEmail !== null) {
       void handleRefresh();
+    } else {
+      reload();
     }
-  }, [userEmail, handleRefresh]);
+  }, [userEmail, handleRefresh, reload]);
 
   return (
     <View style={styles.container}>

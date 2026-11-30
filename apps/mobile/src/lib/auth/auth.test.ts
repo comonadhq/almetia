@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { createLocalSpaceStore, openAutoSqlite } from "@almetia/sqlite-sync";
+import type { Session } from "@supabase/supabase-js";
 import {
   createChunkedSecureStorage,
   normalizeMobileEmail,
@@ -7,7 +8,12 @@ import {
   sanitizeMobileOtpCode,
   type SecureStoreBackend,
 } from "./secure-storage";
-import { performMobileSignOut, performMobileSpaceSwitch } from "./sign-out";
+import {
+  createAuthStateChangeHandler,
+  performMobileLocalWipe,
+  performMobileSignOut,
+  performMobileSpaceSwitch,
+} from "./sign-out";
 
 function createLimitEnforcingBackend(maxBytes = 2048): {
   readonly backend: SecureStoreBackend;
@@ -384,6 +390,115 @@ describe("@almetia/mobile auth storage and callback helpers", () => {
     expect(map.size).toBe(0);
     expect(deletedFileCount).toBe(2);
     expect(unregisteredCount).toBe(2);
+    expect(store.getTableRowCounts()).toEqual({
+      documents: 0,
+      documentSnapshots: 0,
+      highlights: 0,
+      recallCards: 0,
+      notes: 0,
+      syncMeta: 0,
+      syncOutbox: 0,
+    });
+
+    store.close();
+  });
+
+  test("wipes local Space data on remote SIGNED_OUT event without recursing or colliding with in-flight sign-out", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceId("space-a");
+    store.applyDelta({
+      cursorXid: 22,
+      cursorSeq: 3,
+      nextCursor: { xid: 22, seq: 3 },
+      hasMore: false,
+      documents: [
+        {
+          id: "doc-remote-signout",
+          spaceId: "space-a",
+          kind: "web",
+          title: "Remote Signout Doc",
+          author: null,
+          canonicalUrl: null,
+          readingStatus: "inbox",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 3,
+          syncXid: 22,
+          updatedAt: "2026-11-30T00:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+    });
+    store.enqueueOutbox(
+      "outbox-remote-signout",
+      "save_url",
+      { url: "https://almetia.com/stale" },
+      { spaceId: "space-a" },
+    );
+
+    const { backend, map } = createLimitEnforcingBackend(2048);
+    const storage = createChunkedSecureStorage(backend);
+    await storage.setItem("sb-almetia-auth-token", '{"access_token":"jwt-a"}');
+
+    let signOutInFlight = true;
+    let deletedFileCount = 0;
+    let unregisteredCount = 0;
+    const seenSessionTokens: (string | null)[] = [];
+    const refreshedSession: Session = {
+      access_token: "jwt-a-refreshed",
+      refresh_token: "refresh-a",
+      expires_in: 3600,
+      token_type: "bearer",
+      user: {
+        id: "user-a",
+        app_metadata: {},
+        user_metadata: {},
+        aud: "authenticated",
+        created_at: "2026-11-30T00:00:00.000Z",
+        email: "user-a@almetia.test",
+      },
+    };
+
+    const handleAuthChange = createAuthStateChangeHandler({
+      onSessionChange: (nextSession) => {
+        seenSessionTokens.push(nextSession?.access_token ?? null);
+      },
+      isSignOutInFlight: () => signOutInFlight,
+      wipeLocalData: () =>
+        performMobileLocalWipe({
+          store,
+          storage,
+          deleteLocalDatabaseFile: () => {
+            deletedFileCount += 1;
+          },
+          unregisterBackgroundSync: async () => {
+            unregisteredCount += 1;
+          },
+        }),
+    });
+
+    await handleAuthChange("SIGNED_OUT", null);
+    expect(seenSessionTokens).toEqual([null]);
+    expect(deletedFileCount).toBe(0);
+    expect(store.listDocuments().length).toBe(1);
+
+    signOutInFlight = false;
+    await handleAuthChange("TOKEN_REFRESHED", refreshedSession);
+    expect(seenSessionTokens).toEqual([null, "jwt-a-refreshed"]);
+    expect(deletedFileCount).toBe(0);
+
+    await handleAuthChange("SIGNED_OUT", null);
+    expect(seenSessionTokens).toEqual([null, "jwt-a-refreshed", null]);
+    expect(deletedFileCount).toBe(1);
+    expect(unregisteredCount).toBe(1);
+    expect(map.size).toBe(0);
     expect(store.getTableRowCounts()).toEqual({
       documents: 0,
       documentSnapshots: 0,
