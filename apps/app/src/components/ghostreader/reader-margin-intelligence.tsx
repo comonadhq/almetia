@@ -160,16 +160,30 @@ export function ReaderMarginIntelligence({
             <Card key={item.highlightId}>
               <CardContent className="space-y-2 pt-3.5">
                 <div className="flex items-center justify-between gap-2">
-                  <Link
-                    href={`/documents/${item.documentId}`}
-                    className="inline-flex min-w-0 items-center gap-1.5 text-xs font-medium text-accent hover:underline"
-                  >
-                    <BookOpen
-                      className="size-3.5 shrink-0"
-                      aria-hidden="true"
-                    />
-                    <span className="truncate">{item.documentTitle}</span>
-                  </Link>
+                  {item.documentId !== null ? (
+                    <Link
+                      href={`/documents/${item.documentId}`}
+                      className="inline-flex min-w-0 items-center gap-1.5 text-xs font-medium text-accent hover:underline"
+                    >
+                      <BookOpen
+                        className="size-3.5 shrink-0"
+                        aria-hidden="true"
+                      />
+                      <span className="truncate">
+                        {item.documentTitle ?? "Untitled Document"}
+                      </span>
+                    </Link>
+                  ) : (
+                    <span className="inline-flex min-w-0 items-center gap-1.5 text-xs font-medium text-foreground">
+                      <BookOpen
+                        className="size-3.5 shrink-0 text-muted-foreground"
+                        aria-hidden="true"
+                      />
+                      <span className="truncate">
+                        {item.documentTitle ?? "Standalone Highlight"}
+                      </span>
+                    </span>
+                  )}
                   {item.sourceKind ? (
                     <Badge variant="outline" className="text-[10px]">
                       {item.sourceKind}

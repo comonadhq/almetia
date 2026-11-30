@@ -32,6 +32,8 @@ import {
 } from "@almetia/runtime";
 import {
   BrainStateSchema,
+  HighlightAnchorSchema,
+  HighlightProvenanceSchema,
   KnowledgeRelationSchema,
   ProjectCreateInputSchema,
   ProjectIdInputSchema,
@@ -40,6 +42,8 @@ import {
   ProjectUpdateInputSchema,
   RecallReviewInputSchema,
   SaveUrlInputSchema,
+  StandaloneHighlightCreateInputSchema,
+  StandaloneHighlightUpdateInputSchema,
   TriageStateSchema,
 } from "@almetia/schemas";
 import { TRPCError } from "@trpc/server";
@@ -50,9 +54,13 @@ import { ALL_SCOPES, principalHasScope, sha256Hex } from "../auth/jwks";
 import {
   askGhostreaderWithAi,
   createHighlightAndIndex,
+  createStandaloneHighlight,
+  deleteDocumentConvertingHighlights,
   embedQueryText,
   getDailyRecallQueue,
+  type StandaloneHighlightOutcome,
   submitRecallReview,
+  updateStandaloneHighlight,
   upgradeHighlightToActiveCard,
   upsertEvergreenNote,
 } from "../services/brain";
@@ -75,7 +83,7 @@ import {
   updateProject,
 } from "../services/projects";
 import { pullSpaceDelta } from "../services/sync";
-import { createTRPCRouter, scopedProcedure } from "./init";
+import { createTRPCRouter, scopedProcedure, TargetConflictCause } from "./init";
 
 async function resetFailedDocumentToPending(
   tx: AlmetiaDb,
@@ -249,6 +257,10 @@ const TriageDocumentInputSchema = z.strictObject({
   brainStatus: BrainStateSchema.optional(),
 });
 
+const DeleteDocumentInputSchema = z.strictObject({
+  documentId: z.uuid(),
+});
+
 const ImportReadwiseInputSchema = z.strictObject({
   format: z.enum(["v2_json", "csv", "reader_v3"]),
   payload: z.unknown(),
@@ -279,12 +291,41 @@ const CreateHighlightInputSchema = z.strictObject({
   locationStart: z.string().max(128).nullable().optional(),
   locationEnd: z.string().max(128).nullable().optional(),
   chapter: z.string().max(256).nullable().optional(),
+  anchor: HighlightAnchorSchema.nullable().optional(),
 });
 
 const ListHighlightsInputSchema = z.strictObject({
   documentId: z.uuid().optional(),
+  origin: z.enum(["document", "standalone"]).optional(),
+  provenance: HighlightProvenanceSchema.optional(),
   limit: z.coerce.number().int().min(1).max(100).default(50),
 });
+
+function unwrapStandaloneHighlightOutcome<T>(
+  outcome: StandaloneHighlightOutcome<T>,
+): T {
+  switch (outcome.kind) {
+    case "ok":
+      return outcome.value;
+    case "not_found":
+      throw new TRPCError({ code: "NOT_FOUND", message: outcome.message });
+    case "bad_request":
+      throw new TRPCError({ code: "BAD_REQUEST", message: outcome.message });
+    case "conflict":
+      throw new TRPCError({
+        code: "CONFLICT",
+        message: outcome.message,
+        cause: new TargetConflictCause(
+          outcome.existingHighlightId,
+          outcome.message,
+        ),
+      });
+    default: {
+      const exhaustive: never = outcome;
+      return exhaustive;
+    }
+  }
+}
 
 const UpsertNoteInputSchema = z.strictObject({
   title: z.string().min(1).max(300),
@@ -781,6 +822,7 @@ export const appRouter = createTRPCRouter({
                     note: highlights.note,
                     color: highlights.color,
                     locationStart: highlights.locationStart,
+                    anchor: highlights.anchor,
                     isFavorite: highlights.isFavorite,
                     createdAt: highlights.createdAt,
                   })
@@ -821,10 +863,21 @@ export const appRouter = createTRPCRouter({
                           extractedWith: latestSnap.extractedWith,
                           capturedAt: latestSnap.capturedAt.toISOString(),
                         },
-                  highlights: hlRows.map((h) => ({
-                    ...h,
-                    createdAt: h.createdAt.toISOString(),
-                  })),
+                  highlights: hlRows.map((h) => {
+                    const parsedAnchor = HighlightAnchorSchema.safeParse(
+                      h.anchor,
+                    );
+                    return {
+                      id: h.id,
+                      text: h.text,
+                      note: h.note,
+                      color: h.color,
+                      locationStart: h.locationStart,
+                      anchor: parsedAnchor.success ? parsedAnchor.data : null,
+                      isFavorite: h.isFavorite,
+                      createdAt: h.createdAt.toISOString(),
+                    };
+                  }),
                 };
               }),
           ),
@@ -1263,6 +1316,51 @@ export const appRouter = createTRPCRouter({
         }
         return result.value;
       }),
+
+    delete: scopedProcedure("documents:write")
+      .meta({
+        rest: { method: "DELETE", path: "/documents" },
+        mcp: {
+          tool: "documents_delete",
+          title: "Delete a Document and convert its Highlights",
+          description:
+            "Soft-deletes a Document and converts its active Highlights into verified Standalone Highlights while preserving notes and Recall Cards.",
+          readOnly: false,
+        },
+        scope: "documents:write",
+        inputSchema: DeleteDocumentInputSchema,
+      })
+      .input(DeleteDocumentInputSchema)
+      .mutation(async ({ ctx, input }) => {
+        const layer = makeSpaceDbLayer(ctx.spaceDb);
+        const result = await runDomainEffect(
+          withSpaceTxEffect(
+            { userId: ctx.principal.userId, role: "authenticated" },
+            (tx) =>
+              Effect.promise(() =>
+                deleteDocumentConvertingHighlights(
+                  tx,
+                  ctx.principal.spaceId,
+                  input.documentId,
+                ),
+              ),
+          ),
+          layer,
+        );
+        if (!result.ok) {
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Document deletion failed",
+          });
+        }
+        if (result.value === null) {
+          throw new TRPCError({
+            code: "NOT_FOUND",
+            message: "Document not found",
+          });
+        }
+        return result.value;
+      }),
   }),
 
   ingestion: createTRPCRouter({
@@ -1560,13 +1658,94 @@ export const appRouter = createTRPCRouter({
             message: "Highlight creation failed",
           });
         }
-        if (result.value === null) {
+        switch (result.value.kind) {
+          case "ok":
+            return result.value.value;
+          case "not_found":
+            throw new TRPCError({
+              code: "NOT_FOUND",
+              message: result.value.message,
+            });
+          case "invalid_anchor":
+            throw new TRPCError({
+              code: "BAD_REQUEST",
+              message: result.value.message,
+            });
+          default: {
+            const exhaustive: never = result.value;
+            return exhaustive;
+          }
+        }
+      }),
+
+    createStandalone: scopedProcedure("highlights:write")
+      .meta({
+        rest: { method: "POST", path: "/highlights/standalone" },
+        mcp: {
+          tool: "highlights_create_standalone",
+          title: "Create a Standalone Highlight",
+          description:
+            "Saves a Standalone Highlight with provenance and optional attribution without requiring a Document.",
+          readOnly: false,
+        },
+        scope: "highlights:write",
+        inputSchema: StandaloneHighlightCreateInputSchema,
+      })
+      .input(StandaloneHighlightCreateInputSchema)
+      .mutation(async ({ ctx, input }) => {
+        const layer = makeSpaceDbLayer(ctx.spaceDb);
+        const result = await runDomainEffect(
+          withSpaceTxEffect(
+            { userId: ctx.principal.userId, role: "authenticated" },
+            (tx) =>
+              Effect.promise(() =>
+                createStandaloneHighlight(tx, ctx.principal.spaceId, input),
+              ),
+          ),
+          layer,
+        );
+        if (!result.ok) {
           throw new TRPCError({
-            code: "NOT_FOUND",
-            message: "Document not found",
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Standalone Highlight creation failed",
           });
         }
-        return result.value;
+        return unwrapStandaloneHighlightOutcome(result.value);
+      }),
+
+    updateStandalone: scopedProcedure("highlights:write")
+      .meta({
+        rest: { method: "PATCH", path: "/highlights/standalone" },
+        mcp: {
+          tool: "highlights_update_standalone",
+          title: "Update a Standalone Highlight",
+          description:
+            "Updates a Standalone Highlight's text, note, color, provenance, or attribution.",
+          readOnly: false,
+        },
+        scope: "highlights:write",
+        inputSchema: StandaloneHighlightUpdateInputSchema,
+      })
+      .input(StandaloneHighlightUpdateInputSchema)
+      .mutation(async ({ ctx, input }) => {
+        const layer = makeSpaceDbLayer(ctx.spaceDb);
+        const result = await runDomainEffect(
+          withSpaceTxEffect(
+            { userId: ctx.principal.userId, role: "authenticated" },
+            (tx) =>
+              Effect.promise(() =>
+                updateStandaloneHighlight(tx, ctx.principal.spaceId, input),
+              ),
+          ),
+          layer,
+        );
+        if (!result.ok) {
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Standalone Highlight update failed",
+          });
+        }
+        return unwrapStandaloneHighlightOutcome(result.value);
       }),
 
     list: scopedProcedure("highlights:read")
@@ -1576,7 +1755,7 @@ export const appRouter = createTRPCRouter({
           tool: "highlights_list",
           title: "List Highlights",
           description:
-            "Lists Highlights in the active Space, optionally filtered by documentId.",
+            "Lists Highlights in the active Space, optionally filtered by documentId, origin, or provenance.",
           readOnly: true,
         },
         scope: "highlights:read",
@@ -1597,6 +1776,14 @@ export const appRouter = createTRPCRouter({
                 if (input.documentId !== undefined) {
                   conditions.push(eq(highlights.documentId, input.documentId));
                 }
+                if (input.origin === "standalone") {
+                  conditions.push(isNull(highlights.documentId));
+                } else if (input.origin === "document") {
+                  conditions.push(isNotNull(highlights.documentId));
+                }
+                if (input.provenance !== undefined) {
+                  conditions.push(eq(highlights.provenance, input.provenance));
+                }
                 return tx
                   .select({
                     id: highlights.id,
@@ -1605,6 +1792,13 @@ export const appRouter = createTRPCRouter({
                     note: highlights.note,
                     color: highlights.color,
                     locationStart: highlights.locationStart,
+                    provenance: highlights.provenance,
+                    attributedTo: highlights.attributedTo,
+                    attributedWork: highlights.attributedWork,
+                    attributedUrl: highlights.attributedUrl,
+                    attributedLocator: highlights.attributedLocator,
+                    convertedFromDocumentId: highlights.convertedFromDocumentId,
+                    anchor: highlights.anchor,
                     isFavorite: highlights.isFavorite,
                     createdAt: highlights.createdAt,
                   })
@@ -1623,10 +1817,31 @@ export const appRouter = createTRPCRouter({
           });
         }
         return {
-          highlights: result.value.map((row) => ({
-            ...row,
-            createdAt: row.createdAt.toISOString(),
-          })),
+          highlights: result.value.map((row) => {
+            const parsedProvenance = HighlightProvenanceSchema.safeParse(
+              row.provenance,
+            );
+            const parsedAnchor = HighlightAnchorSchema.safeParse(row.anchor);
+            return {
+              id: row.id,
+              documentId: row.documentId,
+              text: row.text,
+              note: row.note,
+              color: row.color,
+              locationStart: row.locationStart,
+              provenance: parsedProvenance.success
+                ? parsedProvenance.data
+                : null,
+              attributedTo: row.attributedTo,
+              attributedWork: row.attributedWork,
+              attributedUrl: row.attributedUrl,
+              attributedLocator: row.attributedLocator,
+              convertedFromDocumentId: row.convertedFromDocumentId,
+              anchor: parsedAnchor.success ? parsedAnchor.data : null,
+              isFavorite: row.isFavorite,
+              createdAt: row.createdAt.toISOString(),
+            };
+          }),
         };
       }),
   }),
@@ -2140,7 +2355,7 @@ export const appRouter = createTRPCRouter({
           if (relatedRes.ok) {
             relatedHighlights = relatedRes.value.map((item) => ({
               highlightId: item.highlightId,
-              sourceTitle: item.documentTitle,
+              sourceTitle: item.documentTitle ?? "Standalone Highlight",
               sourceKind: item.sourceKind,
               text: item.text,
               note: item.note,

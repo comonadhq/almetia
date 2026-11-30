@@ -216,6 +216,7 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       "/documents/save-url",
       "/documents/triage",
       "/highlights",
+      "/highlights/standalone",
       "/ingestion/apple-books",
       "/ingestion/kindle-clippings",
       "/ingestion/kindle-cloud",

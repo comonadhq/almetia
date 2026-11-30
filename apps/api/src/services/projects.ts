@@ -940,6 +940,8 @@ export async function getProjectDetail(
           .select({
             id: highlights.id,
             documentId: highlights.documentId,
+            attributedWork: highlights.attributedWork,
+            attributedTo: highlights.attributedTo,
             text: highlights.text,
             note: highlights.note,
             color: highlights.color,
@@ -962,7 +964,7 @@ export async function getProjectDetail(
     new Set(
       candidateHighlights
         .map((h) => h.documentId)
-        .filter((id) => !docTitleById.has(id)),
+        .filter((id): id is string => id !== null && !docTitleById.has(id)),
     ),
   );
   if (missingDocIds.length > 0) {
@@ -1012,7 +1014,10 @@ export async function getProjectDetail(
     detailHighlights.push({
       id: row.id,
       documentId: row.documentId,
-      documentTitle: docTitleById.get(row.documentId) ?? null,
+      documentTitle:
+        row.documentId !== null
+          ? (docTitleById.get(row.documentId) ?? null)
+          : (row.attributedWork ?? row.attributedTo ?? null),
       text: row.text,
       note: row.note,
       color: row.color,
