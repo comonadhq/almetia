@@ -1,9 +1,15 @@
 import { describe, expect, test } from "bun:test";
-import { Effect, Layer } from "effect";
+import http from "node:http";
+import net from "node:net";
+import { Cause, Effect, Exit, Layer, Option } from "effect";
 import { chunkMarkdown } from "./chunker";
 import {
   canonicalizeUrl,
   extractUrl,
+  fetchGuarded,
+  fetchPage,
+  guardTarget,
+  makeGuardedWebFetchLayer,
   rewriteMarkdownImageUrls,
   WebFetchService,
 } from "./extract";
@@ -87,5 +93,230 @@ describe("@almetia/domain-ingestion", () => {
     expect(fallbackCalled).toBe(1);
     expect(doc.extractedWith).toBe("defuddle_playwright");
     expect(doc.wordCount).toBeGreaterThan(25);
+  });
+
+  test("guardTarget refuses non-HTTP schemes, blocked IPv4/IPv6 ranges, and multi-answer DNS [control:blocked-targets]", async () => {
+    const blockedUrls = [
+      "file:///etc/passwd",
+      "ftp://example.com/archive.zip",
+      "gopher://example.com/1",
+      "javascript:alert(1)",
+      "http://localhost/admin",
+      "http://sub.localhost/admin",
+      "http://127.0.0.1/secret",
+      "http://127.255.255.254/secret",
+      "http://10.0.0.1/internal",
+      "http://172.16.0.1/internal",
+      "http://172.31.255.254/internal",
+      "http://192.168.1.1/router",
+      "http://169.254.169.254/latest/meta-data",
+      "http://100.64.0.1/cgnat",
+      "http://100.127.255.254/cgnat",
+      "http://0.0.0.0/",
+      "http://[::1]/",
+      "http://[::]/",
+      "http://[fc00::1]/",
+      "http://[fd12:3456::1]/",
+      "http://[fe80::1]/",
+      "http://[::ffff:127.0.0.1]/",
+      "http://[::ffff:169.254.169.254]/",
+      "http://[::ffff:93.184.216.34]/",
+    ];
+
+    const layer = makeGuardedWebFetchLayer({
+      lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+    });
+
+    for (const target of blockedUrls) {
+      const exit = await Effect.runPromiseExit(
+        Effect.provide(guardTarget(target), layer),
+      );
+      expect(Exit.isFailure(exit)).toBe(true);
+      if (Exit.isFailure(exit)) {
+        const err = Option.getOrUndefined(Cause.failureOption(exit.cause));
+        expect(err?.code).toBe("blocked_target");
+      }
+    }
+
+    const multiAnswerLayer = makeGuardedWebFetchLayer({
+      lookup: async () => [
+        { address: "93.184.216.34", family: 4 },
+        { address: "127.0.0.1", family: 4 },
+      ],
+    });
+    const multiExit = await Effect.runPromiseExit(
+      Effect.provide(
+        guardTarget("https://dual.example/page"),
+        multiAnswerLayer,
+      ),
+    );
+    expect(Exit.isFailure(multiExit)).toBe(true);
+    if (Exit.isFailure(multiExit)) {
+      const err = Option.getOrUndefined(Cause.failureOption(multiExit.cause));
+      expect(err?.code).toBe("blocked_target");
+    }
+
+    const allowedExit = await Effect.runPromiseExit(
+      Effect.provide(guardTarget("https://public.example/essay"), layer),
+    );
+    expect(Exit.isSuccess(allowedExit)).toBe(true);
+  });
+
+  test("fetchGuarded pins resolved IP, blocks DNS rebinding to loopback, enforces 5 redirects and 5 MB limit", async () => {
+    const secretHits: string[] = [];
+    const server = http.createServer((req, res) => {
+      const urlPath = req.url ?? "/";
+      if (urlPath === "/ok") {
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+        res.end("<html><body><p>Pinned fetch ok</p></body></html>");
+        return;
+      }
+      if (urlPath === "/redirect-to-loopback") {
+        res.writeHead(302, { location: `http://127.0.0.1:${port}/secret` });
+        res.end();
+        return;
+      }
+      if (urlPath === "/secret") {
+        secretHits.push(urlPath);
+        res.writeHead(200, { "content-type": "text/plain" });
+        res.end("TOP SECRET");
+        return;
+      }
+      if (urlPath.startsWith("/hop/")) {
+        const hop = Number(urlPath.slice("/hop/".length));
+        if (hop < 6) {
+          res.writeHead(302, { location: `/hop/${hop + 1}` });
+          res.end();
+          return;
+        }
+        res.writeHead(200, { "content-type": "text/html" });
+        res.end("<p>Reached hop 6</p>");
+        return;
+      }
+      if (urlPath === "/oversized") {
+        res.writeHead(200, { "content-type": "text/html" });
+        const chunk = Buffer.alloc(1024 * 1024, 0x61);
+        for (let i = 0; i < 6; i += 1) {
+          res.write(chunk);
+        }
+        res.end();
+        return;
+      }
+      res.writeHead(404);
+      res.end("Not found");
+    });
+
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", resolve),
+    );
+    const addr = server.address();
+    const port = typeof addr === "object" && addr !== null ? addr.port : 0;
+
+    try {
+      const pinnedTargets: string[] = [];
+      const fixtureLayer = makeGuardedWebFetchLayer({
+        lookup: async (hostname) => {
+          if (hostname === "fixtures.example") {
+            return [{ address: "93.184.216.34", family: 4 }];
+          }
+          return [{ address: "127.0.0.1", family: 4 }];
+        },
+        createConnection: (target) => {
+          pinnedTargets.push(`${target.address}:${target.port}`);
+          return net.connect({ host: "127.0.0.1", port });
+        },
+      });
+
+      const okBody = await Effect.runPromise(
+        Effect.provide(
+          fetchGuarded(`http://fixtures.example:${port}/ok`),
+          fixtureLayer,
+        ),
+      );
+      expect(okBody).toContain("Pinned fetch ok");
+      expect(pinnedTargets).toEqual([`93.184.216.34:${port}`]);
+
+      const redirectBlocked = await Effect.runPromiseExit(
+        Effect.provide(
+          fetchPage(`http://fixtures.example:${port}/redirect-to-loopback`),
+          fixtureLayer,
+        ),
+      );
+      expect(Exit.isFailure(redirectBlocked)).toBe(true);
+      if (Exit.isFailure(redirectBlocked)) {
+        const err = Option.getOrUndefined(
+          Cause.failureOption(redirectBlocked.cause),
+        );
+        expect(err?.code).toBe("blocked_target");
+      }
+      expect(secretHits).toEqual([]);
+
+      const okFiveHops = await Effect.runPromise(
+        Effect.provide(
+          fetchPage(`http://fixtures.example:${port}/hop/1`),
+          fixtureLayer,
+        ),
+      );
+      expect(okFiveHops).toContain("Reached hop 6");
+
+      const tooManyRedirects = await Effect.runPromiseExit(
+        Effect.provide(
+          fetchPage(`http://fixtures.example:${port}/hop/0`),
+          fixtureLayer,
+        ),
+      );
+      expect(Exit.isFailure(tooManyRedirects)).toBe(true);
+      if (Exit.isFailure(tooManyRedirects)) {
+        const err = Option.getOrUndefined(
+          Cause.failureOption(tooManyRedirects.cause),
+        );
+        expect(err?.code).toBe("too_many_redirects");
+      }
+
+      const oversized = await Effect.runPromiseExit(
+        Effect.provide(
+          fetchPage(`http://fixtures.example:${port}/oversized`),
+          fixtureLayer,
+        ),
+      );
+      expect(Exit.isFailure(oversized)).toBe(true);
+      if (Exit.isFailure(oversized)) {
+        const err = Option.getOrUndefined(Cause.failureOption(oversized.cause));
+        expect(err?.code).toBe("body_too_large");
+      }
+
+      let dnsCalls = 0;
+      let rebindSocketOpened = 0;
+      const rebindLayer = makeGuardedWebFetchLayer({
+        lookup: async () => {
+          dnsCalls += 1;
+          if (dnsCalls === 1) {
+            return [{ address: "93.184.216.34", family: 4 }];
+          }
+          return [{ address: "127.0.0.1", family: 4 }];
+        },
+        createConnection: () => {
+          rebindSocketOpened += 1;
+          return net.connect({ host: "127.0.0.1", port });
+        },
+      });
+      const rebindExit = await Effect.runPromiseExit(
+        Effect.provide(
+          fetchGuarded(`http://rebind.example:${port}/secret`),
+          rebindLayer,
+        ),
+      );
+      expect(Exit.isFailure(rebindExit)).toBe(true);
+      if (Exit.isFailure(rebindExit)) {
+        const err = Option.getOrUndefined(
+          Cause.failureOption(rebindExit.cause),
+        );
+        expect(err?.code).toBe("blocked_target");
+      }
+      expect(rebindSocketOpened).toBe(0);
+      expect(secretHits).toEqual([]);
+    } finally {
+      server.close();
+    }
   });
 });

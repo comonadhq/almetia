@@ -1,6 +1,80 @@
 import { createHash } from "node:crypto";
+import { lookup as dnsLookup } from "node:dns/promises";
+import http from "node:http";
+import https from "node:https";
+import net from "node:net";
+import type { Duplex } from "node:stream";
+import tls from "node:tls";
 import { Defuddle } from "defuddle/node";
 import { Context, Data, Effect, Layer } from "effect";
+
+export const MAX_FETCH_BODY_BYTES = 5 * 1024 * 1024;
+export const MAX_FETCH_REDIRECTS = 5;
+export const DEFAULT_FETCH_TIMEOUT_MS = 15_000;
+
+export type FetchStatus = "pending" | "fetching" | "ready" | "failed";
+export type DocumentId = string;
+
+export interface CacheUrl {
+  readonly spaceId: string;
+  readonly documentId: DocumentId;
+  readonly url: string;
+}
+
+export type FetchSettled =
+  | {
+      readonly status: "ready";
+      readonly documentId: DocumentId;
+      readonly snapshotId: string;
+    }
+  | {
+      readonly status: "failed";
+      readonly documentId: DocumentId;
+      readonly error: string;
+      readonly attempts: number;
+    };
+
+export type FetchErrorCode =
+  | "blocked_target"
+  | "body_too_large"
+  | "too_many_redirects"
+  | "invalid_redirect"
+  | "http_error"
+  | "network_error"
+  | "extract_error"
+  | "stalled";
+
+export class BlockedTarget extends Data.TaggedError("BlockedTarget")<{
+  readonly url: string;
+  readonly code: "blocked_target";
+  readonly reason: string;
+}> {}
+
+export class FetchFailed extends Data.TaggedError("FetchFailed")<{
+  readonly url: string;
+  readonly code: FetchErrorCode;
+  readonly reason: string;
+  readonly retryable: boolean;
+}> {}
+
+export interface ResolvedAddress {
+  readonly address: string;
+  readonly family: 4 | 6;
+}
+
+export type DnsLookupFn = (
+  hostname: string,
+) => Promise<readonly ResolvedAddress[]>;
+
+export interface PinnedSocketTarget {
+  readonly protocol: "http:" | "https:";
+  readonly hostname: string;
+  readonly port: number;
+  readonly address: string;
+  readonly family: 4 | 6;
+}
+
+export type PinnedSocketConnectFn = (target: PinnedSocketTarget) => Duplex;
 
 const STRIP_QUERY_PARAMS = new Set([
   "fbclid",
@@ -26,16 +100,603 @@ export function canonicalizeUrl(raw: string): string {
     }
   }
   url.searchParams.sort();
-  if (url.pathname.length > 1 && url.pathname.endsWith("/")) {
+  while (url.pathname.length > 1 && url.pathname.endsWith("/")) {
     url.pathname = url.pathname.slice(0, -1);
   }
   return url.toString();
+}
+
+function parseIpv4(raw: string): number | null {
+  const parts = raw.split(".");
+  if (parts.length !== 4) return null;
+  let value = 0;
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    if (part.length > 1 && part.startsWith("0")) return null;
+    const octet = Number(part);
+    if (!Number.isInteger(octet) || octet < 0 || octet > 255) return null;
+    value = ((value << 8) | octet) >>> 0;
+  }
+  return value;
+}
+
+function isBlockedIpv4(ip: number): boolean {
+  const firstOctet = ip >>> 24;
+  if (firstOctet === 0 || firstOctet === 10 || firstOctet === 127) return true;
+  if (firstOctet >= 224) return true;
+  if ((ip & 0xffc0_0000) >>> 0 === 0x6440_0000) return true;
+  if ((ip & 0xfff0_0000) >>> 0 === 0xac10_0000) return true;
+  const firstTwo = ip >>> 16;
+  if (firstTwo === 0xa9fe || firstTwo === 0xc0a8) return true;
+  return false;
+}
+
+function stripIpv6Decorations(raw: string): string {
+  let text = raw.trim().toLowerCase();
+  if (text.startsWith("[") && text.endsWith("]")) {
+    text = text.slice(1, -1);
+  }
+  const zoneIdx = text.indexOf("%");
+  if (zoneIdx >= 0) {
+    text = text.slice(0, zoneIdx);
+  }
+  return text;
+}
+
+function parseHexGroup(part: string): number | null {
+  if (!/^[0-9a-f]{1,4}$/.test(part)) return null;
+  return Number.parseInt(part, 16);
+}
+
+function expandIpv6Part(segment: string): number[] | null {
+  if (segment.length === 0) return [];
+  const rawParts = segment.split(":");
+  const out: number[] = [];
+  for (let idx = 0; idx < rawParts.length; idx += 1) {
+    const part = rawParts[idx];
+    if (part === undefined) return null;
+    if (part.includes(".")) {
+      if (idx !== rawParts.length - 1) return null;
+      const ipv4 = parseIpv4(part);
+      if (ipv4 === null) return null;
+      out.push((ipv4 >>> 16) & 0xffff, ipv4 & 0xffff);
+    } else {
+      const hex = parseHexGroup(part);
+      if (hex === null) return null;
+      out.push(hex);
+    }
+  }
+  return out;
+}
+
+function parseIpv6(raw: string): readonly number[] | null {
+  const text = stripIpv6Decorations(raw);
+  if (!text.includes(":")) return null;
+
+  const halves = text.split("::");
+  if (halves.length > 2) return null;
+
+  if (halves.length === 1) {
+    const groups = expandIpv6Part(text);
+    return groups !== null && groups.length === 8 ? groups : null;
+  }
+
+  const leftRaw = halves[0] ?? "";
+  const rightRaw = halves[1] ?? "";
+  const left = expandIpv6Part(leftRaw);
+  const right = expandIpv6Part(rightRaw);
+  if (left === null || right === null) return null;
+  const missing = 8 - left.length - right.length;
+  if (missing < 1) return null;
+
+  return [...left, ...Array.from({ length: missing }, () => 0), ...right];
+}
+
+function isBlockedIpv6(groups: readonly number[]): boolean {
+  const g0 = groups[0] ?? 0;
+  const g1 = groups[1] ?? 0;
+  const g2 = groups[2] ?? 0;
+  const g3 = groups[3] ?? 0;
+  const g4 = groups[4] ?? 0;
+  const g5 = groups[5] ?? 0;
+  const g6 = groups[6] ?? 0;
+  const g7 = groups[7] ?? 0;
+
+  const firstFiveZero =
+    g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0;
+  if (firstFiveZero && g5 === 0) return true;
+  if (firstFiveZero && g5 === 0xffff) return true;
+  if (
+    g0 === 0x0064 &&
+    g1 === 0xff9b &&
+    g2 === 0 &&
+    g3 === 0 &&
+    g4 === 0 &&
+    g5 === 0
+  ) {
+    const embedded = ((g6 << 16) | g7) >>> 0;
+    return isBlockedIpv4(embedded);
+  }
+  if ((g0 & 0xfe00) === 0xfc00) return true;
+  if ((g0 & 0xffc0) === 0xfe80) return true;
+  if ((g0 & 0xff00) === 0xff00) return true;
+  return false;
+}
+
+export function isBlockedIpAddress(address: string): boolean {
+  const ipv4 = parseIpv4(address.trim());
+  if (ipv4 !== null) {
+    return isBlockedIpv4(ipv4);
+  }
+  const ipv6 = parseIpv6(address);
+  if (ipv6 !== null) {
+    return isBlockedIpv6(ipv6);
+  }
+  return true;
+}
+
+function normalizeBareHostname(rawHostname: string): string {
+  let host = rawHostname.trim().toLowerCase();
+  if (host.startsWith("[") && host.endsWith("]")) {
+    host = host.slice(1, -1);
+  }
+  while (host.endsWith(".")) {
+    host = host.slice(0, -1);
+  }
+  return host;
+}
+
+function isBlockedHostname(hostname: string): boolean {
+  if (hostname.length === 0) return true;
+  return hostname === "localhost" || hostname.endsWith(".localhost");
+}
+
+export async function defaultDnsLookup(
+  hostname: string,
+): Promise<readonly ResolvedAddress[]> {
+  const records = await dnsLookup(hostname, { all: true, verbatim: true });
+  return records.map((entry) => ({
+    address: entry.address,
+    family: entry.family === 6 ? 6 : 4,
+  }));
+}
+
+function defaultPinnedConnect(target: PinnedSocketTarget): Duplex {
+  const socket = net.connect({
+    host: target.address,
+    port: target.port,
+    family: target.family,
+  });
+  if (target.protocol === "https:") {
+    const isIpLiteral = net.isIP(target.hostname) !== 0;
+    return tls.connect({
+      socket,
+      ...(isIpLiteral ? {} : { servername: target.hostname }),
+    });
+  }
+  return socket;
+}
+
+interface CheckedTarget {
+  readonly url: URL;
+  readonly protocol: "http:" | "https:";
+  readonly hostname: string;
+  readonly port: number;
+  readonly address: string;
+  readonly family: 4 | 6;
+}
+
+function parseHttpUrl(rawUrl: string):
+  | {
+      readonly ok: true;
+      readonly url: URL;
+      readonly protocol: "http:" | "https:";
+    }
+  | { readonly ok: false; readonly reason: string } {
+  let url: URL;
+  try {
+    url = new URL(rawUrl.trim());
+  } catch {
+    return { ok: false, reason: "Invalid URL" };
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    return { ok: false, reason: `Blocked scheme: ${url.protocol}` };
+  }
+  return { ok: true, url, protocol: url.protocol };
+}
+
+function resolveTargetSyncCheck(rawUrl: string):
+  | {
+      readonly ok: true;
+      readonly url: URL;
+      readonly protocol: "http:" | "https:";
+      readonly hostname: string;
+      readonly port: number;
+      readonly literal: ResolvedAddress | null;
+    }
+  | { readonly ok: false; readonly reason: string } {
+  const parsed = parseHttpUrl(rawUrl);
+  if (!parsed.ok) return parsed;
+
+  const hostname = normalizeBareHostname(parsed.url.hostname);
+  if (isBlockedHostname(hostname)) {
+    return { ok: false, reason: `Blocked host: ${hostname}` };
+  }
+
+  const port =
+    parsed.url.port.length > 0
+      ? Number(parsed.url.port)
+      : parsed.protocol === "https:"
+        ? 443
+        : 80;
+  if (!Number.isInteger(port) || port < 1 || port > 65_535) {
+    return { ok: false, reason: "Invalid port" };
+  }
+
+  const ipv4 = parseIpv4(hostname);
+  if (ipv4 !== null) {
+    if (isBlockedIpv4(ipv4)) {
+      return { ok: false, reason: `Blocked IPv4 target: ${hostname}` };
+    }
+    return {
+      ok: true,
+      url: parsed.url,
+      protocol: parsed.protocol,
+      hostname,
+      port,
+      literal: { address: hostname, family: 4 },
+    };
+  }
+
+  const ipv6 = parseIpv6(hostname);
+  if (ipv6 !== null) {
+    if (isBlockedIpv6(ipv6)) {
+      return { ok: false, reason: `Blocked IPv6 target: ${hostname}` };
+    }
+    return {
+      ok: true,
+      url: parsed.url,
+      protocol: parsed.protocol,
+      hostname,
+      port,
+      literal: { address: hostname, family: 6 },
+    };
+  }
+
+  return {
+    ok: true,
+    url: parsed.url,
+    protocol: parsed.protocol,
+    hostname,
+    port,
+    literal: null,
+  };
+}
+
+async function resolveAndValidateTarget(
+  rawUrl: string,
+  lookup: DnsLookupFn,
+): Promise<
+  | { readonly ok: true; readonly target: CheckedTarget }
+  | { readonly ok: false; readonly reason: string }
+> {
+  const syncCheck = resolveTargetSyncCheck(rawUrl);
+  if (!syncCheck.ok) return syncCheck;
+
+  if (syncCheck.literal !== null) {
+    return {
+      ok: true,
+      target: {
+        url: syncCheck.url,
+        protocol: syncCheck.protocol,
+        hostname: syncCheck.hostname,
+        port: syncCheck.port,
+        address: syncCheck.literal.address,
+        family: syncCheck.literal.family,
+      },
+    };
+  }
+
+  let addresses: readonly ResolvedAddress[];
+  try {
+    addresses = await lookup(syncCheck.hostname);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "DNS lookup failed";
+    return { ok: false, reason: `DNS lookup failed: ${message}` };
+  }
+
+  if (addresses.length === 0) {
+    return {
+      ok: false,
+      reason: `DNS returned no addresses for ${syncCheck.hostname}`,
+    };
+  }
+
+  for (const record of addresses) {
+    if (isBlockedIpAddress(record.address)) {
+      return {
+        ok: false,
+        reason: `Blocked resolved address: ${record.address}`,
+      };
+    }
+  }
+
+  const first = addresses[0];
+  if (first === undefined) {
+    return { ok: false, reason: "DNS returned no addresses" };
+  }
+
+  return {
+    ok: true,
+    target: {
+      url: syncCheck.url,
+      protocol: syncCheck.protocol,
+      hostname: syncCheck.hostname,
+      port: syncCheck.port,
+      address: first.address,
+      family: first.family,
+    },
+  };
+}
+
+const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308]);
+
+interface SingleHopResult {
+  readonly statusCode: number;
+  readonly location: string | undefined;
+  readonly body: string;
+}
+
+function sendPinnedRequest(
+  target: CheckedTarget,
+  connectFn: PinnedSocketConnectFn,
+  maxBytes: number,
+  timeoutMs: number,
+): Promise<SingleHopResult> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finishError = (error: FetchFailed) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(error);
+    };
+    const finishOk = (result: SingleHopResult) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(result);
+    };
+
+    const requestOptions = {
+      protocol: target.protocol,
+      hostname: target.address,
+      port: target.port,
+      path: `${target.url.pathname}${target.url.search}`,
+      method: "GET",
+      headers: {
+        host: target.url.host,
+        "user-agent": "AlmetiaBot/0.1 (+https://almetia.com)",
+        accept: "text/html,application/xhtml+xml",
+        connection: "close",
+      },
+      createConnection: () =>
+        connectFn({
+          protocol: target.protocol,
+          hostname: target.hostname,
+          port: target.port,
+          address: target.address,
+          family: target.family,
+        }),
+    };
+
+    const handleResponse = (res: http.IncomingMessage) => {
+      const statusCode = res.statusCode ?? 0;
+      const rawLocation = res.headers.location;
+      const location =
+        typeof rawLocation === "string"
+          ? rawLocation
+          : Array.isArray(rawLocation)
+            ? rawLocation[0]
+            : undefined;
+
+      if (REDIRECT_STATUS_CODES.has(statusCode)) {
+        res.destroy();
+        finishOk({ statusCode, location, body: "" });
+        return;
+      }
+
+      if (statusCode < 200 || statusCode >= 300) {
+        res.destroy();
+        finishError(
+          new FetchFailed({
+            url: target.url.toString(),
+            code: "http_error",
+            reason: `HTTP ${String(statusCode)}`,
+            retryable: statusCode >= 500 || statusCode === 429,
+          }),
+        );
+        return;
+      }
+
+      const contentLengthHeader = res.headers["content-length"];
+      if (typeof contentLengthHeader === "string") {
+        const declared = Number(contentLengthHeader);
+        if (Number.isFinite(declared) && declared > maxBytes) {
+          res.destroy();
+          req.destroy();
+          finishError(
+            new FetchFailed({
+              url: target.url.toString(),
+              code: "body_too_large",
+              reason: `Response exceeds ${String(maxBytes)} bytes`,
+              retryable: false,
+            }),
+          );
+          return;
+        }
+      }
+
+      const chunks: Buffer[] = [];
+      let totalBytes = 0;
+
+      res.on("data", (chunk: Buffer | string) => {
+        const buf =
+          typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+        totalBytes += buf.byteLength;
+        if (totalBytes > maxBytes) {
+          res.destroy();
+          req.destroy();
+          finishError(
+            new FetchFailed({
+              url: target.url.toString(),
+              code: "body_too_large",
+              reason: `Response exceeds ${String(maxBytes)} bytes`,
+              retryable: false,
+            }),
+          );
+          return;
+        }
+        chunks.push(buf);
+      });
+
+      res.on("end", () => {
+        finishOk({
+          statusCode,
+          location: undefined,
+          body: Buffer.concat(chunks).toString("utf8"),
+        });
+      });
+
+      res.on("error", (err) => {
+        finishError(
+          new FetchFailed({
+            url: target.url.toString(),
+            code: "network_error",
+            reason: err.message,
+            retryable: true,
+          }),
+        );
+      });
+    };
+
+    const req =
+      target.protocol === "https:"
+        ? https.request(requestOptions, handleResponse)
+        : http.request(requestOptions, handleResponse);
+
+    const timer = setTimeout(() => {
+      req.destroy();
+      finishError(
+        new FetchFailed({
+          url: target.url.toString(),
+          code: "network_error",
+          reason: `Request timed out after ${String(timeoutMs)}ms`,
+          retryable: true,
+        }),
+      );
+    }, timeoutMs);
+
+    req.on("error", (err) => {
+      finishError(
+        new FetchFailed({
+          url: target.url.toString(),
+          code: "network_error",
+          reason: err.message,
+          retryable: true,
+        }),
+      );
+    });
+
+    req.end();
+  });
+}
+
+export interface GuardedFetchOptions {
+  readonly lookup?: DnsLookupFn;
+  readonly createConnection?: PinnedSocketConnectFn;
+  readonly timeoutMs?: number;
+  readonly maxBytes?: number;
+  readonly maxRedirects?: number;
+  readonly renderedFallback?: (url: string) => Promise<string>;
+}
+
+async function fetchGuardedHtml(
+  initialUrl: string,
+  options: GuardedFetchOptions = {},
+): Promise<string> {
+  const lookup = options.lookup ?? defaultDnsLookup;
+  const connectFn = options.createConnection ?? defaultPinnedConnect;
+  const maxBytes = options.maxBytes ?? MAX_FETCH_BODY_BYTES;
+  const maxRedirects = options.maxRedirects ?? MAX_FETCH_REDIRECTS;
+  const timeoutMs = options.timeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS;
+
+  let currentUrl = initialUrl;
+  for (let redirects = 0; redirects <= maxRedirects; redirects += 1) {
+    const validated = await resolveAndValidateTarget(currentUrl, lookup);
+    if (!validated.ok) {
+      throw new FetchFailed({
+        url: currentUrl,
+        code: "blocked_target",
+        reason: validated.reason,
+        retryable: false,
+      });
+    }
+
+    const hop = await sendPinnedRequest(
+      validated.target,
+      connectFn,
+      maxBytes,
+      timeoutMs,
+    );
+
+    if (!REDIRECT_STATUS_CODES.has(hop.statusCode)) {
+      return hop.body;
+    }
+
+    if (redirects >= maxRedirects) {
+      throw new FetchFailed({
+        url: currentUrl,
+        code: "too_many_redirects",
+        reason: `Exceeded ${String(maxRedirects)} redirects`,
+        retryable: false,
+      });
+    }
+
+    if (hop.location === undefined || hop.location.trim().length === 0) {
+      throw new FetchFailed({
+        url: currentUrl,
+        code: "invalid_redirect",
+        reason: "Redirect response missing Location header",
+        retryable: false,
+      });
+    }
+
+    try {
+      currentUrl = new URL(hop.location.trim(), currentUrl).toString();
+    } catch {
+      throw new FetchFailed({
+        url: currentUrl,
+        code: "invalid_redirect",
+        reason: "Redirect Location is not a valid URL",
+        retryable: false,
+      });
+    }
+  }
+
+  throw new FetchFailed({
+    url: currentUrl,
+    code: "too_many_redirects",
+    reason: `Exceeded ${String(maxRedirects)} redirects`,
+    retryable: false,
+  });
 }
 
 export class IngestionError extends Data.TaggedError("IngestionError")<{
   readonly url: string;
   readonly stage: "fetch" | "extract" | "fallback";
   readonly message: string;
+  readonly code?: FetchErrorCode;
 }> {}
 
 export interface ExtractedDocument {
@@ -53,39 +714,98 @@ export interface ExtractedDocument {
 export interface WebFetcher {
   readonly fetchHtml: (url: string) => Promise<string>;
   readonly fetchRenderedHtml?: (url: string) => Promise<string>;
+  readonly lookup?: DnsLookupFn;
+  readonly createConnection?: PinnedSocketConnectFn;
 }
 
 export class WebFetchService extends Context.Tag(
   "@almetia/domain-ingestion/WebFetchService",
 )<WebFetchService, WebFetcher>() {}
 
+export type Web = WebFetchService;
+
+export function makeGuardedWebFetchLayer(
+  options: GuardedFetchOptions = {},
+): Layer.Layer<WebFetchService> {
+  const lookup = options.lookup ?? defaultDnsLookup;
+  const connectFn = options.createConnection ?? defaultPinnedConnect;
+  return Layer.succeed(WebFetchService, {
+    lookup,
+    createConnection: connectFn,
+    fetchHtml: (url: string) =>
+      fetchGuardedHtml(url, {
+        ...options,
+        lookup,
+        createConnection: connectFn,
+      }),
+    ...(options.renderedFallback !== undefined
+      ? { fetchRenderedHtml: options.renderedFallback }
+      : {}),
+  });
+}
+
 export function makeDefaultWebFetchLayer(
   renderedFallback?: (url: string) => Promise<string>,
 ): Layer.Layer<WebFetchService> {
-  return Layer.succeed(WebFetchService, {
-    async fetchHtml(url: string): Promise<string> {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 15_000);
-      try {
-        const resp = await fetch(url, {
-          signal: controller.signal,
-          headers: {
-            "user-agent": "AlmetiaBot/0.1 (+https://almetia.com)",
-            accept: "text/html,application/xhtml+xml",
-          },
-        });
-        if (!resp.ok) {
-          throw new Error(`HTTP ${resp.status}`);
-        }
-        return await resp.text();
-      } finally {
-        clearTimeout(timer);
-      }
-    },
-    ...(renderedFallback !== undefined
-      ? { fetchRenderedHtml: renderedFallback }
-      : {}),
+  return makeGuardedWebFetchLayer(
+    renderedFallback !== undefined ? { renderedFallback } : {},
+  );
+}
+
+export function guardTarget(
+  rawUrl: string,
+): Effect.Effect<string, BlockedTarget, Web> {
+  return Effect.gen(function* () {
+    const web = yield* WebFetchService;
+    const lookup = web.lookup ?? defaultDnsLookup;
+    const result = yield* Effect.promise(() =>
+      resolveAndValidateTarget(rawUrl, lookup),
+    );
+    if (!result.ok) {
+      return yield* Effect.fail(
+        new BlockedTarget({
+          url: rawUrl,
+          code: "blocked_target",
+          reason: result.reason,
+        }),
+      );
+    }
+    return result.target.url.toString();
   });
+}
+
+export function fetchPage(
+  rawUrl: string,
+): Effect.Effect<string, FetchFailed, Web> {
+  return Effect.gen(function* () {
+    const web = yield* WebFetchService;
+    return yield* Effect.tryPromise({
+      try: () => web.fetchHtml(rawUrl),
+      catch: (err) => {
+        if (err instanceof FetchFailed) return err;
+        if (err instanceof BlockedTarget) {
+          return new FetchFailed({
+            url: rawUrl,
+            code: "blocked_target",
+            reason: err.reason,
+            retryable: false,
+          });
+        }
+        return new FetchFailed({
+          url: rawUrl,
+          code: "network_error",
+          reason: err instanceof Error ? err.message : "Failed to fetch URL",
+          retryable: true,
+        });
+      },
+    });
+  });
+}
+
+export function fetchGuarded(
+  rawUrl: string,
+): Effect.Effect<string, BlockedTarget | FetchFailed, Web> {
+  return Effect.flatMap(guardTarget(rawUrl), fetchPage);
 }
 
 const IMAGE_MD_RE = /!\[[^\]]*\]\((https?:\/\/[^)\s]+)\)/g;
@@ -128,6 +848,18 @@ export function extractUrl(
   rawUrl: string,
 ): Effect.Effect<ExtractedDocument, IngestionError, WebFetchService> {
   return Effect.gen(function* () {
+    const syncCheck = resolveTargetSyncCheck(rawUrl);
+    if (!syncCheck.ok) {
+      return yield* Effect.fail(
+        new IngestionError({
+          url: rawUrl,
+          stage: "fetch",
+          message: syncCheck.reason,
+          code: "blocked_target",
+        }),
+      );
+    }
+
     const canonicalUrl = yield* Effect.try({
       try: () => canonicalizeUrl(rawUrl),
       catch: () =>
@@ -135,18 +867,51 @@ export function extractUrl(
           url: rawUrl,
           stage: "fetch",
           message: "Invalid URL",
+          code: "blocked_target",
         }),
     });
 
     const fetcher = yield* WebFetchService;
+    if (fetcher.lookup !== undefined) {
+      yield* guardTarget(canonicalUrl).pipe(
+        Effect.mapError(
+          (err) =>
+            new IngestionError({
+              url: canonicalUrl,
+              stage: "fetch",
+              message: err.reason,
+              code: "blocked_target",
+            }),
+        ),
+      );
+    }
+
     const rawHtml = yield* Effect.tryPromise({
       try: () => fetcher.fetchHtml(canonicalUrl),
-      catch: (err) =>
-        new IngestionError({
+      catch: (err) => {
+        if (err instanceof FetchFailed) {
+          return new IngestionError({
+            url: canonicalUrl,
+            stage: "fetch",
+            message: err.reason,
+            code: err.code,
+          });
+        }
+        if (err instanceof BlockedTarget) {
+          return new IngestionError({
+            url: canonicalUrl,
+            stage: "fetch",
+            message: err.reason,
+            code: "blocked_target",
+          });
+        }
+        return new IngestionError({
           url: canonicalUrl,
           stage: "fetch",
           message: err instanceof Error ? err.message : "Failed to fetch URL",
-        }),
+          code: "network_error",
+        });
+      },
     });
 
     let extracted = yield* Effect.tryPromise({
@@ -157,6 +922,7 @@ export function extractUrl(
           stage: "extract",
           message:
             err instanceof Error ? err.message : "Defuddle extraction failed",
+          code: "extract_error",
         }),
     });
 
@@ -175,6 +941,7 @@ export function extractUrl(
             stage: "fallback",
             message:
               err instanceof Error ? err.message : "Rendered fallback failed",
+            code: "network_error",
           }),
       });
       if (renderedHtml.trim().length > 0) {
@@ -188,6 +955,7 @@ export function extractUrl(
                 err instanceof Error
                   ? err.message
                   : "Fallback extraction failed",
+              code: "extract_error",
             }),
         });
         if (fallbackResult.wordCount > extracted.wordCount) {
