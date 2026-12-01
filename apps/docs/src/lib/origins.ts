@@ -16,3 +16,5 @@ export function safeOrigin(raw: string | undefined, fallback: string): string {
     return fallback;
   }
 }
+
+export const CI_AFFECTED_PROOF = true;
