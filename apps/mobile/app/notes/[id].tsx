@@ -25,8 +25,8 @@ import {
   appendCanonicalLinkToMarkdown,
   commitMobileNoteDraftEdit,
   type MobileNoteLinkCandidate,
-  readVerifiedNoteDetail,
   reconcileMobileNoteEditorAfterSync,
+  reloadVerifiedNoteDetail,
   resolveMobileNoteRouteAfterSync,
   type VerifiedNoteDetailView,
 } from "@/lib/mobile-notes";
@@ -78,6 +78,7 @@ export default function MobileNoteDetailScreen() {
   const skipNextRouteHydrationRef = useRef<string | null>(null);
   const lastHydratedSessionRef = useRef<string | null>(sessionUserId);
   const navigationTokenRef = useRef(0);
+  const trackedDraftSlugRef = useRef<string | null>(null);
 
   const replaceActiveRoute = useCallback(
     (nextRouteId: string) => {
@@ -97,12 +98,21 @@ export default function MobileNoteDetailScreen() {
         overrideRouteId !== undefined
           ? overrideRouteId
           : (activeRouteIdRef.current ?? routeId);
-      const next = readVerifiedNoteDetail({
+      const reloaded = reloadVerifiedNoteDetail({
         routeId: targetRouteId,
+        trackedDraftSlug: trackedDraftSlugRef.current,
         sessionUserId: sessionUserIdRef.current,
         getStore: getMobileSpaceStore,
+        onReplaceRoute: replaceActiveRoute,
       });
+      const next = reloaded.detail;
       setView(next);
+      if (next.note !== null) {
+        trackedDraftSlugRef.current =
+          next.note.noteId === null ? next.note.slug : null;
+      } else if (hydrateFields) {
+        trackedDraftSlugRef.current = null;
+      }
       if (hydrateFields) {
         if (next.note !== null) {
           setTitle(next.note.title);
@@ -115,9 +125,19 @@ export default function MobileNoteDetailScreen() {
         } else {
           hydratedBaseRef.current = { baseSyncSeq: null, baseUpdatedAt: null };
         }
+      } else if (
+        reloaded.replacedRoute &&
+        next.note !== null &&
+        hydratedBaseRef.current.baseSyncSeq === null &&
+        hydratedBaseRef.current.baseUpdatedAt === null
+      ) {
+        hydratedBaseRef.current = {
+          baseSyncSeq: next.note.baseSyncSeq,
+          baseUpdatedAt: next.note.baseUpdatedAt,
+        };
       }
     },
-    [routeId],
+    [replaceActiveRoute, routeId],
   );
 
   useEffect(() => {
@@ -134,6 +154,7 @@ export default function MobileNoteDetailScreen() {
       return;
     }
     skipNextRouteHydrationRef.current = null;
+    trackedDraftSlugRef.current = null;
     navigationTokenRef.current += 1;
     loadDetail(true, routeId);
   }, [loadDetail, routeId, sessionUserId]);
@@ -174,6 +195,8 @@ export default function MobileNoteDetailScreen() {
         setStatusMessage(outcome.message);
         return outcome;
       case "ok":
+        trackedDraftSlugRef.current =
+          outcome.detail.note?.noteId === null ? outcome.draft.slug : null;
         setStatusMessage("Saved offline. Queued for sync.");
         setView(outcome.detail);
         return outcome;

@@ -13,6 +13,7 @@ import {
   readVerifiedNoteDetail,
   readVerifiedNotesView,
   reconcileMobileNoteEditorAfterSync,
+  reloadVerifiedNoteDetail,
   resolveMobileNoteRouteAfterSync,
   saveMobileNoteDraft,
 } from "./mobile-notes";
@@ -753,6 +754,126 @@ describe("mobile offline Evergreen Notes", () => {
     expect(failedSync.statusMessage).toBe(
       "Note has a newer version on the server",
     );
+    store.close();
+  });
+
+  test("reconciles open draft route on foreground Space-view updates and keeps failed drafts editable", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceId(SPACE_ID);
+    store.setActiveSpaceOwner(SPACE_ID, USER_ID);
+    markMobileSpaceVerified({
+      userId: USER_ID,
+      spaceId: SPACE_ID,
+      syncEpoch: getMobileSyncEpoch(),
+      store,
+    });
+
+    const created = saveMobileNoteDraft({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      title: "Foreground Draft",
+      slug: "foreground-draft",
+      bodyMarkdown: "Draft created offline.",
+      createdAtIso: "2026-12-01T12:00:00.000Z",
+    });
+    expect(created.kind).toBe("ok");
+    if (created.kind !== "ok") {
+      throw new Error("Expected ok outcome");
+    }
+
+    const syncedServerId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    await flushOutbox({
+      store,
+      apiBaseUrl: "http://127.0.0.1:3601",
+      authToken: "token-1",
+      spaceId: SPACE_ID,
+      nowIso: "2026-12-01T12:01:00.000Z",
+      fetchFn: async (_url, init) => {
+        const parsed = z
+          .object({
+            ops: z.array(
+              z.object({
+                clientOpId: z.string(),
+                slug: z.string(),
+                title: z.string(),
+                bodyMarkdown: z.string(),
+              }),
+            ),
+          })
+          .parse(JSON.parse(String(init?.body ?? "{}")));
+        return new Response(
+          JSON.stringify({
+            results: parsed.ops.map((op) => ({
+              clientOpId: op.clientOpId,
+              kind: "note.upsert",
+              status: "applied",
+              entityId: syncedServerId,
+              serverRecord: {
+                id: syncedServerId,
+                spaceId: SPACE_ID,
+                title: op.title,
+                slug: op.slug,
+                bodyMarkdown: op.bodyMarkdown,
+                syncSeq: 50,
+                syncXid: 15,
+                updatedAt: "2026-12-01T12:01:00.000Z",
+              },
+            })),
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+
+    const replacedRoutes: string[] = [];
+    const reloaded = reloadVerifiedNoteDetail({
+      routeId: created.routeId,
+      trackedDraftSlug: "foreground-draft",
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      onReplaceRoute: (nextRouteId) => {
+        replacedRoutes.push(nextRouteId);
+      },
+    });
+    expect(reloaded.replacedRoute).toBe(true);
+    expect(reloaded.routeId).toBe(syncedServerId);
+    expect(replacedRoutes).toEqual([syncedServerId]);
+    expect(reloaded.detail.note?.id).toBe(syncedServerId);
+    expect(reloaded.detail.note?.baseSyncSeq).toBe(50);
+
+    const colliding = saveMobileNoteDraft({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      title: "Colliding Foreground Draft",
+      slug: "foreground-draft",
+      bodyMarkdown: "Draft colliding with existing slug.",
+      createdAtIso: "2026-12-01T12:02:00.000Z",
+    });
+    expect(colliding.kind).toBe("ok");
+    if (colliding.kind !== "ok") {
+      throw new Error("Expected ok outcome");
+    }
+    store.markFailed(
+      colliding.draft.clientOpId,
+      "A Note with this slug already exists",
+    );
+
+    const failedReload = reloadVerifiedNoteDetail({
+      routeId: colliding.routeId,
+      trackedDraftSlug: "foreground-draft",
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      onReplaceRoute: (nextRouteId) => {
+        replacedRoutes.push(nextRouteId);
+      },
+    });
+    expect(failedReload.replacedRoute).toBe(false);
+    expect(failedReload.routeId).toBe(colliding.routeId);
+    expect(failedReload.detail.note?.id).toBe(colliding.routeId);
+    expect(failedReload.detail.note?.noteId).toBeNull();
+    expect(replacedRoutes).toEqual([syncedServerId]);
     store.close();
   });
 });
