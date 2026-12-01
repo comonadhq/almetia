@@ -613,4 +613,161 @@ describe("persistImportBatch [control:b16-repeat-import-identity]", () => {
       "User edited text keeping note empty.\n\nNote: Upstream note after text edit",
     );
   });
+
+  test("retains incoming Source external identity when merging ASIN-less books across Sources so later title edits match the same Document", async () => {
+    const clippings = parseKindleClippings(
+      [
+        "The Republic (Plato)",
+        "- Your Highlight on Location 10-14 | Added on Friday, November 2, 2026 9:00:00 AM",
+        "",
+        "The beginning is the most important part of the work.",
+        "==========",
+      ].join("\n"),
+    );
+    const kc = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      (tx) => persistImportBatch(tx, spaceId, clippings),
+    );
+    expect(kc.documentsCreated).toBe(1);
+    expect(kc.highlightsCreated).toBe(1);
+
+    const [initialDoc] = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      (tx) =>
+        tx
+          .select({ id: documents.id })
+          .from(documents)
+          .where(
+            and(
+              eq(documents.spaceId, spaceId),
+              eq(documents.title, "The Republic"),
+              isNull(documents.deletedAt),
+            ),
+          )
+          .limit(1),
+    );
+    expect(initialDoc).toBeDefined();
+    if (initialDoc === undefined) return;
+
+    const rwMerge = parseReadwiseV2Export({
+      results: [
+        {
+          user_book_id: 9601,
+          title: "The Republic",
+          author: "Plato",
+          category: "books",
+          asin: null,
+          highlights: [
+            {
+              id: 96001,
+              text: "Courage is knowing what not to fear.",
+              note: null,
+              location: 50,
+            },
+          ],
+        },
+      ],
+    });
+    const merged = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      (tx) => persistImportBatch(tx, spaceId, rwMerge),
+    );
+    expect(merged.documentsCreated).toBe(0);
+    expect(merged.documentsMatched).toBe(1);
+    expect(merged.highlightsCreated).toBe(1);
+
+    const rwRenamed = parseReadwiseV2Export({
+      results: [
+        {
+          user_book_id: 9601,
+          title: "The Republic: Complete Edition",
+          author: "Plato and Allan Bloom",
+          category: "books",
+          asin: null,
+          highlights: [
+            {
+              id: 96001,
+              text: "Courage is knowing what not to fear.",
+              note: null,
+              location: 50,
+            },
+            {
+              id: 96002,
+              text: "Necessity is the mother of invention.",
+              note: null,
+              location: 90,
+            },
+          ],
+        },
+      ],
+    });
+    const afterRename = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      (tx) => persistImportBatch(tx, spaceId, rwRenamed),
+    );
+    expect(afterRename.documentsCreated).toBe(0);
+    expect(afterRename.documentsMatched).toBe(1);
+    expect(afterRename.highlightsCreated).toBe(1);
+    expect(afterRename.highlightsSkipped).toBe(1);
+
+    const docHighlights = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      (tx) =>
+        tx
+          .select({ id: highlights.id })
+          .from(highlights)
+          .where(
+            and(
+              eq(highlights.spaceId, spaceId),
+              eq(highlights.documentId, initialDoc.id),
+              isNull(highlights.deletedAt),
+            ),
+          ),
+    );
+    expect(docHighlights).toHaveLength(3);
+
+    await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      async (tx) => {
+        await tx
+          .update(documents)
+          .set({ deletedAt: new Date() })
+          .where(eq(documents.id, initialDoc.id));
+      },
+    );
+
+    const rwAfterDelete = parseReadwiseV2Export({
+      results: [
+        {
+          user_book_id: 9601,
+          title: "Republic (Third Title Revision)",
+          author: "Plato",
+          category: "books",
+          asin: null,
+          highlights: [
+            {
+              id: 96003,
+              text: "Should never resurrect soft-deleted Document.",
+              note: null,
+              location: 120,
+            },
+          ],
+        },
+      ],
+    });
+    const skippedDeleted = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      (tx) => persistImportBatch(tx, spaceId, rwAfterDelete),
+    );
+    expect(skippedDeleted.documentsCreated).toBe(0);
+    expect(skippedDeleted.documentsMatched).toBe(1);
+    expect(skippedDeleted.highlightsCreated).toBe(0);
+  });
 });

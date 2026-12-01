@@ -16,7 +16,7 @@ import {
   highlights,
   sources,
 } from "@almetia/db";
-import { and, asc, eq, isNotNull, isNull, ne, sql } from "drizzle-orm";
+import { and, asc, eq, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
 import {
   canonicalizeUrl,
   sanitize,
@@ -176,9 +176,17 @@ export interface PersistImportBatchOptions {
 
 interface MatchedImportDocument {
   readonly id: string;
+  readonly sourceId: string | null;
   readonly asin: string | null;
   readonly externalId: string | null;
   readonly deletedAt: Date | null;
+}
+
+function documentExternalAliasKey(
+  sourceId: string,
+  externalId: string,
+): string {
+  return `${sourceId}:${externalId}`;
 }
 
 interface MatchedImportHighlight {
@@ -247,6 +255,7 @@ async function findExistingImportDocument(
     const byAsin = await tx
       .select({
         id: documents.id,
+        sourceId: documents.sourceId,
         asin: documents.asin,
         externalId: documents.externalId,
         deletedAt: documents.deletedAt,
@@ -267,6 +276,7 @@ async function findExistingImportDocument(
     if (byUrl !== undefined) {
       return {
         id: byUrl.id,
+        sourceId: null,
         asin: byUrl.asin,
         externalId: byUrl.externalId,
         deletedAt: byUrl.deletedAt,
@@ -275,10 +285,17 @@ async function findExistingImportDocument(
   }
 
   if (doc.externalId !== null) {
-    const sameSourceOrder = sql`case when ${documents.sourceId} = ${sourceId}::uuid then 0 else 1 end`;
+    const aliasKey = documentExternalAliasKey(sourceId, doc.externalId);
+    const sameSourceIdentityOrder = sql`case
+      when (${documents.sourceId} = ${sourceId}::uuid and ${documents.externalId} = ${doc.externalId})
+        or ((${documents.metadata}->'importExternalIds'->>${aliasKey}) = 'true')
+      then 0
+      else 1
+    end`;
     const byExt = await tx
       .select({
         id: documents.id,
+        sourceId: documents.sourceId,
         asin: documents.asin,
         externalId: documents.externalId,
         deletedAt: documents.deletedAt,
@@ -287,12 +304,15 @@ async function findExistingImportDocument(
       .where(
         and(
           eq(documents.spaceId, spaceId),
-          eq(documents.externalId, doc.externalId),
+          or(
+            eq(documents.externalId, doc.externalId),
+            sql`(${documents.metadata}->'importExternalIds'->>${aliasKey}) = 'true'`,
+          ),
         ),
       )
       .orderBy(
+        asc(sameSourceIdentityOrder),
         asc(activeFirstOrder),
-        asc(sameSourceOrder),
         asc(documents.createdAt),
       )
       .limit(1);
@@ -306,6 +326,7 @@ async function findExistingImportDocument(
     const bookRows = await tx
       .select({
         id: documents.id,
+        sourceId: documents.sourceId,
         title: documents.title,
         author: documents.author,
         asin: documents.asin,
@@ -321,6 +342,7 @@ async function findExistingImportDocument(
     if (matchedBook !== undefined) {
       return {
         id: matchedBook.id,
+        sourceId: matchedBook.sourceId,
         asin: matchedBook.asin,
         externalId: matchedBook.externalId,
         deletedAt: matchedBook.deletedAt,
@@ -372,6 +394,38 @@ async function tryBackfillDocumentAsin(
       throw error;
     }
   }
+}
+
+async function tryRecordDocumentExternalAlias(
+  tx: AlmetiaDb,
+  spaceId: string,
+  matched: MatchedImportDocument,
+  sourceId: string,
+  externalId: string | null,
+): Promise<void> {
+  if (externalId === null) return;
+  if (matched.sourceId === sourceId && matched.externalId === externalId) {
+    return;
+  }
+  const aliasKey = documentExternalAliasKey(sourceId, externalId);
+  await tx
+    .update(documents)
+    .set({
+      metadata: sql`jsonb_set(
+        coalesce(${documents.metadata}, '{}'::jsonb),
+        '{importExternalIds}',
+        coalesce(${documents.metadata}->'importExternalIds', '{}'::jsonb) || jsonb_build_object(${aliasKey}::text, true),
+        true
+      )`,
+    })
+    .where(
+      and(
+        eq(documents.spaceId, spaceId),
+        eq(documents.id, matched.id),
+        isNull(documents.deletedAt),
+        sql`coalesce(${documents.metadata}->'importExternalIds'->>${aliasKey}, '') <> 'true'`,
+      ),
+    );
 }
 
 async function findExistingImportHighlight(
@@ -488,8 +542,17 @@ export async function persistImportBatch(
       documentId = matched.id;
       documentsMatched += 1;
       isDeletedDocument = matched.deletedAt !== null;
-      if (!isDeletedDocument && matched.asin === null && doc.asin !== null) {
-        await tryBackfillDocumentAsin(tx, spaceId, matched.id, doc.asin);
+      if (!isDeletedDocument) {
+        if (matched.asin === null && doc.asin !== null) {
+          await tryBackfillDocumentAsin(tx, spaceId, matched.id, doc.asin);
+        }
+        await tryRecordDocumentExternalAlias(
+          tx,
+          spaceId,
+          matched,
+          sourceId,
+          doc.externalId,
+        );
       }
     } else {
       const insertedDocs = await tx
@@ -524,6 +587,18 @@ export async function persistImportBatch(
         documentId = raced.id;
         documentsMatched += 1;
         isDeletedDocument = raced.deletedAt !== null;
+        if (!isDeletedDocument) {
+          if (raced.asin === null && doc.asin !== null) {
+            await tryBackfillDocumentAsin(tx, spaceId, raced.id, doc.asin);
+          }
+          await tryRecordDocumentExternalAlias(
+            tx,
+            spaceId,
+            raced,
+            sourceId,
+            doc.externalId,
+          );
+        }
       } else {
         documentId = created.id;
         documentsCreated += 1;
