@@ -3,10 +3,13 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { z } from "zod";
 import {
+  buildWorkflowJobsUrl,
   evaluateCiBudgets,
   loadCiBudgetsConfig,
   normalizeBudgetJobName,
   parseGitHubJobsPayload,
+  parseNextLinkUrl,
+  selectLatestJobAttempts,
 } from "./ci-budgets";
 
 const CHECK_WORKFLOW_PATH = resolve(
@@ -82,19 +85,62 @@ describe("tooling/ci-budgets", () => {
           name: "proof",
           status: "completed",
           conclusion: "success",
+          run_attempt: 1,
           started_at: "2026-12-01T20:00:00Z",
           completed_at: "2026-12-01T20:00:18Z",
         },
+        {
+          name: "build",
+          status: "completed",
+          conclusion: "success",
+          run_attempt: 1,
+          started_at: "2026-12-01T20:00:00Z",
+          completed_at: "2026-12-01T20:03:20Z",
+        },
+        {
+          name: "test-db-shard (1)",
+          status: "completed",
+          conclusion: "failure",
+          run_attempt: 1,
+          started_at: "2026-12-01T20:00:00Z",
+          completed_at: "2026-12-01T20:03:00Z",
+        },
+        {
+          name: "test-db-shard (1)",
+          status: "completed",
+          conclusion: "success",
+          run_attempt: 2,
+          started_at: "2026-12-01T20:05:00Z",
+          completed_at: "2026-12-01T20:06:20Z",
+        },
       ],
     });
-    expect(parsedApi).toEqual([
-      {
-        name: "proof",
-        status: "completed",
-        conclusion: "success",
-        durationSeconds: 18,
-      },
+    const latest = selectLatestJobAttempts(parsedApi);
+    expect(
+      latest.map((j) => [j.name, j.runAttempt, j.durationSeconds]),
+    ).toEqual([
+      ["proof", 1, 18],
+      ["build", 1, 200],
+      ["test-db-shard (1)", 2, 80],
     ]);
+
+    const partialRerunVerdict = evaluateCiBudgets(parsedApi, config);
+    expect(partialRerunVerdict.ok).toBe(false);
+    expect(partialRerunVerdict.violations.map((v) => v.jobName)).toEqual([
+      "build",
+    ]);
+
+    expect(buildWorkflowJobsUrl("vahaah/almetia", "12345")).toContain(
+      "filter=all",
+    );
+    expect(
+      parseNextLinkUrl(
+        '<https://api.github.com/repos/vahaah/almetia/actions/runs/1/jobs?filter=all&page=2>; rel="next", <https://api.github.com/repos/vahaah/almetia/actions/runs/1/jobs?filter=all&page=3>; rel="last"',
+      ),
+    ).toBe(
+      "https://api.github.com/repos/vahaah/almetia/actions/runs/1/jobs?filter=all&page=2",
+    );
+    expect(parseNextLinkUrl(null)).toBeUndefined();
   });
 
   test("[control:ci-budgets-workflow] check workflow wires the budgets job with actions:read permission into the check rollup", () => {

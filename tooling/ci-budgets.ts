@@ -19,6 +19,8 @@ export interface ObservedJobTiming {
   readonly status: string;
   readonly conclusion: string | null;
   readonly durationSeconds: number;
+  readonly runAttempt?: number;
+  readonly startedAtMs?: number;
 }
 
 export interface BudgetCheckRow {
@@ -74,6 +76,41 @@ export function normalizeBudgetJobName(jobName: string): string {
   return jobName.replace(/\s*\([^)]*\)\s*$/, "").trim();
 }
 
+export function selectLatestJobAttempts(
+  observed: readonly ObservedJobTiming[],
+): readonly ObservedJobTiming[] {
+  const latestByName = new Map<string, ObservedJobTiming>();
+  const order: string[] = [];
+
+  for (const job of observed) {
+    const existing = latestByName.get(job.name);
+    if (existing === undefined) {
+      latestByName.set(job.name, job);
+      order.push(job.name);
+      continue;
+    }
+    const existingAttempt = existing.runAttempt ?? 1;
+    const nextAttempt = job.runAttempt ?? 1;
+    const existingStarted = existing.startedAtMs ?? 0;
+    const nextStarted = job.startedAtMs ?? 0;
+    if (
+      nextAttempt > existingAttempt ||
+      (nextAttempt === existingAttempt && nextStarted >= existingStarted)
+    ) {
+      latestByName.set(job.name, job);
+    }
+  }
+
+  const deduped: ObservedJobTiming[] = [];
+  for (const name of order) {
+    const entry = latestByName.get(name);
+    if (entry !== undefined) {
+      deduped.push(entry);
+    }
+  }
+  return deduped;
+}
+
 export function evaluateCiBudgets(
   observed: readonly ObservedJobTiming[],
   config: CiBudgetsConfig,
@@ -82,7 +119,7 @@ export function evaluateCiBudgets(
   const violations: BudgetCheckRow[] = [];
   const skippedJobs: string[] = [];
 
-  for (const job of observed) {
+  for (const job of selectLatestJobAttempts(observed)) {
     if (job.conclusion === "skipped" || job.status !== "completed") {
       skippedJobs.push(job.name);
       continue;
@@ -137,14 +174,38 @@ export function parseGitHubJobsPayload(
       completedAt >= startedAt
         ? (completedAt - startedAt) / 1000
         : 0;
+    const runAttempt =
+      typeof entry.run_attempt === "number" &&
+      Number.isFinite(entry.run_attempt)
+        ? entry.run_attempt
+        : 1;
     out.push({
       name: entry.name,
       status,
       conclusion,
       durationSeconds,
+      runAttempt,
+      startedAtMs: Number.isFinite(startedAt) ? startedAt : 0,
     });
   }
   return out;
+}
+
+export function buildWorkflowJobsUrl(repo: string, runId: string): string {
+  return `https://api.github.com/repos/${repo}/actions/runs/${runId}/jobs?filter=all&per_page=100`;
+}
+
+export function parseNextLinkUrl(
+  linkHeader: string | null,
+): string | undefined {
+  if (linkHeader === null || linkHeader.length === 0) return undefined;
+  for (const segment of linkHeader.split(",")) {
+    const match = segment.match(/<([^>]+)>\s*;\s*rel="next"/);
+    if (match?.[1] !== undefined) {
+      return match[1];
+    }
+  }
+  return undefined;
 }
 
 async function fetchWorkflowRunJobs(
@@ -152,20 +213,27 @@ async function fetchWorkflowRunJobs(
   runId: string,
   token: string,
 ): Promise<readonly ObservedJobTiming[]> {
-  const url = `https://api.github.com/repos/${repo}/actions/runs/${runId}/jobs?per_page=100`;
-  const response = await fetch(url, {
-    headers: {
-      accept: "application/vnd.github+json",
-      authorization: `Bearer ${token}`,
-      "x-github-api-version": "2022-11-28",
-    },
-  });
-  if (!response.ok) {
-    throw new Error(
-      `Failed to fetch workflow jobs (${String(response.status)}): ${await response.text()}`,
-    );
+  const allJobs: ObservedJobTiming[] = [];
+  let nextUrl: string | undefined = buildWorkflowJobsUrl(repo, runId);
+
+  while (nextUrl !== undefined) {
+    const response = await fetch(nextUrl, {
+      headers: {
+        accept: "application/vnd.github+json",
+        authorization: `Bearer ${token}`,
+        "x-github-api-version": "2022-11-28",
+      },
+    });
+    if (!response.ok) {
+      throw new Error(
+        `Failed to fetch workflow jobs (${String(response.status)}): ${await response.text()}`,
+      );
+    }
+    allJobs.push(...parseGitHubJobsPayload(await response.json()));
+    nextUrl = parseNextLinkUrl(response.headers.get("link"));
   }
-  return parseGitHubJobsPayload(await response.json());
+
+  return allJobs;
 }
 
 function readFlag(argv: readonly string[], flag: string): string | undefined {

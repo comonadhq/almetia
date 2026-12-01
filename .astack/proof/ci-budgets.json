@@ -1,7 +1,7 @@
 {
   "version": 1,
   "change": "ci-budgets",
-  "base": "e3c1ee34a24c18c425afc6e2a080522860f84f98",
+  "base": "7feed5ec80133747e94e1bf5204bd972b1dea64b",
   "scope": [
     {
       "path": ".astack/proof/*",
