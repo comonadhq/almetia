@@ -143,6 +143,11 @@ const OutboxClientOpMigrationRowSchema = z.object({
   client_op_id: z.string().nullable(),
 });
 
+const OutboxAttemptRowSchema = z.object({
+  status: OutboxStatusSchema,
+  attempt_count: z.number().int().nonnegative(),
+});
+
 const MetaRowSchema = z.object({ value: z.string() });
 const CountRowSchema = z.object({ count: z.number() });
 const TableInfoRowSchema = z.object({
@@ -398,6 +403,16 @@ export interface LocalSpaceStore {
     op: SyncPushOpInput,
     options?: EnqueueOutboxOptions,
   ) => void;
+  readonly replaceUnattemptedOutboxOp: (
+    op: SyncPushOpInput,
+    options: EnqueueOutboxOptions & {
+      readonly supersedeIds: readonly string[];
+    },
+  ) => void;
+  readonly updateQueuedOutboxPayload: (
+    id: string,
+    payload: Record<string, unknown>,
+  ) => boolean;
   readonly enqueueOutbox: (
     id: string,
     kind: OutboxKind,
@@ -1452,6 +1467,56 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
           createdAtIso,
         ],
       );
+    },
+    replaceUnattemptedOutboxOp(op, options) {
+      const spaceId = options.spaceId ?? getActiveSpaceId() ?? "";
+      const createdAtIso = options.createdAtIso ?? new Date().toISOString();
+      const clientOpId = resolvePersistedClientOpId(op.clientOpId, op.kind);
+      driver.transaction(() => {
+        for (const oldId of options.supersedeIds) {
+          driver.run(
+            "delete from sync_outbox where id = ? and status = 'queued' and attempt_count = 0",
+            [oldId],
+          );
+        }
+        driver.run(
+          `insert or ignore into sync_outbox (
+             id, client_op_id, space_id, legacy_unowned, kind, payload_json, status, error_reason,
+             attempt_count, next_attempt_at, created_at
+           ) values (?, ?, ?, 0, ?, ?, 'queued', null, 0, null, ?)`,
+          [
+            op.clientOpId,
+            clientOpId,
+            spaceId,
+            op.kind,
+            JSON.stringify(op),
+            createdAtIso,
+          ],
+        );
+      });
+    },
+    updateQueuedOutboxPayload(id, payload) {
+      return driver.transaction(() => {
+        const rows = driver.all(
+          "select status, attempt_count from sync_outbox where id = ? limit 1",
+          [id],
+        );
+        const first = rows[0];
+        if (first === undefined) return false;
+        const parsed = OutboxAttemptRowSchema.safeParse(first);
+        if (
+          !parsed.success ||
+          parsed.data.status !== "queued" ||
+          parsed.data.attempt_count !== 0
+        ) {
+          return false;
+        }
+        driver.run(
+          "update sync_outbox set payload_json = ? where id = ? and status = 'queued' and attempt_count = 0",
+          [JSON.stringify(payload), id],
+        );
+        return true;
+      });
     },
     recordReview(input) {
       const eventId = input.eventId ?? createReviewEventId();

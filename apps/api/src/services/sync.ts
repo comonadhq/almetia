@@ -124,10 +124,136 @@ interface PendingCacheJob {
   readonly retryNonce?: string | undefined;
 }
 
+interface EntityVersionStamp {
+  readonly syncSeq: number;
+  readonly updatedAt: Date;
+}
+
+interface BatchEntityRevision {
+  readonly preBatchSyncSeq: number;
+  readonly preBatchUpdatedAtMs: number | null;
+  readonly latestSyncSeq: number;
+  readonly latestUpdatedAtMs: number;
+}
+
 interface ExecutedPushOp {
   readonly result: SyncPushOpResult;
   readonly entityId: string | null;
   readonly pendingJob?: PendingCacheJob | undefined;
+  readonly entityRevision?:
+    | {
+        readonly key: string;
+        readonly previous: EntityVersionStamp;
+        readonly updated: EntityVersionStamp;
+      }
+    | undefined;
+}
+
+const ServerRecordVersionSchema = z.object({
+  syncSeq: z.number().int().nonnegative(),
+  updatedAt: z.string().min(1),
+});
+
+function entityRevisionKeyForOp(op: SyncPushOp): string | null {
+  switch (op.kind) {
+    case "document.triage":
+    case "document.update_progress":
+      return `document:${op.documentId}`;
+    case "project.update":
+      return `project:${op.id}`;
+    case "highlight.standalone.update":
+      return `highlight:${op.id}`;
+    case "note.upsert":
+      return `note:${op.slug}`;
+    default:
+      return null;
+  }
+}
+
+function effectiveServerRevisionForBatch(
+  server: EntityVersionStamp,
+  causal: BatchEntityRevision | undefined,
+): EntityVersionStamp {
+  if (
+    causal !== undefined &&
+    server.syncSeq === causal.latestSyncSeq &&
+    server.updatedAt.getTime() === causal.latestUpdatedAtMs
+  ) {
+    return {
+      syncSeq: causal.preBatchSyncSeq,
+      updatedAt:
+        causal.preBatchUpdatedAtMs !== null
+          ? new Date(causal.preBatchUpdatedAtMs)
+          : server.updatedAt,
+    };
+  }
+  return server;
+}
+
+function recordFreshEntityRevision(
+  map: Map<string, BatchEntityRevision>,
+  key: string,
+  previous: EntityVersionStamp,
+  updated: EntityVersionStamp,
+): void {
+  const existing = map.get(key);
+  const previousMs = previous.updatedAt.getTime();
+  const updatedMs = updated.updatedAt.getTime();
+  if (
+    existing !== undefined &&
+    existing.latestSyncSeq === previous.syncSeq &&
+    existing.latestUpdatedAtMs === previousMs
+  ) {
+    map.set(key, {
+      preBatchSyncSeq: existing.preBatchSyncSeq,
+      preBatchUpdatedAtMs: existing.preBatchUpdatedAtMs,
+      latestSyncSeq: updated.syncSeq,
+      latestUpdatedAtMs: updatedMs,
+    });
+    return;
+  }
+  map.set(key, {
+    preBatchSyncSeq: previous.syncSeq,
+    preBatchUpdatedAtMs: previousMs,
+    latestSyncSeq: updated.syncSeq,
+    latestUpdatedAtMs: updatedMs,
+  });
+}
+
+function recordReplayedEntityRevision(
+  map: Map<string, BatchEntityRevision>,
+  op: SyncPushOp,
+  outcome: SyncPushOpResult,
+): void {
+  if (outcome.status !== "applied" || outcome.serverRecord === undefined) {
+    return;
+  }
+  const key = entityRevisionKeyForOp(op);
+  if (key === null) return;
+  const parsedServer = ServerRecordVersionSchema.safeParse(
+    outcome.serverRecord,
+  );
+  if (!parsedServer.success) return;
+  const latestUpdatedAtMs = Date.parse(parsedServer.data.updatedAt);
+  if (!Number.isFinite(latestUpdatedAtMs)) return;
+
+  const baseSyncSeq = "baseSyncSeq" in op ? op.baseSyncSeq : undefined;
+  const baseUpdatedAt = "baseUpdatedAt" in op ? op.baseUpdatedAt : undefined;
+  if (baseSyncSeq === undefined && baseUpdatedAt === undefined) {
+    return;
+  }
+  const parsedBaseMs =
+    baseUpdatedAt !== undefined ? Date.parse(baseUpdatedAt) : Number.NaN;
+  const existing = map.get(key);
+  map.set(key, {
+    preBatchSyncSeq:
+      existing?.preBatchSyncSeq ?? baseSyncSeq ?? parsedServer.data.syncSeq,
+    preBatchUpdatedAtMs:
+      existing?.preBatchUpdatedAtMs ??
+      (Number.isFinite(parsedBaseMs) ? parsedBaseMs : null),
+    latestSyncSeq: parsedServer.data.syncSeq,
+    latestUpdatedAtMs,
+  });
 }
 
 function isStaleBaseVersion(
@@ -546,6 +672,7 @@ async function executeOnePushOp(
   sp: AlmetiaDb,
   spaceId: string,
   op: SyncPushOp,
+  batchEntityRevisions: ReadonlyMap<string, BatchEntityRevision>,
 ): Promise<ExecutedPushOp> {
   switch (op.kind) {
     case "project.create": {
@@ -640,7 +767,16 @@ async function executeOnePushOp(
           },
         };
       }
-      if (isStaleBaseVersion(existing, op)) {
+      const projectRevisionKey = `project:${existing.id}`;
+      if (
+        isStaleBaseVersion(
+          effectiveServerRevisionForBatch(
+            existing,
+            batchEntityRevisions.get(projectRevisionKey),
+          ),
+          op,
+        )
+      ) {
         return {
           entityId: existing.id,
           result: {
@@ -661,7 +797,8 @@ async function executeOnePushOp(
         status: op.status,
       });
       switch (outcome.kind) {
-        case "ok":
+        case "ok": {
+          const updatedAtMs = Date.parse(outcome.value.updatedAt);
           return {
             entityId: outcome.value.id,
             result: {
@@ -672,7 +809,23 @@ async function executeOnePushOp(
               entityId: outcome.value.id,
               serverRecord: { ...outcome.value },
             },
+            ...(Number.isFinite(updatedAtMs)
+              ? {
+                  entityRevision: {
+                    key: projectRevisionKey,
+                    previous: {
+                      syncSeq: existing.syncSeq,
+                      updatedAt: existing.updatedAt,
+                    },
+                    updated: {
+                      syncSeq: outcome.value.syncSeq,
+                      updatedAt: new Date(updatedAtMs),
+                    },
+                  },
+                }
+              : {}),
           };
+        }
         case "conflict":
           return {
             entityId: existing.id,
@@ -1041,7 +1194,16 @@ async function executeOnePushOp(
           },
         };
       }
-      if (isStaleBaseVersion(existing, op)) {
+      const highlightRevisionKey = `highlight:${existing.id}`;
+      if (
+        isStaleBaseVersion(
+          effectiveServerRevisionForBatch(
+            existing,
+            batchEntityRevisions.get(highlightRevisionKey),
+          ),
+          op,
+        )
+      ) {
         return {
           entityId: existing.id,
           result: {
@@ -1067,7 +1229,18 @@ async function executeOnePushOp(
         attributedLocator: op.attributedLocator,
       });
       switch (outcome.kind) {
-        case "ok":
+        case "ok": {
+          const latestRows = await sp
+            .select()
+            .from(highlights)
+            .where(
+              and(
+                eq(highlights.spaceId, spaceId),
+                eq(highlights.id, outcome.value.highlight.id),
+              ),
+            )
+            .limit(1);
+          const latest = latestRows[0];
           return {
             entityId: outcome.value.highlight.id,
             result: {
@@ -1076,9 +1249,28 @@ async function executeOnePushOp(
               status: "applied",
               replayed: false,
               entityId: outcome.value.highlight.id,
-              serverRecord: { ...outcome.value.highlight },
+              serverRecord:
+                latest !== undefined
+                  ? serializeHighlightConflictRecord(latest)
+                  : { ...outcome.value.highlight },
             },
+            ...(latest !== undefined
+              ? {
+                  entityRevision: {
+                    key: highlightRevisionKey,
+                    previous: {
+                      syncSeq: existing.syncSeq,
+                      updatedAt: existing.updatedAt,
+                    },
+                    updated: {
+                      syncSeq: latest.syncSeq,
+                      updatedAt: latest.updatedAt,
+                    },
+                  },
+                }
+              : {}),
           };
+        }
         case "conflict": {
           const colliderRows = await sp
             .select()
@@ -1166,7 +1358,16 @@ async function executeOnePushOp(
           },
         };
       }
-      if (isStaleBaseVersion(existing, op)) {
+      const docTriageRevisionKey = `document:${existing.id}`;
+      if (
+        isStaleBaseVersion(
+          effectiveServerRevisionForBatch(
+            existing,
+            batchEntityRevisions.get(docTriageRevisionKey),
+          ),
+          op,
+        )
+      ) {
         return {
           entityId: existing.id,
           result: {
@@ -1212,6 +1413,17 @@ async function executeOnePushOp(
           entityId: updated.id,
           serverRecord: serializeDocumentConflictRecord(updated),
         },
+        entityRevision: {
+          key: docTriageRevisionKey,
+          previous: {
+            syncSeq: existing.syncSeq,
+            updatedAt: existing.updatedAt,
+          },
+          updated: {
+            syncSeq: updated.syncSeq,
+            updatedAt: updated.updatedAt,
+          },
+        },
       };
     }
 
@@ -1242,7 +1454,16 @@ async function executeOnePushOp(
           },
         };
       }
-      if (isStaleBaseVersion(existing, op)) {
+      const docProgressRevisionKey = `document:${existing.id}`;
+      if (
+        isStaleBaseVersion(
+          effectiveServerRevisionForBatch(
+            existing,
+            batchEntityRevisions.get(docProgressRevisionKey),
+          ),
+          op,
+        )
+      ) {
         return {
           entityId: existing.id,
           result: {
@@ -1277,6 +1498,17 @@ async function executeOnePushOp(
           replayed: false,
           entityId: updated.id,
           serverRecord: serializeDocumentConflictRecord(updated),
+        },
+        entityRevision: {
+          key: docProgressRevisionKey,
+          previous: {
+            syncSeq: existing.syncSeq,
+            updatedAt: existing.updatedAt,
+          },
+          updated: {
+            syncSeq: updated.syncSeq,
+            updatedAt: updated.updatedAt,
+          },
         },
       };
     }
@@ -1351,7 +1583,17 @@ async function executeOnePushOp(
         .limit(1)
         .for("update");
       const existing = existingRows[0];
-      if (existing !== undefined && isStaleBaseVersion(existing, op)) {
+      const noteRevisionKey = `note:${op.slug}`;
+      if (
+        existing !== undefined &&
+        isStaleBaseVersion(
+          effectiveServerRevisionForBatch(
+            existing,
+            batchEntityRevisions.get(noteRevisionKey),
+          ),
+          op,
+        )
+      ) {
         return {
           entityId: existing.id,
           result: {
@@ -1390,6 +1632,21 @@ async function executeOnePushOp(
               ? serializeNoteConflictRecord(latest)
               : { ...upserted.note },
         },
+        ...(existing !== undefined && latest !== undefined
+          ? {
+              entityRevision: {
+                key: noteRevisionKey,
+                previous: {
+                  syncSeq: existing.syncSeq,
+                  updatedAt: existing.updatedAt,
+                },
+                updated: {
+                  syncSeq: latest.syncSeq,
+                  updatedAt: latest.updatedAt,
+                },
+              },
+            }
+          : {}),
       };
     }
 
@@ -1544,6 +1801,7 @@ export async function pushSpaceOps(
         string,
         { readonly payloadHash: string; readonly result: SyncPushOpResult }
       >();
+      const batchEntityRevisions = new Map<string, BatchEntityRevision>();
 
       for (const op of input.ops) {
         const scopeCheck = validatePushOpScope(principal, op);
@@ -1564,7 +1822,16 @@ export async function pushSpaceOps(
         const seen = seenInBatch.get(op.clientOpId);
         if (seen !== undefined) {
           if (seen.payloadHash === payloadHash) {
-            batchResults.push({ ...seen.result, replayed: true });
+            const replayedOutcome: SyncPushOpResult = {
+              ...seen.result,
+              replayed: true,
+            };
+            recordReplayedEntityRevision(
+              batchEntityRevisions,
+              op,
+              replayedOutcome,
+            );
+            batchResults.push(replayedOutcome);
           } else {
             batchResults.push({
               clientOpId: op.clientOpId,
@@ -1586,13 +1853,23 @@ export async function pushSpaceOps(
         if (stored !== undefined) {
           const resolved = replayOrConflictFromStored(op, payloadHash, stored);
           seenInBatch.set(op.clientOpId, resolved.batchCacheEntry);
+          recordReplayedEntityRevision(
+            batchEntityRevisions,
+            op,
+            resolved.outcome,
+          );
           batchResults.push(resolved.outcome);
           continue;
         }
 
         try {
           const executed = await tx.transaction(async (sp) => {
-            const run = await executeOnePushOp(sp, principal.spaceId, op);
+            const run = await executeOnePushOp(
+              sp,
+              principal.spaceId,
+              op,
+              batchEntityRevisions,
+            );
             const persisted = await sp
               .insert(syncOps)
               .values({
@@ -1613,6 +1890,14 @@ export async function pushSpaceOps(
           if (executed.pendingJob !== undefined) {
             pendingJobs.push(executed.pendingJob);
           }
+          if (executed.entityRevision !== undefined) {
+            recordFreshEntityRevision(
+              batchEntityRevisions,
+              executed.entityRevision.key,
+              executed.entityRevision.previous,
+              executed.entityRevision.updated,
+            );
+          }
           seenInBatch.set(op.clientOpId, {
             payloadHash,
             result: executed.result,
@@ -1632,6 +1917,11 @@ export async function pushSpaceOps(
                 raced,
               );
               seenInBatch.set(op.clientOpId, resolved.batchCacheEntry);
+              recordReplayedEntityRevision(
+                batchEntityRevisions,
+                op,
+                resolved.outcome,
+              );
               batchResults.push(resolved.outcome);
               continue;
             }

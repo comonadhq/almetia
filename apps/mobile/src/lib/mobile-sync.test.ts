@@ -358,4 +358,56 @@ describe("@almetia/mobile typed sync.push outbox helpers", () => {
 
     store.close();
   });
+
+  test("coalesces unattempted offline document progress updates for the same Document while keeping attempted rows intact", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceId("space-1");
+
+    queueOfflineDocumentProgress(store, {
+      id: "prog-1",
+      documentId: DOC_ID,
+      readingProgress: 0.25,
+      baseSyncSeq: 5,
+      baseUpdatedAt: "2026-11-30T14:00:00.000Z",
+      spaceId: "space-1",
+    });
+    queueOfflineDocumentProgress(store, {
+      id: "prog-2",
+      documentId: DOC_ID,
+      readingProgress: 0.75,
+      baseSyncSeq: 5,
+      baseUpdatedAt: "2026-11-30T14:00:00.000Z",
+      spaceId: "space-1",
+    });
+
+    const queued = store.listOutbox({ spaceId: "space-1", status: "queued" });
+    expect(queued).toHaveLength(1);
+    expect(queued[0]?.id).toBe("prog-2");
+    expect(JSON.parse(queued[0]?.payload_json ?? "{}")).toMatchObject({
+      clientOpId: "prog-2",
+      documentId: DOC_ID,
+      readingProgress: 0.75,
+      baseSyncSeq: 5,
+      baseUpdatedAt: "2026-11-30T14:00:00.000Z",
+    });
+
+    store.scheduleRetry("prog-2", "2026-11-30T14:10:00.000Z", "HTTP 503");
+    queueOfflineDocumentProgress(store, {
+      id: "prog-3",
+      documentId: DOC_ID,
+      readingProgress: 0.9,
+      baseSyncSeq: 5,
+      spaceId: "space-1",
+    });
+
+    const afterAttempt = store.listOutbox({
+      spaceId: "space-1",
+      status: "queued",
+    });
+    expect(afterAttempt.map((item) => item.id)).toEqual(["prog-2", "prog-3"]);
+
+    store.close();
+  });
 });

@@ -97,6 +97,180 @@ export interface TranslatedSyncPushOp {
   readonly [key: string]: unknown;
 }
 
+const ServerRecordRevisionSchema = z.object({
+  syncSeq: z.number().int().nonnegative().optional(),
+  updatedAt: z.string().min(1).optional(),
+});
+
+interface OutboxCausalChain {
+  readonly knownBaseSeqs: Set<number>;
+  readonly knownBaseUpdatedAts: Set<string>;
+  latestSyncSeq?: number;
+  latestUpdatedAt?: string;
+}
+
+function lwwEntityKeyForTranslatedOp(op: TranslatedSyncPushOp): string | null {
+  switch (op.kind) {
+    case "document.triage":
+    case "document.update_progress":
+      return typeof op.documentId === "string" && op.documentId.length > 0
+        ? `document:${op.documentId}`
+        : null;
+    case "project.update":
+      return typeof op.id === "string" && op.id.length > 0
+        ? `project:${op.id}`
+        : null;
+    case "highlight.standalone.update":
+      return typeof op.id === "string" && op.id.length > 0
+        ? `highlight:${op.id}`
+        : null;
+    case "note.upsert":
+      return typeof op.slug === "string" && op.slug.length > 0
+        ? `note:${op.slug}`
+        : null;
+    default:
+      return null;
+  }
+}
+
+function recordOutboxCausalAdvance(
+  chains: Map<string, OutboxCausalChain>,
+  op: TranslatedSyncPushOp,
+  serverRecord: Record<string, unknown> | undefined,
+): void {
+  if (serverRecord === undefined) return;
+  const key = lwwEntityKeyForTranslatedOp(op);
+  if (key === null) return;
+  const parsed = ServerRecordRevisionSchema.safeParse(serverRecord);
+  if (!parsed.success) return;
+  const nextSeq = parsed.data.syncSeq;
+  const nextUpdatedAt = parsed.data.updatedAt;
+  if (nextSeq === undefined && nextUpdatedAt === undefined) return;
+
+  const existing = chains.get(key) ?? {
+    knownBaseSeqs: new Set<number>(),
+    knownBaseUpdatedAts: new Set<string>(),
+  };
+  if (typeof op.baseSyncSeq === "number" && Number.isFinite(op.baseSyncSeq)) {
+    existing.knownBaseSeqs.add(op.baseSyncSeq);
+  }
+  if (typeof op.baseUpdatedAt === "string" && op.baseUpdatedAt.length > 0) {
+    existing.knownBaseUpdatedAts.add(op.baseUpdatedAt);
+  }
+  if (existing.latestSyncSeq !== undefined) {
+    existing.knownBaseSeqs.add(existing.latestSyncSeq);
+  }
+  if (existing.latestUpdatedAt !== undefined) {
+    existing.knownBaseUpdatedAts.add(existing.latestUpdatedAt);
+  }
+  if (
+    nextSeq !== undefined &&
+    (existing.latestSyncSeq === undefined || nextSeq > existing.latestSyncSeq)
+  ) {
+    existing.latestSyncSeq = nextSeq;
+  }
+  if (nextUpdatedAt !== undefined) {
+    const nextMs = Date.parse(nextUpdatedAt);
+    const prevMs =
+      existing.latestUpdatedAt !== undefined
+        ? Date.parse(existing.latestUpdatedAt)
+        : Number.NEGATIVE_INFINITY;
+    if (
+      Number.isFinite(nextMs) &&
+      (!Number.isFinite(prevMs) || nextMs > prevMs)
+    ) {
+      existing.latestUpdatedAt = nextUpdatedAt;
+    }
+  }
+  chains.set(key, existing);
+}
+
+function rebasePendingChunkEntries(
+  store: LocalSpaceStore,
+  readyEntries: {
+    readonly item: OutboxItem;
+    readonly op: TranslatedSyncPushOp;
+  }[],
+  startIndex: number,
+  chains: ReadonlyMap<string, OutboxCausalChain>,
+): void {
+  if (chains.size === 0 || startIndex >= readyEntries.length) return;
+  for (let i = startIndex; i < readyEntries.length; i += 1) {
+    const entry = readyEntries[i];
+    if (entry === undefined || entry.item.attempt_count !== 0) continue;
+    const key = lwwEntityKeyForTranslatedOp(entry.op);
+    if (key === null) continue;
+    const chain = chains.get(key);
+    if (chain === undefined) continue;
+
+    let changed = false;
+    let nextBaseSyncSeq = entry.op.baseSyncSeq;
+    if (
+      typeof entry.op.baseSyncSeq === "number" &&
+      chain.knownBaseSeqs.has(entry.op.baseSyncSeq) &&
+      chain.latestSyncSeq !== undefined &&
+      chain.latestSyncSeq > entry.op.baseSyncSeq
+    ) {
+      nextBaseSyncSeq = chain.latestSyncSeq;
+      changed = true;
+    }
+
+    let nextBaseUpdatedAt = entry.op.baseUpdatedAt;
+    if (
+      typeof entry.op.baseUpdatedAt === "string" &&
+      chain.knownBaseUpdatedAts.has(entry.op.baseUpdatedAt) &&
+      chain.latestUpdatedAt !== undefined
+    ) {
+      const prevMs = Date.parse(entry.op.baseUpdatedAt);
+      const nextMs = Date.parse(chain.latestUpdatedAt);
+      if (
+        Number.isFinite(nextMs) &&
+        (!Number.isFinite(prevMs) || nextMs > prevMs)
+      ) {
+        nextBaseUpdatedAt = chain.latestUpdatedAt;
+        changed = true;
+      }
+    }
+
+    if (!changed) continue;
+    let parsedRaw: unknown;
+    try {
+      parsedRaw = JSON.parse(entry.item.payload_json);
+    } catch {
+      continue;
+    }
+    const parsedRecord = JsonRecordSchema.safeParse(parsedRaw);
+    if (!parsedRecord.success) continue;
+    const nextPayload: Record<string, unknown> = {
+      ...parsedRecord.data,
+      ...(nextBaseSyncSeq !== undefined
+        ? { baseSyncSeq: nextBaseSyncSeq }
+        : {}),
+      ...(nextBaseUpdatedAt !== undefined
+        ? { baseUpdatedAt: nextBaseUpdatedAt }
+        : {}),
+    };
+    if (!store.updateQueuedOutboxPayload(entry.item.id, nextPayload)) {
+      continue;
+    }
+    readyEntries[i] = {
+      item: {
+        ...entry.item,
+        payload_json: JSON.stringify(nextPayload),
+      },
+      op: {
+        ...entry.op,
+        ...(nextBaseSyncSeq !== undefined
+          ? { baseSyncSeq: nextBaseSyncSeq }
+          : {}),
+        ...(nextBaseUpdatedAt !== undefined
+          ? { baseUpdatedAt: nextBaseUpdatedAt }
+          : {}),
+      },
+    };
+  }
+}
+
 export type OutboxTranslationResult =
   | { readonly ok: true; readonly op: TranslatedSyncPushOp }
   | { readonly ok: false; readonly reason: string };
@@ -707,6 +881,8 @@ export async function flushOutbox(
     readyEntries.push({ item: normalizedItem, op: translated.op });
   }
 
+  const causalChains = new Map<string, OutboxCausalChain>();
+
   for (
     let offset = 0;
     offset < readyEntries.length;
@@ -807,6 +983,11 @@ export async function flushOutbox(
                 nowIso,
                 reviewAck,
               });
+              recordOutboxCausalAdvance(
+                causalChains,
+                entry.op,
+                opResult.serverRecord,
+              );
               flushedCount += 1;
               break;
             }
@@ -845,6 +1026,14 @@ export async function flushOutbox(
               return unhandled;
             }
           }
+        }
+        if (!options.signal?.aborted) {
+          rebasePendingChunkEntries(
+            options.store,
+            readyEntries,
+            offset + SYNC_PUSH_MAX_BATCH_SIZE,
+            causalChains,
+          );
         }
         continue;
       }

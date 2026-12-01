@@ -697,4 +697,195 @@ describe("apps/api sync.push and 8-table sync.pull service (B11/S1)", () => {
     expect(capRow?.resultDocumentId).toBe(doc.id);
     expect(capRow?.state).toBe("completed");
   });
+
+  test("preserves successive offline edits to the same Document in one batch while still rejecting concurrent server edits", async () => {
+    const uniq = randomUUID().slice(0, 8);
+    const [doc] = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      (tx) =>
+        tx
+          .insert(documents)
+          .values({
+            spaceId,
+            kind: "web",
+            title: `Successive Offline Edits ${uniq}`,
+            canonicalUrl: `https://example.com/successive-${uniq}`,
+            readingStatus: "inbox",
+            brainStatus: "none",
+            fetchStatus: "ready",
+          })
+          .returning({
+            id: documents.id,
+            syncSeq: documents.syncSeq,
+            updatedAt: documents.updatedAt,
+          }),
+    );
+    if (doc === undefined) throw new Error("Expected test Document");
+
+    const transport = createInMemoryJobTransport();
+    const res = await pushSpaceOps(
+      spaceDb,
+      fullPrincipal,
+      transport,
+      SyncPushInputSchema.parse({
+        ops: [
+          {
+            clientOpId: `seq-prog-1-${uniq}`,
+            kind: "document.update_progress",
+            documentId: doc.id,
+            readingProgress: 0.3,
+            baseSyncSeq: doc.syncSeq,
+          },
+          {
+            clientOpId: `seq-prog-2-${uniq}`,
+            kind: "document.update_progress",
+            documentId: doc.id,
+            readingProgress: 0.65,
+            baseSyncSeq: doc.syncSeq,
+          },
+          {
+            clientOpId: `seq-triage-${uniq}`,
+            kind: "document.triage",
+            documentId: doc.id,
+            readingStatus: "later",
+            brainStatus: "evergreen",
+            baseSyncSeq: doc.syncSeq,
+          },
+        ],
+      }),
+    );
+
+    expect(res.results.map((r) => r.status)).toEqual([
+      "applied",
+      "applied",
+      "applied",
+    ]);
+
+    const [updatedDoc] = await spaceDb.db
+      .select({
+        readingProgress: documents.readingProgress,
+        readingStatus: documents.readingStatus,
+        brainStatus: documents.brainStatus,
+        syncSeq: documents.syncSeq,
+      })
+      .from(documents)
+      .where(eq(documents.id, doc.id));
+    expect(updatedDoc?.readingProgress).toBeCloseTo(0.65, 5);
+    expect(updatedDoc?.readingStatus).toBe("later");
+    expect(updatedDoc?.brainStatus).toBe("evergreen");
+
+    const staleBatch = await pushSpaceOps(
+      spaceDb,
+      fullPrincipal,
+      transport,
+      SyncPushInputSchema.parse({
+        ops: [
+          {
+            clientOpId: `seq-stale-prog-${uniq}`,
+            kind: "document.update_progress",
+            documentId: doc.id,
+            readingProgress: 0.1,
+            baseSyncSeq: doc.syncSeq,
+          },
+          {
+            clientOpId: `seq-stale-triage-${uniq}`,
+            kind: "document.triage",
+            documentId: doc.id,
+            readingStatus: "archived",
+            baseSyncSeq: doc.syncSeq,
+          },
+        ],
+      }),
+    );
+    expect(staleBatch.results.map((r) => r.status)).toEqual([
+      "conflict",
+      "conflict",
+    ]);
+
+    const [doc2] = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      (tx) =>
+        tx
+          .insert(documents)
+          .values({
+            spaceId,
+            kind: "web",
+            title: `Replay Causal Chain ${uniq}`,
+            canonicalUrl: `https://example.com/replay-chain-${uniq}`,
+            readingStatus: "inbox",
+            brainStatus: "none",
+            fetchStatus: "ready",
+          })
+          .returning({ id: documents.id, syncSeq: documents.syncSeq }),
+    );
+    if (doc2 === undefined) throw new Error("Expected second test Document");
+
+    const firstOp = {
+      clientOpId: `chain-prog-1-${uniq}`,
+      kind: "document.update_progress" as const,
+      documentId: doc2.id,
+      readingProgress: 0.4,
+      baseSyncSeq: doc2.syncSeq,
+    };
+    const batch1 = await pushSpaceOps(
+      spaceDb,
+      fullPrincipal,
+      transport,
+      SyncPushInputSchema.parse({ ops: [firstOp] }),
+    );
+    expect(batch1.results[0]?.status).toBe("applied");
+
+    const batch2 = await pushSpaceOps(
+      spaceDb,
+      fullPrincipal,
+      transport,
+      SyncPushInputSchema.parse({
+        ops: [
+          firstOp,
+          {
+            clientOpId: `chain-triage-2-${uniq}`,
+            kind: "document.triage",
+            documentId: doc2.id,
+            readingStatus: "later",
+            baseSyncSeq: doc2.syncSeq,
+          },
+        ],
+      }),
+    );
+    expect(batch2.results[0]?.status).toBe("applied");
+    expect(batch2.results[0]?.replayed).toBe(true);
+    expect(batch2.results[1]?.status).toBe("applied");
+
+    await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      (tx) =>
+        tx
+          .update(documents)
+          .set({ title: "Edited Remotely" })
+          .where(eq(documents.id, doc2.id)),
+    );
+
+    const batch3 = await pushSpaceOps(
+      spaceDb,
+      fullPrincipal,
+      transport,
+      SyncPushInputSchema.parse({
+        ops: [
+          firstOp,
+          {
+            clientOpId: `chain-triage-3-${uniq}`,
+            kind: "document.triage",
+            documentId: doc2.id,
+            readingStatus: "archived",
+            baseSyncSeq: doc2.syncSeq,
+          },
+        ],
+      }),
+    );
+    expect(batch3.results[0]?.replayed).toBe(true);
+    expect(batch3.results[1]?.status).toBe("conflict");
+  });
 });

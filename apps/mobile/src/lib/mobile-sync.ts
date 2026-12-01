@@ -287,6 +287,12 @@ export function queueOfflineProjectItemsAdd(
   );
 }
 
+const PendingDocumentProgressPayloadSchema = z.object({
+  documentId: z.string().min(1),
+  baseSyncSeq: z.number().int().nonnegative().optional(),
+  baseUpdatedAt: z.string().min(1).optional(),
+});
+
 export function queueOfflineDocumentProgress(
   store: LocalSpaceStore,
   input: {
@@ -298,19 +304,75 @@ export function queueOfflineDocumentProgress(
     readonly spaceId?: string;
   },
 ): void {
+  const effectiveSpaceId = input.spaceId ?? store.getActiveSpaceId() ?? "";
+  const existingQueued = store.listOutbox({
+    spaceId: effectiveSpaceId,
+    status: "queued",
+  });
+  const supersedeIds: string[] = [];
+  let effectiveBaseSyncSeq = input.baseSyncSeq;
+  let effectiveBaseUpdatedAt = input.baseUpdatedAt;
+
+  for (const item of existingQueued) {
+    if (item.kind !== "document.update_progress" || item.attempt_count !== 0) {
+      continue;
+    }
+    let parsedRaw: unknown;
+    try {
+      parsedRaw = JSON.parse(item.payload_json);
+    } catch {
+      continue;
+    }
+    const parsed = PendingDocumentProgressPayloadSchema.safeParse(parsedRaw);
+    if (!parsed.success || parsed.data.documentId !== input.documentId) {
+      continue;
+    }
+    supersedeIds.push(item.id);
+    if (
+      parsed.data.baseSyncSeq !== undefined &&
+      (effectiveBaseSyncSeq === undefined ||
+        parsed.data.baseSyncSeq < effectiveBaseSyncSeq)
+    ) {
+      effectiveBaseSyncSeq = parsed.data.baseSyncSeq;
+    }
+    if (parsed.data.baseUpdatedAt !== undefined) {
+      const candidateMs = Date.parse(parsed.data.baseUpdatedAt);
+      const currentMs =
+        effectiveBaseUpdatedAt !== undefined
+          ? Date.parse(effectiveBaseUpdatedAt)
+          : Number.POSITIVE_INFINITY;
+      if (
+        Number.isFinite(candidateMs) &&
+        (!Number.isFinite(currentMs) || candidateMs < currentMs)
+      ) {
+        effectiveBaseUpdatedAt = parsed.data.baseUpdatedAt;
+      }
+    }
+  }
+
+  const nextOp: SyncPushOpInput = {
+    clientOpId: input.id,
+    kind: "document.update_progress",
+    documentId: input.documentId,
+    readingProgress: input.readingProgress,
+    ...(effectiveBaseUpdatedAt !== undefined
+      ? { baseUpdatedAt: effectiveBaseUpdatedAt }
+      : {}),
+    ...(effectiveBaseSyncSeq !== undefined
+      ? { baseSyncSeq: effectiveBaseSyncSeq }
+      : {}),
+  };
+
+  if (supersedeIds.length > 0) {
+    store.replaceUnattemptedOutboxOp(nextOp, {
+      ...(input.spaceId !== undefined ? { spaceId: input.spaceId } : {}),
+      supersedeIds,
+    });
+    return;
+  }
+
   store.enqueueSyncOp(
-    {
-      clientOpId: input.id,
-      kind: "document.update_progress",
-      documentId: input.documentId,
-      readingProgress: input.readingProgress,
-      ...(input.baseUpdatedAt !== undefined
-        ? { baseUpdatedAt: input.baseUpdatedAt }
-        : {}),
-      ...(input.baseSyncSeq !== undefined
-        ? { baseSyncSeq: input.baseSyncSeq }
-        : {}),
-    },
+    nextOp,
     input.spaceId !== undefined ? { spaceId: input.spaceId } : undefined,
   );
 }

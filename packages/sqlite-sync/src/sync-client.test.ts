@@ -544,4 +544,121 @@ describe("@almetia/sqlite-sync B11 sync.push batching and capture_events pull", 
 
     store.close();
   });
+
+  test("rebases unattempted queued edits across 100-op chunks after an earlier write advances server syncSeq without masking older stale bases", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceId(SPACE_ID);
+
+    for (let i = 0; i < 99; i += 1) {
+      store.enqueueSyncOp(
+        {
+          clientOpId: `pad-${String(i).padStart(3, "0")}`,
+          kind: "project.create",
+          name: `Pad Project ${String(i)}`,
+        },
+        {
+          spaceId: SPACE_ID,
+          createdAtIso: `2026-11-30T13:00:${String(Math.floor(i / 60)).padStart(2, "0")}.${String(i % 60).padStart(3, "0")}Z`,
+        },
+      );
+    }
+    store.enqueueSyncOp(
+      {
+        clientOpId: "chunk1-progress",
+        kind: "document.update_progress",
+        documentId: DOC_ID,
+        readingProgress: 0.5,
+        baseSyncSeq: 5,
+        baseUpdatedAt: "2026-11-30T12:00:00.000Z",
+      },
+      { spaceId: SPACE_ID, createdAtIso: "2026-11-30T13:02:00.000Z" },
+    );
+    store.enqueueSyncOp(
+      {
+        clientOpId: "chunk2-triage-causal",
+        kind: "document.triage",
+        documentId: DOC_ID,
+        readingStatus: "later",
+        baseSyncSeq: 5,
+        baseUpdatedAt: "2026-11-30T12:00:00.000Z",
+      },
+      { spaceId: SPACE_ID, createdAtIso: "2026-11-30T13:02:01.000Z" },
+    );
+    store.enqueueSyncOp(
+      {
+        clientOpId: "chunk2-triage-older-stale",
+        kind: "document.triage",
+        documentId: DOC_ID,
+        readingStatus: "archived",
+        baseSyncSeq: 2,
+        baseUpdatedAt: "2026-11-30T11:00:00.000Z",
+      },
+      { spaceId: SPACE_ID, createdAtIso: "2026-11-30T13:02:02.000Z" },
+    );
+
+    const batches: ReturnType<typeof SyncPushInputSchema.parse>[] = [];
+    const report = await flushOutbox({
+      store,
+      spaceId: SPACE_ID,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-1",
+      nowIso: "2026-11-30T13:05:00.000Z",
+      fetchFn: async (_url, init) => {
+        const parsed = SyncPushInputSchema.parse(
+          JSON.parse(typeof init?.body === "string" ? init.body : "{}"),
+        );
+        batches.push(parsed);
+        return new Response(
+          JSON.stringify({
+            results: parsed.ops.map((op) => {
+              if (op.clientOpId === "chunk1-progress") {
+                return {
+                  clientOpId: op.clientOpId,
+                  kind: op.kind,
+                  status: "applied",
+                  replayed: false,
+                  entityId: DOC_ID,
+                  serverRecord: {
+                    id: DOC_ID,
+                    syncSeq: 6,
+                    updatedAt: "2026-11-30T13:05:00.000Z",
+                  },
+                };
+              }
+              return {
+                clientOpId: op.clientOpId,
+                kind: op.kind,
+                status: "applied",
+                replayed: false,
+              };
+            }),
+          }),
+          { status: 200 },
+        );
+      },
+    });
+
+    expect(report.flushedCount).toBe(102);
+    expect(batches).toHaveLength(2);
+    const chunk2Causal = batches[1]?.ops.find(
+      (op) => op.clientOpId === "chunk2-triage-causal",
+    );
+    const chunk2Older = batches[1]?.ops.find(
+      (op) => op.clientOpId === "chunk2-triage-older-stale",
+    );
+    expect(chunk2Causal?.kind).toBe("document.triage");
+    if (chunk2Causal?.kind === "document.triage") {
+      expect(chunk2Causal.baseSyncSeq).toBe(6);
+      expect(chunk2Causal.baseUpdatedAt).toBe("2026-11-30T13:05:00.000Z");
+    }
+    expect(chunk2Older?.kind).toBe("document.triage");
+    if (chunk2Older?.kind === "document.triage") {
+      expect(chunk2Older.baseSyncSeq).toBe(2);
+      expect(chunk2Older.baseUpdatedAt).toBe("2026-11-30T11:00:00.000Z");
+    }
+
+    store.close();
+  });
 });
