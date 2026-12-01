@@ -1,10 +1,18 @@
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { z } from "zod";
 import {
   buildReverseImportGraph,
   loadFullSuiteInputsConfig,
+  readGitChangedFiles,
   selectAffectedTests,
 } from "./ci-affected";
 
@@ -294,5 +302,63 @@ describe("tooling/ci-affected", () => {
     const agentsDoc = readFileSync(AGENTS_MD_PATH, "utf8");
     expect(agentsDoc).toContain("bun test --changed");
     expect(agentsDoc).toContain("bun run test");
+
+    const tempRepo = mkdtempSync(join(tmpdir(), "almetia-ci-affected-"));
+    try {
+      const runGit = (args: readonly string[]) => {
+        const res = Bun.spawnSync(["git", ...args], {
+          cwd: tempRepo,
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        expect(res.exitCode).toBe(0);
+      };
+      runGit(["init", "-q"]);
+      writeFileSync(join(tempRepo, "README.md"), "base\n", "utf8");
+      runGit(["add", "README.md"]);
+      runGit([
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-qm",
+        "base",
+      ]);
+      const nonAsciiRel = "apps/desktop/src/guard-é.ts";
+      mkdirSync(join(tempRepo, "apps/desktop/src"), { recursive: true });
+      writeFileSync(
+        join(tempRepo, nonAsciiRel),
+        "export const x = 1;\n",
+        "utf8",
+      );
+      runGit(["add", nonAsciiRel]);
+      runGit([
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-qm",
+        "non-ascii source",
+      ]);
+
+      const changedFiles = readGitChangedFiles("HEAD~1", tempRepo);
+      expect(changedFiles).toEqual([nonAsciiRel]);
+      const nonAsciiRes = selectAffectedTests({
+        eventName: "pull_request",
+        changedFiles,
+        ...graph,
+        config,
+      });
+      expect(nonAsciiRes.ok).toBe(false);
+      expect(nonAsciiRes.reason).toBe("no-test-selected");
+    } finally {
+      rmSync(tempRepo, { recursive: true, force: true });
+    }
   });
 });

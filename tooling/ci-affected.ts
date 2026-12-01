@@ -555,7 +555,7 @@ export function selectAffectedTests(
   };
 }
 
-function readGitChangedFiles(
+export function readGitChangedFiles(
   baseRef: string,
   rootDir: string,
 ): readonly string[] {
@@ -571,18 +571,17 @@ function readGitChangedFiles(
   }
   const mergeBase = mergeBaseProc.stdout.toString("utf8").trim();
   const diffProc = Bun.spawnSync(
-    ["git", "diff", "--name-only", `${mergeBase}...HEAD`],
+    ["git", "diff", "--name-only", "-z", `${mergeBase}...HEAD`],
     { cwd: rootDir, stdout: "pipe", stderr: "pipe" },
   );
   if (diffProc.exitCode !== 0) {
     throw new Error(
-      `git diff --name-only failed: ${diffProc.stderr.toString("utf8").trim()}`,
+      `git diff --name-only -z failed: ${diffProc.stderr.toString("utf8").trim()}`,
     );
   }
   return diffProc.stdout
     .toString("utf8")
-    .split("\n")
-    .map((line) => line.trim())
+    .split("\0")
     .filter((line) => line.length > 0);
 }
 
