@@ -12,6 +12,7 @@ import {
   saveOfflineNoteDraft,
 } from "@/lib/offline-store";
 import {
+  act,
   cleanup,
   readTrpcInput,
   render,
@@ -634,5 +635,159 @@ describe("Web Evergreen Notes editor and offline store [control:notes-offline-dr
       expect(drafts[0]?.baseSyncSeq).toBe(15);
       expect(drafts[0]?.baseUpdatedAt).toBe("2026-12-01T11:00:00.000Z");
     });
+  });
+
+  test("preserves unsaved editor changes on reconnect with zero queued drafts, foreign draft flush, and dirty current draft flush", async () => {
+    let notesGetCalls = 0;
+    let currentServerBody = "Initial text.";
+    let currentServerSeq = 12;
+
+    installFetchMock((url, init) => {
+      if (url.includes("/trpc/space.me")) {
+        return trpcOk(makeSpaceResponse(SPACE_A));
+      }
+      if (url.includes("/trpc/notes.get")) {
+        notesGetCalls += 1;
+        const base = makeNoteDetail(currentServerBody);
+        return trpcOk({
+          ...base,
+          note: { ...base.note, syncSeq: currentServerSeq },
+        });
+      }
+      if (url.includes("/trpc/documents.list")) {
+        return trpcOk({ documents: [] });
+      }
+      if (url.includes("/trpc/highlights.list")) {
+        return trpcOk({ highlights: [] });
+      }
+      if (url.includes("/trpc/notes.list")) {
+        return trpcOk({ notes: [] });
+      }
+      if (url.includes("/trpc/sync.push")) {
+        const input = readTrpcInput(url, init);
+        const ops =
+          typeof input === "object" &&
+          input !== null &&
+          "ops" in input &&
+          Array.isArray(input.ops)
+            ? input.ops
+            : [];
+        return trpcOk({
+          results: ops.map((op) => {
+            const clientOpId =
+              typeof op === "object" &&
+              op !== null &&
+              "clientOpId" in op &&
+              typeof op.clientOpId === "string"
+                ? op.clientOpId
+                : "op-1";
+            const opNoteId =
+              typeof op === "object" &&
+              op !== null &&
+              "noteId" in op &&
+              typeof op.noteId === "string"
+                ? op.noteId
+                : NOTE_ID;
+            const opBody =
+              typeof op === "object" &&
+              op !== null &&
+              "bodyMarkdown" in op &&
+              typeof op.bodyMarkdown === "string"
+                ? op.bodyMarkdown
+                : currentServerBody;
+            if (opNoteId === NOTE_ID) {
+              currentServerBody = opBody;
+              currentServerSeq += 1;
+            }
+            return {
+              clientOpId,
+              kind: "note.upsert",
+              status: "applied",
+              entityId: opNoteId,
+              serverRecord: {
+                id: opNoteId,
+                slug: "evergreen-synthesis",
+                title: "Evergreen Synthesis",
+                bodyMarkdown: opBody,
+                syncSeq: currentServerSeq,
+                updatedAt: "2026-12-01T12:00:00.000Z",
+              },
+            };
+          }),
+        });
+      }
+      return trpcOk({});
+    });
+
+    testNavigation.params = { id: NOTE_ID };
+    const { default: NoteDetailPage } =
+      await import("@/app/(portal)/notes/[id]/page");
+    const user = userEvent.setup();
+    render(<NoteDetailPage />);
+
+    const editor = await screen.findByRole("textbox", { name: "Note body" });
+    expect(notesGetCalls).toBe(1);
+
+    await user.click(editor);
+    await user.type(editor, " Unsaved local typing.");
+
+    await act(async () => {
+      window.dispatchEvent(new Event("online"));
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+    expect(notesGetCalls).toBe(1);
+    const afterEmptyOnline = screen.getByRole("textbox", { name: "Note body" });
+    if (!(afterEmptyOnline instanceof HTMLTextAreaElement)) {
+      throw new Error("Expected textarea");
+    }
+    expect(afterEmptyOnline.value).toBe("Initial text. Unsaved local typing.");
+
+    await saveOfflineNoteDraft({
+      spaceId: SPACE_A,
+      noteId: CITING_NOTE_ID,
+      title: "Other Note Draft",
+      slug: "other-note-draft",
+      bodyMarkdown: "Draft for another Note.",
+    });
+
+    await act(async () => {
+      window.dispatchEvent(new Event("online"));
+    });
+    await waitFor(async () => {
+      expect(await listOfflineNoteDrafts(SPACE_A)).toEqual([]);
+    });
+    expect(notesGetCalls).toBe(1);
+    const afterForeignFlush = screen.getByRole("textbox", {
+      name: "Note body",
+    });
+    if (!(afterForeignFlush instanceof HTMLTextAreaElement)) {
+      throw new Error("Expected textarea");
+    }
+    expect(afterForeignFlush.value).toBe("Initial text. Unsaved local typing.");
+
+    await user.click(
+      screen.getByRole("button", { name: "Save Offline Draft" }),
+    );
+    await waitFor(async () => {
+      expect(await listOfflineNoteDrafts(SPACE_A)).toHaveLength(1);
+    });
+
+    const editorAfterDraft = screen.getByRole("textbox", { name: "Note body" });
+    await user.click(editorAfterDraft);
+    await user.type(editorAfterDraft, " Even newer unsaved text.");
+
+    await act(async () => {
+      window.dispatchEvent(new Event("online"));
+    });
+    await waitFor(async () => {
+      expect(await listOfflineNoteDrafts(SPACE_A)).toEqual([]);
+    });
+    const afterDirtyFlush = screen.getByRole("textbox", { name: "Note body" });
+    if (!(afterDirtyFlush instanceof HTMLTextAreaElement)) {
+      throw new Error("Expected textarea");
+    }
+    expect(afterDirtyFlush.value).toBe(
+      "Initial text. Unsaved local typing. Even newer unsaved text.",
+    );
   });
 });

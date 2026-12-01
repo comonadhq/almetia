@@ -72,6 +72,7 @@ import {
   deleteOfflineNoteDraft,
   type FlushOfflineNoteDraftsResult,
   flushOfflineNoteDrafts,
+  getOfflineNoteDraft,
   type OfflineNoteDraft,
   saveOfflineNoteDraft,
 } from "@/lib/offline-store";
@@ -668,6 +669,11 @@ function NoteEditorActions({
   );
 }
 
+export interface NoteFlushMeta {
+  readonly currentNoteFlushed: boolean;
+  readonly hasUnsavedChanges: boolean;
+}
+
 export function NoteEditor({
   mode,
   spaceId,
@@ -699,9 +705,11 @@ export function NoteEditor({
   readonly offlineDraft?: OfflineNoteDraft | null;
   readonly onSaved?: (detail: NoteDetailResponse) => void;
   readonly onOfflineDraftSaved?: (draft: OfflineNoteDraft) => void;
-  readonly onUseServerVersion?: () => void;
-  readonly onDeleted?: () => void;
-  readonly onFlushed?: (result: FlushOfflineNoteDraftsResult) => void;
+  readonly onUseServerVersion?: (() => void) | undefined;
+  readonly onDeleted?: (() => void) | undefined;
+  readonly onFlushed?:
+    | ((result: FlushOfflineNoteDraftsResult, meta: NoteFlushMeta) => void)
+    | undefined;
 }) {
   const [title, setTitle] = useState(offlineDraft?.title ?? initialTitle);
   const [slug, setSlug] = useState(offlineDraft?.slug ?? initialSlug);
@@ -710,6 +718,15 @@ export function NoteEditor({
     offlineDraft?.bodyMarkdown ?? initialBodyMarkdown,
   );
   const [bodyMarkdown, setBodyMarkdown] = useState(startingBodyMarkdown);
+  const [savedSnapshot, setSavedSnapshot] = useState({
+    title: offlineDraft?.title ?? initialTitle,
+    slug: offlineDraft?.slug ?? initialSlug,
+    bodyMarkdown: offlineDraft?.bodyMarkdown ?? initialBodyMarkdown,
+  });
+  const hasUnsavedChanges =
+    title !== savedSnapshot.title ||
+    slug !== savedSnapshot.slug ||
+    bodyMarkdown !== savedSnapshot.bodyMarkdown;
   const [mentionRelation, setMentionRelation] =
     useState<UserKnowledgeRelation>("backlink");
   const [showPreview, setShowPreview] = useState(false);
@@ -744,10 +761,33 @@ export function NoteEditor({
         spaceId,
         pushSyncOps: (ops) => pushSyncOps(client, ops),
       });
-      if (result.flushedCount > 0) {
+      const processedCount =
+        result.flushedCount + result.conflictCount + result.errorCount;
+      if (processedCount === 0) {
+        return;
+      }
+      const currentNoteFlushed = result.appliedNotes.some(
+        (applied) =>
+          (activeDraft !== null && applied.draftKey === activeDraft.draftKey) ||
+          (noteId !== null && applied.noteId === noteId),
+      );
+      if (currentNoteFlushed) {
         setActiveDraft(null);
+      } else if (
+        activeDraft !== null &&
+        (result.conflictCount > 0 || result.errorCount > 0)
+      ) {
+        const refreshedDraft = await getOfflineNoteDraft(
+          spaceId,
+          activeDraft.draftKey,
+        );
+        setActiveDraft(refreshedDraft);
+      }
+      if (result.flushedCount > 0) {
         toast.success(
-          `Synced ${String(result.flushedCount)} offline Note draft${result.flushedCount === 1 ? "" : "s"}.`,
+          currentNoteFlushed && hasUnsavedChanges
+            ? "Queued draft synced. Your newer unsaved edits stay in the editor."
+            : `Synced ${String(result.flushedCount)} offline Note draft${result.flushedCount === 1 ? "" : "s"}.`,
         );
       } else if (result.conflictCount > 0) {
         setErrorBanner(
@@ -756,7 +796,7 @@ export function NoteEditor({
       } else if (result.errorCount > 0) {
         setErrorBanner("A queued Note draft was rejected by the server.");
       }
-      onFlushed?.(result);
+      onFlushed?.(result, { currentNoteFlushed, hasUnsavedChanges });
     } catch (err) {
       setErrorBanner(
         err instanceof Error ? err.message : "Could not sync queued drafts.",
@@ -764,7 +804,7 @@ export function NoteEditor({
     } finally {
       setFlushing(false);
     }
-  }, [onFlushed, spaceId]);
+  }, [activeDraft, hasUnsavedChanges, noteId, onFlushed, spaceId]);
 
   const onWindowOnline = useEffectEvent(() => {
     void handleFlushQueued();
@@ -802,6 +842,11 @@ export function NoteEditor({
       ...(baseUpdatedAt !== undefined ? { baseUpdatedAt } : {}),
     });
     setActiveDraft(draft);
+    setSavedSnapshot({
+      title: validated.title,
+      slug: validated.slug,
+      bodyMarkdown,
+    });
     onOfflineDraftSaved?.(draft);
     toast.success("Saved offline draft. It will sync when online.");
     return draft;
@@ -856,6 +901,11 @@ export function NoteEditor({
         });
       await deleteOfflineNoteDraft(draftKey).catch(() => undefined);
       setActiveDraft(null);
+      setSavedSnapshot({
+        title: detail.note.title,
+        slug: detail.note.slug,
+        bodyMarkdown: detail.note.bodyMarkdown,
+      });
       toast.success(
         mode === "edit" ? "Evergreen Note updated." : "Evergreen Note created.",
       );

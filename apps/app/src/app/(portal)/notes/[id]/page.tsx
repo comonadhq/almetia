@@ -41,6 +41,7 @@ export default function NoteDetailPage() {
   const [spaceId, setSpaceId] = useState<string | null>(null);
   const [detail, setDetail] = useState<NoteDetailResponse | null>(null);
   const [serverLoaded, setServerLoaded] = useState(false);
+  const [editorGeneration, setEditorGeneration] = useState(0);
   const [offlineDraft, setOfflineDraft] = useState<OfflineNoteDraft | null>(
     null,
   );
@@ -188,6 +189,25 @@ export default function NoteDetailPage() {
     }
   }, [noteId]);
 
+  const refreshNoteInBackground = useCallback(
+    async ({ preserveEditor }: { readonly preserveEditor: boolean }) => {
+      if (noteId.length === 0) return;
+      try {
+        const client = createApiClient();
+        const freshDetail = await getNoteDetail(client, noteId);
+        setDetail(freshDetail);
+        setServerLoaded(true);
+        setOfflineDraft(null);
+        if (!preserveEditor) {
+          setEditorGeneration((gen) => gen + 1);
+        }
+      } catch {
+        return;
+      }
+    },
+    [noteId],
+  );
+
   useEffect(() => {
     void loadNote();
   }, [loadNote]);
@@ -246,7 +266,7 @@ export default function NoteDetailPage() {
 
           <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_320px]">
             <NoteEditor
-              key={`${detail.note.id}:${String(detail.note.syncSeq ?? 0)}:${offlineDraft?.clientOpId ?? "live"}`}
+              key={`${detail.note.id}:${String(editorGeneration)}`}
               mode="edit"
               spaceId={spaceId}
               noteId={detail.note.id}
@@ -270,11 +290,18 @@ export default function NoteDetailPage() {
                 serverLoaded
                   ? () => {
                       setOfflineDraft(null);
+                      setEditorGeneration((gen) => gen + 1);
                     }
                   : undefined
               }
-              onFlushed={() => {
-                void loadNote();
+              onFlushed={(_result, meta) => {
+                if (!meta.currentNoteFlushed) {
+                  return;
+                }
+                setOfflineDraft(null);
+                void refreshNoteInBackground({
+                  preserveEditor: meta.hasUnsavedChanges,
+                });
               }}
               onDeleted={() => {
                 router.push("/notes");

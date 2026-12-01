@@ -376,7 +376,14 @@ export default function NotesIndexPage() {
               void listOfflineNoteDrafts(spaceId).then(setOfflineDrafts);
             }
           }}
-          onFlushed={() => void loadWorkspaceData(searchQuery)}
+          onFlushed={(result) => {
+            if (spaceId !== null) {
+              void listOfflineNoteDrafts(spaceId).then(setOfflineDrafts);
+            }
+            if (result.flushedCount > 0) {
+              void loadWorkspaceData(searchQuery);
+            }
+          }}
         />
       ) : null}
 
