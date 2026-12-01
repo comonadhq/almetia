@@ -155,9 +155,20 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
+          fetch-depth: 0
           filter: blob:none
       - uses: ./.github/actions/setup-workspace
+      - name: Check revision freshness
+        id: fresh
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          CURRENT_SHA: ${{ github.sha }}
+        run: |
+          set -eo pipefail
+          bun tooling/ci-deploy-changes.ts check-fresh --service tasks --event "$EVENT_NAME" --sha "$CURRENT_SHA" --ref main --github-output "$GITHUB_OUTPUT"
       - name: Deploy Trigger.dev tasks
+        if: ${{ steps.fresh.outputs.deploy == 'true' }}
         working-directory: apps/tasks
         run: bunx trigger.dev@4.8.3 deploy
         env:
@@ -175,19 +186,33 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
+          fetch-depth: 0
           filter: blob:none
       - uses: ./.github/actions/setup-workspace
+      - name: Check revision freshness
+        id: fresh
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          CURRENT_SHA: ${{ github.sha }}
+        run: |
+          set -eo pipefail
+          bun tooling/ci-deploy-changes.ts check-fresh --service api --event "$EVENT_NAME" --sha "$CURRENT_SHA" --ref main --github-output "$GITHUB_OUTPUT"
       - uses: superfly/flyctl-actions/setup-flyctl@98172f70657cb3e15db199af139be99bd3e61200
+        if: ${{ steps.fresh.outputs.deploy == 'true' }}
       - name: Preflight Fly secret check
         id: preflight
+        if: ${{ steps.fresh.outputs.deploy == 'true' }}
         run: bun tooling/deploy-preflight.ts --mode api
         env:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
       - name: Deploy API to Fly.io
+        if: ${{ steps.fresh.outputs.deploy == 'true' }}
         run: flyctl deploy "$GITHUB_WORKSPACE" --remote-only --config apps/api/fly.toml
         env:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
       - name: Health probe
+        if: ${{ steps.fresh.outputs.deploy == 'true' }}
         run: |
           for i in $(seq 1 20); do
             status=$(curl -sS --connect-timeout 5 --max-time 10 -o /dev/null -w "%{http_code}" https://api.almetia.com/health || true)
@@ -207,9 +232,20 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
+          fetch-depth: 0
           filter: blob:none
       - uses: ./.github/actions/setup-workspace
+      - name: Check revision freshness
+        id: fresh
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          CURRENT_SHA: ${{ github.sha }}
+        run: |
+          set -eo pipefail
+          bun tooling/ci-deploy-changes.ts check-fresh --service web --event "$EVENT_NAME" --sha "$CURRENT_SHA" --ref main --github-output "$GITHUB_OUTPUT"
       - name: Deploy web to Vercel (prebuilt)
+        if: ${{ steps.fresh.outputs.deploy == 'true' }}
         run: |
           bunx vercel pull --yes --environment=production --token=${{ secrets.VERCEL_TOKEN }}
           bun tooling/deploy-preflight.ts --mode vercel-env --file .vercel/.env.production.local
@@ -221,6 +257,7 @@ jobs:
           VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
           VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID_WEB }}
       - name: Health probe
+        if: ${{ steps.fresh.outputs.deploy == 'true' }}
         run: |
           for i in $(seq 1 20); do
             status=$(curl -sS --connect-timeout 5 --max-time 10 -o /dev/null -w "%{http_code}" https://almetia.com || true)
@@ -240,9 +277,20 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
+          fetch-depth: 0
           filter: blob:none
       - uses: ./.github/actions/setup-workspace
+      - name: Check revision freshness
+        id: fresh
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          CURRENT_SHA: ${{ github.sha }}
+        run: |
+          set -eo pipefail
+          bun tooling/ci-deploy-changes.ts check-fresh --service app --event "$EVENT_NAME" --sha "$CURRENT_SHA" --ref main --github-output "$GITHUB_OUTPUT"
       - name: Deploy app to Vercel (prebuilt)
+        if: ${{ steps.fresh.outputs.deploy == 'true' }}
         run: |
           bunx vercel pull --yes --environment=production --token=${{ secrets.VERCEL_TOKEN }}
           bun tooling/deploy-preflight.ts --mode vercel-env --file .vercel/.env.production.local
@@ -254,6 +302,7 @@ jobs:
           VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
           VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID_APP }}
       - name: Health probe
+        if: ${{ steps.fresh.outputs.deploy == 'true' }}
         run: |
           for i in $(seq 1 20); do
             status=$(curl -sS --connect-timeout 5 --max-time 10 -o /dev/null -w "%{http_code}" https://app.almetia.com/login || true)
@@ -273,9 +322,20 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
+          fetch-depth: 0
           filter: blob:none
       - uses: ./.github/actions/setup-workspace
+      - name: Check revision freshness
+        id: fresh
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          CURRENT_SHA: ${{ github.sha }}
+        run: |
+          set -eo pipefail
+          bun tooling/ci-deploy-changes.ts check-fresh --service docs --event "$EVENT_NAME" --sha "$CURRENT_SHA" --ref main --github-output "$GITHUB_OUTPUT"
       - name: Deploy docs to Vercel (prebuilt)
+        if: ${{ steps.fresh.outputs.deploy == 'true' }}
         run: |
           bunx vercel pull --yes --environment=production --token=${{ secrets.VERCEL_TOKEN }}
           bun tooling/deploy-preflight.ts --mode vercel-env --file .vercel/.env.production.local
@@ -287,6 +347,7 @@ jobs:
           VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
           VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID_DOCS }}
       - name: Health probe
+        if: ${{ steps.fresh.outputs.deploy == 'true' }}
         run: |
           for i in $(seq 1 20); do
             status=$(curl -sS --connect-timeout 5 --max-time 10 -o /dev/null -w "%{http_code}" https://docs.almetia.com || true)

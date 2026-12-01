@@ -25,12 +25,31 @@ export interface DeployTargets {
   readonly tasks: boolean;
 }
 
+export type DeployServiceName = keyof DeployTargets;
+
 export interface DeployChangesInput {
   readonly eventName: string;
   readonly baseSha: string;
   readonly affectedPackages: readonly string[];
   readonly changedFiles: readonly string[];
 }
+
+export interface DeployFreshnessInput {
+  readonly eventName: string;
+  readonly service: DeployServiceName;
+  readonly currentSha: string;
+  readonly latestMainSha: string;
+  readonly isCurrentAncestorOfMain: boolean;
+  readonly newerAffectedPackages: readonly string[];
+  readonly newerChangedFiles: readonly string[];
+}
+
+export interface DeployFreshnessResult {
+  readonly deploy: boolean;
+  readonly reason: string;
+}
+
+const DeployServiceSchema = z.enum(["api", "web", "app", "docs", "tasks"]);
 
 export function evaluateDeployTargets(
   input: DeployChangesInput,
@@ -65,6 +84,38 @@ export function evaluateDeployTargets(
   };
 }
 
+export function evaluateDeployFreshness(
+  input: DeployFreshnessInput,
+): DeployFreshnessResult {
+  if (input.eventName === "workflow_dispatch") {
+    return { deploy: true, reason: "manual-dispatch" };
+  }
+  const current = input.currentSha.trim();
+  const latest = input.latestMainSha.trim();
+  if (current.length === 0 || latest.length === 0 || current === latest) {
+    return { deploy: true, reason: "current-matches-main" };
+  }
+  if (!input.isCurrentAncestorOfMain) {
+    return { deploy: false, reason: "current-not-ancestor-of-main" };
+  }
+  const newerTargets = evaluateDeployTargets({
+    eventName: "push",
+    baseSha: current,
+    affectedPackages: input.newerAffectedPackages,
+    changedFiles: input.newerChangedFiles,
+  });
+  if (newerTargets[input.service]) {
+    return {
+      deploy: false,
+      reason: `superseded-for-${input.service}-by-${latest.slice(0, 12)}`,
+    };
+  }
+  return {
+    deploy: true,
+    reason: `newer-main-unaffected-for-${input.service}`,
+  };
+}
+
 export function parseTurboAffectedPackages(
   rawStdout: string,
 ): readonly string[] {
@@ -80,15 +131,16 @@ export function parseTurboAffectedPackages(
 
 function readChangedFilesBetween(
   baseSha: string,
+  headRef: string,
   rootDir: string,
 ): readonly string[] {
   const proc = Bun.spawnSync(
-    ["git", "diff", "--name-only", `${baseSha}...HEAD`],
+    ["git", "diff", "--name-only", `${baseSha}...${headRef}`],
     { cwd: rootDir, stdout: "pipe", stderr: "pipe" },
   );
   if (proc.exitCode !== 0) {
     throw new Error(
-      `git diff --name-only ${baseSha}...HEAD failed: ${proc.stderr.toString("utf8").trim()}`,
+      `git diff --name-only ${baseSha}...${headRef} failed: ${proc.stderr.toString("utf8").trim()}`,
     );
   }
   return proc.stdout
@@ -100,6 +152,7 @@ function readChangedFilesBetween(
 
 function readTurboAffected(
   baseSha: string,
+  headRef: string,
   rootDir: string,
 ): readonly string[] {
   const proc = Bun.spawnSync(
@@ -119,6 +172,7 @@ function readTurboAffected(
       env: {
         ...process.env,
         TURBO_SCM_BASE: baseSha,
+        TURBO_SCM_HEAD: headRef,
       },
     },
   );
@@ -130,6 +184,47 @@ function readTurboAffected(
   return parseTurboAffectedPackages(proc.stdout.toString("utf8"));
 }
 
+function fetchLatestRefSha(refName: string, rootDir: string): string {
+  const fetchProc = Bun.spawnSync(
+    [
+      "git",
+      "fetch",
+      "--no-tags",
+      "--filter=blob:none",
+      "origin",
+      `refs/heads/${refName}:refs/remotes/origin/${refName}`,
+    ],
+    { cwd: rootDir, stdout: "pipe", stderr: "pipe" },
+  );
+  if (fetchProc.exitCode !== 0) {
+    throw new Error(
+      `git fetch origin ${refName} failed: ${fetchProc.stderr.toString("utf8").trim()}`,
+    );
+  }
+  const revProc = Bun.spawnSync(
+    ["git", "rev-parse", `refs/remotes/origin/${refName}`],
+    { cwd: rootDir, stdout: "pipe", stderr: "pipe" },
+  );
+  if (revProc.exitCode !== 0) {
+    throw new Error(
+      `git rev-parse origin/${refName} failed: ${revProc.stderr.toString("utf8").trim()}`,
+    );
+  }
+  return revProc.stdout.toString("utf8").trim();
+}
+
+function isCommitAncestor(
+  ancestorSha: string,
+  descendantSha: string,
+  rootDir: string,
+): boolean {
+  const proc = Bun.spawnSync(
+    ["git", "merge-base", "--is-ancestor", ancestorSha, descendantSha],
+    { cwd: rootDir, stdout: "pipe", stderr: "pipe" },
+  );
+  return proc.exitCode === 0;
+}
+
 function readFlag(argv: readonly string[], flag: string): string | undefined {
   const idx = argv.indexOf(flag);
   if (idx === -1) return undefined;
@@ -138,6 +233,67 @@ function readFlag(argv: readonly string[], flag: string): string | undefined {
 
 if (import.meta.main) {
   const argv = Bun.argv.slice(2);
+  const subcommand = argv[0];
+
+  if (subcommand === "check-fresh") {
+    const rest = argv.slice(1);
+    const service = DeployServiceSchema.parse(readFlag(rest, "--service"));
+    const eventName =
+      readFlag(rest, "--event") ?? process.env.GITHUB_EVENT_NAME ?? "push";
+    const currentSha = readFlag(rest, "--sha") ?? process.env.GITHUB_SHA ?? "";
+    const refName = readFlag(rest, "--ref") ?? "main";
+    const githubOutputPath = readFlag(rest, "--github-output");
+
+    let verdict: DeployFreshnessResult;
+    if (eventName === "workflow_dispatch") {
+      verdict = evaluateDeployFreshness({
+        eventName,
+        service,
+        currentSha,
+        latestMainSha: currentSha,
+        isCurrentAncestorOfMain: true,
+        newerAffectedPackages: [],
+        newerChangedFiles: [],
+      });
+    } else {
+      const latestMainSha = fetchLatestRefSha(refName, ROOT);
+      const isAncestor =
+        currentSha === latestMainSha
+          ? true
+          : isCommitAncestor(currentSha, latestMainSha, ROOT);
+      const shouldCompare = currentSha !== latestMainSha && isAncestor;
+      const newerChangedFiles = shouldCompare
+        ? readChangedFilesBetween(currentSha, latestMainSha, ROOT)
+        : [];
+      const hitsRootTrigger = newerChangedFiles.some((file) =>
+        ROOT_DEPLOY_ALL_FILES.has(file.replaceAll("\\", "/")),
+      );
+      const newerAffectedPackages =
+        shouldCompare && !hitsRootTrigger
+          ? readTurboAffected(currentSha, latestMainSha, ROOT)
+          : [];
+      verdict = evaluateDeployFreshness({
+        eventName,
+        service,
+        currentSha,
+        latestMainSha,
+        isCurrentAncestorOfMain: isAncestor,
+        newerAffectedPackages,
+        newerChangedFiles,
+      });
+    }
+
+    process.stdout.write(`${JSON.stringify(verdict, null, 2)}\n`);
+    if (githubOutputPath !== undefined && githubOutputPath.length > 0) {
+      appendFileSync(
+        githubOutputPath,
+        `deploy=${String(verdict.deploy)}\nreason=${verdict.reason}\n`,
+        "utf8",
+      );
+    }
+    process.exit(0);
+  }
+
   const eventName =
     readFlag(argv, "--event") ?? process.env.GITHUB_EVENT_NAME ?? "push";
   const baseSha = readFlag(argv, "--base") ?? "";
@@ -148,8 +304,12 @@ if (import.meta.main) {
     baseSha.trim().length > 0 &&
     baseSha.trim() !== ZERO_SHA;
 
-  const changedFiles = useGraph ? readChangedFilesBetween(baseSha, ROOT) : [];
-  const affectedPackages = useGraph ? readTurboAffected(baseSha, ROOT) : [];
+  const changedFiles = useGraph
+    ? readChangedFilesBetween(baseSha, "HEAD", ROOT)
+    : [];
+  const affectedPackages = useGraph
+    ? readTurboAffected(baseSha, "HEAD", ROOT)
+    : [];
 
   const targets = evaluateDeployTargets({
     eventName,

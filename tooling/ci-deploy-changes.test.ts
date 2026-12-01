@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { z } from "zod";
 import {
+  evaluateDeployFreshness,
   evaluateDeployTargets,
   parseTurboAffectedPackages,
 } from "./ci-deploy-changes";
@@ -26,6 +27,8 @@ const ProductionWorkflowSchema = z.object({
       concurrency: ConcurrencySchema.optional(),
       steps: z.array(
         z.object({
+          id: z.string().optional(),
+          if: z.string().optional(),
           uses: z.string().optional(),
           run: z.string().optional(),
         }),
@@ -129,6 +132,86 @@ describe("tooling/ci-deploy-changes", () => {
       groups.add(job?.concurrency?.group ?? "");
     }
     expect(groups.size).toBe(deployJobs.length);
+
+    expect(
+      evaluateDeployFreshness({
+        eventName: "push",
+        service: "api",
+        currentSha: "111111111111",
+        latestMainSha: "222222222222",
+        isCurrentAncestorOfMain: true,
+        newerAffectedPackages: ["@almetia/api"],
+        newerChangedFiles: ["apps/api/src/index.ts"],
+      }),
+    ).toEqual({
+      deploy: false,
+      reason: "superseded-for-api-by-222222222222",
+    });
+
+    expect(
+      evaluateDeployFreshness({
+        eventName: "push",
+        service: "api",
+        currentSha: "111111111111",
+        latestMainSha: "222222222222",
+        isCurrentAncestorOfMain: true,
+        newerAffectedPackages: ["@almetia/docs"],
+        newerChangedFiles: ["apps/docs/content/docs/index.mdx"],
+      }),
+    ).toEqual({
+      deploy: true,
+      reason: "newer-main-unaffected-for-api",
+    });
+
+    expect(
+      evaluateDeployFreshness({
+        eventName: "push",
+        service: "web",
+        currentSha: "111111111111",
+        latestMainSha: "222222222222",
+        isCurrentAncestorOfMain: false,
+        newerAffectedPackages: [],
+        newerChangedFiles: [],
+      }),
+    ).toEqual({
+      deploy: false,
+      reason: "current-not-ancestor-of-main",
+    });
+
+    expect(
+      evaluateDeployFreshness({
+        eventName: "workflow_dispatch",
+        service: "api",
+        currentSha: "111111111111",
+        latestMainSha: "222222222222",
+        isCurrentAncestorOfMain: true,
+        newerAffectedPackages: ["@almetia/api"],
+        newerChangedFiles: ["apps/api/src/index.ts"],
+      }),
+    ).toEqual({
+      deploy: true,
+      reason: "manual-dispatch",
+    });
+
+    for (const serviceJob of [
+      "deploy-tasks",
+      "deploy-api",
+      "deploy-web",
+      "deploy-app",
+      "deploy-docs",
+    ] as const) {
+      const steps = workflow.jobs[serviceJob]?.steps ?? [];
+      const freshIdx = steps.findIndex(
+        (step) =>
+          step.id === "fresh" &&
+          step.run !== undefined &&
+          step.run.includes("tooling/ci-deploy-changes.ts check-fresh"),
+      );
+      expect(freshIdx).toBeGreaterThan(-1);
+      for (const afterStep of steps.slice(freshIdx + 1)) {
+        expect(afterStep.if).toContain("steps.fresh.outputs.deploy == 'true'");
+      }
+    }
 
     const rawWorkflow = readFileSync(PRODUCTION_WORKFLOW_PATH, "utf8");
     expect(rawWorkflow).not.toContain("dorny/paths-filter");

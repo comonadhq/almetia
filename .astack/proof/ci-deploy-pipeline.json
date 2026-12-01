@@ -1,7 +1,7 @@
 {
   "version": 1,
   "change": "ci-deploy-pipeline",
-  "base": "e017f50224f92ded4c6098ad753a5555c4a564e8",
+  "base": "33ba3500fd7881085f263b330fa0c88896320ef8",
   "scope": [
     {
       "path": ".astack/proof/*",
