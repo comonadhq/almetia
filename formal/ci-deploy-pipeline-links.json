@@ -8,7 +8,11 @@
   "links": [
     {
       "criterion": "CI-DEPLOY-GRAPH",
-      "controls": ["ci-deploy-graph", "deploy-preflight"]
+      "controls": [
+        "ci-deploy-graph",
+        "ci-deploy-revert-safety",
+        "deploy-preflight"
+      ]
     },
     {
       "criterion": "CI-DEPLOY-ISOLATION",

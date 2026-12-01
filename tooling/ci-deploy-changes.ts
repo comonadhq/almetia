@@ -221,13 +221,109 @@ export function parseTurboAffectedPackages(
   return parsed.packages;
 }
 
+export interface RevertedCommitRange {
+  readonly parentSha: string;
+  readonly sha: string;
+}
+
+export interface RevertedHistorySummary {
+  readonly revertedFiles: readonly string[];
+  readonly commitRanges: readonly RevertedCommitRange[];
+}
+
+const COMMIT_MARKER = "__COMMIT__:";
+
+export function findRevertedCommitRanges(
+  historyLog: string,
+  netChangedFiles: readonly string[],
+): RevertedHistorySummary {
+  const netSet = new Set(netChangedFiles.map((f) => f.replaceAll("\\", "/")));
+  const commits: {
+    readonly sha: string;
+    readonly parentSha: string | undefined;
+    readonly files: Set<string>;
+  }[] = [];
+  let current:
+    | {
+        readonly sha: string;
+        readonly parentSha: string | undefined;
+        readonly files: Set<string>;
+      }
+    | undefined;
+
+  for (const rawLine of historyLog.split("\n")) {
+    const line = rawLine.trim();
+    if (line.length === 0) continue;
+    if (line.startsWith(COMMIT_MARKER)) {
+      const parts = line.slice(COMMIT_MARKER.length).trim().split(/\s+/);
+      const sha = parts[0] ?? "";
+      const parentSha = parts[1];
+      if (sha.length > 0) {
+        current = { sha, parentSha, files: new Set() };
+        commits.push(current);
+      }
+      continue;
+    }
+    if (current !== undefined) {
+      current.files.add(line.replaceAll("\\", "/"));
+    }
+  }
+
+  const revertedSet = new Set<string>();
+  for (const commit of commits) {
+    for (const file of commit.files) {
+      if (!netSet.has(file)) {
+        revertedSet.add(file);
+      }
+    }
+  }
+
+  if (revertedSet.size === 0) {
+    return { revertedFiles: [], commitRanges: [] };
+  }
+
+  const uncovered = new Set(revertedSet);
+  const commitRanges: RevertedCommitRange[] = [];
+  for (const commit of commits) {
+    if (uncovered.size === 0) break;
+    if (commit.parentSha === undefined || commit.parentSha.length === 0) {
+      continue;
+    }
+    let coversNew = false;
+    for (const file of commit.files) {
+      if (uncovered.has(file)) {
+        coversNew = true;
+        break;
+      }
+    }
+    if (!coversNew) continue;
+    commitRanges.push({ parentSha: commit.parentSha, sha: commit.sha });
+    for (const file of commit.files) {
+      uncovered.delete(file);
+    }
+  }
+
+  return {
+    revertedFiles: [...revertedSet].sort(),
+    commitRanges,
+  };
+}
+
 function readChangedFilesBetween(
   baseSha: string,
   headRef: string,
   rootDir: string,
 ): readonly string[] {
   const proc = Bun.spawnSync(
-    ["git", "diff", "--name-only", `${baseSha}...${headRef}`],
+    [
+      "git",
+      "-c",
+      "core.quotepath=false",
+      "diff",
+      "--name-only",
+      "--no-renames",
+      `${baseSha}...${headRef}`,
+    ],
     { cwd: rootDir, stdout: "pipe", stderr: "pipe" },
   );
   if (proc.exitCode !== 0) {
@@ -240,6 +336,34 @@ function readChangedFilesBetween(
     .split("\n")
     .map((line) => line.trim())
     .filter((line) => line.length > 0);
+}
+
+function readHistoryLogBetween(
+  baseSha: string,
+  headRef: string,
+  rootDir: string,
+): string {
+  const proc = Bun.spawnSync(
+    [
+      "git",
+      "-c",
+      "core.quotepath=false",
+      "log",
+      `--format=${COMMIT_MARKER}%H %P`,
+      "--name-only",
+      "--no-renames",
+      "--first-parent",
+      "--diff-merges=first-parent",
+      `${baseSha}..${headRef}`,
+    ],
+    { cwd: rootDir, stdout: "pipe", stderr: "pipe" },
+  );
+  if (proc.exitCode !== 0) {
+    throw new Error(
+      `git log ${baseSha}..${headRef} failed: ${proc.stderr.toString("utf8").trim()}`,
+    );
+  }
+  return proc.stdout.toString("utf8");
 }
 
 function readTurboAffected(
@@ -274,6 +398,41 @@ function readTurboAffected(
     );
   }
   return parseTurboAffectedPackages(proc.stdout.toString("utf8"));
+}
+
+export function collectBaselineChanges(
+  baseSha: string,
+  headRef: string,
+  rootDir: string,
+  readAffected: (
+    base: string,
+    head: string,
+    dir: string,
+  ) => readonly string[] = readTurboAffected,
+): {
+  readonly changedFiles: readonly string[];
+  readonly affectedPackages: readonly string[];
+} {
+  const netChangedFiles = readChangedFilesBetween(baseSha, headRef, rootDir);
+  const historyLog = readHistoryLogBetween(baseSha, headRef, rootDir);
+  const reverted = findRevertedCommitRanges(historyLog, netChangedFiles);
+  const changedFiles =
+    reverted.revertedFiles.length === 0
+      ? netChangedFiles
+      : [...new Set([...netChangedFiles, ...reverted.revertedFiles])];
+  const hitsRootTrigger = changedFiles.some((file) =>
+    ROOT_DEPLOY_ALL_FILES.has(file.replaceAll("\\", "/")),
+  );
+  if (hitsRootTrigger) {
+    return { changedFiles, affectedPackages: [] };
+  }
+  const affected = new Set<string>(readAffected(baseSha, headRef, rootDir));
+  for (const range of reverted.commitRanges) {
+    for (const pkg of readAffected(range.parentSha, range.sha, rootDir)) {
+      affected.add(pkg);
+    }
+  }
+  return { changedFiles, affectedPackages: [...affected] };
 }
 
 function fetchLatestRefSha(refName: string, rootDir: string): string {
@@ -764,14 +923,7 @@ if (import.meta.main) {
       }
       let cached = diffCache.get(svcBase);
       if (cached === undefined) {
-        const changedFiles = readChangedFilesBetween(svcBase, "HEAD", ROOT);
-        const hitsRootTrigger = changedFiles.some((file) =>
-          ROOT_DEPLOY_ALL_FILES.has(file.replaceAll("\\", "/")),
-        );
-        const affectedPackages = hitsRootTrigger
-          ? []
-          : readTurboAffected(svcBase, "HEAD", ROOT);
-        cached = { changedFiles, affectedPackages };
+        cached = collectBaselineChanges(svcBase, "HEAD", ROOT);
         diffCache.set(svcBase, cached);
       }
       return {
@@ -798,18 +950,15 @@ if (import.meta.main) {
       baseSha.trim().length > 0 &&
       baseSha.trim() !== ZERO_SHA;
 
-    const changedFiles = useGraph
-      ? readChangedFilesBetween(baseSha, "HEAD", ROOT)
-      : [];
-    const affectedPackages = useGraph
-      ? readTurboAffected(baseSha, "HEAD", ROOT)
-      : [];
+    const baseline = useGraph
+      ? collectBaselineChanges(baseSha, "HEAD", ROOT)
+      : { changedFiles: [], affectedPackages: [] };
 
     targets = evaluateDeployTargets({
       eventName,
       baseSha,
-      affectedPackages,
-      changedFiles,
+      affectedPackages: baseline.affectedPackages,
+      changedFiles: baseline.changedFiles,
     });
   }
 

@@ -1,13 +1,22 @@
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import {
+  mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { z } from "zod";
 import {
   buildProductionRunsUrl,
+  collectBaselineChanges,
   evaluateDeployFreshness,
   evaluateDeployTargets,
   evaluatePerServiceDeployTargets,
   filterNewerRunsPage,
+  findRevertedCommitRanges,
   parseTurboAffectedPackages,
   selectDeployJobOutcome,
 } from "./ci-deploy-changes";
@@ -519,5 +528,152 @@ describe("tooling/ci-deploy-changes", () => {
     expect(copyLockIdx).toBeGreaterThan(copyJsonIdx);
     expect(installIdx).toBeGreaterThan(copyLockIdx);
     expect(copyFullIdx).toBeGreaterThan(installIdx);
+  });
+
+  test("[control:ci-deploy-revert-safety] triggers corrective deploy when a newer commit reverts pending changes back to the deployed baseline", () => {
+    expect(
+      findRevertedCommitRanges(
+        [
+          "__COMMIT__:bbbbbbbbbbbb aaaaaaaaaaaa",
+          "apps/web/src/app/page.tsx",
+          "",
+          "__COMMIT__:aaaaaaaaaaaa 111111111111",
+          "apps/web/src/app/page.tsx",
+        ].join("\n"),
+        [],
+      ),
+    ).toEqual({
+      revertedFiles: ["apps/web/src/app/page.tsx"],
+      commitRanges: [{ parentSha: "aaaaaaaaaaaa", sha: "bbbbbbbbbbbb" }],
+    });
+
+    expect(
+      findRevertedCommitRanges(
+        [
+          "__COMMIT__:bbbbbbbbbbbb aaaaaaaaaaaa",
+          "apps/docs/content/index.mdx",
+        ].join("\n"),
+        ["apps/docs/content/index.mdx"],
+      ),
+    ).toEqual({
+      revertedFiles: [],
+      commitRanges: [],
+    });
+
+    const repoDir = mkdtempSync(join(tmpdir(), "almetia-deploy-revert-"));
+    try {
+      const git = (args: readonly string[]): string => {
+        const proc = Bun.spawnSync(["git", ...args], {
+          cwd: repoDir,
+          stdout: "pipe",
+          stderr: "pipe",
+          env: {
+            ...process.env,
+            GIT_AUTHOR_NAME: "Test",
+            GIT_AUTHOR_EMAIL: "test@example.com",
+            GIT_COMMITTER_NAME: "Test",
+            GIT_COMMITTER_EMAIL: "test@example.com",
+          },
+        });
+        if (proc.exitCode !== 0) {
+          throw new Error(
+            `git ${args.join(" ")} failed: ${proc.stderr.toString("utf8")}`,
+          );
+        }
+        return proc.stdout.toString("utf8").trim();
+      };
+
+      git(["init", "-b", "main"]);
+      mkdirSync(join(repoDir, "apps/web/src"), { recursive: true });
+      writeFileSync(
+        join(repoDir, "apps/web/src/page.tsx"),
+        "export const v = 1;\n",
+      );
+      git(["add", "."]);
+      git(["commit", "-m", "baseline"]);
+      const baselineSha = git(["rev-parse", "HEAD"]);
+
+      writeFileSync(
+        join(repoDir, "apps/web/src/page.tsx"),
+        "export const v = 2;\n",
+      );
+      git(["add", "."]);
+      git(["commit", "-m", "change web"]);
+      const changeSha = git(["rev-parse", "HEAD"]);
+
+      writeFileSync(
+        join(repoDir, "apps/web/src/page.tsx"),
+        "export const v = 1;\n",
+      );
+      git(["add", "."]);
+      git(["commit", "-m", "revert web"]);
+      const revertSha = git(["rev-parse", "HEAD"]);
+
+      const affectedCalls: { readonly base: string; readonly head: string }[] =
+        [];
+      const changes = collectBaselineChanges(
+        baselineSha,
+        revertSha,
+        repoDir,
+        (base, head) => {
+          affectedCalls.push({ base, head });
+          return base === changeSha && head === revertSha
+            ? ["@almetia/web"]
+            : [];
+        },
+      );
+
+      expect(changes.changedFiles).toEqual(["apps/web/src/page.tsx"]);
+      expect(changes.affectedPackages).toEqual(["@almetia/web"]);
+      expect(affectedCalls).toEqual([
+        { base: baselineSha, head: revertSha },
+        { base: changeSha, head: revertSha },
+      ]);
+      expect(
+        evaluatePerServiceDeployTargets({
+          eventName: "push",
+          baselines: {
+            web: {
+              baseSha: baselineSha,
+              isBaseAncestorOfHead: true,
+              affectedPackages: changes.affectedPackages,
+              changedFiles: changes.changedFiles,
+            },
+            api: {
+              baseSha: baselineSha,
+              isBaseAncestorOfHead: true,
+              affectedPackages: changes.affectedPackages,
+              changedFiles: changes.changedFiles,
+            },
+            app: {
+              baseSha: baselineSha,
+              isBaseAncestorOfHead: true,
+              affectedPackages: changes.affectedPackages,
+              changedFiles: changes.changedFiles,
+            },
+            docs: {
+              baseSha: baselineSha,
+              isBaseAncestorOfHead: true,
+              affectedPackages: changes.affectedPackages,
+              changedFiles: changes.changedFiles,
+            },
+            tasks: {
+              baseSha: baselineSha,
+              isBaseAncestorOfHead: true,
+              affectedPackages: changes.affectedPackages,
+              changedFiles: changes.changedFiles,
+            },
+          },
+        }),
+      ).toEqual({
+        web: true,
+        api: false,
+        app: false,
+        docs: false,
+        tasks: false,
+      });
+    } finally {
+      rmSync(repoDir, { recursive: true, force: true });
+    }
   });
 });
