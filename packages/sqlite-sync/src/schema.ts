@@ -147,6 +147,7 @@ export const localSyncOutbox = sqliteTable("sync_outbox", {
   status: text("status").notNull().default("queued"),
   errorReason: text("error_reason"),
   attemptCount: integer("attempt_count").notNull().default(0),
+  dispatched: integer("dispatched").notNull().default(0),
   nextAttemptAt: text("next_attempt_at"),
   createdAt: text("created_at").notNull(),
 });
@@ -451,6 +452,7 @@ create table if not exists sync_outbox (
   status text not null default 'queued',
   error_reason text,
   attempt_count integer not null default 0,
+  dispatched integer not null default 0,
   next_attempt_at text,
   created_at text not null
 );

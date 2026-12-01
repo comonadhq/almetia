@@ -243,7 +243,13 @@ function rebaseQueuedOutboxEntries(
   }
 
   for (const item of queuedItems) {
-    if (item.attempt_count !== 0 || store.isOutboxInFlight(item.id)) continue;
+    if (
+      item.attempt_count !== 0 ||
+      item.dispatched !== 0 ||
+      store.isOutboxInFlight(item.id)
+    ) {
+      continue;
+    }
     const translated = translateOutboxItemToSyncPushOp(item);
     if (!translated.ok) continue;
     const op = translated.op;
@@ -1026,6 +1032,7 @@ export async function flushOutbox(
     const chunkIds = chunk.map((entry) => entry.item.id);
     options.store.markOutboxInFlight(chunkIds);
     try {
+      options.store.markOutboxDispatched(chunkIds);
       const resp = await raceWithAbortSignal(
         fetchFn(`${base}/v1/sync/push`, {
           method: "POST",

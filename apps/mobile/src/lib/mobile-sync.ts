@@ -317,6 +317,7 @@ export function queueOfflineDocumentProgress(
     if (
       item.kind !== "document.update_progress" ||
       item.attempt_count !== 0 ||
+      item.dispatched !== 0 ||
       store.isOutboxInFlight(item.id)
     ) {
       continue;

@@ -132,6 +132,7 @@ const OutboxRowSchema = z.object({
   status: OutboxStatusSchema,
   error_reason: z.string().nullable(),
   attempt_count: z.number().int().nonnegative(),
+  dispatched: z.number().int().nonnegative(),
   next_attempt_at: z.string().nullable(),
   created_at: z.string(),
 });
@@ -146,6 +147,7 @@ const OutboxClientOpMigrationRowSchema = z.object({
 const OutboxAttemptRowSchema = z.object({
   status: OutboxStatusSchema,
   attempt_count: z.number().int().nonnegative(),
+  dispatched: z.number().int().nonnegative(),
 });
 
 const OutboxRetryRowSchema = z.object({
@@ -515,6 +517,7 @@ export interface LocalSpaceStore {
   ) => boolean;
   readonly markOutboxInFlight: (ids: readonly string[]) => void;
   readonly clearOutboxInFlight: (ids: readonly string[]) => void;
+  readonly markOutboxDispatched: (ids: readonly string[]) => void;
   readonly isOutboxInFlight: (id: string) => boolean;
   readonly enqueueOutbox: (
     id: string,
@@ -596,6 +599,7 @@ const OUTBOX_MIGRATION_COLUMNS: readonly {
   { name: "status", ddl: "text not null default 'queued'" },
   { name: "error_reason", ddl: "text" },
   { name: "attempt_count", ddl: "integer not null default 0" },
+  { name: "dispatched", ddl: "integer not null default 0" },
   { name: "next_attempt_at", ddl: "text" },
 ];
 
@@ -728,12 +732,18 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
       const outboxCols = readTableColumns("sync_outbox");
       const hadSpaceIdColumn = outboxCols.has("space_id");
       const hadLegacyUnownedColumn = outboxCols.has("legacy_unowned");
+      const hadDispatchedColumn = outboxCols.has("dispatched");
       for (const col of OUTBOX_MIGRATION_COLUMNS) {
         if (!outboxCols.has(col.name)) {
           driver.exec(
             `alter table sync_outbox add column ${col.name} ${col.ddl}`,
           );
         }
+      }
+      if (!hadDispatchedColumn) {
+        driver.run(
+          "update sync_outbox set dispatched = 1 where attempt_count > 0",
+        );
       }
       if (!hadSpaceIdColumn) {
         driver.run(
@@ -2205,7 +2215,7 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
         for (const oldId of options.supersedeIds) {
           if (isOutboxInFlight(oldId)) continue;
           driver.run(
-            "delete from sync_outbox where id = ? and status = 'queued' and attempt_count = 0",
+            "delete from sync_outbox where id = ? and status = 'queued' and attempt_count = 0 and dispatched = 0",
             [oldId],
           );
         }
@@ -2229,7 +2239,7 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
       if (isOutboxInFlight(id)) return false;
       return driver.transaction(() => {
         const rows = driver.all(
-          "select status, attempt_count from sync_outbox where id = ? limit 1",
+          "select status, attempt_count, dispatched from sync_outbox where id = ? limit 1",
           [id],
         );
         const first = rows[0];
@@ -2238,12 +2248,13 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
         if (
           !parsed.success ||
           parsed.data.status !== "queued" ||
-          parsed.data.attempt_count !== 0
+          parsed.data.attempt_count !== 0 ||
+          parsed.data.dispatched !== 0
         ) {
           return false;
         }
         driver.run(
-          "update sync_outbox set payload_json = ? where id = ? and status = 'queued' and attempt_count = 0",
+          "update sync_outbox set payload_json = ? where id = ? and status = 'queued' and attempt_count = 0 and dispatched = 0",
           [JSON.stringify(payload), id],
         );
         return true;
@@ -2263,6 +2274,17 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
           inFlightOutboxCounts.set(id, next);
         }
       }
+    },
+    markOutboxDispatched(ids) {
+      if (ids.length === 0) return;
+      driver.transaction(() => {
+        for (const id of ids) {
+          driver.run(
+            "update sync_outbox set dispatched = 1 where id = ? and status = 'queued'",
+            [id],
+          );
+        }
+      });
     },
     isOutboxInFlight,
     recordReview(input) {
@@ -2333,8 +2355,8 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
       return driver
         .all(
           `select id, client_op_id, coalesce(space_id, '') as space_id, kind, payload_json, status, error_reason,
-                  attempt_count, next_attempt_at, created_at
-           from sync_outbox ${whereClause} order by created_at asc`,
+                  attempt_count, dispatched, next_attempt_at, created_at
+           from sync_outbox ${whereClause} order by created_at asc, rowid asc`,
           params,
         )
         .map((row) => OutboxRowSchema.parse(row));
@@ -2342,7 +2364,7 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
     getOutboxItem(id) {
       const rows = driver.all(
         `select id, client_op_id, coalesce(space_id, '') as space_id, kind, payload_json, status, error_reason,
-                attempt_count, next_attempt_at, created_at
+                attempt_count, dispatched, next_attempt_at, created_at
          from sync_outbox where id = ? limit 1`,
         [id],
       );
@@ -2431,6 +2453,7 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
              set status = 'queued',
                  client_op_id = ?,
                  payload_json = ?,
+                 dispatched = 0,
                  error_reason = null,
                  next_attempt_at = null
              where id = ?`,

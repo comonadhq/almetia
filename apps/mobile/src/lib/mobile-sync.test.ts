@@ -1,6 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { SyncPushInputSchema } from "@almetia/schemas";
-import { createLocalSpaceStore, openAutoSqlite } from "@almetia/sqlite-sync";
+import {
+  createLocalSpaceStore,
+  flushOutbox as flushSqliteOutbox,
+  openAutoSqlite,
+} from "@almetia/sqlite-sync";
 import { listFailedOutboxEntries } from "./failed-outbox";
 import {
   flushOutbox,
@@ -633,5 +637,212 @@ describe("@almetia/mobile typed sync.push outbox helpers", () => {
     expect(serverReadingStatus).toBe("later");
 
     store.close();
+  });
+
+  test("persists dispatched state before send so aborted or restarted progress writes are never coalesced or mutated", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceId("space-1");
+
+    const t0 = "2026-11-30T16:00:00.000Z";
+    const t1 = "2026-11-30T16:01:00.000Z";
+    const t2 = "2026-11-30T16:02:00.000Z";
+
+    store.applyDelta({
+      cursorXid: 100,
+      cursorSeq: 5,
+      nextCursor: { xid: 100, seq: 5 },
+      hasMore: false,
+      documents: [
+        {
+          id: DOC_ID,
+          spaceId: "space-1",
+          kind: "web",
+          title: "Aborted Dispatch Doc",
+          author: null,
+          canonicalUrl: "https://example.com/aborted-dispatch",
+          readingStatus: "inbox",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 5,
+          syncXid: 100,
+          updatedAt: t0,
+          deletedAt: null,
+        },
+      ],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+    });
+
+    queueOfflineDocumentProgress(store, {
+      id: "prog-aborted-a",
+      documentId: DOC_ID,
+      readingProgress: 0.4,
+      baseSyncSeq: 5,
+      baseUpdatedAt: t0,
+      spaceId: "space-1",
+    });
+
+    let serverSeq = 5;
+    let serverProgress = 0;
+    const committedOps = new Map<
+      string,
+      { readonly syncSeq: number; readonly updatedAt: string }
+    >();
+
+    const abortController = new AbortController();
+    const abortedFlush = await flushSqliteOutbox({
+      store,
+      spaceId: "space-1",
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-1",
+      nowIso: t1,
+      signal: abortController.signal,
+      fetchFn: async (_url, init) => {
+        const parsed = SyncPushInputSchema.parse(
+          JSON.parse(typeof init?.body === "string" ? init.body : "{}"),
+        );
+        for (const op of parsed.ops) {
+          if (op.kind === "document.update_progress") {
+            serverSeq += 1;
+            serverProgress = op.readingProgress;
+            committedOps.set(op.clientOpId, {
+              syncSeq: serverSeq,
+              updatedAt: t1,
+            });
+          }
+        }
+        abortController.abort();
+        return new Response(JSON.stringify({ results: [] }), { status: 200 });
+      },
+    });
+    expect(abortedFlush.flushedCount).toBe(0);
+    expect(store.getOutboxItem("prog-aborted-a")?.attempt_count).toBe(0);
+    expect(serverSeq).toBe(6);
+    expect(serverProgress).toBe(0.4);
+
+    const reopenedStore = createLocalSpaceStore(driver);
+    reopenedStore.initSchema();
+
+    queueOfflineDocumentProgress(reopenedStore, {
+      id: "prog-after-abort-b",
+      documentId: DOC_ID,
+      readingProgress: 0.8,
+      baseSyncSeq: 5,
+      baseUpdatedAt: t0,
+      spaceId: "space-1",
+    });
+
+    expect(
+      reopenedStore
+        .listOutbox({ spaceId: "space-1", status: "queued" })
+        .map((item) => item.id),
+    ).toEqual(["prog-aborted-a", "prog-after-abort-b"]);
+    expect(
+      reopenedStore.updateQueuedOutboxPayload("prog-aborted-a", {
+        clientOpId: "prog-aborted-a",
+        kind: "document.update_progress",
+        documentId: DOC_ID,
+        readingProgress: 0.4,
+        baseSyncSeq: 6,
+      }),
+    ).toBe(false);
+
+    const sentOpIds: string[] = [];
+    const recoveryFlush = await flushOutbox({
+      store: reopenedStore,
+      spaceId: "space-1",
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-1",
+      nowIso: t2,
+      fetchFn: async (url, init) => {
+        if (url.endsWith("/v1/space/me")) {
+          return new Response(JSON.stringify({ id: "space-1" }), {
+            status: 200,
+          });
+        }
+        const parsed = SyncPushInputSchema.parse(
+          JSON.parse(typeof init?.body === "string" ? init.body : "{}"),
+        );
+        let batchPreSeq: number | null = null;
+        const results = parsed.ops.map((op) => {
+          sentOpIds.push(op.clientOpId);
+          if (op.kind !== "document.update_progress") {
+            return {
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "applied" as const,
+              replayed: false,
+            };
+          }
+          const prior = committedOps.get(op.clientOpId);
+          if (prior !== undefined) {
+            batchPreSeq = op.baseSyncSeq ?? prior.syncSeq;
+            return {
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "applied" as const,
+              replayed: true,
+              entityId: DOC_ID,
+              serverRecord: {
+                id: DOC_ID,
+                readingProgress: 0.4,
+                syncSeq: prior.syncSeq,
+                updatedAt: prior.updatedAt,
+              },
+            };
+          }
+          const effectiveSeq = batchPreSeq ?? serverSeq;
+          if (op.baseSyncSeq !== undefined && effectiveSeq > op.baseSyncSeq) {
+            return {
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "conflict" as const,
+              replayed: false,
+              reason: "stale_base",
+              message: "Document has a newer version on the server",
+            };
+          }
+          serverSeq += 1;
+          serverProgress = op.readingProgress;
+          return {
+            clientOpId: op.clientOpId,
+            kind: op.kind,
+            status: "applied" as const,
+            replayed: false,
+            entityId: DOC_ID,
+            serverRecord: {
+              id: DOC_ID,
+              readingProgress: op.readingProgress,
+              syncSeq: serverSeq,
+              updatedAt: t2,
+            },
+          };
+        });
+        return new Response(JSON.stringify({ results, serverTime: t2 }), {
+          status: 200,
+        });
+      },
+    });
+
+    expect(sentOpIds).toEqual(["prog-aborted-a", "prog-after-abort-b"]);
+    expect(recoveryFlush).toEqual({
+      flushedCount: 2,
+      failedCount: 0,
+      queuedCount: 0,
+      requiresSignIn: false,
+    });
+    expect(serverProgress).toBe(0.8);
+    expect(reopenedStore.listDocuments()[0]?.sync_seq).toBe(7);
+    expect(reopenedStore.listDocuments()[0]?.reading_progress).toBe(0.8);
+
+    reopenedStore.close();
   });
 });
