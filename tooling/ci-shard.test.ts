@@ -170,6 +170,15 @@ describe("tooling/ci-shard", () => {
     const unitFiles = discoverSuiteFiles("unit");
     expect(dbFiles.length).toBeGreaterThan(30);
     expect(unitFiles.length).toBeGreaterThan(40);
+    const repoRoot = resolve(import.meta.dir, "..");
+    const testToTestImports: string[] = [];
+    for (const file of [...dbFiles, ...unitFiles]) {
+      const content = readFileSync(resolve(repoRoot, file), "utf8");
+      if (/from\s+["'][^"']+\.test(?:\.[cm]?[jt]sx?)?["']/.test(content)) {
+        testToTestImports.push(file);
+      }
+    }
+    expect(testToTestImports).toEqual([]);
     expect(Object.keys(timings).length).toBeGreaterThanOrEqual(100);
     for (const ms of Object.values(timings)) {
       expect(ms).toBeLessThanOrEqual(20_000);

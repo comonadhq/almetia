@@ -1,7 +1,7 @@
 {
   "version": 1,
   "change": "ci-test-sharding",
-  "base": "b0930ba9e3f68e047b703ade73a5d905087f49b1",
+  "base": "1c84acb6efffb4b8ae5de18cacabe22674135f59",
   "scope": [
     {
       "path": ".astack/proof/*",
@@ -38,6 +38,18 @@
     {
       "path": "tooling/e2e/ui-smoke*.spec.ts",
       "obligation": "CI-SHARD-BALANCE"
+    },
+    {
+      "path": "tooling/ui-controls-scan.ts",
+      "obligation": "CI-SHARD-COVERAGE"
+    },
+    {
+      "path": "tooling/ui-controls.test.ts",
+      "obligation": "CI-SHARD-COVERAGE"
+    },
+    {
+      "path": "tooling/e2e/pilot-m2/portal.test.ts",
+      "obligation": "CI-SHARD-COVERAGE"
     },
     {
       "path": "formal/CiSharding.tla",
