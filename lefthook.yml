@@ -36,5 +36,5 @@ pre-push:
       glob: "*.{ts,tsx,js,jsx,mts,cts}"
       run: bun run boundaries:check
     - name: typecheck
-      glob: "*.{ts,tsx,js,jsx,mts,cts,json}"
+      glob: "{*.{ts,tsx,js,jsx,mts,cts,json},bun.lock}"
       run: bun tooling/ci-hooks.ts typecheck {push_files}

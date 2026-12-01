@@ -1,7 +1,7 @@
 {
   "version": 1,
   "change": "ci-local-hooks",
-  "base": "0ca213e08649d3fa5f6914317ef1aa0c14deb14a",
+  "base": "e9ea6ee0516a2ae254a00d7db44bb27df94cbc81",
   "scope": [
     {
       "path": ".astack/proof/*",

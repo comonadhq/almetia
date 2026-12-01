@@ -14,6 +14,7 @@ const ROOT_PACKAGE_JSON_PATH = resolve(import.meta.dir, "../package.json");
 
 const HookJobSchema = z.object({
   name: z.string(),
+  glob: z.string().optional(),
   run: z.string(),
   stage_fixed: z.boolean().optional(),
 });
@@ -98,6 +99,10 @@ describe("tooling/ci-hooks", () => {
       "boundaries",
       "typecheck",
     ]);
+    const typecheckJob = config["pre-push"].jobs.find(
+      (j) => j.name === "typecheck",
+    );
+    expect(typecheckJob?.glob).toContain("bun.lock");
 
     const pkg = z
       .object({
