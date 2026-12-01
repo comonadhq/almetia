@@ -20,6 +20,7 @@ const ConcurrencySchema = z.object({
 });
 
 const ProductionWorkflowSchema = z.object({
+  permissions: z.record(z.string(), z.string()).optional(),
   concurrency: ConcurrencySchema.optional(),
   jobs: z.record(
     z.string(),
@@ -132,46 +133,93 @@ describe("tooling/ci-deploy-changes", () => {
       groups.add(job?.concurrency?.group ?? "");
     }
     expect(groups.size).toBe(deployJobs.length);
+    expect(workflow.permissions?.actions).toBe("read");
 
     expect(
       evaluateDeployFreshness({
         eventName: "push",
-        service: "api",
+        service: "tasks",
+        currentRunNumber: 10,
         currentSha: "111111111111",
         latestMainSha: "222222222222",
         isCurrentAncestorOfMain: true,
-        newerAffectedPackages: ["@almetia/api"],
-        newerChangedFiles: ["apps/api/src/index.ts"],
+        newerRuns: [
+          {
+            runNumber: 11,
+            headSha: "222222222222",
+            isCurrentAncestorOfRunHead: true,
+            jobStatus: "completed",
+            jobConclusion: "success",
+          },
+        ],
       }),
     ).toEqual({
       deploy: false,
-      reason: "superseded-for-api-by-222222222222",
+      reason: "already-deployed-tasks-by-run-11-222222222222",
+    });
+
+    expect(
+      evaluateDeployFreshness({
+        eventName: "push",
+        service: "tasks",
+        currentRunNumber: 10,
+        currentSha: "111111111111",
+        latestMainSha: "222222222222",
+        isCurrentAncestorOfMain: true,
+        newerRuns: [
+          {
+            runNumber: 11,
+            headSha: "222222222222",
+            isCurrentAncestorOfRunHead: true,
+            jobStatus: "in_progress",
+            jobConclusion: null,
+          },
+          {
+            runNumber: 12,
+            headSha: "333333333333",
+            isCurrentAncestorOfRunHead: true,
+            jobStatus: "completed",
+            jobConclusion: "failure",
+          },
+        ],
+      }),
+    ).toEqual({
+      deploy: true,
+      reason: "no-newer-successful-tasks-deploy",
     });
 
     expect(
       evaluateDeployFreshness({
         eventName: "push",
         service: "api",
+        currentRunNumber: 10,
         currentSha: "111111111111",
         latestMainSha: "222222222222",
         isCurrentAncestorOfMain: true,
-        newerAffectedPackages: ["@almetia/docs"],
-        newerChangedFiles: ["apps/docs/content/docs/index.mdx"],
+        newerRuns: [
+          {
+            runNumber: 11,
+            headSha: "222222222222",
+            isCurrentAncestorOfRunHead: true,
+            jobStatus: "completed",
+            jobConclusion: "skipped",
+          },
+        ],
       }),
     ).toEqual({
       deploy: true,
-      reason: "newer-main-unaffected-for-api",
+      reason: "no-newer-successful-api-deploy",
     });
 
     expect(
       evaluateDeployFreshness({
         eventName: "push",
         service: "web",
+        currentRunNumber: 10,
         currentSha: "111111111111",
         latestMainSha: "222222222222",
         isCurrentAncestorOfMain: false,
-        newerAffectedPackages: [],
-        newerChangedFiles: [],
+        newerRuns: [],
       }),
     ).toEqual({
       deploy: false,
@@ -182,11 +230,19 @@ describe("tooling/ci-deploy-changes", () => {
       evaluateDeployFreshness({
         eventName: "workflow_dispatch",
         service: "api",
+        currentRunNumber: 10,
         currentSha: "111111111111",
         latestMainSha: "222222222222",
         isCurrentAncestorOfMain: true,
-        newerAffectedPackages: ["@almetia/api"],
-        newerChangedFiles: ["apps/api/src/index.ts"],
+        newerRuns: [
+          {
+            runNumber: 11,
+            headSha: "222222222222",
+            isCurrentAncestorOfRunHead: true,
+            jobStatus: "completed",
+            jobConclusion: "success",
+          },
+        ],
       }),
     ).toEqual({
       deploy: true,
@@ -205,7 +261,8 @@ describe("tooling/ci-deploy-changes", () => {
         (step) =>
           step.id === "fresh" &&
           step.run !== undefined &&
-          step.run.includes("tooling/ci-deploy-changes.ts check-fresh"),
+          step.run.includes("tooling/ci-deploy-changes.ts check-fresh") &&
+          step.run.includes("--run-number"),
       );
       expect(freshIdx).toBeGreaterThan(-1);
       for (const afterStep of steps.slice(freshIdx + 1)) {

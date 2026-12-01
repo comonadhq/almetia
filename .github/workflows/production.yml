@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   changes:
@@ -164,9 +165,12 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           CURRENT_SHA: ${{ github.sha }}
+          CURRENT_RUN_NUMBER: ${{ github.run_number }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -eo pipefail
-          bun tooling/ci-deploy-changes.ts check-fresh --service tasks --event "$EVENT_NAME" --sha "$CURRENT_SHA" --ref main --github-output "$GITHUB_OUTPUT"
+          bun tooling/ci-deploy-changes.ts check-fresh --service tasks --event "$EVENT_NAME" --sha "$CURRENT_SHA" --run-number "$CURRENT_RUN_NUMBER" --ref main --github-output "$GITHUB_OUTPUT"
       - name: Deploy Trigger.dev tasks
         if: ${{ steps.fresh.outputs.deploy == 'true' }}
         working-directory: apps/tasks
@@ -195,9 +199,12 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           CURRENT_SHA: ${{ github.sha }}
+          CURRENT_RUN_NUMBER: ${{ github.run_number }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -eo pipefail
-          bun tooling/ci-deploy-changes.ts check-fresh --service api --event "$EVENT_NAME" --sha "$CURRENT_SHA" --ref main --github-output "$GITHUB_OUTPUT"
+          bun tooling/ci-deploy-changes.ts check-fresh --service api --event "$EVENT_NAME" --sha "$CURRENT_SHA" --run-number "$CURRENT_RUN_NUMBER" --ref main --github-output "$GITHUB_OUTPUT"
       - uses: superfly/flyctl-actions/setup-flyctl@98172f70657cb3e15db199af139be99bd3e61200
         if: ${{ steps.fresh.outputs.deploy == 'true' }}
       - name: Preflight Fly secret check
@@ -241,9 +248,12 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           CURRENT_SHA: ${{ github.sha }}
+          CURRENT_RUN_NUMBER: ${{ github.run_number }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -eo pipefail
-          bun tooling/ci-deploy-changes.ts check-fresh --service web --event "$EVENT_NAME" --sha "$CURRENT_SHA" --ref main --github-output "$GITHUB_OUTPUT"
+          bun tooling/ci-deploy-changes.ts check-fresh --service web --event "$EVENT_NAME" --sha "$CURRENT_SHA" --run-number "$CURRENT_RUN_NUMBER" --ref main --github-output "$GITHUB_OUTPUT"
       - name: Deploy web to Vercel (prebuilt)
         if: ${{ steps.fresh.outputs.deploy == 'true' }}
         run: |
@@ -286,9 +296,12 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           CURRENT_SHA: ${{ github.sha }}
+          CURRENT_RUN_NUMBER: ${{ github.run_number }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -eo pipefail
-          bun tooling/ci-deploy-changes.ts check-fresh --service app --event "$EVENT_NAME" --sha "$CURRENT_SHA" --ref main --github-output "$GITHUB_OUTPUT"
+          bun tooling/ci-deploy-changes.ts check-fresh --service app --event "$EVENT_NAME" --sha "$CURRENT_SHA" --run-number "$CURRENT_RUN_NUMBER" --ref main --github-output "$GITHUB_OUTPUT"
       - name: Deploy app to Vercel (prebuilt)
         if: ${{ steps.fresh.outputs.deploy == 'true' }}
         run: |
@@ -331,9 +344,12 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           CURRENT_SHA: ${{ github.sha }}
+          CURRENT_RUN_NUMBER: ${{ github.run_number }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -eo pipefail
-          bun tooling/ci-deploy-changes.ts check-fresh --service docs --event "$EVENT_NAME" --sha "$CURRENT_SHA" --ref main --github-output "$GITHUB_OUTPUT"
+          bun tooling/ci-deploy-changes.ts check-fresh --service docs --event "$EVENT_NAME" --sha "$CURRENT_SHA" --run-number "$CURRENT_RUN_NUMBER" --ref main --github-output "$GITHUB_OUTPUT"
       - name: Deploy docs to Vercel (prebuilt)
         if: ${{ steps.fresh.outputs.deploy == 'true' }}
         run: |

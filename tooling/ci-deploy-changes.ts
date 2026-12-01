@@ -34,14 +34,22 @@ export interface DeployChangesInput {
   readonly changedFiles: readonly string[];
 }
 
+export interface NewerDeployRecord {
+  readonly runNumber: number;
+  readonly headSha: string;
+  readonly isCurrentAncestorOfRunHead: boolean;
+  readonly jobStatus: string;
+  readonly jobConclusion: string | null;
+}
+
 export interface DeployFreshnessInput {
   readonly eventName: string;
   readonly service: DeployServiceName;
+  readonly currentRunNumber: number;
   readonly currentSha: string;
   readonly latestMainSha: string;
   readonly isCurrentAncestorOfMain: boolean;
-  readonly newerAffectedPackages: readonly string[];
-  readonly newerChangedFiles: readonly string[];
+  readonly newerRuns: readonly NewerDeployRecord[];
 }
 
 export interface DeployFreshnessResult {
@@ -50,6 +58,28 @@ export interface DeployFreshnessResult {
 }
 
 const DeployServiceSchema = z.enum(["api", "web", "app", "docs", "tasks"]);
+
+const WorkflowRunsResponseSchema = z.object({
+  workflow_runs: z.array(
+    z.object({
+      id: z.number(),
+      run_number: z.number(),
+      head_sha: z.string(),
+    }),
+  ),
+});
+
+const WorkflowJobsResponseSchema = z.object({
+  jobs: z.array(
+    z.object({
+      name: z.string(),
+      status: z.string(),
+      conclusion: z.string().nullable(),
+      run_attempt: z.number().optional(),
+      started_at: z.string().nullable().optional(),
+    }),
+  ),
+});
 
 export function evaluateDeployTargets(
   input: DeployChangesInput,
@@ -92,27 +122,39 @@ export function evaluateDeployFreshness(
   }
   const current = input.currentSha.trim();
   const latest = input.latestMainSha.trim();
-  if (current.length === 0 || latest.length === 0 || current === latest) {
-    return { deploy: true, reason: "current-matches-main" };
-  }
-  if (!input.isCurrentAncestorOfMain) {
+  if (
+    current.length > 0 &&
+    latest.length > 0 &&
+    current !== latest &&
+    !input.isCurrentAncestorOfMain
+  ) {
     return { deploy: false, reason: "current-not-ancestor-of-main" };
   }
-  const newerTargets = evaluateDeployTargets({
-    eventName: "push",
-    baseSha: current,
-    affectedPackages: input.newerAffectedPackages,
-    changedFiles: input.newerChangedFiles,
-  });
-  if (newerTargets[input.service]) {
+  let newestSuccessful: NewerDeployRecord | undefined;
+  for (const run of input.newerRuns) {
+    if (
+      run.runNumber > input.currentRunNumber &&
+      run.isCurrentAncestorOfRunHead &&
+      run.jobStatus === "completed" &&
+      run.jobConclusion === "success"
+    ) {
+      if (
+        newestSuccessful === undefined ||
+        run.runNumber > newestSuccessful.runNumber
+      ) {
+        newestSuccessful = run;
+      }
+    }
+  }
+  if (newestSuccessful !== undefined) {
     return {
       deploy: false,
-      reason: `superseded-for-${input.service}-by-${latest.slice(0, 12)}`,
+      reason: `already-deployed-${input.service}-by-run-${String(newestSuccessful.runNumber)}-${newestSuccessful.headSha.slice(0, 12)}`,
     };
   }
   return {
     deploy: true,
-    reason: `newer-main-unaffected-for-${input.service}`,
+    reason: `no-newer-successful-${input.service}-deploy`,
   };
 }
 
@@ -222,7 +264,150 @@ function isCommitAncestor(
     ["git", "merge-base", "--is-ancestor", ancestorSha, descendantSha],
     { cwd: rootDir, stdout: "pipe", stderr: "pipe" },
   );
-  return proc.exitCode === 0;
+  if (proc.exitCode === 0) return true;
+  const checkObj = Bun.spawnSync(
+    ["git", "cat-file", "-e", `${descendantSha}^{commit}`],
+    { cwd: rootDir, stdout: "pipe", stderr: "pipe" },
+  );
+  if (checkObj.exitCode !== 0) {
+    const fetchObj = Bun.spawnSync(
+      [
+        "git",
+        "fetch",
+        "--no-tags",
+        "--filter=blob:none",
+        "origin",
+        descendantSha,
+      ],
+      { cwd: rootDir, stdout: "pipe", stderr: "pipe" },
+    );
+    if (fetchObj.exitCode === 0) {
+      const retry = Bun.spawnSync(
+        ["git", "merge-base", "--is-ancestor", ancestorSha, descendantSha],
+        { cwd: rootDir, stdout: "pipe", stderr: "pipe" },
+      );
+      return retry.exitCode === 0;
+    }
+  }
+  return false;
+}
+
+function parseNextLinkHeader(linkHeader: string | null): string | undefined {
+  if (linkHeader === null || linkHeader.length === 0) return undefined;
+  for (const segment of linkHeader.split(",")) {
+    const match = segment.match(/<([^>]+)>\s*;\s*rel="next"/);
+    if (match?.[1] !== undefined) {
+      return match[1];
+    }
+  }
+  return undefined;
+}
+
+async function fetchGitHubJson(
+  url: string,
+  token: string,
+): Promise<{
+  readonly body: unknown;
+  readonly linkHeader: string | null;
+}> {
+  const response = await fetch(url, {
+    headers: {
+      accept: "application/vnd.github+json",
+      authorization: `Bearer ${token}`,
+      "x-github-api-version": "2022-11-28",
+    },
+  });
+  if (!response.ok) {
+    throw new Error(
+      `GitHub API request failed (${String(response.status)}) for ${url}: ${await response.text()}`,
+    );
+  }
+  return {
+    body: await response.json(),
+    linkHeader: response.headers.get("link"),
+  };
+}
+
+async function fetchNewerDeployRecords(options: {
+  readonly repo: string;
+  readonly token: string;
+  readonly refName: string;
+  readonly service: DeployServiceName;
+  readonly currentRunNumber: number;
+  readonly currentSha: string;
+  readonly rootDir: string;
+}): Promise<readonly NewerDeployRecord[]> {
+  const runsUrl = `https://api.github.com/repos/${options.repo}/actions/workflows/production.yml/runs?branch=${encodeURIComponent(options.refName)}&event=push&per_page=50`;
+  const runsRes = await fetchGitHubJson(runsUrl, options.token);
+  const runsPayload = WorkflowRunsResponseSchema.parse(runsRes.body);
+  const newerRuns = runsPayload.workflow_runs
+    .filter((run) => run.run_number > options.currentRunNumber)
+    .sort((a, b) => b.run_number - a.run_number);
+
+  const targetJobName = `deploy-${options.service}`;
+  const records: NewerDeployRecord[] = [];
+
+  for (const run of newerRuns) {
+    let nextUrl: string | undefined =
+      `https://api.github.com/repos/${options.repo}/actions/runs/${String(run.id)}/jobs?filter=all&per_page=100`;
+    let latestJob:
+      | {
+          readonly status: string;
+          readonly conclusion: string | null;
+          readonly attempt: number;
+          readonly startedMs: number;
+        }
+      | undefined;
+
+    while (nextUrl !== undefined) {
+      const jobsRes = await fetchGitHubJson(nextUrl, options.token);
+      const jobsPayload = WorkflowJobsResponseSchema.parse(jobsRes.body);
+      for (const job of jobsPayload.jobs) {
+        if (job.name !== targetJobName) continue;
+        const attempt = job.run_attempt ?? 1;
+        const startedMs =
+          typeof job.started_at === "string" ? Date.parse(job.started_at) : 0;
+        const safeStartedMs = Number.isFinite(startedMs) ? startedMs : 0;
+        if (
+          latestJob === undefined ||
+          attempt > latestJob.attempt ||
+          (attempt === latestJob.attempt &&
+            safeStartedMs >= latestJob.startedMs)
+        ) {
+          latestJob = {
+            status: job.status,
+            conclusion: job.conclusion,
+            attempt,
+            startedMs: safeStartedMs,
+          };
+        }
+      }
+      nextUrl = parseNextLinkHeader(jobsRes.linkHeader);
+    }
+
+    if (latestJob === undefined) continue;
+    const isAncestor = isCommitAncestor(
+      options.currentSha,
+      run.head_sha,
+      options.rootDir,
+    );
+    records.push({
+      runNumber: run.run_number,
+      headSha: run.head_sha,
+      isCurrentAncestorOfRunHead: isAncestor,
+      jobStatus: latestJob.status,
+      jobConclusion: latestJob.conclusion,
+    });
+    if (
+      isAncestor &&
+      latestJob.status === "completed" &&
+      latestJob.conclusion === "success"
+    ) {
+      break;
+    }
+  }
+
+  return records;
 }
 
 function readFlag(argv: readonly string[], flag: string): string | undefined {
@@ -241,7 +426,13 @@ if (import.meta.main) {
     const eventName =
       readFlag(rest, "--event") ?? process.env.GITHUB_EVENT_NAME ?? "push";
     const currentSha = readFlag(rest, "--sha") ?? process.env.GITHUB_SHA ?? "";
+    const runNumberRaw =
+      readFlag(rest, "--run-number") ?? process.env.GITHUB_RUN_NUMBER ?? "0";
+    const currentRunNumber = Number.parseInt(runNumberRaw, 10);
     const refName = readFlag(rest, "--ref") ?? "main";
+    const repo =
+      readFlag(rest, "--repo") ?? process.env.GITHUB_REPOSITORY ?? "";
+    const token = process.env.GITHUB_TOKEN ?? "";
     const githubOutputPath = readFlag(rest, "--github-output");
 
     let verdict: DeployFreshnessResult;
@@ -249,37 +440,46 @@ if (import.meta.main) {
       verdict = evaluateDeployFreshness({
         eventName,
         service,
+        currentRunNumber,
         currentSha,
         latestMainSha: currentSha,
         isCurrentAncestorOfMain: true,
-        newerAffectedPackages: [],
-        newerChangedFiles: [],
+        newerRuns: [],
       });
     } else {
+      if (
+        repo.length === 0 ||
+        token.length === 0 ||
+        !Number.isFinite(currentRunNumber)
+      ) {
+        throw new Error(
+          "GITHUB_REPOSITORY, GITHUB_TOKEN, and --run-number are required for check-fresh",
+        );
+      }
       const latestMainSha = fetchLatestRefSha(refName, ROOT);
       const isAncestor =
         currentSha === latestMainSha
           ? true
           : isCommitAncestor(currentSha, latestMainSha, ROOT);
-      const shouldCompare = currentSha !== latestMainSha && isAncestor;
-      const newerChangedFiles = shouldCompare
-        ? readChangedFilesBetween(currentSha, latestMainSha, ROOT)
+      const newerRuns = isAncestor
+        ? await fetchNewerDeployRecords({
+            repo,
+            token,
+            refName,
+            service,
+            currentRunNumber,
+            currentSha,
+            rootDir: ROOT,
+          })
         : [];
-      const hitsRootTrigger = newerChangedFiles.some((file) =>
-        ROOT_DEPLOY_ALL_FILES.has(file.replaceAll("\\", "/")),
-      );
-      const newerAffectedPackages =
-        shouldCompare && !hitsRootTrigger
-          ? readTurboAffected(currentSha, latestMainSha, ROOT)
-          : [];
       verdict = evaluateDeployFreshness({
         eventName,
         service,
+        currentRunNumber,
         currentSha,
         latestMainSha,
         isCurrentAncestorOfMain: isAncestor,
-        newerAffectedPackages,
-        newerChangedFiles,
+        newerRuns,
       });
     }
 
