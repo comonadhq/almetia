@@ -116,11 +116,6 @@ const LocalSnapshotRowSchema = z.object({
 });
 export type LocalSnapshotRow = z.infer<typeof LocalSnapshotRowSchema>;
 
-const SnapshotMigrationRowSchema = z.object({
-  id: z.string(),
-  markdown_content: z.string(),
-});
-
 const TotalBytesRowSchema = z.object({
   total_bytes: z.number(),
 });
@@ -838,20 +833,13 @@ export function createLocalSpaceStore(
         driver.exec(
           "alter table document_snapshots add column byte_size integer not null default 0",
         );
-        const existingSnaps = driver.all(
-          "select id, markdown_content from document_snapshots where deleted_at is null",
+        driver.run(
+          `update document_snapshots
+           set byte_size = case
+             when deleted_at is null then length(cast(markdown_content as blob))
+             else 0
+           end`,
         );
-        for (const row of existingSnaps) {
-          const parsed = SnapshotMigrationRowSchema.safeParse(row);
-          if (!parsed.success) continue;
-          driver.run(
-            "update document_snapshots set byte_size = ? where id = ?",
-            [
-              computeUtf8ByteLength(parsed.data.markdown_content),
-              parsed.data.id,
-            ],
-          );
-        }
       }
       if (!snapshotCols.has("last_accessed_at")) {
         driver.exec(

@@ -3284,4 +3284,60 @@ describe("@almetia/sqlite-sync", () => {
     expect(store.getSnapshotCacheStats().autoCachePaused).toBe(true);
     store.close();
   });
+
+  test("backfills pre-B10 snapshot UTF-8 byte_size inside SQLite without loading snapshot bodies into JS memory", async () => {
+    const spaceId = "11111111-1111-4111-8111-111111111111";
+    const docId = "66666666-6666-4666-8666-666666666601";
+    const body = "Family 👨‍👩‍👧‍👦 café 東京 🚀";
+    const expectedUtf8Bytes = new TextEncoder().encode(body).byteLength;
+
+    const inner = await openAutoSqlite(":memory:");
+    inner.exec(`
+      create table document_snapshots (
+        id text primary key,
+        space_id text not null,
+        document_id text not null,
+        markdown_content text not null,
+        extracted_with text not null,
+        content_hash text not null,
+        sync_seq integer not null,
+        sync_xid integer not null default 0,
+        captured_at text not null,
+        deleted_at text
+      );
+    `);
+    inner.run(
+      `insert into document_snapshots (
+         id, space_id, document_id, markdown_content, extracted_with,
+         content_hash, sync_seq, sync_xid, captured_at, deleted_at
+       ) values
+         ('snap-utf8-live', ?, ?, ?, 'defuddle', 'h1', 1, 1, '2026-11-29T00:00:00.000Z', null),
+         ('snap-utf8-deleted', ?, ?, ?, 'defuddle', 'h2', 2, 1, '2026-11-29T00:01:00.000Z', '2026-11-29T00:02:00.000Z')`,
+      [spaceId, docId, body, spaceId, docId, body],
+    );
+
+    const observedQueries: string[] = [];
+    const spyingDriver = {
+      ...inner,
+      all(sql: string, params?: readonly (string | number | null)[]) {
+        observedQueries.push(sql);
+        return inner.all(sql, params);
+      },
+    };
+
+    const store = createLocalSpaceStore(spyingDriver);
+    store.initSchema();
+
+    expect(
+      observedQueries.some((q) => q.toLowerCase().includes("markdown_content")),
+    ).toBe(false);
+    expect(store.getLatestSnapshot(docId)?.byte_size).toBe(expectedUtf8Bytes);
+    const deletedRow = inner.all(
+      "select byte_size from document_snapshots where id = 'snap-utf8-deleted'",
+    )[0];
+    expect(
+      z.object({ byte_size: z.number() }).parse(deletedRow).byte_size,
+    ).toBe(0);
+    store.close();
+  });
 });
