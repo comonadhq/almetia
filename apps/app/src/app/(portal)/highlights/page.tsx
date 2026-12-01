@@ -2,6 +2,13 @@
 
 import type { HighlightProvenance } from "@almetia/schemas";
 import {
+  AlertDialog,
+  AlertDialogBackdrop,
+  AlertDialogClose,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogTitle,
+  AlertDialogTrigger,
   Badge,
   Button,
   Card,
@@ -40,6 +47,7 @@ import {
   Plus,
   RefreshCw,
   Sparkles,
+  Trash2,
 } from "lucide-react";
 import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -47,12 +55,14 @@ import {
   addProjectItems,
   createApiClient,
   createStandaloneHighlight,
+  deleteHighlight,
   type HighlightItem,
   listHighlights,
   listLearningEnrolmentsForSubjects,
   listProjects,
   type ProjectSummary,
   setLearningEnrolment,
+  updateHighlight,
   updateStandaloneHighlight,
   upgradeRecallCard,
 } from "@/lib/api";
@@ -299,16 +309,20 @@ function HighlightCard({
   item,
   enrolled,
   enrolmentBusy,
+  deleting,
   onToggleEnrolment,
   onEdit,
+  onDelete,
   onAssign,
   onUpgrade,
 }: {
   readonly item: HighlightItem;
   readonly enrolled: boolean;
   readonly enrolmentBusy: boolean;
+  readonly deleting: boolean;
   readonly onToggleEnrolment: (highlightId: string, enrol: boolean) => void;
   readonly onEdit: (item: HighlightItem) => void;
+  readonly onDelete: (highlightId: string) => void;
   readonly onAssign: (item: HighlightItem) => void;
   readonly onUpgrade: (highlightId: string, mode: "cloze" | "qa") => void;
 }) {
@@ -367,22 +381,22 @@ function HighlightCard({
         </Field>
 
         <div className="flex flex-wrap items-center gap-2 pt-1">
-          {item.documentId === null ? (
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              onClick={() => onEdit(item)}
-            >
-              <Pencil className="size-3.5" aria-hidden="true" />
-              <span>Edit</span>
-            </Button>
-          ) : null}
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={deleting}
+            onClick={() => onEdit(item)}
+          >
+            <Pencil className="size-3.5" aria-hidden="true" />
+            <span>Edit</span>
+          </Button>
 
           <Button
             type="button"
             size="sm"
             variant="outline"
+            disabled={deleting}
             onClick={() => onAssign(item)}
           >
             <FolderPlus className="size-3.5" aria-hidden="true" />
@@ -393,6 +407,7 @@ function HighlightCard({
             type="button"
             size="sm"
             variant="ghost"
+            disabled={deleting}
             onClick={() => onUpgrade(item.id, "cloze")}
           >
             <Sparkles className="size-3.5" aria-hidden="true" />
@@ -403,10 +418,38 @@ function HighlightCard({
             type="button"
             size="sm"
             variant="ghost"
+            disabled={deleting}
             onClick={() => onUpgrade(item.id, "qa")}
           >
             <span>Make Q&amp;A</span>
           </Button>
+
+          <AlertDialog>
+            <AlertDialogTrigger variant="ghost" size="sm" disabled={deleting}>
+              <Trash2 className="size-3.5" aria-hidden="true" />
+              <span>Delete</span>
+            </AlertDialogTrigger>
+            <AlertDialogBackdrop />
+            <AlertDialogContent>
+              <AlertDialogTitle>Delete Highlight?</AlertDialogTitle>
+              <AlertDialogDescription>
+                This removes the Highlight and its linked Recall Cards. Repeat
+                imports will not bring this Highlight back.
+              </AlertDialogDescription>
+              <div className="flex justify-end gap-2">
+                <AlertDialogClose variant="outline">Cancel</AlertDialogClose>
+                <AlertDialogClose
+                  variant="destructive"
+                  value="confirm"
+                  data-agent-confirm="Soft-deletes the Highlight and cascades to its Recall Cards and Learning Enrolments"
+                  disabled={deleting}
+                  onClick={() => onDelete(item.id)}
+                >
+                  {deleting ? "Deleting..." : "Delete Highlight"}
+                </AlertDialogClose>
+              </div>
+            </AlertDialogContent>
+          </AlertDialog>
         </div>
       </CardContent>
     </Card>
@@ -470,6 +513,9 @@ function EditStandaloneDialog({
     };
   }, []);
 
+  const isDocumentHighlight =
+    highlight !== null && highlight.documentId !== null;
+
   async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (highlight === null || draft.text.trim().length === 0) return;
@@ -477,17 +523,26 @@ function EditStandaloneDialog({
     setConflict(null);
     try {
       const client = createApiClient();
-      await updateStandaloneHighlight(client, {
-        id: highlight.id,
-        text: draft.text.trim(),
-        note: normalizeOptionalText(draft.note),
-        provenance: draft.provenance,
-        attributedTo: normalizeOptionalText(draft.attributedTo),
-        attributedWork: normalizeOptionalText(draft.attributedWork),
-        attributedUrl: normalizeOptionalText(draft.attributedUrl),
-        attributedLocator: normalizeOptionalText(draft.attributedLocator),
-      });
-      toast.success("Standalone Highlight updated.");
+      if (highlight.documentId !== null) {
+        await updateHighlight(client, {
+          id: highlight.id,
+          text: draft.text.trim(),
+          note: normalizeOptionalText(draft.note),
+        });
+        toast.success("Highlight updated.");
+      } else {
+        await updateStandaloneHighlight(client, {
+          id: highlight.id,
+          text: draft.text.trim(),
+          note: normalizeOptionalText(draft.note),
+          provenance: draft.provenance,
+          attributedTo: normalizeOptionalText(draft.attributedTo),
+          attributedWork: normalizeOptionalText(draft.attributedWork),
+          attributedUrl: normalizeOptionalText(draft.attributedUrl),
+          attributedLocator: normalizeOptionalText(draft.attributedLocator),
+        });
+        toast.success("Standalone Highlight updated.");
+      }
       if (mountedRef.current) {
         onOpenChange(false);
       }
@@ -500,9 +555,7 @@ function EditStandaloneDialog({
         }
       } else {
         toast.error(
-          err instanceof Error
-            ? err.message
-            : "Could not update Standalone Highlight.",
+          err instanceof Error ? err.message : "Could not update Highlight.",
         );
       }
     } finally {
@@ -516,9 +569,13 @@ function EditStandaloneDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogBackdrop />
       <DialogContent className="max-w-xl">
-        <DialogTitle>Edit Standalone Highlight</DialogTitle>
+        <DialogTitle>
+          {isDocumentHighlight ? "Edit Highlight" : "Edit Standalone Highlight"}
+        </DialogTitle>
         <DialogDescription>
-          Update passage text, provenance, reflection note, or attribution.
+          {isDocumentHighlight
+            ? "Update passage text or reflection note. Repeat imports keep your edits intact."
+            : "Update passage text, provenance, reflection note, or attribution."}
         </DialogDescription>
         <form
           onSubmit={(event) => void handleSubmit(event)}
@@ -531,11 +588,38 @@ function EditStandaloneDialog({
             />
           ) : null}
 
-          <StandaloneHighlightFields
-            draft={draft}
-            onChange={setDraft}
-            disabled={saving}
-          />
+          {isDocumentHighlight ? (
+            <>
+              <Field>
+                <FieldLabel>Passage text</FieldLabel>
+                <Textarea
+                  required
+                  disabled={saving}
+                  value={draft.text}
+                  onValueChange={(value) =>
+                    setDraft((prev) => ({ ...prev, text: value }))
+                  }
+                />
+              </Field>
+              <Field>
+                <FieldLabel>Reflection note</FieldLabel>
+                <Input
+                  disabled={saving}
+                  value={draft.note}
+                  onValueChange={(value) =>
+                    setDraft((prev) => ({ ...prev, note: value }))
+                  }
+                  placeholder="Optional reflection note"
+                />
+              </Field>
+            </>
+          ) : (
+            <StandaloneHighlightFields
+              draft={draft}
+              onChange={setDraft}
+              disabled={saving}
+            />
+          )}
 
           <div className="mt-2 flex justify-end gap-2">
             <DialogClose disabled={saving}>Cancel</DialogClose>
@@ -745,6 +829,9 @@ export default function HighlightsPage() {
     ReadonlySet<string>
   >(() => new Set());
   const [busyEnrolmentId, setBusyEnrolmentId] = useState<string | null>(null);
+  const [deletingHighlightId, setDeletingHighlightId] = useState<string | null>(
+    null,
+  );
   const [assignHighlight, setAssignHighlight] = useState<HighlightItem | null>(
     null,
   );
@@ -869,7 +956,7 @@ export default function HighlightsPage() {
       const inCurrent = visibleHighlightsRef.current.find(
         (item) => item.id === highlightId,
       );
-      if (inCurrent !== undefined && inCurrent.documentId === null) {
+      if (inCurrent !== undefined) {
         openEditSession(inCurrent);
         return;
       }
@@ -877,15 +964,12 @@ export default function HighlightsPage() {
         const client = createApiClient();
         const res = await listHighlights(client, {
           highlightId,
-          origin: "standalone",
           limit: 1,
         });
         if (seq !== editLookupSeqRef.current) {
           return;
         }
-        const match = res.highlights.find(
-          (item) => item.id === highlightId && item.documentId === null,
-        );
+        const match = res.highlights.find((item) => item.id === highlightId);
         if (match !== undefined) {
           openEditSession(match);
         } else {
@@ -1051,6 +1135,27 @@ export default function HighlightsPage() {
     }
   }
 
+  async function handleDeleteHighlight(highlightId: string) {
+    setDeletingHighlightId(highlightId);
+    try {
+      await runWithViewRefresh(
+        requestGuard,
+        async () => {
+          const client = createApiClient();
+          await deleteHighlight(client, highlightId);
+          toast.success("Highlight deleted.");
+        },
+        loadHighlightsForView,
+      );
+    } catch (err) {
+      toast.error(
+        err instanceof Error ? err.message : "Could not delete Highlight.",
+      );
+    } finally {
+      setDeletingHighlightId((prev) => (prev === highlightId ? null : prev));
+    }
+  }
+
   return (
     <div className="flex flex-col gap-6">
       <header className="flex flex-wrap items-end justify-between gap-4">
@@ -1167,6 +1272,7 @@ export default function HighlightsPage() {
                   item={item}
                   enrolled={enrolledHighlightIds.has(item.id)}
                   enrolmentBusy={busyEnrolmentId === item.id}
+                  deleting={deletingHighlightId === item.id}
                   onToggleEnrolment={(id, enrol) =>
                     void handleToggleEnrolment(id, enrol)
                   }
@@ -1174,6 +1280,7 @@ export default function HighlightsPage() {
                     editLookupSeqRef.current += 1;
                     openEditSession(target);
                   }}
+                  onDelete={(id) => void handleDeleteHighlight(id)}
                   onAssign={(target) => {
                     setAssignHighlight(target);
                     setAssignDialogOpen(true);
