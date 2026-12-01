@@ -693,6 +693,11 @@ export interface NoteFlushMeta {
   readonly remainingDraft: OfflineNoteDraft | null;
 }
 
+export interface NoteSaveMeta {
+  readonly hasUnsavedChanges: boolean;
+  readonly isEditorDirty: () => boolean;
+}
+
 export function NoteEditor({
   mode,
   spaceId,
@@ -722,7 +727,7 @@ export function NoteEditor({
   readonly outgoingLinks?: readonly NoteOutgoingLinkDto[];
   readonly linkTargets: readonly NoteMentionTarget[];
   readonly offlineDraft?: OfflineNoteDraft | null;
-  readonly onSaved?: (detail: NoteDetailResponse) => void;
+  readonly onSaved?: (detail: NoteDetailResponse, meta: NoteSaveMeta) => void;
   readonly onOfflineDraftSaved?: (draft: OfflineNoteDraft) => void;
   readonly onUseServerVersion?: (() => void) | undefined;
   readonly onDeleted?: (() => void) | undefined;
@@ -965,6 +970,12 @@ export function NoteEditor({
       return;
     }
 
+    const submittedFields = {
+      title,
+      slug,
+      bodyMarkdown,
+    };
+
     setSaving(true);
     try {
       if (typeof navigator !== "undefined" && navigator.onLine === false) {
@@ -994,15 +1005,26 @@ export function NoteEditor({
         });
       await deleteOfflineNoteDraft(draftKey).catch(() => undefined);
       setActiveDraft(null);
+      slugEditedRef.current = true;
       savedSnapshotRef.current = {
         title: detail.note.title,
         slug: detail.note.slug,
         bodyMarkdown: detail.note.bodyMarkdown,
       };
+      const hasUnsavedChanges =
+        liveFieldsRef.current.title !== submittedFields.title ||
+        liveFieldsRef.current.slug !== submittedFields.slug ||
+        liveFieldsRef.current.bodyMarkdown !== submittedFields.bodyMarkdown;
       toast.success(
-        mode === "edit" ? "Evergreen Note updated." : "Evergreen Note created.",
+        hasUnsavedChanges
+          ? mode === "edit"
+            ? "Evergreen Note updated. Your newer edits stay in the editor."
+            : "Evergreen Note created. Your newer edits stay in the editor."
+          : mode === "edit"
+            ? "Evergreen Note updated."
+            : "Evergreen Note created.",
       );
-      onSaved?.(detail);
+      onSaved?.(detail, { hasUnsavedChanges, isEditorDirty });
     } catch (err) {
       if (isOfflineNetworkFailure(err) && spaceId !== null) {
         await persistOfflineDraft();

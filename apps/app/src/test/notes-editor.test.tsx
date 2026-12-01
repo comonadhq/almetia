@@ -1533,4 +1533,125 @@ describe("Web Evergreen Notes editor and offline store [control:notes-offline-dr
     });
     expect(await listOfflineNoteDrafts(SPACE_A)).toEqual([]);
   });
+
+  test("preserves edits typed while online createNote is pending and switches composer to edit mode", async () => {
+    const CREATED_NOTE_ID = "99999999-9999-4999-8999-999999999901";
+    let resolveCreate: (() => void) | undefined;
+    let releaseCreateStarted: (() => void) | undefined;
+    const createStarted = new Promise<void>((resolve) => {
+      releaseCreateStarted = resolve;
+    });
+    const updateInputs: Record<string, unknown>[] = [];
+    let createCalls = 0;
+
+    installFetchMock((url, init) => {
+      if (url.includes("/trpc/space.me")) {
+        return trpcOk(makeSpaceResponse(SPACE_A));
+      }
+      if (url.includes("/trpc/notes.list")) {
+        return trpcOk({ notes: [] });
+      }
+      if (url.includes("/trpc/documents.list")) {
+        return trpcOk({ documents: [] });
+      }
+      if (url.includes("/trpc/highlights.list")) {
+        return trpcOk({ highlights: [] });
+      }
+      if (url.includes("/trpc/notes.create")) {
+        createCalls += 1;
+        releaseCreateStarted?.();
+        return new Promise<Response>((resolve) => {
+          resolveCreate = () => {
+            resolve(
+              trpcOk({
+                note: {
+                  id: CREATED_NOTE_ID,
+                  spaceId: SPACE_A,
+                  title: "Online Note",
+                  slug: "online-note",
+                  bodyMarkdown: "Initial line.",
+                  syncSeq: 5,
+                  createdAt: "2026-12-01T15:20:00.000Z",
+                  updatedAt: "2026-12-01T15:20:00.000Z",
+                },
+                outgoingLinks: [],
+                backlinks: [],
+              }),
+            );
+          };
+        });
+      }
+      if (url.includes("/trpc/notes.update")) {
+        const input = readTrpcInput(url, init);
+        if (typeof input === "object" && input !== null) {
+          updateInputs.push(input as Record<string, unknown>);
+        }
+        return trpcOk({
+          note: {
+            id: CREATED_NOTE_ID,
+            spaceId: SPACE_A,
+            title: "Online Note",
+            slug: "online-note",
+            bodyMarkdown: "Initial line. Typed while creating.",
+            syncSeq: 6,
+            createdAt: "2026-12-01T15:20:00.000Z",
+            updatedAt: "2026-12-01T15:21:00.000Z",
+          },
+          outgoingLinks: [],
+          backlinks: [],
+        });
+      }
+      return trpcOk({});
+    });
+
+    const { default: NotesIndexPage } =
+      await import("@/app/(portal)/notes/page");
+    const user = userEvent.setup();
+    render(<NotesIndexPage />);
+
+    const newNoteButtons = await screen.findAllByRole("button", {
+      name: "New Note",
+    });
+    const firstBtn = newNoteButtons[0];
+    if (firstBtn === undefined) {
+      throw new Error("Expected New Note button");
+    }
+    await user.click(firstBtn);
+
+    const titleInput = await screen.findByRole("textbox", {
+      name: "Note title",
+    });
+    const bodyInput = screen.getByRole("textbox", { name: "Note body" });
+    await user.type(titleInput, "Online Note");
+    await user.type(bodyInput, "Initial line.");
+    await user.click(screen.getByRole("button", { name: "Create Note" }));
+    await createStarted;
+
+    await user.click(bodyInput);
+    await user.type(bodyInput, " Typed while creating.");
+
+    await act(async () => {
+      resolveCreate?.();
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText("Edit Evergreen Note")).toBeTruthy();
+    });
+    expect(testNavigation.pushed).toEqual([]);
+    expect(screen.getByRole("textbox", { name: "Note body" })).toHaveProperty(
+      "value",
+      "Initial line. Typed while creating.",
+    );
+
+    await user.click(screen.getByRole("button", { name: "Save Note" }));
+    await waitFor(() => {
+      expect(updateInputs).toHaveLength(1);
+    });
+    expect(createCalls).toBe(1);
+    expect(updateInputs[0]?.id).toBe(CREATED_NOTE_ID);
+    expect(updateInputs[0]?.bodyMarkdown).toBe(
+      "Initial line. Typed while creating.",
+    );
+    expect(testNavigation.pushed).toEqual([`/notes/${CREATED_NOTE_ID}`]);
+  });
 });

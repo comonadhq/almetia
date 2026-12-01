@@ -44,6 +44,7 @@ import {
 } from "@/lib/api";
 import {
   type AppliedOfflineNote,
+  buildOfflineDraftKey,
   deleteOfflineNoteDraft,
   ensureOfflineSpace,
   flushOfflineNoteDrafts,
@@ -466,8 +467,27 @@ export default function NotesIndexPage() {
           initialUpdatedAt={syncedComposerNote?.updatedAt}
           offlineDraft={activeNewDraft}
           linkTargets={linkTargets}
-          onSaved={(detail) => {
+          onSaved={(detail, meta) => {
             setActiveNewDraft(null);
+            if (spaceId !== null) {
+              void listOfflineNoteDrafts(spaceId).then(setOfflineDrafts);
+            }
+            if (meta.hasUnsavedChanges) {
+              setSyncedComposerNote({
+                draftKey: buildOfflineDraftKey({
+                  noteId: detail.note.id,
+                  slug: detail.note.slug,
+                }),
+                noteId: detail.note.id,
+                slug: detail.note.slug,
+                title: detail.note.title,
+                bodyMarkdown: detail.note.bodyMarkdown,
+                syncSeq: detail.note.syncSeq,
+                updatedAt: detail.note.updatedAt,
+              });
+              void loadWorkspaceData(searchQuery);
+              return;
+            }
             setSyncedComposerNote(null);
             setComposerOpen(false);
             router.push(`/notes/${detail.note.id}`);
