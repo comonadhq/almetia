@@ -1,7 +1,7 @@
 {
   "version": 1,
   "change": "b17-s1",
-  "base": "c2a3285fb5611fbbf000f58d93c5a49e08b0e9d5",
+  "base": "67492bf732e715959b60be5ea31a25d8af94b200",
   "scope": [
     {
       "path": ".astack/proof/*",
@@ -120,7 +120,7 @@
       "obligation": "B17-EXPORT-1"
     },
     {
-      "path": "tooling/e2e/ui-smoke.spec.ts",
+      "path": "tooling/e2e/ui-smoke-export-delete.spec.ts",
       "obligation": "B17-UI-1"
     }
   ],

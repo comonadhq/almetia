@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "specs": ["formal/ci-caches-contract.md"],
+  "tests": ["tooling/ci-workflow.test.ts"],
+  "links": [
+    {
+      "criterion": "CI-CACHE-HYGIENE",
+      "controls": ["ci-cache-contract"]
+    },
+    {
+      "criterion": "CI-CACHE-PARTITION",
+      "controls": ["ci-suite-partition"]
+    }
+  ],
+  "exemptions": [
+    {
+      "control": "ci-parallel-contract",
+      "kind": "regression",
+      "reason": "Preserves parallelization and cancellation guards verified in PR 2."
+    }
+  ]
+}

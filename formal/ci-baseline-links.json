@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "specs": ["formal/ci-baseline-contract.md"],
+  "tests": ["tooling/ci-baseline.test.ts"],
+  "links": [
+    {
+      "criterion": "CI-BASE-METRICS",
+      "controls": ["ci-baseline-metrics"]
+    },
+    {
+      "criterion": "CI-BASE-SANITIZE",
+      "controls": ["ci-baseline-sanitization"]
+    }
+  ],
+  "exemptions": []
+}

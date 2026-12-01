@@ -1,0 +1,214 @@
+import { describe, expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { z } from "zod";
+import {
+  assignShards,
+  discoverSuiteFiles,
+  estimateFileDurationMs,
+  extractPlaywrightFileDurations,
+  loadTimingsFile,
+  mergeTimingsRunningAverage,
+  parseShardSpec,
+  resolveShardPackageConcurrency,
+  type ShardReport,
+  verifyShardReports,
+  writeTimingsFile,
+} from "./ci-shard";
+
+const CHECK_WORKFLOW_PATH = resolve(
+  import.meta.dir,
+  "../.github/workflows/check.yml",
+);
+const TIMINGS_FILE_PATH = resolve(import.meta.dir, "./ci/test-timings.json");
+
+describe("tooling/ci-shard", () => {
+  test("[control:ci-shard-balance] assigns files longest-first to the lightest shard and weighs unmeasured files by bytes * 0.05", () => {
+    expect(
+      estimateFileDurationMs("a.test.ts", { "a.test.ts": 420 }, 1000),
+    ).toBe(420);
+    expect(estimateFileDurationMs("new.test.ts", {}, 2000)).toBe(100);
+    expect(estimateFileDurationMs("tiny.test.ts", {}, 10)).toBe(1);
+
+    const files = [
+      "a.test.ts",
+      "b.test.ts",
+      "c.test.ts",
+      "d.test.ts",
+      "e.test.ts",
+    ];
+    const timings = {
+      "a.test.ts": 1000,
+      "b.test.ts": 900,
+      "c.test.ts": 500,
+      "d.test.ts": 450,
+    };
+    const sizes: Record<string, number> = {
+      "e.test.ts": 10_000,
+    };
+    const shards = assignShards(files, 2, timings, (f) => sizes[f] ?? 100);
+    expect(shards).toHaveLength(2);
+    expect(shards[0]?.estimatedMs).toBe(1500);
+    expect(shards[1]?.estimatedMs).toBe(1850);
+
+    const allAssigned = shards.flatMap((s) => s.files).sort();
+    expect(allAssigned).toEqual(files);
+    expect(parseShardSpec("2/3")).toEqual({ shardIndex: 2, shardCount: 3 });
+    expect(() => parseShardSpec("4/3")).toThrow();
+    expect(resolveShardPackageConcurrency("db", 4)).toBe(1);
+    expect(resolveShardPackageConcurrency("unit", 2)).toBe(2);
+  });
+
+  test("[control:ci-shard-average] merges per-file durations using running average (old + measured) / 2 and extracts Playwright JSON timings", () => {
+    const merged = mergeTimingsRunningAverage(
+      { "a.test.ts": 100, "old.test.ts": 50 },
+      { "a.test.ts": 200, "new.test.ts": 75 },
+    );
+    expect(merged).toEqual({
+      "a.test.ts": 150,
+      "new.test.ts": 75,
+      "old.test.ts": 50,
+    });
+
+    const pwDurations = extractPlaywrightFileDurations({
+      suites: [
+        {
+          file: "ui-smoke.spec.ts",
+          specs: [
+            { tests: [{ results: [{ duration: 1200 }] }] },
+            { tests: [{ results: [{ duration: 14800 }] }] },
+          ],
+        },
+        {
+          suites: [
+            {
+              file: "ui-smoke-web-reader.spec.ts",
+              specs: [{ tests: [{ results: [{ duration: 13150.4 }] }] }],
+            },
+          ],
+        },
+      ],
+    });
+    expect(pwDurations).toEqual({
+      "tooling/e2e/ui-smoke-web-reader.spec.ts": 13150,
+      "tooling/e2e/ui-smoke.spec.ts": 16000,
+    });
+
+    const tempDir = mkdtempSync(join(tmpdir(), "almetia-timings-test-"));
+    try {
+      const targetPath = join(tempDir, "timings.json");
+      writeTimingsFile(targetPath, merged);
+      expect(loadTimingsFile(targetPath)).toEqual(merged);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test("[control:ci-shard-coverage] detects missing files, duplicate files, and imbalance above 15%", () => {
+    const expected = ["a.test.ts", "b.test.ts", "c.test.ts", "d.test.ts"];
+    const balancedReports: ShardReport[] = [
+      {
+        suite: "db",
+        shardIndex: 1,
+        shardCount: 2,
+        wallDurationMs: 10_200,
+        files: ["a.test.ts", "c.test.ts"],
+        fileDurationsMs: { "a.test.ts": 6000, "c.test.ts": 4200 },
+      },
+      {
+        suite: "db",
+        shardIndex: 2,
+        shardCount: 2,
+        wallDurationMs: 9800,
+        files: ["b.test.ts", "d.test.ts"],
+        fileDurationsMs: { "b.test.ts": 5800, "d.test.ts": 4000 },
+      },
+    ];
+    const ok = verifyShardReports(expected, balancedReports, 0.15);
+    expect(ok.coverageOk).toBe(true);
+    expect(ok.balanceOk).toBe(true);
+    expect(ok.missing).toEqual([]);
+    expect(ok.duplicates).toEqual([]);
+    expect(ok.imbalanceRatio).toBeLessThanOrEqual(0.15);
+
+    const [firstReport, secondReport] = balancedReports;
+    if (firstReport === undefined || secondReport === undefined) {
+      throw new Error("Expected two balanced shard reports");
+    }
+
+    const missingOne = verifyShardReports(expected, [firstReport]);
+    expect(missingOne.coverageOk).toBe(false);
+    expect(missingOne.missing).toEqual(["b.test.ts", "d.test.ts"]);
+
+    const skewed = verifyShardReports(
+      expected,
+      [
+        { ...firstReport, wallDurationMs: 20_000 },
+        { ...secondReport, wallDurationMs: 5000 },
+      ],
+      0.15,
+    );
+    expect(skewed.coverageOk).toBe(true);
+    expect(skewed.balanceOk).toBe(false);
+    expect(skewed.imbalanceRatio).toBeGreaterThan(0.15);
+  });
+
+  test("[control:ci-shard-workflow] repo timings cover every split UI spec under 20 s and workflow keeps required check names", () => {
+    const uiFiles = discoverSuiteFiles("ui");
+    expect(uiFiles.length).toBeGreaterThanOrEqual(7);
+    expect(uiFiles).toContain("tooling/e2e/ui-smoke.spec.ts");
+
+    const timings = loadTimingsFile(TIMINGS_FILE_PATH);
+    for (const file of uiFiles) {
+      const ms = timings[file];
+      expect(ms).toBeDefined();
+      expect(ms ?? Number.POSITIVE_INFINITY).toBeLessThanOrEqual(20_000);
+    }
+
+    const dbFiles = discoverSuiteFiles("db");
+    const unitFiles = discoverSuiteFiles("unit");
+    expect(dbFiles.length).toBeGreaterThan(30);
+    expect(unitFiles.length).toBeGreaterThan(40);
+    const repoRoot = resolve(import.meta.dir, "..");
+    const testToTestImports: string[] = [];
+    for (const file of [...dbFiles, ...unitFiles]) {
+      const content = readFileSync(resolve(repoRoot, file), "utf8");
+      if (/from\s+["'][^"']+\.test(?:\.[cm]?[jt]sx?)?["']/.test(content)) {
+        testToTestImports.push(file);
+      }
+    }
+    expect(testToTestImports).toEqual([]);
+    expect(Object.keys(timings).length).toBeGreaterThanOrEqual(100);
+    for (const ms of Object.values(timings)) {
+      expect(ms).toBeLessThanOrEqual(20_000);
+    }
+
+    const workflow = z
+      .object({
+        jobs: z.record(
+          z.string(),
+          z.object({
+            needs: z.union([z.string(), z.array(z.string())]).optional(),
+          }),
+        ),
+      })
+      .parse(Bun.YAML.parse(readFileSync(CHECK_WORKFLOW_PATH, "utf8")));
+
+    for (const requiredJob of [
+      "static",
+      "typecheck",
+      "test-db-shard",
+      "test",
+      "test-unit",
+      "test-ui-shard",
+      "test-ui",
+      "build",
+      "proof",
+      "check",
+      "update-test-timings",
+    ]) {
+      expect(workflow.jobs[requiredJob]).toBeDefined();
+    }
+  });
+});

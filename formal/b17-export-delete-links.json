@@ -5,7 +5,7 @@
     "tooling/e2e/pilot-m5/export-delete.test.ts",
     "apps/app/src/test/export-delete.test.tsx",
     "tooling/ui-controls.test.ts",
-    "tooling/e2e/ui-smoke.spec.ts"
+    "tooling/e2e/ui-smoke-export-delete.spec.ts"
   ],
   "links": [
     {
@@ -29,31 +29,5 @@
       "controls": ["b17-portal-ui", "raw-controls", "b17-ui-smoke"]
     }
   ],
-  "exemptions": [
-    {
-      "control": "ui-smoke",
-      "kind": "regression",
-      "reason": "Preserves the M2 portal route Playwright smoke test in tooling/e2e/ui-smoke.spec.ts."
-    },
-    {
-      "control": "b09-ui-smoke",
-      "kind": "regression",
-      "reason": "Preserves the B09 Web Reader Playwright smoke test in tooling/e2e/ui-smoke.spec.ts."
-    },
-    {
-      "control": "b14-ui-smoke",
-      "kind": "regression",
-      "reason": "Preserves the B14 daily review Playwright smoke test in tooling/e2e/ui-smoke.spec.ts."
-    },
-    {
-      "control": "b15-ui-smoke",
-      "kind": "regression",
-      "reason": "Preserves the B15 Evergreen Notes Playwright smoke test in tooling/e2e/ui-smoke.spec.ts."
-    },
-    {
-      "control": "b16-ui-smoke",
-      "kind": "regression",
-      "reason": "Preserves the B16 repeat imports and Highlight edit Playwright smoke test in tooling/e2e/ui-smoke.spec.ts."
-    }
-  ]
+  "exemptions": []
 }

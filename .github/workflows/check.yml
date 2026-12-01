@@ -10,8 +10,8 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && format('{0}-{1}', github.event_name, github.sha) || github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: ${{ (github.ref == 'refs/heads/main' || github.event_name == 'merge_group') && format('{0}-{1}-{2}', github.workflow, github.event_name, github.run_id) || format('{0}-{1}', github.workflow, github.ref) }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.event_name != 'merge_group' }}
 
 permissions:
   contents: read
@@ -19,60 +19,218 @@ permissions:
 jobs:
   static:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          bun-version: "1.4.4"
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
+          fetch-depth: 0
+          filter: blob:none
+      - uses: ./.github/actions/setup-workspace
       - name: Lint
+        if: ${{ !cancelled() }}
         run: bun run lint
       - name: React Doctor
+        if: ${{ !cancelled() }}
         run: bun run lint:react-doctor
       - name: Format check
+        if: ${{ !cancelled() }}
         run: bun run format:check
       - name: Boundaries check
+        if: ${{ !cancelled() }}
         run: bun run boundaries:check
+      - name: Schema drift
+        if: ${{ !cancelled() }}
+        run: bun run schema:drift
+
+  typecheck:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          filter: blob:none
+      - uses: ./.github/actions/setup-workspace
+        with:
+          turbo-scope: typecheck
       - name: Typecheck
         run: bun run typecheck
 
-  test:
+  test-unit:
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: supabase/setup-cli@v2
-        timeout-minutes: 3
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          version: "3.2.0"
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: "1.4.4"
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
-      - name: Start local Supabase
-        run: bun run supabase:start
-      - name: Test suite, pgTAP, schema drift, and boundaries
-        timeout-minutes: 12
-        run: bun run test
-      - name: Install Playwright Chromium
-        run: bunx --no-install playwright install --with-deps chromium
-      - name: UI axe smoke
+          fetch-depth: 0
+          filter: blob:none
+      - uses: ./.github/actions/setup-workspace
+      - name: Unit test suite
         timeout-minutes: 10
-        run: bun run test:e2e:ui
+        run: bun tooling/ci-shard.ts run-unit --shard 1/1 --timings tooling/ci/test-timings.json --report /tmp/shard-reports/unit-1.json
+      - name: Verify unit test file coverage
+        run: bun tooling/ci-shard.ts verify --suite unit --reports-dir /tmp/shard-reports
+      - name: Upload unit timing report
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: shard-report-unit-1
+          path: /tmp/shard-reports/unit-1.json
+          retention-days: 1
+
+  test-db-shard:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          filter: blob:none
+      - uses: ./.github/actions/setup-supabase-cli
+      - uses: ./.github/actions/setup-workspace
+      - name: Start throwaway Postgres-only Supabase
+        run: bun tooling/ci-supabase.ts start-db
+      - name: DB integration shard
+        timeout-minutes: 12
+        run: bun tooling/ci-shard.ts run-db --shard ${{ matrix.shard }}/2 --timings tooling/ci/test-timings.json --report /tmp/shard-reports/db-${{ matrix.shard }}.json
+      - name: pgTAP database tests
+        if: ${{ !cancelled() && matrix.shard == 1 }}
+        timeout-minutes: 5
+        run: bun tooling/ci-supabase.ts test-pgtap
+      - name: Upload DB shard report
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: shard-report-db-${{ matrix.shard }}
+          path: /tmp/shard-reports/db-${{ matrix.shard }}.json
+          retention-days: 1
+
+  test:
+    needs: [test-db-shard]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          filter: blob:none
+      - uses: ./.github/actions/setup-workspace
+      - name: Download DB shard reports
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: shard-report-db-*
+          path: /tmp/shard-reports
+          merge-multiple: true
+      - name: Verify every DB test file ran across shards
+        run: bun tooling/ci-shard.ts verify --suite db --reports-dir /tmp/shard-reports
+
+  test-ui-shard:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          filter: blob:none
+      - uses: ./.github/actions/setup-supabase-cli
+      - uses: ./.github/actions/setup-workspace
+        with:
+          turbo-scope: ui-smoke
+      - name: Read Playwright version
+        id: pw-ver
+        shell: bash
+        run: |
+          set -eo pipefail
+          ver=$(bun -e 'const pkg = await Bun.file("package.json").json(); console.log(pkg.workspaces.catalog["@playwright/test"]);')
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+      - name: Cache Playwright browsers
+        id: pw-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-chromium-${{ steps.pw-ver.outputs.version }}
+      - name: Prepare throwaway Supabase, Chromium, and portal build in parallel
+        shell: bash
+        env:
+          PW_CACHE_HIT: ${{ steps.pw-cache.outputs.cache-hit }}
+        run: |
+          set -eo pipefail
+          bun tooling/ci-supabase.ts start-ui > /tmp/supabase-ui.log 2>&1 &
+          supa_pid=$!
+          (
+            if [ "$PW_CACHE_HIT" = "true" ]; then
+              mapfile -t pw_bins < <(find "$HOME/.cache/ms-playwright" -type f \( -name "chrome" -o -name "chrome-headless-shell" \))
+              if [ "${#pw_bins[@]}" -gt 0 ] && ! ldd "${pw_bins[@]}" 2>/dev/null | grep -q "not found"; then
+                echo "Playwright Chromium restored from cache with all shared libraries present."
+              else
+                bunx --no-install playwright install-deps chromium
+              fi
+            else
+              bunx --no-install playwright install --with-deps chromium
+            fi
+          ) > /tmp/pw-install.log 2>&1 &
+          pw_pid=$!
+          build_status=0
+          bun tooling/ci-workflow.ts build-ui-app || build_status=$?
+          pw_status=0
+          wait "$pw_pid" || pw_status=$?
+          cat /tmp/pw-install.log
+          supa_status=0
+          wait "$supa_pid" || supa_status=$?
+          cat /tmp/supabase-ui.log
+          if [ "$build_status" -ne 0 ] || [ "$pw_status" -ne 0 ] || [ "$supa_status" -ne 0 ]; then
+            echo "prepare failed: build=$build_status playwright=$pw_status supabase=$supa_status" >&2
+            exit 1
+          fi
+      - name: UI axe smoke shard
+        timeout-minutes: 10
+        env:
+          ALMETIA_UI_SMOKE_SKIP_BUILD: "1"
+          ALMETIA_UI_SMOKE_WORKERS: "2"
+        run: bun tooling/ci-shard.ts run-ui --shard ${{ matrix.shard }}/2 --timings tooling/ci/test-timings.json --report /tmp/shard-reports/ui-${{ matrix.shard }}.json
+      - name: Upload UI shard report
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: shard-report-ui-${{ matrix.shard }}
+          path: /tmp/shard-reports/ui-${{ matrix.shard }}.json
+          retention-days: 1
+
+  test-ui:
+    needs: [test-ui-shard]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          filter: blob:none
+      - uses: ./.github/actions/setup-workspace
+      - name: Download UI shard reports
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: shard-report-ui-*
+          path: /tmp/shard-reports
+          merge-multiple: true
+      - name: Verify every UI spec ran across shards
+        run: bun tooling/ci-shard.ts verify --suite ui --reports-dir /tmp/shard-reports
 
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          bun-version: "1.4.4"
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
+          fetch-depth: 0
+          filter: blob:none
+      - uses: ./.github/actions/setup-workspace
+        with:
+          turbo-scope: build
       - name: Build all apps
         run: bun run build
 
@@ -80,23 +238,25 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           fetch-depth: 0
-      - uses: oven-sh/setup-bun@v2
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
         with:
           bun-version: "1.4.4"
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
       - name: Resolve proof base
         id: proof-base
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          GIT_REF: ${{ github.ref }}
         run: |
           set -eo pipefail
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            git fetch --no-tags origin "refs/heads/${{ github.base_ref }}:refs/remotes/origin/${{ github.base_ref }}"
-            echo "base=origin/${{ github.base_ref }}" >> "$GITHUB_OUTPUT"
-          elif [ "${{ github.event_name }}" = "push" ] && [ "${{ github.ref }}" = "refs/heads/main" ]; then
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            git fetch --no-tags origin "refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+            echo "base=origin/${BASE_REF}" >> "$GITHUB_OUTPUT"
+          elif [ "$EVENT_NAME" = "push" ] && [ "$GIT_REF" = "refs/heads/main" ]; then
             echo "base=HEAD^1" >> "$GITHUB_OUTPUT"
           else
             git fetch --no-tags origin "refs/heads/main:refs/remotes/origin/main" || true
@@ -107,16 +267,56 @@ jobs:
         env:
           PROOF_BASE: ${{ steps.proof-base.outputs.base }}
 
+  update-test-timings:
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    needs: [test, test-unit, test-ui]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: main
+      - uses: ./.github/actions/setup-workspace
+      - name: Download all shard timing reports
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: shard-report-*
+          path: /tmp/shard-reports
+          merge-multiple: true
+      - name: Merge running-average test timings
+        run: bun tooling/ci-shard.ts merge-timings --timings tooling/ci/test-timings.json --reports-dir /tmp/shard-reports
+      - name: Commit updated test timings on main
+        shell: bash
+        run: |
+          set -eo pipefail
+          if git diff --quiet tooling/ci/test-timings.json; then
+            echo "Test timings unchanged."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add tooling/ci/test-timings.json
+          git commit -m "chore(ci): update running-average test shard timings [skip ci]"
+          git push origin HEAD:main
+
   check:
-    needs: [static, test, build, proof]
+    needs: [static, typecheck, test, test-unit, test-ui, build, proof]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Verify all required checks passed
         run: |
-          if [ "${{ needs.static.result }}" != "success" ] || [ "${{ needs.test.result }}" != "success" ] || [ "${{ needs.build.result }}" != "success" ] || [ "${{ needs.proof.result }}" != "success" ]; then
-            echo "static=${{ needs.static.result }} test=${{ needs.test.result }} build=${{ needs.build.result }} proof=${{ needs.proof.result }}"
+          if [ "${{ needs.static.result }}" != "success" ] || \
+             [ "${{ needs.typecheck.result }}" != "success" ] || \
+             [ "${{ needs.test.result }}" != "success" ] || \
+             [ "${{ needs.test-unit.result }}" != "success" ] || \
+             [ "${{ needs.test-ui.result }}" != "success" ] || \
+             [ "${{ needs.build.result }}" != "success" ] || \
+             [ "${{ needs.proof.result }}" != "success" ]; then
+            echo "static=${{ needs.static.result }} typecheck=${{ needs.typecheck.result }} test=${{ needs.test.result }} test-unit=${{ needs.test-unit.result }} test-ui=${{ needs.test-ui.result }} build=${{ needs.build.result }} proof=${{ needs.proof.result }}"
             exit 1
           fi
           echo "All check gates passed."
