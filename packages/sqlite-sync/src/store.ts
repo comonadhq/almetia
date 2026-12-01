@@ -1803,7 +1803,7 @@ export function createLocalSpaceStore(
 
   function evictReadSnapshotsInTx(options: {
     readonly targetBytes: number;
-    readonly pinnedDocumentId: string | null;
+    readonly protectedDocumentIds: readonly string[];
     readonly nowIso: string;
   }): {
     readonly evictedDocumentIds: readonly string[];
@@ -1815,6 +1815,11 @@ export function createLocalSpaceStore(
     let freedBytes = 0;
 
     if (remainingBytes > options.targetBytes) {
+      const uniqueProtected = [...new Set(options.protectedDocumentIds)];
+      const exclusionClause =
+        uniqueProtected.length > 0
+          ? `and ds.document_id not in (${uniqueProtected.map(() => "?").join(", ")})`
+          : "";
       const candidates = driver
         .all(
           `select
@@ -1834,10 +1839,10 @@ export function createLocalSpaceStore(
            where ds.deleted_at is null
              and d.deleted_at is null
              and (d.reading_status = 'archived' or d.reading_progress >= 0.9)
-             and (? is null or ds.document_id <> ?)
+             ${exclusionClause}
            group by ds.document_id, ds.space_id
            order by recent_accessed_at asc, oldest_captured_at asc, ds.document_id asc`,
-          [options.pinnedDocumentId, options.pinnedDocumentId],
+          uniqueProtected,
         )
         .map((row) => EvictionCandidateRowSchema.parse(row));
 
@@ -1880,6 +1885,7 @@ export function createLocalSpaceStore(
   function evictSnapshotsToCapInTx(options?: {
     readonly maxBytes?: number | undefined;
     readonly pinnedDocumentId?: string | null | undefined;
+    readonly extraProtectedDocumentIds?: readonly string[] | undefined;
     readonly nowIso?: string | undefined;
   }): SnapshotEvictionReport {
     const effectiveCap = Math.max(
@@ -1890,11 +1896,15 @@ export function createLocalSpaceStore(
       options?.pinnedDocumentId !== undefined
         ? options.pinnedDocumentId
         : pinnedDocumentId;
+    const protectedDocumentIds = [
+      ...(effectivePin !== null ? [effectivePin] : []),
+      ...(options?.extraProtectedDocumentIds ?? []),
+    ];
     const evictedAtIso = options?.nowIso ?? new Date().toISOString();
 
     const evicted = evictReadSnapshotsInTx({
       targetBytes: effectiveCap,
-      pinnedDocumentId: effectivePin,
+      protectedDocumentIds,
       nowIso: evictedAtIso,
     });
     const autoCachePaused = evicted.remainingBytes > effectiveCap;
@@ -1979,10 +1989,10 @@ export function createLocalSpaceStore(
       driver.run("delete from evicted_snapshots where document_id = ?", [
         snap.documentId,
       ]);
-      const pinForEviction =
-        options?.pinDocument !== false ? snap.documentId : pinnedDocumentId;
+      const extraProtectedDocumentIds =
+        options?.pinDocument !== false ? [snap.documentId] : [];
       return evictSnapshotsToCapInTx({
-        pinnedDocumentId: pinForEviction,
+        extraProtectedDocumentIds,
         nowIso: accessedAt,
       });
     });
@@ -2127,7 +2137,8 @@ export function createLocalSpaceStore(
           ) {
             evictReadSnapshotsInTx({
               targetBytes: Math.max(0, snapshotCacheCapBytes - byteSize),
-              pinnedDocumentId,
+              protectedDocumentIds:
+                pinnedDocumentId !== null ? [pinnedDocumentId] : [],
               nowIso: new Date().toISOString(),
             });
             if (readTotalSnapshotBytes() + byteSize > snapshotCacheCapBytes) {

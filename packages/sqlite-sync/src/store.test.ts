@@ -3340,4 +3340,97 @@ describe("@almetia/sqlite-sync", () => {
     ).toBe(0);
     store.close();
   });
+
+  test("preserves the globally focused reader pin when another Document completes an on-demand Snapshot upsert", async () => {
+    const spaceId = "11111111-1111-4111-8111-111111111111";
+    const docA = "77777777-7777-4777-8777-777777777701";
+    const docB = "77777777-7777-4777-8777-777777777702";
+
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver, { snapshotCacheCapBytes: 150 });
+    store.initSchema();
+    store.setActiveSpaceId(spaceId);
+
+    store.applyDelta({
+      cursorXid: 1,
+      cursorSeq: 3,
+      nextCursor: { xid: 1, seq: 3 },
+      hasMore: false,
+      documents: [
+        {
+          id: docA,
+          spaceId,
+          kind: "web",
+          title: "Reader A Late Download",
+          author: null,
+          canonicalUrl: "https://example.com/reader-a",
+          readingStatus: "archived",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 1,
+          syncSeq: 1,
+          syncXid: 1,
+          updatedAt: "2026-12-01T00:00:00.000Z",
+          deletedAt: null,
+        },
+        {
+          id: docB,
+          spaceId,
+          kind: "web",
+          title: "Reader B Focused",
+          author: null,
+          canonicalUrl: "https://example.com/reader-b",
+          readingStatus: "archived",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 1,
+          syncSeq: 2,
+          syncXid: 1,
+          updatedAt: "2026-12-01T00:01:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      snapshots: [
+        {
+          id: "snap-reader-b",
+          spaceId,
+          documentId: docB,
+          markdownContent: "b".repeat(100),
+          extractedWith: "defuddle",
+          contentHash: "hash-reader-b",
+          syncSeq: 3,
+          syncXid: 1,
+          capturedAt: "2026-12-01T00:01:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+    });
+
+    store.setPinnedDocumentId(docB);
+    store.upsertDocumentSnapshot(
+      {
+        id: "snap-reader-a",
+        spaceId,
+        documentId: docA,
+        markdownContent: "a".repeat(100),
+        extractedWith: "defuddle",
+        contentHash: "hash-reader-a",
+        syncSeq: 4,
+        syncXid: 2,
+        capturedAt: "2026-12-01T00:02:00.000Z",
+        deletedAt: null,
+      },
+      { pinDocument: true },
+    );
+
+    expect(store.getDocumentDownloadState(docB)).toBe("downloaded");
+    expect(store.getDocumentDownloadState(docA)).toBe("downloaded");
+    store.close();
+  });
 });

@@ -267,6 +267,7 @@ export default function MobileDocumentReaderScreen() {
 
   useEffect(() => {
     if (
+      !isFocused ||
       !view.authorized ||
       view.snapshot !== null ||
       documentId === null ||
@@ -283,6 +284,7 @@ export default function MobileDocumentReaderScreen() {
     authToken,
     documentId,
     handleDownloadSnapshot,
+    isFocused,
     view.authorized,
     view.snapshot,
   ]);
