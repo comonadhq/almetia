@@ -16,7 +16,10 @@ import {
   executeCaptureReplay,
   executePurgeCompletedCapturePayloads,
 } from "@almetia/tasks/captures";
-import { executeCacheDocumentUrl } from "@almetia/tasks/documents";
+import {
+  executeCacheDocumentUrl,
+  sweepStalled,
+} from "@almetia/tasks/documents";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { Layer } from "effect";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
@@ -2652,5 +2655,98 @@ describe("pilot-m3 B08 Capture Events end-to-end journey", () => {
         ),
       );
     expect(keyedMemberships).toHaveLength(0);
+  });
+
+  test("exposes expired processing synchronous captures in recovery queries and transitions them to failed via sweepStalled", async () => {
+    const authHeaders = {
+      "content-type": "application/json",
+      authorization: `Bearer ${jwtA}`,
+    };
+    const uniq = Date.now();
+    const expiredNoteKey = `expired-sync-note-${uniq}`;
+    const activeNoteKey = `active-sync-note-${uniq}`;
+
+    const [expiredRow] = await spaceDb.client<{ readonly id: string }[]>`
+      insert into public.capture_events (
+        space_id, provider, idempotency_key, payload_digest, state, payload, claim_token, lease_expires_at
+      )
+      values (
+        ${spaceAId}::uuid,
+        'note',
+        ${expiredNoteKey},
+        ${`digest-${expiredNoteKey}`},
+        'processing',
+        ${JSON.stringify({
+          kind: "note",
+          slug: `recovered-note-${uniq}`,
+          title: "Abandoned Sync Note",
+          bodyMarkdown: "Must be recoverable",
+        })}::jsonb,
+        gen_random_uuid(),
+        now() - interval '10 minutes'
+      )
+      returning id::text as id
+    `;
+    const [activeRow] = await spaceDb.client<{ readonly id: string }[]>`
+      insert into public.capture_events (
+        space_id, provider, idempotency_key, payload_digest, state, payload, claim_token, lease_expires_at
+      )
+      values (
+        ${spaceAId}::uuid,
+        'note',
+        ${activeNoteKey},
+        ${`digest-${activeNoteKey}`},
+        'processing',
+        ${JSON.stringify({
+          kind: "note",
+          slug: `inflight-note-${uniq}`,
+          title: "In-flight Sync Note",
+          bodyMarkdown: "Still active",
+        })}::jsonb,
+        gen_random_uuid(),
+        now() + interval '4 minutes'
+      )
+      returning id::text as id
+    `;
+    if (expiredRow === undefined || activeRow === undefined) {
+      throw new Error("Expected seeded processing capture events");
+    }
+
+    const recoveryListRes = await app.request(
+      "/v1/captures?state=failed&includeExpiredProcessing=true&limit=50",
+      { headers: authHeaders },
+    );
+    expect(recoveryListRes.status).toBe(200);
+    const recoveryList = CaptureListResponseSchema.parse(
+      await recoveryListRes.json(),
+    );
+    expect(recoveryList.captures.some((c) => c.id === expiredRow.id)).toBe(
+      true,
+    );
+    expect(recoveryList.captures.some((c) => c.id === activeRow.id)).toBe(
+      false,
+    );
+
+    const swept = await sweepStalled(spaceDb, { spaceId: spaceAId });
+    expect(swept.expiredCaptureIds).toContain(expiredRow.id);
+    expect(swept.expiredCaptureIds).not.toContain(activeRow.id);
+
+    const [expiredAfter] = await spaceDb.db
+      .select({
+        state: captureEvents.state,
+        errorCode: captureEvents.errorCode,
+      })
+      .from(captureEvents)
+      .where(eq(captureEvents.id, expiredRow.id))
+      .limit(1);
+    expect(expiredAfter?.state).toBe("failed");
+    expect(expiredAfter?.errorCode).toBe("lease_expired");
+
+    const [activeAfter] = await spaceDb.db
+      .select({ state: captureEvents.state })
+      .from(captureEvents)
+      .where(eq(captureEvents.id, activeRow.id))
+      .limit(1);
+    expect(activeAfter?.state).toBe("processing");
   });
 });

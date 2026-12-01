@@ -119,5 +119,37 @@ describe("Inbox failed captures UI [control:b08-inbox-ui]", () => {
     });
 
     expect(requestedUrls.some((u) => u.includes("/v1/"))).toBe(false);
+    expect(
+      requestedUrls.some(
+        (u) =>
+          u.includes("/trpc/captures.list") &&
+          decodeURIComponent(u).includes('"includeExpiredProcessing":true'),
+      ),
+    ).toBe(true);
+  });
+
+  test("renders expired processing captures with a lease-expired message and recovery actions", async () => {
+    installFetchMock((url) => {
+      if (url.includes("/trpc/documents.list")) {
+        return trpcOk({ documents: [] });
+      }
+      if (url.includes("/trpc/captures.list")) {
+        return trpcOk({ captures: [makeFailedCapture("processing")] });
+      }
+      return trpcOk({});
+    });
+
+    const { default: TriageQueuePage } =
+      await import("@/app/(portal)/inbox/page");
+    render(<TriageQueuePage />);
+
+    await waitFor(() => {
+      expect(screen.getByText("Failed captures (1)")).toBeTruthy();
+      expect(
+        screen.getByText("Capture lease expired before completion"),
+      ).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Discard" })).toBeTruthy();
+    });
   });
 });

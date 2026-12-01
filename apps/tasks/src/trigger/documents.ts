@@ -42,6 +42,7 @@ import {
   sql,
 } from "drizzle-orm";
 import { Cause, Effect, Exit, type Layer, Option } from "effect";
+import { z } from "zod";
 
 export const almetiaDbQueue = queue({
   name: DB_QUEUE_NAME,
@@ -630,8 +631,12 @@ export interface SweepStalledOptions {
 export async function sweepStalled(
   spaceDb: SpaceDb,
   options: SweepStalledOptions = {},
-): Promise<{ readonly stalledDocumentIds: readonly string[] }> {
+): Promise<{
+  readonly stalledDocumentIds: readonly string[];
+  readonly expiredCaptureIds: readonly string[];
+}> {
   const now = options.now ?? new Date();
+  const nowIso = now.toISOString();
   const timeoutMs = options.timeoutMs ?? STALL_TIMEOUT_MS;
   const cutoff = new Date(now.getTime() - timeoutMs);
   const cutoffIso = cutoff.toISOString();
@@ -696,13 +701,108 @@ export async function sweepStalled(
     }
   }
 
-  if (stalledDocumentIds.length > 0) {
+  const expiredCaptureSpaces =
+    options.spaceId !== undefined
+      ? await spaceDb.client<
+          { readonly space_id: string; readonly owner_id: string }[]
+        >`
+          select distinct s.id as space_id, s.owner_id
+          from public.spaces s
+          join public.capture_events ce on ce.space_id = s.id
+          left join public.documents d
+            on d.space_id = ce.space_id
+            and d.id = ce.result_document_id
+            and d.deleted_at is null
+          where s.id = ${options.spaceId}
+            and ce.state = 'processing'
+            and ce.claim_token is not null
+            and ce.lease_expires_at is not null
+            and ce.lease_expires_at < ${nowIso}::timestamptz
+            and (d.id is null or d.fetch_status not in ('pending', 'fetching'))
+        `
+      : await spaceDb.client<
+          { readonly space_id: string; readonly owner_id: string }[]
+        >`
+          select distinct s.id as space_id, s.owner_id
+          from public.spaces s
+          join public.capture_events ce on ce.space_id = s.id
+          left join public.documents d
+            on d.space_id = ce.space_id
+            and d.id = ce.result_document_id
+            and d.deleted_at is null
+          where ce.state = 'processing'
+            and ce.claim_token is not null
+            and ce.lease_expires_at is not null
+            and ce.lease_expires_at < ${nowIso}::timestamptz
+            and (d.id is null or d.fetch_status not in ('pending', 'fetching'))
+        `;
+
+  const expiredCaptureIds: string[] = [];
+  for (const row of expiredCaptureSpaces) {
+    const failedIds = await withSpaceTransaction(
+      spaceDb,
+      { userId: row.owner_id, role: "authenticated" },
+      async (tx) => {
+        const candidates = await tx.execute(sql`
+          select
+            ce.id::text as id,
+            ce.claim_token::text as claim_token,
+            ce.resolved_to_inbox
+          from public.capture_events ce
+          left join public.documents d
+            on d.space_id = ce.space_id
+            and d.id = ce.result_document_id
+            and d.deleted_at is null
+          where ce.space_id = ${row.space_id}::uuid
+            and ce.state = 'processing'
+            and ce.claim_token is not null
+            and ce.lease_expires_at is not null
+            and ce.lease_expires_at < ${nowIso}::timestamptz
+            and (d.id is null or d.fetch_status not in ('pending', 'fetching'))
+        `);
+        const parsed = z
+          .array(
+            z.object({
+              id: z.string(),
+              claim_token: z.string(),
+              resolved_to_inbox: z.boolean(),
+            }),
+          )
+          .parse(Array.from(candidates));
+        const transitioned: string[] = [];
+        for (const item of parsed) {
+          const updatedRaw = await tx.execute(sql`
+            select id::text as id
+            from public.fail_capture_event(
+              ${row.space_id}::uuid,
+              ${item.id}::uuid,
+              ${item.claim_token}::uuid,
+              'lease_expired'::text,
+              'Capture lease expired before completion'::text,
+              ${item.resolved_to_inbox}::boolean,
+              false::boolean
+            )
+          `);
+          if (Array.from(updatedRaw).length > 0) {
+            transitioned.push(item.id);
+          }
+        }
+        return transitioned;
+      },
+    );
+    for (const id of failedIds) {
+      expiredCaptureIds.push(id);
+    }
+  }
+
+  if (stalledDocumentIds.length > 0 || expiredCaptureIds.length > 0) {
     logInfo("task.document.sweep_stalled.completed", {
       count: stalledDocumentIds.length,
+      expiredCaptureCount: expiredCaptureIds.length,
     });
   }
 
-  return { stalledDocumentIds };
+  return { stalledDocumentIds, expiredCaptureIds };
 }
 
 export const sweepStalledDocumentsTask = schedules.task({

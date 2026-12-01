@@ -1383,6 +1383,7 @@ export function listCaptures(
   input?: {
     readonly state?: CaptureEventState;
     readonly provider?: CaptureProvider;
+    readonly includeExpiredProcessing?: boolean;
     readonly limit?: number;
   },
 ): Promise<CaptureListResponse> {
@@ -1391,6 +1392,9 @@ export function listCaptures(
       client.trpc.captures.list.query({
         ...(input?.state !== undefined ? { state: input.state } : {}),
         ...(input?.provider !== undefined ? { provider: input.provider } : {}),
+        ...(input?.includeExpiredProcessing !== undefined
+          ? { includeExpiredProcessing: input.includeExpiredProcessing }
+          : {}),
         limit: input?.limit ?? 50,
       }),
     CaptureListResponseSchema,

@@ -65,7 +65,11 @@ function FailedCapturesCard({
   const loadFailedCaptures = useCallback(async () => {
     try {
       const client = createApiClient();
-      const res = await listCaptures(client, { state: "failed", limit: 20 });
+      const res = await listCaptures(client, {
+        state: "failed",
+        includeExpiredProcessing: true,
+        limit: 20,
+      });
       setFailedCaptures(res.captures);
     } catch {
       setFailedCaptures([]);
@@ -146,7 +150,9 @@ function FailedCapturesCard({
                   <p className="text-sm text-foreground">
                     {capture.errorMessage ??
                       capture.errorCode ??
-                      "Capture processing failed"}
+                      (capture.state === "processing"
+                        ? "Capture lease expired before completion"
+                        : "Capture processing failed")}
                   </p>
                 </div>
                 <div className="flex items-center gap-2">

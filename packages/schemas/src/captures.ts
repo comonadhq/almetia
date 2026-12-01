@@ -37,9 +37,17 @@ export const DEFAULT_CAPTURE_MAX_RETRIES = 5;
 export const DEFAULT_CAPTURE_LEASE_SECONDS = 300;
 export const DEFAULT_CAPTURE_PURGE_DAYS = 30;
 
+const OptionalQueryBooleanSchema = z
+  .union([
+    z.boolean(),
+    z.enum(["true", "false"]).transform((value) => value === "true"),
+  ])
+  .optional();
+
 export const CaptureListInputSchema = z.strictObject({
   state: CaptureEventStateSchema.optional(),
   provider: CaptureProviderSchema.optional(),
+  includeExpiredProcessing: OptionalQueryBooleanSchema,
   limit: z.coerce.number().int().min(1).max(100).default(50),
 });
 export type CaptureListInput = z.infer<typeof CaptureListInputSchema>;

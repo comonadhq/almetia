@@ -30,7 +30,7 @@ import {
   type HighlightProvenance,
   HighlightProvenanceSchema,
 } from "@almetia/schemas";
-import { and, desc, eq, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, isNotNull, isNull, lt, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   CANONICAL_URL_DOCUMENT_FIELDS,
@@ -848,7 +848,21 @@ export async function listCaptureEvents(
 ): Promise<readonly CaptureEventSummary[]> {
   const conditions = [eq(captureEvents.spaceId, spaceId)];
   if (input.state !== undefined) {
-    conditions.push(eq(captureEvents.state, input.state));
+    if (input.state === "failed" && input.includeExpiredProcessing === true) {
+      const recoveryFilter = or(
+        eq(captureEvents.state, "failed"),
+        and(
+          eq(captureEvents.state, "processing"),
+          isNotNull(captureEvents.leaseExpiresAt),
+          lt(captureEvents.leaseExpiresAt, sql`now()`),
+        ),
+      );
+      if (recoveryFilter !== undefined) {
+        conditions.push(recoveryFilter);
+      }
+    } else {
+      conditions.push(eq(captureEvents.state, input.state));
+    }
   }
   if (input.provider !== undefined) {
     conditions.push(eq(captureEvents.provider, input.provider));
