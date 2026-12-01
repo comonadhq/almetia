@@ -24,7 +24,16 @@ const IGNORED_DIRS = new Set([
   ".git",
 ]);
 
-const CODE_EXTENSIONS = new Set([".ts", ".tsx", ".mts", ".cts", ".js", ".jsx"]);
+const CODE_EXTENSIONS = new Set([
+  ".ts",
+  ".tsx",
+  ".mts",
+  ".cts",
+  ".js",
+  ".jsx",
+  ".mjs",
+  ".cjs",
+]);
 const RESOLVE_CANDIDATES = [
   "",
   ".ts",
@@ -33,9 +42,13 @@ const RESOLVE_CANDIDATES = [
   ".cts",
   ".js",
   ".jsx",
+  ".mjs",
+  ".cjs",
   "/index.ts",
   "/index.tsx",
   "/index.js",
+  "/index.mjs",
+  "/index.cjs",
 ] as const;
 
 export interface FullSuiteInputsConfig {

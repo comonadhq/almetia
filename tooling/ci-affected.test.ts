@@ -99,6 +99,17 @@ describe("tooling/ci-affected", () => {
       "tooling/e2e/ui-smoke-routes-projects.spec.ts",
       "tooling/e2e/ui-smoke-web-reader.spec.ts",
     ]);
+
+    const cjsRes = selectAffectedTests({
+      eventName: "pull_request",
+      changedFiles: ["apps/mobile/plugins/with-almetia-share-extension.cjs"],
+      ...graph,
+      config,
+    });
+    expect(cjsRes.ok).toBe(true);
+    expect(cjsRes.unitFiles).toContain(
+      "apps/mobile/plugins/with-almetia-share-extension.test.ts",
+    );
   });
 
   test("[control:ci-affected-guard] fails safe when a changed source file selects zero tests, allows docs-only changes, and documents local loop in AGENTS.md", () => {
