@@ -713,7 +713,11 @@ export function NoteEditor({
 }) {
   const [title, setTitle] = useState(offlineDraft?.title ?? initialTitle);
   const [slug, setSlug] = useState(offlineDraft?.slug ?? initialSlug);
-  const slugEditedRef = useRef(mode === "edit" || initialSlug.length > 0);
+  const slugEditedRef = useRef(
+    mode === "edit" ||
+      initialSlug.length > 0 ||
+      (offlineDraft !== null && offlineDraft.slug.length > 0),
+  );
   const [startingBodyMarkdown] = useState(
     offlineDraft?.bodyMarkdown ?? initialBodyMarkdown,
   );
@@ -736,7 +740,9 @@ export function NoteEditor({
   const [activeDraft, setActiveDraft] = useState<OfflineNoteDraft | null>(
     offlineDraft,
   );
-  const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [errorBanner, setErrorBanner] = useState<string | null>(
+    offlineDraft?.errorMessage ?? null,
+  );
 
   const targetByKey = useMemo(() => {
     const map = new Map<string, NoteMentionTarget>();
@@ -842,6 +848,7 @@ export function NoteEditor({
       ...(baseUpdatedAt !== undefined ? { baseUpdatedAt } : {}),
     });
     setActiveDraft(draft);
+    setErrorBanner(null);
     setSavedSnapshot({
       title: validated.title,
       slug: validated.slug,
@@ -952,7 +959,11 @@ export function NoteEditor({
     <Card>
       <CardHeader className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <CardTitle className="text-base">
-          {mode === "edit" ? "Edit Evergreen Note" : "New Evergreen Note"}
+          {mode === "edit"
+            ? "Edit Evergreen Note"
+            : activeDraft !== null
+              ? "Resume Offline Note Draft"
+              : "New Evergreen Note"}
         </CardTitle>
         <div className="flex flex-wrap items-center gap-3">
           {activeDraft !== null ? (

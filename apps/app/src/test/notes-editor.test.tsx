@@ -837,4 +837,112 @@ describe("Web Evergreen Notes editor and offline store [control:notes-offline-dr
       "A Note with this slug already exists",
     );
   });
+
+  test("reopens newly created offline drafts from /notes banner to resume editing or resolve a slug conflict", async () => {
+    installFetchMock((url) => {
+      if (url.includes("/trpc/space.me")) {
+        return trpcOk(makeSpaceResponse(SPACE_A));
+      }
+      if (url.includes("/trpc/notes.list")) {
+        return trpcOk({ notes: [] });
+      }
+      if (url.includes("/trpc/documents.list")) {
+        return trpcOk({ documents: [] });
+      }
+      if (url.includes("/trpc/highlights.list")) {
+        return trpcOk({ highlights: [] });
+      }
+      return trpcOk({});
+    });
+
+    const { default: NotesIndexPage } =
+      await import("@/app/(portal)/notes/page");
+    const user = userEvent.setup();
+    const firstRender = render(<NotesIndexPage />);
+
+    const newNoteButtons = await screen.findAllByRole("button", {
+      name: "New Note",
+    });
+    const headerNewButton = newNoteButtons[0];
+    if (headerNewButton === undefined) {
+      throw new Error("Expected New Note button");
+    }
+    await user.click(headerNewButton);
+
+    const titleInput = await screen.findByRole("textbox", {
+      name: "Note title",
+    });
+    const bodyInput = screen.getByRole("textbox", { name: "Note body" });
+    await user.type(titleInput, "Offline New Draft");
+    await user.type(bodyInput, "First draft paragraph.");
+    await user.click(
+      screen.getByRole("button", { name: "Save Offline Draft" }),
+    );
+
+    await waitFor(async () => {
+      expect(await listOfflineNoteDrafts(SPACE_A)).toHaveLength(1);
+    });
+    firstRender.unmount();
+
+    const conflictedStore = createOfflineStore({ indexedDB: null });
+    resetDefaultOfflineStoreForTests(conflictedStore);
+    await conflictedStore.saveDraft({
+      spaceId: SPACE_A,
+      noteId: null,
+      title: "Offline New Draft",
+      slug: "offline-new-draft",
+      bodyMarkdown: "First draft paragraph.",
+    });
+    await conflictedStore.flushDrafts({
+      spaceId: SPACE_A,
+      pushSyncOps: async (ops) => ({
+        results: ops.map((op) => ({
+          clientOpId: op.clientOpId,
+          status: "conflict",
+          reason: "duplicate_name",
+          message: "A Note with this slug already exists",
+        })),
+      }),
+    });
+
+    installFetchMock(() => {
+      throw new TypeError("Failed to fetch");
+    });
+
+    render(<NotesIndexPage />);
+    const editDraftButton = await screen.findByRole("button", {
+      name: "Edit offline draft Offline New Draft",
+    });
+    await user.click(editDraftButton);
+
+    const reopenedTitle = await screen.findByRole("textbox", {
+      name: "Note title",
+    });
+    const reopenedSlug = screen.getByRole("textbox", { name: "Slug" });
+    const reopenedBody = screen.getByRole("textbox", { name: "Note body" });
+    expect(reopenedTitle).toHaveProperty("value", "Offline New Draft");
+    expect(reopenedSlug).toHaveProperty("value", "offline-new-draft");
+    expect(reopenedBody).toHaveProperty("value", "First draft paragraph.");
+    expect(screen.getByRole("alert").textContent).toContain(
+      "A Note with this slug already exists",
+    );
+
+    await user.clear(reopenedSlug);
+    await user.type(reopenedSlug, "offline-new-draft-2");
+    await user.click(reopenedBody);
+    await user.type(reopenedBody, " Resumed offline.");
+    await user.click(
+      screen.getByRole("button", { name: "Save Offline Draft" }),
+    );
+
+    await waitFor(async () => {
+      const drafts = await conflictedStore.listDrafts(SPACE_A);
+      expect(drafts).toHaveLength(1);
+      expect(drafts[0]?.slug).toBe("offline-new-draft-2");
+      expect(drafts[0]?.bodyMarkdown).toBe(
+        "First draft paragraph. Resumed offline.",
+      );
+      expect(drafts[0]?.status).toBe("queued");
+    });
+  });
 });

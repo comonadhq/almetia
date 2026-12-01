@@ -14,6 +14,7 @@ import {
 import {
   BookText,
   CloudOff,
+  Pencil,
   Plus,
   RefreshCw,
   Search,
@@ -21,7 +22,13 @@ import {
 } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useCallback, useEffect, useEffectEvent, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useEffectEvent,
+  useRef,
+  useState,
+} from "react";
 import {
   NoteEditor,
   type NoteMentionTarget,
@@ -48,11 +55,13 @@ function OfflineDraftsBanner({
   drafts,
   flushing,
   onFlush,
+  onOpenDraft,
   onDiscard,
 }: {
   readonly drafts: readonly OfflineNoteDraft[];
   readonly flushing: boolean;
   readonly onFlush: () => void;
+  readonly onOpenDraft: (draft: OfflineNoteDraft) => void;
   readonly onDiscard: (draftKey: string) => void;
 }) {
   if (drafts.length === 0) return null;
@@ -91,9 +100,15 @@ function OfflineDraftsBanner({
                       {draft.title}
                     </Link>
                   ) : (
-                    <span className="text-sm font-medium text-foreground">
-                      {draft.title}
-                    </span>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      className="h-auto px-0 py-0 text-sm font-medium text-foreground hover:bg-transparent hover:underline"
+                      onClick={() => onOpenDraft(draft)}
+                    >
+                      <span>{draft.title}</span>
+                    </Button>
                   )}
                   <Badge
                     variant={
@@ -112,16 +127,30 @@ function OfflineDraftsBanner({
                   </p>
                 ) : null}
               </div>
-              <Button
-                type="button"
-                size="sm"
-                variant="ghost"
-                aria-label={`Discard offline draft ${draft.title}`}
-                onClick={() => onDiscard(draft.draftKey)}
-              >
-                <Trash2 className="size-3.5" aria-hidden="true" />
-                <span>Discard</span>
-              </Button>
+              <div className="flex items-center gap-1.5">
+                {draft.noteId === null ? (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    aria-label={`Edit offline draft ${draft.title}`}
+                    onClick={() => onOpenDraft(draft)}
+                  >
+                    <Pencil className="size-3.5" aria-hidden="true" />
+                    <span>Edit</span>
+                  </Button>
+                ) : null}
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  aria-label={`Discard offline draft ${draft.title}`}
+                  onClick={() => onDiscard(draft.draftKey)}
+                >
+                  <Trash2 className="size-3.5" aria-hidden="true" />
+                  <span>Discard</span>
+                </Button>
+              </div>
             </li>
           ))}
         </ul>
@@ -212,6 +241,25 @@ export default function NotesIndexPage() {
   const [loading, setLoading] = useState(true);
   const [flushing, setFlushing] = useState(false);
   const [composerOpen, setComposerOpen] = useState(false);
+  const [activeNewDraft, setActiveNewDraft] = useState<OfflineNoteDraft | null>(
+    null,
+  );
+  const [composerKey, setComposerKey] = useState("new-note:0");
+  const composerCounterRef = useRef(0);
+
+  const openFreshComposer = useCallback(() => {
+    composerCounterRef.current += 1;
+    setActiveNewDraft(null);
+    setComposerKey(`new-note:${String(composerCounterRef.current)}`);
+    setComposerOpen(true);
+  }, []);
+
+  const openOfflineDraftComposer = useCallback((draft: OfflineNoteDraft) => {
+    composerCounterRef.current += 1;
+    setActiveNewDraft(draft);
+    setComposerKey(`${draft.draftKey}:${String(composerCounterRef.current)}`);
+    setComposerOpen(true);
+  }, []);
 
   const loadWorkspaceData = useCallback(async (query?: string) => {
     setLoading(true);
@@ -328,12 +376,16 @@ export default function NotesIndexPage() {
   const handleDiscardDraft = useCallback(
     async (draftKey: string) => {
       await deleteOfflineNoteDraft(draftKey);
+      if (activeNewDraft?.draftKey === draftKey) {
+        setActiveNewDraft(null);
+        setComposerOpen(false);
+      }
       if (spaceId !== null) {
         setOfflineDrafts(await listOfflineNoteDrafts(spaceId));
       }
       toast.success("Offline draft discarded.");
     },
-    [spaceId],
+    [activeNewDraft?.draftKey, spaceId],
   );
 
   return (
@@ -351,7 +403,14 @@ export default function NotesIndexPage() {
         <Button
           type="button"
           variant={composerOpen ? "outline" : "evergreen"}
-          onClick={() => setComposerOpen((open) => !open)}
+          onClick={() => {
+            if (composerOpen) {
+              setComposerOpen(false);
+              setActiveNewDraft(null);
+            } else {
+              openFreshComposer();
+            }
+          }}
         >
           <Plus className="size-4" aria-hidden="true" />
           <span>{composerOpen ? "Close Editor" : "New Note"}</span>
@@ -360,25 +419,32 @@ export default function NotesIndexPage() {
 
       {composerOpen ? (
         <NoteEditor
+          key={composerKey}
           mode="create"
           spaceId={spaceId}
           initialTitle=""
           initialSlug=""
           initialBodyMarkdown=""
+          offlineDraft={activeNewDraft}
           linkTargets={linkTargets}
           onSaved={(detail) => {
+            setActiveNewDraft(null);
             setComposerOpen(false);
             router.push(`/notes/${detail.note.id}`);
           }}
-          onOfflineDraftSaved={() => {
-            setComposerOpen(false);
+          onOfflineDraftSaved={(draft) => {
+            setActiveNewDraft(draft);
             if (spaceId !== null) {
               void listOfflineNoteDrafts(spaceId).then(setOfflineDrafts);
             }
           }}
-          onFlushed={(result) => {
+          onFlushed={(result, meta) => {
             if (spaceId !== null) {
               void listOfflineNoteDrafts(spaceId).then(setOfflineDrafts);
+            }
+            if (meta.currentNoteFlushed && !meta.hasUnsavedChanges) {
+              setActiveNewDraft(null);
+              setComposerOpen(false);
             }
             if (result.flushedCount > 0) {
               void loadWorkspaceData(searchQuery);
@@ -391,6 +457,7 @@ export default function NotesIndexPage() {
         drafts={offlineDrafts}
         flushing={flushing}
         onFlush={() => void handleFlushDrafts()}
+        onOpenDraft={openOfflineDraftComposer}
         onDiscard={(draftKey) => void handleDiscardDraft(draftKey)}
       />
 
@@ -422,7 +489,7 @@ export default function NotesIndexPage() {
       <NotesCardGrid
         notes={notes}
         loading={loading}
-        onOpenComposer={() => setComposerOpen(true)}
+        onOpenComposer={openFreshComposer}
       />
     </div>
   );
