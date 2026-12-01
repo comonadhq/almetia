@@ -247,6 +247,7 @@ describe("@almetia/sqlite-sync", () => {
     expect(failedItems).toEqual([
       {
         id: "ob-a-1",
+        client_op_id: "ob-a-1",
         space_id: "space-a",
         kind: "save_url",
         payload_json: JSON.stringify({ url: "https://almetia.com/a" }),
@@ -517,6 +518,7 @@ describe("@almetia/sqlite-sync", () => {
     expect(store.listOutbox({ status: "queued" })).toEqual([
       {
         id: "legacy-ob-1",
+        client_op_id: "legacy-ob-1",
         space_id: "",
         kind: "save_url",
         payload_json: JSON.stringify({ url: "https://almetia.com/queued" }),

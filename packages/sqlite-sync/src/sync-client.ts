@@ -1,4 +1,5 @@
 import {
+  CLIENT_OP_ID_MAX_LENGTH,
   SYNC_PUSH_MAX_BATCH_SIZE,
   SYNC_PUSH_OP_KINDS,
   type SyncPushOpKind,
@@ -8,7 +9,9 @@ import { type SyncCursor, SyncDeltaPayloadSchema } from "./schema";
 import {
   type AcknowledgedRecallCardUpdate,
   compareSyncCursor,
+  createClientOpId,
   type LocalSpaceStore,
+  needsGeneratedClientOpId,
   type OutboxItem,
   type SyncCursorState,
 } from "./store";
@@ -106,6 +109,18 @@ function isNonEmptyString(value: unknown): value is string {
 export function translateOutboxItemToSyncPushOp(
   item: OutboxItem,
 ): OutboxTranslationResult {
+  const clientOpId = (item.client_op_id ?? item.id).trim();
+  if (
+    clientOpId.length === 0 ||
+    clientOpId.length > CLIENT_OP_ID_MAX_LENGTH ||
+    (item.kind === "save_url" && clientOpId.startsWith("url:"))
+  ) {
+    return {
+      ok: false,
+      reason:
+        "invalid_payload: Outbox item requires a bounded per-capture clientOpId",
+    };
+  }
   let parsedRaw: unknown;
   try {
     parsedRaw = JSON.parse(item.payload_json);
@@ -134,7 +149,7 @@ export function translateOutboxItemToSyncPushOp(
       }
       const provider = raw.provider === "ios_share" ? "ios_share" : "web_clip";
       const op: Record<string, unknown> = {
-        clientOpId: item.id,
+        clientOpId,
         kind: "capture.create",
         provider,
         url: raw.url,
@@ -152,7 +167,7 @@ export function translateOutboxItemToSyncPushOp(
         ok: true,
         op: {
           ...op,
-          clientOpId: item.id,
+          clientOpId,
           kind: "capture.create",
         },
       };
@@ -167,7 +182,7 @@ export function translateOutboxItemToSyncPushOp(
         };
       }
       const op: Record<string, unknown> = {
-        clientOpId: item.id,
+        clientOpId,
         kind: "highlight.create",
         documentId: raw.documentId,
         text: raw.text,
@@ -182,7 +197,7 @@ export function translateOutboxItemToSyncPushOp(
         ok: true,
         op: {
           ...op,
-          clientOpId: item.id,
+          clientOpId,
           kind: "highlight.create",
         },
       };
@@ -207,7 +222,7 @@ export function translateOutboxItemToSyncPushOp(
         };
       }
       const op: Record<string, unknown> = {
-        clientOpId: item.id,
+        clientOpId,
         kind: "recall.review",
         cardId: raw.cardId,
         rating: raw.rating,
@@ -221,7 +236,7 @@ export function translateOutboxItemToSyncPushOp(
         ok: true,
         op: {
           ...op,
-          clientOpId: item.id,
+          clientOpId,
           kind: "recall.review",
         },
       };
@@ -245,7 +260,7 @@ export function translateOutboxItemToSyncPushOp(
         ok: true,
         op: {
           ...raw,
-          clientOpId: item.id,
+          clientOpId,
           kind: item.kind,
         },
       };
@@ -672,13 +687,24 @@ export async function flushOutbox(
     if (options.signal?.aborted) {
       return { flushedCount, failedCount, queuedCount, requiresSignIn };
     }
-    const translated = translateOutboxItemToSyncPushOp(item);
+    const normalizedItem: OutboxItem =
+      item.client_op_id === null ||
+      needsGeneratedClientOpId(item.client_op_id, item.kind)
+        ? {
+            ...item,
+            client_op_id: options.store.assignOutboxClientOpId(
+              item.id,
+              createClientOpId(),
+            ),
+          }
+        : item;
+    const translated = translateOutboxItemToSyncPushOp(normalizedItem);
     if (!translated.ok) {
-      options.store.markFailed(item.id, translated.reason);
+      options.store.markFailed(normalizedItem.id, translated.reason);
       failedCount += 1;
       continue;
     }
-    readyEntries.push({ item, op: translated.op });
+    readyEntries.push({ item: normalizedItem, op: translated.op });
   }
 
   for (

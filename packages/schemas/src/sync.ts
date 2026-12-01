@@ -42,6 +42,7 @@ export const KnowledgeRelationSchema = z.enum([
 export type KnowledgeRelation = z.infer<typeof KnowledgeRelationSchema>;
 
 export const SYNC_PUSH_MAX_BATCH_SIZE = 100;
+export const CLIENT_OP_ID_MAX_LENGTH = 256;
 
 export const SYNC_PUSH_WRITE_SCOPES = [
   "documents:write",
@@ -70,7 +71,7 @@ export const SYNC_PUSH_OP_KINDS = [
 ] as const;
 export type SyncPushOpKind = (typeof SYNC_PUSH_OP_KINDS)[number];
 
-const ClientOpIdSchema = z.string().trim().min(1).max(256);
+const ClientOpIdSchema = z.string().trim().min(1).max(CLIENT_OP_ID_MAX_LENGTH);
 const BaseUpdatedAtSchema = z.iso.datetime({ offset: true }).optional();
 const BaseSyncSeqSchema = z.number().int().nonnegative().optional();
 

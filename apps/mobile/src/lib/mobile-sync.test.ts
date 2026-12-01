@@ -13,6 +13,7 @@ import {
   queueOfflineProjectUpdate,
   queueOfflineSyncOp,
 } from "./mobile-sync";
+import { saveShare } from "./share-capture";
 
 const DOC_ID = "11111111-1111-4111-8111-111111111111";
 const PROJECT_ID = "22222222-2222-4222-8222-222222222222";
@@ -246,6 +247,114 @@ describe("@almetia/mobile typed sync.push outbox helpers", () => {
         reason: "stale_base: Server record is newer than client base",
       },
     ]);
+
+    store.close();
+  });
+
+  test("assigns saveShare bounded per-capture operation IDs for long and re-shared offline URLs", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceId("space-1");
+
+    const longUrl = `https://almetia.com/read/${"q".repeat(300)}`;
+    const firstShare = await saveShare({
+      rawText: `Long read ${longUrl}`,
+      store,
+      spaceId: "space-1",
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-1",
+      nowIso: "2026-11-30T15:00:00.000Z",
+      fetchFn: async () => {
+        throw new Error("Network offline");
+      },
+    });
+    expect(firstShare.mode).toBe("queued_offline");
+
+    const firstRow = store.listOutbox()[0];
+    expect(firstRow).toBeDefined();
+    expect(firstRow?.id.length ?? 999).toBeLessThanOrEqual(256);
+    expect(firstRow?.id.startsWith("url:")).toBe(false);
+
+    const pushedOpIds: string[] = [];
+    const flushOne = await flushOutbox({
+      store,
+      spaceId: "space-1",
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-1",
+      nowIso: "2026-11-30T15:01:00.000Z",
+      fetchFn: async (url, init) => {
+        if (url.endsWith("/v1/space/me")) {
+          return new Response(JSON.stringify({ id: "space-1" }), {
+            status: 200,
+          });
+        }
+        const parsed = SyncPushInputSchema.parse(
+          JSON.parse(typeof init?.body === "string" ? init.body : "{}"),
+        );
+        for (const op of parsed.ops) pushedOpIds.push(op.clientOpId);
+        return new Response(
+          JSON.stringify({
+            results: parsed.ops.map((op) => ({
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "applied",
+              replayed: false,
+            })),
+            serverTime: "2026-11-30T15:01:00.000Z",
+          }),
+          { status: 200 },
+        );
+      },
+    });
+    expect(flushOne.flushedCount).toBe(1);
+
+    const secondShare = await saveShare({
+      rawText: `Long read ${longUrl}`,
+      store,
+      spaceId: "space-1",
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-1",
+      nowIso: "2026-11-30T15:02:00.000Z",
+      fetchFn: async () => {
+        throw new Error("Network offline");
+      },
+    });
+    expect(secondShare.mode).toBe("queued_offline");
+
+    const flushTwo = await flushOutbox({
+      store,
+      spaceId: "space-1",
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-1",
+      nowIso: "2026-11-30T15:03:00.000Z",
+      fetchFn: async (url, init) => {
+        if (url.endsWith("/v1/space/me")) {
+          return new Response(JSON.stringify({ id: "space-1" }), {
+            status: 200,
+          });
+        }
+        const parsed = SyncPushInputSchema.parse(
+          JSON.parse(typeof init?.body === "string" ? init.body : "{}"),
+        );
+        for (const op of parsed.ops) pushedOpIds.push(op.clientOpId);
+        return new Response(
+          JSON.stringify({
+            results: parsed.ops.map((op) => ({
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "applied",
+              replayed: false,
+            })),
+            serverTime: "2026-11-30T15:03:00.000Z",
+          }),
+          { status: 200 },
+        );
+      },
+    });
+    expect(flushTwo.flushedCount).toBe(1);
+    expect(pushedOpIds).toHaveLength(2);
+    expect(pushedOpIds[0]).not.toBe(pushedOpIds[1]);
 
     store.close();
   });

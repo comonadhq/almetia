@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { SyncPushInputSchema } from "@almetia/schemas";
 import { z } from "zod";
 import { openAutoSqlite } from "./driver";
 import { createLocalSpaceStore, wipe } from "./store";
@@ -382,6 +383,164 @@ describe("@almetia/sqlite-sync B11 sync.push batching and capture_events pull", 
     });
     expect(store.getOutboxItem("op-abort")?.status).toBe("queued");
     expect(store.getOutboxItem("op-abort")?.attempt_count).toBe(0);
+
+    store.close();
+  });
+
+  test("persists bounded per-capture clientOpIds for legacy url:* and overlong save_url outbox rows stably across retries", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    driver.exec(`
+      create table sync_outbox (
+        id text primary key,
+        space_id text not null default '',
+        legacy_unowned integer not null default 0,
+        kind text not null,
+        payload_json text not null,
+        status text not null default 'queued',
+        error_reason text,
+        attempt_count integer not null default 0,
+        next_attempt_at text,
+        created_at text not null
+      );
+    `);
+    const longUrl = `https://example.com/articles/${"a".repeat(300)}`;
+    const legacyLongId = `url:${longUrl}`;
+    const legacyShortUrl = "https://example.com/re-share-me";
+    const legacyShortId = `url:${legacyShortUrl}`;
+    driver.run(
+      `insert into sync_outbox (id, space_id, legacy_unowned, kind, payload_json, status, created_at)
+       values (?, ?, 0, 'save_url', ?, 'queued', ?)`,
+      [
+        legacyLongId,
+        SPACE_ID,
+        JSON.stringify({ url: longUrl, title: "Long URL" }),
+        "2026-11-30T12:00:01.000Z",
+      ],
+    );
+    driver.run(
+      `insert into sync_outbox (id, space_id, legacy_unowned, kind, payload_json, status, created_at)
+       values (?, ?, 0, 'save_url', ?, 'queued', ?)`,
+      [
+        legacyShortId,
+        SPACE_ID,
+        JSON.stringify({ url: legacyShortUrl, title: "Short URL" }),
+        "2026-11-30T12:00:02.000Z",
+      ],
+    );
+
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceId(SPACE_ID);
+    store.enqueueSyncOp(
+      {
+        clientOpId: "unrelated-proj-1",
+        kind: "project.create",
+        name: "Unrelated Project",
+      },
+      { spaceId: SPACE_ID, createdAtIso: "2026-11-30T12:00:03.000Z" },
+    );
+
+    const firstAttemptBatches: ReturnType<typeof SyncPushInputSchema.parse>[] =
+      [];
+    const retryReport = await flushOutbox({
+      store,
+      spaceId: SPACE_ID,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-1",
+      nowIso: "2026-11-30T12:01:00.000Z",
+      fetchFn: async (_url, init) => {
+        const parsed = SyncPushInputSchema.parse(
+          JSON.parse(typeof init?.body === "string" ? init.body : "{}"),
+        );
+        firstAttemptBatches.push(parsed);
+        return new Response(JSON.stringify({ message: "Unavailable" }), {
+          status: 503,
+        });
+      },
+    });
+    expect(retryReport.queuedCount).toBe(3);
+    expect(firstAttemptBatches).toHaveLength(1);
+    const firstOps = firstAttemptBatches[0]?.ops ?? [];
+    expect(firstOps).toHaveLength(3);
+    const firstLongOpId = firstOps[0]?.clientOpId ?? "";
+    const firstShortOpId = firstOps[1]?.clientOpId ?? "";
+    expect(firstLongOpId.length).toBeLessThanOrEqual(256);
+    expect(firstLongOpId.startsWith("url:")).toBe(false);
+    expect(firstShortOpId.length).toBeLessThanOrEqual(256);
+    expect(firstShortOpId.startsWith("url:")).toBe(false);
+    expect(firstLongOpId).not.toBe(firstShortOpId);
+    expect(firstOps[2]?.clientOpId).toBe("unrelated-proj-1");
+
+    const secondAttemptBatches: ReturnType<typeof SyncPushInputSchema.parse>[] =
+      [];
+    const okReport = await flushOutbox({
+      store,
+      spaceId: SPACE_ID,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-1",
+      nowIso: "2026-11-30T12:05:00.000Z",
+      fetchFn: async (_url, init) => {
+        const parsed = SyncPushInputSchema.parse(
+          JSON.parse(typeof init?.body === "string" ? init.body : "{}"),
+        );
+        secondAttemptBatches.push(parsed);
+        return new Response(
+          JSON.stringify({
+            results: parsed.ops.map((op) => ({
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "applied",
+              replayed: false,
+            })),
+          }),
+          { status: 200 },
+        );
+      },
+    });
+    expect(okReport).toEqual({
+      flushedCount: 3,
+      failedCount: 0,
+      queuedCount: 0,
+      requiresSignIn: false,
+    });
+    expect(secondAttemptBatches[0]?.ops[0]?.clientOpId).toBe(firstLongOpId);
+    expect(secondAttemptBatches[0]?.ops[1]?.clientOpId).toBe(firstShortOpId);
+
+    store.enqueueOutbox(
+      legacyShortId,
+      "save_url",
+      { url: legacyShortUrl, title: "Short URL Again" },
+      { spaceId: SPACE_ID, createdAtIso: "2026-11-30T12:10:00.000Z" },
+    );
+    const reShareOpIds: string[] = [];
+    const reShareReport = await flushOutbox({
+      store,
+      spaceId: SPACE_ID,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-1",
+      nowIso: "2026-11-30T12:11:00.000Z",
+      fetchFn: async (_url, init) => {
+        const parsed = SyncPushInputSchema.parse(
+          JSON.parse(typeof init?.body === "string" ? init.body : "{}"),
+        );
+        for (const op of parsed.ops) reShareOpIds.push(op.clientOpId);
+        return new Response(
+          JSON.stringify({
+            results: parsed.ops.map((op) => ({
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "applied",
+              replayed: false,
+            })),
+          }),
+          { status: 200 },
+        );
+      },
+    });
+    expect(reShareReport.flushedCount).toBe(1);
+    expect(reShareOpIds).toHaveLength(1);
+    expect(reShareOpIds[0]).not.toBe(firstShortOpId);
+    expect(reShareOpIds[0]?.startsWith("url:")).toBe(false);
 
     store.close();
   });

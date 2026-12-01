@@ -1,4 +1,8 @@
-import { SYNC_PUSH_OP_KINDS, type SyncPushOpInput } from "@almetia/schemas";
+import {
+  CLIENT_OP_ID_MAX_LENGTH,
+  SYNC_PUSH_OP_KINDS,
+  type SyncPushOpInput,
+} from "@almetia/schemas";
 import { z } from "zod";
 import type { SqliteDriver, SqliteParam } from "./expo-driver";
 import {
@@ -121,6 +125,7 @@ export type OutboxKind = (typeof OUTBOX_KINDS)[number];
 
 const OutboxRowSchema = z.object({
   id: z.string(),
+  client_op_id: z.string().nullable(),
   space_id: z.string(),
   kind: z.enum(OUTBOX_KINDS),
   payload_json: z.string(),
@@ -131,6 +136,12 @@ const OutboxRowSchema = z.object({
   created_at: z.string(),
 });
 export type OutboxItem = z.infer<typeof OutboxRowSchema>;
+
+const OutboxClientOpMigrationRowSchema = z.object({
+  id: z.string(),
+  kind: z.enum(OUTBOX_KINDS),
+  client_op_id: z.string().nullable(),
+});
 
 const MetaRowSchema = z.object({ value: z.string() });
 const CountRowSchema = z.object({ count: z.number() });
@@ -180,7 +191,7 @@ const HEX_BYTES = Array.from({ length: 256 }, (_, i) =>
   i.toString(16).padStart(2, "0"),
 );
 
-export function createReviewEventId(): string {
+export function createClientOpId(): string {
   const webCrypto = globalThis.crypto;
   if (typeof webCrypto?.randomUUID === "function") {
     return webCrypto.randomUUID();
@@ -197,6 +208,25 @@ export function createReviewEventId(): string {
   bytes[8] = ((bytes[8] ?? 0) & 0x3f) | 0x80;
   const hex = (index: number): string => HEX_BYTES[bytes[index] ?? 0] ?? "00";
   return `${hex(0)}${hex(1)}${hex(2)}${hex(3)}-${hex(4)}${hex(5)}-${hex(6)}${hex(7)}-${hex(8)}${hex(9)}-${hex(10)}${hex(11)}${hex(12)}${hex(13)}${hex(14)}${hex(15)}`;
+}
+
+export function createReviewEventId(): string {
+  return createClientOpId();
+}
+
+export function needsGeneratedClientOpId(
+  id: string,
+  kind: OutboxKind,
+): boolean {
+  const trimmed = id.trim();
+  if (trimmed.length === 0 || trimmed.length > CLIENT_OP_ID_MAX_LENGTH) {
+    return true;
+  }
+  return kind === "save_url" && trimmed.startsWith("url:");
+}
+
+function resolvePersistedClientOpId(id: string, kind: OutboxKind): string {
+  return needsGeneratedClientOpId(id, kind) ? createClientOpId() : id.trim();
 }
 
 export interface LocalReviewInput {
@@ -376,6 +406,7 @@ export interface LocalSpaceStore {
   ) => void;
   readonly listOutbox: (filter?: ListOutboxFilter) => readonly OutboxItem[];
   readonly getOutboxItem: (id: string) => OutboxItem | null;
+  readonly assignOutboxClientOpId: (id: string, clientOpId: string) => string;
   readonly markFailed: (id: string, reason: string) => void;
   readonly scheduleRetry: (
     id: string,
@@ -428,6 +459,7 @@ const OUTBOX_MIGRATION_COLUMNS: readonly {
   readonly name: string;
   readonly ddl: string;
 }[] = [
+  { name: "client_op_id", ddl: "text" },
   { name: "space_id", ddl: "text not null default ''" },
   { name: "legacy_unowned", ddl: "integer not null default 1" },
   { name: "status", ddl: "text not null default 'queued'" },
@@ -568,6 +600,21 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
       driver.run(
         "update sync_outbox set legacy_unowned = 1, space_id = '' where space_id is null",
       );
+      const unkeyedOutboxRows = driver.all(
+        "select id, kind, client_op_id from sync_outbox where client_op_id is null or trim(client_op_id) = ''",
+      );
+      for (const row of unkeyedOutboxRows) {
+        const parsed = OutboxClientOpMigrationRowSchema.safeParse(row);
+        if (!parsed.success) continue;
+        const nextClientOpId = resolvePersistedClientOpId(
+          parsed.data.id,
+          parsed.data.kind,
+        );
+        driver.run("update sync_outbox set client_op_id = ? where id = ?", [
+          nextClientOpId,
+          parsed.data.id,
+        ]);
+      }
       const ackCols = readTableColumns("acknowledged_reviews");
       if (!ackCols.has("reviewed_sync_xid")) {
         driver.exec(
@@ -1390,27 +1437,37 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
     enqueueSyncOp(op, options) {
       const spaceId = options?.spaceId ?? getActiveSpaceId() ?? "";
       const createdAtIso = options?.createdAtIso ?? new Date().toISOString();
+      const clientOpId = resolvePersistedClientOpId(op.clientOpId, op.kind);
       driver.run(
         `insert or ignore into sync_outbox (
-           id, space_id, legacy_unowned, kind, payload_json, status, error_reason,
+           id, client_op_id, space_id, legacy_unowned, kind, payload_json, status, error_reason,
            attempt_count, next_attempt_at, created_at
-         ) values (?, ?, 0, ?, ?, 'queued', null, 0, null, ?)`,
-        [op.clientOpId, spaceId, op.kind, JSON.stringify(op), createdAtIso],
+         ) values (?, ?, ?, 0, ?, ?, 'queued', null, 0, null, ?)`,
+        [
+          op.clientOpId,
+          clientOpId,
+          spaceId,
+          op.kind,
+          JSON.stringify(op),
+          createdAtIso,
+        ],
       );
     },
     recordReview(input) {
       const eventId = input.eventId ?? createReviewEventId();
       const outboxId = input.id ?? eventId;
+      const clientOpId = resolvePersistedClientOpId(outboxId, "submit_review");
       const reviewedAt = input.reviewedAt ?? new Date().toISOString();
       const spaceId = input.spaceId ?? getActiveSpaceId() ?? "";
 
       driver.run(
         `insert or ignore into sync_outbox (
-           id, space_id, legacy_unowned, kind, payload_json, status, error_reason,
+           id, client_op_id, space_id, legacy_unowned, kind, payload_json, status, error_reason,
            attempt_count, next_attempt_at, created_at
-         ) values (?, ?, 0, 'submit_review', ?, 'queued', null, 0, null, ?)`,
+         ) values (?, ?, ?, 0, 'submit_review', ?, 'queued', null, 0, null, ?)`,
         [
           outboxId,
+          clientOpId,
           spaceId,
           JSON.stringify({
             cardId: input.cardId,
@@ -1435,12 +1492,13 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
     enqueueOutbox(id, kind, payload, options) {
       const spaceId = options?.spaceId ?? getActiveSpaceId() ?? "";
       const createdAtIso = options?.createdAtIso ?? new Date().toISOString();
+      const clientOpId = resolvePersistedClientOpId(id, kind);
       driver.run(
         `insert or ignore into sync_outbox (
-           id, space_id, legacy_unowned, kind, payload_json, status, error_reason,
+           id, client_op_id, space_id, legacy_unowned, kind, payload_json, status, error_reason,
            attempt_count, next_attempt_at, created_at
-         ) values (?, ?, 0, ?, ?, 'queued', null, 0, null, ?)`,
-        [id, spaceId, kind, JSON.stringify(payload), createdAtIso],
+         ) values (?, ?, ?, 0, ?, ?, 'queued', null, 0, null, ?)`,
+        [id, clientOpId, spaceId, kind, JSON.stringify(payload), createdAtIso],
       );
     },
     listOutbox(filter) {
@@ -1462,7 +1520,7 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
         clauses.length > 0 ? `where ${clauses.join(" and ")}` : "";
       return driver
         .all(
-          `select id, coalesce(space_id, '') as space_id, kind, payload_json, status, error_reason,
+          `select id, client_op_id, coalesce(space_id, '') as space_id, kind, payload_json, status, error_reason,
                   attempt_count, next_attempt_at, created_at
            from sync_outbox ${whereClause} order by created_at asc`,
           params,
@@ -1471,13 +1529,37 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
     },
     getOutboxItem(id) {
       const rows = driver.all(
-        `select id, coalesce(space_id, '') as space_id, kind, payload_json, status, error_reason,
+        `select id, client_op_id, coalesce(space_id, '') as space_id, kind, payload_json, status, error_reason,
                 attempt_count, next_attempt_at, created_at
          from sync_outbox where id = ? limit 1`,
         [id],
       );
       const first = rows[0];
       return first === undefined ? null : OutboxRowSchema.parse(first);
+    },
+    assignOutboxClientOpId(id, candidateClientOpId) {
+      return driver.transaction(() => {
+        const rows = driver.all(
+          "select id, kind, client_op_id from sync_outbox where id = ? limit 1",
+          [id],
+        );
+        const first = rows[0];
+        if (first === undefined) {
+          return candidateClientOpId;
+        }
+        const parsed = OutboxClientOpMigrationRowSchema.parse(first);
+        if (
+          parsed.client_op_id !== null &&
+          !needsGeneratedClientOpId(parsed.client_op_id, parsed.kind)
+        ) {
+          return parsed.client_op_id.trim();
+        }
+        driver.run("update sync_outbox set client_op_id = ? where id = ?", [
+          candidateClientOpId,
+          id,
+        ]);
+        return candidateClientOpId;
+      });
     },
     markFailed(id, reason) {
       driver.run(

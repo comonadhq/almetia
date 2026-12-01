@@ -374,9 +374,13 @@ describe("@almetia/mobile offline sync, share capture, and widget props", () => 
         }),
     });
     expect(share401.mode).toBe("sign_in_required");
-    expect(
-      store.getOutboxItem("url:https://almetia.com/share-401")?.status,
-    ).toBe("queued");
+    const queuedShare401 = store
+      .listOutbox({ spaceId: "space-a", status: "queued" })
+      .find((item) =>
+        item.payload_json.includes("https://almetia.com/share-401"),
+      );
+    expect(queuedShare401?.status).toBe("queued");
+    expect(queuedShare401?.id.startsWith("url:")).toBe(false);
 
     const share400 = await saveShare({
       rawText: "Rejected https://almetia.com/share-400",
@@ -391,9 +395,13 @@ describe("@almetia/mobile offline sync, share capture, and widget props", () => 
         }),
     });
     expect(share400.mode).toBe("failed");
-    expect(
-      store.getOutboxItem("url:https://almetia.com/share-400")?.status,
-    ).toBe("failed");
+    const failedShare400 = store
+      .listOutbox({ spaceId: "space-a", status: "failed" })
+      .find((item) =>
+        item.payload_json.includes("https://almetia.com/share-400"),
+      );
+    expect(failedShare400?.status).toBe("failed");
+    expect(failedShare400?.id.startsWith("url:")).toBe(false);
 
     store.close();
   });
@@ -1604,9 +1612,13 @@ describe("@almetia/mobile offline sync, share capture, and widget props", () => 
       mode: "queued_offline",
       url: "https://almetia.com/user-a-offline",
     });
-    expect(
-      store.getOutboxItem("url:https://almetia.com/user-a-offline")?.space_id,
-    ).toBe("space-a");
+    const offlineShareRow = store
+      .listOutbox()
+      .find((item) =>
+        item.payload_json.includes("https://almetia.com/user-a-offline"),
+      );
+    expect(offlineShareRow?.space_id).toBe("space-a");
+    expect(offlineShareRow?.id.startsWith("url:")).toBe(false);
 
     store.close();
   });
