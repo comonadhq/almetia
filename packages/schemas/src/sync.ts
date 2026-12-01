@@ -9,6 +9,7 @@ import {
   StandaloneHighlightUpdateInputSchema,
 } from "./highlights";
 import { ProjectStatusSchema } from "./projects";
+import { NoteLinkInputSchema, NoteSlugSchema } from "./notes";
 import { ItemSubjectSchema } from "./subjects";
 
 export const TriageStateSchema = z.enum([
@@ -74,18 +75,6 @@ export type SyncPushOpKind = (typeof SYNC_PUSH_OP_KINDS)[number];
 const ClientOpIdSchema = z.string().trim().min(1).max(CLIENT_OP_ID_MAX_LENGTH);
 const BaseUpdatedAtSchema = z.iso.datetime({ offset: true }).optional();
 const BaseSyncSeqSchema = z.number().int().nonnegative().optional();
-
-const NoteSlugSchema = z
-  .string()
-  .min(1)
-  .max(120)
-  .regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/);
-
-const NoteLinkInputSchema = z.strictObject({
-  toType: z.enum(["document", "highlight", "note"]),
-  toId: z.uuid(),
-  relation: KnowledgeRelationSchema.default("backlink"),
-});
 
 export const ProjectCreateSyncOpSchema = z.strictObject({
   clientOpId: ClientOpIdSchema,
@@ -185,6 +174,7 @@ export const DocumentDeleteSyncOpSchema = z.strictObject({
 export const NoteUpsertSyncOpSchema = z.strictObject({
   clientOpId: ClientOpIdSchema,
   kind: z.literal("note.upsert"),
+  noteId: z.uuid().optional(),
   slug: NoteSlugSchema,
   title: z.string().min(1).max(300),
   bodyMarkdown: z.string().max(200_000).default(""),
