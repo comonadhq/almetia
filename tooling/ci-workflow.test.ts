@@ -4,9 +4,11 @@ import { resolve } from "node:path";
 import { z } from "zod";
 import {
   buildTurboFilterArgs,
+  buildTurboTestArgs,
   DB_TEST_PACKAGES,
   discoverTestableWorkspacePackages,
   partitionWorkspaceTestPackages,
+  resolveTurboTestConcurrency,
 } from "./ci-workflow";
 import { derivePerUserClientIp } from "./e2e/ui-smoke-api";
 
@@ -61,6 +63,19 @@ describe("tooling/ci-workflow", () => {
     expect(buildTurboFilterArgs(["@almetia/api", "@almetia/db"])).toEqual([
       "--filter=@almetia/api",
       "--filter=@almetia/db",
+    ]);
+    expect(resolveTurboTestConcurrency(2)).toBe(2);
+    expect(resolveTurboTestConcurrency(0)).toBe(1);
+    expect(buildTurboTestArgs(["@almetia/domain-recall"], 2)).toEqual([
+      "bunx",
+      "--no-install",
+      "turbo",
+      "run",
+      "test",
+      "--only",
+      "--continue",
+      "--concurrency=2",
+      "--filter=@almetia/domain-recall",
     ]);
   });
 
