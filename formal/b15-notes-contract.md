@@ -1,0 +1,9 @@
+# B15 Markdown Evergreen Notes contract
+
+This contract defines the acceptance criteria for the D15 editor spike, canonical Markdown typed links, server-side `knowledge_links` reconciliation, three-door Note CRUD and backlinks, Space-scoped offline web and mobile Notes, and Playwright accessibility checks.
+
+- [criterion:B15-SPIKE-1] Given the D15 corpus of tables, code fences, emoji, and `@` links, Step 1 benchmarks `@ui-sdk/react` `TriggerMenu` plus `Textarea` against CodeMirror 6 and records the winner in `docs/research/b15-note-editor-spike.md` before UI work begins.
+- [criterion:B15-LINKS-1] Given Markdown with `[Label](almetia://<type>/<uuid>)` and optional `?rel=supports|contradicts`, saving and capture replay ignore code fences and inline code, lock the Note `FOR UPDATE` and same-Space targets `FOR SHARE`, reconcile user `knowledge_links`, preserve `related_ai`, soft-delete removed links, reject cross-Space targets with `404`, and cascade `notes.delete`.
+- [criterion:B15-DOORS-1] Given `notes.{list,get,create,update,delete,backlinks}` on distinct REST paths (`POST /notes/create`, `GET /notes/detail`, `GET /notes/backlinks`, `PATCH /notes`, `DELETE /notes`) beside `notes.upsert` and `notes.list`, `sync.pull` (`knowledge_links`), and `note.upsert` with `noteId` across tRPC, REST, and MCP, `parity:doors` passes and backlinks list citing Notes with relation tags.
+- [criterion:B15-OFFLINE-1] Given `/notes` and `/notes/[id]` offline on web and mobile, a reader drafts `@` links and reconnects; the Space-scoped IndexedDB or SQLite draft survives reload, clears on offline sign-out or Space mismatch, and flushes once through `sync.push` with 0 `/v1` calls from `apps/app`.
+- [criterion:B15-AXE-1] Given Playwright light and dark runs at `1440 px` and `375 px`, `/notes` and `/notes/[id]` render cleanly with 0 raw controls, 0 `/v1` calls, and 0 serious axe errors.

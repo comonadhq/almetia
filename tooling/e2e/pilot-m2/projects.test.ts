@@ -583,6 +583,7 @@ describe("pilot-m2 B05 Projects end-to-end journey", () => {
       highlights: 0,
       recallCards: 0,
       notes: 0,
+      knowledgeLinks: 0,
       projects: 0,
       projectItems: 0,
       captureEvents: 0,

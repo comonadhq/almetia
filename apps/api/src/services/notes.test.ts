@@ -17,7 +17,14 @@ import {
   withSpaceTransaction,
 } from "@almetia/db";
 import { createInMemoryJobTransport } from "@almetia/jobs";
-import { serializeNoteReference, SyncPushInputSchema } from "@almetia/schemas";
+import {
+  type NoteMarkdown,
+  parseNoteReferences,
+  type ReconciledNoteLinks,
+  serializeNoteReference,
+  SyncPushInputSchema,
+  type TypedNoteReference,
+} from "@almetia/schemas";
 import { and, eq, isNull } from "drizzle-orm";
 import { ALL_SCOPES, type SpacePrincipal } from "../auth/jwks";
 import {
@@ -26,10 +33,20 @@ import {
   getNoteById,
   listNoteBacklinks,
   listNotes,
+  type NoteOutcome,
   reconcileNoteLinks,
   updateNoteById,
 } from "./notes";
 import { pullSpaceDelta, pushSpaceOps } from "./sync";
+
+const parseReferencesWitness: (
+  markdown: NoteMarkdown,
+) => readonly TypedNoteReference[] = parseNoteReferences;
+const reconcileLinksWitness: (
+  ...args: Parameters<typeof reconcileNoteLinks>
+) => Promise<NoteOutcome<ReconciledNoteLinks>> = reconcileNoteLinks;
+void parseReferencesWitness;
+void reconcileLinksWitness;
 
 const DB_URL =
   process.env.ALMETIA_TEST_DATABASE_URL ??

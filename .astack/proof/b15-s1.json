@@ -1,0 +1,389 @@
+{
+  "version": 1,
+  "change": "b15-s1",
+  "base": "bbc28f1c3d2602173a7e38f73363b8d68b146773",
+  "scope": [
+    {
+      "path": ".astack/proof/*",
+      "obligation": "B15-DOORS-1"
+    },
+    {
+      "path": "docs/research/b15-note-editor-spike.md",
+      "obligation": "B15-SPIKE-1"
+    },
+    {
+      "path": "tooling/spikes/note-editor-spike.test.ts",
+      "obligation": "B15-SPIKE-1"
+    },
+    {
+      "path": "packages/schemas/src/notes.ts",
+      "obligation": "B15-LINKS-1"
+    },
+    {
+      "path": "packages/schemas/src/notes.test.ts",
+      "obligation": "B15-LINKS-1"
+    },
+    {
+      "path": "packages/schemas/src/sync.ts",
+      "obligation": "B15-DOORS-1"
+    },
+    {
+      "path": "packages/schemas/src/index.ts",
+      "obligation": "B15-LINKS-1"
+    },
+    {
+      "path": "packages/ui/src/components/*",
+      "obligation": "B15-AXE-1"
+    },
+    {
+      "path": "packages/ui/src/index.ts",
+      "obligation": "B15-AXE-1"
+    },
+    {
+      "path": "packages/ui/src/notes-parts.test.tsx",
+      "obligation": "B15-AXE-1"
+    },
+    {
+      "path": "apps/api/src/services/notes.ts",
+      "obligation": "B15-LINKS-1"
+    },
+    {
+      "path": "apps/api/src/services/notes.test.ts",
+      "obligation": "B15-LINKS-1"
+    },
+    {
+      "path": "apps/api/src/services/brain.ts",
+      "obligation": "B15-LINKS-1"
+    },
+    {
+      "path": "apps/api/src/services/sync.ts",
+      "obligation": "B15-DOORS-1"
+    },
+    {
+      "path": "apps/api/src/trpc/router.ts",
+      "obligation": "B15-DOORS-1"
+    },
+    {
+      "path": "apps/api/src/doors.test.ts",
+      "obligation": "B15-DOORS-1"
+    },
+    {
+      "path": "apps/tasks/src/trigger/captures.ts",
+      "obligation": "B15-LINKS-1"
+    },
+    {
+      "path": "apps/tasks/src/trigger/captures.test.ts",
+      "obligation": "B15-LINKS-1"
+    },
+    {
+      "path": "packages/sqlite-sync/src/*",
+      "obligation": "B15-OFFLINE-1"
+    },
+    {
+      "path": "apps/mobile/app/**",
+      "obligation": "B15-OFFLINE-1"
+    },
+    {
+      "path": "apps/mobile/src/lib/**",
+      "obligation": "B15-OFFLINE-1"
+    },
+    {
+      "path": "apps/app/src/**",
+      "obligation": "B15-OFFLINE-1"
+    },
+    {
+      "path": "tooling/e2e/pilot-m1/sync.test.ts",
+      "obligation": "B15-OFFLINE-1"
+    },
+    {
+      "path": "tooling/e2e/pilot-m2/projects.test.ts",
+      "obligation": "B15-OFFLINE-1"
+    },
+    {
+      "path": "tooling/e2e/pilot-m3/sync-push.test.ts",
+      "obligation": "B15-OFFLINE-1"
+    },
+    {
+      "path": "tooling/e2e/pilot-m4/notes.test.ts",
+      "obligation": "B15-DOORS-1"
+    },
+    {
+      "path": "tooling/e2e/ui-smoke.spec.ts",
+      "obligation": "B15-AXE-1"
+    },
+    {
+      "path": "formal/B15Notes.tla",
+      "obligation": "B15-LINKS-1"
+    },
+    {
+      "path": "formal/B15Notes.cfg",
+      "obligation": "B15-LINKS-1"
+    },
+    {
+      "path": "formal/b15-notes-contract.md",
+      "obligation": "B15-LINKS-1"
+    },
+    {
+      "path": "formal/b15-notes-links.json",
+      "obligation": "B15-LINKS-1"
+    }
+  ],
+  "domain": {
+    "context": "Almetia",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "packages/schemas/src/notes.ts",
+      "symbol": "parseNoteReferences"
+    },
+    "terms": [
+      "Space",
+      "Document",
+      "Highlight",
+      "Standalone Highlight",
+      "Project",
+      "Evergreen Note",
+      "Sync Cursor"
+    ],
+    "invariants": [
+      {
+        "name": "Server and capture replay link reconciliation preserve related_ai rows while soft-deleting removed user links",
+        "modelRef": "AiLinksAlwaysPreserved"
+      },
+      {
+        "name": "Space-scoped offline Note drafts match the active Space and clear on Space switch or offline sign-out",
+        "modelRef": "OfflineDraftMatchesActiveSpace"
+      },
+      {
+        "name": "Offline Note drafts flush idempotently at most once through sync.push",
+        "modelRef": "IdempotentFlushAtMostOnce"
+      },
+      {
+        "name": "Deleting an Evergreen Note leaves zero active user knowledge_links",
+        "modelRef": "DeletedNoteHasNoActiveUserLinks"
+      },
+      {
+        "name": "Verified B15 delivery requires spike decision, cross-Space 404 rejection, zero raw controls, zero /v1 web calls, and zero serious axe errors",
+        "modelRef": "VerifiedRequiresCleanGates"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0001-the-tenant-is-the-space-one-per-user.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0002-effect-stays-inside-domain-and-runtime-packages.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0005-every-capability-ships-across-trpc-rest-and-mcp-from-one-registry.md",
+        "decision": "D1"
+      }
+    ],
+    "controls": {
+      "matrix": "formal/b15-notes-links.json",
+      "criteria": [
+        "B15-SPIKE-1",
+        "B15-LINKS-1",
+        "B15-DOORS-1",
+        "B15-OFFLINE-1",
+        "B15-AXE-1"
+      ]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "promise-result",
+      "error": "NoteOutcome",
+      "observation": "canonical Markdown links parsed into deduplicated same-Space knowledge_links rows while preserving related_ai and syncing across tRPC, REST, MCP, SQLite, and IndexedDB",
+      "rejection": "missing or cross-Space link targets return not_found (404), duplicate slugs return conflict (409), and offline sign-out or Space mismatch wipes local drafts"
+    },
+    "objects": [
+      {
+        "name": "NoteMarkdown",
+        "link": {
+          "path": "packages/schemas/src/notes.ts",
+          "symbol": "NoteMarkdown"
+        }
+      },
+      {
+        "name": "TypedNoteReference",
+        "link": {
+          "path": "packages/schemas/src/notes.ts",
+          "symbol": "TypedNoteReference"
+        }
+      },
+      {
+        "name": "ReconciledNoteLinks",
+        "link": {
+          "path": "packages/schemas/src/notes.ts",
+          "symbol": "ReconciledNoteLinks"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "parseNoteReferences",
+        "from": "NoteMarkdown",
+        "to": "TypedNoteReference",
+        "link": {
+          "path": "packages/schemas/src/notes.ts",
+          "symbol": "parseNoteReferences"
+        },
+        "effects": []
+      },
+      {
+        "name": "reconcileNoteLinks",
+        "from": "TypedNoteReference",
+        "to": "ReconciledNoteLinks",
+        "link": {
+          "path": "apps/api/src/services/notes.ts",
+          "symbol": "reconcileNoteLinks"
+        },
+        "effects": ["network"]
+      }
+    ],
+    "composites": [
+      {
+        "arrows": ["parseNoteReferences", "reconcileNoteLinks"],
+        "op": ">=>"
+      }
+    ],
+    "equality": "Canonical Markdown round-trip equality for NoteMarkdown and active same-Space (toType, toId, relation) set equality for ReconciledNoteLinks",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:notes-link-roundtrip"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:notes-links-reconcile"
+      },
+      {
+        "law": "assoc",
+        "status": "witnessed",
+        "witness": "control:parity-doors"
+      },
+      {
+        "law": "monad-left",
+        "status": "witnessed",
+        "witness": "control:notes-links-reconcile"
+      },
+      {
+        "law": "monad-right",
+        "status": "witnessed",
+        "witness": "control:notes-offline-drafts"
+      },
+      {
+        "law": "monad-assoc",
+        "status": "witnessed",
+        "witness": "control:b15-ui-smoke"
+      }
+    ],
+    "typedWitness": "apps/api/src/services/notes.test.ts"
+  },
+  "abstraction": {
+    "hides": "Markdown link parsing, PostgreSQL FOR UPDATE/FOR SHARE lock ordering, knowledge_links reconciliation, and Space-scoped IndexedDB/SQLite draft queueing behind typed Note APIs and UI components.",
+    "callersKnow": [
+      "Canonical Markdown links [Label](almetia://<type>/<uuid>) with optional ?rel=supports|contradicts round-trip losslessly and ignore code fences and inline code.",
+      "Server and capture replay reconciliation lock the Note FOR UPDATE and same-Space targets FOR SHARE, preserve related_ai, reject cross-Space targets 404, and cascade notes.delete.",
+      "Web and mobile offline Note drafts isolate by Space, clear on offline sign-out or Space mismatch, and flush idempotently through sync.push with zero /v1 calls from apps/app."
+    ],
+    "deletionTest": "Removing reconcileNoteLinks or ensureOfflineSpace breaks link deletion, cross-Space 404 isolation, related_ai preservation, or Space-scoped offline wipe across web and mobile.",
+    "alternatives": [
+      {
+        "name": "Adopt CodeMirror 6 instead of @ui-sdk/react TriggerMenu plus Textarea",
+        "rejectedBecause": "The D15 spike measured lossless 4/4 CRLF round-trip, 0 new dependencies, and ~9.8x smaller bundle footprint for @ui-sdk/react TriggerMenu plus Textarea."
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "tooling/spikes/note-editor-spike.test.ts",
+          "symbol": "chooseWinner"
+        },
+        "modelAction": "RunEditorSpike"
+      },
+      {
+        "concrete": {
+          "path": "apps/api/src/services/notes.ts",
+          "symbol": "createNote"
+        },
+        "modelAction": "CreateNoteWithLinks"
+      },
+      {
+        "concrete": {
+          "path": "apps/api/src/services/notes.ts",
+          "symbol": "reconcileNoteLinks"
+        },
+        "modelAction": "RemoveMarkdownLink"
+      },
+      {
+        "concrete": {
+          "path": "apps/app/src/lib/offline-store.ts",
+          "symbol": "saveOfflineNoteDraft"
+        },
+        "modelAction": "DraftOfflineNote"
+      },
+      {
+        "concrete": {
+          "path": "apps/app/src/lib/offline-store.ts",
+          "symbol": "ensureOfflineSpace"
+        },
+        "modelAction": "SwitchSpaceOrSignOut"
+      },
+      {
+        "concrete": {
+          "path": "apps/app/src/lib/offline-store.ts",
+          "symbol": "flushOfflineNoteDrafts"
+        },
+        "modelAction": "FlushOfflineDraft"
+      },
+      {
+        "concrete": {
+          "path": "apps/api/src/services/notes.ts",
+          "symbol": "deleteNoteById"
+        },
+        "modelAction": "CascadeDeleteNote"
+      }
+    ],
+    "omitted": [
+      "PostgreSQL lock scheduling, network latency, and browser DOM event dispatch are verified by Postgres E2E tests and Playwright axe smoke runs."
+    ]
+  },
+  "model": {
+    "module": "formal/B15Notes.tla",
+    "config": "formal/B15Notes.cfg",
+    "dependencies": [],
+    "bounds": [
+      "Two Spaces (space_a, space_b), one Evergreen Note lifecycle with user and related_ai links, one cross-Space rejection, and bounded offline draft flush count (0..2)."
+    ],
+    "fairness": ["Weak fairness on Next"],
+    "invariants": [
+      "TypeOK",
+      "AiLinksAlwaysPreserved",
+      "OfflineDraftMatchesActiveSpace",
+      "IdempotentFlushAtMostOnce",
+      "DeletedNoteHasNoActiveUserLinks",
+      "VerifiedRequiresCleanGates"
+    ],
+    "properties": ["EventuallyVerified"]
+  },
+  "negative": {
+    "file": "formal/B15Notes.tla",
+    "action": "SwitchSpaceOrSignOut",
+    "original": "  /\\ draftSpace' = \"none\"",
+    "replacement": "  /\\ draftSpace' = draftSpace",
+    "defect": "Skipping IndexedDB wipe on Space switch or offline sign-out leaves Space A offline Note drafts readable under Space B.",
+    "expect": {
+      "kind": "invariant",
+      "name": "OfflineDraftMatchesActiveSpace"
+    }
+  },
+  "limits": [
+    "Finite model checks single-note reconciliation, cross-Space rejection, related_ai preservation, and two-Space offline wipe/flush safety.",
+    "Exact Markdown grammar, PostgreSQL RLS, three-door parity, and Playwright axe checks are verified by unit, integration, and E2E suites."
+  ]
+}

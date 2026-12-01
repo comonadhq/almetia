@@ -90,6 +90,14 @@ const ProjectCreateResponseSchema = z.object({
   }),
 });
 
+const NoteCreateResponseSchema = z.object({
+  note: z.object({
+    id: z.string(),
+    title: z.string(),
+    slug: z.string(),
+  }),
+});
+
 const SERIOUS_IMPACTS = new Set(["serious", "critical"]);
 
 async function runSeriousAxeCheck(
@@ -218,7 +226,9 @@ export async function smokeRoutes(
           ? "reader"
           : route.startsWith("/projects/")
             ? "project-detail"
-            : route.replace(/^\//, "").replace(/[^a-zA-Z0-9_-]+/g, "-");
+            : route.startsWith("/notes/")
+              ? "note-detail"
+              : route.replace(/^\//, "").replace(/[^a-zA-Z0-9_-]+/g, "-");
 
     for (const theme of themes) {
       await applyTheme(options.page, theme);
@@ -262,6 +272,8 @@ interface SeededSession {
   readonly documentId: string;
   readonly standaloneHighlightId: string;
   readonly projectId: string;
+  readonly noteId: string;
+  readonly citingNoteId: string;
 }
 
 async function mirrorSeededUser(userId: string, email: string): Promise<void> {
@@ -552,12 +564,50 @@ async function createSeededUser(): Promise<SeededSession> {
       );
     }
 
+    const baseNoteRes = await fetch(`${API_BASE_URL}/v1/notes/create`, {
+      method: "POST",
+      headers: apiHeaders,
+      body: JSON.stringify({
+        title: "Commonplace Synthesis",
+        slug: "commonplace-synthesis",
+        bodyMarkdown: `Builds on [Spaced Memory and Commonplace Reading](almetia://document/${savedDoc.document.id}?rel=supports).`,
+      }),
+    });
+    if (!baseNoteRes.ok) {
+      throw new Error(
+        `Failed to seed base note: ${baseNoteRes.status} ${await baseNoteRes.text()}`,
+      );
+    }
+    const savedBaseNote = NoteCreateResponseSchema.parse(
+      await baseNoteRes.json(),
+    );
+
+    const citingNoteRes = await fetch(`${API_BASE_URL}/v1/notes/create`, {
+      method: "POST",
+      headers: apiHeaders,
+      body: JSON.stringify({
+        title: "Retrieval Practice Notes",
+        slug: "retrieval-practice-notes",
+        bodyMarkdown: `Cites [Commonplace Synthesis](almetia://note/${savedBaseNote.note.id}?rel=supports) for daily recall.`,
+      }),
+    });
+    if (!citingNoteRes.ok) {
+      throw new Error(
+        `Failed to seed citing note: ${citingNoteRes.status} ${await citingNoteRes.text()}`,
+      );
+    }
+    const savedCitingNote = NoteCreateResponseSchema.parse(
+      await citingNoteRes.json(),
+    );
+
     return {
       userId: created.id,
       email,
       documentId: savedDoc.document.id,
       standaloneHighlightId: savedStandalone.highlight.id,
       projectId: savedProject.project.id,
+      noteId: savedBaseNote.note.id,
+      citingNoteId: savedCitingNote.note.id,
     };
   } catch (err) {
     await deleteSeededUser(created.id);
@@ -660,6 +710,8 @@ test.describe("Almetia UI axe smoke", () => {
       "/inbox",
       "/library",
       "/highlights",
+      "/notes",
+      `/notes/${seeded.noteId}`,
       "/projects",
       `/projects/${seeded.projectId}`,
       `/documents/${seeded.documentId}`,
@@ -1045,6 +1097,111 @@ test.describe("Almetia UI axe smoke", () => {
     await expect(page.getByText("Highlights (3)")).toBeVisible();
 
     expect(trpcRequests.length).toBeGreaterThan(0);
+    expect(v1Requests).toEqual([]);
+  });
+
+  test("seeded user authors Evergreen Notes with @ mentions, preview switch, backlinks, and IndexedDB offline drafts with 0 axe errors and 0 /v1 calls [criterion:B15-AXE-1] [control:b15-ui-smoke]", async ({
+    page,
+  }) => {
+    expect(seeded).not.toBeNull();
+    if (seeded === null) {
+      return;
+    }
+
+    const screenshotDir = process.env.ALMETIA_UI_SCREENSHOT_DIR;
+    if (screenshotDir !== undefined) {
+      mkdirSync(screenshotDir, { recursive: true });
+    }
+
+    const trpcRequests: string[] = [];
+    const v1Requests: string[] = [];
+    page.on("request", (req) => {
+      const pathname = new URL(req.url()).pathname;
+      if (pathname.startsWith("/trpc/")) trpcRequests.push(pathname);
+      if (pathname.startsWith("/v1/")) v1Requests.push(pathname);
+    });
+
+    await signInPortal(page, seeded.email);
+
+    await smokeRoutes(["/notes", `/notes/${seeded.noteId}`], {
+      page,
+      screenshotDir,
+      checkSidewaysScroll: true,
+    });
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(`/notes/${seeded.noteId}`, { waitUntil: "networkidle" });
+    await applyTheme(page, "light");
+
+    await expect(page.getByText("Backlinks (1)")).toBeVisible();
+    await expect(
+      page.getByRole("link", { name: "Retrieval Practice Notes" }),
+    ).toBeVisible();
+
+    const editor = page.getByRole("textbox", { name: "Note body" });
+    await editor.click();
+    await editor.press("End");
+    await editor.pressSequentially(" See @Spaced");
+    const mentionOption = page.getByRole("option", {
+      name: /Spaced Memory and Commonplace Reading/i,
+    });
+    await expect(mentionOption).toBeVisible();
+    await mentionOption.click();
+
+    await expect(editor).toHaveValue(
+      new RegExp(
+        `\\[Spaced Memory and Commonplace Reading\\]\\(almetia://document/${seeded.documentId}\\)`,
+      ),
+    );
+
+    const previewSwitch = page.getByRole("switch", {
+      name: "Live Markdown preview",
+    });
+    await previewSwitch.click();
+    await expect(page.getByTestId("note-markdown-preview")).toBeVisible();
+
+    for (const theme of ["light", "dark"] as const) {
+      await applyTheme(page, theme);
+      for (const vp of [
+        { width: 1440, height: 900 },
+        { width: 375, height: 812 },
+      ] as const) {
+        const violations = await applyViewportAndCheck(page, {
+          viewport: vp,
+          screenshotPath:
+            screenshotDir !== undefined
+              ? join(screenshotDir, `b15-note-editor-${theme}-${vp.width}.png`)
+              : undefined,
+        });
+        expect(violations).toEqual([]);
+        if (vp.width <= 375) {
+          const overflow = await page.evaluate(
+            () =>
+              document.documentElement.scrollWidth -
+              document.documentElement.clientWidth,
+          );
+          expect(overflow).toBeLessThanOrEqual(1);
+        }
+      }
+    }
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await applyTheme(page, "light");
+    await page.getByRole("button", { name: "Save Offline Draft" }).click();
+    await expect(page.getByText("Offline draft queued")).toBeVisible();
+
+    await page.reload({ waitUntil: "networkidle" });
+    await expect(page.getByText("Offline draft queued")).toBeVisible();
+    await expect(page.getByRole("textbox", { name: "Note body" })).toHaveValue(
+      new RegExp(
+        `\\[Spaced Memory and Commonplace Reading\\]\\(almetia://document/${seeded.documentId}\\)`,
+      ),
+    );
+
+    await page.getByRole("button", { name: "Sync Queued Drafts" }).click();
+    await expect(page.getByText("Offline draft queued")).toBeHidden();
+
+    expect(trpcRequests.some((p) => p.includes("/trpc/sync.push"))).toBe(true);
     expect(v1Requests).toEqual([]);
   });
 });
