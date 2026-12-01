@@ -3040,4 +3040,102 @@ describe("@almetia/sqlite-sync", () => {
     expect(store.getDocumentDownloadState(docU4)).toBe("not_downloaded");
     store.close();
   });
+
+  test("reevaluates cache eviction and clears autoCachePaused when releasing the open reader pin", async () => {
+    const spaceId = "11111111-1111-4111-8111-111111111111";
+    const docUnread = "44444444-4444-4444-8444-444444444401";
+    const docArchived = "44444444-4444-4444-8444-444444444402";
+
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver, { snapshotCacheCapBytes: 250 });
+    store.initSchema();
+    store.setActiveSpaceId(spaceId);
+
+    store.applyDelta({
+      cursorXid: 1,
+      cursorSeq: 3,
+      nextCursor: { xid: 1, seq: 3 },
+      hasMore: false,
+      documents: [
+        {
+          id: docUnread,
+          spaceId,
+          kind: "web",
+          title: "Unread Near Cap",
+          author: null,
+          canonicalUrl: "https://example.com/pin-unread",
+          readingStatus: "inbox",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0.1,
+          syncSeq: 1,
+          syncXid: 1,
+          updatedAt: "2026-12-01T00:00:00.000Z",
+          deletedAt: null,
+        },
+        {
+          id: docArchived,
+          spaceId,
+          kind: "web",
+          title: "Archived Reopened",
+          author: null,
+          canonicalUrl: "https://example.com/pin-archived",
+          readingStatus: "archived",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 1,
+          syncSeq: 2,
+          syncXid: 1,
+          updatedAt: "2026-12-01T00:01:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      snapshots: [
+        {
+          id: "snap-pin-unread",
+          spaceId,
+          documentId: docUnread,
+          markdownContent: "u".repeat(200),
+          extractedWith: "defuddle",
+          contentHash: "hash-pin-unread",
+          syncSeq: 3,
+          syncXid: 1,
+          capturedAt: "2026-12-01T00:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+    });
+
+    store.setPinnedDocumentId(docArchived);
+    store.upsertDocumentSnapshot(
+      {
+        id: "snap-pin-archived",
+        spaceId,
+        documentId: docArchived,
+        markdownContent: "a".repeat(100),
+        extractedWith: "defuddle",
+        contentHash: "hash-pin-archived",
+        syncSeq: 4,
+        syncXid: 2,
+        capturedAt: "2026-12-01T00:02:00.000Z",
+        deletedAt: null,
+      },
+      { pinDocument: true },
+    );
+    expect(store.getSnapshotCacheStats().totalBytes).toBe(300);
+    expect(store.getSnapshotCacheStats().autoCachePaused).toBe(true);
+    expect(store.getDocumentDownloadState(docArchived)).toBe("downloaded");
+
+    store.setPinnedDocumentId(null);
+    expect(store.getDocumentDownloadState(docArchived)).toBe("evicted");
+    expect(store.getSnapshotCacheStats().totalBytes).toBe(200);
+    expect(store.getSnapshotCacheStats().autoCachePaused).toBe(false);
+    store.close();
+  });
 });

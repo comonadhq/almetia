@@ -2619,7 +2619,15 @@ export function createLocalSpaceStore(
     },
     getDocumentDownloadState,
     setPinnedDocumentId(documentId) {
+      const previous = pinnedDocumentId;
       pinnedDocumentId = documentId;
+      if (
+        previous !== null &&
+        previous !== documentId &&
+        readTotalSnapshotBytes() > snapshotCacheCapBytes
+      ) {
+        evictSnapshotsToCap();
+      }
     },
     getSnapshotCacheStats,
     touchDocumentSnapshot,
