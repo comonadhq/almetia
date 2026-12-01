@@ -1,9 +1,9 @@
 begin;
 
-select plan(146);
+select plan(167);
 
 -- [control:pgtap-space-isolation] [criterion:RLS-1]
--- 1. All 17 public tables enforce FORCE ROW LEVEL SECURITY.
+-- 1. All 18 public tables enforce FORCE ROW LEVEL SECURITY.
 select is(
   (
     select count(*)::integer
@@ -15,13 +15,13 @@ select is(
         'users', 'spaces', 'sources', 'documents', 'document_snapshots',
         'notes', 'tags', 'highlights', 'recall_cards', 'learning_enrolments',
         'review_events', 'knowledge_links', 'chunks', 'projects', 'project_items',
-        'capture_events', 'sync_ops'
+        'capture_uploads', 'capture_events', 'sync_ops'
       )
       and c.relrowsecurity = true
       and c.relforcerowsecurity = true
   ),
-  17,
-  'all 17 public tables enable and force RLS'
+  18,
+  'all 18 public tables enable and force RLS'
 );
 
 -- 2. Private credential tables grant zero privileges to anon and authenticated.
@@ -208,6 +208,17 @@ begin
     values (proj_id, alice_space, 'Greek Epics', 'Homeric studies');
   insert into public.project_items (id, space_id, project_id, document_id)
     values (proj_item_id, alice_space, proj_id, doc_id);
+  insert into public.capture_uploads (id, space_id, provider, filename, content_type, byte_size, sha256, content_text)
+    values (
+      'aaaaaaaa-0011-4000-8000-000000000011',
+      alice_space,
+      'kindle_clippings',
+      'My Clippings.txt',
+      'text/plain',
+      14,
+      encode(sha256(convert_to('seed-clippings', 'UTF8')), 'hex'),
+      'seed-clippings'
+    );
   insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload, destination_project_id)
     values (alice_space, 'web_clip', 'seed-key-1', 'seed-digest-1', '{"kind":"web_clip","url":"https://example.com/odyssey"}'::jsonb, proj_id);
   insert into public.sync_ops (space_id, client_op_id, op_kind, payload_hash, status, result_json)
@@ -229,6 +240,7 @@ select is((select count(*)::integer from public.knowledge_links), 1, 'Alice read
 select is((select count(*)::integer from public.chunks), 1, 'Alice reads her 1 Chunk');
 select is((select count(*)::integer from public.projects), 1, 'Alice reads her 1 Project');
 select is((select count(*)::integer from public.project_items), 1, 'Alice reads her 1 Project Membership');
+select is((select count(*)::integer from public.capture_uploads), 1, 'Alice reads her 1 Capture Upload');
 select is((select count(*)::integer from public.capture_events), 1, 'Alice reads her 1 Capture Event');
 select is((select count(*)::integer from public.sync_ops), 1, 'Alice reads her 1 Sync Op');
 
@@ -259,6 +271,7 @@ select is((select count(*)::integer from public.knowledge_links), 0, 'Bob reads 
 select is((select count(*)::integer from public.chunks), 0, 'Bob reads 0 Alice chunks');
 select is((select count(*)::integer from public.projects), 0, 'Bob reads 0 Alice projects');
 select is((select count(*)::integer from public.project_items), 0, 'Bob reads 0 Alice project_items');
+select is((select count(*)::integer from public.capture_uploads), 0, 'Bob reads 0 Alice capture_uploads');
 select is((select count(*)::integer from public.capture_events), 0, 'Bob reads 0 Alice capture_events');
 select is((select count(*)::integer from public.sync_ops), 0, 'Bob reads 0 Alice sync_ops');
 
@@ -275,6 +288,14 @@ select throws_ok(
   '42501',
   null,
   'Bob INSERT into Alice projects fails RLS WITH CHECK'
+);
+
+select throws_ok(
+  $$insert into public.capture_uploads (space_id, provider, filename, content_type, byte_size, sha256, content_text)
+    values ((select alice_space from _probe_ids), 'kindle_clippings', 'bob.txt', 'text/plain', 3, encode(sha256(convert_to('bob', 'UTF8')), 'hex'), 'bob')$$,
+  '42501',
+  null,
+  'Bob INSERT into Alice capture_uploads fails RLS WITH CHECK'
 );
 
 select throws_ok(
@@ -377,6 +398,7 @@ select is((select count(*)::integer from public.review_events), 0, 'empty claims
 select is((select count(*)::integer from public.chunks), 0, 'empty claims read 0 chunks');
 select is((select count(*)::integer from public.projects), 0, 'empty claims read 0 projects');
 select is((select count(*)::integer from public.project_items), 0, 'empty claims read 0 project_items');
+select is((select count(*)::integer from public.capture_uploads), 0, 'empty claims read 0 capture_uploads');
 select is((select count(*)::integer from public.capture_events), 0, 'empty claims read 0 capture_events');
 select is((select count(*)::integer from public.sync_ops), 0, 'empty claims read 0 sync_ops');
 
@@ -965,6 +987,7 @@ select lives_ok(
     c_doc uuid := 'cccccccc-0002-4000-8000-000000000002';
     c_hl uuid := 'cccccccc-0004-4000-8000-000000000004';
     c_note uuid := 'cccccccc-0003-4000-8000-000000000003';
+    c_upload uuid := 'cccccccc-0011-4000-8000-000000000011';
   begin
     select id into c_space from public.spaces where owner_id = '33333333-3333-4333-8333-333333333333';
     insert into public.projects (id, space_id, name) values (c_proj, c_space, 'Carol Project');
@@ -979,11 +1002,13 @@ select lives_ok(
       values (c_space, c_hl, 'active');
     insert into public.review_events (space_id, client_event_id, mode, highlight_id, card_id, rating, reviewed_at)
       values (c_space, 'cccccccc-0006-4000-8000-000000000006', 'recall', c_hl, 'cccccccc-0005-4000-8000-000000000005', 3, now());
+    insert into public.capture_uploads (id, space_id, provider, filename, content_type, byte_size, sha256, content_text)
+      values (c_upload, c_space, 'kindle_clippings', 'carol.txt', 'text/plain', 5, encode(sha256(convert_to('carol', 'UTF8')), 'hex'), 'carol');
     insert into public.capture_events (
-      space_id, provider, idempotency_key, payload_digest, payload,
+      space_id, provider, idempotency_key, payload_digest, payload, upload_id,
       destination_project_id, result_document_id, result_highlight_id, result_note_id
     ) values (
-      c_space, 'web_clip', 'carol-cap-1', 'carol-digest', '{"kind":"web_clip"}'::jsonb,
+      c_space, 'web_clip', 'carol-cap-1', 'carol-digest', '{"kind":"web_clip"}'::jsonb, c_upload,
       c_proj, c_doc, c_hl, c_note
     );
     insert into public.sync_ops (space_id, client_op_id, op_kind, payload_hash, status)
@@ -1166,6 +1191,322 @@ select lives_ok(
 );
 
 reset role;
+
+-- [control:b16-repeat-imports-uploads] [criterion:B16-SQL-1]
+-- B16 capture_uploads RLS/caps/FK/safe 30-day purge, sources name uniqueness, highlight import identity, and result_summary.
+select is(
+  (
+    select count(*)::integer
+    from pg_indexes
+    where schemaname = 'public'
+      and indexname in (
+        'sources_space_kind_name_uidx',
+        'documents_space_external_id_idx',
+        'highlights_space_doc_import_ext_uidx',
+        'highlights_space_doc_import_hash_idx',
+        'capture_events_upload_id_idx'
+      )
+  ),
+  5,
+  'all 5 B16 repeat-import and upload indexes exist'
+);
+
+select set_config('request.jwt.claim.sub', '11111111-1111-4111-8111-111111111111', true);
+select set_config('request.jwt.claims', '{"sub":"11111111-1111-4111-8111-111111111111","role":"authenticated"}', true);
+set local role authenticated;
+
+select throws_ok(
+  $$update public.capture_uploads set filename = 'tampered.txt' where id = 'aaaaaaaa-0011-4000-8000-000000000011'$$,
+  '42501',
+  null,
+  'authenticated direct UPDATE on capture_uploads fails with 42501'
+);
+
+select throws_ok(
+  $$delete from public.capture_uploads where id = 'aaaaaaaa-0011-4000-8000-000000000011'$$,
+  '42501',
+  null,
+  'authenticated direct DELETE on capture_uploads fails with 42501'
+);
+
+select throws_ok(
+  $$insert into public.capture_uploads (space_id, provider, filename, content_type, byte_size, sha256, content_text)
+    values ((select alice_space from _probe_ids), 'kindle_clippings', 'empty.txt', 'text/plain', 0, encode(sha256(convert_to('', 'UTF8')), 'hex'), '')$$,
+  '23514',
+  null,
+  'empty capture_uploads row violates byte_size check constraint'
+);
+
+select throws_ok(
+  $$insert into public.capture_uploads (space_id, provider, filename, content_type, byte_size, sha256, content_text)
+    values ((select alice_space from _probe_ids), 'kindle_clippings', 'huge.txt', 'text/plain', 20971521, encode(sha256(convert_to('x', 'UTF8')), 'hex'), 'x')$$,
+  '23514',
+  null,
+  'oversized (>20 MB) capture_uploads row violates byte_size check constraint'
+);
+
+select throws_ok(
+  $$insert into public.capture_uploads (space_id, provider, filename, content_type, byte_size, sha256, content_text)
+    values ((select alice_space from _probe_ids), 'kindle_clippings', 'mismatch.txt', 'text/plain', 99, encode(sha256(convert_to('abc', 'UTF8')), 'hex'), 'abc')$$,
+  '23514',
+  null,
+  'capture_uploads row with byte_size != octet_length(content_text) violates check constraint'
+);
+
+select throws_ok(
+  $$insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload, result_summary)
+    values ((select alice_space from _probe_ids), 'kindle_clippings', 'summary-inject', 'd1', '{"kind":"kindle_clippings"}'::jsonb, '{"documentsCreated":1}'::jsonb)$$,
+  '42501',
+  null,
+  'authenticated INSERT setting capture_events.result_summary fails with 42501'
+);
+
+select throws_ok(
+  $$insert into public.sources (space_id, kind, name)
+    values ((select alice_space from _probe_ids), 'kindle_cloud', 'Kindle')$$,
+  '23505',
+  null,
+  'duplicate active (space_id, kind, name) on sources fails with unique_violation'
+);
+
+select lives_ok(
+  $$
+  do $src_reuse$
+  declare
+    a_space uuid := (select alice_space from _probe_ids);
+  begin
+    insert into public.sources (id, space_id, kind, name, deleted_at)
+      values ('aaaaaaaa-0012-4000-8000-000000000012', a_space, 'readwise_import', 'Readwise Export', now());
+    insert into public.sources (id, space_id, kind, name)
+      values ('aaaaaaaa-0013-4000-8000-000000000013', a_space, 'readwise_import', 'Readwise Export');
+  end $src_reuse$;
+  $$,
+  'soft-deleted Source allows creating a new active Source with the same kind and name'
+);
+
+select throws_ok(
+  $$
+  do $ext_dup$
+  declare
+    a_space uuid := (select alice_space from _probe_ids);
+  begin
+    insert into public.highlights (id, space_id, document_id, text, content_hash, import_external_id, import_content_hash, deleted_at)
+      values ('aaaaaaaa-0014-4000-8000-000000000014', a_space, 'aaaaaaaa-0002-4000-8000-000000000002', 'Deleted imported hl', 'del-imp-hash', 'rw:hl:999', 'del-imp-hash', now());
+    insert into public.highlights (id, space_id, document_id, text, content_hash, import_external_id, import_content_hash)
+      values ('aaaaaaaa-0015-4000-8000-000000000015', a_space, 'aaaaaaaa-0002-4000-8000-000000000002', 'Resurrected hl', 'res-imp-hash', 'rw:hl:999', 'del-imp-hash');
+  end $ext_dup$;
+  $$,
+  '23505',
+  null,
+  'duplicate (space_id, document_id, import_external_id) fails with 23505 even when prior row is soft-deleted'
+);
+
+reset role;
+select set_config('request.jwt.claim.sub', '22222222-2222-4222-8222-222222222222', true);
+select set_config('request.jwt.claims', '{"sub":"22222222-2222-4222-8222-222222222222","role":"authenticated"}', true);
+set local role authenticated;
+
+insert into public.capture_uploads (id, space_id, provider, filename, content_type, byte_size, sha256, content_text)
+  values (
+    'bbbbbbbb-0011-4000-8000-000000000011',
+    (select bob_space from _probe_ids),
+    'kindle_clippings',
+    'bob-clippings.txt',
+    'text/plain',
+    13,
+    encode(sha256(convert_to('bob-clippings', 'UTF8')), 'hex'),
+    'bob-clippings'
+  );
+
+reset role;
+
+select throws_ok(
+  $$insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload, upload_id)
+    values ((select alice_space from _probe_ids), 'kindle_clippings', 'fk-upload', 'd1', '{"kind":"kindle_clippings"}'::jsonb, 'bbbbbbbb-0011-4000-8000-000000000011')$$,
+  '23503',
+  null,
+  'cross-Space upload_id on capture_events fails composite FK with 23503'
+);
+
+select set_config('request.jwt.claim.sub', '11111111-1111-4111-8111-111111111111', true);
+select set_config('request.jwt.claims', '{"sub":"11111111-1111-4111-8111-111111111111","role":"authenticated"}', true);
+set local role authenticated;
+
+do $$
+declare
+  a_space uuid := (select alice_space from _probe_ids);
+  u_old_completed uuid := 'aaaaaaaa-0021-4000-8000-000000000021';
+  u_discarded uuid := 'aaaaaaaa-0022-4000-8000-000000000022';
+  u_old_orphan uuid := 'aaaaaaaa-0023-4000-8000-000000000023';
+  u_received uuid := 'aaaaaaaa-0024-4000-8000-000000000024';
+  u_processing uuid := 'aaaaaaaa-0025-4000-8000-000000000025';
+  u_failed uuid := 'aaaaaaaa-0026-4000-8000-000000000026';
+  u_recent_completed uuid := 'aaaaaaaa-0027-4000-8000-000000000027';
+  u_fresh_orphan uuid := 'aaaaaaaa-0028-4000-8000-000000000028';
+  ev_old_completed uuid;
+  ev_discarded uuid;
+  ev_processing uuid;
+  ev_failed uuid;
+  ev_recent_completed uuid;
+begin
+  insert into public.capture_uploads (id, space_id, provider, filename, content_type, byte_size, sha256, content_text)
+  values
+    (u_old_completed, a_space, 'kindle_clippings', 'old-comp.txt', 'text/plain', 3, encode(sha256(convert_to('111', 'UTF8')), 'hex'), '111'),
+    (u_discarded, a_space, 'kindle_clippings', 'disc.txt', 'text/plain', 3, encode(sha256(convert_to('222', 'UTF8')), 'hex'), '222'),
+    (u_old_orphan, a_space, 'kindle_clippings', 'old-orph.txt', 'text/plain', 3, encode(sha256(convert_to('333', 'UTF8')), 'hex'), '333'),
+    (u_received, a_space, 'kindle_clippings', 'recv.txt', 'text/plain', 3, encode(sha256(convert_to('444', 'UTF8')), 'hex'), '444'),
+    (u_processing, a_space, 'kindle_clippings', 'proc.txt', 'text/plain', 3, encode(sha256(convert_to('555', 'UTF8')), 'hex'), '555'),
+    (u_failed, a_space, 'kindle_clippings', 'fail.txt', 'text/plain', 3, encode(sha256(convert_to('666', 'UTF8')), 'hex'), '666'),
+    (u_recent_completed, a_space, 'kindle_clippings', 'rec-comp.txt', 'text/plain', 3, encode(sha256(convert_to('777', 'UTF8')), 'hex'), '777'),
+    (u_fresh_orphan, a_space, 'kindle_clippings', 'fresh-orph.txt', 'text/plain', 3, encode(sha256(convert_to('888', 'UTF8')), 'hex'), '888');
+
+  insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload, upload_id)
+    values (a_space, 'kindle_clippings', 'b16-old-completed', 'd1', '{"kind":"kindle_clippings"}'::jsonb, u_old_completed)
+    returning id into ev_old_completed;
+  perform public.begin_capture_processing(a_space, ev_old_completed, '11111111-1111-4111-8111-000000000021', 300);
+  perform public.complete_capture_event(
+    a_space,
+    ev_old_completed,
+    '11111111-1111-4111-8111-000000000021',
+    'aaaaaaaa-0002-4000-8000-000000000002',
+    null,
+    null,
+    false,
+    false,
+    '{"sourceId":"aaaaaaaa-0001-4000-8000-000000000001","documentsCreated":1,"documentsMatched":0,"highlightsCreated":2,"highlightsSkipped":0,"recallCardsCreated":0}'::jsonb
+  );
+
+  insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload, upload_id)
+    values (a_space, 'kindle_clippings', 'b16-discarded', 'd2', '{"kind":"kindle_clippings"}'::jsonb, u_discarded)
+    returning id into ev_discarded;
+  perform public.discard_capture_event(a_space, ev_discarded);
+
+  insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload, upload_id)
+    values (a_space, 'kindle_clippings', 'b16-received', 'd4', '{"kind":"kindle_clippings"}'::jsonb, u_received);
+
+  insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload, upload_id)
+    values (a_space, 'kindle_clippings', 'b16-processing', 'd5', '{"kind":"kindle_clippings"}'::jsonb, u_processing)
+    returning id into ev_processing;
+  perform public.begin_capture_processing(a_space, ev_processing, '11111111-1111-4111-8111-000000000025', 300);
+
+  insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload, upload_id)
+    values (a_space, 'kindle_clippings', 'b16-failed', 'd6', '{"kind":"kindle_clippings"}'::jsonb, u_failed)
+    returning id into ev_failed;
+  perform public.begin_capture_processing(a_space, ev_failed, '11111111-1111-4111-8111-000000000026', 300);
+  perform public.fail_capture_event(a_space, ev_failed, '11111111-1111-4111-8111-000000000026', 'boom', 'failed import', false, false);
+
+  insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload, upload_id)
+    values (a_space, 'kindle_clippings', 'b16-recent-completed', 'd7', '{"kind":"kindle_clippings"}'::jsonb, u_recent_completed)
+    returning id into ev_recent_completed;
+  perform public.begin_capture_processing(a_space, ev_recent_completed, '11111111-1111-4111-8111-000000000027', 300);
+  perform public.complete_capture_event(
+    a_space,
+    ev_recent_completed,
+    '11111111-1111-4111-8111-000000000027',
+    'aaaaaaaa-0002-4000-8000-000000000002',
+    null,
+    null,
+    false,
+    false,
+    '{"sourceId":"aaaaaaaa-0001-4000-8000-000000000001","documentsCreated":0,"documentsMatched":1,"highlightsCreated":0,"highlightsSkipped":2,"recallCardsCreated":0}'::jsonb
+  );
+end $$;
+
+select is(
+  (select (result_summary->>'highlightsCreated')::integer from public.capture_events where idempotency_key = 'b16-old-completed'),
+  2,
+  'complete_capture_event persists result_summary jsonb'
+);
+
+reset role;
+
+update public.capture_events
+   set completed_at = now() - interval '35 days'
+ where idempotency_key = 'b16-old-completed';
+
+update public.capture_events
+   set created_at = now() - interval '45 days', updated_at = now() - interval '45 days'
+ where idempotency_key in ('b16-received', 'b16-processing', 'b16-failed');
+
+update public.capture_uploads
+   set created_at = now() - interval '45 days'
+ where id in (
+   'aaaaaaaa-0021-4000-8000-000000000021',
+   'aaaaaaaa-0023-4000-8000-000000000023',
+   'aaaaaaaa-0024-4000-8000-000000000024',
+   'aaaaaaaa-0025-4000-8000-000000000025',
+   'aaaaaaaa-0026-4000-8000-000000000026'
+ );
+
+select ok(
+  private.purge_completed_capture_payloads(30) >= 4,
+  'purge_completed_capture_payloads purges old completed capture plus completed, discarded, and old orphan uploads'
+);
+
+select ok(
+  (
+    select payload is null
+       and payload_purged_at is not null
+       and upload_id is null
+       and (result_summary->>'highlightsCreated')::integer = 2
+    from public.capture_events
+    where idempotency_key = 'b16-old-completed'
+  ),
+  'purged completed capture clears payload and upload_id while keeping stored result_summary'
+);
+
+select ok(
+  (
+    select upload_id is null
+    from public.capture_events
+    where idempotency_key = 'b16-discarded'
+  )
+  and not exists (
+    select 1 from public.capture_uploads
+    where id in (
+      'aaaaaaaa-0021-4000-8000-000000000021',
+      'aaaaaaaa-0022-4000-8000-000000000022',
+      'aaaaaaaa-0023-4000-8000-000000000023'
+    )
+  ),
+  'safe 30-day purge deletes completed (>30d), discarded, and orphan (>30d) uploads and nulls upload_id'
+);
+
+select is(
+  (
+    select count(*)::integer
+    from public.capture_uploads
+    where id in (
+      'aaaaaaaa-0024-4000-8000-000000000024',
+      'aaaaaaaa-0025-4000-8000-000000000025',
+      'aaaaaaaa-0026-4000-8000-000000000026',
+      'aaaaaaaa-0027-4000-8000-000000000027',
+      'aaaaaaaa-0028-4000-8000-000000000028'
+    )
+  ),
+  5,
+  'safe 30-day purge preserves uploads for received, processing, failed, recent completed, and fresh orphan captures'
+);
+
+select ok(
+  (
+    select upload_id = 'aaaaaaaa-0024-4000-8000-000000000024'
+    from public.capture_events where idempotency_key = 'b16-received'
+  )
+  and (
+    select upload_id = 'aaaaaaaa-0025-4000-8000-000000000025'
+    from public.capture_events where idempotency_key = 'b16-processing'
+  )
+  and (
+    select upload_id = 'aaaaaaaa-0026-4000-8000-000000000026'
+    from public.capture_events where idempotency_key = 'b16-failed'
+  )
+  and (
+    select upload_id = 'aaaaaaaa-0027-4000-8000-000000000027'
+    from public.capture_events where idempotency_key = 'b16-recent-completed'
+  ),
+  'active, failed, and recent completed captures keep their upload_id intact after purge'
+);
 
 select * from finish();
 rollback;

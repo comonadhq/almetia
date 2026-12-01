@@ -93,6 +93,8 @@ create table public.highlights (
   attributed_locator text,
   converted_from_document_id uuid,
   content_hash text not null,
+  import_external_id text,
+  import_content_hash text,
   is_favorite boolean not null default false,
   sync_seq bigint not null default util.next_sync_seq(),
   sync_xid bigint not null default (pg_current_xact_id()::text::bigint),
@@ -130,6 +132,12 @@ create unique index highlights_space_doc_hash_uidx
 create unique index highlights_space_standalone_hash_uidx
   on public.highlights (space_id, content_hash)
   where document_id is null and converted_from_document_id is null and deleted_at is null;
+create unique index highlights_space_doc_import_ext_uidx
+  on public.highlights (space_id, document_id, import_external_id)
+  where document_id is not null and import_external_id is not null;
+create index highlights_space_doc_import_hash_idx
+  on public.highlights (space_id, document_id, import_content_hash)
+  where document_id is not null and import_content_hash is not null;
 
 alter table public.highlights enable row level security;
 alter table public.highlights force row level security;

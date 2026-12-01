@@ -1,7 +1,9 @@
+import { createHash } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { eq, sql } from "drizzle-orm";
 import { bootSpaceDb, type SpaceDb, withSpaceTransaction } from "./client";
 import {
+  captureUploads,
   documents,
   highlights,
   projectItems,
@@ -363,5 +365,47 @@ describe("withSpaceTransaction", () => {
         },
       ),
     ).rejects.toThrow();
+  });
+
+  test("inserts captureUploads with RLS isolation and highlight import identity columns", async () => {
+    const body =
+      "The Odyssey (Homer)\n- Your Highlight on Location 1-2\n\nTell me, Muse.\n==========";
+    const byteSize = Buffer.byteLength(body, "utf8");
+    const sha256 = createHash("sha256").update(body, "utf8").digest("hex");
+
+    const upload = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_A, role: "authenticated" },
+      async (tx) => {
+        const [created] = await tx
+          .insert(captureUploads)
+          .values({
+            spaceId: spaceAId,
+            provider: "kindle_clippings",
+            filename: "My Clippings.txt",
+            contentType: "text/plain",
+            byteSize,
+            sha256,
+            contentText: body,
+          })
+          .returning({
+            id: captureUploads.id,
+            byteSize: captureUploads.byteSize,
+            sha256: captureUploads.sha256,
+          });
+        return created;
+      },
+    );
+
+    expect(upload?.id).toBeDefined();
+    expect(upload?.byteSize).toBe(byteSize);
+    expect(upload?.sha256).toBe(sha256);
+
+    const bobUploads = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_B, role: "authenticated" },
+      async (tx) => tx.select({ id: captureUploads.id }).from(captureUploads),
+    );
+    expect(bobUploads).toEqual([]);
   });
 });
