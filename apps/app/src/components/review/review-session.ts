@@ -65,6 +65,10 @@ export type ReviewAction =
       readonly type: "skip_current";
       readonly key: string;
       readonly nowMs?: number | undefined;
+    }
+  | {
+      readonly type: "reset";
+      readonly nowMs?: number | undefined;
     };
 
 export function learningSubjectKey(subject: LearningSubject): string {
@@ -289,6 +293,8 @@ export function advanceReviewSession(
         itemStartedAtMs: action.nowMs ?? Date.now(),
       };
     }
+    case "reset":
+      return createInitialReviewSessionState(action.nowMs);
     default: {
       const unhandled: never = action;
       return unhandled;

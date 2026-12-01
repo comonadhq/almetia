@@ -22,6 +22,8 @@ import {
   flushOfflineReviewQueue,
   listOfflineNoteDrafts,
   listOfflineReviewEvents,
+  readCachedDailyReviewPlan,
+  readOfflineStoreSpaceId,
   resetDefaultOfflineStoreForTests,
 } from "@/lib/offline-store";
 import {
@@ -1025,5 +1027,77 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
       ).toBeNull();
       expect(screen.getByText(/Session complete · 1 reviewed/i)).toBeTruthy();
     });
+  });
+
+  test("does not repopulate offline review cache or UI when sign-out clears storage while initial load is in flight", async () => {
+    let resolveDocuments: ((res: Response) => void) | null = null;
+    let spaceMeResolved = false;
+    let reviewDailyResolved = false;
+
+    const mockFetch = async (input: RequestInfo | URL): Promise<Response> => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      if (url.includes("/trpc/space.me")) {
+        spaceMeResolved = true;
+        return trpcOk({
+          id: SPACE_A,
+          ownerId: OWNER_A,
+          name: "Pilot Space",
+          inboxSlug: "0123456789",
+          plan: "pro",
+          createdAt: "2026-11-01T00:00:00.000Z",
+        });
+      }
+      if (url.includes("/trpc/review.daily")) {
+        reviewDailyResolved = true;
+        return trpcOk(makePlan());
+      }
+      if (url.includes("/trpc/projects.list")) {
+        return trpcOk({ projects: [] });
+      }
+      if (url.includes("/trpc/highlights.list")) {
+        return trpcOk({ highlights: [] });
+      }
+      if (url.includes("/trpc/notes.list")) {
+        return trpcOk({ notes: [] });
+      }
+      if (url.includes("/trpc/documents.list")) {
+        return new Promise<Response>((resolve) => {
+          resolveDocuments = resolve;
+        });
+      }
+      return trpcOk({});
+    };
+    globalThis.fetch = mockFetch as typeof fetch;
+
+    const { default: DailyRecallPage } =
+      await import("@/app/(portal)/recall/page");
+    render(<DailyRecallPage />);
+
+    await waitFor(() => {
+      expect(spaceMeResolved).toBe(true);
+      expect(reviewDailyResolved).toBe(true);
+      expect(resolveDocuments).not.toBeNull();
+    });
+
+    await act(async () => {
+      await clearOfflineStore();
+    });
+
+    await act(async () => {
+      resolveDocuments?.(trpcOk({ documents: [] }));
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+
+    expect(await readOfflineStoreSpaceId()).toBeNull();
+    expect(await readCachedDailyReviewPlan({ spaceId: SPACE_A })).toBeNull();
+    expect(await readOfflineStoreSpaceId()).toBeNull();
+    expect(
+      screen.queryByText("Spaced retrieval builds durable memory traces."),
+    ).toBeNull();
   });
 });

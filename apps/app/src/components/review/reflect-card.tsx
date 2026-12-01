@@ -53,7 +53,9 @@ import {
 } from "@/lib/api";
 import {
   enqueueOfflineReviewEvent,
+  getOfflineStoreGeneration,
   type OfflineNoteDraft,
+  OfflineStoreStaleGenerationError,
   pruneCachedDailyReviewPlans,
   saveOfflineNoteDraft,
 } from "@/lib/offline-store";
@@ -98,6 +100,7 @@ export interface ReflectDraftInput {
   readonly existingSlugs?: ReadonlySet<string> | undefined;
   readonly event?: ReflectReviewEventInput | undefined;
   readonly eventAlreadyRecorded?: boolean | undefined;
+  readonly expectedGeneration?: number | undefined;
   readonly onEventAccepted?:
     ((event: ReflectReviewEventInput) => void) | undefined;
 }
@@ -174,16 +177,25 @@ export async function saveReflectNote(
       ...(input.existingSlugs !== undefined
         ? { extraOccupiedSlugs: input.existingSlugs }
         : {}),
+      ...(input.expectedGeneration !== undefined
+        ? { expectedGeneration: input.expectedGeneration }
+        : {}),
     });
     if (includeReviewEvent) {
       await enqueueOfflineReviewEvent({
         spaceId: input.spaceId,
         event,
+        ...(input.expectedGeneration !== undefined
+          ? { expectedGeneration: input.expectedGeneration }
+          : {}),
       });
     } else {
       await pruneCachedDailyReviewPlans({
         spaceId: input.spaceId,
         events: [event],
+        ...(input.expectedGeneration !== undefined
+          ? { expectedGeneration: input.expectedGeneration }
+          : {}),
       }).catch(() => undefined);
     }
     return {
@@ -233,6 +245,9 @@ export async function saveReflectNote(
     await pruneCachedDailyReviewPlans({
       spaceId: input.spaceId,
       events: [event],
+      ...(input.expectedGeneration !== undefined
+        ? { expectedGeneration: input.expectedGeneration }
+        : {}),
     }).catch(() => undefined);
     return {
       mode: "online",
@@ -330,6 +345,7 @@ export function ReflectCard({
       setErrorMessage("Active Space is not loaded yet.");
       return;
     }
+    const storeGeneration = getOfflineStoreGeneration();
     setSaving(true);
     setErrorMessage(null);
     try {
@@ -353,13 +369,23 @@ export function ReflectCard({
         existingSlugs,
         event: pendingEventRef.current,
         eventAlreadyRecorded: eventRecordedRef.current,
+        expectedGeneration: storeGeneration,
         onEventAccepted: (accepted) => {
           pendingEventRef.current = accepted;
           eventRecordedRef.current = true;
         },
       });
+      if (storeGeneration !== getOfflineStoreGeneration()) {
+        return;
+      }
       onSaved(saved);
     } catch (err) {
+      if (
+        err instanceof OfflineStoreStaleGenerationError ||
+        storeGeneration !== getOfflineStoreGeneration()
+      ) {
+        return;
+      }
       if (
         !eventRecordedRef.current &&
         err instanceof ApiClientError &&

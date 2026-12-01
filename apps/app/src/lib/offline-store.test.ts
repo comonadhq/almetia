@@ -15,12 +15,17 @@ import {
   ensureOfflineSpace,
   flushAllOfflineQueues,
   flushOfflineReviewQueue,
+  getOfflineStoreGeneration,
+  isOfflineOwnerAuthorized,
   listOfflineNoteDrafts,
   listOfflineReviewEvents,
+  OfflineStoreStaleGenerationError,
   pruneCachedDailyReviewPlans,
   readCachedDailyReviewPlan,
+  readOfflineStoreSpaceId,
   resetDefaultOfflineStoreForTests,
   saveOfflineNoteDraft,
+  subscribeOfflineStoreClear,
 } from "./offline-store";
 
 const SPACE_A = "11111111-1111-4111-8111-111111111111";
@@ -335,5 +340,66 @@ describe("Web offline review store [control:b14-offline-store]", () => {
     ).toBe(true);
     expect(await listOfflineReviewEvents(SPACE_A)).toEqual([]);
     expect(await listOfflineNoteDrafts(SPACE_A)).toEqual([]);
+  });
+
+  test("aborts stale writes across clear generations and refuses writes for unauthorized browser owners", async () => {
+    let clearNotifications = 0;
+    const unsubscribe = subscribeOfflineStoreClear(() => {
+      clearNotifications += 1;
+    });
+    const staleGeneration = getOfflineStoreGeneration();
+    await clearOfflineStore();
+    unsubscribe();
+
+    expect(clearNotifications).toBe(1);
+    expect(getOfflineStoreGeneration()).toBe(staleGeneration + 1);
+
+    const abortedEnsure = await ensureOfflineSpace(SPACE_A, OWNER_A, {
+      expectedGeneration: staleGeneration,
+    });
+    expect(abortedEnsure.aborted).toBe(true);
+    expect(await readOfflineStoreSpaceId()).toBeNull();
+
+    await expect(
+      cacheDailyReviewPlan({
+        spaceId: SPACE_A,
+        ownerId: OWNER_A,
+        plan: makeSamplePlan(),
+        expectedGeneration: staleGeneration,
+      }),
+    ).rejects.toBeInstanceOf(OfflineStoreStaleGenerationError);
+    await expect(
+      enqueueOfflineReviewEvent({
+        spaceId: SPACE_A,
+        event: {
+          mode: "rediscover",
+          clientEventId: makeUuid(201),
+          subject: { kind: "highlight", highlightId: HIGHLIGHT_ID },
+          reviewedAt: "2026-12-01T12:10:00.000Z",
+        },
+        expectedGeneration: staleGeneration,
+      }),
+    ).rejects.toBeInstanceOf(OfflineStoreStaleGenerationError);
+    expect(await readOfflineStoreSpaceId()).toBeNull();
+    expect(await readCachedDailyReviewPlan({ spaceId: SPACE_A })).toBeNull();
+    expect(await readOfflineStoreSpaceId()).toBeNull();
+
+    await ensureOfflineSpace(SPACE_A, OWNER_A);
+    await cacheDailyReviewPlan({ spaceId: SPACE_A, plan: makeSamplePlan() });
+    const signedOutAuthorized = await isOfflineOwnerAuthorized(OWNER_A, {
+      readSessionIdentity: async () => ({ kind: "signed_out" }),
+    });
+    expect(signedOutAuthorized).toBe(false);
+    expect(await readOfflineStoreSpaceId()).toBeNull();
+
+    await ensureOfflineSpace(SPACE_A, OWNER_A);
+    const foreignOwnerAuthorized = await isOfflineOwnerAuthorized(OWNER_A, {
+      readSessionIdentity: async () => ({
+        kind: "authenticated",
+        userId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+      }),
+    });
+    expect(foreignOwnerAuthorized).toBe(false);
+    expect(await readOfflineStoreSpaceId()).toBeNull();
   });
 });

@@ -73,12 +73,16 @@ import {
   enqueueOfflineReviewEvent,
   ensureOfflineSpace,
   flushAllOfflineQueues,
+  getOfflineStoreGeneration,
+  isOfflineOwnerAuthorized,
   listOfflineNoteDrafts,
   listOfflineReviewEvents,
   type OfflineReviewEvent,
+  OfflineStoreStaleGenerationError,
   pruneCachedDailyReviewPlans,
   readCachedDailyReviewPlan,
   recoverAuthorizedOfflineSpaceId,
+  subscribeOfflineAuthInvalidation,
 } from "@/lib/offline-store";
 
 const ALL_PROJECTS_VALUE = "__all__";
@@ -292,35 +296,54 @@ function DailyReviewWorkspace() {
   const activeProjectId =
     selectedProjectId === ALL_PROJECTS_VALUE ? undefined : selectedProjectId;
 
-  const refreshQueuedCounts = useCallback(async (targetSpaceId: string) => {
-    const [reviews, drafts] = await Promise.all([
-      listOfflineReviewEvents(targetSpaceId).catch(() => []),
-      listOfflineNoteDrafts(targetSpaceId).catch(() => []),
-    ]);
-    setQueuedReviewCount(
-      reviews.filter((entry) => entry.status === "queued").length,
-    );
-    setFailedReviewEvents(reviews.filter((entry) => entry.status !== "queued"));
-    setQueuedNoteCount(
-      drafts.filter((draft) => draft.status === "queued").length,
-    );
-  }, []);
+  const refreshQueuedCounts = useCallback(
+    async (
+      targetSpaceId: string,
+      expectedGeneration: number = getOfflineStoreGeneration(),
+    ) => {
+      const [reviews, drafts] = await Promise.all([
+        listOfflineReviewEvents(targetSpaceId).catch(() => []),
+        listOfflineNoteDrafts(targetSpaceId).catch(() => []),
+      ]);
+      if (expectedGeneration !== getOfflineStoreGeneration()) {
+        return;
+      }
+      setQueuedReviewCount(
+        reviews.filter((entry) => entry.status === "queued").length,
+      );
+      setFailedReviewEvents(
+        reviews.filter((entry) => entry.status !== "queued"),
+      );
+      setQueuedNoteCount(
+        drafts.filter((draft) => draft.status === "queued").length,
+      );
+    },
+    [],
+  );
 
   const handleDismissFailedReviews = useCallback(async () => {
     if (spaceId === null || failedReviewEvents.length === 0) {
       return;
     }
+    const storeGeneration = getOfflineStoreGeneration();
     await Promise.all(
       failedReviewEvents.map((entry) =>
         deleteOfflineReviewEvent(entry.clientEventId),
       ),
     );
-    await refreshQueuedCounts(spaceId);
+    if (storeGeneration !== getOfflineStoreGeneration()) {
+      return;
+    }
+    await refreshQueuedCounts(spaceId, storeGeneration);
   }, [failedReviewEvents, refreshQueuedCounts, spaceId]);
 
   const loadDailySession = useCallback(
     async (projectIdParam?: string) => {
       const seq = ++loadSeqRef.current;
+      const storeGeneration = getOfflineStoreGeneration();
+      const isStaleLoad = () =>
+        seq !== loadSeqRef.current ||
+        storeGeneration !== getOfflineStoreGeneration();
       setLoading(true);
       setLoadError(null);
       try {
@@ -348,21 +371,34 @@ function DailyReviewWorkspace() {
           fetchTriageQueue(client, { limit: 100 }),
         ]);
 
-        if (seq !== loadSeqRef.current) {
+        if (isStaleLoad()) {
           return;
         }
 
         let resolvedSpaceId: string | null = null;
+        let resolvedOwnerId: string | null = null;
         if (spaceRes.status === "fulfilled") {
           resolvedSpaceId = spaceRes.value.id;
-          await ensureOfflineSpace(
+          resolvedOwnerId = spaceRes.value.ownerId;
+          const authorized = await isOfflineOwnerAuthorized(resolvedOwnerId);
+          if (!authorized || isStaleLoad()) {
+            return;
+          }
+          const ensured = await ensureOfflineSpace(
             resolvedSpaceId,
-            spaceRes.value.ownerId,
+            resolvedOwnerId,
+            { expectedGeneration: storeGeneration },
           ).catch(() => undefined);
+          if (ensured?.aborted === true || isStaleLoad()) {
+            return;
+          }
         } else {
           resolvedSpaceId = await recoverAuthorizedOfflineSpaceId({
             error: spaceRes.reason,
           });
+          if (isStaleLoad()) {
+            return;
+          }
         }
         setSpaceId(resolvedSpaceId);
 
@@ -416,19 +452,30 @@ function DailyReviewWorkspace() {
           resolvedSpaceId !== null
             ? await listOfflineReviewEvents(resolvedSpaceId).catch(() => [])
             : [];
+        if (isStaleLoad()) {
+          return;
+        }
         if (resolvedSpaceId !== null) {
-          await refreshQueuedCounts(resolvedSpaceId);
+          await refreshQueuedCounts(resolvedSpaceId, storeGeneration);
+          if (isStaleLoad()) {
+            return;
+          }
         }
 
         if (reviewRes.status === "fulfilled") {
-          setOfflineMode(false);
           if (resolvedSpaceId !== null) {
             await cacheDailyReviewPlan({
               spaceId: resolvedSpaceId,
+              ownerId: resolvedOwnerId,
               projectId: projectIdParam ?? null,
               plan: reviewRes.value,
+              expectedGeneration: storeGeneration,
             }).catch(() => undefined);
+            if (isStaleLoad()) {
+              return;
+            }
           }
+          setOfflineMode(false);
           dispatch({
             type: "load",
             plan: applyQueuedEventsToPlan(reviewRes.value, queuedEvents),
@@ -441,6 +488,9 @@ function DailyReviewWorkspace() {
             spaceId: resolvedSpaceId,
             projectId: projectIdParam ?? null,
           }).catch(() => null);
+          if (isStaleLoad()) {
+            return;
+          }
           if (cached !== null) {
             setOfflineMode(true);
             if (targets.length === 0) {
@@ -454,6 +504,9 @@ function DailyReviewWorkspace() {
           }
         }
 
+        if (isStaleLoad()) {
+          return;
+        }
         const err = reviewRes.reason;
         setLoadError(
           err instanceof Error
@@ -469,12 +522,31 @@ function DailyReviewWorkspace() {
     [refreshQueuedCounts],
   );
 
+  const onAuthInvalidated = useEffectEvent(() => {
+    loadSeqRef.current += 1;
+    setSpaceId(null);
+    setProjects([]);
+    setLinkTargets([]);
+    setExistingSlugs(new Set<string>());
+    setOfflineMode(false);
+    setQueuedReviewCount(0);
+    setQueuedNoteCount(0);
+    setFailedReviewEvents([]);
+    setLoadError(null);
+    setLoading(false);
+    setSubmitting(false);
+    dispatch({ type: "reset" });
+  });
+
+  useEffect(() => subscribeOfflineAuthInvalidation(onAuthInvalidated), []);
+
   useEffect(() => {
     void loadDailySession(activeProjectId);
   }, [activeProjectId, loadDailySession]);
 
   const handleFlushQueued = useCallback(async () => {
     if (spaceId === null || flushing) return;
+    const storeGeneration = getOfflineStoreGeneration();
     setFlushing(true);
     try {
       const client = createApiClient();
@@ -482,7 +554,9 @@ function DailyReviewWorkspace() {
         spaceId,
         pushSyncOps: (ops) => pushSyncOps(client, ops),
       });
-      await refreshQueuedCounts(spaceId);
+      if (storeGeneration !== getOfflineStoreGeneration()) return;
+      await refreshQueuedCounts(spaceId, storeGeneration);
+      if (storeGeneration !== getOfflineStoreGeneration()) return;
       const totalFlushed =
         result.notes.flushedCount + result.reviews.flushedCount;
       const totalIssues =
@@ -499,6 +573,7 @@ function DailyReviewWorkspace() {
         toast.error("Some queued offline review changes could not be synced.");
       }
     } catch (err) {
+      if (storeGeneration !== getOfflineStoreGeneration()) return;
       toast.error(
         err instanceof Error
           ? err.message
@@ -550,6 +625,7 @@ function DailyReviewWorkspace() {
 
   const handleRediscoverContinue = useCallback(async () => {
     if (current === null || current.kind !== "rediscover" || submitting) return;
+    const storeGeneration = getOfflineStoreGeneration();
     setSubmitting(true);
     const durationMs = Math.max(
       0,
@@ -567,32 +643,52 @@ function DailyReviewWorkspace() {
         if (spaceId === null) {
           throw new Error("Active Space is not loaded yet.");
         }
-        await enqueueOfflineReviewEvent({ spaceId, event });
+        await enqueueOfflineReviewEvent({
+          spaceId,
+          event,
+          expectedGeneration: storeGeneration,
+        });
+        if (storeGeneration !== getOfflineStoreGeneration()) return;
         setOfflineMode(true);
-        await refreshQueuedCounts(spaceId);
+        await refreshQueuedCounts(spaceId, storeGeneration);
       } else {
         try {
           const client = createApiClient();
           const response = await recordReviewEvents(client, [event]);
+          if (storeGeneration !== getOfflineStoreGeneration()) return;
           assertReviewEventAccepted(response, event.clientEventId);
           if (spaceId !== null) {
             await pruneCachedDailyReviewPlans({
               spaceId,
               events: [event],
+              expectedGeneration: storeGeneration,
             }).catch(() => undefined);
           }
         } catch (err) {
+          if (storeGeneration !== getOfflineStoreGeneration()) return;
           if (isOfflineNetworkFailure(err) && spaceId !== null) {
-            await enqueueOfflineReviewEvent({ spaceId, event });
+            await enqueueOfflineReviewEvent({
+              spaceId,
+              event,
+              expectedGeneration: storeGeneration,
+            });
+            if (storeGeneration !== getOfflineStoreGeneration()) return;
             setOfflineMode(true);
-            await refreshQueuedCounts(spaceId);
+            await refreshQueuedCounts(spaceId, storeGeneration);
           } else {
             throw err;
           }
         }
       }
+      if (storeGeneration !== getOfflineStoreGeneration()) return;
       dispatch({ type: "complete_current", key: current.key, event });
     } catch (err) {
+      if (
+        err instanceof OfflineStoreStaleGenerationError ||
+        storeGeneration !== getOfflineStoreGeneration()
+      ) {
+        return;
+      }
       toast.error(
         err instanceof Error
           ? err.message
@@ -619,6 +715,7 @@ function DailyReviewWorkspace() {
       ) {
         return;
       }
+      const storeGeneration = getOfflineStoreGeneration();
       setSubmitting(true);
       const durationMs = Math.max(
         0,
@@ -637,32 +734,52 @@ function DailyReviewWorkspace() {
           if (spaceId === null) {
             throw new Error("Active Space is not loaded yet.");
           }
-          await enqueueOfflineReviewEvent({ spaceId, event });
+          await enqueueOfflineReviewEvent({
+            spaceId,
+            event,
+            expectedGeneration: storeGeneration,
+          });
+          if (storeGeneration !== getOfflineStoreGeneration()) return;
           setOfflineMode(true);
-          await refreshQueuedCounts(spaceId);
+          await refreshQueuedCounts(spaceId, storeGeneration);
         } else {
           try {
             const client = createApiClient();
             const response = await recordReviewEvents(client, [event]);
+            if (storeGeneration !== getOfflineStoreGeneration()) return;
             assertReviewEventAccepted(response, event.clientEventId);
             if (spaceId !== null) {
               await pruneCachedDailyReviewPlans({
                 spaceId,
                 events: [event],
+                expectedGeneration: storeGeneration,
               }).catch(() => undefined);
             }
           } catch (err) {
+            if (storeGeneration !== getOfflineStoreGeneration()) return;
             if (isOfflineNetworkFailure(err) && spaceId !== null) {
-              await enqueueOfflineReviewEvent({ spaceId, event });
+              await enqueueOfflineReviewEvent({
+                spaceId,
+                event,
+                expectedGeneration: storeGeneration,
+              });
+              if (storeGeneration !== getOfflineStoreGeneration()) return;
               setOfflineMode(true);
-              await refreshQueuedCounts(spaceId);
+              await refreshQueuedCounts(spaceId, storeGeneration);
             } else {
               throw err;
             }
           }
         }
+        if (storeGeneration !== getOfflineStoreGeneration()) return;
         dispatch({ type: "complete_current", key: current.key, event });
       } catch (err) {
+        if (
+          err instanceof OfflineStoreStaleGenerationError ||
+          storeGeneration !== getOfflineStoreGeneration()
+        ) {
+          return;
+        }
         toast.error(
           err instanceof Error ? err.message : "Could not record Recall grade.",
         );
