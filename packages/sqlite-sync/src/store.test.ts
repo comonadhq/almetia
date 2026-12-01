@@ -4075,4 +4075,120 @@ describe("@almetia/sqlite-sync", () => {
     expect(due.map((c) => c.id)).toEqual(["card-archived"]);
     store.close();
   });
+
+  test("deletes retired passive_resurface cards during initSchema upgrade so backfilled enrolments never resurface stale cards", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    driver.exec(`
+      create table sync_meta (
+        key text primary key,
+        value text not null
+      );
+      create table recall_cards (
+        id text primary key,
+        space_id text not null,
+        highlight_id text,
+        note_id text,
+        mode text not null,
+        front text not null,
+        back text,
+        due_at text not null,
+        reps integer not null default 0,
+        muted integer not null default 0,
+        sync_seq integer not null default 0,
+        sync_xid integer not null default 0,
+        updated_at text not null,
+        deleted_at text
+      );
+      create table acknowledged_reviews (
+        card_id text primary key,
+        space_id text not null,
+        base_sync_xid integer not null default 0,
+        base_sync_seq integer not null default 0,
+        reviewed_sync_xid integer,
+        reviewed_sync_seq integer,
+        acknowledged_at text not null
+      );
+    `);
+    const nowIso = "2026-12-01T12:00:00.000Z";
+    driver.run(
+      "insert into sync_meta (key, value) values ('active_space_id', 'space-upgrade'), ('cursor_xid', '400'), ('cursor_seq', '80')",
+    );
+    driver.run(
+      `insert into recall_cards (
+         id, space_id, highlight_id, note_id, mode, front, back, due_at,
+         reps, muted, sync_seq, sync_xid, updated_at, deleted_at
+       ) values
+         ('card-passive-old', 'space-upgrade', 'hl-1', null, 'passive_resurface', 'Passive quote', null, '2026-12-01T08:00:00.000Z', 2, 0, 10, 400, ?, null),
+         ('card-cloze-live', 'space-upgrade', 'hl-1', null, 'cloze', 'Active {{c1::cloze}}', null, '2026-12-01T09:00:00.000Z', 1, 0, 11, 400, ?, null)`,
+      [nowIso, nowIso],
+    );
+    driver.run(
+      `insert into acknowledged_reviews (
+         card_id, space_id, base_sync_xid, base_sync_seq, acknowledged_at
+       ) values ('card-passive-old', 'space-upgrade', 400, 10, ?)`,
+      [nowIso],
+    );
+
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+
+    expect(store.getSyncCursor()).toEqual({ xid: 0, seq: 0 });
+    expect(store.listRecallCards().map((c) => c.id)).toEqual([
+      "card-cloze-live",
+    ]);
+
+    store.applyDelta({
+      cursorSeq: 90,
+      cursorXid: 410,
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [
+        {
+          id: "hl-1",
+          spaceId: "space-upgrade",
+          documentId: null,
+          text: "Passive quote",
+          note: null,
+          color: null,
+          locationStart: null,
+          contentHash: "hash-upgrade-1",
+          syncSeq: 85,
+          syncXid: 410,
+          updatedAt: nowIso,
+          deletedAt: null,
+        },
+      ],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+      learningEnrolments: [
+        {
+          id: "enrol-backfilled",
+          spaceId: "space-upgrade",
+          highlightId: "hl-1",
+          noteId: null,
+          status: "active",
+          enrolledAt: nowIso,
+          syncSeq: 90,
+          syncXid: 410,
+          updatedAt: nowIso,
+          deletedAt: null,
+        },
+      ],
+      reviewEvents: [],
+    });
+
+    expect(store.listDueRecallCards(nowIso, 15).map((c) => c.id)).toEqual([
+      "card-cloze-live",
+    ]);
+    expect(
+      driver.all(
+        "select card_id from acknowledged_reviews where card_id = 'card-passive-old'",
+      ),
+    ).toHaveLength(0);
+    store.close();
+  });
 });

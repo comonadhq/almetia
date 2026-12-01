@@ -1006,6 +1006,11 @@ export function createLocalSpaceStore(
         );
       }
       driver.exec(LOCAL_SQLITE_INDEXES_DDL);
+      driver.run(
+        `delete from acknowledged_reviews
+         where card_id in (select id from recall_cards where mode = 'passive_resurface')`,
+      );
+      driver.run("delete from recall_cards where mode = 'passive_resurface'");
       const cachedSpace = resolveCachedSpace();
       if (
         hadSyncMetaTable &&
@@ -3003,6 +3008,7 @@ export function createLocalSpaceStore(
            left join documents d on d.id = h.document_id and d.deleted_at is null
            left join notes n on n.id = rc.note_id and n.deleted_at is null
            where rc.deleted_at is null
+             and rc.mode in ('cloze', 'qa')
              and rc.muted = 0
              and rc.due_at <= ?
              and not (
