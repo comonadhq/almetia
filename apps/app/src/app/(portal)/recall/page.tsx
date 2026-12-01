@@ -41,6 +41,7 @@ import { RecallCard } from "@/components/review/recall-card";
 import { RediscoverCard } from "@/components/review/rediscover-card";
 import {
   ReflectCard,
+  type ReflectCardDraft,
   type SavedReflectNote,
 } from "@/components/review/reflect-card";
 import {
@@ -287,6 +288,9 @@ function DailyReviewWorkspace() {
   const [failedReviewEvents, setFailedReviewEvents] = useState<
     readonly OfflineReviewEvent[]
   >([]);
+  const [reflectDrafts, setReflectDrafts] = useState<
+    Readonly<Record<string, ReflectCardDraft>>
+  >({});
   const [loading, setLoading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [flushing, setFlushing] = useState(false);
@@ -295,6 +299,7 @@ function DailyReviewWorkspace() {
     createInitialReviewSessionState(),
   );
   const loadSeqRef = useRef(0);
+  const draftOwnerScopeRef = useRef<string | null>(null);
 
   const activeProjectId =
     selectedProjectId === ALL_PROJECTS_VALUE ? undefined : selectedProjectId;
@@ -409,6 +414,17 @@ function DailyReviewWorkspace() {
             }
           }
         }
+        const nextDraftOwnerScope =
+          resolvedSpaceId !== null
+            ? `${resolvedOwnerId ?? ""}:${resolvedSpaceId}`
+            : null;
+        if (
+          draftOwnerScopeRef.current !== null &&
+          draftOwnerScopeRef.current !== nextDraftOwnerScope
+        ) {
+          setReflectDrafts({});
+        }
+        draftOwnerScopeRef.current = nextDraftOwnerScope;
         setSpaceId(resolvedSpaceId);
         setOwnerId(resolvedOwnerId);
 
@@ -534,6 +550,7 @@ function DailyReviewWorkspace() {
 
   const onAuthInvalidated = useEffectEvent(() => {
     loadSeqRef.current += 1;
+    draftOwnerScopeRef.current = null;
     setSpaceId(null);
     setOwnerId(null);
     setProjects([]);
@@ -543,6 +560,7 @@ function DailyReviewWorkspace() {
     setQueuedReviewCount(0);
     setQueuedNoteCount(0);
     setFailedReviewEvents([]);
+    setReflectDrafts({});
     setLoadError(null);
     setLoading(false);
     setSubmitting(false);
@@ -829,9 +847,21 @@ function DailyReviewWorkspace() {
     ],
   );
 
+  const clearReflectDraft = useCallback((itemKey: string) => {
+    setReflectDrafts((prev) => {
+      if (!(itemKey in prev)) {
+        return prev;
+      }
+      const next = { ...prev };
+      delete next[itemKey];
+      return next;
+    });
+  }, []);
+
   const handleReflectSaved = useCallback(
     (saved: SavedReflectNote) => {
       if (current === null || current.kind !== "reflect") return;
+      clearReflectDraft(current.key);
       if (saved.mode === "offline") {
         setOfflineMode(true);
         if (spaceId !== null) {
@@ -853,7 +883,7 @@ function DailyReviewWorkspace() {
         event: saved.event,
       });
     },
-    [current, refreshQueuedCounts, spaceId],
+    [clearReflectDraft, current, refreshQueuedCounts, spaceId],
   );
 
   const onShortcutKeyDown = useEffectEvent((event: KeyboardEvent) => {
@@ -1094,8 +1124,16 @@ function DailyReviewWorkspace() {
           linkTargets={linkTargets}
           existingSlugs={existingSlugs}
           startedAtMs={session.itemStartedAtMs}
+          initialDraft={reflectDrafts[current.key]}
+          onDraftChange={(draft) => {
+            const key = current.key;
+            setReflectDrafts((prev) => ({ ...prev, [key]: draft }));
+          }}
           onSaved={handleReflectSaved}
-          onSkip={() => dispatch({ type: "skip_current", key: current.key })}
+          onSkip={() => {
+            clearReflectDraft(current.key);
+            dispatch({ type: "skip_current", key: current.key });
+          }}
         />
       )}
     </div>

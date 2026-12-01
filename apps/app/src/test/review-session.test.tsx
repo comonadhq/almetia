@@ -1322,4 +1322,79 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
     ).toBe("owner_changed");
     expect(ownerBoundFetchCalls).toBe(0);
   });
+
+  test("preserves unfinished Reflection title and answer when switching review modes and clears them on sign-out", async () => {
+    const user = userEvent.setup();
+    globalThis.fetch = (async (input: RequestInfo | URL): Promise<Response> => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      if (url.includes("/trpc/space.me")) {
+        return trpcOk({
+          id: SPACE_A,
+          ownerId: OWNER_A,
+          name: "Pilot Space",
+          inboxSlug: "0123456789",
+          plan: "pro",
+          createdAt: "2026-11-01T00:00:00.000Z",
+        });
+      }
+      if (url.includes("/trpc/review.daily")) {
+        return trpcOk(makePlan());
+      }
+      if (url.includes("/trpc/projects.list")) {
+        return trpcOk({ projects: [] });
+      }
+      if (url.includes("/trpc/highlights.list")) {
+        return trpcOk({ highlights: [] });
+      }
+      if (url.includes("/trpc/notes.list")) {
+        return trpcOk({ notes: [] });
+      }
+      if (url.includes("/trpc/documents.list")) {
+        return trpcOk({ documents: [] });
+      }
+      return trpcOk({});
+    }) as typeof fetch;
+
+    const { default: DailyRecallPage } =
+      await import("@/app/(portal)/recall/page");
+    render(<DailyRecallPage />);
+
+    await screen.findByText("Spaced retrieval builds durable memory traces.");
+    await user.click(screen.getByRole("tab", { name: /Reflect/i }));
+
+    const titleInput = (await screen.findByRole("textbox", {
+      name: "Reflection Note title",
+    })) as HTMLInputElement;
+    const answerBox = screen.getByRole("textbox", {
+      name: "Reflection answer",
+    }) as HTMLTextAreaElement;
+
+    await user.clear(titleInput);
+    await user.type(titleInput, "My Preserved Reflection");
+    await user.type(answerBox, "Draft synthesis across modes.");
+
+    await user.click(screen.getByRole("tab", { name: /Recall/i }));
+    await screen.findByRole("button", { name: /Reveal Answer/i });
+
+    await user.click(screen.getByRole("tab", { name: /Reflect/i }));
+    const restoredTitle = (await screen.findByRole("textbox", {
+      name: "Reflection Note title",
+    })) as HTMLInputElement;
+    const restoredAnswer = screen.getByRole("textbox", {
+      name: "Reflection answer",
+    }) as HTMLTextAreaElement;
+
+    expect(restoredTitle.value).toBe("My Preserved Reflection");
+    expect(restoredAnswer.value).toBe("Draft synthesis across modes.");
+
+    await act(async () => {
+      await clearOfflineStore();
+    });
+    expect(screen.queryByDisplayValue("My Preserved Reflection")).toBeNull();
+  });
 });

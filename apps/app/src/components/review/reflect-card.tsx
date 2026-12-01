@@ -117,6 +117,14 @@ export interface SavedReflectNote {
   readonly offlineDraft?: OfflineNoteDraft | undefined;
 }
 
+export interface ReflectCardDraft {
+  readonly title: string;
+  readonly bodyMarkdown: string;
+  readonly mentionRelation: UserKnowledgeRelation;
+  readonly pendingEvent: ReflectReviewEventInput | null;
+  readonly eventRecorded: boolean;
+}
+
 function buildDisambiguatedSlug(
   baseSlug: string,
   clientEventId: string,
@@ -314,6 +322,8 @@ export function ReflectCard({
   linkTargets,
   existingSlugs,
   startedAtMs,
+  initialDraft,
+  onDraftChange,
   onSaved,
   onSkip,
 }: {
@@ -324,6 +334,8 @@ export function ReflectCard({
   readonly linkTargets: readonly NoteMentionTarget[];
   readonly existingSlugs: ReadonlySet<string>;
   readonly startedAtMs: number;
+  readonly initialDraft?: ReflectCardDraft | undefined;
+  readonly onDraftChange?: ((draft: ReflectCardDraft) => void) | undefined;
   readonly onSaved: (saved: SavedReflectNote) => void;
   readonly onSkip: () => void;
 }) {
@@ -332,14 +344,31 @@ export function ReflectCard({
       ? `Reflection on ${item.title.trim()}`.slice(0, NOTE_TITLE_MAX_LENGTH)
       : "Daily Reflection";
 
-  const [title, setTitle] = useState(defaultTitle);
-  const [bodyMarkdown, setBodyMarkdown] = useState("");
-  const [mentionRelation, setMentionRelation] =
-    useState<UserKnowledgeRelation>("supports");
+  const initialBodyMarkdown = initialDraft?.bodyMarkdown ?? "";
+  const [title, setTitle] = useState(initialDraft?.title ?? defaultTitle);
+  const [bodyMarkdown, setBodyMarkdown] = useState(initialBodyMarkdown);
+  const [mentionRelation, setMentionRelation] = useState<UserKnowledgeRelation>(
+    initialDraft?.mentionRelation ?? "supports",
+  );
   const [saving, setSaving] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const pendingEventRef = useRef<ReflectReviewEventInput | null>(null);
-  const eventRecordedRef = useRef(false);
+  const pendingEventRef = useRef<ReflectReviewEventInput | null>(
+    initialDraft?.pendingEvent ?? null,
+  );
+  const eventRecordedRef = useRef(initialDraft?.eventRecorded ?? false);
+
+  function notifyDraft(next: Partial<ReflectCardDraft>): void {
+    onDraftChange?.({
+      title: next.title ?? title,
+      bodyMarkdown: next.bodyMarkdown ?? bodyMarkdown,
+      mentionRelation: next.mentionRelation ?? mentionRelation,
+      pendingEvent:
+        next.pendingEvent !== undefined
+          ? next.pendingEvent
+          : pendingEventRef.current,
+      eventRecorded: next.eventRecorded ?? eventRecordedRef.current,
+    });
+  }
 
   const targetByKey = useMemo(() => {
     const map = new Map<string, NoteMentionTarget>();
@@ -406,6 +435,7 @@ export function ReflectCard({
         reviewedAt: new Date().toISOString(),
         durationMs,
       };
+      notifyDraft({ pendingEvent: pendingEventRef.current });
       const saved = await saveReflectNote({
         spaceId,
         ownerId,
@@ -420,6 +450,7 @@ export function ReflectCard({
         onEventAccepted: (accepted) => {
           pendingEventRef.current = accepted;
           eventRecordedRef.current = true;
+          notifyDraft({ pendingEvent: accepted, eventRecorded: true });
         },
       });
       if (storeGeneration !== getOfflineStoreGeneration()) {
@@ -440,6 +471,7 @@ export function ReflectCard({
         err.status === 409
       ) {
         pendingEventRef.current = null;
+        notifyDraft({ pendingEvent: null });
       }
       setErrorMessage(
         err instanceof Error ? err.message : "Could not save Reflect Note.",
@@ -491,7 +523,10 @@ export function ReflectCard({
               <Input
                 required
                 value={title}
-                onValueChange={setTitle}
+                onValueChange={(next) => {
+                  setTitle(next);
+                  notifyDraft({ title: next });
+                }}
                 placeholder="Synthesize this idea in your own words"
               />
             </Field>
@@ -504,6 +539,7 @@ export function ReflectCard({
                 onValueChange={(next) => {
                   if (isUserKnowledgeRelation(next)) {
                     setMentionRelation(next);
+                    notifyDraft({ mentionRelation: next });
                   }
                 }}
               >
@@ -528,8 +564,12 @@ export function ReflectCard({
                 render={
                   <TriggerMenuInput
                     rows={6}
-                    defaultValue=""
-                    onChange={(e) => setBodyMarkdown(e.currentTarget.value)}
+                    defaultValue={initialBodyMarkdown}
+                    onChange={(e) => {
+                      const next = e.currentTarget.value;
+                      setBodyMarkdown(next);
+                      notifyDraft({ bodyMarkdown: next });
+                    }}
                     placeholder="Connect this passage to what you know. Type @ to cite Highlights, Documents, or Notes..."
                     className="min-h-32 font-mono text-sm"
                   />
