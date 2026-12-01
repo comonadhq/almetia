@@ -1363,4 +1363,89 @@ describe("B14 mobile offline review, local FSRS fold, Reflect-to-Note, and widge
 
     store.close();
   });
+
+  test("preserves projected FSRS history when previewing or queuing offline Recall grades ahead of partial ledgers", async () => {
+    const store = await seedMobileStore();
+    store.applyDelta({
+      cursorSeq: 30,
+      nextCursor: { xid: 1, seq: 30 },
+      hasMore: true,
+      documents: [],
+      snapshots: [],
+      highlights: [],
+      notes: [],
+      recallCards: [
+        {
+          id: CARD_ID,
+          spaceId: SPACE_ID,
+          highlightId: HL_RECALL_ID,
+          noteId: null,
+          mode: "cloze",
+          front: "Active {{c1::retrieval}} strengthens memory traces.",
+          back: "retrieval",
+          dueAt: "2026-12-01T08:00:00.000Z",
+          stability: 15,
+          difficulty: 5,
+          elapsedDays: 14,
+          scheduledDays: 14,
+          reps: 4,
+          lapses: 0,
+          state: 2,
+          lastReviewAt: "2026-11-17T08:00:00.000Z",
+          muted: false,
+          syncSeq: 30,
+          createdAt: "2026-10-01T08:00:00.000Z",
+          updatedAt: "2026-11-17T08:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      reviewEvents: [],
+    });
+
+    const storedCard = store
+      .listRecallCards()
+      .find((row) => row.id === CARD_ID);
+    expect(storedCard).toBeDefined();
+    if (storedCard === undefined) {
+      throw new Error("Expected stored recall card");
+    }
+
+    const preview = previewMobileRecallGrade({
+      store,
+      spaceId: SPACE_ID,
+      card: storedCard,
+      rating: 3,
+      reviewedAtIso: NOW_ISO,
+    });
+    expect(preview.reps).toBe(5);
+    expect(preview.state).toBe(2);
+    expect(preview.scheduledDays).toBeGreaterThanOrEqual(15);
+
+    const outcome = recordMobileReviewEvent({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      event: {
+        clientEventId: ClientEventIdSchema.parse(
+          "90000000-0000-4000-8000-000000000099",
+        ),
+        mode: "recall",
+        cardId: CARD_ID,
+        rating: 3,
+        reviewedAt: NOW_ISO,
+      },
+    });
+    expect(outcome.kind).toBe("ok");
+
+    const sessionFifteenMinutesLater = readVerifiedMobileReviewSession({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      nowIso: "2026-12-01T12:15:00.000Z",
+      seed: 20261201,
+    });
+    expect(
+      sessionFifteenMinutesLater.recall.map((item) => item.cardId),
+    ).toEqual([]);
+
+    store.close();
+  });
 });

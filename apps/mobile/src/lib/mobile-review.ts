@@ -7,6 +7,7 @@ import {
   planDailyReview,
   type RecallCardState,
   type RecallEvent,
+  scheduleRecallCard,
 } from "@almetia/domain-recall";
 import {
   ClientEventIdSchema,
@@ -348,8 +349,8 @@ function foldStoredRecallCard(
     parseDateOr(card.due_at, fallbackNow),
   );
 
-  if (queuedEvents.length === 0 && card.reps > syncedEvents.length) {
-    return {
+  if (card.reps > syncedEvents.length) {
+    let projected: RecallCardState = {
       id: card.id,
       mode: asRecallMode(card.mode),
       dueAt: parseDateOr(card.due_at, fallbackNow),
@@ -366,6 +367,60 @@ function foldStoredRecallCard(
           : null,
       muted: card.muted !== 0,
     };
+    if (queuedEvents.length === 0) {
+      return projected;
+    }
+    const syncedIds = new Set(
+      syncedEvents.map((event) => event.clientEventId.toLowerCase()),
+    );
+    const dedupedQueued = new Map<string, RecallEvent>();
+    for (const event of queuedEvents) {
+      if (event.cardId.toLowerCase() !== card.id.toLowerCase()) {
+        continue;
+      }
+      const canonicalId = event.clientEventId.toLowerCase();
+      if (syncedIds.has(canonicalId)) {
+        continue;
+      }
+      const existing = dedupedQueued.get(canonicalId);
+      if (
+        existing === undefined ||
+        event.receivedAt.getTime() < existing.receivedAt.getTime()
+      ) {
+        dedupedQueued.set(canonicalId, event);
+      }
+    }
+    const floorMs = Math.max(
+      createdAt.getTime(),
+      projected.lastReviewAt?.getTime() ?? createdAt.getTime(),
+    );
+    const orderedQueued = [...dedupedQueued.entries()]
+      .map(([canonicalEventId, event]) => {
+        const receivedMs = event.receivedAt.getTime();
+        const upperMs = Math.max(floorMs, receivedMs);
+        const clientMs =
+          event.clientReviewedAt === null
+            ? Number.NaN
+            : event.clientReviewedAt.getTime();
+        const candidateMs = Number.isFinite(clientMs) ? clientMs : receivedMs;
+        const clampedMs = Math.min(upperMs, Math.max(floorMs, candidateMs));
+        return { canonicalEventId, event, clampedMs };
+      })
+      .sort((left, right) => {
+        const delta = left.clampedMs - right.clampedMs;
+        if (delta !== 0) return delta;
+        if (left.canonicalEventId < right.canonicalEventId) return -1;
+        if (left.canonicalEventId > right.canonicalEventId) return 1;
+        return 0;
+      });
+    for (const step of orderedQueued) {
+      projected = scheduleRecallCard(
+        projected,
+        step.event.rating,
+        new Date(step.clampedMs),
+      ).nextCard;
+    }
+    return projected;
   }
 
   return foldRecallCard(
