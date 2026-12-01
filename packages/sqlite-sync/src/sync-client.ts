@@ -3,6 +3,7 @@ import {
   SYNC_PUSH_MAX_BATCH_SIZE,
   SYNC_PUSH_OP_KINDS,
   type SyncPushOpKind,
+  SyncPushOpSchema,
 } from "@almetia/schemas";
 import { z } from "zod";
 import { type SyncCursor, SyncDeltaPayloadSchema } from "./schema";
@@ -303,6 +304,28 @@ function isNonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
 }
 
+function validateTranslatedPushOp(
+  candidate: Record<string, unknown>,
+): OutboxTranslationResult {
+  const parsed = SyncPushOpSchema.safeParse(candidate);
+  if (!parsed.success) {
+    const firstIssue = parsed.error.issues[0];
+    const path =
+      firstIssue !== undefined && firstIssue.path.length > 0
+        ? `${firstIssue.path.join(".")}: `
+        : "";
+    const message = firstIssue?.message ?? "Invalid sync.push operation";
+    return {
+      ok: false,
+      reason: `invalid_payload: ${path}${message}`,
+    };
+  }
+  return {
+    ok: true,
+    op: parsed.data,
+  };
+}
+
 /** Translates legacy M2 outbox rows and typed sync ops into wire `sync.push` operations. */
 export function translateOutboxItemToSyncPushOp(
   item: OutboxItem,
@@ -361,14 +384,11 @@ export function translateOutboxItemToSyncPushOp(
       if (typeof raw.fallbackToInbox === "boolean") {
         op.fallbackToInbox = raw.fallbackToInbox;
       }
-      return {
-        ok: true,
-        op: {
-          ...op,
-          clientOpId,
-          kind: "capture.create",
-        },
-      };
+      return validateTranslatedPushOp({
+        ...op,
+        clientOpId,
+        kind: "capture.create",
+      });
     }
 
     case "create_highlight": {
@@ -391,14 +411,11 @@ export function translateOutboxItemToSyncPushOp(
       if (raw.locationEnd !== undefined) op.locationEnd = raw.locationEnd;
       if (raw.chapter !== undefined) op.chapter = raw.chapter;
       if (raw.anchor !== undefined) op.anchor = raw.anchor;
-      return {
-        ok: true,
-        op: {
-          ...op,
-          clientOpId,
-          kind: "highlight.create",
-        },
-      };
+      return validateTranslatedPushOp({
+        ...op,
+        clientOpId,
+        kind: "highlight.create",
+      });
     }
 
     case "submit_review": {
@@ -430,14 +447,11 @@ export function translateOutboxItemToSyncPushOp(
       if (typeof raw.reviewDurationMs === "number") {
         op.reviewDurationMs = raw.reviewDurationMs;
       }
-      return {
-        ok: true,
-        op: {
-          ...op,
-          clientOpId,
-          kind: "recall.review",
-        },
-      };
+      return validateTranslatedPushOp({
+        ...op,
+        clientOpId,
+        kind: "recall.review",
+      });
     }
 
     case "project.create":
@@ -454,14 +468,11 @@ export function translateOutboxItemToSyncPushOp(
     case "note.upsert":
     case "recall.review":
     case "capture.create":
-      return {
-        ok: true,
-        op: {
-          ...raw,
-          clientOpId,
-          kind: item.kind,
-        },
-      };
+      return validateTranslatedPushOp({
+        ...raw,
+        clientOpId,
+        kind: item.kind,
+      });
 
     default: {
       const exhaustive: never = item.kind;

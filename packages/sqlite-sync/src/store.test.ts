@@ -659,6 +659,9 @@ describe("@almetia/sqlite-sync", () => {
             kind: "capture.create",
             provider: "web_clip",
             url: "https://almetia.com/pre-signin",
+            readingStatus: "inbox",
+            tags: [],
+            fallbackToInbox: true,
           },
         ],
       }),
@@ -713,6 +716,9 @@ describe("@almetia/sqlite-sync", () => {
             kind: "capture.create",
             provider: "web_clip",
             url: "https://almetia.com/explicit-bind",
+            readingStatus: "inbox",
+            tags: [],
+            fallbackToInbox: true,
           },
         ],
       }),
@@ -1190,6 +1196,7 @@ describe("@almetia/sqlite-sync", () => {
     const store = createLocalSpaceStore(driver);
     store.initSchema();
 
+    const ackCardId = "11111111-1111-4111-8111-111111111101";
     const initialDelta: SyncDeltaPayload = {
       cursorXid: 100,
       cursorSeq: 10,
@@ -1232,7 +1239,7 @@ describe("@almetia/sqlite-sync", () => {
       ],
       recallCards: [
         {
-          id: "card-ack-1",
+          id: ackCardId,
           spaceId: "space-a",
           highlightId: "hl-ack-1",
           mode: "cloze",
@@ -1253,13 +1260,13 @@ describe("@almetia/sqlite-sync", () => {
 
     const nowIso = "2026-11-30T01:00:00.000Z";
     expect(store.listDueRecallCards(nowIso, 15).map((c) => c.id)).toEqual([
-      "card-ack-1",
+      ackCardId,
     ]);
 
     store.enqueueOutbox(
       "review:card-ack-1:1",
       "submit_review",
-      { cardId: "card-ack-1", rating: 3 },
+      { cardId: ackCardId, rating: 3 },
       { spaceId: "space-a", createdAtIso: nowIso },
     );
 
@@ -1307,7 +1314,7 @@ describe("@almetia/sqlite-sync", () => {
       highlights: [],
       recallCards: [
         {
-          id: "card-ack-1",
+          id: ackCardId,
           spaceId: "space-a",
           highlightId: "hl-ack-1",
           mode: "cloze",
@@ -1329,12 +1336,12 @@ describe("@almetia/sqlite-sync", () => {
       store
         .listDueRecallCards("2026-12-03T02:00:00.000Z", 15)
         .map((c) => ({ id: c.id, reps: c.reps })),
-    ).toEqual([{ id: "card-ack-1", reps: 1 }]);
+    ).toEqual([{ id: ackCardId, reps: 1 }]);
 
     store.enqueueOutbox(
       "review:card-ack-1:2",
       "submit_review",
-      { cardId: "card-ack-1", rating: 3 },
+      { cardId: ackCardId, rating: 3 },
       { spaceId: "space-a", createdAtIso: "2026-12-03T02:00:00.000Z" },
     );
     await flushOutbox({

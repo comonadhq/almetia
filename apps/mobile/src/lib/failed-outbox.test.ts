@@ -14,6 +14,12 @@ import {
   syncMobileSpace,
 } from "./mobile-sync";
 
+const DOC_1_ID = "11111111-1111-4111-8111-111111111101";
+const CARD_9_ID = "22222222-2222-4222-8222-222222222209";
+const CARD_A_ID = "33333333-3333-4333-8333-333333333301";
+const CARD_B_ID = "33333333-3333-4333-8333-333333333302";
+const CARD_C_ID = "33333333-3333-4333-8333-333333333303";
+
 describe("@almetia/mobile failed outbox inspection and recovery", () => {
   test("lists failed outbox items with stored error reasons for the active Space, retries them, and discards them", async () => {
     const driver = await openAutoSqlite(":memory:");
@@ -23,13 +29,13 @@ describe("@almetia/mobile failed outbox inspection and recovery", () => {
 
     queueOfflineHighlight(store, {
       id: "hl-bad-1",
-      documentId: "doc-1",
+      documentId: DOC_1_ID,
       text: "Rejected offline passage",
       spaceId: "space-a",
     });
     queueOfflineReview(store, {
       id: "rev-bad-1",
-      cardId: "card-9",
+      cardId: CARD_9_ID,
       rating: 3,
       spaceId: "space-a",
     });
@@ -108,7 +114,7 @@ describe("@almetia/mobile failed outbox inspection and recovery", () => {
       id: "rev-bad-1",
       kind: "submit_review",
       label: "Recall review",
-      detail: "Card card-9",
+      detail: `Card ${CARD_9_ID}`,
       reason: "bad_request: Invalid card state",
     });
 
@@ -193,13 +199,13 @@ describe("@almetia/mobile failed outbox inspection and recovery", () => {
 
     queueOfflineReview(store, {
       id: "rev-a",
-      cardId: "card-a",
+      cardId: CARD_A_ID,
       rating: 3,
       spaceId: "space-a",
     });
     queueOfflineReview(store, {
       id: "rev-b",
-      cardId: "card-b",
+      cardId: CARD_B_ID,
       rating: 4,
       spaceId: "space-a",
     });
@@ -255,7 +261,7 @@ describe("@almetia/mobile failed outbox inspection and recovery", () => {
       for (const op of parsed.ops) {
         sentCardIds.push(op.cardId);
       }
-      if (parsed.ops[0]?.cardId === "card-a" && sentCardIds.length === 1) {
+      if (parsed.ops[0]?.cardId === CARD_A_ID && sentCardIds.length === 1) {
         markFirstStarted?.();
         await firstGate;
       }
@@ -301,18 +307,18 @@ describe("@almetia/mobile failed outbox inspection and recovery", () => {
 
     await Promise.resolve();
     await Promise.resolve();
-    expect(sentCardIds).toEqual(["card-a"]);
+    expect(sentCardIds).toEqual([CARD_A_ID]);
 
     releaseFirst?.();
     await Promise.all([retryA, retryB]);
 
-    expect(sentCardIds).toEqual(["card-a", "card-b"]);
+    expect(sentCardIds).toEqual([CARD_A_ID, CARD_B_ID]);
     expect(listFailedOutboxEntries(store)).toEqual([]);
     expect(store.listOutbox()).toEqual([]);
 
     queueOfflineReview(store, {
       id: "rev-after-err",
-      cardId: "card-c",
+      cardId: CARD_C_ID,
       rating: 3,
       spaceId: "space-a",
     });
@@ -369,7 +375,7 @@ describe("@almetia/mobile failed outbox inspection and recovery", () => {
     });
     await expect(failedPull).rejects.toThrow("HTTP 500");
     expect((await recoveredFlush).flushedCount).toBe(1);
-    expect(sentCardIds).toEqual(["card-a", "card-b", "card-c"]);
+    expect(sentCardIds).toEqual([CARD_A_ID, CARD_B_ID, CARD_C_ID]);
 
     expect(getFailedOutboxControlState("rev-a", "rev-a", false)).toEqual({
       isRetrying: true,

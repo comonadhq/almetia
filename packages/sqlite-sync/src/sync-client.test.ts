@@ -661,4 +661,82 @@ describe("@almetia/sqlite-sync B11 sync.push batching and capture_events pull", 
 
     store.close();
   });
+
+  test("validates each translated op against SyncPushOpSchema and excludes invalid rows without failing valid siblings", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceId(SPACE_ID);
+
+    store.enqueueSyncOp(
+      {
+        clientOpId: "op-too-long-hl",
+        kind: "highlight.create",
+        documentId: DOC_ID,
+        text: "x".repeat(20_001),
+      },
+      { spaceId: SPACE_ID, createdAtIso: "2026-11-30T14:00:00.000Z" },
+    );
+    store.enqueueSyncOp(
+      {
+        clientOpId: "op-valid-project",
+        kind: "project.create",
+        name: "Valid Sibling Project",
+      },
+      { spaceId: SPACE_ID, createdAtIso: "2026-11-30T14:00:01.000Z" },
+    );
+    store.enqueueOutbox(
+      "op-valid-url",
+      "save_url",
+      { url: "https://example.com/valid-sibling" },
+      { spaceId: SPACE_ID, createdAtIso: "2026-11-30T14:00:02.000Z" },
+    );
+
+    const sentOpIds: string[] = [];
+    const report = await flushOutbox({
+      store,
+      spaceId: SPACE_ID,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-1",
+      nowIso: "2026-11-30T14:01:00.000Z",
+      fetchFn: async (_url, init) => {
+        const parsed = SyncPushInputSchema.safeParse(
+          JSON.parse(typeof init?.body === "string" ? init.body : "{}"),
+        );
+        if (!parsed.success) {
+          return new Response(
+            JSON.stringify({ message: "Validation failed" }),
+            {
+              status: 400,
+            },
+          );
+        }
+        for (const op of parsed.data.ops) sentOpIds.push(op.clientOpId);
+        return new Response(
+          JSON.stringify({
+            results: parsed.data.ops.map((op) => ({
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "applied",
+              replayed: false,
+            })),
+          }),
+          { status: 200 },
+        );
+      },
+    });
+
+    expect(report).toEqual({
+      flushedCount: 2,
+      failedCount: 1,
+      queuedCount: 0,
+      requiresSignIn: false,
+    });
+    expect(sentOpIds).toEqual(["op-valid-project", "op-valid-url"]);
+    const failed = store.listOutbox({ spaceId: SPACE_ID, status: "failed" });
+    expect(failed.map((row) => row.id)).toEqual(["op-too-long-hl"]);
+    expect(failed[0]?.error_reason).toContain("invalid_payload");
+
+    store.close();
+  });
 });
