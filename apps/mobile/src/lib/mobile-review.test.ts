@@ -593,7 +593,6 @@ describe("B14 mobile offline review, local FSRS fold, Reflect-to-Note, and widge
     });
     expect(afterPause.recall).toHaveLength(0);
 
-    // Signed-out user receives unauthorized empty session
     const signedOut = readVerifiedMobileReviewSession({
       sessionUserId: null,
       getStore: () => store,
@@ -601,6 +600,80 @@ describe("B14 mobile offline review, local FSRS fold, Reflect-to-Note, and widge
     });
     expect(signedOut.authorized).toBe(false);
     expect(signedOut.items).toHaveLength(0);
+
+    store.close();
+  });
+
+  test("excludes muted Recall Cards from the mobile daily review session", async () => {
+    const store = await seedMobileStore();
+    const mutedNewCardId = "50000000-0000-4000-8000-000000000002";
+    const mutedReviewedCardId = "50000000-0000-4000-8000-000000000003";
+    store.applyDelta({
+      cursorSeq: 26,
+      nextCursor: { xid: 1, seq: 26 },
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [],
+      notes: [],
+      recallCards: [
+        {
+          id: mutedNewCardId,
+          spaceId: SPACE_ID,
+          highlightId: HL_REDISCOVER_ID,
+          noteId: null,
+          mode: "cloze",
+          front: "Muted {{c1::new}} card should stay hidden.",
+          back: "new",
+          dueAt: "2026-12-01T08:00:00.000Z",
+          stability: 0,
+          difficulty: 0,
+          elapsedDays: 0,
+          scheduledDays: 0,
+          reps: 0,
+          lapses: 0,
+          state: 0,
+          lastReviewAt: null,
+          muted: true,
+          syncSeq: 24,
+          createdAt: "2026-12-01T07:00:00.000Z",
+          updatedAt: NOW_ISO,
+          deletedAt: null,
+        },
+        {
+          id: mutedReviewedCardId,
+          spaceId: SPACE_ID,
+          highlightId: HL_REFLECT_ID,
+          noteId: null,
+          mode: "qa",
+          front: "Muted reviewed card should also stay hidden.",
+          back: "hidden",
+          dueAt: "2026-12-01T08:00:00.000Z",
+          stability: 2.5,
+          difficulty: 5.0,
+          elapsedDays: 1,
+          scheduledDays: 2,
+          reps: 2,
+          lapses: 0,
+          state: 2,
+          lastReviewAt: "2026-11-30T08:00:00.000Z",
+          muted: true,
+          syncSeq: 25,
+          createdAt: "2026-11-28T07:00:00.000Z",
+          updatedAt: NOW_ISO,
+          deletedAt: null,
+        },
+      ],
+    });
+
+    const session = readVerifiedMobileReviewSession({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      nowIso: NOW_ISO,
+      seed: 20261201,
+    });
+    expect(session.recall.map((item) => item.cardId)).toEqual([CARD_ID]);
+    expect(session.totalDueRecall).toBe(1);
 
     store.close();
   });

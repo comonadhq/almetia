@@ -198,6 +198,7 @@ const LocalRecallCardRowSchema = z.object({
   lapses: z.number(),
   state: z.number(),
   last_review_at: z.string().nullable(),
+  muted: z.number(),
   created_at: z.string(),
   document_title: z.string().nullable(),
 });
@@ -3238,7 +3239,7 @@ export function createLocalSpaceStore(
              rc.id, rc.highlight_id, rc.note_id, rc.mode, rc.front, rc.back,
              rc.due_at, rc.stability, rc.difficulty, rc.elapsed_days,
              rc.scheduled_days, rc.reps, rc.lapses, rc.state,
-             rc.last_review_at, rc.created_at,
+             rc.last_review_at, rc.muted, rc.created_at,
              coalesce(d.title, h.attributed_work, h.attributed_to, n.title) as document_title
            from recall_cards rc
            left join highlights h on h.id = rc.highlight_id and h.deleted_at is null
@@ -3288,7 +3289,7 @@ export function createLocalSpaceStore(
              rc.id, rc.highlight_id, rc.note_id, rc.mode, rc.front, rc.back,
              rc.due_at, rc.stability, rc.difficulty, rc.elapsed_days,
              rc.scheduled_days, rc.reps, rc.lapses, rc.state,
-             rc.last_review_at, rc.created_at,
+             rc.last_review_at, rc.muted, rc.created_at,
              coalesce(d.title, h.attributed_work, h.attributed_to, n.title) as document_title
            from recall_cards rc
            left join highlights h on h.id = rc.highlight_id and h.deleted_at is null

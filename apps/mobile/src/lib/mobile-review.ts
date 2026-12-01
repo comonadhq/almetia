@@ -329,7 +329,7 @@ function foldStoredRecallCard(
         card.last_review_at !== null
           ? parseDateOr(card.last_review_at, fallbackNow)
           : null,
-      muted: false,
+      muted: card.muted !== 0,
     };
   }
 
@@ -338,7 +338,7 @@ function foldStoredRecallCard(
       id: card.id,
       mode: asRecallMode(card.mode),
       createdAt,
-      muted: false,
+      muted: card.muted !== 0,
     },
     [...syncedEvents, ...queuedEvents],
   );
