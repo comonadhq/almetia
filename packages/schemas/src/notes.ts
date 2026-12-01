@@ -460,6 +460,8 @@ export function collectUniqueNoteLinks(
   return unique;
 }
 
+export const NOTE_SLUG_MAX_LENGTH = 108;
+
 /** Converts a Note title into a URL-safe lowercase slug matching `NoteSlugSchema`. */
 export function slugifyNoteTitle(title: string): string {
   const ascii = title
@@ -468,9 +470,31 @@ export function slugifyNoteTitle(title: string): string {
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+/, "")
-    .slice(0, 108)
+    .slice(0, NOTE_SLUG_MAX_LENGTH)
     .replace(/-+$/g, "");
   return ascii.length > 0 ? ascii : "note";
+}
+
+/** Allocates the first unused slug matching `NoteSlugSchema` by appending a numeric suffix when needed. */
+export function allocateAvailableNoteSlug(
+  baseSlug: string,
+  occupiedSlugs: ReadonlySet<string>,
+): string {
+  if (!occupiedSlugs.has(baseSlug)) {
+    return baseSlug;
+  }
+  const limit = occupiedSlugs.size + 2;
+  for (let suffix = 2; suffix <= limit + 2; suffix += 1) {
+    const suffixText = `-${String(suffix)}`;
+    const maxPrefixLen = Math.max(1, NOTE_SLUG_MAX_LENGTH - suffixText.length);
+    const trimmedPrefix = baseSlug.slice(0, maxPrefixLen).replace(/-+$/g, "");
+    const prefix = trimmedPrefix.length > 0 ? trimmedPrefix : "note";
+    const candidate = `${prefix}${suffixText}`;
+    if (!occupiedSlugs.has(candidate)) {
+      return candidate;
+    }
+  }
+  return `${baseSlug.slice(0, NOTE_SLUG_MAX_LENGTH - 9).replace(/-+$/g, "") || "note"}-${Date.now().toString(36).slice(-7)}`;
 }
 
 /** Extracts a short readable snippet around a citation to `targetId` in a Note body. */

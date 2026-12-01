@@ -861,28 +861,54 @@ export function NoteEditor({
       effectiveActiveDraft !== null
         ? effectiveActiveDraft.baseUpdatedAt
         : initialUpdatedAt;
-    const draft = await saveOfflineNoteDraft({
-      spaceId,
-      ...(effectiveActiveDraft !== null
-        ? { draftKey: effectiveActiveDraft.draftKey }
-        : {}),
-      noteId,
-      title: validated.title,
-      slug: validated.slug,
-      bodyMarkdown,
-      ...(baseSyncSeq !== undefined ? { baseSyncSeq } : {}),
-      ...(baseUpdatedAt !== undefined ? { baseUpdatedAt } : {}),
-    });
-    setActiveDraft(draft);
-    setErrorBanner(null);
-    setSavedSnapshot({
-      title: validated.title,
-      slug: validated.slug,
-      bodyMarkdown,
-    });
-    onOfflineDraftSaved?.(draft);
-    toast.success("Saved offline draft. It will sync when online.");
-    return draft;
+    const existingNoteSlugs = new Set<string>();
+    for (const target of linkTargets) {
+      if (target.toType !== "note" || target.toId === noteId) continue;
+      const targetSlug = target.subtitle.startsWith("/")
+        ? target.subtitle.slice(1)
+        : target.subtitle;
+      if (targetSlug.length > 0) {
+        existingNoteSlugs.add(targetSlug);
+      }
+    }
+    const autoAllocateSlug =
+      effectiveActiveDraft === null &&
+      noteId === null &&
+      !slugEditedRef.current;
+    try {
+      const draft = await saveOfflineNoteDraft({
+        spaceId,
+        ...(effectiveActiveDraft !== null
+          ? { draftKey: effectiveActiveDraft.draftKey }
+          : {}),
+        noteId,
+        title: validated.title,
+        slug: validated.slug,
+        bodyMarkdown,
+        autoAllocateSlug,
+        extraOccupiedSlugs: existingNoteSlugs,
+        ...(baseSyncSeq !== undefined ? { baseSyncSeq } : {}),
+        ...(baseUpdatedAt !== undefined ? { baseUpdatedAt } : {}),
+      });
+      setSlug(draft.slug);
+      setActiveDraft(draft);
+      setErrorBanner(null);
+      setSavedSnapshot({
+        title: validated.title,
+        slug: draft.slug,
+        bodyMarkdown,
+      });
+      onOfflineDraftSaved?.(draft);
+      toast.success("Saved offline draft. It will sync when online.");
+      return draft;
+    } catch (err) {
+      const message =
+        err instanceof Error
+          ? err.message
+          : "Could not save offline Note draft.";
+      setErrorBanner(message);
+      return null;
+    }
   }
 
   async function handleUseServerVersion() {

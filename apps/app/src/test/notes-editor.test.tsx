@@ -884,16 +884,7 @@ describe("Web Evergreen Notes editor and offline store [control:notes-offline-dr
     });
     firstRender.unmount();
 
-    const conflictedStore = createOfflineStore({ indexedDB: null });
-    resetDefaultOfflineStoreForTests(conflictedStore);
-    await conflictedStore.saveDraft({
-      spaceId: SPACE_A,
-      noteId: null,
-      title: "Offline New Draft",
-      slug: "offline-new-draft",
-      bodyMarkdown: "First draft paragraph.",
-    });
-    await conflictedStore.flushDrafts({
+    await flushOfflineNoteDrafts({
       spaceId: SPACE_A,
       pushSyncOps: async (ops) => ({
         results: ops.map((op) => ({
@@ -936,7 +927,7 @@ describe("Web Evergreen Notes editor and offline store [control:notes-offline-dr
     );
 
     await waitFor(async () => {
-      const drafts = await conflictedStore.listDrafts(SPACE_A);
+      const drafts = await listOfflineNoteDrafts(SPACE_A);
       expect(drafts).toHaveLength(1);
       expect(drafts[0]?.slug).toBe("offline-new-draft-2");
       expect(drafts[0]?.bodyMarkdown).toBe(
@@ -1175,5 +1166,102 @@ describe("Web Evergreen Notes editor and offline store [control:notes-offline-dr
         "createOnly" in secondOps[0],
     ).toBe(false);
     expect(await store.listDrafts(SPACE_A)).toEqual([]);
+  });
+
+  test("allocates distinct draft keys and slugs for repeated fresh web offline Notes instead of overwriting earlier drafts", async () => {
+    installFetchMock((url) => {
+      if (url.includes("/trpc/space.me")) {
+        return trpcOk(makeSpaceResponse(SPACE_A));
+      }
+      if (url.includes("/trpc/notes.list")) {
+        return trpcOk({ notes: [] });
+      }
+      if (url.includes("/trpc/documents.list")) {
+        return trpcOk({ documents: [] });
+      }
+      if (url.includes("/trpc/highlights.list")) {
+        return trpcOk({ highlights: [] });
+      }
+      return trpcOk({});
+    });
+
+    const { default: NotesIndexPage } =
+      await import("@/app/(portal)/notes/page");
+    const user = userEvent.setup();
+    render(<NotesIndexPage />);
+
+    const openNewNote = async () => {
+      const buttons = await screen.findAllByRole("button", {
+        name: "New Note",
+      });
+      const button = buttons[0];
+      if (button === undefined) {
+        throw new Error("Expected New Note button");
+      }
+      await user.click(button);
+    };
+
+    await openNewNote();
+    await user.type(
+      await screen.findByRole("textbox", { name: "Note title" }),
+      "Meeting",
+    );
+    await user.type(
+      screen.getByRole("textbox", { name: "Note body" }),
+      "First meeting body.",
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Save Offline Draft" }),
+    );
+    await waitFor(async () => {
+      expect(await listOfflineNoteDrafts(SPACE_A)).toHaveLength(1);
+    });
+
+    await user.click(screen.getByRole("button", { name: "Close Editor" }));
+
+    await openNewNote();
+    await user.type(
+      await screen.findByRole("textbox", { name: "Note title" }),
+      "Meeting",
+    );
+    await user.type(
+      screen.getByRole("textbox", { name: "Note body" }),
+      "Second meeting body.",
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Save Offline Draft" }),
+    );
+
+    await waitFor(async () => {
+      const drafts = await listOfflineNoteDrafts(SPACE_A);
+      expect(drafts).toHaveLength(2);
+      expect(new Set(drafts.map((d) => d.draftKey)).size).toBe(2);
+      expect(drafts.map((d) => d.slug).sort()).toEqual([
+        "meeting",
+        "meeting-2",
+      ]);
+      expect(drafts.find((d) => d.slug === "meeting")?.bodyMarkdown).toBe(
+        "First meeting body.",
+      );
+      expect(drafts.find((d) => d.slug === "meeting-2")?.bodyMarkdown).toBe(
+        "Second meeting body.",
+      );
+    });
+
+    const slugInput = screen.getByRole("textbox", { name: "Slug" });
+    expect(slugInput).toHaveProperty("value", "meeting-2");
+
+    await user.clear(slugInput);
+    await user.type(slugInput, "meeting");
+    await user.click(
+      screen.getByRole("button", { name: "Save Offline Draft" }),
+    );
+    await waitFor(() => {
+      expect(screen.getByRole("alert").textContent).toContain("slug");
+    });
+    const draftsAfterConflict = await listOfflineNoteDrafts(SPACE_A);
+    expect(
+      draftsAfterConflict.find((d) => d.slug === "meeting")?.bodyMarkdown,
+    ).toBe("First meeting body.");
   });
 });

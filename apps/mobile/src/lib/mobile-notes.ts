@@ -1,4 +1,5 @@
 import {
+  allocateAvailableNoteSlug,
   extractBacklinkExcerpt,
   type KnowledgeEntityType,
   NoteSlugSchema,
@@ -440,8 +441,6 @@ export function readVerifiedNoteDetail(params: {
   };
 }
 
-const NOTE_SLUG_MAX_LENGTH = 108;
-
 function collectOccupiedMobileNoteSlugs(
   store: LocalSpaceStore,
   spaceId: string,
@@ -477,27 +476,6 @@ function collectOccupiedMobileNoteSlugs(
     } catch {}
   }
   return occupied;
-}
-
-function allocateAvailableNoteSlug(
-  baseSlug: string,
-  occupiedSlugs: ReadonlySet<string>,
-): string {
-  if (!occupiedSlugs.has(baseSlug)) {
-    return baseSlug;
-  }
-  const limit = occupiedSlugs.size + 2;
-  for (let suffix = 2; suffix <= limit + 2; suffix += 1) {
-    const suffixText = `-${String(suffix)}`;
-    const maxPrefixLen = Math.max(1, NOTE_SLUG_MAX_LENGTH - suffixText.length);
-    const trimmedPrefix = baseSlug.slice(0, maxPrefixLen).replace(/-+$/g, "");
-    const prefix = trimmedPrefix.length > 0 ? trimmedPrefix : "note";
-    const candidate = `${prefix}${suffixText}`;
-    if (!occupiedSlugs.has(candidate)) {
-      return candidate;
-    }
-  }
-  return `${baseSlug.slice(0, NOTE_SLUG_MAX_LENGTH - 9).replace(/-+$/g, "") || "note"}-${Date.now().toString(36).slice(-7)}`;
 }
 
 export function saveMobileNoteDraft(params: {

@@ -1,6 +1,7 @@
 "use client";
 
 import {
+  allocateAvailableNoteSlug,
   SYNC_PUSH_MAX_BATCH_SIZE,
   type SyncPushOpInput,
 } from "@almetia/schemas";
@@ -63,6 +64,8 @@ export interface SaveOfflineNoteDraftInput {
   readonly baseUpdatedAt?: string | undefined;
   readonly clientOpId?: string | undefined;
   readonly updatedAt?: string | undefined;
+  readonly autoAllocateSlug?: boolean | undefined;
+  readonly extraOccupiedSlugs?: ReadonlySet<string> | undefined;
 }
 
 export interface EnsureOfflineSpaceResult {
@@ -146,6 +149,7 @@ export function buildOfflineDraftKey(params: {
   readonly draftKey?: string | undefined;
   readonly noteId?: string | null | undefined;
   readonly slug: string;
+  readonly clientOpId?: string | undefined;
 }): string {
   if (params.draftKey !== undefined && params.draftKey.length > 0) {
     return params.draftKey;
@@ -156,6 +160,9 @@ export function buildOfflineDraftKey(params: {
     params.noteId.length > 0
   ) {
     return `note:${params.noteId}`;
+  }
+  if (params.clientOpId !== undefined && params.clientOpId.length > 0) {
+    return `draft:${params.clientOpId}`;
   }
   return `slug:${params.slug}`;
 }
@@ -684,18 +691,43 @@ export function createOfflineStore(options?: {
     ensureSpace,
     async saveDraft(input) {
       await ensureSpace(input.spaceId);
+      const clientOpId = input.clientOpId ?? createDraftOpId();
       const draftKey = buildOfflineDraftKey({
         draftKey: input.draftKey,
         noteId: input.noteId,
         slug: input.slug,
+        clientOpId,
       });
+      const existingDrafts = await backend.getAllDrafts();
+      const occupiedSlugs = new Set<string>(input.extraOccupiedSlugs ?? []);
+      for (const existing of existingDrafts) {
+        if (existing.spaceId !== input.spaceId) continue;
+        if (existing.draftKey === draftKey) continue;
+        if (
+          input.noteId !== undefined &&
+          input.noteId !== null &&
+          existing.noteId === input.noteId
+        ) {
+          continue;
+        }
+        occupiedSlugs.add(existing.slug);
+      }
+      let resolvedSlug = input.slug;
+      if (occupiedSlugs.has(resolvedSlug)) {
+        if (input.autoAllocateSlug === false) {
+          throw new Error(
+            "A Note or offline draft with this slug already exists.",
+          );
+        }
+        resolvedSlug = allocateAvailableNoteSlug(resolvedSlug, occupiedSlugs);
+      }
       const draft: OfflineNoteDraft = {
         draftKey,
         spaceId: input.spaceId,
-        clientOpId: input.clientOpId ?? createDraftOpId(),
+        clientOpId,
         noteId: input.noteId ?? null,
         title: input.title,
-        slug: input.slug,
+        slug: resolvedSlug,
         bodyMarkdown: input.bodyMarkdown,
         ...(input.baseSyncSeq !== undefined
           ? { baseSyncSeq: input.baseSyncSeq }
