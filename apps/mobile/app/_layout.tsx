@@ -65,6 +65,10 @@ export default function RootLayout() {
             options={{ headerShown: true, title: "Reader" }}
           />
           <Stack.Screen
+            name="notes/[id]"
+            options={{ headerShown: true, title: "Note" }}
+          />
+          <Stack.Screen
             name="share"
             options={{
               presentation: "modal",

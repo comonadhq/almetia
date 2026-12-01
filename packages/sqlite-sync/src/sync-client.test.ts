@@ -217,6 +217,7 @@ describe("@almetia/sqlite-sync B11 sync.push batching and capture_events pull", 
       highlights: 0,
       recallCards: 0,
       notes: 0,
+      knowledgeLinks: 0,
       projects: 0,
       projectItems: 0,
       captureEvents: 0,
@@ -1453,6 +1454,158 @@ describe("@almetia/sqlite-sync B11 sync.push batching and capture_events pull", 
     // At nextDue, the card MUST appear due instead of being suppressed forever.
     const dueLater = store.listDueRecallCards("2026-12-04T09:00:00.000Z", 15);
     expect(dueLater.map((c) => c.id)).toEqual([cardId]);
+    store.close();
+  });
+
+  test("flushes a queued create Note and its successor draft across separate batches and blocks successor on create failure", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceId(SPACE_ID);
+
+    const createdOp = store.enqueueNoteDraft({
+      spaceId: SPACE_ID,
+      title: "Recovered Note",
+      slug: "recovered-note",
+      bodyMarkdown: "Draft v1",
+      createdAtIso: "2026-12-01T15:00:00.000Z",
+    });
+    store.markOutboxDispatched([createdOp.clientOpId]);
+    const successorOp = store.enqueueNoteDraft({
+      spaceId: SPACE_ID,
+      supersedeOpId: createdOp.clientOpId,
+      title: "Recovered Note",
+      slug: "recovered-note",
+      bodyMarkdown: "Draft v2",
+      createdAtIso: "2026-12-01T15:01:00.000Z",
+    });
+    expect(store.getOutboxItem(successorOp.clientOpId)?.supersedes_op_id).toBe(
+      createdOp.clientOpId,
+    );
+
+    const serverNoteId = "ffffffff-ffff-4fff-8fff-fffffffffff1";
+    const batches: {
+      readonly clientOpId: string;
+      readonly noteId?: string | undefined;
+      readonly createOnly?: boolean | undefined;
+      readonly baseSyncSeq?: number | undefined;
+      readonly baseUpdatedAt?: string | undefined;
+      readonly bodyMarkdown: string;
+    }[][] = [];
+
+    const report = await flushOutbox({
+      store,
+      spaceId: SPACE_ID,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-1",
+      nowIso: "2026-12-01T15:05:00.000Z",
+      fetchFn: async (_url, init) => {
+        const parsed = z
+          .object({
+            ops: z.array(
+              z.object({
+                clientOpId: z.string(),
+                noteId: z.string().optional(),
+                createOnly: z.boolean().optional(),
+                baseSyncSeq: z.number().optional(),
+                baseUpdatedAt: z.string().optional(),
+                title: z.string(),
+                slug: z.string(),
+                bodyMarkdown: z.string(),
+              }),
+            ),
+          })
+          .parse(JSON.parse(String(init?.body ?? "{}")));
+        batches.push(parsed.ops);
+        const batchNum = batches.length;
+        return new Response(
+          JSON.stringify({
+            results: parsed.ops.map((op) => ({
+              clientOpId: op.clientOpId,
+              kind: "note.upsert",
+              status: "applied",
+              entityId: serverNoteId,
+              serverRecord: {
+                id: serverNoteId,
+                spaceId: SPACE_ID,
+                title: op.title,
+                slug: op.slug,
+                bodyMarkdown: op.bodyMarkdown,
+                syncSeq: 40 + batchNum,
+                syncXid: 12,
+                updatedAt: `2026-12-01T15:05:0${String(batchNum)}.000Z`,
+              },
+            })),
+          }),
+          { status: 200 },
+        );
+      },
+    });
+
+    expect(report.flushedCount).toBe(2);
+    expect(report.failedCount).toBe(0);
+    expect(batches).toHaveLength(2);
+    expect(batches[0]).toHaveLength(1);
+    expect(batches[0]?.[0]?.clientOpId).toBe(createdOp.clientOpId);
+    expect(batches[0]?.[0]?.createOnly).toBe(true);
+    expect(batches[1]).toHaveLength(1);
+    expect(batches[1]?.[0]?.clientOpId).toBe(successorOp.clientOpId);
+    expect(batches[1]?.[0]?.noteId).toBe(serverNoteId);
+    expect(batches[1]?.[0]?.createOnly).toBeUndefined();
+    expect(batches[1]?.[0]?.baseSyncSeq).toBe(41);
+    expect(batches[1]?.[0]?.baseUpdatedAt).toBe("2026-12-01T15:05:01.000Z");
+
+    const blockedFirst = store.enqueueNoteDraft({
+      spaceId: SPACE_ID,
+      title: "Blocked Note",
+      slug: "blocked-note",
+      bodyMarkdown: "v1",
+      createdAtIso: "2026-12-01T15:10:00.000Z",
+    });
+    store.markOutboxDispatched([blockedFirst.clientOpId]);
+    const blockedSecond = store.enqueueNoteDraft({
+      spaceId: SPACE_ID,
+      supersedeOpId: blockedFirst.clientOpId,
+      title: "Blocked Note",
+      slug: "blocked-note",
+      bodyMarkdown: "v2",
+      createdAtIso: "2026-12-01T15:11:00.000Z",
+    });
+
+    const blockedBatches: string[][] = [];
+    const blockedReport = await flushOutbox({
+      store,
+      spaceId: SPACE_ID,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-1",
+      nowIso: "2026-12-01T15:12:00.000Z",
+      fetchFn: async (_url, init) => {
+        const parsed = z
+          .object({
+            ops: z.array(z.object({ clientOpId: z.string() })),
+          })
+          .parse(JSON.parse(String(init?.body ?? "{}")));
+        blockedBatches.push(parsed.ops.map((o) => o.clientOpId));
+        return new Response(
+          JSON.stringify({
+            results: parsed.ops.map((op) => ({
+              clientOpId: op.clientOpId,
+              kind: "note.upsert",
+              status: "conflict",
+              reason: "duplicate_name",
+              message: "Slug already exists",
+            })),
+          }),
+          { status: 200 },
+        );
+      },
+    });
+    expect(blockedBatches).toEqual([[blockedFirst.clientOpId]]);
+    expect(blockedReport.failedCount).toBe(1);
+    expect(blockedReport.queuedCount).toBe(1);
+    expect(store.getOutboxItem(blockedSecond.clientOpId)?.status).toBe(
+      "queued",
+    );
     store.close();
   });
 });

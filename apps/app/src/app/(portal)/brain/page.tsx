@@ -307,6 +307,13 @@ export default function SecondBrainPage() {
                           >
                             {hit.title ?? "Standalone Highlight"}
                           </Link>
+                        ) : hit.noteId !== null ? (
+                          <Link
+                            href={`/notes/${hit.noteId}`}
+                            className="text-sm font-semibold text-foreground hover:underline"
+                          >
+                            {hit.title ?? "Evergreen Note"}
+                          </Link>
                         ) : (
                           <p className="text-sm font-semibold text-foreground">
                             {hit.title ?? "Untitled passage"}
@@ -372,15 +379,26 @@ export default function SecondBrainPage() {
           </Card>
 
           <div className="flex flex-col gap-2">
-            <h2 className="text-sm font-semibold text-muted-foreground">
-              Evergreen Notes ({notes.length})
-            </h2>
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-sm font-semibold text-muted-foreground">
+                Evergreen Notes ({notes.length})
+              </h2>
+              <Link
+                href="/notes"
+                className="text-xs font-medium text-foreground hover:underline"
+              >
+                Open Notes
+              </Link>
+            </div>
             {notes.map((note) => (
               <Card key={note.id}>
                 <CardContent className="pt-4">
-                  <p className="text-sm font-medium text-foreground">
+                  <Link
+                    href={`/notes/${note.id}`}
+                    className="text-sm font-medium text-foreground hover:underline"
+                  >
                     {note.title}
-                  </p>
+                  </Link>
                   <p className="mt-1 line-clamp-3 text-xs text-muted-foreground">
                     {note.bodyMarkdown}
                   </p>

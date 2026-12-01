@@ -31,6 +31,7 @@ import {
   useShortcutHint,
 } from "@almetia/ui";
 import {
+  BookText,
   FolderKanban,
   Highlighter,
   Inbox,
@@ -51,8 +52,11 @@ import {
 import type { Route } from "next";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { useState } from "react";
-import { signOutAccount } from "@/lib/auth/sign-in";
+import { useEffect, useState } from "react";
+import {
+  signOutAccount,
+  subscribeOfflineAuthSignOutCleanup,
+} from "@/lib/auth/sign-in";
 
 interface NavItem {
   readonly id: string;
@@ -71,6 +75,7 @@ const NAV_ITEMS: readonly NavItem[] = [
     label: "Highlights",
     icon: Highlighter,
   },
+  { id: "notes", href: "/notes", label: "Notes", icon: BookText },
   { id: "projects", href: "/projects", label: "Projects", icon: FolderKanban },
   { id: "review", href: "/recall", label: "Review", icon: Sparkles },
   { id: "search", href: "/brain", label: "Search", icon: Search },
@@ -196,6 +201,8 @@ export function AppShell({
     },
     { description: "Open command palette" },
   );
+
+  useEffect(() => subscribeOfflineAuthSignOutCleanup(), []);
 
   async function handleSignOut() {
     setSigningOut(true);

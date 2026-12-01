@@ -2,6 +2,7 @@ import {
   CLIENT_OP_ID_MAX_LENGTH,
   fromSubjectColumns,
   type ItemSubject,
+  NoteUpsertSyncOpSchema,
   resolveProjectHighlights,
   SYNC_PUSH_OP_KINDS,
   type SyncPushOpInput,
@@ -86,7 +87,53 @@ const LocalNoteRowSchema = z.object({
   slug: z.string(),
   body_markdown: z.string(),
   sync_seq: z.number(),
+  updated_at: z.string(),
 });
+export type LocalNoteRow = z.infer<typeof LocalNoteRowSchema>;
+
+const LocalKnowledgeLinkRowSchema = z.object({
+  id: z.string(),
+  from_type: z.string(),
+  from_id: z.string(),
+  to_type: z.string(),
+  to_id: z.string(),
+  relation: z.string(),
+  sync_seq: z.number(),
+  created_at: z.string(),
+});
+export type LocalKnowledgeLinkRow = z.infer<typeof LocalKnowledgeLinkRowSchema>;
+
+export interface ListKnowledgeLinksFilter {
+  readonly fromType?: string | undefined;
+  readonly fromId?: string | undefined;
+  readonly toType?: string | undefined;
+  readonly toId?: string | undefined;
+}
+
+export interface EnqueueNoteDraftInput {
+  readonly noteId?: string | undefined;
+  readonly createOnly?: boolean | undefined;
+  readonly supersedeOpId?: string | undefined;
+  readonly title: string;
+  readonly slug: string;
+  readonly bodyMarkdown: string;
+  readonly spaceId?: string | undefined;
+  readonly baseSyncSeq?: number | undefined;
+  readonly baseUpdatedAt?: string | undefined;
+  readonly clientOpId?: string | undefined;
+  readonly createdAtIso?: string | undefined;
+}
+
+export interface EnqueuedNoteDraft {
+  readonly clientOpId: string;
+  readonly noteId?: string | undefined;
+  readonly slug: string;
+  readonly title: string;
+  readonly bodyMarkdown: string;
+  readonly baseSyncSeq?: number | undefined;
+  readonly baseUpdatedAt?: string | undefined;
+  readonly createdAt: string;
+}
 
 const LocalProjectRowSchema = z.object({
   id: z.string(),
@@ -238,6 +285,7 @@ const OutboxRowSchema = z.object({
   error_reason: z.string().nullable(),
   attempt_count: z.number().int().nonnegative(),
   dispatched: z.number().int().nonnegative(),
+  supersedes_op_id: z.string().nullable().optional().default(null),
   next_attempt_at: z.string().nullable(),
   created_at: z.string(),
 });
@@ -335,8 +383,12 @@ const HighlightProjectionPatchSchema = z.object({
   attributedLocator: z.string().nullable().optional(),
 });
 const NoteProjectionPatchSchema = z.object({
+  id: z.string().min(1).optional(),
+  spaceId: z.string().min(1).optional(),
+  slug: z.string().min(1).optional(),
   title: z.string().optional(),
   bodyMarkdown: z.string().optional(),
+  syncXid: z.number().int().nonnegative().optional(),
 });
 
 const MAX_ACKNOWLEDGED_ENTITY_REVISIONS = 500;
@@ -355,7 +407,11 @@ export type AcknowledgedEntityTarget =
   | { readonly kind: "document"; readonly id: string }
   | { readonly kind: "project"; readonly id: string }
   | { readonly kind: "highlight"; readonly id: string }
-  | { readonly kind: "note"; readonly slug: string };
+  | {
+      readonly kind: "note";
+      readonly id?: string | undefined;
+      readonly slug: string;
+    };
 
 export interface AcknowledgeEntityOutboxItemParams {
   readonly outboxId: string;
@@ -378,7 +434,9 @@ export function formatAcknowledgedEntityKey(
     case "highlight":
       return `highlight:${target.id}`;
     case "note":
-      return `note:${target.slug}`;
+      return target.id !== undefined && target.id.length > 0
+        ? `note:${target.id}`
+        : `note:${target.slug}`;
     default: {
       const unhandled: never = target;
       return unhandled;
@@ -511,6 +569,7 @@ export interface LocalTableCounts {
   readonly highlights: number;
   readonly recallCards: number;
   readonly notes: number;
+  readonly knowledgeLinks: number;
   readonly projects: number;
   readonly projectItems: number;
   readonly captureEvents: number;
@@ -641,7 +700,14 @@ export interface LocalSpaceStore {
     nowIso?: string,
     limit?: number,
   ) => readonly z.infer<typeof LocalRecallCardRowSchema>[];
-  readonly listNotes: () => readonly z.infer<typeof LocalNoteRowSchema>[];
+  readonly listNotes: () => readonly LocalNoteRow[];
+  readonly getNoteById: (noteId: string) => LocalNoteRow | null;
+  readonly listKnowledgeLinks: (
+    filter?: ListKnowledgeLinksFilter,
+  ) => readonly LocalKnowledgeLinkRow[];
+  readonly enqueueNoteDraft: (
+    input: EnqueueNoteDraftInput,
+  ) => EnqueuedNoteDraft;
   readonly listProjects: () => readonly z.infer<typeof LocalProjectRowSchema>[];
   readonly listProjectItems: (
     projectId?: string,
@@ -743,6 +809,7 @@ const SYNCED_TABLES = [
   "highlights",
   "recall_cards",
   "notes",
+  "knowledge_links",
   "projects",
   "project_items",
   "capture_events",
@@ -776,6 +843,7 @@ const OUTBOX_MIGRATION_COLUMNS: readonly {
   { name: "error_reason", ddl: "text" },
   { name: "attempt_count", ddl: "integer not null default 0" },
   { name: "dispatched", ddl: "integer not null default 0" },
+  { name: "supersedes_op_id", ddl: "text" },
   { name: "next_attempt_at", ddl: "text" },
 ];
 
@@ -897,6 +965,7 @@ export function createLocalSpaceStore(
     driver.transaction(() => {
       const hadSyncMetaTable = tableExists("sync_meta");
       const hadCaptureEventsTable = tableExists("capture_events");
+      const hadKnowledgeLinksTable = tableExists("knowledge_links");
       const hadLearningEnrolmentsTable = tableExists("learning_enrolments");
       const hadReviewEventsTable = tableExists("review_events");
       driver.exec(LOCAL_SQLITE_TABLES_DDL);
@@ -1017,6 +1086,17 @@ export function createLocalSpaceStore(
         (!hadCaptureEventsTable ||
           !hadLearningEnrolmentsTable ||
           !hadReviewEventsTable) &&
+        cachedSpace.kind === "assigned"
+      ) {
+        const cursor = getSyncCursor();
+        if (cursor.xid > 0 || cursor.seq > 0) {
+          writeMeta("cursor_xid", "0");
+          writeMeta("cursor_seq", "0");
+        }
+      }
+      if (
+        hadSyncMetaTable &&
+        !hadKnowledgeLinksTable &&
         cachedSpace.kind === "assigned"
       ) {
         const cursor = getSyncCursor();
@@ -1242,6 +1322,7 @@ export function createLocalSpaceStore(
       | "highlights"
       | "recall_cards"
       | "notes"
+      | "knowledge_links"
       | "projects"
       | "project_items"
       | "capture_events"
@@ -1263,6 +1344,7 @@ export function createLocalSpaceStore(
       highlights: countAllRows("highlights"),
       recallCards: countAllRows("recall_cards"),
       notes: countAllRows("notes"),
+      knowledgeLinks: countAllRows("knowledge_links"),
       projects: countAllRows("projects"),
       projectItems: countAllRows("project_items"),
       captureEvents: countAllRows("capture_events"),
@@ -1453,18 +1535,31 @@ export function createLocalSpaceStore(
                 [target.id],
               );
         break;
-      case "note":
-        if (serverRecordId !== undefined) {
+      case "note": {
+        const lookupId = target.id ?? serverRecordId;
+        if (lookupId !== undefined && lookupId.length > 0) {
           rows =
             spaceId.length > 0
               ? driver.all(
-                  "select id, sync_seq from notes where (id = ? or slug = ?) and space_id = ? and deleted_at is null limit 1",
-                  [serverRecordId, target.slug, spaceId],
+                  "select id, sync_seq from notes where id = ? and space_id = ? and deleted_at is null limit 1",
+                  [lookupId, spaceId],
                 )
               : driver.all(
-                  "select id, sync_seq from notes where (id = ? or slug = ?) and deleted_at is null limit 1",
-                  [serverRecordId, target.slug],
+                  "select id, sync_seq from notes where id = ? and deleted_at is null limit 1",
+                  [lookupId],
                 );
+          if (rows.length === 0) {
+            rows =
+              spaceId.length > 0
+                ? driver.all(
+                    "select id, sync_seq from notes where slug = ? and space_id = ? and deleted_at is null limit 1",
+                    [target.slug, spaceId],
+                  )
+                : driver.all(
+                    "select id, sync_seq from notes where slug = ? and deleted_at is null limit 1",
+                    [target.slug],
+                  );
+          }
         } else {
           rows =
             spaceId.length > 0
@@ -1478,6 +1573,7 @@ export function createLocalSpaceStore(
                 );
         }
         break;
+      }
       default: {
         const unhandled: never = target;
         return unhandled;
@@ -1501,6 +1597,50 @@ export function createLocalSpaceStore(
       serverRecordId: params.revision.id,
     });
     if (localRow === null) {
+      if (params.target.kind === "note") {
+        const patch = NoteProjectionPatchSchema.safeParse(params.serverRecord);
+        const noteId = patch.success
+          ? (patch.data.id ?? params.revision.id)
+          : params.revision.id;
+        if (
+          patch.success &&
+          noteId !== undefined &&
+          patch.data.title !== undefined &&
+          patch.data.bodyMarkdown !== undefined &&
+          params.revision.syncSeq !== undefined
+        ) {
+          const noteSpaceId = patch.data.spaceId ?? params.spaceId;
+          const noteSlug = patch.data.slug ?? params.target.slug;
+          const updatedAt =
+            params.revision.updatedAt ?? new Date().toISOString();
+          driver.run(
+            `insert into notes (
+               id, space_id, title, slug, body_markdown,
+               sync_seq, sync_xid, updated_at, deleted_at
+             ) values (?, ?, ?, ?, ?, ?, ?, ?, null)
+             on conflict(id) do update set
+               title = excluded.title,
+               slug = excluded.slug,
+               body_markdown = excluded.body_markdown,
+               sync_seq = excluded.sync_seq,
+               sync_xid = excluded.sync_xid,
+               updated_at = excluded.updated_at,
+               deleted_at = null
+             where excluded.sync_seq >= notes.sync_seq`,
+            [
+              noteId,
+              noteSpaceId,
+              patch.data.title,
+              noteSlug,
+              patch.data.bodyMarkdown,
+              params.revision.syncSeq,
+              patch.data.syncXid ?? 0,
+              updatedAt,
+            ],
+          );
+          return 0;
+        }
+      }
       return null;
     }
     const nextSyncSeq = params.revision.syncSeq;
@@ -1629,6 +1769,10 @@ export function createLocalSpaceStore(
             updates.push("title = ?");
             updateParams.push(patch.data.title);
           }
+          if (patch.data.slug !== undefined) {
+            updates.push("slug = ?");
+            updateParams.push(patch.data.slug);
+          }
           if (patch.data.bodyMarkdown !== undefined) {
             updates.push("body_markdown = ?");
             updateParams.push(patch.data.bodyMarkdown);
@@ -1678,6 +1822,59 @@ export function createLocalSpaceStore(
           serverRecord: params.serverRecord,
           revision,
         });
+      }
+
+      if (params.target.kind === "note") {
+        const acknowledgedNoteId =
+          params.target.id ??
+          (typeof params.serverRecord?.id === "string" &&
+          params.serverRecord.id.length > 0
+            ? params.serverRecord.id
+            : undefined);
+        if (acknowledgedNoteId !== undefined) {
+          const successorRows = driver
+            .all(
+              `select id, payload_json
+               from sync_outbox
+               where kind = 'note.upsert'
+                 and supersedes_op_id = ?`,
+              [params.outboxId],
+            )
+            .map((row) =>
+              z.object({ id: z.string(), payload_json: z.string() }).parse(row),
+            );
+          for (const successor of successorRows) {
+            let parsedRaw: unknown;
+            try {
+              parsedRaw = JSON.parse(successor.payload_json);
+            } catch {
+              continue;
+            }
+            const parsedRecord = OutboxPayloadRecordSchema.safeParse(parsedRaw);
+            if (!parsedRecord.success) continue;
+            const { createOnly: _droppedCreateOnly, ...restPayload } =
+              parsedRecord.data;
+            const candidatePayload: Record<string, unknown> = {
+              ...restPayload,
+              noteId: acknowledgedNoteId,
+              ...(revision?.syncSeq !== undefined
+                ? { baseSyncSeq: revision.syncSeq }
+                : {}),
+              ...(revision?.updatedAt !== undefined
+                ? { baseUpdatedAt: revision.updatedAt }
+                : {}),
+            };
+            const validated =
+              NoteUpsertSyncOpSchema.safeParse(candidatePayload);
+            if (!validated.success) continue;
+            driver.run(
+              `update sync_outbox
+               set payload_json = ?, supersedes_op_id = null
+               where id = ?`,
+              [JSON.stringify(validated.data), successor.id],
+            );
+          }
+        }
       }
 
       if (!hasBaseGuard) {
@@ -2500,6 +2697,7 @@ export function createLocalSpaceStore(
           ) values (?, ?, ?, ?, ?, ?, ?, ?, ?)
           on conflict(id) do update set
             title = excluded.title,
+            slug = excluded.slug,
             body_markdown = excluded.body_markdown,
             sync_seq = excluded.sync_seq,
             sync_xid = excluded.sync_xid,
@@ -2520,11 +2718,52 @@ export function createLocalSpaceStore(
           ],
         );
         pruneAcknowledgedEntityFromDelta({
+          entityKey: `note:${note.id}`,
+          syncSeq: note.syncSeq,
+          updatedAt: note.updatedAt,
+          deletedAt: note.deletedAt,
+        });
+        pruneAcknowledgedEntityFromDelta({
           entityKey: `note:${note.slug}`,
           syncSeq: note.syncSeq,
           updatedAt: note.updatedAt,
           deletedAt: note.deletedAt,
         });
+      }
+
+      for (const link of payload.knowledgeLinks) {
+        observedSpaceId ??= link.spaceId;
+        driver.run(
+          `insert into knowledge_links (
+            id, space_id, from_type, from_id, to_type, to_id,
+            relation, sync_seq, sync_xid, created_at, deleted_at
+          ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          on conflict(id) do update set
+            from_type = excluded.from_type,
+            from_id = excluded.from_id,
+            to_type = excluded.to_type,
+            to_id = excluded.to_id,
+            relation = excluded.relation,
+            sync_seq = excluded.sync_seq,
+            sync_xid = excluded.sync_xid,
+            created_at = excluded.created_at,
+            deleted_at = excluded.deleted_at
+          where excluded.sync_xid > knowledge_links.sync_xid
+             or (excluded.sync_xid = knowledge_links.sync_xid and excluded.sync_seq >= knowledge_links.sync_seq)`,
+          [
+            link.id,
+            link.spaceId,
+            link.fromType,
+            link.fromId,
+            link.toType,
+            link.toId,
+            link.relation,
+            link.syncSeq,
+            link.syncXid,
+            link.createdAt,
+            link.deletedAt,
+          ],
+        );
       }
 
       for (const project of payload.projects) {
@@ -2770,9 +3009,7 @@ export function createLocalSpaceStore(
               : parsedPayload.data.event.cardId,
           );
         }
-      } catch {
-        continue;
-      }
+      } catch {}
     }
     const ackRows =
       activeSpaceId !== null
@@ -3065,10 +3302,241 @@ export function createLocalSpaceStore(
     listNotes() {
       return driver
         .all(
-          `select id, title, slug, body_markdown, sync_seq
+          `select id, title, slug, body_markdown, sync_seq, updated_at
            from notes where deleted_at is null order by updated_at desc`,
         )
         .map((row) => LocalNoteRowSchema.parse(row));
+    },
+    getNoteById(noteId) {
+      const rows = driver.all(
+        `select id, title, slug, body_markdown, sync_seq, updated_at
+         from notes where deleted_at is null and id = ? limit 1`,
+        [noteId],
+      );
+      const first = rows[0];
+      return first === undefined ? null : LocalNoteRowSchema.parse(first);
+    },
+    listKnowledgeLinks(filter) {
+      const clauses: string[] = ["deleted_at is null"];
+      const params: SqliteParam[] = [];
+      if (filter?.fromType !== undefined) {
+        clauses.push("from_type = ?");
+        params.push(filter.fromType);
+      }
+      if (filter?.fromId !== undefined) {
+        clauses.push("from_id = ?");
+        params.push(filter.fromId);
+      }
+      if (filter?.toType !== undefined) {
+        clauses.push("to_type = ?");
+        params.push(filter.toType);
+      }
+      if (filter?.toId !== undefined) {
+        clauses.push("to_id = ?");
+        params.push(filter.toId);
+      }
+      return driver
+        .all(
+          `select id, from_type, from_id, to_type, to_id, relation, sync_seq, created_at
+           from knowledge_links
+           where ${clauses.join(" and ")}
+           order by created_at desc, id desc`,
+          params,
+        )
+        .map((row) => LocalKnowledgeLinkRowSchema.parse(row));
+    },
+    enqueueNoteDraft(input) {
+      const spaceId = input.spaceId ?? getActiveSpaceId() ?? "";
+      const createdAt = input.createdAtIso ?? new Date().toISOString();
+      const clientOpId = input.clientOpId ?? createClientOpId();
+      const createOnly = input.createOnly ?? input.noteId === undefined;
+      const existing = createOnly
+        ? undefined
+        : input.noteId !== undefined
+          ? driver.all(
+              `select id, title, slug, body_markdown, sync_seq, updated_at
+               from notes where deleted_at is null and id = ? limit 1`,
+              [input.noteId],
+            )[0]
+          : driver.all(
+              `select id, title, slug, body_markdown, sync_seq, updated_at
+               from notes where deleted_at is null and slug = ? limit 1`,
+              [input.slug],
+            )[0];
+      const existingNote =
+        existing !== undefined ? LocalNoteRowSchema.parse(existing) : null;
+      const resolvedNoteId = createOnly
+        ? undefined
+        : (input.noteId ?? existingNote?.id);
+
+      let nextSupersedesOpId: string | null = null;
+      if (input.supersedeOpId !== undefined && input.supersedeOpId.length > 0) {
+        const predRows = driver.all(
+          `select id, status, attempt_count, dispatched, supersedes_op_id
+           from sync_outbox
+           where id = ? and kind = 'note.upsert'
+           limit 1`,
+          [input.supersedeOpId],
+        );
+        const predFirst = predRows[0];
+        if (predFirst !== undefined) {
+          const pred = z
+            .object({
+              id: z.string(),
+              status: OutboxStatusSchema,
+              attempt_count: z.number().int().nonnegative(),
+              dispatched: z.number().int().nonnegative(),
+              supersedes_op_id: z.string().nullable(),
+            })
+            .parse(predFirst);
+          const canDeletePred =
+            pred.status === "queued" &&
+            pred.attempt_count === 0 &&
+            pred.dispatched === 0 &&
+            !isOutboxInFlight(pred.id);
+          if (canDeletePred) {
+            nextSupersedesOpId = pred.supersedes_op_id;
+          } else if (pred.status === "queued" && resolvedNoteId === undefined) {
+            nextSupersedesOpId = pred.supersedes_op_id ?? pred.id;
+          } else if (resolvedNoteId === undefined) {
+            nextSupersedesOpId = pred.supersedes_op_id;
+          }
+        }
+      }
+
+      const replaceableNoteOps = driver
+        .all(
+          `select id, status, payload_json
+           from sync_outbox
+           where kind = 'note.upsert'
+             and ((status = 'queued' and attempt_count = 0 and dispatched = 0) or status = 'failed')
+             and (? = '' or space_id = ? or space_id = '')
+           order by rowid asc`,
+          [spaceId, spaceId],
+        )
+        .map((row) =>
+          z
+            .object({
+              id: z.string(),
+              status: OutboxStatusSchema,
+              payload_json: z.string(),
+            })
+            .parse(row),
+        );
+
+      const supersedeIds: {
+        readonly id: string;
+        readonly status: z.infer<typeof OutboxStatusSchema>;
+      }[] = [];
+      let supersededBaseSyncSeq: number | undefined;
+      let supersededBaseUpdatedAt: string | undefined;
+      for (const row of replaceableNoteOps) {
+        if (isOutboxInFlight(row.id)) continue;
+        try {
+          const parsed = OutboxPayloadRecordSchema.safeParse(
+            JSON.parse(row.payload_json),
+          );
+          if (!parsed.success) continue;
+          const rowNoteId =
+            typeof parsed.data.noteId === "string"
+              ? parsed.data.noteId
+              : undefined;
+          const matches =
+            (input.supersedeOpId !== undefined &&
+              row.id === input.supersedeOpId) ||
+            (resolvedNoteId !== undefined && rowNoteId === resolvedNoteId);
+          if (matches) {
+            supersedeIds.push({ id: row.id, status: row.status });
+            if (row.status === "queued") {
+              if (
+                supersededBaseSyncSeq === undefined &&
+                typeof parsed.data.baseSyncSeq === "number" &&
+                Number.isInteger(parsed.data.baseSyncSeq) &&
+                parsed.data.baseSyncSeq >= 0
+              ) {
+                supersededBaseSyncSeq = parsed.data.baseSyncSeq;
+              }
+              if (
+                supersededBaseUpdatedAt === undefined &&
+                typeof parsed.data.baseUpdatedAt === "string" &&
+                parsed.data.baseUpdatedAt.length > 0
+              ) {
+                supersededBaseUpdatedAt = parsed.data.baseUpdatedAt;
+              }
+            }
+          }
+        } catch {}
+      }
+
+      const baseSyncSeq =
+        supersededBaseSyncSeq ?? input.baseSyncSeq ?? existingNote?.sync_seq;
+      const baseUpdatedAt =
+        supersededBaseUpdatedAt ??
+        input.baseUpdatedAt ??
+        existingNote?.updated_at;
+
+      const op: SyncPushOpInput = NoteUpsertSyncOpSchema.parse({
+        clientOpId,
+        kind: "note.upsert",
+        ...(resolvedNoteId !== undefined ? { noteId: resolvedNoteId } : {}),
+        ...(createOnly ? { createOnly: true } : {}),
+        slug: input.slug,
+        title: input.title,
+        bodyMarkdown: input.bodyMarkdown,
+        ...(baseSyncSeq !== undefined ? { baseSyncSeq } : {}),
+        ...(baseUpdatedAt !== undefined ? { baseUpdatedAt } : {}),
+      });
+
+      driver.transaction(() => {
+        for (const oldEntry of supersedeIds) {
+          if (isOutboxInFlight(oldEntry.id)) continue;
+          if (oldEntry.status === "failed") {
+            driver.run(
+              "update sync_outbox set supersedes_op_id = null where supersedes_op_id = ?",
+              [oldEntry.id],
+            );
+            driver.run(
+              "delete from sync_outbox where id = ? and status = 'failed'",
+              [oldEntry.id],
+            );
+          } else {
+            driver.run(
+              "delete from sync_outbox where id = ? and status = 'queued' and attempt_count = 0 and dispatched = 0",
+              [oldEntry.id],
+            );
+          }
+        }
+        const persistedClientOpId = resolvePersistedClientOpId(
+          op.clientOpId,
+          op.kind,
+        );
+        driver.run(
+          `insert or ignore into sync_outbox (
+             id, client_op_id, space_id, legacy_unowned, kind, payload_json, status, error_reason,
+             attempt_count, supersedes_op_id, next_attempt_at, created_at
+           ) values (?, ?, ?, 0, ?, ?, 'queued', null, 0, ?, null, ?)`,
+          [
+            op.clientOpId,
+            persistedClientOpId,
+            spaceId,
+            op.kind,
+            JSON.stringify(op),
+            nextSupersedesOpId,
+            createdAt,
+          ],
+        );
+      });
+
+      return {
+        clientOpId,
+        ...(resolvedNoteId !== undefined ? { noteId: resolvedNoteId } : {}),
+        slug: input.slug,
+        title: input.title,
+        bodyMarkdown: input.bodyMarkdown,
+        ...(baseSyncSeq !== undefined ? { baseSyncSeq } : {}),
+        ...(baseUpdatedAt !== undefined ? { baseUpdatedAt } : {}),
+        createdAt,
+      };
     },
     listProjects() {
       return driver
@@ -3328,7 +3796,7 @@ export function createLocalSpaceStore(
       return driver
         .all(
           `select id, client_op_id, coalesce(space_id, '') as space_id, kind, payload_json, status, error_reason,
-                  attempt_count, dispatched, next_attempt_at, created_at
+                  attempt_count, dispatched, supersedes_op_id, next_attempt_at, created_at
            from sync_outbox ${whereClause} order by created_at asc, rowid asc`,
           params,
         )
@@ -3337,7 +3805,7 @@ export function createLocalSpaceStore(
     getOutboxItem(id) {
       const rows = driver.all(
         `select id, client_op_id, coalesce(space_id, '') as space_id, kind, payload_json, status, error_reason,
-                attempt_count, dispatched, next_attempt_at, created_at
+                attempt_count, dispatched, supersedes_op_id, next_attempt_at, created_at
          from sync_outbox where id = ? limit 1`,
         [id],
       );
@@ -3445,10 +3913,22 @@ export function createLocalSpaceStore(
       });
     },
     discard(id) {
-      driver.run("delete from sync_outbox where id = ?", [id]);
+      driver.transaction(() => {
+        driver.run(
+          "update sync_outbox set supersedes_op_id = null where supersedes_op_id = ?",
+          [id],
+        );
+        driver.run("delete from sync_outbox where id = ?", [id]);
+      });
     },
     deleteOutboxItem(id) {
-      driver.run("delete from sync_outbox where id = ?", [id]);
+      driver.transaction(() => {
+        driver.run(
+          "update sync_outbox set supersedes_op_id = null where supersedes_op_id = ?",
+          [id],
+        );
+        driver.run("delete from sync_outbox where id = ?", [id]);
+      });
     },
     acknowledgeReviewOutboxItem(params) {
       driver.transaction(() => {
@@ -3630,6 +4110,7 @@ export function createLocalSpaceStore(
         driver.run("delete from highlights");
         driver.run("delete from recall_cards");
         driver.run("delete from notes");
+        driver.run("delete from knowledge_links");
         driver.run("delete from projects");
         driver.run("delete from project_items");
         driver.run("delete from capture_events");

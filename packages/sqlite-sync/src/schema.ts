@@ -108,6 +108,20 @@ export const localNotes = sqliteTable("notes", {
   deletedAt: text("deleted_at"),
 });
 
+export const localKnowledgeLinks = sqliteTable("knowledge_links", {
+  id: text("id").primaryKey(),
+  spaceId: text("space_id").notNull(),
+  fromType: text("from_type").notNull(),
+  fromId: text("from_id").notNull(),
+  toType: text("to_type").notNull(),
+  toId: text("to_id").notNull(),
+  relation: text("relation").notNull(),
+  syncSeq: integer("sync_seq").notNull(),
+  syncXid: integer("sync_xid").notNull().default(0),
+  createdAt: text("created_at").notNull(),
+  deletedAt: text("deleted_at"),
+});
+
 export const localProjects = sqliteTable("projects", {
   id: text("id").primaryKey(),
   spaceId: text("space_id").notNull(),
@@ -205,6 +219,7 @@ export const localSyncOutbox = sqliteTable("sync_outbox", {
   errorReason: text("error_reason"),
   attemptCount: integer("attempt_count").notNull().default(0),
   dispatched: integer("dispatched").notNull().default(0),
+  supersedesOpId: text("supersedes_op_id"),
   nextAttemptAt: text("next_attempt_at"),
   createdAt: text("created_at").notNull(),
 });
@@ -339,6 +354,20 @@ export const SyncNoteSchema = z.object({
   deletedAt: z.string().nullable(),
 });
 
+export const SyncKnowledgeLinkSchema = z.object({
+  id: z.string(),
+  spaceId: z.string(),
+  fromType: z.string(),
+  fromId: z.string(),
+  toType: z.string(),
+  toId: z.string(),
+  relation: z.string(),
+  syncSeq: z.number().int().nonnegative(),
+  syncXid: z.number().int().nonnegative().default(0),
+  createdAt: z.string(),
+  deletedAt: z.string().nullable(),
+});
+
 export const SyncProjectSchema = z.object({
   id: z.string(),
   spaceId: z.string(),
@@ -407,6 +436,7 @@ export const SyncDeltaPayloadSchema = z.object({
   highlights: z.array(SyncHighlightSchema),
   recallCards: z.array(SyncRecallCardSchema),
   notes: z.array(SyncNoteSchema),
+  knowledgeLinks: z.array(SyncKnowledgeLinkSchema).default([]),
   projects: z.array(SyncProjectSchema).default([]),
   projectItems: z.array(SyncProjectItemSchema).default([]),
   captureEvents: z.array(SyncCaptureEventSchema).default([]),
@@ -515,6 +545,20 @@ create table if not exists notes (
   deleted_at text
 );
 
+create table if not exists knowledge_links (
+  id text primary key,
+  space_id text not null,
+  from_type text not null,
+  from_id text not null,
+  to_type text not null,
+  to_id text not null,
+  relation text not null,
+  sync_seq integer not null,
+  sync_xid integer not null default 0,
+  created_at text not null,
+  deleted_at text
+);
+
 create table if not exists projects (
   id text primary key,
   space_id text not null,
@@ -612,6 +656,7 @@ create table if not exists sync_outbox (
   error_reason text,
   attempt_count integer not null default 0,
   dispatched integer not null default 0,
+  supersedes_op_id text,
   next_attempt_at text,
   created_at text not null
 );
@@ -643,6 +688,9 @@ create index if not exists documents_space_xid_seq_idx on documents (space_id, s
 create index if not exists document_snapshots_doc_accessed_idx on document_snapshots (document_id, last_accessed_at);
 create index if not exists highlights_doc_idx on highlights (document_id);
 create index if not exists highlights_space_xid_seq_idx on highlights (space_id, sync_xid, sync_seq);
+create index if not exists knowledge_links_space_xid_seq_idx on knowledge_links (space_id, sync_xid, sync_seq);
+create index if not exists knowledge_links_from_idx on knowledge_links (from_type, from_id);
+create index if not exists knowledge_links_to_idx on knowledge_links (to_type, to_id);
 create index if not exists projects_space_xid_seq_idx on projects (space_id, sync_xid, sync_seq);
 create index if not exists project_items_space_xid_seq_idx on project_items (space_id, sync_xid, sync_seq);
 create index if not exists project_items_project_idx on project_items (project_id);

@@ -1,0 +1,908 @@
+"use client";
+
+import {
+  allocateAvailableNoteSlug,
+  SYNC_PUSH_MAX_BATCH_SIZE,
+  type SyncPushOpInput,
+} from "@almetia/schemas";
+import { z } from "zod";
+import { createBrowserSupabaseClient } from "./supabase/browser";
+import { readSupabasePublicEnv } from "./supabase/env";
+
+const OFFLINE_DB_NAME = "almetia-offline-v1";
+const OFFLINE_DB_VERSION = 1;
+const META_STORE = "meta";
+const DRAFTS_STORE = "note_drafts";
+const ACTIVE_SPACE_KEY = "active_space_id";
+const ACTIVE_OWNER_KEY = "active_owner_id";
+const FALLBACK_STORAGE_KEY = "almetia:offline-store:v1";
+
+export const OfflineNoteDraftStatusSchema = z.enum([
+  "queued",
+  "conflict",
+  "error",
+]);
+export type OfflineNoteDraftStatus = z.infer<
+  typeof OfflineNoteDraftStatusSchema
+>;
+
+export const OfflineNoteDraftSchema = z.object({
+  draftKey: z.string().min(1),
+  spaceId: z.string().min(1),
+  clientOpId: z.string().min(1),
+  noteId: z.string().min(1).nullable(),
+  title: z.string(),
+  slug: z.string().min(1),
+  bodyMarkdown: z.string(),
+  baseSyncSeq: z.number().int().nonnegative().optional(),
+  baseUpdatedAt: z.string().min(1).optional(),
+  updatedAt: z.string().min(1),
+  status: OfflineNoteDraftStatusSchema,
+  errorMessage: z.string().optional(),
+});
+export type OfflineNoteDraft = z.infer<typeof OfflineNoteDraftSchema>;
+
+const MetaRecordSchema = z.object({
+  key: z.string(),
+  value: z.string(),
+});
+
+const FallbackStateSchema = z.object({
+  activeSpaceId: z.string().nullable(),
+  activeOwnerId: z.string().nullable().optional().default(null),
+  drafts: z.array(OfflineNoteDraftSchema),
+});
+
+export interface SaveOfflineNoteDraftInput {
+  readonly spaceId: string;
+  readonly draftKey?: string | undefined;
+  readonly noteId?: string | null | undefined;
+  readonly title: string;
+  readonly slug: string;
+  readonly bodyMarkdown: string;
+  readonly baseSyncSeq?: number | undefined;
+  readonly baseUpdatedAt?: string | undefined;
+  readonly clientOpId?: string | undefined;
+  readonly updatedAt?: string | undefined;
+  readonly autoAllocateSlug?: boolean | undefined;
+  readonly extraOccupiedSlugs?: ReadonlySet<string> | undefined;
+}
+
+export interface EnsureOfflineSpaceResult {
+  readonly spaceId: string;
+  readonly wiped: boolean;
+  readonly previousSpaceId: string | null;
+}
+
+export interface SyncPushNoteOpResult {
+  readonly clientOpId: string;
+  readonly status: "applied" | "conflict" | "rejected";
+  readonly entityId?: string | null | undefined;
+  readonly reason?: string | undefined;
+  readonly message?: string | undefined;
+  readonly serverRecord?: Record<string, unknown> | undefined;
+}
+
+export interface AppliedOfflineNote {
+  readonly draftKey: string;
+  readonly noteId: string;
+  readonly slug: string;
+  readonly title: string;
+  readonly bodyMarkdown: string;
+  readonly syncSeq?: number | undefined;
+  readonly updatedAt?: string | undefined;
+}
+
+export interface FlushOfflineNoteDraftsResult {
+  readonly flushedCount: number;
+  readonly conflictCount: number;
+  readonly errorCount: number;
+  readonly appliedNotes: readonly AppliedOfflineNote[];
+}
+
+export type BrowserSessionIdentity =
+  | { readonly kind: "not_configured" }
+  | { readonly kind: "signed_out" }
+  | { readonly kind: "authenticated"; readonly userId: string };
+
+export interface OfflineStore {
+  readonly readActiveSpaceId: () => Promise<string | null>;
+  readonly readActiveOwnerId: () => Promise<string | null>;
+  readonly ensureSpace: (
+    spaceId: string,
+    ownerId?: string | null,
+  ) => Promise<EnsureOfflineSpaceResult>;
+  readonly saveDraft: (
+    input: SaveOfflineNoteDraftInput,
+  ) => Promise<OfflineNoteDraft>;
+  readonly listDrafts: (
+    spaceId: string,
+  ) => Promise<readonly OfflineNoteDraft[]>;
+  readonly getDraft: (
+    spaceId: string,
+    draftKeyOrNoteId: string,
+  ) => Promise<OfflineNoteDraft | null>;
+  readonly deleteDraft: (draftKey: string) => Promise<void>;
+  readonly clear: () => Promise<void>;
+  readonly flushDrafts: (params: {
+    readonly spaceId: string;
+    readonly pushSyncOps: (ops: readonly SyncPushOpInput[]) => Promise<{
+      readonly results: readonly SyncPushNoteOpResult[];
+    }>;
+  }) => Promise<FlushOfflineNoteDraftsResult>;
+}
+
+interface OfflineStoreBackend {
+  readonly getMeta: (key: string) => Promise<string | null>;
+  readonly setMeta: (key: string, value: string) => Promise<void>;
+  readonly getAllDrafts: () => Promise<readonly OfflineNoteDraft[]>;
+  readonly putDraft: (draft: OfflineNoteDraft) => Promise<void>;
+  readonly deleteDraft: (draftKey: string) => Promise<void>;
+  readonly clearAll: () => Promise<void>;
+}
+
+function createDraftOpId(): string {
+  return globalThis.crypto.randomUUID();
+}
+
+export function buildOfflineDraftKey(params: {
+  readonly draftKey?: string | undefined;
+  readonly noteId?: string | null | undefined;
+  readonly slug: string;
+  readonly clientOpId?: string | undefined;
+}): string {
+  if (params.draftKey !== undefined && params.draftKey.length > 0) {
+    return params.draftKey;
+  }
+  if (
+    params.noteId !== undefined &&
+    params.noteId !== null &&
+    params.noteId.length > 0
+  ) {
+    return `note:${params.noteId}`;
+  }
+  if (params.clientOpId !== undefined && params.clientOpId.length > 0) {
+    return `draft:${params.clientOpId}`;
+  }
+  return `slug:${params.slug}`;
+}
+
+function idbRequestToPromise<T>(request: IDBRequest<T>): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () =>
+      reject(request.error ?? new Error("IndexedDB request failed"));
+  });
+}
+
+function idbTransactionComplete(tx: IDBTransaction): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () =>
+      reject(tx.error ?? new Error("IndexedDB transaction failed"));
+    tx.onabort = () =>
+      reject(tx.error ?? new Error("IndexedDB transaction aborted"));
+  });
+}
+
+function createIndexedDbBackend(factory: IDBFactory): OfflineStoreBackend {
+  let dbPromise: Promise<IDBDatabase> | null = null;
+
+  function openDb(): Promise<IDBDatabase> {
+    if (dbPromise !== null) {
+      return dbPromise;
+    }
+    dbPromise = new Promise<IDBDatabase>((resolve, reject) => {
+      const request = factory.open(OFFLINE_DB_NAME, OFFLINE_DB_VERSION);
+      request.onupgradeneeded = () => {
+        const db = request.result;
+        if (!db.objectStoreNames.contains(META_STORE)) {
+          db.createObjectStore(META_STORE, { keyPath: "key" });
+        }
+        if (!db.objectStoreNames.contains(DRAFTS_STORE)) {
+          db.createObjectStore(DRAFTS_STORE, { keyPath: "draftKey" });
+        }
+      };
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => {
+        dbPromise = null;
+        reject(request.error ?? new Error("Failed to open IndexedDB"));
+      };
+    });
+    return dbPromise;
+  }
+
+  return {
+    async getMeta(key) {
+      const db = await openDb();
+      const tx = db.transaction(META_STORE, "readonly");
+      const raw: unknown = await idbRequestToPromise(
+        tx.objectStore(META_STORE).get(key),
+      );
+      await idbTransactionComplete(tx);
+      const parsed = MetaRecordSchema.safeParse(raw);
+      return parsed.success ? parsed.data.value : null;
+    },
+    async setMeta(key, value) {
+      const db = await openDb();
+      const tx = db.transaction(META_STORE, "readwrite");
+      tx.objectStore(META_STORE).put({ key, value });
+      await idbTransactionComplete(tx);
+    },
+    async getAllDrafts() {
+      const db = await openDb();
+      const tx = db.transaction(DRAFTS_STORE, "readonly");
+      const rows: unknown = await idbRequestToPromise(
+        tx.objectStore(DRAFTS_STORE).getAll(),
+      );
+      await idbTransactionComplete(tx);
+      if (!Array.isArray(rows)) return [];
+      const parsed: OfflineNoteDraft[] = [];
+      for (const row of rows) {
+        const result = OfflineNoteDraftSchema.safeParse(row);
+        if (result.success) {
+          parsed.push(result.data);
+        }
+      }
+      return parsed;
+    },
+    async putDraft(draft) {
+      const db = await openDb();
+      const tx = db.transaction(DRAFTS_STORE, "readwrite");
+      tx.objectStore(DRAFTS_STORE).put(draft);
+      await idbTransactionComplete(tx);
+    },
+    async deleteDraft(draftKey) {
+      const db = await openDb();
+      const tx = db.transaction(DRAFTS_STORE, "readwrite");
+      tx.objectStore(DRAFTS_STORE).delete(draftKey);
+      await idbTransactionComplete(tx);
+    },
+    async clearAll() {
+      const db = await openDb();
+      const tx = db.transaction([META_STORE, DRAFTS_STORE], "readwrite");
+      tx.objectStore(META_STORE).clear();
+      tx.objectStore(DRAFTS_STORE).clear();
+      await idbTransactionComplete(tx);
+    },
+  };
+}
+
+function readLocalStorageFallback(): {
+  activeSpaceId: string | null;
+  activeOwnerId: string | null;
+  drafts: Map<string, OfflineNoteDraft>;
+} {
+  const empty = {
+    activeSpaceId: null,
+    activeOwnerId: null,
+    drafts: new Map<string, OfflineNoteDraft>(),
+  };
+  if (typeof globalThis.localStorage === "undefined") {
+    return empty;
+  }
+  try {
+    const raw = globalThis.localStorage.getItem(FALLBACK_STORAGE_KEY);
+    if (raw === null) return empty;
+    const parsed = FallbackStateSchema.safeParse(JSON.parse(raw));
+    if (!parsed.success) return empty;
+    return {
+      activeSpaceId: parsed.data.activeSpaceId,
+      activeOwnerId: parsed.data.activeOwnerId,
+      drafts: new Map(
+        parsed.data.drafts.map((draft) => [draft.draftKey, draft]),
+      ),
+    };
+  } catch {
+    return empty;
+  }
+}
+
+function writeLocalStorageFallback(state: {
+  readonly activeSpaceId: string | null;
+  readonly activeOwnerId: string | null;
+  readonly drafts: ReadonlyMap<string, OfflineNoteDraft>;
+}): void {
+  if (typeof globalThis.localStorage === "undefined") {
+    return;
+  }
+  try {
+    globalThis.localStorage.setItem(
+      FALLBACK_STORAGE_KEY,
+      JSON.stringify({
+        activeSpaceId: state.activeSpaceId,
+        activeOwnerId: state.activeOwnerId,
+        drafts: Array.from(state.drafts.values()),
+      }),
+    );
+  } catch (err) {
+    const detail =
+      err instanceof Error && err.message.trim().length > 0
+        ? ` (${err.message})`
+        : "";
+    throw new Error(
+      `Could not save offline Note draft to browser storage${detail}.`,
+      { cause: err },
+    );
+  }
+}
+
+function createStorageFallbackBackend(): OfflineStoreBackend {
+  let memoryFallback: {
+    activeSpaceId: string | null;
+    activeOwnerId: string | null;
+    drafts: Map<string, OfflineNoteDraft>;
+  } | null = null;
+
+  function loadState() {
+    if (typeof globalThis.localStorage !== "undefined") {
+      return readLocalStorageFallback();
+    }
+    memoryFallback ??= {
+      activeSpaceId: null,
+      activeOwnerId: null,
+      drafts: new Map<string, OfflineNoteDraft>(),
+    };
+    return memoryFallback;
+  }
+
+  function persistState(state: {
+    activeSpaceId: string | null;
+    activeOwnerId: string | null;
+    drafts: Map<string, OfflineNoteDraft>;
+  }) {
+    if (typeof globalThis.localStorage !== "undefined") {
+      writeLocalStorageFallback(state);
+    } else {
+      memoryFallback = state;
+    }
+  }
+
+  return {
+    async getMeta(key) {
+      const state = loadState();
+      if (key === ACTIVE_SPACE_KEY) return state.activeSpaceId;
+      if (key === ACTIVE_OWNER_KEY) return state.activeOwnerId;
+      return null;
+    },
+    async setMeta(key, value) {
+      const state = loadState();
+      if (key === ACTIVE_SPACE_KEY) {
+        state.activeSpaceId = value;
+        persistState(state);
+      } else if (key === ACTIVE_OWNER_KEY) {
+        state.activeOwnerId = value;
+        persistState(state);
+      }
+    },
+    async getAllDrafts() {
+      return Array.from(loadState().drafts.values());
+    },
+    async putDraft(draft) {
+      const state = loadState();
+      state.drafts.set(draft.draftKey, draft);
+      persistState(state);
+    },
+    async deleteDraft(draftKey) {
+      const state = loadState();
+      state.drafts.delete(draftKey);
+      persistState(state);
+    },
+    async clearAll() {
+      const cleared = {
+        activeSpaceId: null,
+        activeOwnerId: null,
+        drafts: new Map<string, OfflineNoteDraft>(),
+      };
+      if (typeof globalThis.localStorage !== "undefined") {
+        try {
+          globalThis.localStorage.removeItem(FALLBACK_STORAGE_KEY);
+        } catch {
+          try {
+            writeLocalStorageFallback(cleared);
+          } catch {
+            memoryFallback = cleared;
+            return;
+          }
+        }
+      }
+      memoryFallback = cleared;
+    },
+  };
+}
+
+const ServerNotePatchSchema = z.object({
+  id: z.string().min(1).optional(),
+  slug: z.string().min(1).optional(),
+  title: z.string().optional(),
+  bodyMarkdown: z.string().optional(),
+  syncSeq: z.number().int().nonnegative().optional(),
+  updatedAt: z.string().min(1).optional(),
+});
+
+function sortDraftsByUpdatedDesc(
+  drafts: readonly OfflineNoteDraft[],
+): readonly OfflineNoteDraft[] {
+  return [...drafts].sort((left, right) => {
+    const cmp = right.updatedAt.localeCompare(left.updatedAt);
+    if (cmp !== 0) return cmp;
+    return right.draftKey.localeCompare(left.draftKey);
+  });
+}
+
+export function createOfflineStore(options?: {
+  readonly indexedDB?: IDBFactory | null | undefined;
+}): OfflineStore {
+  const idbFactory =
+    options?.indexedDB !== undefined
+      ? options.indexedDB
+      : typeof globalThis.indexedDB !== "undefined"
+        ? globalThis.indexedDB
+        : null;
+  const backend =
+    idbFactory !== null
+      ? createIndexedDbBackend(idbFactory)
+      : createStorageFallbackBackend();
+  const inFlightFlushes = new Map<
+    string,
+    Promise<FlushOfflineNoteDraftsResult>
+  >();
+
+  async function ensureSpace(
+    spaceId: string,
+    ownerId?: string | null,
+  ): Promise<EnsureOfflineSpaceResult> {
+    const normalizedOwnerId =
+      ownerId !== undefined && ownerId !== null && ownerId.length > 0
+        ? ownerId
+        : null;
+    const previousSpaceId = await backend.getMeta(ACTIVE_SPACE_KEY);
+    const previousOwnerId = await backend.getMeta(ACTIVE_OWNER_KEY);
+    if (previousSpaceId !== null && previousSpaceId !== spaceId) {
+      await backend.clearAll();
+      await backend.setMeta(ACTIVE_SPACE_KEY, spaceId);
+      if (normalizedOwnerId !== null) {
+        await backend.setMeta(ACTIVE_OWNER_KEY, normalizedOwnerId);
+      }
+      return { spaceId, wiped: true, previousSpaceId };
+    }
+    if (
+      normalizedOwnerId !== null &&
+      previousOwnerId !== null &&
+      previousOwnerId !== normalizedOwnerId
+    ) {
+      await backend.clearAll();
+      await backend.setMeta(ACTIVE_SPACE_KEY, spaceId);
+      await backend.setMeta(ACTIVE_OWNER_KEY, normalizedOwnerId);
+      return { spaceId, wiped: true, previousSpaceId };
+    }
+    if (previousSpaceId === null) {
+      const existingDrafts = await backend.getAllDrafts();
+      const hasForeign = existingDrafts.some(
+        (draft) => draft.spaceId !== spaceId,
+      );
+      if (hasForeign) {
+        await backend.clearAll();
+        await backend.setMeta(ACTIVE_SPACE_KEY, spaceId);
+        if (normalizedOwnerId !== null) {
+          await backend.setMeta(ACTIVE_OWNER_KEY, normalizedOwnerId);
+        }
+        return { spaceId, wiped: true, previousSpaceId: null };
+      }
+      await backend.setMeta(ACTIVE_SPACE_KEY, spaceId);
+    }
+    if (normalizedOwnerId !== null && previousOwnerId !== normalizedOwnerId) {
+      await backend.setMeta(ACTIVE_OWNER_KEY, normalizedOwnerId);
+    }
+    return { spaceId, wiped: false, previousSpaceId };
+  }
+
+  async function listDrafts(
+    spaceId: string,
+  ): Promise<readonly OfflineNoteDraft[]> {
+    await ensureSpace(spaceId);
+    const all = await backend.getAllDrafts();
+    return sortDraftsByUpdatedDesc(
+      all.filter((draft) => draft.spaceId === spaceId),
+    );
+  }
+
+  async function flushDraftsInternal(params: {
+    readonly spaceId: string;
+    readonly pushSyncOps: (ops: readonly SyncPushOpInput[]) => Promise<{
+      readonly results: readonly SyncPushNoteOpResult[];
+    }>;
+  }): Promise<FlushOfflineNoteDraftsResult> {
+    await ensureSpace(params.spaceId);
+    const all = await backend.getAllDrafts();
+    const queued = all.filter(
+      (draft) => draft.spaceId === params.spaceId && draft.status === "queued",
+    );
+    if (queued.length === 0) {
+      return {
+        flushedCount: 0,
+        conflictCount: 0,
+        errorCount: 0,
+        appliedNotes: [],
+      };
+    }
+
+    let flushedCount = 0;
+    let conflictCount = 0;
+    let errorCount = 0;
+    const appliedNotes: AppliedOfflineNote[] = [];
+
+    for (
+      let offset = 0;
+      offset < queued.length;
+      offset += SYNC_PUSH_MAX_BATCH_SIZE
+    ) {
+      if ((await backend.getMeta(ACTIVE_SPACE_KEY)) !== params.spaceId) {
+        break;
+      }
+      const batch = queued.slice(offset, offset + SYNC_PUSH_MAX_BATCH_SIZE);
+      const ops: SyncPushOpInput[] = batch.map((draft) => ({
+        clientOpId: draft.clientOpId,
+        kind: "note.upsert",
+        ...(draft.noteId !== null
+          ? { noteId: draft.noteId }
+          : { createOnly: true }),
+        title: draft.title,
+        slug: draft.slug,
+        bodyMarkdown: draft.bodyMarkdown,
+        ...(draft.baseSyncSeq !== undefined
+          ? { baseSyncSeq: draft.baseSyncSeq }
+          : {}),
+        ...(draft.baseUpdatedAt !== undefined
+          ? { baseUpdatedAt: draft.baseUpdatedAt }
+          : {}),
+      }));
+
+      const response = await params.pushSyncOps(ops);
+      if ((await backend.getMeta(ACTIVE_SPACE_KEY)) !== params.spaceId) {
+        break;
+      }
+      const resultsByOpId = new Map(
+        response.results.map((result) => [result.clientOpId, result]),
+      );
+      const currentDrafts = await backend.getAllDrafts();
+      const latestByKey = new Map(
+        currentDrafts.map((entry) => [entry.draftKey, entry]),
+      );
+
+      for (const draft of batch) {
+        const latest = latestByKey.get(draft.draftKey);
+        if (latest === undefined) {
+          continue;
+        }
+        const result = resultsByOpId.get(draft.clientOpId);
+        if (result === undefined) {
+          continue;
+        }
+        if (latest.clientOpId !== draft.clientOpId) {
+          if (result.status !== "applied") {
+            continue;
+          }
+          const parsedServer =
+            result.serverRecord !== undefined
+              ? ServerNotePatchSchema.safeParse(result.serverRecord)
+              : null;
+          const server = parsedServer?.success ? parsedServer.data : undefined;
+          const resolvedId =
+            result.entityId ?? server?.id ?? draft.noteId ?? "";
+          const sameBase =
+            latest.baseSyncSeq === draft.baseSyncSeq &&
+            latest.baseUpdatedAt === draft.baseUpdatedAt;
+          const nextNoteId =
+            latest.noteId ?? (resolvedId.length > 0 ? resolvedId : null);
+          const nextBaseSyncSeq = sameBase
+            ? (server?.syncSeq ?? latest.baseSyncSeq)
+            : latest.baseSyncSeq;
+          const nextBaseUpdatedAt = sameBase
+            ? (server?.updatedAt ?? latest.baseUpdatedAt)
+            : latest.baseUpdatedAt;
+          await backend.putDraft({
+            ...latest,
+            noteId: nextNoteId,
+            ...(nextBaseSyncSeq !== undefined
+              ? { baseSyncSeq: nextBaseSyncSeq }
+              : {}),
+            ...(nextBaseUpdatedAt !== undefined
+              ? { baseUpdatedAt: nextBaseUpdatedAt }
+              : {}),
+          });
+          if (resolvedId.length > 0) {
+            appliedNotes.push({
+              draftKey: draft.draftKey,
+              noteId: resolvedId,
+              slug: server?.slug ?? draft.slug,
+              title: server?.title ?? draft.title,
+              bodyMarkdown: server?.bodyMarkdown ?? draft.bodyMarkdown,
+              ...(server?.syncSeq !== undefined
+                ? { syncSeq: server.syncSeq }
+                : {}),
+              ...(server?.updatedAt !== undefined
+                ? { updatedAt: server.updatedAt }
+                : {}),
+            });
+          }
+          flushedCount += 1;
+          continue;
+        }
+        switch (result.status) {
+          case "applied": {
+            await backend.deleteDraft(draft.draftKey);
+            const parsedServer =
+              result.serverRecord !== undefined
+                ? ServerNotePatchSchema.safeParse(result.serverRecord)
+                : null;
+            const server = parsedServer?.success
+              ? parsedServer.data
+              : undefined;
+            const resolvedId =
+              result.entityId ?? server?.id ?? draft.noteId ?? "";
+            if (resolvedId.length > 0) {
+              appliedNotes.push({
+                draftKey: draft.draftKey,
+                noteId: resolvedId,
+                slug: server?.slug ?? draft.slug,
+                title: server?.title ?? draft.title,
+                bodyMarkdown: server?.bodyMarkdown ?? draft.bodyMarkdown,
+                ...(server?.syncSeq !== undefined
+                  ? { syncSeq: server.syncSeq }
+                  : {}),
+                ...(server?.updatedAt !== undefined
+                  ? { updatedAt: server.updatedAt }
+                  : {}),
+              });
+            }
+            flushedCount += 1;
+            break;
+          }
+          case "conflict": {
+            await backend.putDraft({
+              ...draft,
+              status: "conflict",
+              errorMessage:
+                result.message ??
+                result.reason ??
+                "Note changed on the server.",
+            });
+            conflictCount += 1;
+            break;
+          }
+          case "rejected": {
+            await backend.putDraft({
+              ...draft,
+              status: "error",
+              errorMessage:
+                result.message ?? result.reason ?? "Note sync was rejected.",
+            });
+            errorCount += 1;
+            break;
+          }
+          default: {
+            const unhandled: never = result.status;
+            return unhandled;
+          }
+        }
+      }
+    }
+
+    return {
+      flushedCount,
+      conflictCount,
+      errorCount,
+      appliedNotes,
+    };
+  }
+
+  return {
+    readActiveSpaceId: () => backend.getMeta(ACTIVE_SPACE_KEY),
+    readActiveOwnerId: () => backend.getMeta(ACTIVE_OWNER_KEY),
+    ensureSpace,
+    async saveDraft(input) {
+      await ensureSpace(input.spaceId);
+      const clientOpId = input.clientOpId ?? createDraftOpId();
+      const draftKey = buildOfflineDraftKey({
+        draftKey: input.draftKey,
+        noteId: input.noteId,
+        slug: input.slug,
+        clientOpId,
+      });
+      const existingDrafts = await backend.getAllDrafts();
+      const occupiedSlugs = new Set<string>(input.extraOccupiedSlugs ?? []);
+      for (const existing of existingDrafts) {
+        if (existing.spaceId !== input.spaceId) continue;
+        if (existing.draftKey === draftKey) continue;
+        if (
+          input.noteId !== undefined &&
+          input.noteId !== null &&
+          existing.noteId === input.noteId
+        ) {
+          continue;
+        }
+        occupiedSlugs.add(existing.slug);
+      }
+      let resolvedSlug = input.slug;
+      if (occupiedSlugs.has(resolvedSlug)) {
+        if (input.autoAllocateSlug === false) {
+          throw new Error(
+            "A Note or offline draft with this slug already exists.",
+          );
+        }
+        resolvedSlug = allocateAvailableNoteSlug(resolvedSlug, occupiedSlugs);
+      }
+      const draft: OfflineNoteDraft = {
+        draftKey,
+        spaceId: input.spaceId,
+        clientOpId,
+        noteId: input.noteId ?? null,
+        title: input.title,
+        slug: resolvedSlug,
+        bodyMarkdown: input.bodyMarkdown,
+        ...(input.baseSyncSeq !== undefined
+          ? { baseSyncSeq: input.baseSyncSeq }
+          : {}),
+        ...(input.baseUpdatedAt !== undefined
+          ? { baseUpdatedAt: input.baseUpdatedAt }
+          : {}),
+        updatedAt: input.updatedAt ?? new Date().toISOString(),
+        status: "queued",
+      };
+      await backend.putDraft(draft);
+      return draft;
+    },
+    listDrafts,
+    async getDraft(spaceId, draftKeyOrNoteId) {
+      const drafts = await listDrafts(spaceId);
+      return (
+        drafts.find(
+          (draft) =>
+            draft.draftKey === draftKeyOrNoteId ||
+            draft.noteId === draftKeyOrNoteId ||
+            `note:${draftKeyOrNoteId}` === draft.draftKey,
+        ) ?? null
+      );
+    },
+    deleteDraft: (draftKey) => backend.deleteDraft(draftKey),
+    async clear() {
+      inFlightFlushes.clear();
+      await backend.clearAll();
+    },
+    flushDrafts(params) {
+      const existing = inFlightFlushes.get(params.spaceId);
+      if (existing !== undefined) {
+        return existing;
+      }
+      const pending = flushDraftsInternal(params).finally(() => {
+        inFlightFlushes.delete(params.spaceId);
+      });
+      inFlightFlushes.set(params.spaceId, pending);
+      return pending;
+    },
+  };
+}
+
+let defaultStore: OfflineStore | null = null;
+
+export function getOfflineStore(): OfflineStore {
+  defaultStore ??= createOfflineStore();
+  return defaultStore;
+}
+
+export function resetDefaultOfflineStoreForTests(
+  store: OfflineStore | null = null,
+): void {
+  defaultStore = store;
+}
+
+export function readOfflineStoreSpaceId(): Promise<string | null> {
+  return getOfflineStore().readActiveSpaceId();
+}
+
+export function readOfflineStoreOwnerId(): Promise<string | null> {
+  return getOfflineStore().readActiveOwnerId();
+}
+
+export function ensureOfflineSpace(
+  spaceId: string,
+  ownerId?: string | null,
+): Promise<EnsureOfflineSpaceResult> {
+  return getOfflineStore().ensureSpace(spaceId, ownerId);
+}
+
+export function isAuthRejectedError(error: unknown): boolean {
+  if (typeof error !== "object" || error === null || !("status" in error)) {
+    return false;
+  }
+  const status = error.status;
+  return status === 401 || status === 403;
+}
+
+async function readBrowserSessionIdentity(): Promise<BrowserSessionIdentity> {
+  if (typeof window === "undefined" || readSupabasePublicEnv() === null) {
+    return { kind: "not_configured" };
+  }
+  try {
+    const supabase = createBrowserSupabaseClient();
+    const {
+      data: { session },
+    } = await supabase.auth.getSession();
+    const userId = session?.user.id;
+    if (typeof userId !== "string" || userId.length === 0) {
+      return { kind: "signed_out" };
+    }
+    return { kind: "authenticated", userId };
+  } catch {
+    return { kind: "signed_out" };
+  }
+}
+
+export async function recoverAuthorizedOfflineSpaceId(params?: {
+  readonly error?: unknown;
+  readonly store?: OfflineStore | undefined;
+  readonly readSessionIdentity?:
+    (() => Promise<BrowserSessionIdentity>) | undefined;
+}): Promise<string | null> {
+  const store = params?.store ?? getOfflineStore();
+  if (isAuthRejectedError(params?.error)) {
+    await store.clear();
+    return null;
+  }
+  const session = await (
+    params?.readSessionIdentity ?? readBrowserSessionIdentity
+  )();
+  if (session.kind === "signed_out") {
+    await store.clear();
+    return null;
+  }
+  const cachedSpaceId = await store.readActiveSpaceId();
+  if (cachedSpaceId === null) {
+    return null;
+  }
+  if (session.kind === "authenticated") {
+    const cachedOwnerId = await store.readActiveOwnerId();
+    if (cachedOwnerId === null || cachedOwnerId !== session.userId) {
+      await store.clear();
+      return null;
+    }
+  }
+  return cachedSpaceId;
+}
+
+export function saveOfflineNoteDraft(
+  input: SaveOfflineNoteDraftInput,
+): Promise<OfflineNoteDraft> {
+  return getOfflineStore().saveDraft(input);
+}
+
+export function listOfflineNoteDrafts(
+  spaceId: string,
+): Promise<readonly OfflineNoteDraft[]> {
+  return getOfflineStore().listDrafts(spaceId);
+}
+
+export function getOfflineNoteDraft(
+  spaceId: string,
+  draftKeyOrNoteId: string,
+): Promise<OfflineNoteDraft | null> {
+  return getOfflineStore().getDraft(spaceId, draftKeyOrNoteId);
+}
+
+export function deleteOfflineNoteDraft(draftKey: string): Promise<void> {
+  return getOfflineStore().deleteDraft(draftKey);
+}
+
+export function clearOfflineStore(): Promise<void> {
+  return getOfflineStore().clear();
+}
+
+export function flushOfflineNoteDrafts(params: {
+  readonly spaceId: string;
+  readonly pushSyncOps: (ops: readonly SyncPushOpInput[]) => Promise<{
+    readonly results: readonly SyncPushNoteOpResult[];
+  }>;
+}): Promise<FlushOfflineNoteDraftsResult> {
+  return getOfflineStore().flushDrafts(params);
+}

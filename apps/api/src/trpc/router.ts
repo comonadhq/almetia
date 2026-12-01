@@ -18,7 +18,6 @@ import {
   documents,
   documentSnapshots,
   highlights,
-  notes,
   projectItems,
   projects,
   type SpaceDb,
@@ -46,10 +45,17 @@ import {
   DocumentProgressUpdateInputSchema,
   HighlightAnchorSchema,
   HighlightProvenanceSchema,
-  KnowledgeRelationSchema,
   LearningBulkPauseProjectInputSchema,
   LearningListEnrolmentsInputSchema,
   LearningSetEnrolmentInputSchema,
+  NoteBacklinksInputSchema,
+  NoteCreateInputSchema,
+  NoteDeleteInputSchema,
+  NoteGetInputSchema,
+  NoteLinkInputSchema,
+  NoteListInputSchema,
+  NoteSlugSchema,
+  NoteUpdateInputSchema,
   ProjectCreateInputSchema,
   ProjectIdInputSchema,
   ProjectItemsChangeInputSchema,
@@ -117,6 +123,15 @@ import {
   setLearningEnrolment,
   setProjectLearningPaused,
 } from "../services/learning";
+import {
+  createNote,
+  deleteNoteById,
+  getNoteById,
+  listNoteBacklinks,
+  listNotes,
+  type NoteOutcome,
+  updateNoteById,
+} from "../services/notes";
 import {
   addProjectItems,
   createProject,
@@ -552,29 +567,28 @@ async function runCapturedImport(input: {
 }
 
 const UpsertNoteInputSchema = z.strictObject({
+  noteId: z.uuid().optional(),
   title: z.string().min(1).max(300),
-  slug: z
-    .string()
-    .min(1)
-    .max(120)
-    .regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/),
+  slug: NoteSlugSchema,
   bodyMarkdown: z.string().max(200_000).default(""),
   idempotencyKey: z.string().trim().min(1).max(256).optional(),
-  links: z
-    .array(
-      z.strictObject({
-        toType: z.enum(["document", "highlight", "note"]),
-        toId: z.uuid(),
-        relation: KnowledgeRelationSchema.default("backlink"),
-      }),
-    )
-    .max(50)
-    .optional(),
+  links: z.array(NoteLinkInputSchema).max(50).optional(),
 });
 
-const ListNotesInputSchema = z.strictObject({
-  limit: z.coerce.number().int().min(1).max(100).default(50),
-});
+function unwrapNoteOutcome<T>(outcome: NoteOutcome<T>): T {
+  switch (outcome.kind) {
+    case "ok":
+      return outcome.value;
+    case "not_found":
+      throw new TRPCError({ code: "NOT_FOUND", message: outcome.message });
+    case "conflict":
+      throw new TRPCError({ code: "CONFLICT", message: outcome.message });
+    default: {
+      const exhaustive: never = outcome;
+      return exhaustive;
+    }
+  }
+}
 
 const DailyRecallInputSchema = z.strictObject({
   limit: z.coerce.number().int().min(1).max(50).default(15),
@@ -2680,7 +2694,7 @@ export const appRouter = createTRPCRouter({
           tool: "notes_upsert",
           title: "Create or update an Evergreen Note",
           description:
-            "Upserts an Evergreen Note by slug, indexes its Markdown for hybrid search, and saves knowledge links.",
+            "Upserts an Evergreen Note by noteId or slug, indexes its Markdown for hybrid search, and reconciles typed knowledge links.",
           readOnly: false,
         },
         scope: "brain:write",
@@ -2693,6 +2707,7 @@ export const appRouter = createTRPCRouter({
           spaceId: ctx.principal.spaceId,
         };
         const notePayload = {
+          ...(input.noteId !== undefined ? { noteId: input.noteId } : {}),
           title: input.title,
           slug: input.slug,
           bodyMarkdown: input.bodyMarkdown,
@@ -2747,15 +2762,9 @@ export const appRouter = createTRPCRouter({
           };
         }
 
-        let fenced: Awaited<
-          ReturnType<
-            typeof runFencedCaptureMutation<
-              Awaited<ReturnType<typeof upsertEvergreenNote>>
-            >
-          >
-        >;
+        let outcome: Awaited<ReturnType<typeof upsertEvergreenNote>>;
         try {
-          fenced = await runFencedCaptureMutation(ctx.spaceDb, actor, {
+          const fenced = await runFencedCaptureMutation(ctx.spaceDb, actor, {
             eventId: recorded.event.id,
             claimToken: recorded.claimToken,
             mutate: async (tx) => {
@@ -2764,14 +2773,27 @@ export const appRouter = createTRPCRouter({
                 ctx.principal.spaceId,
                 notePayload,
               );
-              return {
-                complete: true,
-                value: upserted,
-                resultNoteId: upserted.note.id,
-              };
+              if (upserted.kind === "ok") {
+                return {
+                  complete: true,
+                  value: upserted,
+                  resultNoteId: upserted.value.note.id,
+                };
+              }
+              return { complete: false, value: upserted };
             },
           });
-        } catch {
+          if (fenced.kind === "fenced_out") {
+            throw new TRPCError({
+              code: "CONFLICT",
+              message: "Capture Event claim is no longer active",
+            });
+          }
+          outcome = fenced.value;
+        } catch (error) {
+          if (error instanceof TRPCError) {
+            throw error;
+          }
           await transitionCaptureEvent(ctx.spaceDb, actor, {
             kind: "fail",
             eventId: recorded.event.id,
@@ -2784,16 +2806,42 @@ export const appRouter = createTRPCRouter({
             message: "Note upsert failed",
           });
         }
-        if (fenced.kind === "fenced_out") {
-          throw new TRPCError({
-            code: "CONFLICT",
-            message: "Capture Event claim is no longer active",
-          });
+
+        switch (outcome.kind) {
+          case "ok":
+            return {
+              ...outcome.value,
+              captureEventId: recorded.event.id,
+            };
+          case "not_found":
+            await transitionCaptureEvent(ctx.spaceDb, actor, {
+              kind: "fail",
+              eventId: recorded.event.id,
+              claimToken: recorded.claimToken,
+              errorCode: "target_not_found",
+              errorMessage: outcome.message,
+            });
+            throw new TRPCError({
+              code: "NOT_FOUND",
+              message: outcome.message,
+            });
+          case "conflict":
+            await transitionCaptureEvent(ctx.spaceDb, actor, {
+              kind: "fail",
+              eventId: recorded.event.id,
+              claimToken: recorded.claimToken,
+              errorCode: "slug_conflict",
+              errorMessage: outcome.message,
+            });
+            throw new TRPCError({
+              code: "CONFLICT",
+              message: outcome.message,
+            });
+          default: {
+            const exhaustive: never = outcome;
+            return exhaustive;
+          }
         }
-        return {
-          ...fenced.value,
-          captureEventId: recorded.event.id,
-        };
       }),
 
     list: scopedProcedure("brain:read")
@@ -2806,9 +2854,9 @@ export const appRouter = createTRPCRouter({
           readOnly: true,
         },
         scope: "brain:read",
-        inputSchema: ListNotesInputSchema,
+        inputSchema: NoteListInputSchema,
       })
-      .input(ListNotesInputSchema.default({ limit: 50 }))
+      .input(NoteListInputSchema.default({ limit: 50 }))
       .query(async ({ ctx, input }) => {
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const result = await runDomainEffect(
@@ -2816,24 +2864,10 @@ export const appRouter = createTRPCRouter({
             { userId: ctx.principal.userId, role: "authenticated" },
             (tx) =>
               Effect.promise(() =>
-                tx
-                  .select({
-                    id: notes.id,
-                    title: notes.title,
-                    slug: notes.slug,
-                    bodyMarkdown: notes.bodyMarkdown,
-                    createdAt: notes.createdAt,
-                    updatedAt: notes.updatedAt,
-                  })
-                  .from(notes)
-                  .where(
-                    and(
-                      eq(notes.spaceId, ctx.principal.spaceId),
-                      isNull(notes.deletedAt),
-                    ),
-                  )
-                  .orderBy(desc(notes.updatedAt))
-                  .limit(input.limit),
+                listNotes(tx, ctx.principal.spaceId, {
+                  query: input.query,
+                  limit: input.limit,
+                }),
               ),
           ),
           layer,
@@ -2844,13 +2878,182 @@ export const appRouter = createTRPCRouter({
             message: "Notes lookup failed",
           });
         }
-        return {
-          notes: result.value.map((row) => ({
-            ...row,
-            createdAt: row.createdAt.toISOString(),
-            updatedAt: row.updatedAt.toISOString(),
-          })),
-        };
+        return { notes: result.value };
+      }),
+
+    get: scopedProcedure("brain:read")
+      .meta({
+        rest: { method: "GET", path: "/notes/detail" },
+        mcp: {
+          tool: "notes_get",
+          title: "Get Evergreen Note Detail",
+          description:
+            "Loads one Evergreen Note with its resolved outgoing links and incoming backlinks.",
+          readOnly: true,
+        },
+        scope: "brain:read",
+        inputSchema: NoteGetInputSchema,
+      })
+      .input(NoteGetInputSchema)
+      .query(async ({ ctx, input }) => {
+        const layer = makeSpaceDbLayer(ctx.spaceDb);
+        const result = await runDomainEffect(
+          withSpaceTxEffect(
+            { userId: ctx.principal.userId, role: "authenticated" },
+            (tx) =>
+              Effect.promise(() =>
+                getNoteById(tx, ctx.principal.spaceId, input.id),
+              ),
+          ),
+          layer,
+        );
+        if (!result.ok) {
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Note detail lookup failed",
+          });
+        }
+        return unwrapNoteOutcome(result.value);
+      }),
+
+    create: scopedProcedure("brain:write")
+      .meta({
+        rest: { method: "POST", path: "/notes/create" },
+        mcp: {
+          tool: "notes_create",
+          title: "Create Evergreen Note",
+          description:
+            "Creates a new Evergreen Note in the active Space and reconciles canonical Markdown typed links.",
+          readOnly: false,
+        },
+        scope: "brain:write",
+        inputSchema: NoteCreateInputSchema,
+      })
+      .input(NoteCreateInputSchema)
+      .mutation(async ({ ctx, input }) => {
+        const layer = makeSpaceDbLayer(ctx.spaceDb);
+        const result = await runDomainEffect(
+          withSpaceTxEffect(
+            { userId: ctx.principal.userId, role: "authenticated" },
+            (tx) =>
+              Effect.promise(() =>
+                createNote(tx, ctx.principal.spaceId, input),
+              ),
+          ),
+          layer,
+        );
+        if (!result.ok) {
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Note creation failed",
+          });
+        }
+        return unwrapNoteOutcome(result.value);
+      }),
+
+    update: scopedProcedure("brain:write")
+      .meta({
+        rest: { method: "PATCH", path: "/notes" },
+        mcp: {
+          tool: "notes_update",
+          title: "Update Evergreen Note",
+          description:
+            "Updates an Evergreen Note by ID, re-indexes its Markdown chunk, and reconciles typed links.",
+          readOnly: false,
+        },
+        scope: "brain:write",
+        inputSchema: NoteUpdateInputSchema,
+      })
+      .input(NoteUpdateInputSchema)
+      .mutation(async ({ ctx, input }) => {
+        const layer = makeSpaceDbLayer(ctx.spaceDb);
+        const result = await runDomainEffect(
+          withSpaceTxEffect(
+            { userId: ctx.principal.userId, role: "authenticated" },
+            (tx) =>
+              Effect.promise(() =>
+                updateNoteById(tx, ctx.principal.spaceId, input),
+              ),
+          ),
+          layer,
+        );
+        if (!result.ok) {
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Note update failed",
+          });
+        }
+        return unwrapNoteOutcome(result.value);
+      }),
+
+    delete: scopedProcedure("brain:write")
+      .meta({
+        rest: { method: "DELETE", path: "/notes" },
+        mcp: {
+          tool: "notes_delete",
+          title: "Delete Evergreen Note",
+          description:
+            "Soft-deletes an Evergreen Note and cascades soft-deletes to its knowledge links, chunks, project items, and recall cards.",
+          readOnly: false,
+        },
+        scope: "brain:write",
+        inputSchema: NoteDeleteInputSchema,
+      })
+      .input(NoteDeleteInputSchema)
+      .mutation(async ({ ctx, input }) => {
+        const layer = makeSpaceDbLayer(ctx.spaceDb);
+        const result = await runDomainEffect(
+          withSpaceTxEffect(
+            { userId: ctx.principal.userId, role: "authenticated" },
+            (tx) =>
+              Effect.promise(() =>
+                deleteNoteById(tx, ctx.principal.spaceId, input.id),
+              ),
+          ),
+          layer,
+        );
+        if (!result.ok) {
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Note deletion failed",
+          });
+        }
+        return unwrapNoteOutcome(result.value);
+      }),
+
+    backlinks: scopedProcedure("brain:read")
+      .meta({
+        rest: { method: "GET", path: "/notes/backlinks" },
+        mcp: {
+          tool: "notes_backlinks",
+          title: "List Evergreen Note Backlinks",
+          description:
+            "Lists Evergreen Notes citing a Document, Highlight, or Evergreen Note with relation tags and excerpts.",
+          readOnly: true,
+        },
+        scope: "brain:read",
+        inputSchema: NoteBacklinksInputSchema,
+      })
+      .input(NoteBacklinksInputSchema)
+      .query(async ({ ctx, input }) => {
+        const layer = makeSpaceDbLayer(ctx.spaceDb);
+        const result = await runDomainEffect(
+          withSpaceTxEffect(
+            { userId: ctx.principal.userId, role: "authenticated" },
+            (tx) =>
+              Effect.promise(() =>
+                listNoteBacklinks(tx, ctx.principal.spaceId, input),
+              ),
+          ),
+          layer,
+        );
+        if (!result.ok) {
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Note backlinks lookup failed",
+          });
+        }
+        return unwrapNoteOutcome(result.value);
       }),
   }),
 

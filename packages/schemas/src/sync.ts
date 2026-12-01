@@ -8,6 +8,12 @@ import {
   StandaloneHighlightCreateInputSchema,
   StandaloneHighlightUpdateInputSchema,
 } from "./highlights";
+import {
+  NOTE_BODY_MAX_LENGTH,
+  NOTE_TITLE_MAX_LENGTH,
+  NoteLinkInputSchema,
+  NoteSlugSchema,
+} from "./notes";
 import { ProjectStatusSchema } from "./projects";
 import {
   LearningEnrolmentStatusSchema,
@@ -78,18 +84,6 @@ export type SyncPushOpKind = (typeof SYNC_PUSH_OP_KINDS)[number];
 const ClientOpIdSchema = z.string().trim().min(1).max(CLIENT_OP_ID_MAX_LENGTH);
 const BaseUpdatedAtSchema = z.iso.datetime({ offset: true }).optional();
 const BaseSyncSeqSchema = z.number().int().nonnegative().optional();
-
-const NoteSlugSchema = z
-  .string()
-  .min(1)
-  .max(120)
-  .regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/);
-
-const NoteLinkInputSchema = z.strictObject({
-  toType: z.enum(["document", "highlight", "note"]),
-  toId: z.uuid(),
-  relation: KnowledgeRelationSchema.default("backlink"),
-});
 
 export const ProjectCreateSyncOpSchema = z.strictObject({
   clientOpId: ClientOpIdSchema,
@@ -186,16 +180,22 @@ export const DocumentDeleteSyncOpSchema = z.strictObject({
   documentId: z.uuid(),
 });
 
-export const NoteUpsertSyncOpSchema = z.strictObject({
-  clientOpId: ClientOpIdSchema,
-  kind: z.literal("note.upsert"),
-  slug: NoteSlugSchema,
-  title: z.string().min(1).max(300),
-  bodyMarkdown: z.string().max(200_000).default(""),
-  links: z.array(NoteLinkInputSchema).max(50).optional(),
-  baseUpdatedAt: BaseUpdatedAtSchema,
-  baseSyncSeq: BaseSyncSeqSchema,
-});
+export const NoteUpsertSyncOpSchema = z
+  .strictObject({
+    clientOpId: ClientOpIdSchema,
+    kind: z.literal("note.upsert"),
+    noteId: z.uuid().optional(),
+    createOnly: z.boolean().optional(),
+    slug: NoteSlugSchema,
+    title: z.string().min(1).max(NOTE_TITLE_MAX_LENGTH),
+    bodyMarkdown: z.string().max(NOTE_BODY_MAX_LENGTH).default(""),
+    links: z.array(NoteLinkInputSchema).max(50).optional(),
+    baseUpdatedAt: BaseUpdatedAtSchema,
+    baseSyncSeq: BaseSyncSeqSchema,
+  })
+  .refine((op) => !(op.createOnly === true && op.noteId !== undefined), {
+    message: "createOnly cannot be combined with noteId",
+  });
 
 export const RecallReviewSyncOpSchema = z.strictObject({
   clientOpId: ClientOpIdSchema,

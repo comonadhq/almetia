@@ -129,6 +129,7 @@ describe("@almetia/desktop spaceGuard", () => {
       highlights: 0,
       recallCards: 0,
       notes: 0,
+      knowledgeLinks: 0,
       projects: 0,
       projectItems: 0,
       captureEvents: 0,
