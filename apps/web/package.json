@@ -9,7 +9,7 @@
     "lint": "bunx --no-install oxlint --deny-warnings . && bunx --no-install react-doctor . --blocking error --no-score --no-supply-chain --yes --no-respect-inline-disables",
     "start": "next start -p 3600",
     "test": "bun test src",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "bun check --no-script"
   },
   "dependencies": {
     "@almetia/ui": "workspace:*",

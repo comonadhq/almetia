@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "specs": ["formal/ci-bun-check-contract.md"],
+  "tests": ["tooling/ci-typecheck-parity.test.ts"],
+  "links": [
+    {
+      "criterion": "CI-TYPECHECK-CONFIG",
+      "controls": ["ci-bun-check-config"]
+    },
+    {
+      "criterion": "CI-TYPECHECK-PARITY",
+      "controls": ["ci-bun-check-positive-control"]
+    }
+  ],
+  "exemptions": []
+}

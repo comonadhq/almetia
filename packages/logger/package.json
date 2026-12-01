@@ -9,7 +9,7 @@
   "scripts": {
     "lint": "bunx --no-install oxlint --deny-warnings .",
     "test": "bun test",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "bun check --no-script"
   },
   "devDependencies": {
     "@almetia/tsconfig": "workspace:*",

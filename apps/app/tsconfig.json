@@ -1,10 +1,15 @@
 {
   "extends": "@almetia/tsconfig/react.json",
   "compilerOptions": {
-    "plugins": [{ "name": "next" }],
+    "plugins": [
+      {
+        "name": "next"
+      }
+    ],
     "paths": {
       "@/*": ["./src/*"]
-    }
+    },
+    "types": ["bun"]
   },
   "include": [
     "next-env.d.ts",
