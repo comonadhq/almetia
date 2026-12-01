@@ -150,4 +150,21 @@ describe("@almetia/mobile native SwiftUI Share Extension plugin and sources", ()
     expect(swiftView).toContain(".utf16.count");
     expect(swiftView).toContain("truncateUtf16(");
   });
+
+  test("keeps ShareViewController Objective-C runtime class name module-qualified to match NSExtensionPrincipalClass", () => {
+    const infoPlist = fs.readFileSync(
+      path.join(EXTENSION_DIR, "Info.plist"),
+      "utf8",
+    );
+    const swiftController = fs.readFileSync(
+      path.join(EXTENSION_DIR, "ShareViewController.swift"),
+      "utf8",
+    );
+
+    expect(infoPlist).toContain("$(PRODUCT_MODULE_NAME).ShareViewController");
+    expect(swiftController).not.toContain("@objc(ShareViewController)");
+    expect(swiftController).toContain(
+      "final class ShareViewController: UIViewController",
+    );
+  });
 });

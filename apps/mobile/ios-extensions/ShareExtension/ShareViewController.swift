@@ -3,7 +3,6 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-@objc(ShareViewController)
 final class ShareViewController: UIViewController {
   private var hostingController: UIHostingController<ShareExtensionView>?
 
