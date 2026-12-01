@@ -7,6 +7,8 @@ import {
   type CaptureEventState,
   CaptureEventSummarySchema,
   type CaptureProvider,
+  type ClientEventId,
+  ClientEventIdSchema,
   type GhostreaderResponse,
   GhostreaderResponseSchema,
   type HighlightAnchor,
@@ -17,6 +19,12 @@ import {
   HighlightProvenanceSchema,
   type ItemSubject,
   type KnowledgeEntityType,
+  type LearningBulkPauseProjectInput,
+  type LearningEnrolmentStatus,
+  LearningEnrolmentStatusSchema,
+  type LearningListEnrolmentsInput,
+  type LearningSetEnrolmentInput,
+  LearningSubjectSchema,
   type NoteBacklinkDto,
   NoteBacklinkDtoSchema,
   type NoteLinkInput,
@@ -26,6 +34,9 @@ import {
   ProjectIdSchema,
   type ProjectStatus,
   ProjectStatusSchema,
+  RecallModeSchema,
+  type ReviewEventInput,
+  ReviewEventOutcomeSchema,
   type ReviewRating,
   SYNC_PUSH_OP_KINDS,
   type SyncPushOpInput,
@@ -163,6 +174,7 @@ export const ProjectSummarySchema = z.object({
   name: z.string(),
   descriptionMarkdown: z.string(),
   status: ProjectStatusSchema,
+  learningPaused: z.boolean().optional().default(false),
   documentCount: z.number().int().nonnegative(),
   highlightCount: z.number().int().nonnegative(),
   noteCount: z.number().int().nonnegative(),
@@ -664,12 +676,17 @@ export function mapTrpcError(error: unknown): ApiClientError {
     }
     const parsedData = TrpcErrorDataSchema.safeParse(error.data);
     const parsedMeta = TrpcErrorMetaSchema.safeParse(error.meta);
+    const hasHttpStatus =
+      (parsedData.success && parsedData.data.httpStatus !== undefined) ||
+      (parsedMeta.success && parsedMeta.data.response !== undefined);
     const status =
       parsedData.success && parsedData.data.httpStatus !== undefined
         ? parsedData.data.httpStatus
         : parsedMeta.success && parsedMeta.data.response !== undefined
           ? parsedMeta.data.response.status
-          : 500;
+          : !hasHttpStatus && error.cause instanceof TypeError
+            ? 0
+            : 500;
     const message =
       error.message.length > 0 ? error.message : `HTTP ${String(status)}`;
     const reason = parsedData.success ? parsedData.data.reason : undefined;
@@ -681,10 +698,23 @@ export function mapTrpcError(error: unknown): ApiClientError {
       existingHighlightId,
     });
   }
+  if (error instanceof TypeError) {
+    return new ApiClientError(0, error.message);
+  }
   if (error instanceof Error) {
     return new ApiClientError(500, error.message);
   }
   return new ApiClientError(500, "API request failed");
+}
+
+export function isOfflineNetworkFailure(error: unknown): boolean {
+  if (typeof navigator !== "undefined" && navigator.onLine === false) {
+    return true;
+  }
+  if (error instanceof ApiClientError) {
+    return error.status === 0 || error.status >= 502;
+  }
+  return error instanceof TypeError;
 }
 
 async function runTrpc<T>(
@@ -1596,5 +1626,207 @@ export function discardCapture(
   return runTrpc(
     () => client.trpc.captures.discard.mutate({ id }),
     CaptureDiscardResponseSchema,
+  );
+}
+
+export const LearningEnrolmentSchema = z.object({
+  id: z.string(),
+  spaceId: z.string(),
+  highlightId: z.string().nullable(),
+  noteId: z.string().nullable(),
+  status: LearningEnrolmentStatusSchema,
+  enrolledAt: z.string(),
+  syncSeq: z.number().int().nonnegative(),
+  syncXid: z.number().int().nonnegative(),
+  updatedAt: z.string(),
+});
+export type LearningEnrolment = z.infer<typeof LearningEnrolmentSchema>;
+
+export const LearningEnrolmentMutationResponseSchema = z.object({
+  enrolment: LearningEnrolmentSchema,
+});
+export type LearningEnrolmentMutationResponse = z.infer<
+  typeof LearningEnrolmentMutationResponseSchema
+>;
+
+export const LearningEnrolmentListResponseSchema = z.object({
+  enrolments: z.array(LearningEnrolmentSchema),
+});
+export type LearningEnrolmentListResponse = z.infer<
+  typeof LearningEnrolmentListResponseSchema
+>;
+
+export const LearningBulkPauseResultSchema = z.object({
+  projectId: z.string(),
+  status: LearningEnrolmentStatusSchema,
+  updatedCount: z.number().int().nonnegative(),
+  enrolmentIds: z.array(z.string()),
+});
+export type LearningBulkPauseResult = z.infer<
+  typeof LearningBulkPauseResultSchema
+>;
+
+export const DailyReviewRecallItemSchema = z.object({
+  cardId: z.string(),
+  subject: LearningSubjectSchema,
+  mode: RecallModeSchema,
+  front: z.string(),
+  back: z.string().nullable(),
+  dueAt: z.string(),
+  stability: z.number(),
+  difficulty: z.number(),
+  elapsedDays: z.number().int().nonnegative(),
+  scheduledDays: z.number().int().nonnegative(),
+  reps: z.number().int().nonnegative(),
+  lapses: z.number().int().nonnegative(),
+  state: z.number().int().min(0).max(3),
+  lastReviewAt: z.string().nullable(),
+  documentId: z.string().nullable(),
+  documentTitle: z.string().nullable(),
+  documentAuthor: z.string().nullable(),
+  noteTitle: z.string().nullable(),
+});
+export type DailyReviewRecallItem = z.infer<typeof DailyReviewRecallItemSchema>;
+
+export const DailyReviewRediscoverItemSchema = z.object({
+  subject: LearningSubjectSchema,
+  text: z.string(),
+  note: z.string().nullable(),
+  title: z.string().nullable(),
+  author: z.string().nullable(),
+  documentId: z.string().nullable(),
+  isFavorite: z.boolean(),
+  lastSeenAt: z.string().nullable(),
+  createdAt: z.string(),
+});
+export type DailyReviewRediscoverItem = z.infer<
+  typeof DailyReviewRediscoverItemSchema
+>;
+
+export const DailyReviewReflectItemSchema = z.object({
+  subject: LearningSubjectSchema,
+  text: z.string(),
+  note: z.string().nullable(),
+  title: z.string().nullable(),
+  author: z.string().nullable(),
+  documentId: z.string().nullable(),
+  lastReflectedAt: z.string().nullable(),
+  createdAt: z.string(),
+});
+export type DailyReviewReflectItem = z.infer<
+  typeof DailyReviewReflectItemSchema
+>;
+
+export const DailyReviewPlanSchema = z.object({
+  projectId: z.string().nullable(),
+  projectPaused: z.boolean(),
+  seed: z.number().int(),
+  totalDueRecall: z.number().int().nonnegative(),
+  recall: z.array(DailyReviewRecallItemSchema),
+  rediscover: z.array(DailyReviewRediscoverItemSchema),
+  reflect: z.array(DailyReviewReflectItemSchema),
+});
+export type DailyReviewPlan = z.infer<typeof DailyReviewPlanSchema>;
+
+export const RecordReviewEventsResponseSchema = z.object({
+  outcomes: z.array(ReviewEventOutcomeSchema),
+});
+export type RecordReviewEventsResponse = z.infer<
+  typeof RecordReviewEventsResponseSchema
+>;
+
+export function createClientEventId(): ClientEventId {
+  return ClientEventIdSchema.parse(globalThis.crypto.randomUUID());
+}
+
+export function getDailyReview(
+  client: AlmetiaApiClient,
+  input?: {
+    readonly projectId?: string | undefined;
+    readonly recallLimit?: number | undefined;
+    readonly rediscoverLimit?: number | undefined;
+    readonly reflectLimit?: number | undefined;
+    readonly seed?: number | undefined;
+  },
+): Promise<DailyReviewPlan> {
+  return runTrpc(
+    () =>
+      client.trpc.review.daily.query({
+        ...(input?.projectId !== undefined
+          ? { projectId: input.projectId }
+          : {}),
+        recallLimit: input?.recallLimit ?? 10,
+        rediscoverLimit: input?.rediscoverLimit ?? 10,
+        reflectLimit: input?.reflectLimit ?? 3,
+        ...(input?.seed !== undefined ? { seed: input.seed } : {}),
+      }),
+    DailyReviewPlanSchema,
+  );
+}
+
+export function recordReviewEvents(
+  client: AlmetiaApiClient,
+  events: readonly ReviewEventInput[],
+): Promise<RecordReviewEventsResponse> {
+  return runTrpc(
+    () => client.trpc.review.recordEvents.mutate({ events: [...events] }),
+    RecordReviewEventsResponseSchema,
+  );
+}
+
+export function setLearningEnrolment(
+  client: AlmetiaApiClient,
+  input: LearningSetEnrolmentInput,
+): Promise<LearningEnrolmentMutationResponse> {
+  return runTrpc(
+    () => client.trpc.learning.setEnrolment.mutate(input),
+    LearningEnrolmentMutationResponseSchema,
+  );
+}
+
+export function listLearningEnrolments(
+  client: AlmetiaApiClient,
+  input?: {
+    readonly status?: LearningEnrolmentStatus | undefined;
+    readonly projectId?: string | undefined;
+    readonly limit?: number | undefined;
+  },
+): Promise<LearningEnrolmentListResponse> {
+  const payload: LearningListEnrolmentsInput = {
+    ...(input?.status !== undefined ? { status: input.status } : {}),
+    ...(input?.projectId !== undefined ? { projectId: input.projectId } : {}),
+    limit: input?.limit ?? 200,
+  };
+  return runTrpc(
+    () => client.trpc.learning.listEnrolments.query(payload),
+    LearningEnrolmentListResponseSchema,
+  );
+}
+
+export function bulkPauseProjectLearning(
+  client: AlmetiaApiClient,
+  input: LearningBulkPauseProjectInput,
+): Promise<LearningBulkPauseResult> {
+  return runTrpc(
+    () => client.trpc.learning.bulkPauseProject.mutate(input),
+    LearningBulkPauseResultSchema,
+  );
+}
+
+export function setProjectLearningPaused(
+  client: AlmetiaApiClient,
+  input: {
+    readonly projectId: string;
+    readonly learningPaused: boolean;
+  },
+): Promise<ProjectMutationResponse> {
+  const projectId = ProjectIdSchema.parse(input.projectId);
+  return runTrpc(
+    () =>
+      client.trpc.projects.setLearningPaused.mutate({
+        projectId,
+        learningPaused: input.learningPaused,
+      }),
+    ProjectMutationResponseSchema,
   );
 }

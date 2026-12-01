@@ -2,17 +2,22 @@
 
 import {
   allocateAvailableNoteSlug,
+  type ReviewEventInput,
+  ReviewEventInputSchema,
   SYNC_PUSH_MAX_BATCH_SIZE,
   type SyncPushOpInput,
 } from "@almetia/schemas";
 import { z } from "zod";
+import { type DailyReviewPlan, DailyReviewPlanSchema } from "./api";
 import { createBrowserSupabaseClient } from "./supabase/browser";
 import { readSupabasePublicEnv } from "./supabase/env";
 
 const OFFLINE_DB_NAME = "almetia-offline-v1";
-const OFFLINE_DB_VERSION = 1;
+const OFFLINE_DB_VERSION = 2;
 const META_STORE = "meta";
 const DRAFTS_STORE = "note_drafts";
+const REVIEW_EVENTS_STORE = "review_events";
+const REVIEW_CACHE_STORE = "review_cache";
 const ACTIVE_SPACE_KEY = "active_space_id";
 const ACTIVE_OWNER_KEY = "active_owner_id";
 const FALLBACK_STORAGE_KEY = "almetia:offline-store:v1";
@@ -42,6 +47,25 @@ export const OfflineNoteDraftSchema = z.object({
 });
 export type OfflineNoteDraft = z.infer<typeof OfflineNoteDraftSchema>;
 
+export const OfflineReviewEventSchema = z.object({
+  clientEventId: z.uuid(),
+  spaceId: z.string().min(1),
+  event: ReviewEventInputSchema,
+  createdAt: z.string().min(1),
+  status: OfflineNoteDraftStatusSchema,
+  errorMessage: z.string().optional(),
+});
+export type OfflineReviewEvent = z.infer<typeof OfflineReviewEventSchema>;
+
+export const CachedDailyReviewSchema = z.object({
+  cacheKey: z.string().min(1),
+  spaceId: z.string().min(1),
+  projectId: z.string().nullable(),
+  plan: DailyReviewPlanSchema,
+  cachedAt: z.string().min(1),
+});
+export type CachedDailyReview = z.infer<typeof CachedDailyReviewSchema>;
+
 const MetaRecordSchema = z.object({
   key: z.string(),
   value: z.string(),
@@ -51,6 +75,8 @@ const FallbackStateSchema = z.object({
   activeSpaceId: z.string().nullable(),
   activeOwnerId: z.string().nullable().optional().default(null),
   drafts: z.array(OfflineNoteDraftSchema),
+  reviewEvents: z.array(OfflineReviewEventSchema).optional().default([]),
+  reviewCaches: z.array(CachedDailyReviewSchema).optional().default([]),
 });
 
 export interface SaveOfflineNoteDraftInput {
@@ -100,6 +126,24 @@ export interface FlushOfflineNoteDraftsResult {
   readonly appliedNotes: readonly AppliedOfflineNote[];
 }
 
+export interface FlushOfflineReviewQueueResult {
+  readonly flushedCount: number;
+  readonly conflictCount: number;
+  readonly errorCount: number;
+  readonly appliedEventIds: readonly string[];
+}
+
+export interface FlushAllOfflineQueuesResult {
+  readonly notes: FlushOfflineNoteDraftsResult;
+  readonly reviews: FlushOfflineReviewQueueResult;
+}
+
+export interface EnqueueOfflineReviewEventInput {
+  readonly spaceId: string;
+  readonly event: ReviewEventInput;
+  readonly createdAt?: string | undefined;
+}
+
 export type BrowserSessionIdentity =
   | { readonly kind: "not_configured" }
   | { readonly kind: "signed_out" }
@@ -123,6 +167,23 @@ export interface OfflineStore {
     draftKeyOrNoteId: string,
   ) => Promise<OfflineNoteDraft | null>;
   readonly deleteDraft: (draftKey: string) => Promise<void>;
+  readonly enqueueReviewEvent: (
+    input: EnqueueOfflineReviewEventInput,
+  ) => Promise<OfflineReviewEvent>;
+  readonly listReviewEvents: (
+    spaceId: string,
+  ) => Promise<readonly OfflineReviewEvent[]>;
+  readonly deleteReviewEvent: (clientEventId: string) => Promise<void>;
+  readonly cacheDailyReview: (params: {
+    readonly spaceId: string;
+    readonly projectId?: string | null | undefined;
+    readonly plan: DailyReviewPlan;
+    readonly cachedAt?: string | undefined;
+  }) => Promise<CachedDailyReview>;
+  readonly readCachedDailyReview: (params: {
+    readonly spaceId: string;
+    readonly projectId?: string | null | undefined;
+  }) => Promise<CachedDailyReview | null>;
   readonly clear: () => Promise<void>;
   readonly flushDrafts: (params: {
     readonly spaceId: string;
@@ -130,6 +191,12 @@ export interface OfflineStore {
       readonly results: readonly SyncPushNoteOpResult[];
     }>;
   }) => Promise<FlushOfflineNoteDraftsResult>;
+  readonly flushReviewEvents: (params: {
+    readonly spaceId: string;
+    readonly pushSyncOps: (ops: readonly SyncPushOpInput[]) => Promise<{
+      readonly results: readonly SyncPushNoteOpResult[];
+    }>;
+  }) => Promise<FlushOfflineReviewQueueResult>;
 }
 
 interface OfflineStoreBackend {
@@ -138,7 +205,19 @@ interface OfflineStoreBackend {
   readonly getAllDrafts: () => Promise<readonly OfflineNoteDraft[]>;
   readonly putDraft: (draft: OfflineNoteDraft) => Promise<void>;
   readonly deleteDraft: (draftKey: string) => Promise<void>;
+  readonly getAllReviewEvents: () => Promise<readonly OfflineReviewEvent[]>;
+  readonly putReviewEvent: (entry: OfflineReviewEvent) => Promise<void>;
+  readonly deleteReviewEvent: (clientEventId: string) => Promise<void>;
+  readonly getAllReviewCaches: () => Promise<readonly CachedDailyReview[]>;
+  readonly putReviewCache: (entry: CachedDailyReview) => Promise<void>;
   readonly clearAll: () => Promise<void>;
+}
+
+export function buildReviewCacheKey(
+  spaceId: string,
+  projectId?: string | null | undefined,
+): string {
+  return `${spaceId}:${projectId !== undefined && projectId !== null && projectId.length > 0 ? projectId : "all"}`;
 }
 
 function createDraftOpId(): string {
@@ -202,6 +281,14 @@ function createIndexedDbBackend(factory: IDBFactory): OfflineStoreBackend {
         if (!db.objectStoreNames.contains(DRAFTS_STORE)) {
           db.createObjectStore(DRAFTS_STORE, { keyPath: "draftKey" });
         }
+        if (!db.objectStoreNames.contains(REVIEW_EVENTS_STORE)) {
+          db.createObjectStore(REVIEW_EVENTS_STORE, {
+            keyPath: "clientEventId",
+          });
+        }
+        if (!db.objectStoreNames.contains(REVIEW_CACHE_STORE)) {
+          db.createObjectStore(REVIEW_CACHE_STORE, { keyPath: "cacheKey" });
+        }
       };
       request.onsuccess = () => resolve(request.result);
       request.onerror = () => {
@@ -258,26 +345,93 @@ function createIndexedDbBackend(factory: IDBFactory): OfflineStoreBackend {
       tx.objectStore(DRAFTS_STORE).delete(draftKey);
       await idbTransactionComplete(tx);
     },
+    async getAllReviewEvents() {
+      const db = await openDb();
+      const tx = db.transaction(REVIEW_EVENTS_STORE, "readonly");
+      const rows: unknown = await idbRequestToPromise(
+        tx.objectStore(REVIEW_EVENTS_STORE).getAll(),
+      );
+      await idbTransactionComplete(tx);
+      if (!Array.isArray(rows)) return [];
+      const parsed: OfflineReviewEvent[] = [];
+      for (const row of rows) {
+        const result = OfflineReviewEventSchema.safeParse(row);
+        if (result.success) {
+          parsed.push(result.data);
+        }
+      }
+      return parsed;
+    },
+    async putReviewEvent(entry) {
+      const db = await openDb();
+      const tx = db.transaction(REVIEW_EVENTS_STORE, "readwrite");
+      tx.objectStore(REVIEW_EVENTS_STORE).put(entry);
+      await idbTransactionComplete(tx);
+    },
+    async deleteReviewEvent(clientEventId) {
+      const db = await openDb();
+      const tx = db.transaction(REVIEW_EVENTS_STORE, "readwrite");
+      tx.objectStore(REVIEW_EVENTS_STORE).delete(clientEventId);
+      await idbTransactionComplete(tx);
+    },
+    async getAllReviewCaches() {
+      const db = await openDb();
+      const tx = db.transaction(REVIEW_CACHE_STORE, "readonly");
+      const rows: unknown = await idbRequestToPromise(
+        tx.objectStore(REVIEW_CACHE_STORE).getAll(),
+      );
+      await idbTransactionComplete(tx);
+      if (!Array.isArray(rows)) return [];
+      const parsed: CachedDailyReview[] = [];
+      for (const row of rows) {
+        const result = CachedDailyReviewSchema.safeParse(row);
+        if (result.success) {
+          parsed.push(result.data);
+        }
+      }
+      return parsed;
+    },
+    async putReviewCache(entry) {
+      const db = await openDb();
+      const tx = db.transaction(REVIEW_CACHE_STORE, "readwrite");
+      tx.objectStore(REVIEW_CACHE_STORE).put(entry);
+      await idbTransactionComplete(tx);
+    },
     async clearAll() {
       const db = await openDb();
-      const tx = db.transaction([META_STORE, DRAFTS_STORE], "readwrite");
+      const tx = db.transaction(
+        [META_STORE, DRAFTS_STORE, REVIEW_EVENTS_STORE, REVIEW_CACHE_STORE],
+        "readwrite",
+      );
       tx.objectStore(META_STORE).clear();
       tx.objectStore(DRAFTS_STORE).clear();
+      tx.objectStore(REVIEW_EVENTS_STORE).clear();
+      tx.objectStore(REVIEW_CACHE_STORE).clear();
       await idbTransactionComplete(tx);
     },
   };
 }
 
-function readLocalStorageFallback(): {
+interface FallbackStoreState {
   activeSpaceId: string | null;
   activeOwnerId: string | null;
   drafts: Map<string, OfflineNoteDraft>;
-} {
-  const empty = {
+  reviewEvents: Map<string, OfflineReviewEvent>;
+  reviewCaches: Map<string, CachedDailyReview>;
+}
+
+function emptyFallbackState(): FallbackStoreState {
+  return {
     activeSpaceId: null,
     activeOwnerId: null,
     drafts: new Map<string, OfflineNoteDraft>(),
+    reviewEvents: new Map<string, OfflineReviewEvent>(),
+    reviewCaches: new Map<string, CachedDailyReview>(),
   };
+}
+
+function readLocalStorageFallback(): FallbackStoreState {
+  const empty = emptyFallbackState();
   if (typeof globalThis.localStorage === "undefined") {
     return empty;
   }
@@ -292,17 +446,19 @@ function readLocalStorageFallback(): {
       drafts: new Map(
         parsed.data.drafts.map((draft) => [draft.draftKey, draft]),
       ),
+      reviewEvents: new Map(
+        parsed.data.reviewEvents.map((entry) => [entry.clientEventId, entry]),
+      ),
+      reviewCaches: new Map(
+        parsed.data.reviewCaches.map((entry) => [entry.cacheKey, entry]),
+      ),
     };
   } catch {
     return empty;
   }
 }
 
-function writeLocalStorageFallback(state: {
-  readonly activeSpaceId: string | null;
-  readonly activeOwnerId: string | null;
-  readonly drafts: ReadonlyMap<string, OfflineNoteDraft>;
-}): void {
+function writeLocalStorageFallback(state: FallbackStoreState): void {
   if (typeof globalThis.localStorage === "undefined") {
     return;
   }
@@ -313,6 +469,8 @@ function writeLocalStorageFallback(state: {
         activeSpaceId: state.activeSpaceId,
         activeOwnerId: state.activeOwnerId,
         drafts: Array.from(state.drafts.values()),
+        reviewEvents: Array.from(state.reviewEvents.values()),
+        reviewCaches: Array.from(state.reviewCaches.values()),
       }),
     );
   } catch (err) {
@@ -321,36 +479,24 @@ function writeLocalStorageFallback(state: {
         ? ` (${err.message})`
         : "";
     throw new Error(
-      `Could not save offline Note draft to browser storage${detail}.`,
+      `Could not save offline data to browser storage${detail}.`,
       { cause: err },
     );
   }
 }
 
 function createStorageFallbackBackend(): OfflineStoreBackend {
-  let memoryFallback: {
-    activeSpaceId: string | null;
-    activeOwnerId: string | null;
-    drafts: Map<string, OfflineNoteDraft>;
-  } | null = null;
+  let memoryFallback: FallbackStoreState | null = null;
 
-  function loadState() {
+  function loadState(): FallbackStoreState {
     if (typeof globalThis.localStorage !== "undefined") {
       return readLocalStorageFallback();
     }
-    memoryFallback ??= {
-      activeSpaceId: null,
-      activeOwnerId: null,
-      drafts: new Map<string, OfflineNoteDraft>(),
-    };
+    memoryFallback ??= emptyFallbackState();
     return memoryFallback;
   }
 
-  function persistState(state: {
-    activeSpaceId: string | null;
-    activeOwnerId: string | null;
-    drafts: Map<string, OfflineNoteDraft>;
-  }) {
+  function persistState(state: FallbackStoreState) {
     if (typeof globalThis.localStorage !== "undefined") {
       writeLocalStorageFallback(state);
     } else {
@@ -388,12 +534,29 @@ function createStorageFallbackBackend(): OfflineStoreBackend {
       state.drafts.delete(draftKey);
       persistState(state);
     },
+    async getAllReviewEvents() {
+      return Array.from(loadState().reviewEvents.values());
+    },
+    async putReviewEvent(entry) {
+      const state = loadState();
+      state.reviewEvents.set(entry.clientEventId, entry);
+      persistState(state);
+    },
+    async deleteReviewEvent(clientEventId) {
+      const state = loadState();
+      state.reviewEvents.delete(clientEventId);
+      persistState(state);
+    },
+    async getAllReviewCaches() {
+      return Array.from(loadState().reviewCaches.values());
+    },
+    async putReviewCache(entry) {
+      const state = loadState();
+      state.reviewCaches.set(entry.cacheKey, entry);
+      persistState(state);
+    },
     async clearAll() {
-      const cleared = {
-        activeSpaceId: null,
-        activeOwnerId: null,
-        drafts: new Map<string, OfflineNoteDraft>(),
-      };
+      const cleared = emptyFallbackState();
       if (typeof globalThis.localStorage !== "undefined") {
         try {
           globalThis.localStorage.removeItem(FALLBACK_STORAGE_KEY);
@@ -447,6 +610,10 @@ export function createOfflineStore(options?: {
     string,
     Promise<FlushOfflineNoteDraftsResult>
   >();
+  const inFlightReviewFlushes = new Map<
+    string,
+    Promise<FlushOfflineReviewQueueResult>
+  >();
 
   async function ensureSpace(
     spaceId: string,
@@ -456,8 +623,10 @@ export function createOfflineStore(options?: {
       ownerId !== undefined && ownerId !== null && ownerId.length > 0
         ? ownerId
         : null;
-    const previousSpaceId = await backend.getMeta(ACTIVE_SPACE_KEY);
-    const previousOwnerId = await backend.getMeta(ACTIVE_OWNER_KEY);
+    const [previousSpaceId, previousOwnerId] = await Promise.all([
+      backend.getMeta(ACTIVE_SPACE_KEY),
+      backend.getMeta(ACTIVE_OWNER_KEY),
+    ]);
     if (previousSpaceId !== null && previousSpaceId !== spaceId) {
       await backend.clearAll();
       await backend.setMeta(ACTIVE_SPACE_KEY, spaceId);
@@ -477,10 +646,16 @@ export function createOfflineStore(options?: {
       return { spaceId, wiped: true, previousSpaceId };
     }
     if (previousSpaceId === null) {
-      const existingDrafts = await backend.getAllDrafts();
-      const hasForeign = existingDrafts.some(
-        (draft) => draft.spaceId !== spaceId,
-      );
+      const [existingDrafts, existingReviews, existingCaches] =
+        await Promise.all([
+          backend.getAllDrafts(),
+          backend.getAllReviewEvents(),
+          backend.getAllReviewCaches(),
+        ]);
+      const hasForeign =
+        existingDrafts.some((draft) => draft.spaceId !== spaceId) ||
+        existingReviews.some((entry) => entry.spaceId !== spaceId) ||
+        existingCaches.some((entry) => entry.spaceId !== spaceId);
       if (hasForeign) {
         await backend.clearAll();
         await backend.setMeta(ACTIVE_SPACE_KEY, spaceId);
@@ -495,6 +670,121 @@ export function createOfflineStore(options?: {
       await backend.setMeta(ACTIVE_OWNER_KEY, normalizedOwnerId);
     }
     return { spaceId, wiped: false, previousSpaceId };
+  }
+
+  function sortReviewEventsChronologically(
+    entries: readonly OfflineReviewEvent[],
+  ): readonly OfflineReviewEvent[] {
+    return [...entries].sort((left, right) => {
+      const cmp = left.createdAt.localeCompare(right.createdAt);
+      if (cmp !== 0) return cmp;
+      return left.clientEventId.localeCompare(right.clientEventId);
+    });
+  }
+
+  async function listReviewEvents(
+    spaceId: string,
+  ): Promise<readonly OfflineReviewEvent[]> {
+    await ensureSpace(spaceId);
+    const all = await backend.getAllReviewEvents();
+    return sortReviewEventsChronologically(
+      all.filter((entry) => entry.spaceId === spaceId),
+    );
+  }
+
+  async function flushReviewEventsInternal(params: {
+    readonly spaceId: string;
+    readonly pushSyncOps: (ops: readonly SyncPushOpInput[]) => Promise<{
+      readonly results: readonly SyncPushNoteOpResult[];
+    }>;
+  }): Promise<FlushOfflineReviewQueueResult> {
+    await ensureSpace(params.spaceId);
+    const all = await backend.getAllReviewEvents();
+    const queued = sortReviewEventsChronologically(
+      all.filter(
+        (entry) =>
+          entry.spaceId === params.spaceId && entry.status === "queued",
+      ),
+    );
+    if (queued.length === 0) {
+      return {
+        flushedCount: 0,
+        conflictCount: 0,
+        errorCount: 0,
+        appliedEventIds: [],
+      };
+    }
+
+    let flushedCount = 0;
+    let conflictCount = 0;
+    let errorCount = 0;
+    const appliedEventIds: string[] = [];
+
+    for (
+      let offset = 0;
+      offset < queued.length;
+      offset += SYNC_PUSH_MAX_BATCH_SIZE
+    ) {
+      if ((await backend.getMeta(ACTIVE_SPACE_KEY)) !== params.spaceId) {
+        break;
+      }
+      const batch = queued.slice(offset, offset + SYNC_PUSH_MAX_BATCH_SIZE);
+      const ops: SyncPushOpInput[] = batch.map((entry) => ({
+        clientOpId: entry.clientEventId,
+        kind: "review.event.record",
+        event: entry.event,
+      }));
+      const response = await params.pushSyncOps(ops);
+      if ((await backend.getMeta(ACTIVE_SPACE_KEY)) !== params.spaceId) {
+        break;
+      }
+      const resultsByOpId = new Map(
+        response.results.map((result) => [result.clientOpId, result]),
+      );
+      for (const entry of batch) {
+        const result = resultsByOpId.get(entry.clientEventId);
+        if (result === undefined) {
+          continue;
+        }
+        switch (result.status) {
+          case "applied":
+            await backend.deleteReviewEvent(entry.clientEventId);
+            appliedEventIds.push(entry.clientEventId);
+            flushedCount += 1;
+            break;
+          case "conflict":
+            await backend.putReviewEvent({
+              ...entry,
+              status: "conflict",
+              errorMessage:
+                result.message ??
+                "Review event conflicted with an existing record.",
+            });
+            conflictCount += 1;
+            break;
+          case "rejected":
+            await backend.putReviewEvent({
+              ...entry,
+              status: "error",
+              errorMessage:
+                result.message ?? "Review event was rejected by the server.",
+            });
+            errorCount += 1;
+            break;
+          default: {
+            const unhandled: never = result.status;
+            return unhandled;
+          }
+        }
+      }
+    }
+
+    return {
+      flushedCount,
+      conflictCount,
+      errorCount,
+      appliedEventIds,
+    };
   }
 
   async function listDrafts(
@@ -766,8 +1056,63 @@ export function createOfflineStore(options?: {
       );
     },
     deleteDraft: (draftKey) => backend.deleteDraft(draftKey),
+    async enqueueReviewEvent(input) {
+      await ensureSpace(input.spaceId);
+      const parsedEvent = ReviewEventInputSchema.parse(input.event);
+      const existingAll = await backend.getAllReviewEvents();
+      const existing = existingAll.find(
+        (entry) =>
+          entry.spaceId === input.spaceId &&
+          entry.clientEventId === parsedEvent.clientEventId,
+      );
+      if (existing !== undefined) {
+        return existing;
+      }
+      const entry: OfflineReviewEvent = {
+        clientEventId: parsedEvent.clientEventId,
+        spaceId: input.spaceId,
+        event: parsedEvent,
+        createdAt: input.createdAt ?? parsedEvent.reviewedAt,
+        status: "queued",
+      };
+      await backend.putReviewEvent(entry);
+      return entry;
+    },
+    listReviewEvents,
+    deleteReviewEvent: (clientEventId) =>
+      backend.deleteReviewEvent(clientEventId),
+    async cacheDailyReview(params) {
+      await ensureSpace(params.spaceId);
+      const parsedPlan = DailyReviewPlanSchema.parse(params.plan);
+      const normalizedProjectId =
+        params.projectId !== undefined &&
+        params.projectId !== null &&
+        params.projectId.length > 0
+          ? params.projectId
+          : null;
+      const entry: CachedDailyReview = {
+        cacheKey: buildReviewCacheKey(params.spaceId, normalizedProjectId),
+        spaceId: params.spaceId,
+        projectId: normalizedProjectId,
+        plan: parsedPlan,
+        cachedAt: params.cachedAt ?? new Date().toISOString(),
+      };
+      await backend.putReviewCache(entry);
+      return entry;
+    },
+    async readCachedDailyReview(params) {
+      await ensureSpace(params.spaceId);
+      const key = buildReviewCacheKey(params.spaceId, params.projectId);
+      const all = await backend.getAllReviewCaches();
+      return (
+        all.find(
+          (entry) => entry.spaceId === params.spaceId && entry.cacheKey === key,
+        ) ?? null
+      );
+    },
     async clear() {
       inFlightFlushes.clear();
+      inFlightReviewFlushes.clear();
       await backend.clearAll();
     },
     flushDrafts(params) {
@@ -779,6 +1124,17 @@ export function createOfflineStore(options?: {
         inFlightFlushes.delete(params.spaceId);
       });
       inFlightFlushes.set(params.spaceId, pending);
+      return pending;
+    },
+    flushReviewEvents(params) {
+      const existing = inFlightReviewFlushes.get(params.spaceId);
+      if (existing !== undefined) {
+        return existing;
+      }
+      const pending = flushReviewEventsInternal(params).finally(() => {
+        inFlightReviewFlushes.delete(params.spaceId);
+      });
+      inFlightReviewFlushes.set(params.spaceId, pending);
       return pending;
     },
   };
@@ -905,4 +1261,56 @@ export function flushOfflineNoteDrafts(params: {
   }>;
 }): Promise<FlushOfflineNoteDraftsResult> {
   return getOfflineStore().flushDrafts(params);
+}
+
+export function enqueueOfflineReviewEvent(
+  input: EnqueueOfflineReviewEventInput,
+): Promise<OfflineReviewEvent> {
+  return getOfflineStore().enqueueReviewEvent(input);
+}
+
+export function listOfflineReviewEvents(
+  spaceId: string,
+): Promise<readonly OfflineReviewEvent[]> {
+  return getOfflineStore().listReviewEvents(spaceId);
+}
+
+export function deleteOfflineReviewEvent(clientEventId: string): Promise<void> {
+  return getOfflineStore().deleteReviewEvent(clientEventId);
+}
+
+export function cacheDailyReviewPlan(params: {
+  readonly spaceId: string;
+  readonly projectId?: string | null | undefined;
+  readonly plan: DailyReviewPlan;
+  readonly cachedAt?: string | undefined;
+}): Promise<CachedDailyReview> {
+  return getOfflineStore().cacheDailyReview(params);
+}
+
+export function readCachedDailyReviewPlan(params: {
+  readonly spaceId: string;
+  readonly projectId?: string | null | undefined;
+}): Promise<CachedDailyReview | null> {
+  return getOfflineStore().readCachedDailyReview(params);
+}
+
+export function flushOfflineReviewQueue(params: {
+  readonly spaceId: string;
+  readonly pushSyncOps: (ops: readonly SyncPushOpInput[]) => Promise<{
+    readonly results: readonly SyncPushNoteOpResult[];
+  }>;
+}): Promise<FlushOfflineReviewQueueResult> {
+  return getOfflineStore().flushReviewEvents(params);
+}
+
+export async function flushAllOfflineQueues(params: {
+  readonly spaceId: string;
+  readonly pushSyncOps: (ops: readonly SyncPushOpInput[]) => Promise<{
+    readonly results: readonly SyncPushNoteOpResult[];
+  }>;
+}): Promise<FlushAllOfflineQueuesResult> {
+  const notes = await flushOfflineNoteDrafts(params);
+  const reviews = await flushOfflineReviewQueue(params);
+  return { notes, reviews };
 }
