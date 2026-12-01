@@ -11,9 +11,12 @@ import {
 } from "@almetia/sqlite-sync";
 import {
   appendMobileReflectCitation,
+  EMPTY_MOBILE_REFLECT_DRAFT,
   formatMobileClozePrompt,
+  mobileReviewOwnerKey,
   previewMobileRecallGrade,
   readVerifiedMobileReviewSession,
+  reconcileMobileReflectDraft,
   recordMobileReviewEvent,
   recordMobileWidgetExposure,
   saveMobileReflectNote,
@@ -986,5 +989,42 @@ describe("B14 mobile offline review, local FSRS fold, Reflect-to-Note, and widge
     expect(afterPartialCardPull.totalDueRecall).toBe(0);
 
     store.close();
+  });
+
+  test("clears unsaved mobile Reflect drafts whenever the authenticated user or authorized Space changes", () => {
+    const ownerA = mobileReviewOwnerKey(USER_ID, SPACE_ID);
+    expect(ownerA).toBe(`${USER_ID}:${SPACE_ID}`);
+    expect(mobileReviewOwnerKey(null, SPACE_ID)).toBeNull();
+    expect(mobileReviewOwnerKey(USER_ID, null)).toBeNull();
+
+    const userADraft = {
+      ownerKey: ownerA,
+      title: "Private synthesis for User A",
+      body: "Confidential thoughts from User A Space.",
+    };
+    expect(reconcileMobileReflectDraft(userADraft, ownerA)).toEqual(userADraft);
+
+    const signedOutDraft = reconcileMobileReflectDraft(userADraft, null);
+    expect(signedOutDraft).toEqual(EMPTY_MOBILE_REFLECT_DRAFT);
+
+    const ownerB = mobileReviewOwnerKey(
+      "user-b-other",
+      "20000000-0000-4000-8000-000000000002",
+    );
+    expect(reconcileMobileReflectDraft(userADraft, ownerB)).toEqual({
+      ownerKey: ownerB,
+      title: "",
+      body: "",
+    });
+
+    const sameUserSpaceB = mobileReviewOwnerKey(
+      USER_ID,
+      "20000000-0000-4000-8000-000000000002",
+    );
+    expect(reconcileMobileReflectDraft(userADraft, sameUserSpaceB)).toEqual({
+      ownerKey: sameUserSpaceB,
+      title: "",
+      body: "",
+    });
   });
 });

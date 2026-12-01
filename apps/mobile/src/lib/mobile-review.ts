@@ -1260,6 +1260,45 @@ export function recordMobileWidgetExposure(params: {
   };
 }
 
+export interface MobileReflectDraftState {
+  readonly ownerKey: string | null;
+  readonly title: string;
+  readonly body: string;
+}
+
+export const EMPTY_MOBILE_REFLECT_DRAFT: MobileReflectDraftState = {
+  ownerKey: null,
+  title: "",
+  body: "",
+};
+
+export function mobileReviewOwnerKey(
+  sessionUserId: string | null,
+  spaceId: string | null,
+): string | null {
+  if (sessionUserId === null || spaceId === null) {
+    return null;
+  }
+  return `${sessionUserId}:${spaceId}`;
+}
+
+export function reconcileMobileReflectDraft(
+  current: MobileReflectDraftState,
+  nextOwnerKey: string | null,
+): MobileReflectDraftState {
+  if (nextOwnerKey === null) {
+    return EMPTY_MOBILE_REFLECT_DRAFT;
+  }
+  if (current.ownerKey !== nextOwnerKey) {
+    return {
+      ownerKey: nextOwnerKey,
+      title: "",
+      body: "",
+    };
+  }
+  return current;
+}
+
 export function appendMobileReflectCitation(
   bodyMarkdown: string,
   candidate: MobileNoteLinkCandidate,

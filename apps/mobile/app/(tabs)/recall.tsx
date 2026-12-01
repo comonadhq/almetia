@@ -17,12 +17,16 @@ import { useMobileAuth } from "@/lib/auth/auth-context";
 import { getMobileSpaceStore } from "@/lib/local-db";
 import {
   appendMobileReflectCitation,
+  EMPTY_MOBILE_REFLECT_DRAFT,
   formatMobileClozePrompt,
   formatMobileNextInterval,
   type MobileRecallItem,
+  type MobileReflectDraftState,
   type MobileReviewQueueItem,
+  mobileReviewOwnerKey,
   previewMobileRecallGrade,
   readVerifiedMobileReviewSession,
+  reconcileMobileReflectDraft,
   recordMobileReviewEvent,
   recordMobileWidgetExposure,
   saveMobileReflectNote,
@@ -109,15 +113,44 @@ export default function MobileRecallScreen() {
   const [reviewSession, setReviewSession] =
     useState<VerifiedMobileReviewSession>(EMPTY_SESSION);
   const [revealedCardKey, setRevealedCardKey] = useState<string | null>(null);
-  const [reflectTitle, setReflectTitle] = useState("");
-  const [reflectBody, setReflectBody] = useState("");
+  const [reflectDraft, setReflectDraft] = useState<MobileReflectDraftState>(
+    EMPTY_MOBILE_REFLECT_DRAFT,
+  );
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  const previousOwnerKeyRef = useRef<string | null>(null);
+
+  const activeOwnerKey = mobileReviewOwnerKey(
+    sessionUserId,
+    reviewSession.spaceId,
+  );
+  const visibleDraft = reconcileMobileReflectDraft(
+    reflectDraft,
+    activeOwnerKey,
+  );
 
   useEffect(() => {
     sessionUserIdRef.current = sessionUserId;
   }, [sessionUserId]);
+
+  useEffect(() => {
+    const previousOwnerKey = previousOwnerKeyRef.current;
+    if (previousOwnerKey === activeOwnerKey) {
+      return;
+    }
+    setReflectDraft((prev) =>
+      reconcileMobileReflectDraft(prev, activeOwnerKey),
+    );
+    setRevealedCardKey(null);
+    setStatusMessage(null);
+    setErrorMessage(null);
+    if (activeOwnerKey === null || previousOwnerKey !== null) {
+      setSelectedProjectId(null);
+      recordedWidgetKeyRef.current = null;
+    }
+    previousOwnerKeyRef.current = activeOwnerKey;
+  }, [activeOwnerKey]);
 
   useEffect(() => {
     if (initialProjectId !== null) {
@@ -130,6 +163,7 @@ export default function MobileRecallScreen() {
       const activeUserId = sessionUserIdRef.current;
       if (activeUserId === null) {
         setReviewSession(EMPTY_SESSION);
+        setReflectDraft(EMPTY_MOBILE_REFLECT_DRAFT);
         return;
       }
       const next = readVerifiedMobileReviewSession({
@@ -312,25 +346,25 @@ export default function MobileRecallScreen() {
     if (
       currentItem === null ||
       currentItem.kind !== "reflect" ||
-      sessionUserId === null
+      sessionUserId === null ||
+      activeOwnerKey === null
     ) {
       return;
     }
     setErrorMessage(null);
     const resolvedTitle =
-      reflectTitle.trim().length > 0
-        ? reflectTitle.trim()
+      visibleDraft.title.trim().length > 0
+        ? visibleDraft.title.trim()
         : `Reflection on ${currentItem.title ?? "Highlight"}`;
     const outcome = saveMobileReflectNote({
       sessionUserId,
       getStore: getMobileSpaceStore,
       subject: currentItem.subject,
       title: resolvedTitle,
-      bodyMarkdown: reflectBody,
+      bodyMarkdown: visibleDraft.body,
     });
     if (outcome.kind === "ok") {
-      setReflectTitle("");
-      setReflectBody("");
+      setReflectDraft({ ownerKey: activeOwnerKey, title: "", body: "" });
       setStatusMessage(
         "Saved Reflect Evergreen Note and queued reflect event offline.",
       );
@@ -614,16 +648,28 @@ export default function MobileRecallScreen() {
               <TextInput
                 accessibilityLabel="Reflect Note title"
                 style={styles.input}
-                value={reflectTitle}
-                onChangeText={setReflectTitle}
+                value={visibleDraft.title}
+                onChangeText={(nextTitle) => {
+                  if (activeOwnerKey === null) return;
+                  setReflectDraft((prev) => ({
+                    ...reconcileMobileReflectDraft(prev, activeOwnerKey),
+                    title: nextTitle,
+                  }));
+                }}
                 placeholder={`Reflection on ${currentItem.title ?? "Highlight"}`}
                 placeholderTextColor={LIGHT_GEIST.textMuted}
               />
               <TextInput
                 accessibilityLabel="Reflect Note body"
                 style={[styles.input, styles.multilineInput]}
-                value={reflectBody}
-                onChangeText={setReflectBody}
+                value={visibleDraft.body}
+                onChangeText={(nextBody) => {
+                  if (activeOwnerKey === null) return;
+                  setReflectDraft((prev) => ({
+                    ...reconcileMobileReflectDraft(prev, activeOwnerKey),
+                    body: nextBody,
+                  }));
+                }}
                 multiline
                 placeholder="Synthesize in your own words and cite Highlights below..."
                 placeholderTextColor={LIGHT_GEIST.textMuted}
@@ -637,15 +683,23 @@ export default function MobileRecallScreen() {
                         key={candidate.entityId}
                         accessibilityRole="button"
                         style={styles.citeChip}
-                        onPress={() =>
-                          setReflectBody((prev) =>
-                            appendMobileReflectCitation(
+                        onPress={() => {
+                          if (activeOwnerKey === null) return;
+                          setReflectDraft((prev) => {
+                            const scoped = reconcileMobileReflectDraft(
                               prev,
-                              candidate,
-                              "supports",
-                            ),
-                          )
-                        }
+                              activeOwnerKey,
+                            );
+                            return {
+                              ...scoped,
+                              body: appendMobileReflectCitation(
+                                scoped.body,
+                                candidate,
+                                "supports",
+                              ),
+                            };
+                          });
+                        }}
                       >
                         <Text style={styles.citeChipText} numberOfLines={1}>
                           + {candidate.label}
