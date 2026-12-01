@@ -1159,39 +1159,22 @@ export function resolveWidgetExposureSubject(params: {
   readonly subjectId?: string | undefined;
 }): LearningSubject | null {
   if (
-    params.subjectId !== undefined &&
-    UuidSchema.safeParse(params.subjectId).success
+    params.subjectId === undefined ||
+    !UuidSchema.safeParse(params.subjectId).success
   ) {
-    if (params.subjectKind === "highlight") {
-      const exists = params.store
-        .listHighlights()
-        .some((hl) => hl.id === params.subjectId);
-      if (exists) {
-        return { kind: "highlight", highlightId: params.subjectId };
-      }
-    } else if (params.subjectKind === "note") {
-      const exists = params.store
-        .listNotes()
-        .some((note) => note.id === params.subjectId);
-      if (exists) {
-        return { kind: "note", noteId: params.subjectId };
-      }
-    }
+    return null;
   }
-
-  for (const card of params.store.listRecallCards()) {
-    const subject = resolveCardSubject(card);
-    if (subject !== null) {
-      return subject;
-    }
+  if (params.subjectKind === "highlight") {
+    const exists = params.store
+      .listHighlights()
+      .some((hl) => hl.id === params.subjectId);
+    return exists ? { kind: "highlight", highlightId: params.subjectId } : null;
   }
-  const firstHighlight = params.store.listHighlights()[0];
-  if (firstHighlight !== undefined) {
-    return { kind: "highlight", highlightId: firstHighlight.id };
-  }
-  const firstNote = params.store.listNotes()[0];
-  if (firstNote !== undefined) {
-    return { kind: "note", noteId: firstNote.id };
+  if (params.subjectKind === "note") {
+    const exists = params.store
+      .listNotes()
+      .some((note) => note.id === params.subjectId);
+    return exists ? { kind: "note", noteId: params.subjectId } : null;
   }
   return null;
 }

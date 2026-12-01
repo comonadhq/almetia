@@ -770,4 +770,40 @@ describe("B14 mobile offline review, local FSRS fold, Reflect-to-Note, and widge
 
     store.close();
   });
+
+  test("skips widget exposure when the deep link omits or names a missing subject", async () => {
+    const store = await seedMobileStore();
+
+    const emptyWidget = recordMobileWidgetExposure({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      source: "widget",
+      reviewedAtIso: NOW_ISO,
+    });
+    expect(emptyWidget).toEqual({ kind: "skipped" });
+
+    const missingHighlight = recordMobileWidgetExposure({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      source: "widget",
+      subjectKind: "highlight",
+      subjectId: "40000000-0000-4000-8000-000000000999",
+      reviewedAtIso: NOW_ISO,
+    });
+    expect(missingHighlight).toEqual({ kind: "skipped" });
+
+    const missingNote = recordMobileWidgetExposure({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      source: "widget",
+      subjectKind: "note",
+      subjectId: "50000000-0000-4000-8000-000000000999",
+      reviewedAtIso: NOW_ISO,
+    });
+    expect(missingNote).toEqual({ kind: "skipped" });
+
+    expect(store.listOutbox({ spaceId: SPACE_ID })).toHaveLength(0);
+
+    store.close();
+  });
 });
