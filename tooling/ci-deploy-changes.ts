@@ -354,6 +354,55 @@ export function filterNewerRunsPage(
   return { newerRuns, reachedCurrentRun };
 }
 
+export interface WorkflowJobSummary {
+  readonly name: string;
+  readonly status: string;
+  readonly conclusion: string | null;
+  readonly run_attempt?: number | undefined;
+  readonly started_at?: string | null | undefined;
+}
+
+export function selectDeployJobOutcome(
+  jobs: readonly WorkflowJobSummary[],
+  targetJobName: string,
+): { readonly status: string; readonly conclusion: string | null } | undefined {
+  let latest:
+    | {
+        readonly status: string;
+        readonly conclusion: string | null;
+        readonly attempt: number;
+        readonly startedMs: number;
+      }
+    | undefined;
+
+  for (const job of jobs) {
+    if (job.name !== targetJobName) continue;
+    if (job.status === "completed" && job.conclusion === "success") {
+      return { status: "completed", conclusion: "success" };
+    }
+    const attempt = job.run_attempt ?? 1;
+    const startedMs =
+      typeof job.started_at === "string" ? Date.parse(job.started_at) : 0;
+    const safeStartedMs = Number.isFinite(startedMs) ? startedMs : 0;
+    if (
+      latest === undefined ||
+      attempt > latest.attempt ||
+      (attempt === latest.attempt && safeStartedMs >= latest.startedMs)
+    ) {
+      latest = {
+        status: job.status,
+        conclusion: job.conclusion,
+        attempt,
+        startedMs: safeStartedMs,
+      };
+    }
+  }
+
+  return latest === undefined
+    ? undefined
+    : { status: latest.status, conclusion: latest.conclusion };
+}
+
 async function fetchNewerDeployRecords(options: {
   readonly repo: string;
   readonly token: string;
@@ -379,42 +428,17 @@ async function fetchNewerDeployRecords(options: {
     for (const run of newerRuns) {
       let nextUrl: string | undefined =
         `https://api.github.com/repos/${options.repo}/actions/runs/${String(run.id)}/jobs?filter=all&per_page=100`;
-      let latestJob:
-        | {
-            readonly status: string;
-            readonly conclusion: string | null;
-            readonly attempt: number;
-            readonly startedMs: number;
-          }
-        | undefined;
+      const runJobs: WorkflowJobSummary[] = [];
 
       while (nextUrl !== undefined) {
         const jobsRes = await fetchGitHubJson(nextUrl, options.token);
         const jobsPayload = WorkflowJobsResponseSchema.parse(jobsRes.body);
-        for (const job of jobsPayload.jobs) {
-          if (job.name !== targetJobName) continue;
-          const attempt = job.run_attempt ?? 1;
-          const startedMs =
-            typeof job.started_at === "string" ? Date.parse(job.started_at) : 0;
-          const safeStartedMs = Number.isFinite(startedMs) ? startedMs : 0;
-          if (
-            latestJob === undefined ||
-            attempt > latestJob.attempt ||
-            (attempt === latestJob.attempt &&
-              safeStartedMs >= latestJob.startedMs)
-          ) {
-            latestJob = {
-              status: job.status,
-              conclusion: job.conclusion,
-              attempt,
-              startedMs: safeStartedMs,
-            };
-          }
-        }
+        runJobs.push(...jobsPayload.jobs);
         nextUrl = parseNextLinkHeader(jobsRes.linkHeader);
       }
 
-      if (latestJob === undefined) continue;
+      const outcome = selectDeployJobOutcome(runJobs, targetJobName);
+      if (outcome === undefined) continue;
       const isAncestor = isCommitAncestor(
         options.currentSha,
         run.head_sha,
@@ -424,13 +448,13 @@ async function fetchNewerDeployRecords(options: {
         runNumber: run.run_number,
         headSha: run.head_sha,
         isCurrentAncestorOfRunHead: isAncestor,
-        jobStatus: latestJob.status,
-        jobConclusion: latestJob.conclusion,
+        jobStatus: outcome.status,
+        jobConclusion: outcome.conclusion,
       });
       if (
         isAncestor &&
-        latestJob.status === "completed" &&
-        latestJob.conclusion === "success"
+        outcome.status === "completed" &&
+        outcome.conclusion === "success"
       ) {
         return records;
       }

@@ -7,6 +7,7 @@ import {
   evaluateDeployTargets,
   filterNewerRunsPage,
   parseTurboAffectedPackages,
+  selectDeployJobOutcome,
 } from "./ci-deploy-changes";
 
 const PRODUCTION_WORKFLOW_PATH = resolve(
@@ -164,6 +165,31 @@ describe("tooling/ci-deploy-changes", () => {
     ).toEqual({
       newerRuns: [{ id: 52, run_number: 52, head_sha: "bbb" }],
       reachedCurrentRun: true,
+    });
+
+    expect(
+      selectDeployJobOutcome(
+        [
+          {
+            name: "deploy-api",
+            status: "completed",
+            conclusion: "success",
+            run_attempt: 1,
+            started_at: "2026-12-01T20:00:00Z",
+          },
+          {
+            name: "deploy-api",
+            status: "completed",
+            conclusion: "skipped",
+            run_attempt: 2,
+            started_at: "2026-12-01T20:10:00Z",
+          },
+        ],
+        "deploy-api",
+      ),
+    ).toEqual({
+      status: "completed",
+      conclusion: "success",
     });
 
     expect(
