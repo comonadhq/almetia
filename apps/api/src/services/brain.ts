@@ -5,8 +5,6 @@ import {
   documents,
   documentSnapshots,
   highlights,
-  knowledgeLinks,
-  notes,
   projectItems,
   recallCards,
   reviewLogs,
@@ -33,7 +31,7 @@ import {
   HighlightAnchorSchema,
   type HighlightProvenance,
   HighlightProvenanceSchema,
-  type KnowledgeRelation,
+  type NoteLinkInput,
   type PreparedHighlight,
   prepareHighlight,
   type RecallMode,
@@ -53,6 +51,7 @@ import {
 } from "drizzle-orm";
 import { Data, Effect, type Layer } from "effect";
 import { z } from "zod";
+import { upsertNoteWithLinks } from "./notes";
 
 const StoredReviewCardSchema = z.object({
   id: z.string(),
@@ -879,91 +878,14 @@ export async function upsertEvergreenNote(
   tx: AlmetiaDb,
   spaceId: string,
   input: {
+    readonly noteId?: string | undefined;
     readonly title: string;
     readonly slug: string;
     readonly bodyMarkdown: string;
-    readonly links?: readonly {
-      readonly toType: "document" | "highlight" | "note";
-      readonly toId: string;
-      readonly relation: KnowledgeRelation;
-    }[];
+    readonly links?: readonly NoteLinkInput[] | undefined;
   },
 ) {
-  const existing = await tx
-    .select()
-    .from(notes)
-    .where(
-      and(
-        eq(notes.spaceId, spaceId),
-        eq(notes.slug, input.slug),
-        isNull(notes.deletedAt),
-      ),
-    )
-    .limit(1);
-
-  let noteRow = existing[0];
-  if (noteRow === undefined) {
-    const inserted = await tx
-      .insert(notes)
-      .values({
-        spaceId,
-        title: input.title,
-        slug: input.slug,
-        bodyMarkdown: input.bodyMarkdown,
-      })
-      .returning();
-    noteRow = inserted[0];
-  } else {
-    const updated = await tx
-      .update(notes)
-      .set({ title: input.title, bodyMarkdown: input.bodyMarkdown })
-      .where(and(eq(notes.spaceId, spaceId), eq(notes.id, noteRow.id)))
-      .returning();
-    noteRow = updated[0];
-  }
-
-  if (noteRow === undefined) {
-    throw new Error("Failed to upsert note");
-  }
-
-  await tx
-    .delete(chunks)
-    .where(and(eq(chunks.spaceId, spaceId), eq(chunks.noteId, noteRow.id)));
-
-  const searchable = `${noteRow.title}\n\n${noteRow.bodyMarkdown}`;
-  const embedding = await embedQueryText(searchable);
-  await tx.insert(chunks).values({
-    spaceId,
-    noteId: noteRow.id,
-    chunkIndex: 0,
-    content: searchable,
-    embedding: embedding.length === 1536 ? [...embedding] : null,
-  });
-
-  let linksCreated = 0;
-  for (const link of input.links ?? []) {
-    await tx.insert(knowledgeLinks).values({
-      spaceId,
-      fromType: "note",
-      fromId: noteRow.id,
-      toType: link.toType,
-      toId: link.toId,
-      relation: link.relation,
-    });
-    linksCreated += 1;
-  }
-
-  return {
-    note: {
-      id: noteRow.id,
-      title: noteRow.title,
-      slug: noteRow.slug,
-      bodyMarkdown: noteRow.bodyMarkdown,
-      createdAt: noteRow.createdAt.toISOString(),
-      updatedAt: noteRow.updatedAt.toISOString(),
-    },
-    linksCreated,
-  };
+  return upsertNoteWithLinks(tx, spaceId, input);
 }
 
 export async function getDailyRecallQueue(

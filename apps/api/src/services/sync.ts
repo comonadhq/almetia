@@ -5,6 +5,7 @@ import {
   documents,
   documentSnapshots,
   highlights,
+  knowledgeLinks,
   notes,
   projectItems,
   projects,
@@ -154,7 +155,10 @@ const ServerRecordVersionSchema = z.object({
   updatedAt: z.string().min(1),
 });
 
-function entityRevisionKeyForOp(op: SyncPushOp): string | null {
+function entityRevisionKeyForOp(
+  op: SyncPushOp,
+  outcome?: SyncPushOpResult,
+): string | null {
   switch (op.kind) {
     case "document.triage":
     case "document.update_progress":
@@ -163,8 +167,18 @@ function entityRevisionKeyForOp(op: SyncPushOp): string | null {
       return `project:${op.id}`;
     case "highlight.standalone.update":
       return `highlight:${op.id}`;
-    case "note.upsert":
-      return `note:${op.slug}`;
+    case "note.upsert": {
+      if (
+        outcome !== undefined &&
+        outcome.status === "applied" &&
+        typeof outcome.entityId === "string"
+      ) {
+        return `note:${outcome.entityId}`;
+      }
+      return op.noteId !== undefined
+        ? `note:${op.noteId}`
+        : `note:slug:${op.slug}`;
+    }
     default:
       return null;
   }
@@ -228,7 +242,7 @@ function recordReplayedEntityRevision(
   if (outcome.status !== "applied" || outcome.serverRecord === undefined) {
     return;
   }
-  const key = entityRevisionKeyForOp(op);
+  const key = entityRevisionKeyForOp(op, outcome);
   if (key === null) return;
   const parsedServer = ServerRecordVersionSchema.safeParse(
     outcome.serverRecord,
@@ -1578,20 +1592,52 @@ async function executeOnePushOp(
     }
 
     case "note.upsert": {
-      const existingRows = await sp
-        .select()
-        .from(notes)
-        .where(
-          and(
-            eq(notes.spaceId, spaceId),
-            eq(notes.slug, op.slug),
-            isNull(notes.deletedAt),
-          ),
-        )
-        .limit(1)
-        .for("update");
-      const existing = existingRows[0];
-      const noteRevisionKey = `note:${op.slug}`;
+      let existing: typeof notes.$inferSelect | undefined;
+      if (op.noteId !== undefined) {
+        const byIdRows = await sp
+          .select()
+          .from(notes)
+          .where(
+            and(
+              eq(notes.spaceId, spaceId),
+              eq(notes.id, op.noteId),
+              isNull(notes.deletedAt),
+            ),
+          )
+          .limit(1)
+          .for("update");
+        existing = byIdRows[0];
+        if (existing === undefined) {
+          return {
+            entityId: null,
+            result: {
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "rejected",
+              replayed: false,
+              reason: "not_found",
+              message: "Note not found",
+            },
+          };
+        }
+      } else {
+        const bySlugRows = await sp
+          .select()
+          .from(notes)
+          .where(
+            and(
+              eq(notes.spaceId, spaceId),
+              eq(notes.slug, op.slug),
+              isNull(notes.deletedAt),
+            ),
+          )
+          .limit(1)
+          .for("update");
+        existing = bySlugRows[0];
+      }
+
+      const noteRevisionKey =
+        existing !== undefined ? `note:${existing.id}` : `note:slug:${op.slug}`;
       if (
         existing !== undefined &&
         isStaleBaseVersion(
@@ -1615,47 +1661,108 @@ async function executeOnePushOp(
           },
         };
       }
-      const upserted = await upsertEvergreenNote(sp, spaceId, {
+
+      const outcome = await upsertEvergreenNote(sp, spaceId, {
+        ...(existing !== undefined
+          ? { noteId: existing.id }
+          : op.noteId !== undefined
+            ? { noteId: op.noteId }
+            : {}),
         title: op.title,
         slug: op.slug,
         bodyMarkdown: op.bodyMarkdown,
         ...(op.links !== undefined ? { links: op.links } : {}),
       });
-      const latestRows = await sp
-        .select()
-        .from(notes)
-        .where(and(eq(notes.spaceId, spaceId), eq(notes.id, upserted.note.id)))
-        .limit(1);
-      const latest = latestRows[0];
-      return {
-        entityId: upserted.note.id,
-        result: {
-          clientOpId: op.clientOpId,
-          kind: op.kind,
-          status: "applied",
-          replayed: false,
-          entityId: upserted.note.id,
-          serverRecord:
-            latest !== undefined
-              ? serializeNoteConflictRecord(latest)
-              : { ...upserted.note },
-        },
-        ...(existing !== undefined && latest !== undefined
-          ? {
-              entityRevision: {
-                key: noteRevisionKey,
-                previous: {
-                  syncSeq: existing.syncSeq,
-                  updatedAt: existing.updatedAt,
-                },
-                updated: {
-                  syncSeq: latest.syncSeq,
-                  updatedAt: latest.updatedAt,
-                },
-              },
-            }
-          : {}),
-      };
+
+      switch (outcome.kind) {
+        case "ok": {
+          const latestRows = await sp
+            .select()
+            .from(notes)
+            .where(
+              and(
+                eq(notes.spaceId, spaceId),
+                eq(notes.id, outcome.value.note.id),
+              ),
+            )
+            .limit(1);
+          const latest = latestRows[0];
+          const resolvedRevisionKey = `note:${outcome.value.note.id}`;
+          return {
+            entityId: outcome.value.note.id,
+            result: {
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "applied",
+              replayed: false,
+              entityId: outcome.value.note.id,
+              serverRecord:
+                latest !== undefined
+                  ? serializeNoteConflictRecord(latest)
+                  : { ...outcome.value.note },
+            },
+            ...(existing !== undefined && latest !== undefined
+              ? {
+                  entityRevision: {
+                    key: resolvedRevisionKey,
+                    previous: {
+                      syncSeq: existing.syncSeq,
+                      updatedAt: existing.updatedAt,
+                    },
+                    updated: {
+                      syncSeq: latest.syncSeq,
+                      updatedAt: latest.updatedAt,
+                    },
+                  },
+                }
+              : {}),
+          };
+        }
+        case "conflict": {
+          const colliderRows = await sp
+            .select()
+            .from(notes)
+            .where(
+              and(
+                eq(notes.spaceId, spaceId),
+                eq(notes.slug, op.slug),
+                isNull(notes.deletedAt),
+              ),
+            )
+            .limit(1);
+          const collider = colliderRows[0] ?? existing;
+          return {
+            entityId: collider?.id ?? null,
+            result: {
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "conflict",
+              replayed: false,
+              reason: "duplicate_name",
+              message: outcome.message,
+              ...(collider !== undefined
+                ? { serverRecord: serializeNoteConflictRecord(collider) }
+                : {}),
+            },
+          };
+        }
+        case "not_found":
+          return {
+            entityId: null,
+            result: {
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "rejected",
+              replayed: false,
+              reason: "not_found",
+              message: outcome.message,
+            },
+          };
+        default: {
+          const exhaustive: never = outcome;
+          return exhaustive;
+        }
+      }
     }
 
     case "recall.review": {
@@ -2135,6 +2242,20 @@ interface SyncProjectItemDto {
   readonly deletedAt: string | null;
 }
 
+interface SyncKnowledgeLinkDto {
+  readonly id: string;
+  readonly spaceId: string;
+  readonly fromType: string;
+  readonly fromId: string;
+  readonly toType: string;
+  readonly toId: string;
+  readonly relation: string;
+  readonly syncSeq: number;
+  readonly syncXid: number;
+  readonly createdAt: string;
+  readonly deletedAt: string | null;
+}
+
 type SyncCaptureEventDto = CaptureEventSummary;
 
 type TaggedSyncEntry =
@@ -2174,6 +2295,13 @@ type TaggedSyncEntry =
       readonly row: SyncNoteDto;
     }
   | {
+      readonly kind: "knowledgeLink";
+      readonly syncXid: number;
+      readonly syncSeq: number;
+      readonly id: string;
+      readonly row: SyncKnowledgeLinkDto;
+    }
+  | {
       readonly kind: "project";
       readonly syncXid: number;
       readonly syncSeq: number;
@@ -2201,6 +2329,7 @@ type SyncXidColumn =
   | typeof highlights.syncXid
   | typeof recallCards.syncXid
   | typeof notes.syncXid
+  | typeof knowledgeLinks.syncXid
   | typeof projects.syncXid
   | typeof projectItems.syncXid
   | typeof captureEvents.syncXid;
@@ -2211,6 +2340,7 @@ type SyncSeqColumn =
   | typeof highlights.syncSeq
   | typeof recallCards.syncSeq
   | typeof notes.syncSeq
+  | typeof knowledgeLinks.syncSeq
   | typeof projects.syncSeq
   | typeof projectItems.syncSeq
   | typeof captureEvents.syncSeq;
@@ -2221,6 +2351,7 @@ type SyncIdColumn =
   | typeof highlights.id
   | typeof recallCards.id
   | typeof notes.id
+  | typeof knowledgeLinks.id
   | typeof projects.id
   | typeof projectItems.id
   | typeof captureEvents.id;
@@ -2296,7 +2427,7 @@ function compareTaggedSyncEntry(
   return 0;
 }
 
-/** Pulls committed deltas below `pg_snapshot_xmin` across all 8 Space tables, projecting `capture_events` without raw `payload`. */
+/** Pulls committed deltas below `pg_snapshot_xmin` across all 9 Space tables, projecting `capture_events` without raw `payload`. */
 export async function pullSpaceDelta(
   tx: AlmetiaDb,
   spaceId: string,
@@ -2411,6 +2542,30 @@ export async function pullSpaceDelta(
     )
     .orderBy(
       ...cursorOrderBy(cursorMode, notes.syncXid, notes.syncSeq, notes.id),
+    )
+    .limit(fetchLimit);
+
+  const knowledgeLinkRows = await tx
+    .select()
+    .from(knowledgeLinks)
+    .where(
+      and(
+        eq(knowledgeLinks.spaceId, spaceId),
+        lt(knowledgeLinks.syncXid, snapshotXmin),
+        cursorPredicate(
+          cursorMode,
+          knowledgeLinks.syncXid,
+          knowledgeLinks.syncSeq,
+        ),
+      ),
+    )
+    .orderBy(
+      ...cursorOrderBy(
+        cursorMode,
+        knowledgeLinks.syncXid,
+        knowledgeLinks.syncSeq,
+        knowledgeLinks.id,
+      ),
     )
     .limit(fetchLimit);
 
@@ -2610,6 +2765,25 @@ export async function pullSpaceDelta(
         deletedAt: n.deletedAt?.toISOString() ?? null,
       },
     })),
+    ...knowledgeLinkRows.map((kl) => ({
+      kind: "knowledgeLink" as const,
+      syncXid: kl.syncXid,
+      syncSeq: kl.syncSeq,
+      id: kl.id,
+      row: {
+        id: kl.id,
+        spaceId: kl.spaceId,
+        fromType: kl.fromType,
+        fromId: kl.fromId,
+        toType: kl.toType,
+        toId: kl.toId,
+        relation: kl.relation,
+        syncSeq: kl.syncSeq,
+        syncXid: kl.syncXid,
+        createdAt: kl.createdAt.toISOString(),
+        deletedAt: kl.deletedAt?.toISOString() ?? null,
+      },
+    })),
     ...projectRows.map((p) => ({
       kind: "project" as const,
       syncXid: p.syncXid,
@@ -2687,6 +2861,7 @@ export async function pullSpaceDelta(
   const pageHighlights: SyncHighlightDto[] = [];
   const pageRecallCards: SyncRecallCardDto[] = [];
   const pageNotes: SyncNoteDto[] = [];
+  const pageKnowledgeLinks: SyncKnowledgeLinkDto[] = [];
   const pageProjects: SyncProjectDto[] = [];
   const pageProjectItems: SyncProjectItemDto[] = [];
   const pageCaptureEvents: SyncCaptureEventDto[] = [];
@@ -2707,6 +2882,9 @@ export async function pullSpaceDelta(
         break;
       case "note":
         pageNotes.push(entry.row);
+        break;
+      case "knowledgeLink":
+        pageKnowledgeLinks.push(entry.row);
         break;
       case "project":
         pageProjects.push(entry.row);
@@ -2743,6 +2921,7 @@ export async function pullSpaceDelta(
     highlights: pageHighlights,
     recallCards: pageRecallCards,
     notes: pageNotes,
+    knowledgeLinks: pageKnowledgeLinks,
     projects: pageProjects,
     projectItems: pageProjectItems,
     captureEvents: pageCaptureEvents,

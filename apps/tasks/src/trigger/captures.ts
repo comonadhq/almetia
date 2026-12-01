@@ -45,17 +45,29 @@ import { logError, logInfo } from "@almetia/logger";
 import {
   type CaptureProvider,
   CaptureProviderSchema,
+  collectUniqueNoteLinks,
   contentHashMaterial,
   DEFAULT_CAPTURE_PURGE_DAYS,
   HighlightAnchorSchema,
-  KnowledgeRelationSchema,
+  NoteLinkInputSchema,
   type PreparedHighlight,
   prepareHighlight,
   StandaloneHighlightCreateInputSchema,
   TriageStateSchema,
+  USER_KNOWLEDGE_RELATIONS,
 } from "@almetia/schemas";
 import { schedules, schemaTask } from "@trigger.dev/sdk/v3";
-import { and, eq, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
+import {
+  and,
+  asc,
+  eq,
+  inArray,
+  isNotNull,
+  isNull,
+  ne,
+  or,
+  sql,
+} from "drizzle-orm";
 import { z } from "zod";
 import {
   almetiaDbQueue,
@@ -144,17 +156,12 @@ const StandaloneHighlightPayloadSchema =
     kind: z.literal("standalone_highlight").optional(),
   });
 
-const NoteLinkPayloadSchema = z.object({
-  toType: z.enum(["document", "highlight", "note"]),
-  toId: z.uuid(),
-  relation: KnowledgeRelationSchema,
-});
-
 const NotePayloadSchema = z.object({
+  noteId: z.uuid().optional(),
   title: z.string().min(1).max(300),
   slug: z.string().min(1).max(120),
   bodyMarkdown: z.string().max(200_000).default(""),
-  links: z.array(NoteLinkPayloadSchema).max(50).optional(),
+  links: z.array(NoteLinkInputSchema).max(50).optional(),
 });
 
 const ReadwisePayloadSchema = z.object({
@@ -1174,59 +1181,267 @@ export async function executeCaptureReplay(
         deps.spaceDb,
         { userId: ownerId, role: "authenticated" },
         async (tx) => {
-          const existingNotes = await tx
+          let noteId: string | undefined;
+          if (noteInput.noteId !== undefined) {
+            const byId = await tx
+              .select({ id: notes.id, slug: notes.slug })
+              .from(notes)
+              .where(
+                and(
+                  eq(notes.spaceId, payload.spaceId),
+                  eq(notes.id, noteInput.noteId),
+                  isNull(notes.deletedAt),
+                ),
+              )
+              .limit(1)
+              .for("update");
+            if (byId[0] === undefined) {
+              throw new CaptureReplayRejectedError(
+                "note_not_found",
+                "Note not found",
+              );
+            }
+            if (byId[0].slug !== noteInput.slug) {
+              const colliding = await tx
+                .select({ id: notes.id })
+                .from(notes)
+                .where(
+                  and(
+                    eq(notes.spaceId, payload.spaceId),
+                    eq(notes.slug, noteInput.slug),
+                    ne(notes.id, byId[0].id),
+                    isNull(notes.deletedAt),
+                  ),
+                )
+                .limit(1);
+              if (colliding[0] !== undefined) {
+                throw new CaptureReplayRejectedError(
+                  "slug_conflict",
+                  "A Note with this slug already exists",
+                );
+              }
+            }
+            await tx
+              .update(notes)
+              .set({
+                title: noteInput.title,
+                slug: noteInput.slug,
+                bodyMarkdown: noteInput.bodyMarkdown,
+              })
+              .where(
+                and(
+                  eq(notes.spaceId, payload.spaceId),
+                  eq(notes.id, byId[0].id),
+                ),
+              );
+            noteId = byId[0].id;
+          } else {
+            const existingNotes = await tx
+              .select({ id: notes.id })
+              .from(notes)
+              .where(
+                and(
+                  eq(notes.spaceId, payload.spaceId),
+                  eq(notes.slug, noteInput.slug),
+                  isNull(notes.deletedAt),
+                ),
+              )
+              .limit(1)
+              .for("update");
+            noteId = existingNotes[0]?.id;
+            if (noteId !== undefined) {
+              await tx
+                .update(notes)
+                .set({
+                  title: noteInput.title,
+                  bodyMarkdown: noteInput.bodyMarkdown,
+                })
+                .where(
+                  and(eq(notes.spaceId, payload.spaceId), eq(notes.id, noteId)),
+                );
+            } else {
+              const [inserted] = await tx
+                .insert(notes)
+                .values({
+                  spaceId: payload.spaceId,
+                  title: noteInput.title,
+                  slug: noteInput.slug,
+                  bodyMarkdown: noteInput.bodyMarkdown,
+                })
+                .returning({ id: notes.id });
+              if (inserted === undefined) {
+                throw new Error("Failed to replay Note capture");
+              }
+              noteId = inserted.id;
+            }
+          }
+
+          const lockedNote = await tx
             .select({ id: notes.id })
             .from(notes)
             .where(
               and(
                 eq(notes.spaceId, payload.spaceId),
-                eq(notes.slug, noteInput.slug),
+                eq(notes.id, noteId),
                 isNull(notes.deletedAt),
               ),
             )
-            .limit(1);
-          let noteId = existingNotes[0]?.id;
-          if (noteId !== undefined) {
-            await tx
-              .update(notes)
-              .set({
-                title: noteInput.title,
-                bodyMarkdown: noteInput.bodyMarkdown,
-              })
-              .where(
-                and(eq(notes.spaceId, payload.spaceId), eq(notes.id, noteId)),
-              );
-          } else {
-            const [inserted] = await tx
-              .insert(notes)
-              .values({
-                spaceId: payload.spaceId,
-                title: noteInput.title,
-                slug: noteInput.slug,
-                bodyMarkdown: noteInput.bodyMarkdown,
-              })
-              .returning({ id: notes.id });
-            if (inserted === undefined) {
-              throw new Error("Failed to replay Note capture");
-            }
-            noteId = inserted.id;
+            .limit(1)
+            .for("update");
+          if (lockedNote[0] === undefined) {
+            throw new CaptureReplayRejectedError(
+              "note_not_found",
+              "Note not found",
+            );
           }
-          await tx
-            .delete(chunks)
+
+          const desiredLinks = collectUniqueNoteLinks(
+            noteInput.bodyMarkdown,
+            noteInput.links,
+          );
+          const docIds = Array.from(
+            new Set(
+              desiredLinks
+                .filter((item) => item.toType === "document")
+                .map((item) => item.toId),
+            ),
+          ).sort();
+          const hlIds = Array.from(
+            new Set(
+              desiredLinks
+                .filter((item) => item.toType === "highlight")
+                .map((item) => item.toId),
+            ),
+          ).sort();
+          const targetNoteIds = Array.from(
+            new Set(
+              desiredLinks
+                .filter(
+                  (item) => item.toType === "note" && item.toId !== noteId,
+                )
+                .map((item) => item.toId),
+            ),
+          ).sort();
+
+          if (docIds.length > 0) {
+            const foundDocs = await tx
+              .select({ id: documents.id })
+              .from(documents)
+              .where(
+                and(
+                  eq(documents.spaceId, payload.spaceId),
+                  inArray(documents.id, docIds),
+                  isNull(documents.deletedAt),
+                ),
+              )
+              .orderBy(asc(documents.id))
+              .for("share");
+            if (foundDocs.length !== docIds.length) {
+              throw new CaptureReplayRejectedError(
+                "target_not_found",
+                "Linked target not found in this Space",
+              );
+            }
+          }
+          if (hlIds.length > 0) {
+            const foundHls = await tx
+              .select({ id: highlights.id })
+              .from(highlights)
+              .where(
+                and(
+                  eq(highlights.spaceId, payload.spaceId),
+                  inArray(highlights.id, hlIds),
+                  isNull(highlights.deletedAt),
+                ),
+              )
+              .orderBy(asc(highlights.id))
+              .for("share");
+            if (foundHls.length !== hlIds.length) {
+              throw new CaptureReplayRejectedError(
+                "target_not_found",
+                "Linked target not found in this Space",
+              );
+            }
+          }
+          if (targetNoteIds.length > 0) {
+            const foundNotes = await tx
+              .select({ id: notes.id })
+              .from(notes)
+              .where(
+                and(
+                  eq(notes.spaceId, payload.spaceId),
+                  inArray(notes.id, targetNoteIds),
+                  isNull(notes.deletedAt),
+                ),
+              )
+              .orderBy(asc(notes.id))
+              .for("share");
+            if (foundNotes.length !== targetNoteIds.length) {
+              throw new CaptureReplayRejectedError(
+                "target_not_found",
+                "Linked target not found in this Space",
+              );
+            }
+          }
+
+          const existingUserLinks = await tx
+            .select({
+              id: knowledgeLinks.id,
+              toType: knowledgeLinks.toType,
+              toId: knowledgeLinks.toId,
+              relation: knowledgeLinks.relation,
+              deletedAt: knowledgeLinks.deletedAt,
+            })
+            .from(knowledgeLinks)
             .where(
               and(
-                eq(chunks.spaceId, payload.spaceId),
-                eq(chunks.noteId, noteId),
+                eq(knowledgeLinks.spaceId, payload.spaceId),
+                eq(knowledgeLinks.fromType, "note"),
+                eq(knowledgeLinks.fromId, noteId),
+                inArray(knowledgeLinks.relation, [...USER_KNOWLEDGE_RELATIONS]),
               ),
-            );
-          await tx.insert(chunks).values({
-            spaceId: payload.spaceId,
-            noteId,
-            chunkIndex: 0,
-            content: searchable,
-            embedding: embedding.length === 1536 ? [...embedding] : null,
-          });
-          for (const link of noteInput.links ?? []) {
+            )
+            .orderBy(asc(knowledgeLinks.createdAt), asc(knowledgeLinks.id))
+            .for("update");
+
+          const activeByKey = new Map<string, string[]>();
+          const deletedByKey = new Map<string, string[]>();
+          for (const row of existingUserLinks) {
+            const key = `${row.toType}:${row.toId.toLowerCase()}:${row.relation}`;
+            const bucket = row.deletedAt === null ? activeByKey : deletedByKey;
+            const list = bucket.get(key);
+            if (list === undefined) {
+              bucket.set(key, [row.id]);
+            } else {
+              list.push(row.id);
+            }
+          }
+
+          const desiredKeys = new Set<string>();
+          const idsToSoftDelete: string[] = [];
+          for (const link of desiredLinks) {
+            const key = `${link.toType}:${link.toId}:${link.relation}`;
+            desiredKeys.add(key);
+            const activeIds = activeByKey.get(key);
+            if (activeIds !== undefined && activeIds[0] !== undefined) {
+              for (const extraId of activeIds.slice(1)) {
+                idsToSoftDelete.push(extraId);
+              }
+              continue;
+            }
+            const deletedIds = deletedByKey.get(key);
+            if (deletedIds !== undefined && deletedIds[0] !== undefined) {
+              await tx
+                .update(knowledgeLinks)
+                .set({ deletedAt: null })
+                .where(
+                  and(
+                    eq(knowledgeLinks.spaceId, payload.spaceId),
+                    eq(knowledgeLinks.id, deletedIds[0]),
+                  ),
+                );
+              continue;
+            }
             await tx.insert(knowledgeLinks).values({
               spaceId: payload.spaceId,
               fromType: "note",
@@ -1236,6 +1451,52 @@ export async function executeCaptureReplay(
               relation: link.relation,
             });
           }
+
+          for (const [key, activeIds] of activeByKey.entries()) {
+            if (desiredKeys.has(key)) continue;
+            for (const id of activeIds) {
+              idsToSoftDelete.push(id);
+            }
+          }
+          if (idsToSoftDelete.length > 0) {
+            await tx
+              .update(knowledgeLinks)
+              .set({ deletedAt: new Date() })
+              .where(
+                and(
+                  eq(knowledgeLinks.spaceId, payload.spaceId),
+                  inArray(knowledgeLinks.id, idsToSoftDelete),
+                  isNull(knowledgeLinks.deletedAt),
+                ),
+              );
+          }
+
+          const vectorValues =
+            embedding.length === 1536 ? [...embedding] : null;
+          const updatedChunks = await tx
+            .update(chunks)
+            .set({
+              content: searchable,
+              embedding: vectorValues,
+            })
+            .where(
+              and(
+                eq(chunks.spaceId, payload.spaceId),
+                eq(chunks.noteId, noteId),
+                isNull(chunks.deletedAt),
+              ),
+            )
+            .returning({ id: chunks.id });
+          if (updatedChunks.length === 0) {
+            await tx.insert(chunks).values({
+              spaceId: payload.spaceId,
+              noteId,
+              chunkIndex: 0,
+              content: searchable,
+              embedding: vectorValues,
+            });
+          }
+
           const ok = await finishCaptureComplete(tx, {
             spaceId: payload.spaceId,
             eventId: payload.captureEventId,

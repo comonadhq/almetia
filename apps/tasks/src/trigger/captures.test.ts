@@ -1885,4 +1885,194 @@ describe("apps/tasks capture replay, URL status sync, and 30-day purge", () => {
     );
     expect(replayAfterRotate.outcome).toBe("completed");
   });
+
+  test("reconciles Markdown links on Note replay while preserving related_ai and rejecting cross-Space targets", async () => {
+    const uniq = Date.now();
+    const otherUserId = "bbbb9915-1111-4111-8111-111111111111";
+    await spaceDb.client`
+      insert into auth.users (id, email)
+      values (${otherUserId}, 'b15-replay-other@almetia.test')
+      on conflict (id) do nothing
+    `;
+    try {
+      const otherSpaceRows = await spaceDb.db
+        .select({ id: spaces.id })
+        .from(spaces)
+        .where(eq(spaces.ownerId, otherUserId))
+        .limit(1);
+      const otherSpaceId = otherSpaceRows[0]?.id;
+      if (otherSpaceId === undefined) throw new Error("Expected other Space");
+
+      const otherDocId = await withSpaceTransaction(
+        spaceDb,
+        { userId: otherUserId, role: "authenticated" },
+        async (tx) => {
+          const [doc] = await tx
+            .insert(documents)
+            .values({
+              spaceId: otherSpaceId,
+              kind: "web",
+              title: "Other Space Doc",
+              canonicalUrl: `https://example.com/other-space-replay-${uniq}`,
+              readingStatus: "inbox",
+              brainStatus: "none",
+              fetchStatus: "ready",
+            })
+            .returning({ id: documents.id });
+          if (doc === undefined) throw new Error("Expected otherDoc");
+          return doc.id;
+        },
+      );
+
+      const claim1 = randomUUID();
+      const claim2 = randomUUID();
+      const claimCross = randomUUID();
+      const slug = `b15-replay-reconcile-${uniq}`;
+
+      const seeded = await withSpaceTransaction(
+        spaceDb,
+        { userId: USER_ID, role: "authenticated" },
+        async (tx) => {
+          const [doc1] = await tx
+            .insert(documents)
+            .values({
+              spaceId,
+              kind: "web",
+              title: "Replay Target 1",
+              canonicalUrl: `https://example.com/b15-replay-1-${uniq}`,
+              readingStatus: "archived",
+              brainStatus: "evergreen",
+              fetchStatus: "ready",
+            })
+            .returning({ id: documents.id });
+          const [doc2] = await tx
+            .insert(documents)
+            .values({
+              spaceId,
+              kind: "web",
+              title: "Replay Target 2",
+              canonicalUrl: `https://example.com/b15-replay-2-${uniq}`,
+              readingStatus: "archived",
+              brainStatus: "evergreen",
+              fetchStatus: "ready",
+            })
+            .returning({ id: documents.id });
+          if (doc1 === undefined || doc2 === undefined) {
+            throw new Error("Expected seeded docs");
+          }
+
+          const payload1 = {
+            title: "Replay Note v1",
+            slug,
+            bodyMarkdown: `Cites [Target 1](almetia://document/${doc1.id}?rel=supports).`,
+          };
+          const ins1 = await tx.execute(sql`
+            insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+            values (${spaceId}::uuid, 'note', ${`b15-note-1-${uniq}`}, 'd1', ${JSON.stringify(payload1)}::jsonb)
+            returning id::text as id
+          `);
+          const event1 = String(Array.from(ins1)[0]?.id ?? "");
+          await tx.execute(sql`
+            select id from public.begin_capture_processing(${spaceId}::uuid, ${event1}::uuid, ${claim1}::uuid, 300)
+          `);
+          return { doc1Id: doc1.id, doc2Id: doc2.id, event1 };
+        },
+      );
+
+      const r1 = await executeCaptureReplay(
+        { spaceId, captureEventId: seeded.event1, claimToken: claim1 },
+        { spaceDb },
+      );
+      expect(r1.outcome).toBe("completed");
+      if (r1.outcome !== "completed" || !r1.resultNoteId) {
+        throw new Error("Expected replay 1 noteId");
+      }
+      const noteId = r1.resultNoteId;
+
+      const { event2, eventCross } = await withSpaceTransaction(
+        spaceDb,
+        { userId: USER_ID, role: "authenticated" },
+        async (tx) => {
+          await tx.insert(knowledgeLinks).values({
+            spaceId,
+            fromType: "note",
+            fromId: noteId,
+            toType: "document",
+            toId: seeded.doc1Id,
+            relation: "related_ai",
+          });
+
+          const payload2 = {
+            title: "Replay Note v2",
+            slug,
+            bodyMarkdown: `Now cites [Target 2](almetia://document/${seeded.doc2Id}?rel=contradicts).`,
+          };
+          const ins2 = await tx.execute(sql`
+            insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+            values (${spaceId}::uuid, 'note', ${`b15-note-2-${uniq}`}, 'd2', ${JSON.stringify(payload2)}::jsonb)
+            returning id::text as id
+          `);
+          const id2 = String(Array.from(ins2)[0]?.id ?? "");
+          await tx.execute(sql`
+            select id from public.begin_capture_processing(${spaceId}::uuid, ${id2}::uuid, ${claim2}::uuid, 300)
+          `);
+
+          const payloadCross = {
+            title: "Replay Cross Space",
+            slug: `cross-replay-${uniq}`,
+            bodyMarkdown: `Bad [Other](almetia://document/${otherDocId}).`,
+          };
+          const insCross = await tx.execute(sql`
+            insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+            values (${spaceId}::uuid, 'note', ${`b15-note-cross-${uniq}`}, 'dcross', ${JSON.stringify(payloadCross)}::jsonb)
+            returning id::text as id
+          `);
+          const idCross = String(Array.from(insCross)[0]?.id ?? "");
+          await tx.execute(sql`
+            select id from public.begin_capture_processing(${spaceId}::uuid, ${idCross}::uuid, ${claimCross}::uuid, 300)
+          `);
+
+          return { event2: id2, eventCross: idCross };
+        },
+      );
+
+      const r2 = await executeCaptureReplay(
+        { spaceId, captureEventId: event2, claimToken: claim2 },
+        { spaceDb },
+      );
+      expect(r2.outcome).toBe("completed");
+
+      const linksAfter = await spaceDb.db
+        .select({
+          toId: knowledgeLinks.toId,
+          relation: knowledgeLinks.relation,
+          deletedAt: knowledgeLinks.deletedAt,
+        })
+        .from(knowledgeLinks)
+        .where(eq(knowledgeLinks.fromId, noteId));
+
+      const active = linksAfter
+        .filter((row) => row.deletedAt === null)
+        .map((row) => ({ toId: row.toId, relation: row.relation }));
+      expect(active).toEqual([
+        { toId: seeded.doc1Id, relation: "related_ai" },
+        { toId: seeded.doc2Id, relation: "contradicts" },
+      ]);
+      const softDeleted = linksAfter.filter((row) => row.deletedAt !== null);
+      expect(softDeleted).toHaveLength(1);
+      expect(softDeleted[0]?.toId).toBe(seeded.doc1Id);
+      expect(softDeleted[0]?.relation).toBe("supports");
+
+      const rCross = await executeCaptureReplay(
+        { spaceId, captureEventId: eventCross, claimToken: claimCross },
+        { spaceDb },
+      );
+      expect(rCross.outcome).toBe("failed");
+      if (rCross.outcome === "failed") {
+        expect(rCross.errorCode).toBe("target_not_found");
+      }
+    } finally {
+      await spaceDb.client`delete from auth.users where id = ${otherUserId}`;
+    }
+  });
 });
