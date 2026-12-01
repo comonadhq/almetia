@@ -1292,4 +1292,167 @@ describe("@almetia/sqlite-sync B11 sync.push batching and capture_events pull", 
 
     reopenedStore.close();
   });
+
+  test("extracts reviewAck on review.event.record retry after an earlier pull already delivered the updated card", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceId(SPACE_ID);
+
+    const cardId = "44444444-4444-4444-8444-444444444444";
+    const hlId = "55555555-5555-4555-8555-555555555555";
+    const eventId = "66666666-6666-4666-8666-666666666666";
+    const opId = "77777777-7777-4777-8777-777777777777";
+    const initialDue = "2026-12-01T08:00:00.000Z";
+    const nextDue = "2026-12-04T08:00:00.000Z";
+
+    store.applyDelta({
+      cursorXid: 100,
+      cursorSeq: 10,
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [
+        {
+          id: hlId,
+          spaceId: SPACE_ID,
+          documentId: null,
+          text: "Review ack highlight",
+          note: null,
+          color: null,
+          locationStart: null,
+          contentHash: "hash-ack",
+          syncSeq: 8,
+          syncXid: 100,
+          updatedAt: initialDue,
+          deletedAt: null,
+        },
+      ],
+      recallCards: [
+        {
+          id: cardId,
+          spaceId: SPACE_ID,
+          highlightId: hlId,
+          noteId: null,
+          mode: "cloze",
+          front: "Ack {{c1::card}}",
+          back: null,
+          dueAt: initialDue,
+          reps: 0,
+          muted: false,
+          syncSeq: 9,
+          syncXid: 100,
+          updatedAt: initialDue,
+          deletedAt: null,
+        },
+      ],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+      learningEnrolments: [
+        {
+          id: "88888888-8888-4888-8888-888888888888",
+          spaceId: SPACE_ID,
+          highlightId: hlId,
+          noteId: null,
+          status: "active",
+          enrolledAt: initialDue,
+          syncSeq: 10,
+          syncXid: 100,
+          updatedAt: initialDue,
+          deletedAt: null,
+        },
+      ],
+      reviewEvents: [],
+    });
+
+    store.enqueueSyncOp(
+      {
+        clientOpId: opId,
+        kind: "review.event.record",
+        event: {
+          mode: "recall",
+          clientEventId: eventId,
+          cardId,
+          rating: 3,
+          reviewedAt: "2026-12-01T09:00:00.000Z",
+        },
+      },
+      { spaceId: SPACE_ID },
+    );
+
+    // Suppose the first push committed on the server, its HTTP response dropped,
+    // and a pull already delivered the updated card revision (xid: 105, seq: 15, reps: 1).
+    store.applyDelta({
+      cursorXid: 105,
+      cursorSeq: 15,
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [],
+      recallCards: [
+        {
+          id: cardId,
+          spaceId: SPACE_ID,
+          highlightId: hlId,
+          noteId: null,
+          mode: "cloze",
+          front: "Ack {{c1::card}}",
+          back: null,
+          dueAt: nextDue,
+          reps: 1,
+          muted: false,
+          syncSeq: 15,
+          syncXid: 105,
+          updatedAt: "2026-12-01T09:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+      learningEnrolments: [],
+      reviewEvents: [],
+    });
+
+    const retryFlush = await flushOutbox({
+      store,
+      spaceId: SPACE_ID,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-1",
+      nowIso: "2026-12-01T09:01:00.000Z",
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            results: [
+              {
+                clientOpId: opId,
+                kind: "review.event.record",
+                status: "applied",
+                replayed: true,
+                deduplicated: true,
+                card: {
+                  id: cardId,
+                  mode: "cloze",
+                  dueAt: nextDue,
+                  reps: 1,
+                  syncSeq: 15,
+                  syncXid: 105,
+                },
+              },
+            ],
+          }),
+          { status: 200 },
+        ),
+    });
+    expect(retryFlush.flushedCount).toBe(1);
+    expect(retryFlush.failedCount).toBe(0);
+
+    // At nextDue, the card MUST appear due instead of being suppressed forever.
+    const dueLater = store.listDueRecallCards("2026-12-04T09:00:00.000Z", 15);
+    expect(dueLater.map((c) => c.id)).toEqual([cardId]);
+    store.close();
+  });
 });

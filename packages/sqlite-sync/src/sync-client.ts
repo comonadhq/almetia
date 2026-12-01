@@ -1197,7 +1197,8 @@ export async function flushOutbox(
             case "applied": {
               const reviewAck =
                 entry.item.kind === "submit_review" ||
-                entry.item.kind === "recall.review"
+                entry.item.kind === "recall.review" ||
+                entry.item.kind === "review.event.record"
                   ? extractReviewAckFromOpResult(opResult)
                   : undefined;
               const entityTarget = lwwEntityTargetForTranslatedOp(entry.op);
