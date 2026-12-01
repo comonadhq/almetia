@@ -104,6 +104,7 @@
     "lint": "bun tooling/gates.ts \"oxlint=bunx --no-install oxlint --deny-warnings .\" \"manypkg=bunx --no-install manypkg check\"",
     "lint:react-doctor": "bun tooling/gates.ts --parallel \"react-doctor ui=cd packages/ui && bunx --no-install react-doctor . --blocking error --no-score --no-supply-chain --yes --no-respect-inline-disables\" \"react-doctor app=cd apps/app && bunx --no-install react-doctor . --blocking error --no-score --no-supply-chain --yes --no-respect-inline-disables\" \"react-doctor web=cd apps/web && bunx --no-install react-doctor . --blocking error --no-score --no-supply-chain --yes --no-respect-inline-disables\"",
     "parity:doors": "bun test tooling/parity/doors.test.ts",
+    "prepare": "bun tooling/ci-hooks.ts install-hooks",
     "schema:derive": "bun tooling/schema-derive.ts",
     "schema:drift": "bun tooling/schema-drift.ts",
     "supabase:start": "supabase start --workdir packages/supabase",

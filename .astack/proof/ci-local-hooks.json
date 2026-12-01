@@ -1,0 +1,179 @@
+{
+  "version": 1,
+  "change": "ci-local-hooks",
+  "base": "0ca213e08649d3fa5f6914317ef1aa0c14deb14a",
+  "scope": [
+    {
+      "path": ".astack/proof/*",
+      "obligation": "CI-HOOKS-CONFIG"
+    },
+    {
+      "path": "lefthook.yml",
+      "obligation": "CI-HOOKS-CONFIG"
+    },
+    {
+      "path": "package.json",
+      "obligation": "CI-HOOKS-CONFIG"
+    },
+    {
+      "path": "tooling/ci-hooks.ts",
+      "obligation": "CI-HOOKS-SELECTION"
+    },
+    {
+      "path": "tooling/ci-hooks.test.ts",
+      "obligation": "CI-HOOKS-SELECTION"
+    },
+    {
+      "path": "formal/CiLocalHooks.tla",
+      "obligation": "CI-HOOKS-CONFIG"
+    },
+    {
+      "path": "formal/CiLocalHooks.cfg",
+      "obligation": "CI-HOOKS-CONFIG"
+    },
+    {
+      "path": "formal/ci-local-hooks-contract.md",
+      "obligation": "CI-HOOKS-CONFIG"
+    },
+    {
+      "path": "formal/ci-local-hooks-links.json",
+      "obligation": "CI-HOOKS-CONFIG"
+    }
+  ],
+  "domain": {
+    "context": "Almetia",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "tooling/ci-hooks.ts",
+      "symbol": "selectAffectedTypecheckPackages"
+    },
+    "terms": ["Space", "Document", "Highlight"],
+    "invariants": [
+      {
+        "name": "Local hooks install automatically and match CI checks before push",
+        "modelRef": "CiParityRequiresInstalledLocalHooks"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0002-effect-stays-inside-domain-and-runtime-packages.md",
+        "decision": "D1"
+      }
+    ],
+    "controls": {
+      "matrix": "formal/ci-local-hooks-links.json",
+      "criteria": ["CI-HOOKS-SELECTION", "CI-HOOKS-CONFIG"]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "pure"
+    },
+    "objects": [
+      {
+        "name": "REACT_DOCTOR_PACKAGES",
+        "link": {
+          "path": "tooling/ci-hooks.ts",
+          "symbol": "REACT_DOCTOR_PACKAGES"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "selectAffectedReactPackages",
+        "from": "REACT_DOCTOR_PACKAGES",
+        "to": "REACT_DOCTOR_PACKAGES",
+        "link": {
+          "path": "tooling/ci-hooks.ts",
+          "symbol": "selectAffectedReactPackages"
+        },
+        "effects": []
+      },
+      {
+        "name": "selectAffectedTypecheckPackages",
+        "from": "REACT_DOCTOR_PACKAGES",
+        "to": "REACT_DOCTOR_PACKAGES",
+        "link": {
+          "path": "tooling/ci-hooks.ts",
+          "symbol": "selectAffectedTypecheckPackages"
+        },
+        "effects": []
+      }
+    ],
+    "composites": [],
+    "equality": "Deterministic changed-file to workspace package mapping for local hooks",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:ci-hooks-selection"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:ci-hooks-config"
+      }
+    ],
+    "typedWitness": "tooling/ci-hooks.test.ts"
+  },
+  "abstraction": {
+    "hides": "Changed-file React Doctor scoping, changed-package bun check typechecking, and CI-safe Lefthook installation behind tooling/ci-hooks.ts.",
+    "callersKnow": [
+      "Pre-commit runs format with stage_fixed, oxlint --deny-warnings, and react-doctor on changed React packages.",
+      "Pre-push runs format-check, oxlint, react-doctor, boundaries, and typecheck on changed packages.",
+      "bun install runs prepare to install Lefthook hooks automatically outside CI."
+    ],
+    "deletionTest": "Removing tooling/ci-hooks.ts drops pre-push typecheck/boundaries/react-doctor guards and automatic prepare installation.",
+    "alternatives": [
+      {
+        "name": "Run whole-monorepo react-doctor and typecheck unconditionally on every pre-commit",
+        "rejectedBecause": "Running react-doctor across all 3 React packages on non-React commits wastes several seconds per commit."
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "tooling/ci-hooks.ts",
+          "symbol": "shouldInstallHooks"
+        },
+        "modelAction": "InstallHooks"
+      },
+      {
+        "concrete": {
+          "path": "tooling/ci-hooks.ts",
+          "symbol": "selectAffectedTypecheckPackages"
+        },
+        "modelAction": "RunPrePush"
+      }
+    ],
+    "omitted": [
+      "Wall-clock hook durations under the 9-second budget are measured locally across 3 consecutive runs."
+    ]
+  },
+  "model": {
+    "module": "formal/CiLocalHooks.tla",
+    "config": "formal/CiLocalHooks.cfg",
+    "dependencies": [],
+    "bounds": [
+      "Single-developer commit-to-push hook lifecycle with CI parity check."
+    ],
+    "fairness": ["Weak fairness on ProgressAction"],
+    "invariants": ["TypeOK", "CiParityRequiresInstalledLocalHooks"],
+    "properties": ["EventuallyVerified"]
+  },
+  "negative": {
+    "file": "formal/CiLocalHooks.tla",
+    "action": "VerifyCiParity",
+    "original": "  /\\ prePushPassed = TRUE",
+    "replacement": "  /\\ TRUE",
+    "defect": "Removing the prePushPassed guard lets verification succeed before local pre-push checks run.",
+    "expect": {
+      "kind": "invariant",
+      "name": "CiParityRequiresInstalledLocalHooks"
+    }
+  },
+  "limits": [
+    "Finite model checks local hook installation and commit/push ordering.",
+    "CI still runs the exact same static and typecheck checks because hooks can be bypassed with --no-verify."
+  ]
+}

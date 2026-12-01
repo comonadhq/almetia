@@ -12,3 +12,29 @@ pre-commit:
     - name: oxlint
       glob: "*.{ts,tsx,js,jsx,mts,cts,mjs,cjs}"
       run: bunx --no-install oxlint --deny-warnings -- {staged_files}
+    - name: react-doctor
+      glob: "*.{ts,tsx,js,jsx}"
+      run: bun tooling/ci-hooks.ts react-doctor {staged_files}
+
+pre-push:
+  parallel: true
+  jobs:
+    - name: format-check
+      glob: "*.{ts,tsx,js,jsx,mts,cts,mjs,cjs,json,jsonc,css,md,yml,yaml,toml}"
+      exclude:
+        - "CLAUDE.md"
+        - "docs/plans/**"
+        - "**/*.generated.ts"
+      run: bun fmt --no-script --check --ignore-path .gitignore --ignore-path .formatignore {push_files}
+    - name: oxlint
+      glob: "*.{ts,tsx,js,jsx,mts,cts,mjs,cjs}"
+      run: bunx --no-install oxlint --deny-warnings -- {push_files}
+    - name: react-doctor
+      glob: "*.{ts,tsx,js,jsx}"
+      run: bun tooling/ci-hooks.ts react-doctor {push_files}
+    - name: boundaries
+      glob: "*.{ts,tsx,js,jsx,mts,cts}"
+      run: bun run boundaries:check
+    - name: typecheck
+      glob: "*.{ts,tsx,js,jsx,mts,cts,json}"
+      run: bun tooling/ci-hooks.ts typecheck {push_files}
