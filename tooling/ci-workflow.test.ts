@@ -145,8 +145,8 @@ describe("tooling/ci-workflow", () => {
       "static",
       "typecheck",
       "test-unit",
-      "test",
-      "test-ui",
+      "test-db-shard",
+      "test-ui-shard",
       "build",
       "proof",
     ] as const;
@@ -159,6 +159,11 @@ describe("tooling/ci-workflow", () => {
         expect(step["continue-on-error"]).not.toBe(true);
       }
     }
+
+    expect(normalizeNeeds(parsed.jobs.test?.needs)).toEqual(["test-db-shard"]);
+    expect(normalizeNeeds(parsed.jobs["test-ui"]?.needs)).toEqual([
+      "test-ui-shard",
+    ]);
 
     const staticCheckSteps = (parsed.jobs.static?.steps ?? []).filter((step) =>
       [
@@ -175,7 +180,15 @@ describe("tooling/ci-workflow", () => {
     }
 
     const rollupNeeds = normalizeNeeds(parsed.jobs.check?.needs);
-    for (const jobName of parallelJobs) {
+    for (const jobName of [
+      "static",
+      "typecheck",
+      "test",
+      "test-unit",
+      "test-ui",
+      "build",
+      "proof",
+    ]) {
       expect(rollupNeeds).toContain(jobName);
     }
 
@@ -200,7 +213,9 @@ describe("tooling/ci-workflow", () => {
       "static",
       "typecheck",
       "test-unit",
+      "test-db-shard",
       "test",
+      "test-ui-shard",
       "test-ui",
       "build",
     ]) {
