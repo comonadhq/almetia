@@ -62,7 +62,7 @@ export interface DocumentReaderHighlightRow {
   readonly id: string;
   readonly text: string;
   readonly note: string | null;
-  readonly color?: string | null;
+  readonly color: string | null;
   readonly anchor_json: string | null;
   readonly sync_seq: number;
 }

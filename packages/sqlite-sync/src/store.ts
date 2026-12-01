@@ -66,6 +66,7 @@ const LocalHighlightRowSchema = z.object({
   document_id: z.string().nullable(),
   text: z.string(),
   note: z.string().nullable(),
+  color: z.string().nullable(),
   provenance: z.string().nullable(),
   attributed_to: z.string().nullable(),
   attributed_work: z.string().nullable(),
@@ -2629,7 +2630,7 @@ export function createLocalSpaceStore(
         documentId !== undefined
           ? driver.all(
               `select
-                 id, document_id, text, note, provenance,
+                 id, document_id, text, note, color, provenance,
                  attributed_to, attributed_work, attributed_url,
                  attributed_locator, converted_from_document_id,
                  anchor_json, sync_seq
@@ -2639,7 +2640,7 @@ export function createLocalSpaceStore(
             )
           : driver.all(
               `select
-                 id, document_id, text, note, provenance,
+                 id, document_id, text, note, color, provenance,
                  attributed_to, attributed_work, attributed_url,
                  attributed_locator, converted_from_document_id,
                  anchor_json, sync_seq

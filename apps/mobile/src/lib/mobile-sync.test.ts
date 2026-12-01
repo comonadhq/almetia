@@ -1170,6 +1170,7 @@ describe("@almetia/mobile typed sync.push outbox helpers", () => {
     expect(beforeSyncView.highlights).toHaveLength(1);
     expect(beforeSyncView.highlights[0]?.id).toBe(queued.value.outboxId);
     expect(beforeSyncView.highlights[0]?.text).toBe(phrase);
+    expect(beforeSyncView.highlights[0]?.color).toBe("blue");
 
     const flushResult = await flushOutbox({
       store,
@@ -1218,6 +1219,7 @@ describe("@almetia/mobile typed sync.push outbox helpers", () => {
     });
     expect(afterFlushView.highlights).toHaveLength(1);
     expect(afterFlushView.highlights[0]?.id).toBe(serverHighlightId);
+    expect(afterFlushView.highlights[0]?.color).toBe("blue");
 
     store.applyDelta({
       cursorXid: 2,
@@ -1257,6 +1259,7 @@ describe("@almetia/mobile typed sync.push outbox helpers", () => {
     });
     expect(afterPullView.highlights).toHaveLength(1);
     expect(afterPullView.highlights[0]?.id).toBe(serverHighlightId);
+    expect(afterPullView.highlights[0]?.color).toBe("blue");
 
     store.close();
   });
