@@ -18,6 +18,7 @@ import {
   withSpaceTransaction,
 } from "@almetia/db";
 import { chunkMarkdown } from "@almetia/domain-ingestion";
+import { foldRecallCard, type RecallEvent } from "@almetia/domain-recall";
 import {
   type ExportBundleV1,
   type ExportCreateInput,
@@ -39,7 +40,9 @@ import {
   type ExportTag,
   filterExportManifestForProject,
   type KnowledgeEntityType,
+  type RecallMode,
   renderExportBundle,
+  type ReviewRating,
   SPACE_DELETE_CONFIRMATION,
   type SpaceDeleteInput,
   type SpaceDeleteResult,
@@ -1374,8 +1377,14 @@ async function replayReviewEvents(
   tx: AlmetiaDb,
   spaceId: string,
   items: readonly ExportReviewEvent[],
-): Promise<{ readonly inserted: number; readonly skipped: number }> {
-  if (items.length === 0) return { inserted: 0, skipped: 0 };
+): Promise<{
+  readonly inserted: number;
+  readonly skipped: number;
+  readonly insertedRecallCardIds: ReadonlySet<string>;
+}> {
+  if (items.length === 0) {
+    return { inserted: 0, skipped: 0, insertedRecallCardIds: new Set() };
+  }
 
   const seenClientIds = new Set<string>();
   for (const item of items) {
@@ -1485,6 +1494,7 @@ async function replayReviewEvents(
 
   let inserted = 0;
   let skipped = 0;
+  const insertedRecallCardIds = new Set<string>();
 
   for (const item of items) {
     const existingForClient = existingByClient.get(item.clientEventId);
@@ -1522,6 +1532,9 @@ async function replayReviewEvents(
 
     if (insertedRows.length === 1) {
       inserted += 1;
+      if (item.mode === "recall" && item.cardId !== null) {
+        insertedRecallCardIds.add(item.cardId);
+      }
       continue;
     }
 
@@ -1559,7 +1572,158 @@ async function replayReviewEvents(
     skipped += 1;
   }
 
-  return { inserted, skipped };
+  return { inserted, skipped, insertedRecallCardIds };
+}
+
+function asRecallMode(value: string): RecallMode {
+  return value === "qa" ? "qa" : "cloze";
+}
+
+function asReviewRating(value: number | null): ReviewRating | null {
+  switch (value) {
+    case 1:
+    case 2:
+    case 3:
+    case 4:
+      return value;
+    default:
+      return null;
+  }
+}
+
+async function reconcileRestoredRecallCards(
+  tx: AlmetiaDb,
+  spaceId: string,
+  manifest: ExportManifestV1,
+  insertedRecallCardIds: ReadonlySet<string>,
+): Promise<void> {
+  const touchedCardIds = Array.from(
+    new Set([
+      ...manifest.recallCards.map((card) => card.id),
+      ...insertedRecallCardIds,
+    ]),
+  );
+  if (touchedCardIds.length === 0) return;
+
+  const cardRows = await tx
+    .select({
+      id: recallCards.id,
+      mode: recallCards.mode,
+      createdAt: recallCards.createdAt,
+      muted: recallCards.muted,
+    })
+    .from(recallCards)
+    .where(
+      and(
+        eq(recallCards.spaceId, spaceId),
+        inArray(recallCards.id, touchedCardIds),
+        isNull(recallCards.deletedAt),
+      ),
+    )
+    .orderBy(asc(recallCards.id))
+    .for("update");
+  if (cardRows.length === 0) return;
+
+  const dbEventRows = await tx
+    .select({
+      cardId: reviewEvents.cardId,
+      clientEventId: reviewEvents.clientEventId,
+      rating: reviewEvents.rating,
+      clientReviewedAt: reviewEvents.clientReviewedAt,
+      receivedAt: reviewEvents.receivedAt,
+      durationMs: reviewEvents.durationMs,
+    })
+    .from(reviewEvents)
+    .where(
+      and(
+        eq(reviewEvents.spaceId, spaceId),
+        inArray(reviewEvents.cardId, touchedCardIds),
+        eq(reviewEvents.mode, "recall"),
+      ),
+    );
+
+  const dbEventsByCard = new Map<string, (typeof dbEventRows)[number][]>();
+  for (const row of dbEventRows) {
+    if (row.cardId === null) continue;
+    const list = dbEventsByCard.get(row.cardId);
+    if (list !== undefined) {
+      list.push(row);
+    } else {
+      dbEventsByCard.set(row.cardId, [row]);
+    }
+  }
+
+  const manifestEventIdsByCard = new Map<string, Set<string>>();
+  for (const ev of manifest.reviewEvents) {
+    if (ev.mode !== "recall" || ev.cardId === null) continue;
+    const set = manifestEventIdsByCard.get(ev.cardId);
+    const canonicalId = ev.clientEventId.toLowerCase();
+    if (set !== undefined) {
+      set.add(canonicalId);
+    } else {
+      manifestEventIdsByCard.set(ev.cardId, new Set([canonicalId]));
+    }
+  }
+
+  const manifestCardIds = new Set(manifest.recallCards.map((card) => card.id));
+
+  for (const card of cardRows) {
+    const dbCardEvents = dbEventsByCard.get(card.id) ?? [];
+    if (dbCardEvents.length === 0) continue;
+
+    const manifestEventIds = manifestEventIdsByCard.get(card.id);
+    const hasRetainedExtraEvent = dbCardEvents.some(
+      (ev) => !manifestEventIds?.has(ev.clientEventId.toLowerCase()),
+    );
+    const receivedNewEventsWithoutManifestCard =
+      !manifestCardIds.has(card.id) && insertedRecallCardIds.has(card.id);
+    if (!hasRetainedExtraEvent && !receivedNewEventsWithoutManifestCard) {
+      continue;
+    }
+
+    const ledgerEvents: RecallEvent[] = [];
+    for (const row of dbCardEvents) {
+      const rating = asReviewRating(row.rating);
+      if (rating === null) continue;
+      ledgerEvents.push({
+        mode: "recall",
+        clientEventId: row.clientEventId,
+        cardId: card.id,
+        rating,
+        clientReviewedAt: row.clientReviewedAt,
+        receivedAt: row.receivedAt,
+        durationMs: row.durationMs,
+      });
+    }
+    if (ledgerEvents.length === 0) continue;
+
+    const folded = foldRecallCard(
+      {
+        id: card.id,
+        mode: asRecallMode(card.mode),
+        createdAt: card.createdAt,
+        muted: card.muted,
+      },
+      ledgerEvents,
+    );
+
+    await tx
+      .update(recallCards)
+      .set({
+        dueAt: folded.dueAt,
+        stability: folded.stability,
+        difficulty: folded.difficulty,
+        elapsedDays: folded.elapsedDays,
+        scheduledDays: folded.scheduledDays,
+        reps: folded.reps,
+        lapses: folded.lapses,
+        state: folded.state,
+        lastReviewAt: folded.lastReviewAt,
+      })
+      .where(
+        and(eq(recallCards.spaceId, spaceId), eq(recallCards.id, card.id)),
+      );
+  }
 }
 
 interface PendingChunkInsert {
@@ -1781,6 +1945,12 @@ export async function restoreSpaceExport(
           tx,
           actor.spaceId,
           manifest.reviewEvents,
+        );
+        await reconcileRestoredRecallCards(
+          tx,
+          actor.spaceId,
+          manifest,
+          reviewResult.insertedRecallCardIds,
         );
         const chunksRebuilt = await rebuildRestoredChunks(
           tx,

@@ -1221,4 +1221,171 @@ describe("B17 export, restore, and interactive Space deletion", () => {
         ?.sourceId,
     ).toBe(concurrentSourceId);
   });
+
+  test("reconciles restored Recall Card FSRS state against retained review_events when restoring an older export into the same Space", async () => {
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/b17-fold", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+    });
+
+    const docId = randomUUID();
+    const hlId = randomUUID();
+    const cardId = randomUUID();
+    const createdAt = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000);
+
+    await spaceDb.db.insert(documents).values({
+      id: docId,
+      spaceId: spaceCId,
+      kind: "book",
+      title: "Spaced Repetition Handbook",
+      readingStatus: "archived",
+      brainStatus: "evergreen",
+      fetchStatus: "ready",
+    });
+    await spaceDb.db.insert(highlights).values({
+      id: hlId,
+      spaceId: spaceCId,
+      documentId: docId,
+      text: "Retrieval practice strengthens long-term memory traces.",
+      contentHash: sha256Hex("retrieval-practice-finding-4"),
+    });
+    await spaceDb.db.insert(learningEnrolments).values({
+      id: randomUUID(),
+      spaceId: spaceCId,
+      highlightId: hlId,
+      status: "active",
+      enrolledAt: createdAt,
+    });
+    await spaceDb.db.insert(recallCards).values({
+      id: cardId,
+      spaceId: spaceCId,
+      highlightId: hlId,
+      mode: "cloze",
+      front: "{{c1::Retrieval practice}} strengthens memory traces.",
+      back: "Retrieval practice",
+      dueAt: createdAt,
+      stability: 0,
+      difficulty: 0,
+      elapsedDays: 0,
+      scheduledDays: 0,
+      reps: 0,
+      lapses: 0,
+      state: 0,
+      lastReviewAt: null,
+      muted: false,
+      createdAt,
+      updatedAt: createdAt,
+    });
+
+    // Export at 0 reviews
+    const zeroReviewExportResp = await app.request("/v1/export", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwtC}`,
+      },
+      body: JSON.stringify({}),
+    });
+    expect(zeroReviewExportResp.status).toBe(200);
+    const zeroReviewBundle = ExportBundleV1Schema.parse(
+      await zeroReviewExportResp.json(),
+    );
+
+    const submitReview = async (daysAgo: number, rating: 1 | 2 | 3 | 4) => {
+      const reviewedAt = new Date(
+        Date.now() - daysAgo * 24 * 60 * 60 * 1000,
+      ).toISOString();
+      const resp = await app.request("/v1/recall/review", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${jwtC}`,
+        },
+        body: JSON.stringify({
+          cardId,
+          rating,
+          eventId: randomUUID(),
+          reviewedAt,
+        }),
+      });
+      expect(resp.status).toBe(200);
+    };
+
+    // Review 1 -> export (1 review in archive)
+    await submitReview(6, 3);
+    const oneReviewExportResp = await app.request("/v1/export", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwtC}`,
+      },
+      body: JSON.stringify({}),
+    });
+    expect(oneReviewExportResp.status).toBe(200);
+    const oneReviewBundle = ExportBundleV1Schema.parse(
+      await oneReviewExportResp.json(),
+    );
+    expect(
+      oneReviewBundle.manifest.recallCards.find((card) => card.id === cardId)
+        ?.reps,
+    ).toBe(1);
+
+    // Reviews 2 and 3 after export
+    await submitReview(3, 3);
+    await submitReview(1, 4);
+
+    const [beforeRestoreCard] = await spaceDb.db
+      .select()
+      .from(recallCards)
+      .where(eq(recallCards.id, cardId));
+    expect(beforeRestoreCard?.reps).toBe(3);
+    if (beforeRestoreCard === undefined) return;
+
+    // Restore older 1-review export into the same Space -> retained 3-review ledger must win
+    const restoreOneResp = await app.request("/v1/export/restore", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwtC}`,
+      },
+      body: JSON.stringify({ manifest: oneReviewBundle.manifest }),
+    });
+    expect(restoreOneResp.status).toBe(200);
+
+    const [afterOneRestoreCard] = await spaceDb.db
+      .select()
+      .from(recallCards)
+      .where(eq(recallCards.id, cardId));
+    expect(afterOneRestoreCard?.reps).toBe(3);
+    expect(afterOneRestoreCard?.stability).toBe(beforeRestoreCard.stability);
+    expect(afterOneRestoreCard?.difficulty).toBe(beforeRestoreCard.difficulty);
+    expect(afterOneRestoreCard?.dueAt.getTime()).toBe(
+      beforeRestoreCard.dueAt.getTime(),
+    );
+    expect(afterOneRestoreCard?.lastReviewAt?.getTime()).toBe(
+      beforeRestoreCard.lastReviewAt?.getTime(),
+    );
+    expect(afterOneRestoreCard?.state).toBe(beforeRestoreCard.state);
+
+    // Restore even older 0-review export -> retained 3-review ledger still wins
+    const restoreZeroResp = await app.request("/v1/export/restore", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwtC}`,
+      },
+      body: JSON.stringify({ manifest: zeroReviewBundle.manifest }),
+    });
+    expect(restoreZeroResp.status).toBe(200);
+
+    const [afterZeroRestoreCard] = await spaceDb.db
+      .select()
+      .from(recallCards)
+      .where(eq(recallCards.id, cardId));
+    expect(afterZeroRestoreCard?.reps).toBe(3);
+    expect(afterZeroRestoreCard?.dueAt.getTime()).toBe(
+      beforeRestoreCard.dueAt.getTime(),
+    );
+  });
 });
