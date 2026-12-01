@@ -1,0 +1,149 @@
+import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { z } from "zod";
+import {
+  buildReverseImportGraph,
+  loadFullSuiteInputsConfig,
+  selectAffectedTests,
+} from "./ci-affected";
+
+const CHECK_WORKFLOW_PATH = resolve(
+  import.meta.dir,
+  "../.github/workflows/check.yml",
+);
+const AGENTS_MD_PATH = resolve(import.meta.dir, "../AGENTS.md");
+
+describe("tooling/ci-affected", () => {
+  test("[control:ci-affected-full-triggers] merge_group, push, workflow_dispatch, and lockfile or workflow changes always force the full suite", () => {
+    const graph = buildReverseImportGraph();
+    const config = loadFullSuiteInputsConfig();
+
+    for (const eventName of ["merge_group", "push", "workflow_dispatch"]) {
+      const res = selectAffectedTests({
+        eventName,
+        changedFiles: ["apps/docs/src/lib/origins.ts"],
+        ...graph,
+        config,
+      });
+      expect(res.ok).toBe(true);
+      expect(res.mode).toBe("full");
+      expect(res.unitFiles).toEqual(graph.allUnitFiles);
+      expect(res.dbFiles).toEqual(graph.allDbFiles);
+      expect(res.uiFiles).toEqual(graph.allUiFiles);
+    }
+
+    for (const triggerFile of [
+      "bun.lock",
+      "package.json",
+      "turbo.json",
+      ".github/workflows/check.yml",
+      "packages/supabase/supabase/migrations/20261129000000_initial_spine.sql",
+      "tooling/ci/full-suite-inputs.json",
+    ]) {
+      const res = selectAffectedTests({
+        eventName: "pull_request",
+        changedFiles: [triggerFile],
+        ...graph,
+        config,
+      });
+      expect(res.ok).toBe(true);
+      expect(res.mode).toBe("full");
+      expect(res.unitFiles).toEqual(graph.allUnitFiles);
+      expect(res.dbFiles).toEqual(graph.allDbFiles);
+      expect(res.uiFiles).toEqual(graph.allUiFiles);
+    }
+  });
+
+  test("[control:ci-affected-graph] PR changes narrow selection via transitive workspace import graph and UI route map", () => {
+    const graph = buildReverseImportGraph();
+    const config = loadFullSuiteInputsConfig();
+
+    const docsRes = selectAffectedTests({
+      eventName: "pull_request",
+      changedFiles: ["apps/docs/src/lib/origins.ts"],
+      ...graph,
+      config,
+    });
+    expect(docsRes.ok).toBe(true);
+    expect(docsRes.mode).toBe("affected");
+    expect(docsRes.unitFiles).toContain("apps/docs/src/lib/origins.test.ts");
+    expect(docsRes.dbFiles).toEqual([]);
+    expect(docsRes.uiFiles).toEqual([]);
+
+    const recallRes = selectAffectedTests({
+      eventName: "pull_request",
+      changedFiles: ["packages/domain-recall/src/scheduler.ts"],
+      ...graph,
+      config,
+    });
+    expect(recallRes.ok).toBe(true);
+    expect(recallRes.mode).toBe("affected");
+    expect(recallRes.unitFiles).toContain(
+      "packages/domain-recall/src/scheduler.test.ts",
+    );
+    expect(recallRes.dbFiles.length).toBeGreaterThan(0);
+    expect(recallRes.uiFiles).toEqual(graph.allUiFiles);
+
+    const readerRes = selectAffectedTests({
+      eventName: "pull_request",
+      changedFiles: ["apps/app/src/components/reader/reader-shell.tsx"],
+      ...graph,
+      config,
+    });
+    expect(readerRes.ok).toBe(true);
+    expect(readerRes.mode).toBe("affected");
+    expect(readerRes.dbFiles).toEqual([]);
+    expect(readerRes.uiFiles).toEqual([
+      "tooling/e2e/ui-smoke-interactions.spec.ts",
+      "tooling/e2e/ui-smoke-routes-projects.spec.ts",
+      "tooling/e2e/ui-smoke-web-reader.spec.ts",
+    ]);
+  });
+
+  test("[control:ci-affected-guard] fails safe when a changed source file selects zero tests, allows docs-only changes, and documents local loop in AGENTS.md", () => {
+    const graph = buildReverseImportGraph();
+    const config = loadFullSuiteInputsConfig();
+
+    const unmappedSource = selectAffectedTests({
+      eventName: "pull_request",
+      changedFiles: ["apps/web/src/untested-deliberate-miss.ts"],
+      ...graph,
+      config,
+    });
+    expect(unmappedSource.ok).toBe(false);
+    expect(unmappedSource.reason).toBe("no-test-selected");
+    if (!unmappedSource.ok) {
+      expect(unmappedSource.unmatchedSourceFiles).toEqual([
+        "apps/web/src/untested-deliberate-miss.ts",
+      ]);
+    }
+
+    const docsOnly = selectAffectedTests({
+      eventName: "pull_request",
+      changedFiles: ["docs/ci/baseline.md"],
+      ...graph,
+      config,
+    });
+    expect(docsOnly.ok).toBe(true);
+    expect(docsOnly.unitFiles).toEqual([]);
+    expect(docsOnly.dbFiles).toEqual([]);
+    expect(docsOnly.uiFiles).toEqual([]);
+
+    const workflow = z
+      .object({
+        jobs: z.record(
+          z.string(),
+          z.object({
+            needs: z.union([z.string(), z.array(z.string())]).optional(),
+          }),
+        ),
+      })
+      .parse(Bun.YAML.parse(readFileSync(CHECK_WORKFLOW_PATH, "utf8")));
+    expect(workflow.jobs["select-tests"]).toBeDefined();
+
+    const agentsDoc = readFileSync(AGENTS_MD_PATH, "utf8");
+    expect(agentsDoc).toContain("bun test --changed");
+    expect(agentsDoc).toContain("bun run test");
+  });
+});

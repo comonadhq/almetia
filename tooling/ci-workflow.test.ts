@@ -104,9 +104,7 @@ describe("tooling/ci-workflow", () => {
     const parallelJobs = [
       "static",
       "typecheck",
-      "test-unit",
-      "test-db-shard",
-      "test-ui-shard",
+      "select-tests",
       "build",
       "proof",
     ] as const;
@@ -120,8 +118,21 @@ describe("tooling/ci-workflow", () => {
       }
     }
 
-    expect(normalizeNeeds(parsed.jobs.test?.needs)).toEqual(["test-db-shard"]);
+    expect(normalizeNeeds(parsed.jobs["test-unit"]?.needs)).toEqual([
+      "select-tests",
+    ]);
+    expect(normalizeNeeds(parsed.jobs["test-db-shard"]?.needs)).toEqual([
+      "select-tests",
+    ]);
+    expect(normalizeNeeds(parsed.jobs["test-ui-shard"]?.needs)).toEqual([
+      "select-tests",
+    ]);
+    expect(normalizeNeeds(parsed.jobs.test?.needs)).toEqual([
+      "select-tests",
+      "test-db-shard",
+    ]);
     expect(normalizeNeeds(parsed.jobs["test-ui"]?.needs)).toEqual([
+      "select-tests",
       "test-ui-shard",
     ]);
 
@@ -143,6 +154,7 @@ describe("tooling/ci-workflow", () => {
     for (const jobName of [
       "static",
       "typecheck",
+      "select-tests",
       "test",
       "test-unit",
       "test-ui",
@@ -172,6 +184,7 @@ describe("tooling/ci-workflow", () => {
     for (const jobName of [
       "static",
       "typecheck",
+      "select-tests",
       "test-unit",
       "test-db-shard",
       "test",
