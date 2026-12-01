@@ -806,4 +806,185 @@ describe("B14 mobile offline review, local FSRS fold, Reflect-to-Note, and widge
 
     store.close();
   });
+
+  test("suppresses acknowledged Recall grades when delta pull fails and preserves newer card projections ahead of partial ledgers", async () => {
+    const store = await seedMobileStore();
+    const priorReviewAt = "2026-11-29T09:00:00.000Z";
+    const priorEventId = "90000000-0000-4000-8000-000000000091";
+    store.applyDelta({
+      cursorSeq: 22,
+      nextCursor: { xid: 1, seq: 22 },
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [],
+      notes: [],
+      recallCards: [
+        {
+          id: CARD_ID,
+          spaceId: SPACE_ID,
+          highlightId: HL_RECALL_ID,
+          noteId: null,
+          mode: "cloze",
+          front: "Active {{c1::retrieval}} strengthens memory traces.",
+          back: "retrieval",
+          dueAt: "2026-12-01T09:00:00.000Z",
+          stability: 1.5,
+          difficulty: 5.0,
+          elapsedDays: 0,
+          scheduledDays: 2,
+          reps: 1,
+          lapses: 0,
+          state: 2,
+          lastReviewAt: priorReviewAt,
+          muted: false,
+          syncSeq: 21,
+          createdAt: "2026-11-28T08:10:00.000Z",
+          updatedAt: priorReviewAt,
+          deletedAt: null,
+        },
+      ],
+      reviewEvents: [
+        {
+          id: "91000000-0000-4000-8000-000000000091",
+          spaceId: SPACE_ID,
+          clientEventId: priorEventId,
+          mode: "recall",
+          highlightId: HL_RECALL_ID,
+          noteId: null,
+          cardId: CARD_ID,
+          rating: 3,
+          surface: null,
+          reviewedAt: priorReviewAt,
+          clientReviewedAt: priorReviewAt,
+          receivedAt: priorReviewAt,
+          durationMs: 1200,
+          syncSeq: 22,
+          syncXid: 1,
+          createdAt: priorReviewAt,
+        },
+      ],
+    });
+
+    const beforeGrade = readVerifiedMobileReviewSession({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      nowIso: NOW_ISO,
+      seed: 20261201,
+    });
+    expect(beforeGrade.recall.map((item) => item.cardId)).toEqual([CARD_ID]);
+
+    const secondEventId = "90000000-0000-4000-8000-000000000092";
+    const outcome = recordMobileReviewEvent({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      event: {
+        clientEventId: ClientEventIdSchema.parse(secondEventId),
+        mode: "recall",
+        cardId: CARD_ID,
+        rating: 3,
+        reviewedAt: NOW_ISO,
+      },
+    });
+    expect(outcome.kind).toBe("ok");
+
+    await expect(
+      syncMobileSpace({
+        store,
+        spaceId: SPACE_ID,
+        apiBaseUrl: "http://api.local",
+        authToken: "jwt-mobile",
+        nowIso: NOW_ISO,
+        fetchFn: async (url, init) => {
+          if (url.endsWith("/v1/space/me")) {
+            return new Response(JSON.stringify({ id: SPACE_ID }), {
+              status: 200,
+            });
+          }
+          if (url.endsWith("/v1/sync/push")) {
+            const parsed = JSON.parse(String(init?.body ?? "{}")) as {
+              ops: SyncPushOpInput[];
+            };
+            return new Response(
+              JSON.stringify({
+                results: parsed.ops.map((op) => ({
+                  clientOpId: op.clientOpId,
+                  status: "applied",
+                  entityId: CARD_ID,
+                  serverRecord: {
+                    id: CARD_ID,
+                    dueAt: "2026-12-10T12:00:00.000Z",
+                    reps: 2,
+                    syncSeq: 25,
+                    syncXid: 2,
+                  },
+                })),
+              }),
+              { status: 200 },
+            );
+          }
+          return new Response("Pull temporarily unavailable", { status: 503 });
+        },
+      }),
+    ).rejects.toThrow();
+
+    expect(store.listOutbox({ spaceId: SPACE_ID })).toHaveLength(0);
+
+    const afterPushBeforePull = readVerifiedMobileReviewSession({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      nowIso: NOW_ISO,
+      seed: 20261201,
+    });
+    expect(afterPushBeforePull.recall).toHaveLength(0);
+    expect(afterPushBeforePull.totalDueRecall).toBe(0);
+
+    store.applyDelta({
+      cursorSeq: 25,
+      nextCursor: { xid: 2, seq: 25 },
+      hasMore: true,
+      documents: [],
+      snapshots: [],
+      highlights: [],
+      notes: [],
+      recallCards: [
+        {
+          id: CARD_ID,
+          spaceId: SPACE_ID,
+          highlightId: HL_RECALL_ID,
+          noteId: null,
+          mode: "cloze",
+          front: "Active {{c1::retrieval}} strengthens memory traces.",
+          back: "retrieval",
+          dueAt: "2026-12-10T12:00:00.000Z",
+          stability: 6.4,
+          difficulty: 4.9,
+          elapsedDays: 2,
+          scheduledDays: 9,
+          reps: 2,
+          lapses: 0,
+          state: 2,
+          lastReviewAt: NOW_ISO,
+          muted: false,
+          syncSeq: 25,
+          syncXid: 2,
+          createdAt: "2026-11-28T08:10:00.000Z",
+          updatedAt: NOW_ISO,
+          deletedAt: null,
+        },
+      ],
+      reviewEvents: [],
+    });
+
+    const afterPartialCardPull = readVerifiedMobileReviewSession({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      nowIso: NOW_ISO,
+      seed: 20261201,
+    });
+    expect(afterPartialCardPull.recall).toHaveLength(0);
+    expect(afterPartialCardPull.totalDueRecall).toBe(0);
+
+    store.close();
+  });
 });

@@ -723,6 +723,7 @@ export interface LocalSpaceStore {
   readonly listReviewEvents: (
     cardId?: string,
   ) => readonly LocalReviewEventRow[];
+  readonly listAcknowledgedReviewCardIds: () => ReadonlySet<string>;
   readonly recordReview: (input: LocalReviewInput) => RecordedReview;
   readonly enqueueSyncOp: (
     op: SyncPushOpInput,
@@ -2975,6 +2976,27 @@ export function createLocalSpaceStore(
     });
   }
 
+  function readAcknowledgedReviewCardIds(): ReadonlySet<string> {
+    const activeSpaceId = getActiveSpaceId();
+    const ackRows =
+      activeSpaceId !== null
+        ? driver.all(
+            `select card_id
+             from acknowledged_reviews
+             where space_id = ? or space_id = ''`,
+            [activeSpaceId],
+          )
+        : driver.all("select card_id from acknowledged_reviews");
+    const cardIds = new Set<string>();
+    for (const row of ackRows) {
+      const parsedRow = CardIdRowSchema.safeParse(row);
+      if (parsedRow.success) {
+        cardIds.add(parsedRow.data.card_id);
+      }
+    }
+    return cardIds;
+  }
+
   function readSuppressedReviewCardIds(): ReadonlySet<string> {
     const activeSpaceId = getActiveSpaceId();
     const rows =
@@ -3012,20 +3034,8 @@ export function createLocalSpaceStore(
         }
       } catch {}
     }
-    const ackRows =
-      activeSpaceId !== null
-        ? driver.all(
-            `select card_id
-             from acknowledged_reviews
-             where space_id = ? or space_id = ''`,
-            [activeSpaceId],
-          )
-        : driver.all("select card_id from acknowledged_reviews");
-    for (const row of ackRows) {
-      const parsedRow = CardIdRowSchema.safeParse(row);
-      if (parsedRow.success) {
-        cardIds.add(parsedRow.data.card_id);
-      }
+    for (const cardId of readAcknowledgedReviewCardIds()) {
+      cardIds.add(cardId);
     }
     return cardIds;
   }
@@ -3587,6 +3597,9 @@ export function createLocalSpaceStore(
                order by reviewed_at desc, id desc`,
             );
       return rows.map((row) => LocalReviewEventRowSchema.parse(row));
+    },
+    listAcknowledgedReviewCardIds() {
+      return readAcknowledgedReviewCardIds();
     },
     listProjectItems(projectId) {
       const rows =

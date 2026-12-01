@@ -313,7 +313,7 @@ function foldStoredRecallCard(
     parseDateOr(card.due_at, fallbackNow),
   );
 
-  if (syncedEvents.length === 0 && queuedEvents.length === 0 && card.reps > 0) {
+  if (queuedEvents.length === 0 && card.reps > syncedEvents.length) {
     return {
       id: card.id,
       mode: asRecallMode(card.mode),
@@ -721,8 +721,10 @@ export function readVerifiedMobileReviewSession(params: {
     readonly author: string | null;
   }
 
+  const acknowledgedCardIds = store.listAcknowledgedReviewCardIds();
   const recallCandidates: RecallCandidateWithMeta[] = [];
   for (const card of store.listRecallCards()) {
+    if (acknowledgedCardIds.has(card.id)) continue;
     const subject = resolveCardSubject(card);
     if (subject === null) continue;
     const subjectKey = mobileLearningSubjectKey(subject);
