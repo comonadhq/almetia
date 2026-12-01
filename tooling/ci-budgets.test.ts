@@ -38,10 +38,28 @@ describe("tooling/ci-budgets", () => {
           durationSeconds: 38,
         },
         {
+          name: "select-tests",
+          status: "completed",
+          conclusion: "success",
+          durationSeconds: 10,
+        },
+        {
+          name: "test-unit",
+          status: "completed",
+          conclusion: "success",
+          durationSeconds: 40,
+        },
+        {
           name: "test-db-shard (1)",
           status: "completed",
           conclusion: "success",
           durationSeconds: 82,
+        },
+        {
+          name: "test",
+          status: "completed",
+          conclusion: "success",
+          durationSeconds: 20,
         },
         {
           name: "test-ui-shard (1)",
@@ -49,12 +67,58 @@ describe("tooling/ci-budgets", () => {
           conclusion: "skipped",
           durationSeconds: 0,
         },
+        {
+          name: "test-ui",
+          status: "completed",
+          conclusion: "success",
+          durationSeconds: 20,
+        },
+        {
+          name: "build",
+          status: "completed",
+          conclusion: "success",
+          durationSeconds: 45,
+        },
+        {
+          name: "proof",
+          status: "completed",
+          conclusion: "success",
+          durationSeconds: 18,
+        },
       ],
       config,
     );
     expect(passing.ok).toBe(true);
-    expect(passing.checked).toHaveLength(3);
+    expect(passing.checked).toHaveLength(9);
     expect(passing.skippedJobs).toEqual(["test-ui-shard (1)"]);
+    expect(passing.missingJobs).toEqual([]);
+
+    const missingJobVerdict = evaluateCiBudgets(
+      [
+        {
+          name: "static",
+          status: "completed",
+          conclusion: "success",
+          durationSeconds: 36,
+        },
+        {
+          name: "build",
+          status: "in_progress",
+          conclusion: null,
+          durationSeconds: 0,
+        },
+      ],
+      {
+        version: 1,
+        jobs: {
+          static: { maxSeconds: 65, floorNote: "static" },
+          build: { maxSeconds: 145, floorNote: "build" },
+          proof: { maxSeconds: 45, floorNote: "proof" },
+        },
+      },
+    );
+    expect(missingJobVerdict.ok).toBe(false);
+    expect(missingJobVerdict.missingJobs).toEqual(["build", "proof"]);
 
     const failing = evaluateCiBudgets(
       [

@@ -36,6 +36,7 @@ export interface BudgetEvaluation {
   readonly checked: readonly BudgetCheckRow[];
   readonly violations: readonly BudgetCheckRow[];
   readonly skippedJobs: readonly string[];
+  readonly missingJobs: readonly string[];
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -118,17 +119,30 @@ export function evaluateCiBudgets(
   const checked: BudgetCheckRow[] = [];
   const violations: BudgetCheckRow[] = [];
   const skippedJobs: string[] = [];
+  const seenBudgetKeys = new Set<string>();
+  const incompleteBudgetKeys = new Set<string>();
 
   for (const job of selectLatestJobAttempts(observed)) {
-    if (job.conclusion === "skipped" || job.status !== "completed") {
-      skippedJobs.push(job.name);
-      continue;
-    }
     const budgetKey = normalizeBudgetJobName(job.name);
     const rule = config.jobs[budgetKey];
+    if (job.status !== "completed") {
+      skippedJobs.push(job.name);
+      if (rule !== undefined) {
+        incompleteBudgetKeys.add(budgetKey);
+      }
+      continue;
+    }
+    if (job.conclusion === "skipped") {
+      skippedJobs.push(job.name);
+      if (rule !== undefined) {
+        seenBudgetKeys.add(budgetKey);
+      }
+      continue;
+    }
     if (rule === undefined) {
       continue;
     }
+    seenBudgetKeys.add(budgetKey);
     const row: BudgetCheckRow = {
       jobName: job.name,
       budgetKey,
@@ -142,11 +156,16 @@ export function evaluateCiBudgets(
     }
   }
 
+  const missingJobs = Object.keys(config.jobs).filter(
+    (key) => !seenBudgetKeys.has(key) || incompleteBudgetKeys.has(key),
+  );
+
   return {
-    ok: violations.length === 0,
+    ok: violations.length === 0 && missingJobs.length === 0,
     checked,
     violations,
     skippedJobs,
+    missingJobs,
   };
 }
 
@@ -281,6 +300,11 @@ if (import.meta.main) {
     for (const v of verdict.violations) {
       process.stderr.write(
         `BUDGET EXCEEDED: ${v.jobName} took ${String(v.actualSeconds)}s (budget ${String(v.maxSeconds)}s)\n`,
+      );
+    }
+    for (const missing of verdict.missingJobs) {
+      process.stderr.write(
+        `MISSING BUDGETED JOB: ${missing} did not complete in this workflow run\n`,
       );
     }
     process.exit(1);
