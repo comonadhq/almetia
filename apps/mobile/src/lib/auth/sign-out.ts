@@ -1,6 +1,13 @@
 import { type LocalSpaceStore, wipe } from "@almetia/sqlite-sync";
 import type { Session } from "@supabase/supabase-js";
 import {
+  type AppGroupFileBackend,
+  clearProjectsSnapshot,
+  countPendingAppGroupCaptures,
+  countPendingOutboxAndAppGroup,
+  wipeAppGroupQueue,
+} from "../share-queue";
+import {
   MobileSyncAbortedError,
   notifyMobileLocalDataCleared,
   notifyMobileSpaceMismatch,
@@ -46,6 +53,17 @@ export interface MobileLocalWipeParams {
   readonly deleteLocalDatabaseFile?: () => Promise<void> | void;
   readonly unregisterBackgroundSync?: () => Promise<void>;
   readonly resetWidget?: () => Promise<void> | void;
+  readonly wipeAppGroup?: () => Promise<boolean | void> | boolean | void;
+}
+
+async function runAppGroupWipe(
+  wipeAppGroup: (() => Promise<boolean | void> | boolean | void) | undefined,
+): Promise<void> {
+  if (wipeAppGroup !== undefined) {
+    await wipeAppGroup();
+    return;
+  }
+  await wipeAppGroupQueue();
 }
 
 function resolveWipeStore(
@@ -70,13 +88,18 @@ export async function performMobileLocalWipe(
       await params.storage.clearAll();
       await params.unregisterBackgroundSync?.();
     } finally {
-      await params.resetWidget?.();
+      try {
+        await params.resetWidget?.();
+      } finally {
+        await runAppGroupWipe(params.wipeAppGroup);
+      }
     }
   });
 }
 
 export interface MobileSignOutParams extends MobileLocalWipeParams {
-  readonly getPendingCount?: () => number;
+  readonly getPendingCount?: () => Promise<number> | number;
+  readonly getPendingAppGroupCount?: () => Promise<number> | number;
   readonly confirmDiscardPending?: (
     pendingCount: number,
   ) => Promise<boolean> | boolean;
@@ -99,13 +122,33 @@ export type SignOutMobileResult =
       readonly warned: true;
     };
 
+async function resolveSignOutPendingCount(
+  params: Pick<
+    MobileSignOutParams,
+    "store" | "getStore" | "getPendingCount" | "getPendingAppGroupCount"
+  >,
+): Promise<number> {
+  if (
+    params.getPendingCount === undefined &&
+    params.getPendingAppGroupCount === undefined
+  ) {
+    return countPendingOutboxAndAppGroup(resolveWipeStore(params));
+  }
+  const appGroupPendingCount =
+    params.getPendingAppGroupCount !== undefined
+      ? await params.getPendingAppGroupCount()
+      : await countPendingAppGroupCaptures();
+  const outboxPendingCount =
+    params.getPendingCount !== undefined
+      ? await params.getPendingCount()
+      : (resolveWipeStore(params)?.countPendingOutbox() ?? 0);
+  return outboxPendingCount + appGroupPendingCount;
+}
+
 export async function performMobileSignOut(
   params: MobileSignOutParams,
 ): Promise<SignOutMobileResult> {
-  const pendingCount =
-    params.getPendingCount !== undefined
-      ? params.getPendingCount()
-      : (resolveWipeStore(params)?.countPendingOutbox() ?? 0);
+  const pendingCount = await resolveSignOutPendingCount(params);
   if (pendingCount > 0 && params.force !== true) {
     const confirmed =
       params.confirmDiscardPending !== undefined
@@ -213,6 +256,11 @@ export interface MobileSpaceSwitchParams {
   readonly deleteLocalDatabaseFile?: () => Promise<void> | void;
   readonly reopenStore?: () => LocalSpaceStore;
   readonly resetWidget?: () => Promise<void> | void;
+  readonly clearProjectsSnapshot?: () =>
+    Promise<boolean | void> | boolean | void;
+  readonly appGroupBackend?: AppGroupFileBackend | null;
+  readonly getPendingAppGroupCount?: () => Promise<number> | number;
+  readonly wipeAppGroup?: () => Promise<boolean | void> | boolean | void;
   readonly confirmDiscardPending?: (
     pendingCount: number,
   ) => Promise<boolean> | boolean;
@@ -276,9 +324,30 @@ export async function performMobileSpaceSwitch(
   notifyMobileSpaceMismatch(
     params.signal !== undefined ? { keepSignal: params.signal } : undefined,
   );
-  await params.resetWidget?.();
+  try {
+    await params.resetWidget?.();
+  } finally {
+    if (params.clearProjectsSnapshot !== undefined) {
+      await params.clearProjectsSnapshot();
+    } else {
+      await clearProjectsSnapshot();
+    }
+  }
 
-  const pendingCount = params.store.countPendingOutbox();
+  const pendingCountPromise =
+    params.getPendingAppGroupCount === undefined
+      ? countPendingOutboxAndAppGroup(params.store, params.appGroupBackend)
+      : Promise.resolve(params.getPendingAppGroupCount()).then(
+          (appGroupPendingCount) =>
+            appGroupPendingCount + params.store.countPendingOutbox(),
+        );
+  const pendingCount =
+    params.signal !== undefined
+      ? await raceMobileSyncWithAbort(pendingCountPromise, params.signal)
+      : await pendingCountPromise;
+  if (params.signal?.aborted) {
+    throw new MobileSyncAbortedError();
+  }
   if (pendingCount > 0 && params.force !== true) {
     if (params.signal?.aborted) {
       throw new MobileSyncAbortedError();
@@ -316,7 +385,11 @@ export async function performMobileSpaceSwitch(
       await params.storage?.clearAll();
     }
   } finally {
-    notifyMobileLocalDataCleared();
+    try {
+      await runAppGroupWipe(params.wipeAppGroup);
+    } finally {
+      notifyMobileLocalDataCleared();
+    }
   }
   const nextStore =
     params.reopenStore !== undefined ? params.reopenStore() : params.store;

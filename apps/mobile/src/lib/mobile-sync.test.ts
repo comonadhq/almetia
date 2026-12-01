@@ -17,6 +17,7 @@ import {
   resetMobileSpaceVerificationState,
 } from "./mobile-space-view";
 import {
+  drainPendingAppGroupShares,
   ensureDocumentSnapshot,
   flushOutbox,
   getMobileSyncEpoch,
@@ -31,8 +32,21 @@ import {
   queueOfflineProjectUpdate,
   queueOfflineSyncOp,
   queueReadingProgress,
+  runActiveMobileSpaceSync,
+  syncMobileSpace,
 } from "./mobile-sync";
-import { saveShare } from "./share-capture";
+import {
+  drainForegroundSharedCaptures,
+  saveShare,
+  startForegroundShareDrainBootstrap,
+} from "./share-capture";
+import {
+  createInMemoryAppGroupBackend,
+  PENDING_CAPTURES_DIR,
+  PROJECTS_SNAPSHOT_FILE,
+  ProjectsSnapshotSchema,
+  writePendingCaptureAtomic,
+} from "./share-queue";
 
 const DOC_ID = "11111111-1111-4111-8111-111111111111";
 const PROJECT_ID = "22222222-2222-4222-8222-222222222222";
@@ -1349,6 +1363,300 @@ describe("@almetia/mobile typed sync.push outbox helpers", () => {
         getStore: () => store,
       }).document?.reading_progress,
     ).toBe(0.85);
+
+    store.close();
+  });
+
+  test("[control:b12-queue-idempotent] serializes concurrent foreground and background App Group drains through sync.push, refreshes projects-snapshot.json, and clears snapshot on HTTP 401", async () => {
+    const spaceId = "11111111-1111-4111-8111-111111111111";
+    const userId = "user-share-drain";
+    const projectActiveId = "33333333-3333-4333-8333-333333333331";
+    const projectArchivedId = "33333333-3333-4333-8333-333333333332";
+    const urlCaptureId = "44444444-4444-4444-8444-444444444441";
+    const passageCaptureId = "44444444-4444-4444-8444-444444444442";
+
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceOwner(spaceId, userId);
+    resetMobileSpaceVerificationState();
+    markMobileSpaceVerified({
+      userId,
+      spaceId,
+      syncEpoch: getMobileSyncEpoch(),
+      store,
+    });
+
+    const appGroup = createInMemoryAppGroupBackend();
+    await writePendingCaptureAtomic(appGroup, {
+      version: 1,
+      captureId: urlCaptureId,
+      spaceId,
+      kind: "url",
+      url: "https://example.com/native-share-article",
+      title: "Native Share Article",
+      projectId: projectActiveId,
+      createdAt: "2026-12-01T08:00:00.000Z",
+    });
+    await writePendingCaptureAtomic(appGroup, {
+      version: 1,
+      captureId: passageCaptureId,
+      spaceId,
+      kind: "passage",
+      text: "Selected quote from Safari share sheet.",
+      note: "Check later",
+      sourceTitle: "Safari Quote Source",
+      sourceUrl: "https://example.com/quote-source",
+      createdAt: "2026-12-01T08:01:00.000Z",
+    });
+
+    const pushedOpIds: string[] = [];
+    const pushedKinds: string[] = [];
+
+    const mockFetch = async (
+      url: string,
+      init?: RequestInit,
+    ): Promise<Response> => {
+      if (url.endsWith("/v1/space/me")) {
+        return new Response(JSON.stringify({ id: spaceId }), { status: 200 });
+      }
+      if (url.endsWith("/v1/sync/push")) {
+        const parsed = SyncPushInputSchema.parse(
+          JSON.parse(String(init?.body ?? "{}")),
+        );
+        for (const op of parsed.ops) {
+          pushedOpIds.push(op.clientOpId);
+          pushedKinds.push(op.kind);
+        }
+        return new Response(
+          JSON.stringify({
+            results: parsed.ops.map((op) => ({
+              clientOpId: op.clientOpId,
+              status: "applied",
+            })),
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/v1/sync/pull")) {
+        return new Response(
+          JSON.stringify({
+            cursorXid: 10,
+            cursorSeq: 2,
+            nextCursor: { xid: 10, seq: 2 },
+            hasMore: false,
+            documents: [],
+            snapshots: [],
+            highlights: [],
+            recallCards: [],
+            notes: [],
+            projects: [
+              {
+                id: projectActiveId,
+                spaceId,
+                name: "Pilot Reading",
+                descriptionMarkdown: "",
+                status: "active",
+                syncSeq: 1,
+                syncXid: 10,
+                updatedAt: "2026-12-01T08:02:00.000Z",
+                deletedAt: null,
+              },
+              {
+                id: projectArchivedId,
+                spaceId,
+                name: "Archived List",
+                descriptionMarkdown: "",
+                status: "archived",
+                syncSeq: 2,
+                syncXid: 10,
+                updatedAt: "2026-12-01T08:02:00.000Z",
+                deletedAt: null,
+              },
+            ],
+            projectItems: [],
+            captureEvents: [],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response("Not found", { status: 404 });
+    };
+
+    const [foregroundResult, backgroundOutcome, directDrain] =
+      await Promise.all([
+        syncMobileSpace({
+          store,
+          userId,
+          apiBaseUrl: "http://api.local",
+          authToken: "jwt-ok",
+          nowIso: "2026-12-01T08:05:00.000Z",
+          appGroupBackend: appGroup,
+          fetchFn: mockFetch,
+        }),
+        runActiveMobileSpaceSync({
+          getAccessToken: async () => "jwt-ok",
+          getStore: () => store,
+          userId,
+          apiBaseUrl: "http://api.local",
+          nowIso: "2026-12-01T08:05:01.000Z",
+          appGroupBackend: appGroup,
+          switchSpace: async () => ({ status: "unchanged" }),
+          updateWidget: () => {},
+          fetchFn: mockFetch,
+        }),
+        drainPendingAppGroupShares({
+          store,
+          authorizedSpaceId: spaceId,
+          sessionUserId: userId,
+          appGroupBackend: appGroup,
+        }),
+      ]);
+
+    expect(foregroundResult.requiresSignIn).toBe(false);
+    expect(backgroundOutcome.ok).toBe(true);
+    expect(directDrain.enqueuedCount).toBe(0);
+    expect(pushedOpIds).toEqual([urlCaptureId, passageCaptureId]);
+    expect(pushedKinds).toEqual([
+      "capture.create",
+      "highlight.standalone.create",
+    ]);
+    expect(await appGroup.listFiles(PENDING_CAPTURES_DIR)).toEqual([]);
+
+    const rawSnapshot = await appGroup.readFile(PROJECTS_SNAPSHOT_FILE);
+    expect(rawSnapshot).not.toBeNull();
+    const parsedSnapshot = ProjectsSnapshotSchema.parse(
+      JSON.parse(rawSnapshot ?? "{}"),
+    );
+    expect(parsedSnapshot.spaceId).toBe(spaceId);
+    expect(parsedSnapshot.projects).toEqual([
+      { id: projectActiveId, name: "Pilot Reading" },
+    ]);
+
+    const offlineCaptureId = "44444444-4444-4444-8444-444444444443";
+    await writePendingCaptureAtomic(appGroup, {
+      version: 1,
+      captureId: offlineCaptureId,
+      spaceId,
+      kind: "url",
+      url: "https://example.com/offline-foreground-drain",
+      createdAt: "2026-12-01T08:06:00.000Z",
+    });
+
+    const offlineDrain = await drainForegroundSharedCaptures({
+      sessionUserId: userId,
+      getStore: () => store,
+      appGroupBackend: appGroup,
+      syncActiveSpace: async () => {
+        throw new Error("Network offline");
+      },
+    });
+    expect(offlineDrain.mode).toBe("drained_offline");
+    if (offlineDrain.mode === "drained_offline") {
+      expect(offlineDrain.result.enqueuedCount).toBe(1);
+    }
+    expect(store.getOutboxItem(offlineCaptureId)?.kind).toBe("capture.create");
+    expect(await appGroup.listFiles(PENDING_CAPTURES_DIR)).toEqual([]);
+
+    const auth401 = await syncMobileSpace({
+      store,
+      userId,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-revoked",
+      appGroupBackend: appGroup,
+      fetchFn: async () =>
+        new Response(JSON.stringify({ message: "Unauthorized" }), {
+          status: 401,
+        }),
+    });
+    expect(auth401.requiresSignIn).toBe(true);
+    expect(await appGroup.readFile(PROJECTS_SNAPSHOT_FILE)).toBeNull();
+
+    store.close();
+  });
+
+  test("drains queued App Group shares immediately on an already-active offline cold start and on background-to-active transitions", async () => {
+    const spaceId = "11111111-1111-4111-8111-111111111111";
+    const userId = "user-cold-start-drain";
+    const coldCaptureId = "44444444-4444-4444-8444-444444444451";
+    const resumeCaptureId = "44444444-4444-4444-8444-444444444452";
+
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceOwner(spaceId, userId);
+    resetMobileSpaceVerificationState();
+
+    const appGroup = createInMemoryAppGroupBackend();
+    await writePendingCaptureAtomic(appGroup, {
+      version: 1,
+      captureId: coldCaptureId,
+      spaceId,
+      kind: "url",
+      url: "https://example.com/cold-start-offline-share",
+      createdAt: "2026-12-01T10:10:00.000Z",
+    });
+
+    let emitAppState: (nextState: string) => void = () => {};
+    let drainCalls = 0;
+    const drainPromises: Promise<unknown>[] = [];
+
+    const stop = startForegroundShareDrainBootstrap({
+      initialState: "active",
+      subscribeAppState: (listener) => {
+        emitAppState = listener;
+        return () => {
+          emitAppState = () => {};
+        };
+      },
+      drain: () => {
+        drainCalls += 1;
+        const p = drainForegroundSharedCaptures({
+          sessionUserId: userId,
+          getStore: () => store,
+          appGroupBackend: appGroup,
+          syncActiveSpace: async () => {
+            throw new Error("Offline cold start");
+          },
+        });
+        drainPromises.push(p);
+        return p;
+      },
+    });
+
+    await Promise.all(drainPromises);
+    expect(drainCalls).toBe(1);
+    expect(store.getOutboxItem(coldCaptureId)?.kind).toBe("capture.create");
+    expect(await appGroup.listFiles(PENDING_CAPTURES_DIR)).toEqual([]);
+
+    await writePendingCaptureAtomic(appGroup, {
+      version: 1,
+      captureId: resumeCaptureId,
+      spaceId,
+      kind: "url",
+      url: "https://example.com/resume-offline-share",
+      createdAt: "2026-12-01T10:11:00.000Z",
+    });
+
+    emitAppState("background");
+    emitAppState("active");
+    await Promise.all(drainPromises);
+    expect(drainCalls).toBe(2);
+    expect(store.getOutboxItem(resumeCaptureId)?.kind).toBe("capture.create");
+    expect(await appGroup.listFiles(PENDING_CAPTURES_DIR)).toEqual([]);
+
+    stop();
+
+    let bgDrainCalls = 0;
+    const stopBg = startForegroundShareDrainBootstrap({
+      initialState: "background",
+      subscribeAppState: () => () => {},
+      drain: async () => {
+        bgDrainCalls += 1;
+      },
+    });
+    expect(bgDrainCalls).toBe(0);
+    stopBg();
 
     store.close();
   });

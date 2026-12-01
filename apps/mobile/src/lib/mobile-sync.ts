@@ -32,6 +32,16 @@ import {
   type NativeSelectionEvent,
 } from "./reader-anchors";
 import {
+  type AppGroupFileBackend,
+  clearProjectsSnapshot,
+  drainAppGroupShareQueue,
+  resolveAppGroupBackend,
+  type ShareDrainResult,
+  syncProjectsSnapshot,
+  wipeAppGroupQueue,
+} from "./share-queue";
+import {
+  getActiveMobileSessionUserId,
   getActiveMobileSyncEpoch,
   getMobileSyncEpoch,
   getMobileSyncResultEpoch,
@@ -135,6 +145,8 @@ export type MobileSyncOptions = MobileSyncStoreSource & {
     context: { readonly signal: AbortSignal },
   ) => Promise<MobileSyncSpaceSwitchResult> | MobileSyncSpaceSwitchResult;
   readonly resetWidget?: () => Promise<void> | void;
+  readonly appGroupBackend?: AppGroupFileBackend | null;
+  readonly wipeAppGroup?: () => Promise<boolean | void> | boolean | void;
 };
 
 export type FlushedOutboxResult = OutboxReport;
@@ -1087,6 +1099,18 @@ async function prepareMobileSyncSpace(
     ...(options.resetWidget !== undefined
       ? { resetWidget: options.resetWidget }
       : {}),
+    ...(options.appGroupBackend !== undefined
+      ? {
+          clearProjectsSnapshot: () =>
+            clearProjectsSnapshot(options.appGroupBackend),
+          appGroupBackend: options.appGroupBackend,
+        }
+      : {}),
+    ...(options.wipeAppGroup !== undefined
+      ? { wipeAppGroup: options.wipeAppGroup }
+      : options.appGroupBackend !== undefined
+        ? { wipeAppGroup: () => wipeAppGroupQueue(options.appGroupBackend) }
+        : {}),
   });
   assertSyncValid(epoch, signal);
   if (outcome.status === "cancelled") {
@@ -1129,6 +1153,177 @@ async function pullMobileDeltaPrepared(
   };
 }
 
+const EMPTY_SHARE_DRAIN_RESULT: ShareDrainResult = {
+  enqueuedCount: 0,
+  duplicateCount: 0,
+  quarantinedCount: 0,
+  rejectedForeignCount: 0,
+  alreadyAckedCount: 0,
+  aborted: true,
+  items: [],
+};
+
+async function drainPreparedAppGroupShares(
+  options: Pick<MobileSyncOptions, "appGroupBackend" | "userId">,
+  store: LocalSpaceStore,
+  spaceId: string,
+  epoch: number,
+  signal: AbortSignal,
+): Promise<ShareDrainResult> {
+  assertSyncValid(epoch, signal);
+  const drained = await drainAppGroupShareQueue({
+    store,
+    authorizedSpaceId: spaceId,
+    ...(options.appGroupBackend !== undefined
+      ? { backend: options.appGroupBackend }
+      : {}),
+    signal,
+    verifyAuthorizedSpace: () => {
+      if (isMobileSyncSignalInvalidated(signal, epoch)) {
+        return null;
+      }
+      if (store.getActiveSpaceId() !== spaceId) {
+        return null;
+      }
+      if (
+        options.userId !== undefined &&
+        options.userId.length > 0 &&
+        store.getVerifiedUserId() !== options.userId
+      ) {
+        return null;
+      }
+      return spaceId;
+    },
+  });
+  assertSyncValid(epoch, signal);
+  return drained;
+}
+
+async function syncPreparedProjectsSnapshot(
+  options: Pick<MobileSyncOptions, "appGroupBackend" | "nowIso" | "userId">,
+  store: LocalSpaceStore,
+  spaceId: string,
+  epoch: number,
+  signal: AbortSignal,
+): Promise<void> {
+  assertSyncValid(epoch, signal);
+  const backend = resolveAppGroupBackend(options.appGroupBackend);
+  if (backend === null) {
+    return;
+  }
+  const activeSessionUserId = getActiveMobileSessionUserId();
+  if (
+    options.userId !== undefined &&
+    options.userId.length > 0 &&
+    activeSessionUserId !== undefined &&
+    activeSessionUserId !== options.userId
+  ) {
+    throw new MobileSyncAbortedError();
+  }
+  if (store.getActiveSpaceId() !== spaceId) {
+    throw new MobileSyncAbortedError();
+  }
+  if (
+    options.userId !== undefined &&
+    options.userId.length > 0 &&
+    store.getVerifiedUserId() !== options.userId
+  ) {
+    throw new MobileSyncAbortedError();
+  }
+  await syncProjectsSnapshot({
+    store,
+    spaceId,
+    backend,
+    ...(options.nowIso !== undefined ? { nowIso: options.nowIso } : {}),
+    signal,
+  });
+  assertSyncValid(epoch, signal);
+}
+
+async function resetAuthExposedSurfaces(
+  options: Pick<MobileSyncOptions, "resetWidget" | "appGroupBackend">,
+): Promise<void> {
+  try {
+    await options.resetWidget?.();
+  } finally {
+    await clearProjectsSnapshot(options.appGroupBackend);
+  }
+}
+
+export interface SerializedShareDrainOptions {
+  readonly store: LocalSpaceStore;
+  readonly authorizedSpaceId: string;
+  readonly sessionUserId?: string | null;
+  readonly appGroupBackend?: AppGroupFileBackend | null;
+  readonly syncEpoch?: number;
+}
+
+export async function drainPendingAppGroupShares(
+  options: SerializedShareDrainOptions,
+): Promise<ShareDrainResult> {
+  const epoch = options.syncEpoch ?? getMobileSyncEpoch();
+  if (isMobileSyncInvalidated(epoch)) {
+    return EMPTY_SHARE_DRAIN_RESULT;
+  }
+  return serializeMobileSync(async () => {
+    if (isMobileSyncInvalidated(epoch)) {
+      return EMPTY_SHARE_DRAIN_RESULT;
+    }
+    let currentEpoch = epoch;
+    try {
+      return await runWithMobileSyncAbort(epoch, async (signal) => {
+        try {
+          assertSyncValid(epoch, signal);
+          if (options.store.getActiveSpaceId() !== options.authorizedSpaceId) {
+            return EMPTY_SHARE_DRAIN_RESULT;
+          }
+          if (
+            options.sessionUserId !== undefined &&
+            !isTrustedOfflineCache(options.store, options.sessionUserId)
+          ) {
+            return EMPTY_SHARE_DRAIN_RESULT;
+          }
+          return await drainAppGroupShareQueue({
+            store: options.store,
+            authorizedSpaceId: options.authorizedSpaceId,
+            ...(options.appGroupBackend !== undefined
+              ? { backend: options.appGroupBackend }
+              : {}),
+            signal,
+            verifyAuthorizedSpace: () => {
+              if (isMobileSyncSignalInvalidated(signal, epoch)) {
+                return null;
+              }
+              if (
+                options.store.getActiveSpaceId() !== options.authorizedSpaceId
+              ) {
+                return null;
+              }
+              if (
+                options.sessionUserId !== undefined &&
+                !isTrustedOfflineCache(options.store, options.sessionUserId)
+              ) {
+                return null;
+              }
+              return options.authorizedSpaceId;
+            },
+          });
+        } finally {
+          currentEpoch = resolveCurrentSyncEpoch(signal, currentEpoch);
+        }
+      });
+    } catch (error) {
+      if (
+        error instanceof MobileSyncAbortedError ||
+        isMobileSyncInvalidated(currentEpoch)
+      ) {
+        return EMPTY_SHARE_DRAIN_RESULT;
+      }
+      throw error;
+    }
+  });
+}
+
 async function syncMobileSpaceUnlocked(
   options: MobileSyncOptions,
   epoch: number,
@@ -1151,7 +1346,7 @@ async function syncMobileSpaceUnlocked(
       revokeStoreOwnerIfMatched(options.getStore(), options.userId);
     }
     const authEpoch = invalidateMobileSyncForAuth({ keepSignal: signal });
-    await options.resetWidget?.();
+    await resetAuthExposedSurfaces(options);
     const result: MobileSyncResult = {
       flushedCount: 0,
       failedCount: 0,
@@ -1167,6 +1362,13 @@ async function syncMobileSpaceUnlocked(
     recordMobileSyncResultEpoch(result, authEpoch);
     return result;
   }
+  await drainPreparedAppGroupShares(
+    options,
+    prepared.store,
+    prepared.spaceId,
+    epoch,
+    signal,
+  );
   const flushed = await flushSyncOutbox({
     ...options,
     store: prepared.store,
@@ -1177,7 +1379,7 @@ async function syncMobileSpaceUnlocked(
   if (flushed.requiresSignIn) {
     revokeStoreOwnerForSpace(prepared.store, prepared.spaceId, options.userId);
     const authEpoch = invalidateMobileSyncForAuth({ keepSignal: signal });
-    await options.resetWidget?.();
+    await resetAuthExposedSurfaces(options);
     const result: MobileSyncResult = {
       flushedCount: flushed.flushedCount,
       failedCount: flushed.failedCount,
@@ -1201,7 +1403,15 @@ async function syncMobileSpaceUnlocked(
   if (pulled.requiresSignIn) {
     revokeStoreOwnerForSpace(prepared.store, prepared.spaceId, options.userId);
     completionEpoch = invalidateMobileSyncForAuth({ keepSignal: signal });
-    await options.resetWidget?.();
+    await resetAuthExposedSurfaces(options);
+  } else {
+    await syncPreparedProjectsSnapshot(
+      options,
+      prepared.store,
+      prepared.spaceId,
+      epoch,
+      signal,
+    );
   }
   const result: MobileSyncResult = {
     flushedCount: flushed.flushedCount,
@@ -1250,7 +1460,7 @@ export async function flushOutbox(
               revokeStoreOwnerIfMatched(options.getStore(), options.userId);
             }
             currentEpoch = invalidateMobileSyncForAuth({ keepSignal: signal });
-            await options.resetWidget?.();
+            await resetAuthExposedSurfaces(options);
             return {
               flushedCount: 0,
               failedCount: 0,
@@ -1258,6 +1468,13 @@ export async function flushOutbox(
               requiresSignIn: true,
             };
           }
+          await drainPreparedAppGroupShares(
+            options,
+            prepared.store,
+            prepared.spaceId,
+            epoch,
+            signal,
+          );
           const report = await flushSyncOutbox({
             ...options,
             store: prepared.store,
@@ -1273,7 +1490,7 @@ export async function flushOutbox(
               options.userId,
             );
             currentEpoch = invalidateMobileSyncForAuth({ keepSignal: signal });
-            await options.resetWidget?.();
+            await resetAuthExposedSurfaces(options);
           }
           return report;
         } finally {
@@ -1327,7 +1544,7 @@ export async function pullMobileDelta(
               revokeStoreOwnerIfMatched(options.getStore(), options.userId);
             }
             currentEpoch = invalidateMobileSyncForAuth({ keepSignal: signal });
-            await options.resetWidget?.();
+            await resetAuthExposedSurfaces(options);
             const result: MobilePullResult = {
               stats:
                 options.store === undefined
@@ -1354,7 +1571,15 @@ export async function pullMobileDelta(
               options.userId,
             );
             currentEpoch = invalidateMobileSyncForAuth({ keepSignal: signal });
-            await options.resetWidget?.();
+            await resetAuthExposedSurfaces(options);
+          } else {
+            await syncPreparedProjectsSnapshot(
+              options,
+              prepared.store,
+              prepared.spaceId,
+              epoch,
+              signal,
+            );
           }
           recordMobileSyncResultEpoch(pulled, currentEpoch);
           return pulled;
@@ -1454,6 +1679,7 @@ export interface ActiveMobileSpaceSyncDependencies {
   >;
   readonly updateWidget: (props: DailyRecallWidgetProps) => void;
   readonly resetWidget?: () => Promise<void> | void;
+  readonly appGroupBackend?: AppGroupFileBackend | null;
   readonly fetchFn?: SyncFetch;
   readonly nowIso?: string;
   readonly syncEpoch?: number;
@@ -1489,6 +1715,9 @@ export async function runActiveMobileSpaceSync(
     ...(deps.nowIso !== undefined ? { nowIso: deps.nowIso } : {}),
     ...(deps.resetWidget !== undefined
       ? { resetWidget: deps.resetWidget }
+      : {}),
+    ...(deps.appGroupBackend !== undefined
+      ? { appGroupBackend: deps.appGroupBackend }
       : {}),
     switchSpace: async (nextSpaceId, { signal }) => {
       if (isMobileSyncSignalInvalidated(signal, epoch)) {

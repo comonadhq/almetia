@@ -9,6 +9,7 @@
     "./failed-outbox": "./src/lib/failed-outbox.ts",
     "./reader-anchors": "./src/lib/reader-anchors.ts",
     "./share": "./src/lib/share-capture.ts",
+    "./share-queue": "./src/lib/share-queue.ts",
     "./space-view": "./src/lib/mobile-space-view.ts",
     "./sync": "./src/lib/mobile-sync.ts",
     "./widget-props": "./src/lib/widget-props.ts"

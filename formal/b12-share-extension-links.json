@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "specs": ["formal/b12-share-extension-contract.md"],
+  "tests": ["tooling/e2e/pilot-m3/share-flow.test.ts"],
+  "links": [
+    {
+      "criterion": "B12-BUILD-1",
+      "controls": ["b12-no-host-launch"]
+    },
+    {
+      "criterion": "B12-SNAPSHOT-1",
+      "controls": ["b12-projects-snapshot", "b12-signout-wipe"]
+    },
+    {
+      "criterion": "B12-DRAIN-1",
+      "controls": ["b12-queue-idempotent"]
+    },
+    {
+      "criterion": "B12-M3-1",
+      "controls": ["b12-m3-full-journey"]
+    }
+  ],
+  "exemptions": []
+}

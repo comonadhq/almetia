@@ -7,7 +7,31 @@ import {
   type SyncFetch,
 } from "@almetia/sqlite-sync";
 import { z } from "zod";
-import { isTrustedOfflineCache } from "./mobile-space-view";
+import {
+  isTrustedOfflineCache,
+  resolveAuthorizedMobileSpaceId,
+} from "./mobile-space-view";
+import {
+  type ActiveMobileSpaceSyncOutcome,
+  drainPendingAppGroupShares,
+  type SerializedShareDrainOptions,
+} from "./mobile-sync";
+import {
+  type AppGroupFileBackend,
+  drainAppGroupShareQueue,
+  type ShareDrainResult,
+  syncProjectsSnapshot,
+  wipeAppGroupQueue,
+} from "./share-queue";
+
+export {
+  drainAppGroupShareQueue,
+  drainPendingAppGroupShares,
+  type SerializedShareDrainOptions,
+  type ShareDrainResult,
+  syncProjectsSnapshot,
+  wipeAppGroupQueue,
+};
 
 export type MobileFetch = SyncFetch;
 
@@ -290,4 +314,68 @@ export async function captureSharedLink(
   options: SaveShareOptions,
 ): Promise<ShareCaptureResult> {
   return saveShare(options);
+}
+
+export type ForegroundShareDrainOutcome =
+  | { readonly mode: "synced"; readonly outcome: ActiveMobileSpaceSyncOutcome }
+  | { readonly mode: "drained_offline"; readonly result: ShareDrainResult }
+  | { readonly mode: "skipped_untrusted" };
+
+export async function drainForegroundSharedCaptures(params: {
+  readonly sessionUserId: string;
+  readonly getStore: () => LocalSpaceStore;
+  readonly syncActiveSpace: () => Promise<ActiveMobileSpaceSyncOutcome>;
+  readonly appGroupBackend?: AppGroupFileBackend | null;
+}): Promise<ForegroundShareDrainOutcome> {
+  try {
+    const outcome = await params.syncActiveSpace();
+    return { mode: "synced", outcome };
+  } catch {
+    const store = params.getStore();
+    const authorizedSpaceId = resolveAuthorizedMobileSpaceId({
+      sessionUserId: params.sessionUserId,
+      getStore: () => store,
+    });
+    if (authorizedSpaceId === null) {
+      return { mode: "skipped_untrusted" };
+    }
+    const result = await drainPendingAppGroupShares({
+      store,
+      authorizedSpaceId,
+      sessionUserId: params.sessionUserId,
+      ...(params.appGroupBackend !== undefined
+        ? { appGroupBackend: params.appGroupBackend }
+        : {}),
+    });
+    return { mode: "drained_offline", result };
+  }
+}
+
+export interface ForegroundShareDrainBootstrapOptions {
+  readonly initialState: string | null | undefined;
+  readonly subscribeAppState: (
+    listener: (nextState: string) => void,
+  ) => () => void;
+  readonly drain: () => Promise<unknown>;
+}
+
+export function startForegroundShareDrainBootstrap(
+  options: ForegroundShareDrainBootstrapOptions,
+): () => void {
+  let previousState = options.initialState;
+  const runDrain = () => {
+    void options.drain().catch(() => undefined);
+  };
+
+  if (previousState === "active") {
+    runDrain();
+  }
+
+  return options.subscribeAppState((nextState) => {
+    const prev = previousState;
+    previousState = nextState;
+    if (prev !== "active" && nextState === "active") {
+      runDrain();
+    }
+  });
 }

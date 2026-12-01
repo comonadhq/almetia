@@ -1,0 +1,8 @@
+# B12 Native iOS Share Extension and App Group Share Queue contract
+
+This contract defines the acceptance criteria for the native SwiftUI iOS Share Extension, Space-tagged `projects-snapshot.json` sync and wipe, serialized idempotent App Group queue drain with deleted-Project Inbox fallback, and the complete Pilot M3 journey.
+
+- [criterion:B12-BUILD-1] Given `expo prebuild --platform ios --clean`, `xcodebuild` builds `ShareExtension` (`com.almetia.app.share-extension`) with `group.com.almetia.shared`, `expo-share-intent` sets `disableIOS: true`, signed-out sessions block saving with "Sign in to Almetia first", and Swift sources call `completeRequest` with 0 `openURL` calls.
+- [criterion:B12-SNAPSHOT-1] Given synced Projects in local SQLite, `syncProjectsSnapshot` writes atomic `projects-snapshot.json` with `spaceId` and active non-archived Projects only, while `performMobileLocalWipe` and `performMobileSpaceSwitch` clear `projects-snapshot.json`, `pending-captures/`, and `quarantine/`.
+- [criterion:B12-DRAIN-1] Given atomic capture files (URL, passage, corrupt poison-pill, and foreign `spaceId`), serialized foreground and `BGProcessingTask` drains enqueue valid URLs (`capture.create` with `fallbackToInbox: true`) and `unverified` passages (`highlight.standalone.create`) once, handle `ENOENT` ack idempotently, quarantine corrupt and foreign files, attach archived Projects, and land deleted Projects in Inbox (`resolvedToInbox: true`).
+- [criterion:B12-M3-1] Given `bun run test:e2e:pilot-m3`, the full Pilot M3 journey runs cleanly across `captures`, `web-reader`, `sync-push`, `mobile-reader`, and `share-flow` from native Share Extension drain to Web Reader exact anchor resolution.

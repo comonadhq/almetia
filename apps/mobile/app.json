@@ -79,15 +79,17 @@
       [
         "expo-share-intent",
         {
-          "iosShareExtensionName": "ShareExtension",
-          "iosAppGroupIdentifier": "group.com.almetia.shared",
-          "iosShareExtensionBundleIdentifier": "com.almetia.app.share-extension",
-          "iosActivationRules": {
-            "NSExtensionActivationSupportsWebURLWithMaxCount": 1,
-            "NSExtensionActivationSupportsWebPageWithMaxCount": 1,
-            "NSExtensionActivationSupportsText": true
-          },
+          "disableIOS": true,
           "androidIntentFilters": ["text/*"]
+        }
+      ],
+      [
+        "./plugins/with-almetia-share-extension.cjs",
+        {
+          "extensionName": "ShareExtension",
+          "bundleIdentifier": "com.almetia.app.share-extension",
+          "appGroupIdentifier": "group.com.almetia.shared",
+          "appleTeamId": "2NXKTJVY86"
         }
       ],
       [
