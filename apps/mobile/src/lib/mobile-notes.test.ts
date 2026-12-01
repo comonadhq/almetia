@@ -9,8 +9,10 @@ import {
 import { z } from "zod";
 import {
   appendCanonicalLinkToMarkdown,
+  commitMobileNoteDraftEdit,
   readVerifiedNoteDetail,
   readVerifiedNotesView,
+  resolveMobileNoteRouteAfterSync,
   saveMobileNoteDraft,
 } from "./mobile-notes";
 import {
@@ -300,6 +302,148 @@ describe("mobile offline Evergreen Notes", () => {
     wipe(store);
     expect(store.getTableRowCounts().notes).toBe(0);
     expect(store.getTableRowCounts().knowledgeLinks).toBe(0);
+    store.close();
+  });
+
+  test("replaces draft route id across repeated offline edits and after sync without losing detail view", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceId(SPACE_ID);
+    store.setActiveSpaceOwner(SPACE_ID, USER_ID);
+    markMobileSpaceVerified({
+      userId: USER_ID,
+      spaceId: SPACE_ID,
+      syncEpoch: getMobileSyncEpoch(),
+      store,
+    });
+
+    const initial = saveMobileNoteDraft({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      title: "Offline First Draft",
+      slug: "offline-first-draft",
+      bodyMarkdown: "Initial offline body.",
+      createdAtIso: "2026-12-01T10:00:00.000Z",
+    });
+    expect(initial.kind).toBe("ok");
+    const firstRouteId = initial.kind === "ok" ? initial.routeId : "";
+    expect(firstRouteId.startsWith("draft:")).toBe(true);
+
+    const replacedRoutes: string[] = [];
+    const secondEdit = commitMobileNoteDraftEdit({
+      currentRouteId: firstRouteId,
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      noteId: null,
+      title: "Offline First Draft",
+      slug: "offline-first-draft",
+      bodyMarkdown: "Second offline revision.",
+      createdAtIso: "2026-12-01T10:01:00.000Z",
+      onReplaceRoute: (nextRouteId) => {
+        replacedRoutes.push(nextRouteId);
+      },
+    });
+    expect(secondEdit.kind).toBe("ok");
+    if (secondEdit.kind !== "ok") {
+      throw new Error("Expected ok outcome");
+    }
+    expect(secondEdit.replacedRoute).toBe(true);
+    expect(secondEdit.routeId).not.toBe(firstRouteId);
+    expect(replacedRoutes).toEqual([secondEdit.routeId]);
+    expect(secondEdit.detail.note?.bodyMarkdown).toBe(
+      "Second offline revision.",
+    );
+    expect(
+      readVerifiedNoteDetail({
+        routeId: firstRouteId,
+        sessionUserId: USER_ID,
+        getStore: () => store,
+      }).note,
+    ).toBeNull();
+
+    const renamedEdit = commitMobileNoteDraftEdit({
+      currentRouteId: secondEdit.routeId,
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      noteId: null,
+      title: "Renamed Offline Draft",
+      slug: "renamed-offline-draft",
+      bodyMarkdown: "Third offline revision after slug edit.",
+      createdAtIso: "2026-12-01T10:02:00.000Z",
+      onReplaceRoute: (nextRouteId) => {
+        replacedRoutes.push(nextRouteId);
+      },
+    });
+    expect(renamedEdit.kind).toBe("ok");
+    if (renamedEdit.kind !== "ok") {
+      throw new Error("Expected ok outcome");
+    }
+    expect(renamedEdit.detail.note?.slug).toBe("renamed-offline-draft");
+    expect(
+      readVerifiedNotesView({
+        sessionUserId: USER_ID,
+        getStore: () => store,
+      }).notes,
+    ).toHaveLength(1);
+
+    const syncedServerId = "88888888-8888-4888-8888-888888888888";
+    await flushOutbox({
+      store,
+      apiBaseUrl: "http://127.0.0.1:3601",
+      authToken: "token-1",
+      spaceId: SPACE_ID,
+      nowIso: "2026-12-01T10:03:00.000Z",
+      fetchFn: async (_url, init) => {
+        const parsed = z
+          .object({
+            ops: z.array(
+              z.object({
+                clientOpId: z.string(),
+                slug: z.string(),
+                title: z.string(),
+                bodyMarkdown: z.string(),
+              }),
+            ),
+          })
+          .parse(JSON.parse(String(init?.body ?? "{}")));
+        return new Response(
+          JSON.stringify({
+            results: parsed.ops.map((op) => ({
+              clientOpId: op.clientOpId,
+              kind: "note.upsert",
+              status: "applied",
+              entityId: syncedServerId,
+              serverRecord: {
+                id: syncedServerId,
+                spaceId: SPACE_ID,
+                title: op.title,
+                slug: op.slug,
+                bodyMarkdown: op.bodyMarkdown,
+                syncSeq: 30,
+                syncXid: 12,
+                updatedAt: "2026-12-01T10:03:00.000Z",
+              },
+            })),
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+
+    const postSync = resolveMobileNoteRouteAfterSync({
+      routeId: renamedEdit.routeId,
+      slug: "renamed-offline-draft",
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      onReplaceRoute: (nextRouteId) => {
+        replacedRoutes.push(nextRouteId);
+      },
+    });
+    expect(postSync.replacedRoute).toBe(true);
+    expect(postSync.routeId).toBe(syncedServerId);
+    expect(postSync.detail.note?.id).toBe(syncedServerId);
+    expect(replacedRoutes[replacedRoutes.length - 1]).toBe(syncedServerId);
     store.close();
   });
 });

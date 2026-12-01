@@ -2,7 +2,13 @@ import {
   USER_KNOWLEDGE_RELATIONS,
   type UserKnowledgeRelation,
 } from "@almetia/schemas";
-import { Link, Stack, useFocusEffect, useLocalSearchParams } from "expo-router";
+import {
+  Link,
+  Stack,
+  useFocusEffect,
+  useLocalSearchParams,
+  useRouter,
+} from "expo-router";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Pressable,
@@ -17,9 +23,10 @@ import { useMobileAuth } from "@/lib/auth/auth-context";
 import { getMobileSpaceStore } from "@/lib/local-db";
 import {
   appendCanonicalLinkToMarkdown,
+  commitMobileNoteDraftEdit,
   type MobileNoteLinkCandidate,
   readVerifiedNoteDetail,
-  saveMobileNoteDraft,
+  resolveMobileNoteRouteAfterSync,
   type VerifiedNoteDetailView,
 } from "@/lib/mobile-notes";
 import { subscribeMobileSpaceView } from "@/lib/mobile-space-view";
@@ -41,7 +48,9 @@ const EMPTY_DETAIL_VIEW: VerifiedNoteDetailView = {
 
 export default function MobileNoteDetailScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
+  const router = useRouter();
   const routeId = typeof id === "string" && id.length > 0 ? id : null;
+  const activeRouteIdRef = useRef<string | null>(routeId);
   const { session, userEmail } = useMobileAuth();
   const sessionUserId = session?.user.id ?? userEmail ?? null;
   const sessionUserIdRef = useRef<string | null>(sessionUserId);
@@ -56,10 +65,25 @@ export default function MobileNoteDetailScreen() {
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [syncing, setSyncing] = useState(false);
 
+  const replaceActiveRoute = useCallback(
+    (nextRouteId: string) => {
+      activeRouteIdRef.current = nextRouteId;
+      router.replace({
+        pathname: "/notes/[id]",
+        params: { id: nextRouteId },
+      });
+    },
+    [router],
+  );
+
   const loadDetail = useCallback(
-    (hydrateFields: boolean) => {
+    (hydrateFields: boolean, overrideRouteId?: string | null) => {
+      const targetRouteId =
+        overrideRouteId !== undefined
+          ? overrideRouteId
+          : (activeRouteIdRef.current ?? routeId);
       const next = readVerifiedNoteDetail({
-        routeId,
+        routeId: targetRouteId,
         sessionUserId: sessionUserIdRef.current,
         getStore: getMobileSpaceStore,
       });
@@ -74,8 +98,9 @@ export default function MobileNoteDetailScreen() {
   );
 
   useEffect(() => {
-    loadDetail(true);
-  }, [loadDetail, sessionUserId]);
+    activeRouteIdRef.current = routeId;
+    loadDetail(true, routeId);
+  }, [loadDetail, routeId, sessionUserId]);
 
   useEffect(
     () =>
@@ -93,34 +118,44 @@ export default function MobileNoteDetailScreen() {
 
   const handleSaveOffline = useCallback(() => {
     setStatusMessage(null);
-    const outcome = saveMobileNoteDraft({
+    const outcome = commitMobileNoteDraftEdit({
+      currentRouteId: activeRouteIdRef.current ?? routeId,
       sessionUserId: sessionUserIdRef.current,
       getStore: getMobileSpaceStore,
       noteId: view.note?.noteId ?? null,
       title,
       slug,
       bodyMarkdown,
+      onReplaceRoute: replaceActiveRoute,
     });
     switch (outcome.kind) {
       case "unauthorized":
         setStatusMessage("Sign in to save Note drafts.");
-        return;
+        return outcome;
       case "invalid":
         setStatusMessage(outcome.message);
-        return;
+        return outcome;
       case "ok":
         setStatusMessage("Saved offline. Queued for sync.");
-        loadDetail(false);
-        return;
+        setView(outcome.detail);
+        return outcome;
       default: {
         const unhandled: never = outcome;
         return unhandled;
       }
     }
-  }, [bodyMarkdown, loadDetail, slug, title, view.note?.noteId]);
+  }, [
+    bodyMarkdown,
+    replaceActiveRoute,
+    routeId,
+    slug,
+    title,
+    view.note?.noteId,
+  ]);
 
   const handleSaveAndSync = useCallback(async () => {
-    handleSaveOffline();
+    const saved = handleSaveOffline();
+    if (saved.kind !== "ok") return;
     const activeUserId = sessionUserIdRef.current;
     if (activeUserId === null) return;
     setSyncing(true);
@@ -129,7 +164,19 @@ export default function MobileNoteDetailScreen() {
         expectedUserId: activeUserId,
         confirmPendingChanges: confirmPendingSpaceSwitchChanges,
       });
-      loadDetail(true);
+      const resolved = resolveMobileNoteRouteAfterSync({
+        routeId: saved.routeId,
+        slug: saved.draft.slug,
+        sessionUserId: activeUserId,
+        getStore: getMobileSpaceStore,
+        onReplaceRoute: replaceActiveRoute,
+      });
+      setView(resolved.detail);
+      if (resolved.detail.note !== null) {
+        setTitle(resolved.detail.note.title);
+        setSlug(resolved.detail.note.slug);
+        setBodyMarkdown(resolved.detail.note.bodyMarkdown);
+      }
       setStatusMessage("Synced with Space.");
     } catch (err) {
       setStatusMessage(
@@ -138,7 +185,7 @@ export default function MobileNoteDetailScreen() {
     } finally {
       setSyncing(false);
     }
-  }, [handleSaveOffline, loadDetail]);
+  }, [handleSaveOffline, replaceActiveRoute]);
 
   const handleInsertCandidate = useCallback(
     (candidate: MobileNoteLinkCandidate) => {

@@ -108,6 +108,7 @@ export interface ListKnowledgeLinksFilter {
 
 export interface EnqueueNoteDraftInput {
   readonly noteId?: string | undefined;
+  readonly supersedeOpId?: string | undefined;
   readonly title: string;
   readonly slug: string;
   readonly bodyMarkdown: string;
@@ -3004,6 +3005,8 @@ export function createLocalSpaceStore(
           const rowSlug =
             typeof parsed.data.slug === "string" ? parsed.data.slug : undefined;
           const matches =
+            (input.supersedeOpId !== undefined &&
+              row.id === input.supersedeOpId) ||
             (resolvedNoteId !== undefined && rowNoteId === resolvedNoteId) ||
             (resolvedNoteId === undefined &&
               rowNoteId === undefined &&

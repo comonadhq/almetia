@@ -379,6 +379,7 @@ export function saveMobileNoteDraft(params: {
   readonly sessionUserId: string | null;
   readonly getStore: () => LocalSpaceStore;
   readonly noteId?: string | null | undefined;
+  readonly currentRouteId?: string | null | undefined;
   readonly title: string;
   readonly slug?: string | undefined;
   readonly bodyMarkdown: string;
@@ -427,9 +428,19 @@ export function saveMobileNoteDraft(params: {
     params.noteId.length > 0
       ? params.noteId
       : undefined;
+  const supersedeOpId =
+    normalizedNoteId === undefined &&
+    params.currentRouteId !== undefined &&
+    params.currentRouteId !== null &&
+    params.currentRouteId.startsWith(DRAFT_ROUTE_PREFIX)
+      ? params.currentRouteId.slice(DRAFT_ROUTE_PREFIX.length)
+      : undefined;
 
   const draft = store.enqueueNoteDraft({
     ...(normalizedNoteId !== undefined ? { noteId: normalizedNoteId } : {}),
+    ...(supersedeOpId !== undefined && supersedeOpId.length > 0
+      ? { supersedeOpId }
+      : {}),
     title,
     slug: parsedSlug.data,
     bodyMarkdown: params.bodyMarkdown,
@@ -442,6 +453,142 @@ export function saveMobileNoteDraft(params: {
     kind: "ok",
     routeId: draft.noteId ?? `${DRAFT_ROUTE_PREFIX}${draft.clientOpId}`,
     draft,
+  };
+}
+
+export type CommitMobileNoteDraftEditOutcome =
+  | {
+      readonly kind: "ok";
+      readonly routeId: string;
+      readonly replacedRoute: boolean;
+      readonly draft: EnqueuedNoteDraft;
+      readonly detail: VerifiedNoteDetailView;
+    }
+  | { readonly kind: "unauthorized" }
+  | { readonly kind: "invalid"; readonly message: string };
+
+export function commitMobileNoteDraftEdit(params: {
+  readonly currentRouteId: string | null;
+  readonly sessionUserId: string | null;
+  readonly getStore: () => LocalSpaceStore;
+  readonly noteId?: string | null | undefined;
+  readonly title: string;
+  readonly slug?: string | undefined;
+  readonly bodyMarkdown: string;
+  readonly onReplaceRoute?: ((nextRouteId: string) => void) | undefined;
+  readonly verification?: MobileSpaceVerificationState;
+  readonly currentSyncEpoch?: number;
+  readonly createdAtIso?: string | undefined;
+}): CommitMobileNoteDraftEditOutcome {
+  const outcome = saveMobileNoteDraft({
+    sessionUserId: params.sessionUserId,
+    getStore: params.getStore,
+    noteId: params.noteId,
+    currentRouteId: params.currentRouteId,
+    title: params.title,
+    slug: params.slug,
+    bodyMarkdown: params.bodyMarkdown,
+    ...(params.verification !== undefined
+      ? { verification: params.verification }
+      : {}),
+    ...(params.currentSyncEpoch !== undefined
+      ? { currentSyncEpoch: params.currentSyncEpoch }
+      : {}),
+    ...(params.createdAtIso !== undefined
+      ? { createdAtIso: params.createdAtIso }
+      : {}),
+  });
+  if (outcome.kind !== "ok") {
+    return outcome;
+  }
+  const replacedRoute = outcome.routeId !== params.currentRouteId;
+  if (replacedRoute) {
+    params.onReplaceRoute?.(outcome.routeId);
+  }
+  const detail = readVerifiedNoteDetail({
+    routeId: outcome.routeId,
+    sessionUserId: params.sessionUserId,
+    getStore: params.getStore,
+    ...(params.verification !== undefined
+      ? { verification: params.verification }
+      : {}),
+    ...(params.currentSyncEpoch !== undefined
+      ? { currentSyncEpoch: params.currentSyncEpoch }
+      : {}),
+  });
+  return {
+    kind: "ok",
+    routeId: outcome.routeId,
+    replacedRoute,
+    draft: outcome.draft,
+    detail,
+  };
+}
+
+export function resolveMobileNoteRouteAfterSync(params: {
+  readonly routeId: string | null;
+  readonly slug: string;
+  readonly sessionUserId: string | null;
+  readonly getStore: () => LocalSpaceStore;
+  readonly onReplaceRoute?: ((nextRouteId: string) => void) | undefined;
+  readonly verification?: MobileSpaceVerificationState;
+  readonly currentSyncEpoch?: number;
+}): {
+  readonly routeId: string | null;
+  readonly replacedRoute: boolean;
+  readonly detail: VerifiedNoteDetailView;
+} {
+  const currentDetail = readVerifiedNoteDetail({
+    routeId: params.routeId,
+    sessionUserId: params.sessionUserId,
+    getStore: params.getStore,
+    ...(params.verification !== undefined
+      ? { verification: params.verification }
+      : {}),
+    ...(params.currentSyncEpoch !== undefined
+      ? { currentSyncEpoch: params.currentSyncEpoch }
+      : {}),
+  });
+  if (
+    currentDetail.note !== null ||
+    !currentDetail.authorized ||
+    params.routeId === null ||
+    !params.routeId.startsWith(DRAFT_ROUTE_PREFIX)
+  ) {
+    return {
+      routeId: params.routeId,
+      replacedRoute: false,
+      detail: currentDetail,
+    };
+  }
+  const syncedBySlug =
+    params
+      .getStore()
+      .listNotes()
+      .find((note) => note.slug === params.slug) ?? null;
+  if (syncedBySlug === null) {
+    return {
+      routeId: params.routeId,
+      replacedRoute: false,
+      detail: currentDetail,
+    };
+  }
+  params.onReplaceRoute?.(syncedBySlug.id);
+  const nextDetail = readVerifiedNoteDetail({
+    routeId: syncedBySlug.id,
+    sessionUserId: params.sessionUserId,
+    getStore: params.getStore,
+    ...(params.verification !== undefined
+      ? { verification: params.verification }
+      : {}),
+    ...(params.currentSyncEpoch !== undefined
+      ? { currentSyncEpoch: params.currentSyncEpoch }
+      : {}),
+  });
+  return {
+    routeId: syncedBySlug.id,
+    replacedRoute: true,
+    detail: nextDetail,
   };
 }
 
