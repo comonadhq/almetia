@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "specs": ["formal/m4-plan-contract.md"],
+  "tests": ["tooling/m4-plan.test.ts"],
+  "links": [
+    {
+      "criterion": "M4-PLAN-EXIT",
+      "controls": ["m4-plan-exit"]
+    },
+    {
+      "criterion": "M4-PLAN-WAVES",
+      "controls": ["m4-plan-waves"]
+    }
+  ]
+}
