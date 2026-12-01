@@ -6,13 +6,217 @@ import type {
   ReviewMode,
   ReviewRating,
 } from "@almetia/schemas";
-import type { Card } from "ts-fsrs";
-import {
-  activeScheduler,
-  type RecallCardState,
-  toFsrsGrade,
-  toFsrsState,
-} from "./scheduler";
+import { ACTIVE_FSRS_PARAMETERS, type RecallCardState } from "./scheduler";
+
+const DAY_MS = 86_400_000;
+const MINUTE_MS = 60_000;
+const FSRS_S_MIN = 0.01;
+const FSRS_S_MAX = 36_500;
+const STATE_NEW = 0;
+const STATE_LEARNING = 1;
+const STATE_REVIEW = 2;
+const STATE_RELEARNING = 3;
+
+function round8(value: number): number {
+  return Math.round(value * 1e8) / 1e8;
+}
+
+function clampNumber(value: number, min: number, max: number): number {
+  if (value < min) return min;
+  if (value > max) return max;
+  return value;
+}
+
+function parseStepMinutes(step: string): number {
+  const unit = step.slice(-1);
+  const amount = Number.parseInt(step.slice(0, -1), 10);
+  if (!Number.isFinite(amount) || amount < 0) return 0;
+  if (unit === "m") return amount;
+  if (unit === "h") return amount * 60;
+  if (unit === "d") return amount * 1440;
+  return 0;
+}
+
+function weightAt(weights: readonly number[], index: number): number {
+  return weights[index] ?? 0;
+}
+
+const FSRS_W = ACTIVE_FSRS_PARAMETERS.w;
+const W0 = weightAt(FSRS_W, 0);
+const W1 = weightAt(FSRS_W, 1);
+const W2 = weightAt(FSRS_W, 2);
+const W3 = weightAt(FSRS_W, 3);
+const W4 = weightAt(FSRS_W, 4);
+const W5 = weightAt(FSRS_W, 5);
+const W6 = weightAt(FSRS_W, 6);
+const W7 = weightAt(FSRS_W, 7);
+const W8 = weightAt(FSRS_W, 8);
+const W9 = weightAt(FSRS_W, 9);
+const W10 = weightAt(FSRS_W, 10);
+const W11 = weightAt(FSRS_W, 11);
+const W12 = weightAt(FSRS_W, 12);
+const W13 = weightAt(FSRS_W, 13);
+const W14 = weightAt(FSRS_W, 14);
+const W15 = weightAt(FSRS_W, 15);
+const W16 = weightAt(FSRS_W, 16);
+const W17 = weightAt(FSRS_W, 17);
+const W18 = weightAt(FSRS_W, 18);
+const W19 = weightAt(FSRS_W, 19);
+const W20 = weightAt(FSRS_W, 20);
+
+const FSRS_DECAY = -W20;
+const FSRS_FACTOR = round8(
+  Math.exp(Math.pow(FSRS_DECAY, -1) * Math.log(0.9)) - 1,
+);
+const FSRS_INTERVAL_MODIFIER = round8(
+  (Math.pow(ACTIVE_FSRS_PARAMETERS.request_retention, 1 / FSRS_DECAY) - 1) /
+    FSRS_FACTOR,
+);
+const FSRS_MAX_INTERVAL = ACTIVE_FSRS_PARAMETERS.maximum_interval;
+const FSRS_D0_EASY = round8(W4 - Math.exp(3 * W5) + 1);
+const FSRS_EXP_W8 = Math.exp(W8);
+const FSRS_S_MIN_DIVISOR = Math.exp(W17 * W18);
+const LEARNING_STEPS_MINUTES: readonly number[] =
+  ACTIVE_FSRS_PARAMETERS.learning_steps.map(parseStepMinutes);
+const RELEARNING_STEPS_MINUTES: readonly number[] =
+  ACTIVE_FSRS_PARAMETERS.relearning_steps.map(parseStepMinutes);
+
+function fsrsInitStability(rating: ReviewRating): number {
+  switch (rating) {
+    case 1:
+      return Math.max(W0, 0.1);
+    case 2:
+      return Math.max(W1, 0.1);
+    case 3:
+      return Math.max(W2, 0.1);
+    case 4:
+      return Math.max(W3, 0.1);
+  }
+}
+
+function fsrsInitDifficulty(rating: ReviewRating): number {
+  return round8(W4 - Math.exp((rating - 1) * W5) + 1);
+}
+
+function fsrsNextDifficulty(difficulty: number, rating: ReviewRating): number {
+  const delta = -W6 * (rating - 3);
+  const nextD = difficulty + round8((delta * (10 - difficulty)) / 9);
+  return clampNumber(round8(W7 * FSRS_D0_EASY + (1 - W7) * nextD), 1, 10);
+}
+
+function fsrsForgettingCurve(elapsedDays: number, stability: number): number {
+  return round8(
+    Math.pow(1 + (FSRS_FACTOR * elapsedDays) / stability, FSRS_DECAY),
+  );
+}
+
+function fsrsNextRecallStability(
+  difficulty: number,
+  stability: number,
+  retrievability: number,
+  rating: ReviewRating,
+): number {
+  const hardPenalty = rating === 2 ? W15 : 1;
+  const easyBonus = rating === 4 ? W16 : 1;
+  return round8(
+    clampNumber(
+      stability *
+        (1 +
+          FSRS_EXP_W8 *
+            (11 - difficulty) *
+            Math.pow(stability, -W9) *
+            (Math.exp((1 - retrievability) * W10) - 1) *
+            hardPenalty *
+            easyBonus),
+      FSRS_S_MIN,
+      FSRS_S_MAX,
+    ),
+  );
+}
+
+function fsrsNextForgetStability(
+  difficulty: number,
+  stability: number,
+  retrievability: number,
+): number {
+  return round8(
+    clampNumber(
+      W11 *
+        Math.pow(difficulty, -W12) *
+        (Math.pow(stability + 1, W13) - 1) *
+        Math.exp((1 - retrievability) * W14),
+      FSRS_S_MIN,
+      FSRS_S_MAX,
+    ),
+  );
+}
+
+function fsrsNextShortTermStability(
+  stability: number,
+  rating: ReviewRating,
+): number {
+  const sinc = Math.pow(stability, -W19) * Math.exp(W17 * (rating - 3 + W18));
+  const maskedSinc = rating >= 3 ? Math.max(sinc, 1) : sinc;
+  return round8(clampNumber(stability * maskedSinc, FSRS_S_MIN, FSRS_S_MAX));
+}
+
+function fsrsNextInterval(stability: number): number {
+  return Math.min(
+    Math.max(1, Math.round(stability * FSRS_INTERVAL_MODIFIER)),
+    FSRS_MAX_INTERVAL,
+  );
+}
+
+function resolveLearningStepMinutes(
+  state: number,
+  currentStep: number,
+  rating: ReviewRating,
+): { readonly scheduledMinutes: number; readonly nextStep: number } {
+  const steps =
+    state === STATE_RELEARNING || state === STATE_REVIEW
+      ? RELEARNING_STEPS_MINUTES
+      : LEARNING_STEPS_MINUTES;
+  const stepsLength = steps.length;
+  const effectiveStep =
+    state === STATE_LEARNING && rating !== 1 && rating !== 2
+      ? currentStep + 1
+      : currentStep;
+  if (stepsLength === 0 || effectiveStep >= stepsLength) {
+    return { scheduledMinutes: 0, nextStep: 0 };
+  }
+  const firstStep = steps[0] ?? 0;
+  if (state === STATE_REVIEW) {
+    if (rating === 1) {
+      const stepInfo = steps[Math.max(0, effectiveStep)] ?? 0;
+      return { scheduledMinutes: Math.max(0, stepInfo), nextStep: 0 };
+    }
+    return { scheduledMinutes: 0, nextStep: 0 };
+  }
+  if (rating === 1) {
+    return { scheduledMinutes: Math.max(0, firstStep), nextStep: 0 };
+  }
+  if (rating === 2) {
+    const hardMinutes =
+      stepsLength === 1
+        ? Math.round(firstStep * 1.5)
+        : Math.round((firstStep + (steps[1] ?? firstStep)) / 2);
+    return {
+      scheduledMinutes: Math.max(0, hardMinutes),
+      nextStep: Math.max(0, effectiveStep),
+    };
+  }
+  if (rating === 3) {
+    const nextIdx = effectiveStep + 1;
+    const nextStepMinutes = steps[nextIdx];
+    if (nextStepMinutes !== undefined && nextStepMinutes > 0) {
+      return {
+        scheduledMinutes: Math.round(nextStepMinutes),
+        nextStep: nextIdx,
+      };
+    }
+  }
+  return { scheduledMinutes: 0, nextStep: 0 };
+}
 
 export interface RecallCardSeed {
   readonly id: string;
@@ -80,19 +284,30 @@ export function createInitialRecallCardState(
   };
 }
 
+function clampEventReviewedAtMs(
+  clientReviewedAt: Date | null,
+  cardCreatedMs: number,
+  receivedMs: number,
+): number {
+  const upperMs = Math.max(cardCreatedMs, receivedMs);
+  const clientMs =
+    clientReviewedAt === null ? Number.NaN : clientReviewedAt.getTime();
+  const candidateMs = Number.isFinite(clientMs) ? clientMs : receivedMs;
+  return Math.min(upperMs, Math.max(cardCreatedMs, candidateMs));
+}
+
 export function clampEventReviewedAt(
   clientReviewedAt: Date | null,
   cardCreatedAt: Date,
   receivedAt: Date,
 ): Date {
-  const lowerMs = cardCreatedAt.getTime();
-  const upperMs = Math.max(lowerMs, receivedAt.getTime());
-  const candidateMs =
-    clientReviewedAt !== null && Number.isFinite(clientReviewedAt.getTime())
-      ? clientReviewedAt.getTime()
-      : receivedAt.getTime();
-  const clampedMs = Math.min(upperMs, Math.max(lowerMs, candidateMs));
-  return new Date(clampedMs);
+  return new Date(
+    clampEventReviewedAtMs(
+      clientReviewedAt,
+      cardCreatedAt.getTime(),
+      receivedAt.getTime(),
+    ),
+  );
 }
 
 export function foldRecallCard(
@@ -118,22 +333,20 @@ export function foldRecallCard(
     return createInitialRecallCardState(seed);
   }
 
+  const cardCreatedMs = seed.createdAt.getTime();
   const ordered: {
     readonly event: RecallEvent;
-    readonly clampedAt: Date;
     readonly clampedMs: number;
   }[] = [];
 
   for (const event of deduped.values()) {
-    const clampedAt = clampEventReviewedAt(
-      event.clientReviewedAt,
-      seed.createdAt,
-      event.receivedAt,
-    );
     ordered.push({
       event,
-      clampedAt,
-      clampedMs: clampedAt.getTime(),
+      clampedMs: clampEventReviewedAtMs(
+        event.clientReviewedAt,
+        cardCreatedMs,
+        event.receivedAt.getTime(),
+      ),
     });
   }
 
@@ -145,42 +358,168 @@ export function foldRecallCard(
     return 0;
   });
 
-  let fsrsCard: Card = {
-    due: seed.createdAt,
-    stability: 0,
-    difficulty: 0,
-    elapsed_days: 0,
-    scheduled_days: 0,
-    learning_steps: 0,
-    reps: 0,
-    lapses: 0,
-    state: toFsrsState(0),
-  };
-
-  let lastReviewAt: Date | null = null;
+  let dueMs = cardCreatedMs;
+  let stability = 0;
+  let difficulty = 0;
+  let elapsedDays = 0;
+  let scheduledDays = 0;
+  let learningSteps = 0;
+  let reps = 0;
+  let lapses = 0;
+  let state = STATE_NEW;
+  let lastReviewMs = 0;
+  let hasLastReview = false;
 
   for (const step of ordered) {
-    const record = activeScheduler.next(
-      fsrsCard,
-      step.clampedAt,
-      toFsrsGrade(step.event.rating),
-    );
-    fsrsCard = record.card;
-    lastReviewAt = record.log.review;
+    const nowMs = step.clampedMs;
+    const rating = step.event.rating;
+    const interval =
+      state !== STATE_NEW && hasLastReview
+        ? Math.floor(nowMs / DAY_MS) - Math.floor(lastReviewMs / DAY_MS)
+        : 0;
+    elapsedDays = interval;
+    lastReviewMs = nowMs;
+    hasLastReview = true;
+    reps += 1;
+
+    if (state === STATE_NEW) {
+      difficulty = clampNumber(fsrsInitDifficulty(rating), 1, 10);
+      stability = fsrsInitStability(rating);
+      const stepInfo = resolveLearningStepMinutes(
+        STATE_NEW,
+        learningSteps,
+        rating,
+      );
+      if (stepInfo.scheduledMinutes > 0 && stepInfo.scheduledMinutes < 1440) {
+        learningSteps = stepInfo.nextStep;
+        scheduledDays = 0;
+        state = STATE_LEARNING;
+        dueMs = nowMs + Math.round(stepInfo.scheduledMinutes) * MINUTE_MS;
+      } else if (stepInfo.scheduledMinutes >= 1440) {
+        learningSteps = stepInfo.nextStep;
+        scheduledDays = Math.floor(stepInfo.scheduledMinutes / 1440);
+        state = STATE_REVIEW;
+        dueMs = nowMs + Math.round(stepInfo.scheduledMinutes) * MINUTE_MS;
+      } else {
+        learningSteps = 0;
+        scheduledDays = fsrsNextInterval(stability);
+        state = STATE_REVIEW;
+        dueMs = nowMs + scheduledDays * DAY_MS;
+      }
+    } else if (state === STATE_LEARNING || state === STATE_RELEARNING) {
+      const prevState = state;
+      difficulty = fsrsNextDifficulty(difficulty, rating);
+      stability = fsrsNextShortTermStability(stability, rating);
+      const stepInfo = resolveLearningStepMinutes(
+        prevState,
+        learningSteps,
+        rating,
+      );
+      if (stepInfo.scheduledMinutes > 0 && stepInfo.scheduledMinutes < 1440) {
+        learningSteps = stepInfo.nextStep;
+        scheduledDays = 0;
+        state = prevState;
+        dueMs = nowMs + Math.round(stepInfo.scheduledMinutes) * MINUTE_MS;
+      } else if (stepInfo.scheduledMinutes >= 1440) {
+        learningSteps = stepInfo.nextStep;
+        scheduledDays = Math.floor(stepInfo.scheduledMinutes / 1440);
+        state = STATE_REVIEW;
+        dueMs = nowMs + Math.round(stepInfo.scheduledMinutes) * MINUTE_MS;
+      } else {
+        learningSteps = 0;
+        scheduledDays = fsrsNextInterval(stability);
+        state = STATE_REVIEW;
+        dueMs = nowMs + scheduledDays * DAY_MS;
+      }
+    } else {
+      const retrievability = fsrsForgettingCurve(interval, stability);
+      if (rating === 1) {
+        const nextD = fsrsNextDifficulty(difficulty, 1);
+        const sMin = round8(stability / FSRS_S_MIN_DIVISOR);
+        const sAfterFail = fsrsNextForgetStability(
+          difficulty,
+          stability,
+          retrievability,
+        );
+        difficulty = nextD;
+        stability = clampNumber(sMin, FSRS_S_MIN, sAfterFail);
+        lapses += 1;
+        const stepInfo = resolveLearningStepMinutes(
+          STATE_REVIEW,
+          learningSteps,
+          1,
+        );
+        if (stepInfo.scheduledMinutes > 0 && stepInfo.scheduledMinutes < 1440) {
+          learningSteps = stepInfo.nextStep;
+          scheduledDays = 0;
+          state = STATE_RELEARNING;
+          dueMs = nowMs + Math.round(stepInfo.scheduledMinutes) * MINUTE_MS;
+        } else if (stepInfo.scheduledMinutes >= 1440) {
+          learningSteps = stepInfo.nextStep;
+          scheduledDays = Math.floor(stepInfo.scheduledMinutes / 1440);
+          state = STATE_REVIEW;
+          dueMs = nowMs + Math.round(stepInfo.scheduledMinutes) * MINUTE_MS;
+        } else {
+          learningSteps = 0;
+          scheduledDays = fsrsNextInterval(stability);
+          state = STATE_REVIEW;
+          dueMs = nowMs + scheduledDays * DAY_MS;
+        }
+      } else {
+        const sHard = fsrsNextRecallStability(
+          difficulty,
+          stability,
+          retrievability,
+          2,
+        );
+        const sGood = fsrsNextRecallStability(
+          difficulty,
+          stability,
+          retrievability,
+          3,
+        );
+        let hardIvl = fsrsNextInterval(sHard);
+        let goodIvl = fsrsNextInterval(sGood);
+        hardIvl = Math.min(hardIvl, goodIvl);
+        goodIvl = Math.max(goodIvl, hardIvl + 1);
+        if (rating === 2) {
+          difficulty = fsrsNextDifficulty(difficulty, 2);
+          stability = sHard;
+          scheduledDays = hardIvl;
+        } else if (rating === 3) {
+          difficulty = fsrsNextDifficulty(difficulty, 3);
+          stability = sGood;
+          scheduledDays = goodIvl;
+        } else {
+          const sEasy = fsrsNextRecallStability(
+            difficulty,
+            stability,
+            retrievability,
+            4,
+          );
+          difficulty = fsrsNextDifficulty(difficulty, 4);
+          stability = sEasy;
+          scheduledDays = Math.max(fsrsNextInterval(sEasy), goodIvl + 1);
+        }
+        learningSteps = 0;
+        state = STATE_REVIEW;
+        dueMs = nowMs + scheduledDays * DAY_MS;
+      }
+    }
   }
 
   return {
     id: seed.id,
     mode: seed.mode,
-    dueAt: fsrsCard.due,
-    stability: fsrsCard.stability,
-    difficulty: fsrsCard.difficulty,
-    elapsedDays: Math.max(0, Math.round(fsrsCard.elapsed_days)),
-    scheduledDays: Math.max(0, Math.round(fsrsCard.scheduled_days)),
-    reps: fsrsCard.reps,
-    lapses: fsrsCard.lapses,
-    state: Number(fsrsCard.state),
-    lastReviewAt,
+    dueAt: new Date(dueMs),
+    stability,
+    difficulty,
+    elapsedDays: Math.max(0, Math.round(elapsedDays)),
+    scheduledDays: Math.max(0, Math.round(scheduledDays)),
+    reps,
+    lapses,
+    state,
+    lastReviewAt: hasLastReview ? new Date(lastReviewMs) : null,
     muted: seed.muted,
   };
 }

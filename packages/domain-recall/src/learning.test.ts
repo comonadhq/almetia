@@ -17,6 +17,7 @@ import {
   type ReviewLedgerEvent,
   type StoredReviewEventFingerprint,
 } from "./learning";
+import { activeScheduler, toFsrsGrade, toFsrsState } from "./scheduler";
 
 const CARD_ID = "11111111-1111-4111-8111-111111111111";
 const OTHER_CARD_ID = "22222222-2222-4222-8222-222222222222";
@@ -452,6 +453,93 @@ describe("@almetia/domain-recall learning", () => {
       ...plan.reflect.map((entry) => entry.subjectKey),
     ];
     expect(new Set(allKeys).size).toBe(allKeys.length);
+  });
+
+  test("matches ts-fsrs activeScheduler.next exactly across New, Learning, Review, and Relearning transitions", () => {
+    const sequences: readonly (readonly {
+      readonly rating: 1 | 2 | 3 | 4;
+      readonly deltaMinutes: number;
+    }[])[] = [
+      [
+        { rating: 2, deltaMinutes: 5 },
+        { rating: 3, deltaMinutes: 10 },
+        { rating: 1, deltaMinutes: 1440 },
+        { rating: 2, deltaMinutes: 15 },
+        { rating: 3, deltaMinutes: 20 },
+        { rating: 4, deltaMinutes: 4320 },
+        { rating: 3, deltaMinutes: 14400 },
+      ],
+      [
+        { rating: 1, deltaMinutes: 1 },
+        { rating: 1, deltaMinutes: 1 },
+        { rating: 3, deltaMinutes: 2 },
+        { rating: 2, deltaMinutes: 12 },
+        { rating: 3, deltaMinutes: 15 },
+        { rating: 2, deltaMinutes: 2880 },
+        { rating: 1, deltaMinutes: 7200 },
+        { rating: 1, deltaMinutes: 10 },
+        { rating: 4, deltaMinutes: 10 },
+      ],
+      Array.from({ length: 500 }, (_, i) => {
+        const ratings: readonly (1 | 2 | 3 | 4)[] = [3, 3, 4, 2, 3, 1, 3, 4];
+        const gaps = [0, 5, 15, 60, 1440, 2880, 7200, 14400];
+        return {
+          rating: ratings[(i * 7 + 3) % ratings.length] ?? 3,
+          deltaMinutes: gaps[(i * 5 + 1) % gaps.length] ?? 1440,
+        };
+      }),
+    ];
+
+    for (const seq of sequences) {
+      const seed = makeSeed();
+      let cursorMs = seed.createdAt.getTime();
+      const events: RecallEvent[] = [];
+      let refCard = {
+        due: seed.createdAt,
+        stability: 0,
+        difficulty: 0,
+        elapsed_days: 0,
+        scheduled_days: 0,
+        learning_steps: 0,
+        reps: 0,
+        lapses: 0,
+        state: toFsrsState(0),
+      };
+
+      for (let i = 0; i < seq.length; i += 1) {
+        const step = seq[i];
+        if (step === undefined) continue;
+        cursorMs += step.deltaMinutes * 60_000;
+        const reviewedAt = new Date(cursorMs);
+        events.push({
+          mode: "recall",
+          clientEventId: makeUuid(i + 1),
+          cardId: seed.id,
+          rating: step.rating,
+          clientReviewedAt: reviewedAt,
+          receivedAt: new Date(cursorMs + 1_000),
+        });
+        refCard = activeScheduler.next(
+          refCard,
+          reviewedAt,
+          toFsrsGrade(step.rating),
+        ).card;
+      }
+
+      const folded = foldRecallCard(seed, events);
+      expect(folded.dueAt.getTime()).toBe(refCard.due.getTime());
+      expect(folded.stability).toBe(refCard.stability);
+      expect(folded.difficulty).toBe(refCard.difficulty);
+      expect(folded.elapsedDays).toBe(
+        Math.max(0, Math.round(refCard.elapsed_days)),
+      );
+      expect(folded.scheduledDays).toBe(
+        Math.max(0, Math.round(refCard.scheduled_days)),
+      );
+      expect(folded.reps).toBe(refCard.reps);
+      expect(folded.lapses).toBe(refCard.lapses);
+      expect(folded.state).toBe(Number(refCard.state));
+    }
   });
 
   test("imports zero effect modules in packages/domain-recall", () => {
