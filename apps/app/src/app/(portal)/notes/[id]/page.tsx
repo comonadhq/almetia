@@ -190,7 +190,13 @@ export default function NoteDetailPage() {
   }, [noteId]);
 
   const refreshNoteInBackground = useCallback(
-    async ({ preserveEditor }: { readonly preserveEditor: boolean }) => {
+    async ({
+      preserveEditor,
+      isEditorDirty,
+    }: {
+      readonly preserveEditor: boolean;
+      readonly isEditorDirty?: (() => boolean) | undefined;
+    }) => {
       if (noteId.length === 0) return;
       try {
         const client = createApiClient();
@@ -200,7 +206,11 @@ export default function NoteDetailPage() {
         const remainingDraft =
           spaceId !== null ? await getOfflineNoteDraft(spaceId, noteId) : null;
         setOfflineDraft(remainingDraft);
-        if (!preserveEditor && remainingDraft === null) {
+        if (
+          !preserveEditor &&
+          !(isEditorDirty?.() ?? false) &&
+          remainingDraft === null
+        ) {
           setEditorGeneration((gen) => gen + 1);
         }
       } catch {
@@ -304,6 +314,7 @@ export default function NoteDetailPage() {
                 void refreshNoteInBackground({
                   preserveEditor:
                     meta.hasUnsavedChanges || meta.remainingDraft !== null,
+                  isEditorDirty: meta.isEditorDirty,
                 });
               }}
               onDeleted={() => {

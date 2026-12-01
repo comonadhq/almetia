@@ -1264,4 +1264,227 @@ describe("Web Evergreen Notes editor and offline store [control:notes-offline-dr
       draftsAfterConflict.find((d) => d.slug === "meeting")?.bodyMarkdown,
     ).toBe("First meeting body.");
   });
+
+  test("reads live dirty state when a web draft flush completes so edits typed during sync.push stay intact on /notes and /notes/[id]", async () => {
+    const createdNoteId = "66666666-6666-4666-8666-666666666666";
+    let releasePush: (() => void) | null = null;
+    const pushStarted = new Promise<void>((resolve) => {
+      releasePush = resolve;
+    });
+    let resolvePushResponse: ((resp: Response) => void) | null = null;
+
+    installFetchMock((url, init) => {
+      if (url.includes("/trpc/space.me")) {
+        return trpcOk(makeSpaceResponse(SPACE_A));
+      }
+      if (url.includes("/trpc/notes.list")) {
+        return trpcOk({ notes: [] });
+      }
+      if (url.includes("/trpc/documents.list")) {
+        return trpcOk({ documents: [] });
+      }
+      if (url.includes("/trpc/highlights.list")) {
+        return trpcOk({ highlights: [] });
+      }
+      if (url.includes("/trpc/sync.push")) {
+        const input = readTrpcInput(url, init);
+        const ops =
+          typeof input === "object" &&
+          input !== null &&
+          "ops" in input &&
+          Array.isArray(input.ops)
+            ? input.ops
+            : [];
+        releasePush?.();
+        return new Promise<Response>((resolve) => {
+          resolvePushResponse = () => {
+            resolve(
+              trpcOk({
+                results: ops.map((op) => ({
+                  clientOpId:
+                    typeof op === "object" &&
+                    op !== null &&
+                    "clientOpId" in op &&
+                    typeof op.clientOpId === "string"
+                      ? op.clientOpId
+                      : "op-1",
+                  kind: "note.upsert",
+                  status: "applied",
+                  entityId: createdNoteId,
+                  serverRecord: {
+                    id: createdNoteId,
+                    slug: "mid-sync-typing",
+                    title: "Mid-Sync Typing",
+                    bodyMarkdown: "Initial saved line.",
+                    syncSeq: 22,
+                    updatedAt: "2026-12-01T12:30:00.000Z",
+                  },
+                })),
+              }),
+            );
+          };
+        });
+      }
+      return trpcOk({});
+    });
+
+    const { default: NotesIndexPage } =
+      await import("@/app/(portal)/notes/page");
+    const user = userEvent.setup();
+    const indexRender = render(<NotesIndexPage />);
+
+    const newNoteButtons = await screen.findAllByRole("button", {
+      name: "New Note",
+    });
+    const firstNewBtn = newNoteButtons[0];
+    if (firstNewBtn === undefined) {
+      throw new Error("Expected New Note button");
+    }
+    await user.click(firstNewBtn);
+
+    await user.type(
+      await screen.findByRole("textbox", { name: "Note title" }),
+      "Mid-Sync Typing",
+    );
+    const bodyInput = screen.getByRole("textbox", { name: "Note body" });
+    await user.type(bodyInput, "Initial saved line.");
+    await user.click(
+      screen.getByRole("button", { name: "Save Offline Draft" }),
+    );
+    await waitFor(async () => {
+      expect(await listOfflineNoteDrafts(SPACE_A)).toHaveLength(1);
+    });
+
+    const syncButtons = screen.getAllByRole("button", {
+      name: "Sync Queued Drafts",
+    });
+    const editorSyncButton = syncButtons[0];
+    if (editorSyncButton === undefined) {
+      throw new Error("Expected Sync Queued Drafts button");
+    }
+    await user.click(editorSyncButton);
+    await pushStarted;
+
+    await user.click(bodyInput);
+    await user.type(bodyInput, " Typed while flushing.");
+
+    await act(async () => {
+      resolvePushResponse?.(trpcOk({}));
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Save Note" })).toBeTruthy();
+    });
+    const survivingBody = screen.getByRole("textbox", { name: "Note body" });
+    expect(survivingBody).toHaveProperty(
+      "value",
+      "Initial saved line. Typed while flushing.",
+    );
+    indexRender.unmount();
+
+    await clearOfflineStore();
+    let releaseDetailPush: (() => void) | null = null;
+    const detailPushStarted = new Promise<void>((resolve) => {
+      releaseDetailPush = resolve;
+    });
+    let resolveDetailPush: (() => void) | null = null;
+
+    installFetchMock((url, init) => {
+      if (url.includes("/trpc/space.me")) {
+        return trpcOk(makeSpaceResponse(SPACE_A));
+      }
+      if (url.includes("/trpc/notes.get")) {
+        return trpcOk(makeNoteDetail("Server line."));
+      }
+      if (url.includes("/trpc/documents.list")) {
+        return trpcOk({ documents: [] });
+      }
+      if (url.includes("/trpc/highlights.list")) {
+        return trpcOk({ highlights: [] });
+      }
+      if (url.includes("/trpc/notes.list")) {
+        return trpcOk({ notes: [] });
+      }
+      if (url.includes("/trpc/sync.push")) {
+        const input = readTrpcInput(url, init);
+        const ops =
+          typeof input === "object" &&
+          input !== null &&
+          "ops" in input &&
+          Array.isArray(input.ops)
+            ? input.ops
+            : [];
+        releaseDetailPush?.();
+        return new Promise<Response>((resolve) => {
+          resolveDetailPush = () => {
+            resolve(
+              trpcOk({
+                results: ops.map((op) => ({
+                  clientOpId:
+                    typeof op === "object" &&
+                    op !== null &&
+                    "clientOpId" in op &&
+                    typeof op.clientOpId === "string"
+                      ? op.clientOpId
+                      : "op-detail-1",
+                  kind: "note.upsert",
+                  status: "applied",
+                  entityId: NOTE_ID,
+                  serverRecord: {
+                    id: NOTE_ID,
+                    slug: "evergreen-synthesis",
+                    title: "Evergreen Synthesis",
+                    bodyMarkdown: "Server line. Draft edit.",
+                    syncSeq: 13,
+                    updatedAt: "2026-12-01T12:35:00.000Z",
+                  },
+                })),
+              }),
+            );
+          };
+        });
+      }
+      return trpcOk({});
+    });
+
+    testNavigation.params = { id: NOTE_ID };
+    const { default: NoteDetailPage } =
+      await import("@/app/(portal)/notes/[id]/page");
+    render(<NoteDetailPage />);
+
+    const detailBody = await screen.findByRole("textbox", {
+      name: "Note body",
+    });
+    await user.click(detailBody);
+    await user.type(detailBody, " Draft edit.");
+    await user.click(
+      screen.getByRole("button", { name: "Save Offline Draft" }),
+    );
+    await waitFor(async () => {
+      expect(await listOfflineNoteDrafts(SPACE_A)).toHaveLength(1);
+    });
+
+    await user.click(
+      screen.getByRole("button", { name: "Sync Queued Drafts" }),
+    );
+    await detailPushStarted;
+
+    await user.click(detailBody);
+    await user.type(detailBody, " Typed during detail flush.");
+
+    await act(async () => {
+      resolveDetailPush?.();
+    });
+
+    await waitFor(async () => {
+      expect(await listOfflineNoteDrafts(SPACE_A)).toEqual([]);
+    });
+    const survivingDetailBody = screen.getByRole("textbox", {
+      name: "Note body",
+    });
+    expect(survivingDetailBody).toHaveProperty(
+      "value",
+      "Server line. Draft edit. Typed during detail flush.",
+    );
+  });
 });

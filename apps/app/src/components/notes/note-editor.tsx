@@ -673,6 +673,7 @@ function NoteEditorActions({
 export interface NoteFlushMeta {
   readonly currentNoteFlushed: boolean;
   readonly hasUnsavedChanges: boolean;
+  readonly isEditorDirty: () => boolean;
   readonly appliedNote: AppliedOfflineNote | null;
   readonly remainingDraft: OfflineNoteDraft | null;
 }
@@ -725,15 +726,24 @@ export function NoteEditor({
     offlineDraft?.bodyMarkdown ?? initialBodyMarkdown,
   );
   const [bodyMarkdown, setBodyMarkdown] = useState(startingBodyMarkdown);
-  const [savedSnapshot, setSavedSnapshot] = useState({
+  const liveFieldsRef = useRef({
+    title: offlineDraft?.title ?? initialTitle,
+    slug: offlineDraft?.slug ?? initialSlug,
+    bodyMarkdown: startingBodyMarkdown,
+  });
+  const savedSnapshotRef = useRef({
     title: offlineDraft?.title ?? initialTitle,
     slug: offlineDraft?.slug ?? initialSlug,
     bodyMarkdown: offlineDraft?.bodyMarkdown ?? initialBodyMarkdown,
   });
-  const hasUnsavedChanges =
-    title !== savedSnapshot.title ||
-    slug !== savedSnapshot.slug ||
-    bodyMarkdown !== savedSnapshot.bodyMarkdown;
+  const isEditorDirty = useCallback(
+    () =>
+      liveFieldsRef.current.title !== savedSnapshotRef.current.title ||
+      liveFieldsRef.current.slug !== savedSnapshotRef.current.slug ||
+      liveFieldsRef.current.bodyMarkdown !==
+        savedSnapshotRef.current.bodyMarkdown,
+    [],
+  );
   const [mentionRelation, setMentionRelation] =
     useState<UserKnowledgeRelation>("backlink");
   const [showPreview, setShowPreview] = useState(false);
@@ -804,9 +814,11 @@ export function NoteEditor({
         );
         setActiveDraft(remainingDraft);
       }
+      const latestHasUnsavedChanges = isEditorDirty();
       if (result.flushedCount > 0) {
         toast.success(
-          currentNoteFlushed && (hasUnsavedChanges || remainingDraft !== null)
+          currentNoteFlushed &&
+            (latestHasUnsavedChanges || remainingDraft !== null)
             ? "Queued draft synced. Your newer edits stay in the editor."
             : `Synced ${String(result.flushedCount)} offline Note draft${result.flushedCount === 1 ? "" : "s"}.`,
         );
@@ -819,7 +831,8 @@ export function NoteEditor({
       }
       onFlushed?.(result, {
         currentNoteFlushed,
-        hasUnsavedChanges,
+        hasUnsavedChanges: latestHasUnsavedChanges,
+        isEditorDirty,
         appliedNote: appliedCurrentNote,
         remainingDraft,
       });
@@ -830,7 +843,7 @@ export function NoteEditor({
     } finally {
       setFlushing(false);
     }
-  }, [effectiveActiveDraft, hasUnsavedChanges, noteId, onFlushed, spaceId]);
+  }, [effectiveActiveDraft, isEditorDirty, noteId, onFlushed, spaceId]);
 
   const onWindowOnline = useEffectEvent(() => {
     void handleFlushQueued();
@@ -890,14 +903,18 @@ export function NoteEditor({
         ...(baseSyncSeq !== undefined ? { baseSyncSeq } : {}),
         ...(baseUpdatedAt !== undefined ? { baseUpdatedAt } : {}),
       });
+      liveFieldsRef.current = {
+        ...liveFieldsRef.current,
+        slug: draft.slug,
+      };
       setSlug(draft.slug);
       setActiveDraft(draft);
       setErrorBanner(null);
-      setSavedSnapshot({
+      savedSnapshotRef.current = {
         title: validated.title,
         slug: draft.slug,
         bodyMarkdown,
-      });
+      };
       onOfflineDraftSaved?.(draft);
       toast.success("Saved offline draft. It will sync when online.");
       return draft;
@@ -962,11 +979,11 @@ export function NoteEditor({
         });
       await deleteOfflineNoteDraft(draftKey).catch(() => undefined);
       setActiveDraft(null);
-      setSavedSnapshot({
+      savedSnapshotRef.current = {
         title: detail.note.title,
         slug: detail.note.slug,
         bodyMarkdown: detail.note.bodyMarkdown,
-      });
+      };
       toast.success(
         mode === "edit" ? "Evergreen Note updated." : "Evergreen Note created.",
       );
@@ -1070,9 +1087,18 @@ export function NoteEditor({
                 required
                 value={title}
                 onValueChange={(nextTitle) => {
+                  liveFieldsRef.current = {
+                    ...liveFieldsRef.current,
+                    title: nextTitle,
+                  };
                   setTitle(nextTitle);
                   if (!slugEditedRef.current) {
-                    setSlug(slugifyNoteTitle(nextTitle));
+                    const nextSlug = slugifyNoteTitle(nextTitle);
+                    liveFieldsRef.current = {
+                      ...liveFieldsRef.current,
+                      slug: nextSlug,
+                    };
+                    setSlug(nextSlug);
                   }
                 }}
                 placeholder="Spaced Repetition and Retrieval"
@@ -1084,6 +1110,10 @@ export function NoteEditor({
                 value={slug}
                 onValueChange={(nextSlug) => {
                   slugEditedRef.current = true;
+                  liveFieldsRef.current = {
+                    ...liveFieldsRef.current,
+                    slug: nextSlug,
+                  };
                   setSlug(nextSlug);
                 }}
                 placeholder="spaced-repetition-and-retrieval"
@@ -1130,7 +1160,13 @@ export function NoteEditor({
             showPreview={showPreview}
             linkTargets={linkTargets}
             targetByKey={targetByKey}
-            onBodyChange={setBodyMarkdown}
+            onBodyChange={(nextBody) => {
+              liveFieldsRef.current = {
+                ...liveFieldsRef.current,
+                bodyMarkdown: nextBody,
+              };
+              setBodyMarkdown(nextBody);
+            }}
           />
 
           <OutgoingLinksStrip outgoingLinks={outgoingLinks} />
