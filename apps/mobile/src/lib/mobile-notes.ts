@@ -1,0 +1,464 @@
+import {
+  extractBacklinkExcerpt,
+  type KnowledgeEntityType,
+  NoteSlugSchema,
+  NoteUpsertSyncOpSchema,
+  parseNoteReferences,
+  serializeNoteReference,
+  slugifyNoteTitle,
+  type UserKnowledgeRelation,
+} from "@almetia/schemas";
+import type {
+  EnqueuedNoteDraft,
+  LocalKnowledgeLinkRow,
+  LocalNoteRow,
+  LocalSpaceStore,
+} from "@almetia/sqlite-sync";
+import {
+  type FailedOutboxEntry,
+  listFailedOutboxEntries,
+} from "./failed-outbox";
+import {
+  type MobileSpaceVerificationState,
+  resolveAuthorizedMobileSpaceId,
+} from "./mobile-space-view";
+
+const DRAFT_ROUTE_PREFIX = "draft:";
+
+export interface MobileNoteListItem {
+  readonly id: string;
+  readonly noteId: string | null;
+  readonly pendingClientOpId: string | null;
+  readonly title: string;
+  readonly slug: string;
+  readonly bodyMarkdown: string;
+  readonly updatedAt: string;
+  readonly syncSeq: number;
+  readonly pendingSync: boolean;
+  readonly outgoingLinkCount: number;
+  readonly backlinkCount: number;
+}
+
+export interface MobileNoteBacklinkItem {
+  readonly linkId: string;
+  readonly relation: string;
+  readonly sourceNoteId: string;
+  readonly sourceTitle: string;
+  readonly sourceSlug: string;
+  readonly excerpt: string;
+}
+
+export interface MobileNoteLinkCandidate {
+  readonly entityType: KnowledgeEntityType;
+  readonly entityId: string;
+  readonly label: string;
+  readonly subtitle: string;
+}
+
+export interface VerifiedNotesListView {
+  readonly authorized: boolean;
+  readonly spaceId: string | null;
+  readonly notes: readonly MobileNoteListItem[];
+  readonly failedItems: readonly FailedOutboxEntry[];
+}
+
+export interface VerifiedNoteDetailView {
+  readonly authorized: boolean;
+  readonly spaceId: string | null;
+  readonly note: MobileNoteListItem | null;
+  readonly outgoingLinks: readonly LocalKnowledgeLinkRow[];
+  readonly backlinks: readonly MobileNoteBacklinkItem[];
+  readonly linkCandidates: readonly MobileNoteLinkCandidate[];
+}
+
+export type SaveMobileNoteDraftOutcome =
+  | {
+      readonly kind: "ok";
+      readonly routeId: string;
+      readonly draft: EnqueuedNoteDraft;
+    }
+  | { readonly kind: "unauthorized" }
+  | { readonly kind: "invalid"; readonly message: string };
+
+interface PendingNoteOp {
+  readonly outboxId: string;
+  readonly noteId?: string | undefined;
+  readonly slug: string;
+  readonly title: string;
+  readonly bodyMarkdown: string;
+  readonly createdAt: string;
+}
+
+function readPendingNoteOps(
+  store: LocalSpaceStore,
+  spaceId: string,
+): readonly PendingNoteOp[] {
+  const ops: PendingNoteOp[] = [];
+  for (const outboxItem of store.listOutbox({ spaceId, status: "queued" })) {
+    if (outboxItem.kind !== "note.upsert") continue;
+    try {
+      const parsed = NoteUpsertSyncOpSchema.safeParse(
+        JSON.parse(outboxItem.payload_json),
+      );
+      if (!parsed.success) continue;
+      ops.push({
+        outboxId: outboxItem.id,
+        ...(parsed.data.noteId !== undefined
+          ? { noteId: parsed.data.noteId }
+          : {}),
+        slug: parsed.data.slug,
+        title: parsed.data.title,
+        bodyMarkdown: parsed.data.bodyMarkdown,
+        createdAt: outboxItem.created_at,
+      });
+    } catch {
+      continue;
+    }
+  }
+  return ops;
+}
+
+function buildMergedMobileNotes(
+  store: LocalSpaceStore,
+  spaceId: string,
+): readonly MobileNoteListItem[] {
+  const syncedNotes = store.listNotes();
+  const pendingOps = readPendingNoteOps(store, spaceId);
+  const allLinks = store.listKnowledgeLinks();
+
+  const outgoingByNoteId = new Map<string, number>();
+  const backlinksByNoteId = new Map<string, number>();
+  for (const link of allLinks) {
+    if (link.from_type === "note") {
+      outgoingByNoteId.set(
+        link.from_id,
+        (outgoingByNoteId.get(link.from_id) ?? 0) + 1,
+      );
+    }
+    if (link.to_type === "note") {
+      backlinksByNoteId.set(
+        link.to_id,
+        (backlinksByNoteId.get(link.to_id) ?? 0) + 1,
+      );
+    }
+  }
+
+  const byId = new Map<string, MobileNoteListItem>();
+  const idBySlug = new Map<string, string>();
+  for (const note of syncedNotes) {
+    byId.set(note.id, {
+      id: note.id,
+      noteId: note.id,
+      pendingClientOpId: null,
+      title: note.title,
+      slug: note.slug,
+      bodyMarkdown: note.body_markdown,
+      updatedAt: note.updated_at,
+      syncSeq: note.sync_seq,
+      pendingSync: false,
+      outgoingLinkCount: outgoingByNoteId.get(note.id) ?? 0,
+      backlinkCount: backlinksByNoteId.get(note.id) ?? 0,
+    });
+    idBySlug.set(note.slug, note.id);
+  }
+
+  for (const op of pendingOps) {
+    const matchedId =
+      op.noteId !== undefined && byId.has(op.noteId)
+        ? op.noteId
+        : idBySlug.get(op.slug);
+    const parsedLinkCount = parseNoteReferences(op.bodyMarkdown).length;
+    if (matchedId !== undefined) {
+      const existing = byId.get(matchedId);
+      if (existing !== undefined) {
+        byId.set(matchedId, {
+          ...existing,
+          pendingClientOpId: op.outboxId,
+          title: op.title,
+          slug: op.slug,
+          bodyMarkdown: op.bodyMarkdown,
+          updatedAt: op.createdAt,
+          pendingSync: true,
+          outgoingLinkCount: Math.max(
+            existing.outgoingLinkCount,
+            parsedLinkCount,
+          ),
+        });
+        idBySlug.set(op.slug, matchedId);
+        continue;
+      }
+    }
+    const draftRouteId = `${DRAFT_ROUTE_PREFIX}${op.outboxId}`;
+    byId.set(draftRouteId, {
+      id: draftRouteId,
+      noteId: op.noteId ?? null,
+      pendingClientOpId: op.outboxId,
+      title: op.title,
+      slug: op.slug,
+      bodyMarkdown: op.bodyMarkdown,
+      updatedAt: op.createdAt,
+      syncSeq: 0,
+      pendingSync: true,
+      outgoingLinkCount: parsedLinkCount,
+      backlinkCount: 0,
+    });
+    idBySlug.set(op.slug, draftRouteId);
+  }
+
+  return Array.from(byId.values()).sort((left, right) => {
+    const updatedCmp = right.updatedAt.localeCompare(left.updatedAt);
+    if (updatedCmp !== 0) return updatedCmp;
+    return right.id.localeCompare(left.id);
+  });
+}
+
+export function readVerifiedNotesView(params: {
+  readonly sessionUserId: string | null;
+  readonly getStore: () => LocalSpaceStore;
+  readonly verification?: MobileSpaceVerificationState;
+  readonly currentSyncEpoch?: number;
+}): VerifiedNotesListView {
+  let cachedStore: LocalSpaceStore | undefined;
+  const getStoreOnce = (): LocalSpaceStore => {
+    cachedStore ??= params.getStore();
+    return cachedStore;
+  };
+  const spaceId = resolveAuthorizedMobileSpaceId({
+    sessionUserId: params.sessionUserId,
+    getStore: getStoreOnce,
+    ...(params.verification !== undefined
+      ? { verification: params.verification }
+      : {}),
+    ...(params.currentSyncEpoch !== undefined
+      ? { currentSyncEpoch: params.currentSyncEpoch }
+      : {}),
+  });
+  if (spaceId === null) {
+    return {
+      authorized: false,
+      spaceId: null,
+      notes: [],
+      failedItems: [],
+    };
+  }
+  const store = getStoreOnce();
+  return {
+    authorized: true,
+    spaceId,
+    notes: buildMergedMobileNotes(store, spaceId),
+    failedItems: listFailedOutboxEntries(store, spaceId),
+  };
+}
+
+export function readVerifiedNoteDetail(params: {
+  readonly routeId: string | null;
+  readonly sessionUserId: string | null;
+  readonly getStore: () => LocalSpaceStore;
+  readonly verification?: MobileSpaceVerificationState;
+  readonly currentSyncEpoch?: number;
+}): VerifiedNoteDetailView {
+  if (params.routeId === null || params.routeId.length === 0) {
+    return {
+      authorized: false,
+      spaceId: null,
+      note: null,
+      outgoingLinks: [],
+      backlinks: [],
+      linkCandidates: [],
+    };
+  }
+  let cachedStore: LocalSpaceStore | undefined;
+  const getStoreOnce = (): LocalSpaceStore => {
+    cachedStore ??= params.getStore();
+    return cachedStore;
+  };
+  const spaceId = resolveAuthorizedMobileSpaceId({
+    sessionUserId: params.sessionUserId,
+    getStore: getStoreOnce,
+    ...(params.verification !== undefined
+      ? { verification: params.verification }
+      : {}),
+    ...(params.currentSyncEpoch !== undefined
+      ? { currentSyncEpoch: params.currentSyncEpoch }
+      : {}),
+  });
+  if (spaceId === null) {
+    return {
+      authorized: false,
+      spaceId: null,
+      note: null,
+      outgoingLinks: [],
+      backlinks: [],
+      linkCandidates: [],
+    };
+  }
+  const store = getStoreOnce();
+  const mergedNotes = buildMergedMobileNotes(store, spaceId);
+  const note =
+    mergedNotes.find(
+      (entry) =>
+        entry.id === params.routeId ||
+        (entry.noteId !== null && entry.noteId === params.routeId),
+    ) ?? null;
+
+  const syncedById = new Map<string, LocalNoteRow>();
+  for (const row of store.listNotes()) {
+    syncedById.set(row.id, row);
+  }
+
+  const outgoingLinks =
+    note?.noteId !== null && note?.noteId !== undefined
+      ? store.listKnowledgeLinks({ fromType: "note", fromId: note.noteId })
+      : [];
+
+  const backlinks: MobileNoteBacklinkItem[] = [];
+  if (note?.noteId !== null && note?.noteId !== undefined) {
+    const incoming = store.listKnowledgeLinks({
+      toType: "note",
+      toId: note.noteId,
+    });
+    for (const link of incoming) {
+      if (link.from_type !== "note") continue;
+      const source = syncedById.get(link.from_id);
+      if (source === undefined) continue;
+      backlinks.push({
+        linkId: link.id,
+        relation: link.relation,
+        sourceNoteId: source.id,
+        sourceTitle: source.title,
+        sourceSlug: source.slug,
+        excerpt: extractBacklinkExcerpt(
+          source.body_markdown,
+          "note",
+          note.noteId,
+        ),
+      });
+    }
+  }
+
+  const linkCandidates: MobileNoteLinkCandidate[] = [];
+  for (const doc of store.listDocuments()) {
+    linkCandidates.push({
+      entityType: "document",
+      entityId: doc.id,
+      label: doc.title,
+      subtitle: doc.author ?? doc.reading_status,
+    });
+  }
+  for (const hl of store.listHighlights()) {
+    const preview =
+      hl.text.length > 60 ? `${hl.text.slice(0, 57)}...` : hl.text;
+    linkCandidates.push({
+      entityType: "highlight",
+      entityId: hl.id,
+      label: preview,
+      subtitle: hl.attributed_work ?? "Highlight",
+    });
+  }
+  for (const candidateNote of store.listNotes()) {
+    if (candidateNote.id === note?.noteId) continue;
+    linkCandidates.push({
+      entityType: "note",
+      entityId: candidateNote.id,
+      label: candidateNote.title,
+      subtitle: `/${candidateNote.slug}`,
+    });
+  }
+
+  return {
+    authorized: true,
+    spaceId,
+    note,
+    outgoingLinks,
+    backlinks,
+    linkCandidates,
+  };
+}
+
+export function saveMobileNoteDraft(params: {
+  readonly sessionUserId: string | null;
+  readonly getStore: () => LocalSpaceStore;
+  readonly noteId?: string | null | undefined;
+  readonly title: string;
+  readonly slug?: string | undefined;
+  readonly bodyMarkdown: string;
+  readonly verification?: MobileSpaceVerificationState;
+  readonly currentSyncEpoch?: number;
+  readonly createdAtIso?: string | undefined;
+}): SaveMobileNoteDraftOutcome {
+  let cachedStore: LocalSpaceStore | undefined;
+  const getStoreOnce = (): LocalSpaceStore => {
+    cachedStore ??= params.getStore();
+    return cachedStore;
+  };
+  const spaceId = resolveAuthorizedMobileSpaceId({
+    sessionUserId: params.sessionUserId,
+    getStore: getStoreOnce,
+    ...(params.verification !== undefined
+      ? { verification: params.verification }
+      : {}),
+    ...(params.currentSyncEpoch !== undefined
+      ? { currentSyncEpoch: params.currentSyncEpoch }
+      : {}),
+  });
+  if (spaceId === null) {
+    return { kind: "unauthorized" };
+  }
+  const title = params.title.trim();
+  if (title.length === 0) {
+    return { kind: "invalid", message: "Note title is required." };
+  }
+  const rawSlug =
+    params.slug !== undefined && params.slug.trim().length > 0
+      ? params.slug.trim()
+      : slugifyNoteTitle(title);
+  const parsedSlug = NoteSlugSchema.safeParse(rawSlug);
+  if (!parsedSlug.success) {
+    return {
+      kind: "invalid",
+      message: "Slug must use lowercase letters, numbers, and hyphens.",
+    };
+  }
+  const store = getStoreOnce();
+  const normalizedNoteId =
+    params.noteId !== undefined &&
+    params.noteId !== null &&
+    !params.noteId.startsWith(DRAFT_ROUTE_PREFIX) &&
+    params.noteId.length > 0
+      ? params.noteId
+      : undefined;
+
+  const draft = store.enqueueNoteDraft({
+    ...(normalizedNoteId !== undefined ? { noteId: normalizedNoteId } : {}),
+    title,
+    slug: parsedSlug.data,
+    bodyMarkdown: params.bodyMarkdown,
+    spaceId,
+    ...(params.createdAtIso !== undefined
+      ? { createdAtIso: params.createdAtIso }
+      : {}),
+  });
+  return {
+    kind: "ok",
+    routeId: draft.noteId ?? `${DRAFT_ROUTE_PREFIX}${draft.clientOpId}`,
+    draft,
+  };
+}
+
+export function appendCanonicalLinkToMarkdown(
+  bodyMarkdown: string,
+  candidate: MobileNoteLinkCandidate,
+  relation: UserKnowledgeRelation = "backlink",
+): string {
+  const linkMarkdown = serializeNoteReference({
+    label: candidate.label,
+    toType: candidate.entityType,
+    toId: candidate.entityId,
+    relation,
+  });
+  if (bodyMarkdown.length === 0) {
+    return linkMarkdown;
+  }
+  const separator = /\s$/.test(bodyMarkdown) ? "" : " ";
+  return `${bodyMarkdown}${separator}${linkMarkdown}`;
+}

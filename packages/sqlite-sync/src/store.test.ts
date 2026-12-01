@@ -440,6 +440,7 @@ describe("@almetia/sqlite-sync", () => {
       highlights: 1,
       recallCards: 1,
       notes: 1,
+      knowledgeLinks: 0,
       projects: 0,
       projectItems: 0,
       captureEvents: 0,
@@ -455,6 +456,7 @@ describe("@almetia/sqlite-sync", () => {
       highlights: 0,
       recallCards: 0,
       notes: 0,
+      knowledgeLinks: 0,
       projects: 0,
       projectItems: 0,
       captureEvents: 0,
@@ -2105,6 +2107,7 @@ describe("@almetia/sqlite-sync", () => {
       highlights: 0,
       recallCards: 0,
       notes: 0,
+      knowledgeLinks: 0,
       projects: 0,
       projectItems: 0,
       captureEvents: 0,
@@ -3595,6 +3598,225 @@ describe("@almetia/sqlite-sync", () => {
     expect(store.getDocumentDownloadState(docFresh)).toBe("downloaded");
     expect(store.getSnapshotCacheStats().totalBytes).toBe(100);
     expect(store.getSnapshotCacheStats().autoCachePaused).toBe(false);
+    store.close();
+  });
+
+  test("persists knowledge_links deltas, tombstones deleted links, and resets cursor when knowledge_links table is newly added", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceId("space-kl");
+
+    store.applyDelta({
+      cursorXid: 40,
+      cursorSeq: 12,
+      nextCursor: { xid: 40, seq: 12 },
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [
+        {
+          id: "note-kl-1",
+          spaceId: "space-kl",
+          title: "Spaced Repetition",
+          slug: "spaced-repetition",
+          bodyMarkdown: "Links to target.",
+          syncSeq: 10,
+          syncXid: 40,
+          updatedAt: "2026-12-01T10:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      knowledgeLinks: [
+        {
+          id: "kl-1",
+          spaceId: "space-kl",
+          fromType: "note",
+          fromId: "note-kl-1",
+          toType: "document",
+          toId: "doc-kl-1",
+          relation: "supports",
+          syncSeq: 11,
+          syncXid: 40,
+          createdAt: "2026-12-01T10:00:01.000Z",
+          deletedAt: null,
+        },
+        {
+          id: "kl-2",
+          spaceId: "space-kl",
+          fromType: "note",
+          fromId: "note-kl-2",
+          toType: "note",
+          toId: "note-kl-1",
+          relation: "backlink",
+          syncSeq: 12,
+          syncXid: 40,
+          createdAt: "2026-12-01T10:00:02.000Z",
+          deletedAt: null,
+        },
+      ],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+    });
+
+    expect(store.getTableRowCounts().knowledgeLinks).toBe(2);
+    expect(
+      store.listKnowledgeLinks({ fromType: "note", fromId: "note-kl-1" }),
+    ).toHaveLength(1);
+    expect(
+      store.listKnowledgeLinks({ toType: "note", toId: "note-kl-1" }),
+    ).toEqual([
+      {
+        id: "kl-2",
+        from_type: "note",
+        from_id: "note-kl-2",
+        to_type: "note",
+        to_id: "note-kl-1",
+        relation: "backlink",
+        sync_seq: 12,
+        created_at: "2026-12-01T10:00:02.000Z",
+      },
+    ]);
+
+    store.applyDelta({
+      cursorXid: 41,
+      cursorSeq: 13,
+      nextCursor: { xid: 41, seq: 13 },
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      knowledgeLinks: [
+        {
+          id: "kl-1",
+          spaceId: "space-kl",
+          fromType: "note",
+          fromId: "note-kl-1",
+          toType: "document",
+          toId: "doc-kl-1",
+          relation: "supports",
+          syncSeq: 13,
+          syncXid: 41,
+          createdAt: "2026-12-01T10:00:01.000Z",
+          deletedAt: "2026-12-01T10:01:00.000Z",
+        },
+      ],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+    });
+
+    expect(
+      store.listKnowledgeLinks({ fromType: "note", fromId: "note-kl-1" }),
+    ).toEqual([]);
+    expect(store.getSyncCursor()).toEqual({ xid: 41, seq: 13 });
+
+    driver.exec("drop table knowledge_links;");
+    store.initSchema();
+    expect(store.getSyncCursor()).toEqual({ xid: 0, seq: 0 });
+    expect(store.getActiveSpaceId()).toBe("space-kl");
+
+    wipe(store);
+    expect(store.getTableRowCounts().knowledgeLinks).toBe(0);
+    store.close();
+  });
+
+  test("enqueueNoteDraft supersedes unattempted drafts and resolves synced noteId and base revision", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceId("space-draft");
+
+    const noteId = "11111111-1111-4111-8111-111111111111";
+    store.applyDelta({
+      cursorXid: 50,
+      cursorSeq: 7,
+      nextCursor: { xid: 50, seq: 7 },
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [
+        {
+          id: noteId,
+          spaceId: "space-draft",
+          title: "Evergreen",
+          slug: "evergreen",
+          bodyMarkdown: "Initial body",
+          syncSeq: 7,
+          syncXid: 50,
+          updatedAt: "2026-12-01T09:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      knowledgeLinks: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+    });
+
+    expect(store.getNoteById(noteId)?.slug).toBe("evergreen");
+
+    const firstEdit = store.enqueueNoteDraft({
+      noteId,
+      title: "Evergreen v2",
+      slug: "evergreen-v2",
+      bodyMarkdown: "Draft one",
+      createdAtIso: "2026-12-01T09:05:00.000Z",
+    });
+    const secondEdit = store.enqueueNoteDraft({
+      noteId,
+      title: "Evergreen v3",
+      slug: "evergreen-v3",
+      bodyMarkdown: "Draft two",
+      createdAtIso: "2026-12-01T09:06:00.000Z",
+    });
+
+    const newNoteFirst = store.enqueueNoteDraft({
+      title: "Offline Idea",
+      slug: "offline-idea",
+      bodyMarkdown: "First pass",
+      createdAtIso: "2026-12-01T09:07:00.000Z",
+    });
+    const newNoteSecond = store.enqueueNoteDraft({
+      title: "Offline Idea Updated",
+      slug: "offline-idea",
+      bodyMarkdown: "Second pass",
+      createdAtIso: "2026-12-01T09:08:00.000Z",
+    });
+
+    const outbox = store.listOutbox({ spaceId: "space-draft" });
+    expect(outbox).toHaveLength(2);
+    expect(outbox.map((item) => item.id)).toEqual([
+      secondEdit.clientOpId,
+      newNoteSecond.clientOpId,
+    ]);
+    expect(outbox.some((item) => item.id === firstEdit.clientOpId)).toBe(false);
+    expect(outbox.some((item) => item.id === newNoteFirst.clientOpId)).toBe(
+      false,
+    );
+
+    const parsedExistingOp = z
+      .object({
+        noteId: z.string(),
+        slug: z.string(),
+        baseSyncSeq: z.number(),
+        baseUpdatedAt: z.string(),
+      })
+      .parse(JSON.parse(outbox[0]?.payload_json ?? "{}"));
+    expect(parsedExistingOp).toEqual({
+      noteId,
+      slug: "evergreen-v3",
+      baseSyncSeq: 7,
+      baseUpdatedAt: "2026-12-01T09:00:00.000Z",
+    });
+
     store.close();
   });
 });

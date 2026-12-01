@@ -133,7 +133,13 @@ function lwwEntityTargetForTranslatedOp(
         : null;
     case "note.upsert":
       return typeof op.slug === "string" && op.slug.length > 0
-        ? { kind: "note", slug: op.slug }
+        ? {
+            kind: "note",
+            ...(typeof op.noteId === "string" && op.noteId.length > 0
+              ? { id: op.noteId }
+              : {}),
+            slug: op.slug,
+          }
         : null;
     default:
       return null;
@@ -1182,6 +1188,13 @@ export async function flushOutbox(
                   ? extractReviewAckFromOpResult(opResult)
                   : undefined;
               const entityTarget = lwwEntityTargetForTranslatedOp(entry.op);
+              const normalizedServerRecord =
+                opResult.serverRecord !== undefined &&
+                opResult.serverRecord.id === undefined &&
+                typeof opResult.entityId === "string" &&
+                opResult.entityId.length > 0
+                  ? { ...opResult.serverRecord, id: opResult.entityId }
+                  : opResult.serverRecord;
               const persistedRevision = finalizeSucceededOutboxItem({
                 store: options.store,
                 item: entry.item,
@@ -1191,7 +1204,7 @@ export async function flushOutbox(
                 entityId: opResult.entityId ?? undefined,
                 reviewAck,
                 entityTarget,
-                serverRecord: opResult.serverRecord,
+                serverRecord: normalizedServerRecord,
               });
               if (entityTarget !== null) {
                 const entityKey = formatAcknowledgedEntityKey(entityTarget);

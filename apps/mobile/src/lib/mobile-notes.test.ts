@@ -1,0 +1,305 @@
+import { beforeEach, describe, expect, test } from "bun:test";
+import {
+  createLocalSpaceStore,
+  flushOutbox,
+  openAutoSqlite,
+  pullSpacePages,
+  wipe,
+} from "@almetia/sqlite-sync";
+import { z } from "zod";
+import {
+  appendCanonicalLinkToMarkdown,
+  readVerifiedNoteDetail,
+  readVerifiedNotesView,
+  saveMobileNoteDraft,
+} from "./mobile-notes";
+import {
+  markMobileSpaceVerified,
+  resetMobileSpaceVerificationState,
+} from "./mobile-space-view";
+import { getMobileSyncEpoch } from "./sync-lifecycle";
+
+const SPACE_ID = "11111111-1111-4111-8111-111111111111";
+const USER_ID = "user-mobile-notes-1";
+const NOTE_A_ID = "22222222-2222-4222-8222-222222222222";
+const NOTE_B_ID = "33333333-3333-4333-8333-333333333333";
+const DOC_A_ID = "44444444-4444-4444-8444-444444444444";
+
+describe("mobile offline Evergreen Notes", () => {
+  beforeEach(() => {
+    resetMobileSpaceVerificationState();
+  });
+
+  test("lists verified notes, resolves backlinks, drafts canonical links offline, and flushes via sync.push", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceId(SPACE_ID);
+    store.setActiveSpaceOwner(SPACE_ID, USER_ID);
+    markMobileSpaceVerified({
+      userId: USER_ID,
+      spaceId: SPACE_ID,
+      syncEpoch: getMobileSyncEpoch(),
+      store,
+    });
+
+    store.applyDelta({
+      cursorXid: 10,
+      cursorSeq: 5,
+      nextCursor: { xid: 10, seq: 5 },
+      hasMore: false,
+      documents: [
+        {
+          id: DOC_A_ID,
+          spaceId: SPACE_ID,
+          kind: "web",
+          title: "How to Take Smart Notes",
+          author: "Sönke Ahrens",
+          canonicalUrl: "https://example.com/smart-notes",
+          readingStatus: "reading",
+          brainStatus: "active",
+          fetchStatus: "ready",
+          readingProgress: 0.4,
+          syncSeq: 1,
+          syncXid: 10,
+          updatedAt: "2026-12-01T08:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [
+        {
+          id: NOTE_A_ID,
+          spaceId: SPACE_ID,
+          title: "Evergreen Notes",
+          slug: "evergreen-notes",
+          bodyMarkdown: "Atomic ideas compound.",
+          syncSeq: 2,
+          syncXid: 10,
+          updatedAt: "2026-12-01T08:01:00.000Z",
+          deletedAt: null,
+        },
+        {
+          id: NOTE_B_ID,
+          spaceId: SPACE_ID,
+          title: "Spaced Repetition",
+          slug: "spaced-repetition",
+          bodyMarkdown: `Builds on [Evergreen Notes](almetia://note/${NOTE_A_ID}?rel=supports).`,
+          syncSeq: 3,
+          syncXid: 10,
+          updatedAt: "2026-12-01T08:02:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      knowledgeLinks: [
+        {
+          id: "55555555-5555-4555-8555-555555555555",
+          spaceId: SPACE_ID,
+          fromType: "note",
+          fromId: NOTE_B_ID,
+          toType: "note",
+          toId: NOTE_A_ID,
+          relation: "supports",
+          syncSeq: 4,
+          syncXid: 10,
+          createdAt: "2026-12-01T08:02:01.000Z",
+          deletedAt: null,
+        },
+      ],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+    });
+
+    const initialList = readVerifiedNotesView({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+    });
+    expect(initialList.authorized).toBe(true);
+    expect(initialList.notes.map((n) => n.id)).toEqual([NOTE_B_ID, NOTE_A_ID]);
+    expect(initialList.notes[1]?.backlinkCount).toBe(1);
+
+    const detailA = readVerifiedNoteDetail({
+      routeId: NOTE_A_ID,
+      sessionUserId: USER_ID,
+      getStore: () => store,
+    });
+    expect(detailA.backlinks).toHaveLength(1);
+    expect(detailA.backlinks[0]?.sourceNoteId).toBe(NOTE_B_ID);
+    expect(detailA.backlinks[0]?.relation).toBe("supports");
+    expect(detailA.linkCandidates.some((c) => c.entityId === DOC_A_ID)).toBe(
+      true,
+    );
+
+    const docCandidate = detailA.linkCandidates.find(
+      (c) => c.entityId === DOC_A_ID,
+    );
+    expect(docCandidate).toBeDefined();
+    const updatedBody = appendCanonicalLinkToMarkdown(
+      detailA.note?.bodyMarkdown ?? "",
+      docCandidate ?? {
+        entityType: "document",
+        entityId: DOC_A_ID,
+        label: "How to Take Smart Notes",
+        subtitle: "Sönke Ahrens",
+      },
+      "supports",
+    );
+    expect(updatedBody).toContain(
+      `[How to Take Smart Notes](almetia://document/${DOC_A_ID}?rel=supports)`,
+    );
+
+    const editOutcome = saveMobileNoteDraft({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      noteId: NOTE_A_ID,
+      title: "Evergreen Notes",
+      slug: "evergreen-notes",
+      bodyMarkdown: updatedBody,
+      createdAtIso: "2026-12-01T09:00:00.000Z",
+    });
+    expect(editOutcome.kind).toBe("ok");
+
+    const newDraftOutcome = saveMobileNoteDraft({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      title: "Offline Synthesis",
+      bodyMarkdown: `Cites [Evergreen Notes](almetia://note/${NOTE_A_ID}).`,
+      createdAtIso: "2026-12-01T09:05:00.000Z",
+    });
+    expect(newDraftOutcome.kind).toBe("ok");
+    const newDraftRouteId =
+      newDraftOutcome.kind === "ok" ? newDraftOutcome.routeId : "";
+    expect(newDraftRouteId.startsWith("draft:")).toBe(true);
+
+    const offlineList = readVerifiedNotesView({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+    });
+    expect(offlineList.notes).toHaveLength(3);
+    expect(offlineList.notes[0]?.title).toBe("Offline Synthesis");
+    expect(offlineList.notes[0]?.pendingSync).toBe(true);
+    expect(offlineList.notes.find((n) => n.id === NOTE_A_ID)?.pendingSync).toBe(
+      true,
+    );
+
+    const pushedPayloads: unknown[] = [];
+    const createdServerId = "66666666-6666-4666-8666-666666666666";
+    const report = await flushOutbox({
+      store,
+      apiBaseUrl: "http://127.0.0.1:3601",
+      authToken: "token-1",
+      spaceId: SPACE_ID,
+      nowIso: "2026-12-01T09:10:00.000Z",
+      fetchFn: async (_url, init) => {
+        const parsed = z
+          .object({
+            ops: z.array(
+              z.object({
+                clientOpId: z.string(),
+                noteId: z.string().optional(),
+                slug: z.string(),
+                title: z.string(),
+                bodyMarkdown: z.string(),
+              }),
+            ),
+          })
+          .parse(JSON.parse(String(init?.body ?? "{}")));
+        pushedPayloads.push(parsed.ops);
+        return new Response(
+          JSON.stringify({
+            results: parsed.ops.map((op, index) => {
+              const id = op.noteId ?? createdServerId;
+              return {
+                clientOpId: op.clientOpId,
+                kind: "note.upsert",
+                status: "applied",
+                entityId: id,
+                serverRecord: {
+                  id,
+                  spaceId: SPACE_ID,
+                  title: op.title,
+                  slug: op.slug,
+                  bodyMarkdown: op.bodyMarkdown,
+                  syncSeq: 20 + index,
+                  syncXid: 11,
+                  updatedAt: "2026-12-01T09:10:00.000Z",
+                },
+              };
+            }),
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+    expect(report).toEqual({
+      flushedCount: 2,
+      failedCount: 0,
+      queuedCount: 0,
+      requiresSignIn: false,
+    });
+    expect(pushedPayloads).toHaveLength(1);
+    expect(store.getNoteById(createdServerId)?.slug).toBe("offline-synthesis");
+
+    await pullSpacePages({
+      store,
+      apiBaseUrl: "http://127.0.0.1:3601",
+      authToken: "token-1",
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            cursorXid: 11,
+            cursorSeq: 25,
+            nextCursor: { xid: 11, seq: 25 },
+            hasMore: false,
+            documents: [],
+            snapshots: [],
+            highlights: [],
+            recallCards: [],
+            notes: [],
+            knowledgeLinks: [
+              {
+                id: "77777777-7777-4777-8777-777777777777",
+                spaceId: SPACE_ID,
+                fromType: "note",
+                fromId: NOTE_A_ID,
+                toType: "document",
+                toId: DOC_A_ID,
+                relation: "supports",
+                syncSeq: 25,
+                syncXid: 11,
+                createdAt: "2026-12-01T09:10:01.000Z",
+                deletedAt: null,
+              },
+            ],
+            projects: [],
+            projectItems: [],
+            captureEvents: [],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    });
+
+    const syncedDetailA = readVerifiedNoteDetail({
+      routeId: NOTE_A_ID,
+      sessionUserId: USER_ID,
+      getStore: () => store,
+    });
+    expect(syncedDetailA.outgoingLinks).toHaveLength(1);
+    expect(syncedDetailA.outgoingLinks[0]?.to_id).toBe(DOC_A_ID);
+
+    const unauthorized = readVerifiedNotesView({
+      sessionUserId: "different-user",
+      getStore: () => store,
+    });
+    expect(unauthorized.authorized).toBe(false);
+    expect(unauthorized.notes).toEqual([]);
+
+    wipe(store);
+    expect(store.getTableRowCounts().notes).toBe(0);
+    expect(store.getTableRowCounts().knowledgeLinks).toBe(0);
+    store.close();
+  });
+});
