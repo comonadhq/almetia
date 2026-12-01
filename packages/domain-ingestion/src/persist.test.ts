@@ -381,4 +381,236 @@ describe("persistImportBatch [control:b16-repeat-import-identity]", () => {
     );
     expect(activeEnchiridion).toHaveLength(0);
   });
+
+  test("locks matched Highlights before merging upstream notes so overlapping edits and chunk refreshes are never overwritten", async () => {
+    const seedBatch = parseReadwiseV2Export({
+      results: [
+        {
+          user_book_id: 950,
+          title: "Concurrency Manual",
+          author: "Lock Author",
+          category: "books",
+          asin: "B000LOCK01",
+          highlights: [
+            {
+              id: 9501,
+              text: "Original lock race quote.",
+              note: null,
+              location: 11,
+            },
+            {
+              id: 9502,
+              text: "Original text before concurrent edit.",
+              note: null,
+              location: 22,
+            },
+          ],
+        },
+      ],
+    });
+    const seeded = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      (tx) => persistImportBatch(tx, spaceId, seedBatch),
+    );
+    expect(seeded.highlightsCreated).toBe(2);
+
+    const seededRows = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      (tx) =>
+        tx
+          .select({
+            id: highlights.id,
+            importExternalId: highlights.importExternalId,
+          })
+          .from(highlights)
+          .where(
+            and(eq(highlights.spaceId, spaceId), isNull(highlights.deletedAt)),
+          ),
+    );
+    const hlNoteRace = seededRows.find(
+      (r) => r.importExternalId === "readwise:v2:9501",
+    );
+    const hlTextRace = seededRows.find(
+      (r) => r.importExternalId === "readwise:v2:9502",
+    );
+    expect(hlNoteRace).toBeDefined();
+    expect(hlTextRace).toBeDefined();
+    if (hlNoteRace === undefined || hlTextRace === undefined) return;
+
+    let markLocked!: () => void;
+    const lockedReady = new Promise<void>((resolve) => {
+      markLocked = resolve;
+    });
+    let releaseEdit!: () => void;
+    const editBarrier = new Promise<void>((resolve) => {
+      releaseEdit = resolve;
+    });
+
+    const editTxPromise = withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      async (tx) => {
+        await tx
+          .select({ id: highlights.id })
+          .from(highlights)
+          .where(eq(highlights.id, hlNoteRace.id))
+          .for("update");
+        await tx
+          .select({ id: highlights.id })
+          .from(highlights)
+          .where(eq(highlights.id, hlTextRace.id))
+          .for("update");
+
+        await tx
+          .update(highlights)
+          .set({
+            text: "User edited text while locked.",
+            note: "User saved note while locked.",
+          })
+          .where(eq(highlights.id, hlNoteRace.id));
+        await tx
+          .update(chunks)
+          .set({
+            content:
+              "User edited text while locked.\n\nNote: User saved note while locked.",
+          })
+          .where(
+            and(
+              eq(chunks.highlightId, hlNoteRace.id),
+              isNull(chunks.deletedAt),
+            ),
+          );
+
+        await tx
+          .update(highlights)
+          .set({
+            text: "User edited text keeping note empty.",
+          })
+          .where(eq(highlights.id, hlTextRace.id));
+        await tx
+          .update(chunks)
+          .set({
+            content: "User edited text keeping note empty.",
+          })
+          .where(
+            and(
+              eq(chunks.highlightId, hlTextRace.id),
+              isNull(chunks.deletedAt),
+            ),
+          );
+
+        markLocked();
+        await editBarrier;
+      },
+    );
+
+    await lockedReady;
+
+    const repeatBatch = parseReadwiseV2Export({
+      results: [
+        {
+          user_book_id: 950,
+          title: "Concurrency Manual",
+          author: "Lock Author",
+          category: "books",
+          asin: "B000LOCK01",
+          highlights: [
+            {
+              id: 9501,
+              text: "Original lock race quote.",
+              note: "Upstream racing note",
+              location: 11,
+            },
+            {
+              id: 9502,
+              text: "Original text before concurrent edit.",
+              note: "Upstream note after text edit",
+              location: 22,
+            },
+          ],
+        },
+      ],
+    });
+
+    const importTxPromise = withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      (tx) => persistImportBatch(tx, spaceId, repeatBatch),
+    );
+
+    // Wait until importTxPromise blocks on editTxPromise's row lock in Postgres
+    const deadline = Date.now() + 2_000;
+    while (Date.now() < deadline) {
+      const blocked = await spaceDb.client<{ count: string }[]>`
+        select count(*)::text as count
+        from pg_locks
+        where granted = false
+      `;
+      if (Number(blocked[0]?.count ?? "0") > 0) {
+        break;
+      }
+      await Bun.sleep(10);
+    }
+
+    releaseEdit();
+    await Promise.all([editTxPromise, importTxPromise]);
+
+    const afterNoteRace = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      async (tx) => {
+        const [hl] = await tx
+          .select({ text: highlights.text, note: highlights.note })
+          .from(highlights)
+          .where(eq(highlights.id, hlNoteRace.id))
+          .limit(1);
+        const [ch] = await tx
+          .select({ content: chunks.content })
+          .from(chunks)
+          .where(
+            and(
+              eq(chunks.highlightId, hlNoteRace.id),
+              isNull(chunks.deletedAt),
+            ),
+          )
+          .limit(1);
+        return { hl, ch };
+      },
+    );
+    expect(afterNoteRace.hl?.text).toBe("User edited text while locked.");
+    expect(afterNoteRace.hl?.note).toBe("User saved note while locked.");
+    expect(afterNoteRace.ch?.content).toBe(
+      "User edited text while locked.\n\nNote: User saved note while locked.",
+    );
+
+    const afterTextRace = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      async (tx) => {
+        const [hl] = await tx
+          .select({ text: highlights.text, note: highlights.note })
+          .from(highlights)
+          .where(eq(highlights.id, hlTextRace.id))
+          .limit(1);
+        const [ch] = await tx
+          .select({ content: chunks.content })
+          .from(chunks)
+          .where(
+            and(
+              eq(chunks.highlightId, hlTextRace.id),
+              isNull(chunks.deletedAt),
+            ),
+          )
+          .limit(1);
+        return { hl, ch };
+      },
+    );
+    expect(afterTextRace.hl?.text).toBe("User edited text keeping note empty.");
+    expect(afterTextRace.hl?.note).toBe("Upstream note after text edit");
+    expect(afterTextRace.ch?.content).toBe(
+      "User edited text keeping note empty.\n\nNote: Upstream note after text edit",
+    );
+  });
 });
