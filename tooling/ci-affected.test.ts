@@ -93,11 +93,26 @@ describe("tooling/ci-affected", () => {
     });
     expect(readerRes.ok).toBe(true);
     expect(readerRes.mode).toBe("affected");
-    expect(readerRes.dbFiles).toEqual([]);
+    expect(readerRes.dbFiles).toEqual([
+      "tooling/e2e/pilot-m2/portal.test.ts",
+      "tooling/ui-controls.test.ts",
+    ]);
     expect(readerRes.uiFiles).toEqual([
       "tooling/e2e/ui-smoke-interactions.spec.ts",
       "tooling/e2e/ui-smoke-routes-projects.spec.ts",
       "tooling/e2e/ui-smoke-web-reader.spec.ts",
+    ]);
+
+    const extHtmlRes = selectAffectedTests({
+      eventName: "pull_request",
+      changedFiles: ["apps/extension/public/popup.html"],
+      ...graph,
+      config,
+    });
+    expect(extHtmlRes.ok).toBe(true);
+    expect(extHtmlRes.dbFiles).toEqual([
+      "tooling/e2e/pilot-m2/portal.test.ts",
+      "tooling/ui-controls.test.ts",
     ]);
 
     const cjsRes = selectAffectedTests({

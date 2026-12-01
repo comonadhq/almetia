@@ -23,7 +23,7 @@
     "tooling/e2e/ui-smoke-helpers.ts"
   ],
   "sourceCodeGlobs": [
-    "apps/**/*.{ts,tsx,js,jsx,mjs,cjs,css,sql,swift}",
+    "apps/**/*.{ts,tsx,js,jsx,mjs,cjs,css,sql,swift,html}",
     "packages/**/*.{ts,tsx,js,jsx,mjs,cjs,css,sql}",
     "tooling/**/*.{ts,tsx,js,jsx,mjs,cjs}"
   ],
@@ -108,6 +108,27 @@
     ],
     "apps/mobile/ios-extensions/**": [
       "apps/mobile/plugins/with-almetia-share-extension.test.ts"
+    ],
+    "apps/app/src/**/*.{tsx,jsx,html}": [
+      "tooling/ui-controls.test.ts",
+      "tooling/e2e/pilot-m2/portal.test.ts"
+    ],
+    "apps/app/src/**/*.ts": ["tooling/e2e/pilot-m2/portal.test.ts"],
+    "apps/web/src/**/*.{tsx,jsx,html}": [
+      "tooling/ui-controls.test.ts",
+      "tooling/e2e/pilot-m2/portal.test.ts"
+    ],
+    "apps/extension/src/**/*.{tsx,jsx,html}": [
+      "tooling/ui-controls.test.ts",
+      "tooling/e2e/pilot-m2/portal.test.ts"
+    ],
+    "apps/extension/public/**": [
+      "tooling/ui-controls.test.ts",
+      "tooling/e2e/pilot-m2/portal.test.ts"
+    ],
+    "tooling/fixtures/raw-controls.tsx": [
+      "tooling/ui-controls.test.ts",
+      "tooling/e2e/pilot-m2/portal.test.ts"
     ]
   }
 }
