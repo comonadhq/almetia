@@ -451,6 +451,17 @@ function collectOccupiedMobileNoteSlugs(
     readonly outboxId?: string | undefined;
   },
 ): ReadonlySet<string> {
+  const excludedOutboxIds = new Set<string>();
+  let cursorOutboxId = exclude.outboxId;
+  while (
+    cursorOutboxId !== undefined &&
+    cursorOutboxId.length > 0 &&
+    !excludedOutboxIds.has(cursorOutboxId)
+  ) {
+    excludedOutboxIds.add(cursorOutboxId);
+    const parentId = store.getOutboxItem(cursorOutboxId)?.supersedes_op_id;
+    cursorOutboxId = parentId ?? undefined;
+  }
   const occupied = new Set<string>();
   for (const note of store.listNotes()) {
     if (exclude.noteId !== undefined && note.id === exclude.noteId) {
@@ -460,7 +471,7 @@ function collectOccupiedMobileNoteSlugs(
   }
   for (const outboxItem of store.listOutbox({ spaceId })) {
     if (outboxItem.kind !== "note.upsert") continue;
-    if (exclude.outboxId !== undefined && outboxItem.id === exclude.outboxId) {
+    if (excludedOutboxIds.has(outboxItem.id)) {
       continue;
     }
     try {
@@ -731,7 +742,6 @@ export function resolveMobileNoteRouteAfterSync(params: {
       : {}),
   });
   if (
-    currentDetail.note !== null ||
     !currentDetail.authorized ||
     params.routeId === null ||
     !params.routeId.startsWith(DRAFT_ROUTE_PREFIX)
@@ -742,9 +752,68 @@ export function resolveMobileNoteRouteAfterSync(params: {
       detail: currentDetail,
     };
   }
+  if (currentDetail.note !== null) {
+    if (currentDetail.note.noteId !== null) {
+      const nextRouteId = currentDetail.note.noteId;
+      params.onReplaceRoute?.(nextRouteId);
+      const nextDetail = readVerifiedNoteDetail({
+        routeId: nextRouteId,
+        sessionUserId: params.sessionUserId,
+        getStore: params.getStore,
+        ...(params.verification !== undefined
+          ? { verification: params.verification }
+          : {}),
+        ...(params.currentSyncEpoch !== undefined
+          ? { currentSyncEpoch: params.currentSyncEpoch }
+          : {}),
+      });
+      return {
+        routeId: nextRouteId,
+        replacedRoute: true,
+        detail: nextDetail,
+      };
+    }
+    return {
+      routeId: params.routeId,
+      replacedRoute: false,
+      detail: currentDetail,
+    };
+  }
   const store = params.getStore();
   const draftOpId = params.routeId.slice(DRAFT_ROUTE_PREFIX.length);
-  if (draftOpId.length > 0 && store.getOutboxItem(draftOpId) !== null) {
+  const remainingDraftOp =
+    draftOpId.length > 0 ? store.getOutboxItem(draftOpId) : null;
+  if (remainingDraftOp !== null) {
+    let attachedNoteId: string | undefined;
+    try {
+      const parsed = NoteUpsertSyncOpSchema.safeParse(
+        JSON.parse(remainingDraftOp.payload_json),
+      );
+      if (parsed.success) {
+        attachedNoteId = parsed.data.noteId;
+      }
+    } catch {
+      attachedNoteId = undefined;
+    }
+    if (attachedNoteId !== undefined && attachedNoteId.length > 0) {
+      params.onReplaceRoute?.(attachedNoteId);
+      const nextDetail = readVerifiedNoteDetail({
+        routeId: attachedNoteId,
+        sessionUserId: params.sessionUserId,
+        getStore: params.getStore,
+        ...(params.verification !== undefined
+          ? { verification: params.verification }
+          : {}),
+        ...(params.currentSyncEpoch !== undefined
+          ? { currentSyncEpoch: params.currentSyncEpoch }
+          : {}),
+      });
+      return {
+        routeId: attachedNoteId,
+        replacedRoute: true,
+        detail: nextDetail,
+      };
+    }
     return {
       routeId: params.routeId,
       replacedRoute: false,

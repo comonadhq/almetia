@@ -1025,4 +1025,225 @@ describe("mobile offline Evergreen Notes", () => {
     ).toBe(200_000);
     store.close();
   });
+
+  test("reconciles mobile successor drafts saved while an initial Note create is in flight", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceId(SPACE_ID);
+    store.setActiveSpaceOwner(SPACE_ID, USER_ID);
+    markMobileSpaceVerified({
+      userId: USER_ID,
+      spaceId: SPACE_ID,
+      syncEpoch: getMobileSyncEpoch(),
+      store,
+    });
+
+    const created = saveMobileNoteDraft({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      title: "In Flight Note",
+      bodyMarkdown: "Version 1.",
+      createdAtIso: "2026-12-01T15:00:00.000Z",
+    });
+    expect(created.kind).toBe("ok");
+    if (created.kind !== "ok") {
+      throw new Error("Expected initial draft save to succeed");
+    }
+
+    const syncedServerId = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+    let releaseFirstPushStarted: (() => void) | undefined;
+    const firstPushStarted = new Promise<void>((resolve) => {
+      releaseFirstPushStarted = resolve;
+    });
+    let resolveFirstPush: (() => void) | undefined;
+    const pushedBatches: {
+      readonly clientOpId: string;
+      readonly noteId?: string | undefined;
+      readonly createOnly?: boolean | undefined;
+      readonly slug: string;
+      readonly title: string;
+      readonly bodyMarkdown: string;
+      readonly baseSyncSeq?: number | undefined;
+      readonly baseUpdatedAt?: string | undefined;
+    }[][] = [];
+
+    const firstFlushPromise = flushOutbox({
+      store,
+      apiBaseUrl: "https://api.almetia.test",
+      authToken: "token",
+      spaceId: SPACE_ID,
+      fetchFn: async (_url, init) => {
+        const parsed = z
+          .object({
+            ops: z.array(
+              z.object({
+                clientOpId: z.string(),
+                noteId: z.string().optional(),
+                createOnly: z.boolean().optional(),
+                slug: z.string(),
+                title: z.string(),
+                bodyMarkdown: z.string(),
+                baseSyncSeq: z.number().optional(),
+                baseUpdatedAt: z.string().optional(),
+              }),
+            ),
+          })
+          .parse(JSON.parse(String(init?.body ?? "{}")));
+        pushedBatches.push(parsed.ops);
+        releaseFirstPushStarted?.();
+        await new Promise<void>((resolve) => {
+          resolveFirstPush = resolve;
+        });
+        return new Response(
+          JSON.stringify({
+            results: parsed.ops.map((op) => ({
+              clientOpId: op.clientOpId,
+              kind: "note.upsert",
+              status: "applied",
+              entityId: syncedServerId,
+              serverRecord: {
+                id: syncedServerId,
+                spaceId: SPACE_ID,
+                title: op.title,
+                slug: op.slug,
+                bodyMarkdown: op.bodyMarkdown,
+                syncSeq: 30,
+                syncXid: 9,
+                updatedAt: "2026-12-01T15:05:00.000Z",
+              },
+            })),
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+
+    await firstPushStarted;
+
+    const secondDraft = commitMobileNoteDraftEdit({
+      currentRouteId: created.routeId,
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      noteId: null,
+      title: "In Flight Note",
+      slug: created.draft.slug,
+      bodyMarkdown: "Version 2.",
+      createdAtIso: "2026-12-01T15:01:00.000Z",
+    });
+    expect(secondDraft.kind).toBe("ok");
+    if (secondDraft.kind !== "ok") {
+      throw new Error("Expected second offline save during push to succeed");
+    }
+
+    const thirdDraft = commitMobileNoteDraftEdit({
+      currentRouteId: secondDraft.routeId,
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      noteId: null,
+      title: "In Flight Note",
+      slug: secondDraft.draft.slug,
+      bodyMarkdown: "Version 3.",
+      createdAtIso: "2026-12-01T15:02:00.000Z",
+    });
+    expect(thirdDraft.kind).toBe("ok");
+    if (thirdDraft.kind !== "ok") {
+      throw new Error("Expected third offline save during push to succeed");
+    }
+
+    resolveFirstPush?.();
+    const firstReport = await firstFlushPromise;
+    expect(firstReport.flushedCount).toBe(1);
+
+    const remainingOutbox = store.listOutbox({ spaceId: SPACE_ID });
+    expect(remainingOutbox).toHaveLength(1);
+    const remainingPayload = z
+      .object({
+        noteId: z.string().optional(),
+        createOnly: z.boolean().optional(),
+        slug: z.string(),
+        bodyMarkdown: z.string(),
+        baseSyncSeq: z.number().optional(),
+        baseUpdatedAt: z.string().optional(),
+      })
+      .parse(JSON.parse(remainingOutbox[0]?.payload_json ?? "{}"));
+    expect(remainingPayload.noteId).toBe(syncedServerId);
+    expect(remainingPayload.createOnly).toBeUndefined();
+    expect(remainingPayload.baseSyncSeq).toBe(30);
+    expect(remainingPayload.baseUpdatedAt).toBe("2026-12-01T15:05:00.000Z");
+    expect(remainingPayload.bodyMarkdown).toBe("Version 3.");
+
+    const replacedRoutes: string[] = [];
+    const resolvedRoute = resolveMobileNoteRouteAfterSync({
+      routeId: thirdDraft.routeId,
+      slug: thirdDraft.draft.slug,
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      onReplaceRoute: (nextRouteId) => {
+        replacedRoutes.push(nextRouteId);
+      },
+    });
+    expect(resolvedRoute.replacedRoute).toBe(true);
+    expect(resolvedRoute.routeId).toBe(syncedServerId);
+    expect(replacedRoutes).toEqual([syncedServerId]);
+    expect(resolvedRoute.detail.note?.bodyMarkdown).toBe("Version 3.");
+    expect(resolvedRoute.detail.note?.pendingSync).toBe(true);
+
+    const secondReport = await flushOutbox({
+      store,
+      apiBaseUrl: "https://api.almetia.test",
+      authToken: "token",
+      spaceId: SPACE_ID,
+      fetchFn: async (_url, init) => {
+        const parsed = z
+          .object({
+            ops: z.array(
+              z.object({
+                clientOpId: z.string(),
+                noteId: z.string().optional(),
+                createOnly: z.boolean().optional(),
+                slug: z.string(),
+                title: z.string(),
+                bodyMarkdown: z.string(),
+                baseSyncSeq: z.number().optional(),
+                baseUpdatedAt: z.string().optional(),
+              }),
+            ),
+          })
+          .parse(JSON.parse(String(init?.body ?? "{}")));
+        pushedBatches.push(parsed.ops);
+        return new Response(
+          JSON.stringify({
+            results: parsed.ops.map((op) => ({
+              clientOpId: op.clientOpId,
+              kind: "note.upsert",
+              status: "applied",
+              entityId: syncedServerId,
+              serverRecord: {
+                id: syncedServerId,
+                spaceId: SPACE_ID,
+                title: op.title,
+                slug: op.slug,
+                bodyMarkdown: op.bodyMarkdown,
+                syncSeq: 31,
+                syncXid: 10,
+                updatedAt: "2026-12-01T15:06:00.000Z",
+              },
+            })),
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+    expect(secondReport.flushedCount).toBe(1);
+    expect(pushedBatches).toHaveLength(2);
+    expect(pushedBatches[1]?.[0]?.noteId).toBe(syncedServerId);
+    expect(pushedBatches[1]?.[0]?.createOnly).toBeUndefined();
+    expect(pushedBatches[1]?.[0]?.baseSyncSeq).toBe(30);
+    expect(pushedBatches[1]?.[0]?.baseUpdatedAt).toBe(
+      "2026-12-01T15:05:00.000Z",
+    );
+    expect(store.listOutbox({ spaceId: SPACE_ID })).toHaveLength(0);
+    store.close();
+  });
 });

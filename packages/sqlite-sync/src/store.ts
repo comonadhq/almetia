@@ -285,6 +285,7 @@ const OutboxRowSchema = z.object({
   error_reason: z.string().nullable(),
   attempt_count: z.number().int().nonnegative(),
   dispatched: z.number().int().nonnegative(),
+  supersedes_op_id: z.string().nullable().optional().default(null),
   next_attempt_at: z.string().nullable(),
   created_at: z.string(),
 });
@@ -842,6 +843,7 @@ const OUTBOX_MIGRATION_COLUMNS: readonly {
   { name: "error_reason", ddl: "text" },
   { name: "attempt_count", ddl: "integer not null default 0" },
   { name: "dispatched", ddl: "integer not null default 0" },
+  { name: "supersedes_op_id", ddl: "text" },
   { name: "next_attempt_at", ddl: "text" },
 ];
 
@@ -1820,6 +1822,59 @@ export function createLocalSpaceStore(
           serverRecord: params.serverRecord,
           revision,
         });
+      }
+
+      if (params.target.kind === "note") {
+        const acknowledgedNoteId =
+          params.target.id ??
+          (typeof params.serverRecord?.id === "string" &&
+          params.serverRecord.id.length > 0
+            ? params.serverRecord.id
+            : undefined);
+        if (acknowledgedNoteId !== undefined) {
+          const successorRows = driver
+            .all(
+              `select id, payload_json
+               from sync_outbox
+               where kind = 'note.upsert'
+                 and supersedes_op_id = ?`,
+              [params.outboxId],
+            )
+            .map((row) =>
+              z.object({ id: z.string(), payload_json: z.string() }).parse(row),
+            );
+          for (const successor of successorRows) {
+            let parsedRaw: unknown;
+            try {
+              parsedRaw = JSON.parse(successor.payload_json);
+            } catch {
+              continue;
+            }
+            const parsedRecord = OutboxPayloadRecordSchema.safeParse(parsedRaw);
+            if (!parsedRecord.success) continue;
+            const { createOnly: _droppedCreateOnly, ...restPayload } =
+              parsedRecord.data;
+            const candidatePayload: Record<string, unknown> = {
+              ...restPayload,
+              noteId: acknowledgedNoteId,
+              ...(revision?.syncSeq !== undefined
+                ? { baseSyncSeq: revision.syncSeq }
+                : {}),
+              ...(revision?.updatedAt !== undefined
+                ? { baseUpdatedAt: revision.updatedAt }
+                : {}),
+            };
+            const validated =
+              NoteUpsertSyncOpSchema.safeParse(candidatePayload);
+            if (!validated.success) continue;
+            driver.run(
+              `update sync_outbox
+               set payload_json = ?, supersedes_op_id = null
+               where id = ?`,
+              [JSON.stringify(validated.data), successor.id],
+            );
+          }
+        }
       }
 
       if (!hasBaseGuard) {
@@ -3314,6 +3369,41 @@ export function createLocalSpaceStore(
         ? undefined
         : (input.noteId ?? existingNote?.id);
 
+      let nextSupersedesOpId: string | null = null;
+      if (input.supersedeOpId !== undefined && input.supersedeOpId.length > 0) {
+        const predRows = driver.all(
+          `select id, status, attempt_count, dispatched, supersedes_op_id
+           from sync_outbox
+           where id = ? and kind = 'note.upsert'
+           limit 1`,
+          [input.supersedeOpId],
+        );
+        const predFirst = predRows[0];
+        if (predFirst !== undefined) {
+          const pred = z
+            .object({
+              id: z.string(),
+              status: OutboxStatusSchema,
+              attempt_count: z.number().int().nonnegative(),
+              dispatched: z.number().int().nonnegative(),
+              supersedes_op_id: z.string().nullable(),
+            })
+            .parse(predFirst);
+          const canDeletePred =
+            pred.status === "queued" &&
+            pred.attempt_count === 0 &&
+            pred.dispatched === 0 &&
+            !isOutboxInFlight(pred.id);
+          if (canDeletePred) {
+            nextSupersedesOpId = pred.supersedes_op_id;
+          } else if (pred.status === "queued" && resolvedNoteId === undefined) {
+            nextSupersedesOpId = pred.supersedes_op_id ?? pred.id;
+          } else if (resolvedNoteId === undefined) {
+            nextSupersedesOpId = pred.supersedes_op_id;
+          }
+        }
+      }
+
       const queuedNoteOps = driver
         .all(
           `select id, payload_json
@@ -3403,14 +3493,15 @@ export function createLocalSpaceStore(
         driver.run(
           `insert or ignore into sync_outbox (
              id, client_op_id, space_id, legacy_unowned, kind, payload_json, status, error_reason,
-             attempt_count, next_attempt_at, created_at
-           ) values (?, ?, ?, 0, ?, ?, 'queued', null, 0, null, ?)`,
+             attempt_count, supersedes_op_id, next_attempt_at, created_at
+           ) values (?, ?, ?, 0, ?, ?, 'queued', null, 0, ?, null, ?)`,
           [
             op.clientOpId,
             persistedClientOpId,
             spaceId,
             op.kind,
             JSON.stringify(op),
+            nextSupersedesOpId,
             createdAt,
           ],
         );
@@ -3685,7 +3776,7 @@ export function createLocalSpaceStore(
       return driver
         .all(
           `select id, client_op_id, coalesce(space_id, '') as space_id, kind, payload_json, status, error_reason,
-                  attempt_count, dispatched, next_attempt_at, created_at
+                  attempt_count, dispatched, supersedes_op_id, next_attempt_at, created_at
            from sync_outbox ${whereClause} order by created_at asc, rowid asc`,
           params,
         )
@@ -3694,7 +3785,7 @@ export function createLocalSpaceStore(
     getOutboxItem(id) {
       const rows = driver.all(
         `select id, client_op_id, coalesce(space_id, '') as space_id, kind, payload_json, status, error_reason,
-                attempt_count, dispatched, next_attempt_at, created_at
+                attempt_count, dispatched, supersedes_op_id, next_attempt_at, created_at
          from sync_outbox where id = ? limit 1`,
         [id],
       );
@@ -3802,10 +3893,22 @@ export function createLocalSpaceStore(
       });
     },
     discard(id) {
-      driver.run("delete from sync_outbox where id = ?", [id]);
+      driver.transaction(() => {
+        driver.run(
+          "update sync_outbox set supersedes_op_id = null where supersedes_op_id = ?",
+          [id],
+        );
+        driver.run("delete from sync_outbox where id = ?", [id]);
+      });
     },
     deleteOutboxItem(id) {
-      driver.run("delete from sync_outbox where id = ?", [id]);
+      driver.transaction(() => {
+        driver.run(
+          "update sync_outbox set supersedes_op_id = null where supersedes_op_id = ?",
+          [id],
+        );
+        driver.run("delete from sync_outbox where id = ?", [id]);
+      });
     },
     acknowledgeReviewOutboxItem(params) {
       driver.transaction(() => {

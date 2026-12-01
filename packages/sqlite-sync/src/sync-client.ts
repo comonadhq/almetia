@@ -1091,27 +1091,68 @@ export async function flushOutbox(
     );
   }
 
-  for (
-    let offset = 0;
-    offset < readyEntries.length;
-    offset += SYNC_PUSH_MAX_BATCH_SIZE
-  ) {
+  let offset = 0;
+  while (offset < readyEntries.length) {
     if (options.signal?.aborted) {
       break;
     }
-    const rawChunk = readyEntries.slice(
-      offset,
+    const chunk: typeof readyEntries = [];
+    const chunkIdSet = new Set<string>();
+    const chunkEnd = Math.min(
+      readyEntries.length,
       offset + SYNC_PUSH_MAX_BATCH_SIZE,
     );
-    const chunk: typeof readyEntries = [];
-    for (const entry of rawChunk) {
-      const entityKey = lwwEntityKeyForTranslatedOp(entry.op);
-      if (entityKey !== null && deferredEntityKeys.has(entityKey)) {
-        queuedCount += 1;
+    let consumed = offset;
+    while (consumed < chunkEnd) {
+      const candidate = readyEntries[consumed];
+      if (candidate === undefined) {
+        consumed += 1;
         continue;
       }
-      chunk.push(entry);
+      if (
+        candidate.item.supersedes_op_id !== null &&
+        chunkIdSet.has(candidate.item.supersedes_op_id)
+      ) {
+        break;
+      }
+      let activeEntry = candidate;
+      if (candidate.item.supersedes_op_id !== null) {
+        const refreshed = options.store.getOutboxItem(candidate.item.id);
+        if (refreshed === null || refreshed.status !== "queued") {
+          consumed += 1;
+          continue;
+        }
+        if (
+          refreshed.supersedes_op_id !== null &&
+          options.store.getOutboxItem(refreshed.supersedes_op_id) !== null
+        ) {
+          queuedCount += 1;
+          consumed += 1;
+          continue;
+        }
+        if (refreshed.payload_json !== candidate.item.payload_json) {
+          const translated = translateOutboxItemToSyncPushOp(refreshed);
+          if (!translated.ok) {
+            options.store.markFailed(refreshed.id, translated.reason);
+            failedCount += 1;
+            consumed += 1;
+            continue;
+          }
+          activeEntry = { item: refreshed, op: translated.op };
+          readyEntries[consumed] = activeEntry;
+        }
+      }
+      const entityKey = lwwEntityKeyForTranslatedOp(activeEntry.op);
+      if (entityKey !== null && deferredEntityKeys.has(entityKey)) {
+        queuedCount += 1;
+        consumed += 1;
+        continue;
+      }
+      chunk.push(activeEntry);
+      chunkIdSet.add(activeEntry.item.id);
+      consumed += 1;
     }
+    offset = consumed;
     if (chunk.length === 0) {
       continue;
     }
@@ -1207,7 +1248,15 @@ export async function flushOutbox(
                 entry.item.kind === "review.event.record"
                   ? extractReviewAckFromOpResult(opResult)
                   : undefined;
-              const entityTarget = lwwEntityTargetForTranslatedOp(entry.op);
+              const rawEntityTarget = lwwEntityTargetForTranslatedOp(entry.op);
+              const entityTarget =
+                rawEntityTarget !== null &&
+                rawEntityTarget.kind === "note" &&
+                rawEntityTarget.id === undefined &&
+                typeof opResult.entityId === "string" &&
+                opResult.entityId.length > 0
+                  ? { ...rawEntityTarget, id: opResult.entityId }
+                  : rawEntityTarget;
               const normalizedServerRecord =
                 opResult.serverRecord !== undefined &&
                 opResult.serverRecord.id === undefined &&
@@ -1325,7 +1374,7 @@ export async function flushOutbox(
             options.store,
             activeSpaceId,
             readyEntries,
-            offset + SYNC_PUSH_MAX_BATCH_SIZE,
+            offset,
             causalChains,
           );
         }
