@@ -99,6 +99,7 @@ describe("tooling/ci-affected", () => {
       "tooling/ui-tokens.test.ts",
     ]);
     expect(readerRes.uiFiles).toEqual([
+      "tooling/e2e/ui-smoke-imports.spec.ts",
       "tooling/e2e/ui-smoke-interactions.spec.ts",
       "tooling/e2e/ui-smoke-routes-projects.spec.ts",
       "tooling/e2e/ui-smoke-web-reader.spec.ts",

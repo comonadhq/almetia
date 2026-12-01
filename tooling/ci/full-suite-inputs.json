@@ -81,9 +81,26 @@
       "apps/app/src/app/**/import/**",
       "apps/app/src/app/**/settings/**",
       "apps/app/src/components/recall/**",
+      "apps/app/src/components/review/**",
       "apps/app/src/components/brain/**",
       "apps/app/src/components/import/**",
       "apps/app/src/components/settings/**"
+    ],
+    "tooling/e2e/ui-smoke-review.spec.ts": [
+      "tooling/e2e/ui-smoke-review.spec.ts",
+      "apps/app/src/app/**/recall/**",
+      "apps/app/src/app/**/projects/**",
+      "apps/app/src/components/recall/**",
+      "apps/app/src/components/review/**",
+      "apps/app/src/components/projects/**"
+    ],
+    "tooling/e2e/ui-smoke-imports.spec.ts": [
+      "tooling/e2e/ui-smoke-imports.spec.ts",
+      "apps/app/src/app/**/import/**",
+      "apps/app/src/app/**/highlights/**",
+      "apps/app/src/components/import/**",
+      "apps/app/src/components/highlights/**",
+      "apps/app/src/components/reader/**"
     ],
     "tooling/e2e/ui-smoke-interactions.spec.ts": [
       "tooling/e2e/ui-smoke-interactions.spec.ts",
@@ -156,11 +173,18 @@
       "tooling/ui-controls.test.ts",
       "tooling/e2e/pilot-m2/portal.test.ts"
     ],
-    "packages/domain-recall/src/**": ["tooling/e2e/pilot-m4/learning.test.ts"],
+    "packages/domain-recall/src/**": [
+      "tooling/e2e/pilot-m4/learning.test.ts",
+      "tooling/e2e/pilot-m4/review-flow.test.ts"
+    ],
+    "packages/domain-ingestion/src/**": [
+      "tooling/e2e/pilot-m5/imports.test.ts"
+    ],
     "apps/api/Dockerfile": ["tooling/ci-deploy-changes.test.ts"],
     "lefthook.yml": ["tooling/ci-hooks.test.ts"],
     "AGENTS.md": ["tooling/ci-affected.test.ts"],
     "docs/ci/baseline.{json,md}": ["tooling/ci-baseline.test.ts"],
-    "docs/plans/almetia-pilot/**": ["tooling/m4-plan.test.ts"]
+    "docs/plans/almetia-pilot/**": ["tooling/m5-plan.test.ts"],
+    "docs/adr/**": ["tooling/m5-plan.test.ts"]
   }
 }
