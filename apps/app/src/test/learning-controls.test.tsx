@@ -675,4 +675,164 @@ describe("B14 learning enrolment and Project pause controls [criterion:B14-CONTR
     });
     expect(listEnrolmentInputs.length).toBeGreaterThanOrEqual(4);
   });
+
+  test("marks Highlight enrolled immediately after Make Cloze upgrade on Highlights and Reader pages", async () => {
+    const user = userEvent.setup();
+    const enrolmentMutations: unknown[] = [];
+
+    installTrpcMock((url, init) => {
+      if (url.includes("/trpc/projects.list")) {
+        return trpcOk({ projects: [] });
+      }
+      if (url.includes("/trpc/learning.listEnrolments")) {
+        return trpcOk({ enrolments: [] });
+      }
+      if (url.includes("/trpc/highlights.list")) {
+        return trpcOk({
+          highlights: [
+            {
+              id: HIGHLIGHT_ID,
+              documentId: null,
+              text: "Upgrading creates an active card and enrols the Highlight.",
+              note: null,
+              color: null,
+              locationStart: null,
+              provenance: "verified",
+              attributedTo: null,
+              attributedWork: null,
+              attributedUrl: null,
+              attributedLocator: null,
+              convertedFromDocumentId: null,
+              anchor: null,
+              isFavorite: false,
+              createdAt: "2026-12-01T08:00:00.000Z",
+            },
+          ],
+        });
+      }
+      if (url.includes("/trpc/recall.upgradeToActiveCard")) {
+        return trpcOk({
+          card: {
+            id: "80000000-0000-4000-8000-000000000001",
+            mode: "cloze",
+            front: "Upgrading creates an {{c1::active}} card.",
+            back: "active",
+          },
+        });
+      }
+      if (url.includes("/trpc/learning.setEnrolment")) {
+        enrolmentMutations.push(readTrpcInput(url, init));
+        return trpcOk({
+          enrolment: makeEnrolmentRow({
+            highlightId: HIGHLIGHT_ID,
+            status: "paused",
+          }),
+        });
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+
+    const { default: HighlightsPage } =
+      await import("../app/(portal)/highlights/page");
+    const highlightsView = render(<HighlightsPage />);
+
+    const highlightsSwitch = await screen.findByRole("switch", {
+      name: "Enrol in learning",
+    });
+    expect(highlightsSwitch.getAttribute("aria-checked")).toBe("false");
+
+    await user.click(screen.getByRole("button", { name: "Make Cloze" }));
+    await waitFor(() => {
+      expect(highlightsSwitch.getAttribute("aria-checked")).toBe("true");
+    });
+
+    await user.click(highlightsSwitch);
+    await waitFor(() => {
+      expect(highlightsSwitch.getAttribute("aria-checked")).toBe("false");
+    });
+    expect(enrolmentMutations).toEqual([
+      {
+        subject: { kind: "highlight", highlightId: HIGHLIGHT_ID },
+        status: "paused",
+      },
+    ]);
+    highlightsView.unmount();
+
+    testNavigation.params = { id: DOC_ID };
+    testNavigation.pathname = `/documents/${DOC_ID}`;
+    installTrpcMock((url) => {
+      if (url.includes("/trpc/documents.get")) {
+        return trpcOk({
+          document: {
+            id: DOC_ID,
+            spaceId: SPACE_ID,
+            kind: "web",
+            title: "Active Recall Reader",
+            author: "Author",
+            canonicalUrl: "https://example.com/active-recall",
+            readingStatus: "later",
+            brainStatus: "evergreen",
+            fetchStatus: "ready",
+            createdAt: "2026-12-01T08:00:00.000Z",
+            updatedAt: "2026-12-01T08:00:00.000Z",
+          },
+          snapshot: {
+            id: "70000000-0000-4000-8000-000000000012",
+            markdownContent: "Active recall passage.",
+            extractedWith: "readability",
+            capturedAt: "2026-12-01T08:00:00.000Z",
+          },
+          highlights: [
+            {
+              id: HIGHLIGHT_ID,
+              documentId: DOC_ID,
+              text: "Active recall passage.",
+              note: null,
+              color: null,
+              locationStart: null,
+              anchor: null,
+              isFavorite: false,
+              createdAt: "2026-12-01T08:00:00.000Z",
+            },
+          ],
+          projectIds: [],
+          projects: [],
+        });
+      }
+      if (url.includes("/trpc/learning.listEnrolments")) {
+        return trpcOk({ enrolments: [] });
+      }
+      if (url.includes("/trpc/projects.list")) {
+        return trpcOk({ projects: [] });
+      }
+      if (url.includes("/trpc/brain.relatedHighlights")) {
+        return trpcOk({ documentId: DOC_ID, related: [] });
+      }
+      if (url.includes("/trpc/recall.upgradeToActiveCard")) {
+        return trpcOk({
+          card: {
+            id: "80000000-0000-4000-8000-000000000002",
+            mode: "cloze",
+            front: "Active {{c1::recall}} passage.",
+            back: "recall",
+          },
+        });
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+
+    const { default: DocumentReaderPage } =
+      await import("../app/(portal)/documents/[id]/page");
+    render(<DocumentReaderPage />);
+
+    const readerSwitch = await screen.findByRole("switch", {
+      name: "Enrol in learning",
+    });
+    expect(readerSwitch.getAttribute("aria-checked")).toBe("false");
+
+    await user.click(screen.getByRole("button", { name: "Make Cloze" }));
+    await waitFor(() => {
+      expect(readerSwitch.getAttribute("aria-checked")).toBe("true");
+    });
+  });
 });

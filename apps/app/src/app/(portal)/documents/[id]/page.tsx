@@ -603,6 +603,13 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
               onToggleEnrolment={(highlightId, nextEnrolled) =>
                 void handleToggleHighlightEnrolment(highlightId, nextEnrolled)
               }
+              onHighlightEnrolled={(highlightId) =>
+                setEnrolledHighlightIds((prev) => {
+                  const next = new Set(prev);
+                  next.add(highlightId);
+                  return next;
+                })
+              }
               onLocateHighlight={(highlightId) =>
                 setLocateRequest((prev) => ({
                   highlightId,

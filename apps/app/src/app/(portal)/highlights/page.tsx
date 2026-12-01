@@ -1036,6 +1036,11 @@ export default function HighlightsPage() {
     try {
       const client = createApiClient();
       const res = await upgradeRecallCard(client, { highlightId, mode });
+      setEnrolledHighlightIds((prev) => {
+        const next = new Set(prev);
+        next.add(highlightId);
+        return next;
+      });
       toast.success(
         `Created active ${res.card.mode} Recall Card: ${res.card.front.slice(0, 64)}`,
       );

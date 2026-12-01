@@ -46,6 +46,7 @@ export function DocumentHighlightsSidebar({
   enrolledHighlightIds,
   busyEnrolmentId = null,
   onToggleEnrolment,
+  onHighlightEnrolled,
   onLocateHighlight,
   onHighlightsChanged,
 }: {
@@ -56,6 +57,7 @@ export function DocumentHighlightsSidebar({
   readonly busyEnrolmentId?: string | null | undefined;
   readonly onToggleEnrolment?:
     ((highlightId: string, nextEnrolled: boolean) => void) | undefined;
+  readonly onHighlightEnrolled?: ((highlightId: string) => void) | undefined;
   readonly onLocateHighlight: (highlightId: string) => void;
   readonly onHighlightsChanged: () => Promise<void>;
 }) {
@@ -98,6 +100,7 @@ export function DocumentHighlightsSidebar({
     try {
       const client = createApiClient();
       const res = await upgradeRecallCard(client, { highlightId, mode });
+      onHighlightEnrolled?.(highlightId);
       toast.success(
         `Created active ${res.card.mode} Recall Card: ${res.card.front.slice(0, 72)}`,
       );
