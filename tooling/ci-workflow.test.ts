@@ -1,7 +1,13 @@
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { lstatSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { z } from "zod";
+import {
+  buildCiSupabaseConfig,
+  buildReservedPortRange,
+  prepareCiSupabaseWorkdir,
+} from "./ci-supabase";
 import {
   buildTurboFilterArgs,
   buildTurboTestArgs,
@@ -22,6 +28,9 @@ const StepSchema = z.object({
   if: z.string().optional(),
   run: z.string().optional(),
   uses: z.string().optional(),
+  with: z
+    .record(z.string(), z.union([z.string(), z.number(), z.boolean()]))
+    .optional(),
   "continue-on-error": z.boolean().optional(),
 });
 
@@ -141,5 +150,109 @@ describe("tooling/ci-workflow", () => {
     expect(ipB).toMatch(/^10\.250\.\d+\.\d+$/);
     expect(ipA).not.toBe(ipB);
     expect(derivePerUserClientIp(null)).toBe("10.250.0.1");
+  });
+
+  test("[control:ci-cache-contract] non-proof jobs use blobless checkout, proof keeps full blobs, and caches exclude secrets and .env files", () => {
+    const rawCheck = readFileSync(CHECK_WORKFLOW_PATH, "utf8");
+    const parsed = CheckWorkflowSchema.parse(Bun.YAML.parse(rawCheck));
+
+    for (const jobName of [
+      "static",
+      "typecheck",
+      "test-unit",
+      "test",
+      "test-ui",
+      "build",
+    ]) {
+      const checkoutStep = parsed.jobs[jobName]?.steps.find((step) =>
+        step.uses?.startsWith("actions/checkout@"),
+      );
+      expect(checkoutStep?.with?.filter).toBe("blob:none");
+      expect(checkoutStep?.with?.["fetch-depth"]).toBe(0);
+    }
+
+    const proofCheckout = parsed.jobs.proof?.steps.find((step) =>
+      step.uses?.startsWith("actions/checkout@"),
+    );
+    expect(proofCheckout?.with?.["fetch-depth"]).toBe(0);
+    expect(proofCheckout?.with?.filter).toBeUndefined();
+
+    const actionFiles = [
+      "../.github/workflows/check.yml",
+      "../.github/actions/setup-workspace/action.yml",
+      "../.github/actions/setup-supabase-cli/action.yml",
+    ];
+    for (const rel of actionFiles) {
+      const text = readFileSync(resolve(import.meta.dir, rel), "utf8");
+      expect(text).not.toMatch(/secrets\./);
+      expect(text).not.toMatch(/\.env/);
+      expect(text).not.toMatch(/supabase\/setup-cli@/);
+    }
+
+    const setupWorkspaceText = readFileSync(
+      resolve(import.meta.dir, "../.github/actions/setup-workspace/action.yml"),
+      "utf8",
+    );
+    expect(setupWorkspaceText).not.toContain("~/.bun/install/cache");
+
+    const turboConfig = z
+      .object({
+        tasks: z.object({
+          build: z.object({ env: z.array(z.string()) }),
+        }),
+      })
+      .parse(
+        JSON.parse(
+          readFileSync(resolve(import.meta.dir, "../turbo.json"), "utf8"),
+        ),
+      );
+    expect(turboConfig.tasks.build.env).toContain("NEXT_PUBLIC_*");
+
+    const rawToml = readFileSync(
+      resolve(import.meta.dir, "../packages/supabase/supabase/config.toml"),
+      "utf8",
+    );
+    const renderedToml = buildCiSupabaseConfig(rawToml, {
+      portOffset: 100,
+      projectId: "almetia-shard-1",
+    });
+    const parsedToml = z
+      .object({
+        project_id: z.string(),
+        api: z.object({ port: z.number() }),
+        db: z.object({ port: z.number(), shadow_port: z.number() }),
+        realtime: z.object({ enabled: z.boolean() }),
+        storage: z.object({ enabled: z.boolean() }),
+        auth: z.object({ enabled: z.boolean() }),
+      })
+      .parse(Bun.TOML.parse(renderedToml));
+    expect(parsedToml.project_id).toBe("almetia-shard-1");
+    expect(parsedToml.api.port).toBe(55021);
+    expect(parsedToml.db.port).toBe(55022);
+    expect(parsedToml.db.shadow_port).toBe(55020);
+    expect(parsedToml.realtime.enabled).toBe(false);
+    expect(parsedToml.storage.enabled).toBe(false);
+    expect(parsedToml.auth.enabled).toBe(true);
+    expect(buildReservedPortRange(0)).toBe("54920-54929");
+    expect(buildReservedPortRange(100)).toBe("55020-55029");
+
+    const tempWorkdir = mkdtempSync(join(tmpdir(), "almetia-sb-test-"));
+    try {
+      prepareCiSupabaseWorkdir(
+        resolve(import.meta.dir, "../packages/supabase/supabase"),
+        tempWorkdir,
+      );
+      const writtenToml = readFileSync(
+        join(tempWorkdir, "supabase/config.toml"),
+        "utf8",
+      );
+      expect(writtenToml).toContain("[realtime]\nenabled = false");
+      expect(writtenToml).toContain("[storage]\nenabled = false");
+      expect(
+        lstatSync(join(tempWorkdir, "supabase/templates")).isSymbolicLink(),
+      ).toBe(false);
+    } finally {
+      rmSync(tempWorkdir, { recursive: true, force: true });
+    }
   });
 });
