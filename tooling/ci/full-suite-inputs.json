@@ -23,7 +23,7 @@
     "tooling/e2e/ui-smoke-helpers.ts"
   ],
   "sourceCodeGlobs": [
-    "apps/**/*.{ts,tsx,js,jsx,mjs,cjs,css,sql}",
+    "apps/**/*.{ts,tsx,js,jsx,mjs,cjs,css,sql,swift}",
     "packages/**/*.{ts,tsx,js,jsx,mjs,cjs,css,sql}",
     "tooling/**/*.{ts,tsx,js,jsx,mjs,cjs}"
   ],
@@ -100,6 +100,14 @@
       "apps/app/src/app/**/notes/**",
       "apps/app/src/components/notes/**",
       "packages/ui/src/notes-parts*"
+    ]
+  },
+  "pathTestMap": {
+    "apps/mobile/app.json": [
+      "apps/mobile/plugins/with-almetia-share-extension.test.ts"
+    ],
+    "apps/mobile/ios-extensions/**": [
+      "apps/mobile/plugins/with-almetia-share-extension.test.ts"
     ]
   }
 }

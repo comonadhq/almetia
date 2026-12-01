@@ -150,6 +150,22 @@ describe("tooling/ci-affected", () => {
     });
     expect(portalLayoutRes.ok).toBe(true);
     expect(portalLayoutRes.uiFiles).toEqual(graph.allUiFiles);
+
+    for (const mobileDiskInput of [
+      "apps/mobile/app.json",
+      "apps/mobile/ios-extensions/ShareExtension/ShareExtensionView.swift",
+    ]) {
+      const mobileExtRes = selectAffectedTests({
+        eventName: "pull_request",
+        changedFiles: [mobileDiskInput],
+        ...graph,
+        config,
+      });
+      expect(mobileExtRes.ok).toBe(true);
+      expect(mobileExtRes.unitFiles).toContain(
+        "apps/mobile/plugins/with-almetia-share-extension.test.ts",
+      );
+    }
   });
 
   test("[control:ci-affected-guard] fails safe when a changed source file selects zero tests, allows docs-only changes, and documents local loop in AGENTS.md", () => {

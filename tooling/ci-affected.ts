@@ -57,6 +57,7 @@ export interface FullSuiteInputsConfig {
   readonly sourceCodeGlobs: readonly string[];
   readonly uiSharedGlobs: readonly string[];
   readonly uiSpecGlobs: Readonly<Record<string, readonly string[]>>;
+  readonly pathTestMap: Readonly<Record<string, readonly string[]>>;
 }
 
 export interface AffectedSelectionInput {
@@ -129,12 +130,25 @@ export function parseFullSuiteInputsConfig(
   for (const [specPath, globs] of Object.entries(raw.uiSpecGlobs)) {
     uiSpecGlobs[specPath] = parseStringArray(globs, `uiSpecGlobs.${specPath}`);
   }
+  const pathTestMap: Record<string, readonly string[]> = {};
+  if (raw.pathTestMap !== undefined) {
+    if (!isRecord(raw.pathTestMap)) {
+      throw new Error("Expected object for pathTestMap");
+    }
+    for (const [globPattern, tests] of Object.entries(raw.pathTestMap)) {
+      pathTestMap[globPattern] = parseStringArray(
+        tests,
+        `pathTestMap.${globPattern}`,
+      );
+    }
+  }
   return {
     version: 1,
     fullSuiteGlobs,
     sourceCodeGlobs,
     uiSharedGlobs,
     uiSpecGlobs,
+    pathTestMap,
   };
 }
 
@@ -486,6 +500,17 @@ export function selectAffectedTests(
             }
           }
         }
+      }
+    }
+  }
+
+  for (const [globPattern, mappedTests] of Object.entries(
+    input.config.pathTestMap,
+  )) {
+    const matcher = new Bun.Glob(globPattern);
+    if (normalizedChanged.some((file) => matcher.match(file))) {
+      for (const mappedTest of mappedTests) {
+        reachable.add(mappedTest);
       }
     }
   }
