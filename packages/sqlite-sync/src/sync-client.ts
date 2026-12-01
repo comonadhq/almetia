@@ -35,9 +35,15 @@ const ErrorPayloadSchema = z.object({
   error: z.string().min(1).optional(),
 });
 
-const ReviewOutboxPayloadSchema = z.object({
-  cardId: z.string().min(1),
-});
+const ReviewOutboxPayloadSchema = z.union([
+  z.object({ cardId: z.string().min(1) }),
+  z.object({
+    event: z.object({
+      mode: z.literal("recall"),
+      cardId: z.string().min(1),
+    }),
+  }),
+]);
 
 const JsonRecordSchema = z.record(z.string(), z.unknown());
 
@@ -127,6 +133,10 @@ function lwwEntityTargetForTranslatedOp(
       return typeof op.id === "string" && op.id.length > 0
         ? { kind: "project", id: op.id }
         : null;
+    case "project.learning_pause.set":
+      return typeof op.projectId === "string" && op.projectId.length > 0
+        ? { kind: "project", id: op.projectId }
+        : null;
     case "highlight.standalone.update":
       return typeof op.id === "string" && op.id.length > 0
         ? { kind: "highlight", id: op.id }
@@ -167,6 +177,7 @@ function lwwEntityKeyForOutboxItem(item: OutboxItem): string | null {
     case "document.triage":
     case "document.update_progress":
     case "project.update":
+    case "project.learning_pause.set":
     case "highlight.standalone.update":
     case "note.upsert": {
       let parsedRaw: unknown;
@@ -505,6 +516,10 @@ export function translateOutboxItemToSyncPushOp(
     case "note.upsert":
     case "recall.review":
     case "capture.create":
+    case "learning.enrolment.set":
+    case "learning.enrolment.bulk_pause":
+    case "project.learning_pause.set":
+    case "review.event.record":
       return validateTranslatedPushOp({
         ...raw,
         clientOpId,
@@ -524,7 +539,10 @@ export function translateOutboxItemToSyncPushOp(
 function parseReviewOutboxCardId(payloadJson: string): string | undefined {
   try {
     const parsed = ReviewOutboxPayloadSchema.safeParse(JSON.parse(payloadJson));
-    return parsed.success ? parsed.data.cardId : undefined;
+    if (!parsed.success) return undefined;
+    return "cardId" in parsed.data
+      ? parsed.data.cardId
+      : parsed.data.event.cardId;
   } catch {
     return undefined;
   }
@@ -636,7 +654,8 @@ function finalizeSucceededOutboxItem(params: {
   }
   if (
     params.item.kind === "submit_review" ||
-    params.item.kind === "recall.review"
+    params.item.kind === "recall.review" ||
+    params.item.kind === "review.event.record"
   ) {
     const cardId = parseReviewOutboxCardId(params.item.payload_json);
     if (cardId !== undefined) {

@@ -4,6 +4,7 @@ create table public.projects (
   name text not null,
   description_markdown text not null default '',
   status text not null default 'active',
+  learning_paused boolean not null default false,
   sync_seq bigint not null default util.next_sync_seq(),
   sync_xid bigint not null default (pg_current_xact_id()::text::bigint),
   created_at timestamptz not null default now(),

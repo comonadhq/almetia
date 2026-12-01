@@ -18,8 +18,17 @@ export const ProjectUpdateInputSchema = z.strictObject({
   name: z.string().trim().min(1).max(200).optional(),
   descriptionMarkdown: z.string().max(100_000).optional(),
   status: ProjectStatusSchema.optional(),
+  learningPaused: z.boolean().optional(),
 });
 export type ProjectUpdateInput = z.infer<typeof ProjectUpdateInputSchema>;
+
+export const ProjectSetLearningPausedInputSchema = z.strictObject({
+  projectId: ProjectIdSchema,
+  learningPaused: z.boolean(),
+});
+export type ProjectSetLearningPausedInput = z.infer<
+  typeof ProjectSetLearningPausedInputSchema
+>;
 
 export const ProjectListInputSchema = z.strictObject({
   status: ProjectStatusSchema.optional(),

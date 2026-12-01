@@ -1,0 +1,241 @@
+import { z } from "zod";
+import { LearningSubjectSchema } from "./subjects";
+
+export const ReviewRatingSchema = z.union([
+  z.literal(1),
+  z.literal(2),
+  z.literal(3),
+  z.literal(4),
+]);
+export type ReviewRating = z.infer<typeof ReviewRatingSchema>;
+
+export const ClientEventIdSchema = z.uuid().brand<"ClientEventId">();
+export type ClientEventId = z.infer<typeof ClientEventIdSchema>;
+
+export const ExposureSurfaceSchema = z.enum([
+  "widget",
+  "reader",
+  "search",
+  "agent",
+  "digest",
+]);
+export type ExposureSurface = z.infer<typeof ExposureSurfaceSchema>;
+
+export const LearningEnrolmentStatusSchema = z.enum(["active", "paused"]);
+export type LearningEnrolmentStatus = z.infer<
+  typeof LearningEnrolmentStatusSchema
+>;
+
+export const ReviewModeSchema = z.enum([
+  "rediscover",
+  "recall",
+  "reflect",
+  "exposure",
+]);
+export type ReviewMode = z.infer<typeof ReviewModeSchema>;
+
+const ReviewedAtSchema = z.iso.datetime({ offset: true });
+const ReviewDurationMsSchema = z.number().int().min(0).max(3_600_000);
+
+export const RecallReviewEventInputSchema = z.strictObject({
+  mode: z.literal("recall"),
+  clientEventId: ClientEventIdSchema,
+  cardId: z.uuid(),
+  rating: ReviewRatingSchema,
+  reviewedAt: ReviewedAtSchema,
+  durationMs: ReviewDurationMsSchema.optional(),
+});
+export type RecallReviewEventInput = z.infer<
+  typeof RecallReviewEventInputSchema
+>;
+
+export const RediscoverReviewEventInputSchema = z.strictObject({
+  mode: z.literal("rediscover"),
+  clientEventId: ClientEventIdSchema,
+  subject: LearningSubjectSchema,
+  reviewedAt: ReviewedAtSchema,
+  durationMs: ReviewDurationMsSchema.optional(),
+});
+export type RediscoverReviewEventInput = z.infer<
+  typeof RediscoverReviewEventInputSchema
+>;
+
+export const ReflectReviewEventInputSchema = z.strictObject({
+  mode: z.literal("reflect"),
+  clientEventId: ClientEventIdSchema,
+  subject: LearningSubjectSchema,
+  reviewedAt: ReviewedAtSchema,
+  durationMs: ReviewDurationMsSchema.optional(),
+});
+export type ReflectReviewEventInput = z.infer<
+  typeof ReflectReviewEventInputSchema
+>;
+
+export const ExposureReviewEventInputSchema = z.strictObject({
+  mode: z.literal("exposure"),
+  clientEventId: ClientEventIdSchema,
+  subject: LearningSubjectSchema,
+  reviewedAt: ReviewedAtSchema,
+  surface: ExposureSurfaceSchema,
+});
+export type ExposureReviewEventInput = z.infer<
+  typeof ExposureReviewEventInputSchema
+>;
+
+export const ReviewEventInputSchema = z.discriminatedUnion("mode", [
+  RecallReviewEventInputSchema,
+  RediscoverReviewEventInputSchema,
+  ReflectReviewEventInputSchema,
+  ExposureReviewEventInputSchema,
+]);
+export type ReviewEventInput = z.infer<typeof ReviewEventInputSchema>;
+
+export const RecordReviewEventsInputSchema = z.strictObject({
+  events: z.array(ReviewEventInputSchema).min(1).max(100),
+});
+export type RecordReviewEventsInput = z.infer<
+  typeof RecordReviewEventsInputSchema
+>;
+
+export const ReviewEventRejectionSchema = z.enum([
+  "card_not_found",
+  "subject_not_found",
+  "not_enrolled",
+  "mode_not_allowed",
+]);
+export type ReviewEventRejection = z.infer<typeof ReviewEventRejectionSchema>;
+
+export const ReviewEventOutcomeSchema = z.discriminatedUnion("status", [
+  z.strictObject({
+    clientEventId: ClientEventIdSchema,
+    status: z.literal("recorded"),
+    eventId: z.uuid(),
+    card: z
+      .strictObject({
+        id: z.uuid(),
+        mode: z.enum(["cloze", "qa"]),
+        dueAt: z.iso.datetime(),
+        stability: z.number(),
+        difficulty: z.number(),
+        elapsedDays: z.number().int().nonnegative(),
+        scheduledDays: z.number().int().nonnegative(),
+        reps: z.number().int().nonnegative(),
+        lapses: z.number().int().nonnegative(),
+        state: z.number().int().min(0).max(3),
+        lastReviewAt: z.iso.datetime().nullable(),
+        syncSeq: z.number().int().nonnegative(),
+        syncXid: z.number().int().nonnegative(),
+      })
+      .optional(),
+  }),
+  z.strictObject({
+    clientEventId: ClientEventIdSchema,
+    status: z.literal("duplicate"),
+    eventId: z.uuid(),
+    card: z
+      .strictObject({
+        id: z.uuid(),
+        mode: z.enum(["cloze", "qa"]),
+        dueAt: z.iso.datetime(),
+        stability: z.number(),
+        difficulty: z.number(),
+        elapsedDays: z.number().int().nonnegative(),
+        scheduledDays: z.number().int().nonnegative(),
+        reps: z.number().int().nonnegative(),
+        lapses: z.number().int().nonnegative(),
+        state: z.number().int().min(0).max(3),
+        lastReviewAt: z.iso.datetime().nullable(),
+        syncSeq: z.number().int().nonnegative(),
+        syncXid: z.number().int().nonnegative(),
+      })
+      .optional(),
+  }),
+  z.strictObject({
+    clientEventId: ClientEventIdSchema,
+    status: z.literal("conflict"),
+    message: z.string().min(1),
+  }),
+  z.strictObject({
+    clientEventId: ClientEventIdSchema,
+    status: z.literal("rejected"),
+    reason: ReviewEventRejectionSchema,
+    message: z.string().min(1),
+  }),
+]);
+export type ReviewEventOutcome = z.infer<typeof ReviewEventOutcomeSchema>;
+
+export const LearningSetEnrolmentInputSchema = z.strictObject({
+  subject: LearningSubjectSchema,
+  status: LearningEnrolmentStatusSchema,
+});
+export type LearningSetEnrolmentInput = z.infer<
+  typeof LearningSetEnrolmentInputSchema
+>;
+
+export const LearningListEnrolmentsInputSchema = z.strictObject({
+  status: LearningEnrolmentStatusSchema.optional(),
+  projectId: z.uuid().optional(),
+  limit: z.coerce.number().int().min(1).max(200).default(100),
+});
+export type LearningListEnrolmentsInput = z.infer<
+  typeof LearningListEnrolmentsInputSchema
+>;
+
+export const LearningBulkPauseProjectInputSchema = z.strictObject({
+  projectId: z.uuid(),
+  status: LearningEnrolmentStatusSchema.default("paused"),
+});
+export type LearningBulkPauseProjectInput = z.infer<
+  typeof LearningBulkPauseProjectInputSchema
+>;
+
+export const DailyReviewQueryInputSchema = z.strictObject({
+  projectId: z.uuid().optional(),
+  recallLimit: z.coerce.number().int().min(0).max(50).default(10),
+  rediscoverLimit: z.coerce.number().int().min(0).max(50).default(10),
+  reflectLimit: z.coerce.number().int().min(0).max(20).default(3),
+  seed: z.coerce.number().int().optional(),
+});
+export type DailyReviewQueryInput = z.infer<typeof DailyReviewQueryInputSchema>;
+
+export const CreateRecallCardInputSchema = z.strictObject({
+  subject: LearningSubjectSchema,
+  mode: z.enum(["cloze", "qa"]),
+  front: z.string().trim().min(1).max(20_000),
+  back: z.string().max(20_000).nullable().optional(),
+});
+export type CreateRecallCardInput = z.infer<typeof CreateRecallCardInputSchema>;
+
+export const SyncLearningEnrolmentSchema = z.strictObject({
+  id: z.uuid(),
+  spaceId: z.uuid(),
+  highlightId: z.uuid().nullable(),
+  noteId: z.uuid().nullable(),
+  status: LearningEnrolmentStatusSchema,
+  enrolledAt: z.iso.datetime(),
+  syncSeq: z.number().int().nonnegative(),
+  syncXid: z.number().int().nonnegative(),
+  updatedAt: z.iso.datetime(),
+  deletedAt: z.iso.datetime().nullable(),
+});
+export type SyncLearningEnrolment = z.infer<typeof SyncLearningEnrolmentSchema>;
+
+export const SyncReviewEventSchema = z.strictObject({
+  id: z.uuid(),
+  spaceId: z.uuid(),
+  clientEventId: z.uuid(),
+  mode: ReviewModeSchema,
+  highlightId: z.uuid().nullable(),
+  noteId: z.uuid().nullable(),
+  cardId: z.uuid().nullable(),
+  rating: ReviewRatingSchema.nullable(),
+  surface: ExposureSurfaceSchema.nullable(),
+  reviewedAt: z.iso.datetime(),
+  clientReviewedAt: z.iso.datetime().nullable(),
+  receivedAt: z.iso.datetime(),
+  durationMs: z.number().int().nonnegative().nullable(),
+  syncSeq: z.number().int().nonnegative(),
+  syncXid: z.number().int().nonnegative(),
+  createdAt: z.iso.datetime(),
+});
+export type SyncReviewEvent = z.infer<typeof SyncReviewEventSchema>;

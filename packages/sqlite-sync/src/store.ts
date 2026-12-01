@@ -1,5 +1,8 @@
 import {
   CLIENT_OP_ID_MAX_LENGTH,
+  fromSubjectColumns,
+  type ItemSubject,
+  resolveProjectHighlights,
   SYNC_PUSH_OP_KINDS,
   type SyncPushOpInput,
 } from "@almetia/schemas";
@@ -90,6 +93,7 @@ const LocalProjectRowSchema = z.object({
   name: z.string(),
   description_markdown: z.string(),
   status: z.string(),
+  learning_paused: z.number(),
   sync_seq: z.number(),
 });
 
@@ -134,13 +138,58 @@ const DownloadStateRowSchema = z.object({
 const LocalRecallCardRowSchema = z.object({
   id: z.string(),
   highlight_id: z.string().nullable(),
+  note_id: z.string().nullable(),
   mode: z.string(),
   front: z.string(),
   back: z.string().nullable(),
   due_at: z.string(),
+  stability: z.number(),
+  difficulty: z.number(),
+  elapsed_days: z.number(),
+  scheduled_days: z.number(),
   reps: z.number(),
+  lapses: z.number(),
+  state: z.number(),
+  last_review_at: z.string().nullable(),
+  created_at: z.string(),
   document_title: z.string().nullable(),
 });
+export type LocalRecallCardRow = z.infer<typeof LocalRecallCardRowSchema>;
+
+const LocalLearningEnrolmentRowSchema = z.object({
+  id: z.string(),
+  space_id: z.string(),
+  highlight_id: z.string().nullable(),
+  note_id: z.string().nullable(),
+  status: z.string(),
+  enrolled_at: z.string(),
+  sync_seq: z.number(),
+  sync_xid: z.number(),
+  updated_at: z.string(),
+});
+export type LocalLearningEnrolmentRow = z.infer<
+  typeof LocalLearningEnrolmentRowSchema
+>;
+
+const LocalReviewEventRowSchema = z.object({
+  id: z.string(),
+  space_id: z.string(),
+  client_event_id: z.string(),
+  mode: z.string(),
+  highlight_id: z.string().nullable(),
+  note_id: z.string().nullable(),
+  card_id: z.string().nullable(),
+  rating: z.number().nullable(),
+  surface: z.string().nullable(),
+  reviewed_at: z.string(),
+  client_reviewed_at: z.string().nullable(),
+  received_at: z.string(),
+  duration_ms: z.number().nullable(),
+  sync_seq: z.number(),
+  sync_xid: z.number(),
+  created_at: z.string(),
+});
+export type LocalReviewEventRow = z.infer<typeof LocalReviewEventRowSchema>;
 
 const LocalCaptureEventRowSchema = z.object({
   id: z.string(),
@@ -221,7 +270,15 @@ const TableInfoRowSchema = z.object({
 });
 const SpaceIdRowSchema = z.object({ space_id: z.string() });
 const PayloadJsonRowSchema = z.object({ payload_json: z.string() });
-const ReviewOutboxPayloadSchema = z.object({ cardId: z.string().min(1) });
+const ReviewOutboxPayloadSchema = z.union([
+  z.object({ cardId: z.string().min(1) }),
+  z.object({
+    event: z.object({
+      mode: z.literal("recall"),
+      cardId: z.string().min(1),
+    }),
+  }),
+]);
 const CardIdRowSchema = z.object({ card_id: z.string() });
 const LocalCardRevisionRowSchema = z.object({
   sync_xid: z.number(),
@@ -265,6 +322,7 @@ const ProjectProjectionPatchSchema = z.object({
   name: z.string().optional(),
   descriptionMarkdown: z.string().optional(),
   status: z.string().optional(),
+  learningPaused: z.boolean().optional(),
 });
 const HighlightProjectionPatchSchema = z.object({
   text: z.string().optional(),
@@ -456,6 +514,8 @@ export interface LocalTableCounts {
   readonly projects: number;
   readonly projectItems: number;
   readonly captureEvents: number;
+  readonly learningEnrolments: number;
+  readonly reviewEvents: number;
   readonly syncMeta: number;
   readonly syncOutbox: number;
 }
@@ -589,6 +649,13 @@ export interface LocalSpaceStore {
   readonly listCaptureEvents: (
     state?: string,
   ) => readonly LocalCaptureEventRow[];
+  readonly listRecallCards: () => readonly LocalRecallCardRow[];
+  readonly listLearningEnrolments: (
+    status?: string,
+  ) => readonly LocalLearningEnrolmentRow[];
+  readonly listReviewEvents: (
+    cardId?: string,
+  ) => readonly LocalReviewEventRow[];
   readonly recordReview: (input: LocalReviewInput) => RecordedReview;
   readonly enqueueSyncOp: (
     op: SyncPushOpInput,
@@ -679,7 +746,24 @@ const SYNCED_TABLES = [
   "projects",
   "project_items",
   "capture_events",
+  "learning_enrolments",
+  "review_events",
 ] as const;
+
+const RECALL_CARDS_B13_COLUMNS: readonly {
+  readonly name: string;
+  readonly ddl: string;
+}[] = [
+  { name: "note_id", ddl: "text" },
+  { name: "stability", ddl: "real not null default 0" },
+  { name: "difficulty", ddl: "real not null default 0" },
+  { name: "elapsed_days", ddl: "integer not null default 0" },
+  { name: "scheduled_days", ddl: "integer not null default 0" },
+  { name: "lapses", ddl: "integer not null default 0" },
+  { name: "state", ddl: "integer not null default 0" },
+  { name: "last_review_at", ddl: "text" },
+  { name: "created_at", ddl: "text not null default ''" },
+];
 
 const OUTBOX_MIGRATION_COLUMNS: readonly {
   readonly name: string;
@@ -813,6 +897,8 @@ export function createLocalSpaceStore(
     driver.transaction(() => {
       const hadSyncMetaTable = tableExists("sync_meta");
       const hadCaptureEventsTable = tableExists("capture_events");
+      const hadLearningEnrolmentsTable = tableExists("learning_enrolments");
+      const hadReviewEventsTable = tableExists("review_events");
       driver.exec(LOCAL_SQLITE_TABLES_DDL);
       for (const table of SYNCED_TABLES) {
         const cols = readTableColumns(table);
@@ -827,6 +913,20 @@ export function createLocalSpaceStore(
         driver.exec(
           "alter table documents add column reading_progress real not null default 0",
         );
+      }
+      const projectCols = readTableColumns("projects");
+      if (!projectCols.has("learning_paused")) {
+        driver.exec(
+          "alter table projects add column learning_paused integer not null default 0",
+        );
+      }
+      const recallCols = readTableColumns("recall_cards");
+      for (const col of RECALL_CARDS_B13_COLUMNS) {
+        if (!recallCols.has(col.name)) {
+          driver.exec(
+            `alter table recall_cards add column ${col.name} ${col.ddl}`,
+          );
+        }
       }
       const snapshotCols = readTableColumns("document_snapshots");
       if (!snapshotCols.has("byte_size")) {
@@ -909,7 +1009,9 @@ export function createLocalSpaceStore(
       const cachedSpace = resolveCachedSpace();
       if (
         hadSyncMetaTable &&
-        !hadCaptureEventsTable &&
+        (!hadCaptureEventsTable ||
+          !hadLearningEnrolmentsTable ||
+          !hadReviewEventsTable) &&
         cachedSpace.kind === "assigned"
       ) {
         const cursor = getSyncCursor();
@@ -1138,6 +1240,8 @@ export function createLocalSpaceStore(
       | "projects"
       | "project_items"
       | "capture_events"
+      | "learning_enrolments"
+      | "review_events"
       | "sync_meta"
       | "sync_outbox",
   ): number {
@@ -1157,6 +1261,8 @@ export function createLocalSpaceStore(
       projects: countAllRows("projects"),
       projectItems: countAllRows("project_items"),
       captureEvents: countAllRows("capture_events"),
+      learningEnrolments: countAllRows("learning_enrolments"),
+      reviewEvents: countAllRows("review_events"),
       syncMeta: countAllRows("sync_meta"),
       syncOutbox: countAllRows("sync_outbox"),
     };
@@ -1453,6 +1559,10 @@ export function createLocalSpaceStore(
           if (patch.data.status !== undefined) {
             updates.push("status = ?");
             updateParams.push(patch.data.status);
+          }
+          if (patch.data.learningPaused !== undefined) {
+            updates.push("learning_paused = ?");
+            updateParams.push(patch.data.learningPaused ? 1 : 0);
           }
         }
         updateParams.push(localRow.id);
@@ -2290,19 +2400,33 @@ export function createLocalSpaceStore(
         observedSpaceId ??= card.spaceId;
         driver.run(
           `insert into recall_cards (
-            id, space_id, highlight_id, mode, front, back,
-            due_at, reps, muted, sync_seq, sync_xid, updated_at, deleted_at
-          ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            id, space_id, highlight_id, note_id, mode, front, back,
+            due_at, stability, difficulty, elapsed_days, scheduled_days,
+            reps, lapses, state, last_review_at, muted,
+            sync_seq, sync_xid, created_at, updated_at, deleted_at
+          ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           on conflict(id) do update set
             highlight_id = excluded.highlight_id,
+            note_id = excluded.note_id,
             mode = excluded.mode,
             front = excluded.front,
             back = excluded.back,
             due_at = excluded.due_at,
+            stability = excluded.stability,
+            difficulty = excluded.difficulty,
+            elapsed_days = excluded.elapsed_days,
+            scheduled_days = excluded.scheduled_days,
             reps = excluded.reps,
+            lapses = excluded.lapses,
+            state = excluded.state,
+            last_review_at = excluded.last_review_at,
             muted = excluded.muted,
             sync_seq = excluded.sync_seq,
             sync_xid = excluded.sync_xid,
+            created_at = case
+              when excluded.created_at <> '' then excluded.created_at
+              else recall_cards.created_at
+            end,
             updated_at = excluded.updated_at,
             deleted_at = excluded.deleted_at
           where excluded.sync_xid > recall_cards.sync_xid
@@ -2311,14 +2435,23 @@ export function createLocalSpaceStore(
             card.id,
             card.spaceId,
             card.highlightId,
+            card.noteId,
             card.mode,
             card.front,
             card.back,
             card.dueAt,
+            card.stability,
+            card.difficulty,
+            card.elapsedDays,
+            card.scheduledDays,
             card.reps,
+            card.lapses,
+            card.state,
+            card.lastReviewAt,
             card.muted ? 1 : 0,
             card.syncSeq,
             card.syncXid,
+            card.createdAt || card.updatedAt,
             card.updatedAt,
             card.deletedAt,
           ],
@@ -2393,13 +2526,14 @@ export function createLocalSpaceStore(
         observedSpaceId ??= project.spaceId;
         driver.run(
           `insert into projects (
-            id, space_id, name, description_markdown, status,
+            id, space_id, name, description_markdown, status, learning_paused,
             sync_seq, sync_xid, updated_at, deleted_at
-          ) values (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           on conflict(id) do update set
             name = excluded.name,
             description_markdown = excluded.description_markdown,
             status = excluded.status,
+            learning_paused = excluded.learning_paused,
             sync_seq = excluded.sync_seq,
             sync_xid = excluded.sync_xid,
             updated_at = excluded.updated_at,
@@ -2412,6 +2546,7 @@ export function createLocalSpaceStore(
             project.name,
             project.descriptionMarkdown,
             project.status,
+            project.learningPaused ? 1 : 0,
             project.syncSeq,
             project.syncXid,
             project.updatedAt,
@@ -2512,6 +2647,69 @@ export function createLocalSpaceStore(
         );
       }
 
+      for (const enrolment of payload.learningEnrolments) {
+        observedSpaceId ??= enrolment.spaceId;
+        driver.run(
+          `insert into learning_enrolments (
+            id, space_id, highlight_id, note_id, status, enrolled_at,
+            sync_seq, sync_xid, updated_at, deleted_at
+          ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          on conflict(id) do update set
+            highlight_id = excluded.highlight_id,
+            note_id = excluded.note_id,
+            status = excluded.status,
+            enrolled_at = excluded.enrolled_at,
+            sync_seq = excluded.sync_seq,
+            sync_xid = excluded.sync_xid,
+            updated_at = excluded.updated_at,
+            deleted_at = excluded.deleted_at
+          where excluded.sync_xid > learning_enrolments.sync_xid
+             or (excluded.sync_xid = learning_enrolments.sync_xid and excluded.sync_seq >= learning_enrolments.sync_seq)`,
+          [
+            enrolment.id,
+            enrolment.spaceId,
+            enrolment.highlightId,
+            enrolment.noteId,
+            enrolment.status,
+            enrolment.enrolledAt,
+            enrolment.syncSeq,
+            enrolment.syncXid,
+            enrolment.updatedAt,
+            enrolment.deletedAt,
+          ],
+        );
+      }
+
+      for (const rev of payload.reviewEvents) {
+        observedSpaceId ??= rev.spaceId;
+        driver.run(
+          `insert into review_events (
+            id, space_id, client_event_id, mode, highlight_id, note_id,
+            card_id, rating, surface, reviewed_at, client_reviewed_at,
+            received_at, duration_ms, sync_seq, sync_xid, created_at
+          ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          on conflict(id) do nothing`,
+          [
+            rev.id,
+            rev.spaceId,
+            rev.clientEventId,
+            rev.mode,
+            rev.highlightId,
+            rev.noteId,
+            rev.cardId,
+            rev.rating,
+            rev.surface,
+            rev.reviewedAt,
+            rev.clientReviewedAt,
+            rev.receivedAt,
+            rev.durationMs,
+            rev.syncSeq,
+            rev.syncXid,
+            rev.createdAt,
+          ],
+        );
+      }
+
       if (observedSpaceId !== null && getActiveSpaceId() === null) {
         setActiveSpaceId(observedSpaceId);
       }
@@ -2539,7 +2737,7 @@ export function createLocalSpaceStore(
         ? driver.all(
             `select payload_json
              from sync_outbox
-             where kind in ('submit_review', 'recall.review')
+             where kind in ('submit_review', 'recall.review', 'review.event.record')
                and status in ('queued', 'failed')
                and legacy_unowned = 0
                and (space_id = ? or space_id = '')`,
@@ -2548,7 +2746,7 @@ export function createLocalSpaceStore(
         : driver.all(
             `select payload_json
              from sync_outbox
-             where kind in ('submit_review', 'recall.review')
+             where kind in ('submit_review', 'recall.review', 'review.event.record')
                and status in ('queued', 'failed')
                and legacy_unowned = 0`,
           );
@@ -2561,7 +2759,11 @@ export function createLocalSpaceStore(
           JSON.parse(parsedRow.data.payload_json),
         );
         if (parsedPayload.success) {
-          cardIds.add(parsedPayload.data.cardId);
+          cardIds.add(
+            "cardId" in parsedPayload.data
+              ? parsedPayload.data.cardId
+              : parsedPayload.data.event.cardId,
+          );
         }
       } catch {
         continue;
@@ -2583,6 +2785,90 @@ export function createLocalSpaceStore(
       }
     }
     return cardIds;
+  }
+
+  function readPausedOnlySubjectKeys(): ReadonlySet<string> {
+    const activeProjects = driver
+      .all("select id, learning_paused from projects where deleted_at is null")
+      .map((row) =>
+        z.object({ id: z.string(), learning_paused: z.number() }).parse(row),
+      );
+    if (activeProjects.length === 0) {
+      return new Set<string>();
+    }
+    const items = driver
+      .all(
+        `select project_id, document_id, highlight_id, note_id
+         from project_items where deleted_at is null`,
+      )
+      .map((row) =>
+        z
+          .object({
+            project_id: z.string(),
+            document_id: z.string().nullable(),
+            highlight_id: z.string().nullable(),
+            note_id: z.string().nullable(),
+          })
+          .parse(row),
+      );
+    const activeHighlights = driver
+      .all("select id, document_id from highlights where deleted_at is null")
+      .map((row) =>
+        z
+          .object({ id: z.string(), document_id: z.string().nullable() })
+          .parse(row),
+      )
+      .map((row) => ({ id: row.id, documentId: row.document_id }));
+
+    const itemsByProject = new Map<string, ItemSubject[]>();
+    for (const item of items) {
+      const parsed = fromSubjectColumns({
+        documentId: item.document_id,
+        highlightId: item.highlight_id,
+        noteId: item.note_id,
+      });
+      if (!parsed.ok) continue;
+      const list = itemsByProject.get(item.project_id) ?? [];
+      list.push(parsed.value);
+      itemsByProject.set(item.project_id, list);
+    }
+
+    const countsBySubject = new Map<
+      string,
+      { paused: number; active: number }
+    >();
+    for (const project of activeProjects) {
+      const projItems = itemsByProject.get(project.id) ?? [];
+      const keys = new Set<string>();
+      for (const hl of resolveProjectHighlights({
+        items: projItems,
+        highlights: activeHighlights,
+      })) {
+        keys.add(`highlight:${hl.highlightId}`);
+      }
+      for (const item of projItems) {
+        if (item.kind === "note") {
+          keys.add(`note:${item.noteId}`);
+        }
+      }
+      for (const key of keys) {
+        const counts = countsBySubject.get(key) ?? { paused: 0, active: 0 };
+        if (project.learning_paused === 1) {
+          counts.paused += 1;
+        } else {
+          counts.active += 1;
+        }
+        countsBySubject.set(key, counts);
+      }
+    }
+
+    const pausedOnly = new Set<string>();
+    for (const [key, counts] of countsBySubject.entries()) {
+      if (counts.paused > 0 && counts.active === 0) {
+        pausedOnly.add(key);
+      }
+    }
+    return pausedOnly;
   }
 
   return {
@@ -2703,29 +2989,67 @@ export function createLocalSpaceStore(
         return [];
       }
       const suppressedCardIds = readSuppressedReviewCardIds();
+      const pausedOnlySubjectKeys = readPausedOnlySubjectKeys();
       const rows = driver
         .all(
           `select
-             rc.id, rc.highlight_id, rc.mode, rc.front, rc.back, rc.due_at, rc.reps,
-             coalesce(d.title, h.attributed_work, h.attributed_to) as document_title
+             rc.id, rc.highlight_id, rc.note_id, rc.mode, rc.front, rc.back,
+             rc.due_at, rc.stability, rc.difficulty, rc.elapsed_days,
+             rc.scheduled_days, rc.reps, rc.lapses, rc.state,
+             rc.last_review_at, rc.created_at,
+             coalesce(d.title, h.attributed_work, h.attributed_to, n.title) as document_title
            from recall_cards rc
-           left join highlights h on h.id = rc.highlight_id
-           left join documents d on d.id = h.document_id
+           left join highlights h on h.id = rc.highlight_id and h.deleted_at is null
+           left join documents d on d.id = h.document_id and d.deleted_at is null
+           left join notes n on n.id = rc.note_id and n.deleted_at is null
            where rc.deleted_at is null
              and rc.muted = 0
              and rc.due_at <= ?
-             and (d.id is null or d.brain_status = 'evergreen')
-           order by rc.due_at asc
-           limit ?`,
-          [nowIso, limit + suppressedCardIds.size],
+             and exists (
+               select 1 from learning_enrolments le
+               where le.deleted_at is null
+                 and le.status = 'active'
+                 and (
+                   (rc.highlight_id is not null and le.highlight_id = rc.highlight_id)
+                   or (rc.note_id is not null and le.note_id = rc.note_id)
+                 )
+             )
+           order by rc.due_at asc, rc.id asc`,
+          [nowIso],
         )
         .map((row) => LocalRecallCardRowSchema.parse(row));
-      if (suppressedCardIds.size === 0) {
-        return rows;
-      }
-      return rows
-        .filter((row) => !suppressedCardIds.has(row.id))
-        .slice(0, limit);
+      const eligible = rows.filter((row) => {
+        if (suppressedCardIds.has(row.id)) return false;
+        const subjectKey =
+          row.highlight_id !== null
+            ? `highlight:${row.highlight_id}`
+            : row.note_id !== null
+              ? `note:${row.note_id}`
+              : null;
+        if (subjectKey !== null && pausedOnlySubjectKeys.has(subjectKey)) {
+          return false;
+        }
+        return true;
+      });
+      return eligible.slice(0, limit);
+    },
+    listRecallCards() {
+      return driver
+        .all(
+          `select
+             rc.id, rc.highlight_id, rc.note_id, rc.mode, rc.front, rc.back,
+             rc.due_at, rc.stability, rc.difficulty, rc.elapsed_days,
+             rc.scheduled_days, rc.reps, rc.lapses, rc.state,
+             rc.last_review_at, rc.created_at,
+             coalesce(d.title, h.attributed_work, h.attributed_to, n.title) as document_title
+           from recall_cards rc
+           left join highlights h on h.id = rc.highlight_id and h.deleted_at is null
+           left join documents d on d.id = h.document_id and d.deleted_at is null
+           left join notes n on n.id = rc.note_id and n.deleted_at is null
+           where rc.deleted_at is null
+           order by rc.due_at asc, rc.id asc`,
+        )
+        .map((row) => LocalRecallCardRowSchema.parse(row));
     },
     listNotes() {
       return driver
@@ -2738,10 +3062,51 @@ export function createLocalSpaceStore(
     listProjects() {
       return driver
         .all(
-          `select id, name, description_markdown, status, sync_seq
+          `select id, name, description_markdown, status, learning_paused, sync_seq
            from projects where deleted_at is null order by updated_at desc`,
         )
         .map((row) => LocalProjectRowSchema.parse(row));
+    },
+    listLearningEnrolments(status) {
+      const rows =
+        status !== undefined
+          ? driver.all(
+              `select id, space_id, highlight_id, note_id, status, enrolled_at,
+                      sync_seq, sync_xid, updated_at
+               from learning_enrolments
+               where deleted_at is null and status = ?
+               order by updated_at desc, id asc`,
+              [status],
+            )
+          : driver.all(
+              `select id, space_id, highlight_id, note_id, status, enrolled_at,
+                      sync_seq, sync_xid, updated_at
+               from learning_enrolments
+               where deleted_at is null
+               order by updated_at desc, id asc`,
+            );
+      return rows.map((row) => LocalLearningEnrolmentRowSchema.parse(row));
+    },
+    listReviewEvents(cardId) {
+      const rows =
+        cardId !== undefined
+          ? driver.all(
+              `select id, space_id, client_event_id, mode, highlight_id, note_id,
+                      card_id, rating, surface, reviewed_at, client_reviewed_at,
+                      received_at, duration_ms, sync_seq, sync_xid, created_at
+               from review_events
+               where card_id = ?
+               order by reviewed_at asc, client_event_id asc`,
+              [cardId],
+            )
+          : driver.all(
+              `select id, space_id, client_event_id, mode, highlight_id, note_id,
+                      card_id, rating, surface, reviewed_at, client_reviewed_at,
+                      received_at, duration_ms, sync_seq, sync_xid, created_at
+               from review_events
+               order by reviewed_at desc, id desc`,
+            );
+      return rows.map((row) => LocalReviewEventRowSchema.parse(row));
     },
     listProjectItems(projectId) {
       const rows =
@@ -3257,6 +3622,8 @@ export function createLocalSpaceStore(
         driver.run("delete from projects");
         driver.run("delete from project_items");
         driver.run("delete from capture_events");
+        driver.run("delete from learning_enrolments");
+        driver.run("delete from review_events");
         driver.run("delete from sync_meta");
         driver.run("delete from sync_outbox");
         driver.run("delete from acknowledged_reviews");

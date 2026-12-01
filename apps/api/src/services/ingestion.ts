@@ -11,7 +11,6 @@ import {
   documents,
   documentSnapshots,
   highlights,
-  recallCards,
   sources,
 } from "@almetia/db";
 import {
@@ -189,7 +188,7 @@ export async function persistImportBatch(
   let documentsMatched = 0;
   let highlightsCreated = 0;
   let highlightsSkipped = 0;
-  let recallCardsCreated = 0;
+  const recallCardsCreated = 0;
   let notifiedFirstDocument = false;
 
   for (const doc of batch.documents) {
@@ -433,17 +432,6 @@ export async function persistImportBatch(
             ? [...embedding]
             : null,
       });
-
-      if (doc.brainStatus === "evergreen") {
-        await tx.insert(recallCards).values({
-          spaceId,
-          highlightId: hlRow.id,
-          mode: "passive_resurface",
-          front: hlRow.text,
-          back: hlRow.note,
-        });
-        recallCardsCreated += 1;
-      }
     }
   }
 
@@ -455,48 +443,4 @@ export async function persistImportBatch(
     highlightsSkipped,
     recallCardsCreated,
   };
-}
-
-export async function enrollDocumentHighlightsForRecall(
-  tx: AlmetiaDb,
-  spaceId: string,
-  documentId: string,
-): Promise<number> {
-  const docHighlights = await tx
-    .select({ id: highlights.id, text: highlights.text, note: highlights.note })
-    .from(highlights)
-    .where(
-      and(
-        eq(highlights.spaceId, spaceId),
-        eq(highlights.documentId, documentId),
-        isNull(highlights.deletedAt),
-      ),
-    );
-
-  let created = 0;
-  for (const hl of docHighlights) {
-    const existingCard = await tx
-      .select({ id: recallCards.id })
-      .from(recallCards)
-      .where(
-        and(
-          eq(recallCards.spaceId, spaceId),
-          eq(recallCards.highlightId, hl.id),
-          isNull(recallCards.deletedAt),
-        ),
-      )
-      .limit(1);
-    if (existingCard[0] !== undefined) continue;
-
-    await tx.insert(recallCards).values({
-      spaceId,
-      highlightId: hl.id,
-      mode: "passive_resurface",
-      front: hl.text,
-      back: hl.note,
-    });
-    created += 1;
-  }
-
-  return created;
 }

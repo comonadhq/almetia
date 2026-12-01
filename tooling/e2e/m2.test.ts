@@ -164,7 +164,37 @@ describe("Almetia M2 Mobile Offline End-to-End Journey", () => {
     expect(syncAfterReconnect.flushedCount).toBe(1);
     expect(mobileStore.listOutbox().length).toBe(0);
     expect(syncAfterReconnect.stats.highlightsCount).toBe(1);
-    expect(syncAfterReconnect.widgetProps).toEqual({
+    expect(syncAfterReconnect.widgetProps.kind).toBe("clear");
+
+    const syncedHighlights = mobileStore.listHighlights(documentId);
+    const createdHighlightId = syncedHighlights[0]?.id;
+    expect(createdHighlightId).toBeDefined();
+    if (createdHighlightId !== undefined) {
+      const cardResp = await apiApp.request("/v1/recall/cards", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${jwt}`,
+        },
+        body: JSON.stringify({
+          subject: { kind: "highlight", highlightId: createdHighlightId },
+          mode: "cloze",
+          front: "Metis adapts to shifting currents on every voyage.",
+        }),
+      });
+      expect(cardResp.status).toBe(200);
+    }
+
+    const syncAfterEnrol = await syncMobileSpace({
+      store: mobileStore,
+      spaceId,
+      apiBaseUrl: "http://api.local",
+      authToken: jwt,
+      limit: 5,
+      fetchFn: apiFetch,
+      nowIso: new Date(Date.now() + 60_000).toISOString(),
+    });
+    expect(syncAfterEnrol.widgetProps).toEqual({
       kind: "due",
       dueCount: 1,
       nextFront: "Metis adapts to shifting currents on every voyage.",

@@ -9,9 +9,10 @@ import {
   documents,
   documentSnapshots,
   highlights,
+  learningEnrolments,
   notes,
   recallCards,
-  reviewLogs,
+  reviewEvents,
   type SpaceDb,
   spaces,
   withSpaceTransaction,
@@ -673,6 +674,8 @@ describe("Almetia B02 pilot-m1 sync journey", () => {
       projects: 0,
       projectItems: 0,
       captureEvents: 0,
+      learningEnrolments: 0,
+      reviewEvents: 0,
       syncMeta: 0,
       syncOutbox: 0,
     });
@@ -718,6 +721,8 @@ describe("Almetia B02 pilot-m1 sync journey", () => {
       projects: 0,
       projectItems: 0,
       captureEvents: 0,
+      learningEnrolments: 0,
+      reviewEvents: 0,
       syncMeta: 1,
       syncOutbox: 0,
     });
@@ -772,6 +777,11 @@ describe("Almetia B02 pilot-m1 sync journey", () => {
           front: "Acknowledged reviews stay {{c1::hidden}} until pulled.",
           back: "hidden",
           dueAt: pastDue,
+        });
+        await tx.insert(learningEnrolments).values({
+          spaceId: spaceAId,
+          highlightId: hlId,
+          status: "active",
         });
       },
     );
@@ -940,9 +950,9 @@ describe("Almetia B02 pilot-m1 sync journey", () => {
         { userId: USER_A, role: "authenticated" },
         (tx) =>
           tx
-            .select({ id: reviewLogs.id })
-            .from(reviewLogs)
-            .where(eq(reviewLogs.cardId, cardId)),
+            .select({ id: reviewEvents.id })
+            .from(reviewEvents)
+            .where(eq(reviewEvents.cardId, cardId)),
       );
       expect(serverLogs.length).toBe(1);
     } finally {

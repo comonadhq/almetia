@@ -438,6 +438,7 @@
         "@almetia/desktop": "workspace:*",
         "@almetia/domain-ai": "workspace:*",
         "@almetia/domain-ingestion": "workspace:*",
+        "@almetia/domain-recall": "workspace:*",
         "@almetia/jobs": "workspace:*",
         "@almetia/mobile": "workspace:*",
         "@almetia/schemas": "workspace:*",
@@ -446,6 +447,7 @@
         "drizzle-orm": "catalog:",
         "effect": "catalog:",
         "jose": "catalog:",
+        "postgres": "catalog:",
         "zod": "catalog:",
       },
       "devDependencies": {
