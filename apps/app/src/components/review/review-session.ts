@@ -1,0 +1,303 @@
+import type { LearningSubject, ReviewEventInput } from "@almetia/schemas";
+import type {
+  DailyReviewPlan,
+  DailyReviewRecallItem,
+  DailyReviewRediscoverItem,
+  DailyReviewReflectItem,
+} from "@/lib/api";
+import {
+  type OfflineReviewEvent,
+  pruneDailyReviewPlan,
+} from "@/lib/offline-store";
+
+export type ReviewModeFilter = "all" | "rediscover" | "recall" | "reflect";
+
+export type ReviewSessionItem =
+  | {
+      readonly kind: "rediscover";
+      readonly key: string;
+      readonly item: DailyReviewRediscoverItem;
+    }
+  | {
+      readonly kind: "recall";
+      readonly key: string;
+      readonly item: DailyReviewRecallItem;
+    }
+  | {
+      readonly kind: "reflect";
+      readonly key: string;
+      readonly item: DailyReviewReflectItem;
+    };
+
+export interface ReviewSessionState {
+  readonly plan: DailyReviewPlan | null;
+  readonly modeFilter: ReviewModeFilter;
+  readonly completedKeys: readonly string[];
+  readonly skippedKeys: readonly string[];
+  readonly revealed: boolean;
+  readonly revealedKeys: readonly string[];
+  readonly completedCount: number;
+  readonly itemStartedAtMs: number;
+}
+
+export type ReviewAction =
+  | {
+      readonly type: "load";
+      readonly plan: DailyReviewPlan;
+      readonly modeFilter?: ReviewModeFilter | undefined;
+      readonly nowMs?: number | undefined;
+    }
+  | {
+      readonly type: "set_mode";
+      readonly mode: ReviewModeFilter;
+      readonly nowMs?: number | undefined;
+    }
+  | {
+      readonly type: "reveal_recall";
+    }
+  | {
+      readonly type: "complete_current";
+      readonly key: string;
+      readonly event: ReviewEventInput;
+      readonly nowMs?: number | undefined;
+    }
+  | {
+      readonly type: "skip_current";
+      readonly key: string;
+      readonly nowMs?: number | undefined;
+    }
+  | {
+      readonly type: "reset";
+      readonly nowMs?: number | undefined;
+    };
+
+export function learningSubjectKey(subject: LearningSubject): string {
+  switch (subject.kind) {
+    case "highlight":
+      return `highlight:${subject.highlightId}`;
+    case "note":
+      return `note:${subject.noteId}`;
+    default: {
+      const unhandled: never = subject;
+      return unhandled;
+    }
+  }
+}
+
+export function reviewItemKey(
+  item:
+    | { readonly kind: "rediscover"; readonly subject: LearningSubject }
+    | { readonly kind: "recall"; readonly cardId: string }
+    | { readonly kind: "reflect"; readonly subject: LearningSubject },
+): string {
+  switch (item.kind) {
+    case "rediscover":
+      return `rediscover:${learningSubjectKey(item.subject)}`;
+    case "recall":
+      return `recall:${item.cardId}`;
+    case "reflect":
+      return `reflect:${learningSubjectKey(item.subject)}`;
+    default: {
+      const unhandled: never = item;
+      return unhandled;
+    }
+  }
+}
+
+export function createInitialReviewSessionState(
+  nowMs: number = Date.now(),
+): ReviewSessionState {
+  return {
+    plan: null,
+    modeFilter: "all",
+    completedKeys: [],
+    skippedKeys: [],
+    revealed: false,
+    revealedKeys: [],
+    completedCount: 0,
+    itemStartedAtMs: nowMs,
+  };
+}
+
+export function applyQueuedEventsToPlan(
+  plan: DailyReviewPlan,
+  queuedEvents: readonly OfflineReviewEvent[],
+): DailyReviewPlan {
+  return pruneDailyReviewPlan(
+    plan,
+    queuedEvents
+      .filter((entry) => entry.status === "queued")
+      .map((entry) => entry.event),
+  );
+}
+
+export function buildReviewSessionItems(
+  plan: DailyReviewPlan | null,
+): readonly ReviewSessionItem[] {
+  if (plan === null) {
+    return [];
+  }
+  const items: ReviewSessionItem[] = [];
+  for (const item of plan.rediscover) {
+    items.push({
+      kind: "rediscover",
+      key: reviewItemKey({ kind: "rediscover", subject: item.subject }),
+      item,
+    });
+  }
+  for (const item of plan.recall) {
+    items.push({
+      kind: "recall",
+      key: reviewItemKey({ kind: "recall", cardId: item.cardId }),
+      item,
+    });
+  }
+  for (const item of plan.reflect) {
+    items.push({
+      kind: "reflect",
+      key: reviewItemKey({ kind: "reflect", subject: item.subject }),
+      item,
+    });
+  }
+  return items;
+}
+
+export function selectVisibleSessionItems(
+  state: ReviewSessionState,
+): readonly ReviewSessionItem[] {
+  const completed = new Set(state.completedKeys);
+  const skipped = new Set(state.skippedKeys);
+  return buildReviewSessionItems(state.plan).filter((entry) => {
+    if (completed.has(entry.key) || skipped.has(entry.key)) {
+      return false;
+    }
+    if (state.modeFilter !== "all" && entry.kind !== state.modeFilter) {
+      return false;
+    }
+    return true;
+  });
+}
+
+export function selectCurrentReviewItem(
+  state: ReviewSessionState,
+): ReviewSessionItem | null {
+  return selectVisibleSessionItems(state)[0] ?? null;
+}
+
+export function countRemainingByMode(state: ReviewSessionState): {
+  readonly all: number;
+  readonly rediscover: number;
+  readonly recall: number;
+  readonly reflect: number;
+} {
+  const completed = new Set(state.completedKeys);
+  const skipped = new Set(state.skippedKeys);
+  let rediscover = 0;
+  let recall = 0;
+  let reflect = 0;
+  for (const entry of buildReviewSessionItems(state.plan)) {
+    if (completed.has(entry.key) || skipped.has(entry.key)) {
+      continue;
+    }
+    switch (entry.kind) {
+      case "rediscover":
+        rediscover += 1;
+        break;
+      case "recall":
+        recall += 1;
+        break;
+      case "reflect":
+        reflect += 1;
+        break;
+      default: {
+        const unhandled: never = entry;
+        return unhandled;
+      }
+    }
+  }
+  return {
+    all: rediscover + recall + reflect,
+    rediscover,
+    recall,
+    reflect,
+  };
+}
+
+export function advanceReviewSession(
+  state: ReviewSessionState,
+  action: ReviewAction,
+): ReviewSessionState {
+  switch (action.type) {
+    case "load":
+      return {
+        plan: action.plan,
+        modeFilter: action.modeFilter ?? state.modeFilter,
+        completedKeys: [],
+        skippedKeys: [],
+        revealed: false,
+        revealedKeys: [],
+        completedCount: state.completedCount,
+        itemStartedAtMs: action.nowMs ?? Date.now(),
+      };
+    case "set_mode":
+      return {
+        ...state,
+        modeFilter: action.mode,
+        revealed: false,
+        itemStartedAtMs: action.nowMs ?? Date.now(),
+      };
+    case "reveal_recall": {
+      const current = selectCurrentReviewItem(state);
+      if (current === null || current.kind !== "recall") {
+        return state;
+      }
+      return {
+        ...state,
+        revealed: true,
+        revealedKeys: state.revealedKeys.includes(current.key)
+          ? state.revealedKeys
+          : [...state.revealedKeys, current.key],
+      };
+    }
+    case "complete_current": {
+      const wasRevealed =
+        state.revealed || state.revealedKeys.includes(action.key);
+      if (action.event.mode === "recall" && !wasRevealed) {
+        return state;
+      }
+      if (state.completedKeys.includes(action.key)) {
+        return state;
+      }
+      const completedCurrent =
+        selectCurrentReviewItem(state)?.key === action.key;
+      return {
+        ...state,
+        completedKeys: [...state.completedKeys, action.key],
+        revealed: completedCurrent ? false : state.revealed,
+        revealedKeys: state.revealedKeys.filter((key) => key !== action.key),
+        completedCount: state.completedCount + 1,
+        itemStartedAtMs: completedCurrent
+          ? (action.nowMs ?? Date.now())
+          : state.itemStartedAtMs,
+      };
+    }
+    case "skip_current": {
+      if (state.skippedKeys.includes(action.key)) {
+        return state;
+      }
+      return {
+        ...state,
+        skippedKeys: [...state.skippedKeys, action.key],
+        revealed: false,
+        revealedKeys: state.revealedKeys.filter((key) => key !== action.key),
+        itemStartedAtMs: action.nowMs ?? Date.now(),
+      };
+    }
+    case "reset":
+      return createInitialReviewSessionState(action.nowMs);
+    default: {
+      const unhandled: never = action;
+      return unhandled;
+    }
+  }
+}

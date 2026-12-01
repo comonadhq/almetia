@@ -1,6 +1,9 @@
 import {
   CLIENT_OP_ID_MAX_LENGTH,
   HighlightCreateSyncOpSchema,
+  LearningEnrolmentBulkPauseSyncOpSchema,
+  LearningEnrolmentSetSyncOpSchema,
+  LearningEnrolmentStatusSchema,
   SYNC_PUSH_MAX_BATCH_SIZE,
   SYNC_PUSH_OP_KINDS,
   type SyncPushOpKind,
@@ -597,6 +600,22 @@ const CreatedHighlightServerRecordSchema = z.object({
   updatedAt: z.string().optional(),
 });
 
+const AcknowledgedEnrolmentServerRecordSchema = z.object({
+  id: z.string().min(1).optional(),
+  highlightId: z.string().nullable().optional(),
+  noteId: z.string().nullable().optional(),
+  status: LearningEnrolmentStatusSchema.optional(),
+  enrolledAt: z.string().min(1).optional(),
+  syncSeq: z.number().int().nonnegative().optional(),
+  syncXid: z.number().int().nonnegative().optional(),
+  updatedAt: z.string().min(1).optional(),
+});
+
+const AcknowledgedBulkPauseServerRecordSchema = z.object({
+  status: LearningEnrolmentStatusSchema.optional(),
+  enrolmentIds: z.array(z.string().min(1)).optional(),
+});
+
 function finalizeSucceededOutboxItem(params: {
   readonly store: LocalSpaceStore;
   readonly item: OutboxItem;
@@ -654,6 +673,71 @@ function finalizeSucceededOutboxItem(params: {
         syncSeq: record?.syncSeq ?? 0,
         syncXid: record?.syncXid ?? 0,
         updatedAt: record?.updatedAt ?? params.nowIso,
+      });
+      return null;
+    }
+  }
+  if (params.op?.kind === "learning.enrolment.set") {
+    const parsedOp = LearningEnrolmentSetSyncOpSchema.safeParse(params.op);
+    if (parsedOp.success) {
+      const parsedRecord =
+        params.serverRecord !== undefined
+          ? AcknowledgedEnrolmentServerRecordSchema.safeParse(
+              params.serverRecord,
+            )
+          : null;
+      const record = parsedRecord?.success ? parsedRecord.data : undefined;
+      const highlightId =
+        record?.highlightId !== undefined
+          ? record.highlightId
+          : parsedOp.data.subject.kind === "highlight"
+            ? parsedOp.data.subject.highlightId
+            : null;
+      const noteId =
+        record?.noteId !== undefined
+          ? record.noteId
+          : parsedOp.data.subject.kind === "note"
+            ? parsedOp.data.subject.noteId
+            : null;
+      const resolvedEntityId =
+        record?.id ??
+        (params.entityId !== undefined && params.entityId.length > 0
+          ? params.entityId
+          : undefined);
+      params.store.acknowledgeLearningEnrolmentOutboxItem({
+        outboxId: params.item.id,
+        spaceId,
+        ...(resolvedEntityId !== undefined
+          ? { entityId: resolvedEntityId }
+          : {}),
+        highlightId,
+        noteId,
+        status: record?.status ?? parsedOp.data.status,
+        enrolledAt: record?.enrolledAt ?? params.nowIso,
+        syncSeq: record?.syncSeq ?? 0,
+        syncXid: record?.syncXid ?? 0,
+        updatedAt: record?.updatedAt ?? params.nowIso,
+      });
+      return null;
+    }
+  }
+  if (params.op?.kind === "learning.enrolment.bulk_pause") {
+    const parsedOp = LearningEnrolmentBulkPauseSyncOpSchema.safeParse(
+      params.op,
+    );
+    if (parsedOp.success) {
+      const parsedRecord =
+        params.serverRecord !== undefined
+          ? AcknowledgedBulkPauseServerRecordSchema.safeParse(
+              params.serverRecord,
+            )
+          : null;
+      const record = parsedRecord?.success ? parsedRecord.data : undefined;
+      params.store.acknowledgeBulkPauseEnrolmentsOutboxItem({
+        outboxId: params.item.id,
+        enrolmentIds: record?.enrolmentIds ?? [],
+        status: record?.status ?? parsedOp.data.status,
+        updatedAt: params.nowIso,
       });
       return null;
     }

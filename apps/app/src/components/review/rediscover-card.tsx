@@ -1,0 +1,101 @@
+"use client";
+
+import {
+  Badge,
+  Button,
+  Card,
+  CardContent,
+  CardHeader,
+  CardTitle,
+} from "@almetia/ui";
+import { ArrowRight, BookOpen, SkipForward } from "lucide-react";
+import type { DailyReviewRediscoverItem } from "@/lib/api";
+
+export function RediscoverCard({
+  item,
+  remaining,
+  submitting,
+  onContinue,
+  onSkip,
+}: {
+  readonly item: DailyReviewRediscoverItem;
+  readonly remaining: number;
+  readonly submitting: boolean;
+  readonly onContinue: () => void;
+  readonly onSkip: () => void;
+}) {
+  const sourceLabel =
+    item.title !== null && item.title.length > 0
+      ? item.author !== null && item.author.length > 0
+        ? `${item.title} · ${item.author}`
+        : item.title
+      : item.subject.kind === "note"
+        ? "Evergreen Note"
+        : "Standalone Highlight";
+
+  return (
+    <Card className="mx-auto w-full max-w-2xl">
+      <CardHeader>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <Badge variant="evergreen">
+            <BookOpen className="size-3" aria-hidden="true" />
+            <span>Rediscover</span>
+          </Badge>
+          <span className="text-xs text-muted-foreground">
+            {remaining} remaining in session
+          </span>
+        </div>
+        <CardTitle className="mt-2 text-sm font-medium text-muted-foreground">
+          {sourceLabel}
+        </CardTitle>
+      </CardHeader>
+
+      <CardContent className="flex flex-col gap-5">
+        <blockquote className="rounded-material-base bg-background p-6 font-serif text-xl leading-relaxed text-foreground">
+          {item.text}
+        </blockquote>
+
+        {item.note !== null && item.note.trim().length > 0 ? (
+          <div className="rounded-material-base bg-gray-alpha-100 p-4 text-sm text-muted-foreground">
+            <p className="font-medium text-foreground">Your note</p>
+            <p className="mt-1">{item.note}</p>
+          </div>
+        ) : null}
+
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+          <p className="text-xs text-muted-foreground">
+            Low-pressure revisit. Continuing records a Rediscover touch without
+            changing FSRS schedules.
+          </p>
+          <div className="flex items-center gap-2">
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              disabled={submitting}
+              onClick={onSkip}
+            >
+              <SkipForward className="size-3.5" aria-hidden="true" />
+              <span>Skip</span>
+            </Button>
+            <Button
+              type="button"
+              variant="evergreen"
+              disabled={submitting}
+              onClick={onContinue}
+            >
+              <span>Continue</span>
+              <ArrowRight className="size-4" aria-hidden="true" />
+              <kbd
+                aria-hidden="true"
+                className="ml-1 rounded-sm border-0 bg-current/10 px-1.5 py-0.5 font-mono text-[10px]"
+              >
+                Space
+              </kbd>
+            </Button>
+          </div>
+        </div>
+      </CardContent>
+    </Card>
+  );
+}

@@ -7,6 +7,8 @@ import {
   type CaptureEventState,
   CaptureEventSummarySchema,
   type CaptureProvider,
+  type ClientEventId,
+  ClientEventIdSchema,
   type GhostreaderResponse,
   GhostreaderResponseSchema,
   type HighlightAnchor,
@@ -17,6 +19,12 @@ import {
   HighlightProvenanceSchema,
   type ItemSubject,
   type KnowledgeEntityType,
+  type LearningBulkPauseProjectInput,
+  type LearningEnrolmentStatus,
+  LearningEnrolmentStatusSchema,
+  type LearningListEnrolmentsInput,
+  type LearningSetEnrolmentInput,
+  LearningSubjectSchema,
   type NoteBacklinkDto,
   NoteBacklinkDtoSchema,
   type NoteLinkInput,
@@ -26,6 +34,10 @@ import {
   ProjectIdSchema,
   type ProjectStatus,
   ProjectStatusSchema,
+  RecallModeSchema,
+  type ReviewEventInput,
+  type ReviewEventOutcome,
+  ReviewEventOutcomeSchema,
   type ReviewRating,
   SYNC_PUSH_OP_KINDS,
   type SyncPushOpInput,
@@ -163,6 +175,7 @@ export const ProjectSummarySchema = z.object({
   name: z.string(),
   descriptionMarkdown: z.string(),
   status: ProjectStatusSchema,
+  learningPaused: z.boolean().optional().default(false),
   documentCount: z.number().int().nonnegative(),
   highlightCount: z.number().int().nonnegative(),
   noteCount: z.number().int().nonnegative(),
@@ -505,6 +518,11 @@ const KoboImportInputSchema = z.strictObject({
 
 export type FetchFn = (input: string, init?: RequestInit) => Promise<Response>;
 
+export interface BrowserAuthSessionSnapshot {
+  readonly accessToken: string | null;
+  readonly userId: string | null;
+}
+
 export interface AlmetiaApiClient {
   readonly baseUrl: string;
   readonly token: string;
@@ -512,18 +530,48 @@ export interface AlmetiaApiClient {
   readonly trpc: AlmetiaTrpcClient;
 }
 
-async function resolveBearerToken(token: string): Promise<string> {
-  if (token.length > 0) {
-    return token;
+async function resolveBearerToken(params: {
+  readonly token: string;
+  readonly expectedOwnerId?: string | null | undefined;
+  readonly readBrowserSession?:
+    (() => Promise<BrowserAuthSessionSnapshot | null>) | undefined;
+}): Promise<string> {
+  if (params.token.length > 0 && params.readBrowserSession === undefined) {
+    return params.token;
   }
-  if (typeof window === "undefined" || readSupabasePublicEnv() === null) {
-    return "";
+  let session: BrowserAuthSessionSnapshot | null = null;
+  if (params.readBrowserSession !== undefined) {
+    session = await params.readBrowserSession();
+  } else if (
+    typeof window !== "undefined" &&
+    readSupabasePublicEnv() !== null
+  ) {
+    const supabase = createBrowserSupabaseClient();
+    const {
+      data: { session: browserSession },
+    } = await supabase.auth.getSession();
+    session = {
+      accessToken: browserSession?.access_token ?? null,
+      userId: browserSession?.user.id ?? null,
+    };
   }
-  const supabase = createBrowserSupabaseClient();
-  const {
-    data: { session },
-  } = await supabase.auth.getSession();
-  return session?.access_token ?? "";
+  if (
+    session !== null &&
+    params.expectedOwnerId !== undefined &&
+    params.expectedOwnerId !== null &&
+    params.expectedOwnerId.length > 0 &&
+    session.userId !== params.expectedOwnerId
+  ) {
+    throw new ApiClientError(
+      401,
+      "Authenticated account changed before this request completed.",
+      { reason: "owner_changed" },
+    );
+  }
+  if (params.token.length > 0) {
+    return params.token;
+  }
+  return session?.accessToken ?? "";
 }
 
 function requestInputToUrl(input: URL | RequestInfo): string {
@@ -575,6 +623,9 @@ function normalizeRequestInit(
 export function createApiClient(options?: {
   readonly baseUrl?: string;
   readonly token?: string;
+  readonly expectedOwnerId?: string | null | undefined;
+  readonly readBrowserSession?:
+    (() => Promise<BrowserAuthSessionSnapshot | null>) | undefined;
   readonly fetchFn?: FetchFn;
 }): AlmetiaApiClient {
   const baseUrl = (options?.baseUrl ?? DEFAULT_API_BASE_URL).replace(/\/$/, "");
@@ -588,7 +639,11 @@ export function createApiClient(options?: {
         url: `${baseUrl}/trpc`,
         transformer: superjson,
         headers: async () => {
-          const bearer = await resolveBearerToken(token);
+          const bearer = await resolveBearerToken({
+            token,
+            expectedOwnerId: options?.expectedOwnerId,
+            readBrowserSession: options?.readBrowserSession,
+          });
           if (bearer.length === 0) {
             return {};
           }
@@ -664,12 +719,17 @@ export function mapTrpcError(error: unknown): ApiClientError {
     }
     const parsedData = TrpcErrorDataSchema.safeParse(error.data);
     const parsedMeta = TrpcErrorMetaSchema.safeParse(error.meta);
+    const hasHttpStatus =
+      (parsedData.success && parsedData.data.httpStatus !== undefined) ||
+      (parsedMeta.success && parsedMeta.data.response !== undefined);
     const status =
       parsedData.success && parsedData.data.httpStatus !== undefined
         ? parsedData.data.httpStatus
         : parsedMeta.success && parsedMeta.data.response !== undefined
           ? parsedMeta.data.response.status
-          : 500;
+          : !hasHttpStatus && error.cause instanceof TypeError
+            ? 0
+            : 500;
     const message =
       error.message.length > 0 ? error.message : `HTTP ${String(status)}`;
     const reason = parsedData.success ? parsedData.data.reason : undefined;
@@ -681,10 +741,23 @@ export function mapTrpcError(error: unknown): ApiClientError {
       existingHighlightId,
     });
   }
+  if (error instanceof TypeError) {
+    return new ApiClientError(0, error.message);
+  }
   if (error instanceof Error) {
     return new ApiClientError(500, error.message);
   }
   return new ApiClientError(500, "API request failed");
+}
+
+export function isOfflineNetworkFailure(error: unknown): boolean {
+  if (typeof navigator !== "undefined" && navigator.onLine === false) {
+    return true;
+  }
+  if (error instanceof ApiClientError) {
+    return error.status === 0 || error.status >= 502;
+  }
+  return error instanceof TypeError;
 }
 
 async function runTrpc<T>(
@@ -1596,5 +1669,323 @@ export function discardCapture(
   return runTrpc(
     () => client.trpc.captures.discard.mutate({ id }),
     CaptureDiscardResponseSchema,
+  );
+}
+
+export const LearningEnrolmentSchema = z.object({
+  id: z.string(),
+  spaceId: z.string(),
+  highlightId: z.string().nullable(),
+  noteId: z.string().nullable(),
+  status: LearningEnrolmentStatusSchema,
+  enrolledAt: z.string(),
+  syncSeq: z.number().int().nonnegative(),
+  syncXid: z.number().int().nonnegative(),
+  updatedAt: z.string(),
+});
+export type LearningEnrolment = z.infer<typeof LearningEnrolmentSchema>;
+
+export const LearningEnrolmentMutationResponseSchema = z.object({
+  enrolment: LearningEnrolmentSchema,
+});
+export type LearningEnrolmentMutationResponse = z.infer<
+  typeof LearningEnrolmentMutationResponseSchema
+>;
+
+export const LearningEnrolmentListResponseSchema = z.object({
+  enrolments: z.array(LearningEnrolmentSchema),
+});
+export type LearningEnrolmentListResponse = z.infer<
+  typeof LearningEnrolmentListResponseSchema
+>;
+
+export const LearningBulkPauseResultSchema = z.object({
+  projectId: z.string(),
+  status: LearningEnrolmentStatusSchema,
+  updatedCount: z.number().int().nonnegative(),
+  enrolmentIds: z.array(z.string()),
+});
+export type LearningBulkPauseResult = z.infer<
+  typeof LearningBulkPauseResultSchema
+>;
+
+export const DailyReviewRecallItemSchema = z.object({
+  cardId: z.string(),
+  subject: LearningSubjectSchema,
+  mode: RecallModeSchema,
+  front: z.string(),
+  back: z.string().nullable(),
+  dueAt: z.string(),
+  stability: z.number(),
+  difficulty: z.number(),
+  elapsedDays: z.number().int().nonnegative(),
+  scheduledDays: z.number().int().nonnegative(),
+  reps: z.number().int().nonnegative(),
+  lapses: z.number().int().nonnegative(),
+  state: z.number().int().min(0).max(3),
+  lastReviewAt: z.string().nullable(),
+  documentId: z.string().nullable(),
+  documentTitle: z.string().nullable(),
+  documentAuthor: z.string().nullable(),
+  noteTitle: z.string().nullable(),
+});
+export type DailyReviewRecallItem = z.infer<typeof DailyReviewRecallItemSchema>;
+
+export const DailyReviewRediscoverItemSchema = z.object({
+  subject: LearningSubjectSchema,
+  text: z.string(),
+  note: z.string().nullable(),
+  title: z.string().nullable(),
+  author: z.string().nullable(),
+  documentId: z.string().nullable(),
+  isFavorite: z.boolean(),
+  lastSeenAt: z.string().nullable(),
+  createdAt: z.string(),
+});
+export type DailyReviewRediscoverItem = z.infer<
+  typeof DailyReviewRediscoverItemSchema
+>;
+
+export const DailyReviewReflectItemSchema = z.object({
+  subject: LearningSubjectSchema,
+  text: z.string(),
+  note: z.string().nullable(),
+  title: z.string().nullable(),
+  author: z.string().nullable(),
+  documentId: z.string().nullable(),
+  lastReflectedAt: z.string().nullable(),
+  createdAt: z.string(),
+});
+export type DailyReviewReflectItem = z.infer<
+  typeof DailyReviewReflectItemSchema
+>;
+
+export const DailyReviewPlanSchema = z.object({
+  projectId: z.string().nullable(),
+  projectPaused: z.boolean(),
+  seed: z.number().int(),
+  totalDueRecall: z.number().int().nonnegative(),
+  recall: z.array(DailyReviewRecallItemSchema),
+  rediscover: z.array(DailyReviewRediscoverItemSchema),
+  reflect: z.array(DailyReviewReflectItemSchema),
+});
+export type DailyReviewPlan = z.infer<typeof DailyReviewPlanSchema>;
+
+export const RecordReviewEventsResponseSchema = z.object({
+  outcomes: z.array(ReviewEventOutcomeSchema),
+});
+export type RecordReviewEventsResponse = z.infer<
+  typeof RecordReviewEventsResponseSchema
+>;
+
+export function createClientEventId(): ClientEventId {
+  return ClientEventIdSchema.parse(globalThis.crypto.randomUUID());
+}
+
+export function getDailyReview(
+  client: AlmetiaApiClient,
+  input?: {
+    readonly projectId?: string | undefined;
+    readonly recallLimit?: number | undefined;
+    readonly rediscoverLimit?: number | undefined;
+    readonly reflectLimit?: number | undefined;
+    readonly seed?: number | undefined;
+  },
+): Promise<DailyReviewPlan> {
+  return runTrpc(
+    () =>
+      client.trpc.review.daily.query({
+        ...(input?.projectId !== undefined
+          ? { projectId: input.projectId }
+          : {}),
+        recallLimit: input?.recallLimit ?? 10,
+        rediscoverLimit: input?.rediscoverLimit ?? 10,
+        reflectLimit: input?.reflectLimit ?? 3,
+        ...(input?.seed !== undefined ? { seed: input.seed } : {}),
+      }),
+    DailyReviewPlanSchema,
+  );
+}
+
+export function recordReviewEvents(
+  client: AlmetiaApiClient,
+  events: readonly ReviewEventInput[],
+): Promise<RecordReviewEventsResponse> {
+  return runTrpc(
+    () => client.trpc.review.recordEvents.mutate({ events: [...events] }),
+    RecordReviewEventsResponseSchema,
+  );
+}
+
+export function assertReviewEventAccepted(
+  response: RecordReviewEventsResponse,
+  clientEventId: ClientEventId,
+): ReviewEventOutcome {
+  const outcome = response.outcomes.find(
+    (entry) => entry.clientEventId === clientEventId,
+  );
+  if (outcome === undefined) {
+    throw new ApiClientError(
+      500,
+      "Server returned no outcome for the review event.",
+    );
+  }
+  switch (outcome.status) {
+    case "recorded":
+    case "duplicate":
+      return outcome;
+    case "conflict":
+      throw new ApiClientError(409, outcome.message);
+    case "rejected":
+      throw new ApiClientError(409, outcome.message, {
+        reason: outcome.reason,
+      });
+    default: {
+      const unhandled: never = outcome;
+      return unhandled;
+    }
+  }
+}
+
+export function setLearningEnrolment(
+  client: AlmetiaApiClient,
+  input: LearningSetEnrolmentInput,
+): Promise<LearningEnrolmentMutationResponse> {
+  return runTrpc(
+    () => client.trpc.learning.setEnrolment.mutate(input),
+    LearningEnrolmentMutationResponseSchema,
+  );
+}
+
+export function listLearningEnrolments(
+  client: AlmetiaApiClient,
+  input?: {
+    readonly status?: LearningEnrolmentStatus | undefined;
+    readonly projectId?: string | undefined;
+    readonly highlightIds?: readonly string[] | undefined;
+    readonly noteIds?: readonly string[] | undefined;
+    readonly limit?: number | undefined;
+  },
+): Promise<LearningEnrolmentListResponse> {
+  const payload: LearningListEnrolmentsInput = {
+    ...(input?.status !== undefined ? { status: input.status } : {}),
+    ...(input?.projectId !== undefined ? { projectId: input.projectId } : {}),
+    ...(input?.highlightIds !== undefined
+      ? { highlightIds: [...input.highlightIds] }
+      : {}),
+    ...(input?.noteIds !== undefined ? { noteIds: [...input.noteIds] } : {}),
+    limit: input?.limit ?? 200,
+  };
+  return runTrpc(
+    () => client.trpc.learning.listEnrolments.query(payload),
+    LearningEnrolmentListResponseSchema,
+  );
+}
+
+const LEARNING_ENROLMENT_SUBJECT_CHUNK_SIZE = 100;
+
+export async function listLearningEnrolmentsForSubjects(
+  client: AlmetiaApiClient,
+  input: {
+    readonly status?: LearningEnrolmentStatus | undefined;
+    readonly projectId?: string | undefined;
+    readonly highlightIds?: readonly string[] | undefined;
+    readonly noteIds?: readonly string[] | undefined;
+  },
+): Promise<LearningEnrolmentListResponse> {
+  const uniqueHighlightIds = Array.from(new Set(input.highlightIds ?? []));
+  const uniqueNoteIds = Array.from(new Set(input.noteIds ?? []));
+  if (uniqueHighlightIds.length === 0 && uniqueNoteIds.length === 0) {
+    return { enrolments: [] };
+  }
+
+  const chunks: {
+    readonly highlightIds?: readonly string[];
+    readonly noteIds?: readonly string[];
+  }[] = [];
+
+  for (
+    let i = 0;
+    i < uniqueHighlightIds.length;
+    i += LEARNING_ENROLMENT_SUBJECT_CHUNK_SIZE
+  ) {
+    chunks.push({
+      highlightIds: uniqueHighlightIds.slice(
+        i,
+        i + LEARNING_ENROLMENT_SUBJECT_CHUNK_SIZE,
+      ),
+    });
+  }
+  for (
+    let i = 0;
+    i < uniqueNoteIds.length;
+    i += LEARNING_ENROLMENT_SUBJECT_CHUNK_SIZE
+  ) {
+    const slice = uniqueNoteIds.slice(
+      i,
+      i + LEARNING_ENROLMENT_SUBJECT_CHUNK_SIZE,
+    );
+    const last = chunks[chunks.length - 1];
+    if (
+      last !== undefined &&
+      last.noteIds === undefined &&
+      (last.highlightIds?.length ?? 0) + slice.length <=
+        LEARNING_ENROLMENT_SUBJECT_CHUNK_SIZE
+    ) {
+      chunks[chunks.length - 1] = {
+        ...last,
+        noteIds: slice,
+      };
+    } else {
+      chunks.push({ noteIds: slice });
+    }
+  }
+
+  const responses = await Promise.all(
+    chunks.map((chunk) =>
+      listLearningEnrolments(client, {
+        ...(input.status !== undefined ? { status: input.status } : {}),
+        ...(input.projectId !== undefined
+          ? { projectId: input.projectId }
+          : {}),
+        ...(chunk.highlightIds !== undefined
+          ? { highlightIds: chunk.highlightIds }
+          : {}),
+        ...(chunk.noteIds !== undefined ? { noteIds: chunk.noteIds } : {}),
+        limit: 200,
+      }),
+    ),
+  );
+
+  return {
+    enrolments: responses.flatMap((res) => res.enrolments),
+  };
+}
+
+export function bulkPauseProjectLearning(
+  client: AlmetiaApiClient,
+  input: LearningBulkPauseProjectInput,
+): Promise<LearningBulkPauseResult> {
+  return runTrpc(
+    () => client.trpc.learning.bulkPauseProject.mutate(input),
+    LearningBulkPauseResultSchema,
+  );
+}
+
+export function setProjectLearningPaused(
+  client: AlmetiaApiClient,
+  input: {
+    readonly projectId: string;
+    readonly learningPaused: boolean;
+  },
+): Promise<ProjectMutationResponse> {
+  const projectId = ProjectIdSchema.parse(input.projectId);
+  return runTrpc(
+    () =>
+      client.trpc.projects.setLearningPaused.mutate({
+        projectId,
+        learningPaused: input.learningPaused,
+      }),
+    ProjectMutationResponseSchema,
   );
 }

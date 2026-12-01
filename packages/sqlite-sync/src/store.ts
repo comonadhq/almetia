@@ -198,6 +198,7 @@ const LocalRecallCardRowSchema = z.object({
   lapses: z.number(),
   state: z.number(),
   last_review_at: z.string().nullable(),
+  muted: z.number(),
   created_at: z.string(),
   document_title: z.string().nullable(),
 });
@@ -658,6 +659,26 @@ export interface AcknowledgeCreatedHighlightOutboxItemParams {
   readonly updatedAt: string;
 }
 
+export interface AcknowledgeLearningEnrolmentOutboxItemParams {
+  readonly outboxId: string;
+  readonly spaceId: string;
+  readonly entityId?: string | undefined;
+  readonly highlightId: string | null;
+  readonly noteId: string | null;
+  readonly status: "active" | "paused";
+  readonly enrolledAt: string;
+  readonly syncSeq: number;
+  readonly syncXid: number;
+  readonly updatedAt: string;
+}
+
+export interface AcknowledgeBulkPauseEnrolmentsOutboxItemParams {
+  readonly outboxId: string;
+  readonly enrolmentIds: readonly string[];
+  readonly status: "active" | "paused";
+  readonly updatedAt: string;
+}
+
 export interface LocalSpaceStore {
   readonly initSchema: () => void;
   readonly getCursor: () => number;
@@ -722,6 +743,7 @@ export interface LocalSpaceStore {
   readonly listReviewEvents: (
     cardId?: string,
   ) => readonly LocalReviewEventRow[];
+  readonly listAcknowledgedReviewCardIds: () => ReadonlySet<string>;
   readonly recordReview: (input: LocalReviewInput) => RecordedReview;
   readonly enqueueSyncOp: (
     op: SyncPushOpInput,
@@ -767,6 +789,12 @@ export interface LocalSpaceStore {
   ) => AcknowledgedEntityRevision | null;
   readonly acknowledgeCreatedHighlightOutboxItem: (
     params: AcknowledgeCreatedHighlightOutboxItemParams,
+  ) => void;
+  readonly acknowledgeLearningEnrolmentOutboxItem: (
+    params: AcknowledgeLearningEnrolmentOutboxItemParams,
+  ) => void;
+  readonly acknowledgeBulkPauseEnrolmentsOutboxItem: (
+    params: AcknowledgeBulkPauseEnrolmentsOutboxItemParams,
   ) => void;
   readonly listAcknowledgedEntityRevisions: (
     spaceId?: string,
@@ -2893,6 +2921,19 @@ export function createLocalSpaceStore(
 
       for (const enrolment of payload.learningEnrolments) {
         observedSpaceId ??= enrolment.spaceId;
+        if (enrolment.highlightId !== null) {
+          driver.run(
+            `delete from learning_enrolments
+             where highlight_id = ? and id <> ? and sync_xid = 0 and sync_seq = 0`,
+            [enrolment.highlightId, enrolment.id],
+          );
+        } else if (enrolment.noteId !== null) {
+          driver.run(
+            `delete from learning_enrolments
+             where note_id = ? and id <> ? and sync_xid = 0 and sync_seq = 0`,
+            [enrolment.noteId, enrolment.id],
+          );
+        }
         driver.run(
           `insert into learning_enrolments (
             id, space_id, highlight_id, note_id, status, enrolled_at,
@@ -2974,6 +3015,27 @@ export function createLocalSpaceStore(
     });
   }
 
+  function readAcknowledgedReviewCardIds(): ReadonlySet<string> {
+    const activeSpaceId = getActiveSpaceId();
+    const ackRows =
+      activeSpaceId !== null
+        ? driver.all(
+            `select card_id
+             from acknowledged_reviews
+             where space_id = ? or space_id = ''`,
+            [activeSpaceId],
+          )
+        : driver.all("select card_id from acknowledged_reviews");
+    const cardIds = new Set<string>();
+    for (const row of ackRows) {
+      const parsedRow = CardIdRowSchema.safeParse(row);
+      if (parsedRow.success) {
+        cardIds.add(parsedRow.data.card_id);
+      }
+    }
+    return cardIds;
+  }
+
   function readSuppressedReviewCardIds(): ReadonlySet<string> {
     const activeSpaceId = getActiveSpaceId();
     const rows =
@@ -3011,20 +3073,8 @@ export function createLocalSpaceStore(
         }
       } catch {}
     }
-    const ackRows =
-      activeSpaceId !== null
-        ? driver.all(
-            `select card_id
-             from acknowledged_reviews
-             where space_id = ? or space_id = ''`,
-            [activeSpaceId],
-          )
-        : driver.all("select card_id from acknowledged_reviews");
-    for (const row of ackRows) {
-      const parsedRow = CardIdRowSchema.safeParse(row);
-      if (parsedRow.success) {
-        cardIds.add(parsedRow.data.card_id);
-      }
+    for (const cardId of readAcknowledgedReviewCardIds()) {
+      cardIds.add(cardId);
     }
     return cardIds;
   }
@@ -3238,7 +3288,7 @@ export function createLocalSpaceStore(
              rc.id, rc.highlight_id, rc.note_id, rc.mode, rc.front, rc.back,
              rc.due_at, rc.stability, rc.difficulty, rc.elapsed_days,
              rc.scheduled_days, rc.reps, rc.lapses, rc.state,
-             rc.last_review_at, rc.created_at,
+             rc.last_review_at, rc.muted, rc.created_at,
              coalesce(d.title, h.attributed_work, h.attributed_to, n.title) as document_title
            from recall_cards rc
            left join highlights h on h.id = rc.highlight_id and h.deleted_at is null
@@ -3288,7 +3338,7 @@ export function createLocalSpaceStore(
              rc.id, rc.highlight_id, rc.note_id, rc.mode, rc.front, rc.back,
              rc.due_at, rc.stability, rc.difficulty, rc.elapsed_days,
              rc.scheduled_days, rc.reps, rc.lapses, rc.state,
-             rc.last_review_at, rc.created_at,
+             rc.last_review_at, rc.muted, rc.created_at,
              coalesce(d.title, h.attributed_work, h.attributed_to, n.title) as document_title
            from recall_cards rc
            left join highlights h on h.id = rc.highlight_id and h.deleted_at is null
@@ -3586,6 +3636,9 @@ export function createLocalSpaceStore(
                order by reviewed_at desc, id desc`,
             );
       return rows.map((row) => LocalReviewEventRowSchema.parse(row));
+    },
+    listAcknowledgedReviewCardIds() {
+      return readAcknowledgedReviewCardIds();
     },
     listProjectItems(projectId) {
       const rows =
@@ -4083,6 +4136,146 @@ export function createLocalSpaceStore(
             params.updatedAt,
           ],
         );
+        driver.run("delete from sync_outbox where id = ?", [params.outboxId]);
+      });
+    },
+    acknowledgeLearningEnrolmentOutboxItem(params) {
+      driver.transaction(() => {
+        const existingRows =
+          params.highlightId !== null
+            ? driver.all(
+                `select id, sync_xid, sync_seq
+                 from learning_enrolments
+                 where highlight_id = ? and deleted_at is null
+                 limit 1`,
+                [params.highlightId],
+              )
+            : params.noteId !== null
+              ? driver.all(
+                  `select id, sync_xid, sync_seq
+                   from learning_enrolments
+                   where note_id = ? and deleted_at is null
+                   limit 1`,
+                  [params.noteId],
+                )
+              : [];
+        const existingFirst = existingRows[0];
+        const existing =
+          existingFirst !== undefined
+            ? z
+                .object({
+                  id: z.string(),
+                  sync_xid: z.number(),
+                  sync_seq: z.number(),
+                })
+                .safeParse(existingFirst)
+            : null;
+        const hasRevision = params.syncXid > 0 || params.syncSeq > 0;
+        const resolvedId =
+          params.entityId ?? existing?.data?.id ?? params.outboxId;
+
+        if (existing?.success) {
+          const isNewerOrEqual =
+            !hasRevision ||
+            params.syncXid > existing.data.sync_xid ||
+            (params.syncXid === existing.data.sync_xid &&
+              params.syncSeq >= existing.data.sync_seq);
+          if (isNewerOrEqual) {
+            if (
+              existing.data.id !== resolvedId &&
+              params.entityId !== undefined
+            ) {
+              driver.run("delete from learning_enrolments where id = ?", [
+                existing.data.id,
+              ]);
+              driver.run(
+                `insert into learning_enrolments (
+                   id, space_id, highlight_id, note_id, status, enrolled_at,
+                   sync_seq, sync_xid, updated_at, deleted_at
+                 ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, null)
+                 on conflict(id) do update set
+                   status = excluded.status,
+                   enrolled_at = excluded.enrolled_at,
+                   sync_seq = excluded.sync_seq,
+                   sync_xid = excluded.sync_xid,
+                   updated_at = excluded.updated_at,
+                   deleted_at = null`,
+                [
+                  resolvedId,
+                  params.spaceId,
+                  params.highlightId,
+                  params.noteId,
+                  params.status,
+                  params.enrolledAt,
+                  hasRevision ? params.syncSeq : existing.data.sync_seq,
+                  hasRevision ? params.syncXid : existing.data.sync_xid,
+                  params.updatedAt,
+                ],
+              );
+            } else {
+              driver.run(
+                `update learning_enrolments
+                 set status = ?,
+                     enrolled_at = ?,
+                     sync_seq = ?,
+                     sync_xid = ?,
+                     updated_at = ?,
+                     deleted_at = null
+                 where id = ?`,
+                [
+                  params.status,
+                  params.enrolledAt,
+                  hasRevision ? params.syncSeq : existing.data.sync_seq,
+                  hasRevision ? params.syncXid : existing.data.sync_xid,
+                  params.updatedAt,
+                  existing.data.id,
+                ],
+              );
+            }
+          }
+        } else {
+          driver.run(
+            `insert into learning_enrolments (
+               id, space_id, highlight_id, note_id, status, enrolled_at,
+               sync_seq, sync_xid, updated_at, deleted_at
+             ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, null)
+             on conflict(id) do update set
+               highlight_id = excluded.highlight_id,
+               note_id = excluded.note_id,
+               status = excluded.status,
+               enrolled_at = excluded.enrolled_at,
+               sync_seq = excluded.sync_seq,
+               sync_xid = excluded.sync_xid,
+               updated_at = excluded.updated_at,
+               deleted_at = null
+             where excluded.sync_xid > learning_enrolments.sync_xid
+                or (excluded.sync_xid = learning_enrolments.sync_xid and excluded.sync_seq >= learning_enrolments.sync_seq)`,
+            [
+              resolvedId,
+              params.spaceId,
+              params.highlightId,
+              params.noteId,
+              params.status,
+              params.enrolledAt,
+              params.syncSeq,
+              params.syncXid,
+              params.updatedAt,
+            ],
+          );
+        }
+        driver.run("delete from sync_outbox where id = ?", [params.outboxId]);
+      });
+    },
+    acknowledgeBulkPauseEnrolmentsOutboxItem(params) {
+      driver.transaction(() => {
+        for (const enrolmentId of params.enrolmentIds) {
+          driver.run(
+            `update learning_enrolments
+             set status = ?, updated_at = ?
+             where id = ? and deleted_at is null`,
+            [params.status, params.updatedAt, enrolmentId],
+          );
+        }
         driver.run("delete from sync_outbox where id = ?", [params.outboxId]);
       });
     },

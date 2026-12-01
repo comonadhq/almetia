@@ -161,6 +161,7 @@
       "name": "@almetia/mobile",
       "version": "0.0.0",
       "dependencies": {
+        "@almetia/domain-recall": "workspace:*",
         "@almetia/schemas": "workspace:*",
         "@almetia/sqlite-sync": "workspace:*",
         "@expo/ui": "catalog:",

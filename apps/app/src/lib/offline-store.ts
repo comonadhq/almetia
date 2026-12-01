@@ -2,17 +2,23 @@
 
 import {
   allocateAvailableNoteSlug,
+  type LearningSubject,
+  type ReviewEventInput,
+  ReviewEventInputSchema,
   SYNC_PUSH_MAX_BATCH_SIZE,
   type SyncPushOpInput,
 } from "@almetia/schemas";
 import { z } from "zod";
+import { type DailyReviewPlan, DailyReviewPlanSchema } from "./api";
 import { createBrowserSupabaseClient } from "./supabase/browser";
 import { readSupabasePublicEnv } from "./supabase/env";
 
 const OFFLINE_DB_NAME = "almetia-offline-v1";
-const OFFLINE_DB_VERSION = 1;
+const OFFLINE_DB_VERSION = 2;
 const META_STORE = "meta";
 const DRAFTS_STORE = "note_drafts";
+const REVIEW_EVENTS_STORE = "review_events";
+const REVIEW_CACHE_STORE = "review_cache";
 const ACTIVE_SPACE_KEY = "active_space_id";
 const ACTIVE_OWNER_KEY = "active_owner_id";
 const FALLBACK_STORAGE_KEY = "almetia:offline-store:v1";
@@ -42,6 +48,25 @@ export const OfflineNoteDraftSchema = z.object({
 });
 export type OfflineNoteDraft = z.infer<typeof OfflineNoteDraftSchema>;
 
+export const OfflineReviewEventSchema = z.object({
+  clientEventId: z.uuid(),
+  spaceId: z.string().min(1),
+  event: ReviewEventInputSchema,
+  createdAt: z.string().min(1),
+  status: OfflineNoteDraftStatusSchema,
+  errorMessage: z.string().optional(),
+});
+export type OfflineReviewEvent = z.infer<typeof OfflineReviewEventSchema>;
+
+export const CachedDailyReviewSchema = z.object({
+  cacheKey: z.string().min(1),
+  spaceId: z.string().min(1),
+  projectId: z.string().nullable(),
+  plan: DailyReviewPlanSchema,
+  cachedAt: z.string().min(1),
+});
+export type CachedDailyReview = z.infer<typeof CachedDailyReviewSchema>;
+
 const MetaRecordSchema = z.object({
   key: z.string(),
   value: z.string(),
@@ -51,7 +76,18 @@ const FallbackStateSchema = z.object({
   activeSpaceId: z.string().nullable(),
   activeOwnerId: z.string().nullable().optional().default(null),
   drafts: z.array(OfflineNoteDraftSchema),
+  reviewEvents: z.array(OfflineReviewEventSchema).optional().default([]),
+  reviewCaches: z.array(CachedDailyReviewSchema).optional().default([]),
 });
+
+export class OfflineStoreStaleGenerationError extends Error {
+  constructor(
+    message = "Offline storage was cleared before the write completed.",
+  ) {
+    super(message);
+    this.name = "OfflineStoreStaleGenerationError";
+  }
+}
 
 export interface SaveOfflineNoteDraftInput {
   readonly spaceId: string;
@@ -66,12 +102,18 @@ export interface SaveOfflineNoteDraftInput {
   readonly updatedAt?: string | undefined;
   readonly autoAllocateSlug?: boolean | undefined;
   readonly extraOccupiedSlugs?: ReadonlySet<string> | undefined;
+  readonly expectedGeneration?: number | undefined;
+}
+
+export interface EnsureOfflineSpaceOptions {
+  readonly expectedGeneration?: number | undefined;
 }
 
 export interface EnsureOfflineSpaceResult {
   readonly spaceId: string;
   readonly wiped: boolean;
   readonly previousSpaceId: string | null;
+  readonly aborted?: boolean | undefined;
 }
 
 export interface SyncPushNoteOpResult {
@@ -100,17 +142,39 @@ export interface FlushOfflineNoteDraftsResult {
   readonly appliedNotes: readonly AppliedOfflineNote[];
 }
 
+export interface FlushOfflineReviewQueueResult {
+  readonly flushedCount: number;
+  readonly conflictCount: number;
+  readonly errorCount: number;
+  readonly appliedEventIds: readonly string[];
+}
+
+export interface FlushAllOfflineQueuesResult {
+  readonly notes: FlushOfflineNoteDraftsResult;
+  readonly reviews: FlushOfflineReviewQueueResult;
+}
+
+export interface EnqueueOfflineReviewEventInput {
+  readonly spaceId: string;
+  readonly event: ReviewEventInput;
+  readonly createdAt?: string | undefined;
+  readonly expectedGeneration?: number | undefined;
+}
+
 export type BrowserSessionIdentity =
   | { readonly kind: "not_configured" }
   | { readonly kind: "signed_out" }
   | { readonly kind: "authenticated"; readonly userId: string };
 
 export interface OfflineStore {
+  readonly getGeneration: () => number;
+  readonly subscribeClear: (listener: () => void) => () => void;
   readonly readActiveSpaceId: () => Promise<string | null>;
   readonly readActiveOwnerId: () => Promise<string | null>;
   readonly ensureSpace: (
     spaceId: string,
     ownerId?: string | null,
+    options?: EnsureOfflineSpaceOptions,
   ) => Promise<EnsureOfflineSpaceResult>;
   readonly saveDraft: (
     input: SaveOfflineNoteDraftInput,
@@ -123,6 +187,30 @@ export interface OfflineStore {
     draftKeyOrNoteId: string,
   ) => Promise<OfflineNoteDraft | null>;
   readonly deleteDraft: (draftKey: string) => Promise<void>;
+  readonly enqueueReviewEvent: (
+    input: EnqueueOfflineReviewEventInput,
+  ) => Promise<OfflineReviewEvent>;
+  readonly listReviewEvents: (
+    spaceId: string,
+  ) => Promise<readonly OfflineReviewEvent[]>;
+  readonly deleteReviewEvent: (clientEventId: string) => Promise<void>;
+  readonly cacheDailyReview: (params: {
+    readonly spaceId: string;
+    readonly ownerId?: string | null | undefined;
+    readonly projectId?: string | null | undefined;
+    readonly plan: DailyReviewPlan;
+    readonly cachedAt?: string | undefined;
+    readonly expectedGeneration?: number | undefined;
+  }) => Promise<CachedDailyReview>;
+  readonly readCachedDailyReview: (params: {
+    readonly spaceId: string;
+    readonly projectId?: string | null | undefined;
+  }) => Promise<CachedDailyReview | null>;
+  readonly pruneCachedDailyReviews: (params: {
+    readonly spaceId: string;
+    readonly events: readonly ReviewEventInput[];
+    readonly expectedGeneration?: number | undefined;
+  }) => Promise<void>;
   readonly clear: () => Promise<void>;
   readonly flushDrafts: (params: {
     readonly spaceId: string;
@@ -130,6 +218,12 @@ export interface OfflineStore {
       readonly results: readonly SyncPushNoteOpResult[];
     }>;
   }) => Promise<FlushOfflineNoteDraftsResult>;
+  readonly flushReviewEvents: (params: {
+    readonly spaceId: string;
+    readonly pushSyncOps: (ops: readonly SyncPushOpInput[]) => Promise<{
+      readonly results: readonly SyncPushNoteOpResult[];
+    }>;
+  }) => Promise<FlushOfflineReviewQueueResult>;
 }
 
 interface OfflineStoreBackend {
@@ -138,7 +232,91 @@ interface OfflineStoreBackend {
   readonly getAllDrafts: () => Promise<readonly OfflineNoteDraft[]>;
   readonly putDraft: (draft: OfflineNoteDraft) => Promise<void>;
   readonly deleteDraft: (draftKey: string) => Promise<void>;
+  readonly getAllReviewEvents: () => Promise<readonly OfflineReviewEvent[]>;
+  readonly putReviewEvent: (entry: OfflineReviewEvent) => Promise<void>;
+  readonly deleteReviewEvent: (clientEventId: string) => Promise<void>;
+  readonly getAllReviewCaches: () => Promise<readonly CachedDailyReview[]>;
+  readonly putReviewCache: (entry: CachedDailyReview) => Promise<void>;
   readonly clearAll: () => Promise<void>;
+}
+
+export function buildReviewCacheKey(
+  spaceId: string,
+  projectId?: string | null | undefined,
+): string {
+  return `${spaceId}:${projectId !== undefined && projectId !== null && projectId.length > 0 ? projectId : "all"}`;
+}
+
+function reviewSubjectKey(subject: LearningSubject): string {
+  switch (subject.kind) {
+    case "highlight":
+      return `highlight:${subject.highlightId}`;
+    case "note":
+      return `note:${subject.noteId}`;
+    default: {
+      const unhandled: never = subject;
+      return unhandled;
+    }
+  }
+}
+
+export function pruneDailyReviewPlan(
+  plan: DailyReviewPlan,
+  events: readonly ReviewEventInput[],
+): DailyReviewPlan {
+  if (events.length === 0) {
+    return plan;
+  }
+  const doneRecallCardIds = new Set<string>();
+  const doneRediscoverKeys = new Set<string>();
+  const doneReflectKeys = new Set<string>();
+
+  for (const event of events) {
+    switch (event.mode) {
+      case "recall":
+        doneRecallCardIds.add(event.cardId);
+        break;
+      case "rediscover":
+        doneRediscoverKeys.add(reviewSubjectKey(event.subject));
+        break;
+      case "reflect":
+        doneReflectKeys.add(reviewSubjectKey(event.subject));
+        break;
+      case "exposure":
+        break;
+      default: {
+        const unhandled: never = event;
+        return unhandled;
+      }
+    }
+  }
+
+  const remainingRecall = plan.recall.filter(
+    (card) => !doneRecallCardIds.has(card.cardId),
+  );
+  const remainingRediscover = plan.rediscover.filter(
+    (item) => !doneRediscoverKeys.has(reviewSubjectKey(item.subject)),
+  );
+  const remainingReflect = plan.reflect.filter(
+    (item) => !doneReflectKeys.has(reviewSubjectKey(item.subject)),
+  );
+
+  const removedRecallCount = plan.recall.length - remainingRecall.length;
+  if (
+    removedRecallCount === 0 &&
+    remainingRediscover.length === plan.rediscover.length &&
+    remainingReflect.length === plan.reflect.length
+  ) {
+    return plan;
+  }
+
+  return {
+    ...plan,
+    totalDueRecall: Math.max(0, plan.totalDueRecall - removedRecallCount),
+    recall: remainingRecall,
+    rediscover: remainingRediscover,
+    reflect: remainingReflect,
+  };
 }
 
 function createDraftOpId(): string {
@@ -202,6 +380,14 @@ function createIndexedDbBackend(factory: IDBFactory): OfflineStoreBackend {
         if (!db.objectStoreNames.contains(DRAFTS_STORE)) {
           db.createObjectStore(DRAFTS_STORE, { keyPath: "draftKey" });
         }
+        if (!db.objectStoreNames.contains(REVIEW_EVENTS_STORE)) {
+          db.createObjectStore(REVIEW_EVENTS_STORE, {
+            keyPath: "clientEventId",
+          });
+        }
+        if (!db.objectStoreNames.contains(REVIEW_CACHE_STORE)) {
+          db.createObjectStore(REVIEW_CACHE_STORE, { keyPath: "cacheKey" });
+        }
       };
       request.onsuccess = () => resolve(request.result);
       request.onerror = () => {
@@ -258,26 +444,93 @@ function createIndexedDbBackend(factory: IDBFactory): OfflineStoreBackend {
       tx.objectStore(DRAFTS_STORE).delete(draftKey);
       await idbTransactionComplete(tx);
     },
+    async getAllReviewEvents() {
+      const db = await openDb();
+      const tx = db.transaction(REVIEW_EVENTS_STORE, "readonly");
+      const rows: unknown = await idbRequestToPromise(
+        tx.objectStore(REVIEW_EVENTS_STORE).getAll(),
+      );
+      await idbTransactionComplete(tx);
+      if (!Array.isArray(rows)) return [];
+      const parsed: OfflineReviewEvent[] = [];
+      for (const row of rows) {
+        const result = OfflineReviewEventSchema.safeParse(row);
+        if (result.success) {
+          parsed.push(result.data);
+        }
+      }
+      return parsed;
+    },
+    async putReviewEvent(entry) {
+      const db = await openDb();
+      const tx = db.transaction(REVIEW_EVENTS_STORE, "readwrite");
+      tx.objectStore(REVIEW_EVENTS_STORE).put(entry);
+      await idbTransactionComplete(tx);
+    },
+    async deleteReviewEvent(clientEventId) {
+      const db = await openDb();
+      const tx = db.transaction(REVIEW_EVENTS_STORE, "readwrite");
+      tx.objectStore(REVIEW_EVENTS_STORE).delete(clientEventId);
+      await idbTransactionComplete(tx);
+    },
+    async getAllReviewCaches() {
+      const db = await openDb();
+      const tx = db.transaction(REVIEW_CACHE_STORE, "readonly");
+      const rows: unknown = await idbRequestToPromise(
+        tx.objectStore(REVIEW_CACHE_STORE).getAll(),
+      );
+      await idbTransactionComplete(tx);
+      if (!Array.isArray(rows)) return [];
+      const parsed: CachedDailyReview[] = [];
+      for (const row of rows) {
+        const result = CachedDailyReviewSchema.safeParse(row);
+        if (result.success) {
+          parsed.push(result.data);
+        }
+      }
+      return parsed;
+    },
+    async putReviewCache(entry) {
+      const db = await openDb();
+      const tx = db.transaction(REVIEW_CACHE_STORE, "readwrite");
+      tx.objectStore(REVIEW_CACHE_STORE).put(entry);
+      await idbTransactionComplete(tx);
+    },
     async clearAll() {
       const db = await openDb();
-      const tx = db.transaction([META_STORE, DRAFTS_STORE], "readwrite");
+      const tx = db.transaction(
+        [META_STORE, DRAFTS_STORE, REVIEW_EVENTS_STORE, REVIEW_CACHE_STORE],
+        "readwrite",
+      );
       tx.objectStore(META_STORE).clear();
       tx.objectStore(DRAFTS_STORE).clear();
+      tx.objectStore(REVIEW_EVENTS_STORE).clear();
+      tx.objectStore(REVIEW_CACHE_STORE).clear();
       await idbTransactionComplete(tx);
     },
   };
 }
 
-function readLocalStorageFallback(): {
+interface FallbackStoreState {
   activeSpaceId: string | null;
   activeOwnerId: string | null;
   drafts: Map<string, OfflineNoteDraft>;
-} {
-  const empty = {
+  reviewEvents: Map<string, OfflineReviewEvent>;
+  reviewCaches: Map<string, CachedDailyReview>;
+}
+
+function emptyFallbackState(): FallbackStoreState {
+  return {
     activeSpaceId: null,
     activeOwnerId: null,
     drafts: new Map<string, OfflineNoteDraft>(),
+    reviewEvents: new Map<string, OfflineReviewEvent>(),
+    reviewCaches: new Map<string, CachedDailyReview>(),
   };
+}
+
+function readLocalStorageFallback(): FallbackStoreState {
+  const empty = emptyFallbackState();
   if (typeof globalThis.localStorage === "undefined") {
     return empty;
   }
@@ -292,17 +545,19 @@ function readLocalStorageFallback(): {
       drafts: new Map(
         parsed.data.drafts.map((draft) => [draft.draftKey, draft]),
       ),
+      reviewEvents: new Map(
+        parsed.data.reviewEvents.map((entry) => [entry.clientEventId, entry]),
+      ),
+      reviewCaches: new Map(
+        parsed.data.reviewCaches.map((entry) => [entry.cacheKey, entry]),
+      ),
     };
   } catch {
     return empty;
   }
 }
 
-function writeLocalStorageFallback(state: {
-  readonly activeSpaceId: string | null;
-  readonly activeOwnerId: string | null;
-  readonly drafts: ReadonlyMap<string, OfflineNoteDraft>;
-}): void {
+function writeLocalStorageFallback(state: FallbackStoreState): void {
   if (typeof globalThis.localStorage === "undefined") {
     return;
   }
@@ -313,6 +568,8 @@ function writeLocalStorageFallback(state: {
         activeSpaceId: state.activeSpaceId,
         activeOwnerId: state.activeOwnerId,
         drafts: Array.from(state.drafts.values()),
+        reviewEvents: Array.from(state.reviewEvents.values()),
+        reviewCaches: Array.from(state.reviewCaches.values()),
       }),
     );
   } catch (err) {
@@ -321,36 +578,24 @@ function writeLocalStorageFallback(state: {
         ? ` (${err.message})`
         : "";
     throw new Error(
-      `Could not save offline Note draft to browser storage${detail}.`,
+      `Could not save offline data to browser storage${detail}.`,
       { cause: err },
     );
   }
 }
 
 function createStorageFallbackBackend(): OfflineStoreBackend {
-  let memoryFallback: {
-    activeSpaceId: string | null;
-    activeOwnerId: string | null;
-    drafts: Map<string, OfflineNoteDraft>;
-  } | null = null;
+  let memoryFallback: FallbackStoreState | null = null;
 
-  function loadState() {
+  function loadState(): FallbackStoreState {
     if (typeof globalThis.localStorage !== "undefined") {
       return readLocalStorageFallback();
     }
-    memoryFallback ??= {
-      activeSpaceId: null,
-      activeOwnerId: null,
-      drafts: new Map<string, OfflineNoteDraft>(),
-    };
+    memoryFallback ??= emptyFallbackState();
     return memoryFallback;
   }
 
-  function persistState(state: {
-    activeSpaceId: string | null;
-    activeOwnerId: string | null;
-    drafts: Map<string, OfflineNoteDraft>;
-  }) {
+  function persistState(state: FallbackStoreState) {
     if (typeof globalThis.localStorage !== "undefined") {
       writeLocalStorageFallback(state);
     } else {
@@ -388,12 +633,29 @@ function createStorageFallbackBackend(): OfflineStoreBackend {
       state.drafts.delete(draftKey);
       persistState(state);
     },
+    async getAllReviewEvents() {
+      return Array.from(loadState().reviewEvents.values());
+    },
+    async putReviewEvent(entry) {
+      const state = loadState();
+      state.reviewEvents.set(entry.clientEventId, entry);
+      persistState(state);
+    },
+    async deleteReviewEvent(clientEventId) {
+      const state = loadState();
+      state.reviewEvents.delete(clientEventId);
+      persistState(state);
+    },
+    async getAllReviewCaches() {
+      return Array.from(loadState().reviewCaches.values());
+    },
+    async putReviewCache(entry) {
+      const state = loadState();
+      state.reviewCaches.set(entry.cacheKey, entry);
+      persistState(state);
+    },
     async clearAll() {
-      const cleared = {
-        activeSpaceId: null,
-        activeOwnerId: null,
-        drafts: new Map<string, OfflineNoteDraft>(),
-      };
+      const cleared = emptyFallbackState();
       if (typeof globalThis.localStorage !== "undefined") {
         try {
           globalThis.localStorage.removeItem(FALLBACK_STORAGE_KEY);
@@ -447,19 +709,63 @@ export function createOfflineStore(options?: {
     string,
     Promise<FlushOfflineNoteDraftsResult>
   >();
+  const inFlightReviewFlushes = new Map<
+    string,
+    Promise<FlushOfflineReviewQueueResult>
+  >();
+  let generation = 0;
+  const clearListeners = new Set<() => void>();
+  let mutationQueue: Promise<void> = Promise.resolve();
 
-  async function ensureSpace(
+  function enqueueMutation<T>(fn: () => Promise<T>): Promise<T> {
+    const next = mutationQueue.then(fn, fn);
+    mutationQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
+  function isGenerationStale(expectedGeneration: number | undefined): boolean {
+    return (
+      expectedGeneration !== undefined && expectedGeneration !== generation
+    );
+  }
+
+  function notifyClearListeners(): void {
+    for (const listener of clearListeners) {
+      try {
+        listener();
+      } catch {
+        continue;
+      }
+    }
+  }
+
+  async function ensureSpaceUnlocked(
     spaceId: string,
     ownerId?: string | null,
+    expectedGeneration?: number,
   ): Promise<EnsureOfflineSpaceResult> {
+    if (isGenerationStale(expectedGeneration)) {
+      return { spaceId, wiped: false, previousSpaceId: null, aborted: true };
+    }
     const normalizedOwnerId =
       ownerId !== undefined && ownerId !== null && ownerId.length > 0
         ? ownerId
         : null;
-    const previousSpaceId = await backend.getMeta(ACTIVE_SPACE_KEY);
-    const previousOwnerId = await backend.getMeta(ACTIVE_OWNER_KEY);
+    const [previousSpaceId, previousOwnerId] = await Promise.all([
+      backend.getMeta(ACTIVE_SPACE_KEY),
+      backend.getMeta(ACTIVE_OWNER_KEY),
+    ]);
+    if (isGenerationStale(expectedGeneration)) {
+      return { spaceId, wiped: false, previousSpaceId: null, aborted: true };
+    }
     if (previousSpaceId !== null && previousSpaceId !== spaceId) {
       await backend.clearAll();
+      if (isGenerationStale(expectedGeneration)) {
+        return { spaceId, wiped: false, previousSpaceId: null, aborted: true };
+      }
       await backend.setMeta(ACTIVE_SPACE_KEY, spaceId);
       if (normalizedOwnerId !== null) {
         await backend.setMeta(ACTIVE_OWNER_KEY, normalizedOwnerId);
@@ -472,17 +778,37 @@ export function createOfflineStore(options?: {
       previousOwnerId !== normalizedOwnerId
     ) {
       await backend.clearAll();
+      if (isGenerationStale(expectedGeneration)) {
+        return { spaceId, wiped: false, previousSpaceId: null, aborted: true };
+      }
       await backend.setMeta(ACTIVE_SPACE_KEY, spaceId);
       await backend.setMeta(ACTIVE_OWNER_KEY, normalizedOwnerId);
       return { spaceId, wiped: true, previousSpaceId };
     }
     if (previousSpaceId === null) {
-      const existingDrafts = await backend.getAllDrafts();
-      const hasForeign = existingDrafts.some(
-        (draft) => draft.spaceId !== spaceId,
-      );
+      const [existingDrafts, existingReviews, existingCaches] =
+        await Promise.all([
+          backend.getAllDrafts(),
+          backend.getAllReviewEvents(),
+          backend.getAllReviewCaches(),
+        ]);
+      if (isGenerationStale(expectedGeneration)) {
+        return { spaceId, wiped: false, previousSpaceId: null, aborted: true };
+      }
+      const hasForeign =
+        existingDrafts.some((draft) => draft.spaceId !== spaceId) ||
+        existingReviews.some((entry) => entry.spaceId !== spaceId) ||
+        existingCaches.some((entry) => entry.spaceId !== spaceId);
       if (hasForeign) {
         await backend.clearAll();
+        if (isGenerationStale(expectedGeneration)) {
+          return {
+            spaceId,
+            wiped: false,
+            previousSpaceId: null,
+            aborted: true,
+          };
+        }
         await backend.setMeta(ACTIVE_SPACE_KEY, spaceId);
         if (normalizedOwnerId !== null) {
           await backend.setMeta(ACTIVE_OWNER_KEY, normalizedOwnerId);
@@ -491,16 +817,247 @@ export function createOfflineStore(options?: {
       }
       await backend.setMeta(ACTIVE_SPACE_KEY, spaceId);
     }
-    if (normalizedOwnerId !== null && previousOwnerId !== normalizedOwnerId) {
+    if (
+      normalizedOwnerId !== null &&
+      previousOwnerId !== normalizedOwnerId &&
+      !isGenerationStale(expectedGeneration)
+    ) {
       await backend.setMeta(ACTIVE_OWNER_KEY, normalizedOwnerId);
     }
     return { spaceId, wiped: false, previousSpaceId };
   }
 
+  function ensureSpace(
+    spaceId: string,
+    ownerId?: string | null,
+    options?: EnsureOfflineSpaceOptions,
+  ): Promise<EnsureOfflineSpaceResult> {
+    if (isGenerationStale(options?.expectedGeneration)) {
+      return Promise.resolve({
+        spaceId,
+        wiped: false,
+        previousSpaceId: null,
+        aborted: true,
+      });
+    }
+    return enqueueMutation(() =>
+      ensureSpaceUnlocked(spaceId, ownerId, options?.expectedGeneration),
+    );
+  }
+
+  function sortReviewEventsChronologically(
+    entries: readonly OfflineReviewEvent[],
+  ): readonly OfflineReviewEvent[] {
+    return [...entries].sort((left, right) => {
+      const cmp = left.createdAt.localeCompare(right.createdAt);
+      if (cmp !== 0) return cmp;
+      return left.clientEventId.localeCompare(right.clientEventId);
+    });
+  }
+
+  async function listReviewEvents(
+    spaceId: string,
+  ): Promise<readonly OfflineReviewEvent[]> {
+    const activeSpaceId = await backend.getMeta(ACTIVE_SPACE_KEY);
+    if (activeSpaceId !== spaceId) {
+      return [];
+    }
+    const all = await backend.getAllReviewEvents();
+    return sortReviewEventsChronologically(
+      all.filter((entry) => entry.spaceId === spaceId),
+    );
+  }
+
+  async function pruneCachedDailyReviewsUnlocked(params: {
+    readonly spaceId: string;
+    readonly events: readonly ReviewEventInput[];
+    readonly expectedGeneration?: number | undefined;
+  }): Promise<void> {
+    if (
+      params.events.length === 0 ||
+      isGenerationStale(params.expectedGeneration)
+    ) {
+      return;
+    }
+    const activeSpaceId = await backend.getMeta(ACTIVE_SPACE_KEY);
+    if (
+      activeSpaceId !== params.spaceId ||
+      isGenerationStale(params.expectedGeneration)
+    ) {
+      return;
+    }
+    const all = await backend.getAllReviewCaches();
+    for (const entry of all) {
+      if (isGenerationStale(params.expectedGeneration)) {
+        return;
+      }
+      if (entry.spaceId !== params.spaceId) {
+        continue;
+      }
+      const nextPlan = pruneDailyReviewPlan(entry.plan, params.events);
+      if (nextPlan !== entry.plan) {
+        await backend.putReviewCache({
+          ...entry,
+          plan: nextPlan,
+        });
+      }
+    }
+  }
+
+  function pruneCachedDailyReviews(params: {
+    readonly spaceId: string;
+    readonly events: readonly ReviewEventInput[];
+    readonly expectedGeneration?: number | undefined;
+  }): Promise<void> {
+    if (
+      params.events.length === 0 ||
+      isGenerationStale(params.expectedGeneration)
+    ) {
+      return Promise.resolve();
+    }
+    return enqueueMutation(() => pruneCachedDailyReviewsUnlocked(params));
+  }
+
+  async function flushReviewEventsInternal(params: {
+    readonly spaceId: string;
+    readonly pushSyncOps: (ops: readonly SyncPushOpInput[]) => Promise<{
+      readonly results: readonly SyncPushNoteOpResult[];
+    }>;
+  }): Promise<FlushOfflineReviewQueueResult> {
+    const startGeneration = generation;
+    const activeSpaceId = await backend.getMeta(ACTIVE_SPACE_KEY);
+    if (activeSpaceId !== params.spaceId || generation !== startGeneration) {
+      return {
+        flushedCount: 0,
+        conflictCount: 0,
+        errorCount: 0,
+        appliedEventIds: [],
+      };
+    }
+    const all = await backend.getAllReviewEvents();
+    const queued = sortReviewEventsChronologically(
+      all.filter(
+        (entry) =>
+          entry.spaceId === params.spaceId && entry.status === "queued",
+      ),
+    );
+    if (queued.length === 0) {
+      return {
+        flushedCount: 0,
+        conflictCount: 0,
+        errorCount: 0,
+        appliedEventIds: [],
+      };
+    }
+
+    let flushedCount = 0;
+    let conflictCount = 0;
+    let errorCount = 0;
+    const appliedEventIds: string[] = [];
+
+    for (
+      let offset = 0;
+      offset < queued.length;
+      offset += SYNC_PUSH_MAX_BATCH_SIZE
+    ) {
+      if (
+        generation !== startGeneration ||
+        (await backend.getMeta(ACTIVE_SPACE_KEY)) !== params.spaceId
+      ) {
+        break;
+      }
+      const batch = queued.slice(offset, offset + SYNC_PUSH_MAX_BATCH_SIZE);
+      const ops: SyncPushOpInput[] = batch.map((entry) => ({
+        clientOpId: entry.clientEventId,
+        kind: "review.event.record",
+        event: entry.event,
+      }));
+      const response = await params.pushSyncOps(ops);
+      const resultsByOpId = new Map(
+        response.results.map((result) => [result.clientOpId, result]),
+      );
+      const continued = await enqueueMutation(async () => {
+        if (
+          generation !== startGeneration ||
+          (await backend.getMeta(ACTIVE_SPACE_KEY)) !== params.spaceId
+        ) {
+          return false;
+        }
+        const batchAppliedEvents: ReviewEventInput[] = [];
+        for (const entry of batch) {
+          const result = resultsByOpId.get(entry.clientEventId);
+          if (result?.status === "applied") {
+            batchAppliedEvents.push(entry.event);
+          }
+        }
+        if (batchAppliedEvents.length > 0) {
+          await pruneCachedDailyReviewsUnlocked({
+            spaceId: params.spaceId,
+            events: batchAppliedEvents,
+            expectedGeneration: startGeneration,
+          });
+        }
+        for (const entry of batch) {
+          if (generation !== startGeneration) {
+            return false;
+          }
+          const result = resultsByOpId.get(entry.clientEventId);
+          if (result === undefined) {
+            continue;
+          }
+          switch (result.status) {
+            case "applied":
+              await backend.deleteReviewEvent(entry.clientEventId);
+              appliedEventIds.push(entry.clientEventId);
+              flushedCount += 1;
+              break;
+            case "conflict":
+              await backend.putReviewEvent({
+                ...entry,
+                status: "conflict",
+                errorMessage:
+                  result.message ??
+                  "Review event conflicted with an existing record.",
+              });
+              conflictCount += 1;
+              break;
+            case "rejected":
+              await backend.putReviewEvent({
+                ...entry,
+                status: "error",
+                errorMessage:
+                  result.message ?? "Review event was rejected by the server.",
+              });
+              errorCount += 1;
+              break;
+            default: {
+              const unhandled: never = result.status;
+              return unhandled;
+            }
+          }
+        }
+        return true;
+      });
+      if (!continued) {
+        break;
+      }
+    }
+
+    return {
+      flushedCount,
+      conflictCount,
+      errorCount,
+      appliedEventIds,
+    };
+  }
+
   async function listDrafts(
     spaceId: string,
   ): Promise<readonly OfflineNoteDraft[]> {
-    await ensureSpace(spaceId);
+    const activeSpaceId = await backend.getMeta(ACTIVE_SPACE_KEY);
+    if (activeSpaceId !== spaceId) {
+      return [];
+    }
     const all = await backend.getAllDrafts();
     return sortDraftsByUpdatedDesc(
       all.filter((draft) => draft.spaceId === spaceId),
@@ -513,7 +1070,16 @@ export function createOfflineStore(options?: {
       readonly results: readonly SyncPushNoteOpResult[];
     }>;
   }): Promise<FlushOfflineNoteDraftsResult> {
-    await ensureSpace(params.spaceId);
+    const startGeneration = generation;
+    const activeSpaceId = await backend.getMeta(ACTIVE_SPACE_KEY);
+    if (activeSpaceId !== params.spaceId || generation !== startGeneration) {
+      return {
+        flushedCount: 0,
+        conflictCount: 0,
+        errorCount: 0,
+        appliedNotes: [],
+      };
+    }
     const all = await backend.getAllDrafts();
     const queued = all.filter(
       (draft) => draft.spaceId === params.spaceId && draft.status === "queued",
@@ -537,7 +1103,10 @@ export function createOfflineStore(options?: {
       offset < queued.length;
       offset += SYNC_PUSH_MAX_BATCH_SIZE
     ) {
-      if ((await backend.getMeta(ACTIVE_SPACE_KEY)) !== params.spaceId) {
+      if (
+        generation !== startGeneration ||
+        (await backend.getMeta(ACTIVE_SPACE_KEY)) !== params.spaceId
+      ) {
         break;
       }
       const batch = queued.slice(offset, offset + SYNC_PUSH_MAX_BATCH_SIZE);
@@ -559,79 +1128,37 @@ export function createOfflineStore(options?: {
       }));
 
       const response = await params.pushSyncOps(ops);
-      if ((await backend.getMeta(ACTIVE_SPACE_KEY)) !== params.spaceId) {
-        break;
-      }
       const resultsByOpId = new Map(
         response.results.map((result) => [result.clientOpId, result]),
       );
-      const currentDrafts = await backend.getAllDrafts();
-      const latestByKey = new Map(
-        currentDrafts.map((entry) => [entry.draftKey, entry]),
-      );
+      const continued = await enqueueMutation(async () => {
+        if (
+          generation !== startGeneration ||
+          (await backend.getMeta(ACTIVE_SPACE_KEY)) !== params.spaceId
+        ) {
+          return false;
+        }
+        const currentDrafts = await backend.getAllDrafts();
+        const latestByKey = new Map(
+          currentDrafts.map((entry) => [entry.draftKey, entry]),
+        );
 
-      for (const draft of batch) {
-        const latest = latestByKey.get(draft.draftKey);
-        if (latest === undefined) {
-          continue;
-        }
-        const result = resultsByOpId.get(draft.clientOpId);
-        if (result === undefined) {
-          continue;
-        }
-        if (latest.clientOpId !== draft.clientOpId) {
-          if (result.status !== "applied") {
+        for (const draft of batch) {
+          if (generation !== startGeneration) {
+            return false;
+          }
+          const latest = latestByKey.get(draft.draftKey);
+          if (latest === undefined) {
             continue;
           }
-          const parsedServer =
-            result.serverRecord !== undefined
-              ? ServerNotePatchSchema.safeParse(result.serverRecord)
-              : null;
-          const server = parsedServer?.success ? parsedServer.data : undefined;
-          const resolvedId =
-            result.entityId ?? server?.id ?? draft.noteId ?? "";
-          const sameBase =
-            latest.baseSyncSeq === draft.baseSyncSeq &&
-            latest.baseUpdatedAt === draft.baseUpdatedAt;
-          const nextNoteId =
-            latest.noteId ?? (resolvedId.length > 0 ? resolvedId : null);
-          const nextBaseSyncSeq = sameBase
-            ? (server?.syncSeq ?? latest.baseSyncSeq)
-            : latest.baseSyncSeq;
-          const nextBaseUpdatedAt = sameBase
-            ? (server?.updatedAt ?? latest.baseUpdatedAt)
-            : latest.baseUpdatedAt;
-          await backend.putDraft({
-            ...latest,
-            noteId: nextNoteId,
-            ...(nextBaseSyncSeq !== undefined
-              ? { baseSyncSeq: nextBaseSyncSeq }
-              : {}),
-            ...(nextBaseUpdatedAt !== undefined
-              ? { baseUpdatedAt: nextBaseUpdatedAt }
-              : {}),
-          });
-          if (resolvedId.length > 0) {
-            appliedNotes.push({
-              draftKey: draft.draftKey,
-              noteId: resolvedId,
-              slug: server?.slug ?? draft.slug,
-              title: server?.title ?? draft.title,
-              bodyMarkdown: server?.bodyMarkdown ?? draft.bodyMarkdown,
-              ...(server?.syncSeq !== undefined
-                ? { syncSeq: server.syncSeq }
-                : {}),
-              ...(server?.updatedAt !== undefined
-                ? { updatedAt: server.updatedAt }
-                : {}),
-            });
+          const result = resultsByOpId.get(draft.clientOpId);
+          if (result === undefined) {
+            continue;
           }
-          flushedCount += 1;
-          continue;
-        }
-        switch (result.status) {
-          case "applied": {
-            await backend.deleteDraft(draft.draftKey);
+          if (latest.clientOpId !== draft.clientOpId) {
+            if (result.status !== "applied") {
+              continue;
+            }
             const parsedServer =
               result.serverRecord !== undefined
                 ? ServerNotePatchSchema.safeParse(result.serverRecord)
@@ -641,6 +1168,27 @@ export function createOfflineStore(options?: {
               : undefined;
             const resolvedId =
               result.entityId ?? server?.id ?? draft.noteId ?? "";
+            const sameBase =
+              latest.baseSyncSeq === draft.baseSyncSeq &&
+              latest.baseUpdatedAt === draft.baseUpdatedAt;
+            const nextNoteId =
+              latest.noteId ?? (resolvedId.length > 0 ? resolvedId : null);
+            const nextBaseSyncSeq = sameBase
+              ? (server?.syncSeq ?? latest.baseSyncSeq)
+              : latest.baseSyncSeq;
+            const nextBaseUpdatedAt = sameBase
+              ? (server?.updatedAt ?? latest.baseUpdatedAt)
+              : latest.baseUpdatedAt;
+            await backend.putDraft({
+              ...latest,
+              noteId: nextNoteId,
+              ...(nextBaseSyncSeq !== undefined
+                ? { baseSyncSeq: nextBaseSyncSeq }
+                : {}),
+              ...(nextBaseUpdatedAt !== undefined
+                ? { baseUpdatedAt: nextBaseUpdatedAt }
+                : {}),
+            });
             if (resolvedId.length > 0) {
               appliedNotes.push({
                 draftKey: draft.draftKey,
@@ -657,35 +1205,70 @@ export function createOfflineStore(options?: {
               });
             }
             flushedCount += 1;
-            break;
+            continue;
           }
-          case "conflict": {
-            await backend.putDraft({
-              ...draft,
-              status: "conflict",
-              errorMessage:
-                result.message ??
-                result.reason ??
-                "Note changed on the server.",
-            });
-            conflictCount += 1;
-            break;
-          }
-          case "rejected": {
-            await backend.putDraft({
-              ...draft,
-              status: "error",
-              errorMessage:
-                result.message ?? result.reason ?? "Note sync was rejected.",
-            });
-            errorCount += 1;
-            break;
-          }
-          default: {
-            const unhandled: never = result.status;
-            return unhandled;
+          switch (result.status) {
+            case "applied": {
+              await backend.deleteDraft(draft.draftKey);
+              const parsedServer =
+                result.serverRecord !== undefined
+                  ? ServerNotePatchSchema.safeParse(result.serverRecord)
+                  : null;
+              const server = parsedServer?.success
+                ? parsedServer.data
+                : undefined;
+              const resolvedId =
+                result.entityId ?? server?.id ?? draft.noteId ?? "";
+              if (resolvedId.length > 0) {
+                appliedNotes.push({
+                  draftKey: draft.draftKey,
+                  noteId: resolvedId,
+                  slug: server?.slug ?? draft.slug,
+                  title: server?.title ?? draft.title,
+                  bodyMarkdown: server?.bodyMarkdown ?? draft.bodyMarkdown,
+                  ...(server?.syncSeq !== undefined
+                    ? { syncSeq: server.syncSeq }
+                    : {}),
+                  ...(server?.updatedAt !== undefined
+                    ? { updatedAt: server.updatedAt }
+                    : {}),
+                });
+              }
+              flushedCount += 1;
+              break;
+            }
+            case "conflict": {
+              await backend.putDraft({
+                ...draft,
+                status: "conflict",
+                errorMessage:
+                  result.message ??
+                  result.reason ??
+                  "Note changed on the server.",
+              });
+              conflictCount += 1;
+              break;
+            }
+            case "rejected": {
+              await backend.putDraft({
+                ...draft,
+                status: "error",
+                errorMessage:
+                  result.message ?? result.reason ?? "Note sync was rejected.",
+              });
+              errorCount += 1;
+              break;
+            }
+            default: {
+              const unhandled: never = result.status;
+              return unhandled;
+            }
           }
         }
+        return true;
+      });
+      if (!continued) {
+        break;
       }
     }
 
@@ -698,60 +1281,91 @@ export function createOfflineStore(options?: {
   }
 
   return {
+    getGeneration: () => generation,
+    subscribeClear(listener) {
+      clearListeners.add(listener);
+      return () => {
+        clearListeners.delete(listener);
+      };
+    },
     readActiveSpaceId: () => backend.getMeta(ACTIVE_SPACE_KEY),
     readActiveOwnerId: () => backend.getMeta(ACTIVE_OWNER_KEY),
     ensureSpace,
-    async saveDraft(input) {
-      await ensureSpace(input.spaceId);
-      const clientOpId = input.clientOpId ?? createDraftOpId();
-      const draftKey = buildOfflineDraftKey({
-        draftKey: input.draftKey,
-        noteId: input.noteId,
-        slug: input.slug,
-        clientOpId,
-      });
-      const existingDrafts = await backend.getAllDrafts();
-      const occupiedSlugs = new Set<string>(input.extraOccupiedSlugs ?? []);
-      for (const existing of existingDrafts) {
-        if (existing.spaceId !== input.spaceId) continue;
-        if (existing.draftKey === draftKey) continue;
+    saveDraft(input) {
+      if (isGenerationStale(input.expectedGeneration)) {
+        return Promise.reject(new OfflineStoreStaleGenerationError());
+      }
+      return enqueueMutation(async () => {
+        if (isGenerationStale(input.expectedGeneration)) {
+          throw new OfflineStoreStaleGenerationError();
+        }
+        const ensured = await ensureSpaceUnlocked(
+          input.spaceId,
+          undefined,
+          input.expectedGeneration,
+        );
         if (
-          input.noteId !== undefined &&
-          input.noteId !== null &&
-          existing.noteId === input.noteId
+          ensured.aborted === true ||
+          isGenerationStale(input.expectedGeneration)
         ) {
-          continue;
+          throw new OfflineStoreStaleGenerationError();
         }
-        occupiedSlugs.add(existing.slug);
-      }
-      let resolvedSlug = input.slug;
-      if (occupiedSlugs.has(resolvedSlug)) {
-        if (input.autoAllocateSlug === false) {
-          throw new Error(
-            "A Note or offline draft with this slug already exists.",
-          );
+        const clientOpId = input.clientOpId ?? createDraftOpId();
+        const draftKey = buildOfflineDraftKey({
+          draftKey: input.draftKey,
+          noteId: input.noteId,
+          slug: input.slug,
+          clientOpId,
+        });
+        const existingDrafts = await backend.getAllDrafts();
+        if (isGenerationStale(input.expectedGeneration)) {
+          throw new OfflineStoreStaleGenerationError();
         }
-        resolvedSlug = allocateAvailableNoteSlug(resolvedSlug, occupiedSlugs);
-      }
-      const draft: OfflineNoteDraft = {
-        draftKey,
-        spaceId: input.spaceId,
-        clientOpId,
-        noteId: input.noteId ?? null,
-        title: input.title,
-        slug: resolvedSlug,
-        bodyMarkdown: input.bodyMarkdown,
-        ...(input.baseSyncSeq !== undefined
-          ? { baseSyncSeq: input.baseSyncSeq }
-          : {}),
-        ...(input.baseUpdatedAt !== undefined
-          ? { baseUpdatedAt: input.baseUpdatedAt }
-          : {}),
-        updatedAt: input.updatedAt ?? new Date().toISOString(),
-        status: "queued",
-      };
-      await backend.putDraft(draft);
-      return draft;
+        const occupiedSlugs = new Set<string>(input.extraOccupiedSlugs ?? []);
+        for (const existing of existingDrafts) {
+          if (existing.spaceId !== input.spaceId) continue;
+          if (existing.draftKey === draftKey) continue;
+          if (
+            input.noteId !== undefined &&
+            input.noteId !== null &&
+            existing.noteId === input.noteId
+          ) {
+            continue;
+          }
+          occupiedSlugs.add(existing.slug);
+        }
+        let resolvedSlug = input.slug;
+        if (occupiedSlugs.has(resolvedSlug)) {
+          if (input.autoAllocateSlug === false) {
+            throw new Error(
+              "A Note or offline draft with this slug already exists.",
+            );
+          }
+          resolvedSlug = allocateAvailableNoteSlug(resolvedSlug, occupiedSlugs);
+        }
+        const draft: OfflineNoteDraft = {
+          draftKey,
+          spaceId: input.spaceId,
+          clientOpId,
+          noteId: input.noteId ?? null,
+          title: input.title,
+          slug: resolvedSlug,
+          bodyMarkdown: input.bodyMarkdown,
+          ...(input.baseSyncSeq !== undefined
+            ? { baseSyncSeq: input.baseSyncSeq }
+            : {}),
+          ...(input.baseUpdatedAt !== undefined
+            ? { baseUpdatedAt: input.baseUpdatedAt }
+            : {}),
+          updatedAt: input.updatedAt ?? new Date().toISOString(),
+          status: "queued",
+        };
+        if (isGenerationStale(input.expectedGeneration)) {
+          throw new OfflineStoreStaleGenerationError();
+        }
+        await backend.putDraft(draft);
+        return draft;
+      });
     },
     listDrafts,
     async getDraft(spaceId, draftKeyOrNoteId) {
@@ -765,10 +1379,111 @@ export function createOfflineStore(options?: {
         ) ?? null
       );
     },
-    deleteDraft: (draftKey) => backend.deleteDraft(draftKey),
+    deleteDraft: (draftKey) =>
+      enqueueMutation(() => backend.deleteDraft(draftKey)),
+    enqueueReviewEvent(input) {
+      if (isGenerationStale(input.expectedGeneration)) {
+        return Promise.reject(new OfflineStoreStaleGenerationError());
+      }
+      return enqueueMutation(async () => {
+        if (isGenerationStale(input.expectedGeneration)) {
+          throw new OfflineStoreStaleGenerationError();
+        }
+        const ensured = await ensureSpaceUnlocked(
+          input.spaceId,
+          undefined,
+          input.expectedGeneration,
+        );
+        if (
+          ensured.aborted === true ||
+          isGenerationStale(input.expectedGeneration)
+        ) {
+          throw new OfflineStoreStaleGenerationError();
+        }
+        const parsedEvent = ReviewEventInputSchema.parse(input.event);
+        const existingAll = await backend.getAllReviewEvents();
+        if (isGenerationStale(input.expectedGeneration)) {
+          throw new OfflineStoreStaleGenerationError();
+        }
+        const existing = existingAll.find(
+          (entry) =>
+            entry.spaceId === input.spaceId &&
+            entry.clientEventId === parsedEvent.clientEventId,
+        );
+        if (existing !== undefined) {
+          return existing;
+        }
+        const entry: OfflineReviewEvent = {
+          clientEventId: parsedEvent.clientEventId,
+          spaceId: input.spaceId,
+          event: parsedEvent,
+          createdAt: input.createdAt ?? parsedEvent.reviewedAt,
+          status: "queued",
+        };
+        await backend.putReviewEvent(entry);
+        return entry;
+      });
+    },
+    listReviewEvents,
+    deleteReviewEvent: (clientEventId) =>
+      enqueueMutation(() => backend.deleteReviewEvent(clientEventId)),
+    cacheDailyReview(params) {
+      if (isGenerationStale(params.expectedGeneration)) {
+        return Promise.reject(new OfflineStoreStaleGenerationError());
+      }
+      return enqueueMutation(async () => {
+        if (isGenerationStale(params.expectedGeneration)) {
+          throw new OfflineStoreStaleGenerationError();
+        }
+        const ensured = await ensureSpaceUnlocked(
+          params.spaceId,
+          params.ownerId,
+          params.expectedGeneration,
+        );
+        if (
+          ensured.aborted === true ||
+          isGenerationStale(params.expectedGeneration)
+        ) {
+          throw new OfflineStoreStaleGenerationError();
+        }
+        const parsedPlan = DailyReviewPlanSchema.parse(params.plan);
+        const normalizedProjectId =
+          params.projectId !== undefined &&
+          params.projectId !== null &&
+          params.projectId.length > 0
+            ? params.projectId
+            : null;
+        const entry: CachedDailyReview = {
+          cacheKey: buildReviewCacheKey(params.spaceId, normalizedProjectId),
+          spaceId: params.spaceId,
+          projectId: normalizedProjectId,
+          plan: parsedPlan,
+          cachedAt: params.cachedAt ?? new Date().toISOString(),
+        };
+        await backend.putReviewCache(entry);
+        return entry;
+      });
+    },
+    async readCachedDailyReview(params) {
+      const activeSpaceId = await backend.getMeta(ACTIVE_SPACE_KEY);
+      if (activeSpaceId !== params.spaceId) {
+        return null;
+      }
+      const key = buildReviewCacheKey(params.spaceId, params.projectId);
+      const all = await backend.getAllReviewCaches();
+      return (
+        all.find(
+          (entry) => entry.spaceId === params.spaceId && entry.cacheKey === key,
+        ) ?? null
+      );
+    },
+    pruneCachedDailyReviews,
     async clear() {
+      generation += 1;
       inFlightFlushes.clear();
-      await backend.clearAll();
+      inFlightReviewFlushes.clear();
+      notifyClearListeners();
+      await enqueueMutation(() => backend.clearAll());
     },
     flushDrafts(params) {
       const existing = inFlightFlushes.get(params.spaceId);
@@ -779,6 +1494,17 @@ export function createOfflineStore(options?: {
         inFlightFlushes.delete(params.spaceId);
       });
       inFlightFlushes.set(params.spaceId, pending);
+      return pending;
+    },
+    flushReviewEvents(params) {
+      const existing = inFlightReviewFlushes.get(params.spaceId);
+      if (existing !== undefined) {
+        return existing;
+      }
+      const pending = flushReviewEventsInternal(params).finally(() => {
+        inFlightReviewFlushes.delete(params.spaceId);
+      });
+      inFlightReviewFlushes.set(params.spaceId, pending);
       return pending;
     },
   };
@@ -797,6 +1523,14 @@ export function resetDefaultOfflineStoreForTests(
   defaultStore = store;
 }
 
+export function getOfflineStoreGeneration(): number {
+  return getOfflineStore().getGeneration();
+}
+
+export function subscribeOfflineStoreClear(listener: () => void): () => void {
+  return getOfflineStore().subscribeClear(listener);
+}
+
 export function readOfflineStoreSpaceId(): Promise<string | null> {
   return getOfflineStore().readActiveSpaceId();
 }
@@ -808,8 +1542,9 @@ export function readOfflineStoreOwnerId(): Promise<string | null> {
 export function ensureOfflineSpace(
   spaceId: string,
   ownerId?: string | null,
+  options?: EnsureOfflineSpaceOptions,
 ): Promise<EnsureOfflineSpaceResult> {
-  return getOfflineStore().ensureSpace(spaceId, ownerId);
+  return getOfflineStore().ensureSpace(spaceId, ownerId, options);
 }
 
 export function isAuthRejectedError(error: unknown): boolean {
@@ -871,6 +1606,84 @@ export async function recoverAuthorizedOfflineSpaceId(params?: {
   return cachedSpaceId;
 }
 
+export async function isOfflineOwnerAuthorized(
+  ownerId: string | null | undefined,
+  params?: {
+    readonly store?: OfflineStore | undefined;
+    readonly readSessionIdentity?:
+      (() => Promise<BrowserSessionIdentity>) | undefined;
+  },
+): Promise<boolean> {
+  const store = params?.store ?? getOfflineStore();
+  const session = await (
+    params?.readSessionIdentity ?? readBrowserSessionIdentity
+  )();
+  if (session.kind === "not_configured") {
+    return true;
+  }
+  if (session.kind === "signed_out") {
+    await store.clear();
+    return false;
+  }
+  if (
+    ownerId !== undefined &&
+    ownerId !== null &&
+    ownerId.length > 0 &&
+    session.userId !== ownerId
+  ) {
+    await store.clear();
+    return false;
+  }
+  return true;
+}
+
+export function subscribeOfflineAuthInvalidation(
+  onInvalidate: () => void,
+): () => void {
+  const unsubscribeStoreClear = getOfflineStore().subscribeClear(onInvalidate);
+  if (typeof window === "undefined" || readSupabasePublicEnv() === null) {
+    return unsubscribeStoreClear;
+  }
+  let lastObservedUserId: string | null = null;
+  const supabase = createBrowserSupabaseClient();
+  const {
+    data: { subscription },
+  } = supabase.auth.onAuthStateChange(
+    (
+      event: string,
+      session: { readonly user?: { readonly id?: string } } | null,
+    ) => {
+      if (event === "SIGNED_OUT") {
+        lastObservedUserId = null;
+        void clearOfflineStore().catch(() => undefined);
+        return;
+      }
+      const nextUserId = session?.user?.id;
+      if (typeof nextUserId !== "string" || nextUserId.length === 0) {
+        return;
+      }
+      if (lastObservedUserId !== null && lastObservedUserId !== nextUserId) {
+        lastObservedUserId = nextUserId;
+        void clearOfflineStore().catch(() => undefined);
+        return;
+      }
+      lastObservedUserId = nextUserId;
+      void readOfflineStoreOwnerId()
+        .then((storedOwnerId) => {
+          if (storedOwnerId !== null && storedOwnerId !== nextUserId) {
+            return clearOfflineStore();
+          }
+          return undefined;
+        })
+        .catch(() => undefined);
+    },
+  );
+  return () => {
+    unsubscribeStoreClear();
+    subscription.unsubscribe();
+  };
+}
+
 export function saveOfflineNoteDraft(
   input: SaveOfflineNoteDraftInput,
 ): Promise<OfflineNoteDraft> {
@@ -905,4 +1718,66 @@ export function flushOfflineNoteDrafts(params: {
   }>;
 }): Promise<FlushOfflineNoteDraftsResult> {
   return getOfflineStore().flushDrafts(params);
+}
+
+export function enqueueOfflineReviewEvent(
+  input: EnqueueOfflineReviewEventInput,
+): Promise<OfflineReviewEvent> {
+  return getOfflineStore().enqueueReviewEvent(input);
+}
+
+export function listOfflineReviewEvents(
+  spaceId: string,
+): Promise<readonly OfflineReviewEvent[]> {
+  return getOfflineStore().listReviewEvents(spaceId);
+}
+
+export function deleteOfflineReviewEvent(clientEventId: string): Promise<void> {
+  return getOfflineStore().deleteReviewEvent(clientEventId);
+}
+
+export function cacheDailyReviewPlan(params: {
+  readonly spaceId: string;
+  readonly ownerId?: string | null | undefined;
+  readonly projectId?: string | null | undefined;
+  readonly plan: DailyReviewPlan;
+  readonly cachedAt?: string | undefined;
+  readonly expectedGeneration?: number | undefined;
+}): Promise<CachedDailyReview> {
+  return getOfflineStore().cacheDailyReview(params);
+}
+
+export function readCachedDailyReviewPlan(params: {
+  readonly spaceId: string;
+  readonly projectId?: string | null | undefined;
+}): Promise<CachedDailyReview | null> {
+  return getOfflineStore().readCachedDailyReview(params);
+}
+
+export function pruneCachedDailyReviewPlans(params: {
+  readonly spaceId: string;
+  readonly events: readonly ReviewEventInput[];
+  readonly expectedGeneration?: number | undefined;
+}): Promise<void> {
+  return getOfflineStore().pruneCachedDailyReviews(params);
+}
+
+export function flushOfflineReviewQueue(params: {
+  readonly spaceId: string;
+  readonly pushSyncOps: (ops: readonly SyncPushOpInput[]) => Promise<{
+    readonly results: readonly SyncPushNoteOpResult[];
+  }>;
+}): Promise<FlushOfflineReviewQueueResult> {
+  return getOfflineStore().flushReviewEvents(params);
+}
+
+export async function flushAllOfflineQueues(params: {
+  readonly spaceId: string;
+  readonly pushSyncOps: (ops: readonly SyncPushOpInput[]) => Promise<{
+    readonly results: readonly SyncPushNoteOpResult[];
+  }>;
+}): Promise<FlushAllOfflineQueuesResult> {
+  const notes = await flushOfflineNoteDrafts(params);
+  const reviews = await flushOfflineReviewQueue(params);
+  return { notes, reviews };
 }

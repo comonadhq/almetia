@@ -26,6 +26,8 @@ import {
   SelectItem,
   SelectTrigger,
   SelectValue,
+  Switch,
+  SwitchThumb,
   Textarea,
   toast,
 } from "@almetia/ui";
@@ -47,8 +49,10 @@ import {
   createStandaloneHighlight,
   type HighlightItem,
   listHighlights,
+  listLearningEnrolmentsForSubjects,
   listProjects,
   type ProjectSummary,
+  setLearningEnrolment,
   updateStandaloneHighlight,
   upgradeRecallCard,
 } from "@/lib/api";
@@ -293,11 +297,17 @@ function HighlightAttributionMeta({ item }: { readonly item: HighlightItem }) {
 
 function HighlightCard({
   item,
+  enrolled,
+  enrolmentBusy,
+  onToggleEnrolment,
   onEdit,
   onAssign,
   onUpgrade,
 }: {
   readonly item: HighlightItem;
+  readonly enrolled: boolean;
+  readonly enrolmentBusy: boolean;
+  readonly onToggleEnrolment: (highlightId: string, enrol: boolean) => void;
   readonly onEdit: (item: HighlightItem) => void;
   readonly onAssign: (item: HighlightItem) => void;
   readonly onUpgrade: (highlightId: string, mode: "cloze" | "qa") => void;
@@ -342,6 +352,19 @@ function HighlightCard({
         ) : null}
 
         <HighlightAttributionMeta item={item} />
+
+        <Field className="flex-row items-center justify-between gap-2 border-t border-gray-alpha-100 pt-2">
+          <FieldLabel className="mb-0 text-xs font-medium text-muted-foreground">
+            Enrol in learning
+          </FieldLabel>
+          <Switch
+            checked={enrolled}
+            disabled={enrolmentBusy}
+            onCheckedChange={(checked) => onToggleEnrolment(item.id, checked)}
+          >
+            <SwitchThumb />
+          </Switch>
+        </Field>
 
         <div className="flex flex-wrap items-center gap-2 pt-1">
           {item.documentId === null ? (
@@ -718,6 +741,10 @@ export default function HighlightsPage() {
   const [editDialogOpen, setEditDialogOpen] = useState(false);
   const [editSessionId, setEditSessionId] = useState(0);
   const [projects, setProjects] = useState<readonly ProjectSummary[]>([]);
+  const [enrolledHighlightIds, setEnrolledHighlightIds] = useState<
+    ReadonlySet<string>
+  >(() => new Set());
+  const [busyEnrolmentId, setBusyEnrolmentId] = useState<string | null>(null);
   const [assignHighlight, setAssignHighlight] = useState<HighlightItem | null>(
     null,
   );
@@ -759,8 +786,27 @@ export default function HighlightsPage() {
             : {}),
           limit: 100,
         });
+        if (!requestGuard.isCurrent(token, viewKey)) {
+          return;
+        }
+        setLoadedHighlights({ view: viewKey, items: res.highlights });
+        const enrolmentsRes = await listLearningEnrolmentsForSubjects(client, {
+          status: "active",
+          highlightIds: res.highlights.map((hl) => hl.id),
+        }).catch(() => ({
+          enrolments: [],
+        }));
         if (requestGuard.isCurrent(token, viewKey)) {
-          setLoadedHighlights({ view: viewKey, items: res.highlights });
+          const activeIds = new Set<string>();
+          for (const enrolment of enrolmentsRes.enrolments) {
+            if (
+              enrolment.highlightId !== null &&
+              enrolment.status === "active"
+            ) {
+              activeIds.add(enrolment.highlightId);
+            }
+          }
+          setEnrolledHighlightIds(activeIds);
         }
       } catch (err) {
         if (requestGuard.isCurrent(token, viewKey)) {
@@ -790,12 +836,12 @@ export default function HighlightsPage() {
     async function loadActiveProjects() {
       try {
         const client = createApiClient();
-        const res = await listProjects(client, {
+        const projectsRes = await listProjects(client, {
           status: "active",
           limit: 100,
         });
         if (active) {
-          setProjects(res.projects);
+          setProjects(projectsRes.projects);
         }
       } catch {
         if (active) {
@@ -953,10 +999,48 @@ export default function HighlightsPage() {
     }
   }
 
+  async function handleToggleEnrolment(highlightId: string, enrol: boolean) {
+    setBusyEnrolmentId(highlightId);
+    try {
+      const client = createApiClient();
+      const res = await setLearningEnrolment(client, {
+        subject: { kind: "highlight", highlightId },
+        status: enrol ? "active" : "paused",
+      });
+      setEnrolledHighlightIds((prev) => {
+        const next = new Set(prev);
+        if (res.enrolment.status === "active") {
+          next.add(highlightId);
+        } else {
+          next.delete(highlightId);
+        }
+        return next;
+      });
+      toast.success(
+        res.enrolment.status === "active"
+          ? "Highlight enrolled in learning."
+          : "Highlight paused from learning.",
+      );
+    } catch (err) {
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : "Could not update learning enrolment.",
+      );
+    } finally {
+      setBusyEnrolmentId((prev) => (prev === highlightId ? null : prev));
+    }
+  }
+
   async function handleUpgrade(highlightId: string, mode: "cloze" | "qa") {
     try {
       const client = createApiClient();
       const res = await upgradeRecallCard(client, { highlightId, mode });
+      setEnrolledHighlightIds((prev) => {
+        const next = new Set(prev);
+        next.add(highlightId);
+        return next;
+      });
       toast.success(
         `Created active ${res.card.mode} Recall Card: ${res.card.front.slice(0, 64)}`,
       );
@@ -1081,6 +1165,11 @@ export default function HighlightsPage() {
               <li key={item.id} id={`highlight-${item.id}`}>
                 <HighlightCard
                   item={item}
+                  enrolled={enrolledHighlightIds.has(item.id)}
+                  enrolmentBusy={busyEnrolmentId === item.id}
+                  onToggleEnrolment={(id, enrol) =>
+                    void handleToggleEnrolment(id, enrol)
+                  }
                   onEdit={(target) => {
                     editLookupSeqRef.current += 1;
                     openEditSession(target);

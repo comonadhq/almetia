@@ -11,6 +11,8 @@ import {
   Field,
   FieldLabel,
   Input,
+  Switch,
+  SwitchThumb,
   Textarea,
   toast,
 } from "@almetia/ui";
@@ -41,12 +43,21 @@ export function DocumentHighlightsSidebar({
   documentId,
   highlights,
   resolvedByHighlightId,
+  enrolledHighlightIds,
+  busyEnrolmentId = null,
+  onToggleEnrolment,
+  onHighlightEnrolled,
   onLocateHighlight,
   onHighlightsChanged,
 }: {
   readonly documentId: string;
   readonly highlights: readonly HighlightItem[];
   readonly resolvedByHighlightId: ReadonlyMap<string, ResolvedHighlightAnchor>;
+  readonly enrolledHighlightIds?: ReadonlySet<string> | undefined;
+  readonly busyEnrolmentId?: string | null | undefined;
+  readonly onToggleEnrolment?:
+    ((highlightId: string, nextEnrolled: boolean) => void) | undefined;
+  readonly onHighlightEnrolled?: ((highlightId: string) => void) | undefined;
   readonly onLocateHighlight: (highlightId: string) => void;
   readonly onHighlightsChanged: () => Promise<void>;
 }) {
@@ -89,6 +100,7 @@ export function DocumentHighlightsSidebar({
     try {
       const client = createApiClient();
       const res = await upgradeRecallCard(client, { highlightId, mode });
+      onHighlightEnrolled?.(highlightId);
       toast.success(
         `Created active ${res.card.mode} Recall Card: ${res.card.front.slice(0, 72)}`,
       );
@@ -170,6 +182,22 @@ export function DocumentHighlightsSidebar({
                 </blockquote>
                 {hl.note ? (
                   <p className="text-xs text-muted-foreground">{hl.note}</p>
+                ) : null}
+                {onToggleEnrolment !== undefined ? (
+                  <Field className="flex-row items-center justify-between gap-2 border-t border-gray-alpha-100 pt-2">
+                    <FieldLabel className="mb-0 text-xs font-medium text-muted-foreground">
+                      Enrol in learning
+                    </FieldLabel>
+                    <Switch
+                      checked={enrolledHighlightIds?.has(hl.id) ?? false}
+                      disabled={busyEnrolmentId === hl.id}
+                      onCheckedChange={(checked) =>
+                        onToggleEnrolment(hl.id, checked)
+                      }
+                    >
+                      <SwitchThumb />
+                    </Switch>
+                  </Field>
                 ) : null}
                 <div className="flex flex-wrap gap-1.5">
                   <Button

@@ -2,7 +2,9 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import {
   bootSpaceDb,
+  highlights,
   learningEnrolments,
+  notes,
   recallCards,
   reviewEvents,
   type SpaceDb,
@@ -959,5 +961,102 @@ describe("B13 learning enrolments, review events, project pause, scopes, and syn
       }),
     );
     expect(freshPush.results[0]?.status).toBe("applied");
+  });
+
+  test("filters learning.listEnrolments by highlightIds and noteIds past the 200-row cap", async () => {
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/b13", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+    });
+
+    const oldHighlightId = randomUUID();
+    const oldNoteId = randomUUID();
+    const olderTs = new Date("2025-01-01T00:00:00.000Z");
+    const newerTs = new Date("2026-12-01T12:00:00.000Z");
+
+    await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const fillerHighlightIds = Array.from({ length: 205 }, () =>
+          randomUUID(),
+        );
+        await tx.insert(highlights).values([
+          {
+            id: oldHighlightId,
+            spaceId,
+            text: "Older enrolled highlight outside top 200.",
+            provenance: "unverified",
+            contentHash: `hash-old-${oldHighlightId}`,
+            createdAt: olderTs,
+            updatedAt: olderTs,
+          },
+          ...fillerHighlightIds.map((id, idx) => ({
+            id,
+            spaceId,
+            text: `Newer filler highlight ${String(idx)}`,
+            provenance: "unverified",
+            contentHash: `hash-filler-${id}`,
+            createdAt: newerTs,
+            updatedAt: newerTs,
+          })),
+        ]);
+        await tx.insert(notes).values({
+          id: oldNoteId,
+          spaceId,
+          title: "Older Enrolled Note",
+          slug: `older-enrolled-note-${oldNoteId.slice(0, 8)}`,
+          bodyMarkdown: "Body text.",
+          createdAt: olderTs,
+          updatedAt: olderTs,
+        });
+        await tx.insert(learningEnrolments).values([
+          {
+            spaceId,
+            highlightId: oldHighlightId,
+            status: "active",
+            enrolledAt: olderTs,
+            updatedAt: olderTs,
+          },
+          {
+            spaceId,
+            noteId: oldNoteId,
+            status: "active",
+            enrolledAt: olderTs,
+            updatedAt: olderTs,
+          },
+          ...fillerHighlightIds.map((id) => ({
+            spaceId,
+            highlightId: id,
+            status: "active",
+            enrolledAt: newerTs,
+            updatedAt: newerTs,
+          })),
+        ]);
+      },
+    );
+
+    const restRes = await app.request(
+      `/v1/learning/enrolments?status=active&highlightIds=${oldHighlightId}&noteIds=${oldNoteId}`,
+      { headers: { authorization: `Bearer ${jwt}` } },
+    );
+    expect(restRes.status).toBe(200);
+    const body = z
+      .object({
+        enrolments: z.array(
+          z.object({
+            highlightId: z.string().nullable(),
+            noteId: z.string().nullable(),
+            status: z.string(),
+          }),
+        ),
+      })
+      .parse(await restRes.json());
+    expect(body.enrolments).toHaveLength(2);
+    expect(
+      body.enrolments.some((row) => row.highlightId === oldHighlightId),
+    ).toBe(true);
+    expect(body.enrolments.some((row) => row.noteId === oldNoteId)).toBe(true);
   });
 });
