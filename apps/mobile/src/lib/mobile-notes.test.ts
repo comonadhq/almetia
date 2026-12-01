@@ -958,4 +958,71 @@ describe("mobile offline Evergreen Notes", () => {
     ).toBe("First meeting notes.");
     store.close();
   });
+
+  test("rejects oversized mobile Note title or Markdown body before enqueueing or superseding an existing draft", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceId(SPACE_ID);
+    store.setActiveSpaceOwner(SPACE_ID, USER_ID);
+    markMobileSpaceVerified({
+      userId: USER_ID,
+      spaceId: SPACE_ID,
+      syncEpoch: getMobileSyncEpoch(),
+      store,
+    });
+
+    const valid = saveMobileNoteDraft({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      title: "a".repeat(300),
+      bodyMarkdown: "b".repeat(200_000),
+      createdAtIso: "2026-12-01T14:00:00.000Z",
+    });
+    expect(valid.kind).toBe("ok");
+    if (valid.kind !== "ok") {
+      throw new Error("Expected boundary draft to succeed");
+    }
+    expect(
+      readVerifiedNoteDetail({
+        routeId: valid.routeId,
+        sessionUserId: USER_ID,
+        getStore: () => store,
+      }).note?.title.length,
+    ).toBe(300);
+
+    const tooLongTitle = commitMobileNoteDraftEdit({
+      currentRouteId: valid.routeId,
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      noteId: null,
+      title: "a".repeat(301),
+      slug: valid.draft.slug,
+      bodyMarkdown: "Short body.",
+      createdAtIso: "2026-12-01T14:01:00.000Z",
+    });
+    expect(tooLongTitle.kind).toBe("invalid");
+
+    const tooLongBody = commitMobileNoteDraftEdit({
+      currentRouteId: valid.routeId,
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      noteId: null,
+      title: "Valid Title",
+      slug: valid.draft.slug,
+      bodyMarkdown: "b".repeat(200_001),
+      createdAtIso: "2026-12-01T14:02:00.000Z",
+    });
+    expect(tooLongBody.kind).toBe("invalid");
+
+    expect(store.listOutbox({ spaceId: SPACE_ID })).toHaveLength(1);
+    expect(
+      readVerifiedNoteDetail({
+        routeId: valid.routeId,
+        sessionUserId: USER_ID,
+        getStore: () => store,
+      }).note?.bodyMarkdown.length,
+    ).toBe(200_000);
+    store.close();
+  });
 });

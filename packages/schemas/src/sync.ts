@@ -8,7 +8,12 @@ import {
   StandaloneHighlightCreateInputSchema,
   StandaloneHighlightUpdateInputSchema,
 } from "./highlights";
-import { NoteLinkInputSchema, NoteSlugSchema } from "./notes";
+import {
+  NOTE_BODY_MAX_LENGTH,
+  NOTE_TITLE_MAX_LENGTH,
+  NoteLinkInputSchema,
+  NoteSlugSchema,
+} from "./notes";
 import { ProjectStatusSchema } from "./projects";
 import {
   LearningEnrolmentStatusSchema,
@@ -182,8 +187,8 @@ export const NoteUpsertSyncOpSchema = z
     noteId: z.uuid().optional(),
     createOnly: z.boolean().optional(),
     slug: NoteSlugSchema,
-    title: z.string().min(1).max(300),
-    bodyMarkdown: z.string().max(200_000).default(""),
+    title: z.string().min(1).max(NOTE_TITLE_MAX_LENGTH),
+    bodyMarkdown: z.string().max(NOTE_BODY_MAX_LENGTH).default(""),
     links: z.array(NoteLinkInputSchema).max(50).optional(),
     baseUpdatedAt: BaseUpdatedAtSchema,
     baseSyncSeq: BaseSyncSeqSchema,

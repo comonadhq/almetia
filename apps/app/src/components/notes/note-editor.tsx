@@ -2,6 +2,8 @@
 
 import {
   type KnowledgeEntityType,
+  NOTE_BODY_MAX_LENGTH,
+  NOTE_TITLE_MAX_LENGTH,
   NoteSlugSchema,
   parseNoteReferences,
   serializeNoteReference,
@@ -160,12 +162,25 @@ function isOfflineNetworkFailure(error: unknown): boolean {
 function validateNoteDraftFields(
   title: string,
   slugInput: string,
+  bodyMarkdown: string,
 ):
   | { readonly ok: true; readonly title: string; readonly slug: string }
   | { readonly ok: false; readonly message: string } {
   const cleanTitle = title.trim();
   if (cleanTitle.length === 0) {
     return { ok: false, message: "Note title is required." };
+  }
+  if (cleanTitle.length > NOTE_TITLE_MAX_LENGTH) {
+    return {
+      ok: false,
+      message: `Note title must be ${String(NOTE_TITLE_MAX_LENGTH)} characters or fewer.`,
+    };
+  }
+  if (bodyMarkdown.length > NOTE_BODY_MAX_LENGTH) {
+    return {
+      ok: false,
+      message: `Note Markdown body must be ${NOTE_BODY_MAX_LENGTH.toLocaleString("en-US")} characters or fewer.`,
+    };
   }
   const candidateSlug =
     slugInput.trim().length > 0
@@ -861,7 +876,7 @@ export function NoteEditor({
       setErrorBanner("Active Space is not loaded yet.");
       return null;
     }
-    const validated = validateNoteDraftFields(title, slug);
+    const validated = validateNoteDraftFields(title, slug, bodyMarkdown);
     if (!validated.ok) {
       setErrorBanner(validated.message);
       return null;
@@ -944,7 +959,7 @@ export function NoteEditor({
     event.preventDefault();
     setErrorBanner(null);
 
-    const validated = validateNoteDraftFields(title, slug);
+    const validated = validateNoteDraftFields(title, slug, bodyMarkdown);
     if (!validated.ok) {
       setErrorBanner(validated.message);
       return;

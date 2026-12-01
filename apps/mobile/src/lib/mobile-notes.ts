@@ -2,6 +2,8 @@ import {
   allocateAvailableNoteSlug,
   extractBacklinkExcerpt,
   type KnowledgeEntityType,
+  NOTE_BODY_MAX_LENGTH,
+  NOTE_TITLE_MAX_LENGTH,
   NoteSlugSchema,
   NoteUpsertSyncOpSchema,
   parseNoteReferences,
@@ -514,6 +516,18 @@ export function saveMobileNoteDraft(params: {
   if (title.length === 0) {
     return { kind: "invalid", message: "Note title is required." };
   }
+  if (title.length > NOTE_TITLE_MAX_LENGTH) {
+    return {
+      kind: "invalid",
+      message: `Note title must be ${String(NOTE_TITLE_MAX_LENGTH)} characters or fewer.`,
+    };
+  }
+  if (params.bodyMarkdown.length > NOTE_BODY_MAX_LENGTH) {
+    return {
+      kind: "invalid",
+      message: `Note Markdown body must be ${NOTE_BODY_MAX_LENGTH.toLocaleString("en-US")} characters or fewer.`,
+    };
+  }
   const store = getStoreOnce();
   const normalizedNoteId =
     params.noteId !== undefined &&
@@ -563,6 +577,30 @@ export function saveMobileNoteDraft(params: {
       };
     }
     finalSlug = parsedAllocated.data;
+  }
+
+  const candidateOp = NoteUpsertSyncOpSchema.safeParse({
+    clientOpId: "00000000-0000-4000-8000-000000000000",
+    kind: "note.upsert",
+    ...(normalizedNoteId !== undefined
+      ? { noteId: normalizedNoteId }
+      : { createOnly: true }),
+    title,
+    slug: finalSlug,
+    bodyMarkdown: params.bodyMarkdown,
+    ...(params.baseSyncSeq !== undefined && params.baseSyncSeq !== null
+      ? { baseSyncSeq: params.baseSyncSeq }
+      : {}),
+    ...(params.baseUpdatedAt !== undefined && params.baseUpdatedAt !== null
+      ? { baseUpdatedAt: params.baseUpdatedAt }
+      : {}),
+  });
+  if (!candidateOp.success) {
+    return {
+      kind: "invalid",
+      message:
+        candidateOp.error.issues[0]?.message ?? "Note draft failed validation.",
+    };
   }
 
   const draft = store.enqueueNoteDraft({

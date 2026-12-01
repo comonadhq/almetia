@@ -1487,4 +1487,50 @@ describe("Web Evergreen Notes editor and offline store [control:notes-offline-dr
       "Server line. Draft edit. Typed during detail flush.",
     );
   });
+
+  test("rejects oversized Note title or Markdown body before saving a web offline draft", async () => {
+    installFetchMock((url) => {
+      if (url.includes("/trpc/space.me")) {
+        return trpcOk(makeSpaceResponse(SPACE_A));
+      }
+      if (url.includes("/trpc/notes.list")) {
+        return trpcOk({ notes: [] });
+      }
+      if (url.includes("/trpc/documents.list")) {
+        return trpcOk({ documents: [] });
+      }
+      if (url.includes("/trpc/highlights.list")) {
+        return trpcOk({ highlights: [] });
+      }
+      return trpcOk({});
+    });
+
+    const { default: NotesIndexPage } =
+      await import("@/app/(portal)/notes/page");
+    const user = userEvent.setup();
+    render(<NotesIndexPage />);
+
+    const newNoteButtons = await screen.findAllByRole("button", {
+      name: "New Note",
+    });
+    const firstBtn = newNoteButtons[0];
+    if (firstBtn === undefined) {
+      throw new Error("Expected New Note button");
+    }
+    await user.click(firstBtn);
+
+    const titleInput = await screen.findByRole("textbox", {
+      name: "Note title",
+    });
+    await user.click(titleInput);
+    await user.paste("t".repeat(301));
+    await user.click(
+      screen.getByRole("button", { name: "Save Offline Draft" }),
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole("alert").textContent).toContain("300");
+    });
+    expect(await listOfflineNoteDrafts(SPACE_A)).toEqual([]);
+  });
 });

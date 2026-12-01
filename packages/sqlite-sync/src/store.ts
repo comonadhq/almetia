@@ -2,6 +2,7 @@ import {
   CLIENT_OP_ID_MAX_LENGTH,
   fromSubjectColumns,
   type ItemSubject,
+  NoteUpsertSyncOpSchema,
   resolveProjectHighlights,
   SYNC_PUSH_OP_KINDS,
   type SyncPushOpInput,
@@ -3375,7 +3376,7 @@ export function createLocalSpaceStore(
         input.baseUpdatedAt ??
         existingNote?.updated_at;
 
-      const op: SyncPushOpInput = {
+      const op: SyncPushOpInput = NoteUpsertSyncOpSchema.parse({
         clientOpId,
         kind: "note.upsert",
         ...(resolvedNoteId !== undefined ? { noteId: resolvedNoteId } : {}),
@@ -3385,7 +3386,7 @@ export function createLocalSpaceStore(
         bodyMarkdown: input.bodyMarkdown,
         ...(baseSyncSeq !== undefined ? { baseSyncSeq } : {}),
         ...(baseUpdatedAt !== undefined ? { baseUpdatedAt } : {}),
-      };
+      });
 
       driver.transaction(() => {
         for (const oldId of supersedeIds) {

@@ -62,10 +62,13 @@ export interface SerializeNoteReferenceInput {
   readonly relation?: UserKnowledgeRelation | undefined;
 }
 
+export const NOTE_TITLE_MAX_LENGTH = 300;
+export const NOTE_BODY_MAX_LENGTH = 200_000;
+
 export const NoteCreateInputSchema = z.strictObject({
-  title: z.string().trim().min(1).max(300),
+  title: z.string().trim().min(1).max(NOTE_TITLE_MAX_LENGTH),
   slug: NoteSlugSchema.optional(),
-  bodyMarkdown: z.string().max(200_000).default(""),
+  bodyMarkdown: z.string().max(NOTE_BODY_MAX_LENGTH).default(""),
   links: z.array(NoteLinkInputSchema).max(50).optional(),
 });
 export type NoteCreateInput = z.infer<typeof NoteCreateInputSchema>;
@@ -78,9 +81,9 @@ export type NoteGetInput = z.infer<typeof NoteGetInputSchema>;
 export const NoteUpdateInputSchema = z
   .strictObject({
     id: z.uuid(),
-    title: z.string().trim().min(1).max(300).optional(),
+    title: z.string().trim().min(1).max(NOTE_TITLE_MAX_LENGTH).optional(),
     slug: NoteSlugSchema.optional(),
-    bodyMarkdown: z.string().max(200_000).optional(),
+    bodyMarkdown: z.string().max(NOTE_BODY_MAX_LENGTH).optional(),
     links: z.array(NoteLinkInputSchema).max(50).optional(),
   })
   .refine(
