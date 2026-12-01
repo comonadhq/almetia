@@ -588,4 +588,113 @@ describe("apps/api sync.push and 8-table sync.pull service (B11/S1)", () => {
       expect("payload" in ev).toBe(false);
     }
   });
+
+  test("locks and reconciles deduplicated fetching Documents before linking capture.create events", async () => {
+    const uniq = randomUUID().slice(0, 8);
+    const url = `https://example.com/race-dedup-${uniq}`;
+    const [doc] = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      (tx) =>
+        tx
+          .insert(documents)
+          .values({
+            spaceId,
+            kind: "web",
+            title: "In-flight Fetch Doc",
+            canonicalUrl: url,
+            readingStatus: "inbox",
+            brainStatus: "none",
+            fetchStatus: "fetching",
+          })
+          .returning({ id: documents.id }),
+    );
+    if (doc === undefined) throw new Error("Expected test Document");
+
+    let markWorkerLocked: () => void = () => undefined;
+    const workerLocked = new Promise<void>((resolve) => {
+      markWorkerLocked = resolve;
+    });
+    let releaseWorker: () => void = () => undefined;
+    const workerCanCommit = new Promise<void>((resolve) => {
+      releaseWorker = resolve;
+    });
+
+    const workerPromise = spaceDb.client.begin(async (tx) => {
+      await tx`
+        update public.documents
+        set fetch_status = 'ready', fetch_error = null
+        where space_id = ${spaceId}::uuid and id = ${doc.id}::uuid
+      `;
+      await tx`
+        update public.capture_events
+        set state = 'completed', completed_at = now()
+        where space_id = ${spaceId}::uuid
+          and result_document_id = ${doc.id}::uuid
+          and state = 'processing'
+      `;
+      markWorkerLocked();
+      await workerCanCommit;
+    });
+
+    await workerLocked;
+
+    const transport = createInMemoryJobTransport();
+    let pushSettledBeforeCommit = false;
+    const pushPromise = pushSpaceOps(
+      spaceDb,
+      fullPrincipal,
+      transport,
+      SyncPushInputSchema.parse({
+        ops: [
+          {
+            clientOpId: `cap-race-${uniq}`,
+            kind: "capture.create",
+            provider: "ios_share",
+            url,
+          },
+        ],
+      }),
+    ).then((res) => {
+      pushSettledBeforeCommit = true;
+      return res;
+    });
+
+    const deadline = Date.now() + 2_000;
+    while (!pushSettledBeforeCommit && Date.now() < deadline) {
+      const waiters = await spaceDb.client<{ waiting: boolean }[]>`
+        select exists (
+          select 1
+          from pg_locks l
+          where not l.granted
+            and l.locktype in ('transactionid', 'tuple')
+        ) as waiting
+      `;
+      if (waiters[0]?.waiting === true) break;
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+
+    const settledEarly = pushSettledBeforeCommit;
+    releaseWorker();
+    await workerPromise;
+    const pushRes = await pushPromise;
+
+    const opRes = pushRes.results[0];
+    expect(opRes?.status).toBe("applied");
+    if (opRes?.status !== "applied" || !opRes.captureEventId) {
+      throw new Error("Expected applied capture.create result");
+    }
+    expect(opRes.deduplicated).toBe(true);
+    expect(settledEarly).toBe(false);
+
+    const [capRow] = await spaceDb.db
+      .select({
+        state: captureEvents.state,
+        resultDocumentId: captureEvents.resultDocumentId,
+      })
+      .from(captureEvents)
+      .where(eq(captureEvents.id, opRes.captureEventId));
+    expect(capRow?.resultDocumentId).toBe(doc.id);
+    expect(capRow?.state).toBe("completed");
+  });
 });

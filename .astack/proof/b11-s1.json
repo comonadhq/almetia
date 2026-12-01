@@ -56,6 +56,10 @@
       "obligation": "B11-SCOPE-1"
     },
     {
+      "path": "apps/api/src/services/captures.ts",
+      "obligation": "B11-IDEM-1"
+    },
+    {
       "path": "apps/api/src/services/sync.ts",
       "obligation": "B11-CONFLICT-1"
     },

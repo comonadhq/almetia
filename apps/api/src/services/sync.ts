@@ -55,6 +55,8 @@ import {
 import {
   attachDocumentToProject,
   computeCapturePayloadDigest,
+  linkCaptureEventAndReconcileDocumentInTx,
+  linkCaptureEventResultInTx,
   transitionCaptureEvent,
 } from "./captures";
 import {
@@ -498,56 +500,19 @@ async function executeCaptureCreateOp(
     }
   }
 
-  if (!shouldDispatchCache && doc.fetchStatus === "ready") {
-    await sp.execute(sql`
-      select id from public.complete_capture_event(
-        ${spaceId}::uuid,
-        ${freshRow.id}::uuid,
-        ${claimToken}::uuid,
-        ${doc.id}::uuid,
-        null::uuid,
-        null::uuid,
-        ${effectiveResolvedToInbox}::boolean,
-        ${false}::boolean
-      )
-    `);
-  } else if (!shouldDispatchCache && doc.fetchStatus === "failed") {
-    await sp.execute(sql`
-      select id from public.link_capture_event_result(
-        ${spaceId}::uuid,
-        ${freshRow.id}::uuid,
-        ${claimToken}::uuid,
-        ${doc.id}::uuid,
-        ${effectiveResolvedToInbox}::boolean,
-        ${false}::boolean,
-        ${DEFAULT_CAPTURE_LEASE_SECONDS}::integer
-      )
-    `);
-    const errorMessage = doc.fetchError ?? "Document caching failed";
-    const errorCode = errorMessage.split(":")[0]?.trim() || errorMessage;
-    await sp.execute(sql`
-      select id from public.fail_capture_event(
-        ${spaceId}::uuid,
-        ${freshRow.id}::uuid,
-        ${claimToken}::uuid,
-        ${errorCode}::text,
-        ${errorMessage}::text,
-        ${effectiveResolvedToInbox}::boolean,
-        ${false}::boolean
-      )
-    `);
-  } else {
-    await sp.execute(sql`
-      select id from public.link_capture_event_result(
-        ${spaceId}::uuid,
-        ${freshRow.id}::uuid,
-        ${claimToken}::uuid,
-        ${doc.id}::uuid,
-        ${effectiveResolvedToInbox}::boolean,
-        ${false}::boolean,
-        ${DEFAULT_CAPTURE_LEASE_SECONDS}::integer
-      )
-    `);
+  const linkParams = {
+    eventId: freshRow.id,
+    claimToken,
+    resultDocumentId: doc.id,
+    resolvedToInbox: effectiveResolvedToInbox,
+    clearDestinationProject: false,
+    leaseSeconds: DEFAULT_CAPTURE_LEASE_SECONDS,
+  };
+  const linked = shouldDispatchCache
+    ? await linkCaptureEventResultInTx(sp, spaceId, linkParams)
+    : await linkCaptureEventAndReconcileDocumentInTx(sp, spaceId, linkParams);
+  if (linked.kind === "fenced_out") {
+    throw new Error("Capture claim lost while linking capture.create result");
   }
 
   return {

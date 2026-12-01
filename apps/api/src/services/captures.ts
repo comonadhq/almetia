@@ -532,7 +532,7 @@ export async function recordCaptureEvent(
   );
 }
 
-async function linkCaptureEventResultInTx(
+export async function linkCaptureEventResultInTx(
   tx: AlmetiaDb,
   spaceId: string,
   input: {
@@ -564,7 +564,7 @@ async function linkCaptureEventResultInTx(
   return { kind: "updated", event: sqlRowToDetail(rows[0]) };
 }
 
-async function linkCaptureEventAndReconcileDocumentInTx(
+export async function linkCaptureEventAndReconcileDocumentInTx(
   tx: AlmetiaDb,
   spaceId: string,
   input: {
