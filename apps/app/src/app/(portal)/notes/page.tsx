@@ -41,6 +41,7 @@ import {
   flushOfflineNoteDrafts,
   listOfflineNoteDrafts,
   type OfflineNoteDraft,
+  recoverAuthorizedOfflineSpaceId,
 } from "@/lib/offline-store";
 
 function OfflineDraftsBanner({
@@ -224,8 +225,15 @@ export default function NotesIndexPage() {
           listHighlights(client, { limit: 100 }),
         ]);
 
-      const resolvedSpaceId =
-        spaceRes.status === "fulfilled" ? spaceRes.value.id : null;
+      let resolvedSpaceId: string | null = null;
+      if (spaceRes.status === "fulfilled") {
+        resolvedSpaceId = spaceRes.value.id;
+        await ensureOfflineSpace(resolvedSpaceId, spaceRes.value.ownerId);
+      } else {
+        resolvedSpaceId = await recoverAuthorizedOfflineSpaceId({
+          error: spaceRes.reason,
+        });
+      }
       const loadedNotes =
         notesRes.status === "fulfilled" ? notesRes.value.notes : [];
       setNotes(loadedNotes);
@@ -265,8 +273,10 @@ export default function NotesIndexPage() {
 
       if (resolvedSpaceId !== null) {
         setSpaceId(resolvedSpaceId);
-        await ensureOfflineSpace(resolvedSpaceId);
         setOfflineDrafts(await listOfflineNoteDrafts(resolvedSpaceId));
+      } else {
+        setSpaceId(null);
+        setOfflineDrafts([]);
       }
     } finally {
       setLoading(false);

@@ -21,9 +21,12 @@ import {
   type NoteDetailResponse,
 } from "@/lib/api";
 import {
+  clearOfflineStore,
   ensureOfflineSpace,
   getOfflineNoteDraft,
+  isAuthRejectedError,
   type OfflineNoteDraft,
+  recoverAuthorizedOfflineSpaceId,
 } from "@/lib/offline-store";
 
 type LoadStatus = "loading" | "ready" | "not_found" | "error";
@@ -62,15 +65,33 @@ export default function NoteDetailPage() {
           listNotes(client, { limit: 100 }),
         ]);
 
-      const resolvedSpaceId =
-        spaceRes.status === "fulfilled"
-          ? spaceRes.value.id
-          : detailRes.status === "fulfilled"
-            ? (detailRes.value.note.spaceId ?? null)
-            : null;
-      if (resolvedSpaceId !== null) {
+      const authRejected =
+        (spaceRes.status === "rejected" &&
+          isAuthRejectedError(spaceRes.reason)) ||
+        (detailRes.status === "rejected" &&
+          isAuthRejectedError(detailRes.reason));
+
+      let resolvedSpaceId: string | null = null;
+      if (authRejected) {
+        await clearOfflineStore();
+        setSpaceId(null);
+        setOfflineDraft(null);
+      } else if (spaceRes.status === "fulfilled") {
+        resolvedSpaceId = spaceRes.value.id;
+        setSpaceId(resolvedSpaceId);
+        await ensureOfflineSpace(resolvedSpaceId, spaceRes.value.ownerId);
+      } else if (
+        detailRes.status === "fulfilled" &&
+        detailRes.value.note.spaceId !== undefined
+      ) {
+        resolvedSpaceId = detailRes.value.note.spaceId;
         setSpaceId(resolvedSpaceId);
         await ensureOfflineSpace(resolvedSpaceId);
+      } else {
+        resolvedSpaceId = await recoverAuthorizedOfflineSpaceId({
+          error: spaceRes.status === "rejected" ? spaceRes.reason : undefined,
+        });
+        setSpaceId(resolvedSpaceId);
       }
 
       const targets: NoteMentionTarget[] = [];
@@ -127,7 +148,7 @@ export default function NoteDetailPage() {
         return;
       }
 
-      if (resolvedSpaceId !== null) {
+      if (!authRejected && resolvedSpaceId !== null) {
         const draft = await getOfflineNoteDraft(resolvedSpaceId, noteId);
         if (draft !== null) {
           setOfflineDraft(draft);
@@ -138,8 +159,11 @@ export default function NoteDetailPage() {
               title: draft.title,
               slug: draft.slug,
               bodyMarkdown: draft.bodyMarkdown,
+              ...(draft.baseSyncSeq !== undefined
+                ? { syncSeq: draft.baseSyncSeq }
+                : {}),
               createdAt: draft.updatedAt,
-              updatedAt: draft.updatedAt,
+              updatedAt: draft.baseUpdatedAt ?? draft.updatedAt,
             },
             outgoingLinks: [],
             backlinks: [],

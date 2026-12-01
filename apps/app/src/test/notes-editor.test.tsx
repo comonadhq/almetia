@@ -7,6 +7,7 @@ import {
   ensureOfflineSpace,
   flushOfflineNoteDrafts,
   listOfflineNoteDrafts,
+  recoverAuthorizedOfflineSpaceId,
   resetDefaultOfflineStoreForTests,
   saveOfflineNoteDraft,
 } from "@/lib/offline-store";
@@ -462,5 +463,88 @@ describe("Web Evergreen Notes editor and offline store [control:notes-offline-dr
     });
     expect(interruptedBatches).toEqual([100]);
     expect(await store.readActiveSpaceId()).toBeNull();
+  });
+
+  test("recovers cached Space offline on /notes/[id] and /notes when API is unreachable, while wiping on HTTP 401", async () => {
+    await saveOfflineNoteDraft({
+      spaceId: SPACE_A,
+      noteId: NOTE_ID,
+      title: "Offline Recovery Note",
+      slug: "offline-recovery-note",
+      bodyMarkdown: "Draft preserved while API is unreachable.",
+      baseSyncSeq: 12,
+      baseUpdatedAt: "2026-12-01T09:00:00.000Z",
+    });
+
+    installFetchMock(() => {
+      throw new TypeError("Failed to fetch");
+    });
+
+    testNavigation.params = { id: NOTE_ID };
+    const { default: NoteDetailPage } =
+      await import("@/app/(portal)/notes/[id]/page");
+    const detailRender = render(<NoteDetailPage />);
+
+    const editor = await screen.findByRole("textbox", { name: "Note body" });
+    await waitFor(() => {
+      if (!(editor instanceof HTMLTextAreaElement)) {
+        throw new Error("Expected textarea");
+      }
+      expect(editor.value).toBe("Draft preserved while API is unreachable.");
+      expect(screen.getByText("Offline draft queued")).toBeTruthy();
+    });
+    detailRender.unmount();
+
+    const { default: NotesIndexPage } =
+      await import("@/app/(portal)/notes/page");
+    const indexRender = render(<NotesIndexPage />);
+    await waitFor(() => {
+      expect(screen.getByText("Offline drafts (1)")).toBeTruthy();
+      expect(screen.getByText("Offline Recovery Note")).toBeTruthy();
+    });
+    indexRender.unmount();
+
+    installFetchMock(
+      () =>
+        new Response(JSON.stringify({ message: "Unauthorized" }), {
+          status: 401,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+
+    const unauthorizedRender = render(<NoteDetailPage />);
+    await waitFor(async () => {
+      expect(screen.getByText("Could not load Note")).toBeTruthy();
+      expect(await listOfflineNoteDrafts(SPACE_A)).toEqual([]);
+    });
+    unauthorizedRender.unmount();
+
+    const isolatedStore = createOfflineStore({ indexedDB: null });
+    await isolatedStore.ensureSpace(SPACE_A, "user-a");
+    await isolatedStore.saveDraft({
+      spaceId: SPACE_A,
+      title: "User A Secret",
+      slug: "user-a-secret",
+      bodyMarkdown: "Only for user A.",
+    });
+    expect(
+      await recoverAuthorizedOfflineSpaceId({
+        store: isolatedStore,
+        readSessionIdentity: async () => ({
+          kind: "authenticated",
+          userId: "user-a",
+        }),
+      }),
+    ).toBe(SPACE_A);
+    expect(
+      await recoverAuthorizedOfflineSpaceId({
+        store: isolatedStore,
+        readSessionIdentity: async () => ({
+          kind: "authenticated",
+          userId: "user-b",
+        }),
+      }),
+    ).toBeNull();
+    expect(await isolatedStore.readActiveSpaceId()).toBeNull();
   });
 });

@@ -5,12 +5,15 @@ import {
   type SyncPushOpInput,
 } from "@almetia/schemas";
 import { z } from "zod";
+import { createBrowserSupabaseClient } from "./supabase/browser";
+import { readSupabasePublicEnv } from "./supabase/env";
 
 const OFFLINE_DB_NAME = "almetia-offline-v1";
 const OFFLINE_DB_VERSION = 1;
 const META_STORE = "meta";
 const DRAFTS_STORE = "note_drafts";
 const ACTIVE_SPACE_KEY = "active_space_id";
+const ACTIVE_OWNER_KEY = "active_owner_id";
 const FALLBACK_STORAGE_KEY = "almetia:offline-store:v1";
 
 export const OfflineNoteDraftStatusSchema = z.enum([
@@ -45,6 +48,7 @@ const MetaRecordSchema = z.object({
 
 const FallbackStateSchema = z.object({
   activeSpaceId: z.string().nullable(),
+  activeOwnerId: z.string().nullable().optional().default(null),
   drafts: z.array(OfflineNoteDraftSchema),
 });
 
@@ -93,9 +97,18 @@ export interface FlushOfflineNoteDraftsResult {
   readonly appliedNotes: readonly AppliedOfflineNote[];
 }
 
+export type BrowserSessionIdentity =
+  | { readonly kind: "not_configured" }
+  | { readonly kind: "signed_out" }
+  | { readonly kind: "authenticated"; readonly userId: string };
+
 export interface OfflineStore {
   readonly readActiveSpaceId: () => Promise<string | null>;
-  readonly ensureSpace: (spaceId: string) => Promise<EnsureOfflineSpaceResult>;
+  readonly readActiveOwnerId: () => Promise<string | null>;
+  readonly ensureSpace: (
+    spaceId: string,
+    ownerId?: string | null,
+  ) => Promise<EnsureOfflineSpaceResult>;
   readonly saveDraft: (
     input: SaveOfflineNoteDraftInput,
   ) => Promise<OfflineNoteDraft>;
@@ -250,10 +263,12 @@ function createIndexedDbBackend(factory: IDBFactory): OfflineStoreBackend {
 
 function readLocalStorageFallback(): {
   activeSpaceId: string | null;
+  activeOwnerId: string | null;
   drafts: Map<string, OfflineNoteDraft>;
 } {
   const empty = {
     activeSpaceId: null,
+    activeOwnerId: null,
     drafts: new Map<string, OfflineNoteDraft>(),
   };
   if (typeof globalThis.localStorage === "undefined") {
@@ -266,6 +281,7 @@ function readLocalStorageFallback(): {
     if (!parsed.success) return empty;
     return {
       activeSpaceId: parsed.data.activeSpaceId,
+      activeOwnerId: parsed.data.activeOwnerId,
       drafts: new Map(
         parsed.data.drafts.map((draft) => [draft.draftKey, draft]),
       ),
@@ -277,6 +293,7 @@ function readLocalStorageFallback(): {
 
 function writeLocalStorageFallback(state: {
   readonly activeSpaceId: string | null;
+  readonly activeOwnerId: string | null;
   readonly drafts: ReadonlyMap<string, OfflineNoteDraft>;
 }): void {
   if (typeof globalThis.localStorage === "undefined") {
@@ -287,6 +304,7 @@ function writeLocalStorageFallback(state: {
       FALLBACK_STORAGE_KEY,
       JSON.stringify({
         activeSpaceId: state.activeSpaceId,
+        activeOwnerId: state.activeOwnerId,
         drafts: Array.from(state.drafts.values()),
       }),
     );
@@ -298,6 +316,7 @@ function writeLocalStorageFallback(state: {
 function createStorageFallbackBackend(): OfflineStoreBackend {
   let memoryFallback: {
     activeSpaceId: string | null;
+    activeOwnerId: string | null;
     drafts: Map<string, OfflineNoteDraft>;
   } | null = null;
 
@@ -307,6 +326,7 @@ function createStorageFallbackBackend(): OfflineStoreBackend {
     }
     memoryFallback ??= {
       activeSpaceId: null,
+      activeOwnerId: null,
       drafts: new Map<string, OfflineNoteDraft>(),
     };
     return memoryFallback;
@@ -314,6 +334,7 @@ function createStorageFallbackBackend(): OfflineStoreBackend {
 
   function persistState(state: {
     activeSpaceId: string | null;
+    activeOwnerId: string | null;
     drafts: Map<string, OfflineNoteDraft>;
   }) {
     if (typeof globalThis.localStorage !== "undefined") {
@@ -325,14 +346,20 @@ function createStorageFallbackBackend(): OfflineStoreBackend {
 
   return {
     async getMeta(key) {
-      if (key !== ACTIVE_SPACE_KEY) return null;
-      return loadState().activeSpaceId;
+      const state = loadState();
+      if (key === ACTIVE_SPACE_KEY) return state.activeSpaceId;
+      if (key === ACTIVE_OWNER_KEY) return state.activeOwnerId;
+      return null;
     },
     async setMeta(key, value) {
-      if (key !== ACTIVE_SPACE_KEY) return;
       const state = loadState();
-      state.activeSpaceId = value;
-      persistState(state);
+      if (key === ACTIVE_SPACE_KEY) {
+        state.activeSpaceId = value;
+        persistState(state);
+      } else if (key === ACTIVE_OWNER_KEY) {
+        state.activeOwnerId = value;
+        persistState(state);
+      }
     },
     async getAllDrafts() {
       return Array.from(loadState().drafts.values());
@@ -350,6 +377,7 @@ function createStorageFallbackBackend(): OfflineStoreBackend {
     async clearAll() {
       const cleared = {
         activeSpaceId: null,
+        activeOwnerId: null,
         drafts: new Map<string, OfflineNoteDraft>(),
       };
       if (typeof globalThis.localStorage !== "undefined") {
@@ -403,11 +431,30 @@ export function createOfflineStore(options?: {
 
   async function ensureSpace(
     spaceId: string,
+    ownerId?: string | null,
   ): Promise<EnsureOfflineSpaceResult> {
+    const normalizedOwnerId =
+      ownerId !== undefined && ownerId !== null && ownerId.length > 0
+        ? ownerId
+        : null;
     const previousSpaceId = await backend.getMeta(ACTIVE_SPACE_KEY);
+    const previousOwnerId = await backend.getMeta(ACTIVE_OWNER_KEY);
     if (previousSpaceId !== null && previousSpaceId !== spaceId) {
       await backend.clearAll();
       await backend.setMeta(ACTIVE_SPACE_KEY, spaceId);
+      if (normalizedOwnerId !== null) {
+        await backend.setMeta(ACTIVE_OWNER_KEY, normalizedOwnerId);
+      }
+      return { spaceId, wiped: true, previousSpaceId };
+    }
+    if (
+      normalizedOwnerId !== null &&
+      previousOwnerId !== null &&
+      previousOwnerId !== normalizedOwnerId
+    ) {
+      await backend.clearAll();
+      await backend.setMeta(ACTIVE_SPACE_KEY, spaceId);
+      await backend.setMeta(ACTIVE_OWNER_KEY, normalizedOwnerId);
       return { spaceId, wiped: true, previousSpaceId };
     }
     if (previousSpaceId === null) {
@@ -418,9 +465,15 @@ export function createOfflineStore(options?: {
       if (hasForeign) {
         await backend.clearAll();
         await backend.setMeta(ACTIVE_SPACE_KEY, spaceId);
+        if (normalizedOwnerId !== null) {
+          await backend.setMeta(ACTIVE_OWNER_KEY, normalizedOwnerId);
+        }
         return { spaceId, wiped: true, previousSpaceId: null };
       }
       await backend.setMeta(ACTIVE_SPACE_KEY, spaceId);
+    }
+    if (normalizedOwnerId !== null && previousOwnerId !== normalizedOwnerId) {
+      await backend.setMeta(ACTIVE_OWNER_KEY, normalizedOwnerId);
     }
     return { spaceId, wiped: false, previousSpaceId };
   }
@@ -575,6 +628,7 @@ export function createOfflineStore(options?: {
 
   return {
     readActiveSpaceId: () => backend.getMeta(ACTIVE_SPACE_KEY),
+    readActiveOwnerId: () => backend.getMeta(ACTIVE_OWNER_KEY),
     ensureSpace,
     async saveDraft(input) {
       await ensureSpace(input.spaceId);
@@ -651,10 +705,74 @@ export function readOfflineStoreSpaceId(): Promise<string | null> {
   return getOfflineStore().readActiveSpaceId();
 }
 
+export function readOfflineStoreOwnerId(): Promise<string | null> {
+  return getOfflineStore().readActiveOwnerId();
+}
+
 export function ensureOfflineSpace(
   spaceId: string,
+  ownerId?: string | null,
 ): Promise<EnsureOfflineSpaceResult> {
-  return getOfflineStore().ensureSpace(spaceId);
+  return getOfflineStore().ensureSpace(spaceId, ownerId);
+}
+
+export function isAuthRejectedError(error: unknown): boolean {
+  if (typeof error !== "object" || error === null || !("status" in error)) {
+    return false;
+  }
+  const status = error.status;
+  return status === 401 || status === 403;
+}
+
+async function readBrowserSessionIdentity(): Promise<BrowserSessionIdentity> {
+  if (typeof window === "undefined" || readSupabasePublicEnv() === null) {
+    return { kind: "not_configured" };
+  }
+  try {
+    const supabase = createBrowserSupabaseClient();
+    const {
+      data: { session },
+    } = await supabase.auth.getSession();
+    const userId = session?.user.id;
+    if (typeof userId !== "string" || userId.length === 0) {
+      return { kind: "signed_out" };
+    }
+    return { kind: "authenticated", userId };
+  } catch {
+    return { kind: "signed_out" };
+  }
+}
+
+export async function recoverAuthorizedOfflineSpaceId(params?: {
+  readonly error?: unknown;
+  readonly store?: OfflineStore | undefined;
+  readonly readSessionIdentity?:
+    (() => Promise<BrowserSessionIdentity>) | undefined;
+}): Promise<string | null> {
+  const store = params?.store ?? getOfflineStore();
+  if (isAuthRejectedError(params?.error)) {
+    await store.clear();
+    return null;
+  }
+  const session = await (
+    params?.readSessionIdentity ?? readBrowserSessionIdentity
+  )();
+  if (session.kind === "signed_out") {
+    await store.clear();
+    return null;
+  }
+  const cachedSpaceId = await store.readActiveSpaceId();
+  if (cachedSpaceId === null) {
+    return null;
+  }
+  if (session.kind === "authenticated") {
+    const cachedOwnerId = await store.readActiveOwnerId();
+    if (cachedOwnerId === null || cachedOwnerId !== session.userId) {
+      await store.clear();
+      return null;
+    }
+  }
+  return cachedSpaceId;
 }
 
 export function saveOfflineNoteDraft(
