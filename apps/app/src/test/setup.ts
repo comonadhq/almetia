@@ -11,6 +11,7 @@ export const testNavigation = {
   pathname: "/",
   params: {} as Record<string, string>,
   pushed: [] as string[],
+  searchParams: new URLSearchParams(),
 };
 
 let initialized = false;
@@ -151,6 +152,7 @@ export function ensureDom(): void {
   mock.module("next/navigation", () => ({
     useParams: () => testNavigation.params,
     usePathname: () => testNavigation.pathname,
+    useSearchParams: () => testNavigation.searchParams,
     useRouter: () => ({
       push: (href: string) => {
         testNavigation.pushed.push(href);

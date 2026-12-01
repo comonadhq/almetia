@@ -1,271 +1,869 @@
 "use client";
 
-import type { ReviewRating } from "@almetia/schemas";
+import type {
+  RecallReviewEventInput,
+  RediscoverReviewEventInput,
+  ReviewRating,
+} from "@almetia/schemas";
 import {
   Badge,
   Button,
   Card,
   CardContent,
-  CardHeader,
-  CardTitle,
   EmptyState,
+  Field,
+  FieldLabel,
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+  Tabs,
+  TabsList,
+  TabsTab,
   toast,
 } from "@almetia/ui";
-import { CheckCircle2, Eye, RefreshCw, Sparkles } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { CloudOff, PauseCircle, RefreshCw } from "lucide-react";
+import Link from "next/link";
+import { useSearchParams } from "next/navigation";
+import {
+  Suspense,
+  useCallback,
+  useEffect,
+  useEffectEvent,
+  useMemo,
+  useReducer,
+  useRef,
+  useState,
+} from "react";
+import type { NoteMentionTarget } from "@/components/notes/note-editor";
+import { RecallCard } from "@/components/review/recall-card";
+import { RediscoverCard } from "@/components/review/rediscover-card";
+import {
+  ReflectCard,
+  type SavedReflectNote,
+} from "@/components/review/reflect-card";
+import {
+  advanceReviewSession,
+  applyQueuedEventsToPlan,
+  countRemainingByMode,
+  createInitialReviewSessionState,
+  type ReviewModeFilter,
+  selectCurrentReviewItem,
+} from "@/components/review/review-session";
 import {
   createApiClient,
-  createReviewEventId,
-  fetchDailyRecall,
-  type RecallCardItem,
-  submitRecallReview,
+  createClientEventId,
+  type DailyReviewPlan,
+  fetchSpaceMe,
+  fetchTriageQueue,
+  getDailyReview,
+  isOfflineNetworkFailure,
+  listHighlights,
+  listNotes,
+  listProjects,
+  type ProjectSummary,
+  pushSyncOps,
+  recordReviewEvents,
 } from "@/lib/api";
-import { parseClozeFront } from "@/lib/cloze";
+import {
+  cacheDailyReviewPlan,
+  enqueueOfflineReviewEvent,
+  ensureOfflineSpace,
+  flushAllOfflineQueues,
+  listOfflineNoteDrafts,
+  listOfflineReviewEvents,
+  readCachedDailyReviewPlan,
+  recoverAuthorizedOfflineSpaceId,
+} from "@/lib/offline-store";
 
-const RATINGS: readonly {
-  readonly value: ReviewRating;
-  readonly label: string;
-  readonly hint: string;
-}[] = [
-  { value: 1, label: "Again", hint: "1" },
-  { value: 2, label: "Hard", hint: "2" },
-  { value: 3, label: "Good", hint: "3" },
-  { value: 4, label: "Easy", hint: "4" },
-];
+const ALL_PROJECTS_VALUE = "__all__";
 
-function ClozePrompt({
-  text,
-  revealed,
-}: {
-  readonly text: string;
-  readonly revealed: boolean;
-}) {
+function isEditableElement(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) {
+    return false;
+  }
+  const tag = target.tagName;
   return (
-    <>
-      {parseClozeFront(text).map((part) =>
-        part.kind === "cloze" ? (
-          <span
-            key={`${part.kind}-${part.text}`}
-            className="rounded-material-small bg-highlight px-1.5 py-0.5 font-sans text-base font-semibold text-highlight-foreground"
-          >
-            {revealed ? part.text : "[...]"}
-          </span>
-        ) : (
-          <span key={`${part.kind}-${part.text}`}>{part.text}</span>
-        ),
-      )}
-    </>
+    tag === "INPUT" ||
+    tag === "TEXTAREA" ||
+    tag === "SELECT" ||
+    target.isContentEditable
   );
 }
 
-function RecallCardView({
-  card,
-  remaining,
-  revealed,
-  submitting,
-  onReveal,
-  onGrade,
-}: {
-  readonly card: RecallCardItem;
-  readonly remaining: number;
-  readonly revealed: boolean;
-  readonly submitting: boolean;
-  readonly onReveal: () => void;
-  readonly onGrade: (rating: ReviewRating) => void;
-}) {
-  const showBack = revealed;
-  const noteOrAnswer = card.back ?? card.highlightNote;
-
+function isReviewModeFilter(value: unknown): value is ReviewModeFilter {
   return (
-    <Card className="mx-auto w-full max-w-2xl">
-      <CardHeader>
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <Badge variant="primary">
-            <Sparkles className="size-3" aria-hidden="true" />
-            <span>{card.mode.replace("_", " ")}</span>
-          </Badge>
-          <span className="text-xs text-muted-foreground">
-            {remaining} remaining · {card.reps} prior reps
-          </span>
-        </div>
-        {card.documentTitle ? (
-          <CardTitle className="mt-2 text-sm font-medium text-muted-foreground">
-            {card.documentTitle}
-            {card.documentAuthor ? ` · ${card.documentAuthor}` : ""}
-          </CardTitle>
-        ) : null}
-      </CardHeader>
+    value === "all" ||
+    value === "rediscover" ||
+    value === "recall" ||
+    value === "reflect"
+  );
+}
 
-      <CardContent className="flex flex-col gap-5">
-        <div className="rounded-material-base bg-background p-6 font-serif text-xl leading-relaxed text-foreground">
-          {card.mode === "cloze" ? (
-            <ClozePrompt text={card.front} revealed={revealed} />
-          ) : (
-            card.front
-          )}
-        </div>
+function deriveMentionTargetsFromPlan(
+  plan: DailyReviewPlan,
+): readonly NoteMentionTarget[] {
+  const seen = new Set<string>();
+  const targets: NoteMentionTarget[] = [];
+  const addSubject = (
+    subject: DailyReviewPlan["rediscover"][number]["subject"],
+    label: string,
+    subtitle: string,
+  ) => {
+    const toType = subject.kind === "highlight" ? "highlight" : "note";
+    const toId =
+      subject.kind === "highlight" ? subject.highlightId : subject.noteId;
+    const key = `${toType}:${toId}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    const trimmed = label.trim();
+    const shortLabel =
+      trimmed.length > 64 ? `${trimmed.slice(0, 61)}...` : trimmed;
+    targets.push({
+      toType,
+      toId,
+      label: shortLabel.length > 0 ? shortLabel : subtitle,
+      subtitle,
+    });
+  };
+  for (const item of plan.rediscover) {
+    addSubject(item.subject, item.text, item.title ?? "Highlight");
+  }
+  for (const item of plan.recall) {
+    addSubject(
+      item.subject,
+      item.front,
+      item.documentTitle ?? item.noteTitle ?? "Recall",
+    );
+  }
+  for (const item of plan.reflect) {
+    addSubject(item.subject, item.text, item.title ?? "Reflect");
+  }
+  return targets;
+}
 
-        {!revealed ? (
+function PendingOfflineReviewBanner({
+  offlineMode,
+  queuedReviews,
+  queuedNotes,
+  flushing,
+  onSync,
+}: {
+  readonly offlineMode: boolean;
+  readonly queuedReviews: number;
+  readonly queuedNotes: number;
+  readonly flushing: boolean;
+  readonly onSync: () => void;
+}) {
+  const totalQueued = queuedReviews + queuedNotes;
+  if (!offlineMode && totalQueued === 0) {
+    return null;
+  }
+  return (
+    <Card>
+      <CardContent className="flex flex-col gap-3 pt-4 sm:flex-row sm:items-center sm:justify-between">
+        <div className="flex items-start gap-2.5 text-sm">
+          <CloudOff
+            className="mt-0.5 size-4 shrink-0 text-muted-foreground"
+            aria-hidden="true"
+          />
+          <div>
+            <p className="font-medium text-foreground">
+              {offlineMode
+                ? "Reviewing offline from cached Space data"
+                : "Offline review changes ready to sync"}
+            </p>
+            <p className="mt-0.5 text-xs text-muted-foreground">
+              {queuedReviews} queued review event
+              {queuedReviews === 1 ? "" : "s"} · {queuedNotes} queued Note draft
+              {queuedNotes === 1 ? "" : "s"}.
+            </p>
+          </div>
+        </div>
+        {totalQueued > 0 ? (
           <Button
             type="button"
             variant="secondary"
-            className="self-start"
-            onClick={onReveal}
+            size="sm"
+            disabled={flushing}
+            onClick={onSync}
           >
-            <Eye className="size-4" aria-hidden="true" />
-            <span>Reveal Answer</span>
+            <RefreshCw className="size-3.5" aria-hidden="true" />
+            <span>{flushing ? "Syncing..." : "Sync Queued Reviews"}</span>
           </Button>
-        ) : null}
-
-        {showBack && noteOrAnswer ? (
-          <div className="rounded-material-base bg-gray-alpha-100 p-4 text-sm text-muted-foreground">
-            <p className="font-medium text-foreground">Answer</p>
-            <p className="mt-1">{noteOrAnswer}</p>
-          </div>
-        ) : null}
-
-        {showBack ? (
-          <div className="grid grid-cols-2 gap-2 pt-2 sm:grid-cols-4">
-            {RATINGS.map((rating) => (
-              <Button
-                key={rating.value}
-                type="button"
-                variant={rating.value === 3 ? "evergreen" : "outline"}
-                disabled={submitting}
-                onClick={() => onGrade(rating.value)}
-              >
-                <span>{rating.label}</span>
-                <kbd
-                  aria-hidden="true"
-                  className="ml-1 rounded-sm border-0 bg-current/10 px-1.5 py-0.5 font-mono text-[10px]"
-                >
-                  {rating.hint}
-                </kbd>
-              </Button>
-            ))}
-          </div>
         ) : null}
       </CardContent>
     </Card>
   );
 }
 
-export default function DailyRecallPage() {
-  const [cards, setCards] = useState<readonly RecallCardItem[]>([]);
-  const [revealed, setRevealed] = useState(false);
-  const [completedCount, setCompletedCount] = useState(0);
+function DailyReviewWorkspace() {
+  const searchParams = useSearchParams();
+  const initialProjectParam = searchParams.get("projectId");
+  const [selectedProjectId, setSelectedProjectId] = useState<string>(
+    initialProjectParam !== null && initialProjectParam.length > 0
+      ? initialProjectParam
+      : ALL_PROJECTS_VALUE,
+  );
+  const [spaceId, setSpaceId] = useState<string | null>(null);
+  const [projects, setProjects] = useState<readonly ProjectSummary[]>([]);
+  const [linkTargets, setLinkTargets] = useState<readonly NoteMentionTarget[]>(
+    [],
+  );
+  const [existingSlugs, setExistingSlugs] = useState<ReadonlySet<string>>(
+    () => new Set<string>(),
+  );
+  const [offlineMode, setOfflineMode] = useState(false);
+  const [queuedReviewCount, setQueuedReviewCount] = useState(0);
+  const [queuedNoteCount, setQueuedNoteCount] = useState(0);
   const [loading, setLoading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
-  const pendingGradeRef = useRef<{
-    readonly cardId: string;
-    readonly rating: ReviewRating;
-    readonly eventId: string;
-    readonly reviewedAt: string;
-  } | null>(null);
+  const [flushing, setFlushing] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [session, dispatch] = useReducer(advanceReviewSession, undefined, () =>
+    createInitialReviewSessionState(),
+  );
+  const loadSeqRef = useRef(0);
 
-  const loadDeck = useCallback(async () => {
-    setLoading(true);
-    pendingGradeRef.current = null;
-    try {
-      const client = createApiClient();
-      const res = await fetchDailyRecall(client, 15);
-      setCards(res.cards);
-      setRevealed(false);
-    } catch (err) {
-      toast.error(
-        err instanceof Error ? err.message : "Failed to load Review deck.",
-      );
-    } finally {
-      setLoading(false);
-    }
+  const activeProjectId =
+    selectedProjectId === ALL_PROJECTS_VALUE ? undefined : selectedProjectId;
+
+  const refreshQueuedCounts = useCallback(async (targetSpaceId: string) => {
+    const [reviews, drafts] = await Promise.all([
+      listOfflineReviewEvents(targetSpaceId).catch(() => []),
+      listOfflineNoteDrafts(targetSpaceId).catch(() => []),
+    ]);
+    setQueuedReviewCount(
+      reviews.filter((entry) => entry.status === "queued").length,
+    );
+    setQueuedNoteCount(
+      drafts.filter((draft) => draft.status === "queued").length,
+    );
   }, []);
 
+  const loadDailySession = useCallback(
+    async (projectIdParam?: string) => {
+      const seq = ++loadSeqRef.current;
+      setLoading(true);
+      setLoadError(null);
+      try {
+        const client = createApiClient();
+        const [
+          spaceRes,
+          reviewRes,
+          projectsRes,
+          highlightsRes,
+          notesRes,
+          docsRes,
+        ] = await Promise.allSettled([
+          fetchSpaceMe(client),
+          getDailyReview(client, {
+            ...(projectIdParam !== undefined
+              ? { projectId: projectIdParam }
+              : {}),
+            recallLimit: 10,
+            rediscoverLimit: 10,
+            reflectLimit: 3,
+          }),
+          listProjects(client, { status: "active", limit: 100 }),
+          listHighlights(client, { limit: 100 }),
+          listNotes(client, { limit: 100 }),
+          fetchTriageQueue(client, { limit: 100 }),
+        ]);
+
+        if (seq !== loadSeqRef.current) {
+          return;
+        }
+
+        let resolvedSpaceId: string | null = null;
+        if (spaceRes.status === "fulfilled") {
+          resolvedSpaceId = spaceRes.value.id;
+          await ensureOfflineSpace(
+            resolvedSpaceId,
+            spaceRes.value.ownerId,
+          ).catch(() => undefined);
+        } else {
+          resolvedSpaceId = await recoverAuthorizedOfflineSpaceId({
+            error: spaceRes.reason,
+          });
+        }
+        setSpaceId(resolvedSpaceId);
+
+        if (projectsRes.status === "fulfilled") {
+          setProjects(projectsRes.value.projects);
+        }
+
+        const targets: NoteMentionTarget[] = [];
+        const slugs = new Set<string>();
+        if (highlightsRes.status === "fulfilled") {
+          for (const hl of highlightsRes.value.highlights) {
+            const snippet =
+              hl.text.length > 64 ? `${hl.text.slice(0, 61)}...` : hl.text;
+            targets.push({
+              toType: "highlight",
+              toId: hl.id,
+              label: snippet,
+              subtitle: hl.attributedWork ?? "Highlight",
+            });
+          }
+        }
+        if (docsRes.status === "fulfilled") {
+          for (const doc of docsRes.value.documents) {
+            targets.push({
+              toType: "document",
+              toId: doc.id,
+              label: doc.title,
+              subtitle: doc.author ?? doc.readingStatus,
+            });
+          }
+        }
+        if (notesRes.status === "fulfilled") {
+          for (const note of notesRes.value.notes) {
+            slugs.add(note.slug);
+            targets.push({
+              toType: "note",
+              toId: note.id,
+              label: note.title,
+              subtitle: `/${note.slug}`,
+            });
+          }
+        }
+        if (targets.length > 0) {
+          setLinkTargets(targets);
+        }
+        if (slugs.size > 0) {
+          setExistingSlugs(slugs);
+        }
+
+        const queuedEvents =
+          resolvedSpaceId !== null
+            ? await listOfflineReviewEvents(resolvedSpaceId).catch(() => [])
+            : [];
+        if (resolvedSpaceId !== null) {
+          await refreshQueuedCounts(resolvedSpaceId);
+        }
+
+        if (reviewRes.status === "fulfilled") {
+          setOfflineMode(false);
+          if (resolvedSpaceId !== null) {
+            await cacheDailyReviewPlan({
+              spaceId: resolvedSpaceId,
+              projectId: projectIdParam ?? null,
+              plan: reviewRes.value,
+            }).catch(() => undefined);
+          }
+          dispatch({
+            type: "load",
+            plan: applyQueuedEventsToPlan(reviewRes.value, queuedEvents),
+          });
+          return;
+        }
+
+        if (resolvedSpaceId !== null) {
+          const cached = await readCachedDailyReviewPlan({
+            spaceId: resolvedSpaceId,
+            projectId: projectIdParam ?? null,
+          }).catch(() => null);
+          if (cached !== null) {
+            setOfflineMode(true);
+            if (targets.length === 0) {
+              setLinkTargets(deriveMentionTargetsFromPlan(cached.plan));
+            }
+            dispatch({
+              type: "load",
+              plan: applyQueuedEventsToPlan(cached.plan, queuedEvents),
+            });
+            return;
+          }
+        }
+
+        const err = reviewRes.reason;
+        setLoadError(
+          err instanceof Error
+            ? err.message
+            : "Could not load your daily review session.",
+        );
+      } finally {
+        if (seq === loadSeqRef.current) {
+          setLoading(false);
+        }
+      }
+    },
+    [refreshQueuedCounts],
+  );
+
   useEffect(() => {
-    void loadDeck();
-  }, [loadDeck]);
+    void loadDailySession(activeProjectId);
+  }, [activeProjectId, loadDailySession]);
 
-  const current = cards[0];
-
-  async function handleGrade(rating: ReviewRating) {
-    if (!current || submitting) return;
-    setSubmitting(true);
-    const existing = pendingGradeRef.current;
-    const grade =
-      existing !== null &&
-      existing.cardId === current.id &&
-      existing.rating === rating
-        ? existing
-        : {
-            cardId: current.id,
-            rating,
-            eventId: createReviewEventId(),
-            reviewedAt: new Date().toISOString(),
-          };
-    pendingGradeRef.current = grade;
+  const handleFlushQueued = useCallback(async () => {
+    if (spaceId === null || flushing) return;
+    setFlushing(true);
     try {
       const client = createApiClient();
-      await submitRecallReview(client, grade);
-      pendingGradeRef.current = null;
-      setCards((prev) => prev.slice(1));
-      setRevealed(false);
-      setCompletedCount((prev) => prev + 1);
+      const result = await flushAllOfflineQueues({
+        spaceId,
+        pushSyncOps: (ops) => pushSyncOps(client, ops),
+      });
+      await refreshQueuedCounts(spaceId);
+      const totalFlushed =
+        result.notes.flushedCount + result.reviews.flushedCount;
+      const totalIssues =
+        result.notes.conflictCount +
+        result.notes.errorCount +
+        result.reviews.conflictCount +
+        result.reviews.errorCount;
+      if (totalFlushed > 0) {
+        toast.success(
+          `Synced ${String(result.reviews.flushedCount)} review event${result.reviews.flushedCount === 1 ? "" : "s"} and ${String(result.notes.flushedCount)} Note draft${result.notes.flushedCount === 1 ? "" : "s"}.`,
+        );
+        await loadDailySession(activeProjectId);
+      } else if (totalIssues > 0) {
+        toast.error("Some queued offline review changes could not be synced.");
+      }
     } catch (err) {
       toast.error(
-        err instanceof Error ? err.message : "Review submission failed.",
+        err instanceof Error
+          ? err.message
+          : "Could not sync queued offline review changes.",
+      );
+    } finally {
+      setFlushing(false);
+    }
+  }, [
+    activeProjectId,
+    flushing,
+    loadDailySession,
+    refreshQueuedCounts,
+    spaceId,
+  ]);
+
+  const onWindowOnline = useEffectEvent(() => {
+    void handleFlushQueued();
+  });
+
+  useEffect(() => {
+    if (typeof window === "undefined" || spaceId === null) return;
+    const listener = () => onWindowOnline();
+    window.addEventListener("online", listener);
+    return () => window.removeEventListener("online", listener);
+  }, [spaceId]);
+
+  const current = selectCurrentReviewItem(session);
+  const counts = countRemainingByMode(session);
+
+  const projectOptions = useMemo(() => {
+    const items = [
+      { value: ALL_PROJECTS_VALUE, label: "All active Projects" },
+      ...projects.map((project) => ({
+        value: project.id,
+        label: project.learningPaused
+          ? `${project.name} (Paused)`
+          : project.name,
+      })),
+    ];
+    if (
+      activeProjectId !== undefined &&
+      !items.some((item) => item.value === activeProjectId)
+    ) {
+      items.push({ value: activeProjectId, label: "Selected Project" });
+    }
+    return items;
+  }, [activeProjectId, projects]);
+
+  const handleRediscoverContinue = useCallback(async () => {
+    if (current === null || current.kind !== "rediscover" || submitting) return;
+    setSubmitting(true);
+    const durationMs = Math.max(
+      0,
+      Math.min(3_600_000, Date.now() - session.itemStartedAtMs),
+    );
+    const event: RediscoverReviewEventInput = {
+      mode: "rediscover",
+      clientEventId: createClientEventId(),
+      subject: current.item.subject,
+      reviewedAt: new Date().toISOString(),
+      durationMs,
+    };
+    try {
+      if (typeof navigator !== "undefined" && navigator.onLine === false) {
+        if (spaceId === null) {
+          throw new Error("Active Space is not loaded yet.");
+        }
+        await enqueueOfflineReviewEvent({ spaceId, event });
+        setOfflineMode(true);
+        await refreshQueuedCounts(spaceId);
+      } else {
+        try {
+          const client = createApiClient();
+          await recordReviewEvents(client, [event]);
+        } catch (err) {
+          if (isOfflineNetworkFailure(err) && spaceId !== null) {
+            await enqueueOfflineReviewEvent({ spaceId, event });
+            setOfflineMode(true);
+            await refreshQueuedCounts(spaceId);
+          } else {
+            throw err;
+          }
+        }
+      }
+      dispatch({ type: "complete_current", key: current.key, event });
+    } catch (err) {
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : "Could not record Rediscover event.",
       );
     } finally {
       setSubmitting(false);
     }
-  }
+  }, [
+    current,
+    refreshQueuedCounts,
+    session.itemStartedAtMs,
+    spaceId,
+    submitting,
+  ]);
+
+  const handleRecallRate = useCallback(
+    async (rating: ReviewRating) => {
+      if (
+        current === null ||
+        current.kind !== "recall" ||
+        !session.revealed ||
+        submitting
+      ) {
+        return;
+      }
+      setSubmitting(true);
+      const durationMs = Math.max(
+        0,
+        Math.min(3_600_000, Date.now() - session.itemStartedAtMs),
+      );
+      const event: RecallReviewEventInput = {
+        mode: "recall",
+        clientEventId: createClientEventId(),
+        cardId: current.item.cardId,
+        rating,
+        reviewedAt: new Date().toISOString(),
+        durationMs,
+      };
+      try {
+        if (typeof navigator !== "undefined" && navigator.onLine === false) {
+          if (spaceId === null) {
+            throw new Error("Active Space is not loaded yet.");
+          }
+          await enqueueOfflineReviewEvent({ spaceId, event });
+          setOfflineMode(true);
+          await refreshQueuedCounts(spaceId);
+        } else {
+          try {
+            const client = createApiClient();
+            await recordReviewEvents(client, [event]);
+          } catch (err) {
+            if (isOfflineNetworkFailure(err) && spaceId !== null) {
+              await enqueueOfflineReviewEvent({ spaceId, event });
+              setOfflineMode(true);
+              await refreshQueuedCounts(spaceId);
+            } else {
+              throw err;
+            }
+          }
+        }
+        dispatch({ type: "complete_current", key: current.key, event });
+      } catch (err) {
+        toast.error(
+          err instanceof Error ? err.message : "Could not record Recall grade.",
+        );
+      } finally {
+        setSubmitting(false);
+      }
+    },
+    [
+      current,
+      refreshQueuedCounts,
+      session.itemStartedAtMs,
+      session.revealed,
+      spaceId,
+      submitting,
+    ],
+  );
+
+  const handleReflectSaved = useCallback(
+    (saved: SavedReflectNote) => {
+      if (current === null || current.kind !== "reflect") return;
+      if (saved.mode === "offline") {
+        setOfflineMode(true);
+        if (spaceId !== null) {
+          void refreshQueuedCounts(spaceId);
+        }
+        toast.success(
+          "Reflection Note and Reflect event queued offline for sync.",
+        );
+      } else {
+        if (saved.noteDetail !== undefined) {
+          const createdSlug = saved.noteDetail.note.slug;
+          setExistingSlugs((prev) => new Set([...prev, createdSlug]));
+        }
+        toast.success("Reflection saved as an Evergreen Note.");
+      }
+      dispatch({
+        type: "complete_current",
+        key: current.key,
+        event: saved.event,
+      });
+    },
+    [current, refreshQueuedCounts, spaceId],
+  );
+
+  const onShortcutKeyDown = useEffectEvent((event: KeyboardEvent) => {
+    if (
+      event.metaKey ||
+      event.ctrlKey ||
+      event.altKey ||
+      isEditableElement(event.target) ||
+      current === null ||
+      submitting
+    ) {
+      return;
+    }
+    if (current.kind === "rediscover") {
+      if (event.key === " " || event.key === "Enter") {
+        event.preventDefault();
+        void handleRediscoverContinue();
+      }
+      return;
+    }
+    if (current.kind === "recall") {
+      if (!session.revealed) {
+        if (event.key === " " || event.key === "Enter") {
+          event.preventDefault();
+          dispatch({ type: "reveal_recall" });
+        }
+        return;
+      }
+      if (
+        event.key === "1" ||
+        event.key === "2" ||
+        event.key === "3" ||
+        event.key === "4"
+      ) {
+        event.preventDefault();
+        const ratingMap: Record<string, ReviewRating> = {
+          "1": 1,
+          "2": 2,
+          "3": 3,
+          "4": 4,
+        };
+        const rating = ratingMap[event.key];
+        if (rating !== undefined) {
+          void handleRecallRate(rating);
+        }
+      }
+    }
+  });
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const listener = (event: KeyboardEvent) => onShortcutKeyDown(event);
+    window.addEventListener("keydown", listener);
+    return () => window.removeEventListener("keydown", listener);
+  }, []);
 
   return (
     <div className="flex flex-col gap-6">
-      <header className="flex flex-wrap items-end justify-between gap-4">
+      <div className="flex flex-wrap items-start justify-between gap-4">
         <div>
           <h1 className="text-2xl font-semibold tracking-tight text-foreground">
-            Review
+            Daily Review
           </h1>
           <p className="mt-1 text-sm text-muted-foreground">
-            Dual-track FSRS review across curated Evergreen Highlights and
-            active Cloze or Q&amp;A cards.
+            Five-minute Rediscover, Recall, and Reflect session across your
+            enrolled Highlights and Evergreen Notes.
           </p>
         </div>
-        <div className="flex items-center gap-2">
-          <Badge variant="evergreen">{completedCount} reviewed today</Badge>
+
+        <div className="flex flex-wrap items-end gap-2">
+          <Field className="w-56">
+            <FieldLabel>Project scope</FieldLabel>
+            <Select
+              items={projectOptions}
+              value={selectedProjectId}
+              onValueChange={(next) => {
+                if (typeof next === "string" && next.length > 0) {
+                  setSelectedProjectId(next);
+                }
+              }}
+            >
+              <SelectTrigger>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {projectOptions.map((option) => (
+                  <SelectItem key={option.value} value={option.value}>
+                    {option.label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </Field>
+
           <Button
             type="button"
             variant="outline"
             size="sm"
-            onClick={() => void loadDeck()}
             disabled={loading}
+            onClick={() => void loadDailySession(activeProjectId)}
           >
             <RefreshCw className="size-3.5" aria-hidden="true" />
-            <span>Reload</span>
+            <span>{loading ? "Loading..." : "Refresh"}</span>
           </Button>
         </div>
-      </header>
+      </div>
 
-      {current ? (
-        <RecallCardView
-          card={current}
-          remaining={cards.length}
-          revealed={revealed}
-          submitting={submitting}
-          onReveal={() => setRevealed(true)}
-          onGrade={(rating) => void handleGrade(rating)}
-        />
-      ) : (
+      <PendingOfflineReviewBanner
+        offlineMode={offlineMode}
+        queuedReviews={queuedReviewCount}
+        queuedNotes={queuedNoteCount}
+        flushing={flushing}
+        onSync={() => void handleFlushQueued()}
+      />
+
+      {session.plan?.projectPaused === true ? (
+        <Card>
+          <CardContent className="flex items-start gap-2.5 pt-4 text-sm">
+            <PauseCircle
+              className="mt-0.5 size-4 shrink-0 text-muted-foreground"
+              aria-hidden="true"
+            />
+            <div>
+              <p className="font-medium text-foreground">
+                This Project is paused from global Daily Review
+              </p>
+              <p className="mt-0.5 text-xs text-muted-foreground">
+                Items in this Project stay skipped in Space-wide review, while
+                direct Project review remains available here.
+              </p>
+            </div>
+          </CardContent>
+        </Card>
+      ) : null}
+
+      <Tabs
+        value={session.modeFilter}
+        onValueChange={(next) => {
+          if (isReviewModeFilter(next)) {
+            dispatch({ type: "set_mode", mode: next });
+          }
+        }}
+      >
+        <TabsList aria-label="Review modes">
+          <TabsTab value="all">
+            <span>All</span>
+            <Badge variant="default">{counts.all}</Badge>
+          </TabsTab>
+          <TabsTab value="rediscover">
+            <span>Rediscover</span>
+            <Badge variant="evergreen">{counts.rediscover}</Badge>
+          </TabsTab>
+          <TabsTab value="recall">
+            <span>Recall</span>
+            <Badge variant="primary">{counts.recall}</Badge>
+          </TabsTab>
+          <TabsTab value="reflect">
+            <span>Reflect</span>
+            <Badge variant="default">{counts.reflect}</Badge>
+          </TabsTab>
+        </TabsList>
+      </Tabs>
+
+      {loadError !== null && current === null ? (
         <EmptyState
-          title="All caught up"
-          description="Zero Recall Cards are due right now. Promote a Document to Evergreen or import your Kindle highlights to grow your daily review deck."
+          title="Could not load Daily Review"
+          description={loadError}
           action={
-            <div className="flex items-center gap-2 text-sm text-evergreen">
-              <CheckCircle2 className="size-4" aria-hidden="true" />
-              <span>FSRS schedule clear</span>
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => void loadDailySession(activeProjectId)}
+            >
+              Retry
+            </Button>
+          }
+        />
+      ) : current === null ? (
+        <EmptyState
+          title={
+            session.completedCount > 0
+              ? `Session complete · ${String(session.completedCount)} reviewed`
+              : "All caught up for today"
+          }
+          description="Enrol Highlights or Evergreen Notes from Reader, Highlights, or a Project to build tomorrow's Rediscover, Recall, and Reflect deck."
+          action={
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => void loadDailySession(activeProjectId)}
+              >
+                Check Again
+              </Button>
+              <Link
+                href="/highlights"
+                className="text-sm font-medium text-accent hover:underline"
+              >
+                Browse Highlights
+              </Link>
             </div>
           }
         />
+      ) : current.kind === "rediscover" ? (
+        <RediscoverCard
+          key={current.key}
+          item={current.item}
+          remaining={counts.all}
+          submitting={submitting}
+          onContinue={() => void handleRediscoverContinue()}
+          onSkip={() => dispatch({ type: "skip_current", key: current.key })}
+        />
+      ) : current.kind === "recall" ? (
+        <RecallCard
+          key={current.key}
+          card={current.item}
+          remaining={counts.all}
+          revealed={session.revealed}
+          submitting={submitting}
+          onReveal={() => dispatch({ type: "reveal_recall" })}
+          onRate={(rating) => void handleRecallRate(rating)}
+          onSkip={() => dispatch({ type: "skip_current", key: current.key })}
+        />
+      ) : (
+        <ReflectCard
+          key={current.key}
+          spaceId={spaceId}
+          item={current.item}
+          remaining={counts.all}
+          linkTargets={linkTargets}
+          existingSlugs={existingSlugs}
+          startedAtMs={session.itemStartedAtMs}
+          onSaved={handleReflectSaved}
+          onSkip={() => dispatch({ type: "skip_current", key: current.key })}
+        />
       )}
     </div>
+  );
+}
+
+export default function DailyRecallPage() {
+  return (
+    <Suspense
+      fallback={
+        <p className="text-sm text-muted-foreground">Loading Daily Review...</p>
+      }
+    >
+      <DailyReviewWorkspace />
+    </Suspense>
   );
 }

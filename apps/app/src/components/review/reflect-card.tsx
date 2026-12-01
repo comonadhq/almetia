@@ -1,0 +1,459 @@
+"use client";
+
+import {
+  allocateAvailableNoteSlug,
+  NOTE_BODY_MAX_LENGTH,
+  NOTE_TITLE_MAX_LENGTH,
+  NoteSlugSchema,
+  parseNoteReferences,
+  type ReflectReviewEventInput,
+  serializeNoteReference,
+  slugifyNoteTitle,
+  USER_KNOWLEDGE_RELATIONS,
+  type UserKnowledgeRelation,
+} from "@almetia/schemas";
+import {
+  Badge,
+  Button,
+  Card,
+  CardContent,
+  CardHeader,
+  CardTitle,
+  Field,
+  FieldControl,
+  FieldLabel,
+  Input,
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+  TriggerMenu,
+  TriggerMenuContent,
+  type TriggerMenuDataItem,
+  TriggerMenuEmpty,
+  TriggerMenuInput,
+  TriggerMenuItem,
+  TriggerMenuList,
+  TriggerMenuStatus,
+} from "@almetia/ui";
+import { PenLine, Save, SkipForward } from "lucide-react";
+import { useMemo, useState } from "react";
+import type { NoteMentionTarget } from "@/components/notes/note-editor";
+import {
+  createApiClient,
+  createClientEventId,
+  createNote,
+  type DailyReviewReflectItem,
+  isOfflineNetworkFailure,
+  type NoteDetailResponse,
+  recordReviewEvents,
+} from "@/lib/api";
+import {
+  enqueueOfflineReviewEvent,
+  type OfflineNoteDraft,
+  saveOfflineNoteDraft,
+} from "@/lib/offline-store";
+
+const RELATION_OPTIONS: {
+  value: UserKnowledgeRelation;
+  label: string;
+}[] = [
+  { value: "supports", label: "Supports" },
+  { value: "backlink", label: "Backlink" },
+  { value: "contradicts", label: "Contradicts" },
+];
+
+function isTriggerMenuDataItem(
+  item: unknown,
+): item is TriggerMenuDataItem<string> {
+  return (
+    typeof item === "object" &&
+    item !== null &&
+    "value" in item &&
+    typeof item.value === "string" &&
+    "label" in item &&
+    typeof item.label === "string"
+  );
+}
+
+function isUserKnowledgeRelation(
+  value: unknown,
+): value is UserKnowledgeRelation {
+  return (
+    typeof value === "string" &&
+    USER_KNOWLEDGE_RELATIONS.some((rel) => rel === value)
+  );
+}
+
+export interface ReflectDraftInput {
+  readonly spaceId: string;
+  readonly item: DailyReviewReflectItem;
+  readonly title: string;
+  readonly bodyMarkdown: string;
+  readonly durationMs?: number | undefined;
+  readonly existingSlugs?: ReadonlySet<string> | undefined;
+}
+
+export interface SavedReflectNote {
+  readonly mode: "online" | "offline";
+  readonly event: ReflectReviewEventInput;
+  readonly noteDetail?: NoteDetailResponse | undefined;
+  readonly offlineDraft?: OfflineNoteDraft | undefined;
+}
+
+export async function saveReflectNote(
+  input: ReflectDraftInput,
+): Promise<SavedReflectNote> {
+  const title = input.title.trim();
+  if (title.length === 0) {
+    throw new Error("Reflection Note title is required.");
+  }
+  if (title.length > NOTE_TITLE_MAX_LENGTH) {
+    throw new Error(
+      `Note title must be ${String(NOTE_TITLE_MAX_LENGTH)} characters or fewer.`,
+    );
+  }
+  if (input.bodyMarkdown.trim().length === 0) {
+    throw new Error("Write a short reflection before saving.");
+  }
+  if (input.bodyMarkdown.length > NOTE_BODY_MAX_LENGTH) {
+    throw new Error(
+      `Note Markdown body must be ${NOTE_BODY_MAX_LENGTH.toLocaleString("en-US")} characters or fewer.`,
+    );
+  }
+
+  const baseSlug = slugifyNoteTitle(title);
+  const parsedSlug = NoteSlugSchema.safeParse(baseSlug);
+  const rawSlug = parsedSlug.success
+    ? parsedSlug.data
+    : `reflection-${Date.now()}`;
+  const slug =
+    input.existingSlugs !== undefined && input.existingSlugs.has(rawSlug)
+      ? allocateAvailableNoteSlug(rawSlug, input.existingSlugs)
+      : rawSlug;
+  const event: ReflectReviewEventInput = {
+    mode: "reflect",
+    clientEventId: createClientEventId(),
+    subject: input.item.subject,
+    reviewedAt: new Date().toISOString(),
+    ...(input.durationMs !== undefined ? { durationMs: input.durationMs } : {}),
+  };
+
+  const queueOffline = async (): Promise<SavedReflectNote> => {
+    const offlineDraft = await saveOfflineNoteDraft({
+      spaceId: input.spaceId,
+      noteId: null,
+      title,
+      slug,
+      bodyMarkdown: input.bodyMarkdown,
+      autoAllocateSlug: true,
+      ...(input.existingSlugs !== undefined
+        ? { extraOccupiedSlugs: input.existingSlugs }
+        : {}),
+    });
+    await enqueueOfflineReviewEvent({
+      spaceId: input.spaceId,
+      event,
+    });
+    return {
+      mode: "offline",
+      event,
+      offlineDraft,
+    };
+  };
+
+  if (typeof navigator !== "undefined" && navigator.onLine === false) {
+    return queueOffline();
+  }
+
+  try {
+    const client = createApiClient();
+    const noteDetail = await createNote(client, {
+      title,
+      slug,
+      bodyMarkdown: input.bodyMarkdown,
+    });
+    try {
+      await recordReviewEvents(client, [event]);
+    } catch (eventErr) {
+      if (isOfflineNetworkFailure(eventErr)) {
+        await enqueueOfflineReviewEvent({
+          spaceId: input.spaceId,
+          event,
+        });
+      } else {
+        throw eventErr;
+      }
+    }
+    return {
+      mode: "online",
+      event,
+      noteDetail,
+    };
+  } catch (err) {
+    if (isOfflineNetworkFailure(err)) {
+      return queueOffline();
+    }
+    throw err;
+  }
+}
+
+export function ReflectCard({
+  spaceId,
+  item,
+  remaining,
+  linkTargets,
+  existingSlugs,
+  startedAtMs,
+  onSaved,
+  onSkip,
+}: {
+  readonly spaceId: string | null;
+  readonly item: DailyReviewReflectItem;
+  readonly remaining: number;
+  readonly linkTargets: readonly NoteMentionTarget[];
+  readonly existingSlugs: ReadonlySet<string>;
+  readonly startedAtMs: number;
+  readonly onSaved: (saved: SavedReflectNote) => void;
+  readonly onSkip: () => void;
+}) {
+  const defaultTitle =
+    item.title !== null && item.title.trim().length > 0
+      ? `Reflection on ${item.title.trim()}`.slice(0, NOTE_TITLE_MAX_LENGTH)
+      : "Daily Reflection";
+
+  const [title, setTitle] = useState(defaultTitle);
+  const [bodyMarkdown, setBodyMarkdown] = useState("");
+  const [mentionRelation, setMentionRelation] =
+    useState<UserKnowledgeRelation>("supports");
+  const [saving, setSaving] = useState(false);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  const targetByKey = useMemo(() => {
+    const map = new Map<string, NoteMentionTarget>();
+    for (const target of linkTargets) {
+      map.set(`${target.toType}:${target.toId}`, target);
+    }
+    return map;
+  }, [linkTargets]);
+
+  const mentionItems = useMemo<TriggerMenuDataItem<string>[]>(
+    () =>
+      linkTargets.map((target) => ({
+        value: `${target.toType}:${target.toId}`,
+        label: target.label,
+      })),
+    [linkTargets],
+  );
+
+  const triggers = useMemo(
+    () => [
+      {
+        char: "@",
+        items: mentionItems,
+        insert: (menuItem: TriggerMenuDataItem<string>) => {
+          const target = targetByKey.get(menuItem.value);
+          if (target === undefined) {
+            return `@${menuItem.label} `;
+          }
+          return `${serializeNoteReference({
+            label: target.label,
+            toType: target.toType,
+            toId: target.toId,
+            relation: mentionRelation,
+          })} `;
+        },
+      },
+    ],
+    [mentionItems, mentionRelation, targetByKey],
+  );
+
+  const citedCount = useMemo(
+    () => parseNoteReferences(bodyMarkdown).length,
+    [bodyMarkdown],
+  );
+
+  async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (spaceId === null) {
+      setErrorMessage("Active Space is not loaded yet.");
+      return;
+    }
+    setSaving(true);
+    setErrorMessage(null);
+    try {
+      const durationMs = Math.max(
+        0,
+        Math.min(3_600_000, Date.now() - startedAtMs),
+      );
+      const saved = await saveReflectNote({
+        spaceId,
+        item,
+        title,
+        bodyMarkdown,
+        durationMs,
+        existingSlugs,
+      });
+      onSaved(saved);
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : "Could not save Reflect Note.",
+      );
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <Card className="mx-auto w-full max-w-2xl">
+      <CardHeader>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <Badge variant="default">
+            <PenLine className="size-3" aria-hidden="true" />
+            <span>Reflect</span>
+          </Badge>
+          <span className="text-xs text-muted-foreground">
+            {remaining} remaining in session
+          </span>
+        </div>
+        <CardTitle className="mt-2 text-sm font-medium text-muted-foreground">
+          {item.title ?? "Synthesis Prompt"}
+          {item.author ? ` · ${item.author}` : ""}
+        </CardTitle>
+      </CardHeader>
+
+      <CardContent className="flex flex-col gap-4">
+        <blockquote className="rounded-material-base bg-background p-5 font-serif text-lg leading-relaxed text-foreground">
+          {item.text}
+        </blockquote>
+
+        <form
+          onSubmit={(event) => void handleSubmit(event)}
+          className="flex flex-col gap-4"
+        >
+          {errorMessage !== null ? (
+            <div
+              role="alert"
+              className="rounded-material-base border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+            >
+              {errorMessage}
+            </div>
+          ) : null}
+
+          <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_180px]">
+            <Field>
+              <FieldLabel>Reflection Note title</FieldLabel>
+              <Input
+                required
+                value={title}
+                onValueChange={setTitle}
+                placeholder="Synthesize this idea in your own words"
+              />
+            </Field>
+
+            <Field>
+              <FieldLabel>Citation relation</FieldLabel>
+              <Select
+                items={RELATION_OPTIONS}
+                value={mentionRelation}
+                onValueChange={(next) => {
+                  if (isUserKnowledgeRelation(next)) {
+                    setMentionRelation(next);
+                  }
+                }}
+              >
+                <SelectTrigger>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {RELATION_OPTIONS.map((option) => (
+                    <SelectItem key={option.value} value={option.value}>
+                      {option.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </Field>
+          </div>
+
+          <TriggerMenu triggers={triggers}>
+            <Field>
+              <FieldLabel>Reflection answer</FieldLabel>
+              <FieldControl
+                render={
+                  <TriggerMenuInput
+                    rows={6}
+                    defaultValue=""
+                    onChange={(e) => setBodyMarkdown(e.currentTarget.value)}
+                    placeholder="Connect this passage to what you know. Type @ to cite Highlights, Documents, or Notes..."
+                    className="min-h-32 font-mono text-sm"
+                  />
+                }
+              />
+            </Field>
+            <TriggerMenuStatus />
+            <TriggerMenuContent>
+              <TriggerMenuEmpty>
+                No matching Highlights, Documents, or Notes
+              </TriggerMenuEmpty>
+              <TriggerMenuList>
+                {(state) =>
+                  (Array.isArray(state.items) ? state.items : [])
+                    .filter(isTriggerMenuDataItem)
+                    .map((menuItem) => {
+                      const target = targetByKey.get(menuItem.value);
+                      return (
+                        <TriggerMenuItem
+                          key={menuItem.value}
+                          value={menuItem.value}
+                          label={menuItem.label}
+                        >
+                          <div className="flex w-full items-center justify-between gap-2">
+                            <span className="truncate font-medium">
+                              {menuItem.label}
+                            </span>
+                            {target !== undefined ? (
+                              <Badge variant="default">{target.toType}</Badge>
+                            ) : null}
+                          </div>
+                        </TriggerMenuItem>
+                      );
+                    })
+                }
+              </TriggerMenuList>
+            </TriggerMenuContent>
+          </TriggerMenu>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+            <p className="text-xs text-muted-foreground">
+              {citedCount} canonical link{citedCount === 1 ? "" : "s"} · Saves
+              as an Evergreen Note and records a Reflect event without changing
+              FSRS.
+            </p>
+            <div className="flex items-center gap-2">
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                disabled={saving}
+                onClick={onSkip}
+              >
+                <SkipForward className="size-3.5" aria-hidden="true" />
+                <span>Skip</span>
+              </Button>
+              <Button
+                type="submit"
+                variant="evergreen"
+                disabled={saving || spaceId === null}
+              >
+                <Save className="size-4" aria-hidden="true" />
+                <span>{saving ? "Saving..." : "Save Reflection Note"}</span>
+              </Button>
+            </div>
+          </div>
+        </form>
+      </CardContent>
+    </Card>
+  );
+}
