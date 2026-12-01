@@ -1,5 +1,7 @@
+import { randomUUID } from "node:crypto";
 import {
   type AlmetiaDb,
+  captureEvents,
   documents,
   documentSnapshots,
   highlights,
@@ -7,13 +9,2004 @@ import {
   projectItems,
   projects,
   recallCards,
+  type SpaceDb,
+  syncOps,
+  withSpaceTransaction,
 } from "@almetia/db";
-import { and, asc, eq, gt, lt, sql } from "drizzle-orm";
+import { dispatchJob, type JobTransport } from "@almetia/jobs";
+import { logError } from "@almetia/logger";
+import { runPlainEffect } from "@almetia/runtime";
+import {
+  type CaptureEventSummary,
+  CaptureEventStateSchema,
+  CaptureProviderSchema,
+  canonicalSyncPushOpMaterial,
+  DEFAULT_CAPTURE_LEASE_SECONDS,
+  requiredScopesForSyncPushOp,
+  type SyncPushInput,
+  type SyncPushOp,
+  type SyncPushOpResult,
+  SyncPushOpResultSchema,
+  type SyncPushResult,
+  type SyncPushWriteScope,
+} from "@almetia/schemas";
+import {
+  and,
+  asc,
+  eq,
+  gt,
+  isNotNull,
+  isNull,
+  lt,
+  ne,
+  or,
+  sql,
+} from "drizzle-orm";
 import { z } from "zod";
+import { sha256Hex, type SpacePrincipal } from "../auth/jwks";
+import {
+  createHighlightAndIndex,
+  createStandaloneHighlight,
+  deleteDocumentConvertingHighlights,
+  submitRecallReview,
+  updateStandaloneHighlight,
+  upsertEvergreenNote,
+} from "./brain";
+import {
+  attachDocumentToProject,
+  computeCapturePayloadDigest,
+  linkCaptureEventAndReconcileDocumentInTx,
+  linkCaptureEventResultInTx,
+  transitionCaptureEvent,
+} from "./captures";
+import {
+  CANONICAL_URL_DOCUMENT_FIELDS,
+  type CanonicalUrlDocumentRow,
+  enrollDocumentHighlightsForRecall,
+  findDocumentByCanonicalUrl,
+  tryCanonicalizeUrl,
+} from "./ingestion";
+import {
+  addProjectItems,
+  createProject,
+  deleteProject,
+  removeProjectItems,
+  updateProject,
+} from "./projects";
 
 const SnapshotXminRowSchema = z.object({
   xmin: z.coerce.number().int().nonnegative(),
 });
+
+const UuidSchema = z.uuid();
+
+const CaptureInsertRowSchema = z.object({
+  id: z.string(),
+  payload_digest: z.string(),
+  state: CaptureEventStateSchema,
+  result_document_id: z.string().nullable(),
+  resolved_to_inbox: z.boolean(),
+});
+
+class SyncOpRacedError extends Error {
+  constructor() {
+    super("Concurrent sync_ops insert raced on client_op_id");
+    this.name = "SyncOpRacedError";
+  }
+}
+
+export type ValidatePushOpScopeResult =
+  | { readonly ok: true }
+  | {
+      readonly ok: false;
+      readonly missingScopes: readonly SyncPushWriteScope[];
+    };
+
+/** Checks whether a principal holds every entity write scope required by one `sync.push` operation. */
+export function validatePushOpScope(
+  principal: Pick<SpacePrincipal, "scopes">,
+  op: SyncPushOp,
+): ValidatePushOpScopeResult {
+  const required = requiredScopesForSyncPushOp(op);
+  const missing = required.filter((scope) => !principal.scopes.includes(scope));
+  if (missing.length > 0) {
+    return { ok: false, missingScopes: missing };
+  }
+  return { ok: true };
+}
+
+interface PendingCacheJob {
+  readonly documentId: string;
+  readonly fetchAttempts: number;
+  readonly eventId: string;
+  readonly claimToken: string;
+  readonly resolvedToInbox: boolean;
+  readonly retryNonce?: string | undefined;
+}
+
+interface EntityVersionStamp {
+  readonly syncSeq: number;
+  readonly updatedAt: Date;
+}
+
+interface BatchEntityRevision {
+  readonly preBatchSyncSeq: number;
+  readonly preBatchUpdatedAtMs: number | null;
+  readonly latestSyncSeq: number;
+  readonly latestUpdatedAtMs: number;
+}
+
+interface ExecutedPushOp {
+  readonly result: SyncPushOpResult;
+  readonly entityId: string | null;
+  readonly pendingJob?: PendingCacheJob | undefined;
+  readonly entityRevision?:
+    | {
+        readonly key: string;
+        readonly previous: EntityVersionStamp;
+        readonly updated: EntityVersionStamp;
+      }
+    | undefined;
+}
+
+const ServerRecordVersionSchema = z.object({
+  syncSeq: z.number().int().nonnegative(),
+  updatedAt: z.string().min(1),
+});
+
+function entityRevisionKeyForOp(op: SyncPushOp): string | null {
+  switch (op.kind) {
+    case "document.triage":
+    case "document.update_progress":
+      return `document:${op.documentId}`;
+    case "project.update":
+      return `project:${op.id}`;
+    case "highlight.standalone.update":
+      return `highlight:${op.id}`;
+    case "note.upsert":
+      return `note:${op.slug}`;
+    default:
+      return null;
+  }
+}
+
+function effectiveServerRevisionForBatch(
+  server: EntityVersionStamp,
+  causal: BatchEntityRevision | undefined,
+): EntityVersionStamp {
+  if (
+    causal !== undefined &&
+    server.syncSeq === causal.latestSyncSeq &&
+    server.updatedAt.getTime() === causal.latestUpdatedAtMs
+  ) {
+    return {
+      syncSeq: causal.preBatchSyncSeq,
+      updatedAt:
+        causal.preBatchUpdatedAtMs !== null
+          ? new Date(causal.preBatchUpdatedAtMs)
+          : server.updatedAt,
+    };
+  }
+  return server;
+}
+
+function recordFreshEntityRevision(
+  map: Map<string, BatchEntityRevision>,
+  key: string,
+  previous: EntityVersionStamp,
+  updated: EntityVersionStamp,
+): void {
+  const existing = map.get(key);
+  const previousMs = previous.updatedAt.getTime();
+  const updatedMs = updated.updatedAt.getTime();
+  if (
+    existing !== undefined &&
+    existing.latestSyncSeq === previous.syncSeq &&
+    existing.latestUpdatedAtMs === previousMs
+  ) {
+    map.set(key, {
+      preBatchSyncSeq: existing.preBatchSyncSeq,
+      preBatchUpdatedAtMs: existing.preBatchUpdatedAtMs,
+      latestSyncSeq: updated.syncSeq,
+      latestUpdatedAtMs: updatedMs,
+    });
+    return;
+  }
+  map.set(key, {
+    preBatchSyncSeq: previous.syncSeq,
+    preBatchUpdatedAtMs: previousMs,
+    latestSyncSeq: updated.syncSeq,
+    latestUpdatedAtMs: updatedMs,
+  });
+}
+
+function recordReplayedEntityRevision(
+  map: Map<string, BatchEntityRevision>,
+  op: SyncPushOp,
+  outcome: SyncPushOpResult,
+): void {
+  if (outcome.status !== "applied" || outcome.serverRecord === undefined) {
+    return;
+  }
+  const key = entityRevisionKeyForOp(op);
+  if (key === null) return;
+  const parsedServer = ServerRecordVersionSchema.safeParse(
+    outcome.serverRecord,
+  );
+  if (!parsedServer.success) return;
+  const latestUpdatedAtMs = Date.parse(parsedServer.data.updatedAt);
+  if (!Number.isFinite(latestUpdatedAtMs)) return;
+
+  const baseSyncSeq = "baseSyncSeq" in op ? op.baseSyncSeq : undefined;
+  const baseUpdatedAt = "baseUpdatedAt" in op ? op.baseUpdatedAt : undefined;
+  if (baseSyncSeq === undefined && baseUpdatedAt === undefined) {
+    return;
+  }
+  const parsedBaseMs =
+    baseUpdatedAt !== undefined ? Date.parse(baseUpdatedAt) : Number.NaN;
+  const existing = map.get(key);
+  if (
+    existing !== undefined &&
+    (parsedServer.data.syncSeq < existing.latestSyncSeq ||
+      (parsedServer.data.syncSeq === existing.latestSyncSeq &&
+        latestUpdatedAtMs <= existing.latestUpdatedAtMs))
+  ) {
+    return;
+  }
+  map.set(key, {
+    preBatchSyncSeq:
+      existing?.preBatchSyncSeq ?? baseSyncSeq ?? parsedServer.data.syncSeq,
+    preBatchUpdatedAtMs:
+      existing?.preBatchUpdatedAtMs ??
+      (Number.isFinite(parsedBaseMs) ? parsedBaseMs : null),
+    latestSyncSeq: parsedServer.data.syncSeq,
+    latestUpdatedAtMs,
+  });
+}
+
+function isStaleBaseVersion(
+  server: { readonly updatedAt: Date; readonly syncSeq: number },
+  base: {
+    readonly baseUpdatedAt?: string | undefined;
+    readonly baseSyncSeq?: number | undefined;
+  },
+): boolean {
+  if (base.baseSyncSeq !== undefined && server.syncSeq > base.baseSyncSeq) {
+    return true;
+  }
+  if (base.baseUpdatedAt !== undefined) {
+    const baseMs = Date.parse(base.baseUpdatedAt);
+    if (Number.isFinite(baseMs) && server.updatedAt.getTime() > baseMs) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function resolveReviewEventId(
+  clientOpId: string,
+  eventId: string | undefined,
+): string | undefined {
+  if (eventId !== undefined) return eventId;
+  return UuidSchema.safeParse(clientOpId).success ? clientOpId : undefined;
+}
+
+function serializeProjectConflictRecord(
+  row: typeof projects.$inferSelect,
+): Record<string, unknown> {
+  return {
+    id: row.id,
+    spaceId: row.spaceId,
+    name: row.name,
+    descriptionMarkdown: row.descriptionMarkdown,
+    status: row.status,
+    syncSeq: row.syncSeq,
+    syncXid: row.syncXid,
+    createdAt: row.createdAt.toISOString(),
+    updatedAt: row.updatedAt.toISOString(),
+  };
+}
+
+function serializeDocumentConflictRecord(
+  row: typeof documents.$inferSelect,
+): Record<string, unknown> {
+  return {
+    id: row.id,
+    spaceId: row.spaceId,
+    title: row.title,
+    readingStatus: row.readingStatus,
+    brainStatus: row.brainStatus,
+    readingProgress: row.readingProgress,
+    fetchStatus: row.fetchStatus,
+    syncSeq: row.syncSeq,
+    syncXid: row.syncXid,
+    updatedAt: row.updatedAt.toISOString(),
+  };
+}
+
+function serializeNoteConflictRecord(
+  row: typeof notes.$inferSelect,
+): Record<string, unknown> {
+  return {
+    id: row.id,
+    spaceId: row.spaceId,
+    title: row.title,
+    slug: row.slug,
+    bodyMarkdown: row.bodyMarkdown,
+    syncSeq: row.syncSeq,
+    syncXid: row.syncXid,
+    updatedAt: row.updatedAt.toISOString(),
+  };
+}
+
+function serializeHighlightConflictRecord(
+  row: typeof highlights.$inferSelect,
+): Record<string, unknown> {
+  return {
+    id: row.id,
+    spaceId: row.spaceId,
+    documentId: row.documentId,
+    text: row.text,
+    note: row.note,
+    color: row.color,
+    provenance: row.provenance,
+    attributedTo: row.attributedTo,
+    attributedWork: row.attributedWork,
+    attributedUrl: row.attributedUrl,
+    attributedLocator: row.attributedLocator,
+    syncSeq: row.syncSeq,
+    syncXid: row.syncXid,
+    updatedAt: row.updatedAt.toISOString(),
+  };
+}
+
+async function resetFailedDocInTx(
+  tx: AlmetiaDb,
+  spaceId: string,
+  documentId: string,
+): Promise<CanonicalUrlDocumentRow | undefined> {
+  const rows = await tx
+    .update(documents)
+    .set({ fetchStatus: "pending", fetchError: null })
+    .where(
+      and(
+        eq(documents.spaceId, spaceId),
+        eq(documents.id, documentId),
+        eq(documents.fetchStatus, "failed"),
+        or(
+          isNull(documents.fetchError),
+          ne(documents.fetchError, "blocked_target"),
+        ),
+        isNotNull(documents.canonicalUrl),
+        sql`btrim(${documents.canonicalUrl}) <> ''`,
+        isNull(documents.deletedAt),
+      ),
+    )
+    .returning(CANONICAL_URL_DOCUMENT_FIELDS);
+  return rows[0];
+}
+
+async function executeCaptureCreateOp(
+  sp: AlmetiaDb,
+  spaceId: string,
+  op: Extract<SyncPushOp, { readonly kind: "capture.create" }>,
+): Promise<ExecutedPushOp> {
+  const canonicalUrl = tryCanonicalizeUrl(op.url);
+  if (canonicalUrl === null) {
+    return {
+      entityId: null,
+      result: {
+        clientOpId: op.clientOpId,
+        kind: op.kind,
+        status: "rejected",
+        replayed: false,
+        reason: "bad_request",
+        message: "Invalid URL",
+      },
+    };
+  }
+
+  let activeProjectId: string | null = null;
+  let missingProject = false;
+  if (op.projectId !== undefined) {
+    const activeProject = await sp
+      .select({ id: projects.id })
+      .from(projects)
+      .where(
+        and(
+          eq(projects.spaceId, spaceId),
+          eq(projects.id, op.projectId),
+          isNull(projects.deletedAt),
+        ),
+      )
+      .limit(1)
+      .for("share");
+    if (activeProject[0] !== undefined) {
+      activeProjectId = activeProject[0].id;
+    } else {
+      missingProject = true;
+    }
+  }
+
+  const resolvedToInbox = missingProject && op.fallbackToInbox;
+  const capturePayload = {
+    kind: op.provider,
+    url: canonicalUrl,
+    title: op.title ?? null,
+    readingStatus: op.readingStatus,
+    tags: op.tags,
+    requestedProjectId: op.projectId ?? null,
+    fallbackToInbox: op.fallbackToInbox,
+  };
+  const payloadDigest = computeCapturePayloadDigest(capturePayload);
+
+  const insertedRaw = await sp.execute(sql`
+    insert into public.capture_events (
+      space_id,
+      provider,
+      idempotency_key,
+      payload_digest,
+      payload,
+      destination_project_id,
+      fallback_to_inbox
+    ) values (
+      ${spaceId}::uuid,
+      ${op.provider}::text,
+      ${op.clientOpId}::text,
+      ${payloadDigest}::text,
+      ${JSON.stringify(capturePayload)}::jsonb,
+      ${activeProjectId}::uuid,
+      ${op.fallbackToInbox}::boolean
+    )
+    on conflict (space_id, provider, idempotency_key) do nothing
+    returning
+      id::text as id,
+      payload_digest,
+      state,
+      result_document_id::text as result_document_id,
+      resolved_to_inbox
+  `);
+  const insertedRows = z
+    .array(CaptureInsertRowSchema)
+    .parse(Array.from(insertedRaw));
+  const freshRow = insertedRows[0];
+
+  if (freshRow === undefined) {
+    const existingRaw = await sp.execute(sql`
+      select
+        id::text as id,
+        payload_digest,
+        state,
+        result_document_id::text as result_document_id,
+        resolved_to_inbox
+      from public.capture_events
+      where space_id = ${spaceId}::uuid
+        and provider = ${op.provider}::text
+        and idempotency_key = ${op.clientOpId}::text
+      limit 1
+    `);
+    const existing = z
+      .array(CaptureInsertRowSchema)
+      .parse(Array.from(existingRaw))[0];
+    if (existing === undefined) {
+      throw new Error("Capture event insert conflict did not resolve row");
+    }
+    if (existing.payload_digest !== payloadDigest) {
+      return {
+        entityId: null,
+        result: {
+          clientOpId: op.clientOpId,
+          kind: op.kind,
+          status: "rejected",
+          replayed: false,
+          reason: "op_id_conflict",
+          message:
+            "Capture idempotency key was already used with a different payload",
+        },
+      };
+    }
+    return {
+      entityId: existing.result_document_id,
+      result: {
+        clientOpId: op.clientOpId,
+        kind: op.kind,
+        status: "applied",
+        replayed: false,
+        entityId: existing.result_document_id,
+        captureEventId: existing.id,
+        resolvedToInbox: existing.resolved_to_inbox,
+        deduplicated: true,
+      },
+    };
+  }
+
+  const claimToken = randomUUID();
+  await sp.execute(sql`
+    select id from public.begin_capture_processing(
+      ${spaceId}::uuid,
+      ${freshRow.id}::uuid,
+      ${claimToken}::uuid,
+      ${DEFAULT_CAPTURE_LEASE_SECONDS}::integer
+    )
+  `);
+
+  if (missingProject && !op.fallbackToInbox) {
+    await sp.execute(sql`
+      select id from public.fail_capture_event(
+        ${spaceId}::uuid,
+        ${freshRow.id}::uuid,
+        ${claimToken}::uuid,
+        ${"project_not_found"}::text,
+        ${"Destination Project not found or deleted"}::text,
+        ${false}::boolean,
+        ${true}::boolean
+      )
+    `);
+    return {
+      entityId: null,
+      result: {
+        clientOpId: op.clientOpId,
+        kind: op.kind,
+        status: "rejected",
+        replayed: false,
+        reason: "project_not_found",
+        message: "Destination Project not found",
+      },
+    };
+  }
+
+  let doc: CanonicalUrlDocumentRow | undefined;
+  let deduplicated = false;
+  let shouldDispatchCache = false;
+  let retryNonce: string | undefined;
+
+  const existingMatch = await findDocumentByCanonicalUrl(
+    sp,
+    spaceId,
+    canonicalUrl,
+  );
+  if (existingMatch !== undefined) {
+    deduplicated = true;
+    if (
+      existingMatch.fetchStatus === "failed" &&
+      existingMatch.fetchError !== "blocked_target"
+    ) {
+      const resetDoc = await resetFailedDocInTx(sp, spaceId, existingMatch.id);
+      if (resetDoc !== undefined) {
+        doc = resetDoc;
+        shouldDispatchCache = true;
+        retryNonce = `retry:${String(resetDoc.fetchAttempts)}:${randomUUID()}`;
+      } else {
+        doc = existingMatch;
+      }
+    } else {
+      doc = existingMatch;
+    }
+  } else {
+    const insertedDocs = await sp
+      .insert(documents)
+      .values({
+        spaceId,
+        kind: "web",
+        title: op.title ?? canonicalUrl,
+        canonicalUrl,
+        readingStatus: op.readingStatus,
+        brainStatus: "none",
+        fetchStatus: "pending",
+      })
+      .onConflictDoNothing()
+      .returning(CANONICAL_URL_DOCUMENT_FIELDS);
+    if (insertedDocs[0] !== undefined) {
+      doc = insertedDocs[0];
+      shouldDispatchCache = true;
+      deduplicated = false;
+    } else {
+      const racedDocs = await sp
+        .select(CANONICAL_URL_DOCUMENT_FIELDS)
+        .from(documents)
+        .where(
+          and(
+            eq(documents.spaceId, spaceId),
+            eq(documents.canonicalUrl, canonicalUrl),
+            isNull(documents.deletedAt),
+          ),
+        )
+        .limit(1);
+      doc = racedDocs[0];
+      deduplicated = true;
+    }
+  }
+
+  if (doc === undefined) {
+    throw new Error("Failed to persist Document for capture.create op");
+  }
+
+  let effectiveResolvedToInbox = resolvedToInbox;
+  if (activeProjectId !== null) {
+    const attached = await attachDocumentToProject(
+      sp,
+      spaceId,
+      activeProjectId,
+      doc.id,
+    );
+    if (attached === "project_not_found") {
+      effectiveResolvedToInbox = true;
+    }
+  }
+
+  const linkParams = {
+    eventId: freshRow.id,
+    claimToken,
+    resultDocumentId: doc.id,
+    resolvedToInbox: effectiveResolvedToInbox,
+    clearDestinationProject: false,
+    leaseSeconds: DEFAULT_CAPTURE_LEASE_SECONDS,
+  };
+  const linked = shouldDispatchCache
+    ? await linkCaptureEventResultInTx(sp, spaceId, linkParams)
+    : await linkCaptureEventAndReconcileDocumentInTx(sp, spaceId, linkParams);
+  if (linked.kind === "fenced_out") {
+    throw new Error("Capture claim lost while linking capture.create result");
+  }
+
+  return {
+    entityId: doc.id,
+    result: {
+      clientOpId: op.clientOpId,
+      kind: op.kind,
+      status: "applied",
+      replayed: false,
+      entityId: doc.id,
+      captureEventId: freshRow.id,
+      resolvedToInbox: effectiveResolvedToInbox,
+      deduplicated,
+    },
+    ...(shouldDispatchCache
+      ? {
+          pendingJob: {
+            documentId: doc.id,
+            fetchAttempts: doc.fetchAttempts,
+            eventId: freshRow.id,
+            claimToken,
+            resolvedToInbox: effectiveResolvedToInbox,
+            retryNonce,
+          },
+        }
+      : {}),
+  };
+}
+
+async function executeOnePushOp(
+  sp: AlmetiaDb,
+  spaceId: string,
+  op: SyncPushOp,
+  batchEntityRevisions: ReadonlyMap<string, BatchEntityRevision>,
+): Promise<ExecutedPushOp> {
+  switch (op.kind) {
+    case "project.create": {
+      const outcome = await createProject(sp, spaceId, {
+        name: op.name,
+        descriptionMarkdown: op.descriptionMarkdown,
+      });
+      switch (outcome.kind) {
+        case "ok":
+          return {
+            entityId: outcome.value.id,
+            result: {
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "applied",
+              replayed: false,
+              entityId: outcome.value.id,
+              serverRecord: { ...outcome.value },
+            },
+          };
+        case "conflict": {
+          const existingRows = await sp
+            .select()
+            .from(projects)
+            .where(
+              and(
+                eq(projects.spaceId, spaceId),
+                sql`lower(${projects.name}) = lower(${op.name.trim()})`,
+                isNull(projects.deletedAt),
+              ),
+            )
+            .limit(1);
+          const existing = existingRows[0];
+          return {
+            entityId: existing?.id ?? null,
+            result: {
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "conflict",
+              replayed: false,
+              reason: "duplicate_name",
+              message: outcome.message,
+              ...(existing !== undefined
+                ? { serverRecord: serializeProjectConflictRecord(existing) }
+                : {}),
+            },
+          };
+        }
+        case "not_found":
+          return {
+            entityId: null,
+            result: {
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "rejected",
+              replayed: false,
+              reason: "not_found",
+              message: outcome.message,
+            },
+          };
+        default: {
+          const exhaustive: never = outcome;
+          return exhaustive;
+        }
+      }
+    }
+
+    case "project.update": {
+      const existingRows = await sp
+        .select()
+        .from(projects)
+        .where(
+          and(
+            eq(projects.spaceId, spaceId),
+            eq(projects.id, op.id),
+            isNull(projects.deletedAt),
+          ),
+        )
+        .limit(1)
+        .for("update");
+      const existing = existingRows[0];
+      if (existing === undefined) {
+        return {
+          entityId: null,
+          result: {
+            clientOpId: op.clientOpId,
+            kind: op.kind,
+            status: "rejected",
+            replayed: false,
+            reason: "not_found",
+            message: "Project not found",
+          },
+        };
+      }
+      const projectRevisionKey = `project:${existing.id}`;
+      if (
+        isStaleBaseVersion(
+          effectiveServerRevisionForBatch(
+            existing,
+            batchEntityRevisions.get(projectRevisionKey),
+          ),
+          op,
+        )
+      ) {
+        return {
+          entityId: existing.id,
+          result: {
+            clientOpId: op.clientOpId,
+            kind: op.kind,
+            status: "conflict",
+            replayed: false,
+            reason: "stale_base",
+            message: "Project has a newer version on the server",
+            serverRecord: serializeProjectConflictRecord(existing),
+          },
+        };
+      }
+      const outcome = await updateProject(sp, spaceId, {
+        id: op.id,
+        name: op.name,
+        descriptionMarkdown: op.descriptionMarkdown,
+        status: op.status,
+      });
+      switch (outcome.kind) {
+        case "ok": {
+          const updatedAtMs = Date.parse(outcome.value.updatedAt);
+          return {
+            entityId: outcome.value.id,
+            result: {
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "applied",
+              replayed: false,
+              entityId: outcome.value.id,
+              serverRecord: { ...outcome.value },
+            },
+            ...(Number.isFinite(updatedAtMs)
+              ? {
+                  entityRevision: {
+                    key: projectRevisionKey,
+                    previous: {
+                      syncSeq: existing.syncSeq,
+                      updatedAt: existing.updatedAt,
+                    },
+                    updated: {
+                      syncSeq: outcome.value.syncSeq,
+                      updatedAt: new Date(updatedAtMs),
+                    },
+                  },
+                }
+              : {}),
+          };
+        }
+        case "conflict":
+          return {
+            entityId: existing.id,
+            result: {
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "conflict",
+              replayed: false,
+              reason: "duplicate_name",
+              message: outcome.message,
+              serverRecord: serializeProjectConflictRecord(existing),
+            },
+          };
+        case "not_found":
+          return {
+            entityId: null,
+            result: {
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "rejected",
+              replayed: false,
+              reason: "not_found",
+              message: outcome.message,
+            },
+          };
+        default: {
+          const exhaustive: never = outcome;
+          return exhaustive;
+        }
+      }
+    }
+
+    case "project.delete": {
+      const outcome = await deleteProject(sp, spaceId, op.id);
+      if (outcome.kind === "ok") {
+        return {
+          entityId: outcome.value.id,
+          result: {
+            clientOpId: op.clientOpId,
+            kind: op.kind,
+            status: "applied",
+            replayed: false,
+            entityId: outcome.value.id,
+            serverRecord: { ...outcome.value },
+          },
+        };
+      }
+      const deletedRow = await sp
+        .select({ id: projects.id, deletedAt: projects.deletedAt })
+        .from(projects)
+        .where(
+          and(
+            eq(projects.spaceId, spaceId),
+            eq(projects.id, op.id),
+            isNotNull(projects.deletedAt),
+          ),
+        )
+        .limit(1);
+      if (deletedRow[0] !== undefined) {
+        return {
+          entityId: deletedRow[0].id,
+          result: {
+            clientOpId: op.clientOpId,
+            kind: op.kind,
+            status: "applied",
+            replayed: false,
+            entityId: deletedRow[0].id,
+            deduplicated: true,
+          },
+        };
+      }
+      return {
+        entityId: null,
+        result: {
+          clientOpId: op.clientOpId,
+          kind: op.kind,
+          status: "rejected",
+          replayed: false,
+          reason: "not_found",
+          message: outcome.message,
+        },
+      };
+    }
+
+    case "project.items.add": {
+      const outcome = await addProjectItems(sp, spaceId, {
+        projectId: op.projectId,
+        items: op.items,
+      });
+      switch (outcome.kind) {
+        case "ok":
+          return {
+            entityId: outcome.value.projectId,
+            result: {
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "applied",
+              replayed: false,
+              entityId: outcome.value.projectId,
+              deduplicated:
+                outcome.value.addedCount === 0 &&
+                outcome.value.alreadyPresentCount > 0,
+              serverRecord: { ...outcome.value },
+            },
+          };
+        case "not_found":
+          return {
+            entityId: null,
+            result: {
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "rejected",
+              replayed: false,
+              reason: "not_found",
+              message: outcome.message,
+            },
+          };
+        case "conflict":
+          return {
+            entityId: null,
+            result: {
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "conflict",
+              replayed: false,
+              reason: "duplicate_name",
+              message: outcome.message,
+            },
+          };
+        default: {
+          const exhaustive: never = outcome;
+          return exhaustive;
+        }
+      }
+    }
+
+    case "project.items.remove": {
+      const outcome = await removeProjectItems(sp, spaceId, {
+        projectId: op.projectId,
+        items: op.items,
+      });
+      switch (outcome.kind) {
+        case "ok":
+          return {
+            entityId: outcome.value.projectId,
+            result: {
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "applied",
+              replayed: false,
+              entityId: outcome.value.projectId,
+              deduplicated: outcome.value.removedCount === 0,
+              serverRecord: { ...outcome.value },
+            },
+          };
+        case "not_found":
+          return {
+            entityId: null,
+            result: {
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "rejected",
+              replayed: false,
+              reason: "not_found",
+              message: outcome.message,
+            },
+          };
+        case "conflict":
+          return {
+            entityId: null,
+            result: {
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "conflict",
+              replayed: false,
+              reason: "duplicate_name",
+              message: outcome.message,
+            },
+          };
+        default: {
+          const exhaustive: never = outcome;
+          return exhaustive;
+        }
+      }
+    }
+
+    case "highlight.create": {
+      const outcome = await createHighlightAndIndex(sp, spaceId, {
+        documentId: op.documentId,
+        text: op.text,
+        note: op.note,
+        color: op.color,
+        locationStart: op.locationStart,
+        locationEnd: op.locationEnd,
+        chapter: op.chapter,
+        anchor: op.anchor,
+      });
+      switch (outcome.kind) {
+        case "ok":
+          return {
+            entityId: outcome.value.highlight.id,
+            result: {
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "applied",
+              replayed: false,
+              entityId: outcome.value.highlight.id,
+              deduplicated: outcome.value.deduplicated,
+              serverRecord: { ...outcome.value.highlight },
+            },
+          };
+        case "not_found":
+          return {
+            entityId: null,
+            result: {
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "rejected",
+              replayed: false,
+              reason: "not_found",
+              message: outcome.message,
+            },
+          };
+        case "invalid_anchor":
+          return {
+            entityId: null,
+            result: {
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "rejected",
+              replayed: false,
+              reason: "invalid_anchor",
+              message: outcome.message,
+            },
+          };
+        default: {
+          const exhaustive: never = outcome;
+          return exhaustive;
+        }
+      }
+    }
+
+    case "highlight.standalone.create": {
+      const outcome = await createStandaloneHighlight(sp, spaceId, {
+        text: op.text,
+        note: op.note,
+        color: op.color,
+        provenance: op.provenance,
+        attributedTo: op.attributedTo,
+        attributedWork: op.attributedWork,
+        attributedUrl: op.attributedUrl,
+        attributedLocator: op.attributedLocator,
+      });
+      switch (outcome.kind) {
+        case "ok":
+          return {
+            entityId: outcome.value.highlight.id,
+            result: {
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "applied",
+              replayed: false,
+              entityId: outcome.value.highlight.id,
+              deduplicated: outcome.value.deduplicated,
+              serverRecord: { ...outcome.value.highlight },
+            },
+          };
+        case "conflict": {
+          const existingRows = await sp
+            .select()
+            .from(highlights)
+            .where(
+              and(
+                eq(highlights.spaceId, spaceId),
+                eq(highlights.id, outcome.existingHighlightId),
+                isNull(highlights.deletedAt),
+              ),
+            )
+            .limit(1);
+          const existing = existingRows[0];
+          return {
+            entityId: outcome.existingHighlightId,
+            result: {
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "conflict",
+              replayed: false,
+              reason: "target_conflict",
+              existingHighlightId: outcome.existingHighlightId,
+              message: outcome.message,
+              ...(existing !== undefined
+                ? { serverRecord: serializeHighlightConflictRecord(existing) }
+                : {}),
+            },
+          };
+        }
+        case "bad_request":
+          return {
+            entityId: null,
+            result: {
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "rejected",
+              replayed: false,
+              reason: "bad_request",
+              message: outcome.message,
+            },
+          };
+        case "not_found":
+          return {
+            entityId: null,
+            result: {
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "rejected",
+              replayed: false,
+              reason: "not_found",
+              message: outcome.message,
+            },
+          };
+        default: {
+          const exhaustive: never = outcome;
+          return exhaustive;
+        }
+      }
+    }
+
+    case "highlight.standalone.update": {
+      const existingRows = await sp
+        .select()
+        .from(highlights)
+        .where(
+          and(
+            eq(highlights.spaceId, spaceId),
+            eq(highlights.id, op.id),
+            isNull(highlights.deletedAt),
+          ),
+        )
+        .limit(1)
+        .for("update");
+      const existing = existingRows[0];
+      if (existing === undefined) {
+        return {
+          entityId: null,
+          result: {
+            clientOpId: op.clientOpId,
+            kind: op.kind,
+            status: "rejected",
+            replayed: false,
+            reason: "not_found",
+            message: "Highlight not found",
+          },
+        };
+      }
+      if (existing.documentId !== null) {
+        return {
+          entityId: null,
+          result: {
+            clientOpId: op.clientOpId,
+            kind: op.kind,
+            status: "rejected",
+            replayed: false,
+            reason: "bad_request",
+            message:
+              "Highlight belongs to a Document and cannot be updated as a Standalone Highlight",
+          },
+        };
+      }
+      const highlightRevisionKey = `highlight:${existing.id}`;
+      if (
+        isStaleBaseVersion(
+          effectiveServerRevisionForBatch(
+            existing,
+            batchEntityRevisions.get(highlightRevisionKey),
+          ),
+          op,
+        )
+      ) {
+        return {
+          entityId: existing.id,
+          result: {
+            clientOpId: op.clientOpId,
+            kind: op.kind,
+            status: "conflict",
+            replayed: false,
+            reason: "stale_base",
+            message: "Standalone Highlight has a newer version on the server",
+            serverRecord: serializeHighlightConflictRecord(existing),
+          },
+        };
+      }
+      const outcome = await updateStandaloneHighlight(sp, spaceId, {
+        id: op.id,
+        text: op.text,
+        note: op.note,
+        color: op.color,
+        provenance: op.provenance,
+        attributedTo: op.attributedTo,
+        attributedWork: op.attributedWork,
+        attributedUrl: op.attributedUrl,
+        attributedLocator: op.attributedLocator,
+      });
+      switch (outcome.kind) {
+        case "ok": {
+          const latestRows = await sp
+            .select()
+            .from(highlights)
+            .where(
+              and(
+                eq(highlights.spaceId, spaceId),
+                eq(highlights.id, outcome.value.highlight.id),
+              ),
+            )
+            .limit(1);
+          const latest = latestRows[0];
+          return {
+            entityId: outcome.value.highlight.id,
+            result: {
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "applied",
+              replayed: false,
+              entityId: outcome.value.highlight.id,
+              serverRecord:
+                latest !== undefined
+                  ? serializeHighlightConflictRecord(latest)
+                  : { ...outcome.value.highlight },
+            },
+            ...(latest !== undefined
+              ? {
+                  entityRevision: {
+                    key: highlightRevisionKey,
+                    previous: {
+                      syncSeq: existing.syncSeq,
+                      updatedAt: existing.updatedAt,
+                    },
+                    updated: {
+                      syncSeq: latest.syncSeq,
+                      updatedAt: latest.updatedAt,
+                    },
+                  },
+                }
+              : {}),
+          };
+        }
+        case "conflict": {
+          const colliderRows = await sp
+            .select()
+            .from(highlights)
+            .where(
+              and(
+                eq(highlights.spaceId, spaceId),
+                eq(highlights.id, outcome.existingHighlightId),
+                isNull(highlights.deletedAt),
+              ),
+            )
+            .limit(1);
+          const collider = colliderRows[0];
+          return {
+            entityId: outcome.existingHighlightId,
+            result: {
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "conflict",
+              replayed: false,
+              reason: "target_conflict",
+              existingHighlightId: outcome.existingHighlightId,
+              message: outcome.message,
+              ...(collider !== undefined
+                ? { serverRecord: serializeHighlightConflictRecord(collider) }
+                : {}),
+            },
+          };
+        }
+        case "bad_request":
+          return {
+            entityId: null,
+            result: {
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "rejected",
+              replayed: false,
+              reason: "bad_request",
+              message: outcome.message,
+            },
+          };
+        case "not_found":
+          return {
+            entityId: null,
+            result: {
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "rejected",
+              replayed: false,
+              reason: "not_found",
+              message: outcome.message,
+            },
+          };
+        default: {
+          const exhaustive: never = outcome;
+          return exhaustive;
+        }
+      }
+    }
+
+    case "document.triage": {
+      const existingRows = await sp
+        .select()
+        .from(documents)
+        .where(
+          and(
+            eq(documents.spaceId, spaceId),
+            eq(documents.id, op.documentId),
+            isNull(documents.deletedAt),
+          ),
+        )
+        .limit(1)
+        .for("update");
+      const existing = existingRows[0];
+      if (existing === undefined) {
+        return {
+          entityId: null,
+          result: {
+            clientOpId: op.clientOpId,
+            kind: op.kind,
+            status: "rejected",
+            replayed: false,
+            reason: "not_found",
+            message: "Document not found",
+          },
+        };
+      }
+      const docTriageRevisionKey = `document:${existing.id}`;
+      if (
+        isStaleBaseVersion(
+          effectiveServerRevisionForBatch(
+            existing,
+            batchEntityRevisions.get(docTriageRevisionKey),
+          ),
+          op,
+        )
+      ) {
+        return {
+          entityId: existing.id,
+          result: {
+            clientOpId: op.clientOpId,
+            kind: op.kind,
+            status: "conflict",
+            replayed: false,
+            reason: "stale_base",
+            message: "Document has a newer version on the server",
+            serverRecord: serializeDocumentConflictRecord(existing),
+          },
+        };
+      }
+      const updates: { readingStatus?: string; brainStatus?: string } = {};
+      if (op.readingStatus !== undefined) {
+        updates.readingStatus = op.readingStatus;
+      }
+      if (op.brainStatus !== undefined) {
+        updates.brainStatus = op.brainStatus;
+      }
+      const updatedRows = await sp
+        .update(documents)
+        .set(updates)
+        .where(
+          and(
+            eq(documents.spaceId, spaceId),
+            eq(documents.id, existing.id),
+            isNull(documents.deletedAt),
+          ),
+        )
+        .returning();
+      const updated = updatedRows[0] ?? existing;
+      if (updated.brainStatus === "evergreen") {
+        await enrollDocumentHighlightsForRecall(sp, spaceId, updated.id);
+      }
+      return {
+        entityId: updated.id,
+        result: {
+          clientOpId: op.clientOpId,
+          kind: op.kind,
+          status: "applied",
+          replayed: false,
+          entityId: updated.id,
+          serverRecord: serializeDocumentConflictRecord(updated),
+        },
+        entityRevision: {
+          key: docTriageRevisionKey,
+          previous: {
+            syncSeq: existing.syncSeq,
+            updatedAt: existing.updatedAt,
+          },
+          updated: {
+            syncSeq: updated.syncSeq,
+            updatedAt: updated.updatedAt,
+          },
+        },
+      };
+    }
+
+    case "document.update_progress": {
+      const existingRows = await sp
+        .select()
+        .from(documents)
+        .where(
+          and(
+            eq(documents.spaceId, spaceId),
+            eq(documents.id, op.documentId),
+            isNull(documents.deletedAt),
+          ),
+        )
+        .limit(1)
+        .for("update");
+      const existing = existingRows[0];
+      if (existing === undefined) {
+        return {
+          entityId: null,
+          result: {
+            clientOpId: op.clientOpId,
+            kind: op.kind,
+            status: "rejected",
+            replayed: false,
+            reason: "not_found",
+            message: "Document not found",
+          },
+        };
+      }
+      const docProgressRevisionKey = `document:${existing.id}`;
+      if (
+        isStaleBaseVersion(
+          effectiveServerRevisionForBatch(
+            existing,
+            batchEntityRevisions.get(docProgressRevisionKey),
+          ),
+          op,
+        )
+      ) {
+        return {
+          entityId: existing.id,
+          result: {
+            clientOpId: op.clientOpId,
+            kind: op.kind,
+            status: "conflict",
+            replayed: false,
+            reason: "stale_base",
+            message: "Document has a newer version on the server",
+            serverRecord: serializeDocumentConflictRecord(existing),
+          },
+        };
+      }
+      const updatedRows = await sp
+        .update(documents)
+        .set({ readingProgress: op.readingProgress })
+        .where(
+          and(
+            eq(documents.spaceId, spaceId),
+            eq(documents.id, existing.id),
+            isNull(documents.deletedAt),
+          ),
+        )
+        .returning();
+      const updated = updatedRows[0] ?? existing;
+      return {
+        entityId: updated.id,
+        result: {
+          clientOpId: op.clientOpId,
+          kind: op.kind,
+          status: "applied",
+          replayed: false,
+          entityId: updated.id,
+          serverRecord: serializeDocumentConflictRecord(updated),
+        },
+        entityRevision: {
+          key: docProgressRevisionKey,
+          previous: {
+            syncSeq: existing.syncSeq,
+            updatedAt: existing.updatedAt,
+          },
+          updated: {
+            syncSeq: updated.syncSeq,
+            updatedAt: updated.updatedAt,
+          },
+        },
+      };
+    }
+
+    case "document.delete": {
+      const deleted = await deleteDocumentConvertingHighlights(
+        sp,
+        spaceId,
+        op.documentId,
+      );
+      if (deleted !== null) {
+        return {
+          entityId: deleted.documentId,
+          result: {
+            clientOpId: op.clientOpId,
+            kind: op.kind,
+            status: "applied",
+            replayed: false,
+            entityId: deleted.documentId,
+            serverRecord: { ...deleted },
+          },
+        };
+      }
+      const tombstoned = await sp
+        .select({ id: documents.id })
+        .from(documents)
+        .where(
+          and(
+            eq(documents.spaceId, spaceId),
+            eq(documents.id, op.documentId),
+            isNotNull(documents.deletedAt),
+          ),
+        )
+        .limit(1);
+      if (tombstoned[0] !== undefined) {
+        return {
+          entityId: tombstoned[0].id,
+          result: {
+            clientOpId: op.clientOpId,
+            kind: op.kind,
+            status: "applied",
+            replayed: false,
+            entityId: tombstoned[0].id,
+            deduplicated: true,
+          },
+        };
+      }
+      return {
+        entityId: null,
+        result: {
+          clientOpId: op.clientOpId,
+          kind: op.kind,
+          status: "rejected",
+          replayed: false,
+          reason: "not_found",
+          message: "Document not found",
+        },
+      };
+    }
+
+    case "note.upsert": {
+      const existingRows = await sp
+        .select()
+        .from(notes)
+        .where(
+          and(
+            eq(notes.spaceId, spaceId),
+            eq(notes.slug, op.slug),
+            isNull(notes.deletedAt),
+          ),
+        )
+        .limit(1)
+        .for("update");
+      const existing = existingRows[0];
+      const noteRevisionKey = `note:${op.slug}`;
+      if (
+        existing !== undefined &&
+        isStaleBaseVersion(
+          effectiveServerRevisionForBatch(
+            existing,
+            batchEntityRevisions.get(noteRevisionKey),
+          ),
+          op,
+        )
+      ) {
+        return {
+          entityId: existing.id,
+          result: {
+            clientOpId: op.clientOpId,
+            kind: op.kind,
+            status: "conflict",
+            replayed: false,
+            reason: "stale_base",
+            message: "Note has a newer version on the server",
+            serverRecord: serializeNoteConflictRecord(existing),
+          },
+        };
+      }
+      const upserted = await upsertEvergreenNote(sp, spaceId, {
+        title: op.title,
+        slug: op.slug,
+        bodyMarkdown: op.bodyMarkdown,
+        ...(op.links !== undefined ? { links: op.links } : {}),
+      });
+      const latestRows = await sp
+        .select()
+        .from(notes)
+        .where(and(eq(notes.spaceId, spaceId), eq(notes.id, upserted.note.id)))
+        .limit(1);
+      const latest = latestRows[0];
+      return {
+        entityId: upserted.note.id,
+        result: {
+          clientOpId: op.clientOpId,
+          kind: op.kind,
+          status: "applied",
+          replayed: false,
+          entityId: upserted.note.id,
+          serverRecord:
+            latest !== undefined
+              ? serializeNoteConflictRecord(latest)
+              : { ...upserted.note },
+        },
+        ...(existing !== undefined && latest !== undefined
+          ? {
+              entityRevision: {
+                key: noteRevisionKey,
+                previous: {
+                  syncSeq: existing.syncSeq,
+                  updatedAt: existing.updatedAt,
+                },
+                updated: {
+                  syncSeq: latest.syncSeq,
+                  updatedAt: latest.updatedAt,
+                },
+              },
+            }
+          : {}),
+      };
+    }
+
+    case "recall.review": {
+      const reviewResult = await submitRecallReview(sp, spaceId, {
+        cardId: op.cardId,
+        rating: op.rating,
+        eventId: resolveReviewEventId(op.clientOpId, op.eventId),
+        reviewedAt: op.reviewedAt,
+        reviewDurationMs: op.reviewDurationMs,
+      });
+      switch (reviewResult.kind) {
+        case "ok":
+          return {
+            entityId: reviewResult.value.card.id,
+            result: {
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "applied",
+              replayed: false,
+              entityId: reviewResult.value.card.id,
+              deduplicated: reviewResult.value.deduplicated,
+              card: {
+                id: reviewResult.value.card.id,
+                mode: reviewResult.value.card.mode,
+                dueAt: reviewResult.value.card.dueAt,
+                reps: reviewResult.value.card.reps,
+                ...(reviewResult.value.card.syncSeq !== undefined
+                  ? { syncSeq: reviewResult.value.card.syncSeq }
+                  : {}),
+                ...(reviewResult.value.card.syncXid !== undefined
+                  ? { syncXid: reviewResult.value.card.syncXid }
+                  : {}),
+              },
+            },
+          };
+        case "not_found":
+          return {
+            entityId: null,
+            result: {
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "rejected",
+              replayed: false,
+              reason: "not_found",
+              message: "Recall card not found",
+            },
+          };
+        case "conflict":
+          return {
+            entityId: op.cardId,
+            result: {
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "conflict",
+              replayed: false,
+              reason: "review_conflict",
+              message: reviewResult.error.message,
+            },
+          };
+        default: {
+          const exhaustive: never = reviewResult;
+          return exhaustive;
+        }
+      }
+    }
+
+    case "capture.create":
+      return executeCaptureCreateOp(sp, spaceId, op);
+
+    default: {
+      const exhaustive: never = op;
+      return exhaustive;
+    }
+  }
+}
+
+async function lookupRecordedSyncOp(
+  tx: AlmetiaDb,
+  spaceId: string,
+  clientOpId: string,
+) {
+  const rows = await tx
+    .select({
+      payloadHash: syncOps.payloadHash,
+      resultJson: syncOps.resultJson,
+    })
+    .from(syncOps)
+    .where(
+      and(eq(syncOps.spaceId, spaceId), eq(syncOps.clientOpId, clientOpId)),
+    )
+    .limit(1);
+  return rows[0];
+}
+
+function replayOrConflictFromStored(
+  op: SyncPushOp,
+  payloadHash: string,
+  stored: {
+    readonly payloadHash: string;
+    readonly resultJson: Record<string, unknown>;
+  },
+): {
+  readonly batchCacheEntry: {
+    readonly payloadHash: string;
+    readonly result: SyncPushOpResult;
+  };
+  readonly outcome: SyncPushOpResult;
+} {
+  const parsedStored = SyncPushOpResultSchema.parse(stored.resultJson);
+  const batchCacheEntry = {
+    payloadHash: stored.payloadHash,
+    result: parsedStored,
+  };
+  if (stored.payloadHash !== payloadHash) {
+    return {
+      batchCacheEntry,
+      outcome: {
+        clientOpId: op.clientOpId,
+        kind: op.kind,
+        status: "rejected",
+        replayed: false,
+        reason: "op_id_conflict",
+        message: "clientOpId was already used with a different payload",
+      },
+    };
+  }
+  return {
+    batchCacheEntry,
+    outcome: {
+      ...parsedStored,
+      replayed: true,
+    },
+  };
+}
+
+/** Applies a batch of op-idempotent sync writes in per-op savepoints with per-op scopes and conflict reporting. */
+export async function pushSpaceOps(
+  spaceDb: SpaceDb,
+  principal: SpacePrincipal,
+  jobTransport: JobTransport,
+  input: SyncPushInput,
+): Promise<SyncPushResult> {
+  const pendingJobs: PendingCacheJob[] = [];
+
+  const results = await withSpaceTransaction(
+    spaceDb,
+    { userId: principal.userId, role: "authenticated" },
+    async (tx) => {
+      const batchResults: SyncPushOpResult[] = [];
+      const seenInBatch = new Map<
+        string,
+        { readonly payloadHash: string; readonly result: SyncPushOpResult }
+      >();
+      const batchEntityRevisions = new Map<string, BatchEntityRevision>();
+
+      for (const op of input.ops) {
+        const scopeCheck = validatePushOpScope(principal, op);
+        if (!scopeCheck.ok) {
+          batchResults.push({
+            clientOpId: op.clientOpId,
+            kind: op.kind,
+            status: "rejected",
+            replayed: false,
+            reason: "forbidden_scope",
+            message: `Missing required scope: ${scopeCheck.missingScopes.join(", ")}`,
+            missingScopes: [...scopeCheck.missingScopes],
+          });
+          continue;
+        }
+
+        const payloadHash = sha256Hex(canonicalSyncPushOpMaterial(op));
+        const seen = seenInBatch.get(op.clientOpId);
+        if (seen !== undefined) {
+          if (seen.payloadHash === payloadHash) {
+            const replayedOutcome: SyncPushOpResult = {
+              ...seen.result,
+              replayed: true,
+            };
+            recordReplayedEntityRevision(
+              batchEntityRevisions,
+              op,
+              replayedOutcome,
+            );
+            batchResults.push(replayedOutcome);
+          } else {
+            batchResults.push({
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "rejected",
+              replayed: false,
+              reason: "op_id_conflict",
+              message: "clientOpId was already used with a different payload",
+            });
+          }
+          continue;
+        }
+
+        const stored = await lookupRecordedSyncOp(
+          tx,
+          principal.spaceId,
+          op.clientOpId,
+        );
+        if (stored !== undefined) {
+          const resolved = replayOrConflictFromStored(op, payloadHash, stored);
+          seenInBatch.set(op.clientOpId, resolved.batchCacheEntry);
+          recordReplayedEntityRevision(
+            batchEntityRevisions,
+            op,
+            resolved.outcome,
+          );
+          batchResults.push(resolved.outcome);
+          continue;
+        }
+
+        try {
+          const executed = await tx.transaction(async (sp) => {
+            const run = await executeOnePushOp(
+              sp,
+              principal.spaceId,
+              op,
+              batchEntityRevisions,
+            );
+            const persisted = await sp
+              .insert(syncOps)
+              .values({
+                spaceId: principal.spaceId,
+                clientOpId: op.clientOpId,
+                opKind: op.kind,
+                payloadHash,
+                status: run.result.status,
+                resultJson: run.result,
+              })
+              .onConflictDoNothing()
+              .returning({ id: syncOps.id });
+            if (persisted.length === 0) {
+              throw new SyncOpRacedError();
+            }
+            return run;
+          });
+          if (executed.pendingJob !== undefined) {
+            pendingJobs.push(executed.pendingJob);
+          }
+          if (executed.entityRevision !== undefined) {
+            recordFreshEntityRevision(
+              batchEntityRevisions,
+              executed.entityRevision.key,
+              executed.entityRevision.previous,
+              executed.entityRevision.updated,
+            );
+          }
+          seenInBatch.set(op.clientOpId, {
+            payloadHash,
+            result: executed.result,
+          });
+          batchResults.push(executed.result);
+        } catch (error) {
+          if (error instanceof SyncOpRacedError) {
+            const raced = await lookupRecordedSyncOp(
+              tx,
+              principal.spaceId,
+              op.clientOpId,
+            );
+            if (raced !== undefined) {
+              const resolved = replayOrConflictFromStored(
+                op,
+                payloadHash,
+                raced,
+              );
+              seenInBatch.set(op.clientOpId, resolved.batchCacheEntry);
+              recordReplayedEntityRevision(
+                batchEntityRevisions,
+                op,
+                resolved.outcome,
+              );
+              batchResults.push(resolved.outcome);
+              continue;
+            }
+          }
+          throw error;
+        }
+      }
+
+      return batchResults;
+    },
+  );
+
+  for (const job of pendingJobs) {
+    const dispatched = await runPlainEffect(
+      dispatchJob(
+        jobTransport,
+        "document.cache_url",
+        { spaceId: principal.spaceId, documentId: job.documentId },
+        job.retryNonce !== undefined
+          ? { retryNonce: job.retryNonce }
+          : undefined,
+      ),
+    );
+    if (!dispatched.ok) {
+      const dispatchError = `dispatch_failed: ${dispatched.message}`.slice(
+        0,
+        500,
+      );
+      try {
+        await withSpaceTransaction(
+          spaceDb,
+          { userId: principal.userId, role: "authenticated" },
+          async (tx) => {
+            await tx
+              .update(documents)
+              .set({ fetchStatus: "failed", fetchError: dispatchError })
+              .where(
+                and(
+                  eq(documents.spaceId, principal.spaceId),
+                  eq(documents.id, job.documentId),
+                  eq(documents.fetchStatus, "pending"),
+                  eq(documents.fetchAttempts, job.fetchAttempts),
+                  isNull(documents.deletedAt),
+                ),
+              );
+          },
+        );
+        await transitionCaptureEvent(
+          spaceDb,
+          { userId: principal.userId, spaceId: principal.spaceId },
+          {
+            kind: "fail",
+            eventId: job.eventId,
+            claimToken: job.claimToken,
+            errorCode: "dispatch_failed",
+            errorMessage: dispatchError,
+            resolvedToInbox: job.resolvedToInbox,
+          },
+        );
+      } catch (revertError) {
+        logError("sync.push.cache_dispatch_revert_failed", {
+          spaceId: principal.spaceId,
+          documentId: job.documentId,
+          error:
+            revertError instanceof Error
+              ? revertError.message
+              : String(revertError),
+        });
+      }
+    }
+  }
+
+  return {
+    results,
+    serverTime: new Date().toISOString(),
+  };
+}
 
 export interface SyncPullCursor {
   readonly xid: number;
@@ -142,6 +2135,8 @@ interface SyncProjectItemDto {
   readonly deletedAt: string | null;
 }
 
+type SyncCaptureEventDto = CaptureEventSummary;
+
 type TaggedSyncEntry =
   | {
       readonly kind: "document";
@@ -191,6 +2186,13 @@ type TaggedSyncEntry =
       readonly syncSeq: number;
       readonly id: string;
       readonly row: SyncProjectItemDto;
+    }
+  | {
+      readonly kind: "captureEvent";
+      readonly syncXid: number;
+      readonly syncSeq: number;
+      readonly id: string;
+      readonly row: SyncCaptureEventDto;
     };
 
 type SyncXidColumn =
@@ -200,7 +2202,8 @@ type SyncXidColumn =
   | typeof recallCards.syncXid
   | typeof notes.syncXid
   | typeof projects.syncXid
-  | typeof projectItems.syncXid;
+  | typeof projectItems.syncXid
+  | typeof captureEvents.syncXid;
 
 type SyncSeqColumn =
   | typeof documents.syncSeq
@@ -209,7 +2212,8 @@ type SyncSeqColumn =
   | typeof recallCards.syncSeq
   | typeof notes.syncSeq
   | typeof projects.syncSeq
-  | typeof projectItems.syncSeq;
+  | typeof projectItems.syncSeq
+  | typeof captureEvents.syncSeq;
 
 type SyncIdColumn =
   | typeof documents.id
@@ -218,7 +2222,8 @@ type SyncIdColumn =
   | typeof recallCards.id
   | typeof notes.id
   | typeof projects.id
-  | typeof projectItems.id;
+  | typeof projectItems.id
+  | typeof captureEvents.id;
 
 function cursorPredicate(
   cursorMode: PullCursorMode,
@@ -291,6 +2296,7 @@ function compareTaggedSyncEntry(
   return 0;
 }
 
+/** Pulls committed deltas below `pg_snapshot_xmin` across all 8 Space tables, projecting `capture_events` without raw `payload`. */
 export async function pullSpaceDelta(
   tx: AlmetiaDb,
   spaceId: string,
@@ -448,6 +2454,51 @@ export async function pullSpaceDelta(
     )
     .limit(fetchLimit);
 
+  const captureEventRows = await tx
+    .select({
+      id: captureEvents.id,
+      spaceId: captureEvents.spaceId,
+      provider: captureEvents.provider,
+      idempotencyKey: captureEvents.idempotencyKey,
+      state: captureEvents.state,
+      destinationProjectId: captureEvents.destinationProjectId,
+      fallbackToInbox: captureEvents.fallbackToInbox,
+      resolvedToInbox: captureEvents.resolvedToInbox,
+      resultDocumentId: captureEvents.resultDocumentId,
+      resultHighlightId: captureEvents.resultHighlightId,
+      resultNoteId: captureEvents.resultNoteId,
+      errorCode: captureEvents.errorCode,
+      errorMessage: captureEvents.errorMessage,
+      retryCount: captureEvents.retryCount,
+      payloadPurgedAt: captureEvents.payloadPurgedAt,
+      syncSeq: captureEvents.syncSeq,
+      syncXid: captureEvents.syncXid,
+      createdAt: captureEvents.createdAt,
+      updatedAt: captureEvents.updatedAt,
+      completedAt: captureEvents.completedAt,
+    })
+    .from(captureEvents)
+    .where(
+      and(
+        eq(captureEvents.spaceId, spaceId),
+        lt(captureEvents.syncXid, snapshotXmin),
+        cursorPredicate(
+          cursorMode,
+          captureEvents.syncXid,
+          captureEvents.syncSeq,
+        ),
+      ),
+    )
+    .orderBy(
+      ...cursorOrderBy(
+        cursorMode,
+        captureEvents.syncXid,
+        captureEvents.syncSeq,
+        captureEvents.id,
+      ),
+    )
+    .limit(fetchLimit);
+
   const merged: TaggedSyncEntry[] = [
     ...docRows.map((d) => ({
       kind: "document" as const,
@@ -594,6 +2645,34 @@ export async function pullSpaceDelta(
         deletedAt: pi.deletedAt?.toISOString() ?? null,
       },
     })),
+    ...captureEventRows.map((ce) => ({
+      kind: "captureEvent" as const,
+      syncXid: ce.syncXid,
+      syncSeq: ce.syncSeq,
+      id: ce.id,
+      row: {
+        id: ce.id,
+        spaceId: ce.spaceId,
+        provider: CaptureProviderSchema.parse(ce.provider),
+        idempotencyKey: ce.idempotencyKey,
+        state: CaptureEventStateSchema.parse(ce.state),
+        destinationProjectId: ce.destinationProjectId,
+        fallbackToInbox: ce.fallbackToInbox,
+        resolvedToInbox: ce.resolvedToInbox,
+        resultDocumentId: ce.resultDocumentId,
+        resultHighlightId: ce.resultHighlightId,
+        resultNoteId: ce.resultNoteId,
+        errorCode: ce.errorCode,
+        errorMessage: ce.errorMessage,
+        retryCount: ce.retryCount,
+        payloadPurgedAt: ce.payloadPurgedAt?.toISOString() ?? null,
+        syncSeq: ce.syncSeq,
+        syncXid: ce.syncXid,
+        createdAt: ce.createdAt.toISOString(),
+        updatedAt: ce.updatedAt.toISOString(),
+        completedAt: ce.completedAt?.toISOString() ?? null,
+      },
+    })),
   ];
 
   merged.sort((left, right) =>
@@ -610,6 +2689,7 @@ export async function pullSpaceDelta(
   const pageNotes: SyncNoteDto[] = [];
   const pageProjects: SyncProjectDto[] = [];
   const pageProjectItems: SyncProjectItemDto[] = [];
+  const pageCaptureEvents: SyncCaptureEventDto[] = [];
 
   for (const entry of page) {
     switch (entry.kind) {
@@ -633,6 +2713,9 @@ export async function pullSpaceDelta(
         break;
       case "projectItem":
         pageProjectItems.push(entry.row);
+        break;
+      case "captureEvent":
+        pageCaptureEvents.push(entry.row);
         break;
       default: {
         const unhandled: never = entry;
@@ -662,5 +2745,6 @@ export async function pullSpaceDelta(
     notes: pageNotes,
     projects: pageProjects,
     projectItems: pageProjectItems,
+    captureEvents: pageCaptureEvents,
   };
 }

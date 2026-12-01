@@ -1,0 +1,402 @@
+{
+  "version": 1,
+  "change": "b11-s1-sync-push",
+  "base": "3e25b62bf41754950a882f252c18b29e3feb9a04",
+  "scope": [
+    {
+      "path": ".astack/proof/*",
+      "obligation": "B11-IDEM-1"
+    },
+    {
+      "path": "formal/*",
+      "obligation": "B11-IDEM-1"
+    },
+    {
+      "path": "bun.lock",
+      "obligation": "B11-SQLITE-1"
+    },
+    {
+      "path": "packages/supabase/supabase/schemas/09_sync_ops.sql",
+      "obligation": "B11-IDEM-1"
+    },
+    {
+      "path": "packages/supabase/supabase/migrations/20261130070000_sync_ops.sql",
+      "obligation": "B11-IDEM-1"
+    },
+    {
+      "path": "packages/supabase/supabase/tests/spaces.test.sql",
+      "obligation": "B11-IDEM-1"
+    },
+    {
+      "path": "packages/db/src/schema/index.generated.ts",
+      "obligation": "B11-IDEM-1"
+    },
+    {
+      "path": "packages/schemas/src/*",
+      "obligation": "B11-IDEM-1"
+    },
+    {
+      "path": "apps/api/src/auth/jwks.ts",
+      "obligation": "B11-SCOPE-1"
+    },
+    {
+      "path": "apps/api/src/trpc/init.ts",
+      "obligation": "B11-SCOPE-1"
+    },
+    {
+      "path": "apps/api/src/api/registry.ts",
+      "obligation": "B11-SCOPE-1"
+    },
+    {
+      "path": "apps/api/src/mcp/server.ts",
+      "obligation": "B11-SCOPE-1"
+    },
+    {
+      "path": "apps/api/src/trpc/router.ts",
+      "obligation": "B11-SCOPE-1"
+    },
+    {
+      "path": "apps/api/src/services/captures.ts",
+      "obligation": "B11-IDEM-1"
+    },
+    {
+      "path": "apps/api/src/services/sync.ts",
+      "obligation": "B11-CONFLICT-1"
+    },
+    {
+      "path": "apps/api/src/services/sync.test.ts",
+      "obligation": "B11-CONFLICT-1"
+    },
+    {
+      "path": "apps/api/src/doors.test.ts",
+      "obligation": "B11-SCOPE-1"
+    },
+    {
+      "path": "packages/sqlite-sync/package.json",
+      "obligation": "B11-SQLITE-1"
+    },
+    {
+      "path": "packages/sqlite-sync/src/*",
+      "obligation": "B11-SQLITE-1"
+    },
+    {
+      "path": "apps/mobile/package.json",
+      "obligation": "B11-SQLITE-1"
+    },
+    {
+      "path": "apps/mobile/src/lib/*",
+      "obligation": "B11-SQLITE-1"
+    },
+    {
+      "path": "apps/mobile/src/lib/auth/*",
+      "obligation": "B11-SQLITE-1"
+    },
+    {
+      "path": "apps/desktop/src/main/space-guard.test.ts",
+      "obligation": "B11-SQLITE-1"
+    },
+    {
+      "path": "tooling/parity/doors.test.ts",
+      "obligation": "B11-SCOPE-1"
+    },
+    {
+      "path": "tooling/e2e/pilot-m1/*",
+      "obligation": "B11-SQLITE-1"
+    },
+    {
+      "path": "tooling/e2e/pilot-m2/*",
+      "obligation": "B11-SQLITE-1"
+    },
+    {
+      "path": "tooling/e2e/pilot-m3/*",
+      "obligation": "B11-IDEM-1"
+    }
+  ],
+  "domain": {
+    "context": "Almetia",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "packages/schemas/src/sync.ts",
+      "symbol": "SyncBatchState"
+    },
+    "terms": [
+      "Space",
+      "Document",
+      "Snapshot",
+      "Highlight",
+      "Standalone Highlight",
+      "Project",
+      "Project Membership",
+      "Capture Event",
+      "Recall Card",
+      "Evergreen Note",
+      "Sync Cursor"
+    ],
+    "invariants": [
+      {
+        "name": "missing entity write scopes return forbidden_scope without recording into sync_ops so scope upgrade can retry cleanly",
+        "modelRef": "ForbiddenScopeNeverPoisonsLedger"
+      },
+      {
+        "name": "replaying (space_id, client_op_id) with identical payload hash produces zero duplicate target writes and rejects payload mismatches",
+        "modelRef": "IdempotentReplayZeroExtraWrites"
+      },
+      {
+        "name": "stale baseUpdatedAt or baseSyncSeq returns conflict with authoritative server state and never overwrites newer server versions",
+        "modelRef": "StaleBaseNeverOverwrites"
+      },
+      {
+        "name": "sync.pull projects capture_events metadata below pg_snapshot_xmin without ever leaking raw payload JSONB",
+        "modelRef": "PullNeverLeaksCapturePayload"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0001-the-tenant-is-the-space-one-per-user.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0002-effect-stays-inside-domain-and-runtime-packages.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0005-every-capability-ships-across-trpc-rest-and-mcp-from-one-registry.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0009-each-capture-writes-a-capture-event-first.md",
+        "decision": "D1"
+      }
+    ],
+    "controls": {
+      "matrix": "formal/b11-sync-push-links.json",
+      "criteria": [
+        "B11-IDEM-1",
+        "B11-SCOPE-1",
+        "B11-CONFLICT-1",
+        "B11-CAPTURE-1",
+        "B11-SQLITE-1"
+      ]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "promise-result",
+      "error": "SyncPushOpResult",
+      "observation": "structural equality of sync_ops rows, per-op status outcomes (applied, conflict, rejected), capture_events metadata pulls, and local SQLite state",
+      "rejection": "missing scopes return forbidden_scope without poisoning sync_ops, payload hash mismatches return op_id_conflict, stale base versions return stale_base with serverRecord, standalone collisions return target_conflict, and SQL UPDATE/DELETE on sync_ops fail Postgres 42501"
+    },
+    "objects": [
+      {
+        "name": "OutboxItem",
+        "link": {
+          "path": "packages/sqlite-sync/src/store.ts",
+          "symbol": "OutboxItem"
+        }
+      },
+      {
+        "name": "SyncPushInput",
+        "link": {
+          "path": "packages/schemas/src/sync.ts",
+          "symbol": "SyncPushInput"
+        }
+      },
+      {
+        "name": "SyncPushOp",
+        "link": {
+          "path": "packages/schemas/src/sync.ts",
+          "symbol": "SyncPushOp"
+        }
+      },
+      {
+        "name": "SyncPushResult",
+        "link": {
+          "path": "packages/schemas/src/sync.ts",
+          "symbol": "SyncPushResult"
+        }
+      },
+      {
+        "name": "ValidatePushOpScopeResult",
+        "link": {
+          "path": "apps/api/src/services/sync.ts",
+          "symbol": "ValidatePushOpScopeResult"
+        }
+      },
+      {
+        "name": "PullSpaceDeltaParams",
+        "link": {
+          "path": "apps/api/src/services/sync.ts",
+          "symbol": "PullSpaceDeltaParams"
+        }
+      },
+      {
+        "name": "SyncCaptureEvent",
+        "link": {
+          "path": "packages/schemas/src/sync.ts",
+          "symbol": "SyncCaptureEvent"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "translateOutboxItemToSyncPushOp",
+        "from": "OutboxItem",
+        "to": "SyncPushOp",
+        "link": {
+          "path": "packages/sqlite-sync/src/sync-client.ts",
+          "symbol": "translateOutboxItemToSyncPushOp"
+        },
+        "effects": []
+      },
+      {
+        "name": "validatePushOpScope",
+        "from": "SyncPushOp",
+        "to": "ValidatePushOpScopeResult",
+        "link": {
+          "path": "apps/api/src/services/sync.ts",
+          "symbol": "validatePushOpScope"
+        },
+        "effects": []
+      },
+      {
+        "name": "pushSpaceOps",
+        "from": "SyncPushInput",
+        "to": "SyncPushResult",
+        "link": {
+          "path": "apps/api/src/services/sync.ts",
+          "symbol": "pushSpaceOps"
+        },
+        "effects": ["network"]
+      },
+      {
+        "name": "pullSpaceDelta",
+        "from": "PullSpaceDeltaParams",
+        "to": "SyncCaptureEvent",
+        "link": {
+          "path": "apps/api/src/services/sync.ts",
+          "symbol": "pullSpaceDelta"
+        },
+        "effects": ["network"]
+      }
+    ],
+    "composites": [
+      {
+        "arrows": ["translateOutboxItemToSyncPushOp", "validatePushOpScope"],
+        "op": ">=>"
+      }
+    ],
+    "equality": "structural equality of per-op SyncPushOpResult records, sync_ops ledger entries, 8-table pull payloads without raw capture payload, and SQLite outbox state",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:sync-push-idempotent"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:sync-push-scopes"
+      },
+      {
+        "law": "assoc",
+        "status": "witnessed",
+        "witness": "control:sync-push-conflicts"
+      },
+      {
+        "law": "monad-left",
+        "status": "witnessed",
+        "witness": "control:sync-pull-captures"
+      },
+      {
+        "law": "monad-right",
+        "status": "witnessed",
+        "witness": "control:sqlite-push-outbox"
+      },
+      {
+        "law": "monad-assoc",
+        "status": "witnessed",
+        "witness": "control:sync-push-idempotent"
+      }
+    ],
+    "typedWitness": "tooling/e2e/pilot-m3/sync-push-witness.ts"
+  },
+  "abstraction": {
+    "hides": "PostgreSQL per-op savepoints, canonical SHA-256 payload hashing, anyOf scope gating in DoorMeta/MCP, legacy M2 outbox translation, and pg_snapshot_xmin visibility bounds",
+    "callersKnow": [
+      "sync.push accepts 1..100 discriminated ops across tRPC, REST /v1/sync/push, and MCP sync_push with per-op scopes and savepoint isolation",
+      "repeating (space_id, client_op_id) replays stored results on identical payload hash and returns op_id_conflict on mismatch while forbidden_scope never writes to sync_ops",
+      "stale baseUpdatedAt or baseSyncSeq returns conflict with authoritative serverRecord without rolling back sibling ops",
+      "sync.pull returns captureEvents metadata without raw payload JSONB alongside all 7 prior tables, and sqlite-sync batches legacy and typed outbox rows cleanly"
+    ],
+    "deletionTest": "without sync_ops, sync.push, and sqlite-sync batch flushing, offline mobile and desktop writes cannot safely reconcile Projects, Highlights, Notes, Documents, Reviews, or Captures across retries and conflicts",
+    "alternatives": [
+      {
+        "name": "require one coarse sync:write scope for sync.push",
+        "rejectedBecause": "B11 D2 requires narrow entity write PATs like highlights:write to call sync.push while rejecting disallowed ops per op and keeping space:read PATs blocked at router entry"
+      },
+      {
+        "name": "ship raw capture_events payload JSONB in sync.pull",
+        "rejectedBecause": "B11 D4 keeps local SQLite small and avoids replicating multi-megabyte capture payloads while still exposing capture status metadata"
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "apps/api/src/services/sync.ts",
+          "symbol": "validatePushOpScope"
+        },
+        "modelAction": "PushForbiddenScope"
+      },
+      {
+        "concrete": {
+          "path": "apps/api/src/services/sync.ts",
+          "symbol": "pushSpaceOps"
+        },
+        "modelAction": "PushApply"
+      },
+      {
+        "concrete": {
+          "path": "apps/api/src/services/sync.ts",
+          "symbol": "pullSpaceDelta"
+        },
+        "modelAction": "PullCaptureMetadata"
+      }
+    ],
+    "omitted": [
+      "HTTP framing, TLS handshakes, and JWKS signature cryptography",
+      "PostgreSQL WAL internals and SQLite B-tree page layout"
+    ]
+  },
+  "model": {
+    "module": "formal/B11SyncPush.tla",
+    "config": "formal/B11SyncPush.cfg",
+    "dependencies": [],
+    "bounds": [
+      "1 sync operation lifecycle with scope denial/upgrade, replay, payload mismatch, stale base conflict, and capture metadata pull"
+    ],
+    "fairness": ["weak fairness on Next"],
+    "invariants": [
+      "TypeOK",
+      "ForbiddenScopeNeverPoisonsLedger",
+      "IdempotentReplayZeroExtraWrites",
+      "StaleBaseNeverOverwrites",
+      "PullNeverLeaksCapturePayload"
+    ],
+    "properties": ["EventuallySynced"]
+  },
+  "negative": {
+    "file": "formal/B11SyncPush.tla",
+    "action": "PushStaleBase",
+    "original": "  /\\ IF 1 < serverVersion",
+    "replacement": "  /\\ IF FALSE",
+    "defect": "sync.push skips the base-version comparison on a stale LWW write and overwrites a newer server version",
+    "expect": {
+      "kind": "invariant",
+      "name": "StaleBaseNeverOverwrites"
+    }
+  },
+  "limits": [
+    "the TLA+ model checks finite single-op idempotency, scope non-poisoning, LWW stale-base protection, and payload-free pull rather than multi-connection Postgres MVCC concurrency",
+    "SQL RLS, 42501 sync_ops privileges, savepoint isolation, 3-door anyOf parity, and SQLite legacy outbox migration are verified by pgTAP and live Postgres E2E tests"
+  ]
+}

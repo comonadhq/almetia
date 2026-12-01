@@ -585,6 +585,7 @@ describe("pilot-m2 B05 Projects end-to-end journey", () => {
       notes: 0,
       projects: 0,
       projectItems: 0,
+      captureEvents: 0,
       syncMeta: 0,
       syncOutbox: 0,
     });

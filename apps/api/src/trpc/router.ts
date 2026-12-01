@@ -54,6 +54,8 @@ import {
   SaveUrlInputSchema,
   StandaloneHighlightCreateInputSchema,
   StandaloneHighlightUpdateInputSchema,
+  SYNC_PUSH_WRITE_SCOPES,
+  SyncPushInputSchema,
   TriageStateSchema,
 } from "@almetia/schemas";
 import { TRPCError } from "@trpc/server";
@@ -109,7 +111,7 @@ import {
   removeProjectItems,
   updateProject,
 } from "../services/projects";
-import { pullSpaceDelta } from "../services/sync";
+import { pullSpaceDelta, pushSpaceOps } from "../services/sync";
 import { createTRPCRouter, scopedProcedure, TargetConflictCause } from "./init";
 
 async function resetFailedDocumentToPending(
@@ -3710,6 +3712,24 @@ export const appRouter = createTRPCRouter({
         }
         return result.value;
       }),
+
+    push: scopedProcedure({ anyOf: SYNC_PUSH_WRITE_SCOPES })
+      .meta({
+        rest: { method: "POST", path: "/sync/push" },
+        mcp: {
+          tool: "sync_push",
+          title: "Push op-idempotent sync mutations",
+          description:
+            "Applies up to 100 client-keyed mutations in per-op savepoints with per-op scope checks and conflict reporting.",
+          readOnly: false,
+        },
+        scope: { anyOf: SYNC_PUSH_WRITE_SCOPES },
+        inputSchema: SyncPushInputSchema,
+      })
+      .input(SyncPushInputSchema)
+      .mutation(async ({ ctx, input }) =>
+        pushSpaceOps(ctx.spaceDb, ctx.principal, ctx.jobTransport, input),
+      ),
   }),
 });
 

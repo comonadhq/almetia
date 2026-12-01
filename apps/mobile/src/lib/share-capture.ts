@@ -1,6 +1,7 @@
 import {
   classifyOutboxReply,
   computeNextAttemptIso,
+  createClientOpId,
   type LocalSpaceStore,
   readResponseReason,
   type SyncFetch,
@@ -163,7 +164,7 @@ export async function saveShare(
     options.fetchFn ?? ((url, init) => fetch(url, init));
   const base = options.apiBaseUrl.replace(/\/$/, "");
   const nowIso = options.nowIso ?? new Date().toISOString();
-  const outboxId = `url:${extracted.url}`;
+  const outboxId = createClientOpId();
   const outboxPayload = {
     url: extracted.url,
     ...(extracted.title !== undefined ? { title: extracted.title } : {}),

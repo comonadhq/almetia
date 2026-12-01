@@ -247,12 +247,14 @@ describe("@almetia/sqlite-sync", () => {
     expect(failedItems).toEqual([
       {
         id: "ob-a-1",
+        client_op_id: "ob-a-1",
         space_id: "space-a",
         kind: "save_url",
         payload_json: JSON.stringify({ url: "https://almetia.com/a" }),
         status: "failed",
         error_reason: "HTTP 400: Invalid URL",
         attempt_count: 1,
+        dispatched: 0,
         next_attempt_at: null,
         created_at: "2026-11-30T01:00:00.000Z",
       },
@@ -440,6 +442,7 @@ describe("@almetia/sqlite-sync", () => {
       notes: 1,
       projects: 0,
       projectItems: 0,
+      captureEvents: 0,
       syncMeta: 3,
       syncOutbox: 1,
     });
@@ -454,6 +457,7 @@ describe("@almetia/sqlite-sync", () => {
       notes: 0,
       projects: 0,
       projectItems: 0,
+      captureEvents: 0,
       syncMeta: 0,
       syncOutbox: 0,
     });
@@ -515,12 +519,14 @@ describe("@almetia/sqlite-sync", () => {
     expect(store.listOutbox({ status: "queued" })).toEqual([
       {
         id: "legacy-ob-1",
+        client_op_id: "legacy-ob-1",
         space_id: "",
         kind: "save_url",
         payload_json: JSON.stringify({ url: "https://almetia.com/queued" }),
         status: "queued",
         error_reason: null,
         attempt_count: 0,
+        dispatched: 0,
         next_attempt_at: null,
         created_at: "2026-11-29T00:01:00.000Z",
       },
@@ -618,8 +624,26 @@ describe("@almetia/sqlite-sync", () => {
       fetchFn: async (_url, init) => {
         if (typeof init?.body === "string") {
           sentPayloads.push(init.body);
+          const parsed = z
+            .object({
+              ops: z.array(
+                z.object({ clientOpId: z.string(), kind: z.string() }),
+              ),
+            })
+            .parse(JSON.parse(init.body));
+          return new Response(
+            JSON.stringify({
+              results: parsed.ops.map((op) => ({
+                clientOpId: op.clientOpId,
+                kind: op.kind,
+                status: "applied",
+                replayed: false,
+              })),
+            }),
+            { status: 200 },
+          );
         }
-        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        return new Response(JSON.stringify({ results: [] }), { status: 200 });
       },
     });
 
@@ -630,7 +654,19 @@ describe("@almetia/sqlite-sync", () => {
       requiresSignIn: false,
     });
     expect(sentPayloads).toEqual([
-      JSON.stringify({ url: "https://almetia.com/pre-signin" }),
+      JSON.stringify({
+        ops: [
+          {
+            clientOpId: "pre-signin-link",
+            kind: "capture.create",
+            provider: "web_clip",
+            url: "https://almetia.com/pre-signin",
+            readingStatus: "inbox",
+            tags: [],
+            fallbackToInbox: true,
+          },
+        ],
+      }),
     ]);
     expect(store.getOutboxItem("pre-signin-link")).toBeNull();
     expect(store.getOutboxItem("other-space-link")?.space_id).toBe("space-a");
@@ -651,13 +687,43 @@ describe("@almetia/sqlite-sync", () => {
       fetchFn: async (_url, init) => {
         if (typeof init?.body === "string") {
           explicitSent.push(init.body);
+          const parsed = z
+            .object({
+              ops: z.array(
+                z.object({ clientOpId: z.string(), kind: z.string() }),
+              ),
+            })
+            .parse(JSON.parse(init.body));
+          return new Response(
+            JSON.stringify({
+              results: parsed.ops.map((op) => ({
+                clientOpId: op.clientOpId,
+                kind: op.kind,
+                status: "applied",
+                replayed: false,
+              })),
+            }),
+            { status: 200 },
+          );
         }
-        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        return new Response(JSON.stringify({ results: [] }), { status: 200 });
       },
     });
     expect(thirdFlush.flushedCount).toBe(1);
     expect(explicitSent).toEqual([
-      JSON.stringify({ url: "https://almetia.com/explicit-bind" }),
+      JSON.stringify({
+        ops: [
+          {
+            clientOpId: "pre-signin-explicit",
+            kind: "capture.create",
+            provider: "web_clip",
+            url: "https://almetia.com/explicit-bind",
+            readingStatus: "inbox",
+            tags: [],
+            fallbackToInbox: true,
+          },
+        ],
+      }),
     ]);
     expect(store.getOutboxItem("other-space-link")?.space_id).toBe("space-a");
 
@@ -1132,6 +1198,7 @@ describe("@almetia/sqlite-sync", () => {
     const store = createLocalSpaceStore(driver);
     store.initSchema();
 
+    const ackCardId = "11111111-1111-4111-8111-111111111101";
     const initialDelta: SyncDeltaPayload = {
       cursorXid: 100,
       cursorSeq: 10,
@@ -1174,7 +1241,7 @@ describe("@almetia/sqlite-sync", () => {
       ],
       recallCards: [
         {
-          id: "card-ack-1",
+          id: ackCardId,
           spaceId: "space-a",
           highlightId: "hl-ack-1",
           mode: "cloze",
@@ -1195,13 +1262,13 @@ describe("@almetia/sqlite-sync", () => {
 
     const nowIso = "2026-11-30T01:00:00.000Z";
     expect(store.listDueRecallCards(nowIso, 15).map((c) => c.id)).toEqual([
-      "card-ack-1",
+      ackCardId,
     ]);
 
     store.enqueueOutbox(
       "review:card-ack-1:1",
       "submit_review",
-      { cardId: "card-ack-1", rating: 3 },
+      { cardId: ackCardId, rating: 3 },
       { spaceId: "space-a", createdAtIso: nowIso },
     );
 
@@ -1212,7 +1279,19 @@ describe("@almetia/sqlite-sync", () => {
       authToken: "jwt-a",
       nowIso,
       fetchFn: async () =>
-        new Response(JSON.stringify({ ok: true }), { status: 200 }),
+        new Response(
+          JSON.stringify({
+            results: [
+              {
+                clientOpId: "review:card-ack-1:1",
+                kind: "recall.review",
+                status: "applied",
+                replayed: false,
+              },
+            ],
+          }),
+          { status: 200 },
+        ),
     });
     expect(flushedMinimal).toEqual({
       flushedCount: 1,
@@ -1237,7 +1316,7 @@ describe("@almetia/sqlite-sync", () => {
       highlights: [],
       recallCards: [
         {
-          id: "card-ack-1",
+          id: ackCardId,
           spaceId: "space-a",
           highlightId: "hl-ack-1",
           mode: "cloze",
@@ -1259,12 +1338,12 @@ describe("@almetia/sqlite-sync", () => {
       store
         .listDueRecallCards("2026-12-03T02:00:00.000Z", 15)
         .map((c) => ({ id: c.id, reps: c.reps })),
-    ).toEqual([{ id: "card-ack-1", reps: 1 }]);
+    ).toEqual([{ id: ackCardId, reps: 1 }]);
 
     store.enqueueOutbox(
       "review:card-ack-1:2",
       "submit_review",
-      { cardId: "card-ack-1", rating: 3 },
+      { cardId: ackCardId, rating: 3 },
       { spaceId: "space-a", createdAtIso: "2026-12-03T02:00:00.000Z" },
     );
     await flushOutbox({
@@ -1274,7 +1353,19 @@ describe("@almetia/sqlite-sync", () => {
       authToken: "jwt-a",
       nowIso: "2026-12-03T02:00:00.000Z",
       fetchFn: async () =>
-        new Response(JSON.stringify({ ok: true }), { status: 200 }),
+        new Response(
+          JSON.stringify({
+            results: [
+              {
+                clientOpId: "review:card-ack-1:2",
+                kind: "recall.review",
+                status: "applied",
+                replayed: false,
+              },
+            ],
+          }),
+          { status: 200 },
+        ),
     });
     expect(driver.all("select card_id from acknowledged_reviews").length).toBe(
       1,
@@ -1641,11 +1732,22 @@ describe("@almetia/sqlite-sync", () => {
       nowIso: reviewTime,
       fetchFn: async (_url, init) => {
         const body = z
-          .object({ cardId: z.string(), eventId: z.string() })
+          .object({
+            ops: z.array(
+              z.object({
+                clientOpId: z.string(),
+                cardId: z.string(),
+              }),
+            ),
+          })
           .parse(JSON.parse(typeof init?.body === "string" ? init.body : "{}"));
-        if (body.cardId === cardId) {
-          return new Response(
-            JSON.stringify({
+        const results = body.ops.map((op) => {
+          if (op.cardId === cardId) {
+            return {
+              clientOpId: op.clientOpId,
+              kind: "recall.review",
+              status: "applied",
+              replayed: false,
               card: {
                 id: cardId,
                 mode: "cloze",
@@ -1654,16 +1756,15 @@ describe("@almetia/sqlite-sync", () => {
                 syncSeq: 16,
                 syncXid: 102,
               },
-              reviewLogId: "88888888-8888-4888-8888-888888888881",
-              eventId: body.eventId,
               deduplicated: true,
-            }),
-            { status: 200 },
-          );
-        }
-        if (body.cardId === exactCardId) {
-          return new Response(
-            JSON.stringify({
+            };
+          }
+          if (op.cardId === exactCardId) {
+            return {
+              clientOpId: op.clientOpId,
+              kind: "recall.review",
+              status: "applied",
+              replayed: false,
               card: {
                 id: exactCardId,
                 mode: "cloze",
@@ -1672,31 +1773,29 @@ describe("@almetia/sqlite-sync", () => {
                 syncSeq: 18,
                 syncXid: 103,
               },
-              reviewLogId: "88888888-8888-4888-8888-888888888882",
-              eventId: body.eventId,
               deduplicated: true,
-            }),
-            { status: 200 },
-          );
-        }
-        if (body.cardId === legacyCardId) {
-          return new Response(
-            JSON.stringify({
+            };
+          }
+          if (op.cardId === legacyCardId) {
+            return {
+              clientOpId: op.clientOpId,
+              kind: "recall.review",
+              status: "applied",
+              replayed: false,
               card: {
                 id: legacyCardId,
                 mode: "cloze",
                 dueAt: dueAfterReview1,
                 reps: 1,
               },
-              reviewLogId: "88888888-8888-4888-8888-888888888883",
-              eventId: body.eventId,
               deduplicated: true,
-            }),
-            { status: 200 },
-          );
-        }
-        return new Response(
-          JSON.stringify({
+            };
+          }
+          return {
+            clientOpId: op.clientOpId,
+            kind: "recall.review",
+            status: "applied",
+            replayed: false,
             card: {
               id: laggedCardId,
               mode: "cloze",
@@ -1705,12 +1804,10 @@ describe("@almetia/sqlite-sync", () => {
               syncSeq: 30,
               syncXid: 110,
             },
-            reviewLogId: "88888888-8888-4888-8888-888888888884",
-            eventId: body.eventId,
             deduplicated: false,
-          }),
-          { status: 200 },
-        );
+          };
+        });
+        return new Response(JSON.stringify({ results }), { status: 200 });
       },
     });
 
@@ -2010,6 +2107,7 @@ describe("@almetia/sqlite-sync", () => {
       notes: 0,
       projects: 0,
       projectItems: 0,
+      captureEvents: 0,
       syncMeta: 0,
       syncOutbox: 0,
     });
@@ -2379,5 +2477,141 @@ describe("@almetia/sqlite-sync", () => {
     expect(due[0]?.highlight_id).toBe("hl-keeper");
     expect(due[0]?.document_title).toBe("Keeper Work");
     store.close();
+  });
+
+  test("rewinds pull cursor once when upgrading a pre-capture_events schema while preserving pending outbox and unowned guards", async () => {
+    const upgradeSpaceId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    const upgradeDocId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+    const driver = await openAutoSqlite(":memory:");
+    driver.exec(PRE_B02_LEGACY_DDL);
+    driver.run(
+      "insert into sync_meta (key, value) values ('active_space_id', ?)",
+      [upgradeSpaceId],
+    );
+    driver.run(
+      "insert into sync_meta (key, value) values ('active_user_id', 'user-upgrade')",
+    );
+    driver.run(
+      "insert into sync_meta (key, value) values ('cursor_xid', '500')",
+    );
+    driver.run(
+      "insert into sync_meta (key, value) values ('cursor_seq', '42')",
+    );
+    driver.run(
+      `insert into documents (
+         id, space_id, kind, title, author, canonical_url,
+         reading_status, brain_status, fetch_status, reading_progress,
+         sync_seq, updated_at, deleted_at
+       ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        upgradeDocId,
+        upgradeSpaceId,
+        "web",
+        "Cached Before Upgrade",
+        null,
+        "https://almetia.com/pre-upgrade",
+        "inbox",
+        "none",
+        "ready",
+        0.5,
+        42,
+        "2026-11-30T00:00:00.000Z",
+        null,
+      ],
+    );
+    driver.run(
+      `insert into sync_outbox (id, kind, payload_json, created_at)
+       values (?, ?, ?, ?)`,
+      [
+        "pending-before-upgrade",
+        "save_url",
+        JSON.stringify({ url: "https://almetia.com/pending-upgrade" }),
+        "2026-11-30T00:01:00.000Z",
+      ],
+    );
+
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+
+    expect(store.getSyncCursor()).toEqual({ xid: 0, seq: 0 });
+    expect(store.getActiveSpaceId()).toBe(upgradeSpaceId);
+    expect(store.getVerifiedUserId()).toBe("user-upgrade");
+    expect(store.listDocuments().map((doc) => doc.id)).toEqual([upgradeDocId]);
+    expect(store.getOutboxItem("pending-before-upgrade")?.status).toBe(
+      "queued",
+    );
+
+    const requestedUrls: string[] = [];
+    const pullRes = await pullSpacePages({
+      store,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-upgrade",
+      fetchFn: async (url) => {
+        requestedUrls.push(url);
+        return new Response(
+          JSON.stringify({
+            cursorXid: 500,
+            cursorSeq: 42,
+            nextCursor: { xid: 500, seq: 42 },
+            hasMore: false,
+            documents: [],
+            snapshots: [],
+            highlights: [],
+            recallCards: [],
+            notes: [],
+            projects: [],
+            projectItems: [],
+            captureEvents: [
+              {
+                id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                spaceId: upgradeSpaceId,
+                provider: "web_clip",
+                idempotencyKey: "historical-cap-1",
+                state: "completed",
+                destinationProjectId: null,
+                fallbackToInbox: true,
+                resolvedToInbox: false,
+                resultDocumentId: upgradeDocId,
+                resultHighlightId: null,
+                resultNoteId: null,
+                errorCode: null,
+                errorMessage: null,
+                retryCount: 0,
+                payloadPurgedAt: null,
+                syncSeq: 15,
+                syncXid: 120,
+                createdAt: "2026-11-29T12:00:00.000Z",
+                updatedAt: "2026-11-29T12:00:00.000Z",
+                completedAt: "2026-11-29T12:00:01.000Z",
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      },
+    });
+    expect(pullRes.pagesPulled).toBe(1);
+    expect(requestedUrls[0]).toContain("sinceXid=0&sinceSeq=0");
+    expect(store.listCaptureEvents().map((ev) => ev.idempotency_key)).toEqual([
+      "historical-cap-1",
+    ]);
+    expect(store.getSyncCursor()).toEqual({ xid: 500, seq: 42 });
+
+    store.initSchema();
+    expect(store.getSyncCursor()).toEqual({ xid: 500, seq: 42 });
+    store.close();
+
+    const unownedDriver = await openAutoSqlite(":memory:");
+    unownedDriver.exec(PRE_B02_LEGACY_DDL);
+    unownedDriver.run(
+      "insert into sync_meta (key, value) values ('cursor_seq', '50')",
+    );
+    const unownedStore = createLocalSpaceStore(unownedDriver);
+    unownedStore.initSchema();
+    expect(unownedStore.resolveCachedSpace()).toEqual({
+      kind: "unowned_data",
+    });
+    expect(unownedStore.getCursor()).toBe(50);
+    unownedStore.close();
   });
 });

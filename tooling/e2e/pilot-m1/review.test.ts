@@ -648,6 +648,26 @@ describe("B03/S1 pilot M1 idempotent recall review", () => {
       reviewedAt: t1Iso,
     });
 
+    const PushReviewResultSchema = z.object({
+      results: z.array(
+        z.object({
+          clientOpId: z.string(),
+          kind: z.literal("recall.review"),
+          status: z.literal("applied"),
+          replayed: z.boolean(),
+          deduplicated: z.boolean().optional(),
+          card: z.object({
+            id: z.uuid(),
+            mode: z.string(),
+            dueAt: z.string(),
+            reps: z.number(),
+            syncSeq: z.number().optional(),
+            syncXid: z.number().optional(),
+          }),
+        }),
+      ),
+    });
+
     let droppedFirstResponse = false;
     let firstReviewRevision: {
       readonly syncSeq: number;
@@ -661,12 +681,18 @@ describe("B03/S1 pilot M1 idempotent recall review", () => {
       fetchFn: async (url, init) => {
         const resp = await apiFetch(url, init);
         if (
-          new URL(url).pathname === "/v1/recall/review" &&
+          new URL(url).pathname === "/v1/sync/push" &&
           !droppedFirstResponse
         ) {
           expect(resp.status).toBe(200);
-          const committedFirst = ReviewResponseSchema.parse(await resp.json());
+          const pushed = PushReviewResultSchema.parse(await resp.json());
+          const committedFirst = pushed.results[0];
+          expect(committedFirst).toBeDefined();
+          if (committedFirst === undefined) {
+            throw new Error("Expected recall.review push result");
+          }
           expect(committedFirst.card.reps).toBe(1);
+          expect(committedFirst.replayed).toBe(false);
           expect(committedFirst.deduplicated).toBe(false);
           expect(committedFirst.card.syncSeq).toBeDefined();
           expect(committedFirst.card.syncXid).toBeDefined();
@@ -733,13 +759,15 @@ describe("B03/S1 pilot M1 idempotent recall review", () => {
       nowIso: retryNowIso,
       fetchFn: async (url, init) => {
         const resp = await apiFetch(url, init);
-        if (new URL(url).pathname === "/v1/recall/review") {
+        if (new URL(url).pathname === "/v1/sync/push") {
           const text = await resp.text();
-          const replayBody = ReviewResponseSchema.parse(JSON.parse(text));
-          expect(replayBody.deduplicated).toBe(true);
-          expect(replayBody.card.reps).toBe(1);
-          expect(replayBody.card.syncSeq).toBe(firstReviewRevision?.syncSeq);
-          expect(replayBody.card.syncXid).toBe(firstReviewRevision?.syncXid);
+          const replayBody = PushReviewResultSchema.parse(JSON.parse(text));
+          const replayedOp = replayBody.results[0];
+          expect(replayedOp).toBeDefined();
+          expect(replayedOp?.replayed).toBe(true);
+          expect(replayedOp?.card.reps).toBe(1);
+          expect(replayedOp?.card.syncSeq).toBe(firstReviewRevision?.syncSeq);
+          expect(replayedOp?.card.syncXid).toBe(firstReviewRevision?.syncXid);
           replayObserved = true;
           return new Response(text, {
             status: resp.status,

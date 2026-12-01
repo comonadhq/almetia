@@ -1,0 +1,1293 @@
+import { describe, expect, test } from "bun:test";
+import { SyncPushInputSchema } from "@almetia/schemas";
+import { z } from "zod";
+import { openAutoSqlite } from "./driver";
+import { createLocalSpaceStore, wipe } from "./store";
+import { flushOutbox, translateOutboxItemToSyncPushOp } from "./sync-client";
+
+const SPACE_ID = "11111111-1111-4111-8111-111111111111";
+const DOC_ID = "22222222-2222-4222-8222-222222222222";
+const CARD_ID = "33333333-3333-4333-8333-333333333333";
+const EVENT_ID = "44444444-4444-4444-8444-444444444444";
+
+describe("@almetia/sqlite-sync B11 sync.push batching and capture_events pull", () => {
+  test("translates legacy M2 outbox rows cleanly (stripping extra legacy fields) and flushes with typed ops in one batch", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceId(SPACE_ID);
+
+    const nowIso = "2026-11-30T12:00:00.000Z";
+    store.applyDelta({
+      cursorXid: 10,
+      cursorSeq: 2,
+      nextCursor: { xid: 10, seq: 2 },
+      hasMore: false,
+      documents: [
+        {
+          id: DOC_ID,
+          spaceId: SPACE_ID,
+          kind: "web",
+          title: "Tracked Progress Doc",
+          author: null,
+          canonicalUrl: "https://example.com/tracked",
+          readingStatus: "inbox",
+          brainStatus: "evergreen",
+          fetchStatus: "ready",
+          readingProgress: 0.42,
+          syncSeq: 1,
+          syncXid: 10,
+          updatedAt: nowIso,
+          deletedAt: null,
+        },
+      ],
+      snapshots: [],
+      highlights: [],
+      recallCards: [
+        {
+          id: CARD_ID,
+          spaceId: SPACE_ID,
+          highlightId: null,
+          mode: "passive_resurface",
+          front: "Recall prompt",
+          back: null,
+          dueAt: "2026-11-30T11:00:00.000Z",
+          reps: 0,
+          muted: false,
+          syncSeq: 2,
+          syncXid: 10,
+          updatedAt: nowIso,
+          deletedAt: null,
+        },
+      ],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [
+        {
+          id: EVENT_ID,
+          spaceId: SPACE_ID,
+          provider: "ios_share",
+          idempotencyKey: "cap-meta-1",
+          state: "completed",
+          destinationProjectId: null,
+          fallbackToInbox: true,
+          resolvedToInbox: true,
+          resultDocumentId: DOC_ID,
+          resultHighlightId: null,
+          resultNoteId: null,
+          errorCode: null,
+          errorMessage: null,
+          retryCount: 0,
+          payloadPurgedAt: null,
+          syncSeq: 2,
+          syncXid: 10,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          completedAt: nowIso,
+        },
+      ],
+    });
+
+    const docs = store.listDocuments();
+    expect(docs[0]?.reading_progress).toBe(0.42);
+
+    const captureRows = store.listCaptureEvents();
+    expect(captureRows).toHaveLength(1);
+    expect(captureRows[0]?.resolved_to_inbox).toBe(1);
+    const captureCols = driver
+      .all("pragma table_info(capture_events)")
+      .map((row) => z.object({ name: z.string() }).parse(row).name);
+    expect(captureCols).not.toContain("payload");
+
+    store.enqueueOutbox(
+      "legacy-url-1",
+      "save_url",
+      {
+        url: "https://example.com/legacy-url",
+        title: "Legacy URL",
+        idempotencyKey: "extra-legacy-key-must-be-stripped",
+      },
+      { spaceId: SPACE_ID, createdAtIso: "2026-11-30T12:00:01.000Z" },
+    );
+    store.enqueueOutbox(
+      "legacy-hl-1",
+      "create_highlight",
+      {
+        documentId: DOC_ID,
+        text: "Legacy highlight",
+        contentHash: "legacy-hash-must-be-stripped",
+      },
+      { spaceId: SPACE_ID, createdAtIso: "2026-11-30T12:00:02.000Z" },
+    );
+    store.enqueueOutbox(
+      "legacy-rev-1",
+      "submit_review",
+      {
+        cardId: CARD_ID,
+        rating: 3,
+        eventId: "55555555-5555-4555-8555-555555555555",
+      },
+      { spaceId: SPACE_ID, createdAtIso: "2026-11-30T12:00:03.000Z" },
+    );
+    store.enqueueSyncOp(
+      {
+        clientOpId: "typed-proj-1",
+        kind: "project.create",
+        name: "Typed Sync Project",
+      },
+      { spaceId: SPACE_ID, createdAtIso: "2026-11-30T12:00:04.000Z" },
+    );
+
+    const legacyItem = store.getOutboxItem("legacy-hl-1");
+    if (!legacyItem) throw new Error("Expected legacy item");
+    const translatedHl = translateOutboxItemToSyncPushOp(legacyItem);
+    expect(translatedHl.ok).toBe(true);
+    if (translatedHl.ok) {
+      expect("contentHash" in translatedHl.op).toBe(false);
+    }
+
+    const requestBodies: Record<string, unknown>[] = [];
+    const report = await flushOutbox({
+      store,
+      spaceId: SPACE_ID,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-1",
+      nowIso: "2026-11-30T12:00:10.000Z",
+      fetchFn: async (url, init) => {
+        expect(url).toBe("http://api.local/v1/sync/push");
+        const body = z
+          .object({
+            ops: z.array(
+              z.object({
+                clientOpId: z.string(),
+                kind: z.string(),
+              }),
+            ),
+          })
+          .parse(JSON.parse(typeof init?.body === "string" ? init.body : "{}"));
+        requestBodies.push(body);
+        return new Response(
+          JSON.stringify({
+            results: body.ops.map((op) =>
+              op.kind === "recall.review"
+                ? {
+                    clientOpId: op.clientOpId,
+                    kind: op.kind,
+                    status: "applied",
+                    replayed: false,
+                    card: {
+                      id: CARD_ID,
+                      mode: "passive_resurface",
+                      dueAt: "2026-12-03T12:00:00.000Z",
+                      reps: 1,
+                      syncSeq: 9,
+                      syncXid: 14,
+                    },
+                  }
+                : {
+                    clientOpId: op.clientOpId,
+                    kind: op.kind,
+                    status: "applied",
+                    replayed: false,
+                  },
+            ),
+          }),
+          { status: 200 },
+        );
+      },
+    });
+
+    expect(requestBodies).toHaveLength(1);
+    expect(report).toEqual({
+      flushedCount: 4,
+      failedCount: 0,
+      queuedCount: 0,
+      requiresSignIn: false,
+    });
+    expect(store.listOutbox()).toEqual([]);
+    expect(store.listDueRecallCards("2026-11-30T12:00:10.000Z", 15)).toEqual(
+      [],
+    );
+
+    wipe(store);
+    expect(store.getTableRowCounts()).toEqual({
+      documents: 0,
+      documentSnapshots: 0,
+      highlights: 0,
+      recallCards: 0,
+      notes: 0,
+      projects: 0,
+      projectItems: 0,
+      captureEvents: 0,
+      syncMeta: 0,
+      syncOutbox: 0,
+    });
+    store.close();
+  });
+
+  test("chunks batches at 100 ops, surfaces conflicts as failed, schedules forbidden_scope with requiresSignIn, and writes 0 rows on AbortSignal", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceId(SPACE_ID);
+
+    for (let i = 0; i < 105; i += 1) {
+      store.enqueueSyncOp(
+        {
+          clientOpId: `chunk-op-${String(i).padStart(3, "0")}`,
+          kind: "project.create",
+          name: `Project ${i}`,
+        },
+        {
+          spaceId: SPACE_ID,
+          createdAtIso: new Date(
+            Date.parse("2026-11-30T12:00:00.000Z") + i * 1_000,
+          ).toISOString(),
+        },
+      );
+    }
+
+    const chunkSizes: number[] = [];
+    const chunkReport = await flushOutbox({
+      store,
+      spaceId: SPACE_ID,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-1",
+      nowIso: "2026-11-30T12:10:00.000Z",
+      fetchFn: async (_url, init) => {
+        const body = z
+          .object({
+            ops: z.array(
+              z.object({ clientOpId: z.string(), kind: z.string() }),
+            ),
+          })
+          .parse(JSON.parse(typeof init?.body === "string" ? init.body : "{}"));
+        chunkSizes.push(body.ops.length);
+        return new Response(
+          JSON.stringify({
+            results: body.ops.map((op) => ({
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "applied",
+              replayed: false,
+            })),
+          }),
+          { status: 200 },
+        );
+      },
+    });
+    expect(chunkSizes).toEqual([100, 5]);
+    expect(chunkReport.flushedCount).toBe(105);
+
+    store.enqueueSyncOp(
+      {
+        clientOpId: "op-conflict",
+        kind: "document.triage",
+        documentId: DOC_ID,
+        readingStatus: "later",
+        baseUpdatedAt: "2026-11-30T09:00:00.000Z",
+      },
+      { spaceId: SPACE_ID, createdAtIso: "2026-11-30T12:11:00.000Z" },
+    );
+    store.enqueueSyncOp(
+      {
+        clientOpId: "op-scope",
+        kind: "project.delete",
+        id: DOC_ID,
+      },
+      { spaceId: SPACE_ID, createdAtIso: "2026-11-30T12:11:01.000Z" },
+    );
+
+    const mixedReport = await flushOutbox({
+      store,
+      spaceId: SPACE_ID,
+      apiBaseUrl: "http://api.local",
+      authToken: "pat-narrow",
+      nowIso: "2026-11-30T12:12:00.000Z",
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            results: [
+              {
+                clientOpId: "op-conflict",
+                kind: "document.triage",
+                status: "conflict",
+                replayed: false,
+                reason: "stale_base",
+                message: "Document has a newer version on the server",
+              },
+              {
+                clientOpId: "op-scope",
+                kind: "project.delete",
+                status: "rejected",
+                replayed: false,
+                reason: "forbidden_scope",
+                message: "Missing required scope: projects:write",
+                missingScopes: ["projects:write"],
+              },
+            ],
+          }),
+          { status: 200 },
+        ),
+    });
+    expect(mixedReport).toEqual({
+      flushedCount: 0,
+      failedCount: 1,
+      queuedCount: 1,
+      requiresSignIn: true,
+    });
+    const failed = store.listOutbox({ spaceId: SPACE_ID, status: "failed" });
+    expect(failed.map((row) => row.id)).toEqual(["op-conflict"]);
+    expect(failed[0]?.error_reason).toContain("stale_base");
+    expect(store.getOutboxItem("op-scope")?.status).toBe("queued");
+
+    store.enqueueSyncOp(
+      {
+        clientOpId: "op-abort",
+        kind: "project.create",
+        name: "Aborted Project",
+      },
+      { spaceId: SPACE_ID, createdAtIso: "2026-11-30T12:13:00.000Z" },
+    );
+    const controller = new AbortController();
+    const abortedReport = await flushOutbox({
+      store,
+      spaceId: SPACE_ID,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-1",
+      nowIso: "2026-11-30T12:13:05.000Z",
+      signal: controller.signal,
+      fetchFn: async () => {
+        controller.abort();
+        return new Response(
+          JSON.stringify({
+            results: [
+              {
+                clientOpId: "op-abort",
+                kind: "project.create",
+                status: "applied",
+                replayed: false,
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      },
+    });
+    expect(abortedReport).toEqual({
+      flushedCount: 0,
+      failedCount: 0,
+      queuedCount: 0,
+      requiresSignIn: false,
+    });
+    expect(store.getOutboxItem("op-abort")?.status).toBe("queued");
+    expect(store.getOutboxItem("op-abort")?.attempt_count).toBe(0);
+
+    store.close();
+  });
+
+  test("persists bounded per-capture clientOpIds for legacy url:* and overlong save_url outbox rows stably across retries", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    driver.exec(`
+      create table sync_outbox (
+        id text primary key,
+        space_id text not null default '',
+        legacy_unowned integer not null default 0,
+        kind text not null,
+        payload_json text not null,
+        status text not null default 'queued',
+        error_reason text,
+        attempt_count integer not null default 0,
+        next_attempt_at text,
+        created_at text not null
+      );
+    `);
+    const longUrl = `https://example.com/articles/${"a".repeat(300)}`;
+    const legacyLongId = `url:${longUrl}`;
+    const legacyShortUrl = "https://example.com/re-share-me";
+    const legacyShortId = `url:${legacyShortUrl}`;
+    driver.run(
+      `insert into sync_outbox (id, space_id, legacy_unowned, kind, payload_json, status, created_at)
+       values (?, ?, 0, 'save_url', ?, 'queued', ?)`,
+      [
+        legacyLongId,
+        SPACE_ID,
+        JSON.stringify({ url: longUrl, title: "Long URL" }),
+        "2026-11-30T12:00:01.000Z",
+      ],
+    );
+    driver.run(
+      `insert into sync_outbox (id, space_id, legacy_unowned, kind, payload_json, status, created_at)
+       values (?, ?, 0, 'save_url', ?, 'queued', ?)`,
+      [
+        legacyShortId,
+        SPACE_ID,
+        JSON.stringify({ url: legacyShortUrl, title: "Short URL" }),
+        "2026-11-30T12:00:02.000Z",
+      ],
+    );
+
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceId(SPACE_ID);
+    store.enqueueSyncOp(
+      {
+        clientOpId: "unrelated-proj-1",
+        kind: "project.create",
+        name: "Unrelated Project",
+      },
+      { spaceId: SPACE_ID, createdAtIso: "2026-11-30T12:00:03.000Z" },
+    );
+
+    const firstAttemptBatches: ReturnType<typeof SyncPushInputSchema.parse>[] =
+      [];
+    const retryReport = await flushOutbox({
+      store,
+      spaceId: SPACE_ID,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-1",
+      nowIso: "2026-11-30T12:01:00.000Z",
+      fetchFn: async (_url, init) => {
+        const parsed = SyncPushInputSchema.parse(
+          JSON.parse(typeof init?.body === "string" ? init.body : "{}"),
+        );
+        firstAttemptBatches.push(parsed);
+        return new Response(JSON.stringify({ message: "Unavailable" }), {
+          status: 503,
+        });
+      },
+    });
+    expect(retryReport.queuedCount).toBe(3);
+    expect(firstAttemptBatches).toHaveLength(1);
+    const firstOps = firstAttemptBatches[0]?.ops ?? [];
+    expect(firstOps).toHaveLength(3);
+    const firstLongOpId = firstOps[0]?.clientOpId ?? "";
+    const firstShortOpId = firstOps[1]?.clientOpId ?? "";
+    expect(firstLongOpId.length).toBeLessThanOrEqual(256);
+    expect(firstLongOpId.startsWith("url:")).toBe(false);
+    expect(firstShortOpId.length).toBeLessThanOrEqual(256);
+    expect(firstShortOpId.startsWith("url:")).toBe(false);
+    expect(firstLongOpId).not.toBe(firstShortOpId);
+    expect(firstOps[2]?.clientOpId).toBe("unrelated-proj-1");
+
+    const secondAttemptBatches: ReturnType<typeof SyncPushInputSchema.parse>[] =
+      [];
+    const okReport = await flushOutbox({
+      store,
+      spaceId: SPACE_ID,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-1",
+      nowIso: "2026-11-30T12:05:00.000Z",
+      fetchFn: async (_url, init) => {
+        const parsed = SyncPushInputSchema.parse(
+          JSON.parse(typeof init?.body === "string" ? init.body : "{}"),
+        );
+        secondAttemptBatches.push(parsed);
+        return new Response(
+          JSON.stringify({
+            results: parsed.ops.map((op) => ({
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "applied",
+              replayed: false,
+            })),
+          }),
+          { status: 200 },
+        );
+      },
+    });
+    expect(okReport).toEqual({
+      flushedCount: 3,
+      failedCount: 0,
+      queuedCount: 0,
+      requiresSignIn: false,
+    });
+    expect(secondAttemptBatches[0]?.ops[0]?.clientOpId).toBe(firstLongOpId);
+    expect(secondAttemptBatches[0]?.ops[1]?.clientOpId).toBe(firstShortOpId);
+
+    store.enqueueOutbox(
+      legacyShortId,
+      "save_url",
+      { url: legacyShortUrl, title: "Short URL Again" },
+      { spaceId: SPACE_ID, createdAtIso: "2026-11-30T12:10:00.000Z" },
+    );
+    const reShareOpIds: string[] = [];
+    const reShareReport = await flushOutbox({
+      store,
+      spaceId: SPACE_ID,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-1",
+      nowIso: "2026-11-30T12:11:00.000Z",
+      fetchFn: async (_url, init) => {
+        const parsed = SyncPushInputSchema.parse(
+          JSON.parse(typeof init?.body === "string" ? init.body : "{}"),
+        );
+        for (const op of parsed.ops) reShareOpIds.push(op.clientOpId);
+        return new Response(
+          JSON.stringify({
+            results: parsed.ops.map((op) => ({
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "applied",
+              replayed: false,
+            })),
+          }),
+          { status: 200 },
+        );
+      },
+    });
+    expect(reShareReport.flushedCount).toBe(1);
+    expect(reShareOpIds).toHaveLength(1);
+    expect(reShareOpIds[0]).not.toBe(firstShortOpId);
+    expect(reShareOpIds[0]?.startsWith("url:")).toBe(false);
+
+    store.close();
+  });
+
+  test("rebases unattempted queued edits across 100-op chunks after an earlier write advances server syncSeq without masking older stale bases", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceId(SPACE_ID);
+
+    for (let i = 0; i < 99; i += 1) {
+      store.enqueueSyncOp(
+        {
+          clientOpId: `pad-${String(i).padStart(3, "0")}`,
+          kind: "project.create",
+          name: `Pad Project ${String(i)}`,
+        },
+        {
+          spaceId: SPACE_ID,
+          createdAtIso: `2026-11-30T13:00:${String(Math.floor(i / 60)).padStart(2, "0")}.${String(i % 60).padStart(3, "0")}Z`,
+        },
+      );
+    }
+    store.enqueueSyncOp(
+      {
+        clientOpId: "chunk1-progress",
+        kind: "document.update_progress",
+        documentId: DOC_ID,
+        readingProgress: 0.5,
+        baseSyncSeq: 5,
+        baseUpdatedAt: "2026-11-30T12:00:00.000Z",
+      },
+      { spaceId: SPACE_ID, createdAtIso: "2026-11-30T13:02:00.000Z" },
+    );
+    store.enqueueSyncOp(
+      {
+        clientOpId: "chunk2-triage-causal",
+        kind: "document.triage",
+        documentId: DOC_ID,
+        readingStatus: "later",
+        baseSyncSeq: 5,
+        baseUpdatedAt: "2026-11-30T12:00:00.000Z",
+      },
+      { spaceId: SPACE_ID, createdAtIso: "2026-11-30T13:02:01.000Z" },
+    );
+    store.enqueueSyncOp(
+      {
+        clientOpId: "chunk2-triage-older-stale",
+        kind: "document.triage",
+        documentId: DOC_ID,
+        readingStatus: "archived",
+        baseSyncSeq: 2,
+        baseUpdatedAt: "2026-11-30T11:00:00.000Z",
+      },
+      { spaceId: SPACE_ID, createdAtIso: "2026-11-30T13:02:02.000Z" },
+    );
+
+    const batches: ReturnType<typeof SyncPushInputSchema.parse>[] = [];
+    const report = await flushOutbox({
+      store,
+      spaceId: SPACE_ID,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-1",
+      nowIso: "2026-11-30T13:05:00.000Z",
+      fetchFn: async (_url, init) => {
+        const parsed = SyncPushInputSchema.parse(
+          JSON.parse(typeof init?.body === "string" ? init.body : "{}"),
+        );
+        batches.push(parsed);
+        return new Response(
+          JSON.stringify({
+            results: parsed.ops.map((op) => {
+              if (op.clientOpId === "chunk1-progress") {
+                return {
+                  clientOpId: op.clientOpId,
+                  kind: op.kind,
+                  status: "applied",
+                  replayed: false,
+                  entityId: DOC_ID,
+                  serverRecord: {
+                    id: DOC_ID,
+                    syncSeq: 6,
+                    updatedAt: "2026-11-30T13:05:00.000Z",
+                  },
+                };
+              }
+              return {
+                clientOpId: op.clientOpId,
+                kind: op.kind,
+                status: "applied",
+                replayed: false,
+              };
+            }),
+          }),
+          { status: 200 },
+        );
+      },
+    });
+
+    expect(report.flushedCount).toBe(102);
+    expect(batches).toHaveLength(2);
+    const chunk2Causal = batches[1]?.ops.find(
+      (op) => op.clientOpId === "chunk2-triage-causal",
+    );
+    const chunk2Older = batches[1]?.ops.find(
+      (op) => op.clientOpId === "chunk2-triage-older-stale",
+    );
+    expect(chunk2Causal?.kind).toBe("document.triage");
+    if (chunk2Causal?.kind === "document.triage") {
+      expect(chunk2Causal.baseSyncSeq).toBe(6);
+      expect(chunk2Causal.baseUpdatedAt).toBe("2026-11-30T13:05:00.000Z");
+    }
+    expect(chunk2Older?.kind).toBe("document.triage");
+    if (chunk2Older?.kind === "document.triage") {
+      expect(chunk2Older.baseSyncSeq).toBe(2);
+      expect(chunk2Older.baseUpdatedAt).toBe("2026-11-30T11:00:00.000Z");
+    }
+
+    store.close();
+  });
+
+  test("validates each translated op against SyncPushOpSchema and excludes invalid rows without failing valid siblings", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceId(SPACE_ID);
+
+    store.enqueueSyncOp(
+      {
+        clientOpId: "op-too-long-hl",
+        kind: "highlight.create",
+        documentId: DOC_ID,
+        text: "x".repeat(20_001),
+      },
+      { spaceId: SPACE_ID, createdAtIso: "2026-11-30T14:00:00.000Z" },
+    );
+    store.enqueueSyncOp(
+      {
+        clientOpId: "op-valid-project",
+        kind: "project.create",
+        name: "Valid Sibling Project",
+      },
+      { spaceId: SPACE_ID, createdAtIso: "2026-11-30T14:00:01.000Z" },
+    );
+    store.enqueueOutbox(
+      "op-valid-url",
+      "save_url",
+      { url: "https://example.com/valid-sibling" },
+      { spaceId: SPACE_ID, createdAtIso: "2026-11-30T14:00:02.000Z" },
+    );
+
+    const sentOpIds: string[] = [];
+    const report = await flushOutbox({
+      store,
+      spaceId: SPACE_ID,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-1",
+      nowIso: "2026-11-30T14:01:00.000Z",
+      fetchFn: async (_url, init) => {
+        const parsed = SyncPushInputSchema.safeParse(
+          JSON.parse(typeof init?.body === "string" ? init.body : "{}"),
+        );
+        if (!parsed.success) {
+          return new Response(
+            JSON.stringify({ message: "Validation failed" }),
+            {
+              status: 400,
+            },
+          );
+        }
+        for (const op of parsed.data.ops) sentOpIds.push(op.clientOpId);
+        return new Response(
+          JSON.stringify({
+            results: parsed.data.ops.map((op) => ({
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "applied",
+              replayed: false,
+            })),
+          }),
+          { status: 200 },
+        );
+      },
+    });
+
+    expect(report).toEqual({
+      flushedCount: 2,
+      failedCount: 1,
+      queuedCount: 0,
+      requiresSignIn: false,
+    });
+    expect(sentOpIds).toEqual(["op-valid-project", "op-valid-url"]);
+    const failed = store.listOutbox({ spaceId: SPACE_ID, status: "failed" });
+    expect(failed.map((row) => row.id)).toEqual(["op-too-long-hl"]);
+    expect(failed[0]?.error_reason).toContain("invalid_payload");
+
+    store.close();
+  });
+
+  test("rotates clientOpId when explicitly retrying a failed terminal op while preserving clientOpId for uncertain network retries", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceId(SPACE_ID);
+
+    store.enqueueSyncOp(
+      {
+        clientOpId: "op-dup-project",
+        kind: "project.create",
+        name: "Duplicate Name Project",
+      },
+      { spaceId: SPACE_ID, createdAtIso: "2026-11-30T15:00:00.000Z" },
+    );
+
+    const seenOpIds: string[] = [];
+    const firstRetry = await flushOutbox({
+      store,
+      spaceId: SPACE_ID,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-1",
+      nowIso: "2026-11-30T15:01:00.000Z",
+      fetchFn: async (_url, init) => {
+        const parsed = SyncPushInputSchema.parse(
+          JSON.parse(typeof init?.body === "string" ? init.body : "{}"),
+        );
+        for (const op of parsed.ops) seenOpIds.push(op.clientOpId);
+        return new Response(JSON.stringify({ message: "Unavailable" }), {
+          status: 503,
+        });
+      },
+    });
+    expect(firstRetry.queuedCount).toBe(1);
+    expect(seenOpIds).toEqual(["op-dup-project"]);
+
+    const conflictFlush = await flushOutbox({
+      store,
+      spaceId: SPACE_ID,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-1",
+      nowIso: "2026-11-30T15:05:00.000Z",
+      fetchFn: async (_url, init) => {
+        const parsed = SyncPushInputSchema.parse(
+          JSON.parse(typeof init?.body === "string" ? init.body : "{}"),
+        );
+        for (const op of parsed.ops) seenOpIds.push(op.clientOpId);
+        return new Response(
+          JSON.stringify({
+            results: parsed.ops.map((op) => ({
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "conflict",
+              replayed: false,
+              reason: "duplicate_name",
+              message: "Project name already exists",
+            })),
+          }),
+          { status: 200 },
+        );
+      },
+    });
+    expect(conflictFlush.failedCount).toBe(1);
+    expect(seenOpIds).toEqual(["op-dup-project", "op-dup-project"]);
+
+    store.retry("op-dup-project");
+    const retriedRow = store.getOutboxItem("op-dup-project");
+    expect(retriedRow?.status).toBe("queued");
+    expect(retriedRow?.client_op_id).toBeTruthy();
+    expect(retriedRow?.client_op_id).not.toBe("op-dup-project");
+
+    const recoveredFlush = await flushOutbox({
+      store,
+      spaceId: SPACE_ID,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-1",
+      nowIso: "2026-11-30T15:06:00.000Z",
+      fetchFn: async (_url, init) => {
+        const parsed = SyncPushInputSchema.parse(
+          JSON.parse(typeof init?.body === "string" ? init.body : "{}"),
+        );
+        for (const op of parsed.ops) seenOpIds.push(op.clientOpId);
+        return new Response(
+          JSON.stringify({
+            results: parsed.ops.map((op) => ({
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "applied",
+              replayed: false,
+            })),
+          }),
+          { status: 200 },
+        );
+      },
+    });
+    expect(recoveredFlush.flushedCount).toBe(1);
+    expect(seenOpIds).toHaveLength(3);
+    expect(seenOpIds[2]).toBe(retriedRow?.client_op_id ?? undefined);
+    expect(seenOpIds[2]).not.toBe("op-dup-project");
+
+    store.close();
+  });
+
+  test("defers dependent LWW edits behind backed-off predecessors on the same entity while letting unrelated ops flush", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceId(SPACE_ID);
+
+    store.enqueueSyncOp(
+      {
+        clientOpId: "op-prog-lost-ack",
+        kind: "document.update_progress",
+        documentId: DOC_ID,
+        readingProgress: 0.4,
+        baseSyncSeq: 5,
+      },
+      { spaceId: SPACE_ID, createdAtIso: "2026-11-30T15:00:00.000Z" },
+    );
+
+    const lostAckFlush = await flushOutbox({
+      store,
+      spaceId: SPACE_ID,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-1",
+      nowIso: "2026-11-30T15:01:00.000Z",
+      fetchFn: async () =>
+        new Response(JSON.stringify({ message: "Gateway timeout" }), {
+          status: 503,
+          headers: { "retry-after": "120" },
+        }),
+    });
+    expect(lostAckFlush.queuedCount).toBe(1);
+
+    store.enqueueSyncOp(
+      {
+        clientOpId: "op-triage-dependent",
+        kind: "document.triage",
+        documentId: DOC_ID,
+        readingStatus: "later",
+        baseSyncSeq: 5,
+      },
+      { spaceId: SPACE_ID, createdAtIso: "2026-11-30T15:01:10.000Z" },
+    );
+    store.enqueueSyncOp(
+      {
+        clientOpId: "op-unrelated-after",
+        kind: "project.create",
+        name: "Unrelated After",
+      },
+      { spaceId: SPACE_ID, createdAtIso: "2026-11-30T15:01:11.000Z" },
+    );
+
+    const earlyBatchOpIds: string[] = [];
+    const earlyFlush = await flushOutbox({
+      store,
+      spaceId: SPACE_ID,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-1",
+      nowIso: "2026-11-30T15:01:30.000Z",
+      fetchFn: async (_url, init) => {
+        const parsed = SyncPushInputSchema.parse(
+          JSON.parse(typeof init?.body === "string" ? init.body : "{}"),
+        );
+        for (const op of parsed.ops) earlyBatchOpIds.push(op.clientOpId);
+        return new Response(
+          JSON.stringify({
+            results: parsed.ops.map((op) => ({
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "applied",
+              replayed: false,
+            })),
+          }),
+          { status: 200 },
+        );
+      },
+    });
+    expect(earlyBatchOpIds).toEqual(["op-unrelated-after"]);
+    expect(earlyFlush).toEqual({
+      flushedCount: 1,
+      failedCount: 0,
+      queuedCount: 1,
+      requiresSignIn: false,
+    });
+    expect(store.getOutboxItem("op-triage-dependent")?.status).toBe("queued");
+    expect(store.getOutboxItem("op-triage-dependent")?.attempt_count).toBe(0);
+
+    const recoveryBatchOpIds: string[] = [];
+    const recoveryFlush = await flushOutbox({
+      store,
+      spaceId: SPACE_ID,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-1",
+      nowIso: "2026-11-30T15:05:00.000Z",
+      fetchFn: async (_url, init) => {
+        const parsed = SyncPushInputSchema.parse(
+          JSON.parse(typeof init?.body === "string" ? init.body : "{}"),
+        );
+        for (const op of parsed.ops) recoveryBatchOpIds.push(op.clientOpId);
+        return new Response(
+          JSON.stringify({
+            results: parsed.ops.map((op) => ({
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "applied",
+              replayed: op.clientOpId === "op-prog-lost-ack",
+            })),
+          }),
+          { status: 200 },
+        );
+      },
+    });
+    expect(recoveryBatchOpIds).toEqual([
+      "op-prog-lost-ack",
+      "op-triage-dependent",
+    ]);
+    expect(recoveryFlush).toEqual({
+      flushedCount: 2,
+      failedCount: 0,
+      queuedCount: 0,
+      requiresSignIn: false,
+    });
+
+    store.close();
+  });
+
+  test("persists acknowledged entity revisions and updates local projections across flushes while rejecting stale bases after remote edits", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceId(SPACE_ID);
+
+    const t0 = "2026-11-30T15:00:00.000Z";
+    const t1 = "2026-11-30T15:01:00.000Z";
+    const t2 = "2026-11-30T15:02:00.000Z";
+    const tRemote = "2026-11-30T15:05:00.000Z";
+
+    store.applyDelta({
+      cursorXid: 100,
+      cursorSeq: 5,
+      nextCursor: { xid: 100, seq: 5 },
+      hasMore: false,
+      documents: [
+        {
+          id: DOC_ID,
+          spaceId: SPACE_ID,
+          kind: "web",
+          title: "Persistent Causal Doc",
+          author: null,
+          canonicalUrl: "https://example.com/causal",
+          readingStatus: "inbox",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 5,
+          syncXid: 100,
+          updatedAt: t0,
+          deletedAt: null,
+        },
+      ],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+    });
+
+    store.enqueueSyncOp(
+      {
+        clientOpId: "op-persist-a",
+        kind: "document.update_progress",
+        documentId: DOC_ID,
+        readingProgress: 0.4,
+        baseSyncSeq: 5,
+        baseUpdatedAt: t0,
+      },
+      { spaceId: SPACE_ID, createdAtIso: "2026-11-30T15:00:10.000Z" },
+    );
+
+    const flush1 = await flushOutbox({
+      store,
+      spaceId: SPACE_ID,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-1",
+      nowIso: t1,
+      fetchFn: async (_url, init) => {
+        const parsed = SyncPushInputSchema.parse(
+          JSON.parse(typeof init?.body === "string" ? init.body : "{}"),
+        );
+        return new Response(
+          JSON.stringify({
+            results: parsed.ops.map((op) => ({
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "applied",
+              replayed: false,
+              entityId: DOC_ID,
+              serverRecord: {
+                id: DOC_ID,
+                spaceId: SPACE_ID,
+                title: "Persistent Causal Doc",
+                readingStatus: "inbox",
+                brainStatus: "none",
+                readingProgress: 0.4,
+                fetchStatus: "ready",
+                syncSeq: 6,
+                syncXid: 120,
+                updatedAt: t1,
+              },
+            })),
+          }),
+          { status: 200 },
+        );
+      },
+    });
+    expect(flush1.flushedCount).toBe(1);
+
+    expect(store.listDocuments()[0]?.sync_seq).toBe(6);
+    expect(store.listDocuments()[0]?.reading_progress).toBe(0.4);
+
+    store.applyDelta({
+      cursorXid: 100,
+      cursorSeq: 5,
+      nextCursor: { xid: 100, seq: 5 },
+      hasMore: false,
+      documents: [
+        {
+          id: DOC_ID,
+          spaceId: SPACE_ID,
+          kind: "web",
+          title: "Persistent Causal Doc",
+          author: null,
+          canonicalUrl: "https://example.com/causal",
+          readingStatus: "inbox",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 5,
+          syncXid: 100,
+          updatedAt: t0,
+          deletedAt: null,
+        },
+      ],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+    });
+    expect(store.listDocuments()[0]?.sync_seq).toBe(6);
+    expect(store.listDocuments()[0]?.reading_progress).toBe(0.4);
+
+    const reopenedStore = createLocalSpaceStore(driver);
+    reopenedStore.initSchema();
+
+    reopenedStore.enqueueSyncOp(
+      {
+        clientOpId: "op-persist-b-cached-base",
+        kind: "document.triage",
+        documentId: DOC_ID,
+        readingStatus: "later",
+        baseSyncSeq: 5,
+        baseUpdatedAt: t0,
+      },
+      { spaceId: SPACE_ID, createdAtIso: "2026-11-30T15:01:10.000Z" },
+    );
+    reopenedStore.enqueueSyncOp(
+      {
+        clientOpId: "op-persist-c-older-stale",
+        kind: "document.triage",
+        documentId: DOC_ID,
+        readingStatus: "archived",
+        baseSyncSeq: 2,
+        baseUpdatedAt: "2026-11-30T14:00:00.000Z",
+      },
+      { spaceId: SPACE_ID, createdAtIso: "2026-11-30T15:01:11.000Z" },
+    );
+
+    const flush2Batches: ReturnType<typeof SyncPushInputSchema.parse>[] = [];
+    const flush2 = await flushOutbox({
+      store: reopenedStore,
+      spaceId: SPACE_ID,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-1",
+      nowIso: t2,
+      fetchFn: async (_url, init) => {
+        const parsed = SyncPushInputSchema.parse(
+          JSON.parse(typeof init?.body === "string" ? init.body : "{}"),
+        );
+        flush2Batches.push(parsed);
+        return new Response(
+          JSON.stringify({
+            results: parsed.ops.map((op) => {
+              if (op.kind === "document.triage" && op.baseSyncSeq === 6) {
+                return {
+                  clientOpId: op.clientOpId,
+                  kind: op.kind,
+                  status: "applied",
+                  replayed: false,
+                  entityId: DOC_ID,
+                  serverRecord: {
+                    id: DOC_ID,
+                    spaceId: SPACE_ID,
+                    title: "Persistent Causal Doc",
+                    readingStatus: "later",
+                    brainStatus: "none",
+                    readingProgress: 0.4,
+                    fetchStatus: "ready",
+                    syncSeq: 7,
+                    syncXid: 125,
+                    updatedAt: t2,
+                  },
+                };
+              }
+              return {
+                clientOpId: op.clientOpId,
+                kind: op.kind,
+                status: "conflict",
+                replayed: false,
+                reason: "stale_base",
+                message: "Document has a newer version on the server",
+                serverRecord: {
+                  id: DOC_ID,
+                  syncSeq: 7,
+                  syncXid: 125,
+                  updatedAt: t2,
+                },
+              };
+            }),
+          }),
+          { status: 200 },
+        );
+      },
+    });
+    expect(flush2).toEqual({
+      flushedCount: 1,
+      failedCount: 1,
+      queuedCount: 0,
+      requiresSignIn: false,
+    });
+    const opB = flush2Batches[0]?.ops.find(
+      (op) => op.clientOpId === "op-persist-b-cached-base",
+    );
+    const opC = flush2Batches[0]?.ops.find(
+      (op) => op.clientOpId === "op-persist-c-older-stale",
+    );
+    expect(opB?.kind).toBe("document.triage");
+    if (opB?.kind === "document.triage") {
+      expect(opB.baseSyncSeq).toBe(6);
+      expect(opB.baseUpdatedAt).toBe(t1);
+    }
+    expect(opC?.kind).toBe("document.triage");
+    if (opC?.kind === "document.triage") {
+      expect(opC.baseSyncSeq).toBe(2);
+    }
+    expect(reopenedStore.listDocuments()[0]?.sync_seq).toBe(7);
+    expect(reopenedStore.listDocuments()[0]?.reading_status).toBe("later");
+
+    reopenedStore.applyDelta({
+      cursorXid: 115,
+      cursorSeq: 9,
+      nextCursor: { xid: 115, seq: 9 },
+      hasMore: false,
+      documents: [
+        {
+          id: DOC_ID,
+          spaceId: SPACE_ID,
+          kind: "web",
+          title: "Persistent Causal Doc",
+          author: null,
+          canonicalUrl: "https://example.com/causal",
+          readingStatus: "archived",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0.4,
+          syncSeq: 9,
+          syncXid: 115,
+          updatedAt: tRemote,
+          deletedAt: null,
+        },
+      ],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+    });
+    expect(reopenedStore.listDocuments()[0]?.sync_seq).toBe(9);
+    expect(reopenedStore.listDocuments()[0]?.reading_status).toBe("archived");
+
+    reopenedStore.enqueueSyncOp(
+      {
+        clientOpId: "op-persist-d-after-remote",
+        kind: "document.update_progress",
+        documentId: DOC_ID,
+        readingProgress: 0.9,
+        baseSyncSeq: 5,
+        baseUpdatedAt: t0,
+      },
+      { spaceId: SPACE_ID, createdAtIso: "2026-11-30T15:05:10.000Z" },
+    );
+
+    const flush3Batches: ReturnType<typeof SyncPushInputSchema.parse>[] = [];
+    const flush3 = await flushOutbox({
+      store: reopenedStore,
+      spaceId: SPACE_ID,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-1",
+      nowIso: "2026-11-30T15:06:00.000Z",
+      fetchFn: async (_url, init) => {
+        const parsed = SyncPushInputSchema.parse(
+          JSON.parse(typeof init?.body === "string" ? init.body : "{}"),
+        );
+        flush3Batches.push(parsed);
+        return new Response(
+          JSON.stringify({
+            results: parsed.ops.map((op) => ({
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "conflict",
+              replayed: false,
+              reason: "stale_base",
+              message: "Remote edit landed",
+            })),
+          }),
+          { status: 200 },
+        );
+      },
+    });
+    expect(flush3.failedCount).toBe(1);
+    const opD = flush3Batches[0]?.ops[0];
+    expect(opD?.kind).toBe("document.update_progress");
+    if (opD?.kind === "document.update_progress") {
+      expect(opD.baseSyncSeq).toBe(5);
+      expect(opD.baseUpdatedAt).toBe(t0);
+    }
+
+    wipe(reopenedStore);
+    expect(
+      driver.all("select entity_key from acknowledged_entity_revisions"),
+    ).toEqual([]);
+
+    reopenedStore.close();
+  });
+});
