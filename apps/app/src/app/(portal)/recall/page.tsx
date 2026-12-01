@@ -307,6 +307,8 @@ function DailyReviewWorkspace() {
   const loadSeqRef = useRef(0);
   const draftOwnerScopeRef = useRef<string | null>(null);
   const savingReflectKeysRef = useRef<Set<string>>(new Set<string>());
+  const pendingSubmissionsRef = useRef(0);
+  const hasPendingSubmission = submitting || savingReflectKeys.size > 0;
 
   const activeProjectId =
     selectedProjectId === ALL_PROJECTS_VALUE ? undefined : selectedProjectId;
@@ -354,11 +356,15 @@ function DailyReviewWorkspace() {
 
   const loadDailySession = useCallback(
     async (projectIdParam?: string) => {
+      if (pendingSubmissionsRef.current > 0) {
+        return;
+      }
       const seq = ++loadSeqRef.current;
       const storeGeneration = getOfflineStoreGeneration();
       const isStaleLoad = () =>
         seq !== loadSeqRef.current ||
-        storeGeneration !== getOfflineStoreGeneration();
+        storeGeneration !== getOfflineStoreGeneration() ||
+        pendingSubmissionsRef.current > 0;
       setLoading(true);
       setLoadError(null);
       try {
@@ -562,6 +568,7 @@ function DailyReviewWorkspace() {
     loadSeqRef.current += 1;
     draftOwnerScopeRef.current = null;
     savingReflectKeysRef.current.clear();
+    pendingSubmissionsRef.current = 0;
     setSpaceId(null);
     setOwnerId(null);
     setProjects([]);
@@ -587,7 +594,9 @@ function DailyReviewWorkspace() {
   }, [activeProjectId, loadDailySession]);
 
   const handleFlushQueued = useCallback(async () => {
-    if (spaceId === null || flushing) return;
+    if (spaceId === null || flushing || pendingSubmissionsRef.current > 0) {
+      return;
+    }
     const storeGeneration = getOfflineStoreGeneration();
     setFlushing(true);
     try {
@@ -674,6 +683,9 @@ function DailyReviewWorkspace() {
   const handleRediscoverContinue = useCallback(async () => {
     if (current === null || current.kind !== "rediscover" || submitting) return;
     const storeGeneration = getOfflineStoreGeneration();
+    pendingSubmissionsRef.current += 1;
+    loadSeqRef.current += 1;
+    setLoading(false);
     setSubmitting(true);
     const durationMs = Math.max(
       0,
@@ -749,6 +761,10 @@ function DailyReviewWorkspace() {
           : "Could not record Rediscover event.",
       );
     } finally {
+      pendingSubmissionsRef.current = Math.max(
+        0,
+        pendingSubmissionsRef.current - 1,
+      );
       setSubmitting(false);
     }
   }, [
@@ -771,6 +787,9 @@ function DailyReviewWorkspace() {
         return;
       }
       const storeGeneration = getOfflineStoreGeneration();
+      pendingSubmissionsRef.current += 1;
+      loadSeqRef.current += 1;
+      setLoading(false);
       setSubmitting(true);
       const durationMs = Math.max(
         0,
@@ -846,6 +865,10 @@ function DailyReviewWorkspace() {
           err instanceof Error ? err.message : "Could not record Recall grade.",
         );
       } finally {
+        pendingSubmissionsRef.current = Math.max(
+          0,
+          pendingSubmissionsRef.current - 1,
+        );
         setSubmitting(false);
       }
     },
@@ -893,6 +916,9 @@ function DailyReviewWorkspace() {
       return false;
     }
     savingReflectKeysRef.current.add(itemKey);
+    pendingSubmissionsRef.current += 1;
+    loadSeqRef.current += 1;
+    setLoading(false);
     setSavingReflectKeys(new Set(savingReflectKeysRef.current));
     return true;
   }, []);
@@ -901,6 +927,10 @@ function DailyReviewWorkspace() {
     if (!savingReflectKeysRef.current.delete(itemKey)) {
       return;
     }
+    pendingSubmissionsRef.current = Math.max(
+      0,
+      pendingSubmissionsRef.current - 1,
+    );
     setSavingReflectKeys(new Set(savingReflectKeysRef.current));
   }, []);
 
@@ -1004,6 +1034,7 @@ function DailyReviewWorkspace() {
           <Field className="w-56">
             <FieldLabel>Project scope</FieldLabel>
             <Select
+              disabled={hasPendingSubmission}
               items={projectOptions}
               value={selectedProjectId}
               onValueChange={(next) => {
@@ -1029,7 +1060,7 @@ function DailyReviewWorkspace() {
             type="button"
             variant="outline"
             size="sm"
-            disabled={loading}
+            disabled={loading || hasPendingSubmission}
             onClick={() => void loadDailySession(activeProjectId)}
           >
             <RefreshCw className="size-3.5" aria-hidden="true" />
@@ -1043,7 +1074,7 @@ function DailyReviewWorkspace() {
         queuedReviews={queuedReviewCount}
         queuedNotes={queuedNoteCount}
         failedReviews={failedReviewEvents}
-        flushing={flushing}
+        flushing={flushing || hasPendingSubmission}
         onSync={() => void handleFlushQueued()}
         onDismissFailed={() => void handleDismissFailedReviews()}
       />

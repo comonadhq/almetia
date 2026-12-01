@@ -1521,4 +1521,110 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
     await screen.findByText(/Session complete · 1 reviewed/i);
     expect(noteCreateCalls).toBe(1);
   });
+
+  test("serializes Refresh with pending Recall submissions and discards pre-grade Refresh responses started before grading", async () => {
+    const user = userEvent.setup();
+    let dailyCalls = 0;
+    let resolveSecondDaily: (() => void) | null = null;
+    let resolveRecordEvents: (() => void) | null = null;
+
+    globalThis.fetch = (async (
+      input: RequestInfo | URL,
+      init?: RequestInit,
+    ): Promise<Response> => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      if (url.includes("/trpc/space.me")) {
+        return trpcOk({
+          id: SPACE_A,
+          ownerId: OWNER_A,
+          name: "Pilot Space",
+          inboxSlug: "0123456789",
+          plan: "pro",
+          createdAt: "2026-11-01T00:00:00.000Z",
+        });
+      }
+      if (url.includes("/trpc/review.daily")) {
+        dailyCalls += 1;
+        if (dailyCalls === 1) {
+          return trpcOk(makePlan());
+        }
+        return new Promise<Response>((resolve) => {
+          resolveSecondDaily = () => resolve(trpcOk(makePlan()));
+        });
+      }
+      if (url.includes("/trpc/review.recordEvents")) {
+        const parsed = readTrpcInput(url, init) as {
+          events: readonly { clientEventId: string }[];
+        };
+        return new Promise<Response>((resolve) => {
+          resolveRecordEvents = () =>
+            resolve(
+              trpcOk({
+                outcomes: parsed.events.map((ev) => ({
+                  clientEventId: ev.clientEventId,
+                  status: "recorded",
+                  eventId: "88888888-8888-4888-8888-888888888898",
+                })),
+              }),
+            );
+        });
+      }
+      if (url.includes("/trpc/projects.list")) {
+        return trpcOk({ projects: [] });
+      }
+      if (url.includes("/trpc/highlights.list")) {
+        return trpcOk({ highlights: [] });
+      }
+      if (url.includes("/trpc/notes.list")) {
+        return trpcOk({ notes: [] });
+      }
+      if (url.includes("/trpc/documents.list")) {
+        return trpcOk({ documents: [] });
+      }
+      return trpcOk({});
+    }) as typeof fetch;
+
+    const { default: DailyRecallPage } =
+      await import("@/app/(portal)/recall/page");
+    render(<DailyRecallPage />);
+
+    await screen.findByText("Spaced retrieval builds durable memory traces.");
+    await user.click(screen.getByRole("tab", { name: /Recall/i }));
+    await user.click(
+      await screen.findByRole("button", { name: /Reveal Answer/i }),
+    );
+
+    const refreshButton = screen.getByRole("button", {
+      name: /Refresh/i,
+    }) as HTMLButtonElement;
+    await user.click(refreshButton);
+    await waitFor(() => {
+      expect(resolveSecondDaily).not.toBeNull();
+    });
+
+    await user.click(screen.getByRole("button", { name: /Good/i }));
+    await waitFor(() => {
+      expect(resolveRecordEvents).not.toBeNull();
+    });
+    expect(refreshButton.disabled).toBe(true);
+
+    await act(async () => {
+      resolveSecondDaily?.();
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+    expect(screen.queryByRole("button", { name: /Reveal Answer/i })).toBeNull();
+
+    await act(async () => {
+      resolveRecordEvents?.();
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+
+    await screen.findByText(/Session complete · 1 reviewed/i);
+    expect(screen.queryByRole("button", { name: /Reveal Answer/i })).toBeNull();
+  });
 });
