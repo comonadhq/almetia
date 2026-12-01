@@ -19,7 +19,12 @@ import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { z } from "zod";
 import { createApiApp } from "./app";
 import type { FetchLike } from "./auth/jwks";
+import {
+  deleteHighlightById,
+  upgradeHighlightToActiveCard,
+} from "./services/brain";
 import { persistImportBatch } from "./services/ingestion";
+import { createRecallCard } from "./services/learning";
 
 const DB_URL =
   process.env.ALMETIA_TEST_DATABASE_URL ??
@@ -1980,5 +1985,144 @@ describe("apps/api ingestion and triage doors [control:ingestion-idempotent]", (
       "Wind extinguishes a candle, yet fuels fire.",
     );
     expect(activeAfterRepeat.find((r) => r.id === hl3.id)).toBeUndefined();
+  });
+
+  test("synchronizes upgradeHighlightToActiveCard and createRecallCard with concurrent deleteHighlightById so deleted Highlights keep zero active cards or enrolments", async () => {
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/ing", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+    });
+
+    const createHl = async (text: string): Promise<string> => {
+      const resp = await app.request("/v1/highlights/standalone", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${jwt}`,
+        },
+        body: JSON.stringify({ text, provenance: "verified" }),
+      });
+      expect(resp.status).toBe(200);
+      const body = z
+        .object({ highlight: z.object({ id: z.uuid() }) })
+        .parse(await resp.json());
+      return body.highlight.id;
+    };
+
+    const hlUpgradeId = await createHl(
+      "Card upgrade race passage must never leave orphaned active cards.",
+    );
+    const hlCreateId = await createHl(
+      "Direct card creation race passage must never leave orphaned active cards.",
+    );
+
+    let markDeletedReady!: () => void;
+    const deletedReady = new Promise<void>((resolve) => {
+      markDeletedReady = resolve;
+    });
+    let releaseDeleteTx!: () => void;
+    const deleteBarrier = new Promise<void>((resolve) => {
+      releaseDeleteTx = resolve;
+    });
+
+    const deleteTxPromise = withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ING, role: "authenticated" },
+      async (tx) => {
+        const res1 = await deleteHighlightById(tx, spaceId, hlUpgradeId);
+        const res2 = await deleteHighlightById(tx, spaceId, hlCreateId);
+        expect(res1).not.toBeNull();
+        expect(res2).not.toBeNull();
+        markDeletedReady();
+        await deleteBarrier;
+      },
+    );
+
+    await deletedReady;
+
+    let upgradeFinishedEarly = false;
+    let createFinishedEarly = false;
+    const upgradeTxPromise = withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ING, role: "authenticated" },
+      (tx) =>
+        upgradeHighlightToActiveCard(tx, spaceId, {
+          highlightId: hlUpgradeId,
+          mode: "cloze",
+          front: "Card upgrade {{c1::race}} passage.",
+          back: "race",
+        }),
+    ).then((res) => {
+      upgradeFinishedEarly = true;
+      return res;
+    });
+
+    const createCardTxPromise = withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ING, role: "authenticated" },
+      (tx) =>
+        createRecallCard(tx, spaceId, {
+          subject: { kind: "highlight", highlightId: hlCreateId },
+          mode: "cloze",
+          front: "Direct card {{c1::creation}} race.",
+          back: "creation",
+        }),
+    ).then((res) => {
+      createFinishedEarly = true;
+      return res;
+    });
+
+    const deadline = Date.now() + 1_000;
+    while (Date.now() < deadline) {
+      if (upgradeFinishedEarly && createFinishedEarly) {
+        break;
+      }
+      const blocked = await spaceDb.client<{ count: string }[]>`
+        select count(*)::text as count
+        from pg_locks
+        where granted = false
+      `;
+      if (Number(blocked[0]?.count ?? "0") >= 2) {
+        break;
+      }
+      await Bun.sleep(10);
+    }
+
+    releaseDeleteTx();
+    const [, upgradeResult, createResult] = await Promise.all([
+      deleteTxPromise,
+      upgradeTxPromise,
+      createCardTxPromise,
+    ]);
+
+    expect(upgradeResult).toBeNull();
+    expect(createResult.kind).toBe("not_found");
+
+    for (const deletedId of [hlUpgradeId, hlCreateId]) {
+      const activeCards = await spaceDb.db
+        .select({ id: recallCards.id })
+        .from(recallCards)
+        .where(
+          and(
+            eq(recallCards.spaceId, spaceId),
+            eq(recallCards.highlightId, deletedId),
+            isNull(recallCards.deletedAt),
+          ),
+        );
+      expect(activeCards).toHaveLength(0);
+
+      const activeEnrolments = await spaceDb.db
+        .select({ id: learningEnrolments.id })
+        .from(learningEnrolments)
+        .where(
+          and(
+            eq(learningEnrolments.spaceId, spaceId),
+            eq(learningEnrolments.highlightId, deletedId),
+            isNull(learningEnrolments.deletedAt),
+          ),
+        );
+      expect(activeEnrolments).toHaveLength(0);
+    }
   });
 });

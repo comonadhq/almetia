@@ -1853,6 +1853,22 @@ export async function upgradeHighlightToActiveCard(
     back = drafted.back;
   }
 
+  const lockedActive = await tx
+    .select({ id: highlights.id })
+    .from(highlights)
+    .where(
+      and(
+        eq(highlights.spaceId, spaceId),
+        eq(highlights.id, hl.id),
+        isNull(highlights.deletedAt),
+      ),
+    )
+    .limit(1)
+    .for("share");
+  if (lockedActive[0] === undefined) {
+    return null;
+  }
+
   const inserted = await tx
     .insert(recallCards)
     .values({
@@ -1868,10 +1884,13 @@ export async function upgradeHighlightToActiveCard(
     throw new Error("Failed to create active recall card");
   }
 
-  await setLearningEnrolment(tx, spaceId, {
+  const enrolmentOutcome = await setLearningEnrolment(tx, spaceId, {
     subject: { kind: "highlight", highlightId: hl.id },
     status: "active",
   });
+  if (enrolmentOutcome.kind === "not_found") {
+    throw new Error("Highlight deleted before enrolment could complete");
+  }
 
   return {
     card: {

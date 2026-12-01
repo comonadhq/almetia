@@ -32,6 +32,10 @@
       "obligation": "B16-SQL-1"
     },
     {
+      "path": "apps/api/src/services/learning.ts",
+      "obligation": "B16-IDEM-1"
+    },
+    {
       "path": "apps/api/src/trpc/router.ts",
       "obligation": "B16-REPLAY-1"
     },
