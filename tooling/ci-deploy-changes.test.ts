@@ -6,6 +6,7 @@ import {
   buildProductionRunsUrl,
   evaluateDeployFreshness,
   evaluateDeployTargets,
+  evaluatePerServiceDeployTargets,
   filterNewerRunsPage,
   parseTurboAffectedPackages,
   selectDeployJobOutcome,
@@ -109,6 +110,50 @@ describe("tooling/ci-deploy-changes", () => {
       app: true,
       docs: true,
       tasks: true,
+    });
+
+    expect(
+      evaluatePerServiceDeployTargets({
+        eventName: "push",
+        baselines: {
+          tasks: {
+            baseSha: "000000000001",
+            isBaseAncestorOfHead: true,
+            affectedPackages: ["@almetia/tasks", "@almetia/api"],
+            changedFiles: ["apps/tasks/src/index.ts", "apps/api/src/index.ts"],
+          },
+          api: {
+            baseSha: "000000000001",
+            isBaseAncestorOfHead: true,
+            affectedPackages: ["@almetia/tasks", "@almetia/api"],
+            changedFiles: ["apps/tasks/src/index.ts", "apps/api/src/index.ts"],
+          },
+          app: {
+            baseSha: "000000000002",
+            isBaseAncestorOfHead: true,
+            affectedPackages: ["@almetia/api"],
+            changedFiles: ["apps/api/src/index.ts"],
+          },
+          web: {
+            baseSha: "000000000002",
+            isBaseAncestorOfHead: true,
+            affectedPackages: ["@almetia/api"],
+            changedFiles: ["apps/api/src/index.ts"],
+          },
+          docs: {
+            baseSha: undefined,
+            isBaseAncestorOfHead: false,
+            affectedPackages: [],
+            changedFiles: [],
+          },
+        },
+      }),
+    ).toEqual({
+      tasks: true,
+      api: true,
+      app: false,
+      web: false,
+      docs: true,
     });
   });
 
@@ -310,6 +355,41 @@ describe("tooling/ci-deploy-changes", () => {
       deploy: true,
       reason: "manual-dispatch",
     });
+
+    expect(
+      selectDeployJobOutcome(
+        [
+          {
+            name: "deploy-api",
+            status: "completed",
+            conclusion: "success",
+            run_attempt: 1,
+            started_at: "2026-12-01T20:00:00Z",
+            steps: [
+              {
+                name: "Deploy API to Fly.io",
+                status: "completed",
+                conclusion: "skipped",
+              },
+            ],
+          },
+        ],
+        "deploy-api",
+      ),
+    ).toEqual({
+      status: "completed",
+      conclusion: "skipped",
+    });
+
+    const changesSteps = workflow.jobs.changes?.steps ?? [];
+    const graphStep = changesSteps.find(
+      (step) =>
+        step.id === "graph" &&
+        step.run !== undefined &&
+        step.run.includes("tooling/ci-deploy-changes.ts") &&
+        step.run.includes("--run-number"),
+    );
+    expect(graphStep).toBeDefined();
 
     for (const serviceJob of [
       "deploy-tasks",

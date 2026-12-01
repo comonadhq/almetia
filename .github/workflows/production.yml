@@ -31,9 +31,13 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.before }}
+          CURRENT_SHA: ${{ github.sha }}
+          CURRENT_RUN_NUMBER: ${{ github.run_number }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -eo pipefail
-          bun tooling/ci-deploy-changes.ts --event "$EVENT_NAME" --base "$BASE_SHA" --github-output "$GITHUB_OUTPUT"
+          bun tooling/ci-deploy-changes.ts --event "$EVENT_NAME" --base "$BASE_SHA" --sha "$CURRENT_SHA" --run-number "$CURRENT_RUN_NUMBER" --ref main --github-output "$GITHUB_OUTPUT"
 
   static:
     runs-on: ubuntu-24.04

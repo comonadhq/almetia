@@ -77,9 +77,59 @@ const WorkflowJobsResponseSchema = z.object({
       conclusion: z.string().nullable(),
       run_attempt: z.number().optional(),
       started_at: z.string().nullable().optional(),
+      steps: z
+        .array(
+          z.object({
+            name: z.string(),
+            status: z.string(),
+            conclusion: z.string().nullable(),
+          }),
+        )
+        .optional(),
     }),
   ),
 });
+
+export interface ServiceBaselineInput {
+  readonly baseSha: string | undefined;
+  readonly isBaseAncestorOfHead: boolean;
+  readonly affectedPackages: readonly string[];
+  readonly changedFiles: readonly string[];
+}
+
+export function evaluatePerServiceDeployTargets(options: {
+  readonly eventName: string;
+  readonly baselines: Readonly<Record<DeployServiceName, ServiceBaselineInput>>;
+}): DeployTargets {
+  const resolveService = (service: DeployServiceName): boolean => {
+    if (options.eventName === "workflow_dispatch") {
+      return true;
+    }
+    const baseline = options.baselines[service];
+    const trimmedBase = baseline.baseSha?.trim() ?? "";
+    if (
+      trimmedBase.length === 0 ||
+      trimmedBase === ZERO_SHA ||
+      !baseline.isBaseAncestorOfHead
+    ) {
+      return true;
+    }
+    return evaluateDeployTargets({
+      eventName: options.eventName,
+      baseSha: trimmedBase,
+      affectedPackages: baseline.affectedPackages,
+      changedFiles: baseline.changedFiles,
+    })[service];
+  };
+
+  return {
+    api: resolveService("api"),
+    web: resolveService("web"),
+    app: resolveService("app"),
+    docs: resolveService("docs"),
+    tasks: resolveService("tasks"),
+  };
+}
 
 export function evaluateDeployTargets(
   input: DeployChangesInput,
@@ -354,12 +404,30 @@ export function filterNewerRunsPage(
   return { newerRuns, reachedCurrentRun };
 }
 
+export interface WorkflowJobStepSummary {
+  readonly name: string;
+  readonly status: string;
+  readonly conclusion: string | null;
+}
+
 export interface WorkflowJobSummary {
   readonly name: string;
   readonly status: string;
   readonly conclusion: string | null;
   readonly run_attempt?: number | undefined;
   readonly started_at?: string | null | undefined;
+  readonly steps?: readonly WorkflowJobStepSummary[] | undefined;
+}
+
+function resolveEffectiveJobConclusion(job: WorkflowJobSummary): string | null {
+  if (job.status !== "completed" || job.conclusion !== "success") {
+    return job.conclusion;
+  }
+  const deployStep = job.steps?.find((step) => step.name.startsWith("Deploy "));
+  if (deployStep !== undefined && deployStep.conclusion !== "success") {
+    return deployStep.conclusion ?? "skipped";
+  }
+  return "success";
 }
 
 export function selectDeployJobOutcome(
@@ -377,7 +445,8 @@ export function selectDeployJobOutcome(
 
   for (const job of jobs) {
     if (job.name !== targetJobName) continue;
-    if (job.status === "completed" && job.conclusion === "success") {
+    const effectiveConclusion = resolveEffectiveJobConclusion(job);
+    if (job.status === "completed" && effectiveConclusion === "success") {
       return { status: "completed", conclusion: "success" };
     }
     const attempt = job.run_attempt ?? 1;
@@ -391,7 +460,7 @@ export function selectDeployJobOutcome(
     ) {
       latest = {
         status: job.status,
-        conclusion: job.conclusion,
+        conclusion: effectiveConclusion,
         attempt,
         startedMs: safeStartedMs,
       };
@@ -405,6 +474,88 @@ export function selectDeployJobOutcome(
 
 export function buildProductionRunsUrl(repo: string, refName: string): string {
   return `https://api.github.com/repos/${repo}/actions/workflows/production.yml/runs?branch=${encodeURIComponent(refName)}&per_page=100`;
+}
+
+async function fetchRunJobs(
+  repo: string,
+  runId: number,
+  token: string,
+): Promise<readonly WorkflowJobSummary[]> {
+  let nextUrl: string | undefined =
+    `https://api.github.com/repos/${repo}/actions/runs/${String(runId)}/jobs?filter=all&per_page=100`;
+  const runJobs: WorkflowJobSummary[] = [];
+
+  while (nextUrl !== undefined) {
+    const jobsRes = await fetchGitHubJson(nextUrl, token);
+    const jobsPayload = WorkflowJobsResponseSchema.parse(jobsRes.body);
+    runJobs.push(...jobsPayload.jobs);
+    nextUrl = parseNextLinkHeader(jobsRes.linkHeader);
+  }
+
+  return runJobs;
+}
+
+const ALL_DEPLOY_SERVICES: readonly DeployServiceName[] = [
+  "api",
+  "web",
+  "app",
+  "docs",
+  "tasks",
+];
+
+async function findLastDeployedServiceShas(options: {
+  readonly repo: string;
+  readonly token: string;
+  readonly refName: string;
+  readonly currentRunNumber: number;
+  readonly currentSha: string;
+  readonly rootDir: string;
+}): Promise<Readonly<Record<DeployServiceName, string | undefined>>> {
+  const remaining = new Set<DeployServiceName>(ALL_DEPLOY_SERVICES);
+  const found: Record<DeployServiceName, string | undefined> = {
+    api: undefined,
+    web: undefined,
+    app: undefined,
+    docs: undefined,
+    tasks: undefined,
+  };
+
+  let nextRunsUrl: string | undefined = buildProductionRunsUrl(
+    options.repo,
+    options.refName,
+  );
+
+  while (nextRunsUrl !== undefined && remaining.size > 0) {
+    const runsRes = await fetchGitHubJson(nextRunsUrl, options.token);
+    const runsPayload = WorkflowRunsResponseSchema.parse(runsRes.body);
+    const olderRuns = runsPayload.workflow_runs
+      .filter((run) => run.run_number < options.currentRunNumber)
+      .sort((a, b) => b.run_number - a.run_number);
+
+    for (const run of olderRuns) {
+      if (remaining.size === 0) break;
+      if (
+        !isCommitAncestor(run.head_sha, options.currentSha, options.rootDir)
+      ) {
+        continue;
+      }
+      const runJobs = await fetchRunJobs(options.repo, run.id, options.token);
+      for (const service of remaining) {
+        const outcome = selectDeployJobOutcome(runJobs, `deploy-${service}`);
+        if (
+          outcome?.status === "completed" &&
+          outcome.conclusion === "success"
+        ) {
+          found[service] = run.head_sha;
+          remaining.delete(service);
+        }
+      }
+    }
+
+    nextRunsUrl = parseNextLinkHeader(runsRes.linkHeader);
+  }
+
+  return found;
 }
 
 async function fetchNewerDeployRecords(options: {
@@ -432,17 +583,7 @@ async function fetchNewerDeployRecords(options: {
     );
 
     for (const run of newerRuns) {
-      let nextUrl: string | undefined =
-        `https://api.github.com/repos/${options.repo}/actions/runs/${String(run.id)}/jobs?filter=all&per_page=100`;
-      const runJobs: WorkflowJobSummary[] = [];
-
-      while (nextUrl !== undefined) {
-        const jobsRes = await fetchGitHubJson(nextUrl, options.token);
-        const jobsPayload = WorkflowJobsResponseSchema.parse(jobsRes.body);
-        runJobs.push(...jobsPayload.jobs);
-        nextUrl = parseNextLinkHeader(jobsRes.linkHeader);
-      }
-
+      const runJobs = await fetchRunJobs(options.repo, run.id, options.token);
       const outcome = selectDeployJobOutcome(runJobs, targetJobName);
       if (outcome === undefined) continue;
       const isAncestor = isCommitAncestor(
@@ -562,26 +703,101 @@ if (import.meta.main) {
   const eventName =
     readFlag(argv, "--event") ?? process.env.GITHUB_EVENT_NAME ?? "push";
   const baseSha = readFlag(argv, "--base") ?? "";
+  const currentSha =
+    readFlag(argv, "--sha") ?? process.env.GITHUB_SHA ?? "HEAD";
+  const runNumberRaw =
+    readFlag(argv, "--run-number") ?? process.env.GITHUB_RUN_NUMBER ?? "";
+  const currentRunNumber = Number.parseInt(runNumberRaw, 10);
+  const refName = readFlag(argv, "--ref") ?? "main";
+  const repo = readFlag(argv, "--repo") ?? process.env.GITHUB_REPOSITORY ?? "";
+  const token = process.env.GITHUB_TOKEN ?? "";
   const githubOutputPath = readFlag(argv, "--github-output");
 
-  const useGraph =
+  let targets: DeployTargets;
+  if (
     eventName !== "workflow_dispatch" &&
-    baseSha.trim().length > 0 &&
-    baseSha.trim() !== ZERO_SHA;
+    repo.length > 0 &&
+    token.length > 0 &&
+    Number.isFinite(currentRunNumber) &&
+    currentRunNumber > 0
+  ) {
+    const serviceBaseShas = await findLastDeployedServiceShas({
+      repo,
+      token,
+      refName,
+      currentRunNumber,
+      currentSha,
+      rootDir: ROOT,
+    });
+    const diffCache = new Map<
+      string,
+      {
+        readonly changedFiles: readonly string[];
+        readonly affectedPackages: readonly string[];
+      }
+    >();
+    const buildBaseline = (
+      service: DeployServiceName,
+    ): ServiceBaselineInput => {
+      const svcBase = serviceBaseShas[service];
+      if (svcBase === undefined) {
+        return {
+          baseSha: undefined,
+          isBaseAncestorOfHead: false,
+          affectedPackages: [],
+          changedFiles: [],
+        };
+      }
+      let cached = diffCache.get(svcBase);
+      if (cached === undefined) {
+        const changedFiles = readChangedFilesBetween(svcBase, "HEAD", ROOT);
+        const hitsRootTrigger = changedFiles.some((file) =>
+          ROOT_DEPLOY_ALL_FILES.has(file.replaceAll("\\", "/")),
+        );
+        const affectedPackages = hitsRootTrigger
+          ? []
+          : readTurboAffected(svcBase, "HEAD", ROOT);
+        cached = { changedFiles, affectedPackages };
+        diffCache.set(svcBase, cached);
+      }
+      return {
+        baseSha: svcBase,
+        isBaseAncestorOfHead: true,
+        affectedPackages: cached.affectedPackages,
+        changedFiles: cached.changedFiles,
+      };
+    };
 
-  const changedFiles = useGraph
-    ? readChangedFilesBetween(baseSha, "HEAD", ROOT)
-    : [];
-  const affectedPackages = useGraph
-    ? readTurboAffected(baseSha, "HEAD", ROOT)
-    : [];
+    targets = evaluatePerServiceDeployTargets({
+      eventName,
+      baselines: {
+        api: buildBaseline("api"),
+        web: buildBaseline("web"),
+        app: buildBaseline("app"),
+        docs: buildBaseline("docs"),
+        tasks: buildBaseline("tasks"),
+      },
+    });
+  } else {
+    const useGraph =
+      eventName !== "workflow_dispatch" &&
+      baseSha.trim().length > 0 &&
+      baseSha.trim() !== ZERO_SHA;
 
-  const targets = evaluateDeployTargets({
-    eventName,
-    baseSha,
-    affectedPackages,
-    changedFiles,
-  });
+    const changedFiles = useGraph
+      ? readChangedFilesBetween(baseSha, "HEAD", ROOT)
+      : [];
+    const affectedPackages = useGraph
+      ? readTurboAffected(baseSha, "HEAD", ROOT)
+      : [];
+
+    targets = evaluateDeployTargets({
+      eventName,
+      baseSha,
+      affectedPackages,
+      changedFiles,
+    });
+  }
 
   process.stdout.write(`${JSON.stringify(targets, null, 2)}\n`);
 
