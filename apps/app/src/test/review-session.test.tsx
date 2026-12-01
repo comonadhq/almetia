@@ -1397,4 +1397,128 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
     });
     expect(screen.queryByDisplayValue("My Preserved Reflection")).toBeNull();
   });
+
+  test("preserves the Reflect save lock across mode switches and completes cleanly without duplicate notes.create calls", async () => {
+    const user = userEvent.setup();
+    let resolveNoteCreate: (() => void) | null = null;
+    let noteCreateCalls = 0;
+
+    globalThis.fetch = (async (
+      input: RequestInfo | URL,
+      init?: RequestInit,
+    ): Promise<Response> => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      if (url.includes("/trpc/space.me")) {
+        return trpcOk({
+          id: SPACE_A,
+          ownerId: OWNER_A,
+          name: "Pilot Space",
+          inboxSlug: "0123456789",
+          plan: "pro",
+          createdAt: "2026-11-01T00:00:00.000Z",
+        });
+      }
+      if (url.includes("/trpc/review.daily")) {
+        return trpcOk(makePlan());
+      }
+      if (url.includes("/trpc/review.recordEvents")) {
+        const parsed = readTrpcInput(url, init) as {
+          events: readonly { clientEventId: string }[];
+        };
+        return trpcOk({
+          outcomes: parsed.events.map((ev) => ({
+            clientEventId: ev.clientEventId,
+            status: "recorded",
+            eventId: "88888888-8888-4888-8888-888888888897",
+          })),
+        });
+      }
+      if (url.includes("/trpc/notes.create")) {
+        const parsed = readTrpcInput(url, init) as {
+          title: string;
+          slug: string;
+          bodyMarkdown: string;
+        };
+        noteCreateCalls += 1;
+        return new Promise<Response>((resolve) => {
+          resolveNoteCreate = () =>
+            resolve(
+              trpcOk({
+                note: {
+                  id: "99999999-9999-4999-8999-999999999997",
+                  spaceId: SPACE_A,
+                  title: parsed.title,
+                  slug: parsed.slug,
+                  bodyMarkdown: parsed.bodyMarkdown,
+                  syncSeq: 1,
+                  syncXid: 1,
+                  createdAt: "2026-12-01T12:00:00.000Z",
+                  updatedAt: "2026-12-01T12:00:00.000Z",
+                },
+                outgoingLinks: [],
+                backlinks: [],
+              }),
+            );
+        });
+      }
+      if (url.includes("/trpc/projects.list")) {
+        return trpcOk({ projects: [] });
+      }
+      if (url.includes("/trpc/highlights.list")) {
+        return trpcOk({ highlights: [] });
+      }
+      if (url.includes("/trpc/notes.list")) {
+        return trpcOk({ notes: [] });
+      }
+      if (url.includes("/trpc/documents.list")) {
+        return trpcOk({ documents: [] });
+      }
+      return trpcOk({});
+    }) as typeof fetch;
+
+    const { default: DailyRecallPage } =
+      await import("@/app/(portal)/recall/page");
+    render(<DailyRecallPage />);
+
+    await screen.findByText("Spaced retrieval builds durable memory traces.");
+    await user.click(screen.getByRole("tab", { name: /Reflect/i }));
+    const answerBox = await screen.findByRole("textbox", {
+      name: "Reflection answer",
+    });
+    await user.type(answerBox, "In-flight reflection save.");
+    await user.click(
+      screen.getByRole("button", { name: "Save Reflection Note" }),
+    );
+
+    await waitFor(() => {
+      expect(resolveNoteCreate).not.toBeNull();
+    });
+    expect(noteCreateCalls).toBe(1);
+
+    await user.click(screen.getByRole("tab", { name: /Recall/i }));
+    await screen.findByRole("button", { name: /Reveal Answer/i });
+
+    await user.click(screen.getByRole("tab", { name: /Reflect/i }));
+    const savingButton = (await screen.findByRole("button", {
+      name: /Saving/i,
+    })) as HTMLButtonElement;
+    expect(savingButton.disabled).toBe(true);
+    await user.click(savingButton);
+    expect(noteCreateCalls).toBe(1);
+
+    await user.click(screen.getByRole("tab", { name: /Recall/i }));
+    await act(async () => {
+      resolveNoteCreate?.();
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+
+    await user.click(screen.getByRole("tab", { name: /Reflect/i }));
+    await screen.findByText(/Session complete · 1 reviewed/i);
+    expect(noteCreateCalls).toBe(1);
+  });
 });

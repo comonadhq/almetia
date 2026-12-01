@@ -323,6 +323,11 @@ export function ReflectCard({
   existingSlugs,
   startedAtMs,
   initialDraft,
+  saving: controlledSaving,
+  externalErrorMessage,
+  onTryStartSave,
+  onFinishSave,
+  onErrorChange,
   onDraftChange,
   onSaved,
   onSkip,
@@ -335,6 +340,11 @@ export function ReflectCard({
   readonly existingSlugs: ReadonlySet<string>;
   readonly startedAtMs: number;
   readonly initialDraft?: ReflectCardDraft | undefined;
+  readonly saving?: boolean | undefined;
+  readonly externalErrorMessage?: string | null | undefined;
+  readonly onTryStartSave?: (() => boolean) | undefined;
+  readonly onFinishSave?: (() => void) | undefined;
+  readonly onErrorChange?: ((message: string | null) => void) | undefined;
   readonly onDraftChange?: ((draft: ReflectCardDraft) => void) | undefined;
   readonly onSaved: (saved: SavedReflectNote) => void;
   readonly onSkip: () => void;
@@ -350,12 +360,28 @@ export function ReflectCard({
   const [mentionRelation, setMentionRelation] = useState<UserKnowledgeRelation>(
     initialDraft?.mentionRelation ?? "supports",
   );
-  const [saving, setSaving] = useState(false);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [localSaving, setLocalSaving] = useState(false);
+  const [localErrorMessage, setLocalErrorMessage] = useState<string | null>(
+    null,
+  );
   const pendingEventRef = useRef<ReflectReviewEventInput | null>(
     initialDraft?.pendingEvent ?? null,
   );
   const eventRecordedRef = useRef(initialDraft?.eventRecorded ?? false);
+
+  const isSaving = controlledSaving ?? localSaving;
+  const errorMessage =
+    externalErrorMessage !== undefined
+      ? externalErrorMessage
+      : localErrorMessage;
+
+  function setError(message: string | null): void {
+    if (onErrorChange !== undefined) {
+      onErrorChange(message);
+    } else {
+      setLocalErrorMessage(message);
+    }
+  }
 
   function notifyDraft(next: Partial<ReflectCardDraft>): void {
     onDraftChange?.({
@@ -416,13 +442,22 @@ export function ReflectCard({
 
   async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (spaceId === null) {
-      setErrorMessage("Active Space is not loaded yet.");
+    if (isSaving) {
       return;
     }
+    if (spaceId === null) {
+      setError("Active Space is not loaded yet.");
+      return;
+    }
+    if (onTryStartSave !== undefined) {
+      if (!onTryStartSave()) {
+        return;
+      }
+    } else {
+      setLocalSaving(true);
+    }
     const storeGeneration = getOfflineStoreGeneration();
-    setSaving(true);
-    setErrorMessage(null);
+    setError(null);
     try {
       const durationMs = Math.max(
         0,
@@ -473,11 +508,15 @@ export function ReflectCard({
         pendingEventRef.current = null;
         notifyDraft({ pendingEvent: null });
       }
-      setErrorMessage(
+      setError(
         err instanceof Error ? err.message : "Could not save Reflect Note.",
       );
     } finally {
-      setSaving(false);
+      if (onFinishSave !== undefined) {
+        onFinishSave();
+      } else {
+        setLocalSaving(false);
+      }
     }
   }
 
@@ -620,7 +659,7 @@ export function ReflectCard({
                 type="button"
                 variant="ghost"
                 size="sm"
-                disabled={saving}
+                disabled={isSaving}
                 onClick={onSkip}
               >
                 <SkipForward className="size-3.5" aria-hidden="true" />
@@ -629,10 +668,10 @@ export function ReflectCard({
               <Button
                 type="submit"
                 variant="evergreen"
-                disabled={saving || spaceId === null}
+                disabled={isSaving || spaceId === null}
               >
                 <Save className="size-4" aria-hidden="true" />
-                <span>{saving ? "Saving..." : "Save Reflection Note"}</span>
+                <span>{isSaving ? "Saving..." : "Save Reflection Note"}</span>
               </Button>
             </div>
           </div>

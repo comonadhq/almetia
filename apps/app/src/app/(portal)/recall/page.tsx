@@ -291,6 +291,12 @@ function DailyReviewWorkspace() {
   const [reflectDrafts, setReflectDrafts] = useState<
     Readonly<Record<string, ReflectCardDraft>>
   >({});
+  const [savingReflectKeys, setSavingReflectKeys] = useState<
+    ReadonlySet<string>
+  >(() => new Set<string>());
+  const [reflectErrors, setReflectErrors] = useState<
+    Readonly<Record<string, string>>
+  >({});
   const [loading, setLoading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [flushing, setFlushing] = useState(false);
@@ -300,6 +306,7 @@ function DailyReviewWorkspace() {
   );
   const loadSeqRef = useRef(0);
   const draftOwnerScopeRef = useRef<string | null>(null);
+  const savingReflectKeysRef = useRef<Set<string>>(new Set<string>());
 
   const activeProjectId =
     selectedProjectId === ALL_PROJECTS_VALUE ? undefined : selectedProjectId;
@@ -422,6 +429,9 @@ function DailyReviewWorkspace() {
           draftOwnerScopeRef.current !== null &&
           draftOwnerScopeRef.current !== nextDraftOwnerScope
         ) {
+          savingReflectKeysRef.current.clear();
+          setSavingReflectKeys(new Set<string>());
+          setReflectErrors({});
           setReflectDrafts({});
         }
         draftOwnerScopeRef.current = nextDraftOwnerScope;
@@ -551,6 +561,7 @@ function DailyReviewWorkspace() {
   const onAuthInvalidated = useEffectEvent(() => {
     loadSeqRef.current += 1;
     draftOwnerScopeRef.current = null;
+    savingReflectKeysRef.current.clear();
     setSpaceId(null);
     setOwnerId(null);
     setProjects([]);
@@ -560,6 +571,8 @@ function DailyReviewWorkspace() {
     setQueuedReviewCount(0);
     setQueuedNoteCount(0);
     setFailedReviewEvents([]);
+    setSavingReflectKeys(new Set<string>());
+    setReflectErrors({});
     setReflectDrafts({});
     setLoadError(null);
     setLoading(false);
@@ -858,10 +871,43 @@ function DailyReviewWorkspace() {
     });
   }, []);
 
+  const setReflectError = useCallback(
+    (itemKey: string, message: string | null) => {
+      setReflectErrors((prev) => {
+        if (message === null) {
+          if (!(itemKey in prev)) {
+            return prev;
+          }
+          const next = { ...prev };
+          delete next[itemKey];
+          return next;
+        }
+        return { ...prev, [itemKey]: message };
+      });
+    },
+    [],
+  );
+
+  const tryStartReflectSave = useCallback((itemKey: string): boolean => {
+    if (savingReflectKeysRef.current.has(itemKey)) {
+      return false;
+    }
+    savingReflectKeysRef.current.add(itemKey);
+    setSavingReflectKeys(new Set(savingReflectKeysRef.current));
+    return true;
+  }, []);
+
+  const finishReflectSave = useCallback((itemKey: string) => {
+    if (!savingReflectKeysRef.current.delete(itemKey)) {
+      return;
+    }
+    setSavingReflectKeys(new Set(savingReflectKeysRef.current));
+  }, []);
+
   const handleReflectSaved = useCallback(
-    (saved: SavedReflectNote) => {
-      if (current === null || current.kind !== "reflect") return;
-      clearReflectDraft(current.key);
+    (itemKey: string, saved: SavedReflectNote) => {
+      clearReflectDraft(itemKey);
+      setReflectError(itemKey, null);
       if (saved.mode === "offline") {
         setOfflineMode(true);
         if (spaceId !== null) {
@@ -879,11 +925,11 @@ function DailyReviewWorkspace() {
       }
       dispatch({
         type: "complete_current",
-        key: current.key,
+        key: itemKey,
         event: saved.event,
       });
     },
-    [clearReflectDraft, current, refreshQueuedCounts, spaceId],
+    [clearReflectDraft, refreshQueuedCounts, setReflectError, spaceId],
   );
 
   const onShortcutKeyDown = useEffectEvent((event: KeyboardEvent) => {
@@ -1125,13 +1171,22 @@ function DailyReviewWorkspace() {
           existingSlugs={existingSlugs}
           startedAtMs={session.itemStartedAtMs}
           initialDraft={reflectDrafts[current.key]}
+          saving={savingReflectKeys.has(current.key)}
+          externalErrorMessage={reflectErrors[current.key] ?? null}
+          onTryStartSave={() => tryStartReflectSave(current.key)}
+          onFinishSave={() => finishReflectSave(current.key)}
+          onErrorChange={(message) => setReflectError(current.key, message)}
           onDraftChange={(draft) => {
             const key = current.key;
             setReflectDrafts((prev) => ({ ...prev, [key]: draft }));
           }}
-          onSaved={handleReflectSaved}
+          onSaved={(saved) => handleReflectSaved(current.key, saved)}
           onSkip={() => {
+            if (savingReflectKeysRef.current.has(current.key)) {
+              return;
+            }
             clearReflectDraft(current.key);
+            setReflectError(current.key, null);
             dispatch({ type: "skip_current", key: current.key });
           }}
         />
