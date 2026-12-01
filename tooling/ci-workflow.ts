@@ -1,4 +1,5 @@
 import { readdirSync, readFileSync } from "node:fs";
+import { availableParallelism } from "node:os";
 import { join, resolve } from "node:path";
 import { z } from "zod";
 
@@ -76,6 +77,29 @@ export function buildTurboFilterArgs(
   return packages.map((pkg) => `--filter=${pkg}`);
 }
 
+export function resolveTurboTestConcurrency(
+  cpuCount: number = availableParallelism(),
+): number {
+  return Math.max(1, Math.floor(cpuCount));
+}
+
+export function buildTurboTestArgs(
+  packages: readonly string[],
+  concurrency: number = resolveTurboTestConcurrency(),
+): readonly string[] {
+  return [
+    "bunx",
+    "--no-install",
+    "turbo",
+    "run",
+    "test",
+    "--only",
+    "--continue",
+    `--concurrency=${String(Math.max(1, Math.floor(concurrency)))}`,
+    ...buildTurboFilterArgs(packages),
+  ];
+}
+
 const LOCAL_DEMO_SUPABASE_URL = "http://127.0.0.1:54921";
 const LOCAL_DEMO_SUPABASE_ANON_KEY =
   "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZS1kZW1vIiwicm9sZSI6ImFub24iLCJleHAiOjE5ODM4MTI5OTZ9.CRXP1A7WOeoJeXxjNni43kdQwgnWNReilDMblYTn_I0";
@@ -134,16 +158,7 @@ if (import.meta.main) {
       process.exit(await proc.exited);
     }
     case "run-unit": {
-      const args = [
-        "bunx",
-        "--no-install",
-        "turbo",
-        "run",
-        "test",
-        "--only",
-        "--continue",
-        ...buildTurboFilterArgs(partition.unit),
-      ];
+      const args = [...buildTurboTestArgs(partition.unit)];
       const proc = Bun.spawn(args, {
         cwd: ROOT,
         stdio: ["inherit", "inherit", "inherit"],
@@ -151,16 +166,7 @@ if (import.meta.main) {
       process.exit(await proc.exited);
     }
     case "run-db": {
-      const args = [
-        "bunx",
-        "--no-install",
-        "turbo",
-        "run",
-        "test",
-        "--only",
-        "--continue",
-        ...buildTurboFilterArgs(partition.db),
-      ];
+      const args = [...buildTurboTestArgs(partition.db)];
       const proc = Bun.spawn(args, {
         cwd: ROOT,
         stdio: ["inherit", "inherit", "inherit"],
