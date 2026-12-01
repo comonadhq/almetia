@@ -402,4 +402,60 @@ describe("Web offline review store [control:b14-offline-store]", () => {
     expect(foreignOwnerAuthorized).toBe(false);
     expect(await readOfflineStoreSpaceId()).toBeNull();
   });
+
+  test("prunes cached daily reviews for each applied sync batch before deleting queued events when a later batch fails", async () => {
+    await ensureOfflineSpace(SPACE_A, OWNER_A);
+    await cacheDailyReviewPlan({
+      spaceId: SPACE_A,
+      plan: makeSamplePlan(),
+    });
+    await enqueueOfflineReviewEvent({
+      spaceId: SPACE_A,
+      event: {
+        mode: "recall",
+        clientEventId: makeUuid(300),
+        cardId: CARD_ID,
+        rating: 3,
+        reviewedAt: "2026-12-01T10:00:00.000Z",
+      },
+    });
+    for (let i = 1; i <= SYNC_PUSH_MAX_BATCH_SIZE + 4; i += 1) {
+      await enqueueOfflineReviewEvent({
+        spaceId: SPACE_A,
+        event: {
+          mode: "rediscover",
+          clientEventId: makeUuid(300 + i),
+          subject: { kind: "highlight", highlightId: HIGHLIGHT_ID },
+          reviewedAt: `2026-12-01T11:${String(Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}.000Z`,
+        },
+      });
+    }
+
+    let batchCalls = 0;
+    await expect(
+      flushOfflineReviewQueue({
+        spaceId: SPACE_A,
+        pushSyncOps: async (ops) => {
+          batchCalls += 1;
+          if (batchCalls === 2) {
+            throw new TypeError("Failed to fetch");
+          }
+          return {
+            results: ops.map((op) => ({
+              clientOpId: op.clientOpId,
+              status: "applied" as const,
+            })),
+          };
+        },
+      }),
+    ).rejects.toThrow("Failed to fetch");
+
+    const cachedAfterPartialFlush = await readCachedDailyReviewPlan({
+      spaceId: SPACE_A,
+    });
+    expect(cachedAfterPartialFlush?.plan.recall).toEqual([]);
+    expect(cachedAfterPartialFlush?.plan.totalDueRecall).toBe(0);
+    expect(cachedAfterPartialFlush?.plan.rediscover).toEqual([]);
+    expect(await listOfflineReviewEvents(SPACE_A)).toHaveLength(5);
+  });
 });

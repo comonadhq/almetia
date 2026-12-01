@@ -868,6 +868,42 @@ export function createOfflineStore(options?: {
     );
   }
 
+  async function pruneCachedDailyReviewsUnlocked(params: {
+    readonly spaceId: string;
+    readonly events: readonly ReviewEventInput[];
+    readonly expectedGeneration?: number | undefined;
+  }): Promise<void> {
+    if (
+      params.events.length === 0 ||
+      isGenerationStale(params.expectedGeneration)
+    ) {
+      return;
+    }
+    const activeSpaceId = await backend.getMeta(ACTIVE_SPACE_KEY);
+    if (
+      activeSpaceId !== params.spaceId ||
+      isGenerationStale(params.expectedGeneration)
+    ) {
+      return;
+    }
+    const all = await backend.getAllReviewCaches();
+    for (const entry of all) {
+      if (isGenerationStale(params.expectedGeneration)) {
+        return;
+      }
+      if (entry.spaceId !== params.spaceId) {
+        continue;
+      }
+      const nextPlan = pruneDailyReviewPlan(entry.plan, params.events);
+      if (nextPlan !== entry.plan) {
+        await backend.putReviewCache({
+          ...entry,
+          plan: nextPlan,
+        });
+      }
+    }
+  }
+
   function pruneCachedDailyReviews(params: {
     readonly spaceId: string;
     readonly events: readonly ReviewEventInput[];
@@ -879,34 +915,7 @@ export function createOfflineStore(options?: {
     ) {
       return Promise.resolve();
     }
-    return enqueueMutation(async () => {
-      if (isGenerationStale(params.expectedGeneration)) {
-        return;
-      }
-      const activeSpaceId = await backend.getMeta(ACTIVE_SPACE_KEY);
-      if (
-        activeSpaceId !== params.spaceId ||
-        isGenerationStale(params.expectedGeneration)
-      ) {
-        return;
-      }
-      const all = await backend.getAllReviewCaches();
-      for (const entry of all) {
-        if (isGenerationStale(params.expectedGeneration)) {
-          return;
-        }
-        if (entry.spaceId !== params.spaceId) {
-          continue;
-        }
-        const nextPlan = pruneDailyReviewPlan(entry.plan, params.events);
-        if (nextPlan !== entry.plan) {
-          await backend.putReviewCache({
-            ...entry,
-            plan: nextPlan,
-          });
-        }
-      }
-    });
+    return enqueueMutation(() => pruneCachedDailyReviewsUnlocked(params));
   }
 
   async function flushReviewEventsInternal(params: {
@@ -945,7 +954,6 @@ export function createOfflineStore(options?: {
     let conflictCount = 0;
     let errorCount = 0;
     const appliedEventIds: string[] = [];
-    const appliedEvents: ReviewEventInput[] = [];
 
     for (
       let offset = 0;
@@ -975,6 +983,20 @@ export function createOfflineStore(options?: {
         ) {
           return false;
         }
+        const batchAppliedEvents: ReviewEventInput[] = [];
+        for (const entry of batch) {
+          const result = resultsByOpId.get(entry.clientEventId);
+          if (result?.status === "applied") {
+            batchAppliedEvents.push(entry.event);
+          }
+        }
+        if (batchAppliedEvents.length > 0) {
+          await pruneCachedDailyReviewsUnlocked({
+            spaceId: params.spaceId,
+            events: batchAppliedEvents,
+            expectedGeneration: startGeneration,
+          });
+        }
         for (const entry of batch) {
           if (generation !== startGeneration) {
             return false;
@@ -987,7 +1009,6 @@ export function createOfflineStore(options?: {
             case "applied":
               await backend.deleteReviewEvent(entry.clientEventId);
               appliedEventIds.push(entry.clientEventId);
-              appliedEvents.push(entry.event);
               flushedCount += 1;
               break;
             case "conflict":
@@ -1020,18 +1041,6 @@ export function createOfflineStore(options?: {
       if (!continued) {
         break;
       }
-    }
-
-    if (
-      appliedEvents.length > 0 &&
-      generation === startGeneration &&
-      (await backend.getMeta(ACTIVE_SPACE_KEY)) === params.spaceId
-    ) {
-      await pruneCachedDailyReviews({
-        spaceId: params.spaceId,
-        events: appliedEvents,
-        expectedGeneration: startGeneration,
-      });
     }
 
     return {
