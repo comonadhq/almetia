@@ -51,6 +51,7 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate {
   private var surfaceBackgroundColor: UIColor = .clear
   private var initialProgress: Double = 0.0
   private var pendingInitialProgressRestore: Bool = false
+  private var lastScrollRequestId: Int = -1
   private var lastReportedProgress: Double = -1.0
   private var isRenderingText: Bool = false
 
@@ -70,6 +71,7 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate {
     if plainText == value { return }
     plainText = value
     pendingInitialProgressRestore = true
+    lastScrollRequestId = -1
     lastReportedProgress = initialProgress
     renderAttributedText(resetScroll: true)
     applyPendingInitialProgressIfReady()
@@ -136,10 +138,17 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate {
     renderAttributedText(resetScroll: false)
   }
 
-  func setScrollToOffset(_ offset: Int?) {
-    guard let offset = offset else { return }
+  func setScrollRequest(_ raw: [String: Any]?) {
+    guard
+      let raw = raw,
+      let offset = Self.intValue(raw["offset"]),
+      let requestId = Self.intValue(raw["requestId"])
+    else { return }
+    if requestId == lastScrollRequestId { return }
+    lastScrollRequestId = requestId
     let utf16Length = (plainText as NSString).length
     guard utf16Length > 0 else { return }
+    pendingInitialProgressRestore = false
     let safeOffset = max(0, min(offset, utf16Length - 1))
     let range = NSRange(location: safeOffset, length: 1)
     textView.scrollRangeToVisible(range)

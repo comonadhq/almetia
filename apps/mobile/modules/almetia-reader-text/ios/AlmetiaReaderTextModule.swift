@@ -54,8 +54,8 @@ public final class AlmetiaReaderTextModule: Module {
         view.setMatches(value)
       }
 
-      Prop("scrollToOffset") { (view: AlmetiaReaderTextView, value: Int?) in
-        view.setScrollToOffset(value)
+      Prop("scrollRequest") { (view: AlmetiaReaderTextView, value: [String: Any]?) in
+        view.setScrollRequest(value)
       }
 
       Prop("initialProgress") { (view: AlmetiaReaderTextView, value: Double?) in

@@ -47,6 +47,10 @@ import {
   queueOfflineDocumentTriage,
   queueReadingProgress,
 } from "@/lib/mobile-sync";
+import {
+  createScrollJumpRequest,
+  type ScrollJumpRequest,
+} from "@/lib/reader-anchors";
 import type {
   NativeReaderHighlightSpanProp,
   NativeSelectionPayload,
@@ -81,7 +85,9 @@ export default function MobileDocumentReaderScreen() {
   const [showHighlights, setShowHighlights] = useState(false);
   const [findQuery, setFindQuery] = useState("");
   const [activeMatchIndex, setActiveMatchIndex] = useState(0);
-  const [scrollToOffset, setScrollToOffset] = useState<number | null>(null);
+  const [scrollRequest, setScrollRequest] = useState<ScrollJumpRequest | null>(
+    null,
+  );
   const [selection, setSelection] = useState<NativeSelectionPayload | null>(
     null,
   );
@@ -402,6 +408,10 @@ export default function MobileDocumentReaderScreen() {
     [documentId],
   );
 
+  const jumpToOffset = useCallback((offset: number) => {
+    setScrollRequest((prev) => createScrollJumpRequest(prev, offset));
+  }, []);
+
   const handleStepMatch = useCallback(
     (delta: number) => {
       if (matches.length === 0) return;
@@ -410,10 +420,10 @@ export default function MobileDocumentReaderScreen() {
       setActiveMatchIndex(nextIdx);
       const target = matches[nextIdx];
       if (target !== undefined) {
-        setScrollToOffset(target.startOffset);
+        jumpToOffset(target.startOffset);
       }
     },
-    [activeMatchIndex, matches],
+    [activeMatchIndex, jumpToOffset, matches],
   );
 
   const downloadMeta = describeDownloadState(view.downloadState);
@@ -620,7 +630,7 @@ export default function MobileDocumentReaderScreen() {
                 nextQuery,
               )[0];
               if (first !== undefined) {
-                setScrollToOffset(first.startOffset);
+                jumpToOffset(first.startOffset);
               }
             }
           }}
@@ -638,7 +648,7 @@ export default function MobileDocumentReaderScreen() {
           items={resolvedHighlights.items}
           palette={palette}
           onSelectHighlight={(offset) => {
-            setScrollToOffset(offset);
+            jumpToOffset(offset);
             setShowHighlights(false);
           }}
           onClose={() => setShowHighlights(false)}
@@ -655,7 +665,7 @@ export default function MobileDocumentReaderScreen() {
             endOffset: match.endOffset,
             active: idx === activeMatchIndex % Math.max(1, matches.length),
           }))}
-          scrollToOffset={scrollToOffset}
+          scrollRequest={scrollRequest}
           initialProgress={initialProgress}
           preferences={preferences}
           palette={palette}

@@ -344,3 +344,18 @@ export function evaluateSelectionSubstrates(
       "UITextView NSRange indexes UTF-16 directly over projection.plainText with zero DOM remapping, native iOS Highlight editMenu support, and zero WKWebView process overhead.",
   };
 }
+
+export interface ScrollJumpRequest {
+  readonly offset: number;
+  readonly requestId: number;
+}
+
+export function createScrollJumpRequest(
+  previous: ScrollJumpRequest | null,
+  offset: number,
+): ScrollJumpRequest {
+  return {
+    offset: Math.max(0, Math.floor(offset)),
+    requestId: (previous?.requestId ?? 0) + 1,
+  };
+}

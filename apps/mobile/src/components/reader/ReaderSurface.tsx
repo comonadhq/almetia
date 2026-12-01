@@ -5,6 +5,7 @@ import {
   getNativeReaderTextView,
   type NativeReaderHighlightSpanProp,
   type NativeReaderMatchSpanProp,
+  type NativeScrollJumpRequest,
   type NativeSelectionPayload,
 } from "../../../modules/almetia-reader-text/src";
 import type { GeistMobilePalette, ReaderPreferences } from "./geist-theme";
@@ -14,7 +15,7 @@ export interface ReaderSurfaceProps {
   readonly blocks: readonly ReaderBlock[];
   readonly highlights: readonly NativeReaderHighlightSpanProp[];
   readonly matches: readonly NativeReaderMatchSpanProp[];
-  readonly scrollToOffset: number | null;
+  readonly scrollRequest: NativeScrollJumpRequest | null;
   readonly initialProgress: number;
   readonly preferences: ReaderPreferences;
   readonly palette: GeistMobilePalette;
@@ -29,7 +30,7 @@ export function ReaderSurface(props: ReaderSurfaceProps) {
     blocks,
     highlights,
     matches,
-    scrollToOffset,
+    scrollRequest,
     initialProgress,
     preferences,
     palette,
@@ -64,7 +65,7 @@ export function ReaderSurface(props: ReaderSurfaceProps) {
         }))}
         highlights={highlights}
         matches={matches}
-        scrollToOffset={scrollToOffset}
+        scrollRequest={scrollRequest}
         initialProgress={initialProgress}
         fontSize={preferences.fontSize}
         lineHeightMultiple={preferences.lineHeightMultiple}

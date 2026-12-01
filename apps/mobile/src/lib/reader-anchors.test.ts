@@ -5,6 +5,7 @@ import {
 } from "@almetia/schemas";
 import {
   buildSelectionSpikeProbes,
+  createScrollJumpRequest,
   createSelectionSpikeDocument,
   evaluateSelectionSubstrates,
   mapNativeSelection,
@@ -107,5 +108,16 @@ describe("@almetia/mobile reader-anchors selection spike and UTF-16 parity", () 
       endBlockOffset: 2,
     });
     expect(badWebBlock).toEqual({ ok: false, error: "invalid_range" });
+  });
+
+  test("assigns a distinct monotonically increasing requestId for repeated scroll jumps to the same offset", () => {
+    const first = createScrollJumpRequest(null, 42);
+    const second = createScrollJumpRequest(first, 42);
+    const third = createScrollJumpRequest(second, 128);
+
+    expect(first).toEqual({ offset: 42, requestId: 1 });
+    expect(second).toEqual({ offset: 42, requestId: 2 });
+    expect(third).toEqual({ offset: 128, requestId: 3 });
+    expect(second.requestId).toBeGreaterThan(first.requestId);
   });
 });

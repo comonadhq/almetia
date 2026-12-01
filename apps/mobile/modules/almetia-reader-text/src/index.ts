@@ -32,12 +32,17 @@ export interface NativeScrollProgressPayload {
   readonly progress: number;
 }
 
+export interface NativeScrollJumpRequest {
+  readonly offset: number;
+  readonly requestId: number;
+}
+
 export interface AlmetiaReaderTextViewProps {
   readonly plainText: string;
   readonly blocks?: readonly NativeReaderBlockProp[] | undefined;
   readonly highlights?: readonly NativeReaderHighlightSpanProp[] | undefined;
   readonly matches?: readonly NativeReaderMatchSpanProp[] | undefined;
-  readonly scrollToOffset?: number | null | undefined;
+  readonly scrollRequest?: NativeScrollJumpRequest | null | undefined;
   readonly initialProgress?: number | undefined;
   readonly fontSize?: number | undefined;
   readonly lineHeightMultiple?: number | undefined;
