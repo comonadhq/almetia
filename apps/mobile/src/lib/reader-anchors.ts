@@ -362,6 +362,10 @@ export function createScrollJumpRequest(
 
 export interface ReadingProgressDebouncer {
   readonly schedule: (progress: number) => void;
+  readonly scheduleIfChanged: (
+    nextProgress: number,
+    lastCommittedProgress: number,
+  ) => void;
   readonly flush: () => boolean;
   readonly cancel: () => void;
 }
@@ -404,22 +408,38 @@ export function createReadingProgressDebouncer(options: {
     return true;
   };
 
+  const schedule = (progress: number): void => {
+    pendingProgress = Math.max(0, Math.min(1, progress));
+    clearActiveTimer();
+    cancelActiveTimer = scheduleTimer(() => {
+      cancelActiveTimer = null;
+      if (pendingProgress === null) return;
+      const next = pendingProgress;
+      pendingProgress = null;
+      options.onCommit(next);
+    }, options.delayMs);
+  };
+
+  const cancel = (): void => {
+    clearActiveTimer();
+    pendingProgress = null;
+  };
+
   return {
-    schedule(progress: number) {
-      pendingProgress = Math.max(0, Math.min(1, progress));
-      clearActiveTimer();
-      cancelActiveTimer = scheduleTimer(() => {
-        cancelActiveTimer = null;
-        if (pendingProgress === null) return;
-        const next = pendingProgress;
-        pendingProgress = null;
-        options.onCommit(next);
-      }, options.delayMs);
+    schedule,
+    scheduleIfChanged(nextProgress: number, lastCommittedProgress: number) {
+      const clamped = Math.max(0, Math.min(1, nextProgress));
+      if (
+        lastCommittedProgress >= 0 &&
+        Math.abs(clamped - lastCommittedProgress) < 0.03 &&
+        clamped < 0.99
+      ) {
+        cancel();
+        return;
+      }
+      schedule(clamped);
     },
     flush,
-    cancel() {
-      clearActiveTimer();
-      pendingProgress = null;
-    },
+    cancel,
   };
 }

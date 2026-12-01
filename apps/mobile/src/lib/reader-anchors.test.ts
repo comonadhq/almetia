@@ -158,5 +158,14 @@ describe("@almetia/mobile reader-anchors selection spike and UTF-16 parity", () 
     debouncer.cancel();
     expect(debouncer.flush()).toBe(false);
     expect(committed).toEqual([0.94]);
+
+    debouncer.scheduleIfChanged(0.6, 0.2);
+    debouncer.scheduleIfChanged(0.21, 0.2);
+    expect(debouncer.flush()).toBe(false);
+    expect(committed).toEqual([0.94]);
+
+    debouncer.scheduleIfChanged(0.995, 0.97);
+    expect(debouncer.flush()).toBe(true);
+    expect(committed).toEqual([0.94, 0.995]);
   });
 });

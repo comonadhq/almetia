@@ -381,14 +381,10 @@ export default function MobileDocumentReaderScreen() {
       if (documentId === null || !view.authorized) return;
       const clamped = Math.max(0, Math.min(1, nextProgress));
       setProgressValue(clamped);
-      if (
-        lastQueuedProgressRef.current >= 0 &&
-        Math.abs(clamped - lastQueuedProgressRef.current) < 0.03 &&
-        clamped < 0.99
-      ) {
-        return;
-      }
-      progressDebouncerRef.current?.schedule(clamped);
+      progressDebouncerRef.current?.scheduleIfChanged(
+        clamped,
+        lastQueuedProgressRef.current,
+      );
     },
     [documentId, view.authorized],
   );
