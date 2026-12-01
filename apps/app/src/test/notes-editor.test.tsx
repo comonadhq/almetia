@@ -945,4 +945,141 @@ describe("Web Evergreen Notes editor and offline store [control:notes-offline-dr
       expect(drafts[0]?.status).toBe("queued");
     });
   });
+
+  test("adopts synced Note identity when keeping a dirty /notes composer open after flushing a new offline draft", async () => {
+    const createdNoteId = "88888888-8888-4888-8888-888888888888";
+    const createdCalls: unknown[] = [];
+    const updatedCalls: unknown[] = [];
+
+    installFetchMock((url, init) => {
+      if (url.includes("/trpc/space.me")) {
+        return trpcOk(makeSpaceResponse(SPACE_A));
+      }
+      if (url.includes("/trpc/notes.list")) {
+        return trpcOk({ notes: [] });
+      }
+      if (url.includes("/trpc/documents.list")) {
+        return trpcOk({ documents: [] });
+      }
+      if (url.includes("/trpc/highlights.list")) {
+        return trpcOk({ highlights: [] });
+      }
+      if (url.includes("/trpc/sync.push")) {
+        const input = readTrpcInput(url, init);
+        const ops =
+          typeof input === "object" &&
+          input !== null &&
+          "ops" in input &&
+          Array.isArray(input.ops)
+            ? input.ops
+            : [];
+        return trpcOk({
+          results: ops.map((op) => ({
+            clientOpId:
+              typeof op === "object" &&
+              op !== null &&
+              "clientOpId" in op &&
+              typeof op.clientOpId === "string"
+                ? op.clientOpId
+                : "op-1",
+            kind: "note.upsert",
+            status: "applied",
+            entityId: createdNoteId,
+            serverRecord: {
+              id: createdNoteId,
+              slug: "draft-then-sync",
+              title: "Draft Then Sync",
+              bodyMarkdown: "First line.",
+              syncSeq: 20,
+              updatedAt: "2026-12-01T12:00:00.000Z",
+            },
+          })),
+        });
+      }
+      if (url.includes("/trpc/notes.create")) {
+        createdCalls.push(readTrpcInput(url, init));
+        return new Response(
+          JSON.stringify({ message: "Duplicate slug conflict" }),
+          { status: 409, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/trpc/notes.update")) {
+        const input = readTrpcInput(url, init);
+        updatedCalls.push(input);
+        return trpcOk({
+          ...makeNoteDetail("First line. Second unsaved line."),
+          note: {
+            ...makeNoteDetail("First line. Second unsaved line.").note,
+            id: createdNoteId,
+            title: "Draft Then Sync",
+            slug: "draft-then-sync",
+          },
+        });
+      }
+      return trpcOk({});
+    });
+
+    const { default: NotesIndexPage } =
+      await import("@/app/(portal)/notes/page");
+    const user = userEvent.setup();
+    render(<NotesIndexPage />);
+
+    const newNoteButtons = await screen.findAllByRole("button", {
+      name: "New Note",
+    });
+    const headerNewButton = newNoteButtons[0];
+    if (headerNewButton === undefined) {
+      throw new Error("Expected New Note button");
+    }
+    await user.click(headerNewButton);
+
+    const titleInput = await screen.findByRole("textbox", {
+      name: "Note title",
+    });
+    const bodyInput = screen.getByRole("textbox", { name: "Note body" });
+    await user.type(titleInput, "Draft Then Sync");
+    await user.type(bodyInput, "First line.");
+    await user.click(
+      screen.getByRole("button", { name: "Save Offline Draft" }),
+    );
+    await waitFor(async () => {
+      expect(await listOfflineNoteDrafts(SPACE_A)).toHaveLength(1);
+    });
+
+    await user.click(bodyInput);
+    await user.type(bodyInput, " Second unsaved line.");
+
+    await act(async () => {
+      window.dispatchEvent(new Event("online"));
+    });
+
+    const saveNoteButton = await screen.findByRole("button", {
+      name: "Save Note",
+    });
+    expect(bodyInput).toHaveProperty(
+      "value",
+      "First line. Second unsaved line.",
+    );
+
+    await user.click(
+      screen.getByRole("button", { name: "Save Offline Draft" }),
+    );
+    await waitFor(async () => {
+      const drafts = await listOfflineNoteDrafts(SPACE_A);
+      expect(drafts).toHaveLength(1);
+      expect(drafts[0]?.noteId).toBe(createdNoteId);
+      expect(drafts[0]?.baseSyncSeq).toBe(20);
+      expect(drafts[0]?.baseUpdatedAt).toBe("2026-12-01T12:00:00.000Z");
+    });
+
+    await user.click(saveNoteButton);
+    await waitFor(() => {
+      expect(updatedCalls).toHaveLength(1);
+    });
+    expect(createdCalls).toEqual([]);
+    expect(updatedCalls[0]).toMatchObject({
+      id: createdNoteId,
+      bodyMarkdown: "First line. Second unsaved line.",
+    });
+  });
 });

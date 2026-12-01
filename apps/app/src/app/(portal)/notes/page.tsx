@@ -43,6 +43,7 @@ import {
   pushSyncOps,
 } from "@/lib/api";
 import {
+  type AppliedOfflineNote,
   deleteOfflineNoteDraft,
   ensureOfflineSpace,
   flushOfflineNoteDrafts,
@@ -244,12 +245,15 @@ export default function NotesIndexPage() {
   const [activeNewDraft, setActiveNewDraft] = useState<OfflineNoteDraft | null>(
     null,
   );
+  const [syncedComposerNote, setSyncedComposerNote] =
+    useState<AppliedOfflineNote | null>(null);
   const [composerKey, setComposerKey] = useState("new-note:0");
   const composerCounterRef = useRef(0);
 
   const openFreshComposer = useCallback(() => {
     composerCounterRef.current += 1;
     setActiveNewDraft(null);
+    setSyncedComposerNote(null);
     setComposerKey(`new-note:${String(composerCounterRef.current)}`);
     setComposerOpen(true);
   }, []);
@@ -257,6 +261,7 @@ export default function NotesIndexPage() {
   const openOfflineDraftComposer = useCallback((draft: OfflineNoteDraft) => {
     composerCounterRef.current += 1;
     setActiveNewDraft(draft);
+    setSyncedComposerNote(null);
     setComposerKey(`${draft.draftKey}:${String(composerCounterRef.current)}`);
     setComposerOpen(true);
   }, []);
@@ -345,6 +350,23 @@ export default function NotesIndexPage() {
         pushSyncOps: (ops) => pushSyncOps(client, ops),
       });
       setOfflineDrafts(await listOfflineNoteDrafts(spaceId));
+      if (
+        composerOpen &&
+        (activeNewDraft !== null || syncedComposerNote !== null)
+      ) {
+        const appliedActive =
+          result.appliedNotes.find(
+            (applied) =>
+              (activeNewDraft !== null &&
+                applied.draftKey === activeNewDraft.draftKey) ||
+              (syncedComposerNote !== null &&
+                applied.noteId === syncedComposerNote.noteId),
+          ) ?? null;
+        if (appliedActive !== null) {
+          setActiveNewDraft(null);
+          setSyncedComposerNote(appliedActive);
+        }
+      }
       if (result.flushedCount > 0) {
         toast.success(
           `Synced ${String(result.flushedCount)} queued Note draft${result.flushedCount === 1 ? "" : "s"}.`,
@@ -360,7 +382,14 @@ export default function NotesIndexPage() {
     } finally {
       setFlushing(false);
     }
-  }, [loadWorkspaceData, searchQuery, spaceId]);
+  }, [
+    activeNewDraft,
+    composerOpen,
+    loadWorkspaceData,
+    searchQuery,
+    spaceId,
+    syncedComposerNote,
+  ]);
 
   const onWindowOnline = useEffectEvent(() => {
     void handleFlushDrafts();
@@ -378,6 +407,7 @@ export default function NotesIndexPage() {
       await deleteOfflineNoteDraft(draftKey);
       if (activeNewDraft?.draftKey === draftKey) {
         setActiveNewDraft(null);
+        setSyncedComposerNote(null);
         setComposerOpen(false);
       }
       if (spaceId !== null) {
@@ -407,6 +437,7 @@ export default function NotesIndexPage() {
             if (composerOpen) {
               setComposerOpen(false);
               setActiveNewDraft(null);
+              setSyncedComposerNote(null);
             } else {
               openFreshComposer();
             }
@@ -420,15 +451,19 @@ export default function NotesIndexPage() {
       {composerOpen ? (
         <NoteEditor
           key={composerKey}
-          mode="create"
+          mode={syncedComposerNote !== null ? "edit" : "create"}
           spaceId={spaceId}
+          noteId={syncedComposerNote?.noteId ?? null}
           initialTitle=""
           initialSlug=""
           initialBodyMarkdown=""
+          initialSyncSeq={syncedComposerNote?.syncSeq}
+          initialUpdatedAt={syncedComposerNote?.updatedAt}
           offlineDraft={activeNewDraft}
           linkTargets={linkTargets}
           onSaved={(detail) => {
             setActiveNewDraft(null);
+            setSyncedComposerNote(null);
             setComposerOpen(false);
             router.push(`/notes/${detail.note.id}`);
           }}
@@ -442,13 +477,25 @@ export default function NotesIndexPage() {
             if (spaceId !== null) {
               void listOfflineNoteDrafts(spaceId).then(setOfflineDrafts);
             }
-            if (meta.currentNoteFlushed && !meta.hasUnsavedChanges) {
-              setActiveNewDraft(null);
-              setComposerOpen(false);
+            if (meta.currentNoteFlushed) {
+              if (!meta.hasUnsavedChanges) {
+                setActiveNewDraft(null);
+                setSyncedComposerNote(null);
+                setComposerOpen(false);
+              } else if (meta.appliedNote !== null) {
+                setActiveNewDraft(null);
+                setSyncedComposerNote(meta.appliedNote);
+              }
             }
             if (result.flushedCount > 0) {
               void loadWorkspaceData(searchQuery);
             }
+          }}
+          onDeleted={() => {
+            setActiveNewDraft(null);
+            setSyncedComposerNote(null);
+            setComposerOpen(false);
+            void loadWorkspaceData(searchQuery);
           }}
         />
       ) : null}

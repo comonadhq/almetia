@@ -68,6 +68,7 @@ import {
   updateNote,
 } from "@/lib/api";
 import {
+  type AppliedOfflineNote,
   buildOfflineDraftKey,
   deleteOfflineNoteDraft,
   type FlushOfflineNoteDraftsResult,
@@ -672,6 +673,7 @@ function NoteEditorActions({
 export interface NoteFlushMeta {
   readonly currentNoteFlushed: boolean;
   readonly hasUnsavedChanges: boolean;
+  readonly appliedNote: AppliedOfflineNote | null;
 }
 
 export function NoteEditor({
@@ -740,6 +742,10 @@ export function NoteEditor({
   const [activeDraft, setActiveDraft] = useState<OfflineNoteDraft | null>(
     offlineDraft,
   );
+  const effectiveActiveDraft =
+    activeDraft !== null && (noteId === null || activeDraft.noteId === noteId)
+      ? activeDraft
+      : null;
   const [errorBanner, setErrorBanner] = useState<string | null>(
     offlineDraft?.errorMessage ?? null,
   );
@@ -772,20 +778,23 @@ export function NoteEditor({
       if (processedCount === 0) {
         return;
       }
-      const currentNoteFlushed = result.appliedNotes.some(
-        (applied) =>
-          (activeDraft !== null && applied.draftKey === activeDraft.draftKey) ||
-          (noteId !== null && applied.noteId === noteId),
-      );
+      const appliedCurrentNote =
+        result.appliedNotes.find(
+          (applied) =>
+            (effectiveActiveDraft !== null &&
+              applied.draftKey === effectiveActiveDraft.draftKey) ||
+            (noteId !== null && applied.noteId === noteId),
+        ) ?? null;
+      const currentNoteFlushed = appliedCurrentNote !== null;
       if (currentNoteFlushed) {
         setActiveDraft(null);
       } else if (
-        activeDraft !== null &&
+        effectiveActiveDraft !== null &&
         (result.conflictCount > 0 || result.errorCount > 0)
       ) {
         const refreshedDraft = await getOfflineNoteDraft(
           spaceId,
-          activeDraft.draftKey,
+          effectiveActiveDraft.draftKey,
         );
         setActiveDraft(refreshedDraft);
       }
@@ -802,7 +811,11 @@ export function NoteEditor({
       } else if (result.errorCount > 0) {
         setErrorBanner("A queued Note draft was rejected by the server.");
       }
-      onFlushed?.(result, { currentNoteFlushed, hasUnsavedChanges });
+      onFlushed?.(result, {
+        currentNoteFlushed,
+        hasUnsavedChanges,
+        appliedNote: appliedCurrentNote,
+      });
     } catch (err) {
       setErrorBanner(
         err instanceof Error ? err.message : "Could not sync queued drafts.",
@@ -810,7 +823,7 @@ export function NoteEditor({
     } finally {
       setFlushing(false);
     }
-  }, [activeDraft, hasUnsavedChanges, noteId, onFlushed, spaceId]);
+  }, [effectiveActiveDraft, hasUnsavedChanges, noteId, onFlushed, spaceId]);
 
   const onWindowOnline = useEffectEvent(() => {
     void handleFlushQueued();
@@ -834,12 +847,18 @@ export function NoteEditor({
       return null;
     }
     const baseSyncSeq =
-      activeDraft !== null ? activeDraft.baseSyncSeq : initialSyncSeq;
+      effectiveActiveDraft !== null
+        ? effectiveActiveDraft.baseSyncSeq
+        : initialSyncSeq;
     const baseUpdatedAt =
-      activeDraft !== null ? activeDraft.baseUpdatedAt : initialUpdatedAt;
+      effectiveActiveDraft !== null
+        ? effectiveActiveDraft.baseUpdatedAt
+        : initialUpdatedAt;
     const draft = await saveOfflineNoteDraft({
       spaceId,
-      ...(activeDraft !== null ? { draftKey: activeDraft.draftKey } : {}),
+      ...(effectiveActiveDraft !== null
+        ? { draftKey: effectiveActiveDraft.draftKey }
+        : {}),
       noteId,
       title: validated.title,
       slug: validated.slug,
@@ -860,8 +879,10 @@ export function NoteEditor({
   }
 
   async function handleUseServerVersion() {
-    if (activeDraft !== null) {
-      await deleteOfflineNoteDraft(activeDraft.draftKey).catch(() => undefined);
+    if (effectiveActiveDraft !== null) {
+      await deleteOfflineNoteDraft(effectiveActiveDraft.draftKey).catch(
+        () => undefined,
+      );
     }
     setActiveDraft(null);
     setErrorBanner(null);
@@ -901,7 +922,7 @@ export function NoteEditor({
             });
 
       const draftKey =
-        activeDraft?.draftKey ??
+        effectiveActiveDraft?.draftKey ??
         buildOfflineDraftKey({
           noteId: detail.note.id,
           slug: detail.note.slug,
@@ -938,8 +959,8 @@ export function NoteEditor({
     try {
       const client = createApiClient();
       await deleteNote(client, noteId);
-      if (activeDraft !== null) {
-        await deleteOfflineNoteDraft(activeDraft.draftKey).catch(
+      if (effectiveActiveDraft !== null) {
+        await deleteOfflineNoteDraft(effectiveActiveDraft.draftKey).catch(
           () => undefined,
         );
       }
@@ -961,22 +982,24 @@ export function NoteEditor({
         <CardTitle className="text-base">
           {mode === "edit"
             ? "Edit Evergreen Note"
-            : activeDraft !== null
+            : effectiveActiveDraft !== null
               ? "Resume Offline Note Draft"
               : "New Evergreen Note"}
         </CardTitle>
         <div className="flex flex-wrap items-center gap-3">
-          {activeDraft !== null ? (
+          {effectiveActiveDraft !== null ? (
             <Badge
               variant={
-                activeDraft.status === "queued" ? "primary" : "destructive"
+                effectiveActiveDraft.status === "queued"
+                  ? "primary"
+                  : "destructive"
               }
             >
               <CloudOff className="mr-1 size-3" aria-hidden="true" />
               <span>
-                {activeDraft.status === "queued"
+                {effectiveActiveDraft.status === "queued"
                   ? "Offline draft queued"
-                  : activeDraft.status === "conflict"
+                  : effectiveActiveDraft.status === "conflict"
                     ? "Sync conflict"
                     : "Sync error"}
               </span>
@@ -1083,7 +1106,7 @@ export function NoteEditor({
             mode={mode}
             noteId={noteId}
             spaceId={spaceId}
-            hasDraft={activeDraft !== null}
+            hasDraft={effectiveActiveDraft !== null}
             canUseServerVersion={
               mode === "edit" && onUseServerVersion !== undefined
             }
