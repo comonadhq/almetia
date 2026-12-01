@@ -1,7 +1,7 @@
 {
   "version": 1,
   "change": "ci-affected-tests",
-  "base": "99e549e89fad51b1b7dd7a66bd0bb7f3639ebbc0",
+  "base": "99835c1f14c1066a90e18d2a3bd72025212c1381",
   "scope": [
     {
       "path": ".astack/proof/*",

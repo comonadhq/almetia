@@ -68,7 +68,7 @@ describe("tooling/ci-affected", () => {
     expect(docsRes.ok).toBe(true);
     expect(docsRes.mode).toBe("affected");
     expect(docsRes.unitFiles).toContain("apps/docs/src/lib/origins.test.ts");
-    expect(docsRes.dbFiles).toEqual([]);
+    expect(docsRes.dbFiles).toEqual(["tooling/ui-tokens.test.ts"]);
     expect(docsRes.uiFiles).toEqual([]);
 
     const recallRes = selectAffectedTests({
@@ -96,6 +96,7 @@ describe("tooling/ci-affected", () => {
     expect(readerRes.dbFiles).toEqual([
       "tooling/e2e/pilot-m2/portal.test.ts",
       "tooling/ui-controls.test.ts",
+      "tooling/ui-tokens.test.ts",
     ]);
     expect(readerRes.uiFiles).toEqual([
       "tooling/e2e/ui-smoke-interactions.spec.ts",
@@ -113,6 +114,7 @@ describe("tooling/ci-affected", () => {
     expect(extHtmlRes.dbFiles).toEqual([
       "tooling/e2e/pilot-m2/portal.test.ts",
       "tooling/ui-controls.test.ts",
+      "tooling/ui-tokens.test.ts",
     ]);
 
     const cjsRes = selectAffectedTests({
@@ -185,15 +187,21 @@ describe("tooling/ci-affected", () => {
       );
     }
 
-    const tokensCssRes = selectAffectedTests({
-      eventName: "pull_request",
-      changedFiles: ["packages/ui/src/styles/tokens.css"],
-      ...graph,
-      config,
-    });
-    expect(tokensCssRes.ok).toBe(true);
-    expect(tokensCssRes.dbFiles).toContain("tooling/ui-tokens.test.ts");
-    expect(tokensCssRes.uiFiles).toEqual(graph.allUiFiles);
+    for (const cssInput of [
+      "packages/ui/src/styles/tokens.css",
+      "packages/ui/src/styles/globals.css",
+      "apps/app/src/app/globals.css",
+    ]) {
+      const tokensCssRes = selectAffectedTests({
+        eventName: "pull_request",
+        changedFiles: [cssInput],
+        ...graph,
+        config,
+      });
+      expect(tokensCssRes.ok).toBe(true);
+      expect(tokensCssRes.dbFiles).toContain("tooling/ui-tokens.test.ts");
+      expect(tokensCssRes.uiFiles).toEqual(graph.allUiFiles);
+    }
 
     const apiServeRes = selectAffectedTests({
       eventName: "pull_request",
@@ -223,7 +231,7 @@ describe("tooling/ci-affected", () => {
 
     const unmappedSource = selectAffectedTests({
       eventName: "pull_request",
-      changedFiles: ["apps/web/src/untested-deliberate-miss.ts"],
+      changedFiles: ["apps/desktop/src/untested-deliberate-miss.ts"],
       ...graph,
       config,
     });
@@ -231,7 +239,7 @@ describe("tooling/ci-affected", () => {
     expect(unmappedSource.reason).toBe("no-test-selected");
     if (!unmappedSource.ok) {
       expect(unmappedSource.unmatchedSourceFiles).toEqual([
-        "apps/web/src/untested-deliberate-miss.ts",
+        "apps/desktop/src/untested-deliberate-miss.ts",
       ]);
     }
 

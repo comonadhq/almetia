@@ -108,7 +108,11 @@
       "apps/api/src/serve.test.ts",
       "tooling/e2e/pilot-m1/capture.test.ts"
     ],
-    "packages/ui/src/styles/tokens.css": ["tooling/ui-tokens.test.ts"],
+    "packages/ui/src/**/*.{css,ts,tsx,mts,cts}": ["tooling/ui-tokens.test.ts"],
+    "apps/app/src/**/*.{css,mts,cts}": ["tooling/ui-tokens.test.ts"],
+    "apps/web/src/**/*.{css,ts,mts,cts}": ["tooling/ui-tokens.test.ts"],
+    "apps/docs/src/**/*.{css,ts,tsx,mts,cts}": ["tooling/ui-tokens.test.ts"],
+    "apps/extension/src/**/*.{css,mts,cts}": ["tooling/ui-tokens.test.ts"],
     "apps/mobile/app.json": [
       "apps/mobile/plugins/with-almetia-share-extension.test.ts",
       "tooling/e2e/pilot-m3/share-flow.test.ts"
@@ -119,23 +123,33 @@
     ],
     "apps/app/src/**/*.{tsx,jsx,html}": [
       "tooling/ui-controls.test.ts",
+      "tooling/ui-tokens.test.ts",
       "tooling/e2e/pilot-m2/portal.test.ts"
     ],
-    "apps/app/src/**/*.ts": ["tooling/e2e/pilot-m2/portal.test.ts"],
+    "apps/app/src/**/*.ts": [
+      "tooling/ui-tokens.test.ts",
+      "tooling/e2e/pilot-m2/portal.test.ts"
+    ],
     "apps/web/src/**/*.{tsx,jsx,html}": [
       "tooling/ui-controls.test.ts",
+      "tooling/ui-tokens.test.ts",
       "tooling/e2e/pilot-m2/portal.test.ts"
     ],
     "apps/extension/scripts/**": ["apps/extension/src/build.test.ts"],
-    "apps/extension/src/**/*.ts": ["apps/extension/src/build.test.ts"],
+    "apps/extension/src/**/*.ts": [
+      "apps/extension/src/build.test.ts",
+      "tooling/ui-tokens.test.ts"
+    ],
     "apps/extension/src/**/*.{tsx,jsx,html}": [
       "apps/extension/src/build.test.ts",
       "tooling/ui-controls.test.ts",
+      "tooling/ui-tokens.test.ts",
       "tooling/e2e/pilot-m2/portal.test.ts"
     ],
     "apps/extension/public/**": [
       "apps/extension/src/build.test.ts",
       "tooling/ui-controls.test.ts",
+      "tooling/ui-tokens.test.ts",
       "tooling/e2e/pilot-m2/portal.test.ts"
     ],
     "tooling/fixtures/raw-controls.tsx": [
