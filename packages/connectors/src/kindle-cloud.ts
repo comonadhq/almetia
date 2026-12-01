@@ -73,7 +73,18 @@ export function parseKindleNotebookHighlightsHtml(
     if (seen.has(contentHash)) continue;
     seen.add(contentHash);
 
+    const rawId =
+      row.getAttribute("id")?.trim() ||
+      row
+        .querySelector("input[name='annotationId']")
+        ?.getAttribute("value")
+        ?.trim() ||
+      null;
+    const externalId =
+      rawId !== null && rawId.length > 0 ? `kindle_cloud:${rawId}` : null;
+
     highlights.push({
+      externalId,
       text,
       note: noteRaw.length > 0 ? noteRaw : null,
       color,

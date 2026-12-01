@@ -9,6 +9,7 @@ import {
 } from "@almetia/schemas";
 
 export interface CanonicalHighlight {
+  readonly externalId?: string | null;
   readonly text: string;
   readonly note: string | null;
   readonly color: string | null;
@@ -44,6 +45,80 @@ export interface CanonicalImportBatch {
 }
 
 export { normalizeHighlightText };
+
+function normalizeBookSegment(value: string): string {
+  return value
+    .replace(/^\uFEFF/, "")
+    .normalize("NFKC")
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/[\u201C\u201D]/g, '"')
+    .replace(/[\u2013\u2014]/g, "-")
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]+/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function normalizeBookTitle(title: string): string {
+  return normalizeBookSegment(title);
+}
+
+export function normalizeBookAuthor(author: string | null | undefined): string {
+  if (author === null || author === undefined) return "";
+  const cleaned = author
+    .replace(/^\uFEFF/, "")
+    .trim()
+    .replace(/^by:\s*/i, "");
+  return normalizeBookSegment(cleaned);
+}
+
+export function normalizeBookKey(
+  title: string,
+  author: string | null | undefined,
+): string {
+  return `${normalizeBookTitle(title)}::${normalizeBookAuthor(author)}`;
+}
+
+export function normalizeImportBatch(
+  batch: CanonicalImportBatch,
+): CanonicalImportBatch {
+  return {
+    sourceKind: batch.sourceKind,
+    sourceName: batch.sourceName.trim(),
+    documents: batch.documents.map((doc) => {
+      const seenKeys = new Set<string>();
+      const highlights: CanonicalHighlight[] = [];
+      for (const hl of doc.highlights) {
+        const text = normalizeHighlightText(hl.text);
+        if (text.length === 0) continue;
+        const externalId = hl.externalId?.trim() || null;
+        const locationStart = hl.locationStart?.trim() || null;
+        const dedupeKey =
+          externalId !== null ? `ext:${externalId}` : `hash:${hl.contentHash}`;
+        if (seenKeys.has(dedupeKey)) continue;
+        seenKeys.add(dedupeKey);
+        highlights.push({
+          ...hl,
+          externalId,
+          text,
+          note: hl.note?.trim() || null,
+          color: hl.color?.trim() || null,
+          locationStart,
+          locationEnd: hl.locationEnd?.trim() || null,
+          chapter: hl.chapter?.trim() || null,
+        });
+      }
+      return {
+        ...doc,
+        title: doc.title.trim(),
+        author: doc.author?.trim() || null,
+        asin: doc.asin?.trim() || null,
+        externalId: doc.externalId?.trim() || null,
+        highlights,
+      };
+    }),
+  };
+}
 
 export function computeHighlightHash(
   documentKey: string,

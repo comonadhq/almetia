@@ -9,6 +9,7 @@ import {
 } from "./canonical";
 
 export const KoboBookmarkRowSchema = z.strictObject({
+  bookmarkId: z.string().trim().min(1).nullable().optional(),
   volumeId: z.string().min(1),
   title: z.string().min(1),
   author: z.string().nullable().optional(),
@@ -60,15 +61,18 @@ export function parseKoboBookmarks(payload: unknown): CanonicalImportBatch {
     }
 
     const location = row.location?.trim() || null;
+    const externalId = row.bookmarkId ? `kobo:${row.bookmarkId}` : null;
     const contentHash = computeHighlightHash(
       `kobo:${row.volumeId}`,
       text,
       location,
     );
-    if (entry.seenHashes.has(contentHash)) continue;
-    entry.seenHashes.add(contentHash);
+    const dedupeKey = externalId ?? contentHash;
+    if (entry.seenHashes.has(dedupeKey)) continue;
+    entry.seenHashes.add(dedupeKey);
 
     entry.highlights.push({
+      externalId,
       text,
       note: row.annotation?.trim() || null,
       color:
@@ -110,6 +114,7 @@ export function parseKoboBookmarks(payload: unknown): CanonicalImportBatch {
 }
 
 const RawKoboSqlSchema = z.object({
+  bookmark_id: z.string().nullable().optional(),
   volume_id: z.string(),
   title: z.string().nullable(),
   author: z.string().nullable(),
@@ -121,12 +126,26 @@ const RawKoboSqlSchema = z.object({
   date_created: z.string().nullable(),
 });
 
+const KoboTableColumnInfoSchema = z.object({
+  name: z.string(),
+});
+
 export function extractKoboRowsFromSqlite(
   koboDb: SqliteReadableDatabase,
 ): readonly KoboBookmarkRow[] {
+  const bookmarkCols = new Set(
+    koboDb
+      .queryAll("PRAGMA table_info(Bookmark)")
+      .map((row) => KoboTableColumnInfoSchema.parse(row).name),
+  );
+  const bookmarkIdSelect = bookmarkCols.has("BookmarkID")
+    ? "b.BookmarkID AS bookmark_id,"
+    : "NULL AS bookmark_id,";
+
   const rows = koboDb
     .queryAll(
       `SELECT
+         ${bookmarkIdSelect}
          b.VolumeID AS volume_id,
          c.Title AS title,
          c.Attribution AS author,
@@ -145,18 +164,22 @@ export function extractKoboRowsFromSqlite(
     )
     .map((row) => RawKoboSqlSchema.parse(row));
 
-  return rows.map((row) => ({
-    volumeId: row.volume_id,
-    title: row.title?.trim() || `Kobo Book (${row.volume_id})`,
-    author: row.author?.trim() || null,
-    text: row.text,
-    annotation: row.annotation,
-    chapter: row.chapter,
-    location: row.location,
-    color:
-      row.color !== null && row.color >= 0 && row.color <= 4
-        ? Math.trunc(row.color)
-        : null,
-    dateCreated: row.date_created,
-  }));
+  return rows.map((row) => {
+    const bookmarkId = row.bookmark_id?.trim() || null;
+    return {
+      ...(bookmarkId !== null ? { bookmarkId } : {}),
+      volumeId: row.volume_id,
+      title: row.title?.trim() || `Kobo Book (${row.volume_id})`,
+      author: row.author?.trim() || null,
+      text: row.text,
+      annotation: row.annotation,
+      chapter: row.chapter,
+      location: row.location,
+      color:
+        row.color !== null && row.color >= 0 && row.color <= 4
+          ? Math.trunc(row.color)
+          : null,
+      dateCreated: row.date_created,
+    };
+  });
 }
