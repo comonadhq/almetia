@@ -28,6 +28,10 @@
       "obligation": "CI-PAR-WORKFLOW"
     },
     {
+      "path": "tooling/e2e/ui-smoke-api.ts",
+      "obligation": "CI-PAR-WORKFLOW"
+    },
+    {
       "path": "tooling/e2e/ui-smoke.spec.ts",
       "obligation": "CI-PAR-WORKFLOW"
     },

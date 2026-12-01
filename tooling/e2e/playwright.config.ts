@@ -41,8 +41,8 @@ export default defineConfig({
   ],
   webServer: [
     {
-      command: "bun src/serve.ts",
-      cwd: resolve(ROOT, "apps/api"),
+      command: "bun tooling/e2e/ui-smoke-api.ts",
+      cwd: ROOT,
       url: `http://127.0.0.1:${API_PORT}/health`,
       reuseExistingServer: !process.env.CI,
       timeout: 60_000,
