@@ -1,6 +1,9 @@
 "use client";
 
-import type { SyncPushOpInput } from "@almetia/schemas";
+import {
+  SYNC_PUSH_MAX_BATCH_SIZE,
+  type SyncPushOpInput,
+} from "@almetia/schemas";
 import { z } from "zod";
 
 const OFFLINE_DB_NAME = "almetia-offline-v1";
@@ -452,94 +455,112 @@ export function createOfflineStore(options?: {
       };
     }
 
-    const ops: SyncPushOpInput[] = queued.map((draft) => ({
-      clientOpId: draft.clientOpId,
-      kind: "note.upsert",
-      ...(draft.noteId !== null ? { noteId: draft.noteId } : {}),
-      title: draft.title,
-      slug: draft.slug,
-      bodyMarkdown: draft.bodyMarkdown,
-      ...(draft.baseSyncSeq !== undefined
-        ? { baseSyncSeq: draft.baseSyncSeq }
-        : {}),
-      ...(draft.baseUpdatedAt !== undefined
-        ? { baseUpdatedAt: draft.baseUpdatedAt }
-        : {}),
-    }));
-
-    const response = await params.pushSyncOps(ops);
-    const resultsByOpId = new Map(
-      response.results.map((result) => [result.clientOpId, result]),
-    );
-
     let flushedCount = 0;
     let conflictCount = 0;
     let errorCount = 0;
     const appliedNotes: AppliedOfflineNote[] = [];
 
-    for (const draft of queued) {
-      const currentDrafts = await backend.getAllDrafts();
-      const latest = currentDrafts.find(
-        (entry) => entry.draftKey === draft.draftKey,
+    for (
+      let offset = 0;
+      offset < queued.length;
+      offset += SYNC_PUSH_MAX_BATCH_SIZE
+    ) {
+      if ((await backend.getMeta(ACTIVE_SPACE_KEY)) !== params.spaceId) {
+        break;
+      }
+      const batch = queued.slice(offset, offset + SYNC_PUSH_MAX_BATCH_SIZE);
+      const ops: SyncPushOpInput[] = batch.map((draft) => ({
+        clientOpId: draft.clientOpId,
+        kind: "note.upsert",
+        ...(draft.noteId !== null ? { noteId: draft.noteId } : {}),
+        title: draft.title,
+        slug: draft.slug,
+        bodyMarkdown: draft.bodyMarkdown,
+        ...(draft.baseSyncSeq !== undefined
+          ? { baseSyncSeq: draft.baseSyncSeq }
+          : {}),
+        ...(draft.baseUpdatedAt !== undefined
+          ? { baseUpdatedAt: draft.baseUpdatedAt }
+          : {}),
+      }));
+
+      const response = await params.pushSyncOps(ops);
+      if ((await backend.getMeta(ACTIVE_SPACE_KEY)) !== params.spaceId) {
+        break;
+      }
+      const resultsByOpId = new Map(
+        response.results.map((result) => [result.clientOpId, result]),
       );
-      if (latest === undefined || latest.clientOpId !== draft.clientOpId) {
-        continue;
-      }
-      const result = resultsByOpId.get(draft.clientOpId);
-      if (result === undefined) {
-        continue;
-      }
-      switch (result.status) {
-        case "applied": {
-          await backend.deleteDraft(draft.draftKey);
-          const parsedServer =
-            result.serverRecord !== undefined
-              ? ServerNotePatchSchema.safeParse(result.serverRecord)
-              : null;
-          const server = parsedServer?.success ? parsedServer.data : undefined;
-          const resolvedId =
-            result.entityId ?? server?.id ?? draft.noteId ?? "";
-          if (resolvedId.length > 0) {
-            appliedNotes.push({
-              draftKey: draft.draftKey,
-              noteId: resolvedId,
-              slug: server?.slug ?? draft.slug,
-              title: server?.title ?? draft.title,
-              bodyMarkdown: server?.bodyMarkdown ?? draft.bodyMarkdown,
-              ...(server?.syncSeq !== undefined
-                ? { syncSeq: server.syncSeq }
-                : {}),
-              ...(server?.updatedAt !== undefined
-                ? { updatedAt: server.updatedAt }
-                : {}),
-            });
+      const currentDrafts = await backend.getAllDrafts();
+      const latestByKey = new Map(
+        currentDrafts.map((entry) => [entry.draftKey, entry]),
+      );
+
+      for (const draft of batch) {
+        const latest = latestByKey.get(draft.draftKey);
+        if (latest === undefined || latest.clientOpId !== draft.clientOpId) {
+          continue;
+        }
+        const result = resultsByOpId.get(draft.clientOpId);
+        if (result === undefined) {
+          continue;
+        }
+        switch (result.status) {
+          case "applied": {
+            await backend.deleteDraft(draft.draftKey);
+            const parsedServer =
+              result.serverRecord !== undefined
+                ? ServerNotePatchSchema.safeParse(result.serverRecord)
+                : null;
+            const server = parsedServer?.success
+              ? parsedServer.data
+              : undefined;
+            const resolvedId =
+              result.entityId ?? server?.id ?? draft.noteId ?? "";
+            if (resolvedId.length > 0) {
+              appliedNotes.push({
+                draftKey: draft.draftKey,
+                noteId: resolvedId,
+                slug: server?.slug ?? draft.slug,
+                title: server?.title ?? draft.title,
+                bodyMarkdown: server?.bodyMarkdown ?? draft.bodyMarkdown,
+                ...(server?.syncSeq !== undefined
+                  ? { syncSeq: server.syncSeq }
+                  : {}),
+                ...(server?.updatedAt !== undefined
+                  ? { updatedAt: server.updatedAt }
+                  : {}),
+              });
+            }
+            flushedCount += 1;
+            break;
           }
-          flushedCount += 1;
-          break;
-        }
-        case "conflict": {
-          await backend.putDraft({
-            ...draft,
-            status: "conflict",
-            errorMessage:
-              result.message ?? result.reason ?? "Note changed on the server.",
-          });
-          conflictCount += 1;
-          break;
-        }
-        case "rejected": {
-          await backend.putDraft({
-            ...draft,
-            status: "error",
-            errorMessage:
-              result.message ?? result.reason ?? "Note sync was rejected.",
-          });
-          errorCount += 1;
-          break;
-        }
-        default: {
-          const unhandled: never = result.status;
-          return unhandled;
+          case "conflict": {
+            await backend.putDraft({
+              ...draft,
+              status: "conflict",
+              errorMessage:
+                result.message ??
+                result.reason ??
+                "Note changed on the server.",
+            });
+            conflictCount += 1;
+            break;
+          }
+          case "rejected": {
+            await backend.putDraft({
+              ...draft,
+              status: "error",
+              errorMessage:
+                result.message ?? result.reason ?? "Note sync was rejected.",
+            });
+            errorCount += 1;
+            break;
+          }
+          default: {
+            const unhandled: never = result.status;
+            return unhandled;
+          }
         }
       }
     }

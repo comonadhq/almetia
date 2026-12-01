@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { SyncPushInputSchema } from "@almetia/schemas";
 import { signOutAccount } from "@/lib/auth/sign-in";
 import {
   clearOfflineStore,
@@ -398,5 +399,68 @@ describe("Web Evergreen Notes editor and offline store [control:notes-offline-dr
       pushSyncOps: async () => ({ results: [] }),
     });
     expect(noopFlush.flushedCount).toBe(0);
+  });
+
+  test("splits offline draft flushes into batches of at most 100 ops and stops if store clears mid-flush", async () => {
+    const store = createOfflineStore({ indexedDB: null });
+    for (let i = 1; i <= 105; i += 1) {
+      await store.saveDraft({
+        spaceId: SPACE_A,
+        title: `Queued Note ${String(i)}`,
+        slug: `queued-note-${String(i)}`,
+        bodyMarkdown: `Draft body ${String(i)}`,
+      });
+    }
+    expect(await store.listDrafts(SPACE_A)).toHaveLength(105);
+
+    const batchSizes: number[] = [];
+    const flushResult = await store.flushDrafts({
+      spaceId: SPACE_A,
+      pushSyncOps: async (ops) => {
+        SyncPushInputSchema.parse({ ops });
+        batchSizes.push(ops.length);
+        return {
+          results: ops.map((op, index) => ({
+            clientOpId: op.clientOpId,
+            status: "applied",
+            entityId: `99999999-9999-4999-8999-${String(batchSizes.length * 1000 + index).padStart(12, "0")}`,
+          })),
+        };
+      },
+    });
+
+    expect(batchSizes).toEqual([100, 5]);
+    expect(flushResult.flushedCount).toBe(105);
+    expect(flushResult.conflictCount).toBe(0);
+    expect(flushResult.errorCount).toBe(0);
+    expect(flushResult.appliedNotes).toHaveLength(105);
+    expect(await store.listDrafts(SPACE_A)).toEqual([]);
+
+    for (let i = 1; i <= 105; i += 1) {
+      await store.saveDraft({
+        spaceId: SPACE_A,
+        title: `Interrupted Note ${String(i)}`,
+        slug: `interrupted-note-${String(i)}`,
+        bodyMarkdown: `Body ${String(i)}`,
+      });
+    }
+    const interruptedBatches: number[] = [];
+    await store.flushDrafts({
+      spaceId: SPACE_A,
+      pushSyncOps: async (ops) => {
+        SyncPushInputSchema.parse({ ops });
+        interruptedBatches.push(ops.length);
+        await store.clear();
+        return {
+          results: ops.map((op) => ({
+            clientOpId: op.clientOpId,
+            status: "applied",
+            entityId: NOTE_ID,
+          })),
+        };
+      },
+    });
+    expect(interruptedBatches).toEqual([100]);
+    expect(await store.readActiveSpaceId()).toBeNull();
   });
 });
