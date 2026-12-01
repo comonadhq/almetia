@@ -368,4 +368,26 @@ describe("B17 export, restore, ZIP encoder, and Space delete schemas", () => {
       ),
     ).toBeNull();
   });
+
+  test("accepts persisted imported highlights, notes, titles, and cards longer than interactive limits", () => {
+    const base = buildSampleManifest();
+    const longPassage = "A".repeat(25_000);
+    const longTitle = "T".repeat(600);
+    const parsed = ExportManifestV1Schema.parse({
+      ...base,
+      documents: base.documents.map((doc, idx) =>
+        idx === 0 ? { ...doc, title: longTitle } : doc,
+      ),
+      highlights: base.highlights.map((hl, idx) =>
+        idx === 0 ? { ...hl, text: longPassage, note: longPassage } : hl,
+      ),
+      recallCards: base.recallCards.map((card, idx) =>
+        idx === 0 ? { ...card, front: longPassage, back: longPassage } : card,
+      ),
+    });
+
+    expect(parsed.highlights[0]?.text.length).toBe(25_000);
+    expect(parsed.documents[0]?.title.length).toBe(600);
+    expect(parsed.recallCards[0]?.front.length).toBe(25_000);
+  });
 });

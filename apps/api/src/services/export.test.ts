@@ -967,4 +967,70 @@ describe("B17 export, restore, and interactive Space deletion", () => {
       .where(eq(spaces.id, spaceCId));
     expect(spaceCAfterGuard).toHaveLength(1);
   });
+
+  test("exports and restores persisted imported Highlights longer than 20,000 chars without blocking Space or unrelated Project exports", async () => {
+    const longText = "Long imported passage. ".repeat(1_000);
+    expect(longText.length).toBeGreaterThan(20_000);
+
+    const longDocId = randomUUID();
+    const longHlId = randomUUID();
+    const unrelatedProjectId = randomUUID();
+
+    await spaceDb.db.insert(documents).values({
+      id: longDocId,
+      spaceId: spaceCId,
+      kind: "book",
+      title: `Long Book ${"X".repeat(520)}`,
+      readingStatus: "archived",
+      brainStatus: "evergreen",
+      fetchStatus: "ready",
+    });
+    await spaceDb.db.insert(highlights).values({
+      id: longHlId,
+      spaceId: spaceCId,
+      documentId: longDocId,
+      text: longText,
+      note: longText,
+      contentHash: sha256Hex(longText),
+    });
+    await spaceDb.db.insert(projects).values({
+      id: unrelatedProjectId,
+      spaceId: spaceCId,
+      name: "Unrelated Project",
+      descriptionMarkdown: "Does not contain the long highlight.",
+    });
+
+    const fullOutcome = await createSpaceExport(spaceDb.db, spaceCId, {});
+    expect(fullOutcome.kind).toBe("ok");
+    if (fullOutcome.kind === "ok") {
+      expect(
+        fullOutcome.value.manifest.highlights.find((hl) => hl.id === longHlId)
+          ?.text,
+      ).toBe(longText);
+      const restoreOutcome = await restoreSpaceExport(
+        spaceDb,
+        { userId: USER_C, spaceId: spaceCId },
+        { manifest: fullOutcome.value.manifest },
+      );
+      expect(restoreOutcome.kind).toBe("ok");
+      const [restoredHl] = await spaceDb.db
+        .select({ text: highlights.text })
+        .from(highlights)
+        .where(eq(highlights.id, longHlId));
+      expect(restoredHl?.text).toBe(longText);
+    }
+
+    const unrelatedOutcome = await createSpaceExport(spaceDb.db, spaceCId, {
+      projectId: unrelatedProjectId,
+    });
+    expect(unrelatedOutcome.kind).toBe("ok");
+    if (unrelatedOutcome.kind === "ok") {
+      expect(unrelatedOutcome.value.manifest.scope).toEqual({
+        kind: "project",
+        projectId: unrelatedProjectId,
+        projectName: "Unrelated Project",
+      });
+      expect(unrelatedOutcome.value.manifest.highlights).toHaveLength(0);
+    }
+  });
 });

@@ -1,10 +1,6 @@
 import { z } from "zod";
 import { HighlightProvenanceSchema } from "./highlights";
-import {
-  type KnowledgeEntityType,
-  KnowledgeEntityTypeSchema,
-  NoteSlugSchema,
-} from "./notes";
+import { type KnowledgeEntityType, KnowledgeEntityTypeSchema } from "./notes";
 import { ProjectStatusSchema } from "./projects";
 import {
   ExposureSurfaceSchema,
@@ -76,7 +72,7 @@ export const ExportScopeSchema = z.discriminatedUnion("kind", [
   z.strictObject({
     kind: z.literal("project"),
     projectId: z.uuid(),
-    projectName: z.string().min(1).max(200),
+    projectName: z.string().min(1),
   }),
 ]);
 export type ExportScope = z.infer<typeof ExportScopeSchema>;
@@ -84,7 +80,7 @@ export type ExportScope = z.infer<typeof ExportScopeSchema>;
 export const ExportSourceSchema = z.strictObject({
   id: z.uuid(),
   kind: SourceKindSchema,
-  name: z.string().min(1).max(200),
+  name: z.string().min(1),
   externalId: z.string().nullable(),
   lastSyncedAt: IsoDatetimeSchema.nullable(),
   createdAt: IsoDatetimeSchema,
@@ -94,8 +90,8 @@ export type ExportSource = z.infer<typeof ExportSourceSchema>;
 
 export const ExportProjectSchema = z.strictObject({
   id: z.uuid(),
-  name: z.string().min(1).max(200),
-  descriptionMarkdown: z.string().max(100_000),
+  name: z.string().min(1),
+  descriptionMarkdown: z.string(),
   status: ProjectStatusSchema,
   learningPaused: z.boolean(),
   createdAt: IsoDatetimeSchema,
@@ -107,7 +103,7 @@ export const ExportDocumentSchema = z.strictObject({
   id: z.uuid(),
   sourceId: z.uuid().nullable(),
   kind: DocumentKindSchema,
-  title: z.string().min(1).max(500),
+  title: z.string().min(1),
   author: z.string().nullable(),
   canonicalUrl: z.string().nullable(),
   asin: z.string().nullable(),
@@ -141,20 +137,20 @@ export const ExportHighlightSchema = z
   .strictObject({
     id: z.uuid(),
     documentId: z.uuid().nullable(),
-    text: z.string().min(1).max(20_000),
-    note: z.string().max(20_000).nullable(),
-    color: z.string().max(32).nullable(),
-    locationStart: z.string().max(128).nullable(),
-    locationEnd: z.string().max(128).nullable(),
-    chapter: z.string().max(256).nullable(),
+    text: z.string().min(1),
+    note: z.string().nullable(),
+    color: z.string().nullable(),
+    locationStart: z.string().nullable(),
+    locationEnd: z.string().nullable(),
+    chapter: z.string().nullable(),
     anchor: JsonObjectSchema,
     provenance: HighlightProvenanceSchema.nullable(),
-    attributedTo: z.string().max(256).nullable(),
-    attributedWork: z.string().max(512).nullable(),
+    attributedTo: z.string().nullable(),
+    attributedWork: z.string().nullable(),
     attributedUrl: z.string().nullable(),
-    attributedLocator: z.string().max(128).nullable(),
+    attributedLocator: z.string().nullable(),
     convertedFromDocumentId: z.uuid().nullable(),
-    contentHash: z.string().min(1).max(128),
+    contentHash: z.string().min(1),
     importExternalId: z.string().nullable(),
     importExternalIds: z.array(z.string().min(1)).default([]),
     importContentHash: z.string().nullable(),
@@ -175,9 +171,9 @@ export type ExportHighlight = z.infer<typeof ExportHighlightSchema>;
 
 export const ExportNoteSchema = z.strictObject({
   id: z.uuid(),
-  title: z.string().min(1).max(300),
-  slug: NoteSlugSchema,
-  bodyMarkdown: z.string().max(200_000),
+  title: z.string().min(1),
+  slug: z.string().min(1),
+  bodyMarkdown: z.string(),
   createdAt: IsoDatetimeSchema,
   updatedAt: IsoDatetimeSchema,
 });
@@ -185,9 +181,9 @@ export type ExportNote = z.infer<typeof ExportNoteSchema>;
 
 export const ExportTagSchema = z.strictObject({
   id: z.uuid(),
-  name: z.string().min(1).max(128),
-  slug: z.string().min(1).max(128),
-  color: z.string().max(32).nullable(),
+  name: z.string().min(1),
+  slug: z.string().min(1),
+  color: z.string().nullable(),
   createdAt: IsoDatetimeSchema,
   updatedAt: IsoDatetimeSchema,
 });
@@ -257,8 +253,8 @@ export const ExportRecallCardSchema = z
     highlightId: z.uuid().nullable(),
     noteId: z.uuid().nullable(),
     mode: RecallModeSchema,
-    front: z.string().min(1).max(20_000),
-    back: z.string().max(20_000).nullable(),
+    front: z.string().min(1),
+    back: z.string().nullable(),
     dueAt: IsoDatetimeSchema,
     stability: z.number(),
     difficulty: z.number(),
