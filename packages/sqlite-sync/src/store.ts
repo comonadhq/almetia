@@ -3404,26 +3404,33 @@ export function createLocalSpaceStore(
         }
       }
 
-      const queuedNoteOps = driver
+      const replaceableNoteOps = driver
         .all(
-          `select id, payload_json
+          `select id, status, payload_json
            from sync_outbox
            where kind = 'note.upsert'
-             and status = 'queued'
-             and attempt_count = 0
-             and dispatched = 0
+             and ((status = 'queued' and attempt_count = 0 and dispatched = 0) or status = 'failed')
              and (? = '' or space_id = ? or space_id = '')
            order by rowid asc`,
           [spaceId, spaceId],
         )
         .map((row) =>
-          z.object({ id: z.string(), payload_json: z.string() }).parse(row),
+          z
+            .object({
+              id: z.string(),
+              status: OutboxStatusSchema,
+              payload_json: z.string(),
+            })
+            .parse(row),
         );
 
-      const supersedeIds: string[] = [];
+      const supersedeIds: {
+        readonly id: string;
+        readonly status: z.infer<typeof OutboxStatusSchema>;
+      }[] = [];
       let supersededBaseSyncSeq: number | undefined;
       let supersededBaseUpdatedAt: string | undefined;
-      for (const row of queuedNoteOps) {
+      for (const row of replaceableNoteOps) {
         if (isOutboxInFlight(row.id)) continue;
         try {
           const parsed = OutboxPayloadRecordSchema.safeParse(
@@ -3439,21 +3446,23 @@ export function createLocalSpaceStore(
               row.id === input.supersedeOpId) ||
             (resolvedNoteId !== undefined && rowNoteId === resolvedNoteId);
           if (matches) {
-            supersedeIds.push(row.id);
-            if (
-              supersededBaseSyncSeq === undefined &&
-              typeof parsed.data.baseSyncSeq === "number" &&
-              Number.isInteger(parsed.data.baseSyncSeq) &&
-              parsed.data.baseSyncSeq >= 0
-            ) {
-              supersededBaseSyncSeq = parsed.data.baseSyncSeq;
-            }
-            if (
-              supersededBaseUpdatedAt === undefined &&
-              typeof parsed.data.baseUpdatedAt === "string" &&
-              parsed.data.baseUpdatedAt.length > 0
-            ) {
-              supersededBaseUpdatedAt = parsed.data.baseUpdatedAt;
+            supersedeIds.push({ id: row.id, status: row.status });
+            if (row.status === "queued") {
+              if (
+                supersededBaseSyncSeq === undefined &&
+                typeof parsed.data.baseSyncSeq === "number" &&
+                Number.isInteger(parsed.data.baseSyncSeq) &&
+                parsed.data.baseSyncSeq >= 0
+              ) {
+                supersededBaseSyncSeq = parsed.data.baseSyncSeq;
+              }
+              if (
+                supersededBaseUpdatedAt === undefined &&
+                typeof parsed.data.baseUpdatedAt === "string" &&
+                parsed.data.baseUpdatedAt.length > 0
+              ) {
+                supersededBaseUpdatedAt = parsed.data.baseUpdatedAt;
+              }
             }
           }
         } catch {}
@@ -3479,12 +3488,23 @@ export function createLocalSpaceStore(
       });
 
       driver.transaction(() => {
-        for (const oldId of supersedeIds) {
-          if (isOutboxInFlight(oldId)) continue;
-          driver.run(
-            "delete from sync_outbox where id = ? and status = 'queued' and attempt_count = 0 and dispatched = 0",
-            [oldId],
-          );
+        for (const oldEntry of supersedeIds) {
+          if (isOutboxInFlight(oldEntry.id)) continue;
+          if (oldEntry.status === "failed") {
+            driver.run(
+              "update sync_outbox set supersedes_op_id = null where supersedes_op_id = ?",
+              [oldEntry.id],
+            );
+            driver.run(
+              "delete from sync_outbox where id = ? and status = 'failed'",
+              [oldEntry.id],
+            );
+          } else {
+            driver.run(
+              "delete from sync_outbox where id = ? and status = 'queued' and attempt_count = 0 and dispatched = 0",
+              [oldEntry.id],
+            );
+          }
         }
         const persistedClientOpId = resolvePersistedClientOpId(
           op.clientOpId,

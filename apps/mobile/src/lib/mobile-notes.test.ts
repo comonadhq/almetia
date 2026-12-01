@@ -1246,4 +1246,110 @@ describe("mobile offline Evergreen Notes", () => {
     expect(store.listOutbox({ spaceId: SPACE_ID })).toHaveLength(0);
     store.close();
   });
+
+  test("keeps failed mobile Note drafts navigable in the Notes list and replaces the failed op when corrected", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceId(SPACE_ID);
+    store.setActiveSpaceOwner(SPACE_ID, USER_ID);
+    markMobileSpaceVerified({
+      userId: USER_ID,
+      spaceId: SPACE_ID,
+      syncEpoch: getMobileSyncEpoch(),
+      store,
+    });
+
+    const created = saveMobileNoteDraft({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      title: "Conflict Draft",
+      slug: "server-taken-slug",
+      bodyMarkdown: "Draft text written offline.",
+      createdAtIso: "2026-12-01T15:30:00.000Z",
+    });
+    expect(created.kind).toBe("ok");
+    if (created.kind !== "ok") {
+      throw new Error("Expected initial draft save to succeed");
+    }
+
+    const failedReport = await flushOutbox({
+      store,
+      apiBaseUrl: "https://api.almetia.test",
+      authToken: "token",
+      spaceId: SPACE_ID,
+      fetchFn: async (_url, init) => {
+        const parsed = z
+          .object({
+            ops: z.array(z.object({ clientOpId: z.string() })),
+          })
+          .parse(JSON.parse(String(init?.body ?? "{}")));
+        return new Response(
+          JSON.stringify({
+            results: parsed.ops.map((op) => ({
+              clientOpId: op.clientOpId,
+              kind: "note.upsert",
+              status: "conflict",
+              reason: "duplicate_name",
+              message: "A Note with this slug already exists",
+            })),
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+    expect(failedReport.failedCount).toBe(1);
+
+    const listAfterFailure = readVerifiedNotesView({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+    });
+    expect(listAfterFailure.notes).toHaveLength(1);
+    expect(listAfterFailure.notes[0]?.id).toBe(created.routeId);
+    expect(listAfterFailure.notes[0]?.syncFailed).toBe(true);
+    expect(listAfterFailure.notes[0]?.syncError).toContain("duplicate_name");
+    expect(listAfterFailure.notes[0]?.bodyMarkdown).toBe(
+      "Draft text written offline.",
+    );
+
+    const reopenedDetail = readVerifiedNoteDetail({
+      routeId: created.routeId,
+      sessionUserId: USER_ID,
+      getStore: () => store,
+    });
+    expect(reopenedDetail.note?.id).toBe(created.routeId);
+    expect(reopenedDetail.note?.syncFailed).toBe(true);
+
+    const replacedRoutes: string[] = [];
+    const fixed = commitMobileNoteDraftEdit({
+      currentRouteId: created.routeId,
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      noteId: null,
+      title: "Conflict Draft",
+      slug: "unique-fixed-slug",
+      bodyMarkdown: "Draft text written offline.",
+      onReplaceRoute: (nextRouteId) => {
+        replacedRoutes.push(nextRouteId);
+      },
+      createdAtIso: "2026-12-01T15:31:00.000Z",
+    });
+    expect(fixed.kind).toBe("ok");
+    if (fixed.kind !== "ok") {
+      throw new Error("Expected corrected draft save to succeed");
+    }
+    expect(replacedRoutes).toEqual([fixed.routeId]);
+
+    const listAfterFix = readVerifiedNotesView({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+    });
+    expect(listAfterFix.failedItems).toHaveLength(0);
+    expect(listAfterFix.notes).toHaveLength(1);
+    expect(listAfterFix.notes[0]?.id).toBe(fixed.routeId);
+    expect(listAfterFix.notes[0]?.slug).toBe("unique-fixed-slug");
+    expect(listAfterFix.notes[0]?.syncFailed).toBe(false);
+    expect(store.listOutbox({ spaceId: SPACE_ID })).toHaveLength(1);
+    store.close();
+  });
 });

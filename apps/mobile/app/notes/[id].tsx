@@ -390,8 +390,10 @@ export default function MobileNoteDetailScreen() {
               multiline
               style={[styles.input, styles.markdownInput]}
             />
-            {statusMessage ? (
-              <Text style={styles.status}>{statusMessage}</Text>
+            {(statusMessage ?? view.note.syncError) ? (
+              <Text style={styles.status}>
+                {statusMessage ?? view.note.syncError}
+              </Text>
             ) : null}
             <View style={styles.actionRow}>
               <Pressable

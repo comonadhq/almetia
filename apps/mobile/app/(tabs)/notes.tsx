@@ -124,21 +124,25 @@ export default function MobileNotesScreen() {
     [handleRefresh, reloadVerified],
   );
 
-  const handleDiscardFailed = useCallback((id: string) => {
-    const activeUserId = sessionUserIdRef.current;
-    if (retryInFlightRef.current || activeUserId === null) return;
-    const store = getMobileSpaceStore();
-    const spaceId = resolveAuthorizedMobileSpaceId({
-      sessionUserId: activeUserId,
-      getStore: () => store,
-    });
-    if (spaceId === null) {
-      setNotes([]);
-      setFailedItems([]);
-      return;
-    }
-    setFailedItems(discardFailedOutboxEntry(store, id, spaceId));
-  }, []);
+  const handleDiscardFailed = useCallback(
+    (id: string) => {
+      const activeUserId = sessionUserIdRef.current;
+      if (retryInFlightRef.current || activeUserId === null) return;
+      const store = getMobileSpaceStore();
+      const spaceId = resolveAuthorizedMobileSpaceId({
+        sessionUserId: activeUserId,
+        getStore: () => store,
+      });
+      if (spaceId === null) {
+        setNotes([]);
+        setFailedItems([]);
+        return;
+      }
+      setFailedItems(discardFailedOutboxEntry(store, id, spaceId));
+      reloadVerified();
+    },
+    [reloadVerified],
+  );
 
   const handleCreateDraft = useCallback(() => {
     setComposerError(null);
@@ -277,7 +281,11 @@ export default function MobileNotesScreen() {
                 <Text style={styles.title} numberOfLines={2}>
                   {item.title}
                 </Text>
-                {item.pendingSync ? (
+                {item.syncFailed ? (
+                  <View style={styles.failedBadge}>
+                    <Text style={styles.failedBadgeText}>Sync failed</Text>
+                  </View>
+                ) : item.pendingSync ? (
                   <View style={styles.pendingBadge}>
                     <Text style={styles.pendingBadgeText}>Queued</Text>
                   </View>
@@ -401,6 +409,19 @@ const styles = StyleSheet.create({
     fontSize: 11,
     fontWeight: "600",
     color: "#8f4a00",
+  },
+  failedBadge: {
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: 6,
+    borderWidth: 1,
+    borderColor: "#fca5a5",
+    backgroundColor: "#fee2e2",
+  },
+  failedBadgeText: {
+    fontSize: 11,
+    fontWeight: "600",
+    color: "#991b1b",
   },
   meta: { fontSize: 12, color: LIGHT_GEIST.textMuted },
   empty: {

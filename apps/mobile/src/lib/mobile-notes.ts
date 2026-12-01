@@ -40,6 +40,8 @@ export interface MobileNoteListItem {
   readonly baseSyncSeq: number | null;
   readonly baseUpdatedAt: string | null;
   readonly pendingSync: boolean;
+  readonly syncFailed: boolean;
+  readonly syncError: string | null;
   readonly outgoingLinkCount: number;
   readonly backlinkCount: number;
 }
@@ -94,6 +96,8 @@ interface PendingNoteOp {
   readonly bodyMarkdown: string;
   readonly baseSyncSeq?: number | undefined;
   readonly baseUpdatedAt?: string | undefined;
+  readonly syncFailed: boolean;
+  readonly syncError: string | null;
   readonly createdAt: string;
 }
 
@@ -101,15 +105,19 @@ function readPendingNoteOps(
   store: LocalSpaceStore,
   spaceId: string,
 ): readonly PendingNoteOp[] {
-  const ops: PendingNoteOp[] = [];
-  for (const outboxItem of store.listOutbox({ spaceId, status: "queued" })) {
+  const failedOps: PendingNoteOp[] = [];
+  const queuedOps: PendingNoteOp[] = [];
+  for (const outboxItem of store.listOutbox({ spaceId })) {
     if (outboxItem.kind !== "note.upsert") continue;
+    if (outboxItem.status !== "queued" && outboxItem.status !== "failed") {
+      continue;
+    }
     try {
       const parsed = NoteUpsertSyncOpSchema.safeParse(
         JSON.parse(outboxItem.payload_json),
       );
       if (!parsed.success) continue;
-      ops.push({
+      const entry: PendingNoteOp = {
         outboxId: outboxItem.id,
         ...(parsed.data.noteId !== undefined
           ? { noteId: parsed.data.noteId }
@@ -124,11 +132,19 @@ function readPendingNoteOps(
         ...(parsed.data.baseUpdatedAt !== undefined
           ? { baseUpdatedAt: parsed.data.baseUpdatedAt }
           : {}),
+        syncFailed: outboxItem.status === "failed",
+        syncError:
+          outboxItem.status === "failed" ? outboxItem.error_reason : null,
         createdAt: outboxItem.created_at,
-      });
+      };
+      if (outboxItem.status === "failed") {
+        failedOps.push(entry);
+      } else {
+        queuedOps.push(entry);
+      }
     } catch {}
   }
-  return ops;
+  return [...failedOps, ...queuedOps];
 }
 
 function buildMergedMobileNotes(
@@ -171,6 +187,8 @@ function buildMergedMobileNotes(
       baseSyncSeq: note.sync_seq,
       baseUpdatedAt: note.updated_at,
       pendingSync: false,
+      syncFailed: false,
+      syncError: null,
       outgoingLinkCount: outgoingByNoteId.get(note.id) ?? 0,
       backlinkCount: backlinksByNoteId.get(note.id) ?? 0,
     });
@@ -198,6 +216,8 @@ function buildMergedMobileNotes(
           baseSyncSeq: op.baseSyncSeq ?? existing.baseSyncSeq,
           baseUpdatedAt: op.baseUpdatedAt ?? existing.baseUpdatedAt,
           pendingSync: true,
+          syncFailed: op.syncFailed,
+          syncError: op.syncError,
           outgoingLinkCount: Math.max(
             existing.outgoingLinkCount,
             parsedLinkCount,
@@ -220,6 +240,8 @@ function buildMergedMobileNotes(
       baseSyncSeq: op.baseSyncSeq ?? null,
       baseUpdatedAt: op.baseUpdatedAt ?? null,
       pendingSync: true,
+      syncFailed: op.syncFailed,
+      syncError: op.syncError,
       outgoingLinkCount: parsedLinkCount,
       backlinkCount: 0,
     });
@@ -310,6 +332,9 @@ function readOutboxDraftDetailItem(
       baseSyncSeq: parsed.data.baseSyncSeq ?? null,
       baseUpdatedAt: parsed.data.baseUpdatedAt ?? null,
       pendingSync: true,
+      syncFailed: outboxItem.status === "failed",
+      syncError:
+        outboxItem.status === "failed" ? outboxItem.error_reason : null,
       outgoingLinkCount: parseNoteReferences(parsed.data.bodyMarkdown).length,
       backlinkCount: 0,
     };
