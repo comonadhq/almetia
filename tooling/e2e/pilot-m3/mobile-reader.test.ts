@@ -657,7 +657,7 @@ describe("pilot-m3 B10 Expo Reader anchor parity, 500 MB LRU eviction, and on-de
     );
 
     const driver = await openAutoSqlite(":memory:");
-    const store = createLocalSpaceStore(driver, { snapshotCacheCapBytes: 10 });
+    const store = createLocalSpaceStore(driver);
     store.initSchema();
     resetMobileSpaceVerificationState();
 
@@ -668,6 +668,7 @@ describe("pilot-m3 B10 Expo Reader anchor parity, 500 MB LRU eviction, and on-de
       userId: USER_A,
       fetchFn: apiFetch,
     });
+    store.evictSnapshotsToCap({ maxBytes: 1, pinnedDocumentId: null });
     expect(
       markMobileSpaceVerified({
         userId: USER_A,

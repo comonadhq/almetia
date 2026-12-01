@@ -1759,26 +1759,33 @@ export function createLocalSpaceStore(
     return first !== undefined && CountRowSchema.parse(first).count > 0;
   }
 
-  function evictSnapshotsToCapInTx(options?: {
-    readonly maxBytes?: number | undefined;
-    readonly pinnedDocumentId?: string | null | undefined;
-    readonly nowIso?: string | undefined;
-  }): SnapshotEvictionReport {
-    const effectiveCap = Math.max(
-      1,
-      options?.maxBytes ?? snapshotCacheCapBytes,
+  function isDocumentReadForEviction(documentId: string): boolean {
+    const rows = driver.all(
+      `select count(*) as count
+       from documents
+       where id = ?
+         and deleted_at is null
+         and (reading_status = 'archived' or reading_progress >= 0.9)`,
+      [documentId],
     );
-    const effectivePin =
-      options?.pinnedDocumentId !== undefined
-        ? options.pinnedDocumentId
-        : pinnedDocumentId;
-    const evictedAtIso = options?.nowIso ?? new Date().toISOString();
+    const first = rows[0];
+    return first !== undefined && CountRowSchema.parse(first).count > 0;
+  }
 
+  function evictReadSnapshotsInTx(options: {
+    readonly targetBytes: number;
+    readonly pinnedDocumentId: string | null;
+    readonly nowIso: string;
+  }): {
+    readonly evictedDocumentIds: readonly string[];
+    readonly freedBytes: number;
+    readonly remainingBytes: number;
+  } {
     let remainingBytes = readTotalSnapshotBytes();
     const evictedDocumentIds: string[] = [];
     let freedBytes = 0;
 
-    if (remainingBytes > effectiveCap) {
+    if (remainingBytes > options.targetBytes) {
       const candidates = driver
         .all(
           `select
@@ -1801,12 +1808,12 @@ export function createLocalSpaceStore(
              and (? is null or ds.document_id <> ?)
            group by ds.document_id, ds.space_id
            order by recent_accessed_at asc, oldest_captured_at asc, ds.document_id asc`,
-          [effectivePin, effectivePin],
+          [options.pinnedDocumentId, options.pinnedDocumentId],
         )
         .map((row) => EvictionCandidateRowSchema.parse(row));
 
       for (const candidate of candidates) {
-        if (remainingBytes <= effectiveCap) {
+        if (remainingBytes <= options.targetBytes) {
           break;
         }
         driver.run(
@@ -1825,7 +1832,7 @@ export function createLocalSpaceStore(
             candidate.document_id,
             candidate.space_id,
             candidate.latest_snapshot_id,
-            evictedAtIso,
+            options.nowIso,
           ],
         );
         remainingBytes = Math.max(0, remainingBytes - candidate.doc_bytes);
@@ -1834,13 +1841,40 @@ export function createLocalSpaceStore(
       }
     }
 
-    const autoCachePaused = remainingBytes > effectiveCap;
-    setSnapshotAutoCachePaused(autoCachePaused);
-
     return {
       evictedDocumentIds,
       freedBytes,
       remainingBytes,
+    };
+  }
+
+  function evictSnapshotsToCapInTx(options?: {
+    readonly maxBytes?: number | undefined;
+    readonly pinnedDocumentId?: string | null | undefined;
+    readonly nowIso?: string | undefined;
+  }): SnapshotEvictionReport {
+    const effectiveCap = Math.max(
+      1,
+      options?.maxBytes ?? snapshotCacheCapBytes,
+    );
+    const effectivePin =
+      options?.pinnedDocumentId !== undefined
+        ? options.pinnedDocumentId
+        : pinnedDocumentId;
+    const evictedAtIso = options?.nowIso ?? new Date().toISOString();
+
+    const evicted = evictReadSnapshotsInTx({
+      targetBytes: effectiveCap,
+      pinnedDocumentId: effectivePin,
+      nowIso: evictedAtIso,
+    });
+    const autoCachePaused = evicted.remainingBytes > effectiveCap;
+    setSnapshotAutoCachePaused(autoCachePaused);
+
+    return {
+      evictedDocumentIds: evicted.evictedDocumentIds,
+      freedBytes: evicted.freedBytes,
+      remainingBytes: evicted.remainingBytes,
       autoCachePaused,
     };
   }
@@ -2035,19 +2069,38 @@ export function createLocalSpaceStore(
         evictSnapshotsToCapInTx();
       }
 
+      let pausedDuringPage = false;
+
       for (const snap of payload.snapshots) {
         observedSpaceId ??= snap.spaceId;
         const byteSize =
           snap.deletedAt === null
             ? computeUtf8ByteLength(snap.markdownContent)
             : 0;
-        if (
+        const isUnpinnedNewSnapshot =
           snap.deletedAt === null &&
-          isSnapshotAutoCachePaused() &&
           snap.documentId !== pinnedDocumentId &&
-          !hasActiveSnapshotForDocument(snap.documentId)
-        ) {
-          continue;
+          !hasActiveSnapshotForDocument(snap.documentId);
+        if (isUnpinnedNewSnapshot) {
+          if (isSnapshotAutoCachePaused()) {
+            pausedDuringPage = true;
+            continue;
+          }
+          if (
+            !isDocumentReadForEviction(snap.documentId) &&
+            readTotalSnapshotBytes() + byteSize > snapshotCacheCapBytes
+          ) {
+            evictReadSnapshotsInTx({
+              targetBytes: Math.max(0, snapshotCacheCapBytes - byteSize),
+              pinnedDocumentId,
+              nowIso: new Date().toISOString(),
+            });
+            if (readTotalSnapshotBytes() + byteSize > snapshotCacheCapBytes) {
+              setSnapshotAutoCachePaused(true);
+              pausedDuringPage = true;
+              continue;
+            }
+          }
         }
         driver.run(
           `insert into document_snapshots (
@@ -2088,9 +2141,19 @@ export function createLocalSpaceStore(
         driver.run("delete from evicted_snapshots where document_id = ?", [
           snap.documentId,
         ]);
+        if (
+          snap.deletedAt === null &&
+          readTotalSnapshotBytes() > snapshotCacheCapBytes
+        ) {
+          const midReport = evictSnapshotsToCapInTx();
+          if (midReport.autoCachePaused) {
+            pausedDuringPage = true;
+          }
+        }
       }
 
       if (
+        !pausedDuringPage &&
         (payload.documents.length > 0 || payload.snapshots.length > 0) &&
         (readTotalSnapshotBytes() > snapshotCacheCapBytes ||
           isSnapshotAutoCachePaused())

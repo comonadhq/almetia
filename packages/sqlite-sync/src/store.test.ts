@@ -2975,4 +2975,67 @@ describe("@almetia/sqlite-sync", () => {
     expect(migratedSnap?.last_accessed_at).toBe("2026-11-29T00:00:00.000Z");
     migratedStore.close();
   });
+
+  test("pauses snapshot insertion mid-page as soon as unread storage would exceed the cache cap", async () => {
+    const spaceId = "11111111-1111-4111-8111-111111111111";
+    const docU1 = "33333333-3333-4333-8333-333333333301";
+    const docU2 = "33333333-3333-4333-8333-333333333302";
+    const docU3 = "33333333-3333-4333-8333-333333333303";
+    const docU4 = "33333333-3333-4333-8333-333333333304";
+    const chunk = "a".repeat(100);
+
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver, { snapshotCacheCapBytes: 250 });
+    store.initSchema();
+    store.setActiveSpaceId(spaceId);
+
+    store.applyDelta({
+      cursorXid: 1,
+      cursorSeq: 8,
+      nextCursor: { xid: 1, seq: 8 },
+      hasMore: false,
+      documents: [docU1, docU2, docU3, docU4].map((id, idx) => ({
+        id,
+        spaceId,
+        kind: "web",
+        title: `Unread ${idx + 1}`,
+        author: null,
+        canonicalUrl: `https://example.com/u-${idx + 1}`,
+        readingStatus: "inbox",
+        brainStatus: "none",
+        fetchStatus: "ready",
+        readingProgress: 0,
+        syncSeq: idx + 1,
+        syncXid: 1,
+        updatedAt: `2026-12-01T00:0${idx}:00.000Z`,
+        deletedAt: null,
+      })),
+      snapshots: [docU1, docU2, docU3, docU4].map((docId, idx) => ({
+        id: `snap-u-${idx + 1}`,
+        spaceId,
+        documentId: docId,
+        markdownContent: chunk,
+        extractedWith: "defuddle",
+        contentHash: `hash-u-${idx + 1}`,
+        syncSeq: idx + 5,
+        syncXid: 1,
+        capturedAt: `2026-12-01T00:0${idx}:00.000Z`,
+        deletedAt: null,
+      })),
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+    });
+
+    expect(store.getSnapshotCacheStats().autoCachePaused).toBe(true);
+    expect(store.getSnapshotCacheStats().totalBytes).toBeLessThanOrEqual(250);
+    expect(store.getDocumentDownloadState(docU1)).toBe("downloaded");
+    expect(store.getDocumentDownloadState(docU2)).toBe("downloaded");
+    expect(store.getDocumentDownloadState(docU3)).toBe("not_downloaded");
+    expect(store.getDocumentDownloadState(docU4)).toBe("not_downloaded");
+    store.close();
+  });
 });
