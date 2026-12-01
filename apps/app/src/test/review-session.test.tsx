@@ -518,4 +518,123 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
     ).toBeNull();
     expect(screen.queryByRole("button", { name: /Reveal Answer/i })).toBeNull();
   });
+
+  test("keeps current card open and avoids orphan Notes when review.recordEvents returns a rejected outcome", async () => {
+    const user = userEvent.setup();
+    let noteCreateCalls = 0;
+    const mockFetch = async (
+      input: RequestInfo | URL,
+      init?: RequestInit,
+    ): Promise<Response> => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      if (url.includes("/trpc/space.me")) {
+        return trpcOk({
+          id: SPACE_A,
+          ownerId: OWNER_A,
+          name: "Pilot Space",
+          inboxSlug: "0123456789",
+          plan: "pro",
+          createdAt: "2026-11-01T00:00:00.000Z",
+        });
+      }
+      if (url.includes("/trpc/review.daily")) {
+        return trpcOk(makePlan());
+      }
+      if (url.includes("/trpc/review.recordEvents")) {
+        const parsed = readTrpcInput(url, init) as {
+          events: readonly { clientEventId: string; mode: string }[];
+        };
+        return trpcOk({
+          outcomes: parsed.events.map((ev) => ({
+            clientEventId: ev.clientEventId,
+            status: "rejected",
+            reason: ev.mode === "recall" ? "card_not_found" : "not_enrolled",
+            message:
+              ev.mode === "recall"
+                ? "Recall Card was deleted on another device."
+                : "Learning enrolment is paused for this subject.",
+          })),
+        });
+      }
+      if (url.includes("/trpc/notes.create")) {
+        noteCreateCalls += 1;
+        return trpcOk({
+          note: {
+            id: "99999999-9999-4999-8999-999999999999",
+            spaceId: SPACE_A,
+            title: "Orphan",
+            slug: "orphan",
+            bodyMarkdown: "Body",
+            syncSeq: 1,
+            syncXid: 1,
+            createdAt: "2026-12-01T12:00:00.000Z",
+            updatedAt: "2026-12-01T12:00:00.000Z",
+          },
+          outgoingLinks: [],
+          backlinks: [],
+        });
+      }
+      if (url.includes("/trpc/projects.list")) {
+        return trpcOk({ projects: [] });
+      }
+      if (url.includes("/trpc/highlights.list")) {
+        return trpcOk({ highlights: [] });
+      }
+      if (url.includes("/trpc/notes.list")) {
+        return trpcOk({ notes: [] });
+      }
+      if (url.includes("/trpc/documents.list")) {
+        return trpcOk({ documents: [] });
+      }
+      return trpcOk({});
+    };
+    globalThis.fetch = mockFetch as typeof fetch;
+
+    const { default: DailyRecallPage } =
+      await import("@/app/(portal)/recall/page");
+    render(<DailyRecallPage />);
+
+    await screen.findByText("Spaced retrieval builds durable memory traces.");
+    await user.click(screen.getByRole("button", { name: /Continue/i }));
+    await waitFor(() => {
+      expect(
+        screen.getByText("Spaced retrieval builds durable memory traces."),
+      ).toBeTruthy();
+      expect(
+        screen.queryByRole("button", { name: /Reveal Answer/i }),
+      ).toBeNull();
+    });
+
+    await user.click(screen.getByRole("tab", { name: /Recall/i }));
+    await screen.findByRole("button", { name: /Reveal Answer/i });
+    await user.click(screen.getByRole("button", { name: /Reveal Answer/i }));
+    await user.click(screen.getByRole("button", { name: /Good/i }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /Good/i })).toBeTruthy();
+      expect(
+        screen.queryByRole("textbox", { name: "Reflection answer" }),
+      ).toBeNull();
+    });
+
+    await user.click(screen.getByRole("tab", { name: /Reflect/i }));
+    const reflectionBox = await screen.findByRole("textbox", {
+      name: "Reflection answer",
+    });
+    await user.type(reflectionBox, "Testing rejected reflect outcome.");
+    await user.click(
+      screen.getByRole("button", { name: "Save Reflection Note" }),
+    );
+
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain(
+      "Learning enrolment is paused for this subject.",
+    );
+    expect(noteCreateCalls).toBe(0);
+    expect(screen.queryByText(/Session complete/i)).toBeNull();
+  });
 });

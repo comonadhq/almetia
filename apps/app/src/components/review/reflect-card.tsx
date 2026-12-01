@@ -41,6 +41,7 @@ import { PenLine, Save, SkipForward } from "lucide-react";
 import { useMemo, useState } from "react";
 import type { NoteMentionTarget } from "@/components/notes/note-editor";
 import {
+  assertReviewEventAccepted,
   createApiClient,
   createClientEventId,
   createNote,
@@ -170,32 +171,48 @@ export async function saveReflectNote(
 
   try {
     const client = createApiClient();
-    const noteDetail = await createNote(client, {
-      title,
-      slug,
-      bodyMarkdown: input.bodyMarkdown,
-    });
+    const response = await recordReviewEvents(client, [event]);
+    assertReviewEventAccepted(response, event.clientEventId);
     try {
-      await recordReviewEvents(client, [event]);
+      const noteDetail = await createNote(client, {
+        title,
+        slug,
+        bodyMarkdown: input.bodyMarkdown,
+      });
       await pruneCachedDailyReviewPlans({
         spaceId: input.spaceId,
         events: [event],
       }).catch(() => undefined);
-    } catch (eventErr) {
-      if (isOfflineNetworkFailure(eventErr)) {
-        await enqueueOfflineReviewEvent({
+      return {
+        mode: "online",
+        event,
+        noteDetail,
+      };
+    } catch (noteErr) {
+      if (isOfflineNetworkFailure(noteErr)) {
+        const offlineDraft = await saveOfflineNoteDraft({
           spaceId: input.spaceId,
-          event,
+          noteId: null,
+          title,
+          slug,
+          bodyMarkdown: input.bodyMarkdown,
+          autoAllocateSlug: true,
+          ...(input.existingSlugs !== undefined
+            ? { extraOccupiedSlugs: input.existingSlugs }
+            : {}),
         });
-      } else {
-        throw eventErr;
+        await pruneCachedDailyReviewPlans({
+          spaceId: input.spaceId,
+          events: [event],
+        }).catch(() => undefined);
+        return {
+          mode: "offline",
+          event,
+          offlineDraft,
+        };
       }
+      throw noteErr;
     }
-    return {
-      mode: "online",
-      event,
-      noteDetail,
-    };
   } catch (err) {
     if (isOfflineNetworkFailure(err)) {
       return queueOffline();

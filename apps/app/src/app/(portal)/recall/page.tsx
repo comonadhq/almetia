@@ -52,6 +52,7 @@ import {
   selectCurrentReviewItem,
 } from "@/components/review/review-session";
 import {
+  assertReviewEventAccepted,
   createApiClient,
   createClientEventId,
   type DailyReviewPlan,
@@ -498,7 +499,8 @@ function DailyReviewWorkspace() {
       } else {
         try {
           const client = createApiClient();
-          await recordReviewEvents(client, [event]);
+          const response = await recordReviewEvents(client, [event]);
+          assertReviewEventAccepted(response, event.clientEventId);
           if (spaceId !== null) {
             await pruneCachedDailyReviewPlans({
               spaceId,
@@ -567,7 +569,8 @@ function DailyReviewWorkspace() {
         } else {
           try {
             const client = createApiClient();
-            await recordReviewEvents(client, [event]);
+            const response = await recordReviewEvents(client, [event]);
+            assertReviewEventAccepted(response, event.clientEventId);
             if (spaceId !== null) {
               await pruneCachedDailyReviewPlans({
                 spaceId,

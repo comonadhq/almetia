@@ -36,6 +36,7 @@ import {
   ProjectStatusSchema,
   RecallModeSchema,
   type ReviewEventInput,
+  type ReviewEventOutcome,
   ReviewEventOutcomeSchema,
   type ReviewRating,
   SYNC_PUSH_OP_KINDS,
@@ -1772,6 +1773,36 @@ export function recordReviewEvents(
     () => client.trpc.review.recordEvents.mutate({ events: [...events] }),
     RecordReviewEventsResponseSchema,
   );
+}
+
+export function assertReviewEventAccepted(
+  response: RecordReviewEventsResponse,
+  clientEventId: ClientEventId,
+): ReviewEventOutcome {
+  const outcome = response.outcomes.find(
+    (entry) => entry.clientEventId === clientEventId,
+  );
+  if (outcome === undefined) {
+    throw new ApiClientError(
+      500,
+      "Server returned no outcome for the review event.",
+    );
+  }
+  switch (outcome.status) {
+    case "recorded":
+    case "duplicate":
+      return outcome;
+    case "conflict":
+      throw new ApiClientError(409, outcome.message);
+    case "rejected":
+      throw new ApiClientError(409, outcome.message, {
+        reason: outcome.reason,
+      });
+    default: {
+      const unhandled: never = outcome;
+      return unhandled;
+    }
+  }
 }
 
 export function setLearningEnrolment(
