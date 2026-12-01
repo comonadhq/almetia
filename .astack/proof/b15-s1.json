@@ -92,6 +92,10 @@
       "obligation": "B15-OFFLINE-1"
     },
     {
+      "path": "apps/desktop/src/main/space-guard.test.ts",
+      "obligation": "B15-OFFLINE-1"
+    },
+    {
       "path": "tooling/e2e/pilot-m1/sync.test.ts",
       "obligation": "B15-OFFLINE-1"
     },
