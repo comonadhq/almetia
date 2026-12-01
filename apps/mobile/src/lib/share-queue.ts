@@ -551,15 +551,38 @@ export async function writePendingCaptureAtomic(
   return fileName;
 }
 
+export async function listPendingAppGroupCaptureIds(
+  backend?: AppGroupFileBackend | null,
+): Promise<readonly string[]> {
+  const resolved = resolveAppGroupBackend(backend);
+  if (resolved === null) {
+    return [];
+  }
+  const files = await resolved.listFiles(PENDING_CAPTURES_DIR);
+  return files
+    .filter((fileName) => isEligibleCaptureFileName(fileName))
+    .map((fileName) => fileName.slice(0, -".json".length));
+}
+
 export async function countPendingAppGroupCaptures(
   backend?: AppGroupFileBackend | null,
 ): Promise<number> {
-  const resolved = resolveAppGroupBackend(backend);
-  if (resolved === null) {
-    return 0;
+  return (await listPendingAppGroupCaptureIds(backend)).length;
+}
+
+export async function countPendingOutboxAndAppGroup(
+  store: LocalSpaceStore | null,
+  backend?: AppGroupFileBackend | null,
+): Promise<number> {
+  const appGroupIds = await listPendingAppGroupCaptureIds(backend);
+  if (store === null) {
+    return appGroupIds.length;
   }
-  const files = await resolved.listFiles(PENDING_CAPTURES_DIR);
-  return files.filter((fileName) => isEligibleCaptureFileName(fileName)).length;
+  const uniqueIds = new Set<string>(appGroupIds);
+  for (const row of store.listOutbox()) {
+    uniqueIds.add(row.id);
+  }
+  return uniqueIds.size;
 }
 
 export async function wipeAppGroupQueue(

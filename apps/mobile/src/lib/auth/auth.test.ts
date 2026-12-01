@@ -2,7 +2,9 @@ import { describe, expect, test } from "bun:test";
 import { createLocalSpaceStore, openAutoSqlite } from "@almetia/sqlite-sync";
 import { createClient, type Session } from "@supabase/supabase-js";
 import {
+  type AppGroupFileBackend,
   createInMemoryAppGroupBackend,
+  drainAppGroupShareQueue,
   PENDING_CAPTURES_DIR,
   PROJECTS_SNAPSHOT_FILE,
   QUARANTINE_DIR,
@@ -1144,6 +1146,97 @@ describe("@almetia/mobile auth storage and callback helpers", () => {
         warned: true,
       });
       expect(await appGroup.listFiles(PENDING_CAPTURES_DIR)).toEqual([]);
+    } finally {
+      setDefaultAppGroupBackendForTests(undefined);
+      store.close();
+    }
+  });
+
+  test("never misses or double-counts a capture moving from App Group to SQLite outbox during sign-out or Space-switch pending check", async () => {
+    const spaceA = "11111111-1111-4111-8111-111111111111";
+    const captureId = "44444444-4444-4444-8444-444444444491";
+
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceId(spaceA);
+
+    const { backend: secBackend } = createLimitEnforcingBackend(2048);
+    const storage = createChunkedSecureStorage(secBackend);
+    await storage.setItem("sb-almetia-auth-token", '{"access_token":"jwt-a"}');
+
+    const baseAppGroup = createInMemoryAppGroupBackend();
+    await writePendingCaptureAtomic(baseAppGroup, {
+      version: 1,
+      captureId,
+      spaceId: spaceA,
+      kind: "url",
+      url: "https://example.com/in-flight-drain-capture",
+      createdAt: "2026-12-01T10:35:00.000Z",
+    });
+
+    let drainedDuringCount = false;
+    const racingAppGroup: AppGroupFileBackend = {
+      writeFileAtomic: (p, c) => baseAppGroup.writeFileAtomic(p, c),
+      readFile: (p) => baseAppGroup.readFile(p),
+      deleteFile: (p) => baseAppGroup.deleteFile(p),
+      moveFileAtomic: (f, t) => baseAppGroup.moveFileAtomic(f, t),
+      wipeQueue: () => baseAppGroup.wipeQueue(),
+      async listFiles(dir) {
+        if (!drainedDuringCount && dir === PENDING_CAPTURES_DIR) {
+          drainedDuringCount = true;
+          await drainAppGroupShareQueue({
+            store,
+            authorizedSpaceId: spaceA,
+            backend: baseAppGroup,
+          });
+        }
+        return baseAppGroup.listFiles(dir);
+      },
+    };
+    setDefaultAppGroupBackendForTests(racingAppGroup);
+
+    try {
+      let warnedCount = 0;
+      const outcome = await performMobileSignOut({
+        store,
+        storage,
+        confirmDiscardPending: (count) => {
+          warnedCount = count;
+          return false;
+        },
+      });
+      expect(warnedCount).toBe(1);
+      expect(outcome).toEqual({
+        status: "cancelled",
+        pendingCount: 1,
+        warned: true,
+      });
+      expect(store.countPendingOutbox()).toBe(1);
+
+      await writePendingCaptureAtomic(baseAppGroup, {
+        version: 1,
+        captureId,
+        spaceId: spaceA,
+        kind: "url",
+        url: "https://example.com/in-flight-drain-capture",
+        createdAt: "2026-12-01T10:35:00.000Z",
+      });
+      let dedupedWarnedCount = 0;
+      const dedupedOutcome = await performMobileSignOut({
+        store,
+        storage,
+        confirmDiscardPending: (count) => {
+          dedupedWarnedCount = count;
+          return false;
+        },
+      });
+      expect(dedupedWarnedCount).toBe(1);
+      expect(dedupedOutcome).toEqual({
+        status: "cancelled",
+        pendingCount: 1,
+        warned: true,
+      });
     } finally {
       setDefaultAppGroupBackendForTests(undefined);
       store.close();

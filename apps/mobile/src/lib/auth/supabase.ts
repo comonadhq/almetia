@@ -14,7 +14,7 @@ import {
   getOpenMobileSpaceStore,
 } from "../local-db";
 import {
-  countPendingAppGroupCaptures,
+  countPendingOutboxAndAppGroup,
   wipeAppGroupQueue,
 } from "../share-queue";
 import {
@@ -254,8 +254,8 @@ export async function signOutMobile(
 ): Promise<SignOutMobileResult> {
   const client = getMobileSupabaseClient();
   return signOutCoordinator.signOut({
-    getPendingCount: () => getMobileSpaceStore().countPendingOutbox(),
-    getPendingAppGroupCount: () => countPendingAppGroupCaptures(),
+    getPendingCount: () => countPendingOutboxAndAppGroup(getMobileSpaceStore()),
+    getPendingAppGroupCount: () => 0,
     getStore: getOpenMobileSpaceStore,
     storage: getMobileAuthStorage(),
     deleteLocalDatabaseFile: deleteMobileSpaceDatabase,
@@ -285,7 +285,6 @@ export async function switchMobileSpace(
     deleteLocalDatabaseFile: deleteMobileSpaceDatabase,
     reopenStore: getMobileSpaceStore,
     resetWidget: resetDailyRecallWidget,
-    getPendingAppGroupCount: () => countPendingAppGroupCaptures(),
     wipeAppGroup: wipeAppGroupQueue,
     ...(options?.clearSessionKeys !== undefined
       ? { clearSessionKeys: options.clearSessionKeys }

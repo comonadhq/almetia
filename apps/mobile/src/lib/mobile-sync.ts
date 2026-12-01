@@ -34,7 +34,6 @@ import {
 import {
   type AppGroupFileBackend,
   clearProjectsSnapshot,
-  countPendingAppGroupCaptures,
   drainAppGroupShareQueue,
   resolveAppGroupBackend,
   type ShareDrainResult,
@@ -1104,8 +1103,7 @@ async function prepareMobileSyncSpace(
       ? {
           clearProjectsSnapshot: () =>
             clearProjectsSnapshot(options.appGroupBackend),
-          getPendingAppGroupCount: () =>
-            countPendingAppGroupCaptures(options.appGroupBackend),
+          appGroupBackend: options.appGroupBackend,
         }
       : {}),
     ...(options.wipeAppGroup !== undefined
