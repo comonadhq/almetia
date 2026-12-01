@@ -6,6 +6,7 @@ import {
   type CanonicalHighlight,
   type CanonicalImportBatch,
   computeHighlightHash,
+  normalizeBookKey,
   normalizeHighlightText,
 } from "./canonical";
 
@@ -102,20 +103,30 @@ export function parseReadwiseV2Export(raw: unknown): CanonicalImportBatch {
 
   const documents: CanonicalDocument[] = books.map((book) => {
     const docKey = book.asin ?? String(book.user_book_id);
-    const seen = new Set<string>();
+    const seenHashes = new Set<string>();
+    const seenExternalIds = new Set<string>();
     const highlights: CanonicalHighlight[] = [];
 
     for (const hl of book.highlights) {
       const text = normalizeHighlightText(hl.text);
       if (text.length === 0) continue;
+      const rawExternalId =
+        hl.id !== undefined && String(hl.id).trim().length > 0
+          ? `readwise:v2:${String(hl.id).trim()}`
+          : null;
+      if (rawExternalId !== null && seenExternalIds.has(rawExternalId)) {
+        continue;
+      }
       const locationStart =
         hl.location !== null && hl.location !== undefined
           ? String(hl.location)
           : null;
       const contentHash = computeHighlightHash(docKey, text, locationStart);
-      if (seen.has(contentHash)) continue;
-      seen.add(contentHash);
+      if (rawExternalId === null && seenHashes.has(contentHash)) continue;
+      if (rawExternalId !== null) seenExternalIds.add(rawExternalId);
+      seenHashes.add(contentHash);
       highlights.push({
+        externalId: rawExternalId,
         text,
         note: hl.note && hl.note.trim().length > 0 ? hl.note.trim() : null,
         color: hl.color ?? null,
@@ -182,8 +193,7 @@ export function parseReadwiseCsv(csvText: string): CanonicalImportBatch {
     const author = authorRaw.length > 0 ? authorRaw : null;
     const asinRaw = (row["Amazon Book ID"] ?? "").trim();
     const asin = asinRaw.length > 0 ? asinRaw : null;
-    const docKey =
-      asin ?? `${title.toLowerCase()}::${(author ?? "").toLowerCase()}`;
+    const docKey = asin ?? normalizeBookKey(title, author);
 
     let group = grouped.get(docKey);
     if (group === undefined) {
@@ -194,8 +204,11 @@ export function parseReadwiseCsv(csvText: string): CanonicalImportBatch {
     const locRaw = (row.Location ?? "").trim();
     const locationStart = locRaw.length > 0 ? locRaw : null;
     const contentHash = computeHighlightHash(docKey, text, locationStart);
-    if (group.seen.has(contentHash)) continue;
-    group.seen.add(contentHash);
+    const hlIdRaw = (row["Highlight ID"] ?? row.ID ?? "").trim();
+    const externalId = hlIdRaw.length > 0 ? `readwise:csv:${hlIdRaw}` : null;
+    const dedupeKey = externalId ?? contentHash;
+    if (group.seen.has(dedupeKey)) continue;
+    group.seen.add(dedupeKey);
 
     const noteRaw = (row.Note ?? "").trim();
     const colorRaw = (row.Color ?? "").trim();
@@ -206,6 +219,7 @@ export function parseReadwiseCsv(csvText: string): CanonicalImportBatch {
     const highlightedAtRaw = (row["Highlighted at"] ?? "").trim();
 
     group.highlights.push({
+      externalId,
       text,
       note: noteRaw.length > 0 ? noteRaw : null,
       color: colorRaw.length > 0 ? colorRaw : null,

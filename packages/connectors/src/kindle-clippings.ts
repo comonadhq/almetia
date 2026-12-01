@@ -3,6 +3,7 @@ import {
   type CanonicalHighlight,
   type CanonicalImportBatch,
   computeHighlightHash,
+  normalizeBookKey,
   normalizeHighlightText,
 } from "./canonical";
 
@@ -98,7 +99,7 @@ export function parseKindleClippings(rawText: string): CanonicalImportBatch {
     { title: string; author: string | null; entries: RawClipping[] }
   >();
   for (const entry of parsedEntries) {
-    const key = `${entry.title.toLowerCase()}::${(entry.author ?? "").toLowerCase()}`;
+    const key = normalizeBookKey(entry.title, entry.author);
     const existing = byBook.get(key);
     if (existing === undefined) {
       byBook.set(key, {
@@ -175,6 +176,7 @@ export function parseKindleClippings(rawText: string): CanonicalImportBatch {
       if (seenHashes.has(contentHash)) continue;
       seenHashes.add(contentHash);
       canonicalHighlights.push({
+        externalId: null,
         text: h.text,
         note: h.note,
         color: null,

@@ -1,6 +1,10 @@
 "use client";
 
 import {
+  type CaptureUploadProvider,
+  MAX_CAPTURE_UPLOAD_BYTES,
+} from "@almetia/schemas";
+import {
   AlertDialog,
   AlertDialogBackdrop,
   AlertDialogClose,
@@ -16,6 +20,7 @@ import {
   CardHeader,
   CardTitle,
   Field,
+  FieldDescription,
   FieldLabel,
   Input,
   SegmentedControl,
@@ -50,7 +55,100 @@ import {
   importNewsletter,
   importReadwise,
   rotateSpaceInboxSlug,
+  uploadCaptureFile,
 } from "@/lib/api";
+
+interface SelectedImportFile {
+  readonly filename: string;
+  readonly contentType: string;
+  readonly byteSize: number;
+  readonly contentText: string;
+}
+
+function formatByteSize(bytes: number): string {
+  if (bytes < 1024) return `${String(bytes)} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+async function readSelectedImportFile(
+  file: File,
+): Promise<SelectedImportFile | null> {
+  const contentText = await file.text();
+  const byteSize = new TextEncoder().encode(contentText).byteLength;
+  if (byteSize < 1) {
+    toast.error("Selected file is empty.");
+    return null;
+  }
+  if (byteSize > MAX_CAPTURE_UPLOAD_BYTES) {
+    toast.error("File exceeds the 20 MB Space upload cap.");
+    return null;
+  }
+  return {
+    filename: file.name || "import.txt",
+    contentType: file.type || "text/plain",
+    byteSize,
+    contentText,
+  };
+}
+
+function CaptureFilePicker({
+  label,
+  accept,
+  selectedFile,
+  disabled,
+  onSelect,
+  onClear,
+}: {
+  readonly label: string;
+  readonly accept: string;
+  readonly selectedFile: SelectedImportFile | null;
+  readonly disabled: boolean;
+  readonly onSelect: (file: SelectedImportFile) => void;
+  readonly onClear: () => void;
+}) {
+  async function handleFileChange(event: React.ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    if (file === undefined) return;
+    const loaded = await readSelectedImportFile(file);
+    if (loaded !== null) {
+      onSelect(loaded);
+    }
+  }
+
+  return (
+    <Field>
+      <FieldLabel>{label}</FieldLabel>
+      <Input
+        type="file"
+        accept={accept}
+        disabled={disabled}
+        onChange={(event) => void handleFileChange(event)}
+        className="h-auto py-1.5 file:mr-3 file:rounded-material-small file:border-0 file:bg-background file:px-2.5 file:py-1 file:text-xs file:font-medium file:text-foreground"
+      />
+      <FieldDescription>
+        Uploaded files stay inside your Space capture_uploads table (up to 20
+        MB) and purge automatically 30 days after completion.
+      </FieldDescription>
+      {selectedFile !== null ? (
+        <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+          <Badge variant="outline">
+            {selectedFile.filename} ({formatByteSize(selectedFile.byteSize)})
+          </Badge>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            disabled={disabled}
+            onClick={onClear}
+          >
+            Clear file
+          </Button>
+        </div>
+      ) : null}
+    </Field>
+  );
+}
 
 interface ImportCallbacks {
   readonly onStart: () => void;
@@ -61,32 +159,55 @@ interface ImportCallbacks {
 }
 
 function JsonSourceForm({
+  provider,
   title,
   description,
   placeholder,
+  fileLabel,
   fieldLabel,
   submitLabel,
   onSubmitPayload,
+  onSubmitUploadId,
   callbacks,
 }: {
+  readonly provider: CaptureUploadProvider;
   readonly title: string;
   readonly description: string;
   readonly placeholder: string;
+  readonly fileLabel: string;
   readonly fieldLabel: string;
   readonly submitLabel: string;
   readonly onSubmitPayload: (
     payload: unknown,
   ) => Promise<ImportSummaryResponse>;
+  readonly onSubmitUploadId: (
+    uploadId: string,
+  ) => Promise<ImportSummaryResponse>;
   readonly callbacks: ImportCallbacks;
 }) {
   const [text, setText] = useState("");
+  const [selectedFile, setSelectedFile] = useState<SelectedImportFile | null>(
+    null,
+  );
 
   async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     callbacks.onStart();
     try {
-      const payload: unknown = JSON.parse(text);
-      const result = await onSubmitPayload(payload);
+      let result: ImportSummaryResponse;
+      if (selectedFile !== null) {
+        const client = createApiClient();
+        const uploaded = await uploadCaptureFile(client, {
+          provider,
+          filename: selectedFile.filename,
+          contentType: selectedFile.contentType,
+          contentText: selectedFile.contentText,
+        });
+        result = await onSubmitUploadId(uploaded.upload.id);
+      } else {
+        const payload: unknown = JSON.parse(text);
+        result = await onSubmitPayload(payload);
+      }
       callbacks.onDone(result);
     } catch (err) {
       callbacks.onError(
@@ -108,10 +229,18 @@ function JsonSourceForm({
           onSubmit={(event) => void handleSubmit(event)}
           className="flex flex-col gap-3"
         >
+          <CaptureFilePicker
+            label={fileLabel}
+            accept=".json,application/json"
+            selectedFile={selectedFile}
+            disabled={callbacks.busy}
+            onSelect={setSelectedFile}
+            onClear={() => setSelectedFile(null)}
+          />
           <Field>
             <FieldLabel>{fieldLabel}</FieldLabel>
             <Textarea
-              required
+              required={selectedFile === null}
               value={text}
               onValueChange={setText}
               placeholder={placeholder}
@@ -120,7 +249,10 @@ function JsonSourceForm({
           </Field>
           <Button
             type="submit"
-            disabled={callbacks.busy}
+            disabled={
+              callbacks.busy ||
+              (selectedFile === null && text.trim().length === 0)
+            }
             className="self-start"
           >
             {callbacks.busy ? "Importing..." : submitLabel}
@@ -374,7 +506,13 @@ export default function ImportSourcesPage() {
     "v2_json" | "csv" | "reader_v3"
   >("v2_json");
   const [readwiseText, setReadwiseText] = useState("");
+  const [readwiseFile, setReadwiseFile] = useState<SelectedImportFile | null>(
+    null,
+  );
   const [clippingsText, setClippingsText] = useState("");
+  const [clippingsFile, setClippingsFile] = useState<SelectedImportFile | null>(
+    null,
+  );
   const [busy, setBusy] = useState(false);
   const [summary, setSummary] = useState<ImportSummaryResponse | null>(null);
 
@@ -399,12 +537,26 @@ export default function ImportSourcesPage() {
     callbacks.onStart();
     try {
       const client = createApiClient();
-      const payload: unknown =
-        readwiseFormat === "csv" ? readwiseText : JSON.parse(readwiseText);
-      const result = await importReadwise(client, {
-        format: readwiseFormat,
-        payload,
-      });
+      let result: ImportSummaryResponse;
+      if (readwiseFile !== null) {
+        const uploaded = await uploadCaptureFile(client, {
+          provider: "readwise",
+          filename: readwiseFile.filename,
+          contentType: readwiseFile.contentType,
+          contentText: readwiseFile.contentText,
+        });
+        result = await importReadwise(client, {
+          format: readwiseFormat,
+          uploadId: uploaded.upload.id,
+        });
+      } else {
+        const payload: unknown =
+          readwiseFormat === "csv" ? readwiseText : JSON.parse(readwiseText);
+        result = await importReadwise(client, {
+          format: readwiseFormat,
+          payload,
+        });
+      }
       callbacks.onDone(result);
     } catch (err) {
       callbacks.onError(
@@ -420,7 +572,20 @@ export default function ImportSourcesPage() {
     callbacks.onStart();
     try {
       const client = createApiClient();
-      const result = await importKindleClippings(client, clippingsText);
+      let result: ImportSummaryResponse;
+      if (clippingsFile !== null) {
+        const uploaded = await uploadCaptureFile(client, {
+          provider: "kindle_clippings",
+          filename: clippingsFile.filename,
+          contentType: clippingsFile.contentType,
+          contentText: clippingsFile.contentText,
+        });
+        result = await importKindleClippings(client, {
+          uploadId: uploaded.upload.id,
+        });
+      } else {
+        result = await importKindleClippings(client, clippingsText);
+      }
       callbacks.onDone(result);
     } catch (err) {
       callbacks.onError(
@@ -517,17 +682,32 @@ export default function ImportSourcesPage() {
                     </SegmentedControlItem>
                   </SegmentedControl>
                 </Field>
+                <CaptureFilePicker
+                  label="Upload Readwise export file"
+                  accept=".json,.csv,application/json,text/csv"
+                  selectedFile={readwiseFile}
+                  disabled={busy}
+                  onSelect={setReadwiseFile}
+                  onClear={() => setReadwiseFile(null)}
+                />
                 <Field>
                   <FieldLabel>Readwise export payload</FieldLabel>
                   <Textarea
-                    required
+                    required={readwiseFile === null}
                     value={readwiseText}
                     onValueChange={setReadwiseText}
                     placeholder="Paste Readwise JSON or CSV..."
                     className="min-h-48 font-mono text-xs"
                   />
                 </Field>
-                <Button type="submit" disabled={busy} className="self-start">
+                <Button
+                  type="submit"
+                  disabled={
+                    busy ||
+                    (readwiseFile === null && readwiseText.trim().length === 0)
+                  }
+                  className="self-start"
+                >
                   {busy ? "Importing..." : "Import Readwise Archive"}
                 </Button>
               </form>
@@ -540,7 +720,7 @@ export default function ImportSourcesPage() {
             <CardHeader>
               <CardTitle>Kindle USB My Clippings.txt</CardTitle>
               <CardDescription>
-                Paste contents of{" "}
+                Upload or paste contents of{" "}
                 <code>/Volumes/Kindle/documents/My Clippings.txt</code>.
                 Overlapping highlights are automatically collapsed and notes
                 stay attached.
@@ -551,17 +731,33 @@ export default function ImportSourcesPage() {
                 onSubmit={(event) => void handleKindleSubmit(event)}
                 className="flex flex-col gap-3"
               >
+                <CaptureFilePicker
+                  label="Upload Kindle Clippings file"
+                  accept=".txt,text/plain"
+                  selectedFile={clippingsFile}
+                  disabled={busy}
+                  onSelect={setClippingsFile}
+                  onClear={() => setClippingsFile(null)}
+                />
                 <Field>
                   <FieldLabel>Kindle My Clippings text</FieldLabel>
                   <Textarea
-                    required
+                    required={clippingsFile === null}
                     value={clippingsText}
                     onValueChange={setClippingsText}
                     placeholder="Paste My Clippings.txt contents..."
                     className="min-h-48 font-mono text-xs"
                   />
                 </Field>
-                <Button type="submit" disabled={busy} className="self-start">
+                <Button
+                  type="submit"
+                  disabled={
+                    busy ||
+                    (clippingsFile === null &&
+                      clippingsText.trim().length === 0)
+                  }
+                  className="self-start"
+                >
                   {busy ? "Importing..." : "Import Kindle Clippings"}
                 </Button>
               </form>
@@ -571,13 +767,18 @@ export default function ImportSourcesPage() {
 
         <TabsPanel value="apple-books">
           <JsonSourceForm
+            provider="apple_books"
             title="Apple Books Annotations JSON"
-            description="Paste extracted Apple Books annotations JSON ({ annotations: [...] }) from macOS Books SQLite."
+            description="Upload or paste extracted Apple Books annotations JSON ({ annotations: [...] }) from macOS Books SQLite."
             placeholder='{"annotations":[{"assetId":"...","title":"...","selectedText":"..."}]}'
+            fileLabel="Upload Apple Books JSON file"
             fieldLabel="Apple Books annotations JSON"
             submitLabel="Import Apple Books"
             onSubmitPayload={(payload) =>
               importAppleBooks(createApiClient(), payload)
+            }
+            onSubmitUploadId={(uploadId) =>
+              importAppleBooks(createApiClient(), { uploadId })
             }
             callbacks={callbacks}
           />
@@ -585,13 +786,18 @@ export default function ImportSourcesPage() {
 
         <TabsPanel value="kobo">
           <JsonSourceForm
+            provider="kobo"
             title="Kobo Reader Bookmarks JSON"
-            description="Paste extracted Kobo bookmarks JSON ({ bookmarks: [...] }) from KoboReader.sqlite."
+            description="Upload or paste extracted Kobo bookmarks JSON ({ bookmarks: [...] }) from KoboReader.sqlite."
             placeholder='{"bookmarks":[{"volumeId":"...","title":"...","text":"..."}]}'
+            fileLabel="Upload Kobo JSON file"
             fieldLabel="Kobo bookmarks JSON"
             submitLabel="Import Kobo"
             onSubmitPayload={(payload) =>
               importKobo(createApiClient(), payload)
+            }
+            onSubmitUploadId={(uploadId) =>
+              importKobo(createApiClient(), { uploadId })
             }
             callbacks={callbacks}
           />

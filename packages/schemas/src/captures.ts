@@ -36,6 +36,62 @@ export type CaptureEventId = z.infer<typeof CaptureEventIdSchema>;
 export const DEFAULT_CAPTURE_MAX_RETRIES = 5;
 export const DEFAULT_CAPTURE_LEASE_SECONDS = 300;
 export const DEFAULT_CAPTURE_PURGE_DAYS = 30;
+export const MAX_CAPTURE_UPLOAD_BYTES = 20 * 1024 * 1024;
+
+export const CAPTURE_UPLOAD_PROVIDERS = [
+  "readwise",
+  "kindle_clippings",
+  "kindle_cloud",
+  "apple_books",
+  "kobo",
+  "newsletter",
+] as const;
+
+export const CaptureUploadProviderSchema = z.enum(CAPTURE_UPLOAD_PROVIDERS);
+export type CaptureUploadProvider = z.infer<typeof CaptureUploadProviderSchema>;
+
+export const CaptureUploadCreateInputSchema = z
+  .strictObject({
+    provider: CaptureUploadProviderSchema,
+    filename: z.string().trim().min(1).max(255),
+    contentType: z.string().trim().min(1).max(128).default("text/plain"),
+    contentText: z.string().min(1),
+  })
+  .refine(
+    (value) => {
+      const byteLength = new TextEncoder().encode(value.contentText).byteLength;
+      return byteLength >= 1 && byteLength <= MAX_CAPTURE_UPLOAD_BYTES;
+    },
+    {
+      message: "Upload content must be between 1 byte and 20 MB",
+      path: ["contentText"],
+    },
+  );
+export type CaptureUploadCreateInput = z.infer<
+  typeof CaptureUploadCreateInputSchema
+>;
+
+export const CaptureUploadSummarySchema = z.strictObject({
+  id: z.uuid(),
+  spaceId: z.uuid(),
+  provider: CaptureUploadProviderSchema,
+  filename: z.string().min(1),
+  contentType: z.string().min(1),
+  byteSize: z.number().int().min(1).max(MAX_CAPTURE_UPLOAD_BYTES),
+  sha256: z.string().regex(/^[0-9a-f]{64}$/),
+  createdAt: z.iso.datetime(),
+});
+export type CaptureUploadSummary = z.infer<typeof CaptureUploadSummarySchema>;
+
+export const ImportSummarySchema = z.strictObject({
+  sourceId: z.uuid(),
+  documentsCreated: z.number().int().nonnegative(),
+  documentsMatched: z.number().int().nonnegative(),
+  highlightsCreated: z.number().int().nonnegative(),
+  highlightsSkipped: z.number().int().nonnegative(),
+  recallCardsCreated: z.number().int().nonnegative(),
+});
+export type ImportSummaryData = z.infer<typeof ImportSummarySchema>;
 
 const OptionalQueryBooleanSchema = z
   .union([
@@ -79,6 +135,8 @@ export const CaptureEventSummarySchema = z.strictObject({
   resultDocumentId: z.uuid().nullable(),
   resultHighlightId: z.uuid().nullable(),
   resultNoteId: z.uuid().nullable(),
+  uploadId: z.uuid().nullable().optional(),
+  resultSummary: z.record(z.string(), z.unknown()).nullable().optional(),
   errorCode: z.string().nullable(),
   errorMessage: z.string().nullable(),
   retryCount: z.number().int().nonnegative(),
@@ -101,6 +159,7 @@ export type CaptureCreateInput = {
   readonly provider: CaptureProvider;
   readonly idempotencyKey: string;
   readonly payload: Readonly<Record<string, unknown>>;
+  readonly uploadId?: string | null;
   readonly destinationProjectId?: string | null;
   readonly fallbackToInbox?: boolean;
 };

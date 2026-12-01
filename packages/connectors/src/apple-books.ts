@@ -8,6 +8,7 @@ import {
 } from "./canonical";
 
 export const AppleBooksAnnotationRowSchema = z.strictObject({
+  annotationId: z.string().trim().min(1).nullable().optional(),
   assetId: z.string().min(1),
   title: z.string().min(1),
   author: z.string().nullable().optional(),
@@ -82,15 +83,20 @@ export function parseAppleBooksAnnotations(
     }
 
     const location = row.location?.trim() || null;
+    const externalId = row.annotationId
+      ? `apple_books:${row.annotationId}`
+      : null;
     const contentHash = computeHighlightHash(
       `apple_books:${row.assetId}`,
       text,
       location,
     );
-    if (entry.seenHashes.has(contentHash)) continue;
-    entry.seenHashes.add(contentHash);
+    const dedupeKey = externalId ?? contentHash;
+    if (entry.seenHashes.has(dedupeKey)) continue;
+    entry.seenHashes.add(dedupeKey);
 
     entry.highlights.push({
+      externalId,
       text,
       note: row.note?.trim() || null,
       color:
@@ -136,6 +142,7 @@ export interface SqliteReadableDatabase {
 }
 
 const RawAppleAnnotationSqlSchema = z.object({
+  annotation_id: z.string().nullable().optional(),
   asset_id: z.string(),
   selected_text: z.string(),
   note: z.string().nullable(),
@@ -143,6 +150,10 @@ const RawAppleAnnotationSqlSchema = z.object({
   location: z.string().nullable(),
   style: z.number().nullable(),
   creation_date: z.number().nullable(),
+});
+
+const TableColumnInfoSchema = z.object({
+  name: z.string(),
 });
 
 const RawAppleLibrarySqlSchema = z.object({
@@ -174,9 +185,19 @@ export function extractAppleBooksRowsFromSqlite(
     });
   }
 
+  const annotationCols = new Set(
+    annotationDb
+      .queryAll("PRAGMA table_info(ZAEANNOTATION)")
+      .map((row) => TableColumnInfoSchema.parse(row).name),
+  );
+  const annotationIdSelect = annotationCols.has("ZANNOTATIONUUID")
+    ? "ZANNOTATIONUUID AS annotation_id,"
+    : "NULL AS annotation_id,";
+
   const annotationRows = annotationDb
     .queryAll(
       `SELECT
+         ${annotationIdSelect}
          ZANNOTATIONASSETID AS asset_id,
          ZANNOTATIONSELECTEDTEXT AS selected_text,
          ZANNOTATIONNOTE AS note,
@@ -197,7 +218,9 @@ export function extractAppleBooksRowsFromSqlite(
       row.style !== null && row.style >= 0 && row.style <= 5
         ? Math.trunc(row.style)
         : null;
+    const annotationId = row.annotation_id?.trim() || null;
     return {
+      ...(annotationId !== null ? { annotationId } : {}),
       assetId: row.asset_id,
       title: book?.title ?? `Apple Books (${row.asset_id})`,
       author: book?.author ?? null,

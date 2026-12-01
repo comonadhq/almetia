@@ -31,6 +31,15 @@ const corsOrigins = process.env.CORS_ORIGINS
       .filter((origin) => origin.length > 0)
   : defaultCorsOrigins;
 
+const parsedRateLimitMax = Number.parseInt(
+  process.env.ALMETIA_RATE_LIMIT_MAX ?? "",
+  10,
+);
+const rateLimitMax =
+  Number.isFinite(parsedRateLimitMax) && parsedRateLimitMax > 0
+    ? parsedRateLimitMax
+    : 120;
+
 const spaceDb = bootSpaceDb({ connectionString: databaseUrl });
 const app = createApiApp({
   spaceDb,
@@ -38,6 +47,7 @@ const app = createApiApp({
   issuerBaseUrl,
   corsOrigins,
   jobTransport: transport,
+  rateLimit: { windowMs: 60_000, maxRequests: rateLimitMax },
 });
 
 const hostname = process.env.HOST ?? "0.0.0.0";

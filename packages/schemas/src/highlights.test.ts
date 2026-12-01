@@ -2,6 +2,8 @@ import { describe, expect, test } from "bun:test";
 import {
   contentHashMaterial,
   HighlightAnchorSchema,
+  HighlightDeleteInputSchema,
+  HighlightUpdateInputSchema,
   highlightOriginFromColumns,
   highlightOriginToColumns,
   prepareHighlight,
@@ -124,5 +126,24 @@ describe("Highlight origin, anchor, and hash material", () => {
     expect(standalone.originColumns.documentId).toBeNull();
     expect(standalone.originColumns.provenance).toBe("unverified");
     expect(standalone.hashMaterial).toBe("standalone\x1fbegin at once");
+  });
+
+  test("HighlightUpdateInputSchema requires at least one updated field and HighlightDeleteInputSchema validates UUID", () => {
+    expect(HighlightUpdateInputSchema.safeParse({ id: DOC_1 }).success).toBe(
+      false,
+    );
+
+    const updated = HighlightUpdateInputSchema.parse({
+      id: DOC_1,
+      text: "  Edited highlight text  ",
+      note: "Added reflection",
+    });
+    expect(updated.text).toBe("Edited highlight text");
+    expect(updated.note).toBe("Added reflection");
+
+    expect(HighlightDeleteInputSchema.parse({ id: DOC_1 }).id).toBe(DOC_1);
+    expect(HighlightDeleteInputSchema.safeParse({ id: "bad-id" }).success).toBe(
+      false,
+    );
   });
 });

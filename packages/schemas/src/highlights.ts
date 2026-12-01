@@ -74,6 +74,43 @@ export type StandaloneHighlightUpdateInput = z.infer<
   typeof StandaloneHighlightUpdateInputSchema
 >;
 
+export const HighlightUpdateInputSchema = z
+  .strictObject({
+    id: z.uuid(),
+    text: z.string().trim().min(1).max(20_000).optional(),
+    note: z.string().max(20_000).nullable().optional(),
+    color: z.string().max(32).nullable().optional(),
+    chapter: z.string().trim().min(1).max(256).nullable().optional(),
+    isFavorite: z.boolean().optional(),
+    provenance: HighlightProvenanceSchema.optional(),
+    attributedTo: z.string().trim().min(1).max(256).nullable().optional(),
+    attributedWork: z.string().trim().min(1).max(512).nullable().optional(),
+    attributedUrl: HttpUrlSchema.nullable().optional(),
+    attributedLocator: z.string().trim().min(1).max(128).nullable().optional(),
+  })
+  .refine(
+    (value) =>
+      value.text !== undefined ||
+      value.note !== undefined ||
+      value.color !== undefined ||
+      value.chapter !== undefined ||
+      value.isFavorite !== undefined ||
+      value.provenance !== undefined ||
+      value.attributedTo !== undefined ||
+      value.attributedWork !== undefined ||
+      value.attributedUrl !== undefined ||
+      value.attributedLocator !== undefined,
+    {
+      message: "At least one Highlight field must be provided for update",
+    },
+  );
+export type HighlightUpdateInput = z.infer<typeof HighlightUpdateInputSchema>;
+
+export const HighlightDeleteInputSchema = z.strictObject({
+  id: z.uuid(),
+});
+export type HighlightDeleteInput = z.infer<typeof HighlightDeleteInputSchema>;
+
 export type HighlightOrigin =
   | { readonly kind: "document"; readonly documentId: string }
   | {

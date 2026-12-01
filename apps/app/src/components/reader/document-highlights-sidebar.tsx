@@ -2,12 +2,25 @@
 
 import type { ResolvedHighlightAnchor } from "@almetia/schemas";
 import {
+  AlertDialog,
+  AlertDialogBackdrop,
+  AlertDialogClose,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogTitle,
+  AlertDialogTrigger,
   Badge,
   Button,
   Card,
   CardContent,
   CardHeader,
   CardTitle,
+  Dialog,
+  DialogBackdrop,
+  DialogClose,
+  DialogContent,
+  DialogDescription,
+  DialogTitle,
   Field,
   FieldLabel,
   Input,
@@ -16,14 +29,24 @@ import {
   Textarea,
   toast,
 } from "@almetia/ui";
-import { Highlighter, LocateFixed, Sparkles } from "lucide-react";
+import {
+  AlertCircle,
+  Highlighter,
+  LocateFixed,
+  Pencil,
+  Sparkles,
+  Trash2,
+} from "lucide-react";
 import { useState } from "react";
 import {
   createApiClient,
   createHighlight,
+  deleteHighlight,
   type HighlightItem,
+  updateHighlight,
   upgradeRecallCard,
 } from "@/lib/api";
+import { normalizeOptionalText, parseTargetConflict } from "@/lib/portal-m2";
 
 function HighlightStatusBadge({
   resolved,
@@ -64,6 +87,17 @@ export function DocumentHighlightsSidebar({
   const [highlightText, setHighlightText] = useState("");
   const [highlightNote, setHighlightNote] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const [editingHighlight, setEditingHighlight] =
+    useState<HighlightItem | null>(null);
+  const [editText, setEditText] = useState("");
+  const [editNote, setEditNote] = useState("");
+  const [editSaving, setEditSaving] = useState(false);
+  const [editConflictMessage, setEditConflictMessage] = useState<string | null>(
+    null,
+  );
+  const [deletingHighlightId, setDeletingHighlightId] = useState<string | null>(
+    null,
+  );
 
   async function handleAddHighlight(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -108,6 +142,58 @@ export function DocumentHighlightsSidebar({
       toast.error(
         err instanceof Error ? err.message : "Failed to upgrade card.",
       );
+    }
+  }
+
+  function openEditDialog(item: HighlightItem) {
+    setEditingHighlight(item);
+    setEditText(item.text);
+    setEditNote(item.note ?? "");
+    setEditConflictMessage(null);
+  }
+
+  async function handleEditSubmit(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (editingHighlight === null || editText.trim().length === 0) return;
+    setEditSaving(true);
+    setEditConflictMessage(null);
+    try {
+      const client = createApiClient();
+      await updateHighlight(client, {
+        id: editingHighlight.id,
+        text: editText.trim(),
+        note: normalizeOptionalText(editNote),
+      });
+      setEditingHighlight(null);
+      toast.success("Highlight updated.");
+      await onHighlightsChanged();
+    } catch (err) {
+      const conflict = parseTargetConflict(err);
+      if (conflict !== null) {
+        setEditConflictMessage(conflict.message);
+      } else {
+        toast.error(
+          err instanceof Error ? err.message : "Failed to update Highlight.",
+        );
+      }
+    } finally {
+      setEditSaving(false);
+    }
+  }
+
+  async function handleDeleteHighlight(highlightId: string) {
+    setDeletingHighlightId(highlightId);
+    try {
+      const client = createApiClient();
+      await deleteHighlight(client, highlightId);
+      toast.success("Highlight deleted.");
+      await onHighlightsChanged();
+    } catch (err) {
+      toast.error(
+        err instanceof Error ? err.message : "Failed to delete Highlight.",
+      );
+    } finally {
+      setDeletingHighlightId((prev) => (prev === highlightId ? null : prev));
     }
   }
 
@@ -160,6 +246,7 @@ export function DocumentHighlightsSidebar({
           const resolved = resolvedByHighlightId.get(hl.id);
           const canLocate =
             resolved !== undefined && resolved.status !== "unanchored";
+          const isDeleting = deletingHighlightId === hl.id;
           return (
             <Card key={hl.id}>
               <CardContent className="flex flex-col gap-2.5 pt-4">
@@ -204,6 +291,17 @@ export function DocumentHighlightsSidebar({
                     type="button"
                     size="sm"
                     variant="outline"
+                    disabled={isDeleting}
+                    onClick={() => openEditDialog(hl)}
+                  >
+                    <Pencil className="size-3" aria-hidden="true" />
+                    <span>Edit</span>
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={isDeleting}
                     onClick={() => void handleUpgrade(hl.id, "cloze")}
                   >
                     <Sparkles className="size-3" aria-hidden="true" />
@@ -213,16 +311,109 @@ export function DocumentHighlightsSidebar({
                     type="button"
                     size="sm"
                     variant="ghost"
+                    disabled={isDeleting}
                     onClick={() => void handleUpgrade(hl.id, "qa")}
                   >
                     <span>Make Q&amp;A</span>
                   </Button>
+                  <AlertDialog>
+                    <AlertDialogTrigger
+                      variant="ghost"
+                      size="sm"
+                      disabled={isDeleting}
+                    >
+                      <Trash2 className="size-3" aria-hidden="true" />
+                      <span>Delete</span>
+                    </AlertDialogTrigger>
+                    <AlertDialogBackdrop />
+                    <AlertDialogContent>
+                      <AlertDialogTitle>Delete Highlight?</AlertDialogTitle>
+                      <AlertDialogDescription>
+                        This removes the Highlight and its linked Recall Cards.
+                        Repeat imports will not bring this Highlight back.
+                      </AlertDialogDescription>
+                      <div className="flex justify-end gap-2">
+                        <AlertDialogClose variant="outline">
+                          Cancel
+                        </AlertDialogClose>
+                        <AlertDialogClose
+                          variant="destructive"
+                          value="confirm"
+                          data-agent-confirm="Soft-deletes the Document Highlight and its Recall Cards"
+                          disabled={isDeleting}
+                          onClick={() => void handleDeleteHighlight(hl.id)}
+                        >
+                          {isDeleting ? "Deleting..." : "Delete Highlight"}
+                        </AlertDialogClose>
+                      </div>
+                    </AlertDialogContent>
+                  </AlertDialog>
                 </div>
               </CardContent>
             </Card>
           );
         })}
       </div>
+
+      <Dialog
+        open={editingHighlight !== null}
+        onOpenChange={(open) => {
+          if (!open) {
+            setEditingHighlight(null);
+            setEditConflictMessage(null);
+          }
+        }}
+      >
+        <DialogBackdrop />
+        <DialogContent className="max-w-lg">
+          <DialogTitle>Edit Highlight</DialogTitle>
+          <DialogDescription>
+            Update passage text or reflection note. Repeat imports keep your
+            edits intact.
+          </DialogDescription>
+          <form
+            onSubmit={(event) => void handleEditSubmit(event)}
+            className="flex flex-col gap-3"
+          >
+            {editConflictMessage !== null ? (
+              <div
+                role="alert"
+                className="flex items-start gap-2 rounded-material-base bg-destructive-surface px-3 py-2.5 text-sm text-destructive"
+              >
+                <AlertCircle
+                  className="mt-0.5 size-4 shrink-0"
+                  aria-hidden="true"
+                />
+                <span>{editConflictMessage}</span>
+              </div>
+            ) : null}
+            <Field>
+              <FieldLabel>Highlight passage</FieldLabel>
+              <Textarea
+                required
+                disabled={editSaving}
+                value={editText}
+                onValueChange={setEditText}
+              />
+            </Field>
+            <Field>
+              <FieldLabel>Reflection note</FieldLabel>
+              <Input
+                disabled={editSaving}
+                value={editNote}
+                onValueChange={setEditNote}
+                placeholder="Optional reflection note"
+              />
+            </Field>
+            <div className="mt-2 flex justify-end gap-2">
+              <DialogClose disabled={editSaving}>Cancel</DialogClose>
+              <Button type="submit" disabled={editSaving}>
+                {editSaving ? "Saving..." : "Save changes"}
+              </Button>
+            </div>
+          </form>
+        </DialogContent>
+      </Dialog>
     </>
   );
 }

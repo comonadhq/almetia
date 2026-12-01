@@ -23,6 +23,9 @@ create index sources_space_sync_xid_idx on public.sources (space_id, sync_xid, s
 create unique index sources_space_kind_ext_uidx
   on public.sources (space_id, kind, external_id)
   where external_id is not null and deleted_at is null;
+create unique index sources_space_kind_name_uidx
+  on public.sources (space_id, kind, name)
+  where deleted_at is null;
 
 alter table public.sources enable row level security;
 alter table public.sources force row level security;
@@ -91,6 +94,9 @@ create unique index documents_space_url_uidx
 create unique index documents_space_asin_uidx
   on public.documents (space_id, asin)
   where asin is not null and deleted_at is null;
+create index documents_space_external_id_idx
+  on public.documents (space_id, external_id, source_id)
+  where external_id is not null;
 
 alter table public.documents enable row level security;
 alter table public.documents force row level security;

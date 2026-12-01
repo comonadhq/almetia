@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { normalizeBookKey, normalizeImportBatch } from "./canonical";
 import { parseKindleClippings } from "./kindle-clippings";
 import {
   parseKindleNotebookBooksHtml,
@@ -146,5 +147,52 @@ describe("@almetia/connectors", () => {
     expect(highlights[0]?.locationStart).toBe("1234");
     expect(highlights[0]?.color).toBe("yellow");
     expect(highlights[0]?.note).toBe("Metis theme");
+  });
+
+  test("preserves Readwise v2 highlight externalId and normalizes book keys across punctuation and By: prefixes", () => {
+    const batch = parseReadwiseV2Export({
+      results: [
+        {
+          user_book_id: 99,
+          title: "The Odyssey",
+          author: "Homer",
+          category: "books",
+          highlights: [
+            {
+              id: 77701,
+              text: "Tell me, Muse.",
+              note: "First note",
+              location: 10,
+            },
+            {
+              id: 77701,
+              text: "Tell me, Muse, updated.",
+              note: "Duplicate external id",
+              location: 10,
+            },
+          ],
+        },
+      ],
+    });
+    expect(batch.documents[0]?.highlights).toHaveLength(1);
+    expect(batch.documents[0]?.highlights[0]?.externalId).toBe(
+      "readwise:v2:77701",
+    );
+
+    expect(normalizeBookKey("The Odyssey", "Homer")).toBe(
+      normalizeBookKey("  the   odyssey! ", "By: HOMER"),
+    );
+    expect(normalizeBookKey("Thinking, Fast and Slow", "Daniel Kahneman")).toBe(
+      normalizeBookKey("Thinking Fast and Slow", "Kahneman, Daniel"),
+    );
+    expect(
+      normalizeBookKey("The Odyssey", "Homer") !==
+        normalizeBookKey("The Odyssey", "Emily Wilson"),
+    ).toBe(true);
+
+    const normalized = normalizeImportBatch(batch);
+    expect(normalized.documents[0]?.highlights[0]?.externalId).toBe(
+      "readwise:v2:77701",
+    );
   });
 });

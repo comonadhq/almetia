@@ -41,6 +41,7 @@ export default defineConfig({
       env: {
         ...process.env,
         ALMETIA_API_PORT: String(API_PORT),
+        ALMETIA_RATE_LIMIT_MAX: "1000",
         DATABASE_URL,
         SUPABASE_JWKS_URL: `${SUPABASE_URL}/auth/v1/.well-known/jwks.json`,
         CORS_ORIGINS: `http://127.0.0.1:${APP_PORT},http://localhost:${APP_PORT}`,

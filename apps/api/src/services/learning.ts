@@ -312,10 +312,12 @@ async function loadActiveSubjectCreatedAt(
   tx: AlmetiaDb,
   spaceId: string,
   subject: LearningSubject,
+  options?: { readonly lockForShare?: boolean },
 ): Promise<Date | null> {
+  const lockForShare = options?.lockForShare ?? false;
   switch (subject.kind) {
     case "highlight": {
-      const rows = await tx
+      const baseQuery = tx
         .select({ createdAt: highlights.createdAt })
         .from(highlights)
         .where(
@@ -326,10 +328,13 @@ async function loadActiveSubjectCreatedAt(
           ),
         )
         .limit(1);
+      const rows = lockForShare
+        ? await baseQuery.for("share")
+        : await baseQuery;
       return rows[0]?.createdAt ?? null;
     }
     case "note": {
-      const rows = await tx
+      const baseQuery = tx
         .select({ createdAt: notes.createdAt })
         .from(notes)
         .where(
@@ -340,6 +345,9 @@ async function loadActiveSubjectCreatedAt(
           ),
         )
         .limit(1);
+      const rows = lockForShare
+        ? await baseQuery.for("share")
+        : await baseQuery;
       return rows[0]?.createdAt ?? null;
     }
     default: {
@@ -571,6 +579,7 @@ export async function setLearningEnrolment(
     tx,
     spaceId,
     input.subject,
+    { lockForShare: true },
   );
   if (subjectCreatedAt === null) {
     return { kind: "not_found", message: "Learning subject not found" };
@@ -838,6 +847,7 @@ export async function createRecallCard(
     tx,
     spaceId,
     input.subject,
+    { lockForShare: true },
   );
   if (subjectCreatedAt === null) {
     return { kind: "not_found", message: "Learning subject not found" };

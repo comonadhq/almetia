@@ -1,0 +1,928 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import {
+  parseKindleClippings,
+  parseKindleNotebookHighlightsHtml,
+  parseKoboBookmarks,
+  parseReadwiseV2Export,
+} from "@almetia/connectors";
+import {
+  bootSpaceDb,
+  chunks,
+  documents,
+  highlights,
+  type SpaceDb,
+  sources,
+  spaces,
+  withSpaceTransaction,
+} from "@almetia/db";
+import { and, eq, isNull } from "drizzle-orm";
+import { persistImportBatch } from "./persist";
+
+const DB_URL =
+  process.env.ALMETIA_TEST_DATABASE_URL ??
+  "postgresql://postgres:postgres@127.0.0.1:54922/postgres";
+const USER_PERSIST = "b1611111-1111-4111-8111-111111111111";
+
+describe("persistImportBatch [control:b16-repeat-import-identity]", () => {
+  let spaceDb: SpaceDb;
+  let spaceId = "";
+
+  beforeAll(async () => {
+    spaceDb = bootSpaceDb({ connectionString: DB_URL, max: 6 });
+    await spaceDb.client`
+      insert into auth.users (id, email)
+      values (${USER_PERSIST}, 'persist-b16@almetia.test')
+      on conflict (id) do nothing
+    `;
+    const rows = await spaceDb.db
+      .select({ id: spaces.id })
+      .from(spaces)
+      .where(eq(spaces.ownerId, USER_PERSIST));
+    const row = rows[0];
+    if (row === undefined) throw new Error("Expected Space for USER_PERSIST");
+    spaceId = row.id;
+  });
+
+  afterAll(async () => {
+    await spaceDb.client`delete from auth.users where id = ${USER_PERSIST}`;
+    await spaceDb.close();
+  });
+
+  test("preserves IDs, protects user edits, fills only empty local notes, and never resurrects deleted rows", async () => {
+    const firstBatch = parseReadwiseV2Export({
+      results: [
+        {
+          user_book_id: 501,
+          title: "Meditations",
+          author: "Marcus Aurelius",
+          category: "books",
+          asin: "B000MEDIT1",
+          highlights: [
+            {
+              id: 8001,
+              text: "The impediment to action advances action.",
+              note: "Original upstream note",
+              location: 10,
+            },
+            {
+              id: 8002,
+              text: "Waste no more time arguing what a good person should be.",
+              note: null,
+              location: 20,
+            },
+            {
+              id: 8003,
+              text: "You have power over your mind.",
+              note: null,
+              location: 30,
+            },
+          ],
+        },
+      ],
+    });
+
+    const first = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      (tx) => persistImportBatch(tx, spaceId, firstBatch),
+    );
+    expect(first.documentsCreated).toBe(1);
+    expect(first.highlightsCreated).toBe(3);
+
+    const beforeRows = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      (tx) =>
+        tx
+          .select()
+          .from(highlights)
+          .where(
+            and(eq(highlights.spaceId, spaceId), isNull(highlights.deletedAt)),
+          ),
+    );
+    const hl1 = beforeRows.find(
+      (r) => r.importExternalId === "readwise:v2:8001",
+    );
+    const hl2 = beforeRows.find(
+      (r) => r.importExternalId === "readwise:v2:8002",
+    );
+    const hl3 = beforeRows.find(
+      (r) => r.importExternalId === "readwise:v2:8003",
+    );
+    expect(hl1).toBeDefined();
+    expect(hl2).toBeDefined();
+    expect(hl3).toBeDefined();
+    if (hl1 === undefined || hl2 === undefined || hl3 === undefined) return;
+
+    await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      async (tx) => {
+        await tx
+          .update(highlights)
+          .set({
+            text: "User-edited impediment quote.",
+            note: "User personal reflection",
+            contentHash: "edited-hash-8001",
+          })
+          .where(eq(highlights.id, hl1.id));
+        await tx
+          .update(highlights)
+          .set({ deletedAt: new Date() })
+          .where(eq(highlights.id, hl3.id));
+      },
+    );
+
+    const secondBatch = parseReadwiseV2Export({
+      results: [
+        {
+          user_book_id: 501,
+          title: "Meditations",
+          author: "Marcus Aurelius",
+          category: "books",
+          asin: "B000MEDIT1",
+          highlights: [
+            {
+              id: 8001,
+              text: "The impediment to action advances action.",
+              note: "Changed upstream note must NOT overwrite",
+              location: 10,
+            },
+            {
+              id: 8002,
+              text: "Waste no more time arguing what a good person should be.",
+              note: "Filled from upstream because local note was empty",
+              location: 20,
+            },
+            {
+              id: 8003,
+              text: "You have power over your mind.",
+              note: "Must not resurrect deleted highlight",
+              location: 30,
+            },
+          ],
+        },
+      ],
+    });
+
+    const second = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      (tx) => persistImportBatch(tx, spaceId, secondBatch),
+    );
+    expect(second.documentsCreated).toBe(0);
+    expect(second.documentsMatched).toBe(1);
+    expect(second.highlightsCreated).toBe(0);
+    expect(second.highlightsSkipped).toBe(3);
+
+    const afterRows = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      (tx) =>
+        tx.select().from(highlights).where(eq(highlights.spaceId, spaceId)),
+    );
+    expect(afterRows).toHaveLength(3);
+    const after1 = afterRows.find((r) => r.id === hl1.id);
+    const after2 = afterRows.find((r) => r.id === hl2.id);
+    const after3 = afterRows.find((r) => r.id === hl3.id);
+    expect(after1?.text).toBe("User-edited impediment quote.");
+    expect(after1?.note).toBe("User personal reflection");
+    expect(after2?.note).toBe(
+      "Filled from upstream because local note was empty",
+    );
+    expect(after3?.deletedAt).not.toBeNull();
+
+    const hl2Chunks = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      (tx) =>
+        tx
+          .select({ content: chunks.content })
+          .from(chunks)
+          .where(
+            and(
+              eq(chunks.spaceId, spaceId),
+              eq(chunks.highlightId, hl2.id),
+              isNull(chunks.deletedAt),
+            ),
+          ),
+    );
+    expect(hl2Chunks[0]?.content).toContain(
+      "Filled from upstream because local note was empty",
+    );
+  });
+
+  test("matches Kindle Clippings and Kindle Cloud by normalized (title, author), safely backfills asin, and deduplicates concurrent Sources", async () => {
+    const clippings = parseKindleClippings(
+      [
+        "The Odyssey (Homer)",
+        "- Your Highlight on page 1 | Location 10-15 | Added on Friday, November 1, 2026 9:00:00 AM",
+        "",
+        "Tell me, Muse, of the man of many turns.",
+        "==========",
+      ].join("\n"),
+    );
+
+    const [r1, r2] = await Promise.all([
+      withSpaceTransaction(
+        spaceDb,
+        { userId: USER_PERSIST, role: "authenticated" },
+        (tx) => persistImportBatch(tx, spaceId, clippings),
+      ),
+      withSpaceTransaction(
+        spaceDb,
+        { userId: USER_PERSIST, role: "authenticated" },
+        (tx) => persistImportBatch(tx, spaceId, clippings),
+      ),
+    ]);
+    expect(r1.sourceId).toBe(r2.sourceId);
+
+    const usbSources = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      (tx) =>
+        tx
+          .select({ id: sources.id })
+          .from(sources)
+          .where(
+            and(
+              eq(sources.spaceId, spaceId),
+              eq(sources.kind, "kindle_usb"),
+              isNull(sources.deletedAt),
+            ),
+          ),
+    );
+    expect(usbSources).toHaveLength(1);
+
+    const cloudHtml = `
+      <div id="kp-notebook-annotations">
+        <div class="a-row a-spacing-base">
+          <span id="annotationHighlightHeader">Yellow highlight | Location: 40</span>
+          <span id="highlight">Endure, my heart; you have endured worse.</span>
+        </div>
+      </div>
+    `;
+    const cloudSummary = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      (tx) =>
+        persistImportBatch(tx, spaceId, {
+          sourceKind: "kindle_cloud",
+          sourceName: "Kindle Cloud Notebook",
+          documents: [
+            {
+              kind: "book",
+              title: "  the odyssey! ",
+              author: "By: Homer",
+              canonicalUrl: null,
+              asin: "B000ODYSSEY9",
+              externalId: "kindle:B000ODYSSEY9",
+              readingStatus: "archived",
+              brainStatus: "evergreen",
+              tags: [],
+              htmlContent: null,
+              highlights: parseKindleNotebookHighlightsHtml(
+                cloudHtml,
+                "B000ODYSSEY9",
+              ),
+            },
+          ],
+        }),
+    );
+    expect(cloudSummary.documentsCreated).toBe(0);
+    expect(cloudSummary.documentsMatched).toBe(1);
+    expect(cloudSummary.highlightsCreated).toBe(1);
+
+    const odysseyDocs = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      (tx) =>
+        tx
+          .select({ id: documents.id, asin: documents.asin })
+          .from(documents)
+          .where(
+            and(
+              eq(documents.spaceId, spaceId),
+              eq(documents.title, "The Odyssey"),
+              isNull(documents.deletedAt),
+            ),
+          ),
+    );
+    expect(odysseyDocs).toHaveLength(1);
+    expect(odysseyDocs[0]?.asin).toBe("B000ODYSSEY9");
+  });
+
+  test("never resurrects soft-deleted Documents and guards asin backfill collisions", async () => {
+    const batch = parseReadwiseV2Export({
+      results: [
+        {
+          user_book_id: 777,
+          title: "Enchiridion",
+          author: "Epictetus",
+          category: "books",
+          asin: "B000EPICT1",
+          highlights: [
+            {
+              id: 9101,
+              text: "Some things are in our control and others not.",
+              location: 5,
+            },
+          ],
+        },
+      ],
+    });
+    const first = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      (tx) => persistImportBatch(tx, spaceId, batch),
+    );
+    expect(first.documentsCreated).toBe(1);
+    expect(first.highlightsCreated).toBe(1);
+
+    await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      async (tx) => {
+        await tx
+          .update(documents)
+          .set({ deletedAt: new Date() })
+          .where(
+            and(
+              eq(documents.spaceId, spaceId),
+              eq(documents.asin, "B000EPICT1"),
+            ),
+          );
+      },
+    );
+
+    const repeat = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      (tx) => persistImportBatch(tx, spaceId, batch),
+    );
+    expect(repeat.documentsCreated).toBe(0);
+    expect(repeat.documentsMatched).toBe(1);
+    expect(repeat.highlightsCreated).toBe(0);
+    expect(repeat.highlightsSkipped).toBe(1);
+
+    const activeEnchiridion = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      (tx) =>
+        tx
+          .select({ id: documents.id })
+          .from(documents)
+          .where(
+            and(
+              eq(documents.spaceId, spaceId),
+              eq(documents.asin, "B000EPICT1"),
+              isNull(documents.deletedAt),
+            ),
+          ),
+    );
+    expect(activeEnchiridion).toHaveLength(0);
+  });
+
+  test("locks matched Highlights before merging upstream notes so overlapping edits and chunk refreshes are never overwritten", async () => {
+    const seedBatch = parseReadwiseV2Export({
+      results: [
+        {
+          user_book_id: 950,
+          title: "Concurrency Manual",
+          author: "Lock Author",
+          category: "books",
+          asin: "B000LOCK01",
+          highlights: [
+            {
+              id: 9501,
+              text: "Original lock race quote.",
+              note: null,
+              location: 11,
+            },
+            {
+              id: 9502,
+              text: "Original text before concurrent edit.",
+              note: null,
+              location: 22,
+            },
+          ],
+        },
+      ],
+    });
+    const seeded = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      (tx) => persistImportBatch(tx, spaceId, seedBatch),
+    );
+    expect(seeded.highlightsCreated).toBe(2);
+
+    const seededRows = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      (tx) =>
+        tx
+          .select({
+            id: highlights.id,
+            importExternalId: highlights.importExternalId,
+          })
+          .from(highlights)
+          .where(
+            and(eq(highlights.spaceId, spaceId), isNull(highlights.deletedAt)),
+          ),
+    );
+    const hlNoteRace = seededRows.find(
+      (r) => r.importExternalId === "readwise:v2:9501",
+    );
+    const hlTextRace = seededRows.find(
+      (r) => r.importExternalId === "readwise:v2:9502",
+    );
+    expect(hlNoteRace).toBeDefined();
+    expect(hlTextRace).toBeDefined();
+    if (hlNoteRace === undefined || hlTextRace === undefined) return;
+
+    let markLocked!: () => void;
+    const lockedReady = new Promise<void>((resolve) => {
+      markLocked = resolve;
+    });
+    let releaseEdit!: () => void;
+    const editBarrier = new Promise<void>((resolve) => {
+      releaseEdit = resolve;
+    });
+
+    const editTxPromise = withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      async (tx) => {
+        await tx
+          .select({ id: highlights.id })
+          .from(highlights)
+          .where(eq(highlights.id, hlNoteRace.id))
+          .for("update");
+        await tx
+          .select({ id: highlights.id })
+          .from(highlights)
+          .where(eq(highlights.id, hlTextRace.id))
+          .for("update");
+
+        await tx
+          .update(highlights)
+          .set({
+            text: "User edited text while locked.",
+            note: "User saved note while locked.",
+          })
+          .where(eq(highlights.id, hlNoteRace.id));
+        await tx
+          .update(chunks)
+          .set({
+            content:
+              "User edited text while locked.\n\nNote: User saved note while locked.",
+          })
+          .where(
+            and(
+              eq(chunks.highlightId, hlNoteRace.id),
+              isNull(chunks.deletedAt),
+            ),
+          );
+
+        await tx
+          .update(highlights)
+          .set({
+            text: "User edited text keeping note empty.",
+          })
+          .where(eq(highlights.id, hlTextRace.id));
+        await tx
+          .update(chunks)
+          .set({
+            content: "User edited text keeping note empty.",
+          })
+          .where(
+            and(
+              eq(chunks.highlightId, hlTextRace.id),
+              isNull(chunks.deletedAt),
+            ),
+          );
+
+        markLocked();
+        await editBarrier;
+      },
+    );
+
+    await lockedReady;
+
+    const repeatBatch = parseReadwiseV2Export({
+      results: [
+        {
+          user_book_id: 950,
+          title: "Concurrency Manual",
+          author: "Lock Author",
+          category: "books",
+          asin: "B000LOCK01",
+          highlights: [
+            {
+              id: 9501,
+              text: "Original lock race quote.",
+              note: "Upstream racing note",
+              location: 11,
+            },
+            {
+              id: 9502,
+              text: "Original text before concurrent edit.",
+              note: "Upstream note after text edit",
+              location: 22,
+            },
+          ],
+        },
+      ],
+    });
+
+    const importTxPromise = withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      (tx) => persistImportBatch(tx, spaceId, repeatBatch),
+    );
+
+    // Wait until importTxPromise blocks on editTxPromise's row lock in Postgres
+    const deadline = Date.now() + 2_000;
+    while (Date.now() < deadline) {
+      const blocked = await spaceDb.client<{ count: string }[]>`
+        select count(*)::text as count
+        from pg_locks
+        where granted = false
+      `;
+      if (Number(blocked[0]?.count ?? "0") > 0) {
+        break;
+      }
+      await Bun.sleep(10);
+    }
+
+    releaseEdit();
+    await Promise.all([editTxPromise, importTxPromise]);
+
+    const afterNoteRace = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      async (tx) => {
+        const [hl] = await tx
+          .select({ text: highlights.text, note: highlights.note })
+          .from(highlights)
+          .where(eq(highlights.id, hlNoteRace.id))
+          .limit(1);
+        const [ch] = await tx
+          .select({ content: chunks.content })
+          .from(chunks)
+          .where(
+            and(
+              eq(chunks.highlightId, hlNoteRace.id),
+              isNull(chunks.deletedAt),
+            ),
+          )
+          .limit(1);
+        return { hl, ch };
+      },
+    );
+    expect(afterNoteRace.hl?.text).toBe("User edited text while locked.");
+    expect(afterNoteRace.hl?.note).toBe("User saved note while locked.");
+    expect(afterNoteRace.ch?.content).toBe(
+      "User edited text while locked.\n\nNote: User saved note while locked.",
+    );
+
+    const afterTextRace = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      async (tx) => {
+        const [hl] = await tx
+          .select({ text: highlights.text, note: highlights.note })
+          .from(highlights)
+          .where(eq(highlights.id, hlTextRace.id))
+          .limit(1);
+        const [ch] = await tx
+          .select({ content: chunks.content })
+          .from(chunks)
+          .where(
+            and(
+              eq(chunks.highlightId, hlTextRace.id),
+              isNull(chunks.deletedAt),
+            ),
+          )
+          .limit(1);
+        return { hl, ch };
+      },
+    );
+    expect(afterTextRace.hl?.text).toBe("User edited text keeping note empty.");
+    expect(afterTextRace.hl?.note).toBe("Upstream note after text edit");
+    expect(afterTextRace.ch?.content).toBe(
+      "User edited text keeping note empty.\n\nNote: Upstream note after text edit",
+    );
+  });
+
+  test("retains incoming Source external identity when merging ASIN-less books across Sources so later title edits match the same Document", async () => {
+    const clippings = parseKindleClippings(
+      [
+        "The Republic (Plato)",
+        "- Your Highlight on Location 10-14 | Added on Friday, November 2, 2026 9:00:00 AM",
+        "",
+        "The beginning is the most important part of the work.",
+        "==========",
+      ].join("\n"),
+    );
+    const kc = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      (tx) => persistImportBatch(tx, spaceId, clippings),
+    );
+    expect(kc.documentsCreated).toBe(1);
+    expect(kc.highlightsCreated).toBe(1);
+
+    const [initialDoc] = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      (tx) =>
+        tx
+          .select({ id: documents.id })
+          .from(documents)
+          .where(
+            and(
+              eq(documents.spaceId, spaceId),
+              eq(documents.title, "The Republic"),
+              isNull(documents.deletedAt),
+            ),
+          )
+          .limit(1),
+    );
+    expect(initialDoc).toBeDefined();
+    if (initialDoc === undefined) return;
+
+    const rwMerge = parseReadwiseV2Export({
+      results: [
+        {
+          user_book_id: 9601,
+          title: "The Republic",
+          author: "Plato",
+          category: "books",
+          asin: null,
+          highlights: [
+            {
+              id: 96001,
+              text: "Courage is knowing what not to fear.",
+              note: null,
+              location: 50,
+            },
+          ],
+        },
+      ],
+    });
+    const merged = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      (tx) => persistImportBatch(tx, spaceId, rwMerge),
+    );
+    expect(merged.documentsCreated).toBe(0);
+    expect(merged.documentsMatched).toBe(1);
+    expect(merged.highlightsCreated).toBe(1);
+
+    const rwRenamed = parseReadwiseV2Export({
+      results: [
+        {
+          user_book_id: 9601,
+          title: "The Republic: Complete Edition",
+          author: "Plato and Allan Bloom",
+          category: "books",
+          asin: null,
+          highlights: [
+            {
+              id: 96001,
+              text: "Courage is knowing what not to fear.",
+              note: null,
+              location: 50,
+            },
+            {
+              id: 96002,
+              text: "Necessity is the mother of invention.",
+              note: null,
+              location: 90,
+            },
+          ],
+        },
+      ],
+    });
+    const afterRename = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      (tx) => persistImportBatch(tx, spaceId, rwRenamed),
+    );
+    expect(afterRename.documentsCreated).toBe(0);
+    expect(afterRename.documentsMatched).toBe(1);
+    expect(afterRename.highlightsCreated).toBe(1);
+    expect(afterRename.highlightsSkipped).toBe(1);
+
+    const docHighlights = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      (tx) =>
+        tx
+          .select({ id: highlights.id })
+          .from(highlights)
+          .where(
+            and(
+              eq(highlights.spaceId, spaceId),
+              eq(highlights.documentId, initialDoc.id),
+              isNull(highlights.deletedAt),
+            ),
+          ),
+    );
+    expect(docHighlights).toHaveLength(3);
+
+    await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      async (tx) => {
+        await tx
+          .update(documents)
+          .set({ deletedAt: new Date() })
+          .where(eq(documents.id, initialDoc.id));
+      },
+    );
+
+    const rwAfterDelete = parseReadwiseV2Export({
+      results: [
+        {
+          user_book_id: 9601,
+          title: "Republic (Third Title Revision)",
+          author: "Plato",
+          category: "books",
+          asin: null,
+          highlights: [
+            {
+              id: 96003,
+              text: "Should never resurrect soft-deleted Document.",
+              note: null,
+              location: 120,
+            },
+          ],
+        },
+      ],
+    });
+    const skippedDeleted = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      (tx) => persistImportBatch(tx, spaceId, rwAfterDelete),
+    );
+    expect(skippedDeleted.documentsCreated).toBe(0);
+    expect(skippedDeleted.documentsMatched).toBe(1);
+    expect(skippedDeleted.highlightsCreated).toBe(0);
+  });
+
+  test("retains additional provider external identities on matched Highlights so later upstream text or location edits match and deleted rows never resurrect", async () => {
+    const koboBatch = parseKoboBookmarks({
+      bookmarks: [
+        {
+          bookmarkId: "kobo-dw-1",
+          volumeId: "kobo-vol-dw",
+          title: "Deep Work",
+          author: "Cal Newport",
+          text: "Clarity about what matters provides clarity about what does not.",
+          annotation: null,
+          location: "100",
+        },
+      ],
+    });
+    const first = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      (tx) => persistImportBatch(tx, spaceId, koboBatch),
+    );
+    expect(first.documentsCreated).toBe(1);
+    expect(first.highlightsCreated).toBe(1);
+
+    const [initialHl] = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      (tx) =>
+        tx
+          .select({ id: highlights.id, documentId: highlights.documentId })
+          .from(highlights)
+          .where(
+            and(
+              eq(highlights.spaceId, spaceId),
+              eq(highlights.importExternalId, "kobo:kobo-dw-1"),
+            ),
+          )
+          .limit(1),
+    );
+    expect(initialHl).toBeDefined();
+    if (initialHl === undefined || initialHl.documentId === null) return;
+
+    // Second provider (Readwise) merges the same passage+location by hash and carries its own Highlight ID
+    const rwMerge = parseReadwiseV2Export({
+      results: [
+        {
+          user_book_id: 9701,
+          title: "Deep Work",
+          author: "Cal Newport",
+          category: "books",
+          asin: null,
+          highlights: [
+            {
+              id: 97001,
+              text: "Clarity about what matters provides clarity about what does not.",
+              note: null,
+              location: 100,
+            },
+          ],
+        },
+      ],
+    });
+    const merged = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      (tx) => persistImportBatch(tx, spaceId, rwMerge),
+    );
+    expect(merged.documentsCreated).toBe(0);
+    expect(merged.highlightsCreated).toBe(0);
+    expect(merged.highlightsSkipped).toBe(1);
+
+    // Later Readwise export edits passage punctuation and location while keeping highlight id 97001
+    const rwEditedUpstream = parseReadwiseV2Export({
+      results: [
+        {
+          user_book_id: 9701,
+          title: "Deep Work",
+          author: "Cal Newport",
+          category: "books",
+          asin: null,
+          highlights: [
+            {
+              id: 97001,
+              text: "Clarity about what matters provides clarity about what does not!",
+              note: null,
+              location: 105,
+            },
+          ],
+        },
+      ],
+    });
+    const afterUpstreamEdit = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      (tx) => persistImportBatch(tx, spaceId, rwEditedUpstream),
+    );
+    expect(afterUpstreamEdit.highlightsCreated).toBe(0);
+    expect(afterUpstreamEdit.highlightsSkipped).toBe(1);
+
+    const allDocHighlights = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      (tx) =>
+        tx
+          .select({ id: highlights.id })
+          .from(highlights)
+          .where(
+            and(
+              eq(highlights.spaceId, spaceId),
+              eq(highlights.documentId, initialHl.documentId ?? ""),
+            ),
+          ),
+    );
+    expect(allDocHighlights).toHaveLength(1);
+    expect(allDocHighlights[0]?.id).toBe(initialHl.id);
+
+    // Soft-delete the merged Highlight and re-import Readwise with a third text/location revision
+    await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      async (tx) => {
+        await tx
+          .update(highlights)
+          .set({ deletedAt: new Date() })
+          .where(eq(highlights.id, initialHl.id));
+      },
+    );
+
+    const rwAfterDelete = parseReadwiseV2Export({
+      results: [
+        {
+          user_book_id: 9701,
+          title: "Deep Work",
+          author: "Cal Newport",
+          category: "books",
+          asin: null,
+          highlights: [
+            {
+              id: 97001,
+              text: "Clarity about what matters — revised edition.",
+              note: null,
+              location: 110,
+            },
+          ],
+        },
+      ],
+    });
+    const skippedDeletedHl = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      (tx) => persistImportBatch(tx, spaceId, rwAfterDelete),
+    );
+    expect(skippedDeletedHl.highlightsCreated).toBe(0);
+    expect(skippedDeletedHl.highlightsSkipped).toBe(1);
+  });
+});

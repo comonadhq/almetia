@@ -7,6 +7,8 @@ import {
   type CaptureEventState,
   CaptureEventSummarySchema,
   type CaptureProvider,
+  type CaptureUploadProvider,
+  CaptureUploadSummarySchema,
   type ClientEventId,
   ClientEventIdSchema,
   type GhostreaderResponse,
@@ -158,6 +160,21 @@ export const StandaloneHighlightUpdateResponseSchema = z.object({
 export type StandaloneHighlightUpdateResponse = z.infer<
   typeof StandaloneHighlightUpdateResponseSchema
 >;
+
+export const HighlightDeleteResponseSchema = z.object({
+  highlightId: z.string(),
+  deletedAt: z.string(),
+  recallCardsDeleted: z.number().int().nonnegative(),
+  enrolmentsDeleted: z.number().int().nonnegative(),
+});
+export type HighlightDeleteResponse = z.infer<
+  typeof HighlightDeleteResponseSchema
+>;
+
+export const CaptureUploadResponseSchema = z.object({
+  upload: CaptureUploadSummarySchema,
+});
+export type CaptureUploadResponse = z.infer<typeof CaptureUploadResponseSchema>;
 
 export const DocumentDeleteResponseSchema = z.object({
   documentId: z.string(),
@@ -484,6 +501,7 @@ const AppleBooksImportInputSchema = z.strictObject({
   annotations: z
     .array(
       z.strictObject({
+        annotationId: z.string().trim().min(1).nullable().optional(),
         assetId: z.string().min(1),
         title: z.string().min(1),
         author: z.string().nullable().optional(),
@@ -502,6 +520,7 @@ const KoboImportInputSchema = z.strictObject({
   bookmarks: z
     .array(
       z.strictObject({
+        bookmarkId: z.string().trim().min(1).nullable().optional(),
         volumeId: z.string().min(1),
         title: z.string().min(1),
         author: z.string().nullable().optional(),
@@ -1011,6 +1030,59 @@ export function updateStandaloneHighlight(
   );
 }
 
+export function updateHighlight(
+  client: AlmetiaApiClient,
+  input: {
+    readonly id: string;
+    readonly text?: string;
+    readonly note?: string | null;
+    readonly color?: string | null;
+    readonly chapter?: string | null;
+    readonly isFavorite?: boolean;
+    readonly provenance?: HighlightProvenance;
+    readonly attributedTo?: string | null;
+    readonly attributedWork?: string | null;
+    readonly attributedUrl?: string | null;
+    readonly attributedLocator?: string | null;
+  },
+): Promise<StandaloneHighlightUpdateResponse> {
+  const payload: RouterInputs["highlights"]["update"] = {
+    id: input.id,
+    ...(input.text !== undefined ? { text: input.text } : {}),
+    ...(input.note !== undefined ? { note: input.note } : {}),
+    ...(input.color !== undefined ? { color: input.color } : {}),
+    ...(input.chapter !== undefined ? { chapter: input.chapter } : {}),
+    ...(input.isFavorite !== undefined ? { isFavorite: input.isFavorite } : {}),
+    ...(input.provenance !== undefined ? { provenance: input.provenance } : {}),
+    ...(input.attributedTo !== undefined
+      ? { attributedTo: input.attributedTo }
+      : {}),
+    ...(input.attributedWork !== undefined
+      ? { attributedWork: input.attributedWork }
+      : {}),
+    ...(input.attributedUrl !== undefined
+      ? { attributedUrl: input.attributedUrl }
+      : {}),
+    ...(input.attributedLocator !== undefined
+      ? { attributedLocator: input.attributedLocator }
+      : {}),
+  };
+  return runTrpc(
+    () => client.trpc.highlights.update.mutate(payload),
+    StandaloneHighlightUpdateResponseSchema,
+  );
+}
+
+export function deleteHighlight(
+  client: AlmetiaApiClient,
+  id: string,
+): Promise<HighlightDeleteResponse> {
+  return runTrpc(
+    () => client.trpc.highlights.delete.mutate({ id }),
+    HighlightDeleteResponseSchema,
+  );
+}
+
 export function fetchDailyRecall(
   client: AlmetiaApiClient,
   limit = 15,
@@ -1355,11 +1427,33 @@ export function upsertNote(
   );
 }
 
+export function uploadCaptureFile(
+  client: AlmetiaApiClient,
+  input: {
+    readonly provider: CaptureUploadProvider;
+    readonly filename: string;
+    readonly contentType?: string;
+    readonly contentText: string;
+  },
+): Promise<CaptureUploadResponse> {
+  return runTrpc(
+    () =>
+      client.trpc.captures.upload.mutate({
+        provider: input.provider,
+        filename: input.filename,
+        contentType: input.contentType ?? "text/plain",
+        contentText: input.contentText,
+      }),
+    CaptureUploadResponseSchema,
+  );
+}
+
 export function importReadwise(
   client: AlmetiaApiClient,
   input: {
     readonly format: "v2_json" | "csv" | "reader_v3";
-    readonly payload: unknown;
+    readonly payload?: unknown;
+    readonly uploadId?: string;
   },
 ): Promise<ImportSummaryResponse> {
   return runTrpc(
@@ -1370,18 +1464,31 @@ export function importReadwise(
 
 export function importKindleClippings(
   client: AlmetiaApiClient,
-  clippingsText: string,
+  input:
+    string | { readonly clippingsText?: string; readonly uploadId?: string },
 ): Promise<ImportSummaryResponse> {
+  const payload = typeof input === "string" ? { clippingsText: input } : input;
   return runTrpc(
-    () => client.trpc.ingestion.importKindleClippings.mutate({ clippingsText }),
+    () => client.trpc.ingestion.importKindleClippings.mutate(payload),
     ImportSummaryResponseSchema,
   );
 }
+
+const UploadIdOnlySchema = z.strictObject({
+  uploadId: z.uuid(),
+});
 
 export function importAppleBooks(
   client: AlmetiaApiClient,
   payload: unknown,
 ): Promise<ImportSummaryResponse> {
+  const uploadOnly = UploadIdOnlySchema.safeParse(payload);
+  if (uploadOnly.success) {
+    return runTrpc(
+      () => client.trpc.ingestion.importAppleBooks.mutate(uploadOnly.data),
+      ImportSummaryResponseSchema,
+    );
+  }
   const parsed = AppleBooksImportInputSchema.parse(payload);
   return runTrpc(
     () => client.trpc.ingestion.importAppleBooks.mutate(parsed),
@@ -1393,6 +1500,13 @@ export function importKobo(
   client: AlmetiaApiClient,
   payload: unknown,
 ): Promise<ImportSummaryResponse> {
+  const uploadOnly = UploadIdOnlySchema.safeParse(payload);
+  if (uploadOnly.success) {
+    return runTrpc(
+      () => client.trpc.ingestion.importKobo.mutate(uploadOnly.data),
+      ImportSummaryResponseSchema,
+    );
+  }
   const parsed = KoboImportInputSchema.parse(payload);
   return runTrpc(
     () => client.trpc.ingestion.importKobo.mutate(parsed),
@@ -1403,11 +1517,12 @@ export function importKobo(
 export function importNewsletter(
   client: AlmetiaApiClient,
   input: {
-    readonly from: string;
-    readonly to: string;
-    readonly subject: string;
+    readonly from?: string;
+    readonly to?: string;
+    readonly subject?: string;
     readonly html?: string;
     readonly text?: string;
+    readonly uploadId?: string;
   },
 ): Promise<ImportSummaryResponse> {
   return runTrpc(

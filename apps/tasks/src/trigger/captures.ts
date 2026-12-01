@@ -1,5 +1,4 @@
 import { createHash } from "node:crypto";
-import { domainToUnicode } from "node:url";
 import {
   AppleBooksImportPayloadSchema,
   type CanonicalImportBatch,
@@ -20,24 +19,23 @@ import {
   type AlmetiaDb,
   bootSpaceDb,
   captureEvents,
+  captureUploads,
   chunks,
-  documents,
   documentSnapshots,
+  documents,
   highlights,
   knowledgeLinks,
   notes,
   projectItems,
   projects,
   type SpaceDb,
-  sources,
   withSpaceTransaction,
 } from "@almetia/db";
 import { embedTextsWithFallback } from "@almetia/domain-ai";
 import {
   canonicalizeUrl,
-  sanitize,
-  sanitizeMarkdown,
-  sanitizePlainTextSnapshot,
+  findDocumentByCanonicalUrl,
+  persistImportBatch,
 } from "@almetia/domain-ingestion";
 import { JOB_SCHEMAS } from "@almetia/jobs";
 import { logError, logInfo } from "@almetia/logger";
@@ -45,7 +43,6 @@ import {
   type CaptureProvider,
   CaptureProviderSchema,
   collectUniqueNoteLinks,
-  contentHashMaterial,
   DEFAULT_CAPTURE_PURGE_DAYS,
   HighlightAnchorSchema,
   NoteLinkInputSchema,
@@ -56,17 +53,7 @@ import {
   USER_KNOWLEDGE_RELATIONS,
 } from "@almetia/schemas";
 import { schedules, schemaTask } from "@trigger.dev/sdk/v3";
-import {
-  and,
-  asc,
-  eq,
-  inArray,
-  isNotNull,
-  isNull,
-  ne,
-  or,
-  sql,
-} from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   almetiaDbQueue,
@@ -165,18 +152,21 @@ const NotePayloadSchema = z.object({
 
 const ReadwisePayloadSchema = z.object({
   format: z.enum(["v2_json", "csv", "reader_v3"]),
-  payload: z.unknown(),
+  payload: z.unknown().optional(),
+  uploadId: z.uuid().optional(),
 });
 
 const KindleClippingsPayloadSchema = z.object({
-  clippingsText: z.string().min(1),
+  clippingsText: z.string().min(1).optional(),
+  uploadId: z.uuid().optional(),
 });
 
 const KindleCloudPayloadSchema = z.object({
   asin: z.string().min(1),
   title: z.string().min(1),
   author: z.string().nullable().optional(),
-  annotationsHtml: z.string().min(1),
+  annotationsHtml: z.string().min(1).optional(),
+  uploadId: z.uuid().optional(),
 });
 
 const EmailRecipientsSchema = z.union([
@@ -324,9 +314,14 @@ async function finishCaptureComplete(
     readonly resultDocumentId?: string | null;
     readonly resultHighlightId?: string | null;
     readonly resultNoteId?: string | null;
+    readonly resultSummary?: Readonly<Record<string, unknown>> | null;
     readonly resolvedToInbox: boolean;
   },
 ): Promise<boolean> {
+  const resultSummaryJson =
+    input.resultSummary !== undefined && input.resultSummary !== null
+      ? JSON.stringify(input.resultSummary)
+      : null;
   const raw = await tx.execute(sql`
     select id::text as id
     from public.complete_capture_event(
@@ -337,7 +332,8 @@ async function finishCaptureComplete(
       ${input.resultHighlightId ?? null}::uuid,
       ${input.resultNoteId ?? null}::uuid,
       ${input.resolvedToInbox}::boolean,
-      false::boolean
+      false::boolean,
+      ${resultSummaryJson}::jsonb
     )
   `);
   return z.array(SqlUpdatedIdSchema).parse(Array.from(raw)).length > 0;
@@ -369,384 +365,74 @@ async function finishCaptureFailed(
   return z.array(SqlUpdatedIdSchema).parse(Array.from(raw)).length > 0;
 }
 
-function tryCanonicalizeUrl(rawUrl: string): string | null {
-  try {
-    return canonicalizeUrl(rawUrl);
-  } catch {
-    return null;
-  }
-}
-
-function urlHostCandidates(canonicalUrl: string): readonly string[] {
-  const parsed = new URL(canonicalUrl);
-  const asciiHost = parsed.hostname.toLowerCase();
-  const unicodeHost = domainToUnicode(asciiHost).toLowerCase();
-  const hosts =
-    unicodeHost !== asciiHost ? [asciiHost, unicodeHost] : [asciiHost];
-  const defaultPort =
-    parsed.protocol === "https:"
-      ? "443"
-      : parsed.protocol === "http:"
-        ? "80"
-        : "";
-  const candidates = new Set<string>();
-  for (const host of hosts) {
-    if (parsed.port.length > 0) {
-      candidates.add(`${host}:${parsed.port}`);
-    } else {
-      candidates.add(host);
-      if (defaultPort.length > 0) {
-        candidates.add(`${host}:${defaultPort}`);
-      }
-    }
-  }
-  return Array.from(candidates);
-}
-
-async function findReplayDocumentIdByCanonicalUrl(
-  tx: AlmetiaDb,
-  spaceId: string,
-  canonicalUrl: string,
-): Promise<string | undefined> {
-  const exactRows = await tx
-    .select({ id: documents.id })
-    .from(documents)
-    .where(
-      and(
-        eq(documents.spaceId, spaceId),
-        eq(documents.canonicalUrl, canonicalUrl),
-        isNull(documents.deletedAt),
-      ),
-    )
-    .limit(1);
-  if (exactRows[0] !== undefined) {
-    return exactRows[0].id;
-  }
-
-  const parsedCanonical = tryCanonicalizeUrl(canonicalUrl);
-  if (parsedCanonical === null) {
-    return undefined;
-  }
-
-  const hostCandidates = urlHostCandidates(parsedCanonical);
-  const hostExpr = sql`rtrim(lower(substring(btrim(${documents.canonicalUrl}) from '^[a-zA-Z][a-zA-Z0-9+.-]*://(?:[^/?#\\\\@]*@)?([^/?#\\\\]+)')), ':')`;
-  const legacyCandidates = await tx
-    .select({ id: documents.id, canonicalUrl: documents.canonicalUrl })
-    .from(documents)
-    .where(
-      and(
-        eq(documents.spaceId, spaceId),
-        isNotNull(documents.canonicalUrl),
-        isNull(documents.deletedAt),
-        sql`${hostExpr} in (${sql.join(
-          hostCandidates.map((host) => sql`${host}`),
-          sql`, `,
-        )})`,
-      ),
-    );
-  return legacyCandidates.find(
-    (row) =>
-      row.canonicalUrl !== null &&
-      tryCanonicalizeUrl(row.canonicalUrl) === parsedCanonical,
-  )?.id;
-}
-
-async function findExistingReplayDocument(
-  tx: AlmetiaDb,
-  spaceId: string,
-  doc: {
-    readonly asin: string | null;
-    readonly externalId: string | null;
-  },
-  normalizedUrl: string | null,
-): Promise<string | undefined> {
-  if (doc.asin !== null) {
-    const byAsin = await tx
-      .select({ id: documents.id })
-      .from(documents)
-      .where(
-        and(
-          eq(documents.spaceId, spaceId),
-          eq(documents.asin, doc.asin),
-          isNull(documents.deletedAt),
-        ),
-      )
-      .limit(1);
-    if (byAsin[0] !== undefined) return byAsin[0].id;
-  }
-  if (normalizedUrl !== null) {
-    const byUrl = await findReplayDocumentIdByCanonicalUrl(
-      tx,
-      spaceId,
-      normalizedUrl,
-    );
-    if (byUrl !== undefined) return byUrl;
-  }
-  if (doc.externalId !== null) {
-    const byExt = await tx
-      .select({ id: documents.id })
-      .from(documents)
-      .where(
-        and(
-          eq(documents.spaceId, spaceId),
-          eq(documents.externalId, doc.externalId),
-          isNull(documents.deletedAt),
-        ),
-      )
-      .limit(1);
-    if (byExt[0] !== undefined) return byExt[0].id;
-  }
-  return undefined;
-}
-
-async function persistReplayImportBatch(
-  tx: AlmetiaDb,
-  spaceId: string,
-  batch: CanonicalImportBatch,
-): Promise<string | null> {
-  const existingSources = await tx
-    .select({ id: sources.id })
-    .from(sources)
-    .where(
-      and(
-        eq(sources.spaceId, spaceId),
-        eq(sources.kind, batch.sourceKind),
-        eq(sources.name, batch.sourceName),
-        isNull(sources.deletedAt),
-      ),
-    )
-    .limit(1);
-
-  let sourceId = existingSources[0]?.id;
-  if (sourceId === undefined) {
-    const [createdSource] = await tx
-      .insert(sources)
-      .values({
-        spaceId,
-        kind: batch.sourceKind,
-        name: batch.sourceName,
-      })
-      .returning({ id: sources.id });
-    if (createdSource === undefined) {
-      throw new Error("Failed to create import Source during capture replay");
-    }
-    sourceId = createdSource.id;
-  }
-
-  let firstDocumentId: string | null = null;
-
-  for (const doc of batch.documents) {
-    const normalizedUrl =
-      doc.canonicalUrl !== null ? canonicalizeUrl(doc.canonicalUrl) : null;
-    let documentId = await findExistingReplayDocument(
-      tx,
-      spaceId,
-      doc,
-      normalizedUrl,
-    );
-    if (documentId === undefined) {
-      const [created] = await tx
-        .insert(documents)
-        .values({
-          spaceId,
-          sourceId,
-          kind: doc.kind,
-          title: doc.title,
-          author: doc.author,
-          canonicalUrl: normalizedUrl,
-          asin: doc.asin,
-          externalId: doc.externalId,
-          readingStatus: doc.readingStatus,
-          brainStatus: doc.brainStatus,
-          fetchStatus: "ready",
-        })
-        .onConflictDoNothing()
-        .returning({ id: documents.id });
-      if (created === undefined) {
-        documentId = await findExistingReplayDocument(
-          tx,
-          spaceId,
-          doc,
-          normalizedUrl,
-        );
-        if (documentId === undefined) {
-          throw new Error(
-            "Failed to insert or match Document during capture replay",
-          );
-        }
-      } else {
-        documentId = created.id;
-        if (doc.htmlContent !== null && doc.htmlContent.trim().length > 0) {
-          const bodyFormat =
-            doc.contentFormat ??
-            (batch.sourceKind === "newsletter" ? "text" : "html");
-          const { sanitizedHtml, markdownContent } =
-            bodyFormat === "text"
-              ? sanitizePlainTextSnapshot(doc.htmlContent)
-              : {
-                  sanitizedHtml: sanitize(doc.htmlContent),
-                  markdownContent: sanitizeMarkdown(doc.htmlContent),
-                };
-          const contentHash = createHash("sha256")
-            .update(`${markdownContent}\0${sanitizedHtml}`, "utf8")
-            .digest("hex");
-          await tx.insert(documentSnapshots).values({
-            spaceId,
-            documentId,
-            markdownContent,
-            sanitizedHtml,
-            contentHash,
-            extractedWith: batch.sourceKind,
-          });
-          const docVectors = await embedTextsWithFallback([
-            `${doc.title}\n\n${markdownContent.slice(0, 6_000)}`,
-          ]);
-          const docEmbedding = docVectors[0];
-          await tx.insert(chunks).values({
-            spaceId,
-            documentId,
-            chunkIndex: 0,
-            content: markdownContent.slice(0, 12_000),
-            embedding:
-              docEmbedding !== undefined && docEmbedding.length === 1536
-                ? [...docEmbedding]
-                : null,
-          });
-        }
-      }
-    }
-
-    if (doc.highlights.length > 0) {
-      const activeDocLock = await tx
-        .select({
-          id: documents.id,
-        })
-        .from(documents)
-        .where(
-          and(
-            eq(documents.spaceId, spaceId),
-            eq(documents.id, documentId),
-            isNull(documents.deletedAt),
-          ),
-        )
-        .limit(1)
-        .for("share");
-      if (activeDocLock[0] === undefined) {
-        continue;
-      }
-    }
-
-    if (firstDocumentId === null) {
-      firstDocumentId = documentId;
-    }
-
-    const newHighlightRows: {
-      readonly id: string;
-      readonly chunkText: string;
-      readonly text: string;
-      readonly note: string | null;
-    }[] = [];
-
-    for (const hl of doc.highlights) {
-      const hash = createHash("sha256")
-        .update(
-          contentHashMaterial(
-            {
-              kind: "document",
-              documentKey: documentId,
-              locationStart: hl.locationStart,
-            },
-            hl.text,
-          ),
-          "utf8",
-        )
-        .digest("hex");
-      const insertedHl = await tx
-        .insert(highlights)
-        .values({
-          spaceId,
-          documentId,
-          text: hl.text,
-          note: hl.note,
-          color: hl.color,
-          locationStart: hl.locationStart,
-          locationEnd: hl.locationEnd,
-          chapter: hl.chapter,
-          contentHash: hash,
-        })
-        .onConflictDoNothing()
-        .returning({ id: highlights.id });
-      const createdHl = insertedHl[0];
-      if (createdHl !== undefined) {
-        newHighlightRows.push({
-          id: createdHl.id,
-          chunkText: hl.note ? `${hl.text}\n\nNote: ${hl.note}` : hl.text,
-          text: hl.text,
-          note: hl.note,
-        });
-      }
-    }
-
-    if (newHighlightRows.length > 0) {
-      const hlEmbeddings = await embedTextsWithFallback(
-        newHighlightRows.map((item) => item.chunkText),
-      );
-      for (const [idx, hlRow] of newHighlightRows.entries()) {
-        const embedding = hlEmbeddings[idx];
-        await tx.insert(chunks).values({
-          spaceId,
-          documentId,
-          highlightId: hlRow.id,
-          chunkIndex: 0,
-          content: hlRow.chunkText,
-          embedding:
-            embedding !== undefined && embedding.length === 1536
-              ? [...embedding]
-              : null,
-        });
-      }
-    }
-  }
-
-  return firstDocumentId;
-}
-
 function stripCaptureEnvelopeKind(
   payload: Readonly<Record<string, unknown>>,
 ): Record<string, unknown> {
   return Object.fromEntries(
-    Object.entries(payload).filter(([key]) => key !== "kind"),
+    Object.entries(payload).filter(
+      ([key]) => key !== "kind" && key !== "uploadId" && key !== "uploadSha256",
+    ),
   );
 }
+
+interface ReplayLoadedUpload {
+  readonly contentText: string;
+  readonly contentType: string;
+}
+
+const UploadEnvelopeNewsletterHeaderSchema = z.object({
+  from: z.string().min(1),
+  to: EmailRecipientsSchema,
+  subject: z.string().min(1).max(500),
+  messageId: z.string().max(300).nullable().optional(),
+  canonicalUrl: z.url().nullable().optional(),
+  receivedAt: z.string().nullable().optional(),
+});
 
 async function parseImportBatchFromCapture(
   provider: CaptureProvider,
   payload: Readonly<Record<string, unknown>>,
   deps: CaptureReplayDeps,
   spaceInboxSlugs: ReadonlySet<string>,
+  loadedUpload: ReplayLoadedUpload | null,
 ): Promise<CanonicalImportBatch | null> {
   switch (provider) {
     case "readwise": {
       const parsed = ReadwisePayloadSchema.parse(payload);
+      const rawData: unknown =
+        loadedUpload !== null
+          ? parsed.format === "csv"
+            ? loadedUpload.contentText
+            : JSON.parse(loadedUpload.contentText)
+          : parsed.payload;
       if (parsed.format === "v2_json") {
-        return parseReadwiseV2Export(parsed.payload);
+        return parseReadwiseV2Export(rawData);
       }
       if (parsed.format === "csv") {
-        if (typeof parsed.payload !== "string") {
+        if (typeof rawData !== "string") {
           throw new Error("CSV payload must be a string");
         }
-        return parseReadwiseCsv(parsed.payload);
+        return parseReadwiseCsv(rawData);
       }
-      return parseReadwiseReaderV3(parsed.payload);
+      return parseReadwiseReaderV3(rawData);
     }
     case "kindle_clippings": {
       const parsed = KindleClippingsPayloadSchema.parse(payload);
-      return parseKindleClippings(parsed.clippingsText);
+      const text = loadedUpload?.contentText ?? parsed.clippingsText;
+      if (text === undefined) {
+        throw new Error("Missing Kindle clippings payload");
+      }
+      return parseKindleClippings(text);
     }
     case "kindle_cloud": {
       const parsed = KindleCloudPayloadSchema.parse(payload);
+      const annotationsHtml =
+        loadedUpload?.contentText ?? parsed.annotationsHtml;
+      if (annotationsHtml === undefined) {
+        throw new Error("Missing Kindle Cloud HTML payload");
+      }
       const parsedHighlights = parseKindleNotebookHighlightsHtml(
-        parsed.annotationsHtml,
+        annotationsHtml,
         parsed.asin,
       );
       return {
@@ -769,18 +455,54 @@ async function parseImportBatchFromCapture(
         ],
       };
     }
-    case "apple_books":
+    case "apple_books": {
+      const rawData: unknown =
+        loadedUpload !== null
+          ? JSON.parse(loadedUpload.contentText)
+          : stripCaptureEnvelopeKind(payload);
       return parseAppleBooksAnnotations(
-        AppleBooksImportPayloadSchema.parse(stripCaptureEnvelopeKind(payload)),
+        AppleBooksImportPayloadSchema.parse(rawData),
       );
-    case "kobo":
-      return parseKoboBookmarks(
-        KoboImportPayloadSchema.parse(stripCaptureEnvelopeKind(payload)),
-      );
-    case "newsletter":
+    }
+    case "kobo": {
+      const rawData: unknown =
+        loadedUpload !== null
+          ? JSON.parse(loadedUpload.contentText)
+          : stripCaptureEnvelopeKind(payload);
+      return parseKoboBookmarks(KoboImportPayloadSchema.parse(rawData));
+    }
+    case "newsletter": {
+      if (loadedUpload !== null) {
+        const headerParsed =
+          UploadEnvelopeNewsletterHeaderSchema.safeParse(payload);
+        if (headerParsed.success) {
+          const isHtml = loadedUpload.contentType
+            .toLowerCase()
+            .includes("html");
+          return parseInboundNewsletter(
+            InboundNewsletterPayloadSchema.parse({
+              from: headerParsed.data.from,
+              to: headerParsed.data.to,
+              subject: headerParsed.data.subject,
+              ...(isHtml
+                ? { html: loadedUpload.contentText }
+                : { text: loadedUpload.contentText }),
+              messageId: headerParsed.data.messageId ?? null,
+              canonicalUrl: headerParsed.data.canonicalUrl ?? null,
+              receivedAt: headerParsed.data.receivedAt ?? null,
+            }),
+          ).batch;
+        }
+        return parseInboundNewsletter(
+          InboundNewsletterPayloadSchema.parse(
+            JSON.parse(loadedUpload.contentText),
+          ),
+        ).batch;
+      }
       return parseInboundNewsletter(
         InboundNewsletterPayloadSchema.parse(stripCaptureEnvelopeKind(payload)),
       ).batch;
+    }
     case "email": {
       const parsed = EmailPayloadSchema.parse(payload);
       if ("newsletter" in parsed) {
@@ -966,11 +688,13 @@ export async function executeCaptureReplay(
           let documentId = loaded.resultDocumentId;
           if (documentId === null) {
             documentId =
-              (await findReplayDocumentIdByCanonicalUrl(
-                tx,
-                payload.spaceId,
-                canonicalUrl,
-              )) ?? null;
+              (
+                await findDocumentByCanonicalUrl(
+                  tx,
+                  payload.spaceId,
+                  canonicalUrl,
+                )
+              )?.id ?? null;
           }
           if (documentId === null) {
             const [created] = await tx
@@ -1730,11 +1454,55 @@ export async function executeCaptureReplay(
       );
     }
 
+    const payloadUploadId =
+      typeof loaded.payload.uploadId === "string" &&
+      loaded.payload.uploadId.trim().length > 0
+        ? loaded.payload.uploadId.trim()
+        : null;
+    const expectedUploadId = loaded.uploadId ?? payloadUploadId;
+    let loadedUpload: ReplayLoadedUpload | null = null;
+    if (expectedUploadId !== null) {
+      if (loaded.uploadId === null) {
+        throw new CaptureReplayRejectedError(
+          "upload_purged",
+          "Capture upload was purged and is no longer available for replay",
+        );
+      }
+      const uploadRow = await withSpaceTransaction(
+        deps.spaceDb,
+        { userId: ownerId, role: "authenticated" },
+        async (tx) => {
+          const rows = await tx
+            .select({
+              contentText: captureUploads.contentText,
+              contentType: captureUploads.contentType,
+            })
+            .from(captureUploads)
+            .where(
+              and(
+                eq(captureUploads.spaceId, payload.spaceId),
+                eq(captureUploads.id, expectedUploadId),
+              ),
+            )
+            .limit(1);
+          return rows[0] ?? null;
+        },
+      );
+      if (uploadRow === null) {
+        throw new CaptureReplayRejectedError(
+          "upload_purged",
+          "Capture upload was purged and is no longer available for replay",
+        );
+      }
+      loadedUpload = uploadRow;
+    }
+
     const batch = await parseImportBatchFromCapture(
       provider,
       loaded.payload,
       deps,
       inboxSlugs,
+      loadedUpload,
     );
     if (batch === null) {
       throw new Error(`Unsupported capture replay provider: ${provider}`);
@@ -1743,16 +1511,19 @@ export async function executeCaptureReplay(
       deps.spaceDb,
       { userId: ownerId, role: "authenticated" },
       async (tx) => {
-        const firstDocumentId = await persistReplayImportBatch(
-          tx,
-          payload.spaceId,
-          batch,
-        );
+        let firstDocumentId: string | null = null;
+        const persisted = await persistImportBatch(tx, payload.spaceId, batch, {
+          onFirstDocumentId: (docId) => {
+            firstDocumentId = docId;
+          },
+          embedTexts: embedTextsWithFallback,
+        });
         const ok = await finishCaptureComplete(tx, {
           spaceId: payload.spaceId,
           eventId: payload.captureEventId,
           claimToken: payload.claimToken,
           resultDocumentId: firstDocumentId,
+          resultSummary: { ...persisted },
           resolvedToInbox: loaded.resolvedToInbox,
         });
         if (!ok) {

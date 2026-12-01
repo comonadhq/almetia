@@ -91,6 +91,52 @@ describe("Apple Books connector", () => {
     expect(book?.highlights[0]?.note).toBe("Core leverage point insight");
     expect(convertAppleCoreDataTimestamp(0)).toBe("2001-01-01T00:00:00.000Z");
   });
+
+  test("preserves optional annotationId from Apple Books JSON and SQLite ZANNOTATIONUUID", () => {
+    const batch = parseAppleBooksAnnotations({
+      annotations: [
+        {
+          annotationId: "AB-UUID-1",
+          assetId: "ASSET-2",
+          title: "The Odyssey",
+          author: "Homer",
+          selectedText: "Sing in me, Muse.",
+          note: "Opening",
+        },
+      ],
+    });
+    expect(batch.documents[0]?.highlights[0]?.externalId).toBe(
+      "apple_books:AB-UUID-1",
+    );
+
+    const libraryDb = new Database(":memory:");
+    libraryDb.exec(`
+      CREATE TABLE ZBKLIBRARYASSET (ZASSETID TEXT, ZTITLE TEXT, ZAUTHOR TEXT);
+      INSERT INTO ZBKLIBRARYASSET VALUES ('ASSET-2', 'The Odyssey', 'Homer');
+    `);
+    const annotationDb = new Database(":memory:");
+    annotationDb.exec(`
+      CREATE TABLE ZAEANNOTATION (
+        ZANNOTATIONUUID TEXT,
+        ZANNOTATIONASSETID TEXT,
+        ZANNOTATIONSELECTEDTEXT TEXT,
+        ZANNOTATIONNOTE TEXT,
+        ZFUTUREPROOFING5 TEXT,
+        ZANNOTATIONLOCATION TEXT,
+        ZANNOTATIONSTYLE INTEGER,
+        ZANNOTATIONCREATIONDATE REAL,
+        ZANNOTATIONDELETED INTEGER
+      );
+      INSERT INTO ZAEANNOTATION VALUES (
+        'SQLITE-AB-99', 'ASSET-2', 'Many turns.', NULL, 'Book 1', 'loc1', 3, 754600000, 0
+      );
+    `);
+    const rows = extractAppleBooksRowsFromSqlite(
+      wrapBunSqlite(annotationDb),
+      wrapBunSqlite(libraryDb),
+    );
+    expect(rows[0]?.annotationId).toBe("SQLITE-AB-99");
+  });
 });
 
 describe("Kobo connector", () => {
@@ -143,6 +189,45 @@ describe("Kobo connector", () => {
     expect(book?.highlights).toHaveLength(1);
     expect(book?.highlights[0]?.color).toBe("blue");
     expect(book?.highlights[0]?.chapter).toBe("Replication");
+  });
+
+  test("preserves optional bookmarkId from Kobo JSON and SQLite BookmarkID", () => {
+    const batch = parseKoboBookmarks({
+      bookmarks: [
+        {
+          bookmarkId: "KOBO-BM-1",
+          volumeId: "vol-1",
+          title: "DDIA",
+          author: "Martin Kleppmann",
+          text: "Replication improves availability.",
+        },
+      ],
+    });
+    expect(batch.documents[0]?.highlights[0]?.externalId).toBe(
+      "kobo:KOBO-BM-1",
+    );
+
+    const db = new Database(":memory:");
+    db.exec(`
+      CREATE TABLE content (ContentID TEXT, Title TEXT, Attribution TEXT);
+      CREATE TABLE Bookmark (
+        BookmarkID TEXT,
+        VolumeID TEXT,
+        ContentID TEXT,
+        Text TEXT,
+        Annotation TEXT,
+        StartContainerPath TEXT,
+        Color INTEGER,
+        DateCreated TEXT,
+        Hidden TEXT
+      );
+      INSERT INTO content VALUES ('vol-2', 'DDIA', 'Martin Kleppmann');
+      INSERT INTO Bookmark VALUES (
+        'KOBO-SQL-42', 'vol-2', 'ch-1', 'Consensus matters.', NULL, 'loc', 0, '2026-11-28T10:00:00Z', 'false'
+      );
+    `);
+    const rows = extractKoboRowsFromSqlite(wrapBunSqlite(db));
+    expect(rows[0]?.bookmarkId).toBe("KOBO-SQL-42");
   });
 });
 

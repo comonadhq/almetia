@@ -2,7 +2,10 @@ import { describe, expect, test } from "bun:test";
 import {
   CaptureListInputSchema,
   CaptureRetryInputSchema,
+  CaptureUploadCreateInputSchema,
   canonicalizeCaptureValue,
+  ImportSummarySchema,
+  MAX_CAPTURE_UPLOAD_BYTES,
   SaveUrlInputSchema,
 } from "./index";
 
@@ -52,5 +55,40 @@ describe("capture schemas", () => {
     expect(
       CaptureRetryInputSchema.safeParse({ id: "not-a-uuid" }).success,
     ).toBe(false);
+  });
+
+  test("CaptureUploadCreateInputSchema enforces non-empty 20 MB UTF-8 cap and ImportSummarySchema validates counts", () => {
+    const valid = CaptureUploadCreateInputSchema.parse({
+      provider: "kindle_clippings",
+      filename: "My Clippings.txt",
+      contentText: "The Odyssey (Homer)\n==========",
+    });
+    expect(valid.contentType).toBe("text/plain");
+
+    expect(
+      CaptureUploadCreateInputSchema.safeParse({
+        provider: "kindle_clippings",
+        filename: "empty.txt",
+        contentText: "",
+      }).success,
+    ).toBe(false);
+
+    expect(
+      CaptureUploadCreateInputSchema.safeParse({
+        provider: "kindle_clippings",
+        filename: "huge.txt",
+        contentText: "a".repeat(MAX_CAPTURE_UPLOAD_BYTES + 1),
+      }).success,
+    ).toBe(false);
+
+    const summary = ImportSummarySchema.parse({
+      sourceId: "11111111-1111-4111-8111-111111111111",
+      documentsCreated: 1,
+      documentsMatched: 2,
+      highlightsCreated: 3,
+      highlightsSkipped: 4,
+      recallCardsCreated: 0,
+    });
+    expect(summary.documentsMatched).toBe(2);
   });
 });

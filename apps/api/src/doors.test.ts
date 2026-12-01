@@ -217,6 +217,7 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       "/captures/detail",
       "/captures/discard",
       "/captures/retry",
+      "/captures/uploads",
       "/documents",
       "/documents/detail",
       "/documents/progress",

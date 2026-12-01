@@ -1,0 +1,9 @@
+# B16 Repeat imports, Document Highlight edits, unified replay, and capture uploads contract
+
+This contract defines the acceptance criteria for idempotent repeat imports across all six connectors, immutable Highlight import identity, Document Highlight edit and delete doors, unified replay persistence, Space-scoped `capture_uploads`, and portal import and Highlight UI.
+
+- [criterion:B16-SQL-1] Given authenticated SQL on `capture_uploads`, `capture_events`, `sources`, and `highlights`, cross-Space `upload_id` fails `23503`, and empty or `>20 MB` uploads fail check constraints. Safe 30-day purge deletes completed, discarded, and orphan uploads with `upload_id` nulled while active and failed uploads survive.
+- [criterion:B16-IDEM-1] Given a Readwise, Kindle, Apple Books, Kobo, or Newsletter archive imported twice after editing or deleting Highlights or Documents, existing IDs stay identical. User edits survive, empty local notes receive upstream notes, `highlights.update` maps collisions to `409 target_conflict`, and deleted rows do not resurrect.
+- [criterion:B16-MATCH-1] Given Kindle Clippings (`asin: null`) and Kindle Cloud (`asin` set) for one book, normalized `(title, author)` matching attaches Highlights to the same Document. Missing `asin` fills in only when free in `documents_space_asin_uidx`, avoiding unhandled `23505` errors.
+- [criterion:B16-REPLAY-1] Given `highlights.update`, `highlights.delete`, and `captures.upload` across tRPC, REST `/v1`, and MCP `/mcp`, `parity:doors` passes. Replay uses `packages/domain-ingestion/src/persist.ts`, purged replay fails cleanly with `upload_purged`, and completed captures return `result_summary` even when `payload IS NULL`.
+- [criterion:B16-UI-1] Given `/import` file upload and `/highlights` Document Highlight editing and deletion in the portal, mounted tests and `test:e2e:ui` pass. Runs show 0 raw controls, 0 `/v1` calls, and 0 axe errors.
