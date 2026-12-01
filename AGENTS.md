@@ -15,6 +15,12 @@ bun run supabase:start
 bun run supabase:reset
 ```
 
+## Local test loop
+
+- Run `bun test --changed` after each code edit to verify affected unit tests quickly during iteration.
+- Run the full `bun run test` suite once before you finish a task or open a pull request.
+- Local runs never replace the full suite on `merge_group` and `main`.
+
 ## Hard rules
 
 - Tenant isolation uses `spaces` and `space_id` through `private.space_ids_for_user()` with `FORCE ROW LEVEL SECURITY` (ADR 0001).
