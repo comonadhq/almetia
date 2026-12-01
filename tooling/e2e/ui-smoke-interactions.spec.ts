@@ -1,0 +1,223 @@
+import { expect } from "@playwright/test";
+import { signInPortal, smokeTest } from "./ui-smoke-helpers";
+
+smokeTest.describe("Almetia UI axe smoke: portal interactions", () => {
+  smokeTest(
+    "seeded user completes M2 portal interactions with zero /v1 calls",
+    async ({ page, seeded }) => {
+      const trpcRequests: string[] = [];
+      const v1Requests: string[] = [];
+      page.on("request", (req) => {
+        const pathname = new URL(req.url()).pathname;
+        if (pathname.startsWith("/trpc/")) trpcRequests.push(pathname);
+        if (pathname.startsWith("/v1/")) v1Requests.push(pathname);
+      });
+
+      await signInPortal(page, seeded.email);
+
+      await page.setViewportSize({ width: 375, height: 812 });
+      await page.goto("/", { waitUntil: "networkidle" });
+      await expect(page.getByRole("heading", { name: "Today" })).toBeVisible();
+      const navTrigger = page.getByRole("button", { name: "Open navigation" });
+      await expect(navTrigger).toBeVisible();
+      await navTrigger.click();
+      const drawer = page.getByRole("dialog", { name: "Almetia" });
+      await expect(drawer).toBeVisible();
+      for (const navLabel of [
+        "Today",
+        "Inbox",
+        "Library",
+        "Highlights",
+        "Projects",
+      ]) {
+        await expect(
+          drawer.getByRole("link", { name: navLabel }),
+        ).toBeVisible();
+      }
+      await page.keyboard.press("Escape");
+      await expect(drawer).toBeHidden();
+
+      const mobilePaletteTrigger = page.getByRole("button", {
+        name: "Open command palette",
+      });
+      await mobilePaletteTrigger.click();
+      const mobilePalette = page.getByRole("dialog", {
+        name: "Command palette",
+      });
+      await expect(mobilePalette).toBeVisible();
+      const mobilePaletteBox = await mobilePalette.boundingBox();
+      expect(mobilePaletteBox).not.toBeNull();
+      if (mobilePaletteBox !== null) {
+        const centerX = mobilePaletteBox.x + mobilePaletteBox.width / 2;
+        expect(Math.abs(centerX - 375 / 2)).toBeLessThanOrEqual(2);
+        expect(mobilePaletteBox.x).toBeGreaterThanOrEqual(0);
+        expect(mobilePaletteBox.x + mobilePaletteBox.width).toBeLessThanOrEqual(
+          375,
+        );
+      }
+      await page.keyboard.press("Escape");
+      await expect(mobilePalette).toBeHidden();
+
+      await page.goto("/inbox", { waitUntil: "networkidle" });
+      const laterButton = page.getByRole("button", { name: "Later" }).first();
+      await expect(laterButton).toBeVisible();
+      await laterButton.click();
+      const toastNotice = page.locator("[data-slot='toast']").first();
+      await expect(toastNotice).toBeVisible();
+      await expect(toastNotice).toContainText("Document updated.");
+      const toastBox = await toastNotice.boundingBox();
+      expect(toastBox).not.toBeNull();
+      if (toastBox !== null) {
+        expect(toastBox.x).toBeGreaterThanOrEqual(0);
+        expect(toastBox.x + toastBox.width).toBeLessThanOrEqual(375);
+      }
+      const toastOverflow = await page.evaluate(
+        () =>
+          document.documentElement.scrollWidth -
+          document.documentElement.clientWidth,
+      );
+      expect(toastOverflow).toBeLessThanOrEqual(1);
+
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.keyboard.press("ControlOrMeta+k");
+      const palette = page.getByRole("dialog", { name: "Command palette" });
+      await expect(palette).toBeVisible();
+      const desktopPaletteBox = await palette.boundingBox();
+      expect(desktopPaletteBox).not.toBeNull();
+      if (desktopPaletteBox !== null) {
+        const centerX = desktopPaletteBox.x + desktopPaletteBox.width / 2;
+        expect(Math.abs(centerX - 1440 / 2)).toBeLessThanOrEqual(2);
+      }
+      for (const target of [
+        "Today",
+        "Inbox",
+        "Library",
+        "Highlights",
+        "Projects",
+        "Review",
+        "Search",
+        "Import",
+        "Settings",
+      ]) {
+        await expect(palette.getByText(target, { exact: true })).toBeVisible();
+      }
+      await page.keyboard.press("Escape");
+      await expect(palette).toBeHidden();
+
+      await page.route("**/trpc/projects.list*", async (route) => {
+        await route.fulfill({
+          status: 500,
+          contentType: "application/json",
+          body: JSON.stringify({ message: "Simulated Projects outage" }),
+        });
+      });
+      await page.goto("/", { waitUntil: "networkidle" });
+      await expect(
+        page.getByRole("heading", { name: "Due for Review" }),
+      ).toBeVisible();
+      await expect(
+        page.getByRole("heading", { name: "Recent Highlights" }),
+      ).toBeVisible();
+      await expect(page.getByText("Could not load Projects")).toBeVisible();
+      await page.unroute("**/trpc/projects.list*");
+      await page.getByRole("button", { name: "Retry Projects" }).click();
+      await expect(page.getByText("Commonplace Craft")).toBeVisible();
+
+      await page.goto("/highlights", { waitUntil: "networkidle" });
+      const passageField = page.getByLabel("Passage text");
+      const noteField = page.getByLabel("Reflection note");
+      await passageField.fill(
+        "A commonplace book turns fleeting passages into durable synthesis.",
+      );
+      await noteField.fill("Conflicting draft reflection");
+      await page
+        .getByRole("button", { name: "Save Standalone Highlight" })
+        .click();
+      const conflictAlert = page.getByRole("alert").first();
+      await expect(conflictAlert).toBeVisible();
+      await expect(passageField).toHaveValue(
+        "A commonplace book turns fleeting passages into durable synthesis.",
+      );
+      await expect(noteField).toHaveValue("Conflicting draft reflection");
+      const editLink = page.getByRole("link", {
+        name: "Edit existing Highlight",
+      });
+      await expect(editLink).toBeVisible();
+      await editLink.click();
+      const editDialog = page.getByRole("dialog", {
+        name: "Edit Standalone Highlight",
+      });
+      await expect(editDialog).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(editDialog).toBeHidden();
+
+      await page.goto(`/documents/${seeded.documentId}`, {
+        waitUntil: "networkidle",
+      });
+      const backToInbox = page.getByRole("link", { name: "Back to Inbox" });
+      await expect(backToInbox).toHaveAttribute("href", "/inbox");
+      await expect(
+        page.getByRole("link", { name: "Commonplace Craft" }),
+      ).toBeVisible();
+
+      await page.goto(`/projects/${seeded.projectId}`, {
+        waitUntil: "networkidle",
+      });
+      await expect(page.getByText("Explicit", { exact: true })).toBeVisible();
+      await expect(
+        page.getByText("Inherited from Document", { exact: true }).first(),
+      ).toBeVisible();
+
+      await page.goto("/projects/99999999-9999-4999-8999-999999999999", {
+        waitUntil: "networkidle",
+      });
+      await expect(page.getByText("Project not found")).toBeVisible();
+      await expect(
+        page.getByRole("link", { name: "Return to Projects" }),
+      ).toHaveAttribute("href", "/projects");
+
+      await page.goto("/brain", { waitUntil: "networkidle" });
+      await page.getByLabel("Search query").fill("Commonplace");
+      await page.getByRole("button", { name: "Search" }).click();
+      await expect(
+        page.getByText(
+          "A commonplace book turns fleeting passages into durable synthesis.",
+        ),
+      ).toBeVisible();
+
+      await page.goto("/import", { waitUntil: "networkidle" });
+      await page.getByRole("tab", { name: "Newsletter" }).click();
+      const rotateTrigger = page.getByRole("button", {
+        name: "Rotate address",
+      });
+      await expect(rotateTrigger).toBeEnabled();
+      await rotateTrigger.click();
+      const alertDialog = page.getByRole("alertdialog", {
+        name: "Rotate inbox address?",
+      });
+      await expect(alertDialog).toBeVisible();
+      const alertDesktopBox = await alertDialog.boundingBox();
+      expect(alertDesktopBox).not.toBeNull();
+      if (alertDesktopBox !== null) {
+        const centerX = alertDesktopBox.x + alertDesktopBox.width / 2;
+        expect(Math.abs(centerX - 1440 / 2)).toBeLessThanOrEqual(2);
+      }
+      await page.setViewportSize({ width: 375, height: 812 });
+      const alertMobileBox = await alertDialog.boundingBox();
+      expect(alertMobileBox).not.toBeNull();
+      if (alertMobileBox !== null) {
+        const centerX = alertMobileBox.x + alertMobileBox.width / 2;
+        expect(Math.abs(centerX - 375 / 2)).toBeLessThanOrEqual(2);
+        expect(alertMobileBox.x).toBeGreaterThanOrEqual(0);
+        expect(alertMobileBox.x + alertMobileBox.width).toBeLessThanOrEqual(
+          375,
+        );
+      }
+      await page.keyboard.press("Escape");
+      await expect(alertDialog).toBeHidden();
+
+      expect(trpcRequests.length).toBeGreaterThan(0);
+      expect(v1Requests).toEqual([]);
+    },
+  );
+});

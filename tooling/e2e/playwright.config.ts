@@ -21,14 +21,19 @@ const APP_START_COMMAND = SKIP_APP_BUILD
   ? `bunx --no-install next start -p ${APP_PORT} --hostname 127.0.0.1`
   : `bunx --no-install next build && bunx --no-install next start -p ${APP_PORT} --hostname 127.0.0.1`;
 
+const JSON_REPORT_PATH = process.env.PLAYWRIGHT_JSON_OUTPUT_NAME?.trim();
+
 export default defineConfig({
   testDir: ".",
-  testMatch: "ui-smoke.spec.ts",
+  testMatch: "ui-smoke*.spec.ts",
   timeout: 120_000,
   fullyParallel: true,
   workers: Number.isFinite(WORKER_COUNT) && WORKER_COUNT > 0 ? WORKER_COUNT : 1,
   retries: 0,
-  reporter: "list",
+  reporter:
+    JSON_REPORT_PATH !== undefined && JSON_REPORT_PATH.length > 0
+      ? [["list"], ["json", { outputFile: JSON_REPORT_PATH }]]
+      : "list",
   use: {
     baseURL: `http://127.0.0.1:${APP_PORT}`,
     trace: "retain-on-failure",

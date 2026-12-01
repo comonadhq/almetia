@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "specs": ["formal/ci-sharding-contract.md"],
+  "tests": ["tooling/ci-shard.test.ts", "tooling/ci-workflow.test.ts"],
+  "links": [
+    {
+      "criterion": "CI-SHARD-BALANCE",
+      "controls": ["ci-shard-balance", "ci-shard-average", "ci-shard-workflow"]
+    },
+    {
+      "criterion": "CI-SHARD-COVERAGE",
+      "controls": ["ci-shard-coverage", "ci-parallel-contract"]
+    }
+  ],
+  "exemptions": [
+    {
+      "control": "ci-suite-partition",
+      "kind": "regression",
+      "reason": "Preserves workspace package partition verified in PR 2."
+    },
+    {
+      "control": "ci-cache-contract",
+      "kind": "regression",
+      "reason": "Preserves blobless checkout and secret-free cache contract verified in PR 3."
+    }
+  ]
+}
