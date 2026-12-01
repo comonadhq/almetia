@@ -441,6 +441,7 @@ function OutgoingLinksStrip({
 }
 
 function NoteMentionBodyField({
+  initialBodyMarkdown,
   bodyMarkdown,
   mentionRelation,
   showPreview,
@@ -448,6 +449,7 @@ function NoteMentionBodyField({
   targetByKey,
   onBodyChange,
 }: {
+  readonly initialBodyMarkdown: string;
   readonly bodyMarkdown: string;
   readonly mentionRelation: UserKnowledgeRelation;
   readonly showPreview: boolean;
@@ -499,7 +501,7 @@ function NoteMentionBodyField({
             render={
               <TriggerMenuInput
                 rows={12}
-                value={bodyMarkdown}
+                defaultValue={initialBodyMarkdown}
                 onChange={(event) => onBodyChange(event.currentTarget.value)}
                 placeholder="Write canonical Markdown or type @ to cite a source..."
                 className="min-h-60 font-mono text-sm"
@@ -688,9 +690,10 @@ export function NoteEditor({
   const [title, setTitle] = useState(offlineDraft?.title ?? initialTitle);
   const [slug, setSlug] = useState(offlineDraft?.slug ?? initialSlug);
   const slugEditedRef = useRef(mode === "edit" || initialSlug.length > 0);
-  const [bodyMarkdown, setBodyMarkdown] = useState(
+  const [startingBodyMarkdown] = useState(
     offlineDraft?.bodyMarkdown ?? initialBodyMarkdown,
   );
+  const [bodyMarkdown, setBodyMarkdown] = useState(startingBodyMarkdown);
   const [mentionRelation, setMentionRelation] =
     useState<UserKnowledgeRelation>("backlink");
   const [showPreview, setShowPreview] = useState(false);
@@ -976,6 +979,7 @@ export function NoteEditor({
           </div>
 
           <NoteMentionBodyField
+            initialBodyMarkdown={startingBodyMarkdown}
             bodyMarkdown={bodyMarkdown}
             mentionRelation={mentionRelation}
             showPreview={showPreview}
