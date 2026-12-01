@@ -403,6 +403,10 @@ export function selectDeployJobOutcome(
     : { status: latest.status, conclusion: latest.conclusion };
 }
 
+export function buildProductionRunsUrl(repo: string, refName: string): string {
+  return `https://api.github.com/repos/${repo}/actions/workflows/production.yml/runs?branch=${encodeURIComponent(refName)}&per_page=100`;
+}
+
 async function fetchNewerDeployRecords(options: {
   readonly repo: string;
   readonly token: string;
@@ -412,8 +416,10 @@ async function fetchNewerDeployRecords(options: {
   readonly currentSha: string;
   readonly rootDir: string;
 }): Promise<readonly NewerDeployRecord[]> {
-  let nextRunsUrl: string | undefined =
-    `https://api.github.com/repos/${options.repo}/actions/workflows/production.yml/runs?branch=${encodeURIComponent(options.refName)}&event=push&per_page=100`;
+  let nextRunsUrl: string | undefined = buildProductionRunsUrl(
+    options.repo,
+    options.refName,
+  );
   const targetJobName = `deploy-${options.service}`;
   const records: NewerDeployRecord[] = [];
 

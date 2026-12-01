@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { z } from "zod";
 import {
+  buildProductionRunsUrl,
   evaluateDeployFreshness,
   evaluateDeployTargets,
   filterNewerRunsPage,
@@ -136,6 +137,10 @@ describe("tooling/ci-deploy-changes", () => {
     }
     expect(groups.size).toBe(deployJobs.length);
     expect(workflow.permissions?.actions).toBe("read");
+    const runsUrl = buildProductionRunsUrl("vahaah/almetia", "main");
+    expect(runsUrl).toContain("branch=main");
+    expect(runsUrl).toContain("per_page=100");
+    expect(runsUrl).not.toContain("event=push");
 
     expect(
       filterNewerRunsPage(
