@@ -440,6 +440,66 @@ export function readVerifiedNoteDetail(params: {
   };
 }
 
+const NOTE_SLUG_MAX_LENGTH = 108;
+
+function collectOccupiedMobileNoteSlugs(
+  store: LocalSpaceStore,
+  spaceId: string,
+  exclude: {
+    readonly noteId?: string | undefined;
+    readonly outboxId?: string | undefined;
+  },
+): ReadonlySet<string> {
+  const occupied = new Set<string>();
+  for (const note of store.listNotes()) {
+    if (exclude.noteId !== undefined && note.id === exclude.noteId) {
+      continue;
+    }
+    occupied.add(note.slug);
+  }
+  for (const outboxItem of store.listOutbox({ spaceId })) {
+    if (outboxItem.kind !== "note.upsert") continue;
+    if (exclude.outboxId !== undefined && outboxItem.id === exclude.outboxId) {
+      continue;
+    }
+    try {
+      const parsed = NoteUpsertSyncOpSchema.safeParse(
+        JSON.parse(outboxItem.payload_json),
+      );
+      if (!parsed.success) continue;
+      if (
+        exclude.noteId !== undefined &&
+        parsed.data.noteId === exclude.noteId
+      ) {
+        continue;
+      }
+      occupied.add(parsed.data.slug);
+    } catch {}
+  }
+  return occupied;
+}
+
+function allocateAvailableNoteSlug(
+  baseSlug: string,
+  occupiedSlugs: ReadonlySet<string>,
+): string {
+  if (!occupiedSlugs.has(baseSlug)) {
+    return baseSlug;
+  }
+  const limit = occupiedSlugs.size + 2;
+  for (let suffix = 2; suffix <= limit + 2; suffix += 1) {
+    const suffixText = `-${String(suffix)}`;
+    const maxPrefixLen = Math.max(1, NOTE_SLUG_MAX_LENGTH - suffixText.length);
+    const trimmedPrefix = baseSlug.slice(0, maxPrefixLen).replace(/-+$/g, "");
+    const prefix = trimmedPrefix.length > 0 ? trimmedPrefix : "note";
+    const candidate = `${prefix}${suffixText}`;
+    if (!occupiedSlugs.has(candidate)) {
+      return candidate;
+    }
+  }
+  return `${baseSlug.slice(0, NOTE_SLUG_MAX_LENGTH - 9).replace(/-+$/g, "") || "note"}-${Date.now().toString(36).slice(-7)}`;
+}
+
 export function saveMobileNoteDraft(params: {
   readonly sessionUserId: string | null;
   readonly getStore: () => LocalSpaceStore;
@@ -476,17 +536,6 @@ export function saveMobileNoteDraft(params: {
   if (title.length === 0) {
     return { kind: "invalid", message: "Note title is required." };
   }
-  const rawSlug =
-    params.slug !== undefined && params.slug.trim().length > 0
-      ? params.slug.trim()
-      : slugifyNoteTitle(title);
-  const parsedSlug = NoteSlugSchema.safeParse(rawSlug);
-  if (!parsedSlug.success) {
-    return {
-      kind: "invalid",
-      message: "Slug must use lowercase letters, numbers, and hyphens.",
-    };
-  }
   const store = getStoreOnce();
   const normalizedNoteId =
     params.noteId !== undefined &&
@@ -503,13 +552,48 @@ export function saveMobileNoteDraft(params: {
       ? params.currentRouteId.slice(DRAFT_ROUTE_PREFIX.length)
       : undefined;
 
+  const hasExplicitSlug =
+    params.slug !== undefined && params.slug.trim().length > 0;
+  const rawSlug = hasExplicitSlug
+    ? (params.slug?.trim() ?? "")
+    : slugifyNoteTitle(title);
+  const parsedBaseSlug = NoteSlugSchema.safeParse(rawSlug);
+  if (!parsedBaseSlug.success) {
+    return {
+      kind: "invalid",
+      message: "Slug must use lowercase letters, numbers, and hyphens.",
+    };
+  }
+  const occupiedSlugs = collectOccupiedMobileNoteSlugs(store, spaceId, {
+    noteId: normalizedNoteId,
+    outboxId: supersedeOpId,
+  });
+  let finalSlug = parsedBaseSlug.data;
+  if (occupiedSlugs.has(finalSlug)) {
+    if (hasExplicitSlug) {
+      return {
+        kind: "invalid",
+        message: "A Note or offline draft with this slug already exists.",
+      };
+    }
+    const allocated = allocateAvailableNoteSlug(finalSlug, occupiedSlugs);
+    const parsedAllocated = NoteSlugSchema.safeParse(allocated);
+    if (!parsedAllocated.success) {
+      return {
+        kind: "invalid",
+        message: "A Note or offline draft with this slug already exists.",
+      };
+    }
+    finalSlug = parsedAllocated.data;
+  }
+
   const draft = store.enqueueNoteDraft({
     ...(normalizedNoteId !== undefined ? { noteId: normalizedNoteId } : {}),
     ...(supersedeOpId !== undefined && supersedeOpId.length > 0
       ? { supersedeOpId }
       : {}),
     title,
-    slug: parsedSlug.data,
+    slug: finalSlug,
     bodyMarkdown: params.bodyMarkdown,
     spaceId,
     ...(params.baseSyncSeq !== undefined && params.baseSyncSeq !== null

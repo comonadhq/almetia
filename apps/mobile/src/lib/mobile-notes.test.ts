@@ -843,25 +843,21 @@ describe("mobile offline Evergreen Notes", () => {
     expect(reloaded.detail.note?.id).toBe(syncedServerId);
     expect(reloaded.detail.note?.baseSyncSeq).toBe(50);
 
-    const colliding = saveMobileNoteDraft({
-      sessionUserId: USER_ID,
-      getStore: () => store,
+    const collidingDraft = store.enqueueNoteDraft({
+      spaceId: SPACE_ID,
       title: "Colliding Foreground Draft",
       slug: "foreground-draft",
       bodyMarkdown: "Draft colliding with existing slug.",
       createdAtIso: "2026-12-01T12:02:00.000Z",
     });
-    expect(colliding.kind).toBe("ok");
-    if (colliding.kind !== "ok") {
-      throw new Error("Expected ok outcome");
-    }
+    const collidingRouteId = `draft:${collidingDraft.clientOpId}`;
     store.markFailed(
-      colliding.draft.clientOpId,
+      collidingDraft.clientOpId,
       "A Note with this slug already exists",
     );
 
     const failedReload = reloadVerifiedNoteDetail({
-      routeId: colliding.routeId,
+      routeId: collidingRouteId,
       trackedDraftSlug: "foreground-draft",
       sessionUserId: USER_ID,
       getStore: () => store,
@@ -870,10 +866,96 @@ describe("mobile offline Evergreen Notes", () => {
       },
     });
     expect(failedReload.replacedRoute).toBe(false);
-    expect(failedReload.routeId).toBe(colliding.routeId);
-    expect(failedReload.detail.note?.id).toBe(colliding.routeId);
+    expect(failedReload.routeId).toBe(collidingRouteId);
+    expect(failedReload.detail.note?.id).toBe(collidingRouteId);
     expect(failedReload.detail.note?.noteId).toBeNull();
     expect(replacedRoutes).toEqual([syncedServerId]);
+    store.close();
+  });
+
+  test("allocates a unique slug for repeated fresh mobile drafts and rejects explicit local slug collisions", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceId(SPACE_ID);
+    store.setActiveSpaceOwner(SPACE_ID, USER_ID);
+    markMobileSpaceVerified({
+      userId: USER_ID,
+      spaceId: SPACE_ID,
+      syncEpoch: getMobileSyncEpoch(),
+      store,
+    });
+
+    const firstMeeting = saveMobileNoteDraft({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      title: "Meeting",
+      bodyMarkdown: "First meeting notes.",
+      createdAtIso: "2026-12-01T13:00:00.000Z",
+    });
+    expect(firstMeeting.kind).toBe("ok");
+    if (firstMeeting.kind !== "ok") {
+      throw new Error("Expected ok outcome");
+    }
+    expect(firstMeeting.draft.slug).toBe("meeting");
+
+    const secondMeeting = saveMobileNoteDraft({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      title: "Meeting",
+      bodyMarkdown: "Second meeting notes.",
+      createdAtIso: "2026-12-01T13:01:00.000Z",
+    });
+    expect(secondMeeting.kind).toBe("ok");
+    if (secondMeeting.kind !== "ok") {
+      throw new Error("Expected ok outcome");
+    }
+    expect(secondMeeting.draft.slug).toBe("meeting-2");
+
+    const notesView = readVerifiedNotesView({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+    });
+    expect(notesView.notes).toHaveLength(2);
+    expect(notesView.notes.map((n) => n.slug)).toEqual([
+      "meeting-2",
+      "meeting",
+    ]);
+    expect(
+      notesView.notes.find((n) => n.slug === "meeting")?.bodyMarkdown,
+    ).toBe("First meeting notes.");
+    expect(
+      notesView.notes.find((n) => n.slug === "meeting-2")?.bodyMarkdown,
+    ).toBe("Second meeting notes.");
+
+    const collidingExplicitEdit = commitMobileNoteDraftEdit({
+      currentRouteId: secondMeeting.routeId,
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      noteId: null,
+      title: "Meeting",
+      slug: "meeting",
+      bodyMarkdown: "Attempt to collide on explicit slug edit.",
+      createdAtIso: "2026-12-01T13:02:00.000Z",
+    });
+    expect(collidingExplicitEdit.kind).toBe("invalid");
+
+    const collidingFreshExplicit = saveMobileNoteDraft({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      title: "Third Meeting",
+      slug: "meeting",
+      bodyMarkdown: "Explicit collision.",
+      createdAtIso: "2026-12-01T13:03:00.000Z",
+    });
+    expect(collidingFreshExplicit.kind).toBe("invalid");
+
+    expect(
+      readVerifiedNotesView({
+        sessionUserId: USER_ID,
+        getStore: () => store,
+      }).notes.find((n) => n.slug === "meeting")?.bodyMarkdown,
+    ).toBe("First meeting notes.");
     store.close();
   });
 });

@@ -3343,15 +3343,10 @@ export function createLocalSpaceStore(
             typeof parsed.data.noteId === "string"
               ? parsed.data.noteId
               : undefined;
-          const rowSlug =
-            typeof parsed.data.slug === "string" ? parsed.data.slug : undefined;
           const matches =
             (input.supersedeOpId !== undefined &&
               row.id === input.supersedeOpId) ||
-            (resolvedNoteId !== undefined && rowNoteId === resolvedNoteId) ||
-            (resolvedNoteId === undefined &&
-              rowNoteId === undefined &&
-              rowSlug === input.slug);
+            (resolvedNoteId !== undefined && rowNoteId === resolvedNoteId);
           if (matches) {
             supersedeIds.push(row.id);
             if (

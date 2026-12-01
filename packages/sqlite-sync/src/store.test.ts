@@ -3862,17 +3862,25 @@ describe("@almetia/sqlite-sync", () => {
       createdAtIso: "2026-12-01T09:07:00.000Z",
     });
     const newNoteSecond = store.enqueueNoteDraft({
+      supersedeOpId: newNoteFirst.clientOpId,
       title: "Offline Idea Updated",
       slug: "offline-idea",
       bodyMarkdown: "Second pass",
       createdAtIso: "2026-12-01T09:08:00.000Z",
     });
+    const separateFreshNote = store.enqueueNoteDraft({
+      title: "Offline Idea Separate",
+      slug: "offline-idea",
+      bodyMarkdown: "Separate fresh creation",
+      createdAtIso: "2026-12-01T09:09:00.000Z",
+    });
 
     const outbox = store.listOutbox({ spaceId: "space-draft" });
-    expect(outbox).toHaveLength(2);
+    expect(outbox).toHaveLength(3);
     expect(outbox.map((item) => item.id)).toEqual([
       secondEdit.clientOpId,
       newNoteSecond.clientOpId,
+      separateFreshNote.clientOpId,
     ]);
     expect(outbox.some((item) => item.id === firstEdit.clientOpId)).toBe(false);
     expect(outbox.some((item) => item.id === newNoteFirst.clientOpId)).toBe(
