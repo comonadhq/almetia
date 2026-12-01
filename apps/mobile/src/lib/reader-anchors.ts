@@ -443,3 +443,19 @@ export function createReadingProgressDebouncer(options: {
     cancel,
   };
 }
+
+export function resolveFocusedPinDocumentId(params: {
+  readonly isFocused: boolean;
+  readonly authorized: boolean;
+  readonly documentId: string | null;
+}): string | null {
+  if (
+    !params.isFocused ||
+    !params.authorized ||
+    params.documentId === null ||
+    params.documentId.length === 0
+  ) {
+    return null;
+  }
+  return params.documentId;
+}

@@ -51,6 +51,7 @@ import {
   createReadingProgressDebouncer,
   createScrollJumpRequest,
   type ReadingProgressDebouncer,
+  resolveFocusedPinDocumentId,
   type ScrollJumpRequest,
 } from "@/lib/reader-anchors";
 import type {
@@ -101,6 +102,7 @@ export default function MobileDocumentReaderScreen() {
   const [refetchError, setRefetchError] = useState<string | null>(null);
   const [progressValue, setProgressValue] = useState(0);
   const [initialProgress, setInitialProgress] = useState(0);
+  const [isFocused, setIsFocused] = useState(false);
 
   const lastQueuedProgressRef = useRef<number>(-1);
   const initializedProgressDocRef = useRef<string | null>(null);
@@ -163,25 +165,40 @@ export default function MobileDocumentReaderScreen() {
 
   useFocusEffect(
     useCallback(() => {
+      setIsFocused(true);
       reloadView();
-      if (documentId === null) {
-        return undefined;
-      }
-      const store = getMobileSpaceStore();
-      const authorizedSpace = resolveAuthorizedMobileSpaceId({
-        sessionUserId: sessionUserIdRef.current,
-        getStore: () => store,
-      });
-      if (authorizedSpace !== null) {
-        store.setPinnedDocumentId(documentId);
-        store.touchDocumentSnapshot(documentId);
-      }
       return () => {
+        setIsFocused(false);
         progressDebouncerRef.current?.flush();
-        store.setPinnedDocumentId(null);
       };
-    }, [documentId, reloadView]),
+    }, [reloadView]),
   );
+
+  useEffect(() => {
+    const pinnedTarget = resolveFocusedPinDocumentId({
+      isFocused,
+      authorized: view.authorized,
+      documentId,
+    });
+    const store = getMobileSpaceStore();
+    if (pinnedTarget === null) {
+      store.setPinnedDocumentId(null);
+      return undefined;
+    }
+    const authorizedSpace = resolveAuthorizedMobileSpaceId({
+      sessionUserId: sessionUserIdRef.current,
+      getStore: () => store,
+    });
+    if (authorizedSpace === null) {
+      store.setPinnedDocumentId(null);
+      return undefined;
+    }
+    store.setPinnedDocumentId(pinnedTarget);
+    store.touchDocumentSnapshot(pinnedTarget);
+    return () => {
+      store.setPinnedDocumentId(null);
+    };
+  }, [documentId, isFocused, view.authorized]);
 
   useEffect(() => {
     reloadView();

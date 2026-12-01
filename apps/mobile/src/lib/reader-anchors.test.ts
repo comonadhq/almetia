@@ -11,6 +11,7 @@ import {
   evaluateSelectionSubstrates,
   mapNativeSelection,
   mapWebViewDomSelection,
+  resolveFocusedPinDocumentId,
 } from "./reader-anchors";
 
 const SNAPSHOT_ID = "11111111-1111-4111-8111-111111111111";
@@ -167,5 +168,37 @@ describe("@almetia/mobile reader-anchors selection spike and UTF-16 parity", () 
     debouncer.scheduleIfChanged(0.995, 0.97);
     expect(debouncer.flush()).toBe(true);
     expect(committed).toEqual([0.94, 0.995]);
+  });
+
+  test("acquires the reader pin only when both focused and authorized and releases it when either turns false", () => {
+    const docId = "66666666-6666-4666-8666-666666666666";
+    expect(
+      resolveFocusedPinDocumentId({
+        isFocused: true,
+        authorized: false,
+        documentId: docId,
+      }),
+    ).toBeNull();
+    expect(
+      resolveFocusedPinDocumentId({
+        isFocused: true,
+        authorized: true,
+        documentId: docId,
+      }),
+    ).toBe(docId);
+    expect(
+      resolveFocusedPinDocumentId({
+        isFocused: false,
+        authorized: true,
+        documentId: docId,
+      }),
+    ).toBeNull();
+    expect(
+      resolveFocusedPinDocumentId({
+        isFocused: true,
+        authorized: true,
+        documentId: null,
+      }),
+    ).toBeNull();
   });
 });
