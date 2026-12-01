@@ -590,8 +590,19 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
     `);
   }
 
+  function tableExists(name: string): boolean {
+    return (
+      driver.all(
+        "select name from sqlite_master where type = 'table' and name = ? limit 1",
+        [name],
+      ).length > 0
+    );
+  }
+
   function initSchema(): void {
     driver.transaction(() => {
+      const hadSyncMetaTable = tableExists("sync_meta");
+      const hadCaptureEventsTable = tableExists("capture_events");
       driver.exec(LOCAL_SQLITE_TABLES_DDL);
       for (const table of SYNCED_TABLES) {
         const cols = readTableColumns(table);
@@ -658,7 +669,18 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
         );
       }
       driver.exec(LOCAL_SQLITE_INDEXES_DDL);
-      resolveCachedSpace();
+      const cachedSpace = resolveCachedSpace();
+      if (
+        hadSyncMetaTable &&
+        !hadCaptureEventsTable &&
+        cachedSpace.kind === "assigned"
+      ) {
+        const cursor = getSyncCursor();
+        if (cursor.xid > 0 || cursor.seq > 0) {
+          writeMeta("cursor_xid", "0");
+          writeMeta("cursor_seq", "0");
+        }
+      }
     });
   }
 

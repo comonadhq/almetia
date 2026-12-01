@@ -2476,4 +2476,140 @@ describe("@almetia/sqlite-sync", () => {
     expect(due[0]?.document_title).toBe("Keeper Work");
     store.close();
   });
+
+  test("rewinds pull cursor once when upgrading a pre-capture_events schema while preserving pending outbox and unowned guards", async () => {
+    const upgradeSpaceId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    const upgradeDocId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+    const driver = await openAutoSqlite(":memory:");
+    driver.exec(PRE_B02_LEGACY_DDL);
+    driver.run(
+      "insert into sync_meta (key, value) values ('active_space_id', ?)",
+      [upgradeSpaceId],
+    );
+    driver.run(
+      "insert into sync_meta (key, value) values ('active_user_id', 'user-upgrade')",
+    );
+    driver.run(
+      "insert into sync_meta (key, value) values ('cursor_xid', '500')",
+    );
+    driver.run(
+      "insert into sync_meta (key, value) values ('cursor_seq', '42')",
+    );
+    driver.run(
+      `insert into documents (
+         id, space_id, kind, title, author, canonical_url,
+         reading_status, brain_status, fetch_status, reading_progress,
+         sync_seq, updated_at, deleted_at
+       ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        upgradeDocId,
+        upgradeSpaceId,
+        "web",
+        "Cached Before Upgrade",
+        null,
+        "https://almetia.com/pre-upgrade",
+        "inbox",
+        "none",
+        "ready",
+        0.5,
+        42,
+        "2026-11-30T00:00:00.000Z",
+        null,
+      ],
+    );
+    driver.run(
+      `insert into sync_outbox (id, kind, payload_json, created_at)
+       values (?, ?, ?, ?)`,
+      [
+        "pending-before-upgrade",
+        "save_url",
+        JSON.stringify({ url: "https://almetia.com/pending-upgrade" }),
+        "2026-11-30T00:01:00.000Z",
+      ],
+    );
+
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+
+    expect(store.getSyncCursor()).toEqual({ xid: 0, seq: 0 });
+    expect(store.getActiveSpaceId()).toBe(upgradeSpaceId);
+    expect(store.getVerifiedUserId()).toBe("user-upgrade");
+    expect(store.listDocuments().map((doc) => doc.id)).toEqual([upgradeDocId]);
+    expect(store.getOutboxItem("pending-before-upgrade")?.status).toBe(
+      "queued",
+    );
+
+    const requestedUrls: string[] = [];
+    const pullRes = await pullSpacePages({
+      store,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-upgrade",
+      fetchFn: async (url) => {
+        requestedUrls.push(url);
+        return new Response(
+          JSON.stringify({
+            cursorXid: 500,
+            cursorSeq: 42,
+            nextCursor: { xid: 500, seq: 42 },
+            hasMore: false,
+            documents: [],
+            snapshots: [],
+            highlights: [],
+            recallCards: [],
+            notes: [],
+            projects: [],
+            projectItems: [],
+            captureEvents: [
+              {
+                id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                spaceId: upgradeSpaceId,
+                provider: "web_clip",
+                idempotencyKey: "historical-cap-1",
+                state: "completed",
+                destinationProjectId: null,
+                fallbackToInbox: true,
+                resolvedToInbox: false,
+                resultDocumentId: upgradeDocId,
+                resultHighlightId: null,
+                resultNoteId: null,
+                errorCode: null,
+                errorMessage: null,
+                retryCount: 0,
+                payloadPurgedAt: null,
+                syncSeq: 15,
+                syncXid: 120,
+                createdAt: "2026-11-29T12:00:00.000Z",
+                updatedAt: "2026-11-29T12:00:00.000Z",
+                completedAt: "2026-11-29T12:00:01.000Z",
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      },
+    });
+    expect(pullRes.pagesPulled).toBe(1);
+    expect(requestedUrls[0]).toContain("sinceXid=0&sinceSeq=0");
+    expect(store.listCaptureEvents().map((ev) => ev.idempotency_key)).toEqual([
+      "historical-cap-1",
+    ]);
+    expect(store.getSyncCursor()).toEqual({ xid: 500, seq: 42 });
+
+    store.initSchema();
+    expect(store.getSyncCursor()).toEqual({ xid: 500, seq: 42 });
+    store.close();
+
+    const unownedDriver = await openAutoSqlite(":memory:");
+    unownedDriver.exec(PRE_B02_LEGACY_DDL);
+    unownedDriver.run(
+      "insert into sync_meta (key, value) values ('cursor_seq', '50')",
+    );
+    const unownedStore = createLocalSpaceStore(unownedDriver);
+    unownedStore.initSchema();
+    expect(unownedStore.resolveCachedSpace()).toEqual({
+      kind: "unowned_data",
+    });
+    expect(unownedStore.getCursor()).toBe(50);
+    unownedStore.close();
+  });
 });
