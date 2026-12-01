@@ -821,4 +821,143 @@ describe("B13 learning enrolments, review events, project pause, scopes, and syn
       .parse(await dailyRecallAfterArchive.json()).cards;
     expect(cardsAfterArchive.some((card) => card.id === cardId)).toBe(true);
   });
+
+  test("returns stale_base conflict on learning.enrolment.set when baseSyncSeq or baseUpdatedAt is stale", async () => {
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/b13", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+    });
+
+    const hlResp = await app.request("/v1/highlights/standalone", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        text: "Stale base enrolment guard highlight",
+        provenance: "unverified",
+      }),
+    });
+    expect(hlResp.status).toBe(200);
+    const highlightId = z
+      .object({ highlight: z.object({ id: z.uuid() }) })
+      .parse(await hlResp.json()).highlight.id;
+
+    const activeResp = await app.request("/v1/learning/enrolment", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        subject: { kind: "highlight", highlightId },
+        status: "active",
+      }),
+    });
+    expect(activeResp.status).toBe(200);
+    const v1 = z
+      .object({
+        enrolment: z.object({
+          id: z.uuid(),
+          syncSeq: z.number(),
+          updatedAt: z.string(),
+        }),
+      })
+      .parse(await activeResp.json()).enrolment;
+
+    const pauseResp = await app.request("/v1/learning/enrolment", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        subject: { kind: "highlight", highlightId },
+        status: "paused",
+      }),
+    });
+    expect(pauseResp.status).toBe(200);
+    const v2 = z
+      .object({
+        enrolment: z.object({
+          id: z.uuid(),
+          syncSeq: z.number(),
+          updatedAt: z.string(),
+        }),
+      })
+      .parse(await pauseResp.json()).enrolment;
+    expect(v2.syncSeq).toBeGreaterThan(v1.syncSeq);
+
+    const principal: SpacePrincipal = {
+      kind: "jwt",
+      userId: USER_ID,
+      spaceId,
+      scopes: [...ALL_SCOPES],
+    };
+
+    const stalePush = await pushSpaceOps(
+      spaceDb,
+      principal,
+      createInMemoryJobTransport(),
+      SyncPushInputSchema.parse({
+        ops: [
+          {
+            clientOpId: `b13-stale-seq-${randomUUID()}`,
+            kind: "learning.enrolment.set",
+            subject: { kind: "highlight", highlightId },
+            status: "active",
+            baseSyncSeq: v1.syncSeq,
+          },
+          {
+            clientOpId: `b13-stale-ts-${randomUUID()}`,
+            kind: "learning.enrolment.set",
+            subject: { kind: "highlight", highlightId },
+            status: "active",
+            baseUpdatedAt: "2020-01-01T00:00:00.000Z",
+          },
+        ],
+      }),
+    );
+
+    expect(stalePush.results[0]?.status).toBe("conflict");
+    if (stalePush.results[0]?.status === "conflict") {
+      expect(stalePush.results[0].reason).toBe("stale_base");
+      expect(stalePush.results[0].serverRecord?.status).toBe("paused");
+    }
+    expect(stalePush.results[1]?.status).toBe("conflict");
+    if (stalePush.results[1]?.status === "conflict") {
+      expect(stalePush.results[1].reason).toBe("stale_base");
+    }
+
+    const [rowAfterStale] = await spaceDb.db
+      .select()
+      .from(learningEnrolments)
+      .where(
+        and(
+          eq(learningEnrolments.spaceId, spaceId),
+          eq(learningEnrolments.highlightId, highlightId),
+        ),
+      );
+    expect(rowAfterStale?.status).toBe("paused");
+
+    const freshPush = await pushSpaceOps(
+      spaceDb,
+      principal,
+      createInMemoryJobTransport(),
+      SyncPushInputSchema.parse({
+        ops: [
+          {
+            clientOpId: `b13-fresh-seq-${randomUUID()}`,
+            kind: "learning.enrolment.set",
+            subject: { kind: "highlight", highlightId },
+            status: "active",
+            baseSyncSeq: v2.syncSeq,
+          },
+        ],
+      }),
+    );
+    expect(freshPush.results[0]?.status).toBe("applied");
+  });
 });

@@ -180,6 +180,10 @@ function entityRevisionKeyForOp(op: SyncPushOp): string | null {
       return `highlight:${op.id}`;
     case "note.upsert":
       return `note:${op.slug}`;
+    case "learning.enrolment.set":
+      return op.subject.kind === "highlight"
+        ? `learning_enrolment:highlight:${op.subject.highlightId}`
+        : `learning_enrolment:note:${op.subject.noteId}`;
     default:
       return null;
   }
@@ -1748,12 +1752,69 @@ async function executeOnePushOp(
     }
 
     case "learning.enrolment.set": {
+      const enrolmentSubjectWhere =
+        op.subject.kind === "highlight"
+          ? and(
+              eq(learningEnrolments.spaceId, spaceId),
+              eq(learningEnrolments.highlightId, op.subject.highlightId),
+              isNull(learningEnrolments.deletedAt),
+            )
+          : and(
+              eq(learningEnrolments.spaceId, spaceId),
+              eq(learningEnrolments.noteId, op.subject.noteId),
+              isNull(learningEnrolments.deletedAt),
+            );
+      const existingRows = await sp
+        .select()
+        .from(learningEnrolments)
+        .where(enrolmentSubjectWhere)
+        .limit(1)
+        .for("update");
+      const existing = existingRows[0];
+      const enrolmentRevisionKey =
+        op.subject.kind === "highlight"
+          ? `learning_enrolment:highlight:${op.subject.highlightId}`
+          : `learning_enrolment:note:${op.subject.noteId}`;
+      if (
+        existing !== undefined &&
+        isStaleBaseVersion(
+          effectiveServerRevisionForBatch(
+            existing,
+            batchEntityRevisions.get(enrolmentRevisionKey),
+          ),
+          op,
+        )
+      ) {
+        return {
+          entityId: existing.id,
+          result: {
+            clientOpId: op.clientOpId,
+            kind: op.kind,
+            status: "conflict",
+            replayed: false,
+            reason: "stale_base",
+            message: "Learning Enrolment has a newer version on the server",
+            serverRecord: {
+              id: existing.id,
+              spaceId: existing.spaceId,
+              highlightId: existing.highlightId,
+              noteId: existing.noteId,
+              status: existing.status,
+              enrolledAt: existing.enrolledAt.toISOString(),
+              syncSeq: existing.syncSeq,
+              syncXid: Number(existing.syncXid),
+              updatedAt: existing.updatedAt.toISOString(),
+            },
+          },
+        };
+      }
       const outcome = await setLearningEnrolment(sp, spaceId, {
         subject: op.subject,
         status: op.status,
       });
       switch (outcome.kind) {
-        case "ok":
+        case "ok": {
+          const updatedAtMs = Date.parse(outcome.value.enrolment.updatedAt);
           return {
             entityId: outcome.value.enrolment.id,
             result: {
@@ -1764,7 +1825,23 @@ async function executeOnePushOp(
               entityId: outcome.value.enrolment.id,
               serverRecord: { ...outcome.value.enrolment },
             },
+            ...(existing !== undefined && Number.isFinite(updatedAtMs)
+              ? {
+                  entityRevision: {
+                    key: enrolmentRevisionKey,
+                    previous: {
+                      syncSeq: existing.syncSeq,
+                      updatedAt: existing.updatedAt,
+                    },
+                    updated: {
+                      syncSeq: outcome.value.enrolment.syncSeq,
+                      updatedAt: new Date(updatedAtMs),
+                    },
+                  },
+                }
+              : {}),
           };
+        }
         case "not_found":
           return {
             entityId: null,
