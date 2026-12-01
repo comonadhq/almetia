@@ -119,22 +119,33 @@ async function runReactDoctor(
   return results.find((code) => code !== 0) ?? 0;
 }
 
-async function runTypecheck(changedFiles: readonly string[]): Promise<number> {
-  const selection = selectAffectedTypecheckPackages(changedFiles, ROOT);
+export function buildTypecheckTurboArgs(
+  changedFiles: readonly string[],
+  rootDir: string = ROOT,
+): readonly string[] {
+  const selection = selectAffectedTypecheckPackages(changedFiles, rootDir);
   if (!selection.runAll && selection.packages.length === 0) {
+    return [];
+  }
+  if (selection.runAll) {
+    return ["bunx", "--no-install", "turbo", "run", "typecheck"];
+  }
+  return [
+    "bunx",
+    "--no-install",
+    "turbo",
+    "run",
+    "typecheck",
+    ...selection.packages.map((pkg) => `--filter=...${pkg}`),
+  ];
+}
+
+async function runTypecheck(changedFiles: readonly string[]): Promise<number> {
+  const args = buildTypecheckTurboArgs(changedFiles, ROOT);
+  if (args.length === 0) {
     return 0;
   }
-  const args = selection.runAll
-    ? ["bunx", "--no-install", "turbo", "run", "typecheck"]
-    : [
-        "bunx",
-        "--no-install",
-        "turbo",
-        "run",
-        "typecheck",
-        ...selection.packages.map((pkg) => `--filter=${pkg}`),
-      ];
-  const proc = Bun.spawn(args, {
+  const proc = Bun.spawn([...args], {
     cwd: ROOT,
     stdio: ["inherit", "inherit", "inherit"],
   });

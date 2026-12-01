@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { z } from "zod";
 import {
+  buildTypecheckTurboArgs,
   selectAffectedReactPackages,
   selectAffectedTypecheckPackages,
   shouldInstallHooks,
@@ -52,6 +53,23 @@ describe("tooling/ci-hooks", () => {
       runAll: true,
       packages: [],
     });
+
+    expect(buildTypecheckTurboArgs(["packages/logger/src/index.ts"])).toEqual([
+      "bunx",
+      "--no-install",
+      "turbo",
+      "run",
+      "typecheck",
+      "--filter=...@almetia/logger",
+    ]);
+    expect(buildTypecheckTurboArgs(["bun.lock"])).toEqual([
+      "bunx",
+      "--no-install",
+      "turbo",
+      "run",
+      "typecheck",
+    ]);
+    expect(buildTypecheckTurboArgs(["README.md"])).toEqual([]);
 
     expect(shouldInstallHooks({ ciEnv: "true", hasGitDir: true })).toBe(false);
     expect(shouldInstallHooks({ ciEnv: undefined, hasGitDir: false })).toBe(
