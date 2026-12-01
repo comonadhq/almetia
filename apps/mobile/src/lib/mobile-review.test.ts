@@ -10,6 +10,7 @@ import {
   type SyncDeltaPayload,
 } from "@almetia/sqlite-sync";
 import {
+  advanceMobileReviewSession,
   appendMobileReflectCitation,
   EMPTY_MOBILE_REFLECT_DRAFT,
   formatMobileClozePrompt,
@@ -1094,6 +1095,139 @@ describe("B14 mobile offline review, local FSRS fold, Reflect-to-Note, and widge
     expect(session.recall).toHaveLength(0);
     expect(session.totalDueRecall).toBe(0);
     expect(session.pendingReviewEventCount).toBe(2);
+
+    store.close();
+  });
+
+  test("preserves selected mobile plan while advancing completed items and excludes completed subjects across modes on reload", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceOwner(SPACE_ID, USER_ID);
+    store.applyDelta({
+      cursorSeq: 10,
+      nextCursor: { xid: 1, seq: 10 },
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      recallCards: [],
+      notes: [],
+      highlights: [
+        {
+          id: HL_REDISCOVER_ID,
+          spaceId: SPACE_ID,
+          documentId: null,
+          text: "First enrolled standalone highlight.",
+          note: null,
+          color: null,
+          locationStart: null,
+          contentHash: "hash-a",
+          syncSeq: 1,
+          updatedAt: "2026-12-01T08:00:00.000Z",
+          deletedAt: null,
+        },
+        {
+          id: HL_REFLECT_ID,
+          spaceId: SPACE_ID,
+          documentId: null,
+          text: "Second enrolled standalone highlight.",
+          note: null,
+          color: null,
+          locationStart: null,
+          contentHash: "hash-b",
+          syncSeq: 2,
+          updatedAt: "2026-12-01T08:01:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      learningEnrolments: [
+        {
+          id: "70000000-0000-4000-8000-000000000021",
+          spaceId: SPACE_ID,
+          highlightId: HL_REDISCOVER_ID,
+          noteId: null,
+          status: "active",
+          enrolledAt: "2026-12-01T08:00:00.000Z",
+          syncSeq: 3,
+          syncXid: 1,
+          updatedAt: "2026-12-01T08:00:00.000Z",
+          deletedAt: null,
+        },
+        {
+          id: "70000000-0000-4000-8000-000000000022",
+          spaceId: SPACE_ID,
+          highlightId: HL_REFLECT_ID,
+          noteId: null,
+          status: "active",
+          enrolledAt: "2026-12-01T08:01:00.000Z",
+          syncSeq: 4,
+          syncXid: 1,
+          updatedAt: "2026-12-01T08:01:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      reviewEvents: [],
+      projects: [],
+      projectItems: [],
+    });
+
+    const initial = readVerifiedMobileReviewSession({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      nowIso: NOW_ISO,
+      seed: 20261201,
+    });
+    expect(initial.rediscover).toHaveLength(1);
+    expect(initial.reflect).toHaveLength(1);
+    const firstRediscover = initial.rediscover[0];
+    const originalReflect = initial.reflect[0];
+    if (firstRediscover === undefined || originalReflect === undefined) {
+      throw new Error("Expected Rediscover and Reflect items");
+    }
+
+    const recordRes = recordMobileReviewEvent({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      event: {
+        clientEventId: ClientEventIdSchema.parse(
+          "90000000-0000-4000-8000-000000000097",
+        ),
+        mode: "rediscover",
+        subject: firstRediscover.subject,
+        reviewedAt: NOW_ISO,
+      },
+    });
+    expect(recordRes.kind).toBe("ok");
+
+    const advanced = advanceMobileReviewSession(initial, firstRediscover.key);
+    expect(advanced.rediscover).toHaveLength(0);
+    expect(advanced.reflect.map((item) => item.key)).toEqual([
+      originalReflect.key,
+    ]);
+    expect(advanced.items.map((item) => item.key)).toEqual([
+      originalReflect.key,
+    ]);
+    expect(advanced.pendingReviewEventCount).toBe(
+      initial.pendingReviewEventCount + 1,
+    );
+
+    const reloaded = readVerifiedMobileReviewSession({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      nowIso: NOW_ISO,
+      seed: 20261201,
+    });
+    const completedHighlightId =
+      firstRediscover.subject.kind === "highlight"
+        ? firstRediscover.subject.highlightId
+        : null;
+    expect(
+      reloaded.items.some(
+        (item) =>
+          item.subject.kind === "highlight" &&
+          item.subject.highlightId === completedHighlightId,
+      ),
+    ).toBe(false);
 
     store.close();
   });

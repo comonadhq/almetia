@@ -471,6 +471,33 @@ export interface VerifiedMobileReviewSession {
   readonly pendingReviewEventCount: number;
 }
 
+export function advanceMobileReviewSession(
+  session: VerifiedMobileReviewSession,
+  completedKey: string,
+): VerifiedMobileReviewSession {
+  const nextRediscover = session.rediscover.filter(
+    (item) => item.key !== completedKey,
+  );
+  const nextRecall = session.recall.filter((item) => item.key !== completedKey);
+  const nextReflect = session.reflect.filter(
+    (item) => item.key !== completedKey,
+  );
+  const nextItems = session.items.filter((item) => item.key !== completedKey);
+  if (nextItems.length === session.items.length) {
+    return session;
+  }
+  const removedRecall = session.recall.length - nextRecall.length;
+  return {
+    ...session,
+    totalDueRecall: Math.max(0, session.totalDueRecall - removedRecall),
+    rediscover: nextRediscover,
+    recall: nextRecall,
+    reflect: nextReflect,
+    items: nextItems,
+    pendingReviewEventCount: session.pendingReviewEventCount + 1,
+  };
+}
+
 export function readVerifiedMobileReviewSession(params: {
   readonly sessionUserId: string | null;
   readonly getStore: () => LocalSpaceStore;
@@ -819,7 +846,10 @@ export function readVerifiedMobileReviewSession(params: {
     const enrolled = activeEnrolmentKeys.has(subjectKey);
     const createdAt = now;
 
-    if (!overlay.queuedRediscoverKeys.has(subjectKey)) {
+    const completedNonRecall =
+      overlay.queuedRediscoverKeys.has(subjectKey) ||
+      overlay.queuedReflectKeys.has(subjectKey);
+    if (!completedNonRecall) {
       rediscoverCandidates.push({
         subjectKey,
         enrolled,
@@ -834,8 +864,6 @@ export function readVerifiedMobileReviewSession(params: {
         title: doc?.title ?? hl.attributed_work,
         author: doc?.author ?? hl.attributed_to,
       });
-    }
-    if (!overlay.queuedReflectKeys.has(subjectKey)) {
       reflectCandidates.push({
         subjectKey,
         enrolled,
@@ -867,7 +895,10 @@ export function readVerifiedMobileReviewSession(params: {
     const enrolled = activeEnrolmentKeys.has(subjectKey);
     const createdAt = parseDateOr(note.updated_at, now);
 
-    if (!overlay.queuedRediscoverKeys.has(subjectKey)) {
+    const completedNonRecall =
+      overlay.queuedRediscoverKeys.has(subjectKey) ||
+      overlay.queuedReflectKeys.has(subjectKey);
+    if (!completedNonRecall) {
       rediscoverCandidates.push({
         subjectKey,
         enrolled,
@@ -880,8 +911,6 @@ export function readVerifiedMobileReviewSession(params: {
         title: note.title,
         author: null,
       });
-    }
-    if (!overlay.queuedReflectKeys.has(subjectKey)) {
       reflectCandidates.push({
         subjectKey,
         enrolled,

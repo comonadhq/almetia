@@ -16,6 +16,7 @@ import { GEIST_MOBILE_PALETTES } from "@/components/reader/geist-theme";
 import { useMobileAuth } from "@/lib/auth/auth-context";
 import { getMobileSpaceStore } from "@/lib/local-db";
 import {
+  advanceMobileReviewSession,
   appendMobileReflectCitation,
   EMPTY_MOBILE_REFLECT_DRAFT,
   formatMobileClozePrompt,
@@ -308,7 +309,10 @@ export default function MobileRecallScreen() {
     });
     if (outcome.kind === "ok") {
       setStatusMessage("Rediscover logged offline.");
-      reloadSession();
+      const completedKey = currentItem.key;
+      setReviewSession((prev) =>
+        advanceMobileReviewSession(prev, completedKey),
+      );
     } else if (outcome.kind === "invalid") {
       setErrorMessage(outcome.message);
     }
@@ -336,7 +340,7 @@ export default function MobileRecallScreen() {
           : "scheduled";
       setRevealedCardKey(null);
       setStatusMessage(`Recall graded (${nextLabel}). Queued for sync.`);
-      reloadSession();
+      setReviewSession((prev) => advanceMobileReviewSession(prev, item.key));
     } else if (outcome.kind === "invalid") {
       setErrorMessage(outcome.message);
     }
@@ -368,7 +372,10 @@ export default function MobileRecallScreen() {
       setStatusMessage(
         "Saved Reflect Evergreen Note and queued reflect event offline.",
       );
-      reloadSession();
+      const completedKey = currentItem.key;
+      setReviewSession((prev) =>
+        advanceMobileReviewSession(prev, completedKey),
+      );
     } else if (outcome.kind === "invalid") {
       setErrorMessage(outcome.message);
     }
