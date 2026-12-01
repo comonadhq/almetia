@@ -224,6 +224,26 @@ describe("tooling/ci-affected", () => {
     });
     expect(extBuildRes.ok).toBe(true);
     expect(extBuildRes.unitFiles).toContain("apps/extension/src/build.test.ts");
+
+    expect(graph.allDbFiles).toContain(
+      "packages/domain-ingestion/src/persist.test.ts",
+    );
+    expect(graph.allUnitFiles).not.toContain(
+      "packages/domain-ingestion/src/persist.test.ts",
+    );
+    const ingestionRes = selectAffectedTests({
+      eventName: "pull_request",
+      changedFiles: ["packages/domain-ingestion/src/persist.ts"],
+      ...graph,
+      config,
+    });
+    expect(ingestionRes.ok).toBe(true);
+    expect(ingestionRes.dbFiles).toContain(
+      "packages/domain-ingestion/src/persist.test.ts",
+    );
+    expect(ingestionRes.unitFiles).not.toContain(
+      "packages/domain-ingestion/src/persist.test.ts",
+    );
   });
 
   test("[control:ci-affected-guard] fails safe when a changed source file selects zero tests, allows docs-only changes, and documents local loop in AGENTS.md", () => {
