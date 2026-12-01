@@ -8,6 +8,7 @@
     "./auth": "./src/lib/auth/sign-out.ts",
     "./failed-outbox": "./src/lib/failed-outbox.ts",
     "./reader-anchors": "./src/lib/reader-anchors.ts",
+    "./review": "./src/lib/mobile-review.ts",
     "./share": "./src/lib/share-capture.ts",
     "./share-queue": "./src/lib/share-queue.ts",
     "./space-view": "./src/lib/mobile-space-view.ts",
@@ -23,6 +24,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@almetia/domain-recall": "workspace:*",
     "@almetia/schemas": "workspace:*",
     "@almetia/sqlite-sync": "workspace:*",
     "@expo/ui": "catalog:",

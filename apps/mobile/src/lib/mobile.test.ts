@@ -203,7 +203,8 @@ describe("@almetia/mobile offline sync, share capture, and widget props", () => 
       dueCount: 1,
       nextFront: "Offline reading works with [...].",
       sourceTitle: "Offline Craft",
-      deepLinkUrl: "almetia://recall",
+      deepLinkUrl:
+        "almetia://recall?source=widget&subjectKind=highlight&subjectId=hl-1",
     });
 
     expect(buildDailyRecallWidgetProps([]).kind).toBe("clear");

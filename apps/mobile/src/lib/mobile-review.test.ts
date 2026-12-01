@@ -1,0 +1,607 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import {
+  ClientEventIdSchema,
+  parseNoteReferences,
+  type SyncPushOpInput,
+} from "@almetia/schemas";
+import {
+  createLocalSpaceStore,
+  openAutoSqlite,
+  type SyncDeltaPayload,
+} from "@almetia/sqlite-sync";
+import {
+  appendMobileReflectCitation,
+  formatMobileClozePrompt,
+  previewMobileRecallGrade,
+  readVerifiedMobileReviewSession,
+  recordMobileReviewEvent,
+  recordMobileWidgetExposure,
+  saveMobileReflectNote,
+  toggleMobileLearningEnrolment,
+} from "./mobile-review";
+import { resetMobileSpaceVerificationState } from "./mobile-space-view";
+import { syncMobileSpace } from "./mobile-sync";
+import { buildDailyRecallWidgetProps } from "./widget-props";
+
+const USER_ID = "user-b14-mobile";
+const SPACE_ID = "20000000-0000-4000-8000-000000000001";
+const DOC_ID = "30000000-0000-4000-8000-000000000001";
+const UNREAD_DOC_ID = "30000000-0000-4000-8000-000000000002";
+const HL_RECALL_ID = "40000000-0000-4000-8000-000000000001";
+const HL_REDISCOVER_ID = "40000000-0000-4000-8000-000000000002";
+const HL_REFLECT_ID = "40000000-0000-4000-8000-000000000003";
+const HL_UNREAD_ID = "40000000-0000-4000-8000-000000000004";
+const CARD_ID = "50000000-0000-4000-8000-000000000001";
+const PROJECT_PAUSED_ID = "60000000-0000-4000-8000-000000000001";
+const PROJECT_ACTIVE_ID = "60000000-0000-4000-8000-000000000002";
+
+const NOW_ISO = "2026-12-01T12:00:00.000Z";
+
+async function seedMobileStore() {
+  const driver = await openAutoSqlite(":memory:");
+  const store = createLocalSpaceStore(driver);
+  store.initSchema();
+  store.setActiveSpaceOwner(SPACE_ID, USER_ID);
+
+  const delta: SyncDeltaPayload = {
+    cursorSeq: 20,
+    nextCursor: { xid: 1, seq: 20 },
+    hasMore: false,
+    documents: [
+      {
+        id: DOC_ID,
+        spaceId: SPACE_ID,
+        kind: "web",
+        title: "Retrieval Practice Handbook",
+        author: "H. Roediger",
+        canonicalUrl: "https://example.com/retrieval-handbook",
+        readingStatus: "later",
+        brainStatus: "evergreen",
+        fetchStatus: "ready",
+        readingProgress: 0.75,
+        syncSeq: 1,
+        updatedAt: "2026-12-01T08:00:00.000Z",
+        deletedAt: null,
+      },
+      {
+        id: UNREAD_DOC_ID,
+        spaceId: SPACE_ID,
+        kind: "web",
+        title: "Unread Inbox Article",
+        author: null,
+        canonicalUrl: "https://example.com/unread-inbox",
+        readingStatus: "inbox",
+        brainStatus: "none",
+        fetchStatus: "ready",
+        readingProgress: 0,
+        syncSeq: 2,
+        updatedAt: "2026-12-01T08:00:00.000Z",
+        deletedAt: null,
+      },
+    ],
+    snapshots: [],
+    highlights: [
+      {
+        id: HL_RECALL_ID,
+        spaceId: SPACE_ID,
+        documentId: DOC_ID,
+        text: "Testing improves long-term retention compared to rereading.",
+        note: "Key recall evidence",
+        color: null,
+        locationStart: null,
+        contentHash: "hash-hl-recall",
+        syncSeq: 3,
+        updatedAt: "2026-12-01T08:05:00.000Z",
+        deletedAt: null,
+      },
+      {
+        id: HL_REDISCOVER_ID,
+        spaceId: SPACE_ID,
+        documentId: DOC_ID,
+        text: "Desirable difficulty strengthens transfer across domains.",
+        note: null,
+        color: null,
+        locationStart: null,
+        contentHash: "hash-hl-rediscover",
+        syncSeq: 4,
+        updatedAt: "2026-12-01T08:06:00.000Z",
+        deletedAt: null,
+      },
+      {
+        id: HL_REFLECT_ID,
+        spaceId: SPACE_ID,
+        documentId: null,
+        text: "Synthesis links concrete evidence into reusable mental models.",
+        note: "Standalone insight",
+        color: null,
+        locationStart: null,
+        contentHash: "hash-hl-reflect",
+        syncSeq: 5,
+        updatedAt: "2026-12-01T08:07:00.000Z",
+        deletedAt: null,
+      },
+      {
+        id: HL_UNREAD_ID,
+        spaceId: SPACE_ID,
+        documentId: UNREAD_DOC_ID,
+        text: "Unread none Document Highlight must never enter daily review.",
+        note: null,
+        color: null,
+        locationStart: null,
+        contentHash: "hash-hl-unread",
+        syncSeq: 6,
+        updatedAt: "2026-12-01T08:08:00.000Z",
+        deletedAt: null,
+      },
+    ],
+    recallCards: [
+      {
+        id: CARD_ID,
+        spaceId: SPACE_ID,
+        highlightId: HL_RECALL_ID,
+        noteId: null,
+        mode: "cloze",
+        front: "Active {{c1::retrieval}} strengthens memory traces.",
+        back: "retrieval",
+        dueAt: "2026-12-01T09:00:00.000Z",
+        stability: 0,
+        difficulty: 0,
+        elapsedDays: 0,
+        scheduledDays: 0,
+        reps: 0,
+        lapses: 0,
+        state: 0,
+        lastReviewAt: null,
+        muted: false,
+        syncSeq: 7,
+        createdAt: "2026-12-01T08:10:00.000Z",
+        updatedAt: "2026-12-01T08:10:00.000Z",
+        deletedAt: null,
+      },
+    ],
+    notes: [],
+    learningEnrolments: [
+      {
+        id: "70000000-0000-4000-8000-000000000001",
+        spaceId: SPACE_ID,
+        highlightId: HL_RECALL_ID,
+        noteId: null,
+        status: "active",
+        enrolledAt: "2026-12-01T08:10:00.000Z",
+        syncSeq: 8,
+        syncXid: 1,
+        updatedAt: "2026-12-01T08:10:00.000Z",
+        deletedAt: null,
+      },
+      {
+        id: "70000000-0000-4000-8000-000000000002",
+        spaceId: SPACE_ID,
+        highlightId: HL_REDISCOVER_ID,
+        noteId: null,
+        status: "active",
+        enrolledAt: "2026-12-01T08:11:00.000Z",
+        syncSeq: 9,
+        syncXid: 1,
+        updatedAt: "2026-12-01T08:11:00.000Z",
+        deletedAt: null,
+      },
+      {
+        id: "70000000-0000-4000-8000-000000000003",
+        spaceId: SPACE_ID,
+        highlightId: HL_REFLECT_ID,
+        noteId: null,
+        status: "active",
+        enrolledAt: "2026-12-01T08:12:00.000Z",
+        syncSeq: 10,
+        syncXid: 1,
+        updatedAt: "2026-12-01T08:12:00.000Z",
+        deletedAt: null,
+      },
+      {
+        id: "70000000-0000-4000-8000-000000000004",
+        spaceId: SPACE_ID,
+        highlightId: HL_UNREAD_ID,
+        noteId: null,
+        status: "active",
+        enrolledAt: "2026-12-01T08:13:00.000Z",
+        syncSeq: 11,
+        syncXid: 1,
+        updatedAt: "2026-12-01T08:13:00.000Z",
+        deletedAt: null,
+      },
+    ],
+    reviewEvents: [],
+    projects: [
+      {
+        id: PROJECT_PAUSED_ID,
+        spaceId: SPACE_ID,
+        name: "Paused Research",
+        descriptionMarkdown: "",
+        status: "active",
+        learningPaused: true,
+        syncSeq: 12,
+        updatedAt: "2026-12-01T08:15:00.000Z",
+        deletedAt: null,
+      },
+      {
+        id: PROJECT_ACTIVE_ID,
+        spaceId: SPACE_ID,
+        name: "Active Synthesis",
+        descriptionMarkdown: "",
+        status: "active",
+        learningPaused: false,
+        syncSeq: 13,
+        updatedAt: "2026-12-01T08:16:00.000Z",
+        deletedAt: null,
+      },
+    ],
+    projectItems: [],
+  };
+
+  store.applyDelta(delta);
+  return store;
+}
+
+describe("B14 mobile offline review, local FSRS fold, Reflect-to-Note, and widget exposure [criterion:B14-MOBILE-1]", () => {
+  beforeEach(() => {
+    resetMobileSpaceVerificationState();
+  });
+
+  afterEach(() => {
+    resetMobileSpaceVerificationState();
+  });
+
+  test("runs Rediscover, Cloze Recall with local foldRecallCard preview, and Reflect-to-Note citing two Highlights offline, then drains via sync.push [criterion:B14-REFLECT-1]", async () => {
+    const store = await seedMobileStore();
+
+    const initial = readVerifiedMobileReviewSession({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      nowIso: NOW_ISO,
+      seed: 20261201,
+    });
+    expect(initial.authorized).toBe(true);
+    expect(initial.recall).toHaveLength(1);
+    expect(initial.rediscover.length).toBeGreaterThanOrEqual(1);
+    expect(initial.reflect.length).toBeGreaterThanOrEqual(1);
+
+    // Unread `none` Document Highlight never enters daily review (ADR 0004)
+    expect(
+      initial.items.some(
+        (item) =>
+          item.subject.kind === "highlight" &&
+          item.subject.highlightId === HL_UNREAD_ID,
+      ),
+    ).toBe(false);
+
+    const recallItem = initial.recall[0];
+    if (recallItem === undefined) {
+      throw new Error("Expected due Recall item");
+    }
+    expect(formatMobileClozePrompt(recallItem.front, false)).toBe(
+      "Active [...] strengthens memory traces.",
+    );
+    expect(formatMobileClozePrompt(recallItem.front, true)).toBe(
+      "Active retrieval strengthens memory traces.",
+    );
+
+    const dueBeforeNonRecall = store.listRecallCards()[0]?.due_at;
+
+    // 1) Rediscover offline — zero rating, leaves FSRS due_at untouched
+    const rediscoverItem = initial.rediscover[0];
+    if (rediscoverItem === undefined) {
+      throw new Error("Expected Rediscover item");
+    }
+    const rediscoverOutcome = recordMobileReviewEvent({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      event: {
+        clientEventId: ClientEventIdSchema.parse(
+          "90000000-0000-4000-8000-000000000001",
+        ),
+        mode: "rediscover",
+        subject: rediscoverItem.subject,
+        reviewedAt: NOW_ISO,
+      },
+    });
+    expect(rediscoverOutcome.kind).toBe("ok");
+    if (rediscoverOutcome.kind === "ok") {
+      expect(rediscoverOutcome.foldedCard).toBeNull();
+    }
+    expect(store.listRecallCards()[0]?.due_at).toBe(dueBeforeNonRecall);
+
+    // 2) Reflect-to-Note citing two Highlights offline — queues note.upsert + reflect event
+    const reflectItem = initial.reflect[0];
+    if (reflectItem === undefined) {
+      throw new Error("Expected Reflect item");
+    }
+    const hlCandidates = initial.linkCandidates.filter(
+      (c) => c.entityType === "highlight",
+    );
+    const firstCite = hlCandidates[0];
+    const secondCite = hlCandidates[1];
+    if (firstCite === undefined || secondCite === undefined) {
+      throw new Error("Expected at least two Highlight link candidates");
+    }
+    let body = "Offline mobile synthesis combining";
+    body = appendMobileReflectCitation(body, firstCite, "supports");
+    body = appendMobileReflectCitation(body, secondCite, "contradicts");
+    expect(parseNoteReferences(body)).toHaveLength(2);
+
+    const reflectOutcome = saveMobileReflectNote({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      subject: reflectItem.subject,
+      title: "Mobile Retrieval Synthesis",
+      bodyMarkdown: body,
+      clientEventId: "90000000-0000-4000-8000-000000000002",
+      reviewedAtIso: NOW_ISO,
+    });
+    expect(reflectOutcome.kind).toBe("ok");
+    expect(store.listRecallCards()[0]?.due_at).toBe(dueBeforeNonRecall);
+
+    // 3) Cloze Recall offline — deterministic local foldRecallCard preview + queued event
+    const previewGood = previewMobileRecallGrade({
+      store,
+      spaceId: SPACE_ID,
+      card: recallItem.rawCard,
+      rating: 3,
+      reviewedAtIso: NOW_ISO,
+    });
+    expect(previewGood.reps).toBe(1);
+    expect(previewGood.dueAt.getTime()).toBeGreaterThan(Date.parse(NOW_ISO));
+
+    const recallOutcome = recordMobileReviewEvent({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      event: {
+        clientEventId: ClientEventIdSchema.parse(
+          "90000000-0000-4000-8000-000000000003",
+        ),
+        mode: "recall",
+        cardId: CARD_ID,
+        rating: 3,
+        reviewedAt: NOW_ISO,
+      },
+    });
+    expect(recallOutcome.kind).toBe("ok");
+    if (recallOutcome.kind === "ok") {
+      expect(recallOutcome.foldedCard?.reps).toBe(1);
+      expect(recallOutcome.foldedCard?.dueAt.toISOString()).toBe(
+        previewGood.dueAt.toISOString(),
+      );
+    }
+
+    // Re-reading offline session reflects folded Recall card (no longer due) and completed non-recall items
+    const afterSession = readVerifiedMobileReviewSession({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      nowIso: NOW_ISO,
+      seed: 20261201,
+    });
+    expect(afterSession.recall).toHaveLength(0);
+    expect(afterSession.pendingReviewEventCount).toBe(3);
+
+    // 4) Reconnect sync drains queued note.upsert + review.event.record ops via sync.push
+    const pushedOps: SyncPushOpInput[] = [];
+    const syncRes = await syncMobileSpace({
+      store,
+      spaceId: SPACE_ID,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-mobile",
+      nowIso: NOW_ISO,
+      fetchFn: async (url, init) => {
+        if (url.endsWith("/v1/space/me")) {
+          return new Response(JSON.stringify({ id: SPACE_ID }), {
+            status: 200,
+          });
+        }
+        if (url.endsWith("/v1/sync/push")) {
+          const parsed = JSON.parse(String(init?.body ?? "{}")) as {
+            ops: SyncPushOpInput[];
+          };
+          pushedOps.push(...parsed.ops);
+          return new Response(
+            JSON.stringify({
+              results: parsed.ops.map((op) => ({
+                clientOpId: op.clientOpId,
+                status: "applied",
+                entityId:
+                  op.kind === "note.upsert"
+                    ? "80000000-0000-4000-8000-000000000001"
+                    : op.clientOpId,
+              })),
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            cursorSeq: 20,
+            nextCursor: { xid: 1, seq: 20 },
+            hasMore: false,
+            documents: [],
+            snapshots: [],
+            highlights: [],
+            recallCards: [],
+            notes: [],
+          }),
+          { status: 200 },
+        );
+      },
+    });
+
+    expect(syncRes.flushedCount).toBe(4);
+    expect(store.listOutbox()).toHaveLength(0);
+    expect(pushedOps.map((op) => op.kind)).toEqual([
+      "review.event.record",
+      "note.upsert",
+      "review.event.record",
+      "review.event.record",
+    ]);
+
+    store.close();
+  });
+
+  test("read-only iOS widget emits exposure deep link and opening almetia://recall?source=widget records exposure only without mutating FSRS [prop:review-non-recall-surface]", async () => {
+    const store = await seedMobileStore();
+    const dueCards = store.listDueRecallCards(NOW_ISO, 15);
+    const widgetProps = buildDailyRecallWidgetProps(dueCards);
+    expect(widgetProps).toEqual({
+      kind: "due",
+      dueCount: 1,
+      nextFront: "Active [...] strengthens memory traces.",
+      sourceTitle: "Retrieval Practice Handbook",
+      deepLinkUrl: `almetia://recall?source=widget&subjectKind=highlight&subjectId=${HL_RECALL_ID}`,
+    });
+
+    const cardBefore = store.listRecallCards()[0];
+    const parsedUrl = new URL(widgetProps.deepLinkUrl);
+    const exposure = recordMobileWidgetExposure({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      source: parsedUrl.searchParams.get("source") ?? undefined,
+      subjectKind: parsedUrl.searchParams.get("subjectKind") ?? undefined,
+      subjectId: parsedUrl.searchParams.get("subjectId") ?? undefined,
+      clientEventId: "90000000-0000-4000-8000-000000000010",
+      reviewedAtIso: NOW_ISO,
+    });
+    expect(exposure).toEqual({
+      kind: "recorded",
+      clientEventId: "90000000-0000-4000-8000-000000000010",
+      subject: { kind: "highlight", highlightId: HL_RECALL_ID },
+    });
+
+    const outbox = store.listOutbox({ spaceId: SPACE_ID });
+    expect(outbox).toHaveLength(1);
+    const queuedPayload = JSON.parse(outbox[0]?.payload_json ?? "{}") as {
+      kind: string;
+      event: { mode: string; surface: string; rating?: number };
+    };
+    expect(queuedPayload.kind).toBe("review.event.record");
+    expect(queuedPayload.event.mode).toBe("exposure");
+    expect(queuedPayload.event.surface).toBe("widget");
+    expect(queuedPayload.event.rating).toBeUndefined();
+
+    // FSRS card state and due_at remain completely untouched
+    const cardAfter = store.listRecallCards()[0];
+    expect(cardAfter?.due_at).toBe(cardBefore?.due_at);
+    expect(cardAfter?.reps).toBe(0);
+
+    // Non-widget openings do not emit exposure
+    const skipped = recordMobileWidgetExposure({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      source: "tab",
+    });
+    expect(skipped).toEqual({ kind: "skipped" });
+
+    store.close();
+  });
+
+  test("offline enrolment toggle and Project learning_paused isolation control review scope cleanly", async () => {
+    const store = await seedMobileStore();
+    // Attach HL_REDISCOVER_ID exclusively to paused Project, and HL_RECALL_ID to both paused and active Projects
+    store.applyDelta({
+      cursorSeq: 25,
+      nextCursor: { xid: 1, seq: 25 },
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projectItems: [
+        {
+          id: "71000000-0000-4000-8000-000000000001",
+          spaceId: SPACE_ID,
+          projectId: PROJECT_PAUSED_ID,
+          documentId: null,
+          highlightId: HL_REDISCOVER_ID,
+          noteId: null,
+          syncSeq: 21,
+          updatedAt: NOW_ISO,
+          deletedAt: null,
+        },
+        {
+          id: "71000000-0000-4000-8000-000000000002",
+          spaceId: SPACE_ID,
+          projectId: PROJECT_PAUSED_ID,
+          documentId: null,
+          highlightId: HL_RECALL_ID,
+          noteId: null,
+          syncSeq: 22,
+          updatedAt: NOW_ISO,
+          deletedAt: null,
+        },
+        {
+          id: "71000000-0000-4000-8000-000000000003",
+          spaceId: SPACE_ID,
+          projectId: PROJECT_ACTIVE_ID,
+          documentId: null,
+          highlightId: HL_RECALL_ID,
+          noteId: null,
+          syncSeq: 23,
+          updatedAt: NOW_ISO,
+          deletedAt: null,
+        },
+      ],
+    });
+
+    // Global review excludes paused-only HL_REDISCOVER_ID while keeping shared HL_RECALL_ID active
+    const globalSession = readVerifiedMobileReviewSession({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      nowIso: NOW_ISO,
+      seed: 20261201,
+    });
+    expect(
+      globalSession.items.some(
+        (item) =>
+          item.subject.kind === "highlight" &&
+          item.subject.highlightId === HL_REDISCOVER_ID,
+      ),
+    ).toBe(false);
+    expect(globalSession.recall.some((item) => item.cardId === CARD_ID)).toBe(
+      true,
+    );
+
+    // Paused Project view reports projectPaused=true with zero items
+    const pausedProjectSession = readVerifiedMobileReviewSession({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      projectId: PROJECT_PAUSED_ID,
+      nowIso: NOW_ISO,
+    });
+    expect(pausedProjectSession.projectPaused).toBe(true);
+    expect(pausedProjectSession.items).toHaveLength(0);
+
+    // Pausing HL_RECALL_ID offline immediately removes it from the queue
+    const pauseOutcome = toggleMobileLearningEnrolment({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      subject: { kind: "highlight", highlightId: HL_RECALL_ID },
+      status: "paused",
+    });
+    expect(pauseOutcome.kind).toBe("ok");
+
+    const afterPause = readVerifiedMobileReviewSession({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      nowIso: NOW_ISO,
+      seed: 20261201,
+    });
+    expect(afterPause.recall).toHaveLength(0);
+
+    // Signed-out user receives unauthorized empty session
+    const signedOut = readVerifiedMobileReviewSession({
+      sessionUserId: null,
+      getStore: () => store,
+      nowIso: NOW_ISO,
+    });
+    expect(signedOut.authorized).toBe(false);
+    expect(signedOut.items).toHaveLength(0);
+
+    store.close();
+  });
+});

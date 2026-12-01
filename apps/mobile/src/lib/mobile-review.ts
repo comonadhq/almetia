@@ -1,0 +1,1306 @@
+import {
+  type DailyRecallCandidate,
+  type DailyRediscoverCandidate,
+  type DailyReflectCandidate,
+  foldRecallCard,
+  isUnreadNoneDocument,
+  planDailyReview,
+  type RecallCardState,
+  type RecallEvent,
+} from "@almetia/domain-recall";
+import {
+  ClientEventIdSchema,
+  fromSubjectColumns,
+  type ItemSubject,
+  LearningEnrolmentBulkPauseSyncOpSchema,
+  LearningEnrolmentSetSyncOpSchema,
+  type LearningEnrolmentStatus,
+  type LearningSubject,
+  ProjectLearningPauseSetSyncOpSchema,
+  type RecallMode,
+  resolveProjectHighlights,
+  type ReviewEventInput,
+  ReviewEventInputSchema,
+  ReviewEventRecordSyncOpSchema,
+  type ReviewRating,
+  serializeNoteReference,
+  type UserKnowledgeRelation,
+} from "@almetia/schemas";
+import {
+  createClientOpId,
+  createReviewEventId,
+  type EnqueuedNoteDraft,
+  type LocalRecallCardRow,
+  type LocalSpaceStore,
+} from "@almetia/sqlite-sync";
+import { z } from "zod";
+import {
+  type MobileNoteLinkCandidate,
+  saveMobileNoteDraft,
+} from "./mobile-notes";
+import {
+  type MobileSpaceVerificationState,
+  resolveAuthorizedMobileSpaceId,
+} from "./mobile-space-view";
+
+const UuidSchema = z.uuid();
+
+export interface MobileClozeSegment {
+  readonly kind: "text" | "cloze";
+  readonly text: string;
+}
+
+export function parseMobileClozeFront(
+  front: string,
+): readonly MobileClozeSegment[] {
+  const segments: MobileClozeSegment[] = [];
+  const pattern = /\{\{c\d+::([^}]+)\}\}/g;
+  let lastIndex = 0;
+  for (const match of front.matchAll(pattern)) {
+    const start = match.index ?? 0;
+    if (start > lastIndex) {
+      segments.push({ kind: "text", text: front.slice(lastIndex, start) });
+    }
+    const answer = match[1];
+    if (answer !== undefined) {
+      segments.push({ kind: "cloze", text: answer });
+    }
+    lastIndex = start + match[0].length;
+  }
+  if (lastIndex < front.length) {
+    segments.push({ kind: "text", text: front.slice(lastIndex) });
+  }
+  return segments;
+}
+
+export function formatMobileClozePrompt(
+  front: string,
+  revealed: boolean,
+): string {
+  return parseMobileClozeFront(front)
+    .map((segment) =>
+      segment.kind === "cloze"
+        ? revealed
+          ? segment.text
+          : "[...]"
+        : segment.text,
+    )
+    .join("");
+}
+
+export function mobileLearningSubjectKey(subject: LearningSubject): string {
+  switch (subject.kind) {
+    case "highlight":
+      return `highlight:${subject.highlightId}`;
+    case "note":
+      return `note:${subject.noteId}`;
+    default: {
+      const exhaustive: never = subject;
+      return exhaustive;
+    }
+  }
+}
+
+function asRecallMode(mode: string): RecallMode {
+  return mode === "qa" ? "qa" : "cloze";
+}
+
+function asReviewRating(value: number | null): ReviewRating | null {
+  switch (value) {
+    case 1:
+    case 2:
+    case 3:
+    case 4:
+      return value;
+    default:
+      return null;
+  }
+}
+
+function parseDateOr(iso: string | null | undefined, fallback: Date): Date {
+  if (iso === null || iso === undefined || iso.length === 0) {
+    return fallback;
+  }
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? new Date(ms) : fallback;
+}
+
+function resolveCardSubject(card: LocalRecallCardRow): LearningSubject | null {
+  if (card.highlight_id !== null && card.note_id === null) {
+    return { kind: "highlight", highlightId: card.highlight_id };
+  }
+  if (card.note_id !== null && card.highlight_id === null) {
+    return { kind: "note", noteId: card.note_id };
+  }
+  return null;
+}
+
+type PendingEnrolmentMutation =
+  | {
+      readonly kind: "single";
+      readonly subjectKey: string;
+      readonly status: LearningEnrolmentStatus;
+    }
+  | {
+      readonly kind: "bulk";
+      readonly projectId: string;
+      readonly status: LearningEnrolmentStatus;
+    };
+
+interface PendingReviewOverlay {
+  readonly queuedRecallEventsByCard: ReadonlyMap<
+    string,
+    readonly RecallEvent[]
+  >;
+  readonly queuedRediscoverKeys: ReadonlySet<string>;
+  readonly queuedReflectKeys: ReadonlySet<string>;
+  readonly queuedLastSeenBySubject: ReadonlyMap<string, Date>;
+  readonly queuedLastReflectedBySubject: ReadonlyMap<string, Date>;
+  readonly enrolmentMutations: readonly PendingEnrolmentMutation[];
+  readonly projectPauseOverrides: ReadonlyMap<string, boolean>;
+  readonly pendingReviewEventCount: number;
+}
+
+function readPendingReviewOverlay(
+  store: LocalSpaceStore,
+  spaceId: string,
+  now: Date,
+): PendingReviewOverlay {
+  const queuedRecallEventsByCard = new Map<string, RecallEvent[]>();
+  const queuedRediscoverKeys = new Set<string>();
+  const queuedReflectKeys = new Set<string>();
+  const queuedLastSeenBySubject = new Map<string, Date>();
+  const queuedLastReflectedBySubject = new Map<string, Date>();
+  const enrolmentMutations: PendingEnrolmentMutation[] = [];
+  const projectPauseOverrides = new Map<string, boolean>();
+  let pendingReviewEventCount = 0;
+
+  for (const item of store.listOutbox({ spaceId, status: "queued" })) {
+    let raw: unknown;
+    try {
+      raw = JSON.parse(item.payload_json);
+    } catch {
+      continue;
+    }
+
+    if (item.kind === "review.event.record") {
+      const parsed = ReviewEventRecordSyncOpSchema.safeParse(raw);
+      if (!parsed.success) continue;
+      pendingReviewEventCount += 1;
+      const event = parsed.data.event;
+      const reviewedAt = parseDateOr(event.reviewedAt, now);
+      switch (event.mode) {
+        case "recall": {
+          const list = queuedRecallEventsByCard.get(event.cardId) ?? [];
+          list.push({
+            mode: "recall",
+            clientEventId: event.clientEventId,
+            cardId: event.cardId,
+            rating: event.rating,
+            clientReviewedAt: reviewedAt,
+            receivedAt: reviewedAt,
+            durationMs: event.durationMs ?? null,
+          });
+          queuedRecallEventsByCard.set(event.cardId, list);
+          break;
+        }
+        case "rediscover": {
+          const key = mobileLearningSubjectKey(event.subject);
+          queuedRediscoverKeys.add(key);
+          const prev = queuedLastSeenBySubject.get(key);
+          if (prev === undefined || reviewedAt.getTime() > prev.getTime()) {
+            queuedLastSeenBySubject.set(key, reviewedAt);
+          }
+          break;
+        }
+        case "reflect": {
+          const key = mobileLearningSubjectKey(event.subject);
+          queuedReflectKeys.add(key);
+          const prev = queuedLastReflectedBySubject.get(key);
+          if (prev === undefined || reviewedAt.getTime() > prev.getTime()) {
+            queuedLastReflectedBySubject.set(key, reviewedAt);
+          }
+          break;
+        }
+        case "exposure": {
+          const key = mobileLearningSubjectKey(event.subject);
+          const prev = queuedLastSeenBySubject.get(key);
+          if (prev === undefined || reviewedAt.getTime() > prev.getTime()) {
+            queuedLastSeenBySubject.set(key, reviewedAt);
+          }
+          break;
+        }
+        default: {
+          const exhaustive: never = event;
+          void exhaustive;
+        }
+      }
+      continue;
+    }
+
+    if (item.kind === "learning.enrolment.set") {
+      const parsed = LearningEnrolmentSetSyncOpSchema.safeParse(raw);
+      if (!parsed.success) continue;
+      enrolmentMutations.push({
+        kind: "single",
+        subjectKey: mobileLearningSubjectKey(parsed.data.subject),
+        status: parsed.data.status,
+      });
+      continue;
+    }
+
+    if (item.kind === "project.learning_pause.set") {
+      const parsed = ProjectLearningPauseSetSyncOpSchema.safeParse(raw);
+      if (!parsed.success) continue;
+      projectPauseOverrides.set(
+        parsed.data.projectId,
+        parsed.data.learningPaused,
+      );
+      continue;
+    }
+
+    if (item.kind === "learning.enrolment.bulk_pause") {
+      const parsed = LearningEnrolmentBulkPauseSyncOpSchema.safeParse(raw);
+      if (!parsed.success) continue;
+      enrolmentMutations.push({
+        kind: "bulk",
+        projectId: parsed.data.projectId,
+        status: parsed.data.status,
+      });
+    }
+  }
+
+  return {
+    queuedRecallEventsByCard,
+    queuedRediscoverKeys,
+    queuedReflectKeys,
+    queuedLastSeenBySubject,
+    queuedLastReflectedBySubject,
+    enrolmentMutations,
+    projectPauseOverrides,
+    pendingReviewEventCount,
+  };
+}
+
+function foldStoredRecallCard(
+  store: LocalSpaceStore,
+  card: LocalRecallCardRow,
+  queuedEvents: readonly RecallEvent[],
+  fallbackNow: Date,
+): RecallCardState {
+  const syncedEvents: RecallEvent[] = [];
+  for (const row of store.listReviewEvents(card.id)) {
+    if (row.mode !== "recall" || row.card_id === null) continue;
+    const rating = asReviewRating(row.rating);
+    if (rating === null) continue;
+    const reviewedAt = parseDateOr(row.reviewed_at, fallbackNow);
+    syncedEvents.push({
+      mode: "recall",
+      clientEventId: row.client_event_id,
+      cardId: row.card_id,
+      rating,
+      clientReviewedAt:
+        row.client_reviewed_at !== null
+          ? parseDateOr(row.client_reviewed_at, reviewedAt)
+          : reviewedAt,
+      receivedAt: parseDateOr(row.received_at, reviewedAt),
+      durationMs: row.duration_ms,
+    });
+  }
+
+  const createdAt = parseDateOr(
+    card.created_at,
+    parseDateOr(card.due_at, fallbackNow),
+  );
+
+  if (syncedEvents.length === 0 && queuedEvents.length === 0 && card.reps > 0) {
+    return {
+      id: card.id,
+      mode: asRecallMode(card.mode),
+      dueAt: parseDateOr(card.due_at, fallbackNow),
+      stability: card.stability,
+      difficulty: card.difficulty,
+      elapsedDays: card.elapsed_days,
+      scheduledDays: card.scheduled_days,
+      reps: card.reps,
+      lapses: card.lapses,
+      state: card.state,
+      lastReviewAt:
+        card.last_review_at !== null
+          ? parseDateOr(card.last_review_at, fallbackNow)
+          : null,
+      muted: false,
+    };
+  }
+
+  return foldRecallCard(
+    {
+      id: card.id,
+      mode: asRecallMode(card.mode),
+      createdAt,
+      muted: false,
+    },
+    [...syncedEvents, ...queuedEvents],
+  );
+}
+
+export function previewMobileRecallGrade(params: {
+  readonly store: LocalSpaceStore;
+  readonly spaceId: string;
+  readonly card: LocalRecallCardRow;
+  readonly rating: ReviewRating;
+  readonly reviewedAtIso?: string | undefined;
+}): RecallCardState {
+  const reviewedAt = parseDateOr(params.reviewedAtIso, new Date());
+  const overlay = readPendingReviewOverlay(
+    params.store,
+    params.spaceId,
+    reviewedAt,
+  );
+  const queued = overlay.queuedRecallEventsByCard.get(params.card.id) ?? [];
+  const syntheticEvent: RecallEvent = {
+    mode: "recall",
+    clientEventId: "00000000-0000-4000-8000-000000000000",
+    cardId: params.card.id,
+    rating: params.rating,
+    clientReviewedAt: reviewedAt,
+    receivedAt: reviewedAt,
+    durationMs: null,
+  };
+  return foldStoredRecallCard(
+    params.store,
+    params.card,
+    [...queued, syntheticEvent],
+    reviewedAt,
+  );
+}
+
+export interface MobileReviewProjectOption {
+  readonly id: string;
+  readonly name: string;
+  readonly learningPaused: boolean;
+}
+
+export interface MobileRediscoverItem {
+  readonly kind: "rediscover";
+  readonly key: string;
+  readonly subject: LearningSubject;
+  readonly text: string;
+  readonly note: string | null;
+  readonly title: string | null;
+  readonly author: string | null;
+  readonly enrolled: boolean;
+}
+
+export interface MobileRecallItem {
+  readonly kind: "recall";
+  readonly key: string;
+  readonly cardId: string;
+  readonly subject: LearningSubject;
+  readonly mode: RecallMode;
+  readonly front: string;
+  readonly back: string | null;
+  readonly sourceTitle: string | null;
+  readonly enrolled: boolean;
+  readonly foldedState: RecallCardState;
+  readonly rawCard: LocalRecallCardRow;
+}
+
+export interface MobileReflectItem {
+  readonly kind: "reflect";
+  readonly key: string;
+  readonly subject: LearningSubject;
+  readonly text: string;
+  readonly note: string | null;
+  readonly title: string | null;
+  readonly author: string | null;
+  readonly enrolled: boolean;
+}
+
+export type MobileReviewQueueItem =
+  MobileRediscoverItem | MobileRecallItem | MobileReflectItem;
+
+export interface VerifiedMobileReviewSession {
+  readonly authorized: boolean;
+  readonly spaceId: string | null;
+  readonly projectId: string | null;
+  readonly projectPaused: boolean;
+  readonly projects: readonly MobileReviewProjectOption[];
+  readonly totalDueRecall: number;
+  readonly rediscover: readonly MobileRediscoverItem[];
+  readonly recall: readonly MobileRecallItem[];
+  readonly reflect: readonly MobileReflectItem[];
+  readonly items: readonly MobileReviewQueueItem[];
+  readonly activeEnrolmentKeys: ReadonlySet<string>;
+  readonly linkCandidates: readonly MobileNoteLinkCandidate[];
+  readonly pendingReviewEventCount: number;
+}
+
+export function readVerifiedMobileReviewSession(params: {
+  readonly sessionUserId: string | null;
+  readonly getStore: () => LocalSpaceStore;
+  readonly projectId?: string | null | undefined;
+  readonly nowIso?: string | undefined;
+  readonly seed?: number | undefined;
+  readonly limits?: {
+    readonly recall?: number | undefined;
+    readonly rediscover?: number | undefined;
+    readonly reflect?: number | undefined;
+  };
+  readonly verification?: MobileSpaceVerificationState;
+  readonly currentSyncEpoch?: number;
+}): VerifiedMobileReviewSession {
+  let cachedStore: LocalSpaceStore | undefined;
+  const getStoreOnce = (): LocalSpaceStore => {
+    cachedStore ??= params.getStore();
+    return cachedStore;
+  };
+  const spaceId = resolveAuthorizedMobileSpaceId({
+    sessionUserId: params.sessionUserId,
+    getStore: getStoreOnce,
+    ...(params.verification !== undefined
+      ? { verification: params.verification }
+      : {}),
+    ...(params.currentSyncEpoch !== undefined
+      ? { currentSyncEpoch: params.currentSyncEpoch }
+      : {}),
+  });
+  if (spaceId === null) {
+    return {
+      authorized: false,
+      spaceId: null,
+      projectId: params.projectId ?? null,
+      projectPaused: false,
+      projects: [],
+      totalDueRecall: 0,
+      rediscover: [],
+      recall: [],
+      reflect: [],
+      items: [],
+      activeEnrolmentKeys: new Set(),
+      linkCandidates: [],
+      pendingReviewEventCount: 0,
+    };
+  }
+
+  const store = getStoreOnce();
+  const now = parseDateOr(params.nowIso, new Date());
+  const seed =
+    params.seed ??
+    now.getUTCFullYear() * 10000 +
+      (now.getUTCMonth() + 1) * 100 +
+      now.getUTCDate();
+  const overlay = readPendingReviewOverlay(store, spaceId, now);
+
+  const docs = store.listDocuments();
+  const docsById = new Map(docs.map((doc) => [doc.id, doc]));
+  const highlights = store.listHighlights();
+  const notes = store.listNotes();
+  const rawProjects = store.listProjects();
+  const projectItems = store.listProjectItems();
+
+  const projects: MobileReviewProjectOption[] = rawProjects
+    .filter((project) => project.status === "active")
+    .map((project) => ({
+      id: project.id,
+      name: project.name,
+      learningPaused:
+        overlay.projectPauseOverrides.get(project.id) ??
+        project.learning_paused === 1,
+    }));
+  const projectById = new Map(projects.map((project) => [project.id, project]));
+
+  const itemsByProject = new Map<string, ItemSubject[]>();
+  for (const item of projectItems) {
+    const parsed = fromSubjectColumns({
+      documentId: item.document_id,
+      highlightId: item.highlight_id,
+      noteId: item.note_id,
+    });
+    if (!parsed.ok) continue;
+    const list = itemsByProject.get(item.project_id) ?? [];
+    list.push(parsed.value);
+    itemsByProject.set(item.project_id, list);
+  }
+
+  const activeHighlightRefs = highlights.map((hl) => ({
+    id: hl.id,
+    documentId: hl.document_id,
+  }));
+  const subjectKeysByProject = new Map<string, Set<string>>();
+  const subjectPauseCounts = new Map<
+    string,
+    { paused: number; active: number }
+  >();
+
+  for (const project of projects) {
+    const rawItems = itemsByProject.get(project.id) ?? [];
+    const subjectSet = new Set<string>();
+    const resolvedHighlights = resolveProjectHighlights({
+      items: rawItems,
+      highlights: activeHighlightRefs,
+    });
+    for (const hl of resolvedHighlights) {
+      subjectSet.add(`highlight:${hl.highlightId}`);
+    }
+    for (const item of rawItems) {
+      if (item.kind === "note") {
+        subjectSet.add(`note:${item.noteId}`);
+      }
+    }
+    subjectKeysByProject.set(project.id, subjectSet);
+    for (const key of subjectSet) {
+      const counts = subjectPauseCounts.get(key) ?? { paused: 0, active: 0 };
+      if (project.learningPaused) {
+        counts.paused += 1;
+      } else {
+        counts.active += 1;
+      }
+      subjectPauseCounts.set(key, counts);
+    }
+  }
+
+  const pausedOnlySubjectKeys = new Set<string>();
+  for (const [key, counts] of subjectPauseCounts.entries()) {
+    if (counts.paused > 0 && counts.active === 0) {
+      pausedOnlySubjectKeys.add(key);
+    }
+  }
+
+  const activeEnrolmentKeys = new Set<string>();
+  for (const row of store.listLearningEnrolments()) {
+    const key =
+      row.highlight_id !== null && row.note_id === null
+        ? `highlight:${row.highlight_id}`
+        : row.note_id !== null && row.highlight_id === null
+          ? `note:${row.note_id}`
+          : null;
+    if (key !== null && row.status === "active") {
+      activeEnrolmentKeys.add(key);
+    }
+  }
+  for (const mutation of overlay.enrolmentMutations) {
+    switch (mutation.kind) {
+      case "single":
+        if (mutation.status === "active") {
+          activeEnrolmentKeys.add(mutation.subjectKey);
+        } else {
+          activeEnrolmentKeys.delete(mutation.subjectKey);
+        }
+        break;
+      case "bulk": {
+        const subjectSet = subjectKeysByProject.get(mutation.projectId);
+        if (subjectSet === undefined) break;
+        for (const key of subjectSet) {
+          if (mutation.status === "paused") {
+            activeEnrolmentKeys.delete(key);
+          } else {
+            activeEnrolmentKeys.add(key);
+          }
+        }
+        break;
+      }
+      default: {
+        const exhaustive: never = mutation;
+        void exhaustive;
+      }
+    }
+  }
+
+  const linkCandidates: MobileNoteLinkCandidate[] = [];
+  for (const hl of highlights) {
+    const preview =
+      hl.text.length > 60 ? `${hl.text.slice(0, 57)}...` : hl.text;
+    linkCandidates.push({
+      entityType: "highlight",
+      entityId: hl.id,
+      label: preview,
+      subtitle: hl.attributed_work ?? "Highlight",
+    });
+  }
+  for (const doc of docs) {
+    linkCandidates.push({
+      entityType: "document",
+      entityId: doc.id,
+      label: doc.title,
+      subtitle: doc.author ?? doc.reading_status,
+    });
+  }
+  for (const note of notes) {
+    linkCandidates.push({
+      entityType: "note",
+      entityId: note.id,
+      label: note.title,
+      subtitle: `/${note.slug}`,
+    });
+  }
+
+  const targetProjectId = params.projectId ?? null;
+  let targetProjectSubjects: ReadonlySet<string> | null = null;
+  if (targetProjectId !== null) {
+    const targetProject = projectById.get(targetProjectId);
+    if (targetProject !== undefined && targetProject.learningPaused) {
+      return {
+        authorized: true,
+        spaceId,
+        projectId: targetProjectId,
+        projectPaused: true,
+        projects,
+        totalDueRecall: 0,
+        rediscover: [],
+        recall: [],
+        reflect: [],
+        items: [],
+        activeEnrolmentKeys,
+        linkCandidates,
+        pendingReviewEventCount: overlay.pendingReviewEventCount,
+      };
+    }
+    targetProjectSubjects =
+      subjectKeysByProject.get(targetProjectId) ?? new Set<string>();
+  }
+
+  const lastSeenBySubject = new Map<string, Date>(
+    overlay.queuedLastSeenBySubject,
+  );
+  const lastReflectedBySubject = new Map<string, Date>(
+    overlay.queuedLastReflectedBySubject,
+  );
+  for (const event of store.listReviewEvents()) {
+    const key =
+      event.highlight_id !== null && event.note_id === null
+        ? `highlight:${event.highlight_id}`
+        : event.note_id !== null && event.highlight_id === null
+          ? `note:${event.note_id}`
+          : null;
+    if (key === null) continue;
+    const reviewedAt = parseDateOr(event.reviewed_at, now);
+    if (event.mode === "rediscover" || event.mode === "exposure") {
+      const prev = lastSeenBySubject.get(key);
+      if (prev === undefined || reviewedAt.getTime() > prev.getTime()) {
+        lastSeenBySubject.set(key, reviewedAt);
+      }
+    } else if (event.mode === "reflect") {
+      const prev = lastReflectedBySubject.get(key);
+      if (prev === undefined || reviewedAt.getTime() > prev.getTime()) {
+        lastReflectedBySubject.set(key, reviewedAt);
+      }
+    }
+  }
+
+  const highlightsById = new Map(highlights.map((hl) => [hl.id, hl]));
+  const notesById = new Map(notes.map((note) => [note.id, note]));
+
+  interface RecallCandidateWithMeta extends DailyRecallCandidate {
+    readonly rawCard: LocalRecallCardRow;
+    readonly subject: LearningSubject;
+    readonly sourceTitle: string | null;
+  }
+
+  interface RediscoverCandidateWithMeta extends DailyRediscoverCandidate {
+    readonly subject: LearningSubject;
+    readonly text: string;
+    readonly note: string | null;
+    readonly title: string | null;
+    readonly author: string | null;
+  }
+
+  interface ReflectCandidateWithMeta extends DailyReflectCandidate {
+    readonly subject: LearningSubject;
+    readonly text: string;
+    readonly note: string | null;
+    readonly title: string | null;
+    readonly author: string | null;
+  }
+
+  const recallCandidates: RecallCandidateWithMeta[] = [];
+  for (const card of store.listRecallCards()) {
+    const subject = resolveCardSubject(card);
+    if (subject === null) continue;
+    const subjectKey = mobileLearningSubjectKey(subject);
+    if (
+      targetProjectSubjects !== null &&
+      !targetProjectSubjects.has(subjectKey)
+    ) {
+      continue;
+    }
+    const hl =
+      subject.kind === "highlight"
+        ? highlightsById.get(subject.highlightId)
+        : undefined;
+    const note =
+      subject.kind === "note" ? notesById.get(subject.noteId) : undefined;
+    const doc =
+      hl !== undefined && hl.document_id !== null
+        ? docsById.get(hl.document_id)
+        : undefined;
+    const queued = overlay.queuedRecallEventsByCard.get(card.id) ?? [];
+    const foldedState = foldStoredRecallCard(store, card, queued, now);
+    recallCandidates.push({
+      card: foldedState,
+      subjectKey,
+      enrolled: activeEnrolmentKeys.has(subjectKey),
+      pausedByProject:
+        targetProjectId === null && pausedOnlySubjectKeys.has(subjectKey),
+      documentReadingStatus: doc?.reading_status ?? null,
+      documentBrainStatus: doc?.brain_status ?? null,
+      rawCard: card,
+      subject,
+      sourceTitle: card.document_title ?? doc?.title ?? note?.title ?? null,
+    });
+  }
+
+  const rediscoverCandidates: RediscoverCandidateWithMeta[] = [];
+  const reflectCandidates: ReflectCandidateWithMeta[] = [];
+
+  for (const hl of highlights) {
+    const subject: LearningSubject = { kind: "highlight", highlightId: hl.id };
+    const subjectKey = mobileLearningSubjectKey(subject);
+    if (
+      targetProjectSubjects !== null &&
+      !targetProjectSubjects.has(subjectKey)
+    ) {
+      continue;
+    }
+    const doc =
+      hl.document_id !== null ? docsById.get(hl.document_id) : undefined;
+    const pausedByProject =
+      targetProjectId === null && pausedOnlySubjectKeys.has(subjectKey);
+    const enrolled = activeEnrolmentKeys.has(subjectKey);
+    const createdAt = now;
+
+    if (!overlay.queuedRediscoverKeys.has(subjectKey)) {
+      rediscoverCandidates.push({
+        subjectKey,
+        enrolled,
+        pausedByProject,
+        documentReadingStatus: doc?.reading_status ?? null,
+        documentBrainStatus: doc?.brain_status ?? null,
+        lastSeenAt: lastSeenBySubject.get(subjectKey) ?? null,
+        createdAt,
+        subject,
+        text: hl.text,
+        note: hl.note,
+        title: doc?.title ?? hl.attributed_work,
+        author: doc?.author ?? hl.attributed_to,
+      });
+    }
+    if (!overlay.queuedReflectKeys.has(subjectKey)) {
+      reflectCandidates.push({
+        subjectKey,
+        enrolled,
+        pausedByProject,
+        documentReadingStatus: doc?.reading_status ?? null,
+        documentBrainStatus: doc?.brain_status ?? null,
+        lastReflectedAt: lastReflectedBySubject.get(subjectKey) ?? null,
+        createdAt,
+        subject,
+        text: hl.text,
+        note: hl.note,
+        title: doc?.title ?? hl.attributed_work,
+        author: doc?.author ?? hl.attributed_to,
+      });
+    }
+  }
+
+  for (const note of notes) {
+    const subject: LearningSubject = { kind: "note", noteId: note.id };
+    const subjectKey = mobileLearningSubjectKey(subject);
+    if (
+      targetProjectSubjects !== null &&
+      !targetProjectSubjects.has(subjectKey)
+    ) {
+      continue;
+    }
+    const pausedByProject =
+      targetProjectId === null && pausedOnlySubjectKeys.has(subjectKey);
+    const enrolled = activeEnrolmentKeys.has(subjectKey);
+    const createdAt = parseDateOr(note.updated_at, now);
+
+    if (!overlay.queuedRediscoverKeys.has(subjectKey)) {
+      rediscoverCandidates.push({
+        subjectKey,
+        enrolled,
+        pausedByProject,
+        lastSeenAt: lastSeenBySubject.get(subjectKey) ?? null,
+        createdAt,
+        subject,
+        text: note.body_markdown,
+        note: null,
+        title: note.title,
+        author: null,
+      });
+    }
+    if (!overlay.queuedReflectKeys.has(subjectKey)) {
+      reflectCandidates.push({
+        subjectKey,
+        enrolled,
+        pausedByProject,
+        lastReflectedAt: lastReflectedBySubject.get(subjectKey) ?? null,
+        createdAt,
+        subject,
+        text: note.body_markdown,
+        note: null,
+        title: note.title,
+        author: null,
+      });
+    }
+  }
+
+  const requestedRecallLimit = params.limits?.recall ?? 10;
+  const requestedReflectLimit = params.limits?.reflect ?? 3;
+  const eligibleNonRecallCount = rediscoverCandidates.filter(
+    (entry) =>
+      entry.enrolled &&
+      entry.pausedByProject !== true &&
+      !isUnreadNoneDocument(
+        entry.documentReadingStatus,
+        entry.documentBrainStatus,
+      ) &&
+      !recallCandidates.some(
+        (rc) =>
+          rc.subjectKey === entry.subjectKey &&
+          rc.enrolled &&
+          rc.pausedByProject !== true &&
+          !isUnreadNoneDocument(
+            rc.documentReadingStatus,
+            rc.documentBrainStatus,
+          ) &&
+          rc.card.dueAt.getTime() <= now.getTime(),
+      ),
+  ).length;
+  const defaultRediscoverLimit =
+    requestedReflectLimit > 0 && eligibleNonRecallCount >= 2
+      ? Math.min(10, Math.max(1, eligibleNonRecallCount - 1))
+      : 10;
+  const plan = planDailyReview({
+    recall: recallCandidates,
+    rediscover: rediscoverCandidates,
+    reflect: reflectCandidates,
+    now,
+    limits: {
+      recall: requestedRecallLimit,
+      rediscover: params.limits?.rediscover ?? defaultRediscoverLimit,
+      reflect: requestedReflectLimit,
+    },
+    seed,
+  });
+
+  const rediscover: MobileRediscoverItem[] = plan.rediscover.map((entry) => ({
+    kind: "rediscover",
+    key: `rediscover:${entry.subjectKey}`,
+    subject: entry.subject,
+    text: entry.text,
+    note: entry.note,
+    title: entry.title,
+    author: entry.author,
+    enrolled: entry.enrolled,
+  }));
+
+  const recall: MobileRecallItem[] = plan.recall.map((entry) => ({
+    kind: "recall",
+    key: `recall:${entry.card.id}`,
+    cardId: entry.card.id,
+    subject: entry.subject,
+    mode: entry.card.mode,
+    front: entry.rawCard.front,
+    back: entry.rawCard.back,
+    sourceTitle: entry.sourceTitle,
+    enrolled: entry.enrolled,
+    foldedState: entry.card,
+    rawCard: entry.rawCard,
+  }));
+
+  const reflect: MobileReflectItem[] = plan.reflect.map((entry) => ({
+    kind: "reflect",
+    key: `reflect:${entry.subjectKey}`,
+    subject: entry.subject,
+    text: entry.text,
+    note: entry.note,
+    title: entry.title,
+    author: entry.author,
+    enrolled: entry.enrolled,
+  }));
+
+  return {
+    authorized: true,
+    spaceId,
+    projectId: targetProjectId,
+    projectPaused: false,
+    projects,
+    totalDueRecall: recall.length,
+    rediscover,
+    recall,
+    reflect,
+    items: [...rediscover, ...recall, ...reflect],
+    activeEnrolmentKeys,
+    linkCandidates,
+    pendingReviewEventCount: overlay.pendingReviewEventCount,
+  };
+}
+
+export type RecordMobileReviewEventOutcome =
+  | {
+      readonly kind: "ok";
+      readonly clientEventId: string;
+      readonly deduplicated: boolean;
+      readonly foldedCard: RecallCardState | null;
+    }
+  | { readonly kind: "unauthorized" }
+  | { readonly kind: "invalid"; readonly message: string };
+
+export function recordMobileReviewEvent(params: {
+  readonly sessionUserId: string | null;
+  readonly getStore: () => LocalSpaceStore;
+  readonly event: ReviewEventInput;
+  readonly verification?: MobileSpaceVerificationState;
+  readonly currentSyncEpoch?: number;
+}): RecordMobileReviewEventOutcome {
+  let cachedStore: LocalSpaceStore | undefined;
+  const getStoreOnce = (): LocalSpaceStore => {
+    cachedStore ??= params.getStore();
+    return cachedStore;
+  };
+  const spaceId = resolveAuthorizedMobileSpaceId({
+    sessionUserId: params.sessionUserId,
+    getStore: getStoreOnce,
+    ...(params.verification !== undefined
+      ? { verification: params.verification }
+      : {}),
+    ...(params.currentSyncEpoch !== undefined
+      ? { currentSyncEpoch: params.currentSyncEpoch }
+      : {}),
+  });
+  if (spaceId === null) {
+    return { kind: "unauthorized" };
+  }
+
+  const parsed = ReviewEventInputSchema.safeParse(params.event);
+  if (!parsed.success) {
+    return {
+      kind: "invalid",
+      message:
+        parsed.error.issues[0]?.message ?? "Review event failed validation.",
+    };
+  }
+  const event = parsed.data;
+  const store = getStoreOnce();
+  const existingOutbox = store.getOutboxItem(event.clientEventId);
+  const deduplicated = existingOutbox !== null;
+
+  if (!deduplicated) {
+    store.enqueueSyncOp(
+      {
+        clientOpId: event.clientEventId,
+        kind: "review.event.record",
+        event,
+      },
+      { spaceId, createdAtIso: event.reviewedAt },
+    );
+  }
+
+  let foldedCard: RecallCardState | null = null;
+  if (event.mode === "recall") {
+    const rawCard = store
+      .listRecallCards()
+      .find((card) => card.id === event.cardId);
+    if (rawCard !== undefined) {
+      const reviewedAt = parseDateOr(event.reviewedAt, new Date());
+      const overlay = readPendingReviewOverlay(store, spaceId, reviewedAt);
+      const queued = overlay.queuedRecallEventsByCard.get(rawCard.id) ?? [];
+      foldedCard = foldStoredRecallCard(store, rawCard, queued, reviewedAt);
+    }
+  }
+
+  return {
+    kind: "ok",
+    clientEventId: event.clientEventId,
+    deduplicated,
+    foldedCard,
+  };
+}
+
+export type SaveMobileReflectNoteOutcome =
+  | {
+      readonly kind: "ok";
+      readonly routeId: string;
+      readonly draft: EnqueuedNoteDraft;
+      readonly clientEventId: string;
+    }
+  | { readonly kind: "unauthorized" }
+  | { readonly kind: "invalid"; readonly message: string };
+
+export function saveMobileReflectNote(params: {
+  readonly sessionUserId: string | null;
+  readonly getStore: () => LocalSpaceStore;
+  readonly subject: LearningSubject;
+  readonly title: string;
+  readonly bodyMarkdown: string;
+  readonly durationMs?: number | undefined;
+  readonly clientEventId?: string | undefined;
+  readonly reviewedAtIso?: string | undefined;
+  readonly verification?: MobileSpaceVerificationState;
+  readonly currentSyncEpoch?: number;
+}): SaveMobileReflectNoteOutcome {
+  if (params.bodyMarkdown.trim().length === 0) {
+    return { kind: "invalid", message: "Write a reflection before saving." };
+  }
+  const reviewedAtIso = params.reviewedAtIso ?? new Date().toISOString();
+  const draftOutcome = saveMobileNoteDraft({
+    sessionUserId: params.sessionUserId,
+    getStore: params.getStore,
+    title: params.title,
+    bodyMarkdown: params.bodyMarkdown,
+    createdAtIso: reviewedAtIso,
+    ...(params.verification !== undefined
+      ? { verification: params.verification }
+      : {}),
+    ...(params.currentSyncEpoch !== undefined
+      ? { currentSyncEpoch: params.currentSyncEpoch }
+      : {}),
+  });
+  if (draftOutcome.kind !== "ok") {
+    return draftOutcome;
+  }
+
+  const clientEventId = ClientEventIdSchema.parse(
+    params.clientEventId ?? createReviewEventId(),
+  );
+  const eventOutcome = recordMobileReviewEvent({
+    sessionUserId: params.sessionUserId,
+    getStore: params.getStore,
+    event: {
+      clientEventId,
+      mode: "reflect",
+      subject: params.subject,
+      reviewedAt: reviewedAtIso,
+      ...(params.durationMs !== undefined
+        ? { durationMs: params.durationMs }
+        : {}),
+    },
+    ...(params.verification !== undefined
+      ? { verification: params.verification }
+      : {}),
+    ...(params.currentSyncEpoch !== undefined
+      ? { currentSyncEpoch: params.currentSyncEpoch }
+      : {}),
+  });
+  if (eventOutcome.kind !== "ok") {
+    return eventOutcome;
+  }
+
+  return {
+    kind: "ok",
+    routeId: draftOutcome.routeId,
+    draft: draftOutcome.draft,
+    clientEventId: eventOutcome.clientEventId,
+  };
+}
+
+export type ToggleMobileLearningEnrolmentOutcome =
+  | {
+      readonly kind: "ok";
+      readonly clientOpId: string;
+      readonly status: LearningEnrolmentStatus;
+    }
+  | { readonly kind: "unauthorized" };
+
+export function toggleMobileLearningEnrolment(params: {
+  readonly sessionUserId: string | null;
+  readonly getStore: () => LocalSpaceStore;
+  readonly subject: LearningSubject;
+  readonly status: LearningEnrolmentStatus;
+  readonly clientOpId?: string | undefined;
+  readonly verification?: MobileSpaceVerificationState;
+  readonly currentSyncEpoch?: number;
+}): ToggleMobileLearningEnrolmentOutcome {
+  let cachedStore: LocalSpaceStore | undefined;
+  const getStoreOnce = (): LocalSpaceStore => {
+    cachedStore ??= params.getStore();
+    return cachedStore;
+  };
+  const spaceId = resolveAuthorizedMobileSpaceId({
+    sessionUserId: params.sessionUserId,
+    getStore: getStoreOnce,
+    ...(params.verification !== undefined
+      ? { verification: params.verification }
+      : {}),
+    ...(params.currentSyncEpoch !== undefined
+      ? { currentSyncEpoch: params.currentSyncEpoch }
+      : {}),
+  });
+  if (spaceId === null) {
+    return { kind: "unauthorized" };
+  }
+  const clientOpId = params.clientOpId ?? createClientOpId();
+  getStoreOnce().enqueueSyncOp(
+    {
+      clientOpId,
+      kind: "learning.enrolment.set",
+      subject: params.subject,
+      status: params.status,
+    },
+    { spaceId },
+  );
+  return { kind: "ok", clientOpId, status: params.status };
+}
+
+export function resolveWidgetExposureSubject(params: {
+  readonly store: LocalSpaceStore;
+  readonly subjectKind?: string | undefined;
+  readonly subjectId?: string | undefined;
+}): LearningSubject | null {
+  if (
+    params.subjectId !== undefined &&
+    UuidSchema.safeParse(params.subjectId).success
+  ) {
+    if (params.subjectKind === "highlight") {
+      const exists = params.store
+        .listHighlights()
+        .some((hl) => hl.id === params.subjectId);
+      if (exists) {
+        return { kind: "highlight", highlightId: params.subjectId };
+      }
+    } else if (params.subjectKind === "note") {
+      const exists = params.store
+        .listNotes()
+        .some((note) => note.id === params.subjectId);
+      if (exists) {
+        return { kind: "note", noteId: params.subjectId };
+      }
+    }
+  }
+
+  for (const card of params.store.listRecallCards()) {
+    const subject = resolveCardSubject(card);
+    if (subject !== null) {
+      return subject;
+    }
+  }
+  const firstHighlight = params.store.listHighlights()[0];
+  if (firstHighlight !== undefined) {
+    return { kind: "highlight", highlightId: firstHighlight.id };
+  }
+  const firstNote = params.store.listNotes()[0];
+  if (firstNote !== undefined) {
+    return { kind: "note", noteId: firstNote.id };
+  }
+  return null;
+}
+
+export type RecordMobileWidgetExposureOutcome =
+  | {
+      readonly kind: "recorded";
+      readonly clientEventId: string;
+      readonly subject: LearningSubject;
+    }
+  | { readonly kind: "skipped" }
+  | { readonly kind: "unauthorized" };
+
+export function recordMobileWidgetExposure(params: {
+  readonly sessionUserId: string | null;
+  readonly getStore: () => LocalSpaceStore;
+  readonly source?: string | undefined;
+  readonly subjectKind?: string | undefined;
+  readonly subjectId?: string | undefined;
+  readonly clientEventId?: string | undefined;
+  readonly reviewedAtIso?: string | undefined;
+  readonly verification?: MobileSpaceVerificationState;
+  readonly currentSyncEpoch?: number;
+}): RecordMobileWidgetExposureOutcome {
+  if (params.source !== "widget") {
+    return { kind: "skipped" };
+  }
+  let cachedStore: LocalSpaceStore | undefined;
+  const getStoreOnce = (): LocalSpaceStore => {
+    cachedStore ??= params.getStore();
+    return cachedStore;
+  };
+  const spaceId = resolveAuthorizedMobileSpaceId({
+    sessionUserId: params.sessionUserId,
+    getStore: getStoreOnce,
+    ...(params.verification !== undefined
+      ? { verification: params.verification }
+      : {}),
+    ...(params.currentSyncEpoch !== undefined
+      ? { currentSyncEpoch: params.currentSyncEpoch }
+      : {}),
+  });
+  if (spaceId === null) {
+    return { kind: "unauthorized" };
+  }
+  const subject = resolveWidgetExposureSubject({
+    store: getStoreOnce(),
+    subjectKind: params.subjectKind,
+    subjectId: params.subjectId,
+  });
+  if (subject === null) {
+    return { kind: "skipped" };
+  }
+  const clientEventId = ClientEventIdSchema.parse(
+    params.clientEventId ?? createReviewEventId(),
+  );
+  const outcome = recordMobileReviewEvent({
+    sessionUserId: params.sessionUserId,
+    getStore: getStoreOnce,
+    event: {
+      clientEventId,
+      mode: "exposure",
+      subject,
+      surface: "widget",
+      reviewedAt: params.reviewedAtIso ?? new Date().toISOString(),
+    },
+    ...(params.verification !== undefined
+      ? { verification: params.verification }
+      : {}),
+    ...(params.currentSyncEpoch !== undefined
+      ? { currentSyncEpoch: params.currentSyncEpoch }
+      : {}),
+  });
+  if (outcome.kind !== "ok") {
+    return { kind: "skipped" };
+  }
+  return {
+    kind: "recorded",
+    clientEventId: outcome.clientEventId,
+    subject,
+  };
+}
+
+export function appendMobileReflectCitation(
+  bodyMarkdown: string,
+  candidate: MobileNoteLinkCandidate,
+  relation: UserKnowledgeRelation = "supports",
+): string {
+  const token = serializeNoteReference({
+    label: candidate.label,
+    toType: candidate.entityType,
+    toId: candidate.entityId,
+    relation,
+  });
+  if (bodyMarkdown.trim().length === 0) {
+    return token;
+  }
+  const spacer =
+    bodyMarkdown.endsWith(" ") || bodyMarkdown.endsWith("\n") ? "" : " ";
+  return `${bodyMarkdown}${spacer}${token}`;
+}
+
+export function formatMobileNextInterval(
+  folded: RecallCardState,
+  nowMs: number,
+): string {
+  const deltaMinutes = Math.max(
+    1,
+    Math.round((folded.dueAt.getTime() - nowMs) / 60_000),
+  );
+  if (deltaMinutes < 60) {
+    return `${String(deltaMinutes)}m`;
+  }
+  const deltaHours = Math.round(deltaMinutes / 60);
+  if (deltaHours < 24) {
+    return `${String(deltaHours)}h`;
+  }
+  const deltaDays = Math.max(1, Math.round(deltaHours / 24));
+  return `${String(deltaDays)}d`;
+}

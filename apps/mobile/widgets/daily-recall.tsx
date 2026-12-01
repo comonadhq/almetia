@@ -72,15 +72,27 @@ function DailyRecallLayout(
             {props.nextFront}
           </Text>
           <Spacer minLength={0} />
-          <Text
-            modifiers={[
-              font({ textStyle: "footnote" }),
-              secondary,
-              lineLimit(1),
-            ]}
-          >
-            {props.sourceTitle}
-          </Text>
+          <HStack alignment="firstTextBaseline">
+            <Text
+              modifiers={[
+                font({ textStyle: "footnote" }),
+                secondary,
+                lineLimit(1),
+              ]}
+            >
+              {props.sourceTitle}
+            </Text>
+            <Spacer minLength={8} />
+            <Text
+              modifiers={[
+                font({ textStyle: "caption2" }),
+                secondary,
+                lineLimit(1),
+              ]}
+            >
+              Open to review
+            </Text>
+          </HStack>
         </>
       ) : (
         <Text

@@ -199,7 +199,7 @@ describe("Almetia M2 Mobile Offline End-to-End Journey", () => {
       dueCount: 1,
       nextFront: "Metis adapts to shifting currents on every voyage.",
       sourceTitle: "Cunning Craft",
-      deepLinkUrl: "almetia://recall",
+      deepLinkUrl: `almetia://recall?source=widget&subjectKind=highlight&subjectId=${createdHighlightId}`,
     });
     expect(syncPullRequests).toBeGreaterThanOrEqual(4);
 
