@@ -175,17 +175,22 @@ export const DocumentDeleteSyncOpSchema = z.strictObject({
   documentId: z.uuid(),
 });
 
-export const NoteUpsertSyncOpSchema = z.strictObject({
-  clientOpId: ClientOpIdSchema,
-  kind: z.literal("note.upsert"),
-  noteId: z.uuid().optional(),
-  slug: NoteSlugSchema,
-  title: z.string().min(1).max(300),
-  bodyMarkdown: z.string().max(200_000).default(""),
-  links: z.array(NoteLinkInputSchema).max(50).optional(),
-  baseUpdatedAt: BaseUpdatedAtSchema,
-  baseSyncSeq: BaseSyncSeqSchema,
-});
+export const NoteUpsertSyncOpSchema = z
+  .strictObject({
+    clientOpId: ClientOpIdSchema,
+    kind: z.literal("note.upsert"),
+    noteId: z.uuid().optional(),
+    createOnly: z.boolean().optional(),
+    slug: NoteSlugSchema,
+    title: z.string().min(1).max(300),
+    bodyMarkdown: z.string().max(200_000).default(""),
+    links: z.array(NoteLinkInputSchema).max(50).optional(),
+    baseUpdatedAt: BaseUpdatedAtSchema,
+    baseSyncSeq: BaseSyncSeqSchema,
+  })
+  .refine((op) => !(op.createOnly === true && op.noteId !== undefined), {
+    message: "createOnly cannot be combined with noteId",
+  });
 
 export const RecallReviewSyncOpSchema = z.strictObject({
   clientOpId: ClientOpIdSchema,

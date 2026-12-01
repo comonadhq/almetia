@@ -85,6 +85,7 @@ export type SaveMobileNoteDraftOutcome =
 interface PendingNoteOp {
   readonly outboxId: string;
   readonly noteId?: string | undefined;
+  readonly createOnly?: boolean | undefined;
   readonly slug: string;
   readonly title: string;
   readonly bodyMarkdown: string;
@@ -110,6 +111,7 @@ function readPendingNoteOps(
         ...(parsed.data.noteId !== undefined
           ? { noteId: parsed.data.noteId }
           : {}),
+        ...(parsed.data.createOnly === true ? { createOnly: true } : {}),
         slug: parsed.data.slug,
         title: parsed.data.title,
         bodyMarkdown: parsed.data.bodyMarkdown,
@@ -176,7 +178,9 @@ function buildMergedMobileNotes(
     const matchedId =
       op.noteId !== undefined && byId.has(op.noteId)
         ? op.noteId
-        : idBySlug.get(op.slug);
+        : op.createOnly === true
+          ? undefined
+          : idBySlug.get(op.slug);
     const parsedLinkCount = parseNoteReferences(op.bodyMarkdown).length;
     if (matchedId !== undefined) {
       const existing = byId.get(matchedId);
@@ -591,11 +595,17 @@ export function resolveMobileNoteRouteAfterSync(params: {
       detail: currentDetail,
     };
   }
+  const store = params.getStore();
+  const draftOpId = params.routeId.slice(DRAFT_ROUTE_PREFIX.length);
+  if (draftOpId.length > 0 && store.getOutboxItem(draftOpId) !== null) {
+    return {
+      routeId: params.routeId,
+      replacedRoute: false,
+      detail: currentDetail,
+    };
+  }
   const syncedBySlug =
-    params
-      .getStore()
-      .listNotes()
-      .find((note) => note.slug === params.slug) ?? null;
+    store.listNotes().find((note) => note.slug === params.slug) ?? null;
   if (syncedBySlug === null) {
     return {
       routeId: params.routeId,

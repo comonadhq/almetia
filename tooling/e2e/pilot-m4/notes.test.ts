@@ -546,6 +546,58 @@ describe("pilot-m4 B15 Markdown Evergreen Notes end-to-end journey", () => {
     expect(updatedLinks.some((l) => l.to_id === docAId)).toBe(true);
     expect(updatedLinks.some((l) => l.to_id === hlAId)).toBe(false);
 
+    const createCollisionResp = await app.request("/v1/sync/push", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${jwtA}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        ops: [
+          {
+            clientOpId: "b15-create-only-collision-1",
+            kind: "note.upsert",
+            createOnly: true,
+            title: "Overwrite Attempt",
+            slug: "spaced-synthesis-renamed",
+            bodyMarkdown: "Attempted overwrite without links.",
+          },
+        ],
+      }),
+    });
+    expect(createCollisionResp.status).toBe(200);
+    const collisionBody = z
+      .object({
+        results: z.array(
+          z.object({
+            clientOpId: z.string(),
+            status: z.string(),
+            reason: z.string().optional(),
+          }),
+        ),
+      })
+      .parse(await createCollisionResp.json());
+    expect(collisionBody.results[0]).toEqual({
+      clientOpId: "b15-create-only-collision-1",
+      status: "conflict",
+      reason: "duplicate_name",
+    });
+
+    const unchangedDetailResp = await app.request(
+      `/v1/notes/detail?id=${citingNote.id}`,
+      {
+        headers: { authorization: `Bearer ${jwtA}` },
+      },
+    );
+    expect(unchangedDetailResp.status).toBe(200);
+    const unchangedDetail = NoteDetailResponseSchema.parse(
+      await unchangedDetailResp.json(),
+    );
+    expect(unchangedDetail.note.title).toBe("Spaced Synthesis Renamed");
+    expect(unchangedDetail.outgoingLinks.some((l) => l.toId === docAId)).toBe(
+      true,
+    );
+
     wipe(store);
     expect(store.getTableRowCounts().notes).toBe(0);
     expect(store.getTableRowCounts().knowledgeLinks).toBe(0);

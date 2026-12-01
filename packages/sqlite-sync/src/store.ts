@@ -111,6 +111,7 @@ export interface ListKnowledgeLinksFilter {
 
 export interface EnqueueNoteDraftInput {
   readonly noteId?: string | undefined;
+  readonly createOnly?: boolean | undefined;
   readonly supersedeOpId?: string | undefined;
   readonly title: string;
   readonly slug: string;
@@ -3292,8 +3293,10 @@ export function createLocalSpaceStore(
       const spaceId = input.spaceId ?? getActiveSpaceId() ?? "";
       const createdAt = input.createdAtIso ?? new Date().toISOString();
       const clientOpId = input.clientOpId ?? createClientOpId();
-      const existing =
-        input.noteId !== undefined
+      const createOnly = input.createOnly ?? input.noteId === undefined;
+      const existing = createOnly
+        ? undefined
+        : input.noteId !== undefined
           ? driver.all(
               `select id, title, slug, body_markdown, sync_seq, updated_at
                from notes where deleted_at is null and id = ? limit 1`,
@@ -3306,7 +3309,9 @@ export function createLocalSpaceStore(
             )[0];
       const existingNote =
         existing !== undefined ? LocalNoteRowSchema.parse(existing) : null;
-      const resolvedNoteId = input.noteId ?? existingNote?.id;
+      const resolvedNoteId = createOnly
+        ? undefined
+        : (input.noteId ?? existingNote?.id);
 
       const queuedNoteOps = driver
         .all(
@@ -3379,6 +3384,7 @@ export function createLocalSpaceStore(
         clientOpId,
         kind: "note.upsert",
         ...(resolvedNoteId !== undefined ? { noteId: resolvedNoteId } : {}),
+        ...(createOnly ? { createOnly: true } : {}),
         slug: input.slug,
         title: input.title,
         bodyMarkdown: input.bodyMarkdown,

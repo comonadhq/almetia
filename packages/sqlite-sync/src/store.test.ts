@@ -3944,6 +3944,28 @@ describe("@almetia/sqlite-sync", () => {
       baseSyncSeq: 7,
       baseUpdatedAt: "2026-12-01T09:00:00.000Z",
     });
+
+    const collidingNewNote = store.enqueueNoteDraft({
+      title: "New Note Same Slug",
+      slug: "evergreen-remote",
+      bodyMarkdown: "Should not overwrite cached Note",
+      createdAtIso: "2026-12-01T10:06:00.000Z",
+    });
+    expect(collidingNewNote.noteId).toBeUndefined();
+    const collidingItem = store.getOutboxItem(collidingNewNote.clientOpId);
+    const parsedColliding = z
+      .object({
+        kind: z.literal("note.upsert"),
+        noteId: z.string().optional(),
+        createOnly: z.boolean().optional(),
+        slug: z.string(),
+      })
+      .parse(JSON.parse(collidingItem?.payload_json ?? "{}"));
+    expect(parsedColliding).toEqual({
+      kind: "note.upsert",
+      createOnly: true,
+      slug: "evergreen-remote",
+    });
     store.close();
   });
 

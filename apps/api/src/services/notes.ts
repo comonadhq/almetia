@@ -1208,6 +1208,7 @@ export async function upsertNoteWithLinks(
   spaceId: string,
   input: {
     readonly noteId?: string | undefined;
+    readonly createOnly?: boolean | undefined;
     readonly title: string;
     readonly slug: string;
     readonly bodyMarkdown: string;
@@ -1330,6 +1331,13 @@ export async function upsertNoteWithLinks(
             if (!isPgErrorCode(error, "23505")) {
               throw error;
             }
+            if (input.createOnly === true) {
+              abortedOutcome = {
+                kind: "conflict",
+                message: "A Note with this slug already exists",
+              };
+              return sp.rollback();
+            }
             const raced = await sp
               .select()
               .from(notes)
@@ -1361,6 +1369,12 @@ export async function upsertNoteWithLinks(
               .returning();
             noteRow = updated[0];
           }
+        } else if (input.createOnly === true) {
+          abortedOutcome = {
+            kind: "conflict",
+            message: "A Note with this slug already exists",
+          };
+          return sp.rollback();
         } else {
           const updated = await sp
             .update(notes)

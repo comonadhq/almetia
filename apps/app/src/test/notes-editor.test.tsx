@@ -790,4 +790,51 @@ describe("Web Evergreen Notes editor and offline store [control:notes-offline-dr
       "Initial text. Unsaved local typing. Even newer unsaved text.",
     );
   });
+
+  test("preserves createOnly intent when flushing new offline Note drafts so duplicate slugs conflict instead of overwriting", async () => {
+    const store = createOfflineStore({ indexedDB: null });
+    await store.saveDraft({
+      spaceId: SPACE_A,
+      noteId: null,
+      title: "Colliding Offline Note",
+      slug: "existing-server-slug",
+      bodyMarkdown: "Brand new offline body.",
+    });
+
+    const pushedOps: unknown[] = [];
+    const result = await store.flushDrafts({
+      spaceId: SPACE_A,
+      pushSyncOps: async (ops) => {
+        pushedOps.push(...ops);
+        return {
+          results: ops.map((op) => ({
+            clientOpId: op.clientOpId,
+            status: "conflict",
+            reason: "duplicate_name",
+            message: "A Note with this slug already exists",
+          })),
+        };
+      },
+    });
+
+    expect(pushedOps).toHaveLength(1);
+    const firstOp = pushedOps[0];
+    expect(firstOp).toMatchObject({
+      kind: "note.upsert",
+      createOnly: true,
+      slug: "existing-server-slug",
+    });
+    expect(
+      typeof firstOp === "object" && firstOp !== null && "noteId" in firstOp,
+    ).toBe(false);
+    expect(result.flushedCount).toBe(0);
+    expect(result.conflictCount).toBe(1);
+
+    const remaining = await store.listDrafts(SPACE_A);
+    expect(remaining).toHaveLength(1);
+    expect(remaining[0]?.status).toBe("conflict");
+    expect(remaining[0]?.errorMessage).toBe(
+      "A Note with this slug already exists",
+    );
+  });
 });

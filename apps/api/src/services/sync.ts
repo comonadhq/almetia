@@ -2,8 +2,8 @@ import { randomUUID } from "node:crypto";
 import {
   type AlmetiaDb,
   captureEvents,
-  documents,
   documentSnapshots,
+  documents,
   highlights,
   knowledgeLinks,
   learningEnrolments,
@@ -20,8 +20,8 @@ import { dispatchJob, type JobTransport } from "@almetia/jobs";
 import { logError } from "@almetia/logger";
 import { runPlainEffect } from "@almetia/runtime";
 import {
-  type CaptureEventSummary,
   CaptureEventStateSchema,
+  type CaptureEventSummary,
   CaptureProviderSchema,
   canonicalSyncPushOpMaterial,
   DEFAULT_CAPTURE_LEASE_SECONDS,
@@ -52,7 +52,7 @@ import {
   sql,
 } from "drizzle-orm";
 import { z } from "zod";
-import { sha256Hex, type SpacePrincipal } from "../auth/jwks";
+import { type SpacePrincipal, sha256Hex } from "../auth/jwks";
 import {
   createHighlightAndIndex,
   createStandaloneHighlight,
@@ -1653,6 +1653,21 @@ async function executeOnePushOp(
         existing = bySlugRows[0];
       }
 
+      if (op.createOnly === true && existing !== undefined) {
+        return {
+          entityId: existing.id,
+          result: {
+            clientOpId: op.clientOpId,
+            kind: op.kind,
+            status: "conflict",
+            replayed: false,
+            reason: "duplicate_name",
+            message: "A Note with this slug already exists",
+            serverRecord: serializeNoteConflictRecord(existing),
+          },
+        };
+      }
+
       const noteRevisionKey =
         existing !== undefined ? `note:${existing.id}` : `note:slug:${op.slug}`;
       if (
@@ -1685,6 +1700,7 @@ async function executeOnePushOp(
           : op.noteId !== undefined
             ? { noteId: op.noteId }
             : {}),
+        ...(op.createOnly === true ? { createOnly: true } : {}),
         title: op.title,
         slug: op.slug,
         bodyMarkdown: op.bodyMarkdown,

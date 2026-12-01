@@ -525,7 +525,9 @@ export function createOfflineStore(options?: {
       const ops: SyncPushOpInput[] = batch.map((draft) => ({
         clientOpId: draft.clientOpId,
         kind: "note.upsert",
-        ...(draft.noteId !== null ? { noteId: draft.noteId } : {}),
+        ...(draft.noteId !== null
+          ? { noteId: draft.noteId }
+          : { createOnly: true }),
         title: draft.title,
         slug: draft.slug,
         bodyMarkdown: draft.bodyMarkdown,

@@ -2,8 +2,8 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   type AlmetiaDb,
   chunks,
-  documents,
   documentSnapshots,
+  documents,
   highlights,
   learningEnrolments,
   notes,
@@ -877,6 +877,7 @@ export async function upsertEvergreenNote(
   spaceId: string,
   input: {
     readonly noteId?: string | undefined;
+    readonly createOnly?: boolean | undefined;
     readonly title: string;
     readonly slug: string;
     readonly bodyMarkdown: string;
