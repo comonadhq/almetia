@@ -3138,4 +3138,83 @@ describe("@almetia/sqlite-sync", () => {
     expect(store.getSnapshotCacheStats().autoCachePaused).toBe(false);
     store.close();
   });
+
+  test("enforces the snapshot cache cap and autoCachePaused immediately after migrating an oversized pre-B10 cache", async () => {
+    const spaceId = "11111111-1111-4111-8111-111111111111";
+    const docRead = "55555555-5555-4555-8555-555555555501";
+    const docUnreadA = "55555555-5555-4555-8555-555555555502";
+    const docUnreadB = "55555555-5555-4555-8555-555555555503";
+
+    const driver = await openAutoSqlite(":memory:");
+    driver.exec(`
+      create table documents (
+        id text primary key,
+        space_id text not null,
+        kind text not null,
+        title text not null,
+        author text,
+        canonical_url text,
+        reading_status text not null,
+        brain_status text not null,
+        fetch_status text not null,
+        reading_progress real not null default 0,
+        sync_seq integer not null,
+        sync_xid integer not null default 0,
+        updated_at text not null,
+        deleted_at text
+      );
+      create table document_snapshots (
+        id text primary key,
+        space_id text not null,
+        document_id text not null,
+        markdown_content text not null,
+        extracted_with text not null,
+        content_hash text not null,
+        sync_seq integer not null,
+        sync_xid integer not null default 0,
+        captured_at text not null,
+        deleted_at text
+      );
+    `);
+    driver.run(
+      `insert into documents (
+         id, space_id, kind, title, reading_status, brain_status, fetch_status,
+         reading_progress, sync_seq, sync_xid, updated_at
+       ) values
+         (?, ?, 'web', 'Old Archived', 'archived', 'none', 'ready', 1, 1, 1, '2026-11-29T00:00:00.000Z'),
+         (?, ?, 'web', 'Unread A', 'inbox', 'none', 'ready', 0.1, 2, 1, '2026-11-29T00:01:00.000Z'),
+         (?, ?, 'web', 'Unread B', 'inbox', 'none', 'ready', 0.2, 3, 1, '2026-11-29T00:02:00.000Z')`,
+      [docRead, spaceId, docUnreadA, spaceId, docUnreadB, spaceId],
+    );
+    driver.run(
+      `insert into document_snapshots (
+         id, space_id, document_id, markdown_content, extracted_with,
+         content_hash, sync_seq, sync_xid, captured_at
+       ) values
+         ('snap-old-read', ?, ?, ?, 'defuddle', 'h1', 4, 1, '2026-11-29T00:00:00.000Z'),
+         ('snap-unread-a', ?, ?, ?, 'defuddle', 'h2', 5, 1, '2026-11-29T00:01:00.000Z'),
+         ('snap-unread-b', ?, ?, ?, 'defuddle', 'h3', 6, 1, '2026-11-29T00:02:00.000Z')`,
+      [
+        spaceId,
+        docRead,
+        "r".repeat(100),
+        spaceId,
+        docUnreadA,
+        "a".repeat(150),
+        spaceId,
+        docUnreadB,
+        "b".repeat(150),
+      ],
+    );
+
+    const store = createLocalSpaceStore(driver, { snapshotCacheCapBytes: 250 });
+    store.initSchema();
+
+    expect(store.getDocumentDownloadState(docRead)).toBe("evicted");
+    expect(store.getDocumentDownloadState(docUnreadA)).toBe("downloaded");
+    expect(store.getDocumentDownloadState(docUnreadB)).toBe("downloaded");
+    expect(store.getSnapshotCacheStats().totalBytes).toBe(300);
+    expect(store.getSnapshotCacheStats().autoCachePaused).toBe(true);
+    store.close();
+  });
 });

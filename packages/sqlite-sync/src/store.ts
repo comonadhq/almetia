@@ -930,6 +930,12 @@ export function createLocalSpaceStore(
           writeMeta("cursor_seq", "0");
         }
       }
+      if (
+        cachedSpace.kind === "assigned" &&
+        readTotalSnapshotBytes() > snapshotCacheCapBytes
+      ) {
+        evictSnapshotsToCapInTx();
+      }
     });
   }
 
