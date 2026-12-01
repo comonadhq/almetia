@@ -1,0 +1,203 @@
+{
+  "version": 1,
+  "change": "ci-baseline",
+  "base": "c2a3285fb5611fbbf000f58d93c5a49e08b0e9d5",
+  "scope": [
+    {
+      "path": ".astack/proof/*",
+      "obligation": "CI-BASE-SANITIZE"
+    },
+    {
+      "path": "docs/ci/baseline.json",
+      "obligation": "CI-BASE-SANITIZE"
+    },
+    {
+      "path": "docs/ci/baseline.md",
+      "obligation": "CI-BASE-SANITIZE"
+    },
+    {
+      "path": "formal/CiBaseline.tla",
+      "obligation": "CI-BASE-METRICS"
+    },
+    {
+      "path": "formal/CiBaseline.cfg",
+      "obligation": "CI-BASE-METRICS"
+    },
+    {
+      "path": "formal/ci-baseline-contract.md",
+      "obligation": "CI-BASE-METRICS"
+    },
+    {
+      "path": "formal/ci-baseline-links.json",
+      "obligation": "CI-BASE-METRICS"
+    },
+    {
+      "path": "tooling/ci-baseline.ts",
+      "obligation": "CI-BASE-METRICS"
+    },
+    {
+      "path": "tooling/ci-baseline.test.ts",
+      "obligation": "CI-BASE-METRICS"
+    }
+  ],
+  "domain": {
+    "context": "Almetia",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "tooling/ci-baseline.ts",
+      "symbol": "summarizeWorkflowRuns"
+    },
+    "terms": ["Space", "Document", "Highlight"],
+    "invariants": [
+      {
+        "name": "Verified CI baselines exclude cancelled runs from timings and contain zero secret values",
+        "modelRef": "VerifiedExcludesCancelledAndSecrets"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0001-the-tenant-is-the-space-one-per-user.md",
+        "decision": "D1"
+      }
+    ],
+    "controls": {
+      "matrix": "formal/ci-baseline-links.json",
+      "criteria": ["CI-BASE-METRICS", "CI-BASE-SANITIZE"]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "pure"
+    },
+    "objects": [
+      {
+        "name": "CollectedRun",
+        "link": {
+          "path": "tooling/ci-baseline.ts",
+          "symbol": "CollectedRun"
+        }
+      },
+      {
+        "name": "WorkflowBaselineSummary",
+        "link": {
+          "path": "tooling/ci-baseline.ts",
+          "symbol": "WorkflowBaselineSummary"
+        }
+      },
+      {
+        "name": "BaselineReport",
+        "link": {
+          "path": "tooling/ci-baseline.ts",
+          "symbol": "BaselineReport"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "classifyStep",
+        "from": "CollectedRun",
+        "to": "CollectedRun",
+        "link": {
+          "path": "tooling/ci-baseline.ts",
+          "symbol": "classifyStep"
+        },
+        "effects": []
+      },
+      {
+        "name": "summarizeWorkflowRuns",
+        "from": "CollectedRun",
+        "to": "WorkflowBaselineSummary",
+        "link": {
+          "path": "tooling/ci-baseline.ts",
+          "symbol": "summarizeWorkflowRuns"
+        },
+        "effects": []
+      },
+      {
+        "name": "formatBaselineMarkdown",
+        "from": "BaselineReport",
+        "to": "BaselineReport",
+        "link": {
+          "path": "tooling/ci-baseline.ts",
+          "symbol": "formatBaselineMarkdown"
+        },
+        "effects": []
+      }
+    ],
+    "composites": [],
+    "equality": "Structural equality of p50 and p95 waiting, setup, and running summaries and sanitized Markdown output",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:ci-baseline-metrics"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:ci-baseline-sanitization"
+      }
+    ],
+    "typedWitness": "tooling/ci-baseline.test.ts"
+  },
+  "abstraction": {
+    "hides": "GitHub Actions step classification, percentile calculation, and Markdown rendering behind pure summarization functions.",
+    "callersKnow": [
+      "Cancelled runs are excluded from timing percentiles and counted in cancelledSharePct.",
+      "Waiting, setup, and running durations are reported per job at p50 and p95.",
+      "Committed baseline artifacts store zero tokens, secrets, or environment values."
+    ],
+    "deletionTest": "Removing summarizeWorkflowRuns breaks repeatable baseline generation and leaves workflow optimization claims unmeasured.",
+    "alternatives": [
+      {
+        "name": "Commit a hand-written Markdown table without a reproducible script",
+        "rejectedBecause": "A script with unit tests guarantees repeatable p50 and p95 calculations and automated sanitization checks."
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "tooling/ci-baseline.ts",
+          "symbol": "summarizeWorkflowRuns"
+        },
+        "modelAction": "SummarizeWithoutCancelled"
+      },
+      {
+        "concrete": {
+          "path": "tooling/ci-baseline.ts",
+          "symbol": "formatBaselineMarkdown"
+        },
+        "modelAction": "SanitizeOutput"
+      }
+    ],
+    "omitted": [
+      "Live GitHub REST pagination and rate limits are external I/O boundaries outside the finite model."
+    ]
+  },
+  "model": {
+    "module": "formal/CiBaseline.tla",
+    "config": "formal/CiBaseline.cfg",
+    "dependencies": [],
+    "bounds": [
+      "Single baseline collection lifecycle from uncollected to verified with cancellation exclusion and sanitization booleans."
+    ],
+    "fairness": ["Weak fairness on ProgressAction"],
+    "invariants": ["TypeOK", "VerifiedExcludesCancelledAndSecrets"],
+    "properties": ["EventuallyVerified"]
+  },
+  "negative": {
+    "file": "formal/CiBaseline.tla",
+    "action": "VerifyBaseline",
+    "original": "  /\\ secretFree = TRUE",
+    "replacement": "  /\\ TRUE",
+    "defect": "Skipping the secretFree guard allows a baseline report to pass verification without sanitization.",
+    "expect": {
+      "kind": "invariant",
+      "name": "VerifiedExcludesCancelledAndSecrets"
+    }
+  },
+  "limits": [
+    "Finite model checks lifecycle ordering for cancellation exclusion and sanitization.",
+    "Exact percentile math, step classification, and secret-pattern scanning are verified by tooling/ci-baseline.test.ts."
+  ]
+}
