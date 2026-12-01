@@ -81,14 +81,16 @@ export default function NoteDetailPage() {
       } else if (spaceRes.status === "fulfilled") {
         resolvedSpaceId = spaceRes.value.id;
         setSpaceId(resolvedSpaceId);
-        await ensureOfflineSpace(resolvedSpaceId, spaceRes.value.ownerId);
+        await ensureOfflineSpace(resolvedSpaceId, spaceRes.value.ownerId).catch(
+          () => undefined,
+        );
       } else if (
         detailRes.status === "fulfilled" &&
         detailRes.value.note.spaceId !== undefined
       ) {
         resolvedSpaceId = detailRes.value.note.spaceId;
         setSpaceId(resolvedSpaceId);
-        await ensureOfflineSpace(resolvedSpaceId);
+        await ensureOfflineSpace(resolvedSpaceId).catch(() => undefined);
       } else {
         resolvedSpaceId = await recoverAuthorizedOfflineSpaceId({
           error: spaceRes.status === "rejected" ? spaceRes.reason : undefined,
@@ -136,7 +138,10 @@ export default function NoteDetailPage() {
         setDetail(detailRes.value);
         setServerLoaded(true);
         if (resolvedSpaceId !== null) {
-          const draft = await getOfflineNoteDraft(resolvedSpaceId, noteId);
+          const draft = await getOfflineNoteDraft(
+            resolvedSpaceId,
+            noteId,
+          ).catch(() => null);
           setOfflineDraft(draft);
         } else {
           setOfflineDraft(null);
@@ -204,7 +209,9 @@ export default function NoteDetailPage() {
         setDetail(freshDetail);
         setServerLoaded(true);
         const remainingDraft =
-          spaceId !== null ? await getOfflineNoteDraft(spaceId, noteId) : null;
+          spaceId !== null
+            ? await getOfflineNoteDraft(spaceId, noteId).catch(() => null)
+            : null;
         setOfflineDraft(remainingDraft);
         if (
           !preserveEditor &&

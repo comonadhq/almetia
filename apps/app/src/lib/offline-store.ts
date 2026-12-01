@@ -315,8 +315,15 @@ function writeLocalStorageFallback(state: {
         drafts: Array.from(state.drafts.values()),
       }),
     );
-  } catch {
-    return;
+  } catch (err) {
+    const detail =
+      err instanceof Error && err.message.trim().length > 0
+        ? ` (${err.message})`
+        : "";
+    throw new Error(
+      `Could not save offline Note draft to browser storage${detail}.`,
+      { cause: err },
+    );
   }
 }
 
@@ -391,7 +398,12 @@ function createStorageFallbackBackend(): OfflineStoreBackend {
         try {
           globalThis.localStorage.removeItem(FALLBACK_STORAGE_KEY);
         } catch {
-          writeLocalStorageFallback(cleared);
+          try {
+            writeLocalStorageFallback(cleared);
+          } catch {
+            memoryFallback = cleared;
+            return;
+          }
         }
       }
       memoryFallback = cleared;

@@ -282,7 +282,9 @@ export default function NotesIndexPage() {
       let resolvedSpaceId: string | null = null;
       if (spaceRes.status === "fulfilled") {
         resolvedSpaceId = spaceRes.value.id;
-        await ensureOfflineSpace(resolvedSpaceId, spaceRes.value.ownerId);
+        await ensureOfflineSpace(resolvedSpaceId, spaceRes.value.ownerId).catch(
+          () => undefined,
+        );
       } else {
         resolvedSpaceId = await recoverAuthorizedOfflineSpaceId({
           error: spaceRes.reason,
@@ -327,7 +329,9 @@ export default function NotesIndexPage() {
 
       if (resolvedSpaceId !== null) {
         setSpaceId(resolvedSpaceId);
-        setOfflineDrafts(await listOfflineNoteDrafts(resolvedSpaceId));
+        setOfflineDrafts(
+          await listOfflineNoteDrafts(resolvedSpaceId).catch(() => []),
+        );
       } else {
         setSpaceId(null);
         setOfflineDrafts([]);
@@ -470,7 +474,9 @@ export default function NotesIndexPage() {
           onSaved={(detail, meta) => {
             setActiveNewDraft(null);
             if (spaceId !== null) {
-              void listOfflineNoteDrafts(spaceId).then(setOfflineDrafts);
+              void listOfflineNoteDrafts(spaceId)
+                .then(setOfflineDrafts)
+                .catch(() => undefined);
             }
             if (meta.hasUnsavedChanges) {
               setSyncedComposerNote({
@@ -495,12 +501,16 @@ export default function NotesIndexPage() {
           onOfflineDraftSaved={(draft) => {
             setActiveNewDraft(draft);
             if (spaceId !== null) {
-              void listOfflineNoteDrafts(spaceId).then(setOfflineDrafts);
+              void listOfflineNoteDrafts(spaceId)
+                .then(setOfflineDrafts)
+                .catch(() => undefined);
             }
           }}
           onFlushed={(result, meta) => {
             if (spaceId !== null) {
-              void listOfflineNoteDrafts(spaceId).then(setOfflineDrafts);
+              void listOfflineNoteDrafts(spaceId)
+                .then(setOfflineDrafts)
+                .catch(() => undefined);
             }
             if (meta.currentNoteFlushed) {
               if (!meta.hasUnsavedChanges && meta.remainingDraft === null) {

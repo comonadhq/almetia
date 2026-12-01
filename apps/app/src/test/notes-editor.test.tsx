@@ -1654,4 +1654,95 @@ describe("Web Evergreen Notes editor and offline store [control:notes-offline-dr
     );
     expect(testNavigation.pushed).toEqual([`/notes/${CREATED_NOTE_ID}`]);
   });
+
+  test("reports localStorage fallback write failures instead of claiming an offline draft was saved", async () => {
+    installFetchMock((url) => {
+      if (url.includes("/trpc/space.me")) {
+        return trpcOk(makeSpaceResponse(SPACE_A));
+      }
+      if (url.includes("/trpc/notes.list")) {
+        return trpcOk({ notes: [] });
+      }
+      if (url.includes("/trpc/documents.list")) {
+        return trpcOk({ documents: [] });
+      }
+      if (url.includes("/trpc/highlights.list")) {
+        return trpcOk({ highlights: [] });
+      }
+      return trpcOk({});
+    });
+
+    const originalStorage = globalThis.localStorage;
+    const throwingStorage: Storage = {
+      get length() {
+        return originalStorage.length;
+      },
+      clear() {
+        originalStorage.clear();
+      },
+      getItem(key: string) {
+        return originalStorage.getItem(key);
+      },
+      key(index: number) {
+        return originalStorage.key(index);
+      },
+      removeItem(key: string) {
+        originalStorage.removeItem(key);
+      },
+      setItem() {
+        throw new Error("QuotaExceededError");
+      },
+    };
+    Object.defineProperty(globalThis, "localStorage", {
+      value: throwingStorage,
+      configurable: true,
+      writable: true,
+    });
+
+    try {
+      await expect(
+        saveOfflineNoteDraft({
+          spaceId: SPACE_A,
+          title: "Quota Note",
+          slug: "quota-note",
+          bodyMarkdown: "Draft body",
+        }),
+      ).rejects.toThrow(/browser storage|QuotaExceededError/i);
+
+      const { default: NotesIndexPage } =
+        await import("@/app/(portal)/notes/page");
+      const user = userEvent.setup();
+      render(<NotesIndexPage />);
+
+      const newNoteButtons = await screen.findAllByRole("button", {
+        name: "New Note",
+      });
+      const firstBtn = newNoteButtons[0];
+      if (firstBtn === undefined) {
+        throw new Error("Expected New Note button");
+      }
+      await user.click(firstBtn);
+
+      const titleInput = await screen.findByRole("textbox", {
+        name: "Note title",
+      });
+      await user.type(titleInput, "Quota Note");
+      await user.click(
+        screen.getByRole("button", { name: "Save Offline Draft" }),
+      );
+
+      await waitFor(() => {
+        expect(screen.getByRole("alert").textContent).toMatch(
+          /browser storage|QuotaExceededError/i,
+        );
+      });
+      expect(screen.queryByText("Offline draft queued")).toBeNull();
+    } finally {
+      Object.defineProperty(globalThis, "localStorage", {
+        value: originalStorage,
+        configurable: true,
+        writable: true,
+      });
+    }
+  });
 });
