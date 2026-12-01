@@ -565,22 +565,26 @@ function NoteEditorActions({
   noteId,
   spaceId,
   hasDraft,
+  canUseServerVersion,
   saving,
   flushing,
   deleting,
   onSaveOffline,
   onFlushQueued,
+  onUseServerVersion,
   onConfirmDelete,
 }: {
   readonly mode: "create" | "edit";
   readonly noteId: string | null;
   readonly spaceId: string | null;
   readonly hasDraft: boolean;
+  readonly canUseServerVersion: boolean;
   readonly saving: boolean;
   readonly flushing: boolean;
   readonly deleting: boolean;
   readonly onSaveOffline: () => void;
   readonly onFlushQueued: () => void;
+  readonly onUseServerVersion: () => void;
   readonly onConfirmDelete: () => void;
 }) {
   return (
@@ -614,6 +618,16 @@ function NoteEditorActions({
           >
             <RefreshCw className="size-4" aria-hidden="true" />
             <span>{flushing ? "Syncing..." : "Sync Queued Drafts"}</span>
+          </Button>
+        ) : null}
+        {hasDraft && canUseServerVersion ? (
+          <Button
+            type="button"
+            variant="ghost"
+            disabled={saving || flushing}
+            onClick={onUseServerVersion}
+          >
+            <span>Use Server Version</span>
           </Button>
         ) : null}
       </div>
@@ -668,6 +682,7 @@ export function NoteEditor({
   offlineDraft = null,
   onSaved,
   onOfflineDraftSaved,
+  onUseServerVersion,
   onDeleted,
   onFlushed,
 }: {
@@ -684,6 +699,7 @@ export function NoteEditor({
   readonly offlineDraft?: OfflineNoteDraft | null;
   readonly onSaved?: (detail: NoteDetailResponse) => void;
   readonly onOfflineDraftSaved?: (draft: OfflineNoteDraft) => void;
+  readonly onUseServerVersion?: () => void;
   readonly onDeleted?: () => void;
   readonly onFlushed?: (result: FlushOfflineNoteDraftsResult) => void;
 }) {
@@ -771,6 +787,10 @@ export function NoteEditor({
       setErrorBanner(validated.message);
       return null;
     }
+    const baseSyncSeq =
+      activeDraft !== null ? activeDraft.baseSyncSeq : initialSyncSeq;
+    const baseUpdatedAt =
+      activeDraft !== null ? activeDraft.baseUpdatedAt : initialUpdatedAt;
     const draft = await saveOfflineNoteDraft({
       spaceId,
       ...(activeDraft !== null ? { draftKey: activeDraft.draftKey } : {}),
@@ -778,15 +798,23 @@ export function NoteEditor({
       title: validated.title,
       slug: validated.slug,
       bodyMarkdown,
-      ...(initialSyncSeq !== undefined ? { baseSyncSeq: initialSyncSeq } : {}),
-      ...(initialUpdatedAt !== undefined
-        ? { baseUpdatedAt: initialUpdatedAt }
-        : {}),
+      ...(baseSyncSeq !== undefined ? { baseSyncSeq } : {}),
+      ...(baseUpdatedAt !== undefined ? { baseUpdatedAt } : {}),
     });
     setActiveDraft(draft);
     onOfflineDraftSaved?.(draft);
     toast.success("Saved offline draft. It will sync when online.");
     return draft;
+  }
+
+  async function handleUseServerVersion() {
+    if (activeDraft !== null) {
+      await deleteOfflineNoteDraft(activeDraft.draftKey).catch(() => undefined);
+    }
+    setActiveDraft(null);
+    setErrorBanner(null);
+    onUseServerVersion?.();
+    toast.success("Loaded server version and discarded local draft.");
   }
 
   async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
@@ -995,11 +1023,15 @@ export function NoteEditor({
             noteId={noteId}
             spaceId={spaceId}
             hasDraft={activeDraft !== null}
+            canUseServerVersion={
+              mode === "edit" && onUseServerVersion !== undefined
+            }
             saving={saving}
             flushing={flushing}
             deleting={deleting}
             onSaveOffline={() => void persistOfflineDraft()}
             onFlushQueued={() => void handleFlushQueued()}
+            onUseServerVersion={() => void handleUseServerVersion()}
             onConfirmDelete={() => void handleDeleteConfirmed()}
           />
         </form>

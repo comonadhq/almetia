@@ -40,6 +40,7 @@ export default function NoteDetailPage() {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [spaceId, setSpaceId] = useState<string | null>(null);
   const [detail, setDetail] = useState<NoteDetailResponse | null>(null);
+  const [serverLoaded, setServerLoaded] = useState(false);
   const [offlineDraft, setOfflineDraft] = useState<OfflineNoteDraft | null>(
     null,
   );
@@ -132,6 +133,7 @@ export default function NoteDetailPage() {
 
       if (detailRes.status === "fulfilled") {
         setDetail(detailRes.value);
+        setServerLoaded(true);
         if (resolvedSpaceId !== null) {
           const draft = await getOfflineNoteDraft(resolvedSpaceId, noteId);
           setOfflineDraft(draft);
@@ -151,6 +153,7 @@ export default function NoteDetailPage() {
       if (!authRejected && resolvedSpaceId !== null) {
         const draft = await getOfflineNoteDraft(resolvedSpaceId, noteId);
         if (draft !== null) {
+          setServerLoaded(false);
           setOfflineDraft(draft);
           setDetail({
             note: {
@@ -257,11 +260,19 @@ export default function NoteDetailPage() {
               offlineDraft={offlineDraft}
               onSaved={(updated) => {
                 setDetail(updated);
+                setServerLoaded(true);
                 setOfflineDraft(null);
               }}
               onOfflineDraftSaved={(draft) => {
                 setOfflineDraft(draft);
               }}
+              onUseServerVersion={
+                serverLoaded
+                  ? () => {
+                      setOfflineDraft(null);
+                    }
+                  : undefined
+              }
               onFlushed={() => {
                 void loadNote();
               }}

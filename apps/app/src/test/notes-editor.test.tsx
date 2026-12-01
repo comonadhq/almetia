@@ -547,4 +547,92 @@ describe("Web Evergreen Notes editor and offline store [control:notes-offline-dr
     ).toBeNull();
     expect(await isolatedStore.readActiveSpaceId()).toBeNull();
   });
+
+  test("retains original draft baseSyncSeq and baseUpdatedAt when resaving a draft against a newer server revision", async () => {
+    await saveOfflineNoteDraft({
+      spaceId: SPACE_A,
+      noteId: NOTE_ID,
+      title: "Evergreen Synthesis",
+      slug: "evergreen-synthesis",
+      bodyMarkdown: "Draft based on rev A.",
+      baseSyncSeq: 12,
+      baseUpdatedAt: "2026-12-01T09:00:00.000Z",
+    });
+
+    installFetchMock((url) => {
+      if (url.includes("/trpc/space.me")) {
+        return trpcOk(makeSpaceResponse(SPACE_A));
+      }
+      if (url.includes("/trpc/notes.get")) {
+        const revB = makeNoteDetail("Server revision B from another device.");
+        return trpcOk({
+          ...revB,
+          note: {
+            ...revB.note,
+            syncSeq: 15,
+            updatedAt: "2026-12-01T11:00:00.000Z",
+          },
+        });
+      }
+      if (url.includes("/trpc/documents.list")) {
+        return trpcOk({ documents: [] });
+      }
+      if (url.includes("/trpc/highlights.list")) {
+        return trpcOk({ highlights: [] });
+      }
+      if (url.includes("/trpc/notes.list")) {
+        return trpcOk({ notes: [] });
+      }
+      return trpcOk({});
+    });
+
+    testNavigation.params = { id: NOTE_ID };
+    const { default: NoteDetailPage } =
+      await import("@/app/(portal)/notes/[id]/page");
+    const user = userEvent.setup();
+    render(<NoteDetailPage />);
+
+    const editor = await screen.findByRole("textbox", { name: "Note body" });
+    await waitFor(() => {
+      if (!(editor instanceof HTMLTextAreaElement)) {
+        throw new Error("Expected textarea");
+      }
+      expect(editor.value).toBe("Draft based on rev A.");
+    });
+
+    await user.click(editor);
+    await user.type(editor, " Resaved offline.");
+    await user.click(
+      screen.getByRole("button", { name: "Save Offline Draft" }),
+    );
+
+    await waitFor(async () => {
+      const drafts = await listOfflineNoteDrafts(SPACE_A);
+      expect(drafts).toHaveLength(1);
+      expect(drafts[0]?.bodyMarkdown).toContain("Resaved offline.");
+      expect(drafts[0]?.baseSyncSeq).toBe(12);
+      expect(drafts[0]?.baseUpdatedAt).toBe("2026-12-01T09:00:00.000Z");
+    });
+
+    await user.click(
+      screen.getByRole("button", { name: "Use Server Version" }),
+    );
+    await waitFor(() => {
+      const reconciled = screen.getByRole("textbox", { name: "Note body" });
+      if (!(reconciled instanceof HTMLTextAreaElement)) {
+        throw new Error("Expected textarea");
+      }
+      expect(reconciled.value).toBe("Server revision B from another device.");
+    });
+
+    await user.click(
+      screen.getByRole("button", { name: "Save Offline Draft" }),
+    );
+    await waitFor(async () => {
+      const drafts = await listOfflineNoteDrafts(SPACE_A);
+      expect(drafts).toHaveLength(1);
+      expect(drafts[0]?.baseSyncSeq).toBe(15);
+      expect(drafts[0]?.baseUpdatedAt).toBe("2026-12-01T11:00:00.000Z");
+    });
+  });
 });
