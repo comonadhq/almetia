@@ -1,6 +1,7 @@
 import { ClientEventIdSchema, type ReviewRating } from "@almetia/schemas";
 import { createReviewEventId } from "@almetia/sqlite-sync";
-import { useFocusEffect, useLocalSearchParams } from "expo-router";
+import * as Linking from "expo-linking";
+import { useFocusEffect, useLocalSearchParams, useRouter } from "expo-router";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Pressable,
@@ -18,7 +19,9 @@ import { getMobileSpaceStore } from "@/lib/local-db";
 import {
   advanceMobileReviewSession,
   appendMobileReflectCitation,
+  consumeWidgetExposureOpening,
   EMPTY_MOBILE_REFLECT_DRAFT,
+  EMPTY_WIDGET_EXPOSURE_TRACKER_STATE,
   formatMobileClozePrompt,
   formatMobileNextInterval,
   type MobileRecallItem,
@@ -27,12 +30,15 @@ import {
   mobileReviewOwnerKey,
   previewMobileRecallGrade,
   readVerifiedMobileReviewSession,
+  receiveWidgetExposureRouteParams,
+  receiveWidgetExposureUrl,
   reconcileMobileReflectDraft,
   recordMobileReviewEvent,
   recordMobileWidgetExposure,
   saveMobileReflectNote,
   toggleMobileLearningEnrolment,
   type VerifiedMobileReviewSession,
+  type WidgetExposureTrackerState,
 } from "@/lib/mobile-review";
 import {
   refreshLibraryView,
@@ -91,6 +97,7 @@ const EMPTY_SESSION: VerifiedMobileReviewSession = {
 };
 
 export default function MobileRecallScreen() {
+  const router = useRouter();
   const params = useLocalSearchParams<{
     source?: string | string[];
     subjectKind?: string | string[];
@@ -105,7 +112,8 @@ export default function MobileRecallScreen() {
   const { session, userEmail } = useMobileAuth();
   const sessionUserId = session?.user.id ?? userEmail ?? null;
   const sessionUserIdRef = useRef<string | null>(sessionUserId);
-  const recordedWidgetKeyRef = useRef<string | null>(null);
+  const [widgetTracker, setWidgetTracker] =
+    useState<WidgetExposureTrackerState>(EMPTY_WIDGET_EXPOSURE_TRACKER_STATE);
 
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(
     initialProjectId,
@@ -148,7 +156,7 @@ export default function MobileRecallScreen() {
     setErrorMessage(null);
     if (activeOwnerKey === null || previousOwnerKey !== null) {
       setSelectedProjectId(null);
-      recordedWidgetKeyRef.current = null;
+      setWidgetTracker(EMPTY_WIDGET_EXPOSURE_TRACKER_STATE);
     }
     previousOwnerKeyRef.current = activeOwnerKey;
   }, [activeOwnerKey]);
@@ -194,31 +202,79 @@ export default function MobileRecallScreen() {
   }, [sessionUserId, selectedProjectId, reloadSession]);
 
   useEffect(() => {
-    if (widgetSource !== "widget" || sessionUserId === null) {
-      return;
-    }
-    const dedupeKey = `${sessionUserId}:${widgetSource}:${widgetSubjectKind ?? ""}:${widgetSubjectId ?? ""}`;
-    if (recordedWidgetKeyRef.current === dedupeKey) {
+    const subscription = Linking.addEventListener("url", ({ url }) => {
+      setWidgetTracker((prev) =>
+        receiveWidgetExposureUrl(prev, url, Date.now()),
+      );
+    });
+    return () => {
+      subscription.remove();
+    };
+  }, []);
+
+  useEffect(() => {
+    setWidgetTracker((prev) =>
+      receiveWidgetExposureRouteParams(
+        prev,
+        {
+          source: widgetSource,
+          subjectKind: widgetSubjectKind,
+          subjectId: widgetSubjectId,
+        },
+        Date.now(),
+      ),
+    );
+  }, [widgetSource, widgetSubjectKind, widgetSubjectId]);
+
+  useEffect(() => {
+    const opening = widgetTracker.pendingOpening;
+    if (
+      opening === null ||
+      sessionUserId === null ||
+      !reviewSession.authorized ||
+      widgetTracker.lastHandledOpeningId === opening.openingId
+    ) {
       return;
     }
     const outcome = recordMobileWidgetExposure({
       sessionUserId,
       getStore: getMobileSpaceStore,
-      source: widgetSource,
-      subjectKind: widgetSubjectKind,
-      subjectId: widgetSubjectId,
+      source: opening.source,
+      subjectKind: opening.subjectKind,
+      subjectId: opening.subjectId,
     });
+    setWidgetTracker((prev) =>
+      consumeWidgetExposureOpening(prev, opening.openingId),
+    );
     if (outcome.kind === "recorded") {
-      recordedWidgetKeyRef.current = dedupeKey;
       setStatusMessage("Opened from widget. Exposure logged without grading.");
       reloadSession();
     }
   }, [
-    widgetSource,
-    widgetSubjectKind,
-    widgetSubjectId,
+    widgetTracker.pendingOpening,
+    widgetTracker.lastHandledOpeningId,
     sessionUserId,
+    reviewSession.authorized,
     reloadSession,
+  ]);
+
+  useEffect(() => {
+    if (
+      widgetSource === "widget" &&
+      widgetTracker.pendingOpening === null &&
+      widgetTracker.paramsConsumed
+    ) {
+      router.setParams({
+        source: "",
+        subjectKind: "",
+        subjectId: "",
+      });
+    }
+  }, [
+    widgetSource,
+    widgetTracker.pendingOpening,
+    widgetTracker.paramsConsumed,
+    router,
   ]);
 
   const visibleItems = useMemo<readonly MobileReviewQueueItem[]>(() => {

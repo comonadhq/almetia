@@ -1384,6 +1384,172 @@ export function recordMobileWidgetExposure(params: {
   };
 }
 
+export interface ParsedWidgetExposureLink {
+  readonly source: "widget";
+  readonly subjectKind: "highlight" | "note";
+  readonly subjectId: string;
+}
+
+export interface WidgetExposureOpening extends ParsedWidgetExposureLink {
+  readonly openingId: number;
+}
+
+export interface WidgetExposureTrackerState {
+  readonly nextOpeningId: number;
+  readonly pendingOpening: WidgetExposureOpening | null;
+  readonly lastHandledOpeningId: number | null;
+  readonly lastUrlEvent: {
+    readonly fingerprint: string;
+    readonly receivedAtMs: number;
+  } | null;
+  readonly paramsConsumed: boolean;
+}
+
+export const EMPTY_WIDGET_EXPOSURE_TRACKER_STATE: WidgetExposureTrackerState = {
+  nextOpeningId: 0,
+  pendingOpening: null,
+  lastHandledOpeningId: null,
+  lastUrlEvent: null,
+  paramsConsumed: false,
+};
+
+const WIDGET_URL_PARAM_ECHO_WINDOW_MS = 1_500;
+
+function widgetOpeningFingerprint(link: ParsedWidgetExposureLink): string {
+  return `${link.source}:${link.subjectKind}:${link.subjectId}`;
+}
+
+export function parseWidgetExposureDeepLink(
+  url: string | null | undefined,
+): ParsedWidgetExposureLink | null {
+  if (url === undefined || url === null || url.trim().length === 0) {
+    return null;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return null;
+  }
+  const normalizedHost = parsed.hostname.toLowerCase();
+  const normalizedPath = parsed.pathname.toLowerCase().replace(/\/+$/, "");
+  const targetsRecall =
+    normalizedHost === "recall" ||
+    normalizedPath === "/recall" ||
+    normalizedPath.endsWith("/recall");
+  if (!targetsRecall) {
+    return null;
+  }
+  const source = parsed.searchParams.get("source");
+  const subjectKind = parsed.searchParams.get("subjectKind");
+  const subjectId = parsed.searchParams.get("subjectId")?.trim() ?? "";
+  if (
+    source !== "widget" ||
+    (subjectKind !== "highlight" && subjectKind !== "note") ||
+    subjectId.length === 0
+  ) {
+    return null;
+  }
+  return {
+    source: "widget",
+    subjectKind,
+    subjectId,
+  };
+}
+
+export function receiveWidgetExposureUrl(
+  state: WidgetExposureTrackerState,
+  url: string | null | undefined,
+  nowMs: number = Date.now(),
+): WidgetExposureTrackerState {
+  const parsed = parseWidgetExposureDeepLink(url);
+  if (parsed === null) {
+    return state;
+  }
+  const openingId = state.nextOpeningId + 1;
+  return {
+    ...state,
+    nextOpeningId: openingId,
+    pendingOpening: {
+      openingId,
+      ...parsed,
+    },
+    lastUrlEvent: {
+      fingerprint: widgetOpeningFingerprint(parsed),
+      receivedAtMs: nowMs,
+    },
+  };
+}
+
+export function receiveWidgetExposureRouteParams(
+  state: WidgetExposureTrackerState,
+  params: {
+    readonly source?: string | undefined;
+    readonly subjectKind?: string | undefined;
+    readonly subjectId?: string | undefined;
+  },
+  nowMs: number = Date.now(),
+): WidgetExposureTrackerState {
+  if (params.source !== "widget") {
+    return state.paramsConsumed ? { ...state, paramsConsumed: false } : state;
+  }
+  if (state.paramsConsumed) {
+    return state;
+  }
+  const subjectKind = params.subjectKind;
+  const subjectId = params.subjectId?.trim() ?? "";
+  if (
+    (subjectKind !== "highlight" && subjectKind !== "note") ||
+    subjectId.length === 0
+  ) {
+    return {
+      ...state,
+      paramsConsumed: true,
+    };
+  }
+  const parsed: ParsedWidgetExposureLink = {
+    source: "widget",
+    subjectKind,
+    subjectId,
+  };
+  const fingerprint = widgetOpeningFingerprint(parsed);
+  if (
+    state.lastUrlEvent !== null &&
+    state.lastUrlEvent.fingerprint === fingerprint &&
+    Math.abs(nowMs - state.lastUrlEvent.receivedAtMs) <=
+      WIDGET_URL_PARAM_ECHO_WINDOW_MS
+  ) {
+    return {
+      ...state,
+      paramsConsumed: true,
+    };
+  }
+  const openingId = state.nextOpeningId + 1;
+  return {
+    ...state,
+    nextOpeningId: openingId,
+    pendingOpening: {
+      openingId,
+      ...parsed,
+    },
+    paramsConsumed: true,
+  };
+}
+
+export function consumeWidgetExposureOpening(
+  state: WidgetExposureTrackerState,
+  openingId: number,
+): WidgetExposureTrackerState {
+  return {
+    ...state,
+    pendingOpening:
+      state.pendingOpening?.openingId === openingId
+        ? null
+        : state.pendingOpening,
+    lastHandledOpeningId: openingId,
+  };
+}
+
 export interface MobileReflectDraftState {
   readonly ownerKey: string | null;
   readonly title: string;

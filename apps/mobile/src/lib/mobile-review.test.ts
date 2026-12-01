@@ -12,11 +12,16 @@ import {
 import {
   advanceMobileReviewSession,
   appendMobileReflectCitation,
+  consumeWidgetExposureOpening,
   EMPTY_MOBILE_REFLECT_DRAFT,
+  EMPTY_WIDGET_EXPOSURE_TRACKER_STATE,
   formatMobileClozePrompt,
   mobileReviewOwnerKey,
+  parseWidgetExposureDeepLink,
   previewMobileRecallGrade,
   readVerifiedMobileReviewSession,
+  receiveWidgetExposureRouteParams,
+  receiveWidgetExposureUrl,
   reconcileMobileReflectDraft,
   recordMobileReviewEvent,
   recordMobileWidgetExposure,
@@ -1445,6 +1450,93 @@ describe("B14 mobile offline review, local FSRS fold, Reflect-to-Note, and widge
     expect(
       sessionFifteenMinutesLater.recall.map((item) => item.cardId),
     ).toEqual([]);
+
+    store.close();
+  });
+
+  test("records a fresh widget exposure for each distinct opening of the same subject while deduplicating echoes of one opening", async () => {
+    const store = await seedMobileStore();
+    const widgetUrl = `almetia://recall?source=widget&subjectKind=highlight&subjectId=${HL_RECALL_ID}`;
+
+    expect(parseWidgetExposureDeepLink(widgetUrl)).toEqual({
+      source: "widget",
+      subjectKind: "highlight",
+      subjectId: HL_RECALL_ID,
+    });
+    expect(parseWidgetExposureDeepLink("almetia://notes")).toBeNull();
+
+    let tracker = EMPTY_WIDGET_EXPOSURE_TRACKER_STATE;
+    tracker = receiveWidgetExposureRouteParams(
+      tracker,
+      {
+        source: "widget",
+        subjectKind: "highlight",
+        subjectId: HL_RECALL_ID,
+      },
+      1_000,
+    );
+    expect(tracker.pendingOpening?.openingId).toBe(1);
+
+    const firstOutcome = recordMobileWidgetExposure({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      source: tracker.pendingOpening?.source,
+      subjectKind: tracker.pendingOpening?.subjectKind,
+      subjectId: tracker.pendingOpening?.subjectId,
+      reviewedAtIso: "2026-12-01T12:00:00.000Z",
+    });
+    expect(firstOutcome.kind).toBe("recorded");
+    tracker = consumeWidgetExposureOpening(tracker, 1);
+    expect(tracker.pendingOpening).toBeNull();
+
+    const repeatedRender = receiveWidgetExposureRouteParams(
+      tracker,
+      {
+        source: "widget",
+        subjectKind: "highlight",
+        subjectId: HL_RECALL_ID,
+      },
+      1_100,
+    );
+    expect(repeatedRender.pendingOpening).toBeNull();
+
+    tracker = receiveWidgetExposureRouteParams(
+      repeatedRender,
+      { source: undefined, subjectKind: undefined, subjectId: undefined },
+      1_200,
+    );
+    expect(tracker.paramsConsumed).toBe(false);
+
+    tracker = receiveWidgetExposureUrl(tracker, widgetUrl, 86_400_000);
+    expect(tracker.pendingOpening?.openingId).toBe(2);
+
+    const echoedParams = receiveWidgetExposureRouteParams(
+      tracker,
+      {
+        source: "widget",
+        subjectKind: "highlight",
+        subjectId: HL_RECALL_ID,
+      },
+      86_400_050,
+    );
+    expect(echoedParams.pendingOpening?.openingId).toBe(2);
+
+    const secondOutcome = recordMobileWidgetExposure({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      source: echoedParams.pendingOpening?.source,
+      subjectKind: echoedParams.pendingOpening?.subjectKind,
+      subjectId: echoedParams.pendingOpening?.subjectId,
+      reviewedAtIso: "2026-12-02T12:00:00.000Z",
+    });
+    expect(secondOutcome.kind).toBe("recorded");
+    tracker = consumeWidgetExposureOpening(echoedParams, 2);
+
+    const exposures = store
+      .listOutbox({ spaceId: SPACE_ID })
+      .filter((item) => item.kind === "review.event.record");
+    expect(exposures).toHaveLength(2);
+    expect(exposures[0]?.client_op_id).not.toBe(exposures[1]?.client_op_id);
 
     store.close();
   });
