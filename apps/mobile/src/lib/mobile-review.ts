@@ -499,16 +499,24 @@ export function readVerifiedMobileReviewSession(params: {
   const rawProjects = store.listProjects();
   const projectItems = store.listProjectItems();
 
-  const projects: MobileReviewProjectOption[] = rawProjects
+  const allProjects = rawProjects.map((project) => ({
+    id: project.id,
+    name: project.name,
+    status: project.status,
+    learningPaused:
+      overlay.projectPauseOverrides.get(project.id) ??
+      project.learning_paused === 1,
+  }));
+  const projects: MobileReviewProjectOption[] = allProjects
     .filter((project) => project.status === "active")
-    .map((project) => ({
-      id: project.id,
-      name: project.name,
-      learningPaused:
-        overlay.projectPauseOverrides.get(project.id) ??
-        project.learning_paused === 1,
+    .map(({ id, name, learningPaused }) => ({
+      id,
+      name,
+      learningPaused,
     }));
-  const projectById = new Map(projects.map((project) => [project.id, project]));
+  const projectById = new Map(
+    allProjects.map((project) => [project.id, project]),
+  );
 
   const itemsByProject = new Map<string, ItemSubject[]>();
   for (const item of projectItems) {
@@ -533,7 +541,7 @@ export function readVerifiedMobileReviewSession(params: {
     { paused: number; active: number }
   >();
 
-  for (const project of projects) {
+  for (const project of allProjects) {
     const rawItems = itemsByProject.get(project.id) ?? [];
     const subjectSet = new Set<string>();
     const resolvedHighlights = resolveProjectHighlights({

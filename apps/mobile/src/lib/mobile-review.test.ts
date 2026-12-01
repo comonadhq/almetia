@@ -677,4 +677,97 @@ describe("B14 mobile offline review, local FSRS fold, Reflect-to-Note, and widge
 
     store.close();
   });
+
+  test("includes archived paused Projects when resolving Space-wide mobile learning pauses", async () => {
+    const store = await seedMobileStore();
+    const archivedPausedProjectId = "60000000-0000-4000-8000-000000000009";
+    store.applyDelta({
+      cursorSeq: 27,
+      nextCursor: { xid: 1, seq: 27 },
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [
+        {
+          id: archivedPausedProjectId,
+          spaceId: SPACE_ID,
+          name: "Archived Paused Research",
+          descriptionMarkdown: "",
+          status: "archived",
+          learningPaused: true,
+          syncSeq: 24,
+          updatedAt: NOW_ISO,
+          deletedAt: null,
+        },
+      ],
+      projectItems: [
+        {
+          id: "71000000-0000-4000-8000-000000000011",
+          spaceId: SPACE_ID,
+          projectId: archivedPausedProjectId,
+          documentId: null,
+          highlightId: HL_REDISCOVER_ID,
+          noteId: null,
+          syncSeq: 25,
+          updatedAt: NOW_ISO,
+          deletedAt: null,
+        },
+        {
+          id: "71000000-0000-4000-8000-000000000012",
+          spaceId: SPACE_ID,
+          projectId: archivedPausedProjectId,
+          documentId: null,
+          highlightId: HL_RECALL_ID,
+          noteId: null,
+          syncSeq: 26,
+          updatedAt: NOW_ISO,
+          deletedAt: null,
+        },
+        {
+          id: "71000000-0000-4000-8000-000000000013",
+          spaceId: SPACE_ID,
+          projectId: PROJECT_ACTIVE_ID,
+          documentId: null,
+          highlightId: HL_RECALL_ID,
+          noteId: null,
+          syncSeq: 27,
+          updatedAt: NOW_ISO,
+          deletedAt: null,
+        },
+      ],
+    });
+
+    const globalSession = readVerifiedMobileReviewSession({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      nowIso: NOW_ISO,
+      seed: 20261201,
+    });
+    expect(
+      globalSession.projects.some((p) => p.id === archivedPausedProjectId),
+    ).toBe(false);
+    expect(
+      globalSession.items.some(
+        (item) =>
+          item.subject.kind === "highlight" &&
+          item.subject.highlightId === HL_REDISCOVER_ID,
+      ),
+    ).toBe(false);
+    expect(globalSession.recall.map((item) => item.cardId)).toEqual([CARD_ID]);
+
+    const directArchivedSession = readVerifiedMobileReviewSession({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      projectId: archivedPausedProjectId,
+      nowIso: NOW_ISO,
+      seed: 20261201,
+    });
+    expect(directArchivedSession.projectPaused).toBe(true);
+    expect(directArchivedSession.items).toHaveLength(0);
+
+    store.close();
+  });
 });
