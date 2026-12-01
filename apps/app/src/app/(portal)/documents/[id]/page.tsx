@@ -42,9 +42,11 @@ import {
   type DocumentAssignedProject,
   type DocumentDetailResponse,
   getDocumentDetail,
+  listLearningEnrolments,
   listProjects,
   type ProjectSummary,
   removeProjectItems,
+  setLearningEnrolment,
   triageDocument,
 } from "@/lib/api";
 import { createLatestRequestGuard } from "@/lib/latest-request";
@@ -284,6 +286,10 @@ function DocumentProjectsCard({
 
 function DocumentReaderView({ documentId }: { readonly documentId: string }) {
   const [detail, setDetail] = useState<DocumentDetailResponse | null>(null);
+  const [enrolledHighlightIds, setEnrolledHighlightIds] = useState<
+    ReadonlySet<string>
+  >(() => new Set<string>());
+  const [busyEnrolmentId, setBusyEnrolmentId] = useState<string | null>(null);
   const [savingSelection, setSavingSelection] = useState(false);
   const [findOpen, setFindOpen] = useState(false);
   const [findQuery, setFindQuery] = useState("");
@@ -303,9 +309,21 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
     }
     try {
       const client = createApiClient();
-      const data = await getDocumentDetail(client, documentId);
+      const [data, enrolmentsRes] = await Promise.all([
+        getDocumentDetail(client, documentId),
+        listLearningEnrolments(client, { status: "active" }).catch(() => ({
+          enrolments: [],
+        })),
+      ]);
       if (requestGuard.isCurrent(token, documentId)) {
         setDetail(data);
+        const activeIds = new Set<string>();
+        for (const enrolment of enrolmentsRes.enrolments) {
+          if (enrolment.highlightId !== null && enrolment.status === "active") {
+            activeIds.add(enrolment.highlightId);
+          }
+        }
+        setEnrolledHighlightIds(activeIds);
       }
     } catch (err) {
       if (requestGuard.isCurrent(token, documentId)) {
@@ -409,6 +427,42 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
       return false;
     } finally {
       setSavingSelection(false);
+    }
+  }
+
+  async function handleToggleHighlightEnrolment(
+    highlightId: string,
+    nextEnrolled: boolean,
+  ) {
+    setBusyEnrolmentId(highlightId);
+    try {
+      const client = createApiClient();
+      await setLearningEnrolment(client, {
+        subject: { kind: "highlight", highlightId },
+        status: nextEnrolled ? "active" : "paused",
+      });
+      setEnrolledHighlightIds((prev) => {
+        const next = new Set(prev);
+        if (nextEnrolled) {
+          next.add(highlightId);
+        } else {
+          next.delete(highlightId);
+        }
+        return next;
+      });
+      toast.success(
+        nextEnrolled
+          ? "Highlight enrolled in daily learning."
+          : "Highlight paused from daily learning.",
+      );
+    } catch (err) {
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : "Could not update learning enrolment.",
+      );
+    } finally {
+      setBusyEnrolmentId((prev) => (prev === highlightId ? null : prev));
     }
   }
 
@@ -540,6 +594,11 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
               documentId={detail.document.id}
               highlights={detail.highlights}
               resolvedByHighlightId={byHighlightId}
+              enrolledHighlightIds={enrolledHighlightIds}
+              busyEnrolmentId={busyEnrolmentId}
+              onToggleEnrolment={(highlightId, nextEnrolled) =>
+                void handleToggleHighlightEnrolment(highlightId, nextEnrolled)
+              }
               onLocateHighlight={(highlightId) =>
                 setLocateRequest((prev) => ({
                   highlightId,

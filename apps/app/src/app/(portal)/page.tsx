@@ -140,8 +140,9 @@ function DueRecallSection({
                 No Recall Cards due right now
               </p>
               <p className="mt-0.5 text-xs text-muted-foreground">
-                Promote keepers to Evergreen or upgrade Highlights to active
-                Cloze and Q&amp;A cards.
+                Enrol Highlights or Evergreen Notes from Reader, Highlights, or
+                a Project to build your daily Rediscover, Recall, and Reflect
+                session.
               </p>
             </div>
             <Link
