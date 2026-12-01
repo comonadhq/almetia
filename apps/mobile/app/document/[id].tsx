@@ -48,7 +48,9 @@ import {
   queueReadingProgress,
 } from "@/lib/mobile-sync";
 import {
+  createReadingProgressDebouncer,
   createScrollJumpRequest,
+  type ReadingProgressDebouncer,
   type ScrollJumpRequest,
 } from "@/lib/reader-anchors";
 import type {
@@ -100,9 +102,37 @@ export default function MobileDocumentReaderScreen() {
   const [progressValue, setProgressValue] = useState(0);
   const [initialProgress, setInitialProgress] = useState(0);
 
-  const progressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastQueuedProgressRef = useRef<number>(-1);
   const initializedProgressDocRef = useRef<string | null>(null);
+  const activeDocumentIdRef = useRef<string | null>(documentId);
+  activeDocumentIdRef.current = documentId;
+  const progressDebouncerRef = useRef<ReadingProgressDebouncer | null>(null);
+  if (progressDebouncerRef.current === null) {
+    progressDebouncerRef.current = createReadingProgressDebouncer({
+      delayMs: 450,
+      onCommit: (nextProgress) => {
+        const activeDocId = activeDocumentIdRef.current;
+        const activeUserId = sessionUserIdRef.current;
+        if (activeDocId === null || activeUserId === null) {
+          return;
+        }
+        const store = getMobileSpaceStore();
+        const queued = queueReadingProgress(store, {
+          documentId: activeDocId,
+          readingProgress: nextProgress,
+          sessionUserId: activeUserId,
+          authorizeSpace: () =>
+            resolveAuthorizedMobileSpaceId({
+              sessionUserId: activeUserId,
+              getStore: () => store,
+            }),
+        });
+        if (queued.ok) {
+          lastQueuedProgressRef.current = nextProgress;
+        }
+      },
+    });
+  }
   const palette = GEIST_MOBILE_PALETTES[preferences.theme];
 
   const reloadView = useCallback(() => {
@@ -120,6 +150,7 @@ export default function MobileDocumentReaderScreen() {
         lastQueuedProgressRef.current = next.document.reading_progress;
       }
     } else if (!next.authorized) {
+      progressDebouncerRef.current?.cancel();
       initializedProgressDocRef.current = null;
       lastQueuedProgressRef.current = -1;
       setInitialProgress(0);
@@ -146,11 +177,8 @@ export default function MobileDocumentReaderScreen() {
         store.touchDocumentSnapshot(documentId);
       }
       return () => {
+        progressDebouncerRef.current?.flush();
         store.setPinnedDocumentId(null);
-        if (progressTimerRef.current !== null) {
-          clearTimeout(progressTimerRef.current);
-          progressTimerRef.current = null;
-        }
       };
     }, [documentId, reloadView]),
   );
@@ -360,26 +388,7 @@ export default function MobileDocumentReaderScreen() {
       ) {
         return;
       }
-      if (progressTimerRef.current !== null) {
-        clearTimeout(progressTimerRef.current);
-      }
-      progressTimerRef.current = setTimeout(() => {
-        const store = getMobileSpaceStore();
-        const activeUserId = sessionUserIdRef.current;
-        const queued = queueReadingProgress(store, {
-          documentId,
-          readingProgress: clamped,
-          sessionUserId: activeUserId,
-          authorizeSpace: () =>
-            resolveAuthorizedMobileSpaceId({
-              sessionUserId: activeUserId,
-              getStore: () => store,
-            }),
-        });
-        if (queued.ok) {
-          lastQueuedProgressRef.current = clamped;
-        }
-      }, 450);
+      progressDebouncerRef.current?.schedule(clamped);
     },
     [documentId, view.authorized],
   );

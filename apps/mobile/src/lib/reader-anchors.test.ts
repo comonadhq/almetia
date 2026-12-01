@@ -5,6 +5,7 @@ import {
 } from "@almetia/schemas";
 import {
   buildSelectionSpikeProbes,
+  createReadingProgressDebouncer,
   createScrollJumpRequest,
   createSelectionSpikeDocument,
   evaluateSelectionSubstrates,
@@ -119,5 +120,43 @@ describe("@almetia/mobile reader-anchors selection spike and UTF-16 parity", () 
     expect(second).toEqual({ offset: 42, requestId: 2 });
     expect(third).toEqual({ offset: 128, requestId: 3 });
     expect(second.requestId).toBeGreaterThan(first.requestId);
+  });
+
+  test("flushes pending debounced reading progress immediately on blur before clearing the timer", () => {
+    const committed: number[] = [];
+    const clearedTimers: number[] = [];
+    let nextTimerId = 1;
+    const scheduled = new Map<number, () => void>();
+
+    const debouncer = createReadingProgressDebouncer({
+      delayMs: 450,
+      onCommit: (progress) => {
+        committed.push(progress);
+      },
+      scheduleTimer: (fn) => {
+        const id = nextTimerId++;
+        scheduled.set(id, fn);
+        return () => {
+          clearedTimers.push(id);
+          scheduled.delete(id);
+        };
+      },
+    });
+
+    debouncer.schedule(0.42);
+    debouncer.schedule(0.94);
+    expect(committed).toEqual([]);
+
+    const flushed = debouncer.flush();
+    expect(flushed).toBe(true);
+    expect(committed).toEqual([0.94]);
+    expect(scheduled.size).toBe(0);
+    expect(clearedTimers).toHaveLength(2);
+    expect(debouncer.flush()).toBe(false);
+
+    debouncer.schedule(0.5);
+    debouncer.cancel();
+    expect(debouncer.flush()).toBe(false);
+    expect(committed).toEqual([0.94]);
   });
 });

@@ -359,3 +359,67 @@ export function createScrollJumpRequest(
     requestId: (previous?.requestId ?? 0) + 1,
   };
 }
+
+export interface ReadingProgressDebouncer {
+  readonly schedule: (progress: number) => void;
+  readonly flush: () => boolean;
+  readonly cancel: () => void;
+}
+
+export function createReadingProgressDebouncer(options: {
+  readonly delayMs: number;
+  readonly onCommit: (progress: number) => void;
+  readonly scheduleTimer?: (
+    callback: () => void,
+    delayMs: number,
+  ) => () => void;
+}): ReadingProgressDebouncer {
+  const scheduleTimer =
+    options.scheduleTimer ??
+    ((callback: () => void, delayMs: number) => {
+      const handle = setTimeout(callback, delayMs);
+      return () => {
+        clearTimeout(handle);
+      };
+    });
+
+  let cancelActiveTimer: (() => void) | null = null;
+  let pendingProgress: number | null = null;
+
+  const clearActiveTimer = (): void => {
+    if (cancelActiveTimer !== null) {
+      cancelActiveTimer();
+      cancelActiveTimer = null;
+    }
+  };
+
+  const flush = (): boolean => {
+    clearActiveTimer();
+    if (pendingProgress === null) {
+      return false;
+    }
+    const next = pendingProgress;
+    pendingProgress = null;
+    options.onCommit(next);
+    return true;
+  };
+
+  return {
+    schedule(progress: number) {
+      pendingProgress = Math.max(0, Math.min(1, progress));
+      clearActiveTimer();
+      cancelActiveTimer = scheduleTimer(() => {
+        cancelActiveTimer = null;
+        if (pendingProgress === null) return;
+        const next = pendingProgress;
+        pendingProgress = null;
+        options.onCommit(next);
+      }, options.delayMs);
+    },
+    flush,
+    cancel() {
+      clearActiveTimer();
+      pendingProgress = null;
+    },
+  };
+}
