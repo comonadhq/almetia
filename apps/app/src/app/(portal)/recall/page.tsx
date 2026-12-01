@@ -81,17 +81,40 @@ import {
 
 const ALL_PROJECTS_VALUE = "__all__";
 
-function isEditableElement(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) {
+const INTERACTIVE_SHORTCUT_TARGET_SELECTOR = [
+  "input",
+  "textarea",
+  "select",
+  "button",
+  "a[href]",
+  "summary",
+  '[contenteditable="true"]',
+  '[contenteditable=""]',
+  '[contenteditable="plaintext-only"]',
+  '[role="button"]',
+  '[role="link"]',
+  '[role="tab"]',
+  '[role="switch"]',
+  '[role="combobox"]',
+  '[role="listbox"]',
+  '[role="option"]',
+  '[role="menuitem"]',
+  '[role="checkbox"]',
+  '[role="radio"]',
+  '[role="textbox"]',
+  '[role="slider"]',
+  '[role="dialog"]',
+  '[role="alertdialog"]',
+].join(", ");
+
+function isInteractiveOrEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) {
     return false;
   }
-  const tag = target.tagName;
-  return (
-    tag === "INPUT" ||
-    tag === "TEXTAREA" ||
-    tag === "SELECT" ||
-    target.isContentEditable
-  );
+  if (target instanceof HTMLElement && target.isContentEditable) {
+    return true;
+  }
+  return target.closest(INTERACTIVE_SHORTCUT_TARGET_SELECTOR) !== null;
 }
 
 function isReviewModeFilter(value: unknown): value is ReviewModeFilter {
@@ -635,10 +658,11 @@ function DailyReviewWorkspace() {
 
   const onShortcutKeyDown = useEffectEvent((event: KeyboardEvent) => {
     if (
+      event.defaultPrevented ||
       event.metaKey ||
       event.ctrlKey ||
       event.altKey ||
-      isEditableElement(event.target) ||
+      isInteractiveOrEditableTarget(event.target) ||
       current === null ||
       submitting
     ) {

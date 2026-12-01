@@ -637,4 +637,68 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
     expect(noteCreateCalls).toBe(0);
     expect(screen.queryByText(/Session complete/i)).toBeNull();
   });
+
+  test("ignores global review shortcuts when Space or Enter is pressed on a focused interactive control", async () => {
+    const user = userEvent.setup();
+    let recordEventCalls = 0;
+    const mockFetch = async (input: RequestInfo | URL): Promise<Response> => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      if (url.includes("/trpc/space.me")) {
+        return trpcOk({
+          id: SPACE_A,
+          ownerId: OWNER_A,
+          name: "Pilot Space",
+          inboxSlug: "0123456789",
+          plan: "pro",
+          createdAt: "2026-11-01T00:00:00.000Z",
+        });
+      }
+      if (url.includes("/trpc/review.daily")) {
+        return trpcOk(makePlan());
+      }
+      if (url.includes("/trpc/review.recordEvents")) {
+        recordEventCalls += 1;
+        return trpcOk({ outcomes: [] });
+      }
+      if (url.includes("/trpc/projects.list")) {
+        return trpcOk({ projects: [] });
+      }
+      if (url.includes("/trpc/highlights.list")) {
+        return trpcOk({ highlights: [] });
+      }
+      if (url.includes("/trpc/notes.list")) {
+        return trpcOk({ notes: [] });
+      }
+      if (url.includes("/trpc/documents.list")) {
+        return trpcOk({ documents: [] });
+      }
+      return trpcOk({});
+    };
+    globalThis.fetch = mockFetch as typeof fetch;
+
+    const { default: DailyRecallPage } =
+      await import("@/app/(portal)/recall/page");
+    render(<DailyRecallPage />);
+
+    await screen.findByText("Spaced retrieval builds durable memory traces.");
+    const rediscoverSkip = screen.getByRole("button", { name: "Skip" });
+    rediscoverSkip.focus();
+    await user.keyboard("{Enter}");
+
+    await screen.findByRole("button", { name: /Reveal Answer/i });
+    expect(recordEventCalls).toBe(0);
+
+    const recallSkip = screen.getByRole("button", { name: "Skip" });
+    recallSkip.focus();
+    await user.keyboard(" ");
+
+    await screen.findByRole("textbox", { name: "Reflection answer" });
+    expect(screen.queryByRole("button", { name: /Good/i })).toBeNull();
+    expect(recordEventCalls).toBe(0);
+  });
 });
