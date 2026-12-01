@@ -5,6 +5,7 @@ import { z } from "zod";
 import {
   evaluateDeployFreshness,
   evaluateDeployTargets,
+  filterNewerRunsPage,
   parseTurboAffectedPackages,
 } from "./ci-deploy-changes";
 
@@ -134,6 +135,36 @@ describe("tooling/ci-deploy-changes", () => {
     }
     expect(groups.size).toBe(deployJobs.length);
     expect(workflow.permissions?.actions).toBe("read");
+
+    expect(
+      filterNewerRunsPage(
+        [
+          { id: 103, run_number: 103, head_sha: "ccc" },
+          { id: 102, run_number: 102, head_sha: "bbb" },
+        ],
+        50,
+      ),
+    ).toEqual({
+      newerRuns: [
+        { id: 103, run_number: 103, head_sha: "ccc" },
+        { id: 102, run_number: 102, head_sha: "bbb" },
+      ],
+      reachedCurrentRun: false,
+    });
+
+    expect(
+      filterNewerRunsPage(
+        [
+          { id: 52, run_number: 52, head_sha: "bbb" },
+          { id: 50, run_number: 50, head_sha: "aaa" },
+          { id: 49, run_number: 49, head_sha: "000" },
+        ],
+        50,
+      ),
+    ).toEqual({
+      newerRuns: [{ id: 52, run_number: 52, head_sha: "bbb" }],
+      reachedCurrentRun: true,
+    });
 
     expect(
       evaluateDeployFreshness({

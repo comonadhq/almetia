@@ -328,6 +328,32 @@ async function fetchGitHubJson(
   };
 }
 
+export interface WorkflowRunSummary {
+  readonly id: number;
+  readonly run_number: number;
+  readonly head_sha: string;
+}
+
+export function filterNewerRunsPage(
+  runs: readonly WorkflowRunSummary[],
+  currentRunNumber: number,
+): {
+  readonly newerRuns: readonly WorkflowRunSummary[];
+  readonly reachedCurrentRun: boolean;
+} {
+  const newerRuns: WorkflowRunSummary[] = [];
+  let reachedCurrentRun = false;
+  for (const run of runs) {
+    if (run.run_number > currentRunNumber) {
+      newerRuns.push(run);
+    } else {
+      reachedCurrentRun = true;
+    }
+  }
+  newerRuns.sort((a, b) => b.run_number - a.run_number);
+  return { newerRuns, reachedCurrentRun };
+}
+
 async function fetchNewerDeployRecords(options: {
   readonly repo: string;
   readonly token: string;
@@ -337,74 +363,83 @@ async function fetchNewerDeployRecords(options: {
   readonly currentSha: string;
   readonly rootDir: string;
 }): Promise<readonly NewerDeployRecord[]> {
-  const runsUrl = `https://api.github.com/repos/${options.repo}/actions/workflows/production.yml/runs?branch=${encodeURIComponent(options.refName)}&event=push&per_page=50`;
-  const runsRes = await fetchGitHubJson(runsUrl, options.token);
-  const runsPayload = WorkflowRunsResponseSchema.parse(runsRes.body);
-  const newerRuns = runsPayload.workflow_runs
-    .filter((run) => run.run_number > options.currentRunNumber)
-    .sort((a, b) => b.run_number - a.run_number);
-
+  let nextRunsUrl: string | undefined =
+    `https://api.github.com/repos/${options.repo}/actions/workflows/production.yml/runs?branch=${encodeURIComponent(options.refName)}&event=push&per_page=100`;
   const targetJobName = `deploy-${options.service}`;
   const records: NewerDeployRecord[] = [];
 
-  for (const run of newerRuns) {
-    let nextUrl: string | undefined =
-      `https://api.github.com/repos/${options.repo}/actions/runs/${String(run.id)}/jobs?filter=all&per_page=100`;
-    let latestJob:
-      | {
-          readonly status: string;
-          readonly conclusion: string | null;
-          readonly attempt: number;
-          readonly startedMs: number;
-        }
-      | undefined;
+  while (nextRunsUrl !== undefined) {
+    const runsRes = await fetchGitHubJson(nextRunsUrl, options.token);
+    const runsPayload = WorkflowRunsResponseSchema.parse(runsRes.body);
+    const { newerRuns, reachedCurrentRun } = filterNewerRunsPage(
+      runsPayload.workflow_runs,
+      options.currentRunNumber,
+    );
 
-    while (nextUrl !== undefined) {
-      const jobsRes = await fetchGitHubJson(nextUrl, options.token);
-      const jobsPayload = WorkflowJobsResponseSchema.parse(jobsRes.body);
-      for (const job of jobsPayload.jobs) {
-        if (job.name !== targetJobName) continue;
-        const attempt = job.run_attempt ?? 1;
-        const startedMs =
-          typeof job.started_at === "string" ? Date.parse(job.started_at) : 0;
-        const safeStartedMs = Number.isFinite(startedMs) ? startedMs : 0;
-        if (
-          latestJob === undefined ||
-          attempt > latestJob.attempt ||
-          (attempt === latestJob.attempt &&
-            safeStartedMs >= latestJob.startedMs)
-        ) {
-          latestJob = {
-            status: job.status,
-            conclusion: job.conclusion,
-            attempt,
-            startedMs: safeStartedMs,
-          };
+    for (const run of newerRuns) {
+      let nextUrl: string | undefined =
+        `https://api.github.com/repos/${options.repo}/actions/runs/${String(run.id)}/jobs?filter=all&per_page=100`;
+      let latestJob:
+        | {
+            readonly status: string;
+            readonly conclusion: string | null;
+            readonly attempt: number;
+            readonly startedMs: number;
+          }
+        | undefined;
+
+      while (nextUrl !== undefined) {
+        const jobsRes = await fetchGitHubJson(nextUrl, options.token);
+        const jobsPayload = WorkflowJobsResponseSchema.parse(jobsRes.body);
+        for (const job of jobsPayload.jobs) {
+          if (job.name !== targetJobName) continue;
+          const attempt = job.run_attempt ?? 1;
+          const startedMs =
+            typeof job.started_at === "string" ? Date.parse(job.started_at) : 0;
+          const safeStartedMs = Number.isFinite(startedMs) ? startedMs : 0;
+          if (
+            latestJob === undefined ||
+            attempt > latestJob.attempt ||
+            (attempt === latestJob.attempt &&
+              safeStartedMs >= latestJob.startedMs)
+          ) {
+            latestJob = {
+              status: job.status,
+              conclusion: job.conclusion,
+              attempt,
+              startedMs: safeStartedMs,
+            };
+          }
         }
+        nextUrl = parseNextLinkHeader(jobsRes.linkHeader);
       }
-      nextUrl = parseNextLinkHeader(jobsRes.linkHeader);
+
+      if (latestJob === undefined) continue;
+      const isAncestor = isCommitAncestor(
+        options.currentSha,
+        run.head_sha,
+        options.rootDir,
+      );
+      records.push({
+        runNumber: run.run_number,
+        headSha: run.head_sha,
+        isCurrentAncestorOfRunHead: isAncestor,
+        jobStatus: latestJob.status,
+        jobConclusion: latestJob.conclusion,
+      });
+      if (
+        isAncestor &&
+        latestJob.status === "completed" &&
+        latestJob.conclusion === "success"
+      ) {
+        return records;
+      }
     }
 
-    if (latestJob === undefined) continue;
-    const isAncestor = isCommitAncestor(
-      options.currentSha,
-      run.head_sha,
-      options.rootDir,
-    );
-    records.push({
-      runNumber: run.run_number,
-      headSha: run.head_sha,
-      isCurrentAncestorOfRunHead: isAncestor,
-      jobStatus: latestJob.status,
-      jobConclusion: latestJob.conclusion,
-    });
-    if (
-      isAncestor &&
-      latestJob.status === "completed" &&
-      latestJob.conclusion === "success"
-    ) {
+    if (reachedCurrentRun) {
       break;
     }
+    nextRunsUrl = parseNextLinkHeader(runsRes.linkHeader);
   }
 
   return records;
