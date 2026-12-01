@@ -2105,49 +2105,21 @@ export function createLocalSpaceStore(
         }
       }
 
-      if (
-        payload.documents.length > 0 &&
-        (readTotalSnapshotBytes() > snapshotCacheCapBytes ||
-          (isSnapshotAutoCachePaused() &&
-            (hasEvictableReadSnapshot() || deletedDocumentInDelta)))
-      ) {
-        evictSnapshotsToCapInTx();
-      }
-
-      let pausedDuringPage = false;
-
+      const tombstoneSnapshots: typeof payload.snapshots = [];
+      const liveSnapshots: typeof payload.snapshots = [];
       for (const snap of payload.snapshots) {
         observedSpaceId ??= snap.spaceId;
-        const byteSize =
-          snap.deletedAt === null
-            ? computeUtf8ByteLength(snap.markdownContent)
-            : 0;
-        const isUnpinnedNewSnapshot =
-          snap.deletedAt === null &&
-          snap.documentId !== pinnedDocumentId &&
-          !hasActiveSnapshotForDocument(snap.documentId);
-        if (isUnpinnedNewSnapshot) {
-          if (isSnapshotAutoCachePaused()) {
-            pausedDuringPage = true;
-            continue;
-          }
-          if (
-            !isDocumentReadForEviction(snap.documentId) &&
-            readTotalSnapshotBytes() + byteSize > snapshotCacheCapBytes
-          ) {
-            evictReadSnapshotsInTx({
-              targetBytes: Math.max(0, snapshotCacheCapBytes - byteSize),
-              protectedDocumentIds:
-                pinnedDocumentId !== null ? [pinnedDocumentId] : [],
-              nowIso: new Date().toISOString(),
-            });
-            if (readTotalSnapshotBytes() + byteSize > snapshotCacheCapBytes) {
-              setSnapshotAutoCachePaused(true);
-              pausedDuringPage = true;
-              continue;
-            }
-          }
+        if (snap.deletedAt !== null) {
+          tombstoneSnapshots.push(snap);
+        } else {
+          liveSnapshots.push(snap);
         }
+      }
+
+      const upsertSnapshotRowInTx = (
+        snap: (typeof payload.snapshots)[number],
+        byteSize: number,
+      ): void => {
         driver.run(
           `insert into document_snapshots (
             id, space_id, document_id, markdown_content, extracted_with,
@@ -2187,10 +2159,54 @@ export function createLocalSpaceStore(
         driver.run("delete from evicted_snapshots where document_id = ?", [
           snap.documentId,
         ]);
-        if (
-          snap.deletedAt === null &&
-          readTotalSnapshotBytes() > snapshotCacheCapBytes
-        ) {
+      };
+
+      for (const snap of tombstoneSnapshots) {
+        upsertSnapshotRowInTx(snap, 0);
+      }
+
+      if (
+        (payload.documents.length > 0 || tombstoneSnapshots.length > 0) &&
+        (readTotalSnapshotBytes() > snapshotCacheCapBytes ||
+          (isSnapshotAutoCachePaused() &&
+            (hasEvictableReadSnapshot() ||
+              deletedDocumentInDelta ||
+              tombstoneSnapshots.length > 0)))
+      ) {
+        evictSnapshotsToCapInTx();
+      }
+
+      let pausedDuringPage = false;
+
+      for (const snap of liveSnapshots) {
+        const byteSize = computeUtf8ByteLength(snap.markdownContent);
+        const isUnpinnedNewSnapshot =
+          snap.documentId !== pinnedDocumentId &&
+          !hasActiveSnapshotForDocument(snap.documentId);
+        if (isUnpinnedNewSnapshot) {
+          if (isSnapshotAutoCachePaused()) {
+            pausedDuringPage = true;
+            continue;
+          }
+          if (
+            !isDocumentReadForEviction(snap.documentId) &&
+            readTotalSnapshotBytes() + byteSize > snapshotCacheCapBytes
+          ) {
+            evictReadSnapshotsInTx({
+              targetBytes: Math.max(0, snapshotCacheCapBytes - byteSize),
+              protectedDocumentIds:
+                pinnedDocumentId !== null ? [pinnedDocumentId] : [],
+              nowIso: new Date().toISOString(),
+            });
+            if (readTotalSnapshotBytes() + byteSize > snapshotCacheCapBytes) {
+              setSnapshotAutoCachePaused(true);
+              pausedDuringPage = true;
+              continue;
+            }
+          }
+        }
+        upsertSnapshotRowInTx(snap, byteSize);
+        if (readTotalSnapshotBytes() > snapshotCacheCapBytes) {
           const midReport = evictSnapshotsToCapInTx();
           if (midReport.autoCachePaused) {
             pausedDuringPage = true;

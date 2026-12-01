@@ -3433,4 +3433,168 @@ describe("@almetia/sqlite-sync", () => {
     expect(store.getDocumentDownloadState(docA)).toBe("downloaded");
     store.close();
   });
+
+  test("reconciles paused caching after applying snapshot tombstones before inserting new snapshots in the same delta", async () => {
+    const spaceId = "11111111-1111-4111-8111-111111111111";
+    const docHuge = "88888888-8888-4888-8888-888888888801";
+    const docFresh = "88888888-8888-4888-8888-888888888802";
+
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver, { snapshotCacheCapBytes: 250 });
+    store.initSchema();
+    store.setActiveSpaceId(spaceId);
+
+    store.applyDelta({
+      cursorXid: 1,
+      cursorSeq: 2,
+      nextCursor: { xid: 1, seq: 2 },
+      hasMore: false,
+      documents: [
+        {
+          id: docHuge,
+          spaceId,
+          kind: "web",
+          title: "Oversized Unread",
+          author: null,
+          canonicalUrl: "https://example.com/huge-unread",
+          readingStatus: "inbox",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 1,
+          syncXid: 1,
+          updatedAt: "2026-12-01T00:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      snapshots: [
+        {
+          id: "snap-huge",
+          spaceId,
+          documentId: docHuge,
+          markdownContent: "h".repeat(100),
+          extractedWith: "defuddle",
+          contentHash: "hash-huge-1",
+          syncSeq: 2,
+          syncXid: 1,
+          capturedAt: "2026-12-01T00:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+    });
+
+    store.applyDelta({
+      cursorXid: 2,
+      cursorSeq: 3,
+      nextCursor: { xid: 2, seq: 3 },
+      hasMore: false,
+      documents: [],
+      snapshots: [
+        {
+          id: "snap-huge",
+          spaceId,
+          documentId: docHuge,
+          markdownContent: "h".repeat(300),
+          extractedWith: "defuddle",
+          contentHash: "hash-huge-2",
+          syncSeq: 3,
+          syncXid: 2,
+          capturedAt: "2026-12-01T00:01:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+    });
+    expect(store.getSnapshotCacheStats().totalBytes).toBe(300);
+    expect(store.getSnapshotCacheStats().autoCachePaused).toBe(true);
+
+    store.applyDelta({
+      cursorXid: 3,
+      cursorSeq: 6,
+      nextCursor: { xid: 3, seq: 6 },
+      hasMore: false,
+      documents: [
+        {
+          id: docHuge,
+          spaceId,
+          kind: "web",
+          title: "Oversized Unread",
+          author: null,
+          canonicalUrl: "https://example.com/huge-unread",
+          readingStatus: "inbox",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 4,
+          syncXid: 3,
+          updatedAt: "2026-12-01T00:02:00.000Z",
+          deletedAt: "2026-12-01T00:02:00.000Z",
+        },
+        {
+          id: docFresh,
+          spaceId,
+          kind: "web",
+          title: "Fresh After Tombstone",
+          author: null,
+          canonicalUrl: "https://example.com/fresh-after-tombstone",
+          readingStatus: "inbox",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 5,
+          syncXid: 3,
+          updatedAt: "2026-12-01T00:02:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      snapshots: [
+        {
+          id: "snap-fresh",
+          spaceId,
+          documentId: docFresh,
+          markdownContent: "f".repeat(100),
+          extractedWith: "defuddle",
+          contentHash: "hash-fresh",
+          syncSeq: 6,
+          syncXid: 3,
+          capturedAt: "2026-12-01T00:02:00.000Z",
+          deletedAt: null,
+        },
+        {
+          id: "snap-huge",
+          spaceId,
+          documentId: docHuge,
+          markdownContent: "",
+          extractedWith: "defuddle",
+          contentHash: "hash-huge-deleted",
+          syncSeq: 5,
+          syncXid: 3,
+          capturedAt: "2026-12-01T00:02:00.000Z",
+          deletedAt: "2026-12-01T00:02:00.000Z",
+        },
+      ],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+    });
+
+    expect(store.getDocumentDownloadState(docFresh)).toBe("downloaded");
+    expect(store.getSnapshotCacheStats().totalBytes).toBe(100);
+    expect(store.getSnapshotCacheStats().autoCachePaused).toBe(false);
+    store.close();
+  });
 });
