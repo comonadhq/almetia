@@ -110,6 +110,17 @@ describe("tooling/ci-affected", () => {
     expect(cjsRes.unitFiles).toContain(
       "apps/mobile/plugins/with-almetia-share-extension.test.ts",
     );
+
+    const mobileSyncRes = selectAffectedTests({
+      eventName: "pull_request",
+      changedFiles: ["apps/mobile/src/lib/mobile-sync.ts"],
+      ...graph,
+      config,
+    });
+    expect(mobileSyncRes.ok).toBe(true);
+    expect(mobileSyncRes.unitFiles).toContain(
+      "apps/mobile/src/lib/mobile.test.ts",
+    );
   });
 
   test("[control:ci-affected-guard] fails safe when a changed source file selects zero tests, allows docs-only changes, and documents local loop in AGENTS.md", () => {

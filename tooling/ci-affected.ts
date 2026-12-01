@@ -380,16 +380,25 @@ export function buildReverseImportGraph(rootDir: string = ROOT): {
 
   const knownFiles = new Set(allCodeFiles);
   const reverse = new Map<string, Set<string>>();
-  const transpiler = new Bun.Transpiler({ loader: "tsx" });
+  const transpilers = {
+    ts: new Bun.Transpiler({ loader: "ts" }),
+    tsx: new Bun.Transpiler({ loader: "tsx" }),
+    js: new Bun.Transpiler({ loader: "js" }),
+    jsx: new Bun.Transpiler({ loader: "jsx" }),
+  };
 
   for (const fileRel of allCodeFiles) {
     const source = readFileSync(join(rootDir, fileRel), "utf8");
-    let imports: readonly { readonly path: string }[];
-    try {
-      imports = transpiler.scanImports(source);
-    } catch {
-      continue;
-    }
+    const transpiler = fileRel.endsWith(".tsx")
+      ? transpilers.tsx
+      : fileRel.endsWith(".jsx")
+        ? transpilers.jsx
+        : fileRel.endsWith(".js") ||
+            fileRel.endsWith(".mjs") ||
+            fileRel.endsWith(".cjs")
+          ? transpilers.js
+          : transpilers.ts;
+    const imports = transpiler.scanImports(source);
     for (const entry of imports) {
       const target = resolveImportTarget(
         fileRel,
