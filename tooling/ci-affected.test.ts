@@ -180,7 +180,20 @@ describe("tooling/ci-affected", () => {
       expect(mobileExtRes.unitFiles).toContain(
         "apps/mobile/plugins/with-almetia-share-extension.test.ts",
       );
+      expect(mobileExtRes.dbFiles).toContain(
+        "tooling/e2e/pilot-m3/share-flow.test.ts",
+      );
     }
+
+    const tokensCssRes = selectAffectedTests({
+      eventName: "pull_request",
+      changedFiles: ["packages/ui/src/styles/tokens.css"],
+      ...graph,
+      config,
+    });
+    expect(tokensCssRes.ok).toBe(true);
+    expect(tokensCssRes.dbFiles).toContain("tooling/ui-tokens.test.ts");
+    expect(tokensCssRes.uiFiles).toEqual(graph.allUiFiles);
   });
 
   test("[control:ci-affected-guard] fails safe when a changed source file selects zero tests, allows docs-only changes, and documents local loop in AGENTS.md", () => {
@@ -203,7 +216,7 @@ describe("tooling/ci-affected", () => {
 
     const docsOnly = selectAffectedTests({
       eventName: "pull_request",
-      changedFiles: ["docs/ci/baseline.md"],
+      changedFiles: ["README.md"],
       ...graph,
       config,
     });
