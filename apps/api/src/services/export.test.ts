@@ -620,6 +620,10 @@ describe("B17 export, restore, and interactive Space deletion", () => {
     expect(deleteAResp.status).toBe(200);
     const deletedA = SpaceDeleteResultSchema.parse(await deleteAResp.json());
     expect(deletedA.deletionPath).toBe("rpc");
+    const [authUserAAfterRpc] = await spaceDb.client<{ count: string }[]>`
+      select count(*)::text as count from auth.users where id = ${USER_A}
+    `;
+    expect(Number(authUserAAfterRpc?.count ?? "1")).toBe(0);
 
     const restoreResp = await app.request("/v1/export/restore", {
       method: "POST",
@@ -940,5 +944,27 @@ describe("B17 export, restore, and interactive Space deletion", () => {
       .from(spaces)
       .where(eq(spaces.id, spaceCId));
     expect(spaceCRows).toHaveLength(1);
+
+    // Production guard: missing Auth Admin config aborts 503 before deleting Space C
+    const strictApp = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/b17-strict", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+      spaceDelete: { requireAuthAdmin: true },
+    });
+    const missingAuthAdminResp = await strictApp.request("/v1/space", {
+      method: "DELETE",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwtC}`,
+      },
+      body: JSON.stringify({ confirmation: SPACE_DELETE_CONFIRMATION }),
+    });
+    expect(missingAuthAdminResp.status).toBe(503);
+    const spaceCAfterGuard = await spaceDb.db
+      .select({ id: spaces.id })
+      .from(spaces)
+      .where(eq(spaces.id, spaceCId));
+    expect(spaceCAfterGuard).toHaveLength(1);
   });
 });

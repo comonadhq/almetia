@@ -53,6 +53,7 @@ const app = createApiApp({
   spaceDelete: {
     supabaseUrl,
     supabaseServiceRoleKey,
+    requireAuthAdmin: process.env.NODE_ENV === "production",
   },
 });
 

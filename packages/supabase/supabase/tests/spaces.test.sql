@@ -1669,11 +1669,12 @@ select throws_ok(
 
 reset role;
 
--- Assert 0 leftover rows for Space D across all 20 Space-linked tables + spaces + users
+-- Assert 0 leftover rows for Space D across auth.users, public.users, public.spaces, and all 20 Space-linked tables
 select is(
   (
     select
-      (select count(*) from public.users where id = s.d_user)
+      (select count(*) from auth.users where id = s.d_user)
+      + (select count(*) from public.users where id = s.d_user)
       + (select count(*) from public.spaces where id = s.d_space)
       + (select count(*) from public.sources where space_id = s.d_space)
       + (select count(*) from public.documents where space_id = s.d_space)
@@ -1698,7 +1699,7 @@ select is(
     from _b17_spaces s
   )::integer,
   0,
-  'public.delete_space_account() leaves 0 rows for Space D across all 20 Space tables, spaces, and users'
+  'public.delete_space_account() leaves 0 rows for Space D across auth.users, public.users, spaces, and all 20 Space tables'
 );
 
 -- Delete User F via auth.users cascade (Auth Admin deleteUser path)
@@ -1768,8 +1769,8 @@ select is(
       + (select count(*) from private.space_inbox_slugs where space_id = s.e_space)
     from _b17_spaces s
   )::integer,
-  23,
-  'sibling Space E preserves all 23 rows across auth.users, users, spaces, and all 20 Space tables'
+  24,
+  'sibling Space E preserves all 24 rows across auth.users, users, spaces, and all 20 Space tables (including 2 inbox slugs)'
 );
 
 -- Verify dynamically that every space_id table in public and private was covered (zero untracked space tables)

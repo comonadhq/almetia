@@ -64,6 +64,7 @@ export type CancelStripeSubscriptionFn = (input: {
 export interface SpaceDeleteDeps {
   readonly supabaseUrl?: string | undefined;
   readonly supabaseServiceRoleKey?: string | undefined;
+  readonly requireAuthAdmin?: boolean | undefined;
   readonly fetchFn?: FetchLike | undefined;
   readonly cancelStripeSubscription?: CancelStripeSubscriptionFn | undefined;
 }
@@ -1866,6 +1867,22 @@ export async function deleteOwnerSpace(
     return { kind: "not_found", message: "Space not found" };
   }
 
+  const supabaseUrl = deps?.supabaseUrl?.trim();
+  const serviceRoleKey = deps?.supabaseServiceRoleKey?.trim();
+  const hasAuthAdmin =
+    supabaseUrl !== undefined &&
+    supabaseUrl.length > 0 &&
+    serviceRoleKey !== undefined &&
+    serviceRoleKey.length > 0;
+
+  if (!hasAuthAdmin && deps?.requireAuthAdmin === true) {
+    return {
+      kind: "upstream_error",
+      status: 503,
+      message: "Account deletion requires Supabase Auth Admin configuration",
+    };
+  }
+
   let stripeCancelled = false;
   if (deps?.cancelStripeSubscription !== undefined) {
     let cancelResult: CancelStripeSubscriptionResult;
@@ -1891,8 +1908,6 @@ export async function deleteOwnerSpace(
     stripeCancelled = cancelResult.cancelled;
   }
 
-  const supabaseUrl = deps?.supabaseUrl?.trim();
-  const serviceRoleKey = deps?.supabaseServiceRoleKey?.trim();
   if (
     supabaseUrl !== undefined &&
     supabaseUrl.length > 0 &&

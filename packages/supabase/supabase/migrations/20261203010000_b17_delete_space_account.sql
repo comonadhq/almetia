@@ -27,6 +27,7 @@ begin
     raise exception 'Space not found' using errcode = 'P0002';
   end if;
 
+  delete from auth.users au where au.id = caller_id;
   delete from public.users u where u.id = caller_id;
 
   return query select caller_id, target_space_id, now_ts;
