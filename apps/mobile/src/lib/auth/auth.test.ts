@@ -223,6 +223,8 @@ describe("@almetia/mobile auth storage and callback helpers", () => {
       projects: 0,
       projectItems: 0,
       captureEvents: 0,
+      learningEnrolments: 0,
+      reviewEvents: 0,
       syncMeta: 0,
       syncOutbox: 0,
     });
@@ -349,6 +351,8 @@ describe("@almetia/mobile auth storage and callback helpers", () => {
       projects: 0,
       projectItems: 0,
       captureEvents: 0,
+      learningEnrolments: 0,
+      reviewEvents: 0,
       syncMeta: 0,
       syncOutbox: 0,
     });
@@ -425,6 +429,8 @@ describe("@almetia/mobile auth storage and callback helpers", () => {
       projects: 0,
       projectItems: 0,
       captureEvents: 0,
+      learningEnrolments: 0,
+      reviewEvents: 0,
       syncMeta: 0,
       syncOutbox: 0,
     });
@@ -537,6 +543,8 @@ describe("@almetia/mobile auth storage and callback helpers", () => {
       projects: 0,
       projectItems: 0,
       captureEvents: 0,
+      learningEnrolments: 0,
+      reviewEvents: 0,
       syncMeta: 0,
       syncOutbox: 0,
     });

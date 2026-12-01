@@ -539,7 +539,7 @@ describe("B07 portal M2 regression guards", () => {
   test("Today displays the true totalDue count when more than 5 Recall Cards are due", async () => {
     const previewCards = Array.from({ length: 5 }, (_, idx) => ({
       id: `50000000-0000-4000-8000-${String(idx + 1).padStart(12, "0")}`,
-      mode: "passive_resurface" as const,
+      mode: "cloze" as const,
       front: `Due card ${String(idx + 1)}`,
       back: null,
       dueAt: "2026-11-30T09:00:00.000Z",

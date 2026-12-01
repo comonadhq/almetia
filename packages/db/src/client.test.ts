@@ -7,7 +7,7 @@ import {
   projectItems,
   projects,
   recallCards,
-  reviewLogs,
+  reviewEvents,
   spaces,
 } from "./schema/index.generated";
 
@@ -169,11 +169,11 @@ describe("withSpaceTransaction", () => {
     expect(updated.syncSeq).toBeGreaterThan(inserted.syncSeq);
   });
 
-  test("enforces unique (space_id, client_event_id) on reviewLogs via derived schema", async () => {
+  test("enforces unique (space_id, client_event_id) on reviewEvents via derived schema", async () => {
     const eventId = "cccc1111-1111-4111-8111-111111111111";
     const clientReviewedAt = new Date("2026-11-29T12:00:00.000Z");
 
-    const cardId = await withSpaceTransaction(
+    const seeded = await withSpaceTransaction(
       spaceDb,
       { userId: USER_A, role: "authenticated" },
       async (tx) => {
@@ -206,30 +206,33 @@ describe("withSpaceTransaction", () => {
           .values({
             spaceId: spaceAId,
             highlightId: hl.id,
-            mode: "passive_resurface",
+            mode: "cloze",
             front: "Review Event Id Highlight",
           })
           .returning({ id: recallCards.id });
         if (card === undefined) throw new Error("Expected recall card row");
 
-        const [log] = await tx
-          .insert(reviewLogs)
+        const [event] = await tx
+          .insert(reviewEvents)
           .values({
             spaceId: spaceAId,
+            highlightId: hl.id,
             cardId: card.id,
+            mode: "recall",
             clientEventId: eventId,
             rating: 3,
+            reviewedAt: clientReviewedAt,
             clientReviewedAt,
           })
           .returning({
-            clientEventId: reviewLogs.clientEventId,
-            clientReviewedAt: reviewLogs.clientReviewedAt,
+            clientEventId: reviewEvents.clientEventId,
+            clientReviewedAt: reviewEvents.clientReviewedAt,
           });
-        expect(log?.clientEventId).toBe(eventId);
-        expect(log?.clientReviewedAt?.toISOString()).toBe(
+        expect(event?.clientEventId).toBe(eventId);
+        expect(event?.clientReviewedAt?.toISOString()).toBe(
           clientReviewedAt.toISOString(),
         );
-        return card.id;
+        return { cardId: card.id, highlightId: hl.id };
       },
     );
 
@@ -238,11 +241,15 @@ describe("withSpaceTransaction", () => {
         spaceDb,
         { userId: USER_A, role: "authenticated" },
         async (tx) => {
-          await tx.insert(reviewLogs).values({
+          await tx.insert(reviewEvents).values({
             spaceId: spaceAId,
-            cardId,
+            highlightId: seeded.highlightId,
+            cardId: seeded.cardId,
+            mode: "recall",
             clientEventId: eventId,
             rating: 4,
+            reviewedAt: clientReviewedAt,
+            clientReviewedAt,
           });
         },
       ),

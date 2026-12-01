@@ -89,6 +89,21 @@ export function fromSubjectColumns(
   return { ok: true, value: first };
 }
 
+export function toLearningSubjectColumns(
+  subject: LearningSubject,
+): LearningSubjectColumns {
+  switch (subject.kind) {
+    case "highlight":
+      return { highlightId: subject.highlightId, noteId: null };
+    case "note":
+      return { highlightId: null, noteId: subject.noteId };
+    default: {
+      const exhaustive: never = subject;
+      return exhaustive;
+    }
+  }
+}
+
 export function fromLearningSubjectColumns(
   columns: LearningSubjectColumns,
 ): Result<LearningSubject, SubjectColumnsError> {

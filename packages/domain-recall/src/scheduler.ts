@@ -1,4 +1,9 @@
-import type { BrainState, RecallMode, ReviewRating } from "@almetia/schemas";
+import type {
+  BrainState,
+  RecallMode,
+  ReviewRating,
+  TriageState,
+} from "@almetia/schemas";
 import {
   type Card,
   fsrs,
@@ -8,22 +13,14 @@ import {
   State,
 } from "ts-fsrs";
 
-export const PASSIVE_FSRS_PARAMETERS = generatorParameters({
-  request_retention: 0.82,
-  maximum_interval: 3650,
-  enable_fuzz: true,
-  enable_short_term: false,
-});
-
 export const ACTIVE_FSRS_PARAMETERS = generatorParameters({
   request_retention: 0.9,
   maximum_interval: 3650,
-  enable_fuzz: true,
+  enable_fuzz: false,
   enable_short_term: true,
 });
 
-const passiveScheduler = fsrs(PASSIVE_FSRS_PARAMETERS);
-const activeScheduler = fsrs(ACTIVE_FSRS_PARAMETERS);
+export const activeScheduler = fsrs(ACTIVE_FSRS_PARAMETERS);
 
 export interface RecallCardState {
   readonly id: string;
@@ -139,7 +136,7 @@ export function clampReviewedAt(
   };
 }
 
-function toFsrsState(value: number): State {
+export function toFsrsState(value: number): State {
   switch (value) {
     case 0:
       return State.New;
@@ -154,7 +151,7 @@ function toFsrsState(value: number): State {
   }
 }
 
-function toFsrsGrade(rating: ReviewRating): Grade {
+export function toFsrsGrade(rating: ReviewRating): Grade {
   switch (rating) {
     case 1:
       return Rating.Again;
@@ -167,7 +164,7 @@ function toFsrsGrade(rating: ReviewRating): Grade {
   }
 }
 
-function toFsrsCard(card: RecallCardState): Card {
+export function toFsrsCard(card: RecallCardState): Card {
   const base: Card = {
     due: card.dueAt,
     stability: card.stability,
@@ -185,29 +182,14 @@ function toFsrsCard(card: RecallCardState): Card {
   return base;
 }
 
-export function canEnrollDocumentForRecall(brainStatus: BrainState): boolean {
-  return brainStatus === "evergreen";
-}
-
 export function scheduleRecallCard(
   card: RecallCardState,
   rating: ReviewRating,
-  now: Date = new Date(),
-  options?: { readonly disableFuzz?: boolean },
+  now: Date,
 ): ScheduledRecallResult {
-  const scheduler = options?.disableFuzz
-    ? fsrs(
-        card.mode === "passive_resurface"
-          ? { ...PASSIVE_FSRS_PARAMETERS, enable_fuzz: false }
-          : { ...ACTIVE_FSRS_PARAMETERS, enable_fuzz: false },
-      )
-    : card.mode === "passive_resurface"
-      ? passiveScheduler
-      : activeScheduler;
-
   const fsrsCard = toFsrsCard(card);
   const grade = toFsrsGrade(rating);
-  const record = scheduler.next(fsrsCard, now, grade);
+  const record = activeScheduler.next(fsrsCard, now, grade);
 
   const nextCard: RecallCardState = {
     id: card.id,
@@ -235,37 +217,53 @@ export function scheduleRecallCard(
   };
 }
 
+export function isUnreadNoneDocument(
+  readingStatus: TriageState | string | null | undefined,
+  brainStatus: BrainState | string | null | undefined,
+): boolean {
+  return (
+    brainStatus === "none" &&
+    readingStatus !== null &&
+    readingStatus !== undefined &&
+    readingStatus !== "archived"
+  );
+}
+
 export interface DailyQueueCandidate {
   readonly card: RecallCardState;
-  readonly documentBrainStatus?: BrainState | null;
+  readonly enrolled?: boolean;
+  readonly pausedByProject?: boolean;
+  readonly documentReadingStatus?: TriageState | string | null;
+  readonly documentBrainStatus?: BrainState | string | null;
 }
 
 export function selectDailyQueue<T extends DailyQueueCandidate>(
   candidates: readonly T[],
-  options: { readonly now?: Date; readonly limit?: number } = {},
+  options: { readonly now: Date; readonly limit?: number },
 ): T[] {
-  const now = options.now ?? new Date();
   const limit = options.limit ?? 15;
-  const nowMs = now.getTime();
+  const nowMs = options.now.getTime();
 
-  const eligible = candidates.filter((item) => {
-    if (item.card.muted) return false;
-    if (item.card.dueAt.getTime() > nowMs) return false;
+  const eligible = candidates.filter((entry) => {
+    if (entry.card.muted) return false;
+    if (entry.enrolled === false) return false;
+    if (entry.pausedByProject === true) return false;
     if (
-      item.documentBrainStatus !== undefined &&
-      item.documentBrainStatus !== null &&
-      !canEnrollDocumentForRecall(item.documentBrainStatus)
+      isUnreadNoneDocument(
+        entry.documentReadingStatus,
+        entry.documentBrainStatus,
+      )
     ) {
       return false;
     }
+    if (entry.card.dueAt.getTime() > nowMs) return false;
     return true;
   });
 
   eligible.sort((a, b) => {
-    const aActive = a.card.mode !== "passive_resurface" ? 0 : 1;
-    const bActive = b.card.mode !== "passive_resurface" ? 0 : 1;
-    if (aActive !== bActive) return aActive - bActive;
-    return a.card.dueAt.getTime() - b.card.dueAt.getTime();
+    const dueDelta = a.card.dueAt.getTime() - b.card.dueAt.getTime();
+    if (dueDelta !== 0) return dueDelta;
+    return a.card.id < b.card.id ? -1 : a.card.id > b.card.id ? 1 : 0;
   });
 
   return eligible.slice(0, Math.max(0, limit));

@@ -5,6 +5,7 @@ import {
   captureEvents,
   documents,
   highlights,
+  learningEnrolments,
   notes,
   projects,
   recallCards,
@@ -1018,7 +1019,7 @@ describe("pilot-m3 B11 sync.push and capture_events pull end-to-end journey", ()
           .values({
             spaceId: spaceAId,
             highlightId: hl.id,
-            mode: "passive_resurface",
+            mode: "cloze",
             front: "SQLite review prompt",
             dueAt: new Date("2026-11-30T10:00:00.000Z"),
             reps: 0,
@@ -1028,6 +1029,11 @@ describe("pilot-m3 B11 sync.push and capture_events pull end-to-end journey", ()
         if (card === undefined) {
           throw new Error("Expected seeded recall card");
         }
+        await tx.insert(learningEnrolments).values({
+          spaceId: spaceAId,
+          highlightId: hl.id,
+          status: "active",
+        });
         return { docId: doc.id, proj, cardId: card.id };
       },
     );
@@ -1258,6 +1264,8 @@ describe("pilot-m3 B11 sync.push and capture_events pull end-to-end journey", ()
       projects: 0,
       projectItems: 0,
       captureEvents: 0,
+      learningEnrolments: 0,
+      reviewEvents: 0,
       syncMeta: 0,
       syncOutbox: 0,
     });

@@ -118,5 +118,6 @@ export * from "./highlights";
 export * from "./projects";
 export * from "./reader-text";
 export * from "./result";
+export * from "./review";
 export * from "./subjects";
 export * from "./sync";

@@ -138,7 +138,7 @@ describe("Almetia M1 End-to-End Journey", () => {
       recallCardsCreated: number;
     };
     expect(rw1Body.highlightsCreated).toBe(1);
-    expect(rw1Body.recallCardsCreated).toBe(1);
+    expect(rw1Body.recallCardsCreated).toBe(0);
 
     const rw2 = await apiApp.request("/v1/ingestion/readwise", {
       method: "POST",
@@ -275,10 +275,27 @@ describe("Almetia M1 End-to-End Journey", () => {
       }),
     });
     expect(hlResp.status).toBe(200);
-    expect(
-      ((await hlResp.json()) as { recallCardCreated: boolean })
-        .recallCardCreated,
-    ).toBe(true);
+    const hlCreated = (await hlResp.json()) as {
+      highlight: { id: string };
+      recallCardCreated: boolean;
+    };
+    expect(hlCreated.recallCardCreated).toBe(false);
+
+    const cardResp = await apiApp.request("/v1/recall/cards", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        subject: { kind: "highlight", highlightId: hlCreated.highlight.id },
+        mode: "cloze",
+        front:
+          "Keeping an inbox separate from {{c1::evergreen knowledge}} preserves focus during daily review.",
+        back: "evergreen knowledge",
+      }),
+    });
+    expect(cardResp.status).toBe(200);
 
     // 4. Complete a daily FSRS recall review
     const dailyResp = await apiApp.request("/v1/recall/daily", {
@@ -287,7 +304,7 @@ describe("Almetia M1 End-to-End Journey", () => {
     expect(dailyResp.status).toBe(200);
     const dailyCards = ((await dailyResp.json()) as { cards: { id: string }[] })
       .cards;
-    expect(dailyCards.length).toBe(3);
+    expect(dailyCards.length).toBe(1);
 
     const reviewEventId = "aa222222-2222-4222-8222-222222222222";
     const reviewedAt = new Date().toISOString();

@@ -15,7 +15,14 @@ const OutboxPayloadSummarySchema = z.object({
   documentId: z.string().min(1).optional(),
   projectId: z.string().min(1).optional(),
   id: z.string().min(1).optional(),
+  status: z.string().min(1).optional(),
   readingProgress: z.number().optional(),
+  event: z
+    .object({
+      mode: z.string().min(1).optional(),
+      cardId: z.string().min(1).optional(),
+    })
+    .optional(),
 });
 
 export interface FailedOutboxEntry {
@@ -171,6 +178,42 @@ export function formatFailedOutboxEntry(item: OutboxItem): FailedOutboxEntry {
         kind: item.kind,
         label: "Evergreen Note",
         detail: payload.title ?? payload.slug ?? null,
+        reason,
+        createdAt: item.created_at,
+      };
+    case "learning.enrolment.set":
+      return {
+        id: item.id,
+        kind: item.kind,
+        label: "Learning enrolment",
+        detail: payload.status ?? null,
+        reason,
+        createdAt: item.created_at,
+      };
+    case "learning.enrolment.bulk_pause":
+      return {
+        id: item.id,
+        kind: item.kind,
+        label: "Bulk Project learning pause",
+        detail: payload.projectId ?? null,
+        reason,
+        createdAt: item.created_at,
+      };
+    case "project.learning_pause.set":
+      return {
+        id: item.id,
+        kind: item.kind,
+        label: "Project learning pause",
+        detail: payload.projectId ?? null,
+        reason,
+        createdAt: item.created_at,
+      };
+    case "review.event.record":
+      return {
+        id: item.id,
+        kind: item.kind,
+        label: "Review event",
+        detail: payload.event?.cardId ?? payload.event?.mode ?? null,
         reason,
         createdAt: item.created_at,
       };

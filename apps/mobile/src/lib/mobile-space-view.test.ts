@@ -108,6 +108,20 @@ async function createPopulatedSpaceAStore(dbPath = ":memory:") {
       },
     ],
     notes: [],
+    learningEnrolments: [
+      {
+        id: "enr-space-a",
+        spaceId: "space-a",
+        highlightId: "hl-space-a",
+        noteId: null,
+        status: "active",
+        enrolledAt: "2026-11-30T00:00:02.000Z",
+        syncSeq: 3,
+        syncXid: 40,
+        updatedAt: "2026-11-30T00:00:02.000Z",
+        deletedAt: null,
+      },
+    ],
   });
   store.enqueueOutbox(
     "failed-a-1",
@@ -755,6 +769,20 @@ describe("@almetia/mobile Library and Daily Recall Space isolation", () => {
           },
         ],
         notes: [],
+        learningEnrolments: [
+          {
+            id: "enr-space-b",
+            spaceId: "space-b",
+            highlightId: "hl-space-b",
+            noteId: null,
+            status: "active",
+            enrolledAt: "2026-11-30T02:00:02.000Z",
+            syncSeq: 3,
+            syncXid: 60,
+            updatedAt: "2026-11-30T02:00:02.000Z",
+            deletedAt: null,
+          },
+        ],
       };
 
       const staleRefreshA = await refreshLibraryView({

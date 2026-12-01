@@ -1,9 +1,9 @@
 begin;
 
-select plan(124);
+select plan(146);
 
 -- [control:pgtap-space-isolation] [criterion:RLS-1]
--- 1. All 16 public tables enforce FORCE ROW LEVEL SECURITY.
+-- 1. All 17 public tables enforce FORCE ROW LEVEL SECURITY.
 select is(
   (
     select count(*)::integer
@@ -13,15 +13,15 @@ select is(
       and c.relkind = 'r'
       and c.relname in (
         'users', 'spaces', 'sources', 'documents', 'document_snapshots',
-        'notes', 'tags', 'highlights', 'recall_cards', 'review_logs',
-        'knowledge_links', 'chunks', 'projects', 'project_items', 'capture_events',
-        'sync_ops'
+        'notes', 'tags', 'highlights', 'recall_cards', 'learning_enrolments',
+        'review_events', 'knowledge_links', 'chunks', 'projects', 'project_items',
+        'capture_events', 'sync_ops'
       )
       and c.relrowsecurity = true
       and c.relforcerowsecurity = true
   ),
-  16,
-  'all 16 public tables enable and force RLS'
+  17,
+  'all 17 public tables enable and force RLS'
 );
 
 -- 2. Private credential tables grant zero privileges to anon and authenticated.
@@ -195,9 +195,11 @@ begin
   insert into public.highlights (id, space_id, document_id, text, content_hash)
     values (hl_id, alice_space, doc_id, 'Tell me, Muse, of the man of many turns', 'hash-hl-1');
   insert into public.recall_cards (id, space_id, highlight_id, mode, front)
-    values (card_id, alice_space, hl_id, 'passive_resurface', 'Tell me, Muse');
-  insert into public.review_logs (space_id, card_id, client_event_id, rating, client_reviewed_at)
-    values (alice_space, card_id, 'aaaaaaaa-0006-4000-8000-000000000006', 3, '2026-11-29T12:00:00Z');
+    values (card_id, alice_space, hl_id, 'cloze', 'Tell me, {{c1::Muse}}');
+  insert into public.learning_enrolments (id, space_id, highlight_id, status)
+    values ('aaaaaaaa-0009-4000-8000-000000000009', alice_space, hl_id, 'active');
+  insert into public.review_events (space_id, client_event_id, mode, highlight_id, card_id, rating, reviewed_at, client_reviewed_at)
+    values (alice_space, 'aaaaaaaa-0006-4000-8000-000000000006', 'recall', hl_id, card_id, 3, '2026-11-29T12:00:00Z', '2026-11-29T12:00:00Z');
   insert into public.knowledge_links (space_id, from_type, from_id, to_type, to_id, relation)
     values (alice_space, 'note', note_id, 'highlight', hl_id, 'backlink');
   insert into public.chunks (space_id, document_id, highlight_id, content)
@@ -221,7 +223,8 @@ select is((select count(*)::integer from public.notes), 1, 'Alice reads her 1 No
 select is((select count(*)::integer from public.tags), 1, 'Alice reads her 1 Tag');
 select is((select count(*)::integer from public.highlights), 1, 'Alice reads her 1 Highlight');
 select is((select count(*)::integer from public.recall_cards), 1, 'Alice reads her 1 Recall Card');
-select is((select count(*)::integer from public.review_logs), 1, 'Alice reads her 1 Review Log');
+select is((select count(*)::integer from public.learning_enrolments), 1, 'Alice reads her 1 Learning Enrolment');
+select is((select count(*)::integer from public.review_events), 1, 'Alice reads her 1 Review Event');
 select is((select count(*)::integer from public.knowledge_links), 1, 'Alice reads her 1 Knowledge Link');
 select is((select count(*)::integer from public.chunks), 1, 'Alice reads her 1 Chunk');
 select is((select count(*)::integer from public.projects), 1, 'Alice reads her 1 Project');
@@ -237,7 +240,7 @@ select
   (select id from public.spaces where owner_id = '22222222-2222-4222-8222-222222222222') as bob_space;
 grant select on table _probe_ids to authenticated;
 
--- Switch to Bob: Bob reads 0 rows owned by Alice across all 11 tenant tables.
+-- Switch to Bob: Bob reads 0 rows owned by Alice across all tenant tables.
 select set_config('request.jwt.claim.sub', '22222222-2222-4222-8222-222222222222', true);
 select set_config('request.jwt.claims', '{"sub":"22222222-2222-4222-8222-222222222222","role":"authenticated"}', true);
 set local role authenticated;
@@ -250,7 +253,8 @@ select is((select count(*)::integer from public.notes), 0, 'Bob reads 0 Alice no
 select is((select count(*)::integer from public.tags), 0, 'Bob reads 0 Alice tags');
 select is((select count(*)::integer from public.highlights), 0, 'Bob reads 0 Alice highlights');
 select is((select count(*)::integer from public.recall_cards), 0, 'Bob reads 0 Alice recall_cards');
-select is((select count(*)::integer from public.review_logs), 0, 'Bob reads 0 Alice review_logs');
+select is((select count(*)::integer from public.learning_enrolments), 0, 'Bob reads 0 Alice learning_enrolments');
+select is((select count(*)::integer from public.review_events), 0, 'Bob reads 0 Alice review_events');
 select is((select count(*)::integer from public.knowledge_links), 0, 'Bob reads 0 Alice knowledge_links');
 select is((select count(*)::integer from public.chunks), 0, 'Bob reads 0 Alice chunks');
 select is((select count(*)::integer from public.projects), 0, 'Bob reads 0 Alice projects');
@@ -285,6 +289,20 @@ select throws_ok(
   '42501',
   null,
   'Bob INSERT into Alice sync_ops fails RLS WITH CHECK'
+);
+
+select throws_ok(
+  $$insert into public.learning_enrolments (space_id, highlight_id, status) values ((select alice_space from _probe_ids), 'aaaaaaaa-0004-4000-8000-000000000004', 'active')$$,
+  '42501',
+  null,
+  'Bob INSERT into Alice learning_enrolments fails RLS WITH CHECK'
+);
+
+select throws_ok(
+  $$insert into public.review_events (space_id, client_event_id, mode, highlight_id, reviewed_at) values ((select alice_space from _probe_ids), 'bbbbbbbb-0006-4000-8000-000000000001', 'rediscover', 'aaaaaaaa-0004-4000-8000-000000000004', now())$$,
+  '42501',
+  null,
+  'Bob INSERT into Alice review_events fails RLS WITH CHECK'
 );
 
 -- Bob UPDATE / DELETE targeting Alice's Document affects 0 rows.
@@ -354,6 +372,8 @@ select is((select count(*)::integer from public.spaces), 0, 'empty claims read 0
 select is((select count(*)::integer from public.documents), 0, 'empty claims read 0 documents');
 select is((select count(*)::integer from public.highlights), 0, 'empty claims read 0 highlights');
 select is((select count(*)::integer from public.recall_cards), 0, 'empty claims read 0 recall_cards');
+select is((select count(*)::integer from public.learning_enrolments), 0, 'empty claims read 0 learning_enrolments');
+select is((select count(*)::integer from public.review_events), 0, 'empty claims read 0 review_events');
 select is((select count(*)::integer from public.chunks), 0, 'empty claims read 0 chunks');
 select is((select count(*)::integer from public.projects), 0, 'empty claims read 0 projects');
 select is((select count(*)::integer from public.project_items), 0, 'empty claims read 0 project_items');
@@ -438,15 +458,16 @@ select is(
         'tags_space_sync_xid_idx',
         'highlights_space_sync_xid_idx',
         'recall_cards_space_sync_xid_idx',
-        'review_logs_space_sync_xid_idx',
+        'learning_enrolments_space_sync_xid_idx',
+        'review_events_space_sync_xid_idx',
         'knowledge_links_space_sync_xid_idx',
         'projects_space_sync_xid_idx',
         'project_items_space_sync_xid_idx',
         'capture_events_space_sync_xid_idx'
       )
   ),
-  12,
-  'all 12 synced tables carry composite (space_id, sync_xid, sync_seq) indexes'
+  13,
+  'all 13 synced tables carry composite (space_id, sync_xid, sync_seq) indexes'
 );
 
 select ok(
@@ -457,13 +478,18 @@ select ok(
   and (select sync_xid = pg_current_xact_id()::text::bigint from public.tags where slug = 'classics')
   and (select sync_xid = pg_current_xact_id()::text::bigint from public.highlights where id = 'aaaaaaaa-0004-4000-8000-000000000004')
   and (select sync_xid = pg_current_xact_id()::text::bigint from public.recall_cards where id = 'aaaaaaaa-0005-4000-8000-000000000005')
-  and (select sync_xid = pg_current_xact_id()::text::bigint from public.review_logs where card_id = 'aaaaaaaa-0005-4000-8000-000000000005')
+  and (select sync_xid = pg_current_xact_id()::text::bigint from public.learning_enrolments where id = 'aaaaaaaa-0009-4000-8000-000000000009')
+  and (select sync_xid = pg_current_xact_id()::text::bigint from public.review_events where client_event_id = 'aaaaaaaa-0006-4000-8000-000000000006')
   and (select sync_xid = pg_current_xact_id()::text::bigint from public.knowledge_links where from_id = 'aaaaaaaa-0003-4000-8000-000000000003')
   and (select sync_xid = pg_current_xact_id()::text::bigint from public.projects where id = 'aaaaaaaa-0007-4000-8000-000000000007')
   and (select sync_xid = pg_current_xact_id()::text::bigint from public.project_items where id = 'aaaaaaaa-0008-4000-8000-000000000008')
   and (select sync_xid = pg_current_xact_id()::text::bigint from public.capture_events where idempotency_key = 'seed-key-1'),
-  'all 12 synced tables store writer transaction id on insert'
+  'all 13 synced tables store writer transaction id on insert'
 );
+
+alter table public.learning_enrolments disable trigger learning_enrolments_bump_sync_seq;
+update public.learning_enrolments set sync_xid = 1 where id = 'aaaaaaaa-0009-4000-8000-000000000009';
+alter table public.learning_enrolments enable trigger learning_enrolments_bump_sync_seq;
 
 alter table public.documents disable trigger documents_bump_sync_seq;
 update public.documents set sync_xid = 1 where id = 'aaaaaaaa-0002-4000-8000-000000000002';
@@ -524,18 +550,31 @@ select is(
   'project_items update bumps sync_xid to current transaction id'
 );
 
+update public.learning_enrolments set status = 'paused' where id = 'aaaaaaaa-0009-4000-8000-000000000009';
+select is(
+  (select sync_xid from public.learning_enrolments where id = 'aaaaaaaa-0009-4000-8000-000000000009'),
+  pg_current_xact_id()::text::bigint,
+  'learning_enrolments update bumps sync_xid to current transaction id'
+);
+update public.learning_enrolments set status = 'active' where id = 'aaaaaaaa-0009-4000-8000-000000000009';
+
+select ok(
+  (select learning_paused = false from public.projects where id = 'aaaaaaaa-0007-4000-8000-000000000007'),
+  'projects defaults learning_paused to false'
+);
+
 select throws_ok(
-  $$insert into public.review_logs (space_id, card_id, client_event_id, rating)
-    values ((select alice_space from _probe_ids), 'aaaaaaaa-0005-4000-8000-000000000005', 'aaaaaaaa-0006-4000-8000-000000000006', 4)$$,
+  $$insert into public.review_events (space_id, client_event_id, mode, highlight_id, card_id, rating, reviewed_at)
+    values ((select alice_space from _probe_ids), 'aaaaaaaa-0006-4000-8000-000000000006', 'recall', 'aaaaaaaa-0004-4000-8000-000000000004', 'aaaaaaaa-0005-4000-8000-000000000005', 4, now())$$,
   '23505',
   null,
-  'duplicate (space_id, client_event_id) on review_logs fails with unique_violation'
+  'duplicate (space_id, client_event_id) on review_events fails with unique_violation'
 );
 
 select lives_ok(
-  $$insert into public.review_logs (space_id, card_id, rating)
-    values ((select alice_space from _probe_ids), 'aaaaaaaa-0005-4000-8000-000000000005', 4)$$,
-  'review_logs accepts another review with default client_event_id'
+  $$insert into public.review_events (space_id, client_event_id, mode, highlight_id, card_id, rating, reviewed_at)
+    values ((select alice_space from _probe_ids), 'aaaaaaaa-0006-4000-8000-000000000007', 'recall', 'aaaaaaaa-0004-4000-8000-000000000004', 'aaaaaaaa-0005-4000-8000-000000000005', 4, now())$$,
+  'review_events accepts another recall event with a distinct client_event_id'
 );
 
 reset role;
@@ -552,12 +591,12 @@ select lives_ok(
     insert into public.highlights (id, space_id, document_id, text, content_hash)
       values ('bbbbbbbb-0004-4000-8000-000000000004', b_space, 'bbbbbbbb-0002-4000-8000-000000000002', 'Bob quote', 'bob-hash-1');
     insert into public.recall_cards (id, space_id, highlight_id, mode, front)
-      values ('bbbbbbbb-0005-4000-8000-000000000005', b_space, 'bbbbbbbb-0004-4000-8000-000000000004', 'passive_resurface', 'Bob quote');
-    insert into public.review_logs (space_id, card_id, client_event_id, rating)
-      values (b_space, 'bbbbbbbb-0005-4000-8000-000000000005', 'aaaaaaaa-0006-4000-8000-000000000006', 3);
+      values ('bbbbbbbb-0005-4000-8000-000000000005', b_space, 'bbbbbbbb-0004-4000-8000-000000000004', 'cloze', 'Bob {{c1::quote}}');
+    insert into public.review_events (space_id, client_event_id, mode, highlight_id, card_id, rating, reviewed_at)
+      values (b_space, 'aaaaaaaa-0006-4000-8000-000000000006', 'recall', 'bbbbbbbb-0004-4000-8000-000000000004', 'bbbbbbbb-0005-4000-8000-000000000005', 3, now());
   end $bob$;
   $$,
-  'another Space can reuse the same client_event_id on review_logs'
+  'another Space can reuse the same client_event_id on review_events'
 );
 
 select lives_ok(
@@ -934,6 +973,12 @@ select lives_ok(
       values (c_hl, c_space, c_doc, 'Carol Highlight', 'carol-hash-1');
     insert into public.notes (id, space_id, title, slug, body_markdown)
       values (c_note, c_space, 'Carol Note', 'carol-note', 'Carol body');
+    insert into public.recall_cards (id, space_id, highlight_id, mode, front)
+      values ('cccccccc-0005-4000-8000-000000000005', c_space, c_hl, 'cloze', 'Carol {{c1::Highlight}}');
+    insert into public.learning_enrolments (space_id, highlight_id, status)
+      values (c_space, c_hl, 'active');
+    insert into public.review_events (space_id, client_event_id, mode, highlight_id, card_id, rating, reviewed_at)
+      values (c_space, 'cccccccc-0006-4000-8000-000000000006', 'recall', c_hl, 'cccccccc-0005-4000-8000-000000000005', 3, now());
     insert into public.capture_events (
       space_id, provider, idempotency_key, payload_digest, payload,
       destination_project_id, result_document_id, result_highlight_id, result_note_id
@@ -993,6 +1038,131 @@ select lives_ok(
   $$insert into public.sync_ops (space_id, client_op_id, op_kind, payload_hash, status)
     values ((select bob_space from _probe_ids), 'seed-op-1', 'project.create', 'bob-op-hash-1', 'applied')$$,
   'another Space can reuse the same client_op_id on sync_ops'
+);
+
+-- [control:learning-rls-sync] B13 composite FKs, constraints, and 42501 immutability on learning tables.
+reset role;
+select set_config('request.jwt.claim.sub', '11111111-1111-4111-8111-111111111111', true);
+select set_config('request.jwt.claims', '{"sub":"11111111-1111-4111-8111-111111111111","role":"authenticated"}', true);
+set local role authenticated;
+
+select throws_ok(
+  $$insert into public.recall_cards (space_id, highlight_id, mode, front)
+    values ((select alice_space from _probe_ids), 'aaaaaaaa-0004-4000-8000-000000000004', 'passive_resurface', 'Passive')$$,
+  '23514',
+  null,
+  'recall_cards rejects deprecated passive_resurface mode'
+);
+
+select throws_ok(
+  $$insert into public.recall_cards (space_id, highlight_id, note_id, mode, front)
+    values ((select alice_space from _probe_ids), 'aaaaaaaa-0004-4000-8000-000000000004', 'aaaaaaaa-0003-4000-8000-000000000003', 'cloze', 'Both')$$,
+  '23514',
+  null,
+  'recall_cards rejects both highlight_id and note_id non-null'
+);
+
+select throws_ok(
+  $$insert into public.recall_cards (space_id, highlight_id, mode, front)
+    values ((select alice_space from _probe_ids), 'bbbbbbbb-0004-4000-8000-000000000004', 'cloze', 'Cross Space')$$,
+  '23503',
+  null,
+  'recall_cards rejects cross-Space highlight_id with 23503'
+);
+
+select throws_ok(
+  $$insert into public.learning_enrolments (space_id, highlight_id, status)
+    values ((select alice_space from _probe_ids), 'bbbbbbbb-0004-4000-8000-000000000004', 'active')$$,
+  '23503',
+  null,
+  'learning_enrolments rejects cross-Space highlight_id with 23503'
+);
+
+select throws_ok(
+  $$insert into public.learning_enrolments (space_id, highlight_id, status)
+    values ((select alice_space from _probe_ids), 'aaaaaaaa-0004-4000-8000-000000000004', 'paused')$$,
+  '23505',
+  null,
+  'duplicate active learning_enrolments row for same highlight fails with 23505'
+);
+
+select throws_ok(
+  $$insert into public.learning_enrolments (space_id, note_id, status)
+    values ((select alice_space from _probe_ids), 'aaaaaaaa-0003-4000-8000-000000000003', 'invalid')$$,
+  '23514',
+  null,
+  'learning_enrolments rejects invalid status with 23514'
+);
+
+select throws_ok(
+  $$insert into public.review_events (space_id, client_event_id, mode, highlight_id, card_id, rating, reviewed_at)
+    values ((select alice_space from _probe_ids), 'aaaaaaaa-0006-4000-8000-000000000099', 'recall', 'aaaaaaaa-0004-4000-8000-000000000004', 'bbbbbbbb-0005-4000-8000-000000000005', 3, now())$$,
+  '23503',
+  null,
+  'review_events rejects cross-Space card_id with 23503'
+);
+
+select throws_ok(
+  $$update public.review_events set rating = 1 where client_event_id = 'aaaaaaaa-0006-4000-8000-000000000006'$$,
+  '42501',
+  null,
+  'authenticated direct UPDATE on review_events fails with 42501'
+);
+
+select throws_ok(
+  $$delete from public.review_events where client_event_id = 'aaaaaaaa-0006-4000-8000-000000000006'$$,
+  '42501',
+  null,
+  'authenticated direct DELETE on review_events fails with 42501'
+);
+
+select throws_ok(
+  $$insert into public.review_events (space_id, client_event_id, mode, highlight_id, rating, reviewed_at)
+    values ((select alice_space from _probe_ids), 'aaaaaaaa-0006-4000-8000-000000000091', 'rediscover', 'aaaaaaaa-0004-4000-8000-000000000004', 3, now())$$,
+  '23514',
+  null,
+  'rediscover review_events rejects non-null rating with 23514'
+);
+
+select throws_ok(
+  $$insert into public.review_events (space_id, client_event_id, mode, highlight_id, reviewed_at)
+    values ((select alice_space from _probe_ids), 'aaaaaaaa-0006-4000-8000-000000000092', 'recall', 'aaaaaaaa-0004-4000-8000-000000000004', now())$$,
+  '23514',
+  null,
+  'recall review_events rejects null card_id with 23514'
+);
+
+select throws_ok(
+  $$insert into public.review_events (space_id, client_event_id, mode, highlight_id, card_id, reviewed_at)
+    values ((select alice_space from _probe_ids), 'aaaaaaaa-0006-4000-8000-000000000094', 'recall', 'aaaaaaaa-0004-4000-8000-000000000004', 'aaaaaaaa-0005-4000-8000-000000000005', now())$$,
+  '23514',
+  null,
+  'recall review_events rejects null rating even when card_id is set'
+);
+
+select throws_ok(
+  $$insert into public.review_events (space_id, client_event_id, mode, highlight_id, reviewed_at)
+    values ((select alice_space from _probe_ids), 'aaaaaaaa-0006-4000-8000-000000000093', 'exposure', 'aaaaaaaa-0004-4000-8000-000000000004', now())$$,
+  '23514',
+  null,
+  'exposure review_events requires a valid surface'
+);
+
+select lives_ok(
+  $$
+  do $modes$
+  declare
+    a_space uuid := (select alice_space from _probe_ids);
+  begin
+    insert into public.review_events (space_id, client_event_id, mode, highlight_id, reviewed_at)
+      values (a_space, 'aaaaaaaa-0006-4000-8000-000000000011', 'rediscover', 'aaaaaaaa-0004-4000-8000-000000000004', now());
+    insert into public.review_events (space_id, client_event_id, mode, note_id, reviewed_at)
+      values (a_space, 'aaaaaaaa-0006-4000-8000-000000000012', 'reflect', 'aaaaaaaa-0003-4000-8000-000000000003', now());
+    insert into public.review_events (space_id, client_event_id, mode, highlight_id, surface, reviewed_at)
+      values (a_space, 'aaaaaaaa-0006-4000-8000-000000000013', 'exposure', 'aaaaaaaa-0004-4000-8000-000000000004', 'widget', now());
+  end $modes$;
+  $$,
+  'review_events accepts valid rediscover, reflect, and exposure events'
 );
 
 reset role;

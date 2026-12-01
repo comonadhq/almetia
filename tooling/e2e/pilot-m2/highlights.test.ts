@@ -577,9 +577,23 @@ describe("pilot-m2 B06 Standalone Highlights end-to-end journey", () => {
     const docHl = z
       .object({
         highlight: z.object({ id: z.uuid() }),
-        recallCardCreated: z.literal(true),
+        recallCardCreated: z.literal(false),
       })
       .parse(await docHlResp.json());
+
+    const convCardResp = await app.request("/v1/recall/cards", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwtA}`,
+      },
+      body: JSON.stringify({
+        subject: { kind: "highlight", highlightId: docHl.highlight.id },
+        mode: "cloze",
+        front: collidingText,
+      }),
+    });
+    expect(convCardResp.status).toBe(200);
 
     const addProjResp = await app.request("/v1/projects/items", {
       method: "POST",
@@ -902,6 +916,20 @@ describe("pilot-m2 B06 Standalone Highlights end-to-end journey", () => {
     const syncHlId = z
       .object({ highlight: z.object({ id: z.uuid() }) })
       .parse(await syncHlResp.json()).highlight.id;
+
+    const syncCardResp = await app.request("/v1/recall/cards", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwtB}`,
+      },
+      body: JSON.stringify({
+        subject: { kind: "highlight", highlightId: syncHlId },
+        mode: "cloze",
+        front: "Offline SQLite sync updates {{c1::document_id}} to null.",
+      }),
+    });
+    expect(syncCardResp.status).toBe(200);
 
     const driver = await openAutoSqlite(":memory:");
     driver.exec(`

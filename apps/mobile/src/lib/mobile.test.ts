@@ -172,6 +172,20 @@ describe("@almetia/mobile offline sync, share capture, and widget props", () => 
               },
             ],
             notes: [],
+            learningEnrolments: [
+              {
+                id: "enr-1",
+                spaceId: "space-1",
+                highlightId: "hl-1",
+                noteId: null,
+                status: "active",
+                enrolledAt: "2026-11-29T11:02:00.000Z",
+                syncSeq: 7,
+                syncXid: 0,
+                updatedAt: "2026-11-29T11:02:00.000Z",
+                deletedAt: null,
+              },
+            ],
           }),
           { status: 200 },
         );
@@ -1672,7 +1686,7 @@ describe("@almetia/mobile offline sync, share capture, and widget props", () => 
           id: cardId,
           spaceId: "space-1",
           highlightId: "hl-1",
-          mode: "passive_resurface",
+          mode: "cloze",
           front: "Offline reading works with local SQLite.",
           back: null,
           dueAt: "2026-11-29T09:00:00.000Z",
@@ -1684,6 +1698,20 @@ describe("@almetia/mobile offline sync, share capture, and widget props", () => 
         },
       ],
       notes: [],
+      learningEnrolments: [
+        {
+          id: "enr-mobile-offline-1",
+          spaceId: "space-1",
+          highlightId: "hl-1",
+          noteId: null,
+          status: "active",
+          enrolledAt: "2026-11-29T11:02:00.000Z",
+          syncSeq: 3,
+          syncXid: 0,
+          updatedAt: "2026-11-29T11:02:00.000Z",
+          deletedAt: null,
+        },
+      ],
     });
 
     expect(store.listDueRecallCards(nowIso, 15).length).toBe(1);
@@ -1728,7 +1756,7 @@ describe("@almetia/mobile offline sync, share capture, and widget props", () => 
                   replayed: false,
                   card: {
                     id: cardId,
-                    mode: "passive_resurface",
+                    mode: "cloze",
                     dueAt: "2026-11-30T12:00:00.000Z",
                     reps: 1,
                   },

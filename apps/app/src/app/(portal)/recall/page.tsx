@@ -73,15 +73,14 @@ function RecallCardView({
   readonly onReveal: () => void;
   readonly onGrade: (rating: ReviewRating) => void;
 }) {
-  const isActive = card.mode !== "passive_resurface";
-  const showBack = !isActive || revealed;
+  const showBack = revealed;
   const noteOrAnswer = card.back ?? card.highlightNote;
 
   return (
     <Card className="mx-auto w-full max-w-2xl">
       <CardHeader>
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <Badge variant={isActive ? "primary" : "evergreen"}>
+          <Badge variant="primary">
             <Sparkles className="size-3" aria-hidden="true" />
             <span>{card.mode.replace("_", " ")}</span>
           </Badge>
@@ -106,7 +105,7 @@ function RecallCardView({
           )}
         </div>
 
-        {isActive && !revealed ? (
+        {!revealed ? (
           <Button
             type="button"
             variant="secondary"
@@ -120,9 +119,7 @@ function RecallCardView({
 
         {showBack && noteOrAnswer ? (
           <div className="rounded-material-base bg-gray-alpha-100 p-4 text-sm text-muted-foreground">
-            <p className="font-medium text-foreground">
-              {isActive ? "Answer" : "Your Note"}
-            </p>
+            <p className="font-medium text-foreground">Answer</p>
             <p className="mt-1">{noteOrAnswer}</p>
           </div>
         ) : null}

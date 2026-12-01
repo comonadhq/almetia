@@ -26,7 +26,11 @@ create table public.sync_ops (
       'document.delete',
       'note.upsert',
       'recall.review',
-      'capture.create'
+      'capture.create',
+      'learning.enrolment.set',
+      'learning.enrolment.bulk_pause',
+      'project.learning_pause.set',
+      'review.event.record'
     )
   ),
   constraint sync_ops_payload_hash_check check (char_length(btrim(payload_hash)) between 1 and 128),

@@ -5,10 +5,12 @@ import {
   documents,
   documentSnapshots,
   highlights,
+  learningEnrolments,
   notes,
   projectItems,
   projects,
   recallCards,
+  reviewEvents,
   type SpaceDb,
   syncOps,
   withSpaceTransaction,
@@ -22,13 +24,19 @@ import {
   CaptureProviderSchema,
   canonicalSyncPushOpMaterial,
   DEFAULT_CAPTURE_LEASE_SECONDS,
+  ExposureSurfaceSchema,
+  LearningEnrolmentStatusSchema,
+  ReviewModeSchema,
+  ReviewRatingSchema,
   requiredScopesForSyncPushOp,
+  type SyncLearningEnrolment,
   type SyncPushInput,
   type SyncPushOp,
   type SyncPushOpResult,
   SyncPushOpResultSchema,
   type SyncPushResult,
   type SyncPushWriteScope,
+  type SyncReviewEvent,
 } from "@almetia/schemas";
 import {
   and,
@@ -62,10 +70,15 @@ import {
 import {
   CANONICAL_URL_DOCUMENT_FIELDS,
   type CanonicalUrlDocumentRow,
-  enrollDocumentHighlightsForRecall,
   findDocumentByCanonicalUrl,
   tryCanonicalizeUrl,
 } from "./ingestion";
+import {
+  bulkPauseProjectLearning,
+  recordReviewEvents,
+  setLearningEnrolment,
+  setProjectLearningPaused,
+} from "./learning";
 import {
   addProjectItems,
   createProject,
@@ -161,10 +174,16 @@ function entityRevisionKeyForOp(op: SyncPushOp): string | null {
       return `document:${op.documentId}`;
     case "project.update":
       return `project:${op.id}`;
+    case "project.learning_pause.set":
+      return `project:${op.projectId}`;
     case "highlight.standalone.update":
       return `highlight:${op.id}`;
     case "note.upsert":
       return `note:${op.slug}`;
+    case "learning.enrolment.set":
+      return op.subject.kind === "highlight"
+        ? `learning_enrolment:highlight:${op.subject.highlightId}`
+        : `learning_enrolment:note:${op.subject.noteId}`;
     default:
       return null;
   }
@@ -300,6 +319,7 @@ function serializeProjectConflictRecord(
     name: row.name,
     descriptionMarkdown: row.descriptionMarkdown,
     status: row.status,
+    learningPaused: row.learningPaused,
     syncSeq: row.syncSeq,
     syncXid: row.syncXid,
     createdAt: row.createdAt.toISOString(),
@@ -1408,9 +1428,6 @@ async function executeOnePushOp(
         )
         .returning();
       const updated = updatedRows[0] ?? existing;
-      if (updated.brainStatus === "evergreen") {
-        await enrollDocumentHighlightsForRecall(sp, spaceId, updated.id);
-      }
       return {
         entityId: updated.id,
         result: {
@@ -1703,6 +1720,18 @@ async function executeOnePushOp(
               message: "Recall card not found",
             },
           };
+        case "not_enrolled":
+          return {
+            entityId: op.cardId,
+            result: {
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "rejected",
+              replayed: false,
+              reason: "not_enrolled",
+              message: reviewResult.message,
+            },
+          };
         case "conflict":
           return {
             entityId: op.cardId,
@@ -1717,6 +1746,342 @@ async function executeOnePushOp(
           };
         default: {
           const exhaustive: never = reviewResult;
+          return exhaustive;
+        }
+      }
+    }
+
+    case "learning.enrolment.set": {
+      const enrolmentSubjectWhere =
+        op.subject.kind === "highlight"
+          ? and(
+              eq(learningEnrolments.spaceId, spaceId),
+              eq(learningEnrolments.highlightId, op.subject.highlightId),
+              isNull(learningEnrolments.deletedAt),
+            )
+          : and(
+              eq(learningEnrolments.spaceId, spaceId),
+              eq(learningEnrolments.noteId, op.subject.noteId),
+              isNull(learningEnrolments.deletedAt),
+            );
+      const existingRows = await sp
+        .select()
+        .from(learningEnrolments)
+        .where(enrolmentSubjectWhere)
+        .limit(1)
+        .for("update");
+      const existing = existingRows[0];
+      const enrolmentRevisionKey =
+        op.subject.kind === "highlight"
+          ? `learning_enrolment:highlight:${op.subject.highlightId}`
+          : `learning_enrolment:note:${op.subject.noteId}`;
+      if (
+        existing !== undefined &&
+        isStaleBaseVersion(
+          effectiveServerRevisionForBatch(
+            existing,
+            batchEntityRevisions.get(enrolmentRevisionKey),
+          ),
+          op,
+        )
+      ) {
+        return {
+          entityId: existing.id,
+          result: {
+            clientOpId: op.clientOpId,
+            kind: op.kind,
+            status: "conflict",
+            replayed: false,
+            reason: "stale_base",
+            message: "Learning Enrolment has a newer version on the server",
+            serverRecord: {
+              id: existing.id,
+              spaceId: existing.spaceId,
+              highlightId: existing.highlightId,
+              noteId: existing.noteId,
+              status: existing.status,
+              enrolledAt: existing.enrolledAt.toISOString(),
+              syncSeq: existing.syncSeq,
+              syncXid: Number(existing.syncXid),
+              updatedAt: existing.updatedAt.toISOString(),
+            },
+          },
+        };
+      }
+      const outcome = await setLearningEnrolment(sp, spaceId, {
+        subject: op.subject,
+        status: op.status,
+      });
+      switch (outcome.kind) {
+        case "ok": {
+          const updatedAtMs = Date.parse(outcome.value.enrolment.updatedAt);
+          return {
+            entityId: outcome.value.enrolment.id,
+            result: {
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "applied",
+              replayed: false,
+              entityId: outcome.value.enrolment.id,
+              serverRecord: { ...outcome.value.enrolment },
+            },
+            ...(existing !== undefined && Number.isFinite(updatedAtMs)
+              ? {
+                  entityRevision: {
+                    key: enrolmentRevisionKey,
+                    previous: {
+                      syncSeq: existing.syncSeq,
+                      updatedAt: existing.updatedAt,
+                    },
+                    updated: {
+                      syncSeq: outcome.value.enrolment.syncSeq,
+                      updatedAt: new Date(updatedAtMs),
+                    },
+                  },
+                }
+              : {}),
+          };
+        }
+        case "not_found":
+          return {
+            entityId: null,
+            result: {
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "rejected",
+              replayed: false,
+              reason: "not_found",
+              message: outcome.message,
+            },
+          };
+        default: {
+          const exhaustive: never = outcome;
+          return exhaustive;
+        }
+      }
+    }
+
+    case "learning.enrolment.bulk_pause": {
+      const outcome = await bulkPauseProjectLearning(sp, spaceId, {
+        projectId: op.projectId,
+        status: op.status,
+      });
+      switch (outcome.kind) {
+        case "ok":
+          return {
+            entityId: outcome.value.projectId,
+            result: {
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "applied",
+              replayed: false,
+              entityId: outcome.value.projectId,
+              serverRecord: { ...outcome.value },
+            },
+          };
+        case "not_found":
+          return {
+            entityId: null,
+            result: {
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "rejected",
+              replayed: false,
+              reason: "not_found",
+              message: outcome.message,
+            },
+          };
+        default: {
+          const exhaustive: never = outcome;
+          return exhaustive;
+        }
+      }
+    }
+
+    case "project.learning_pause.set": {
+      const existingRows = await sp
+        .select()
+        .from(projects)
+        .where(
+          and(
+            eq(projects.spaceId, spaceId),
+            eq(projects.id, op.projectId),
+            isNull(projects.deletedAt),
+          ),
+        )
+        .limit(1)
+        .for("update");
+      const existing = existingRows[0];
+      if (existing === undefined) {
+        return {
+          entityId: null,
+          result: {
+            clientOpId: op.clientOpId,
+            kind: op.kind,
+            status: "rejected",
+            replayed: false,
+            reason: "not_found",
+            message: "Project not found",
+          },
+        };
+      }
+      const projectRevisionKey = `project:${existing.id}`;
+      if (
+        isStaleBaseVersion(
+          effectiveServerRevisionForBatch(
+            existing,
+            batchEntityRevisions.get(projectRevisionKey),
+          ),
+          op,
+        )
+      ) {
+        return {
+          entityId: existing.id,
+          result: {
+            clientOpId: op.clientOpId,
+            kind: op.kind,
+            status: "conflict",
+            replayed: false,
+            reason: "stale_base",
+            message: "Project has a newer version on the server",
+            serverRecord: serializeProjectConflictRecord(existing),
+          },
+        };
+      }
+      const outcome = await setProjectLearningPaused(sp, spaceId, {
+        projectId: op.projectId,
+        learningPaused: op.learningPaused,
+      });
+      switch (outcome.kind) {
+        case "ok": {
+          const updatedAtMs = Date.parse(outcome.value.updatedAt);
+          return {
+            entityId: outcome.value.id,
+            result: {
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "applied",
+              replayed: false,
+              entityId: outcome.value.id,
+              serverRecord: { ...outcome.value },
+            },
+            ...(Number.isFinite(updatedAtMs)
+              ? {
+                  entityRevision: {
+                    key: projectRevisionKey,
+                    previous: {
+                      syncSeq: existing.syncSeq,
+                      updatedAt: existing.updatedAt,
+                    },
+                    updated: {
+                      syncSeq: outcome.value.syncSeq,
+                      updatedAt: new Date(updatedAtMs),
+                    },
+                  },
+                }
+              : {}),
+          };
+        }
+        case "conflict":
+          return {
+            entityId: existing.id,
+            result: {
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "conflict",
+              replayed: false,
+              reason: "duplicate_name",
+              message: outcome.message,
+              serverRecord: serializeProjectConflictRecord(existing),
+            },
+          };
+        case "not_found":
+          return {
+            entityId: null,
+            result: {
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "rejected",
+              replayed: false,
+              reason: "not_found",
+              message: outcome.message,
+            },
+          };
+        default: {
+          const exhaustive: never = outcome;
+          return exhaustive;
+        }
+      }
+    }
+
+    case "review.event.record": {
+      const recorded = await recordReviewEvents(sp, spaceId, {
+        events: [op.event],
+      });
+      const outcome = recorded.outcomes[0];
+      if (outcome === undefined) {
+        throw new Error("Review event recording returned no outcome");
+      }
+      switch (outcome.status) {
+        case "recorded":
+        case "duplicate":
+          return {
+            entityId: outcome.eventId,
+            result: {
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "applied",
+              replayed: false,
+              entityId: outcome.eventId,
+              deduplicated: outcome.status === "duplicate",
+              ...(outcome.card !== undefined
+                ? {
+                    card: {
+                      id: outcome.card.id,
+                      mode: outcome.card.mode,
+                      dueAt: outcome.card.dueAt,
+                      reps: outcome.card.reps,
+                      syncSeq: outcome.card.syncSeq,
+                      syncXid: outcome.card.syncXid,
+                    },
+                  }
+                : {}),
+              serverRecord: { ...outcome },
+            },
+          };
+        case "conflict":
+          return {
+            entityId: op.event.mode === "recall" ? op.event.cardId : null,
+            result: {
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "conflict",
+              replayed: false,
+              reason: "review_conflict",
+              message: outcome.message,
+            },
+          };
+        case "rejected": {
+          const mappedReason =
+            outcome.reason === "not_enrolled"
+              ? "not_enrolled"
+              : outcome.reason === "mode_not_allowed"
+                ? "bad_request"
+                : "not_found";
+          return {
+            entityId: null,
+            result: {
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "rejected",
+              replayed: false,
+              reason: mappedReason,
+              message: outcome.message,
+            },
+          };
+        }
+        default: {
+          const exhaustive: never = outcome;
           return exhaustive;
         }
       }
@@ -2086,14 +2451,23 @@ interface SyncRecallCardDto {
   readonly id: string;
   readonly spaceId: string;
   readonly highlightId: string | null;
+  readonly noteId: string | null;
   readonly mode: string;
   readonly front: string;
   readonly back: string | null;
   readonly dueAt: string;
+  readonly stability: number;
+  readonly difficulty: number;
+  readonly elapsedDays: number;
+  readonly scheduledDays: number;
   readonly reps: number;
+  readonly lapses: number;
+  readonly state: number;
+  readonly lastReviewAt: string | null;
   readonly muted: boolean;
   readonly syncSeq: number;
   readonly syncXid: number;
+  readonly createdAt: string;
   readonly updatedAt: string;
   readonly deletedAt: string | null;
 }
@@ -2116,6 +2490,7 @@ interface SyncProjectDto {
   readonly name: string;
   readonly descriptionMarkdown: string;
   readonly status: string;
+  readonly learningPaused: boolean;
   readonly syncSeq: number;
   readonly syncXid: number;
   readonly updatedAt: string;
@@ -2136,6 +2511,8 @@ interface SyncProjectItemDto {
 }
 
 type SyncCaptureEventDto = CaptureEventSummary;
+type SyncLearningEnrolmentDto = SyncLearningEnrolment;
+type SyncReviewEventDto = SyncReviewEvent;
 
 type TaggedSyncEntry =
   | {
@@ -2193,6 +2570,20 @@ type TaggedSyncEntry =
       readonly syncSeq: number;
       readonly id: string;
       readonly row: SyncCaptureEventDto;
+    }
+  | {
+      readonly kind: "learningEnrolment";
+      readonly syncXid: number;
+      readonly syncSeq: number;
+      readonly id: string;
+      readonly row: SyncLearningEnrolmentDto;
+    }
+  | {
+      readonly kind: "reviewEvent";
+      readonly syncXid: number;
+      readonly syncSeq: number;
+      readonly id: string;
+      readonly row: SyncReviewEventDto;
     };
 
 type SyncXidColumn =
@@ -2203,7 +2594,9 @@ type SyncXidColumn =
   | typeof notes.syncXid
   | typeof projects.syncXid
   | typeof projectItems.syncXid
-  | typeof captureEvents.syncXid;
+  | typeof captureEvents.syncXid
+  | typeof learningEnrolments.syncXid
+  | typeof reviewEvents.syncXid;
 
 type SyncSeqColumn =
   | typeof documents.syncSeq
@@ -2213,7 +2606,9 @@ type SyncSeqColumn =
   | typeof notes.syncSeq
   | typeof projects.syncSeq
   | typeof projectItems.syncSeq
-  | typeof captureEvents.syncSeq;
+  | typeof captureEvents.syncSeq
+  | typeof learningEnrolments.syncSeq
+  | typeof reviewEvents.syncSeq;
 
 type SyncIdColumn =
   | typeof documents.id
@@ -2223,7 +2618,9 @@ type SyncIdColumn =
   | typeof notes.id
   | typeof projects.id
   | typeof projectItems.id
-  | typeof captureEvents.id;
+  | typeof captureEvents.id
+  | typeof learningEnrolments.id
+  | typeof reviewEvents.id;
 
 function cursorPredicate(
   cursorMode: PullCursorMode,
@@ -2296,7 +2693,7 @@ function compareTaggedSyncEntry(
   return 0;
 }
 
-/** Pulls committed deltas below `pg_snapshot_xmin` across all 8 Space tables, projecting `capture_events` without raw `payload`. */
+/** Pulls committed deltas below `pg_snapshot_xmin` across all 10 synced Space tables, projecting `capture_events` without raw `payload`. */
 export async function pullSpaceDelta(
   tx: AlmetiaDb,
   spaceId: string,
@@ -2499,6 +2896,67 @@ export async function pullSpaceDelta(
     )
     .limit(fetchLimit);
 
+  const learningEnrolmentRows = await tx
+    .select()
+    .from(learningEnrolments)
+    .where(
+      and(
+        eq(learningEnrolments.spaceId, spaceId),
+        lt(learningEnrolments.syncXid, snapshotXmin),
+        cursorPredicate(
+          cursorMode,
+          learningEnrolments.syncXid,
+          learningEnrolments.syncSeq,
+        ),
+      ),
+    )
+    .orderBy(
+      ...cursorOrderBy(
+        cursorMode,
+        learningEnrolments.syncXid,
+        learningEnrolments.syncSeq,
+        learningEnrolments.id,
+      ),
+    )
+    .limit(fetchLimit);
+
+  const reviewEventRows = await tx
+    .select({
+      id: reviewEvents.id,
+      spaceId: reviewEvents.spaceId,
+      clientEventId: reviewEvents.clientEventId,
+      mode: reviewEvents.mode,
+      highlightId: reviewEvents.highlightId,
+      noteId: reviewEvents.noteId,
+      cardId: reviewEvents.cardId,
+      rating: reviewEvents.rating,
+      surface: reviewEvents.surface,
+      reviewedAt: reviewEvents.reviewedAt,
+      clientReviewedAt: reviewEvents.clientReviewedAt,
+      receivedAt: reviewEvents.receivedAt,
+      durationMs: reviewEvents.durationMs,
+      syncSeq: reviewEvents.syncSeq,
+      syncXid: reviewEvents.syncXid,
+      createdAt: reviewEvents.createdAt,
+    })
+    .from(reviewEvents)
+    .where(
+      and(
+        eq(reviewEvents.spaceId, spaceId),
+        lt(reviewEvents.syncXid, snapshotXmin),
+        cursorPredicate(cursorMode, reviewEvents.syncXid, reviewEvents.syncSeq),
+      ),
+    )
+    .orderBy(
+      ...cursorOrderBy(
+        cursorMode,
+        reviewEvents.syncXid,
+        reviewEvents.syncSeq,
+        reviewEvents.id,
+      ),
+    )
+    .limit(fetchLimit);
+
   const merged: TaggedSyncEntry[] = [
     ...docRows.map((d) => ({
       kind: "document" as const,
@@ -2581,14 +3039,23 @@ export async function pullSpaceDelta(
         id: c.id,
         spaceId: c.spaceId,
         highlightId: c.highlightId,
+        noteId: c.noteId,
         mode: c.mode,
         front: c.front,
         back: c.back,
         dueAt: c.dueAt.toISOString(),
+        stability: c.stability,
+        difficulty: c.difficulty,
+        elapsedDays: c.elapsedDays,
+        scheduledDays: c.scheduledDays,
         reps: c.reps,
+        lapses: c.lapses,
+        state: c.state,
+        lastReviewAt: c.lastReviewAt?.toISOString() ?? null,
         muted: c.muted,
         syncSeq: c.syncSeq,
         syncXid: c.syncXid,
+        createdAt: c.createdAt.toISOString(),
         updatedAt: c.updatedAt.toISOString(),
         deletedAt: c.deletedAt?.toISOString() ?? null,
       },
@@ -2621,6 +3088,7 @@ export async function pullSpaceDelta(
         name: p.name,
         descriptionMarkdown: p.descriptionMarkdown,
         status: p.status,
+        learningPaused: p.learningPaused,
         syncSeq: p.syncSeq,
         syncXid: p.syncXid,
         updatedAt: p.updatedAt.toISOString(),
@@ -2673,6 +3141,49 @@ export async function pullSpaceDelta(
         completedAt: ce.completedAt?.toISOString() ?? null,
       },
     })),
+    ...learningEnrolmentRows.map((le) => ({
+      kind: "learningEnrolment" as const,
+      syncXid: le.syncXid,
+      syncSeq: le.syncSeq,
+      id: le.id,
+      row: {
+        id: le.id,
+        spaceId: le.spaceId,
+        highlightId: le.highlightId,
+        noteId: le.noteId,
+        status: LearningEnrolmentStatusSchema.parse(le.status),
+        enrolledAt: le.enrolledAt.toISOString(),
+        syncSeq: le.syncSeq,
+        syncXid: le.syncXid,
+        updatedAt: le.updatedAt.toISOString(),
+        deletedAt: le.deletedAt?.toISOString() ?? null,
+      },
+    })),
+    ...reviewEventRows.map((re) => ({
+      kind: "reviewEvent" as const,
+      syncXid: re.syncXid,
+      syncSeq: re.syncSeq,
+      id: re.id,
+      row: {
+        id: re.id,
+        spaceId: re.spaceId,
+        clientEventId: re.clientEventId,
+        mode: ReviewModeSchema.parse(re.mode),
+        highlightId: re.highlightId,
+        noteId: re.noteId,
+        cardId: re.cardId,
+        rating: re.rating !== null ? ReviewRatingSchema.parse(re.rating) : null,
+        surface:
+          re.surface !== null ? ExposureSurfaceSchema.parse(re.surface) : null,
+        reviewedAt: re.reviewedAt.toISOString(),
+        clientReviewedAt: re.clientReviewedAt?.toISOString() ?? null,
+        receivedAt: re.receivedAt.toISOString(),
+        durationMs: re.durationMs,
+        syncSeq: re.syncSeq,
+        syncXid: re.syncXid,
+        createdAt: re.createdAt.toISOString(),
+      },
+    })),
   ];
 
   merged.sort((left, right) =>
@@ -2690,6 +3201,8 @@ export async function pullSpaceDelta(
   const pageProjects: SyncProjectDto[] = [];
   const pageProjectItems: SyncProjectItemDto[] = [];
   const pageCaptureEvents: SyncCaptureEventDto[] = [];
+  const pageLearningEnrolments: SyncLearningEnrolmentDto[] = [];
+  const pageReviewEvents: SyncReviewEventDto[] = [];
 
   for (const entry of page) {
     switch (entry.kind) {
@@ -2716,6 +3229,12 @@ export async function pullSpaceDelta(
         break;
       case "captureEvent":
         pageCaptureEvents.push(entry.row);
+        break;
+      case "learningEnrolment":
+        pageLearningEnrolments.push(entry.row);
+        break;
+      case "reviewEvent":
+        pageReviewEvents.push(entry.row);
         break;
       default: {
         const unhandled: never = entry;
@@ -2746,5 +3265,7 @@ export async function pullSpaceDelta(
     projects: pageProjects,
     projectItems: pageProjectItems,
     captureEvents: pageCaptureEvents,
+    learningEnrolments: pageLearningEnrolments,
+    reviewEvents: pageReviewEvents,
   };
 }

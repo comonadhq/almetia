@@ -22,6 +22,7 @@ export interface ProjectSummaryDto {
   readonly name: string;
   readonly descriptionMarkdown: string;
   readonly status: ProjectStatus;
+  readonly learningPaused: boolean;
   readonly documentCount: number;
   readonly highlightCount: number;
   readonly noteCount: number;
@@ -156,6 +157,7 @@ function serializeProject(
     readonly name: string;
     readonly descriptionMarkdown: string;
     readonly status: string;
+    readonly learningPaused: boolean;
     readonly syncSeq: number;
     readonly syncXid: number;
     readonly createdAt: Date;
@@ -173,6 +175,7 @@ function serializeProject(
     name: row.name,
     descriptionMarkdown: row.descriptionMarkdown,
     status: asProjectStatus(row.status),
+    learningPaused: row.learningPaused,
     documentCount: counts.documentCount,
     highlightCount: counts.highlightCount,
     noteCount: counts.noteCount,
@@ -234,6 +237,7 @@ export async function updateProject(
     readonly name?: string | undefined;
     readonly descriptionMarkdown?: string | undefined;
     readonly status?: ProjectStatus | undefined;
+    readonly learningPaused?: boolean | undefined;
   },
 ): Promise<ProjectOutcome<ProjectSummaryDto>> {
   const existingRows = await tx
@@ -257,6 +261,7 @@ export async function updateProject(
     name?: string;
     descriptionMarkdown?: string;
     status?: ProjectStatus;
+    learningPaused?: boolean;
   } = {};
   if (input.name !== undefined) {
     patch.name = input.name.trim();
@@ -266,6 +271,9 @@ export async function updateProject(
   }
   if (input.status !== undefined) {
     patch.status = input.status;
+  }
+  if (input.learningPaused !== undefined) {
+    patch.learningPaused = input.learningPaused;
   }
 
   let updatedRow = existing;

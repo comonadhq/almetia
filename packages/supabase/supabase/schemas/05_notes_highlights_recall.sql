@@ -155,7 +155,7 @@ create table public.recall_cards (
   space_id uuid not null,
   highlight_id uuid,
   note_id uuid,
-  mode text not null default 'passive_resurface',
+  mode text not null default 'cloze',
   front text not null,
   back text,
   due_at timestamptz not null default now(),
@@ -174,12 +174,13 @@ create table public.recall_cards (
   updated_at timestamptz not null default now(),
   deleted_at timestamptz,
   constraint recall_cards_pkey primary key (id),
+  constraint recall_cards_space_id_id_key unique (space_id, id),
   constraint recall_cards_space_id_fkey foreign key (space_id) references public.spaces (id) on delete cascade,
-  constraint recall_cards_highlight_id_fkey foreign key (highlight_id) references public.highlights (id) on delete cascade,
-  constraint recall_cards_note_id_fkey foreign key (note_id) references public.notes (id) on delete cascade,
-  constraint recall_cards_mode_check check (mode in ('passive_resurface', 'cloze', 'qa')),
+  constraint recall_cards_highlight_fkey foreign key (space_id, highlight_id) references public.highlights (space_id, id) on delete cascade,
+  constraint recall_cards_note_fkey foreign key (space_id, note_id) references public.notes (space_id, id) on delete cascade,
+  constraint recall_cards_mode_check check (mode in ('cloze', 'qa')),
   constraint recall_cards_state_check check (state between 0 and 3),
-  constraint recall_cards_subject_check check (highlight_id is not null or note_id is not null)
+  constraint recall_cards_subject_check check (num_nonnulls(highlight_id, note_id) = 1)
 );
 
 create index recall_cards_space_due_idx on public.recall_cards (space_id, due_at) where muted = false and deleted_at is null;
@@ -204,40 +205,3 @@ create trigger recall_cards_set_updated_at
 create trigger recall_cards_bump_sync_seq
   before update on public.recall_cards
   for each row execute function util.bump_sync_seq();
-
-create table public.review_logs (
-  id uuid not null default gen_random_uuid(),
-  space_id uuid not null,
-  card_id uuid not null,
-  client_event_id uuid not null default gen_random_uuid(),
-  rating smallint not null,
-  reviewed_at timestamptz not null default now(),
-  client_reviewed_at timestamptz,
-  result_snapshot jsonb,
-  elapsed_days integer not null default 0,
-  scheduled_days integer not null default 0,
-  review_duration_ms integer,
-  sync_seq bigint not null default util.next_sync_seq(),
-  sync_xid bigint not null default (pg_current_xact_id()::text::bigint),
-  created_at timestamptz not null default now(),
-  constraint review_logs_pkey primary key (id),
-  constraint review_logs_space_id_fkey foreign key (space_id) references public.spaces (id) on delete cascade,
-  constraint review_logs_card_id_fkey foreign key (card_id) references public.recall_cards (id) on delete cascade,
-  constraint review_logs_rating_check check (rating between 1 and 4)
-);
-
-create unique index review_logs_space_event_uidx on public.review_logs (space_id, client_event_id);
-create index review_logs_space_card_idx on public.review_logs (space_id, card_id, reviewed_at desc);
-create index review_logs_space_sync_idx on public.review_logs (space_id, sync_seq);
-create index review_logs_space_sync_xid_idx on public.review_logs (space_id, sync_xid, sync_seq);
-
-alter table public.review_logs enable row level security;
-alter table public.review_logs force row level security;
-
-create policy review_logs_space_all on public.review_logs
-  for all to authenticated
-  using (space_id in (select private.space_ids_for_user()))
-  with check (space_id in (select private.space_ids_for_user()));
-
-revoke all on table public.review_logs from public, anon, authenticated;
-grant select, insert on table public.review_logs to authenticated;

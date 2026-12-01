@@ -28,7 +28,6 @@ import {
   notes,
   projectItems,
   projects,
-  recallCards,
   type SpaceDb,
   sources,
   withSpaceTransaction,
@@ -610,12 +609,10 @@ async function persistReplayImportBatch(
       }
     }
 
-    let docBrainStatus: string = doc.brainStatus;
     if (doc.highlights.length > 0) {
       const activeDocLock = await tx
         .select({
           id: documents.id,
-          brainStatus: documents.brainStatus,
         })
         .from(documents)
         .where(
@@ -627,11 +624,9 @@ async function persistReplayImportBatch(
         )
         .limit(1)
         .for("share");
-      const lockedDoc = activeDocLock[0];
-      if (lockedDoc === undefined) {
+      if (activeDocLock[0] === undefined) {
         continue;
       }
-      docBrainStatus = lockedDoc.brainStatus;
     }
 
     if (firstDocumentId === null) {
@@ -686,7 +681,6 @@ async function persistReplayImportBatch(
     }
 
     if (newHighlightRows.length > 0) {
-      const isEvergreen = docBrainStatus === "evergreen";
       const hlEmbeddings = await embedTextsWithFallback(
         newHighlightRows.map((item) => item.chunkText),
       );
@@ -703,15 +697,6 @@ async function persistReplayImportBatch(
               ? [...embedding]
               : null,
         });
-        if (isEvergreen) {
-          await tx.insert(recallCards).values({
-            spaceId,
-            highlightId: hlRow.id,
-            mode: "passive_resurface",
-            front: hlRow.text,
-            back: hlRow.note,
-          });
-        }
       }
     }
   }
@@ -1343,15 +1328,6 @@ export async function executeCaptureReplay(
               content: chunkContent,
               embedding: embedding.length === 1536 ? [...embedding] : null,
             });
-            if (targetDoc.brainStatus === "evergreen") {
-              await tx.insert(recallCards).values({
-                spaceId: payload.spaceId,
-                highlightId: inserted[0].id,
-                mode: "passive_resurface",
-                front: prepared.text,
-                back: prepared.note,
-              });
-            }
           }
           const resultId =
             inserted[0]?.id ??

@@ -111,7 +111,7 @@ describe("apps/api ingestion and triage doors [control:ingestion-idempotent]", (
       documentsCreated: 1,
       highlightsCreated: 2,
       highlightsSkipped: 0,
-      recallCardsCreated: 2,
+      recallCardsCreated: 0,
     });
 
     const second = await app.request("/v1/ingestion/readwise", {
@@ -231,7 +231,7 @@ describe("apps/api ingestion and triage doors [control:ingestion-idempotent]", (
         readingStatus: "archived",
         brainStatus: "evergreen",
       },
-      recallCardsEnrolled: 1,
+      recallCardsEnrolled: 0,
     });
 
     // Verify GET /v1/documents/detail returns the Document + Highlights

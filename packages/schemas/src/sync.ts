@@ -9,7 +9,13 @@ import {
   StandaloneHighlightUpdateInputSchema,
 } from "./highlights";
 import { ProjectStatusSchema } from "./projects";
-import { ItemSubjectSchema } from "./subjects";
+import {
+  LearningEnrolmentStatusSchema,
+  ReviewEventInputSchema,
+  type ReviewRating,
+  ReviewRatingSchema,
+} from "./review";
+import { ItemSubjectSchema, LearningSubjectSchema } from "./subjects";
 
 export const TriageStateSchema = z.enum([
   "inbox",
@@ -22,16 +28,10 @@ export type TriageState = z.infer<typeof TriageStateSchema>;
 export const BrainStateSchema = z.enum(["none", "reference", "evergreen"]);
 export type BrainState = z.infer<typeof BrainStateSchema>;
 
-export const RecallModeSchema = z.enum(["passive_resurface", "cloze", "qa"]);
+export const RecallModeSchema = z.enum(["cloze", "qa"]);
 export type RecallMode = z.infer<typeof RecallModeSchema>;
 
-export const ReviewRatingSchema = z.union([
-  z.literal(1),
-  z.literal(2),
-  z.literal(3),
-  z.literal(4),
-]);
-export type ReviewRating = z.infer<typeof ReviewRatingSchema>;
+export { type ReviewRating, ReviewRatingSchema };
 
 export const KnowledgeRelationSchema = z.enum([
   "backlink",
@@ -68,6 +68,10 @@ export const SYNC_PUSH_OP_KINDS = [
   "note.upsert",
   "recall.review",
   "capture.create",
+  "learning.enrolment.set",
+  "learning.enrolment.bulk_pause",
+  "project.learning_pause.set",
+  "review.event.record",
 ] as const;
 export type SyncPushOpKind = (typeof SYNC_PUSH_OP_KINDS)[number];
 
@@ -215,6 +219,37 @@ export const CaptureCreateSyncOpSchema = z.strictObject({
   fallbackToInbox: z.boolean().default(true),
 });
 
+export const LearningEnrolmentSetSyncOpSchema = z.strictObject({
+  clientOpId: ClientOpIdSchema,
+  kind: z.literal("learning.enrolment.set"),
+  subject: LearningSubjectSchema,
+  status: LearningEnrolmentStatusSchema,
+  baseUpdatedAt: BaseUpdatedAtSchema,
+  baseSyncSeq: BaseSyncSeqSchema,
+});
+
+export const LearningEnrolmentBulkPauseSyncOpSchema = z.strictObject({
+  clientOpId: ClientOpIdSchema,
+  kind: z.literal("learning.enrolment.bulk_pause"),
+  projectId: z.uuid(),
+  status: LearningEnrolmentStatusSchema.default("paused"),
+});
+
+export const ProjectLearningPauseSetSyncOpSchema = z.strictObject({
+  clientOpId: ClientOpIdSchema,
+  kind: z.literal("project.learning_pause.set"),
+  projectId: z.uuid(),
+  learningPaused: z.boolean(),
+  baseUpdatedAt: BaseUpdatedAtSchema,
+  baseSyncSeq: BaseSyncSeqSchema,
+});
+
+export const ReviewEventRecordSyncOpSchema = z.strictObject({
+  clientOpId: ClientOpIdSchema,
+  kind: z.literal("review.event.record"),
+  event: ReviewEventInputSchema,
+});
+
 export const SyncPushOpSchema = z.discriminatedUnion("kind", [
   ProjectCreateSyncOpSchema,
   ProjectUpdateSyncOpSchema,
@@ -230,6 +265,10 @@ export const SyncPushOpSchema = z.discriminatedUnion("kind", [
   NoteUpsertSyncOpSchema,
   RecallReviewSyncOpSchema,
   CaptureCreateSyncOpSchema,
+  LearningEnrolmentSetSyncOpSchema,
+  LearningEnrolmentBulkPauseSyncOpSchema,
+  ProjectLearningPauseSetSyncOpSchema,
+  ReviewEventRecordSyncOpSchema,
 ]);
 export type SyncPushOp = z.infer<typeof SyncPushOpSchema>;
 export type SyncPushOpInput = z.input<typeof SyncPushOpSchema>;
@@ -255,6 +294,7 @@ export const SyncRejectedReasonSchema = z.enum([
   "bad_request",
   "project_not_found",
   "invalid_anchor",
+  "not_enrolled",
 ]);
 export type SyncRejectedReason = z.infer<typeof SyncRejectedReasonSchema>;
 
@@ -345,6 +385,13 @@ export function requiredScopesForSyncPushOp(
       return op.projectId !== undefined
         ? ["documents:write", "projects:write"]
         : ["documents:write"];
+    case "learning.enrolment.set":
+    case "review.event.record":
+      return ["recall:write"];
+    case "learning.enrolment.bulk_pause":
+      return ["projects:write", "recall:write"];
+    case "project.learning_pause.set":
+      return ["projects:write"];
     default: {
       const exhaustive: never = op;
       return exhaustive;
