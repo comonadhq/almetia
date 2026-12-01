@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "specs": ["formal/ci-budgets-contract.md"],
+  "tests": ["tooling/ci-budgets.test.ts", "tooling/ci-workflow.test.ts"],
+  "links": [
+    {
+      "criterion": "CI-BUDGETS-ENFORCE",
+      "controls": ["ci-budgets-enforcement"]
+    },
+    {
+      "criterion": "CI-BUDGETS-WORKFLOW",
+      "controls": ["ci-budgets-workflow", "ci-parallel-contract"]
+    }
+  ],
+  "exemptions": [
+    {
+      "control": "ci-suite-partition",
+      "kind": "regression",
+      "reason": "Preserves workspace package partition verified in PR 2."
+    },
+    {
+      "control": "ci-cache-contract",
+      "kind": "regression",
+      "reason": "Preserves blobless checkout and secret-free cache contract verified in PR 3."
+    }
+  ]
+}

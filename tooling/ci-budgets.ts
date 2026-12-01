@@ -1,0 +1,220 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+
+const ROOT = resolve(import.meta.dir, "..");
+const DEFAULT_BUDGETS_PATH = resolve(ROOT, "tooling/ci/budgets.json");
+
+export interface JobBudgetRule {
+  readonly maxSeconds: number;
+  readonly floorNote: string;
+}
+
+export interface CiBudgetsConfig {
+  readonly version: 1;
+  readonly jobs: Readonly<Record<string, JobBudgetRule>>;
+}
+
+export interface ObservedJobTiming {
+  readonly name: string;
+  readonly status: string;
+  readonly conclusion: string | null;
+  readonly durationSeconds: number;
+}
+
+export interface BudgetCheckRow {
+  readonly jobName: string;
+  readonly budgetKey: string;
+  readonly actualSeconds: number;
+  readonly maxSeconds: number;
+  readonly ok: boolean;
+}
+
+export interface BudgetEvaluation {
+  readonly ok: boolean;
+  readonly checked: readonly BudgetCheckRow[];
+  readonly violations: readonly BudgetCheckRow[];
+  readonly skippedJobs: readonly string[];
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export function parseCiBudgetsConfig(raw: unknown): CiBudgetsConfig {
+  if (!isRecord(raw) || raw.version !== 1 || !isRecord(raw.jobs)) {
+    throw new Error("Invalid CI budgets config: expected { version: 1, jobs }");
+  }
+  const jobs: Record<string, JobBudgetRule> = {};
+  for (const [key, entry] of Object.entries(raw.jobs)) {
+    if (
+      !isRecord(entry) ||
+      typeof entry.maxSeconds !== "number" ||
+      !Number.isFinite(entry.maxSeconds) ||
+      entry.maxSeconds <= 0 ||
+      typeof entry.floorNote !== "string" ||
+      entry.floorNote.length === 0
+    ) {
+      throw new Error(`Invalid budget rule for job "${key}"`);
+    }
+    jobs[key] = {
+      maxSeconds: entry.maxSeconds,
+      floorNote: entry.floorNote,
+    };
+  }
+  return { version: 1, jobs };
+}
+
+export function loadCiBudgetsConfig(
+  budgetsPath: string = DEFAULT_BUDGETS_PATH,
+): CiBudgetsConfig {
+  return parseCiBudgetsConfig(JSON.parse(readFileSync(budgetsPath, "utf8")));
+}
+
+export function normalizeBudgetJobName(jobName: string): string {
+  return jobName.replace(/\s*\([^)]*\)\s*$/, "").trim();
+}
+
+export function evaluateCiBudgets(
+  observed: readonly ObservedJobTiming[],
+  config: CiBudgetsConfig,
+): BudgetEvaluation {
+  const checked: BudgetCheckRow[] = [];
+  const violations: BudgetCheckRow[] = [];
+  const skippedJobs: string[] = [];
+
+  for (const job of observed) {
+    if (job.conclusion === "skipped" || job.status !== "completed") {
+      skippedJobs.push(job.name);
+      continue;
+    }
+    const budgetKey = normalizeBudgetJobName(job.name);
+    const rule = config.jobs[budgetKey];
+    if (rule === undefined) {
+      continue;
+    }
+    const row: BudgetCheckRow = {
+      jobName: job.name,
+      budgetKey,
+      actualSeconds: Math.round(job.durationSeconds * 10) / 10,
+      maxSeconds: rule.maxSeconds,
+      ok: job.durationSeconds <= rule.maxSeconds,
+    };
+    checked.push(row);
+    if (!row.ok) {
+      violations.push(row);
+    }
+  }
+
+  return {
+    ok: violations.length === 0,
+    checked,
+    violations,
+    skippedJobs,
+  };
+}
+
+export function parseGitHubJobsPayload(
+  raw: unknown,
+): readonly ObservedJobTiming[] {
+  if (!isRecord(raw) || !Array.isArray(raw.jobs)) {
+    throw new Error("Invalid GitHub Actions jobs payload");
+  }
+  const out: ObservedJobTiming[] = [];
+  for (const entry of raw.jobs) {
+    if (!isRecord(entry) || typeof entry.name !== "string") continue;
+    const status = typeof entry.status === "string" ? entry.status : "unknown";
+    const conclusion =
+      typeof entry.conclusion === "string" ? entry.conclusion : null;
+    const startedAt =
+      typeof entry.started_at === "string" ? Date.parse(entry.started_at) : NaN;
+    const completedAt =
+      typeof entry.completed_at === "string"
+        ? Date.parse(entry.completed_at)
+        : NaN;
+    const durationSeconds =
+      Number.isFinite(startedAt) &&
+      Number.isFinite(completedAt) &&
+      completedAt >= startedAt
+        ? (completedAt - startedAt) / 1000
+        : 0;
+    out.push({
+      name: entry.name,
+      status,
+      conclusion,
+      durationSeconds,
+    });
+  }
+  return out;
+}
+
+async function fetchWorkflowRunJobs(
+  repo: string,
+  runId: string,
+  token: string,
+): Promise<readonly ObservedJobTiming[]> {
+  const url = `https://api.github.com/repos/${repo}/actions/runs/${runId}/jobs?per_page=100`;
+  const response = await fetch(url, {
+    headers: {
+      accept: "application/vnd.github+json",
+      authorization: `Bearer ${token}`,
+      "x-github-api-version": "2022-11-28",
+    },
+  });
+  if (!response.ok) {
+    throw new Error(
+      `Failed to fetch workflow jobs (${String(response.status)}): ${await response.text()}`,
+    );
+  }
+  return parseGitHubJobsPayload(await response.json());
+}
+
+function readFlag(argv: readonly string[], flag: string): string | undefined {
+  const idx = argv.indexOf(flag);
+  if (idx === -1) return undefined;
+  return argv[idx + 1];
+}
+
+if (import.meta.main) {
+  const argv = Bun.argv.slice(2);
+  const repo = readFlag(argv, "--repo") ?? process.env.GITHUB_REPOSITORY ?? "";
+  const runId = readFlag(argv, "--run-id") ?? process.env.GITHUB_RUN_ID ?? "";
+  const budgetsPath = readFlag(argv, "--budgets") ?? DEFAULT_BUDGETS_PATH;
+  const token = process.env.GITHUB_TOKEN ?? "";
+
+  if (repo.length === 0 || runId.length === 0 || token.length === 0) {
+    process.stderr.write(
+      "GITHUB_REPOSITORY, GITHUB_RUN_ID, and GITHUB_TOKEN are required.\n",
+    );
+    process.exit(2);
+  }
+
+  const config = loadCiBudgetsConfig(budgetsPath);
+  const jobs = await fetchWorkflowRunJobs(repo, runId, token);
+  const verdict = evaluateCiBudgets(jobs, config);
+
+  for (const row of verdict.checked) {
+    const marker = row.ok ? "PASS" : "FAIL";
+    process.stdout.write(
+      `[${marker}] ${row.jobName}: ${String(row.actualSeconds)}s / ${String(row.maxSeconds)}s\n`,
+    );
+  }
+  if (verdict.skippedJobs.length > 0) {
+    process.stdout.write(`Skipped jobs: ${verdict.skippedJobs.join(", ")}\n`);
+  }
+
+  if (verdict.checked.length === 0) {
+    process.stderr.write(
+      "No completed jobs matched tooling/ci/budgets.json.\n",
+    );
+    process.exit(1);
+  }
+
+  if (!verdict.ok) {
+    for (const v of verdict.violations) {
+      process.stderr.write(
+        `BUDGET EXCEEDED: ${v.jobName} took ${String(v.actualSeconds)}s (budget ${String(v.maxSeconds)}s)\n`,
+      );
+    }
+    process.exit(1);
+  }
+}

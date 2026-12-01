@@ -1,0 +1,172 @@
+{
+  "version": 1,
+  "change": "ci-budgets",
+  "base": "e3c1ee34a24c18c425afc6e2a080522860f84f98",
+  "scope": [
+    {
+      "path": ".astack/proof/*",
+      "obligation": "CI-BUDGETS-WORKFLOW"
+    },
+    {
+      "path": ".github/workflows/check.yml",
+      "obligation": "CI-BUDGETS-WORKFLOW"
+    },
+    {
+      "path": "tooling/ci/budgets.json",
+      "obligation": "CI-BUDGETS-ENFORCE"
+    },
+    {
+      "path": "tooling/ci-budgets.ts",
+      "obligation": "CI-BUDGETS-ENFORCE"
+    },
+    {
+      "path": "tooling/ci-budgets.test.ts",
+      "obligation": "CI-BUDGETS-ENFORCE"
+    },
+    {
+      "path": "tooling/ci-workflow.test.ts",
+      "obligation": "CI-BUDGETS-WORKFLOW"
+    },
+    {
+      "path": "formal/CiBudgets.tla",
+      "obligation": "CI-BUDGETS-ENFORCE"
+    },
+    {
+      "path": "formal/CiBudgets.cfg",
+      "obligation": "CI-BUDGETS-ENFORCE"
+    },
+    {
+      "path": "formal/ci-budgets-contract.md",
+      "obligation": "CI-BUDGETS-ENFORCE"
+    },
+    {
+      "path": "formal/ci-budgets-links.json",
+      "obligation": "CI-BUDGETS-ENFORCE"
+    }
+  ],
+  "domain": {
+    "context": "Almetia",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "tooling/ci-budgets.ts",
+      "symbol": "evaluateCiBudgets"
+    },
+    "terms": ["Space", "Document", "Highlight"],
+    "invariants": [
+      {
+        "name": "Any job exceeding its committed duration budget fails the budgets gate",
+        "modelRef": "OverrunNeverPasses"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0001-the-tenant-is-the-space-one-per-user.md",
+        "decision": "D1"
+      }
+    ],
+    "controls": {
+      "matrix": "formal/ci-budgets-links.json",
+      "criteria": ["CI-BUDGETS-ENFORCE", "CI-BUDGETS-WORKFLOW"]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "pure"
+    },
+    "objects": [
+      {
+        "name": "ObservedJobTiming",
+        "link": {
+          "path": "tooling/ci-budgets.ts",
+          "symbol": "ObservedJobTiming"
+        }
+      },
+      {
+        "name": "BudgetEvaluation",
+        "link": {
+          "path": "tooling/ci-budgets.ts",
+          "symbol": "BudgetEvaluation"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "evaluateCiBudgets",
+        "from": "ObservedJobTiming",
+        "to": "BudgetEvaluation",
+        "link": {
+          "path": "tooling/ci-budgets.ts",
+          "symbol": "evaluateCiBudgets"
+        },
+        "effects": []
+      }
+    ],
+    "composites": [],
+    "equality": "Exact job duration comparison against committed maxSeconds rules",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:ci-budgets-enforcement"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:ci-budgets-workflow"
+      }
+    ],
+    "typedWitness": "tooling/ci-budgets.test.ts"
+  },
+  "abstraction": {
+    "hides": "GitHub Actions job timing retrieval, matrix-name normalization, and duration budget checking behind tooling/ci-budgets.ts.",
+    "callersKnow": [
+      "Budgets are committed in tooling/ci/budgets.json with measured floors documented for Supabase boot and Playwright.",
+      "Any completed job or matrix shard exceeding its budget fails the budgets job and turns check red."
+    ],
+    "deletionTest": "Removing tooling/ci-budgets.ts stops CI from failing when job durations regress.",
+    "alternatives": [
+      {
+        "name": "Enforce budgets by shrinking GitHub Actions timeout-minutes",
+        "rejectedBecause": "Killing jobs with timeout-minutes hides which step regressed and drops test reports."
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "tooling/ci-budgets.ts",
+          "symbol": "evaluateCiBudgets"
+        },
+        "modelAction": "FailOnOverrun"
+      }
+    ],
+    "omitted": [
+      "Live GitHub Actions API response parsing is verified directly on live pull_request runs."
+    ]
+  },
+  "model": {
+    "module": "formal/CiBudgets.tla",
+    "config": "formal/CiBudgets.cfg",
+    "dependencies": [],
+    "bounds": [
+      "Single run budget evaluation with overrunPresent boolean and verdict in {pending, pass, fail}."
+    ],
+    "fairness": ["Weak fairness on ProgressAction"],
+    "invariants": ["TypeOK", "OverrunNeverPasses"],
+    "properties": ["EventuallyEvaluated"]
+  },
+  "negative": {
+    "file": "formal/CiBudgets.tla",
+    "action": "PassWithinBudget",
+    "original": "  /\\ overrunPresent = FALSE",
+    "replacement": "  /\\ TRUE",
+    "defect": "Removing the overrunPresent = FALSE guard lets a run with a budget overrun pass.",
+    "expect": {
+      "kind": "invariant",
+      "name": "OverrunNeverPasses"
+    }
+  },
+  "limits": [
+    "Finite model checks that an overrun cannot pass the budget gate.",
+    "Live GitHub Actions pull_request runs verify the end-to-end API query and budgets pass."
+  ]
+}
