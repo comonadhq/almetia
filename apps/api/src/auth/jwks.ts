@@ -20,6 +20,8 @@ export const ALL_SCOPES = [
   "brain:write",
   "projects:read",
   "projects:write",
+  "capture:read",
+  "capture:write",
 ] as const;
 
 export type ApiScope = (typeof ALL_SCOPES)[number];

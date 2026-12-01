@@ -1,4 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { bootSpaceDb, type SpaceDb, spaces } from "@almetia/db";
 import { createInMemoryJobTransport } from "@almetia/jobs";
 import { eq } from "drizzle-orm";
@@ -211,6 +213,10 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       "/brain/ghostreader",
       "/brain/related-highlights",
       "/brain/search",
+      "/captures",
+      "/captures/detail",
+      "/captures/discard",
+      "/captures/retry",
       "/documents",
       "/documents/detail",
       "/documents/progress",
@@ -690,5 +696,176 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       }),
     });
     expect(deletedPatch.status).toBe(404);
+  });
+
+  test("enforces projects:write on saveUrl with projectId, attaches repeated saveUrl to Project, and serves captures across 3 doors", async () => {
+    const patDocsWriteOnly = "alm_pat_docs_write_only_capture_1234";
+    const patCaptureReadOnly = "alm_pat_capture_read_only_1234";
+    await spaceDb.client`
+      insert into private.api_tokens (space_id, name, token_hash, scopes)
+      values
+        (${space1Id}, 'docs-write-only', ${sha256Hex(patDocsWriteOnly)}, ${["documents:write"]}),
+        (${space1Id}, 'capture-read-only', ${sha256Hex(patCaptureReadOnly)}, ${["capture:read"]})
+    `;
+
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/doors", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+    });
+
+    const createProjResp = await app.request("/v1/projects", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt1}`,
+      },
+      body: JSON.stringify({ name: "Capture Scope Project" }),
+    });
+    expect(createProjResp.status).toBe(200);
+    const createdProj = z
+      .object({ project: z.object({ id: z.string() }) })
+      .parse(await createProjResp.json());
+    const projectId = createdProj.project.id;
+
+    const forbiddenSave = await app.request("/v1/documents/save-url", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${patDocsWriteOnly}`,
+      },
+      body: JSON.stringify({
+        url: "https://almetia.com/notes/capture-scope-test",
+        projectId,
+      }),
+    });
+    expect(forbiddenSave.status).toBe(403);
+
+    const firstSave = await app.request("/v1/documents/save-url", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt1}`,
+      },
+      body: JSON.stringify({
+        url: "https://almetia.com/notes/capture-repeat-attach",
+        title: "Repeat Attach",
+      }),
+    });
+    expect(firstSave.status).toBe(200);
+    const firstBody = z
+      .object({
+        document: z.object({ id: z.string() }),
+        captureEventId: z.string(),
+      })
+      .parse(await firstSave.json());
+
+    const repeatWithProject = await app.request("/v1/documents/save-url", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt1}`,
+      },
+      body: JSON.stringify({
+        url: "https://almetia.com/notes/capture-repeat-attach",
+        title: "Repeat Attach",
+        projectId,
+      }),
+    });
+    expect(repeatWithProject.status).toBe(200);
+
+    const projDetailResp = await app.request(
+      `/v1/projects/detail?id=${projectId}`,
+      { headers: { authorization: `Bearer ${jwt1}` } },
+    );
+    expect(projDetailResp.status).toBe(200);
+    const projDetail = z
+      .object({ documents: z.array(z.object({ id: z.string() })) })
+      .parse(await projDetailResp.json());
+    expect(
+      projDetail.documents.some((doc) => doc.id === firstBody.document.id),
+    ).toBe(true);
+
+    const listRest = await app.request("/v1/captures?limit=20", {
+      headers: { authorization: `Bearer ${patCaptureReadOnly}` },
+    });
+    expect(listRest.status).toBe(200);
+    const listBody = z
+      .object({ captures: z.array(z.object({ id: z.string() })) })
+      .parse(await listRest.json());
+    expect(
+      listBody.captures.some((item) => item.id === firstBody.captureEventId),
+    ).toBe(true);
+
+    const forbiddenDiscard = await app.request("/v1/captures/discard", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${patCaptureReadOnly}`,
+      },
+      body: JSON.stringify({ id: firstBody.captureEventId }),
+    });
+    expect(forbiddenDiscard.status).toBe(403);
+
+    const mcpCaptureGet = await app.request("/mcp", {
+      method: "POST",
+      headers: {
+        ...MCP_HEADERS,
+        authorization: `Bearer ${patCaptureReadOnly}`,
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 21,
+        method: "tools/call",
+        params: {
+          name: "captures_get",
+          arguments: { id: firstBody.captureEventId },
+        },
+      }),
+    });
+    expect(mcpCaptureGet.status).toBe(200);
+    const mcpCaptureBody = z
+      .object({
+        result: z.object({
+          content: z.array(z.object({ text: z.string() })),
+        }),
+      })
+      .parse(await mcpCaptureGet.json());
+    const captureDetail = z
+      .object({ capture: z.object({ id: z.string() }) })
+      .parse(JSON.parse(mcpCaptureBody.result.content[0]?.text ?? "{}"));
+    expect(captureDetail.capture.id).toBe(firstBody.captureEventId);
+  });
+
+  test("keeps Effect orchestration out of apps/api/src/services/captures.ts and captures router doors (ADR 0002)", () => {
+    const serviceSource = readFileSync(
+      resolve(import.meta.dir, "services/captures.ts"),
+      "utf8",
+    );
+    expect(serviceSource).not.toMatch(/from\s+["']effect(?:\/|["'])/);
+
+    const routerSource = readFileSync(
+      resolve(import.meta.dir, "trpc/router.ts"),
+      "utf8",
+    );
+    const capturesRouterMatch =
+      /captures:\s*createTRPCRouter\(\{[\s\S]*?\n  \}\),/.exec(routerSource);
+    expect(capturesRouterMatch).not.toBeNull();
+    const capturesBlock = capturesRouterMatch?.[0] ?? "";
+    expect(capturesBlock).toContain("discard:");
+    expect(capturesBlock).not.toMatch(
+      /\bEffect\.|\bwithSpaceTxEffect\b|\brunDomainEffect\b/,
+    );
+
+    const existingNoteBranchMatch =
+      /if\s*\(recorded\.kind === "existing"\)\s*\{[\s\S]*?return\s*\{[\s\S]*?captureEventId:\s*recorded\.event\.id,[\s\S]*?\};[\s\S]*?\}/.exec(
+        routerSource,
+      );
+    expect(existingNoteBranchMatch).not.toBeNull();
+    const existingNoteBranch = existingNoteBranchMatch?.[0] ?? "";
+    expect(existingNoteBranch).toContain("resultNoteId");
+    expect(existingNoteBranch).not.toMatch(
+      /\bEffect\.|\bwithSpaceTxEffect\b|\brunDomainEffect\b/,
+    );
   });
 });

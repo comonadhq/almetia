@@ -1,9 +1,9 @@
 begin;
 
-select plan(93);
+select plan(115);
 
 -- [control:pgtap-space-isolation] [criterion:RLS-1]
--- 1. All 14 public tables enforce FORCE ROW LEVEL SECURITY.
+-- 1. All 15 public tables enforce FORCE ROW LEVEL SECURITY.
 select is(
   (
     select count(*)::integer
@@ -14,13 +14,13 @@ select is(
       and c.relname in (
         'users', 'spaces', 'sources', 'documents', 'document_snapshots',
         'notes', 'tags', 'highlights', 'recall_cards', 'review_logs',
-        'knowledge_links', 'chunks', 'projects', 'project_items'
+        'knowledge_links', 'chunks', 'projects', 'project_items', 'capture_events'
       )
       and c.relrowsecurity = true
       and c.relforcerowsecurity = true
   ),
-  14,
-  'all 14 public tables enable and force RLS'
+  15,
+  'all 15 public tables enable and force RLS'
 );
 
 -- 2. Private credential tables grant zero privileges to anon and authenticated.
@@ -34,6 +34,12 @@ select ok(
   and not has_table_privilege('authenticated', 'private.oauth_codes', 'SELECT')
   and not has_table_privilege('authenticated', 'private.oauth_clients', 'SELECT'),
   'private.oauth_* tables grant no SELECT to authenticated'
+);
+select ok(
+  not has_table_privilege('authenticated', 'private.space_inbox_slugs', 'SELECT')
+  and not has_table_privilege('authenticated', 'private.space_inbox_slugs', 'INSERT')
+  and not has_table_privilege('anon', 'private.space_inbox_slugs', 'SELECT'),
+  'private.space_inbox_slugs grants zero privileges to authenticated or anon'
 );
 
 -- 3. [criterion:SIGNUP-1] Sign-up trigger creates 1 user + 1 Space atomically.
@@ -199,6 +205,8 @@ begin
     values (proj_id, alice_space, 'Greek Epics', 'Homeric studies');
   insert into public.project_items (id, space_id, project_id, document_id)
     values (proj_item_id, alice_space, proj_id, doc_id);
+  insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload, destination_project_id)
+    values (alice_space, 'web_clip', 'seed-key-1', 'seed-digest-1', '{"kind":"web_clip","url":"https://example.com/odyssey"}'::jsonb, proj_id);
 end $$;
 
 -- Verify Alice sees her own rows (positive control).
@@ -215,6 +223,7 @@ select is((select count(*)::integer from public.knowledge_links), 1, 'Alice read
 select is((select count(*)::integer from public.chunks), 1, 'Alice reads her 1 Chunk');
 select is((select count(*)::integer from public.projects), 1, 'Alice reads her 1 Project');
 select is((select count(*)::integer from public.project_items), 1, 'Alice reads her 1 Project Membership');
+select is((select count(*)::integer from public.capture_events), 1, 'Alice reads her 1 Capture Event');
 
 -- Capture Space IDs as postgres for cross-Space write probes.
 reset role;
@@ -242,6 +251,7 @@ select is((select count(*)::integer from public.knowledge_links), 0, 'Bob reads 
 select is((select count(*)::integer from public.chunks), 0, 'Bob reads 0 Alice chunks');
 select is((select count(*)::integer from public.projects), 0, 'Bob reads 0 Alice projects');
 select is((select count(*)::integer from public.project_items), 0, 'Bob reads 0 Alice project_items');
+select is((select count(*)::integer from public.capture_events), 0, 'Bob reads 0 Alice capture_events');
 
 -- Bob cannot INSERT into Alice's Space.
 select throws_ok(
@@ -256,6 +266,13 @@ select throws_ok(
   '42501',
   null,
   'Bob INSERT into Alice projects fails RLS WITH CHECK'
+);
+
+select throws_ok(
+  $$insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload) values ((select alice_space from _probe_ids), 'web_clip', 'bob-inject', 'd1', '{"kind":"web_clip"}'::jsonb)$$,
+  '42501',
+  null,
+  'Bob INSERT into Alice capture_events fails RLS WITH CHECK'
 );
 
 -- Bob UPDATE / DELETE targeting Alice's Document affects 0 rows.
@@ -328,6 +345,7 @@ select is((select count(*)::integer from public.recall_cards), 0, 'empty claims 
 select is((select count(*)::integer from public.chunks), 0, 'empty claims read 0 chunks');
 select is((select count(*)::integer from public.projects), 0, 'empty claims read 0 projects');
 select is((select count(*)::integer from public.project_items), 0, 'empty claims read 0 project_items');
+select is((select count(*)::integer from public.capture_events), 0, 'empty claims read 0 capture_events');
 
 select throws_ok(
   $$insert into public.documents (space_id, kind, title) values ((select alice_space from _probe_ids), 'web', 'NoClaims')$$,
@@ -410,11 +428,12 @@ select is(
         'review_logs_space_sync_xid_idx',
         'knowledge_links_space_sync_xid_idx',
         'projects_space_sync_xid_idx',
-        'project_items_space_sync_xid_idx'
+        'project_items_space_sync_xid_idx',
+        'capture_events_space_sync_xid_idx'
       )
   ),
-  11,
-  'all 11 synced tables carry composite (space_id, sync_xid, sync_seq) indexes'
+  12,
+  'all 12 synced tables carry composite (space_id, sync_xid, sync_seq) indexes'
 );
 
 select ok(
@@ -428,8 +447,9 @@ select ok(
   and (select sync_xid = pg_current_xact_id()::text::bigint from public.review_logs where card_id = 'aaaaaaaa-0005-4000-8000-000000000005')
   and (select sync_xid = pg_current_xact_id()::text::bigint from public.knowledge_links where from_id = 'aaaaaaaa-0003-4000-8000-000000000003')
   and (select sync_xid = pg_current_xact_id()::text::bigint from public.projects where id = 'aaaaaaaa-0007-4000-8000-000000000007')
-  and (select sync_xid = pg_current_xact_id()::text::bigint from public.project_items where id = 'aaaaaaaa-0008-4000-8000-000000000008'),
-  'all 11 synced tables store writer transaction id on insert'
+  and (select sync_xid = pg_current_xact_id()::text::bigint from public.project_items where id = 'aaaaaaaa-0008-4000-8000-000000000008')
+  and (select sync_xid = pg_current_xact_id()::text::bigint from public.capture_events where idempotency_key = 'seed-key-1'),
+  'all 12 synced tables store writer transaction id on insert'
 );
 
 alter table public.documents disable trigger documents_bump_sync_seq;
@@ -711,21 +731,207 @@ select is(
   'PostgreSQL sha256 backfill formula produces deterministic hex digest'
 );
 
+-- [control:captures-rls-42501] Capture Event state lock, ownership fencing, composite FKs, and purge.
+create temp table _alice_capture_id as
+select id from public.capture_events where idempotency_key = 'seed-key-1';
+grant select on table _alice_capture_id to authenticated;
+
+select set_config('request.jwt.claim.sub', '11111111-1111-4111-8111-111111111111', true);
+select set_config('request.jwt.claims', '{"sub":"11111111-1111-4111-8111-111111111111","role":"authenticated"}', true);
+set local role authenticated;
+
+select throws_ok(
+  $$update public.capture_events set state = 'completed' where id = (select id from _alice_capture_id)$$,
+  '42501',
+  null,
+  'authenticated direct UPDATE on capture_events fails with 42501'
+);
+
+select throws_ok(
+  $$delete from public.capture_events where id = (select id from _alice_capture_id)$$,
+  '42501',
+  null,
+  'authenticated direct DELETE on capture_events fails with 42501'
+);
+
+select throws_ok(
+  $$insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload, state)
+    values ((select alice_space from _probe_ids), 'web_clip', 'client-state-insert', 'd1', '{"kind":"web_clip"}'::jsonb, 'completed')$$,
+  '42501',
+  null,
+  'authenticated INSERT setting capture_events.state fails with 42501'
+);
+
+select throws_ok(
+  $$insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload, retry_count)
+    values ((select alice_space from _probe_ids), 'web_clip', 'client-retry-insert', 'd1', '{"kind":"web_clip"}'::jsonb, 4)$$,
+  '42501',
+  null,
+  'authenticated INSERT setting capture_events.retry_count fails with 42501'
+);
+
+select throws_ok(
+  $$insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+    values ((select alice_space from _probe_ids), 'web_clip', 'seed-key-1', 'seed-digest-1', '{"kind":"web_clip"}'::jsonb)$$,
+  '23505',
+  null,
+  'duplicate (space_id, provider, idempotency_key) fails with unique_violation'
+);
+
+select throws_ok(
+  $$insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+    values ((select alice_space from _probe_ids), 'web_clip', 'null-payload-key', 'd1', null)$$,
+  '23514',
+  null,
+  'null payload on non-purged capture_events row violates payload_purge_check'
+);
+
+select throws_ok(
+  $$select private.purge_completed_capture_payloads(30)$$,
+  '42501',
+  null,
+  'authenticated cannot execute private.purge_completed_capture_payloads'
+);
+
+select ok(
+  (
+    select state = 'completed'
+       and completed_at is not null
+       and sync_xid = pg_current_xact_id()::text::bigint
+    from public.complete_capture_event(
+      (select alice_space from _probe_ids),
+      (select id from public.begin_capture_processing(
+        (select alice_space from _probe_ids),
+        (select id from _alice_capture_id),
+        '11111111-aaaa-4111-8111-111111111111',
+        300
+      )),
+      '11111111-aaaa-4111-8111-111111111111',
+      'aaaaaaaa-0002-4000-8000-000000000002',
+      null,
+      null,
+      false,
+      false
+    )
+  ),
+  'owner can transition capture_events via security definer functions and bump sync_xid'
+);
+
+select is(
+  (
+    select count(*)::integer
+    from public.fail_capture_event(
+      (select alice_space from _probe_ids),
+      (select id from _alice_capture_id),
+      '99999999-aaaa-4999-8999-999999999999',
+      'stale',
+      'stale claim token'
+    )
+  ),
+  0,
+  'stale claim_token cannot transition capture_events'
+);
+
+reset role;
+select set_config('request.jwt.claim.sub', '22222222-2222-4222-8222-222222222222', true);
+select set_config('request.jwt.claims', '{"sub":"22222222-2222-4222-8222-222222222222","role":"authenticated"}', true);
+set local role authenticated;
+
+select throws_ok(
+  $$select * from public.begin_capture_processing((select alice_space from _probe_ids), (select id from _alice_capture_id), '22222222-bbbb-4222-8222-222222222222', 300)$$,
+  '42501',
+  null,
+  'Bob calling begin_capture_processing on Alice Space fails with 42501'
+);
+
+select throws_ok(
+  $$select * from public.discard_capture_event((select alice_space from _probe_ids), (select id from _alice_capture_id))$$,
+  '42501',
+  null,
+  'Bob calling discard_capture_event on Alice Space fails with 42501'
+);
+
+reset role;
+
+select throws_ok(
+  $$insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload, destination_project_id)
+    values ((select alice_space from _probe_ids), 'web_clip', 'fk-proj', 'd1', '{"kind":"web_clip"}'::jsonb, 'bbbbbbbb-0007-4000-8000-000000000007')$$,
+  '23503',
+  null,
+  'cross-Space destination_project_id on capture_events fails composite FK with 23503'
+);
+
+select throws_ok(
+  $$insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload, result_document_id)
+    values ((select alice_space from _probe_ids), 'web_clip', 'fk-doc', 'd1', '{"kind":"web_clip"}'::jsonb, 'bbbbbbbb-0002-4000-8000-000000000002')$$,
+  '23503',
+  null,
+  'cross-Space result_document_id on capture_events fails composite FK with 23503'
+);
+
+select throws_ok(
+  $$insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload, result_highlight_id)
+    values ((select alice_space from _probe_ids), 'highlight', 'fk-hl', 'd1', '{"kind":"highlight"}'::jsonb, 'bbbbbbbb-0004-4000-8000-000000000004')$$,
+  '23503',
+  null,
+  'cross-Space result_highlight_id on capture_events fails composite FK with 23503'
+);
+
+select throws_ok(
+  $$insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload, result_note_id)
+    values ((select alice_space from _probe_ids), 'note', 'fk-note', 'd1', '{"kind":"note"}'::jsonb, 'bbbbbbbb-0003-4000-8000-000000000003')$$,
+  '23503',
+  null,
+  'cross-Space result_note_id on capture_events fails composite FK with 23503'
+);
+
+update public.capture_events
+   set completed_at = now() - interval '31 days'
+ where id = (select id from _alice_capture_id);
+
+select is(
+  private.purge_completed_capture_payloads(30),
+  1,
+  'purge_completed_capture_payloads returns 1 purged row for 31-day completed capture'
+);
+
+select ok(
+  (
+    select payload is null and payload_purged_at is not null and result_document_id = 'aaaaaaaa-0002-4000-8000-000000000002'
+    from public.capture_events
+    where id = (select id from _alice_capture_id)
+  ),
+  'purge_completed_capture_payloads clears 30-day completed payload while keeping result pointers'
+);
+
 select lives_ok(
   $$
   do $carol_cascade$
   declare
     c_space uuid;
+    c_proj uuid := 'cccccccc-0007-4000-8000-000000000007';
     c_doc uuid := 'cccccccc-0002-4000-8000-000000000002';
+    c_hl uuid := 'cccccccc-0004-4000-8000-000000000004';
+    c_note uuid := 'cccccccc-0003-4000-8000-000000000003';
   begin
     select id into c_space from public.spaces where owner_id = '33333333-3333-4333-8333-333333333333';
+    insert into public.projects (id, space_id, name) values (c_proj, c_space, 'Carol Project');
     insert into public.documents (id, space_id, kind, title) values (c_doc, c_space, 'book', 'Carol Book');
-    insert into public.highlights (space_id, document_id, text, content_hash)
-      values (c_space, c_doc, 'Carol Highlight', 'carol-hash-1');
+    insert into public.highlights (id, space_id, document_id, text, content_hash)
+      values (c_hl, c_space, c_doc, 'Carol Highlight', 'carol-hash-1');
+    insert into public.notes (id, space_id, title, slug, body_markdown)
+      values (c_note, c_space, 'Carol Note', 'carol-note', 'Carol body');
+    insert into public.capture_events (
+      space_id, provider, idempotency_key, payload_digest, payload,
+      destination_project_id, result_document_id, result_highlight_id, result_note_id
+    ) values (
+      c_space, 'web_clip', 'carol-cap-1', 'carol-digest', '{"kind":"web_clip"}'::jsonb,
+      c_proj, c_doc, c_hl, c_note
+    );
     delete from public.spaces where id = c_space;
   end $carol_cascade$;
   $$,
-  'Space delete cascades cleanly across documents and highlights with highlights_document_fkey'
+  'Space delete cascades cleanly across documents, highlights, projects, notes, and populated capture_events FKs'
 );
 
 select * from finish();

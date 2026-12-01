@@ -86,6 +86,9 @@ export const SaveUrlInputSchema = z.strictObject({
   title: z.string().min(1).max(500).optional(),
   readingStatus: TriageStateSchema.default("inbox"),
   tags: z.array(z.string().min(1).max(64)).max(20).default([]),
+  projectId: z.uuid().optional(),
+  fallbackToInbox: z.boolean().default(true),
+  idempotencyKey: z.string().trim().min(1).max(256).optional(),
 });
 export type SaveUrlInput = z.infer<typeof SaveUrlInputSchema>;
 
@@ -134,6 +137,7 @@ export const SyncPullQuerySchema = z.strictObject({
 });
 export type SyncPullQuery = z.infer<typeof SyncPullQuerySchema>;
 
+export * from "./captures";
 export * from "./ghostreader";
 export * from "./highlights";
 export * from "./projects";

@@ -6,6 +6,7 @@ import { Effect, Fiber } from "effect";
 import {
   makeSpaceDbLayer,
   runDomainEffect,
+  runPlainEffect,
   ValidationError,
   withSpaceTxEffect,
 } from "./index";
@@ -149,5 +150,21 @@ describe("@almetia/runtime TX-1 size-1 pool guarantees", () => {
       role: "postgres",
       claims: "",
     });
+  });
+
+  test("runPlainEffect maps success, typed failures, and defects into plain results", async () => {
+    const ok = await runPlainEffect(Effect.succeed({ runId: "r1" }));
+    expect(ok).toEqual({ ok: true, value: { runId: "r1" } });
+
+    const failed = await runPlainEffect(
+      Effect.fail(new ValidationError({ message: "bad payload" })),
+    );
+    expect(failed).toEqual({ ok: false, message: "bad payload" });
+
+    const died = await runPlainEffect(Effect.die(new Error("boom")));
+    expect(died.ok).toBe(false);
+    if (!died.ok) {
+      expect(died.message).toContain("boom");
+    }
   });
 });

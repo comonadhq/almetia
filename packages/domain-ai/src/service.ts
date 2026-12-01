@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { createGateway } from "@ai-sdk/gateway";
+import { logWarn } from "@almetia/logger";
 import {
   type GhostreaderElement,
   type GhostreaderResponse,
@@ -355,4 +356,36 @@ export function enrichDocument(input: {
   readonly markdown: string;
 }): Effect.Effect<EnrichmentOutput, AiError, AiService> {
   return Effect.flatMap(AiService, (svc) => svc.enrichDocument(input));
+}
+
+export async function embedTextsWithFallback(
+  texts: readonly string[],
+  options?: {
+    readonly apiKey?: string | undefined;
+    readonly aiLayer?: Layer.Layer<AiService> | undefined;
+  },
+): Promise<readonly (readonly number[])[]> {
+  if (texts.length === 0) return [];
+  const apiKey = options?.apiKey ?? process.env.AI_GATEWAY_API_KEY;
+  const aiLayer =
+    options?.aiLayer ??
+    (apiKey !== undefined && apiKey.trim().length > 0
+      ? makeGatewayAiLayer({ apiKey })
+      : FakeAiLayer);
+  const program = Effect.flatMap(AiService, (svc) =>
+    svc.embedTexts(texts),
+  ).pipe(
+    Effect.catchTag("AiError", (err) =>
+      Effect.sync(() => {
+        logWarn("ai.embed.degraded", {
+          count: texts.length,
+          operation: err.operation,
+          message: err.message,
+        });
+        const empty: readonly (readonly number[])[] = texts.map(() => []);
+        return empty;
+      }),
+    ),
+  );
+  return Effect.runPromise(Effect.provide(program, aiLayer));
 }

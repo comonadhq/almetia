@@ -147,3 +147,29 @@ export async function runDomainEffect<A, E, R>(
   });
   return { ok: false, kind: "defect", correlationId };
 }
+
+export type PlainEffectResult<A> =
+  | { readonly ok: true; readonly value: A }
+  | { readonly ok: false; readonly message: string };
+
+export async function runPlainEffect<A, E>(
+  effect: Effect.Effect<A, E>,
+): Promise<PlainEffectResult<A>> {
+  const exit = await Effect.runPromiseExit(effect);
+  if (Exit.isSuccess(exit)) {
+    return { ok: true, value: exit.value };
+  }
+  const failure = Cause.failureOption(exit.cause);
+  if (Option.isSome(failure)) {
+    const err = failure.value;
+    if (
+      typeof err === "object" &&
+      err !== null &&
+      "message" in err &&
+      typeof err.message === "string"
+    ) {
+      return { ok: false, message: err.message };
+    }
+  }
+  return { ok: false, message: Cause.pretty(exit.cause) };
+}

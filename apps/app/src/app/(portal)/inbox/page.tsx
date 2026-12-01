@@ -2,6 +2,7 @@
 
 import type { BrainState, TriageState } from "@almetia/schemas";
 import {
+  Badge,
   Button,
   Card,
   CardContent,
@@ -17,13 +18,17 @@ import {
   TabsTab,
   toast,
 } from "@almetia/ui";
-import { Plus, RefreshCw } from "lucide-react";
+import { Plus, RefreshCw, RotateCcw, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { DocumentListCard } from "@/components/document-list-card";
 import {
+  type CaptureListItem,
   createApiClient,
   type DocumentItem,
+  discardCapture,
   fetchTriageQueue,
+  listCaptures,
+  retryCapture,
   retryDocumentCache,
   saveUrl,
   triageDocument,
@@ -45,6 +50,142 @@ const TRIAGE_TABS: readonly {
   { value: "archived", label: "Archived" },
 ];
 
+function FailedCapturesCard({
+  refreshTick,
+  onRetried,
+}: {
+  readonly refreshTick: number;
+  readonly onRetried: () => void;
+}) {
+  const [failedCaptures, setFailedCaptures] = useState<
+    readonly CaptureListItem[]
+  >([]);
+  const [busyCaptureId, setBusyCaptureId] = useState<string | null>(null);
+
+  const loadFailedCaptures = useCallback(async () => {
+    try {
+      const client = createApiClient();
+      const res = await listCaptures(client, {
+        state: "failed",
+        includeExpiredProcessing: true,
+        limit: 20,
+      });
+      setFailedCaptures(res.captures);
+    } catch {
+      setFailedCaptures([]);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadFailedCaptures();
+  }, [loadFailedCaptures, refreshTick]);
+
+  async function handleRetryCapture(captureId: string) {
+    setBusyCaptureId(captureId);
+    try {
+      const client = createApiClient();
+      const res = await retryCapture(client, captureId);
+      if (res.jobQueued) {
+        toast.success("Capture replay queued.");
+      } else {
+        toast.error(
+          res.capture.errorMessage ?? "Capture replay could not be queued.",
+        );
+      }
+      await loadFailedCaptures();
+      onRetried();
+    } catch (err) {
+      toast.error(
+        err instanceof Error ? err.message : "Failed to retry capture.",
+      );
+    } finally {
+      setBusyCaptureId((prev) => (prev === captureId ? null : prev));
+    }
+  }
+
+  async function handleDiscardCapture(captureId: string) {
+    setBusyCaptureId(captureId);
+    try {
+      const client = createApiClient();
+      await discardCapture(client, captureId);
+      toast.success("Failed capture discarded.");
+      await loadFailedCaptures();
+    } catch (err) {
+      toast.error(
+        err instanceof Error ? err.message : "Failed to discard capture.",
+      );
+    } finally {
+      setBusyCaptureId((prev) => (prev === captureId ? null : prev));
+    }
+  }
+
+  if (failedCaptures.length === 0) {
+    return null;
+  }
+
+  return (
+    <Card>
+      <CardHeader className="flex flex-row items-center justify-between gap-2">
+        <CardTitle className="text-sm font-medium">
+          Failed captures ({failedCaptures.length})
+        </CardTitle>
+        <Badge variant="destructive">Needs action</Badge>
+      </CardHeader>
+      <CardContent>
+        <ul className="flex flex-col gap-3">
+          {failedCaptures.map((capture) => {
+            const isBusy = busyCaptureId === capture.id;
+            return (
+              <li
+                key={capture.id}
+                className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-muted/40 p-3"
+              >
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Badge variant="outline">{capture.provider}</Badge>
+                    <span className="text-xs text-muted-foreground">
+                      Retries: {capture.retryCount}
+                    </span>
+                  </div>
+                  <p className="text-sm text-foreground">
+                    {capture.errorMessage ??
+                      capture.errorCode ??
+                      (capture.state === "processing"
+                        ? "Capture lease expired before completion"
+                        : "Capture processing failed")}
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={isBusy}
+                    onClick={() => void handleRetryCapture(capture.id)}
+                  >
+                    <RotateCcw className="size-3.5" aria-hidden="true" />
+                    <span>Retry</span>
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    disabled={isBusy}
+                    onClick={() => void handleDiscardCapture(capture.id)}
+                  >
+                    <Trash2 className="size-3.5" aria-hidden="true" />
+                    <span>Discard</span>
+                  </Button>
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      </CardContent>
+    </Card>
+  );
+}
+
 export default function TriageQueuePage() {
   const [activeTab, setActiveTab] = useState<TriageState>("inbox");
   const [loadedDocuments, setLoadedDocuments] = useState<
@@ -55,6 +196,7 @@ export default function TriageQueuePage() {
   const [titleInput, setTitleInput] = useState("");
   const [saving, setSaving] = useState(false);
   const [retryingId, setRetryingId] = useState<string | null>(null);
+  const [captureRefreshTick, setCaptureRefreshTick] = useState(0);
   const [requestGuard] = useState(() =>
     createLatestRequestGuard<TriageState>("inbox"),
   );
@@ -187,13 +329,21 @@ export default function TriageQueuePage() {
           type="button"
           variant="outline"
           size="sm"
-          onClick={() => void loadQueue(activeTab)}
+          onClick={() => {
+            void loadQueue(activeTab);
+            setCaptureRefreshTick((tick) => tick + 1);
+          }}
           disabled={loading}
         >
           <RefreshCw className="size-3.5" aria-hidden="true" />
           <span>Refresh</span>
         </Button>
       </header>
+
+      <FailedCapturesCard
+        refreshTick={captureRefreshTick}
+        onRetried={() => void loadQueue(activeTab)}
+      />
 
       <Card>
         <CardHeader>

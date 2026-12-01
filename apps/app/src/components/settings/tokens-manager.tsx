@@ -51,6 +51,7 @@ const SCOPE_PRESETS: readonly {
       "recall:read",
       "brain:read",
       "projects:read",
+      "capture:read",
     ],
   },
   {
@@ -63,6 +64,8 @@ const SCOPE_PRESETS: readonly {
       "highlights:write",
       "projects:read",
       "projects:write",
+      "capture:read",
+      "capture:write",
     ],
   },
 ];

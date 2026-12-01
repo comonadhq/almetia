@@ -1,0 +1,1888 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { createHash, randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import {
+  bootSpaceDb,
+  captureEvents,
+  chunks,
+  documents,
+  documentSnapshots,
+  highlights,
+  knowledgeLinks,
+  notes,
+  recallCards,
+  type SpaceDb,
+  spaces,
+  withSpaceTransaction,
+} from "@almetia/db";
+import { IngestionError, WebFetchService } from "@almetia/domain-ingestion";
+import { contentHashMaterial, prepareHighlight } from "@almetia/schemas";
+import { eq, sql } from "drizzle-orm";
+import { Layer } from "effect";
+import {
+  executeCaptureReplay,
+  executePurgeCompletedCapturePayloads,
+} from "./captures";
+import { executeCacheDocumentUrl, sweepStalled } from "./documents";
+
+const DB_URL =
+  process.env.ALMETIA_TEST_DATABASE_URL ??
+  "postgresql://postgres:postgres@127.0.0.1:54922/postgres";
+
+const USER_ID = "aaaa8101-1111-4111-8111-111111111111";
+
+function makeFakeWebFetchLayer(
+  behavior: "ok" | "fail",
+): Layer.Layer<WebFetchService> {
+  return Layer.succeed(WebFetchService, {
+    fetchHtml: async (rawUrl: string) => {
+      if (behavior === "fail") {
+        throw new IngestionError({
+          url: rawUrl,
+          stage: "fetch",
+          code: "network_error",
+          message: "Simulated upstream fetch failure",
+        });
+      }
+      return "<html><head><title>Replayed Essay</title></head><body><article><h1>Replayed Essay</h1><p>This essay cached cleanly during replay and contains enough words for clean extraction.</p></article></body></html>";
+    },
+  });
+}
+
+describe("apps/tasks capture replay, URL status sync, and 30-day purge", () => {
+  let spaceDb: SpaceDb;
+  let spaceId = "";
+
+  beforeAll(async () => {
+    spaceDb = bootSpaceDb({ connectionString: DB_URL, max: 4 });
+    await spaceDb.client`
+      insert into auth.users (id, email)
+      values (${USER_ID}, 'tasks-cap@almetia.test')
+      on conflict (id) do nothing
+    `;
+    const rows = await spaceDb.db
+      .select({ id: spaces.id })
+      .from(spaces)
+      .where(eq(spaces.ownerId, USER_ID))
+      .limit(1);
+    if (rows[0] === undefined) {
+      throw new Error("Expected Space for tasks capture test user");
+    }
+    spaceId = rows[0].id;
+  });
+
+  afterAll(async () => {
+    await spaceDb.client`delete from auth.users where id = ${USER_ID}`;
+    await spaceDb.close();
+  });
+
+  test("executeCacheDocumentUrl transitions linked Capture Events to failed on extraction failure and completed on ready", async () => {
+    const claimToken = randomUUID();
+    const seeded = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const [doc] = await tx
+          .insert(documents)
+          .values({
+            spaceId,
+            kind: "web",
+            title: "https://example.com/task-sync",
+            canonicalUrl: "https://example.com/task-sync",
+            readingStatus: "inbox",
+            brainStatus: "none",
+            fetchStatus: "pending",
+          })
+          .returning({ id: documents.id });
+        if (doc === undefined) throw new Error("Failed to seed doc");
+        const inserted = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'web_clip', ${`sync-${Date.now()}`}, 'd1', ${JSON.stringify({ kind: "web_clip", url: "https://example.com/task-sync" })}::jsonb)
+          returning id::text as id
+        `);
+        const eventId = String(Array.from(inserted)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${eventId}::uuid, ${claimToken}::uuid, 300)
+        `);
+        await tx.execute(sql`
+          select id from public.link_capture_event_result(${spaceId}::uuid, ${eventId}::uuid, ${claimToken}::uuid, ${doc.id}::uuid, false, false, 300)
+        `);
+        return { docId: doc.id, eventId };
+      },
+    );
+
+    const failedFetch = await executeCacheDocumentUrl(
+      { spaceId, documentId: seeded.docId },
+      { spaceDb, webFetchLayer: makeFakeWebFetchLayer("fail") },
+    );
+    expect(failedFetch.status).toBe("failed");
+
+    const afterFail = await spaceDb.db
+      .select()
+      .from(captureEvents)
+      .where(eq(captureEvents.id, seeded.eventId))
+      .limit(1);
+    expect(afterFail[0]?.state).toBe("failed");
+    expect(afterFail[0]?.errorCode).toBe("network_error");
+
+    const replayClaimToken = randomUUID();
+    await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        await tx.execute(sql`
+          select id from public.claim_capture_retry(${spaceId}::uuid, ${seeded.eventId}::uuid, ${replayClaimToken}::uuid, 5, 300)
+        `);
+      },
+    );
+
+    const replayed = await executeCaptureReplay(
+      {
+        spaceId,
+        captureEventId: seeded.eventId,
+        claimToken: replayClaimToken,
+      },
+      { spaceDb, webFetchLayer: makeFakeWebFetchLayer("ok") },
+    );
+    expect(replayed.outcome).toBe("completed");
+
+    const afterReplay = await spaceDb.db
+      .select()
+      .from(captureEvents)
+      .where(eq(captureEvents.id, seeded.eventId))
+      .limit(1);
+    expect(afterReplay[0]?.state).toBe("completed");
+    expect(afterReplay[0]?.completedAt).not.toBeNull();
+    expect(afterReplay[0]?.resultDocumentId).toBe(seeded.docId);
+  });
+
+  test("executeCaptureReplay fences out discarded captures and replays note captures", async () => {
+    const discardedClaim = randomUUID();
+    const noteClaim = randomUUID();
+    const seeded = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const dRes = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'note', ${`disc-${Date.now()}`}, 'd2', ${JSON.stringify({ title: "Discarded Note", slug: "discarded-note", bodyMarkdown: "skip" })}::jsonb)
+          returning id::text as id
+        `);
+        const discardedId = String(Array.from(dRes)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${discardedId}::uuid, ${discardedClaim}::uuid, 300)
+        `);
+        await tx.execute(sql`
+          select id from public.discard_capture_event(${spaceId}::uuid, ${discardedId}::uuid)
+        `);
+
+        const nRes = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'note', ${`note-${Date.now()}`}, 'd3', ${JSON.stringify({ title: "Replayed Note", slug: "replayed-note", bodyMarkdown: "Recovered body" })}::jsonb)
+          returning id::text as id
+        `);
+        const noteEventId = String(Array.from(nRes)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${noteEventId}::uuid, ${noteClaim}::uuid, 300)
+        `);
+        return { discardedId, noteEventId };
+      },
+    );
+
+    const fenced = await executeCaptureReplay(
+      {
+        spaceId,
+        captureEventId: seeded.discardedId,
+        claimToken: discardedClaim,
+      },
+      { spaceDb },
+    );
+    expect(fenced.outcome).toBe("fenced_out");
+
+    const noteReplay = await executeCaptureReplay(
+      {
+        spaceId,
+        captureEventId: seeded.noteEventId,
+        claimToken: noteClaim,
+      },
+      { spaceDb },
+    );
+    expect(noteReplay.outcome).toBe("completed");
+    if (noteReplay.outcome === "completed") {
+      expect(noteReplay.resultNoteId).toBeTruthy();
+    }
+    const storedNotes = await spaceDb.db
+      .select({ slug: notes.slug })
+      .from(notes)
+      .where(eq(notes.spaceId, spaceId));
+    expect(storedNotes.some((n) => n.slug === "replayed-note")).toBe(true);
+    expect(storedNotes.some((n) => n.slug === "discarded-note")).toBe(false);
+  });
+
+  test("[control:captures-purge-30d] executePurgeCompletedCapturePayloads clears only completed captures older than 30 days", async () => {
+    const oldClaim = randomUUID();
+    const recentClaim = randomUUID();
+    const failedClaim = randomUUID();
+
+    const ids = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const makeRow = async (
+          key: string,
+          payload: Record<string, unknown>,
+        ) => {
+          const res = await tx.execute(sql`
+            insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+            values (${spaceId}::uuid, 'note', ${key}, 'dp', ${JSON.stringify(payload)}::jsonb)
+            returning id::text as id
+          `);
+          return String(Array.from(res)[0]?.id ?? "");
+        };
+
+        const oldCompletedId = await makeRow(`old-${Date.now()}`, {
+          kind: "note",
+          slug: "old-one",
+        });
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${oldCompletedId}::uuid, ${oldClaim}::uuid, 300)
+        `);
+        await tx.execute(sql`
+          select id from public.complete_capture_event(${spaceId}::uuid, ${oldCompletedId}::uuid, ${oldClaim}::uuid, null, null, null, false, false)
+        `);
+
+        const recentCompletedId = await makeRow(`recent-${Date.now()}`, {
+          kind: "note",
+          slug: "recent-one",
+        });
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${recentCompletedId}::uuid, ${recentClaim}::uuid, 300)
+        `);
+        await tx.execute(sql`
+          select id from public.complete_capture_event(${spaceId}::uuid, ${recentCompletedId}::uuid, ${recentClaim}::uuid, null, null, null, false, false)
+        `);
+
+        const oldFailedId = await makeRow(`failed-${Date.now()}`, {
+          kind: "note",
+          slug: "failed-one",
+        });
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${oldFailedId}::uuid, ${failedClaim}::uuid, 300)
+        `);
+        await tx.execute(sql`
+          select id from public.fail_capture_event(${spaceId}::uuid, ${oldFailedId}::uuid, ${failedClaim}::uuid, 'err', 'still failed', false, false)
+        `);
+        return { oldCompletedId, recentCompletedId, oldFailedId };
+      },
+    );
+
+    await spaceDb.client`
+      update public.capture_events
+         set completed_at = now() - interval '31 days'
+       where id = ${ids.oldCompletedId}::uuid
+    `;
+    await spaceDb.client`
+      update public.capture_events
+         set updated_at = now() - interval '45 days', created_at = now() - interval '45 days'
+       where id = ${ids.oldFailedId}::uuid
+    `;
+
+    const purged = await executePurgeCompletedCapturePayloads(spaceDb, 30);
+    expect(purged.purgedCount).toBeGreaterThanOrEqual(1);
+
+    const [oldCompleted] = await spaceDb.db
+      .select()
+      .from(captureEvents)
+      .where(eq(captureEvents.id, ids.oldCompletedId));
+    const [recentCompleted] = await spaceDb.db
+      .select()
+      .from(captureEvents)
+      .where(eq(captureEvents.id, ids.recentCompletedId));
+    const [oldFailed] = await spaceDb.db
+      .select()
+      .from(captureEvents)
+      .where(eq(captureEvents.id, ids.oldFailedId));
+
+    expect(oldCompleted?.payload).toBeNull();
+    expect(oldCompleted?.payloadPurgedAt).not.toBeNull();
+    expect(recentCompleted?.payload).not.toBeNull();
+    expect(recentCompleted?.payloadPurgedAt).toBeNull();
+    expect(oldFailed?.payload).not.toBeNull();
+    expect(oldFailed?.payloadPurgedAt).toBeNull();
+  });
+
+  test("rolls back Note writes when a Capture Event is discarded before replay commits", async () => {
+    const claimToken = randomUUID();
+    const slug = `fenced-rollback-${Date.now()}`;
+    const seeded = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const [existingNote] = await tx
+          .insert(notes)
+          .values({
+            spaceId,
+            title: "Original Safe Title",
+            slug,
+            bodyMarkdown: "Original safe body",
+          })
+          .returning({ id: notes.id });
+        if (existingNote === undefined) throw new Error("Failed to seed note");
+        const inserted = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'note', ${`fence-race-${Date.now()}`}, 'dfence', ${JSON.stringify({ title: "Stale Discarded Title", slug, bodyMarkdown: "OVERWRITTEN BY DISCARDED REPLAY" })}::jsonb)
+          returning id::text as id
+        `);
+        const eventId = String(Array.from(inserted)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${eventId}::uuid, ${claimToken}::uuid, 300)
+        `);
+        return { noteId: existingNote.id, eventId };
+      },
+    );
+
+    const holdStarted = Promise.withResolvers<void>();
+    const releaseHold = Promise.withResolvers<void>();
+    const lockerPromise = spaceDb.client.begin(async (txSql) => {
+      await txSql`select id from public.notes where id = ${seeded.noteId}::uuid for update`;
+      holdStarted.resolve();
+      await releaseHold.promise;
+    });
+
+    await holdStarted.promise;
+
+    const replayPromise = executeCaptureReplay(
+      { spaceId, captureEventId: seeded.eventId, claimToken },
+      { spaceDb },
+    );
+
+    const deadline = Date.now() + 5_000;
+    while (Date.now() < deadline) {
+      const blocked = await spaceDb.client<{ readonly count: string }[]>`
+        select count(*)::text as count
+        from pg_locks l
+        where l.locktype = 'transactionid' and not l.granted
+      `;
+      if (Number(blocked[0]?.count ?? "0") > 0) break;
+      await Bun.sleep(15);
+    }
+
+    await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        await tx.execute(sql`
+          select id from public.discard_capture_event(${spaceId}::uuid, ${seeded.eventId}::uuid)
+        `);
+      },
+    );
+
+    releaseHold.resolve();
+    await lockerPromise;
+    const replayResult = await replayPromise;
+
+    expect(replayResult.outcome).toBe("fenced_out");
+
+    const [afterNote] = await spaceDb.db
+      .select({
+        title: notes.title,
+        bodyMarkdown: notes.bodyMarkdown,
+      })
+      .from(notes)
+      .where(eq(notes.id, seeded.noteId))
+      .limit(1);
+    expect(afterNote?.title).toBe("Original Safe Title");
+    expect(afterNote?.bodyMarkdown).toBe("Original safe body");
+  });
+
+  test("attaches replayed Kindle highlights to an existing book matched by ASIN instead of skipping", async () => {
+    const claimToken = randomUUID();
+    const asin = "B08MATCH99";
+    const seeded = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const [existingBook] = await tx
+          .insert(documents)
+          .values({
+            spaceId,
+            kind: "book",
+            title: "Existing Kindle Book",
+            author: "Seneca",
+            canonicalUrl: null,
+            asin,
+            externalId: `kindle:${asin}`,
+            readingStatus: "archived",
+            brainStatus: "evergreen",
+            fetchStatus: "ready",
+          })
+          .returning({ id: documents.id });
+        if (existingBook === undefined) throw new Error("Failed to seed book");
+
+        const annotationsHtml = `
+          <div id="kp-notebook-annotations">
+            <div class="a-row a-spacing-base">
+              <span id="annotationHighlightHeader">Yellow highlight | Location: 412</span>
+              <span id="highlight">Replay must attach to the existing ASIN book instead of skipping.</span>
+            </div>
+          </div>
+        `;
+        const inserted = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'kindle_cloud', ${`kindle-match-${Date.now()}`}, 'dkindle', ${JSON.stringify({ asin, title: "Existing Kindle Book", author: "Seneca", annotationsHtml })}::jsonb)
+          returning id::text as id
+        `);
+        const eventId = String(Array.from(inserted)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${eventId}::uuid, ${claimToken}::uuid, 300)
+        `);
+        return { bookId: existingBook.id, eventId };
+      },
+    );
+
+    const replayed = await executeCaptureReplay(
+      { spaceId, captureEventId: seeded.eventId, claimToken },
+      { spaceDb },
+    );
+    expect(replayed.outcome).toBe("completed");
+    if (replayed.outcome === "completed") {
+      expect(replayed.resultDocumentId).toBe(seeded.bookId);
+    }
+
+    const attached = await spaceDb.db
+      .select({ text: highlights.text })
+      .from(highlights)
+      .where(eq(highlights.documentId, seeded.bookId));
+    expect(
+      attached.some((row) =>
+        row.text.includes("Replay must attach to the existing ASIN book"),
+      ),
+    ).toBe(true);
+  });
+
+  test("rebuilds the Note search chunks row when replaying created and updated Note captures", async () => {
+    const createClaim = randomUUID();
+    const updateClaim = randomUUID();
+    const slug = `indexed-note-${Date.now()}`;
+
+    const seeded = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const res1 = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'note', ${`note-idx-1-${Date.now()}`}, 'didx1', ${JSON.stringify({ title: "Indexed Title v1", slug, bodyMarkdown: "Searchable body v1" })}::jsonb)
+          returning id::text as id
+        `);
+        const createEventId = String(Array.from(res1)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${createEventId}::uuid, ${createClaim}::uuid, 300)
+        `);
+
+        const res2 = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'note', ${`note-idx-2-${Date.now()}`}, 'didx2', ${JSON.stringify({ title: "Indexed Title v2", slug, bodyMarkdown: "Refreshed searchable body v2" })}::jsonb)
+          returning id::text as id
+        `);
+        const updateEventId = String(Array.from(res2)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${updateEventId}::uuid, ${updateClaim}::uuid, 300)
+        `);
+        return { createEventId, updateEventId };
+      },
+    );
+
+    const first = await executeCaptureReplay(
+      {
+        spaceId,
+        captureEventId: seeded.createEventId,
+        claimToken: createClaim,
+      },
+      { spaceDb },
+    );
+    expect(first.outcome).toBe("completed");
+    if (first.outcome !== "completed" || !first.resultNoteId) {
+      throw new Error("Expected note replay to return resultNoteId");
+    }
+
+    const chunksAfterCreate = await spaceDb.db
+      .select({ content: chunks.content })
+      .from(chunks)
+      .where(eq(chunks.noteId, first.resultNoteId));
+    expect(chunksAfterCreate.map((c) => c.content)).toEqual([
+      "Indexed Title v1\n\nSearchable body v1",
+    ]);
+
+    const second = await executeCaptureReplay(
+      {
+        spaceId,
+        captureEventId: seeded.updateEventId,
+        claimToken: updateClaim,
+      },
+      { spaceDb },
+    );
+    expect(second.outcome).toBe("completed");
+
+    const chunksAfterUpdate = await spaceDb.db
+      .select({ content: chunks.content })
+      .from(chunks)
+      .where(eq(chunks.noteId, first.resultNoteId));
+    expect(chunksAfterUpdate.map((c) => c.content)).toEqual([
+      "Indexed Title v2\n\nRefreshed searchable body v2",
+    ]);
+  });
+
+  test("rejects Highlight capture replay with invalid_anchor when anchor snapshot belongs to another Document", async () => {
+    const claimToken = randomUUID();
+    const seeded = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const [docA] = await tx
+          .insert(documents)
+          .values({
+            spaceId,
+            kind: "web",
+            title: "Anchor Target Doc A",
+            canonicalUrl: `https://example.com/anchor-a-${Date.now()}`,
+            readingStatus: "inbox",
+            brainStatus: "none",
+            fetchStatus: "ready",
+          })
+          .returning({ id: documents.id });
+        const [docB] = await tx
+          .insert(documents)
+          .values({
+            spaceId,
+            kind: "web",
+            title: "Anchor Owner Doc B",
+            canonicalUrl: `https://example.com/anchor-b-${Date.now()}`,
+            readingStatus: "inbox",
+            brainStatus: "none",
+            fetchStatus: "ready",
+          })
+          .returning({ id: documents.id });
+        if (docA === undefined || docB === undefined) {
+          throw new Error("Failed to seed anchor docs");
+        }
+        const [snapB] = await tx
+          .insert(documentSnapshots)
+          .values({
+            spaceId,
+            documentId: docB.id,
+            markdownContent: "Doc B body text",
+            sanitizedHtml: "<p>Doc B body text</p>",
+            extractedWith: "defuddle",
+            contentHash: `snap-b-${Date.now()}`,
+          })
+          .returning({ id: documentSnapshots.id });
+        if (snapB === undefined) throw new Error("Failed to seed snapshot B");
+
+        const payload = {
+          documentId: docA.id,
+          text: "Cross doc anchor",
+          anchor: {
+            snapshotId: snapB.id,
+            exact: "Cross doc anchor",
+            prefix: "",
+            suffix: "",
+            startOffset: 0,
+            endOffset: 16,
+          },
+        };
+        const inserted = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'highlight', ${`hl-bad-anchor-${Date.now()}`}, 'danchor', ${JSON.stringify(payload)}::jsonb)
+          returning id::text as id
+        `);
+        const eventId = String(Array.from(inserted)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${eventId}::uuid, ${claimToken}::uuid, 300)
+        `);
+        return { docAId: docA.id, eventId };
+      },
+    );
+
+    const replayed = await executeCaptureReplay(
+      { spaceId, captureEventId: seeded.eventId, claimToken },
+      { spaceDb },
+    );
+    expect(replayed.outcome).toBe("failed");
+    if (replayed.outcome === "failed") {
+      expect(replayed.errorCode).toBe("invalid_anchor");
+    }
+
+    const insertedHighlights = await spaceDb.db
+      .select({ id: highlights.id })
+      .from(highlights)
+      .where(eq(highlights.documentId, seeded.docAId));
+    expect(insertedHighlights).toHaveLength(0);
+
+    const [eventAfter] = await spaceDb.db
+      .select({
+        state: captureEvents.state,
+        errorCode: captureEvents.errorCode,
+      })
+      .from(captureEvents)
+      .where(eq(captureEvents.id, seeded.eventId))
+      .limit(1);
+    expect(eventAfter?.state).toBe("failed");
+    expect(eventAfter?.errorCode).toBe("invalid_anchor");
+  });
+
+  test("preserves target_conflict on conflicting Standalone Highlight replay while deduplicating exact matches", async () => {
+    const conflictClaim = randomUUID();
+    const dupClaim = randomUUID();
+    const sharedText = `Standalone conflict replay passage ${Date.now()}.`;
+
+    const seeded = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const hash = createHash("sha256")
+          .update(
+            contentHashMaterial({ kind: "standalone" }, sharedText),
+            "utf8",
+          )
+          .digest("hex");
+        const [existing] = await tx
+          .insert(highlights)
+          .values({
+            spaceId,
+            documentId: null,
+            text: sharedText,
+            note: "Original reflection",
+            color: null,
+            provenance: "verified",
+            attributedTo: "Seneca",
+            attributedWork: "Letters",
+            attributedUrl: null,
+            attributedLocator: null,
+            contentHash: hash,
+          })
+          .returning({ id: highlights.id });
+        if (existing === undefined) {
+          throw new Error("Failed to seed standalone highlight");
+        }
+
+        const conflictPayload = {
+          text: sharedText,
+          note: "Different conflicting reflection",
+          provenance: "verified",
+          attributedTo: "Epictetus",
+          attributedWork: "Enchiridion",
+        };
+        const res1 = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'standalone_highlight', ${`sh-conflict-${Date.now()}`}, 'dsh1', ${JSON.stringify(conflictPayload)}::jsonb)
+          returning id::text as id
+        `);
+        const conflictEventId = String(Array.from(res1)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${conflictEventId}::uuid, ${conflictClaim}::uuid, 300)
+        `);
+
+        const dupPayload = {
+          text: sharedText,
+          note: "Original reflection",
+          provenance: "verified",
+          attributedTo: "Seneca",
+          attributedWork: "Letters",
+        };
+        const res2 = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'standalone_highlight', ${`sh-dup-${Date.now()}`}, 'dsh2', ${JSON.stringify(dupPayload)}::jsonb)
+          returning id::text as id
+        `);
+        const dupEventId = String(Array.from(res2)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${dupEventId}::uuid, ${dupClaim}::uuid, 300)
+        `);
+        return { existingId: existing.id, conflictEventId, dupEventId };
+      },
+    );
+
+    const conflictResult = await executeCaptureReplay(
+      {
+        spaceId,
+        captureEventId: seeded.conflictEventId,
+        claimToken: conflictClaim,
+      },
+      { spaceDb },
+    );
+    expect(conflictResult.outcome).toBe("failed");
+    if (conflictResult.outcome === "failed") {
+      expect(conflictResult.errorCode).toBe("target_conflict");
+    }
+
+    const [conflictRow] = await spaceDb.db
+      .select({
+        state: captureEvents.state,
+        errorCode: captureEvents.errorCode,
+        resultHighlightId: captureEvents.resultHighlightId,
+      })
+      .from(captureEvents)
+      .where(eq(captureEvents.id, seeded.conflictEventId))
+      .limit(1);
+    expect(conflictRow?.state).toBe("failed");
+    expect(conflictRow?.errorCode).toBe("target_conflict");
+    expect(conflictRow?.resultHighlightId).toBeNull();
+
+    const dupResult = await executeCaptureReplay(
+      {
+        spaceId,
+        captureEventId: seeded.dupEventId,
+        claimToken: dupClaim,
+      },
+      { spaceDb },
+    );
+    expect(dupResult.outcome).toBe("completed");
+    if (dupResult.outcome === "completed") {
+      expect(dupResult.resultHighlightId).toBe(seeded.existingId);
+    }
+  });
+
+  test("keeps Effect orchestration out of apps/tasks/src/trigger/captures.ts (ADR 0002)", () => {
+    const source = readFileSync(
+      resolve(import.meta.dir, "captures.ts"),
+      "utf8",
+    );
+    expect(source).not.toMatch(/from\s+["']effect(?:\/|["'])/);
+  });
+
+  test("persists requested knowledgeLinks when replaying a Note capture", async () => {
+    const claimToken = randomUUID();
+    const slug = `linked-note-${Date.now()}`;
+
+    const seeded = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const [targetDoc] = await tx
+          .insert(documents)
+          .values({
+            spaceId,
+            kind: "web",
+            title: "Linked Reference Doc",
+            canonicalUrl: `https://example.com/linked-note-target-${Date.now()}`,
+            readingStatus: "inbox",
+            brainStatus: "evergreen",
+            fetchStatus: "ready",
+          })
+          .returning({ id: documents.id });
+        if (targetDoc === undefined) throw new Error("Failed to seed doc");
+        const notePayload = {
+          title: "Synthesis Note With Link",
+          slug,
+          bodyMarkdown: "Connects to the reference document.",
+          links: [
+            {
+              toType: "document",
+              toId: targetDoc.id,
+              relation: "supports",
+            },
+          ],
+        };
+        const inserted = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'note', ${`note-links-${Date.now()}`}, 'dlinks', ${JSON.stringify(notePayload)}::jsonb)
+          returning id::text as id
+        `);
+        const eventId = String(Array.from(inserted)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${eventId}::uuid, ${claimToken}::uuid, 300)
+        `);
+        return { targetDocId: targetDoc.id, eventId };
+      },
+    );
+
+    const replayed = await executeCaptureReplay(
+      { spaceId, captureEventId: seeded.eventId, claimToken },
+      { spaceDb },
+    );
+    expect(replayed.outcome).toBe("completed");
+    if (replayed.outcome !== "completed" || !replayed.resultNoteId) {
+      throw new Error("Expected note replay to complete with resultNoteId");
+    }
+
+    const storedLinks = await spaceDb.db
+      .select({
+        toType: knowledgeLinks.toType,
+        toId: knowledgeLinks.toId,
+        relation: knowledgeLinks.relation,
+      })
+      .from(knowledgeLinks)
+      .where(eq(knowledgeLinks.fromId, replayed.resultNoteId));
+    expect(storedLinks).toEqual([
+      {
+        toType: "document",
+        toId: seeded.targetDocId,
+        relation: "supports",
+      },
+    ]);
+  });
+
+  test("preserves literal script and img text via sanitizePlainTextSnapshot during text-only newsletter replay", async () => {
+    const claimToken = randomUUID();
+    const seeded = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const payload = {
+          from: "Plain Author <plain@example.com>",
+          to: "abc1234567@inbox.almetia.com",
+          subject: "Plain Text Newsletter Replay",
+          text: "Use <script>example</script> and <img> literally.",
+          html: null,
+          messageId: `<plain-replay-${Date.now()}@example.com>`,
+        };
+        const inserted = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'newsletter', ${`nl-plain-${Date.now()}`}, 'dnlplain', ${JSON.stringify(payload)}::jsonb)
+          returning id::text as id
+        `);
+        const eventId = String(Array.from(inserted)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${eventId}::uuid, ${claimToken}::uuid, 300)
+        `);
+        return { eventId };
+      },
+    );
+
+    const replayed = await executeCaptureReplay(
+      { spaceId, captureEventId: seeded.eventId, claimToken },
+      { spaceDb },
+    );
+    expect(replayed.outcome).toBe("completed");
+    if (replayed.outcome !== "completed" || !replayed.resultDocumentId) {
+      throw new Error("Expected newsletter replay to complete with doc ID");
+    }
+
+    const [snap] = await spaceDb.db
+      .select({
+        markdownContent: documentSnapshots.markdownContent,
+        sanitizedHtml: documentSnapshots.sanitizedHtml,
+      })
+      .from(documentSnapshots)
+      .where(eq(documentSnapshots.documentId, replayed.resultDocumentId))
+      .limit(1);
+    expect(snap?.markdownContent).toContain("\\<script>example\\</script>");
+    expect(snap?.markdownContent).toContain("\\<img>");
+    expect(snap?.sanitizedHtml).toContain(
+      "&lt;script&gt;example&lt;/script&gt;",
+    );
+    expect(snap?.sanitizedHtml).not.toContain("<img");
+  });
+
+  test("creates search chunks for replayed Document Highlights, Standalone Highlights, and import batches", async () => {
+    const hlClaim = randomUUID();
+    const shClaim = randomUUID();
+    const impClaim = randomUUID();
+    const uniq = Date.now();
+
+    const seeded = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const [doc] = await tx
+          .insert(documents)
+          .values({
+            spaceId,
+            kind: "web",
+            title: "Indexed Highlight Parent",
+            canonicalUrl: `https://example.com/hl-idx-${uniq}`,
+            readingStatus: "inbox",
+            brainStatus: "none",
+            fetchStatus: "ready",
+          })
+          .returning({ id: documents.id });
+        if (doc === undefined) throw new Error("Failed to seed doc");
+
+        const hlRes = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'highlight', ${`hl-chunk-${uniq}`}, 'dhlc', ${JSON.stringify({ documentId: doc.id, text: `Replayed doc highlight ${uniq}`, note: "Doc hl note" })}::jsonb)
+          returning id::text as id
+        `);
+        const hlEventId = String(Array.from(hlRes)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${hlEventId}::uuid, ${hlClaim}::uuid, 300)
+        `);
+
+        const shRes = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'standalone_highlight', ${`sh-chunk-${uniq}`}, 'dshc', ${JSON.stringify({ text: `Replayed standalone highlight ${uniq}`, note: "Standalone note", provenance: "verified", attributedTo: "Seneca" })}::jsonb)
+          returning id::text as id
+        `);
+        const shEventId = String(Array.from(shRes)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${shEventId}::uuid, ${shClaim}::uuid, 300)
+        `);
+
+        const impPayload = {
+          from: "Essayist <essay@example.com>",
+          to: "abc1234567@inbox.almetia.com",
+          subject: `Indexed Newsletter ${uniq}`,
+          text: `Searchable newsletter chunk body ${uniq}.`,
+          html: null,
+          messageId: `<idx-nl-${uniq}@example.com>`,
+        };
+        const impRes = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'newsletter', ${`imp-chunk-${uniq}`}, 'dimpc', ${JSON.stringify(impPayload)}::jsonb)
+          returning id::text as id
+        `);
+        const impEventId = String(Array.from(impRes)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${impEventId}::uuid, ${impClaim}::uuid, 300)
+        `);
+
+        return { hlEventId, shEventId, impEventId };
+      },
+    );
+
+    const hlReplay = await executeCaptureReplay(
+      { spaceId, captureEventId: seeded.hlEventId, claimToken: hlClaim },
+      { spaceDb },
+    );
+    expect(hlReplay.outcome).toBe("completed");
+    if (hlReplay.outcome !== "completed" || !hlReplay.resultHighlightId) {
+      throw new Error("Expected highlight replay resultHighlightId");
+    }
+    const hlChunks = await spaceDb.db
+      .select({ content: chunks.content })
+      .from(chunks)
+      .where(eq(chunks.highlightId, hlReplay.resultHighlightId));
+    expect(hlChunks.map((c) => c.content)).toEqual([
+      `Replayed doc highlight ${uniq}\n\nNote: Doc hl note`,
+    ]);
+
+    const shReplay = await executeCaptureReplay(
+      { spaceId, captureEventId: seeded.shEventId, claimToken: shClaim },
+      { spaceDb },
+    );
+    expect(shReplay.outcome).toBe("completed");
+    if (shReplay.outcome !== "completed" || !shReplay.resultHighlightId) {
+      throw new Error("Expected standalone replay resultHighlightId");
+    }
+    const shChunks = await spaceDb.db
+      .select({ content: chunks.content })
+      .from(chunks)
+      .where(eq(chunks.highlightId, shReplay.resultHighlightId));
+    expect(shChunks.map((c) => c.content)).toEqual([
+      `Replayed standalone highlight ${uniq}\n\nNote: Standalone note`,
+    ]);
+
+    const impReplay = await executeCaptureReplay(
+      { spaceId, captureEventId: seeded.impEventId, claimToken: impClaim },
+      { spaceDb },
+    );
+    expect(impReplay.outcome).toBe("completed");
+    if (impReplay.outcome !== "completed" || !impReplay.resultDocumentId) {
+      throw new Error("Expected newsletter replay resultDocumentId");
+    }
+    const impChunks = await spaceDb.db
+      .select({ content: chunks.content })
+      .from(chunks)
+      .where(eq(chunks.documentId, impReplay.resultDocumentId));
+    expect(impChunks.length).toBeGreaterThanOrEqual(1);
+    expect(impChunks[0]?.content).toContain(
+      `Searchable newsletter chunk body ${uniq}.`,
+    );
+  });
+
+  test("enrolls replayed Evergreen Document and Kindle Highlights in recallCards while skipping unread none Documents", async () => {
+    const egClaim = randomUUID();
+    const noneClaim = randomUUID();
+    const kindleClaim = randomUUID();
+    const uniq = Date.now();
+    const asin = `B08RC${String(uniq).slice(-5)}`;
+
+    const seeded = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const [egDoc] = await tx
+          .insert(documents)
+          .values({
+            spaceId,
+            kind: "web",
+            title: "Evergreen Recall Doc",
+            canonicalUrl: `https://example.com/eg-recall-${uniq}`,
+            readingStatus: "archived",
+            brainStatus: "evergreen",
+            fetchStatus: "ready",
+          })
+          .returning({ id: documents.id });
+        const [noneDoc] = await tx
+          .insert(documents)
+          .values({
+            spaceId,
+            kind: "web",
+            title: "Unread Inbox Doc",
+            canonicalUrl: `https://example.com/none-recall-${uniq}`,
+            readingStatus: "inbox",
+            brainStatus: "none",
+            fetchStatus: "ready",
+          })
+          .returning({ id: documents.id });
+        if (egDoc === undefined || noneDoc === undefined) {
+          throw new Error("Failed to seed recall docs");
+        }
+
+        const egRes = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'highlight', ${`eg-rc-${uniq}`}, 'degrc', ${JSON.stringify({ documentId: egDoc.id, text: `Evergreen replayed passage ${uniq}`, note: "Remember this" })}::jsonb)
+          returning id::text as id
+        `);
+        const egEventId = String(Array.from(egRes)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${egEventId}::uuid, ${egClaim}::uuid, 300)
+        `);
+
+        const noneRes = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'highlight', ${`none-rc-${uniq}`}, 'dnonerc', ${JSON.stringify({ documentId: noneDoc.id, text: `Unread replayed passage ${uniq}` })}::jsonb)
+          returning id::text as id
+        `);
+        const noneEventId = String(Array.from(noneRes)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${noneEventId}::uuid, ${noneClaim}::uuid, 300)
+        `);
+
+        const annotationsHtml = `
+          <div id="kp-notebook-annotations">
+            <div class="a-row a-spacing-base">
+              <span id="annotationHighlightHeader">Yellow highlight | Location: 108</span>
+              <span id="highlight">Kindle evergreen recall highlight ${uniq}.</span>
+            </div>
+          </div>
+        `;
+        const kindleRes = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'kindle_cloud', ${`k-rc-${uniq}`}, 'dkrc', ${JSON.stringify({ asin, title: "Kindle Recall Book", author: "Seneca", annotationsHtml })}::jsonb)
+          returning id::text as id
+        `);
+        const kindleEventId = String(Array.from(kindleRes)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${kindleEventId}::uuid, ${kindleClaim}::uuid, 300)
+        `);
+
+        return { egEventId, noneEventId, kindleEventId };
+      },
+    );
+
+    const egReplay = await executeCaptureReplay(
+      { spaceId, captureEventId: seeded.egEventId, claimToken: egClaim },
+      { spaceDb },
+    );
+    expect(egReplay.outcome).toBe("completed");
+    if (egReplay.outcome !== "completed" || !egReplay.resultHighlightId) {
+      throw new Error("Expected evergreen highlight replay id");
+    }
+    const egCards = await spaceDb.db
+      .select({ mode: recallCards.mode, front: recallCards.front })
+      .from(recallCards)
+      .where(eq(recallCards.highlightId, egReplay.resultHighlightId));
+    expect(egCards).toEqual([
+      {
+        mode: "passive_resurface",
+        front: `Evergreen replayed passage ${uniq}`,
+      },
+    ]);
+
+    const noneReplay = await executeCaptureReplay(
+      { spaceId, captureEventId: seeded.noneEventId, claimToken: noneClaim },
+      { spaceDb },
+    );
+    expect(noneReplay.outcome).toBe("completed");
+    if (noneReplay.outcome !== "completed" || !noneReplay.resultHighlightId) {
+      throw new Error("Expected unread highlight replay id");
+    }
+    const noneCards = await spaceDb.db
+      .select({ id: recallCards.id })
+      .from(recallCards)
+      .where(eq(recallCards.highlightId, noneReplay.resultHighlightId));
+    expect(noneCards).toHaveLength(0);
+
+    const kindleReplay = await executeCaptureReplay(
+      {
+        spaceId,
+        captureEventId: seeded.kindleEventId,
+        claimToken: kindleClaim,
+      },
+      { spaceDb },
+    );
+    expect(kindleReplay.outcome).toBe("completed");
+    if (
+      kindleReplay.outcome !== "completed" ||
+      !kindleReplay.resultDocumentId
+    ) {
+      throw new Error("Expected kindle replay document id");
+    }
+    const kindleHighlights = await spaceDb.db
+      .select({ id: highlights.id })
+      .from(highlights)
+      .where(eq(highlights.documentId, kindleReplay.resultDocumentId));
+    expect(kindleHighlights).toHaveLength(1);
+    const kindleHighlightId = kindleHighlights[0]?.id ?? "";
+    const kindleCards = await spaceDb.db
+      .select({ mode: recallCards.mode })
+      .from(recallCards)
+      .where(eq(recallCards.highlightId, kindleHighlightId));
+    expect(kindleCards).toEqual([{ mode: "passive_resurface" }]);
+  });
+
+  test("keeps URL Capture Event processing when another fetch worker already holds the Document fetch lease", async () => {
+    const claimToken = randomUUID();
+    const uniq = Date.now();
+    const seeded = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const [doc] = await tx
+          .insert(documents)
+          .values({
+            spaceId,
+            kind: "web",
+            title: "Active Fetch Lease Doc",
+            canonicalUrl: `https://example.com/active-lease-${uniq}`,
+            readingStatus: "inbox",
+            brainStatus: "none",
+            fetchStatus: "fetching",
+          })
+          .returning({ id: documents.id });
+        if (doc === undefined) throw new Error("Failed to seed leased doc");
+
+        const inserted = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'web_clip', ${`lease-clip-${uniq}`}, 'dlease', ${JSON.stringify({ url: `https://example.com/active-lease-${uniq}` })}::jsonb)
+          returning id::text as id
+        `);
+        const eventId = String(Array.from(inserted)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${eventId}::uuid, ${claimToken}::uuid, 300)
+        `);
+        await tx.execute(sql`
+          select id from public.link_capture_event_result(${spaceId}::uuid, ${eventId}::uuid, ${claimToken}::uuid, ${doc.id}::uuid, false, false, 300)
+        `);
+        return { docId: doc.id, eventId };
+      },
+    );
+
+    const replayed = await executeCaptureReplay(
+      { spaceId, captureEventId: seeded.eventId, claimToken },
+      { spaceDb, webFetchLayer: makeFakeWebFetchLayer("ok") },
+    );
+    expect(replayed.outcome).toBe("processing");
+
+    const [afterRow] = await spaceDb.db
+      .select({
+        state: captureEvents.state,
+        claimToken: captureEvents.claimToken,
+        errorCode: captureEvents.errorCode,
+      })
+      .from(captureEvents)
+      .where(eq(captureEvents.id, seeded.eventId))
+      .limit(1);
+    expect(afterRow?.state).toBe("processing");
+    expect(afterRow?.claimToken).toBe(claimToken);
+    expect(afterRow?.errorCode).toBeNull();
+  });
+
+  test("marks highlight-only import replay Documents as ready instead of pending", async () => {
+    const claimToken = randomUUID();
+    const uniq = Date.now();
+    const asin = `B08RDY${String(uniq).slice(-4)}`;
+    const annotationsHtml = `
+      <div id="kp-notebook-annotations">
+        <div class="a-row a-spacing-base">
+          <span id="annotationHighlightHeader">Yellow highlight | Location: 42</span>
+          <span id="highlight">Highlight-only book replay stays ready ${uniq}.</span>
+        </div>
+      </div>
+    `;
+
+    const eventId = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const res = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'kindle_cloud', ${`k-rdy-${uniq}`}, 'dkrdy', ${JSON.stringify({ asin, title: "Highlight-Only Replay Book", author: "Epictetus", annotationsHtml })}::jsonb)
+          returning id::text as id
+        `);
+        const id = String(Array.from(res)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${id}::uuid, ${claimToken}::uuid, 300)
+        `);
+        return id;
+      },
+    );
+
+    const replayed = await executeCaptureReplay(
+      { spaceId, captureEventId: eventId, claimToken },
+      { spaceDb },
+    );
+    expect(replayed.outcome).toBe("completed");
+    if (replayed.outcome !== "completed" || !replayed.resultDocumentId) {
+      throw new Error("Expected highlight-only import replay Document id");
+    }
+
+    const [createdDoc] = await spaceDb.db
+      .select({ fetchStatus: documents.fetchStatus })
+      .from(documents)
+      .where(eq(documents.id, replayed.resultDocumentId))
+      .limit(1);
+    expect(createdDoc?.fetchStatus).toBe("ready");
+  });
+
+  test("locks matched Documents FOR SHARE before replaying imported Highlights so soft-deleted Documents receive no Highlights", async () => {
+    const claimToken = randomUUID();
+    const uniq = Date.now();
+    const asin = `B08DEL${String(uniq).slice(-4)}`;
+    const seeded = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const [existingBook] = await tx
+          .insert(documents)
+          .values({
+            spaceId,
+            kind: "book",
+            title: "Book Deleted Mid-Replay",
+            author: "Marcus Aurelius",
+            canonicalUrl: null,
+            asin,
+            externalId: `kindle:${asin}`,
+            readingStatus: "archived",
+            brainStatus: "evergreen",
+            fetchStatus: "ready",
+          })
+          .returning({ id: documents.id });
+        if (existingBook === undefined) {
+          throw new Error("Failed to seed book for delete race");
+        }
+
+        const annotationsHtml = `
+          <div id="kp-notebook-annotations">
+            <div class="a-row a-spacing-base">
+              <span id="annotationHighlightHeader">Yellow highlight | Location: 99</span>
+              <span id="highlight">Highlight must not attach to a soft-deleted book ${uniq}.</span>
+            </div>
+          </div>
+        `;
+        const inserted = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'kindle_cloud', ${`k-del-race-${uniq}`}, 'dkdel', ${JSON.stringify({ asin, title: "Book Deleted Mid-Replay", author: "Marcus Aurelius", annotationsHtml })}::jsonb)
+          returning id::text as id
+        `);
+        const eventId = String(Array.from(inserted)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${eventId}::uuid, ${claimToken}::uuid, 300)
+        `);
+        return { bookId: existingBook.id, eventId };
+      },
+    );
+
+    const holdStarted = Promise.withResolvers<void>();
+    const releaseDelete = Promise.withResolvers<void>();
+    const deleterPromise = spaceDb.client.begin(async (txSql) => {
+      await txSql`select id from public.documents where id = ${seeded.bookId}::uuid for update`;
+      holdStarted.resolve();
+      await releaseDelete.promise;
+      await txSql`update public.documents set deleted_at = now() where id = ${seeded.bookId}::uuid`;
+    });
+
+    await holdStarted.promise;
+
+    const replayPromise = executeCaptureReplay(
+      { spaceId, captureEventId: seeded.eventId, claimToken },
+      { spaceDb },
+    );
+
+    let sawBlockedWaiter = false;
+    try {
+      const deadline = Date.now() + 5_000;
+      while (Date.now() < deadline) {
+        const blocked = await spaceDb.client<{ readonly count: string }[]>`
+          select count(*)::text as count
+          from pg_locks l
+          where l.locktype = 'transactionid' and not l.granted
+        `;
+        if (Number(blocked[0]?.count ?? "0") > 0) {
+          sawBlockedWaiter = true;
+          break;
+        }
+        await Bun.sleep(15);
+      }
+    } finally {
+      releaseDelete.resolve();
+    }
+
+    await deleterPromise;
+    await replayPromise;
+
+    expect(sawBlockedWaiter).toBe(true);
+    const attached = await spaceDb.db
+      .select({ id: highlights.id })
+      .from(highlights)
+      .where(eq(highlights.documentId, seeded.bookId));
+    expect(attached).toHaveLength(0);
+  });
+
+  test("transitions linked processing Capture Events to failed when sweepStalled recovers a stalled Document", async () => {
+    const claimToken = randomUUID();
+    const uniq = Date.now();
+    const seeded = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const [doc] = await tx
+          .insert(documents)
+          .values({
+            spaceId,
+            kind: "web",
+            title: "Stalled Worker Crash Doc",
+            canonicalUrl: `https://example.com/stalled-capture-${uniq}`,
+            readingStatus: "inbox",
+            brainStatus: "none",
+            fetchStatus: "fetching",
+          })
+          .returning({ id: documents.id });
+        if (doc === undefined) {
+          throw new Error("Failed to seed stalled Document");
+        }
+
+        const inserted = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'web_clip', ${`stalled-clip-${uniq}`}, 'dstall', ${JSON.stringify({ url: `https://example.com/stalled-capture-${uniq}` })}::jsonb)
+          returning id::text as id
+        `);
+        const eventId = String(Array.from(inserted)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${eventId}::uuid, ${claimToken}::uuid, 300)
+        `);
+        await tx.execute(sql`
+          select id from public.link_capture_event_result(${spaceId}::uuid, ${eventId}::uuid, ${claimToken}::uuid, ${doc.id}::uuid, false, false, 300)
+        `);
+        return { docId: doc.id, eventId };
+      },
+    );
+
+    const swept = await sweepStalled(spaceDb, {
+      spaceId,
+      now: new Date(Date.now() + 20 * 60 * 1000),
+    });
+    expect(swept.stalledDocumentIds).toContain(seeded.docId);
+
+    const [captureAfter] = await spaceDb.db
+      .select({
+        state: captureEvents.state,
+        errorCode: captureEvents.errorCode,
+      })
+      .from(captureEvents)
+      .where(eq(captureEvents.id, seeded.eventId))
+      .limit(1);
+    expect(captureAfter?.state).toBe("failed");
+    expect(captureAfter?.errorCode).toBe("stalled");
+  });
+
+  test("matches legacy non-normalized canonicalUrl Documents in both web_clip and import capture replay", async () => {
+    const webClaim = randomUUID();
+    const importClaim = randomUUID();
+    const uniq = Date.now();
+    const legacyUrl = `https://example.com/legacy-replay-${uniq}/?utm_source=digest&utm_medium=email`;
+    const cleanUrl = `https://example.com/legacy-replay-${uniq}`;
+
+    const seeded = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const [legacyDoc] = await tx
+          .insert(documents)
+          .values({
+            spaceId,
+            kind: "web",
+            title: "Legacy Stored URL Doc",
+            canonicalUrl: legacyUrl,
+            readingStatus: "inbox",
+            brainStatus: "evergreen",
+            fetchStatus: "failed",
+            fetchError: "network_error",
+          })
+          .returning({ id: documents.id });
+        if (legacyDoc === undefined) {
+          throw new Error("Failed to seed legacy URL Document");
+        }
+
+        const webInserted = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'web_clip', ${`legacy-web-${uniq}`}, 'dlegw', ${JSON.stringify({ url: cleanUrl })}::jsonb)
+          returning id::text as id
+        `);
+        const webEventId = String(Array.from(webInserted)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${webEventId}::uuid, ${webClaim}::uuid, 300)
+        `);
+
+        const readwisePayload = {
+          format: "v2_json",
+          payload: [
+            {
+              user_book_id: uniq,
+              title: "Legacy Stored URL Doc",
+              author: "Ada",
+              category: "articles",
+              source_url: `${cleanUrl}/`,
+              highlights: [
+                {
+                  id: uniq + 1,
+                  text: `Legacy URL import highlight ${uniq}`,
+                  note: "",
+                  location: 10,
+                },
+              ],
+            },
+          ],
+        };
+        const importInserted = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'readwise', ${`legacy-rw-${uniq}`}, 'dlegr', ${JSON.stringify(readwisePayload)}::jsonb)
+          returning id::text as id
+        `);
+        const importEventId = String(Array.from(importInserted)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${importEventId}::uuid, ${importClaim}::uuid, 300)
+        `);
+
+        return { docId: legacyDoc.id, webEventId, importEventId };
+      },
+    );
+
+    const webReplayed = await executeCaptureReplay(
+      { spaceId, captureEventId: seeded.webEventId, claimToken: webClaim },
+      { spaceDb, webFetchLayer: makeFakeWebFetchLayer("ok") },
+    );
+    expect(webReplayed.outcome).toBe("completed");
+    if (webReplayed.outcome === "completed") {
+      expect(webReplayed.resultDocumentId).toBe(seeded.docId);
+    }
+
+    const importReplayed = await executeCaptureReplay(
+      {
+        spaceId,
+        captureEventId: seeded.importEventId,
+        claimToken: importClaim,
+      },
+      { spaceDb },
+    );
+    expect(importReplayed.outcome).toBe("completed");
+    if (importReplayed.outcome === "completed") {
+      expect(importReplayed.resultDocumentId).toBe(seeded.docId);
+    }
+
+    const attached = await spaceDb.db
+      .select({ text: highlights.text })
+      .from(highlights)
+      .where(eq(highlights.documentId, seeded.docId));
+    expect(
+      attached.some((row) =>
+        row.text.includes(`Legacy URL import highlight ${uniq}`),
+      ),
+    ).toBe(true);
+  });
+
+  test("strips top-level capture envelope kind before strict Apple Books, Kobo, and Newsletter replay validation", async () => {
+    const uniq = Date.now();
+    const cases: {
+      readonly provider: "apple_books" | "kobo" | "newsletter";
+      readonly claimToken: string;
+      readonly payload: Record<string, unknown>;
+    }[] = [
+      {
+        provider: "apple_books",
+        claimToken: randomUUID(),
+        payload: {
+          kind: "apple_books",
+          annotations: [
+            {
+              assetId: `ab-${uniq}`,
+              title: `Apple Books Replay ${uniq}`,
+              author: "Ada",
+              selectedText: `Apple Books highlight ${uniq}`,
+              note: "Margin thought",
+              chapter: "Ch 1",
+              location: "loc-1",
+            },
+          ],
+        },
+      },
+      {
+        provider: "kobo",
+        claimToken: randomUUID(),
+        payload: {
+          kind: "kobo",
+          bookmarks: [
+            {
+              volumeId: `kobo-${uniq}`,
+              title: `Kobo Replay ${uniq}`,
+              author: "Grace",
+              text: `Kobo highlight ${uniq}`,
+              annotation: "Bookmark note",
+              location: "loc-kobo-1",
+            },
+          ],
+        },
+      },
+      {
+        provider: "newsletter",
+        claimToken: randomUUID(),
+        payload: {
+          kind: "newsletter",
+          from: "editor@example.com",
+          to: "inbox-test@inbox.almetia.com",
+          subject: `Newsletter Envelope Replay ${uniq}`,
+          text: "Plain body saved through the API door.",
+        },
+      },
+    ];
+
+    for (const item of cases) {
+      const eventId = await withSpaceTransaction(
+        spaceDb,
+        { userId: USER_ID, role: "authenticated" },
+        async (tx) => {
+          const res = await tx.execute(sql`
+            insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+            values (${spaceId}::uuid, ${item.provider}, ${`env-${item.provider}-${uniq}`}, ${`d-${item.provider}`}, ${JSON.stringify(item.payload)}::jsonb)
+            returning id::text as id
+          `);
+          const id = String(Array.from(res)[0]?.id ?? "");
+          await tx.execute(sql`
+            select id from public.begin_capture_processing(${spaceId}::uuid, ${id}::uuid, ${item.claimToken}::uuid, 300)
+          `);
+          return id;
+        },
+      );
+
+      const replayed = await executeCaptureReplay(
+        { spaceId, captureEventId: eventId, claimToken: item.claimToken },
+        { spaceDb },
+      );
+      expect(replayed.outcome).toBe("completed");
+      if (replayed.outcome === "completed") {
+        expect(replayed.resultDocumentId).not.toBeNull();
+      }
+    }
+  });
+
+  test("derives anchored highlight locations and hashes via prepareHighlight during replay", async () => {
+    const uniq = Date.now();
+    const claimA = randomUUID();
+    const claimB = randomUUID();
+    const sharedText = `Repeated anchored passage ${uniq}`;
+
+    const seeded = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const [doc] = await tx
+          .insert(documents)
+          .values({
+            spaceId,
+            kind: "web",
+            title: `Anchored Replay Doc ${uniq}`,
+            canonicalUrl: `https://example.com/anchored-replay-${uniq}`,
+            readingStatus: "inbox",
+            brainStatus: "none",
+            fetchStatus: "ready",
+          })
+          .returning({ id: documents.id });
+        if (doc === undefined) throw new Error("Failed to seed doc");
+        const [snap] = await tx
+          .insert(documentSnapshots)
+          .values({
+            spaceId,
+            documentId: doc.id,
+            markdownContent: `${sharedText} ... ${sharedText}`,
+            sanitizedHtml: `<p>${sharedText}</p><p>${sharedText}</p>`,
+            extractedWith: "defuddle",
+            contentHash: `anchored-snap-${uniq}`,
+          })
+          .returning({ id: documentSnapshots.id });
+        if (snap === undefined) throw new Error("Failed to seed snapshot");
+
+        const payloadA = {
+          documentId: doc.id,
+          text: `  ${sharedText}  `,
+          anchor: {
+            snapshotId: snap.id,
+            exact: sharedText,
+            prefix: "",
+            suffix: "",
+            startOffset: 10,
+            endOffset: 10 + sharedText.length,
+          },
+        };
+        const payloadB = {
+          documentId: doc.id,
+          text: sharedText,
+          anchor: {
+            snapshotId: snap.id,
+            exact: sharedText,
+            prefix: "",
+            suffix: "",
+            startOffset: 80,
+            endOffset: 80 + sharedText.length,
+          },
+        };
+
+        const resA = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'highlight', ${`hl-anchor-a-${uniq}`}, 'dha', ${JSON.stringify(payloadA)}::jsonb)
+          returning id::text as id
+        `);
+        const eventAId = String(Array.from(resA)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${eventAId}::uuid, ${claimA}::uuid, 300)
+        `);
+
+        const resB = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'highlight', ${`hl-anchor-b-${uniq}`}, 'dhb', ${JSON.stringify(payloadB)}::jsonb)
+          returning id::text as id
+        `);
+        const eventBId = String(Array.from(resB)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${eventBId}::uuid, ${claimB}::uuid, 300)
+        `);
+
+        return { docId: doc.id, snapId: snap.id, eventAId, eventBId };
+      },
+    );
+
+    const replayA = await executeCaptureReplay(
+      { spaceId, captureEventId: seeded.eventAId, claimToken: claimA },
+      { spaceDb },
+    );
+    const replayB = await executeCaptureReplay(
+      { spaceId, captureEventId: seeded.eventBId, claimToken: claimB },
+      { spaceDb },
+    );
+
+    expect(replayA.outcome).toBe("completed");
+    expect(replayB.outcome).toBe("completed");
+    if (replayA.outcome !== "completed" || replayB.outcome !== "completed") {
+      throw new Error("Expected both anchored highlight replays to complete");
+    }
+    expect(replayA.resultHighlightId).not.toBeNull();
+    expect(replayB.resultHighlightId).not.toBeNull();
+    expect(replayA.resultHighlightId).not.toBe(replayB.resultHighlightId);
+
+    const stored = await spaceDb.db
+      .select({
+        id: highlights.id,
+        text: highlights.text,
+        locationStart: highlights.locationStart,
+        contentHash: highlights.contentHash,
+      })
+      .from(highlights)
+      .where(eq(highlights.documentId, seeded.docId));
+
+    expect(stored).toHaveLength(2);
+    const rowA = stored.find((row) => row.id === replayA.resultHighlightId);
+    const rowB = stored.find((row) => row.id === replayB.resultHighlightId);
+    expect(rowA?.text).toBe(sharedText);
+    expect(rowA?.locationStart).toBe("offset:10");
+    expect(rowB?.locationStart).toBe("offset:80");
+
+    const expectedPreparedA = prepareHighlight({
+      kind: "document",
+      documentId: seeded.docId,
+      text: `  ${sharedText}  `,
+      anchor: {
+        snapshotId: seeded.snapId,
+        exact: sharedText,
+        prefix: "",
+        suffix: "",
+        startOffset: 10,
+        endOffset: 10 + sharedText.length,
+      },
+    });
+    const expectedHashA = createHash("sha256")
+      .update(expectedPreparedA.hashMaterial, "utf8")
+      .digest("hex");
+    expect(rowA?.contentHash).toBe(expectedHashA);
+  });
+
+  test("rejects Resend email replay with email_recipient_mismatch when fetched recipients do not match the Space inboxSlug", async () => {
+    const uniq = Date.now();
+    const attackerClaim = randomUUID();
+    const legitClaim = randomUUID();
+
+    const [spaceRow] = await spaceDb.db
+      .select({ inboxSlug: spaces.inboxSlug })
+      .from(spaces)
+      .where(eq(spaces.id, spaceId))
+      .limit(1);
+    if (spaceRow === undefined) {
+      throw new Error("Expected Space inboxSlug");
+    }
+
+    const forgedSubject = `Victim Private Newsletter ${uniq}`;
+    const legitSubject = `Legitimate Space Newsletter ${uniq}`;
+
+    const seeded = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const forgedPayload = {
+          kind: "email",
+          emailId: `victim-email-${uniq}`,
+          from: "private@example.com",
+          to: [`${spaceRow.inboxSlug}@inbox.almetia.com`],
+          subject: forgedSubject,
+        };
+        const resA = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'email', ${`forged-email-${uniq}`}, 'dforged', ${JSON.stringify(forgedPayload)}::jsonb)
+          returning id::text as id
+        `);
+        const forgedEventId = String(Array.from(resA)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${forgedEventId}::uuid, ${attackerClaim}::uuid, 300)
+        `);
+
+        const legitPayload = {
+          kind: "email",
+          emailId: `legit-email-${uniq}`,
+          from: "editor@example.com",
+          to: [`${spaceRow.inboxSlug}@inbox.almetia.com`],
+          subject: legitSubject,
+        };
+        const resB = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'email', ${`legit-email-${uniq}`}, 'dlegit', ${JSON.stringify(legitPayload)}::jsonb)
+          returning id::text as id
+        `);
+        const legitEventId = String(Array.from(resB)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${legitEventId}::uuid, ${legitClaim}::uuid, 300)
+        `);
+        return { forgedEventId, legitEventId };
+      },
+    );
+
+    const forgedReplay = await executeCaptureReplay(
+      {
+        spaceId,
+        captureEventId: seeded.forgedEventId,
+        claimToken: attackerClaim,
+      },
+      {
+        spaceDb,
+        fetchReceivedEmail: async (emailId) => ({
+          id: emailId,
+          from: "private@example.com",
+          to: ["zzzzzzzzzz@inbox.almetia.com"],
+          subject: forgedSubject,
+          html: "<p>Confidential victim body</p>",
+        }),
+      },
+    );
+    expect(forgedReplay.outcome).toBe("failed");
+    if (forgedReplay.outcome === "failed") {
+      expect(forgedReplay.errorCode).toBe("email_recipient_mismatch");
+    }
+
+    const leakedDocs = await spaceDb.db
+      .select({ id: documents.id })
+      .from(documents)
+      .where(eq(documents.title, forgedSubject));
+    expect(leakedDocs).toHaveLength(0);
+
+    const legitReplay = await executeCaptureReplay(
+      {
+        spaceId,
+        captureEventId: seeded.legitEventId,
+        claimToken: legitClaim,
+      },
+      {
+        spaceDb,
+        fetchReceivedEmail: async (emailId) => ({
+          id: emailId,
+          from: "editor@example.com",
+          to: [`${spaceRow.inboxSlug}@inbox.almetia.com`],
+          subject: legitSubject,
+          html: "<p>Legitimate newsletter body</p>",
+        }),
+      },
+    );
+    expect(legitReplay.outcome).toBe("completed");
+  });
+
+  test("preserves Resend email replay authorization after space.rotateInboxSlug while still rejecting foreign slugs", async () => {
+    const uniq = Date.now();
+    const rotatedClaim = randomUUID();
+
+    const [beforeRotate] = await spaceDb.db
+      .select({ inboxSlug: spaces.inboxSlug })
+      .from(spaces)
+      .where(eq(spaces.id, spaceId))
+      .limit(1);
+    if (beforeRotate === undefined) {
+      throw new Error("Expected Space inboxSlug before rotation");
+    }
+    const originalSlug = beforeRotate.inboxSlug;
+
+    const eventId = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const payload = {
+          kind: "email",
+          emailId: `pre-rotation-email-${uniq}`,
+          from: "editor@example.com",
+          to: [`${originalSlug}@inbox.almetia.com`],
+          subject: `Pre-Rotation Newsletter ${uniq}`,
+        };
+        const res = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'email', ${`pre-rot-${uniq}`}, 'dprerot', ${JSON.stringify(payload)}::jsonb)
+          returning id::text as id
+        `);
+        const id = String(Array.from(res)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${id}::uuid, ${rotatedClaim}::uuid, 300)
+        `);
+        const rotatedRaw = await tx.execute(sql`
+          select inbox_slug from public.rotate_space_inbox_slug()
+        `);
+        const newSlug = String(Array.from(rotatedRaw)[0]?.inbox_slug ?? "");
+        expect(newSlug).not.toBe("");
+        expect(newSlug).not.toBe(originalSlug);
+        return id;
+      },
+    );
+
+    const replayAfterRotate = await executeCaptureReplay(
+      {
+        spaceId,
+        captureEventId: eventId,
+        claimToken: rotatedClaim,
+      },
+      {
+        spaceDb,
+        fetchReceivedEmail: async (emailId) => ({
+          id: emailId,
+          from: "editor@example.com",
+          to: [`${originalSlug}@inbox.almetia.com`],
+          subject: `Pre-Rotation Newsletter ${uniq}`,
+          html: "<p>Accepted before inbox slug rotation.</p>",
+        }),
+      },
+    );
+    expect(replayAfterRotate.outcome).toBe("completed");
+  });
+});

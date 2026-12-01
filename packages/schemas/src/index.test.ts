@@ -16,6 +16,7 @@ describe("@almetia/schemas", () => {
       url: "https://almetia.com/odyssey",
       readingStatus: "inbox",
       tags: [],
+      fallbackToInbox: true,
     });
 
     expect(() => SaveUrlInputSchema.parse({ url: "not-a-url" })).toThrow();

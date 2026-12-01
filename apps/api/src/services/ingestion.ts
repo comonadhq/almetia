@@ -140,6 +140,7 @@ export interface ImportSummary {
 
 export interface PersistImportBatchOptions {
   readonly bodyFormat?: CanonicalContentFormat;
+  readonly onFirstDocumentId?: (documentId: string) => void;
 }
 
 export async function persistImportBatch(
@@ -189,6 +190,7 @@ export async function persistImportBatch(
   let highlightsCreated = 0;
   let highlightsSkipped = 0;
   let recallCardsCreated = 0;
+  let notifiedFirstDocument = false;
 
   for (const doc of batch.documents) {
     const normalizedUrl =
@@ -328,6 +330,11 @@ export async function persistImportBatch(
       }
     } else {
       documentsMatched += 1;
+    }
+
+    if (!notifiedFirstDocument) {
+      notifiedFirstDocument = true;
+      options?.onFirstDocumentId?.(documentId);
     }
 
     if (doc.highlights.length > 0) {

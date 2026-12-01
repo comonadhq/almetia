@@ -211,4 +211,37 @@ describe("@almetia/jobs [criterion:JOB-1] [control:trigger-ids-only]", () => {
       { spaceId: SPACE_ID, documentId: DOC_ID },
     ]);
   });
+
+  test("capture.replay enforces IDs-only payload with spaceId, captureEventId, and claimToken", async () => {
+    const transport = createInMemoryJobTransport();
+    const captureEventId = "33333333-3333-4333-8333-333333333333";
+    const claimToken = "44444444-4444-4444-8444-444444444444";
+
+    const dispatched = await Effect.runPromise(
+      dispatchJob(transport, "capture.replay", {
+        spaceId: SPACE_ID,
+        captureEventId,
+        claimToken,
+      }),
+    );
+
+    expect(dispatched.runId.length).toBeGreaterThan(0);
+    expect(transport.runs[0]?.payload).toEqual({
+      spaceId: SPACE_ID,
+      captureEventId,
+      claimToken,
+    });
+
+    const rejected = await Effect.runPromise(
+      Effect.either(
+        dispatchJob(transport, "capture.replay", {
+          spaceId: SPACE_ID,
+          captureEventId,
+          claimToken,
+          rawBody: "forbidden payload",
+        }),
+      ),
+    );
+    expect(rejected._tag).toBe("Left");
+  });
 });

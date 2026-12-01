@@ -6,14 +6,14 @@ import {
 } from "@almetia/connectors";
 import type { SpaceDb } from "@almetia/db";
 import { logError } from "@almetia/logger";
-import {
-  makeSpaceDbLayer,
-  runDomainEffect,
-  withSpaceTxEffect,
-} from "@almetia/runtime";
-import { Effect } from "effect";
 import { Hono } from "hono";
 import { z } from "zod";
+import {
+  reclaimFailedCaptureEvent,
+  recordCaptureEvent,
+  runFencedCaptureMutation,
+  transitionCaptureEvent,
+} from "../services/captures";
 import { persistImportBatch } from "../services/ingestion";
 
 const SVIX_MAX_SKEW_SECONDS = 300;
@@ -248,6 +248,13 @@ export function createInboundWebhookApp(
 
     let newsletterInput: unknown = jsonBody;
     let targetSpace: SpaceOwnerRow | null = null;
+    let explicitCaptureKey: string | undefined =
+      svixHeaders.id?.trim() || undefined;
+    let resendCapturePayload: Record<string, unknown> | null = null;
+    let claimedCapture: {
+      readonly eventId: string;
+      readonly claimToken: string;
+    } | null = null;
 
     const envelope = ResendEventEnvelopeSchema.safeParse(jsonBody);
     if (envelope.success) {
@@ -270,8 +277,31 @@ export function createInboundWebhookApp(
       }
 
       const eventData = receivedEvent.data;
-      let recipients = collectRecipients(eventData);
+      explicitCaptureKey =
+        eventData.email_id.trim() ||
+        eventData.message_id?.trim() ||
+        explicitCaptureKey;
+      const initialRecipients = collectRecipients(eventData);
+      let recipients = [...initialRecipients];
       let inboxSlug = extractInboxSlugFromRecipients(recipients);
+      const hasInlineBody = Boolean(
+        eventData.html?.trim() || eventData.text?.trim(),
+      );
+      resendCapturePayload = {
+        kind: "email",
+        emailId: eventData.email_id,
+        from: eventData.from,
+        to: initialRecipients,
+        subject: eventData.subject ?? null,
+        messageId: eventData.message_id ?? null,
+        receivedAt: eventData.created_at ?? null,
+        ...(hasInlineBody
+          ? {
+              html: eventData.html ?? null,
+              text: eventData.text ?? null,
+            }
+          : {}),
+      };
 
       if (inboxSlug !== null) {
         targetSpace = await lookupSpaceBySlug(spaceDb, inboxSlug);
@@ -281,11 +311,64 @@ export function createInboundWebhookApp(
             404,
           );
         }
+        const actor = {
+          userId: targetSpace.owner_id,
+          spaceId: targetSpace.id,
+        };
+        const recorded = await recordCaptureEvent(spaceDb, actor, {
+          provider: "email",
+          idempotencyKey: explicitCaptureKey ?? `resend:${eventData.email_id}`,
+          payload: resendCapturePayload,
+        });
+        if (recorded.kind === "payload_conflict") {
+          return c.json(
+            {
+              error: "conflict",
+              message: recorded.message,
+              captureEventId: recorded.event.id,
+            },
+            409,
+          );
+        }
+        if (recorded.kind === "project_not_found") {
+          return c.json({ error: "not_found", message: recorded.message }, 404);
+        }
+        if (recorded.kind === "claimed") {
+          claimedCapture = {
+            eventId: recorded.event.id,
+            claimToken: recorded.claimToken,
+          };
+        } else if (recorded.event.state === "failed") {
+          const reclaimed = await reclaimFailedCaptureEvent(
+            spaceDb,
+            actor,
+            recorded.event.id,
+          );
+          if (reclaimed.kind === "claimed") {
+            claimedCapture = {
+              eventId: reclaimed.event.id,
+              claimToken: reclaimed.claimToken,
+            };
+          } else {
+            return c.json(
+              {
+                error: "conflict",
+                message: "Capture Event cannot be reclaimed for delivery",
+                captureEventId: recorded.event.id,
+              },
+              409,
+            );
+          }
+        } else {
+          return c.json({
+            ok: true,
+            inboxSlug,
+            captureEventId: recorded.event.id,
+            deduplicated: true,
+          });
+        }
       }
 
-      const hasInlineBody = Boolean(
-        eventData.html?.trim() || eventData.text?.trim(),
-      );
       let fetched: ResendReceivedEmail | null = null;
 
       if (inboxSlug === null || !hasInlineBody) {
@@ -297,6 +380,20 @@ export function createInboundWebhookApp(
             : null);
 
         if (fetcher === null) {
+          if (targetSpace !== null && claimedCapture !== null) {
+            await transitionCaptureEvent(
+              spaceDb,
+              { userId: targetSpace.owner_id, spaceId: targetSpace.id },
+              {
+                kind: "fail",
+                eventId: claimedCapture.eventId,
+                claimToken: claimedCapture.claimToken,
+                errorCode: "webhook_unconfigured",
+                errorMessage:
+                  "Resend API key is not configured for inbound retrieval",
+              },
+            );
+          }
           return c.json(
             {
               error: "webhook_unconfigured",
@@ -309,10 +406,24 @@ export function createInboundWebhookApp(
         try {
           fetched = await fetcher(eventData.email_id);
         } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
           logError("webhooks.resend_receive_fetch_failed", {
             emailId: eventData.email_id,
-            error: err instanceof Error ? err.message : String(err),
+            error: message,
           });
+          if (targetSpace !== null && claimedCapture !== null) {
+            await transitionCaptureEvent(
+              spaceDb,
+              { userId: targetSpace.owner_id, spaceId: targetSpace.id },
+              {
+                kind: "fail",
+                eventId: claimedCapture.eventId,
+                claimToken: claimedCapture.claimToken,
+                errorCode: "resend_fetch_failed",
+                errorMessage: message,
+              },
+            );
+          }
           return c.json(
             {
               error: "upstream_error",
@@ -348,17 +459,38 @@ export function createInboundWebhookApp(
     try {
       parsed = parseInboundNewsletter(newsletterInput);
     } catch (err) {
-      return c.json(
-        {
-          error: "bad_request",
-          message:
-            err instanceof Error ? err.message : "Invalid newsletter payload",
-        },
-        400,
-      );
+      const message =
+        err instanceof Error ? err.message : "Invalid newsletter payload";
+      if (targetSpace !== null && claimedCapture !== null) {
+        await transitionCaptureEvent(
+          spaceDb,
+          { userId: targetSpace.owner_id, spaceId: targetSpace.id },
+          {
+            kind: "fail",
+            eventId: claimedCapture.eventId,
+            claimToken: claimedCapture.claimToken,
+            errorCode: "invalid_newsletter",
+            errorMessage: message,
+          },
+        );
+      }
+      return c.json({ error: "bad_request", message }, 400);
     }
 
     if (parsed.inboxSlug === null) {
+      if (targetSpace !== null && claimedCapture !== null) {
+        await transitionCaptureEvent(
+          spaceDb,
+          { userId: targetSpace.owner_id, spaceId: targetSpace.id },
+          {
+            kind: "fail",
+            eventId: claimedCapture.eventId,
+            claimToken: claimedCapture.claimToken,
+            errorCode: "missing_inbox_slug",
+            errorMessage: "No Almetia inbox slug found in recipient address",
+          },
+        );
+      }
       return c.json(
         {
           error: "bad_request",
@@ -375,17 +507,113 @@ export function createInboundWebhookApp(
       return c.json({ error: "not_found", message: "Inbox not found" }, 404);
     }
 
-    const layer = makeSpaceDbLayer(spaceDb);
     const spaceId = targetSpace.id;
     const ownerId = targetSpace.owner_id;
-    const result = await runDomainEffect(
-      withSpaceTxEffect({ userId: ownerId, role: "authenticated" }, (tx) =>
-        Effect.promise(() => persistImportBatch(tx, spaceId, parsed.batch)),
-      ),
-      layer,
-    );
+    const actor = { userId: ownerId, spaceId };
+    let captureEventId = claimedCapture?.eventId ?? "";
 
-    if (!result.ok) {
+    if (claimedCapture === null) {
+      const capturePayload: Record<string, unknown> = resendCapturePayload ?? {
+        kind: "email",
+        inboxSlug: parsed.inboxSlug,
+        newsletter:
+          typeof newsletterInput === "object" && newsletterInput !== null
+            ? newsletterInput
+            : { raw: newsletterInput },
+      };
+      const recorded = await recordCaptureEvent(spaceDb, actor, {
+        provider: "email",
+        idempotencyKey: explicitCaptureKey ?? "",
+        payload: capturePayload,
+      });
+      if (recorded.kind === "payload_conflict") {
+        return c.json(
+          {
+            error: "conflict",
+            message: recorded.message,
+            captureEventId: recorded.event.id,
+          },
+          409,
+        );
+      }
+      if (recorded.kind === "project_not_found") {
+        return c.json({ error: "not_found", message: recorded.message }, 404);
+      }
+      captureEventId = recorded.event.id;
+      if (recorded.kind === "claimed") {
+        claimedCapture = {
+          eventId: recorded.event.id,
+          claimToken: recorded.claimToken,
+        };
+      } else if (recorded.event.state === "failed") {
+        const reclaimed = await reclaimFailedCaptureEvent(
+          spaceDb,
+          actor,
+          recorded.event.id,
+        );
+        if (reclaimed.kind === "claimed") {
+          claimedCapture = {
+            eventId: reclaimed.event.id,
+            claimToken: reclaimed.claimToken,
+          };
+        } else {
+          return c.json(
+            {
+              error: "conflict",
+              message: "Capture Event cannot be reclaimed for delivery",
+              captureEventId: recorded.event.id,
+            },
+            409,
+          );
+        }
+      } else {
+        return c.json({
+          ok: true,
+          inboxSlug: parsed.inboxSlug,
+          captureEventId: recorded.event.id,
+          deduplicated: true,
+        });
+      }
+    }
+
+    let fenced: Awaited<
+      ReturnType<
+        typeof runFencedCaptureMutation<
+          Awaited<ReturnType<typeof persistImportBatch>>
+        >
+      >
+    >;
+    try {
+      fenced = await runFencedCaptureMutation(spaceDb, actor, {
+        eventId: claimedCapture.eventId,
+        claimToken: claimedCapture.claimToken,
+        mutate: async (tx) => {
+          let firstDocumentId: string | null = null;
+          const persisted = await persistImportBatch(
+            tx,
+            spaceId,
+            parsed.batch,
+            {
+              onFirstDocumentId: (docId) => {
+                firstDocumentId = docId;
+              },
+            },
+          );
+          return {
+            complete: true,
+            value: persisted,
+            resultDocumentId: firstDocumentId,
+          };
+        },
+      });
+    } catch {
+      await transitionCaptureEvent(spaceDb, actor, {
+        kind: "fail",
+        eventId: claimedCapture.eventId,
+        claimToken: claimedCapture.claimToken,
+        errorCode: "inbound_persist_failed",
+        errorMessage: "Failed to persist inbound newsletter",
+      });
       return c.json(
         {
           error: "internal_error",
@@ -395,7 +623,23 @@ export function createInboundWebhookApp(
       );
     }
 
-    return c.json({ ok: true, inboxSlug: parsed.inboxSlug, ...result.value });
+    if (fenced.kind === "fenced_out") {
+      return c.json(
+        {
+          error: "conflict",
+          message: "Capture Event claim is no longer active",
+          captureEventId,
+        },
+        409,
+      );
+    }
+
+    return c.json({
+      ok: true,
+      inboxSlug: parsed.inboxSlug,
+      captureEventId,
+      ...fenced.value,
+    });
   });
 
   return app;
