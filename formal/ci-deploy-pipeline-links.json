@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "specs": ["formal/ci-deploy-pipeline-contract.md"],
+  "tests": [
+    "tooling/ci-deploy-changes.test.ts",
+    "tooling/deploy-preflight.test.ts"
+  ],
+  "links": [
+    {
+      "criterion": "CI-DEPLOY-GRAPH",
+      "controls": ["ci-deploy-graph", "deploy-preflight"]
+    },
+    {
+      "criterion": "CI-DEPLOY-ISOLATION",
+      "controls": ["ci-deploy-concurrency-and-docker", "vercel-env-workflow"]
+    }
+  ],
+  "exemptions": [
+    {
+      "control": "vercel-env-placeholder",
+      "kind": "regression",
+      "reason": "Preserves existing Vercel sensitive env placeholder guard in tooling/deploy-preflight.test.ts."
+    }
+  ]
+}

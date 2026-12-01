@@ -5,10 +5,6 @@ on:
     branches: [main]
   workflow_dispatch:
 
-concurrency:
-  group: production-main
-  cancel-in-progress: false
-
 permissions:
   contents: read
 
@@ -17,134 +13,131 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
-      api: ${{ steps.filter.outputs.api }}
-      web: ${{ steps.filter.outputs.web }}
-      app: ${{ steps.filter.outputs.app }}
-      docs: ${{ steps.filter.outputs.docs }}
-      tasks: ${{ steps.filter.outputs.tasks }}
+      api: ${{ steps.graph.outputs.api }}
+      web: ${{ steps.graph.outputs.web }}
+      app: ${{ steps.graph.outputs.app }}
+      docs: ${{ steps.graph.outputs.docs }}
+      tasks: ${{ steps.graph.outputs.tasks }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dorny/paths-filter@v3
-        id: filter
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          filters: |
-            workspace-root: &workspace-root
-              - "package.json"
-              - "bun.lock"
-              - "turbo.json"
-              - "tooling/**"
-            api:
-              - *workspace-root
-              - ".dockerignore"
-              - "apps/api/**"
-              - "packages/connectors/**"
-              - "packages/db/**"
-              - "packages/domain-ai/**"
-              - "packages/domain-ingestion/**"
-              - "packages/domain-recall/**"
-              - "packages/domain-retrieval/**"
-              - "packages/jobs/**"
-              - "packages/logger/**"
-              - "packages/runtime/**"
-              - "packages/schemas/**"
-              - "packages/supabase/**"
-            tasks:
-              - *workspace-root
-              - "apps/tasks/**"
-              - "packages/domain-ai/**"
-              - "packages/domain-ingestion/**"
-              - "packages/jobs/**"
-              - "packages/logger/**"
-              - "packages/schemas/**"
-            web:
-              - *workspace-root
-              - "apps/web/**"
-              - "packages/ui/**"
-              - "packages/schemas/**"
-            docs:
-              - *workspace-root
-              - "apps/docs/**"
-              - "packages/ui/**"
-            app:
-              - *workspace-root
-              - "apps/app/**"
-              - "packages/ui/**"
-              - "packages/db/**"
-              - "packages/schemas/**"
-              - "packages/supabase/**"
+          fetch-depth: 0
+          filter: blob:none
+      - uses: ./.github/actions/setup-workspace
+      - name: Detect affected deploy targets from dependency graph
+        id: graph
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.before }}
+        run: |
+          set -eo pipefail
+          bun tooling/ci-deploy-changes.ts --event "$EVENT_NAME" --base "$BASE_SHA" --github-output "$GITHUB_OUTPUT"
 
   static:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          bun-version: "1.4.4"
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
+          fetch-depth: 0
+          filter: blob:none
+      - uses: ./.github/actions/setup-workspace
       - name: Lint
+        if: ${{ !cancelled() }}
         run: bun run lint
       - name: Format check
+        if: ${{ !cancelled() }}
         run: bun run format:check
       - name: Boundaries check
+        if: ${{ !cancelled() }}
         run: bun run boundaries:check
+      - name: Schema drift
+        if: ${{ !cancelled() }}
+        run: bun run schema:drift
+
+  typecheck:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          filter: blob:none
+      - uses: ./.github/actions/setup-workspace
+        with:
+          turbo-scope: typecheck
       - name: Typecheck
         run: bun run typecheck
+
+  test-unit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          filter: blob:none
+      - uses: ./.github/actions/setup-workspace
+      - name: Unit test suite
+        timeout-minutes: 10
+        run: bun tooling/ci-shard.ts run-unit --shard 1/1 --timings tooling/ci/test-timings.json
 
   test:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: supabase/setup-cli@v2
-        timeout-minutes: 3
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          version: "3.2.0"
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: "1.4.4"
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
-      - name: Start local Supabase
-        run: bun run supabase:start
-      - name: Test suite, pgTAP, schema drift, and boundaries
+          fetch-depth: 0
+          filter: blob:none
+      - uses: ./.github/actions/setup-supabase-cli
+      - uses: ./.github/actions/setup-workspace
+      - name: Start Postgres-only Supabase
+        run: bun tooling/ci-supabase.ts start-db
+      - name: DB integration suite
         timeout-minutes: 12
-        run: bun run test
+        run: bun tooling/ci-shard.ts run-db --shard 1/1 --timings tooling/ci/test-timings.json
+      - name: pgTAP database tests
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        run: bun tooling/ci-supabase.ts test-pgtap
 
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          bun-version: "1.4.4"
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
+          fetch-depth: 0
+          filter: blob:none
+      - uses: ./.github/actions/setup-workspace
+        with:
+          turbo-scope: build
       - name: Build all apps
         run: bun run build
 
   gates:
-    needs: [static, test, build]
+    needs: [static, typecheck, test-unit, test, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Every gate passed
-        run: echo "static, test, and build succeeded"
+        run: echo "static, typecheck, test-unit, test, and build succeeded"
 
   preflight-schema:
     needs: [changes, gates]
     if: ${{ !cancelled() && needs.gates.result == 'success' && (needs.changes.outputs.tasks == 'true' || needs.changes.outputs.api == 'true' || github.event_name == 'workflow_dispatch') }}
+    concurrency:
+      group: production-preflight-schema
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          bun-version: "1.4.4"
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
+          filter: blob:none
+      - uses: ./.github/actions/setup-workspace
       - name: Preflight schema migration check
         id: preflight-schema
         run: bun tooling/deploy-preflight.ts --mode schema
@@ -154,15 +147,16 @@ jobs:
   deploy-tasks:
     needs: [changes, gates, preflight-schema]
     if: ${{ !cancelled() && needs.gates.result == 'success' && needs.preflight-schema.result == 'success' && (needs.changes.outputs.tasks == 'true' || github.event_name == 'workflow_dispatch') }}
+    concurrency:
+      group: production-deploy-tasks
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          bun-version: "1.4.4"
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
+          filter: blob:none
+      - uses: ./.github/actions/setup-workspace
       - name: Deploy Trigger.dev tasks
         working-directory: apps/tasks
         run: bunx trigger.dev@4.8.3 deploy
@@ -173,16 +167,17 @@ jobs:
   deploy-api:
     needs: [changes, gates, preflight-schema, deploy-tasks]
     if: ${{ !cancelled() && needs.gates.result == 'success' && needs.preflight-schema.result == 'success' && (needs.deploy-tasks.result == 'success' || (needs.deploy-tasks.result == 'skipped' && needs.changes.outputs.tasks != 'true' && github.event_name != 'workflow_dispatch')) && (needs.changes.outputs.api == 'true' || github.event_name == 'workflow_dispatch') }}
+    concurrency:
+      group: production-deploy-api
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          bun-version: "1.4.4"
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
-      - uses: superfly/flyctl-actions/setup-flyctl@master
+          filter: blob:none
+      - uses: ./.github/actions/setup-workspace
+      - uses: superfly/flyctl-actions/setup-flyctl@98172f70657cb3e15db199af139be99bd3e61200
       - name: Preflight Fly secret check
         id: preflight
         run: bun tooling/deploy-preflight.ts --mode api
@@ -204,15 +199,16 @@ jobs:
   deploy-web:
     needs: [changes, gates]
     if: ${{ !cancelled() && needs.gates.result == 'success' && (needs.changes.outputs.web == 'true' || github.event_name == 'workflow_dispatch') }}
+    concurrency:
+      group: production-deploy-web
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          bun-version: "1.4.4"
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
+          filter: blob:none
+      - uses: ./.github/actions/setup-workspace
       - name: Deploy web to Vercel (prebuilt)
         run: |
           bunx vercel pull --yes --environment=production --token=${{ secrets.VERCEL_TOKEN }}
@@ -236,15 +232,16 @@ jobs:
   deploy-app:
     needs: [changes, gates, preflight-schema, deploy-api]
     if: ${{ !cancelled() && needs.gates.result == 'success' && (needs.preflight-schema.result == 'success' || needs.preflight-schema.result == 'skipped') && (needs.deploy-api.result == 'success' || (needs.deploy-api.result == 'skipped' && needs.changes.outputs.api != 'true' && github.event_name != 'workflow_dispatch')) && (needs.changes.outputs.app == 'true' || github.event_name == 'workflow_dispatch') }}
+    concurrency:
+      group: production-deploy-app
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          bun-version: "1.4.4"
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
+          filter: blob:none
+      - uses: ./.github/actions/setup-workspace
       - name: Deploy app to Vercel (prebuilt)
         run: |
           bunx vercel pull --yes --environment=production --token=${{ secrets.VERCEL_TOKEN }}
@@ -268,15 +265,16 @@ jobs:
   deploy-docs:
     needs: [changes, gates]
     if: ${{ !cancelled() && needs.gates.result == 'success' && (needs.changes.outputs.docs == 'true' || github.event_name == 'workflow_dispatch') }}
+    concurrency:
+      group: production-deploy-docs
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          bun-version: "1.4.4"
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
+          filter: blob:none
+      - uses: ./.github/actions/setup-workspace
       - name: Deploy docs to Vercel (prebuilt)
         run: |
           bunx vercel pull --yes --environment=production --token=${{ secrets.VERCEL_TOKEN }}

@@ -1,0 +1,151 @@
+import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { z } from "zod";
+import {
+  evaluateDeployTargets,
+  parseTurboAffectedPackages,
+} from "./ci-deploy-changes";
+
+const PRODUCTION_WORKFLOW_PATH = resolve(
+  import.meta.dir,
+  "../.github/workflows/production.yml",
+);
+const API_DOCKERFILE_PATH = resolve(import.meta.dir, "../apps/api/Dockerfile");
+
+const ConcurrencySchema = z.object({
+  group: z.string().min(1),
+  "cancel-in-progress": z.boolean(),
+});
+
+const ProductionWorkflowSchema = z.object({
+  concurrency: ConcurrencySchema.optional(),
+  jobs: z.record(
+    z.string(),
+    z.object({
+      concurrency: ConcurrencySchema.optional(),
+      steps: z.array(
+        z.object({
+          uses: z.string().optional(),
+          run: z.string().optional(),
+        }),
+      ),
+    }),
+  ),
+});
+
+describe("tooling/ci-deploy-changes", () => {
+  test("[control:ci-deploy-graph] evaluates affected deploy services from Turborepo graph outputs and root triggers", () => {
+    expect(
+      parseTurboAffectedPackages(
+        'warning line\n{"packages": ["@almetia/api", "@almetia/app"]}\n',
+      ),
+    ).toEqual(["@almetia/api", "@almetia/app"]);
+
+    expect(
+      evaluateDeployTargets({
+        eventName: "push",
+        baseSha: "abc1234",
+        affectedPackages: ["@almetia/docs"],
+        changedFiles: ["apps/docs/content/docs/index.mdx"],
+      }),
+    ).toEqual({
+      api: false,
+      web: false,
+      app: false,
+      docs: true,
+      tasks: false,
+    });
+
+    expect(
+      evaluateDeployTargets({
+        eventName: "push",
+        baseSha: "abc1234",
+        affectedPackages: [],
+        changedFiles: [
+          "packages/supabase/supabase/migrations/20261202_new.sql",
+        ],
+      }),
+    ).toEqual({
+      api: true,
+      web: false,
+      app: true,
+      docs: false,
+      tasks: true,
+    });
+
+    expect(
+      evaluateDeployTargets({
+        eventName: "push",
+        baseSha: "abc1234",
+        affectedPackages: [],
+        changedFiles: ["bun.lock"],
+      }),
+    ).toEqual({
+      api: true,
+      web: true,
+      app: true,
+      docs: true,
+      tasks: true,
+    });
+
+    expect(
+      evaluateDeployTargets({
+        eventName: "workflow_dispatch",
+        baseSha: "",
+        affectedPackages: [],
+        changedFiles: [],
+      }),
+    ).toEqual({
+      api: true,
+      web: true,
+      app: true,
+      docs: true,
+      tasks: true,
+    });
+  });
+
+  test("[control:ci-deploy-concurrency-and-docker] enforces per-service non-cancelling deploy concurrency and pruned Docker install layer before full source copy", () => {
+    const workflow = ProductionWorkflowSchema.parse(
+      Bun.YAML.parse(readFileSync(PRODUCTION_WORKFLOW_PATH, "utf8")),
+    );
+
+    expect(workflow.concurrency).toBeUndefined();
+
+    const deployJobs = [
+      "preflight-schema",
+      "deploy-tasks",
+      "deploy-api",
+      "deploy-web",
+      "deploy-app",
+      "deploy-docs",
+    ] as const;
+
+    const groups = new Set<string>();
+    for (const jobName of deployJobs) {
+      const job = workflow.jobs[jobName];
+      expect(job?.concurrency).toBeDefined();
+      expect(job?.concurrency?.["cancel-in-progress"]).toBe(false);
+      groups.add(job?.concurrency?.group ?? "");
+    }
+    expect(groups.size).toBe(deployJobs.length);
+
+    const rawWorkflow = readFileSync(PRODUCTION_WORKFLOW_PATH, "utf8");
+    expect(rawWorkflow).not.toContain("dorny/paths-filter");
+    expect(rawWorkflow).not.toContain("@master");
+    expect(rawWorkflow).not.toContain("supabase/setup-cli@");
+
+    const dockerfile = readFileSync(API_DOCKERFILE_PATH, "utf8");
+    const copyJsonIdx = dockerfile.indexOf("COPY --from=pruner /app/out/json/");
+    const copyLockIdx = dockerfile.indexOf(
+      "COPY --from=pruner /app/out/bun.lock",
+    );
+    const installIdx = dockerfile.indexOf("RUN bun install --frozen-lockfile");
+    const copyFullIdx = dockerfile.indexOf("COPY --from=pruner /app/out/full/");
+
+    expect(copyJsonIdx).toBeGreaterThan(-1);
+    expect(copyLockIdx).toBeGreaterThan(copyJsonIdx);
+    expect(installIdx).toBeGreaterThan(copyLockIdx);
+    expect(copyFullIdx).toBeGreaterThan(installIdx);
+  });
+});
