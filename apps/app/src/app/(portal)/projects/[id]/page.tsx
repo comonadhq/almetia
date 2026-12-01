@@ -45,6 +45,7 @@ import {
   ArrowLeft,
   BookOpen,
   BookText,
+  Download,
   PauseCircle,
   Pencil,
   PlayCircle,
@@ -62,6 +63,7 @@ import {
   ApiClientError,
   bulkPauseProjectLearning,
   createApiClient,
+  createSpaceExport,
   type DocumentItem,
   deleteProject,
   fetchTriageQueue,
@@ -86,6 +88,7 @@ import {
   formatMembershipLabel,
   membershipBadgeVariant,
 } from "@/lib/portal-m2";
+import { downloadExportZip } from "@/lib/zip";
 
 type LoadStatus = "loading" | "ready" | "not_found" | "error";
 
@@ -1050,6 +1053,25 @@ export default function ProjectDetailPage() {
     }
   }
 
+  async function handleExportProject() {
+    if (detail === null) return;
+    setBusyKey("export");
+    try {
+      const client = createApiClient();
+      const bundle = await createSpaceExport(client, {
+        projectId: detail.project.id,
+      });
+      const { filename } = downloadExportZip(bundle);
+      toast.success(`Exported ${filename}.`);
+    } catch (err) {
+      toast.error(
+        err instanceof Error ? err.message : "Could not export Project.",
+      );
+    } finally {
+      setBusyKey((prev) => (prev === "export" ? null : prev));
+    }
+  }
+
   async function handleDelete() {
     if (detail === null) return;
     setDeleting(true);
@@ -1304,6 +1326,18 @@ export default function ProjectDetailPage() {
           >
             <Pencil className="size-3.5" aria-hidden="true" />
             <span>Edit</span>
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={busyKey === "export"}
+            onClick={() => void handleExportProject()}
+          >
+            <Download className="size-3.5" aria-hidden="true" />
+            <span>
+              {busyKey === "export" ? "Exporting..." : "Export Project"}
+            </span>
           </Button>
           <Button
             type="button"
