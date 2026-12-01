@@ -467,8 +467,9 @@ export function slugifyNoteTitle(title: string): string {
     .replace(/[\u0300-\u036f]/g, "")
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 108);
+    .replace(/^-+/, "")
+    .slice(0, 108)
+    .replace(/-+$/g, "");
   return ascii.length > 0 ? ascii : "note";
 }
 

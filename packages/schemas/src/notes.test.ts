@@ -5,6 +5,7 @@ import {
   type KnowledgeEntityType,
   NoteBacklinkDtoSchema,
   NoteCreateInputSchema,
+  NoteSlugSchema,
   NoteUpdateInputSchema,
   NoteUpsertSyncOpSchema,
   parseNoteReferences,
@@ -191,5 +192,23 @@ describe("Canonical Markdown typed references and Note schemas", () => {
     expect(excerpt).toContain(
       `[Doc](almetia://document/${DOC_ID}?rel=supports)`,
     );
+  });
+
+  test("slugifyNoteTitle trims trailing hyphens after truncating at 108 chars so every slug satisfies NoteSlugSchema", () => {
+    const cases = [
+      `${"a".repeat(107)} b`,
+      `---${"a".repeat(107)} b`,
+      `${"a".repeat(108)} b`,
+      `${"a".repeat(106)}--b`,
+      "-".repeat(150),
+    ];
+
+    for (const title of cases) {
+      const slug = slugifyNoteTitle(title);
+      expect(NoteSlugSchema.safeParse(slug).success).toBe(true);
+      expect(slug.endsWith("-")).toBe(false);
+    }
+    expect(slugifyNoteTitle(`${"a".repeat(107)} b`)).toBe("a".repeat(107));
+    expect(slugifyNoteTitle("-".repeat(150))).toBe("note");
   });
 });
