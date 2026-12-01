@@ -980,6 +980,8 @@ export async function getDailyRecallQueue(
         documentId: documents.id,
         documentTitle: documents.title,
         documentAuthor: documents.author,
+        documentReadingStatus: documents.readingStatus,
+        documentBrainStatus: documents.brainStatus,
         noteTitle: notes.title,
       })
       .from(recallCards)
@@ -1037,6 +1039,8 @@ export async function getDailyRecallQueue(
       enrolled: subjectKey !== null && activeSubjectKeys.has(subjectKey),
       pausedByProject:
         subjectKey !== null && pauseScope.pausedOnlySubjectKeys.has(subjectKey),
+      documentReadingStatus: row.documentReadingStatus,
+      documentBrainStatus: row.documentBrainStatus,
       front: row.card.front,
       back: row.card.back,
       highlightId: row.card.highlightId,

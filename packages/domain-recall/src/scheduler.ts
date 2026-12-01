@@ -1,4 +1,9 @@
-import type { RecallMode, ReviewRating } from "@almetia/schemas";
+import type {
+  BrainState,
+  RecallMode,
+  ReviewRating,
+  TriageState,
+} from "@almetia/schemas";
 import {
   type Card,
   fsrs,
@@ -212,10 +217,24 @@ export function scheduleRecallCard(
   };
 }
 
+export function isUnreadNoneDocument(
+  readingStatus: TriageState | string | null | undefined,
+  brainStatus: BrainState | string | null | undefined,
+): boolean {
+  return (
+    brainStatus === "none" &&
+    readingStatus !== null &&
+    readingStatus !== undefined &&
+    readingStatus !== "archived"
+  );
+}
+
 export interface DailyQueueCandidate {
   readonly card: RecallCardState;
   readonly enrolled?: boolean;
   readonly pausedByProject?: boolean;
+  readonly documentReadingStatus?: TriageState | string | null;
+  readonly documentBrainStatus?: BrainState | string | null;
 }
 
 export function selectDailyQueue<T extends DailyQueueCandidate>(
@@ -229,6 +248,14 @@ export function selectDailyQueue<T extends DailyQueueCandidate>(
     if (entry.card.muted) return false;
     if (entry.enrolled === false) return false;
     if (entry.pausedByProject === true) return false;
+    if (
+      isUnreadNoneDocument(
+        entry.documentReadingStatus,
+        entry.documentBrainStatus,
+      )
+    ) {
+      return false;
+    }
     if (entry.card.dueAt.getTime() > nowMs) return false;
     return true;
   });

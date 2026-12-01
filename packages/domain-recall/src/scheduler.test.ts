@@ -93,11 +93,22 @@ describe("@almetia/domain-recall scheduler", () => {
         },
         {
           card: makeNewCard({
+            id: "unread-none-doc-card",
+            dueAt: new Date("2026-11-27T09:00:00.000Z"),
+          }),
+          enrolled: true,
+          documentReadingStatus: "inbox",
+          documentBrainStatus: "none",
+        },
+        {
+          card: makeNewCard({
             id: "older-due",
             mode: "cloze",
             dueAt: new Date("2026-11-28T09:00:00.000Z"),
           }),
           enrolled: true,
+          documentReadingStatus: "archived",
+          documentBrainStatus: "none",
         },
       ],
       { now, limit: 10 },

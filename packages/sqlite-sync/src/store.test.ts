@@ -3927,4 +3927,152 @@ describe("@almetia/sqlite-sync", () => {
     expect(store.getTableRowCounts().reviewEvents).toBe(0);
     store.close();
   });
+
+  test("excludes active enrolled Recall Cards on unread none Documents in listDueRecallCards", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceId("space-unread-none");
+
+    const nowIso = "2026-12-01T12:00:00.000Z";
+    store.applyDelta({
+      cursorSeq: 10,
+      cursorXid: 10,
+      hasMore: false,
+      documents: [
+        {
+          id: "doc-unread-none",
+          spaceId: "space-unread-none",
+          kind: "web",
+          title: "Unread None Doc",
+          author: null,
+          canonicalUrl: "https://almetia.test/unread",
+          readingStatus: "inbox",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 1,
+          syncXid: 10,
+          updatedAt: nowIso,
+          deletedAt: null,
+        },
+        {
+          id: "doc-archived-none",
+          spaceId: "space-unread-none",
+          kind: "web",
+          title: "Archived None Doc",
+          author: null,
+          canonicalUrl: "https://almetia.test/archived",
+          readingStatus: "archived",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 1,
+          syncSeq: 2,
+          syncXid: 10,
+          updatedAt: nowIso,
+          deletedAt: null,
+        },
+      ],
+      snapshots: [],
+      highlights: [
+        {
+          id: "hl-unread",
+          spaceId: "space-unread-none",
+          documentId: "doc-unread-none",
+          text: "Unread none highlight",
+          note: null,
+          color: null,
+          locationStart: null,
+          contentHash: "hash-u",
+          syncSeq: 3,
+          syncXid: 10,
+          updatedAt: nowIso,
+          deletedAt: null,
+        },
+        {
+          id: "hl-archived",
+          spaceId: "space-unread-none",
+          documentId: "doc-archived-none",
+          text: "Archived none highlight",
+          note: null,
+          color: null,
+          locationStart: null,
+          contentHash: "hash-a",
+          syncSeq: 4,
+          syncXid: 10,
+          updatedAt: nowIso,
+          deletedAt: null,
+        },
+      ],
+      recallCards: [
+        {
+          id: "card-unread",
+          spaceId: "space-unread-none",
+          highlightId: "hl-unread",
+          noteId: null,
+          mode: "cloze",
+          front: "Unread card",
+          back: null,
+          dueAt: "2026-12-01T10:00:00.000Z",
+          reps: 0,
+          muted: false,
+          syncSeq: 5,
+          syncXid: 10,
+          updatedAt: nowIso,
+          deletedAt: null,
+        },
+        {
+          id: "card-archived",
+          spaceId: "space-unread-none",
+          highlightId: "hl-archived",
+          noteId: null,
+          mode: "cloze",
+          front: "Archived card",
+          back: null,
+          dueAt: "2026-12-01T10:00:00.000Z",
+          reps: 0,
+          muted: false,
+          syncSeq: 6,
+          syncXid: 10,
+          updatedAt: nowIso,
+          deletedAt: null,
+        },
+      ],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+      learningEnrolments: [
+        {
+          id: "enrol-unread",
+          spaceId: "space-unread-none",
+          highlightId: "hl-unread",
+          noteId: null,
+          status: "active",
+          enrolledAt: nowIso,
+          syncSeq: 7,
+          syncXid: 10,
+          updatedAt: nowIso,
+          deletedAt: null,
+        },
+        {
+          id: "enrol-archived",
+          spaceId: "space-unread-none",
+          highlightId: "hl-archived",
+          noteId: null,
+          status: "active",
+          enrolledAt: nowIso,
+          syncSeq: 8,
+          syncXid: 10,
+          updatedAt: nowIso,
+          deletedAt: null,
+        },
+      ],
+      reviewEvents: [],
+    });
+
+    const due = store.listDueRecallCards(nowIso, 15);
+    expect(due.map((c) => c.id)).toEqual(["card-archived"]);
+    store.close();
+  });
 });

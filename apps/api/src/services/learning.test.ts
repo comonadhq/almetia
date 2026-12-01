@@ -684,4 +684,141 @@ describe("B13 learning enrolments, review events, project pause, scopes, and syn
     expect(pulledCard?.difficulty).toBeCloseTo(finalAB?.difficulty ?? 0, 4);
     expect(pulledCard?.createdAt).toBe(seededAt.toISOString());
   });
+
+  test("excludes Highlights on unread none Documents from recall.dailyGet and review.daily until triaged out of unread none", async () => {
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/b13", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+    });
+
+    const saveDoc = await app.request("/v1/documents/save-url", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        url: "https://almetia.test/b13-unread-none-doc",
+        title: "Unread Inbox None Document",
+      }),
+    });
+    expect(saveDoc.status).toBe(200);
+    const docId = z
+      .object({ document: z.object({ id: z.uuid() }) })
+      .parse(await saveDoc.json()).document.id;
+
+    const hlResp = await app.request("/v1/highlights", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        documentId: docId,
+        text: "Highlight inside an unread inbox none document.",
+      }),
+    });
+    expect(hlResp.status).toBe(200);
+    const hlId = z
+      .object({ highlight: z.object({ id: z.uuid() }) })
+      .parse(await hlResp.json()).highlight.id;
+
+    const cardResp = await app.request("/v1/recall/cards", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        subject: { kind: "highlight", highlightId: hlId },
+        mode: "cloze",
+        front: "Unread {{c1::none}} card",
+      }),
+    });
+    expect(cardResp.status).toBe(200);
+    const cardId = z
+      .object({ card: z.object({ id: z.uuid() }) })
+      .parse(await cardResp.json()).card.id;
+
+    const dailyRecallWhileUnread = await app.request(
+      "/v1/recall/daily?limit=50",
+      {
+        headers: { authorization: `Bearer ${jwt}` },
+      },
+    );
+    expect(dailyRecallWhileUnread.status).toBe(200);
+    const dailyRecallCards = z
+      .object({ cards: z.array(z.object({ id: z.uuid() })) })
+      .parse(await dailyRecallWhileUnread.json()).cards;
+    expect(dailyRecallCards.some((card) => card.id === cardId)).toBe(false);
+
+    const dailyReviewWhileUnread = await app.request(
+      "/v1/review/daily?recallLimit=50&rediscoverLimit=50&reflectLimit=20",
+      { headers: { authorization: `Bearer ${jwt}` } },
+    );
+    expect(dailyReviewWhileUnread.status).toBe(200);
+    const dailyPlanWhileUnread = z
+      .object({
+        recall: z.array(z.object({ cardId: z.uuid() })),
+        rediscover: z.array(
+          z.object({
+            subject: z.union([
+              z.object({ kind: z.literal("highlight"), highlightId: z.uuid() }),
+              z.object({ kind: z.literal("note"), noteId: z.uuid() }),
+            ]),
+          }),
+        ),
+        reflect: z.array(
+          z.object({
+            subject: z.union([
+              z.object({ kind: z.literal("highlight"), highlightId: z.uuid() }),
+              z.object({ kind: z.literal("note"), noteId: z.uuid() }),
+            ]),
+          }),
+        ),
+      })
+      .parse(await dailyReviewWhileUnread.json());
+    expect(dailyPlanWhileUnread.recall.some((c) => c.cardId === cardId)).toBe(
+      false,
+    );
+    expect(
+      dailyPlanWhileUnread.rediscover.some(
+        (item) =>
+          item.subject.kind === "highlight" &&
+          item.subject.highlightId === hlId,
+      ),
+    ).toBe(false);
+    expect(
+      dailyPlanWhileUnread.reflect.some(
+        (item) =>
+          item.subject.kind === "highlight" &&
+          item.subject.highlightId === hlId,
+      ),
+    ).toBe(false);
+
+    const triageResp = await app.request("/v1/documents/triage", {
+      method: "PATCH",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        documentId: docId,
+        readingStatus: "archived",
+        brainStatus: "none",
+      }),
+    });
+    expect(triageResp.status).toBe(200);
+
+    const dailyRecallAfterArchive = await app.request(
+      "/v1/recall/daily?limit=50",
+      { headers: { authorization: `Bearer ${jwt}` } },
+    );
+    expect(dailyRecallAfterArchive.status).toBe(200);
+    const cardsAfterArchive = z
+      .object({ cards: z.array(z.object({ id: z.uuid() })) })
+      .parse(await dailyRecallAfterArchive.json()).cards;
+    expect(cardsAfterArchive.some((card) => card.id === cardId)).toBe(true);
+  });
 });

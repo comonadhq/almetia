@@ -1410,6 +1410,8 @@ export async function getDailyReviewPlan(
             createdAt: highlights.createdAt,
             documentTitle: documents.title,
             documentAuthor: documents.author,
+            documentReadingStatus: documents.readingStatus,
+            documentBrainStatus: documents.brainStatus,
           })
           .from(highlights)
           .leftJoin(documents, eq(documents.id, highlights.documentId))
@@ -1503,6 +1505,8 @@ export async function getDailyReviewPlan(
         subjectKey: key,
         enrolled: true,
         pausedByProject: isPausedByProject(key),
+        documentReadingStatus: hl?.documentReadingStatus ?? null,
+        documentBrainStatus: hl?.documentBrainStatus ?? null,
         card: {
           id: cardRow.id,
           mode: asRecallMode(cardRow.mode),
@@ -1541,6 +1545,8 @@ export async function getDailyReviewPlan(
         subjectKey: key,
         enrolled: true,
         pausedByProject: isPausedByProject(key),
+        documentReadingStatus: hl.documentReadingStatus,
+        documentBrainStatus: hl.documentBrainStatus,
         isFavorite: hl.isFavorite,
         lastSeenAt: lastSeenByKey.get(key) ?? null,
         createdAt: hl.createdAt,
@@ -1578,6 +1584,8 @@ export async function getDailyReviewPlan(
         subjectKey: key,
         enrolled: true,
         pausedByProject: isPausedByProject(key),
+        documentReadingStatus: hl.documentReadingStatus,
+        documentBrainStatus: hl.documentBrainStatus,
         lastReflectedAt: lastReflectedByKey.get(key) ?? null,
         createdAt: hl.createdAt,
         subject: { kind: "highlight" as const, highlightId: hl.id },

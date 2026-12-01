@@ -1,12 +1,18 @@
 import type {
+  BrainState,
   ExposureSurface,
   LearningSubject,
   RecallMode,
   ReviewEventInput,
   ReviewMode,
   ReviewRating,
+  TriageState,
 } from "@almetia/schemas";
-import { ACTIVE_FSRS_PARAMETERS, type RecallCardState } from "./scheduler";
+import {
+  ACTIVE_FSRS_PARAMETERS,
+  isUnreadNoneDocument,
+  type RecallCardState,
+} from "./scheduler";
 
 const DAY_MS = 86_400_000;
 const MINUTE_MS = 60_000;
@@ -659,12 +665,16 @@ export interface DailyRecallCandidate {
   readonly subjectKey: string;
   readonly enrolled: boolean;
   readonly pausedByProject?: boolean;
+  readonly documentReadingStatus?: TriageState | string | null;
+  readonly documentBrainStatus?: BrainState | string | null;
 }
 
 export interface DailyRediscoverCandidate {
   readonly subjectKey: string;
   readonly enrolled: boolean;
   readonly pausedByProject?: boolean;
+  readonly documentReadingStatus?: TriageState | string | null;
+  readonly documentBrainStatus?: BrainState | string | null;
   readonly isFavorite?: boolean;
   readonly lastSeenAt: Date | null;
   readonly createdAt: Date;
@@ -674,6 +684,8 @@ export interface DailyReflectCandidate {
   readonly subjectKey: string;
   readonly enrolled: boolean;
   readonly pausedByProject?: boolean;
+  readonly documentReadingStatus?: TriageState | string | null;
+  readonly documentBrainStatus?: BrainState | string | null;
   readonly lastReflectedAt: Date | null;
   readonly createdAt: Date;
 }
@@ -735,6 +747,10 @@ export function planDailyReview<
       (entry) =>
         entry.enrolled &&
         entry.pausedByProject !== true &&
+        !isUnreadNoneDocument(
+          entry.documentReadingStatus,
+          entry.documentBrainStatus,
+        ) &&
         !entry.card.muted &&
         entry.card.dueAt.getTime() <= nowMs,
     )
@@ -757,6 +773,10 @@ export function planDailyReview<
     if (
       !entry.enrolled ||
       entry.pausedByProject === true ||
+      isUnreadNoneDocument(
+        entry.documentReadingStatus,
+        entry.documentBrainStatus,
+      ) ||
       usedSubjects.has(entry.subjectKey) ||
       rediscoverBySubject.has(entry.subjectKey)
     ) {
@@ -796,6 +816,10 @@ export function planDailyReview<
     if (
       !entry.enrolled ||
       entry.pausedByProject === true ||
+      isUnreadNoneDocument(
+        entry.documentReadingStatus,
+        entry.documentBrainStatus,
+      ) ||
       usedSubjects.has(entry.subjectKey) ||
       reflectBySubject.has(entry.subjectKey)
     ) {

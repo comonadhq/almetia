@@ -3005,6 +3005,11 @@ export function createLocalSpaceStore(
            where rc.deleted_at is null
              and rc.muted = 0
              and rc.due_at <= ?
+             and not (
+               d.id is not null
+               and d.brain_status = 'none'
+               and d.reading_status <> 'archived'
+             )
              and exists (
                select 1 from learning_enrolments le
                where le.deleted_at is null
