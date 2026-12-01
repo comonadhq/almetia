@@ -782,7 +782,6 @@ function ProjectNotesSection({
 }
 
 function ProjectLearningControlsCard({
-  projectId,
   learningPaused,
   activeEnrolmentCount,
   pausedEnrolmentCount,
@@ -792,7 +791,6 @@ function ProjectLearningControlsCard({
   onToggleLearningPaused,
   onBulkPauseStatus,
 }: {
-  readonly projectId: string;
   readonly learningPaused: boolean;
   readonly activeEnrolmentCount: number;
   readonly pausedEnrolmentCount: number;
@@ -829,13 +827,6 @@ function ProjectLearningControlsCard({
               active Project items stay active.
             </p>
           </div>
-          <Link
-            href={`/recall?projectId=${projectId}`}
-            className={buttonVariants({ variant: "evergreen", size: "sm" })}
-          >
-            <Sparkles className="size-3.5" aria-hidden="true" />
-            <span>Start Project Review</span>
-          </Link>
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-gray-alpha-100 pt-3">
@@ -1389,7 +1380,6 @@ export default function ProjectDetailPage() {
       </header>
 
       <ProjectLearningControlsCard
-        projectId={detail.project.id}
         learningPaused={detail.project.learningPaused}
         activeEnrolmentCount={enrolledHighlightIds.size + enrolledNoteIds.size}
         pausedEnrolmentCount={pausedEnrolmentCount}

@@ -1,0 +1,61 @@
+{
+  "version": 1,
+  "specs": ["formal/b14-review-contract.md"],
+  "tests": [
+    "apps/app/src/lib/offline-store.test.ts",
+    "apps/app/src/test/review-session.test.tsx",
+    "apps/app/src/test/learning-controls.test.tsx",
+    "apps/mobile/src/lib/mobile-review.test.ts",
+    "tooling/ui-controls.test.ts",
+    "tooling/e2e/pilot-m4/review-flow.test.ts",
+    "tooling/e2e/ui-smoke.spec.ts"
+  ],
+  "links": [
+    {
+      "criterion": "B14-WEB-OFFLINE-1",
+      "controls": [
+        "b14-offline-store",
+        "b14-web-review",
+        "review-offline-replay"
+      ]
+    },
+    {
+      "criterion": "B14-REFLECT-1",
+      "controls": [
+        "b14-web-review",
+        "b14-mobile-review",
+        "review-offline-replay"
+      ]
+    },
+    {
+      "criterion": "B14-CONTROLS-1",
+      "controls": ["b14-learning-controls", "b14-trpc-controls", "raw-controls"]
+    },
+    {
+      "criterion": "B14-MOBILE-1",
+      "controls": ["b14-mobile-review", "review-non-recall-surface"]
+    },
+    {
+      "criterion": "B14-E2E-1",
+      "controls": [
+        "review-offline-replay",
+        "review-non-recall-surface",
+        "b14-trpc-controls",
+        "b14-ui-smoke",
+        "ui-smoke"
+      ]
+    }
+  ],
+  "exemptions": [
+    {
+      "control": "b09-ui-smoke",
+      "kind": "regression",
+      "reason": "Preserves the B09 Web Reader Playwright smoke test in tooling/e2e/ui-smoke.spec.ts."
+    },
+    {
+      "control": "b15-ui-smoke",
+      "kind": "regression",
+      "reason": "Preserves the B15 Evergreen Notes Playwright smoke test in tooling/e2e/ui-smoke.spec.ts."
+    }
+  ]
+}

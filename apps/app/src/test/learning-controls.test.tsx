@@ -68,7 +68,7 @@ afterEach(() => {
   window.history.replaceState(null, "", "/");
 });
 
-describe("B14 learning enrolment and Project pause controls [criterion:B14-CONTROLS-1] [prop:b14-trpc-controls]", () => {
+describe("B14 learning enrolment and Project pause controls [criterion:B14-CONTROLS-1] [prop:b14-trpc-controls] [control:b14-learning-controls]", () => {
   test("Reader sidebar toggles Enrol in learning via /trpc with zero /v1 calls", async () => {
     const user = userEvent.setup();
     const mutations: unknown[] = [];

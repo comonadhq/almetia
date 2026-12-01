@@ -1,14 +1,22 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { parseNoteReferences, type ReviewEventInput } from "@almetia/schemas";
 import {
+  type ReflectDraftInput,
+  type SavedReflectNote,
+  saveReflectNote,
+} from "@/components/review/reflect-card";
+import {
   advanceReviewSession,
   createInitialReviewSessionState,
+  type ReviewSessionState,
   selectCurrentReviewItem,
 } from "@/components/review/review-session";
 import { createClientEventId, type DailyReviewPlan } from "@/lib/api";
 import {
   clearOfflineStore,
   createOfflineStore,
+  type FlushOfflineReviewQueueResult,
+  flushOfflineReviewQueue,
   listOfflineNoteDrafts,
   listOfflineReviewEvents,
   resetDefaultOfflineStoreForTests,
@@ -108,8 +116,20 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
   });
 
   test("advanceReviewSession blocks rating unrevealed Recall cards and orders Rediscover -> Recall -> Reflect", () => {
+    const reflectArrow: (
+      input: ReflectDraftInput,
+    ) => Promise<SavedReflectNote> = saveReflectNote;
+    const flushArrow: (params: {
+      readonly spaceId: string;
+      readonly pushSyncOps: Parameters<
+        typeof flushOfflineReviewQueue
+      >[0]["pushSyncOps"];
+    }) => Promise<FlushOfflineReviewQueueResult> = flushOfflineReviewQueue;
+    expect(typeof reflectArrow).toBe("function");
+    expect(typeof flushArrow).toBe("function");
+
     const plan = makePlan();
-    let state = createInitialReviewSessionState(1_000);
+    let state: ReviewSessionState = createInitialReviewSessionState(1_000);
     state = advanceReviewSession(state, { type: "load", plan, nowMs: 1_000 });
 
     const first = selectCurrentReviewItem(state);

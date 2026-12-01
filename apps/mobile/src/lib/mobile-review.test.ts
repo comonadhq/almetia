@@ -242,7 +242,7 @@ async function seedMobileStore() {
   return store;
 }
 
-describe("B14 mobile offline review, local FSRS fold, Reflect-to-Note, and widget exposure [criterion:B14-MOBILE-1]", () => {
+describe("B14 mobile offline review, local FSRS fold, Reflect-to-Note, and widget exposure [criterion:B14-MOBILE-1] [control:b14-mobile-review]", () => {
   beforeEach(() => {
     resetMobileSpaceVerificationState();
   });

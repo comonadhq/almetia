@@ -263,7 +263,7 @@ function DailyReviewWorkspace() {
               ? { projectId: projectIdParam }
               : {}),
             recallLimit: 10,
-            rediscoverLimit: 10,
+            rediscoverLimit: 5,
             reflectLimit: 3,
           }),
           listProjects(client, { status: "active", limit: 100 }),
@@ -758,7 +758,10 @@ function DailyReviewWorkspace() {
           }
         }}
       >
-        <TabsList aria-label="Review modes">
+        <TabsList
+          aria-label="Review modes"
+          className="h-auto max-w-full flex-wrap"
+        >
           <TabsTab value="all">
             <span>All</span>
             <Badge variant="default">{counts.all}</Badge>
