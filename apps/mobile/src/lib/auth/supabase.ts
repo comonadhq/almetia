@@ -13,7 +13,10 @@ import {
   getMobileSpaceStore,
   getOpenMobileSpaceStore,
 } from "../local-db";
-import { wipeAppGroupQueue } from "../share-queue";
+import {
+  countPendingAppGroupCaptures,
+  wipeAppGroupQueue,
+} from "../share-queue";
 import {
   createChunkedSecureStorage,
   deriveSupabaseAuthKeys,
@@ -252,6 +255,7 @@ export async function signOutMobile(
   const client = getMobileSupabaseClient();
   return signOutCoordinator.signOut({
     getPendingCount: () => getMobileSpaceStore().countPendingOutbox(),
+    getPendingAppGroupCount: () => countPendingAppGroupCaptures(),
     getStore: getOpenMobileSpaceStore,
     storage: getMobileAuthStorage(),
     deleteLocalDatabaseFile: deleteMobileSpaceDatabase,
@@ -281,6 +285,7 @@ export async function switchMobileSpace(
     deleteLocalDatabaseFile: deleteMobileSpaceDatabase,
     reopenStore: getMobileSpaceStore,
     resetWidget: resetDailyRecallWidget,
+    getPendingAppGroupCount: () => countPendingAppGroupCaptures(),
     wipeAppGroup: wipeAppGroupQueue,
     ...(options?.clearSessionKeys !== undefined
       ? { clearSessionKeys: options.clearSessionKeys }

@@ -1058,4 +1058,95 @@ describe("@almetia/mobile auth storage and callback helpers", () => {
       store.close();
     }
   });
+
+  test("counts undrained App Group pending captures in sign-out and Space-switch discard warnings", async () => {
+    const spaceA = "11111111-1111-4111-8111-111111111111";
+    const spaceB = "22222222-2222-4222-8222-222222222222";
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceId(spaceA);
+
+    const { backend: secBackend } = createLimitEnforcingBackend(2048);
+    const storage = createChunkedSecureStorage(secBackend);
+    await storage.setItem("sb-almetia-auth-token", '{"access_token":"jwt-a"}');
+
+    const appGroup = createInMemoryAppGroupBackend();
+    setDefaultAppGroupBackendForTests(appGroup);
+
+    try {
+      await writePendingCaptureAtomic(appGroup, {
+        version: 1,
+        captureId: "44444444-4444-4444-8444-444444444411",
+        spaceId: spaceA,
+        kind: "url",
+        url: "https://example.com/undrained-1",
+        createdAt: "2026-12-01T10:00:00.000Z",
+      });
+      await writePendingCaptureAtomic(appGroup, {
+        version: 1,
+        captureId: "44444444-4444-4444-8444-444444444412",
+        spaceId: spaceA,
+        kind: "passage",
+        text: "Undrained passage before sign-out",
+        createdAt: "2026-12-01T10:01:00.000Z",
+      });
+      await appGroup.writeFileAtomic(
+        `${PENDING_CAPTURES_DIR}/in-progress.json.tmp`,
+        "{}",
+      );
+
+      expect(store.countPendingOutbox()).toBe(0);
+
+      let warnedSignOutCount = 0;
+      const cancelledSignOut = await performMobileSignOut({
+        store,
+        storage,
+        confirmDiscardPending: (count) => {
+          warnedSignOutCount = count;
+          return false;
+        },
+      });
+      expect(warnedSignOutCount).toBe(2);
+      expect(cancelledSignOut).toEqual({
+        status: "cancelled",
+        pendingCount: 2,
+        warned: true,
+      });
+      expect(await appGroup.listFiles(PENDING_CAPTURES_DIR)).toHaveLength(3);
+
+      let warnedSwitchCount = 0;
+      const cancelledSwitch = await performMobileSpaceSwitch({
+        store,
+        storage,
+        nextSpaceId: spaceB,
+        confirmDiscardPending: (count) => {
+          warnedSwitchCount = count;
+          return false;
+        },
+      });
+      expect(warnedSwitchCount).toBe(2);
+      expect(cancelledSwitch).toEqual({
+        status: "cancelled",
+        pendingCount: 2,
+        warned: true,
+      });
+      expect(await appGroup.listFiles(PENDING_CAPTURES_DIR)).toHaveLength(3);
+
+      const confirmedSignOut = await performMobileSignOut({
+        store,
+        storage,
+        confirmDiscardPending: (count) => count === 2,
+      });
+      expect(confirmedSignOut).toEqual({
+        status: "signed_out",
+        discardedPendingCount: 2,
+        warned: true,
+      });
+      expect(await appGroup.listFiles(PENDING_CAPTURES_DIR)).toEqual([]);
+    } finally {
+      setDefaultAppGroupBackendForTests(undefined);
+      store.close();
+    }
+  });
 });

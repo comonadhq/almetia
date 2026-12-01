@@ -551,6 +551,17 @@ export async function writePendingCaptureAtomic(
   return fileName;
 }
 
+export async function countPendingAppGroupCaptures(
+  backend?: AppGroupFileBackend | null,
+): Promise<number> {
+  const resolved = resolveAppGroupBackend(backend);
+  if (resolved === null) {
+    return 0;
+  }
+  const files = await resolved.listFiles(PENDING_CAPTURES_DIR);
+  return files.filter((fileName) => isEligibleCaptureFileName(fileName)).length;
+}
+
 export async function wipeAppGroupQueue(
   backend?: AppGroupFileBackend | null,
 ): Promise<boolean> {
