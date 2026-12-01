@@ -52,8 +52,10 @@ import {
   recordReviewEvents,
 } from "@/lib/api";
 import {
+  type BrowserSessionIdentity,
   enqueueOfflineReviewEvent,
   getOfflineStoreGeneration,
+  isOfflineOwnerAuthorized,
   type OfflineNoteDraft,
   OfflineStoreStaleGenerationError,
   pruneCachedDailyReviewPlans,
@@ -93,6 +95,7 @@ function isUserKnowledgeRelation(
 
 export interface ReflectDraftInput {
   readonly spaceId: string;
+  readonly ownerId?: string | null | undefined;
   readonly item: DailyReviewReflectItem;
   readonly title: string;
   readonly bodyMarkdown: string;
@@ -101,6 +104,8 @@ export interface ReflectDraftInput {
   readonly event?: ReflectReviewEventInput | undefined;
   readonly eventAlreadyRecorded?: boolean | undefined;
   readonly expectedGeneration?: number | undefined;
+  readonly readSessionIdentity?:
+    (() => Promise<BrowserSessionIdentity>) | undefined;
   readonly onEventAccepted?:
     ((event: ReflectReviewEventInput) => void) | undefined;
 }
@@ -205,20 +210,48 @@ export async function saveReflectNote(
     };
   };
 
+  const assertActiveSaveSession = async (): Promise<void> => {
+    if (
+      input.expectedGeneration !== undefined &&
+      input.expectedGeneration !== getOfflineStoreGeneration()
+    ) {
+      throw new OfflineStoreStaleGenerationError();
+    }
+    const authorized = await isOfflineOwnerAuthorized(
+      input.ownerId,
+      input.readSessionIdentity !== undefined
+        ? { readSessionIdentity: input.readSessionIdentity }
+        : undefined,
+    );
+    if (!authorized) {
+      throw new OfflineStoreStaleGenerationError();
+    }
+    if (
+      input.expectedGeneration !== undefined &&
+      input.expectedGeneration !== getOfflineStoreGeneration()
+    ) {
+      throw new OfflineStoreStaleGenerationError();
+    }
+  };
+
   if (typeof navigator !== "undefined" && navigator.onLine === false) {
+    await assertActiveSaveSession();
     return saveDraftOffline(input.eventAlreadyRecorded !== true);
   }
 
   let eventAccepted = input.eventAlreadyRecorded === true;
   try {
-    const client = createApiClient();
+    await assertActiveSaveSession();
+    const client = createApiClient({ expectedOwnerId: input.ownerId });
     if (!eventAccepted) {
       const response = await recordReviewEvents(client, [event]);
+      await assertActiveSaveSession();
       assertReviewEventAccepted(response, event.clientEventId);
       eventAccepted = true;
       input.onEventAccepted?.(event);
     }
 
+    await assertActiveSaveSession();
     let noteDetail: NoteDetailResponse;
     try {
       noteDetail = await createNote(client, {
@@ -231,6 +264,7 @@ export async function saveReflectNote(
         firstNoteErr instanceof ApiClientError &&
         firstNoteErr.status === 409
       ) {
+        await assertActiveSaveSession();
         const retrySlug = buildDisambiguatedSlug(slug, event.clientEventId);
         noteDetail = await createNote(client, {
           title,
@@ -242,6 +276,7 @@ export async function saveReflectNote(
       }
     }
 
+    await assertActiveSaveSession();
     await pruneCachedDailyReviewPlans({
       spaceId: input.spaceId,
       events: [event],
@@ -255,7 +290,16 @@ export async function saveReflectNote(
       noteDetail,
     };
   } catch (err) {
+    if (
+      err instanceof OfflineStoreStaleGenerationError ||
+      (err instanceof ApiClientError && err.reason === "owner_changed") ||
+      (input.expectedGeneration !== undefined &&
+        input.expectedGeneration !== getOfflineStoreGeneration())
+    ) {
+      throw new OfflineStoreStaleGenerationError();
+    }
     if (isOfflineNetworkFailure(err)) {
+      await assertActiveSaveSession();
       return saveDraftOffline(!eventAccepted);
     }
     throw err;
@@ -264,6 +308,7 @@ export async function saveReflectNote(
 
 export function ReflectCard({
   spaceId,
+  ownerId,
   item,
   remaining,
   linkTargets,
@@ -273,6 +318,7 @@ export function ReflectCard({
   onSkip,
 }: {
   readonly spaceId: string | null;
+  readonly ownerId?: string | null | undefined;
   readonly item: DailyReviewReflectItem;
   readonly remaining: number;
   readonly linkTargets: readonly NoteMentionTarget[];
@@ -362,6 +408,7 @@ export function ReflectCard({
       };
       const saved = await saveReflectNote({
         spaceId,
+        ownerId,
         item,
         title,
         bodyMarkdown,
@@ -382,6 +429,7 @@ export function ReflectCard({
     } catch (err) {
       if (
         err instanceof OfflineStoreStaleGenerationError ||
+        (err instanceof ApiClientError && err.reason === "owner_changed") ||
         storeGeneration !== getOfflineStoreGeneration()
       ) {
         return;

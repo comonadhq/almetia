@@ -12,7 +12,13 @@ import {
   type ReviewSessionState,
   selectCurrentReviewItem,
 } from "@/components/review/review-session";
-import { createClientEventId, type DailyReviewPlan } from "@/lib/api";
+import {
+  ApiClientError,
+  createApiClient,
+  createClientEventId,
+  createNote,
+  type DailyReviewPlan,
+} from "@/lib/api";
 import {
   clearOfflineStore,
   createOfflineStore,
@@ -20,8 +26,10 @@ import {
   ensureOfflineSpace,
   type FlushOfflineReviewQueueResult,
   flushOfflineReviewQueue,
+  getOfflineStoreGeneration,
   listOfflineNoteDrafts,
   listOfflineReviewEvents,
+  OfflineStoreStaleGenerationError,
   readCachedDailyReviewPlan,
   readOfflineStoreSpaceId,
   resetDefaultOfflineStoreForTests,
@@ -1099,5 +1107,219 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
     expect(
       screen.queryByText("Spaced retrieval builds durable memory traces."),
     ).toBeNull();
+  });
+
+  test("aborts Reflect Note creation when sign-out or account switch occurs while review.recordEvents is pending", async () => {
+    const user = userEvent.setup();
+    let resolveRecordEvents: (() => void) | null = null;
+    let noteCreateCalls = 0;
+
+    const mockFetch = async (
+      input: RequestInfo | URL,
+      init?: RequestInit,
+    ): Promise<Response> => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      if (url.includes("/trpc/space.me")) {
+        return trpcOk({
+          id: SPACE_A,
+          ownerId: OWNER_A,
+          name: "Pilot Space",
+          inboxSlug: "0123456789",
+          plan: "pro",
+          createdAt: "2026-11-01T00:00:00.000Z",
+        });
+      }
+      if (url.includes("/trpc/review.daily")) {
+        return trpcOk(makePlan());
+      }
+      if (url.includes("/trpc/review.recordEvents")) {
+        const parsed = readTrpcInput(url, init) as {
+          events: readonly { clientEventId: string }[];
+        };
+        return new Promise<Response>((resolve) => {
+          resolveRecordEvents = () =>
+            resolve(
+              trpcOk({
+                outcomes: parsed.events.map((ev) => ({
+                  clientEventId: ev.clientEventId,
+                  status: "recorded",
+                  eventId: "88888888-8888-4888-8888-888888888895",
+                })),
+              }),
+            );
+        });
+      }
+      if (url.includes("/trpc/notes.create")) {
+        noteCreateCalls += 1;
+        return trpcOk({
+          note: {
+            id: "99999999-9999-4999-8999-999999999995",
+            spaceId: SPACE_A,
+            title: "Leaked Reflection",
+            slug: "leaked-reflection",
+            bodyMarkdown: "Private Account A reflection.",
+            syncSeq: 1,
+            syncXid: 1,
+            createdAt: "2026-12-01T12:00:00.000Z",
+            updatedAt: "2026-12-01T12:00:00.000Z",
+          },
+          outgoingLinks: [],
+          backlinks: [],
+        });
+      }
+      if (url.includes("/trpc/projects.list")) {
+        return trpcOk({ projects: [] });
+      }
+      if (url.includes("/trpc/highlights.list")) {
+        return trpcOk({ highlights: [] });
+      }
+      if (url.includes("/trpc/notes.list")) {
+        return trpcOk({ notes: [] });
+      }
+      if (url.includes("/trpc/documents.list")) {
+        return trpcOk({ documents: [] });
+      }
+      return trpcOk({});
+    };
+    globalThis.fetch = mockFetch as typeof fetch;
+
+    const { default: DailyRecallPage } =
+      await import("@/app/(portal)/recall/page");
+    render(<DailyRecallPage />);
+
+    await screen.findByText("Spaced retrieval builds durable memory traces.");
+    await user.click(screen.getByRole("tab", { name: /Reflect/i }));
+    const reflectionBox = await screen.findByRole("textbox", {
+      name: "Reflection answer",
+    });
+    await user.type(reflectionBox, "Private Account A reflection.");
+    await user.click(
+      screen.getByRole("button", { name: "Save Reflection Note" }),
+    );
+
+    await waitFor(() => {
+      expect(resolveRecordEvents).not.toBeNull();
+    });
+
+    await act(async () => {
+      await clearOfflineStore();
+    });
+
+    await act(async () => {
+      resolveRecordEvents?.();
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+
+    expect(noteCreateCalls).toBe(0);
+    expect(await readOfflineStoreSpaceId()).toBeNull();
+    expect(screen.queryByText(/Session complete/i)).toBeNull();
+  });
+
+  test("stops slug-conflict retry and owner-bound API calls when browser auth switches to another account", async () => {
+    const OWNER_B = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    let currentOwnerId = OWNER_A;
+    let noteCreateCalls = 0;
+
+    globalThis.fetch = (async (
+      input: RequestInfo | URL,
+      init?: RequestInit,
+    ): Promise<Response> => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      if (url.includes("/trpc/review.recordEvents")) {
+        const parsed = readTrpcInput(url, init) as {
+          events: readonly { clientEventId: string }[];
+        };
+        return trpcOk({
+          outcomes: parsed.events.map((ev) => ({
+            clientEventId: ev.clientEventId,
+            status: "recorded",
+            eventId: "88888888-8888-4888-8888-888888888896",
+          })),
+        });
+      }
+      if (url.includes("/trpc/notes.create")) {
+        noteCreateCalls += 1;
+        currentOwnerId = OWNER_B;
+        return new Response(
+          JSON.stringify({
+            error: {
+              json: {
+                message: "A Note with this slug already exists.",
+                code: -32009,
+                data: { code: "CONFLICT", httpStatus: 409 },
+              },
+            },
+          }),
+          { status: 409, headers: { "content-type": "application/json" } },
+        );
+      }
+      return trpcOk({});
+    }) as typeof fetch;
+
+    await ensureOfflineSpace(SPACE_A, OWNER_A);
+    const plan = makePlan();
+    const reflectItem = plan.reflect[0];
+    if (reflectItem === undefined) {
+      throw new Error("Expected reflect item");
+    }
+
+    await expect(
+      saveReflectNote({
+        spaceId: SPACE_A,
+        ownerId: OWNER_A,
+        item: reflectItem,
+        title: "Account A Reflection",
+        bodyMarkdown: "Private synthesis.",
+        expectedGeneration: getOfflineStoreGeneration(),
+        readSessionIdentity: async () => ({
+          kind: "authenticated",
+          userId: currentOwnerId,
+        }),
+      }),
+    ).rejects.toBeInstanceOf(OfflineStoreStaleGenerationError);
+
+    expect(noteCreateCalls).toBe(1);
+    expect(await readOfflineStoreSpaceId()).toBeNull();
+
+    let ownerBoundFetchCalls = 0;
+    const ownerBoundClient = createApiClient({
+      expectedOwnerId: OWNER_A,
+      readBrowserSession: async () => ({
+        accessToken: "jwt-account-b",
+        userId: OWNER_B,
+      }),
+      fetchFn: async () => {
+        ownerBoundFetchCalls += 1;
+        return trpcOk({});
+      },
+    });
+    let caughtError: unknown = null;
+    try {
+      await createNote(ownerBoundClient, {
+        title: "Must Not Leak",
+        slug: "must-not-leak",
+        bodyMarkdown: "Account A body.",
+      });
+    } catch (err) {
+      caughtError = err;
+    }
+    expect(caughtError).toBeInstanceOf(ApiClientError);
+    expect(
+      caughtError instanceof ApiClientError ? caughtError.status : null,
+    ).toBe(401);
+    expect(
+      caughtError instanceof ApiClientError ? caughtError.reason : null,
+    ).toBe("owner_changed");
+    expect(ownerBoundFetchCalls).toBe(0);
   });
 });

@@ -518,6 +518,11 @@ const KoboImportInputSchema = z.strictObject({
 
 export type FetchFn = (input: string, init?: RequestInit) => Promise<Response>;
 
+export interface BrowserAuthSessionSnapshot {
+  readonly accessToken: string | null;
+  readonly userId: string | null;
+}
+
 export interface AlmetiaApiClient {
   readonly baseUrl: string;
   readonly token: string;
@@ -525,18 +530,48 @@ export interface AlmetiaApiClient {
   readonly trpc: AlmetiaTrpcClient;
 }
 
-async function resolveBearerToken(token: string): Promise<string> {
-  if (token.length > 0) {
-    return token;
+async function resolveBearerToken(params: {
+  readonly token: string;
+  readonly expectedOwnerId?: string | null | undefined;
+  readonly readBrowserSession?:
+    (() => Promise<BrowserAuthSessionSnapshot | null>) | undefined;
+}): Promise<string> {
+  if (params.token.length > 0 && params.readBrowserSession === undefined) {
+    return params.token;
   }
-  if (typeof window === "undefined" || readSupabasePublicEnv() === null) {
-    return "";
+  let session: BrowserAuthSessionSnapshot | null = null;
+  if (params.readBrowserSession !== undefined) {
+    session = await params.readBrowserSession();
+  } else if (
+    typeof window !== "undefined" &&
+    readSupabasePublicEnv() !== null
+  ) {
+    const supabase = createBrowserSupabaseClient();
+    const {
+      data: { session: browserSession },
+    } = await supabase.auth.getSession();
+    session = {
+      accessToken: browserSession?.access_token ?? null,
+      userId: browserSession?.user.id ?? null,
+    };
   }
-  const supabase = createBrowserSupabaseClient();
-  const {
-    data: { session },
-  } = await supabase.auth.getSession();
-  return session?.access_token ?? "";
+  if (
+    session !== null &&
+    params.expectedOwnerId !== undefined &&
+    params.expectedOwnerId !== null &&
+    params.expectedOwnerId.length > 0 &&
+    session.userId !== params.expectedOwnerId
+  ) {
+    throw new ApiClientError(
+      401,
+      "Authenticated account changed before this request completed.",
+      { reason: "owner_changed" },
+    );
+  }
+  if (params.token.length > 0) {
+    return params.token;
+  }
+  return session?.accessToken ?? "";
 }
 
 function requestInputToUrl(input: URL | RequestInfo): string {
@@ -588,6 +623,9 @@ function normalizeRequestInit(
 export function createApiClient(options?: {
   readonly baseUrl?: string;
   readonly token?: string;
+  readonly expectedOwnerId?: string | null | undefined;
+  readonly readBrowserSession?:
+    (() => Promise<BrowserAuthSessionSnapshot | null>) | undefined;
   readonly fetchFn?: FetchFn;
 }): AlmetiaApiClient {
   const baseUrl = (options?.baseUrl ?? DEFAULT_API_BASE_URL).replace(/\/$/, "");
@@ -601,7 +639,11 @@ export function createApiClient(options?: {
         url: `${baseUrl}/trpc`,
         transformer: superjson,
         headers: async () => {
-          const bearer = await resolveBearerToken(token);
+          const bearer = await resolveBearerToken({
+            token,
+            expectedOwnerId: options?.expectedOwnerId,
+            readBrowserSession: options?.readBrowserSession,
+          });
           if (bearer.length === 0) {
             return {};
           }

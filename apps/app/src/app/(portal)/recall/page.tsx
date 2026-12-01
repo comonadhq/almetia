@@ -52,6 +52,7 @@ import {
   selectCurrentReviewItem,
 } from "@/components/review/review-session";
 import {
+  ApiClientError,
   assertReviewEventAccepted,
   createApiClient,
   createClientEventId,
@@ -81,6 +82,7 @@ import {
   OfflineStoreStaleGenerationError,
   pruneCachedDailyReviewPlans,
   readCachedDailyReviewPlan,
+  readOfflineStoreOwnerId,
   recoverAuthorizedOfflineSpaceId,
   subscribeOfflineAuthInvalidation,
 } from "@/lib/offline-store";
@@ -271,6 +273,7 @@ function DailyReviewWorkspace() {
       : ALL_PROJECTS_VALUE,
   );
   const [spaceId, setSpaceId] = useState<string | null>(null);
+  const [ownerId, setOwnerId] = useState<string | null>(null);
   const [projects, setProjects] = useState<readonly ProjectSummary[]>([]);
   const [linkTargets, setLinkTargets] = useState<readonly NoteMentionTarget[]>(
     [],
@@ -399,8 +402,15 @@ function DailyReviewWorkspace() {
           if (isStaleLoad()) {
             return;
           }
+          if (resolvedSpaceId !== null) {
+            resolvedOwnerId = await readOfflineStoreOwnerId().catch(() => null);
+            if (isStaleLoad()) {
+              return;
+            }
+          }
         }
         setSpaceId(resolvedSpaceId);
+        setOwnerId(resolvedOwnerId);
 
         if (projectsRes.status === "fulfilled") {
           setProjects(projectsRes.value.projects);
@@ -525,6 +535,7 @@ function DailyReviewWorkspace() {
   const onAuthInvalidated = useEffectEvent(() => {
     loadSeqRef.current += 1;
     setSpaceId(null);
+    setOwnerId(null);
     setProjects([]);
     setLinkTargets([]);
     setExistingSlugs(new Set<string>());
@@ -549,7 +560,7 @@ function DailyReviewWorkspace() {
     const storeGeneration = getOfflineStoreGeneration();
     setFlushing(true);
     try {
-      const client = createApiClient();
+      const client = createApiClient({ expectedOwnerId: ownerId });
       const result = await flushAllOfflineQueues({
         spaceId,
         pushSyncOps: (ops) => pushSyncOps(client, ops),
@@ -573,7 +584,12 @@ function DailyReviewWorkspace() {
         toast.error("Some queued offline review changes could not be synced.");
       }
     } catch (err) {
-      if (storeGeneration !== getOfflineStoreGeneration()) return;
+      if (
+        (err instanceof ApiClientError && err.reason === "owner_changed") ||
+        storeGeneration !== getOfflineStoreGeneration()
+      ) {
+        return;
+      }
       toast.error(
         err instanceof Error
           ? err.message
@@ -586,6 +602,7 @@ function DailyReviewWorkspace() {
     activeProjectId,
     flushing,
     loadDailySession,
+    ownerId,
     refreshQueuedCounts,
     spaceId,
   ]);
@@ -653,7 +670,7 @@ function DailyReviewWorkspace() {
         await refreshQueuedCounts(spaceId, storeGeneration);
       } else {
         try {
-          const client = createApiClient();
+          const client = createApiClient({ expectedOwnerId: ownerId });
           const response = await recordReviewEvents(client, [event]);
           if (storeGeneration !== getOfflineStoreGeneration()) return;
           assertReviewEventAccepted(response, event.clientEventId);
@@ -665,7 +682,12 @@ function DailyReviewWorkspace() {
             }).catch(() => undefined);
           }
         } catch (err) {
-          if (storeGeneration !== getOfflineStoreGeneration()) return;
+          if (
+            (err instanceof ApiClientError && err.reason === "owner_changed") ||
+            storeGeneration !== getOfflineStoreGeneration()
+          ) {
+            return;
+          }
           if (isOfflineNetworkFailure(err) && spaceId !== null) {
             await enqueueOfflineReviewEvent({
               spaceId,
@@ -685,6 +707,7 @@ function DailyReviewWorkspace() {
     } catch (err) {
       if (
         err instanceof OfflineStoreStaleGenerationError ||
+        (err instanceof ApiClientError && err.reason === "owner_changed") ||
         storeGeneration !== getOfflineStoreGeneration()
       ) {
         return;
@@ -699,6 +722,7 @@ function DailyReviewWorkspace() {
     }
   }, [
     current,
+    ownerId,
     refreshQueuedCounts,
     session.itemStartedAtMs,
     spaceId,
@@ -744,7 +768,7 @@ function DailyReviewWorkspace() {
           await refreshQueuedCounts(spaceId, storeGeneration);
         } else {
           try {
-            const client = createApiClient();
+            const client = createApiClient({ expectedOwnerId: ownerId });
             const response = await recordReviewEvents(client, [event]);
             if (storeGeneration !== getOfflineStoreGeneration()) return;
             assertReviewEventAccepted(response, event.clientEventId);
@@ -756,7 +780,13 @@ function DailyReviewWorkspace() {
               }).catch(() => undefined);
             }
           } catch (err) {
-            if (storeGeneration !== getOfflineStoreGeneration()) return;
+            if (
+              (err instanceof ApiClientError &&
+                err.reason === "owner_changed") ||
+              storeGeneration !== getOfflineStoreGeneration()
+            ) {
+              return;
+            }
             if (isOfflineNetworkFailure(err) && spaceId !== null) {
               await enqueueOfflineReviewEvent({
                 spaceId,
@@ -776,6 +806,7 @@ function DailyReviewWorkspace() {
       } catch (err) {
         if (
           err instanceof OfflineStoreStaleGenerationError ||
+          (err instanceof ApiClientError && err.reason === "owner_changed") ||
           storeGeneration !== getOfflineStoreGeneration()
         ) {
           return;
@@ -789,6 +820,7 @@ function DailyReviewWorkspace() {
     },
     [
       current,
+      ownerId,
       refreshQueuedCounts,
       session.itemStartedAtMs,
       session.revealed,
@@ -1056,6 +1088,7 @@ function DailyReviewWorkspace() {
         <ReflectCard
           key={current.key}
           spaceId={spaceId}
+          ownerId={ownerId}
           item={current.item}
           remaining={counts.all}
           linkTargets={linkTargets}
