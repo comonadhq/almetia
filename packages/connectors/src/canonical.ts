@@ -65,10 +65,22 @@ export function normalizeBookTitle(title: string): string {
 
 export function normalizeBookAuthor(author: string | null | undefined): string {
   if (author === null || author === undefined) return "";
-  const cleaned = author
+  let cleaned = author
     .replace(/^\uFEFF/, "")
     .trim()
     .replace(/^by:\s*/i, "");
+  if (!/[;&]|\band\b/i.test(cleaned)) {
+    const commaParts = cleaned.split(",").map((part) => part.trim());
+    if (
+      commaParts.length === 2 &&
+      commaParts[0] !== undefined &&
+      commaParts[1] !== undefined &&
+      commaParts[0].length > 0 &&
+      commaParts[1].length > 0
+    ) {
+      cleaned = `${commaParts[1]} ${commaParts[0]}`;
+    }
+  }
   return normalizeBookSegment(cleaned);
 }
 

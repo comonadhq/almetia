@@ -183,7 +183,7 @@ describe("@almetia/connectors", () => {
       normalizeBookKey("  the   odyssey! ", "By: HOMER"),
     );
     expect(normalizeBookKey("Thinking, Fast and Slow", "Daniel Kahneman")).toBe(
-      normalizeBookKey("Thinking Fast and Slow", "Daniel Kahneman"),
+      normalizeBookKey("Thinking Fast and Slow", "Kahneman, Daniel"),
     );
     expect(
       normalizeBookKey("The Odyssey", "Homer") !==

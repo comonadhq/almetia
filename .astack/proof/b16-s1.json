@@ -1,0 +1,412 @@
+{
+  "version": 1,
+  "change": "b16-s1",
+  "base": "5ddadbc397570c55d1a2df86a535416cedbc048c",
+  "scope": [
+    {
+      "path": ".astack/proof/*",
+      "obligation": "B16-REPLAY-1"
+    },
+    {
+      "path": "apps/api/src/doors.test.ts",
+      "obligation": "B16-REPLAY-1"
+    },
+    {
+      "path": "apps/api/src/ingestion.test.ts",
+      "obligation": "B16-IDEM-1"
+    },
+    {
+      "path": "apps/api/src/serve.ts",
+      "obligation": "B16-UI-1"
+    },
+    {
+      "path": "apps/api/src/services/brain.ts",
+      "obligation": "B16-IDEM-1"
+    },
+    {
+      "path": "apps/api/src/services/captures.ts",
+      "obligation": "B16-REPLAY-1"
+    },
+    {
+      "path": "apps/api/src/services/ingestion.ts",
+      "obligation": "B16-SQL-1"
+    },
+    {
+      "path": "apps/api/src/trpc/router.ts",
+      "obligation": "B16-REPLAY-1"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/highlights/page.tsx",
+      "obligation": "B16-UI-1"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/import/page.tsx",
+      "obligation": "B16-UI-1"
+    },
+    {
+      "path": "apps/app/src/components/reader/document-highlights-sidebar.tsx",
+      "obligation": "B16-UI-1"
+    },
+    {
+      "path": "apps/app/src/lib/api.ts",
+      "obligation": "B16-UI-1"
+    },
+    {
+      "path": "apps/app/src/test/imports-edit.test.tsx",
+      "obligation": "B16-UI-1"
+    },
+    {
+      "path": "apps/tasks/src/trigger/captures.ts",
+      "obligation": "B16-REPLAY-1"
+    },
+    {
+      "path": "apps/tasks/src/trigger/captures.test.ts",
+      "obligation": "B16-REPLAY-1"
+    },
+    {
+      "path": "bun.lock",
+      "obligation": "B16-REPLAY-1"
+    },
+    {
+      "path": "formal/B16Imports.tla",
+      "obligation": "B16-IDEM-1"
+    },
+    {
+      "path": "formal/B16Imports.cfg",
+      "obligation": "B16-IDEM-1"
+    },
+    {
+      "path": "formal/b16-imports-contract.md",
+      "obligation": "B16-IDEM-1"
+    },
+    {
+      "path": "formal/b16-imports-links.json",
+      "obligation": "B16-IDEM-1"
+    },
+    {
+      "path": "packages/connectors/src/*",
+      "obligation": "B16-MATCH-1"
+    },
+    {
+      "path": "packages/db/src/client.test.ts",
+      "obligation": "B16-SQL-1"
+    },
+    {
+      "path": "packages/db/src/schema/index.generated.ts",
+      "obligation": "B16-SQL-1"
+    },
+    {
+      "path": "packages/domain-ingestion/package.json",
+      "obligation": "B16-REPLAY-1"
+    },
+    {
+      "path": "packages/domain-ingestion/src/*",
+      "obligation": "B16-IDEM-1"
+    },
+    {
+      "path": "packages/schemas/src/*",
+      "obligation": "B16-SQL-1"
+    },
+    {
+      "path": "packages/supabase/supabase/migrations/*",
+      "obligation": "B16-SQL-1"
+    },
+    {
+      "path": "packages/supabase/supabase/schemas/*",
+      "obligation": "B16-SQL-1"
+    },
+    {
+      "path": "packages/supabase/supabase/tests/spaces.test.sql",
+      "obligation": "B16-SQL-1"
+    },
+    {
+      "path": "tooling/e2e/pilot-m5/*",
+      "obligation": "B16-IDEM-1"
+    },
+    {
+      "path": "tooling/e2e/playwright.config.ts",
+      "obligation": "B16-UI-1"
+    },
+    {
+      "path": "tooling/e2e/ui-smoke.spec.ts",
+      "obligation": "B16-UI-1"
+    }
+  ],
+  "domain": {
+    "context": "Almetia",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "packages/domain-ingestion/src/persist.ts",
+      "symbol": "persistImportBatch"
+    },
+    "terms": [
+      "Space",
+      "Source",
+      "Document",
+      "Snapshot",
+      "Highlight",
+      "Standalone Highlight",
+      "Project",
+      "Capture Event",
+      "Recall Card",
+      "Learning Enrolment",
+      "Evergreen Note"
+    ],
+    "invariants": [
+      {
+        "name": "Capture uploads belong strictly to the owning Space and reject cross-Space upload_id references",
+        "modelRef": "UploadSpaceMatchesOwner"
+      },
+      {
+        "name": "Repeat imports preserve Document and Highlight IDs and protect user edits without creating duplicates",
+        "modelRef": "RepeatImportPreservesIdsAndEdits"
+      },
+      {
+        "name": "Soft-deleted Documents and Highlights never resurrect on repeat import",
+        "modelRef": "SoftDeleteNeverResurrects"
+      },
+      {
+        "name": "Upstream Highlight notes fill an existing Highlight only when its local note is null or empty",
+        "modelRef": "NoteMergeOnlyWhenLocalEmpty"
+      },
+      {
+        "name": "Safe 30-day upload purge runs only after completed captures persist result_summary",
+        "modelRef": "SafePurgeRequiresStoredSummary"
+      },
+      {
+        "name": "Verified B16 delivery requires clean repeat-import, upload purge, replay, and UI gates",
+        "modelRef": "VerifiedRequiresCleanGates"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0001-the-tenant-is-the-space-one-per-user.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0005-every-capability-ships-across-trpc-rest-and-mcp-from-one-registry.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0009-each-capture-writes-a-capture-event-first.md",
+        "decision": "D1"
+      }
+    ],
+    "controls": {
+      "matrix": "formal/b16-imports-links.json",
+      "criteria": [
+        "B16-SQL-1",
+        "B16-IDEM-1",
+        "B16-MATCH-1",
+        "B16-REPLAY-1",
+        "B16-UI-1"
+      ]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "promise-result",
+      "error": "TRPCError",
+      "observation": "Normalized import batches persist idempotently across API and Trigger replay with exact Document and Highlight IDs, preserved user edits, empty-note merges, safe ASIN backfill, and Space-scoped capture uploads",
+      "rejection": "Cross-Space upload references, empty or over-20 MB uploads, Highlight text collisions (409 target_conflict), and purged replay payloads (upload_purged) fail explicitly without corrupting Space rows"
+    },
+    "objects": [
+      {
+        "name": "CanonicalImportBatch",
+        "link": {
+          "path": "packages/connectors/src/canonical.ts",
+          "symbol": "CanonicalImportBatch"
+        }
+      },
+      {
+        "name": "ImportSummary",
+        "link": {
+          "path": "packages/domain-ingestion/src/persist.ts",
+          "symbol": "ImportSummary"
+        }
+      },
+      {
+        "name": "LoadedCaptureUpload",
+        "link": {
+          "path": "apps/api/src/services/ingestion.ts",
+          "symbol": "LoadedCaptureUpload"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "normalizeImportBatch",
+        "from": "CanonicalImportBatch",
+        "to": "CanonicalImportBatch",
+        "link": {
+          "path": "packages/connectors/src/canonical.ts",
+          "symbol": "normalizeImportBatch"
+        },
+        "effects": []
+      },
+      {
+        "name": "persistImportBatch",
+        "from": "CanonicalImportBatch",
+        "to": "ImportSummary",
+        "link": {
+          "path": "packages/domain-ingestion/src/persist.ts",
+          "symbol": "persistImportBatch"
+        },
+        "effects": ["network"]
+      },
+      {
+        "name": "createCaptureUpload",
+        "from": "CanonicalImportBatch",
+        "to": "LoadedCaptureUpload",
+        "link": {
+          "path": "apps/api/src/services/ingestion.ts",
+          "symbol": "createCaptureUpload"
+        },
+        "effects": ["network"]
+      }
+    ],
+    "composites": [
+      {
+        "arrows": ["normalizeImportBatch", "persistImportBatch"],
+        "op": ">=>"
+      }
+    ],
+    "equality": "Exact preservation of Document and Highlight UUIDs, immutable import_external_id and import_content_hash columns, user-edited text and non-empty notes, and stored ImportSummary totals across repeat imports",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:b16-repeat-import-identity"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:b16-empty-note-merge"
+      },
+      {
+        "law": "assoc",
+        "status": "witnessed",
+        "witness": "control:b16-cross-source-match"
+      },
+      {
+        "law": "monad-left",
+        "status": "witnessed",
+        "witness": "control:b16-capture-uploads-rls"
+      },
+      {
+        "law": "monad-right",
+        "status": "witnessed",
+        "witness": "control:b16-unified-replay"
+      },
+      {
+        "law": "monad-assoc",
+        "status": "witnessed",
+        "witness": "control:b16-ui-smoke"
+      }
+    ],
+    "typedWitness": "tooling/e2e/pilot-m5/imports-witness.ts"
+  },
+  "abstraction": {
+    "hides": "Immutable import identity matching (import_external_id, import_content_hash, content_hash), active-and-deleted Document resolution, savepoint-guarded ASIN backfill, concurrent Source deduplication, and Space-scoped capture_uploads persistence behind packages/domain-ingestion/src/persist.ts.",
+    "callersKnow": [
+      "Re-importing Readwise, Kindle Clippings, Kindle Cloud, Apple Books, Kobo, or Newsletter archives keeps exact Document and Highlight IDs, preserves user edits, merges upstream notes only into empty local notes, and never resurrects soft-deleted Documents or Highlights.",
+      "API handlers and Trigger.dev replay share persistImportBatch from packages/domain-ingestion, return stored result_summary after 30-day payload purge, and mark purged upload replay terminal failed with errorCode upload_purged.",
+      "Portal /import uploads files through captures.upload and /highlights plus DocumentHighlightsSidebar expose Document Highlight Edit and Delete controls using @almetia/ui parts over /trpc with zero /v1 calls."
+    ],
+    "deletionTest": "Removing persistImportBatch, immutable import_external_id and import_content_hash matching, or safe 30-day capture_uploads purge breaks repeat-import idempotency, duplicates edited Highlights, resurrects deleted records, or deletes pending uploads.",
+    "alternatives": [
+      {
+        "name": "Match repeat imports solely by live content_hash on deleted_at is null and store raw uploaded files in inline capture_events.payload",
+        "rejectedBecause": "Editing a Highlight changes content_hash and causes duplicate rows on re-import, ignoring soft-deleted rows resurrects deleted Highlights and Documents, and inline JSONB balloons capture_events for 20 MB archives."
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "apps/api/src/services/ingestion.ts",
+          "symbol": "createCaptureUpload"
+        },
+        "modelAction": "UploadArchive"
+      },
+      {
+        "concrete": {
+          "path": "packages/domain-ingestion/src/persist.ts",
+          "symbol": "persistImportBatch"
+        },
+        "modelAction": "FirstImport"
+      },
+      {
+        "concrete": {
+          "path": "apps/api/src/services/brain.ts",
+          "symbol": "updateHighlightById"
+        },
+        "modelAction": "EditHighlight"
+      },
+      {
+        "concrete": {
+          "path": "packages/connectors/src/canonical.ts",
+          "symbol": "normalizeBookKey"
+        },
+        "modelAction": "BackfillAsinOnCrossSourceMatch"
+      },
+      {
+        "concrete": {
+          "path": "apps/api/src/services/brain.ts",
+          "symbol": "deleteHighlightById"
+        },
+        "modelAction": "SoftDeleteRecord"
+      },
+      {
+        "concrete": {
+          "path": "apps/tasks/src/trigger/captures.ts",
+          "symbol": "executePurgeCompletedCapturePayloads"
+        },
+        "modelAction": "PurgeOldCompletedUpload"
+      },
+      {
+        "concrete": {
+          "path": "apps/tasks/src/trigger/captures.ts",
+          "symbol": "executeCaptureReplay"
+        },
+        "modelAction": "MarkPurgedReplayTerminal"
+      }
+    ],
+    "omitted": [
+      "PostgreSQL RLS enforcement, byte-size check constraints, pgTAP assertions, browser file inputs, and Playwright light/dark axe rendering are verified by pgTAP, Postgres E2E, mounted UI tests, and Playwright."
+    ]
+  },
+  "model": {
+    "module": "formal/B16Imports.tla",
+    "config": "formal/B16Imports.cfg",
+    "dependencies": [],
+    "bounds": [
+      "Two Spaces (space_a, space_b), one uploaded archive transitioning through active, completed_old, and purged states, one Document and Highlight with bounded counts (0..2), edit preservation, empty-note merge, ASIN backfill, soft-delete non-resurrection, and terminal purged replay."
+    ],
+    "fairness": ["Weak fairness on Next"],
+    "invariants": [
+      "TypeOK",
+      "UploadSpaceMatchesOwner",
+      "RepeatImportPreservesIdsAndEdits",
+      "SoftDeleteNeverResurrects",
+      "NoteMergeOnlyWhenLocalEmpty",
+      "SafePurgeRequiresStoredSummary",
+      "VerifiedRequiresCleanGates"
+    ],
+    "properties": ["EventuallyVerified"]
+  },
+  "negative": {
+    "file": "formal/B16Imports.tla",
+    "action": "ReimportAfterSoftDelete",
+    "original": "  /\\ resurrected' = IF softDeleted THEN FALSE ELSE TRUE",
+    "replacement": "  /\\ resurrected' = TRUE",
+    "defect": "Ignoring soft-deleted records on repeat import resurrects deleted Documents or Highlights.",
+    "expect": {
+      "kind": "invariant",
+      "name": "SoftDeleteNeverResurrects"
+    }
+  },
+  "limits": [
+    "Finite model checks single-archive repeat-import identity, edit preservation, empty-note merge, soft-delete non-resurrection, Space-scoped upload ownership, and safe purge ordering.",
+    "Full 6-connector parsing, PostgreSQL composite FK 23503, 20 MB cap, concurrent Source dedupe, chunks refresh, and Playwright axe checks are verified by automated test suites."
+  ]
+}

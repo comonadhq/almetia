@@ -17,6 +17,7 @@ import {
 } from "@almetia/connectors";
 import {
   type AlmetiaDb,
+  captureEvents,
   documents,
   documentSnapshots,
   highlights,
@@ -100,6 +101,8 @@ import {
 } from "../services/brain";
 import {
   attachDocumentToProject,
+  computeCapturePayloadDigest,
+  deriveCaptureIdempotencyKey,
   discardSpaceCaptureEvent,
   getCapturedDocumentById,
   getCapturedHighlightById,
@@ -528,20 +531,101 @@ async function reclaimExistingFailedCapture(
   });
 }
 
-async function resolveUploadForImport(
+function formatIdempotentImportSummary(
+  stored: z.infer<typeof ImportSummarySchema>,
+  captureEventId: string,
+) {
+  return {
+    sourceId: stored.sourceId,
+    documentsCreated: 0,
+    documentsMatched: stored.documentsCreated + stored.documentsMatched,
+    highlightsCreated: 0,
+    highlightsSkipped: stored.highlightsCreated + stored.highlightsSkipped,
+    recallCardsCreated: 0,
+    captureEventId,
+  };
+}
+
+async function resolveUploadOrCompletedReplay(
   spaceDb: SpaceDb,
   actor: { readonly userId: string; readonly spaceId: string },
   uploadId: string,
   provider: CaptureUploadProvider,
-) {
+  capturePayload: Readonly<Record<string, unknown>>,
+  idempotencyKey?: string,
+): Promise<
+  | {
+      readonly kind: "upload";
+      readonly upload: Extract<
+        Awaited<ReturnType<typeof loadCaptureUpload>>,
+        { readonly kind: "ok" }
+      >["upload"];
+    }
+  | {
+      readonly kind: "replayed";
+      readonly summary: ReturnType<typeof formatIdempotentImportSummary>;
+    }
+> {
   const loaded = await loadCaptureUpload(spaceDb, actor, uploadId, provider);
   switch (loaded.kind) {
     case "ok":
-      return loaded.upload;
-    case "not_found":
-      throw new TRPCError({ code: "NOT_FOUND", message: loaded.message });
+      return { kind: "upload", upload: loaded.upload };
     case "bad_request":
       throw new TRPCError({ code: "BAD_REQUEST", message: loaded.message });
+    case "not_found": {
+      const payloadDigest = computeCapturePayloadDigest(capturePayload);
+      const resolvedKey = deriveCaptureIdempotencyKey(
+        provider,
+        capturePayload,
+        idempotencyKey,
+      );
+      const existingRows = await withSpaceTransaction(
+        spaceDb,
+        { userId: actor.userId, role: "authenticated" },
+        (tx) =>
+          tx
+            .select({
+              id: captureEvents.id,
+              state: captureEvents.state,
+              payloadDigest: captureEvents.payloadDigest,
+              resultSummary: captureEvents.resultSummary,
+            })
+            .from(captureEvents)
+            .where(
+              and(
+                eq(captureEvents.spaceId, actor.spaceId),
+                eq(captureEvents.provider, provider),
+                eq(captureEvents.idempotencyKey, resolvedKey),
+              ),
+            )
+            .limit(1),
+      );
+      const existing = existingRows[0];
+      if (existing !== undefined) {
+        if (existing.payloadDigest !== payloadDigest) {
+          throw new TRPCError({
+            code: "CONFLICT",
+            message:
+              "Idempotency key already used with a different capture payload",
+          });
+        }
+        if (existing.state === "completed") {
+          const parsedSummary = ImportSummarySchema.safeParse(
+            existing.resultSummary,
+          );
+          if (parsedSummary.success) {
+            return {
+              kind: "replayed",
+              summary: formatIdempotentImportSummary(
+                parsedSummary.data,
+                existing.id,
+              ),
+            };
+          }
+        }
+      }
+      throw new TRPCError({ code: "NOT_FOUND", message: loaded.message });
+    }
     default: {
       const exhaustive: never = loaded;
       return exhaustive;
@@ -649,16 +733,10 @@ async function runCapturedImport(input: {
     activeCapture.event.resultSummary,
   );
   if (parsedSummary.success) {
-    const stored = parsedSummary.data;
-    return {
-      sourceId: stored.sourceId,
-      documentsCreated: 0,
-      documentsMatched: stored.documentsCreated + stored.documentsMatched,
-      highlightsCreated: 0,
-      highlightsSkipped: stored.highlightsCreated + stored.highlightsSkipped,
-      recallCardsCreated: 0,
-      captureEventId: activeCapture.event.id,
-    };
+    return formatIdempotentImportSummary(
+      parsedSummary.data,
+      activeCapture.event.id,
+    );
   }
 
   let persisted: Awaited<ReturnType<typeof persistImportBatch>>;
@@ -2165,12 +2243,23 @@ export const appRouter = createTRPCRouter({
         let rawPayload: unknown = input.payload;
         let capturePayload: Record<string, unknown>;
         if (input.uploadId !== undefined) {
-          const upload = await resolveUploadForImport(
+          capturePayload = {
+            kind: "readwise",
+            format: input.format,
+            uploadId: input.uploadId,
+          };
+          const resolved = await resolveUploadOrCompletedReplay(
             ctx.spaceDb,
             actor,
             input.uploadId,
             "readwise",
+            capturePayload,
+            input.idempotencyKey,
           );
+          if (resolved.kind === "replayed") {
+            return resolved.summary;
+          }
+          const upload = resolved.upload;
           if (input.format === "csv") {
             rawPayload = upload.contentText;
           } else {
@@ -2183,12 +2272,6 @@ export const appRouter = createTRPCRouter({
               });
             }
           }
-          capturePayload = {
-            kind: "readwise",
-            format: input.format,
-            uploadId: upload.id,
-            uploadSha256: upload.sha256,
-          };
         } else {
           capturePayload = {
             kind: "readwise",
@@ -2251,18 +2334,22 @@ export const appRouter = createTRPCRouter({
         let clippingsText: string;
         let capturePayload: Record<string, unknown>;
         if (input.uploadId !== undefined) {
-          const upload = await resolveUploadForImport(
+          capturePayload = {
+            kind: "kindle_clippings",
+            uploadId: input.uploadId,
+          };
+          const resolved = await resolveUploadOrCompletedReplay(
             ctx.spaceDb,
             actor,
             input.uploadId,
             "kindle_clippings",
+            capturePayload,
+            input.idempotencyKey,
           );
-          clippingsText = upload.contentText;
-          capturePayload = {
-            kind: "kindle_clippings",
-            uploadId: upload.id,
-            uploadSha256: upload.sha256,
-          };
+          if (resolved.kind === "replayed") {
+            return resolved.summary;
+          }
+          clippingsText = resolved.upload.contentText;
         } else {
           clippingsText = input.clippingsText ?? "";
           capturePayload = {
@@ -2305,21 +2392,25 @@ export const appRouter = createTRPCRouter({
         let annotationsHtml: string;
         let capturePayload: Record<string, unknown>;
         if (input.uploadId !== undefined) {
-          const upload = await resolveUploadForImport(
-            ctx.spaceDb,
-            actor,
-            input.uploadId,
-            "kindle_cloud",
-          );
-          annotationsHtml = upload.contentText;
           capturePayload = {
             kind: "kindle_cloud",
             asin: input.asin,
             title: input.title,
             author: input.author ?? null,
-            uploadId: upload.id,
-            uploadSha256: upload.sha256,
+            uploadId: input.uploadId,
           };
+          const resolved = await resolveUploadOrCompletedReplay(
+            ctx.spaceDb,
+            actor,
+            input.uploadId,
+            "kindle_cloud",
+            capturePayload,
+            input.idempotencyKey,
+          );
+          if (resolved.kind === "replayed") {
+            return resolved.summary;
+          }
+          annotationsHtml = resolved.upload.contentText;
         } else {
           annotationsHtml = input.annotationsHtml ?? "";
           capturePayload = {
@@ -2387,25 +2478,29 @@ export const appRouter = createTRPCRouter({
         let rawPayload: unknown;
         let capturePayload: Record<string, unknown>;
         if (input.uploadId !== undefined) {
-          const upload = await resolveUploadForImport(
+          capturePayload = {
+            kind: "apple_books",
+            uploadId: input.uploadId,
+          };
+          const resolved = await resolveUploadOrCompletedReplay(
             ctx.spaceDb,
             actor,
             input.uploadId,
             "apple_books",
+            capturePayload,
+            input.idempotencyKey,
           );
+          if (resolved.kind === "replayed") {
+            return resolved.summary;
+          }
           try {
-            rawPayload = JSON.parse(upload.contentText);
+            rawPayload = JSON.parse(resolved.upload.contentText);
           } catch {
             throw new TRPCError({
               code: "BAD_REQUEST",
               message: "Uploaded Apple Books file is not valid JSON",
             });
           }
-          capturePayload = {
-            kind: "apple_books",
-            uploadId: upload.id,
-            uploadSha256: upload.sha256,
-          };
         } else {
           rawPayload = { annotations: input.annotations ?? [] };
           capturePayload = {
@@ -2461,25 +2556,29 @@ export const appRouter = createTRPCRouter({
         let rawPayload: unknown;
         let capturePayload: Record<string, unknown>;
         if (input.uploadId !== undefined) {
-          const upload = await resolveUploadForImport(
+          capturePayload = {
+            kind: "kobo",
+            uploadId: input.uploadId,
+          };
+          const resolved = await resolveUploadOrCompletedReplay(
             ctx.spaceDb,
             actor,
             input.uploadId,
             "kobo",
+            capturePayload,
+            input.idempotencyKey,
           );
+          if (resolved.kind === "replayed") {
+            return resolved.summary;
+          }
           try {
-            rawPayload = JSON.parse(upload.contentText);
+            rawPayload = JSON.parse(resolved.upload.contentText);
           } catch {
             throw new TRPCError({
               code: "BAD_REQUEST",
               message: "Uploaded Kobo file is not valid JSON",
             });
           }
-          capturePayload = {
-            kind: "kobo",
-            uploadId: upload.id,
-            uploadSha256: upload.sha256,
-          };
         } else {
           rawPayload = { bookmarks: input.bookmarks ?? [] };
           capturePayload = {
@@ -2531,12 +2630,37 @@ export const appRouter = createTRPCRouter({
         let newsletterRaw: unknown;
         let capturePayload: Record<string, unknown>;
         if (input.uploadId !== undefined) {
-          const upload = await resolveUploadForImport(
+          capturePayload = {
+            kind: "newsletter",
+            uploadId: input.uploadId,
+            ...(input.from !== undefined ? { from: input.from } : {}),
+            ...(input.to !== undefined ? { to: input.to } : {}),
+            ...(input.subject !== undefined ? { subject: input.subject } : {}),
+            ...(input.messageId !== undefined
+              ? { messageId: input.messageId }
+              : {}),
+            ...(input.canonicalUrl !== undefined
+              ? { canonicalUrl: input.canonicalUrl }
+              : {}),
+            ...(input.receivedAt !== undefined
+              ? { receivedAt: input.receivedAt }
+              : {}),
+          };
+          const resolved = await resolveUploadOrCompletedReplay(
             ctx.spaceDb,
             actor,
             input.uploadId,
             "newsletter",
+            capturePayload,
+            input.idempotencyKey,
           );
+          if (resolved.kind === "replayed") {
+            return {
+              ...resolved.summary,
+              strippedTrackingPixels: 0,
+            };
+          }
+          const upload = resolved.upload;
           if (
             input.from !== undefined &&
             input.to !== undefined &&
@@ -2564,23 +2688,6 @@ export const appRouter = createTRPCRouter({
               });
             }
           }
-          capturePayload = {
-            kind: "newsletter",
-            uploadId: upload.id,
-            uploadSha256: upload.sha256,
-            ...(input.from !== undefined ? { from: input.from } : {}),
-            ...(input.to !== undefined ? { to: input.to } : {}),
-            ...(input.subject !== undefined ? { subject: input.subject } : {}),
-            ...(input.messageId !== undefined
-              ? { messageId: input.messageId }
-              : {}),
-            ...(input.canonicalUrl !== undefined
-              ? { canonicalUrl: input.canonicalUrl }
-              : {}),
-            ...(input.receivedAt !== undefined
-              ? { receivedAt: input.receivedAt }
-              : {}),
-          };
         } else {
           const {
             uploadId: _unusedUploadId,

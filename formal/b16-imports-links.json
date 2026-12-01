@@ -1,0 +1,54 @@
+{
+  "version": 1,
+  "specs": ["formal/b16-imports-contract.md"],
+  "tests": [
+    "tooling/e2e/pilot-m5/imports.test.ts",
+    "apps/app/src/test/imports-edit.test.tsx",
+    "tooling/ui-controls.test.ts",
+    "tooling/e2e/ui-smoke.spec.ts"
+  ],
+  "links": [
+    {
+      "criterion": "B16-SQL-1",
+      "controls": ["b16-capture-uploads-rls"]
+    },
+    {
+      "criterion": "B16-IDEM-1",
+      "controls": ["b16-repeat-import-identity", "b16-empty-note-merge"]
+    },
+    {
+      "criterion": "B16-MATCH-1",
+      "controls": ["b16-cross-source-match"]
+    },
+    {
+      "criterion": "B16-REPLAY-1",
+      "controls": ["b16-unified-replay"]
+    },
+    {
+      "criterion": "B16-UI-1",
+      "controls": ["b16-portal-ui", "raw-controls", "b16-ui-smoke"]
+    }
+  ],
+  "exemptions": [
+    {
+      "control": "ui-smoke",
+      "kind": "regression",
+      "reason": "Preserves the M2 portal route Playwright smoke test in tooling/e2e/ui-smoke.spec.ts."
+    },
+    {
+      "control": "b09-ui-smoke",
+      "kind": "regression",
+      "reason": "Preserves the B09 Web Reader Playwright smoke test in tooling/e2e/ui-smoke.spec.ts."
+    },
+    {
+      "control": "b14-ui-smoke",
+      "kind": "regression",
+      "reason": "Preserves the B14 daily review Playwright smoke test in tooling/e2e/ui-smoke.spec.ts."
+    },
+    {
+      "control": "b15-ui-smoke",
+      "kind": "regression",
+      "reason": "Preserves the B15 Evergreen Notes Playwright smoke test in tooling/e2e/ui-smoke.spec.ts."
+    }
+  ]
+}

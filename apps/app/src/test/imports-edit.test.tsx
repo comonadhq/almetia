@@ -50,7 +50,7 @@ afterEach(() => {
   window.history.replaceState(null, "", "/");
 });
 
-describe("B16 portal /import uploads and Document Highlight edit/delete [criterion:B16-UI-1]", () => {
+describe("B16 portal /import uploads and Document Highlight edit/delete [criterion:B16-UI-1] [control:b16-portal-ui]", () => {
   test("/import uploads a Kindle Clippings file via captures.upload and imports by uploadId over /trpc with 0 /v1 calls", async () => {
     const user = userEvent.setup();
     const uploadInputs: unknown[] = [];
