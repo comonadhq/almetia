@@ -23,6 +23,7 @@ import {
   ReviewEventInputSchema,
   ReviewEventRecordSyncOpSchema,
   type ReviewRating,
+  ReviewRatingSchema,
   serializeNoteReference,
   type UserKnowledgeRelation,
 } from "@almetia/schemas";
@@ -147,11 +148,20 @@ type PendingEnrolmentMutation =
       readonly status: LearningEnrolmentStatus;
     };
 
+const LegacyRecallOutboxPayloadSchema = z.object({
+  cardId: z.string().min(1),
+  rating: ReviewRatingSchema,
+  eventId: z.string().min(1).optional(),
+  reviewedAt: z.string().min(1).optional(),
+  reviewDurationMs: z.number().int().nonnegative().optional(),
+});
+
 interface PendingReviewOverlay {
   readonly queuedRecallEventsByCard: ReadonlyMap<
     string,
     readonly RecallEvent[]
   >;
+  readonly suppressedPendingRecallCardIds: ReadonlySet<string>;
   readonly queuedRediscoverKeys: ReadonlySet<string>;
   readonly queuedReflectKeys: ReadonlySet<string>;
   readonly queuedLastSeenBySubject: ReadonlyMap<string, Date>;
@@ -167,6 +177,7 @@ function readPendingReviewOverlay(
   now: Date,
 ): PendingReviewOverlay {
   const queuedRecallEventsByCard = new Map<string, RecallEvent[]>();
+  const suppressedPendingRecallCardIds = new Set<string>();
   const queuedRediscoverKeys = new Set<string>();
   const queuedReflectKeys = new Set<string>();
   const queuedLastSeenBySubject = new Map<string, Date>();
@@ -180,6 +191,29 @@ function readPendingReviewOverlay(
     try {
       raw = JSON.parse(item.payload_json);
     } catch {
+      continue;
+    }
+
+    if (item.kind === "submit_review" || item.kind === "recall.review") {
+      const parsed = LegacyRecallOutboxPayloadSchema.safeParse(raw);
+      if (!parsed.success) continue;
+      pendingReviewEventCount += 1;
+      suppressedPendingRecallCardIds.add(parsed.data.cardId);
+      const reviewedAt = parseDateOr(
+        parsed.data.reviewedAt ?? item.created_at,
+        now,
+      );
+      const list = queuedRecallEventsByCard.get(parsed.data.cardId) ?? [];
+      list.push({
+        mode: "recall",
+        clientEventId: parsed.data.eventId ?? item.client_op_id ?? item.id,
+        cardId: parsed.data.cardId,
+        rating: parsed.data.rating,
+        clientReviewedAt: reviewedAt,
+        receivedAt: reviewedAt,
+        durationMs: parsed.data.reviewDurationMs ?? null,
+      });
+      queuedRecallEventsByCard.set(parsed.data.cardId, list);
       continue;
     }
 
@@ -272,6 +306,7 @@ function readPendingReviewOverlay(
 
   return {
     queuedRecallEventsByCard,
+    suppressedPendingRecallCardIds,
     queuedRediscoverKeys,
     queuedReflectKeys,
     queuedLastSeenBySubject,
@@ -724,7 +759,12 @@ export function readVerifiedMobileReviewSession(params: {
   const acknowledgedCardIds = store.listAcknowledgedReviewCardIds();
   const recallCandidates: RecallCandidateWithMeta[] = [];
   for (const card of store.listRecallCards()) {
-    if (acknowledgedCardIds.has(card.id)) continue;
+    if (
+      acknowledgedCardIds.has(card.id) ||
+      overlay.suppressedPendingRecallCardIds.has(card.id)
+    ) {
+      continue;
+    }
     const subject = resolveCardSubject(card);
     if (subject === null) continue;
     const subjectKey = mobileLearningSubjectKey(subject);

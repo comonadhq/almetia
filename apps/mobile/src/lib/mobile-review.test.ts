@@ -1027,4 +1027,74 @@ describe("B14 mobile offline review, local FSRS fold, Reflect-to-Note, and widge
       body: "",
     });
   });
+
+  test("preserves pending submit_review and recall.review grades from the previous mobile screen until synced", async () => {
+    const store = await seedMobileStore();
+    const secondCardId = "50000000-0000-4000-8000-000000000099";
+    store.applyDelta({
+      cursorSeq: 22,
+      nextCursor: { xid: 1, seq: 22 },
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [],
+      notes: [],
+      recallCards: [
+        {
+          id: secondCardId,
+          spaceId: SPACE_ID,
+          highlightId: HL_REDISCOVER_ID,
+          noteId: null,
+          mode: "qa",
+          front: "What strengthens transfer across domains?",
+          back: "Desirable difficulty.",
+          dueAt: "2026-12-01T09:00:00.000Z",
+          stability: 0,
+          difficulty: 0,
+          elapsedDays: 0,
+          scheduledDays: 0,
+          reps: 0,
+          lapses: 0,
+          state: 0,
+          lastReviewAt: null,
+          muted: false,
+          syncSeq: 22,
+          createdAt: "2026-12-01T08:10:00.000Z",
+          updatedAt: "2026-12-01T08:10:00.000Z",
+          deletedAt: null,
+        },
+      ],
+    });
+
+    store.recordReview({
+      spaceId: SPACE_ID,
+      cardId: CARD_ID,
+      rating: 3,
+      eventId: "90000000-0000-4000-8000-000000000095",
+      reviewedAt: NOW_ISO,
+    });
+    store.enqueueSyncOp(
+      {
+        clientOpId: "90000000-0000-4000-8000-000000000096",
+        kind: "recall.review",
+        cardId: secondCardId,
+        rating: 1,
+        eventId: "90000000-0000-4000-8000-000000000096",
+        reviewedAt: "2026-12-01T11:30:00.000Z",
+      },
+      { spaceId: SPACE_ID, createdAtIso: "2026-12-01T11:30:00.000Z" },
+    );
+
+    const session = readVerifiedMobileReviewSession({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      nowIso: NOW_ISO,
+      seed: 20261201,
+    });
+    expect(session.recall).toHaveLength(0);
+    expect(session.totalDueRecall).toBe(0);
+    expect(session.pendingReviewEventCount).toBe(2);
+
+    store.close();
+  });
 });
