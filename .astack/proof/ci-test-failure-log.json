@@ -145,5 +145,5 @@
     "Finite model checks the 14-day delay and protected-category rules.",
     "Human reviewers enforce the log entries on each fixed test failure during the two-week window."
   ],
-  "base": "986396cf9daabed64fde9bb9dd021d4916841e23"
+  "base": "9b47322f76e3ffc884f8a5401c6a269d1b4e10a3"
 }
