@@ -553,11 +553,61 @@ export function createOfflineStore(options?: {
 
       for (const draft of batch) {
         const latest = latestByKey.get(draft.draftKey);
-        if (latest === undefined || latest.clientOpId !== draft.clientOpId) {
+        if (latest === undefined) {
           continue;
         }
         const result = resultsByOpId.get(draft.clientOpId);
         if (result === undefined) {
+          continue;
+        }
+        if (latest.clientOpId !== draft.clientOpId) {
+          if (result.status !== "applied") {
+            continue;
+          }
+          const parsedServer =
+            result.serverRecord !== undefined
+              ? ServerNotePatchSchema.safeParse(result.serverRecord)
+              : null;
+          const server = parsedServer?.success ? parsedServer.data : undefined;
+          const resolvedId =
+            result.entityId ?? server?.id ?? draft.noteId ?? "";
+          const sameBase =
+            latest.baseSyncSeq === draft.baseSyncSeq &&
+            latest.baseUpdatedAt === draft.baseUpdatedAt;
+          const nextNoteId =
+            latest.noteId ?? (resolvedId.length > 0 ? resolvedId : null);
+          const nextBaseSyncSeq = sameBase
+            ? (server?.syncSeq ?? latest.baseSyncSeq)
+            : latest.baseSyncSeq;
+          const nextBaseUpdatedAt = sameBase
+            ? (server?.updatedAt ?? latest.baseUpdatedAt)
+            : latest.baseUpdatedAt;
+          await backend.putDraft({
+            ...latest,
+            noteId: nextNoteId,
+            ...(nextBaseSyncSeq !== undefined
+              ? { baseSyncSeq: nextBaseSyncSeq }
+              : {}),
+            ...(nextBaseUpdatedAt !== undefined
+              ? { baseUpdatedAt: nextBaseUpdatedAt }
+              : {}),
+          });
+          if (resolvedId.length > 0) {
+            appliedNotes.push({
+              draftKey: draft.draftKey,
+              noteId: resolvedId,
+              slug: server?.slug ?? draft.slug,
+              title: server?.title ?? draft.title,
+              bodyMarkdown: server?.bodyMarkdown ?? draft.bodyMarkdown,
+              ...(server?.syncSeq !== undefined
+                ? { syncSeq: server.syncSeq }
+                : {}),
+              ...(server?.updatedAt !== undefined
+                ? { updatedAt: server.updatedAt }
+                : {}),
+            });
+          }
+          flushedCount += 1;
           continue;
         }
         switch (result.status) {

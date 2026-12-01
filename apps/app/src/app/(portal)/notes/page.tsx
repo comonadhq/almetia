@@ -349,7 +349,8 @@ export default function NotesIndexPage() {
         spaceId,
         pushSyncOps: (ops) => pushSyncOps(client, ops),
       });
-      setOfflineDrafts(await listOfflineNoteDrafts(spaceId));
+      const nextDrafts = await listOfflineNoteDrafts(spaceId);
+      setOfflineDrafts(nextDrafts);
       if (
         composerOpen &&
         (activeNewDraft !== null || syncedComposerNote !== null)
@@ -363,7 +364,11 @@ export default function NotesIndexPage() {
                 applied.noteId === syncedComposerNote.noteId),
           ) ?? null;
         if (appliedActive !== null) {
-          setActiveNewDraft(null);
+          const remainingForActive =
+            nextDrafts.find(
+              (entry) => entry.draftKey === appliedActive.draftKey,
+            ) ?? null;
+          setActiveNewDraft(remainingForActive);
           setSyncedComposerNote(appliedActive);
         }
       }
@@ -478,12 +483,12 @@ export default function NotesIndexPage() {
               void listOfflineNoteDrafts(spaceId).then(setOfflineDrafts);
             }
             if (meta.currentNoteFlushed) {
-              if (!meta.hasUnsavedChanges) {
+              if (!meta.hasUnsavedChanges && meta.remainingDraft === null) {
                 setActiveNewDraft(null);
                 setSyncedComposerNote(null);
                 setComposerOpen(false);
               } else if (meta.appliedNote !== null) {
-                setActiveNewDraft(null);
+                setActiveNewDraft(meta.remainingDraft);
                 setSyncedComposerNote(meta.appliedNote);
               }
             }

@@ -197,15 +197,17 @@ export default function NoteDetailPage() {
         const freshDetail = await getNoteDetail(client, noteId);
         setDetail(freshDetail);
         setServerLoaded(true);
-        setOfflineDraft(null);
-        if (!preserveEditor) {
+        const remainingDraft =
+          spaceId !== null ? await getOfflineNoteDraft(spaceId, noteId) : null;
+        setOfflineDraft(remainingDraft);
+        if (!preserveEditor && remainingDraft === null) {
           setEditorGeneration((gen) => gen + 1);
         }
       } catch {
         return;
       }
     },
-    [noteId],
+    [noteId, spaceId],
   );
 
   useEffect(() => {
@@ -298,9 +300,10 @@ export default function NoteDetailPage() {
                 if (!meta.currentNoteFlushed) {
                   return;
                 }
-                setOfflineDraft(null);
+                setOfflineDraft(meta.remainingDraft);
                 void refreshNoteInBackground({
-                  preserveEditor: meta.hasUnsavedChanges,
+                  preserveEditor:
+                    meta.hasUnsavedChanges || meta.remainingDraft !== null,
                 });
               }}
               onDeleted={() => {

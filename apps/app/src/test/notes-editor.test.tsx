@@ -1082,4 +1082,98 @@ describe("Web Evergreen Notes editor and offline store [control:notes-offline-dr
       bodyMarkdown: "First line. Second unsaved line.",
     });
   });
+
+  test("attaches acknowledged Note id and revision to a replacement draft saved while sync.push is in flight", async () => {
+    const store = createOfflineStore({ indexedDB: null });
+    const createdNoteId = "77777777-7777-4777-8777-777777777777";
+    const initial = await store.saveDraft({
+      spaceId: SPACE_A,
+      noteId: null,
+      title: "Mid-Flight Draft",
+      slug: "mid-flight-draft",
+      bodyMarkdown: "Revision 1.",
+    });
+
+    const firstFlush = await store.flushDrafts({
+      spaceId: SPACE_A,
+      pushSyncOps: async (ops) => {
+        await store.saveDraft({
+          spaceId: SPACE_A,
+          draftKey: initial.draftKey,
+          noteId: null,
+          title: "Mid-Flight Draft",
+          slug: "mid-flight-draft",
+          bodyMarkdown: "Revision 2 saved mid-flight.",
+        });
+        return {
+          results: ops.map((op) => ({
+            clientOpId: op.clientOpId,
+            status: "applied",
+            entityId: createdNoteId,
+            serverRecord: {
+              id: createdNoteId,
+              slug: "mid-flight-draft",
+              title: "Mid-Flight Draft",
+              bodyMarkdown: "Revision 1.",
+              syncSeq: 20,
+              updatedAt: "2026-12-01T12:00:00.000Z",
+            },
+          })),
+        };
+      },
+    });
+
+    expect(firstFlush.flushedCount).toBe(1);
+    expect(firstFlush.appliedNotes[0]?.noteId).toBe(createdNoteId);
+
+    const remaining = await store.listDrafts(SPACE_A);
+    expect(remaining).toHaveLength(1);
+    expect(remaining[0]).toMatchObject({
+      draftKey: initial.draftKey,
+      noteId: createdNoteId,
+      bodyMarkdown: "Revision 2 saved mid-flight.",
+      baseSyncSeq: 20,
+      baseUpdatedAt: "2026-12-01T12:00:00.000Z",
+      status: "queued",
+    });
+
+    const secondOps: unknown[] = [];
+    const secondFlush = await store.flushDrafts({
+      spaceId: SPACE_A,
+      pushSyncOps: async (ops) => {
+        secondOps.push(...ops);
+        return {
+          results: ops.map((op) => ({
+            clientOpId: op.clientOpId,
+            status: "applied",
+            entityId: createdNoteId,
+            serverRecord: {
+              id: createdNoteId,
+              slug: "mid-flight-draft",
+              title: "Mid-Flight Draft",
+              bodyMarkdown: "Revision 2 saved mid-flight.",
+              syncSeq: 21,
+              updatedAt: "2026-12-01T12:01:00.000Z",
+            },
+          })),
+        };
+      },
+    });
+
+    expect(secondFlush.flushedCount).toBe(1);
+    expect(secondOps).toHaveLength(1);
+    expect(secondOps[0]).toMatchObject({
+      kind: "note.upsert",
+      noteId: createdNoteId,
+      baseSyncSeq: 20,
+      baseUpdatedAt: "2026-12-01T12:00:00.000Z",
+      bodyMarkdown: "Revision 2 saved mid-flight.",
+    });
+    expect(
+      typeof secondOps[0] === "object" &&
+        secondOps[0] !== null &&
+        "createOnly" in secondOps[0],
+    ).toBe(false);
+    expect(await store.listDrafts(SPACE_A)).toEqual([]);
+  });
 });

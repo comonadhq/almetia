@@ -674,6 +674,7 @@ export interface NoteFlushMeta {
   readonly currentNoteFlushed: boolean;
   readonly hasUnsavedChanges: boolean;
   readonly appliedNote: AppliedOfflineNote | null;
+  readonly remainingDraft: OfflineNoteDraft | null;
 }
 
 export function NoteEditor({
@@ -786,22 +787,27 @@ export function NoteEditor({
             (noteId !== null && applied.noteId === noteId),
         ) ?? null;
       const currentNoteFlushed = appliedCurrentNote !== null;
+      let remainingDraft: OfflineNoteDraft | null = null;
       if (currentNoteFlushed) {
-        setActiveDraft(null);
+        remainingDraft =
+          effectiveActiveDraft !== null
+            ? await getOfflineNoteDraft(spaceId, effectiveActiveDraft.draftKey)
+            : null;
+        setActiveDraft(remainingDraft);
       } else if (
         effectiveActiveDraft !== null &&
         (result.conflictCount > 0 || result.errorCount > 0)
       ) {
-        const refreshedDraft = await getOfflineNoteDraft(
+        remainingDraft = await getOfflineNoteDraft(
           spaceId,
           effectiveActiveDraft.draftKey,
         );
-        setActiveDraft(refreshedDraft);
+        setActiveDraft(remainingDraft);
       }
       if (result.flushedCount > 0) {
         toast.success(
-          currentNoteFlushed && hasUnsavedChanges
-            ? "Queued draft synced. Your newer unsaved edits stay in the editor."
+          currentNoteFlushed && (hasUnsavedChanges || remainingDraft !== null)
+            ? "Queued draft synced. Your newer edits stay in the editor."
             : `Synced ${String(result.flushedCount)} offline Note draft${result.flushedCount === 1 ? "" : "s"}.`,
         );
       } else if (result.conflictCount > 0) {
@@ -815,6 +821,7 @@ export function NoteEditor({
         currentNoteFlushed,
         hasUnsavedChanges,
         appliedNote: appliedCurrentNote,
+        remainingDraft,
       });
     } catch (err) {
       setErrorBanner(
