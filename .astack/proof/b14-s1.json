@@ -92,6 +92,10 @@
       "obligation": "B14-MOBILE-1"
     },
     {
+      "path": "packages/sqlite-sync/src/sync-client.ts",
+      "obligation": "B14-MOBILE-1"
+    },
+    {
       "path": "tooling/e2e/m2.test.ts",
       "obligation": "B14-MOBILE-1"
     },

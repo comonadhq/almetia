@@ -1231,4 +1231,136 @@ describe("B14 mobile offline review, local FSRS fold, Reflect-to-Note, and widge
 
     store.close();
   });
+
+  test("retains acknowledged learning.enrolment.set and bulk_pause changes when delta pull fails", async () => {
+    const store = await seedMobileStore();
+
+    const pauseOutcome = toggleMobileLearningEnrolment({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      subject: { kind: "highlight", highlightId: HL_RECALL_ID },
+      status: "paused",
+    });
+    expect(pauseOutcome.kind).toBe("ok");
+
+    await expect(
+      syncMobileSpace({
+        store,
+        spaceId: SPACE_ID,
+        apiBaseUrl: "http://api.local",
+        authToken: "jwt-mobile",
+        nowIso: NOW_ISO,
+        fetchFn: async (url, init) => {
+          if (url.endsWith("/v1/space/me")) {
+            return new Response(JSON.stringify({ id: SPACE_ID }), {
+              status: 200,
+            });
+          }
+          if (url.endsWith("/v1/sync/push")) {
+            const parsed = JSON.parse(String(init?.body ?? "{}")) as {
+              ops: SyncPushOpInput[];
+            };
+            return new Response(
+              JSON.stringify({
+                results: parsed.ops.map((op) => ({
+                  clientOpId: op.clientOpId,
+                  status: "applied",
+                  entityId: "70000000-0000-4000-8000-000000000001",
+                  serverRecord: {
+                    id: "70000000-0000-4000-8000-000000000001",
+                    spaceId: SPACE_ID,
+                    highlightId: HL_RECALL_ID,
+                    noteId: null,
+                    status: "paused",
+                    enrolledAt: "2026-12-01T08:10:00.000Z",
+                    syncSeq: 25,
+                    syncXid: 2,
+                    updatedAt: NOW_ISO,
+                  },
+                })),
+              }),
+              { status: 200 },
+            );
+          }
+          return new Response("Pull unavailable", { status: 503 });
+        },
+      }),
+    ).rejects.toThrow();
+
+    expect(store.listOutbox({ spaceId: SPACE_ID })).toHaveLength(0);
+
+    const afterFailedPull = readVerifiedMobileReviewSession({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      nowIso: NOW_ISO,
+      seed: 20261201,
+    });
+    expect(afterFailedPull.recall).toHaveLength(0);
+    expect(
+      afterFailedPull.activeEnrolmentKeys.has(`highlight:${HL_RECALL_ID}`),
+    ).toBe(false);
+
+    store.enqueueSyncOp(
+      {
+        clientOpId: "90000000-0000-4000-8000-000000000098",
+        kind: "learning.enrolment.bulk_pause",
+        projectId: PROJECT_ACTIVE_ID,
+        status: "paused",
+      },
+      { spaceId: SPACE_ID, createdAtIso: NOW_ISO },
+    );
+
+    await expect(
+      syncMobileSpace({
+        store,
+        spaceId: SPACE_ID,
+        apiBaseUrl: "http://api.local",
+        authToken: "jwt-mobile",
+        nowIso: NOW_ISO,
+        fetchFn: async (url, init) => {
+          if (url.endsWith("/v1/space/me")) {
+            return new Response(JSON.stringify({ id: SPACE_ID }), {
+              status: 200,
+            });
+          }
+          if (url.endsWith("/v1/sync/push")) {
+            const parsed = JSON.parse(String(init?.body ?? "{}")) as {
+              ops: SyncPushOpInput[];
+            };
+            return new Response(
+              JSON.stringify({
+                results: parsed.ops.map((op) => ({
+                  clientOpId: op.clientOpId,
+                  status: "applied",
+                  entityId: PROJECT_ACTIVE_ID,
+                  serverRecord: {
+                    projectId: PROJECT_ACTIVE_ID,
+                    status: "paused",
+                    updatedCount: 1,
+                    enrolmentIds: ["70000000-0000-4000-8000-000000000002"],
+                  },
+                })),
+              }),
+              { status: 200 },
+            );
+          }
+          return new Response("Pull unavailable", { status: 503 });
+        },
+      }),
+    ).rejects.toThrow();
+
+    const afterBulkFailedPull = readVerifiedMobileReviewSession({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      nowIso: NOW_ISO,
+      seed: 20261201,
+    });
+    expect(
+      afterBulkFailedPull.activeEnrolmentKeys.has(
+        `highlight:${HL_REDISCOVER_ID}`,
+      ),
+    ).toBe(false);
+
+    store.close();
+  });
 });
