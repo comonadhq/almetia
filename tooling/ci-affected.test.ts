@@ -264,6 +264,7 @@ describe("tooling/ci-affected", () => {
       "apps/desktop/src/untested-deliberate-miss.ts",
       "apps/desktop/src/untested-deliberate-miss.mts",
       "apps/desktop/src/untested-deliberate-miss.cts",
+      "apps/desktop/src/review-probe.spec.ts",
     ]) {
       const unmappedSource = selectAffectedTests({
         eventName: "pull_request",

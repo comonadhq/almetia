@@ -171,16 +171,6 @@ export function matchesAnyGlob(
   return false;
 }
 
-export function isTestFilePath(filePath: string): boolean {
-  const normalized = toPosixPath(filePath);
-  return (
-    normalized.endsWith(".test.ts") ||
-    normalized.endsWith(".test.tsx") ||
-    normalized.endsWith(".spec.ts") ||
-    normalized.endsWith(".spec.tsx")
-  );
-}
-
 interface WorkspacePackageInfo {
   readonly name: string;
   readonly relDir: string;
@@ -526,10 +516,15 @@ export function selectAffectedTests(
         })
         .sort();
 
+  const knownTestFiles = new Set([
+    ...input.allUnitFiles,
+    ...input.allDbFiles,
+    ...input.allUiFiles,
+  ]);
   const changedSourceFiles = normalizedChanged.filter(
     (file) =>
       matchesAnyGlob(file, input.config.sourceCodeGlobs) &&
-      !isTestFilePath(file),
+      !knownTestFiles.has(file),
   );
   const totalSelected = unitFiles.length + dbFiles.length + uiFiles.length;
 
