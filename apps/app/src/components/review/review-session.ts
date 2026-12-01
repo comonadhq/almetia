@@ -119,7 +119,9 @@ export function applyQueuedEventsToPlan(
 ): DailyReviewPlan {
   return pruneDailyReviewPlan(
     plan,
-    queuedEvents.map((entry) => entry.event),
+    queuedEvents
+      .filter((entry) => entry.status === "queued")
+      .map((entry) => entry.event),
   );
 }
 

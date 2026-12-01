@@ -7,6 +7,7 @@ import {
 } from "@/components/review/reflect-card";
 import {
   advanceReviewSession,
+  applyQueuedEventsToPlan,
   createInitialReviewSessionState,
   type ReviewSessionState,
   selectCurrentReviewItem,
@@ -15,6 +16,8 @@ import { createClientEventId, type DailyReviewPlan } from "@/lib/api";
 import {
   clearOfflineStore,
   createOfflineStore,
+  enqueueOfflineReviewEvent,
+  ensureOfflineSpace,
   type FlushOfflineReviewQueueResult,
   flushOfflineReviewQueue,
   listOfflineNoteDrafts,
@@ -843,5 +846,93 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
     await screen.findByText(/Session complete · 1 reviewed/i);
     expect(recordedClientEventIds).toHaveLength(1);
     expect(noteCreateAttempts).toBe(3);
+  });
+
+  test("excludes rejected offline review events from plan pruning and surfaces them for dismissal", async () => {
+    const user = userEvent.setup();
+    const plan = makePlan();
+    const rejectedEvent: ReviewEventInput = {
+      mode: "recall",
+      clientEventId: createClientEventId(),
+      cardId: CARD_1,
+      rating: 3,
+      reviewedAt: "2026-12-01T12:00:00.000Z",
+    };
+
+    const filteredWithRejected = applyQueuedEventsToPlan(plan, [
+      {
+        clientEventId: rejectedEvent.clientEventId,
+        spaceId: SPACE_A,
+        event: rejectedEvent,
+        createdAt: rejectedEvent.reviewedAt,
+        status: "error",
+        errorMessage: "Learning enrolment is paused.",
+      },
+    ]);
+    expect(filteredWithRejected.recall.map((c) => c.cardId)).toEqual([CARD_1]);
+    expect(filteredWithRejected.totalDueRecall).toBe(1);
+
+    await ensureOfflineSpace(SPACE_A, OWNER_A);
+    await enqueueOfflineReviewEvent({ spaceId: SPACE_A, event: rejectedEvent });
+    await flushOfflineReviewQueue({
+      spaceId: SPACE_A,
+      pushSyncOps: async (ops) => ({
+        results: ops.map((op) => ({
+          clientOpId: op.clientOpId,
+          status: "rejected" as const,
+          reason: "not_enrolled",
+          message: "Learning enrolment is paused.",
+        })),
+      }),
+    });
+
+    const mockFetch = async (input: RequestInfo | URL): Promise<Response> => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      if (url.includes("/trpc/space.me")) {
+        return trpcOk({
+          id: SPACE_A,
+          ownerId: OWNER_A,
+          name: "Pilot Space",
+          inboxSlug: "0123456789",
+          plan: "pro",
+          createdAt: "2026-11-01T00:00:00.000Z",
+        });
+      }
+      if (url.includes("/trpc/review.daily")) {
+        return trpcOk(makePlan());
+      }
+      if (url.includes("/trpc/projects.list")) {
+        return trpcOk({ projects: [] });
+      }
+      if (url.includes("/trpc/highlights.list")) {
+        return trpcOk({ highlights: [] });
+      }
+      if (url.includes("/trpc/notes.list")) {
+        return trpcOk({ notes: [] });
+      }
+      if (url.includes("/trpc/documents.list")) {
+        return trpcOk({ documents: [] });
+      }
+      return trpcOk({});
+    };
+    globalThis.fetch = mockFetch as typeof fetch;
+
+    const { default: DailyRecallPage } =
+      await import("@/app/(portal)/recall/page");
+    render(<DailyRecallPage />);
+
+    await screen.findByText(/Learning enrolment is paused/i);
+    await user.click(screen.getByRole("tab", { name: /Recall/i }));
+    await screen.findByRole("button", { name: /Reveal Answer/i });
+
+    await user.click(screen.getByRole("button", { name: /Dismiss failed/i }));
+    await waitFor(async () => {
+      expect(await listOfflineReviewEvents(SPACE_A)).toEqual([]);
+    });
   });
 });

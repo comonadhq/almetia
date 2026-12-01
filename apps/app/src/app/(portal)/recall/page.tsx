@@ -69,11 +69,13 @@ import {
 } from "@/lib/api";
 import {
   cacheDailyReviewPlan,
+  deleteOfflineReviewEvent,
   enqueueOfflineReviewEvent,
   ensureOfflineSpace,
   flushAllOfflineQueues,
   listOfflineNoteDrafts,
   listOfflineReviewEvents,
+  type OfflineReviewEvent,
   pruneCachedDailyReviewPlans,
   readCachedDailyReviewPlan,
   recoverAuthorizedOfflineSpaceId,
@@ -172,19 +174,28 @@ function PendingOfflineReviewBanner({
   offlineMode,
   queuedReviews,
   queuedNotes,
+  failedReviews,
   flushing,
   onSync,
+  onDismissFailed,
 }: {
   readonly offlineMode: boolean;
   readonly queuedReviews: number;
   readonly queuedNotes: number;
+  readonly failedReviews: readonly OfflineReviewEvent[];
   readonly flushing: boolean;
   readonly onSync: () => void;
+  readonly onDismissFailed: () => void;
 }) {
   const totalQueued = queuedReviews + queuedNotes;
-  if (!offlineMode && totalQueued === 0) {
+  const failedCount = failedReviews.length;
+  if (!offlineMode && totalQueued === 0 && failedCount === 0) {
     return null;
   }
+  const firstFailureDetail = failedReviews.find(
+    (entry) =>
+      entry.errorMessage !== undefined && entry.errorMessage.length > 0,
+  )?.errorMessage;
   return (
     <Card>
       <CardContent className="flex flex-col gap-3 pt-4 sm:flex-row sm:items-center sm:justify-between">
@@ -197,27 +208,51 @@ function PendingOfflineReviewBanner({
             <p className="font-medium text-foreground">
               {offlineMode
                 ? "Reviewing offline from cached Space data"
-                : "Offline review changes ready to sync"}
+                : totalQueued > 0
+                  ? "Offline review changes ready to sync"
+                  : "Offline review changes could not be synced"}
             </p>
             <p className="mt-0.5 text-xs text-muted-foreground">
               {queuedReviews} queued review event
               {queuedReviews === 1 ? "" : "s"} · {queuedNotes} queued Note draft
               {queuedNotes === 1 ? "" : "s"}.
             </p>
+            {failedCount > 0 ? (
+              <p className="mt-1 text-xs text-destructive" role="alert">
+                {failedCount} offline review event
+                {failedCount === 1 ? "" : "s"} rejected or conflicted
+                {firstFailureDetail !== undefined
+                  ? `: ${firstFailureDetail}`
+                  : "."}
+              </p>
+            ) : null}
           </div>
         </div>
-        {totalQueued > 0 ? (
-          <Button
-            type="button"
-            variant="secondary"
-            size="sm"
-            disabled={flushing}
-            onClick={onSync}
-          >
-            <RefreshCw className="size-3.5" aria-hidden="true" />
-            <span>{flushing ? "Syncing..." : "Sync Queued Reviews"}</span>
-          </Button>
-        ) : null}
+        <div className="flex flex-wrap items-center gap-2">
+          {failedCount > 0 ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={flushing}
+              onClick={onDismissFailed}
+            >
+              <span>Dismiss failed</span>
+            </Button>
+          ) : null}
+          {totalQueued > 0 ? (
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              disabled={flushing}
+              onClick={onSync}
+            >
+              <RefreshCw className="size-3.5" aria-hidden="true" />
+              <span>{flushing ? "Syncing..." : "Sync Queued Reviews"}</span>
+            </Button>
+          ) : null}
+        </div>
       </CardContent>
     </Card>
   );
@@ -242,6 +277,9 @@ function DailyReviewWorkspace() {
   const [offlineMode, setOfflineMode] = useState(false);
   const [queuedReviewCount, setQueuedReviewCount] = useState(0);
   const [queuedNoteCount, setQueuedNoteCount] = useState(0);
+  const [failedReviewEvents, setFailedReviewEvents] = useState<
+    readonly OfflineReviewEvent[]
+  >([]);
   const [loading, setLoading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [flushing, setFlushing] = useState(false);
@@ -262,10 +300,23 @@ function DailyReviewWorkspace() {
     setQueuedReviewCount(
       reviews.filter((entry) => entry.status === "queued").length,
     );
+    setFailedReviewEvents(reviews.filter((entry) => entry.status !== "queued"));
     setQueuedNoteCount(
       drafts.filter((draft) => draft.status === "queued").length,
     );
   }, []);
+
+  const handleDismissFailedReviews = useCallback(async () => {
+    if (spaceId === null || failedReviewEvents.length === 0) {
+      return;
+    }
+    await Promise.all(
+      failedReviewEvents.map((entry) =>
+        deleteOfflineReviewEvent(entry.clientEventId),
+      ),
+    );
+    await refreshQueuedCounts(spaceId);
+  }, [failedReviewEvents, refreshQueuedCounts, spaceId]);
 
   const loadDailySession = useCallback(
     async (projectIdParam?: string) => {
@@ -766,8 +817,10 @@ function DailyReviewWorkspace() {
         offlineMode={offlineMode}
         queuedReviews={queuedReviewCount}
         queuedNotes={queuedNoteCount}
+        failedReviews={failedReviewEvents}
         flushing={flushing}
         onSync={() => void handleFlushQueued()}
+        onDismissFailed={() => void handleDismissFailedReviews()}
       />
 
       {session.plan?.projectPaused === true ? (
