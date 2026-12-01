@@ -527,6 +527,22 @@ function hasPulledReviewedRevision(params: {
   );
 }
 
+export interface AcknowledgeCreatedHighlightOutboxItemParams {
+  readonly outboxId: string;
+  readonly spaceId: string;
+  readonly entityId: string;
+  readonly documentId: string;
+  readonly text: string;
+  readonly note: string | null;
+  readonly color: string | null;
+  readonly locationStart: string | null;
+  readonly anchorJson: string | null;
+  readonly contentHash: string;
+  readonly syncSeq: number;
+  readonly syncXid: number;
+  readonly updatedAt: string;
+}
+
 export interface LocalSpaceStore {
   readonly initSchema: () => void;
   readonly getCursor: () => number;
@@ -620,6 +636,9 @@ export interface LocalSpaceStore {
   readonly acknowledgeEntityOutboxItem: (
     params: AcknowledgeEntityOutboxItemParams,
   ) => AcknowledgedEntityRevision | null;
+  readonly acknowledgeCreatedHighlightOutboxItem: (
+    params: AcknowledgeCreatedHighlightOutboxItemParams,
+  ) => void;
   readonly listAcknowledgedEntityRevisions: (
     spaceId?: string,
   ) => readonly AcknowledgedEntityRevision[];
@@ -3119,6 +3138,47 @@ export function createLocalSpaceStore(
       });
     },
     acknowledgeEntityOutboxItem,
+    acknowledgeCreatedHighlightOutboxItem(params) {
+      driver.transaction(() => {
+        driver.run(
+          `insert into highlights (
+             id, space_id, document_id, text, note, color,
+             location_start, provenance, attributed_to, attributed_work,
+             attributed_url, attributed_locator, converted_from_document_id,
+             anchor_json, content_hash, sync_seq, sync_xid, updated_at, deleted_at
+           ) values (?, ?, ?, ?, ?, ?, ?, null, null, null, null, null, null, ?, ?, ?, ?, ?, null)
+           on conflict(id) do update set
+             document_id = excluded.document_id,
+             text = excluded.text,
+             note = excluded.note,
+             color = excluded.color,
+             location_start = excluded.location_start,
+             anchor_json = excluded.anchor_json,
+             content_hash = excluded.content_hash,
+             sync_seq = excluded.sync_seq,
+             sync_xid = excluded.sync_xid,
+             updated_at = excluded.updated_at,
+             deleted_at = excluded.deleted_at
+           where excluded.sync_xid > highlights.sync_xid
+              or (excluded.sync_xid = highlights.sync_xid and excluded.sync_seq >= highlights.sync_seq)`,
+          [
+            params.entityId,
+            params.spaceId,
+            params.documentId,
+            params.text,
+            params.note,
+            params.color,
+            params.locationStart,
+            params.anchorJson,
+            params.contentHash,
+            params.syncSeq,
+            params.syncXid,
+            params.updatedAt,
+          ],
+        );
+        driver.run("delete from sync_outbox where id = ?", [params.outboxId]);
+      });
+    },
     listAcknowledgedEntityRevisions,
     clearAcknowledgedEntityRevision,
     countPendingOutbox(spaceId) {

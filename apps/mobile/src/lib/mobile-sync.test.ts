@@ -11,8 +11,14 @@ import {
 } from "@almetia/sqlite-sync";
 import { listFailedOutboxEntries } from "./failed-outbox";
 import {
+  markMobileSpaceVerified,
+  readVerifiedDocumentReaderView,
+  resetMobileSpaceVerificationState,
+} from "./mobile-space-view";
+import {
   ensureDocumentSnapshot,
   flushOutbox,
+  getMobileSyncEpoch,
   invalidateMobileSync,
   queueAnchoredHighlight,
   queueOfflineCapture,
@@ -1066,6 +1072,190 @@ describe("@almetia/mobile typed sync.push outbox helpers", () => {
     expect(cancelledOutcome).toEqual({ kind: "cancelled" });
     expect(store.getLatestSnapshot(docNeverId)).toBeNull();
     expect(store.getTableRowCounts().documentSnapshots).toBe(0);
+
+    store.close();
+  });
+
+  test("reconciles queued offline anchored Highlights with their server-assigned identity without duplicating", async () => {
+    const spaceId = "11111111-1111-4111-8111-111111111111";
+    const userId = "user-hl-reconcile";
+    const docId = "22222222-2222-4222-8222-222222222222";
+    const snapId = "33333333-3333-4333-8333-333333333333";
+    const serverHighlightId = "99999999-9999-4999-8999-999999999999";
+
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceOwner(spaceId, userId);
+    resetMobileSpaceVerificationState();
+    markMobileSpaceVerified({
+      userId,
+      spaceId,
+      syncEpoch: getMobileSyncEpoch(),
+      store,
+    });
+
+    const plainText = "Reconcile this exact offline passage across sync.";
+    store.applyDelta({
+      cursorXid: 1,
+      cursorSeq: 2,
+      nextCursor: { xid: 1, seq: 2 },
+      hasMore: false,
+      documents: [
+        {
+          id: docId,
+          spaceId,
+          kind: "web",
+          title: "Reconcile Test Doc",
+          author: null,
+          canonicalUrl: "https://example.com/reconcile",
+          readingStatus: "inbox",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0.2,
+          syncSeq: 1,
+          syncXid: 1,
+          updatedAt: "2026-12-01T00:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      snapshots: [
+        {
+          id: snapId,
+          spaceId,
+          documentId: docId,
+          markdownContent: plainText,
+          extractedWith: "defuddle",
+          contentHash: "hash-reconcile",
+          syncSeq: 2,
+          syncXid: 1,
+          capturedAt: "2026-12-01T00:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+    });
+
+    const phrase = "exact offline passage";
+    const startOffset = plainText.indexOf(phrase);
+    const queued = queueAnchoredHighlight(store, {
+      documentId: docId,
+      selection: {
+        snapshotId: snapId,
+        plainText,
+        startOffset,
+        endOffset: startOffset + phrase.length,
+        exact: phrase,
+      },
+      note: "Offline note",
+      color: "blue",
+      sessionUserId: userId,
+    });
+    expect(queued.ok).toBe(true);
+    if (!queued.ok) {
+      throw new Error("Expected highlight to queue");
+    }
+
+    const beforeSyncView = readVerifiedDocumentReaderView({
+      documentId: docId,
+      sessionUserId: userId,
+      getStore: () => store,
+    });
+    expect(beforeSyncView.highlights).toHaveLength(1);
+    expect(beforeSyncView.highlights[0]?.id).toBe(queued.value.outboxId);
+    expect(beforeSyncView.highlights[0]?.text).toBe(phrase);
+
+    const flushResult = await flushOutbox({
+      store,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-1",
+      userId,
+      fetchFn: async (url) => {
+        if (url.endsWith("/v1/space/me")) {
+          return new Response(JSON.stringify({ id: spaceId }), { status: 200 });
+        }
+        return new Response(
+          JSON.stringify({
+            results: [
+              {
+                clientOpId: queued.value.outboxId,
+                kind: "highlight.create",
+                status: "applied",
+                replayed: false,
+                entityId: serverHighlightId,
+                serverRecord: {
+                  id: serverHighlightId,
+                  spaceId,
+                  documentId: docId,
+                  text: phrase,
+                  note: "Offline note",
+                  color: "blue",
+                  anchor: queued.value.anchor,
+                  contentHash: "hash-server-hl",
+                  syncSeq: 10,
+                  syncXid: 2,
+                  updatedAt: "2026-12-01T00:05:00.000Z",
+                },
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      },
+    });
+    expect(flushResult.flushedCount).toBe(1);
+
+    const afterFlushView = readVerifiedDocumentReaderView({
+      documentId: docId,
+      sessionUserId: userId,
+      getStore: () => store,
+    });
+    expect(afterFlushView.highlights).toHaveLength(1);
+    expect(afterFlushView.highlights[0]?.id).toBe(serverHighlightId);
+
+    store.applyDelta({
+      cursorXid: 2,
+      cursorSeq: 10,
+      nextCursor: { xid: 2, seq: 10 },
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [
+        {
+          id: serverHighlightId,
+          spaceId,
+          documentId: docId,
+          text: phrase,
+          note: "Offline note",
+          color: "blue",
+          locationStart: null,
+          anchor: queued.value.anchor,
+          contentHash: "hash-server-hl",
+          syncSeq: 10,
+          syncXid: 2,
+          updatedAt: "2026-12-01T00:05:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+    });
+
+    const afterPullView = readVerifiedDocumentReaderView({
+      documentId: docId,
+      sessionUserId: userId,
+      getStore: () => store,
+    });
+    expect(afterPullView.highlights).toHaveLength(1);
+    expect(afterPullView.highlights[0]?.id).toBe(serverHighlightId);
 
     store.close();
   });

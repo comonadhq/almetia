@@ -52,15 +52,6 @@ import type {
   NativeSelectionPayload,
 } from "../../modules/almetia-reader-text/src";
 
-interface OptimisticHighlight {
-  readonly id: string;
-  readonly text: string;
-  readonly note: string | null;
-  readonly color: HighlightColorName;
-  readonly startOffset: number;
-  readonly endOffset: number;
-}
-
 const EMPTY_READER_VIEW: VerifiedDocumentReaderView = {
   authorized: false,
   spaceId: null,
@@ -101,9 +92,6 @@ export default function MobileDocumentReaderScreen() {
   const [refetching, setRefetching] = useState(false);
   const [refetchError, setRefetchError] = useState<string | null>(null);
   const [progressValue, setProgressValue] = useState(0);
-  const [optimisticHighlights, setOptimisticHighlights] = useState<
-    readonly OptimisticHighlight[]
-  >([]);
 
   const progressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastQueuedProgressRef = useRef<number>(-1);
@@ -119,7 +107,6 @@ export default function MobileDocumentReaderScreen() {
     if (next.document !== null) {
       setProgressValue(next.document.reading_progress);
     } else if (!next.authorized) {
-      setOptimisticHighlights([]);
       setSelection(null);
       setStatusNotice(null);
     }
@@ -252,10 +239,8 @@ export default function MobileDocumentReaderScreen() {
   const resolvedHighlights = useMemo(() => {
     const items: ResolvedMobileHighlightItem[] = [];
     const spans: NativeReaderHighlightSpanProp[] = [];
-    const seenIds = new Set<string>();
 
     for (const hl of view.highlights) {
-      seenIds.add(hl.id);
       let status: "exact" | "reanchored" | "unanchored" = "unanchored";
       let startOffset: number | null = null;
       if (projection !== null && hl.anchor_json !== null) {
@@ -279,7 +264,7 @@ export default function MobileDocumentReaderScreen() {
                 id: hl.id,
                 startOffset: resolved.startOffset,
                 endOffset: resolved.endOffset,
-                color: "amber",
+                color: hl.color ?? "amber",
               });
             }
           }
@@ -296,25 +281,8 @@ export default function MobileDocumentReaderScreen() {
       });
     }
 
-    for (const opt of optimisticHighlights) {
-      if (seenIds.has(opt.id)) continue;
-      items.unshift({
-        id: opt.id,
-        text: opt.text,
-        note: opt.note,
-        status: "exact",
-        startOffset: opt.startOffset,
-      });
-      spans.push({
-        id: opt.id,
-        startOffset: opt.startOffset,
-        endOffset: opt.endOffset,
-        color: opt.color,
-      });
-    }
-
     return { items, spans };
-  }, [optimisticHighlights, projection, view.highlights, view.snapshot]);
+  }, [projection, view.highlights, view.snapshot]);
 
   const handleSaveSelection = useCallback(
     (
@@ -356,22 +324,12 @@ export default function MobileDocumentReaderScreen() {
         );
         return;
       }
-      setOptimisticHighlights((prev) => [
-        {
-          id: result.value.outboxId,
-          text: result.value.anchor.exact,
-          note: trimmedNote.length > 0 ? trimmedNote : null,
-          color,
-          startOffset: result.value.anchor.startOffset,
-          endOffset: result.value.anchor.endOffset,
-        },
-        ...prev,
-      ]);
+      reloadView();
       setSelection(null);
       setNoteDraft("");
       setStatusNotice("Anchored Highlight queued for sync.");
     },
-    [documentId, projection, view.snapshot],
+    [documentId, projection, reloadView, view.snapshot],
   );
 
   const handleScrollProgress = useCallback(

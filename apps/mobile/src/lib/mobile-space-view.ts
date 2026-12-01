@@ -1,3 +1,4 @@
+import { HighlightCreateSyncOpSchema } from "@almetia/schemas";
 import type {
   DocumentDownloadState,
   LocalDocumentRow,
@@ -58,6 +59,7 @@ export interface DocumentReaderHighlightRow {
   readonly id: string;
   readonly text: string;
   readonly note: string | null;
+  readonly color?: string | null;
   readonly anchor_json: string | null;
   readonly sync_seq: number;
 }
@@ -349,7 +351,34 @@ export function readVerifiedDocumentReaderView(params: {
   const store = getStoreOnce();
   const document = store.getDocumentById(params.documentId);
   const snapshot = store.getLatestSnapshot(params.documentId);
-  const highlights = store.listHighlights(params.documentId);
+  const syncedHighlights: readonly DocumentReaderHighlightRow[] =
+    store.listHighlights(params.documentId);
+  const pendingHighlights: DocumentReaderHighlightRow[] = [];
+  for (const outboxItem of store.listOutbox({ spaceId, status: "queued" })) {
+    if (outboxItem.kind !== "highlight.create") continue;
+    try {
+      const parsed = HighlightCreateSyncOpSchema.safeParse(
+        JSON.parse(outboxItem.payload_json),
+      );
+      if (!parsed.success || parsed.data.documentId !== params.documentId) {
+        continue;
+      }
+      pendingHighlights.unshift({
+        id: outboxItem.id,
+        text: parsed.data.text,
+        note: parsed.data.note ?? null,
+        color: parsed.data.color ?? null,
+        anchor_json:
+          parsed.data.anchor !== undefined && parsed.data.anchor !== null
+            ? JSON.stringify(parsed.data.anchor)
+            : null,
+        sync_seq: 0,
+      });
+    } catch {
+      continue;
+    }
+  }
+  const highlights = [...pendingHighlights, ...syncedHighlights];
   const downloadState =
     document?.download_state ??
     store.getDocumentDownloadState(params.documentId);
