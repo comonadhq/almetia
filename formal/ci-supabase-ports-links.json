@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "specs": ["formal/ci-supabase-ports-contract.md"],
+  "tests": ["tooling/ci-supabase.test.ts"],
+  "links": [
+    {
+      "criterion": "CI-SUPABASE-PORTS",
+      "controls": ["ci-supabase-non-ephemeral"]
+    },
+    {
+      "criterion": "CI-SUPABASE-WORKFLOWS",
+      "controls": ["ci-supabase-workflows"]
+    }
+  ],
+  "exemptions": []
+}

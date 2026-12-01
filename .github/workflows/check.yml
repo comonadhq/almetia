@@ -131,6 +131,11 @@ jobs:
     if: ${{ needs.select-tests.outputs.run_db == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    env:
+      ALMETIA_TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:24922/postgres
+      DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:24922/postgres
+      SUPABASE_URL: http://127.0.0.1:24921
+      SUPABASE_JWKS_URL: http://127.0.0.1:24921/auth/v1/.well-known/jwks.json
     strategy:
       fail-fast: false
       matrix:
@@ -143,7 +148,7 @@ jobs:
       - uses: ./.github/actions/setup-supabase-cli
       - uses: ./.github/actions/setup-workspace
       - name: Start throwaway Postgres-only Supabase
-        run: bun tooling/ci-supabase.ts start-db
+        run: bun tooling/ci-supabase.ts start-db --port-offset -30000
       - name: DB integration shard
         timeout-minutes: 12
         env:
@@ -200,6 +205,11 @@ jobs:
     if: ${{ needs.select-tests.outputs.run_ui == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    env:
+      ALMETIA_TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:24922/postgres
+      DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:24922/postgres
+      SUPABASE_URL: http://127.0.0.1:24921
+      SUPABASE_JWKS_URL: http://127.0.0.1:24921/auth/v1/.well-known/jwks.json
     strategy:
       fail-fast: false
       matrix:
@@ -232,7 +242,7 @@ jobs:
           PW_CACHE_HIT: ${{ steps.pw-cache.outputs.cache-hit }}
         run: |
           set -eo pipefail
-          bun tooling/ci-supabase.ts start-ui > /tmp/supabase-ui.log 2>&1 &
+          bun tooling/ci-supabase.ts start-ui --port-offset -30000 > /tmp/supabase-ui.log 2>&1 &
           supa_pid=$!
           (
             if [ "$PW_CACHE_HIT" = "true" ]; then
