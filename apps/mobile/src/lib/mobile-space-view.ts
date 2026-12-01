@@ -1,4 +1,7 @@
-import { HighlightCreateSyncOpSchema } from "@almetia/schemas";
+import {
+  DocumentUpdateProgressSyncOpSchema,
+  HighlightCreateSyncOpSchema,
+} from "@almetia/schemas";
 import type {
   DocumentDownloadState,
   LocalDocumentRow,
@@ -242,6 +245,27 @@ export function resolveAuthorizedMobileSpaceId(params: {
   }
 }
 
+function readPendingDocumentProgressMap(
+  store: LocalSpaceStore,
+  spaceId: string,
+): ReadonlyMap<string, number> {
+  const byDocId = new Map<string, number>();
+  for (const outboxItem of store.listOutbox({ spaceId, status: "queued" })) {
+    if (outboxItem.kind !== "document.update_progress") continue;
+    try {
+      const parsed = DocumentUpdateProgressSyncOpSchema.safeParse(
+        JSON.parse(outboxItem.payload_json),
+      );
+      if (parsed.success) {
+        byDocId.set(parsed.data.documentId, parsed.data.readingProgress);
+      }
+    } catch {
+      continue;
+    }
+  }
+  return byDocId;
+}
+
 export function readVerifiedLibraryView(params: {
   readonly sessionUserId: string | null;
   readonly getStore: () => LocalSpaceStore;
@@ -267,8 +291,13 @@ export function readVerifiedLibraryView(params: {
     return { docs: [], failedItems: [] };
   }
   const store = getStoreOnce();
+  const pendingProgress = readPendingDocumentProgressMap(store, spaceId);
+  const docs = store.listDocuments().map((doc) => {
+    const pending = pendingProgress.get(doc.id);
+    return pending !== undefined ? { ...doc, reading_progress: pending } : doc;
+  });
   return {
-    docs: store.listDocuments(),
+    docs,
     failedItems: listFailedOutboxEntries(store, spaceId),
   };
 }
@@ -349,7 +378,14 @@ export function readVerifiedDocumentReaderView(params: {
     };
   }
   const store = getStoreOnce();
-  const document = store.getDocumentById(params.documentId);
+  const rawDocument = store.getDocumentById(params.documentId);
+  const pendingProgress = readPendingDocumentProgressMap(store, spaceId).get(
+    params.documentId,
+  );
+  const document =
+    rawDocument !== null && pendingProgress !== undefined
+      ? { ...rawDocument, reading_progress: pendingProgress }
+      : rawDocument;
   const snapshot = store.getLatestSnapshot(params.documentId);
   const syncedHighlights: readonly DocumentReaderHighlightRow[] =
     store.listHighlights(params.documentId);

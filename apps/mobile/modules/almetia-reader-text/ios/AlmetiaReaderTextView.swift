@@ -49,6 +49,8 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate {
   private var textColor: UIColor = UIColor(red: 0.09, green: 0.09, blue: 0.09, alpha: 1.0)
   private var mutedColor: UIColor = UIColor(red: 0.40, green: 0.40, blue: 0.40, alpha: 1.0)
   private var surfaceBackgroundColor: UIColor = .clear
+  private var initialProgress: Double = 0.0
+  private var pendingInitialProgressRestore: Bool = false
   private var lastReportedProgress: Double = -1.0
   private var isRenderingText: Bool = false
 
@@ -61,13 +63,40 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate {
   public override func layoutSubviews() {
     super.layoutSubviews()
     textView.frame = bounds
+    applyPendingInitialProgressIfReady()
   }
 
   func setPlainText(_ value: String) {
     if plainText == value { return }
     plainText = value
-    lastReportedProgress = -1.0
+    pendingInitialProgressRestore = true
+    lastReportedProgress = initialProgress
     renderAttributedText(resetScroll: true)
+    applyPendingInitialProgressIfReady()
+  }
+
+  func setInitialProgress(_ value: Double?) {
+    let clamped = max(0.0, min(1.0, value ?? 0.0))
+    if abs(clamped - initialProgress) < 0.0005 { return }
+    initialProgress = clamped
+    if pendingInitialProgressRestore {
+      lastReportedProgress = clamped
+      applyPendingInitialProgressIfReady()
+    }
+  }
+
+  private func applyPendingInitialProgressIfReady() {
+    guard pendingInitialProgressRestore, bounds.height > 1.0, !plainText.isEmpty else {
+      return
+    }
+    isRenderingText = true
+    textView.layoutIfNeeded()
+    let scrollableHeight = max(0.0, textView.contentSize.height - textView.bounds.height)
+    let targetY = scrollableHeight * CGFloat(initialProgress)
+    textView.setContentOffset(CGPoint(x: 0.0, y: targetY), animated: false)
+    lastReportedProgress = initialProgress
+    pendingInitialProgressRestore = false
+    isRenderingText = false
   }
 
   func setBlocks(_ rawBlocks: [[String: Any]]) {
@@ -335,7 +364,10 @@ public final class AlmetiaReaderTextView: ExpoView, UITextViewDelegate {
   }
 
   public func scrollViewDidScroll(_ scrollView: UIScrollView) {
-    if isRenderingText { return }
+    if isRenderingText || pendingInitialProgressRestore { return }
+    guard scrollView.isDragging || scrollView.isDecelerating || scrollView.isTracking else {
+      return
+    }
     let scrollableHeight = scrollView.contentSize.height - scrollView.bounds.height
     let rawProgress: Double
     if scrollableHeight <= 1.0 {

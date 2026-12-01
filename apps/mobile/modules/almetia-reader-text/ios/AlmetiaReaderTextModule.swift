@@ -58,6 +58,10 @@ public final class AlmetiaReaderTextModule: Module {
         view.setScrollToOffset(value)
       }
 
+      Prop("initialProgress") { (view: AlmetiaReaderTextView, value: Double?) in
+        view.setInitialProgress(value)
+      }
+
       Prop("fontSize") { (view: AlmetiaReaderTextView, value: Double) in
         view.setFontSize(value)
       }

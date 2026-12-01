@@ -38,6 +38,7 @@ export interface AlmetiaReaderTextViewProps {
   readonly highlights?: readonly NativeReaderHighlightSpanProp[] | undefined;
   readonly matches?: readonly NativeReaderMatchSpanProp[] | undefined;
   readonly scrollToOffset?: number | null | undefined;
+  readonly initialProgress?: number | undefined;
   readonly fontSize?: number | undefined;
   readonly lineHeightMultiple?: number | undefined;
   readonly fontFamily?: "sans" | "serif" | "mono" | undefined;

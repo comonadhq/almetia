@@ -1,4 +1,5 @@
 import type { ReaderBlock } from "@almetia/schemas";
+import { type ComponentRef, useEffect, useRef } from "react";
 import { ScrollView, StyleSheet, Text } from "react-native";
 import {
   getNativeReaderTextView,
@@ -14,6 +15,7 @@ export interface ReaderSurfaceProps {
   readonly highlights: readonly NativeReaderHighlightSpanProp[];
   readonly matches: readonly NativeReaderMatchSpanProp[];
   readonly scrollToOffset: number | null;
+  readonly initialProgress: number;
   readonly preferences: ReaderPreferences;
   readonly palette: GeistMobilePalette;
   readonly onSelectionChange: (selection: NativeSelectionPayload) => void;
@@ -28,12 +30,25 @@ export function ReaderSurface(props: ReaderSurfaceProps) {
     highlights,
     matches,
     scrollToOffset,
+    initialProgress,
     preferences,
     palette,
     onSelectionChange,
     onHighlightAction,
     onScrollProgress,
   } = props;
+
+  const fallbackScrollRef = useRef<ComponentRef<typeof ScrollView> | null>(
+    null,
+  );
+  const fallbackRestoredRef = useRef(false);
+  const fallbackViewportHeightRef = useRef(0);
+  const fallbackUserScrollingRef = useRef(false);
+
+  useEffect(() => {
+    fallbackRestoredRef.current = false;
+    fallbackUserScrollingRef.current = false;
+  }, [plainText]);
 
   const NativeView = getNativeReaderTextView();
   if (NativeView !== null) {
@@ -50,6 +65,7 @@ export function ReaderSurface(props: ReaderSurfaceProps) {
         highlights={highlights}
         matches={matches}
         scrollToOffset={scrollToOffset}
+        initialProgress={initialProgress}
         fontSize={preferences.fontSize}
         lineHeightMultiple={preferences.lineHeightMultiple}
         fontFamily={preferences.fontFamily}
@@ -67,9 +83,32 @@ export function ReaderSurface(props: ReaderSurfaceProps) {
 
   return (
     <ScrollView
+      ref={fallbackScrollRef}
       style={[styles.fallbackScroll, { backgroundColor: palette.background }]}
       contentContainerStyle={styles.fallbackContent}
+      onLayout={(event) => {
+        fallbackViewportHeightRef.current = event.nativeEvent.layout.height;
+      }}
+      onContentSizeChange={(_width, contentHeight) => {
+        if (fallbackRestoredRef.current) return;
+        const viewportHeight = fallbackViewportHeightRef.current;
+        if (viewportHeight <= 0) return;
+        const maxScroll = Math.max(0, contentHeight - viewportHeight);
+        if (initialProgress > 0 && maxScroll > 0) {
+          fallbackScrollRef.current?.scrollTo({
+            y: maxScroll * Math.max(0, Math.min(1, initialProgress)),
+            animated: false,
+          });
+        }
+        fallbackRestoredRef.current = true;
+      }}
+      onScrollBeginDrag={() => {
+        fallbackUserScrollingRef.current = true;
+      }}
       onScroll={(event) => {
+        if (!fallbackRestoredRef.current || !fallbackUserScrollingRef.current) {
+          return;
+        }
         const { contentOffset, contentSize, layoutMeasurement } =
           event.nativeEvent;
         const maxScroll = Math.max(

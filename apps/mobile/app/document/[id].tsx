@@ -92,9 +92,11 @@ export default function MobileDocumentReaderScreen() {
   const [refetching, setRefetching] = useState(false);
   const [refetchError, setRefetchError] = useState<string | null>(null);
   const [progressValue, setProgressValue] = useState(0);
+  const [initialProgress, setInitialProgress] = useState(0);
 
   const progressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastQueuedProgressRef = useRef<number>(-1);
+  const initializedProgressDocRef = useRef<string | null>(null);
   const palette = GEIST_MOBILE_PALETTES[preferences.theme];
 
   const reloadView = useCallback(() => {
@@ -106,7 +108,15 @@ export default function MobileDocumentReaderScreen() {
     setView(next);
     if (next.document !== null) {
       setProgressValue(next.document.reading_progress);
+      if (initializedProgressDocRef.current !== next.document.id) {
+        initializedProgressDocRef.current = next.document.id;
+        setInitialProgress(next.document.reading_progress);
+        lastQueuedProgressRef.current = next.document.reading_progress;
+      }
     } else if (!next.authorized) {
+      initializedProgressDocRef.current = null;
+      lastQueuedProgressRef.current = -1;
+      setInitialProgress(0);
       setSelection(null);
       setStatusNotice(null);
     }
@@ -646,6 +656,7 @@ export default function MobileDocumentReaderScreen() {
             active: idx === activeMatchIndex % Math.max(1, matches.length),
           }))}
           scrollToOffset={scrollToOffset}
+          initialProgress={initialProgress}
           preferences={preferences}
           palette={palette}
           onSelectionChange={(nextSelection) => {

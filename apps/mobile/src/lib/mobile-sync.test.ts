@@ -13,6 +13,7 @@ import { listFailedOutboxEntries } from "./failed-outbox";
 import {
   markMobileSpaceVerified,
   readVerifiedDocumentReaderView,
+  readVerifiedLibraryView,
   resetMobileSpaceVerificationState,
 } from "./mobile-space-view";
 import {
@@ -1256,6 +1257,95 @@ describe("@almetia/mobile typed sync.push outbox helpers", () => {
     });
     expect(afterPullView.highlights).toHaveLength(1);
     expect(afterPullView.highlights[0]?.id).toBe(serverHighlightId);
+
+    store.close();
+  });
+
+  test("preserves pending offline reading progress in Reader and Library views when reopening before sync", async () => {
+    const spaceId = "11111111-1111-4111-8111-111111111111";
+    const userId = "user-offline-progress";
+    const docId = "22222222-2222-4222-8222-222222222225";
+
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceOwner(spaceId, userId);
+    resetMobileSpaceVerificationState();
+    markMobileSpaceVerified({
+      userId,
+      spaceId,
+      syncEpoch: getMobileSyncEpoch(),
+      store,
+    });
+
+    store.applyDelta({
+      cursorXid: 1,
+      cursorSeq: 1,
+      nextCursor: { xid: 1, seq: 1 },
+      hasMore: false,
+      documents: [
+        {
+          id: docId,
+          spaceId,
+          kind: "web",
+          title: "Offline Progress Doc",
+          author: null,
+          canonicalUrl: "https://example.com/offline-progress",
+          readingStatus: "inbox",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0.15,
+          syncSeq: 1,
+          syncXid: 1,
+          updatedAt: "2026-12-01T00:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+    });
+
+    const firstQueued = queueReadingProgress(store, {
+      documentId: docId,
+      readingProgress: 0.72,
+      sessionUserId: userId,
+    });
+    expect(firstQueued.ok).toBe(true);
+
+    const reopenedReader = readVerifiedDocumentReaderView({
+      documentId: docId,
+      sessionUserId: userId,
+      getStore: () => store,
+    });
+    expect(reopenedReader.document?.reading_progress).toBe(0.72);
+
+    const libraryView = readVerifiedLibraryView({
+      sessionUserId: userId,
+      getStore: () => store,
+    });
+    expect(
+      libraryView.docs.find((doc) => doc.id === docId)?.reading_progress,
+    ).toBe(0.72);
+
+    const secondQueued = queueReadingProgress(store, {
+      documentId: docId,
+      readingProgress: 0.85,
+      sessionUserId: userId,
+    });
+    expect(secondQueued.ok).toBe(true);
+
+    expect(
+      readVerifiedDocumentReaderView({
+        documentId: docId,
+        sessionUserId: userId,
+        getStore: () => store,
+      }).document?.reading_progress,
+    ).toBe(0.85);
 
     store.close();
   });
