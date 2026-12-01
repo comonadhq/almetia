@@ -35,6 +35,7 @@ export interface ReviewSessionState {
   readonly completedKeys: readonly string[];
   readonly skippedKeys: readonly string[];
   readonly revealed: boolean;
+  readonly revealedKeys: readonly string[];
   readonly completedCount: number;
   readonly itemStartedAtMs: number;
 }
@@ -108,6 +109,7 @@ export function createInitialReviewSessionState(
     completedKeys: [],
     skippedKeys: [],
     revealed: false,
+    revealedKeys: [],
     completedCount: 0,
     itemStartedAtMs: nowMs,
   };
@@ -229,6 +231,7 @@ export function advanceReviewSession(
         completedKeys: [],
         skippedKeys: [],
         revealed: false,
+        revealedKeys: [],
         completedCount: state.completedCount,
         itemStartedAtMs: action.nowMs ?? Date.now(),
       };
@@ -247,21 +250,31 @@ export function advanceReviewSession(
       return {
         ...state,
         revealed: true,
+        revealedKeys: state.revealedKeys.includes(current.key)
+          ? state.revealedKeys
+          : [...state.revealedKeys, current.key],
       };
     }
     case "complete_current": {
-      if (action.event.mode === "recall" && !state.revealed) {
+      const wasRevealed =
+        state.revealed || state.revealedKeys.includes(action.key);
+      if (action.event.mode === "recall" && !wasRevealed) {
         return state;
       }
       if (state.completedKeys.includes(action.key)) {
         return state;
       }
+      const completedCurrent =
+        selectCurrentReviewItem(state)?.key === action.key;
       return {
         ...state,
         completedKeys: [...state.completedKeys, action.key],
-        revealed: false,
+        revealed: completedCurrent ? false : state.revealed,
+        revealedKeys: state.revealedKeys.filter((key) => key !== action.key),
         completedCount: state.completedCount + 1,
-        itemStartedAtMs: action.nowMs ?? Date.now(),
+        itemStartedAtMs: completedCurrent
+          ? (action.nowMs ?? Date.now())
+          : state.itemStartedAtMs,
       };
     }
     case "skip_current": {
@@ -272,6 +285,7 @@ export function advanceReviewSession(
         ...state,
         skippedKeys: [...state.skippedKeys, action.key],
         revealed: false,
+        revealedKeys: state.revealedKeys.filter((key) => key !== action.key),
         itemStartedAtMs: action.nowMs ?? Date.now(),
       };
     }
