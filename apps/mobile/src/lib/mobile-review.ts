@@ -791,6 +791,12 @@ export function readVerifiedMobileReviewSession(params: {
   const lastReflectedBySubject = new Map<string, Date>(
     overlay.queuedLastReflectedBySubject,
   );
+  const recordLastSeen = (key: string, reviewedAt: Date) => {
+    const prev = lastSeenBySubject.get(key);
+    if (prev === undefined || reviewedAt.getTime() > prev.getTime()) {
+      lastSeenBySubject.set(key, reviewedAt);
+    }
+  };
   for (const event of store.listReviewEvents()) {
     const key =
       event.highlight_id !== null && event.note_id === null
@@ -800,16 +806,13 @@ export function readVerifiedMobileReviewSession(params: {
           : null;
     if (key === null) continue;
     const reviewedAt = parseDateOr(event.reviewed_at, now);
-    if (event.mode === "rediscover" || event.mode === "exposure") {
-      const prev = lastSeenBySubject.get(key);
-      if (prev === undefined || reviewedAt.getTime() > prev.getTime()) {
-        lastSeenBySubject.set(key, reviewedAt);
-      }
-    } else if (event.mode === "reflect") {
+    if (event.mode === "reflect") {
       const prev = lastReflectedBySubject.get(key);
       if (prev === undefined || reviewedAt.getTime() > prev.getTime()) {
         lastReflectedBySubject.set(key, reviewedAt);
       }
+    } else {
+      recordLastSeen(key, reviewedAt);
     }
   }
 
@@ -841,15 +844,28 @@ export function readVerifiedMobileReviewSession(params: {
   const acknowledgedCardIds = store.listAcknowledgedReviewCardIds();
   const recallCandidates: RecallCandidateWithMeta[] = [];
   for (const card of store.listRecallCards()) {
+    const subject = resolveCardSubject(card);
+    if (subject === null) continue;
+    const subjectKey = mobileLearningSubjectKey(subject);
+    if (card.last_review_at !== null) {
+      recordLastSeen(subjectKey, parseDateOr(card.last_review_at, now));
+    }
+    const queued = overlay.queuedRecallEventsByCard.get(card.id) ?? [];
+    for (const queuedEvent of queued) {
+      recordLastSeen(
+        subjectKey,
+        queuedEvent.clientReviewedAt ?? queuedEvent.receivedAt,
+      );
+    }
+    if (acknowledgedCardIds.has(card.id)) {
+      recordLastSeen(subjectKey, now);
+    }
     if (
       acknowledgedCardIds.has(card.id) ||
       overlay.suppressedPendingRecallCardIds.has(card.id)
     ) {
       continue;
     }
-    const subject = resolveCardSubject(card);
-    if (subject === null) continue;
-    const subjectKey = mobileLearningSubjectKey(subject);
     if (
       targetProjectSubjects !== null &&
       !targetProjectSubjects.has(subjectKey)
@@ -866,7 +882,6 @@ export function readVerifiedMobileReviewSession(params: {
       hl !== undefined && hl.document_id !== null
         ? docsById.get(hl.document_id)
         : undefined;
-    const queued = overlay.queuedRecallEventsByCard.get(card.id) ?? [];
     const foldedState = foldStoredRecallCard(store, card, queued, now);
     recallCandidates.push({
       card: foldedState,

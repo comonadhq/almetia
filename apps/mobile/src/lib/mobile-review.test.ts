@@ -1568,4 +1568,100 @@ describe("B14 mobile offline review, local FSRS fold, Reflect-to-Note, and widge
 
     store.close();
   });
+
+  test("counts synced and queued Recall events toward mobile Rediscover last-seen recency", async () => {
+    const store = await seedMobileStore();
+    toggleMobileLearningEnrolment({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      subject: { kind: "highlight", highlightId: HL_REFLECT_ID },
+      status: "paused",
+    });
+    store.applyDelta({
+      cursorSeq: 40,
+      nextCursor: { xid: 1, seq: 40 },
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [],
+      notes: [],
+      recallCards: [
+        {
+          id: CARD_ID,
+          spaceId: SPACE_ID,
+          highlightId: HL_RECALL_ID,
+          noteId: null,
+          mode: "cloze",
+          front: "Active {{c1::retrieval}} strengthens memory traces.",
+          back: "retrieval",
+          dueAt: "2027-01-15T08:00:00.000Z",
+          stability: 30,
+          difficulty: 5,
+          elapsedDays: 14,
+          scheduledDays: 45,
+          reps: 1,
+          lapses: 0,
+          state: 2,
+          lastReviewAt: "2026-11-30T12:00:00.000Z",
+          muted: false,
+          syncSeq: 38,
+          createdAt: "2026-10-01T08:00:00.000Z",
+          updatedAt: "2026-11-30T12:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      reviewEvents: [
+        {
+          id: "91000000-0000-4000-8000-000000000101",
+          spaceId: SPACE_ID,
+          clientEventId: "90000000-0000-4000-8000-000000000101",
+          mode: "recall",
+          highlightId: HL_RECALL_ID,
+          noteId: null,
+          cardId: CARD_ID,
+          rating: 4,
+          surface: null,
+          reviewedAt: "2026-11-30T12:00:00.000Z",
+          clientReviewedAt: "2026-11-30T12:00:00.000Z",
+          receivedAt: "2026-11-30T12:00:00.000Z",
+          durationMs: 1200,
+          syncSeq: 39,
+          syncXid: 1,
+          createdAt: "2026-11-30T12:00:00.000Z",
+        },
+        {
+          id: "91000000-0000-4000-8000-000000000102",
+          spaceId: SPACE_ID,
+          clientEventId: "90000000-0000-4000-8000-000000000102",
+          mode: "rediscover",
+          highlightId: HL_REDISCOVER_ID,
+          noteId: null,
+          cardId: null,
+          rating: null,
+          surface: null,
+          reviewedAt: "2026-10-01T12:00:00.000Z",
+          clientReviewedAt: "2026-10-01T12:00:00.000Z",
+          receivedAt: "2026-10-01T12:00:00.000Z",
+          durationMs: 900,
+          syncSeq: 40,
+          syncXid: 1,
+          createdAt: "2026-10-01T12:00:00.000Z",
+        },
+      ],
+    });
+
+    const session = readVerifiedMobileReviewSession({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      nowIso: NOW_ISO,
+      seed: 20261201,
+    });
+    expect(session.recall).toEqual([]);
+    expect(session.rediscover[0]?.subject).toEqual({
+      kind: "highlight",
+      highlightId: HL_REDISCOVER_ID,
+    });
+
+    store.close();
+  });
 });
