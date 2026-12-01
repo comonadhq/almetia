@@ -38,9 +38,10 @@ import {
   TriggerMenuStatus,
 } from "@almetia/ui";
 import { PenLine, Save, SkipForward } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import type { NoteMentionTarget } from "@/components/notes/note-editor";
 import {
+  ApiClientError,
   assertReviewEventAccepted,
   createApiClient,
   createClientEventId,
@@ -95,6 +96,10 @@ export interface ReflectDraftInput {
   readonly bodyMarkdown: string;
   readonly durationMs?: number | undefined;
   readonly existingSlugs?: ReadonlySet<string> | undefined;
+  readonly event?: ReflectReviewEventInput | undefined;
+  readonly eventAlreadyRecorded?: boolean | undefined;
+  readonly onEventAccepted?:
+    ((event: ReflectReviewEventInput) => void) | undefined;
 }
 
 export interface SavedReflectNote {
@@ -102,6 +107,20 @@ export interface SavedReflectNote {
   readonly event: ReflectReviewEventInput;
   readonly noteDetail?: NoteDetailResponse | undefined;
   readonly offlineDraft?: OfflineNoteDraft | undefined;
+}
+
+function buildDisambiguatedSlug(
+  baseSlug: string,
+  clientEventId: string,
+): string {
+  const suffix = clientEventId.slice(0, 8).toLowerCase();
+  const trimmedBase = baseSlug.slice(0, 110).replace(/-+$/, "");
+  const candidate =
+    trimmedBase.length > 0
+      ? `${trimmedBase}-${suffix}`
+      : `reflection-${suffix}`;
+  const parsed = NoteSlugSchema.safeParse(candidate);
+  return parsed.success ? parsed.data : `reflection-${suffix}`;
 }
 
 export async function saveReflectNote(
@@ -125,24 +144,26 @@ export async function saveReflectNote(
     );
   }
 
-  const baseSlug = slugifyNoteTitle(title);
-  const parsedSlug = NoteSlugSchema.safeParse(baseSlug);
-  const rawSlug = parsedSlug.success
-    ? parsedSlug.data
-    : `reflection-${Date.now()}`;
-  const slug =
-    input.existingSlugs !== undefined && input.existingSlugs.has(rawSlug)
-      ? allocateAvailableNoteSlug(rawSlug, input.existingSlugs)
-      : rawSlug;
-  const event: ReflectReviewEventInput = {
+  const event: ReflectReviewEventInput = input.event ?? {
     mode: "reflect",
     clientEventId: createClientEventId(),
     subject: input.item.subject,
     reviewedAt: new Date().toISOString(),
     ...(input.durationMs !== undefined ? { durationMs: input.durationMs } : {}),
   };
+  const baseSlug = slugifyNoteTitle(title);
+  const parsedSlug = NoteSlugSchema.safeParse(baseSlug);
+  const rawSlug = parsedSlug.success
+    ? parsedSlug.data
+    : `reflection-${event.clientEventId.slice(0, 8).toLowerCase()}`;
+  const slug =
+    input.existingSlugs !== undefined && input.existingSlugs.has(rawSlug)
+      ? allocateAvailableNoteSlug(rawSlug, input.existingSlugs)
+      : rawSlug;
 
-  const queueOffline = async (): Promise<SavedReflectNote> => {
+  const saveDraftOffline = async (
+    includeReviewEvent: boolean,
+  ): Promise<SavedReflectNote> => {
     const offlineDraft = await saveOfflineNoteDraft({
       spaceId: input.spaceId,
       noteId: null,
@@ -154,10 +175,17 @@ export async function saveReflectNote(
         ? { extraOccupiedSlugs: input.existingSlugs }
         : {}),
     });
-    await enqueueOfflineReviewEvent({
-      spaceId: input.spaceId,
-      event,
-    });
+    if (includeReviewEvent) {
+      await enqueueOfflineReviewEvent({
+        spaceId: input.spaceId,
+        event,
+      });
+    } else {
+      await pruneCachedDailyReviewPlans({
+        spaceId: input.spaceId,
+        events: [event],
+      }).catch(() => undefined);
+    }
     return {
       mode: "offline",
       event,
@@ -166,56 +194,54 @@ export async function saveReflectNote(
   };
 
   if (typeof navigator !== "undefined" && navigator.onLine === false) {
-    return queueOffline();
+    return saveDraftOffline(input.eventAlreadyRecorded !== true);
   }
 
+  let eventAccepted = input.eventAlreadyRecorded === true;
   try {
     const client = createApiClient();
-    const response = await recordReviewEvents(client, [event]);
-    assertReviewEventAccepted(response, event.clientEventId);
+    if (!eventAccepted) {
+      const response = await recordReviewEvents(client, [event]);
+      assertReviewEventAccepted(response, event.clientEventId);
+      eventAccepted = true;
+      input.onEventAccepted?.(event);
+    }
+
+    let noteDetail: NoteDetailResponse;
     try {
-      const noteDetail = await createNote(client, {
+      noteDetail = await createNote(client, {
         title,
         slug,
         bodyMarkdown: input.bodyMarkdown,
       });
-      await pruneCachedDailyReviewPlans({
-        spaceId: input.spaceId,
-        events: [event],
-      }).catch(() => undefined);
-      return {
-        mode: "online",
-        event,
-        noteDetail,
-      };
-    } catch (noteErr) {
-      if (isOfflineNetworkFailure(noteErr)) {
-        const offlineDraft = await saveOfflineNoteDraft({
-          spaceId: input.spaceId,
-          noteId: null,
+    } catch (firstNoteErr) {
+      if (
+        firstNoteErr instanceof ApiClientError &&
+        firstNoteErr.status === 409
+      ) {
+        const retrySlug = buildDisambiguatedSlug(slug, event.clientEventId);
+        noteDetail = await createNote(client, {
           title,
-          slug,
+          slug: retrySlug,
           bodyMarkdown: input.bodyMarkdown,
-          autoAllocateSlug: true,
-          ...(input.existingSlugs !== undefined
-            ? { extraOccupiedSlugs: input.existingSlugs }
-            : {}),
         });
-        await pruneCachedDailyReviewPlans({
-          spaceId: input.spaceId,
-          events: [event],
-        }).catch(() => undefined);
-        return {
-          mode: "offline",
-          event,
-          offlineDraft,
-        };
+      } else {
+        throw firstNoteErr;
       }
-      throw noteErr;
     }
+
+    await pruneCachedDailyReviewPlans({
+      spaceId: input.spaceId,
+      events: [event],
+    }).catch(() => undefined);
+    return {
+      mode: "online",
+      event,
+      noteDetail,
+    };
   } catch (err) {
     if (isOfflineNetworkFailure(err)) {
-      return queueOffline();
+      return saveDraftOffline(!eventAccepted);
     }
     throw err;
   }
@@ -251,6 +277,8 @@ export function ReflectCard({
     useState<UserKnowledgeRelation>("supports");
   const [saving, setSaving] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const pendingEventRef = useRef<ReflectReviewEventInput | null>(null);
+  const eventRecordedRef = useRef(false);
 
   const targetByKey = useMemo(() => {
     const map = new Map<string, NoteMentionTarget>();
@@ -309,6 +337,13 @@ export function ReflectCard({
         0,
         Math.min(3_600_000, Date.now() - startedAtMs),
       );
+      pendingEventRef.current ??= {
+        mode: "reflect",
+        clientEventId: createClientEventId(),
+        subject: item.subject,
+        reviewedAt: new Date().toISOString(),
+        durationMs,
+      };
       const saved = await saveReflectNote({
         spaceId,
         item,
@@ -316,9 +351,22 @@ export function ReflectCard({
         bodyMarkdown,
         durationMs,
         existingSlugs,
+        event: pendingEventRef.current,
+        eventAlreadyRecorded: eventRecordedRef.current,
+        onEventAccepted: (accepted) => {
+          pendingEventRef.current = accepted;
+          eventRecordedRef.current = true;
+        },
       });
       onSaved(saved);
     } catch (err) {
+      if (
+        !eventRecordedRef.current &&
+        err instanceof ApiClientError &&
+        err.status === 409
+      ) {
+        pendingEventRef.current = null;
+      }
       setErrorMessage(
         err instanceof Error ? err.message : "Could not save Reflect Note.",
       );
