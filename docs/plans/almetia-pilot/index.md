@@ -54,7 +54,6 @@ Done when. `bun run test:e2e:pilot` passes 5 of 5 journey stages, from a share i
 | D1 | goal | Scope is reading, Highlights, digest and learning, agents stay external, and the core loop ships before new Sources | Agents or channels first | two-way | user R1 | spec section 14 |
 | D2 | | Superseded by D20 | | | | |
 | D3 | tech | Expo screens use `@expo/ui` and React Native with the same Geist token values | UI SDK in a WebView | two-way | evidence | research/almetia-pilot-ui-sdk-geist |
-| D4 | tech | M1 fixes the four defects of the Context section before new features | Features on a path that never caches | two-way | user R2 | plan |
 | D5 | | Graduated to ADR 0006 D1 | | | | |
 | D6 | | Graduated to ADR 0006 D2 | | | | |
 | D7 | | Graduated to ADR 0007 D1 | | | | |
@@ -63,20 +62,17 @@ Done when. `bun run test:e2e:pilot` passes 5 of 5 journey stages, from a share i
 | D10 | | Graduated to ADR 0008 D1 | | | | |
 | D11 | | Graduated to ADR 0009 D1 | | | | |
 | D12 | | Graduated to ADR 0010 D1 | | | | |
-| D13 | tech | A Highlight anchor stores the Snapshot id, the exact text with its prefix and suffix, and text positions | Offsets only | two-way | user R2 | plan |
-| D14 | tech | The iOS Share Extension is native Swift with an App Group queue and saves with no app launch | A deep link into the app | two-way | user R2 | spec section 6.3 |
-| D15 | | Superseded by D26 | | | | |
 | D16 | goal | A reader finishes the loop in a week with a capture or read, a Highlight, and one Recall or Reflect event | App opens as the metric | two-way | user R2 | spec section 13 |
 | D17 | decision | The pilot costs 10 USD a month or 96 USD a year on Stripe, with a 14-day trial and no free tier | A free tier | two-way | user R2 | spec section 13 |
 | D18 | tech | Device SQLite stays in app data under iOS data protection or desktop disk encryption, with a 500 MB cap that evicts the oldest read Snapshots | A custom cipher | two-way | user R2 | plan |
 | D19 | decision | iOS ships first, and Android starts after the pilot shows demand | Android in M3 | two-way | user R2 | spec section 14 |
 | D20 | rule | Portal, site, desktop and clipper UI use `@ui-sdk/react` parts from `packages/ui` with Geist tokens and fonts, and the Fumadocs site takes only the tokens and fonts | Hand-rolled controls or a second kit in an app | two-way | user R2 | B04 D11 |
 | D21 | tech | The tracker is GitHub Issues on `vahaah/almetia`, which `astack plan export` writes | Linear | two-way | user R3 | plan |
-| D22 | decision | Ship `#43` (Vercel env guard) and `#42` (portal `/trpc` client) in parallel with B05 and B06, before B07 starts | Defer `#42` and `#43` past M2 | two-way | user R4 | plan |
 | D23 | rule | Borderless tonal form fields keep tonal fill contrast rather than a 3:1 outline while preserving visible focus rings | Re-add 3:1 box borders | two-way | user R4 | plan |
-| D24 | | Superseded by D25 | | | | |
-| D25 | decision | M3 exits on `main` (PRs `#58` to `#62`), carrying the iPhone walk into the joint M3 and M4 check; M4 runs Wave 1 (`B13` with `B15`) then Wave 2 (`B14`), merges after green CI and zero-finding Codex reviews, and pushes hosted migrations after merge | Hold M4 for physical iPhone video or stop before each merge | two-way | user R6 | plan |
-| D26 | tech | Evergreen Notes store canonical Markdown links `[Label](almetia://<type>/<uuid>)` with optional `?rel=supports|contradicts` parsed server-side into `knowledge_links`, and `B15` Step 1 compares UI SDK `TriggerMenu` with `Textarea` against CodeMirror 6 before adding any editor package | Wiki-link syntax or picking an editor without a round-trip spike | two-way | user R6 | spec section 9 |
+| D27 | tech | `B16` adds immutable `import_external_id` and `import_content_hash` on `highlights`, Document Highlight edits protecting user changes and deletes, empty-note upstream merge, unified replay, and a `capture_uploads` Postgres table for the 6 current connectors | Pocket/Instapaper in `B16` or Storage object store | two-way | user R7 | B16 brief |
+| D28 | tech | `B17` ships `formatVersion: 1` export (`manifest.json` UUIDs plus YAML-frontmatter Markdown) across 3 doors with portal ZIP download and lossless restore, plus interactive owner-JWT Space deletion cancelling Stripe and cascading public and auth user rows | Markdown-only restore or keeping `auth.users` | one-way | user R7 | ADR 0011 D1 |
+| D29 | tech | `B18` starts a 14-day cardless `trial` on sign-up, gates `lapsed` writes with HTTP 402 keeping reads/export/delete/billing open, syncs Stripe webhooks idempotently, adds `/` onboarding, `documents.last_read_at` weekly loop, legal drafts, and backup restore drill | Day-0 card wall or third-party telemetry | two-way | user R7 | ADR 0011 D2 |
+| D30 | decision | Exit M4 on `main` (`8844152`), run M5 sequentially (`B16/S1`, `B17/S1`, `B18/S1` with 5-stage `test:e2e:pilot`) under `delegate: on`, merging after green CI and 0-finding Codex review while stopping at owner gates for hosted migrations, live Stripe secrets, and legal sign-off | Holding M5 for live Stripe keys or iPhone walk | two-way | user R7 | plan |
 
 ## Milestones
 
@@ -100,27 +96,21 @@ Demo. On an iPhone, you share into a Project with no app launch, read offline, a
 
 ### M4 Daily review runs Rediscover, Recall and Reflect, and notes cite Highlights
 
-State. now
+State. exited
 Ticket. 4
 Demo. A five-minute session mixes Rediscover and Recall offline, a replay moves once, and a Reflect answer becomes a Note that cites two Highlights.
-Proof. `bun run test:e2e:pilot-m4`
-Depends on. M3.
-Blocks.
-- B13 Learning enrolments and review events replace passive FSRS cards, with Project review and pause (A11). Lane. c. Brief. B13.md. Ticket. 15.
-- B14 Web and mobile review run Rediscover, Recall and Reflect offline (A11). Lane. d. Depends on. B13, B15. Brief. B14.md. Ticket. 16.
-- B15 Markdown notes keep typed references, @ mentions and offline drafts (A12). Lane. d. Brief. B15.md. Ticket. 17.
 
 ### M5 A paying pilot reader finishes the whole loop
 
-State. later
+State. now
 Ticket. 5
 Demo. A new reader signs up, imports Readwise, reads, reviews, exports a Project, starts a trial, and can delete the Space.
 Proof. `bun run test:e2e:pilot`
 Depends on. M4.
 Blocks.
-- B16 Repeat imports keep IDs, edits and annotations (A06). Lane. b. Brief. stub. Ticket. 18.
-- B17 Export restores with the same ids, and Space deletion has a tested cascade (A13). Lane. a. Depends on. B13, B15. Brief. stub. Ticket. 19.
-- B18 Onboarding, a Stripe trial, privacy, backups, loop metrics and `test:e2e:pilot` ship (A14). Lane. d. Depends on. B16, B17. Brief. stub. Ticket. 20.
+- B16 Repeat imports keep IDs, edits and annotations (A06). Lane. b. Brief. B16.md. Ticket. 18.
+- B17 Export restores with the same ids, and Space deletion has a tested cascade (A13). Lane. a. Depends on. B16. Brief. B17.md. Ticket. 19.
+- B18 Onboarding, a Stripe trial, privacy, backups, loop metrics and `test:e2e:pilot` ship (A14). Lane. d. Depends on. B16, B17. Brief. B18.md. Ticket. 20.
 
 ### M6 Agents read and write only the Projects that a grant names
 
@@ -131,7 +121,7 @@ Proof. `bun run test:e2e:pilot-m6`
 Depends on. M5.
 Blocks.
 - B19 Project grants ship with the agent role, a share preview, audit and revocation (A19). Lane. a. Brief. stub. Ticket. 21.
-- B20 MCP tools return cited, scoped results on verified clients (A20). Lane. a. Depends on. B19, B13. Brief. stub. Ticket. 22.
+- B20 MCP tools return cited, scoped results on verified clients (A20). Lane. a. Depends on. B19. Brief. stub. Ticket. 22.
 - B21 Agents submit observed review results (A21). Lane. c. Depends on. B20. Brief. stub. Ticket. 23.
 - B22 Game and podcast recipes run on verified clients (A23). Lane. c. Depends on. B21. Brief. stub. Ticket. 24.
 
@@ -147,7 +137,7 @@ Blocks.
 - B24 Email capture adds attachments, an allowlist and Project aliases (A16). Lane. b. Brief. stub. Ticket. 26.
 - B25 A linked Telegram bot captures forwards (A17). Lane. b. Brief. stub. Ticket. 27.
 - B26 YouTube links save with metadata and a permitted transcript path (A18). Lane. b. Brief. stub. Ticket. 28.
-- B27 Digests follow preferences and change no learning state (A22). Lane. c. Depends on. B13. Brief. stub. Ticket. 29.
+- B27 Digests follow preferences and change no learning state (A22). Lane. c. Brief. stub. Ticket. 29.
 
 ### M8 Gated channels pass their policy, cost and API checks
 
@@ -164,7 +154,6 @@ Blocks.
 
 ## Not yet specified
 
-- The Evergreen Note editor substrate needs a Step 1 round-trip spike in B15 comparing `@ui-sdk/react` `TriggerMenu` plus `Textarea` against CodeMirror 6.
 - Hosted support for `set local role almetia_agent` needs a branch database test in B19.
 
 ## Premises
