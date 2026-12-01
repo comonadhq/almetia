@@ -8,6 +8,7 @@ import {
   discoverTestableWorkspacePackages,
   partitionWorkspaceTestPackages,
 } from "./ci-workflow";
+import { derivePerUserClientIp } from "./e2e/ui-smoke-api";
 
 const CHECK_WORKFLOW_PATH = resolve(
   import.meta.dir,
@@ -118,5 +119,12 @@ describe("tooling/ci-workflow", () => {
     expect(proofSteps.some((step) => step.run?.includes("bun install"))).toBe(
       false,
     );
+
+    const ipA = derivePerUserClientIp("Bearer user-token-a");
+    const ipB = derivePerUserClientIp("Bearer user-token-b");
+    expect(ipA).toMatch(/^10\.250\.\d+\.\d+$/);
+    expect(ipB).toMatch(/^10\.250\.\d+\.\d+$/);
+    expect(ipA).not.toBe(ipB);
+    expect(derivePerUserClientIp(null)).toBe("10.250.0.1");
   });
 });
