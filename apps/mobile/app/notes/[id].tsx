@@ -26,6 +26,7 @@ import {
   commitMobileNoteDraftEdit,
   type MobileNoteLinkCandidate,
   readVerifiedNoteDetail,
+  reconcileMobileNoteEditorAfterSync,
   resolveMobileNoteRouteAfterSync,
   type VerifiedNoteDetailView,
 } from "@/lib/mobile-notes";
@@ -60,6 +61,12 @@ export default function MobileNoteDetailScreen() {
   const [title, setTitle] = useState("");
   const [slug, setSlug] = useState("");
   const [bodyMarkdown, setBodyMarkdown] = useState("");
+  const titleRef = useRef(title);
+  titleRef.current = title;
+  const slugRef = useRef(slug);
+  slugRef.current = slug;
+  const bodyMarkdownRef = useRef(bodyMarkdown);
+  bodyMarkdownRef.current = bodyMarkdown;
   const [relation, setRelation] = useState<UserKnowledgeRelation>("backlink");
   const [showLinkPicker, setShowLinkPicker] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
@@ -68,9 +75,13 @@ export default function MobileNoteDetailScreen() {
     baseSyncSeq: number | null;
     baseUpdatedAt: string | null;
   }>({ baseSyncSeq: null, baseUpdatedAt: null });
+  const skipNextRouteHydrationRef = useRef<string | null>(null);
+  const lastHydratedSessionRef = useRef<string | null>(sessionUserId);
+  const navigationTokenRef = useRef(0);
 
   const replaceActiveRoute = useCallback(
     (nextRouteId: string) => {
+      skipNextRouteHydrationRef.current = nextRouteId;
       activeRouteIdRef.current = nextRouteId;
       router.replace({
         pathname: "/notes/[id]",
@@ -110,7 +121,20 @@ export default function MobileNoteDetailScreen() {
   );
 
   useEffect(() => {
+    const sessionChanged = lastHydratedSessionRef.current !== sessionUserId;
+    lastHydratedSessionRef.current = sessionUserId;
     activeRouteIdRef.current = routeId;
+    if (
+      !sessionChanged &&
+      routeId !== null &&
+      skipNextRouteHydrationRef.current === routeId
+    ) {
+      skipNextRouteHydrationRef.current = null;
+      loadDetail(false, routeId);
+      return;
+    }
+    skipNextRouteHydrationRef.current = null;
+    navigationTokenRef.current += 1;
     loadDetail(true, routeId);
   }, [loadDetail, routeId, sessionUserId]);
 
@@ -168,34 +192,60 @@ export default function MobileNoteDetailScreen() {
   ]);
 
   const handleSaveAndSync = useCallback(async () => {
+    const submittedFields = {
+      title: titleRef.current,
+      slug: slugRef.current,
+      bodyMarkdown: bodyMarkdownRef.current,
+    };
     const saved = handleSaveOffline();
     if (saved.kind !== "ok") return;
     const activeUserId = sessionUserIdRef.current;
     if (activeUserId === null) return;
+    const startedNavigationToken = navigationTokenRef.current;
     setSyncing(true);
     try {
       await syncActiveMobileSpace({
         expectedUserId: activeUserId,
         confirmPendingChanges: confirmPendingSpaceSwitchChanges,
       });
+      if (navigationTokenRef.current !== startedNavigationToken) {
+        return;
+      }
       const resolved = resolveMobileNoteRouteAfterSync({
-        routeId: saved.routeId,
+        routeId: activeRouteIdRef.current ?? saved.routeId,
         slug: saved.draft.slug,
         sessionUserId: activeUserId,
         getStore: getMobileSpaceStore,
         onReplaceRoute: replaceActiveRoute,
       });
       setView(resolved.detail);
-      if (resolved.detail.note !== null) {
-        setTitle(resolved.detail.note.title);
-        setSlug(resolved.detail.note.slug);
-        setBodyMarkdown(resolved.detail.note.bodyMarkdown);
+      const reconciliation = reconcileMobileNoteEditorAfterSync({
+        store: getMobileSpaceStore(),
+        clientOpId: saved.draft.clientOpId,
+        submitted: submittedFields,
+        current: {
+          title: titleRef.current,
+          slug: slugRef.current,
+          bodyMarkdown: bodyMarkdownRef.current,
+        },
+        syncedNote: resolved.detail.note,
+      });
+      if (reconciliation.fields.title !== titleRef.current) {
+        setTitle(reconciliation.fields.title);
+      }
+      if (reconciliation.fields.slug !== slugRef.current) {
+        setSlug(reconciliation.fields.slug);
+      }
+      if (reconciliation.fields.bodyMarkdown !== bodyMarkdownRef.current) {
+        setBodyMarkdown(reconciliation.fields.bodyMarkdown);
+      }
+      if (reconciliation.updateHydratedBase && resolved.detail.note !== null) {
         hydratedBaseRef.current = {
           baseSyncSeq: resolved.detail.note.baseSyncSeq,
           baseUpdatedAt: resolved.detail.note.baseUpdatedAt,
         };
       }
-      setStatusMessage("Synced with Space.");
+      setStatusMessage(reconciliation.statusMessage);
     } catch (err) {
       setStatusMessage(
         err instanceof Error ? err.message : "Saved offline; sync pending.",

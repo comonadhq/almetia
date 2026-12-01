@@ -632,6 +632,74 @@ export function resolveMobileNoteRouteAfterSync(params: {
   };
 }
 
+export interface MobileNoteEditorFields {
+  readonly title: string;
+  readonly slug: string;
+  readonly bodyMarkdown: string;
+}
+
+export interface MobileNoteSyncReconciliation {
+  readonly outcome:
+    "synced" | "synced_with_intervening_edits" | "pending" | "failed";
+  readonly fields: MobileNoteEditorFields;
+  readonly updateHydratedBase: boolean;
+  readonly statusMessage: string;
+}
+
+export function reconcileMobileNoteEditorAfterSync(params: {
+  readonly store: LocalSpaceStore;
+  readonly clientOpId: string;
+  readonly submitted: MobileNoteEditorFields;
+  readonly current: MobileNoteEditorFields;
+  readonly syncedNote: MobileNoteListItem | null;
+}): MobileNoteSyncReconciliation {
+  const remainingOp = params.store.getOutboxItem(params.clientOpId);
+  if (remainingOp !== null) {
+    if (remainingOp.status === "failed") {
+      return {
+        outcome: "failed",
+        fields: params.current,
+        updateHydratedBase: false,
+        statusMessage:
+          remainingOp.error_reason ?? "Could not sync Note. Local edits kept.",
+      };
+    }
+    return {
+      outcome: "pending",
+      fields: params.current,
+      updateHydratedBase: false,
+      statusMessage: "Saved offline; sync pending.",
+    };
+  }
+  if (params.syncedNote === null) {
+    return {
+      outcome: "synced",
+      fields: params.current,
+      updateHydratedBase: false,
+      statusMessage: "Synced with Space.",
+    };
+  }
+  const titleChanged = params.current.title !== params.submitted.title;
+  const slugChanged = params.current.slug !== params.submitted.slug;
+  const bodyChanged =
+    params.current.bodyMarkdown !== params.submitted.bodyMarkdown;
+  const hasInterveningEdits = titleChanged || slugChanged || bodyChanged;
+  return {
+    outcome: hasInterveningEdits ? "synced_with_intervening_edits" : "synced",
+    fields: {
+      title: titleChanged ? params.current.title : params.syncedNote.title,
+      slug: slugChanged ? params.current.slug : params.syncedNote.slug,
+      bodyMarkdown: bodyChanged
+        ? params.current.bodyMarkdown
+        : params.syncedNote.bodyMarkdown,
+    },
+    updateHydratedBase: !params.syncedNote.pendingSync,
+    statusMessage: hasInterveningEdits
+      ? "Previous edits synced. Newer changes are not saved yet."
+      : "Synced with Space.",
+  };
+}
+
 export function appendCanonicalLinkToMarkdown(
   bodyMarkdown: string,
   candidate: MobileNoteLinkCandidate,

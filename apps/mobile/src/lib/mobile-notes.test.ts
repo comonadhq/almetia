@@ -12,6 +12,7 @@ import {
   commitMobileNoteDraftEdit,
   readVerifiedNoteDetail,
   readVerifiedNotesView,
+  reconcileMobileNoteEditorAfterSync,
   resolveMobileNoteRouteAfterSync,
   saveMobileNoteDraft,
 } from "./mobile-notes";
@@ -582,6 +583,176 @@ describe("mobile offline Evergreen Notes", () => {
       baseSyncSeq: 2,
       baseUpdatedAt: "2026-12-01T08:01:00.000Z",
     });
+    store.close();
+  });
+
+  test("preserves edits typed while mobile Note sync is running and keeps local text when sync fails", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceId(SPACE_ID);
+    store.setActiveSpaceOwner(SPACE_ID, USER_ID);
+    markMobileSpaceVerified({
+      userId: USER_ID,
+      spaceId: SPACE_ID,
+      syncEpoch: getMobileSyncEpoch(),
+      store,
+    });
+
+    const saved = saveMobileNoteDraft({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      title: "  Field Notes  ",
+      slug: "field-notes",
+      bodyMarkdown: "Submitted paragraph.",
+      createdAtIso: "2026-12-01T11:00:00.000Z",
+    });
+    expect(saved.kind).toBe("ok");
+    if (saved.kind !== "ok") {
+      throw new Error("Expected ok outcome");
+    }
+
+    const syncedServerId = "99999999-9999-4999-8999-999999999999";
+    await flushOutbox({
+      store,
+      apiBaseUrl: "http://127.0.0.1:3601",
+      authToken: "token-1",
+      spaceId: SPACE_ID,
+      nowIso: "2026-12-01T11:01:00.000Z",
+      fetchFn: async (_url, init) => {
+        const parsed = z
+          .object({
+            ops: z.array(
+              z.object({
+                clientOpId: z.string(),
+                slug: z.string(),
+                title: z.string(),
+                bodyMarkdown: z.string(),
+              }),
+            ),
+          })
+          .parse(JSON.parse(String(init?.body ?? "{}")));
+        return new Response(
+          JSON.stringify({
+            results: parsed.ops.map((op) => ({
+              clientOpId: op.clientOpId,
+              kind: "note.upsert",
+              status: "applied",
+              entityId: syncedServerId,
+              serverRecord: {
+                id: syncedServerId,
+                spaceId: SPACE_ID,
+                title: op.title,
+                slug: op.slug,
+                bodyMarkdown: op.bodyMarkdown,
+                syncSeq: 40,
+                syncXid: 14,
+                updatedAt: "2026-12-01T11:01:00.000Z",
+              },
+            })),
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+
+    const resolved = resolveMobileNoteRouteAfterSync({
+      routeId: saved.routeId,
+      slug: saved.draft.slug,
+      sessionUserId: USER_ID,
+      getStore: () => store,
+    });
+    expect(resolved.detail.note?.id).toBe(syncedServerId);
+
+    const withIntervening = reconcileMobileNoteEditorAfterSync({
+      store,
+      clientOpId: saved.draft.clientOpId,
+      submitted: {
+        title: "  Field Notes  ",
+        slug: "field-notes",
+        bodyMarkdown: "Submitted paragraph.",
+      },
+      current: {
+        title: "  Field Notes  ",
+        slug: "field-notes",
+        bodyMarkdown: "Submitted paragraph. Typed while sync ran.",
+      },
+      syncedNote: resolved.detail.note,
+    });
+    expect(withIntervening.outcome).toBe("synced_with_intervening_edits");
+    expect(withIntervening.fields).toEqual({
+      title: "Field Notes",
+      slug: "field-notes",
+      bodyMarkdown: "Submitted paragraph. Typed while sync ran.",
+    });
+    expect(withIntervening.updateHydratedBase).toBe(true);
+
+    const withoutIntervening = reconcileMobileNoteEditorAfterSync({
+      store,
+      clientOpId: saved.draft.clientOpId,
+      submitted: {
+        title: "  Field Notes  ",
+        slug: "field-notes",
+        bodyMarkdown: "Submitted paragraph.",
+      },
+      current: {
+        title: "  Field Notes  ",
+        slug: "field-notes",
+        bodyMarkdown: "Submitted paragraph.",
+      },
+      syncedNote: resolved.detail.note,
+    });
+    expect(withoutIntervening.outcome).toBe("synced");
+    expect(withoutIntervening.fields).toEqual({
+      title: "Field Notes",
+      slug: "field-notes",
+      bodyMarkdown: "Submitted paragraph.",
+    });
+    expect(withoutIntervening.updateHydratedBase).toBe(true);
+
+    const conflicting = saveMobileNoteDraft({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      noteId: syncedServerId,
+      title: "Field Notes Local Conflict",
+      slug: "field-notes",
+      bodyMarkdown: "Unsynced conflict body.",
+      baseSyncSeq: 40,
+      baseUpdatedAt: "2026-12-01T11:01:00.000Z",
+      createdAtIso: "2026-12-01T11:02:00.000Z",
+    });
+    expect(conflicting.kind).toBe("ok");
+    if (conflicting.kind !== "ok") {
+      throw new Error("Expected ok outcome");
+    }
+    store.markFailed(
+      conflicting.draft.clientOpId,
+      "Note has a newer version on the server",
+    );
+
+    const failedSync = reconcileMobileNoteEditorAfterSync({
+      store,
+      clientOpId: conflicting.draft.clientOpId,
+      submitted: {
+        title: "Field Notes Local Conflict",
+        slug: "field-notes",
+        bodyMarkdown: "Unsynced conflict body.",
+      },
+      current: {
+        title: "Field Notes Local Conflict",
+        slug: "field-notes",
+        bodyMarkdown: "Unsynced conflict body. Plus more typing.",
+      },
+      syncedNote: resolved.detail.note,
+    });
+    expect(failedSync.outcome).toBe("failed");
+    expect(failedSync.fields.bodyMarkdown).toBe(
+      "Unsynced conflict body. Plus more typing.",
+    );
+    expect(failedSync.updateHydratedBase).toBe(false);
+    expect(failedSync.statusMessage).toBe(
+      "Note has a newer version on the server",
+    );
     store.close();
   });
 });
