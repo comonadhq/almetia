@@ -1118,7 +1118,7 @@ async function recordSingleReviewEvent(
 
         const newRecallEvent: RecallEvent = {
           mode: "recall",
-          clientEventId: event.clientEventId,
+          clientEventId: event.clientEventId.toLowerCase(),
           cardId: card.id,
           rating: event.rating,
           clientReviewedAt,

@@ -542,6 +542,72 @@ describe("@almetia/domain-recall learning", () => {
     }
   });
 
+  test("canonicalizes uppercase and lowercase UUIDs before deduplicating and tie-breaking equal timestamps", () => {
+    const seed = makeSeed();
+    const sameTime = new Date("2026-11-02T10:00:00.000Z");
+    const received = new Date("2026-11-02T11:00:00.000Z");
+
+    const upperFirst = foldRecallCard(seed, [
+      {
+        mode: "recall",
+        clientEventId: "FFFFFFFF-0000-4000-8000-000000000001",
+        cardId: CARD_ID,
+        rating: 1,
+        clientReviewedAt: sameTime,
+        receivedAt: received,
+      },
+      {
+        mode: "recall",
+        clientEventId: "aaaaaaaa-0000-4000-8000-000000000001",
+        cardId: CARD_ID,
+        rating: 4,
+        clientReviewedAt: sameTime,
+        receivedAt: received,
+      },
+    ]);
+
+    const lowerAll = foldRecallCard(seed, [
+      {
+        mode: "recall",
+        clientEventId: "aaaaaaaa-0000-4000-8000-000000000001",
+        cardId: CARD_ID,
+        rating: 4,
+        clientReviewedAt: sameTime,
+        receivedAt: received,
+      },
+      {
+        mode: "recall",
+        clientEventId: "ffffffff-0000-4000-8000-000000000001",
+        cardId: CARD_ID,
+        rating: 1,
+        clientReviewedAt: sameTime,
+        receivedAt: received,
+      },
+    ]);
+
+    const mixedCaseDuplicate = foldRecallCard(seed, [
+      {
+        mode: "recall",
+        clientEventId: "FFFFFFFF-0000-4000-8000-000000000001",
+        cardId: CARD_ID.toUpperCase(),
+        rating: 1,
+        clientReviewedAt: sameTime,
+        receivedAt: received,
+      },
+      {
+        mode: "recall",
+        clientEventId: "ffffffff-0000-4000-8000-000000000001",
+        cardId: CARD_ID,
+        rating: 1,
+        clientReviewedAt: sameTime,
+        receivedAt: received,
+      },
+    ]);
+
+    expect(upperFirst).toEqual(lowerAll);
+    expect(mixedCaseDuplicate.reps).toBe(1);
+  });
+
   test("imports zero effect modules in packages/domain-recall", () => {
     const srcDir = import.meta.dir;
     for (const file of ["index.ts", "scheduler.ts", "learning.ts"]) {

@@ -320,18 +320,23 @@ export function foldRecallCard(
   seed: RecallCardSeed,
   events: readonly ReviewLedgerEvent[],
 ): RecallCardState {
+  const canonicalSeedId = seed.id.toLowerCase();
   const deduped = new Map<string, RecallEvent>();
 
   for (const event of events) {
-    if (event.mode !== "recall" || event.cardId !== seed.id) {
+    if (
+      event.mode !== "recall" ||
+      event.cardId.toLowerCase() !== canonicalSeedId
+    ) {
       continue;
     }
-    const existing = deduped.get(event.clientEventId);
+    const canonicalEventId = event.clientEventId.toLowerCase();
+    const existing = deduped.get(canonicalEventId);
     if (
       existing === undefined ||
       event.receivedAt.getTime() < existing.receivedAt.getTime()
     ) {
-      deduped.set(event.clientEventId, event);
+      deduped.set(canonicalEventId, event);
     }
   }
 
@@ -342,12 +347,14 @@ export function foldRecallCard(
   const cardCreatedMs = seed.createdAt.getTime();
   const ordered: {
     readonly event: RecallEvent;
+    readonly canonicalEventId: string;
     readonly clampedMs: number;
   }[] = [];
 
-  for (const event of deduped.values()) {
+  for (const [canonicalEventId, event] of deduped.entries()) {
     ordered.push({
       event,
+      canonicalEventId,
       clampedMs: clampEventReviewedAtMs(
         event.clientReviewedAt,
         cardCreatedMs,
@@ -359,8 +366,8 @@ export function foldRecallCard(
   ordered.sort((a, b) => {
     const timeDelta = a.clampedMs - b.clampedMs;
     if (timeDelta !== 0) return timeDelta;
-    if (a.event.clientEventId < b.event.clientEventId) return -1;
-    if (a.event.clientEventId > b.event.clientEventId) return 1;
+    if (a.canonicalEventId < b.canonicalEventId) return -1;
+    if (a.canonicalEventId > b.canonicalEventId) return 1;
     return 0;
   });
 
@@ -537,10 +544,17 @@ function subjectMatches(
   switch (subject.kind) {
     case "highlight":
       return (
-        stored.highlightId === subject.highlightId && stored.noteId === null
+        stored.highlightId !== null &&
+        stored.highlightId.toLowerCase() ===
+          subject.highlightId.toLowerCase() &&
+        stored.noteId === null
       );
     case "note":
-      return stored.noteId === subject.noteId && stored.highlightId === null;
+      return (
+        stored.noteId !== null &&
+        stored.noteId.toLowerCase() === subject.noteId.toLowerCase() &&
+        stored.highlightId === null
+      );
     default: {
       const exhaustive: never = subject;
       return exhaustive;
@@ -574,7 +588,10 @@ export function classifyReviewReplay(
 
   switch (incoming.mode) {
     case "recall": {
-      if (stored.cardId !== incoming.cardId) {
+      if (
+        stored.cardId === null ||
+        stored.cardId.toLowerCase() !== incoming.cardId.toLowerCase()
+      ) {
         return {
           kind: "conflict",
           reason: "Event cardId mismatch for existing clientEventId",
