@@ -19,6 +19,8 @@ import {
   findRevertedCommitRanges,
   parseTurboAffectedPackages,
   selectDeployJobOutcome,
+  selectDeployPublication,
+  selectLatestPublishedBaseline,
 } from "./ci-deploy-changes";
 
 const PRODUCTION_WORKFLOW_PATH = resolve(
@@ -675,5 +677,110 @@ describe("tooling/ci-deploy-changes", () => {
     } finally {
       rmSync(repoDir, { recursive: true, force: true });
     }
+
+    expect(
+      selectDeployPublication(
+        [
+          {
+            name: "deploy-web",
+            status: "completed",
+            conclusion: "success",
+            run_attempt: 1,
+            started_at: "2026-12-01T19:55:00Z",
+            completed_at: "2026-12-01T20:00:00Z",
+            steps: [
+              {
+                name: "Deploy web to Vercel (prebuilt)",
+                status: "completed",
+                conclusion: "success",
+                completed_at: "2026-12-01T19:59:00Z",
+              },
+            ],
+          },
+          {
+            name: "deploy-web",
+            status: "completed",
+            conclusion: "success",
+            run_attempt: 2,
+            started_at: "2026-12-01T20:25:00Z",
+            completed_at: "2026-12-01T20:30:00Z",
+            steps: [
+              {
+                name: "Deploy web to Vercel (prebuilt)",
+                status: "completed",
+                conclusion: "success",
+                completed_at: "2026-12-01T20:29:00Z",
+              },
+            ],
+          },
+        ],
+        "deploy-web",
+      ),
+    ).toEqual({
+      publishedAtMs: Date.parse("2026-12-01T20:29:00Z"),
+      attempt: 2,
+    });
+
+    expect(
+      selectDeployPublication(
+        [
+          {
+            name: "deploy-web",
+            status: "completed",
+            conclusion: "success",
+            run_attempt: 1,
+            started_at: "2026-12-01T19:55:00Z",
+            completed_at: "2026-12-01T20:00:00Z",
+            steps: [
+              {
+                name: "Deploy web to Vercel (prebuilt)",
+                status: "completed",
+                conclusion: "success",
+                completed_at: "2026-12-01T19:59:00Z",
+              },
+            ],
+          },
+          {
+            name: "deploy-web",
+            status: "completed",
+            conclusion: "success",
+            run_attempt: 2,
+            started_at: "2026-12-01T20:25:00Z",
+            completed_at: "2026-12-01T20:30:00Z",
+            steps: [
+              {
+                name: "Deploy web to Vercel (prebuilt)",
+                status: "completed",
+                conclusion: "skipped",
+                completed_at: "2026-12-01T20:29:00Z",
+              },
+            ],
+          },
+        ],
+        "deploy-web",
+      ),
+    ).toEqual({
+      publishedAtMs: Date.parse("2026-12-01T19:59:00Z"),
+      attempt: 1,
+    });
+
+    expect(
+      selectLatestPublishedBaseline([
+        {
+          runNumber: 10,
+          headSha: "newnewnewnew",
+          publishedAtMs: Date.parse("2026-12-01T20:10:00Z"),
+        },
+        {
+          runNumber: 5,
+          headSha: "oldoldoldold",
+          publishedAtMs: Date.parse("2026-12-01T20:29:00Z"),
+        },
+      ]),
+    ).toEqual({
+      runNumber: 5,
+      headSha: "oldoldoldold",
+      publishedAtMs: Date.parse("2026-12-01T20:29:00Z"),
+    });
   });
 });

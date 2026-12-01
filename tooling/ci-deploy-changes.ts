@@ -65,6 +65,8 @@ const WorkflowRunsResponseSchema = z.object({
       id: z.number(),
       run_number: z.number(),
       head_sha: z.string(),
+      created_at: z.string().optional(),
+      updated_at: z.string().optional(),
     }),
   ),
 });
@@ -77,12 +79,14 @@ const WorkflowJobsResponseSchema = z.object({
       conclusion: z.string().nullable(),
       run_attempt: z.number().optional(),
       started_at: z.string().nullable().optional(),
+      completed_at: z.string().nullable().optional(),
       steps: z
         .array(
           z.object({
             name: z.string(),
             status: z.string(),
             conclusion: z.string().nullable(),
+            completed_at: z.string().nullable().optional(),
           }),
         )
         .optional(),
@@ -567,6 +571,7 @@ export interface WorkflowJobStepSummary {
   readonly name: string;
   readonly status: string;
   readonly conclusion: string | null;
+  readonly completed_at?: string | null | undefined;
 }
 
 export interface WorkflowJobSummary {
@@ -575,12 +580,31 @@ export interface WorkflowJobSummary {
   readonly conclusion: string | null;
   readonly run_attempt?: number | undefined;
   readonly started_at?: string | null | undefined;
+  readonly completed_at?: string | null | undefined;
   readonly steps?: readonly WorkflowJobStepSummary[] | undefined;
+}
+
+export interface DeployPublicationRecord {
+  readonly publishedAtMs: number;
+  readonly attempt: number;
+}
+
+export interface PublishedBaselineCandidate {
+  readonly runNumber: number;
+  readonly headSha: string;
+  readonly publishedAtMs: number;
+}
+
+function parseIsoMs(value: string | null | undefined): number {
+  if (typeof value !== "string" || value.length === 0) return 0;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : 0;
 }
 
 function resolveEffectiveDeployOutcome(job: WorkflowJobSummary): {
   readonly status: string;
   readonly conclusion: string | null;
+  readonly publishedAtMs: number;
 } {
   const deployStep = job.steps?.find((step) => step.name.startsWith("Deploy "));
   if (deployStep !== undefined) {
@@ -588,22 +612,84 @@ function resolveEffectiveDeployOutcome(job: WorkflowJobSummary): {
       deployStep.status === "completed" &&
       deployStep.conclusion === "success"
     ) {
-      return { status: "completed", conclusion: "success" };
+      const publishedAtMs =
+        parseIsoMs(deployStep.completed_at) ||
+        parseIsoMs(job.completed_at) ||
+        parseIsoMs(job.started_at);
+      return { status: "completed", conclusion: "success", publishedAtMs };
     }
     if (job.status === "completed" && job.conclusion === "success") {
       return {
         status: "completed",
         conclusion: deployStep.conclusion ?? "skipped",
+        publishedAtMs: 0,
       };
     }
   }
-  return { status: job.status, conclusion: job.conclusion };
+  const publishedAtMs =
+    job.status === "completed" && job.conclusion === "success"
+      ? parseIsoMs(job.completed_at) || parseIsoMs(job.started_at)
+      : 0;
+  return { status: job.status, conclusion: job.conclusion, publishedAtMs };
+}
+
+export function selectDeployPublication(
+  jobs: readonly WorkflowJobSummary[],
+  targetJobName: string,
+): DeployPublicationRecord | undefined {
+  let latestPublished: DeployPublicationRecord | undefined;
+
+  for (const job of jobs) {
+    if (job.name !== targetJobName) continue;
+    const effective = resolveEffectiveDeployOutcome(job);
+    if (
+      effective.status !== "completed" ||
+      effective.conclusion !== "success"
+    ) {
+      continue;
+    }
+    const attempt = job.run_attempt ?? 1;
+    if (
+      latestPublished === undefined ||
+      effective.publishedAtMs > latestPublished.publishedAtMs ||
+      (effective.publishedAtMs === latestPublished.publishedAtMs &&
+        attempt > latestPublished.attempt)
+    ) {
+      latestPublished = {
+        publishedAtMs: effective.publishedAtMs,
+        attempt,
+      };
+    }
+  }
+
+  return latestPublished;
+}
+
+export function selectLatestPublishedBaseline(
+  candidates: readonly PublishedBaselineCandidate[],
+): PublishedBaselineCandidate | undefined {
+  let best: PublishedBaselineCandidate | undefined;
+  for (const candidate of candidates) {
+    if (
+      best === undefined ||
+      candidate.publishedAtMs > best.publishedAtMs ||
+      (candidate.publishedAtMs === best.publishedAtMs &&
+        candidate.runNumber > best.runNumber)
+    ) {
+      best = candidate;
+    }
+  }
+  return best;
 }
 
 export function selectDeployJobOutcome(
   jobs: readonly WorkflowJobSummary[],
   targetJobName: string,
 ): { readonly status: string; readonly conclusion: string | null } | undefined {
+  if (selectDeployPublication(jobs, targetJobName) !== undefined) {
+    return { status: "completed", conclusion: "success" };
+  }
+
   let latest:
     | {
         readonly status: string;
@@ -616,26 +702,18 @@ export function selectDeployJobOutcome(
   for (const job of jobs) {
     if (job.name !== targetJobName) continue;
     const effective = resolveEffectiveDeployOutcome(job);
-    if (
-      effective.status === "completed" &&
-      effective.conclusion === "success"
-    ) {
-      return effective;
-    }
     const attempt = job.run_attempt ?? 1;
-    const startedMs =
-      typeof job.started_at === "string" ? Date.parse(job.started_at) : 0;
-    const safeStartedMs = Number.isFinite(startedMs) ? startedMs : 0;
+    const startedMs = parseIsoMs(job.started_at);
     if (
       latest === undefined ||
       attempt > latest.attempt ||
-      (attempt === latest.attempt && safeStartedMs >= latest.startedMs)
+      (attempt === latest.attempt && startedMs >= latest.startedMs)
     ) {
       latest = {
         status: effective.status,
         conclusion: effective.conclusion,
         attempt,
-        startedMs: safeStartedMs,
+        startedMs,
       };
     }
   }
@@ -676,16 +754,18 @@ const ALL_DEPLOY_SERVICES: readonly DeployServiceName[] = [
   "tasks",
 ];
 
+const RERUN_LOOKBACK_MS = 35 * 24 * 60 * 60 * 1000;
+
 async function findLastDeployedServiceShas(options: {
   readonly repo: string;
   readonly token: string;
   readonly refName: string;
   readonly currentRunNumber: number;
-  readonly currentSha: string;
-  readonly rootDir: string;
 }): Promise<Readonly<Record<DeployServiceName, string | undefined>>> {
-  const remaining = new Set<DeployServiceName>(ALL_DEPLOY_SERVICES);
-  const found: Record<DeployServiceName, string | undefined> = {
+  const best: Record<
+    DeployServiceName,
+    PublishedBaselineCandidate | undefined
+  > = {
     api: undefined,
     web: undefined,
     app: undefined,
@@ -697,38 +777,91 @@ async function findLastDeployedServiceShas(options: {
     options.repo,
     options.refName,
   );
+  let newestSeenMs = 0;
 
-  while (nextRunsUrl !== undefined && remaining.size > 0) {
+  while (nextRunsUrl !== undefined) {
     const runsRes = await fetchGitHubJson(nextRunsUrl, options.token);
     const runsPayload = WorkflowRunsResponseSchema.parse(runsRes.body);
+    let oldestPageCreatedMs = Number.POSITIVE_INFINITY;
+
     const olderRuns = runsPayload.workflow_runs
-      .filter((run) => run.run_number < options.currentRunNumber)
+      .filter((run) => {
+        const updatedMs = parseIsoMs(run.updated_at);
+        const createdMs = parseIsoMs(run.created_at);
+        if (updatedMs > newestSeenMs) newestSeenMs = updatedMs;
+        if (createdMs > newestSeenMs) newestSeenMs = createdMs;
+        if (createdMs > 0 && createdMs < oldestPageCreatedMs) {
+          oldestPageCreatedMs = createdMs;
+        }
+        return run.run_number < options.currentRunNumber;
+      })
       .sort((a, b) => b.run_number - a.run_number);
 
     for (const run of olderRuns) {
-      if (remaining.size === 0) break;
+      const allFound = ALL_DEPLOY_SERVICES.every(
+        (service) => best[service] !== undefined,
+      );
+      let minBestPublishedMs = Number.POSITIVE_INFINITY;
+      if (allFound) {
+        for (const service of ALL_DEPLOY_SERVICES) {
+          const entry = best[service];
+          if (entry !== undefined && entry.publishedAtMs < minBestPublishedMs) {
+            minBestPublishedMs = entry.publishedAtMs;
+          }
+        }
+      }
+      const runUpdatedMs = parseIsoMs(run.updated_at);
       if (
-        !isCommitAncestor(run.head_sha, options.currentSha, options.rootDir)
+        allFound &&
+        minBestPublishedMs > 0 &&
+        runUpdatedMs > 0 &&
+        runUpdatedMs < minBestPublishedMs
       ) {
         continue;
       }
+
       const runJobs = await fetchRunJobs(options.repo, run.id, options.token);
-      for (const service of remaining) {
-        const outcome = selectDeployJobOutcome(runJobs, `deploy-${service}`);
-        if (
-          outcome?.status === "completed" &&
-          outcome.conclusion === "success"
-        ) {
-          found[service] = run.head_sha;
-          remaining.delete(service);
-        }
+      for (const service of ALL_DEPLOY_SERVICES) {
+        const publication = selectDeployPublication(
+          runJobs,
+          `deploy-${service}`,
+        );
+        if (publication === undefined) continue;
+        const candidate: PublishedBaselineCandidate = {
+          runNumber: run.run_number,
+          headSha: run.head_sha,
+          publishedAtMs: publication.publishedAtMs,
+        };
+        const currentBest = best[service];
+        best[service] =
+          currentBest === undefined
+            ? candidate
+            : selectLatestPublishedBaseline([currentBest, candidate]);
       }
+    }
+
+    const allFoundAfterPage = ALL_DEPLOY_SERVICES.every(
+      (service) => best[service] !== undefined,
+    );
+    if (
+      allFoundAfterPage &&
+      newestSeenMs > 0 &&
+      Number.isFinite(oldestPageCreatedMs) &&
+      newestSeenMs - oldestPageCreatedMs > RERUN_LOOKBACK_MS
+    ) {
+      break;
     }
 
     nextRunsUrl = parseNextLinkHeader(runsRes.linkHeader);
   }
 
-  return found;
+  return {
+    api: best.api?.headSha,
+    web: best.web?.headSha,
+    app: best.app?.headSha,
+    docs: best.docs?.headSha,
+    tasks: best.tasks?.headSha,
+  };
 }
 
 async function fetchNewerDeployRecords(options: {
@@ -899,8 +1032,6 @@ if (import.meta.main) {
       token,
       refName,
       currentRunNumber,
-      currentSha,
-      rootDir: ROOT,
     });
     const diffCache = new Map<
       string,
@@ -913,9 +1044,12 @@ if (import.meta.main) {
       service: DeployServiceName,
     ): ServiceBaselineInput => {
       const svcBase = serviceBaseShas[service];
-      if (svcBase === undefined) {
+      if (
+        svcBase === undefined ||
+        !isCommitAncestor(svcBase, currentSha, ROOT)
+      ) {
         return {
-          baseSha: undefined,
+          baseSha: svcBase,
           isBaseAncestorOfHead: false,
           affectedPackages: [],
           changedFiles: [],
