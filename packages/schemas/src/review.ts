@@ -175,6 +175,8 @@ export type LearningSetEnrolmentInput = z.infer<
 export const LearningListEnrolmentsInputSchema = z.strictObject({
   status: LearningEnrolmentStatusSchema.optional(),
   projectId: z.uuid().optional(),
+  highlightIds: z.array(z.uuid()).max(200).optional(),
+  noteIds: z.array(z.uuid()).max(200).optional(),
   limit: z.coerce.number().int().min(1).max(200).default(100),
 });
 export type LearningListEnrolmentsInput = z.infer<

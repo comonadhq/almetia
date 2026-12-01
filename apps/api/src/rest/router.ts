@@ -1,5 +1,6 @@
 import { TRPCError } from "@trpc/server";
 import { type Context, Hono } from "hono";
+import { z } from "zod";
 import { inspectDoorInventory, resolveDoorCaller } from "../api/registry";
 import type { PrincipalResolver } from "../auth/jwks";
 import type { SpaceDb } from "@almetia/db";
@@ -64,6 +65,25 @@ export function buildOpenApiDocument(
   };
 }
 
+function isArrayZodField(schema: unknown): boolean {
+  let current: unknown = schema;
+  for (let depth = 0; depth < 6; depth += 1) {
+    if (current instanceof z.ZodArray) {
+      return true;
+    }
+    if (
+      current instanceof z.ZodOptional ||
+      current instanceof z.ZodDefault ||
+      current instanceof z.ZodNullable
+    ) {
+      current = current.unwrap();
+      continue;
+    }
+    break;
+  }
+  return false;
+}
+
 export function createRestApp(
   router: AppRouter,
   spaceDb: SpaceDb,
@@ -96,7 +116,21 @@ export function createRestApp(
       let rawInput: unknown = undefined;
       if (door.rest.method === "GET" || door.rest.method === "DELETE") {
         const query = c.req.query();
-        rawInput = Object.keys(query).length > 0 ? query : {};
+        const parsedQuery: Record<string, unknown> = { ...query };
+        if (door.inputSchema instanceof z.ZodObject) {
+          const shape = door.inputSchema.shape as Record<string, z.ZodType>;
+          for (const [key, fieldSchema] of Object.entries(shape)) {
+            if (!Object.hasOwn(query, key) || !isArrayZodField(fieldSchema)) {
+              continue;
+            }
+            const values = c.req.queries(key) ?? [];
+            parsedQuery[key] = values
+              .flatMap((value) => value.split(","))
+              .map((value) => value.trim())
+              .filter((value) => value.length > 0);
+          }
+        }
+        rawInput = Object.keys(parsedQuery).length > 0 ? parsedQuery : {};
       } else {
         const rawText = await c.req.text();
         if (rawText.trim().length === 0) {

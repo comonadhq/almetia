@@ -1820,18 +1820,104 @@ export function listLearningEnrolments(
   input?: {
     readonly status?: LearningEnrolmentStatus | undefined;
     readonly projectId?: string | undefined;
+    readonly highlightIds?: readonly string[] | undefined;
+    readonly noteIds?: readonly string[] | undefined;
     readonly limit?: number | undefined;
   },
 ): Promise<LearningEnrolmentListResponse> {
   const payload: LearningListEnrolmentsInput = {
     ...(input?.status !== undefined ? { status: input.status } : {}),
     ...(input?.projectId !== undefined ? { projectId: input.projectId } : {}),
+    ...(input?.highlightIds !== undefined
+      ? { highlightIds: [...input.highlightIds] }
+      : {}),
+    ...(input?.noteIds !== undefined ? { noteIds: [...input.noteIds] } : {}),
     limit: input?.limit ?? 200,
   };
   return runTrpc(
     () => client.trpc.learning.listEnrolments.query(payload),
     LearningEnrolmentListResponseSchema,
   );
+}
+
+const LEARNING_ENROLMENT_SUBJECT_CHUNK_SIZE = 100;
+
+export async function listLearningEnrolmentsForSubjects(
+  client: AlmetiaApiClient,
+  input: {
+    readonly status?: LearningEnrolmentStatus | undefined;
+    readonly projectId?: string | undefined;
+    readonly highlightIds?: readonly string[] | undefined;
+    readonly noteIds?: readonly string[] | undefined;
+  },
+): Promise<LearningEnrolmentListResponse> {
+  const uniqueHighlightIds = Array.from(new Set(input.highlightIds ?? []));
+  const uniqueNoteIds = Array.from(new Set(input.noteIds ?? []));
+  if (uniqueHighlightIds.length === 0 && uniqueNoteIds.length === 0) {
+    return { enrolments: [] };
+  }
+
+  const chunks: {
+    readonly highlightIds?: readonly string[];
+    readonly noteIds?: readonly string[];
+  }[] = [];
+
+  for (
+    let i = 0;
+    i < uniqueHighlightIds.length;
+    i += LEARNING_ENROLMENT_SUBJECT_CHUNK_SIZE
+  ) {
+    chunks.push({
+      highlightIds: uniqueHighlightIds.slice(
+        i,
+        i + LEARNING_ENROLMENT_SUBJECT_CHUNK_SIZE,
+      ),
+    });
+  }
+  for (
+    let i = 0;
+    i < uniqueNoteIds.length;
+    i += LEARNING_ENROLMENT_SUBJECT_CHUNK_SIZE
+  ) {
+    const slice = uniqueNoteIds.slice(
+      i,
+      i + LEARNING_ENROLMENT_SUBJECT_CHUNK_SIZE,
+    );
+    const last = chunks[chunks.length - 1];
+    if (
+      last !== undefined &&
+      last.noteIds === undefined &&
+      (last.highlightIds?.length ?? 0) + slice.length <=
+        LEARNING_ENROLMENT_SUBJECT_CHUNK_SIZE
+    ) {
+      chunks[chunks.length - 1] = {
+        ...last,
+        noteIds: slice,
+      };
+    } else {
+      chunks.push({ noteIds: slice });
+    }
+  }
+
+  const responses = await Promise.all(
+    chunks.map((chunk) =>
+      listLearningEnrolments(client, {
+        ...(input.status !== undefined ? { status: input.status } : {}),
+        ...(input.projectId !== undefined
+          ? { projectId: input.projectId }
+          : {}),
+        ...(chunk.highlightIds !== undefined
+          ? { highlightIds: chunk.highlightIds }
+          : {}),
+        ...(chunk.noteIds !== undefined ? { noteIds: chunk.noteIds } : {}),
+        limit: 200,
+      }),
+    ),
+  );
+
+  return {
+    enrolments: responses.flatMap((res) => res.enrolments),
+  };
 }
 
 export function bulkPauseProjectLearning(

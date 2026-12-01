@@ -67,7 +67,7 @@ import {
   fetchTriageQueue,
   type HighlightItem,
   listHighlights,
-  listLearningEnrolments,
+  listLearningEnrolmentsForSubjects,
   listNotes,
   loadProjectDetail,
   type NoteItem,
@@ -957,12 +957,17 @@ export default function ProjectDetailPage() {
       setErrorMessage("");
       try {
         const client = createApiClient();
-        const [loaded, enrolmentsRes] = await Promise.all([
-          loadProjectDetail(client, targetId),
-          listLearningEnrolments(client, { projectId: targetId }).catch(() => ({
-            enrolments: [],
-          })),
-        ]);
+        const loaded = await loadProjectDetail(client, targetId);
+        if (!detailGuard.isCurrent(token, targetId)) {
+          return;
+        }
+        const enrolmentsRes = await listLearningEnrolmentsForSubjects(client, {
+          projectId: targetId,
+          highlightIds: loaded.highlights.map((hl) => hl.id),
+          noteIds: loaded.notes.map((note) => note.id),
+        }).catch(() => ({
+          enrolments: [],
+        }));
         if (detailGuard.isCurrent(token, targetId)) {
           setDetail(loaded);
           const nextStatuses = new Map<string, LearningEnrolmentStatus>();

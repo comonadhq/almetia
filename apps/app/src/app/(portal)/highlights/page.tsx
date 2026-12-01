@@ -49,7 +49,7 @@ import {
   createStandaloneHighlight,
   type HighlightItem,
   listHighlights,
-  listLearningEnrolments,
+  listLearningEnrolmentsForSubjects,
   listProjects,
   type ProjectSummary,
   setLearningEnrolment,
@@ -786,8 +786,27 @@ export default function HighlightsPage() {
             : {}),
           limit: 100,
         });
+        if (!requestGuard.isCurrent(token, viewKey)) {
+          return;
+        }
+        setLoadedHighlights({ view: viewKey, items: res.highlights });
+        const enrolmentsRes = await listLearningEnrolmentsForSubjects(client, {
+          status: "active",
+          highlightIds: res.highlights.map((hl) => hl.id),
+        }).catch(() => ({
+          enrolments: [],
+        }));
         if (requestGuard.isCurrent(token, viewKey)) {
-          setLoadedHighlights({ view: viewKey, items: res.highlights });
+          const activeIds = new Set<string>();
+          for (const enrolment of enrolmentsRes.enrolments) {
+            if (
+              enrolment.highlightId !== null &&
+              enrolment.status === "active"
+            ) {
+              activeIds.add(enrolment.highlightId);
+            }
+          }
+          setEnrolledHighlightIds(activeIds);
         }
       } catch (err) {
         if (requestGuard.isCurrent(token, viewKey)) {
@@ -817,27 +836,12 @@ export default function HighlightsPage() {
     async function loadActiveProjects() {
       try {
         const client = createApiClient();
-        const [projectsRes, enrolmentsRes] = await Promise.all([
-          listProjects(client, {
-            status: "active",
-            limit: 100,
-          }),
-          listLearningEnrolments(client, { status: "active" }).catch(() => ({
-            enrolments: [],
-          })),
-        ]);
+        const projectsRes = await listProjects(client, {
+          status: "active",
+          limit: 100,
+        });
         if (active) {
           setProjects(projectsRes.projects);
-          const activeIds = new Set<string>();
-          for (const enrolment of enrolmentsRes.enrolments) {
-            if (
-              enrolment.highlightId !== null &&
-              enrolment.status === "active"
-            ) {
-              activeIds.add(enrolment.highlightId);
-            }
-          }
-          setEnrolledHighlightIds(activeIds);
         }
       } catch {
         if (active) {

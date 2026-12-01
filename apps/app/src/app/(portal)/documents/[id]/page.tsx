@@ -42,7 +42,7 @@ import {
   type DocumentAssignedProject,
   type DocumentDetailResponse,
   getDocumentDetail,
-  listLearningEnrolments,
+  listLearningEnrolmentsForSubjects,
   listProjects,
   type ProjectSummary,
   removeProjectItems,
@@ -309,14 +309,18 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
     }
     try {
       const client = createApiClient();
-      const [data, enrolmentsRes] = await Promise.all([
-        getDocumentDetail(client, documentId),
-        listLearningEnrolments(client, { status: "active" }).catch(() => ({
-          enrolments: [],
-        })),
-      ]);
+      const data = await getDocumentDetail(client, documentId);
+      if (!requestGuard.isCurrent(token, documentId)) {
+        return;
+      }
+      setDetail(data);
+      const enrolmentsRes = await listLearningEnrolmentsForSubjects(client, {
+        status: "active",
+        highlightIds: data.highlights.map((hl) => hl.id),
+      }).catch(() => ({
+        enrolments: [],
+      }));
       if (requestGuard.isCurrent(token, documentId)) {
-        setDetail(data);
         const activeIds = new Set<string>();
         for (const enrolment of enrolmentsRes.enrolments) {
           if (enrolment.highlightId !== null && enrolment.status === "active") {

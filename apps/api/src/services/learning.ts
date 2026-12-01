@@ -667,12 +667,44 @@ export async function listLearningEnrolments(
       scope.subjectKeysByProject.get(input.projectId) ?? new Set<string>();
   }
 
+  const hasSubjectFilter =
+    input.highlightIds !== undefined || input.noteIds !== undefined;
+  const filterHighlightIds = input.highlightIds ?? [];
+  const filterNoteIds = input.noteIds ?? [];
+  if (
+    hasSubjectFilter &&
+    filterHighlightIds.length === 0 &&
+    filterNoteIds.length === 0
+  ) {
+    return {
+      kind: "ok",
+      value: {
+        enrolments: [],
+      },
+    };
+  }
+
   const conditions = [
     eq(learningEnrolments.spaceId, spaceId),
     isNull(learningEnrolments.deletedAt),
   ];
   if (input.status !== undefined) {
     conditions.push(eq(learningEnrolments.status, input.status));
+  }
+  if (filterHighlightIds.length > 0 && filterNoteIds.length > 0) {
+    const subjectCond = or(
+      inArray(learningEnrolments.highlightId, filterHighlightIds),
+      inArray(learningEnrolments.noteId, filterNoteIds),
+    );
+    if (subjectCond !== undefined) {
+      conditions.push(subjectCond);
+    }
+  } else if (filterHighlightIds.length > 0) {
+    conditions.push(
+      inArray(learningEnrolments.highlightId, filterHighlightIds),
+    );
+  } else if (filterNoteIds.length > 0) {
+    conditions.push(inArray(learningEnrolments.noteId, filterNoteIds));
   }
 
   const rows = await tx

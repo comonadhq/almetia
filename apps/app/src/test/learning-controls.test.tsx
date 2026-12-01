@@ -435,4 +435,244 @@ describe("B14 learning enrolment and Project pause controls [criterion:B14-CONTR
     ]);
     expect(tracker.urls.some((u) => u.includes("/v1/"))).toBe(false);
   });
+
+  test("scopes enrolment lookups to displayed subjects beyond a 200-enrolment Space cap", async () => {
+    const oldestHighlightId = "40000000-0000-4000-8000-000000000999";
+    const oldestNoteId = "50000000-0000-4000-8000-000000000999";
+    const fillerHighlights = Array.from({ length: 205 }, (_, idx) => {
+      const hex = String(idx + 1).padStart(12, "0");
+      return {
+        id: `40000000-0000-4000-8000-${hex}`,
+        documentId: null,
+        documentTitle: null,
+        text: `Filler highlight ${String(idx + 1)}`,
+        note: null,
+        color: null,
+        locationStart: null,
+        isFavorite: false,
+        membership: "explicit" as const,
+        createdAt: "2026-12-01T10:00:00.000Z",
+      };
+    });
+    const allEnrolments = [
+      ...fillerHighlights.map((hl, idx) =>
+        makeEnrolmentRow({
+          id: `60000000-0000-4000-8000-${String(idx + 1).padStart(12, "0")}`,
+          highlightId: hl.id,
+          status: "active",
+        }),
+      ),
+      makeEnrolmentRow({
+        id: "60000000-0000-4000-8000-000000000998",
+        highlightId: oldestHighlightId,
+        status: "active",
+      }),
+      makeEnrolmentRow({
+        id: "60000000-0000-4000-8000-000000000999",
+        noteId: oldestNoteId,
+        status: "active",
+      }),
+    ];
+
+    const listEnrolmentInputs: unknown[] = [];
+    const handleListEnrolments = (url: string, init?: RequestInit) => {
+      const input = readTrpcInput(url, init) as
+        | {
+            readonly highlightIds?: readonly string[];
+            readonly noteIds?: readonly string[];
+            readonly limit?: number;
+          }
+        | undefined;
+      listEnrolmentInputs.push(input);
+      const limit = input?.limit ?? 200;
+      const hasSubjectFilter =
+        input?.highlightIds !== undefined || input?.noteIds !== undefined;
+      const filtered = hasSubjectFilter
+        ? allEnrolments.filter(
+            (row) =>
+              (row.highlightId !== null &&
+                (input?.highlightIds ?? []).includes(row.highlightId)) ||
+              (row.noteId !== null &&
+                (input?.noteIds ?? []).includes(row.noteId)),
+          )
+        : allEnrolments;
+      return trpcOk({ enrolments: filtered.slice(0, limit) });
+    };
+
+    testNavigation.params = { id: DOC_ID };
+    testNavigation.pathname = `/documents/${DOC_ID}`;
+    installTrpcMock((url, init) => {
+      if (url.includes("/trpc/documents.get")) {
+        return trpcOk({
+          document: {
+            id: DOC_ID,
+            spaceId: SPACE_ID,
+            kind: "web",
+            title: "Older Book",
+            author: "Author",
+            canonicalUrl: "https://example.com/older-book",
+            readingStatus: "later",
+            brainStatus: "evergreen",
+            fetchStatus: "ready",
+            createdAt: "2026-12-01T08:00:00.000Z",
+            updatedAt: "2026-12-01T08:00:00.000Z",
+          },
+          snapshot: {
+            id: "70000000-0000-4000-8000-000000000009",
+            markdownContent: "Older enrolled passage.",
+            extractedWith: "readability",
+            capturedAt: "2026-12-01T08:00:00.000Z",
+          },
+          highlights: [
+            {
+              id: oldestHighlightId,
+              documentId: DOC_ID,
+              text: "Older enrolled passage.",
+              note: null,
+              color: null,
+              locationStart: null,
+              anchor: null,
+              isFavorite: false,
+              createdAt: "2026-12-01T08:00:00.000Z",
+            },
+          ],
+          projectIds: [],
+          projects: [],
+        });
+      }
+      if (url.includes("/trpc/learning.listEnrolments")) {
+        return handleListEnrolments(url, init);
+      }
+      if (url.includes("/trpc/projects.list")) {
+        return trpcOk({ projects: [] });
+      }
+      if (url.includes("/trpc/brain.relatedHighlights")) {
+        return trpcOk({ documentId: DOC_ID, related: [] });
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+
+    const { default: DocumentReaderPage } =
+      await import("../app/(portal)/documents/[id]/page");
+    const readerView = render(<DocumentReaderPage />);
+    const readerSwitch = await screen.findByRole("switch", {
+      name: "Enrol in learning",
+    });
+    await waitFor(() => {
+      expect(readerSwitch.getAttribute("aria-checked")).toBe("true");
+    });
+    readerView.unmount();
+
+    installTrpcMock((url, init) => {
+      if (url.includes("/trpc/projects.list")) {
+        return trpcOk({ projects: [] });
+      }
+      if (url.includes("/trpc/learning.listEnrolments")) {
+        return handleListEnrolments(url, init);
+      }
+      if (url.includes("/trpc/highlights.list")) {
+        return trpcOk({
+          highlights: [
+            {
+              id: oldestHighlightId,
+              documentId: null,
+              text: "Older enrolled standalone highlight.",
+              note: null,
+              color: null,
+              locationStart: null,
+              provenance: "verified",
+              attributedTo: null,
+              attributedWork: null,
+              attributedUrl: null,
+              attributedLocator: null,
+              convertedFromDocumentId: null,
+              anchor: null,
+              isFavorite: false,
+              createdAt: "2026-12-01T08:00:00.000Z",
+            },
+          ],
+        });
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+
+    const { default: HighlightsPage } =
+      await import("../app/(portal)/highlights/page");
+    const highlightsView = render(<HighlightsPage />);
+    const highlightsSwitch = await screen.findByRole("switch", {
+      name: "Enrol in learning",
+    });
+    await waitFor(() => {
+      expect(highlightsSwitch.getAttribute("aria-checked")).toBe("true");
+    });
+    highlightsView.unmount();
+
+    testNavigation.params = { id: PROJECT_ID };
+    testNavigation.pathname = `/projects/${PROJECT_ID}`;
+    installTrpcMock((url, init) => {
+      if (url.includes("/trpc/projects.get")) {
+        return trpcOk({
+          project: {
+            id: PROJECT_ID,
+            spaceId: SPACE_ID,
+            name: "Large Research Project",
+            descriptionMarkdown: "",
+            status: "active",
+            learningPaused: false,
+            documentCount: 0,
+            highlightCount: 206,
+            noteCount: 1,
+            syncSeq: 1,
+            syncXid: 1,
+            createdAt: "2026-12-01T08:00:00.000Z",
+            updatedAt: "2026-12-01T08:00:00.000Z",
+          },
+          documents: [],
+          highlights: [
+            ...fillerHighlights,
+            {
+              id: oldestHighlightId,
+              documentId: null,
+              documentTitle: null,
+              text: "206th highlight in project.",
+              note: null,
+              color: null,
+              locationStart: null,
+              isFavorite: false,
+              membership: "explicit",
+              createdAt: "2026-12-01T08:00:00.000Z",
+            },
+          ],
+          notes: [
+            {
+              id: oldestNoteId,
+              title: "Older Project Note",
+              slug: "older-project-note",
+              bodyMarkdown: "Notes body.",
+              updatedAt: "2026-12-01T08:00:00.000Z",
+            },
+          ],
+        });
+      }
+      if (url.includes("/trpc/learning.listEnrolments")) {
+        return handleListEnrolments(url, init);
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+
+    const { default: ProjectDetailPage } =
+      await import("../app/(portal)/projects/[id]/page");
+    render(<ProjectDetailPage />);
+
+    await screen.findByText("Older Project Note");
+    await waitFor(() => {
+      const switches = screen.getAllByRole("switch", {
+        name: "Enrol in learning",
+      });
+      expect(switches).toHaveLength(207);
+      expect(switches[205]?.getAttribute("aria-checked")).toBe("true");
+      expect(switches[206]?.getAttribute("aria-checked")).toBe("true");
+    });
+    expect(listEnrolmentInputs.length).toBeGreaterThanOrEqual(4);
+  });
 });
