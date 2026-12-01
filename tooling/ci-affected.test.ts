@@ -194,6 +194,27 @@ describe("tooling/ci-affected", () => {
     expect(tokensCssRes.ok).toBe(true);
     expect(tokensCssRes.dbFiles).toContain("tooling/ui-tokens.test.ts");
     expect(tokensCssRes.uiFiles).toEqual(graph.allUiFiles);
+
+    const apiServeRes = selectAffectedTests({
+      eventName: "pull_request",
+      changedFiles: ["apps/api/src/serve.ts"],
+      ...graph,
+      config,
+    });
+    expect(apiServeRes.ok).toBe(true);
+    expect(apiServeRes.dbFiles).toContain("apps/api/src/serve.test.ts");
+    expect(apiServeRes.dbFiles).toContain(
+      "tooling/e2e/pilot-m1/capture.test.ts",
+    );
+
+    const extBuildRes = selectAffectedTests({
+      eventName: "pull_request",
+      changedFiles: ["apps/extension/scripts/build.ts"],
+      ...graph,
+      config,
+    });
+    expect(extBuildRes.ok).toBe(true);
+    expect(extBuildRes.unitFiles).toContain("apps/extension/src/build.test.ts");
   });
 
   test("[control:ci-affected-guard] fails safe when a changed source file selects zero tests, allows docs-only changes, and documents local loop in AGENTS.md", () => {

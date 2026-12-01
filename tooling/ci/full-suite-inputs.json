@@ -104,6 +104,10 @@
     ]
   },
   "pathTestMap": {
+    "apps/api/src/serve.ts": [
+      "apps/api/src/serve.test.ts",
+      "tooling/e2e/pilot-m1/capture.test.ts"
+    ],
     "packages/ui/src/styles/tokens.css": ["tooling/ui-tokens.test.ts"],
     "apps/mobile/app.json": [
       "apps/mobile/plugins/with-almetia-share-extension.test.ts",
@@ -122,6 +126,8 @@
       "tooling/ui-controls.test.ts",
       "tooling/e2e/pilot-m2/portal.test.ts"
     ],
+    "apps/extension/scripts/**": ["apps/extension/src/build.test.ts"],
+    "apps/extension/src/**/*.ts": ["apps/extension/src/build.test.ts"],
     "apps/extension/src/**/*.{tsx,jsx,html}": [
       "apps/extension/src/build.test.ts",
       "tooling/ui-controls.test.ts",
