@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { readdirSync, readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { z } from "zod";
 import {
   buildTurboFilterArgs,
@@ -60,6 +60,38 @@ describe("tooling/ci-workflow", () => {
 
     const overlap = partition.unit.filter((pkg) => partition.db.includes(pkg));
     expect(overlap).toEqual([]);
+
+    const repoRoot = resolve(import.meta.dir, "..");
+    const dbRefInUnitTests: string[] = [];
+    for (const parent of ["apps", "packages"]) {
+      const parentPath = join(repoRoot, parent);
+      for (const entry of readdirSync(parentPath).sort()) {
+        const pkgDir = join(parentPath, entry);
+        let pkgName = "";
+        try {
+          const parsed = z
+            .object({ name: z.string() })
+            .parse(
+              JSON.parse(readFileSync(join(pkgDir, "package.json"), "utf8")),
+            );
+          pkgName = parsed.name;
+        } catch {
+          continue;
+        }
+        if (!partition.unit.includes(pkgName)) continue;
+        const glob = new Bun.Glob("**/*.test.{ts,tsx}");
+        for (const rel of glob.scanSync({ cwd: pkgDir })) {
+          const text = readFileSync(join(pkgDir, rel), "utf8");
+          if (
+            text.includes("bootSpaceDb") ||
+            text.includes("ALMETIA_TEST_DATABASE_URL")
+          ) {
+            dbRefInUnitTests.push(`${parent}/${entry}/${rel}`);
+          }
+        }
+      }
+    }
+    expect(dbRefInUnitTests).toEqual([]);
     expect(buildTurboFilterArgs(["@almetia/api", "@almetia/db"])).toEqual([
       "--filter=@almetia/api",
       "--filter=@almetia/db",
