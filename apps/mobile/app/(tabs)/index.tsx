@@ -9,6 +9,10 @@ import {
   View,
 } from "react-native";
 import { FailedSyncBanner } from "@/components/FailedSyncBanner";
+import {
+  describeDownloadState,
+  GEIST_MOBILE_PALETTES,
+} from "@/components/reader/geist-theme";
 import { useMobileAuth } from "@/lib/auth/auth-context";
 import {
   discardFailedOutboxEntry,
@@ -19,6 +23,7 @@ import { getMobileSpaceStore } from "@/lib/local-db";
 import {
   type LibraryDocumentRow,
   readVerifiedLibraryView,
+  readVerifiedSnapshotCacheAutoPause,
   refreshLibraryView,
   resolveAuthorizedMobileSpaceId,
   subscribeMobileSpaceView,
@@ -27,6 +32,8 @@ import {
   confirmPendingSpaceSwitchChanges,
   syncActiveMobileSpace,
 } from "@/lib/sync-active-space";
+
+const LIGHT_GEIST = GEIST_MOBILE_PALETTES.light;
 
 export default function LibraryScreen() {
   const { session, userEmail } = useMobileAuth();
@@ -38,6 +45,7 @@ export default function LibraryScreen() {
   const [failedItems, setFailedItems] = useState<readonly FailedOutboxEntry[]>(
     [],
   );
+  const [autoCachePaused, setAutoCachePaused] = useState(false);
   const [busyOutboxId, setBusyOutboxId] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
@@ -50,6 +58,12 @@ export default function LibraryScreen() {
     });
     setDocs(view.docs);
     setFailedItems(view.failedItems);
+    setAutoCachePaused(
+      readVerifiedSnapshotCacheAutoPause({
+        sessionUserId: sessionUserIdRef.current,
+        getStore: getMobileSpaceStore,
+      }),
+    );
   }, []);
 
   const handleRefresh = useCallback(async () => {
@@ -57,6 +71,7 @@ export default function LibraryScreen() {
     if (activeUserId === null) {
       setDocs([]);
       setFailedItems([]);
+      setAutoCachePaused(false);
       setSyncError(null);
       return;
     }
@@ -76,10 +91,17 @@ export default function LibraryScreen() {
       if (sessionUserIdRef.current !== activeUserId) {
         setDocs([]);
         setFailedItems([]);
+        setAutoCachePaused(false);
         return;
       }
       setDocs(outcome.docs);
       setFailedItems(outcome.failedItems);
+      setAutoCachePaused(
+        readVerifiedSnapshotCacheAutoPause({
+          sessionUserId: activeUserId,
+          getStore: getMobileSpaceStore,
+        }),
+      );
       setSyncError(outcome.syncError);
     } finally {
       setRefreshing(false);
@@ -111,10 +133,17 @@ export default function LibraryScreen() {
           if (sessionUserIdRef.current !== activeUserId) {
             setDocs([]);
             setFailedItems([]);
+            setAutoCachePaused(false);
             return;
           }
           setDocs(outcome.docs);
           setFailedItems(outcome.failedItems);
+          setAutoCachePaused(
+            readVerifiedSnapshotCacheAutoPause({
+              sessionUserId: activeUserId,
+              getStore: getMobileSpaceStore,
+            }),
+          );
           setSyncError(outcome.syncError);
         },
       });
@@ -143,6 +172,7 @@ export default function LibraryScreen() {
     if (spaceId === null) {
       setDocs([]);
       setFailedItems([]);
+      setAutoCachePaused(false);
       return;
     }
     setFailedItems(discardFailedOutboxEntry(store, id, spaceId));
@@ -163,6 +193,12 @@ export default function LibraryScreen() {
     });
     setDocs(view.docs);
     setFailedItems(view.failedItems);
+    setAutoCachePaused(
+      readVerifiedSnapshotCacheAutoPause({
+        sessionUserId,
+        getStore: getMobileSpaceStore,
+      }),
+    );
     setSyncError(null);
     if (sessionUserId !== null) {
       void handleRefresh();
@@ -172,6 +208,14 @@ export default function LibraryScreen() {
   return (
     <View style={styles.container}>
       {syncError ? <Text style={styles.errorBanner}>{syncError}</Text> : null}
+      {autoCachePaused ? (
+        <View style={styles.pauseBanner}>
+          <Text style={styles.pauseBannerText}>
+            Auto-downloads paused: unread offline articles reached the 500 MB
+            limit.
+          </Text>
+        </View>
+      ) : null}
       <FlatList
         data={docs}
         keyExtractor={(item) => item.id}
@@ -198,24 +242,51 @@ export default function LibraryScreen() {
               : "Sign in to sync your Space, or share a link from Safari to queue offline."}
           </Text>
         }
-        renderItem={({ item }) => (
-          <Link href={`/document/${item.id}`} asChild>
-            <Pressable style={styles.card}>
-              <Text style={styles.title}>{item.title}</Text>
-              <Text style={styles.meta}>
-                {item.reading_status} · {item.brain_status}
-                {item.author ? ` · ${item.author}` : ""}
-              </Text>
-            </Pressable>
-          </Link>
-        )}
+        renderItem={({ item }) => {
+          const downloadBadge = describeDownloadState(item.download_state);
+          const pct = Math.round(item.reading_progress * 100);
+          return (
+            <Link href={`/document/${item.id}`} asChild>
+              <Pressable style={styles.card}>
+                <View style={styles.cardTopRow}>
+                  <Text style={styles.title} numberOfLines={2}>
+                    {item.title}
+                  </Text>
+                  <View
+                    style={[
+                      styles.downloadBadge,
+                      {
+                        backgroundColor: downloadBadge.backgroundColor,
+                        borderColor: downloadBadge.borderColor,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.downloadBadgeText,
+                        { color: downloadBadge.textColor },
+                      ]}
+                    >
+                      {downloadBadge.label}
+                    </Text>
+                  </View>
+                </View>
+                <Text style={styles.meta}>
+                  {item.reading_status} · {item.brain_status}
+                  {pct > 0 ? ` · ${String(pct)}%` : ""}
+                  {item.author ? ` · ${item.author}` : ""}
+                </Text>
+              </Pressable>
+            </Link>
+          );
+        }}
       />
     </View>
   );
 }
 
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: "#faf8f4" },
+  container: { flex: 1, backgroundColor: LIGHT_GEIST.surface },
   errorBanner: {
     backgroundColor: "#fee2e2",
     color: "#991b1b",
@@ -223,20 +294,54 @@ const styles = StyleSheet.create({
     paddingVertical: 8,
     fontSize: 13,
   },
-  list: { padding: 16, gap: 12 },
+  pauseBanner: {
+    backgroundColor: "#fff4e0",
+    borderBottomWidth: 1,
+    borderBottomColor: "#f5d7a3",
+    paddingHorizontal: 16,
+    paddingVertical: 8,
+  },
+  pauseBannerText: {
+    color: "#8f4a00",
+    fontSize: 12,
+    fontWeight: "500",
+  },
+  list: { padding: 16, gap: 10 },
   card: {
-    backgroundColor: "#ffffff",
+    backgroundColor: LIGHT_GEIST.background,
     borderRadius: 12,
     borderWidth: 1,
-    borderColor: "#e4ded2",
+    borderColor: LIGHT_GEIST.border,
     padding: 14,
+    gap: 6,
   },
-  title: { fontSize: 16, fontWeight: "600", color: "#1a1c1e" },
-  meta: { marginTop: 4, fontSize: 12, color: "#5f6368" },
+  cardTopRow: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    justifyContent: "space-between",
+    gap: 10,
+  },
+  title: {
+    flex: 1,
+    fontSize: 15,
+    fontWeight: "600",
+    color: LIGHT_GEIST.text,
+  },
+  downloadBadge: {
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: 6,
+    borderWidth: 1,
+  },
+  downloadBadgeText: {
+    fontSize: 11,
+    fontWeight: "600",
+  },
+  meta: { fontSize: 12, color: LIGHT_GEIST.textMuted },
   empty: {
     marginTop: 40,
     textAlign: "center",
     fontSize: 14,
-    color: "#5f6368",
+    color: LIGHT_GEIST.textMuted,
   },
 });

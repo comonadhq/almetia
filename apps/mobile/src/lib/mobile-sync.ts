@@ -1,14 +1,19 @@
-import type {
-  BrainState,
-  HighlightAnchor,
-  ItemSubject,
-  ProjectStatus,
-  ReviewRating,
-  SyncPushOpInput,
-  TriageState,
+import {
+  type BrainState,
+  type HighlightAnchor,
+  HighlightAnchorSchema,
+  type ItemSubject,
+  type ProjectStatus,
+  type Result,
+  type ReviewRating,
+  type SyncPushOpInput,
+  type TriageState,
 } from "@almetia/schemas";
 import {
+  createClientOpId,
+  type DocumentDownloadState,
   flushOutbox as flushSyncOutbox,
+  type LocalSnapshotRow,
   type LocalSpaceStore,
   type OutboxReport,
   pullSpacePages,
@@ -21,6 +26,11 @@ import {
 } from "@almetia/sqlite-sync";
 import { z } from "zod";
 import { performMobileSpaceSwitch } from "./auth/sign-out";
+import {
+  mapNativeSelection,
+  type NativeSelectionError,
+  type NativeSelectionEvent,
+} from "./reader-anchors";
 import {
   getActiveMobileSyncEpoch,
   getMobileSyncEpoch,
@@ -62,6 +72,24 @@ export {
 
 const SpaceMeResponseSchema = z.object({
   id: z.string().min(1),
+});
+
+const DocumentDetailSnapshotResponseSchema = z.object({
+  document: z.object({
+    id: z.string().min(1),
+    spaceId: z.string().min(1),
+  }),
+  snapshot: z
+    .object({
+      id: z.string().min(1),
+      markdownContent: z.string(),
+      contentHash: z.string().min(1),
+      extractedWith: z.string().min(1),
+      syncSeq: z.number().int().nonnegative(),
+      syncXid: z.number().int().nonnegative().default(0),
+      capturedAt: z.string().min(1),
+    })
+    .nullable(),
 });
 
 const EMPTY_SYNC_STATS: SyncCursorState = {
@@ -451,6 +479,407 @@ export function isTrustedOfflineCache(
     return false;
   }
   return store.getVerifiedUserId() === sessionUserId;
+}
+
+export type QueueAnchoredHighlightError =
+  NativeSelectionError | "unauthorized_space";
+
+export interface QueuedAnchoredHighlight {
+  readonly outboxId: string;
+  readonly anchor: HighlightAnchor;
+  readonly spaceId: string;
+}
+
+export interface QueueAnchoredHighlightInput {
+  readonly id?: string | undefined;
+  readonly documentId: string;
+  readonly selection: NativeSelectionEvent | HighlightAnchor;
+  readonly note?: string | undefined;
+  readonly color?: string | undefined;
+  readonly sessionUserId?: string | null | undefined;
+  readonly spaceId?: string | undefined;
+  readonly syncEpoch?: number | undefined;
+  readonly authorizeSpace?: (() => string | null) | undefined;
+}
+
+function resolveAuthorizedWriterSpaceId(
+  store: LocalSpaceStore,
+  params: {
+    readonly sessionUserId?: string | null | undefined;
+    readonly spaceId?: string | undefined;
+    readonly syncEpoch?: number | undefined;
+    readonly authorizeSpace?: (() => string | null) | undefined;
+  },
+): string | null {
+  if (
+    params.syncEpoch !== undefined &&
+    isMobileSyncInvalidated(params.syncEpoch)
+  ) {
+    return null;
+  }
+  if (params.authorizeSpace !== undefined) {
+    const authorized = params.authorizeSpace();
+    if (authorized === null || authorized.length === 0) {
+      return null;
+    }
+    if (params.spaceId !== undefined && params.spaceId !== authorized) {
+      return null;
+    }
+    return authorized;
+  }
+  if (params.sessionUserId !== undefined) {
+    if (!isTrustedOfflineCache(store, params.sessionUserId)) {
+      return null;
+    }
+    const activeSpaceId = store.getActiveSpaceId();
+    if (activeSpaceId === null || activeSpaceId.length === 0) {
+      return null;
+    }
+    if (params.spaceId !== undefined && params.spaceId !== activeSpaceId) {
+      return null;
+    }
+    return activeSpaceId;
+  }
+  return params.spaceId ?? store.getActiveSpaceId() ?? "";
+}
+
+function isNativeSelectionEvent(
+  value: NativeSelectionEvent | HighlightAnchor,
+): value is NativeSelectionEvent {
+  return "plainText" in value;
+}
+
+export function queueAnchoredHighlight(
+  store: LocalSpaceStore,
+  input: QueueAnchoredHighlightInput,
+): Result<QueuedAnchoredHighlight, QueueAnchoredHighlightError> {
+  const spaceId = resolveAuthorizedWriterSpaceId(store, input);
+  if (spaceId === null) {
+    return { ok: false, error: "unauthorized_space" };
+  }
+
+  let anchor: HighlightAnchor;
+  if (isNativeSelectionEvent(input.selection)) {
+    const mapped = mapNativeSelection(input.selection);
+    if (!mapped.ok) {
+      return mapped;
+    }
+    anchor = mapped.value;
+  } else {
+    const parsed = HighlightAnchorSchema.safeParse(input.selection);
+    if (!parsed.success) {
+      return { ok: false, error: "invalid_range" };
+    }
+    anchor = parsed.data;
+  }
+
+  const outboxId = input.id ?? createClientOpId();
+  queueOfflineHighlight(store, {
+    id: outboxId,
+    documentId: input.documentId,
+    text: anchor.exact,
+    ...(input.note !== undefined ? { note: input.note } : {}),
+    ...(input.color !== undefined ? { color: input.color } : {}),
+    locationStart: String(anchor.startOffset),
+    locationEnd: String(anchor.endOffset),
+    anchor,
+    ...(spaceId.length > 0 ? { spaceId } : {}),
+  });
+
+  return {
+    ok: true,
+    value: {
+      outboxId,
+      anchor,
+      spaceId,
+    },
+  };
+}
+
+export interface QueueReadingProgressInput {
+  readonly id?: string | undefined;
+  readonly documentId: string;
+  readonly readingProgress: number;
+  readonly baseUpdatedAt?: string | undefined;
+  readonly baseSyncSeq?: number | undefined;
+  readonly sessionUserId?: string | null | undefined;
+  readonly spaceId?: string | undefined;
+  readonly syncEpoch?: number | undefined;
+  readonly authorizeSpace?: (() => string | null) | undefined;
+}
+
+export interface QueuedReadingProgress {
+  readonly outboxId: string;
+  readonly readingProgress: number;
+  readonly spaceId: string;
+}
+
+export function queueReadingProgress(
+  store: LocalSpaceStore,
+  input: QueueReadingProgressInput,
+): Result<QueuedReadingProgress, "unauthorized_space" | "invalid_progress"> {
+  if (!Number.isFinite(input.readingProgress)) {
+    return { ok: false, error: "invalid_progress" };
+  }
+  const spaceId = resolveAuthorizedWriterSpaceId(store, input);
+  if (spaceId === null) {
+    return { ok: false, error: "unauthorized_space" };
+  }
+  const clamped = Math.max(0, Math.min(1, input.readingProgress));
+  const localDoc = store.getDocumentById(input.documentId);
+  const baseSyncSeq = input.baseSyncSeq ?? localDoc?.sync_seq;
+  const baseUpdatedAt = input.baseUpdatedAt ?? localDoc?.updated_at;
+  const outboxId = input.id ?? createClientOpId();
+
+  queueOfflineDocumentProgress(store, {
+    id: outboxId,
+    documentId: input.documentId,
+    readingProgress: clamped,
+    ...(baseUpdatedAt !== undefined ? { baseUpdatedAt } : {}),
+    ...(baseSyncSeq !== undefined ? { baseSyncSeq } : {}),
+    ...(spaceId.length > 0 ? { spaceId } : {}),
+  });
+
+  return {
+    ok: true,
+    value: {
+      outboxId,
+      readingProgress: clamped,
+      spaceId,
+    },
+  };
+}
+
+export type DocumentSnapshotState =
+  | {
+      readonly kind: "cached";
+      readonly snapshot: LocalSnapshotRow;
+      readonly downloadState: "downloaded";
+    }
+  | {
+      readonly kind: "fetched";
+      readonly snapshot: LocalSnapshotRow;
+      readonly downloadState: "downloaded";
+    }
+  | {
+      readonly kind: "auth_required";
+      readonly downloadState: DocumentDownloadState;
+    }
+  | { readonly kind: "unauthorized" }
+  | { readonly kind: "cancelled" }
+  | { readonly kind: "not_found" }
+  | {
+      readonly kind: "unavailable";
+      readonly downloadState: DocumentDownloadState;
+    };
+
+export type EnsureDocumentSnapshotOptions = MobileSyncStoreSource & {
+  readonly documentId: string;
+  readonly apiBaseUrl: string;
+  readonly authToken: string;
+  readonly sessionUserId: string | null;
+  readonly getCurrentSessionUserId?: () =>
+    Promise<string | null> | string | null;
+  readonly authorizeSpace?: () => string | null;
+  readonly spaceId?: string;
+  readonly syncEpoch?: number;
+  readonly signal?: AbortSignal;
+  readonly fetchFn?: SyncFetch;
+  readonly nowIso?: string;
+};
+
+function mergeAbortSignals(
+  primary: AbortSignal,
+  secondary?: AbortSignal,
+): { readonly signal: AbortSignal; readonly cleanup: () => void } {
+  if (secondary === undefined) {
+    return { signal: primary, cleanup: () => {} };
+  }
+  const controller = new AbortController();
+  const onAbort = () => {
+    if (!controller.signal.aborted) {
+      controller.abort();
+    }
+  };
+  if (primary.aborted || secondary.aborted) {
+    controller.abort();
+    return { signal: controller.signal, cleanup: () => {} };
+  }
+  primary.addEventListener("abort", onAbort, { once: true });
+  secondary.addEventListener("abort", onAbort, { once: true });
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      primary.removeEventListener("abort", onAbort);
+      secondary.removeEventListener("abort", onAbort);
+    },
+  };
+}
+
+export async function ensureDocumentSnapshot(
+  options: EnsureDocumentSnapshotOptions,
+): Promise<DocumentSnapshotState> {
+  const startEpoch = options.syncEpoch ?? getMobileSyncEpoch();
+  if (options.signal?.aborted || isMobileSyncInvalidated(startEpoch)) {
+    return { kind: "cancelled" };
+  }
+  const store = resolveOptionsStore(options);
+  const authorizedSpaceId = resolveAuthorizedWriterSpaceId(store, {
+    sessionUserId: options.sessionUserId,
+    spaceId: options.spaceId,
+    syncEpoch: startEpoch,
+    authorizeSpace: options.authorizeSpace,
+  });
+  if (authorizedSpaceId === null || authorizedSpaceId.length === 0) {
+    return { kind: "unauthorized" };
+  }
+
+  const nowIso = options.nowIso ?? new Date().toISOString();
+  const cached = store.getLatestSnapshot(options.documentId);
+  if (cached !== null) {
+    store.touchDocumentSnapshot(options.documentId, nowIso);
+    const refreshed = store.getLatestSnapshot(options.documentId) ?? cached;
+    return {
+      kind: "cached",
+      snapshot: refreshed,
+      downloadState: "downloaded",
+    };
+  }
+
+  const downloadState = store.getDocumentDownloadState(options.documentId);
+  if (options.authToken.trim().length === 0) {
+    return { kind: "auth_required", downloadState };
+  }
+
+  const fetchFn: SyncFetch =
+    options.fetchFn ?? ((url, init) => fetch(url, init));
+  const base = options.apiBaseUrl.replace(/\/$/, "");
+  const url = `${base}/v1/documents/detail?documentId=${encodeURIComponent(options.documentId)}`;
+
+  try {
+    return await runWithMobileSyncAbort(startEpoch, async (lifecycleSignal) => {
+      const merged = mergeAbortSignals(lifecycleSignal, options.signal);
+      try {
+        if (
+          merged.signal.aborted ||
+          isMobileSyncSignalInvalidated(lifecycleSignal, startEpoch)
+        ) {
+          return { kind: "cancelled" };
+        }
+        const resp = await raceMobileSyncWithAbort(
+          fetchFn(url, {
+            headers: {
+              authorization: `Bearer ${options.authToken}`,
+            },
+            signal: merged.signal,
+          }),
+          merged.signal,
+        );
+        if (
+          merged.signal.aborted ||
+          isMobileSyncSignalInvalidated(lifecycleSignal, startEpoch)
+        ) {
+          return { kind: "cancelled" };
+        }
+        if (resp.status === 401 || resp.status === 403) {
+          return { kind: "auth_required", downloadState };
+        }
+        if (resp.status === 404) {
+          return { kind: "not_found" };
+        }
+        if (!resp.ok) {
+          throw new Error(
+            `Document snapshot fetch failed with HTTP ${resp.status}`,
+          );
+        }
+        const rawBody: unknown = await raceMobileSyncWithAbort(
+          resp.json(),
+          merged.signal,
+        );
+        if (
+          merged.signal.aborted ||
+          isMobileSyncSignalInvalidated(lifecycleSignal, startEpoch)
+        ) {
+          return { kind: "cancelled" };
+        }
+        const parsed = DocumentDetailSnapshotResponseSchema.parse(rawBody);
+        if (
+          parsed.document.id !== options.documentId ||
+          parsed.document.spaceId !== authorizedSpaceId
+        ) {
+          return { kind: "unauthorized" };
+        }
+        if (parsed.snapshot === null) {
+          return { kind: "unavailable", downloadState };
+        }
+
+        if (options.getCurrentSessionUserId !== undefined) {
+          const currentUserId = await raceMobileSyncWithAbort(
+            Promise.resolve(options.getCurrentSessionUserId()),
+            merged.signal,
+          );
+          if (currentUserId !== options.sessionUserId) {
+            return { kind: "cancelled" };
+          }
+        }
+        if (
+          merged.signal.aborted ||
+          isMobileSyncSignalInvalidated(lifecycleSignal, startEpoch)
+        ) {
+          return { kind: "cancelled" };
+        }
+        const postFetchStore = resolveOptionsStore(options);
+        const postFetchSpaceId = resolveAuthorizedWriterSpaceId(
+          postFetchStore,
+          {
+            sessionUserId: options.sessionUserId,
+            spaceId: authorizedSpaceId,
+            syncEpoch: startEpoch,
+            authorizeSpace: options.authorizeSpace,
+          },
+        );
+        if (postFetchSpaceId !== authorizedSpaceId) {
+          return { kind: "cancelled" };
+        }
+
+        postFetchStore.upsertDocumentSnapshot(
+          {
+            id: parsed.snapshot.id,
+            spaceId: parsed.document.spaceId,
+            documentId: parsed.document.id,
+            markdownContent: parsed.snapshot.markdownContent,
+            extractedWith: parsed.snapshot.extractedWith,
+            contentHash: parsed.snapshot.contentHash,
+            syncSeq: parsed.snapshot.syncSeq,
+            syncXid: parsed.snapshot.syncXid,
+            capturedAt: parsed.snapshot.capturedAt,
+            deletedAt: null,
+          },
+          { nowIso, pinDocument: true },
+        );
+        const persisted = postFetchStore.getLatestSnapshot(options.documentId);
+        if (persisted === null) {
+          return { kind: "unavailable", downloadState };
+        }
+        return {
+          kind: "fetched",
+          snapshot: persisted,
+          downloadState: "downloaded",
+        };
+      } finally {
+        merged.cleanup();
+      }
+    });
+  } catch (error) {
+    if (
+      error instanceof MobileSyncAbortedError ||
+      options.signal?.aborted === true ||
+      isMobileSyncInvalidated(startEpoch)
+    ) {
+      return { kind: "cancelled" };
+    }
+    throw error;
+  }
 }
 
 function assertSyncValid(epoch: number, signal: AbortSignal): void {

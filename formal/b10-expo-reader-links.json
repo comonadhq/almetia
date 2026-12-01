@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "specs": ["formal/b10-expo-reader-contract.md"],
+  "tests": ["tooling/e2e/pilot-m3/mobile-reader.test.ts"],
+  "links": [
+    {
+      "criterion": "B10-SPIKE-1",
+      "controls": ["mobile-selection-spike"]
+    },
+    {
+      "criterion": "B10-ANCHOR-1",
+      "controls": ["mobile-web-anchor-parity"]
+    },
+    {
+      "criterion": "B10-EVICT-1",
+      "controls": ["sqlite-lru-500mb"]
+    },
+    {
+      "criterion": "B10-DOWNLOAD-1",
+      "controls": ["mobile-refetch-evicted"]
+    }
+  ],
+  "exemptions": []
+}
