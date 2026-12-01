@@ -887,5 +887,73 @@ describe("apps/api sync.push and 8-table sync.pull service (B11/S1)", () => {
     );
     expect(batch3.results[0]?.replayed).toBe(true);
     expect(batch3.results[1]?.status).toBe("conflict");
+
+    const [doc3] = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      (tx) =>
+        tx
+          .insert(documents)
+          .values({
+            spaceId,
+            kind: "web",
+            title: `Intra-Batch Duplicate Replay ${uniq}`,
+            canonicalUrl: `https://example.com/dup-replay-${uniq}`,
+            readingStatus: "inbox",
+            brainStatus: "none",
+            fetchStatus: "ready",
+          })
+          .returning({ id: documents.id, syncSeq: documents.syncSeq }),
+    );
+    if (doc3 === undefined) throw new Error("Expected third test Document");
+
+    const dupOpA = {
+      clientOpId: `dup-a-${uniq}`,
+      kind: "document.update_progress" as const,
+      documentId: doc3.id,
+      readingProgress: 0.25,
+      baseSyncSeq: doc3.syncSeq,
+    };
+    const dupBatch = await pushSpaceOps(
+      spaceDb,
+      fullPrincipal,
+      transport,
+      SyncPushInputSchema.parse({
+        ops: [
+          dupOpA,
+          {
+            clientOpId: `dup-b-${uniq}`,
+            kind: "document.update_progress",
+            documentId: doc3.id,
+            readingProgress: 0.55,
+            baseSyncSeq: doc3.syncSeq,
+          },
+          dupOpA,
+          {
+            clientOpId: `dup-c-${uniq}`,
+            kind: "document.triage",
+            documentId: doc3.id,
+            readingStatus: "later",
+            baseSyncSeq: doc3.syncSeq,
+          },
+        ],
+      }),
+    );
+    expect(dupBatch.results.map((r) => r.status)).toEqual([
+      "applied",
+      "applied",
+      "applied",
+      "applied",
+    ]);
+    expect(dupBatch.results[2]?.replayed).toBe(true);
+    const [finalDoc3] = await spaceDb.db
+      .select({
+        readingProgress: documents.readingProgress,
+        readingStatus: documents.readingStatus,
+      })
+      .from(documents)
+      .where(eq(documents.id, doc3.id));
+    expect(finalDoc3?.readingProgress).toBeCloseTo(0.55, 5);
+    expect(finalDoc3?.readingStatus).toBe("later");
   });
 });

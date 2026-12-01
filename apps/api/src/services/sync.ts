@@ -245,6 +245,14 @@ function recordReplayedEntityRevision(
   const parsedBaseMs =
     baseUpdatedAt !== undefined ? Date.parse(baseUpdatedAt) : Number.NaN;
   const existing = map.get(key);
+  if (
+    existing !== undefined &&
+    (parsedServer.data.syncSeq < existing.latestSyncSeq ||
+      (parsedServer.data.syncSeq === existing.latestSyncSeq &&
+        latestUpdatedAtMs <= existing.latestUpdatedAtMs))
+  ) {
+    return;
+  }
   map.set(key, {
     preBatchSyncSeq:
       existing?.preBatchSyncSeq ?? baseSyncSeq ?? parsedServer.data.syncSeq,
