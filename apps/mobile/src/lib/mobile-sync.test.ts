@@ -410,4 +410,228 @@ describe("@almetia/mobile typed sync.push outbox helpers", () => {
 
     store.close();
   });
+
+  test("excludes in-flight progress writes from coalescing and rebases edits queued mid-flush", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceId("space-1");
+
+    queueOfflineDocumentProgress(store, {
+      id: "prog-inflight",
+      documentId: DOC_ID,
+      readingProgress: 0.3,
+      baseSyncSeq: 5,
+      baseUpdatedAt: "2026-11-30T14:00:00.000Z",
+      spaceId: "space-1",
+    });
+
+    let markPushInFlight: () => void = () => undefined;
+    const pushInFlight = new Promise<void>((resolve) => {
+      markPushInFlight = resolve;
+    });
+    let releasePushResponse: () => void = () => undefined;
+    const pushCanFinish = new Promise<void>((resolve) => {
+      releasePushResponse = resolve;
+    });
+
+    let serverSeq = 5;
+    let serverUpdatedAt = "2026-11-30T14:00:00.000Z";
+    let serverProgress = 0;
+    let serverReadingStatus = "inbox";
+
+    const firstFlushPromise = flushOutbox({
+      store,
+      spaceId: "space-1",
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-1",
+      nowIso: "2026-11-30T14:05:00.000Z",
+      fetchFn: async (url, init) => {
+        if (url.endsWith("/v1/space/me")) {
+          return new Response(JSON.stringify({ id: "space-1" }), {
+            status: 200,
+          });
+        }
+        const parsed = SyncPushInputSchema.parse(
+          JSON.parse(typeof init?.body === "string" ? init.body : "{}"),
+        );
+        markPushInFlight();
+        await pushCanFinish;
+        const results = parsed.ops.map((op) => {
+          if (op.kind === "document.update_progress") {
+            if (op.baseSyncSeq !== undefined && serverSeq > op.baseSyncSeq) {
+              return {
+                clientOpId: op.clientOpId,
+                kind: op.kind,
+                status: "conflict" as const,
+                replayed: false,
+                reason: "stale_base",
+                message: "Stale base",
+              };
+            }
+            serverSeq += 1;
+            serverUpdatedAt = "2026-11-30T14:05:00.000Z";
+            serverProgress = op.readingProgress;
+            return {
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "applied" as const,
+              replayed: false,
+              entityId: DOC_ID,
+              serverRecord: {
+                id: DOC_ID,
+                syncSeq: serverSeq,
+                updatedAt: serverUpdatedAt,
+              },
+            };
+          }
+          return {
+            clientOpId: op.clientOpId,
+            kind: op.kind,
+            status: "applied" as const,
+            replayed: false,
+          };
+        });
+        return new Response(
+          JSON.stringify({ results, serverTime: serverUpdatedAt }),
+          { status: 200 },
+        );
+      },
+    });
+
+    await pushInFlight;
+
+    queueOfflineDocumentProgress(store, {
+      id: "prog-mid-1",
+      documentId: DOC_ID,
+      readingProgress: 0.6,
+      baseSyncSeq: 5,
+      baseUpdatedAt: "2026-11-30T14:00:00.000Z",
+      spaceId: "space-1",
+    });
+    queueOfflineDocumentProgress(store, {
+      id: "prog-mid-2",
+      documentId: DOC_ID,
+      readingProgress: 0.85,
+      baseSyncSeq: 5,
+      baseUpdatedAt: "2026-11-30T14:00:00.000Z",
+      spaceId: "space-1",
+    });
+    queueOfflineDocumentTriage(store, {
+      id: "triage-mid",
+      documentId: DOC_ID,
+      readingStatus: "later",
+      baseSyncSeq: 5,
+      baseUpdatedAt: "2026-11-30T14:00:00.000Z",
+      spaceId: "space-1",
+    });
+
+    expect(
+      store
+        .listOutbox({ spaceId: "space-1", status: "queued" })
+        .map((item) => item.id),
+    ).toEqual(["prog-inflight", "prog-mid-2", "triage-mid"]);
+
+    releasePushResponse();
+    const firstReport = await firstFlushPromise;
+    expect(firstReport).toEqual({
+      flushedCount: 1,
+      failedCount: 0,
+      queuedCount: 0,
+      requiresSignIn: false,
+    });
+    expect(serverProgress).toBe(0.3);
+
+    const secondBatches: ReturnType<typeof SyncPushInputSchema.parse>[] = [];
+    const secondReport = await flushOutbox({
+      store,
+      spaceId: "space-1",
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-1",
+      nowIso: "2026-11-30T14:06:00.000Z",
+      fetchFn: async (url, init) => {
+        if (url.endsWith("/v1/space/me")) {
+          return new Response(JSON.stringify({ id: "space-1" }), {
+            status: 200,
+          });
+        }
+        const parsed = SyncPushInputSchema.parse(
+          JSON.parse(typeof init?.body === "string" ? init.body : "{}"),
+        );
+        secondBatches.push(parsed);
+        const batchPreSeq = serverSeq;
+        const results = parsed.ops.map((op) => {
+          if (
+            op.kind === "document.update_progress" ||
+            op.kind === "document.triage"
+          ) {
+            if (op.baseSyncSeq !== undefined && batchPreSeq > op.baseSyncSeq) {
+              return {
+                clientOpId: op.clientOpId,
+                kind: op.kind,
+                status: "conflict" as const,
+                replayed: false,
+                reason: "stale_base",
+                message: "Stale base",
+              };
+            }
+            serverSeq += 1;
+            if (op.kind === "document.update_progress") {
+              serverProgress = op.readingProgress;
+            } else if (op.readingStatus !== undefined) {
+              serverReadingStatus = op.readingStatus;
+            }
+            return {
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "applied" as const,
+              replayed: false,
+              entityId: DOC_ID,
+              serverRecord: {
+                id: DOC_ID,
+                syncSeq: serverSeq,
+                updatedAt: "2026-11-30T14:06:00.000Z",
+              },
+            };
+          }
+          return {
+            clientOpId: op.clientOpId,
+            kind: op.kind,
+            status: "applied" as const,
+            replayed: false,
+          };
+        });
+        return new Response(
+          JSON.stringify({ results, serverTime: "2026-11-30T14:06:00.000Z" }),
+          { status: 200 },
+        );
+      },
+    });
+
+    expect(secondReport).toEqual({
+      flushedCount: 2,
+      failedCount: 0,
+      queuedCount: 0,
+      requiresSignIn: false,
+    });
+    expect(secondBatches).toHaveLength(1);
+    const secondOps = secondBatches[0]?.ops ?? [];
+    expect(secondOps.map((op) => op.clientOpId)).toEqual([
+      "prog-mid-2",
+      "triage-mid",
+    ]);
+    for (const op of secondOps) {
+      if (
+        op.kind === "document.update_progress" ||
+        op.kind === "document.triage"
+      ) {
+        expect(op.baseSyncSeq).toBe(6);
+        expect(op.baseUpdatedAt).toBe("2026-11-30T14:05:00.000Z");
+      }
+    }
+    expect(serverProgress).toBe(0.85);
+    expect(serverReadingStatus).toBe("later");
+
+    store.close();
+  });
 });

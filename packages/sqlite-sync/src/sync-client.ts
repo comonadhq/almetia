@@ -185,8 +185,9 @@ function recordOutboxCausalAdvance(
   chains.set(key, existing);
 }
 
-function rebasePendingChunkEntries(
+function rebaseQueuedOutboxEntries(
   store: LocalSpaceStore,
+  spaceId: string,
   readyEntries: {
     readonly item: OutboxItem;
     readonly op: TranslatedSyncPushOp;
@@ -194,34 +195,51 @@ function rebasePendingChunkEntries(
   startIndex: number,
   chains: ReadonlyMap<string, OutboxCausalChain>,
 ): void {
-  if (chains.size === 0 || startIndex >= readyEntries.length) return;
+  if (chains.size === 0) return;
+  if (spaceId.length > 0) {
+    store.assignUnassignedOutboxSpace(spaceId);
+  }
+  const queuedItems = store.listOutbox({
+    spaceId,
+    status: "queued",
+  });
+  const readyIndexById = new Map<string, number>();
   for (let i = startIndex; i < readyEntries.length; i += 1) {
     const entry = readyEntries[i];
-    if (entry === undefined || entry.item.attempt_count !== 0) continue;
-    const key = lwwEntityKeyForTranslatedOp(entry.op);
+    if (entry !== undefined) {
+      readyIndexById.set(entry.item.id, i);
+    }
+  }
+
+  for (const item of queuedItems) {
+    if (item.attempt_count !== 0 || store.isOutboxInFlight(item.id)) continue;
+    const translated = translateOutboxItemToSyncPushOp(item);
+    if (!translated.ok) continue;
+    const op = translated.op;
+    const key = lwwEntityKeyForTranslatedOp(op);
     if (key === null) continue;
     const chain = chains.get(key);
     if (chain === undefined) continue;
 
     let changed = false;
-    let nextBaseSyncSeq = entry.op.baseSyncSeq;
+    let nextBaseSyncSeq = op.baseSyncSeq;
     if (
-      typeof entry.op.baseSyncSeq === "number" &&
-      chain.knownBaseSeqs.has(entry.op.baseSyncSeq) &&
+      typeof op.baseSyncSeq === "number" &&
+      chain.knownBaseSeqs.has(op.baseSyncSeq) &&
       chain.latestSyncSeq !== undefined &&
-      chain.latestSyncSeq > entry.op.baseSyncSeq
+      chain.latestSyncSeq > op.baseSyncSeq
     ) {
       nextBaseSyncSeq = chain.latestSyncSeq;
       changed = true;
     }
 
-    let nextBaseUpdatedAt = entry.op.baseUpdatedAt;
+    let nextBaseUpdatedAt = op.baseUpdatedAt;
     if (
-      typeof entry.op.baseUpdatedAt === "string" &&
-      chain.knownBaseUpdatedAts.has(entry.op.baseUpdatedAt) &&
+      typeof op.baseUpdatedAt === "string" &&
+      chain.knownBaseUpdatedAts.has(op.baseUpdatedAt) &&
       chain.latestUpdatedAt !== undefined
     ) {
-      const prevMs = Date.parse(entry.op.baseUpdatedAt);
+      const prevMs = Date.parse(op.baseUpdatedAt);
       const nextMs = Date.parse(chain.latestUpdatedAt);
       if (
         Number.isFinite(nextMs) &&
@@ -235,7 +253,7 @@ function rebasePendingChunkEntries(
     if (!changed) continue;
     let parsedRaw: unknown;
     try {
-      parsedRaw = JSON.parse(entry.item.payload_json);
+      parsedRaw = JSON.parse(item.payload_json);
     } catch {
       continue;
     }
@@ -250,24 +268,30 @@ function rebasePendingChunkEntries(
         ? { baseUpdatedAt: nextBaseUpdatedAt }
         : {}),
     };
-    if (!store.updateQueuedOutboxPayload(entry.item.id, nextPayload)) {
+    if (!store.updateQueuedOutboxPayload(item.id, nextPayload)) {
       continue;
     }
-    readyEntries[i] = {
-      item: {
-        ...entry.item,
-        payload_json: JSON.stringify(nextPayload),
-      },
-      op: {
-        ...entry.op,
-        ...(nextBaseSyncSeq !== undefined
-          ? { baseSyncSeq: nextBaseSyncSeq }
-          : {}),
-        ...(nextBaseUpdatedAt !== undefined
-          ? { baseUpdatedAt: nextBaseUpdatedAt }
-          : {}),
-      },
-    };
+    const readyIndex = readyIndexById.get(item.id);
+    if (readyIndex !== undefined) {
+      const existingReady = readyEntries[readyIndex];
+      if (existingReady !== undefined) {
+        readyEntries[readyIndex] = {
+          item: {
+            ...existingReady.item,
+            payload_json: JSON.stringify(nextPayload),
+          },
+          op: {
+            ...existingReady.op,
+            ...(nextBaseSyncSeq !== undefined
+              ? { baseSyncSeq: nextBaseSyncSeq }
+              : {}),
+            ...(nextBaseUpdatedAt !== undefined
+              ? { baseUpdatedAt: nextBaseUpdatedAt }
+              : {}),
+          },
+        };
+      }
+    }
   }
 }
 
@@ -892,6 +916,8 @@ export async function flushOutbox(
       break;
     }
     const chunk = readyEntries.slice(offset, offset + SYNC_PUSH_MAX_BATCH_SIZE);
+    const chunkIds = chunk.map((entry) => entry.item.id);
+    options.store.markOutboxInFlight(chunkIds);
     try {
       const resp = await raceWithAbortSignal(
         fetchFn(`${base}/v1/sync/push`, {
@@ -1028,8 +1054,9 @@ export async function flushOutbox(
           }
         }
         if (!options.signal?.aborted) {
-          rebasePendingChunkEntries(
+          rebaseQueuedOutboxEntries(
             options.store,
+            activeSpaceId,
             readyEntries,
             offset + SYNC_PUSH_MAX_BATCH_SIZE,
             causalChains,
@@ -1123,6 +1150,8 @@ export async function flushOutbox(
         queuedCount += 1;
       }
       break;
+    } finally {
+      options.store.clearOutboxInFlight(chunkIds);
     }
   }
 

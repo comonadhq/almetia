@@ -413,6 +413,9 @@ export interface LocalSpaceStore {
     id: string,
     payload: Record<string, unknown>,
   ) => boolean;
+  readonly markOutboxInFlight: (ids: readonly string[]) => void;
+  readonly clearOutboxInFlight: (ids: readonly string[]) => void;
+  readonly isOutboxInFlight: (id: string) => boolean;
   readonly enqueueOutbox: (
     id: string,
     kind: OutboxKind,
@@ -494,6 +497,12 @@ const HIGHLIGHTS_B06_COLUMNS = [
 ] as const;
 
 export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
+  const inFlightOutboxCounts = new Map<string, number>();
+
+  function isOutboxInFlight(id: string): boolean {
+    return (inFlightOutboxCounts.get(id) ?? 0) > 0;
+  }
+
   function readTableInfo(
     table: string,
   ): readonly z.infer<typeof TableInfoRowSchema>[] {
@@ -1474,6 +1483,7 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
       const clientOpId = resolvePersistedClientOpId(op.clientOpId, op.kind);
       driver.transaction(() => {
         for (const oldId of options.supersedeIds) {
+          if (isOutboxInFlight(oldId)) continue;
           driver.run(
             "delete from sync_outbox where id = ? and status = 'queued' and attempt_count = 0",
             [oldId],
@@ -1496,6 +1506,7 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
       });
     },
     updateQueuedOutboxPayload(id, payload) {
+      if (isOutboxInFlight(id)) return false;
       return driver.transaction(() => {
         const rows = driver.all(
           "select status, attempt_count from sync_outbox where id = ? limit 1",
@@ -1518,6 +1529,22 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
         return true;
       });
     },
+    markOutboxInFlight(ids) {
+      for (const id of ids) {
+        inFlightOutboxCounts.set(id, (inFlightOutboxCounts.get(id) ?? 0) + 1);
+      }
+    },
+    clearOutboxInFlight(ids) {
+      for (const id of ids) {
+        const next = (inFlightOutboxCounts.get(id) ?? 0) - 1;
+        if (next <= 0) {
+          inFlightOutboxCounts.delete(id);
+        } else {
+          inFlightOutboxCounts.set(id, next);
+        }
+      }
+    },
+    isOutboxInFlight,
     recordReview(input) {
       const eventId = input.eventId ?? createReviewEventId();
       const outboxId = input.id ?? eventId;
@@ -1791,6 +1818,7 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
       return CountRowSchema.parse(first).count;
     },
     wipe() {
+      inFlightOutboxCounts.clear();
       driver.transaction(() => {
         driver.run("delete from documents");
         driver.run("delete from document_snapshots");
@@ -1807,6 +1835,7 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
     },
     getStats,
     close() {
+      inFlightOutboxCounts.clear();
       driver.close();
     },
   };

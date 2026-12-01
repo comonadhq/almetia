@@ -314,7 +314,11 @@ export function queueOfflineDocumentProgress(
   let effectiveBaseUpdatedAt = input.baseUpdatedAt;
 
   for (const item of existingQueued) {
-    if (item.kind !== "document.update_progress" || item.attempt_count !== 0) {
+    if (
+      item.kind !== "document.update_progress" ||
+      item.attempt_count !== 0 ||
+      store.isOutboxInFlight(item.id)
+    ) {
       continue;
     }
     let parsedRaw: unknown;
