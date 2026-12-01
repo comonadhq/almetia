@@ -1,8 +1,10 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import {
+  AppleBooksAnnotationRowSchema,
   AppleBooksImportPayloadSchema,
   type CanonicalImportBatch,
   InboundNewsletterPayloadSchema,
+  KoboBookmarkRowSchema,
   KoboImportPayloadSchema,
   parseAppleBooksAnnotations,
   parseInboundNewsletter,
@@ -40,11 +42,16 @@ import {
   CaptureListInputSchema,
   type CaptureProvider,
   CaptureRetryInputSchema,
+  CaptureUploadCreateInputSchema,
+  type CaptureUploadProvider,
   CreateRecallCardInputSchema,
   DailyReviewQueryInputSchema,
   DocumentProgressUpdateInputSchema,
   HighlightAnchorSchema,
+  HighlightDeleteInputSchema,
   HighlightProvenanceSchema,
+  HighlightUpdateInputSchema,
+  ImportSummarySchema,
   LearningBulkPauseProjectInputSchema,
   LearningListEnrolmentsInputSchema,
   LearningSetEnrolmentInputSchema,
@@ -81,10 +88,12 @@ import {
   createHighlightAndIndex,
   createStandaloneHighlight,
   deleteDocumentConvertingHighlights,
+  deleteHighlightById,
   embedQueryText,
   getDailyRecallQueue,
   type StandaloneHighlightOutcome,
   submitRecallReview,
+  updateHighlightById,
   updateStandaloneHighlight,
   upgradeHighlightToActiveCard,
   upsertEvergreenNote,
@@ -109,7 +118,9 @@ import {
 import {
   CANONICAL_URL_DOCUMENT_FIELDS,
   type CanonicalUrlDocumentRow,
+  createCaptureUpload,
   findDocumentByCanonicalUrl,
+  loadCaptureUpload,
   persistImportBatch,
   tryCanonicalizeUrl,
 } from "../services/ingestion";
@@ -321,21 +332,83 @@ const DeleteDocumentInputSchema = z.strictObject({
   documentId: z.uuid(),
 });
 
-const ImportReadwiseInputSchema = z.strictObject({
-  format: z.enum(["v2_json", "csv", "reader_v3"]),
-  payload: z.unknown(),
-});
+const ImportReadwiseInputSchema = z
+  .strictObject({
+    format: z.enum(["v2_json", "csv", "reader_v3"]),
+    payload: z.unknown().optional(),
+    uploadId: z.uuid().optional(),
+    idempotencyKey: z.string().trim().min(1).max(256).optional(),
+  })
+  .refine((v) => v.uploadId !== undefined || v.payload !== undefined, {
+    message: "Provide either payload or uploadId",
+  });
 
-const ImportKindleClippingsInputSchema = z.strictObject({
-  clippingsText: z.string().min(1).max(20_000_000),
-});
+const ImportKindleClippingsInputSchema = z
+  .strictObject({
+    clippingsText: z.string().min(1).max(20_000_000).optional(),
+    uploadId: z.uuid().optional(),
+    idempotencyKey: z.string().trim().min(1).max(256).optional(),
+  })
+  .refine((v) => v.uploadId !== undefined || v.clippingsText !== undefined, {
+    message: "Provide either clippingsText or uploadId",
+  });
 
-const ImportKindleCloudHtmlInputSchema = z.strictObject({
-  asin: z.string().min(1).max(64),
-  title: z.string().min(1).max(500),
-  author: z.string().max(250).nullable().optional(),
-  annotationsHtml: z.string().min(1).max(10_000_000),
-});
+const ImportKindleCloudHtmlInputSchema = z
+  .strictObject({
+    asin: z.string().min(1).max(64),
+    title: z.string().min(1).max(500),
+    author: z.string().max(250).nullable().optional(),
+    annotationsHtml: z.string().min(1).max(10_000_000).optional(),
+    uploadId: z.uuid().optional(),
+    idempotencyKey: z.string().trim().min(1).max(256).optional(),
+  })
+  .refine((v) => v.uploadId !== undefined || v.annotationsHtml !== undefined, {
+    message: "Provide either annotationsHtml or uploadId",
+  });
+
+const ImportAppleBooksInputSchema = z
+  .strictObject({
+    annotations: z.array(AppleBooksAnnotationRowSchema).max(50_000).optional(),
+    uploadId: z.uuid().optional(),
+    idempotencyKey: z.string().trim().min(1).max(256).optional(),
+  })
+  .refine((v) => v.uploadId !== undefined || v.annotations !== undefined, {
+    message: "Provide either annotations or uploadId",
+  });
+
+const ImportKoboInputSchema = z
+  .strictObject({
+    bookmarks: z.array(KoboBookmarkRowSchema).max(50_000).optional(),
+    uploadId: z.uuid().optional(),
+    idempotencyKey: z.string().trim().min(1).max(256).optional(),
+  })
+  .refine((v) => v.uploadId !== undefined || v.bookmarks !== undefined, {
+    message: "Provide either bookmarks or uploadId",
+  });
+
+const ImportNewsletterInputSchema = z
+  .strictObject({
+    from: z.string().min(1).optional(),
+    to: z
+      .union([z.string().min(1), z.array(z.string().min(1)).min(1)])
+      .optional(),
+    subject: z.string().min(1).max(500).optional(),
+    html: z.string().nullable().optional(),
+    text: z.string().nullable().optional(),
+    messageId: z.string().max(300).nullable().optional(),
+    canonicalUrl: z.url().nullable().optional(),
+    receivedAt: z.string().nullable().optional(),
+    uploadId: z.uuid().optional(),
+    idempotencyKey: z.string().trim().min(1).max(256).optional(),
+  })
+  .refine(
+    (v) =>
+      v.uploadId !== undefined ||
+      (v.from !== undefined && v.to !== undefined && v.subject !== undefined),
+    {
+      message: "Provide uploadId or newsletter from, to, and subject fields",
+    },
+  );
 
 const SyncPullInputSchema = z.strictObject({
   sinceXid: z.coerce.number().int().nonnegative().optional(),
@@ -455,11 +528,34 @@ async function reclaimExistingFailedCapture(
   });
 }
 
+async function resolveUploadForImport(
+  spaceDb: SpaceDb,
+  actor: { readonly userId: string; readonly spaceId: string },
+  uploadId: string,
+  provider: CaptureUploadProvider,
+) {
+  const loaded = await loadCaptureUpload(spaceDb, actor, uploadId, provider);
+  switch (loaded.kind) {
+    case "ok":
+      return loaded.upload;
+    case "not_found":
+      throw new TRPCError({ code: "NOT_FOUND", message: loaded.message });
+    case "bad_request":
+      throw new TRPCError({ code: "BAD_REQUEST", message: loaded.message });
+    default: {
+      const exhaustive: never = loaded;
+      return exhaustive;
+    }
+  }
+}
+
 async function runCapturedImport(input: {
   readonly spaceDb: SpaceDb;
   readonly principal: { readonly userId: string; readonly spaceId: string };
   readonly provider: CaptureProvider;
   readonly payload: Readonly<Record<string, unknown>>;
+  readonly uploadId?: string | null;
+  readonly idempotencyKey?: string | undefined;
   readonly batch: CanonicalImportBatch;
   readonly errorMessage: string;
 }) {
@@ -469,8 +565,9 @@ async function runCapturedImport(input: {
   };
   const recorded = await recordCaptureEvent(input.spaceDb, actor, {
     provider: input.provider,
-    idempotencyKey: "",
+    idempotencyKey: input.idempotencyKey ?? "",
     payload: input.payload,
+    ...(input.uploadId !== undefined ? { uploadId: input.uploadId } : {}),
   });
   if (recorded.kind === "payload_conflict") {
     throw new TRPCError({ code: "CONFLICT", message: recorded.message });
@@ -512,6 +609,7 @@ async function runCapturedImport(input: {
             complete: true,
             value: persisted,
             resultDocumentId: firstDocumentId,
+            resultSummary: { ...persisted },
           };
         },
       });
@@ -545,6 +643,22 @@ async function runCapturedImport(input: {
       code: "CONFLICT",
       message: `Capture Event is already ${activeCapture.event.state}`,
     });
+  }
+
+  const parsedSummary = ImportSummarySchema.safeParse(
+    activeCapture.event.resultSummary,
+  );
+  if (parsedSummary.success) {
+    const stored = parsedSummary.data;
+    return {
+      sourceId: stored.sourceId,
+      documentsCreated: 0,
+      documentsMatched: stored.documentsCreated + stored.documentsMatched,
+      highlightsCreated: 0,
+      highlightsSkipped: stored.highlightsCreated + stored.highlightsSkipped,
+      recallCardsCreated: 0,
+      captureEventId: activeCapture.event.id,
+    };
   }
 
   let persisted: Awaited<ReturnType<typeof persistImportBatch>>;
@@ -2044,17 +2158,56 @@ export const appRouter = createTRPCRouter({
       })
       .input(ImportReadwiseInputSchema)
       .mutation(async ({ ctx, input }) => {
-        let batch;
+        const actor = {
+          userId: ctx.principal.userId,
+          spaceId: ctx.principal.spaceId,
+        };
+        let rawPayload: unknown = input.payload;
+        let capturePayload: Record<string, unknown>;
+        if (input.uploadId !== undefined) {
+          const upload = await resolveUploadForImport(
+            ctx.spaceDb,
+            actor,
+            input.uploadId,
+            "readwise",
+          );
+          if (input.format === "csv") {
+            rawPayload = upload.contentText;
+          } else {
+            try {
+              rawPayload = JSON.parse(upload.contentText);
+            } catch {
+              throw new TRPCError({
+                code: "BAD_REQUEST",
+                message: "Uploaded Readwise file is not valid JSON",
+              });
+            }
+          }
+          capturePayload = {
+            kind: "readwise",
+            format: input.format,
+            uploadId: upload.id,
+            uploadSha256: upload.sha256,
+          };
+        } else {
+          capturePayload = {
+            kind: "readwise",
+            format: input.format,
+            payload: input.payload,
+          };
+        }
+
+        let batch: CanonicalImportBatch;
         try {
           if (input.format === "v2_json") {
-            batch = parseReadwiseV2Export(input.payload);
+            batch = parseReadwiseV2Export(rawPayload);
           } else if (input.format === "csv") {
-            if (typeof input.payload !== "string") {
+            if (typeof rawPayload !== "string") {
               throw new Error("CSV payload must be a string");
             }
-            batch = parseReadwiseCsv(input.payload);
+            batch = parseReadwiseCsv(rawPayload);
           } else {
-            batch = parseReadwiseReaderV3(input.payload);
+            batch = parseReadwiseReaderV3(rawPayload);
           }
         } catch (err) {
           throw new TRPCError({
@@ -2068,11 +2221,9 @@ export const appRouter = createTRPCRouter({
           spaceDb: ctx.spaceDb,
           principal: ctx.principal,
           provider: "readwise",
-          payload: {
-            kind: "readwise",
-            format: input.format,
-            payload: input.payload,
-          },
+          payload: capturePayload,
+          uploadId: input.uploadId ?? null,
+          idempotencyKey: input.idempotencyKey,
           batch,
           errorMessage: "Readwise import failed",
         });
@@ -2093,15 +2244,40 @@ export const appRouter = createTRPCRouter({
       })
       .input(ImportKindleClippingsInputSchema)
       .mutation(async ({ ctx, input }) => {
-        const batch = parseKindleClippings(input.clippingsText);
+        const actor = {
+          userId: ctx.principal.userId,
+          spaceId: ctx.principal.spaceId,
+        };
+        let clippingsText: string;
+        let capturePayload: Record<string, unknown>;
+        if (input.uploadId !== undefined) {
+          const upload = await resolveUploadForImport(
+            ctx.spaceDb,
+            actor,
+            input.uploadId,
+            "kindle_clippings",
+          );
+          clippingsText = upload.contentText;
+          capturePayload = {
+            kind: "kindle_clippings",
+            uploadId: upload.id,
+            uploadSha256: upload.sha256,
+          };
+        } else {
+          clippingsText = input.clippingsText ?? "";
+          capturePayload = {
+            kind: "kindle_clippings",
+            clippingsText,
+          };
+        }
+        const batch = parseKindleClippings(clippingsText);
         return runCapturedImport({
           spaceDb: ctx.spaceDb,
           principal: ctx.principal,
           provider: "kindle_clippings",
-          payload: {
-            kind: "kindle_clippings",
-            clippingsText: input.clippingsText,
-          },
+          payload: capturePayload,
+          uploadId: input.uploadId ?? null,
+          idempotencyKey: input.idempotencyKey,
           batch,
           errorMessage: "Kindle clippings import failed",
         });
@@ -2122,8 +2298,40 @@ export const appRouter = createTRPCRouter({
       })
       .input(ImportKindleCloudHtmlInputSchema)
       .mutation(async ({ ctx, input }) => {
+        const actor = {
+          userId: ctx.principal.userId,
+          spaceId: ctx.principal.spaceId,
+        };
+        let annotationsHtml: string;
+        let capturePayload: Record<string, unknown>;
+        if (input.uploadId !== undefined) {
+          const upload = await resolveUploadForImport(
+            ctx.spaceDb,
+            actor,
+            input.uploadId,
+            "kindle_cloud",
+          );
+          annotationsHtml = upload.contentText;
+          capturePayload = {
+            kind: "kindle_cloud",
+            asin: input.asin,
+            title: input.title,
+            author: input.author ?? null,
+            uploadId: upload.id,
+            uploadSha256: upload.sha256,
+          };
+        } else {
+          annotationsHtml = input.annotationsHtml ?? "";
+          capturePayload = {
+            kind: "kindle_cloud",
+            asin: input.asin,
+            title: input.title,
+            author: input.author ?? null,
+            annotationsHtml,
+          };
+        }
         const parsedHighlights = parseKindleNotebookHighlightsHtml(
-          input.annotationsHtml,
+          annotationsHtml,
           input.asin,
         );
         const batch: CanonicalImportBatch = {
@@ -2149,13 +2357,9 @@ export const appRouter = createTRPCRouter({
           spaceDb: ctx.spaceDb,
           principal: ctx.principal,
           provider: "kindle_cloud",
-          payload: {
-            kind: "kindle_cloud",
-            asin: input.asin,
-            title: input.title,
-            author: input.author ?? null,
-            annotationsHtml: input.annotationsHtml,
-          },
+          payload: capturePayload,
+          uploadId: input.uploadId ?? null,
+          idempotencyKey: input.idempotencyKey,
           batch,
           errorMessage: "Kindle Cloud import failed",
         });
@@ -2172,19 +2376,64 @@ export const appRouter = createTRPCRouter({
           readOnly: false,
         },
         scope: "documents:write",
-        inputSchema: AppleBooksImportPayloadSchema,
+        inputSchema: ImportAppleBooksInputSchema,
       })
-      .input(AppleBooksImportPayloadSchema)
+      .input(ImportAppleBooksInputSchema)
       .mutation(async ({ ctx, input }) => {
-        const batch = parseAppleBooksAnnotations(input);
+        const actor = {
+          userId: ctx.principal.userId,
+          spaceId: ctx.principal.spaceId,
+        };
+        let rawPayload: unknown;
+        let capturePayload: Record<string, unknown>;
+        if (input.uploadId !== undefined) {
+          const upload = await resolveUploadForImport(
+            ctx.spaceDb,
+            actor,
+            input.uploadId,
+            "apple_books",
+          );
+          try {
+            rawPayload = JSON.parse(upload.contentText);
+          } catch {
+            throw new TRPCError({
+              code: "BAD_REQUEST",
+              message: "Uploaded Apple Books file is not valid JSON",
+            });
+          }
+          capturePayload = {
+            kind: "apple_books",
+            uploadId: upload.id,
+            uploadSha256: upload.sha256,
+          };
+        } else {
+          rawPayload = { annotations: input.annotations ?? [] };
+          capturePayload = {
+            kind: "apple_books",
+            annotations: input.annotations ?? [],
+          };
+        }
+        let batch: CanonicalImportBatch;
+        try {
+          batch = parseAppleBooksAnnotations(
+            AppleBooksImportPayloadSchema.parse(rawPayload),
+          );
+        } catch (err) {
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message:
+              err instanceof Error
+                ? err.message
+                : "Invalid Apple Books payload",
+          });
+        }
         return runCapturedImport({
           spaceDb: ctx.spaceDb,
           principal: ctx.principal,
           provider: "apple_books",
-          payload: {
-            kind: "apple_books",
-            ...input,
-          },
+          payload: capturePayload,
+          uploadId: input.uploadId ?? null,
+          idempotencyKey: input.idempotencyKey,
           batch,
           errorMessage: "Apple Books import failed",
         });
@@ -2201,19 +2450,60 @@ export const appRouter = createTRPCRouter({
           readOnly: false,
         },
         scope: "documents:write",
-        inputSchema: KoboImportPayloadSchema,
+        inputSchema: ImportKoboInputSchema,
       })
-      .input(KoboImportPayloadSchema)
+      .input(ImportKoboInputSchema)
       .mutation(async ({ ctx, input }) => {
-        const batch = parseKoboBookmarks(input);
+        const actor = {
+          userId: ctx.principal.userId,
+          spaceId: ctx.principal.spaceId,
+        };
+        let rawPayload: unknown;
+        let capturePayload: Record<string, unknown>;
+        if (input.uploadId !== undefined) {
+          const upload = await resolveUploadForImport(
+            ctx.spaceDb,
+            actor,
+            input.uploadId,
+            "kobo",
+          );
+          try {
+            rawPayload = JSON.parse(upload.contentText);
+          } catch {
+            throw new TRPCError({
+              code: "BAD_REQUEST",
+              message: "Uploaded Kobo file is not valid JSON",
+            });
+          }
+          capturePayload = {
+            kind: "kobo",
+            uploadId: upload.id,
+            uploadSha256: upload.sha256,
+          };
+        } else {
+          rawPayload = { bookmarks: input.bookmarks ?? [] };
+          capturePayload = {
+            kind: "kobo",
+            bookmarks: input.bookmarks ?? [],
+          };
+        }
+        let batch: CanonicalImportBatch;
+        try {
+          batch = parseKoboBookmarks(KoboImportPayloadSchema.parse(rawPayload));
+        } catch (err) {
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message:
+              err instanceof Error ? err.message : "Invalid Kobo payload",
+          });
+        }
         return runCapturedImport({
           spaceDb: ctx.spaceDb,
           principal: ctx.principal,
           provider: "kobo",
-          payload: {
-            kind: "kobo",
-            ...input,
-          },
+          payload: capturePayload,
+          uploadId: input.uploadId ?? null,
+          idempotencyKey: input.idempotencyKey,
           batch,
           errorMessage: "Kobo import failed",
         });
@@ -2230,19 +2520,100 @@ export const appRouter = createTRPCRouter({
           readOnly: false,
         },
         scope: "documents:write",
-        inputSchema: InboundNewsletterPayloadSchema,
+        inputSchema: ImportNewsletterInputSchema,
       })
-      .input(InboundNewsletterPayloadSchema)
+      .input(ImportNewsletterInputSchema)
       .mutation(async ({ ctx, input }) => {
-        const parsed = parseInboundNewsletter(input);
+        const actor = {
+          userId: ctx.principal.userId,
+          spaceId: ctx.principal.spaceId,
+        };
+        let newsletterRaw: unknown;
+        let capturePayload: Record<string, unknown>;
+        if (input.uploadId !== undefined) {
+          const upload = await resolveUploadForImport(
+            ctx.spaceDb,
+            actor,
+            input.uploadId,
+            "newsletter",
+          );
+          if (
+            input.from !== undefined &&
+            input.to !== undefined &&
+            input.subject !== undefined
+          ) {
+            const isHtml = upload.contentType.toLowerCase().includes("html");
+            newsletterRaw = {
+              from: input.from,
+              to: input.to,
+              subject: input.subject,
+              ...(isHtml
+                ? { html: upload.contentText }
+                : { text: upload.contentText }),
+              messageId: input.messageId ?? null,
+              canonicalUrl: input.canonicalUrl ?? null,
+              receivedAt: input.receivedAt ?? null,
+            };
+          } else {
+            try {
+              newsletterRaw = JSON.parse(upload.contentText);
+            } catch {
+              throw new TRPCError({
+                code: "BAD_REQUEST",
+                message: "Uploaded newsletter file is not valid JSON",
+              });
+            }
+          }
+          capturePayload = {
+            kind: "newsletter",
+            uploadId: upload.id,
+            uploadSha256: upload.sha256,
+            ...(input.from !== undefined ? { from: input.from } : {}),
+            ...(input.to !== undefined ? { to: input.to } : {}),
+            ...(input.subject !== undefined ? { subject: input.subject } : {}),
+            ...(input.messageId !== undefined
+              ? { messageId: input.messageId }
+              : {}),
+            ...(input.canonicalUrl !== undefined
+              ? { canonicalUrl: input.canonicalUrl }
+              : {}),
+            ...(input.receivedAt !== undefined
+              ? { receivedAt: input.receivedAt }
+              : {}),
+          };
+        } else {
+          const {
+            uploadId: _unusedUploadId,
+            idempotencyKey: _unusedKey,
+            ...rest
+          } = input;
+          newsletterRaw = rest;
+          capturePayload = {
+            kind: "newsletter",
+            ...rest,
+          };
+        }
+
+        let parsed: ReturnType<typeof parseInboundNewsletter>;
+        try {
+          parsed = parseInboundNewsletter(
+            InboundNewsletterPayloadSchema.parse(newsletterRaw),
+          );
+        } catch (err) {
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message:
+              err instanceof Error ? err.message : "Invalid newsletter payload",
+          });
+        }
+
         const imported = await runCapturedImport({
           spaceDb: ctx.spaceDb,
           principal: ctx.principal,
           provider: "newsletter",
-          payload: {
-            kind: "newsletter",
-            ...input,
-          },
+          payload: capturePayload,
+          uploadId: input.uploadId ?? null,
+          idempotencyKey: input.idempotencyKey,
           batch: parsed.batch,
           errorMessage: "Newsletter import failed",
         });
@@ -2583,6 +2954,82 @@ export const appRouter = createTRPCRouter({
           });
         }
         return unwrapStandaloneHighlightOutcome(result.value);
+      }),
+
+    update: scopedProcedure("highlights:write")
+      .meta({
+        rest: { method: "PATCH", path: "/highlights" },
+        mcp: {
+          tool: "highlights_update",
+          title: "Update a Highlight",
+          description:
+            "Updates a Document or Standalone Highlight while keeping import identity immutable and refreshing search chunks.",
+          readOnly: false,
+        },
+        scope: "highlights:write",
+        inputSchema: HighlightUpdateInputSchema,
+      })
+      .input(HighlightUpdateInputSchema)
+      .mutation(async ({ ctx, input }) => {
+        const layer = makeSpaceDbLayer(ctx.spaceDb);
+        const result = await runDomainEffect(
+          withSpaceTxEffect(
+            { userId: ctx.principal.userId, role: "authenticated" },
+            (tx) =>
+              Effect.promise(() =>
+                updateHighlightById(tx, ctx.principal.spaceId, input),
+              ),
+          ),
+          layer,
+        );
+        if (!result.ok) {
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Highlight update failed",
+          });
+        }
+        return unwrapStandaloneHighlightOutcome(result.value);
+      }),
+
+    delete: scopedProcedure("highlights:write")
+      .meta({
+        rest: { method: "DELETE", path: "/highlights" },
+        mcp: {
+          tool: "highlights_delete",
+          title: "Delete a Highlight",
+          description:
+            "Soft-deletes a Highlight along with its Recall Cards and Learning Enrolments so repeat imports never resurrect it.",
+          readOnly: false,
+        },
+        scope: "highlights:write",
+        inputSchema: HighlightDeleteInputSchema,
+      })
+      .input(HighlightDeleteInputSchema)
+      .mutation(async ({ ctx, input }) => {
+        const layer = makeSpaceDbLayer(ctx.spaceDb);
+        const result = await runDomainEffect(
+          withSpaceTxEffect(
+            { userId: ctx.principal.userId, role: "authenticated" },
+            (tx) =>
+              Effect.promise(() =>
+                deleteHighlightById(tx, ctx.principal.spaceId, input.id),
+              ),
+          ),
+          layer,
+        );
+        if (!result.ok) {
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Highlight deletion failed",
+          });
+        }
+        if (result.value === null) {
+          throw new TRPCError({
+            code: "NOT_FOUND",
+            message: "Highlight not found",
+          });
+        }
+        return result.value;
       }),
 
     list: scopedProcedure("highlights:read")
@@ -4019,6 +4466,49 @@ export const appRouter = createTRPCRouter({
   }),
 
   captures: createTRPCRouter({
+    upload: scopedProcedure({ anyOf: ["capture:write", "documents:write"] })
+      .meta({
+        rest: { method: "POST", path: "/captures/uploads" },
+        mcp: {
+          tool: "captures_upload",
+          title: "Upload an import file",
+          description:
+            "Stores a UTF-8 import file up to 20 MB in Space-scoped capture_uploads and returns its uploadId.",
+          readOnly: false,
+        },
+        scope: { anyOf: ["capture:write", "documents:write"] },
+        inputSchema: CaptureUploadCreateInputSchema,
+      })
+      .input(CaptureUploadCreateInputSchema)
+      .mutation(async ({ ctx, input }) => {
+        let outcome: Awaited<ReturnType<typeof createCaptureUpload>>;
+        try {
+          outcome = await createCaptureUpload(
+            ctx.spaceDb,
+            { userId: ctx.principal.userId, spaceId: ctx.principal.spaceId },
+            input,
+          );
+        } catch {
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Capture upload failed",
+          });
+        }
+        switch (outcome.kind) {
+          case "ok":
+            return { upload: outcome.upload };
+          case "bad_request":
+            throw new TRPCError({
+              code: "BAD_REQUEST",
+              message: outcome.message,
+            });
+          default: {
+            const exhaustive: never = outcome;
+            return exhaustive;
+          }
+        }
+      }),
+
     list: scopedProcedure("capture:read")
       .meta({
         rest: { method: "GET", path: "/captures" },

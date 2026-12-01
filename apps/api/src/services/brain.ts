@@ -5,6 +5,7 @@ import {
   documentSnapshots,
   documents,
   highlights,
+  knowledgeLinks,
   learningEnrolments,
   notes,
   projectItems,
@@ -32,6 +33,7 @@ import {
   HighlightAnchorSchema,
   type HighlightProvenance,
   HighlightProvenanceSchema,
+  type HighlightUpdateInput,
   type NoteLinkInput,
   type PreparedHighlight,
   prepareHighlight,
@@ -48,6 +50,7 @@ import {
   isNotNull,
   isNull,
   ne,
+  or,
   TransactionRollbackError,
 } from "drizzle-orm";
 import { Data, Effect, type Layer } from "effect";
@@ -740,6 +743,387 @@ export async function updateStandaloneHighlight(
   return {
     kind: "ok",
     value: { highlight: serializeHighlightRow(updated) },
+  };
+}
+
+export interface HighlightDeleteResult {
+  readonly highlightId: string;
+  readonly deletedAt: string;
+  readonly recallCardsDeleted: number;
+  readonly enrolmentsDeleted: number;
+}
+
+async function refreshHighlightChunk(
+  tx: AlmetiaDb,
+  spaceId: string,
+  documentId: string | null,
+  highlightId: string,
+  text: string,
+  note: string | null,
+): Promise<void> {
+  const chunkContent = note ? `${text}\n\nNote: ${note}` : text;
+  const embedding = await embedQueryText(chunkContent);
+  const vector = embedding.length === 1536 ? [...embedding] : null;
+  const updatedChunks = await tx
+    .update(chunks)
+    .set({
+      content: chunkContent,
+      embedding: vector,
+    })
+    .where(
+      and(
+        eq(chunks.spaceId, spaceId),
+        eq(chunks.highlightId, highlightId),
+        isNull(chunks.deletedAt),
+      ),
+    )
+    .returning({ id: chunks.id });
+  if (updatedChunks.length === 0) {
+    await tx.insert(chunks).values({
+      spaceId,
+      documentId,
+      highlightId,
+      chunkIndex: 0,
+      content: chunkContent,
+      embedding: vector,
+    });
+  }
+}
+
+export async function updateHighlightById(
+  tx: AlmetiaDb,
+  spaceId: string,
+  input: HighlightUpdateInput,
+): Promise<StandaloneHighlightOutcome<{ readonly highlight: HighlightDto }>> {
+  const existingRows = await tx
+    .select()
+    .from(highlights)
+    .where(
+      and(
+        eq(highlights.spaceId, spaceId),
+        eq(highlights.id, input.id),
+        isNull(highlights.deletedAt),
+      ),
+    )
+    .limit(1)
+    .for("update");
+  const existing = existingRows[0];
+  if (existing === undefined) {
+    return { kind: "not_found", message: "Highlight not found" };
+  }
+
+  if (existing.documentId === null) {
+    if (input.chapter !== undefined) {
+      return {
+        kind: "bad_request",
+        message: "Standalone Highlights cannot set chapter",
+      };
+    }
+    const nextText =
+      input.text !== undefined ? input.text.trim() : existing.text;
+    const nextNote = input.note !== undefined ? input.note : existing.note;
+    const nextColor = input.color !== undefined ? input.color : existing.color;
+    const nextIsFavorite =
+      input.isFavorite !== undefined ? input.isFavorite : existing.isFavorite;
+    const nextProvenance =
+      input.provenance ??
+      asHighlightProvenance(existing.provenance) ??
+      "unverified";
+    const nextAttributedTo =
+      input.attributedTo !== undefined
+        ? input.attributedTo
+        : existing.attributedTo;
+    const nextAttributedWork =
+      input.attributedWork !== undefined
+        ? input.attributedWork
+        : existing.attributedWork;
+    const nextAttributedUrl =
+      input.attributedUrl !== undefined
+        ? input.attributedUrl
+        : existing.attributedUrl;
+    const nextAttributedLocator =
+      input.attributedLocator !== undefined
+        ? input.attributedLocator
+        : existing.attributedLocator;
+    const nextContentHash = sha256Hex(
+      contentHashMaterial({ kind: "standalone" }, nextText),
+    );
+
+    let updated: typeof highlights.$inferSelect | undefined;
+    try {
+      const rows = await tx.transaction(async (sp) =>
+        sp
+          .update(highlights)
+          .set({
+            text: nextText,
+            note: nextNote,
+            color: nextColor,
+            isFavorite: nextIsFavorite,
+            provenance: nextProvenance,
+            attributedTo: nextAttributedTo,
+            attributedWork: nextAttributedWork,
+            attributedUrl: nextAttributedUrl,
+            attributedLocator: nextAttributedLocator,
+            contentHash: nextContentHash,
+          })
+          .where(
+            and(
+              eq(highlights.spaceId, spaceId),
+              eq(highlights.id, existing.id),
+              isNull(highlights.deletedAt),
+            ),
+          )
+          .returning(),
+      );
+      updated = rows[0];
+    } catch (error) {
+      if (isPgErrorCode(error, "23505")) {
+        const collider = await findActiveDirectStandaloneByHash(
+          tx,
+          spaceId,
+          nextContentHash,
+          existing.id,
+        );
+        if (collider !== undefined) {
+          return {
+            kind: "conflict",
+            reason: "target_conflict",
+            existingHighlightId: collider.id,
+            message: "Another Standalone Highlight already uses this text",
+          };
+        }
+      }
+      throw error;
+    }
+
+    if (updated === undefined) {
+      return { kind: "not_found", message: "Highlight not found" };
+    }
+    if (nextText !== existing.text || nextNote !== existing.note) {
+      await refreshHighlightChunk(
+        tx,
+        spaceId,
+        null,
+        updated.id,
+        nextText,
+        nextNote,
+      );
+    }
+    return {
+      kind: "ok",
+      value: { highlight: serializeHighlightRow(updated) },
+    };
+  }
+
+  if (
+    input.provenance !== undefined ||
+    input.attributedTo !== undefined ||
+    input.attributedWork !== undefined ||
+    input.attributedUrl !== undefined ||
+    input.attributedLocator !== undefined
+  ) {
+    return {
+      kind: "bad_request",
+      message:
+        "Document Highlights cannot set standalone provenance or attribution",
+    };
+  }
+
+  const nextText = input.text !== undefined ? input.text.trim() : existing.text;
+  const nextNote = input.note !== undefined ? input.note : existing.note;
+  const nextColor = input.color !== undefined ? input.color : existing.color;
+  const nextChapter =
+    input.chapter !== undefined ? input.chapter : existing.chapter;
+  const nextIsFavorite =
+    input.isFavorite !== undefined ? input.isFavorite : existing.isFavorite;
+  const nextContentHash = sha256Hex(
+    contentHashMaterial(
+      {
+        kind: "document",
+        documentKey: existing.documentId,
+        locationStart: existing.locationStart,
+      },
+      nextText,
+    ),
+  );
+
+  let updated: typeof highlights.$inferSelect | undefined;
+  try {
+    const rows = await tx.transaction(async (sp) =>
+      sp
+        .update(highlights)
+        .set({
+          text: nextText,
+          note: nextNote,
+          color: nextColor,
+          chapter: nextChapter,
+          isFavorite: nextIsFavorite,
+          contentHash: nextContentHash,
+        })
+        .where(
+          and(
+            eq(highlights.spaceId, spaceId),
+            eq(highlights.id, existing.id),
+            isNull(highlights.deletedAt),
+          ),
+        )
+        .returning(),
+    );
+    updated = rows[0];
+  } catch (error) {
+    if (isPgErrorCode(error, "23505")) {
+      const collidingRows = await tx
+        .select({ id: highlights.id })
+        .from(highlights)
+        .where(
+          and(
+            eq(highlights.spaceId, spaceId),
+            eq(highlights.documentId, existing.documentId),
+            eq(highlights.contentHash, nextContentHash),
+            ne(highlights.id, existing.id),
+            isNull(highlights.deletedAt),
+          ),
+        )
+        .limit(1);
+      const collider = collidingRows[0];
+      if (collider !== undefined) {
+        return {
+          kind: "conflict",
+          reason: "target_conflict",
+          existingHighlightId: collider.id,
+          message:
+            "Another Highlight on this Document already uses this text at this location",
+        };
+      }
+    }
+    throw error;
+  }
+
+  if (updated === undefined) {
+    return { kind: "not_found", message: "Highlight not found" };
+  }
+
+  if (nextText !== existing.text || nextNote !== existing.note) {
+    await refreshHighlightChunk(
+      tx,
+      spaceId,
+      existing.documentId,
+      updated.id,
+      nextText,
+      nextNote,
+    );
+  }
+
+  return {
+    kind: "ok",
+    value: { highlight: serializeHighlightRow(updated) },
+  };
+}
+
+export async function deleteHighlightById(
+  tx: AlmetiaDb,
+  spaceId: string,
+  highlightId: string,
+): Promise<HighlightDeleteResult | null> {
+  const existingRows = await tx
+    .select({ id: highlights.id })
+    .from(highlights)
+    .where(
+      and(
+        eq(highlights.spaceId, spaceId),
+        eq(highlights.id, highlightId),
+        isNull(highlights.deletedAt),
+      ),
+    )
+    .limit(1)
+    .for("update");
+  const existing = existingRows[0];
+  if (existing === undefined) {
+    return null;
+  }
+
+  const now = new Date();
+  await tx
+    .update(highlights)
+    .set({ deletedAt: now })
+    .where(
+      and(eq(highlights.spaceId, spaceId), eq(highlights.id, existing.id)),
+    );
+
+  const deletedCards = await tx
+    .update(recallCards)
+    .set({ deletedAt: now })
+    .where(
+      and(
+        eq(recallCards.spaceId, spaceId),
+        eq(recallCards.highlightId, existing.id),
+        isNull(recallCards.deletedAt),
+      ),
+    )
+    .returning({ id: recallCards.id });
+
+  const deletedEnrolments = await tx
+    .update(learningEnrolments)
+    .set({ deletedAt: now })
+    .where(
+      and(
+        eq(learningEnrolments.spaceId, spaceId),
+        eq(learningEnrolments.highlightId, existing.id),
+        isNull(learningEnrolments.deletedAt),
+      ),
+    )
+    .returning({ id: learningEnrolments.id });
+
+  await tx
+    .update(chunks)
+    .set({ deletedAt: now })
+    .where(
+      and(
+        eq(chunks.spaceId, spaceId),
+        eq(chunks.highlightId, existing.id),
+        isNull(chunks.deletedAt),
+      ),
+    );
+
+  await tx
+    .update(projectItems)
+    .set({ deletedAt: now })
+    .where(
+      and(
+        eq(projectItems.spaceId, spaceId),
+        eq(projectItems.highlightId, existing.id),
+        isNull(projectItems.deletedAt),
+      ),
+    );
+
+  const linkMatch = or(
+    and(
+      eq(knowledgeLinks.fromType, "highlight"),
+      eq(knowledgeLinks.fromId, existing.id),
+    ),
+    and(
+      eq(knowledgeLinks.toType, "highlight"),
+      eq(knowledgeLinks.toId, existing.id),
+    ),
+  );
+  if (linkMatch !== undefined) {
+    await tx
+      .update(knowledgeLinks)
+      .set({ deletedAt: now })
+      .where(
+        and(
+          eq(knowledgeLinks.spaceId, spaceId),
+          linkMatch,
+          isNull(knowledgeLinks.deletedAt),
+        ),
+      );
+  }
+
+  return {
+    highlightId: existing.id,
+    deletedAt: now.toISOString(),
+    recallCardsDeleted: deletedCards.length,
+    enrolmentsDeleted: deletedEnrolments.length,
   };
 }
 

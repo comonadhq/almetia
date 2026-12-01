@@ -12,8 +12,12 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@almetia/connectors": "workspace:*",
+    "@almetia/db": "workspace:*",
     "@almetia/logger": "workspace:*",
+    "@almetia/schemas": "workspace:*",
     "defuddle": "catalog:",
+    "drizzle-orm": "catalog:",
     "effect": "catalog:",
     "linkedom": "catalog:"
   },

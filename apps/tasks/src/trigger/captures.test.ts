@@ -5,6 +5,7 @@ import { resolve } from "node:path";
 import {
   bootSpaceDb,
   captureEvents,
+  captureUploads,
   chunks,
   documents,
   documentSnapshots,
@@ -2068,6 +2069,103 @@ describe("apps/tasks capture replay, URL status sync, and 30-day purge", () => {
       }
     } finally {
       await spaceDb.client`delete from auth.users where id = ${otherUserId}`;
+    }
+  });
+
+  test("replays capture_uploads imports through shared persistImportBatch and fails cleanly with upload_purged when upload is gone", async () => {
+    const uniq = randomUUID().slice(0, 8);
+    const clippingsText = [
+      `Replay Upload Book ${uniq} (Homer)`,
+      "- Your Highlight on page 1 | Location 10-12 | Added on Friday, November 1, 2026 9:00:00 AM",
+      "",
+      "Replay upload highlight text.",
+      "==========",
+    ].join("\n");
+    const byteSize = Buffer.byteLength(clippingsText, "utf8");
+    const sha256 = createHash("sha256")
+      .update(clippingsText, "utf8")
+      .digest("hex");
+    const claimOk = randomUUID();
+    const claimPurged = randomUUID();
+
+    const seeded = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const [upload] = await tx
+          .insert(captureUploads)
+          .values({
+            spaceId,
+            provider: "kindle_clippings",
+            filename: "clippings.txt",
+            contentType: "text/plain",
+            byteSize,
+            sha256,
+            contentText: clippingsText,
+          })
+          .returning({ id: captureUploads.id });
+        if (upload === undefined) throw new Error("Expected capture upload");
+
+        const payload = {
+          kind: "kindle_clippings",
+          uploadId: upload.id,
+          uploadSha256: sha256,
+        };
+        const insOk = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload, upload_id)
+          values (${spaceId}::uuid, 'kindle_clippings', ${`b16-upload-ok-${uniq}`}, 'dok', ${JSON.stringify(payload)}::jsonb, ${upload.id}::uuid)
+          returning id::text as id
+        `);
+        const okEventId = String(Array.from(insOk)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${okEventId}::uuid, ${claimOk}::uuid, 300)
+        `);
+
+        const purgedPayload = {
+          kind: "kindle_clippings",
+          uploadId: randomUUID(),
+          uploadSha256: sha256,
+        };
+        const insPurged = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload, upload_id)
+          values (${spaceId}::uuid, 'kindle_clippings', ${`b16-upload-purged-${uniq}`}, 'dpurged', ${JSON.stringify(purgedPayload)}::jsonb, null)
+          returning id::text as id
+        `);
+        const purgedEventId = String(Array.from(insPurged)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${purgedEventId}::uuid, ${claimPurged}::uuid, 300)
+        `);
+
+        return { okEventId, purgedEventId };
+      },
+    );
+
+    const replayOk = await executeCaptureReplay(
+      { spaceId, captureEventId: seeded.okEventId, claimToken: claimOk },
+      { spaceDb },
+    );
+    expect(replayOk.outcome).toBe("completed");
+
+    const [completedEvent] = await spaceDb.db
+      .select({ resultSummary: captureEvents.resultSummary })
+      .from(captureEvents)
+      .where(eq(captureEvents.id, seeded.okEventId));
+    expect(completedEvent?.resultSummary).toMatchObject({
+      documentsCreated: 1,
+      highlightsCreated: 1,
+    });
+
+    const replayPurged = await executeCaptureReplay(
+      {
+        spaceId,
+        captureEventId: seeded.purgedEventId,
+        claimToken: claimPurged,
+      },
+      { spaceDb },
+    );
+    expect(replayPurged.outcome).toBe("failed");
+    if (replayPurged.outcome === "failed") {
+      expect(replayPurged.errorCode).toBe("upload_purged");
     }
   });
 });

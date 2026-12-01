@@ -71,6 +71,7 @@ export type CaptureCompleteInput = {
   readonly resultDocumentId?: string | null;
   readonly resultHighlightId?: string | null;
   readonly resultNoteId?: string | null;
+  readonly resultSummary?: Readonly<Record<string, unknown>> | null;
   readonly resolvedToInbox?: boolean;
   readonly clearDestinationProject?: boolean;
 };
@@ -97,6 +98,7 @@ export type FencedCaptureMutationResult<
       readonly resultDocumentId?: string | null;
       readonly resultHighlightId?: string | null;
       readonly resultNoteId?: string | null;
+      readonly resultSummary?: Readonly<Record<string, unknown>> | null;
       readonly resolvedToInbox?: boolean;
       readonly clearDestinationProject?: boolean;
     }
@@ -188,12 +190,14 @@ const SqlCaptureRowSchema = z.object({
   state: CaptureEventStateSchema,
   payload: z.record(z.string(), z.unknown()).nullable(),
   payload_purged_at: z.string().nullable(),
+  upload_id: z.string().nullable(),
   destination_project_id: z.string().nullable(),
   fallback_to_inbox: z.boolean(),
   resolved_to_inbox: z.boolean(),
   result_document_id: z.string().nullable(),
   result_highlight_id: z.string().nullable(),
   result_note_id: z.string().nullable(),
+  result_summary: z.record(z.string(), z.unknown()).nullable(),
   error_code: z.string().nullable(),
   error_message: z.string().nullable(),
   retry_count: z.coerce.number().int().nonnegative(),
@@ -217,12 +221,14 @@ const SQL_CAPTURE_COLUMNS = sql`
   state,
   payload,
   to_char(payload_purged_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') as payload_purged_at,
+  upload_id::text as upload_id,
   destination_project_id::text as destination_project_id,
   fallback_to_inbox,
   resolved_to_inbox,
   result_document_id::text as result_document_id,
   result_highlight_id::text as result_highlight_id,
   result_note_id::text as result_note_id,
+  result_summary,
   error_code,
   error_message,
   retry_count,
@@ -248,6 +254,8 @@ function sqlRowToDetail(row: SqlCaptureRow): CaptureEventDetail {
     resultDocumentId: row.result_document_id,
     resultHighlightId: row.result_highlight_id,
     resultNoteId: row.result_note_id,
+    uploadId: row.upload_id,
+    resultSummary: row.result_summary,
     errorCode: row.error_code,
     errorMessage: row.error_message,
     retryCount: row.retry_count,
@@ -274,6 +282,8 @@ const CAPTURE_SUMMARY_COLUMNS = {
   resultDocumentId: captureEvents.resultDocumentId,
   resultHighlightId: captureEvents.resultHighlightId,
   resultNoteId: captureEvents.resultNoteId,
+  uploadId: captureEvents.uploadId,
+  resultSummary: captureEvents.resultSummary,
   errorCode: captureEvents.errorCode,
   errorMessage: captureEvents.errorMessage,
   retryCount: captureEvents.retryCount,
@@ -305,6 +315,8 @@ function drizzleRowToSummary(row: CaptureSummaryRow): CaptureEventSummary {
     resultDocumentId: row.resultDocumentId,
     resultHighlightId: row.resultHighlightId,
     resultNoteId: row.resultNoteId,
+    uploadId: row.uploadId,
+    resultSummary: row.resultSummary,
     errorCode: row.errorCode,
     errorMessage: row.errorMessage,
     retryCount: row.retryCount,
@@ -414,6 +426,7 @@ export async function recordCaptureEvent(
           idempotency_key,
           payload_digest,
           payload,
+          upload_id,
           destination_project_id,
           fallback_to_inbox
         ) values (
@@ -422,6 +435,7 @@ export async function recordCaptureEvent(
           ${idempotencyKey}::text,
           ${payloadDigest}::text,
           ${JSON.stringify(input.payload)}::jsonb,
+          ${input.uploadId ?? null}::uuid,
           ${storedProjectId}::uuid,
           ${fallbackToInbox}::boolean
         )
@@ -721,6 +735,10 @@ export async function completeCaptureEventInTx(
   spaceId: string,
   input: CaptureCompleteInput,
 ): Promise<CaptureTransitionOutcome> {
+  const resultSummaryJson =
+    input.resultSummary !== undefined && input.resultSummary !== null
+      ? JSON.stringify(input.resultSummary)
+      : null;
   const raw = await tx.execute(sql`
     select ${SQL_CAPTURE_COLUMNS}
     from public.complete_capture_event(
@@ -731,7 +749,8 @@ export async function completeCaptureEventInTx(
       ${input.resultHighlightId ?? null}::uuid,
       ${input.resultNoteId ?? null}::uuid,
       ${input.resolvedToInbox ?? false}::boolean,
-      ${input.clearDestinationProject ?? false}::boolean
+      ${input.clearDestinationProject ?? false}::boolean,
+      ${resultSummaryJson}::jsonb
     )
   `);
   const rows = z.array(SqlCaptureRowSchema).parse(Array.from(raw));
@@ -775,6 +794,9 @@ export async function runFencedCaptureMutation<
             : {}),
           ...(outcome.resultNoteId !== undefined
             ? { resultNoteId: outcome.resultNoteId }
+            : {}),
+          ...(outcome.resultSummary !== undefined
+            ? { resultSummary: outcome.resultSummary }
             : {}),
           ...(outcome.resolvedToInbox !== undefined
             ? { resolvedToInbox: outcome.resolvedToInbox }

@@ -1,0 +1,787 @@
+import { createHash } from "node:crypto";
+import { domainToUnicode } from "node:url";
+import {
+  type CanonicalContentFormat,
+  type CanonicalImportBatch,
+  computeHighlightHash,
+  normalizeBookKey,
+  normalizeBookTitle,
+  normalizeImportBatch,
+} from "@almetia/connectors";
+import {
+  type AlmetiaDb,
+  chunks,
+  documentSnapshots,
+  documents,
+  highlights,
+  sources,
+} from "@almetia/db";
+import { and, asc, eq, isNotNull, isNull, ne, sql } from "drizzle-orm";
+import {
+  canonicalizeUrl,
+  sanitize,
+  sanitizeMarkdown,
+  sanitizePlainTextSnapshot,
+} from "./extract";
+
+export interface CanonicalUrlDocumentRow {
+  readonly id: string;
+  readonly spaceId: string;
+  readonly title: string;
+  readonly canonicalUrl: string | null;
+  readonly asin: string | null;
+  readonly externalId: string | null;
+  readonly readingStatus: string;
+  readonly brainStatus: string;
+  readonly fetchStatus: string;
+  readonly fetchError: string | null;
+  readonly fetchAttempts: number;
+  readonly deletedAt: Date | null;
+}
+
+export const CANONICAL_URL_DOCUMENT_FIELDS = {
+  id: documents.id,
+  spaceId: documents.spaceId,
+  title: documents.title,
+  canonicalUrl: documents.canonicalUrl,
+  asin: documents.asin,
+  externalId: documents.externalId,
+  readingStatus: documents.readingStatus,
+  brainStatus: documents.brainStatus,
+  fetchStatus: documents.fetchStatus,
+  fetchError: documents.fetchError,
+  fetchAttempts: documents.fetchAttempts,
+  deletedAt: documents.deletedAt,
+};
+
+function isPgErrorCode(error: unknown, code: string): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  if ("code" in error && Reflect.get(error, "code") === code) return true;
+  if ("cause" in error) {
+    return isPgErrorCode(Reflect.get(error, "cause"), code);
+  }
+  return false;
+}
+
+export function tryCanonicalizeUrl(rawUrl: string): string | null {
+  try {
+    return canonicalizeUrl(rawUrl);
+  } catch {
+    return null;
+  }
+}
+
+function urlHostCandidates(canonicalUrl: string): readonly string[] {
+  const parsed = new URL(canonicalUrl);
+  const asciiHost = parsed.hostname.toLowerCase();
+  const unicodeHost = domainToUnicode(asciiHost).toLowerCase();
+  const hosts =
+    unicodeHost !== asciiHost ? [asciiHost, unicodeHost] : [asciiHost];
+  const defaultPort =
+    parsed.protocol === "https:"
+      ? "443"
+      : parsed.protocol === "http:"
+        ? "80"
+        : "";
+  const candidates = new Set<string>();
+  for (const host of hosts) {
+    if (parsed.port.length > 0) {
+      candidates.add(`${host}:${parsed.port}`);
+    } else {
+      candidates.add(host);
+      if (defaultPort.length > 0) {
+        candidates.add(`${host}:${defaultPort}`);
+      }
+    }
+  }
+  return Array.from(candidates);
+}
+
+export async function findDocumentByCanonicalUrl(
+  tx: AlmetiaDb,
+  spaceId: string,
+  canonicalUrl: string,
+  options?: { readonly includeDeleted?: boolean },
+): Promise<CanonicalUrlDocumentRow | undefined> {
+  const includeDeleted = options?.includeDeleted ?? false;
+  const activeFirstOrder = sql`case when ${documents.deletedAt} is null then 0 else 1 end`;
+  const exactWhere = includeDeleted
+    ? and(
+        eq(documents.spaceId, spaceId),
+        eq(documents.canonicalUrl, canonicalUrl),
+      )
+    : and(
+        eq(documents.spaceId, spaceId),
+        eq(documents.canonicalUrl, canonicalUrl),
+        isNull(documents.deletedAt),
+      );
+  const exactRows = await tx
+    .select(CANONICAL_URL_DOCUMENT_FIELDS)
+    .from(documents)
+    .where(exactWhere)
+    .orderBy(asc(activeFirstOrder), asc(documents.createdAt))
+    .limit(1);
+  if (exactRows[0] !== undefined) {
+    return exactRows[0];
+  }
+
+  const parsedCanonical = tryCanonicalizeUrl(canonicalUrl);
+  if (parsedCanonical === null) {
+    return undefined;
+  }
+
+  const hostCandidates = urlHostCandidates(parsedCanonical);
+  const hostExpr = sql`rtrim(lower(substring(btrim(${documents.canonicalUrl}) from '^[a-zA-Z][a-zA-Z0-9+.-]*://(?:[^/?#\\\\@]*@)?([^/?#\\\\]+)')), ':')`;
+  const legacyConditions = [
+    eq(documents.spaceId, spaceId),
+    isNotNull(documents.canonicalUrl),
+    sql`${hostExpr} in (${sql.join(
+      hostCandidates.map((host) => sql`${host}`),
+      sql`, `,
+    )})`,
+  ];
+  if (!includeDeleted) {
+    legacyConditions.push(isNull(documents.deletedAt));
+  }
+  const legacyCandidates = await tx
+    .select(CANONICAL_URL_DOCUMENT_FIELDS)
+    .from(documents)
+    .where(and(...legacyConditions))
+    .orderBy(asc(activeFirstOrder), asc(documents.createdAt));
+  return legacyCandidates.find(
+    (row) =>
+      row.canonicalUrl !== null &&
+      tryCanonicalizeUrl(row.canonicalUrl) === parsedCanonical,
+  );
+}
+
+export interface ImportSummary {
+  readonly sourceId: string;
+  readonly documentsCreated: number;
+  readonly documentsMatched: number;
+  readonly highlightsCreated: number;
+  readonly highlightsSkipped: number;
+  readonly recallCardsCreated: number;
+}
+
+export type EmbedTextsFn = (
+  texts: readonly string[],
+) => Promise<readonly (readonly number[])[]>;
+
+export interface PersistImportBatchOptions {
+  readonly bodyFormat?: CanonicalContentFormat;
+  readonly onFirstDocumentId?: (documentId: string) => void;
+  readonly embedTexts?: EmbedTextsFn;
+}
+
+interface MatchedImportDocument {
+  readonly id: string;
+  readonly asin: string | null;
+  readonly externalId: string | null;
+  readonly deletedAt: Date | null;
+}
+
+interface MatchedImportHighlight {
+  readonly id: string;
+  readonly text: string;
+  readonly note: string | null;
+  readonly importExternalId: string | null;
+  readonly importContentHash: string | null;
+  readonly deletedAt: Date | null;
+}
+
+async function ensureImportSource(
+  tx: AlmetiaDb,
+  spaceId: string,
+  kind: CanonicalImportBatch["sourceKind"],
+  name: string,
+): Promise<string> {
+  const now = new Date();
+  const inserted = await tx
+    .insert(sources)
+    .values({
+      spaceId,
+      kind,
+      name,
+      lastSyncedAt: now,
+    })
+    .onConflictDoNothing()
+    .returning({ id: sources.id });
+  if (inserted[0] !== undefined) {
+    return inserted[0].id;
+  }
+
+  const existing = await tx
+    .select({ id: sources.id })
+    .from(sources)
+    .where(
+      and(
+        eq(sources.spaceId, spaceId),
+        eq(sources.kind, kind),
+        eq(sources.name, name),
+        isNull(sources.deletedAt),
+      ),
+    )
+    .limit(1);
+  const row = existing[0];
+  if (row === undefined) {
+    throw new Error("Failed to resolve import Source row");
+  }
+  await tx
+    .update(sources)
+    .set({ lastSyncedAt: now })
+    .where(and(eq(sources.spaceId, spaceId), eq(sources.id, row.id)));
+  return row.id;
+}
+
+async function findExistingImportDocument(
+  tx: AlmetiaDb,
+  spaceId: string,
+  sourceId: string,
+  doc: CanonicalImportBatch["documents"][number],
+  normalizedUrl: string | null,
+): Promise<MatchedImportDocument | undefined> {
+  const activeFirstOrder = sql`case when ${documents.deletedAt} is null then 0 else 1 end`;
+
+  if (doc.asin !== null) {
+    const byAsin = await tx
+      .select({
+        id: documents.id,
+        asin: documents.asin,
+        externalId: documents.externalId,
+        deletedAt: documents.deletedAt,
+      })
+      .from(documents)
+      .where(and(eq(documents.spaceId, spaceId), eq(documents.asin, doc.asin)))
+      .orderBy(asc(activeFirstOrder), asc(documents.createdAt))
+      .limit(1);
+    if (byAsin[0] !== undefined) {
+      return byAsin[0];
+    }
+  }
+
+  if (normalizedUrl !== null) {
+    const byUrl = await findDocumentByCanonicalUrl(tx, spaceId, normalizedUrl, {
+      includeDeleted: true,
+    });
+    if (byUrl !== undefined) {
+      return {
+        id: byUrl.id,
+        asin: byUrl.asin,
+        externalId: byUrl.externalId,
+        deletedAt: byUrl.deletedAt,
+      };
+    }
+  }
+
+  if (doc.externalId !== null) {
+    const sameSourceOrder = sql`case when ${documents.sourceId} = ${sourceId}::uuid then 0 else 1 end`;
+    const byExt = await tx
+      .select({
+        id: documents.id,
+        asin: documents.asin,
+        externalId: documents.externalId,
+        deletedAt: documents.deletedAt,
+      })
+      .from(documents)
+      .where(
+        and(
+          eq(documents.spaceId, spaceId),
+          eq(documents.externalId, doc.externalId),
+        ),
+      )
+      .orderBy(
+        asc(activeFirstOrder),
+        asc(sameSourceOrder),
+        asc(documents.createdAt),
+      )
+      .limit(1);
+    if (byExt[0] !== undefined) {
+      return byExt[0];
+    }
+  }
+
+  if (doc.kind === "book" && normalizeBookTitle(doc.title).length > 0) {
+    const targetKey = normalizeBookKey(doc.title, doc.author);
+    const bookRows = await tx
+      .select({
+        id: documents.id,
+        title: documents.title,
+        author: documents.author,
+        asin: documents.asin,
+        externalId: documents.externalId,
+        deletedAt: documents.deletedAt,
+      })
+      .from(documents)
+      .where(and(eq(documents.spaceId, spaceId), eq(documents.kind, "book")))
+      .orderBy(asc(activeFirstOrder), asc(documents.createdAt));
+    const matchedBook = bookRows.find(
+      (row) => normalizeBookKey(row.title, row.author) === targetKey,
+    );
+    if (matchedBook !== undefined) {
+      return {
+        id: matchedBook.id,
+        asin: matchedBook.asin,
+        externalId: matchedBook.externalId,
+        deletedAt: matchedBook.deletedAt,
+      };
+    }
+  }
+
+  return undefined;
+}
+
+async function tryBackfillDocumentAsin(
+  tx: AlmetiaDb,
+  spaceId: string,
+  documentId: string,
+  asin: string,
+): Promise<void> {
+  const existingHolder = await tx
+    .select({ id: documents.id })
+    .from(documents)
+    .where(
+      and(
+        eq(documents.spaceId, spaceId),
+        eq(documents.asin, asin),
+        ne(documents.id, documentId),
+        isNull(documents.deletedAt),
+      ),
+    )
+    .limit(1);
+  if (existingHolder[0] !== undefined) {
+    return;
+  }
+
+  try {
+    await tx.transaction(async (sp) => {
+      await sp
+        .update(documents)
+        .set({ asin })
+        .where(
+          and(
+            eq(documents.spaceId, spaceId),
+            eq(documents.id, documentId),
+            isNull(documents.asin),
+            isNull(documents.deletedAt),
+          ),
+        );
+    });
+  } catch (error) {
+    if (!isPgErrorCode(error, "23505")) {
+      throw error;
+    }
+  }
+}
+
+async function findExistingImportHighlight(
+  tx: AlmetiaDb,
+  spaceId: string,
+  documentId: string,
+  importExternalId: string | null,
+  importContentHash: string,
+): Promise<MatchedImportHighlight | undefined> {
+  const activeFirstOrder = sql`case when ${highlights.deletedAt} is null then 0 else 1 end`;
+  const fields = {
+    id: highlights.id,
+    text: highlights.text,
+    note: highlights.note,
+    importExternalId: highlights.importExternalId,
+    importContentHash: highlights.importContentHash,
+    deletedAt: highlights.deletedAt,
+  };
+
+  if (importExternalId !== null) {
+    const byExt = await tx
+      .select(fields)
+      .from(highlights)
+      .where(
+        and(
+          eq(highlights.spaceId, spaceId),
+          eq(highlights.documentId, documentId),
+          eq(highlights.importExternalId, importExternalId),
+        ),
+      )
+      .limit(1);
+    if (byExt[0] !== undefined) {
+      return byExt[0];
+    }
+  }
+
+  const byImportHash = await tx
+    .select(fields)
+    .from(highlights)
+    .where(
+      and(
+        eq(highlights.spaceId, spaceId),
+        eq(highlights.documentId, documentId),
+        eq(highlights.importContentHash, importContentHash),
+      ),
+    )
+    .orderBy(asc(activeFirstOrder), asc(highlights.createdAt))
+    .limit(1);
+  if (byImportHash[0] !== undefined) {
+    return byImportHash[0];
+  }
+
+  const byLiveHash = await tx
+    .select(fields)
+    .from(highlights)
+    .where(
+      and(
+        eq(highlights.spaceId, spaceId),
+        eq(highlights.documentId, documentId),
+        eq(highlights.contentHash, importContentHash),
+      ),
+    )
+    .orderBy(asc(activeFirstOrder), asc(highlights.createdAt))
+    .limit(1);
+  return byLiveHash[0];
+}
+
+async function defaultEmbedTexts(
+  texts: readonly string[],
+): Promise<readonly (readonly number[])[]> {
+  return texts.map(() => []);
+}
+
+export async function persistImportBatch(
+  tx: AlmetiaDb,
+  spaceId: string,
+  batch: CanonicalImportBatch,
+  options?: PersistImportBatchOptions,
+): Promise<ImportSummary> {
+  const normalizedBatch = normalizeImportBatch(batch);
+  const embedTexts = options?.embedTexts ?? defaultEmbedTexts;
+  const sourceId = await ensureImportSource(
+    tx,
+    spaceId,
+    normalizedBatch.sourceKind,
+    normalizedBatch.sourceName,
+  );
+
+  let documentsCreated = 0;
+  let documentsMatched = 0;
+  let highlightsCreated = 0;
+  let highlightsSkipped = 0;
+  const recallCardsCreated = 0;
+  let notifiedFirstDocument = false;
+
+  for (const doc of normalizedBatch.documents) {
+    const normalizedUrl =
+      doc.canonicalUrl !== null
+        ? (tryCanonicalizeUrl(doc.canonicalUrl) ?? doc.canonicalUrl)
+        : null;
+
+    const matched = await findExistingImportDocument(
+      tx,
+      spaceId,
+      sourceId,
+      doc,
+      normalizedUrl,
+    );
+
+    let documentId: string;
+    let isDeletedDocument = false;
+
+    if (matched !== undefined) {
+      documentId = matched.id;
+      documentsMatched += 1;
+      isDeletedDocument = matched.deletedAt !== null;
+      if (!isDeletedDocument && matched.asin === null && doc.asin !== null) {
+        await tryBackfillDocumentAsin(tx, spaceId, matched.id, doc.asin);
+      }
+    } else {
+      const insertedDocs = await tx
+        .insert(documents)
+        .values({
+          spaceId,
+          sourceId,
+          kind: doc.kind,
+          title: doc.title,
+          author: doc.author,
+          canonicalUrl: normalizedUrl,
+          asin: doc.asin,
+          externalId: doc.externalId,
+          readingStatus: doc.readingStatus,
+          brainStatus: doc.brainStatus,
+          fetchStatus: "ready",
+        })
+        .onConflictDoNothing()
+        .returning({ id: documents.id });
+      const created = insertedDocs[0];
+      if (created === undefined) {
+        const raced = await findExistingImportDocument(
+          tx,
+          spaceId,
+          sourceId,
+          doc,
+          normalizedUrl,
+        );
+        if (raced === undefined) {
+          throw new Error("Failed to insert or match import Document");
+        }
+        documentId = raced.id;
+        documentsMatched += 1;
+        isDeletedDocument = raced.deletedAt !== null;
+      } else {
+        documentId = created.id;
+        documentsCreated += 1;
+
+        if (doc.htmlContent !== null && doc.htmlContent.trim().length > 0) {
+          const bodyFormat: CanonicalContentFormat =
+            options?.bodyFormat ??
+            doc.contentFormat ??
+            (normalizedBatch.sourceKind === "newsletter" ? "text" : "html");
+          const snapshotContent =
+            bodyFormat === "text"
+              ? sanitizePlainTextSnapshot(doc.htmlContent)
+              : {
+                  sanitizedHtml: sanitize(doc.htmlContent),
+                  markdownContent: sanitizeMarkdown(doc.htmlContent),
+                };
+          const { sanitizedHtml, markdownContent } = snapshotContent;
+          const snapshotHash = createHash("sha256")
+            .update(`${markdownContent}\0${sanitizedHtml}`, "utf8")
+            .digest("hex");
+          await tx.insert(documentSnapshots).values({
+            spaceId,
+            documentId,
+            markdownContent,
+            sanitizedHtml,
+            contentHash: snapshotHash,
+            extractedWith: normalizedBatch.sourceKind,
+          });
+          const docVectors = await embedTexts([
+            `${doc.title}\n\n${markdownContent.slice(0, 6_000)}`,
+          ]);
+          const docEmbedding = docVectors[0];
+          await tx.insert(chunks).values({
+            spaceId,
+            documentId,
+            chunkIndex: 0,
+            content: markdownContent.slice(0, 12_000),
+            embedding:
+              docEmbedding !== undefined && docEmbedding.length === 1536
+                ? [...docEmbedding]
+                : null,
+          });
+        }
+      }
+    }
+
+    if (!notifiedFirstDocument) {
+      notifiedFirstDocument = true;
+      options?.onFirstDocumentId?.(documentId);
+    }
+
+    if (isDeletedDocument) {
+      highlightsSkipped += doc.highlights.length;
+      continue;
+    }
+
+    if (doc.highlights.length > 0) {
+      const activeDocLock = await tx
+        .select({ id: documents.id })
+        .from(documents)
+        .where(
+          and(
+            eq(documents.spaceId, spaceId),
+            eq(documents.id, documentId),
+            isNull(documents.deletedAt),
+          ),
+        )
+        .limit(1)
+        .for("no key update");
+      if (activeDocLock[0] === undefined) {
+        highlightsSkipped += doc.highlights.length;
+        continue;
+      }
+    }
+
+    const chunkUpdates: {
+      readonly id: string;
+      readonly chunkText: string;
+      readonly isExisting: boolean;
+    }[] = [];
+
+    for (const hl of doc.highlights) {
+      const importExternalId = hl.externalId?.trim() || null;
+      const importContentHash = computeHighlightHash(
+        documentId,
+        hl.text,
+        hl.locationStart,
+      );
+      const existingHl = await findExistingImportHighlight(
+        tx,
+        spaceId,
+        documentId,
+        importExternalId,
+        importContentHash,
+      );
+
+      if (existingHl !== undefined) {
+        if (existingHl.deletedAt === null) {
+          const incomingNote = hl.note?.trim() || null;
+          const localNoteEmpty =
+            existingHl.note === null || existingHl.note.trim().length === 0;
+          const shouldFillNote = incomingNote !== null && localNoteEmpty;
+          const shouldBackfillExternalId =
+            existingHl.importExternalId === null && importExternalId !== null;
+          const shouldBackfillImportHash =
+            existingHl.importContentHash === null;
+
+          if (
+            shouldFillNote ||
+            shouldBackfillExternalId ||
+            shouldBackfillImportHash
+          ) {
+            const patch: {
+              note?: string;
+              importExternalId?: string;
+              importContentHash?: string;
+            } = {};
+            if (shouldFillNote && incomingNote !== null) {
+              patch.note = incomingNote;
+            }
+            if (shouldBackfillExternalId && importExternalId !== null) {
+              patch.importExternalId = importExternalId;
+            }
+            if (shouldBackfillImportHash) {
+              patch.importContentHash = importContentHash;
+            }
+
+            try {
+              await tx.transaction(async (sp) => {
+                await sp
+                  .update(highlights)
+                  .set(patch)
+                  .where(
+                    and(
+                      eq(highlights.spaceId, spaceId),
+                      eq(highlights.id, existingHl.id),
+                      isNull(highlights.deletedAt),
+                    ),
+                  );
+              });
+            } catch (error) {
+              if (!isPgErrorCode(error, "23505")) {
+                throw error;
+              }
+              if (shouldFillNote && incomingNote !== null) {
+                await tx
+                  .update(highlights)
+                  .set({ note: incomingNote })
+                  .where(
+                    and(
+                      eq(highlights.spaceId, spaceId),
+                      eq(highlights.id, existingHl.id),
+                      isNull(highlights.deletedAt),
+                    ),
+                  );
+              }
+            }
+
+            if (shouldFillNote && incomingNote !== null) {
+              chunkUpdates.push({
+                id: existingHl.id,
+                chunkText: `${existingHl.text}\n\nNote: ${incomingNote}`,
+                isExisting: true,
+              });
+            }
+          }
+        }
+        highlightsSkipped += 1;
+        continue;
+      }
+
+      const insertedHl = await tx
+        .insert(highlights)
+        .values({
+          spaceId,
+          documentId,
+          text: hl.text,
+          note: hl.note,
+          color: hl.color,
+          locationStart: hl.locationStart,
+          locationEnd: hl.locationEnd,
+          chapter: hl.chapter,
+          contentHash: importContentHash,
+          importExternalId,
+          importContentHash,
+        })
+        .onConflictDoNothing()
+        .returning({ id: highlights.id });
+
+      const hlRow = insertedHl[0];
+      if (hlRow === undefined) {
+        highlightsSkipped += 1;
+        continue;
+      }
+      highlightsCreated += 1;
+
+      chunkUpdates.push({
+        id: hlRow.id,
+        chunkText: hl.note ? `${hl.text}\n\nNote: ${hl.note}` : hl.text,
+        isExisting: false,
+      });
+    }
+
+    if (chunkUpdates.length > 0) {
+      const hlEmbeddings = await embedTexts(
+        chunkUpdates.map((item) => item.chunkText),
+      );
+      for (const [idx, item] of chunkUpdates.entries()) {
+        const embedding = hlEmbeddings[idx];
+        const vector =
+          embedding !== undefined && embedding.length === 1536
+            ? [...embedding]
+            : null;
+        if (item.isExisting) {
+          const updatedChunks = await tx
+            .update(chunks)
+            .set({
+              content: item.chunkText,
+              embedding: vector,
+            })
+            .where(
+              and(
+                eq(chunks.spaceId, spaceId),
+                eq(chunks.highlightId, item.id),
+                isNull(chunks.deletedAt),
+              ),
+            )
+            .returning({ id: chunks.id });
+          if (updatedChunks.length === 0) {
+            await tx.insert(chunks).values({
+              spaceId,
+              documentId,
+              highlightId: item.id,
+              chunkIndex: 0,
+              content: item.chunkText,
+              embedding: vector,
+            });
+          }
+        } else {
+          await tx.insert(chunks).values({
+            spaceId,
+            documentId,
+            highlightId: item.id,
+            chunkIndex: 0,
+            content: item.chunkText,
+            embedding: vector,
+          });
+        }
+      }
+    }
+  }
+
+  return {
+    sourceId,
+    documentsCreated,
+    documentsMatched,
+    highlightsCreated,
+    highlightsSkipped,
+    recallCardsCreated,
+  };
+}

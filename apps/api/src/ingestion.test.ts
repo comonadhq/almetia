@@ -2,16 +2,19 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { parseInboundNewsletter } from "@almetia/connectors";
 import {
   bootSpaceDb,
+  captureEvents,
+  chunks,
   documents,
   documentSnapshots,
   highlights,
+  learningEnrolments,
   recallCards,
   type SpaceDb,
   spaces,
   withSpaceTransaction,
 } from "@almetia/db";
 import { createInMemoryJobTransport, type JobTransport } from "@almetia/jobs";
-import { and, eq } from "drizzle-orm";
+import { and, eq, isNull } from "drizzle-orm";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { z } from "zod";
 import { createApiApp } from "./app";
@@ -1669,5 +1672,313 @@ describe("apps/api ingestion and triage doors [control:ingestion-idempotent]", (
       fetchError: null,
       fetchAttempts: 1,
     });
+  });
+
+  test("uploads via captures.upload, returns stored result_summary after 30-day purge, and guards highlights.update/delete across repeat imports", async () => {
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/ing", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+    });
+
+    const rwFile = JSON.stringify({
+      results: [
+        {
+          user_book_id: 9801,
+          title: "Antifragile",
+          author: "Nassim Nicholas Taleb",
+          category: "books",
+          asin: "B000ANTIFRAG1",
+          highlights: [
+            {
+              id: 41001,
+              text: "Wind extinguishes a candle and energizes fire.",
+              note: null,
+              location: 100,
+            },
+            {
+              id: 41002,
+              text: "Some things benefit from shocks.",
+              note: "Keep this highlight",
+              location: 100,
+            },
+            {
+              id: 41003,
+              text: "Delete me and never resurrect.",
+              note: null,
+              location: 200,
+            },
+          ],
+        },
+      ],
+    });
+
+    const uploadResp = await app.request("/v1/captures/uploads", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        provider: "readwise",
+        filename: "readwise-b16.json",
+        contentType: "application/json",
+        contentText: rwFile,
+      }),
+    });
+    expect(uploadResp.status).toBe(200);
+    const uploaded = z
+      .object({
+        upload: z.object({
+          id: z.uuid(),
+          byteSize: z.number().int().positive(),
+        }),
+      })
+      .parse(await uploadResp.json());
+
+    const importResp = await app.request("/v1/ingestion/readwise", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        format: "v2_json",
+        uploadId: uploaded.upload.id,
+        idempotencyKey: "b16-upload-key-1",
+      }),
+    });
+    expect(importResp.status).toBe(200);
+    const importBody = z
+      .object({
+        sourceId: z.uuid(),
+        documentsCreated: z.number(),
+        documentsMatched: z.number(),
+        highlightsCreated: z.number(),
+        highlightsSkipped: z.number(),
+        captureEventId: z.uuid(),
+      })
+      .parse(await importResp.json());
+    expect(importBody.documentsCreated).toBe(1);
+    expect(importBody.highlightsCreated).toBe(3);
+
+    const antifragileDocs = await spaceDb.db
+      .select({ id: documents.id })
+      .from(documents)
+      .where(
+        and(
+          eq(documents.spaceId, spaceId),
+          eq(documents.asin, "B000ANTIFRAG1"),
+        ),
+      );
+    const docId = antifragileDocs[0]?.id ?? "";
+    expect(docId.length).toBeGreaterThan(0);
+
+    const hlRows = await spaceDb.db
+      .select()
+      .from(highlights)
+      .where(
+        and(
+          eq(highlights.spaceId, spaceId),
+          eq(highlights.documentId, docId),
+          isNull(highlights.deletedAt),
+        ),
+      );
+    const hl1 = hlRows.find((r) => r.importExternalId === "readwise:v2:41001");
+    const hl2 = hlRows.find((r) => r.importExternalId === "readwise:v2:41002");
+    const hl3 = hlRows.find((r) => r.importExternalId === "readwise:v2:41003");
+    expect(hl1).toBeDefined();
+    expect(hl2).toBeDefined();
+    expect(hl3).toBeDefined();
+    if (hl1 === undefined || hl2 === undefined || hl3 === undefined) return;
+
+    const collisionResp = await app.request("/v1/highlights", {
+      method: "PATCH",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        id: hl1.id,
+        text: hl2.text,
+      }),
+    });
+    expect(collisionResp.status).toBe(409);
+    const collisionBody = z
+      .object({
+        reason: z.literal("target_conflict"),
+        existingHighlightId: z.uuid(),
+      })
+      .parse(await collisionResp.json());
+    expect(collisionBody.existingHighlightId).toBe(hl2.id);
+
+    const updateResp = await app.request("/v1/highlights", {
+      method: "PATCH",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        id: hl1.id,
+        text: "Wind extinguishes a candle, yet fuels fire.",
+        note: "Custom reader note",
+      }),
+    });
+    expect(updateResp.status).toBe(200);
+
+    const [hl1AfterEdit] = await spaceDb.db
+      .select()
+      .from(highlights)
+      .where(eq(highlights.id, hl1.id));
+    expect(hl1AfterEdit?.importExternalId).toBe("readwise:v2:41001");
+    expect(hl1AfterEdit?.importContentHash).toBe(hl1.importContentHash);
+    expect(hl1AfterEdit?.contentHash).not.toBe(hl1.contentHash);
+
+    const [hl1Chunk] = await spaceDb.db
+      .select({ content: chunks.content })
+      .from(chunks)
+      .where(and(eq(chunks.highlightId, hl1.id), isNull(chunks.deletedAt)));
+    expect(hl1Chunk?.content).toContain("Custom reader note");
+
+    await spaceDb.db.insert(recallCards).values({
+      spaceId,
+      highlightId: hl3.id,
+      mode: "cloze",
+      front: "Delete {{c1::me}}",
+    });
+    await spaceDb.db.insert(learningEnrolments).values({
+      spaceId,
+      highlightId: hl3.id,
+      status: "active",
+    });
+
+    const deleteResp = await app.request(`/v1/highlights?id=${hl3.id}`, {
+      method: "DELETE",
+      headers: { authorization: `Bearer ${jwt}` },
+    });
+    expect(deleteResp.status).toBe(200);
+    const deleteBody = z
+      .object({
+        highlightId: z.uuid(),
+        recallCardsDeleted: z.number(),
+        enrolmentsDeleted: z.number(),
+      })
+      .parse(await deleteResp.json());
+    expect(deleteBody.highlightId).toBe(hl3.id);
+    expect(deleteBody.recallCardsDeleted).toBe(1);
+    expect(deleteBody.enrolmentsDeleted).toBe(1);
+
+    const activeCardsAfterDel = await spaceDb.db
+      .select({ id: recallCards.id })
+      .from(recallCards)
+      .where(
+        and(eq(recallCards.highlightId, hl3.id), isNull(recallCards.deletedAt)),
+      );
+    expect(activeCardsAfterDel).toHaveLength(0);
+
+    const activeEnrolAfterDel = await spaceDb.db
+      .select({ id: learningEnrolments.id })
+      .from(learningEnrolments)
+      .where(
+        and(
+          eq(learningEnrolments.highlightId, hl3.id),
+          isNull(learningEnrolments.deletedAt),
+        ),
+      );
+    expect(activeEnrolAfterDel).toHaveLength(0);
+
+    await spaceDb.client`
+      update public.capture_events
+         set completed_at = now() - interval '35 days'
+       where id = ${importBody.captureEventId}::uuid
+    `;
+    await spaceDb.client`select private.purge_completed_capture_payloads(30)`;
+
+    const [purgedCapture] = await spaceDb.db
+      .select({
+        payload: captureEvents.payload,
+        uploadId: captureEvents.uploadId,
+        resultSummary: captureEvents.resultSummary,
+      })
+      .from(captureEvents)
+      .where(eq(captureEvents.id, importBody.captureEventId));
+    expect(purgedCapture?.payload).toBeNull();
+    expect(purgedCapture?.uploadId).toBeNull();
+    expect(purgedCapture?.resultSummary).not.toBeNull();
+
+    const repeatSamePayloadResp = await app.request("/v1/ingestion/readwise", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        format: "v2_json",
+        payload: JSON.parse(rwFile),
+        idempotencyKey: "b16-fresh-repeat-key",
+      }),
+    });
+    expect(repeatSamePayloadResp.status).toBe(200);
+    const repeatFreshBody = z
+      .object({
+        sourceId: z.uuid(),
+        documentsCreated: z.number(),
+        documentsMatched: z.number(),
+        highlightsCreated: z.number(),
+        highlightsSkipped: z.number(),
+        captureEventId: z.uuid(),
+      })
+      .parse(await repeatSamePayloadResp.json());
+    expect(repeatFreshBody).toMatchObject({
+      documentsCreated: 0,
+      documentsMatched: 1,
+      highlightsCreated: 0,
+      highlightsSkipped: 3,
+    });
+
+    await spaceDb.client`
+      update public.capture_events
+         set completed_at = now() - interval '35 days'
+       where id = ${repeatFreshBody.captureEventId}::uuid
+    `;
+    await spaceDb.client`select private.purge_completed_capture_payloads(30)`;
+
+    const replayAfterPurgeResp = await app.request("/v1/ingestion/readwise", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        format: "v2_json",
+        payload: JSON.parse(rwFile),
+        idempotencyKey: "b16-fresh-repeat-key",
+      }),
+    });
+    expect(replayAfterPurgeResp.status).toBe(200);
+    expect(await replayAfterPurgeResp.json()).toMatchObject({
+      sourceId: repeatFreshBody.sourceId,
+      documentsCreated: 0,
+      documentsMatched: 1,
+      highlightsCreated: 0,
+      highlightsSkipped: 3,
+      captureEventId: repeatFreshBody.captureEventId,
+    });
+
+    const activeAfterRepeat = await spaceDb.db
+      .select()
+      .from(highlights)
+      .where(
+        and(
+          eq(highlights.spaceId, spaceId),
+          eq(highlights.documentId, docId),
+          isNull(highlights.deletedAt),
+        ),
+      );
+    expect(activeAfterRepeat).toHaveLength(2);
+    expect(activeAfterRepeat.find((r) => r.id === hl1.id)?.text).toBe(
+      "Wind extinguishes a candle, yet fuels fire.",
+    );
+    expect(activeAfterRepeat.find((r) => r.id === hl3.id)).toBeUndefined();
   });
 });
