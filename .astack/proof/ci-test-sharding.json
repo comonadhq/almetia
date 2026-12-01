@@ -1,0 +1,214 @@
+{
+  "version": 1,
+  "change": "ci-test-sharding",
+  "base": "1c84acb6efffb4b8ae5de18cacabe22674135f59",
+  "scope": [
+    {
+      "path": ".astack/proof/*",
+      "obligation": "CI-SHARD-COVERAGE"
+    },
+    {
+      "path": ".github/workflows/check.yml",
+      "obligation": "CI-SHARD-COVERAGE"
+    },
+    {
+      "path": "tooling/ci-shard.ts",
+      "obligation": "CI-SHARD-BALANCE"
+    },
+    {
+      "path": "tooling/ci-shard.test.ts",
+      "obligation": "CI-SHARD-BALANCE"
+    },
+    {
+      "path": "tooling/ci/test-timings.json",
+      "obligation": "CI-SHARD-BALANCE"
+    },
+    {
+      "path": "tooling/ci-workflow.test.ts",
+      "obligation": "CI-SHARD-COVERAGE"
+    },
+    {
+      "path": "tooling/e2e/playwright.config.ts",
+      "obligation": "CI-SHARD-BALANCE"
+    },
+    {
+      "path": "tooling/e2e/ui-smoke-helpers.ts",
+      "obligation": "CI-SHARD-BALANCE"
+    },
+    {
+      "path": "tooling/e2e/ui-smoke*.spec.ts",
+      "obligation": "CI-SHARD-BALANCE"
+    },
+    {
+      "path": "tooling/ui-controls-scan.ts",
+      "obligation": "CI-SHARD-COVERAGE"
+    },
+    {
+      "path": "tooling/ui-controls.test.ts",
+      "obligation": "CI-SHARD-COVERAGE"
+    },
+    {
+      "path": "tooling/e2e/pilot-m2/portal.test.ts",
+      "obligation": "CI-SHARD-COVERAGE"
+    },
+    {
+      "path": "formal/CiSharding.tla",
+      "obligation": "CI-SHARD-COVERAGE"
+    },
+    {
+      "path": "formal/CiSharding.cfg",
+      "obligation": "CI-SHARD-COVERAGE"
+    },
+    {
+      "path": "formal/ci-sharding-contract.md",
+      "obligation": "CI-SHARD-COVERAGE"
+    },
+    {
+      "path": "formal/ci-sharding-links.json",
+      "obligation": "CI-SHARD-COVERAGE"
+    }
+  ],
+  "domain": {
+    "context": "Almetia",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "tooling/ci-shard.ts",
+      "symbol": "assignShards"
+    },
+    "terms": ["Space", "Document", "Highlight"],
+    "invariants": [
+      {
+        "name": "Verified sharded runs execute every expected test file on isolated throwaway stacks",
+        "modelRef": "VerifiedCoversAllFilesAndIsolatesStacks"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0001-the-tenant-is-the-space-one-per-user.md",
+        "decision": "D1"
+      }
+    ],
+    "controls": {
+      "matrix": "formal/ci-sharding-links.json",
+      "criteria": ["CI-SHARD-BALANCE", "CI-SHARD-COVERAGE"]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "pure"
+    },
+    "objects": [
+      {
+        "name": "ShardAssignment",
+        "link": {
+          "path": "tooling/ci-shard.ts",
+          "symbol": "ShardAssignment"
+        }
+      },
+      {
+        "name": "ShardVerificationResult",
+        "link": {
+          "path": "tooling/ci-shard.ts",
+          "symbol": "ShardVerificationResult"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "assignShards",
+        "from": "ShardAssignment",
+        "to": "ShardAssignment",
+        "link": {
+          "path": "tooling/ci-shard.ts",
+          "symbol": "assignShards"
+        },
+        "effects": []
+      },
+      {
+        "name": "verifyShardReports",
+        "from": "ShardVerificationResult",
+        "to": "ShardVerificationResult",
+        "link": {
+          "path": "tooling/ci-shard.ts",
+          "symbol": "verifyShardReports"
+        },
+        "effects": []
+      }
+    ],
+    "composites": [],
+    "equality": "Exact union coverage with deterministic longest-first shard assignment",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:ci-shard-balance"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:ci-shard-coverage"
+      }
+    ],
+    "typedWitness": "tooling/ci-shard.test.ts"
+  },
+  "abstraction": {
+    "hides": "Duration-balanced shard assignment, per-file timing capture, running-average updates, and union coverage verification behind tooling/ci-shard.ts.",
+    "callersKnow": [
+      "Every DB and UI shard runs on an isolated runner with its own throwaway Supabase stack.",
+      "The test and test-ui rollup jobs verify that all expected test files executed with zero gaps or duplicates.",
+      "Main branch pushes merge running-average file durations into tooling/ci/test-timings.json."
+    ],
+    "deletionTest": "Removing tooling/ci-shard.ts reverts UI smoke to one 75-second spec file and removes shard coverage verification.",
+    "alternatives": [
+      {
+        "name": "Count-based Playwright --shard=N/M without splitting ui-smoke.spec.ts",
+        "rejectedBecause": "A single spec file cannot split across Playwright shards and had two tests exceeding 36 s each."
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "tooling/ci-shard.ts",
+          "symbol": "assignShards"
+        },
+        "modelAction": "ExecuteShards"
+      },
+      {
+        "concrete": {
+          "path": "tooling/ci-shard.ts",
+          "symbol": "verifyShardReports"
+        },
+        "modelAction": "VerifyShards"
+      }
+    ],
+    "omitted": [
+      "Live runner wall-clock variance across shards is measured over 3 real pull_request runs."
+    ]
+  },
+  "model": {
+    "module": "formal/CiSharding.tla",
+    "config": "formal/CiSharding.cfg",
+    "dependencies": [],
+    "bounds": [
+      "Finite lifecycle from shard planning to execution to verified coverage over isolated stacks."
+    ],
+    "fairness": ["Weak fairness on ProgressAction"],
+    "invariants": ["TypeOK", "VerifiedCoversAllFilesAndIsolatesStacks"],
+    "properties": ["EventuallyVerified"]
+  },
+  "negative": {
+    "file": "formal/CiSharding.tla",
+    "action": "VerifyShards",
+    "original": "  /\\ allFilesCovered = TRUE",
+    "replacement": "  /\\ TRUE",
+    "defect": "Removing the allFilesCovered guard lets a sharded run claim verification when test files were dropped.",
+    "expect": {
+      "kind": "invariant",
+      "name": "VerifiedCoversAllFilesAndIsolatesStacks"
+    }
+  },
+  "limits": [
+    "Finite model checks shard lifecycle ordering, full coverage requirement, and stack isolation.",
+    "Actual shard balance within 15% of mean is verified on live GitHub Actions pull_request runs."
+  ]
+}

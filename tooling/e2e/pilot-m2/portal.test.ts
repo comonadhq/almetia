@@ -37,7 +37,7 @@ import {
   type ViewItems,
 } from "../../../apps/app/src/lib/latest-request";
 import { parseTargetConflict } from "../../../apps/app/src/lib/portal-m2";
-import { scanRawControls } from "../../ui-controls.test";
+import { scanRawControls } from "../../ui-controls-scan";
 
 const ROOT = resolve(import.meta.dir, "../../..");
 const DB_URL =
