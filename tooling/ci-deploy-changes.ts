@@ -419,15 +419,26 @@ export interface WorkflowJobSummary {
   readonly steps?: readonly WorkflowJobStepSummary[] | undefined;
 }
 
-function resolveEffectiveJobConclusion(job: WorkflowJobSummary): string | null {
-  if (job.status !== "completed" || job.conclusion !== "success") {
-    return job.conclusion;
-  }
+function resolveEffectiveDeployOutcome(job: WorkflowJobSummary): {
+  readonly status: string;
+  readonly conclusion: string | null;
+} {
   const deployStep = job.steps?.find((step) => step.name.startsWith("Deploy "));
-  if (deployStep !== undefined && deployStep.conclusion !== "success") {
-    return deployStep.conclusion ?? "skipped";
+  if (deployStep !== undefined) {
+    if (
+      deployStep.status === "completed" &&
+      deployStep.conclusion === "success"
+    ) {
+      return { status: "completed", conclusion: "success" };
+    }
+    if (job.status === "completed" && job.conclusion === "success") {
+      return {
+        status: "completed",
+        conclusion: deployStep.conclusion ?? "skipped",
+      };
+    }
   }
-  return "success";
+  return { status: job.status, conclusion: job.conclusion };
 }
 
 export function selectDeployJobOutcome(
@@ -445,9 +456,12 @@ export function selectDeployJobOutcome(
 
   for (const job of jobs) {
     if (job.name !== targetJobName) continue;
-    const effectiveConclusion = resolveEffectiveJobConclusion(job);
-    if (job.status === "completed" && effectiveConclusion === "success") {
-      return { status: "completed", conclusion: "success" };
+    const effective = resolveEffectiveDeployOutcome(job);
+    if (
+      effective.status === "completed" &&
+      effective.conclusion === "success"
+    ) {
+      return effective;
     }
     const attempt = job.run_attempt ?? 1;
     const startedMs =
@@ -459,8 +473,8 @@ export function selectDeployJobOutcome(
       (attempt === latest.attempt && safeStartedMs >= latest.startedMs)
     ) {
       latest = {
-        status: job.status,
-        conclusion: effectiveConclusion,
+        status: effective.status,
+        conclusion: effective.conclusion,
         attempt,
         startedMs: safeStartedMs,
       };

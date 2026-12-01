@@ -381,6 +381,96 @@ describe("tooling/ci-deploy-changes", () => {
       conclusion: "skipped",
     });
 
+    expect(
+      selectDeployJobOutcome(
+        [
+          {
+            name: "deploy-web",
+            status: "completed",
+            conclusion: "failure",
+            run_attempt: 1,
+            started_at: "2026-12-01T20:00:00Z",
+            steps: [
+              {
+                name: "Deploy web to Vercel (prebuilt)",
+                status: "completed",
+                conclusion: "success",
+              },
+              {
+                name: "Health probe",
+                status: "completed",
+                conclusion: "failure",
+              },
+            ],
+          },
+        ],
+        "deploy-web",
+      ),
+    ).toEqual({
+      status: "completed",
+      conclusion: "success",
+    });
+
+    expect(
+      selectDeployJobOutcome(
+        [
+          {
+            name: "deploy-web",
+            status: "in_progress",
+            conclusion: null,
+            run_attempt: 1,
+            started_at: "2026-12-01T20:00:00Z",
+            steps: [
+              {
+                name: "Deploy web to Vercel (prebuilt)",
+                status: "completed",
+                conclusion: "success",
+              },
+              {
+                name: "Health probe",
+                status: "in_progress",
+                conclusion: null,
+              },
+            ],
+          },
+        ],
+        "deploy-web",
+      ),
+    ).toEqual({
+      status: "completed",
+      conclusion: "success",
+    });
+
+    expect(
+      selectDeployJobOutcome(
+        [
+          {
+            name: "deploy-api",
+            status: "completed",
+            conclusion: "failure",
+            run_attempt: 1,
+            started_at: "2026-12-01T20:00:00Z",
+            steps: [
+              {
+                name: "Preflight Fly secret check",
+                status: "completed",
+                conclusion: "failure",
+              },
+              {
+                name: "Deploy API to Fly.io",
+                status: "completed",
+                conclusion: "skipped",
+              },
+            ],
+          },
+        ],
+        "deploy-api",
+      ),
+    ).toEqual({
+      status: "completed",
+      conclusion: "failure",
+    });
+
     const changesSteps = workflow.jobs.changes?.steps ?? [];
     const graphStep = changesSteps.find(
       (step) =>
