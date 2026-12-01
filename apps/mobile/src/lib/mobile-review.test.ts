@@ -12,13 +12,16 @@ import {
 import {
   advanceMobileReviewSession,
   appendMobileReflectCitation,
+  clearMobileReflectDraftForItem,
   consumeWidgetExposureOpening,
   EMPTY_MOBILE_REFLECT_DRAFT,
+  EMPTY_MOBILE_REFLECT_DRAFT_ENTRY,
   EMPTY_WIDGET_EXPOSURE_TRACKER_STATE,
   formatMobileClozePrompt,
   mobileReviewOwnerKey,
   parseWidgetExposureDeepLink,
   previewMobileRecallGrade,
+  readMobileReflectDraftForItem,
   readVerifiedMobileReviewSession,
   receiveWidgetExposureRouteParams,
   receiveWidgetExposureUrl,
@@ -27,6 +30,7 @@ import {
   recordMobileWidgetExposure,
   saveMobileReflectNote,
   toggleMobileLearningEnrolment,
+  updateMobileReflectDraftForItem,
 } from "./mobile-review";
 import { resetMobileSpaceVerificationState } from "./mobile-space-view";
 import { syncMobileSpace } from "./mobile-sync";
@@ -997,40 +1001,64 @@ describe("B14 mobile offline review, local FSRS fold, Reflect-to-Note, and widge
     store.close();
   });
 
-  test("clears unsaved mobile Reflect drafts whenever the authenticated user or authorized Space changes", () => {
+  test("binds mobile Reflect drafts to each review item within the owner scope and clears all drafts on account or Space change", () => {
     const ownerA = mobileReviewOwnerKey(USER_ID, SPACE_ID);
     expect(ownerA).toBe(`${USER_ID}:${SPACE_ID}`);
     expect(mobileReviewOwnerKey(null, SPACE_ID)).toBeNull();
     expect(mobileReviewOwnerKey(USER_ID, null)).toBeNull();
 
-    const userADraft = {
-      ownerKey: ownerA,
-      title: "Private synthesis for User A",
-      body: "Confidential thoughts from User A Space.",
-    };
-    expect(reconcileMobileReflectDraft(userADraft, ownerA)).toEqual(userADraft);
+    const itemKeyA = `reflect:highlight:${HL_REDISCOVER_ID}`;
+    const itemKeyB = `reflect:highlight:${HL_RECALL_ID}`;
 
-    const signedOutDraft = reconcileMobileReflectDraft(userADraft, null);
+    let drafts = updateMobileReflectDraftForItem(
+      EMPTY_MOBILE_REFLECT_DRAFT,
+      ownerA,
+      itemKeyA,
+      {
+        title: "Private synthesis for Project A",
+        body: "Confidential thoughts for subject A.",
+      },
+    );
+    expect(readMobileReflectDraftForItem(drafts, ownerA, itemKeyA)).toEqual({
+      title: "Private synthesis for Project A",
+      body: "Confidential thoughts for subject A.",
+    });
+    expect(readMobileReflectDraftForItem(drafts, ownerA, itemKeyB)).toEqual(
+      EMPTY_MOBILE_REFLECT_DRAFT_ENTRY,
+    );
+
+    drafts = updateMobileReflectDraftForItem(drafts, ownerA, itemKeyB, {
+      title: "Project B reflection",
+      body: "Subject B synthesis.",
+    });
+    drafts = clearMobileReflectDraftForItem(drafts, ownerA, itemKeyB);
+    expect(readMobileReflectDraftForItem(drafts, ownerA, itemKeyB)).toEqual(
+      EMPTY_MOBILE_REFLECT_DRAFT_ENTRY,
+    );
+    expect(readMobileReflectDraftForItem(drafts, ownerA, itemKeyA)).toEqual({
+      title: "Private synthesis for Project A",
+      body: "Confidential thoughts for subject A.",
+    });
+
+    const signedOutDraft = reconcileMobileReflectDraft(drafts, null);
     expect(signedOutDraft).toEqual(EMPTY_MOBILE_REFLECT_DRAFT);
 
     const ownerB = mobileReviewOwnerKey(
       "user-b-other",
       "20000000-0000-4000-8000-000000000002",
     );
-    expect(reconcileMobileReflectDraft(userADraft, ownerB)).toEqual({
+    expect(reconcileMobileReflectDraft(drafts, ownerB)).toEqual({
       ownerKey: ownerB,
-      title: "",
-      body: "",
+      draftsByItemKey: {},
     });
 
     const sameUserSpaceB = mobileReviewOwnerKey(
       USER_ID,
       "20000000-0000-4000-8000-000000000002",
     );
-    expect(reconcileMobileReflectDraft(userADraft, sameUserSpaceB)).toEqual({
+    expect(reconcileMobileReflectDraft(drafts, sameUserSpaceB)).toEqual({
       ownerKey: sameUserSpaceB,
-      title: "",
-      body: "",
+      draftsByItemKey: {},
     });
   });
 

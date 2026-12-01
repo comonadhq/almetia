@@ -19,6 +19,7 @@ import { getMobileSpaceStore } from "@/lib/local-db";
 import {
   advanceMobileReviewSession,
   appendMobileReflectCitation,
+  clearMobileReflectDraftForItem,
   consumeWidgetExposureOpening,
   EMPTY_MOBILE_REFLECT_DRAFT,
   EMPTY_WIDGET_EXPOSURE_TRACKER_STATE,
@@ -29,6 +30,7 @@ import {
   type MobileReviewQueueItem,
   mobileReviewOwnerKey,
   previewMobileRecallGrade,
+  readMobileReflectDraftForItem,
   readVerifiedMobileReviewSession,
   receiveWidgetExposureRouteParams,
   receiveWidgetExposureUrl,
@@ -37,6 +39,7 @@ import {
   recordMobileWidgetExposure,
   saveMobileReflectNote,
   toggleMobileLearningEnrolment,
+  updateMobileReflectDraftForItem,
   type VerifiedMobileReviewSession,
   type WidgetExposureTrackerState,
 } from "@/lib/mobile-review";
@@ -133,10 +136,6 @@ export default function MobileRecallScreen() {
   const activeOwnerKey = mobileReviewOwnerKey(
     sessionUserId,
     reviewSession.spaceId,
-  );
-  const visibleDraft = reconcileMobileReflectDraft(
-    reflectDraft,
-    activeOwnerKey,
   );
 
   useEffect(() => {
@@ -285,6 +284,11 @@ export default function MobileRecallScreen() {
   }, [modeFilter, reviewSession.items]);
 
   const currentItem = visibleItems[0] ?? null;
+  const visibleDraft = readMobileReflectDraftForItem(
+    reflectDraft,
+    activeOwnerKey,
+    currentItem?.kind === "reflect" ? currentItem.key : null,
+  );
   const isRevealed =
     currentItem !== null &&
     currentItem.kind === "recall" &&
@@ -424,11 +428,13 @@ export default function MobileRecallScreen() {
       bodyMarkdown: visibleDraft.body,
     });
     if (outcome.kind === "ok") {
-      setReflectDraft({ ownerKey: activeOwnerKey, title: "", body: "" });
+      const completedKey = currentItem.key;
+      setReflectDraft((prev) =>
+        clearMobileReflectDraftForItem(prev, activeOwnerKey, completedKey),
+      );
       setStatusMessage(
         "Saved Reflect Evergreen Note and queued reflect event offline.",
       );
-      const completedKey = currentItem.key;
       setReviewSession((prev) =>
         advanceMobileReviewSession(prev, completedKey),
       );
@@ -714,10 +720,15 @@ export default function MobileRecallScreen() {
                 value={visibleDraft.title}
                 onChangeText={(nextTitle) => {
                   if (activeOwnerKey === null) return;
-                  setReflectDraft((prev) => ({
-                    ...reconcileMobileReflectDraft(prev, activeOwnerKey),
-                    title: nextTitle,
-                  }));
+                  const itemKey = currentItem.key;
+                  setReflectDraft((prev) =>
+                    updateMobileReflectDraftForItem(
+                      prev,
+                      activeOwnerKey,
+                      itemKey,
+                      { title: nextTitle },
+                    ),
+                  );
                 }}
                 placeholder={`Reflection on ${currentItem.title ?? "Highlight"}`}
                 placeholderTextColor={LIGHT_GEIST.textMuted}
@@ -728,10 +739,15 @@ export default function MobileRecallScreen() {
                 value={visibleDraft.body}
                 onChangeText={(nextBody) => {
                   if (activeOwnerKey === null) return;
-                  setReflectDraft((prev) => ({
-                    ...reconcileMobileReflectDraft(prev, activeOwnerKey),
-                    body: nextBody,
-                  }));
+                  const itemKey = currentItem.key;
+                  setReflectDraft((prev) =>
+                    updateMobileReflectDraftForItem(
+                      prev,
+                      activeOwnerKey,
+                      itemKey,
+                      { body: nextBody },
+                    ),
+                  );
                 }}
                 multiline
                 placeholder="Synthesize in your own words and cite Highlights below..."
@@ -748,19 +764,25 @@ export default function MobileRecallScreen() {
                         style={styles.citeChip}
                         onPress={() => {
                           if (activeOwnerKey === null) return;
+                          const itemKey = currentItem.key;
                           setReflectDraft((prev) => {
-                            const scoped = reconcileMobileReflectDraft(
+                            const existing = readMobileReflectDraftForItem(
                               prev,
                               activeOwnerKey,
+                              itemKey,
                             );
-                            return {
-                              ...scoped,
-                              body: appendMobileReflectCitation(
-                                scoped.body,
-                                candidate,
-                                "supports",
-                              ),
-                            };
+                            return updateMobileReflectDraftForItem(
+                              prev,
+                              activeOwnerKey,
+                              itemKey,
+                              {
+                                body: appendMobileReflectCitation(
+                                  existing.body,
+                                  candidate,
+                                  "supports",
+                                ),
+                              },
+                            );
                           });
                         }}
                       >

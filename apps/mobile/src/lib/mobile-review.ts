@@ -1550,16 +1550,24 @@ export function consumeWidgetExposureOpening(
   };
 }
 
-export interface MobileReflectDraftState {
-  readonly ownerKey: string | null;
+export interface MobileReflectDraftEntry {
   readonly title: string;
   readonly body: string;
 }
 
-export const EMPTY_MOBILE_REFLECT_DRAFT: MobileReflectDraftState = {
-  ownerKey: null,
+export const EMPTY_MOBILE_REFLECT_DRAFT_ENTRY: MobileReflectDraftEntry = {
   title: "",
   body: "",
+};
+
+export interface MobileReflectDraftState {
+  readonly ownerKey: string | null;
+  readonly draftsByItemKey: Readonly<Record<string, MobileReflectDraftEntry>>;
+}
+
+export const EMPTY_MOBILE_REFLECT_DRAFT: MobileReflectDraftState = {
+  ownerKey: null,
+  draftsByItemKey: {},
 };
 
 export function mobileReviewOwnerKey(
@@ -1582,11 +1590,63 @@ export function reconcileMobileReflectDraft(
   if (current.ownerKey !== nextOwnerKey) {
     return {
       ownerKey: nextOwnerKey,
-      title: "",
-      body: "",
+      draftsByItemKey: {},
     };
   }
   return current;
+}
+
+export function readMobileReflectDraftForItem(
+  current: MobileReflectDraftState,
+  ownerKey: string | null,
+  itemKey: string | null,
+): MobileReflectDraftEntry {
+  const scoped = reconcileMobileReflectDraft(current, ownerKey);
+  if (scoped.ownerKey === null || itemKey === null) {
+    return EMPTY_MOBILE_REFLECT_DRAFT_ENTRY;
+  }
+  return scoped.draftsByItemKey[itemKey] ?? EMPTY_MOBILE_REFLECT_DRAFT_ENTRY;
+}
+
+export function updateMobileReflectDraftForItem(
+  current: MobileReflectDraftState,
+  ownerKey: string | null,
+  itemKey: string,
+  patch: Partial<MobileReflectDraftEntry>,
+): MobileReflectDraftState {
+  const scoped = reconcileMobileReflectDraft(current, ownerKey);
+  if (scoped.ownerKey === null) {
+    return EMPTY_MOBILE_REFLECT_DRAFT;
+  }
+  const existing =
+    scoped.draftsByItemKey[itemKey] ?? EMPTY_MOBILE_REFLECT_DRAFT_ENTRY;
+  return {
+    ownerKey: scoped.ownerKey,
+    draftsByItemKey: {
+      ...scoped.draftsByItemKey,
+      [itemKey]: {
+        title: patch.title ?? existing.title,
+        body: patch.body ?? existing.body,
+      },
+    },
+  };
+}
+
+export function clearMobileReflectDraftForItem(
+  current: MobileReflectDraftState,
+  ownerKey: string | null,
+  itemKey: string,
+): MobileReflectDraftState {
+  const scoped = reconcileMobileReflectDraft(current, ownerKey);
+  if (scoped.ownerKey === null || !(itemKey in scoped.draftsByItemKey)) {
+    return scoped;
+  }
+  const nextDrafts = { ...scoped.draftsByItemKey };
+  delete nextDrafts[itemKey];
+  return {
+    ownerKey: scoped.ownerKey,
+    draftsByItemKey: nextDrafts,
+  };
 }
 
 export function appendMobileReflectCitation(
