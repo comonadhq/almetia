@@ -88,6 +88,10 @@
       "obligation": "B17-EXPORT-1"
     },
     {
+      "path": "packages/db/src/client.ts",
+      "obligation": "B17-EXPORT-1"
+    },
+    {
       "path": "packages/db/src/client.test.ts",
       "obligation": "B17-CASCADE-1"
     },

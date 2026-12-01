@@ -1203,6 +1203,7 @@ export const appRouter = createTRPCRouter({
           ctx.spaceDb,
           { userId: ctx.principal.userId, role: "authenticated" },
           (tx) => createSpaceExport(tx, ctx.principal.spaceId, input),
+          { isolationLevel: "repeatable read", accessMode: "read only" },
         );
         switch (outcome.kind) {
           case "ok":

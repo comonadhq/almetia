@@ -445,4 +445,21 @@ describe("withSpaceTransaction", () => {
       await spaceDb.client`delete from auth.users where id = ${deleteUserId}`;
     }
   });
+
+  test("supports repeatable read and read only Space transaction options", async () => {
+    const settings = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_A, role: "authenticated" },
+      async (tx) => {
+        const rows = await tx.execute(
+          sql`select current_setting('transaction_isolation') as isolation, current_setting('transaction_read_only') as read_only`,
+        );
+        return Array.from(rows);
+      },
+      { isolationLevel: "repeatable read", accessMode: "read only" },
+    );
+    expect(settings).toEqual([
+      { isolation: "repeatable read", read_only: "on" },
+    ]);
+  });
 });

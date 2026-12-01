@@ -1033,4 +1033,192 @@ describe("B17 export, restore, and interactive Space deletion", () => {
       expect(unrelatedOutcome.value.manifest.highlights).toHaveLength(0);
     }
   });
+
+  test("reads all export tables from one consistent repeatable-read snapshot during concurrent ingestion", async () => {
+    const concurrentSourceId = randomUUID();
+    const concurrentDocId = randomUUID();
+    let resolveSourcesDone: (() => void) | undefined;
+    const sourcesDone = new Promise<void>((resolve) => {
+      resolveSourcesDone = resolve;
+    });
+    let concurrentCommitPromise: Promise<void> | undefined;
+
+    function triggerConcurrentCommit(): Promise<void> {
+      if (concurrentCommitPromise === undefined) {
+        concurrentCommitPromise = spaceDb.db.transaction(async (writerTx) => {
+          await writerTx.insert(sources).values({
+            id: concurrentSourceId,
+            spaceId: spaceCId,
+            kind: "readwise_import",
+            name: "Concurrent Readwise Batch",
+          });
+          await writerTx.insert(documents).values({
+            id: concurrentDocId,
+            spaceId: spaceCId,
+            sourceId: concurrentSourceId,
+            kind: "book",
+            title: "Concurrent Snapshot Book",
+            readingStatus: "archived",
+            brainStatus: "evergreen",
+            fetchStatus: "ready",
+          });
+        });
+      }
+      return concurrentCommitPromise;
+    }
+
+    function wrapThenable<T extends object>(
+      query: T,
+      hook: {
+        readonly before?: () => Promise<void>;
+        readonly after?: () => void;
+      },
+    ): T {
+      return new Proxy(query, {
+        get(target, prop, receiver) {
+          if (prop === "then") {
+            const rawThen = Reflect.get(target, prop, target);
+            if (typeof rawThen !== "function") {
+              return rawThen;
+            }
+            return (
+              onFulfilled?: (value: unknown) => unknown,
+              onRejected?: (reason: unknown) => unknown,
+            ) => {
+              const run = async () => {
+                if (hook.before !== undefined) {
+                  await hook.before();
+                }
+                const result = await new Promise<unknown>((res, rej) => {
+                  rawThen.call(target, res, rej);
+                });
+                hook.after?.();
+                return result;
+              };
+              return run().then(onFulfilled, onRejected);
+            };
+          }
+          const value = Reflect.get(target, prop, target);
+          if (typeof value === "function") {
+            return (...args: unknown[]) => {
+              const out = value.apply(target, args);
+              if (out === target) {
+                return receiver;
+              }
+              return out;
+            };
+          }
+          return value;
+        },
+      });
+    }
+
+    const proxyDb = new Proxy(spaceDb.db, {
+      get(dbTarget, dbProp) {
+        if (dbProp === "transaction") {
+          return (
+            callback: Parameters<typeof dbTarget.transaction>[0],
+            config?: Parameters<typeof dbTarget.transaction>[1],
+          ) =>
+            dbTarget.transaction((realTx) => {
+              const wrappedTx = new Proxy(realTx, {
+                get(txTarget, txProp) {
+                  if (txProp === "select") {
+                    return (
+                      ...selectArgs: Parameters<typeof txTarget.select>
+                    ) => {
+                      const selectBuilder = txTarget.select(...selectArgs);
+                      return new Proxy(selectBuilder, {
+                        get(bTarget, bProp) {
+                          if (bProp === "from") {
+                            return (
+                              table: Parameters<typeof bTarget.from>[0],
+                            ) => {
+                              const fromQuery = bTarget.from(table);
+                              if (table === sources) {
+                                return wrapThenable(fromQuery, {
+                                  after: () => {
+                                    resolveSourcesDone?.();
+                                  },
+                                });
+                              }
+                              if (table === documents) {
+                                return wrapThenable(fromQuery, {
+                                  before: async () => {
+                                    await sourcesDone;
+                                    await triggerConcurrentCommit();
+                                  },
+                                });
+                              }
+                              return fromQuery;
+                            };
+                          }
+                          return Reflect.get(bTarget, bProp, bTarget);
+                        },
+                      });
+                    };
+                  }
+                  const value = Reflect.get(txTarget, txProp, txTarget);
+                  return typeof value === "function"
+                    ? value.bind(txTarget)
+                    : value;
+                },
+              });
+              return callback(wrappedTx);
+            }, config);
+        }
+        const value = Reflect.get(dbTarget, dbProp, dbTarget);
+        return typeof value === "function" ? value.bind(dbTarget) : value;
+      },
+    });
+
+    const proxySpaceDb: SpaceDb = {
+      db: proxyDb,
+      client: spaceDb.client,
+      close: spaceDb.close,
+    };
+
+    const app = createApiApp({
+      spaceDb: proxySpaceDb,
+      jwks: { jwksUrl: "https://jwks.local/b17-snap", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+    });
+
+    const exportResp = await app.request("/v1/export", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwtC}`,
+      },
+      body: JSON.stringify({}),
+    });
+    expect(exportResp.status).toBe(200);
+    expect(concurrentCommitPromise).toBeDefined();
+    await concurrentCommitPromise;
+
+    const bundle = ExportBundleV1Schema.parse(await exportResp.json());
+    const exportedConcurrentDoc = bundle.manifest.documents.find(
+      (doc) => doc.id === concurrentDocId,
+    );
+    expect(exportedConcurrentDoc).toBeUndefined();
+
+    // A subsequent export after the concurrent commit sees both Source and Document intact
+    const afterResp = await app.request("/v1/export", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwtC}`,
+      },
+      body: JSON.stringify({}),
+    });
+    expect(afterResp.status).toBe(200);
+    const afterBundle = ExportBundleV1Schema.parse(await afterResp.json());
+    expect(
+      afterBundle.manifest.sources.some((src) => src.id === concurrentSourceId),
+    ).toBe(true);
+    expect(
+      afterBundle.manifest.documents.find((doc) => doc.id === concurrentDocId)
+        ?.sourceId,
+    ).toBe(concurrentSourceId);
+  });
 });
