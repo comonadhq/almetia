@@ -434,12 +434,24 @@ describe("B17 export, restore, and interactive Space deletion", () => {
     expect(spaceBDocsAfterConflict).toHaveLength(0);
 
     // 4. Cross-Space parent FK injection (referencing Space A's sourceId in a brand new doc) fails 400 atomically
-    const sampleDoc = fullBundle.manifest.documents[0];
-    const sampleHl = fullBundle.manifest.highlights[0];
-    const sampleCard = fullBundle.manifest.recallCards[0];
-    const sampleReview = fullBundle.manifest.reviewEvents[0];
-    const sampleProject = fullBundle.manifest.projects[0];
-    const sampleNote = fullBundle.manifest.notes[0];
+    const sampleDoc = fullBundle.manifest.documents.find(
+      (doc) => doc.id === doc1Id,
+    );
+    const sampleHl = fullBundle.manifest.highlights.find(
+      (hl) => hl.id === hl1Id,
+    );
+    const sampleCard = fullBundle.manifest.recallCards.find(
+      (card) => card.id === cardId,
+    );
+    const sampleReview = fullBundle.manifest.reviewEvents.find(
+      (ev) => ev.id === reviewId,
+    );
+    const sampleProject = fullBundle.manifest.projects.find(
+      (proj) => proj.id === project1Id,
+    );
+    const sampleNote = fullBundle.manifest.notes.find(
+      (note) => note.id === noteAId,
+    );
     if (
       sampleDoc === undefined ||
       sampleHl === undefined ||

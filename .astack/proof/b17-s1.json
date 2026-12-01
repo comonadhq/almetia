@@ -1,0 +1,405 @@
+{
+  "version": 1,
+  "change": "b17-s1",
+  "base": "c2a3285fb5611fbbf000f58d93c5a49e08b0e9d5",
+  "scope": [
+    {
+      "path": ".astack/proof/*",
+      "obligation": "B17-EXPORT-1"
+    },
+    {
+      "path": "apps/api/src/app.ts",
+      "obligation": "B17-DELETE-1"
+    },
+    {
+      "path": "apps/api/src/doors.test.ts",
+      "obligation": "B17-EXPORT-1"
+    },
+    {
+      "path": "apps/api/src/mcp/server.ts",
+      "obligation": "B17-DELETE-1"
+    },
+    {
+      "path": "apps/api/src/rest/router.ts",
+      "obligation": "B17-DELETE-1"
+    },
+    {
+      "path": "apps/api/src/serve.ts",
+      "obligation": "B17-DELETE-1"
+    },
+    {
+      "path": "apps/api/src/services/export.ts",
+      "obligation": "B17-EXPORT-1"
+    },
+    {
+      "path": "apps/api/src/services/export.test.ts",
+      "obligation": "B17-EXPORT-1"
+    },
+    {
+      "path": "apps/api/src/trpc/init.ts",
+      "obligation": "B17-DELETE-1"
+    },
+    {
+      "path": "apps/api/src/trpc/router.ts",
+      "obligation": "B17-EXPORT-1"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/projects/[id]/page.tsx",
+      "obligation": "B17-UI-1"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/settings/page.tsx",
+      "obligation": "B17-UI-1"
+    },
+    {
+      "path": "apps/app/src/components/settings/delete-space-card.tsx",
+      "obligation": "B17-UI-1"
+    },
+    {
+      "path": "apps/app/src/components/settings/export-restore-card.tsx",
+      "obligation": "B17-UI-1"
+    },
+    {
+      "path": "apps/app/src/lib/api.ts",
+      "obligation": "B17-UI-1"
+    },
+    {
+      "path": "apps/app/src/lib/zip.ts",
+      "obligation": "B17-UI-1"
+    },
+    {
+      "path": "apps/app/src/test/export-delete.test.tsx",
+      "obligation": "B17-UI-1"
+    },
+    {
+      "path": "formal/B17ExportDelete.tla",
+      "obligation": "B17-EXPORT-1"
+    },
+    {
+      "path": "formal/B17ExportDelete.cfg",
+      "obligation": "B17-EXPORT-1"
+    },
+    {
+      "path": "formal/b17-export-delete-contract.md",
+      "obligation": "B17-EXPORT-1"
+    },
+    {
+      "path": "formal/b17-export-delete-links.json",
+      "obligation": "B17-EXPORT-1"
+    },
+    {
+      "path": "packages/db/src/client.test.ts",
+      "obligation": "B17-CASCADE-1"
+    },
+    {
+      "path": "packages/db/src/schema/index.generated.ts",
+      "obligation": "B17-CASCADE-1"
+    },
+    {
+      "path": "packages/schemas/src/*",
+      "obligation": "B17-EXPORT-1"
+    },
+    {
+      "path": "packages/supabase/supabase/migrations/*",
+      "obligation": "B17-CASCADE-1"
+    },
+    {
+      "path": "packages/supabase/supabase/schemas/*",
+      "obligation": "B17-CASCADE-1"
+    },
+    {
+      "path": "packages/supabase/supabase/tests/spaces.test.sql",
+      "obligation": "B17-CASCADE-1"
+    },
+    {
+      "path": "tooling/e2e/pilot-m3/sync-push.test.ts",
+      "obligation": "B17-EXPORT-1"
+    },
+    {
+      "path": "tooling/e2e/pilot-m5/*",
+      "obligation": "B17-EXPORT-1"
+    },
+    {
+      "path": "tooling/e2e/ui-smoke.spec.ts",
+      "obligation": "B17-UI-1"
+    }
+  ],
+  "domain": {
+    "context": "Almetia",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "apps/api/src/services/export.ts",
+      "symbol": "restoreSpaceExport"
+    },
+    "terms": [
+      "Space",
+      "Source",
+      "Document",
+      "Snapshot",
+      "Highlight",
+      "Standalone Highlight",
+      "Project",
+      "Project Membership",
+      "Capture Event",
+      "Learning Enrolment",
+      "Review Event",
+      "Recall Card",
+      "Evergreen Note"
+    ],
+    "invariants": [
+      {
+        "name": "Deleting Space A cascades all 20 Space-linked tables while preserving sibling Space B rows",
+        "modelRef": "SpaceBPreservedOnDelete"
+      },
+      {
+        "name": "Space deletion cancels any active Stripe subscription before deleting Auth or database rows",
+        "modelRef": "DeleteRequiresStripeCancelFirst"
+      },
+      {
+        "name": "Auth-first Space deletion removes auth.users before database rows so no auth user is stranded",
+        "modelRef": "NoStrandedAuthUser"
+      },
+      {
+        "name": "Empty-Space restore and same-Space replay preserve exact UUIDs with zero duplicate rows or chunks",
+        "modelRef": "RestorePreservesIdsWithoutDuplicates"
+      },
+      {
+        "name": "Project-scoped export drops cross-Project knowledge_links before serialization",
+        "modelRef": "ProjectExportDropsForeignEdges"
+      },
+      {
+        "name": "Verified B17 delivery requires clean export, restore, Project export, deletion cascade, and UI gates",
+        "modelRef": "VerifiedRequiresCleanGates"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0001-the-tenant-is-the-space-one-per-user.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0005-every-capability-ships-across-trpc-rest-and-mcp-from-one-registry.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0011-space-deletion-and-paid-trial-lifecycle.md",
+        "decision": "D1"
+      }
+    ],
+    "controls": {
+      "matrix": "formal/b17-export-delete-links.json",
+      "criteria": [
+        "B17-CASCADE-1",
+        "B17-EXPORT-1",
+        "B17-PROJECT-1",
+        "B17-DELETE-1",
+        "B17-UI-1"
+      ]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "promise-result",
+      "error": "TRPCError",
+      "observation": "Space and Project exports emit deterministic formatVersion 1 bundles with exact UUIDs and Markdown files, restore preserves every UUID and rebuilds search chunks atomically, and interactive owner deletion cascades all 20 Space-linked tables cleanly",
+      "rejection": "Foreign-Space PK collisions, cross-Space FK injections, secondary unique conflicts, PAT or OAuth delete attempts, wrong confirmation phrases, and Stripe or Auth Admin failures abort cleanly with 400, 403, 404, 409, 502, or 503 and zero partial writes"
+    },
+    "objects": [
+      {
+        "name": "ExportManifestV1",
+        "link": {
+          "path": "packages/schemas/src/export.ts",
+          "symbol": "ExportManifestV1"
+        }
+      },
+      {
+        "name": "ExportBundleV1",
+        "link": {
+          "path": "packages/schemas/src/export.ts",
+          "symbol": "ExportBundleV1"
+        }
+      },
+      {
+        "name": "ExportRestoreSummary",
+        "link": {
+          "path": "packages/schemas/src/export.ts",
+          "symbol": "ExportRestoreSummary"
+        }
+      },
+      {
+        "name": "SpaceDeleteResult",
+        "link": {
+          "path": "packages/schemas/src/export.ts",
+          "symbol": "SpaceDeleteResult"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "renderExportBundle",
+        "from": "ExportManifestV1",
+        "to": "ExportBundleV1",
+        "link": {
+          "path": "packages/schemas/src/export.ts",
+          "symbol": "renderExportBundle"
+        },
+        "effects": []
+      },
+      {
+        "name": "filterExportManifestForProject",
+        "from": "ExportManifestV1",
+        "to": "ExportManifestV1",
+        "link": {
+          "path": "packages/schemas/src/export.ts",
+          "symbol": "filterExportManifestForProject"
+        },
+        "effects": []
+      },
+      {
+        "name": "createSpaceExport",
+        "from": "ExportManifestV1",
+        "to": "ExportBundleV1",
+        "link": {
+          "path": "apps/api/src/services/export.ts",
+          "symbol": "createSpaceExport"
+        },
+        "effects": ["network"]
+      },
+      {
+        "name": "restoreSpaceExport",
+        "from": "ExportBundleV1",
+        "to": "ExportRestoreSummary",
+        "link": {
+          "path": "apps/api/src/services/export.ts",
+          "symbol": "restoreSpaceExport"
+        },
+        "effects": ["network"]
+      },
+      {
+        "name": "deleteOwnerSpace",
+        "from": "ExportManifestV1",
+        "to": "SpaceDeleteResult",
+        "link": {
+          "path": "apps/api/src/services/export.ts",
+          "symbol": "deleteOwnerSpace"
+        },
+        "effects": ["network"]
+      }
+    ],
+    "composites": [
+      {
+        "arrows": ["renderExportBundle", "restoreSpaceExport"],
+        "op": ">=>"
+      }
+    ],
+    "equality": "Exact preservation of all 12 entity table UUIDs, converted_from_document_id provenance, cyclic knowledge_links, FSRS recall card states, review_events idempotency, and rebuilt search chunks across export and restore",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:b17-export-restore-ids"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:b17-project-export"
+      },
+      {
+        "law": "assoc",
+        "status": "witnessed",
+        "witness": "control:b17-restore-isolation"
+      },
+      {
+        "law": "monad-left",
+        "status": "witnessed",
+        "witness": "control:b17-space-delete-cascade"
+      },
+      {
+        "law": "monad-right",
+        "status": "witnessed",
+        "witness": "control:b17-space-delete-guards"
+      },
+      {
+        "law": "monad-assoc",
+        "status": "witnessed",
+        "witness": "control:b17-ui-smoke"
+      }
+    ],
+    "typedWitness": "tooling/e2e/pilot-m5/export-delete-witness.ts"
+  },
+  "abstraction": {
+    "hides": "Deterministic Markdown frontmatter rendering, pure PKZIP STORE archive encoding, topological 12-table restore with RLS foreign-PK detection and chunk rebuilds, and Stripe-first plus Auth-first Space deletion behind packages/schemas/src/export.ts and apps/api/src/services/export.ts.",
+    "callersKnow": [
+      "export.create returns a formatVersion 1 manifest and deterministic Markdown files for a full Space or a single Project with cross-Project knowledge_links dropped.",
+      "export.restore validates every PK, parent FK, target UUID, and unique key inside one transaction, rewrites space_id to the caller's Space, rejects foreign collisions with 400 or 409, replays review_events idempotently, and rebuilds search chunks.",
+      "space.delete requires an interactive owner JWT and exact DELETE MY SPACE confirmation, cancels any Stripe subscription first, removes auth.users first when configured or calls public.delete_space_account(), and exposes destructiveHint true in MCP."
+    ],
+    "deletionTest": "Removing RLS ownership checks in restoreSpaceExport, Stripe-first cancellation, Auth-first deletion, or public.delete_space_account() breaks cross-Space isolation, strands auth.users rows, leaves tenant rows behind, or allows non-interactive tokens to delete Spaces.",
+    "alternatives": [
+      {
+        "name": "Restore from Markdown files alone with ON CONFLICT DO NOTHING on primary keys and delete public.spaces before auth.users",
+        "rejectedBecause": "Markdown-only restore drops FSRS recall states and Review Events, ON CONFLICT DO NOTHING silently hides foreign-Space PK collisions, and deleting public.spaces before auth.users strands auth records on Auth Admin errors."
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "apps/api/src/services/export.ts",
+          "symbol": "createSpaceExport"
+        },
+        "modelAction": "ExportSpaceAndProject"
+      },
+      {
+        "concrete": {
+          "path": "apps/api/src/services/export.ts",
+          "symbol": "restoreSpaceExport"
+        },
+        "modelAction": "RestoreIntoEmptySpaceB"
+      },
+      {
+        "concrete": {
+          "path": "apps/api/src/services/export.ts",
+          "symbol": "deleteOwnerSpace"
+        },
+        "modelAction": "DeleteSpaceAAuthFirst"
+      }
+    ],
+    "omitted": [
+      "PostgreSQL RLS and 20-table cascade assertions, pure ZIP byte layout checks, browser file download interactions, and Playwright light/dark axe rendering are verified by pgTAP, Postgres E2E, mounted UI tests, and Playwright."
+    ]
+  },
+  "model": {
+    "module": "formal/B17ExportDelete.tla",
+    "config": "formal/B17ExportDelete.cfg",
+    "dependencies": [],
+    "bounds": [
+      "Two Spaces (Space A and Space B) with bounded row counts (0..2), Project cross-link filtering, foreign restore conflict rejection, PAT/OAuth rejection, Stripe-first cancellation, Auth-first deletion without stranding, empty-Space restore, and idempotent same-Space replay."
+    ],
+    "fairness": ["Weak fairness on Next"],
+    "invariants": [
+      "TypeOK",
+      "SpaceBPreservedOnDelete",
+      "DeleteRequiresStripeCancelFirst",
+      "NoStrandedAuthUser",
+      "RestorePreservesIdsWithoutDuplicates",
+      "ProjectExportDropsForeignEdges",
+      "VerifiedRequiresCleanGates"
+    ],
+    "properties": ["EventuallyVerified"]
+  },
+  "negative": {
+    "file": "formal/B17ExportDelete.tla",
+    "action": "DeleteSpaceAAuthFirst",
+    "original": "  /\\ authStranded' = IF authDeleted' THEN FALSE ELSE TRUE",
+    "replacement": "  /\\ authStranded' = TRUE",
+    "defect": "Deleting database rows before auth.users strands the auth account when Auth Admin deletion fails.",
+    "expect": {
+      "kind": "invariant",
+      "name": "NoStrandedAuthUser"
+    }
+  },
+  "limits": [
+    "Finite model checks single-Space export, Project edge dropping, foreign restore rejection, Stripe-first and Auth-first deletion ordering, and idempotent replay.",
+    "Full 20-table PostgreSQL cascade checks, 12-table restore constraint mapping, Trigger job mid-delete exit safety, ZIP CRC32 integrity, and Playwright axe checks are verified by automated test suites."
+  ]
+}

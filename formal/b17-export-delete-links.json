@@ -1,0 +1,59 @@
+{
+  "version": 1,
+  "specs": ["formal/b17-export-delete-contract.md"],
+  "tests": [
+    "tooling/e2e/pilot-m5/export-delete.test.ts",
+    "apps/app/src/test/export-delete.test.tsx",
+    "tooling/ui-controls.test.ts",
+    "tooling/e2e/ui-smoke.spec.ts"
+  ],
+  "links": [
+    {
+      "criterion": "B17-CASCADE-1",
+      "controls": ["b17-space-delete-cascade"]
+    },
+    {
+      "criterion": "B17-EXPORT-1",
+      "controls": ["b17-export-restore-ids", "b17-restore-isolation"]
+    },
+    {
+      "criterion": "B17-PROJECT-1",
+      "controls": ["b17-project-export"]
+    },
+    {
+      "criterion": "B17-DELETE-1",
+      "controls": ["b17-space-delete-guards"]
+    },
+    {
+      "criterion": "B17-UI-1",
+      "controls": ["b17-portal-ui", "raw-controls", "b17-ui-smoke"]
+    }
+  ],
+  "exemptions": [
+    {
+      "control": "ui-smoke",
+      "kind": "regression",
+      "reason": "Preserves the M2 portal route Playwright smoke test in tooling/e2e/ui-smoke.spec.ts."
+    },
+    {
+      "control": "b09-ui-smoke",
+      "kind": "regression",
+      "reason": "Preserves the B09 Web Reader Playwright smoke test in tooling/e2e/ui-smoke.spec.ts."
+    },
+    {
+      "control": "b14-ui-smoke",
+      "kind": "regression",
+      "reason": "Preserves the B14 daily review Playwright smoke test in tooling/e2e/ui-smoke.spec.ts."
+    },
+    {
+      "control": "b15-ui-smoke",
+      "kind": "regression",
+      "reason": "Preserves the B15 Evergreen Notes Playwright smoke test in tooling/e2e/ui-smoke.spec.ts."
+    },
+    {
+      "control": "b16-ui-smoke",
+      "kind": "regression",
+      "reason": "Preserves the B16 repeat imports and Highlight edit Playwright smoke test in tooling/e2e/ui-smoke.spec.ts."
+    }
+  ]
+}

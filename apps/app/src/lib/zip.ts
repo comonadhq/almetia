@@ -43,14 +43,15 @@ export function downloadExportZip(bundle: ExportBundleV1): {
     typeof URL.createObjectURL === "function"
   ) {
     const objectUrl = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = objectUrl;
-    link.download = filename;
-    link.style.display = "none";
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    if (typeof URL.revokeObjectURL === "function") {
+    try {
+      const link = document.createElement("a");
+      link.href = objectUrl;
+      link.download = filename;
+      link.style.display = "none";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+    } finally {
       URL.revokeObjectURL(objectUrl);
     }
   }
