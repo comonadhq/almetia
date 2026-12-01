@@ -1,4 +1,14 @@
-import type { LocalSpaceStore, SyncFetch } from "@almetia/sqlite-sync";
+import {
+  DocumentUpdateProgressSyncOpSchema,
+  HighlightCreateSyncOpSchema,
+} from "@almetia/schemas";
+import type {
+  DocumentDownloadState,
+  LocalDocumentRow,
+  LocalSnapshotRow,
+  LocalSpaceStore,
+  SyncFetch,
+} from "@almetia/sqlite-sync";
 import {
   type FailedOutboxEntry,
   listFailedOutboxEntries,
@@ -41,17 +51,30 @@ export type MobileSpaceVerificationState =
       readonly syncEpoch: number;
     };
 
-export interface LibraryDocumentRow {
-  readonly id: string;
-  readonly title: string;
-  readonly author: string | null;
-  readonly reading_status: string;
-  readonly brain_status: string;
-}
+export type LibraryDocumentRow = LocalDocumentRow;
 
 export interface LibraryViewSnapshot {
   readonly docs: readonly LibraryDocumentRow[];
   readonly failedItems: readonly FailedOutboxEntry[];
+}
+
+export interface DocumentReaderHighlightRow {
+  readonly id: string;
+  readonly text: string;
+  readonly note: string | null;
+  readonly color: string | null;
+  readonly anchor_json: string | null;
+  readonly sync_seq: number;
+}
+
+export interface VerifiedDocumentReaderView {
+  readonly authorized: boolean;
+  readonly spaceId: string | null;
+  readonly document: LocalDocumentRow | null;
+  readonly snapshot: LocalSnapshotRow | null;
+  readonly highlights: readonly DocumentReaderHighlightRow[];
+  readonly downloadState: DocumentDownloadState;
+  readonly autoCachePaused: boolean;
 }
 
 export interface LibraryRefreshOutcome extends LibraryViewSnapshot {
@@ -222,6 +245,27 @@ export function resolveAuthorizedMobileSpaceId(params: {
   }
 }
 
+function readPendingDocumentProgressMap(
+  store: LocalSpaceStore,
+  spaceId: string,
+): ReadonlyMap<string, number> {
+  const byDocId = new Map<string, number>();
+  for (const outboxItem of store.listOutbox({ spaceId, status: "queued" })) {
+    if (outboxItem.kind !== "document.update_progress") continue;
+    try {
+      const parsed = DocumentUpdateProgressSyncOpSchema.safeParse(
+        JSON.parse(outboxItem.payload_json),
+      );
+      if (parsed.success) {
+        byDocId.set(parsed.data.documentId, parsed.data.readingProgress);
+      }
+    } catch {
+      continue;
+    }
+  }
+  return byDocId;
+}
+
 export function readVerifiedLibraryView(params: {
   readonly sessionUserId: string | null;
   readonly getStore: () => LocalSpaceStore;
@@ -247,9 +291,142 @@ export function readVerifiedLibraryView(params: {
     return { docs: [], failedItems: [] };
   }
   const store = getStoreOnce();
+  const pendingProgress = readPendingDocumentProgressMap(store, spaceId);
+  const docs = store.listDocuments().map((doc) => {
+    const pending = pendingProgress.get(doc.id);
+    return pending !== undefined ? { ...doc, reading_progress: pending } : doc;
+  });
   return {
-    docs: store.listDocuments(),
+    docs,
     failedItems: listFailedOutboxEntries(store, spaceId),
+  };
+}
+
+export function readVerifiedSnapshotCacheAutoPause(params: {
+  readonly sessionUserId: string | null;
+  readonly getStore: () => LocalSpaceStore;
+  readonly verification?: MobileSpaceVerificationState;
+  readonly currentSyncEpoch?: number;
+}): boolean {
+  let cachedStore: LocalSpaceStore | undefined;
+  const getStoreOnce = (): LocalSpaceStore => {
+    cachedStore ??= params.getStore();
+    return cachedStore;
+  };
+  const spaceId = resolveAuthorizedMobileSpaceId({
+    sessionUserId: params.sessionUserId,
+    getStore: getStoreOnce,
+    ...(params.verification !== undefined
+      ? { verification: params.verification }
+      : {}),
+    ...(params.currentSyncEpoch !== undefined
+      ? { currentSyncEpoch: params.currentSyncEpoch }
+      : {}),
+  });
+  if (spaceId === null) {
+    return false;
+  }
+  return getStoreOnce().getSnapshotCacheStats().autoCachePaused;
+}
+
+export function readVerifiedDocumentReaderView(params: {
+  readonly documentId: string | null;
+  readonly sessionUserId: string | null;
+  readonly previousUserId?: string | null;
+  readonly getStore: () => LocalSpaceStore;
+  readonly verification?: MobileSpaceVerificationState;
+  readonly currentSyncEpoch?: number;
+}): VerifiedDocumentReaderView {
+  if (params.documentId === null || params.documentId.length === 0) {
+    return {
+      authorized: false,
+      spaceId: null,
+      document: null,
+      snapshot: null,
+      highlights: [],
+      downloadState: "not_downloaded",
+      autoCachePaused: false,
+    };
+  }
+  let cachedStore: LocalSpaceStore | undefined;
+  const getStoreOnce = (): LocalSpaceStore => {
+    cachedStore ??= params.getStore();
+    return cachedStore;
+  };
+  const spaceId = resolveAuthorizedMobileSpaceId({
+    sessionUserId: params.sessionUserId,
+    ...(params.previousUserId !== undefined
+      ? { previousUserId: params.previousUserId }
+      : {}),
+    getStore: getStoreOnce,
+    ...(params.verification !== undefined
+      ? { verification: params.verification }
+      : {}),
+    ...(params.currentSyncEpoch !== undefined
+      ? { currentSyncEpoch: params.currentSyncEpoch }
+      : {}),
+  });
+  if (spaceId === null) {
+    return {
+      authorized: false,
+      spaceId: null,
+      document: null,
+      snapshot: null,
+      highlights: [],
+      downloadState: "not_downloaded",
+      autoCachePaused: false,
+    };
+  }
+  const store = getStoreOnce();
+  const rawDocument = store.getDocumentById(params.documentId);
+  const pendingProgress = readPendingDocumentProgressMap(store, spaceId).get(
+    params.documentId,
+  );
+  const document =
+    rawDocument !== null && pendingProgress !== undefined
+      ? { ...rawDocument, reading_progress: pendingProgress }
+      : rawDocument;
+  const snapshot = store.getLatestSnapshot(params.documentId);
+  const syncedHighlights: readonly DocumentReaderHighlightRow[] =
+    store.listHighlights(params.documentId);
+  const pendingHighlights: DocumentReaderHighlightRow[] = [];
+  for (const outboxItem of store.listOutbox({ spaceId, status: "queued" })) {
+    if (outboxItem.kind !== "highlight.create") continue;
+    try {
+      const parsed = HighlightCreateSyncOpSchema.safeParse(
+        JSON.parse(outboxItem.payload_json),
+      );
+      if (!parsed.success || parsed.data.documentId !== params.documentId) {
+        continue;
+      }
+      pendingHighlights.unshift({
+        id: outboxItem.id,
+        text: parsed.data.text,
+        note: parsed.data.note ?? null,
+        color: parsed.data.color ?? null,
+        anchor_json:
+          parsed.data.anchor !== undefined && parsed.data.anchor !== null
+            ? JSON.stringify(parsed.data.anchor)
+            : null,
+        sync_seq: 0,
+      });
+    } catch {
+      continue;
+    }
+  }
+  const highlights = [...pendingHighlights, ...syncedHighlights];
+  const downloadState =
+    document?.download_state ??
+    store.getDocumentDownloadState(params.documentId);
+  const autoCachePaused = store.getSnapshotCacheStats().autoCachePaused;
+  return {
+    authorized: true,
+    spaceId,
+    document,
+    snapshot,
+    highlights,
+    downloadState,
+    autoCachePaused,
   };
 }
 

@@ -1,5 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { SyncPushInputSchema } from "@almetia/schemas";
+import {
+  projectMarkdownToReaderText,
+  resolveHighlightAnchor,
+  SyncPushInputSchema,
+} from "@almetia/schemas";
 import {
   createLocalSpaceStore,
   flushOutbox as flushSqliteOutbox,
@@ -7,7 +11,17 @@ import {
 } from "@almetia/sqlite-sync";
 import { listFailedOutboxEntries } from "./failed-outbox";
 import {
+  markMobileSpaceVerified,
+  readVerifiedDocumentReaderView,
+  readVerifiedLibraryView,
+  resetMobileSpaceVerificationState,
+} from "./mobile-space-view";
+import {
+  ensureDocumentSnapshot,
   flushOutbox,
+  getMobileSyncEpoch,
+  invalidateMobileSync,
+  queueAnchoredHighlight,
   queueOfflineCapture,
   queueOfflineDocumentProgress,
   queueOfflineDocumentTriage,
@@ -16,6 +30,7 @@ import {
   queueOfflineProjectItemsAdd,
   queueOfflineProjectUpdate,
   queueOfflineSyncOp,
+  queueReadingProgress,
 } from "./mobile-sync";
 import { saveShare } from "./share-capture";
 
@@ -844,5 +859,497 @@ describe("@almetia/mobile typed sync.push outbox helpers", () => {
     expect(reopenedStore.listDocuments()[0]?.reading_progress).toBe(0.8);
 
     reopenedStore.close();
+  });
+
+  test("[criterion:B10-DOWNLOAD-1] queues Space-authorized anchored Highlights and progress, re-fetches evicted Snapshots with full columns, and writes 0 rows if sign-out aborts mid-refetch", async () => {
+    const spaceId = "11111111-1111-4111-8111-111111111111";
+    const userId = "user-reader-1";
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver, { snapshotCacheCapBytes: 120 });
+    store.initSchema();
+    store.setActiveSpaceOwner(spaceId, userId);
+
+    const markdown = "# Mobile Reader 🚀\n\nAnchored passage with 👨‍👩‍👧‍👦 emoji.";
+    const projection = projectMarkdownToReaderText(markdown);
+    const targetPhrase = "Anchored passage with 👨‍👩‍👧‍👦 emoji.";
+    const startOffset = projection.plainText.indexOf(targetPhrase);
+    const endOffset = startOffset + targetPhrase.length;
+
+    const unauthorizedHighlight = queueAnchoredHighlight(store, {
+      documentId: DOC_ID,
+      selection: {
+        snapshotId: SNAPSHOT_ID,
+        plainText: projection.plainText,
+        startOffset,
+        endOffset,
+        exact: targetPhrase,
+      },
+      sessionUserId: "wrong-user",
+    });
+    expect(unauthorizedHighlight).toEqual({
+      ok: false,
+      error: "unauthorized_space",
+    });
+    expect(store.listOutbox()).toEqual([]);
+
+    const queuedHighlight = queueAnchoredHighlight(store, {
+      id: "op-anchored-hl-1",
+      documentId: DOC_ID,
+      selection: {
+        snapshotId: SNAPSHOT_ID,
+        plainText: projection.plainText,
+        startOffset,
+        endOffset,
+        exact: targetPhrase,
+      },
+      note: "Saved offline on iPhone",
+      color: "amber",
+      sessionUserId: userId,
+    });
+    expect(queuedHighlight.ok).toBe(true);
+    if (queuedHighlight.ok) {
+      expect(
+        resolveHighlightAnchor(
+          projection.plainText,
+          queuedHighlight.value.anchor,
+          SNAPSHOT_ID,
+        ).status,
+      ).toBe("exact");
+    }
+
+    store.applyDelta({
+      cursorXid: 10,
+      cursorSeq: 5,
+      nextCursor: { xid: 10, seq: 5 },
+      hasMore: false,
+      documents: [
+        {
+          id: DOC_ID,
+          spaceId,
+          kind: "web",
+          title: "Evicted Reader Doc",
+          author: null,
+          canonicalUrl: "https://example.com/evicted-reader",
+          readingStatus: "archived",
+          brainStatus: "evergreen",
+          fetchStatus: "ready",
+          readingProgress: 1,
+          syncSeq: 5,
+          syncXid: 10,
+          updatedAt: "2026-11-30T10:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      snapshots: [
+        {
+          id: SNAPSHOT_ID,
+          spaceId,
+          documentId: DOC_ID,
+          markdownContent: "x".repeat(200),
+          extractedWith: "defuddle",
+          contentHash: "hash-before-evict",
+          syncSeq: 5,
+          syncXid: 10,
+          capturedAt: "2026-11-30T10:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+    });
+    expect(store.getDocumentDownloadState(DOC_ID)).toBe("evicted");
+
+    const queuedProgress = queueReadingProgress(store, {
+      id: "op-progress-1",
+      documentId: DOC_ID,
+      readingProgress: 0.72,
+      sessionUserId: userId,
+    });
+    expect(queuedProgress.ok).toBe(true);
+
+    const fetched = await ensureDocumentSnapshot({
+      store,
+      documentId: DOC_ID,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-1",
+      sessionUserId: userId,
+      nowIso: "2026-11-30T12:00:00.000Z",
+      fetchFn: async (url) => {
+        expect(url).toBe(
+          `http://api.local/v1/documents/detail?documentId=${DOC_ID}`,
+        );
+        return new Response(
+          JSON.stringify({
+            document: { id: DOC_ID, spaceId },
+            snapshot: {
+              id: SNAPSHOT_ID,
+              markdownContent: markdown,
+              contentHash: "hash-refetched-full",
+              extractedWith: "defuddle",
+              syncSeq: 9,
+              syncXid: 42,
+              capturedAt: "2026-11-30T11:55:00.000Z",
+            },
+          }),
+          { status: 200 },
+        );
+      },
+    });
+    expect(fetched.kind).toBe("fetched");
+    if (fetched.kind === "fetched") {
+      expect(fetched.snapshot.content_hash).toBe("hash-refetched-full");
+      expect(fetched.snapshot.sync_seq).toBe(9);
+      expect(fetched.snapshot.sync_xid).toBe(42);
+      expect(fetched.snapshot.byte_size).toBe(
+        new TextEncoder().encode(markdown).byteLength,
+      );
+    }
+    expect(store.getDocumentDownloadState(DOC_ID)).toBe("downloaded");
+
+    const cachedSecond = await ensureDocumentSnapshot({
+      store,
+      documentId: DOC_ID,
+      apiBaseUrl: "http://api.local",
+      authToken: "",
+      sessionUserId: userId,
+      nowIso: "2026-11-30T12:05:00.000Z",
+      fetchFn: async () => {
+        throw new Error("Offline cached read must not hit network");
+      },
+    });
+    expect(cachedSecond.kind).toBe("cached");
+    if (cachedSecond.kind === "cached") {
+      expect(cachedSecond.snapshot.last_accessed_at).toBe(
+        "2026-11-30T12:05:00.000Z",
+      );
+    }
+
+    const docNeverId = "44444444-4444-4444-8444-444444444444";
+    let releaseFetch: () => void = () => {};
+    const fetchWaiting = new Promise<void>((resolve) => {
+      releaseFetch = resolve;
+    });
+    let markFetchStarted: () => void = () => {};
+    const fetchStarted = new Promise<void>((resolve) => {
+      markFetchStarted = resolve;
+    });
+
+    const refetchPromise = ensureDocumentSnapshot({
+      store,
+      documentId: docNeverId,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-1",
+      sessionUserId: userId,
+      fetchFn: async () => {
+        markFetchStarted();
+        await fetchWaiting;
+        return new Response(
+          JSON.stringify({
+            document: { id: docNeverId, spaceId },
+            snapshot: {
+              id: "55555555-5555-4555-8555-555555555555",
+              markdownContent: "Must never persist after sign-out",
+              contentHash: "hash-aborted",
+              extractedWith: "defuddle",
+              syncSeq: 12,
+              syncXid: 50,
+              capturedAt: "2026-11-30T12:10:00.000Z",
+            },
+          }),
+          { status: 200 },
+        );
+      },
+    });
+    await fetchStarted;
+    invalidateMobileSync();
+    store.wipe();
+    releaseFetch();
+
+    const cancelledOutcome = await refetchPromise;
+    expect(cancelledOutcome).toEqual({ kind: "cancelled" });
+    expect(store.getLatestSnapshot(docNeverId)).toBeNull();
+    expect(store.getTableRowCounts().documentSnapshots).toBe(0);
+
+    store.close();
+  });
+
+  test("reconciles queued offline anchored Highlights with their server-assigned identity without duplicating", async () => {
+    const spaceId = "11111111-1111-4111-8111-111111111111";
+    const userId = "user-hl-reconcile";
+    const docId = "22222222-2222-4222-8222-222222222222";
+    const snapId = "33333333-3333-4333-8333-333333333333";
+    const serverHighlightId = "99999999-9999-4999-8999-999999999999";
+
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceOwner(spaceId, userId);
+    resetMobileSpaceVerificationState();
+    markMobileSpaceVerified({
+      userId,
+      spaceId,
+      syncEpoch: getMobileSyncEpoch(),
+      store,
+    });
+
+    const plainText = "Reconcile this exact offline passage across sync.";
+    store.applyDelta({
+      cursorXid: 1,
+      cursorSeq: 2,
+      nextCursor: { xid: 1, seq: 2 },
+      hasMore: false,
+      documents: [
+        {
+          id: docId,
+          spaceId,
+          kind: "web",
+          title: "Reconcile Test Doc",
+          author: null,
+          canonicalUrl: "https://example.com/reconcile",
+          readingStatus: "inbox",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0.2,
+          syncSeq: 1,
+          syncXid: 1,
+          updatedAt: "2026-12-01T00:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      snapshots: [
+        {
+          id: snapId,
+          spaceId,
+          documentId: docId,
+          markdownContent: plainText,
+          extractedWith: "defuddle",
+          contentHash: "hash-reconcile",
+          syncSeq: 2,
+          syncXid: 1,
+          capturedAt: "2026-12-01T00:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+    });
+
+    const phrase = "exact offline passage";
+    const startOffset = plainText.indexOf(phrase);
+    const queued = queueAnchoredHighlight(store, {
+      documentId: docId,
+      selection: {
+        snapshotId: snapId,
+        plainText,
+        startOffset,
+        endOffset: startOffset + phrase.length,
+        exact: phrase,
+      },
+      note: "Offline note",
+      color: "blue",
+      sessionUserId: userId,
+    });
+    expect(queued.ok).toBe(true);
+    if (!queued.ok) {
+      throw new Error("Expected highlight to queue");
+    }
+
+    const beforeSyncView = readVerifiedDocumentReaderView({
+      documentId: docId,
+      sessionUserId: userId,
+      getStore: () => store,
+    });
+    expect(beforeSyncView.highlights).toHaveLength(1);
+    expect(beforeSyncView.highlights[0]?.id).toBe(queued.value.outboxId);
+    expect(beforeSyncView.highlights[0]?.text).toBe(phrase);
+    expect(beforeSyncView.highlights[0]?.color).toBe("blue");
+
+    const flushResult = await flushOutbox({
+      store,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-1",
+      userId,
+      fetchFn: async (url) => {
+        if (url.endsWith("/v1/space/me")) {
+          return new Response(JSON.stringify({ id: spaceId }), { status: 200 });
+        }
+        return new Response(
+          JSON.stringify({
+            results: [
+              {
+                clientOpId: queued.value.outboxId,
+                kind: "highlight.create",
+                status: "applied",
+                replayed: false,
+                entityId: serverHighlightId,
+                serverRecord: {
+                  id: serverHighlightId,
+                  spaceId,
+                  documentId: docId,
+                  text: phrase,
+                  note: "Offline note",
+                  color: "blue",
+                  anchor: queued.value.anchor,
+                  contentHash: "hash-server-hl",
+                  syncSeq: 10,
+                  syncXid: 2,
+                  updatedAt: "2026-12-01T00:05:00.000Z",
+                },
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      },
+    });
+    expect(flushResult.flushedCount).toBe(1);
+
+    const afterFlushView = readVerifiedDocumentReaderView({
+      documentId: docId,
+      sessionUserId: userId,
+      getStore: () => store,
+    });
+    expect(afterFlushView.highlights).toHaveLength(1);
+    expect(afterFlushView.highlights[0]?.id).toBe(serverHighlightId);
+    expect(afterFlushView.highlights[0]?.color).toBe("blue");
+
+    store.applyDelta({
+      cursorXid: 2,
+      cursorSeq: 10,
+      nextCursor: { xid: 2, seq: 10 },
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [
+        {
+          id: serverHighlightId,
+          spaceId,
+          documentId: docId,
+          text: phrase,
+          note: "Offline note",
+          color: "blue",
+          locationStart: null,
+          anchor: queued.value.anchor,
+          contentHash: "hash-server-hl",
+          syncSeq: 10,
+          syncXid: 2,
+          updatedAt: "2026-12-01T00:05:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+    });
+
+    const afterPullView = readVerifiedDocumentReaderView({
+      documentId: docId,
+      sessionUserId: userId,
+      getStore: () => store,
+    });
+    expect(afterPullView.highlights).toHaveLength(1);
+    expect(afterPullView.highlights[0]?.id).toBe(serverHighlightId);
+    expect(afterPullView.highlights[0]?.color).toBe("blue");
+
+    store.close();
+  });
+
+  test("preserves pending offline reading progress in Reader and Library views when reopening before sync", async () => {
+    const spaceId = "11111111-1111-4111-8111-111111111111";
+    const userId = "user-offline-progress";
+    const docId = "22222222-2222-4222-8222-222222222225";
+
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceOwner(spaceId, userId);
+    resetMobileSpaceVerificationState();
+    markMobileSpaceVerified({
+      userId,
+      spaceId,
+      syncEpoch: getMobileSyncEpoch(),
+      store,
+    });
+
+    store.applyDelta({
+      cursorXid: 1,
+      cursorSeq: 1,
+      nextCursor: { xid: 1, seq: 1 },
+      hasMore: false,
+      documents: [
+        {
+          id: docId,
+          spaceId,
+          kind: "web",
+          title: "Offline Progress Doc",
+          author: null,
+          canonicalUrl: "https://example.com/offline-progress",
+          readingStatus: "inbox",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0.15,
+          syncSeq: 1,
+          syncXid: 1,
+          updatedAt: "2026-12-01T00:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+    });
+
+    const firstQueued = queueReadingProgress(store, {
+      documentId: docId,
+      readingProgress: 0.72,
+      sessionUserId: userId,
+    });
+    expect(firstQueued.ok).toBe(true);
+
+    const reopenedReader = readVerifiedDocumentReaderView({
+      documentId: docId,
+      sessionUserId: userId,
+      getStore: () => store,
+    });
+    expect(reopenedReader.document?.reading_progress).toBe(0.72);
+
+    const libraryView = readVerifiedLibraryView({
+      sessionUserId: userId,
+      getStore: () => store,
+    });
+    expect(
+      libraryView.docs.find((doc) => doc.id === docId)?.reading_progress,
+    ).toBe(0.72);
+
+    const secondQueued = queueReadingProgress(store, {
+      documentId: docId,
+      readingProgress: 0.85,
+      sessionUserId: userId,
+    });
+    expect(secondQueued.ok).toBe(true);
+
+    expect(
+      readVerifiedDocumentReaderView({
+        documentId: docId,
+        sessionUserId: userId,
+        getStore: () => store,
+      }).document?.reading_progress,
+    ).toBe(0.85);
+
+    store.close();
   });
 });

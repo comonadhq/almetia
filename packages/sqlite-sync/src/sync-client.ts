@@ -1,5 +1,6 @@
 import {
   CLIENT_OP_ID_MAX_LENGTH,
+  HighlightCreateSyncOpSchema,
   SYNC_PUSH_MAX_BATCH_SIZE,
   SYNC_PUSH_OP_KINDS,
   type SyncPushOpKind,
@@ -559,12 +560,26 @@ function extractReviewAckFromOpResult(
   return Object.keys(response).length > 0 ? response : undefined;
 }
 
+const CreatedHighlightServerRecordSchema = z.object({
+  documentId: z.string().optional(),
+  text: z.string().optional(),
+  note: z.string().nullable().optional(),
+  color: z.string().nullable().optional(),
+  locationStart: z.string().nullable().optional(),
+  anchor: z.unknown().optional(),
+  contentHash: z.string().optional(),
+  syncSeq: z.number().int().nonnegative().optional(),
+  syncXid: z.number().int().nonnegative().optional(),
+  updatedAt: z.string().optional(),
+});
+
 function finalizeSucceededOutboxItem(params: {
   readonly store: LocalSpaceStore;
   readonly item: OutboxItem;
   readonly op?: TranslatedSyncPushOp | undefined;
   readonly activeSpaceId: string;
   readonly nowIso: string;
+  readonly entityId?: string | undefined;
   readonly reviewAck?: AcknowledgedReviewResponse | undefined;
   readonly entityTarget?: AcknowledgedEntityTarget | null | undefined;
   readonly serverRecord?: Record<string, unknown> | undefined;
@@ -573,6 +588,52 @@ function finalizeSucceededOutboxItem(params: {
     params.item.space_id.length > 0
       ? params.item.space_id
       : params.activeSpaceId;
+  if (
+    params.op?.kind === "highlight.create" &&
+    params.entityId !== undefined &&
+    params.entityId.length > 0
+  ) {
+    const parsedOp = HighlightCreateSyncOpSchema.safeParse(params.op);
+    if (parsedOp.success) {
+      const parsedRecord =
+        params.serverRecord !== undefined
+          ? CreatedHighlightServerRecordSchema.safeParse(params.serverRecord)
+          : null;
+      const record = parsedRecord?.success ? parsedRecord.data : undefined;
+      const resolvedAnchor =
+        record !== undefined && record.anchor !== undefined
+          ? record.anchor
+          : (parsedOp.data.anchor ?? null);
+      params.store.acknowledgeCreatedHighlightOutboxItem({
+        outboxId: params.item.id,
+        spaceId,
+        entityId: params.entityId,
+        documentId: record?.documentId ?? parsedOp.data.documentId,
+        text: record?.text ?? parsedOp.data.text,
+        note:
+          record !== undefined && record.note !== undefined
+            ? record.note
+            : (parsedOp.data.note ?? null),
+        color:
+          record !== undefined && record.color !== undefined
+            ? record.color
+            : (parsedOp.data.color ?? null),
+        locationStart:
+          record !== undefined && record.locationStart !== undefined
+            ? record.locationStart
+            : (parsedOp.data.locationStart ?? null),
+        anchorJson:
+          resolvedAnchor !== null && resolvedAnchor !== undefined
+            ? JSON.stringify(resolvedAnchor)
+            : null,
+        contentHash: record?.contentHash ?? `ack:${params.entityId}`,
+        syncSeq: record?.syncSeq ?? 0,
+        syncXid: record?.syncXid ?? 0,
+        updatedAt: record?.updatedAt ?? params.nowIso,
+      });
+      return null;
+    }
+  }
   if (
     params.item.kind === "submit_review" ||
     params.item.kind === "recall.review"
@@ -1127,6 +1188,7 @@ export async function flushOutbox(
                 op: entry.op,
                 activeSpaceId,
                 nowIso,
+                entityId: opResult.entityId ?? undefined,
                 reviewAck,
                 entityTarget,
                 serverRecord: opResult.serverRecord,

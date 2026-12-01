@@ -1,0 +1,175 @@
+import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import type { GeistMobilePalette } from "./geist-theme";
+
+export interface ResolvedMobileHighlightItem {
+  readonly id: string;
+  readonly text: string;
+  readonly note: string | null;
+  readonly status: "exact" | "reanchored" | "unanchored";
+  readonly startOffset: number | null;
+}
+
+export interface ReaderHighlightsDrawerProps {
+  readonly items: readonly ResolvedMobileHighlightItem[];
+  readonly palette: GeistMobilePalette;
+  readonly onSelectHighlight?: ((startOffset: number) => void) | undefined;
+  readonly onClose?: (() => void) | undefined;
+}
+
+export function ReaderHighlightsDrawer(props: ReaderHighlightsDrawerProps) {
+  const { items, palette, onSelectHighlight, onClose } = props;
+
+  return (
+    <View
+      style={[
+        styles.container,
+        {
+          backgroundColor: palette.surface,
+          borderColor: palette.border,
+        },
+      ]}
+    >
+      <View style={styles.header}>
+        <Text style={[styles.title, { color: palette.text }]}>
+          Highlights ({String(items.length)})
+        </Text>
+        {onClose !== undefined ? (
+          <Pressable
+            accessibilityLabel="Close Highlights list"
+            onPress={onClose}
+            style={[styles.closeButton, { borderColor: palette.border }]}
+          >
+            <Text style={[styles.closeText, { color: palette.textMuted }]}>
+              Close
+            </Text>
+          </Pressable>
+        ) : null}
+      </View>
+
+      {items.length === 0 ? (
+        <Text style={[styles.empty, { color: palette.textMuted }]}>
+          No Highlights on this Document yet. Select prose to create an anchored
+          Highlight.
+        </Text>
+      ) : (
+        <ScrollView style={styles.list} contentContainerStyle={styles.listBody}>
+          {items.map((item) => {
+            const canJump =
+              item.startOffset !== null && onSelectHighlight !== undefined;
+            return (
+              <Pressable
+                key={item.id}
+                disabled={!canJump}
+                onPress={() => {
+                  if (item.startOffset !== null && onSelectHighlight) {
+                    onSelectHighlight(item.startOffset);
+                  }
+                }}
+                style={[
+                  styles.card,
+                  {
+                    backgroundColor: palette.background,
+                    borderColor: palette.border,
+                  },
+                ]}
+              >
+                <View style={styles.cardHeader}>
+                  <Text
+                    style={[
+                      styles.badge,
+                      {
+                        color:
+                          item.status === "unanchored"
+                            ? palette.textMuted
+                            : palette.accent,
+                      },
+                    ]}
+                  >
+                    {item.status === "exact"
+                      ? "Anchored"
+                      : item.status === "reanchored"
+                        ? "Reanchored"
+                        : "Unanchored"}
+                  </Text>
+                </View>
+                <Text style={[styles.quote, { color: palette.text }]}>
+                  {item.text}
+                </Text>
+                {item.note !== null && item.note.length > 0 ? (
+                  <Text style={[styles.note, { color: palette.textMuted }]}>
+                    {item.note}
+                  </Text>
+                ) : null}
+              </Pressable>
+            );
+          })}
+        </ScrollView>
+      )}
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  container: {
+    marginHorizontal: 14,
+    marginTop: 8,
+    marginBottom: 8,
+    padding: 12,
+    borderRadius: 12,
+    borderWidth: 1,
+    gap: 10,
+    maxHeight: 280,
+  },
+  header: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+  },
+  title: {
+    fontSize: 14,
+    fontWeight: "600",
+  },
+  closeButton: {
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 6,
+    borderWidth: 1,
+  },
+  closeText: {
+    fontSize: 12,
+    fontWeight: "500",
+  },
+  empty: {
+    fontSize: 13,
+    lineHeight: 19,
+  },
+  list: {
+    flexGrow: 0,
+  },
+  listBody: {
+    gap: 8,
+  },
+  card: {
+    padding: 10,
+    borderRadius: 8,
+    borderWidth: 1,
+    gap: 4,
+  },
+  cardHeader: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+  },
+  badge: {
+    fontSize: 11,
+    fontWeight: "600",
+    textTransform: "uppercase",
+  },
+  quote: {
+    fontSize: 14,
+    lineHeight: 20,
+  },
+  note: {
+    fontSize: 12,
+    lineHeight: 17,
+  },
+});

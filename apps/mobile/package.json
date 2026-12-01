@@ -7,7 +7,9 @@
   "exports": {
     "./auth": "./src/lib/auth/sign-out.ts",
     "./failed-outbox": "./src/lib/failed-outbox.ts",
+    "./reader-anchors": "./src/lib/reader-anchors.ts",
     "./share": "./src/lib/share-capture.ts",
+    "./space-view": "./src/lib/mobile-space-view.ts",
     "./sync": "./src/lib/mobile-sync.ts",
     "./widget-props": "./src/lib/widget-props.ts"
   },

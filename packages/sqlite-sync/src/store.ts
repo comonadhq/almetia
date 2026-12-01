@@ -6,6 +6,8 @@ import {
 import { z } from "zod";
 import type { SqliteDriver, SqliteParam } from "./expo-driver";
 import {
+  type DocumentDownloadState,
+  DocumentDownloadStateSchema,
   LOCAL_SQLITE_INDEXES_DDL,
   LOCAL_SQLITE_TABLES_DDL,
   type OutboxStatus,
@@ -13,9 +15,38 @@ import {
   type SyncCursor,
   type SyncDeltaPayload,
   SyncDeltaPayloadSchema,
+  SyncSnapshotSchema,
 } from "./schema";
 
-export type { SyncCursor };
+export type { DocumentDownloadState, SyncCursor };
+
+export const DEFAULT_SNAPSHOT_CACHE_CAP_BYTES = 500 * 1024 * 1024;
+
+const utf8Encoder = new TextEncoder();
+
+export function computeUtf8ByteLength(text: string): number {
+  return utf8Encoder.encode(text).byteLength;
+}
+
+export interface LocalSpaceStoreOptions {
+  readonly snapshotCacheCapBytes?: number | undefined;
+}
+
+export interface SnapshotCacheStats {
+  readonly totalBytes: number;
+  readonly maxBytes: number;
+  readonly snapshotCount: number;
+  readonly evictedCount: number;
+  readonly autoCachePaused: boolean;
+  readonly pinnedDocumentId: string | null;
+}
+
+export interface SnapshotEvictionReport {
+  readonly evictedDocumentIds: readonly string[];
+  readonly freedBytes: number;
+  readonly remainingBytes: number;
+  readonly autoCachePaused: boolean;
+}
 
 const LocalDocRowSchema = z.object({
   id: z.string(),
@@ -25,13 +56,17 @@ const LocalDocRowSchema = z.object({
   brain_status: z.string(),
   reading_progress: z.number(),
   sync_seq: z.number(),
+  updated_at: z.string(),
+  download_state: DocumentDownloadStateSchema,
 });
+export type LocalDocumentRow = z.infer<typeof LocalDocRowSchema>;
 
 const LocalHighlightRowSchema = z.object({
   id: z.string(),
   document_id: z.string().nullable(),
   text: z.string(),
   note: z.string().nullable(),
+  color: z.string().nullable(),
   provenance: z.string().nullable(),
   attributed_to: z.string().nullable(),
   attributed_work: z.string().nullable(),
@@ -72,7 +107,28 @@ const LocalSnapshotRowSchema = z.object({
   document_id: z.string(),
   markdown_content: z.string(),
   extracted_with: z.string(),
+  content_hash: z.string(),
+  byte_size: z.number(),
+  last_accessed_at: z.string(),
+  sync_seq: z.number(),
+  sync_xid: z.number(),
   captured_at: z.string(),
+});
+export type LocalSnapshotRow = z.infer<typeof LocalSnapshotRowSchema>;
+
+const TotalBytesRowSchema = z.object({
+  total_bytes: z.number(),
+});
+
+const EvictionCandidateRowSchema = z.object({
+  document_id: z.string(),
+  space_id: z.string(),
+  latest_snapshot_id: z.string().nullable(),
+  doc_bytes: z.number(),
+});
+
+const DownloadStateRowSchema = z.object({
+  download_state: DocumentDownloadStateSchema,
 });
 
 const LocalRecallCardRowSchema = z.object({
@@ -467,6 +523,22 @@ function hasPulledReviewedRevision(params: {
   );
 }
 
+export interface AcknowledgeCreatedHighlightOutboxItemParams {
+  readonly outboxId: string;
+  readonly spaceId: string;
+  readonly entityId: string;
+  readonly documentId: string;
+  readonly text: string;
+  readonly note: string | null;
+  readonly color: string | null;
+  readonly locationStart: string | null;
+  readonly anchorJson: string | null;
+  readonly contentHash: string;
+  readonly syncSeq: number;
+  readonly syncXid: number;
+  readonly updatedAt: string;
+}
+
 export interface LocalSpaceStore {
   readonly initSchema: () => void;
   readonly getCursor: () => number;
@@ -481,10 +553,27 @@ export interface LocalSpaceStore {
   readonly assignUnassignedOutboxSpace: (spaceId: string) => void;
   readonly getTableRowCounts: () => LocalTableCounts;
   readonly applyDelta: (payload: SyncDeltaPayload) => SyncCursorState;
-  readonly listDocuments: () => readonly z.infer<typeof LocalDocRowSchema>[];
-  readonly getLatestSnapshot: (
+  readonly listDocuments: () => readonly LocalDocumentRow[];
+  readonly getDocumentById: (documentId: string) => LocalDocumentRow | null;
+  readonly getLatestSnapshot: (documentId: string) => LocalSnapshotRow | null;
+  readonly getDocumentDownloadState: (
     documentId: string,
-  ) => z.infer<typeof LocalSnapshotRowSchema> | null;
+  ) => DocumentDownloadState;
+  readonly setPinnedDocumentId: (documentId: string | null) => void;
+  readonly getSnapshotCacheStats: () => SnapshotCacheStats;
+  readonly touchDocumentSnapshot: (documentId: string, nowIso?: string) => void;
+  readonly evictSnapshotsToCap: (options?: {
+    readonly maxBytes?: number | undefined;
+    readonly pinnedDocumentId?: string | null | undefined;
+    readonly nowIso?: string | undefined;
+  }) => SnapshotEvictionReport;
+  readonly upsertDocumentSnapshot: (
+    snapshot: z.input<typeof SyncSnapshotSchema>,
+    options?: {
+      readonly nowIso?: string | undefined;
+      readonly pinDocument?: boolean | undefined;
+    },
+  ) => SnapshotEvictionReport;
   readonly listHighlights: (
     documentId?: string,
   ) => readonly z.infer<typeof LocalHighlightRowSchema>[];
@@ -543,6 +632,9 @@ export interface LocalSpaceStore {
   readonly acknowledgeEntityOutboxItem: (
     params: AcknowledgeEntityOutboxItemParams,
   ) => AcknowledgedEntityRevision | null;
+  readonly acknowledgeCreatedHighlightOutboxItem: (
+    params: AcknowledgeCreatedHighlightOutboxItemParams,
+  ) => void;
   readonly listAcknowledgedEntityRevisions: (
     spaceId?: string,
   ) => readonly AcknowledgedEntityRevision[];
@@ -613,8 +705,16 @@ const HIGHLIGHTS_B06_COLUMNS = [
   "anchor_json",
 ] as const;
 
-export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
+export function createLocalSpaceStore(
+  driver: SqliteDriver,
+  options?: LocalSpaceStoreOptions,
+): LocalSpaceStore {
   const inFlightOutboxCounts = new Map<string, number>();
+  const snapshotCacheCapBytes = Math.max(
+    1,
+    options?.snapshotCacheCapBytes ?? DEFAULT_SNAPSHOT_CACHE_CAP_BYTES,
+  );
+  let pinnedDocumentId: string | null = null;
 
   function isOutboxInFlight(id: string): boolean {
     return (inFlightOutboxCounts.get(id) ?? 0) > 0;
@@ -728,6 +828,27 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
           "alter table documents add column reading_progress real not null default 0",
         );
       }
+      const snapshotCols = readTableColumns("document_snapshots");
+      if (!snapshotCols.has("byte_size")) {
+        driver.exec(
+          "alter table document_snapshots add column byte_size integer not null default 0",
+        );
+        driver.run(
+          `update document_snapshots
+           set byte_size = case
+             when deleted_at is null then length(cast(markdown_content as blob))
+             else 0
+           end`,
+        );
+      }
+      if (!snapshotCols.has("last_accessed_at")) {
+        driver.exec(
+          "alter table document_snapshots add column last_accessed_at text not null default ''",
+        );
+        driver.run(
+          "update document_snapshots set last_accessed_at = captured_at where last_accessed_at = ''",
+        );
+      }
       migrateHighlightsTable();
       const outboxCols = readTableColumns("sync_outbox");
       const hadSpaceIdColumn = outboxCols.has("space_id");
@@ -796,6 +917,12 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
           writeMeta("cursor_xid", "0");
           writeMeta("cursor_seq", "0");
         }
+      }
+      if (
+        cachedSpace.kind === "assigned" &&
+        readTotalSnapshotBytes() > snapshotCacheCapBytes
+      ) {
+        evictSnapshotsToCapInTx();
       }
     });
   }
@@ -894,6 +1021,13 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
       "select distinct space_id from acknowledged_entity_revisions where space_id is not null and space_id <> ''",
     );
     for (const row of ackEntityRows) {
+      discoveredSpaceIds.add(SpaceIdRowSchema.parse(row).space_id);
+    }
+
+    const evictedRows = driver.all(
+      "select distinct space_id from evicted_snapshots where space_id is not null and space_id <> ''",
+    );
+    for (const row of evictedRows) {
       discoveredSpaceIds.add(SpaceIdRowSchema.parse(row).space_id);
     }
 
@@ -1602,13 +1736,325 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
     return rows.map((row) => parseAcknowledgedEntityRevisionRow(row));
   }
 
+  function readTotalSnapshotBytes(): number {
+    const rows = driver.all(
+      "select coalesce(sum(byte_size), 0) as total_bytes from document_snapshots where deleted_at is null",
+    );
+    const first = rows[0];
+    return first === undefined
+      ? 0
+      : TotalBytesRowSchema.parse(first).total_bytes;
+  }
+
+  function isSnapshotAutoCachePaused(): boolean {
+    const rows = driver.all(
+      "select value from sync_meta where key = 'snapshot_auto_cache_paused' limit 1",
+    );
+    const first = rows[0];
+    return first !== undefined && MetaRowSchema.parse(first).value === "1";
+  }
+
+  function setSnapshotAutoCachePaused(paused: boolean): void {
+    if (paused) {
+      writeMeta("snapshot_auto_cache_paused", "1");
+    } else {
+      driver.run(
+        "delete from sync_meta where key = 'snapshot_auto_cache_paused'",
+      );
+    }
+  }
+
+  function hasActiveSnapshotForDocument(documentId: string): boolean {
+    const rows = driver.all(
+      "select count(*) as count from document_snapshots where document_id = ? and deleted_at is null",
+      [documentId],
+    );
+    const first = rows[0];
+    return first !== undefined && CountRowSchema.parse(first).count > 0;
+  }
+
+  function isDocumentReadForEviction(documentId: string): boolean {
+    const rows = driver.all(
+      `select count(*) as count
+       from documents
+       where id = ?
+         and deleted_at is null
+         and (reading_status = 'archived' or reading_progress >= 0.9)`,
+      [documentId],
+    );
+    const first = rows[0];
+    return first !== undefined && CountRowSchema.parse(first).count > 0;
+  }
+
+  function hasEvictableReadSnapshot(): boolean {
+    const rows = driver.all(
+      `select count(*) as count
+       from document_snapshots ds
+       inner join documents d on d.id = ds.document_id
+       where ds.deleted_at is null
+         and d.deleted_at is null
+         and (d.reading_status = 'archived' or d.reading_progress >= 0.9)
+         and (? is null or ds.document_id <> ?)`,
+      [pinnedDocumentId, pinnedDocumentId],
+    );
+    const first = rows[0];
+    return first !== undefined && CountRowSchema.parse(first).count > 0;
+  }
+
+  function evictReadSnapshotsInTx(options: {
+    readonly targetBytes: number;
+    readonly protectedDocumentIds: readonly string[];
+    readonly nowIso: string;
+  }): {
+    readonly evictedDocumentIds: readonly string[];
+    readonly freedBytes: number;
+    readonly remainingBytes: number;
+  } {
+    let remainingBytes = readTotalSnapshotBytes();
+    const evictedDocumentIds: string[] = [];
+    let freedBytes = 0;
+
+    if (remainingBytes > options.targetBytes) {
+      const uniqueProtected = [...new Set(options.protectedDocumentIds)];
+      const exclusionClause =
+        uniqueProtected.length > 0
+          ? `and ds.document_id not in (${uniqueProtected.map(() => "?").join(", ")})`
+          : "";
+      const candidates = driver
+        .all(
+          `select
+             ds.document_id,
+             ds.space_id,
+             (
+               select ds2.id from document_snapshots ds2
+               where ds2.document_id = ds.document_id and ds2.deleted_at is null
+               order by ds2.captured_at desc, ds2.id desc
+               limit 1
+             ) as latest_snapshot_id,
+             max(case when ds.last_accessed_at <> '' then ds.last_accessed_at else ds.captured_at end) as recent_accessed_at,
+             min(ds.captured_at) as oldest_captured_at,
+             coalesce(sum(ds.byte_size), 0) as doc_bytes
+           from document_snapshots ds
+           inner join documents d on d.id = ds.document_id
+           where ds.deleted_at is null
+             and d.deleted_at is null
+             and (d.reading_status = 'archived' or d.reading_progress >= 0.9)
+             ${exclusionClause}
+           group by ds.document_id, ds.space_id
+           order by recent_accessed_at asc, oldest_captured_at asc, ds.document_id asc`,
+          uniqueProtected,
+        )
+        .map((row) => EvictionCandidateRowSchema.parse(row));
+
+      for (const candidate of candidates) {
+        if (remainingBytes <= options.targetBytes) {
+          break;
+        }
+        driver.run(
+          "delete from document_snapshots where document_id = ? and deleted_at is null",
+          [candidate.document_id],
+        );
+        driver.run(
+          `insert into evicted_snapshots (
+             document_id, space_id, snapshot_id, evicted_at
+           ) values (?, ?, ?, ?)
+           on conflict(document_id) do update set
+             space_id = excluded.space_id,
+             snapshot_id = excluded.snapshot_id,
+             evicted_at = excluded.evicted_at`,
+          [
+            candidate.document_id,
+            candidate.space_id,
+            candidate.latest_snapshot_id,
+            options.nowIso,
+          ],
+        );
+        remainingBytes = Math.max(0, remainingBytes - candidate.doc_bytes);
+        freedBytes += candidate.doc_bytes;
+        evictedDocumentIds.push(candidate.document_id);
+      }
+    }
+
+    return {
+      evictedDocumentIds,
+      freedBytes,
+      remainingBytes,
+    };
+  }
+
+  function evictSnapshotsToCapInTx(options?: {
+    readonly maxBytes?: number | undefined;
+    readonly pinnedDocumentId?: string | null | undefined;
+    readonly extraProtectedDocumentIds?: readonly string[] | undefined;
+    readonly nowIso?: string | undefined;
+  }): SnapshotEvictionReport {
+    const effectiveCap = Math.max(
+      1,
+      options?.maxBytes ?? snapshotCacheCapBytes,
+    );
+    const effectivePin =
+      options?.pinnedDocumentId !== undefined
+        ? options.pinnedDocumentId
+        : pinnedDocumentId;
+    const protectedDocumentIds = [
+      ...(effectivePin !== null ? [effectivePin] : []),
+      ...(options?.extraProtectedDocumentIds ?? []),
+    ];
+    const evictedAtIso = options?.nowIso ?? new Date().toISOString();
+
+    const evicted = evictReadSnapshotsInTx({
+      targetBytes: effectiveCap,
+      protectedDocumentIds,
+      nowIso: evictedAtIso,
+    });
+    const autoCachePaused = evicted.remainingBytes > effectiveCap;
+    setSnapshotAutoCachePaused(autoCachePaused);
+
+    return {
+      evictedDocumentIds: evicted.evictedDocumentIds,
+      freedBytes: evicted.freedBytes,
+      remainingBytes: evicted.remainingBytes,
+      autoCachePaused,
+    };
+  }
+
+  function evictSnapshotsToCap(options?: {
+    readonly maxBytes?: number | undefined;
+    readonly pinnedDocumentId?: string | null | undefined;
+    readonly nowIso?: string | undefined;
+  }): SnapshotEvictionReport {
+    return driver.transaction(() => evictSnapshotsToCapInTx(options));
+  }
+
+  function touchDocumentSnapshot(documentId: string, nowIso?: string): void {
+    const accessedAt = nowIso ?? new Date().toISOString();
+    driver.run(
+      `update document_snapshots
+       set last_accessed_at = ?
+       where document_id = ? and deleted_at is null`,
+      [accessedAt, documentId],
+    );
+  }
+
+  function upsertDocumentSnapshot(
+    rawSnapshot: z.input<typeof SyncSnapshotSchema>,
+    options?: {
+      readonly nowIso?: string | undefined;
+      readonly pinDocument?: boolean | undefined;
+    },
+  ): SnapshotEvictionReport {
+    const snap = SyncSnapshotSchema.parse(rawSnapshot);
+    const accessedAt = options?.nowIso ?? new Date().toISOString();
+    const byteSize =
+      snap.deletedAt === null ? computeUtf8ByteLength(snap.markdownContent) : 0;
+
+    return driver.transaction(() => {
+      driver.run(
+        `insert into document_snapshots (
+          id, space_id, document_id, markdown_content, extracted_with,
+          content_hash, byte_size, last_accessed_at, sync_seq, sync_xid,
+          captured_at, deleted_at
+        ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        on conflict(id) do update set
+          markdown_content = excluded.markdown_content,
+          extracted_with = excluded.extracted_with,
+          content_hash = excluded.content_hash,
+          byte_size = excluded.byte_size,
+          last_accessed_at = case
+            when document_snapshots.last_accessed_at > excluded.last_accessed_at
+              then document_snapshots.last_accessed_at
+            else excluded.last_accessed_at
+          end,
+          sync_seq = excluded.sync_seq,
+          sync_xid = excluded.sync_xid,
+          captured_at = excluded.captured_at,
+          deleted_at = excluded.deleted_at
+        where excluded.sync_xid > document_snapshots.sync_xid
+           or (excluded.sync_xid = document_snapshots.sync_xid and excluded.sync_seq >= document_snapshots.sync_seq)`,
+        [
+          snap.id,
+          snap.spaceId,
+          snap.documentId,
+          snap.markdownContent,
+          snap.extractedWith,
+          snap.contentHash,
+          byteSize,
+          accessedAt,
+          snap.syncSeq,
+          snap.syncXid,
+          snap.capturedAt,
+          snap.deletedAt,
+        ],
+      );
+      driver.run("delete from evicted_snapshots where document_id = ?", [
+        snap.documentId,
+      ]);
+      const extraProtectedDocumentIds =
+        options?.pinDocument !== false ? [snap.documentId] : [];
+      return evictSnapshotsToCapInTx({
+        extraProtectedDocumentIds,
+        nowIso: accessedAt,
+      });
+    });
+  }
+
+  function getDocumentDownloadState(documentId: string): DocumentDownloadState {
+    const rows = driver.all(
+      `select
+         case
+           when exists (
+             select 1 from document_snapshots ds
+             where ds.document_id = ? and ds.deleted_at is null
+           ) then 'downloaded'
+           when exists (
+             select 1 from evicted_snapshots es
+             where es.document_id = ?
+           ) then 'evicted'
+           else 'not_downloaded'
+         end as download_state`,
+      [documentId, documentId],
+    );
+    const first = rows[0];
+    return first === undefined
+      ? "not_downloaded"
+      : DownloadStateRowSchema.parse(first).download_state;
+  }
+
+  function getSnapshotCacheStats(): SnapshotCacheStats {
+    const totalBytes = readTotalSnapshotBytes();
+    const snapCountRow = driver.all(
+      "select count(*) as count from document_snapshots where deleted_at is null",
+    )[0];
+    const evictedCountRow = driver.all(
+      "select count(*) as count from evicted_snapshots",
+    )[0];
+    return {
+      totalBytes,
+      maxBytes: snapshotCacheCapBytes,
+      snapshotCount:
+        snapCountRow === undefined
+          ? 0
+          : CountRowSchema.parse(snapCountRow).count,
+      evictedCount:
+        evictedCountRow === undefined
+          ? 0
+          : CountRowSchema.parse(evictedCountRow).count,
+      autoCachePaused: isSnapshotAutoCachePaused(),
+      pinnedDocumentId,
+    };
+  }
+
   function applyDelta(rawPayload: SyncDeltaPayload): SyncCursorState {
     const payload = SyncDeltaPayloadSchema.parse(rawPayload);
     return driver.transaction(() => {
       let observedSpaceId: string | null = null;
 
+      let deletedDocumentInDelta = false;
       for (const doc of payload.documents) {
         observedSpaceId ??= doc.spaceId;
+        if (doc.deletedAt !== null) {
+          deletedDocumentInDelta = true;
+        }
         driver.run(
           `insert into documents (
             id, space_id, kind, title, author, canonical_url,
@@ -1652,17 +2098,44 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
           updatedAt: doc.updatedAt,
           deletedAt: doc.deletedAt,
         });
+        if (doc.deletedAt !== null) {
+          driver.run("delete from evicted_snapshots where document_id = ?", [
+            doc.id,
+          ]);
+        }
       }
 
+      const tombstoneSnapshots: typeof payload.snapshots = [];
+      const liveSnapshots: typeof payload.snapshots = [];
       for (const snap of payload.snapshots) {
         observedSpaceId ??= snap.spaceId;
+        if (snap.deletedAt !== null) {
+          tombstoneSnapshots.push(snap);
+        } else {
+          liveSnapshots.push(snap);
+        }
+      }
+
+      const upsertSnapshotRowInTx = (
+        snap: (typeof payload.snapshots)[number],
+        byteSize: number,
+      ): void => {
         driver.run(
           `insert into document_snapshots (
             id, space_id, document_id, markdown_content, extracted_with,
-            content_hash, sync_seq, sync_xid, captured_at, deleted_at
-          ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            content_hash, byte_size, last_accessed_at, sync_seq, sync_xid,
+            captured_at, deleted_at
+          ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           on conflict(id) do update set
             markdown_content = excluded.markdown_content,
+            extracted_with = excluded.extracted_with,
+            content_hash = excluded.content_hash,
+            byte_size = excluded.byte_size,
+            last_accessed_at = case
+              when document_snapshots.last_accessed_at > excluded.last_accessed_at
+                then document_snapshots.last_accessed_at
+              else excluded.last_accessed_at
+            end,
             sync_seq = excluded.sync_seq,
             sync_xid = excluded.sync_xid,
             deleted_at = excluded.deleted_at
@@ -1675,12 +2148,79 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
             snap.markdownContent,
             snap.extractedWith,
             snap.contentHash,
+            byteSize,
+            snap.capturedAt,
             snap.syncSeq,
             snap.syncXid,
             snap.capturedAt,
             snap.deletedAt,
           ],
         );
+        driver.run("delete from evicted_snapshots where document_id = ?", [
+          snap.documentId,
+        ]);
+      };
+
+      for (const snap of tombstoneSnapshots) {
+        upsertSnapshotRowInTx(snap, 0);
+      }
+
+      if (
+        (payload.documents.length > 0 || tombstoneSnapshots.length > 0) &&
+        (readTotalSnapshotBytes() > snapshotCacheCapBytes ||
+          (isSnapshotAutoCachePaused() &&
+            (hasEvictableReadSnapshot() ||
+              deletedDocumentInDelta ||
+              tombstoneSnapshots.length > 0)))
+      ) {
+        evictSnapshotsToCapInTx();
+      }
+
+      let pausedDuringPage = false;
+
+      for (const snap of liveSnapshots) {
+        const byteSize = computeUtf8ByteLength(snap.markdownContent);
+        const isUnpinnedNewSnapshot =
+          snap.documentId !== pinnedDocumentId &&
+          !hasActiveSnapshotForDocument(snap.documentId);
+        if (isUnpinnedNewSnapshot) {
+          if (isSnapshotAutoCachePaused()) {
+            pausedDuringPage = true;
+            continue;
+          }
+          if (
+            !isDocumentReadForEviction(snap.documentId) &&
+            readTotalSnapshotBytes() + byteSize > snapshotCacheCapBytes
+          ) {
+            evictReadSnapshotsInTx({
+              targetBytes: Math.max(0, snapshotCacheCapBytes - byteSize),
+              protectedDocumentIds:
+                pinnedDocumentId !== null ? [pinnedDocumentId] : [],
+              nowIso: new Date().toISOString(),
+            });
+            if (readTotalSnapshotBytes() + byteSize > snapshotCacheCapBytes) {
+              setSnapshotAutoCachePaused(true);
+              pausedDuringPage = true;
+              continue;
+            }
+          }
+        }
+        upsertSnapshotRowInTx(snap, byteSize);
+        if (readTotalSnapshotBytes() > snapshotCacheCapBytes) {
+          const midReport = evictSnapshotsToCapInTx();
+          if (midReport.autoCachePaused) {
+            pausedDuringPage = true;
+          }
+        }
+      }
+
+      if (
+        !pausedDuringPage &&
+        (payload.documents.length > 0 || payload.snapshots.length > 0) &&
+        (readTotalSnapshotBytes() > snapshotCacheCapBytes ||
+          isSnapshotAutoCachePaused())
+      ) {
+        evictSnapshotsToCapInTx();
       }
 
       for (const hl of payload.highlights) {
@@ -2062,14 +2602,55 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
     listDocuments() {
       return driver
         .all(
-          `select id, title, author, reading_status, brain_status, reading_progress, sync_seq
-           from documents where deleted_at is null order by updated_at desc`,
+          `select
+             d.id, d.title, d.author, d.reading_status, d.brain_status,
+             d.reading_progress, d.sync_seq, d.updated_at,
+             case
+               when exists (
+                 select 1 from document_snapshots ds
+                 where ds.document_id = d.id and ds.deleted_at is null
+               ) then 'downloaded'
+               when exists (
+                 select 1 from evicted_snapshots es
+                 where es.document_id = d.id
+               ) then 'evicted'
+               else 'not_downloaded'
+             end as download_state
+           from documents d
+           where d.deleted_at is null
+           order by d.updated_at desc`,
         )
         .map((row) => LocalDocRowSchema.parse(row));
     },
+    getDocumentById(documentId) {
+      const rows = driver.all(
+        `select
+           d.id, d.title, d.author, d.reading_status, d.brain_status,
+           d.reading_progress, d.sync_seq, d.updated_at,
+           case
+             when exists (
+               select 1 from document_snapshots ds
+               where ds.document_id = d.id and ds.deleted_at is null
+             ) then 'downloaded'
+             when exists (
+               select 1 from evicted_snapshots es
+               where es.document_id = d.id
+             ) then 'evicted'
+             else 'not_downloaded'
+           end as download_state
+         from documents d
+         where d.deleted_at is null and d.id = ?
+         limit 1`,
+        [documentId],
+      );
+      const first = rows[0];
+      return first === undefined ? null : LocalDocRowSchema.parse(first);
+    },
     getLatestSnapshot(documentId) {
       const rows = driver.all(
-        `select id, document_id, markdown_content, extracted_with, captured_at
+        `select
+           id, document_id, markdown_content, extracted_with, content_hash,
+           byte_size, last_accessed_at, sync_seq, sync_xid, captured_at
          from document_snapshots
          where deleted_at is null and document_id = ?
          order by captured_at desc limit 1`,
@@ -2078,12 +2659,28 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
       const first = rows[0];
       return first === undefined ? null : LocalSnapshotRowSchema.parse(first);
     },
+    getDocumentDownloadState,
+    setPinnedDocumentId(documentId) {
+      const previous = pinnedDocumentId;
+      pinnedDocumentId = documentId;
+      if (
+        previous !== null &&
+        previous !== documentId &&
+        readTotalSnapshotBytes() > snapshotCacheCapBytes
+      ) {
+        evictSnapshotsToCap();
+      }
+    },
+    getSnapshotCacheStats,
+    touchDocumentSnapshot,
+    evictSnapshotsToCap,
+    upsertDocumentSnapshot,
     listHighlights(documentId) {
       const rows =
         documentId !== undefined
           ? driver.all(
               `select
-                 id, document_id, text, note, provenance,
+                 id, document_id, text, note, color, provenance,
                  attributed_to, attributed_work, attributed_url,
                  attributed_locator, converted_from_document_id,
                  anchor_json, sync_seq
@@ -2093,7 +2690,7 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
             )
           : driver.all(
               `select
-                 id, document_id, text, note, provenance,
+                 id, document_id, text, note, color, provenance,
                  attributed_to, attributed_work, attributed_url,
                  attributed_locator, converted_from_document_id,
                  anchor_json, sync_seq
@@ -2592,6 +3189,47 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
       });
     },
     acknowledgeEntityOutboxItem,
+    acknowledgeCreatedHighlightOutboxItem(params) {
+      driver.transaction(() => {
+        driver.run(
+          `insert into highlights (
+             id, space_id, document_id, text, note, color,
+             location_start, provenance, attributed_to, attributed_work,
+             attributed_url, attributed_locator, converted_from_document_id,
+             anchor_json, content_hash, sync_seq, sync_xid, updated_at, deleted_at
+           ) values (?, ?, ?, ?, ?, ?, ?, null, null, null, null, null, null, ?, ?, ?, ?, ?, null)
+           on conflict(id) do update set
+             document_id = excluded.document_id,
+             text = excluded.text,
+             note = excluded.note,
+             color = excluded.color,
+             location_start = excluded.location_start,
+             anchor_json = excluded.anchor_json,
+             content_hash = excluded.content_hash,
+             sync_seq = excluded.sync_seq,
+             sync_xid = excluded.sync_xid,
+             updated_at = excluded.updated_at,
+             deleted_at = excluded.deleted_at
+           where excluded.sync_xid > highlights.sync_xid
+              or (excluded.sync_xid = highlights.sync_xid and excluded.sync_seq >= highlights.sync_seq)`,
+          [
+            params.entityId,
+            params.spaceId,
+            params.documentId,
+            params.text,
+            params.note,
+            params.color,
+            params.locationStart,
+            params.anchorJson,
+            params.contentHash,
+            params.syncSeq,
+            params.syncXid,
+            params.updatedAt,
+          ],
+        );
+        driver.run("delete from sync_outbox where id = ?", [params.outboxId]);
+      });
+    },
     listAcknowledgedEntityRevisions,
     clearAcknowledgedEntityRevision,
     countPendingOutbox(spaceId) {
@@ -2608,9 +3246,11 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
     },
     wipe() {
       inFlightOutboxCounts.clear();
+      pinnedDocumentId = null;
       driver.transaction(() => {
         driver.run("delete from documents");
         driver.run("delete from document_snapshots");
+        driver.run("delete from evicted_snapshots");
         driver.run("delete from highlights");
         driver.run("delete from recall_cards");
         driver.run("delete from notes");

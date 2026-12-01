@@ -1,0 +1,8 @@
+# B10 Expo Reader and 500 MB LRU Snapshot Cache contract
+
+This contract defines the acceptance criteria for the iOS text selection substrate spike, web-compatible UTF-16 anchored Highlights from mobile selections, 500 MB LRU Snapshot eviction with open-Document pinning and unread-overflow pause, and Space-gated on-demand Snapshot re-fetch.
+
+- [criterion:B10-SPIKE-1] Step 1 compares the thin Swift `UITextView` Expo local module (UTF-16 `NSRange`) against `react-native-webview` DOM block mapping on a 50 KB+ Document containing emoji, ZWJ sequences, CJK, and structured blocks, proving 0 offset drift and recording `uitextview_native_module` as winner.
+- [criterion:B10-ANCHOR-1] A mobile selection on an offline cached Document (including surrogate-pair and ZWJ emoji across blocks) queues a typed `highlight.create` operation via `sync.push` whose `HighlightAnchor` resolves as `"exact"` on the B09 Web Reader projection.
+- [criterion:B10-EVICT-1] Local SQLite tracks UTF-8 `byte_size`, `last_accessed_at`, and explicit `evicted_snapshots`, evicts oldest read (`archived` or `reading_progress >= 0.9`) Snapshots past the cap while pinning the open Document, preserving unread Snapshots, `documents`, and `highlights`, pausing auto-downloads on unread overflow, and clearing all eviction state on `wipe()`.
+- [criterion:B10-DOWNLOAD-1] Library and Reader screens gated by `resolveAuthorizedMobileSpaceId` separate `"evicted"` from `"not_downloaded"`, keep cached Highlights readable offline, re-fetch full Snapshot columns (`contentHash`, `syncSeq`, `syncXid`) via `documents.get`, reject cross-Space responses, and write 0 rows when sign-out or `AbortSignal` fires mid-refetch.

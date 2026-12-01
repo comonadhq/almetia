@@ -2156,6 +2156,7 @@ describe("@almetia/sqlite-sync", () => {
         document_id: "doc-legacy",
         text: "Legacy pre-B02 quote",
         note: "Keep note",
+        color: "yellow",
         provenance: null,
         attributed_to: null,
         attributed_work: null,
@@ -2328,6 +2329,7 @@ describe("@almetia/sqlite-sync", () => {
       document_id: null,
       text: "Harrison built H4 to solve longitude",
       note: "Crucial note",
+      color: "amber",
       provenance: "verified",
       attributed_to: "Dava Sobel",
       attributed_work: "Latitude",
@@ -2613,5 +2615,986 @@ describe("@almetia/sqlite-sync", () => {
     });
     expect(unownedStore.getCursor()).toBe(50);
     unownedStore.close();
+  });
+
+  test("[criterion:B10-EVICT-1] enforces UTF-8 byte_size LRU Snapshot eviction pinning the open Document, pausing unread overflow, preserving Highlights, and clearing evicted state on wipe", async () => {
+    const spaceId = "11111111-1111-4111-8111-111111111111";
+    const docReadOld = "22222222-2222-4222-8222-222222222201";
+    const docReadPinned = "22222222-2222-4222-8222-222222222202";
+    const docReadProgress = "22222222-2222-4222-8222-222222222203";
+    const docUnread = "22222222-2222-4222-8222-222222222204";
+    const docNeverCached = "22222222-2222-4222-8222-222222222205";
+    const docOverflowNew = "22222222-2222-4222-8222-222222222206";
+
+    const emojiChunk = "🚀".repeat(25);
+    expect(new TextEncoder().encode(emojiChunk).byteLength).toBe(100);
+    expect(emojiChunk.length).toBe(50);
+
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver, { snapshotCacheCapBytes: 250 });
+    store.initSchema();
+    store.setActiveSpaceId(spaceId);
+    store.setPinnedDocumentId(docReadPinned);
+
+    store.applyDelta({
+      cursorXid: 10,
+      cursorSeq: 10,
+      nextCursor: { xid: 10, seq: 10 },
+      hasMore: false,
+      documents: [
+        {
+          id: docReadOld,
+          spaceId,
+          kind: "web",
+          title: "Archived Oldest Read",
+          author: null,
+          canonicalUrl: "https://example.com/old-read",
+          readingStatus: "archived",
+          brainStatus: "evergreen",
+          fetchStatus: "ready",
+          readingProgress: 1,
+          syncSeq: 1,
+          syncXid: 10,
+          updatedAt: "2026-11-30T10:00:00.000Z",
+          deletedAt: null,
+        },
+        {
+          id: docReadPinned,
+          spaceId,
+          kind: "web",
+          title: "Pinned Open Read Doc",
+          author: null,
+          canonicalUrl: "https://example.com/pinned-read",
+          readingStatus: "archived",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 1,
+          syncSeq: 2,
+          syncXid: 10,
+          updatedAt: "2026-11-30T09:00:00.000Z",
+          deletedAt: null,
+        },
+        {
+          id: docReadProgress,
+          spaceId,
+          kind: "web",
+          title: "Progress >= 0.9 Read Doc",
+          author: null,
+          canonicalUrl: "https://example.com/progress-read",
+          readingStatus: "inbox",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0.92,
+          syncSeq: 3,
+          syncXid: 10,
+          updatedAt: "2026-11-30T11:00:00.000Z",
+          deletedAt: null,
+        },
+        {
+          id: docUnread,
+          spaceId,
+          kind: "web",
+          title: "Unread Inbox Doc",
+          author: null,
+          canonicalUrl: "https://example.com/unread",
+          readingStatus: "inbox",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0.25,
+          syncSeq: 4,
+          syncXid: 10,
+          updatedAt: "2026-11-30T08:00:00.000Z",
+          deletedAt: null,
+        },
+        {
+          id: docNeverCached,
+          spaceId,
+          kind: "web",
+          title: "Never Downloaded Doc",
+          author: null,
+          canonicalUrl: "https://example.com/never",
+          readingStatus: "inbox",
+          brainStatus: "none",
+          fetchStatus: "pending",
+          readingProgress: 0,
+          syncSeq: 5,
+          syncXid: 10,
+          updatedAt: "2026-11-30T12:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      snapshots: [
+        {
+          id: "snap-read-old",
+          spaceId,
+          documentId: docReadOld,
+          markdownContent: emojiChunk,
+          extractedWith: "defuddle",
+          contentHash: "hash-old",
+          syncSeq: 6,
+          syncXid: 10,
+          capturedAt: "2026-11-30T10:00:00.000Z",
+          deletedAt: null,
+        },
+        {
+          id: "snap-read-pinned",
+          spaceId,
+          documentId: docReadPinned,
+          markdownContent: emojiChunk,
+          extractedWith: "defuddle",
+          contentHash: "hash-pinned",
+          syncSeq: 7,
+          syncXid: 10,
+          capturedAt: "2026-11-30T09:00:00.000Z",
+          deletedAt: null,
+        },
+        {
+          id: "snap-read-progress",
+          spaceId,
+          documentId: docReadProgress,
+          markdownContent: emojiChunk,
+          extractedWith: "defuddle",
+          contentHash: "hash-progress",
+          syncSeq: 8,
+          syncXid: 10,
+          capturedAt: "2026-11-30T11:00:00.000Z",
+          deletedAt: null,
+        },
+        {
+          id: "snap-unread",
+          spaceId,
+          documentId: docUnread,
+          markdownContent: emojiChunk,
+          extractedWith: "defuddle",
+          contentHash: "hash-unread",
+          syncSeq: 9,
+          syncXid: 10,
+          capturedAt: "2026-11-30T08:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      highlights: [
+        {
+          id: "hl-evicted-doc",
+          spaceId,
+          documentId: docReadOld,
+          text: "Preserved passage on evicted doc",
+          note: "Must survive eviction",
+          color: "amber",
+          locationStart: "0",
+          contentHash: "hash-hl-1",
+          syncSeq: 10,
+          syncXid: 10,
+          updatedAt: "2026-11-30T10:01:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+    });
+
+    expect(store.getDocumentDownloadState(docReadOld)).toBe("evicted");
+    expect(store.getDocumentDownloadState(docReadProgress)).toBe("evicted");
+    expect(store.getDocumentDownloadState(docReadPinned)).toBe("downloaded");
+    expect(store.getDocumentDownloadState(docUnread)).toBe("downloaded");
+    expect(store.getDocumentDownloadState(docNeverCached)).toBe(
+      "not_downloaded",
+    );
+
+    const byId = new Map(store.listDocuments().map((d) => [d.id, d]));
+    expect(byId.get(docReadOld)?.download_state).toBe("evicted");
+    expect(byId.get(docNeverCached)?.download_state).toBe("not_downloaded");
+    expect(byId.get(docUnread)?.download_state).toBe("downloaded");
+    expect(store.listHighlights(docReadOld).map((h) => h.id)).toEqual([
+      "hl-evicted-doc",
+    ]);
+    expect(store.getLatestSnapshot(docUnread)?.byte_size).toBe(100);
+    expect(store.getSnapshotCacheStats()).toEqual({
+      totalBytes: 200,
+      maxBytes: 250,
+      snapshotCount: 2,
+      evictedCount: 2,
+      autoCachePaused: false,
+      pinnedDocumentId: docReadPinned,
+    });
+
+    store.setPinnedDocumentId(null);
+    const refetchReport = store.upsertDocumentSnapshot(
+      {
+        id: "snap-read-old-v2",
+        spaceId,
+        documentId: docReadOld,
+        markdownContent: "🚀".repeat(30),
+        extractedWith: "defuddle",
+        contentHash: "hash-old-v2",
+        syncSeq: 12,
+        syncXid: 12,
+        capturedAt: "2026-11-30T12:10:00.000Z",
+        deletedAt: null,
+      },
+      { nowIso: "2026-11-30T12:15:00.000Z", pinDocument: true },
+    );
+    expect(refetchReport.evictedDocumentIds).toEqual([docReadPinned]);
+    expect(store.getDocumentDownloadState(docReadOld)).toBe("downloaded");
+    expect(store.getDocumentDownloadState(docReadPinned)).toBe("evicted");
+    const restoredSnap = store.getLatestSnapshot(docReadOld);
+    expect(restoredSnap?.content_hash).toBe("hash-old-v2");
+    expect(restoredSnap?.sync_seq).toBe(12);
+    expect(restoredSnap?.sync_xid).toBe(12);
+    expect(restoredSnap?.byte_size).toBe(120);
+    expect(restoredSnap?.last_accessed_at).toBe("2026-11-30T12:15:00.000Z");
+
+    store.applyDelta({
+      cursorXid: 20,
+      cursorSeq: 20,
+      nextCursor: { xid: 20, seq: 20 },
+      hasMore: false,
+      documents: [
+        {
+          id: docUnread,
+          spaceId,
+          kind: "web",
+          title: "Unread Inbox Doc",
+          author: null,
+          canonicalUrl: "https://example.com/unread",
+          readingStatus: "inbox",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0.25,
+          syncSeq: 15,
+          syncXid: 20,
+          updatedAt: "2026-11-30T13:00:00.000Z",
+          deletedAt: null,
+        },
+        {
+          id: docOverflowNew,
+          spaceId,
+          kind: "web",
+          title: "Overflow Unread Doc",
+          author: null,
+          canonicalUrl: "https://example.com/overflow",
+          readingStatus: "inbox",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 16,
+          syncXid: 20,
+          updatedAt: "2026-11-30T13:01:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      snapshots: [
+        {
+          id: "snap-unread-huge",
+          spaceId,
+          documentId: docUnread,
+          markdownContent: "x".repeat(300),
+          extractedWith: "defuddle",
+          contentHash: "hash-unread-huge",
+          syncSeq: 17,
+          syncXid: 20,
+          capturedAt: "2026-11-30T13:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+    });
+    expect(store.getSnapshotCacheStats().autoCachePaused).toBe(true);
+    expect(store.getDocumentDownloadState(docUnread)).toBe("downloaded");
+    expect(store.getDocumentDownloadState(docReadOld)).toBe("evicted");
+
+    store.applyDelta({
+      cursorXid: 21,
+      cursorSeq: 21,
+      nextCursor: { xid: 21, seq: 21 },
+      hasMore: false,
+      documents: [],
+      snapshots: [
+        {
+          id: "snap-overflow-new",
+          spaceId,
+          documentId: docOverflowNew,
+          markdownContent: "paused auto-download body",
+          extractedWith: "defuddle",
+          contentHash: "hash-overflow-new",
+          syncSeq: 21,
+          syncXid: 21,
+          capturedAt: "2026-11-30T13:02:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+    });
+    expect(store.getDocumentDownloadState(docOverflowNew)).toBe(
+      "not_downloaded",
+    );
+
+    wipe(store);
+    expect(driver.all("select document_id from evicted_snapshots")).toEqual([]);
+    expect(store.getSnapshotCacheStats().autoCachePaused).toBe(false);
+    expect(store.getSnapshotCacheStats().evictedCount).toBe(0);
+    store.close();
+
+    const preB10Driver = await openAutoSqlite(":memory:");
+    preB10Driver.exec(`
+      create table document_snapshots (
+        id text primary key,
+        space_id text not null,
+        document_id text not null,
+        markdown_content text not null,
+        extracted_with text not null,
+        content_hash text not null,
+        sync_seq integer not null,
+        sync_xid integer not null default 0,
+        captured_at text not null,
+        deleted_at text
+      );
+    `);
+    preB10Driver.run(
+      `insert into document_snapshots (
+         id, space_id, document_id, markdown_content, extracted_with,
+         content_hash, sync_seq, sync_xid, captured_at, deleted_at
+       ) values ('snap-pre-b10', ?, ?, ?, 'defuddle', 'hash-pre', 1, 1, '2026-11-29T00:00:00.000Z', null)`,
+      [spaceId, docUnread, "Hello 🚀"],
+    );
+    const migratedStore = createLocalSpaceStore(preB10Driver);
+    migratedStore.initSchema();
+    const migratedSnap = migratedStore.getLatestSnapshot(docUnread);
+    expect(migratedSnap?.byte_size).toBe(10);
+    expect(migratedSnap?.last_accessed_at).toBe("2026-11-29T00:00:00.000Z");
+    migratedStore.close();
+  });
+
+  test("pauses snapshot insertion mid-page as soon as unread storage would exceed the cache cap", async () => {
+    const spaceId = "11111111-1111-4111-8111-111111111111";
+    const docU1 = "33333333-3333-4333-8333-333333333301";
+    const docU2 = "33333333-3333-4333-8333-333333333302";
+    const docU3 = "33333333-3333-4333-8333-333333333303";
+    const docU4 = "33333333-3333-4333-8333-333333333304";
+    const chunk = "a".repeat(100);
+
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver, { snapshotCacheCapBytes: 250 });
+    store.initSchema();
+    store.setActiveSpaceId(spaceId);
+
+    store.applyDelta({
+      cursorXid: 1,
+      cursorSeq: 8,
+      nextCursor: { xid: 1, seq: 8 },
+      hasMore: false,
+      documents: [docU1, docU2, docU3, docU4].map((id, idx) => ({
+        id,
+        spaceId,
+        kind: "web",
+        title: `Unread ${idx + 1}`,
+        author: null,
+        canonicalUrl: `https://example.com/u-${idx + 1}`,
+        readingStatus: "inbox",
+        brainStatus: "none",
+        fetchStatus: "ready",
+        readingProgress: 0,
+        syncSeq: idx + 1,
+        syncXid: 1,
+        updatedAt: `2026-12-01T00:0${idx}:00.000Z`,
+        deletedAt: null,
+      })),
+      snapshots: [docU1, docU2, docU3, docU4].map((docId, idx) => ({
+        id: `snap-u-${idx + 1}`,
+        spaceId,
+        documentId: docId,
+        markdownContent: chunk,
+        extractedWith: "defuddle",
+        contentHash: `hash-u-${idx + 1}`,
+        syncSeq: idx + 5,
+        syncXid: 1,
+        capturedAt: `2026-12-01T00:0${idx}:00.000Z`,
+        deletedAt: null,
+      })),
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+    });
+
+    expect(store.getSnapshotCacheStats().autoCachePaused).toBe(true);
+    expect(store.getSnapshotCacheStats().totalBytes).toBeLessThanOrEqual(250);
+    expect(store.getDocumentDownloadState(docU1)).toBe("downloaded");
+    expect(store.getDocumentDownloadState(docU2)).toBe("downloaded");
+    expect(store.getDocumentDownloadState(docU3)).toBe("not_downloaded");
+    expect(store.getDocumentDownloadState(docU4)).toBe("not_downloaded");
+
+    const docU5 = "33333333-3333-4333-8333-333333333305";
+    store.applyDelta({
+      cursorXid: 2,
+      cursorSeq: 11,
+      nextCursor: { xid: 2, seq: 11 },
+      hasMore: false,
+      documents: [
+        {
+          id: docU1,
+          spaceId,
+          kind: "web",
+          title: "Unread 1 Now Archived",
+          author: null,
+          canonicalUrl: "https://example.com/u-1",
+          readingStatus: "archived",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 1,
+          syncSeq: 9,
+          syncXid: 2,
+          updatedAt: "2026-12-01T01:00:00.000Z",
+          deletedAt: null,
+        },
+        {
+          id: docU5,
+          spaceId,
+          kind: "web",
+          title: "Unread 5 After Archive",
+          author: null,
+          canonicalUrl: "https://example.com/u-5",
+          readingStatus: "inbox",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 10,
+          syncXid: 2,
+          updatedAt: "2026-12-01T01:01:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      snapshots: [
+        {
+          id: "snap-u-5",
+          spaceId,
+          documentId: docU5,
+          markdownContent: chunk,
+          extractedWith: "defuddle",
+          contentHash: "hash-u-5",
+          syncSeq: 11,
+          syncXid: 2,
+          capturedAt: "2026-12-01T01:01:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+    });
+
+    expect(store.getDocumentDownloadState(docU1)).toBe("evicted");
+    expect(store.getDocumentDownloadState(docU5)).toBe("downloaded");
+    expect(store.getSnapshotCacheStats().totalBytes).toBe(200);
+    expect(store.getSnapshotCacheStats().autoCachePaused).toBe(false);
+    store.close();
+  });
+
+  test("reevaluates cache eviction and clears autoCachePaused when releasing the open reader pin", async () => {
+    const spaceId = "11111111-1111-4111-8111-111111111111";
+    const docUnread = "44444444-4444-4444-8444-444444444401";
+    const docArchived = "44444444-4444-4444-8444-444444444402";
+
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver, { snapshotCacheCapBytes: 250 });
+    store.initSchema();
+    store.setActiveSpaceId(spaceId);
+
+    store.applyDelta({
+      cursorXid: 1,
+      cursorSeq: 3,
+      nextCursor: { xid: 1, seq: 3 },
+      hasMore: false,
+      documents: [
+        {
+          id: docUnread,
+          spaceId,
+          kind: "web",
+          title: "Unread Near Cap",
+          author: null,
+          canonicalUrl: "https://example.com/pin-unread",
+          readingStatus: "inbox",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0.1,
+          syncSeq: 1,
+          syncXid: 1,
+          updatedAt: "2026-12-01T00:00:00.000Z",
+          deletedAt: null,
+        },
+        {
+          id: docArchived,
+          spaceId,
+          kind: "web",
+          title: "Archived Reopened",
+          author: null,
+          canonicalUrl: "https://example.com/pin-archived",
+          readingStatus: "archived",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 1,
+          syncSeq: 2,
+          syncXid: 1,
+          updatedAt: "2026-12-01T00:01:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      snapshots: [
+        {
+          id: "snap-pin-unread",
+          spaceId,
+          documentId: docUnread,
+          markdownContent: "u".repeat(200),
+          extractedWith: "defuddle",
+          contentHash: "hash-pin-unread",
+          syncSeq: 3,
+          syncXid: 1,
+          capturedAt: "2026-12-01T00:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+    });
+
+    store.setPinnedDocumentId(docArchived);
+    store.upsertDocumentSnapshot(
+      {
+        id: "snap-pin-archived",
+        spaceId,
+        documentId: docArchived,
+        markdownContent: "a".repeat(100),
+        extractedWith: "defuddle",
+        contentHash: "hash-pin-archived",
+        syncSeq: 4,
+        syncXid: 2,
+        capturedAt: "2026-12-01T00:02:00.000Z",
+        deletedAt: null,
+      },
+      { pinDocument: true },
+    );
+    expect(store.getSnapshotCacheStats().totalBytes).toBe(300);
+    expect(store.getSnapshotCacheStats().autoCachePaused).toBe(true);
+    expect(store.getDocumentDownloadState(docArchived)).toBe("downloaded");
+
+    store.setPinnedDocumentId(null);
+    expect(store.getDocumentDownloadState(docArchived)).toBe("evicted");
+    expect(store.getSnapshotCacheStats().totalBytes).toBe(200);
+    expect(store.getSnapshotCacheStats().autoCachePaused).toBe(false);
+    store.close();
+  });
+
+  test("enforces the snapshot cache cap and autoCachePaused immediately after migrating an oversized pre-B10 cache", async () => {
+    const spaceId = "11111111-1111-4111-8111-111111111111";
+    const docRead = "55555555-5555-4555-8555-555555555501";
+    const docUnreadA = "55555555-5555-4555-8555-555555555502";
+    const docUnreadB = "55555555-5555-4555-8555-555555555503";
+
+    const driver = await openAutoSqlite(":memory:");
+    driver.exec(`
+      create table documents (
+        id text primary key,
+        space_id text not null,
+        kind text not null,
+        title text not null,
+        author text,
+        canonical_url text,
+        reading_status text not null,
+        brain_status text not null,
+        fetch_status text not null,
+        reading_progress real not null default 0,
+        sync_seq integer not null,
+        sync_xid integer not null default 0,
+        updated_at text not null,
+        deleted_at text
+      );
+      create table document_snapshots (
+        id text primary key,
+        space_id text not null,
+        document_id text not null,
+        markdown_content text not null,
+        extracted_with text not null,
+        content_hash text not null,
+        sync_seq integer not null,
+        sync_xid integer not null default 0,
+        captured_at text not null,
+        deleted_at text
+      );
+    `);
+    driver.run(
+      `insert into documents (
+         id, space_id, kind, title, reading_status, brain_status, fetch_status,
+         reading_progress, sync_seq, sync_xid, updated_at
+       ) values
+         (?, ?, 'web', 'Old Archived', 'archived', 'none', 'ready', 1, 1, 1, '2026-11-29T00:00:00.000Z'),
+         (?, ?, 'web', 'Unread A', 'inbox', 'none', 'ready', 0.1, 2, 1, '2026-11-29T00:01:00.000Z'),
+         (?, ?, 'web', 'Unread B', 'inbox', 'none', 'ready', 0.2, 3, 1, '2026-11-29T00:02:00.000Z')`,
+      [docRead, spaceId, docUnreadA, spaceId, docUnreadB, spaceId],
+    );
+    driver.run(
+      `insert into document_snapshots (
+         id, space_id, document_id, markdown_content, extracted_with,
+         content_hash, sync_seq, sync_xid, captured_at
+       ) values
+         ('snap-old-read', ?, ?, ?, 'defuddle', 'h1', 4, 1, '2026-11-29T00:00:00.000Z'),
+         ('snap-unread-a', ?, ?, ?, 'defuddle', 'h2', 5, 1, '2026-11-29T00:01:00.000Z'),
+         ('snap-unread-b', ?, ?, ?, 'defuddle', 'h3', 6, 1, '2026-11-29T00:02:00.000Z')`,
+      [
+        spaceId,
+        docRead,
+        "r".repeat(100),
+        spaceId,
+        docUnreadA,
+        "a".repeat(150),
+        spaceId,
+        docUnreadB,
+        "b".repeat(150),
+      ],
+    );
+
+    const store = createLocalSpaceStore(driver, { snapshotCacheCapBytes: 250 });
+    store.initSchema();
+
+    expect(store.getDocumentDownloadState(docRead)).toBe("evicted");
+    expect(store.getDocumentDownloadState(docUnreadA)).toBe("downloaded");
+    expect(store.getDocumentDownloadState(docUnreadB)).toBe("downloaded");
+    expect(store.getSnapshotCacheStats().totalBytes).toBe(300);
+    expect(store.getSnapshotCacheStats().autoCachePaused).toBe(true);
+    store.close();
+  });
+
+  test("backfills pre-B10 snapshot UTF-8 byte_size inside SQLite without loading snapshot bodies into JS memory", async () => {
+    const spaceId = "11111111-1111-4111-8111-111111111111";
+    const docId = "66666666-6666-4666-8666-666666666601";
+    const body = "Family 👨‍👩‍👧‍👦 café 東京 🚀";
+    const expectedUtf8Bytes = new TextEncoder().encode(body).byteLength;
+
+    const inner = await openAutoSqlite(":memory:");
+    inner.exec(`
+      create table document_snapshots (
+        id text primary key,
+        space_id text not null,
+        document_id text not null,
+        markdown_content text not null,
+        extracted_with text not null,
+        content_hash text not null,
+        sync_seq integer not null,
+        sync_xid integer not null default 0,
+        captured_at text not null,
+        deleted_at text
+      );
+    `);
+    inner.run(
+      `insert into document_snapshots (
+         id, space_id, document_id, markdown_content, extracted_with,
+         content_hash, sync_seq, sync_xid, captured_at, deleted_at
+       ) values
+         ('snap-utf8-live', ?, ?, ?, 'defuddle', 'h1', 1, 1, '2026-11-29T00:00:00.000Z', null),
+         ('snap-utf8-deleted', ?, ?, ?, 'defuddle', 'h2', 2, 1, '2026-11-29T00:01:00.000Z', '2026-11-29T00:02:00.000Z')`,
+      [spaceId, docId, body, spaceId, docId, body],
+    );
+
+    const observedQueries: string[] = [];
+    const spyingDriver = {
+      ...inner,
+      all(sql: string, params?: readonly (string | number | null)[]) {
+        observedQueries.push(sql);
+        return inner.all(sql, params);
+      },
+    };
+
+    const store = createLocalSpaceStore(spyingDriver);
+    store.initSchema();
+
+    expect(
+      observedQueries.some((q) => q.toLowerCase().includes("markdown_content")),
+    ).toBe(false);
+    expect(store.getLatestSnapshot(docId)?.byte_size).toBe(expectedUtf8Bytes);
+    const deletedRow = inner.all(
+      "select byte_size from document_snapshots where id = 'snap-utf8-deleted'",
+    )[0];
+    expect(
+      z.object({ byte_size: z.number() }).parse(deletedRow).byte_size,
+    ).toBe(0);
+    store.close();
+  });
+
+  test("preserves the globally focused reader pin when another Document completes an on-demand Snapshot upsert", async () => {
+    const spaceId = "11111111-1111-4111-8111-111111111111";
+    const docA = "77777777-7777-4777-8777-777777777701";
+    const docB = "77777777-7777-4777-8777-777777777702";
+
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver, { snapshotCacheCapBytes: 150 });
+    store.initSchema();
+    store.setActiveSpaceId(spaceId);
+
+    store.applyDelta({
+      cursorXid: 1,
+      cursorSeq: 3,
+      nextCursor: { xid: 1, seq: 3 },
+      hasMore: false,
+      documents: [
+        {
+          id: docA,
+          spaceId,
+          kind: "web",
+          title: "Reader A Late Download",
+          author: null,
+          canonicalUrl: "https://example.com/reader-a",
+          readingStatus: "archived",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 1,
+          syncSeq: 1,
+          syncXid: 1,
+          updatedAt: "2026-12-01T00:00:00.000Z",
+          deletedAt: null,
+        },
+        {
+          id: docB,
+          spaceId,
+          kind: "web",
+          title: "Reader B Focused",
+          author: null,
+          canonicalUrl: "https://example.com/reader-b",
+          readingStatus: "archived",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 1,
+          syncSeq: 2,
+          syncXid: 1,
+          updatedAt: "2026-12-01T00:01:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      snapshots: [
+        {
+          id: "snap-reader-b",
+          spaceId,
+          documentId: docB,
+          markdownContent: "b".repeat(100),
+          extractedWith: "defuddle",
+          contentHash: "hash-reader-b",
+          syncSeq: 3,
+          syncXid: 1,
+          capturedAt: "2026-12-01T00:01:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+    });
+
+    store.setPinnedDocumentId(docB);
+    store.upsertDocumentSnapshot(
+      {
+        id: "snap-reader-a",
+        spaceId,
+        documentId: docA,
+        markdownContent: "a".repeat(100),
+        extractedWith: "defuddle",
+        contentHash: "hash-reader-a",
+        syncSeq: 4,
+        syncXid: 2,
+        capturedAt: "2026-12-01T00:02:00.000Z",
+        deletedAt: null,
+      },
+      { pinDocument: true },
+    );
+
+    expect(store.getDocumentDownloadState(docB)).toBe("downloaded");
+    expect(store.getDocumentDownloadState(docA)).toBe("downloaded");
+    store.close();
+  });
+
+  test("reconciles paused caching after applying snapshot tombstones before inserting new snapshots in the same delta", async () => {
+    const spaceId = "11111111-1111-4111-8111-111111111111";
+    const docHuge = "88888888-8888-4888-8888-888888888801";
+    const docFresh = "88888888-8888-4888-8888-888888888802";
+
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver, { snapshotCacheCapBytes: 250 });
+    store.initSchema();
+    store.setActiveSpaceId(spaceId);
+
+    store.applyDelta({
+      cursorXid: 1,
+      cursorSeq: 2,
+      nextCursor: { xid: 1, seq: 2 },
+      hasMore: false,
+      documents: [
+        {
+          id: docHuge,
+          spaceId,
+          kind: "web",
+          title: "Oversized Unread",
+          author: null,
+          canonicalUrl: "https://example.com/huge-unread",
+          readingStatus: "inbox",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 1,
+          syncXid: 1,
+          updatedAt: "2026-12-01T00:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      snapshots: [
+        {
+          id: "snap-huge",
+          spaceId,
+          documentId: docHuge,
+          markdownContent: "h".repeat(100),
+          extractedWith: "defuddle",
+          contentHash: "hash-huge-1",
+          syncSeq: 2,
+          syncXid: 1,
+          capturedAt: "2026-12-01T00:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+    });
+
+    store.applyDelta({
+      cursorXid: 2,
+      cursorSeq: 3,
+      nextCursor: { xid: 2, seq: 3 },
+      hasMore: false,
+      documents: [],
+      snapshots: [
+        {
+          id: "snap-huge",
+          spaceId,
+          documentId: docHuge,
+          markdownContent: "h".repeat(300),
+          extractedWith: "defuddle",
+          contentHash: "hash-huge-2",
+          syncSeq: 3,
+          syncXid: 2,
+          capturedAt: "2026-12-01T00:01:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+    });
+    expect(store.getSnapshotCacheStats().totalBytes).toBe(300);
+    expect(store.getSnapshotCacheStats().autoCachePaused).toBe(true);
+
+    store.applyDelta({
+      cursorXid: 3,
+      cursorSeq: 6,
+      nextCursor: { xid: 3, seq: 6 },
+      hasMore: false,
+      documents: [
+        {
+          id: docHuge,
+          spaceId,
+          kind: "web",
+          title: "Oversized Unread",
+          author: null,
+          canonicalUrl: "https://example.com/huge-unread",
+          readingStatus: "inbox",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 4,
+          syncXid: 3,
+          updatedAt: "2026-12-01T00:02:00.000Z",
+          deletedAt: "2026-12-01T00:02:00.000Z",
+        },
+        {
+          id: docFresh,
+          spaceId,
+          kind: "web",
+          title: "Fresh After Tombstone",
+          author: null,
+          canonicalUrl: "https://example.com/fresh-after-tombstone",
+          readingStatus: "inbox",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 5,
+          syncXid: 3,
+          updatedAt: "2026-12-01T00:02:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      snapshots: [
+        {
+          id: "snap-fresh",
+          spaceId,
+          documentId: docFresh,
+          markdownContent: "f".repeat(100),
+          extractedWith: "defuddle",
+          contentHash: "hash-fresh",
+          syncSeq: 6,
+          syncXid: 3,
+          capturedAt: "2026-12-01T00:02:00.000Z",
+          deletedAt: null,
+        },
+        {
+          id: "snap-huge",
+          spaceId,
+          documentId: docHuge,
+          markdownContent: "",
+          extractedWith: "defuddle",
+          contentHash: "hash-huge-deleted",
+          syncSeq: 5,
+          syncXid: 3,
+          capturedAt: "2026-12-01T00:02:00.000Z",
+          deletedAt: "2026-12-01T00:02:00.000Z",
+        },
+      ],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+    });
+
+    expect(store.getDocumentDownloadState(docFresh)).toBe("downloaded");
+    expect(store.getSnapshotCacheStats().totalBytes).toBe(100);
+    expect(store.getSnapshotCacheStats().autoCachePaused).toBe(false);
+    store.close();
   });
 });

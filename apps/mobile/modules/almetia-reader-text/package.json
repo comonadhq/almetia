@@ -1,0 +1,8 @@
+{
+  "name": "almetia-reader-text",
+  "version": "0.1.0",
+  "description": "Native iOS UITextView reader surface with exact UTF-16 NSRange selection anchors for Almetia",
+  "license": "UNLICENSED",
+  "private": true,
+  "main": "./src/index.ts"
+}

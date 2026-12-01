@@ -28,10 +28,19 @@ export const localSnapshots = sqliteTable("document_snapshots", {
   markdownContent: text("markdown_content").notNull(),
   extractedWith: text("extracted_with").notNull(),
   contentHash: text("content_hash").notNull(),
+  byteSize: integer("byte_size").notNull().default(0),
+  lastAccessedAt: text("last_accessed_at").notNull().default(""),
   syncSeq: integer("sync_seq").notNull(),
   syncXid: integer("sync_xid").notNull().default(0),
   capturedAt: text("captured_at").notNull(),
   deletedAt: text("deleted_at"),
+});
+
+export const localEvictedSnapshots = sqliteTable("evicted_snapshots", {
+  documentId: text("document_id").primaryKey(),
+  spaceId: text("space_id").notNull().default(""),
+  snapshotId: text("snapshot_id"),
+  evictedAt: text("evicted_at").notNull(),
 });
 
 export const localHighlights = sqliteTable("highlights", {
@@ -186,6 +195,13 @@ export type SyncCursor = z.infer<typeof SyncCursorSchema>;
 export const OutboxStatusSchema = z.enum(["queued", "failed"]);
 export type OutboxStatus = z.infer<typeof OutboxStatusSchema>;
 
+export const DocumentDownloadStateSchema = z.enum([
+  "downloaded",
+  "evicted",
+  "not_downloaded",
+]);
+export type DocumentDownloadState = z.infer<typeof DocumentDownloadStateSchema>;
+
 export const SyncDocumentSchema = z.object({
   id: z.string(),
   spaceId: z.string(),
@@ -333,10 +349,19 @@ create table if not exists document_snapshots (
   markdown_content text not null,
   extracted_with text not null,
   content_hash text not null,
+  byte_size integer not null default 0,
+  last_accessed_at text not null default '',
   sync_seq integer not null,
   sync_xid integer not null default 0,
   captured_at text not null,
   deleted_at text
+);
+
+create table if not exists evicted_snapshots (
+  document_id text primary key,
+  space_id text not null default '',
+  snapshot_id text,
+  evicted_at text not null
 );
 
 create table if not exists highlights (
@@ -481,6 +506,7 @@ create table if not exists acknowledged_entity_revisions (
 export const LOCAL_SQLITE_INDEXES_DDL = `
 create index if not exists documents_space_seq_idx on documents (space_id, sync_seq);
 create index if not exists documents_space_xid_seq_idx on documents (space_id, sync_xid, sync_seq);
+create index if not exists document_snapshots_doc_accessed_idx on document_snapshots (document_id, last_accessed_at);
 create index if not exists highlights_doc_idx on highlights (document_id);
 create index if not exists highlights_space_xid_seq_idx on highlights (space_id, sync_xid, sync_seq);
 create index if not exists projects_space_xid_seq_idx on projects (space_id, sync_xid, sync_seq);

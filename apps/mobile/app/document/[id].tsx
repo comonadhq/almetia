@@ -1,89 +1,981 @@
-import { useLocalSearchParams } from "expo-router";
-import { useState } from "react";
 import {
+  findReaderMatches,
+  HighlightAnchorSchema,
+  projectMarkdownToReaderText,
+  resolveHighlightAnchor,
+  type TriageState,
+} from "@almetia/schemas";
+import { createClientOpId } from "@almetia/sqlite-sync";
+import { Stack, useFocusEffect, useLocalSearchParams } from "expo-router";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  ActivityIndicator,
   Pressable,
-  ScrollView,
   StyleSheet,
   Text,
   TextInput,
   View,
 } from "react-native";
+import {
+  DEFAULT_READER_PREFERENCES,
+  describeDownloadState,
+  GEIST_MOBILE_PALETTES,
+  HIGHLIGHT_SWATCHES,
+  type HighlightColorName,
+  type ReaderPreferences,
+} from "@/components/reader/geist-theme";
+import { ReaderFindBar } from "@/components/reader/ReaderFindBar";
+import {
+  ReaderHighlightsDrawer,
+  type ResolvedMobileHighlightItem,
+} from "@/components/reader/ReaderHighlightsDrawer";
+import { ReaderPreferencesSheet } from "@/components/reader/ReaderPreferencesSheet";
+import { ReaderSurface } from "@/components/reader/ReaderSurface";
+import { useMobileAuth } from "@/lib/auth/auth-context";
+import { DEFAULT_MOBILE_API_URL } from "@/lib/auth/supabase";
 import { getMobileSpaceStore } from "@/lib/local-db";
-import { queueOfflineHighlight } from "@/lib/mobile-sync";
+import {
+  readVerifiedDocumentReaderView,
+  resolveAuthorizedMobileSpaceId,
+  subscribeMobileSpaceView,
+  type VerifiedDocumentReaderView,
+} from "@/lib/mobile-space-view";
+import {
+  ensureDocumentSnapshot,
+  getMobileSyncEpoch,
+  queueAnchoredHighlight,
+  queueOfflineDocumentTriage,
+  queueReadingProgress,
+} from "@/lib/mobile-sync";
+import {
+  createReadingProgressDebouncer,
+  createScrollJumpRequest,
+  type ReadingProgressDebouncer,
+  resolveFocusedPinDocumentId,
+  type ScrollJumpRequest,
+} from "@/lib/reader-anchors";
+import type {
+  NativeReaderHighlightSpanProp,
+  NativeSelectionPayload,
+} from "../../modules/almetia-reader-text/src";
+
+const EMPTY_READER_VIEW: VerifiedDocumentReaderView = {
+  authorized: false,
+  spaceId: null,
+  document: null,
+  snapshot: null,
+  highlights: [],
+  downloadState: "not_downloaded",
+  autoCachePaused: false,
+};
 
 export default function MobileDocumentReaderScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
-  const store = getMobileSpaceStore();
-  const snapshot = typeof id === "string" ? store.getLatestSnapshot(id) : null;
-  const [passage, setPassage] = useState("");
-  const [savedNotice, setSavedNotice] = useState(false);
+  const documentId = typeof id === "string" && id.length > 0 ? id : null;
+  const { session, userEmail } = useMobileAuth();
+  const sessionUserId = session?.user.id ?? userEmail ?? null;
+  const sessionUserIdRef = useRef<string | null>(sessionUserId);
+  sessionUserIdRef.current = sessionUserId;
+  const authToken = session?.access_token ?? "";
 
-  function handleSaveHighlight() {
-    if (typeof id !== "string" || passage.trim().length === 0) return;
-    queueOfflineHighlight(store, {
-      id: `hl:${id}:${Date.now()}`,
-      documentId: id,
-      text: passage.trim(),
+  const [view, setView] =
+    useState<VerifiedDocumentReaderView>(EMPTY_READER_VIEW);
+  const [preferences, setPreferences] = useState<ReaderPreferences>(
+    DEFAULT_READER_PREFERENCES,
+  );
+  const [showPrefs, setShowPrefs] = useState(false);
+  const [showFind, setShowFind] = useState(false);
+  const [showHighlights, setShowHighlights] = useState(false);
+  const [findQuery, setFindQuery] = useState("");
+  const [activeMatchIndex, setActiveMatchIndex] = useState(0);
+  const [scrollRequest, setScrollRequest] = useState<ScrollJumpRequest | null>(
+    null,
+  );
+  const [selection, setSelection] = useState<NativeSelectionPayload | null>(
+    null,
+  );
+  const [selectedColor, setSelectedColor] =
+    useState<HighlightColorName>("amber");
+  const [noteDraft, setNoteDraft] = useState("");
+  const [statusNotice, setStatusNotice] = useState<string | null>(null);
+  const [refetching, setRefetching] = useState(false);
+  const [refetchError, setRefetchError] = useState<string | null>(null);
+  const [progressValue, setProgressValue] = useState(0);
+  const [initialProgress, setInitialProgress] = useState(0);
+  const [isFocused, setIsFocused] = useState(false);
+
+  const lastQueuedProgressRef = useRef<number>(-1);
+  const initializedProgressDocRef = useRef<string | null>(null);
+  const activeDocumentIdRef = useRef<string | null>(documentId);
+  activeDocumentIdRef.current = documentId;
+  const progressDebouncerRef = useRef<ReadingProgressDebouncer | null>(null);
+  if (progressDebouncerRef.current === null) {
+    progressDebouncerRef.current = createReadingProgressDebouncer({
+      delayMs: 450,
+      onCommit: (nextProgress) => {
+        const activeDocId = activeDocumentIdRef.current;
+        const activeUserId = sessionUserIdRef.current;
+        if (activeDocId === null || activeUserId === null) {
+          return;
+        }
+        const store = getMobileSpaceStore();
+        const queued = queueReadingProgress(store, {
+          documentId: activeDocId,
+          readingProgress: nextProgress,
+          sessionUserId: activeUserId,
+          authorizeSpace: () =>
+            resolveAuthorizedMobileSpaceId({
+              sessionUserId: activeUserId,
+              getStore: () => store,
+            }),
+        });
+        if (queued.ok) {
+          lastQueuedProgressRef.current = nextProgress;
+        }
+      },
     });
-    setPassage("");
-    setSavedNotice(true);
+  }
+  const palette = GEIST_MOBILE_PALETTES[preferences.theme];
+
+  const reloadView = useCallback(() => {
+    const next = readVerifiedDocumentReaderView({
+      documentId,
+      sessionUserId: sessionUserIdRef.current,
+      getStore: getMobileSpaceStore,
+    });
+    setView(next);
+    if (next.document !== null) {
+      setProgressValue(next.document.reading_progress);
+      if (initializedProgressDocRef.current !== next.document.id) {
+        initializedProgressDocRef.current = next.document.id;
+        setInitialProgress(next.document.reading_progress);
+        lastQueuedProgressRef.current = next.document.reading_progress;
+      }
+    } else if (!next.authorized) {
+      progressDebouncerRef.current?.cancel();
+      initializedProgressDocRef.current = null;
+      lastQueuedProgressRef.current = -1;
+      setInitialProgress(0);
+      setSelection(null);
+      setStatusNotice(null);
+    }
+  }, [documentId]);
+
+  useEffect(() => subscribeMobileSpaceView(reloadView), [reloadView]);
+
+  useFocusEffect(
+    useCallback(() => {
+      setIsFocused(true);
+      reloadView();
+      return () => {
+        setIsFocused(false);
+        progressDebouncerRef.current?.flush();
+      };
+    }, [reloadView]),
+  );
+
+  useEffect(() => {
+    const pinnedTarget = resolveFocusedPinDocumentId({
+      isFocused,
+      authorized: view.authorized,
+      documentId,
+    });
+    const store = getMobileSpaceStore();
+    if (pinnedTarget === null) {
+      store.setPinnedDocumentId(null);
+      return undefined;
+    }
+    const authorizedSpace = resolveAuthorizedMobileSpaceId({
+      sessionUserId: sessionUserIdRef.current,
+      getStore: () => store,
+    });
+    if (authorizedSpace === null) {
+      store.setPinnedDocumentId(null);
+      return undefined;
+    }
+    store.setPinnedDocumentId(pinnedTarget);
+    store.touchDocumentSnapshot(pinnedTarget);
+    return () => {
+      store.setPinnedDocumentId(null);
+    };
+  }, [documentId, isFocused, view.authorized]);
+
+  useEffect(() => {
+    reloadView();
+  }, [reloadView, sessionUserId]);
+
+  const handleDownloadSnapshot = useCallback(
+    async (signal?: AbortSignal) => {
+      if (documentId === null || sessionUserIdRef.current === null) return;
+      setRefetching(true);
+      setRefetchError(null);
+      try {
+        const activeUserId = sessionUserIdRef.current;
+        const outcome = await ensureDocumentSnapshot({
+          getStore: getMobileSpaceStore,
+          documentId,
+          apiBaseUrl: DEFAULT_MOBILE_API_URL,
+          authToken,
+          sessionUserId: activeUserId,
+          getCurrentSessionUserId: () => sessionUserIdRef.current,
+          authorizeSpace: () =>
+            resolveAuthorizedMobileSpaceId({
+              sessionUserId: activeUserId,
+              getStore: getMobileSpaceStore,
+            }),
+          syncEpoch: getMobileSyncEpoch(),
+          ...(signal !== undefined ? { signal } : {}),
+        });
+        if (signal?.aborted) return;
+        switch (outcome.kind) {
+          case "cached":
+          case "fetched":
+            reloadView();
+            break;
+          case "auth_required":
+            setRefetchError("Sign in online to download this Snapshot.");
+            break;
+          case "not_found":
+          case "unavailable":
+            setRefetchError("Article Snapshot is not ready on the server yet.");
+            break;
+          case "unauthorized":
+          case "cancelled":
+            reloadView();
+            break;
+          default: {
+            const unhandled: never = outcome;
+            return unhandled;
+          }
+        }
+      } catch (err) {
+        if (!signal?.aborted) {
+          setRefetchError(
+            err instanceof Error
+              ? err.message
+              : "Offline. Connect to re-download this article.",
+          );
+        }
+      } finally {
+        if (!signal?.aborted) {
+          setRefetching(false);
+        }
+      }
+    },
+    [authToken, documentId, reloadView],
+  );
+
+  useEffect(() => {
+    if (
+      !isFocused ||
+      !view.authorized ||
+      view.snapshot !== null ||
+      documentId === null ||
+      authToken.length === 0
+    ) {
+      return undefined;
+    }
+    const controller = new AbortController();
+    void handleDownloadSnapshot(controller.signal);
+    return () => {
+      controller.abort();
+    };
+  }, [
+    authToken,
+    documentId,
+    handleDownloadSnapshot,
+    isFocused,
+    view.authorized,
+    view.snapshot,
+  ]);
+
+  const projection = useMemo(() => {
+    if (view.snapshot === null) return null;
+    return projectMarkdownToReaderText(view.snapshot.markdown_content);
+  }, [view.snapshot]);
+
+  const matches = useMemo(() => {
+    if (projection === null || findQuery.trim().length === 0) return [];
+    return findReaderMatches(projection.plainText, findQuery);
+  }, [findQuery, projection]);
+
+  const resolvedHighlights = useMemo(() => {
+    const items: ResolvedMobileHighlightItem[] = [];
+    const spans: NativeReaderHighlightSpanProp[] = [];
+
+    for (const hl of view.highlights) {
+      let status: "exact" | "reanchored" | "unanchored" = "unanchored";
+      let startOffset: number | null = null;
+      if (projection !== null && hl.anchor_json !== null) {
+        try {
+          const parsedAnchor = HighlightAnchorSchema.safeParse(
+            JSON.parse(hl.anchor_json),
+          );
+          if (parsedAnchor.success) {
+            const resolved = resolveHighlightAnchor(
+              projection.plainText,
+              parsedAnchor.data,
+              view.snapshot?.id ?? null,
+            );
+            status = resolved.status;
+            if (
+              resolved.status === "exact" ||
+              resolved.status === "reanchored"
+            ) {
+              startOffset = resolved.startOffset;
+              spans.push({
+                id: hl.id,
+                startOffset: resolved.startOffset,
+                endOffset: resolved.endOffset,
+                color: hl.color ?? "amber",
+              });
+            }
+          }
+        } catch {
+          status = "unanchored";
+        }
+      }
+      items.push({
+        id: hl.id,
+        text: hl.text,
+        note: hl.note,
+        status,
+        startOffset,
+      });
+    }
+
+    return { items, spans };
+  }, [projection, view.highlights, view.snapshot]);
+
+  const handleSaveSelection = useCallback(
+    (
+      target: NativeSelectionPayload,
+      color: HighlightColorName,
+      note: string,
+    ) => {
+      if (
+        documentId === null ||
+        projection === null ||
+        view.snapshot === null
+      ) {
+        return;
+      }
+      const store = getMobileSpaceStore();
+      const activeUserId = sessionUserIdRef.current;
+      const trimmedNote = note.trim();
+      const result = queueAnchoredHighlight(store, {
+        documentId,
+        selection: {
+          snapshotId: view.snapshot.id,
+          plainText: projection.plainText,
+          startOffset: target.startOffset,
+          endOffset: target.endOffset,
+          exact: target.exact,
+        },
+        ...(trimmedNote.length > 0 ? { note: trimmedNote } : {}),
+        color,
+        sessionUserId: activeUserId,
+        authorizeSpace: () =>
+          resolveAuthorizedMobileSpaceId({
+            sessionUserId: activeUserId,
+            getStore: () => store,
+          }),
+      });
+      if (!result.ok) {
+        setStatusNotice(
+          "Select prose inside an authorized Space to highlight.",
+        );
+        return;
+      }
+      reloadView();
+      setSelection(null);
+      setNoteDraft("");
+      setStatusNotice("Anchored Highlight queued for sync.");
+    },
+    [documentId, projection, reloadView, view.snapshot],
+  );
+
+  const handleScrollProgress = useCallback(
+    (nextProgress: number) => {
+      if (documentId === null || !view.authorized) return;
+      const clamped = Math.max(0, Math.min(1, nextProgress));
+      setProgressValue(clamped);
+      progressDebouncerRef.current?.scheduleIfChanged(
+        clamped,
+        lastQueuedProgressRef.current,
+      );
+    },
+    [documentId, view.authorized],
+  );
+
+  const handleTriage = useCallback(
+    (readingStatus: TriageState) => {
+      if (documentId === null) return;
+      const store = getMobileSpaceStore();
+      const authorizedSpace = resolveAuthorizedMobileSpaceId({
+        sessionUserId: sessionUserIdRef.current,
+        getStore: () => store,
+      });
+      if (authorizedSpace === null) return;
+      const doc = store.getDocumentById(documentId);
+      queueOfflineDocumentTriage(store, {
+        id: createClientOpId(),
+        documentId,
+        readingStatus,
+        ...(doc !== null
+          ? { baseSyncSeq: doc.sync_seq, baseUpdatedAt: doc.updated_at }
+          : {}),
+        spaceId: authorizedSpace,
+      });
+      setStatusNotice(`Queued move to ${readingStatus}.`);
+    },
+    [documentId],
+  );
+
+  const jumpToOffset = useCallback((offset: number) => {
+    setScrollRequest((prev) => createScrollJumpRequest(prev, offset));
+  }, []);
+
+  const handleStepMatch = useCallback(
+    (delta: number) => {
+      if (matches.length === 0) return;
+      const nextIdx =
+        (activeMatchIndex + delta + matches.length) % matches.length;
+      setActiveMatchIndex(nextIdx);
+      const target = matches[nextIdx];
+      if (target !== undefined) {
+        jumpToOffset(target.startOffset);
+      }
+    },
+    [activeMatchIndex, jumpToOffset, matches],
+  );
+
+  const downloadMeta = describeDownloadState(view.downloadState);
+  const progressPercent = Math.round(progressValue * 100);
+
+  if (!view.authorized) {
+    return (
+      <View
+        style={[styles.centeredState, { backgroundColor: palette.background }]}
+      >
+        <Stack.Screen
+          options={{ title: "Reader", headerBackTitle: "Library" }}
+        />
+        <Text style={[styles.stateTitle, { color: palette.text }]}>
+          Sign in to read your Space
+        </Text>
+        <Text style={[styles.stateBody, { color: palette.textMuted }]}>
+          Verify your active Space from Library before opening offline
+          Documents.
+        </Text>
+      </View>
+    );
   }
 
   return (
-    <ScrollView style={styles.container} contentContainerStyle={styles.content}>
-      <Text style={styles.body}>
-        {snapshot
-          ? snapshot.markdown_content
-          : "Cached Snapshot not synced yet. Connect to sync offline reading copy."}
-      </Text>
+    <View style={[styles.container, { backgroundColor: palette.background }]}>
+      <Stack.Screen
+        options={{
+          title: view.document?.title ?? "Reader",
+          headerBackTitle: "Library",
+        }}
+      />
 
-      <View style={styles.highlightBox}>
-        <Text style={styles.heading}>Save Highlight (Offline Ready)</Text>
-        <TextInput
-          value={passage}
-          onChangeText={setPassage}
-          multiline
-          placeholder="Capture a passage..."
-          style={styles.input}
-        />
-        <Pressable style={styles.button} onPress={handleSaveHighlight}>
-          <Text style={styles.buttonText}>Queue Highlight</Text>
-        </Pressable>
-        {savedNotice ? (
-          <Text style={styles.notice}>Saved to offline outbox.</Text>
-        ) : null}
+      <View
+        style={[
+          styles.toolbar,
+          {
+            backgroundColor: palette.surface,
+            borderBottomColor: palette.border,
+          },
+        ]}
+      >
+        <View style={styles.toolbarGroup}>
+          <View
+            style={[
+              styles.downloadPill,
+              {
+                backgroundColor: downloadMeta.backgroundColor,
+                borderColor: downloadMeta.borderColor,
+              },
+            ]}
+          >
+            <Text
+              style={[
+                styles.downloadPillText,
+                { color: downloadMeta.textColor },
+              ]}
+            >
+              {downloadMeta.label}
+            </Text>
+          </View>
+          <Text style={[styles.progressLabel, { color: palette.textMuted }]}>
+            {String(progressPercent)}%
+          </Text>
+        </View>
+
+        <View style={styles.toolbarGroup}>
+          <Pressable
+            accessibilityLabel="Find in Document"
+            onPress={() => {
+              setShowFind((prev) => !prev);
+              setShowPrefs(false);
+            }}
+            style={[
+              styles.toolButton,
+              {
+                borderColor: showFind ? palette.accent : palette.border,
+                backgroundColor: palette.surfaceSubtle,
+              },
+            ]}
+          >
+            <Text style={[styles.toolButtonText, { color: palette.text }]}>
+              Find
+            </Text>
+          </Pressable>
+
+          <Pressable
+            accessibilityLabel="Reader typography preferences"
+            onPress={() => {
+              setShowPrefs((prev) => !prev);
+              setShowFind(false);
+            }}
+            style={[
+              styles.toolButton,
+              {
+                borderColor: showPrefs ? palette.accent : palette.border,
+                backgroundColor: palette.surfaceSubtle,
+              },
+            ]}
+          >
+            <Text style={[styles.toolButtonText, { color: palette.text }]}>
+              Aa
+            </Text>
+          </Pressable>
+
+          <Pressable
+            accessibilityLabel="Document Highlights"
+            onPress={() => setShowHighlights((prev) => !prev)}
+            style={[
+              styles.toolButton,
+              {
+                borderColor: showHighlights ? palette.accent : palette.border,
+                backgroundColor: palette.surfaceSubtle,
+              },
+            ]}
+          >
+            <Text style={[styles.toolButtonText, { color: palette.text }]}>
+              HL ({String(resolvedHighlights.items.length)})
+            </Text>
+          </Pressable>
+
+          <Pressable
+            accessibilityLabel="Archive Document"
+            onPress={() => handleTriage("archived")}
+            style={[
+              styles.toolButton,
+              {
+                borderColor: palette.border,
+                backgroundColor: palette.surfaceSubtle,
+              },
+            ]}
+          >
+            <Text style={[styles.toolButtonText, { color: palette.text }]}>
+              Archive
+            </Text>
+          </Pressable>
+        </View>
       </View>
-    </ScrollView>
+
+      <View
+        style={[
+          styles.progressTrack,
+          { backgroundColor: palette.surfaceSubtle },
+        ]}
+      >
+        <View
+          style={[
+            styles.progressFill,
+            {
+              width: `${String(progressPercent)}%`,
+              backgroundColor: palette.accent,
+            },
+          ]}
+        />
+      </View>
+
+      {statusNotice !== null ? (
+        <View
+          style={[
+            styles.noticeBanner,
+            {
+              backgroundColor: palette.surface,
+              borderBottomColor: palette.border,
+            },
+          ]}
+        >
+          <Text style={[styles.noticeText, { color: palette.accent }]}>
+            {statusNotice}
+          </Text>
+          <Pressable
+            accessibilityLabel="Dismiss notice"
+            onPress={() => setStatusNotice(null)}
+          >
+            <Text style={[styles.noticeDismiss, { color: palette.textMuted }]}>
+              Dismiss
+            </Text>
+          </Pressable>
+        </View>
+      ) : null}
+
+      {showPrefs ? (
+        <ReaderPreferencesSheet
+          preferences={preferences}
+          palette={palette}
+          onChange={setPreferences}
+          onClose={() => setShowPrefs(false)}
+        />
+      ) : null}
+
+      {showFind ? (
+        <ReaderFindBar
+          query={findQuery}
+          matchCount={matches.length}
+          activeIndex={
+            matches.length > 0 ? activeMatchIndex % matches.length : 0
+          }
+          palette={palette}
+          onChangeQuery={(nextQuery) => {
+            setFindQuery(nextQuery);
+            setActiveMatchIndex(0);
+            if (projection !== null && nextQuery.trim().length > 0) {
+              const first = findReaderMatches(
+                projection.plainText,
+                nextQuery,
+              )[0];
+              if (first !== undefined) {
+                jumpToOffset(first.startOffset);
+              }
+            }
+          }}
+          onPrev={() => handleStepMatch(-1)}
+          onNext={() => handleStepMatch(1)}
+          onClose={() => {
+            setShowFind(false);
+            setFindQuery("");
+          }}
+        />
+      ) : null}
+
+      {showHighlights ? (
+        <ReaderHighlightsDrawer
+          items={resolvedHighlights.items}
+          palette={palette}
+          onSelectHighlight={(offset) => {
+            jumpToOffset(offset);
+            setShowHighlights(false);
+          }}
+          onClose={() => setShowHighlights(false)}
+        />
+      ) : null}
+
+      {projection !== null ? (
+        <ReaderSurface
+          plainText={projection.plainText}
+          blocks={projection.blocks}
+          highlights={resolvedHighlights.spans}
+          matches={matches.map((match, idx) => ({
+            startOffset: match.startOffset,
+            endOffset: match.endOffset,
+            active: idx === activeMatchIndex % Math.max(1, matches.length),
+          }))}
+          scrollRequest={scrollRequest}
+          initialProgress={initialProgress}
+          preferences={preferences}
+          palette={palette}
+          onSelectionChange={(nextSelection) => {
+            if (
+              nextSelection.endOffset > nextSelection.startOffset &&
+              nextSelection.exact.trim().length > 0
+            ) {
+              setSelection(nextSelection);
+            } else {
+              setSelection(null);
+            }
+          }}
+          onHighlightAction={(actionSelection) => {
+            handleSaveSelection(actionSelection, selectedColor, "");
+          }}
+          onScrollProgress={handleScrollProgress}
+        />
+      ) : (
+        <View style={styles.offlineContainer}>
+          <View
+            style={[
+              styles.offlineCard,
+              {
+                backgroundColor: palette.surface,
+                borderColor: palette.border,
+              },
+            ]}
+          >
+            <Text style={[styles.stateTitle, { color: palette.text }]}>
+              {view.downloadState === "evicted"
+                ? "Article body evicted"
+                : "Article not downloaded"}
+            </Text>
+            <Text style={[styles.stateBody, { color: palette.textMuted }]}>
+              {downloadMeta.detail}
+            </Text>
+            {refetchError !== null ? (
+              <Text style={styles.errorText}>{refetchError}</Text>
+            ) : null}
+            <Pressable
+              accessibilityLabel="Download article body"
+              disabled={refetching}
+              onPress={() => void handleDownloadSnapshot()}
+              style={[
+                styles.primaryButton,
+                { backgroundColor: palette.accent },
+              ]}
+            >
+              {refetching ? (
+                <ActivityIndicator color={palette.onAccent} />
+              ) : (
+                <Text
+                  style={[
+                    styles.primaryButtonText,
+                    { color: palette.onAccent },
+                  ]}
+                >
+                  {view.downloadState === "evicted"
+                    ? "Re-download Snapshot"
+                    : "Download Snapshot"}
+                </Text>
+              )}
+            </Pressable>
+          </View>
+
+          <ReaderHighlightsDrawer
+            items={resolvedHighlights.items}
+            palette={palette}
+          />
+        </View>
+      )}
+
+      {selection !== null && projection !== null ? (
+        <View
+          style={[
+            styles.selectionSheet,
+            {
+              backgroundColor: palette.surface,
+              borderTopColor: palette.border,
+            },
+          ]}
+        >
+          <Text
+            numberOfLines={2}
+            style={[styles.selectionPreview, { color: palette.text }]}
+          >
+            {selection.exact}
+          </Text>
+          <View style={styles.swatchRow}>
+            {HIGHLIGHT_SWATCHES.map((swatch) => {
+              const active = selectedColor === swatch.color;
+              return (
+                <Pressable
+                  key={swatch.color}
+                  accessibilityLabel={`Highlight color ${swatch.label}`}
+                  onPress={() => setSelectedColor(swatch.color)}
+                  style={[
+                    styles.swatch,
+                    {
+                      backgroundColor: swatch.fill,
+                      borderColor: active ? palette.text : "transparent",
+                    },
+                  ]}
+                />
+              );
+            })}
+            <TextInput
+              value={noteDraft}
+              onChangeText={setNoteDraft}
+              placeholder="Optional note..."
+              placeholderTextColor={palette.textMuted}
+              accessibilityLabel="Highlight note"
+              style={[
+                styles.noteInput,
+                {
+                  color: palette.text,
+                  backgroundColor: palette.surfaceSubtle,
+                  borderColor: palette.border,
+                },
+              ]}
+            />
+            <Pressable
+              accessibilityLabel="Save Highlight"
+              onPress={() =>
+                handleSaveSelection(selection, selectedColor, noteDraft)
+              }
+              style={[
+                styles.saveHighlightButton,
+                { backgroundColor: palette.accent },
+              ]}
+            >
+              <Text
+                style={[styles.saveHighlightText, { color: palette.onAccent }]}
+              >
+                Highlight
+              </Text>
+            </Pressable>
+          </View>
+        </View>
+      ) : null}
+    </View>
   );
 }
 
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: "#faf8f4" },
-  content: { padding: 18, gap: 20 },
-  body: { fontSize: 17, lineHeight: 27, color: "#1a1c1e" },
-  highlightBox: {
-    backgroundColor: "#ffffff",
-    borderRadius: 12,
+  container: { flex: 1 },
+  centeredState: {
+    flex: 1,
+    alignItems: "center",
+    justifyContent: "center",
+    padding: 24,
+    gap: 8,
+  },
+  toolbar: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderBottomWidth: 1,
+    gap: 8,
+  },
+  toolbarGroup: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  downloadPill: {
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 6,
     borderWidth: 1,
-    borderColor: "#e4ded2",
-    padding: 14,
+  },
+  downloadPillText: {
+    fontSize: 11,
+    fontWeight: "600",
+  },
+  progressLabel: {
+    fontSize: 12,
+    fontWeight: "500",
+  },
+  toolButton: {
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+    borderRadius: 7,
+    borderWidth: 1,
+  },
+  toolButtonText: {
+    fontSize: 12,
+    fontWeight: "600",
+  },
+  progressTrack: {
+    height: 2,
+    width: "100%",
+  },
+  progressFill: {
+    height: 2,
+  },
+  noticeBanner: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderBottomWidth: 1,
+  },
+  noticeText: {
+    fontSize: 12,
+    fontWeight: "500",
+  },
+  noticeDismiss: {
+    fontSize: 12,
+    fontWeight: "600",
+  },
+  offlineContainer: {
+    flex: 1,
+    paddingTop: 14,
     gap: 10,
   },
-  heading: { fontSize: 14, fontWeight: "600", color: "#1a1c1e" },
-  input: {
-    minHeight: 72,
+  offlineCard: {
+    marginHorizontal: 14,
+    padding: 16,
+    borderRadius: 12,
     borderWidth: 1,
-    borderColor: "#e4ded2",
-    borderRadius: 8,
-    padding: 10,
-    color: "#1a1c1e",
+    gap: 10,
   },
-  button: {
-    backgroundColor: "#1d5b79",
+  stateTitle: {
+    fontSize: 16,
+    fontWeight: "600",
+  },
+  stateBody: {
+    fontSize: 14,
+    lineHeight: 20,
+  },
+  errorText: {
+    fontSize: 13,
+    color: "#cb2a2f",
+  },
+  primaryButton: {
     borderRadius: 8,
     paddingVertical: 10,
+    paddingHorizontal: 14,
     alignItems: "center",
   },
-  buttonText: { color: "#ffffff", fontWeight: "600" },
-  notice: { fontSize: 12, color: "#2d6a4f" },
+  primaryButtonText: {
+    fontSize: 14,
+    fontWeight: "600",
+  },
+  selectionSheet: {
+    borderTopWidth: 1,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    gap: 8,
+  },
+  selectionPreview: {
+    fontSize: 13,
+    lineHeight: 18,
+    fontStyle: "italic",
+  },
+  swatchRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
+  swatch: {
+    width: 24,
+    height: 24,
+    borderRadius: 12,
+    borderWidth: 2,
+  },
+  noteInput: {
+    flex: 1,
+    height: 34,
+    borderRadius: 8,
+    borderWidth: 1,
+    paddingHorizontal: 10,
+    fontSize: 13,
+  },
+  saveHighlightButton: {
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 8,
+  },
+  saveHighlightText: {
+    fontSize: 13,
+    fontWeight: "600",
+  },
 });
