@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import {
+  copyFileSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
@@ -359,6 +361,31 @@ describe("tooling/ci-affected", () => {
       expect(nonAsciiRes.reason).toBe("no-test-selected");
     } finally {
       rmSync(tempRepo, { recursive: true, force: true });
+    }
+
+    const isolatedDir = mkdtempSync(join(tmpdir(), "almetia-ci-no-nm-"));
+    try {
+      const isolatedTooling = join(isolatedDir, "tooling");
+      mkdirSync(isolatedTooling, { recursive: true });
+      for (const entry of readdirSync(import.meta.dir)) {
+        if (
+          entry.startsWith("ci-") &&
+          entry.endsWith(".ts") &&
+          !entry.endsWith(".test.ts")
+        ) {
+          copyFileSync(
+            join(import.meta.dir, entry),
+            join(isolatedTooling, entry),
+          );
+        }
+      }
+      const noInstallProc = Bun.spawnSync(
+        ["bun", "--no-install", "-e", 'import "./tooling/ci-affected.ts"'],
+        { cwd: isolatedDir, stdout: "pipe", stderr: "pipe" },
+      );
+      expect(noInstallProc.exitCode).toBe(0);
+    } finally {
+      rmSync(isolatedDir, { recursive: true, force: true });
     }
   });
 });

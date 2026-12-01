@@ -1,6 +1,6 @@
 import { appendFileSync, existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join, normalize, relative, resolve } from "node:path";
-import { DB_TEST_PACKAGES } from "./ci-workflow";
+import { DB_TEST_PACKAGES } from "./ci-db-packages";
 
 const ROOT = resolve(import.meta.dir, "..");
 const DEFAULT_CONFIG_PATH = join(ROOT, "tooling/ci/full-suite-inputs.json");

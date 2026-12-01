@@ -2,6 +2,9 @@ import { readdirSync, readFileSync } from "node:fs";
 import { availableParallelism } from "node:os";
 import { join, resolve } from "node:path";
 import { z } from "zod";
+import { DB_TEST_PACKAGES } from "./ci-db-packages";
+
+export { DB_TEST_PACKAGES };
 
 const ROOT = resolve(import.meta.dir, "..");
 
@@ -9,16 +12,6 @@ const PackageJsonSchema = z.object({
   name: z.string().min(1),
   scripts: z.record(z.string(), z.string()).optional(),
 });
-
-export const DB_TEST_PACKAGES = [
-  "@almetia/api",
-  "@almetia/db",
-  "@almetia/domain-ingestion",
-  "@almetia/domain-retrieval",
-  "@almetia/runtime",
-  "@almetia/tasks",
-  "@almetia/tooling",
-] as const;
 
 export interface WorkspaceTestPartition {
   readonly all: readonly string[];

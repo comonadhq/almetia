@@ -89,7 +89,7 @@ jobs:
             git fetch --no-tags --filter=blob:none origin "refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
             base_arg="origin/${BASE_REF}"
           fi
-          bun tooling/ci-affected.ts --event "$EVENT_NAME" --base "$base_arg" --github-output "$GITHUB_OUTPUT"
+          bun --no-install tooling/ci-affected.ts --event "$EVENT_NAME" --base "$base_arg" --github-output "$GITHUB_OUTPUT"
 
   test-unit:
     needs: [select-tests]

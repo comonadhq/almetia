@@ -15,6 +15,7 @@
     "packages/tsconfig/**",
     "tooling/ci/**",
     "tooling/ci-affected.ts",
+    "tooling/ci-db-packages.ts",
     "tooling/ci-shard.ts",
     "tooling/ci-supabase.ts",
     "tooling/ci-workflow.ts",

@@ -1,7 +1,7 @@
 {
   "version": 1,
   "change": "ci-affected-tests",
-  "base": "c1a3c0c23773312fc2918e94d1c187f193299288",
+  "base": "67492bf732e715959b60be5ea31a25d8af94b200",
   "scope": [
     {
       "path": ".astack/proof/*",
@@ -26,6 +26,14 @@
     {
       "path": "tooling/ci-affected.test.ts",
       "obligation": "CI-AFFECTED-GUARD"
+    },
+    {
+      "path": "tooling/ci-db-packages.ts",
+      "obligation": "CI-AFFECTED-GRAPH"
+    },
+    {
+      "path": "tooling/ci-workflow.ts",
+      "obligation": "CI-AFFECTED-GRAPH"
     },
     {
       "path": "tooling/ci-workflow.test.ts",
