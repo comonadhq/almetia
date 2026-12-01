@@ -121,6 +121,35 @@ describe("tooling/ci-affected", () => {
     expect(mobileSyncRes.unitFiles).toContain(
       "apps/mobile/src/lib/mobile.test.ts",
     );
+
+    const recallPageRes = selectAffectedTests({
+      eventName: "pull_request",
+      changedFiles: ["apps/app/src/app/(portal)/recall/page.tsx"],
+      ...graph,
+      config,
+    });
+    expect(recallPageRes.ok).toBe(true);
+    expect(recallPageRes.uiFiles).toContain(
+      "tooling/e2e/ui-smoke-routes-tools.spec.ts",
+    );
+
+    const loginPageRes = selectAffectedTests({
+      eventName: "pull_request",
+      changedFiles: ["apps/app/src/app/(auth)/login/page.tsx"],
+      ...graph,
+      config,
+    });
+    expect(loginPageRes.ok).toBe(true);
+    expect(loginPageRes.uiFiles).toContain("tooling/e2e/ui-smoke.spec.ts");
+
+    const portalLayoutRes = selectAffectedTests({
+      eventName: "pull_request",
+      changedFiles: ["apps/app/src/app/(portal)/layout.tsx"],
+      ...graph,
+      config,
+    });
+    expect(portalLayoutRes.ok).toBe(true);
+    expect(portalLayoutRes.uiFiles).toEqual(graph.allUiFiles);
   });
 
   test("[control:ci-affected-guard] fails safe when a changed source file selects zero tests, allows docs-only changes, and documents local loop in AGENTS.md", () => {

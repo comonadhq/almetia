@@ -30,6 +30,7 @@
   "uiSharedGlobs": [
     "apps/app/next.config.ts",
     "apps/app/src/app/layout.tsx",
+    "apps/app/src/app/(portal)/layout.tsx",
     "apps/app/src/app/globals.css",
     "apps/app/src/proxy.ts",
     "apps/app/src/components/shell/**",
@@ -49,34 +50,35 @@
     "tooling/e2e/ui-smoke.spec.ts": [
       "tooling/e2e/ui-smoke.spec.ts",
       "apps/app/src/app/page.tsx",
-      "apps/app/src/app/login/**",
-      "apps/app/src/app/auth/**",
-      "apps/app/src/app/inbox/**",
-      "apps/app/src/app/library/**",
+      "apps/app/src/app/(portal)/page.tsx",
+      "apps/app/src/app/**/login/**",
+      "apps/app/src/app/**/auth/**",
+      "apps/app/src/app/**/inbox/**",
+      "apps/app/src/app/**/library/**",
       "apps/app/src/components/inbox/**",
       "apps/app/src/components/library/**",
       "apps/app/src/components/today/**"
     ],
     "tooling/e2e/ui-smoke-routes-notes.spec.ts": [
       "tooling/e2e/ui-smoke-routes-notes.spec.ts",
-      "apps/app/src/app/highlights/**",
-      "apps/app/src/app/notes/**",
+      "apps/app/src/app/**/highlights/**",
+      "apps/app/src/app/**/notes/**",
       "apps/app/src/components/highlights/**",
       "apps/app/src/components/notes/**"
     ],
     "tooling/e2e/ui-smoke-routes-projects.spec.ts": [
       "tooling/e2e/ui-smoke-routes-projects.spec.ts",
-      "apps/app/src/app/projects/**",
-      "apps/app/src/app/documents/**",
+      "apps/app/src/app/**/projects/**",
+      "apps/app/src/app/**/documents/**",
       "apps/app/src/components/projects/**",
       "apps/app/src/components/reader/**"
     ],
     "tooling/e2e/ui-smoke-routes-tools.spec.ts": [
       "tooling/e2e/ui-smoke-routes-tools.spec.ts",
-      "apps/app/src/app/recall/**",
-      "apps/app/src/app/brain/**",
-      "apps/app/src/app/import/**",
-      "apps/app/src/app/settings/**",
+      "apps/app/src/app/**/recall/**",
+      "apps/app/src/app/**/brain/**",
+      "apps/app/src/app/**/import/**",
+      "apps/app/src/app/**/settings/**",
       "apps/app/src/components/recall/**",
       "apps/app/src/components/brain/**",
       "apps/app/src/components/import/**",
@@ -89,13 +91,13 @@
     ],
     "tooling/e2e/ui-smoke-web-reader.spec.ts": [
       "tooling/e2e/ui-smoke-web-reader.spec.ts",
-      "apps/app/src/app/documents/**",
+      "apps/app/src/app/**/documents/**",
       "apps/app/src/components/reader/**",
       "packages/ui/src/reader-parts*"
     ],
     "tooling/e2e/ui-smoke-evergreen-notes.spec.ts": [
       "tooling/e2e/ui-smoke-evergreen-notes.spec.ts",
-      "apps/app/src/app/notes/**",
+      "apps/app/src/app/**/notes/**",
       "apps/app/src/components/notes/**",
       "packages/ui/src/notes-parts*"
     ]
