@@ -161,6 +161,21 @@ export const localAcknowledgedReviews = sqliteTable("acknowledged_reviews", {
   acknowledgedAt: text("acknowledged_at").notNull(),
 });
 
+export const localAcknowledgedEntityRevisions = sqliteTable(
+  "acknowledged_entity_revisions",
+  {
+    entityKey: text("entity_key").primaryKey(),
+    spaceId: text("space_id").notNull().default(""),
+    knownBaseSeqsJson: text("known_base_seqs_json").notNull().default("[]"),
+    knownBaseUpdatedAtsJson: text("known_base_updated_ats_json")
+      .notNull()
+      .default("[]"),
+    latestSyncSeq: integer("latest_sync_seq"),
+    latestUpdatedAt: text("latest_updated_at"),
+    acknowledgedAt: text("acknowledged_at").notNull(),
+  },
+);
+
 export const SyncCursorSchema = z.object({
   xid: z.number().int().nonnegative(),
   seq: z.number().int().nonnegative(),
@@ -447,6 +462,16 @@ create table if not exists acknowledged_reviews (
   base_sync_seq integer not null default 0,
   reviewed_sync_xid integer,
   reviewed_sync_seq integer,
+  acknowledged_at text not null
+);
+
+create table if not exists acknowledged_entity_revisions (
+  entity_key text primary key,
+  space_id text not null default '',
+  known_base_seqs_json text not null default '[]',
+  known_base_updated_ats_json text not null default '[]',
+  latest_sync_seq integer,
+  latest_updated_at text,
   acknowledged_at text not null
 );
 `;

@@ -965,4 +965,329 @@ describe("@almetia/sqlite-sync B11 sync.push batching and capture_events pull", 
 
     store.close();
   });
+
+  test("persists acknowledged entity revisions and updates local projections across flushes while rejecting stale bases after remote edits", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceId(SPACE_ID);
+
+    const t0 = "2026-11-30T15:00:00.000Z";
+    const t1 = "2026-11-30T15:01:00.000Z";
+    const t2 = "2026-11-30T15:02:00.000Z";
+    const tRemote = "2026-11-30T15:05:00.000Z";
+
+    store.applyDelta({
+      cursorXid: 100,
+      cursorSeq: 5,
+      nextCursor: { xid: 100, seq: 5 },
+      hasMore: false,
+      documents: [
+        {
+          id: DOC_ID,
+          spaceId: SPACE_ID,
+          kind: "web",
+          title: "Persistent Causal Doc",
+          author: null,
+          canonicalUrl: "https://example.com/causal",
+          readingStatus: "inbox",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 5,
+          syncXid: 100,
+          updatedAt: t0,
+          deletedAt: null,
+        },
+      ],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+    });
+
+    store.enqueueSyncOp(
+      {
+        clientOpId: "op-persist-a",
+        kind: "document.update_progress",
+        documentId: DOC_ID,
+        readingProgress: 0.4,
+        baseSyncSeq: 5,
+        baseUpdatedAt: t0,
+      },
+      { spaceId: SPACE_ID, createdAtIso: "2026-11-30T15:00:10.000Z" },
+    );
+
+    const flush1 = await flushOutbox({
+      store,
+      spaceId: SPACE_ID,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-1",
+      nowIso: t1,
+      fetchFn: async (_url, init) => {
+        const parsed = SyncPushInputSchema.parse(
+          JSON.parse(typeof init?.body === "string" ? init.body : "{}"),
+        );
+        return new Response(
+          JSON.stringify({
+            results: parsed.ops.map((op) => ({
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "applied",
+              replayed: false,
+              entityId: DOC_ID,
+              serverRecord: {
+                id: DOC_ID,
+                spaceId: SPACE_ID,
+                title: "Persistent Causal Doc",
+                readingStatus: "inbox",
+                brainStatus: "none",
+                readingProgress: 0.4,
+                fetchStatus: "ready",
+                syncSeq: 6,
+                syncXid: 120,
+                updatedAt: t1,
+              },
+            })),
+          }),
+          { status: 200 },
+        );
+      },
+    });
+    expect(flush1.flushedCount).toBe(1);
+
+    expect(store.listDocuments()[0]?.sync_seq).toBe(6);
+    expect(store.listDocuments()[0]?.reading_progress).toBe(0.4);
+
+    store.applyDelta({
+      cursorXid: 100,
+      cursorSeq: 5,
+      nextCursor: { xid: 100, seq: 5 },
+      hasMore: false,
+      documents: [
+        {
+          id: DOC_ID,
+          spaceId: SPACE_ID,
+          kind: "web",
+          title: "Persistent Causal Doc",
+          author: null,
+          canonicalUrl: "https://example.com/causal",
+          readingStatus: "inbox",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 5,
+          syncXid: 100,
+          updatedAt: t0,
+          deletedAt: null,
+        },
+      ],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+    });
+    expect(store.listDocuments()[0]?.sync_seq).toBe(6);
+    expect(store.listDocuments()[0]?.reading_progress).toBe(0.4);
+
+    const reopenedStore = createLocalSpaceStore(driver);
+    reopenedStore.initSchema();
+
+    reopenedStore.enqueueSyncOp(
+      {
+        clientOpId: "op-persist-b-cached-base",
+        kind: "document.triage",
+        documentId: DOC_ID,
+        readingStatus: "later",
+        baseSyncSeq: 5,
+        baseUpdatedAt: t0,
+      },
+      { spaceId: SPACE_ID, createdAtIso: "2026-11-30T15:01:10.000Z" },
+    );
+    reopenedStore.enqueueSyncOp(
+      {
+        clientOpId: "op-persist-c-older-stale",
+        kind: "document.triage",
+        documentId: DOC_ID,
+        readingStatus: "archived",
+        baseSyncSeq: 2,
+        baseUpdatedAt: "2026-11-30T14:00:00.000Z",
+      },
+      { spaceId: SPACE_ID, createdAtIso: "2026-11-30T15:01:11.000Z" },
+    );
+
+    const flush2Batches: ReturnType<typeof SyncPushInputSchema.parse>[] = [];
+    const flush2 = await flushOutbox({
+      store: reopenedStore,
+      spaceId: SPACE_ID,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-1",
+      nowIso: t2,
+      fetchFn: async (_url, init) => {
+        const parsed = SyncPushInputSchema.parse(
+          JSON.parse(typeof init?.body === "string" ? init.body : "{}"),
+        );
+        flush2Batches.push(parsed);
+        return new Response(
+          JSON.stringify({
+            results: parsed.ops.map((op) => {
+              if (op.kind === "document.triage" && op.baseSyncSeq === 6) {
+                return {
+                  clientOpId: op.clientOpId,
+                  kind: op.kind,
+                  status: "applied",
+                  replayed: false,
+                  entityId: DOC_ID,
+                  serverRecord: {
+                    id: DOC_ID,
+                    spaceId: SPACE_ID,
+                    title: "Persistent Causal Doc",
+                    readingStatus: "later",
+                    brainStatus: "none",
+                    readingProgress: 0.4,
+                    fetchStatus: "ready",
+                    syncSeq: 7,
+                    syncXid: 125,
+                    updatedAt: t2,
+                  },
+                };
+              }
+              return {
+                clientOpId: op.clientOpId,
+                kind: op.kind,
+                status: "conflict",
+                replayed: false,
+                reason: "stale_base",
+                message: "Document has a newer version on the server",
+                serverRecord: {
+                  id: DOC_ID,
+                  syncSeq: 7,
+                  syncXid: 125,
+                  updatedAt: t2,
+                },
+              };
+            }),
+          }),
+          { status: 200 },
+        );
+      },
+    });
+    expect(flush2).toEqual({
+      flushedCount: 1,
+      failedCount: 1,
+      queuedCount: 0,
+      requiresSignIn: false,
+    });
+    const opB = flush2Batches[0]?.ops.find(
+      (op) => op.clientOpId === "op-persist-b-cached-base",
+    );
+    const opC = flush2Batches[0]?.ops.find(
+      (op) => op.clientOpId === "op-persist-c-older-stale",
+    );
+    expect(opB?.kind).toBe("document.triage");
+    if (opB?.kind === "document.triage") {
+      expect(opB.baseSyncSeq).toBe(6);
+      expect(opB.baseUpdatedAt).toBe(t1);
+    }
+    expect(opC?.kind).toBe("document.triage");
+    if (opC?.kind === "document.triage") {
+      expect(opC.baseSyncSeq).toBe(2);
+    }
+    expect(reopenedStore.listDocuments()[0]?.sync_seq).toBe(7);
+    expect(reopenedStore.listDocuments()[0]?.reading_status).toBe("later");
+
+    reopenedStore.applyDelta({
+      cursorXid: 115,
+      cursorSeq: 9,
+      nextCursor: { xid: 115, seq: 9 },
+      hasMore: false,
+      documents: [
+        {
+          id: DOC_ID,
+          spaceId: SPACE_ID,
+          kind: "web",
+          title: "Persistent Causal Doc",
+          author: null,
+          canonicalUrl: "https://example.com/causal",
+          readingStatus: "archived",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0.4,
+          syncSeq: 9,
+          syncXid: 115,
+          updatedAt: tRemote,
+          deletedAt: null,
+        },
+      ],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+    });
+    expect(reopenedStore.listDocuments()[0]?.sync_seq).toBe(9);
+    expect(reopenedStore.listDocuments()[0]?.reading_status).toBe("archived");
+
+    reopenedStore.enqueueSyncOp(
+      {
+        clientOpId: "op-persist-d-after-remote",
+        kind: "document.update_progress",
+        documentId: DOC_ID,
+        readingProgress: 0.9,
+        baseSyncSeq: 5,
+        baseUpdatedAt: t0,
+      },
+      { spaceId: SPACE_ID, createdAtIso: "2026-11-30T15:05:10.000Z" },
+    );
+
+    const flush3Batches: ReturnType<typeof SyncPushInputSchema.parse>[] = [];
+    const flush3 = await flushOutbox({
+      store: reopenedStore,
+      spaceId: SPACE_ID,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-1",
+      nowIso: "2026-11-30T15:06:00.000Z",
+      fetchFn: async (_url, init) => {
+        const parsed = SyncPushInputSchema.parse(
+          JSON.parse(typeof init?.body === "string" ? init.body : "{}"),
+        );
+        flush3Batches.push(parsed);
+        return new Response(
+          JSON.stringify({
+            results: parsed.ops.map((op) => ({
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "conflict",
+              replayed: false,
+              reason: "stale_base",
+              message: "Remote edit landed",
+            })),
+          }),
+          { status: 200 },
+        );
+      },
+    });
+    expect(flush3.failedCount).toBe(1);
+    const opD = flush3Batches[0]?.ops[0];
+    expect(opD?.kind).toBe("document.update_progress");
+    if (opD?.kind === "document.update_progress") {
+      expect(opD.baseSyncSeq).toBe(5);
+      expect(opD.baseUpdatedAt).toBe(t0);
+    }
+
+    wipe(reopenedStore);
+    expect(
+      driver.all("select entity_key from acknowledged_entity_revisions"),
+    ).toEqual([]);
+
+    reopenedStore.close();
+  });
 });

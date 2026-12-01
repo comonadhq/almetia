@@ -8,9 +8,12 @@ import {
 import { z } from "zod";
 import { type SyncCursor, SyncDeltaPayloadSchema } from "./schema";
 import {
+  type AcknowledgedEntityRevision,
+  type AcknowledgedEntityTarget,
   type AcknowledgedRecallCardUpdate,
   compareSyncCursor,
   createClientOpId,
+  formatAcknowledgedEntityKey,
   type LocalSpaceStore,
   needsGeneratedClientOpId,
   type OutboxItem,
@@ -106,28 +109,52 @@ const ServerRecordRevisionSchema = z.object({
 interface OutboxCausalChain {
   readonly knownBaseSeqs: Set<number>;
   readonly knownBaseUpdatedAts: Set<string>;
-  latestSyncSeq?: number;
-  latestUpdatedAt?: string;
+  readonly latestSyncSeq?: number;
+  readonly latestUpdatedAt?: string;
 }
 
-function lwwEntityKeyForTranslatedOp(op: TranslatedSyncPushOp): string | null {
+function lwwEntityTargetForTranslatedOp(
+  op: TranslatedSyncPushOp,
+): AcknowledgedEntityTarget | null {
   switch (op.kind) {
     case "document.triage":
     case "document.update_progress":
       return typeof op.documentId === "string" && op.documentId.length > 0
-        ? `document:${op.documentId}`
+        ? { kind: "document", id: op.documentId }
         : null;
     case "project.update":
       return typeof op.id === "string" && op.id.length > 0
-        ? `project:${op.id}`
+        ? { kind: "project", id: op.id }
         : null;
     case "highlight.standalone.update":
       return typeof op.id === "string" && op.id.length > 0
-        ? `highlight:${op.id}`
+        ? { kind: "highlight", id: op.id }
         : null;
     case "note.upsert":
       return typeof op.slug === "string" && op.slug.length > 0
-        ? `note:${op.slug}`
+        ? { kind: "note", slug: op.slug }
+        : null;
+    default:
+      return null;
+  }
+}
+
+function lwwEntityKeyForTranslatedOp(op: TranslatedSyncPushOp): string | null {
+  const target = lwwEntityTargetForTranslatedOp(op);
+  return target !== null ? formatAcknowledgedEntityKey(target) : null;
+}
+
+function deleteEntityKeyForTranslatedOp(
+  op: TranslatedSyncPushOp,
+): string | null {
+  switch (op.kind) {
+    case "document.delete":
+      return typeof op.documentId === "string" && op.documentId.length > 0
+        ? `document:${op.documentId}`
+        : null;
+    case "project.delete":
+      return typeof op.id === "string" && op.id.length > 0
+        ? `project:${op.id}`
         : null;
     default:
       return null;
@@ -160,56 +187,33 @@ function lwwEntityKeyForOutboxItem(item: OutboxItem): string | null {
   }
 }
 
-function recordOutboxCausalAdvance(
-  chains: Map<string, OutboxCausalChain>,
-  op: TranslatedSyncPushOp,
-  serverRecord: Record<string, unknown> | undefined,
-): void {
-  if (serverRecord === undefined) return;
-  const key = lwwEntityKeyForTranslatedOp(op);
-  if (key === null) return;
-  const parsed = ServerRecordRevisionSchema.safeParse(serverRecord);
-  if (!parsed.success) return;
-  const nextSeq = parsed.data.syncSeq;
-  const nextUpdatedAt = parsed.data.updatedAt;
-  if (nextSeq === undefined && nextUpdatedAt === undefined) return;
-
-  const existing = chains.get(key) ?? {
-    knownBaseSeqs: new Set<number>(),
-    knownBaseUpdatedAts: new Set<string>(),
+function revisionToCausalChain(
+  revision: AcknowledgedEntityRevision,
+): OutboxCausalChain {
+  return {
+    knownBaseSeqs: new Set(revision.knownBaseSeqs),
+    knownBaseUpdatedAts: new Set(revision.knownBaseUpdatedAts),
+    ...(revision.latestSyncSeq !== null
+      ? { latestSyncSeq: revision.latestSyncSeq }
+      : {}),
+    ...(revision.latestUpdatedAt !== null
+      ? { latestUpdatedAt: revision.latestUpdatedAt }
+      : {}),
   };
-  if (typeof op.baseSyncSeq === "number" && Number.isFinite(op.baseSyncSeq)) {
-    existing.knownBaseSeqs.add(op.baseSyncSeq);
+}
+
+function loadCausalChainsFromStore(
+  store: LocalSpaceStore,
+  spaceId: string,
+): Map<string, OutboxCausalChain> {
+  const chains = new Map<string, OutboxCausalChain>();
+  const revisions = store.listAcknowledgedEntityRevisions(
+    spaceId.length > 0 ? spaceId : undefined,
+  );
+  for (const revision of revisions) {
+    chains.set(revision.entityKey, revisionToCausalChain(revision));
   }
-  if (typeof op.baseUpdatedAt === "string" && op.baseUpdatedAt.length > 0) {
-    existing.knownBaseUpdatedAts.add(op.baseUpdatedAt);
-  }
-  if (existing.latestSyncSeq !== undefined) {
-    existing.knownBaseSeqs.add(existing.latestSyncSeq);
-  }
-  if (existing.latestUpdatedAt !== undefined) {
-    existing.knownBaseUpdatedAts.add(existing.latestUpdatedAt);
-  }
-  if (
-    nextSeq !== undefined &&
-    (existing.latestSyncSeq === undefined || nextSeq > existing.latestSyncSeq)
-  ) {
-    existing.latestSyncSeq = nextSeq;
-  }
-  if (nextUpdatedAt !== undefined) {
-    const nextMs = Date.parse(nextUpdatedAt);
-    const prevMs =
-      existing.latestUpdatedAt !== undefined
-        ? Date.parse(existing.latestUpdatedAt)
-        : Number.NEGATIVE_INFINITY;
-    if (
-      Number.isFinite(nextMs) &&
-      (!Number.isFinite(prevMs) || nextMs > prevMs)
-    ) {
-      existing.latestUpdatedAt = nextUpdatedAt;
-    }
-  }
-  chains.set(key, existing);
+  return chains;
 }
 
 function rebaseQueuedOutboxEntries(
@@ -552,20 +556,23 @@ function extractReviewAckFromOpResult(
 function finalizeSucceededOutboxItem(params: {
   readonly store: LocalSpaceStore;
   readonly item: OutboxItem;
+  readonly op?: TranslatedSyncPushOp | undefined;
   readonly activeSpaceId: string;
   readonly nowIso: string;
   readonly reviewAck?: AcknowledgedReviewResponse | undefined;
-}): void {
+  readonly entityTarget?: AcknowledgedEntityTarget | null | undefined;
+  readonly serverRecord?: Record<string, unknown> | undefined;
+}): AcknowledgedEntityRevision | null {
+  const spaceId =
+    params.item.space_id.length > 0
+      ? params.item.space_id
+      : params.activeSpaceId;
   if (
     params.item.kind === "submit_review" ||
     params.item.kind === "recall.review"
   ) {
     const cardId = parseReviewOutboxCardId(params.item.payload_json);
     if (cardId !== undefined) {
-      const spaceId =
-        params.item.space_id.length > 0
-          ? params.item.space_id
-          : params.activeSpaceId;
       params.store.acknowledgeReviewOutboxItem({
         outboxId: params.item.id,
         cardId,
@@ -581,10 +588,36 @@ function finalizeSucceededOutboxItem(params: {
           ? { deduplicated: params.reviewAck.deduplicated }
           : {}),
       });
-      return;
+      return null;
     }
   }
+  if (params.entityTarget !== undefined && params.entityTarget !== null) {
+    const baseSyncSeq =
+      params.op !== undefined &&
+      typeof params.op.baseSyncSeq === "number" &&
+      Number.isFinite(params.op.baseSyncSeq)
+        ? params.op.baseSyncSeq
+        : undefined;
+    const baseUpdatedAt =
+      params.op !== undefined &&
+      typeof params.op.baseUpdatedAt === "string" &&
+      params.op.baseUpdatedAt.length > 0
+        ? params.op.baseUpdatedAt
+        : undefined;
+    return params.store.acknowledgeEntityOutboxItem({
+      outboxId: params.item.id,
+      spaceId,
+      target: params.entityTarget,
+      acknowledgedAtIso: params.nowIso,
+      ...(baseSyncSeq !== undefined ? { baseSyncSeq } : {}),
+      ...(baseUpdatedAt !== undefined ? { baseUpdatedAt } : {}),
+      ...(params.serverRecord !== undefined
+        ? { serverRecord: params.serverRecord }
+        : {}),
+    });
+  }
   params.store.deleteOutboxItem(params.item.id);
+  return null;
 }
 
 export type OutboxReplyAction =
@@ -955,7 +988,16 @@ export async function flushOutbox(
     readyEntries.push({ item: normalizedItem, op: translated.op });
   }
 
-  const causalChains = new Map<string, OutboxCausalChain>();
+  const causalChains = loadCausalChainsFromStore(options.store, activeSpaceId);
+  if (causalChains.size > 0 && !options.signal?.aborted) {
+    rebaseQueuedOutboxEntries(
+      options.store,
+      activeSpaceId,
+      readyEntries,
+      0,
+      causalChains,
+    );
+  }
 
   for (
     let offset = 0;
@@ -1071,18 +1113,33 @@ export async function flushOutbox(
                 entry.item.kind === "recall.review"
                   ? extractReviewAckFromOpResult(opResult)
                   : undefined;
-              finalizeSucceededOutboxItem({
+              const entityTarget = lwwEntityTargetForTranslatedOp(entry.op);
+              const persistedRevision = finalizeSucceededOutboxItem({
                 store: options.store,
                 item: entry.item,
+                op: entry.op,
                 activeSpaceId,
                 nowIso,
                 reviewAck,
+                entityTarget,
+                serverRecord: opResult.serverRecord,
               });
-              recordOutboxCausalAdvance(
-                causalChains,
-                entry.op,
-                opResult.serverRecord,
-              );
+              if (entityTarget !== null) {
+                const entityKey = formatAcknowledgedEntityKey(entityTarget);
+                if (persistedRevision !== null) {
+                  causalChains.set(
+                    entityKey,
+                    revisionToCausalChain(persistedRevision),
+                  );
+                } else {
+                  causalChains.delete(entityKey);
+                }
+              }
+              const deletedKey = deleteEntityKeyForTranslatedOp(entry.op);
+              if (deletedKey !== null) {
+                options.store.clearAcknowledgedEntityRevision(deletedKey);
+                causalChains.delete(deletedKey);
+              }
               flushedCount += 1;
               break;
             }
@@ -1091,6 +1148,34 @@ export async function flushOutbox(
                 entry.item.id,
                 `${opResult.reason}: ${opResult.message}`,
               );
+              if (opResult.reason === "stale_base") {
+                const conflictKey = lwwEntityKeyForTranslatedOp(entry.op);
+                const parsedServer =
+                  opResult.serverRecord !== undefined
+                    ? ServerRecordRevisionSchema.safeParse(
+                        opResult.serverRecord,
+                      )
+                    : null;
+                if (
+                  conflictKey !== null &&
+                  parsedServer?.success === true &&
+                  (parsedServer.data.syncSeq !== undefined ||
+                    parsedServer.data.updatedAt !== undefined)
+                ) {
+                  options.store.clearAcknowledgedEntityRevision(conflictKey, {
+                    syncSeq: parsedServer.data.syncSeq,
+                    updatedAt: parsedServer.data.updatedAt,
+                  });
+                  const remaining = options.store
+                    .listAcknowledgedEntityRevisions(
+                      activeSpaceId.length > 0 ? activeSpaceId : undefined,
+                    )
+                    .find((rev) => rev.entityKey === conflictKey);
+                  if (remaining === undefined) {
+                    causalChains.delete(conflictKey);
+                  }
+                }
+              }
               failedCount += 1;
               break;
             }
@@ -1116,6 +1201,13 @@ export async function flushOutbox(
                   entry.item.id,
                   `${opResult.reason}: ${opResult.message}`,
                 );
+                if (opResult.reason === "not_found") {
+                  const missingKey = lwwEntityKeyForTranslatedOp(entry.op);
+                  if (missingKey !== null) {
+                    options.store.clearAcknowledgedEntityRevision(missingKey);
+                    causalChains.delete(missingKey);
+                  }
+                }
                 failedCount += 1;
               }
               break;
