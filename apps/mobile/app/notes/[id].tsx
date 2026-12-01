@@ -64,6 +64,10 @@ export default function MobileNoteDetailScreen() {
   const [showLinkPicker, setShowLinkPicker] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [syncing, setSyncing] = useState(false);
+  const hydratedBaseRef = useRef<{
+    baseSyncSeq: number | null;
+    baseUpdatedAt: string | null;
+  }>({ baseSyncSeq: null, baseUpdatedAt: null });
 
   const replaceActiveRoute = useCallback(
     (nextRouteId: string) => {
@@ -88,10 +92,18 @@ export default function MobileNoteDetailScreen() {
         getStore: getMobileSpaceStore,
       });
       setView(next);
-      if (hydrateFields && next.note !== null) {
-        setTitle(next.note.title);
-        setSlug(next.note.slug);
-        setBodyMarkdown(next.note.bodyMarkdown);
+      if (hydrateFields) {
+        if (next.note !== null) {
+          setTitle(next.note.title);
+          setSlug(next.note.slug);
+          setBodyMarkdown(next.note.bodyMarkdown);
+          hydratedBaseRef.current = {
+            baseSyncSeq: next.note.baseSyncSeq,
+            baseUpdatedAt: next.note.baseUpdatedAt,
+          };
+        } else {
+          hydratedBaseRef.current = { baseSyncSeq: null, baseUpdatedAt: null };
+        }
       }
     },
     [routeId],
@@ -126,6 +138,8 @@ export default function MobileNoteDetailScreen() {
       title,
       slug,
       bodyMarkdown,
+      baseSyncSeq: hydratedBaseRef.current.baseSyncSeq,
+      baseUpdatedAt: hydratedBaseRef.current.baseUpdatedAt,
       onReplaceRoute: replaceActiveRoute,
     });
     switch (outcome.kind) {
@@ -176,6 +190,10 @@ export default function MobileNoteDetailScreen() {
         setTitle(resolved.detail.note.title);
         setSlug(resolved.detail.note.slug);
         setBodyMarkdown(resolved.detail.note.bodyMarkdown);
+        hydratedBaseRef.current = {
+          baseSyncSeq: resolved.detail.note.baseSyncSeq,
+          baseUpdatedAt: resolved.detail.note.baseUpdatedAt,
+        };
       }
       setStatusMessage("Synced with Space.");
     } catch (err) {

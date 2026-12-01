@@ -34,6 +34,8 @@ export interface MobileNoteListItem {
   readonly bodyMarkdown: string;
   readonly updatedAt: string;
   readonly syncSeq: number;
+  readonly baseSyncSeq: number | null;
+  readonly baseUpdatedAt: string | null;
   readonly pendingSync: boolean;
   readonly outgoingLinkCount: number;
   readonly backlinkCount: number;
@@ -86,6 +88,8 @@ interface PendingNoteOp {
   readonly slug: string;
   readonly title: string;
   readonly bodyMarkdown: string;
+  readonly baseSyncSeq?: number | undefined;
+  readonly baseUpdatedAt?: string | undefined;
   readonly createdAt: string;
 }
 
@@ -109,11 +113,15 @@ function readPendingNoteOps(
         slug: parsed.data.slug,
         title: parsed.data.title,
         bodyMarkdown: parsed.data.bodyMarkdown,
+        ...(parsed.data.baseSyncSeq !== undefined
+          ? { baseSyncSeq: parsed.data.baseSyncSeq }
+          : {}),
+        ...(parsed.data.baseUpdatedAt !== undefined
+          ? { baseUpdatedAt: parsed.data.baseUpdatedAt }
+          : {}),
         createdAt: outboxItem.created_at,
       });
-    } catch {
-      continue;
-    }
+    } catch {}
   }
   return ops;
 }
@@ -155,6 +163,8 @@ function buildMergedMobileNotes(
       bodyMarkdown: note.body_markdown,
       updatedAt: note.updated_at,
       syncSeq: note.sync_seq,
+      baseSyncSeq: note.sync_seq,
+      baseUpdatedAt: note.updated_at,
       pendingSync: false,
       outgoingLinkCount: outgoingByNoteId.get(note.id) ?? 0,
       backlinkCount: backlinksByNoteId.get(note.id) ?? 0,
@@ -178,6 +188,8 @@ function buildMergedMobileNotes(
           slug: op.slug,
           bodyMarkdown: op.bodyMarkdown,
           updatedAt: op.createdAt,
+          baseSyncSeq: op.baseSyncSeq ?? existing.baseSyncSeq,
+          baseUpdatedAt: op.baseUpdatedAt ?? existing.baseUpdatedAt,
           pendingSync: true,
           outgoingLinkCount: Math.max(
             existing.outgoingLinkCount,
@@ -198,6 +210,8 @@ function buildMergedMobileNotes(
       bodyMarkdown: op.bodyMarkdown,
       updatedAt: op.createdAt,
       syncSeq: 0,
+      baseSyncSeq: op.baseSyncSeq ?? null,
+      baseUpdatedAt: op.baseUpdatedAt ?? null,
       pendingSync: true,
       outgoingLinkCount: parsedLinkCount,
       backlinkCount: 0,
@@ -383,6 +397,8 @@ export function saveMobileNoteDraft(params: {
   readonly title: string;
   readonly slug?: string | undefined;
   readonly bodyMarkdown: string;
+  readonly baseSyncSeq?: number | null | undefined;
+  readonly baseUpdatedAt?: string | null | undefined;
   readonly verification?: MobileSpaceVerificationState;
   readonly currentSyncEpoch?: number;
   readonly createdAtIso?: string | undefined;
@@ -445,6 +461,12 @@ export function saveMobileNoteDraft(params: {
     slug: parsedSlug.data,
     bodyMarkdown: params.bodyMarkdown,
     spaceId,
+    ...(params.baseSyncSeq !== undefined && params.baseSyncSeq !== null
+      ? { baseSyncSeq: params.baseSyncSeq }
+      : {}),
+    ...(params.baseUpdatedAt !== undefined && params.baseUpdatedAt !== null
+      ? { baseUpdatedAt: params.baseUpdatedAt }
+      : {}),
     ...(params.createdAtIso !== undefined
       ? { createdAtIso: params.createdAtIso }
       : {}),
@@ -475,6 +497,8 @@ export function commitMobileNoteDraftEdit(params: {
   readonly title: string;
   readonly slug?: string | undefined;
   readonly bodyMarkdown: string;
+  readonly baseSyncSeq?: number | null | undefined;
+  readonly baseUpdatedAt?: string | null | undefined;
   readonly onReplaceRoute?: ((nextRouteId: string) => void) | undefined;
   readonly verification?: MobileSpaceVerificationState;
   readonly currentSyncEpoch?: number;
@@ -488,6 +512,12 @@ export function commitMobileNoteDraftEdit(params: {
     title: params.title,
     slug: params.slug,
     bodyMarkdown: params.bodyMarkdown,
+    ...(params.baseSyncSeq !== undefined
+      ? { baseSyncSeq: params.baseSyncSeq }
+      : {}),
+    ...(params.baseUpdatedAt !== undefined
+      ? { baseUpdatedAt: params.baseUpdatedAt }
+      : {}),
     ...(params.verification !== undefined
       ? { verification: params.verification }
       : {}),

@@ -3893,6 +3893,57 @@ describe("@almetia/sqlite-sync", () => {
       baseSyncSeq: 7,
       baseUpdatedAt: "2026-12-01T09:00:00.000Z",
     });
+
+    store.applyDelta({
+      cursorXid: 55,
+      cursorSeq: 9,
+      nextCursor: { xid: 55, seq: 9 },
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [
+        {
+          id: noteId,
+          spaceId: "space-draft",
+          title: "Evergreen Remote Update",
+          slug: "evergreen-remote",
+          bodyMarkdown: "Updated on another device",
+          syncSeq: 9,
+          syncXid: 55,
+          updatedAt: "2026-12-01T10:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      knowledgeLinks: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+    });
+
+    const thirdEdit = store.enqueueNoteDraft({
+      noteId,
+      title: "Evergreen v4",
+      slug: "evergreen-v4",
+      bodyMarkdown: "Draft three after background sync",
+      createdAtIso: "2026-12-01T10:05:00.000Z",
+    });
+    const replacedItem = store.getOutboxItem(thirdEdit.clientOpId);
+    const parsedAfterRemote = z
+      .object({
+        noteId: z.string(),
+        slug: z.string(),
+        baseSyncSeq: z.number(),
+        baseUpdatedAt: z.string(),
+      })
+      .parse(JSON.parse(replacedItem?.payload_json ?? "{}"));
+    expect(parsedAfterRemote).toEqual({
+      noteId,
+      slug: "evergreen-v4",
+      baseSyncSeq: 7,
+      baseUpdatedAt: "2026-12-01T09:00:00.000Z",
+    });
     store.close();
   });
 

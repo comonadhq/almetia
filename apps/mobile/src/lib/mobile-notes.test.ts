@@ -446,4 +446,142 @@ describe("mobile offline Evergreen Notes", () => {
     expect(replacedRoutes[replacedRoutes.length - 1]).toBe(syncedServerId);
     store.close();
   });
+
+  test("preserves originally hydrated Note base revision across background sync and repeated draft saves", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceId(SPACE_ID);
+    store.setActiveSpaceOwner(SPACE_ID, USER_ID);
+    markMobileSpaceVerified({
+      userId: USER_ID,
+      spaceId: SPACE_ID,
+      syncEpoch: getMobileSyncEpoch(),
+      store,
+    });
+
+    store.applyDelta({
+      cursorXid: 10,
+      cursorSeq: 2,
+      nextCursor: { xid: 10, seq: 2 },
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [
+        {
+          id: NOTE_A_ID,
+          spaceId: SPACE_ID,
+          title: "Evergreen Notes",
+          slug: "evergreen-notes",
+          bodyMarkdown: "Revision A displayed in editor.",
+          syncSeq: 2,
+          syncXid: 10,
+          updatedAt: "2026-12-01T08:01:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      knowledgeLinks: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+    });
+
+    const hydrated = readVerifiedNoteDetail({
+      routeId: NOTE_A_ID,
+      sessionUserId: USER_ID,
+      getStore: () => store,
+    });
+    expect(hydrated.note?.baseSyncSeq).toBe(2);
+    expect(hydrated.note?.baseUpdatedAt).toBe("2026-12-01T08:01:00.000Z");
+
+    store.applyDelta({
+      cursorXid: 11,
+      cursorSeq: 5,
+      nextCursor: { xid: 11, seq: 5 },
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [
+        {
+          id: NOTE_A_ID,
+          spaceId: SPACE_ID,
+          title: "Evergreen Notes Remote",
+          slug: "evergreen-notes",
+          bodyMarkdown: "Revision B from another device.",
+          syncSeq: 5,
+          syncXid: 11,
+          updatedAt: "2026-12-01T10:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      knowledgeLinks: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+    });
+
+    const firstSave = commitMobileNoteDraftEdit({
+      currentRouteId: NOTE_A_ID,
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      noteId: hydrated.note?.noteId ?? null,
+      title: "Evergreen Notes",
+      slug: "evergreen-notes",
+      bodyMarkdown: "Revision A edited locally.",
+      baseSyncSeq: hydrated.note?.baseSyncSeq,
+      baseUpdatedAt: hydrated.note?.baseUpdatedAt,
+      createdAtIso: "2026-12-01T10:01:00.000Z",
+    });
+    expect(firstSave.kind).toBe("ok");
+    if (firstSave.kind !== "ok") {
+      throw new Error("Expected ok outcome");
+    }
+
+    const firstOutbox = store.getOutboxItem(firstSave.draft.clientOpId);
+    const firstPayload = z
+      .object({
+        baseSyncSeq: z.number(),
+        baseUpdatedAt: z.string(),
+      })
+      .parse(JSON.parse(firstOutbox?.payload_json ?? "{}"));
+    expect(firstPayload).toEqual({
+      baseSyncSeq: 2,
+      baseUpdatedAt: "2026-12-01T08:01:00.000Z",
+    });
+    expect(firstSave.detail.note?.baseSyncSeq).toBe(2);
+    expect(firstSave.detail.note?.baseUpdatedAt).toBe(
+      "2026-12-01T08:01:00.000Z",
+    );
+
+    const secondSave = commitMobileNoteDraftEdit({
+      currentRouteId: NOTE_A_ID,
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      noteId: NOTE_A_ID,
+      title: "Evergreen Notes",
+      slug: "evergreen-notes",
+      bodyMarkdown: "Revision A edited a second time.",
+      createdAtIso: "2026-12-01T10:02:00.000Z",
+    });
+    expect(secondSave.kind).toBe("ok");
+    if (secondSave.kind !== "ok") {
+      throw new Error("Expected ok outcome");
+    }
+    const secondOutbox = store.getOutboxItem(secondSave.draft.clientOpId);
+    const secondPayload = z
+      .object({
+        baseSyncSeq: z.number(),
+        baseUpdatedAt: z.string(),
+      })
+      .parse(JSON.parse(secondOutbox?.payload_json ?? "{}"));
+    expect(secondPayload).toEqual({
+      baseSyncSeq: 2,
+      baseUpdatedAt: "2026-12-01T08:01:00.000Z",
+    });
+    store.close();
+  });
 });

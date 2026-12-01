@@ -128,6 +128,8 @@ export interface EnqueuedNoteDraft {
   readonly slug: string;
   readonly title: string;
   readonly bodyMarkdown: string;
+  readonly baseSyncSeq?: number | undefined;
+  readonly baseUpdatedAt?: string | undefined;
   readonly createdAt: string;
 }
 
@@ -2950,9 +2952,7 @@ export function createLocalSpaceStore(
               : parsedPayload.data.event.cardId,
           );
         }
-      } catch {
-        continue;
-      }
+      } catch {}
     }
     const ackRows =
       activeSpaceId !== null
@@ -3307,8 +3307,6 @@ export function createLocalSpaceStore(
       const existingNote =
         existing !== undefined ? LocalNoteRowSchema.parse(existing) : null;
       const resolvedNoteId = input.noteId ?? existingNote?.id;
-      const baseSyncSeq = input.baseSyncSeq ?? existingNote?.sync_seq;
-      const baseUpdatedAt = input.baseUpdatedAt ?? existingNote?.updated_at;
 
       const queuedNoteOps = driver
         .all(
@@ -3318,7 +3316,8 @@ export function createLocalSpaceStore(
              and status = 'queued'
              and attempt_count = 0
              and dispatched = 0
-             and (? = '' or space_id = ? or space_id = '')`,
+             and (? = '' or space_id = ? or space_id = '')
+           order by rowid asc`,
           [spaceId, spaceId],
         )
         .map((row) =>
@@ -3326,6 +3325,8 @@ export function createLocalSpaceStore(
         );
 
       const supersedeIds: string[] = [];
+      let supersededBaseSyncSeq: number | undefined;
+      let supersededBaseUpdatedAt: string | undefined;
       for (const row of queuedNoteOps) {
         if (isOutboxInFlight(row.id)) continue;
         try {
@@ -3348,11 +3349,31 @@ export function createLocalSpaceStore(
               rowSlug === input.slug);
           if (matches) {
             supersedeIds.push(row.id);
+            if (
+              supersededBaseSyncSeq === undefined &&
+              typeof parsed.data.baseSyncSeq === "number" &&
+              Number.isInteger(parsed.data.baseSyncSeq) &&
+              parsed.data.baseSyncSeq >= 0
+            ) {
+              supersededBaseSyncSeq = parsed.data.baseSyncSeq;
+            }
+            if (
+              supersededBaseUpdatedAt === undefined &&
+              typeof parsed.data.baseUpdatedAt === "string" &&
+              parsed.data.baseUpdatedAt.length > 0
+            ) {
+              supersededBaseUpdatedAt = parsed.data.baseUpdatedAt;
+            }
           }
-        } catch {
-          continue;
-        }
+        } catch {}
       }
+
+      const baseSyncSeq =
+        supersededBaseSyncSeq ?? input.baseSyncSeq ?? existingNote?.sync_seq;
+      const baseUpdatedAt =
+        supersededBaseUpdatedAt ??
+        input.baseUpdatedAt ??
+        existingNote?.updated_at;
 
       const op: SyncPushOpInput = {
         clientOpId,
@@ -3399,6 +3420,8 @@ export function createLocalSpaceStore(
         slug: input.slug,
         title: input.title,
         bodyMarkdown: input.bodyMarkdown,
+        ...(baseSyncSeq !== undefined ? { baseSyncSeq } : {}),
+        ...(baseUpdatedAt !== undefined ? { baseUpdatedAt } : {}),
         createdAt,
       };
     },
