@@ -1,0 +1,34 @@
+name: Setup pinned Supabase CLI
+description: Restore or download pinned Supabase CLI v3.2.0 with SHA-256 verification and zero Bun mismatch.
+runs:
+  using: composite
+  steps:
+    - name: Cache Supabase CLI binary
+      id: cli-cache
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+      with:
+        path: ~/.local/supabase-cli/3.2.0
+        key: ${{ runner.os }}-supabase-cli-v3.2.0-amd64
+    - name: Install Supabase CLI v3.2.0
+      if: ${{ steps.cli-cache.outputs.cache-hit != 'true' }}
+      shell: bash
+      run: |
+        set -eo pipefail
+        dest="$HOME/.local/supabase-cli/3.2.0"
+        mkdir -p "$dest"
+        archive=$(mktemp "$RUNNER_TEMP/supabase-cli.XXXXXX.tar.gz")
+        curl --fail --silent --show-error --location \
+          https://github.com/supabase/cli/releases/download/v3.2.0/supabase_3.2.0_linux_amd64.tar.gz \
+          --output "$archive"
+        expected="fb88b175a817563505be02c60872060bcb8d5c869a1aa5656eaeb085d4a2f1e4"
+        actual=$(sha256sum "$archive")
+        if [ "${actual%% *}" != "$expected" ]; then
+          echo "supabase CLI checksum mismatch: expected $expected, got ${actual%% *}" >&2
+          exit 1
+        fi
+        tar -xzf "$archive" -C "$dest" supabase
+        chmod 755 "$dest/supabase"
+        rm -f "$archive"
+    - name: Expose Supabase CLI on PATH
+      shell: bash
+      run: echo "$HOME/.local/supabase-cli/3.2.0" >> "$GITHUB_PATH"
