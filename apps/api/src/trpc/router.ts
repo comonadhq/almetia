@@ -1253,7 +1253,9 @@ export const appRouter = createTRPCRouter({
         if (activeCapture.kind === "existing") {
           if (
             activeCapture.event.state !== "discarded" &&
-            activeCapture.event.resultDocumentId !== null
+            activeCapture.event.resultDocumentId !== null &&
+            (input.idempotencyKey !== undefined ||
+              input.projectId === undefined)
           ) {
             let existingDoc: Awaited<
               ReturnType<typeof getCapturedDocumentById>

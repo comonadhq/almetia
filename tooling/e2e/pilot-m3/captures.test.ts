@@ -2516,4 +2516,141 @@ describe("pilot-m3 B08 Capture Events end-to-end journey", () => {
       .limit(1);
     expect(discardedAfter?.state).toBe("discarded");
   });
+
+  test("restores Project membership on a fresh unkeyed saveUrl after removal while explicitly keyed retries keep stored results", async () => {
+    const authHeaders = {
+      "content-type": "application/json",
+      authorization: `Bearer ${jwtA}`,
+    };
+    const uniq = Date.now();
+
+    const projRes = await app.request("/v1/projects", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ name: `Reattach Project ${uniq}` }),
+    });
+    expect(projRes.status).toBe(200);
+    const { project } = ProjectResponseSchema.parse(await projRes.json());
+
+    const unkeyedUrl = `https://example.com/unkeyed-reattach-${uniq}`;
+    const firstUnkeyedRes = await app.request("/v1/documents/save-url", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        url: unkeyedUrl,
+        title: "Unkeyed Reattach Doc",
+        projectId: project.id,
+      }),
+    });
+    expect(firstUnkeyedRes.status).toBe(200);
+    const firstUnkeyed = SaveUrlResponseSchema.parse(
+      await firstUnkeyedRes.json(),
+    );
+
+    await spaceDb.client`
+      update public.capture_events
+         set state = 'completed',
+             completed_at = now(),
+             claim_token = null,
+             lease_expires_at = null
+       where id = ${firstUnkeyed.captureEventId}::uuid
+    `;
+
+    const removeUnkeyedRes = await app.request("/v1/projects/items/remove", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        projectId: project.id,
+        items: [{ kind: "document", documentId: firstUnkeyed.document.id }],
+      }),
+    });
+    expect(removeUnkeyedRes.status).toBe(200);
+
+    const secondUnkeyedRes = await app.request("/v1/documents/save-url", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        url: unkeyedUrl,
+        title: "Unkeyed Reattach Doc",
+        projectId: project.id,
+      }),
+    });
+    expect(secondUnkeyedRes.status).toBe(200);
+    const secondUnkeyed = SaveUrlResponseSchema.parse(
+      await secondUnkeyedRes.json(),
+    );
+    expect(secondUnkeyed.document.id).toBe(firstUnkeyed.document.id);
+
+    const restoredMemberships = await spaceDb.db
+      .select({ id: projectItems.id })
+      .from(projectItems)
+      .where(
+        and(
+          eq(projectItems.projectId, project.id),
+          eq(projectItems.documentId, firstUnkeyed.document.id),
+          isNull(projectItems.deletedAt),
+        ),
+      );
+    expect(restoredMemberships).toHaveLength(1);
+
+    const keyedUrl = `https://example.com/keyed-no-reattach-${uniq}`;
+    const key = `keyed-project-save-${uniq}`;
+    const firstKeyedRes = await app.request("/v1/documents/save-url", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        url: keyedUrl,
+        title: "Keyed Project Doc",
+        projectId: project.id,
+        idempotencyKey: key,
+      }),
+    });
+    expect(firstKeyedRes.status).toBe(200);
+    const firstKeyed = SaveUrlResponseSchema.parse(await firstKeyedRes.json());
+
+    await spaceDb.client`
+      update public.capture_events
+         set state = 'completed',
+             completed_at = now(),
+             claim_token = null,
+             lease_expires_at = null
+       where id = ${firstKeyed.captureEventId}::uuid
+    `;
+
+    const removeKeyedRes = await app.request("/v1/projects/items/remove", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        projectId: project.id,
+        items: [{ kind: "document", documentId: firstKeyed.document.id }],
+      }),
+    });
+    expect(removeKeyedRes.status).toBe(200);
+
+    const retryKeyedRes = await app.request("/v1/documents/save-url", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        url: keyedUrl,
+        title: "Keyed Project Doc",
+        projectId: project.id,
+        idempotencyKey: key,
+      }),
+    });
+    expect(retryKeyedRes.status).toBe(200);
+    const retryKeyed = SaveUrlResponseSchema.parse(await retryKeyedRes.json());
+    expect(retryKeyed.captureEventId).toBe(firstKeyed.captureEventId);
+
+    const keyedMemberships = await spaceDb.db
+      .select({ id: projectItems.id })
+      .from(projectItems)
+      .where(
+        and(
+          eq(projectItems.projectId, project.id),
+          eq(projectItems.documentId, firstKeyed.document.id),
+          isNull(projectItems.deletedAt),
+        ),
+      );
+    expect(keyedMemberships).toHaveLength(0);
+  });
 });
