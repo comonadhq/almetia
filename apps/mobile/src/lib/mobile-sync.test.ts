@@ -35,7 +35,11 @@ import {
   runActiveMobileSpaceSync,
   syncMobileSpace,
 } from "./mobile-sync";
-import { drainForegroundSharedCaptures, saveShare } from "./share-capture";
+import {
+  drainForegroundSharedCaptures,
+  saveShare,
+  startForegroundShareDrainBootstrap,
+} from "./share-capture";
 import {
   createInMemoryAppGroupBackend,
   PENDING_CAPTURES_DIR,
@@ -1567,6 +1571,92 @@ describe("@almetia/mobile typed sync.push outbox helpers", () => {
     });
     expect(auth401.requiresSignIn).toBe(true);
     expect(await appGroup.readFile(PROJECTS_SNAPSHOT_FILE)).toBeNull();
+
+    store.close();
+  });
+
+  test("drains queued App Group shares immediately on an already-active offline cold start and on background-to-active transitions", async () => {
+    const spaceId = "11111111-1111-4111-8111-111111111111";
+    const userId = "user-cold-start-drain";
+    const coldCaptureId = "44444444-4444-4444-8444-444444444451";
+    const resumeCaptureId = "44444444-4444-4444-8444-444444444452";
+
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceOwner(spaceId, userId);
+    resetMobileSpaceVerificationState();
+
+    const appGroup = createInMemoryAppGroupBackend();
+    await writePendingCaptureAtomic(appGroup, {
+      version: 1,
+      captureId: coldCaptureId,
+      spaceId,
+      kind: "url",
+      url: "https://example.com/cold-start-offline-share",
+      createdAt: "2026-12-01T10:10:00.000Z",
+    });
+
+    let emitAppState: (nextState: string) => void = () => {};
+    let drainCalls = 0;
+    const drainPromises: Promise<unknown>[] = [];
+
+    const stop = startForegroundShareDrainBootstrap({
+      initialState: "active",
+      subscribeAppState: (listener) => {
+        emitAppState = listener;
+        return () => {
+          emitAppState = () => {};
+        };
+      },
+      drain: () => {
+        drainCalls += 1;
+        const p = drainForegroundSharedCaptures({
+          sessionUserId: userId,
+          getStore: () => store,
+          appGroupBackend: appGroup,
+          syncActiveSpace: async () => {
+            throw new Error("Offline cold start");
+          },
+        });
+        drainPromises.push(p);
+        return p;
+      },
+    });
+
+    await Promise.all(drainPromises);
+    expect(drainCalls).toBe(1);
+    expect(store.getOutboxItem(coldCaptureId)?.kind).toBe("capture.create");
+    expect(await appGroup.listFiles(PENDING_CAPTURES_DIR)).toEqual([]);
+
+    await writePendingCaptureAtomic(appGroup, {
+      version: 1,
+      captureId: resumeCaptureId,
+      spaceId,
+      kind: "url",
+      url: "https://example.com/resume-offline-share",
+      createdAt: "2026-12-01T10:11:00.000Z",
+    });
+
+    emitAppState("background");
+    emitAppState("active");
+    await Promise.all(drainPromises);
+    expect(drainCalls).toBe(2);
+    expect(store.getOutboxItem(resumeCaptureId)?.kind).toBe("capture.create");
+    expect(await appGroup.listFiles(PENDING_CAPTURES_DIR)).toEqual([]);
+
+    stop();
+
+    let bgDrainCalls = 0;
+    const stopBg = startForegroundShareDrainBootstrap({
+      initialState: "background",
+      subscribeAppState: () => () => {},
+      drain: async () => {
+        bgDrainCalls += 1;
+      },
+    });
+    expect(bgDrainCalls).toBe(0);
+    stopBg();
 
     store.close();
   });

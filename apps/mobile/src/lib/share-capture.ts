@@ -350,3 +350,32 @@ export async function drainForegroundSharedCaptures(params: {
     return { mode: "drained_offline", result };
   }
 }
+
+export interface ForegroundShareDrainBootstrapOptions {
+  readonly initialState: string | null | undefined;
+  readonly subscribeAppState: (
+    listener: (nextState: string) => void,
+  ) => () => void;
+  readonly drain: () => Promise<unknown>;
+}
+
+export function startForegroundShareDrainBootstrap(
+  options: ForegroundShareDrainBootstrapOptions,
+): () => void {
+  let previousState = options.initialState;
+  const runDrain = () => {
+    void options.drain().catch(() => undefined);
+  };
+
+  if (previousState === "active") {
+    runDrain();
+  }
+
+  return options.subscribeAppState((nextState) => {
+    const prev = previousState;
+    previousState = nextState;
+    if (prev !== "active" && nextState === "active") {
+      runDrain();
+    }
+  });
+}
