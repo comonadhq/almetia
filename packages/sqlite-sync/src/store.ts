@@ -148,6 +148,13 @@ const OutboxAttemptRowSchema = z.object({
   attempt_count: z.number().int().nonnegative(),
 });
 
+const OutboxRetryRowSchema = z.object({
+  status: OutboxStatusSchema,
+  payload_json: z.string(),
+});
+
+const OutboxPayloadRecordSchema = z.record(z.string(), z.unknown());
+
 const MetaRowSchema = z.object({ value: z.string() });
 const CountRowSchema = z.object({ count: z.number() });
 const TableInfoRowSchema = z.object({
@@ -1676,14 +1683,57 @@ export function createLocalSpaceStore(driver: SqliteDriver): LocalSpaceStore {
       );
     },
     retry(id) {
-      driver.run(
-        `update sync_outbox
-         set status = 'queued',
-             error_reason = null,
-             next_attempt_at = null
-         where id = ?`,
-        [id],
-      );
+      if (isOutboxInFlight(id)) {
+        return;
+      }
+      driver.transaction(() => {
+        const rows = driver.all(
+          "select status, payload_json from sync_outbox where id = ? limit 1",
+          [id],
+        );
+        const first = rows[0];
+        if (first === undefined) return;
+        const parsed = OutboxRetryRowSchema.parse(first);
+        if (parsed.status === "failed") {
+          const nextClientOpId = createClientOpId();
+          let nextPayloadJson = parsed.payload_json;
+          try {
+            const rawPayload: unknown = JSON.parse(parsed.payload_json);
+            const recordResult =
+              OutboxPayloadRecordSchema.safeParse(rawPayload);
+            if (
+              recordResult.success &&
+              typeof recordResult.data.clientOpId === "string"
+            ) {
+              nextPayloadJson = JSON.stringify({
+                ...recordResult.data,
+                clientOpId: nextClientOpId,
+              });
+            }
+          } catch {
+            nextPayloadJson = parsed.payload_json;
+          }
+          driver.run(
+            `update sync_outbox
+             set status = 'queued',
+                 client_op_id = ?,
+                 payload_json = ?,
+                 error_reason = null,
+                 next_attempt_at = null
+             where id = ?`,
+            [nextClientOpId, nextPayloadJson, id],
+          );
+          return;
+        }
+        driver.run(
+          `update sync_outbox
+           set status = 'queued',
+               error_reason = null,
+               next_attempt_at = null
+           where id = ?`,
+          [id],
+        );
+      });
     },
     discard(id) {
       driver.run("delete from sync_outbox where id = ?", [id]);

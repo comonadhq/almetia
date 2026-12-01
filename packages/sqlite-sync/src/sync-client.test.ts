@@ -739,4 +739,106 @@ describe("@almetia/sqlite-sync B11 sync.push batching and capture_events pull", 
 
     store.close();
   });
+
+  test("rotates clientOpId when explicitly retrying a failed terminal op while preserving clientOpId for uncertain network retries", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceId(SPACE_ID);
+
+    store.enqueueSyncOp(
+      {
+        clientOpId: "op-dup-project",
+        kind: "project.create",
+        name: "Duplicate Name Project",
+      },
+      { spaceId: SPACE_ID, createdAtIso: "2026-11-30T15:00:00.000Z" },
+    );
+
+    const seenOpIds: string[] = [];
+    const firstRetry = await flushOutbox({
+      store,
+      spaceId: SPACE_ID,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-1",
+      nowIso: "2026-11-30T15:01:00.000Z",
+      fetchFn: async (_url, init) => {
+        const parsed = SyncPushInputSchema.parse(
+          JSON.parse(typeof init?.body === "string" ? init.body : "{}"),
+        );
+        for (const op of parsed.ops) seenOpIds.push(op.clientOpId);
+        return new Response(JSON.stringify({ message: "Unavailable" }), {
+          status: 503,
+        });
+      },
+    });
+    expect(firstRetry.queuedCount).toBe(1);
+    expect(seenOpIds).toEqual(["op-dup-project"]);
+
+    const conflictFlush = await flushOutbox({
+      store,
+      spaceId: SPACE_ID,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-1",
+      nowIso: "2026-11-30T15:05:00.000Z",
+      fetchFn: async (_url, init) => {
+        const parsed = SyncPushInputSchema.parse(
+          JSON.parse(typeof init?.body === "string" ? init.body : "{}"),
+        );
+        for (const op of parsed.ops) seenOpIds.push(op.clientOpId);
+        return new Response(
+          JSON.stringify({
+            results: parsed.ops.map((op) => ({
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "conflict",
+              replayed: false,
+              reason: "duplicate_name",
+              message: "Project name already exists",
+            })),
+          }),
+          { status: 200 },
+        );
+      },
+    });
+    expect(conflictFlush.failedCount).toBe(1);
+    expect(seenOpIds).toEqual(["op-dup-project", "op-dup-project"]);
+
+    store.retry("op-dup-project");
+    const retriedRow = store.getOutboxItem("op-dup-project");
+    expect(retriedRow?.status).toBe("queued");
+    expect(retriedRow?.client_op_id).toBeTruthy();
+    expect(retriedRow?.client_op_id).not.toBe("op-dup-project");
+
+    const recoveredFlush = await flushOutbox({
+      store,
+      spaceId: SPACE_ID,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-1",
+      nowIso: "2026-11-30T15:06:00.000Z",
+      fetchFn: async (_url, init) => {
+        const parsed = SyncPushInputSchema.parse(
+          JSON.parse(typeof init?.body === "string" ? init.body : "{}"),
+        );
+        for (const op of parsed.ops) seenOpIds.push(op.clientOpId);
+        return new Response(
+          JSON.stringify({
+            results: parsed.ops.map((op) => ({
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "applied",
+              replayed: false,
+            })),
+          }),
+          { status: 200 },
+        );
+      },
+    });
+    expect(recoveredFlush.flushedCount).toBe(1);
+    expect(seenOpIds).toHaveLength(3);
+    expect(seenOpIds[2]).toBe(retriedRow?.client_op_id ?? undefined);
+    expect(seenOpIds[2]).not.toBe("op-dup-project");
+
+    store.close();
+  });
 });

@@ -1159,6 +1159,72 @@ describe("pilot-m3 B11 sync.push and capture_events pull end-to-end journey", ()
       .find((doc) => doc.id === seeded.docId);
     expect(localDoc?.reading_progress).toBeCloseTo(0.72, 2);
 
+    const dupProjectName = `Recoverable Duplicate ${uniq}`;
+    const blockerResp = await apiFetch("http://api.local/v1/projects", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwtA}`,
+      },
+      body: JSON.stringify({ name: dupProjectName }),
+    });
+    expect(blockerResp.status).toBe(200);
+    const blockerProject = z
+      .object({ project: z.object({ id: z.uuid() }) })
+      .parse(await blockerResp.json()).project;
+
+    const retryDupOpId = `dup-proj-retry-${uniq}`;
+    queueOfflineProjectCreate(store, {
+      id: retryDupOpId,
+      name: dupProjectName,
+      spaceId: spaceAId,
+    });
+    const dupFlush = await flushSqliteOutbox({
+      store,
+      spaceId: spaceAId,
+      apiBaseUrl: "http://api.local",
+      authToken: jwtA,
+      nowIso,
+      fetchFn: apiFetch,
+    });
+    expect(dupFlush.failedCount).toBe(1);
+    expect(store.getOutboxItem(retryDupOpId)?.status).toBe("failed");
+
+    const deleteBlockerResp = await apiFetch("http://api.local/v1/sync/push", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwtA}`,
+      },
+      body: JSON.stringify({
+        ops: [
+          {
+            clientOpId: `del-blocker-${uniq}`,
+            kind: "project.delete",
+            id: blockerProject.id,
+          },
+        ],
+      }),
+    });
+    expect(deleteBlockerResp.status).toBe(200);
+
+    store.retry(retryDupOpId);
+    const recoveredDupFlush = await flushSqliteOutbox({
+      store,
+      spaceId: spaceAId,
+      apiBaseUrl: "http://api.local",
+      authToken: jwtA,
+      nowIso,
+      fetchFn: apiFetch,
+    });
+    expect(recoveredDupFlush).toEqual({
+      flushedCount: 1,
+      failedCount: 0,
+      queuedCount: 0,
+      requiresSignIn: false,
+    });
+    expect(store.getOutboxItem(retryDupOpId)).toBeNull();
+
     const abortOpId = `abort-op-${uniq}`;
     queueOfflineProjectCreate(store, {
       id: abortOpId,
