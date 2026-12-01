@@ -1,0 +1,122 @@
+import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { z } from "zod";
+import {
+  buildTurboFilterArgs,
+  DB_TEST_PACKAGES,
+  discoverTestableWorkspacePackages,
+  partitionWorkspaceTestPackages,
+} from "./ci-workflow";
+
+const CHECK_WORKFLOW_PATH = resolve(
+  import.meta.dir,
+  "../.github/workflows/check.yml",
+);
+
+const StepSchema = z.object({
+  name: z.string().optional(),
+  if: z.string().optional(),
+  run: z.string().optional(),
+  uses: z.string().optional(),
+  "continue-on-error": z.boolean().optional(),
+});
+
+const JobSchema = z.object({
+  needs: z.union([z.string(), z.array(z.string())]).optional(),
+  if: z.string().optional(),
+  steps: z.array(StepSchema),
+});
+
+const CheckWorkflowSchema = z.object({
+  concurrency: z.object({
+    group: z.string(),
+    "cancel-in-progress": z.union([z.string(), z.boolean()]),
+  }),
+  jobs: z.record(z.string(), JobSchema),
+});
+
+function normalizeNeeds(
+  needs: string | readonly string[] | undefined,
+): readonly string[] {
+  if (needs === undefined) return [];
+  return typeof needs === "string" ? [needs] : needs;
+}
+
+describe("tooling/ci-workflow", () => {
+  test("[control:ci-suite-partition] partitions every testable workspace package cleanly between unit and db jobs", () => {
+    const all = discoverTestableWorkspacePackages();
+    const partition = partitionWorkspaceTestPackages(all);
+
+    expect(all.length).toBeGreaterThanOrEqual(21);
+    expect(partition.db).toEqual([...DB_TEST_PACKAGES].sort());
+    expect(partition.unit.length + partition.db.length).toBe(all.length);
+
+    const combined = [...partition.unit, ...partition.db].sort();
+    expect(combined).toEqual([...all]);
+
+    const overlap = partition.unit.filter((pkg) => partition.db.includes(pkg));
+    expect(overlap).toEqual([]);
+    expect(buildTurboFilterArgs(["@almetia/api", "@almetia/db"])).toEqual([
+      "--filter=@almetia/api",
+      "--filter=@almetia/db",
+    ]);
+  });
+
+  test("[control:ci-parallel-contract] check workflow preserves required names, protects main and merge_group from cancellation, and runs independent checks in parallel", () => {
+    const raw = readFileSync(CHECK_WORKFLOW_PATH, "utf8");
+    const parsed = CheckWorkflowSchema.parse(Bun.YAML.parse(raw));
+
+    const cancelExpr = String(parsed.concurrency["cancel-in-progress"]);
+    expect(cancelExpr).toContain("refs/heads/main");
+    expect(cancelExpr).toContain("merge_group");
+    expect(parsed.concurrency.group).toContain("merge_group");
+
+    for (const requiredJob of ["static", "test", "build", "proof", "check"]) {
+      expect(parsed.jobs[requiredJob]).toBeDefined();
+    }
+
+    const parallelJobs = [
+      "static",
+      "typecheck",
+      "test-unit",
+      "test",
+      "test-ui",
+      "build",
+      "proof",
+    ] as const;
+
+    for (const jobName of parallelJobs) {
+      const job = parsed.jobs[jobName];
+      expect(job).toBeDefined();
+      expect(normalizeNeeds(job?.needs)).toEqual([]);
+      for (const step of job?.steps ?? []) {
+        expect(step["continue-on-error"]).not.toBe(true);
+      }
+    }
+
+    const staticCheckSteps = (parsed.jobs.static?.steps ?? []).filter((step) =>
+      [
+        "Lint",
+        "React Doctor",
+        "Format check",
+        "Boundaries check",
+        "Schema drift",
+      ].includes(step.name ?? ""),
+    );
+    expect(staticCheckSteps.length).toBe(5);
+    for (const step of staticCheckSteps) {
+      expect(step.if ?? "").toContain("!cancelled()");
+    }
+
+    const rollupNeeds = normalizeNeeds(parsed.jobs.check?.needs);
+    for (const jobName of parallelJobs) {
+      expect(rollupNeeds).toContain(jobName);
+    }
+
+    const proofSteps = parsed.jobs.proof?.steps ?? [];
+    expect(proofSteps.some((step) => step.run?.includes("bun install"))).toBe(
+      false,
+    );
+  });
+});

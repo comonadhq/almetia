@@ -676,23 +676,22 @@ async function signInPortal(page: Page, email: string): Promise<void> {
   await page.waitForURL((url) => url.pathname === "/", { timeout: 15_000 });
 }
 
-test.describe("Almetia UI axe smoke", () => {
-  let seeded: SeededSession | null = null;
-
-  test.beforeAll(async () => {
-    seeded = await createSeededUser();
-  });
-
-  test.afterAll(async () => {
-    if (seeded !== null) {
-      await deleteSeededUser(seeded.userId);
+const smokeTest = test.extend<{ seeded: SeededSession }>({
+  seeded: async ({ browser: _browser }, use) => {
+    const session = await createSeededUser();
+    try {
+      await use(session);
+    } finally {
+      await deleteSeededUser(session.userId);
     }
-  });
+  },
+});
 
-  test("negative control page fails axe serious violation check", async ({
-    page,
-  }) => {
-    await page.setContent(`<!doctype html>
+smokeTest.describe("Almetia UI axe smoke", () => {
+  smokeTest(
+    "negative control page fails axe serious violation check",
+    async ({ page }) => {
+      await page.setContent(`<!doctype html>
       <html lang="en">
         <head><title>Broken Control Page</title></head>
         <body style="background:hsl(0 0% 100%);color:hsl(0 0% 96%);">
@@ -702,524 +701,554 @@ test.describe("Almetia UI axe smoke", () => {
           </main>
         </body>
       </html>`);
-    const violations = await runSeriousAxeCheck(page);
-    expect(violations.length).toBeGreaterThan(0);
-  });
+      const violations = await runSeriousAxeCheck(page);
+      expect(violations.length).toBeGreaterThan(0);
+    },
+  );
 
-  test("seeded user visits all M2 portal routes in light and dark with zero serious axe issues and zero /v1 calls [control:ui-smoke]", async ({
-    page,
-  }) => {
-    expect(seeded).not.toBeNull();
-    if (seeded === null) {
-      return;
-    }
-
-    const screenshotDir = process.env.ALMETIA_UI_SCREENSHOT_DIR;
-    await smokeRoutes(["/login"], {
-      page,
-      screenshotDir,
-      checkSidewaysScroll: true,
-    });
-
-    await signInPortal(page, seeded.email);
-
-    const portalRoutes = [
-      "/",
-      "/inbox",
-      "/library",
-      "/highlights",
-      "/notes",
-      `/notes/${seeded.noteId}`,
-      "/projects",
-      `/projects/${seeded.projectId}`,
-      `/documents/${seeded.documentId}`,
-      "/recall",
-      "/brain",
-      "/import",
-      "/settings",
-    ] as const;
-
-    const trpcRequests: string[] = [];
-    const v1Requests: string[] = [];
-    page.on("request", (req) => {
-      const pathname = new URL(req.url()).pathname;
-      if (pathname.startsWith("/trpc/")) trpcRequests.push(pathname);
-      if (pathname.startsWith("/v1/")) v1Requests.push(pathname);
-    });
-
-    await smokeRoutes(portalRoutes, {
-      page,
-      screenshotDir,
-      checkSidewaysScroll: true,
-    });
-
-    expect(trpcRequests.length).toBeGreaterThan(0);
-    expect(v1Requests).toEqual([]);
-  });
-
-  test("seeded user completes M2 portal interactions with zero /v1 calls", async ({
-    page,
-  }) => {
-    expect(seeded).not.toBeNull();
-    if (seeded === null) {
-      return;
-    }
-
-    const trpcRequests: string[] = [];
-    const v1Requests: string[] = [];
-    page.on("request", (req) => {
-      const pathname = new URL(req.url()).pathname;
-      if (pathname.startsWith("/trpc/")) trpcRequests.push(pathname);
-      if (pathname.startsWith("/v1/")) v1Requests.push(pathname);
-    });
-
-    await signInPortal(page, seeded.email);
-
-    await page.setViewportSize({ width: 375, height: 812 });
-    await page.goto("/", { waitUntil: "networkidle" });
-    await expect(page.getByRole("heading", { name: "Today" })).toBeVisible();
-    const navTrigger = page.getByRole("button", { name: "Open navigation" });
-    await expect(navTrigger).toBeVisible();
-    await navTrigger.click();
-    const drawer = page.getByRole("dialog", { name: "Almetia" });
-    await expect(drawer).toBeVisible();
-    for (const navLabel of [
-      "Today",
-      "Inbox",
-      "Library",
-      "Highlights",
-      "Projects",
-    ]) {
-      await expect(drawer.getByRole("link", { name: navLabel })).toBeVisible();
-    }
-    await page.keyboard.press("Escape");
-    await expect(drawer).toBeHidden();
-
-    const mobilePaletteTrigger = page.getByRole("button", {
-      name: "Open command palette",
-    });
-    await mobilePaletteTrigger.click();
-    const mobilePalette = page.getByRole("dialog", { name: "Command palette" });
-    await expect(mobilePalette).toBeVisible();
-    const mobilePaletteBox = await mobilePalette.boundingBox();
-    expect(mobilePaletteBox).not.toBeNull();
-    if (mobilePaletteBox !== null) {
-      const centerX = mobilePaletteBox.x + mobilePaletteBox.width / 2;
-      expect(Math.abs(centerX - 375 / 2)).toBeLessThanOrEqual(2);
-      expect(mobilePaletteBox.x).toBeGreaterThanOrEqual(0);
-      expect(mobilePaletteBox.x + mobilePaletteBox.width).toBeLessThanOrEqual(
-        375,
-      );
-    }
-    await page.keyboard.press("Escape");
-    await expect(mobilePalette).toBeHidden();
-
-    await page.goto("/inbox", { waitUntil: "networkidle" });
-    const laterButton = page.getByRole("button", { name: "Later" }).first();
-    await expect(laterButton).toBeVisible();
-    await laterButton.click();
-    const toastNotice = page.locator("[data-slot='toast']").first();
-    await expect(toastNotice).toBeVisible();
-    await expect(toastNotice).toContainText("Document updated.");
-    const toastBox = await toastNotice.boundingBox();
-    expect(toastBox).not.toBeNull();
-    if (toastBox !== null) {
-      expect(toastBox.x).toBeGreaterThanOrEqual(0);
-      expect(toastBox.x + toastBox.width).toBeLessThanOrEqual(375);
-    }
-    const toastOverflow = await page.evaluate(
-      () =>
-        document.documentElement.scrollWidth -
-        document.documentElement.clientWidth,
-    );
-    expect(toastOverflow).toBeLessThanOrEqual(1);
-
-    await page.setViewportSize({ width: 1440, height: 900 });
-    await page.keyboard.press("ControlOrMeta+k");
-    const palette = page.getByRole("dialog", { name: "Command palette" });
-    await expect(palette).toBeVisible();
-    const desktopPaletteBox = await palette.boundingBox();
-    expect(desktopPaletteBox).not.toBeNull();
-    if (desktopPaletteBox !== null) {
-      const centerX = desktopPaletteBox.x + desktopPaletteBox.width / 2;
-      expect(Math.abs(centerX - 1440 / 2)).toBeLessThanOrEqual(2);
-    }
-    for (const target of [
-      "Today",
-      "Inbox",
-      "Library",
-      "Highlights",
-      "Projects",
-      "Review",
-      "Search",
-      "Import",
-      "Settings",
-    ]) {
-      await expect(palette.getByText(target, { exact: true })).toBeVisible();
-    }
-    await page.keyboard.press("Escape");
-    await expect(palette).toBeHidden();
-
-    await page.route("**/trpc/projects.list*", async (route) => {
-      await route.fulfill({
-        status: 500,
-        contentType: "application/json",
-        body: JSON.stringify({ message: "Simulated Projects outage" }),
+  smokeTest(
+    "seeded user visits core reading and notes M2 portal routes in light and dark with zero serious axe issues and zero /v1 calls [control:ui-smoke]",
+    async ({ page, seeded }) => {
+      const screenshotDir = process.env.ALMETIA_UI_SCREENSHOT_DIR;
+      await smokeRoutes(["/login"], {
+        page,
+        screenshotDir,
+        checkSidewaysScroll: true,
       });
-    });
-    await page.goto("/", { waitUntil: "networkidle" });
-    await expect(
-      page.getByRole("heading", { name: "Due for Review" }),
-    ).toBeVisible();
-    await expect(
-      page.getByRole("heading", { name: "Recent Highlights" }),
-    ).toBeVisible();
-    await expect(page.getByText("Could not load Projects")).toBeVisible();
-    await page.unroute("**/trpc/projects.list*");
-    await page.getByRole("button", { name: "Retry Projects" }).click();
-    await expect(page.getByText("Commonplace Craft")).toBeVisible();
 
-    await page.goto("/highlights", { waitUntil: "networkidle" });
-    const passageField = page.getByLabel("Passage text");
-    const noteField = page.getByLabel("Reflection note");
-    await passageField.fill(
-      "A commonplace book turns fleeting passages into durable synthesis.",
-    );
-    await noteField.fill("Conflicting draft reflection");
-    await page
-      .getByRole("button", { name: "Save Standalone Highlight" })
-      .click();
-    const conflictAlert = page.getByRole("alert").first();
-    await expect(conflictAlert).toBeVisible();
-    await expect(passageField).toHaveValue(
-      "A commonplace book turns fleeting passages into durable synthesis.",
-    );
-    await expect(noteField).toHaveValue("Conflicting draft reflection");
-    const editLink = page.getByRole("link", {
-      name: "Edit existing Highlight",
-    });
-    await expect(editLink).toBeVisible();
-    await editLink.click();
-    const editDialog = page.getByRole("dialog", {
-      name: "Edit Standalone Highlight",
-    });
-    await expect(editDialog).toBeVisible();
-    await page.keyboard.press("Escape");
-    await expect(editDialog).toBeHidden();
+      await signInPortal(page, seeded.email);
 
-    await page.goto(`/documents/${seeded.documentId}`, {
-      waitUntil: "networkidle",
-    });
-    const backToInbox = page.getByRole("link", { name: "Back to Inbox" });
-    await expect(backToInbox).toHaveAttribute("href", "/inbox");
-    await expect(
-      page.getByRole("link", { name: "Commonplace Craft" }),
-    ).toBeVisible();
+      const coreRoutes = [
+        "/",
+        "/inbox",
+        "/library",
+        "/highlights",
+        "/notes",
+        `/notes/${seeded.noteId}`,
+      ] as const;
 
-    await page.goto(`/projects/${seeded.projectId}`, {
-      waitUntil: "networkidle",
-    });
-    await expect(page.getByText("Explicit", { exact: true })).toBeVisible();
-    await expect(
-      page.getByText("Inherited from Document", { exact: true }).first(),
-    ).toBeVisible();
+      const trpcRequests: string[] = [];
+      const v1Requests: string[] = [];
+      page.on("request", (req) => {
+        const pathname = new URL(req.url()).pathname;
+        if (pathname.startsWith("/trpc/")) trpcRequests.push(pathname);
+        if (pathname.startsWith("/v1/")) v1Requests.push(pathname);
+      });
 
-    await page.goto("/projects/99999999-9999-4999-8999-999999999999", {
-      waitUntil: "networkidle",
-    });
-    await expect(page.getByText("Project not found")).toBeVisible();
-    await expect(
-      page.getByRole("link", { name: "Return to Projects" }),
-    ).toHaveAttribute("href", "/projects");
+      await smokeRoutes(coreRoutes, {
+        page,
+        screenshotDir,
+        checkSidewaysScroll: true,
+      });
 
-    await page.goto("/brain", { waitUntil: "networkidle" });
-    await page.getByLabel("Search query").fill("Commonplace");
-    await page.getByRole("button", { name: "Search" }).click();
-    await expect(
-      page.getByText(
-        "A commonplace book turns fleeting passages into durable synthesis.",
-      ),
-    ).toBeVisible();
+      expect(trpcRequests.length).toBeGreaterThan(0);
+      expect(v1Requests).toEqual([]);
+    },
+  );
 
-    await page.goto("/import", { waitUntil: "networkidle" });
-    await page.getByRole("tab", { name: "Newsletter" }).click();
-    const rotateTrigger = page.getByRole("button", { name: "Rotate address" });
-    await expect(rotateTrigger).toBeEnabled();
-    await rotateTrigger.click();
-    const alertDialog = page.getByRole("alertdialog", {
-      name: "Rotate inbox address?",
-    });
-    await expect(alertDialog).toBeVisible();
-    const alertDesktopBox = await alertDialog.boundingBox();
-    expect(alertDesktopBox).not.toBeNull();
-    if (alertDesktopBox !== null) {
-      const centerX = alertDesktopBox.x + alertDesktopBox.width / 2;
-      expect(Math.abs(centerX - 1440 / 2)).toBeLessThanOrEqual(2);
-    }
-    await page.setViewportSize({ width: 375, height: 812 });
-    const alertMobileBox = await alertDialog.boundingBox();
-    expect(alertMobileBox).not.toBeNull();
-    if (alertMobileBox !== null) {
-      const centerX = alertMobileBox.x + alertMobileBox.width / 2;
-      expect(Math.abs(centerX - 375 / 2)).toBeLessThanOrEqual(2);
-      expect(alertMobileBox.x).toBeGreaterThanOrEqual(0);
-      expect(alertMobileBox.x + alertMobileBox.width).toBeLessThanOrEqual(375);
-    }
-    await page.keyboard.press("Escape");
-    await expect(alertDialog).toBeHidden();
+  smokeTest(
+    "seeded user visits project, reader, recall, brain, import, and settings M2 portal routes in light and dark with zero serious axe issues and zero /v1 calls",
+    async ({ page, seeded }) => {
+      const screenshotDir = process.env.ALMETIA_UI_SCREENSHOT_DIR;
+      await signInPortal(page, seeded.email);
 
-    expect(trpcRequests.length).toBeGreaterThan(0);
-    expect(v1Requests).toEqual([]);
-  });
+      const secondaryRoutes = [
+        "/projects",
+        `/projects/${seeded.projectId}`,
+        `/documents/${seeded.documentId}`,
+        "/recall",
+        "/brain",
+        "/import",
+        "/settings",
+      ] as const;
 
-  test("seeded user uses Web Reader preferences, Find bar, selection-to-Highlight popover, and re-anchor badges with 0 axe errors and 0 /v1 calls [criterion:B09-AXE-1] [control:b09-ui-smoke]", async ({
-    page,
-  }) => {
-    expect(seeded).not.toBeNull();
-    if (seeded === null) {
-      return;
-    }
+      const trpcRequests: string[] = [];
+      const v1Requests: string[] = [];
+      page.on("request", (req) => {
+        const pathname = new URL(req.url()).pathname;
+        if (pathname.startsWith("/trpc/")) trpcRequests.push(pathname);
+        if (pathname.startsWith("/v1/")) v1Requests.push(pathname);
+      });
 
-    const screenshotDir = process.env.ALMETIA_UI_SCREENSHOT_DIR;
-    if (screenshotDir !== undefined) {
-      mkdirSync(screenshotDir, { recursive: true });
-    }
+      await smokeRoutes(secondaryRoutes, {
+        page,
+        screenshotDir,
+        checkSidewaysScroll: true,
+      });
 
-    const trpcRequests: string[] = [];
-    const v1Requests: string[] = [];
-    page.on("request", (req) => {
-      const pathname = new URL(req.url()).pathname;
-      if (pathname.startsWith("/trpc/")) trpcRequests.push(pathname);
-      if (pathname.startsWith("/v1/")) v1Requests.push(pathname);
-    });
+      expect(trpcRequests.length).toBeGreaterThan(0);
+      expect(v1Requests).toEqual([]);
+    },
+  );
 
-    await signInPortal(page, seeded.email);
+  smokeTest(
+    "seeded user completes M2 portal interactions with zero /v1 calls",
+    async ({ page, seeded }) => {
+      const trpcRequests: string[] = [];
+      const v1Requests: string[] = [];
+      page.on("request", (req) => {
+        const pathname = new URL(req.url()).pathname;
+        if (pathname.startsWith("/trpc/")) trpcRequests.push(pathname);
+        if (pathname.startsWith("/v1/")) v1Requests.push(pathname);
+      });
 
-    await page.setViewportSize({ width: 1440, height: 900 });
-    await page.goto(`/documents/${seeded.documentId}`, {
-      waitUntil: "networkidle",
-    });
+      await signInPortal(page, seeded.email);
 
-    await expect(page.getByText("Re-anchored", { exact: true })).toBeVisible();
-    await expect(page.getByText("Unanchored", { exact: true })).toBeVisible();
-
-    const leftBorderWidth = await page.evaluate(() => {
-      const quote = document.querySelector("aside blockquote");
-      if (quote === null) return "missing";
-      return window.getComputedStyle(quote).borderLeftWidth;
-    });
-    expect(leftBorderWidth).toBe("0px");
-
-    await page.getByRole("button", { name: "Reading appearance" }).click();
-    await expect(
-      page.getByRole("heading", { name: "Reading appearance" }),
-    ).toBeVisible();
-    await page.getByRole("button", { name: "Sans" }).click();
-    for (const theme of ["light", "dark"] as const) {
-      await applyTheme(page, theme);
-      if (screenshotDir !== undefined) {
-        await page.screenshot({
-          path: join(screenshotDir, `b09-reader-prefs-${theme}-1440.png`),
-          fullPage: true,
-        });
+      await page.setViewportSize({ width: 375, height: 812 });
+      await page.goto("/", { waitUntil: "networkidle" });
+      await expect(page.getByRole("heading", { name: "Today" })).toBeVisible();
+      const navTrigger = page.getByRole("button", { name: "Open navigation" });
+      await expect(navTrigger).toBeVisible();
+      await navTrigger.click();
+      const drawer = page.getByRole("dialog", { name: "Almetia" });
+      await expect(drawer).toBeVisible();
+      for (const navLabel of [
+        "Today",
+        "Inbox",
+        "Library",
+        "Highlights",
+        "Projects",
+      ]) {
+        await expect(
+          drawer.getByRole("link", { name: navLabel }),
+        ).toBeVisible();
       }
-      expect(await runSeriousAxeCheck(page)).toEqual([]);
-    }
-    await applyTheme(page, "light");
-    await page.keyboard.press("Escape");
+      await page.keyboard.press("Escape");
+      await expect(drawer).toBeHidden();
 
-    await page.reload({ waitUntil: "networkidle" });
-    const persistedFont = await page.evaluate(() =>
-      window.localStorage.getItem("almetia-reader-font"),
-    );
-    expect(persistedFont).toBe("sans");
+      const mobilePaletteTrigger = page.getByRole("button", {
+        name: "Open command palette",
+      });
+      await mobilePaletteTrigger.click();
+      const mobilePalette = page.getByRole("dialog", {
+        name: "Command palette",
+      });
+      await expect(mobilePalette).toBeVisible();
+      const mobilePaletteBox = await mobilePalette.boundingBox();
+      expect(mobilePaletteBox).not.toBeNull();
+      if (mobilePaletteBox !== null) {
+        const centerX = mobilePaletteBox.x + mobilePaletteBox.width / 2;
+        expect(Math.abs(centerX - 375 / 2)).toBeLessThanOrEqual(2);
+        expect(mobilePaletteBox.x).toBeGreaterThanOrEqual(0);
+        expect(mobilePaletteBox.x + mobilePaletteBox.width).toBeLessThanOrEqual(
+          375,
+        );
+      }
+      await page.keyboard.press("Escape");
+      await expect(mobilePalette).toBeHidden();
 
-    await page.getByRole("button", { name: "Find in Document" }).click();
-    const findInput = page.getByRole("textbox", {
-      name: "Search passage text",
-    });
-    await findInput.fill("memory");
-    await expect(page.getByText("1 / 4")).toBeVisible();
-    await page.getByRole("button", { name: "Next match" }).click();
-    await expect(page.getByText("2 / 4")).toBeVisible();
-
-    await page.evaluate(() => {
-      const block = document.querySelector(
-        '[data-slot="reader-prose"] [data-reader-block-id="block-4"]',
+      await page.goto("/inbox", { waitUntil: "networkidle" });
+      const laterButton = page.getByRole("button", { name: "Later" }).first();
+      await expect(laterButton).toBeVisible();
+      await laterButton.click();
+      const toastNotice = page.locator("[data-slot='toast']").first();
+      await expect(toastNotice).toBeVisible();
+      await expect(toastNotice).toContainText("Document updated.");
+      const toastBox = await toastNotice.boundingBox();
+      expect(toastBox).not.toBeNull();
+      if (toastBox !== null) {
+        expect(toastBox.x).toBeGreaterThanOrEqual(0);
+        expect(toastBox.x + toastBox.width).toBeLessThanOrEqual(375);
+      }
+      const toastOverflow = await page.evaluate(
+        () =>
+          document.documentElement.scrollWidth -
+          document.documentElement.clientWidth,
       );
-      if (!(block instanceof HTMLElement)) return;
-      const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
-      const firstText = walker.nextNode();
-      if (!(firstText instanceof Text)) return;
-      const range = document.createRange();
-      range.setStart(firstText, 0);
-      range.setEnd(firstText, Math.min(28, firstText.data.length));
-      const sel = window.getSelection();
-      sel?.removeAllRanges();
-      sel?.addRange(range);
-      document.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
-    });
+      expect(toastOverflow).toBeLessThanOrEqual(1);
 
-    const selectionPopover = page.locator(
-      '[data-slot="selection-highlight-popover"]',
-    );
-    await expect(selectionPopover).toBeVisible();
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.keyboard.press("ControlOrMeta+k");
+      const palette = page.getByRole("dialog", { name: "Command palette" });
+      await expect(palette).toBeVisible();
+      const desktopPaletteBox = await palette.boundingBox();
+      expect(desktopPaletteBox).not.toBeNull();
+      if (desktopPaletteBox !== null) {
+        const centerX = desktopPaletteBox.x + desktopPaletteBox.width / 2;
+        expect(Math.abs(centerX - 1440 / 2)).toBeLessThanOrEqual(2);
+      }
+      for (const target of [
+        "Today",
+        "Inbox",
+        "Library",
+        "Highlights",
+        "Projects",
+        "Review",
+        "Search",
+        "Import",
+        "Settings",
+      ]) {
+        await expect(palette.getByText(target, { exact: true })).toBeVisible();
+      }
+      await page.keyboard.press("Escape");
+      await expect(palette).toBeHidden();
 
-    for (const theme of ["light", "dark"] as const) {
-      await applyTheme(page, theme);
-      for (const vp of [
-        { width: 1440, height: 900 },
-        { width: 375, height: 812 },
-      ] as const) {
-        const violations = await applyViewportAndCheck(page, {
-          viewport: vp,
-          screenshotPath:
-            screenshotDir !== undefined
-              ? join(
-                  screenshotDir,
-                  `b09-reader-active-${theme}-${vp.width}.png`,
-                )
-              : undefined,
+      await page.route("**/trpc/projects.list*", async (route) => {
+        await route.fulfill({
+          status: 500,
+          contentType: "application/json",
+          body: JSON.stringify({ message: "Simulated Projects outage" }),
         });
-        expect(violations).toEqual([]);
-        if (vp.width <= 375) {
-          const overflow = await page.evaluate(
-            () =>
-              document.documentElement.scrollWidth -
-              document.documentElement.clientWidth,
-          );
-          expect(overflow).toBeLessThanOrEqual(1);
-          const toolbarOverlap = await page.evaluate(() => {
-            const progress = document.querySelector('[data-slot="progress"]');
-            const toolbar = document.querySelector(
-              '[aria-label="Reader controls"]',
-            );
-            if (progress === null || toolbar === null) return "missing";
-            const pr = progress.getBoundingClientRect();
-            const tr = toolbar.getBoundingClientRect();
-            const verticallyDisjoint =
-              pr.bottom <= tr.top + 1 || tr.bottom <= pr.top + 1;
-            const horizontallyDisjoint = pr.right <= tr.left + 1;
-            return verticallyDisjoint || horizontallyDisjoint
-              ? "ok"
-              : `overlap(progressRight=${pr.right},toolbarLeft=${tr.left})`;
+      });
+      await page.goto("/", { waitUntil: "networkidle" });
+      await expect(
+        page.getByRole("heading", { name: "Due for Review" }),
+      ).toBeVisible();
+      await expect(
+        page.getByRole("heading", { name: "Recent Highlights" }),
+      ).toBeVisible();
+      await expect(page.getByText("Could not load Projects")).toBeVisible();
+      await page.unroute("**/trpc/projects.list*");
+      await page.getByRole("button", { name: "Retry Projects" }).click();
+      await expect(page.getByText("Commonplace Craft")).toBeVisible();
+
+      await page.goto("/highlights", { waitUntil: "networkidle" });
+      const passageField = page.getByLabel("Passage text");
+      const noteField = page.getByLabel("Reflection note");
+      await passageField.fill(
+        "A commonplace book turns fleeting passages into durable synthesis.",
+      );
+      await noteField.fill("Conflicting draft reflection");
+      await page
+        .getByRole("button", { name: "Save Standalone Highlight" })
+        .click();
+      const conflictAlert = page.getByRole("alert").first();
+      await expect(conflictAlert).toBeVisible();
+      await expect(passageField).toHaveValue(
+        "A commonplace book turns fleeting passages into durable synthesis.",
+      );
+      await expect(noteField).toHaveValue("Conflicting draft reflection");
+      const editLink = page.getByRole("link", {
+        name: "Edit existing Highlight",
+      });
+      await expect(editLink).toBeVisible();
+      await editLink.click();
+      const editDialog = page.getByRole("dialog", {
+        name: "Edit Standalone Highlight",
+      });
+      await expect(editDialog).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(editDialog).toBeHidden();
+
+      await page.goto(`/documents/${seeded.documentId}`, {
+        waitUntil: "networkidle",
+      });
+      const backToInbox = page.getByRole("link", { name: "Back to Inbox" });
+      await expect(backToInbox).toHaveAttribute("href", "/inbox");
+      await expect(
+        page.getByRole("link", { name: "Commonplace Craft" }),
+      ).toBeVisible();
+
+      await page.goto(`/projects/${seeded.projectId}`, {
+        waitUntil: "networkidle",
+      });
+      await expect(page.getByText("Explicit", { exact: true })).toBeVisible();
+      await expect(
+        page.getByText("Inherited from Document", { exact: true }).first(),
+      ).toBeVisible();
+
+      await page.goto("/projects/99999999-9999-4999-8999-999999999999", {
+        waitUntil: "networkidle",
+      });
+      await expect(page.getByText("Project not found")).toBeVisible();
+      await expect(
+        page.getByRole("link", { name: "Return to Projects" }),
+      ).toHaveAttribute("href", "/projects");
+
+      await page.goto("/brain", { waitUntil: "networkidle" });
+      await page.getByLabel("Search query").fill("Commonplace");
+      await page.getByRole("button", { name: "Search" }).click();
+      await expect(
+        page.getByText(
+          "A commonplace book turns fleeting passages into durable synthesis.",
+        ),
+      ).toBeVisible();
+
+      await page.goto("/import", { waitUntil: "networkidle" });
+      await page.getByRole("tab", { name: "Newsletter" }).click();
+      const rotateTrigger = page.getByRole("button", {
+        name: "Rotate address",
+      });
+      await expect(rotateTrigger).toBeEnabled();
+      await rotateTrigger.click();
+      const alertDialog = page.getByRole("alertdialog", {
+        name: "Rotate inbox address?",
+      });
+      await expect(alertDialog).toBeVisible();
+      const alertDesktopBox = await alertDialog.boundingBox();
+      expect(alertDesktopBox).not.toBeNull();
+      if (alertDesktopBox !== null) {
+        const centerX = alertDesktopBox.x + alertDesktopBox.width / 2;
+        expect(Math.abs(centerX - 1440 / 2)).toBeLessThanOrEqual(2);
+      }
+      await page.setViewportSize({ width: 375, height: 812 });
+      const alertMobileBox = await alertDialog.boundingBox();
+      expect(alertMobileBox).not.toBeNull();
+      if (alertMobileBox !== null) {
+        const centerX = alertMobileBox.x + alertMobileBox.width / 2;
+        expect(Math.abs(centerX - 375 / 2)).toBeLessThanOrEqual(2);
+        expect(alertMobileBox.x).toBeGreaterThanOrEqual(0);
+        expect(alertMobileBox.x + alertMobileBox.width).toBeLessThanOrEqual(
+          375,
+        );
+      }
+      await page.keyboard.press("Escape");
+      await expect(alertDialog).toBeHidden();
+
+      expect(trpcRequests.length).toBeGreaterThan(0);
+      expect(v1Requests).toEqual([]);
+    },
+  );
+
+  smokeTest(
+    "seeded user uses Web Reader preferences, Find bar, selection-to-Highlight popover, and re-anchor badges with 0 axe errors and 0 /v1 calls [criterion:B09-AXE-1] [control:b09-ui-smoke]",
+    async ({ page, seeded }) => {
+      const screenshotDir = process.env.ALMETIA_UI_SCREENSHOT_DIR;
+      if (screenshotDir !== undefined) {
+        mkdirSync(screenshotDir, { recursive: true });
+      }
+
+      const trpcRequests: string[] = [];
+      const v1Requests: string[] = [];
+      page.on("request", (req) => {
+        const pathname = new URL(req.url()).pathname;
+        if (pathname.startsWith("/trpc/")) trpcRequests.push(pathname);
+        if (pathname.startsWith("/v1/")) v1Requests.push(pathname);
+      });
+
+      await signInPortal(page, seeded.email);
+
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.goto(`/documents/${seeded.documentId}`, {
+        waitUntil: "networkidle",
+      });
+
+      await expect(
+        page.getByText("Re-anchored", { exact: true }),
+      ).toBeVisible();
+      await expect(page.getByText("Unanchored", { exact: true })).toBeVisible();
+
+      const leftBorderWidth = await page.evaluate(() => {
+        const quote = document.querySelector("aside blockquote");
+        if (quote === null) return "missing";
+        return window.getComputedStyle(quote).borderLeftWidth;
+      });
+      expect(leftBorderWidth).toBe("0px");
+
+      await page.getByRole("button", { name: "Reading appearance" }).click();
+      await expect(
+        page.getByRole("heading", { name: "Reading appearance" }),
+      ).toBeVisible();
+      await page.getByRole("button", { name: "Sans" }).click();
+      for (const theme of ["light", "dark"] as const) {
+        await applyTheme(page, theme);
+        if (screenshotDir !== undefined) {
+          await page.screenshot({
+            path: join(screenshotDir, `b09-reader-prefs-${theme}-1440.png`),
+            fullPage: true,
           });
-          expect(toolbarOverlap).toBe("ok");
+        }
+        expect(await runSeriousAxeCheck(page)).toEqual([]);
+      }
+      await applyTheme(page, "light");
+      await page.keyboard.press("Escape");
+
+      await page.reload({ waitUntil: "networkidle" });
+      const persistedFont = await page.evaluate(() =>
+        window.localStorage.getItem("almetia-reader-font"),
+      );
+      expect(persistedFont).toBe("sans");
+
+      await page.getByRole("button", { name: "Find in Document" }).click();
+      const findInput = page.getByRole("textbox", {
+        name: "Search passage text",
+      });
+      await findInput.fill("memory");
+      await expect(page.getByText("1 / 4")).toBeVisible();
+      await page.getByRole("button", { name: "Next match" }).click();
+      await expect(page.getByText("2 / 4")).toBeVisible();
+
+      await page.evaluate(() => {
+        const block = document.querySelector(
+          '[data-slot="reader-prose"] [data-reader-block-id="block-4"]',
+        );
+        if (!(block instanceof HTMLElement)) return;
+        const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
+        const firstText = walker.nextNode();
+        if (!(firstText instanceof Text)) return;
+        const range = document.createRange();
+        range.setStart(firstText, 0);
+        range.setEnd(firstText, Math.min(28, firstText.data.length));
+        const sel = window.getSelection();
+        sel?.removeAllRanges();
+        sel?.addRange(range);
+        document.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+      });
+
+      const selectionPopover = page.locator(
+        '[data-slot="selection-highlight-popover"]',
+      );
+      await expect(selectionPopover).toBeVisible();
+
+      for (const theme of ["light", "dark"] as const) {
+        await applyTheme(page, theme);
+        for (const vp of [
+          { width: 1440, height: 900 },
+          { width: 375, height: 812 },
+        ] as const) {
+          const violations = await applyViewportAndCheck(page, {
+            viewport: vp,
+            screenshotPath:
+              screenshotDir !== undefined
+                ? join(
+                    screenshotDir,
+                    `b09-reader-active-${theme}-${vp.width}.png`,
+                  )
+                : undefined,
+          });
+          expect(violations).toEqual([]);
+          if (vp.width <= 375) {
+            const overflow = await page.evaluate(
+              () =>
+                document.documentElement.scrollWidth -
+                document.documentElement.clientWidth,
+            );
+            expect(overflow).toBeLessThanOrEqual(1);
+            const toolbarOverlap = await page.evaluate(() => {
+              const progress = document.querySelector('[data-slot="progress"]');
+              const toolbar = document.querySelector(
+                '[aria-label="Reader controls"]',
+              );
+              if (progress === null || toolbar === null) return "missing";
+              const pr = progress.getBoundingClientRect();
+              const tr = toolbar.getBoundingClientRect();
+              const verticallyDisjoint =
+                pr.bottom <= tr.top + 1 || tr.bottom <= pr.top + 1;
+              const horizontallyDisjoint = pr.right <= tr.left + 1;
+              return verticallyDisjoint || horizontallyDisjoint
+                ? "ok"
+                : `overlap(progressRight=${pr.right},toolbarLeft=${tr.left})`;
+            });
+            expect(toolbarOverlap).toBe("ok");
+          }
         }
       }
-    }
 
-    await page.setViewportSize({ width: 1440, height: 900 });
-    await page.getByRole("button", { name: "Highlight selection" }).click();
-    await expect(selectionPopover).toBeHidden();
-    await expect(page.getByText("Highlights (3)")).toBeVisible();
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.getByRole("button", { name: "Highlight selection" }).click();
+      await expect(selectionPopover).toBeHidden();
+      await expect(page.getByText("Highlights (3)")).toBeVisible();
 
-    expect(trpcRequests.length).toBeGreaterThan(0);
-    expect(v1Requests).toEqual([]);
-  });
+      expect(trpcRequests.length).toBeGreaterThan(0);
+      expect(v1Requests).toEqual([]);
+    },
+  );
 
-  test("seeded user authors Evergreen Notes with @ mentions, preview switch, backlinks, and IndexedDB offline drafts with 0 axe errors and 0 /v1 calls [criterion:B15-AXE-1] [control:b15-ui-smoke]", async ({
-    page,
-  }) => {
-    expect(seeded).not.toBeNull();
-    if (seeded === null) {
-      return;
-    }
+  smokeTest(
+    "seeded user authors Evergreen Notes with @ mentions, preview switch, backlinks, and IndexedDB offline drafts with 0 axe errors and 0 /v1 calls [criterion:B15-AXE-1] [control:b15-ui-smoke]",
+    async ({ page, seeded }) => {
+      const screenshotDir = process.env.ALMETIA_UI_SCREENSHOT_DIR;
+      if (screenshotDir !== undefined) {
+        mkdirSync(screenshotDir, { recursive: true });
+      }
 
-    const screenshotDir = process.env.ALMETIA_UI_SCREENSHOT_DIR;
-    if (screenshotDir !== undefined) {
-      mkdirSync(screenshotDir, { recursive: true });
-    }
+      const trpcRequests: string[] = [];
+      const v1Requests: string[] = [];
+      page.on("request", (req) => {
+        const pathname = new URL(req.url()).pathname;
+        if (pathname.startsWith("/trpc/")) trpcRequests.push(pathname);
+        if (pathname.startsWith("/v1/")) v1Requests.push(pathname);
+      });
 
-    const trpcRequests: string[] = [];
-    const v1Requests: string[] = [];
-    page.on("request", (req) => {
-      const pathname = new URL(req.url()).pathname;
-      if (pathname.startsWith("/trpc/")) trpcRequests.push(pathname);
-      if (pathname.startsWith("/v1/")) v1Requests.push(pathname);
-    });
+      await signInPortal(page, seeded.email);
 
-    await signInPortal(page, seeded.email);
+      await smokeRoutes(["/notes", `/notes/${seeded.noteId}`], {
+        page,
+        screenshotDir,
+        checkSidewaysScroll: true,
+      });
 
-    await smokeRoutes(["/notes", `/notes/${seeded.noteId}`], {
-      page,
-      screenshotDir,
-      checkSidewaysScroll: true,
-    });
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.goto(`/notes/${seeded.noteId}`, { waitUntil: "networkidle" });
+      await applyTheme(page, "light");
 
-    await page.setViewportSize({ width: 1440, height: 900 });
-    await page.goto(`/notes/${seeded.noteId}`, { waitUntil: "networkidle" });
-    await applyTheme(page, "light");
+      await expect(page.getByText("Backlinks (1)")).toBeVisible();
+      await expect(
+        page.getByRole("link", { name: "Retrieval Practice Notes" }),
+      ).toBeVisible();
 
-    await expect(page.getByText("Backlinks (1)")).toBeVisible();
-    await expect(
-      page.getByRole("link", { name: "Retrieval Practice Notes" }),
-    ).toBeVisible();
+      const editor = page.getByRole("textbox", { name: "Note body" });
+      await editor.click();
+      await editor.press("End");
+      await editor.pressSequentially(" See @Spaced");
+      const mentionOption = page.getByRole("option", {
+        name: /Spaced Memory and Commonplace Reading/i,
+      });
+      await expect(mentionOption).toBeVisible();
+      await mentionOption.click();
 
-    const editor = page.getByRole("textbox", { name: "Note body" });
-    await editor.click();
-    await editor.press("End");
-    await editor.pressSequentially(" See @Spaced");
-    const mentionOption = page.getByRole("option", {
-      name: /Spaced Memory and Commonplace Reading/i,
-    });
-    await expect(mentionOption).toBeVisible();
-    await mentionOption.click();
+      await expect(editor).toHaveValue(
+        new RegExp(
+          `\\[Spaced Memory and Commonplace Reading\\]\\(almetia://document/${seeded.documentId}\\)`,
+        ),
+      );
 
-    await expect(editor).toHaveValue(
-      new RegExp(
-        `\\[Spaced Memory and Commonplace Reading\\]\\(almetia://document/${seeded.documentId}\\)`,
-      ),
-    );
+      const previewSwitch = page.getByRole("switch", {
+        name: "Live Markdown preview",
+      });
+      await previewSwitch.click();
+      await expect(page.getByTestId("note-markdown-preview")).toBeVisible();
 
-    const previewSwitch = page.getByRole("switch", {
-      name: "Live Markdown preview",
-    });
-    await previewSwitch.click();
-    await expect(page.getByTestId("note-markdown-preview")).toBeVisible();
-
-    for (const theme of ["light", "dark"] as const) {
-      await applyTheme(page, theme);
-      for (const vp of [
-        { width: 1440, height: 900 },
-        { width: 375, height: 812 },
-      ] as const) {
-        const violations = await applyViewportAndCheck(page, {
-          viewport: vp,
-          screenshotPath:
-            screenshotDir !== undefined
-              ? join(screenshotDir, `b15-note-editor-${theme}-${vp.width}.png`)
-              : undefined,
-        });
-        expect(violations).toEqual([]);
-        if (vp.width <= 375) {
-          const overflow = await page.evaluate(
-            () =>
-              document.documentElement.scrollWidth -
-              document.documentElement.clientWidth,
-          );
-          expect(overflow).toBeLessThanOrEqual(1);
+      for (const theme of ["light", "dark"] as const) {
+        await applyTheme(page, theme);
+        for (const vp of [
+          { width: 1440, height: 900 },
+          { width: 375, height: 812 },
+        ] as const) {
+          const violations = await applyViewportAndCheck(page, {
+            viewport: vp,
+            screenshotPath:
+              screenshotDir !== undefined
+                ? join(
+                    screenshotDir,
+                    `b15-note-editor-${theme}-${vp.width}.png`,
+                  )
+                : undefined,
+          });
+          expect(violations).toEqual([]);
+          if (vp.width <= 375) {
+            const overflow = await page.evaluate(
+              () =>
+                document.documentElement.scrollWidth -
+                document.documentElement.clientWidth,
+            );
+            expect(overflow).toBeLessThanOrEqual(1);
+          }
         }
       }
-    }
 
-    await page.setViewportSize({ width: 1440, height: 900 });
-    await applyTheme(page, "light");
-    await page.getByRole("button", { name: "Save Offline Draft" }).click();
-    await expect(page.getByText("Offline draft queued")).toBeVisible();
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await applyTheme(page, "light");
+      await page.getByRole("button", { name: "Save Offline Draft" }).click();
+      await expect(page.getByText("Offline draft queued")).toBeVisible();
 
-    await page.reload({ waitUntil: "networkidle" });
-    await expect(page.getByText("Offline draft queued")).toBeVisible();
-    await expect(page.getByRole("textbox", { name: "Note body" })).toHaveValue(
-      new RegExp(
-        `\\[Spaced Memory and Commonplace Reading\\]\\(almetia://document/${seeded.documentId}\\)`,
-      ),
-    );
+      await page.reload({ waitUntil: "networkidle" });
+      await expect(page.getByText("Offline draft queued")).toBeVisible();
+      await expect(
+        page.getByRole("textbox", { name: "Note body" }),
+      ).toHaveValue(
+        new RegExp(
+          `\\[Spaced Memory and Commonplace Reading\\]\\(almetia://document/${seeded.documentId}\\)`,
+        ),
+      );
 
-    await page.getByRole("button", { name: "Sync Queued Drafts" }).click();
-    await expect(page.getByText("Offline draft queued")).toBeHidden();
+      await page.getByRole("button", { name: "Sync Queued Drafts" }).click();
+      await expect(page.getByText("Offline draft queued")).toBeHidden();
 
-    expect(trpcRequests.some((p) => p.includes("/trpc/sync.push"))).toBe(true);
-    expect(v1Requests).toEqual([]);
-  });
+      expect(trpcRequests.some((p) => p.includes("/trpc/sync.push"))).toBe(
+        true,
+      );
+      expect(v1Requests).toEqual([]);
+    },
+  );
 });
