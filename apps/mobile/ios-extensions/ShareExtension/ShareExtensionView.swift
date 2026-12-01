@@ -85,7 +85,7 @@ enum ShareAppGroupStore {
       captureId: captureId,
       spaceId: spaceId,
       url: url,
-      title: normalizedOptional(title, maxLength: 500),
+      title: normalizedOptional(title, maxUtf16Units: 500),
       projectId: projectId,
       createdAt: isoNow()
     )
@@ -98,13 +98,23 @@ enum ShareAppGroupStore {
     note: String?,
     sourceTitle: String?
   ) throws {
+    let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    let boundedText = truncateUtf16(trimmedText, maxUtf16Units: 20_000)
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !boundedText.isEmpty else {
+      throw NSError(
+        domain: "com.almetia.app.share-extension",
+        code: 2,
+        userInfo: [NSLocalizedDescriptionKey: "Cannot save an empty passage."]
+      )
+    }
     let captureId = UUID().uuidString.lowercased()
     let record = PendingPassageCaptureRecord(
       captureId: captureId,
       spaceId: spaceId,
-      text: String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(20_000)),
-      note: normalizedOptional(note, maxLength: 20_000),
-      sourceTitle: normalizedOptional(sourceTitle, maxLength: 512),
+      text: boundedText,
+      note: normalizedOptional(note, maxUtf16Units: 20_000),
+      sourceTitle: normalizedOptional(sourceTitle, maxUtf16Units: 512),
       createdAt: isoNow()
     )
     try writeCaptureAtomically(captureId: captureId, record: record)
@@ -152,7 +162,27 @@ enum ShareAppGroupStore {
     }
   }
 
-  private static func normalizedOptional(_ value: String?, maxLength: Int) -> String? {
+  static func truncateUtf16(_ value: String, maxUtf16Units: Int) -> String {
+    guard maxUtf16Units > 0 else {
+      return ""
+    }
+    if value.utf16.count <= maxUtf16Units {
+      return value
+    }
+    var utf16Used = 0
+    var endIndex = value.startIndex
+    for index in value.indices {
+      let charUtf16Count = value[index].utf16.count
+      if utf16Used + charUtf16Count > maxUtf16Units {
+        break
+      }
+      utf16Used += charUtf16Count
+      endIndex = value.index(after: index)
+    }
+    return String(value[..<endIndex])
+  }
+
+  private static func normalizedOptional(_ value: String?, maxUtf16Units: Int) -> String? {
     guard let raw = value else {
       return nil
     }
@@ -160,7 +190,9 @@ enum ShareAppGroupStore {
     guard !trimmed.isEmpty else {
       return nil
     }
-    return String(trimmed.prefix(maxLength))
+    let bounded = truncateUtf16(trimmed, maxUtf16Units: maxUtf16Units)
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    return bounded.isEmpty ? nil : bounded
   }
 
   private static func isoNow() -> String {

@@ -137,4 +137,17 @@ describe("@almetia/mobile native SwiftUI Share Extension plugin and sources", ()
       fs.rmSync(tmpIosDir, { recursive: true, force: true });
     }
   });
+
+  test("truncates Swift Share Extension title, passage text, note, and sourceTitle by UTF-16 code units rather than grapheme clusters", () => {
+    const swiftView = fs.readFileSync(
+      path.join(EXTENSION_DIR, "ShareExtensionView.swift"),
+      "utf8",
+    );
+
+    expect(swiftView).not.toContain(".prefix(20_000)");
+    expect(swiftView).not.toContain(".prefix(maxLength)");
+    expect(swiftView).toContain("func truncateUtf16(");
+    expect(swiftView).toContain(".utf16.count");
+    expect(swiftView).toContain("truncateUtf16(");
+  });
 });
