@@ -351,3 +351,38 @@ end;
 $$;
 
 revoke all on function private.purge_completed_capture_payloads(integer) from public, anon, authenticated;
+
+create table private.space_inbox_slugs (
+  space_id uuid not null,
+  inbox_slug text not null,
+  recorded_at timestamptz not null default now(),
+  constraint space_inbox_slugs_pkey primary key (space_id, inbox_slug),
+  constraint space_inbox_slugs_space_id_fkey foreign key (space_id) references public.spaces (id) on delete cascade
+);
+
+revoke all on table private.space_inbox_slugs from public, anon, authenticated;
+
+create or replace function private.record_space_inbox_slug()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  insert into private.space_inbox_slugs (space_id, inbox_slug)
+  values (new.id, new.inbox_slug)
+  on conflict (space_id, inbox_slug) do nothing;
+  return new;
+end;
+$$;
+
+revoke all on function private.record_space_inbox_slug() from public, anon, authenticated;
+
+create trigger trg_spaces_record_inbox_slug
+  after insert or update of inbox_slug on public.spaces
+  for each row
+  execute function private.record_space_inbox_slug();
+
+insert into private.space_inbox_slugs (space_id, inbox_slug)
+select id, inbox_slug from public.spaces
+on conflict (space_id, inbox_slug) do nothing;

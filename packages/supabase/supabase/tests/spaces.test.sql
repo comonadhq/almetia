@@ -1,6 +1,6 @@
 begin;
 
-select plan(114);
+select plan(115);
 
 -- [control:pgtap-space-isolation] [criterion:RLS-1]
 -- 1. All 15 public tables enforce FORCE ROW LEVEL SECURITY.
@@ -34,6 +34,12 @@ select ok(
   and not has_table_privilege('authenticated', 'private.oauth_codes', 'SELECT')
   and not has_table_privilege('authenticated', 'private.oauth_clients', 'SELECT'),
   'private.oauth_* tables grant no SELECT to authenticated'
+);
+select ok(
+  not has_table_privilege('authenticated', 'private.space_inbox_slugs', 'SELECT')
+  and not has_table_privilege('authenticated', 'private.space_inbox_slugs', 'INSERT')
+  and not has_table_privilege('anon', 'private.space_inbox_slugs', 'SELECT'),
+  'private.space_inbox_slugs grants zero privileges to authenticated or anon'
 );
 
 -- 3. [criterion:SIGNUP-1] Sign-up trigger creates 1 user + 1 Space atomically.

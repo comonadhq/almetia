@@ -286,7 +286,10 @@ async function embedReplaySearchText(text: string): Promise<readonly number[]> {
 async function lookupSpaceIdentity(
   spaceDb: SpaceDb,
   spaceId: string,
-): Promise<{ readonly ownerId: string; readonly inboxSlug: string } | null> {
+): Promise<{
+  readonly ownerId: string;
+  readonly inboxSlugs: ReadonlySet<string>;
+} | null> {
   const rows = await spaceDb.client<
     { readonly owner_id: string; readonly inbox_slug: string }[]
   >`
@@ -294,7 +297,16 @@ async function lookupSpaceIdentity(
   `;
   const row = rows[0];
   if (row === undefined) return null;
-  return { ownerId: row.owner_id, inboxSlug: row.inbox_slug };
+  const historicalRows = await spaceDb.client<
+    { readonly inbox_slug: string }[]
+  >`
+    select inbox_slug from private.space_inbox_slugs where space_id = ${spaceId}
+  `;
+  const inboxSlugs = new Set<string>([row.inbox_slug]);
+  for (const item of historicalRows) {
+    inboxSlugs.add(item.inbox_slug);
+  }
+  return { ownerId: row.owner_id, inboxSlugs };
 }
 
 async function finishCaptureComplete(
@@ -719,7 +731,7 @@ async function parseImportBatchFromCapture(
   provider: CaptureProvider,
   payload: Readonly<Record<string, unknown>>,
   deps: CaptureReplayDeps,
-  spaceInboxSlug: string,
+  spaceInboxSlugs: ReadonlySet<string>,
 ): Promise<CanonicalImportBatch | null> {
   switch (provider) {
     case "readwise": {
@@ -811,10 +823,10 @@ async function parseImportBatchFromCapture(
       if (fetched !== null) {
         const matchesSpaceInbox = fetchedRecipients
           .flatMap((entry) => entry.split(","))
-          .some(
-            (recipient) =>
-              extractInboxSlugFromRecipients(recipient) === spaceInboxSlug,
-          );
+          .some((recipient) => {
+            const slug = extractInboxSlugFromRecipients(recipient);
+            return slug !== null && spaceInboxSlugs.has(slug);
+          });
         if (!matchesSpaceInbox) {
           throw new CaptureReplayRejectedError(
             "email_recipient_mismatch",
@@ -865,7 +877,7 @@ export async function executeCaptureReplay(
   if (spaceIdentity === null) {
     return { outcome: "not_found", captureEventId: payload.captureEventId };
   }
-  const { ownerId, inboxSlug } = spaceIdentity;
+  const { ownerId, inboxSlugs } = spaceIdentity;
 
   const loaded = await withSpaceTransaction(
     deps.spaceDb,
@@ -1485,7 +1497,7 @@ export async function executeCaptureReplay(
       provider,
       loaded.payload,
       deps,
-      inboxSlug,
+      inboxSlugs,
     );
     if (batch === null) {
       throw new Error(`Unsupported capture replay provider: ${provider}`);

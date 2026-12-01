@@ -1821,4 +1821,68 @@ describe("apps/tasks capture replay, URL status sync, and 30-day purge", () => {
     );
     expect(legitReplay.outcome).toBe("completed");
   });
+
+  test("preserves Resend email replay authorization after space.rotateInboxSlug while still rejecting foreign slugs", async () => {
+    const uniq = Date.now();
+    const rotatedClaim = randomUUID();
+
+    const [beforeRotate] = await spaceDb.db
+      .select({ inboxSlug: spaces.inboxSlug })
+      .from(spaces)
+      .where(eq(spaces.id, spaceId))
+      .limit(1);
+    if (beforeRotate === undefined) {
+      throw new Error("Expected Space inboxSlug before rotation");
+    }
+    const originalSlug = beforeRotate.inboxSlug;
+
+    const eventId = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const payload = {
+          kind: "email",
+          emailId: `pre-rotation-email-${uniq}`,
+          from: "editor@example.com",
+          to: [`${originalSlug}@inbox.almetia.com`],
+          subject: `Pre-Rotation Newsletter ${uniq}`,
+        };
+        const res = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'email', ${`pre-rot-${uniq}`}, 'dprerot', ${JSON.stringify(payload)}::jsonb)
+          returning id::text as id
+        `);
+        const id = String(Array.from(res)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${id}::uuid, ${rotatedClaim}::uuid, 300)
+        `);
+        const rotatedRaw = await tx.execute(sql`
+          select inbox_slug from public.rotate_space_inbox_slug()
+        `);
+        const newSlug = String(Array.from(rotatedRaw)[0]?.inbox_slug ?? "");
+        expect(newSlug).not.toBe("");
+        expect(newSlug).not.toBe(originalSlug);
+        return id;
+      },
+    );
+
+    const replayAfterRotate = await executeCaptureReplay(
+      {
+        spaceId,
+        captureEventId: eventId,
+        claimToken: rotatedClaim,
+      },
+      {
+        spaceDb,
+        fetchReceivedEmail: async (emailId) => ({
+          id: emailId,
+          from: "editor@example.com",
+          to: [`${originalSlug}@inbox.almetia.com`],
+          subject: `Pre-Rotation Newsletter ${uniq}`,
+          html: "<p>Accepted before inbox slug rotation.</p>",
+        }),
+      },
+    );
+    expect(replayAfterRotate.outcome).toBe("completed");
+  });
 });
