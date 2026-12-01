@@ -94,6 +94,7 @@ create table public.highlights (
   converted_from_document_id uuid,
   content_hash text not null,
   import_external_id text,
+  import_external_ids text[] not null default '{}',
   import_content_hash text,
   is_favorite boolean not null default false,
   sync_seq bigint not null default util.next_sync_seq(),
@@ -135,6 +136,9 @@ create unique index highlights_space_standalone_hash_uidx
 create unique index highlights_space_doc_import_ext_uidx
   on public.highlights (space_id, document_id, import_external_id)
   where document_id is not null and import_external_id is not null;
+create index highlights_space_doc_import_ext_ids_idx
+  on public.highlights using gin (import_external_ids)
+  where document_id is not null and cardinality(import_external_ids) > 0;
 create index highlights_space_doc_import_hash_idx
   on public.highlights (space_id, document_id, import_content_hash)
   where document_id is not null and import_content_hash is not null;

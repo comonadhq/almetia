@@ -194,6 +194,7 @@ interface MatchedImportHighlight {
   readonly text: string;
   readonly note: string | null;
   readonly importExternalId: string | null;
+  readonly importExternalIds: readonly string[];
   readonly importContentHash: string | null;
   readonly deletedAt: Date | null;
 }
@@ -428,6 +429,31 @@ async function tryRecordDocumentExternalAlias(
     );
 }
 
+async function externalIdOwnedByOtherHighlight(
+  tx: AlmetiaDb,
+  spaceId: string,
+  documentId: string,
+  excludeHighlightId: string,
+  importExternalId: string,
+): Promise<boolean> {
+  const rows = await tx
+    .select({ id: highlights.id })
+    .from(highlights)
+    .where(
+      and(
+        eq(highlights.spaceId, spaceId),
+        eq(highlights.documentId, documentId),
+        ne(highlights.id, excludeHighlightId),
+        or(
+          eq(highlights.importExternalId, importExternalId),
+          sql`${importExternalId}::text = any(${highlights.importExternalIds})`,
+        ),
+      ),
+    )
+    .limit(1);
+  return rows[0] !== undefined;
+}
+
 async function findExistingImportHighlight(
   tx: AlmetiaDb,
   spaceId: string,
@@ -441,6 +467,7 @@ async function findExistingImportHighlight(
     text: highlights.text,
     note: highlights.note,
     importExternalId: highlights.importExternalId,
+    importExternalIds: highlights.importExternalIds,
     importContentHash: highlights.importContentHash,
     deletedAt: highlights.deletedAt,
   };
@@ -453,9 +480,13 @@ async function findExistingImportHighlight(
         and(
           eq(highlights.spaceId, spaceId),
           eq(highlights.documentId, documentId),
-          eq(highlights.importExternalId, importExternalId),
+          or(
+            eq(highlights.importExternalId, importExternalId),
+            sql`${importExternalId}::text = any(${highlights.importExternalIds})`,
+          ),
         ),
       )
+      .orderBy(asc(activeFirstOrder), asc(highlights.createdAt))
       .limit(1);
     if (byExt[0] !== undefined) {
       return byExt[0];
@@ -696,103 +727,140 @@ export async function persistImportBatch(
       );
 
       if (existingHl !== undefined) {
-        if (existingHl.deletedAt === null) {
-          const incomingNote = hl.note?.trim() || null;
-          const mayMutateExisting =
-            (incomingNote !== null &&
+        const incomingNote = hl.note?.trim() || null;
+        const needsExternalIdentity =
+          importExternalId !== null &&
+          existingHl.importExternalId !== importExternalId &&
+          !existingHl.importExternalIds.includes(importExternalId);
+        const mayMutateExisting =
+          needsExternalIdentity ||
+          (existingHl.deletedAt === null &&
+            ((incomingNote !== null &&
               (existingHl.note === null ||
                 existingHl.note.trim().length === 0)) ||
-            (existingHl.importExternalId === null &&
-              importExternalId !== null) ||
-            existingHl.importContentHash === null;
+              existingHl.importContentHash === null));
 
-          if (mayMutateExisting) {
-            const lockedRows = await tx
-              .select({
-                id: highlights.id,
-                text: highlights.text,
-                note: highlights.note,
-                importExternalId: highlights.importExternalId,
-                importContentHash: highlights.importContentHash,
-                deletedAt: highlights.deletedAt,
-              })
-              .from(highlights)
-              .where(
-                and(
-                  eq(highlights.spaceId, spaceId),
-                  eq(highlights.id, existingHl.id),
-                ),
-              )
-              .limit(1)
-              .for("update");
-            const locked = lockedRows[0];
-            if (locked !== undefined && locked.deletedAt === null) {
-              const localNoteEmpty =
-                locked.note === null || locked.note.trim().length === 0;
-              const shouldFillNote = incomingNote !== null && localNoteEmpty;
-              const shouldBackfillExternalId =
-                locked.importExternalId === null && importExternalId !== null;
-              const shouldBackfillImportHash =
-                locked.importContentHash === null;
+        if (mayMutateExisting) {
+          const lockedRows = await tx
+            .select({
+              id: highlights.id,
+              text: highlights.text,
+              note: highlights.note,
+              importExternalId: highlights.importExternalId,
+              importExternalIds: highlights.importExternalIds,
+              importContentHash: highlights.importContentHash,
+              deletedAt: highlights.deletedAt,
+            })
+            .from(highlights)
+            .where(
+              and(
+                eq(highlights.spaceId, spaceId),
+                eq(highlights.id, existingHl.id),
+              ),
+            )
+            .limit(1)
+            .for("update");
+          const locked = lockedRows[0];
+          if (locked !== undefined) {
+            const isActive = locked.deletedAt === null;
+            const localNoteEmpty =
+              locked.note === null || locked.note.trim().length === 0;
+            const shouldFillNote =
+              isActive && incomingNote !== null && localNoteEmpty;
+            const shouldBackfillImportHash =
+              isActive && locked.importContentHash === null;
+            const hasNewExternalId =
+              importExternalId !== null &&
+              locked.importExternalId !== importExternalId &&
+              !locked.importExternalIds.includes(importExternalId);
 
-              if (
-                shouldFillNote ||
-                shouldBackfillExternalId ||
-                shouldBackfillImportHash
-              ) {
-                const patch: {
-                  note?: string;
-                  importExternalId?: string;
-                  importContentHash?: string;
-                } = {};
+            let shouldBackfillExternalId = false;
+            let shouldAppendExternalAlias = false;
+            if (hasNewExternalId && importExternalId !== null) {
+              const ownedElsewhere = await externalIdOwnedByOtherHighlight(
+                tx,
+                spaceId,
+                documentId,
+                locked.id,
+                importExternalId,
+              );
+              if (!ownedElsewhere) {
+                if (locked.importExternalId === null) {
+                  shouldBackfillExternalId = true;
+                } else {
+                  shouldAppendExternalAlias = true;
+                }
+              }
+            }
+
+            if (
+              shouldFillNote ||
+              shouldBackfillExternalId ||
+              shouldAppendExternalAlias ||
+              shouldBackfillImportHash
+            ) {
+              const patch: {
+                note?: string;
+                importExternalId?: string;
+                importExternalIds?: ReturnType<typeof sql>;
+                importContentHash?: string;
+              } = {};
+              if (shouldFillNote && incomingNote !== null) {
+                patch.note = incomingNote;
+              }
+              if (shouldBackfillExternalId && importExternalId !== null) {
+                patch.importExternalId = importExternalId;
+              }
+              if (shouldAppendExternalAlias && importExternalId !== null) {
+                patch.importExternalIds = sql`case
+                  when ${importExternalId}::text = any(${highlights.importExternalIds})
+                  then ${highlights.importExternalIds}
+                  else array_append(${highlights.importExternalIds}, ${importExternalId}::text)
+                end`;
+              }
+              if (shouldBackfillImportHash) {
+                patch.importContentHash = importContentHash;
+              }
+
+              const updateWhere = isActive
+                ? and(
+                    eq(highlights.spaceId, spaceId),
+                    eq(highlights.id, locked.id),
+                    isNull(highlights.deletedAt),
+                  )
+                : and(
+                    eq(highlights.spaceId, spaceId),
+                    eq(highlights.id, locked.id),
+                  );
+
+              try {
+                await tx.transaction(async (sp) => {
+                  await sp.update(highlights).set(patch).where(updateWhere);
+                });
+              } catch (error) {
+                if (!isPgErrorCode(error, "23505")) {
+                  throw error;
+                }
                 if (shouldFillNote && incomingNote !== null) {
-                  patch.note = incomingNote;
+                  await tx
+                    .update(highlights)
+                    .set({ note: incomingNote })
+                    .where(
+                      and(
+                        eq(highlights.spaceId, spaceId),
+                        eq(highlights.id, locked.id),
+                        isNull(highlights.deletedAt),
+                      ),
+                    );
                 }
-                if (shouldBackfillExternalId && importExternalId !== null) {
-                  patch.importExternalId = importExternalId;
-                }
-                if (shouldBackfillImportHash) {
-                  patch.importContentHash = importContentHash;
-                }
+              }
 
-                try {
-                  await tx.transaction(async (sp) => {
-                    await sp
-                      .update(highlights)
-                      .set(patch)
-                      .where(
-                        and(
-                          eq(highlights.spaceId, spaceId),
-                          eq(highlights.id, locked.id),
-                          isNull(highlights.deletedAt),
-                        ),
-                      );
-                  });
-                } catch (error) {
-                  if (!isPgErrorCode(error, "23505")) {
-                    throw error;
-                  }
-                  if (shouldFillNote && incomingNote !== null) {
-                    await tx
-                      .update(highlights)
-                      .set({ note: incomingNote })
-                      .where(
-                        and(
-                          eq(highlights.spaceId, spaceId),
-                          eq(highlights.id, locked.id),
-                          isNull(highlights.deletedAt),
-                        ),
-                      );
-                  }
-                }
-
-                if (shouldFillNote && incomingNote !== null) {
-                  chunkUpdates.push({
-                    id: locked.id,
-                    chunkText: `${locked.text}\n\nNote: ${incomingNote}`,
-                    isExisting: true,
-                  });
-                }
+              if (shouldFillNote && incomingNote !== null) {
+                chunkUpdates.push({
+                  id: locked.id,
+                  chunkText: `${locked.text}\n\nNote: ${incomingNote}`,
+                  isExisting: true,
+                });
               }
             }
           }

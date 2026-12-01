@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import {
   parseKindleClippings,
   parseKindleNotebookHighlightsHtml,
+  parseKoboBookmarks,
   parseReadwiseV2Export,
 } from "@almetia/connectors";
 import {
@@ -769,5 +770,159 @@ describe("persistImportBatch [control:b16-repeat-import-identity]", () => {
     expect(skippedDeleted.documentsCreated).toBe(0);
     expect(skippedDeleted.documentsMatched).toBe(1);
     expect(skippedDeleted.highlightsCreated).toBe(0);
+  });
+
+  test("retains additional provider external identities on matched Highlights so later upstream text or location edits match and deleted rows never resurrect", async () => {
+    const koboBatch = parseKoboBookmarks({
+      bookmarks: [
+        {
+          bookmarkId: "kobo-dw-1",
+          volumeId: "kobo-vol-dw",
+          title: "Deep Work",
+          author: "Cal Newport",
+          text: "Clarity about what matters provides clarity about what does not.",
+          annotation: null,
+          location: "100",
+        },
+      ],
+    });
+    const first = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      (tx) => persistImportBatch(tx, spaceId, koboBatch),
+    );
+    expect(first.documentsCreated).toBe(1);
+    expect(first.highlightsCreated).toBe(1);
+
+    const [initialHl] = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      (tx) =>
+        tx
+          .select({ id: highlights.id, documentId: highlights.documentId })
+          .from(highlights)
+          .where(
+            and(
+              eq(highlights.spaceId, spaceId),
+              eq(highlights.importExternalId, "kobo:kobo-dw-1"),
+            ),
+          )
+          .limit(1),
+    );
+    expect(initialHl).toBeDefined();
+    if (initialHl === undefined || initialHl.documentId === null) return;
+
+    // Second provider (Readwise) merges the same passage+location by hash and carries its own Highlight ID
+    const rwMerge = parseReadwiseV2Export({
+      results: [
+        {
+          user_book_id: 9701,
+          title: "Deep Work",
+          author: "Cal Newport",
+          category: "books",
+          asin: null,
+          highlights: [
+            {
+              id: 97001,
+              text: "Clarity about what matters provides clarity about what does not.",
+              note: null,
+              location: 100,
+            },
+          ],
+        },
+      ],
+    });
+    const merged = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      (tx) => persistImportBatch(tx, spaceId, rwMerge),
+    );
+    expect(merged.documentsCreated).toBe(0);
+    expect(merged.highlightsCreated).toBe(0);
+    expect(merged.highlightsSkipped).toBe(1);
+
+    // Later Readwise export edits passage punctuation and location while keeping highlight id 97001
+    const rwEditedUpstream = parseReadwiseV2Export({
+      results: [
+        {
+          user_book_id: 9701,
+          title: "Deep Work",
+          author: "Cal Newport",
+          category: "books",
+          asin: null,
+          highlights: [
+            {
+              id: 97001,
+              text: "Clarity about what matters provides clarity about what does not!",
+              note: null,
+              location: 105,
+            },
+          ],
+        },
+      ],
+    });
+    const afterUpstreamEdit = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      (tx) => persistImportBatch(tx, spaceId, rwEditedUpstream),
+    );
+    expect(afterUpstreamEdit.highlightsCreated).toBe(0);
+    expect(afterUpstreamEdit.highlightsSkipped).toBe(1);
+
+    const allDocHighlights = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      (tx) =>
+        tx
+          .select({ id: highlights.id })
+          .from(highlights)
+          .where(
+            and(
+              eq(highlights.spaceId, spaceId),
+              eq(highlights.documentId, initialHl.documentId ?? ""),
+            ),
+          ),
+    );
+    expect(allDocHighlights).toHaveLength(1);
+    expect(allDocHighlights[0]?.id).toBe(initialHl.id);
+
+    // Soft-delete the merged Highlight and re-import Readwise with a third text/location revision
+    await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      async (tx) => {
+        await tx
+          .update(highlights)
+          .set({ deletedAt: new Date() })
+          .where(eq(highlights.id, initialHl.id));
+      },
+    );
+
+    const rwAfterDelete = parseReadwiseV2Export({
+      results: [
+        {
+          user_book_id: 9701,
+          title: "Deep Work",
+          author: "Cal Newport",
+          category: "books",
+          asin: null,
+          highlights: [
+            {
+              id: 97001,
+              text: "Clarity about what matters — revised edition.",
+              note: null,
+              location: 110,
+            },
+          ],
+        },
+      ],
+    });
+    const skippedDeletedHl = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_PERSIST, role: "authenticated" },
+      (tx) => persistImportBatch(tx, spaceId, rwAfterDelete),
+    );
+    expect(skippedDeletedHl.highlightsCreated).toBe(0);
+    expect(skippedDeletedHl.highlightsSkipped).toBe(1);
   });
 });

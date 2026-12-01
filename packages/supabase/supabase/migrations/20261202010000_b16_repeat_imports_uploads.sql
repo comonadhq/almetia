@@ -35,6 +35,7 @@ create index documents_space_external_id_idx
 
 alter table public.highlights
   add column if not exists import_external_id text,
+  add column if not exists import_external_ids text[] not null default '{}',
   add column if not exists import_content_hash text;
 
 update public.highlights
@@ -45,6 +46,10 @@ update public.highlights
 create unique index highlights_space_doc_import_ext_uidx
   on public.highlights (space_id, document_id, import_external_id)
   where document_id is not null and import_external_id is not null;
+
+create index highlights_space_doc_import_ext_ids_idx
+  on public.highlights using gin (import_external_ids)
+  where document_id is not null and cardinality(import_external_ids) > 0;
 
 create index highlights_space_doc_import_hash_idx
   on public.highlights (space_id, document_id, import_content_hash)
