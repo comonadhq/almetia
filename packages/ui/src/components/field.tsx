@@ -2,6 +2,7 @@
 
 import {
   Field as SdkField,
+  FieldControl as SdkFieldControl,
   FieldDescription as SdkFieldDescription,
   FieldError as SdkFieldError,
   FieldGroup as SdkFieldGroup,
@@ -11,6 +12,8 @@ import {
 } from "@ui-sdk/react/field";
 import type * as React from "react";
 import { partClass } from "../lib/utils";
+
+export const FieldControl = SdkFieldControl;
 
 export function Field({
   className,

@@ -43,6 +43,7 @@ export {
 } from "./components/drawer";
 export {
   Field,
+  FieldControl,
   FieldDescription,
   FieldError,
   FieldGroup,
@@ -50,6 +51,14 @@ export {
   FieldLegend,
   FieldSet,
 } from "./components/field";
+export {
+  createHoverCardController,
+  HoverCard,
+  HoverCardArrow,
+  HoverCardContent,
+  type HoverCardController,
+  HoverCardTrigger,
+} from "./components/hover-card";
 export { Input, Textarea } from "./components/input";
 export {
   Menu,
@@ -121,6 +130,12 @@ export {
   CardTitle,
   EmptyState,
 } from "./components/surface";
+export {
+  createSwitchController,
+  Switch,
+  type SwitchController,
+  SwitchThumb,
+} from "./components/switch";
 export { Tabs, TabsList, TabsPanel, TabsTab } from "./components/tabs";
 export {
   colorScheme,
@@ -164,6 +179,28 @@ export {
   TooltipShortcut,
   TooltipTrigger,
 } from "./components/tooltip";
+export {
+  createTriggerMenuController,
+  type TextEditorAdapter,
+  type TriggerDefinition,
+  TriggerMenu,
+  TriggerMenuContent,
+  type TriggerMenuController,
+  type TriggerMenuData,
+  type TriggerMenuDataItem,
+  TriggerMenuEmpty,
+  TriggerMenuGroup,
+  TriggerMenuGroupLabel,
+  TriggerMenuHint,
+  TriggerMenuInput,
+  TriggerMenuItem,
+  TriggerMenuItemIcon,
+  TriggerMenuList,
+  type TriggerMenuSelectDetails,
+  TriggerMenuSeparator,
+  TriggerMenuStatus,
+  textFieldAdapter,
+} from "./components/trigger-menu";
 export {
   createLocalStorage,
   createPreference,
