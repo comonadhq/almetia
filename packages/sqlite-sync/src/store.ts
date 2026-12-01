@@ -1798,6 +1798,21 @@ export function createLocalSpaceStore(
     return first !== undefined && CountRowSchema.parse(first).count > 0;
   }
 
+  function hasEvictableReadSnapshot(): boolean {
+    const rows = driver.all(
+      `select count(*) as count
+       from document_snapshots ds
+       inner join documents d on d.id = ds.document_id
+       where ds.deleted_at is null
+         and d.deleted_at is null
+         and (d.reading_status = 'archived' or d.reading_progress >= 0.9)
+         and (? is null or ds.document_id <> ?)`,
+      [pinnedDocumentId, pinnedDocumentId],
+    );
+    const first = rows[0];
+    return first !== undefined && CountRowSchema.parse(first).count > 0;
+  }
+
   function evictReadSnapshotsInTx(options: {
     readonly targetBytes: number;
     readonly pinnedDocumentId: string | null;
@@ -2036,8 +2051,12 @@ export function createLocalSpaceStore(
     return driver.transaction(() => {
       let observedSpaceId: string | null = null;
 
+      let deletedDocumentInDelta = false;
       for (const doc of payload.documents) {
         observedSpaceId ??= doc.spaceId;
+        if (doc.deletedAt !== null) {
+          deletedDocumentInDelta = true;
+        }
         driver.run(
           `insert into documents (
             id, space_id, kind, title, author, canonical_url,
@@ -2090,7 +2109,9 @@ export function createLocalSpaceStore(
 
       if (
         payload.documents.length > 0 &&
-        readTotalSnapshotBytes() > snapshotCacheCapBytes
+        (readTotalSnapshotBytes() > snapshotCacheCapBytes ||
+          (isSnapshotAutoCachePaused() &&
+            (hasEvictableReadSnapshot() || deletedDocumentInDelta)))
       ) {
         evictSnapshotsToCapInTx();
       }

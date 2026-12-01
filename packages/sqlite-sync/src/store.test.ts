@@ -3038,6 +3038,73 @@ describe("@almetia/sqlite-sync", () => {
     expect(store.getDocumentDownloadState(docU2)).toBe("downloaded");
     expect(store.getDocumentDownloadState(docU3)).toBe("not_downloaded");
     expect(store.getDocumentDownloadState(docU4)).toBe("not_downloaded");
+
+    const docU5 = "33333333-3333-4333-8333-333333333305";
+    store.applyDelta({
+      cursorXid: 2,
+      cursorSeq: 11,
+      nextCursor: { xid: 2, seq: 11 },
+      hasMore: false,
+      documents: [
+        {
+          id: docU1,
+          spaceId,
+          kind: "web",
+          title: "Unread 1 Now Archived",
+          author: null,
+          canonicalUrl: "https://example.com/u-1",
+          readingStatus: "archived",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 1,
+          syncSeq: 9,
+          syncXid: 2,
+          updatedAt: "2026-12-01T01:00:00.000Z",
+          deletedAt: null,
+        },
+        {
+          id: docU5,
+          spaceId,
+          kind: "web",
+          title: "Unread 5 After Archive",
+          author: null,
+          canonicalUrl: "https://example.com/u-5",
+          readingStatus: "inbox",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 10,
+          syncXid: 2,
+          updatedAt: "2026-12-01T01:01:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      snapshots: [
+        {
+          id: "snap-u-5",
+          spaceId,
+          documentId: docU5,
+          markdownContent: chunk,
+          extractedWith: "defuddle",
+          contentHash: "hash-u-5",
+          syncSeq: 11,
+          syncXid: 2,
+          capturedAt: "2026-12-01T01:01:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+    });
+
+    expect(store.getDocumentDownloadState(docU1)).toBe("evicted");
+    expect(store.getDocumentDownloadState(docU5)).toBe("downloaded");
+    expect(store.getSnapshotCacheStats().totalBytes).toBe(200);
+    expect(store.getSnapshotCacheStats().autoCachePaused).toBe(false);
     store.close();
   });
 
