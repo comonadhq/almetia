@@ -8,6 +8,18 @@
       "obligation": "B14-E2E-1"
     },
     {
+      "path": "apps/api/src/rest/router.ts",
+      "obligation": "B14-CONTROLS-1"
+    },
+    {
+      "path": "apps/api/src/services/learning.ts",
+      "obligation": "B14-CONTROLS-1"
+    },
+    {
+      "path": "apps/api/src/services/learning.test.ts",
+      "obligation": "B14-CONTROLS-1"
+    },
+    {
       "path": "apps/app/src/lib/api.ts",
       "obligation": "B14-WEB-OFFLINE-1"
     },
@@ -69,6 +81,14 @@
     },
     {
       "path": "bun.lock",
+      "obligation": "B14-MOBILE-1"
+    },
+    {
+      "path": "packages/schemas/src/review.ts",
+      "obligation": "B14-CONTROLS-1"
+    },
+    {
+      "path": "packages/sqlite-sync/src/store.ts",
       "obligation": "B14-MOBILE-1"
     },
     {
