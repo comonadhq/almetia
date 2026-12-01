@@ -14,7 +14,7 @@
     "package:mac": "bun scripts/package-mac.ts",
     "start": "bun run build && env -u ELECTRON_RUN_AS_NODE bunx --no-install electron .",
     "test": "bun test src",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "bun check --no-script"
   },
   "dependencies": {
     "@almetia/connectors": "workspace:*",

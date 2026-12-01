@@ -7,7 +7,7 @@
     "build": "bun scripts/build.ts",
     "lint": "bunx --no-install oxlint --deny-warnings .",
     "test": "bun test src",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "bun check --no-script"
   },
   "dependencies": {
     "@almetia/ui": "workspace:*",

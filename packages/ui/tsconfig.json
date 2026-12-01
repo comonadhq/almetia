@@ -1,4 +1,7 @@
 {
   "extends": "@almetia/tsconfig/react.json",
-  "include": ["src/**/*.ts", "src/**/*.tsx"]
+  "include": ["src/**/*.ts", "src/**/*.tsx"],
+  "compilerOptions": {
+    "types": ["bun"]
+  }
 }

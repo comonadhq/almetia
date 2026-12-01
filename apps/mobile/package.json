@@ -20,7 +20,7 @@
     "lint": "bunx --no-install oxlint --deny-warnings .",
     "start": "expo start",
     "test": "bun test src",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "bun check --no-script"
   },
   "dependencies": {
     "@almetia/schemas": "workspace:*",

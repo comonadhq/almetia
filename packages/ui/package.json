@@ -12,7 +12,7 @@
   "scripts": {
     "lint": "bunx --no-install oxlint --deny-warnings . && bunx --no-install react-doctor . --blocking error --no-score --no-supply-chain --yes --no-respect-inline-disables",
     "test": "bun test --pass-with-no-tests",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "bun check --no-script"
   },
   "dependencies": {
     "@ui-sdk/core": "catalog:",
