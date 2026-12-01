@@ -134,6 +134,32 @@ function lwwEntityKeyForTranslatedOp(op: TranslatedSyncPushOp): string | null {
   }
 }
 
+function lwwEntityKeyForOutboxItem(item: OutboxItem): string | null {
+  switch (item.kind) {
+    case "document.triage":
+    case "document.update_progress":
+    case "project.update":
+    case "highlight.standalone.update":
+    case "note.upsert": {
+      let parsedRaw: unknown;
+      try {
+        parsedRaw = JSON.parse(item.payload_json);
+      } catch {
+        return null;
+      }
+      const parsedRecord = JsonRecordSchema.safeParse(parsedRaw);
+      if (!parsedRecord.success) return null;
+      return lwwEntityKeyForTranslatedOp({
+        ...parsedRecord.data,
+        clientOpId: item.client_op_id ?? item.id,
+        kind: item.kind,
+      });
+    }
+    default:
+      return null;
+  }
+}
+
 function recordOutboxCausalAdvance(
   chains: Map<string, OutboxCausalChain>,
   op: TranslatedSyncPushOp,
@@ -879,7 +905,6 @@ export async function flushOutbox(
   const items = options.store.listOutbox({
     spaceId: activeSpaceId,
     status: "queued",
-    dueBeforeIso: nowIso,
   });
 
   let flushedCount = 0;
@@ -891,10 +916,24 @@ export async function flushOutbox(
     readonly item: OutboxItem;
     readonly op: TranslatedSyncPushOp;
   }[] = [];
+  const deferredEntityKeys = new Set<string>();
 
   for (const item of items) {
     if (options.signal?.aborted) {
       return { flushedCount, failedCount, queuedCount, requiresSignIn };
+    }
+    const entityKey = lwwEntityKeyForOutboxItem(item);
+    const isDue =
+      item.next_attempt_at === null || item.next_attempt_at <= nowIso;
+    if (!isDue) {
+      if (entityKey !== null) {
+        deferredEntityKeys.add(entityKey);
+      }
+      continue;
+    }
+    if (entityKey !== null && deferredEntityKeys.has(entityKey)) {
+      queuedCount += 1;
+      continue;
     }
     const normalizedItem: OutboxItem =
       item.client_op_id === null ||
@@ -926,7 +965,22 @@ export async function flushOutbox(
     if (options.signal?.aborted) {
       break;
     }
-    const chunk = readyEntries.slice(offset, offset + SYNC_PUSH_MAX_BATCH_SIZE);
+    const rawChunk = readyEntries.slice(
+      offset,
+      offset + SYNC_PUSH_MAX_BATCH_SIZE,
+    );
+    const chunk: typeof readyEntries = [];
+    for (const entry of rawChunk) {
+      const entityKey = lwwEntityKeyForTranslatedOp(entry.op);
+      if (entityKey !== null && deferredEntityKeys.has(entityKey)) {
+        queuedCount += 1;
+        continue;
+      }
+      chunk.push(entry);
+    }
+    if (chunk.length === 0) {
+      continue;
+    }
     const chunkIds = chunk.map((entry) => entry.item.id);
     options.store.markOutboxInFlight(chunkIds);
     try {
@@ -1002,6 +1056,10 @@ export async function flushOutbox(
               nextAttempt,
               "Missing op result in sync.push response",
             );
+            const missingKey = lwwEntityKeyForTranslatedOp(entry.op);
+            if (missingKey !== null) {
+              deferredEntityKeys.add(missingKey);
+            }
             queuedCount += 1;
             continue;
           }
@@ -1047,6 +1105,10 @@ export async function flushOutbox(
                   nextAttempt,
                   `forbidden_scope: ${opResult.message}`,
                 );
+                const forbiddenKey = lwwEntityKeyForTranslatedOp(entry.op);
+                if (forbiddenKey !== null) {
+                  deferredEntityKeys.add(forbiddenKey);
+                }
                 queuedCount += 1;
                 requiresSignIn = true;
               } else {

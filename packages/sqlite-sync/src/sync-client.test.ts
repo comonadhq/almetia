@@ -841,4 +841,128 @@ describe("@almetia/sqlite-sync B11 sync.push batching and capture_events pull", 
 
     store.close();
   });
+
+  test("defers dependent LWW edits behind backed-off predecessors on the same entity while letting unrelated ops flush", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceId(SPACE_ID);
+
+    store.enqueueSyncOp(
+      {
+        clientOpId: "op-prog-lost-ack",
+        kind: "document.update_progress",
+        documentId: DOC_ID,
+        readingProgress: 0.4,
+        baseSyncSeq: 5,
+      },
+      { spaceId: SPACE_ID, createdAtIso: "2026-11-30T15:00:00.000Z" },
+    );
+
+    const lostAckFlush = await flushOutbox({
+      store,
+      spaceId: SPACE_ID,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-1",
+      nowIso: "2026-11-30T15:01:00.000Z",
+      fetchFn: async () =>
+        new Response(JSON.stringify({ message: "Gateway timeout" }), {
+          status: 503,
+          headers: { "retry-after": "120" },
+        }),
+    });
+    expect(lostAckFlush.queuedCount).toBe(1);
+
+    store.enqueueSyncOp(
+      {
+        clientOpId: "op-triage-dependent",
+        kind: "document.triage",
+        documentId: DOC_ID,
+        readingStatus: "later",
+        baseSyncSeq: 5,
+      },
+      { spaceId: SPACE_ID, createdAtIso: "2026-11-30T15:01:10.000Z" },
+    );
+    store.enqueueSyncOp(
+      {
+        clientOpId: "op-unrelated-after",
+        kind: "project.create",
+        name: "Unrelated After",
+      },
+      { spaceId: SPACE_ID, createdAtIso: "2026-11-30T15:01:11.000Z" },
+    );
+
+    const earlyBatchOpIds: string[] = [];
+    const earlyFlush = await flushOutbox({
+      store,
+      spaceId: SPACE_ID,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-1",
+      nowIso: "2026-11-30T15:01:30.000Z",
+      fetchFn: async (_url, init) => {
+        const parsed = SyncPushInputSchema.parse(
+          JSON.parse(typeof init?.body === "string" ? init.body : "{}"),
+        );
+        for (const op of parsed.ops) earlyBatchOpIds.push(op.clientOpId);
+        return new Response(
+          JSON.stringify({
+            results: parsed.ops.map((op) => ({
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "applied",
+              replayed: false,
+            })),
+          }),
+          { status: 200 },
+        );
+      },
+    });
+    expect(earlyBatchOpIds).toEqual(["op-unrelated-after"]);
+    expect(earlyFlush).toEqual({
+      flushedCount: 1,
+      failedCount: 0,
+      queuedCount: 1,
+      requiresSignIn: false,
+    });
+    expect(store.getOutboxItem("op-triage-dependent")?.status).toBe("queued");
+    expect(store.getOutboxItem("op-triage-dependent")?.attempt_count).toBe(0);
+
+    const recoveryBatchOpIds: string[] = [];
+    const recoveryFlush = await flushOutbox({
+      store,
+      spaceId: SPACE_ID,
+      apiBaseUrl: "http://api.local",
+      authToken: "jwt-1",
+      nowIso: "2026-11-30T15:05:00.000Z",
+      fetchFn: async (_url, init) => {
+        const parsed = SyncPushInputSchema.parse(
+          JSON.parse(typeof init?.body === "string" ? init.body : "{}"),
+        );
+        for (const op of parsed.ops) recoveryBatchOpIds.push(op.clientOpId);
+        return new Response(
+          JSON.stringify({
+            results: parsed.ops.map((op) => ({
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "applied",
+              replayed: op.clientOpId === "op-prog-lost-ack",
+            })),
+          }),
+          { status: 200 },
+        );
+      },
+    });
+    expect(recoveryBatchOpIds).toEqual([
+      "op-prog-lost-ack",
+      "op-triage-dependent",
+    ]);
+    expect(recoveryFlush).toEqual({
+      flushedCount: 2,
+      failedCount: 0,
+      queuedCount: 0,
+      requiresSignIn: false,
+    });
+
+    store.close();
+  });
 });
