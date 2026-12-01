@@ -5,9 +5,11 @@ import {
   documents,
   documentSnapshots,
   highlights,
+  learningEnrolments,
+  notes,
   projectItems,
   recallCards,
-  reviewLogs,
+  reviewEvents,
 } from "@almetia/db";
 import {
   AiService,
@@ -16,16 +18,15 @@ import {
   makeGatewayAiLayer,
 } from "@almetia/domain-ai";
 import {
-  canEnrollDocumentForRecall,
-  clampReviewedAt,
+  clampEventReviewedAt,
+  foldRecallCard,
   type RecallCardState,
+  type RecallEvent,
   type ReviewInput,
-  scheduleRecallCard,
   selectDailyQueue,
 } from "@almetia/domain-recall";
 import { logWarn } from "@almetia/logger";
 import {
-  type BrainState,
   contentHashMaterial,
   type HighlightAnchor,
   HighlightAnchorSchema,
@@ -51,11 +52,16 @@ import {
 } from "drizzle-orm";
 import { Data, Effect, type Layer } from "effect";
 import { z } from "zod";
+import {
+  resolveSpaceProjectPauseScope,
+  setLearningEnrolment,
+  subjectKeyFromColumns,
+} from "./learning";
 import { upsertNoteWithLinks } from "./notes";
 
 const StoredReviewCardSchema = z.object({
   id: z.string(),
-  mode: z.enum(["passive_resurface", "cloze", "qa"]),
+  mode: z.enum(["cloze", "qa"]),
   dueAt: z.string(),
   stability: z.number(),
   difficulty: z.number(),
@@ -100,6 +106,7 @@ export interface ReviewResult {
 export type SubmitRecallReviewOutcome =
   | { readonly kind: "ok"; readonly value: ReviewResult }
   | { readonly kind: "not_found" }
+  | { readonly kind: "not_enrolled"; readonly message: string }
   | { readonly kind: "conflict"; readonly error: ReviewConflict };
 
 function resolveAiLayer(): Layer.Layer<AiService> {
@@ -169,16 +176,20 @@ function isPgErrorCode(error: unknown, code: string): boolean {
   return false;
 }
 
-function asBrainState(value: string | null | undefined): BrainState | null {
-  if (value === "none" || value === "reference" || value === "evergreen") {
-    return value;
-  }
-  return null;
+function asRecallMode(value: string): RecallMode {
+  return value === "qa" ? "qa" : "cloze";
 }
 
-function asRecallMode(value: string): RecallMode {
-  if (value === "cloze" || value === "qa") return value;
-  return "passive_resurface";
+function asReviewRating(value: number | null): ReviewRating | null {
+  switch (value) {
+    case 1:
+    case 2:
+    case 3:
+    case 4:
+      return value;
+    default:
+      return null;
+  }
 }
 
 function asHighlightProvenance(
@@ -448,25 +459,12 @@ export async function createHighlightAndIndex(
     embedding: embedding.length === 1536 ? [...embedding] : null,
   });
 
-  let recallCardCreated = false;
-  const brainStatus = asBrainState(doc.brainStatus);
-  if (brainStatus !== null && canEnrollDocumentForRecall(brainStatus)) {
-    await tx.insert(recallCards).values({
-      spaceId,
-      highlightId: row.id,
-      mode: "passive_resurface",
-      front: row.text,
-      back: row.note,
-    });
-    recallCardCreated = true;
-  }
-
   return {
     kind: "ok",
     value: {
       highlight: serializeHighlightRow(row),
       deduplicated: false,
-      recallCardCreated,
+      recallCardCreated: false,
     },
   };
 }
@@ -894,51 +892,91 @@ export async function getDailyRecallQueue(
   limit: number,
   now: Date = new Date(),
 ) {
-  const rows = await tx
-    .select({
-      card: recallCards,
-      highlightText: highlights.text,
-      highlightNote: highlights.note,
-      highlightAttributedWork: highlights.attributedWork,
-      highlightAttributedTo: highlights.attributedTo,
-      documentId: documents.id,
-      documentTitle: documents.title,
-      documentAuthor: documents.author,
-      documentBrainStatus: documents.brainStatus,
-    })
-    .from(recallCards)
-    .leftJoin(highlights, eq(highlights.id, recallCards.highlightId))
-    .leftJoin(documents, eq(documents.id, highlights.documentId))
-    .where(and(eq(recallCards.spaceId, spaceId), isNull(recallCards.deletedAt)))
-    .orderBy(desc(recallCards.dueAt));
+  const [rows, activeEnrolments, pauseScope] = await Promise.all([
+    tx
+      .select({
+        card: recallCards,
+        highlightText: highlights.text,
+        highlightNote: highlights.note,
+        highlightAttributedWork: highlights.attributedWork,
+        highlightAttributedTo: highlights.attributedTo,
+        documentId: documents.id,
+        documentTitle: documents.title,
+        documentAuthor: documents.author,
+        documentReadingStatus: documents.readingStatus,
+        documentBrainStatus: documents.brainStatus,
+        noteTitle: notes.title,
+      })
+      .from(recallCards)
+      .leftJoin(highlights, eq(highlights.id, recallCards.highlightId))
+      .leftJoin(documents, eq(documents.id, highlights.documentId))
+      .leftJoin(notes, eq(notes.id, recallCards.noteId))
+      .where(
+        and(eq(recallCards.spaceId, spaceId), isNull(recallCards.deletedAt)),
+      )
+      .orderBy(desc(recallCards.dueAt)),
+    tx
+      .select({
+        highlightId: learningEnrolments.highlightId,
+        noteId: learningEnrolments.noteId,
+      })
+      .from(learningEnrolments)
+      .where(
+        and(
+          eq(learningEnrolments.spaceId, spaceId),
+          eq(learningEnrolments.status, "active"),
+          isNull(learningEnrolments.deletedAt),
+        ),
+      ),
+    resolveSpaceProjectPauseScope(tx, spaceId),
+  ]);
 
-  const candidates = rows.map((row) => ({
-    card: {
-      id: row.card.id,
-      mode: asRecallMode(row.card.mode),
-      dueAt: row.card.dueAt,
-      stability: row.card.stability,
-      difficulty: row.card.difficulty,
-      elapsedDays: row.card.elapsedDays,
-      scheduledDays: row.card.scheduledDays,
-      reps: row.card.reps,
-      lapses: row.card.lapses,
-      state: row.card.state,
-      lastReviewAt: row.card.lastReviewAt,
-      muted: row.card.muted,
-    } satisfies RecallCardState,
-    documentBrainStatus: asBrainState(row.documentBrainStatus),
-    front: row.card.front,
-    back: row.card.back,
-    highlightId: row.card.highlightId,
-    highlightNote: row.highlightNote,
-    documentId: row.documentId,
-    documentTitle:
-      row.documentTitle ??
-      row.highlightAttributedWork ??
-      row.highlightAttributedTo,
-    documentAuthor: row.documentAuthor ?? row.highlightAttributedTo,
-  }));
+  const activeSubjectKeys = new Set<string>();
+  for (const row of activeEnrolments) {
+    const key = subjectKeyFromColumns(row.highlightId, row.noteId);
+    if (key !== null) {
+      activeSubjectKeys.add(key);
+    }
+  }
+
+  const candidates = rows.map((row) => {
+    const subjectKey = subjectKeyFromColumns(
+      row.card.highlightId,
+      row.card.noteId,
+    );
+    return {
+      card: {
+        id: row.card.id,
+        mode: asRecallMode(row.card.mode),
+        dueAt: row.card.dueAt,
+        stability: row.card.stability,
+        difficulty: row.card.difficulty,
+        elapsedDays: row.card.elapsedDays,
+        scheduledDays: row.card.scheduledDays,
+        reps: row.card.reps,
+        lapses: row.card.lapses,
+        state: row.card.state,
+        lastReviewAt: row.card.lastReviewAt,
+        muted: row.card.muted,
+      } satisfies RecallCardState,
+      enrolled: subjectKey !== null && activeSubjectKeys.has(subjectKey),
+      pausedByProject:
+        subjectKey !== null && pauseScope.pausedOnlySubjectKeys.has(subjectKey),
+      documentReadingStatus: row.documentReadingStatus,
+      documentBrainStatus: row.documentBrainStatus,
+      front: row.card.front,
+      back: row.card.back,
+      highlightId: row.card.highlightId,
+      highlightNote: row.highlightNote,
+      documentId: row.documentId,
+      documentTitle:
+        row.documentTitle ??
+        row.highlightAttributedWork ??
+        row.highlightAttributedTo ??
+        row.noteTitle,
+      documentAuthor: row.documentAuthor ?? row.highlightAttributedTo,
+    };
+  });
 
   const allDue = selectDailyQueue(candidates, {
     now,
@@ -1063,28 +1101,34 @@ export async function submitRecallReview(
 
   const existingMode = asRecallMode(existing.mode);
 
-  if (input.eventId !== undefined) {
-    const existingLogs = await tx
+  const findExistingEvent = async (clientEventId: string) => {
+    const existingEvents = await tx
       .select({
-        id: reviewLogs.id,
-        cardId: reviewLogs.cardId,
-        rating: reviewLogs.rating,
-        clientEventId: reviewLogs.clientEventId,
-        resultSnapshot: reviewLogs.resultSnapshot,
+        id: reviewEvents.id,
+        mode: reviewEvents.mode,
+        cardId: reviewEvents.cardId,
+        rating: reviewEvents.rating,
+        clientEventId: reviewEvents.clientEventId,
+        resultSnapshot: reviewEvents.resultSnapshot,
       })
-      .from(reviewLogs)
+      .from(reviewEvents)
       .where(
         and(
-          eq(reviewLogs.spaceId, spaceId),
-          eq(reviewLogs.clientEventId, input.eventId),
+          eq(reviewEvents.spaceId, spaceId),
+          eq(reviewEvents.clientEventId, clientEventId),
         ),
       )
       .limit(1);
-    const existingLog = existingLogs[0];
-    if (existingLog !== undefined) {
+    return existingEvents[0];
+  };
+
+  if (input.eventId !== undefined) {
+    const existingEvent = await findExistingEvent(input.eventId);
+    if (existingEvent !== undefined) {
       if (
-        existingLog.cardId === existing.id &&
-        existingLog.rating === input.rating
+        existingEvent.mode === "recall" &&
+        existingEvent.cardId === existing.id &&
+        existingEvent.rating === input.rating
       ) {
         return {
           kind: "ok",
@@ -1103,10 +1147,10 @@ export async function submitRecallReview(
                 syncSeq: existing.syncSeq,
                 syncXid: existing.syncXid,
               },
-              existingLog.resultSnapshot,
+              existingEvent.resultSnapshot,
             ),
-            existingLog.id,
-            existingLog.clientEventId,
+            existingEvent.id,
+            existingEvent.clientEventId,
             true,
           ),
         };
@@ -1116,8 +1160,8 @@ export async function submitRecallReview(
         error: new ReviewConflict({
           eventId: input.eventId,
           cardId: existing.id,
-          existingCardId: existingLog.cardId,
-          existingRating: existingLog.rating,
+          existingCardId: existingEvent.cardId ?? existing.id,
+          existingRating: existingEvent.rating ?? input.rating,
           rating: input.rating,
           message:
             "Review eventId was already submitted for another card or rating",
@@ -1126,45 +1170,96 @@ export async function submitRecallReview(
     }
   }
 
+  const enrolmentWhere =
+    existing.highlightId !== null
+      ? and(
+          eq(learningEnrolments.spaceId, spaceId),
+          eq(learningEnrolments.highlightId, existing.highlightId),
+          eq(learningEnrolments.status, "active"),
+          isNull(learningEnrolments.deletedAt),
+        )
+      : and(
+          eq(learningEnrolments.spaceId, spaceId),
+          eq(learningEnrolments.noteId, existing.noteId ?? ""),
+          eq(learningEnrolments.status, "active"),
+          isNull(learningEnrolments.deletedAt),
+        );
+  const activeEnrolment = await tx
+    .select({ id: learningEnrolments.id })
+    .from(learningEnrolments)
+    .where(enrolmentWhere)
+    .limit(1);
+  if (activeEnrolment[0] === undefined) {
+    return {
+      kind: "not_enrolled",
+      message: "Subject is not actively enrolled in learning",
+    };
+  }
+
   const resolvedEventId = input.eventId ?? randomUUID();
   const parsedClientReviewedAt =
     input.reviewedAt === undefined
-      ? undefined
+      ? null
       : input.reviewedAt instanceof Date
         ? input.reviewedAt
         : new Date(input.reviewedAt);
 
-  const clamped = clampReviewedAt(
-    {
-      cardId: existing.id,
-      rating: input.rating,
-      eventId: resolvedEventId,
-      reviewedAt: parsedClientReviewedAt,
-      reviewDurationMs: input.reviewDurationMs,
-    },
-    {
-      cardCreatedAt: existing.createdAt,
-      lastReviewedAt: existing.lastReviewAt,
-      receivedAt: now,
-    },
+  const clampedAt = clampEventReviewedAt(
+    parsedClientReviewedAt,
+    existing.createdAt,
+    now,
   );
 
-  const state: RecallCardState = {
-    id: existing.id,
-    mode: existingMode,
-    dueAt: existing.dueAt,
-    stability: existing.stability,
-    difficulty: existing.difficulty,
-    elapsedDays: existing.elapsedDays,
-    scheduledDays: existing.scheduledDays,
-    reps: existing.reps,
-    lapses: existing.lapses,
-    state: existing.state,
-    lastReviewAt: existing.lastReviewAt,
-    muted: existing.muted,
-  };
+  const priorRows = await tx
+    .select({
+      clientEventId: reviewEvents.clientEventId,
+      rating: reviewEvents.rating,
+      clientReviewedAt: reviewEvents.clientReviewedAt,
+      receivedAt: reviewEvents.receivedAt,
+      durationMs: reviewEvents.durationMs,
+    })
+    .from(reviewEvents)
+    .where(
+      and(
+        eq(reviewEvents.spaceId, spaceId),
+        eq(reviewEvents.cardId, existing.id),
+        eq(reviewEvents.mode, "recall"),
+      ),
+    );
 
-  const scheduled = scheduleRecallCard(state, input.rating, clamped.reviewedAt);
+  const ledgerEvents: RecallEvent[] = [];
+  for (const row of priorRows) {
+    const rating = asReviewRating(row.rating);
+    if (rating === null) continue;
+    ledgerEvents.push({
+      mode: "recall",
+      clientEventId: row.clientEventId,
+      cardId: existing.id,
+      rating,
+      clientReviewedAt: row.clientReviewedAt,
+      receivedAt: row.receivedAt,
+      durationMs: row.durationMs,
+    });
+  }
+  ledgerEvents.push({
+    mode: "recall",
+    clientEventId: resolvedEventId,
+    cardId: existing.id,
+    rating: input.rating,
+    clientReviewedAt: parsedClientReviewedAt,
+    receivedAt: now,
+    durationMs: input.reviewDurationMs ?? null,
+  });
+
+  const folded = foldRecallCard(
+    {
+      id: existing.id,
+      mode: existingMode,
+      createdAt: existing.createdAt,
+      muted: existing.muted,
+    },
+    ledgerEvents,
+  );
 
   type ReviewWriteResult = {
     readonly cardSnapshot: ReviewResult["card"];
@@ -1178,18 +1273,21 @@ export async function submitRecallReview(
       const updatedCards = await sp
         .update(recallCards)
         .set({
-          dueAt: scheduled.nextCard.dueAt,
-          stability: scheduled.nextCard.stability,
-          difficulty: scheduled.nextCard.difficulty,
-          elapsedDays: scheduled.nextCard.elapsedDays,
-          scheduledDays: scheduled.nextCard.scheduledDays,
-          reps: scheduled.nextCard.reps,
-          lapses: scheduled.nextCard.lapses,
-          state: scheduled.nextCard.state,
-          lastReviewAt: scheduled.nextCard.lastReviewAt,
+          dueAt: folded.dueAt,
+          stability: folded.stability,
+          difficulty: folded.difficulty,
+          elapsedDays: folded.elapsedDays,
+          scheduledDays: folded.scheduledDays,
+          reps: folded.reps,
+          lapses: folded.lapses,
+          state: folded.state,
+          lastReviewAt: folded.lastReviewAt,
         })
         .where(
-          and(eq(recallCards.spaceId, spaceId), eq(recallCards.id, state.id)),
+          and(
+            eq(recallCards.spaceId, spaceId),
+            eq(recallCards.id, existing.id),
+          ),
         )
         .returning({
           syncSeq: recallCards.syncSeq,
@@ -1201,42 +1299,53 @@ export async function submitRecallReview(
       }
 
       const nextCardSnapshot = serializeCardResult({
-        ...scheduled.nextCard,
+        ...folded,
         syncSeq: updatedCard.syncSeq,
         syncXid: updatedCard.syncXid,
       });
 
-      const insertedLogs = await sp
-        .insert(reviewLogs)
+      const fullSnapshot = {
+        ...nextCardSnapshot,
+        elapsedDays: folded.elapsedDays,
+        lastReviewAt: folded.lastReviewAt
+          ? folded.lastReviewAt.toISOString()
+          : null,
+      };
+
+      const insertedEvents = await sp
+        .insert(reviewEvents)
         .values({
           spaceId,
-          cardId: state.id,
           clientEventId: resolvedEventId,
-          rating: scheduled.reviewLog.rating,
-          reviewedAt: scheduled.reviewLog.reviewedAt,
-          clientReviewedAt: clamped.clientReviewedAt,
-          resultSnapshot: nextCardSnapshot,
-          elapsedDays: scheduled.reviewLog.elapsedDays,
-          scheduledDays: scheduled.reviewLog.scheduledDays,
-          reviewDurationMs: input.reviewDurationMs ?? null,
+          mode: "recall",
+          highlightId: existing.highlightId,
+          noteId: existing.noteId,
+          cardId: existing.id,
+          rating: input.rating,
+          surface: null,
+          reviewedAt: clampedAt,
+          clientReviewedAt: parsedClientReviewedAt,
+          receivedAt: now,
+          durationMs: input.reviewDurationMs ?? null,
+          resultSnapshot: fullSnapshot,
         })
         .onConflictDoNothing({
-          target: [reviewLogs.spaceId, reviewLogs.clientEventId],
+          target: [reviewEvents.spaceId, reviewEvents.clientEventId],
         })
         .returning({
-          id: reviewLogs.id,
-          clientEventId: reviewLogs.clientEventId,
+          id: reviewEvents.id,
+          clientEventId: reviewEvents.clientEventId,
         });
 
-      const insertedLog = insertedLogs[0];
-      if (insertedLog === undefined) {
+      const insertedEvent = insertedEvents[0];
+      if (insertedEvent === undefined) {
         return sp.rollback();
       }
 
       return {
         cardSnapshot: nextCardSnapshot,
-        reviewLogId: insertedLog.id,
-        clientEventId: insertedLog.clientEventId,
+        reviewLogId: insertedEvent.id,
+        clientEventId: insertedEvent.clientEventId,
       };
     });
   } catch (error) {
@@ -1246,27 +1355,12 @@ export async function submitRecallReview(
   }
 
   if (written === null) {
-    const racedLogs = await tx
-      .select({
-        id: reviewLogs.id,
-        cardId: reviewLogs.cardId,
-        rating: reviewLogs.rating,
-        clientEventId: reviewLogs.clientEventId,
-        resultSnapshot: reviewLogs.resultSnapshot,
-      })
-      .from(reviewLogs)
-      .where(
-        and(
-          eq(reviewLogs.spaceId, spaceId),
-          eq(reviewLogs.clientEventId, resolvedEventId),
-        ),
-      )
-      .limit(1);
-    const racedLog = racedLogs[0];
+    const racedEvent = await findExistingEvent(resolvedEventId);
     if (
-      racedLog !== undefined &&
-      racedLog.cardId === existing.id &&
-      racedLog.rating === input.rating
+      racedEvent !== undefined &&
+      racedEvent.mode === "recall" &&
+      racedEvent.cardId === existing.id &&
+      racedEvent.rating === input.rating
     ) {
       return {
         kind: "ok",
@@ -1285,10 +1379,10 @@ export async function submitRecallReview(
               syncSeq: existing.syncSeq,
               syncXid: existing.syncXid,
             },
-            racedLog.resultSnapshot,
+            racedEvent.resultSnapshot,
           ),
-          racedLog.id,
-          racedLog.clientEventId,
+          racedEvent.id,
+          racedEvent.clientEventId,
           true,
         ),
       };
@@ -1298,8 +1392,8 @@ export async function submitRecallReview(
       error: new ReviewConflict({
         eventId: resolvedEventId,
         cardId: existing.id,
-        existingCardId: racedLog?.cardId ?? existing.id,
-        existingRating: racedLog?.rating ?? input.rating,
+        existingCardId: racedEvent?.cardId ?? existing.id,
+        existingRating: racedEvent?.rating ?? input.rating,
         rating: input.rating,
         message:
           "Review eventId was already submitted for another card or rating",
@@ -1388,6 +1482,11 @@ export async function upgradeHighlightToActiveCard(
   if (created === undefined) {
     throw new Error("Failed to create active recall card");
   }
+
+  await setLearningEnrolment(tx, spaceId, {
+    subject: { kind: "highlight", highlightId: hl.id },
+    status: "active",
+  });
 
   return {
     card: {

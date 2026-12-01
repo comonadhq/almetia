@@ -28,6 +28,7 @@ import {
   triageDocument,
   updateProject,
   updateStandaloneHighlight,
+  upgradeRecallCard,
 } from "../../../apps/app/src/lib/api";
 import {
   createLatestRequestGuard,
@@ -306,6 +307,11 @@ describe("pilot-m2 B07 Portal M2 end-to-end journey", () => {
     expect(directLookup.highlights.map((item) => item.id)).toEqual([
       standalone.highlight.id,
     ]);
+
+    await upgradeRecallCard(client, {
+      highlightId: standalone.highlight.id,
+      mode: "cloze",
+    });
 
     const todayRecall = await fetchDailyRecall(client, 5);
     expect(todayRecall.cards.length).toBeGreaterThanOrEqual(1);

@@ -1,0 +1,963 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { randomUUID } from "node:crypto";
+import {
+  bootSpaceDb,
+  learningEnrolments,
+  recallCards,
+  reviewEvents,
+  type SpaceDb,
+  withSpaceTransaction,
+} from "@almetia/db";
+import { createInMemoryJobTransport } from "@almetia/jobs";
+import { ClientEventIdSchema, SyncPushInputSchema } from "@almetia/schemas";
+import { and, eq } from "drizzle-orm";
+import { exportJWK, generateKeyPair, SignJWT } from "jose";
+import { z } from "zod";
+import { createApiApp } from "../app";
+import { ALL_SCOPES, type SpacePrincipal } from "../auth/jwks";
+import { pullSpaceDelta, pushSpaceOps } from "./sync";
+
+const DB_URL =
+  process.env.ALMETIA_TEST_DATABASE_URL ??
+  "postgresql://postgres:postgres@127.0.0.1:54922/postgres";
+
+const USER_ID = "d3130001-1111-4111-8111-111111111111";
+
+const RecordEventsResponseSchema = z.object({
+  outcomes: z.array(
+    z.object({
+      clientEventId: z.uuid(),
+      status: z.enum(["recorded", "duplicate", "conflict", "rejected"]),
+      eventId: z.uuid().optional(),
+      reason: z.string().optional(),
+      card: z
+        .object({
+          id: z.uuid(),
+          dueAt: z.iso.datetime(),
+          stability: z.number(),
+          difficulty: z.number(),
+          reps: z.number().int(),
+          lapses: z.number().int(),
+          state: z.number().int(),
+          lastReviewAt: z.iso.datetime().nullable(),
+        })
+        .optional(),
+    }),
+  ),
+});
+
+describe("B13 learning enrolments, review events, project pause, scopes, and sync", () => {
+  let spaceDb: SpaceDb;
+  let privateKey: CryptoKey;
+  let jwksFetch: typeof fetch;
+  let jwt: string;
+  let spaceId: string;
+  let recallReadOnlyPat: string;
+  let recallWriteOnlyPat: string;
+  let fullPat: string;
+
+  async function signUserJwt(userId: string): Promise<string> {
+    return new SignJWT({ sub: userId, role: "authenticated" })
+      .setProtectedHeader({ alg: "ES256", kid: "b13-test-key" })
+      .setIssuer("https://supabase.local/auth/v1")
+      .setAudience("authenticated")
+      .setIssuedAt()
+      .setExpirationTime("1h")
+      .sign(privateKey);
+  }
+
+  beforeAll(async () => {
+    spaceDb = bootSpaceDb({ connectionString: DB_URL, max: 6 });
+    const kp = await generateKeyPair("ES256");
+    privateKey = kp.privateKey;
+    const jwk = await exportJWK(kp.publicKey);
+    jwk.kid = "b13-test-key";
+    jwk.alg = "ES256";
+    jwk.use = "sig";
+
+    jwksFetch = (async () =>
+      new Response(JSON.stringify({ keys: [jwk] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      })) as unknown as typeof fetch;
+
+    await spaceDb.client`
+      delete from auth.users where id = ${USER_ID}::uuid
+    `;
+    await spaceDb.client`
+      insert into auth.users (id, email)
+      values (${USER_ID}::uuid, 'b13-learning@almetia.test')
+    `;
+
+    jwt = await signUserJwt(USER_ID);
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/b13", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+    });
+
+    const spaceResp = await app.request("/v1/space/me", {
+      headers: {
+        authorization: `Bearer ${jwt}`,
+      },
+    });
+    expect(spaceResp.status).toBe(200);
+    spaceId = z.object({ id: z.uuid() }).parse(await spaceResp.json()).id;
+
+    const createPat = async (name: string, scopes: readonly string[]) => {
+      const resp = await app.request("/v1/space/tokens", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${jwt}`,
+        },
+        body: JSON.stringify({ name, scopes }),
+      });
+      expect(resp.status).toBe(200);
+      const parsed = z
+        .object({ rawToken: z.string() })
+        .parse(await resp.json());
+      return parsed.rawToken;
+    };
+
+    recallReadOnlyPat = await createPat("recall-read-only", ["recall:read"]);
+    recallWriteOnlyPat = await createPat("recall-write-only", ["recall:write"]);
+    fullPat = await createPat("b13-full", [...ALL_SCOPES]);
+  });
+
+  afterAll(async () => {
+    await spaceDb.client`
+      delete from auth.users where id = ${USER_ID}::uuid
+    `;
+    await spaceDb.close();
+  });
+
+  test("starts new evergreen Highlights unenrolled, isolates Project pause for shared Highlights, and enforces PAT scopes [prop:learning-project-pause]", async () => {
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/b13", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+    });
+
+    const saveDoc = await app.request("/v1/documents/save-url", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        url: "https://almetia.test/b13-project-pause",
+        title: "Project Pause Architecture",
+      }),
+    });
+    expect(saveDoc.status).toBe(200);
+    const docId = z
+      .object({ document: z.object({ id: z.uuid() }) })
+      .parse(await saveDoc.json()).document.id;
+
+    await app.request("/v1/documents/triage", {
+      method: "PATCH",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        documentId: docId,
+        readingStatus: "archived",
+        brainStatus: "evergreen",
+      }),
+    });
+
+    const createHighlight = async (text: string) => {
+      const resp = await app.request("/v1/highlights", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${jwt}`,
+        },
+        body: JSON.stringify({ documentId: docId, text }),
+      });
+      expect(resp.status).toBe(200);
+      return z
+        .object({
+          highlight: z.object({ id: z.uuid() }),
+          recallCardCreated: z.boolean(),
+        })
+        .parse(await resp.json());
+    };
+
+    const hOnlyA = await createHighlight("Highlight exclusive to Project A.");
+    const hShared = await createHighlight(
+      "Highlight shared between Project A and Project B.",
+    );
+    expect(hOnlyA.recallCardCreated).toBe(false);
+    expect(hShared.recallCardCreated).toBe(false);
+
+    const autoEnrolments = await spaceDb.db
+      .select({ id: learningEnrolments.id })
+      .from(learningEnrolments)
+      .where(eq(learningEnrolments.spaceId, spaceId));
+    expect(autoEnrolments).toHaveLength(0);
+
+    const createProject = async (name: string) => {
+      const resp = await app.request("/v1/projects", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${jwt}`,
+        },
+        body: JSON.stringify({ name, descriptionMarkdown: "" }),
+      });
+      expect(resp.status).toBe(200);
+      return z
+        .object({
+          project: z.object({ id: z.uuid(), learningPaused: z.boolean() }),
+        })
+        .parse(await resp.json()).project;
+    };
+
+    const projectA = await createProject("Paused Scope Project A");
+    const projectB = await createProject("Active Scope Project B");
+    expect(projectA.learningPaused).toBe(false);
+    expect(projectB.learningPaused).toBe(false);
+
+    await app.request("/v1/projects/items", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        projectId: projectA.id,
+        items: [
+          { kind: "highlight", highlightId: hOnlyA.highlight.id },
+          { kind: "highlight", highlightId: hShared.highlight.id },
+        ],
+      }),
+    });
+    await app.request("/v1/projects/items", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        projectId: projectB.id,
+        items: [{ kind: "highlight", highlightId: hShared.highlight.id }],
+      }),
+    });
+
+    for (const hlId of [hOnlyA.highlight.id, hShared.highlight.id]) {
+      const cardResp = await app.request("/v1/recall/cards", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${jwt}`,
+        },
+        body: JSON.stringify({
+          subject: { kind: "highlight", highlightId: hlId },
+          mode: "cloze",
+          front: `Cloze for {{c1::${hlId.slice(0, 8)}}}`,
+        }),
+      });
+      expect(cardResp.status).toBe(200);
+    }
+
+    const pauseResp = await app.request("/v1/projects/learning-paused", {
+      method: "PATCH",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({ projectId: projectA.id, learningPaused: true }),
+    });
+    expect(pauseResp.status).toBe(200);
+    const pausedProject = z
+      .object({ project: z.object({ learningPaused: z.boolean() }) })
+      .parse(await pauseResp.json()).project;
+    expect(pausedProject.learningPaused).toBe(true);
+
+    // Paused Project A scope returns 0 items and projectPaused = true
+    const reviewA = await app.request(
+      `/v1/review/daily?projectId=${projectA.id}`,
+      { headers: { authorization: `Bearer ${fullPat}` } },
+    );
+    expect(reviewA.status).toBe(200);
+    const planA = z
+      .object({
+        projectPaused: z.boolean(),
+        recall: z.array(z.unknown()),
+        rediscover: z.array(z.unknown()),
+        reflect: z.array(z.unknown()),
+      })
+      .parse(await reviewA.json());
+    expect(planA.projectPaused).toBe(true);
+    expect(planA.recall).toHaveLength(0);
+    expect(planA.rediscover).toHaveLength(0);
+
+    // Active Project B scope STILL returns shared Highlight
+    const reviewB = await app.request(
+      `/v1/review/daily?projectId=${projectB.id}`,
+      { headers: { authorization: `Bearer ${fullPat}` } },
+    );
+    expect(reviewB.status).toBe(200);
+    const planB = z
+      .object({
+        projectPaused: z.boolean(),
+        recall: z.array(
+          z.object({
+            subject: z.object({ kind: z.string(), highlightId: z.uuid() }),
+          }),
+        ),
+      })
+      .parse(await reviewB.json());
+    expect(planB.projectPaused).toBe(false);
+    expect(planB.recall.map((r) => r.subject.highlightId)).toEqual([
+      hShared.highlight.id,
+    ]);
+
+    // Space-wide review excludes Project-A-only Highlight while keeping shared Highlight active
+    const reviewSpace = await app.request("/v1/review/daily", {
+      headers: { authorization: `Bearer ${recallReadOnlyPat}` },
+    });
+    expect(reviewSpace.status).toBe(200);
+    const planSpace = z
+      .object({
+        recall: z.array(
+          z.object({
+            subject: z.object({ kind: z.string(), highlightId: z.uuid() }),
+          }),
+        ),
+      })
+      .parse(await reviewSpace.json());
+    expect(planSpace.recall.map((r) => r.subject.highlightId)).toEqual([
+      hShared.highlight.id,
+    ]);
+
+    // PAT scope checks: recall:read without projects:read cannot filter review.daily by projectId
+    const forbiddenProjectReview = await app.request(
+      `/v1/review/daily?projectId=${projectB.id}`,
+      { headers: { authorization: `Bearer ${recallReadOnlyPat}` } },
+    );
+    expect(forbiddenProjectReview.status).toBe(403);
+
+    const forbiddenProjectEnrolments = await app.request(
+      `/v1/learning/enrolments?projectId=${projectB.id}`,
+      { headers: { authorization: `Bearer ${recallReadOnlyPat}` } },
+    );
+    expect(forbiddenProjectEnrolments.status).toBe(403);
+
+    // PAT with recall:write only cannot run learning.bulkPauseProject (needs projects:write too)
+    const forbiddenBulkPause = await app.request(
+      "/v1/learning/bulk-pause-project",
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${recallWriteOnlyPat}`,
+        },
+        body: JSON.stringify({ projectId: projectB.id, status: "paused" }),
+      },
+    );
+    expect(forbiddenBulkPause.status).toBe(403);
+
+    // Full PAT succeeds on bulkPauseProject
+    const okBulkPause = await app.request("/v1/learning/bulk-pause-project", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${fullPat}`,
+      },
+      body: JSON.stringify({ projectId: projectB.id, status: "paused" }),
+    });
+    expect(okBulkPause.status).toBe(200);
+    const bulkBody = z
+      .object({ updatedCount: z.number().int() })
+      .parse(await okBulkPause.json());
+    expect(bulkBody.updatedCount).toBe(1);
+  });
+
+  test("records deterministic Recall folds, non-recall no-ops, conflict detection, and sync round-trip [prop:learning-non-recall-noop]", async () => {
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/b13", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+    });
+
+    const createdHl = await app.request("/v1/highlights/standalone", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        text: "Deterministic fold proof highlight.",
+        provenance: "unverified",
+      }),
+    });
+    expect(createdHl.status).toBe(200);
+    const highlightId = z
+      .object({ highlight: z.object({ id: z.uuid() }) })
+      .parse(await createdHl.json()).highlight.id;
+
+    // Create two identical cards seeded with the same createdAt so we can verify arrival-order invariance
+    const seededAt = new Date("2026-11-15T08:00:00.000Z");
+    const [cardAB, cardBA] = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        await tx
+          .insert(learningEnrolments)
+          .values({
+            spaceId,
+            highlightId,
+            status: "active",
+            enrolledAt: seededAt,
+          })
+          .onConflictDoNothing();
+        const inserted = await tx
+          .insert(recallCards)
+          .values([
+            {
+              spaceId,
+              highlightId,
+              mode: "cloze",
+              front: "Fold order A-B",
+              dueAt: seededAt,
+              createdAt: seededAt,
+            },
+            {
+              spaceId,
+              highlightId,
+              mode: "cloze",
+              front: "Fold order B-A",
+              dueAt: seededAt,
+              createdAt: seededAt,
+            },
+          ])
+          .returning({ id: recallCards.id });
+        const first = inserted[0]?.id;
+        const second = inserted[1]?.id;
+        if (!first || !second) throw new Error("Failed to seed fold cards");
+        return [first, second] as const;
+      },
+    );
+
+    const t1 = "2026-11-16T09:00:00.000Z";
+    const t2 = "2026-11-18T11:30:00.000Z";
+
+    // Card AB receives t1 then t2; Card BA receives t2 then t1
+    const ab1 = await app.request("/v1/review/events", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        events: [
+          {
+            mode: "recall",
+            clientEventId: randomUUID(),
+            cardId: cardAB,
+            rating: 3,
+            reviewedAt: t1,
+          },
+          {
+            mode: "recall",
+            clientEventId: randomUUID(),
+            cardId: cardAB,
+            rating: 4,
+            reviewedAt: t2,
+          },
+        ],
+      }),
+    });
+    expect(ab1.status).toBe(200);
+    const abParsed = RecordEventsResponseSchema.parse(await ab1.json());
+
+    const baEventLate = randomUUID();
+    const ba1 = await app.request("/v1/review/events", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        events: [
+          {
+            mode: "recall",
+            clientEventId: baEventLate,
+            cardId: cardBA,
+            rating: 4,
+            reviewedAt: t2,
+          },
+        ],
+      }),
+    });
+    expect(ba1.status).toBe(200);
+
+    const ba2 = await app.request("/v1/review/events", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        events: [
+          {
+            mode: "recall",
+            clientEventId: randomUUID(),
+            cardId: cardBA,
+            rating: 3,
+            reviewedAt: t1,
+          },
+        ],
+      }),
+    });
+    expect(ba2.status).toBe(200);
+    const baParsed = RecordEventsResponseSchema.parse(await ba2.json());
+
+    const finalAB = abParsed.outcomes[1]?.card;
+    const finalBA = baParsed.outcomes[0]?.card;
+    expect(finalAB).toBeDefined();
+    expect(finalBA).toBeDefined();
+    expect(finalBA?.dueAt).toBe(finalAB?.dueAt);
+    expect(finalBA?.stability).toBe(finalAB?.stability);
+    expect(finalBA?.difficulty).toBe(finalAB?.difficulty);
+    expect(finalBA?.reps).toBe(2);
+    expect(finalBA?.lastReviewAt).toBe(finalAB?.lastReviewAt);
+
+    // Duplicate replay vs conflict on same clientEventId
+    const replayAndConflict = await app.request("/v1/review/events", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        events: [
+          {
+            mode: "recall",
+            clientEventId: baEventLate,
+            cardId: cardBA,
+            rating: 4,
+            reviewedAt: t2,
+          },
+          {
+            mode: "recall",
+            clientEventId: baEventLate,
+            cardId: cardBA,
+            rating: 1,
+            reviewedAt: t2,
+          },
+        ],
+      }),
+    });
+    expect(replayAndConflict.status).toBe(200);
+    const rcParsed = RecordEventsResponseSchema.parse(
+      await replayAndConflict.json(),
+    );
+    expect(rcParsed.outcomes[0]?.status).toBe("duplicate");
+    expect(rcParsed.outcomes[1]?.status).toBe("conflict");
+
+    // Non-recall events (rediscover, reflect, exposure) persist immutably without altering recall_cards
+    const nonRecallResp = await app.request("/v1/review/events", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        events: [
+          {
+            mode: "rediscover",
+            clientEventId: randomUUID(),
+            subject: { kind: "highlight", highlightId },
+            reviewedAt: "2026-11-19T08:00:00.000Z",
+          },
+          {
+            mode: "reflect",
+            clientEventId: randomUUID(),
+            subject: { kind: "highlight", highlightId },
+            reviewedAt: "2026-11-19T08:05:00.000Z",
+            durationMs: 4200,
+          },
+          {
+            mode: "exposure",
+            clientEventId: randomUUID(),
+            subject: { kind: "highlight", highlightId },
+            reviewedAt: "2026-11-19T08:10:00.000Z",
+            surface: "widget",
+          },
+        ],
+      }),
+    });
+    expect(nonRecallResp.status).toBe(200);
+    const nonRecallParsed = RecordEventsResponseSchema.parse(
+      await nonRecallResp.json(),
+    );
+    expect(nonRecallParsed.outcomes.map((o) => o.status)).toEqual([
+      "recorded",
+      "recorded",
+      "recorded",
+    ]);
+
+    const cardAfterNonRecall = await spaceDb.db
+      .select()
+      .from(recallCards)
+      .where(and(eq(recallCards.spaceId, spaceId), eq(recallCards.id, cardAB)))
+      .limit(1);
+    expect(cardAfterNonRecall[0]?.dueAt.toISOString()).toBe(finalAB?.dueAt);
+    expect(cardAfterNonRecall[0]?.reps).toBe(2);
+
+    const nonRecallRows = await spaceDb.db
+      .select({
+        mode: reviewEvents.mode,
+        cardId: reviewEvents.cardId,
+        rating: reviewEvents.rating,
+        surface: reviewEvents.surface,
+      })
+      .from(reviewEvents)
+      .where(
+        and(
+          eq(reviewEvents.spaceId, spaceId),
+          eq(reviewEvents.highlightId, highlightId),
+        ),
+      );
+    const exposureRow = nonRecallRows.find((r) => r.mode === "exposure");
+    expect(exposureRow).toEqual({
+      mode: "exposure",
+      cardId: null,
+      rating: null,
+      surface: "widget",
+    });
+
+    // Push & pull sync round-trip for new learning/review ops
+    const fullPrincipal: SpacePrincipal = {
+      kind: "jwt",
+      userId: USER_ID,
+      spaceId,
+      scopes: [...ALL_SCOPES],
+    };
+    const pushRes = await pushSpaceOps(
+      spaceDb,
+      fullPrincipal,
+      createInMemoryJobTransport(),
+      SyncPushInputSchema.parse({
+        ops: [
+          {
+            clientOpId: `b13-enrol-${Date.now()}`,
+            kind: "learning.enrolment.set",
+            subject: { kind: "highlight", highlightId },
+            status: "paused",
+          },
+          {
+            clientOpId: `b13-evt-${Date.now()}`,
+            kind: "review.event.record",
+            event: {
+              mode: "recall",
+              clientEventId: ClientEventIdSchema.parse(randomUUID()),
+              cardId: cardAB,
+              rating: 3,
+              reviewedAt: "2026-11-20T09:00:00.000Z",
+            },
+          },
+        ],
+      }),
+    );
+    expect(pushRes.results[0]?.status).toBe("applied");
+    expect(pushRes.results[1]?.status).toBe("rejected");
+    if (pushRes.results[1]?.status === "rejected") {
+      expect(pushRes.results[1].reason).toBe("not_enrolled");
+    }
+
+    const pulled = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) =>
+        pullSpaceDelta(tx, spaceId, { sinceXid: 0, sinceSeq: 0, limit: 500 }),
+    );
+    expect(pulled.learningEnrolments.length).toBeGreaterThanOrEqual(1);
+    expect(pulled.reviewEvents.length).toBeGreaterThanOrEqual(7);
+    const pulledCard = pulled.recallCards.find((c) => c.id === cardAB);
+    expect(pulledCard?.stability).toBeCloseTo(finalAB?.stability ?? 0, 4);
+    expect(pulledCard?.difficulty).toBeCloseTo(finalAB?.difficulty ?? 0, 4);
+    expect(pulledCard?.createdAt).toBe(seededAt.toISOString());
+  });
+
+  test("excludes Highlights on unread none Documents from recall.dailyGet and review.daily until triaged out of unread none", async () => {
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/b13", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+    });
+
+    const saveDoc = await app.request("/v1/documents/save-url", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        url: "https://almetia.test/b13-unread-none-doc",
+        title: "Unread Inbox None Document",
+      }),
+    });
+    expect(saveDoc.status).toBe(200);
+    const docId = z
+      .object({ document: z.object({ id: z.uuid() }) })
+      .parse(await saveDoc.json()).document.id;
+
+    const hlResp = await app.request("/v1/highlights", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        documentId: docId,
+        text: "Highlight inside an unread inbox none document.",
+      }),
+    });
+    expect(hlResp.status).toBe(200);
+    const hlId = z
+      .object({ highlight: z.object({ id: z.uuid() }) })
+      .parse(await hlResp.json()).highlight.id;
+
+    const cardResp = await app.request("/v1/recall/cards", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        subject: { kind: "highlight", highlightId: hlId },
+        mode: "cloze",
+        front: "Unread {{c1::none}} card",
+      }),
+    });
+    expect(cardResp.status).toBe(200);
+    const cardId = z
+      .object({ card: z.object({ id: z.uuid() }) })
+      .parse(await cardResp.json()).card.id;
+
+    const dailyRecallWhileUnread = await app.request(
+      "/v1/recall/daily?limit=50",
+      {
+        headers: { authorization: `Bearer ${jwt}` },
+      },
+    );
+    expect(dailyRecallWhileUnread.status).toBe(200);
+    const dailyRecallCards = z
+      .object({ cards: z.array(z.object({ id: z.uuid() })) })
+      .parse(await dailyRecallWhileUnread.json()).cards;
+    expect(dailyRecallCards.some((card) => card.id === cardId)).toBe(false);
+
+    const dailyReviewWhileUnread = await app.request(
+      "/v1/review/daily?recallLimit=50&rediscoverLimit=50&reflectLimit=20",
+      { headers: { authorization: `Bearer ${jwt}` } },
+    );
+    expect(dailyReviewWhileUnread.status).toBe(200);
+    const dailyPlanWhileUnread = z
+      .object({
+        recall: z.array(z.object({ cardId: z.uuid() })),
+        rediscover: z.array(
+          z.object({
+            subject: z.union([
+              z.object({ kind: z.literal("highlight"), highlightId: z.uuid() }),
+              z.object({ kind: z.literal("note"), noteId: z.uuid() }),
+            ]),
+          }),
+        ),
+        reflect: z.array(
+          z.object({
+            subject: z.union([
+              z.object({ kind: z.literal("highlight"), highlightId: z.uuid() }),
+              z.object({ kind: z.literal("note"), noteId: z.uuid() }),
+            ]),
+          }),
+        ),
+      })
+      .parse(await dailyReviewWhileUnread.json());
+    expect(dailyPlanWhileUnread.recall.some((c) => c.cardId === cardId)).toBe(
+      false,
+    );
+    expect(
+      dailyPlanWhileUnread.rediscover.some(
+        (item) =>
+          item.subject.kind === "highlight" &&
+          item.subject.highlightId === hlId,
+      ),
+    ).toBe(false);
+    expect(
+      dailyPlanWhileUnread.reflect.some(
+        (item) =>
+          item.subject.kind === "highlight" &&
+          item.subject.highlightId === hlId,
+      ),
+    ).toBe(false);
+
+    const triageResp = await app.request("/v1/documents/triage", {
+      method: "PATCH",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        documentId: docId,
+        readingStatus: "archived",
+        brainStatus: "none",
+      }),
+    });
+    expect(triageResp.status).toBe(200);
+
+    const dailyRecallAfterArchive = await app.request(
+      "/v1/recall/daily?limit=50",
+      { headers: { authorization: `Bearer ${jwt}` } },
+    );
+    expect(dailyRecallAfterArchive.status).toBe(200);
+    const cardsAfterArchive = z
+      .object({ cards: z.array(z.object({ id: z.uuid() })) })
+      .parse(await dailyRecallAfterArchive.json()).cards;
+    expect(cardsAfterArchive.some((card) => card.id === cardId)).toBe(true);
+  });
+
+  test("returns stale_base conflict on learning.enrolment.set when baseSyncSeq or baseUpdatedAt is stale", async () => {
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/b13", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+    });
+
+    const hlResp = await app.request("/v1/highlights/standalone", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        text: "Stale base enrolment guard highlight",
+        provenance: "unverified",
+      }),
+    });
+    expect(hlResp.status).toBe(200);
+    const highlightId = z
+      .object({ highlight: z.object({ id: z.uuid() }) })
+      .parse(await hlResp.json()).highlight.id;
+
+    const activeResp = await app.request("/v1/learning/enrolment", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        subject: { kind: "highlight", highlightId },
+        status: "active",
+      }),
+    });
+    expect(activeResp.status).toBe(200);
+    const v1 = z
+      .object({
+        enrolment: z.object({
+          id: z.uuid(),
+          syncSeq: z.number(),
+          updatedAt: z.string(),
+        }),
+      })
+      .parse(await activeResp.json()).enrolment;
+
+    const pauseResp = await app.request("/v1/learning/enrolment", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        subject: { kind: "highlight", highlightId },
+        status: "paused",
+      }),
+    });
+    expect(pauseResp.status).toBe(200);
+    const v2 = z
+      .object({
+        enrolment: z.object({
+          id: z.uuid(),
+          syncSeq: z.number(),
+          updatedAt: z.string(),
+        }),
+      })
+      .parse(await pauseResp.json()).enrolment;
+    expect(v2.syncSeq).toBeGreaterThan(v1.syncSeq);
+
+    const principal: SpacePrincipal = {
+      kind: "jwt",
+      userId: USER_ID,
+      spaceId,
+      scopes: [...ALL_SCOPES],
+    };
+
+    const stalePush = await pushSpaceOps(
+      spaceDb,
+      principal,
+      createInMemoryJobTransport(),
+      SyncPushInputSchema.parse({
+        ops: [
+          {
+            clientOpId: `b13-stale-seq-${randomUUID()}`,
+            kind: "learning.enrolment.set",
+            subject: { kind: "highlight", highlightId },
+            status: "active",
+            baseSyncSeq: v1.syncSeq,
+          },
+          {
+            clientOpId: `b13-stale-ts-${randomUUID()}`,
+            kind: "learning.enrolment.set",
+            subject: { kind: "highlight", highlightId },
+            status: "active",
+            baseUpdatedAt: "2020-01-01T00:00:00.000Z",
+          },
+        ],
+      }),
+    );
+
+    expect(stalePush.results[0]?.status).toBe("conflict");
+    if (stalePush.results[0]?.status === "conflict") {
+      expect(stalePush.results[0].reason).toBe("stale_base");
+      expect(stalePush.results[0].serverRecord?.status).toBe("paused");
+    }
+    expect(stalePush.results[1]?.status).toBe("conflict");
+    if (stalePush.results[1]?.status === "conflict") {
+      expect(stalePush.results[1].reason).toBe("stale_base");
+    }
+
+    const [rowAfterStale] = await spaceDb.db
+      .select()
+      .from(learningEnrolments)
+      .where(
+        and(
+          eq(learningEnrolments.spaceId, spaceId),
+          eq(learningEnrolments.highlightId, highlightId),
+        ),
+      );
+    expect(rowAfterStale?.status).toBe("paused");
+
+    const freshPush = await pushSpaceOps(
+      spaceDb,
+      principal,
+      createInMemoryJobTransport(),
+      SyncPushInputSchema.parse({
+        ops: [
+          {
+            clientOpId: `b13-fresh-seq-${randomUUID()}`,
+            kind: "learning.enrolment.set",
+            subject: { kind: "highlight", highlightId },
+            status: "active",
+            baseSyncSeq: v2.syncSeq,
+          },
+        ],
+      }),
+    );
+    expect(freshPush.results[0]?.status).toBe("applied");
+  });
+});

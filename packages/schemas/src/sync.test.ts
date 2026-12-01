@@ -118,6 +118,35 @@ function makeSampleOps() {
       projectId: UUID_A,
       fallbackToInbox: true,
     },
+    {
+      clientOpId: "op-15",
+      kind: "learning.enrolment.set",
+      subject: { kind: "highlight", highlightId: UUID_A },
+      status: "active",
+    },
+    {
+      clientOpId: "op-16",
+      kind: "learning.enrolment.bulk_pause",
+      projectId: UUID_A,
+      status: "paused",
+    },
+    {
+      clientOpId: "op-17",
+      kind: "project.learning_pause.set",
+      projectId: UUID_A,
+      learningPaused: true,
+    },
+    {
+      clientOpId: "op-18",
+      kind: "review.event.record",
+      event: {
+        mode: "recall",
+        clientEventId: UUID_B,
+        cardId: UUID_A,
+        rating: 3,
+        reviewedAt: ISO_TS,
+      },
+    },
   ] as const;
 }
 
@@ -148,7 +177,7 @@ describe("sync.push and capture_events pull schemas", () => {
     );
   });
 
-  test("parses all 14 discriminated op kinds, rejects missing triage statuses, and rejects unknown keys", () => {
+  test("parses all 18 discriminated op kinds, rejects missing triage statuses, and rejects unknown keys", () => {
     const sample = makeSampleOps();
     const parsed = SyncPushInputSchema.parse({ ops: [...sample] });
     expect(parsed.ops.map((op) => op.kind)).toEqual([...SYNC_PUSH_OP_KINDS]);
@@ -260,7 +289,7 @@ describe("sync.push and capture_events pull schemas", () => {
         entityId: UUID_A,
         card: {
           id: UUID_A,
-          mode: "passive_resurface",
+          mode: "cloze",
           dueAt: ISO_TS,
           reps: 2,
           syncSeq: 12,

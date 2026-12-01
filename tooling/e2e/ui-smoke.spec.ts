@@ -432,7 +432,7 @@ async function createSeededUser(): Promise<SeededSession> {
       }),
     });
 
-    await fetch(`${API_BASE_URL}/v1/highlights`, {
+    const smokeHlResp = await fetch(`${API_BASE_URL}/v1/highlights`, {
       method: "POST",
       headers: apiHeaders,
       body: JSON.stringify({
@@ -454,6 +454,24 @@ async function createSeededUser(): Promise<SeededSession> {
           : {}),
       }),
     });
+    if (smokeHlResp.ok) {
+      const smokeHl = (await smokeHlResp.json()) as {
+        highlight?: { id?: string };
+      };
+      if (typeof smokeHl.highlight?.id === "string") {
+        await fetch(`${API_BASE_URL}/v1/recall/cards`, {
+          method: "POST",
+          headers: apiHeaders,
+          body: JSON.stringify({
+            subject: { kind: "highlight", highlightId: smokeHl.highlight.id },
+            mode: "cloze",
+            front:
+              "Clear visual contrast keeps {{c1::daily reading and recall}} calm across light and dark modes.",
+            back: "daily reading and recall",
+          }),
+        });
+      }
+    }
 
     if (snapV1Id.length > 0) {
       await fetch(`${API_BASE_URL}/v1/highlights`, {

@@ -444,6 +444,8 @@ describe("@almetia/sqlite-sync", () => {
       projects: 0,
       projectItems: 0,
       captureEvents: 0,
+      learningEnrolments: 0,
+      reviewEvents: 0,
       syncMeta: 3,
       syncOutbox: 1,
     });
@@ -460,6 +462,8 @@ describe("@almetia/sqlite-sync", () => {
       projects: 0,
       projectItems: 0,
       captureEvents: 0,
+      learningEnrolments: 0,
+      reviewEvents: 0,
       syncMeta: 0,
       syncOutbox: 0,
     });
@@ -1259,6 +1263,20 @@ describe("@almetia/sqlite-sync", () => {
         },
       ],
       notes: [],
+      learningEnrolments: [
+        {
+          id: "enr-ack-1",
+          spaceId: "space-a",
+          highlightId: "hl-ack-1",
+          noteId: null,
+          status: "active",
+          enrolledAt: "2026-11-30T00:00:02.000Z",
+          syncSeq: 10,
+          syncXid: 100,
+          updatedAt: "2026-11-30T00:00:02.000Z",
+          deletedAt: null,
+        },
+      ],
     };
     store.applyDelta(initialDelta);
 
@@ -1431,7 +1449,7 @@ describe("@almetia/sqlite-sync", () => {
           id: cardId,
           spaceId: "space-1",
           highlightId: "hl-1",
-          mode: "passive_resurface",
+          mode: "cloze",
           front: "Metis operates in shifting terrain.",
           back: null,
           dueAt: "2026-11-29T09:00:00.000Z",
@@ -1443,6 +1461,20 @@ describe("@almetia/sqlite-sync", () => {
         },
       ],
       notes: [],
+      learningEnrolments: [
+        {
+          id: "enr-local-1",
+          spaceId: "space-1",
+          highlightId: "hl-1",
+          noteId: null,
+          status: "active",
+          enrolledAt: "2026-11-29T10:02:00.000Z",
+          syncSeq: 20,
+          syncXid: 0,
+          updatedAt: "2026-11-29T10:02:00.000Z",
+          deletedAt: null,
+        },
+      ],
     });
 
     expect(store.listDueRecallCards(nowIso, 15).map((c) => c.id)).toEqual([
@@ -1637,6 +1669,20 @@ describe("@almetia/sqlite-sync", () => {
         },
       ],
       notes: [],
+      learningEnrolments: [
+        {
+          id: "enr-replay-ack",
+          spaceId: "space-a",
+          highlightId: "hl-replay-ack",
+          noteId: null,
+          status: "active",
+          enrolledAt: dueInitial,
+          syncSeq: 14,
+          syncXid: 100,
+          updatedAt: dueInitial,
+          deletedAt: null,
+        },
+      ],
     });
 
     recordReview(store, {
@@ -2036,6 +2082,7 @@ describe("@almetia/sqlite-sync", () => {
         name: "Stoicism",
         description_markdown: "Daily notes",
         status: "active",
+        learning_paused: 0,
         sync_seq: 9,
       },
     ]);
@@ -2111,6 +2158,8 @@ describe("@almetia/sqlite-sync", () => {
       projects: 0,
       projectItems: 0,
       captureEvents: 0,
+      learningEnrolments: 0,
+      reviewEvents: 0,
       syncMeta: 0,
       syncOutbox: 0,
     });
@@ -2322,6 +2371,20 @@ describe("@almetia/sqlite-sync", () => {
       ],
       recallCards: [],
       notes: [],
+      learningEnrolments: [
+        {
+          id: "enr-conv",
+          spaceId: "space-hl",
+          highlightId: "hl-conv",
+          noteId: null,
+          status: "active",
+          enrolledAt: "2026-11-30T02:00:00.000Z",
+          syncSeq: 22,
+          syncXid: 51,
+          updatedAt: "2026-11-30T02:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
     });
 
     expect(postStore.listHighlights("doc-1")).toEqual([]);
@@ -2475,6 +2538,20 @@ describe("@almetia/sqlite-sync", () => {
         },
       ],
       notes: [],
+      learningEnrolments: [
+        {
+          id: "enr-keeper",
+          spaceId: "space-reassign",
+          highlightId: "hl-keeper",
+          noteId: null,
+          status: "active",
+          enrolledAt: "2026-11-30T02:00:00.000Z",
+          syncSeq: 5,
+          syncXid: 61,
+          updatedAt: "2026-11-30T02:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
     });
 
     const due = store.listDueRecallCards("2026-11-30T03:00:00.000Z");
@@ -3816,7 +3893,523 @@ describe("@almetia/sqlite-sync", () => {
       baseSyncSeq: 7,
       baseUpdatedAt: "2026-12-01T09:00:00.000Z",
     });
+    store.close();
+  });
 
+  test("rewinds pull cursor once on pre-B13 DB, syncs learning_enrolments/review_events/FSRS recall_cards, and isolates paused Projects [prop:learning-rls-sync]", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceId("space-b13");
+    driver.run(
+      "insert or replace into sync_meta (key, value) values ('cursor_xid', '700'), ('cursor_seq', '88')",
+    );
+    // Simulate a pre-B13 client that has capture_events but lacks learning_enrolments & review_events
+    driver.exec("drop table learning_enrolments; drop table review_events;");
+
+    store.initSchema();
+    expect(store.getSyncCursor()).toEqual({ xid: 0, seq: 0 });
+
+    const nowIso = "2026-12-01T12:00:00.000Z";
+    store.applyDelta({
+      cursorXid: 710,
+      cursorSeq: 95,
+      nextCursor: { xid: 710, seq: 95 },
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [
+        {
+          id: "hl-paused-only",
+          spaceId: "space-b13",
+          documentId: null,
+          text: "Only in paused project",
+          note: null,
+          color: null,
+          locationStart: null,
+          contentHash: "h-po",
+          syncSeq: 90,
+          syncXid: 710,
+          updatedAt: nowIso,
+          deletedAt: null,
+        },
+        {
+          id: "hl-shared",
+          spaceId: "space-b13",
+          documentId: null,
+          text: "Shared with active project",
+          note: null,
+          color: null,
+          locationStart: null,
+          contentHash: "h-sh",
+          syncSeq: 91,
+          syncXid: 710,
+          updatedAt: nowIso,
+          deletedAt: null,
+        },
+      ],
+      recallCards: [
+        {
+          id: "card-paused-only",
+          spaceId: "space-b13",
+          highlightId: "hl-paused-only",
+          noteId: null,
+          mode: "cloze",
+          front: "Paused card",
+          back: null,
+          dueAt: "2026-12-01T08:00:00.000Z",
+          stability: 4.5,
+          difficulty: 5.1,
+          elapsedDays: 2,
+          scheduledDays: 4,
+          reps: 2,
+          lapses: 0,
+          state: 2,
+          lastReviewAt: "2026-11-29T08:00:00.000Z",
+          muted: false,
+          syncSeq: 92,
+          syncXid: 710,
+          createdAt: "2026-11-20T08:00:00.000Z",
+          updatedAt: nowIso,
+          deletedAt: null,
+        },
+        {
+          id: "card-shared",
+          spaceId: "space-b13",
+          highlightId: "hl-shared",
+          noteId: null,
+          mode: "qa",
+          front: "Shared card",
+          back: "Answer",
+          dueAt: "2026-12-01T08:00:00.000Z",
+          stability: 3.2,
+          difficulty: 4.8,
+          elapsedDays: 1,
+          scheduledDays: 3,
+          reps: 1,
+          lapses: 0,
+          state: 2,
+          lastReviewAt: "2026-11-30T08:00:00.000Z",
+          muted: false,
+          syncSeq: 93,
+          syncXid: 710,
+          createdAt: "2026-11-20T08:00:00.000Z",
+          updatedAt: nowIso,
+          deletedAt: null,
+        },
+      ],
+      notes: [],
+      projects: [
+        {
+          id: "proj-paused",
+          spaceId: "space-b13",
+          name: "Paused Project",
+          descriptionMarkdown: "",
+          status: "active",
+          learningPaused: true,
+          syncSeq: 90,
+          syncXid: 710,
+          updatedAt: nowIso,
+          deletedAt: null,
+        },
+        {
+          id: "proj-active",
+          spaceId: "space-b13",
+          name: "Active Project",
+          descriptionMarkdown: "",
+          status: "active",
+          learningPaused: false,
+          syncSeq: 90,
+          syncXid: 710,
+          updatedAt: nowIso,
+          deletedAt: null,
+        },
+      ],
+      projectItems: [
+        {
+          id: "pi-p1",
+          spaceId: "space-b13",
+          projectId: "proj-paused",
+          documentId: null,
+          highlightId: "hl-paused-only",
+          noteId: null,
+          syncSeq: 91,
+          syncXid: 710,
+          updatedAt: nowIso,
+          deletedAt: null,
+        },
+        {
+          id: "pi-p2",
+          spaceId: "space-b13",
+          projectId: "proj-paused",
+          documentId: null,
+          highlightId: "hl-shared",
+          noteId: null,
+          syncSeq: 91,
+          syncXid: 710,
+          updatedAt: nowIso,
+          deletedAt: null,
+        },
+        {
+          id: "pi-a1",
+          spaceId: "space-b13",
+          projectId: "proj-active",
+          documentId: null,
+          highlightId: "hl-shared",
+          noteId: null,
+          syncSeq: 91,
+          syncXid: 710,
+          updatedAt: nowIso,
+          deletedAt: null,
+        },
+      ],
+      learningEnrolments: [
+        {
+          id: "enr-po",
+          spaceId: "space-b13",
+          highlightId: "hl-paused-only",
+          noteId: null,
+          status: "active",
+          enrolledAt: nowIso,
+          syncSeq: 94,
+          syncXid: 710,
+          updatedAt: nowIso,
+          deletedAt: null,
+        },
+        {
+          id: "enr-sh",
+          spaceId: "space-b13",
+          highlightId: "hl-shared",
+          noteId: null,
+          status: "active",
+          enrolledAt: nowIso,
+          syncSeq: 94,
+          syncXid: 710,
+          updatedAt: nowIso,
+          deletedAt: null,
+        },
+      ],
+      reviewEvents: [
+        {
+          id: "rev-1",
+          spaceId: "space-b13",
+          clientEventId: "11111111-1111-4111-8111-111111111111",
+          mode: "recall",
+          highlightId: "hl-shared",
+          noteId: null,
+          cardId: "card-shared",
+          rating: 3,
+          surface: null,
+          reviewedAt: "2026-11-30T08:00:00.000Z",
+          clientReviewedAt: "2026-11-30T08:00:00.000Z",
+          receivedAt: "2026-11-30T08:01:00.000Z",
+          durationMs: 1200,
+          syncSeq: 95,
+          syncXid: 710,
+          createdAt: "2026-11-30T08:01:00.000Z",
+        },
+      ],
+    });
+
+    // Re-running initSchema after tables exist must NOT reset cursor again
+    store.initSchema();
+    expect(store.getSyncCursor()).toEqual({ xid: 710, seq: 95 });
+
+    const due = store.listDueRecallCards(nowIso, 15);
+    expect(due.map((c) => c.id)).toEqual(["card-shared"]);
+    expect(due[0]?.stability).toBe(3.2);
+    expect(due[0]?.difficulty).toBe(4.8);
+    expect(due[0]?.created_at).toBe("2026-11-20T08:00:00.000Z");
+
+    expect(store.listLearningEnrolments("active")).toHaveLength(2);
+    expect(store.listReviewEvents("card-shared")).toHaveLength(1);
+    expect(store.getTableRowCounts().learningEnrolments).toBe(2);
+    expect(store.getTableRowCounts().reviewEvents).toBe(1);
+
+    // Enqueueing review.event.record for recall suppresses card-shared offline
+    store.enqueueSyncOp(
+      {
+        clientOpId: "22222222-2222-4222-8222-222222222222",
+        kind: "review.event.record",
+        event: {
+          mode: "recall",
+          clientEventId: "22222222-2222-4222-8222-222222222222",
+          cardId: "card-shared",
+          rating: 3,
+          reviewedAt: nowIso,
+        },
+      },
+      { spaceId: "space-b13" },
+    );
+    expect(store.listDueRecallCards(nowIso, 15)).toEqual([]);
+
+    wipe(store);
+    expect(store.getTableRowCounts().learningEnrolments).toBe(0);
+    expect(store.getTableRowCounts().reviewEvents).toBe(0);
+    store.close();
+  });
+
+  test("excludes active enrolled Recall Cards on unread none Documents in listDueRecallCards", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceId("space-unread-none");
+
+    const nowIso = "2026-12-01T12:00:00.000Z";
+    store.applyDelta({
+      cursorSeq: 10,
+      cursorXid: 10,
+      hasMore: false,
+      documents: [
+        {
+          id: "doc-unread-none",
+          spaceId: "space-unread-none",
+          kind: "web",
+          title: "Unread None Doc",
+          author: null,
+          canonicalUrl: "https://almetia.test/unread",
+          readingStatus: "inbox",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          syncSeq: 1,
+          syncXid: 10,
+          updatedAt: nowIso,
+          deletedAt: null,
+        },
+        {
+          id: "doc-archived-none",
+          spaceId: "space-unread-none",
+          kind: "web",
+          title: "Archived None Doc",
+          author: null,
+          canonicalUrl: "https://almetia.test/archived",
+          readingStatus: "archived",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 1,
+          syncSeq: 2,
+          syncXid: 10,
+          updatedAt: nowIso,
+          deletedAt: null,
+        },
+      ],
+      snapshots: [],
+      highlights: [
+        {
+          id: "hl-unread",
+          spaceId: "space-unread-none",
+          documentId: "doc-unread-none",
+          text: "Unread none highlight",
+          note: null,
+          color: null,
+          locationStart: null,
+          contentHash: "hash-u",
+          syncSeq: 3,
+          syncXid: 10,
+          updatedAt: nowIso,
+          deletedAt: null,
+        },
+        {
+          id: "hl-archived",
+          spaceId: "space-unread-none",
+          documentId: "doc-archived-none",
+          text: "Archived none highlight",
+          note: null,
+          color: null,
+          locationStart: null,
+          contentHash: "hash-a",
+          syncSeq: 4,
+          syncXid: 10,
+          updatedAt: nowIso,
+          deletedAt: null,
+        },
+      ],
+      recallCards: [
+        {
+          id: "card-unread",
+          spaceId: "space-unread-none",
+          highlightId: "hl-unread",
+          noteId: null,
+          mode: "cloze",
+          front: "Unread card",
+          back: null,
+          dueAt: "2026-12-01T10:00:00.000Z",
+          reps: 0,
+          muted: false,
+          syncSeq: 5,
+          syncXid: 10,
+          updatedAt: nowIso,
+          deletedAt: null,
+        },
+        {
+          id: "card-archived",
+          spaceId: "space-unread-none",
+          highlightId: "hl-archived",
+          noteId: null,
+          mode: "cloze",
+          front: "Archived card",
+          back: null,
+          dueAt: "2026-12-01T10:00:00.000Z",
+          reps: 0,
+          muted: false,
+          syncSeq: 6,
+          syncXid: 10,
+          updatedAt: nowIso,
+          deletedAt: null,
+        },
+      ],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+      learningEnrolments: [
+        {
+          id: "enrol-unread",
+          spaceId: "space-unread-none",
+          highlightId: "hl-unread",
+          noteId: null,
+          status: "active",
+          enrolledAt: nowIso,
+          syncSeq: 7,
+          syncXid: 10,
+          updatedAt: nowIso,
+          deletedAt: null,
+        },
+        {
+          id: "enrol-archived",
+          spaceId: "space-unread-none",
+          highlightId: "hl-archived",
+          noteId: null,
+          status: "active",
+          enrolledAt: nowIso,
+          syncSeq: 8,
+          syncXid: 10,
+          updatedAt: nowIso,
+          deletedAt: null,
+        },
+      ],
+      reviewEvents: [],
+    });
+
+    const due = store.listDueRecallCards(nowIso, 15);
+    expect(due.map((c) => c.id)).toEqual(["card-archived"]);
+    store.close();
+  });
+
+  test("deletes retired passive_resurface cards during initSchema upgrade so backfilled enrolments never resurface stale cards", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    driver.exec(`
+      create table sync_meta (
+        key text primary key,
+        value text not null
+      );
+      create table recall_cards (
+        id text primary key,
+        space_id text not null,
+        highlight_id text,
+        note_id text,
+        mode text not null,
+        front text not null,
+        back text,
+        due_at text not null,
+        reps integer not null default 0,
+        muted integer not null default 0,
+        sync_seq integer not null default 0,
+        sync_xid integer not null default 0,
+        updated_at text not null,
+        deleted_at text
+      );
+      create table acknowledged_reviews (
+        card_id text primary key,
+        space_id text not null,
+        base_sync_xid integer not null default 0,
+        base_sync_seq integer not null default 0,
+        reviewed_sync_xid integer,
+        reviewed_sync_seq integer,
+        acknowledged_at text not null
+      );
+    `);
+    const nowIso = "2026-12-01T12:00:00.000Z";
+    driver.run(
+      "insert into sync_meta (key, value) values ('active_space_id', 'space-upgrade'), ('cursor_xid', '400'), ('cursor_seq', '80')",
+    );
+    driver.run(
+      `insert into recall_cards (
+         id, space_id, highlight_id, note_id, mode, front, back, due_at,
+         reps, muted, sync_seq, sync_xid, updated_at, deleted_at
+       ) values
+         ('card-passive-old', 'space-upgrade', 'hl-1', null, 'passive_resurface', 'Passive quote', null, '2026-12-01T08:00:00.000Z', 2, 0, 10, 400, ?, null),
+         ('card-cloze-live', 'space-upgrade', 'hl-1', null, 'cloze', 'Active {{c1::cloze}}', null, '2026-12-01T09:00:00.000Z', 1, 0, 11, 400, ?, null)`,
+      [nowIso, nowIso],
+    );
+    driver.run(
+      `insert into acknowledged_reviews (
+         card_id, space_id, base_sync_xid, base_sync_seq, acknowledged_at
+       ) values ('card-passive-old', 'space-upgrade', 400, 10, ?)`,
+      [nowIso],
+    );
+
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+
+    expect(store.getSyncCursor()).toEqual({ xid: 0, seq: 0 });
+    expect(store.listRecallCards().map((c) => c.id)).toEqual([
+      "card-cloze-live",
+    ]);
+
+    store.applyDelta({
+      cursorSeq: 90,
+      cursorXid: 410,
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [
+        {
+          id: "hl-1",
+          spaceId: "space-upgrade",
+          documentId: null,
+          text: "Passive quote",
+          note: null,
+          color: null,
+          locationStart: null,
+          contentHash: "hash-upgrade-1",
+          syncSeq: 85,
+          syncXid: 410,
+          updatedAt: nowIso,
+          deletedAt: null,
+        },
+      ],
+      recallCards: [],
+      notes: [],
+      projects: [],
+      projectItems: [],
+      captureEvents: [],
+      learningEnrolments: [
+        {
+          id: "enrol-backfilled",
+          spaceId: "space-upgrade",
+          highlightId: "hl-1",
+          noteId: null,
+          status: "active",
+          enrolledAt: nowIso,
+          syncSeq: 90,
+          syncXid: 410,
+          updatedAt: nowIso,
+          deletedAt: null,
+        },
+      ],
+      reviewEvents: [],
+    });
+
+    expect(store.listDueRecallCards(nowIso, 15).map((c) => c.id)).toEqual([
+      "card-cloze-live",
+    ]);
+    expect(
+      driver.all(
+        "select card_id from acknowledged_reviews where card_id = 'card-passive-old'",
+      ),
+    ).toHaveLength(0);
     store.close();
   });
 });

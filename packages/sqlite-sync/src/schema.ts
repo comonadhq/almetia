@@ -1,4 +1,10 @@
-import { SyncCaptureEventSchema } from "@almetia/schemas";
+import {
+  ExposureSurfaceSchema,
+  LearningEnrolmentStatusSchema,
+  ReviewModeSchema,
+  ReviewRatingSchema,
+  SyncCaptureEventSchema,
+} from "@almetia/schemas";
 import { integer, real, sqliteTable, text } from "drizzle-orm/sqlite-core";
 import { z } from "zod";
 
@@ -69,14 +75,23 @@ export const localRecallCards = sqliteTable("recall_cards", {
   id: text("id").primaryKey(),
   spaceId: text("space_id").notNull(),
   highlightId: text("highlight_id"),
+  noteId: text("note_id"),
   mode: text("mode").notNull(),
   front: text("front").notNull(),
   back: text("back"),
   dueAt: text("due_at").notNull(),
+  stability: real("stability").notNull().default(0),
+  difficulty: real("difficulty").notNull().default(0),
+  elapsedDays: integer("elapsed_days").notNull().default(0),
+  scheduledDays: integer("scheduled_days").notNull().default(0),
   reps: integer("reps").notNull().default(0),
+  lapses: integer("lapses").notNull().default(0),
+  state: integer("state").notNull().default(0),
+  lastReviewAt: text("last_review_at"),
   muted: integer("muted").notNull().default(0),
   syncSeq: integer("sync_seq").notNull(),
   syncXid: integer("sync_xid").notNull().default(0),
+  createdAt: text("created_at").notNull().default(""),
   updatedAt: text("updated_at").notNull(),
   deletedAt: text("deleted_at"),
 });
@@ -113,6 +128,7 @@ export const localProjects = sqliteTable("projects", {
   name: text("name").notNull(),
   descriptionMarkdown: text("description_markdown").notNull().default(""),
   status: text("status").notNull().default("active"),
+  learningPaused: integer("learning_paused").notNull().default(0),
   syncSeq: integer("sync_seq").notNull(),
   syncXid: integer("sync_xid").notNull().default(0),
   updatedAt: text("updated_at").notNull(),
@@ -153,6 +169,38 @@ export const localCaptureEvents = sqliteTable("capture_events", {
   createdAt: text("created_at").notNull(),
   updatedAt: text("updated_at").notNull(),
   completedAt: text("completed_at"),
+});
+
+export const localLearningEnrolments = sqliteTable("learning_enrolments", {
+  id: text("id").primaryKey(),
+  spaceId: text("space_id").notNull(),
+  highlightId: text("highlight_id"),
+  noteId: text("note_id"),
+  status: text("status").notNull().default("active"),
+  enrolledAt: text("enrolled_at").notNull(),
+  syncSeq: integer("sync_seq").notNull(),
+  syncXid: integer("sync_xid").notNull().default(0),
+  updatedAt: text("updated_at").notNull(),
+  deletedAt: text("deleted_at"),
+});
+
+export const localReviewEvents = sqliteTable("review_events", {
+  id: text("id").primaryKey(),
+  spaceId: text("space_id").notNull(),
+  clientEventId: text("client_event_id").notNull(),
+  mode: text("mode").notNull(),
+  highlightId: text("highlight_id"),
+  noteId: text("note_id"),
+  cardId: text("card_id"),
+  rating: integer("rating"),
+  surface: text("surface"),
+  reviewedAt: text("reviewed_at").notNull(),
+  clientReviewedAt: text("client_reviewed_at"),
+  receivedAt: text("received_at").notNull(),
+  durationMs: integer("duration_ms"),
+  syncSeq: integer("sync_seq").notNull(),
+  syncXid: integer("sync_xid").notNull().default(0),
+  createdAt: text("created_at").notNull(),
 });
 
 export const syncMeta = sqliteTable("sync_meta", {
@@ -272,14 +320,23 @@ export const SyncRecallCardSchema = z.object({
   id: z.string(),
   spaceId: z.string(),
   highlightId: z.string().nullable(),
+  noteId: z.string().nullable().default(null),
   mode: z.string(),
   front: z.string(),
   back: z.string().nullable(),
   dueAt: z.string(),
+  stability: z.number().default(0),
+  difficulty: z.number().default(0),
+  elapsedDays: z.number().int().nonnegative().default(0),
+  scheduledDays: z.number().int().nonnegative().default(0),
   reps: z.number().int().nonnegative(),
+  lapses: z.number().int().nonnegative().default(0),
+  state: z.number().int().min(0).max(3).default(0),
+  lastReviewAt: z.string().nullable().default(null),
   muted: z.boolean(),
   syncSeq: z.number().int().nonnegative(),
   syncXid: z.number().int().nonnegative().default(0),
+  createdAt: z.string().default(""),
   updatedAt: z.string(),
   deletedAt: z.string().nullable(),
 });
@@ -316,6 +373,7 @@ export const SyncProjectSchema = z.object({
   name: z.string(),
   descriptionMarkdown: z.string(),
   status: z.string(),
+  learningPaused: z.boolean().default(false),
   syncSeq: z.number().int().nonnegative(),
   syncXid: z.number().int().nonnegative().default(0),
   updatedAt: z.string(),
@@ -335,6 +393,38 @@ export const SyncProjectItemSchema = z.object({
   deletedAt: z.string().nullable(),
 });
 
+export const SyncLearningEnrolmentSchema = z.object({
+  id: z.string(),
+  spaceId: z.string(),
+  highlightId: z.string().nullable(),
+  noteId: z.string().nullable(),
+  status: LearningEnrolmentStatusSchema,
+  enrolledAt: z.string(),
+  syncSeq: z.number().int().nonnegative(),
+  syncXid: z.number().int().nonnegative().default(0),
+  updatedAt: z.string(),
+  deletedAt: z.string().nullable(),
+});
+
+export const SyncReviewEventSchema = z.object({
+  id: z.string(),
+  spaceId: z.string(),
+  clientEventId: z.string(),
+  mode: ReviewModeSchema,
+  highlightId: z.string().nullable(),
+  noteId: z.string().nullable(),
+  cardId: z.string().nullable(),
+  rating: ReviewRatingSchema.nullable(),
+  surface: ExposureSurfaceSchema.nullable(),
+  reviewedAt: z.string(),
+  clientReviewedAt: z.string().nullable(),
+  receivedAt: z.string(),
+  durationMs: z.number().int().nonnegative().nullable(),
+  syncSeq: z.number().int().nonnegative(),
+  syncXid: z.number().int().nonnegative().default(0),
+  createdAt: z.string(),
+});
+
 export const SyncDeltaPayloadSchema = z.object({
   cursorSeq: z.number().int().nonnegative(),
   cursorXid: z.number().int().nonnegative().default(0),
@@ -349,6 +439,8 @@ export const SyncDeltaPayloadSchema = z.object({
   projects: z.array(SyncProjectSchema).default([]),
   projectItems: z.array(SyncProjectItemSchema).default([]),
   captureEvents: z.array(SyncCaptureEventSchema).default([]),
+  learningEnrolments: z.array(SyncLearningEnrolmentSchema).default([]),
+  reviewEvents: z.array(SyncReviewEventSchema).default([]),
 });
 export type SyncDeltaPayload = z.input<typeof SyncDeltaPayloadSchema>;
 export type ParsedSyncDeltaPayload = z.infer<typeof SyncDeltaPayloadSchema>;
@@ -419,14 +511,23 @@ create table if not exists recall_cards (
   id text primary key,
   space_id text not null,
   highlight_id text,
+  note_id text,
   mode text not null,
   front text not null,
   back text,
   due_at text not null,
+  stability real not null default 0,
+  difficulty real not null default 0,
+  elapsed_days integer not null default 0,
+  scheduled_days integer not null default 0,
   reps integer not null default 0,
+  lapses integer not null default 0,
+  state integer not null default 0,
+  last_review_at text,
   muted integer not null default 0,
   sync_seq integer not null,
   sync_xid integer not null default 0,
+  created_at text not null default '',
   updated_at text not null,
   deleted_at text
 );
@@ -463,6 +564,7 @@ create table if not exists projects (
   name text not null,
   description_markdown text not null default '',
   status text not null default 'active',
+  learning_paused integer not null default 0,
   sync_seq integer not null,
   sync_xid integer not null default 0,
   updated_at text not null,
@@ -503,6 +605,38 @@ create table if not exists capture_events (
   created_at text not null,
   updated_at text not null,
   completed_at text
+);
+
+create table if not exists learning_enrolments (
+  id text primary key,
+  space_id text not null,
+  highlight_id text,
+  note_id text,
+  status text not null default 'active',
+  enrolled_at text not null,
+  sync_seq integer not null,
+  sync_xid integer not null default 0,
+  updated_at text not null,
+  deleted_at text
+);
+
+create table if not exists review_events (
+  id text primary key,
+  space_id text not null,
+  client_event_id text not null,
+  mode text not null,
+  highlight_id text,
+  note_id text,
+  card_id text,
+  rating integer,
+  surface text,
+  reviewed_at text not null,
+  client_reviewed_at text,
+  received_at text not null,
+  duration_ms integer,
+  sync_seq integer not null,
+  sync_xid integer not null default 0,
+  created_at text not null
 );
 
 create table if not exists sync_meta (
@@ -560,6 +694,12 @@ create index if not exists project_items_space_xid_seq_idx on project_items (spa
 create index if not exists project_items_project_idx on project_items (project_id);
 create index if not exists capture_events_space_xid_seq_idx on capture_events (space_id, sync_xid, sync_seq);
 create index if not exists capture_events_space_state_idx on capture_events (space_id, state, updated_at);
+create index if not exists learning_enrolments_space_xid_seq_idx on learning_enrolments (space_id, sync_xid, sync_seq);
+create index if not exists learning_enrolments_highlight_idx on learning_enrolments (highlight_id);
+create index if not exists learning_enrolments_note_idx on learning_enrolments (note_id);
+create index if not exists review_events_space_xid_seq_idx on review_events (space_id, sync_xid, sync_seq);
+create index if not exists review_events_client_event_idx on review_events (space_id, client_event_id);
+create index if not exists review_events_card_idx on review_events (card_id, reviewed_at);
 create index if not exists sync_outbox_space_status_idx on sync_outbox (space_id, status, created_at);
 `;
 

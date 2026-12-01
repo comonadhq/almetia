@@ -7,6 +7,7 @@ import {
   captureEvents,
   documents,
   highlights,
+  learningEnrolments,
   notes,
   projects,
   recallCards,
@@ -435,12 +436,19 @@ describe("apps/api sync.push and 8-table sync.pull service (B11/S1)", () => {
           .values({
             spaceId,
             highlightId: hl?.id ?? null,
-            mode: "passive_resurface",
+            mode: "cloze",
             front: sharedText,
             dueAt: new Date(Date.now() - 60_000),
           })
           .returning({ id: recallCards.id });
         if (!card) throw new Error("Failed to seed recall card");
+        if (hl !== undefined) {
+          await tx.insert(learningEnrolments).values({
+            spaceId,
+            highlightId: hl.id,
+            status: "active",
+          });
+        }
         return card.id;
       },
     );

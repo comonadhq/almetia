@@ -3,7 +3,7 @@ import { createApiApp } from "@almetia/api";
 import {
   bootSpaceDb,
   recallCards,
-  reviewLogs,
+  reviewEvents,
   type SpaceDb,
 } from "@almetia/db";
 import { createInMemoryJobTransport } from "@almetia/jobs";
@@ -157,6 +157,22 @@ describe("B03/S1 pilot M1 idempotent recall review", () => {
         body: JSON.stringify({ documentId: docId, text }),
       });
       expect(hlResp.status).toBe(200);
+      const createdHl = z
+        .object({ highlight: z.object({ id: z.uuid() }) })
+        .parse(await hlResp.json());
+      const cardResp = await apiApp.request("/v1/recall/cards", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${jwt}`,
+        },
+        body: JSON.stringify({
+          subject: { kind: "highlight", highlightId: createdHl.highlight.id },
+          mode: "cloze",
+          front: text,
+        }),
+      });
+      expect(cardResp.status).toBe(200);
     }
 
     const dailyResp = await apiApp.request("/v1/recall/daily", {
@@ -265,9 +281,9 @@ describe("B03/S1 pilot M1 idempotent recall review", () => {
     expect(mcpReplay.deduplicated).toBe(true);
 
     const logs = await spaceDb.db
-      .select({ id: reviewLogs.id })
-      .from(reviewLogs)
-      .where(eq(reviewLogs.clientEventId, eventId));
+      .select({ id: reviewEvents.id })
+      .from(reviewEvents)
+      .where(eq(reviewEvents.clientEventId, eventId));
     expect(logs.length).toBe(1);
 
     const [storedCard] = await spaceDb.db
@@ -381,9 +397,9 @@ describe("B03/S1 pilot M1 idempotent recall review", () => {
     expect(cardBAfter?.reps).toBe(cardBBefore?.reps);
 
     const logs = await spaceDb.db
-      .select({ id: reviewLogs.id })
-      .from(reviewLogs)
-      .where(eq(reviewLogs.clientEventId, eventId));
+      .select({ id: reviewEvents.id })
+      .from(reviewEvents)
+      .where(eq(reviewEvents.clientEventId, eventId));
     expect(logs.length).toBe(1);
   });
 
@@ -449,15 +465,15 @@ describe("B03/S1 pilot M1 idempotent recall review", () => {
 
     const [olderLog] = await spaceDb.db
       .select({
-        reviewedAt: reviewLogs.reviewedAt,
-        clientReviewedAt: reviewLogs.clientReviewedAt,
+        reviewedAt: reviewEvents.reviewedAt,
+        clientReviewedAt: reviewEvents.clientReviewedAt,
       })
-      .from(reviewLogs)
-      .where(eq(reviewLogs.clientEventId, olderEventId));
+      .from(reviewEvents)
+      .where(eq(reviewEvents.clientEventId, olderEventId));
     expect(olderLog?.clientReviewedAt?.toISOString()).toBe(
       olderTime.toISOString(),
     );
-    expect(olderLog?.reviewedAt.toISOString()).toBe(newerTime.toISOString());
+    expect(olderLog?.reviewedAt.toISOString()).toBe(olderTime.toISOString());
 
     const [storedCard] = await spaceDb.db
       .select({ lastReviewAt: recallCards.lastReviewAt })
@@ -529,9 +545,9 @@ describe("B03/S1 pilot M1 idempotent recall review", () => {
     expect(mcpResult.eventId).not.toBe(trpcResult.eventId);
 
     const logs = await spaceDb.db
-      .select({ clientReviewedAt: reviewLogs.clientReviewedAt })
-      .from(reviewLogs)
-      .where(eq(reviewLogs.cardId, cardId));
+      .select({ clientReviewedAt: reviewEvents.clientReviewedAt })
+      .from(reviewEvents)
+      .where(eq(reviewEvents.cardId, cardId));
     expect(logs.length).toBe(3);
     expect(logs.every((l) => l.clientReviewedAt === null)).toBe(true);
   });
@@ -605,9 +621,9 @@ describe("B03/S1 pilot M1 idempotent recall review", () => {
     expect(replay.deduplicated).toBe(true);
 
     const logs = await spaceDb.db
-      .select({ id: reviewLogs.id })
-      .from(reviewLogs)
-      .where(eq(reviewLogs.clientEventId, recorded.eventId));
+      .select({ id: reviewEvents.id })
+      .from(reviewEvents)
+      .where(eq(reviewEvents.clientEventId, recorded.eventId));
     expect(logs.length).toBe(1);
 
     localStore.close();
@@ -816,9 +832,9 @@ describe("B03/S1 pilot M1 idempotent recall review", () => {
     expect(resurfaced?.due_at).toBe(secondClient.card.dueAt);
 
     const serverLogs = await spaceDb.db
-      .select({ id: reviewLogs.id })
-      .from(reviewLogs)
-      .where(eq(reviewLogs.cardId, cardId));
+      .select({ id: reviewEvents.id })
+      .from(reviewEvents)
+      .where(eq(reviewEvents.cardId, cardId));
     expect(serverLogs.length).toBe(2);
 
     const [serverCard] = await spaceDb.db

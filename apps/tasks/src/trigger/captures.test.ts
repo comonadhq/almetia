@@ -991,7 +991,7 @@ describe("apps/tasks capture replay, URL status sync, and 30-day purge", () => {
     );
   });
 
-  test("enrolls replayed Evergreen Document and Kindle Highlights in recallCards while skipping unread none Documents", async () => {
+  test("starts replayed Evergreen Document, unread Document, and Kindle Highlights unenrolled with zero auto-created Recall Cards", async () => {
     const egClaim = randomUUID();
     const noneClaim = randomUUID();
     const kindleClaim = randomUUID();
@@ -1081,15 +1081,10 @@ describe("apps/tasks capture replay, URL status sync, and 30-day purge", () => {
       throw new Error("Expected evergreen highlight replay id");
     }
     const egCards = await spaceDb.db
-      .select({ mode: recallCards.mode, front: recallCards.front })
+      .select({ id: recallCards.id })
       .from(recallCards)
       .where(eq(recallCards.highlightId, egReplay.resultHighlightId));
-    expect(egCards).toEqual([
-      {
-        mode: "passive_resurface",
-        front: `Evergreen replayed passage ${uniq}`,
-      },
-    ]);
+    expect(egCards).toHaveLength(0);
 
     const noneReplay = await executeCaptureReplay(
       { spaceId, captureEventId: seeded.noneEventId, claimToken: noneClaim },
@@ -1127,10 +1122,10 @@ describe("apps/tasks capture replay, URL status sync, and 30-day purge", () => {
     expect(kindleHighlights).toHaveLength(1);
     const kindleHighlightId = kindleHighlights[0]?.id ?? "";
     const kindleCards = await spaceDb.db
-      .select({ mode: recallCards.mode })
+      .select({ id: recallCards.id })
       .from(recallCards)
       .where(eq(recallCards.highlightId, kindleHighlightId));
-    expect(kindleCards).toEqual([{ mode: "passive_resurface" }]);
+    expect(kindleCards).toHaveLength(0);
   });
 
   test("keeps URL Capture Event processing when another fetch worker already holds the Document fetch lease", async () => {

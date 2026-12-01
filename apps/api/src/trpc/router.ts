@@ -40,9 +40,14 @@ import {
   CaptureListInputSchema,
   type CaptureProvider,
   CaptureRetryInputSchema,
+  CreateRecallCardInputSchema,
+  DailyReviewQueryInputSchema,
   DocumentProgressUpdateInputSchema,
   HighlightAnchorSchema,
   HighlightProvenanceSchema,
+  LearningBulkPauseProjectInputSchema,
+  LearningListEnrolmentsInputSchema,
+  LearningSetEnrolmentInputSchema,
   NoteBacklinksInputSchema,
   NoteCreateInputSchema,
   NoteDeleteInputSchema,
@@ -54,9 +59,11 @@ import {
   ProjectCreateInputSchema,
   ProjectIdInputSchema,
   ProjectItemsChangeInputSchema,
+  ProjectSetLearningPausedInputSchema,
   ProjectStatusSchema,
   ProjectUpdateInputSchema,
   RecallReviewInputSchema,
+  RecordReviewEventsInputSchema,
   SaveUrlInputSchema,
   StandaloneHighlightCreateInputSchema,
   StandaloneHighlightUpdateInputSchema,
@@ -102,11 +109,20 @@ import {
 import {
   CANONICAL_URL_DOCUMENT_FIELDS,
   type CanonicalUrlDocumentRow,
-  enrollDocumentHighlightsForRecall,
   findDocumentByCanonicalUrl,
   persistImportBatch,
   tryCanonicalizeUrl,
 } from "../services/ingestion";
+import {
+  bulkPauseProjectLearning,
+  createRecallCard,
+  getDailyReviewPlan,
+  type LearningOutcome,
+  listLearningEnrolments,
+  recordReviewEvents,
+  setLearningEnrolment,
+  setProjectLearningPaused,
+} from "../services/learning";
 import {
   createNote,
   deleteNoteById,
@@ -351,6 +367,19 @@ const ListHighlightsInputSchema = z.strictObject({
   provenance: HighlightProvenanceSchema.optional(),
   limit: z.coerce.number().int().min(1).max(100).default(50),
 });
+
+function unwrapLearningOutcome<T>(outcome: LearningOutcome<T>): T {
+  switch (outcome.kind) {
+    case "ok":
+      return outcome.value;
+    case "not_found":
+      throw new TRPCError({ code: "NOT_FOUND", message: outcome.message });
+    default: {
+      const exhaustive: never = outcome;
+      return exhaustive;
+    }
+  }
+}
 
 function unwrapStandaloneHighlightOutcome<T>(
   outcome: StandaloneHighlightOutcome<T>,
@@ -1864,15 +1893,7 @@ export const appRouter = createTRPCRouter({
                 const updated = updatedRows[0];
                 if (updated === undefined) return null;
 
-                let recallCardsEnrolled = 0;
-                if (updated.brainStatus === "evergreen") {
-                  recallCardsEnrolled = await enrollDocumentHighlightsForRecall(
-                    tx,
-                    ctx.principal.spaceId,
-                    updated.id,
-                  );
-                }
-                return { document: updated, recallCardsEnrolled };
+                return { document: updated, recallCardsEnrolled: 0 };
               }),
           ),
           layer,
@@ -3044,7 +3065,7 @@ export const appRouter = createTRPCRouter({
           tool: "recall_daily_get",
           title: "Get Daily Recall Queue",
           description:
-            "Returns due passive and active FSRS Recall Cards in the active Space, excluding muted and non-evergreen items.",
+            "Returns due active FSRS Recall Cards in the active Space for enrolled subjects, excluding muted cards and paused Projects.",
           readOnly: true,
         },
         scope: "recall:read",
@@ -3072,6 +3093,41 @@ export const appRouter = createTRPCRouter({
         return result.value;
       }),
 
+    createCard: scopedProcedure("recall:write")
+      .meta({
+        rest: { method: "POST", path: "/recall/cards" },
+        mcp: {
+          tool: "recall_create_card",
+          title: "Create Active Recall Card",
+          description:
+            "Creates a Cloze or Q&A Recall Card for a Highlight or Evergreen Note and activates its Learning Enrolment.",
+          readOnly: false,
+        },
+        scope: "recall:write",
+        inputSchema: CreateRecallCardInputSchema,
+      })
+      .input(CreateRecallCardInputSchema)
+      .mutation(async ({ ctx, input }) => {
+        const layer = makeSpaceDbLayer(ctx.spaceDb);
+        const result = await runDomainEffect(
+          withSpaceTxEffect(
+            { userId: ctx.principal.userId, role: "authenticated" },
+            (tx) =>
+              Effect.promise(() =>
+                createRecallCard(tx, ctx.principal.spaceId, input),
+              ),
+          ),
+          layer,
+        );
+        if (!result.ok) {
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Recall card creation failed",
+          });
+        }
+        return unwrapLearningOutcome(result.value);
+      }),
+
     submitReview: scopedProcedure("recall:write")
       .meta({
         rest: { method: "POST", path: "/recall/review" },
@@ -3079,7 +3135,7 @@ export const appRouter = createTRPCRouter({
           tool: "recall_submit_review",
           title: "Submit Recall Card Review",
           description:
-            "Grades a Recall Card (1=Again, 2=Hard, 3=Good, 4=Easy), advances FSRS schedule, and records an immutable Review Log.",
+            "Grades a Recall Card (1=Again, 2=Hard, 3=Good, 4=Easy), folds deterministic FSRS state, and appends an immutable Review Event.",
           readOnly: false,
         },
         scope: "recall:write",
@@ -3112,6 +3168,11 @@ export const appRouter = createTRPCRouter({
               code: "NOT_FOUND",
               message: "Recall card not found",
             });
+          case "not_enrolled":
+            throw new TRPCError({
+              code: "PRECONDITION_FAILED",
+              message: result.value.message,
+            });
           case "conflict":
             throw new TRPCError({
               code: "CONFLICT",
@@ -3131,7 +3192,7 @@ export const appRouter = createTRPCRouter({
           tool: "recall_upgrade_to_active_card",
           title: "Upgrade Highlight to Active Recall Card",
           description:
-            "Creates an active Cloze or Q&A Recall Card from a Highlight, drafting front and back with AI when omitted.",
+            "Creates an active Cloze or Q&A Recall Card from a Highlight, activates its Learning Enrolment, and drafts front and back with AI when omitted.",
           readOnly: false,
         },
         scope: "recall:write",
@@ -3160,6 +3221,215 @@ export const appRouter = createTRPCRouter({
           throw new TRPCError({
             code: "NOT_FOUND",
             message: "Highlight not found",
+          });
+        }
+        return result.value;
+      }),
+  }),
+
+  learning: createTRPCRouter({
+    setEnrolment: scopedProcedure("recall:write")
+      .meta({
+        rest: { method: "POST", path: "/learning/enrolment" },
+        mcp: {
+          tool: "learning_set_enrolment",
+          title: "Set Learning Enrolment",
+          description:
+            "Enrols or pauses a Highlight or Evergreen Note in daily learning and review.",
+          readOnly: false,
+        },
+        scope: "recall:write",
+        inputSchema: LearningSetEnrolmentInputSchema,
+      })
+      .input(LearningSetEnrolmentInputSchema)
+      .mutation(async ({ ctx, input }) => {
+        const layer = makeSpaceDbLayer(ctx.spaceDb);
+        const result = await runDomainEffect(
+          withSpaceTxEffect(
+            { userId: ctx.principal.userId, role: "authenticated" },
+            (tx) =>
+              Effect.promise(() =>
+                setLearningEnrolment(tx, ctx.principal.spaceId, input),
+              ),
+          ),
+          layer,
+        );
+        if (!result.ok) {
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Learning enrolment update failed",
+          });
+        }
+        return unwrapLearningOutcome(result.value);
+      }),
+
+    listEnrolments: scopedProcedure("recall:read")
+      .meta({
+        rest: { method: "GET", path: "/learning/enrolments" },
+        mcp: {
+          tool: "learning_list_enrolments",
+          title: "List Learning Enrolments",
+          description:
+            "Lists Learning Enrolments in the active Space, optionally filtered by status or Project.",
+          readOnly: true,
+        },
+        scope: "recall:read",
+        inputSchema: LearningListEnrolmentsInputSchema,
+      })
+      .input(LearningListEnrolmentsInputSchema.default({ limit: 100 }))
+      .query(async ({ ctx, input }) => {
+        if (
+          input.projectId !== undefined &&
+          !principalHasScope(ctx.principal, "projects:read")
+        ) {
+          throw new TRPCError({
+            code: "FORBIDDEN",
+            message: "Missing required scope: projects:read",
+          });
+        }
+        const layer = makeSpaceDbLayer(ctx.spaceDb);
+        const result = await runDomainEffect(
+          withSpaceTxEffect(
+            { userId: ctx.principal.userId, role: "authenticated" },
+            (tx) =>
+              Effect.promise(() =>
+                listLearningEnrolments(tx, ctx.principal.spaceId, input),
+              ),
+          ),
+          layer,
+        );
+        if (!result.ok) {
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Learning enrolment lookup failed",
+          });
+        }
+        return unwrapLearningOutcome(result.value);
+      }),
+
+    bulkPauseProject: scopedProcedure("recall:write")
+      .meta({
+        rest: { method: "POST", path: "/learning/bulk-pause-project" },
+        mcp: {
+          tool: "learning_bulk_pause_project",
+          title: "Bulk Pause or Resume Project Enrolments",
+          description:
+            "Sets status across existing Learning Enrolments for Highlights and Evergreen Notes belonging to a Project.",
+          readOnly: false,
+        },
+        scope: "recall:write",
+        inputSchema: LearningBulkPauseProjectInputSchema,
+      })
+      .input(LearningBulkPauseProjectInputSchema)
+      .mutation(async ({ ctx, input }) => {
+        if (!principalHasScope(ctx.principal, "projects:write")) {
+          throw new TRPCError({
+            code: "FORBIDDEN",
+            message: "Missing required scope: projects:write",
+          });
+        }
+        const layer = makeSpaceDbLayer(ctx.spaceDb);
+        const result = await runDomainEffect(
+          withSpaceTxEffect(
+            { userId: ctx.principal.userId, role: "authenticated" },
+            (tx) =>
+              Effect.promise(() =>
+                bulkPauseProjectLearning(tx, ctx.principal.spaceId, input),
+              ),
+          ),
+          layer,
+        );
+        if (!result.ok) {
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Bulk project learning update failed",
+          });
+        }
+        return unwrapLearningOutcome(result.value);
+      }),
+  }),
+
+  review: createTRPCRouter({
+    daily: scopedProcedure("recall:read")
+      .meta({
+        rest: { method: "GET", path: "/review/daily" },
+        mcp: {
+          tool: "review_daily",
+          title: "Get Daily Review Plan",
+          description:
+            "Returns disjoint daily Recall, Rediscover, and Reflect lists for enrolled subjects in the Space or a Project.",
+          readOnly: true,
+        },
+        scope: "recall:read",
+        inputSchema: DailyReviewQueryInputSchema,
+      })
+      .input(
+        DailyReviewQueryInputSchema.default({
+          recallLimit: 10,
+          rediscoverLimit: 10,
+          reflectLimit: 3,
+        }),
+      )
+      .query(async ({ ctx, input }) => {
+        if (
+          input.projectId !== undefined &&
+          !principalHasScope(ctx.principal, "projects:read")
+        ) {
+          throw new TRPCError({
+            code: "FORBIDDEN",
+            message: "Missing required scope: projects:read",
+          });
+        }
+        const layer = makeSpaceDbLayer(ctx.spaceDb);
+        const result = await runDomainEffect(
+          withSpaceTxEffect(
+            { userId: ctx.principal.userId, role: "authenticated" },
+            (tx) =>
+              Effect.promise(() =>
+                getDailyReviewPlan(tx, ctx.principal.spaceId, input),
+              ),
+          ),
+          layer,
+        );
+        if (!result.ok) {
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Daily review query failed",
+          });
+        }
+        return unwrapLearningOutcome(result.value);
+      }),
+
+    recordEvents: scopedProcedure("recall:write")
+      .meta({
+        rest: { method: "POST", path: "/review/events" },
+        mcp: {
+          tool: "review_record_events",
+          title: "Record Review Events",
+          description:
+            "Records up to 100 idempotent Recall, Rediscover, Reflect, or exposure Review Events and folds Recall FSRS state.",
+          readOnly: false,
+        },
+        scope: "recall:write",
+        inputSchema: RecordReviewEventsInputSchema,
+      })
+      .input(RecordReviewEventsInputSchema)
+      .mutation(async ({ ctx, input }) => {
+        const layer = makeSpaceDbLayer(ctx.spaceDb);
+        const result = await runDomainEffect(
+          withSpaceTxEffect(
+            { userId: ctx.principal.userId, role: "authenticated" },
+            (tx) =>
+              Effect.promise(() =>
+                recordReviewEvents(tx, ctx.principal.spaceId, input),
+              ),
+          ),
+          layer,
+        );
+        if (!result.ok) {
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Review event recording failed",
           });
         }
         return result.value;
@@ -3579,7 +3849,7 @@ export const appRouter = createTRPCRouter({
           tool: "projects_update",
           title: "Update Project",
           description:
-            "Updates a Project name, descriptionMarkdown, or status.",
+            "Updates a Project name, descriptionMarkdown, status, or learningPaused.",
           readOnly: false,
         },
         scope: "projects:write",
@@ -3602,6 +3872,41 @@ export const appRouter = createTRPCRouter({
           throw new TRPCError({
             code: "INTERNAL_SERVER_ERROR",
             message: "Project update failed",
+          });
+        }
+        return { project: unwrapProjectOutcome(result.value) };
+      }),
+
+    setLearningPaused: scopedProcedure("projects:write")
+      .meta({
+        rest: { method: "PATCH", path: "/projects/learning-paused" },
+        mcp: {
+          tool: "projects_set_learning_paused",
+          title: "Pause or Resume Project Review Scope",
+          description:
+            "Sets learningPaused on a Project so its review scope is skipped without pausing shared Highlights in other Projects.",
+          readOnly: false,
+        },
+        scope: "projects:write",
+        inputSchema: ProjectSetLearningPausedInputSchema,
+      })
+      .input(ProjectSetLearningPausedInputSchema)
+      .mutation(async ({ ctx, input }) => {
+        const layer = makeSpaceDbLayer(ctx.spaceDb);
+        const result = await runDomainEffect(
+          withSpaceTxEffect(
+            { userId: ctx.principal.userId, role: "authenticated" },
+            (tx) =>
+              Effect.promise(() =>
+                setProjectLearningPaused(tx, ctx.principal.spaceId, input),
+              ),
+          ),
+          layer,
+        );
+        if (!result.ok) {
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Project learning pause update failed",
           });
         }
         return { project: unwrapProjectOutcome(result.value) };

@@ -317,7 +317,7 @@ export interface ReadingProgressInput {
 
 export const RecallCardItemSchema = z.object({
   id: z.string(),
-  mode: z.enum(["passive_resurface", "cloze", "qa"]),
+  mode: z.enum(["cloze", "qa"]),
   front: z.string(),
   back: z.string().nullable(),
   dueAt: z.string(),

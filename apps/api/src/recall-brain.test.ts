@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bootSpaceDb, reviewLogs, type SpaceDb } from "@almetia/db";
+import { bootSpaceDb, reviewEvents, type SpaceDb } from "@almetia/db";
 import { createInMemoryJobTransport } from "@almetia/jobs";
 import { eq } from "drizzle-orm";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
@@ -149,9 +149,28 @@ describe("apps/api recall, highlights, notes, and hybrid brain search doors", ()
       highlight: { id: string };
       recallCardCreated: boolean;
     };
-    expect(hlBody.recallCardCreated).toBe(true);
+    expect(hlBody.recallCardCreated).toBe(false);
 
-    // 3. Daily recall returns the passive card and grading advances dueAt + inserts review_log
+    // 3. Upgrade Highlight to active Cloze card (AI drafted via FakeAiLayer), activating enrolment
+    const upgradeResp = await app.request("/v1/recall/upgrade", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt1}`,
+      },
+      body: JSON.stringify({
+        highlightId: hlBody.highlight.id,
+        mode: "cloze",
+      }),
+    });
+    expect(upgradeResp.status).toBe(200);
+    const upgradeBody = (await upgradeResp.json()) as {
+      card: { id: string; mode: string; front: string };
+    };
+    expect(upgradeBody.card.mode).toBe("cloze");
+    expect(upgradeBody.card.front).toContain("{{c1::");
+
+    // 4. Daily recall returns the enrolled active card and grading advances dueAt + inserts review_event
     const dailyBefore = await app.request("/v1/recall/daily", {
       headers: { authorization: `Bearer ${jwt1}` },
     });
@@ -161,7 +180,7 @@ describe("apps/api recall, highlights, notes, and hybrid brain search doors", ()
     };
     expect(dailyBody.cards.length).toBe(1);
     const cardId = dailyBody.cards[0]?.id;
-    expect(cardId).toBeDefined();
+    expect(cardId).toBe(upgradeBody.card.id);
 
     const reviewResp = await app.request("/v1/recall/review", {
       method: "POST",
@@ -185,25 +204,6 @@ describe("apps/api recall, highlights, notes, and hybrid brain search doors", ()
       Date.now(),
     );
     expect(reviewBody.reviewLogId.length).toBeGreaterThan(0);
-
-    // 4. Upgrade Highlight to active Cloze card (AI drafted via FakeAiLayer)
-    const upgradeResp = await app.request("/v1/recall/upgrade", {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        authorization: `Bearer ${jwt1}`,
-      },
-      body: JSON.stringify({
-        highlightId: hlBody.highlight.id,
-        mode: "cloze",
-      }),
-    });
-    expect(upgradeResp.status).toBe(200);
-    const upgradeBody = (await upgradeResp.json()) as {
-      card: { id: string; mode: string; front: string };
-    };
-    expect(upgradeBody.card.mode).toBe("cloze");
-    expect(upgradeBody.card.front).toContain("{{c1::");
 
     // 5. Upsert Evergreen Note linked to the Highlight
     const noteResp = await app.request("/v1/notes", {
@@ -356,6 +356,22 @@ describe("apps/api recall, highlights, notes, and hybrid brain search doors", ()
         body: JSON.stringify({ documentId: docId, text: passage }),
       });
       expect(hl.status).toBe(200);
+      const createdHl = z
+        .object({ highlight: z.object({ id: z.uuid() }) })
+        .parse(await hl.json());
+      const createdCard = await app.request("/v1/recall/cards", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${jwt2}`,
+        },
+        body: JSON.stringify({
+          subject: { kind: "highlight", highlightId: createdHl.highlight.id },
+          mode: "cloze",
+          front: passage,
+        }),
+      });
+      expect(createdCard.status).toBe(200);
     }
 
     const dailyResp = await app.request("/v1/recall/daily", {
@@ -414,7 +430,7 @@ describe("apps/api recall, highlights, notes, and hybrid brain search doors", ()
     expect(replayBody.deduplicated).toBe(true);
 
     const logCountRows = await spaceDb.client<{ count: string }[]>`
-      select count(*)::text as count from public.review_logs where client_event_id = ${event1}
+      select count(*)::text as count from public.review_events where client_event_id = ${event1}
     `;
     expect(Number(logCountRows[0]?.count ?? "0")).toBe(1);
 
@@ -510,16 +526,16 @@ describe("apps/api recall, highlights, notes, and hybrid brain search doors", ()
 
     const savedLogRows = await spaceDb.db
       .select({
-        reviewedAt: reviewLogs.reviewedAt,
-        clientReviewedAt: reviewLogs.clientReviewedAt,
+        reviewedAt: reviewEvents.reviewedAt,
+        clientReviewedAt: reviewEvents.clientReviewedAt,
       })
-      .from(reviewLogs)
-      .where(eq(reviewLogs.clientEventId, event2));
+      .from(reviewEvents)
+      .where(eq(reviewEvents.clientEventId, event2));
     const savedLog = savedLogRows[0];
     expect(savedLog).toBeDefined();
     expect(savedLog?.clientReviewedAt?.toISOString()).toBe(olderTime);
     expect(savedLog?.reviewedAt.getTime()).toBeGreaterThanOrEqual(
-      new Date(newerTime).getTime(),
+      new Date(olderTime).getTime(),
     );
 
     const lateReplay = await app.request("/v1/recall/review", {
@@ -937,7 +953,7 @@ describe("apps/api recall, highlights, notes, and hybrid brain search doors", ()
       })
       .parse(await anchoredHlResp.json());
     expect(anchoredHl.highlight.anchor?.snapshotId).toBe(validSnapId);
-    expect(anchoredHl.recallCardCreated).toBe(true);
+    expect(anchoredHl.recallCardCreated).toBe(false);
 
     const deleteDocResp = await app.request(
       `/v1/documents?documentId=${targetDoc.id}`,
