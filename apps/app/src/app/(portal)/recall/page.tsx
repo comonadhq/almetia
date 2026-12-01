@@ -73,6 +73,7 @@ import {
   flushAllOfflineQueues,
   listOfflineNoteDrafts,
   listOfflineReviewEvents,
+  pruneCachedDailyReviewPlans,
   readCachedDailyReviewPlan,
   recoverAuthorizedOfflineSpaceId,
 } from "@/lib/offline-store";
@@ -498,6 +499,12 @@ function DailyReviewWorkspace() {
         try {
           const client = createApiClient();
           await recordReviewEvents(client, [event]);
+          if (spaceId !== null) {
+            await pruneCachedDailyReviewPlans({
+              spaceId,
+              events: [event],
+            }).catch(() => undefined);
+          }
         } catch (err) {
           if (isOfflineNetworkFailure(err) && spaceId !== null) {
             await enqueueOfflineReviewEvent({ spaceId, event });
@@ -561,6 +568,12 @@ function DailyReviewWorkspace() {
           try {
             const client = createApiClient();
             await recordReviewEvents(client, [event]);
+            if (spaceId !== null) {
+              await pruneCachedDailyReviewPlans({
+                spaceId,
+                events: [event],
+              }).catch(() => undefined);
+            }
           } catch (err) {
             if (isOfflineNetworkFailure(err) && spaceId !== null) {
               await enqueueOfflineReviewEvent({ spaceId, event });

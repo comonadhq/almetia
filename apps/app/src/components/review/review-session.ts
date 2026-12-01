@@ -5,7 +5,10 @@ import type {
   DailyReviewRediscoverItem,
   DailyReviewReflectItem,
 } from "@/lib/api";
-import type { OfflineReviewEvent } from "@/lib/offline-store";
+import {
+  type OfflineReviewEvent,
+  pruneDailyReviewPlan,
+} from "@/lib/offline-store";
 
 export type ReviewModeFilter = "all" | "rediscover" | "recall" | "reflect";
 
@@ -114,48 +117,10 @@ export function applyQueuedEventsToPlan(
   plan: DailyReviewPlan,
   queuedEvents: readonly OfflineReviewEvent[],
 ): DailyReviewPlan {
-  if (queuedEvents.length === 0) {
-    return plan;
-  }
-  const doneRecallCardIds = new Set<string>();
-  const doneRediscoverKeys = new Set<string>();
-  const doneReflectKeys = new Set<string>();
-
-  for (const entry of queuedEvents) {
-    switch (entry.event.mode) {
-      case "recall":
-        doneRecallCardIds.add(entry.event.cardId);
-        break;
-      case "rediscover":
-        doneRediscoverKeys.add(learningSubjectKey(entry.event.subject));
-        break;
-      case "reflect":
-        doneReflectKeys.add(learningSubjectKey(entry.event.subject));
-        break;
-      case "exposure":
-        break;
-      default: {
-        const unhandled: never = entry.event;
-        return unhandled;
-      }
-    }
-  }
-
-  const remainingRecall = plan.recall.filter(
-    (card) => !doneRecallCardIds.has(card.cardId),
+  return pruneDailyReviewPlan(
+    plan,
+    queuedEvents.map((entry) => entry.event),
   );
-  const removedRecallCount = plan.recall.length - remainingRecall.length;
-  return {
-    ...plan,
-    totalDueRecall: Math.max(0, plan.totalDueRecall - removedRecallCount),
-    recall: remainingRecall,
-    rediscover: plan.rediscover.filter(
-      (item) => !doneRediscoverKeys.has(learningSubjectKey(item.subject)),
-    ),
-    reflect: plan.reflect.filter(
-      (item) => !doneReflectKeys.has(learningSubjectKey(item.subject)),
-    ),
-  };
 }
 
 export function buildReviewSessionItems(

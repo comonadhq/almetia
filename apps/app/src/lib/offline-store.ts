@@ -2,6 +2,7 @@
 
 import {
   allocateAvailableNoteSlug,
+  type LearningSubject,
   type ReviewEventInput,
   ReviewEventInputSchema,
   SYNC_PUSH_MAX_BATCH_SIZE,
@@ -184,6 +185,10 @@ export interface OfflineStore {
     readonly spaceId: string;
     readonly projectId?: string | null | undefined;
   }) => Promise<CachedDailyReview | null>;
+  readonly pruneCachedDailyReviews: (params: {
+    readonly spaceId: string;
+    readonly events: readonly ReviewEventInput[];
+  }) => Promise<void>;
   readonly clear: () => Promise<void>;
   readonly flushDrafts: (params: {
     readonly spaceId: string;
@@ -218,6 +223,78 @@ export function buildReviewCacheKey(
   projectId?: string | null | undefined,
 ): string {
   return `${spaceId}:${projectId !== undefined && projectId !== null && projectId.length > 0 ? projectId : "all"}`;
+}
+
+function reviewSubjectKey(subject: LearningSubject): string {
+  switch (subject.kind) {
+    case "highlight":
+      return `highlight:${subject.highlightId}`;
+    case "note":
+      return `note:${subject.noteId}`;
+    default: {
+      const unhandled: never = subject;
+      return unhandled;
+    }
+  }
+}
+
+export function pruneDailyReviewPlan(
+  plan: DailyReviewPlan,
+  events: readonly ReviewEventInput[],
+): DailyReviewPlan {
+  if (events.length === 0) {
+    return plan;
+  }
+  const doneRecallCardIds = new Set<string>();
+  const doneRediscoverKeys = new Set<string>();
+  const doneReflectKeys = new Set<string>();
+
+  for (const event of events) {
+    switch (event.mode) {
+      case "recall":
+        doneRecallCardIds.add(event.cardId);
+        break;
+      case "rediscover":
+        doneRediscoverKeys.add(reviewSubjectKey(event.subject));
+        break;
+      case "reflect":
+        doneReflectKeys.add(reviewSubjectKey(event.subject));
+        break;
+      case "exposure":
+        break;
+      default: {
+        const unhandled: never = event;
+        return unhandled;
+      }
+    }
+  }
+
+  const remainingRecall = plan.recall.filter(
+    (card) => !doneRecallCardIds.has(card.cardId),
+  );
+  const remainingRediscover = plan.rediscover.filter(
+    (item) => !doneRediscoverKeys.has(reviewSubjectKey(item.subject)),
+  );
+  const remainingReflect = plan.reflect.filter(
+    (item) => !doneReflectKeys.has(reviewSubjectKey(item.subject)),
+  );
+
+  const removedRecallCount = plan.recall.length - remainingRecall.length;
+  if (
+    removedRecallCount === 0 &&
+    remainingRediscover.length === plan.rediscover.length &&
+    remainingReflect.length === plan.reflect.length
+  ) {
+    return plan;
+  }
+
+  return {
+    ...plan,
+    totalDueRecall: Math.max(0, plan.totalDueRecall - removedRecallCount),
+    recall: remainingRecall,
+    rediscover: remainingRediscover,
+    reflect: remainingReflect,
+  };
 }
 
 function createDraftOpId(): string {
@@ -692,6 +769,29 @@ export function createOfflineStore(options?: {
     );
   }
 
+  async function pruneCachedDailyReviews(params: {
+    readonly spaceId: string;
+    readonly events: readonly ReviewEventInput[];
+  }): Promise<void> {
+    if (params.events.length === 0) {
+      return;
+    }
+    await ensureSpace(params.spaceId);
+    const all = await backend.getAllReviewCaches();
+    for (const entry of all) {
+      if (entry.spaceId !== params.spaceId) {
+        continue;
+      }
+      const nextPlan = pruneDailyReviewPlan(entry.plan, params.events);
+      if (nextPlan !== entry.plan) {
+        await backend.putReviewCache({
+          ...entry,
+          plan: nextPlan,
+        });
+      }
+    }
+  }
+
   async function flushReviewEventsInternal(params: {
     readonly spaceId: string;
     readonly pushSyncOps: (ops: readonly SyncPushOpInput[]) => Promise<{
@@ -719,6 +819,7 @@ export function createOfflineStore(options?: {
     let conflictCount = 0;
     let errorCount = 0;
     const appliedEventIds: string[] = [];
+    const appliedEvents: ReviewEventInput[] = [];
 
     for (
       let offset = 0;
@@ -750,6 +851,7 @@ export function createOfflineStore(options?: {
           case "applied":
             await backend.deleteReviewEvent(entry.clientEventId);
             appliedEventIds.push(entry.clientEventId);
+            appliedEvents.push(entry.event);
             flushedCount += 1;
             break;
           case "conflict":
@@ -777,6 +879,16 @@ export function createOfflineStore(options?: {
           }
         }
       }
+    }
+
+    if (
+      appliedEvents.length > 0 &&
+      (await backend.getMeta(ACTIVE_SPACE_KEY)) === params.spaceId
+    ) {
+      await pruneCachedDailyReviews({
+        spaceId: params.spaceId,
+        events: appliedEvents,
+      });
     }
 
     return {
@@ -1110,6 +1222,7 @@ export function createOfflineStore(options?: {
         ) ?? null
       );
     },
+    pruneCachedDailyReviews,
     async clear() {
       inFlightFlushes.clear();
       inFlightReviewFlushes.clear();
@@ -1293,6 +1406,13 @@ export function readCachedDailyReviewPlan(params: {
   readonly projectId?: string | null | undefined;
 }): Promise<CachedDailyReview | null> {
   return getOfflineStore().readCachedDailyReview(params);
+}
+
+export function pruneCachedDailyReviewPlans(params: {
+  readonly spaceId: string;
+  readonly events: readonly ReviewEventInput[];
+}): Promise<void> {
+  return getOfflineStore().pruneCachedDailyReviews(params);
 }
 
 export function flushOfflineReviewQueue(params: {

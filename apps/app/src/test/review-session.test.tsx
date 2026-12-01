@@ -437,4 +437,85 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
     await screen.findByText("This Project is paused from global Daily Review");
     expect(requestedProjectId).toBe(PROJECT_1);
   });
+
+  test("prunes online completed Recall cards from the cached review plan before offline reload", async () => {
+    const user = userEvent.setup();
+    let offline = false;
+    const mockFetch = async (
+      input: RequestInfo | URL,
+      init?: RequestInit,
+    ): Promise<Response> => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      if (offline) {
+        throw new TypeError("Failed to fetch");
+      }
+      if (url.includes("/trpc/space.me")) {
+        return trpcOk({
+          id: SPACE_A,
+          ownerId: OWNER_A,
+          name: "Pilot Space",
+          inboxSlug: "0123456789",
+          plan: "pro",
+          createdAt: "2026-11-01T00:00:00.000Z",
+        });
+      }
+      if (url.includes("/trpc/review.daily")) {
+        return trpcOk(makePlan());
+      }
+      if (url.includes("/trpc/review.recordEvents")) {
+        const parsed = readTrpcInput(url, init) as {
+          events: readonly { clientEventId: string }[];
+        };
+        return trpcOk({
+          outcomes: parsed.events.map((ev) => ({
+            clientEventId: ev.clientEventId,
+            status: "recorded",
+            eventId: "88888888-8888-4888-8888-888888888881",
+          })),
+        });
+      }
+      if (url.includes("/trpc/projects.list")) {
+        return trpcOk({ projects: [] });
+      }
+      if (url.includes("/trpc/highlights.list")) {
+        return trpcOk({ highlights: [] });
+      }
+      if (url.includes("/trpc/notes.list")) {
+        return trpcOk({ notes: [] });
+      }
+      if (url.includes("/trpc/documents.list")) {
+        return trpcOk({ documents: [] });
+      }
+      return trpcOk({});
+    };
+    globalThis.fetch = mockFetch as typeof fetch;
+
+    const { default: DailyRecallPage } =
+      await import("@/app/(portal)/recall/page");
+    const firstRender = render(<DailyRecallPage />);
+
+    await screen.findByText("Spaced retrieval builds durable memory traces.");
+    await user.click(screen.getByRole("button", { name: /Continue/i }));
+
+    await screen.findByRole("button", { name: /Reveal Answer/i });
+    await user.click(screen.getByRole("button", { name: /Reveal Answer/i }));
+    await user.click(screen.getByRole("button", { name: /Good/i }));
+
+    await screen.findByRole("textbox", { name: "Reflection answer" });
+    firstRender.unmount();
+
+    offline = true;
+    render(<DailyRecallPage />);
+
+    await screen.findByRole("textbox", { name: "Reflection answer" });
+    expect(
+      screen.queryByText("Spaced retrieval builds durable memory traces."),
+    ).toBeNull();
+    expect(screen.queryByRole("button", { name: /Reveal Answer/i })).toBeNull();
+  });
 });

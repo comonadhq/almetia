@@ -52,6 +52,7 @@ import {
 import {
   enqueueOfflineReviewEvent,
   type OfflineNoteDraft,
+  pruneCachedDailyReviewPlans,
   saveOfflineNoteDraft,
 } from "@/lib/offline-store";
 
@@ -176,6 +177,10 @@ export async function saveReflectNote(
     });
     try {
       await recordReviewEvents(client, [event]);
+      await pruneCachedDailyReviewPlans({
+        spaceId: input.spaceId,
+        events: [event],
+      }).catch(() => undefined);
     } catch (eventErr) {
       if (isOfflineNetworkFailure(eventErr)) {
         await enqueueOfflineReviewEvent({

@@ -17,6 +17,7 @@ import {
   flushOfflineReviewQueue,
   listOfflineNoteDrafts,
   listOfflineReviewEvents,
+  pruneCachedDailyReviewPlans,
   readCachedDailyReviewPlan,
   resetDefaultOfflineStoreForTests,
   saveOfflineNoteDraft,
@@ -172,6 +173,32 @@ describe("Web offline review store [control:b14-offline-store]", () => {
       "review.event.record",
     ]);
     expect(await listOfflineReviewEvents(SPACE_A)).toEqual([]);
+
+    const cachedAfterFlush = await readCachedDailyReviewPlan({
+      spaceId: SPACE_A,
+      projectId: PROJECT_ID,
+    });
+    expect(cachedAfterFlush?.plan.totalDueRecall).toBe(0);
+    expect(cachedAfterFlush?.plan.recall).toEqual([]);
+    expect(cachedAfterFlush?.plan.rediscover).toEqual([]);
+    expect(cachedAfterFlush?.plan.reflect).toHaveLength(1);
+
+    await pruneCachedDailyReviewPlans({
+      spaceId: SPACE_A,
+      events: [
+        {
+          mode: "reflect",
+          clientEventId: makeUuid(3),
+          subject: { kind: "highlight", highlightId: HIGHLIGHT_ID },
+          reviewedAt: "2026-12-01T12:03:00.000Z",
+        },
+      ],
+    });
+    const cachedAfterReflect = await readCachedDailyReviewPlan({
+      spaceId: SPACE_A,
+      projectId: PROJECT_ID,
+    });
+    expect(cachedAfterReflect?.plan.reflect).toEqual([]);
   });
 
   test("wipes queued Review Events, cached review payloads, and Note drafts on offline sign-out and Space switch", async () => {
