@@ -23,9 +23,9 @@
     "tooling/e2e/ui-smoke-helpers.ts"
   ],
   "sourceCodeGlobs": [
-    "apps/**/*.{ts,tsx,js,jsx,mjs,cjs,css,sql,swift,html}",
-    "packages/**/*.{ts,tsx,js,jsx,mjs,cjs,css,sql}",
-    "tooling/**/*.{ts,tsx,js,jsx,mjs,cjs}"
+    "apps/**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs,css,sql,swift,html}",
+    "packages/**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs,css,sql}",
+    "tooling/**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs}"
   ],
   "uiSharedGlobs": [
     "apps/app/next.config.ts",

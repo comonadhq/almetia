@@ -250,18 +250,22 @@ describe("tooling/ci-affected", () => {
     const graph = buildReverseImportGraph();
     const config = loadFullSuiteInputsConfig();
 
-    const unmappedSource = selectAffectedTests({
-      eventName: "pull_request",
-      changedFiles: ["apps/desktop/src/untested-deliberate-miss.ts"],
-      ...graph,
-      config,
-    });
-    expect(unmappedSource.ok).toBe(false);
-    expect(unmappedSource.reason).toBe("no-test-selected");
-    if (!unmappedSource.ok) {
-      expect(unmappedSource.unmatchedSourceFiles).toEqual([
-        "apps/desktop/src/untested-deliberate-miss.ts",
-      ]);
+    for (const unmappedPath of [
+      "apps/desktop/src/untested-deliberate-miss.ts",
+      "apps/desktop/src/untested-deliberate-miss.mts",
+      "apps/desktop/src/untested-deliberate-miss.cts",
+    ]) {
+      const unmappedSource = selectAffectedTests({
+        eventName: "pull_request",
+        changedFiles: [unmappedPath],
+        ...graph,
+        config,
+      });
+      expect(unmappedSource.ok).toBe(false);
+      expect(unmappedSource.reason).toBe("no-test-selected");
+      if (!unmappedSource.ok) {
+        expect(unmappedSource.unmatchedSourceFiles).toEqual([unmappedPath]);
+      }
     }
 
     const docsOnly = selectAffectedTests({
