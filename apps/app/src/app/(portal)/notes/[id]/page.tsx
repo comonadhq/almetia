@@ -1,0 +1,257 @@
+"use client";
+
+import { Button, EmptyState } from "@almetia/ui";
+import { ArrowLeft } from "lucide-react";
+import Link from "next/link";
+import { useParams, useRouter } from "next/navigation";
+import { useCallback, useEffect, useState } from "react";
+import { NoteBacklinks } from "@/components/notes/note-backlinks";
+import {
+  NoteEditor,
+  type NoteMentionTarget,
+} from "@/components/notes/note-editor";
+import {
+  ApiClientError,
+  createApiClient,
+  fetchSpaceMe,
+  fetchTriageQueue,
+  getNoteDetail,
+  listHighlights,
+  listNotes,
+  type NoteDetailResponse,
+} from "@/lib/api";
+import {
+  ensureOfflineSpace,
+  getOfflineNoteDraft,
+  type OfflineNoteDraft,
+} from "@/lib/offline-store";
+
+type LoadStatus = "loading" | "ready" | "not_found" | "error";
+
+export default function NoteDetailPage() {
+  const params = useParams<{ id?: string }>();
+  const router = useRouter();
+  const noteId = typeof params.id === "string" ? params.id : "";
+
+  const [status, setStatus] = useState<LoadStatus>("loading");
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [spaceId, setSpaceId] = useState<string | null>(null);
+  const [detail, setDetail] = useState<NoteDetailResponse | null>(null);
+  const [offlineDraft, setOfflineDraft] = useState<OfflineNoteDraft | null>(
+    null,
+  );
+  const [linkTargets, setLinkTargets] = useState<readonly NoteMentionTarget[]>(
+    [],
+  );
+
+  const loadNote = useCallback(async () => {
+    if (noteId.length === 0) {
+      setStatus("not_found");
+      return;
+    }
+    setStatus("loading");
+    setErrorMessage(null);
+    try {
+      const client = createApiClient();
+      const [spaceRes, detailRes, docsRes, highlightsRes, notesRes] =
+        await Promise.allSettled([
+          fetchSpaceMe(client),
+          getNoteDetail(client, noteId),
+          fetchTriageQueue(client, { limit: 100 }),
+          listHighlights(client, { limit: 100 }),
+          listNotes(client, { limit: 100 }),
+        ]);
+
+      const resolvedSpaceId =
+        spaceRes.status === "fulfilled"
+          ? spaceRes.value.id
+          : detailRes.status === "fulfilled"
+            ? (detailRes.value.note.spaceId ?? null)
+            : null;
+      if (resolvedSpaceId !== null) {
+        setSpaceId(resolvedSpaceId);
+        await ensureOfflineSpace(resolvedSpaceId);
+      }
+
+      const targets: NoteMentionTarget[] = [];
+      if (docsRes.status === "fulfilled") {
+        for (const doc of docsRes.value.documents) {
+          targets.push({
+            toType: "document",
+            toId: doc.id,
+            label: doc.title,
+            subtitle: doc.author ?? doc.readingStatus,
+          });
+        }
+      }
+      if (highlightsRes.status === "fulfilled") {
+        for (const hl of highlightsRes.value.highlights) {
+          const snippet =
+            hl.text.length > 64 ? `${hl.text.slice(0, 61)}...` : hl.text;
+          targets.push({
+            toType: "highlight",
+            toId: hl.id,
+            label: snippet,
+            subtitle: hl.attributedWork ?? "Highlight",
+          });
+        }
+      }
+      if (notesRes.status === "fulfilled") {
+        for (const item of notesRes.value.notes) {
+          if (item.id === noteId) continue;
+          targets.push({
+            toType: "note",
+            toId: item.id,
+            label: item.title,
+            subtitle: `/${item.slug}`,
+          });
+        }
+      }
+      setLinkTargets(targets);
+
+      if (detailRes.status === "fulfilled") {
+        setDetail(detailRes.value);
+        if (resolvedSpaceId !== null) {
+          const draft = await getOfflineNoteDraft(resolvedSpaceId, noteId);
+          setOfflineDraft(draft);
+        } else {
+          setOfflineDraft(null);
+        }
+        setStatus("ready");
+        return;
+      }
+
+      const reason = detailRes.reason;
+      if (reason instanceof ApiClientError && reason.status === 404) {
+        setStatus("not_found");
+        return;
+      }
+
+      if (resolvedSpaceId !== null) {
+        const draft = await getOfflineNoteDraft(resolvedSpaceId, noteId);
+        if (draft !== null) {
+          setOfflineDraft(draft);
+          setDetail({
+            note: {
+              id: draft.noteId ?? noteId,
+              spaceId: resolvedSpaceId,
+              title: draft.title,
+              slug: draft.slug,
+              bodyMarkdown: draft.bodyMarkdown,
+              createdAt: draft.updatedAt,
+              updatedAt: draft.updatedAt,
+            },
+            outgoingLinks: [],
+            backlinks: [],
+          });
+          setStatus("ready");
+          return;
+        }
+      }
+
+      setErrorMessage(
+        reason instanceof Error ? reason.message : "Could not load Note.",
+      );
+      setStatus("error");
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : "Could not load Note.",
+      );
+      setStatus("error");
+    }
+  }, [noteId]);
+
+  useEffect(() => {
+    void loadNote();
+  }, [loadNote]);
+
+  return (
+    <div className="flex flex-col gap-6">
+      <div className="flex items-center gap-3">
+        <Link
+          href="/notes"
+          className="inline-flex items-center gap-1.5 text-sm font-medium text-muted-foreground hover:text-foreground"
+        >
+          <ArrowLeft className="size-4" aria-hidden="true" />
+          <span>Back to Evergreen Notes</span>
+        </Link>
+      </div>
+
+      {status === "loading" ? (
+        <p className="text-sm text-muted-foreground">Loading Note...</p>
+      ) : status === "not_found" ? (
+        <EmptyState
+          title="Evergreen Note not found"
+          description="This Note may have been deleted or belongs to another Space."
+          action={
+            <Link
+              href="/notes"
+              className="text-sm font-medium text-foreground underline"
+            >
+              Return to Notes
+            </Link>
+          }
+        />
+      ) : status === "error" || detail === null ? (
+        <EmptyState
+          title="Could not load Note"
+          description={errorMessage ?? "An unexpected error occurred."}
+          action={
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => void loadNote()}
+            >
+              Retry
+            </Button>
+          }
+        />
+      ) : (
+        <>
+          <header className="flex flex-col gap-1">
+            <h1 className="text-2xl font-semibold tracking-tight text-foreground">
+              {offlineDraft?.title ?? detail.note.title}
+            </h1>
+            <p className="font-mono text-xs text-muted-foreground">
+              /{offlineDraft?.slug ?? detail.note.slug}
+            </p>
+          </header>
+
+          <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_320px]">
+            <NoteEditor
+              key={`${detail.note.id}:${String(detail.note.syncSeq ?? 0)}:${offlineDraft?.clientOpId ?? "live"}`}
+              mode="edit"
+              spaceId={spaceId}
+              noteId={detail.note.id}
+              initialTitle={detail.note.title}
+              initialSlug={detail.note.slug}
+              initialBodyMarkdown={detail.note.bodyMarkdown}
+              initialSyncSeq={detail.note.syncSeq}
+              initialUpdatedAt={detail.note.updatedAt}
+              outgoingLinks={detail.outgoingLinks}
+              linkTargets={linkTargets}
+              offlineDraft={offlineDraft}
+              onSaved={(updated) => {
+                setDetail(updated);
+                setOfflineDraft(null);
+              }}
+              onOfflineDraftSaved={(draft) => {
+                setOfflineDraft(draft);
+              }}
+              onFlushed={() => {
+                void loadNote();
+              }}
+              onDeleted={() => {
+                router.push("/notes");
+              }}
+            />
+
+            <aside className="flex flex-col gap-4">
+              <NoteBacklinks backlinks={detail.backlinks} />
+            </aside>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,402 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { signOutAccount } from "@/lib/auth/sign-in";
+import {
+  clearOfflineStore,
+  createOfflineStore,
+  ensureOfflineSpace,
+  flushOfflineNoteDrafts,
+  listOfflineNoteDrafts,
+  resetDefaultOfflineStoreForTests,
+  saveOfflineNoteDraft,
+} from "@/lib/offline-store";
+import {
+  cleanup,
+  readTrpcInput,
+  render,
+  screen,
+  testNavigation,
+  trpcOk,
+  userEvent,
+  waitFor,
+} from "./setup";
+
+const ORIGINAL_FETCH = globalThis.fetch;
+
+const SPACE_A = "11111111-1111-4111-8111-111111111111";
+const SPACE_B = "22222222-2222-4222-8222-222222222222";
+const NOTE_ID = "33333333-3333-4333-8333-333333333333";
+const CITING_NOTE_ID = "44444444-4444-4444-8444-444444444444";
+const DOC_ID = "55555555-5555-4555-8555-555555555555";
+const LINK_ID = "66666666-6666-4666-8666-666666666666";
+
+function installFetchMock(
+  handler: (url: string, init?: RequestInit) => Promise<Response> | Response,
+): void {
+  const mocked = async (input: string | URL | Request, init?: RequestInit) => {
+    const url =
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.toString()
+          : input.url;
+    return handler(url, init);
+  };
+  Reflect.set(globalThis, "fetch", mocked);
+}
+
+function makeSpaceResponse(spaceId: string) {
+  return {
+    id: spaceId,
+    ownerId: "user-notes-1",
+    name: "Research",
+    inboxSlug: "research-inbox",
+    inboxSlugRotatedAt: null,
+    plan: "free",
+    createdAt: "2026-12-01T08:00:00.000Z",
+  };
+}
+
+function makeNoteDetail(bodyMarkdown: string) {
+  return {
+    note: {
+      id: NOTE_ID,
+      spaceId: SPACE_A,
+      title: "Evergreen Synthesis",
+      slug: "evergreen-synthesis",
+      bodyMarkdown,
+      syncSeq: 12,
+      syncXid: 40,
+      createdAt: "2026-12-01T08:00:00.000Z",
+      updatedAt: "2026-12-01T09:00:00.000Z",
+    },
+    outgoingLinks: [
+      {
+        id: "77777777-7777-4777-8777-777777777777",
+        toType: "document" as const,
+        toId: DOC_ID,
+        toTitle: "Spaced Repetition Systems",
+        relation: "supports" as const,
+        createdAt: "2026-12-01T09:00:00.000Z",
+      },
+    ],
+    backlinks: [
+      {
+        linkId: LINK_ID,
+        fromNoteId: CITING_NOTE_ID,
+        fromNoteTitle: "Memory Systems",
+        fromNoteSlug: "memory-systems",
+        relation: "contradicts" as const,
+        excerpt: "Questions Evergreen Synthesis under noisy cues.",
+        updatedAt: "2026-12-01T09:30:00.000Z",
+      },
+    ],
+  };
+}
+
+describe("Web Evergreen Notes editor and offline store [control:notes-offline-drafts]", () => {
+  afterEach(async () => {
+    cleanup();
+    await clearOfflineStore();
+    resetDefaultOfflineStoreForTests(null);
+    Reflect.set(globalThis, "fetch", ORIGINAL_FETCH);
+    testNavigation.params = {};
+    testNavigation.pushed = [];
+  });
+
+  test("inserts typed @ mention with selected relation, renders preview switch and backlinks, and saves over /trpc with 0 /v1 calls", async () => {
+    const requestedUrls: string[] = [];
+    let savedBody = "";
+
+    installFetchMock((url, init) => {
+      requestedUrls.push(url);
+      if (url.includes("/trpc/space.me")) {
+        return trpcOk(makeSpaceResponse(SPACE_A));
+      }
+      if (url.includes("/trpc/notes.get")) {
+        return trpcOk(makeNoteDetail("Initial text."));
+      }
+      if (url.includes("/trpc/documents.list")) {
+        return trpcOk({
+          documents: [
+            {
+              id: DOC_ID,
+              spaceId: SPACE_A,
+              kind: "web",
+              title: "Spaced Repetition Systems",
+              author: "Andy Matuschak",
+              canonicalUrl: "https://example.com/srs",
+              readingStatus: "inbox",
+              brainStatus: "evergreen",
+              fetchStatus: "ready",
+              createdAt: "2026-12-01T08:00:00.000Z",
+              updatedAt: "2026-12-01T08:00:00.000Z",
+            },
+          ],
+        });
+      }
+      if (url.includes("/trpc/highlights.list")) {
+        return trpcOk({ highlights: [] });
+      }
+      if (url.includes("/trpc/notes.list")) {
+        return trpcOk({ notes: [] });
+      }
+      if (url.includes("/trpc/notes.update")) {
+        const input = readTrpcInput(url, init);
+        if (
+          typeof input === "object" &&
+          input !== null &&
+          "bodyMarkdown" in input &&
+          typeof input.bodyMarkdown === "string"
+        ) {
+          savedBody = input.bodyMarkdown;
+        }
+        return trpcOk(makeNoteDetail(savedBody));
+      }
+      return trpcOk({});
+    });
+
+    testNavigation.params = { id: NOTE_ID };
+    const { default: NoteDetailPage } =
+      await import("@/app/(portal)/notes/[id]/page");
+    const user = userEvent.setup();
+    render(<NoteDetailPage />);
+
+    const editor = await screen.findByRole("textbox", { name: "Note body" });
+    expect(screen.getByText("Backlinks (1)")).toBeTruthy();
+    expect(screen.getByText("Memory Systems")).toBeTruthy();
+    expect(screen.getByText("Contradicts")).toBeTruthy();
+
+    const relationTrigger = screen.getByRole("combobox", {
+      name: "Mention relation",
+    });
+    await user.click(relationTrigger);
+    const supportsOption = await screen.findByRole("option", {
+      name: "Supports",
+    });
+    await user.click(supportsOption);
+
+    await user.click(editor);
+    await user.type(editor, " See @Spaced");
+    await user.keyboard("{Control>} {/Control}");
+
+    const mentionOption = await screen.findByRole("option", {
+      name: /Spaced Repetition Systems/i,
+    });
+    await user.click(mentionOption);
+
+    const expectedLink = `[Spaced Repetition Systems](almetia://document/${DOC_ID}?rel=supports)`;
+    await waitFor(() => {
+      if (!(editor instanceof HTMLTextAreaElement)) {
+        throw new Error("Expected textarea");
+      }
+      expect(editor.value).toContain(expectedLink);
+    });
+
+    const previewSwitch = screen.getByRole("switch", {
+      name: "Live Markdown preview",
+    });
+    await user.click(previewSwitch);
+    await waitFor(() => {
+      expect(screen.getByTestId("note-markdown-preview")).toBeTruthy();
+    });
+
+    await user.click(screen.getByRole("button", { name: "Save Note" }));
+    await waitFor(() => {
+      expect(savedBody).toContain(expectedLink);
+    });
+
+    expect(requestedUrls.some((u) => u.includes("/v1/"))).toBe(false);
+    expect(requestedUrls.some((u) => u.includes("/trpc/notes.update"))).toBe(
+      true,
+    );
+  });
+
+  test("persists offline Note draft across remount reload and flushes once via tRPC sync.push with 0 /v1 calls", async () => {
+    const requestedUrls: string[] = [];
+    const syncPushCalls: unknown[] = [];
+
+    installFetchMock((url, init) => {
+      requestedUrls.push(url);
+      if (url.includes("/trpc/space.me")) {
+        return trpcOk(makeSpaceResponse(SPACE_A));
+      }
+      if (url.includes("/trpc/notes.get")) {
+        return trpcOk(makeNoteDetail("Server baseline."));
+      }
+      if (url.includes("/trpc/documents.list")) {
+        return trpcOk({ documents: [] });
+      }
+      if (url.includes("/trpc/highlights.list")) {
+        return trpcOk({ highlights: [] });
+      }
+      if (url.includes("/trpc/notes.list")) {
+        return trpcOk({ notes: [] });
+      }
+      if (url.includes("/trpc/sync.push")) {
+        const input = readTrpcInput(url, init);
+        syncPushCalls.push(input);
+        const ops =
+          typeof input === "object" &&
+          input !== null &&
+          "ops" in input &&
+          Array.isArray(input.ops)
+            ? input.ops
+            : [];
+        return trpcOk({
+          results: ops.map((op) => ({
+            clientOpId:
+              typeof op === "object" &&
+              op !== null &&
+              "clientOpId" in op &&
+              typeof op.clientOpId === "string"
+                ? op.clientOpId
+                : "op-1",
+            kind: "note.upsert",
+            status: "applied",
+            entityId: NOTE_ID,
+            serverRecord: {
+              id: NOTE_ID,
+              slug: "evergreen-synthesis",
+              title: "Evergreen Synthesis",
+              bodyMarkdown: "Server baseline. Offline edit saved.",
+              syncSeq: 13,
+              updatedAt: "2026-12-01T10:00:00.000Z",
+            },
+          })),
+        });
+      }
+      return trpcOk({});
+    });
+
+    testNavigation.params = { id: NOTE_ID };
+    const { default: NoteDetailPage } =
+      await import("@/app/(portal)/notes/[id]/page");
+    const user = userEvent.setup();
+
+    const firstRender = render(<NoteDetailPage />);
+    const editor = await screen.findByRole("textbox", { name: "Note body" });
+    await user.click(editor);
+    await user.type(editor, " Offline edit saved.");
+    await user.click(
+      screen.getByRole("button", { name: "Save Offline Draft" }),
+    );
+
+    await waitFor(async () => {
+      const drafts = await listOfflineNoteDrafts(SPACE_A);
+      expect(drafts).toHaveLength(1);
+      expect(drafts[0]?.bodyMarkdown).toContain("Offline edit saved.");
+    });
+
+    firstRender.unmount();
+
+    render(<NoteDetailPage />);
+    const reloadedEditor = await screen.findByRole("textbox", {
+      name: "Note body",
+    });
+    await waitFor(() => {
+      if (!(reloadedEditor instanceof HTMLTextAreaElement)) {
+        throw new Error("Expected textarea");
+      }
+      expect(reloadedEditor.value).toContain("Offline edit saved.");
+      expect(screen.getByText("Offline draft queued")).toBeTruthy();
+    });
+
+    await user.click(
+      screen.getByRole("button", { name: "Sync Queued Drafts" }),
+    );
+    await waitFor(async () => {
+      expect(syncPushCalls).toHaveLength(1);
+      expect(await listOfflineNoteDrafts(SPACE_A)).toEqual([]);
+    });
+
+    expect(requestedUrls.some((u) => u.includes("/v1/"))).toBe(false);
+    expect(requestedUrls.some((u) => u.includes("/trpc/sync.push"))).toBe(true);
+  });
+
+  test("wipes Space-scoped offline store on offline sign-out finally, Space mismatch, and deduplicates concurrent flush", async () => {
+    await saveOfflineNoteDraft({
+      spaceId: SPACE_A,
+      noteId: NOTE_ID,
+      title: "Secret Space A Note",
+      slug: "secret-space-a-note",
+      bodyMarkdown: "Private draft.",
+    });
+    expect(await listOfflineNoteDrafts(SPACE_A)).toHaveLength(1);
+
+    let localSignOutCalled = false;
+    let redirected = false;
+    await signOutAccount({
+      signOutGlobal: async () => {
+        throw new TypeError("Failed to fetch while offline");
+      },
+      signOutLocal: async () => {
+        localSignOutCalled = true;
+      },
+      redirectToLogin: () => {
+        redirected = true;
+      },
+    });
+    expect(localSignOutCalled).toBe(true);
+    expect(redirected).toBe(true);
+    expect(await listOfflineNoteDrafts(SPACE_A)).toEqual([]);
+
+    const store = createOfflineStore({ indexedDB: null });
+    await store.saveDraft({
+      spaceId: SPACE_A,
+      title: "Space A Only",
+      slug: "space-a-only",
+      bodyMarkdown: "Draft A",
+    });
+    expect(await store.listDrafts(SPACE_A)).toHaveLength(1);
+
+    const switched = await store.ensureSpace(SPACE_B);
+    expect(switched.wiped).toBe(true);
+    expect(switched.previousSpaceId).toBe(SPACE_A);
+    expect(await store.listDrafts(SPACE_B)).toEqual([]);
+
+    await store.saveDraft({
+      spaceId: SPACE_B,
+      title: "Idempotent Flush",
+      slug: "idempotent-flush",
+      bodyMarkdown: "Flush once",
+    });
+
+    let pushCount = 0;
+    const [firstFlush, secondFlush] = await Promise.all([
+      store.flushDrafts({
+        spaceId: SPACE_B,
+        pushSyncOps: async (ops) => {
+          pushCount += 1;
+          await new Promise((resolve) => setTimeout(resolve, 15));
+          return {
+            results: ops.map((op) => ({
+              clientOpId: op.clientOpId,
+              status: "applied",
+              entityId: NOTE_ID,
+            })),
+          };
+        },
+      }),
+      store.flushDrafts({
+        spaceId: SPACE_B,
+        pushSyncOps: async () => {
+          pushCount += 1;
+          return { results: [] };
+        },
+      }),
+    ]);
+
+    expect(pushCount).toBe(1);
+    expect(firstFlush.flushedCount).toBe(1);
+    expect(secondFlush.flushedCount).toBe(1);
+    expect(await store.listDrafts(SPACE_B)).toEqual([]);
+
+    const singletonSwitch = await ensureOfflineSpace(SPACE_B);
+    expect(singletonSwitch.spaceId).toBe(SPACE_B);
+    const noopFlush = await flushOfflineNoteDrafts({
+      spaceId: SPACE_B,
+      pushSyncOps: async () => ({ results: [] }),
+    });
+    expect(noopFlush.flushedCount).toBe(0);
+  });
+});

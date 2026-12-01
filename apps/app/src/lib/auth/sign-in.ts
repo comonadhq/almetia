@@ -1,6 +1,8 @@
 "use client";
 
+import { clearOfflineStore } from "../offline-store";
 import { createBrowserSupabaseClient } from "../supabase/browser";
+import { readSupabasePublicEnv } from "../supabase/env";
 import { safePostAuthPath } from "./internal-path";
 
 export type SendEmailCodeResult =
@@ -110,8 +112,69 @@ export async function signInWithGoogleOAuth(
   return { ok: true };
 }
 
-export async function signOutAccount(): Promise<void> {
+export interface SignOutAccountDependencies {
+  readonly signOutGlobal?: () => Promise<{ readonly error?: unknown }>;
+  readonly signOutLocal?: () => Promise<unknown>;
+  readonly clearOffline?: () => Promise<void>;
+  readonly redirectToLogin?: () => void;
+}
+
+export async function signOutAccount(
+  deps?: SignOutAccountDependencies,
+): Promise<void> {
+  const clearOffline = deps?.clearOffline ?? clearOfflineStore;
+  const redirectToLogin =
+    deps?.redirectToLogin ??
+    (() => {
+      if (typeof window !== "undefined") {
+        window.location.assign("/login");
+      }
+    });
+
+  try {
+    if (deps?.signOutGlobal !== undefined) {
+      try {
+        const res = await deps.signOutGlobal();
+        if (res.error) {
+          await deps.signOutLocal?.().catch(() => undefined);
+        }
+      } catch {
+        await deps.signOutLocal?.().catch(() => undefined);
+      }
+    } else if (readSupabasePublicEnv() !== null) {
+      const supabase = createBrowserSupabaseClient();
+      try {
+        const { error } = await supabase.auth.signOut();
+        if (error) {
+          await supabase.auth
+            .signOut({ scope: "local" })
+            .catch(() => undefined);
+        }
+      } catch {
+        await supabase.auth.signOut({ scope: "local" }).catch(() => undefined);
+      }
+    }
+  } finally {
+    await clearOffline().catch(() => undefined);
+  }
+  redirectToLogin();
+}
+
+export function subscribeOfflineAuthSignOutCleanup(
+  onClear: () => Promise<void> = clearOfflineStore,
+): () => void {
+  if (typeof window === "undefined" || readSupabasePublicEnv() === null) {
+    return () => {};
+  }
   const supabase = createBrowserSupabaseClient();
-  await supabase.auth.signOut();
-  window.location.assign("/login");
+  const {
+    data: { subscription },
+  } = supabase.auth.onAuthStateChange((event: string) => {
+    if (event === "SIGNED_OUT") {
+      void onClear().catch(() => undefined);
+    }
+  });
+  return () => {
+    subscription.unsubscribe();
+  };
 }

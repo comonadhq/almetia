@@ -16,11 +16,19 @@ import {
   type HighlightProvenance,
   HighlightProvenanceSchema,
   type ItemSubject,
+  type KnowledgeEntityType,
+  type NoteBacklinkDto,
+  NoteBacklinkDtoSchema,
+  type NoteLinkInput,
+  type NoteOutgoingLinkDto,
+  NoteOutgoingLinkDtoSchema,
   type ProjectId,
   ProjectIdSchema,
   type ProjectStatus,
   ProjectStatusSchema,
   type ReviewRating,
+  SYNC_PUSH_OP_KINDS,
+  type SyncPushOpInput,
   type TriageState,
   TriageStateSchema,
 } from "@almetia/schemas";
@@ -353,9 +361,14 @@ export type BrainSearchResponse = z.infer<typeof BrainSearchResponseSchema>;
 
 export const NoteItemSchema = z.object({
   id: z.string(),
+  spaceId: z.string().optional(),
   title: z.string(),
   slug: z.string(),
   bodyMarkdown: z.string(),
+  outgoingLinkCount: z.number().int().nonnegative().optional(),
+  backlinkCount: z.number().int().nonnegative().optional(),
+  syncSeq: z.number().int().nonnegative().optional(),
+  syncXid: z.number().int().nonnegative().optional(),
   createdAt: z.string(),
   updatedAt: z.string(),
 });
@@ -364,6 +377,64 @@ export type NoteItem = z.infer<typeof NoteItemSchema>;
 export const NoteListResponseSchema = z.object({
   notes: z.array(NoteItemSchema),
 });
+export type NoteListResponse = z.infer<typeof NoteListResponseSchema>;
+
+export const NoteDetailResponseSchema = z.object({
+  note: NoteItemSchema,
+  outgoingLinks: z.array(NoteOutgoingLinkDtoSchema),
+  backlinks: z.array(NoteBacklinkDtoSchema),
+});
+export type NoteDetailResponse = z.infer<typeof NoteDetailResponseSchema>;
+
+export const NoteDeleteResponseSchema = z.object({
+  id: z.string(),
+  deletedAt: z.string(),
+  deletedLinkCount: z.number().int().nonnegative(),
+  deletedChunkCount: z.number().int().nonnegative(),
+  deletedProjectItemCount: z.number().int().nonnegative(),
+  deletedRecallCardCount: z.number().int().nonnegative(),
+});
+export type NoteDeleteResponse = z.infer<typeof NoteDeleteResponseSchema>;
+
+export const NoteBacklinksResponseSchema = z.object({
+  backlinks: z.array(NoteBacklinkDtoSchema),
+});
+export type NoteBacklinksResponse = z.infer<typeof NoteBacklinksResponseSchema>;
+
+export const SyncPushResultItemSchema = z.discriminatedUnion("status", [
+  z.object({
+    clientOpId: z.string().min(1),
+    kind: z.enum(SYNC_PUSH_OP_KINDS).optional(),
+    status: z.literal("applied"),
+    replayed: z.boolean().optional(),
+    entityId: z.string().nullable().optional(),
+    serverRecord: z.record(z.string(), z.unknown()).optional(),
+  }),
+  z.object({
+    clientOpId: z.string().min(1),
+    kind: z.enum(SYNC_PUSH_OP_KINDS).optional(),
+    status: z.literal("conflict"),
+    replayed: z.boolean().optional(),
+    reason: z.string().min(1),
+    message: z.string().min(1),
+    serverRecord: z.record(z.string(), z.unknown()).optional(),
+  }),
+  z.object({
+    clientOpId: z.string().min(1),
+    kind: z.enum(SYNC_PUSH_OP_KINDS).optional(),
+    status: z.literal("rejected"),
+    replayed: z.boolean().optional(),
+    reason: z.string().min(1),
+    message: z.string().min(1),
+  }),
+]);
+
+export const SyncPushResponseSchema = z.object({
+  results: z.array(SyncPushResultItemSchema),
+  serverTime: z.string().optional(),
+});
+export type SyncPushResponse = z.infer<typeof SyncPushResponseSchema>;
+export type { NoteBacklinkDto, NoteOutgoingLinkDto };
 
 export const ImportSummaryResponseSchema = z.object({
   sourceId: z.string(),
@@ -1085,16 +1156,121 @@ export function removeProjectItems(
   );
 }
 
-export function listNotes(client: AlmetiaApiClient) {
+export function listNotes(
+  client: AlmetiaApiClient,
+  input?: { readonly query?: string; readonly limit?: number },
+): Promise<NoteListResponse> {
+  const payload: RouterInputs["notes"]["list"] = {
+    ...(input?.query !== undefined && input.query.trim().length > 0
+      ? { query: input.query.trim() }
+      : {}),
+    ...(input?.limit !== undefined ? { limit: input.limit } : {}),
+  };
   return runTrpc(
-    () => client.trpc.notes.list.query({}),
+    () => client.trpc.notes.list.query(payload),
     NoteListResponseSchema,
+  );
+}
+
+export function getNoteDetail(
+  client: AlmetiaApiClient,
+  id: string,
+): Promise<NoteDetailResponse> {
+  return runTrpc(
+    () => client.trpc.notes.get.query({ id }),
+    NoteDetailResponseSchema,
+  );
+}
+
+export function createNote(
+  client: AlmetiaApiClient,
+  input: {
+    readonly title: string;
+    readonly slug?: string;
+    readonly bodyMarkdown?: string;
+    readonly links?: readonly NoteLinkInput[];
+  },
+): Promise<NoteDetailResponse> {
+  return runTrpc(
+    () =>
+      client.trpc.notes.create.mutate({
+        title: input.title,
+        ...(input.slug !== undefined ? { slug: input.slug } : {}),
+        bodyMarkdown: input.bodyMarkdown ?? "",
+        ...(input.links !== undefined ? { links: [...input.links] } : {}),
+      }),
+    NoteDetailResponseSchema,
+  );
+}
+
+export function updateNote(
+  client: AlmetiaApiClient,
+  input: {
+    readonly id: string;
+    readonly title?: string;
+    readonly slug?: string;
+    readonly bodyMarkdown?: string;
+    readonly links?: readonly NoteLinkInput[];
+  },
+): Promise<NoteDetailResponse> {
+  return runTrpc(
+    () =>
+      client.trpc.notes.update.mutate({
+        id: input.id,
+        ...(input.title !== undefined ? { title: input.title } : {}),
+        ...(input.slug !== undefined ? { slug: input.slug } : {}),
+        ...(input.bodyMarkdown !== undefined
+          ? { bodyMarkdown: input.bodyMarkdown }
+          : {}),
+        ...(input.links !== undefined ? { links: [...input.links] } : {}),
+      }),
+    NoteDetailResponseSchema,
+  );
+}
+
+export function deleteNote(
+  client: AlmetiaApiClient,
+  id: string,
+): Promise<NoteDeleteResponse> {
+  return runTrpc(
+    () => client.trpc.notes.delete.mutate({ id }),
+    NoteDeleteResponseSchema,
+  );
+}
+
+export function listNoteBacklinks(
+  client: AlmetiaApiClient,
+  input: {
+    readonly targetType: KnowledgeEntityType;
+    readonly targetId: string;
+    readonly limit?: number;
+  },
+): Promise<NoteBacklinksResponse> {
+  return runTrpc(
+    () =>
+      client.trpc.notes.backlinks.query({
+        targetType: input.targetType,
+        targetId: input.targetId,
+        ...(input.limit !== undefined ? { limit: input.limit } : {}),
+      }),
+    NoteBacklinksResponseSchema,
+  );
+}
+
+export function pushSyncOps(
+  client: AlmetiaApiClient,
+  ops: readonly SyncPushOpInput[],
+): Promise<SyncPushResponse> {
+  return runTrpc(
+    () => client.trpc.sync.push.mutate({ ops: [...ops] }),
+    SyncPushResponseSchema,
   );
 }
 
 export function upsertNote(
   client: AlmetiaApiClient,
   input: {
+    readonly noteId?: string;
     readonly title: string;
     readonly slug: string;
     readonly bodyMarkdown: string;
