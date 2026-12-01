@@ -6,12 +6,13 @@ import type { PrincipalResolver } from "../auth/jwks";
 import type { SpaceDb } from "@almetia/db";
 import type { JobTransport } from "@almetia/jobs";
 import { currentRequestContext, logError } from "@almetia/logger";
+import type { SpaceDeleteDeps } from "../services/export";
 import { createCallerFactory, extractTargetConflict } from "../trpc/init";
 import type { AppRouter } from "../trpc/router";
 
 function httpStatusForTrpc(
   code: TRPCError["code"],
-): 400 | 401 | 403 | 404 | 409 | 429 | 500 | 503 {
+): 400 | 401 | 403 | 404 | 409 | 429 | 500 | 502 | 503 {
   switch (code) {
     case "BAD_REQUEST":
       return 400;
@@ -25,6 +26,8 @@ function httpStatusForTrpc(
       return 409;
     case "TOO_MANY_REQUESTS":
       return 429;
+    case "BAD_GATEWAY":
+      return 502;
     case "SERVICE_UNAVAILABLE":
       return 503;
     default:
@@ -89,6 +92,7 @@ export function createRestApp(
   spaceDb: SpaceDb,
   jobTransport: JobTransport,
   resolver: PrincipalResolver,
+  spaceDeleteDeps?: SpaceDeleteDeps,
 ): Hono {
   const restApp = new Hono();
   const createCaller = createCallerFactory(router);
@@ -130,7 +134,34 @@ export function createRestApp(
               .filter((value) => value.length > 0);
           }
         }
-        rawInput = Object.keys(parsedQuery).length > 0 ? parsedQuery : {};
+        if (door.rest.method === "DELETE") {
+          const rawText = await c.req.text();
+          if (rawText.trim().length > 0) {
+            let parsedBody: unknown;
+            try {
+              parsedBody = JSON.parse(rawText);
+            } catch {
+              return c.json(
+                {
+                  error: "bad_request",
+                  message: "Malformed JSON body",
+                  correlationId,
+                },
+                400,
+              );
+            }
+            rawInput =
+              typeof parsedBody === "object" &&
+              parsedBody !== null &&
+              !Array.isArray(parsedBody)
+                ? { ...parsedQuery, ...parsedBody }
+                : parsedBody;
+          } else {
+            rawInput = Object.keys(parsedQuery).length > 0 ? parsedQuery : {};
+          }
+        } else {
+          rawInput = Object.keys(parsedQuery).length > 0 ? parsedQuery : {};
+        }
       } else {
         const rawText = await c.req.text();
         if (rawText.trim().length === 0) {
@@ -156,6 +187,7 @@ export function createRestApp(
         jobTransport,
         principal: auth.principal,
         correlationId,
+        spaceDeleteDeps,
       });
       const fn = resolveDoorCaller(caller, door.path);
       if (fn === null) {

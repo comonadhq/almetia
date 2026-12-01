@@ -48,6 +48,8 @@ import {
   CreateRecallCardInputSchema,
   DailyReviewQueryInputSchema,
   DocumentProgressUpdateInputSchema,
+  ExportCreateInputSchema,
+  ExportRestoreInputSchema,
   HighlightAnchorSchema,
   HighlightDeleteInputSchema,
   HighlightProvenanceSchema,
@@ -73,6 +75,7 @@ import {
   RecallReviewInputSchema,
   RecordReviewEventsInputSchema,
   SaveUrlInputSchema,
+  SpaceDeleteInputSchema,
   StandaloneHighlightCreateInputSchema,
   StandaloneHighlightUpdateInputSchema,
   SYNC_PUSH_WRITE_SCOPES,
@@ -118,6 +121,11 @@ import {
   runFencedCaptureMutation,
   transitionCaptureEvent,
 } from "../services/captures";
+import {
+  createSpaceExport,
+  deleteOwnerSpace,
+  restoreSpaceExport,
+} from "../services/export";
 import {
   CANONICAL_URL_DOCUMENT_FIELDS,
   type CanonicalUrlDocumentRow,
@@ -1115,6 +1123,140 @@ export const appRouter = createTRPCRouter({
           id: row.id,
           revokedAt: toIsoTimestamp(row.revoked_at),
         };
+      }),
+
+    delete: scopedProcedure("space:write")
+      .use(({ ctx, next }) => {
+        requireInteractiveSession(ctx.principal.kind);
+        return next({ ctx });
+      })
+      .meta({
+        rest: { method: "DELETE", path: "/space" },
+        mcp: {
+          tool: "space_delete",
+          title: "Delete Space and account",
+          description:
+            "Permanently deletes the owner's Space, cancels any active Stripe plan first, and cascades all tenant records.",
+          readOnly: false,
+          destructive: true,
+        },
+        scope: "space:write",
+        inputSchema: SpaceDeleteInputSchema,
+      })
+      .input(SpaceDeleteInputSchema)
+      .mutation(async ({ ctx, input }) => {
+        const outcome = await deleteOwnerSpace(
+          ctx.spaceDb,
+          ctx.principal,
+          input,
+          ctx.spaceDeleteDeps,
+        );
+        switch (outcome.kind) {
+          case "ok":
+            return outcome.value;
+          case "bad_request":
+            throw new TRPCError({
+              code: "BAD_REQUEST",
+              message: outcome.message,
+            });
+          case "forbidden":
+            throw new TRPCError({
+              code: "FORBIDDEN",
+              message: outcome.message,
+            });
+          case "not_found":
+            throw new TRPCError({
+              code: "NOT_FOUND",
+              message: outcome.message,
+            });
+          case "upstream_error":
+            throw new TRPCError({
+              code:
+                outcome.status === 503 ? "SERVICE_UNAVAILABLE" : "BAD_GATEWAY",
+              message: outcome.message,
+            });
+          default: {
+            const exhaustive: never = outcome;
+            return exhaustive;
+          }
+        }
+      }),
+  }),
+
+  export: createTRPCRouter({
+    create: scopedProcedure("space:read")
+      .meta({
+        rest: { method: "POST", path: "/export" },
+        mcp: {
+          tool: "export_create",
+          title: "Export Space or Project",
+          description:
+            "Exports the active Space or a single Project as a formatVersion 1 manifest and deterministic Markdown files.",
+          readOnly: false,
+        },
+        scope: "space:read",
+        inputSchema: ExportCreateInputSchema,
+      })
+      .input(ExportCreateInputSchema.default({}))
+      .mutation(async ({ ctx, input }) => {
+        const outcome = await withSpaceTransaction(
+          ctx.spaceDb,
+          { userId: ctx.principal.userId, role: "authenticated" },
+          (tx) => createSpaceExport(tx, ctx.principal.spaceId, input),
+        );
+        switch (outcome.kind) {
+          case "ok":
+            return outcome.value;
+          case "not_found":
+            throw new TRPCError({
+              code: "NOT_FOUND",
+              message: outcome.message,
+            });
+          default: {
+            const exhaustive: never = outcome;
+            return exhaustive;
+          }
+        }
+      }),
+
+    restore: scopedProcedure("space:write")
+      .meta({
+        rest: { method: "POST", path: "/export/restore" },
+        mcp: {
+          tool: "export_restore",
+          title: "Restore Space export",
+          description:
+            "Atomically restores a formatVersion 1 export manifest into the caller's Space preserving exact UUIDs and rebuilding search chunks.",
+          readOnly: false,
+        },
+        scope: "space:write",
+        inputSchema: ExportRestoreInputSchema,
+      })
+      .input(ExportRestoreInputSchema)
+      .mutation(async ({ ctx, input }) => {
+        const outcome = await restoreSpaceExport(
+          ctx.spaceDb,
+          { userId: ctx.principal.userId, spaceId: ctx.principal.spaceId },
+          input,
+        );
+        switch (outcome.kind) {
+          case "ok":
+            return outcome.value;
+          case "bad_request":
+            throw new TRPCError({
+              code: "BAD_REQUEST",
+              message: outcome.message,
+            });
+          case "conflict":
+            throw new TRPCError({
+              code: "CONFLICT",
+              message: outcome.message,
+            });
+          default: {
+            const exhaustive: never = outcome;
+            return exhaustive;
+          }
+        }
       }),
   }),
 

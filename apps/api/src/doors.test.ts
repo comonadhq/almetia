@@ -175,6 +175,7 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       result: { tools: { name: string }[] };
     };
     expect(listBody.result.tools.map((t) => t.name).sort()).toEqual([
+      "export_create",
       "space_me",
       "sync_pull",
     ]);
@@ -224,6 +225,8 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       "/documents/retry-cache",
       "/documents/save-url",
       "/documents/triage",
+      "/export",
+      "/export/restore",
       "/highlights",
       "/highlights/standalone",
       "/ingestion/apple-books",
@@ -250,6 +253,7 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       "/recall/upgrade",
       "/review/daily",
       "/review/events",
+      "/space",
       "/space/me",
       "/space/rotate-inbox-slug",
       "/space/tokens",
@@ -937,6 +941,7 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       })
       .parse(await mcpReadOnlyList.json());
     expect(roTools.result.tools.map((tool) => tool.name).sort()).toEqual([
+      "export_create",
       "space_me",
       "sync_pull",
     ]);

@@ -19,6 +19,7 @@ import { createMcpApp } from "./mcp/server";
 import { createOAuthApps } from "./oauth/router";
 import { createInMemoryRateLimiter, type RateLimitOptions } from "./rate-limit";
 import { createRestApp } from "./rest/router";
+import type { SpaceDeleteDeps } from "./services/export";
 import { appRouter, type AppRouter } from "./trpc/router";
 import {
   createInboundWebhookApp,
@@ -36,6 +37,7 @@ export interface CreateApiAppOptions {
   readonly resendWebhookSecret?: string;
   readonly resendApiKey?: string;
   readonly fetchReceivedEmail?: FetchReceivedEmailFn;
+  readonly spaceDelete?: SpaceDeleteDeps;
 }
 
 function viaForPath(pathname: string): DoorVia | null {
@@ -110,10 +112,17 @@ export function createApiApp(options: CreateApiAppOptions): Hono {
     options.spaceDb,
     jobTransport,
     resolver,
+    options.spaceDelete,
   );
   app.route("/v1", restApp);
 
-  const mcpApp = createMcpApp(router, options.spaceDb, jobTransport, resolver);
+  const mcpApp = createMcpApp(
+    router,
+    options.spaceDb,
+    jobTransport,
+    resolver,
+    options.spaceDelete,
+  );
   app.route("/mcp", mcpApp);
 
   app.all("/trpc/*", async (c) => {
@@ -135,6 +144,7 @@ export function createApiApp(options: CreateApiAppOptions): Hono {
               authFailureMessage: auth.failure.message,
             }),
         correlationId,
+        spaceDeleteDeps: options.spaceDelete,
       }),
       onError: ({ error, path }) => {
         if (error.code === "INTERNAL_SERVER_ERROR") {
