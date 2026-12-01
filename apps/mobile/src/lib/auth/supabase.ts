@@ -13,6 +13,7 @@ import {
   getMobileSpaceStore,
   getOpenMobileSpaceStore,
 } from "../local-db";
+import { wipeAppGroupQueue } from "../share-queue";
 import {
   createChunkedSecureStorage,
   deriveSupabaseAuthKeys,
@@ -241,6 +242,7 @@ export async function wipeMobileLocalData(): Promise<void> {
     deleteLocalDatabaseFile: deleteMobileSpaceDatabase,
     unregisterBackgroundSync: unregisterAlmetiaBackgroundSync,
     resetWidget: resetDailyRecallWidget,
+    wipeAppGroup: wipeAppGroupQueue,
   });
 }
 
@@ -255,6 +257,7 @@ export async function signOutMobile(
     deleteLocalDatabaseFile: deleteMobileSpaceDatabase,
     unregisterBackgroundSync: unregisterAlmetiaBackgroundSync,
     resetWidget: resetDailyRecallWidget,
+    wipeAppGroup: wipeAppGroupQueue,
     ...(options?.confirmDiscardPending !== undefined
       ? { confirmDiscardPending: options.confirmDiscardPending }
       : {}),
@@ -278,6 +281,7 @@ export async function switchMobileSpace(
     deleteLocalDatabaseFile: deleteMobileSpaceDatabase,
     reopenStore: getMobileSpaceStore,
     resetWidget: resetDailyRecallWidget,
+    wipeAppGroup: wipeAppGroupQueue,
     ...(options?.clearSessionKeys !== undefined
       ? { clearSessionKeys: options.clearSessionKeys }
       : {}),

@@ -1,9 +1,13 @@
 import { Stack } from "expo-router";
 import { ShareIntentProvider } from "expo-share-intent";
 import { StatusBar } from "expo-status-bar";
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
+import { AppState } from "react-native";
 import { MobileAuthProvider, useMobileAuth } from "@/lib/auth/auth-context";
 import { bootstrapBackgroundSync, register } from "@/lib/background-sync";
+import { getMobileSpaceStore } from "@/lib/local-db";
+import { drainForegroundSharedCaptures } from "@/lib/share-capture";
+import { syncActiveMobileSpace } from "@/lib/sync-active-space";
 
 export async function bootstrap(isSignedIn: boolean): Promise<boolean> {
   return bootstrapBackgroundSync({
@@ -14,11 +18,32 @@ export async function bootstrap(isSignedIn: boolean): Promise<boolean> {
 
 function BackgroundSyncBootstrap() {
   const { loading, session } = useMobileAuth();
+  const appStateRef = useRef<string | null | undefined>(AppState.currentState);
 
   useEffect(() => {
-    if (!loading && session !== null) {
-      void bootstrap(true);
+    appStateRef.current = AppState.currentState;
+    if (loading || session === null) {
+      return;
     }
+    const userId = session.user.id;
+    void bootstrap(true);
+
+    const subscription = AppState.addEventListener("change", (nextState) => {
+      const previousState = appStateRef.current;
+      appStateRef.current = nextState;
+      if (previousState !== "active" && nextState === "active") {
+        void drainForegroundSharedCaptures({
+          sessionUserId: userId,
+          getStore: getMobileSpaceStore,
+          syncActiveSpace: () =>
+            syncActiveMobileSpace({ expectedUserId: userId }),
+        }).catch(() => undefined);
+      }
+    });
+
+    return () => {
+      subscription.remove();
+    };
   }, [loading, session]);
 
   return null;

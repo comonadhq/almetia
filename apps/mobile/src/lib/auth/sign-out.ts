@@ -1,5 +1,6 @@
 import { type LocalSpaceStore, wipe } from "@almetia/sqlite-sync";
 import type { Session } from "@supabase/supabase-js";
+import { clearProjectsSnapshot, wipeAppGroupQueue } from "../share-queue";
 import {
   MobileSyncAbortedError,
   notifyMobileLocalDataCleared,
@@ -46,6 +47,17 @@ export interface MobileLocalWipeParams {
   readonly deleteLocalDatabaseFile?: () => Promise<void> | void;
   readonly unregisterBackgroundSync?: () => Promise<void>;
   readonly resetWidget?: () => Promise<void> | void;
+  readonly wipeAppGroup?: () => Promise<boolean | void> | boolean | void;
+}
+
+async function runAppGroupWipe(
+  wipeAppGroup: (() => Promise<boolean | void> | boolean | void) | undefined,
+): Promise<void> {
+  if (wipeAppGroup !== undefined) {
+    await wipeAppGroup();
+    return;
+  }
+  await wipeAppGroupQueue();
 }
 
 function resolveWipeStore(
@@ -70,7 +82,11 @@ export async function performMobileLocalWipe(
       await params.storage.clearAll();
       await params.unregisterBackgroundSync?.();
     } finally {
-      await params.resetWidget?.();
+      try {
+        await params.resetWidget?.();
+      } finally {
+        await runAppGroupWipe(params.wipeAppGroup);
+      }
     }
   });
 }
@@ -213,6 +229,9 @@ export interface MobileSpaceSwitchParams {
   readonly deleteLocalDatabaseFile?: () => Promise<void> | void;
   readonly reopenStore?: () => LocalSpaceStore;
   readonly resetWidget?: () => Promise<void> | void;
+  readonly clearProjectsSnapshot?: () =>
+    Promise<boolean | void> | boolean | void;
+  readonly wipeAppGroup?: () => Promise<boolean | void> | boolean | void;
   readonly confirmDiscardPending?: (
     pendingCount: number,
   ) => Promise<boolean> | boolean;
@@ -276,7 +295,15 @@ export async function performMobileSpaceSwitch(
   notifyMobileSpaceMismatch(
     params.signal !== undefined ? { keepSignal: params.signal } : undefined,
   );
-  await params.resetWidget?.();
+  try {
+    await params.resetWidget?.();
+  } finally {
+    if (params.clearProjectsSnapshot !== undefined) {
+      await params.clearProjectsSnapshot();
+    } else {
+      await clearProjectsSnapshot();
+    }
+  }
 
   const pendingCount = params.store.countPendingOutbox();
   if (pendingCount > 0 && params.force !== true) {
@@ -316,7 +343,11 @@ export async function performMobileSpaceSwitch(
       await params.storage?.clearAll();
     }
   } finally {
-    notifyMobileLocalDataCleared();
+    try {
+      await runAppGroupWipe(params.wipeAppGroup);
+    } finally {
+      notifyMobileLocalDataCleared();
+    }
   }
   const nextStore =
     params.reopenStore !== undefined ? params.reopenStore() : params.store;

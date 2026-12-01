@@ -20,6 +20,7 @@ import {
   isTrustedOfflineCache,
   runActiveMobileSpaceSync,
 } from "./mobile-sync";
+import type { AppGroupFileBackend } from "./share-queue";
 
 export { isTrustedOfflineCache };
 import {
@@ -632,6 +633,7 @@ export interface ExecuteActiveMobileSpaceSyncDependencies {
   readonly switchSpace: ActiveMobileSpaceSyncDependencies["switchSpace"];
   readonly updateWidget: ActiveMobileSpaceSyncDependencies["updateWidget"];
   readonly resetWidget?: () => Promise<void> | void;
+  readonly appGroupBackend?: AppGroupFileBackend | null;
   readonly fetchFn?: SyncFetch;
   readonly nowIso?: string;
 }
@@ -675,6 +677,9 @@ export async function executeActiveMobileSpaceSync(
     ...(deps.nowIso !== undefined ? { nowIso: deps.nowIso } : {}),
     ...(deps.resetWidget !== undefined
       ? { resetWidget: deps.resetWidget }
+      : {}),
+    ...(deps.appGroupBackend !== undefined
+      ? { appGroupBackend: deps.appGroupBackend }
       : {}),
     switchSpace: deps.switchSpace,
     updateWidget: deps.updateWidget,

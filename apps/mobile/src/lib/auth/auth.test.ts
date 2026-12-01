@@ -2,6 +2,15 @@ import { describe, expect, test } from "bun:test";
 import { createLocalSpaceStore, openAutoSqlite } from "@almetia/sqlite-sync";
 import { createClient, type Session } from "@supabase/supabase-js";
 import {
+  createInMemoryAppGroupBackend,
+  PENDING_CAPTURES_DIR,
+  PROJECTS_SNAPSHOT_FILE,
+  QUARANTINE_DIR,
+  setDefaultAppGroupBackendForTests,
+  syncProjectsSnapshot,
+  writePendingCaptureAtomic,
+} from "../share-queue";
+import {
   clearDailyRecallWidget,
   type DailyRecallWidgetProps,
   SIGNED_OUT_DAILY_RECALL_WIDGET_PROPS,
@@ -933,5 +942,120 @@ describe("@almetia/mobile auth storage and callback helpers", () => {
 
     openStore.close();
     openStore = null;
+  });
+
+  test("[criterion:B12-SNAPSHOT-1] [control:b12-signout-wipe] wipes App Group projects-snapshot, pending-captures, and quarantine on local wipe, sign-out, remote SIGNED_OUT, and Space switch", async () => {
+    const spaceA = "11111111-1111-4111-8111-111111111111";
+    const spaceB = "22222222-2222-4222-8222-222222222222";
+    const projectA = "33333333-3333-4333-8333-333333333331";
+    const captureId = "44444444-4444-4444-8444-444444444441";
+
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    const { backend: secBackend } = createLimitEnforcingBackend(2048);
+    const storage = createChunkedSecureStorage(secBackend);
+    const appGroup = createInMemoryAppGroupBackend();
+    setDefaultAppGroupBackendForTests(appGroup);
+
+    const seedAppGroup = async () => {
+      store.setActiveSpaceId(spaceA);
+      store.applyDelta({
+        cursorXid: 1,
+        cursorSeq: 1,
+        nextCursor: { xid: 1, seq: 1 },
+        hasMore: false,
+        documents: [],
+        snapshots: [],
+        highlights: [],
+        recallCards: [],
+        notes: [],
+        projects: [
+          {
+            id: projectA,
+            spaceId: spaceA,
+            name: "Space A Project",
+            descriptionMarkdown: "",
+            status: "active",
+            syncSeq: 1,
+            syncXid: 1,
+            updatedAt: "2026-12-01T00:00:00.000Z",
+            deletedAt: null,
+          },
+        ],
+        projectItems: [],
+      });
+      await syncProjectsSnapshot({ store, spaceId: spaceA, backend: appGroup });
+      await writePendingCaptureAtomic(appGroup, {
+        version: 1,
+        captureId,
+        spaceId: spaceA,
+        kind: "url",
+        url: "https://example.com/queued-share",
+        projectId: projectA,
+        createdAt: "2026-12-01T00:01:00.000Z",
+      });
+      await appGroup.writeFileAtomic(
+        `${QUARANTINE_DIR}/corrupt.json`,
+        "{broken",
+      );
+      expect(await appGroup.readFile(PROJECTS_SNAPSHOT_FILE)).not.toBeNull();
+      expect(await appGroup.listFiles(PENDING_CAPTURES_DIR)).toHaveLength(1);
+      expect(await appGroup.listFiles(QUARANTINE_DIR)).toHaveLength(1);
+    };
+
+    try {
+      await seedAppGroup();
+      await performMobileLocalWipe({ store, storage });
+      expect(await appGroup.readFile(PROJECTS_SNAPSHOT_FILE)).toBeNull();
+      expect(await appGroup.listFiles(PENDING_CAPTURES_DIR)).toEqual([]);
+      expect(await appGroup.listFiles(QUARANTINE_DIR)).toEqual([]);
+
+      await seedAppGroup();
+      await storage.setItem(
+        "sb-almetia-auth-token",
+        '{"access_token":"jwt-a"}',
+      );
+      const signedOut = await performMobileSignOut({
+        store,
+        storage,
+        force: true,
+      });
+      expect(signedOut.status).toBe("signed_out");
+      expect(await appGroup.readFile(PROJECTS_SNAPSHOT_FILE)).toBeNull();
+      expect(await appGroup.listFiles(PENDING_CAPTURES_DIR)).toEqual([]);
+      expect(await appGroup.listFiles(QUARANTINE_DIR)).toEqual([]);
+
+      await seedAppGroup();
+      store.enqueueOutbox(
+        "pending-before-switch",
+        "save_url",
+        { url: "https://example.com/hold" },
+        { spaceId: spaceA },
+      );
+      const cancelledSwitch = await performMobileSpaceSwitch({
+        store,
+        storage,
+        nextSpaceId: spaceB,
+        confirmDiscardPending: () => false,
+      });
+      expect(cancelledSwitch.status).toBe("cancelled");
+      expect(await appGroup.readFile(PROJECTS_SNAPSHOT_FILE)).toBeNull();
+      expect(await appGroup.listFiles(PENDING_CAPTURES_DIR)).toHaveLength(1);
+
+      const confirmedSwitch = await performMobileSpaceSwitch({
+        store,
+        storage,
+        nextSpaceId: spaceB,
+        confirmDiscardPending: () => true,
+      });
+      expect(confirmedSwitch.status).toBe("switched");
+      expect(await appGroup.readFile(PROJECTS_SNAPSHOT_FILE)).toBeNull();
+      expect(await appGroup.listFiles(PENDING_CAPTURES_DIR)).toEqual([]);
+      expect(await appGroup.listFiles(QUARANTINE_DIR)).toEqual([]);
+    } finally {
+      setDefaultAppGroupBackendForTests(undefined);
+      store.close();
+    }
   });
 });
