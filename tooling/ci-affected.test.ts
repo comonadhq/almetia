@@ -359,6 +359,49 @@ describe("tooling/ci-affected", () => {
       });
       expect(nonAsciiRes.ok).toBe(false);
       expect(nonAsciiRes.reason).toBe("no-test-selected");
+
+      const renameSrc = "apps/desktop/src/rename-guard.ts";
+      const renameDst = "apps/desktop/src/rename-guard.md";
+      writeFileSync(
+        join(tempRepo, renameSrc),
+        "export const renamed = true;\n",
+        "utf8",
+      );
+      runGit(["add", renameSrc]);
+      runGit([
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-qm",
+        "add rename source",
+      ]);
+      runGit(["mv", renameSrc, renameDst]);
+      runGit([
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-qm",
+        "rename source to markdown",
+      ]);
+      const renamedFiles = readGitChangedFiles("HEAD~1", tempRepo);
+      expect(renamedFiles).toContain(renameSrc);
+      expect(renamedFiles).toContain(renameDst);
+      const renameRes = selectAffectedTests({
+        eventName: "pull_request",
+        changedFiles: renamedFiles,
+        ...graph,
+        config,
+      });
+      expect(renameRes.ok).toBe(false);
+      expect(renameRes.reason).toBe("no-test-selected");
     } finally {
       rmSync(tempRepo, { recursive: true, force: true });
     }

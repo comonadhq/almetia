@@ -571,7 +571,7 @@ export function readGitChangedFiles(
   }
   const mergeBase = mergeBaseProc.stdout.toString("utf8").trim();
   const diffProc = Bun.spawnSync(
-    ["git", "diff", "--name-only", "-z", `${mergeBase}...HEAD`],
+    ["git", "diff", "--name-only", "--no-renames", "-z", `${mergeBase}...HEAD`],
     { cwd: rootDir, stdout: "pipe", stderr: "pipe" },
   );
   if (diffProc.exitCode !== 0) {
