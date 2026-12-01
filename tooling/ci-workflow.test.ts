@@ -87,6 +87,8 @@ describe("tooling/ci-workflow", () => {
     expect(cancelExpr).toContain("refs/heads/main");
     expect(cancelExpr).toContain("merge_group");
     expect(parsed.concurrency.group).toContain("merge_group");
+    expect(parsed.concurrency.group).toContain("github.run_id");
+    expect(parsed.concurrency.group).not.toContain("github.sha");
 
     for (const requiredJob of ["static", "test", "build", "proof", "check"]) {
       expect(parsed.jobs[requiredJob]).toBeDefined();

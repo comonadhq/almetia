@@ -1,7 +1,7 @@
 {
   "version": 1,
   "change": "ci-parallelize",
-  "base": "d08680fd2da9203443d3b1a686f082cbd1bd075b",
+  "base": "1cdcfef274fcf031a3f9a137eb1281e345125032",
   "scope": [
     {
       "path": ".astack/proof/*",
