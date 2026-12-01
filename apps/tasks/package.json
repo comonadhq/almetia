@@ -12,7 +12,7 @@
     "dev": "trigger.dev dev",
     "lint": "bunx --no-install oxlint --deny-warnings .",
     "test": "bun test --pass-with-no-tests",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "bun check --no-script"
   },
   "dependencies": {
     "@almetia/connectors": "workspace:*",

@@ -1,11 +1,16 @@
 {
   "extends": "@almetia/tsconfig/react.json",
   "compilerOptions": {
-    "plugins": [{ "name": "next" }],
+    "plugins": [
+      {
+        "name": "next"
+      }
+    ],
     "paths": {
       "@/*": ["./src/*"],
       "fumadocs-mdx:collections/*": ["./.source/*"]
-    }
+    },
+    "types": ["bun"]
   },
   "include": [
     "next-env.d.ts",
