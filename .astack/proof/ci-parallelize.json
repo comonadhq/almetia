@@ -1,0 +1,207 @@
+{
+  "version": 1,
+  "change": "ci-parallelize",
+  "base": "1cdcfef274fcf031a3f9a137eb1281e345125032",
+  "scope": [
+    {
+      "path": ".astack/proof/*",
+      "obligation": "CI-PAR-WORKFLOW"
+    },
+    {
+      "path": ".github/workflows/check.yml",
+      "obligation": "CI-PAR-WORKFLOW"
+    },
+    {
+      "path": "package.json",
+      "obligation": "CI-PAR-WORKFLOW"
+    },
+    {
+      "path": "tooling/gates.ts",
+      "obligation": "CI-PAR-WORKFLOW"
+    },
+    {
+      "path": "tooling/gates.test.ts",
+      "obligation": "CI-PAR-WORKFLOW"
+    },
+    {
+      "path": "tooling/e2e/playwright.config.ts",
+      "obligation": "CI-PAR-WORKFLOW"
+    },
+    {
+      "path": "tooling/e2e/ui-smoke-api.ts",
+      "obligation": "CI-PAR-WORKFLOW"
+    },
+    {
+      "path": "tooling/e2e/ui-smoke.spec.ts",
+      "obligation": "CI-PAR-WORKFLOW"
+    },
+    {
+      "path": "tooling/ci-workflow.ts",
+      "obligation": "CI-PAR-PARTITION"
+    },
+    {
+      "path": "tooling/ci-workflow.test.ts",
+      "obligation": "CI-PAR-PARTITION"
+    },
+    {
+      "path": "formal/CiParallelize.tla",
+      "obligation": "CI-PAR-WORKFLOW"
+    },
+    {
+      "path": "formal/CiParallelize.cfg",
+      "obligation": "CI-PAR-WORKFLOW"
+    },
+    {
+      "path": "formal/ci-parallelize-contract.md",
+      "obligation": "CI-PAR-WORKFLOW"
+    },
+    {
+      "path": "formal/ci-parallelize-links.json",
+      "obligation": "CI-PAR-WORKFLOW"
+    }
+  ],
+  "domain": {
+    "context": "Almetia",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "tooling/ci-workflow.ts",
+      "symbol": "partitionWorkspaceTestPackages"
+    },
+    "terms": ["Space", "Document", "Highlight"],
+    "invariants": [
+      {
+        "name": "Protected main and merge_group CI runs are never cancelled while superseded PR runs cancel",
+        "modelRef": "ProtectedRunsNeverCancel"
+      },
+      {
+        "name": "The check rollup gate passes only when all parallel jobs pass",
+        "modelRef": "RollupRequiresAllParallelJobs"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0001-the-tenant-is-the-space-one-per-user.md",
+        "decision": "D1"
+      }
+    ],
+    "controls": {
+      "matrix": "formal/ci-parallelize-links.json",
+      "criteria": ["CI-PAR-PARTITION", "CI-PAR-WORKFLOW"]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "pure"
+    },
+    "objects": [
+      {
+        "name": "WorkspaceTestPartition",
+        "link": {
+          "path": "tooling/ci-workflow.ts",
+          "symbol": "WorkspaceTestPartition"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "discoverTestableWorkspacePackages",
+        "from": "WorkspaceTestPartition",
+        "to": "WorkspaceTestPartition",
+        "link": {
+          "path": "tooling/ci-workflow.ts",
+          "symbol": "discoverTestableWorkspacePackages"
+        },
+        "effects": []
+      },
+      {
+        "name": "partitionWorkspaceTestPackages",
+        "from": "WorkspaceTestPartition",
+        "to": "WorkspaceTestPartition",
+        "link": {
+          "path": "tooling/ci-workflow.ts",
+          "symbol": "partitionWorkspaceTestPackages"
+        },
+        "effects": []
+      }
+    ],
+    "composites": [],
+    "equality": "Exact disjoint union of workspace unit and database test packages and required check job sets",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:ci-suite-partition"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:ci-parallel-contract"
+      }
+    ],
+    "typedWitness": "tooling/ci-workflow.test.ts"
+  },
+  "abstraction": {
+    "hides": "Workspace manifest discovery and disjoint unit/database partitioning behind partitionWorkspaceTestPackages.",
+    "callersKnow": [
+      "Every testable workspace package belongs to either unit or database test jobs with zero omissions.",
+      "Independent check jobs run in parallel and converge into the required check rollup job.",
+      "Each Playwright UI smoke test isolates its own Space-scoped user so workers run concurrently."
+    ],
+    "deletionTest": "Removing partitionWorkspaceTestPackages risks dropping new workspace packages when test jobs split into parallel runners.",
+    "alternatives": [
+      {
+        "name": "Hardcode workspace filter lists directly inside YAML",
+        "rejectedBecause": "A checked partition function fails unit tests whenever a new package is added without being assigned."
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "tooling/ci-workflow.ts",
+          "symbol": "partitionWorkspaceTestPackages"
+        },
+        "modelAction": "PassAllParallelJobs"
+      },
+      {
+        "concrete": {
+          "path": "tooling/ci-workflow.ts",
+          "symbol": "buildTurboFilterArgs"
+        },
+        "modelAction": "PassRollup"
+      }
+    ],
+    "omitted": [
+      "GitHub Actions runner scheduling and Docker container networking are verified by real CI workflow runs."
+    ]
+  },
+  "model": {
+    "module": "formal/CiParallelize.tla",
+    "config": "formal/CiParallelize.cfg",
+    "dependencies": [],
+    "bounds": [
+      "Three trigger classes (pull_request, merge_group, main) across seven parallel jobs and the check rollup gate."
+    ],
+    "fairness": ["Weak fairness on ProgressAction"],
+    "invariants": [
+      "TypeOK",
+      "ProtectedRunsNeverCancel",
+      "RollupRequiresAllParallelJobs"
+    ],
+    "properties": ["EventuallySettled"]
+  },
+  "negative": {
+    "file": "formal/CiParallelize.tla",
+    "action": "CancelSupersededPr",
+    "original": "  /\\ eventKind = \"pull_request\"",
+    "replacement": "  /\\ TRUE",
+    "defect": "Removing the pull_request guard lets merge_group and main runs get cancelled.",
+    "expect": {
+      "kind": "invariant",
+      "name": "ProtectedRunsNeverCancel"
+    }
+  },
+  "limits": [
+    "Finite model checks cancellation safety and rollup completeness across parallel CI jobs.",
+    "Exact YAML job wiring, step conditions, and workspace package coverage are verified by tooling/ci-workflow.test.ts and live CI runs."
+  ]
+}

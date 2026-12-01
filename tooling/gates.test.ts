@@ -1,5 +1,18 @@
 import { describe, expect, test } from "bun:test";
-import { formatLine, parseLegs } from "./gates";
+import { formatLine, parseLegs, parseParallelFlag } from "./gates";
+
+describe("parseParallelFlag", () => {
+  test("strips a leading --parallel flag without touching legs", () => {
+    expect(parseParallelFlag(["--parallel", "a=true", "b=true"])).toEqual({
+      parallel: true,
+      rest: ["a=true", "b=true"],
+    });
+    expect(parseParallelFlag(["a=true"])).toEqual({
+      parallel: false,
+      rest: ["a=true"],
+    });
+  });
+});
 
 describe("parseLegs", () => {
   test("parses unique name=command pairs", () => {

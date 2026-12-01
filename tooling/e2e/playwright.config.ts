@@ -13,12 +13,20 @@ const DATABASE_URL =
   process.env.DATABASE_URL?.trim() ||
   "postgresql://postgres:postgres@127.0.0.1:54922/postgres";
 
+const SKIP_APP_BUILD = process.env.ALMETIA_UI_SMOKE_SKIP_BUILD === "1";
+const WORKER_COUNT = Number(
+  process.env.ALMETIA_UI_SMOKE_WORKERS ?? (process.env.CI ? 2 : 1),
+);
+const APP_START_COMMAND = SKIP_APP_BUILD
+  ? `bunx --no-install next start -p ${APP_PORT} --hostname 127.0.0.1`
+  : `bunx --no-install next build && bunx --no-install next start -p ${APP_PORT} --hostname 127.0.0.1`;
+
 export default defineConfig({
   testDir: ".",
   testMatch: "ui-smoke.spec.ts",
   timeout: 120_000,
-  fullyParallel: false,
-  workers: 1,
+  fullyParallel: true,
+  workers: Number.isFinite(WORKER_COUNT) && WORKER_COUNT > 0 ? WORKER_COUNT : 1,
   retries: 0,
   reporter: "list",
   use: {
@@ -33,8 +41,8 @@ export default defineConfig({
   ],
   webServer: [
     {
-      command: "bun src/serve.ts",
-      cwd: resolve(ROOT, "apps/api"),
+      command: "bun tooling/e2e/ui-smoke-api.ts",
+      cwd: ROOT,
       url: `http://127.0.0.1:${API_PORT}/health`,
       reuseExistingServer: !process.env.CI,
       timeout: 60_000,
@@ -48,7 +56,7 @@ export default defineConfig({
       },
     },
     {
-      command: `bunx --no-install next build && bunx --no-install next start -p ${APP_PORT} --hostname 127.0.0.1`,
+      command: APP_START_COMMAND,
       cwd: resolve(ROOT, "apps/app"),
       url: `http://127.0.0.1:${APP_PORT}/login`,
       reuseExistingServer: !process.env.CI,
