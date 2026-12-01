@@ -12,3 +12,4 @@
 | [0008](./0008-learning-enrolment-is-its-own-axis-and-only-graded-recall-moves-fsrs.md) | Learning enrolment is its own axis and only graded Recall moves FSRS                             | Accepted |
 | [0009](./0009-each-capture-writes-a-capture-event-first.md)                            | Each capture writes a Capture Event first                                                        | Accepted |
 | [0010](./0010-agent-grants-scope-mcp-clients-to-projects-through-an-agent-role.md)     | Agent grants scope MCP clients to Projects through an agent role                                 | Accepted |
+| [0011](./0011-space-deletion-and-paid-trial-lifecycle.md)                              | Space deletion cascades user auth and new Spaces start a 14-day cardless trial                   | Accepted |
