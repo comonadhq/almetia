@@ -301,4 +301,34 @@ describe("B23 RSS 2.0, Atom 1.0, feed discovery, and OPML 2.0 parsers", () => {
       atomParsed.entries[1]?.entryKey,
     );
   });
+
+  test("preserves Atom type=text angle brackets verbatim while converting type=html", () => {
+    const filler = Array.from({ length: 85 }, (_, i) => `term${i}`).join(" ");
+    const atom = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>Type Systems Blog</title>
+        <entry>
+          <id>urn:types:text</id>
+          <title>Generics in Plain Text</title>
+          <link rel="alternate" href="https://types.example.com/generics" />
+          <content type="text">Use List&lt;Widget&gt; and Map&lt;String, Node&gt; carefully. ${filler}</content>
+        </entry>
+        <entry>
+          <id>urn:types:html</id>
+          <title>HTML Entry</title>
+          <link rel="alternate" href="https://types.example.com/html" />
+          <content type="html">&lt;h2&gt;Overview&lt;/h2&gt;&lt;p&gt;${filler}&lt;/p&gt;</content>
+        </entry>
+      </feed>`;
+
+    const parsed = parseFeedDocument(
+      atom,
+      "https://types.example.com/atom.xml",
+    );
+    expect(parsed.entries).toHaveLength(2);
+    expect(parsed.entries[0]?.markdownBody).toContain("List<Widget>");
+    expect(parsed.entries[0]?.markdownBody).toContain("Map<String, Node>");
+    expect(parsed.entries[0]?.needsFullFetch).toBe(false);
+    expect(parsed.entries[1]?.markdownBody).toContain("## Overview");
+  });
 });

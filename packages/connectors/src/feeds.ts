@@ -204,11 +204,19 @@ function countWords(text: string): number {
   return trimmed.split(/\s+/).filter((word) => word.length > 0).length;
 }
 
-function normalizeEntryBody(rawHtmlOrText: string | null): string {
+type EntryBodyFormat = "auto" | "text" | "html";
+
+function normalizeEntryBody(
+  rawHtmlOrText: string | null,
+  format: EntryBodyFormat = "auto",
+): string {
   if (rawHtmlOrText === null) return "";
   const trimmed = rawHtmlOrText.trim();
   if (trimmed.length === 0) return "";
-  if (/<[a-z][\s\S]*>/i.test(trimmed)) {
+  if (format === "html") {
+    return htmlToCleanMarkdown(trimmed);
+  }
+  if (format === "auto" && /<[a-z][\s\S]*>/i.test(trimmed)) {
     return htmlToCleanMarkdown(trimmed);
   }
   return trimmed.replace(/\r\n/g, "\n").trim();
@@ -299,15 +307,36 @@ function pickAtomLink(
   return fallback;
 }
 
-function extractAtomContent(node: XmlElementLike | undefined): string | null {
+interface ExtractedAtomContent {
+  readonly format: "text" | "html";
+  readonly value: string;
+}
+
+function isAtomHtmlType(rawType: string): boolean {
+  const mediaType = rawType.split(";")[0]?.trim().toLowerCase() ?? "text";
+  return (
+    mediaType === "html" ||
+    mediaType === "xhtml" ||
+    mediaType === "text/html" ||
+    mediaType === "application/xhtml+xml"
+  );
+}
+
+function extractAtomContent(
+  node: XmlElementLike | undefined,
+): ExtractedAtomContent | null {
   if (node === undefined) return null;
-  const type = (getAttrInsensitive(node, ["type"]) ?? "text").toLowerCase();
-  if (type === "xhtml" && typeof node.innerHTML === "string") {
+  const rawType = getAttrInsensitive(node, ["type"]) ?? "text";
+  const format = isAtomHtmlType(rawType) ? "html" : "text";
+  if (
+    rawType.split(";")[0]?.trim().toLowerCase() === "xhtml" &&
+    typeof node.innerHTML === "string"
+  ) {
     const inner = node.innerHTML.trim();
-    if (inner.length > 0) return inner;
+    if (inner.length > 0) return { format: "html", value: inner };
   }
   const text = (node.textContent ?? "").trim();
-  return text.length > 0 ? text : null;
+  return text.length > 0 ? { format, value: text } : null;
 }
 
 function parseXmlRoot(xml: string): XmlElementLike | null {
@@ -460,10 +489,12 @@ export function parseFeedDocument(
       const summaryRaw = extractAtomContent(
         directAtomChildren(entry, ["summary"], allowUnqualifiedDefault)[0],
       );
-      const hasFullTag = contentRaw !== null && contentRaw.length > 0;
-      const markdownBody = normalizeEntryBody(
-        hasFullTag ? contentRaw : summaryRaw,
-      );
+      const hasFullTag = contentRaw !== null;
+      const chosenBody = hasFullTag ? contentRaw : summaryRaw;
+      const markdownBody =
+        chosenBody !== null
+          ? normalizeEntryBody(chosenBody.value, chosenBody.format)
+          : "";
       const wordCount = countWords(markdownBody);
       const entryKey = deriveEntryKey(
         entryId,
