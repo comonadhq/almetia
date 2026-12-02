@@ -86,33 +86,67 @@ export function shouldInstallHooks(options: {
   return options.hasGitDir;
 }
 
-async function runReactDoctor(
-  changedFiles: readonly string[],
-): Promise<number> {
-  const targets = selectAffectedReactPackages(changedFiles);
+export type ReactDoctorMode = "full" | "staged" | "changed";
+
+export function buildReactDoctorArgs(
+  mode: ReactDoctorMode = "full",
+): readonly string[] {
+  const modeArgs: readonly string[] = (() => {
+    switch (mode) {
+      case "staged":
+        return ["--staged"];
+      case "changed":
+        return ["--scope", "changed"];
+      case "full":
+        return [];
+      default: {
+        const exhaustive: never = mode;
+        return exhaustive;
+      }
+    }
+  })();
+  return [
+    "bunx",
+    "--no-install",
+    "react-doctor",
+    ".",
+    ...modeArgs,
+    "--blocking",
+    "error",
+    "--no-score",
+    "--no-supply-chain",
+    "--yes",
+    "--no-respect-inline-disables",
+  ];
+}
+
+export function parseReactDoctorCliArgs(argv: readonly string[]): {
+  readonly mode: ReactDoctorMode;
+  readonly files: readonly string[];
+} {
+  const [first, ...rest] = argv;
+  if (first === "--staged") {
+    return { mode: "staged", files: rest };
+  }
+  if (first === "--scope-changed") {
+    return { mode: "changed", files: rest };
+  }
+  return { mode: "full", files: argv };
+}
+
+async function runReactDoctor(rawArgs: readonly string[]): Promise<number> {
+  const { mode, files } = parseReactDoctorCliArgs(rawArgs);
+  const targets = selectAffectedReactPackages(files);
   if (targets.length === 0) {
     return 0;
   }
+  const cmd = [...buildReactDoctorArgs(mode)];
   const results = await Promise.all(
     targets.map(async (pkgDir) => {
-      const proc = Bun.spawn(
-        [
-          "bunx",
-          "--no-install",
-          "react-doctor",
-          ".",
-          "--blocking",
-          "error",
-          "--no-score",
-          "--no-supply-chain",
-          "--yes",
-          "--no-respect-inline-disables",
-        ],
-        {
-          cwd: join(ROOT, pkgDir),
-          stdio: ["inherit", "inherit", "inherit"],
-        },
-      );
+      const proc = Bun.spawn(cmd, {
+        cwd: join(ROOT, pkgDir),
+        stdio: ["inherit", "inherit", "inherit"],
+      });
       return proc.exited;
     }),
   );

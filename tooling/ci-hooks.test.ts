@@ -3,7 +3,9 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { z } from "zod";
 import {
+  buildReactDoctorArgs,
   buildTypecheckTurboArgs,
+  parseReactDoctorCliArgs,
   selectAffectedReactPackages,
   selectAffectedTypecheckPackages,
   shouldInstallHooks,
@@ -72,6 +74,35 @@ describe("tooling/ci-hooks", () => {
     ]);
     expect(buildTypecheckTurboArgs(["README.md"])).toEqual([]);
 
+    expect(buildReactDoctorArgs("staged")).toContain("--staged");
+    expect(buildReactDoctorArgs("staged")).not.toContain("--scope");
+    expect(buildReactDoctorArgs("changed")).toEqual([
+      "bunx",
+      "--no-install",
+      "react-doctor",
+      ".",
+      "--scope",
+      "changed",
+      "--blocking",
+      "error",
+      "--no-score",
+      "--no-supply-chain",
+      "--yes",
+      "--no-respect-inline-disables",
+    ]);
+    expect(
+      parseReactDoctorCliArgs(["--staged", "apps/app/src/app/page.tsx"]),
+    ).toEqual({
+      mode: "staged",
+      files: ["apps/app/src/app/page.tsx"],
+    });
+    expect(
+      parseReactDoctorCliArgs(["--scope-changed", "packages/ui/src/tokens.ts"]),
+    ).toEqual({
+      mode: "changed",
+      files: ["packages/ui/src/tokens.ts"],
+    });
+
     expect(shouldInstallHooks({ ciEnv: "true", hasGitDir: true })).toBe(false);
     expect(shouldInstallHooks({ ciEnv: undefined, hasGitDir: false })).toBe(
       false,
@@ -90,6 +121,9 @@ describe("tooling/ci-hooks", () => {
     expect(preCommitNames).toEqual(["format", "oxlint", "react-doctor"]);
     expect(config["pre-commit"].jobs[0]?.stage_fixed).toBe(true);
     expect(config["pre-commit"].jobs[1]?.run).toContain("--deny-warnings");
+    expect(config["pre-commit"].jobs[2]?.run).toContain(
+      "react-doctor --staged",
+    );
 
     const prePushNames = config["pre-push"].jobs.map((j) => j.name);
     expect(prePushNames).toEqual([
@@ -99,6 +133,9 @@ describe("tooling/ci-hooks", () => {
       "boundaries",
       "typecheck",
     ]);
+    expect(config["pre-push"].jobs[2]?.run).toContain(
+      "react-doctor --scope-changed",
+    );
     const typecheckJob = config["pre-push"].jobs.find(
       (j) => j.name === "typecheck",
     );
