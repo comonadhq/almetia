@@ -968,9 +968,176 @@ describe("B21 observed agent reviews, pending confirmation, and owner resolution
     expect(resolveExpiredResp.status).toBe(409);
 
     const [cardAfterExpired] = await spaceDb.client<
-      { reps: number; stability: number; due_at: Date }[]
+      { reps: number; stability: number; due_at: string | Date }[]
     >`select reps, stability, due_at from public.recall_cards where id = ${cardAId}::uuid`;
     expect(cardAfterExpired?.reps).toBe(cardAfterDismiss?.reps);
     expect(cardAfterExpired?.stability).toBe(cardAfterDismiss?.stability);
+  });
+
+  test("reserves clientEventId atomically across pending_agent_reviews and review_events for cross-grant and concurrent writes", async () => {
+    const [cardBefore] = await spaceDb.client<
+      { reps: number; stability: number }[]
+    >`select reps, stability from public.recall_cards where id = ${cardAId}::uuid`;
+    if (cardBefore === undefined) throw new Error("Missing Card A");
+
+    const sharedCrossGrantEventId = ClientEventIdSchema.parse(randomUUID());
+    const reviewedAt = new Date(Date.now() + 10_000).toISOString();
+    const unclearEvidence: ObservedReviewEvidence = {
+      prompt: "Explain active retrieval.",
+      userResponse: "Testing yourself from memory.",
+      rationale: "Short phrasing needs owner check.",
+      confidence: "unclear",
+    };
+    const clearEvidence: ObservedReviewEvidence = {
+      prompt: "Explain active retrieval.",
+      userResponse: "Active retrieval tests recall directly without cues.",
+      rationale: "Clear explanation.",
+      confidence: "clear",
+    };
+
+    const grantAQueueResp = await app.request("/v1/review/events", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${agentWriteToken}`,
+      },
+      body: JSON.stringify({
+        events: [
+          {
+            mode: "recall",
+            clientEventId: sharedCrossGrantEventId,
+            cardId: cardAId,
+            rating: 2,
+            reviewedAt,
+            evidence: unclearEvidence,
+          },
+        ],
+      }),
+    });
+    expect(grantAQueueResp.status).toBe(200);
+    const grantAOutcome = RecordEventsResponseSchema.parse(
+      await grantAQueueResp.json(),
+    ).outcomes[0];
+    expect(grantAOutcome?.status).toBe("pending_confirmation");
+    if (grantAOutcome?.status !== "pending_confirmation") {
+      throw new Error("Expected pending_confirmation from grant A");
+    }
+
+    const grantBClearResp = await app.request("/v1/review/events", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${agentWrite2Token}`,
+      },
+      body: JSON.stringify({
+        events: [
+          {
+            mode: "recall",
+            clientEventId: sharedCrossGrantEventId,
+            cardId: cardAId,
+            rating: 4,
+            reviewedAt,
+            evidence: clearEvidence,
+          },
+        ],
+      }),
+    });
+    expect(grantBClearResp.status).toBe(200);
+    const grantBOutcome = RecordEventsResponseSchema.parse(
+      await grantBClearResp.json(),
+    ).outcomes[0];
+    expect(grantBOutcome?.status).toBe("conflict");
+
+    const [cardAfterConflict] = await spaceDb.client<
+      { reps: number; stability: number }[]
+    >`select reps, stability from public.recall_cards where id = ${cardAId}::uuid`;
+    expect(cardAfterConflict?.reps).toBe(cardBefore.reps);
+    expect(cardAfterConflict?.stability).toBe(cardBefore.stability);
+
+    const resolveGrantAPending = await app.request(
+      "/v1/review/pending-agent-reviews/resolve",
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${ownerJwt}`,
+        },
+        body: JSON.stringify({
+          id: grantAOutcome.pendingReviewId,
+          action: "accept",
+        }),
+      },
+    );
+    expect(resolveGrantAPending.status).toBe(200);
+
+    const raceEventId = ClientEventIdSchema.parse(randomUUID());
+    const raceReviewedAt = new Date(Date.now() + 20_000).toISOString();
+    const [raceUnclearResp, raceClearResp] = await Promise.all([
+      app.request("/v1/review/events", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${agentWriteToken}`,
+        },
+        body: JSON.stringify({
+          events: [
+            {
+              mode: "recall",
+              clientEventId: raceEventId,
+              cardId: cardAId,
+              rating: 2,
+              reviewedAt: raceReviewedAt,
+              evidence: unclearEvidence,
+            },
+          ],
+        }),
+      }),
+      app.request("/v1/review/events", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${agentWrite2Token}`,
+        },
+        body: JSON.stringify({
+          events: [
+            {
+              mode: "recall",
+              clientEventId: raceEventId,
+              cardId: cardAId,
+              rating: 3,
+              reviewedAt: raceReviewedAt,
+              evidence: clearEvidence,
+            },
+          ],
+        }),
+      }),
+    ]);
+    expect(raceUnclearResp.status).toBe(200);
+    expect(raceClearResp.status).toBe(200);
+    const raceStatuses = [
+      RecordEventsResponseSchema.parse(await raceUnclearResp.json()).outcomes[0]
+        ?.status,
+      RecordEventsResponseSchema.parse(await raceClearResp.json()).outcomes[0]
+        ?.status,
+    ].sort();
+    expect(
+      (raceStatuses[0] === "conflict" &&
+        raceStatuses[1] === "pending_confirmation") ||
+        (raceStatuses[0] === "conflict" && raceStatuses[1] === "recorded"),
+    ).toBe(true);
+
+    const [eventRowsCount] = await spaceDb.client<{ count: string }[]>`
+      select count(*)::text as count
+      from public.review_events
+      where space_id = ${spaceId}::uuid and client_event_id = ${raceEventId}::uuid
+    `;
+    const [pendingRowsCount] = await spaceDb.client<{ count: string }[]>`
+      select count(*)::text as count
+      from public.pending_agent_reviews
+      where space_id = ${spaceId}::uuid and client_event_id = ${raceEventId}::uuid
+    `;
+    expect(
+      Number(eventRowsCount?.count ?? 0) + Number(pendingRowsCount?.count ?? 0),
+    ).toBe(1);
   });
 });

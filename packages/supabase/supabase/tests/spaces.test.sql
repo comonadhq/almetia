@@ -1,6 +1,6 @@
 begin;
 
-select plan(262);
+select plan(264);
 
 -- [control:pgtap-space-isolation] [criterion:RLS-1]
 -- 1. All 22 public tables enforce FORCE ROW LEVEL SECURITY.
@@ -2398,6 +2398,24 @@ select is(
   (select count(*)::integer from public.pending_agent_reviews where client_event_id = 'b2100010-1111-4111-8111-111111111111'::uuid and expires_at >= created_at + interval '29 days'),
   1,
   'pending_agent_reviews defaults expires_at to 30 days after creation'
+);
+
+select throws_ok(
+  $$insert into public.review_events (space_id, client_event_id, mode, highlight_id, card_id, rating, reviewed_at, grant_id, evidence)
+    select space_id, 'b2100010-1111-4111-8111-111111111111'::uuid, 'recall', hl_a, card_a, 3, now(), grant_id,
+      '{"prompt":"Q","userResponse":"A","rationale":"R","confidence":"clear"}'::jsonb from _b21$$,
+  '23505',
+  null,
+  'almetia_agent cannot insert review_events reusing a client_event_id reserved in pending_agent_reviews'
+);
+
+select throws_ok(
+  $$insert into public.pending_agent_reviews (space_id, grant_id, client_event_id, card_id, highlight_id, proposed_rating, reviewed_at, evidence)
+    select space_id, grant_id, (select client_event_id from public.review_events where space_id = _b21.space_id and mode = 'recall' limit 1), card_a, hl_a, 2, now(),
+      '{"prompt":"Q","userResponse":"A","rationale":"R","confidence":"unclear"}'::jsonb from _b21$$,
+  '23505',
+  null,
+  'almetia_agent cannot insert pending_agent_reviews reusing a client_event_id already in review_events'
 );
 
 reset role;

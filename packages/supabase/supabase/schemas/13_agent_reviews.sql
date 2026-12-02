@@ -259,3 +259,75 @@ create policy pending_agent_reviews_entitled_owner_update on public.pending_agen
 create trigger pending_agent_reviews_audit_agent_write
   after insert on public.pending_agent_reviews
   for each row execute function private.audit_agent_write();
+
+create or replace function private.enforce_review_client_event_uniqueness()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  is_agent boolean := current_setting('role', true) = 'almetia_agent';
+  existing_pending record;
+begin
+  perform pg_advisory_xact_lock(
+    hashtextextended(new.space_id::text || ':' || new.client_event_id::text, 0)
+  );
+
+  if tg_table_name = 'pending_agent_reviews' then
+    if exists (
+      select 1
+      from public.review_events re
+      where re.space_id = new.space_id
+        and re.client_event_id = new.client_event_id
+    ) then
+      raise exception 'client_event_id already exists in review_events'
+        using errcode = '23505';
+    end if;
+    return new;
+  end if;
+
+  if tg_table_name = 'review_events' then
+    select
+      p.grant_id,
+      p.card_id,
+      p.evidence,
+      p.status,
+      p.resolved_event_id,
+      p.expires_at
+    into existing_pending
+    from public.pending_agent_reviews p
+    where p.space_id = new.space_id
+      and p.client_event_id = new.client_event_id
+    limit 1;
+
+    if found then
+      if is_agent
+        or existing_pending.status <> 'pending'
+        or existing_pending.resolved_event_id is not null
+        or existing_pending.expires_at <= now()
+        or new.mode <> 'recall'
+        or new.grant_id is distinct from existing_pending.grant_id
+        or new.card_id is distinct from existing_pending.card_id
+        or new.evidence is distinct from existing_pending.evidence
+      then
+        raise exception 'client_event_id already reserved in pending_agent_reviews'
+          using errcode = '23505';
+      end if;
+    end if;
+    return new;
+  end if;
+
+  return new;
+end;
+$$;
+
+revoke all on function private.enforce_review_client_event_uniqueness() from public, anon, authenticated, almetia_agent;
+
+create trigger review_events_client_event_uniqueness
+  before insert on public.review_events
+  for each row execute function private.enforce_review_client_event_uniqueness();
+
+create trigger pending_agent_reviews_client_event_uniqueness
+  before insert on public.pending_agent_reviews
+  for each row execute function private.enforce_review_client_event_uniqueness();

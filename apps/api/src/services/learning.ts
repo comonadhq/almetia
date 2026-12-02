@@ -1510,7 +1510,10 @@ async function recordSingleReviewEvent(
           };
         });
       } catch (error) {
-        if (!(error instanceof TransactionRollbackError)) {
+        if (
+          !(error instanceof TransactionRollbackError) &&
+          !isPgErrorCode(error, "23505")
+        ) {
           throw error;
         }
       }
@@ -1729,7 +1732,10 @@ async function recordSingleReviewEvent(
         };
       });
     } catch (error) {
-      if (!(error instanceof TransactionRollbackError)) {
+      if (
+        !(error instanceof TransactionRollbackError) &&
+        !isPgErrorCode(error, "23505")
+      ) {
         throw error;
       }
     }
@@ -1810,7 +1816,10 @@ async function recordSingleReviewEvent(
       };
     });
   } catch (error) {
-    if (!(error instanceof TransactionRollbackError)) {
+    if (
+      !(error instanceof TransactionRollbackError) &&
+      !isPgErrorCode(error, "23505")
+    ) {
       throw error;
     }
   }
@@ -2353,7 +2362,10 @@ export async function resolvePendingAgentReview(
       };
     });
   } catch (error) {
-    if (!(error instanceof TransactionRollbackError)) {
+    if (
+      !(error instanceof TransactionRollbackError) &&
+      !isPgErrorCode(error, "23505")
+    ) {
       throw error;
     }
   }
