@@ -89,6 +89,13 @@ function createPilotStripeClient(cancelled: string[]): StripeBillingClient {
     async listCustomerSubscriptions() {
       return [];
     },
+    async retrieveSubscription(subscriptionId) {
+      return {
+        id: subscriptionId,
+        status: "active",
+        currentPeriodEnd: null,
+      };
+    },
     async createPortalSession({ customerId }) {
       return { url: `https://billing.stripe.com/p/session/${customerId}` };
     },

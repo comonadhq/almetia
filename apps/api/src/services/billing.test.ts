@@ -22,6 +22,7 @@ import {
 import type {
   StripeBillingClient,
   StripeOpenCheckoutSession,
+  StripeSubscriptionSnapshot,
   StripeSubscriptionSummary,
 } from "./billing";
 
@@ -42,6 +43,7 @@ const USER_EXEMPT = "b1811111-1111-4111-8111-111111111103";
 const USER_DELETE = "b1811111-1111-4111-8111-111111111104";
 const USER_METRICS = "b1811111-1111-4111-8111-111111111105";
 const USER_CHECKOUT_RACE = "b1811111-1111-4111-8111-111111111106";
+const USER_INVOICE_CANCELED = "b1811111-1111-4111-8111-111111111107";
 const ALL_USERS = [
   USER_TRIAL,
   USER_EXPIRED,
@@ -49,6 +51,7 @@ const ALL_USERS = [
   USER_DELETE,
   USER_METRICS,
   USER_CHECKOUT_RACE,
+  USER_INVOICE_CANCELED,
 ];
 
 function createStubStripeClient(opts?: {
@@ -58,6 +61,7 @@ function createStubStripeClient(opts?: {
   readonly createdCustomers?: string[];
   readonly checkoutCalls?: { customerId: string; priceId: string }[];
   readonly customerSubscriptions?: Map<string, StripeSubscriptionSummary[]>;
+  readonly subscriptionsById?: Map<string, StripeSubscriptionSnapshot>;
 }): StripeBillingClient {
   let seq = 0;
   const openSessionsByCustomer = new Map<string, StripeOpenCheckoutSession[]>();
@@ -105,6 +109,17 @@ function createStubStripeClient(opts?: {
     },
     async listCustomerSubscriptions(customerId) {
       return [...(opts?.customerSubscriptions?.get(customerId) ?? [])];
+    },
+    async retrieveSubscription(subscriptionId) {
+      const override = opts?.subscriptionsById?.get(subscriptionId);
+      if (override !== undefined) {
+        return override;
+      }
+      return {
+        id: subscriptionId,
+        status: "active",
+        currentPeriodEnd: null,
+      };
     },
     async createPortalSession({ customerId }) {
       return {
@@ -1325,5 +1340,167 @@ describe("B18 billing lifecycle, entitlement gate, and D16 weekly loop metrics",
       "sub_b18_race_primary",
       "sub_b18_race_extra",
     ]);
+  });
+
+  test("ignores invoice.paid and invoice.payment_failed on canceled subscriptions and verifies live Stripe state", async () => {
+    const nowMs = Date.now();
+    const nowSec = Math.floor(nowMs / 1_000);
+    const canceledSpaceId = spaceIds.get(USER_INVOICE_CANCELED);
+    const canceledJwt = jwts.get(USER_INVOICE_CANCELED);
+    if (!canceledSpaceId || !canceledJwt) {
+      throw new Error("Expected seeded canceled invoice principal");
+    }
+
+    const subscriptionsById = new Map<string, StripeSubscriptionSnapshot>();
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/b18", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+      billing: {
+        stripeClient: createStubStripeClient({ subscriptionsById }),
+        priceIdMonthly: "price_monthly_10usd",
+        priceIdAnnual: "price_annual_96usd",
+        webhookSecret: STRIPE_WEBHOOK_SECRET,
+        defaultAppUrl: "http://localhost:3601",
+        nowMs: () => nowMs,
+      },
+    });
+
+    const sendSignedWebhook = async (event: Record<string, unknown>) => {
+      const raw = JSON.stringify(event);
+      return app.request("/webhooks/stripe", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "stripe-signature": signStripeWebhookPayload(
+            raw,
+            STRIPE_WEBHOOK_SECRET,
+            nowSec,
+          ),
+        },
+        body: raw,
+      });
+    };
+
+    const activateResp = await sendSignedWebhook({
+      id: "evt_b18_cancel_inv_activate",
+      type: "checkout.session.completed",
+      created: nowSec,
+      data: {
+        object: {
+          mode: "subscription",
+          payment_status: "paid",
+          customer: "cus_b18_cancel_inv",
+          subscription: "sub_b18_cancel_inv",
+          client_reference_id: canceledSpaceId,
+          metadata: { space_id: canceledSpaceId },
+        },
+      },
+    });
+    expect(activateResp.status).toBe(200);
+
+    // Move Space to unpaid/lapsed while Stripe already reports the subscription canceled.
+    const unpaidResp = await sendSignedWebhook({
+      id: "evt_b18_cancel_inv_unpaid",
+      type: "customer.subscription.updated",
+      created: nowSec + 10,
+      data: {
+        object: {
+          id: "sub_b18_cancel_inv",
+          customer: "cus_b18_cancel_inv",
+          status: "unpaid",
+          metadata: { space_id: canceledSpaceId },
+        },
+      },
+    });
+    expect(unpaidResp.status).toBe(200);
+
+    subscriptionsById.set("sub_b18_cancel_inv", {
+      id: "sub_b18_cancel_inv",
+      status: "canceled",
+      currentPeriodEnd: null,
+    });
+    const preDeletePaid = await sendSignedWebhook({
+      id: "evt_b18_cancel_inv_paid_before_delete",
+      type: "invoice.paid",
+      created: nowSec + 15,
+      data: {
+        object: {
+          customer: "cus_b18_cancel_inv",
+          subscription: "sub_b18_cancel_inv",
+          period_end: nowSec + 86_400 * 30,
+        },
+      },
+    });
+    expect(preDeletePaid.status).toBe(200);
+    expect(await preDeletePaid.json()).toMatchObject({
+      received: true,
+      outcome: "ignored_stale",
+      plan: "lapsed",
+    });
+
+    const deleteSubResp = await sendSignedWebhook({
+      id: "evt_b18_cancel_inv_deleted",
+      type: "customer.subscription.deleted",
+      created: nowSec + 20,
+      data: {
+        object: {
+          id: "sub_b18_cancel_inv",
+          customer: "cus_b18_cancel_inv",
+          status: "canceled",
+        },
+      },
+    });
+    expect(deleteSubResp.status).toBe(200);
+    expect(await deleteSubResp.json()).toMatchObject({
+      outcome: "applied",
+      plan: "lapsed",
+    });
+
+    const lateInvoicePaid = await sendSignedWebhook({
+      id: "evt_b18_cancel_inv_paid_late",
+      type: "invoice.paid",
+      created: nowSec + 60,
+      data: {
+        object: {
+          customer: "cus_b18_cancel_inv",
+          subscription: "sub_b18_cancel_inv",
+          period_end: nowSec + 86_400 * 30,
+        },
+      },
+    });
+    expect(lateInvoicePaid.status).toBe(200);
+    expect(await lateInvoicePaid.json()).toMatchObject({
+      received: true,
+      outcome: "ignored_stale",
+      plan: "lapsed",
+    });
+
+    const lateInvoiceFailed = await sendSignedWebhook({
+      id: "evt_b18_cancel_inv_failed_late",
+      type: "invoice.payment_failed",
+      created: nowSec + 70,
+      data: {
+        object: {
+          customer: "cus_b18_cancel_inv",
+          subscription: "sub_b18_cancel_inv",
+        },
+      },
+    });
+    expect(lateInvoiceFailed.status).toBe(200);
+    expect(await lateInvoiceFailed.json()).toMatchObject({
+      received: true,
+      outcome: "ignored_stale",
+      plan: "lapsed",
+    });
+
+    const statusResp = await app.request("/v1/billing/status", {
+      headers: { authorization: `Bearer ${canceledJwt}` },
+    });
+    expect(statusResp.status).toBe(200);
+    const status = BillingStatusSchema.parse(await statusResp.json());
+    expect(status.plan).toBe("lapsed");
+    expect(status.entitlement).toBe("lapsed");
+    expect(status.stripeSubscriptionStatus).toBe("canceled");
   });
 });

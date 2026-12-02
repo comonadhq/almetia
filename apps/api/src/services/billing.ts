@@ -29,6 +29,12 @@ export interface StripeSubscriptionSummary {
   readonly status: StripeSubscriptionStatus;
 }
 
+export interface StripeSubscriptionSnapshot {
+  readonly id: string;
+  readonly status: StripeSubscriptionStatus;
+  readonly currentPeriodEnd: Date | null;
+}
+
 export interface StripeBillingClient {
   readonly createCustomer: (input: {
     readonly spaceId: string;
@@ -48,6 +54,9 @@ export interface StripeBillingClient {
   readonly listCustomerSubscriptions: (
     customerId: string,
   ) => Promise<readonly StripeSubscriptionSummary[]>;
+  readonly retrieveSubscription: (
+    subscriptionId: string,
+  ) => Promise<StripeSubscriptionSnapshot | null>;
   readonly createPortalSession: (input: {
     readonly customerId: string;
     readonly returnUrl: string;
@@ -229,6 +238,30 @@ export function createStripeBillingClient(
       return out;
     },
 
+    async retrieveSubscription(subscriptionId) {
+      try {
+        const subscription =
+          await stripe.subscriptions.retrieve(subscriptionId);
+        const parsedStatus = StripeSubscriptionStatusSchema.safeParse(
+          subscription.status,
+        );
+        if (!parsedStatus.success) {
+          return null;
+        }
+        const itemPeriodEnd = subscription.items.data[0]?.current_period_end;
+        return {
+          id: subscription.id,
+          status: parsedStatus.data,
+          currentPeriodEnd: extractUnixSecondsDate(itemPeriodEnd),
+        };
+      } catch (error) {
+        if (isStripeResourceMissingError(error)) {
+          return null;
+        }
+        throw error;
+      }
+    },
+
     async createPortalSession({ customerId, returnUrl }) {
       const session = await stripe.billingPortal.sessions.create({
         customer: customerId,
@@ -322,6 +355,16 @@ function isCancellableStripeSubscriptionStatus(
 ): boolean {
   return (
     status !== null && status !== "canceled" && status !== "incomplete_expired"
+  );
+}
+
+function isTerminalOrPausedSubscriptionStatus(
+  status: StripeSubscriptionStatus | null,
+): boolean {
+  return (
+    status === "canceled" ||
+    status === "incomplete_expired" ||
+    status === "paused"
   );
 }
 
@@ -1240,7 +1283,10 @@ export async function applyStripeWebhook(
         if (
           targetSpace.stripe_subscription_id === null ||
           (subscriptionId !== null &&
-            targetSpace.stripe_subscription_id !== subscriptionId)
+            targetSpace.stripe_subscription_id !== subscriptionId) ||
+          isTerminalOrPausedSubscriptionStatus(
+            targetSpace.stripe_subscription_status,
+          )
         ) {
           return finalizeEvent(
             "ignored_stale",
@@ -1264,19 +1310,59 @@ export async function applyStripeWebhook(
             targetSpace.plan,
           );
         }
-        if (
-          subscriptionId === null &&
-          targetSpace.stripe_subscription_id === null
-        ) {
+        const effectiveSubscriptionId =
+          subscriptionId ?? targetSpace.stripe_subscription_id;
+        if (effectiveSubscriptionId === null) {
           return finalizeEvent(
             "ignored_unhandled",
             targetSpace.id,
             targetSpace.plan,
           );
         }
+        if (
+          targetSpace.stripe_subscription_id === effectiveSubscriptionId &&
+          isTerminalOrPausedSubscriptionStatus(
+            targetSpace.stripe_subscription_status,
+          )
+        ) {
+          return finalizeEvent(
+            "ignored_stale",
+            targetSpace.id,
+            targetSpace.plan,
+          );
+        }
+        if (stripeClient !== null) {
+          const liveSub = await stripeClient.retrieveSubscription(
+            effectiveSubscriptionId,
+          );
+          if (
+            liveSub === null ||
+            (liveSub.status !== "active" && liveSub.status !== "trialing")
+          ) {
+            return finalizeEvent(
+              "ignored_stale",
+              targetSpace.id,
+              targetSpace.plan,
+            );
+          }
+          nextPlan = "pro";
+          nextSubscriptionId = effectiveSubscriptionId;
+          nextSubscriptionStatus = liveSub.status;
+          nextPeriodEnd =
+            periodEnd ??
+            liveSub.currentPeriodEnd ??
+            toNullableDate(targetSpace.current_period_end);
+          break;
+        }
+        if (targetSpace.plan === "lapsed") {
+          return finalizeEvent(
+            "ignored_stale",
+            targetSpace.id,
+            targetSpace.plan,
+          );
+        }
         nextPlan = "pro";
-        nextSubscriptionId =
-          subscriptionId ?? targetSpace.stripe_subscription_id;
+        nextSubscriptionId = effectiveSubscriptionId;
         nextSubscriptionStatus = "active";
         break;
       }
