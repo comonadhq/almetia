@@ -145,6 +145,23 @@ export function findRelatedHighlights(
           const sourceJoin = isAgent
             ? sql.empty()
             : sql`left join public.sources s on s.id = d.source_id`;
+          const parentEligiblePredicate = isAgent
+            ? sql`and (
+                  h.document_id is null
+                  or (
+                    h.document_id <> ${input.excludeDocumentId}::uuid
+                    and private.highlight_search_eligible(h.id, 'evergreen')
+                  )
+                )`
+            : sql`and (
+                  h.document_id is null
+                  or (
+                    d.id is not null
+                    and d.deleted_at is null
+                    and d.id <> ${input.excludeDocumentId}::uuid
+                    and d.brain_status = 'evergreen'
+                  )
+                )`;
           let ftsRows: z.infer<typeof RawRelatedRowSchema>[] = [];
           if (orQuery.length > 0) {
             const ftsRaw = await tx.execute(sql`
@@ -163,15 +180,7 @@ export function findRelatedHighlights(
               ${sourceJoin}
               where c.deleted_at is null
                 and h.deleted_at is null
-                and (
-                  h.document_id is null
-                  or (
-                    d.id is not null
-                    and d.deleted_at is null
-                    and d.id <> ${input.excludeDocumentId}::uuid
-                    and d.brain_status = 'evergreen'
-                  )
-                )
+                ${parentEligiblePredicate}
                 and c.tsv @@ to_tsquery('english', ${orQuery})
               order by ts_rank_cd(c.tsv, to_tsquery('english', ${orQuery})) desc
               limit ${candidateLimit}
@@ -203,15 +212,7 @@ export function findRelatedHighlights(
               ${sourceJoin}
               where c.deleted_at is null
                 and h.deleted_at is null
-                and (
-                  h.document_id is null
-                  or (
-                    d.id is not null
-                    and d.deleted_at is null
-                    and d.id <> ${input.excludeDocumentId}::uuid
-                    and d.brain_status = 'evergreen'
-                  )
-                )
+                ${parentEligiblePredicate}
                 and c.embedding is not null
               order by c.embedding operator(extensions.<=>) ${vectorLiteral}::extensions.vector asc
               limit ${candidateLimit}

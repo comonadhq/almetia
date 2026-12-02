@@ -752,6 +752,99 @@ describe("B19 Agent Grant lifecycle", () => {
     }
   });
 
+  test("searches directly shared Highlights and Highlights without documents:read while hiding unshared parent metadata", async () => {
+    const unsharedDocId = randomUUID();
+    const discardedDocId = randomUUID();
+    const directHighlightId = randomUUID();
+    const discardedHighlightId = randomUUID();
+    const searchTokenId = randomUUID();
+    const searchPat = `alm_pat_${randomUUID()}`;
+
+    await db.client`insert into public.documents (id, space_id, kind, title, reading_status, brain_status) values
+      (${unsharedDocId}, ${space}, 'web', 'Unshared Parent Title', 'later', 'evergreen'),
+      (${discardedDocId}, ${space}, 'web', 'Discarded Parent Title', 'discarded', 'none')`;
+    await db.client`insert into public.highlights (id, space_id, document_id, text, content_hash) values
+      (${directHighlightId}, ${space}, ${unsharedDocId}, 'DirectSharedHighlightToken passage', 'b19-direct-shared'),
+      (${discardedHighlightId}, ${space}, ${discardedDocId}, 'DiscardedDirectHighlightToken passage', 'b19-direct-discarded')`;
+    await db.client`insert into public.project_items (space_id, project_id, highlight_id) values
+      (${space}, ${ids.projectA}, ${directHighlightId}),
+      (${space}, ${ids.projectA}, ${discardedHighlightId})`;
+    await db.client`insert into public.chunks (space_id, document_id, highlight_id, content) values
+      (${space}, ${unsharedDocId}, ${directHighlightId}, 'DirectSharedHighlightToken passage'),
+      (${space}, ${discardedDocId}, ${discardedHighlightId}, 'DiscardedDirectHighlightToken passage')`;
+    await db.client`insert into private.api_tokens (id, space_id, name, token_hash, scopes)
+      values (${searchTokenId}, ${space}, 'Brain No Docs PAT', ${hash(searchPat)}, array['brain:read', 'highlights:read'])`;
+    const created = await rest("/grants", ownerJwt, {
+      label: "Search without documents:read",
+      projectIds: [ids.projectA],
+      operations: ["brain:read", "highlights:read"],
+      credential: { kind: "pat", apiTokenId: searchTokenId },
+      expiresAt: liveExpiry(),
+    });
+    expect(created.status).toBe(200);
+
+    try {
+      const searchSchema = z.object({
+        hits: z.array(
+          z.object({
+            highlightId: z.string().nullable(),
+            title: z.string().nullable(),
+            content: z.string(),
+          }),
+        ),
+      });
+      for (const scope of ["evergreen", "all"] as const) {
+        const directRes = await rest(
+          `/brain/search?query=DirectSharedHighlightToken&scope=${scope}`,
+          searchPat,
+        );
+        expect(directRes.status).toBe(200);
+        const directParsed = searchSchema.parse(await directRes.json());
+        expect(directParsed.hits).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              highlightId: directHighlightId,
+              title: null,
+            }),
+          ]),
+        );
+      }
+
+      const inheritedRes = await rest(
+        "/brain/search?query=Atlatl&scope=evergreen",
+        searchPat,
+      );
+      expect(inheritedRes.status).toBe(200);
+      const inheritedParsed = searchSchema.parse(await inheritedRes.json());
+      expect(inheritedParsed.hits).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            highlightId: ids.highlightA,
+            title: null,
+          }),
+        ]),
+      );
+
+      const discardedRes = await rest(
+        "/brain/search?query=DiscardedDirectHighlightToken&scope=all",
+        searchPat,
+      );
+      expect(discardedRes.status).toBe(200);
+      expect(
+        searchSchema
+          .parse(await discardedRes.json())
+          .hits.map((hit) => hit.highlightId),
+      ).not.toContain(discardedHighlightId);
+    } finally {
+      await db.client`delete from public.chunks where highlight_id in (${directHighlightId}, ${discardedHighlightId})`;
+      await db.client`delete from public.project_items where highlight_id in (${directHighlightId}, ${discardedHighlightId})`;
+      await db.client`delete from public.highlights where id in (${directHighlightId}, ${discardedHighlightId})`;
+      await db.client`delete from public.documents where id in (${unsharedDocId}, ${discardedDocId})`;
+      await db.client`delete from public.agent_grants where api_token_id = ${searchTokenId}`;
+      await db.client`delete from private.api_tokens where id = ${searchTokenId}`;
+    }
+  });
+
   test("mounts Settings and OAuth consent over tRPC using the shared controls [criterion:B19-UI-1] [control:b19-portal-grants]", async () => {
     const result = Bun.spawnSync(
       [

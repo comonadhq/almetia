@@ -1,6 +1,6 @@
 begin;
 
-select plan(230);
+select plan(232);
 
 -- [control:pgtap-space-isolation] [criterion:RLS-1]
 -- 1. All 21 public tables enforce FORCE ROW LEVEL SECURITY.
@@ -2182,6 +2182,11 @@ update public.agent_grants set operations = array['recall:read', 'highlights:rea
 set local role almetia_agent;
 select is(private.highlight_from_unread_none_document((select shared_highlight from _b19)), true, 'unread none eligibility holds without documents:read');
 select is(private.highlight_from_unread_none_document('a0190000-0000-4000-8000-000000000099'::uuid), false, 'ungranted Project highlights cannot be probed for unread status');
+reset role;
+update public.agent_grants set operations = array['brain:read', 'highlights:read'] where id = (select grant_id from _b19);
+set local role almetia_agent;
+select is(private.highlight_search_eligible((select shared_highlight from _b19), 'all'), true, 'highlight search eligibility holds without documents:read');
+select is(private.highlight_search_eligible('a0190000-0000-4000-8000-000000000099'::uuid, 'all'), false, 'ungranted Project highlights cannot be probed for search eligibility');
 reset role;
 update public.spaces set plan = 'trial', trial_ends_at = now() - interval '1 day' where id = (select space_id from _b19);
 set local role authenticated;
