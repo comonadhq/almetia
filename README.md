@@ -29,3 +29,7 @@ Almetia reserves port bases `3600` (apps) and `54920` (Supabase) to avoid collis
 - [CONTEXT.md](./CONTEXT.md): domain glossary and contexts card.
 - [docs/adr/README.md](./docs/adr/README.md): architecture decision records.
 - [docs/plans/almetia-v1/index.md](./docs/plans/almetia-v1/index.md): active programme plan.
+
+## License
+
+Almetia is licensed under the GNU Affero General Public License v3.0 (`AGPL-3.0`). See [LICENSE](./LICENSE).

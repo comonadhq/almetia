@@ -194,15 +194,15 @@ describe("tooling/ci-budgets", () => {
       "build",
     ]);
 
-    expect(buildWorkflowJobsUrl("vahaah/almetia", "12345")).toContain(
+    expect(buildWorkflowJobsUrl("comonadhq/almetia", "12345")).toContain(
       "filter=all",
     );
     expect(
       parseNextLinkUrl(
-        '<https://api.github.com/repos/vahaah/almetia/actions/runs/1/jobs?filter=all&page=2>; rel="next", <https://api.github.com/repos/vahaah/almetia/actions/runs/1/jobs?filter=all&page=3>; rel="last"',
+        '<https://api.github.com/repos/comonadhq/almetia/actions/runs/1/jobs?filter=all&page=2>; rel="next", <https://api.github.com/repos/comonadhq/almetia/actions/runs/1/jobs?filter=all&page=3>; rel="last"',
       ),
     ).toBe(
-      "https://api.github.com/repos/vahaah/almetia/actions/runs/1/jobs?filter=all&page=2",
+      "https://api.github.com/repos/comonadhq/almetia/actions/runs/1/jobs?filter=all&page=2",
     );
     expect(parseNextLinkUrl(null)).toBeUndefined();
   });

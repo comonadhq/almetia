@@ -783,7 +783,7 @@ const RawSnapshotSchema = z.record(
 );
 
 async function runCli(argv: readonly string[]): Promise<void> {
-  let repo = "vahaah/almetia";
+  let repo = "comonadhq/almetia";
   let limit = 150;
   let jsonOut = "docs/ci/baseline.json";
   let mdOut = "docs/ci/baseline.md";
