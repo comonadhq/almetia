@@ -389,3 +389,96 @@ test("clears pending review evidence on auth invalidation and ignores late in-fl
   expect(screen.queryByText("Sensitive owner-a card") === null).toBe(true);
   expect(screen.queryByText("Pending Agent Grades") === null).toBe(true);
 });
+
+test("serializes concurrent resolution clicks so resolving two rows never resurrects the first row", async () => {
+  const item1 = makePending(
+    PENDING_1_ID,
+    CARD_1_ID,
+    HL_1_ID,
+    "Concurrent card one",
+    "Coach One",
+    2,
+  );
+  const item2 = makePending(
+    PENDING_2_ID,
+    CARD_2_ID,
+    HL_2_ID,
+    "Concurrent card two",
+    "Coach Two",
+    3,
+  );
+
+  let serverItems: PendingAgentReview[] = [item1, item2];
+  const pendingResolvers: Array<() => void> = [];
+
+  globalThis.fetch = (async (input, init) => {
+    const url = new URL(String(input));
+    if (url.pathname === "/trpc/review.listPendingAgentReviews") {
+      return trpcOk({ pendingReviews: serverItems });
+    }
+    if (url.pathname === "/trpc/review.resolvePendingAgentReview") {
+      const payload = readTrpcInput(String(input), init) as { id: string };
+      const target = serverItems.find((entry) => entry.id === payload.id);
+      return new Promise<Response>((resolve) => {
+        pendingResolvers.push(() => {
+          serverItems = serverItems.filter((entry) => entry.id !== payload.id);
+          resolve(
+            trpcOk({
+              pendingReview: {
+                ...(target ?? item1),
+                status: "accepted",
+                resolvedRating: target?.proposedRating ?? 2,
+                resolvedEventId: CARD_1_ID,
+                resolvedAt: "2026-12-02T11:00:00.000Z",
+              },
+              eventId: CARD_1_ID,
+              card: null,
+            }),
+          );
+        });
+      });
+    }
+    throw new Error(`Unexpected path ${url.pathname}`);
+  }) as typeof fetch;
+
+  const user = userEvent.setup();
+  render(<PendingAgentGrades />);
+  await screen.findByText("Concurrent card one");
+  await screen.findByText("Concurrent card two");
+
+  const acceptOne = screen.getByRole("button", {
+    name: "Accept Hard grade from Coach One",
+  });
+  const acceptTwo = screen.getByRole("button", {
+    name: "Accept Good grade from Coach Two",
+  });
+
+  await user.click(acceptOne);
+  await waitFor(() => {
+    expect(pendingResolvers.length).toBe(1);
+  });
+  expect(acceptTwo.hasAttribute("disabled")).toBe(true);
+
+  await act(async () => {
+    pendingResolvers[0]?.();
+  });
+  await waitFor(() => {
+    expect(screen.queryByText("Concurrent card one") === null).toBe(true);
+  });
+
+  await user.click(
+    screen.getByRole("button", {
+      name: "Accept Good grade from Coach Two",
+    }),
+  );
+  await waitFor(() => {
+    expect(pendingResolvers.length).toBe(2);
+  });
+  await act(async () => {
+    pendingResolvers[1]?.();
+  });
+  await waitFor(() => {
+    expect(screen.queryByText("Concurrent card two") === null).toBe(true);
+  });
+  expect(screen.queryByText("Concurrent card one") === null).toBe(true);
+});

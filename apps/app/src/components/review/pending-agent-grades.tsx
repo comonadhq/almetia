@@ -216,10 +216,12 @@ export function PendingAgentGrades({
   >({});
   const requestSeqRef = useRef(0);
   const hasMoreRef = useRef(false);
+  const resolvingRef = useRef(false);
 
   const clearQueue = useCallback(() => {
     requestSeqRef.current += 1;
     hasMoreRef.current = false;
+    resolvingRef.current = false;
     setItems([]);
     setItemErrors({});
     setBusyId(null);
@@ -289,6 +291,10 @@ export function PendingAgentGrades({
     action: "accept" | "adjust" | "dismiss",
     rating?: ReviewRating,
   ) {
+    if (resolvingRef.current) {
+      return;
+    }
+    resolvingRef.current = true;
     const storeGeneration = getOfflineStoreGeneration();
     const seq = requestSeqRef.current;
     setBusyId(item.id);
@@ -315,8 +321,8 @@ export function PendingAgentGrades({
       ) {
         return;
       }
-      const remaining = items.filter((entry) => entry.id !== item.id);
-      setItems(remaining);
+      const shouldRefill = hasMoreRef.current || items.length <= 1;
+      setItems((prev) => prev.filter((entry) => entry.id !== item.id));
       if (action === "dismiss") {
         toast.info("Pending agent grade dismissed.");
       } else if (action === "adjust" && rating !== undefined) {
@@ -326,7 +332,7 @@ export function PendingAgentGrades({
         toast.success("Agent grade accepted.");
         onResolved?.();
       }
-      if (remaining.length === 0 || hasMoreRef.current) {
+      if (shouldRefill) {
         void fetchPending();
       }
     } catch (error) {
@@ -344,6 +350,7 @@ export function PendingAgentGrades({
       setItemErrors((prev) => ({ ...prev, [item.id]: message }));
       toast.error(message);
     } finally {
+      resolvingRef.current = false;
       if (storeGeneration === getOfflineStoreGeneration()) {
         setBusyId(null);
       }
@@ -382,7 +389,7 @@ export function PendingAgentGrades({
           <PendingAgentGradeRow
             key={item.id}
             item={item}
-            busy={busyId === item.id}
+            busy={busyId !== null}
             error={itemErrors[item.id] ?? null}
             onResolve={(action, rating) =>
               void handleResolve(item, action, rating)
