@@ -54,6 +54,8 @@ export const StandaloneHighlightCreateInputSchema = z.strictObject({
   attributedWork: z.string().trim().min(1).max(512).nullable().optional(),
   attributedUrl: HttpUrlSchema.nullable().optional(),
   attributedLocator: z.string().trim().min(1).max(128).nullable().optional(),
+  projectId: z.uuid().optional(),
+  idempotencyKey: z.string().trim().min(1).max(256).optional(),
 });
 export type StandaloneHighlightCreateInput = z.infer<
   typeof StandaloneHighlightCreateInputSchema

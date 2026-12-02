@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "specs": ["formal/b20-mcp-client-contract.md"],
+  "tests": [
+    "tooling/e2e/pilot-m6/mcp-client.test.ts",
+    "tooling/parity/doors.test.ts"
+  ],
+  "links": [
+    {
+      "criterion": "B20-CITATIONS-1",
+      "controls": ["b20-cited-scoped-reads"]
+    },
+    {
+      "criterion": "B20-REDACT-1",
+      "controls": ["b20-source-read-redaction"]
+    },
+    {
+      "criterion": "B20-CAPTURE-1",
+      "controls": ["b20-agent-capture-routing"]
+    },
+    {
+      "criterion": "B20-MCP-SDK-1",
+      "controls": ["b20-mcp-sdk-client", "parity-doors"]
+    }
+  ],
+  "exemptions": []
+}

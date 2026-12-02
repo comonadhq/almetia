@@ -1369,3 +1369,371 @@ export async function attachDocumentToProject(
     .onConflictDoNothing();
   return "attached";
 }
+
+export async function attachHighlightToProject(
+  tx: AlmetiaDb,
+  spaceId: string,
+  projectId: string,
+  highlightId: string,
+): Promise<"attached" | "project_not_found"> {
+  const activeProject = await tx
+    .select({ id: projects.id })
+    .from(projects)
+    .where(
+      and(
+        eq(projects.spaceId, spaceId),
+        eq(projects.id, projectId),
+        isNull(projects.deletedAt),
+      ),
+    )
+    .limit(1)
+    .for("share");
+  if (activeProject[0] === undefined) {
+    return "project_not_found";
+  }
+  await tx
+    .insert(projectItems)
+    .values({
+      spaceId,
+      projectId,
+      documentId: null,
+      highlightId,
+      noteId: null,
+    })
+    .onConflictDoNothing();
+  return "attached";
+}
+
+export async function attachNoteToProject(
+  tx: AlmetiaDb,
+  spaceId: string,
+  projectId: string,
+  noteId: string,
+): Promise<"attached" | "project_not_found"> {
+  const activeProject = await tx
+    .select({ id: projects.id })
+    .from(projects)
+    .where(
+      and(
+        eq(projects.spaceId, spaceId),
+        eq(projects.id, projectId),
+        isNull(projects.deletedAt),
+      ),
+    )
+    .limit(1)
+    .for("share");
+  if (activeProject[0] === undefined) {
+    return "project_not_found";
+  }
+  await tx
+    .insert(projectItems)
+    .values({
+      spaceId,
+      projectId,
+      documentId: null,
+      highlightId: null,
+      noteId,
+    })
+    .onConflictDoNothing();
+  return "attached";
+}
+
+export type AgentCaptureOutcome =
+  | {
+      readonly kind: "queued";
+      readonly event: CaptureEventDetail;
+      readonly deduplicated: boolean;
+      readonly jobQueued: boolean;
+    }
+  | {
+      readonly kind: "existing";
+      readonly event: CaptureEventDetail;
+    }
+  | {
+      readonly kind: "payload_conflict";
+      readonly message: string;
+    }
+  | {
+      readonly kind: "forbidden";
+      readonly message: string;
+    };
+
+function isPgPrivilegeError(error: unknown): boolean {
+  let current: unknown = error;
+  for (
+    let depth = 0;
+    depth < 4 && current !== null && current !== undefined;
+    depth += 1
+  ) {
+    if (typeof current === "object") {
+      if ("code" in current && current.code === "42501") {
+        return true;
+      }
+      current = "cause" in current ? current.cause : null;
+    } else {
+      break;
+    }
+  }
+  return false;
+}
+
+export async function submitAgentCapture(
+  spaceDb: SpaceDb,
+  jobTransport: JobTransport,
+  actor: CaptureActor & {
+    readonly grantId: NonNullable<CaptureActor["grantId"]>;
+  },
+  input: {
+    readonly provider: "web_clip" | "standalone_highlight" | "note";
+    readonly destinationProjectId: string;
+    readonly idempotencyKey?: string | undefined;
+    readonly payload: Readonly<Record<string, unknown>>;
+  },
+  options?: {
+    readonly leaseSeconds?: number;
+    readonly claimToken?: string;
+  },
+): Promise<AgentCaptureOutcome> {
+  const leaseSeconds = options?.leaseSeconds ?? DEFAULT_CAPTURE_LEASE_SECONDS;
+  const claimToken = options?.claimToken ?? randomUUID();
+  const payloadDigest = computeCapturePayloadDigest({
+    destinationProjectId: input.destinationProjectId,
+    payload: input.payload,
+  });
+  const idempotencyKey = deriveCaptureIdempotencyKey(
+    input.provider,
+    {
+      destinationProjectId: input.destinationProjectId,
+      payload: input.payload,
+    },
+    input.idempotencyKey,
+  );
+
+  let agentStep:
+    | {
+        readonly kind: "claim_needed";
+        readonly row: SqlCaptureRow;
+        readonly insertedFresh: boolean;
+      }
+    | {
+        readonly kind: "reclaim_failed";
+        readonly row: SqlCaptureRow;
+        readonly insertedFresh: false;
+      }
+    | { readonly kind: "existing"; readonly event: CaptureEventDetail }
+    | { readonly kind: "payload_conflict"; readonly message: string }
+    | { readonly kind: "forbidden"; readonly message: string };
+
+  try {
+    agentStep = await withSpaceTransaction(
+      spaceDb,
+      sessionClaimsForPrincipal(actor),
+      async (tx) => {
+        const rawInserted = await tx.execute(sql`
+          insert into public.capture_events (
+            space_id,
+            grant_id,
+            provider,
+            idempotency_key,
+            payload_digest,
+            payload,
+            destination_project_id,
+            fallback_to_inbox
+          ) values (
+            ${actor.spaceId}::uuid,
+            ${actor.grantId}::uuid,
+            ${input.provider}::text,
+            ${idempotencyKey}::text,
+            ${payloadDigest}::text,
+            ${JSON.stringify(input.payload)}::jsonb,
+            ${input.destinationProjectId}::uuid,
+            false
+          )
+          on conflict (space_id, provider, idempotency_key) do nothing
+          returning ${SQL_CAPTURE_COLUMNS}
+        `);
+        const insertedRows = z
+          .array(SqlCaptureRowSchema)
+          .parse(Array.from(rawInserted));
+        const inserted = insertedRows[0];
+        if (inserted !== undefined) {
+          return {
+            kind: "claim_needed" as const,
+            row: inserted,
+            insertedFresh: true,
+          };
+        }
+
+        const rawExisting = await tx.execute(sql`
+          select ${SQL_CAPTURE_COLUMNS}
+          from public.capture_events
+          where space_id = ${actor.spaceId}::uuid
+            and provider = ${input.provider}::text
+            and idempotency_key = ${idempotencyKey}::text
+          limit 1
+        `);
+        const existing = z
+          .array(SqlCaptureRowSchema)
+          .parse(Array.from(rawExisting))[0];
+        if (existing === undefined) {
+          return {
+            kind: "payload_conflict" as const,
+            message: "Idempotency key is already in use",
+          };
+        }
+        if (
+          existing.payload_digest !== payloadDigest ||
+          existing.destination_project_id !== input.destinationProjectId
+        ) {
+          return {
+            kind: "payload_conflict" as const,
+            message:
+              "Idempotency key was already used with a different capture payload",
+          };
+        }
+        if (existing.state === "failed") {
+          return {
+            kind: "reclaim_failed" as const,
+            row: existing,
+            insertedFresh: false as const,
+          };
+        }
+        const leaseExpired =
+          existing.state === "processing" &&
+          existing.lease_expires_at !== null &&
+          Date.parse(existing.lease_expires_at) < Date.now();
+        if (existing.state !== "received" && !leaseExpired) {
+          return {
+            kind: "existing" as const,
+            event: sqlRowToDetail(existing),
+          };
+        }
+        return {
+          kind: "claim_needed" as const,
+          row: existing,
+          insertedFresh: false,
+        };
+      },
+    );
+  } catch (error) {
+    if (isPgPrivilegeError(error)) {
+      return {
+        kind: "forbidden",
+        message: "Destination Project is outside the Agent Grant",
+      };
+    }
+    throw error;
+  }
+
+  if (agentStep.kind === "existing" || agentStep.kind === "payload_conflict") {
+    return agentStep;
+  }
+
+  const ownerActor: CaptureActor = {
+    userId: actor.userId,
+    spaceId: actor.spaceId,
+  };
+  let claimed:
+    | {
+        readonly kind: "claimed";
+        readonly event: CaptureEventDetail;
+        readonly claimToken: string;
+      }
+    | { readonly kind: "existing"; readonly event: CaptureEventDetail };
+  if (agentStep.kind === "reclaim_failed") {
+    const reclaimed = await reclaimFailedCaptureEvent(
+      spaceDb,
+      ownerActor,
+      agentStep.row.id,
+      { leaseSeconds, claimToken },
+    );
+    claimed =
+      reclaimed.kind === "claimed"
+        ? {
+            kind: "claimed",
+            event: reclaimed.event,
+            claimToken: reclaimed.claimToken,
+          }
+        : {
+            kind: "existing",
+            event: reclaimed.event ?? sqlRowToDetail(agentStep.row),
+          };
+  } else {
+    claimed = await withSpaceTransaction(
+      spaceDb,
+      sessionClaimsForPrincipal(ownerActor),
+      async (tx) => {
+        const rawClaimed = await tx.execute(sql`
+          select ${SQL_CAPTURE_COLUMNS}
+          from public.begin_capture_processing(
+            ${actor.spaceId}::uuid,
+            ${agentStep.row.id}::uuid,
+            ${claimToken}::uuid,
+            ${leaseSeconds}::integer
+          )
+        `);
+        const claimedRow = z
+          .array(SqlCaptureRowSchema)
+          .parse(Array.from(rawClaimed))[0];
+        if (claimedRow !== undefined) {
+          return {
+            kind: "claimed" as const,
+            event: sqlRowToDetail(claimedRow),
+            claimToken,
+          };
+        }
+        const latest = await getCaptureEvent(
+          tx,
+          actor.spaceId,
+          agentStep.row.id,
+        );
+        return {
+          kind: "existing" as const,
+          event: latest ?? sqlRowToDetail(agentStep.row),
+        };
+      },
+    );
+  }
+
+  if (claimed.kind === "existing") {
+    return { kind: "existing", event: claimed.event };
+  }
+
+  const dispatched = await runPlainEffect(
+    dispatchJob(
+      jobTransport,
+      "capture.replay",
+      {
+        spaceId: actor.spaceId,
+        captureEventId: claimed.event.id,
+        claimToken: claimed.claimToken,
+      },
+      { retryNonce: claimed.claimToken },
+    ),
+  );
+
+  if (dispatched.ok) {
+    return {
+      kind: "queued",
+      event: claimed.event,
+      deduplicated: !agentStep.insertedFresh,
+      jobQueued: true,
+    };
+  }
+
+  const reverted = await transitionCaptureEvent(spaceDb, ownerActor, {
+    kind: "fail",
+    eventId: claimed.event.id,
+    claimToken: claimed.claimToken,
+    errorCode: "dispatch_failed",
+    errorMessage: dispatched.message,
+    resolvedToInbox: false,
+  });
+
+  return {
+    kind: "queued",
+    event: reverted.kind === "updated" ? reverted.event : claimed.event,
+    deduplicated: !agentStep.insertedFresh,
+    jobQueued: false,
+  };
+}

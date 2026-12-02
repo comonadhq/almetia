@@ -1063,6 +1063,9 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       .object({
         result: z.object({
           content: z.array(z.object({ text: z.string() })),
+          structuredContent: z.object({
+            results: z.array(z.object({ status: z.string() })),
+          }),
         }),
       })
       .parse(await mcpPush.json());
@@ -1070,6 +1073,7 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       .object({ results: z.array(z.object({ status: z.string() })) })
       .parse(JSON.parse(mcpBody.result.content[0]?.text ?? "{}"));
     expect(mcpData.results[0]?.status).toBe("applied");
+    expect(mcpBody.result.structuredContent.results[0]?.status).toBe("applied");
 
     const routerSource = readFileSync(
       resolve(import.meta.dir, "trpc/router.ts"),
@@ -1082,5 +1086,111 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
     expect(syncPushMatch?.[0] ?? "").not.toMatch(
       /\bEffect\.|\bwithSpaceTxEffect\b|\brunDomainEffect\b/,
     );
+  });
+
+  test("prevents unscoped capture:write-only PATs from escalating into owner direct writes and rejects standalone projectId replay conflicts", async () => {
+    const uniq = crypto.randomUUID();
+    const patCaptureWriteOnly = `alm_pat_capture_write_only_${uniq}`;
+    await spaceDb.client`
+      insert into private.api_tokens (space_id, name, token_hash, scopes)
+      values (${space1Id}, ${`capture-write-only-${uniq}`}, ${sha256Hex(patCaptureWriteOnly)}, ${["capture:write"]})
+    `;
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/doors", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+    });
+
+    const saveResp = await app.request("/v1/documents/save-url", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${patCaptureWriteOnly}`,
+      },
+      body: JSON.stringify({
+        url: `https://almetia.com/notes/unscoped-capture-only-${uniq}`,
+      }),
+    });
+    expect(saveResp.status).toBe(403);
+
+    const standaloneResp = await app.request("/v1/highlights/standalone", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${patCaptureWriteOnly}`,
+      },
+      body: JSON.stringify({
+        text: `Unscoped capture:write should not bypass highlights:write ${uniq}`,
+        provenance: "verified",
+      }),
+    });
+    expect(standaloneResp.status).toBe(403);
+
+    const noteResp = await app.request("/v1/notes/create", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${patCaptureWriteOnly}`,
+      },
+      body: JSON.stringify({
+        title: `Unscoped Note ${uniq}`,
+        bodyMarkdown: "Must require brain:write for non-grant PATs.",
+      }),
+    });
+    expect(noteResp.status).toBe(403);
+
+    const projAResp = await app.request("/v1/projects", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt1}`,
+      },
+      body: JSON.stringify({ name: `Standalone Idem A ${uniq}` }),
+    });
+    const projBResp = await app.request("/v1/projects", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt1}`,
+      },
+      body: JSON.stringify({ name: `Standalone Idem B ${uniq}` }),
+    });
+    const projA = z
+      .object({ project: z.object({ id: z.string() }) })
+      .parse(await projAResp.json()).project.id;
+    const projB = z
+      .object({ project: z.object({ id: z.string() }) })
+      .parse(await projBResp.json()).project.id;
+
+    const idemKey = `owner-standalone-proj-${uniq}`;
+    const firstCreate = await app.request("/v1/highlights/standalone", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt1}`,
+      },
+      body: JSON.stringify({
+        text: `Owner standalone project replay check ${uniq}`,
+        provenance: "verified",
+        projectId: projA,
+        idempotencyKey: idemKey,
+      }),
+    });
+    expect(firstCreate.status).toBe(200);
+
+    const mismatchCreate = await app.request("/v1/highlights/standalone", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt1}`,
+      },
+      body: JSON.stringify({
+        text: `Owner standalone project replay check ${uniq}`,
+        provenance: "verified",
+        projectId: projB,
+        idempotencyKey: idemKey,
+      }),
+    });
+    expect(mismatchCreate.status).toBe(409);
   });
 });

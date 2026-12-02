@@ -80,5 +80,23 @@ describe("parity:doors [control:parity-doors]", () => {
       "allow",
     );
     expect(byPath.get("metrics.weeklyLoop")?.lapsedAccess).toBe("allow");
+    expect(byPath.get("documents.saveUrl")?.agentPolicy).toEqual({
+      access: "granted",
+      operation: "capture:write",
+      projectTarget: "input_project_id",
+    });
+    expect(byPath.get("highlights.createStandalone")?.agentPolicy).toEqual({
+      access: "granted",
+      operation: "capture:write",
+      projectTarget: "input_project_id",
+    });
+    expect(byPath.get("notes.create")?.agentPolicy).toEqual({
+      access: "granted",
+      operation: "capture:write",
+      projectTarget: "input_project_id",
+    });
+    expect(byPath.get("highlights.create")?.agentPolicy).toEqual({
+      access: "owner_only",
+    });
   });
 });

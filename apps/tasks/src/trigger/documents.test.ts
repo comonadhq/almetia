@@ -3,18 +3,19 @@ import http from "node:http";
 import net from "node:net";
 import {
   bootSpaceDb,
+  chunks,
   documents,
   documentSnapshots,
   type SpaceDb,
   spaces,
 } from "@almetia/db";
-import { FakeAiLayer } from "@almetia/domain-ai";
+import { AiService, FakeAiLayer } from "@almetia/domain-ai";
 import {
   makeGuardedWebFetchLayer,
   WebFetchService,
 } from "@almetia/domain-ingestion";
-import { and, eq } from "drizzle-orm";
-import { Layer } from "effect";
+import { and, eq, isNull } from "drizzle-orm";
+import { Effect, Layer } from "effect";
 import {
   executeCacheDocumentUrl,
   runCacheAndEnrichPipeline,
@@ -626,5 +627,59 @@ describe("apps/tasks cacheDocumentUrlTask [control:cache-terminal]", () => {
       fetchError: null,
       fetchAttempts: 2,
     });
+  });
+
+  test("batches Document chunk inserts below PostgreSQL parameter limits on heading-dense sources", async () => {
+    const sections = Array.from(
+      { length: 11_500 },
+      (_, i) => `<h2>Section ${String(i)}</h2><p>Note ${String(i)}</p>`,
+    ).join("");
+    const largeHtml = `<!doctype html><html><head><title>Large Heading Dense Essay</title></head><body><article>${sections}</article></body></html>`;
+
+    const [createdDoc] = await spaceDb.db
+      .insert(documents)
+      .values({
+        spaceId,
+        kind: "web",
+        title: "Large Heading Dense Essay",
+        canonicalUrl: `https://almetia.test/large-chunks-${String(Date.now())}`,
+        fetchStatus: "pending",
+      })
+      .returning({ id: documents.id });
+    if (createdDoc === undefined) {
+      throw new Error("Expected created Document for large chunk test");
+    }
+
+    const emptyEmbedAiLayer = Layer.effect(
+      AiService,
+      Effect.map(AiService, (base) => ({
+        ...base,
+        embedTexts: (texts) => Effect.succeed(texts.map(() => [])),
+      })),
+    ).pipe(Layer.provide(FakeAiLayer));
+
+    const settled = await executeCacheDocumentUrl(
+      { spaceId, documentId: createdDoc.id },
+      {
+        spaceDb,
+        webFetchLayer: Layer.succeed(WebFetchService, {
+          fetchHtml: async () => largeHtml,
+        }),
+        aiLayer: emptyEmbedAiLayer,
+      },
+    );
+    expect(settled.status).toBe("ready");
+
+    const insertedChunks = await spaceDb.db
+      .select({ id: chunks.id })
+      .from(chunks)
+      .where(
+        and(
+          eq(chunks.spaceId, spaceId),
+          eq(chunks.documentId, createdDoc.id),
+          isNull(chunks.deletedAt),
+        ),
+      );
+    expect(insertedChunks.length).toBeGreaterThan(11_000);
   });
 });

@@ -94,6 +94,12 @@ export async function enforceGrantBoundary(
       ),
   );
   if (project === undefined) {
+    if (policy.operation === "capture:write") {
+      throw new TRPCError({
+        code: "FORBIDDEN",
+        message: "Destination Project is outside the Agent Grant",
+      });
+    }
     throw new TRPCError({ code: "NOT_FOUND", message: "Project not found" });
   }
 }

@@ -2168,4 +2168,211 @@ describe("apps/tasks capture replay, URL status sync, and 30-day purge", () => {
       expect(replayPurged.errorCode).toBe("upload_purged");
     }
   });
+
+  test("attaches note and standalone_highlight replays to destinationProjectId and blocks agent cross-Project hijack [criterion:B20-CAPTURE-1]", async () => {
+    const uniq = Date.now();
+    const projectA = randomUUID();
+    const projectB = randomUUID();
+    const privateDocId = randomUUID();
+    const privateHighlightId = randomUUID();
+    const privateNoteSlug = `private-b-note-${uniq}`;
+    const privateUrl = `https://example.com/private-b-${uniq}`;
+    const privateShText = `Private B standalone quote ${uniq}`;
+    const privateShPrepared = prepareHighlight({
+      kind: "standalone",
+      text: privateShText,
+      provenance: "verified",
+      attribution: { attributedTo: "Private Author" },
+    });
+    const privateShHash = createHash("sha256")
+      .update(privateShPrepared.hashMaterial, "utf8")
+      .digest("hex");
+    const tokenId = randomUUID();
+    const grantId = randomUUID();
+    const noteClaim = randomUUID();
+    const standaloneClaim = randomUUID();
+    const slugCollisionClaim = randomUUID();
+    const urlHijackClaim = randomUUID();
+    const shHijackClaim = randomUUID();
+
+    await spaceDb.client`insert into public.projects (id, space_id, name) values
+      (${projectA}, ${spaceId}, ${`B20 Project A ${uniq}`}),
+      (${projectB}, ${spaceId}, ${`B20 Project B ${uniq}`})`;
+    await spaceDb.client`insert into public.documents (id, space_id, kind, title, canonical_url) values
+      (${privateDocId}, ${spaceId}, 'web', 'Private B Doc', ${privateUrl})`;
+    await spaceDb.client`insert into public.highlights (id, space_id, document_id, text, color, provenance, attributed_to, content_hash) values
+      (${privateHighlightId}, ${spaceId}, null, ${privateShPrepared.text}, ${privateShPrepared.color}, ${privateShPrepared.originColumns.provenance}, ${privateShPrepared.originColumns.attributedTo}, ${privateShHash})`;
+    await spaceDb.client`insert into public.notes (space_id, title, slug, body_markdown) values
+      (${spaceId}, 'Private B Note', ${privateNoteSlug}, 'Secret B body')`;
+    await spaceDb.client`insert into public.project_items (space_id, project_id, document_id) values
+      (${spaceId}, ${projectB}, ${privateDocId})`;
+    await spaceDb.client`insert into public.project_items (space_id, project_id, highlight_id) values
+      (${spaceId}, ${projectB}, ${privateHighlightId})`;
+    await spaceDb.client`insert into private.api_tokens (id, space_id, name, token_hash, scopes) values
+      (${tokenId}, ${spaceId}, ${`B20 Capture PAT ${uniq}`}, ${createHash("sha256").update(tokenId).digest("hex")}, array['capture:read','capture:write'])`;
+    await spaceDb.client`insert into public.agent_grants (id, space_id, api_token_id, label, operations, expires_at) values
+      (${grantId}, ${spaceId}, ${tokenId}, 'B20 Capture Grant', array['capture:read','capture:write'], now() + interval '1 day')`;
+    await spaceDb.client`insert into public.agent_grant_projects (space_id, grant_id, project_id) values
+      (${spaceId}, ${grantId}, ${projectA})`;
+
+    const inserted = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "almetia_agent", grantId },
+      async (tx) => {
+        const insNote = await tx.execute(sql`
+          insert into public.capture_events (space_id, grant_id, provider, idempotency_key, payload_digest, payload, destination_project_id, fallback_to_inbox)
+          values (${spaceId}::uuid, ${grantId}::uuid, 'note', ${`b20-note-${uniq}`}, 'dn1', ${JSON.stringify({ kind: "note", createOnly: true, title: `Agent Note ${uniq}`, bodyMarkdown: "Captured by agent" })}::jsonb, ${projectA}::uuid, false)
+          returning id::text as id
+        `);
+        const noteEventId = String(Array.from(insNote)[0]?.id ?? "");
+
+        const insStandalone = await tx.execute(sql`
+          insert into public.capture_events (space_id, grant_id, provider, idempotency_key, payload_digest, payload, destination_project_id, fallback_to_inbox)
+          values (${spaceId}::uuid, ${grantId}::uuid, 'standalone_highlight', ${`b20-sh-${uniq}`}, 'dsh1', ${JSON.stringify({ kind: "standalone_highlight", text: `Agent quote ${uniq}`, provenance: "verified", attributedTo: "Agent Tester" })}::jsonb, ${projectA}::uuid, false)
+          returning id::text as id
+        `);
+        const standaloneEventId = String(
+          Array.from(insStandalone)[0]?.id ?? "",
+        );
+
+        const insSlug = await tx.execute(sql`
+          insert into public.capture_events (space_id, grant_id, provider, idempotency_key, payload_digest, payload, destination_project_id, fallback_to_inbox)
+          values (${spaceId}::uuid, ${grantId}::uuid, 'note', ${`b20-slug-${uniq}`}, 'ds1', ${JSON.stringify({ kind: "note", createOnly: true, title: "Hijack", slug: privateNoteSlug, bodyMarkdown: "Overwrite attempt" })}::jsonb, ${projectA}::uuid, false)
+          returning id::text as id
+        `);
+        const slugEventId = String(Array.from(insSlug)[0]?.id ?? "");
+
+        const insUrl = await tx.execute(sql`
+          insert into public.capture_events (space_id, grant_id, provider, idempotency_key, payload_digest, payload, destination_project_id, fallback_to_inbox)
+          values (${spaceId}::uuid, ${grantId}::uuid, 'web_clip', ${`b20-url-${uniq}`}, 'du1', ${JSON.stringify({ kind: "web_clip", url: privateUrl, readingStatus: "inbox", fallbackToInbox: false })}::jsonb, ${projectA}::uuid, false)
+          returning id::text as id
+        `);
+        const urlEventId = String(Array.from(insUrl)[0]?.id ?? "");
+
+        const insShHijack = await tx.execute(sql`
+          insert into public.capture_events (space_id, grant_id, provider, idempotency_key, payload_digest, payload, destination_project_id, fallback_to_inbox)
+          values (${spaceId}::uuid, ${grantId}::uuid, 'standalone_highlight', ${`b20-sh-hijack-${uniq}`}, 'dsh2', ${JSON.stringify({ kind: "standalone_highlight", text: privateShText, provenance: "verified", attributedTo: "Private Author" })}::jsonb, ${projectA}::uuid, false)
+          returning id::text as id
+        `);
+        const shHijackEventId = String(Array.from(insShHijack)[0]?.id ?? "");
+        return {
+          noteEventId,
+          standaloneEventId,
+          slugEventId,
+          urlEventId,
+          shHijackEventId,
+        };
+      },
+    );
+
+    const seeded = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        await tx.execute(
+          sql`select id from public.begin_capture_processing(${spaceId}::uuid, ${inserted.noteEventId}::uuid, ${noteClaim}::uuid, 300)`,
+        );
+        await tx.execute(
+          sql`select id from public.begin_capture_processing(${spaceId}::uuid, ${inserted.standaloneEventId}::uuid, ${standaloneClaim}::uuid, 300)`,
+        );
+        await tx.execute(
+          sql`select id from public.begin_capture_processing(${spaceId}::uuid, ${inserted.slugEventId}::uuid, ${slugCollisionClaim}::uuid, 300)`,
+        );
+        await tx.execute(
+          sql`select id from public.begin_capture_processing(${spaceId}::uuid, ${inserted.urlEventId}::uuid, ${urlHijackClaim}::uuid, 300)`,
+        );
+        await tx.execute(
+          sql`select id from public.begin_capture_processing(${spaceId}::uuid, ${inserted.shHijackEventId}::uuid, ${shHijackClaim}::uuid, 300)`,
+        );
+        return inserted;
+      },
+    );
+
+    const noteReplay = await executeCaptureReplay(
+      { spaceId, captureEventId: seeded.noteEventId, claimToken: noteClaim },
+      { spaceDb },
+    );
+    expect(noteReplay.outcome).toBe("completed");
+    if (noteReplay.outcome !== "completed" || !noteReplay.resultNoteId) {
+      throw new Error("Expected note replay resultNoteId");
+    }
+    const noteMemberships = await spaceDb.client<{ project_id: string }[]>`
+      select project_id::text as project_id from public.project_items
+      where space_id = ${spaceId} and note_id = ${noteReplay.resultNoteId} and deleted_at is null
+    `;
+    expect(noteMemberships.map((r) => r.project_id)).toEqual([projectA]);
+    const noteChunks = await spaceDb.client<{ id: string }[]>`
+      select id from public.chunks where space_id = ${spaceId} and note_id = ${noteReplay.resultNoteId} and deleted_at is null
+    `;
+    expect(noteChunks).toHaveLength(1);
+
+    const standaloneReplay = await executeCaptureReplay(
+      {
+        spaceId,
+        captureEventId: seeded.standaloneEventId,
+        claimToken: standaloneClaim,
+      },
+      { spaceDb },
+    );
+    expect(standaloneReplay.outcome).toBe("completed");
+    if (
+      standaloneReplay.outcome !== "completed" ||
+      !standaloneReplay.resultHighlightId
+    ) {
+      throw new Error("Expected standalone highlight replay id");
+    }
+    const shMemberships = await spaceDb.client<{ project_id: string }[]>`
+      select project_id::text as project_id from public.project_items
+      where space_id = ${spaceId} and highlight_id = ${standaloneReplay.resultHighlightId} and deleted_at is null
+    `;
+    expect(shMemberships.map((r) => r.project_id)).toEqual([projectA]);
+    const shChunks = await spaceDb.client<{ id: string }[]>`
+      select id from public.chunks where space_id = ${spaceId} and highlight_id = ${standaloneReplay.resultHighlightId} and deleted_at is null
+    `;
+    expect(shChunks).toHaveLength(1);
+
+    const slugReplay = await executeCaptureReplay(
+      {
+        spaceId,
+        captureEventId: seeded.slugEventId,
+        claimToken: slugCollisionClaim,
+      },
+      { spaceDb },
+    );
+    expect(slugReplay.outcome).toBe("failed");
+    if (slugReplay.outcome === "failed") {
+      expect(slugReplay.errorCode).toBe("slug_conflict");
+    }
+
+    const urlReplay = await executeCaptureReplay(
+      {
+        spaceId,
+        captureEventId: seeded.urlEventId,
+        claimToken: urlHijackClaim,
+      },
+      { spaceDb, webFetchLayer: makeFakeWebFetchLayer("ok") },
+    );
+    expect(urlReplay.outcome).toBe("failed");
+    if (urlReplay.outcome === "failed") {
+      expect(urlReplay.errorCode).toBe("document_outside_grant");
+    }
+
+    const shHijackReplay = await executeCaptureReplay(
+      {
+        spaceId,
+        captureEventId: seeded.shHijackEventId,
+        claimToken: shHijackClaim,
+      },
+      { spaceDb },
+    );
+    expect(shHijackReplay.outcome).toBe("failed");
+    if (shHijackReplay.outcome === "failed") {
+      expect(shHijackReplay.errorCode).toBe("highlight_outside_grant");
+    }
+    const leakedShMemberships = await spaceDb.client<{ project_id: string }[]>`
+      select project_id::text as project_id from public.project_items
+      where space_id = ${spaceId} and highlight_id = ${privateHighlightId} and deleted_at is null
+    `;
+    expect(leakedShMemberships.map((r) => r.project_id)).toEqual([projectB]);
+  });
 });
