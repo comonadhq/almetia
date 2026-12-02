@@ -1,0 +1,45 @@
+{
+  "version": 1,
+  "jobs": {
+    "static": {
+      "maxSeconds": 65,
+      "floorNote": "2-vCPU ubuntu-24.04 hosted runner setup (~18 s node_modules cache restore) plus React Doctor (~9 s)."
+    },
+    "typecheck": {
+      "maxSeconds": 60,
+      "floorNote": "2-vCPU setup (~18 s) plus bun check across 21 workspace packages (~3 to 6 s)."
+    },
+    "select-tests": {
+      "maxSeconds": 35,
+      "floorNote": "Blobless checkout, Bun setup, and 300 ms Bun.Transpiler workspace import graph scan."
+    },
+    "test-unit": {
+      "maxSeconds": 80,
+      "floorNote": "2-vCPU setup (~18 s) plus 55 unit test files (~15 to 23 s)."
+    },
+    "test-db-shard": {
+      "maxSeconds": 140,
+      "floorNote": "Measured floor on default 2-vCPU GitHub runner: ~35 to 48 s Postgres and GoTrue pull/boot, ~18 s setup, ~11 s sharded DB tests, and 4 s pgTAP."
+    },
+    "test": {
+      "maxSeconds": 55,
+      "floorNote": "Shard artifact download and union coverage verification."
+    },
+    "test-ui-shard": {
+      "maxSeconds": 220,
+      "floorNote": "Measured floor on default 2-vCPU GitHub runner: ~45 to 85 s throwaway Supabase (postgres, gotrue, kong) plus Playwright/Next.js prepare, and ~43 to 58 s sharded axe checks."
+    },
+    "test-ui": {
+      "maxSeconds": 55,
+      "floorNote": "Shard artifact download and union coverage verification."
+    },
+    "build": {
+      "maxSeconds": 145,
+      "floorNote": "Warm Turbo cache finishes in ~31 s; cold branch seed builds all 5 apps in ~80 to 115 s on 2 vCPUs."
+    },
+    "proof": {
+      "maxSeconds": 45,
+      "floorNote": "Full-blob checkout plus Java 17 TLC positive and negative ChangeProof verification (~15 to 24 s)."
+    }
+  }
+}
