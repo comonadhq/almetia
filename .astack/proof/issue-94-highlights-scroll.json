@@ -1,0 +1,205 @@
+{
+  "version": 1,
+  "change": "issue-94-highlights-scroll",
+  "base": "66d32d38aa8117a5fa730d69cdddfe764745316a",
+  "scope": [
+    {
+      "path": ".astack/proof/**",
+      "obligation": "I94-SCROLL"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/highlights/page.tsx",
+      "obligation": "I94-CLAMP"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/page.tsx",
+      "obligation": "I94-CLAMP"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/projects/[id]/page.tsx",
+      "obligation": "I94-CLAMP"
+    },
+    {
+      "path": "apps/app/src/components/app-shell.tsx",
+      "obligation": "I94-SCROLL"
+    },
+    {
+      "path": "apps/app/src/components/reader/document-highlights-sidebar.tsx",
+      "obligation": "I94-CLAMP"
+    },
+    {
+      "path": "apps/app/src/components/reader/reader-surface.tsx",
+      "obligation": "I94-CLAMP"
+    },
+    {
+      "path": "apps/app/src/test/highlights-scroll.test.tsx",
+      "obligation": "I94-CLAMP"
+    },
+    {
+      "path": "formal/Issue94HighlightsScroll.cfg",
+      "obligation": "I94-SCROLL"
+    },
+    {
+      "path": "formal/Issue94HighlightsScroll.tla",
+      "obligation": "I94-SCROLL"
+    },
+    {
+      "path": "formal/issue-94-highlights-scroll-contract.md",
+      "obligation": "I94-CLAMP"
+    },
+    {
+      "path": "formal/issue-94-highlights-scroll-links.json",
+      "obligation": "I94-CLAMP"
+    },
+    {
+      "path": "tooling/e2e/ui-smoke-interactions.spec.ts",
+      "obligation": "I94-SCROLL"
+    }
+  ],
+  "domain": {
+    "context": "Almetia",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "apps/app/src/components/app-shell.tsx",
+      "symbol": "AppShell"
+    },
+    "terms": ["Space", "Document", "Highlight", "Project"],
+    "invariants": [
+      {
+        "name": "Clamped Highlight text never bleeds into padded blockquote bottom padding",
+        "modelRef": "NoHighlightBleed"
+      },
+      {
+        "name": "Portal main content uses single native document scroll without redundant overflow-y-auto",
+        "modelRef": "SingleDocumentScroll"
+      },
+      {
+        "name": "Mobile navigation drawer keeps all links and account controls reachable by scroll on short viewports",
+        "modelRef": "DrawerReachableOnShortMobile"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0002-effect-lives-at-the-backend-core-and-never-enters-client-bundles.md",
+        "decision": "D1"
+      }
+    ],
+    "controls": {
+      "matrix": "formal/issue-94-highlights-scroll-links.json",
+      "criteria": ["I94-CLAMP", "I94-SCROLL"]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "pure"
+    },
+    "objects": [
+      {
+        "name": "AppShell",
+        "link": {
+          "path": "apps/app/src/components/app-shell.tsx",
+          "symbol": "AppShell"
+        }
+      },
+      {
+        "name": "TodayPage",
+        "link": {
+          "path": "apps/app/src/app/(portal)/page.tsx",
+          "symbol": "default"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "AppShell",
+        "from": "AppShell",
+        "to": "TodayPage",
+        "link": {
+          "path": "apps/app/src/components/app-shell.tsx",
+          "symbol": "AppShell"
+        },
+        "effects": []
+      }
+    ],
+    "composites": [],
+    "equality": "Exact DOM class structure and real-browser layout geometry across mobile and desktop viewports",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:highlight-clamp-inner"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:app-shell-scroll"
+      }
+    ],
+    "typedWitness": "apps/app/src/test/highlights-scroll.test.tsx"
+  },
+  "abstraction": {
+    "hides": "Inner unpadded line-clamp wrapping, single-container document scrolling with safe-area clearance, sticky desktop sidebar, and scrollable mobile drawer body inside TodayPage and AppShell.",
+    "callersKnow": [
+      "Recent Highlights renders clamped passage text in an unpadded inner <p className=\"line-clamp-3 break-words\"> inside the padded blockquote.",
+      "AppShell <main> leaves overflow visible for single native document scroll with safe-area bottom clearance, while desktop <aside> sticks to top-0 within h-dvh.",
+      "AppShell mobile DrawerContent puts navigation links and account controls inside [data-slot=\"drawer-scroll\"] with min-h-0 flex-1 overflow-y-auto."
+    ],
+    "deletionTest": "Re-applying line-clamp-3 directly to the padded blockquote slices line 4 inside bottom padding, re-adding overflow-y-auto on <main> creates a dual-axis auto scroll wrapper, and removing drawer-scroll clips mobile nav controls on short viewports.",
+    "alternatives": [
+      {
+        "name": "Add max-height pixel calculations on blockquote or keep overflow-y-auto on <main>",
+        "rejectedBecause": "Hardcoded max-height drifts with font scaling and line-height changes, whereas an unpadded inner <p className=\"line-clamp-3\"> delegates exact line height clipping to CSS and removing overflow-y-auto restores native iOS document scroll."
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "apps/app/src/app/(portal)/page.tsx",
+          "symbol": "default"
+        },
+        "modelAction": "RenderLayout"
+      },
+      {
+        "concrete": {
+          "path": "apps/app/src/components/app-shell.tsx",
+          "symbol": "AppShell"
+        },
+        "modelAction": "RenderLayout"
+      }
+    ],
+    "omitted": [
+      "Real pixel glyph clipping, Chromium computed overflow, and mobile drawer scroll geometry are verified by Playwright and visual screenshots."
+    ]
+  },
+  "model": {
+    "module": "formal/Issue94HighlightsScroll.tla",
+    "config": "formal/Issue94HighlightsScroll.cfg",
+    "dependencies": [],
+    "bounds": [
+      "Mobile short and desktop viewports across short and long Highlights."
+    ],
+    "fairness": ["Weak fairness on RenderLayout"],
+    "invariants": [
+      "TypeOK",
+      "NoHighlightBleed",
+      "SingleDocumentScroll",
+      "DrawerReachableOnShortMobile"
+    ],
+    "properties": ["EventuallySettled"]
+  },
+  "negative": {
+    "file": "formal/Issue94HighlightsScroll.tla",
+    "action": "Init",
+    "original": "  /\\ clampOnPaddedOuter = FALSE",
+    "replacement": "  /\\ clampOnPaddedOuter = TRUE",
+    "defect": "Putting line-clamp on the padded outer blockquote makes line 4 bleed into bottom padding on long Highlights.",
+    "expect": {
+      "kind": "invariant",
+      "name": "NoHighlightBleed"
+    }
+  },
+  "limits": [
+    "Finite model checks layout invariants across mobile short and desktop viewports.",
+    "Actual CSS box geometry, line rects, and mobile drawer scroll behavior are verified in Chromium Playwright and unit tests."
+  ]
+}

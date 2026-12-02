@@ -245,35 +245,38 @@ export function AppShell({
               <MenuIcon className="size-4" aria-hidden="true" />
             </DrawerTrigger>
             <DrawerBackdrop />
-            <DrawerContent className="justify-between">
-              <div className="flex flex-col gap-4">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2">
-                    <AlmetiaMark className="size-6 text-foreground" />
-                    <DrawerTitle>Almetia</DrawerTitle>
-                  </div>
-                  <DrawerClose
-                    variant="ghost"
-                    size="icon"
-                    aria-label="Close navigation"
-                  >
-                    <X className="size-4" aria-hidden="true" />
-                  </DrawerClose>
+            <DrawerContent className="overflow-hidden">
+              <div className="flex shrink-0 items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <AlmetiaMark className="size-6 text-foreground" />
+                  <DrawerTitle>Almetia</DrawerTitle>
                 </div>
-                <DrawerDescription className="sr-only">
-                  Portal navigation and theme controls.
-                </DrawerDescription>
+                <DrawerClose
+                  variant="ghost"
+                  size="icon"
+                  aria-label="Close navigation"
+                >
+                  <X className="size-4" aria-hidden="true" />
+                </DrawerClose>
+              </div>
+              <DrawerDescription className="sr-only">
+                Portal navigation and theme controls.
+              </DrawerDescription>
+              <div
+                data-slot="drawer-scroll"
+                className="flex min-h-0 flex-1 flex-col justify-between overflow-y-auto overscroll-contain"
+              >
                 <NavList
                   pathname={pathname}
                   ariaLabel="Mobile navigation"
                   onNavigate={() => setDrawerOpen(false)}
                 />
+                <AccountPanel
+                  userEmail={userEmail}
+                  signingOut={signingOut}
+                  onSignOut={() => void handleSignOut()}
+                />
               </div>
-              <AccountPanel
-                userEmail={userEmail}
-                signingOut={signingOut}
-                onSignOut={() => void handleSignOut()}
-              />
             </DrawerContent>
           </Drawer>
 
@@ -298,7 +301,7 @@ export function AppShell({
         </Button>
       </header>
 
-      <aside className="hidden w-64 shrink-0 flex-col border-r border-gray-alpha-100 bg-background-subtle px-4 py-5 md:flex">
+      <aside className="hidden w-64 shrink-0 flex-col border-r border-gray-alpha-100 bg-background-subtle px-4 py-5 md:sticky md:top-0 md:flex md:h-dvh md:overflow-y-auto">
         <Link
           href="/"
           className="flex items-center gap-2.5 rounded-material-base px-2 py-1.5 text-foreground transition-colors hover:bg-muted"
@@ -343,7 +346,7 @@ export function AppShell({
         />
       </aside>
 
-      <main className="min-w-0 flex-1 overflow-y-auto px-4 py-6 sm:px-6 md:px-10 md:py-8">
+      <main className="min-w-0 flex-1 px-4 pt-6 pb-[calc(2rem+env(safe-area-inset-bottom))] sm:px-6 md:px-10 md:py-8">
         <div className="mx-auto max-w-5xl">{children}</div>
       </main>
 

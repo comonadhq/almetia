@@ -264,7 +264,7 @@ export function DocumentHighlightsSidebar({
                     </Button>
                   ) : null}
                 </div>
-                <blockquote className="rounded-material-small bg-highlight px-3 py-2 text-sm text-highlight-foreground">
+                <blockquote className="rounded-material-small bg-highlight px-3 py-2 text-sm break-words text-highlight-foreground">
                   {hl.text}
                 </blockquote>
                 {hl.note ? (

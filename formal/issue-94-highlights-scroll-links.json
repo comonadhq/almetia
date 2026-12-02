@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "specs": ["formal/issue-94-highlights-scroll-contract.md"],
+  "tests": [
+    "apps/app/src/test/highlights-scroll.test.tsx",
+    "tooling/e2e/ui-smoke-interactions.spec.ts"
+  ],
+  "links": [
+    {
+      "criterion": "I94-CLAMP",
+      "controls": ["highlight-clamp-inner"]
+    },
+    {
+      "criterion": "I94-SCROLL",
+      "controls": ["app-shell-scroll"]
+    }
+  ],
+  "exemptions": []
+}

@@ -394,7 +394,7 @@ export function ReaderSurface({
                   <p className="text-xs font-medium text-muted-foreground">
                     Selected passage
                   </p>
-                  <blockquote className="mt-1 rounded-material-small bg-highlight px-3 py-2 text-sm text-highlight-foreground">
+                  <blockquote className="mt-1 rounded-material-small bg-highlight px-3 py-2 text-sm break-words text-highlight-foreground">
                     {pendingAnchor.exact}
                   </blockquote>
                 </div>
