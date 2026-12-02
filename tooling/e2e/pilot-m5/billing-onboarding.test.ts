@@ -735,6 +735,7 @@ describe("B18/S1 pilot billing, entitlement gate, weekly loop, and backup drill 
     expect(summary.dumpBytes).toBeGreaterThan(0);
     expect(summary.verifiedTables.length).toBe(17);
     expect(summary.forcedRlsTablesChecked).toBe(14);
+    expect(summary.authenticatedAccessVerified).toBe(true);
     for (const table of summary.verifiedTables) {
       expect(table.rowCount).toBeGreaterThan(0);
       expect(table.sha256).toHaveLength(64);

@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import postgres from "postgres";
@@ -51,6 +51,7 @@ export interface BackupDrillSummary {
     readonly sha256: string;
   }[];
   readonly forcedRlsTablesChecked: number;
+  readonly authenticatedAccessVerified: boolean;
 }
 
 function withDatabaseName(baseUrl: string, databaseName: string): string {
@@ -121,6 +122,19 @@ interface DumpRunner {
   readonly restore: (dbUrl: string, inFile: string) => void;
 }
 
+function filterSupabaseInternalDefaultAcls(tocList: string): string {
+  return tocList
+    .split(/\r?\n/)
+    .filter(
+      (line) =>
+        !(
+          line.includes(" DEFAULT ACL ") &&
+          /\bsupabase_(?:admin|auth_admin|storage_admin)\s*$/.test(line)
+        ),
+    )
+    .join("\n");
+}
+
 function createDumpRunner(
   serverMajorVersion: number,
   port: string,
@@ -145,7 +159,6 @@ function createDumpRunner(
             "--schema=public",
             "--schema=private",
             "--no-owner",
-            "--no-privileges",
             `--file=${outFile}`,
             dbUrl,
           ],
@@ -162,7 +175,6 @@ function createDumpRunner(
             "--schema=public",
             "--schema=private",
             "--no-owner",
-            "--no-privileges",
             `--file=${outFile}`,
             dbUrl,
           ],
@@ -170,12 +182,22 @@ function createDumpRunner(
         );
       },
       restore(dbUrl, inFile) {
+        const toc = runCommandOrThrow(
+          ["pg_restore", "--list", inFile],
+          "pg_restore --list",
+        );
+        const tocPath = `${inFile}.toc`;
+        writeFileSync(
+          tocPath,
+          `${filterSupabaseInternalDefaultAcls(toc.stdout)}\n`,
+          "utf8",
+        );
         runCommandOrThrow(
           [
             "pg_restore",
             "--no-owner",
-            "--no-privileges",
             "--exit-on-error",
+            `--use-list=${tocPath}`,
             `--dbname=${dbUrl}`,
             inFile,
           ],
@@ -215,7 +237,6 @@ function createDumpRunner(
           "--schema=public",
           "--schema=private",
           "--no-owner",
-          "--no-privileges",
           `--file=${containerPath}`,
           toContainerDbUrl(dbUrl),
         ],
@@ -241,7 +262,6 @@ function createDumpRunner(
           "--schema=public",
           "--schema=private",
           "--no-owner",
-          "--no-privileges",
           `--file=${containerPath}`,
           toContainerDbUrl(dbUrl),
         ],
@@ -255,11 +275,26 @@ function createDumpRunner(
     },
     restore(dbUrl, inFile) {
       const containerPath = `/tmp/almetia-restore-${randomBytes(4).toString("hex")}.dump`;
+      const containerTocPath = `${containerPath}.toc`;
+      const hostTocPath = `${inFile}.toc`;
       runCommandOrThrow(
         ["docker", "cp", inFile, `${container}:${containerPath}`],
         "docker cp into container",
       );
       try {
+        const toc = runCommandOrThrow(
+          ["docker", "exec", container, "pg_restore", "--list", containerPath],
+          "docker pg_restore --list",
+        );
+        writeFileSync(
+          hostTocPath,
+          `${filterSupabaseInternalDefaultAcls(toc.stdout)}\n`,
+          "utf8",
+        );
+        runCommandOrThrow(
+          ["docker", "cp", hostTocPath, `${container}:${containerTocPath}`],
+          "docker cp toc into container",
+        );
         runCommandOrThrow(
           [
             "docker",
@@ -267,15 +302,23 @@ function createDumpRunner(
             container,
             "pg_restore",
             "--no-owner",
-            "--no-privileges",
             "--exit-on-error",
+            `--use-list=${containerTocPath}`,
             `--dbname=${toContainerDbUrl(dbUrl)}`,
             containerPath,
           ],
           "docker pg_restore",
         );
       } finally {
-        Bun.spawnSync(["docker", "exec", container, "rm", "-f", containerPath]);
+        Bun.spawnSync([
+          "docker",
+          "exec",
+          container,
+          "rm",
+          "-f",
+          containerPath,
+          containerTocPath,
+        ]);
       }
     },
   };
@@ -305,7 +348,13 @@ async function installExtensionsFromBase(
   }
 }
 
-async function seedDrillSpace(sql: postgres.Sql): Promise<void> {
+interface SeededDrillIds {
+  readonly userId: string;
+  readonly spaceId: string;
+  readonly docId: string;
+}
+
+async function seedDrillSpace(sql: postgres.Sql): Promise<SeededDrillIds> {
   const userId = randomUUID();
   const sourceId = randomUUID();
   const projectId = randomUUID();
@@ -447,6 +496,104 @@ async function seedDrillSpace(sql: postgres.Sql): Promise<void> {
     insert into private.stripe_webhook_events (event_id, event_type, space_id, stripe_created_at, outcome)
     values ('evt_drill_001', 'checkout.session.completed', ${spaceId}, now(), 'applied')
   `;
+
+  return { userId, spaceId, docId };
+}
+
+async function runAsAuthenticated(
+  sql: postgres.Sql,
+  userId: string,
+  fn: (tx: postgres.TransactionSql) => Promise<void>,
+): Promise<void> {
+  await sql.begin(async (tx) => {
+    const claims = JSON.stringify({
+      sub: userId,
+      role: "authenticated",
+    });
+    await tx.unsafe("set local role authenticated");
+    await tx`select set_config('request.jwt.claims', ${claims}, true)`;
+    await tx`select set_config('request.jwt.claim.sub', ${userId}, true)`;
+    await tx`select set_config('request.jwt.claim.role', 'authenticated', true)`;
+    await fn(tx);
+  });
+}
+
+async function expectPermissionDenied(
+  action: () => Promise<unknown>,
+  label: string,
+): Promise<void> {
+  try {
+    await action();
+  } catch (error) {
+    const code =
+      typeof error === "object" && error !== null && "code" in error
+        ? String(error.code)
+        : "";
+    if (code === "42501") {
+      return;
+    }
+    throw error;
+  }
+  throw new Error(`Expected 42501 permission denied for ${label}`);
+}
+
+async function verifyAuthenticatedApplicationAccess(
+  restoredSql: postgres.Sql,
+  seeded: SeededDrillIds,
+): Promise<void> {
+  await runAsAuthenticated(restoredSql, seeded.userId, async (tx) => {
+    const ownSpaces = await tx<{ id: string }[]>`
+      select id from public.spaces where id = ${seeded.spaceId}
+    `;
+    if (ownSpaces.length !== 1) {
+      throw new Error(
+        `Authenticated role could not read its restored Space (${String(ownSpaces.length)} rows)`,
+      );
+    }
+
+    const updatedDocs = await tx<{ id: string }[]>`
+      update public.documents
+      set reading_progress = 0.9
+      where id = ${seeded.docId}
+      returning id
+    `;
+    if (updatedDocs.length !== 1) {
+      throw new Error(
+        "Authenticated role could not update its restored Document (checking public + util grants)",
+      );
+    }
+  });
+
+  await expectPermissionDenied(
+    () =>
+      runAsAuthenticated(restoredSql, seeded.userId, async (tx) => {
+        await tx`
+          update public.spaces
+          set plan = 'comp'
+          where id = ${seeded.spaceId}
+        `;
+      }),
+    "authenticated update of public.spaces.plan after restore",
+  );
+
+  await expectPermissionDenied(
+    () =>
+      runAsAuthenticated(restoredSql, seeded.userId, async (tx) => {
+        await tx`select event_id from private.stripe_webhook_events limit 1`;
+      }),
+    "authenticated read of private.stripe_webhook_events after restore",
+  );
+
+  await runAsAuthenticated(restoredSql, randomUUID(), async (tx) => {
+    const leakedSpaces = await tx<{ id: string }[]>`
+      select id from public.spaces
+    `;
+    if (leakedSpaces.length !== 0) {
+      throw new Error(
+        `RLS failure after restore: foreign user saw ${String(leakedSpaces.length)} Spaces`,
+      );
+    }
+  });
 }
 
 async function digestTable(
@@ -516,7 +663,7 @@ export async function runBackupRestoreDrill(
       runner.dumpSchema(baseDatabaseUrl, schemaDumpPath);
       runner.restore(sourceUrl, schemaDumpPath);
 
-      await seedDrillSpace(sourceSql);
+      const seeded = await seedDrillSpace(sourceSql);
 
       runner.dumpFull(sourceUrl, fullDumpPath);
       const dumpBytes = Bun.file(fullDumpPath).size;
@@ -594,12 +741,15 @@ export async function runBackupRestoreDrill(
         }
       }
 
+      await verifyAuthenticatedApplicationAccess(restoredSql, seeded);
+
       return {
         sourceDatabase: sourceDbName,
         restoredDatabase: restoredDbName,
         dumpBytes,
         verifiedTables,
         forcedRlsTablesChecked: rlsRows.length,
+        authenticatedAccessVerified: true,
       };
     } finally {
       await sourceSql.end({ timeout: 5 });
@@ -621,6 +771,6 @@ export async function runBackupRestoreDrill(
 if (import.meta.main) {
   const summary = await runBackupRestoreDrill();
   console.log(
-    `backup-restore-drill PASS: verified ${String(summary.verifiedTables.length)} tables (${String(summary.dumpBytes)} byte custom dump) and ${String(summary.forcedRlsTablesChecked)} FORCE RLS tables.`,
+    `backup-restore-drill PASS: verified ${String(summary.verifiedTables.length)} tables (${String(summary.dumpBytes)} byte custom dump), ${String(summary.forcedRlsTablesChecked)} FORCE RLS tables, and authenticated role ACLs.`,
   );
 }
