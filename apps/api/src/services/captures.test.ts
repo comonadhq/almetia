@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { createHash, randomUUID } from "node:crypto";
 import {
   bootSpaceDb,
   captureEvents,
@@ -10,6 +11,7 @@ import {
   withSpaceTransaction,
 } from "@almetia/db";
 import { createInMemoryJobTransport, type JobTransport } from "@almetia/jobs";
+import { AgentGrantIdSchema } from "@almetia/schemas";
 import { eq, sql } from "drizzle-orm";
 import {
   attachDocumentToProject,
@@ -18,6 +20,7 @@ import {
   listCaptureEvents,
   recordCaptureEvent,
   retryCaptureEvent,
+  submitAgentCapture,
   transitionCaptureEvent,
 } from "./captures";
 
@@ -418,5 +421,69 @@ describe("Capture Events service", () => {
       expect("id" in selectedFields).toBe(true);
       expect("state" in selectedFields).toBe(true);
     }
+  });
+
+  test("reclaims failed agent captures on resubmission after a transient dispatch failure", async () => {
+    const uniq = randomUUID();
+    const tokenId = randomUUID();
+    const grantId = AgentGrantIdSchema.parse(randomUUID());
+    await spaceDb.client`insert into private.api_tokens (id, space_id, name, token_hash, scopes) values
+      (${tokenId}, ${spaceId}, ${`Agent Retry PAT ${uniq}`}, ${createHash("sha256").update(tokenId).digest("hex")}, array['capture:read','capture:write'])`;
+    await spaceDb.client`insert into public.agent_grants (id, space_id, api_token_id, label, operations, expires_at) values
+      (${grantId}, ${spaceId}, ${tokenId}, 'Agent Retry Grant', array['capture:read','capture:write'], now() + interval '1 day')`;
+    await spaceDb.client`insert into public.agent_grant_projects (space_id, grant_id, project_id) values
+      (${spaceId}, ${grantId}, ${activeProjectId})`;
+
+    const failingTransport: JobTransport = {
+      trigger: async () => {
+        throw new Error("Trigger 503 unavailable");
+      },
+    };
+    const payload = {
+      kind: "note",
+      createOnly: true,
+      title: `Transient Agent Note ${uniq}`,
+      bodyMarkdown: "Retry me once transport recovers.",
+    };
+
+    const first = await submitAgentCapture(
+      spaceDb,
+      failingTransport,
+      { userId: USER_A, spaceId, grantId },
+      {
+        provider: "note",
+        destinationProjectId: activeProjectId,
+        payload,
+      },
+    );
+    expect(first.kind).toBe("queued");
+    if (first.kind !== "queued") {
+      throw new Error("Expected initial queued outcome");
+    }
+    expect(first.jobQueued).toBe(false);
+    expect(first.event.state).toBe("failed");
+    expect(first.event.errorCode).toBe("dispatch_failed");
+
+    const healthyTransport = createInMemoryJobTransport();
+    const retried = await submitAgentCapture(
+      spaceDb,
+      healthyTransport,
+      { userId: USER_A, spaceId, grantId },
+      {
+        provider: "note",
+        destinationProjectId: activeProjectId,
+        payload,
+      },
+    );
+    expect(retried.kind).toBe("queued");
+    if (retried.kind !== "queued") {
+      throw new Error("Expected retried queued outcome");
+    }
+    expect(retried.jobQueued).toBe(true);
+    expect(retried.deduplicated).toBe(true);
+    expect(retried.event.id).toBe(first.event.id);
+    expect(retried.event.state).toBe("processing");
+    expect(healthyTransport.runs).toHaveLength(1);
+    expect(healthyTransport.runs[0]?.taskId).toBe("capture.replay");
   });
 });

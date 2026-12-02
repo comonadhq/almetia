@@ -1515,6 +1515,11 @@ export async function submitAgentCapture(
         readonly row: SqlCaptureRow;
         readonly insertedFresh: boolean;
       }
+    | {
+        readonly kind: "reclaim_failed";
+        readonly row: SqlCaptureRow;
+        readonly insertedFresh: false;
+      }
     | { readonly kind: "existing"; readonly event: CaptureEventDetail }
     | { readonly kind: "payload_conflict"; readonly message: string }
     | { readonly kind: "forbidden"; readonly message: string };
@@ -1586,6 +1591,13 @@ export async function submitAgentCapture(
               "Idempotency key was already used with a different capture payload",
           };
         }
+        if (existing.state === "failed") {
+          return {
+            kind: "reclaim_failed" as const,
+            row: existing,
+            insertedFresh: false as const,
+          };
+        }
         const leaseExpired =
           existing.state === "processing" &&
           existing.lease_expires_at !== null &&
@@ -1621,32 +1633,67 @@ export async function submitAgentCapture(
     userId: actor.userId,
     spaceId: actor.spaceId,
   };
-  const claimed = await withSpaceTransaction(
-    spaceDb,
-    sessionClaimsForPrincipal(ownerActor),
-    async (tx) => {
-      const rawClaimed = await tx.execute(sql`
-        select ${SQL_CAPTURE_COLUMNS}
-        from public.begin_capture_processing(
-          ${actor.spaceId}::uuid,
-          ${agentStep.row.id}::uuid,
-          ${claimToken}::uuid,
-          ${leaseSeconds}::integer
-        )
-      `);
-      const claimedRow = z
-        .array(SqlCaptureRowSchema)
-        .parse(Array.from(rawClaimed))[0];
-      if (claimedRow !== undefined) {
-        return { kind: "claimed" as const, event: sqlRowToDetail(claimedRow) };
+  let claimed:
+    | {
+        readonly kind: "claimed";
+        readonly event: CaptureEventDetail;
+        readonly claimToken: string;
       }
-      const latest = await getCaptureEvent(tx, actor.spaceId, agentStep.row.id);
-      return {
-        kind: "existing" as const,
-        event: latest ?? sqlRowToDetail(agentStep.row),
-      };
-    },
-  );
+    | { readonly kind: "existing"; readonly event: CaptureEventDetail };
+  if (agentStep.kind === "reclaim_failed") {
+    const reclaimed = await reclaimFailedCaptureEvent(
+      spaceDb,
+      ownerActor,
+      agentStep.row.id,
+      { leaseSeconds, claimToken },
+    );
+    claimed =
+      reclaimed.kind === "claimed"
+        ? {
+            kind: "claimed",
+            event: reclaimed.event,
+            claimToken: reclaimed.claimToken,
+          }
+        : {
+            kind: "existing",
+            event: reclaimed.event ?? sqlRowToDetail(agentStep.row),
+          };
+  } else {
+    claimed = await withSpaceTransaction(
+      spaceDb,
+      sessionClaimsForPrincipal(ownerActor),
+      async (tx) => {
+        const rawClaimed = await tx.execute(sql`
+          select ${SQL_CAPTURE_COLUMNS}
+          from public.begin_capture_processing(
+            ${actor.spaceId}::uuid,
+            ${agentStep.row.id}::uuid,
+            ${claimToken}::uuid,
+            ${leaseSeconds}::integer
+          )
+        `);
+        const claimedRow = z
+          .array(SqlCaptureRowSchema)
+          .parse(Array.from(rawClaimed))[0];
+        if (claimedRow !== undefined) {
+          return {
+            kind: "claimed" as const,
+            event: sqlRowToDetail(claimedRow),
+            claimToken,
+          };
+        }
+        const latest = await getCaptureEvent(
+          tx,
+          actor.spaceId,
+          agentStep.row.id,
+        );
+        return {
+          kind: "existing" as const,
+          event: latest ?? sqlRowToDetail(agentStep.row),
+        };
+      },
+    );
+  }
 
   if (claimed.kind === "existing") {
     return { kind: "existing", event: claimed.event };
@@ -1659,9 +1706,9 @@ export async function submitAgentCapture(
       {
         spaceId: actor.spaceId,
         captureEventId: claimed.event.id,
-        claimToken,
+        claimToken: claimed.claimToken,
       },
-      { retryNonce: claimToken },
+      { retryNonce: claimed.claimToken },
     ),
   );
 
@@ -1677,7 +1724,7 @@ export async function submitAgentCapture(
   const reverted = await transitionCaptureEvent(spaceDb, ownerActor, {
     kind: "fail",
     eventId: claimed.event.id,
-    claimToken,
+    claimToken: claimed.claimToken,
     errorCode: "dispatch_failed",
     errorMessage: dispatched.message,
     resolvedToInbox: false,
