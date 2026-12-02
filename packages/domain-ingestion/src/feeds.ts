@@ -1141,21 +1141,13 @@ export async function pollFeedSourceCore(
       : MAX_POLL_ENTRIES_PER_RUN);
 
   const selectedEntries: ParsedFeedEntry[] = [];
-  let skippedFromBackfill = 0;
-  let hasOverflow = false;
 
   if (isInitialPoll) {
     const orderedInitialEntries = sortInitialBackfillEntries(
       parsedFeed.entries,
     );
-    for (let i = 0; i < orderedInitialEntries.length; i += 1) {
-      const entry = orderedInitialEntries[i];
-      if (entry === undefined) continue;
-      if (selectedEntries.length < effectiveLimit) {
-        selectedEntries.push(entry);
-      } else {
-        skippedDigestSet.add(computeFeedEntryExclusionHex(entry.entryKey));
-      }
+    for (const entry of orderedInitialEntries.slice(0, effectiveLimit)) {
+      selectedEntries.push(entry);
     }
   } else {
     const nonSkippedEntries: ParsedFeedEntry[] = [];
@@ -1164,7 +1156,6 @@ export async function pollFeedSourceCore(
         skippedDigestSet.has(computeFeedEntryExclusionHex(entry.entryKey)) ||
         legacySkippedHashesSet.has(computeFeedEntryShortHash(entry.entryKey))
       ) {
-        skippedFromBackfill += 1;
         continue;
       }
       nonSkippedEntries.push(entry);
@@ -1213,13 +1204,11 @@ export async function pollFeedSourceCore(
         entry.entryKey,
       );
       if (existingCapturedKeys.has(key)) {
-        skippedFromBackfill += 1;
         continue;
       }
       unseenEntries.push(entry);
     }
 
-    hasOverflow = unseenEntries.length > effectiveLimit;
     for (const entry of unseenEntries.slice(0, effectiveLimit)) {
       selectedEntries.push(entry);
     }
@@ -1274,7 +1263,7 @@ export async function pollFeedSourceCore(
     { userId: input.ownerId, role: "authenticated" },
     async (tx) => {
       const liveSourceRows = await tx
-        .select({ cursor: sources.cursor })
+        .select({ cursor: sources.cursor, lastSyncedAt: sources.lastSyncedAt })
         .from(sources)
         .where(
           and(
@@ -1290,6 +1279,100 @@ export async function pollFeedSourceCore(
         return { kind: "not_found" as const };
       }
       const liveCursor = parseFeedCursor(liveSource.cursor);
+      const liveIsInitialPoll =
+        liveCursor.backfillCompleted !== true &&
+        (liveCursor.initialBackfillLimit != null ||
+          liveSource.lastSyncedAt === null);
+      const liveSkippedDigestSet = decodeSkippedEntryBlob(
+        liveCursor.skippedEntryHashesBlob,
+      );
+      const liveLegacySkippedSet = new Set(liveCursor.skippedEntryHashes ?? []);
+
+      const liveSelectedEntries: ParsedFeedEntry[] = [];
+      let liveSkippedCount = 0;
+      let liveHasOverflow = false;
+
+      if (liveIsInitialPoll) {
+        const liveInitialLimit =
+          input.maxEntries ??
+          liveCursor.initialBackfillLimit ??
+          MAX_POLL_ENTRIES_PER_RUN;
+        const orderedInitial = sortInitialBackfillEntries(parsedFeed.entries);
+        for (const entry of orderedInitial) {
+          if (liveSelectedEntries.length < liveInitialLimit) {
+            liveSelectedEntries.push(entry);
+          } else {
+            liveSkippedDigestSet.add(
+              computeFeedEntryExclusionHex(entry.entryKey),
+            );
+          }
+        }
+      } else {
+        const liveRegularLimit = input.maxEntries ?? MAX_POLL_ENTRIES_PER_RUN;
+        const nonSkipped: ParsedFeedEntry[] = [];
+        for (const entry of parsedFeed.entries) {
+          if (
+            liveSkippedDigestSet.has(
+              computeFeedEntryExclusionHex(entry.entryKey),
+            ) ||
+            liveLegacySkippedSet.has(computeFeedEntryShortHash(entry.entryKey))
+          ) {
+            liveSkippedCount += 1;
+            continue;
+          }
+          nonSkipped.push(entry);
+        }
+
+        const liveCapturedKeys = new Set<string>();
+        if (nonSkipped.length > 0) {
+          const keysToCheck = nonSkipped.map((entry) =>
+            computeFeedEntryIdempotencyKey(input.sourceId, entry.entryKey),
+          );
+          const existingRows = await tx
+            .select({
+              idempotencyKey: captureEvents.idempotencyKey,
+              state: captureEvents.state,
+              leaseExpiresAt: captureEvents.leaseExpiresAt,
+            })
+            .from(captureEvents)
+            .where(
+              and(
+                eq(captureEvents.spaceId, input.spaceId),
+                eq(captureEvents.provider, "rss"),
+                inArray(captureEvents.idempotencyKey, keysToCheck),
+              ),
+            );
+          const checkNowMs = Date.now();
+          for (const row of existingRows) {
+            const leaseExpired =
+              row.state === "processing" &&
+              row.leaseExpiresAt !== null &&
+              row.leaseExpiresAt.getTime() < checkNowMs;
+            if (row.state !== "received" && !leaseExpired) {
+              liveCapturedKeys.add(row.idempotencyKey);
+            }
+          }
+        }
+
+        const unseen: ParsedFeedEntry[] = [];
+        for (const entry of nonSkipped) {
+          const key = computeFeedEntryIdempotencyKey(
+            input.sourceId,
+            entry.entryKey,
+          );
+          if (liveCapturedKeys.has(key)) {
+            liveSkippedCount += 1;
+            continue;
+          }
+          unseen.push(entry);
+        }
+
+        liveHasOverflow = unseen.length > liveRegularLimit;
+        for (const entry of unseen.slice(0, liveRegularLimit)) {
+          liveSelectedEntries.push(entry);
+        }
+      }
+
       const defaultProjectId = liveCursor.defaultProjectId ?? null;
 
       let activeProjectId: string | null = null;
@@ -1314,10 +1397,10 @@ export async function pollFeedSourceCore(
       }
 
       let entriesIngested = 0;
-      let entriesDuplicate = skippedFromBackfill;
+      let entriesDuplicate = liveSkippedCount;
       const documentIdsToCache: string[] = [];
 
-      for (const entry of selectedEntries) {
+      for (const entry of liveSelectedEntries) {
         const result = await ingestFeedEntryWithCaptureInTx(tx, {
           spaceId: input.spaceId,
           sourceId: input.sourceId,
@@ -1348,8 +1431,8 @@ export async function pollFeedSourceCore(
       ).slice(0, MAX_PENDING_CACHE_IDS);
 
       const safeMeta = sanitizeFeedRemoteMetadata({
-        etag: hasOverflow ? (liveCursor.etag ?? null) : nextEtag,
-        lastModified: hasOverflow
+        etag: liveHasOverflow ? (liveCursor.etag ?? null) : nextEtag,
+        lastModified: liveHasOverflow
           ? (liveCursor.lastModified ?? null)
           : nextLastModified,
         siteUrl: parsedFeed.siteUrl ?? liveCursor.siteUrl ?? null,
@@ -1363,7 +1446,12 @@ export async function pollFeedSourceCore(
         lastPolledAt: nowIso,
         lastError: null,
         failureCount: 0,
-        skippedEntryHashesBlob: encodeSkippedEntryBlob(skippedDigestSet),
+        ...(liveIsInitialPoll
+          ? {
+              skippedEntryHashesBlob:
+                encodeSkippedEntryBlob(liveSkippedDigestSet),
+            }
+          : {}),
         pendingCacheDocumentIds: mergedPendingCacheIds,
       };
 

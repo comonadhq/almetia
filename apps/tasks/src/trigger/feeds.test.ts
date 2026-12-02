@@ -749,6 +749,134 @@ describe("B23 Trigger.dev feed polling and rss/opml capture replay", () => {
     expect(afterSource?.cursor.defaultProjectId).toBe(proj.id);
   });
 
+  test("rechecks initialization against the locked live cursor during overlapping initial polls", async () => {
+    const [overlapSource] = await spaceDb.db
+      .insert(sources)
+      .values({
+        spaceId: activeSpaceId,
+        kind: "rss",
+        name: "Overlapping Init Feed",
+        externalId: "https://overlap-init.example.com/rss.xml",
+        cursor: { initialBackfillLimit: 5 },
+      })
+      .returning({ id: sources.id });
+    if (overlapSource === undefined) throw new Error("Expected overlapSource");
+
+    const buildRangeRss = (from: number, to: number) => {
+      const items: string[] = [];
+      for (let num = from; num >= to; num -= 1) {
+        const day = String(num).padStart(2, "0");
+        items.push(`<item>
+          <title>Overlap Post ${num}</title>
+          <link>https://overlap-init.example.com/posts/${num}</link>
+          <guid>overlap-post-${num}</guid>
+          <pubDate>${new Date(`2026-11-${day}T12:00:00Z`).toUTCString()}</pubDate>
+          <description>Summary ${num}</description>
+        </item>`);
+      }
+      return `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>Overlapping Init Feed</title>
+    <link>https://overlap-init.example.com/</link>
+    ${items.join("\n")}
+  </channel>
+</rss>`;
+    };
+
+    let notifyPollBFetchStarted: (() => void) | undefined;
+    const pollBFetchStarted = new Promise<void>((resolve) => {
+      notifyPollBFetchStarted = resolve;
+    });
+    let releasePollBFetch: (() => void) | undefined;
+    const pollBFetchCanFinish = new Promise<void>((resolve) => {
+      releasePollBFetch = resolve;
+    });
+
+    const transport = createInMemoryJobTransport();
+
+    const pollBPromise = executePollFeedSource(
+      { spaceId: activeSpaceId, sourceId: overlapSource.id },
+      {
+        spaceDb,
+        jobTransport: transport,
+        aiLayer: FakeAiLayer,
+        feedFetcher: async (url: string): Promise<GuardedResourceResult> => {
+          notifyPollBFetchStarted?.();
+          await pollBFetchCanFinish;
+          return {
+            status: "ok",
+            statusCode: 200,
+            finalUrl: url,
+            contentType: "application/rss+xml",
+            etag: null,
+            lastModified: null,
+            body: buildRangeRss(8, 1),
+          };
+        },
+      },
+    );
+
+    await pollBFetchStarted;
+
+    const pollA = await executePollFeedSource(
+      { spaceId: activeSpaceId, sourceId: overlapSource.id },
+      {
+        spaceDb,
+        jobTransport: transport,
+        aiLayer: FakeAiLayer,
+        feedFetcher: async (url: string): Promise<GuardedResourceResult> => ({
+          status: "ok",
+          statusCode: 200,
+          finalUrl: url,
+          contentType: "application/rss+xml",
+          etag: null,
+          lastModified: null,
+          body: buildRangeRss(10, 1),
+        }),
+      },
+    );
+    expect(pollA.status).toBe("ok");
+    expect(pollA.entriesIngested).toBe(5);
+
+    releasePollBFetch?.();
+    const pollB = await pollBPromise;
+    expect(pollB.status).toBe("ok");
+    expect(pollB.entriesIngested).toBe(0);
+
+    const ingestedDocs = await spaceDb.db
+      .select({ title: documents.title })
+      .from(documents)
+      .where(
+        and(
+          eq(documents.spaceId, activeSpaceId),
+          eq(documents.sourceId, overlapSource.id),
+        ),
+      );
+    expect(ingestedDocs).toHaveLength(5);
+
+    const pollC = await executePollFeedSource(
+      { spaceId: activeSpaceId, sourceId: overlapSource.id },
+      {
+        spaceDb,
+        jobTransport: transport,
+        aiLayer: FakeAiLayer,
+        feedFetcher: async (url: string): Promise<GuardedResourceResult> => ({
+          status: "ok",
+          statusCode: 200,
+          finalUrl: url,
+          contentType: "application/rss+xml",
+          etag: null,
+          lastModified: null,
+          body: buildRangeRss(10, 1),
+        }),
+      },
+    );
+    expect(pollC.status).toBe("ok");
+    expect(pollC.entriesIngested).toBe(0);
+    expect(pollC.entriesDuplicate).toBe(10);
+  });
+
   test("replays rss and opml Capture Events cleanly", async () => {
     const [rssSource] = await spaceDb.db
       .insert(sources)
