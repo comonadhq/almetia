@@ -658,6 +658,51 @@ describe("B19 Agent Grant lifecycle", () => {
           .enrolments.map((row) => row.highlightId),
       ).toContain(inheritedHighlightId);
 
+      const recallOnlyProjectReviewRes = await rest(
+        `/review/daily?projectId=${ids.projectA}`,
+        recallPat,
+      );
+      expect(recallOnlyProjectReviewRes.status).toBe(200);
+      const recallOnlyProjectReview = dailySchema.parse(
+        await recallOnlyProjectReviewRes.json(),
+      );
+      expect(
+        recallOnlyProjectReview.recall.some(
+          (item) =>
+            item.cardId === inheritedCardId &&
+            item.subject.kind === "highlight" &&
+            item.subject.highlightId === inheritedHighlightId &&
+            item.documentTitle === null,
+        ),
+      ).toBe(true);
+      expect(
+        recallOnlyProjectReview.recall.map((item) => item.cardId),
+      ).not.toContain(unreadCardId);
+      expect(recallOnlyProjectReview.rediscover).toEqual([]);
+      expect(recallOnlyProjectReview.reflect).toEqual([]);
+
+      await db.client`update private.api_tokens set scopes = array['recall:read'] where id = ${recallTokenId}`;
+      await db.client`update public.agent_grants set operations = array['recall:read'] where api_token_id = ${recallTokenId}`;
+      const recallOnlyReviewRes = await rest("/review/daily", recallPat);
+      expect(recallOnlyReviewRes.status).toBe(200);
+      const recallOnlyReview = dailySchema.parse(
+        await recallOnlyReviewRes.json(),
+      );
+      expect(
+        recallOnlyReview.recall.some(
+          (item) =>
+            item.cardId === inheritedCardId &&
+            item.subject.kind === "highlight" &&
+            item.subject.highlightId === inheritedHighlightId &&
+            item.documentTitle === null,
+        ),
+      ).toBe(true);
+      expect(recallOnlyReview.recall.map((item) => item.cardId)).not.toContain(
+        unreadCardId,
+      );
+      expect(recallOnlyReview.rediscover).toEqual([]);
+      expect(recallOnlyReview.reflect).toEqual([]);
+
       const agentQueueRes = await rest("/recall/daily", recallPat);
       expect(agentQueueRes.status).toBe(200);
       const agentQueue = recallQueueSchema.parse(await agentQueueRes.json());

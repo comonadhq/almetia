@@ -1572,7 +1572,14 @@ export async function getDailyReviewPlan(
   const noteById = new Map(noteRows.map((row) => [row.id, row]));
 
   const cardRows = await tx
-    .select()
+    .select({
+      card: recallCards,
+      documentIsUnreadNone: isAgent
+        ? sql<boolean>`coalesce(private.highlight_from_unread_none_document(${recallCards.highlightId}), false)`.as(
+            "document_is_unread_none",
+          )
+        : sql<boolean>`false`.as("document_is_unread_none"),
+    })
     .from(recallCards)
     .where(
       and(eq(recallCards.spaceId, spaceId), isNull(recallCards.deletedAt)),
@@ -1614,7 +1621,7 @@ export async function getDailyReviewPlan(
       : pauseScope.pausedOnlySubjectKeys.has(key));
 
   const recallCandidates = cardRows
-    .map((cardRow) => {
+    .map(({ card: cardRow, documentIsUnreadNone }) => {
       const key = subjectKeyFromColumns(cardRow.highlightId, cardRow.noteId);
       if (key === null || !activeSubjectKeys.has(key)) return null;
       const subject: LearningSubject =
@@ -1627,12 +1634,16 @@ export async function getDailyReviewPlan(
           : undefined;
       const nt =
         cardRow.noteId !== null ? noteById.get(cardRow.noteId) : undefined;
-      if (hl === undefined && nt === undefined) return null;
+      if (!isAgent && hl === undefined && nt === undefined) return null;
 
       const docStatuses =
         hl !== undefined
           ? resolveDocumentEligibilityStatuses(hl)
-          : { documentReadingStatus: null, documentBrainStatus: null };
+          : resolveDocumentEligibilityStatuses({
+              documentReadingStatus: null,
+              documentBrainStatus: null,
+              documentIsUnreadNone,
+            });
 
       return {
         subjectKey: key,
