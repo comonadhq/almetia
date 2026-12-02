@@ -1,0 +1,161 @@
+{
+  "version": 1,
+  "change": "ci-supabase-ports",
+  "base": "720dee410f6223faaf551c6b359341126c178c29",
+  "scope": [
+    {
+      "path": ".astack/proof/*",
+      "obligation": "CI-SUPABASE-WORKFLOWS"
+    },
+    {
+      "path": ".github/workflows/check.yml",
+      "obligation": "CI-SUPABASE-WORKFLOWS"
+    },
+    {
+      "path": ".github/workflows/production.yml",
+      "obligation": "CI-SUPABASE-WORKFLOWS"
+    },
+    {
+      "path": "tooling/ci-supabase.ts",
+      "obligation": "CI-SUPABASE-PORTS"
+    },
+    {
+      "path": "tooling/ci-supabase.test.ts",
+      "obligation": "CI-SUPABASE-PORTS"
+    },
+    {
+      "path": "formal/CiSupabasePorts.tla",
+      "obligation": "CI-SUPABASE-PORTS"
+    },
+    {
+      "path": "formal/CiSupabasePorts.cfg",
+      "obligation": "CI-SUPABASE-PORTS"
+    },
+    {
+      "path": "formal/ci-supabase-ports-contract.md",
+      "obligation": "CI-SUPABASE-PORTS"
+    },
+    {
+      "path": "formal/ci-supabase-ports-links.json",
+      "obligation": "CI-SUPABASE-PORTS"
+    }
+  ],
+  "domain": {
+    "context": "Almetia",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "tooling/ci-supabase.ts",
+      "symbol": "buildCiSupabaseConfig"
+    },
+    "terms": ["Space", "Document", "Highlight"],
+    "invariants": [
+      {
+        "name": "CI throwaway Supabase never binds inside the Linux ephemeral port range while local config stays at base 54920",
+        "modelRef": "CiNeverBootsInEphemeralRange"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0001-the-tenant-is-the-space-one-per-user.md",
+        "decision": "D1"
+      }
+    ],
+    "controls": {
+      "matrix": "formal/ci-supabase-ports-links.json",
+      "criteria": ["CI-SUPABASE-PORTS", "CI-SUPABASE-WORKFLOWS"]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "pure"
+    },
+    "objects": [
+      {
+        "name": "CiSupabaseOptions",
+        "link": {
+          "path": "tooling/ci-supabase.ts",
+          "symbol": "CiSupabaseOptions"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "buildCiSupabaseConfig",
+        "from": "CiSupabaseOptions",
+        "to": "CiSupabaseOptions",
+        "link": {
+          "path": "tooling/ci-supabase.ts",
+          "symbol": "buildCiSupabaseConfig"
+        },
+        "effects": []
+      }
+    ],
+    "composites": [],
+    "equality": "Deterministic port shifting strictly below Linux ephemeral port floor 32768",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:ci-supabase-non-ephemeral"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:ci-supabase-workflows"
+      }
+    ],
+    "typedWitness": "tooling/ci-supabase.test.ts"
+  },
+  "abstraction": {
+    "hides": "CI-only throwaway Supabase port shifting below Linux ephemeral range 32768-60999 behind tooling/ci-supabase.ts.",
+    "callersKnow": [
+      "Local stacks keep packages/supabase/supabase/config.toml untouched at base 54920.",
+      "CI runners pass --port-offset -30000 so Supabase binds 24920-24929 and never collides with pre-existing runner sockets."
+    ],
+    "deletionTest": "Removing the -30000 CI port offset returns throwaway CI stacks to 54920-54929 inside Linux ephemeral range 32768-60999.",
+    "alternatives": [
+      {
+        "name": "Rely only on sysctl net.ipv4.ip_local_reserved_ports after checkout",
+        "rejectedBecause": "Persistent runner TCP connections opened before sysctl ran still collided with 0.0.0.0:54922 on run 46752885607."
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "tooling/ci-supabase.ts",
+          "symbol": "buildCiSupabaseConfig"
+        },
+        "modelAction": "BootCiSupabase"
+      }
+    ],
+    "omitted": [
+      "Full DB, pgTAP, and Playwright execution on ports 24921 and 24922 is proven on live GitHub Actions pull_request runs."
+    ]
+  },
+  "model": {
+    "module": "formal/CiSupabasePorts.tla",
+    "config": "formal/CiSupabasePorts.cfg",
+    "dependencies": [],
+    "bounds": [
+      "Two port configurations: default 54920 (ephemeral on Linux) and shifted 24920 (non-ephemeral on Linux)."
+    ],
+    "fairness": ["Weak fairness on ProgressAction"],
+    "invariants": ["TypeOK", "CiNeverBootsInEphemeralRange"],
+    "properties": ["EventuallyResolved"]
+  },
+  "negative": {
+    "file": "formal/CiSupabasePorts.tla",
+    "action": "BootCiSupabase",
+    "original": "  /\\ portInEphemeralRange = FALSE",
+    "replacement": "  /\\ TRUE",
+    "defect": "Removing the non-ephemeral port guard allows CI Supabase to boot inside Linux ephemeral range 32768-60999.",
+    "expect": {
+      "kind": "invariant",
+      "name": "CiNeverBootsInEphemeralRange"
+    }
+  },
+  "limits": [
+    "Finite model checks non-ephemeral port selection and local config preservation.",
+    "Live GitHub Actions runs verify full DB, pgTAP, and Playwright execution against 24921 and 24922."
+  ]
+}

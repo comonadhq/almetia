@@ -32,9 +32,24 @@ const ParsedCiConfigSchema = z.object({
   auth: z.object({ enabled: z.boolean() }),
 });
 
+export const CI_NON_EPHEMERAL_PORT_OFFSET = -30_000;
+const BASE_SUPABASE_PORT_START = 54_920;
+const BASE_SUPABASE_PORT_END = 54_929;
+const LINUX_EPHEMERAL_PORT_MIN = 32_768;
+const LINUX_EPHEMERAL_PORT_MAX = 60_999;
+
 export interface CiSupabaseOptions {
   readonly portOffset?: number | undefined;
   readonly projectId?: string | undefined;
+}
+
+export function isInsideLinuxEphemeralRange(
+  startPort: number,
+  endPort: number,
+): boolean {
+  return (
+    endPort >= LINUX_EPHEMERAL_PORT_MIN && startPort <= LINUX_EPHEMERAL_PORT_MAX
+  );
 }
 
 const DISABLED_SECTIONS = new Set(["realtime", "storage"]);
@@ -94,6 +109,11 @@ export function buildCiSupabaseConfig(
         SHIFTED_PORT_KEYS.has(key)
       ) {
         const shifted = Number(rawPort) + portOffset;
+        if (!Number.isInteger(shifted) || shifted < 1024 || shifted > 65_535) {
+          throw new Error(
+            `Shifted port ${String(shifted)} for ${currentSection}.${key} is out of valid range 1024..65535`,
+          );
+        }
         outputLines.push(
           `${portMatch[1]}${key}${portMatch[3]}${String(shifted)}${portMatch[5]}`,
         );
@@ -151,7 +171,7 @@ interface ParsedCliArgs {
   readonly projectId: string | undefined;
 }
 
-function parseCliArgs(
+export function parseSupabaseCliArgs(
   argv: readonly string[],
 ):
   | { readonly ok: true; readonly args: ParsedCliArgs }
@@ -181,7 +201,9 @@ function parseCliArgs(
       i += 1;
     } else if (flag === "--port-offset" && value !== undefined) {
       const parsed = Number(value);
-      if (!Number.isInteger(parsed) || parsed < 0) {
+      const minPort = BASE_SUPABASE_PORT_START + parsed;
+      const maxPort = BASE_SUPABASE_PORT_END + parsed;
+      if (!Number.isInteger(parsed) || minPort < 1024 || maxPort > 65_535) {
         return { ok: false, reason: `Invalid --port-offset: ${value}` };
       }
       portOffset = parsed;
@@ -201,13 +223,18 @@ function parseCliArgs(
 }
 
 export function buildReservedPortRange(portOffset = 0): string {
-  const start = 54920 + portOffset;
-  const end = 54929 + portOffset;
+  const start = BASE_SUPABASE_PORT_START + portOffset;
+  const end = BASE_SUPABASE_PORT_END + portOffset;
   return `${String(start)}-${String(end)}`;
 }
 
 async function reserveLinuxSupabasePorts(portOffset: number): Promise<void> {
   if (process.platform !== "linux" || process.env.CI !== "true") {
+    return;
+  }
+  const start = BASE_SUPABASE_PORT_START + portOffset;
+  const end = BASE_SUPABASE_PORT_END + portOffset;
+  if (!isInsideLinuxEphemeralRange(start, end)) {
     return;
   }
   const sysctlPath = "/proc/sys/net/ipv4/ip_local_reserved_ports";
@@ -247,7 +274,7 @@ async function runSupabase(args: readonly string[]): Promise<number> {
 }
 
 if (import.meta.main) {
-  const parsed = parseCliArgs(Bun.argv.slice(2));
+  const parsed = parseSupabaseCliArgs(Bun.argv.slice(2));
   if (!parsed.ok) {
     process.stderr.write(`${parsed.reason}\n`);
     process.exit(2);
