@@ -1,0 +1,314 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import {
+  bootSpaceDb,
+  documents,
+  type SpaceDb,
+  sources,
+  spaces,
+} from "@almetia/db";
+import { FakeAiLayer } from "@almetia/domain-ai";
+import type {
+  GuardedResourceRequestOptions,
+  GuardedResourceResult,
+} from "@almetia/domain-ingestion";
+import { createInMemoryJobTransport } from "@almetia/jobs";
+import { and, eq, isNull } from "drizzle-orm";
+import { executeCaptureReplay } from "./captures";
+import { executePollFeedSource, executePollScheduledFeeds } from "./feeds";
+
+const DB_URL =
+  process.env.ALMETIA_TEST_DATABASE_URL ??
+  "postgresql://postgres:postgres@127.0.0.1:54922/postgres";
+
+const ACTIVE_USER = "b2322222-2222-4222-8222-222222222222";
+const LAPSED_USER = "b2333333-3333-4333-8333-333333333333";
+
+const EIGHT_ENTRIES_RSS = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>OPML Poller Feed</title>
+    <link>https://poller.example.com/</link>
+    ${Array.from(
+      { length: 8 },
+      (_, idx) => `
+    <item>
+      <title>OPML Post ${idx + 1}</title>
+      <link>https://poller.example.com/posts/${idx + 1}</link>
+      <guid>opml-post-${idx + 1}</guid>
+      <description>Short summary ${idx + 1}</description>
+    </item>`,
+    ).join("\n")}
+  </channel>
+</rss>`;
+
+describe("B23 Trigger.dev feed polling and rss/opml capture replay", () => {
+  let spaceDb: SpaceDb;
+  let activeSpaceId = "";
+  let lapsedSpaceId = "";
+
+  beforeAll(async () => {
+    spaceDb = bootSpaceDb({ connectionString: DB_URL, max: 3 });
+    await spaceDb.client`
+      delete from auth.users where id in (${ACTIVE_USER}, ${LAPSED_USER})
+    `;
+    await spaceDb.client`
+      insert into auth.users (id, email)
+      values
+        (${ACTIVE_USER}, 'b23-active-task@almetia.test'),
+        (${LAPSED_USER}, 'b23-lapsed-task@almetia.test')
+    `;
+    const activeRows = await spaceDb.db
+      .select({ id: spaces.id })
+      .from(spaces)
+      .where(eq(spaces.ownerId, ACTIVE_USER));
+    const lapsedRows = await spaceDb.db
+      .select({ id: spaces.id })
+      .from(spaces)
+      .where(eq(spaces.ownerId, LAPSED_USER));
+    if (activeRows[0] === undefined || lapsedRows[0] === undefined) {
+      throw new Error("Expected Spaces for B23 task test users");
+    }
+    activeSpaceId = activeRows[0].id;
+    lapsedSpaceId = lapsedRows[0].id;
+
+    await spaceDb.client`
+      update public.spaces
+      set plan = 'lapsed', trial_ends_at = now() - interval '2 days'
+      where id = ${lapsedSpaceId}
+    `;
+  });
+
+  afterAll(async () => {
+    await spaceDb.client`
+      delete from auth.users where id in (${ACTIVE_USER}, ${LAPSED_USER})
+    `;
+    await spaceDb.close();
+  });
+
+  test("enforces 5-entry OPML backfill cap, honors HTTP 304, and skips lapsed Spaces cleanly", async () => {
+    const [activeSource] = await spaceDb.db
+      .insert(sources)
+      .values({
+        spaceId: activeSpaceId,
+        kind: "rss",
+        name: "OPML Poller Feed",
+        externalId: "https://poller.example.com/rss.xml",
+        cursor: { initialBackfillLimit: 5 },
+      })
+      .returning({ id: sources.id });
+    const [lapsedSource] = await spaceDb.db
+      .insert(sources)
+      .values({
+        spaceId: lapsedSpaceId,
+        kind: "rss",
+        name: "Lapsed Space Feed",
+        externalId: "https://lapsed.example.com/rss.xml",
+        cursor: { initialBackfillLimit: 5 },
+      })
+      .returning({ id: sources.id });
+    if (activeSource === undefined || lapsedSource === undefined) {
+      throw new Error("Expected inserted RSS sources");
+    }
+
+    const transport = createInMemoryJobTransport();
+    const seenIfNoneMatch: (string | null | undefined)[] = [];
+    const feedFetcher = async (
+      url: string,
+      options?: GuardedResourceRequestOptions,
+    ): Promise<GuardedResourceResult> => {
+      seenIfNoneMatch.push(options?.ifNoneMatch);
+      if (options?.ifNoneMatch === '"poller-etag-1"') {
+        return {
+          status: "not_modified",
+          statusCode: 304,
+          finalUrl: url,
+          etag: '"poller-etag-1"',
+          lastModified: null,
+        };
+      }
+      return {
+        status: "ok",
+        statusCode: 200,
+        finalUrl: url,
+        contentType: "application/rss+xml",
+        etag: '"poller-etag-1"',
+        lastModified: null,
+        body: EIGHT_ENTRIES_RSS,
+      };
+    };
+
+    const firstPoll = await executePollFeedSource(
+      { spaceId: activeSpaceId, sourceId: activeSource.id },
+      {
+        spaceDb,
+        jobTransport: transport,
+        feedFetcher,
+        aiLayer: FakeAiLayer,
+      },
+    );
+    expect(firstPoll.status).toBe("ok");
+    expect(firstPoll.entriesFound).toBe(8);
+    expect(firstPoll.entriesIngested).toBe(5);
+    expect(firstPoll.cacheJobsDispatched).toBe(5);
+
+    const secondPoll = await executePollFeedSource(
+      { spaceId: activeSpaceId, sourceId: activeSource.id },
+      {
+        spaceDb,
+        jobTransport: transport,
+        feedFetcher,
+        aiLayer: FakeAiLayer,
+      },
+    );
+    expect(secondPoll.status).toBe("not_modified");
+    expect(secondPoll.entriesIngested).toBe(0);
+    expect(seenIfNoneMatch).toEqual([null, '"poller-etag-1"']);
+
+    const lapsedPoll = await executePollFeedSource(
+      { spaceId: lapsedSpaceId, sourceId: lapsedSource.id },
+      {
+        spaceDb,
+        jobTransport: transport,
+        feedFetcher: async () => {
+          throw new Error("Should not fetch network for lapsed Space");
+        },
+        aiLayer: FakeAiLayer,
+      },
+    );
+    expect(lapsedPoll.status).toBe("skipped_lapsed");
+
+    const scheduleTransport = createInMemoryJobTransport();
+    const activeSchedule = await executePollScheduledFeeds({
+      spaceDb,
+      jobTransport: scheduleTransport,
+      spaceId: activeSpaceId,
+    });
+    expect(activeSchedule.dispatchedJobs).toBe(1);
+    expect(activeSchedule.skippedLapsed).toBe(0);
+
+    const lapsedSchedule = await executePollScheduledFeeds({
+      spaceDb,
+      jobTransport: scheduleTransport,
+      spaceId: lapsedSpaceId,
+    });
+    expect(lapsedSchedule.dispatchedJobs).toBe(0);
+    expect(lapsedSchedule.skippedLapsed).toBe(1);
+  });
+
+  test("replays rss and opml Capture Events cleanly", async () => {
+    const [rssSource] = await spaceDb.db
+      .insert(sources)
+      .values({
+        spaceId: activeSpaceId,
+        kind: "rss",
+        name: "Replay Source",
+        externalId: "https://replay.example.com/rss.xml",
+        cursor: {},
+      })
+      .returning({ id: sources.id });
+    if (rssSource === undefined) throw new Error("Expected replay source");
+
+    const rssClaim = "11111111-2222-4333-8444-555555555555";
+    const [rssEvent] = await spaceDb.client<{ readonly id: string }[]>`
+      insert into public.capture_events (
+        space_id,
+        provider,
+        idempotency_key,
+        payload_digest,
+        state,
+        claim_token,
+        lease_expires_at,
+        payload
+      ) values (
+        ${activeSpaceId}::uuid,
+        'rss',
+        'rss:replay-test-1',
+        'digest-rss-replay-1',
+        'processing',
+        ${rssClaim}::uuid,
+        now() + interval '5 minutes',
+        ${JSON.stringify({
+          sourceId: rssSource.id,
+          feedUrl: "https://replay.example.com/rss.xml",
+          entryKey: "replay-entry-1",
+          title: "Replayed RSS Entry",
+          url: "https://replay.example.com/posts/1",
+          author: "Ada",
+          publishedAt: null,
+          markdownBody: "Replayed RSS body text.",
+          wordCount: 4,
+          needsFullFetch: false,
+          defaultProjectId: null,
+        })}::jsonb
+      )
+      returning id::text as id
+    `;
+    if (rssEvent === undefined) throw new Error("Expected RSS capture event");
+
+    const rssOutcome = await executeCaptureReplay(
+      {
+        spaceId: activeSpaceId,
+        captureEventId: rssEvent.id,
+        claimToken: rssClaim,
+      },
+      { spaceDb, aiLayer: FakeAiLayer },
+    );
+    expect(rssOutcome.outcome).toBe("completed");
+
+    const createdDocs = await spaceDb.db
+      .select({ id: documents.id, title: documents.title })
+      .from(documents)
+      .where(
+        and(
+          eq(documents.spaceId, activeSpaceId),
+          eq(documents.sourceId, rssSource.id),
+          isNull(documents.deletedAt),
+        ),
+      );
+    expect(createdDocs.length).toBe(1);
+    expect(createdDocs[0]?.title).toBe("Replayed RSS Entry");
+
+    const opmlClaim = "22222222-3333-4444-8555-666666666666";
+    const [opmlEvent] = await spaceDb.client<{ readonly id: string }[]>`
+      insert into public.capture_events (
+        space_id,
+        provider,
+        idempotency_key,
+        payload_digest,
+        state,
+        claim_token,
+        lease_expires_at,
+        payload
+      ) values (
+        ${activeSpaceId}::uuid,
+        'opml',
+        'opml:replay-test-1',
+        'digest-opml-replay-1',
+        'processing',
+        ${opmlClaim}::uuid,
+        now() + interval '5 minutes',
+        ${JSON.stringify({
+          opmlXml: `<opml version="2.0"><body><outline text="Replayed OPML Feed" type="rss" xmlUrl="https://replayed-opml.example.com/feed.xml" /></body></opml>`,
+          defaultProjectId: null,
+        })}::jsonb
+      )
+      returning id::text as id
+    `;
+    if (opmlEvent === undefined) throw new Error("Expected OPML capture event");
+
+    const replayTransport = createInMemoryJobTransport();
+    const opmlOutcome = await executeCaptureReplay(
+      {
+        spaceId: activeSpaceId,
+        captureEventId: opmlEvent.id,
+        claimToken: opmlClaim,
+      },
+      { spaceDb, aiLayer: FakeAiLayer, jobTransport: replayTransport },
+    );
+    expect(opmlOutcome.outcome).toBe("completed");
+    expect(
+      replayTransport.runs.filter((run) => run.taskId === "feeds.poll_source")
+        .length,
+    ).toBe(1);
+  });
+});

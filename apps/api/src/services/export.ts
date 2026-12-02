@@ -308,6 +308,7 @@ export async function createSpaceExport(
       kind: row.kind,
       name: row.name,
       externalId: row.externalId,
+      cursor: row.cursor,
       lastSyncedAt: row.lastSyncedAt?.toISOString() ?? null,
       createdAt: row.createdAt.toISOString(),
       updatedAt: row.updatedAt.toISOString(),
@@ -613,6 +614,7 @@ async function upsertSources(
       kind: item.kind,
       name: item.name,
       externalId: item.externalId,
+      ...(item.cursor !== undefined ? { cursor: item.cursor } : {}),
       lastSyncedAt:
         item.lastSyncedAt !== null ? new Date(item.lastSyncedAt) : null,
       deletedAt: null,

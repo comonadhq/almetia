@@ -21,6 +21,7 @@ import { createInMemoryRateLimiter, type RateLimitOptions } from "./rate-limit";
 import { createRestApp } from "./rest/router";
 import { type BillingDeps, cancelStripePlan } from "./services/billing";
 import type { SpaceDeleteDeps } from "./services/export";
+import type { FeedFetcherFn } from "./services/feeds";
 import { appRouter, type AppRouter } from "./trpc/router";
 import {
   createInboundWebhookApp,
@@ -42,6 +43,7 @@ export interface CreateApiAppOptions {
   readonly fetchReceivedEmail?: FetchReceivedEmailFn;
   readonly spaceDelete?: SpaceDeleteDeps;
   readonly billing?: BillingDeps;
+  readonly feedFetcher?: FeedFetcherFn;
 }
 
 function viaForPath(pathname: string): DoorVia | null {
@@ -138,6 +140,7 @@ export function createApiApp(options: CreateApiAppOptions): Hono {
     effectiveSpaceDeleteDeps,
     options.billing,
     issuerBaseUrl,
+    options.feedFetcher,
   );
   app.route("/v1", restApp);
 
@@ -149,6 +152,7 @@ export function createApiApp(options: CreateApiAppOptions): Hono {
     effectiveSpaceDeleteDeps,
     options.billing,
     issuerBaseUrl,
+    options.feedFetcher,
   );
   app.route("/mcp", mcpApp);
 
@@ -173,6 +177,7 @@ export function createApiApp(options: CreateApiAppOptions): Hono {
         correlationId,
         spaceDeleteDeps: effectiveSpaceDeleteDeps,
         billingDeps: options.billing,
+        feedFetcher: options.feedFetcher,
         oauthResource: `${issuerBaseUrl}/mcp`,
         nowMs: options.billing?.nowMs,
       }),

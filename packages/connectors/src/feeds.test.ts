@@ -1,0 +1,142 @@
+import { describe, expect, test } from "bun:test";
+import {
+  discoverFeedUrlsFromHtml,
+  parseFeedDocument,
+  parseOpmlDocument,
+} from "./feeds";
+
+describe("B23 RSS 2.0, Atom 1.0, feed discovery, and OPML 2.0 parsers", () => {
+  test("parses RSS 2.0 full content and summary-only entries deterministically [prop:b23-feed-parse-ssrf]", () => {
+    const longWords = Array.from({ length: 95 }, (_, idx) => `word${idx}`).join(
+      " ",
+    );
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/" xmlns:dc="http://purl.org/dc/elements/1.1/">
+        <channel>
+          <title>Commonplace Journal</title>
+          <link>https://journal.example.com</link>
+          <item>
+            <title>Deep Essay</title>
+            <link>/essays/deep</link>
+            <guid>urn:essay:deep</guid>
+            <dc:creator>Ada Lovelace</dc:creator>
+            <pubDate>Mon, 01 Dec 2026 10:00:00 GMT</pubDate>
+            <content:encoded><![CDATA[<p>${longWords}</p><script>alert(1)</script>]]></content:encoded>
+          </item>
+          <item>
+            <title>Short Summary</title>
+            <link>https://journal.example.com/essays/short</link>
+            <guid>urn:essay:short</guid>
+            <description><![CDATA[<p>A brief teaser paragraph.</p>]]></description>
+          </item>
+          <item>
+            <title>Duplicate Deep Essay</title>
+            <link>/essays/deep</link>
+            <guid>urn:essay:deep</guid>
+            <description>Dup</description>
+          </item>
+        </channel>
+      </rss>`;
+
+    const parsed = parseFeedDocument(
+      rss,
+      "https://journal.example.com/rss.xml",
+    );
+    expect(parsed.format).toBe("rss");
+    expect(parsed.title).toBe("Commonplace Journal");
+    expect(parsed.siteUrl).toBe("https://journal.example.com/");
+    expect(parsed.entries).toHaveLength(2);
+
+    const [first, second] = parsed.entries;
+    expect(first?.entryKey).toBe("urn:essay:deep");
+    expect(first?.url).toBe("https://journal.example.com/essays/deep");
+    expect(first?.author).toBe("Ada Lovelace");
+    expect(first?.markdownBody).not.toContain("alert(1)");
+    expect(first?.needsFullFetch).toBe(false);
+
+    expect(second?.entryKey).toBe("urn:essay:short");
+    expect(second?.needsFullFetch).toBe(true);
+  });
+
+  test("parses Atom 1.0 entries and discovers alternate feed links from HTML", () => {
+    const atom = `<?xml version="1.0" encoding="utf-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>Systems Notes</title>
+        <link rel="self" href="https://sys.example.com/atom.xml"/>
+        <link rel="alternate" href="https://sys.example.com/"/>
+        <author><name>Grace Hopper</name></author>
+        <entry>
+          <id>tag:sys.example.com,2026:1</id>
+          <title>Compilers</title>
+          <link rel="alternate" href="/posts/compilers"/>
+          <updated>2026-12-01T12:00:00Z</updated>
+          <summary type="html">&lt;p&gt;Summary text.&lt;/p&gt;</summary>
+        </entry>
+      </feed>`;
+
+    const parsed = parseFeedDocument(atom, "https://sys.example.com/atom.xml");
+    expect(parsed.format).toBe("atom");
+    expect(parsed.title).toBe("Systems Notes");
+    expect(parsed.entries).toHaveLength(1);
+    expect(parsed.entries[0]).toMatchObject({
+      entryKey: "tag:sys.example.com,2026:1",
+      title: "Compilers",
+      url: "https://sys.example.com/posts/compilers",
+      author: "Grace Hopper",
+      needsFullFetch: true,
+    });
+
+    const html = `<!doctype html><html><head>
+      <link rel="alternate" type="application/rss+xml" title="Main RSS" href="/rss.xml">
+      <link rel="alternate" type="application/atom+xml" title="Atom" href="https://sys.example.com/atom.xml">
+      <link rel="alternate" type="application/rss+xml" href="javascript:alert(1)">
+      <link rel="stylesheet" href="/style.css">
+    </head><body>Hello</body></html>`;
+
+    expect(
+      discoverFeedUrlsFromHtml(html, "https://sys.example.com/blog"),
+    ).toEqual([
+      {
+        url: "https://sys.example.com/rss.xml",
+        title: "Main RSS",
+        type: "rss",
+      },
+      {
+        url: "https://sys.example.com/atom.xml",
+        title: "Atom",
+        type: "atom",
+      },
+    ]);
+  });
+
+  test("parses nested OPML 2.0 feeds, deduplicates URLs, and skips non-http schemes", () => {
+    const opml = `<?xml version="1.0" encoding="UTF-8"?>
+      <opml version="2.0">
+        <head><title>Subscriptions</title></head>
+        <body>
+          <outline text="Engineering">
+            <outline text="Blog A" xmlUrl="https://a.example.com/feed.xml" htmlUrl="https://a.example.com"/>
+            <outline text="Blog A Dup" xmlUrl="https://a.example.com/feed.xml"/>
+            <outline text="Bad Scheme" xmlUrl="file:///etc/passwd"/>
+          </outline>
+          <outline title="Direct Feed" xmlUrl="https://b.example.com/atom.xml"/>
+        </body>
+      </opml>`;
+
+    const feeds = parseOpmlDocument(opml);
+    expect(feeds).toEqual([
+      {
+        xmlUrl: "https://a.example.com/feed.xml",
+        title: "Blog A",
+        htmlUrl: "https://a.example.com/",
+        folder: "Engineering",
+      },
+      {
+        xmlUrl: "https://b.example.com/atom.xml",
+        title: "Direct Feed",
+        htmlUrl: null,
+        folder: null,
+      },
+    ]);
+  });
+});

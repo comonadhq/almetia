@@ -244,4 +244,33 @@ describe("@almetia/jobs [criterion:JOB-1] [control:trigger-ids-only]", () => {
     );
     expect(rejected._tag).toBe("Left");
   });
+
+  test("feeds.poll_source enforces IDs-only payload with spaceId and sourceId", async () => {
+    const transport = createInMemoryJobTransport();
+    const sourceId = "55555555-5555-4555-8555-555555555555";
+
+    const dispatched = await Effect.runPromise(
+      dispatchJob(transport, "feeds.poll_source", {
+        spaceId: SPACE_ID,
+        sourceId,
+      }),
+    );
+
+    expect(dispatched.runId.length).toBeGreaterThan(0);
+    expect(transport.runs[0]?.payload).toEqual({
+      spaceId: SPACE_ID,
+      sourceId,
+    });
+
+    const rejected = await Effect.runPromise(
+      Effect.either(
+        dispatchJob(transport, "feeds.poll_source", {
+          spaceId: SPACE_ID,
+          sourceId,
+          feedUrl: "https://example.com/rss.xml",
+        }),
+      ),
+    );
+    expect(rejected._tag).toBe("Left");
+  });
 });

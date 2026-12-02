@@ -33,6 +33,7 @@ import {
 } from "../auth/jwks";
 import type { BillingDeps } from "../services/billing";
 import type { SpaceDeleteDeps } from "../services/export";
+import type { FeedFetcherFn } from "../services/feeds";
 import { agentGrantAllows } from "../services/grants";
 import { createCallerFactory, extractTargetConflict } from "../trpc/init";
 import type { AppRouter } from "../trpc/router";
@@ -238,6 +239,7 @@ export function createMcpApp(
   spaceDeleteDeps?: SpaceDeleteDeps,
   billingDeps?: BillingDeps,
   issuerBaseUrl = "http://localhost:3602",
+  feedFetcher?: FeedFetcherFn,
 ): Hono {
   const mcpApp = new Hono();
   const createCaller = createCallerFactory(router);
@@ -283,6 +285,7 @@ export function createMcpApp(
       correlationId,
       spaceDeleteDeps,
       billingDeps,
+      feedFetcher,
       oauthResource: `${issuerBaseUrl}/mcp`,
       nowMs: billingDeps?.nowMs,
     });

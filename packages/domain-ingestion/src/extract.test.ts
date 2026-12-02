@@ -15,7 +15,9 @@ import {
   buildPinnedTlsConnectOptions,
   canonicalizeUrl,
   extractUrl,
+  FEED_ACCEPT_HEADER,
   fetchGuarded,
+  fetchGuardedResource,
   fetchPage,
   guardTarget,
   MAX_FETCH_BODY_BYTES,
@@ -1215,6 +1217,94 @@ describe("@almetia/domain-ingestion", () => {
         expect(err?.code).toBe("blocked_target");
       }
       expect(mixedConnects).toBe(0);
+    } finally {
+      server.close();
+    }
+  });
+
+  test("fetchGuardedResource sends conditional feed headers, handles HTTP 304, and blocks private targets [criterion:B23-PARSE-1]", async () => {
+    let observedAccept = "";
+    let observedEtag = "";
+    let observedIfMod = "";
+    const server = http.createServer((req, res) => {
+      observedAccept = String(req.headers.accept ?? "");
+      observedEtag = String(req.headers["if-none-match"] ?? "");
+      observedIfMod = String(req.headers["if-modified-since"] ?? "");
+      if (observedEtag === '"feed-v1"') {
+        res.writeHead(304, {
+          etag: '"feed-v1"',
+          "last-modified": "Mon, 01 Dec 2026 00:00:00 GMT",
+        });
+        res.end();
+        return;
+      }
+      res.writeHead(200, {
+        "content-type": "application/rss+xml",
+        etag: '"feed-v1"',
+        "last-modified": "Mon, 01 Dec 2026 00:00:00 GMT",
+      });
+      res.end(
+        "<rss version='2.0'><channel><title>Feed</title></channel></rss>",
+      );
+    });
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", resolve),
+    );
+    const addr = server.address();
+    if (addr === null || typeof addr === "string") {
+      server.close();
+      throw new Error("Expected numeric port");
+    }
+
+    try {
+      const opts = {
+        lookup: async () => [{ address: "93.184.216.34", family: 4 as const }],
+        createConnection: () =>
+          net.connect({ host: "127.0.0.1", port: addr.port }),
+        accept: FEED_ACCEPT_HEADER,
+        allowNotModified: true,
+      };
+
+      const first = await fetchGuardedResource(
+        `http://feed.example:${addr.port}/rss.xml`,
+        opts,
+      );
+      expect(first.status).toBe("ok");
+      if (first.status === "ok") {
+        expect(first.etag).toBe('"feed-v1"');
+        expect(first.lastModified).toBe("Mon, 01 Dec 2026 00:00:00 GMT");
+        expect(first.contentType).toBe("application/rss+xml");
+        expect(first.body).toContain("<rss");
+      }
+      expect(observedAccept).toBe(FEED_ACCEPT_HEADER);
+
+      const second = await fetchGuardedResource(
+        `http://feed.example:${addr.port}/rss.xml`,
+        {
+          ...opts,
+          ifNoneMatch: '"feed-v1"',
+          ifModifiedSince: "Mon, 01 Dec 2026 00:00:00 GMT",
+        },
+      );
+      expect(second).toMatchObject({
+        status: "not_modified",
+        statusCode: 304,
+        etag: '"feed-v1"',
+      });
+      expect(observedIfMod).toBe("Mon, 01 Dec 2026 00:00:00 GMT");
+
+      let blockedCode = "";
+      try {
+        await fetchGuardedResource("http://127.0.0.1/private.xml", {
+          allowNotModified: true,
+        });
+      } catch (err) {
+        blockedCode =
+          typeof err === "object" && err !== null && "code" in err
+            ? String(err.code)
+            : "";
+      }
+      expect(blockedCode).toBe("blocked_target");
     } finally {
       server.close();
     }

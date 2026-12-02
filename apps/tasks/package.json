@@ -5,7 +5,8 @@
   "type": "module",
   "exports": {
     "./captures": "./src/trigger/captures.ts",
-    "./documents": "./src/trigger/documents.ts"
+    "./documents": "./src/trigger/documents.ts",
+    "./feeds": "./src/trigger/feeds.ts"
   },
   "scripts": {
     "deploy": "trigger.dev deploy",

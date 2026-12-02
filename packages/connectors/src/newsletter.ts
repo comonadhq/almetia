@@ -285,7 +285,7 @@ function stripUnclosedRawOpenTags(html: string): string {
   }
 }
 
-function htmlToCleanMarkdown(html: string): string {
+export function htmlToCleanMarkdown(html: string): string {
   const safeInput = stripUnclosedRawOpenTags(html);
   const { document } = parseHTML(
     `<!doctype html><html><body>${safeInput}</body></html>`,

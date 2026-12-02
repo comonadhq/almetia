@@ -588,7 +588,26 @@ function isBufferTooLargeError(err: unknown): boolean {
 interface SingleHopResult {
   readonly statusCode: number;
   readonly location: string | undefined;
+  readonly contentType: string | null;
+  readonly etag: string | null;
+  readonly lastModified: string | null;
   readonly body: string;
+}
+
+interface PinnedRequestHeaders {
+  readonly accept: string;
+  readonly ifNoneMatch?: string | null;
+  readonly ifModifiedSince?: string | null;
+  readonly allowNotModified: boolean;
+}
+
+function firstHeaderString(
+  raw: string | readonly string[] | undefined,
+): string | null {
+  const value =
+    typeof raw === "string" ? raw : Array.isArray(raw) ? raw[0] : undefined;
+  const trimmed = value?.trim();
+  return trimmed && trimmed.length > 0 ? trimmed : null;
 }
 
 type SingleAttemptOutcome =
@@ -607,6 +626,7 @@ function sendPinnedRequestAttempt(
   remainingMs: number,
   totalTimeoutMs: number,
   connectTimeoutMs: number | undefined,
+  headerOptions: PinnedRequestHeaders,
 ): Promise<SingleAttemptOutcome> {
   return new Promise((resolve) => {
     let settled = false;
@@ -673,19 +693,27 @@ function sendPinnedRequestAttempt(
       resolve({ ok: true, result });
     };
 
+    const requestHeaders: Record<string, string> = {
+      host: target.url.host,
+      "user-agent": "AlmetiaBot/0.1 (+https://almetia.com)",
+      accept: headerOptions.accept,
+      "accept-encoding": "gzip, deflate, br",
+      connection: "close",
+    };
+    if (headerOptions.ifNoneMatch) {
+      requestHeaders["if-none-match"] = headerOptions.ifNoneMatch;
+    }
+    if (headerOptions.ifModifiedSince) {
+      requestHeaders["if-modified-since"] = headerOptions.ifModifiedSince;
+    }
+
     const requestOptions = {
       protocol: target.protocol,
       hostname: resolved.address,
       port: target.port,
       path: `${target.url.pathname}${target.url.search}`,
       method: "GET",
-      headers: {
-        host: target.url.host,
-        "user-agent": "AlmetiaBot/0.1 (+https://almetia.com)",
-        accept: "text/html,application/xhtml+xml",
-        "accept-encoding": "gzip, deflate, br",
-        connection: "close",
-      },
+      headers: requestHeaders,
       createConnection: () => {
         const socket = connectFn({
           protocol: target.protocol,
@@ -705,17 +733,34 @@ function sendPinnedRequestAttempt(
       clearConnectTimer();
       activeRes = res;
       const statusCode = res.statusCode ?? 0;
-      const rawLocation = res.headers.location;
-      const location =
-        typeof rawLocation === "string"
-          ? rawLocation
-          : Array.isArray(rawLocation)
-            ? rawLocation[0]
-            : undefined;
+      const location = firstHeaderString(res.headers.location) ?? undefined;
+      const contentType = firstHeaderString(res.headers["content-type"]);
+      const etag = firstHeaderString(res.headers.etag);
+      const lastModified = firstHeaderString(res.headers["last-modified"]);
 
       if (REDIRECT_STATUS_CODES.has(statusCode)) {
         res.destroy();
-        finishOk({ statusCode, location, body: "" });
+        finishOk({
+          statusCode,
+          location,
+          contentType,
+          etag,
+          lastModified,
+          body: "",
+        });
+        return;
+      }
+
+      if (statusCode === 304 && headerOptions.allowNotModified) {
+        res.destroy();
+        finishOk({
+          statusCode: 304,
+          location: undefined,
+          contentType,
+          etag,
+          lastModified,
+          body: "",
+        });
         return;
       }
 
@@ -835,6 +880,9 @@ function sendPinnedRequestAttempt(
         finishOk({
           statusCode,
           location: undefined,
+          contentType,
+          etag,
+          lastModified,
           body: Buffer.concat(chunks).toString("utf8"),
         });
       });
@@ -930,6 +978,7 @@ async function sendPinnedRequest(
   maxBytes: number,
   deadlineMs: number,
   totalTimeoutMs: number,
+  headerOptions: PinnedRequestHeaders,
 ): Promise<SingleHopResult> {
   let lastError: FetchFailed | undefined;
   const totalAddresses = target.addresses.length;
@@ -962,6 +1011,7 @@ async function sendPinnedRequest(
       remainingMs,
       totalTimeoutMs,
       connectTimeoutMs,
+      headerOptions,
     );
 
     if (attempt.ok) {
@@ -992,6 +1042,9 @@ async function sendPinnedRequest(
   );
 }
 
+export const FEED_ACCEPT_HEADER =
+  "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, text/html;q=0.8, */*;q=0.1";
+
 export interface GuardedFetchOptions {
   readonly lookup?: DnsLookupFn;
   readonly createConnection?: PinnedSocketConnectFn;
@@ -1001,16 +1054,47 @@ export interface GuardedFetchOptions {
   readonly renderedFallback?: (url: string) => Promise<string>;
 }
 
-async function fetchGuardedHtml(
+export interface GuardedResourceRequestOptions extends GuardedFetchOptions {
+  readonly accept?: string;
+  readonly ifNoneMatch?: string | null;
+  readonly ifModifiedSince?: string | null;
+  readonly allowNotModified?: boolean;
+}
+
+export type GuardedResourceResult =
+  | {
+      readonly status: "not_modified";
+      readonly statusCode: 304;
+      readonly finalUrl: string;
+      readonly etag: string | null;
+      readonly lastModified: string | null;
+    }
+  | {
+      readonly status: "ok";
+      readonly statusCode: number;
+      readonly finalUrl: string;
+      readonly contentType: string | null;
+      readonly etag: string | null;
+      readonly lastModified: string | null;
+      readonly body: string;
+    };
+
+export async function fetchGuardedResource(
   initialUrl: string,
-  options: GuardedFetchOptions = {},
-): Promise<string> {
+  options: GuardedResourceRequestOptions = {},
+): Promise<GuardedResourceResult> {
   const lookup = options.lookup ?? defaultDnsLookup;
   const connectFn = options.createConnection ?? defaultPinnedConnect;
   const maxBytes = options.maxBytes ?? MAX_FETCH_BODY_BYTES;
   const maxRedirects = options.maxRedirects ?? MAX_FETCH_REDIRECTS;
   const timeoutMs = options.timeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS;
   const deadlineMs = Date.now() + timeoutMs;
+  const headerOptions: PinnedRequestHeaders = {
+    accept: options.accept ?? "text/html,application/xhtml+xml",
+    ifNoneMatch: options.ifNoneMatch ?? null,
+    ifModifiedSince: options.ifModifiedSince ?? null,
+    allowNotModified: options.allowNotModified ?? false,
+  };
 
   let currentUrl = initialUrl;
   for (let redirects = 0; redirects <= maxRedirects; redirects += 1) {
@@ -1044,10 +1128,29 @@ async function fetchGuardedHtml(
       maxBytes,
       deadlineMs,
       timeoutMs,
+      headerOptions,
     );
 
+    if (hop.statusCode === 304 && headerOptions.allowNotModified) {
+      return {
+        status: "not_modified",
+        statusCode: 304,
+        finalUrl: validated.target.url.toString(),
+        etag: hop.etag,
+        lastModified: hop.lastModified,
+      };
+    }
+
     if (!REDIRECT_STATUS_CODES.has(hop.statusCode)) {
-      return hop.body;
+      return {
+        status: "ok",
+        statusCode: hop.statusCode,
+        finalUrl: validated.target.url.toString(),
+        contentType: hop.contentType,
+        etag: hop.etag,
+        lastModified: hop.lastModified,
+        body: hop.body,
+      };
     }
 
     if (redirects >= maxRedirects) {
@@ -1086,6 +1189,22 @@ async function fetchGuardedHtml(
     reason: `Exceeded ${String(maxRedirects)} redirects`,
     retryable: false,
   });
+}
+
+async function fetchGuardedHtml(
+  initialUrl: string,
+  options: GuardedFetchOptions = {},
+): Promise<string> {
+  const result = await fetchGuardedResource(initialUrl, options);
+  if (result.status !== "ok") {
+    throw new FetchFailed({
+      url: initialUrl,
+      code: "http_error",
+      reason: `HTTP ${String(result.statusCode)}`,
+      retryable: false,
+    });
+  }
+  return result.body;
 }
 
 export class IngestionError extends Data.TaggedError("IngestionError")<{

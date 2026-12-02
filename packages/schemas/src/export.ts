@@ -24,6 +24,7 @@ export const SourceKindSchema = z.enum([
   "kobo",
   "newsletter",
   "manual",
+  "rss",
 ]);
 export type SourceKind = z.infer<typeof SourceKindSchema>;
 
@@ -82,6 +83,7 @@ export const ExportSourceSchema = z.strictObject({
   kind: SourceKindSchema,
   name: z.string().min(1),
   externalId: z.string().nullable(),
+  cursor: JsonObjectSchema.optional(),
   lastSyncedAt: IsoDatetimeSchema.nullable(),
   createdAt: IsoDatetimeSchema,
   updatedAt: IsoDatetimeSchema,

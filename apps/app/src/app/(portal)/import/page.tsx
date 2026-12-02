@@ -40,10 +40,12 @@ import {
   Copy,
   Mail,
   RefreshCw,
+  Rss,
   Tablet,
   Upload,
 } from "lucide-react";
 import { useEffect, useState } from "react";
+import { FeedsPanel } from "@/components/import/feeds-panel";
 import {
   createApiClient,
   fetchSpaceMe,
@@ -643,6 +645,10 @@ export default function ImportSourcesPage() {
             <Mail className="size-3.5" aria-hidden="true" />
             <span>Newsletter</span>
           </TabsTab>
+          <TabsTab value="feeds">
+            <Rss className="size-3.5" aria-hidden="true" />
+            <span>Feeds &amp; OPML</span>
+          </TabsTab>
         </TabsList>
 
         <TabsPanel value="readwise">
@@ -805,6 +811,10 @@ export default function ImportSourcesPage() {
 
         <TabsPanel value="newsletter">
           <NewsletterImportForm callbacks={callbacks} />
+        </TabsPanel>
+
+        <TabsPanel value="feeds">
+          <FeedsPanel />
         </TabsPanel>
       </Tabs>
     </div>

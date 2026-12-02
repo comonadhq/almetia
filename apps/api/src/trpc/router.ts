@@ -65,6 +65,11 @@ import {
   DocumentProgressUpdateInputSchema,
   ExportCreateInputSchema,
   ExportRestoreInputSchema,
+  FeedIdInputSchema,
+  FeedImportOpmlInputSchema,
+  FeedListInputSchema,
+  FeedSubscribeInputSchema,
+  FeedUpdateInputSchema,
   HighlightAnchorSchema,
   HighlightDeleteInputSchema,
   HighlightProvenanceSchema,
@@ -170,6 +175,14 @@ import {
   deleteOwnerSpace,
   restoreSpaceExport,
 } from "../services/export";
+import {
+  importOpmlFeeds,
+  listFeeds,
+  pollFeed,
+  subscribeFeed,
+  unsubscribeFeed,
+  updateFeed,
+} from "../services/feeds";
 import {
   getWeeklyLoopMetrics,
   recordFirstExportOnboardingFlag,
@@ -6210,6 +6223,269 @@ export const appRouter = createTRPCRouter({
         switch (outcome.kind) {
           case "ok":
             return { capture: outcome.event };
+          case "not_found":
+            throw new TRPCError({
+              code: "NOT_FOUND",
+              message: outcome.message,
+            });
+          case "conflict":
+            throw new TRPCError({
+              code: "CONFLICT",
+              message: outcome.message,
+            });
+          default: {
+            const exhaustive: never = outcome;
+            return exhaustive;
+          }
+        }
+      }),
+  }),
+
+  feeds: createTRPCRouter({
+    list: scopedProcedure("documents:read")
+      .meta({
+        agentPolicy: { access: "owner_only" },
+        rest: { method: "GET", path: "/feeds" },
+        mcp: {
+          tool: "feeds_list",
+          title: "List Feed Subscriptions",
+          description:
+            "Lists active RSS and Atom feed subscriptions for the active Space.",
+          readOnly: true,
+        },
+        scope: "documents:read",
+        lapsedAccess: "allow",
+        inputSchema: FeedListInputSchema,
+      })
+      .input(FeedListInputSchema.default({ limit: 100 }))
+      .query(async ({ ctx, input }) =>
+        listFeeds(ctx.spaceDb, ctx.principal, input),
+      ),
+
+    subscribe: scopedProcedure("documents:write")
+      .meta({
+        agentPolicy: { access: "owner_only" },
+        rest: { method: "POST", path: "/feeds" },
+        mcp: {
+          tool: "feeds_subscribe",
+          title: "Subscribe to RSS or Atom Feed",
+          description:
+            "Subscribes to an RSS or Atom feed with 1-hop HTML discovery, a 100-feed Space cap, and bounded initial backfill into Inbox.",
+          readOnly: false,
+        },
+        scope: "documents:write",
+        lapsedAccess: "block",
+        inputSchema: FeedSubscribeInputSchema,
+      })
+      .input(FeedSubscribeInputSchema)
+      .mutation(async ({ ctx, input }) => {
+        if (
+          input.defaultProjectId !== undefined &&
+          input.defaultProjectId !== null &&
+          !principalHasScope(ctx.principal, "projects:write")
+        ) {
+          throw new TRPCError({
+            code: "FORBIDDEN",
+            message: "Missing required scope: projects:write",
+          });
+        }
+        const outcome = await subscribeFeed(
+          ctx.spaceDb,
+          ctx.principal,
+          ctx.jobTransport,
+          input,
+          { feedFetcher: ctx.feedFetcher, nowMs: ctx.nowMs },
+        );
+        switch (outcome.kind) {
+          case "ok":
+            return {
+              feed: outcome.feed,
+              created: outcome.created,
+              poll: outcome.poll,
+            };
+          case "bad_request":
+            throw new TRPCError({
+              code: "BAD_REQUEST",
+              message: outcome.message,
+            });
+          case "not_found":
+            throw new TRPCError({
+              code: "NOT_FOUND",
+              message: outcome.message,
+            });
+          case "conflict":
+            throw new TRPCError({
+              code: "CONFLICT",
+              message: outcome.message,
+            });
+          default: {
+            const exhaustive: never = outcome;
+            return exhaustive;
+          }
+        }
+      }),
+
+    update: scopedProcedure("documents:write")
+      .meta({
+        agentPolicy: { access: "owner_only" },
+        rest: { method: "PATCH", path: "/feeds" },
+        mcp: {
+          tool: "feeds_update",
+          title: "Update Feed Subscription",
+          description:
+            "Renames a feed subscription or changes its default Project routing.",
+          readOnly: false,
+        },
+        scope: "documents:write",
+        lapsedAccess: "block",
+        inputSchema: FeedUpdateInputSchema,
+      })
+      .input(FeedUpdateInputSchema)
+      .mutation(async ({ ctx, input }) => {
+        if (
+          input.defaultProjectId !== undefined &&
+          input.defaultProjectId !== null &&
+          !principalHasScope(ctx.principal, "projects:write")
+        ) {
+          throw new TRPCError({
+            code: "FORBIDDEN",
+            message: "Missing required scope: projects:write",
+          });
+        }
+        const outcome = await updateFeed(ctx.spaceDb, ctx.principal, input);
+        switch (outcome.kind) {
+          case "ok":
+            return { feed: outcome.feed };
+          case "not_found":
+            throw new TRPCError({
+              code: "NOT_FOUND",
+              message: outcome.message,
+            });
+          default: {
+            const exhaustive: never = outcome;
+            return exhaustive;
+          }
+        }
+      }),
+
+    unsubscribe: scopedProcedure("documents:write")
+      .meta({
+        agentPolicy: { access: "owner_only" },
+        rest: { method: "DELETE", path: "/feeds" },
+        mcp: {
+          tool: "feeds_unsubscribe",
+          title: "Unsubscribe from Feed",
+          description:
+            "Soft-deletes a feed subscription while keeping previously ingested Documents intact.",
+          readOnly: false,
+          destructive: true,
+        },
+        scope: "documents:write",
+        lapsedAccess: "block",
+        inputSchema: FeedIdInputSchema,
+      })
+      .input(FeedIdInputSchema)
+      .mutation(async ({ ctx, input }) => {
+        const outcome = await unsubscribeFeed(
+          ctx.spaceDb,
+          ctx.principal,
+          input,
+        );
+        switch (outcome.kind) {
+          case "ok":
+            return { id: outcome.id, deleted: outcome.deleted };
+          case "not_found":
+            throw new TRPCError({
+              code: "NOT_FOUND",
+              message: outcome.message,
+            });
+          default: {
+            const exhaustive: never = outcome;
+            return exhaustive;
+          }
+        }
+      }),
+
+    poll: scopedProcedure("documents:write")
+      .meta({
+        agentPolicy: { access: "owner_only" },
+        rest: { method: "POST", path: "/feeds/poll" },
+        mcp: {
+          tool: "feeds_poll",
+          title: "Poll Feed Subscription Now",
+          description:
+            "Polls one feed subscription immediately using conditional ETag and Last-Modified headers.",
+          readOnly: false,
+        },
+        scope: "documents:write",
+        lapsedAccess: "block",
+        inputSchema: FeedIdInputSchema,
+      })
+      .input(FeedIdInputSchema)
+      .mutation(async ({ ctx, input }) => {
+        const outcome = await pollFeed(
+          ctx.spaceDb,
+          ctx.principal,
+          ctx.jobTransport,
+          input,
+          { feedFetcher: ctx.feedFetcher, nowMs: ctx.nowMs },
+        );
+        switch (outcome.kind) {
+          case "ok":
+            return { poll: outcome.poll };
+          case "not_found":
+            throw new TRPCError({
+              code: "NOT_FOUND",
+              message: outcome.message,
+            });
+          default: {
+            const exhaustive: never = outcome;
+            return exhaustive;
+          }
+        }
+      }),
+
+    importOpml: scopedProcedure("documents:write")
+      .meta({
+        agentPolicy: { access: "owner_only" },
+        rest: { method: "POST", path: "/feeds/import-opml" },
+        mcp: {
+          tool: "feeds_import_opml",
+          title: "Import OPML Subscriptions",
+          description:
+            "Imports feeds from an OPML 2.0 document up to the 100-feed Space cap and dispatches async poll jobs.",
+          readOnly: false,
+        },
+        scope: "documents:write",
+        lapsedAccess: "block",
+        inputSchema: FeedImportOpmlInputSchema,
+      })
+      .input(FeedImportOpmlInputSchema)
+      .mutation(async ({ ctx, input }) => {
+        if (
+          input.defaultProjectId !== undefined &&
+          input.defaultProjectId !== null &&
+          !principalHasScope(ctx.principal, "projects:write")
+        ) {
+          throw new TRPCError({
+            code: "FORBIDDEN",
+            message: "Missing required scope: projects:write",
+          });
+        }
+        const outcome = await importOpmlFeeds(
+          ctx.spaceDb,
+          ctx.principal,
+          ctx.jobTransport,
+          input,
+        );
+        switch (outcome.kind) {
+          case "ok":
+            return outcome.result;
+          case "bad_request":
+            throw new TRPCError({
+              code: "BAD_REQUEST",
+              message: outcome.message,
+            });
           case "not_found":
             throw new TRPCError({
               code: "NOT_FOUND",

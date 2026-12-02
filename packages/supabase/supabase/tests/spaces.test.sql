@@ -1,6 +1,6 @@
 begin;
 
-select plan(264);
+select plan(269);
 
 -- [control:pgtap-space-isolation] [criterion:RLS-1]
 -- 1. All 22 public tables enforce FORCE ROW LEVEL SECURITY.
@@ -2462,6 +2462,49 @@ select throws_ok(
   'lapsed Space blocks almetia_agent insert into review_events'
 );
 reset role;
+
+-- B23 RSS/Atom/OPML SQL constraints and narrowed sources_space_kind_name_uidx
+create temp table _b23 (space_id uuid) on commit drop;
+insert into auth.users (id, email) values ('b2300001-1111-4111-8111-111111111111', 'b23-feeds@almetia.test');
+insert into _b23 select id from public.spaces where owner_id = 'b2300001-1111-4111-8111-111111111111';
+
+select lives_ok(
+  $$insert into public.sources (space_id, kind, name, external_id, cursor)
+    select space_id, 'rss', 'Blog', 'https://a.example.com/feed.xml', '{}'::jsonb from _b23
+    union all
+    select space_id, 'rss', 'Blog', 'https://b.example.com/feed.xml', '{}'::jsonb from _b23$$,
+  'two active rss sources with identical names and distinct external_id URLs succeed'
+);
+
+select throws_ok(
+  $$insert into public.sources (space_id, kind, name, external_id)
+    select space_id, 'rss', 'Different Title', 'https://a.example.com/feed.xml' from _b23$$,
+  '23505',
+  null,
+  'duplicate active (space_id, rss, external_id) fails with 23505'
+);
+
+select lives_ok(
+  $$insert into public.capture_uploads (space_id, provider, filename, content_type, byte_size, sha256, content_text)
+    select space_id, 'opml', 'feeds.opml', 'text/xml', 13, repeat('a', 64), '<opml></opml>' from _b23$$,
+  'capture_uploads accepts opml provider'
+);
+
+select throws_ok(
+  $$insert into public.capture_uploads (space_id, provider, filename, content_type, byte_size, sha256, content_text)
+    select space_id, 'rss', 'feed.xml', 'text/xml', 11, repeat('b', 64), '<rss></rss>' from _b23$$,
+  '23514',
+  null,
+  'capture_uploads rejects rss provider'
+);
+
+select lives_ok(
+  $$insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+    select space_id, 'rss', 'b23-rss-1', repeat('c', 64), '{"feedUrl":"https://a.example.com/feed.xml"}'::jsonb from _b23
+    union all
+    select space_id, 'opml', 'b23-opml-1', repeat('d', 64), '{"uploadId":"test"}'::jsonb from _b23$$,
+  'capture_events accepts rss and opml providers'
+);
 
 select * from finish();
 rollback;

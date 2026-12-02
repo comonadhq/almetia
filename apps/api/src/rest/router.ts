@@ -8,6 +8,7 @@ import type { JobTransport } from "@almetia/jobs";
 import { currentRequestContext, logError } from "@almetia/logger";
 import type { BillingDeps } from "../services/billing";
 import type { SpaceDeleteDeps } from "../services/export";
+import type { FeedFetcherFn } from "../services/feeds";
 import { createCallerFactory, extractTargetConflict } from "../trpc/init";
 import type { AppRouter } from "../trpc/router";
 
@@ -100,6 +101,7 @@ export function createRestApp(
   spaceDeleteDeps?: SpaceDeleteDeps,
   billingDeps?: BillingDeps,
   issuerBaseUrl = "http://localhost:3602",
+  feedFetcher?: FeedFetcherFn,
 ): Hono {
   const restApp = new Hono();
   const createCaller = createCallerFactory(router);
@@ -196,6 +198,7 @@ export function createRestApp(
         correlationId,
         spaceDeleteDeps,
         billingDeps,
+        feedFetcher,
         oauthResource: `${issuerBaseUrl}/mcp`,
         nowMs: billingDeps?.nowMs,
       });
