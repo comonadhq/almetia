@@ -91,7 +91,6 @@ export function hybridSearch(
           const activeSubjectPredicate = isAgent
             ? sql`
             and (c.document_id is null or c.highlight_id is not null or (d.id is not null and d.deleted_at is null))
-            and (c.highlight_id is null or (h.id is not null and h.deleted_at is null))
             and (c.note_id is null or (n.id is not null and n.deleted_at is null))
           `
             : sql`

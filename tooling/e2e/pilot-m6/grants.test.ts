@@ -862,6 +862,24 @@ describe("B19 Agent Grant lifecycle", () => {
           .parse(await discardedRes.json())
           .hits.map((hit) => hit.highlightId),
       ).not.toContain(discardedHighlightId);
+
+      await db.client`update private.api_tokens set scopes = array['brain:read'] where id = ${searchTokenId}`;
+      await db.client`update public.agent_grants set operations = array['brain:read'] where api_token_id = ${searchTokenId}`;
+      for (const scope of ["evergreen", "all"] as const) {
+        const brainOnlyRes = await rest(
+          `/brain/search?query=DirectSharedHighlightToken&scope=${scope}`,
+          searchPat,
+        );
+        expect(brainOnlyRes.status).toBe(200);
+        expect(searchSchema.parse(await brainOnlyRes.json()).hits).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              highlightId: directHighlightId,
+              title: null,
+            }),
+          ]),
+        );
+      }
     } finally {
       await db.client`delete from public.chunks where highlight_id in (${directHighlightId}, ${discardedHighlightId})`;
       await db.client`delete from public.project_items where highlight_id in (${directHighlightId}, ${discardedHighlightId})`;
