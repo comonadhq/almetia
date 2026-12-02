@@ -285,6 +285,70 @@ function stripUnclosedRawOpenTags(html: string): string {
   }
 }
 
+function hasAncestorTag(
+  node: { readonly parentElement?: unknown },
+  tags: ReadonlySet<string>,
+): boolean {
+  let current: unknown = node.parentElement;
+  while (
+    current !== null &&
+    current !== undefined &&
+    typeof current === "object"
+  ) {
+    const tagName = Reflect.get(current, "tagName");
+    if (typeof tagName === "string" && tags.has(toAsciiLowerCase(tagName))) {
+      return true;
+    }
+    current = Reflect.get(current, "parentElement");
+  }
+  return false;
+}
+
+function formatCodeFence(rawCode: string): string {
+  const normalized = rawCode.replace(/\r\n/g, "\n").replace(/^\n+|\n+$/g, "");
+  if (normalized.length === 0) return "";
+  let fence = "```";
+  while (normalized.includes(fence)) {
+    fence += "`";
+  }
+  return `${fence}\n${normalized}\n${fence}`;
+}
+
+function formatMarkdownTable(tableNode: {
+  querySelectorAll(selector: string): Iterable<{
+    querySelectorAll(selector: string): Iterable<{
+      readonly textContent: string | null;
+    }>;
+  }>;
+}): string {
+  const rows: string[][] = [];
+  for (const tr of tableNode.querySelectorAll("tr")) {
+    const cells: string[] = [];
+    for (const cell of tr.querySelectorAll("th, td")) {
+      const text = (cell.textContent ?? "")
+        .replace(/\s+/g, " ")
+        .trim()
+        .replace(/\|/g, "\\|");
+      cells.push(text);
+    }
+    if (cells.length > 0) {
+      rows.push(cells);
+    }
+  }
+  const firstRow = rows[0];
+  if (firstRow === undefined) return "";
+  const colCount = rows.reduce((max, row) => Math.max(max, row.length), 0);
+  if (colCount === 0) return "";
+  const pad = (row: readonly string[]) =>
+    Array.from({ length: colCount }, (_, idx) => row[idx] ?? "");
+  const header = `| ${pad(firstRow).join(" | ")} |`;
+  const separator = `| ${Array.from({ length: colCount }, () => "---").join(" | ")} |`;
+  const body = rows.slice(1).map((row) => `| ${pad(row).join(" | ")} |`);
+  return [header, separator, ...body].join("\n");
+}
+
+const OPAQUE_CONTAINER_TAGS = new Set(["pre", "table"]);
+
 export function htmlToCleanMarkdown(html: string): string {
   const safeInput = stripUnclosedRawOpenTags(html);
   const { document } = parseHTML(
@@ -314,13 +378,24 @@ export function htmlToCleanMarkdown(html: string): string {
 
   const blocks: string[] = [];
   const blockNodes = document.querySelectorAll(
-    "h1, h2, h3, h4, p, li, blockquote",
+    "h1, h2, h3, h4, p, li, blockquote, pre, table",
   );
   if (blockNodes.length > 0) {
     for (const node of blockNodes) {
+      if (hasAncestorTag(node, OPAQUE_CONTAINER_TAGS)) continue;
+      const tag = toAsciiLowerCase(node.tagName);
+      if (tag === "pre") {
+        const fenced = formatCodeFence(node.textContent ?? "");
+        if (fenced.length > 0) blocks.push(fenced);
+        continue;
+      }
+      if (tag === "table") {
+        const tableMd = formatMarkdownTable(node);
+        if (tableMd.length > 0) blocks.push(tableMd);
+        continue;
+      }
       const raw = (node.textContent ?? "").replace(/\s+/g, " ").trim();
       if (raw.length === 0) continue;
-      const tag = toAsciiLowerCase(node.tagName);
       if (tag === "h1") blocks.push(`# ${raw}`);
       else if (tag === "h2") blocks.push(`## ${raw}`);
       else if (tag === "h3" || tag === "h4") blocks.push(`### ${raw}`);

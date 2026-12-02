@@ -139,4 +139,40 @@ describe("B23 RSS 2.0, Atom 1.0, feed discovery, and OPML 2.0 parsers", () => {
       },
     ]);
   });
+
+  test("preserves fenced code blocks and tables when converting full-content HTML feeds", () => {
+    const prose = Array.from({ length: 85 }, (_, idx) => `term${idx}`).join(
+      " ",
+    );
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+        <channel>
+          <title>Engineering Notes</title>
+          <link>https://eng.example.com</link>
+          <item>
+            <title>Code and Benchmarks</title>
+            <link>https://eng.example.com/code</link>
+            <guid>urn:eng:code</guid>
+            <content:encoded><![CDATA[
+              <p>${prose}</p>
+              <pre><code>function add(a, b) {\n  return a + b;\n}</code></pre>
+              <table>
+                <thead><tr><th>Metric</th><th>Value</th></tr></thead>
+                <tbody><tr><td>Latency</td><td>12ms</td></tr></tbody>
+              </table>
+            ]]></content:encoded>
+          </item>
+        </channel>
+      </rss>`;
+
+    const parsed = parseFeedDocument(rss, "https://eng.example.com/rss.xml");
+    expect(parsed.entries).toHaveLength(1);
+    const entry = parsed.entries[0];
+    expect(entry?.needsFullFetch).toBe(false);
+    expect(entry?.markdownBody).toContain("```");
+    expect(entry?.markdownBody).toContain("function add(a, b) {");
+    expect(entry?.markdownBody).toContain("return a + b;");
+    expect(entry?.markdownBody).toContain("| Metric | Value |");
+    expect(entry?.markdownBody).toContain("| Latency | 12ms |");
+  });
 });
