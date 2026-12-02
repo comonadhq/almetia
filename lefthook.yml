@@ -14,7 +14,7 @@ pre-commit:
       run: bunx --no-install oxlint --deny-warnings -- {staged_files}
     - name: react-doctor
       glob: "*.{ts,tsx,js,jsx}"
-      run: bun tooling/ci-hooks.ts react-doctor {staged_files}
+      run: bun tooling/ci-hooks.ts react-doctor --staged {staged_files}
 
 pre-push:
   parallel: true
@@ -31,7 +31,7 @@ pre-push:
       run: bunx --no-install oxlint --deny-warnings -- {push_files}
     - name: react-doctor
       glob: "*.{ts,tsx,js,jsx}"
-      run: bun tooling/ci-hooks.ts react-doctor {push_files}
+      run: bun tooling/ci-hooks.ts react-doctor --scope-changed {push_files}
     - name: boundaries
       glob: "*.{ts,tsx,js,jsx,mts,cts}"
       run: bun run boundaries:check

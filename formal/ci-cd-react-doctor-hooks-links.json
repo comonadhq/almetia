@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "specs": ["formal/ci-cd-react-doctor-hooks-contract.md"],
+  "tests": ["tooling/ci-hooks.test.ts", "tooling/ci-workflow.test.ts"],
+  "links": [
+    {
+      "criterion": "CI-HOOKS-1",
+      "controls": ["ci-hooks-selection", "ci-hooks-config"]
+    },
+    {
+      "criterion": "CD-STATIC-1",
+      "controls": [
+        "ci-suite-partition",
+        "ci-parallel-contract",
+        "ci-cache-contract"
+      ]
+    }
+  ]
+}
