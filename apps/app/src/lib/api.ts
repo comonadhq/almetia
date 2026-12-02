@@ -11,6 +11,11 @@ import {
   CaptureUploadSummarySchema,
   type ClientEventId,
   ClientEventIdSchema,
+  type ExportBundleV1,
+  ExportBundleV1Schema,
+  type ExportManifestV1,
+  type ExportRestoreSummary,
+  ExportRestoreSummarySchema,
   type GhostreaderResponse,
   GhostreaderResponseSchema,
   type HighlightAnchor,
@@ -41,6 +46,9 @@ import {
   type ReviewEventOutcome,
   ReviewEventOutcomeSchema,
   type ReviewRating,
+  type SpaceDeleteInput,
+  type SpaceDeleteResult,
+  SpaceDeleteResultSchema,
   SYNC_PUSH_OP_KINDS,
   type SyncPushOpInput,
   type TriageState,
@@ -2102,5 +2110,35 @@ export function setProjectLearningPaused(
         learningPaused: input.learningPaused,
       }),
     ProjectMutationResponseSchema,
+  );
+}
+
+export function createSpaceExport(
+  client: AlmetiaApiClient,
+  input: { readonly projectId?: string } = {},
+): Promise<ExportBundleV1> {
+  return runTrpc(
+    () => client.trpc.export.create.mutate(input),
+    ExportBundleV1Schema,
+  );
+}
+
+export function restoreSpaceExport(
+  client: AlmetiaApiClient,
+  manifest: ExportManifestV1,
+): Promise<ExportRestoreSummary> {
+  return runTrpc(
+    () => client.trpc.export.restore.mutate({ manifest }),
+    ExportRestoreSummarySchema,
+  );
+}
+
+export function deleteOwnerSpace(
+  client: AlmetiaApiClient,
+  input: SpaceDeleteInput,
+): Promise<SpaceDeleteResult> {
+  return runTrpc(
+    () => client.trpc.space.delete.mutate(input),
+    SpaceDeleteResultSchema,
   );
 }

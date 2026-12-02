@@ -112,6 +112,7 @@
     "tooling/e2e/pilot-m4/review-flow.test.ts": 540,
     "tooling/e2e/pilot-m5/imports.test.ts": 919,
     "tooling/e2e/ui-smoke-evergreen-notes.spec.ts": 19705,
+    "tooling/e2e/ui-smoke-export-delete.spec.ts": 6000,
     "tooling/e2e/ui-smoke-imports.spec.ts": 12916,
     "tooling/e2e/ui-smoke-interactions.spec.ts": 17910,
     "tooling/e2e/ui-smoke-review.spec.ts": 16981,

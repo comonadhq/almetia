@@ -22,6 +22,12 @@ export interface SpaceClaims {
   readonly role: SpaceRole;
 }
 
+export interface SpaceTransactionOptions {
+  readonly isolationLevel?:
+    "read uncommitted" | "read committed" | "repeatable read" | "serializable";
+  readonly accessMode?: "read only" | "read write";
+}
+
 export function bootSpaceDb(config: DbConfig): SpaceDb {
   const client = postgres(config.connectionString, {
     max: config.max ?? 10,
@@ -41,6 +47,7 @@ export async function withSpaceTransaction<T>(
   spaceDb: SpaceDb,
   claims: SpaceClaims,
   run: (tx: AlmetiaDb) => Promise<T>,
+  options?: SpaceTransactionOptions,
 ): Promise<T> {
   const jwtPayload =
     claims.userId === null
@@ -58,5 +65,5 @@ export async function withSpaceTransaction<T>(
       await tx.execute(sql`set local role anon`);
     }
     return run(tx);
-  });
+  }, options);
 }

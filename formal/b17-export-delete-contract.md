@@ -1,0 +1,9 @@
+# B17 Lossless export, ID-preserving restore, and interactive Space deletion cascade contract
+
+This contract defines the acceptance criteria for deterministic Space and Project export, atomic UUID-preserving restore, interactive owner-only Space deletion with Stripe-first cancellation and Auth-first cascade, and portal Settings and Project UI controls.
+
+- [criterion:B17-CASCADE-1] Given authenticated SQL with rows across all 20 Space-linked tables in Space A and Space B, non-superuser `public.delete_space_account()` leaves 0 Space A rows. Space B preserves 100% of its rows, and mid-delete Trigger jobs exit cleanly.
+- [criterion:B17-EXPORT-1] Given a Space with Sources, Projects, Documents, Snapshots, Highlights, converted Highlights, cyclic Notes, enrolments, cards, and Review Events, `export.create` returns Markdown plus `manifest.json`. Empty-Space restore and same-Space replay preserve 100% of UUIDs and search `chunks`, while foreign PK/FK or unique collisions roll back with `409`/`400`.
+- [criterion:B17-PROJECT-1] Given a Project-scoped `export.create(projectId)`, only Project records export, and cross-Project `knowledge_links` drop cleanly so empty-Space restore succeeds. Deleted or cross-Space `projectId` returns `404`.
+- [criterion:B17-DELETE-1] Given `space.delete`, PAT and OAuth tokens fail `403`, wrong confirmation fails `400`, and Stripe cancel error aborts DB delete (`502`/`503`). Valid owner JWT cancels Stripe idempotently, deletes `auth.users` first when configured (else `public.delete_space_account()`), and exposes `destructiveHint: true` in MCP.
+- [criterion:B17-UI-1] Given Settings export/ZIP download, restore, Project export, and Delete Space `AlertDialog` on web, mounted tests and `test:e2e:ui` pass. Runs show 0 raw controls, 0 `/v1` calls, and 0 axe errors.

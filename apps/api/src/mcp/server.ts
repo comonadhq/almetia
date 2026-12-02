@@ -12,6 +12,7 @@ import {
   type PrincipalResolver,
   principalSatisfiesDoorScope,
 } from "../auth/jwks";
+import type { SpaceDeleteDeps } from "../services/export";
 import { createCallerFactory, extractTargetConflict } from "../trpc/init";
 import type { AppRouter } from "../trpc/router";
 
@@ -20,6 +21,7 @@ export function createMcpApp(
   spaceDb: SpaceDb,
   jobTransport: JobTransport,
   resolver: PrincipalResolver,
+  spaceDeleteDeps?: SpaceDeleteDeps,
 ): Hono {
   const mcpApp = new Hono();
   const createCaller = createCallerFactory(router);
@@ -56,6 +58,7 @@ export function createMcpApp(
       jobTransport,
       principal: auth.principal,
       correlationId,
+      spaceDeleteDeps,
     });
 
     for (const door of exposed) {
@@ -76,7 +79,7 @@ export function createMcpApp(
           inputSchema: inputShape,
           annotations: {
             readOnlyHint: door.mcp.readOnly,
-            destructiveHint: false,
+            destructiveHint: door.mcp.destructive ?? false,
           },
         },
         async (args) => {
@@ -105,7 +108,9 @@ export function createMcpApp(
               if (
                 err.code === "FORBIDDEN" ||
                 err.code === "NOT_FOUND" ||
-                err.code === "CONFLICT"
+                err.code === "CONFLICT" ||
+                err.code === "BAD_GATEWAY" ||
+                err.code === "SERVICE_UNAVAILABLE"
               ) {
                 const targetConflict = extractTargetConflict(err.cause);
                 const text =

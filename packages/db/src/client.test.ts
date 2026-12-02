@@ -408,4 +408,58 @@ describe("withSpaceTransaction", () => {
     );
     expect(bobUploads).toEqual([]);
   });
+
+  test("cascades Space deletion through authenticated public.delete_space_account()", async () => {
+    const deleteUserId = "d17db001-1111-4111-8111-111111111111";
+    await spaceDb.client`delete from auth.users where id = ${deleteUserId}`;
+    await spaceDb.client`
+      insert into auth.users (id, email)
+      values (${deleteUserId}, 'db-delete-b17@almetia.test')
+    `;
+    try {
+      const [owned] = await spaceDb.db
+        .select({ id: spaces.id })
+        .from(spaces)
+        .where(eq(spaces.ownerId, deleteUserId));
+      expect(owned).toBeDefined();
+      if (owned === undefined) return;
+
+      const deleted = await withSpaceTransaction(
+        spaceDb,
+        { userId: deleteUserId, role: "authenticated" },
+        async (tx) => {
+          const rows = await tx.execute(
+            sql`select deleted_user_id, deleted_space_id from public.delete_space_account()`,
+          );
+          return Array.from(rows);
+        },
+      );
+      expect(deleted).toHaveLength(1);
+
+      const remaining = await spaceDb.db
+        .select({ id: spaces.id })
+        .from(spaces)
+        .where(eq(spaces.id, owned.id));
+      expect(remaining).toHaveLength(0);
+    } finally {
+      await spaceDb.client`delete from auth.users where id = ${deleteUserId}`;
+    }
+  });
+
+  test("supports repeatable read and read only Space transaction options", async () => {
+    const settings = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_A, role: "authenticated" },
+      async (tx) => {
+        const rows = await tx.execute(
+          sql`select current_setting('transaction_isolation') as isolation, current_setting('transaction_read_only') as read_only`,
+        );
+        return Array.from(rows);
+      },
+      { isolationLevel: "repeatable read", accessMode: "read only" },
+    );
+    expect(settings).toEqual([
+      { isolation: "repeatable read", read_only: "on" },
+    ]);
+  });
 });

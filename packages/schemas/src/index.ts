@@ -1,5 +1,13 @@
 import { z } from "zod";
 import {
+  type DocumentKind,
+  DocumentKindSchema,
+  type FetchStatus,
+  FetchStatusSchema,
+  type SourceKind,
+  SourceKindSchema,
+} from "./export";
+import {
   BrainStateSchema,
   ReviewRatingSchema,
   TriageStateSchema,
@@ -15,36 +23,14 @@ export const SpacePlanSchema = z.enum([
 ]);
 export type SpacePlan = z.infer<typeof SpacePlanSchema>;
 
-export const SourceKindSchema = z.enum([
-  "kindle_cloud",
-  "kindle_usb",
-  "readwise_import",
-  "web_clip",
-  "apple_books",
-  "kobo",
-  "newsletter",
-  "manual",
-]);
-export type SourceKind = z.infer<typeof SourceKindSchema>;
-
-export const DocumentKindSchema = z.enum([
-  "book",
-  "web",
-  "pdf",
-  "epub",
-  "newsletter",
-  "video",
-  "podcast",
-]);
-export type DocumentKind = z.infer<typeof DocumentKindSchema>;
-
-export const FetchStatusSchema = z.enum([
-  "pending",
-  "fetching",
-  "ready",
-  "failed",
-]);
-export type FetchStatus = z.infer<typeof FetchStatusSchema>;
+export {
+  type DocumentKind,
+  DocumentKindSchema,
+  type FetchStatus,
+  FetchStatusSchema,
+  type SourceKind,
+  SourceKindSchema,
+};
 
 export const SpaceSummarySchema = z.strictObject({
   id: z.uuid(),
@@ -113,6 +99,7 @@ export const SyncPullQuerySchema = z.strictObject({
 export type SyncPullQuery = z.infer<typeof SyncPullQuerySchema>;
 
 export * from "./captures";
+export * from "./export";
 export * from "./ghostreader";
 export * from "./highlights";
 export * from "./notes";

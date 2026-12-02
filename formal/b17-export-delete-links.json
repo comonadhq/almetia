@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "specs": ["formal/b17-export-delete-contract.md"],
+  "tests": [
+    "tooling/e2e/pilot-m5/export-delete.test.ts",
+    "apps/app/src/test/export-delete.test.tsx",
+    "tooling/ui-controls.test.ts",
+    "tooling/e2e/ui-smoke-export-delete.spec.ts"
+  ],
+  "links": [
+    {
+      "criterion": "B17-CASCADE-1",
+      "controls": ["b17-space-delete-cascade"]
+    },
+    {
+      "criterion": "B17-EXPORT-1",
+      "controls": ["b17-export-restore-ids", "b17-restore-isolation"]
+    },
+    {
+      "criterion": "B17-PROJECT-1",
+      "controls": ["b17-project-export"]
+    },
+    {
+      "criterion": "B17-DELETE-1",
+      "controls": ["b17-space-delete-guards"]
+    },
+    {
+      "criterion": "B17-UI-1",
+      "controls": ["b17-portal-ui", "raw-controls", "b17-ui-smoke"]
+    }
+  ],
+  "exemptions": []
+}

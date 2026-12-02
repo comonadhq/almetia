@@ -1,6 +1,6 @@
 begin;
 
-select plan(167);
+select plan(177);
 
 -- [control:pgtap-space-isolation] [criterion:RLS-1]
 -- 1. All 18 public tables enforce FORCE ROW LEVEL SECURITY.
@@ -1506,6 +1506,283 @@ select ok(
     from public.capture_events where idempotency_key = 'b16-recent-completed'
   ),
   'active, failed, and recent completed captures keep their upload_id intact after purge'
+);
+
+-- [control:b17-space-delete-cascade] [criterion:B17-CASCADE-1]
+-- B17 non-superuser public.delete_space_account() and auth.users cascade across all 20 Space-linked tables.
+reset role;
+
+select ok(
+  not has_function_privilege('anon', 'public.delete_space_account()', 'EXECUTE'),
+  'anon cannot execute public.delete_space_account()'
+);
+
+select ok(
+  has_function_privilege('authenticated', 'public.delete_space_account()', 'EXECUTE'),
+  'authenticated can execute public.delete_space_account()'
+);
+
+select set_config('request.jwt.claim.sub', '', true);
+select set_config('request.jwt.claims', '{}', true);
+set local role authenticated;
+
+select throws_ok(
+  $$select * from public.delete_space_account()$$,
+  '42501',
+  null,
+  'empty JWT claims calling public.delete_space_account() fails with 42501'
+);
+
+reset role;
+
+create temp table _b17_spaces (
+  d_user uuid,
+  d_space uuid,
+  e_user uuid,
+  e_space uuid,
+  f_user uuid,
+  f_space uuid
+);
+grant select on _b17_spaces to authenticated;
+
+create temp sequence _b17_slug_seq start 1;
+
+create or replace function util.generate_inbox()
+returns text
+language plpgsql
+volatile
+security definer
+set search_path = ''
+as $$
+begin
+  return 'b17test00' || nextval('pg_temp._b17_slug_seq')::text;
+end;
+$$;
+
+do $seed_b17$
+declare
+  u_d uuid := 'd1700001-1111-4111-8111-111111111111';
+  u_e uuid := 'e1700002-2222-4222-8222-222222222222';
+  u_f uuid := 'f1700003-3333-4333-8333-333333333333';
+  s_d uuid;
+  s_e uuid;
+  s_f uuid;
+  u_id uuid;
+  s_id uuid;
+  src_id uuid;
+  doc_id uuid;
+  hl_id uuid;
+  note_id uuid;
+  proj_id uuid;
+  card_id uuid;
+  up_id uuid;
+  idx integer := 0;
+begin
+  insert into auth.users (id, email) values
+    (u_d, 'b17-d@almetia.test'),
+    (u_e, 'b17-e@almetia.test'),
+    (u_f, 'b17-f@almetia.test');
+
+  select id into s_d from public.spaces where owner_id = u_d;
+  select id into s_e from public.spaces where owner_id = u_e;
+  select id into s_f from public.spaces where owner_id = u_f;
+  insert into _b17_spaces values (u_d, s_d, u_e, s_e, u_f, s_f);
+
+  insert into private.oauth_clients (client_id, name, redirect_uris)
+  values ('b17-cascade-client', 'B17 Cascade Client', array['http://localhost/cb'])
+  on conflict (client_id) do nothing;
+
+  for u_id, s_id in values (u_d, s_d), (u_e, s_e), (u_f, s_f) loop
+    idx := idx + 1;
+    insert into public.sources (space_id, kind, name)
+      values (s_id, 'kindle_usb', 'B17 Source ' || idx)
+      returning id into src_id;
+    insert into public.documents (space_id, source_id, kind, title)
+      values (s_id, src_id, 'book', 'B17 Book ' || idx)
+      returning id into doc_id;
+    insert into public.document_snapshots (space_id, document_id, markdown_content, sanitized_html, extracted_with, content_hash)
+      values (s_id, doc_id, '# Book', '<p>Book</p>', 'defuddle', 'b17-snap-' || idx);
+    insert into public.highlights (space_id, document_id, text, content_hash)
+      values (s_id, doc_id, 'B17 Highlight ' || idx, 'b17-hl-hash-' || idx)
+      returning id into hl_id;
+    insert into public.notes (space_id, title, slug, body_markdown)
+      values (s_id, 'B17 Note ' || idx, 'b17-note-' || idx, 'Body ' || idx)
+      returning id into note_id;
+    insert into public.tags (space_id, name, slug)
+      values (s_id, 'B17 Tag ' || idx, 'b17-tag-' || idx);
+    insert into public.projects (space_id, name)
+      values (s_id, 'B17 Project ' || idx)
+      returning id into proj_id;
+    insert into public.project_items (space_id, project_id, document_id)
+      values (s_id, proj_id, doc_id);
+    insert into public.knowledge_links (space_id, from_type, from_id, to_type, to_id, relation)
+      values (s_id, 'note', note_id, 'highlight', hl_id, 'supports');
+    insert into public.chunks (space_id, document_id, highlight_id, chunk_index, content)
+      values (s_id, doc_id, hl_id, 0, 'B17 chunk ' || idx);
+    insert into public.recall_cards (space_id, highlight_id, mode, front, back)
+      values (s_id, hl_id, 'cloze', 'B17 {{c1::card}}', 'card')
+      returning id into card_id;
+    insert into public.learning_enrolments (space_id, highlight_id, status)
+      values (s_id, hl_id, 'active');
+    insert into public.review_events (space_id, client_event_id, mode, highlight_id, card_id, rating, reviewed_at)
+      values (s_id, gen_random_uuid(), 'recall', hl_id, card_id, 3, now());
+    insert into public.capture_uploads (space_id, provider, filename, content_type, byte_size, sha256, content_text)
+      values (s_id, 'kindle_clippings', 'b17.txt', 'text/plain', 3, encode(sha256(convert_to('b17', 'UTF8')), 'hex'), 'b17')
+      returning id into up_id;
+    insert into public.capture_events (
+      space_id, provider, idempotency_key, payload_digest, payload, upload_id,
+      destination_project_id, result_document_id, result_highlight_id, result_note_id
+    ) values (
+      s_id, 'kindle_clippings', 'b17-cap-' || idx, repeat('a', 64), '{"kind":"kindle_clippings"}'::jsonb, up_id,
+      proj_id, doc_id, hl_id, note_id
+    );
+    insert into public.sync_ops (space_id, client_op_id, op_kind, payload_hash, status)
+      values (s_id, 'b17-op-' || idx, 'project.create', repeat('b', 64), 'applied');
+    insert into private.api_tokens (space_id, name, token_hash, scopes)
+      values (s_id, 'B17 Token ' || idx, repeat(idx::text, 64), array['space:read']);
+    insert into private.oauth_codes (code_hash, client_id, user_id, space_id, redirect_uri, code_challenge, scopes, expires_at)
+      values ('b17-code-' || idx, 'b17-cascade-client', u_id, s_id, 'http://localhost/cb', repeat('c', 43), array['space:read'], now() + interval '5 minutes');
+    insert into private.oauth_tokens (token_hash, client_id, user_id, space_id, scopes, expires_at)
+      values ('b17-tok-' || idx, 'b17-cascade-client', u_id, s_id, array['space:read'], now() + interval '1 hour');
+    insert into private.space_inbox_slugs (inbox_slug, space_id)
+      values ('b17slug00' || idx, s_id);
+  end loop;
+end $seed_b17$;
+
+-- Non-superuser authenticated owner deletes Space D via public.delete_space_account()
+select set_config('request.jwt.claim.sub', 'd1700001-1111-4111-8111-111111111111', true);
+select set_config('request.jwt.claims', '{"sub":"d1700001-1111-4111-8111-111111111111","role":"authenticated"}', true);
+set local role authenticated;
+
+select is(
+  (select deleted_space_id from public.delete_space_account()),
+  (select d_space from _b17_spaces),
+  'authenticated owner executes public.delete_space_account() and receives deleted_space_id'
+);
+
+select throws_ok(
+  $$select * from public.delete_space_account()$$,
+  'P0002',
+  null,
+  'repeat public.delete_space_account() after deletion fails with P0002'
+);
+
+reset role;
+
+-- Assert 0 leftover rows for Space D across auth.users, public.users, public.spaces, and all 20 Space-linked tables
+select is(
+  (
+    select
+      (select count(*) from auth.users where id = s.d_user)
+      + (select count(*) from public.users where id = s.d_user)
+      + (select count(*) from public.spaces where id = s.d_space)
+      + (select count(*) from public.sources where space_id = s.d_space)
+      + (select count(*) from public.documents where space_id = s.d_space)
+      + (select count(*) from public.document_snapshots where space_id = s.d_space)
+      + (select count(*) from public.highlights where space_id = s.d_space)
+      + (select count(*) from public.notes where space_id = s.d_space)
+      + (select count(*) from public.tags where space_id = s.d_space)
+      + (select count(*) from public.projects where space_id = s.d_space)
+      + (select count(*) from public.project_items where space_id = s.d_space)
+      + (select count(*) from public.knowledge_links where space_id = s.d_space)
+      + (select count(*) from public.chunks where space_id = s.d_space)
+      + (select count(*) from public.recall_cards where space_id = s.d_space)
+      + (select count(*) from public.learning_enrolments where space_id = s.d_space)
+      + (select count(*) from public.review_events where space_id = s.d_space)
+      + (select count(*) from public.capture_uploads where space_id = s.d_space)
+      + (select count(*) from public.capture_events where space_id = s.d_space)
+      + (select count(*) from public.sync_ops where space_id = s.d_space)
+      + (select count(*) from private.api_tokens where space_id = s.d_space)
+      + (select count(*) from private.oauth_codes where space_id = s.d_space)
+      + (select count(*) from private.oauth_tokens where space_id = s.d_space)
+      + (select count(*) from private.space_inbox_slugs where space_id = s.d_space)
+    from _b17_spaces s
+  )::integer,
+  0,
+  'public.delete_space_account() leaves 0 rows for Space D across auth.users, public.users, spaces, and all 20 Space tables'
+);
+
+-- Delete User F via auth.users cascade (Auth Admin deleteUser path)
+select lives_ok(
+  $$delete from auth.users where id = (select f_user from _b17_spaces)$$,
+  'deleting auth.users row for User F cascades cleanly across all 20 Space tables'
+);
+
+select is(
+  (
+    select
+      (select count(*) from auth.users where id = s.f_user)
+      + (select count(*) from public.users where id = s.f_user)
+      + (select count(*) from public.spaces where id = s.f_space)
+      + (select count(*) from public.sources where space_id = s.f_space)
+      + (select count(*) from public.documents where space_id = s.f_space)
+      + (select count(*) from public.document_snapshots where space_id = s.f_space)
+      + (select count(*) from public.highlights where space_id = s.f_space)
+      + (select count(*) from public.notes where space_id = s.f_space)
+      + (select count(*) from public.tags where space_id = s.f_space)
+      + (select count(*) from public.projects where space_id = s.f_space)
+      + (select count(*) from public.project_items where space_id = s.f_space)
+      + (select count(*) from public.knowledge_links where space_id = s.f_space)
+      + (select count(*) from public.chunks where space_id = s.f_space)
+      + (select count(*) from public.recall_cards where space_id = s.f_space)
+      + (select count(*) from public.learning_enrolments where space_id = s.f_space)
+      + (select count(*) from public.review_events where space_id = s.f_space)
+      + (select count(*) from public.capture_uploads where space_id = s.f_space)
+      + (select count(*) from public.capture_events where space_id = s.f_space)
+      + (select count(*) from public.sync_ops where space_id = s.f_space)
+      + (select count(*) from private.api_tokens where space_id = s.f_space)
+      + (select count(*) from private.oauth_codes where space_id = s.f_space)
+      + (select count(*) from private.oauth_tokens where space_id = s.f_space)
+      + (select count(*) from private.space_inbox_slugs where space_id = s.f_space)
+    from _b17_spaces s
+  )::integer,
+  0,
+  'auth.users deletion leaves 0 rows for Space F across auth.users, users, spaces, and all 20 Space tables'
+);
+
+-- Assert Space E keeps 100% of its rows across all 20 Space-linked tables + spaces + users + auth.users (23 tables)
+select is(
+  (
+    select
+      (select count(*) from auth.users where id = s.e_user)
+      + (select count(*) from public.users where id = s.e_user)
+      + (select count(*) from public.spaces where id = s.e_space)
+      + (select count(*) from public.sources where space_id = s.e_space)
+      + (select count(*) from public.documents where space_id = s.e_space)
+      + (select count(*) from public.document_snapshots where space_id = s.e_space)
+      + (select count(*) from public.highlights where space_id = s.e_space)
+      + (select count(*) from public.notes where space_id = s.e_space)
+      + (select count(*) from public.tags where space_id = s.e_space)
+      + (select count(*) from public.projects where space_id = s.e_space)
+      + (select count(*) from public.project_items where space_id = s.e_space)
+      + (select count(*) from public.knowledge_links where space_id = s.e_space)
+      + (select count(*) from public.chunks where space_id = s.e_space)
+      + (select count(*) from public.recall_cards where space_id = s.e_space)
+      + (select count(*) from public.learning_enrolments where space_id = s.e_space)
+      + (select count(*) from public.review_events where space_id = s.e_space)
+      + (select count(*) from public.capture_uploads where space_id = s.e_space)
+      + (select count(*) from public.capture_events where space_id = s.e_space)
+      + (select count(*) from public.sync_ops where space_id = s.e_space)
+      + (select count(*) from private.api_tokens where space_id = s.e_space)
+      + (select count(*) from private.oauth_codes where space_id = s.e_space)
+      + (select count(*) from private.oauth_tokens where space_id = s.e_space)
+      + (select count(*) from private.space_inbox_slugs where space_id = s.e_space)
+    from _b17_spaces s
+  )::integer,
+  24,
+  'sibling Space E preserves all 24 rows across auth.users, users, spaces, and all 20 Space tables (including 2 inbox slugs)'
+);
+
+-- Verify dynamically that every space_id table in public and private was covered (zero untracked space tables)
+select is(
+  (
+    select count(*)::integer
+    from information_schema.columns
+    where table_schema in ('public', 'private')
+      and column_name = 'space_id'
+  ),
+  20,
+  'exact count of space_id tables across public and private is 20 so cascade coverage cannot drift silently'
 );
 
 select * from finish();

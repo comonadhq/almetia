@@ -581,6 +581,7 @@ describe("pilot-m3 B11 sync.push and capture_events pull end-to-end journey", ()
       await parseMcpBody(readOnlyMcpToolsResp),
     );
     expect(mcpTools.result.tools.map((tool) => tool.name).sort()).toEqual([
+      "export_create",
       "space_me",
       "sync_pull",
     ]);

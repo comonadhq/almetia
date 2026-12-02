@@ -7,6 +7,8 @@ import {
   ThemeSwitch,
 } from "@almetia/ui";
 import Link from "next/link";
+import { DeleteSpaceCard } from "@/components/settings/delete-space-card";
+import { ExportRestoreCard } from "@/components/settings/export-restore-card";
 import { TokensManager } from "@/components/settings/tokens-manager";
 
 export default function SettingsPage() {
@@ -17,8 +19,8 @@ export default function SettingsPage() {
           Settings
         </h1>
         <p className="mt-1 text-sm text-muted-foreground">
-          Manage theme preferences and Personal Access Tokens for MCP clients,
-          CLI tools, and the Almetia Desktop companion.
+          Manage theme preferences, Personal Access Tokens, portable Space
+          exports, and account deletion.
         </p>
       </header>
 
@@ -36,6 +38,8 @@ export default function SettingsPage() {
 
       <TokensManager />
 
+      <ExportRestoreCard />
+
       <Card>
         <CardHeader>
           <CardTitle>Newsletter Inbox Address</CardTitle>
@@ -49,6 +53,8 @@ export default function SettingsPage() {
           </CardDescription>
         </CardHeader>
       </Card>
+
+      <DeleteSpaceCard />
     </div>
   );
 }

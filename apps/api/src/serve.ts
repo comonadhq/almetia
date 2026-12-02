@@ -41,6 +41,8 @@ const rateLimitMax =
     : 120;
 
 const spaceDb = bootSpaceDb({ connectionString: databaseUrl });
+const supabaseUrl = process.env.SUPABASE_URL;
+const supabaseServiceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
 const app = createApiApp({
   spaceDb,
   jwks: { jwksUrl },
@@ -48,6 +50,11 @@ const app = createApiApp({
   corsOrigins,
   jobTransport: transport,
   rateLimit: { windowMs: 60_000, maxRequests: rateLimitMax },
+  spaceDelete: {
+    supabaseUrl,
+    supabaseServiceRoleKey,
+    requireAuthAdmin: process.env.NODE_ENV === "production",
+  },
 });
 
 const hostname = process.env.HOST ?? "0.0.0.0";

@@ -10,6 +10,7 @@ import {
   principalSatisfiesDoorScope,
   type SpacePrincipal,
 } from "../auth/jwks";
+import type { SpaceDeleteDeps } from "../services/export";
 
 export interface RestDoorMeta {
   readonly method: "GET" | "POST" | "PATCH" | "DELETE";
@@ -21,6 +22,7 @@ export interface McpDoorMeta {
   readonly title: string;
   readonly description: string;
   readonly readOnly: boolean;
+  readonly destructive?: boolean;
 }
 
 export type DoorMeta =
@@ -43,6 +45,7 @@ export interface TrpcContext {
   readonly authFailureStatus?: 401 | 503;
   readonly authFailureMessage?: string;
   readonly correlationId: string;
+  readonly spaceDeleteDeps?: SpaceDeleteDeps | undefined;
 }
 
 export interface TargetConflictDetails {
