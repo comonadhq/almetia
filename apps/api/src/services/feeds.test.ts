@@ -581,4 +581,158 @@ describe("B23 feeds service and 3-door API", () => {
       .parse(await repeatImport.json());
     expect(repeatBody.pollJobsDispatched).toBe(0);
   });
+
+  test("preserves concurrent feeds.update defaultProjectId changes while polling", async () => {
+    await spaceDb.client`
+      update public.sources set deleted_at = now()
+      where space_id = ${spaceId} and kind = 'rss' and deleted_at is null
+    `;
+
+    const jobTransport = createInMemoryJobTransport();
+    let onFetchHook: (() => Promise<void>) | null = null;
+    let pollMode: "ok" | "not_modified" | "error" = "ok";
+
+    const feedFetcher = async (
+      url: string,
+      options?: GuardedResourceRequestOptions,
+    ): Promise<GuardedResourceResult> => {
+      if (onFetchHook !== null) {
+        await onFetchHook();
+      }
+      if (pollMode === "error") {
+        throw new Error("Simulated upstream timeout");
+      }
+      if (pollMode === "not_modified" && options?.allowNotModified) {
+        return {
+          status: "not_modified",
+          statusCode: 304,
+          finalUrl: url,
+          etag: '"conc-v1"',
+          lastModified: null,
+        };
+      }
+      return {
+        status: "ok",
+        statusCode: 200,
+        finalUrl: url,
+        contentType: "application/rss+xml",
+        etag: '"conc-v1"',
+        lastModified: null,
+        body: buildRssXml("Concurrent Feed", [
+          {
+            guid: `conc-${Date.now()}-${Math.random()}`,
+            title: "Concurrent Entry",
+            link: `https://conc.example.com/posts/${Date.now()}-${Math.floor(Math.random() * 10_000)}`,
+            fullContent: LONG_BODY,
+          },
+        ]),
+      };
+    };
+
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/b23", fetchFn: jwksFetch },
+      jobTransport,
+      feedFetcher,
+    });
+
+    const createProject = async (name: string) => {
+      const resp = await app.request("/v1/projects", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${jwt}`,
+        },
+        body: JSON.stringify({ name }),
+      });
+      return z
+        .object({ project: z.object({ id: z.uuid() }) })
+        .parse(await resp.json()).project.id;
+    };
+
+    const projectA = await createProject("Concurrent Project A");
+    const projectB = await createProject("Concurrent Project B");
+    const projectC = await createProject("Concurrent Project C");
+
+    const subResp = await app.request("/v1/feeds", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        url: "https://conc.example.com/rss.xml",
+        defaultProjectId: projectA,
+      }),
+    });
+    expect(subResp.status).toBe(200);
+    const feedId = z
+      .object({ feed: z.object({ id: z.uuid() }) })
+      .parse(await subResp.json()).feed.id;
+
+    const updateProject = async (nextProjectId: string | null) => {
+      const resp = await app.request("/v1/feeds", {
+        method: "PATCH",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${jwt}`,
+        },
+        body: JSON.stringify({ id: feedId, defaultProjectId: nextProjectId }),
+      });
+      expect(resp.status).toBe(200);
+    };
+
+    const readDefaultProjectId = async () => {
+      const resp = await app.request("/v1/feeds", {
+        headers: { authorization: `Bearer ${jwt}` },
+      });
+      const list = z
+        .object({
+          feeds: z.array(
+            z.object({
+              id: z.uuid(),
+              defaultProjectId: z.uuid().nullable(),
+            }),
+          ),
+        })
+        .parse(await resp.json());
+      return list.feeds.find((f) => f.id === feedId)?.defaultProjectId;
+    };
+
+    pollMode = "ok";
+    onFetchHook = () => updateProject(projectB);
+    await app.request("/v1/feeds/poll", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({ id: feedId }),
+    });
+    expect(await readDefaultProjectId()).toBe(projectB);
+
+    pollMode = "not_modified";
+    onFetchHook = () => updateProject(projectC);
+    await app.request("/v1/feeds/poll", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({ id: feedId }),
+    });
+    expect(await readDefaultProjectId()).toBe(projectC);
+
+    pollMode = "error";
+    onFetchHook = () => updateProject(null);
+    await app.request("/v1/feeds/poll", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({ id: feedId }),
+    });
+    expect(await readDefaultProjectId()).toBeNull();
+  });
 });

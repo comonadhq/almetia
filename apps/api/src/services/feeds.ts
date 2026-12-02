@@ -333,28 +333,34 @@ export async function subscribeFeed(
 
       const existing = existingRows[0];
       if (existing !== undefined) {
-        const currentCursor = parseFeedCursor(existing.cursor);
-        const nextCursor: FeedCursor = {
-          ...currentCursor,
-          siteUrl: resolved.parsed.siteUrl ?? currentCursor.siteUrl ?? null,
+        const cursorPatch: Partial<FeedCursor> = {
+          ...(resolved.parsed.siteUrl !== null
+            ? { siteUrl: resolved.parsed.siteUrl }
+            : {}),
           ...(input.defaultProjectId !== undefined
             ? { defaultProjectId: input.defaultProjectId }
             : {}),
         };
-        await tx
-          .update(sources)
-          .set({
-            ...(input.name !== undefined
-              ? { name: input.name.slice(0, 200) }
-              : {}),
-            cursor: nextCursor,
-          })
-          .where(
-            and(
-              eq(sources.spaceId, principal.spaceId),
-              eq(sources.id, existing.id),
-            ),
-          );
+        if (input.name !== undefined || Object.keys(cursorPatch).length > 0) {
+          await tx
+            .update(sources)
+            .set({
+              ...(input.name !== undefined
+                ? { name: input.name.slice(0, 200) }
+                : {}),
+              ...(Object.keys(cursorPatch).length > 0
+                ? {
+                    cursor: sql`coalesce(${sources.cursor}, '{}'::jsonb) || ${JSON.stringify(cursorPatch)}::jsonb`,
+                  }
+                : {}),
+            })
+            .where(
+              and(
+                eq(sources.spaceId, principal.spaceId),
+                eq(sources.id, existing.id),
+              ),
+            );
+        }
         return { kind: "ok" as const, sourceId: existing.id, created: false };
       }
 
@@ -545,13 +551,10 @@ export async function updateFeed(
         };
       }
 
-      const currentCursor = parseFeedCursor(existing.cursor);
-      const nextCursor: FeedCursor = {
-        ...currentCursor,
-        ...(input.defaultProjectId !== undefined
+      const cursorPatch: Partial<FeedCursor> =
+        input.defaultProjectId !== undefined
           ? { defaultProjectId: input.defaultProjectId }
-          : {}),
-      };
+          : {};
 
       const [updated] = await tx
         .update(sources)
@@ -559,7 +562,11 @@ export async function updateFeed(
           ...(input.name !== undefined
             ? { name: input.name.slice(0, 200) }
             : {}),
-          cursor: nextCursor,
+          ...(Object.keys(cursorPatch).length > 0
+            ? {
+                cursor: sql`coalesce(${sources.cursor}, '{}'::jsonb) || ${JSON.stringify(cursorPatch)}::jsonb`,
+              }
+            : {}),
         })
         .where(
           and(

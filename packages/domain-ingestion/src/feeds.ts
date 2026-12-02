@@ -788,8 +788,7 @@ export async function pollFeedSourceCore(
       });
 
       if (res.status === "not_modified") {
-        const nextCursor: FeedCursor = {
-          ...cursor,
+        const pollPatch: Partial<FeedCursor> = {
           etag: res.etag ?? cursor.etag ?? null,
           lastModified: res.lastModified ?? cursor.lastModified ?? null,
           lastPolledAt: nowIso,
@@ -802,7 +801,10 @@ export async function pollFeedSourceCore(
           async (tx) => {
             await tx
               .update(sources)
-              .set({ lastSyncedAt: now, cursor: nextCursor })
+              .set({
+                lastSyncedAt: now,
+                cursor: sql`coalesce(${sources.cursor}, '{}'::jsonb) || ${JSON.stringify(pollPatch)}::jsonb`,
+              })
               .where(
                 and(
                   eq(sources.spaceId, input.spaceId),
@@ -832,11 +834,9 @@ export async function pollFeedSourceCore(
       nextLastModified = res.lastModified ?? cursor.lastModified ?? null;
     } catch (err) {
       const errorMessage = formatFeedFetchError(err);
-      const nextCursor: FeedCursor = {
-        ...cursor,
+      const errorPatch: Partial<FeedCursor> = {
         lastPolledAt: nowIso,
         lastError: errorMessage,
-        failureCount: (cursor.failureCount ?? 0) + 1,
       };
       await withSpaceTransaction(
         input.spaceDb,
@@ -844,7 +844,9 @@ export async function pollFeedSourceCore(
         async (tx) => {
           await tx
             .update(sources)
-            .set({ cursor: nextCursor })
+            .set({
+              cursor: sql`coalesce(${sources.cursor}, '{}'::jsonb) || ${JSON.stringify(errorPatch)}::jsonb || jsonb_build_object('failureCount', coalesce((${sources.cursor}->>'failureCount')::int, 0) + 1)`,
+            })
             .where(
               and(
                 eq(sources.spaceId, input.spaceId),
@@ -1003,11 +1005,28 @@ export async function pollFeedSourceCore(
     }
   }
 
-  const defaultProjectId = cursor.defaultProjectId ?? null;
   const txResult = await withSpaceTransaction(
     input.spaceDb,
     { userId: input.ownerId, role: "authenticated" },
     async (tx) => {
+      const liveSourceRows = await tx
+        .select({ cursor: sources.cursor })
+        .from(sources)
+        .where(
+          and(
+            eq(sources.spaceId, input.spaceId),
+            eq(sources.id, input.sourceId),
+            isNull(sources.deletedAt),
+          ),
+        )
+        .limit(1)
+        .for("update");
+      const liveCursor =
+        liveSourceRows[0] !== undefined
+          ? parseFeedCursor(liveSourceRows[0].cursor)
+          : cursor;
+      const defaultProjectId = liveCursor.defaultProjectId ?? null;
+
       let activeProjectId: string | null = null;
       let resolvedToInbox = false;
       if (defaultProjectId !== null) {
@@ -1054,13 +1073,12 @@ export async function pollFeedSourceCore(
         }
       }
 
-      const nextCursor: FeedCursor = {
-        ...cursor,
-        etag: hasOverflow ? (cursor.etag ?? null) : nextEtag,
+      const pollPatch: Partial<FeedCursor> = {
+        etag: hasOverflow ? (liveCursor.etag ?? null) : nextEtag,
         lastModified: hasOverflow
-          ? (cursor.lastModified ?? null)
+          ? (liveCursor.lastModified ?? null)
           : nextLastModified,
-        siteUrl: parsedFeed.siteUrl ?? cursor.siteUrl ?? null,
+        siteUrl: parsedFeed.siteUrl ?? liveCursor.siteUrl ?? null,
         initialBackfillLimit: null,
         backfillCompleted: true,
         lastPolledAt: nowIso,
@@ -1074,7 +1092,10 @@ export async function pollFeedSourceCore(
 
       await tx
         .update(sources)
-        .set({ lastSyncedAt: now, cursor: nextCursor })
+        .set({
+          lastSyncedAt: now,
+          cursor: sql`coalesce(${sources.cursor}, '{}'::jsonb) || ${JSON.stringify(pollPatch)}::jsonb`,
+        })
         .where(
           and(
             eq(sources.spaceId, input.spaceId),
