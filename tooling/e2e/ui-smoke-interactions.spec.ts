@@ -214,6 +214,30 @@ smokeTest.describe("Almetia UI axe smoke: portal interactions", () => {
       await expect(page.getByText("Commonplace Craft")).toBeVisible();
 
       await page.goto("/highlights", { waitUntil: "networkidle" });
+      const firstEnrolSwitch = page.getByRole("switch").first();
+      await expect(firstEnrolSwitch).toBeVisible();
+      if ((await firstEnrolSwitch.getAttribute("aria-checked")) !== "true") {
+        await firstEnrolSwitch.click();
+        await expect(firstEnrolSwitch).toHaveAttribute("aria-checked", "true");
+      }
+      const switchBounds = await firstEnrolSwitch.evaluate((sw) => {
+        const thumb = sw.querySelector('[data-slot="switch-thumb"]');
+        const swRect = sw.getBoundingClientRect();
+        const thumbRect = thumb?.getBoundingClientRect();
+        const thumbStyle = thumb ? getComputedStyle(thumb) : null;
+        return {
+          marginLeft: thumbStyle?.marginLeft ?? null,
+          insideTrack: thumbRect
+            ? thumbRect.left >= swRect.left &&
+              thumbRect.right <= swRect.right &&
+              thumbRect.top >= swRect.top &&
+              thumbRect.bottom <= swRect.bottom
+            : false,
+        };
+      });
+      expect(switchBounds.marginLeft).toBe("0px");
+      expect(switchBounds.insideTrack).toBe(true);
+
       const passageField = page.getByLabel("Passage text");
       const noteField = page.getByLabel("Reflection note");
       await passageField.fill(

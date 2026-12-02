@@ -7,35 +7,44 @@ HighlightLengths == {"short", "long"}
 VARIABLES
   viewport,
   highlightLength,
+  switchChecked,
   clampOnPaddedOuter,
   mainOverflowAuto,
   drawerScrollContainer,
+  switchResetsMarginStart,
   lineBleedsIntoPadding,
   drawerControlsReachable,
   singleDocumentScroll,
+  switchThumbInsideTrack,
   settled
 
 vars == <<
   viewport,
   highlightLength,
+  switchChecked,
   clampOnPaddedOuter,
   mainOverflowAuto,
   drawerScrollContainer,
+  switchResetsMarginStart,
   lineBleedsIntoPadding,
   drawerControlsReachable,
   singleDocumentScroll,
+  switchThumbInsideTrack,
   settled
 >>
 
 Init ==
   /\ viewport \in Viewports
   /\ highlightLength \in HighlightLengths
+  /\ switchChecked \in BOOLEAN
   /\ clampOnPaddedOuter = FALSE
   /\ mainOverflowAuto = FALSE
   /\ drawerScrollContainer = TRUE
+  /\ switchResetsMarginStart = TRUE
   /\ lineBleedsIntoPadding = FALSE
   /\ drawerControlsReachable = TRUE
   /\ singleDocumentScroll = TRUE
+  /\ switchThumbInsideTrack = TRUE
   /\ settled = FALSE
 
 RenderLayout ==
@@ -43,8 +52,17 @@ RenderLayout ==
   /\ lineBleedsIntoPadding' = (highlightLength = "long" /\ clampOnPaddedOuter)
   /\ singleDocumentScroll' = ~mainOverflowAuto
   /\ drawerControlsReachable' = (viewport = "desktop" \/ drawerScrollContainer)
+  /\ switchThumbInsideTrack' = (~switchChecked \/ switchResetsMarginStart)
   /\ settled' = TRUE
-  /\ UNCHANGED <<viewport, highlightLength, clampOnPaddedOuter, mainOverflowAuto, drawerScrollContainer>>
+  /\ UNCHANGED <<
+      viewport,
+      highlightLength,
+      switchChecked,
+      clampOnPaddedOuter,
+      mainOverflowAuto,
+      drawerScrollContainer,
+      switchResetsMarginStart
+    >>
 
 Done ==
   /\ settled = TRUE
@@ -62,12 +80,15 @@ Spec ==
 TypeOK ==
   /\ viewport \in Viewports
   /\ highlightLength \in HighlightLengths
+  /\ switchChecked \in BOOLEAN
   /\ clampOnPaddedOuter \in BOOLEAN
   /\ mainOverflowAuto \in BOOLEAN
   /\ drawerScrollContainer \in BOOLEAN
+  /\ switchResetsMarginStart \in BOOLEAN
   /\ lineBleedsIntoPadding \in BOOLEAN
   /\ drawerControlsReachable \in BOOLEAN
   /\ singleDocumentScroll \in BOOLEAN
+  /\ switchThumbInsideTrack \in BOOLEAN
   /\ settled \in BOOLEAN
 
 NoHighlightBleed ==
@@ -78,6 +99,9 @@ SingleDocumentScroll ==
 
 DrawerReachableOnShortMobile ==
   drawerControlsReachable
+
+SwitchThumbWithinTrack ==
+  switchThumbInsideTrack
 
 EventuallySettled ==
   <>[] settled

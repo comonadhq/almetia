@@ -1,7 +1,7 @@
 {
   "version": 1,
   "change": "issue-94-highlights-scroll",
-  "base": "66d32d38aa8117a5fa730d69cdddfe764745316a",
+  "base": "4c2191e186017984df8522336c65b7fb42570023",
   "scope": [
     {
       "path": ".astack/proof/**",
@@ -36,6 +36,10 @@
       "obligation": "I94-CLAMP"
     },
     {
+      "path": "apps/app/src/test/setup.ts",
+      "obligation": "I94-SCROLL"
+    },
+    {
       "path": "formal/Issue94HighlightsScroll.cfg",
       "obligation": "I94-SCROLL"
     },
@@ -50,6 +54,14 @@
     {
       "path": "formal/issue-94-highlights-scroll-links.json",
       "obligation": "I94-CLAMP"
+    },
+    {
+      "path": "packages/ui/src/components/layout.test.tsx",
+      "obligation": "I94-SWITCH"
+    },
+    {
+      "path": "packages/ui/src/components/switch.tsx",
+      "obligation": "I94-SWITCH"
     },
     {
       "path": "tooling/e2e/ui-smoke-interactions.spec.ts",
@@ -76,17 +88,21 @@
       {
         "name": "Mobile navigation drawer keeps all links and account controls reachable by scroll on short viewports",
         "modelRef": "DrawerReachableOnShortMobile"
+      },
+      {
+        "name": "Checked SwitchThumb overrides web.css margin-inline-start auto so the thumb stays inside the track",
+        "modelRef": "SwitchThumbWithinTrack"
       }
     ],
     "adrs": [
       {
-        "file": "docs/adr/0002-effect-lives-at-the-backend-core-and-never-enters-client-bundles.md",
-        "decision": "D1"
+        "file": "docs/adr/0002-effect-stays-inside-domain-and-runtime-packages.md",
+        "decision": "D2"
       }
     ],
     "controls": {
       "matrix": "formal/issue-94-highlights-scroll-links.json",
-      "criteria": ["I94-CLAMP", "I94-SCROLL"]
+      "criteria": ["I94-CLAMP", "I94-SCROLL", "I94-SWITCH"]
     }
   },
   "category": {
@@ -107,6 +123,13 @@
           "path": "apps/app/src/app/(portal)/page.tsx",
           "symbol": "default"
         }
+      },
+      {
+        "name": "SwitchThumb",
+        "link": {
+          "path": "packages/ui/src/components/switch.tsx",
+          "symbol": "SwitchThumb"
+        }
       }
     ],
     "arrows": [
@@ -122,7 +145,7 @@
       }
     ],
     "composites": [],
-    "equality": "Exact DOM class structure and real-browser layout geometry across mobile and desktop viewports",
+    "equality": "Exact DOM class structure and real-browser layout geometry across mobile, desktop, and checked switch states",
     "laws": [
       {
         "law": "id-left",
@@ -133,22 +156,28 @@
         "law": "id-right",
         "status": "witnessed",
         "witness": "control:app-shell-scroll"
+      },
+      {
+        "law": "assoc",
+        "status": "witnessed",
+        "witness": "control:switch-thumb-alignment"
       }
     ],
     "typedWitness": "apps/app/src/test/highlights-scroll.test.tsx"
   },
   "abstraction": {
-    "hides": "Inner unpadded line-clamp wrapping, single-container document scrolling with safe-area clearance, sticky desktop sidebar, and scrollable mobile drawer body inside TodayPage and AppShell.",
+    "hides": "Inner unpadded line-clamp wrapping, single-container document scrolling with safe-area clearance, sticky desktop sidebar, scrollable mobile drawer body, and UI SDK Switch margin reset behind TodayPage, AppShell, and Switch.",
     "callersKnow": [
       "Recent Highlights renders clamped passage text in an unpadded inner <p className=\"line-clamp-3 break-words\"> inside the padded blockquote.",
       "AppShell <main> leaves overflow visible for single native document scroll with safe-area bottom clearance, while desktop <aside> sticks to top-0 within h-dvh.",
-      "AppShell mobile DrawerContent puts navigation links and account controls inside [data-slot=\"drawer-scroll\"] with min-h-0 flex-1 overflow-y-auto."
+      "AppShell mobile DrawerContent puts navigation links and account controls inside [data-slot=\"drawer-scroll\"] with min-h-0 flex-1 overflow-y-auto.",
+      "SwitchThumb resets ms-0 over @ui-sdk/core/web.css so data-checked:translate-x-4 places the thumb strictly inside the track."
     ],
-    "deletionTest": "Re-applying line-clamp-3 directly to the padded blockquote slices line 4 inside bottom padding, re-adding overflow-y-auto on <main> creates a dual-axis auto scroll wrapper, and removing drawer-scroll clips mobile nav controls on short viewports.",
+    "deletionTest": "Re-applying line-clamp-3 to the padded blockquote slices line 4, re-adding overflow-y-auto on <main> traps scroll, removing drawer-scroll clips short mobile drawers, and removing ms-0 from SwitchThumb shifts the checked thumb 13px outside the track.",
     "alternatives": [
       {
-        "name": "Add max-height pixel calculations on blockquote or keep overflow-y-auto on <main>",
-        "rejectedBecause": "Hardcoded max-height drifts with font scaling and line-height changes, whereas an unpadded inner <p className=\"line-clamp-3\"> delegates exact line height clipping to CSS and removing overflow-y-auto restores native iOS document scroll."
+        "name": "Drop translate-x-4 from SwitchThumb and rely only on web.css margin-inline-start: auto",
+        "rejectedBecause": "margin-inline-start: auto jumps instantaneously without smooth CSS transition, whereas ms-0 plus data-checked:translate-x-4 and transition-[translate] slides smoothly inside the borderless 36x20 Geist track."
       }
     ],
     "relation": [
@@ -165,10 +194,17 @@
           "symbol": "AppShell"
         },
         "modelAction": "RenderLayout"
+      },
+      {
+        "concrete": {
+          "path": "packages/ui/src/components/switch.tsx",
+          "symbol": "SwitchThumb"
+        },
+        "modelAction": "RenderLayout"
       }
     ],
     "omitted": [
-      "Real pixel glyph clipping, Chromium computed overflow, and mobile drawer scroll geometry are verified by Playwright and visual screenshots."
+      "Real pixel glyph clipping, Chromium computed overflow, mobile drawer scrolling, and Switch thumb bounding-box containment are verified by Playwright and visual screenshots."
     ]
   },
   "model": {
@@ -176,30 +212,31 @@
     "config": "formal/Issue94HighlightsScroll.cfg",
     "dependencies": [],
     "bounds": [
-      "Mobile short and desktop viewports across short and long Highlights."
+      "Mobile short and desktop viewports across short and long Highlights and unchecked/checked Switch states."
     ],
     "fairness": ["Weak fairness on RenderLayout"],
     "invariants": [
       "TypeOK",
       "NoHighlightBleed",
       "SingleDocumentScroll",
-      "DrawerReachableOnShortMobile"
+      "DrawerReachableOnShortMobile",
+      "SwitchThumbWithinTrack"
     ],
     "properties": ["EventuallySettled"]
   },
   "negative": {
     "file": "formal/Issue94HighlightsScroll.tla",
-    "action": "Init",
-    "original": "  /\\ clampOnPaddedOuter = FALSE",
-    "replacement": "  /\\ clampOnPaddedOuter = TRUE",
-    "defect": "Putting line-clamp on the padded outer blockquote makes line 4 bleed into bottom padding on long Highlights.",
+    "action": "RenderLayout",
+    "original": "  /\\ switchThumbInsideTrack' = (~switchChecked \\/ switchResetsMarginStart)",
+    "replacement": "  /\\ switchThumbInsideTrack' = ~switchChecked",
+    "defect": "Leaving web.css margin-inline-start: auto active alongside data-checked:translate-x-4 pushes SwitchThumb outside the track when checked.",
     "expect": {
       "kind": "invariant",
-      "name": "NoHighlightBleed"
+      "name": "SwitchThumbWithinTrack"
     }
   },
   "limits": [
-    "Finite model checks layout invariants across mobile short and desktop viewports.",
-    "Actual CSS box geometry, line rects, and mobile drawer scroll behavior are verified in Chromium Playwright and unit tests."
+    "Finite model checks layout and switch containment invariants across mobile short and desktop viewports.",
+    "Actual CSS box geometry, line rects, mobile drawer scroll behavior, and Switch pixel containment are verified in Chromium Playwright and unit tests."
   ]
 }
