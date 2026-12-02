@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import {
   bootSpaceDb,
+  captureUploads,
   documents,
   projects,
   type SpaceDb,
@@ -992,5 +993,60 @@ describe("B23 Trigger.dev feed polling and rss/opml capture replay", () => {
       replayTransport.runs.filter((run) => run.taskId === "feeds.poll_source")
         .length,
     ).toBe(1);
+
+    const oversizedOpml = `<?xml version="1.0"?><opml version="2.0"><body><!--${"z".repeat(5 * 1024 * 1024 + 128)}--><outline text="Big" xmlUrl="https://big-replay.example.com/rss.xml"/></body></opml>`;
+    const [oversizedUpload] = await spaceDb.db
+      .insert(captureUploads)
+      .values({
+        spaceId: activeSpaceId,
+        provider: "opml",
+        filename: "big.opml",
+        contentType: "text/xml",
+        byteSize: Buffer.byteLength(oversizedOpml, "utf8"),
+        sha256: "b".repeat(64),
+        contentText: oversizedOpml,
+      })
+      .returning({ id: captureUploads.id });
+    if (oversizedUpload === undefined) {
+      throw new Error("Expected oversizedUpload");
+    }
+    const bigClaim = "33333333-4444-4555-8666-777777777777";
+    const [bigOpmlEvent] = await spaceDb.client<{ readonly id: string }[]>`
+      insert into public.capture_events (
+        space_id,
+        provider,
+        idempotency_key,
+        payload_digest,
+        state,
+        claim_token,
+        lease_expires_at,
+        upload_id,
+        payload
+      ) values (
+        ${activeSpaceId}::uuid,
+        'opml',
+        'opml:replay-oversized-1',
+        'digest-opml-oversized-1',
+        'processing',
+        ${bigClaim}::uuid,
+        now() + interval '5 minutes',
+        ${oversizedUpload.id}::uuid,
+        ${JSON.stringify({ uploadId: oversizedUpload.id })}::jsonb
+      )
+      returning id::text as id
+    `;
+    if (bigOpmlEvent === undefined) throw new Error("Expected bigOpmlEvent");
+    const bigReplay = await executeCaptureReplay(
+      {
+        spaceId: activeSpaceId,
+        captureEventId: bigOpmlEvent.id,
+        claimToken: bigClaim,
+      },
+      { spaceDb, aiLayer: FakeAiLayer, jobTransport: replayTransport },
+    );
+    expect(bigReplay.outcome).toBe("failed");
+    if (bigReplay.outcome === "failed") {
+      expect(bigReplay.errorCode).toBe("opml_payload_too_large");
+    }
   });
 });

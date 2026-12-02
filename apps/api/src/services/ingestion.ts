@@ -22,6 +22,7 @@ import {
   CaptureUploadProviderSchema,
   type CaptureUploadSummary,
   MAX_CAPTURE_UPLOAD_BYTES,
+  MAX_OPML_XML_BYTES,
 } from "@almetia/schemas";
 import { and, eq } from "drizzle-orm";
 import { embedBatchTexts } from "./brain";
@@ -58,6 +59,12 @@ export async function createCaptureUpload(
     return {
       kind: "bad_request",
       message: "Upload content must be between 1 byte and 20 MB",
+    };
+  }
+  if (input.provider === "opml" && byteSize > MAX_OPML_XML_BYTES) {
+    return {
+      kind: "bad_request",
+      message: "OPML payload must be 5 MB or smaller",
     };
   }
   const sha256 = createHash("sha256")

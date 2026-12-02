@@ -55,6 +55,7 @@ import {
   collectUniqueNoteLinks,
   DEFAULT_CAPTURE_PURGE_DAYS,
   HighlightAnchorSchema,
+  MAX_OPML_XML_BYTES,
   NoteLinkInputSchema,
   type PreparedHighlight,
   prepareHighlight,
@@ -1971,6 +1972,12 @@ export async function executeCaptureReplay(
         throw new CaptureReplayRejectedError(
           "missing_opml_payload",
           "Missing OPML XML payload for replay",
+        );
+      }
+      if (Buffer.byteLength(xmlText, "utf8") > MAX_OPML_XML_BYTES) {
+        throw new CaptureReplayRejectedError(
+          "opml_payload_too_large",
+          "OPML payload must be 5 MB or smaller",
         );
       }
       const parsedFeeds = parseOpmlDocument(xmlText);

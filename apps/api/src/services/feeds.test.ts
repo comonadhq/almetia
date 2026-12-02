@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import {
   bootSpaceDb,
+  captureUploads,
   documents,
   projectItems,
   type SpaceDb,
@@ -987,5 +988,54 @@ describe("B23 feeds service and 3-door API", () => {
       .parse(await next304Resp.json());
     expect(next304Body.poll.status).toBe("not_modified");
     expect(next304Body.poll.entriesIngested).toBe(0);
+  });
+
+  test("rejects OPML uploads exceeding 5 MB at upload creation and import", async () => {
+    const oversizedOpml = `<?xml version="1.0"?><opml version="2.0"><body><!--${"x".repeat(5 * 1024 * 1024 + 128)}--><outline text="Too Big" xmlUrl="https://oversized-opml.example.com/rss.xml"/></body></opml>`;
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/b23", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+    });
+
+    const uploadResp = await app.request("/v1/captures/uploads", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        provider: "opml",
+        filename: "oversized.opml",
+        contentType: "text/xml",
+        contentText: oversizedOpml,
+      }),
+    });
+    expect(uploadResp.status).toBe(400);
+
+    const [insertedUpload] = await spaceDb.db
+      .insert(captureUploads)
+      .values({
+        spaceId,
+        provider: "opml",
+        filename: "preexisting-oversized.opml",
+        contentType: "text/xml",
+        byteSize: Buffer.byteLength(oversizedOpml, "utf8"),
+        sha256: sha256Hex(oversizedOpml),
+        contentText: oversizedOpml,
+      })
+      .returning({ id: captureUploads.id });
+    expect(insertedUpload).toBeDefined();
+    if (insertedUpload === undefined) return;
+
+    const importResp = await app.request("/v1/feeds/import-opml", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({ uploadId: insertedUpload.id }),
+    });
+    expect(importResp.status).toBe(400);
   });
 });

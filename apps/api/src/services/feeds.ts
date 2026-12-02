@@ -33,6 +33,7 @@ import {
   type FeedSubscriptionSummary,
   type FeedUpdateInput,
   MAX_FEEDS_PER_SPACE,
+  MAX_OPML_XML_BYTES,
   parseFeedCursor,
   sanitizeFeedRemoteMetadata,
 } from "@almetia/schemas";
@@ -729,6 +730,13 @@ export async function importOpmlFeeds(
     uploadSha256 = loaded.upload.sha256;
   } else {
     xmlText = input.opmlXml ?? "";
+  }
+
+  if (Buffer.byteLength(xmlText, "utf8") > MAX_OPML_XML_BYTES) {
+    return {
+      kind: "bad_request",
+      message: "OPML payload must be 5 MB or smaller",
+    };
   }
 
   let parsedFeeds: ReturnType<typeof parseOpmlDocument>;
