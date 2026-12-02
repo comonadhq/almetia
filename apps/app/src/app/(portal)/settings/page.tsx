@@ -7,9 +7,11 @@ import {
   ThemeSwitch,
 } from "@almetia/ui";
 import Link from "next/link";
+import { BillingCard } from "@/components/settings/billing-card";
 import { DeleteSpaceCard } from "@/components/settings/delete-space-card";
 import { ExportRestoreCard } from "@/components/settings/export-restore-card";
 import { TokensManager } from "@/components/settings/tokens-manager";
+import { WeeklyLoopCard } from "@/components/settings/weekly-loop-card";
 
 export default function SettingsPage() {
   return (
@@ -19,10 +21,15 @@ export default function SettingsPage() {
           Settings
         </h1>
         <p className="mt-1 text-sm text-muted-foreground">
-          Manage theme preferences, Personal Access Tokens, portable Space
-          exports, and account deletion.
+          Manage your trial or subscription plan, weekly reading loop, theme
+          preferences, Personal Access Tokens, portable Space exports, and
+          account deletion.
         </p>
       </header>
+
+      <BillingCard />
+
+      <WeeklyLoopCard />
 
       <Card>
         <CardHeader>

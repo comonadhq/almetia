@@ -5,7 +5,7 @@ import { SITE } from "@/lib/site";
 export const metadata: Metadata = {
   title: "Privacy Policy",
   description:
-    "How Almetia (Comonad) collects, stores, and protects your reading library, highlights, notes, and account data.",
+    "How Almetia (Comonad) collects, stores, and protects your reading library, highlights, notes, billing, and account data.",
   alternates: {
     canonical: `${SITE.url}/privacy`,
   },
@@ -16,7 +16,7 @@ export default function PrivacyPage() {
     <article className="mx-auto max-w-3xl px-6 py-16 sm:py-20">
       <header className="border-b border-border pb-8">
         <p className="font-mono text-xs uppercase tracking-wider text-evergreen">
-          Legal · Updated November 29, 2026
+          Legal Pilot Draft · Updated December 2, 2026
         </p>
         <h1 className="mt-3 font-serif text-4xl font-medium tracking-tight text-foreground">
           Privacy Policy
@@ -28,6 +28,14 @@ export default function PrivacyPage() {
           <span className="font-mono text-sm">app.almetia.com</span>, the
           desktop companion, the mobile app, and the API.
         </p>
+        <p
+          role="note"
+          className="mt-4 rounded-md border border-border bg-muted/40 px-4 py-3 text-xs leading-relaxed text-muted-foreground"
+        >
+          <strong className="text-foreground">Pilot Draft Notice:</strong> This
+          privacy policy draft is prepared for the paid pilot release and awaits
+          final legal counsel sign-off prior to general availability.
+        </p>
       </header>
 
       <div className="mt-10 space-y-8 text-sm leading-7 text-foreground/90">
@@ -38,25 +46,32 @@ export default function PrivacyPage() {
           <p>
             When you create an account with email or Google sign-in, we store
             your email address and authentication identifiers in Supabase Auth
-            to provision your personal Space and private newsletter inbox slug.
+            to provision your personal Space, 14-day cardless trial window, and
+            private newsletter inbox slug.
           </p>
           <p>
             When you import or save reading material, we store your documents,
-            cached snapshots, highlights, annotations, notes, recall schedules,
-            and embeddings inside your isolated Space protected by PostgreSQL
-            row-level security.
+            cached snapshots, highlights, annotations, notes, learning
+            enrolments, review history, and embeddings inside your isolated
+            Space protected by PostgreSQL row-level security.
           </p>
         </section>
 
         <section className="space-y-2.5">
           <h2 className="font-serif text-2xl font-medium text-foreground">
-            2. Local-First &amp; Kindle Credentials
+            2. Local-First, Zero Analytics &amp; Kindle Credentials
           </h2>
           <p>
             Almetia never asks for or stores your Amazon password on our
             servers. Kindle Cloud sync runs strictly inside an isolated browser
             session on your own desktop computer, and offline caches stay in
             local SQLite storage on your devices.
+          </p>
+          <p>
+            Weekly reading loop progress is derived directly from your own Space
+            tables (captures, document reading progress, highlights, and review
+            events). Almetia runs zero third-party behavioral analytics or
+            advertising trackers.
           </p>
         </section>
 
@@ -81,7 +96,7 @@ export default function PrivacyPage() {
           <ul className="list-disc space-y-1.5 pl-5 text-muted-foreground">
             <li>
               <strong className="text-foreground">Supabase</strong> (EU West):
-              PostgreSQL database, pgvector search, and authentication.
+              PostgreSQL database, pgvector search, backups, and authentication.
             </li>
             <li>
               <strong className="text-foreground">Fly.io</strong> (London): API
@@ -93,13 +108,20 @@ export default function PrivacyPage() {
               <code>almetia.com</code>), and AI Gateway routing.
             </li>
             <li>
+              <strong className="text-foreground">Stripe</strong>: Paid plan
+              checkout, recurring subscription billing, and Customer Portal.
+              Payment card details are processed exclusively by Stripe and never
+              stored on Almetia servers.
+            </li>
+            <li>
               <strong className="text-foreground">Resend</strong> (EU West):
               Transactional sign-in emails (<code>mail.almetia.com</code>) and
               inbound newsletter routing (<code>inbox.almetia.com</code>).
             </li>
             <li>
               <strong className="text-foreground">Trigger.dev</strong>:
-              Background document caching and enrichment tasks.
+              Background document caching and enrichment tasks (receiving opaque
+              IDs only).
             </li>
           </ul>
         </section>
@@ -117,12 +139,20 @@ export default function PrivacyPage() {
 
         <section className="space-y-2.5">
           <h2 className="font-serif text-2xl font-medium text-foreground">
-            6. Export, Deletion &amp; Contact
+            6. Portable Export, Account Deletion &amp; Contact
           </h2>
           <p>
-            You own your library and can export your documents, highlights, and
-            notes through our REST API or MCP server at any time. To request
-            account deletion or ask privacy questions, email{" "}
+            You own your library and can download a lossless ZIP and Markdown
+            export of your entire Space or any single Project from Settings, the
+            REST API, or MCP at any time, including after a trial or plan
+            lapses.
+          </p>
+          <p>
+            You can permanently delete your Space and account directly from
+            Settings. Account deletion cancels any active Stripe subscription
+            first, removes your authentication account, and cascades all tenant
+            records across your Space. For privacy questions or manual requests,
+            email{" "}
             <a
               href="mailto:support@comonad.co.uk"
               className="text-primary underline underline-offset-4"

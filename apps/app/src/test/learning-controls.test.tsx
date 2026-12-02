@@ -239,6 +239,47 @@ describe("B14 learning enrolment and Project pause controls [criterion:B14-CONTR
 
   test("Today drops Evergreen auto-recall copy in favor of explicit enrolment review copy", async () => {
     const tracker = installTrpcMock((url) => {
+      if (url.includes("/trpc/billing.status")) {
+        return trpcOk({
+          plan: "trial",
+          entitlement: "active",
+          trialEndsAt: "2026-12-16T00:00:00.000Z",
+          trialDaysRemaining: 14,
+          currentPeriodEnd: null,
+          stripeSubscriptionStatus: null,
+          hasStripeCustomer: false,
+          hasActiveSubscription: false,
+          canUpgrade: true,
+          canManageBilling: false,
+          pricing: { monthlyUsd: 10, annualUsd: 96 },
+        });
+      }
+      if (url.includes("/trpc/metrics.weeklyLoop")) {
+        return trpcOk({
+          windowDays: 7,
+          windowStart: "2026-11-25T00:00:00.000Z",
+          windowEnd: "2026-12-02T00:00:00.000Z",
+          captureOrReadCount: 0,
+          captureEventCount: 0,
+          documentsReadCount: 0,
+          highlightCount: 0,
+          recallOrReflectCount: 0,
+          hasCaptureOrRead: false,
+          hasHighlight: false,
+          hasRecallOrReflect: false,
+          loopCompleted: false,
+          onboarding: {
+            dismissed: true,
+            dismissedAt: "2026-12-01T00:00:00.000Z",
+            completedSteps: {
+              firstCapture: false,
+              firstHighlight: false,
+              firstReview: false,
+              firstExport: false,
+            },
+          },
+        });
+      }
       if (url.includes("/trpc/recall.dailyGet")) {
         return trpcOk({ cards: [], totalDue: 0 });
       }
