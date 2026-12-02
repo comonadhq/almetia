@@ -111,6 +111,7 @@ export function createApiApp(options: CreateApiAppOptions): Hono {
   const stripeWebhookApp = createStripeWebhookApp(options.spaceDb, {
     webhookSecret: options.billing?.webhookSecret,
     nowMs: options.billing?.nowMs,
+    billing: options.billing,
   });
   webhookApp.route("/", stripeWebhookApp);
   app.route("/webhooks", webhookApp);

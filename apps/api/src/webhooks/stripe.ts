@@ -4,6 +4,7 @@ import { logError } from "@almetia/logger";
 import { Hono } from "hono";
 import {
   applyStripeWebhook,
+  type BillingDeps,
   StripeWebhookEventSchema,
 } from "../services/billing";
 
@@ -12,6 +13,7 @@ export const STRIPE_WEBHOOK_MAX_SKEW_SECONDS = 300;
 export interface StripeWebhookOptions {
   readonly webhookSecret?: string | undefined;
   readonly nowMs?: (() => number) | undefined;
+  readonly billing?: BillingDeps | undefined;
 }
 
 /** Signs a raw Stripe webhook payload using Stripe's `t=...,v1=...` HMAC-SHA256 header format. */
@@ -142,7 +144,11 @@ export function createStripeWebhookApp(
     }
 
     try {
-      const result = await applyStripeWebhook(spaceDb, parsedEvent.data);
+      const result = await applyStripeWebhook(
+        spaceDb,
+        parsedEvent.data,
+        options.billing,
+      );
       return c.json({ received: true, ...result }, 200);
     } catch (error) {
       logError("webhooks.stripe_processing_failed", {

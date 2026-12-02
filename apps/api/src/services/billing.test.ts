@@ -19,7 +19,11 @@ import {
   signStripeWebhookPayload,
   verifyStripeWebhookSignature,
 } from "../webhooks/stripe";
-import type { StripeBillingClient } from "./billing";
+import type {
+  StripeBillingClient,
+  StripeOpenCheckoutSession,
+  StripeSubscriptionSummary,
+} from "./billing";
 
 const DB_URL =
   process.env.ALMETIA_TEST_DATABASE_URL ??
@@ -37,32 +41,70 @@ const USER_EXPIRED = "b1811111-1111-4111-8111-111111111102";
 const USER_EXEMPT = "b1811111-1111-4111-8111-111111111103";
 const USER_DELETE = "b1811111-1111-4111-8111-111111111104";
 const USER_METRICS = "b1811111-1111-4111-8111-111111111105";
+const USER_CHECKOUT_RACE = "b1811111-1111-4111-8111-111111111106";
 const ALL_USERS = [
   USER_TRIAL,
   USER_EXPIRED,
   USER_EXEMPT,
   USER_DELETE,
   USER_METRICS,
+  USER_CHECKOUT_RACE,
 ];
 
 function createStubStripeClient(opts?: {
   readonly failCancel?: boolean;
   readonly cancelledSubs?: string[];
+  readonly expiredSessions?: string[];
+  readonly createdCustomers?: string[];
   readonly checkoutCalls?: { customerId: string; priceId: string }[];
+  readonly customerSubscriptions?: Map<string, StripeSubscriptionSummary[]>;
 }): StripeBillingClient {
   let seq = 0;
+  const openSessionsByCustomer = new Map<string, StripeOpenCheckoutSession[]>();
   return {
     async createCustomer({ spaceId }) {
       seq += 1;
-      return { id: `cus_b18_${spaceId.slice(0, 8)}_${String(seq)}` };
+      const id = `cus_b18_${spaceId.slice(0, 8)}_${String(seq)}`;
+      opts?.createdCustomers?.push(id);
+      return { id };
     },
-    async createCheckoutSession({ customerId, priceId }) {
+    async createCheckoutSession({
+      customerId,
+      priceId,
+      successUrl,
+      cancelUrl,
+    }) {
       seq += 1;
-      opts?.checkoutCalls?.push({ customerId, priceId });
-      return {
+      const session = {
         id: `cs_test_${String(seq)}`,
         url: `https://checkout.stripe.com/c/pay/cs_test_${String(seq)}`,
       };
+      opts?.checkoutCalls?.push({ customerId, priceId });
+      const existing = openSessionsByCustomer.get(customerId) ?? [];
+      existing.push({
+        id: session.id,
+        url: session.url,
+        priceId,
+        successUrl,
+        cancelUrl,
+      });
+      openSessionsByCustomer.set(customerId, existing);
+      return session;
+    },
+    async listOpenCheckoutSessions(customerId) {
+      return [...(openSessionsByCustomer.get(customerId) ?? [])];
+    },
+    async expireCheckoutSession(sessionId) {
+      opts?.expiredSessions?.push(sessionId);
+      for (const [custId, list] of openSessionsByCustomer.entries()) {
+        openSessionsByCustomer.set(
+          custId,
+          list.filter((session) => session.id !== sessionId),
+        );
+      }
+    },
+    async listCustomerSubscriptions(customerId) {
+      return [...(opts?.customerSubscriptions?.get(customerId) ?? [])];
     },
     async createPortalSession({ customerId }) {
       return {
@@ -1098,5 +1140,190 @@ describe("B18 billing lifecycle, entitlement gate, and D16 weekly loop metrics",
       firstReview: true,
       firstExport: true,
     });
+  });
+
+  test("prevents multiple payable Checkout sessions across tabs, expires switched intervals, reconciles duplicate subscriptions, and cancels all customer subscriptions on Space delete", async () => {
+    const nowMs = Date.now();
+    const nowSec = Math.floor(nowMs / 1_000);
+    const raceSpaceId = spaceIds.get(USER_CHECKOUT_RACE);
+    const raceJwt = jwts.get(USER_CHECKOUT_RACE);
+    if (!raceSpaceId || !raceJwt) {
+      throw new Error("Expected seeded race test principal");
+    }
+
+    const createdCustomers: string[] = [];
+    const checkoutCalls: { customerId: string; priceId: string }[] = [];
+    const expiredSessions: string[] = [];
+    const cancelledSubs: string[] = [];
+    const customerSubscriptions = new Map<
+      string,
+      StripeSubscriptionSummary[]
+    >();
+    const stripeClient = createStubStripeClient({
+      createdCustomers,
+      checkoutCalls,
+      expiredSessions,
+      cancelledSubs,
+      customerSubscriptions,
+    });
+
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/b18", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+      billing: {
+        stripeClient,
+        priceIdMonthly: "price_monthly_10usd",
+        priceIdAnnual: "price_annual_96usd",
+        webhookSecret: STRIPE_WEBHOOK_SECRET,
+        defaultAppUrl: "http://localhost:3601",
+        nowMs: () => nowMs,
+      },
+    });
+
+    // Two concurrent tabs requesting monthly serialize to one customer and one open session.
+    const [tabOneResp, tabTwoResp] = await Promise.all([
+      app.request("/v1/billing/checkout", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${raceJwt}`,
+        },
+        body: JSON.stringify({ interval: "monthly" }),
+      }),
+      app.request("/v1/billing/checkout", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${raceJwt}`,
+        },
+        body: JSON.stringify({ interval: "monthly" }),
+      }),
+    ]);
+
+    expect(tabOneResp.status).toBe(200);
+    expect(tabTwoResp.status).toBe(200);
+    const tabOne = BillingCheckoutResultSchema.parse(await tabOneResp.json());
+    const tabTwo = BillingCheckoutResultSchema.parse(await tabTwoResp.json());
+    expect(createdCustomers).toHaveLength(1);
+    expect(tabOne.sessionId).toBe(tabTwo.sessionId);
+    expect(tabOne.url).toBe(tabTwo.url);
+    expect(checkoutCalls).toHaveLength(1);
+
+    const customerId = checkoutCalls[0]?.customerId;
+    if (!customerId) throw new Error("Expected customerId");
+
+    // Switching interval to annual expires the previous open monthly session first.
+    const annualResp = await app.request("/v1/billing/checkout", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${raceJwt}`,
+      },
+      body: JSON.stringify({ interval: "annual" }),
+    });
+    expect(annualResp.status).toBe(200);
+    const annualSession = BillingCheckoutResultSchema.parse(
+      await annualResp.json(),
+    );
+    expect(annualSession.sessionId).not.toBe(tabOne.sessionId);
+    expect(expiredSessions).toEqual([tabOne.sessionId]);
+    expect(
+      (await stripeClient.listOpenCheckoutSessions(customerId)).map(
+        (s) => s.id,
+      ),
+    ).toEqual([annualSession.sessionId]);
+
+    // If Stripe already has a live subscription (before webhook arrives), checkout fails 409.
+    customerSubscriptions.set(customerId, [
+      { id: "sub_b18_race_primary", status: "active" },
+    ]);
+    const liveSubConflictResp = await app.request("/v1/billing/checkout", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${raceJwt}`,
+      },
+      body: JSON.stringify({ interval: "annual" }),
+    });
+    expect(liveSubConflictResp.status).toBe(409);
+
+    const sendSignedWebhook = async (event: Record<string, unknown>) => {
+      const raw = JSON.stringify(event);
+      return app.request("/webhooks/stripe", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "stripe-signature": signStripeWebhookPayload(
+            raw,
+            STRIPE_WEBHOOK_SECRET,
+            nowSec,
+          ),
+        },
+        body: raw,
+      });
+    };
+
+    const firstComplete = await sendSignedWebhook({
+      id: "evt_b18_race_checkout_1",
+      type: "checkout.session.completed",
+      created: nowSec,
+      data: {
+        object: {
+          mode: "subscription",
+          payment_status: "paid",
+          customer: customerId,
+          subscription: "sub_b18_race_primary",
+          client_reference_id: raceSpaceId,
+          metadata: { space_id: raceSpaceId },
+        },
+      },
+    });
+    expect(firstComplete.status).toBe(200);
+
+    const duplicateComplete = await sendSignedWebhook({
+      id: "evt_b18_race_checkout_dup",
+      type: "checkout.session.completed",
+      created: nowSec + 5,
+      data: {
+        object: {
+          mode: "subscription",
+          payment_status: "paid",
+          customer: customerId,
+          subscription: "sub_b18_race_duplicate",
+          client_reference_id: raceSpaceId,
+          metadata: { space_id: raceSpaceId },
+        },
+      },
+    });
+    expect(duplicateComplete.status).toBe(200);
+    expect(await duplicateComplete.json()).toMatchObject({
+      received: true,
+      outcome: "ignored_stale",
+      plan: "pro",
+    });
+    expect(cancelledSubs).toContain("sub_b18_race_duplicate");
+
+    // Deleting the Space expires any open Checkout sessions and cancels all active customer subscriptions.
+    customerSubscriptions.set(customerId, [
+      { id: "sub_b18_race_primary", status: "active" },
+      { id: "sub_b18_race_extra", status: "past_due" },
+      { id: "sub_b18_race_already_canceled", status: "canceled" },
+    ]);
+    const deleteResp = await app.request("/v1/space", {
+      method: "DELETE",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${raceJwt}`,
+      },
+      body: JSON.stringify({ confirmation: SPACE_DELETE_CONFIRMATION }),
+    });
+    expect(deleteResp.status).toBe(200);
+    expect(expiredSessions).toContain(annualSession.sessionId);
+    expect(cancelledSubs).toEqual([
+      "sub_b18_race_duplicate",
+      "sub_b18_race_primary",
+      "sub_b18_race_extra",
+    ]);
   });
 });

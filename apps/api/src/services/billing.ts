@@ -16,6 +16,19 @@ import Stripe from "stripe";
 import { z } from "zod";
 import type { CancelStripeSubscriptionResult } from "./export";
 
+export interface StripeOpenCheckoutSession {
+  readonly id: string;
+  readonly url: string | null;
+  readonly priceId: string | null;
+  readonly successUrl: string | null;
+  readonly cancelUrl: string | null;
+}
+
+export interface StripeSubscriptionSummary {
+  readonly id: string;
+  readonly status: StripeSubscriptionStatus;
+}
+
 export interface StripeBillingClient {
   readonly createCustomer: (input: {
     readonly spaceId: string;
@@ -28,6 +41,13 @@ export interface StripeBillingClient {
     readonly successUrl: string;
     readonly cancelUrl: string;
   }) => Promise<{ readonly id: string; readonly url: string }>;
+  readonly listOpenCheckoutSessions: (
+    customerId: string,
+  ) => Promise<readonly StripeOpenCheckoutSession[]>;
+  readonly expireCheckoutSession: (sessionId: string) => Promise<void>;
+  readonly listCustomerSubscriptions: (
+    customerId: string,
+  ) => Promise<readonly StripeSubscriptionSummary[]>;
   readonly createPortalSession: (input: {
     readonly customerId: string;
     readonly returnUrl: string;
@@ -152,7 +172,7 @@ export function createStripeBillingClient(
         customer: customerId,
         client_reference_id: spaceId,
         line_items: [{ price: priceId, quantity: 1 }],
-        metadata: { space_id: spaceId },
+        metadata: { space_id: spaceId, price_id: priceId },
         subscription_data: {
           metadata: { space_id: spaceId },
         },
@@ -163,6 +183,50 @@ export function createStripeBillingClient(
         throw new Error("Stripe Checkout session missing redirect URL");
       }
       return { id: session.id, url: session.url };
+    },
+
+    async listOpenCheckoutSessions(customerId) {
+      const sessions = await stripe.checkout.sessions.list({
+        customer: customerId,
+        status: "open",
+        limit: 100,
+      });
+      return sessions.data.map((session) => ({
+        id: session.id,
+        url: session.url,
+        priceId: session.metadata?.price_id ?? null,
+        successUrl: session.success_url,
+        cancelUrl: session.cancel_url,
+      }));
+    },
+
+    async expireCheckoutSession(sessionId) {
+      try {
+        await stripe.checkout.sessions.expire(sessionId);
+      } catch (error) {
+        if (isStripeResourceMissingError(error)) {
+          return;
+        }
+        throw error;
+      }
+    },
+
+    async listCustomerSubscriptions(customerId) {
+      const subscriptions = await stripe.subscriptions.list({
+        customer: customerId,
+        status: "all",
+        limit: 100,
+      });
+      const out: StripeSubscriptionSummary[] = [];
+      for (const subscription of subscriptions.data) {
+        const parsedStatus = StripeSubscriptionStatusSchema.safeParse(
+          subscription.status,
+        );
+        if (parsedStatus.success) {
+          out.push({ id: subscription.id, status: parsedStatus.data });
+        }
+      }
+      return out;
     },
 
     async createPortalSession({ customerId, returnUrl }) {
@@ -247,6 +311,20 @@ function validateRedirectUrl(
   return parsed.toString();
 }
 
+function isEntitledStripeSubscriptionStatus(
+  status: StripeSubscriptionStatus | null,
+): boolean {
+  return status === "active" || status === "trialing" || status === "past_due";
+}
+
+function isCancellableStripeSubscriptionStatus(
+  status: StripeSubscriptionStatus | null,
+): boolean {
+  return (
+    status !== null && status !== "canceled" && status !== "incomplete_expired"
+  );
+}
+
 function hasActivePaidSubscription(row: {
   readonly plan: SpacePlan;
   readonly stripe_subscription_id: string | null;
@@ -262,9 +340,7 @@ function hasActivePaidSubscription(row: {
   }
   return (
     row.stripe_subscription_id !== null &&
-    (row.stripe_subscription_status === "active" ||
-      row.stripe_subscription_status === "trialing" ||
-      row.stripe_subscription_status === "past_due")
+    isEntitledStripeSubscriptionStatus(row.stripe_subscription_status)
   );
 }
 
@@ -307,124 +383,198 @@ export async function getSpaceBillingStatus(
   );
 }
 
-/** Creates a Stripe Checkout session for a `trial` or `lapsed` Space. */
+/** Creates or reuses a single Stripe Checkout session for a `trial` or `lapsed` Space. */
 export async function createCheckoutSession(
   spaceDb: SpaceDb,
   actor: { readonly userId: string; readonly spaceId: string },
   input: BillingCheckoutInput,
   deps?: BillingDeps,
 ): Promise<BillingSessionOutcome<BillingCheckoutResult>> {
-  const rawSpaces = await spaceDb.db.execute(sql`
-    select
-      id,
-      owner_id,
-      plan,
-      trial_ends_at,
-      stripe_customer_id,
-      stripe_subscription_id,
-      stripe_subscription_status,
-      current_period_end
-    from public.spaces
-    where id = ${actor.spaceId}
-    limit 1
-  `);
-  const spaceRows = z.array(SpaceBillingRowSchema).parse(Array.from(rawSpaces));
-  const spaceRow = spaceRows[0];
-  if (spaceRow === undefined) {
-    return { kind: "not_found", message: "Space not found" };
-  }
+  return spaceDb.db.transaction(async (tx) => {
+    await tx.execute(sql`
+      select pg_advisory_xact_lock(
+        hashtext('almetia:billing:checkout'),
+        hashtext(${actor.spaceId})
+      )
+    `);
 
-  if (hasActivePaidSubscription(spaceRow)) {
-    return {
-      kind: "conflict",
-      message:
-        "Space already has an active plan. Manage billing from the customer portal.",
-    };
-  }
+    const rawSpaces = await tx.execute(sql`
+      select
+        id,
+        owner_id,
+        plan,
+        trial_ends_at,
+        stripe_customer_id,
+        stripe_subscription_id,
+        stripe_subscription_status,
+        current_period_end
+      from public.spaces
+      where id = ${actor.spaceId}
+      limit 1
+    `);
+    const spaceRows = z
+      .array(SpaceBillingRowSchema)
+      .parse(Array.from(rawSpaces));
+    const spaceRow = spaceRows[0];
+    if (spaceRow === undefined) {
+      return { kind: "not_found", message: "Space not found" };
+    }
 
-  const allowedOrigins = resolveAllowedOrigins(deps);
-  const appBaseUrl = resolveDefaultAppUrl(deps);
-  const successUrl = validateRedirectUrl(
-    input.successUrl ?? `${appBaseUrl}/settings?billing=success`,
-    allowedOrigins,
-  );
-  const cancelUrl = validateRedirectUrl(
-    input.cancelUrl ?? `${appBaseUrl}/settings?billing=canceled`,
-    allowedOrigins,
-  );
-  if (successUrl === null || cancelUrl === null) {
-    return {
-      kind: "bad_request",
-      message: "Redirect URL origin is not allowed",
-    };
-  }
+    if (hasActivePaidSubscription(spaceRow)) {
+      return {
+        kind: "conflict",
+        message:
+          "Space already has an active plan. Manage billing from the customer portal.",
+      };
+    }
 
-  const priceId = (
-    input.interval === "monthly"
-      ? (deps?.priceIdMonthly ?? process.env.STRIPE_PRICE_ID_MONTHLY)
-      : (deps?.priceIdAnnual ?? process.env.STRIPE_PRICE_ID_ANNUAL)
-  )?.trim();
-  const stripeClient = resolveStripeClient(deps);
-  if (stripeClient === null || !priceId) {
-    return {
-      kind: "unavailable",
-      message: "Stripe billing is not configured",
-    };
-  }
+    const allowedOrigins = resolveAllowedOrigins(deps);
+    const appBaseUrl = resolveDefaultAppUrl(deps);
+    const successUrl = validateRedirectUrl(
+      input.successUrl ?? `${appBaseUrl}/settings?billing=success`,
+      allowedOrigins,
+    );
+    const cancelUrl = validateRedirectUrl(
+      input.cancelUrl ?? `${appBaseUrl}/settings?billing=canceled`,
+      allowedOrigins,
+    );
+    if (successUrl === null || cancelUrl === null) {
+      return {
+        kind: "bad_request",
+        message: "Redirect URL origin is not allowed",
+      };
+    }
 
-  let customerId = spaceRow.stripe_customer_id;
-  if (customerId === null) {
-    const userRows = await spaceDb.db
-      .select({ email: users.email })
-      .from(users)
-      .where(eq(users.id, actor.userId))
-      .limit(1);
-    const email = userRows[0]?.email ?? null;
+    const priceId = (
+      input.interval === "monthly"
+        ? (deps?.priceIdMonthly ?? process.env.STRIPE_PRICE_ID_MONTHLY)
+        : (deps?.priceIdAnnual ?? process.env.STRIPE_PRICE_ID_ANNUAL)
+    )?.trim();
+    const stripeClient = resolveStripeClient(deps);
+    if (stripeClient === null || !priceId) {
+      return {
+        kind: "unavailable",
+        message: "Stripe billing is not configured",
+      };
+    }
+
+    let customerId = spaceRow.stripe_customer_id;
+    if (customerId === null) {
+      const userRows = await tx
+        .select({ email: users.email })
+        .from(users)
+        .where(eq(users.id, actor.userId))
+        .limit(1);
+      const email = userRows[0]?.email ?? null;
+      try {
+        const created = await stripeClient.createCustomer({
+          spaceId: actor.spaceId,
+          email,
+        });
+        const updated = await tx.execute(sql`
+          update public.spaces
+          set stripe_customer_id = coalesce(stripe_customer_id, ${created.id})
+          where id = ${actor.spaceId}
+          returning stripe_customer_id
+        `);
+        const persisted = z
+          .array(z.object({ stripe_customer_id: z.string().min(1) }))
+          .parse(Array.from(updated));
+        customerId = persisted[0]?.stripe_customer_id ?? created.id;
+      } catch {
+        return {
+          kind: "upstream_error",
+          message: "Stripe customer creation failed",
+        };
+      }
+    }
+
     try {
-      const created = await stripeClient.createCustomer({
+      const customerSubscriptions =
+        await stripeClient.listCustomerSubscriptions(customerId);
+      if (
+        customerSubscriptions.some((sub) =>
+          isEntitledStripeSubscriptionStatus(sub.status),
+        )
+      ) {
+        return {
+          kind: "conflict",
+          message:
+            "Space already has an active plan. Manage billing from the customer portal.",
+        };
+      }
+
+      const openSessions =
+        await stripeClient.listOpenCheckoutSessions(customerId);
+      const reusableSession = openSessions.find(
+        (session) =>
+          session.url !== null &&
+          session.url.length > 0 &&
+          session.priceId === priceId &&
+          session.successUrl === successUrl &&
+          session.cancelUrl === cancelUrl,
+      );
+
+      for (const openSession of openSessions) {
+        if (openSession.id === reusableSession?.id) {
+          continue;
+        }
+        try {
+          await stripeClient.expireCheckoutSession(openSession.id);
+        } catch {
+          const refreshedSubscriptions =
+            await stripeClient.listCustomerSubscriptions(customerId);
+          if (
+            refreshedSubscriptions.some((sub) =>
+              isEntitledStripeSubscriptionStatus(sub.status),
+            )
+          ) {
+            return {
+              kind: "conflict",
+              message:
+                "Space already has an active plan. Manage billing from the customer portal.",
+            };
+          }
+          return {
+            kind: "upstream_error",
+            message: "Stripe checkout session expiration failed",
+          };
+        }
+      }
+
+      if (reusableSession !== undefined && reusableSession.url !== null) {
+        return {
+          kind: "ok",
+          value: {
+            sessionId: reusableSession.id,
+            url: reusableSession.url,
+            interval: input.interval,
+          },
+        };
+      }
+
+      const session = await stripeClient.createCheckoutSession({
+        customerId,
+        priceId,
         spaceId: actor.spaceId,
-        email,
+        successUrl,
+        cancelUrl,
       });
-      const updated = await spaceDb.db.execute(sql`
-        update public.spaces
-        set stripe_customer_id = coalesce(stripe_customer_id, ${created.id})
-        where id = ${actor.spaceId}
-        returning stripe_customer_id
-      `);
-      const persisted = z
-        .array(z.object({ stripe_customer_id: z.string().min(1) }))
-        .parse(Array.from(updated));
-      customerId = persisted[0]?.stripe_customer_id ?? created.id;
+      return {
+        kind: "ok",
+        value: {
+          sessionId: session.id,
+          url: session.url,
+          interval: input.interval,
+        },
+      };
     } catch {
       return {
         kind: "upstream_error",
-        message: "Stripe customer creation failed",
+        message: "Stripe checkout session creation failed",
       };
     }
-  }
-
-  try {
-    const session = await stripeClient.createCheckoutSession({
-      customerId,
-      priceId,
-      spaceId: actor.spaceId,
-      successUrl,
-      cancelUrl,
-    });
-    return {
-      kind: "ok",
-      value: {
-        sessionId: session.id,
-        url: session.url,
-        interval: input.interval,
-      },
-    };
-  } catch {
-    return {
-      kind: "upstream_error",
-      message: "Stripe checkout session creation failed",
-    };
-  }
+  });
 }
 
 /** Creates a Stripe Billing Portal session for a Space with an existing Stripe customer. */
@@ -489,14 +639,14 @@ export async function createPortalSession(
   }
 }
 
-/** Cancels a Space's active Stripe subscription before account deletion. */
+/** Cancels a Space's active Stripe subscriptions and open Checkout sessions before account deletion. */
 export async function cancelStripePlan(
   spaceDb: SpaceDb,
   input: { readonly spaceId: string; readonly userId: string },
   deps?: BillingDeps,
 ): Promise<CancelStripeSubscriptionResult> {
   const rawSpaces = await spaceDb.db.execute(sql`
-    select stripe_subscription_id, stripe_subscription_status
+    select stripe_customer_id, stripe_subscription_id, stripe_subscription_status
     from public.spaces
     where id = ${input.spaceId}
     limit 1
@@ -504,16 +654,21 @@ export async function cancelStripePlan(
   const rows = z
     .array(
       z.object({
+        stripe_customer_id: z.string().nullable(),
         stripe_subscription_id: z.string().nullable(),
-        stripe_subscription_status: z.string().nullable(),
+        stripe_subscription_status: StripeSubscriptionStatusSchema.nullable(),
       }),
     )
     .parse(Array.from(rawSpaces));
   const row = rows[0];
+  const hasStoredCancellableSub =
+    row !== undefined &&
+    row.stripe_subscription_id !== null &&
+    row.stripe_subscription_status !== "canceled" &&
+    row.stripe_subscription_status !== "incomplete_expired";
   if (
     row === undefined ||
-    row.stripe_subscription_id === null ||
-    row.stripe_subscription_status === "canceled"
+    (!hasStoredCancellableSub && row.stripe_customer_id === null)
   ) {
     return { ok: true, cancelled: false };
   }
@@ -529,10 +684,37 @@ export async function cancelStripePlan(
   }
 
   try {
-    const result = await stripeClient.cancelSubscription(
-      row.stripe_subscription_id,
-    );
-    return { ok: true, cancelled: result.cancelled };
+    const subscriptionIds = new Set<string>();
+    if (hasStoredCancellableSub && row.stripe_subscription_id !== null) {
+      subscriptionIds.add(row.stripe_subscription_id);
+    }
+
+    if (row.stripe_customer_id !== null) {
+      const openSessions = await stripeClient.listOpenCheckoutSessions(
+        row.stripe_customer_id,
+      );
+      for (const openSession of openSessions) {
+        await stripeClient.expireCheckoutSession(openSession.id);
+      }
+
+      const customerSubs = await stripeClient.listCustomerSubscriptions(
+        row.stripe_customer_id,
+      );
+      for (const sub of customerSubs) {
+        if (isCancellableStripeSubscriptionStatus(sub.status)) {
+          subscriptionIds.add(sub.id);
+        }
+      }
+    }
+
+    let cancelledAny = false;
+    for (const subscriptionId of subscriptionIds) {
+      const result = await stripeClient.cancelSubscription(subscriptionId);
+      if (result.cancelled) {
+        cancelledAny = true;
+      }
+    }
+    return { ok: true, cancelled: cancelledAny };
   } catch {
     return {
       ok: false,
@@ -700,8 +882,10 @@ function isReplaceableSubscriptionState(
 export async function applyStripeWebhook(
   spaceDb: SpaceDb,
   event: ParsedStripeWebhookEvent,
+  deps?: BillingDeps,
 ): Promise<ApplyStripeWebhookResult> {
   const eventCreatedAtIso = new Date(event.created * 1_000).toISOString();
+  const stripeClient = resolveStripeClient(deps);
 
   return spaceDb.db.transaction(async (tx) => {
     const insertedRaw = await tx.execute(sql`
@@ -849,6 +1033,36 @@ export async function applyStripeWebhook(
       return finalizeEvent("ignored_deleted_space", null, null);
     }
 
+    const cancelDuplicateSubscriptionIfNeeded = async (): Promise<void> => {
+      if (
+        stripeClient === null ||
+        subscriptionId === null ||
+        targetSpace.stripe_subscription_id === null ||
+        targetSpace.stripe_subscription_id === subscriptionId ||
+        isReplaceableSubscriptionState(
+          targetSpace.plan,
+          targetSpace.stripe_subscription_status,
+        )
+      ) {
+        return;
+      }
+      if (event.type === "checkout.session.completed") {
+        await stripeClient.cancelSubscription(subscriptionId);
+        return;
+      }
+      if (event.type === "customer.subscription.created") {
+        const parsedStatus = StripeSubscriptionStatusSchema.safeParse(
+          obj.status,
+        );
+        if (
+          parsedStatus.success &&
+          isCancellableStripeSubscriptionStatus(parsedStatus.data)
+        ) {
+          await stripeClient.cancelSubscription(subscriptionId);
+        }
+      }
+    };
+
     if (
       targetSpace.stripe_customer_id !== null &&
       customerId !== null &&
@@ -858,6 +1072,7 @@ export async function applyStripeWebhook(
         targetSpace.stripe_subscription_status,
       )
     ) {
+      await cancelDuplicateSubscriptionIfNeeded();
       return finalizeEvent("ignored_stale", targetSpace.id, targetSpace.plan);
     }
 
@@ -871,6 +1086,7 @@ export async function applyStripeWebhook(
       limit 1
     `);
     if (Array.from(newerEventRaw).length > 0) {
+      await cancelDuplicateSubscriptionIfNeeded();
       return finalizeEvent("ignored_stale", targetSpace.id, targetSpace.plan);
     }
 
@@ -908,6 +1124,7 @@ export async function applyStripeWebhook(
             targetSpace.stripe_subscription_status,
           )
         ) {
+          await cancelDuplicateSubscriptionIfNeeded();
           return finalizeEvent(
             "ignored_stale",
             targetSpace.id,
@@ -946,6 +1163,7 @@ export async function applyStripeWebhook(
               targetSpace.stripe_subscription_status,
             )
           ) {
+            await cancelDuplicateSubscriptionIfNeeded();
             return finalizeEvent(
               "ignored_stale",
               targetSpace.id,

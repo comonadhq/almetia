@@ -32,7 +32,10 @@ import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { z } from "zod";
 import { createApiApp } from "../../apps/api/src/app";
 import type { FetchLike } from "../../apps/api/src/auth/jwks";
-import type { StripeBillingClient } from "../../apps/api/src/services/billing";
+import type {
+  StripeBillingClient,
+  StripeOpenCheckoutSession,
+} from "../../apps/api/src/services/billing";
 import { signStripeWebhookPayload } from "../../apps/api/src/webhooks/stripe";
 
 const DB_URL =
@@ -44,17 +47,47 @@ const STRIPE_SECRET = "whsec_b18_pilot_5stage_secret_0123456789";
 
 function createPilotStripeClient(cancelled: string[]): StripeBillingClient {
   let seq = 0;
+  const openSessionsByCustomer = new Map<string, StripeOpenCheckoutSession[]>();
   return {
     async createCustomer({ spaceId }) {
       seq += 1;
       return { id: `cus_pilot_${spaceId.slice(0, 8)}_${String(seq)}` };
     },
-    async createCheckoutSession({ priceId }) {
+    async createCheckoutSession({
+      customerId,
+      priceId,
+      successUrl,
+      cancelUrl,
+    }) {
       seq += 1;
-      return {
+      const session = {
         id: `cs_pilot_${String(seq)}`,
         url: `https://checkout.stripe.com/c/pay/${priceId}_${String(seq)}`,
       };
+      const existing = openSessionsByCustomer.get(customerId) ?? [];
+      existing.push({
+        id: session.id,
+        url: session.url,
+        priceId,
+        successUrl,
+        cancelUrl,
+      });
+      openSessionsByCustomer.set(customerId, existing);
+      return session;
+    },
+    async listOpenCheckoutSessions(customerId) {
+      return [...(openSessionsByCustomer.get(customerId) ?? [])];
+    },
+    async expireCheckoutSession(sessionId) {
+      for (const [custId, list] of openSessionsByCustomer.entries()) {
+        openSessionsByCustomer.set(
+          custId,
+          list.filter((session) => session.id !== sessionId),
+        );
+      }
+    },
+    async listCustomerSubscriptions() {
+      return [];
     },
     async createPortalSession({ customerId }) {
       return { url: `https://billing.stripe.com/p/session/${customerId}` };
