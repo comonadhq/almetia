@@ -370,7 +370,9 @@ export interface SpaceProjectPauseScope {
 export async function resolveSpaceProjectPauseScope(
   tx: AlmetiaDb,
   spaceId: string,
+  options?: { readonly isAgent?: boolean },
 ): Promise<SpaceProjectPauseScope> {
+  const isAgent = options?.isAgent ?? false;
   const activeProjectRows = await tx
     .select({
       id: projects.id,
@@ -446,38 +448,58 @@ export async function resolveSpaceProjectPauseScope(
 
   const activeDocIds =
     allDocIds.size > 0
-      ? new Set(
-          (
-            await tx
-              .select({ id: documents.id })
-              .from(documents)
-              .where(
-                and(
-                  eq(documents.spaceId, spaceId),
-                  inArray(documents.id, Array.from(allDocIds)),
-                  isNull(documents.deletedAt),
-                ),
-              )
-          ).map((r) => r.id),
-        )
+      ? isAgent
+        ? new Set(
+            Array.from(
+              await tx.execute<{ id: string }>(
+                sql`select id::text as id from private.grant_document_ids('recall:read') as id`,
+              ),
+            )
+              .map((r) => r.id)
+              .filter((id) => allDocIds.has(id)),
+          )
+        : new Set(
+            (
+              await tx
+                .select({ id: documents.id })
+                .from(documents)
+                .where(
+                  and(
+                    eq(documents.spaceId, spaceId),
+                    inArray(documents.id, Array.from(allDocIds)),
+                    isNull(documents.deletedAt),
+                  ),
+                )
+            ).map((r) => r.id),
+          )
       : new Set<string>();
 
   const activeNoteIds =
     allNoteIds.size > 0
-      ? new Set(
-          (
-            await tx
-              .select({ id: notes.id })
-              .from(notes)
-              .where(
-                and(
-                  eq(notes.spaceId, spaceId),
-                  inArray(notes.id, Array.from(allNoteIds)),
-                  isNull(notes.deletedAt),
-                ),
-              )
-          ).map((r) => r.id),
-        )
+      ? isAgent
+        ? new Set(
+            Array.from(
+              await tx.execute<{ id: string }>(
+                sql`select id::text as id from private.grant_note_ids('recall:read') as id`,
+              ),
+            )
+              .map((r) => r.id)
+              .filter((id) => allNoteIds.has(id)),
+          )
+        : new Set(
+            (
+              await tx
+                .select({ id: notes.id })
+                .from(notes)
+                .where(
+                  and(
+                    eq(notes.spaceId, spaceId),
+                    inArray(notes.id, Array.from(allNoteIds)),
+                    isNull(notes.deletedAt),
+                  ),
+                )
+            ).map((r) => r.id),
+          )
       : new Set<string>();
 
   const highlightFilters = [];
@@ -1391,7 +1413,9 @@ export async function getDailyReviewPlan(
       (now.getUTCMonth() + 1) * 100 +
       now.getUTCDate();
 
-  const pauseScope = await resolveSpaceProjectPauseScope(tx, spaceId);
+  const pauseScope = await resolveSpaceProjectPauseScope(tx, spaceId, {
+    isAgent,
+  });
 
   let targetProjectSubjects: ReadonlySet<string> | null = null;
   if (input.projectId !== undefined) {

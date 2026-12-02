@@ -512,19 +512,23 @@ describe("B19 Agent Grant lifecycle", () => {
     const unreadDocId = randomUUID();
     const unreadHighlightId = randomUUID();
     const unreadCardId = randomUUID();
+    const inheritedHighlightId = randomUUID();
+    const inheritedCardId = randomUUID();
     const recallTokenId = randomUUID();
     const recallPat = `alm_pat_${randomUUID()}`;
     await db.client`insert into public.documents (id, space_id, kind, title, reading_status, brain_status)
       values (${unreadDocId}, ${space}, 'web', 'Unread Inbox Draft', 'inbox', 'none')`;
     await db.client`insert into public.project_items (space_id, project_id, document_id)
       values (${space}, ${ids.projectA}, ${unreadDocId})`;
-    await db.client`insert into public.highlights (id, space_id, document_id, text, content_hash)
-      values (${unreadHighlightId}, ${space}, ${unreadDocId}, 'Unread passage never due', 'b19-unread-none')`;
+    await db.client`insert into public.highlights (id, space_id, document_id, text, content_hash) values
+      (${unreadHighlightId}, ${space}, ${unreadDocId}, 'Unread passage never due', 'b19-unread-none'),
+      (${inheritedHighlightId}, ${space}, ${ids.documentA}, 'Inherited passage without direct membership', 'b19-inherited-doc-only')`;
     await db.client`insert into public.learning_enrolments (space_id, highlight_id, status)
-      values (${space}, ${ids.highlightA}, 'active'), (${space}, ${unreadHighlightId}, 'active')
+      values (${space}, ${ids.highlightA}, 'active'), (${space}, ${unreadHighlightId}, 'active'), (${space}, ${inheritedHighlightId}, 'active')
       on conflict do nothing`;
-    await db.client`insert into public.recall_cards (id, space_id, highlight_id, mode, front, back, due_at)
-      values (${unreadCardId}, ${space}, ${unreadHighlightId}, 'qa', 'Unread question', 'Unread answer', now() - interval '1 hour')`;
+    await db.client`insert into public.recall_cards (id, space_id, highlight_id, mode, front, back, due_at) values
+      (${unreadCardId}, ${space}, ${unreadHighlightId}, 'qa', 'Unread question', 'Unread answer', now() - interval '1 hour'),
+      (${inheritedCardId}, ${space}, ${inheritedHighlightId}, 'qa', 'Inherited question', 'Inherited answer', now() - interval '1 hour')`;
     await db.client`update public.recall_cards set due_at = now() - interval '1 hour' where space_id = ${space} and highlight_id = ${ids.highlightA}`;
     await db.client`insert into private.api_tokens (id, space_id, name, token_hash, scopes)
       values (${recallTokenId}, ${space}, 'Recall Only PAT', ${hash(recallPat)}, array['recall:read', 'highlights:read'])`;
@@ -604,6 +608,29 @@ describe("B19 Agent Grant lifecycle", () => {
         agentDaily.reflect.map((item) => item.subject.highlightId),
       ).not.toContain(unreadHighlightId);
 
+      await db.client`update private.api_tokens set scopes = array['projects:read', 'recall:read', 'highlights:read'] where id = ${recallTokenId}`;
+      await db.client`update public.agent_grants set operations = array['projects:read', 'recall:read', 'highlights:read'] where api_token_id = ${recallTokenId}`;
+      const projectFilteredRes = await rest(
+        `/review/daily?projectId=${ids.projectA}`,
+        recallPat,
+      );
+      expect(projectFilteredRes.status).toBe(200);
+      const projectFiltered = dailySchema.parse(
+        await projectFilteredRes.json(),
+      );
+      expect(
+        projectFiltered.recall.some(
+          (item) =>
+            item.cardId === inheritedCardId &&
+            item.subject.kind === "highlight" &&
+            item.subject.highlightId === inheritedHighlightId &&
+            item.documentTitle === null,
+        ),
+      ).toBe(true);
+      expect(projectFiltered.recall.map((item) => item.cardId)).not.toContain(
+        unreadCardId,
+      );
+
       const agentQueueRes = await rest("/recall/daily", recallPat);
       expect(agentQueueRes.status).toBe(200);
       const agentQueue = recallQueueSchema.parse(await agentQueueRes.json());
@@ -614,9 +641,9 @@ describe("B19 Agent Grant lifecycle", () => {
         unreadCardId,
       );
     } finally {
-      await db.client`delete from public.recall_cards where id = ${unreadCardId}`;
-      await db.client`delete from public.learning_enrolments where highlight_id = ${unreadHighlightId}`;
-      await db.client`delete from public.highlights where id = ${unreadHighlightId}`;
+      await db.client`delete from public.recall_cards where id in (${unreadCardId}, ${inheritedCardId})`;
+      await db.client`delete from public.learning_enrolments where highlight_id in (${unreadHighlightId}, ${inheritedHighlightId})`;
+      await db.client`delete from public.highlights where id in (${unreadHighlightId}, ${inheritedHighlightId})`;
       await db.client`delete from public.project_items where document_id = ${unreadDocId}`;
       await db.client`delete from public.documents where id = ${unreadDocId}`;
       await db.client`delete from public.agent_grants where api_token_id = ${recallTokenId}`;
