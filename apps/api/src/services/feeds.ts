@@ -394,8 +394,8 @@ export async function subscribeFeed(
       }
 
       const initialCursor: FeedCursor = {
-        etag: resolved.etag,
-        lastModified: resolved.lastModified,
+        etag: null,
+        lastModified: null,
         siteUrl: resolved.parsed.siteUrl,
         defaultProjectId: input.defaultProjectId ?? null,
         initialBackfillLimit: input.backfillLimit,

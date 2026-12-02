@@ -19,6 +19,7 @@ import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { z } from "zod";
 import { createApiApp } from "../app";
 import { type FetchLike, sha256Hex } from "../auth/jwks";
+import { subscribeFeed } from "./feeds";
 
 const DB_URL =
   process.env.ALMETIA_TEST_DATABASE_URL ??
@@ -859,5 +860,132 @@ describe("B23 feeds service and 3-door API", () => {
       .parse(await thirdResp.json());
     expect(thirdBody.poll.status).toBe("not_modified");
     expect(thirdBody.poll.cacheJobsDispatched).toBe(0);
+  });
+
+  test("defers persisting initial HTTP validators until initial ingestion commits", async () => {
+    const feedUrl = "https://defer-validators.example.com/rss.xml";
+    const etag = '"defer-v1"';
+    const lastModified = "Tue, 01 Dec 2026 10:00:00 GMT";
+    const feedFetcher = async (
+      url: string,
+      options?: GuardedResourceRequestOptions,
+    ): Promise<GuardedResourceResult> => {
+      if (
+        options?.allowNotModified &&
+        (options.ifNoneMatch === etag ||
+          options.ifModifiedSince === lastModified)
+      ) {
+        return {
+          status: "not_modified",
+          statusCode: 304,
+          finalUrl: url,
+          etag,
+          lastModified,
+        };
+      }
+      return {
+        status: "ok",
+        statusCode: 200,
+        finalUrl: url,
+        contentType: "application/rss+xml",
+        etag,
+        lastModified,
+        body: buildRssXml("Deferred Validator Feed", [
+          {
+            guid: "defer-post-1",
+            title: "First Post After Transient Failure",
+            link: "https://defer-validators.example.com/posts/1",
+            fullContent: LONG_BODY,
+          },
+        ]),
+      };
+    };
+
+    const transport = createInMemoryJobTransport();
+    await expect(
+      subscribeFeed(
+        spaceDb,
+        {
+          kind: "jwt",
+          userId: USER_ID,
+          spaceId,
+          scopes: ["capture:write", "capture:read"],
+          plan: "beta",
+          trialEndsAt: null,
+        },
+        transport,
+        { url: feedUrl, backfillLimit: 10 },
+        {
+          feedFetcher,
+          nowMs: () => {
+            throw new Error("Simulated initial poll failure");
+          },
+        },
+      ),
+    ).rejects.toThrow("Simulated initial poll failure");
+
+    const sourceRows = await spaceDb.db
+      .select({ id: sources.id, cursor: sources.cursor })
+      .from(sources)
+      .where(
+        and(
+          eq(sources.spaceId, spaceId),
+          eq(sources.kind, "rss"),
+          eq(sources.externalId, feedUrl),
+          isNull(sources.deletedAt),
+        ),
+      );
+    const createdSource = sourceRows[0];
+    expect(createdSource).toBeDefined();
+    if (createdSource === undefined) return;
+    expect(createdSource.cursor.etag).toBeNull();
+    expect(createdSource.cursor.lastModified).toBeNull();
+
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/b23", fetchFn: jwksFetch },
+      jobTransport: transport,
+      feedFetcher,
+    });
+
+    const retryResp = await app.request("/v1/feeds/poll", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({ id: createdSource.id }),
+    });
+    expect(retryResp.status).toBe(200);
+    const retryBody = z
+      .object({
+        poll: z.object({
+          status: z.string(),
+          entriesIngested: z.number(),
+        }),
+      })
+      .parse(await retryResp.json());
+    expect(retryBody.poll.status).toBe("ok");
+    expect(retryBody.poll.entriesIngested).toBe(1);
+
+    const next304Resp = await app.request("/v1/feeds/poll", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({ id: createdSource.id }),
+    });
+    expect(next304Resp.status).toBe(200);
+    const next304Body = z
+      .object({
+        poll: z.object({
+          status: z.string(),
+          entriesIngested: z.number(),
+        }),
+      })
+      .parse(await next304Resp.json());
+    expect(next304Body.poll.status).toBe("not_modified");
+    expect(next304Body.poll.entriesIngested).toBe(0);
   });
 });
