@@ -165,6 +165,22 @@ export type MaterializeFeedEntryResult =
       readonly shouldQueueCache: false;
     };
 
+function isPgErrorCode(error: unknown, code: string): boolean {
+  let current: unknown = error;
+  for (
+    let depth = 0;
+    depth < 5 && current !== null && current !== undefined;
+    depth += 1
+  ) {
+    if (typeof current !== "object") break;
+    if ("code" in current && Reflect.get(current, "code") === code) {
+      return true;
+    }
+    current = "cause" in current ? Reflect.get(current, "cause") : null;
+  }
+  return false;
+}
+
 export async function materializeFeedEntryDocumentInTx(
   tx: AlmetiaDb,
   input: MaterializeFeedEntryInput,
@@ -242,33 +258,99 @@ export async function materializeFeedEntryDocumentInTx(
       ? sanitizeMarkdown(input.entry.markdownBody)
       : "";
 
-  const insertedDocs = await tx
-    .insert(documents)
-    .values({
-      spaceId: input.spaceId,
-      sourceId: input.sourceId,
-      kind: "web",
-      title: input.entry.title.slice(0, 500),
-      author: input.entry.author ? input.entry.author.slice(0, 200) : null,
-      canonicalUrl,
-      externalId,
-      readingStatus: "inbox",
-      brainStatus: "none",
-      fetchStatus: shouldQueueCache ? "pending" : "ready",
-      wordCount: input.entry.wordCount,
-      metadata: {
-        feedEntryKey: input.entry.entryKey,
-        feedUrl: input.feedUrl,
-        ...(input.entry.publishedAt !== null
-          ? { publishedAt: input.entry.publishedAt }
-          : {}),
-      },
-    })
-    .returning({ id: documents.id });
+  let created: { readonly id: string } | undefined;
+  try {
+    created = await tx.transaction(async (sp) => {
+      const rows = await sp
+        .insert(documents)
+        .values({
+          spaceId: input.spaceId,
+          sourceId: input.sourceId,
+          kind: "web",
+          title: input.entry.title.slice(0, 500),
+          author: input.entry.author ? input.entry.author.slice(0, 200) : null,
+          canonicalUrl,
+          externalId,
+          readingStatus: "inbox",
+          brainStatus: "none",
+          fetchStatus: shouldQueueCache ? "pending" : "ready",
+          wordCount: input.entry.wordCount,
+          metadata: {
+            feedEntryKey: input.entry.entryKey,
+            feedUrl: input.feedUrl,
+            ...(input.entry.publishedAt !== null
+              ? { publishedAt: input.entry.publishedAt }
+              : {}),
+          },
+        })
+        .onConflictDoNothing()
+        .returning({ id: documents.id });
+      return rows[0];
+    });
+  } catch (err) {
+    if (!isPgErrorCode(err, "23505")) {
+      throw err;
+    }
+  }
 
-  const created = insertedDocs[0];
   if (created === undefined) {
-    throw new Error("Failed to insert feed Document");
+    let conflicted:
+      { readonly id: string; readonly deletedAt: Date | null } | undefined;
+    if (canonicalUrl !== null) {
+      const byUrl = await findDocumentByCanonicalUrl(
+        tx,
+        input.spaceId,
+        canonicalUrl,
+        { includeDeleted: true },
+      );
+      if (byUrl !== undefined) {
+        conflicted = { id: byUrl.id, deletedAt: byUrl.deletedAt };
+      }
+    }
+    if (conflicted === undefined) {
+      const byExt = await tx
+        .select({ id: documents.id, deletedAt: documents.deletedAt })
+        .from(documents)
+        .where(
+          and(
+            eq(documents.spaceId, input.spaceId),
+            eq(documents.sourceId, input.sourceId),
+            eq(documents.externalId, externalId),
+          ),
+        )
+        .orderBy(asc(activeFirstOrder), asc(documents.createdAt))
+        .limit(1);
+      if (byExt[0] !== undefined) {
+        conflicted = byExt[0];
+      }
+    }
+    if (conflicted === undefined) {
+      throw new Error("Feed Document insert conflict did not resolve row");
+    }
+    if (conflicted.deletedAt !== null) {
+      return {
+        kind: "skipped_deleted",
+        documentId: null,
+        shouldQueueCache: false,
+      };
+    }
+    if (input.activeProjectId !== null) {
+      await tx
+        .insert(projectItems)
+        .values({
+          spaceId: input.spaceId,
+          projectId: input.activeProjectId,
+          documentId: conflicted.id,
+          highlightId: null,
+          noteId: null,
+        })
+        .onConflictDoNothing();
+    }
+    return {
+      kind: "matched",
+      documentId: conflicted.id,
+      shouldQueueCache: false,
+    };
   }
 
   if (cleanedMarkdown.length > 0) {

@@ -5,11 +5,13 @@ import {
   type SpaceDb,
   sources,
   spaces,
+  withSpaceTransaction,
 } from "@almetia/db";
 import { FakeAiLayer } from "@almetia/domain-ai";
-import type {
-  GuardedResourceRequestOptions,
-  GuardedResourceResult,
+import {
+  type GuardedResourceRequestOptions,
+  type GuardedResourceResult,
+  materializeFeedEntryDocumentInTx,
 } from "@almetia/domain-ingestion";
 import { createInMemoryJobTransport } from "@almetia/jobs";
 import { and, eq, isNull } from "drizzle-orm";
@@ -352,6 +354,88 @@ describe("B23 Trigger.dev feed polling and rss/opml capture replay", () => {
     );
     expect(poll3.status).toBe("not_modified");
     expect(seenIfNoneMatch).toEqual(['"burst-v1"', '"burst-v1"', '"burst-v2"']);
+  });
+
+  test("resolves concurrent canonical-URL insert conflicts without failing the feed batch", async () => {
+    const [raceSource] = await spaceDb.db
+      .insert(sources)
+      .values({
+        spaceId: activeSpaceId,
+        kind: "rss",
+        name: "Race Feed",
+        externalId: "https://race-feed.example.com/rss.xml",
+        cursor: {},
+      })
+      .returning({ id: sources.id });
+    if (raceSource === undefined) throw new Error("Expected raceSource");
+
+    const sharedUrl = "https://shared-race.example.com/article-conflict";
+    let notifyTx1Inserted: (() => void) | undefined;
+    const tx1Inserted = new Promise<void>((resolve) => {
+      notifyTx1Inserted = resolve;
+    });
+    let releaseTx1: (() => void) | undefined;
+    const tx1CanCommit = new Promise<void>((resolve) => {
+      releaseTx1 = resolve;
+    });
+
+    const tx1Promise = withSpaceTransaction(
+      spaceDb,
+      { userId: ACTIVE_USER, role: "authenticated" },
+      async (tx) => {
+        const [inserted] = await tx
+          .insert(documents)
+          .values({
+            spaceId: activeSpaceId,
+            kind: "web",
+            title: "Winner From Concurrent Feed",
+            canonicalUrl: sharedUrl,
+            readingStatus: "inbox",
+            brainStatus: "none",
+            fetchStatus: "ready",
+          })
+          .returning({ id: documents.id });
+        notifyTx1Inserted?.();
+        await tx1CanCommit;
+        if (inserted === undefined) throw new Error("Expected inserted doc");
+        return inserted.id;
+      },
+    );
+
+    await tx1Inserted;
+
+    const tx2Promise = withSpaceTransaction(
+      spaceDb,
+      { userId: ACTIVE_USER, role: "authenticated" },
+      async (tx) =>
+        materializeFeedEntryDocumentInTx(tx, {
+          spaceId: activeSpaceId,
+          sourceId: raceSource.id,
+          feedUrl: "https://race-feed.example.com/rss.xml",
+          entry: {
+            entryKey: "race-entry-1",
+            title: "Second Feed Duplicate",
+            url: sharedUrl,
+            author: "Ada",
+            publishedAt: null,
+            markdownBody: "Body text.",
+            wordCount: 2,
+            needsFullFetch: false,
+          },
+          activeProjectId: null,
+        }),
+    );
+
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    releaseTx1?.();
+
+    const [winnerDocId, materialized] = await Promise.all([
+      tx1Promise,
+      tx2Promise,
+    ]);
+    expect(materialized.kind).toBe("matched");
+    expect(materialized.documentId).toBe(winnerDocId);
+    expect(materialized.shouldQueueCache).toBe(false);
   });
 
   test("replays rss and opml Capture Events cleanly", async () => {
