@@ -2174,24 +2174,40 @@ describe("apps/tasks capture replay, URL status sync, and 30-day purge", () => {
     const projectA = randomUUID();
     const projectB = randomUUID();
     const privateDocId = randomUUID();
+    const privateHighlightId = randomUUID();
     const privateNoteSlug = `private-b-note-${uniq}`;
     const privateUrl = `https://example.com/private-b-${uniq}`;
+    const privateShText = `Private B standalone quote ${uniq}`;
+    const privateShPrepared = prepareHighlight({
+      kind: "standalone",
+      text: privateShText,
+      provenance: "verified",
+      attribution: { attributedTo: "Private Author" },
+    });
+    const privateShHash = createHash("sha256")
+      .update(privateShPrepared.hashMaterial, "utf8")
+      .digest("hex");
     const tokenId = randomUUID();
     const grantId = randomUUID();
     const noteClaim = randomUUID();
     const standaloneClaim = randomUUID();
     const slugCollisionClaim = randomUUID();
     const urlHijackClaim = randomUUID();
+    const shHijackClaim = randomUUID();
 
     await spaceDb.client`insert into public.projects (id, space_id, name) values
       (${projectA}, ${spaceId}, ${`B20 Project A ${uniq}`}),
       (${projectB}, ${spaceId}, ${`B20 Project B ${uniq}`})`;
     await spaceDb.client`insert into public.documents (id, space_id, kind, title, canonical_url) values
       (${privateDocId}, ${spaceId}, 'web', 'Private B Doc', ${privateUrl})`;
+    await spaceDb.client`insert into public.highlights (id, space_id, document_id, text, color, provenance, attributed_to, content_hash) values
+      (${privateHighlightId}, ${spaceId}, null, ${privateShPrepared.text}, ${privateShPrepared.color}, ${privateShPrepared.originColumns.provenance}, ${privateShPrepared.originColumns.attributedTo}, ${privateShHash})`;
     await spaceDb.client`insert into public.notes (space_id, title, slug, body_markdown) values
       (${spaceId}, 'Private B Note', ${privateNoteSlug}, 'Secret B body')`;
     await spaceDb.client`insert into public.project_items (space_id, project_id, document_id) values
       (${spaceId}, ${projectB}, ${privateDocId})`;
+    await spaceDb.client`insert into public.project_items (space_id, project_id, highlight_id) values
+      (${spaceId}, ${projectB}, ${privateHighlightId})`;
     await spaceDb.client`insert into private.api_tokens (id, space_id, name, token_hash, scopes) values
       (${tokenId}, ${spaceId}, ${`B20 Capture PAT ${uniq}`}, ${createHash("sha256").update(tokenId).digest("hex")}, array['capture:read','capture:write'])`;
     await spaceDb.client`insert into public.agent_grants (id, space_id, api_token_id, label, operations, expires_at) values
@@ -2232,7 +2248,20 @@ describe("apps/tasks capture replay, URL status sync, and 30-day purge", () => {
           returning id::text as id
         `);
         const urlEventId = String(Array.from(insUrl)[0]?.id ?? "");
-        return { noteEventId, standaloneEventId, slugEventId, urlEventId };
+
+        const insShHijack = await tx.execute(sql`
+          insert into public.capture_events (space_id, grant_id, provider, idempotency_key, payload_digest, payload, destination_project_id, fallback_to_inbox)
+          values (${spaceId}::uuid, ${grantId}::uuid, 'standalone_highlight', ${`b20-sh-hijack-${uniq}`}, 'dsh2', ${JSON.stringify({ kind: "standalone_highlight", text: privateShText, provenance: "verified", attributedTo: "Private Author" })}::jsonb, ${projectA}::uuid, false)
+          returning id::text as id
+        `);
+        const shHijackEventId = String(Array.from(insShHijack)[0]?.id ?? "");
+        return {
+          noteEventId,
+          standaloneEventId,
+          slugEventId,
+          urlEventId,
+          shHijackEventId,
+        };
       },
     );
 
@@ -2251,6 +2280,9 @@ describe("apps/tasks capture replay, URL status sync, and 30-day purge", () => {
         );
         await tx.execute(
           sql`select id from public.begin_capture_processing(${spaceId}::uuid, ${inserted.urlEventId}::uuid, ${urlHijackClaim}::uuid, 300)`,
+        );
+        await tx.execute(
+          sql`select id from public.begin_capture_processing(${spaceId}::uuid, ${inserted.shHijackEventId}::uuid, ${shHijackClaim}::uuid, 300)`,
         );
         return inserted;
       },
@@ -2324,5 +2356,23 @@ describe("apps/tasks capture replay, URL status sync, and 30-day purge", () => {
     if (urlReplay.outcome === "failed") {
       expect(urlReplay.errorCode).toBe("document_outside_grant");
     }
+
+    const shHijackReplay = await executeCaptureReplay(
+      {
+        spaceId,
+        captureEventId: seeded.shHijackEventId,
+        claimToken: shHijackClaim,
+      },
+      { spaceDb },
+    );
+    expect(shHijackReplay.outcome).toBe("failed");
+    if (shHijackReplay.outcome === "failed") {
+      expect(shHijackReplay.errorCode).toBe("highlight_outside_grant");
+    }
+    const leakedShMemberships = await spaceDb.client<{ project_id: string }[]>`
+      select project_id::text as project_id from public.project_items
+      where space_id = ${spaceId} and highlight_id = ${privateHighlightId} and deleted_at is null
+    `;
+    expect(leakedShMemberships.map((r) => r.project_id)).toEqual([projectB]);
   });
 });

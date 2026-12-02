@@ -1731,6 +1731,32 @@ export async function executeCaptureReplay(
                 "Standalone Highlight insert conflict did not resolve row",
               );
             }
+            if (loaded.grantId !== null) {
+              if (activeProjectId === null) {
+                throw new CaptureReplayRejectedError(
+                  "highlight_outside_grant",
+                  "Standalone Highlight already exists outside the granted Project",
+                );
+              }
+              const existingMembership = await tx
+                .select({ id: projectItems.id })
+                .from(projectItems)
+                .where(
+                  and(
+                    eq(projectItems.spaceId, payload.spaceId),
+                    eq(projectItems.projectId, activeProjectId),
+                    eq(projectItems.highlightId, existing.id),
+                    isNull(projectItems.deletedAt),
+                  ),
+                )
+                .limit(1);
+              if (existingMembership[0] === undefined) {
+                throw new CaptureReplayRejectedError(
+                  "highlight_outside_grant",
+                  "Standalone Highlight already exists outside the granted Project",
+                );
+              }
+            }
             if (!matchesStandaloneReplayPayload(existing, prepared)) {
               throw new CaptureReplayRejectedError(
                 "target_conflict",
