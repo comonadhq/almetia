@@ -1,0 +1,236 @@
+{
+  "version": 1,
+  "change": "b22-s1",
+  "base": "dd6d5ce8af98f0d22c4df8158d8fcb1655d6315f",
+  "scope": [
+    {
+      "path": ".astack/proof/*",
+      "obligation": "B22-PROMPTS-1"
+    },
+    {
+      "path": "packages/schemas/**",
+      "obligation": "B22-PROMPTS-1"
+    },
+    {
+      "path": "apps/api/src/mcp/**",
+      "obligation": "B22-PROMPTS-1"
+    },
+    {
+      "path": "apps/docs/content/docs/**",
+      "obligation": "B22-DOCS-1"
+    },
+    {
+      "path": "tooling/e2e/pilot-m6/index.test.ts",
+      "obligation": "B22-M6-E2E-1"
+    },
+    {
+      "path": "package.json",
+      "obligation": "B22-M6-E2E-1"
+    },
+    {
+      "path": "tooling/ci/full-suite-inputs.json",
+      "obligation": "B22-M6-E2E-1"
+    },
+    {
+      "path": "tooling/ci/test-timings.json",
+      "obligation": "B22-M6-E2E-1"
+    },
+    {
+      "path": "formal/B22RecipesM6.*",
+      "obligation": "B22-M6-E2E-1"
+    },
+    {
+      "path": "formal/b22-recipes-m6-*",
+      "obligation": "B22-M6-E2E-1"
+    }
+  ],
+  "domain": {
+    "context": "Almetia",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "apps/api/src/mcp/prompts.ts",
+      "symbol": "buildRecipePrompt"
+    },
+    "terms": [
+      "Space",
+      "Document",
+      "Snapshot",
+      "Highlight",
+      "Project",
+      "Review Event",
+      "Recall Card",
+      "Evergreen Note",
+      "Agent Grant"
+    ],
+    "invariants": [
+      {
+        "name": "MCP recipe prompts expose only when the active grant holds all required effective scopes and guide agents only to visible tools",
+        "modelRef": "PromptScopeGateHolds"
+      },
+      {
+        "name": "Spaced-retrieval game folds FSRS only on clear or owner-confirmed grades while study podcast exposure leaves FSRS unchanged",
+        "modelRef": "PodcastNeverMovesFsrs"
+      },
+      {
+        "name": "Prompt argument validation rejects invalid bounds or unknown keys and ungranted Project B data never leaks",
+        "modelRef": "IsolationAndValidationHold"
+      },
+      {
+        "name": "Revoking an Agent Grant closes prompt exposure and rejects subsequent MCP requests immediately",
+        "modelRef": "RevocationClosesExposure"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0008-learning-enrolment-is-its-own-axis-and-only-graded-recall-moves-fsrs.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0010-agent-grants-scope-mcp-clients-to-projects-through-an-agent-role.md",
+        "decision": "D4"
+      }
+    ],
+    "controls": {
+      "matrix": "formal/b22-recipes-m6-links.json",
+      "criteria": ["B22-PROMPTS-1", "B22-DOCS-1", "B22-M6-E2E-1"]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "pure"
+    },
+    "objects": [
+      {
+        "name": "PromptArguments",
+        "link": {
+          "path": "apps/api/src/mcp/prompts.ts",
+          "symbol": "PromptArguments"
+        }
+      },
+      {
+        "name": "RenderedRecipePrompt",
+        "link": {
+          "path": "apps/api/src/mcp/prompts.ts",
+          "symbol": "RenderedRecipePrompt"
+        }
+      },
+      {
+        "name": "McpRecipePromptSpec",
+        "link": {
+          "path": "apps/api/src/mcp/prompts.ts",
+          "symbol": "McpRecipePromptSpec"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "buildRecipePrompt",
+        "from": "PromptArguments",
+        "to": "RenderedRecipePrompt",
+        "link": {
+          "path": "apps/api/src/mcp/prompts.ts",
+          "symbol": "buildRecipePrompt"
+        },
+        "effects": []
+      },
+      {
+        "name": "eligibleMcpRecipePrompts",
+        "from": "PromptArguments",
+        "to": "McpRecipePromptSpec",
+        "link": {
+          "path": "apps/api/src/mcp/prompts.ts",
+          "symbol": "eligibleMcpRecipePrompts"
+        },
+        "effects": []
+      }
+    ],
+    "composites": [],
+    "equality": "Structural equality of validated MCP prompt arguments, eligible prompt specifications, and grant-filtered instruction messages",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:b22-prompt-scope-gate"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:b22-mcp-prompt-transport"
+      }
+    ],
+    "typedWitness": "apps/api/src/mcp/prompts.test.ts"
+  },
+  "abstraction": {
+    "hides": "String-encoded MCP argument validation, effective Agent Grant scope intersection, conditional Streamable HTTP prompt registration, and ADR 0008 FSRS-safe game and podcast instructions behind SpacedRetrievalGameArgsSchema, StudyPodcastBriefArgsSchema, buildRecipePrompt, and serveMcpPrompt.",
+    "callersKnow": [
+      "listPrompts returns almetia_spaced_retrieval_game only when recall:read, highlights:read, and recall:write are effectively granted, and almetia_study_podcast_brief only when highlights:read and projects:read are effectively granted.",
+      "getPrompt validates string-encoded arguments with strict Zod schemas, requires projects:read for game projectId filtering, and emits only tools visible in the active grant.",
+      "Fumadocs apps/docs/content/docs/agent-recipes.mdx documents both recipes and setup checklists for Claude Desktop, Cursor, Windsurf, and Codex CLI, and bun run test:e2e:pilot-m6 verifies the complete M6 journey over live HTTP."
+    ],
+    "deletionTest": "Removing effectiveMcpScopes or serveMcpPrompt either exposes prompts for ungranted operations or accepts unvalidated MCP prompt arguments and misdirects agents to invisible tools.",
+    "alternatives": [
+      {
+        "name": "Registering unscoped static prompts or checking raw PAT scopes instead of Agent Grant operations",
+        "rejectedBecause": "A full-scope PAT narrowed by an Agent Grant would expose recipes requiring ungranted operations and instruct agents to call hidden MCP tools."
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "apps/api/src/mcp/server.ts",
+          "symbol": "effectiveMcpScopes"
+        },
+        "modelAction": "ExposeScopedPrompts"
+      },
+      {
+        "concrete": {
+          "path": "apps/api/src/mcp/server.ts",
+          "symbol": "serveMcpPrompt"
+        },
+        "modelAction": "RejectInvalidArgsAndProjectB"
+      },
+      {
+        "concrete": {
+          "path": "apps/api/src/mcp/prompts.ts",
+          "symbol": "buildRecipePrompt"
+        },
+        "modelAction": "RunPodcastExposure"
+      }
+    ],
+    "omitted": [
+      "Manual walkthroughs on third-party desktop clients (Claude Desktop, Cursor, Windsurf, Codex CLI) remain an owner verification gate at M6 exit."
+    ]
+  },
+  "model": {
+    "module": "formal/B22RecipesM6.tla",
+    "config": "formal/B22RecipesM6.cfg",
+    "dependencies": [],
+    "bounds": [
+      "Single Agent Grant lifecycle over all boolean combinations of required game and podcast scopes, one clear game fold, one owner-confirmed pending fold, one exposure-only podcast brief, invalid argument/Project B checks, and immediate revocation."
+    ],
+    "fairness": ["Weak fairness on RevokeGrant"],
+    "invariants": [
+      "TypeOK",
+      "PromptScopeGateHolds",
+      "PodcastNeverMovesFsrs",
+      "IsolationAndValidationHold",
+      "RevocationClosesExposure"
+    ],
+    "properties": ["EventuallyRevoked"]
+  },
+  "negative": {
+    "file": "formal/B22RecipesM6.tla",
+    "action": "RunPodcastExposure",
+    "original": "  /\\ fsrsReps' = fsrsReps",
+    "replacement": "  /\\ fsrsReps' = fsrsReps + 1",
+    "defect": "Moving FSRS reps during a study podcast exposure brief violates PodcastNeverMovesFsrs.",
+    "expect": {
+      "kind": "invariant",
+      "name": "PodcastNeverMovesFsrs"
+    }
+  },
+  "limits": [
+    "Finite TLA+ model checks prompt scope gating, FSRS invariance under podcast exposure, invalid-arg and Project B safety, and revocation closure.",
+    "Live Streamable HTTP MCP SDK transport, OAuth 2.1 PKCE consent, PostgreSQL RLS Project isolation, source:read redaction, observed agent review folding, Fumadocs SSG build, and audit/revocation are verified by prompts.test.ts, pilot-m6/index.test.ts, and apps/docs build."
+  ]
+}

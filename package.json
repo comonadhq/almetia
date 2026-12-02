@@ -123,6 +123,7 @@
     "test:e2e:pilot-m2": "bun test tooling/e2e/pilot-m2",
     "test:e2e:pilot-m3": "bun test tooling/e2e/pilot-m3",
     "test:e2e:pilot-m4": "bun test tooling/e2e/pilot-m4",
+    "test:e2e:pilot-m6": "bun test tooling/e2e/pilot-m6",
     "test:e2e:ui": "bunx --no-install playwright test -c tooling/e2e/playwright.config.ts",
     "test:pgtap": "supabase test db --workdir packages/supabase",
     "test": "bun tooling/gates.ts \"turbo test=turbo run test --continue\" \"pgtap=bun run test:pgtap\" \"schema drift=bun run schema:drift\" \"boundaries=bun run boundaries:check\"",

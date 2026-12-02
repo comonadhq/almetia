@@ -1,0 +1,105 @@
+---
+title: Agent Recipes (Quiz & Study Podcast)
+description: Run interactive spaced-retrieval games and cited study podcast briefs over granted Projects with Claude Desktop, Cursor, Windsurf, and Codex CLI.
+---
+
+Almetia registers two interactive MCP prompt recipes on `https://api.almetia.com/mcp`:
+
+- **`almetia_spaced_retrieval_game`**: Runs a cited active-recall quiz over due Recall Cards and enrolled Highlights, recording observed review evidence back to Almetia.
+- **`almetia_study_podcast_brief`**: Builds a cited spoken study brief from granted Projects and Highlights without mutating FSRS scheduling.
+
+Both prompts are scope-filtered per session. `prompts/list` exposes a recipe only when the active Agent Grant (or Personal Access Token) holds every required operation, and `prompts/get` validates arguments strictly and includes only tools visible in that grant.
+
+For OAuth 2.1 setup, Agent Grant previews, and Project isolation rules, see [REST API & MCP Server](/api-and-mcp).
+
+## `almetia_spaced_retrieval_game`
+
+Turns your due Recall Cards and Highlights into a multi-round active-recall quiz where every question and explanation cites verbatim passages from your shared Projects.
+
+### Required and optional scopes
+
+| Requirement | Operations                                            | Unlocked behavior                                                                       |
+| ----------- | ----------------------------------------------------- | --------------------------------------------------------------------------------------- |
+| Required    | `recall:read`, `highlights:read`, `recall:write`      | Calls `review_daily`, `highlights_list`, and `review_record_events`                     |
+| Optional    | `projects:read`                                       | Enables `projectId` filtering on `review_daily` plus `projects_list` and `projects_get` |
+| Optional    | `brain:read`                                          | Connects related passages via `brain_related_highlights`                                |
+| Optional    | `capture:write` (with `projects:read` or `projectId`) | Saves requested takeaways as Evergreen Notes via `notes_create` in a granted Project    |
+
+### Arguments
+
+All MCP prompt arguments are passed as strings:
+
+| Argument    | Required | Format / Range              | Default | Notes                                                     |
+| ----------- | -------- | --------------------------- | ------- | --------------------------------------------------------- |
+| `projectId` | No       | Project UUID                | None    | Requires `projects:read`; focuses the game on one Project |
+| `rounds`    | No       | Integer string `"1"`–`"20"` | `"5"`   | Number of active-recall rounds to run                     |
+
+### Observed evidence and FSRS rules (ADR 0008)
+
+Almetia separates active retrieval from ambiguous grades so agents never silently corrupt spaced-repetition state:
+
+1. For every graded Recall Card (`mode: "recall"`), the agent submits a fresh UUID `clientEventId`, ISO-8601 `reviewedAt`, `cardId`, `rating` (`1` Again, `2` Hard, `3` Good, `4` Easy), and mandatory `evidence`:
+   - `prompt`: the exact question asked
+   - `userResponse`: the user's answer
+   - `rationale`: why the grade fits
+   - `confidence`: `"clear"` or `"unclear"`
+2. **`confidence: "clear"`** folds FSRS immediately and updates the Recall Card's next due date.
+3. **`confidence: "unclear"`** returns `status: "pending_confirmation"`, leaves FSRS unchanged, and queues the grade under **Pending Agent Grades** on `/recall` (30-day expiry) so you can accept, adjust the rating, or reject it.
+4. Open reflection turns use `mode: "reflect"` (zero FSRS change). Agents cannot submit `mode: "rediscover"`.
+
+## `almetia_study_podcast_brief`
+
+Turns a granted Project into a structured, cited spoken brief (opening hook, 3 to 5 thematic beats, short synthesis, and closing takeaway) paced to your target length.
+
+### Required and optional scopes
+
+| Requirement | Operations                         | Unlocked behavior                                                                                           |
+| ----------- | ---------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| Required    | `highlights:read`, `projects:read` | Lists granted Projects via `projects_list`/`projects_get` and pulls verbatim passages via `highlights_list` |
+| Optional    | `recall:read`                      | Prioritizes due concepts with `review_daily`                                                                |
+| Optional    | `brain:read`                       | Weaves cross-source links with `brain_related_highlights`                                                   |
+| Optional    | `documents:read`                   | Reads Document metadata via `documents_get` (full Snapshot stays redacted unless `source:read` is granted)  |
+| Optional    | `source:read`                      | Exposes full Snapshot text in `documents_get` alongside `documents:read`                                    |
+| Optional    | `recall:write`                     | Logs featured subjects as `mode: "exposure"` with `surface: "agent"`                                        |
+
+### Arguments
+
+| Argument    | Required | Format / Range              | Default | Notes                                                  |
+| ----------- | -------- | --------------------------- | ------- | ------------------------------------------------------ |
+| `projectId` | No       | Project UUID                | None    | Focuses the spoken brief on a specific granted Project |
+| `minutes`   | No       | Integer string `"3"`–`"60"` | `"10"`  | Target spoken duration (~140 words per minute)         |
+| `topic`     | No       | 1–200 characters            | None    | Optional guiding question or episode theme             |
+
+### Exposure-only FSRS guarantee (ADR 0008)
+
+Passive listening is never active recall. When `recall:write` is granted, `almetia_study_podcast_brief` instructs the agent to record featured Highlights or Notes only as `mode: "exposure"` with `surface: "agent"` and never submit `mode: "recall"`. Recall Card `reps`, `stability`, and `due_at` remain unchanged.
+
+## Verified client walkthrough checklists
+
+Before starting a recipe, connect `https://api.almetia.com/mcp` using OAuth 2.1 or a Project-scoped Personal Access Token from [REST API & MCP Server](/api-and-mcp).
+
+### Claude Desktop
+
+1. Connect the custom connector for `https://api.almetia.com/mcp` in **Settings → Connectors** and approve a Project-scoped grant with `projects:read`, `highlights:read`, `recall:read`, and `recall:write`.
+2. Open a new chat, select the MCP prompt picker, and choose **`almetia_spaced_retrieval_game`** (for example `rounds: "5"`) or **`almetia_study_podcast_brief`** (for example `minutes: "10"`).
+3. Complete one clear answer and one partial answer during the quiz, then verify the partial answer appears in **Pending Agent Grades** on `/recall` while the clear answer updates FSRS immediately.
+4. Run a podcast brief and confirm **Settings → Agent Grants → Audit history** shows `review.recordEvents` exposure logging with zero FSRS drift.
+
+### Cursor
+
+1. Configure `https://api.almetia.com/mcp` in `.cursor/mcp.json` and sign in via OAuth 2.1 (or attach a Project-scoped PAT).
+2. Confirm the MCP inspector lists `almetia_spaced_retrieval_game` and `almetia_study_podcast_brief` only when the grant includes their required scopes.
+3. Invoke `/almetia_spaced_retrieval_game` with `projectId` and `rounds: "3"` in Agent chat and confirm every quote matches the verbatim `citation` returned by Almetia.
+4. Invoke `/almetia_study_podcast_brief` with `minutes: "8"` and confirm `documents_get` reports `sourceTextRedacted: true` unless `source:read` was enabled.
+
+### Windsurf
+
+1. Register `https://api.almetia.com/mcp` as a Streamable HTTP server in Windsurf MCP settings and authorize your chosen Projects.
+2. Open Cascade, trigger `almetia_spaced_retrieval_game`, and check that ungranted Projects never appear in `projects_list`, `review_daily`, or `highlights_list`.
+3. Trigger `almetia_study_podcast_brief` with an optional `topic` and confirm the spoken script reads out title, provenance, and locator citations without calling `mode: "recall"`.
+
+### Codex CLI
+
+1. Add `https://api.almetia.com/mcp` to `~/.codex/config.toml` using OAuth or a Project-scoped PAT bearer token.
+2. Start a session and invoke `almetia_spaced_retrieval_game` or `almetia_study_podcast_brief` through MCP prompt discovery.
+3. Confirm invalid arguments (such as `rounds: "99"`, `minutes: "2"`, or unknown keys) are rejected immediately with `InvalidParams`, and confirm revoking the grant in Settings returns `403` on the next MCP call.
