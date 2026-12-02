@@ -265,6 +265,8 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       "/recall/upgrade",
       "/review/daily",
       "/review/events",
+      "/review/pending-agent-reviews",
+      "/review/pending-agent-reviews/resolve",
       "/space",
       "/space/me",
       "/space/rotate-inbox-slug",

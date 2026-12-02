@@ -2176,6 +2176,18 @@ async function executeOnePushOp(
               serverRecord: { ...outcome },
             },
           };
+        case "pending_confirmation":
+          return {
+            entityId: outcome.pendingReviewId,
+            result: {
+              clientOpId: op.clientOpId,
+              kind: op.kind,
+              status: "conflict",
+              replayed: false,
+              reason: "review_conflict",
+              message: "Review event is waiting for owner confirmation",
+            },
+          };
         case "conflict":
           return {
             entityId: op.event.mode === "recall" ? op.event.cardId : null,

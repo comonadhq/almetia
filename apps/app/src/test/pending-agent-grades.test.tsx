@@ -1,0 +1,261 @@
+import { afterEach, expect, test } from "bun:test";
+import type { PendingAgentReview } from "@almetia/schemas";
+import { ClientEventIdSchema } from "@almetia/schemas";
+import superjson from "superjson";
+import { PendingAgentGrades } from "../components/review/pending-agent-grades";
+import {
+  cleanup,
+  readTrpcInput,
+  render,
+  screen,
+  trpcOk,
+  userEvent,
+  waitFor,
+} from "./setup";
+
+function trpcError(
+  code: string,
+  message: string,
+  httpStatus: number,
+): Response {
+  return new Response(
+    JSON.stringify({
+      error: superjson.serialize({
+        code: -32009,
+        message,
+        data: { code, httpStatus },
+      }),
+    }),
+    {
+      status: httpStatus,
+      headers: { "content-type": "application/json" },
+    },
+  );
+}
+
+const fetchBefore = globalThis.fetch;
+
+const SPACE_ID = "11111111-1111-4111-8111-111111111111";
+const GRANT_ID = "22222222-2222-4222-8222-222222222222";
+const CARD_1_ID = "33333333-3333-4333-8333-333333333333";
+const CARD_2_ID = "44444444-4444-4444-8444-444444444444";
+const CARD_3_ID = "55555555-5555-4555-8555-555555555555";
+const HL_1_ID = "66666666-6666-4666-8666-666666666666";
+const HL_2_ID = "77777777-7777-4777-8777-777777777777";
+const HL_3_ID = "88888888-8888-4888-8888-888888888888";
+const PENDING_1_ID = "99999999-9999-4999-8999-999999999991";
+const PENDING_2_ID = "99999999-9999-4999-8999-999999999992";
+const PENDING_3_ID = "99999999-9999-4999-8999-999999999993";
+
+function makePending(
+  id: string,
+  cardId: string,
+  highlightId: string,
+  cardFront: string,
+  grantLabel: string,
+  proposedRating: 1 | 2 | 3 | 4,
+): PendingAgentReview {
+  return {
+    id,
+    spaceId: SPACE_ID,
+    grantId: GRANT_ID,
+    grantLabel,
+    clientEventId: ClientEventIdSchema.parse(id),
+    cardId,
+    subject: { kind: "highlight", highlightId },
+    cardFront,
+    cardBack: "Active recall strengthens retrieval pathways.",
+    passageText: `Passage for ${cardFront}`,
+    proposedRating,
+    reviewedAt: "2026-12-02T10:00:00.000Z",
+    durationMs: 4800,
+    evidence: {
+      prompt: `Quiz prompt for ${cardFront}`,
+      userResponse: `User answer for ${cardFront}`,
+      rationale: `Rationale for ${cardFront}`,
+      confidence: "unclear",
+    },
+    status: "pending",
+    resolvedRating: null,
+    resolvedEventId: null,
+    resolvedAt: null,
+    expiresAt: "2027-01-01T10:00:00.000Z",
+    createdAt: "2026-12-02T10:00:00.000Z",
+  };
+}
+
+afterEach(() => {
+  cleanup();
+  globalThis.fetch = fetchBefore;
+});
+
+test("displays observed agent evidence and runs Accept, Adjust (1 to 4), and Dismiss over /trpc with 0 /v1 calls [criterion:B21-UI-1]", async () => {
+  const item1 = makePending(
+    PENDING_1_ID,
+    CARD_1_ID,
+    HL_1_ID,
+    "What builds durable memory traces?",
+    "Study Coach",
+    2,
+  );
+  const item2 = makePending(
+    PENDING_2_ID,
+    CARD_2_ID,
+    HL_2_ID,
+    "Why does testing beat rereading?",
+    "Quiz Bot",
+    2,
+  );
+  const item3 = makePending(
+    PENDING_3_ID,
+    CARD_3_ID,
+    HL_3_ID,
+    "When does interference peak?",
+    "Podcast Coach",
+    1,
+  );
+
+  const requestedPaths: string[] = [];
+  const resolvePayloads: unknown[] = [];
+
+  globalThis.fetch = (async (input, init) => {
+    const url = new URL(String(input));
+    requestedPaths.push(url.pathname);
+    if (url.pathname === "/trpc/review.listPendingAgentReviews") {
+      return trpcOk({ pendingReviews: [item1, item2, item3] });
+    }
+    if (url.pathname === "/trpc/review.resolvePendingAgentReview") {
+      const payload = readTrpcInput(String(input), init) as {
+        id: string;
+        action: "accept" | "adjust" | "dismiss";
+        rating?: 1 | 2 | 3 | 4;
+      };
+      resolvePayloads.push(payload);
+      const source = [item1, item2, item3].find(
+        (entry) => entry.id === payload.id,
+      );
+      if (source === undefined) {
+        return trpcError("NOT_FOUND", "Pending review not found", 404);
+      }
+      const nextStatus =
+        payload.action === "accept"
+          ? "accepted"
+          : payload.action === "adjust"
+            ? "adjusted"
+            : "dismissed";
+      return trpcOk({
+        pendingReview: {
+          ...source,
+          status: nextStatus,
+          resolvedRating:
+            payload.action === "dismiss"
+              ? null
+              : (payload.rating ?? source.proposedRating),
+          resolvedEventId: payload.action === "dismiss" ? null : CARD_1_ID,
+          resolvedAt: "2026-12-02T11:00:00.000Z",
+        },
+        eventId: payload.action === "dismiss" ? null : CARD_1_ID,
+        card: null,
+      });
+    }
+    throw new Error(`Unexpected path ${url.pathname}`);
+  }) as typeof fetch;
+
+  let resolvedCallbacks = 0;
+  const user = userEvent.setup();
+  render(
+    <PendingAgentGrades
+      onResolved={() => {
+        resolvedCallbacks += 1;
+      }}
+    />,
+  );
+
+  await screen.findByText("Pending Agent Grades");
+  expect(screen.getByText("Study Coach")).toBeDefined();
+  expect(
+    screen.getByText("Passage: Passage for What builds durable memory traces?"),
+  ).toBeDefined();
+  expect(
+    screen.getByText("Quiz prompt for What builds durable memory traces?"),
+  ).toBeDefined();
+  expect(
+    screen.getByText("User answer for What builds durable memory traces?"),
+  ).toBeDefined();
+  expect(
+    screen.getByText("Rationale for What builds durable memory traces?"),
+  ).toBeDefined();
+
+  await user.click(
+    screen.getByRole("button", {
+      name: "Accept Hard grade from Study Coach",
+    }),
+  );
+  await waitFor(() =>
+    expect(screen.queryByText("What builds durable memory traces?")).toBeNull(),
+  );
+
+  const adjustGroup = screen.getByRole("group", {
+    name: "Adjust rating for Why does testing beat rereading?",
+  });
+  const easyButton = adjustGroup.querySelector(
+    'button[aria-label="Adjust rating to 4 Easy"]',
+  );
+  if (!(easyButton instanceof HTMLElement)) {
+    throw new Error("Missing Easy adjust button");
+  }
+  await user.click(easyButton);
+  await waitFor(() =>
+    expect(screen.queryByText("Why does testing beat rereading?")).toBeNull(),
+  );
+
+  await user.click(
+    screen.getByRole("button", {
+      name: "Dismiss pending grade from Podcast Coach",
+    }),
+  );
+  await waitFor(() =>
+    expect(screen.queryByText("Pending Agent Grades")).toBeNull(),
+  );
+
+  expect(resolvePayloads).toEqual([
+    { id: PENDING_1_ID, action: "accept" },
+    { id: PENDING_2_ID, action: "adjust", rating: 4 },
+    { id: PENDING_3_ID, action: "dismiss" },
+  ]);
+  expect(resolvedCallbacks).toBe(2);
+  expect(requestedPaths.length).toBeGreaterThan(0);
+  expect(requestedPaths.every((path) => path.startsWith("/trpc/"))).toBe(true);
+  expect(requestedPaths.some((path) => path.startsWith("/v1/"))).toBe(false);
+});
+
+test("shows an inline alert when resolving an expired pending agent review fails with 409", async () => {
+  const item = makePending(
+    PENDING_1_ID,
+    CARD_1_ID,
+    HL_1_ID,
+    "Expired question",
+    "Study Coach",
+    3,
+  );
+  globalThis.fetch = (async (input) => {
+    const url = new URL(String(input));
+    if (url.pathname === "/trpc/review.listPendingAgentReviews") {
+      return trpcOk({ pendingReviews: [item] });
+    }
+    if (url.pathname === "/trpc/review.resolvePendingAgentReview") {
+      return trpcError("CONFLICT", "Pending agent review has expired", 409);
+    }
+    throw new Error(`Unexpected path ${url.pathname}`);
+  }) as typeof fetch;
+
+  const user = userEvent.setup();
+  render(<PendingAgentGrades />);
+  await screen.findByText("Expired question");
+  await user.click(
+    screen.getByRole("button", { name: "Accept Good grade from Study Coach" }),
+  );
+  const alert = await screen.findByRole("alert");
+  expect(alert.textContent).toContain("Pending agent review has expired");
+  expect(screen.getByText("Expired question")).toBeDefined();
+});

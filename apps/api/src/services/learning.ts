@@ -1,9 +1,11 @@
 import {
+  agentGrants,
   type AlmetiaDb,
   documents,
   highlights,
   learningEnrolments,
   notes,
+  pendingAgentReviews,
   projectItems,
   projects,
   recallCards,
@@ -11,14 +13,19 @@ import {
 } from "@almetia/db";
 import {
   clampEventReviewedAt,
+  classifyPendingAgentReviewReplay,
   classifyReviewReplay,
   foldRecallCard,
+  type PendingAgentReviewAction,
   planDailyReview,
   type RecallCardState,
   type RecallEvent,
+  resolvePendingAgentReview as decidePendingAgentReview,
   type StoredReviewEventFingerprint,
 } from "@almetia/domain-recall";
 import {
+  type AgentGrantId,
+  ClientEventIdSchema,
   type CreateRecallCardInput,
   type DailyReviewQueryInput,
   type ExposureSurface,
@@ -29,8 +36,15 @@ import {
   type LearningListEnrolmentsInput,
   type LearningSetEnrolmentInput,
   type LearningSubject,
+  type ListPendingAgentReviewsInput,
+  type ObservedReviewEvidence,
+  ObservedReviewEvidenceSchema,
+  type PendingAgentReview,
+  type PendingAgentReviewStatus,
+  PendingAgentReviewStatusSchema,
   type RecallMode,
   type RecordReviewEventsInput,
+  type ResolvePendingAgentReviewInput,
   type ReviewEventInput,
   type ReviewEventOutcome,
   type ReviewMode,
@@ -43,6 +57,7 @@ import {
   asc,
   desc,
   eq,
+  gt,
   inArray,
   isNull,
   or,
@@ -313,8 +328,21 @@ async function loadActiveSubjectCreatedAt(
   tx: AlmetiaDb,
   spaceId: string,
   subject: LearningSubject,
-  options?: { readonly lockForShare?: boolean },
+  options?: { readonly lockForShare?: boolean; readonly isAgent?: boolean },
 ): Promise<Date | null> {
+  if (options?.isAgent === true) {
+    const highlightId =
+      subject.kind === "highlight" ? subject.highlightId : null;
+    const noteId = subject.kind === "note" ? subject.noteId : null;
+    const rows = Array.from(
+      await tx.execute<{ created_at: Date | string | null }>(
+        sql`select private.grant_recall_write_subject_created_at(${highlightId}::uuid, ${noteId}::uuid) as created_at`,
+      ),
+    );
+    const raw = rows[0]?.created_at ?? null;
+    if (raw === null) return null;
+    return raw instanceof Date ? raw : new Date(raw);
+  }
   const lockForShare = options?.lockForShare ?? false;
   switch (subject.kind) {
     case "highlight": {
@@ -954,23 +982,109 @@ export async function createRecallCard(
   };
 }
 
+const PENDING_AGENT_REVIEW_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+function parseStoredEvidence(raw: unknown): ObservedReviewEvidence | null {
+  if (raw === null || raw === undefined) {
+    return null;
+  }
+  const parsed = ObservedReviewEvidenceSchema.safeParse(raw);
+  return parsed.success ? parsed.data : null;
+}
+
+function asPendingStatus(value: string): PendingAgentReviewStatus {
+  const parsed = PendingAgentReviewStatusSchema.safeParse(value);
+  return parsed.success ? parsed.data : "pending";
+}
+
+interface StoredReviewEventRow {
+  readonly id: string;
+  readonly clientEventId: string;
+  readonly mode: string;
+  readonly highlightId: string | null;
+  readonly noteId: string | null;
+  readonly cardId: string | null;
+  readonly rating: number | null;
+  readonly surface: string | null;
+  readonly clientReviewedAt: Date | null;
+  readonly reviewedAt: Date;
+  readonly durationMs: number | null;
+  readonly resultSnapshot: Record<string, unknown> | null;
+  readonly grantId: string | null;
+  readonly evidence: Record<string, unknown> | null;
+}
+
+interface StoredPendingAgentReviewRow {
+  readonly id: string;
+  readonly spaceId: string;
+  readonly grantId: string;
+  readonly clientEventId: string;
+  readonly cardId: string;
+  readonly highlightId: string | null;
+  readonly noteId: string | null;
+  readonly proposedRating: number;
+  readonly reviewedAt: Date;
+  readonly durationMs: number | null;
+  readonly evidence: Record<string, unknown>;
+  readonly status: string;
+  readonly resolvedRating: number | null;
+  readonly resolvedEventId: string | null;
+  readonly resolvedAt: Date | null;
+  readonly expiresAt: Date;
+  readonly createdAt: Date;
+}
+
+async function resolveCardSnapshotForEvent(
+  tx: AlmetiaDb,
+  spaceId: string,
+  existing: Pick<StoredReviewEventRow, "cardId" | "resultSnapshot">,
+): Promise<RecallCardSnapshot | undefined> {
+  const parsedSnapshot = RecallCardSnapshotSchema.safeParse(
+    existing.resultSnapshot,
+  );
+  if (parsedSnapshot.success) {
+    return parsedSnapshot.data;
+  }
+  if (existing.cardId === null) {
+    return undefined;
+  }
+  const cardRows = await tx
+    .select()
+    .from(recallCards)
+    .where(
+      and(
+        eq(recallCards.spaceId, spaceId),
+        eq(recallCards.id, existing.cardId),
+      ),
+    )
+    .limit(1);
+  const current = cardRows[0];
+  if (current === undefined) {
+    return undefined;
+  }
+  return {
+    id: current.id,
+    mode: asRecallMode(current.mode),
+    dueAt: current.dueAt.toISOString(),
+    stability: current.stability,
+    difficulty: current.difficulty,
+    elapsedDays: current.elapsedDays,
+    scheduledDays: current.scheduledDays,
+    reps: current.reps,
+    lapses: current.lapses,
+    state: current.state,
+    lastReviewAt: current.lastReviewAt
+      ? current.lastReviewAt.toISOString()
+      : null,
+    syncSeq: current.syncSeq,
+    syncXid: current.syncXid,
+  };
+}
+
 async function resolveDuplicateOutcome(
   tx: AlmetiaDb,
   spaceId: string,
-  existing: {
-    readonly id: string;
-    readonly clientEventId: string;
-    readonly mode: string;
-    readonly highlightId: string | null;
-    readonly noteId: string | null;
-    readonly cardId: string | null;
-    readonly rating: number | null;
-    readonly surface: string | null;
-    readonly clientReviewedAt: Date | null;
-    readonly reviewedAt: Date;
-    readonly durationMs: number | null;
-    readonly resultSnapshot: Record<string, unknown> | null;
-  },
+  existing: StoredReviewEventRow,
   incoming: ReviewEventInput,
 ): Promise<ReviewEventOutcome> {
   const fingerprint: StoredReviewEventFingerprint = {
@@ -984,6 +1098,7 @@ async function resolveDuplicateOutcome(
     clientReviewedAt: existing.clientReviewedAt,
     reviewedAt: existing.reviewedAt,
     durationMs: existing.durationMs,
+    evidence: parseStoredEvidence(existing.evidence),
   };
 
   const classification = classifyReviewReplay(fingerprint, incoming);
@@ -995,46 +1110,10 @@ async function resolveDuplicateOutcome(
     };
   }
 
-  let card: RecallCardSnapshot | undefined;
-  if (incoming.mode === "recall") {
-    const parsedSnapshot = RecallCardSnapshotSchema.safeParse(
-      existing.resultSnapshot,
-    );
-    if (parsedSnapshot.success) {
-      card = parsedSnapshot.data;
-    } else if (existing.cardId !== null) {
-      const cardRows = await tx
-        .select()
-        .from(recallCards)
-        .where(
-          and(
-            eq(recallCards.spaceId, spaceId),
-            eq(recallCards.id, existing.cardId),
-          ),
-        )
-        .limit(1);
-      const current = cardRows[0];
-      if (current !== undefined) {
-        card = {
-          id: current.id,
-          mode: asRecallMode(current.mode),
-          dueAt: current.dueAt.toISOString(),
-          stability: current.stability,
-          difficulty: current.difficulty,
-          elapsedDays: current.elapsedDays,
-          scheduledDays: current.scheduledDays,
-          reps: current.reps,
-          lapses: current.lapses,
-          state: current.state,
-          lastReviewAt: current.lastReviewAt
-            ? current.lastReviewAt.toISOString()
-            : null,
-          syncSeq: current.syncSeq,
-          syncXid: current.syncXid,
-        };
-      }
-    }
-  }
+  const card =
+    incoming.mode === "recall"
+      ? await resolveCardSnapshotForEvent(tx, spaceId, existing)
+      : undefined;
 
   return {
     clientEventId: incoming.clientEventId,
@@ -1044,13 +1123,163 @@ async function resolveDuplicateOutcome(
   };
 }
 
+async function resolvePendingReplayOutcome(
+  tx: AlmetiaDb,
+  spaceId: string,
+  existingPending: StoredPendingAgentReviewRow,
+  existingEvent: StoredReviewEventRow | undefined,
+  incoming: ReviewEventInput,
+  now: Date,
+): Promise<ReviewEventOutcome> {
+  const proposedRating = asReviewRating(existingPending.proposedRating);
+  const evidence = parseStoredEvidence(existingPending.evidence);
+  if (proposedRating === null || evidence === null) {
+    return {
+      clientEventId: incoming.clientEventId,
+      status: "conflict",
+      message: "Stored pending agent review payload is invalid",
+    };
+  }
+
+  const classification = classifyPendingAgentReviewReplay(
+    {
+      cardId: existingPending.cardId,
+      proposedRating,
+      reviewedAt: existingPending.reviewedAt,
+      durationMs: existingPending.durationMs,
+      evidence,
+    },
+    incoming,
+  );
+  if (classification.kind === "conflict") {
+    return {
+      clientEventId: incoming.clientEventId,
+      status: "conflict",
+      message: classification.reason,
+    };
+  }
+
+  const status = asPendingStatus(existingPending.status);
+  if (status === "pending") {
+    if (existingPending.expiresAt.getTime() > now.getTime()) {
+      return {
+        clientEventId: incoming.clientEventId,
+        status: "pending_confirmation",
+        pendingReviewId: existingPending.id,
+        expiresAt: existingPending.expiresAt.toISOString(),
+      };
+    }
+    return {
+      clientEventId: incoming.clientEventId,
+      status: "duplicate",
+      eventId: existingPending.id,
+    };
+  }
+
+  if (status === "dismissed") {
+    return {
+      clientEventId: incoming.clientEventId,
+      status: "duplicate",
+      eventId: existingPending.id,
+    };
+  }
+
+  if (existingEvent !== undefined) {
+    const card = await resolveCardSnapshotForEvent(tx, spaceId, existingEvent);
+    return {
+      clientEventId: incoming.clientEventId,
+      status: "duplicate",
+      eventId: existingEvent.id,
+      ...(card !== undefined ? { card } : {}),
+    };
+  }
+
+  return {
+    clientEventId: incoming.clientEventId,
+    status: "duplicate",
+    eventId: existingPending.resolvedEventId ?? existingPending.id,
+  };
+}
+
+async function insertReviewEventRow(
+  sp: AlmetiaDb,
+  row: {
+    readonly spaceId: string;
+    readonly clientEventId: string;
+    readonly mode: ReviewMode;
+    readonly highlightId: string | null;
+    readonly noteId: string | null;
+    readonly cardId: string | null;
+    readonly rating: ReviewRating | null;
+    readonly surface: ExposureSurface | null;
+    readonly reviewedAt: Date;
+    readonly clientReviewedAt: Date | null;
+    readonly receivedAt: Date;
+    readonly durationMs: number | null;
+    readonly resultSnapshot: RecallCardSnapshot | null;
+    readonly grantId: string | null;
+    readonly evidence: ObservedReviewEvidence | null;
+  },
+): Promise<string | null> {
+  const resultSnapshotJson =
+    row.resultSnapshot === null ? null : JSON.stringify(row.resultSnapshot);
+  const evidenceJson =
+    row.evidence === null ? null : JSON.stringify(row.evidence);
+  const inserted = Array.from(
+    await sp.execute<{ id: string }>(sql`
+      insert into public.review_events (
+        space_id,
+        client_event_id,
+        mode,
+        highlight_id,
+        note_id,
+        card_id,
+        rating,
+        surface,
+        reviewed_at,
+        client_reviewed_at,
+        received_at,
+        duration_ms,
+        result_snapshot,
+        grant_id,
+        evidence
+      ) values (
+        ${row.spaceId}::uuid,
+        ${row.clientEventId}::uuid,
+        ${row.mode}::text,
+        ${row.highlightId}::uuid,
+        ${row.noteId}::uuid,
+        ${row.cardId}::uuid,
+        ${row.rating}::smallint,
+        ${row.surface}::text,
+        ${row.reviewedAt.toISOString()}::timestamptz,
+        ${row.clientReviewedAt ? row.clientReviewedAt.toISOString() : null}::timestamptz,
+        ${row.receivedAt.toISOString()}::timestamptz,
+        ${row.durationMs}::integer,
+        ${resultSnapshotJson}::jsonb,
+        ${row.grantId}::uuid,
+        ${evidenceJson}::jsonb
+      )
+      on conflict (space_id, client_event_id) do nothing
+      returning id::text as id
+    `),
+  );
+  return inserted[0]?.id ?? null;
+}
+
 async function recordSingleReviewEvent(
   tx: AlmetiaDb,
   spaceId: string,
   event: ReviewEventInput,
   now: Date,
+  options?: { readonly grantId?: AgentGrantId | undefined },
 ): Promise<ReviewEventOutcome> {
-  const findExisting = async () => {
+  const grantId = options?.grantId;
+  const isAgent = grantId !== undefined;
+
+  const findExistingReviewEvent = async (): Promise<
+    StoredReviewEventRow | undefined
+  > => {
     const rows = await tx
       .select({
         id: reviewEvents.id,
@@ -1065,6 +1294,8 @@ async function recordSingleReviewEvent(
         reviewedAt: reviewEvents.reviewedAt,
         durationMs: reviewEvents.durationMs,
         resultSnapshot: reviewEvents.resultSnapshot,
+        grantId: reviewEvents.grantId,
+        evidence: reviewEvents.evidence,
       })
       .from(reviewEvents)
       .where(
@@ -1077,14 +1308,229 @@ async function recordSingleReviewEvent(
     return rows[0];
   };
 
-  const existing = await findExisting();
-  if (existing !== undefined) {
-    return resolveDuplicateOutcome(tx, spaceId, existing, event);
+  const findExistingPending = async (): Promise<
+    StoredPendingAgentReviewRow | undefined
+  > => {
+    const rows = await tx
+      .select({
+        id: pendingAgentReviews.id,
+        spaceId: pendingAgentReviews.spaceId,
+        grantId: pendingAgentReviews.grantId,
+        clientEventId: pendingAgentReviews.clientEventId,
+        cardId: pendingAgentReviews.cardId,
+        highlightId: pendingAgentReviews.highlightId,
+        noteId: pendingAgentReviews.noteId,
+        proposedRating: pendingAgentReviews.proposedRating,
+        reviewedAt: pendingAgentReviews.reviewedAt,
+        durationMs: pendingAgentReviews.durationMs,
+        evidence: pendingAgentReviews.evidence,
+        status: pendingAgentReviews.status,
+        resolvedRating: pendingAgentReviews.resolvedRating,
+        resolvedEventId: pendingAgentReviews.resolvedEventId,
+        resolvedAt: pendingAgentReviews.resolvedAt,
+        expiresAt: pendingAgentReviews.expiresAt,
+        createdAt: pendingAgentReviews.createdAt,
+      })
+      .from(pendingAgentReviews)
+      .where(
+        and(
+          eq(pendingAgentReviews.spaceId, spaceId),
+          eq(pendingAgentReviews.clientEventId, event.clientEventId),
+        ),
+      )
+      .limit(1);
+    return rows[0];
+  };
+
+  const resolveExistingReplay =
+    async (): Promise<ReviewEventOutcome | null> => {
+      const [existingPending, existingEvent] = await Promise.all([
+        findExistingPending(),
+        findExistingReviewEvent(),
+      ]);
+      if (existingPending !== undefined) {
+        return resolvePendingReplayOutcome(
+          tx,
+          spaceId,
+          existingPending,
+          existingEvent,
+          event,
+          now,
+        );
+      }
+      if (existingEvent !== undefined) {
+        return resolveDuplicateOutcome(tx, spaceId, existingEvent, event);
+      }
+      return null;
+    };
+
+  const existingReplay = await resolveExistingReplay();
+  if (existingReplay !== null) {
+    return existingReplay;
   }
 
   const clientReviewedAt = new Date(event.reviewedAt);
 
   if (event.mode === "recall") {
+    if (isAgent && event.evidence === undefined) {
+      return {
+        clientEventId: event.clientEventId,
+        status: "rejected",
+        reason: "mode_not_allowed",
+        message:
+          "evidence_required: Agent recall reviews require observed evidence",
+      };
+    }
+
+    if (isAgent && event.evidence?.confidence === "unclear") {
+      const unclearEvidence = event.evidence;
+      let pendingOutcome: ReviewEventOutcome | null = null;
+      try {
+        pendingOutcome = await tx.transaction(async (sp) => {
+          const cardRows = await sp
+            .select()
+            .from(recallCards)
+            .where(
+              and(
+                eq(recallCards.spaceId, spaceId),
+                eq(recallCards.id, event.cardId),
+                isNull(recallCards.deletedAt),
+              ),
+            )
+            .limit(1);
+          const card = cardRows[0];
+          if (card === undefined) {
+            return {
+              clientEventId: event.clientEventId,
+              status: "rejected" as const,
+              reason: "card_not_found" as const,
+              message: "Recall Card not found",
+            };
+          }
+
+          const subject: LearningSubject | null =
+            card.highlightId !== null
+              ? { kind: "highlight", highlightId: card.highlightId }
+              : card.noteId !== null
+                ? { kind: "note", noteId: card.noteId }
+                : null;
+          if (subject === null) {
+            return {
+              clientEventId: event.clientEventId,
+              status: "rejected" as const,
+              reason: "subject_not_found" as const,
+              message: "Recall Card has no active subject",
+            };
+          }
+
+          const subjectCreatedAt = await loadActiveSubjectCreatedAt(
+            sp,
+            spaceId,
+            subject,
+            { isAgent: true },
+          );
+          if (subjectCreatedAt === null) {
+            return {
+              clientEventId: event.clientEventId,
+              status: "rejected" as const,
+              reason: "subject_not_found" as const,
+              message: "Learning subject not found",
+            };
+          }
+
+          const enrolmentWhere =
+            subject.kind === "highlight"
+              ? and(
+                  eq(learningEnrolments.spaceId, spaceId),
+                  eq(learningEnrolments.highlightId, subject.highlightId),
+                  eq(learningEnrolments.status, "active"),
+                  isNull(learningEnrolments.deletedAt),
+                )
+              : and(
+                  eq(learningEnrolments.spaceId, spaceId),
+                  eq(learningEnrolments.noteId, subject.noteId),
+                  eq(learningEnrolments.status, "active"),
+                  isNull(learningEnrolments.deletedAt),
+                );
+          const activeEnrolment = await sp
+            .select({ id: learningEnrolments.id })
+            .from(learningEnrolments)
+            .where(enrolmentWhere)
+            .limit(1);
+          if (activeEnrolment[0] === undefined) {
+            return {
+              clientEventId: event.clientEventId,
+              status: "rejected" as const,
+              reason: "not_enrolled" as const,
+              message: "Subject is not actively enrolled in learning",
+            };
+          }
+
+          const expiresAt = new Date(
+            now.getTime() + PENDING_AGENT_REVIEW_TTL_MS,
+          );
+          const inserted = await sp
+            .insert(pendingAgentReviews)
+            .values({
+              spaceId,
+              grantId,
+              clientEventId: event.clientEventId,
+              cardId: card.id,
+              highlightId: card.highlightId,
+              noteId: card.noteId,
+              proposedRating: event.rating,
+              reviewedAt: clientReviewedAt,
+              durationMs: event.durationMs ?? null,
+              evidence: unclearEvidence,
+              status: "pending",
+              expiresAt,
+              createdAt: now,
+              updatedAt: now,
+            })
+            .onConflictDoNothing({
+              target: [
+                pendingAgentReviews.spaceId,
+                pendingAgentReviews.clientEventId,
+              ],
+            })
+            .returning({
+              id: pendingAgentReviews.id,
+              expiresAt: pendingAgentReviews.expiresAt,
+            });
+          const insertedPending = inserted[0];
+          if (insertedPending === undefined) {
+            return sp.rollback();
+          }
+
+          return {
+            clientEventId: event.clientEventId,
+            status: "pending_confirmation" as const,
+            pendingReviewId: insertedPending.id,
+            expiresAt: insertedPending.expiresAt.toISOString(),
+          };
+        });
+      } catch (error) {
+        if (!(error instanceof TransactionRollbackError)) {
+          throw error;
+        }
+      }
+
+      if (pendingOutcome !== null) {
+        return pendingOutcome;
+      }
+
+      const raced = await resolveExistingReplay();
+      if (raced !== null) {
+        return raced;
+      }
+      return {
+        clientEventId: event.clientEventId,
+        status: "conflict",
+        message:
+          "clientEventId already used by another review event in this Space",
+      };
+    }
+
     let recordedOutcome: ReviewEventOutcome | null = null;
     try {
       recordedOutcome = await tx.transaction(async (sp) => {
@@ -1129,6 +1575,7 @@ async function recordSingleReviewEvent(
           sp,
           spaceId,
           subject,
+          { isAgent },
         );
         if (subjectCreatedAt === null) {
           return {
@@ -1252,37 +1699,32 @@ async function recordSingleReviewEvent(
           now,
         );
 
-        const insertedEvents = await sp
-          .insert(reviewEvents)
-          .values({
-            spaceId,
-            clientEventId: event.clientEventId,
-            mode: "recall",
-            highlightId: card.highlightId,
-            noteId: card.noteId,
-            cardId: card.id,
-            rating: event.rating,
-            surface: null,
-            reviewedAt: clampedAt,
-            clientReviewedAt,
-            receivedAt: now,
-            durationMs: event.durationMs ?? null,
-            resultSnapshot: snapshot,
-          })
-          .onConflictDoNothing({
-            target: [reviewEvents.spaceId, reviewEvents.clientEventId],
-          })
-          .returning({ id: reviewEvents.id });
+        const insertedEventId = await insertReviewEventRow(sp, {
+          spaceId,
+          clientEventId: event.clientEventId,
+          mode: "recall",
+          highlightId: card.highlightId,
+          noteId: card.noteId,
+          cardId: card.id,
+          rating: event.rating,
+          surface: null,
+          reviewedAt: clampedAt,
+          clientReviewedAt,
+          receivedAt: now,
+          durationMs: event.durationMs ?? null,
+          resultSnapshot: snapshot,
+          grantId: grantId ?? null,
+          evidence: event.evidence ?? null,
+        });
 
-        const insertedEvent = insertedEvents[0];
-        if (insertedEvent === undefined) {
+        if (insertedEventId === null) {
           return sp.rollback();
         }
 
         return {
           clientEventId: event.clientEventId,
           status: "recorded" as const,
-          eventId: insertedEvent.id,
+          eventId: insertedEventId,
           card: snapshot,
         };
       });
@@ -1296,9 +1738,17 @@ async function recordSingleReviewEvent(
       return recordedOutcome;
     }
 
-    const raced = await findExisting();
-    if (raced !== undefined) {
-      return resolveDuplicateOutcome(tx, spaceId, raced, event);
+    const raced = await resolveExistingReplay();
+    if (raced !== null) {
+      return raced;
+    }
+    if (isAgent) {
+      return {
+        clientEventId: event.clientEventId,
+        status: "conflict",
+        message:
+          "clientEventId already used by another review event in this Space",
+      };
     }
     throw new Error("Review event race failed without stored row");
   }
@@ -1310,6 +1760,7 @@ async function recordSingleReviewEvent(
         sp,
         spaceId,
         event.subject,
+        { isAgent },
       );
       if (subjectCreatedAt === null) {
         return {
@@ -1330,37 +1781,32 @@ async function recordSingleReviewEvent(
       const durationMs =
         event.mode === "exposure" ? null : (event.durationMs ?? null);
 
-      const insertedEvents = await sp
-        .insert(reviewEvents)
-        .values({
-          spaceId,
-          clientEventId: event.clientEventId,
-          mode: event.mode,
-          highlightId: cols.highlightId,
-          noteId: cols.noteId,
-          cardId: null,
-          rating: null,
-          surface,
-          reviewedAt: clampedAt,
-          clientReviewedAt,
-          receivedAt: now,
-          durationMs,
-          resultSnapshot: null,
-        })
-        .onConflictDoNothing({
-          target: [reviewEvents.spaceId, reviewEvents.clientEventId],
-        })
-        .returning({ id: reviewEvents.id });
+      const insertedEventId = await insertReviewEventRow(sp, {
+        spaceId,
+        clientEventId: event.clientEventId,
+        mode: event.mode,
+        highlightId: cols.highlightId,
+        noteId: cols.noteId,
+        cardId: null,
+        rating: null,
+        surface,
+        reviewedAt: clampedAt,
+        clientReviewedAt,
+        receivedAt: now,
+        durationMs,
+        resultSnapshot: null,
+        grantId: grantId ?? null,
+        evidence: null,
+      });
 
-      const insertedEvent = insertedEvents[0];
-      if (insertedEvent === undefined) {
+      if (insertedEventId === null) {
         return sp.rollback();
       }
 
       return {
         clientEventId: event.clientEventId,
         status: "recorded" as const,
-        eventId: insertedEvent.id,
+        eventId: insertedEventId,
       };
     });
   } catch (error) {
@@ -1373,9 +1819,17 @@ async function recordSingleReviewEvent(
     return nonRecallOutcome;
   }
 
-  const raced = await findExisting();
-  if (raced !== undefined) {
-    return resolveDuplicateOutcome(tx, spaceId, raced, event);
+  const raced = await resolveExistingReplay();
+  if (raced !== null) {
+    return raced;
+  }
+  if (isAgent) {
+    return {
+      clientEventId: event.clientEventId,
+      status: "conflict",
+      message:
+        "clientEventId already used by another review event in this Space",
+    };
   }
   throw new Error("Non-recall review event race failed without stored row");
 }
@@ -1385,13 +1839,537 @@ export async function recordReviewEvents(
   spaceId: string,
   input: RecordReviewEventsInput,
   now: Date = new Date(),
+  options?: { readonly grantId?: AgentGrantId | undefined },
 ): Promise<{ readonly outcomes: readonly ReviewEventOutcome[] }> {
   const outcomes: ReviewEventOutcome[] = [];
   for (const event of input.events) {
-    outcomes.push(await recordSingleReviewEvent(tx, spaceId, event, now));
+    outcomes.push(
+      await recordSingleReviewEvent(tx, spaceId, event, now, options),
+    );
   }
   return { outcomes };
 }
+
+function hydratePendingAgentReviewRow(row: {
+  readonly pending: StoredPendingAgentReviewRow;
+  readonly grantLabel: string | null;
+  readonly cardFront: string | null;
+  readonly cardBack: string | null;
+  readonly highlightText: string | null;
+  readonly noteTitle: string | null;
+  readonly noteBodyMarkdown: string | null;
+}): PendingAgentReview {
+  const { pending } = row;
+  const subject: LearningSubject =
+    pending.highlightId !== null
+      ? { kind: "highlight", highlightId: pending.highlightId }
+      : { kind: "note", noteId: pending.noteId ?? "" };
+  const passageText =
+    pending.highlightId !== null
+      ? row.highlightText
+      : (row.noteBodyMarkdown ?? row.noteTitle);
+  const proposedRating = asReviewRating(pending.proposedRating) ?? 3;
+  const resolvedRating = asReviewRating(pending.resolvedRating);
+  return {
+    id: pending.id,
+    spaceId: pending.spaceId,
+    grantId: pending.grantId,
+    grantLabel: row.grantLabel ?? "Agent",
+    clientEventId: ClientEventIdSchema.parse(pending.clientEventId),
+    cardId: pending.cardId,
+    subject,
+    cardFront: row.cardFront ?? "",
+    cardBack: row.cardBack ?? null,
+    passageText: passageText ?? null,
+    proposedRating,
+    reviewedAt: pending.reviewedAt.toISOString(),
+    durationMs: pending.durationMs,
+    evidence: ObservedReviewEvidenceSchema.parse(pending.evidence),
+    status: asPendingStatus(pending.status),
+    resolvedRating,
+    resolvedEventId: pending.resolvedEventId,
+    resolvedAt: pending.resolvedAt ? pending.resolvedAt.toISOString() : null,
+    expiresAt: pending.expiresAt.toISOString(),
+    createdAt: pending.createdAt.toISOString(),
+  };
+}
+
+async function loadPendingAgentReviewById(
+  tx: AlmetiaDb,
+  spaceId: string,
+  id: string,
+): Promise<PendingAgentReview | null> {
+  const rows = await tx
+    .select({
+      pending: pendingAgentReviews,
+      grantLabel: agentGrants.label,
+      cardFront: recallCards.front,
+      cardBack: recallCards.back,
+      highlightText: highlights.text,
+      noteTitle: notes.title,
+      noteBodyMarkdown: notes.bodyMarkdown,
+    })
+    .from(pendingAgentReviews)
+    .leftJoin(
+      agentGrants,
+      and(
+        eq(agentGrants.spaceId, spaceId),
+        eq(agentGrants.id, pendingAgentReviews.grantId),
+      ),
+    )
+    .leftJoin(
+      recallCards,
+      and(
+        eq(recallCards.spaceId, spaceId),
+        eq(recallCards.id, pendingAgentReviews.cardId),
+      ),
+    )
+    .leftJoin(
+      highlights,
+      and(
+        eq(highlights.spaceId, spaceId),
+        eq(highlights.id, pendingAgentReviews.highlightId),
+      ),
+    )
+    .leftJoin(
+      notes,
+      and(eq(notes.spaceId, spaceId), eq(notes.id, pendingAgentReviews.noteId)),
+    )
+    .where(
+      and(
+        eq(pendingAgentReviews.spaceId, spaceId),
+        eq(pendingAgentReviews.id, id),
+      ),
+    )
+    .limit(1);
+  const row = rows[0];
+  if (row === undefined) {
+    return null;
+  }
+  return hydratePendingAgentReviewRow(row);
+}
+
+export async function listPendingAgentReviews(
+  tx: AlmetiaDb,
+  spaceId: string,
+  input: ListPendingAgentReviewsInput,
+  now: Date = new Date(),
+): Promise<{ readonly pendingReviews: readonly PendingAgentReview[] }> {
+  const targetStatus = input.status ?? "pending";
+  const conditions = [
+    eq(pendingAgentReviews.spaceId, spaceId),
+    eq(pendingAgentReviews.status, targetStatus),
+  ];
+  if (!input.includeExpired && targetStatus === "pending") {
+    conditions.push(gt(pendingAgentReviews.expiresAt, now));
+  }
+
+  const rows = await tx
+    .select({
+      pending: pendingAgentReviews,
+      grantLabel: agentGrants.label,
+      cardFront: recallCards.front,
+      cardBack: recallCards.back,
+      highlightText: highlights.text,
+      noteTitle: notes.title,
+      noteBodyMarkdown: notes.bodyMarkdown,
+    })
+    .from(pendingAgentReviews)
+    .leftJoin(
+      agentGrants,
+      and(
+        eq(agentGrants.spaceId, spaceId),
+        eq(agentGrants.id, pendingAgentReviews.grantId),
+      ),
+    )
+    .leftJoin(
+      recallCards,
+      and(
+        eq(recallCards.spaceId, spaceId),
+        eq(recallCards.id, pendingAgentReviews.cardId),
+      ),
+    )
+    .leftJoin(
+      highlights,
+      and(
+        eq(highlights.spaceId, spaceId),
+        eq(highlights.id, pendingAgentReviews.highlightId),
+      ),
+    )
+    .leftJoin(
+      notes,
+      and(eq(notes.spaceId, spaceId), eq(notes.id, pendingAgentReviews.noteId)),
+    )
+    .where(and(...conditions))
+    .orderBy(desc(pendingAgentReviews.createdAt), asc(pendingAgentReviews.id))
+    .limit(input.limit);
+
+  return {
+    pendingReviews: rows.map((row) => hydratePendingAgentReviewRow(row)),
+  };
+}
+
+export type ResolvePendingAgentReviewOutcome =
+  | {
+      readonly kind: "ok";
+      readonly value: {
+        readonly pendingReview: PendingAgentReview;
+        readonly eventId: string | null;
+        readonly card: RecallCardSnapshot | null;
+      };
+    }
+  | { readonly kind: "not_found"; readonly message: string }
+  | { readonly kind: "not_enrolled"; readonly message: string }
+  | {
+      readonly kind: "conflict";
+      readonly reason: "already_resolved" | "expired" | "event_conflict";
+      readonly message: string;
+    };
+
+export async function resolvePendingAgentReview(
+  tx: AlmetiaDb,
+  spaceId: string,
+  input: ResolvePendingAgentReviewInput,
+  now: Date = new Date(),
+): Promise<ResolvePendingAgentReviewOutcome> {
+  const lockedRows = await tx
+    .select()
+    .from(pendingAgentReviews)
+    .where(
+      and(
+        eq(pendingAgentReviews.spaceId, spaceId),
+        eq(pendingAgentReviews.id, input.id),
+      ),
+    )
+    .limit(1)
+    .for("update");
+  const pendingRow = lockedRows[0];
+  if (pendingRow === undefined) {
+    return { kind: "not_found", message: "Pending agent review not found" };
+  }
+
+  const proposedRating = asReviewRating(pendingRow.proposedRating);
+  if (proposedRating === null) {
+    return {
+      kind: "conflict",
+      reason: "event_conflict",
+      message: "Pending agent review has an invalid proposed rating",
+    };
+  }
+
+  let action: PendingAgentReviewAction;
+  switch (input.action) {
+    case "accept":
+      action = { kind: "accept" };
+      break;
+    case "adjust": {
+      if (input.rating === undefined) {
+        return {
+          kind: "conflict",
+          reason: "event_conflict",
+          message: "Adjusted resolution requires a rating between 1 and 4",
+        };
+      }
+      action = { kind: "adjust", rating: input.rating };
+      break;
+    }
+    case "dismiss":
+      action = { kind: "dismiss" };
+      break;
+    default: {
+      const unreachable: never = input.action;
+      return unreachable;
+    }
+  }
+
+  const decision = decidePendingAgentReview(
+    {
+      status: asPendingStatus(pendingRow.status),
+      proposedRating,
+      expiresAt: pendingRow.expiresAt,
+    },
+    action,
+    now,
+  );
+  if (!decision.ok) {
+    return {
+      kind: "conflict",
+      reason: decision.reason,
+      message: decision.message,
+    };
+  }
+
+  if (!decision.shouldRecordReviewEvent) {
+    await tx
+      .update(pendingAgentReviews)
+      .set({
+        status: decision.nextStatus,
+        resolvedRating: null,
+        resolvedEventId: null,
+        resolvedAt: now,
+      })
+      .where(
+        and(
+          eq(pendingAgentReviews.spaceId, spaceId),
+          eq(pendingAgentReviews.id, pendingRow.id),
+        ),
+      );
+    const updated = await loadPendingAgentReviewById(
+      tx,
+      spaceId,
+      pendingRow.id,
+    );
+    if (updated === null) {
+      throw new Error("Pending agent review missing after dismiss update");
+    }
+    return {
+      kind: "ok",
+      value: {
+        pendingReview: updated,
+        eventId: null,
+        card: null,
+      },
+    };
+  }
+
+  let outcome: ResolvePendingAgentReviewOutcome | null = null;
+  try {
+    outcome = await tx.transaction(async (sp) => {
+      const cardRows = await sp
+        .select()
+        .from(recallCards)
+        .where(
+          and(
+            eq(recallCards.spaceId, spaceId),
+            eq(recallCards.id, pendingRow.cardId),
+            isNull(recallCards.deletedAt),
+          ),
+        )
+        .limit(1)
+        .for("update");
+      const card = cardRows[0];
+      if (card === undefined) {
+        return {
+          kind: "not_found" as const,
+          message: "Recall Card not found",
+        };
+      }
+
+      const subject: LearningSubject | null =
+        card.highlightId !== null
+          ? { kind: "highlight", highlightId: card.highlightId }
+          : card.noteId !== null
+            ? { kind: "note", noteId: card.noteId }
+            : null;
+      if (subject === null) {
+        return {
+          kind: "not_found" as const,
+          message: "Recall Card has no active subject",
+        };
+      }
+
+      const subjectCreatedAt = await loadActiveSubjectCreatedAt(
+        sp,
+        spaceId,
+        subject,
+      );
+      if (subjectCreatedAt === null) {
+        return {
+          kind: "not_found" as const,
+          message: "Learning subject not found",
+        };
+      }
+
+      const enrolmentWhere =
+        subject.kind === "highlight"
+          ? and(
+              eq(learningEnrolments.spaceId, spaceId),
+              eq(learningEnrolments.highlightId, subject.highlightId),
+              eq(learningEnrolments.status, "active"),
+              isNull(learningEnrolments.deletedAt),
+            )
+          : and(
+              eq(learningEnrolments.spaceId, spaceId),
+              eq(learningEnrolments.noteId, subject.noteId),
+              eq(learningEnrolments.status, "active"),
+              isNull(learningEnrolments.deletedAt),
+            );
+      const activeEnrolment = await sp
+        .select({ id: learningEnrolments.id })
+        .from(learningEnrolments)
+        .where(enrolmentWhere)
+        .limit(1);
+      if (activeEnrolment[0] === undefined) {
+        return {
+          kind: "not_enrolled" as const,
+          message: "Subject is not actively enrolled in learning",
+        };
+      }
+
+      const existingCardEvents = await sp
+        .select({
+          clientEventId: reviewEvents.clientEventId,
+          rating: reviewEvents.rating,
+          clientReviewedAt: reviewEvents.clientReviewedAt,
+          receivedAt: reviewEvents.receivedAt,
+          durationMs: reviewEvents.durationMs,
+        })
+        .from(reviewEvents)
+        .where(
+          and(
+            eq(reviewEvents.spaceId, spaceId),
+            eq(reviewEvents.cardId, card.id),
+            eq(reviewEvents.mode, "recall"),
+          ),
+        );
+
+      const ledgerEvents: RecallEvent[] = [];
+      for (const row of existingCardEvents) {
+        const rating = asReviewRating(row.rating);
+        if (rating === null) continue;
+        ledgerEvents.push({
+          mode: "recall",
+          clientEventId: row.clientEventId,
+          cardId: card.id,
+          rating,
+          clientReviewedAt: row.clientReviewedAt,
+          receivedAt: row.receivedAt,
+          durationMs: row.durationMs,
+        });
+      }
+
+      ledgerEvents.push({
+        mode: "recall",
+        clientEventId: pendingRow.clientEventId.toLowerCase(),
+        cardId: card.id,
+        rating: decision.effectiveRating,
+        clientReviewedAt: pendingRow.reviewedAt,
+        receivedAt: now,
+        durationMs: pendingRow.durationMs,
+      });
+
+      const folded = foldRecallCard(
+        {
+          id: card.id,
+          mode: asRecallMode(card.mode),
+          createdAt: card.createdAt,
+          muted: card.muted,
+        },
+        ledgerEvents,
+      );
+
+      const updatedCards = await sp
+        .update(recallCards)
+        .set({
+          dueAt: folded.dueAt,
+          stability: folded.stability,
+          difficulty: folded.difficulty,
+          elapsedDays: folded.elapsedDays,
+          scheduledDays: folded.scheduledDays,
+          reps: folded.reps,
+          lapses: folded.lapses,
+          state: folded.state,
+          lastReviewAt: folded.lastReviewAt,
+        })
+        .where(
+          and(eq(recallCards.spaceId, spaceId), eq(recallCards.id, card.id)),
+        )
+        .returning({
+          syncSeq: recallCards.syncSeq,
+          syncXid: recallCards.syncXid,
+        });
+      const updatedCard = updatedCards[0];
+      if (updatedCard === undefined) {
+        throw new Error("Recall card missing during pending resolution fold");
+      }
+
+      const snapshot = serializeCardSnapshot(folded, updatedCard);
+      const clampedAt = clampEventReviewedAt(
+        pendingRow.reviewedAt,
+        card.createdAt,
+        now,
+      );
+
+      const insertedEvents = await sp
+        .insert(reviewEvents)
+        .values({
+          spaceId,
+          clientEventId: pendingRow.clientEventId,
+          mode: "recall",
+          highlightId: card.highlightId,
+          noteId: card.noteId,
+          cardId: card.id,
+          rating: decision.effectiveRating,
+          surface: null,
+          reviewedAt: clampedAt,
+          clientReviewedAt: pendingRow.reviewedAt,
+          receivedAt: now,
+          durationMs: pendingRow.durationMs,
+          resultSnapshot: snapshot,
+          grantId: pendingRow.grantId,
+          evidence: pendingRow.evidence,
+        })
+        .onConflictDoNothing({
+          target: [reviewEvents.spaceId, reviewEvents.clientEventId],
+        })
+        .returning({ id: reviewEvents.id });
+
+      const insertedEvent = insertedEvents[0];
+      if (insertedEvent === undefined) {
+        return sp.rollback();
+      }
+
+      await sp
+        .update(pendingAgentReviews)
+        .set({
+          status: decision.nextStatus,
+          resolvedRating: decision.effectiveRating,
+          resolvedEventId: insertedEvent.id,
+          resolvedAt: now,
+        })
+        .where(
+          and(
+            eq(pendingAgentReviews.spaceId, spaceId),
+            eq(pendingAgentReviews.id, pendingRow.id),
+          ),
+        );
+
+      const hydrated = await loadPendingAgentReviewById(
+        sp,
+        spaceId,
+        pendingRow.id,
+      );
+      if (hydrated === null) {
+        throw new Error("Pending agent review missing after resolution");
+      }
+
+      return {
+        kind: "ok" as const,
+        value: {
+          pendingReview: hydrated,
+          eventId: insertedEvent.id,
+          card: snapshot,
+        },
+      };
+    });
+  } catch (error) {
+    if (!(error instanceof TransactionRollbackError)) {
+      throw error;
+    }
+  }
+
+  if (outcome !== null) {
+    return outcome;
+  }
+
+  return {
+    kind: "conflict",
+    reason: "event_conflict",
+    message: "A Review Event already exists for this clientEventId",
+  };
+}
+
+export const resolvePendingGrade = resolvePendingAgentReview;
 
 export function resolveDocumentEligibilityStatuses(row: {
   readonly documentReadingStatus: string | null;

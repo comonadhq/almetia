@@ -76,6 +76,7 @@ export async function invokeScopedMcpTool(
       if (
         err.code === "FORBIDDEN" ||
         err.code === "NOT_FOUND" ||
+        err.code === "PRECONDITION_FAILED" ||
         err.code === "CONFLICT" ||
         err.code === "BAD_GATEWAY" ||
         err.code === "SERVICE_UNAVAILABLE"

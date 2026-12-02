@@ -37,6 +37,37 @@ export type ReviewMode = z.infer<typeof ReviewModeSchema>;
 const ReviewedAtSchema = z.iso.datetime({ offset: true });
 const ReviewDurationMsSchema = z.number().int().min(0).max(3_600_000);
 
+export const ObservedReviewConfidenceSchema = z.enum(["clear", "unclear"]);
+export type ObservedReviewConfidence = z.infer<
+  typeof ObservedReviewConfidenceSchema
+>;
+
+export const ObservedReviewEvidenceSchema = z.strictObject({
+  prompt: z.string().trim().min(1).max(2_000),
+  userResponse: z.string().trim().min(1).max(4_000),
+  rationale: z.string().trim().min(1).max(2_000),
+  confidence: ObservedReviewConfidenceSchema,
+});
+export type ObservedReviewEvidence = z.infer<
+  typeof ObservedReviewEvidenceSchema
+>;
+
+export function validateAgentEvidence(
+  raw: unknown,
+):
+  | { readonly ok: true; readonly value: ObservedReviewEvidence }
+  | { readonly ok: false; readonly message: string } {
+  const parsed = ObservedReviewEvidenceSchema.safeParse(raw);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      message:
+        "evidence_required: Agent recall reviews require observed evidence",
+    };
+  }
+  return { ok: true, value: parsed.data };
+}
+
 export const RecallReviewEventInputSchema = z.strictObject({
   mode: z.literal("recall"),
   clientEventId: ClientEventIdSchema,
@@ -44,6 +75,7 @@ export const RecallReviewEventInputSchema = z.strictObject({
   rating: ReviewRatingSchema,
   reviewedAt: ReviewedAtSchema,
   durationMs: ReviewDurationMsSchema.optional(),
+  evidence: ObservedReviewEvidenceSchema.optional(),
 });
 export type RecallReviewEventInput = z.infer<
   typeof RecallReviewEventInputSchema
@@ -152,6 +184,12 @@ export const ReviewEventOutcomeSchema = z.discriminatedUnion("status", [
   }),
   z.strictObject({
     clientEventId: ClientEventIdSchema,
+    status: z.literal("pending_confirmation"),
+    pendingReviewId: z.uuid(),
+    expiresAt: z.iso.datetime(),
+  }),
+  z.strictObject({
+    clientEventId: ClientEventIdSchema,
     status: z.literal("conflict"),
     message: z.string().min(1),
   }),
@@ -221,6 +259,89 @@ export const SyncLearningEnrolmentSchema = z.strictObject({
   deletedAt: z.iso.datetime().nullable(),
 });
 export type SyncLearningEnrolment = z.infer<typeof SyncLearningEnrolmentSchema>;
+
+export const PendingAgentReviewStatusSchema = z.enum([
+  "pending",
+  "accepted",
+  "adjusted",
+  "dismissed",
+]);
+export type PendingAgentReviewStatus = z.infer<
+  typeof PendingAgentReviewStatusSchema
+>;
+
+export const PendingAgentReviewSchema = z.strictObject({
+  id: z.uuid(),
+  spaceId: z.uuid(),
+  grantId: z.uuid(),
+  grantLabel: z.string().min(1),
+  clientEventId: ClientEventIdSchema,
+  cardId: z.uuid(),
+  subject: LearningSubjectSchema,
+  cardFront: z.string(),
+  cardBack: z.string().nullable(),
+  passageText: z.string().nullable(),
+  proposedRating: ReviewRatingSchema,
+  reviewedAt: z.iso.datetime(),
+  durationMs: z.number().int().nonnegative().nullable(),
+  evidence: ObservedReviewEvidenceSchema,
+  status: PendingAgentReviewStatusSchema,
+  resolvedRating: ReviewRatingSchema.nullable(),
+  resolvedEventId: z.uuid().nullable(),
+  resolvedAt: z.iso.datetime().nullable(),
+  expiresAt: z.iso.datetime(),
+  createdAt: z.iso.datetime(),
+});
+export type PendingAgentReview = z.infer<typeof PendingAgentReviewSchema>;
+
+export const ListPendingAgentReviewsInputSchema = z.strictObject({
+  status: PendingAgentReviewStatusSchema.optional(),
+  includeExpired: z
+    .union([
+      z.boolean(),
+      z.enum(["true", "false"]).transform((value) => value === "true"),
+    ])
+    .default(false),
+  limit: z.coerce.number().int().min(1).max(100).default(50),
+});
+export type ListPendingAgentReviewsInput = z.infer<
+  typeof ListPendingAgentReviewsInputSchema
+>;
+
+export const ResolvePendingAgentReviewActionSchema = z.enum([
+  "accept",
+  "adjust",
+  "dismiss",
+]);
+export type ResolvePendingAgentReviewAction = z.infer<
+  typeof ResolvePendingAgentReviewActionSchema
+>;
+
+export const ResolvePendingAgentReviewInputSchema = z
+  .strictObject({
+    id: z.uuid(),
+    action: ResolvePendingAgentReviewActionSchema,
+    rating: ReviewRatingSchema.optional(),
+  })
+  .superRefine((value, ctx) => {
+    if (value.action === "adjust" && value.rating === undefined) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["rating"],
+        message: "Adjusted resolution requires a rating between 1 and 4",
+      });
+    }
+    if (value.action !== "adjust" && value.rating !== undefined) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["rating"],
+        message: "Rating is only allowed when action is adjust",
+      });
+    }
+  });
+export type ResolvePendingAgentReviewInput = z.infer<
+  typeof ResolvePendingAgentReviewInputSchema
+>;
 
 export const SyncReviewEventSchema = z.strictObject({
   id: z.uuid(),

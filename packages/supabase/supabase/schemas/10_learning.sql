@@ -62,10 +62,13 @@ create table public.review_events (
   received_at timestamptz not null default now(),
   duration_ms integer,
   result_snapshot jsonb,
+  grant_id uuid,
+  evidence jsonb,
   sync_seq bigint not null default util.next_sync_seq(),
   sync_xid bigint not null default (pg_current_xact_id()::text::bigint),
   created_at timestamptz not null default now(),
   constraint review_events_pkey primary key (id),
+  constraint review_events_space_id_id_key unique (space_id, id),
   constraint review_events_client_event_key unique (space_id, client_event_id),
   constraint review_events_space_id_fkey foreign key (space_id) references public.spaces (id) on delete cascade,
   constraint review_events_highlight_fkey foreign key (space_id, highlight_id) references public.highlights (space_id, id) on delete cascade,
@@ -81,7 +84,23 @@ create table public.review_events (
     (mode = 'exposure' and surface is not null and surface in ('widget', 'reader', 'search', 'agent', 'digest'))
     or (mode <> 'exposure' and surface is null)
   ),
-  constraint review_events_duration_check check (duration_ms between 0 and 3600000)
+  constraint review_events_duration_check check (duration_ms between 0 and 3600000),
+  constraint review_events_agent_mode_check check (
+    grant_id is null
+    or (mode <> 'rediscover' and (mode <> 'exposure' or surface = 'agent'))
+  ),
+  constraint review_events_agent_evidence_check check (
+    grant_id is null
+    or mode <> 'recall'
+    or (
+      evidence is not null
+      and jsonb_typeof(evidence) = 'object'
+      and length(trim(coalesce(evidence->>'prompt', ''))) > 0
+      and length(trim(coalesce(evidence->>'userResponse', ''))) > 0
+      and length(trim(coalesce(evidence->>'rationale', ''))) > 0
+      and (evidence->>'confidence') in ('clear', 'unclear')
+    )
+  )
 );
 
 create index review_events_space_sync_idx on public.review_events (space_id, sync_seq);
@@ -95,6 +114,9 @@ create index review_events_space_subject_hl_idx
 create index review_events_space_subject_note_idx
   on public.review_events (space_id, note_id, reviewed_at desc)
   where note_id is not null;
+create index review_events_grant_idx
+  on public.review_events (space_id, grant_id)
+  where grant_id is not null;
 
 alter table public.review_events enable row level security;
 alter table public.review_events force row level security;

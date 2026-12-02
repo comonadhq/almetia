@@ -98,5 +98,27 @@ describe("parity:doors [control:parity-doors]", () => {
     expect(byPath.get("highlights.create")?.agentPolicy).toEqual({
       access: "owner_only",
     });
+    expect(byPath.get("review.recordEvents")?.agentPolicy).toEqual({
+      access: "granted",
+      operation: "recall:write",
+      projectTarget: "rls",
+    });
+    expect(byPath.get("recall.submitReview")?.agentPolicy).toEqual({
+      access: "owner_only",
+    });
+    expect(byPath.get("review.listPendingAgentReviews")?.agentPolicy).toEqual({
+      access: "owner_only",
+    });
+    expect(byPath.get("review.listPendingAgentReviews")?.lapsedAccess).toBe(
+      "allow",
+    );
+    expect(byPath.get("review.resolvePendingAgentReview")?.agentPolicy).toEqual(
+      {
+        access: "owner_only",
+      },
+    );
+    expect(byPath.get("review.resolvePendingAgentReview")?.lapsedAccess).toBe(
+      "block",
+    );
   });
 });

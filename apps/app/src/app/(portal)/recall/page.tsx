@@ -37,6 +37,7 @@ import {
   useState,
 } from "react";
 import type { NoteMentionTarget } from "@/components/notes/note-editor";
+import { PendingAgentGrades } from "@/components/review/pending-agent-grades";
 import { RecallCard } from "@/components/review/recall-card";
 import { RediscoverCard } from "@/components/review/rediscover-card";
 import {
@@ -1077,6 +1078,11 @@ function DailyReviewWorkspace() {
         flushing={flushing || hasPendingSubmission}
         onSync={() => void handleFlushQueued()}
         onDismissFailed={() => void handleDismissFailedReviews()}
+      />
+
+      <PendingAgentGrades
+        offlineMode={offlineMode}
+        onResolved={() => void loadDailySession(activeProjectId)}
       />
 
       {session.plan?.projectPaused === true ? (

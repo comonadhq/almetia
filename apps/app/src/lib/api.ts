@@ -40,16 +40,20 @@ import {
   type LearningListEnrolmentsInput,
   type LearningSetEnrolmentInput,
   LearningSubjectSchema,
+  type ListPendingAgentReviewsInput,
   type NoteBacklinkDto,
   NoteBacklinkDtoSchema,
   type NoteLinkInput,
   type NoteOutgoingLinkDto,
   NoteOutgoingLinkDtoSchema,
+  type PendingAgentReview,
+  PendingAgentReviewSchema,
   type ProjectId,
   ProjectIdSchema,
   type ProjectStatus,
   ProjectStatusSchema,
   RecallModeSchema,
+  type ResolvePendingAgentReviewInput,
   type ReviewEventInput,
   type ReviewEventOutcome,
   ReviewEventOutcomeSchema,
@@ -2010,6 +2014,7 @@ export function assertReviewEventAccepted(
   switch (outcome.status) {
     case "recorded":
     case "duplicate":
+    case "pending_confirmation":
       return outcome;
     case "conflict":
       throw new ApiClientError(409, outcome.message);
@@ -2023,6 +2028,65 @@ export function assertReviewEventAccepted(
     }
   }
 }
+
+export const ListPendingAgentReviewsResponseSchema = z.object({
+  pendingReviews: z.array(PendingAgentReviewSchema),
+});
+export type ListPendingAgentReviewsResponse = z.infer<
+  typeof ListPendingAgentReviewsResponseSchema
+>;
+
+export const ResolvePendingAgentReviewResponseSchema = z.object({
+  pendingReview: PendingAgentReviewSchema,
+  eventId: z.uuid().nullable(),
+  card: z
+    .object({
+      id: z.uuid(),
+      mode: RecallModeSchema,
+      dueAt: z.iso.datetime(),
+      stability: z.number(),
+      difficulty: z.number(),
+      elapsedDays: z.number().int().nonnegative(),
+      scheduledDays: z.number().int().nonnegative(),
+      reps: z.number().int().nonnegative(),
+      lapses: z.number().int().nonnegative(),
+      state: z.number().int().min(0).max(3),
+      lastReviewAt: z.iso.datetime().nullable(),
+      syncSeq: z.number().int().nonnegative(),
+      syncXid: z.number().int().nonnegative(),
+    })
+    .nullable(),
+});
+export type ResolvePendingAgentReviewResponse = z.infer<
+  typeof ResolvePendingAgentReviewResponseSchema
+>;
+
+export function listPendingAgentReviews(
+  client: AlmetiaApiClient,
+  input?: Partial<ListPendingAgentReviewsInput>,
+): Promise<ListPendingAgentReviewsResponse> {
+  return runTrpc(
+    () =>
+      client.trpc.review.listPendingAgentReviews.query({
+        ...(input?.status !== undefined ? { status: input.status } : {}),
+        includeExpired: input?.includeExpired ?? false,
+        limit: input?.limit ?? 50,
+      }),
+    ListPendingAgentReviewsResponseSchema,
+  );
+}
+
+export function resolvePendingAgentReview(
+  client: AlmetiaApiClient,
+  input: ResolvePendingAgentReviewInput,
+): Promise<ResolvePendingAgentReviewResponse> {
+  return runTrpc(
+    () => client.trpc.review.resolvePendingAgentReview.mutate(input),
+    ResolvePendingAgentReviewResponseSchema,
+  );
+}
+
+export type { PendingAgentReview };
 
 export function setLearningEnrolment(
   client: AlmetiaApiClient,

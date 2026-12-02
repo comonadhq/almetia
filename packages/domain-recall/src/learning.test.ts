@@ -9,12 +9,14 @@ import {
 import { createFoldFixture } from "./bench-fold";
 import {
   clampEventReviewedAt,
+  classifyPendingAgentReviewReplay,
   classifyReviewReplay,
   createInitialRecallCardState,
   foldRecallCard,
   planDailyReview,
   type RecallCardSeed,
   type RecallEvent,
+  resolvePendingAgentReview,
   type ReviewLedgerEvent,
   type StoredReviewEventFingerprint,
 } from "./learning";
@@ -591,5 +593,107 @@ describe("@almetia/domain-recall learning", () => {
       expect(content).not.toMatch(/from\s+["']effect/);
       expect(content).not.toMatch(/import\s+["']effect/);
     }
+  });
+
+  test("resolves pending agent reviews cleanly, rejects expired or resolved rows, and checks pending replay matches (B21/S1)", () => {
+    const now = new Date("2026-12-10T12:00:00.000Z");
+    const futureExpiry = new Date("2027-01-09T12:00:00.000Z");
+    const pastExpiry = new Date("2026-12-10T12:00:00.000Z");
+
+    expect(
+      resolvePendingAgentReview(
+        { status: "pending", proposedRating: 2, expiresAt: futureExpiry },
+        { kind: "accept" },
+        now,
+      ),
+    ).toEqual({
+      ok: true,
+      nextStatus: "accepted",
+      effectiveRating: 2,
+      shouldRecordReviewEvent: true,
+    });
+
+    expect(
+      resolvePendingAgentReview(
+        { status: "pending", proposedRating: 2, expiresAt: futureExpiry },
+        { kind: "adjust", rating: 4 },
+        now,
+      ),
+    ).toEqual({
+      ok: true,
+      nextStatus: "adjusted",
+      effectiveRating: 4,
+      shouldRecordReviewEvent: true,
+    });
+
+    expect(
+      resolvePendingAgentReview(
+        { status: "pending", proposedRating: 2, expiresAt: futureExpiry },
+        { kind: "dismiss" },
+        now,
+      ),
+    ).toEqual({
+      ok: true,
+      nextStatus: "dismissed",
+      effectiveRating: null,
+      shouldRecordReviewEvent: false,
+    });
+
+    expect(
+      resolvePendingAgentReview(
+        { status: "pending", proposedRating: 2, expiresAt: pastExpiry },
+        { kind: "accept" },
+        now,
+      ),
+    ).toMatchObject({ ok: false, reason: "expired" });
+
+    expect(
+      resolvePendingAgentReview(
+        { status: "accepted", proposedRating: 2, expiresAt: futureExpiry },
+        { kind: "accept" },
+        now,
+      ),
+    ).toMatchObject({ ok: false, reason: "already_resolved" });
+
+    const evidence = {
+      prompt: "Define metis",
+      userResponse: "Local knowledge",
+      rationale: "Ambiguous phrasing",
+      confidence: "unclear" as const,
+    };
+    const storedPending = {
+      cardId: CARD_ID,
+      proposedRating: 2 as const,
+      reviewedAt: new Date("2026-12-10T11:00:00.000Z"),
+      durationMs: 2500,
+      evidence,
+    };
+    expect(
+      classifyPendingAgentReviewReplay(storedPending, {
+        mode: "recall",
+        clientEventId: ClientEventIdSchema.parse(
+          "aaaaaaaa-0000-4000-8000-000000000010",
+        ),
+        cardId: CARD_ID,
+        rating: 2,
+        reviewedAt: "2026-12-10T11:00:00.000Z",
+        durationMs: 2500,
+        evidence,
+      }),
+    ).toEqual({ kind: "match" });
+
+    expect(
+      classifyPendingAgentReviewReplay(storedPending, {
+        mode: "recall",
+        clientEventId: ClientEventIdSchema.parse(
+          "aaaaaaaa-0000-4000-8000-000000000010",
+        ),
+        cardId: CARD_ID,
+        rating: 3,
+        reviewedAt: "2026-12-10T11:00:00.000Z",
+        durationMs: 2500,
+        evidence,
+      }).kind,
+    ).toBe("conflict");
   });
 });

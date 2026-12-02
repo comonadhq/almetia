@@ -1,6 +1,9 @@
+import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
+import { API_SCOPES } from "@almetia/schemas";
 import { expect } from "@playwright/test";
+import { z } from "zod";
 import {
   API_BASE_URL,
   AdminUserResponseSchema,
@@ -312,6 +315,241 @@ smokeTest.describe("Almetia UI axe smoke: review and project pause", () => {
         await expect(confirmDialog).toBeHidden();
 
         expect(trpcRequests.length).toBeGreaterThan(0);
+        expect(v1Requests).toEqual([]);
+      } finally {
+        await deleteSeededUser(created.id);
+      }
+    },
+  );
+
+  smokeTest(
+    "seeded user reviews Pending Agent Grades on /recall with Adjust and Dismiss in light and dark at 1440px and 375px with 0 axe errors and 0 /v1 calls [criterion:B21-UI-1] [control:b21-ui-pending-grades]",
+    async ({ page }) => {
+      const unique = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const email = `ui-smoke-b21-${unique}@almetia.test`;
+      const adminHeaders = {
+        apikey: SUPABASE_SERVICE_ROLE_KEY,
+        authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`,
+        "content-type": "application/json",
+      };
+
+      const createRes = await fetch(`${SUPABASE_URL}/auth/v1/admin/users`, {
+        method: "POST",
+        headers: adminHeaders,
+        body: JSON.stringify({ email, email_confirm: true }),
+      });
+      expect(createRes.ok).toBe(true);
+      const created = AdminUserResponseSchema.parse(await createRes.json());
+
+      try {
+        await mirrorSeededUser(created.id, email);
+        const seedHash = await generateMagicLinkHash(email);
+        const verifyRes = await fetch(`${SUPABASE_URL}/auth/v1/verify`, {
+          method: "POST",
+          headers: {
+            apikey: SUPABASE_ANON_KEY,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ type: "magiclink", token_hash: seedHash }),
+        });
+        expect(verifyRes.ok).toBe(true);
+        const verified = VerifyTokenResponseSchema.parse(
+          await verifyRes.json(),
+        );
+        const apiHeaders = {
+          authorization: `Bearer ${verified.access_token}`,
+          "content-type": "application/json",
+        };
+
+        const projRes = await fetch(`${API_BASE_URL}/v1/projects`, {
+          method: "POST",
+          headers: apiHeaders,
+          body: JSON.stringify({ name: "B21 Agent Study Project" }),
+        });
+        expect(projRes.ok).toBe(true);
+        const project = ProjectCreateResponseSchema.parse(
+          await projRes.json(),
+        ).project;
+
+        const seedCard = async (text: string, front: string, back: string) => {
+          const hlRes = await fetch(
+            `${API_BASE_URL}/v1/highlights/standalone`,
+            {
+              method: "POST",
+              headers: apiHeaders,
+              body: JSON.stringify({
+                text,
+                provenance: "verified",
+                projectId: project.id,
+              }),
+            },
+          );
+          expect(hlRes.ok).toBe(true);
+          const hl = StandaloneHighlightResponseSchema.parse(
+            await hlRes.json(),
+          ).highlight;
+
+          const cardRes = await fetch(`${API_BASE_URL}/v1/recall/cards`, {
+            method: "POST",
+            headers: apiHeaders,
+            body: JSON.stringify({
+              subject: { kind: "highlight", highlightId: hl.id },
+              mode: "qa",
+              front,
+              back,
+            }),
+          });
+          expect(cardRes.ok).toBe(true);
+          return z
+            .object({ card: z.object({ id: z.uuid() }) })
+            .parse(await cardRes.json()).card.id;
+        };
+
+        const card1Id = await seedCard(
+          "Testing effect strengthens retrieval strength more than rereading.",
+          "What strengthens retrieval strength more than rereading?",
+          "Active testing effect",
+        );
+        const card2Id = await seedCard(
+          "Interleaved practice improves discrimination across categories.",
+          "What improves discrimination across categories?",
+          "Interleaved practice",
+        );
+
+        const tokenRes = await fetch(`${API_BASE_URL}/v1/space/tokens`, {
+          method: "POST",
+          headers: apiHeaders,
+          body: JSON.stringify({
+            name: "B21 Smoke Coach PAT",
+            scopes: API_SCOPES,
+          }),
+        });
+        expect(tokenRes.ok).toBe(true);
+        const tokenBody = z
+          .object({ token: z.object({ id: z.uuid() }), rawToken: z.string() })
+          .parse(await tokenRes.json());
+
+        const grantRes = await fetch(`${API_BASE_URL}/v1/grants`, {
+          method: "POST",
+          headers: apiHeaders,
+          body: JSON.stringify({
+            label: "B21 Smoke Coach",
+            projectIds: [project.id],
+            operations: ["recall:write"],
+            expiresAt: new Date(Date.now() + 7 * 86_400_000).toISOString(),
+            credential: { kind: "pat", apiTokenId: tokenBody.token.id },
+          }),
+        });
+        expect(grantRes.ok).toBe(true);
+
+        const queueRes = await fetch(`${API_BASE_URL}/v1/review/events`, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${tokenBody.rawToken}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            events: [
+              {
+                mode: "recall",
+                clientEventId: randomUUID(),
+                cardId: card1Id,
+                rating: 2,
+                reviewedAt: new Date().toISOString(),
+                evidence: {
+                  prompt: "Compare testing against rereading.",
+                  userResponse: "Quizzing yourself helps memory stick.",
+                  rationale: "Right direction but missed retrieval strength.",
+                  confidence: "unclear",
+                },
+              },
+              {
+                mode: "recall",
+                clientEventId: randomUUID(),
+                cardId: card2Id,
+                rating: 1,
+                reviewedAt: new Date(Date.now() + 500).toISOString(),
+                evidence: {
+                  prompt: "Why mix topics during study?",
+                  userResponse: "To stay awake.",
+                  rationale: "Partial recall; missed discrimination benefit.",
+                  confidence: "unclear",
+                },
+              },
+            ],
+          }),
+        });
+        expect(queueRes.ok).toBe(true);
+
+        const trpcRequests: string[] = [];
+        const v1Requests: string[] = [];
+        page.on("request", (req) => {
+          const pathname = new URL(req.url()).pathname;
+          if (pathname.startsWith("/trpc/")) trpcRequests.push(pathname);
+          if (pathname.startsWith("/v1/")) v1Requests.push(pathname);
+        });
+
+        await signInPortal(page, email);
+        await page.setViewportSize({ width: 1440, height: 900 });
+        await page.goto("/recall", { waitUntil: "networkidle" });
+
+        await expect(
+          page.getByRole("heading", { name: "Pending Agent Grades" }),
+        ).toBeVisible();
+        await expect(page.getByText("2 awaiting review")).toBeVisible();
+        await expect(page.getByText("B21 Smoke Coach").first()).toBeVisible();
+        await expect(
+          page.getByText("Quizzing yourself helps memory stick."),
+        ).toBeVisible();
+
+        for (const theme of ["light", "dark"] as const) {
+          await applyTheme(page, theme);
+          for (const vp of [
+            { width: 1440, height: 900 },
+            { width: 375, height: 812 },
+          ] as const) {
+            const violations = await applyViewportAndCheck(page, {
+              viewport: vp,
+            });
+            expect(
+              violations,
+              `Serious axe issues on /recall pending grades (${theme}, ${vp.width}px): ${JSON.stringify(violations)}`,
+            ).toEqual([]);
+            if (vp.width <= 375) {
+              const overflow = await page.evaluate(
+                () =>
+                  document.documentElement.scrollWidth -
+                  document.documentElement.clientWidth,
+              );
+              expect(overflow).toBeLessThanOrEqual(1);
+            }
+          }
+        }
+
+        await page.setViewportSize({ width: 1440, height: 900 });
+        await applyTheme(page, "light");
+
+        const adjustGroup = page.getByRole("group", {
+          name: "Adjust rating for What strengthens retrieval strength more than rereading?",
+        });
+        await adjustGroup
+          .getByRole("button", { name: "Adjust rating to 4 Easy" })
+          .click();
+        await expect(page.getByText("1 awaiting review")).toBeVisible();
+
+        await page
+          .getByRole("button", {
+            name: "Dismiss pending grade from B21 Smoke Coach",
+          })
+          .click();
+        await expect(
+          page.getByRole("heading", { name: "Pending Agent Grades" }),
+        ).toBeHidden();
+
+        expect(trpcRequests).toContain("/trpc/review.listPendingAgentReviews");
+        expect(trpcRequests).toContain(
+          "/trpc/review.resolvePendingAgentReview",
+        );
         expect(v1Requests).toEqual([]);
       } finally {
         await deleteSeededUser(created.id);
