@@ -167,7 +167,7 @@ security definer
 set search_path = ''
 as $$
 begin
-  if not private.owns_space(p_space_id) then
+  if not private.space_is_entitled(p_space_id) then
     raise exception 'Forbidden' using errcode = '42501';
   end if;
 
@@ -207,7 +207,7 @@ security definer
 set search_path = ''
 as $$
 begin
-  if not private.owns_space(p_space_id) then
+  if not private.space_is_entitled(p_space_id) then
     raise exception 'Forbidden' using errcode = '42501';
   end if;
 
@@ -245,7 +245,7 @@ security definer
 set search_path = ''
 as $$
 begin
-  if not private.owns_space(p_space_id) then
+  if not private.space_is_entitled(p_space_id) then
     raise exception 'Forbidden' using errcode = '42501';
   end if;
 
@@ -289,7 +289,7 @@ security definer
 set search_path = ''
 as $$
 begin
-  if not private.owns_space(p_space_id) then
+  if not private.space_is_entitled(p_space_id) then
     raise exception 'Forbidden' using errcode = '42501';
   end if;
 
@@ -327,7 +327,7 @@ security definer
 set search_path = ''
 as $$
 begin
-  if not private.owns_space(p_space_id) then
+  if not private.space_is_entitled(p_space_id) then
     raise exception 'Forbidden' using errcode = '42501';
   end if;
 
@@ -364,7 +364,7 @@ security definer
 set search_path = ''
 as $$
 begin
-  if not private.owns_space(p_space_id) then
+  if not private.space_is_entitled(p_space_id) then
     raise exception 'Forbidden' using errcode = '42501';
   end if;
 

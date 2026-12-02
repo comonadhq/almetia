@@ -1264,15 +1264,10 @@ export const appRouter = createTRPCRouter({
         );
         switch (outcome.kind) {
           case "ok":
-            await withSpaceTransaction(
-              ctx.spaceDb,
-              { userId: ctx.principal.userId, role: "authenticated" },
-              (tx) =>
-                recordFirstExportOnboardingFlag(
-                  tx,
-                  ctx.principal.spaceId,
-                  outcome.value.manifest.exportedAt,
-                ),
+            await recordFirstExportOnboardingFlag(
+              ctx.spaceDb.db,
+              ctx.principal.spaceId,
+              outcome.value.manifest.exportedAt,
             );
             return outcome.value;
           case "not_found":

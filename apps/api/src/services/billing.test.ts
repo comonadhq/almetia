@@ -53,6 +53,7 @@ const USER_DELETE_RACE = "b1811111-1111-4111-8111-111111111108";
 const USER_EARLY_DELETE = "b1811111-1111-4111-8111-111111111109";
 const USER_DIRECT_RPC = "b1811111-1111-4111-8111-111111111110";
 const USER_SINGLE_CONN = "b1811111-1111-4111-8111-111111111111";
+const USER_DB_GATE = "b1811111-1111-4111-8111-111111111112";
 const ALL_USERS = [
   USER_TRIAL,
   USER_EXPIRED,
@@ -65,6 +66,7 @@ const ALL_USERS = [
   USER_EARLY_DELETE,
   USER_DIRECT_RPC,
   USER_SINGLE_CONN,
+  USER_DB_GATE,
 ];
 
 function createStubStripeClient(opts?: {
@@ -1970,5 +1972,155 @@ describe("B18 billing lifecycle, entitlement gate, and D16 weekly loop metrics",
     } finally {
       await singleConnDb.close();
     }
+  });
+
+  test("blocks direct authenticated SQL/PostgREST mutations and RPCs on lapsed Spaces while keeping reads open", async () => {
+    const dbGateSpaceId = spaceIds.get(USER_DB_GATE);
+    if (!dbGateSpaceId) {
+      throw new Error("Expected seeded db-gate principal");
+    }
+
+    const existingDocId = randomUUID();
+    const captureEventId = randomUUID();
+    await spaceDb.client`
+      insert into public.documents (id, space_id, kind, title, reading_status, brain_status, fetch_status)
+      values (${existingDocId}, ${dbGateSpaceId}, 'web', 'Original Entitled Doc', 'inbox', 'none', 'ready')
+    `;
+    await spaceDb.client`
+      insert into public.capture_events (id, space_id, provider, idempotency_key, payload_digest, payload, state)
+      values (${captureEventId}, ${dbGateSpaceId}, 'web_clip', 'b18-db-gate-1', 'digest-1', '{}'::jsonb, 'received')
+    `;
+
+    // Expire the Space trial so it is lapsed.
+    await spaceDb.client`
+      update public.spaces
+      set plan = 'trial', trial_ends_at = now() - interval '1 hour'
+      where id = ${dbGateSpaceId}
+    `;
+
+    const extractCode = (error: unknown): string | null => {
+      let current: unknown = error;
+      for (let i = 0; i < 4 && current && typeof current === "object"; i += 1) {
+        if ("code" in current && typeof current.code === "string") {
+          return current.code;
+        }
+        current = "cause" in current ? current.cause : null;
+      }
+      return null;
+    };
+
+    // 1. Direct authenticated SELECT stays open for reads and exports.
+    const readableDocs = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_DB_GATE, role: "authenticated" },
+      (tx) =>
+        tx.execute(
+          sql`select id, title from public.documents where id = ${existingDocId}::uuid`,
+        ),
+    );
+    expect(Array.from(readableDocs)).toHaveLength(1);
+
+    // 2. Direct authenticated INSERT fails 42501.
+    let insertCode: string | null = null;
+    try {
+      await withSpaceTransaction(
+        spaceDb,
+        { userId: USER_DB_GATE, role: "authenticated" },
+        (tx) =>
+          tx.execute(sql`
+            insert into public.documents (id, space_id, kind, title, reading_status, brain_status, fetch_status)
+            values (${randomUUID()}::uuid, ${dbGateSpaceId}::uuid, 'web', 'Bypassed Insert', 'inbox', 'none', 'ready')
+          `),
+      );
+    } catch (error) {
+      insertCode = extractCode(error);
+    }
+    expect(insertCode).toBe("42501");
+
+    // 3. Direct authenticated UPDATE and DELETE match 0 rows and leave data untouched.
+    const updatedRows = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_DB_GATE, role: "authenticated" },
+      (tx) =>
+        tx.execute(sql`
+          update public.documents
+          set title = 'Bypassed Edit'
+          where id = ${existingDocId}::uuid
+          returning id
+        `),
+    );
+    expect(Array.from(updatedRows)).toHaveLength(0);
+
+    const deletedRows = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_DB_GATE, role: "authenticated" },
+      (tx) =>
+        tx.execute(sql`
+          delete from public.documents
+          where id = ${existingDocId}::uuid
+          returning id
+        `),
+    );
+    expect(Array.from(deletedRows)).toHaveLength(0);
+
+    const spaceUpdatedRows = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_DB_GATE, role: "authenticated" },
+      (tx) =>
+        tx.execute(sql`
+          update public.spaces
+          set name = 'Bypassed Space Rename'
+          where id = ${dbGateSpaceId}::uuid
+          returning id
+        `),
+    );
+    expect(Array.from(spaceUpdatedRows)).toHaveLength(0);
+
+    // 4. Direct authenticated mutating SECURITY DEFINER RPCs fail 42501.
+    let rotateCode: string | null = null;
+    try {
+      await withSpaceTransaction(
+        spaceDb,
+        { userId: USER_DB_GATE, role: "authenticated" },
+        (tx) => tx.execute(sql`select * from public.rotate_space_inbox_slug()`),
+      );
+    } catch (error) {
+      rotateCode = extractCode(error);
+    }
+    expect(rotateCode).toBe("42501");
+
+    let discardCode: string | null = null;
+    try {
+      await withSpaceTransaction(
+        spaceDb,
+        { userId: USER_DB_GATE, role: "authenticated" },
+        (tx) =>
+          tx.execute(
+            sql`select * from public.discard_capture_event(${dbGateSpaceId}::uuid, ${captureEventId}::uuid)`,
+          ),
+      );
+    } catch (error) {
+      discardCode = extractCode(error);
+    }
+    expect(discardCode).toBe("42501");
+
+    // 5. Renewing to pro restores direct authenticated writes cleanly.
+    await spaceDb.client`
+      update public.spaces
+      set plan = 'pro'
+      where id = ${dbGateSpaceId}
+    `;
+    const renewedUpdate = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_DB_GATE, role: "authenticated" },
+      (tx) =>
+        tx.execute(sql`
+          update public.documents
+          set title = 'Renewed Edit'
+          where id = ${existingDocId}::uuid
+          returning title
+        `),
+    );
+    expect(Array.from(renewedUpdate)).toHaveLength(1);
   });
 });

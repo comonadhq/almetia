@@ -1,6 +1,6 @@
 begin;
 
-select plan(194);
+select plan(198);
 
 -- [control:pgtap-space-isolation] [criterion:RLS-1]
 -- 1. All 18 public tables enforce FORCE ROW LEVEL SECURITY.
@@ -1959,6 +1959,45 @@ select throws_ok(
   '42501',
   null,
   'public.delete_space_account() rejects Spaces with stripe_subscription_id so Stripe cleanup cannot be bypassed'
+);
+
+reset role;
+
+-- Lapsed Spaces remain readable by authenticated while direct SQL/PostgREST mutations and RPCs fail closed.
+update public.spaces
+  set plan = 'lapsed',
+      stripe_subscription_id = null
+  where id = (select alice_space from _probe_ids);
+
+set local role authenticated;
+
+select ok(
+  (select count(*) from public.documents where space_id = (select alice_space from _probe_ids)) > 0,
+  'lapsed Space still allows authenticated SELECT reads on public.documents'
+);
+
+select throws_ok(
+  $$insert into public.documents (space_id, kind, title) values ((select alice_space from _probe_ids), 'web', 'Lapsed Insert Blocked')$$,
+  '42501',
+  null,
+  'lapsed Space blocks authenticated INSERT on public.documents with 42501'
+);
+
+update public.documents
+  set title = 'Lapsed Update Blocked'
+  where space_id = (select alice_space from _probe_ids);
+
+select is(
+  (select count(*)::integer from public.documents where title = 'Lapsed Update Blocked'),
+  0,
+  'lapsed Space blocks authenticated UPDATE on public.documents (0 rows modified)'
+);
+
+select throws_ok(
+  $$select * from public.rotate_space_inbox_slug()$$,
+  '42501',
+  null,
+  'lapsed Space blocks authenticated public.rotate_space_inbox_slug() with 42501'
 );
 
 reset role;

@@ -123,6 +123,57 @@ $$;
 revoke all on function private.owns_space(uuid) from public, anon;
 grant execute on function private.owns_space(uuid) to authenticated;
 
+create or replace function private.space_is_entitled(target_space uuid)
+returns boolean
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select exists (
+    select 1
+    from public.spaces s
+    where s.id = target_space
+      and s.owner_id = (select auth.uid())
+      and (
+        s.plan in ('pro', 'core', 'beta', 'comp')
+        or (
+          s.plan = 'trial'
+          and s.trial_ends_at is not null
+          and s.trial_ends_at > now()
+        )
+      )
+  )
+$$;
+
+revoke all on function private.space_is_entitled(uuid) from public, anon;
+grant execute on function private.space_is_entitled(uuid) to authenticated;
+
+create or replace function private.caller_space_is_entitled()
+returns boolean
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select exists (
+    select 1
+    from public.spaces s
+    where s.owner_id = (select auth.uid())
+      and (
+        s.plan in ('pro', 'core', 'beta', 'comp')
+        or (
+          s.plan = 'trial'
+          and s.trial_ends_at is not null
+          and s.trial_ends_at > now()
+        )
+      )
+  )
+$$;
+
+revoke all on function private.caller_space_is_entitled() from public, anon;
+grant execute on function private.caller_space_is_entitled() to authenticated;
+
 create or replace function public.rotate_space_inbox_slug()
 returns table (
   id uuid,
@@ -154,6 +205,10 @@ begin
 
   if target_space_id is null then
     raise exception 'Space not found' using errcode = 'P0002';
+  end if;
+
+  if not private.space_is_entitled(target_space_id) then
+    raise exception 'Space subscription has lapsed' using errcode = '42501';
   end if;
 
   loop
