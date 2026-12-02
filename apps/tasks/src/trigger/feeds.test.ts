@@ -195,6 +195,80 @@ describe("B23 Trigger.dev feed polling and rss/opml capture replay", () => {
     expect(lapsedSchedule.skippedLapsed).toBe(1);
   });
 
+  test("preserves 5-entry initial backfill cap when the first OPML poll fails transiently", async () => {
+    const [retrySource] = await spaceDb.db
+      .insert(sources)
+      .values({
+        spaceId: activeSpaceId,
+        kind: "rss",
+        name: "Transient Fail OPML Feed",
+        externalId: "https://transient-fail.example.com/rss.xml",
+        cursor: { initialBackfillLimit: 5 },
+      })
+      .returning({ id: sources.id });
+    if (retrySource === undefined) throw new Error("Expected retrySource");
+
+    const transport = createInMemoryJobTransport();
+    const failedFirst = await executePollFeedSource(
+      { spaceId: activeSpaceId, sourceId: retrySource.id },
+      {
+        spaceDb,
+        jobTransport: transport,
+        feedFetcher: async () => {
+          throw new Error("HTTP 503 temporary outage");
+        },
+        aiLayer: FakeAiLayer,
+      },
+    );
+    expect(failedFirst.status).toBe("error");
+
+    const recoveredSecond = await executePollFeedSource(
+      { spaceId: activeSpaceId, sourceId: retrySource.id },
+      {
+        spaceDb,
+        jobTransport: transport,
+        feedFetcher: async (url) => ({
+          status: "ok",
+          statusCode: 200,
+          finalUrl: url,
+          contentType: "application/rss+xml",
+          etag: '"recovered-v1"',
+          lastModified: null,
+          body: EIGHT_ENTRIES_RSS.replaceAll(
+            "https://poller.example.com",
+            "https://transient-fail.example.com",
+          ).replaceAll("opml-post-", "retry-post-"),
+        }),
+        aiLayer: FakeAiLayer,
+      },
+    );
+    expect(recoveredSecond.status).toBe("ok");
+    expect(recoveredSecond.entriesIngested).toBe(5);
+
+    const repeatThird = await executePollFeedSource(
+      { spaceId: activeSpaceId, sourceId: retrySource.id },
+      {
+        spaceDb,
+        jobTransport: transport,
+        feedFetcher: async (url) => ({
+          status: "ok",
+          statusCode: 200,
+          finalUrl: url,
+          contentType: "application/rss+xml",
+          etag: '"recovered-v2"',
+          lastModified: null,
+          body: EIGHT_ENTRIES_RSS.replaceAll(
+            "https://poller.example.com",
+            "https://transient-fail.example.com",
+          ).replaceAll("opml-post-", "retry-post-"),
+        }),
+        aiLayer: FakeAiLayer,
+      },
+    );
+    expect(repeatThird.status).toBe("ok");
+    expect(repeatThird.entriesIngested).toBe(0);
+  });
+
   test("replays rss and opml Capture Events cleanly", async () => {
     const [rssSource] = await spaceDb.db
       .insert(sources)

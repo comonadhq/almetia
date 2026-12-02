@@ -22,6 +22,7 @@ export const FeedCursorSchema = z
     siteUrl: z.string().max(2048).nullable().optional(),
     defaultProjectId: z.uuid().nullable().optional(),
     initialBackfillLimit: z.number().int().min(1).max(20).nullable().optional(),
+    backfillCompleted: z.boolean().optional(),
     lastPolledAt: z.string().max(64).nullable().optional(),
     lastError: z.string().max(500).nullable().optional(),
     failureCount: z.number().int().nonnegative().optional(),

@@ -745,6 +745,7 @@ export async function pollFeedSourceCore(
           name: sources.name,
           externalId: sources.externalId,
           cursor: sources.cursor,
+          lastSyncedAt: sources.lastSyncedAt,
         })
         .from(sources)
         .where(
@@ -869,7 +870,8 @@ export async function pollFeedSourceCore(
   }
 
   const isInitialPoll =
-    cursor.lastPolledAt === null || cursor.lastPolledAt === undefined;
+    cursor.backfillCompleted !== true &&
+    (cursor.initialBackfillLimit != null || loaded.lastSyncedAt === null);
   const skippedHashesSet = new Set(cursor.skippedEntryHashes ?? []);
   const effectiveLimit =
     input.maxEntries ??
@@ -1003,6 +1005,7 @@ export async function pollFeedSourceCore(
         lastModified: nextLastModified,
         siteUrl: parsedFeed.siteUrl ?? cursor.siteUrl ?? null,
         initialBackfillLimit: null,
+        backfillCompleted: true,
         lastPolledAt: nowIso,
         lastError: null,
         failureCount: 0,
