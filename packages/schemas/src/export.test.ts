@@ -413,4 +413,89 @@ describe("B17 export, restore, ZIP encoder, and Space delete schemas", () => {
       /exceeds maximum PKZIP filename length/i,
     );
   });
+
+  test("renders collision-free Markdown paths when standalone Highlights, Documents, Projects, or Notes share an 8-char UUID prefix", () => {
+    const base = buildSampleManifest();
+    const standaloneTemplate = base.highlights.find(
+      (hl) => hl.documentId === null,
+    );
+    const docTemplate = base.documents[0];
+    const projTemplate = base.projects[0];
+    const noteTemplate = base.notes[0];
+    if (
+      standaloneTemplate === undefined ||
+      docTemplate === undefined ||
+      projTemplate === undefined ||
+      noteTemplate === undefined
+    ) {
+      throw new Error("Missing sample fixtures");
+    }
+
+    const bundle = renderExportBundle({
+      ...base,
+      projects: [
+        {
+          ...projTemplate,
+          id: "32345678-0000-4000-8000-000000000001",
+          name: "Shared Name",
+        },
+        {
+          ...projTemplate,
+          id: "32345678-0000-4000-8000-000000000002",
+          name: "Shared Name",
+        },
+      ],
+      documents: [
+        {
+          ...docTemplate,
+          id: "22345678-0000-4000-8000-000000000001",
+          title: "Shared Title",
+        },
+        {
+          ...docTemplate,
+          id: "22345678-0000-4000-8000-000000000002",
+          title: "Shared Title",
+        },
+      ],
+      highlights: [
+        {
+          ...standaloneTemplate,
+          id: "12345678-0000-4000-8000-000000000001",
+          text: "First standalone passage.",
+        },
+        {
+          ...standaloneTemplate,
+          id: "12345678-0000-4000-8000-000000000002",
+          text: "Second standalone passage.",
+        },
+      ],
+      notes: [
+        {
+          ...noteTemplate,
+          id: "42345678-0000-4000-8000-000000000001",
+          slug: "shared-slug",
+        },
+        {
+          ...noteTemplate,
+          id: "42345678-0000-4000-8000-000000000002",
+          slug: "shared-slug",
+        },
+      ],
+      snapshots: [],
+      projectItems: [],
+      knowledgeLinks: [],
+      learningEnrolments: [],
+      recallCards: [],
+      reviewEvents: [],
+    });
+
+    const paths = bundle.files.map((file) => file.path);
+    expect(new Set(paths).size).toBe(paths.length);
+    expect(paths).toContain(
+      "highlights/standalone/12345678-0000-4000-8000-000000000001.md",
+    );
+    expect(paths).toContain(
+      "highlights/standalone/12345678-0000-4000-8000-000000000002.md",
+    );
+  });
 });

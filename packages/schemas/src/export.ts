@@ -641,7 +641,7 @@ export function renderExportBundle(manifest: ExportManifestV1): ExportBundleV1 {
   );
   for (const project of sortedProjects) {
     const slug = slugifyExportSegment(project.name, "project");
-    const shortId = project.id.slice(0, 8);
+    const canonicalId = project.id.toLowerCase();
     const items = manifest.projectItems
       .filter((item) => item.projectId === project.id)
       .sort((a, b) => compareAscii(a.id, b.id));
@@ -674,7 +674,7 @@ export function renderExportBundle(manifest: ExportManifestV1): ExportBundleV1 {
     }
     sections.push("");
     files.push({
-      path: `projects/${slug}-${shortId}.md`,
+      path: `projects/${slug}-${canonicalId}.md`,
       content: sections.join("\n"),
     });
   }
@@ -684,7 +684,7 @@ export function renderExportBundle(manifest: ExportManifestV1): ExportBundleV1 {
   );
   for (const doc of sortedDocuments) {
     const slug = slugifyExportSegment(doc.title, "document");
-    const shortId = doc.id.slice(0, 8);
+    const canonicalId = doc.id.toLowerCase();
     const latestSnapshot = latestSnapshotByDoc.get(doc.id);
     const docHighlights = highlightsByDoc.get(doc.id) ?? [];
 
@@ -740,13 +740,13 @@ export function renderExportBundle(manifest: ExportManifestV1): ExportBundleV1 {
 
     sections.push("");
     files.push({
-      path: `documents/${slug}-${shortId}.md`,
+      path: `documents/${slug}-${canonicalId}.md`,
       content: sections.join("\n"),
     });
   }
 
   for (const highlight of standaloneHighlights) {
-    const shortId = highlight.id.slice(0, 8);
+    const canonicalId = highlight.id.toLowerCase();
     const sections = [
       formatFrontmatter([
         ["id", highlight.id],
@@ -768,7 +768,7 @@ export function renderExportBundle(manifest: ExportManifestV1): ExportBundleV1 {
     }
     sections.push("");
     files.push({
-      path: `highlights/standalone/${shortId}.md`,
+      path: `highlights/standalone/${canonicalId}.md`,
       content: sections.join("\n"),
     });
   }
@@ -778,7 +778,7 @@ export function renderExportBundle(manifest: ExportManifestV1): ExportBundleV1 {
   );
   for (const note of sortedNotes) {
     const slug = slugifyExportSegment(note.slug, "note");
-    const shortId = note.id.slice(0, 8);
+    const canonicalId = note.id.toLowerCase();
     const sections = [
       formatFrontmatter([
         ["id", note.id],
@@ -794,7 +794,7 @@ export function renderExportBundle(manifest: ExportManifestV1): ExportBundleV1 {
       "",
     ];
     files.push({
-      path: `notes/${slug}-${shortId}.md`,
+      path: `notes/${slug}-${canonicalId}.md`,
       content: sections.join("\n"),
     });
   }
