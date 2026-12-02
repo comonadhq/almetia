@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "specs": ["formal/ci-local-hooks-contract.md"],
+  "tests": ["tooling/ci-hooks.test.ts"],
+  "links": [
+    {
+      "criterion": "CI-HOOKS-SELECTION",
+      "controls": ["ci-hooks-selection"]
+    },
+    {
+      "criterion": "CI-HOOKS-CONFIG",
+      "controls": ["ci-hooks-config"]
+    }
+  ]
+}
