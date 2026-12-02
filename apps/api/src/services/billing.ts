@@ -1308,10 +1308,20 @@ export async function applyStripeWebhook(
       }
 
       case "customer.subscription.deleted": {
+        if (subscriptionId === null) {
+          return finalizeEvent(
+            "ignored_stale",
+            targetSpace.id,
+            targetSpace.plan,
+          );
+        }
         if (
-          subscriptionId === null ||
-          targetSpace.stripe_subscription_id === null ||
-          targetSpace.stripe_subscription_id !== subscriptionId
+          targetSpace.stripe_subscription_id !== null &&
+          targetSpace.stripe_subscription_id !== subscriptionId &&
+          !isReplaceableSubscriptionState(
+            targetSpace.plan,
+            targetSpace.stripe_subscription_status,
+          )
         ) {
           return finalizeEvent(
             "ignored_stale",
@@ -1319,6 +1329,19 @@ export async function applyStripeWebhook(
             targetSpace.plan,
           );
         }
+        if (
+          targetSpace.stripe_subscription_id === null &&
+          (targetSpace.plan === "beta" ||
+            targetSpace.plan === "comp" ||
+            targetSpace.plan === "core")
+        ) {
+          return finalizeEvent(
+            "ignored_stale",
+            targetSpace.id,
+            targetSpace.plan,
+          );
+        }
+        nextSubscriptionId = subscriptionId;
         nextPlan = "lapsed";
         nextSubscriptionStatus = "canceled";
         break;

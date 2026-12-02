@@ -45,6 +45,7 @@ const USER_METRICS = "b1811111-1111-4111-8111-111111111105";
 const USER_CHECKOUT_RACE = "b1811111-1111-4111-8111-111111111106";
 const USER_INVOICE_CANCELED = "b1811111-1111-4111-8111-111111111107";
 const USER_DELETE_RACE = "b1811111-1111-4111-8111-111111111108";
+const USER_EARLY_DELETE = "b1811111-1111-4111-8111-111111111109";
 const ALL_USERS = [
   USER_TRIAL,
   USER_EXPIRED,
@@ -54,6 +55,7 @@ const ALL_USERS = [
   USER_CHECKOUT_RACE,
   USER_INVOICE_CANCELED,
   USER_DELETE_RACE,
+  USER_EARLY_DELETE,
 ];
 
 function createStubStripeClient(opts?: {
@@ -1724,5 +1726,115 @@ describe("B18 billing lifecycle, entitlement gate, and D16 weekly loop metrics",
     } finally {
       releaseAuthDelete();
     }
+  });
+
+  test("retains cancellation state when customer.subscription.deleted arrives before subscription creation", async () => {
+    const nowMs = Date.now();
+    const nowSec = Math.floor(nowMs / 1_000);
+    const earlySpaceId = spaceIds.get(USER_EARLY_DELETE);
+    const earlyJwt = jwts.get(USER_EARLY_DELETE);
+    if (!earlySpaceId || !earlyJwt) {
+      throw new Error("Expected seeded early-delete principal");
+    }
+
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/b18", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+      billing: {
+        stripeClient: createStubStripeClient(),
+        priceIdMonthly: "price_monthly_10usd",
+        priceIdAnnual: "price_annual_96usd",
+        webhookSecret: STRIPE_WEBHOOK_SECRET,
+        defaultAppUrl: "http://localhost:3601",
+        nowMs: () => nowMs,
+      },
+    });
+
+    const sendSignedWebhook = async (event: Record<string, unknown>) => {
+      const raw = JSON.stringify(event);
+      return app.request("/webhooks/stripe", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "stripe-signature": signStripeWebhookPayload(
+            raw,
+            STRIPE_WEBHOOK_SECRET,
+            nowSec,
+          ),
+        },
+        body: raw,
+      });
+    };
+
+    const earlyDelete = await sendSignedWebhook({
+      id: "evt_b18_early_del_1",
+      type: "customer.subscription.deleted",
+      created: nowSec + 10,
+      data: {
+        object: {
+          id: "sub_b18_early_del",
+          customer: "cus_b18_early_del",
+          status: "canceled",
+          metadata: { space_id: earlySpaceId },
+        },
+      },
+    });
+    expect(earlyDelete.status).toBe(200);
+    expect(await earlyDelete.json()).toMatchObject({
+      received: true,
+      outcome: "applied",
+      plan: "lapsed",
+    });
+
+    const delayedCreate = await sendSignedWebhook({
+      id: "evt_b18_early_del_delayed_create",
+      type: "customer.subscription.created",
+      created: nowSec,
+      data: {
+        object: {
+          id: "sub_b18_early_del",
+          customer: "cus_b18_early_del",
+          status: "active",
+          metadata: { space_id: earlySpaceId },
+        },
+      },
+    });
+    expect(delayedCreate.status).toBe(200);
+    expect(await delayedCreate.json()).toMatchObject({
+      received: true,
+      outcome: "ignored_stale",
+      plan: "lapsed",
+    });
+
+    const statusResp = await app.request("/v1/billing/status", {
+      headers: { authorization: `Bearer ${earlyJwt}` },
+    });
+    expect(statusResp.status).toBe(200);
+    const status = BillingStatusSchema.parse(await statusResp.json());
+    expect(status.plan).toBe("lapsed");
+    expect(status.stripeSubscriptionStatus).toBe("canceled");
+
+    // A later brand-new subscription can still activate the Space.
+    const resubscribe = await sendSignedWebhook({
+      id: "evt_b18_early_del_resub",
+      type: "checkout.session.completed",
+      created: nowSec + 50,
+      data: {
+        object: {
+          mode: "subscription",
+          payment_status: "paid",
+          customer: "cus_b18_early_del",
+          subscription: "sub_b18_early_del_new",
+          metadata: { space_id: earlySpaceId },
+        },
+      },
+    });
+    expect(resubscribe.status).toBe(200);
+    expect(await resubscribe.json()).toMatchObject({
+      received: true,
+      outcome: "applied",
+      plan: "pro",
+    });
   });
 });
