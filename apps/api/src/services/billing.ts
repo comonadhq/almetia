@@ -358,14 +358,44 @@ function isCancellableStripeSubscriptionStatus(
   );
 }
 
+function isTerminalSubscriptionStatus(
+  status: StripeSubscriptionStatus | null,
+): boolean {
+  return status === "canceled" || status === "incomplete_expired";
+}
+
 function isTerminalOrPausedSubscriptionStatus(
   status: StripeSubscriptionStatus | null,
 ): boolean {
-  return (
-    status === "canceled" ||
-    status === "incomplete_expired" ||
-    status === "paused"
-  );
+  return isTerminalSubscriptionStatus(status) || status === "paused";
+}
+
+function mapSubscriptionStatusToPlan(
+  subStatus: StripeSubscriptionStatus,
+  currentPlan: SpacePlan,
+): SpacePlan {
+  switch (subStatus) {
+    case "active":
+    case "trialing":
+      return "pro";
+    case "past_due":
+      return currentPlan === "beta" ||
+        currentPlan === "comp" ||
+        currentPlan === "core"
+        ? currentPlan
+        : "pro";
+    case "unpaid":
+    case "canceled":
+    case "incomplete_expired":
+    case "paused":
+      return "lapsed";
+    case "incomplete":
+      return currentPlan;
+    default: {
+      const exhaustive: never = subStatus;
+      return exhaustive;
+    }
+  }
 }
 
 function hasActivePaidSubscription(row: {
@@ -1119,19 +1149,34 @@ export async function applyStripeWebhook(
       return finalizeEvent("ignored_stale", targetSpace.id, targetSpace.plan);
     }
 
-    const newerEventRaw = await tx.execute(sql`
-      select 1 as found
+    const latestAppliedRaw = await tx.execute(sql`
+      select max(stripe_created_at) as latest_applied_at
       from private.stripe_webhook_events
       where space_id = ${targetSpace.id}
         and outcome = 'applied'
         and event_id <> ${event.id}
-        and stripe_created_at > ${eventCreatedAtIso}::timestamptz
-      limit 1
     `);
-    if (Array.from(newerEventRaw).length > 0) {
+    const latestAppliedRow = z
+      .array(
+        z.object({
+          latest_applied_at: z.union([z.date(), z.string()]).nullable(),
+        }),
+      )
+      .parse(Array.from(latestAppliedRaw))[0];
+    const latestAppliedDate = toNullableDate(
+      latestAppliedRow?.latest_applied_at ?? null,
+    );
+    const eventCreatedMs = event.created * 1_000;
+    if (
+      latestAppliedDate !== null &&
+      latestAppliedDate.getTime() > eventCreatedMs
+    ) {
       await cancelDuplicateSubscriptionIfNeeded();
       return finalizeEvent("ignored_stale", targetSpace.id, targetSpace.plan);
     }
+    const hasEqualTimestampEvent =
+      latestAppliedDate !== null &&
+      latestAppliedDate.getTime() === eventCreatedMs;
 
     let nextPlan: SpacePlan = targetSpace.plan;
     let nextCustomerId: string | null =
@@ -1158,6 +1203,19 @@ export async function applyStripeWebhook(
             targetSpace.plan,
           );
         }
+        const effectiveCheckoutSubId =
+          subscriptionId ?? targetSpace.stripe_subscription_id;
+        if (
+          targetSpace.stripe_subscription_id !== null &&
+          effectiveCheckoutSubId === targetSpace.stripe_subscription_id &&
+          isTerminalSubscriptionStatus(targetSpace.stripe_subscription_status)
+        ) {
+          return finalizeEvent(
+            "ignored_stale",
+            targetSpace.id,
+            targetSpace.plan,
+          );
+        }
         if (
           targetSpace.stripe_subscription_id !== null &&
           subscriptionId !== null &&
@@ -1175,8 +1233,7 @@ export async function applyStripeWebhook(
           );
         }
         nextPlan = "pro";
-        nextSubscriptionId =
-          subscriptionId ?? targetSpace.stripe_subscription_id;
+        nextSubscriptionId = effectiveCheckoutSubId;
         nextSubscriptionStatus = "active";
         break;
       }
@@ -1227,38 +1284,24 @@ export async function applyStripeWebhook(
           );
         }
 
-        nextSubscriptionId =
+        const effectiveSubId =
           subscriptionId ?? targetSpace.stripe_subscription_id;
+        if (
+          targetSpace.stripe_subscription_id !== null &&
+          effectiveSubId === targetSpace.stripe_subscription_id &&
+          isTerminalSubscriptionStatus(targetSpace.stripe_subscription_status)
+        ) {
+          return finalizeEvent(
+            "ignored_stale",
+            targetSpace.id,
+            targetSpace.plan,
+          );
+        }
+
+        nextSubscriptionId = effectiveSubId;
         const subStatus = parsedStatus.data;
         nextSubscriptionStatus = subStatus;
-
-        switch (subStatus) {
-          case "active":
-          case "trialing":
-            nextPlan = "pro";
-            break;
-          case "past_due":
-            nextPlan =
-              targetSpace.plan === "beta" ||
-              targetSpace.plan === "comp" ||
-              targetSpace.plan === "core"
-                ? targetSpace.plan
-                : "pro";
-            break;
-          case "unpaid":
-          case "canceled":
-          case "incomplete_expired":
-          case "paused":
-            nextPlan = "lapsed";
-            break;
-          case "incomplete":
-            nextPlan = targetSpace.plan;
-            break;
-          default: {
-            const exhaustive: never = subStatus;
-            return exhaustive;
-          }
-        }
+        nextPlan = mapSubscriptionStatusToPlan(subStatus, targetSpace.plan);
         break;
       }
 
@@ -1373,6 +1416,33 @@ export async function applyStripeWebhook(
           targetSpace.id,
           targetSpace.plan,
         );
+    }
+
+    if (
+      hasEqualTimestampEvent &&
+      event.type !== "customer.subscription.deleted" &&
+      event.type !== "invoice.paid" &&
+      nextSubscriptionId !== null
+    ) {
+      if (stripeClient !== null) {
+        const liveSub =
+          await stripeClient.retrieveSubscription(nextSubscriptionId);
+        if (liveSub === null) {
+          return finalizeEvent(
+            "ignored_stale",
+            targetSpace.id,
+            targetSpace.plan,
+          );
+        }
+        nextSubscriptionStatus = liveSub.status;
+        nextPlan = mapSubscriptionStatusToPlan(
+          liveSub.status,
+          targetSpace.plan,
+        );
+        nextPeriodEnd = liveSub.currentPeriodEnd ?? nextPeriodEnd;
+      } else if (targetSpace.plan === "lapsed" && nextPlan === "pro") {
+        return finalizeEvent("ignored_stale", targetSpace.id, targetSpace.plan);
+      }
     }
 
     const nextPeriodEndIso = nextPeriodEnd?.toISOString() ?? null;

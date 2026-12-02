@@ -1502,5 +1502,136 @@ describe("B18 billing lifecycle, entitlement gate, and D16 weekly loop metrics",
     expect(status.plan).toBe("lapsed");
     expect(status.entitlement).toBe("lapsed");
     expect(status.stripeSubscriptionStatus).toBe("canceled");
+
+    // Equal-timestamp active update arriving after deletion cannot revive the canceled subscription.
+    const sameSecondRevive = await sendSignedWebhook({
+      id: "evt_b18_cancel_inv_same_sec_revive",
+      type: "customer.subscription.updated",
+      created: nowSec + 20,
+      data: {
+        object: {
+          id: "sub_b18_cancel_inv",
+          customer: "cus_b18_cancel_inv",
+          status: "active",
+          metadata: { space_id: canceledSpaceId },
+        },
+      },
+    });
+    expect(sameSecondRevive.status).toBe(200);
+    expect(await sameSecondRevive.json()).toMatchObject({
+      received: true,
+      outcome: "ignored_stale",
+      plan: "lapsed",
+    });
+
+    const postReviveStatusResp = await app.request("/v1/billing/status", {
+      headers: { authorization: `Bearer ${canceledJwt}` },
+    });
+    expect(postReviveStatusResp.status).toBe(200);
+    const postReviveStatus = BillingStatusSchema.parse(
+      await postReviveStatusResp.json(),
+    );
+    expect(postReviveStatus.plan).toBe("lapsed");
+    expect(postReviveStatus.stripeSubscriptionStatus).toBe("canceled");
+  });
+
+  test("reconciles equal-timestamp subscription updates against live Stripe state instead of delivery order", async () => {
+    const nowMs = Date.now();
+    const nowSec = Math.floor(nowMs / 1_000);
+    const tieSpaceId = spaceIds.get(USER_TRIAL);
+    const tieJwt = jwts.get(USER_TRIAL);
+    if (!tieSpaceId || !tieJwt) {
+      throw new Error("Expected seeded principal");
+    }
+
+    const tieSubId = `sub_b18_tie_${randomUUID().slice(0, 8)}`;
+    const tieCustId = `cus_b18_tie_${randomUUID().slice(0, 8)}`;
+    const tieCreatedSec = nowSec + 200;
+
+    await spaceDb.client`
+      update public.spaces
+      set
+        plan = 'pro',
+        stripe_customer_id = ${tieCustId},
+        stripe_subscription_id = ${tieSubId},
+        stripe_subscription_status = 'active'
+      where id = ${tieSpaceId}
+    `;
+
+    const subscriptionsById = new Map<string, StripeSubscriptionSnapshot>([
+      [tieSubId, { id: tieSubId, status: "unpaid", currentPeriodEnd: null }],
+    ]);
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/b18", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+      billing: {
+        stripeClient: createStubStripeClient({ subscriptionsById }),
+        priceIdMonthly: "price_monthly_10usd",
+        priceIdAnnual: "price_annual_96usd",
+        webhookSecret: STRIPE_WEBHOOK_SECRET,
+        defaultAppUrl: "http://localhost:3601",
+        nowMs: () => nowMs,
+      },
+    });
+
+    const sendSignedWebhook = async (event: Record<string, unknown>) => {
+      const raw = JSON.stringify(event);
+      return app.request("/webhooks/stripe", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "stripe-signature": signStripeWebhookPayload(
+            raw,
+            STRIPE_WEBHOOK_SECRET,
+            nowSec,
+          ),
+        },
+        body: raw,
+      });
+    };
+
+    // Unpaid update arrives first at tieCreatedSec, followed by a same-second stale active update.
+    const unpaidFirst = await sendSignedWebhook({
+      id: "evt_b18_tie_unpaid_1",
+      type: "customer.subscription.updated",
+      created: tieCreatedSec,
+      data: {
+        object: {
+          id: tieSubId,
+          customer: tieCustId,
+          status: "unpaid",
+          metadata: { space_id: tieSpaceId },
+        },
+      },
+    });
+    expect(unpaidFirst.status).toBe(200);
+    expect(await unpaidFirst.json()).toMatchObject({
+      outcome: "applied",
+      plan: "lapsed",
+    });
+
+    const staleActiveSameSec = await sendSignedWebhook({
+      id: "evt_b18_tie_active_2",
+      type: "customer.subscription.updated",
+      created: tieCreatedSec,
+      data: {
+        object: {
+          id: tieSubId,
+          customer: tieCustId,
+          status: "active",
+          metadata: { space_id: tieSpaceId },
+        },
+      },
+    });
+    expect(staleActiveSameSec.status).toBe(200);
+
+    const statusResp = await app.request("/v1/billing/status", {
+      headers: { authorization: `Bearer ${tieJwt}` },
+    });
+    expect(statusResp.status).toBe(200);
+    const status = BillingStatusSchema.parse(await statusResp.json());
+    expect(status.plan).toBe("lapsed");
+    expect(status.stripeSubscriptionStatus).toBe("unpaid");
   });
 });
