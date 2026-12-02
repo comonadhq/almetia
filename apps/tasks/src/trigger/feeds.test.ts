@@ -15,7 +15,7 @@ import {
   type GuardedResourceResult,
   materializeFeedEntryDocumentInTx,
 } from "@almetia/domain-ingestion";
-import { createInMemoryJobTransport } from "@almetia/jobs";
+import { createInMemoryJobTransport, type JobTransport } from "@almetia/jobs";
 import { and, eq, isNull } from "drizzle-orm";
 import { executeCaptureReplay } from "./captures";
 import { executePollFeedSource, executePollScheduledFeeds } from "./feeds";
@@ -876,6 +876,121 @@ describe("B23 Trigger.dev feed polling and rss/opml capture replay", () => {
     expect(pollC.status).toBe("ok");
     expect(pollC.entriesIngested).toBe(0);
     expect(pollC.entriesDuplicate).toBe(10);
+  });
+
+  test("retains and recovers more than 200 pending cache jobs across polls without loss", async () => {
+    const [queueSource] = await spaceDb.db
+      .insert(sources)
+      .values({
+        spaceId: activeSpaceId,
+        kind: "rss",
+        name: "Large Pending Cache Queue Feed",
+        externalId: "https://cache-queue-250.example.com/rss.xml",
+        cursor: { backfillCompleted: true },
+        lastSyncedAt: new Date("2026-12-01T00:00:00Z"),
+      })
+      .returning({ id: sources.id });
+    if (queueSource === undefined) throw new Error("Expected queueSource");
+
+    const xml220 = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>Large Pending Cache Queue Feed</title>
+    <link>https://cache-queue-250.example.com/</link>
+    ${Array.from(
+      { length: 220 },
+      (_, idx) => `<item>
+      <title>Queue Post ${idx + 1}</title>
+      <link>https://cache-queue-250.example.com/posts/${idx + 1}</link>
+      <guid>queue-post-${idx + 1}</guid>
+      <description>Short summary ${idx + 1}</description>
+    </item>`,
+    ).join("\n")}
+  </channel>
+</rss>`;
+
+    let failDispatch = true;
+    const dispatchedIds: string[] = [];
+    const flakyTransport: JobTransport = {
+      async trigger({ taskId, payload }) {
+        if (taskId === "document.cache_url") {
+          if (failDispatch) {
+            throw new Error("Queue outage");
+          }
+          if (typeof payload.documentId === "string") {
+            dispatchedIds.push(payload.documentId);
+          }
+        }
+        return { runId: `q_${dispatchedIds.length}` };
+      },
+    };
+
+    const feedFetcher = async (
+      url: string,
+      options?: GuardedResourceRequestOptions,
+    ): Promise<GuardedResourceResult> => {
+      if (options?.allowNotModified && options.ifNoneMatch === '"q-220"') {
+        return {
+          status: "not_modified",
+          statusCode: 304,
+          finalUrl: url,
+          etag: '"q-220"',
+          lastModified: null,
+        };
+      }
+      return {
+        status: "ok",
+        statusCode: 200,
+        finalUrl: url,
+        contentType: "application/rss+xml",
+        etag: '"q-220"',
+        lastModified: null,
+        body: xml220,
+      };
+    };
+
+    let totalIngested = 0;
+    for (let round = 0; round < 5; round += 1) {
+      const res = await executePollFeedSource(
+        { spaceId: activeSpaceId, sourceId: queueSource.id },
+        {
+          spaceDb,
+          jobTransport: flakyTransport,
+          feedFetcher,
+          aiLayer: FakeAiLayer,
+        },
+      );
+      expect(res.status).toBe("ok");
+      expect(res.cacheJobsDispatched).toBe(0);
+      totalIngested += res.entriesIngested;
+    }
+    expect(totalIngested).toBe(220);
+
+    failDispatch = false;
+    const recover = await executePollFeedSource(
+      { spaceId: activeSpaceId, sourceId: queueSource.id },
+      {
+        spaceDb,
+        jobTransport: flakyTransport,
+        feedFetcher,
+        aiLayer: FakeAiLayer,
+      },
+    );
+    expect(recover.status).toBe("not_modified");
+    expect(recover.cacheJobsDispatched).toBe(220);
+    expect(new Set(dispatchedIds).size).toBe(220);
+
+    const afterRecover = await executePollFeedSource(
+      { spaceId: activeSpaceId, sourceId: queueSource.id },
+      {
+        spaceDb,
+        jobTransport: flakyTransport,
+        feedFetcher,
+        aiLayer: FakeAiLayer,
+      },
+    );
+    expect(afterRecover.status).toBe("not_modified");
+    expect(afterRecover.cacheJobsDispatched).toBe(0);
   });
 
   test("replays rss and opml Capture Events cleanly", async () => {

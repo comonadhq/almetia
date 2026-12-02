@@ -53,7 +53,7 @@ export type FeedFetcherFn = (
 
 const MAX_POLL_ENTRIES_PER_RUN = 50;
 const SKIPPED_HASH_BYTES = 12;
-const MAX_PENDING_CACHE_IDS = 200;
+const CACHE_ACK_BATCH_SIZE = 200;
 const CHUNK_INSERT_BATCH_SIZE = 200;
 
 export function normalizeFeedUrl(raw: string): string | null {
@@ -321,6 +321,7 @@ export async function materializeFeedEntryDocumentInTx(
             ...(input.entry.publishedAt !== null
               ? { publishedAt: input.entry.publishedAt }
               : {}),
+            ...(shouldQueueCache ? { cacheDispatchPending: true } : {}),
           },
         })
         .onConflictDoNothing()
@@ -828,29 +829,66 @@ async function resolveSpaceEntitlement(
   return isSpaceEntitled({ plan, trialEndsAt }, nowMs) ? "entitled" : "lapsed";
 }
 
-async function filterStillPendingCacheIdsInTx(
+async function listPendingCacheDocumentIdsInTx(
   tx: AlmetiaDb,
   spaceId: string,
-  candidateIds: readonly string[],
+  sourceId: string,
+  legacyCursorIds: readonly string[],
 ): Promise<string[]> {
-  if (candidateIds.length === 0) return [];
-  const unique = Array.from(new Set(candidateIds)).slice(
-    0,
-    MAX_PENDING_CACHE_IDS,
-  );
-  const rows = await tx
+  const flaggedRows = await tx
     .select({ id: documents.id })
     .from(documents)
     .where(
       and(
         eq(documents.spaceId, spaceId),
-        inArray(documents.id, unique),
+        eq(documents.sourceId, sourceId),
         eq(documents.fetchStatus, "pending"),
         isNull(documents.deletedAt),
+        sql`coalesce(${documents.metadata}->>'cacheDispatchPending', '') = 'true'`,
       ),
-    );
-  const activeSet = new Set(rows.map((row) => row.id));
-  return unique.filter((id) => activeSet.has(id));
+    )
+    .orderBy(asc(documents.createdAt));
+
+  const seen = new Set<string>();
+  const ordered: string[] = [];
+  for (const row of flaggedRows) {
+    if (!seen.has(row.id)) {
+      seen.add(row.id);
+      ordered.push(row.id);
+    }
+  }
+
+  const remainingLegacy = Array.from(new Set(legacyCursorIds)).filter(
+    (id) => !seen.has(id),
+  );
+  if (remainingLegacy.length > 0) {
+    for (
+      let start = 0;
+      start < remainingLegacy.length;
+      start += CACHE_ACK_BATCH_SIZE
+    ) {
+      const batch = remainingLegacy.slice(start, start + CACHE_ACK_BATCH_SIZE);
+      const legacyRows = await tx
+        .select({ id: documents.id })
+        .from(documents)
+        .where(
+          and(
+            eq(documents.spaceId, spaceId),
+            inArray(documents.id, batch),
+            eq(documents.fetchStatus, "pending"),
+            isNull(documents.deletedAt),
+          ),
+        );
+      for (const row of legacyRows) {
+        if (!seen.has(row.id)) {
+          seen.add(row.id);
+          ordered.push(row.id);
+        }
+      }
+    }
+  }
+
+  return ordered;
 }
 
 export async function acknowledgeFeedCacheDispatches(
@@ -863,11 +901,32 @@ export async function acknowledgeFeedCacheDispatches(
   },
 ): Promise<void> {
   if (input.dispatchedDocumentIds.length === 0) return;
-  const dispatchedSet = new Set(input.dispatchedDocumentIds);
+  const uniqueIds = Array.from(new Set(input.dispatchedDocumentIds));
+  const dispatchedSet = new Set(uniqueIds);
   await withSpaceTransaction(
     spaceDb,
     { userId: input.ownerId, role: "authenticated" },
     async (tx) => {
+      for (
+        let start = 0;
+        start < uniqueIds.length;
+        start += CACHE_ACK_BATCH_SIZE
+      ) {
+        const batch = uniqueIds.slice(start, start + CACHE_ACK_BATCH_SIZE);
+        await tx
+          .update(documents)
+          .set({
+            metadata: sql`coalesce(${documents.metadata}, '{}'::jsonb) - 'cacheDispatchPending'`,
+          })
+          .where(
+            and(
+              eq(documents.spaceId, input.spaceId),
+              inArray(documents.id, batch),
+              isNull(documents.deletedAt),
+            ),
+          );
+      }
+
       const rows = await tx
         .select({ cursor: sources.cursor })
         .from(sources)
@@ -883,21 +942,22 @@ export async function acknowledgeFeedCacheDispatches(
       const current = rows[0];
       if (current === undefined) return;
       const liveCursor = parseFeedCursor(current.cursor);
-      const remaining = (liveCursor.pendingCacheDocumentIds ?? []).filter(
-        (id) => !dispatchedSet.has(id),
-      );
-      await tx
-        .update(sources)
-        .set({
-          cursor: sql`coalesce(${sources.cursor}, '{}'::jsonb) || ${JSON.stringify({ pendingCacheDocumentIds: remaining })}::jsonb`,
-        })
-        .where(
-          and(
-            eq(sources.spaceId, input.spaceId),
-            eq(sources.id, input.sourceId),
-            isNull(sources.deletedAt),
-          ),
-        );
+      const priorLegacy = liveCursor.pendingCacheDocumentIds ?? [];
+      if (priorLegacy.length > 0) {
+        const remaining = priorLegacy.filter((id) => !dispatchedSet.has(id));
+        await tx
+          .update(sources)
+          .set({
+            cursor: sql`coalesce(${sources.cursor}, '{}'::jsonb) || ${JSON.stringify({ pendingCacheDocumentIds: remaining })}::jsonb`,
+          })
+          .where(
+            and(
+              eq(sources.spaceId, input.spaceId),
+              eq(sources.id, input.sourceId),
+              isNull(sources.deletedAt),
+            ),
+          );
+      }
     },
   );
 }
@@ -1033,9 +1093,10 @@ export async function pollFeedSourceCore(
               return { kind: "not_found" as const };
             }
             const liveCursor = parseFeedCursor(liveRow.cursor);
-            const stillPending = await filterStillPendingCacheIdsInTx(
+            const stillPending = await listPendingCacheDocumentIdsInTx(
               tx,
               input.spaceId,
+              input.sourceId,
               liveCursor.pendingCacheDocumentIds ?? [],
             );
             const safeValidators = sanitizeFeedRemoteMetadata({
@@ -1048,7 +1109,6 @@ export async function pollFeedSourceCore(
               lastPolledAt: nowIso,
               lastError: null,
               failureCount: 0,
-              pendingCacheDocumentIds: stillPending,
             };
             await tx
               .update(sources)
@@ -1421,14 +1481,12 @@ export async function pollFeedSourceCore(
         }
       }
 
-      const priorPending = await filterStillPendingCacheIdsInTx(
+      const mergedPendingCacheIds = await listPendingCacheDocumentIdsInTx(
         tx,
         input.spaceId,
-        liveCursor.pendingCacheDocumentIds ?? [],
+        input.sourceId,
+        [...(liveCursor.pendingCacheDocumentIds ?? []), ...documentIdsToCache],
       );
-      const mergedPendingCacheIds = Array.from(
-        new Set([...priorPending, ...documentIdsToCache]),
-      ).slice(0, MAX_PENDING_CACHE_IDS);
 
       const safeMeta = sanitizeFeedRemoteMetadata({
         etag: liveHasOverflow ? (liveCursor.etag ?? null) : nextEtag,
@@ -1452,7 +1510,6 @@ export async function pollFeedSourceCore(
                 encodeSkippedEntryBlob(liveSkippedDigestSet),
             }
           : {}),
-        pendingCacheDocumentIds: mergedPendingCacheIds,
       };
 
       await tx
