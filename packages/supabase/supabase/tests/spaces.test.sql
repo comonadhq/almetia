@@ -1,6 +1,6 @@
 begin;
 
-select plan(177);
+select plan(191);
 
 -- [control:pgtap-space-isolation] [criterion:RLS-1]
 -- 1. All 18 public tables enforce FORCE ROW LEVEL SECURITY.
@@ -1646,6 +1646,8 @@ begin
       values ('b17-tok-' || idx, 'b17-cascade-client', u_id, s_id, array['space:read'], now() + interval '1 hour');
     insert into private.space_inbox_slugs (inbox_slug, space_id)
       values ('b17slug00' || idx, s_id);
+    insert into private.stripe_webhook_events (event_id, event_type, space_id, outcome)
+      values ('evt_b17_cascade_' || idx, 'checkout.session.completed', s_id, 'applied');
   end loop;
 end $seed_b17$;
 
@@ -1696,10 +1698,18 @@ select is(
       + (select count(*) from private.oauth_codes where space_id = s.d_space)
       + (select count(*) from private.oauth_tokens where space_id = s.d_space)
       + (select count(*) from private.space_inbox_slugs where space_id = s.d_space)
+      + (select count(*) from private.stripe_webhook_events where space_id = s.d_space)
     from _b17_spaces s
   )::integer,
   0,
-  'public.delete_space_account() leaves 0 rows for Space D across auth.users, public.users, spaces, and all 20 Space tables'
+  'public.delete_space_account() leaves 0 rows for Space D across auth.users, public.users, spaces, and all 21 Space tables'
+);
+
+-- Verify stripe_webhook_events retains deduplication event_id with space_id = null after Space D deletion
+select is(
+  (select count(*)::integer from private.stripe_webhook_events where event_id = 'evt_b17_cascade_1' and space_id is null),
+  1,
+  'deleting Space D sets private.stripe_webhook_events.space_id = null while retaining event_id for deduplication'
 );
 
 -- Delete User F via auth.users cascade (Auth Admin deleteUser path)
@@ -1734,13 +1744,14 @@ select is(
       + (select count(*) from private.oauth_codes where space_id = s.f_space)
       + (select count(*) from private.oauth_tokens where space_id = s.f_space)
       + (select count(*) from private.space_inbox_slugs where space_id = s.f_space)
+      + (select count(*) from private.stripe_webhook_events where space_id = s.f_space)
     from _b17_spaces s
   )::integer,
   0,
-  'auth.users deletion leaves 0 rows for Space F across auth.users, users, spaces, and all 20 Space tables'
+  'auth.users deletion leaves 0 rows for Space F across auth.users, users, spaces, and all 21 Space tables'
 );
 
--- Assert Space E keeps 100% of its rows across all 20 Space-linked tables + spaces + users + auth.users (23 tables)
+-- Assert Space E keeps 100% of its rows across all 21 Space-linked tables + spaces + users + auth.users (24 tables)
 select is(
   (
     select
@@ -1767,10 +1778,11 @@ select is(
       + (select count(*) from private.oauth_codes where space_id = s.e_space)
       + (select count(*) from private.oauth_tokens where space_id = s.e_space)
       + (select count(*) from private.space_inbox_slugs where space_id = s.e_space)
+      + (select count(*) from private.stripe_webhook_events where space_id = s.e_space)
     from _b17_spaces s
   )::integer,
-  24,
-  'sibling Space E preserves all 24 rows across auth.users, users, spaces, and all 20 Space tables (including 2 inbox slugs)'
+  25,
+  'sibling Space E preserves all 25 rows across auth.users, users, spaces, and all 21 Space tables (including 2 inbox slugs)'
 );
 
 -- Verify dynamically that every space_id table in public and private was covered (zero untracked space tables)
@@ -1781,8 +1793,136 @@ select is(
     where table_schema in ('public', 'private')
       and column_name = 'space_id'
   ),
-  20,
-  'exact count of space_id tables across public and private is 20 so cascade coverage cannot drift silently'
+  21,
+  'exact count of space_id tables across public and private is 21 so cascade coverage cannot drift silently'
+);
+
+-- B18: 14-day cardless trial sign-up default, restricted billing columns, stripe_webhook_events, and documents.last_read_at
+select is(
+  (select s.plan from public.spaces s where s.id = (select e_space from _b17_spaces)),
+  'trial',
+  'private.handle_new_user() creates new Spaces with plan = trial'
+);
+
+select ok(
+  (
+    select s.trial_ends_at is not null
+       and s.trial_ends_at between s.created_at + interval '13 days 23 hours' and s.created_at + interval '14 days 1 hour'
+    from public.spaces s
+    where s.id = (select e_space from _b17_spaces)
+  ),
+  'private.handle_new_user() sets trial_ends_at to 14 days after creation'
+);
+
+select set_config('request.jwt.claim.sub', 'e1700002-2222-4222-8222-222222222222', true);
+select set_config('request.jwt.claims', '{"sub":"e1700002-2222-4222-8222-222222222222","role":"authenticated"}', true);
+set local role authenticated;
+
+select throws_ok(
+  $$update public.spaces set trial_ends_at = now() + interval '365 days'$$,
+  '42501',
+  null,
+  'authenticated cannot update spaces.trial_ends_at'
+);
+
+select throws_ok(
+  $$update public.spaces set stripe_customer_id = 'cus_forged'$$,
+  '42501',
+  null,
+  'authenticated cannot update spaces.stripe_customer_id'
+);
+
+select throws_ok(
+  $$update public.spaces set stripe_subscription_id = 'sub_forged'$$,
+  '42501',
+  null,
+  'authenticated cannot update spaces.stripe_subscription_id'
+);
+
+select throws_ok(
+  $$update public.spaces set stripe_subscription_status = 'active'$$,
+  '42501',
+  null,
+  'authenticated cannot update spaces.stripe_subscription_status'
+);
+
+select throws_ok(
+  $$update public.spaces set current_period_end = now() + interval '365 days'$$,
+  '42501',
+  null,
+  'authenticated cannot update spaces.current_period_end'
+);
+
+select throws_ok(
+  $$select count(*) from private.stripe_webhook_events$$,
+  '42501',
+  null,
+  'authenticated cannot read private.stripe_webhook_events'
+);
+
+select lives_ok(
+  $$
+  do $read_ts$
+  declare
+    target_doc uuid;
+    stamped timestamptz;
+  begin
+    select id into target_doc from public.documents limit 1;
+    if target_doc is null then
+      raise exception 'expected User E document';
+    end if;
+    if (select last_read_at from public.documents where id = target_doc) is not null then
+      raise exception 'expected null initial last_read_at';
+    end if;
+    update public.documents set last_read_at = now() where id = target_doc returning last_read_at into stamped;
+    if stamped is null then
+      raise exception 'expected non-null updated last_read_at';
+    end if;
+  end $read_ts$;
+  $$,
+  'documents.last_read_at defaults to null and authenticated owner can update it'
+);
+
+reset role;
+
+select throws_ok(
+  $$insert into private.stripe_webhook_events (event_id, event_type, outcome) values ('evt_b17_cascade_2', 'customer.subscription.updated', 'applied')$$,
+  '23505',
+  null,
+  'private.stripe_webhook_events enforces unique event_id'
+);
+
+select throws_ok(
+  $$insert into private.stripe_webhook_events (event_id, event_type, outcome) values ('evt_b18_bad_outcome', 'customer.subscription.updated', 'bogus')$$,
+  '23514',
+  null,
+  'private.stripe_webhook_events rejects invalid outcome'
+);
+
+select throws_ok(
+  $$
+  do $dup_cus$
+  begin
+    update public.spaces set stripe_customer_id = 'cus_b18_unique' where id = (select alice_space from _probe_ids);
+    update public.spaces set stripe_customer_id = 'cus_b18_unique' where id = (select bob_space from _probe_ids);
+  end $dup_cus$;
+  $$,
+  '23505',
+  null,
+  'public.spaces enforces unique non-null stripe_customer_id'
+);
+
+select throws_ok(
+  $$
+  do $dup_sub$
+  begin
+    update public.spaces set stripe_subscription_id = 'sub_b18_unique' where id = (select alice_space from _probe_ids);
+    update public.spaces set stripe_subscription_id = 'sub_b18_unique' where id = (select bob_space from _probe_ids);
+  end $dup_sub$;
+  $$,
+  '23505',
+  null,
+  'public.spaces enforces unique non-null stripe_subscription_id'
 );
 
 select * from finish();

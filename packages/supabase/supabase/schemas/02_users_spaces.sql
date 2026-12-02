@@ -35,7 +35,12 @@ create table public.spaces (
   name text,
   inbox_slug text not null,
   inbox_slug_rotated_at timestamptz,
-  plan text not null default 'beta',
+  plan text not null default 'trial',
+  trial_ends_at timestamptz,
+  stripe_customer_id text,
+  stripe_subscription_id text,
+  stripe_subscription_status text,
+  current_period_end timestamptz,
   flags text[] not null default '{}',
   settings jsonb not null default '{}',
   created_at timestamptz not null default now(),
@@ -45,8 +50,29 @@ create table public.spaces (
   constraint spaces_owner_id_fkey foreign key (owner_id) references public.users (id) on delete cascade,
   constraint spaces_inbox_slug_key unique (inbox_slug),
   constraint spaces_inbox_slug_check check (inbox_slug ~ '^[0-9a-hjkmnp-tv-z]{10}$'),
-  constraint spaces_plan_check check (plan in ('beta', 'trial', 'core', 'pro', 'comp', 'lapsed'))
+  constraint spaces_plan_check check (plan in ('beta', 'trial', 'core', 'pro', 'comp', 'lapsed')),
+  constraint spaces_stripe_subscription_status_check check (
+    stripe_subscription_status is null
+    or stripe_subscription_status in (
+      'trialing',
+      'active',
+      'past_due',
+      'unpaid',
+      'canceled',
+      'incomplete',
+      'incomplete_expired',
+      'paused'
+    )
+  )
 );
+
+create unique index spaces_stripe_customer_id_uidx
+  on public.spaces (stripe_customer_id)
+  where stripe_customer_id is not null;
+
+create unique index spaces_stripe_subscription_id_uidx
+  on public.spaces (stripe_subscription_id)
+  where stripe_subscription_id is not null;
 
 alter table public.spaces enable row level security;
 alter table public.spaces force row level security;
@@ -215,8 +241,8 @@ begin
   loop
     attempt := attempt + 1;
     begin
-      insert into public.spaces (id, owner_id, inbox_slug)
-      values (new_space_id, new.id, util.generate_inbox());
+      insert into public.spaces (id, owner_id, inbox_slug, plan, trial_ends_at)
+      values (new_space_id, new.id, util.generate_inbox(), 'trial', now() + interval '14 days');
       exit;
     exception
       when unique_violation then

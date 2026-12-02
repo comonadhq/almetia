@@ -462,4 +462,57 @@ describe("withSpaceTransaction", () => {
       { isolation: "repeatable read", read_only: "on" },
     ]);
   });
+
+  test("defaults newly signed-up Spaces to 14-day trial and exposes derived billing and lastReadAt columns", async () => {
+    const trialUserId = "b18db001-1111-4111-8111-111111111111";
+    await spaceDb.client`delete from auth.users where id = ${trialUserId}`;
+    await spaceDb.client`
+      insert into auth.users (id, email)
+      values (${trialUserId}, 'db-trial-b18@almetia.test')
+    `;
+    try {
+      const [spaceRow] = await spaceDb.db
+        .select({
+          id: spaces.id,
+          plan: spaces.plan,
+          trialEndsAt: spaces.trialEndsAt,
+          stripeCustomerId: spaces.stripeCustomerId,
+          stripeSubscriptionId: spaces.stripeSubscriptionId,
+          stripeSubscriptionStatus: spaces.stripeSubscriptionStatus,
+          currentPeriodEnd: spaces.currentPeriodEnd,
+        })
+        .from(spaces)
+        .where(eq(spaces.ownerId, trialUserId));
+      expect(spaceRow?.plan).toBe("trial");
+      expect(spaceRow?.trialEndsAt).toBeInstanceOf(Date);
+      expect(spaceRow?.stripeCustomerId).toBeNull();
+      expect(spaceRow?.stripeSubscriptionId).toBeNull();
+      expect(spaceRow?.stripeSubscriptionStatus).toBeNull();
+      expect(spaceRow?.currentPeriodEnd).toBeNull();
+      if (spaceRow === undefined) return;
+
+      const stamped = new Date("2026-12-01T12:00:00.000Z");
+      const [docRow] = await withSpaceTransaction(
+        spaceDb,
+        { userId: trialUserId, role: "authenticated" },
+        async (tx) =>
+          tx
+            .insert(documents)
+            .values({
+              spaceId: spaceRow.id,
+              kind: "web",
+              title: "Trial Reader Doc",
+              readingProgress: 0.4,
+              lastReadAt: stamped,
+            })
+            .returning({
+              id: documents.id,
+              lastReadAt: documents.lastReadAt,
+            }),
+      );
+      expect(docRow?.lastReadAt?.toISOString()).toBe(stamped.toISOString());
+    } finally {
+      await spaceDb.client`delete from auth.users where id = ${trialUserId}`;
+    }
+  });
 });
