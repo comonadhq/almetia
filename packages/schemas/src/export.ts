@@ -838,15 +838,34 @@ const ZIP_VERSION = 20;
 const ZIP_UTF8_FLAG = 0x0800;
 const ZIP_DOS_TIME = 0x0000;
 const ZIP_DOS_DATE = 0x5c21;
+const ZIP_MAX_ENTRIES = 0xfffe;
+const ZIP_MAX_NAME_BYTES = 0xffff;
+const ZIP_MAX_UINT32 = 0xfffffffe;
 
 /** Encodes UTF-8 export files into a deterministic PKZIP STORE archive without Node-only APIs. */
 export function encodeZipArchive(
   files: readonly ExportMarkdownFile[],
 ): Uint8Array {
+  if (files.length > ZIP_MAX_ENTRIES) {
+    throw new RangeError(
+      `Export contains ${String(files.length)} files, which exceeds maximum PKZIP entry count (${String(ZIP_MAX_ENTRIES)})`,
+    );
+  }
+
   const encoder = new TextEncoder();
   const prepared = files.map((file) => {
     const nameBytes = encoder.encode(file.path);
+    if (nameBytes.length > ZIP_MAX_NAME_BYTES) {
+      throw new RangeError(
+        `Export path exceeds maximum PKZIP filename length (${String(ZIP_MAX_NAME_BYTES)} bytes)`,
+      );
+    }
     const dataBytes = encoder.encode(file.content);
+    if (dataBytes.length > ZIP_MAX_UINT32) {
+      throw new RangeError(
+        `Export entry ${file.path} exceeds maximum PKZIP entry size (${String(ZIP_MAX_UINT32)} bytes)`,
+      );
+    }
     const crc = computeCrc32(dataBytes);
     return { nameBytes, dataBytes, crc };
   });
@@ -856,6 +875,11 @@ export function encodeZipArchive(
   for (const item of prepared) {
     localTotal += 30 + item.nameBytes.length + item.dataBytes.length;
     centralTotal += 46 + item.nameBytes.length;
+  }
+  if (localTotal > ZIP_MAX_UINT32 || centralTotal > ZIP_MAX_UINT32) {
+    throw new RangeError(
+      `Export archive exceeds maximum PKZIP 32-bit offset or directory size (${String(ZIP_MAX_UINT32)} bytes)`,
+    );
   }
 
   const out = new Uint8Array(localTotal + centralTotal + 22);
@@ -947,7 +971,15 @@ export function listZipEntries(
   }
 
   const totalEntries = view.getUint16(eocdOffset + 10, true);
+  const centralSize = view.getUint32(eocdOffset + 12, true);
   const centralOffset = view.getUint32(eocdOffset + 16, true);
+  if (
+    totalEntries === 0xffff ||
+    centralSize === 0xffffffff ||
+    centralOffset === 0xffffffff
+  ) {
+    throw new Error("ZIP64 archives are not supported");
+  }
   const decoder = new TextDecoder();
   const entries: ExportMarkdownFile[] = [];
 

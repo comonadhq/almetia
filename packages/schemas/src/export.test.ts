@@ -390,4 +390,27 @@ describe("B17 export, restore, ZIP encoder, and Space delete schemas", () => {
     expect(parsed.documents[0]?.title.length).toBe(600);
     expect(parsed.recallCards[0]?.front.length).toBe(25_000);
   });
+
+  test("rejects ZIP archives that exceed PKZIP 16-bit entry count or filename byte limits instead of silently wrapping", () => {
+    const sentinelEntries = Array.from({ length: 65_535 }, (_, idx) => ({
+      path: `f/${String(idx)}.txt`,
+      content: "",
+    }));
+    expect(() => encodeZipArchive(sentinelEntries)).toThrow(
+      /exceeds maximum PKZIP entry count/i,
+    );
+
+    const oversizedEntries = [
+      ...sentinelEntries,
+      { path: "f/65535.txt", content: "" },
+    ];
+    expect(() => encodeZipArchive(oversizedEntries)).toThrow(
+      /exceeds maximum PKZIP entry count/i,
+    );
+
+    const oversizedName = [{ path: "a".repeat(65_536), content: "x" }];
+    expect(() => encodeZipArchive(oversizedName)).toThrow(
+      /exceeds maximum PKZIP filename length/i,
+    );
+  });
 });
