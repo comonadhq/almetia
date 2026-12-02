@@ -5,7 +5,7 @@ import { SITE } from "@/lib/site";
 export const metadata: Metadata = {
   title: "Terms of Service",
   description:
-    "Terms governing your use of Almetia (Comonad) web, desktop, mobile, API, and MCP services.",
+    "Terms governing your use of Almetia (Comonad) web, desktop, mobile, billing, API, and MCP services.",
   alternates: {
     canonical: `${SITE.url}/terms`,
   },
@@ -16,7 +16,7 @@ export default function TermsPage() {
     <article className="mx-auto max-w-3xl px-6 py-16 sm:py-20">
       <header className="border-b border-border pb-8">
         <p className="font-mono text-xs uppercase tracking-wider text-evergreen">
-          Legal · Updated November 29, 2026
+          Legal Pilot Draft · Updated December 2, 2026
         </p>
         <h1 className="mt-3 font-serif text-4xl font-medium tracking-tight text-foreground">
           Terms of Service
@@ -25,6 +25,14 @@ export default function TermsPage() {
           These terms govern your access to Almetia, provided by Comonad
           (comonad.co.uk). By creating an account or using the service, you
           agree to these terms.
+        </p>
+        <p
+          role="note"
+          className="mt-4 rounded-md border border-border bg-muted/40 px-4 py-3 text-xs leading-relaxed text-muted-foreground"
+        >
+          <strong className="text-foreground">Pilot Draft Notice:</strong> These
+          terms of service are drafted for the paid pilot release and await
+          final legal counsel sign-off prior to general availability.
         </p>
       </header>
 
@@ -49,7 +57,31 @@ export default function TermsPage() {
 
         <section className="space-y-2.5">
           <h2 className="font-serif text-2xl font-medium text-foreground">
-            2. Ownership of Your Content
+            2. 14-Day Cardless Trial, Pricing &amp; Lapsed Access
+          </h2>
+          <p>
+            New accounts start with a 14-day cardless free trial with full
+            access to reading, imports, offline sync, active review, and
+            Ghostreader. Paid plans are billed via Stripe at{" "}
+            <strong className="text-foreground">$10 USD/month</strong> or{" "}
+            <strong className="text-foreground">$96 USD/year</strong>, and you
+            can switch plans or cancel at any time in the Stripe Customer
+            Portal.
+          </p>
+          <p>
+            If a recurring payment fails, your Space remains active while Stripe
+            retries payment. If your trial ends without upgrading or your
+            subscription becomes unpaid or canceled, your Space enters a lapsed
+            read-only state: writes, sync pushes, new OAuth authorizations, and
+            AI Ghostreader pause until renewal, while reads, portable Space
+            exports, billing management, token revocation, and account deletion
+            always remain open.
+          </p>
+        </section>
+
+        <section className="space-y-2.5">
+          <h2 className="font-serif text-2xl font-medium text-foreground">
+            3. Ownership of Your Content &amp; Deletion
           </h2>
           <p>
             You retain full ownership of the highlights, annotations, notes, and
@@ -57,11 +89,17 @@ export default function TermsPage() {
             limited, revocable license to host, index, back up, and process your
             content solely to deliver the service to you.
           </p>
+          <p>
+            You may export your Space as Markdown and JSON or permanently delete
+            your Space and account from Settings at any time. Deleting your
+            account automatically cancels any active Stripe subscription before
+            erasing your Space data.
+          </p>
         </section>
 
         <section className="space-y-2.5">
           <h2 className="font-serif text-2xl font-medium text-foreground">
-            3. Acceptable Use
+            4. Acceptable Use
           </h2>
           <p>
             You agree to use Almetia only for lawful personal reading, research,
@@ -73,11 +111,11 @@ export default function TermsPage() {
 
         <section className="space-y-2.5">
           <h2 className="font-serif text-2xl font-medium text-foreground">
-            4. Service Availability &amp; Warranty
+            5. Service Availability &amp; Warranty
           </h2>
           <p>
             Almetia is provided on an &ldquo;as is&rdquo; and &ldquo;as
-            available&rdquo; basis during beta and ongoing releases. While we
+            available&rdquo; basis during pilot and ongoing releases. While we
             maintain encrypted backups and strict tenant isolation, you are
             encouraged to keep periodic exports of critical archives.
           </p>
@@ -85,7 +123,7 @@ export default function TermsPage() {
 
         <section className="space-y-2.5">
           <h2 className="font-serif text-2xl font-medium text-foreground">
-            5. Changes &amp; Contact
+            6. Changes &amp; Contact
           </h2>
           <p>
             We may update these terms as Almetia evolves and will update the

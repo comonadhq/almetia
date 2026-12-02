@@ -1,0 +1,10 @@
+# B18 Onboarding, Stripe 14-day trial, entitlement gate, legal drafts, backup drill, loop metrics, and 5-stage pilot E2E contract
+
+This contract defines the acceptance criteria for Milestone M5 block B18/S1.
+
+- [criterion:B18-SQL-1] Given a fresh sign-up in SQL, `private.handle_new_user()` sets `plan = 'trial'` and 14-day `trial_ends_at`. Authenticated updates to billing columns fail `42501`, and `private.stripe_webhook_events` enforces unique `event_id`.
+- [criterion:B18-STRIPE-1] Given signed webhooks at `POST /webhooks/stripe`, bad signatures fail `400`, checkout moves `trial` to `pro`, and `past_due` stays active while `unpaid`/`deleted` moves to `lapsed`. Webhook writes are atomic, ignore stale plan IDs and deleted Spaces (`200`), reject duplicate `pro` checkout (`409`), and `space.delete` cancels Stripe plans.
+- [criterion:B18-GATE-1] Given a `lapsed` Space or expired DB `trial_ends_at`, `brain.ghostreader`, writes, `sync.push`, and OAuth authorize fail `402`. `sqlite-sync` keeps `402` ops queued, Resend returns `200 ignored`, and reads, `listTokens`, `sync.pull`, export, delete, billing, metrics, and `beta`/`comp`/`core` succeed.
+- [criterion:B18-METRICS-1] Given `documents.updateProgress` or `sync.push` `document.update_progress` with `readingProgress > 0`, `documents.last_read_at` updates, and concurrent `space.updateSettings` merges whitelisted keys atomically. `metrics.weeklyLoop` returns `loopCompleted: true` only when capture or read, Highlight, and Recall or Reflect all happen in the week window.
+- [criterion:B18-UX-BACKUP-1] Given the `/` onboarding checklist, Settings Billing and Loop cards, updated `/privacy` and `/terms` drafts, and `tooling/backup-restore-drill.ts`, portal tests and `test:e2e:ui` pass. The local `pg_dump`/`pg_restore` drill passes with 0 axe errors and 0 `/v1` calls.
+- [criterion:B18-PILOT-E2E-1] Given `bun run test:e2e:pilot`, all 5 journey stages pass end-to-end. Stages span sign-up, Readwise import, offline read and Highlight, offline review and cited Note, Project export and restore, Stripe trial, loop metrics, and Space deletion.

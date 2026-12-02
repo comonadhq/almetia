@@ -49,6 +49,7 @@ import {
 } from "@almetia/schemas";
 import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { FetchLike, SpacePrincipal } from "../auth/jwks";
+import { SPACE_BILLING_LOCK_NAMESPACE } from "./billing";
 import { embedBatchTexts } from "./brain";
 
 export type CancelStripeSubscriptionResult =
@@ -62,6 +63,7 @@ export type CancelStripeSubscriptionResult =
 export type CancelStripeSubscriptionFn = (input: {
   readonly spaceId: string;
   readonly userId: string;
+  readonly tx?: AlmetiaDb | undefined;
 }) => Promise<CancelStripeSubscriptionResult>;
 
 export interface SpaceDeleteDeps {
@@ -331,6 +333,7 @@ export async function createSpaceExport(
       brainStatus: row.brainStatus,
       fetchStatus: row.fetchStatus,
       readingProgress: row.readingProgress,
+      lastReadAt: row.lastReadAt?.toISOString() ?? null,
       wordCount: row.wordCount,
       aiSummary: row.aiSummary,
       metadata: row.metadata,
@@ -768,6 +771,7 @@ async function upsertDocuments(
       brainStatus: item.brainStatus,
       fetchStatus: item.fetchStatus,
       readingProgress: item.readingProgress,
+      lastReadAt: item.lastReadAt !== null ? new Date(item.lastReadAt) : null,
       wordCount: item.wordCount,
       aiSummary: item.aiSummary,
       metadata: item.metadata,
@@ -2023,20 +2027,6 @@ export async function deleteOwnerSpace(
     };
   }
 
-  const existingSpace = await withSpaceTransaction(
-    spaceDb,
-    { userId: principal.userId, role: "authenticated" },
-    (tx) =>
-      tx
-        .select({ id: spaces.id })
-        .from(spaces)
-        .where(eq(spaces.id, principal.spaceId))
-        .limit(1),
-  );
-  if (existingSpace[0] === undefined) {
-    return { kind: "not_found", message: "Space not found" };
-  }
-
   const supabaseUrl = deps?.supabaseUrl?.trim();
   const serviceRoleKey = deps?.supabaseServiceRoleKey?.trim();
   const hasAuthAdmin =
@@ -2053,110 +2043,130 @@ export async function deleteOwnerSpace(
     };
   }
 
-  let stripeCancelled = false;
-  if (deps?.cancelStripeSubscription !== undefined) {
-    let cancelResult: CancelStripeSubscriptionResult;
-    try {
-      cancelResult = await deps.cancelStripeSubscription({
-        spaceId: principal.spaceId,
-        userId: principal.userId,
-      });
-    } catch {
-      return {
-        kind: "upstream_error",
-        status: 502,
-        message: "Stripe subscription cancellation failed",
-      };
-    }
-    if (!cancelResult.ok) {
-      return {
-        kind: "upstream_error",
-        status: cancelResult.status,
-        message: cancelResult.message,
-      };
-    }
-    stripeCancelled = cancelResult.cancelled;
-  }
+  return spaceDb.db.transaction(async (lockTx) => {
+    await lockTx.execute(sql`
+      select pg_advisory_xact_lock(
+        hashtext(${SPACE_BILLING_LOCK_NAMESPACE}),
+        hashtext(${principal.spaceId})
+      )
+    `);
 
-  if (
-    supabaseUrl !== undefined &&
-    supabaseUrl.length > 0 &&
-    serviceRoleKey !== undefined &&
-    serviceRoleKey.length > 0
-  ) {
-    const fetchFn = deps?.fetchFn ?? fetch;
-    const baseUrl = supabaseUrl.replace(/\/+$/, "");
-    const endpoint = `${baseUrl}/auth/v1/admin/users/${encodeURIComponent(principal.userId)}`;
-    let resp: Response;
-    try {
-      resp = await fetchFn(endpoint, {
-        method: "DELETE",
-        headers: {
-          apikey: serviceRoleKey,
-          authorization: `Bearer ${serviceRoleKey}`,
-        },
-        signal: AbortSignal.timeout(10_000),
-      });
-    } catch {
-      return {
-        kind: "upstream_error",
-        status: 502,
-        message: "Auth account deletion failed",
-      };
+    const existingSpace = await lockTx
+      .select({ id: spaces.id })
+      .from(spaces)
+      .where(
+        and(
+          eq(spaces.id, principal.spaceId),
+          eq(spaces.ownerId, principal.userId),
+        ),
+      )
+      .limit(1);
+    if (existingSpace[0] === undefined) {
+      return { kind: "not_found", message: "Space not found" };
     }
-    if (!resp.ok && resp.status !== 404) {
-      return {
-        kind: "upstream_error",
-        status: 502,
-        message: "Auth account deletion failed",
-      };
-    }
-    if (resp.status === 404) {
+
+    let stripeCancelled = false;
+    if (deps?.cancelStripeSubscription !== undefined) {
+      let cancelResult: CancelStripeSubscriptionResult;
       try {
-        await withSpaceTransaction(
-          spaceDb,
-          { userId: principal.userId, role: "authenticated" },
-          (tx) => tx.execute(sql`select * from public.delete_space_account()`),
-        );
-      } catch (err) {
-        if (extractPgErrorCode(err) !== "P0002") {
-          throw err;
+        cancelResult = await deps.cancelStripeSubscription({
+          spaceId: principal.spaceId,
+          userId: principal.userId,
+          tx: lockTx,
+        });
+      } catch {
+        return {
+          kind: "upstream_error",
+          status: 502,
+          message: "Stripe subscription cancellation failed",
+        };
+      }
+      if (!cancelResult.ok) {
+        return {
+          kind: "upstream_error",
+          status: cancelResult.status,
+          message: cancelResult.message,
+        };
+      }
+      stripeCancelled = cancelResult.cancelled;
+    }
+
+    if (
+      supabaseUrl !== undefined &&
+      supabaseUrl.length > 0 &&
+      serviceRoleKey !== undefined &&
+      serviceRoleKey.length > 0
+    ) {
+      const fetchFn = deps?.fetchFn ?? fetch;
+      const baseUrl = supabaseUrl.replace(/\/+$/, "");
+      const endpoint = `${baseUrl}/auth/v1/admin/users/${encodeURIComponent(principal.userId)}`;
+      let resp: Response;
+      try {
+        resp = await fetchFn(endpoint, {
+          method: "DELETE",
+          headers: {
+            apikey: serviceRoleKey,
+            authorization: `Bearer ${serviceRoleKey}`,
+          },
+          signal: AbortSignal.timeout(10_000),
+        });
+      } catch {
+        return {
+          kind: "upstream_error",
+          status: 502,
+          message: "Auth account deletion failed",
+        };
+      }
+      if (!resp.ok && resp.status !== 404) {
+        return {
+          kind: "upstream_error",
+          status: 502,
+          message: "Auth account deletion failed",
+        };
+      }
+      if (resp.status === 404) {
+        try {
+          await lockTx.execute(
+            sql`select * from private.delete_space_account_for_user(${principal.userId}::uuid)`,
+          );
+        } catch (err) {
+          if (extractPgErrorCode(err) !== "P0002") {
+            throw err;
+          }
         }
       }
+      return {
+        kind: "ok",
+        value: {
+          deleted: true,
+          spaceId: principal.spaceId,
+          userId: principal.userId,
+          deletionPath: "auth_admin",
+          stripeCancelled,
+        },
+      };
     }
+
+    try {
+      await lockTx.execute(
+        sql`select * from private.delete_space_account_for_user(${principal.userId}::uuid)`,
+      );
+    } catch (err) {
+      if (extractPgErrorCode(err) === "P0002") {
+        return { kind: "not_found", message: "Space not found" };
+      }
+      throw err;
+    }
+
     return {
       kind: "ok",
       value: {
         deleted: true,
         spaceId: principal.spaceId,
         userId: principal.userId,
-        deletionPath: "auth_admin",
+        deletionPath: "rpc",
         stripeCancelled,
       },
     };
-  }
-
-  try {
-    await withSpaceTransaction(
-      spaceDb,
-      { userId: principal.userId, role: "authenticated" },
-      (tx) => tx.execute(sql`select * from public.delete_space_account()`),
-    );
-  } catch (err) {
-    if (extractPgErrorCode(err) === "P0002") {
-      return { kind: "not_found", message: "Space not found" };
-    }
-    throw err;
-  }
-
-  return {
-    kind: "ok",
-    value: {
-      deleted: true,
-      spaceId: principal.spaceId,
-      userId: principal.userId,
-      deletionPath: "rpc",
-      stripeCancelled,
-    },
-  };
+  });
 }

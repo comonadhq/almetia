@@ -82,6 +82,7 @@ function sampleManifest(
         brainStatus: "evergreen",
         fetchStatus: "ready",
         readingProgress: 1,
+        lastReadAt: TS,
         wordCount: 500,
         aiSummary: null,
         metadata: {},

@@ -1,5 +1,12 @@
 import type { AppRouter } from "@almetia/api/trpc";
 import {
+  type BillingCheckoutResult,
+  BillingCheckoutResultSchema,
+  type BillingInterval,
+  type BillingPortalResult,
+  BillingPortalResultSchema,
+  type BillingStatus,
+  BillingStatusSchema,
   type BrainState,
   BrainStateSchema,
   CaptureEventDetailSchema,
@@ -49,10 +56,15 @@ import {
   type SpaceDeleteInput,
   type SpaceDeleteResult,
   SpaceDeleteResultSchema,
+  type SpaceSettings,
+  SpaceSettingsSchema,
+  type SpaceSettingsUpdateInput,
   SYNC_PUSH_OP_KINDS,
   type SyncPushOpInput,
   type TriageState,
   TriageStateSchema,
+  type WeeklyLoopMetrics,
+  WeeklyLoopMetricsSchema,
 } from "@almetia/schemas";
 import {
   createTRPCClient,
@@ -2140,5 +2152,65 @@ export function deleteOwnerSpace(
   return runTrpc(
     () => client.trpc.space.delete.mutate(input),
     SpaceDeleteResultSchema,
+  );
+}
+
+const SpaceSettingsResponseSchema = z.object({
+  settings: SpaceSettingsSchema,
+});
+
+export function fetchBillingStatus(
+  client: AlmetiaApiClient,
+): Promise<BillingStatus> {
+  return runTrpc(
+    () => client.trpc.billing.status.query({}),
+    BillingStatusSchema,
+  );
+}
+
+export function createBillingCheckoutSession(
+  client: AlmetiaApiClient,
+  input: {
+    readonly interval: BillingInterval;
+    readonly successUrl?: string;
+    readonly cancelUrl?: string;
+  },
+): Promise<BillingCheckoutResult> {
+  return runTrpc(
+    () => client.trpc.billing.createCheckoutSession.mutate(input),
+    BillingCheckoutResultSchema,
+  );
+}
+
+export function createBillingPortalSession(
+  client: AlmetiaApiClient,
+  input: { readonly returnUrl?: string } = {},
+): Promise<BillingPortalResult> {
+  return runTrpc(
+    () => client.trpc.billing.createPortalSession.mutate(input),
+    BillingPortalResultSchema,
+  );
+}
+
+export function fetchWeeklyLoopMetrics(
+  client: AlmetiaApiClient,
+  input: { readonly windowDays?: number } = {},
+): Promise<WeeklyLoopMetrics> {
+  return runTrpc(
+    () =>
+      client.trpc.metrics.weeklyLoop.query({
+        windowDays: input.windowDays ?? 7,
+      }),
+    WeeklyLoopMetricsSchema,
+  );
+}
+
+export function updateSpaceSettings(
+  client: AlmetiaApiClient,
+  input: SpaceSettingsUpdateInput,
+): Promise<{ readonly settings: SpaceSettings }> {
+  return runTrpc(
+    () => client.trpc.space.updateSettings.mutate(input),
+    SpaceSettingsResponseSchema,
   );
 }

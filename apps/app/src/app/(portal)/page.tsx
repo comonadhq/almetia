@@ -1,5 +1,6 @@
 "use client";
 
+import type { BillingStatus, WeeklyLoopMetrics } from "@almetia/schemas";
 import {
   Badge,
   Button,
@@ -22,14 +23,19 @@ import {
 } from "lucide-react";
 import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { OnboardingChecklist } from "@/components/onboarding/onboarding-checklist";
+import { LapsedSpaceBanner } from "@/components/settings/billing-card";
 import {
   createApiClient,
+  fetchBillingStatus,
   fetchDailyRecall,
+  fetchWeeklyLoopMetrics,
   type HighlightItem,
   listHighlights,
   listProjects,
   type ProjectSummary,
   type RecallCardItem,
+  updateSpaceSettings,
 } from "@/lib/api";
 import {
   formatCount,
@@ -421,11 +427,56 @@ export default function TodayPage() {
   const [projectsState, setProjectsState] = useState<
     SectionState<ProjectSummary>
   >({ kind: "loading" });
+  const [billingStatus, setBillingStatus] = useState<BillingStatus | null>(
+    null,
+  );
+  const [weeklyMetrics, setWeeklyMetrics] = useState<WeeklyLoopMetrics | null>(
+    null,
+  );
 
   const mountedRef = useRef(true);
   const recallSeqRef = useRef(0);
   const highlightsSeqRef = useRef(0);
   const projectsSeqRef = useRef(0);
+  const onboardingSeqRef = useRef(0);
+
+  const loadOnboarding = useCallback(async () => {
+    const seq = ++onboardingSeqRef.current;
+    const client = createApiClient();
+    const [billingRes, metricsRes] = await Promise.allSettled([
+      fetchBillingStatus(client),
+      fetchWeeklyLoopMetrics(client, { windowDays: 7 }),
+    ]);
+    if (mountedRef.current && seq === onboardingSeqRef.current) {
+      setBillingStatus(
+        billingRes.status === "fulfilled" ? billingRes.value : null,
+      );
+      setWeeklyMetrics(
+        metricsRes.status === "fulfilled" ? metricsRes.value : null,
+      );
+    }
+  }, []);
+
+  const handleDismissOnboarding = useCallback(async () => {
+    const client = createApiClient();
+    const res = await updateSpaceSettings(client, {
+      onboardingDismissed: true,
+    });
+    if (mountedRef.current) {
+      setWeeklyMetrics((prev) =>
+        prev === null
+          ? null
+          : {
+              ...prev,
+              onboarding: {
+                ...prev.onboarding,
+                dismissed: res.settings.onboardingDismissed,
+                dismissedAt: res.settings.onboardingDismissedAt,
+              },
+            },
+      );
+    }
+  }, []);
 
   const loadRecall = useCallback(async () => {
     const seq = ++recallSeqRef.current;
@@ -496,8 +547,13 @@ export default function TodayPage() {
   }, []);
 
   const refreshAll = useCallback(() => {
-    void Promise.allSettled([loadRecall(), loadHighlights(), loadProjects()]);
-  }, [loadHighlights, loadProjects, loadRecall]);
+    void Promise.allSettled([
+      loadOnboarding(),
+      loadRecall(),
+      loadHighlights(),
+      loadProjects(),
+    ]);
+  }, [loadHighlights, loadOnboarding, loadProjects, loadRecall]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -551,6 +607,19 @@ export default function TodayPage() {
           </Button>
         </div>
       </header>
+
+      {billingStatus?.entitlement === "lapsed" ? <LapsedSpaceBanner /> : null}
+
+      {billingStatus !== null &&
+      billingStatus.entitlement === "active" &&
+      weeklyMetrics !== null &&
+      !weeklyMetrics.onboarding.dismissed ? (
+        <OnboardingChecklist
+          billing={billingStatus}
+          metrics={weeklyMetrics}
+          onDismiss={handleDismissOnboarding}
+        />
+      ) : null}
 
       <DueRecallSection state={recallState} onRetry={() => void loadRecall()} />
 

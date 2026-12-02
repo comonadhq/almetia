@@ -909,7 +909,7 @@ export function classifyOutboxReply(
   if (status === 401 || status === 403) {
     return { kind: "auth_required", status, reason };
   }
-  if (status === 408 || status === 429 || status >= 500) {
+  if (status === 402 || status === 408 || status === 429 || status >= 500) {
     return { kind: "retry_backoff", status, reason };
   }
   if (status >= 400 && status < 500) {

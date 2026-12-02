@@ -196,14 +196,15 @@ describe("B17 export, restore, and interactive Space deletion", () => {
       insert into public.tags (id, space_id, name, slug, color)
       values (${tagId}, ${spaceAId}, 'Epistemology', 'epistemology', 'amber')
     `;
+    const doc1LastReadAt = new Date().toISOString();
     await spaceDb.client`
       insert into public.documents (
         id, space_id, source_id, kind, title, author, canonical_url, asin,
-        reading_status, brain_status, fetch_status, reading_progress, metadata
+        reading_status, brain_status, fetch_status, reading_progress, last_read_at, metadata
       )
       values
-        (${doc1Id}, ${spaceAId}, ${sourceId}, 'book', 'Seeing Like a State', 'James C. Scott', 'https://example.com/metis', 'B00METIS01', 'archived', 'evergreen', 'ready', 0.75, '{"importExternalIds":["rw:101"]}'::jsonb),
-        (${doc2Id}, ${spaceAId}, null, 'web', 'Outside Article', null, 'https://example.com/outside', null, 'inbox', 'none', 'ready', 0, '{}'::jsonb)
+        (${doc1Id}, ${spaceAId}, ${sourceId}, 'book', 'Seeing Like a State', 'James C. Scott', 'https://example.com/metis', 'B00METIS01', 'archived', 'evergreen', 'ready', 0.75, ${doc1LastReadAt}::timestamptz, '{"importExternalIds":["rw:101"]}'::jsonb),
+        (${doc2Id}, ${spaceAId}, null, 'web', 'Outside Article', null, 'https://example.com/outside', null, 'inbox', 'none', 'ready', 0, null, '{}'::jsonb)
     `;
     await spaceDb.client`
       insert into public.document_snapshots (
@@ -662,6 +663,12 @@ describe("B17 export, restore, and interactive Space deletion", () => {
     expect(restoredHlConverted?.convertedFromDocumentId).toBe(
       deletedOriginDocId,
     );
+
+    const [restoredDoc1] = await spaceDb.db
+      .select({ lastReadAt: documents.lastReadAt })
+      .from(documents)
+      .where(eq(documents.id, doc1Id));
+    expect(restoredDoc1?.lastReadAt?.toISOString()).toBe(doc1LastReadAt);
 
     const [restoredCard] = await spaceDb.db
       .select()

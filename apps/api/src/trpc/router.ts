@@ -36,6 +36,8 @@ import {
   withSpaceTxEffect,
 } from "@almetia/runtime";
 import {
+  BillingCheckoutInputSchema,
+  BillingPortalInputSchema,
   BrainStateSchema,
   CaptureDiscardInputSchema,
   type CaptureEventDetail,
@@ -76,17 +78,24 @@ import {
   RecordReviewEventsInputSchema,
   SaveUrlInputSchema,
   SpaceDeleteInputSchema,
+  SpaceSettingsUpdateInputSchema,
   StandaloneHighlightCreateInputSchema,
   StandaloneHighlightUpdateInputSchema,
   SYNC_PUSH_WRITE_SCOPES,
   SyncPushInputSchema,
   TriageStateSchema,
+  WeeklyLoopInputSchema,
 } from "@almetia/schemas";
 import { TRPCError } from "@trpc/server";
 import { and, desc, eq, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
 import { Cause, Effect, Exit, Option } from "effect";
 import { z } from "zod";
 import { ALL_SCOPES, principalHasScope, sha256Hex } from "../auth/jwks";
+import {
+  createCheckoutSession,
+  createPortalSession,
+  getSpaceBillingStatus,
+} from "../services/billing";
 import {
   askGhostreaderWithAi,
   createHighlightAndIndex,
@@ -126,6 +135,11 @@ import {
   deleteOwnerSpace,
   restoreSpaceExport,
 } from "../services/export";
+import {
+  getWeeklyLoopMetrics,
+  recordFirstExportOnboardingFlag,
+  updateSpaceSettings,
+} from "../services/metrics";
 import {
   CANONICAL_URL_DOCUMENT_FIELDS,
   type CanonicalUrlDocumentRow,
@@ -910,6 +924,7 @@ export const appRouter = createTRPCRouter({
           readOnly: true,
         },
         scope: "space:read",
+        lapsedAccess: "allow",
         inputSchema: EmptyInputSchema,
       })
       .input(EmptyInputSchema.optional())
@@ -972,6 +987,7 @@ export const appRouter = createTRPCRouter({
           readOnly: false,
         },
         scope: "space:write",
+        lapsedAccess: "block",
         inputSchema: EmptyInputSchema,
       })
       .input(EmptyInputSchema.optional())
@@ -1028,6 +1044,7 @@ export const appRouter = createTRPCRouter({
           readOnly: true,
         },
         scope: "space:write",
+        lapsedAccess: "allow",
         inputSchema: EmptyInputSchema,
       })
       .input(EmptyInputSchema.optional())
@@ -1054,6 +1071,7 @@ export const appRouter = createTRPCRouter({
           readOnly: false,
         },
         scope: "space:write",
+        lapsedAccess: "block",
         inputSchema: CreateApiTokenInputSchema,
       })
       .input(CreateApiTokenInputSchema)
@@ -1097,6 +1115,7 @@ export const appRouter = createTRPCRouter({
           readOnly: false,
         },
         scope: "space:write",
+        lapsedAccess: "allow",
         inputSchema: RevokeApiTokenInputSchema,
       })
       .input(RevokeApiTokenInputSchema)
@@ -1125,6 +1144,42 @@ export const appRouter = createTRPCRouter({
         };
       }),
 
+    updateSettings: scopedProcedure("space:write")
+      .meta({
+        rest: { method: "PATCH", path: "/space/settings" },
+        mcp: {
+          tool: "space_update_settings",
+          title: "Update Space settings",
+          description:
+            "Atomically merges whitelisted Space settings such as onboarding checklist dismissal, daily recall limit, or timezone.",
+          readOnly: false,
+        },
+        scope: "space:write",
+        lapsedAccess: "block",
+        inputSchema: SpaceSettingsUpdateInputSchema,
+      })
+      .input(SpaceSettingsUpdateInputSchema)
+      .mutation(async ({ ctx, input }) => {
+        const updated = await withSpaceTransaction(
+          ctx.spaceDb,
+          { userId: ctx.principal.userId, role: "authenticated" },
+          (tx) =>
+            updateSpaceSettings(
+              tx,
+              ctx.principal.spaceId,
+              input,
+              (ctx.nowMs ?? Date.now)(),
+            ),
+        );
+        if (updated === null) {
+          throw new TRPCError({
+            code: "NOT_FOUND",
+            message: "Space not found",
+          });
+        }
+        return { settings: updated };
+      }),
+
     delete: scopedProcedure("space:write")
       .use(({ ctx, next }) => {
         requireInteractiveSession(ctx.principal.kind);
@@ -1141,6 +1196,7 @@ export const appRouter = createTRPCRouter({
           destructive: true,
         },
         scope: "space:write",
+        lapsedAccess: "allow",
         inputSchema: SpaceDeleteInputSchema,
       })
       .input(SpaceDeleteInputSchema)
@@ -1195,6 +1251,7 @@ export const appRouter = createTRPCRouter({
           readOnly: false,
         },
         scope: "space:read",
+        lapsedAccess: "allow",
         inputSchema: ExportCreateInputSchema,
       })
       .input(ExportCreateInputSchema.default({}))
@@ -1207,6 +1264,11 @@ export const appRouter = createTRPCRouter({
         );
         switch (outcome.kind) {
           case "ok":
+            await recordFirstExportOnboardingFlag(
+              ctx.spaceDb.db,
+              ctx.principal.spaceId,
+              outcome.value.manifest.exportedAt,
+            );
             return outcome.value;
           case "not_found":
             throw new TRPCError({
@@ -1231,6 +1293,7 @@ export const appRouter = createTRPCRouter({
           readOnly: false,
         },
         scope: "space:write",
+        lapsedAccess: "block",
         inputSchema: ExportRestoreInputSchema,
       })
       .input(ExportRestoreInputSchema)
@@ -1261,6 +1324,197 @@ export const appRouter = createTRPCRouter({
       }),
   }),
 
+  billing: createTRPCRouter({
+    status: scopedProcedure("space:read")
+      .meta({
+        rest: { method: "GET", path: "/billing/status" },
+        mcp: {
+          tool: "billing_status",
+          title: "Get Space billing status",
+          description:
+            "Returns the active Space plan, trial window, Stripe subscription state, and upgrade options.",
+          readOnly: true,
+        },
+        scope: "space:read",
+        lapsedAccess: "allow",
+        inputSchema: EmptyInputSchema,
+      })
+      .input(EmptyInputSchema.optional())
+      .query(async ({ ctx }) => {
+        const status = await withSpaceTransaction(
+          ctx.spaceDb,
+          { userId: ctx.principal.userId, role: "authenticated" },
+          (tx) =>
+            getSpaceBillingStatus(
+              tx,
+              ctx.principal.spaceId,
+              (ctx.nowMs ?? Date.now)(),
+            ),
+        );
+        if (status === null) {
+          throw new TRPCError({
+            code: "NOT_FOUND",
+            message: "Space not found",
+          });
+        }
+        return status;
+      }),
+
+    createCheckoutSession: scopedProcedure("space:write")
+      .meta({
+        rest: { method: "POST", path: "/billing/checkout" },
+        mcp: {
+          tool: "billing_create_checkout_session",
+          title: "Create Stripe Checkout session",
+          description:
+            "Creates a monthly or annual Stripe Checkout session to upgrade a trial or lapsed Space.",
+          readOnly: false,
+        },
+        scope: "space:write",
+        lapsedAccess: "allow",
+        inputSchema: BillingCheckoutInputSchema,
+      })
+      .input(BillingCheckoutInputSchema)
+      .mutation(async ({ ctx, input }) => {
+        requireInteractiveSession(ctx.principal.kind);
+        const outcome = await createCheckoutSession(
+          ctx.spaceDb,
+          { userId: ctx.principal.userId, spaceId: ctx.principal.spaceId },
+          input,
+          ctx.billingDeps,
+        );
+        switch (outcome.kind) {
+          case "ok":
+            return outcome.value;
+          case "bad_request":
+            throw new TRPCError({
+              code: "BAD_REQUEST",
+              message: outcome.message,
+            });
+          case "not_found":
+            throw new TRPCError({
+              code: "NOT_FOUND",
+              message: outcome.message,
+            });
+          case "conflict":
+            throw new TRPCError({
+              code: "CONFLICT",
+              message: outcome.message,
+            });
+          case "unavailable":
+            throw new TRPCError({
+              code: "SERVICE_UNAVAILABLE",
+              message: outcome.message,
+            });
+          case "upstream_error":
+            throw new TRPCError({
+              code: "BAD_GATEWAY",
+              message: outcome.message,
+            });
+          default: {
+            const exhaustive: never = outcome;
+            return exhaustive;
+          }
+        }
+      }),
+
+    createPortalSession: scopedProcedure("space:write")
+      .meta({
+        rest: { method: "POST", path: "/billing/portal" },
+        mcp: {
+          tool: "billing_create_portal_session",
+          title: "Create Stripe Billing Portal session",
+          description:
+            "Creates a Stripe Billing Portal session for managing payment methods or canceling a subscription.",
+          readOnly: false,
+        },
+        scope: "space:write",
+        lapsedAccess: "allow",
+        inputSchema: BillingPortalInputSchema,
+      })
+      .input(BillingPortalInputSchema.default({}))
+      .mutation(async ({ ctx, input }) => {
+        requireInteractiveSession(ctx.principal.kind);
+        const outcome = await createPortalSession(
+          ctx.spaceDb,
+          { userId: ctx.principal.userId, spaceId: ctx.principal.spaceId },
+          input,
+          ctx.billingDeps,
+        );
+        switch (outcome.kind) {
+          case "ok":
+            return outcome.value;
+          case "bad_request":
+            throw new TRPCError({
+              code: "BAD_REQUEST",
+              message: outcome.message,
+            });
+          case "not_found":
+            throw new TRPCError({
+              code: "NOT_FOUND",
+              message: outcome.message,
+            });
+          case "conflict":
+            throw new TRPCError({
+              code: "CONFLICT",
+              message: outcome.message,
+            });
+          case "unavailable":
+            throw new TRPCError({
+              code: "SERVICE_UNAVAILABLE",
+              message: outcome.message,
+            });
+          case "upstream_error":
+            throw new TRPCError({
+              code: "BAD_GATEWAY",
+              message: outcome.message,
+            });
+          default: {
+            const exhaustive: never = outcome;
+            return exhaustive;
+          }
+        }
+      }),
+  }),
+
+  metrics: createTRPCRouter({
+    weeklyLoop: scopedProcedure("space:read")
+      .meta({
+        rest: { method: "GET", path: "/metrics/weekly-loop" },
+        mcp: {
+          tool: "metrics_weekly_loop",
+          title: "Get weekly reading loop metrics",
+          description:
+            "Derives D16 weekly reading, highlighting, and review counts plus onboarding status strictly from Space data.",
+          readOnly: true,
+        },
+        scope: "space:read",
+        lapsedAccess: "allow",
+        inputSchema: WeeklyLoopInputSchema,
+      })
+      .input(WeeklyLoopInputSchema.default({ windowDays: 7 }))
+      .query(async ({ ctx, input }) => {
+        const metrics = await withSpaceTransaction(
+          ctx.spaceDb,
+          { userId: ctx.principal.userId, role: "authenticated" },
+          (tx) =>
+            getWeeklyLoopMetrics(
+              tx,
+              ctx.principal.spaceId,
+              input,
+              (ctx.nowMs ?? Date.now)(),
+            ),
+        );
+        if (metrics === null) {
+          throw new TRPCError({
+            code: "NOT_FOUND",
+            message: "Space not found",
+          });
+        }
+        return metrics;
+      }),
+  }),
+
   documents: createTRPCRouter({
     list: scopedProcedure("documents:read")
       .meta({
@@ -1273,6 +1527,7 @@ export const appRouter = createTRPCRouter({
           readOnly: true,
         },
         scope: "documents:read",
+        lapsedAccess: "allow",
         inputSchema: ListDocumentsInputSchema,
       })
       .input(ListDocumentsInputSchema.default({ limit: 25 }))
@@ -1347,6 +1602,7 @@ export const appRouter = createTRPCRouter({
           readOnly: true,
         },
         scope: "documents:read",
+        lapsedAccess: "allow",
         inputSchema: GetDocumentInputSchema,
       })
       .input(GetDocumentInputSchema)
@@ -1555,6 +1811,7 @@ export const appRouter = createTRPCRouter({
           readOnly: false,
         },
         scope: "documents:write",
+        lapsedAccess: "block",
         inputSchema: SaveUrlInputSchema,
       })
       .input(SaveUrlInputSchema)
@@ -2020,6 +2277,7 @@ export const appRouter = createTRPCRouter({
           readOnly: false,
         },
         scope: "documents:write",
+        lapsedAccess: "block",
         inputSchema: RetryCacheInputSchema,
       })
       .input(RetryCacheInputSchema)
@@ -2182,6 +2440,7 @@ export const appRouter = createTRPCRouter({
           readOnly: false,
         },
         scope: "documents:write",
+        lapsedAccess: "block",
         inputSchema: TriageDocumentInputSchema,
       })
       .input(TriageDocumentInputSchema)
@@ -2260,6 +2519,7 @@ export const appRouter = createTRPCRouter({
           readOnly: false,
         },
         scope: "documents:write",
+        lapsedAccess: "block",
         inputSchema: DocumentProgressUpdateInputSchema,
       })
       .input(DocumentProgressUpdateInputSchema)
@@ -2272,7 +2532,12 @@ export const appRouter = createTRPCRouter({
               Effect.promise(async () => {
                 const updatedRows = await tx
                   .update(documents)
-                  .set({ readingProgress: input.readingProgress })
+                  .set({
+                    readingProgress: input.readingProgress,
+                    ...(input.readingProgress > 0
+                      ? { lastReadAt: new Date() }
+                      : {}),
+                  })
                   .where(
                     and(
                       eq(documents.spaceId, ctx.principal.spaceId),
@@ -2328,6 +2593,7 @@ export const appRouter = createTRPCRouter({
           readOnly: false,
         },
         scope: "documents:write",
+        lapsedAccess: "block",
         inputSchema: DeleteDocumentInputSchema,
       })
       .input(DeleteDocumentInputSchema)
@@ -2375,6 +2641,7 @@ export const appRouter = createTRPCRouter({
           readOnly: false,
         },
         scope: "documents:write",
+        lapsedAccess: "block",
         inputSchema: ImportReadwiseInputSchema,
       })
       .input(ImportReadwiseInputSchema)
@@ -2466,6 +2733,7 @@ export const appRouter = createTRPCRouter({
           readOnly: false,
         },
         scope: "documents:write",
+        lapsedAccess: "block",
         inputSchema: ImportKindleClippingsInputSchema,
       })
       .input(ImportKindleClippingsInputSchema)
@@ -2524,6 +2792,7 @@ export const appRouter = createTRPCRouter({
           readOnly: false,
         },
         scope: "documents:write",
+        lapsedAccess: "block",
         inputSchema: ImportKindleCloudHtmlInputSchema,
       })
       .input(ImportKindleCloudHtmlInputSchema)
@@ -2610,6 +2879,7 @@ export const appRouter = createTRPCRouter({
           readOnly: false,
         },
         scope: "documents:write",
+        lapsedAccess: "block",
         inputSchema: ImportAppleBooksInputSchema,
       })
       .input(ImportAppleBooksInputSchema)
@@ -2688,6 +2958,7 @@ export const appRouter = createTRPCRouter({
           readOnly: false,
         },
         scope: "documents:write",
+        lapsedAccess: "block",
         inputSchema: ImportKoboInputSchema,
       })
       .input(ImportKoboInputSchema)
@@ -2762,6 +3033,7 @@ export const appRouter = createTRPCRouter({
           readOnly: false,
         },
         scope: "documents:write",
+        lapsedAccess: "block",
         inputSchema: ImportNewsletterInputSchema,
       })
       .input(ImportNewsletterInputSchema)
@@ -2886,6 +3158,7 @@ export const appRouter = createTRPCRouter({
           readOnly: false,
         },
         scope: "highlights:write",
+        lapsedAccess: "block",
         inputSchema: CreateHighlightInputSchema,
       })
       .input(CreateHighlightInputSchema)
@@ -3044,6 +3317,7 @@ export const appRouter = createTRPCRouter({
           readOnly: false,
         },
         scope: "highlights:write",
+        lapsedAccess: "block",
         inputSchema: StandaloneHighlightDoorInputSchema,
       })
       .input(StandaloneHighlightDoorInputSchema)
@@ -3182,6 +3456,7 @@ export const appRouter = createTRPCRouter({
           readOnly: false,
         },
         scope: "highlights:write",
+        lapsedAccess: "block",
         inputSchema: StandaloneHighlightUpdateInputSchema,
       })
       .input(StandaloneHighlightUpdateInputSchema)
@@ -3217,6 +3492,7 @@ export const appRouter = createTRPCRouter({
           readOnly: false,
         },
         scope: "highlights:write",
+        lapsedAccess: "block",
         inputSchema: HighlightUpdateInputSchema,
       })
       .input(HighlightUpdateInputSchema)
@@ -3252,6 +3528,7 @@ export const appRouter = createTRPCRouter({
           readOnly: false,
         },
         scope: "highlights:write",
+        lapsedAccess: "block",
         inputSchema: HighlightDeleteInputSchema,
       })
       .input(HighlightDeleteInputSchema)
@@ -3293,6 +3570,7 @@ export const appRouter = createTRPCRouter({
           readOnly: true,
         },
         scope: "highlights:read",
+        lapsedAccess: "allow",
         inputSchema: ListHighlightsInputSchema,
       })
       .input(ListHighlightsInputSchema.default({ limit: 50 }))
@@ -3395,6 +3673,7 @@ export const appRouter = createTRPCRouter({
           readOnly: false,
         },
         scope: "brain:write",
+        lapsedAccess: "block",
         inputSchema: UpsertNoteInputSchema,
       })
       .input(UpsertNoteInputSchema)
@@ -3551,6 +3830,7 @@ export const appRouter = createTRPCRouter({
           readOnly: true,
         },
         scope: "brain:read",
+        lapsedAccess: "allow",
         inputSchema: NoteListInputSchema,
       })
       .input(NoteListInputSchema.default({ limit: 50 }))
@@ -3589,6 +3869,7 @@ export const appRouter = createTRPCRouter({
           readOnly: true,
         },
         scope: "brain:read",
+        lapsedAccess: "allow",
         inputSchema: NoteGetInputSchema,
       })
       .input(NoteGetInputSchema)
@@ -3624,6 +3905,7 @@ export const appRouter = createTRPCRouter({
           readOnly: false,
         },
         scope: "brain:write",
+        lapsedAccess: "block",
         inputSchema: NoteCreateInputSchema,
       })
       .input(NoteCreateInputSchema)
@@ -3659,6 +3941,7 @@ export const appRouter = createTRPCRouter({
           readOnly: false,
         },
         scope: "brain:write",
+        lapsedAccess: "block",
         inputSchema: NoteUpdateInputSchema,
       })
       .input(NoteUpdateInputSchema)
@@ -3694,6 +3977,7 @@ export const appRouter = createTRPCRouter({
           readOnly: false,
         },
         scope: "brain:write",
+        lapsedAccess: "block",
         inputSchema: NoteDeleteInputSchema,
       })
       .input(NoteDeleteInputSchema)
@@ -3729,6 +4013,7 @@ export const appRouter = createTRPCRouter({
           readOnly: true,
         },
         scope: "brain:read",
+        lapsedAccess: "allow",
         inputSchema: NoteBacklinksInputSchema,
       })
       .input(NoteBacklinksInputSchema)
@@ -3766,6 +4051,7 @@ export const appRouter = createTRPCRouter({
           readOnly: true,
         },
         scope: "recall:read",
+        lapsedAccess: "allow",
         inputSchema: DailyRecallInputSchema,
       })
       .input(DailyRecallInputSchema.default({ limit: 15 }))
@@ -3801,6 +4087,7 @@ export const appRouter = createTRPCRouter({
           readOnly: false,
         },
         scope: "recall:write",
+        lapsedAccess: "block",
         inputSchema: CreateRecallCardInputSchema,
       })
       .input(CreateRecallCardInputSchema)
@@ -3836,6 +4123,7 @@ export const appRouter = createTRPCRouter({
           readOnly: false,
         },
         scope: "recall:write",
+        lapsedAccess: "block",
         inputSchema: RecallReviewInputSchema,
       })
       .input(RecallReviewInputSchema)
@@ -3893,6 +4181,7 @@ export const appRouter = createTRPCRouter({
           readOnly: false,
         },
         scope: "recall:write",
+        lapsedAccess: "block",
         inputSchema: UpgradeActiveCardInputSchema,
       })
       .input(UpgradeActiveCardInputSchema)
@@ -3936,6 +4225,7 @@ export const appRouter = createTRPCRouter({
           readOnly: false,
         },
         scope: "recall:write",
+        lapsedAccess: "block",
         inputSchema: LearningSetEnrolmentInputSchema,
       })
       .input(LearningSetEnrolmentInputSchema)
@@ -3971,6 +4261,7 @@ export const appRouter = createTRPCRouter({
           readOnly: true,
         },
         scope: "recall:read",
+        lapsedAccess: "allow",
         inputSchema: LearningListEnrolmentsInputSchema,
       })
       .input(LearningListEnrolmentsInputSchema.default({ limit: 100 }))
@@ -4015,6 +4306,7 @@ export const appRouter = createTRPCRouter({
           readOnly: false,
         },
         scope: "recall:write",
+        lapsedAccess: "block",
         inputSchema: LearningBulkPauseProjectInputSchema,
       })
       .input(LearningBulkPauseProjectInputSchema)
@@ -4058,6 +4350,7 @@ export const appRouter = createTRPCRouter({
           readOnly: true,
         },
         scope: "recall:read",
+        lapsedAccess: "allow",
         inputSchema: DailyReviewQueryInputSchema,
       })
       .input(
@@ -4108,6 +4401,7 @@ export const appRouter = createTRPCRouter({
           readOnly: false,
         },
         scope: "recall:write",
+        lapsedAccess: "block",
         inputSchema: RecordReviewEventsInputSchema,
       })
       .input(RecordReviewEventsInputSchema)
@@ -4145,6 +4439,7 @@ export const appRouter = createTRPCRouter({
           readOnly: true,
         },
         scope: "brain:read",
+        lapsedAccess: "allow",
         inputSchema: BrainSearchInputSchema,
       })
       .input(BrainSearchInputSchema)
@@ -4194,6 +4489,7 @@ export const appRouter = createTRPCRouter({
           readOnly: true,
         },
         scope: "brain:read",
+        lapsedAccess: "allow",
         inputSchema: RelatedHighlightsInputSchema,
       })
       .input(RelatedHighlightsInputSchema)
@@ -4309,6 +4605,7 @@ export const appRouter = createTRPCRouter({
           readOnly: false,
         },
         scope: "brain:read",
+        lapsedAccess: "block",
         inputSchema: GhostreaderInputSchema,
       })
       .input(GhostreaderInputSchema)
@@ -4443,6 +4740,7 @@ export const appRouter = createTRPCRouter({
           readOnly: true,
         },
         scope: "projects:read",
+        lapsedAccess: "allow",
         inputSchema: ListProjectsInputSchema,
       })
       .input(ListProjectsInputSchema.default({ limit: 50 }))
@@ -4481,6 +4779,7 @@ export const appRouter = createTRPCRouter({
           readOnly: true,
         },
         scope: "projects:read",
+        lapsedAccess: "allow",
         inputSchema: ProjectIdInputSchema,
       })
       .input(ProjectIdInputSchema)
@@ -4515,6 +4814,7 @@ export const appRouter = createTRPCRouter({
           readOnly: false,
         },
         scope: "projects:write",
+        lapsedAccess: "block",
         inputSchema: ProjectCreateInputSchema,
       })
       .input(ProjectCreateInputSchema)
@@ -4550,6 +4850,7 @@ export const appRouter = createTRPCRouter({
           readOnly: false,
         },
         scope: "projects:write",
+        lapsedAccess: "block",
         inputSchema: ProjectUpdateInputSchema,
       })
       .input(ProjectUpdateInputSchema)
@@ -4585,6 +4886,7 @@ export const appRouter = createTRPCRouter({
           readOnly: false,
         },
         scope: "projects:write",
+        lapsedAccess: "block",
         inputSchema: ProjectSetLearningPausedInputSchema,
       })
       .input(ProjectSetLearningPausedInputSchema)
@@ -4620,6 +4922,7 @@ export const appRouter = createTRPCRouter({
           readOnly: false,
         },
         scope: "projects:write",
+        lapsedAccess: "block",
         inputSchema: ProjectIdInputSchema,
       })
       .input(ProjectIdInputSchema)
@@ -4655,6 +4958,7 @@ export const appRouter = createTRPCRouter({
           readOnly: false,
         },
         scope: "projects:write",
+        lapsedAccess: "block",
         inputSchema: ProjectItemsChangeInputSchema,
       })
       .input(ProjectItemsChangeInputSchema)
@@ -4690,6 +4994,7 @@ export const appRouter = createTRPCRouter({
           readOnly: false,
         },
         scope: "projects:write",
+        lapsedAccess: "block",
         inputSchema: ProjectItemsChangeInputSchema,
       })
       .input(ProjectItemsChangeInputSchema)
@@ -4727,6 +5032,7 @@ export const appRouter = createTRPCRouter({
           readOnly: false,
         },
         scope: { anyOf: ["capture:write", "documents:write"] },
+        lapsedAccess: "block",
         inputSchema: CaptureUploadCreateInputSchema,
       })
       .input(CaptureUploadCreateInputSchema)
@@ -4770,6 +5076,7 @@ export const appRouter = createTRPCRouter({
           readOnly: true,
         },
         scope: "capture:read",
+        lapsedAccess: "allow",
         inputSchema: CaptureListInputSchema,
       })
       .input(CaptureListInputSchema.default({ limit: 50 }))
@@ -4800,6 +5107,7 @@ export const appRouter = createTRPCRouter({
           readOnly: true,
         },
         scope: "capture:read",
+        lapsedAccess: "allow",
         inputSchema: CaptureIdInputSchema,
       })
       .input(CaptureIdInputSchema)
@@ -4837,6 +5145,7 @@ export const appRouter = createTRPCRouter({
           readOnly: false,
         },
         scope: "capture:write",
+        lapsedAccess: "block",
         inputSchema: CaptureRetryInputSchema,
       })
       .input(CaptureRetryInputSchema)
@@ -4881,6 +5190,7 @@ export const appRouter = createTRPCRouter({
           readOnly: false,
         },
         scope: "capture:write",
+        lapsedAccess: "block",
         inputSchema: CaptureDiscardInputSchema,
       })
       .input(CaptureDiscardInputSchema)
@@ -4931,6 +5241,7 @@ export const appRouter = createTRPCRouter({
           readOnly: true,
         },
         scope: "space:read",
+        lapsedAccess: "allow",
         inputSchema: SyncPullInputSchema,
       })
       .input(SyncPullInputSchema.default({ sinceSeq: 0, limit: 100 }))
@@ -4972,6 +5283,7 @@ export const appRouter = createTRPCRouter({
           readOnly: false,
         },
         scope: { anyOf: SYNC_PUSH_WRITE_SCOPES },
+        lapsedAccess: "block",
         inputSchema: SyncPushInputSchema,
       })
       .input(SyncPushInputSchema)

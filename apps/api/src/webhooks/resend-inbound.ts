@@ -6,6 +6,11 @@ import {
 } from "@almetia/connectors";
 import type { SpaceDb } from "@almetia/db";
 import { logError } from "@almetia/logger";
+import {
+  isSpaceEntitled,
+  type SpacePlan,
+  SpacePlanSchema,
+} from "@almetia/schemas";
 import { Hono } from "hono";
 import { z } from "zod";
 import {
@@ -79,6 +84,13 @@ export interface InboundWebhookOptions {
 interface SpaceOwnerRow {
   readonly id: string;
   readonly owner_id: string;
+  readonly plan: SpacePlan;
+  readonly trial_ends_at: Date | null;
+}
+
+function toNullableDate(value: Date | string | null): Date | null {
+  if (value === null) return null;
+  return value instanceof Date ? value : new Date(value);
 }
 
 export function verifyWebhookHmac(
@@ -186,10 +198,27 @@ async function lookupSpaceBySlug(
   spaceDb: SpaceDb,
   inboxSlug: string,
 ): Promise<SpaceOwnerRow | null> {
-  const spaceRows = await spaceDb.client<SpaceOwnerRow[]>`
-    select id, owner_id from public.spaces where inbox_slug = ${inboxSlug} limit 1
+  const spaceRows = await spaceDb.client<
+    {
+      id: string;
+      owner_id: string;
+      plan: string;
+      trial_ends_at: Date | string | null;
+    }[]
+  >`
+    select id, owner_id, plan, trial_ends_at
+    from public.spaces
+    where inbox_slug = ${inboxSlug}
+    limit 1
   `;
-  return spaceRows[0] ?? null;
+  const row = spaceRows[0];
+  if (row === undefined) return null;
+  return {
+    id: row.id,
+    owner_id: row.owner_id,
+    plan: SpacePlanSchema.parse(row.plan),
+    trial_ends_at: toNullableDate(row.trial_ends_at),
+  };
 }
 
 export function createInboundWebhookApp(
@@ -309,6 +338,22 @@ export function createInboundWebhookApp(
           return c.json(
             { error: "not_found", message: "Inbox not found" },
             404,
+          );
+        }
+        if (
+          !isSpaceEntitled(
+            { plan: targetSpace.plan, trialEndsAt: targetSpace.trial_ends_at },
+            (options.nowMs ?? Date.now)(),
+          )
+        ) {
+          return c.json(
+            {
+              ok: true,
+              received: true,
+              ignored: true,
+              reason: "space_lapsed",
+            },
+            200,
           );
         }
         const actor = {
@@ -505,6 +550,22 @@ export function createInboundWebhookApp(
     }
     if (targetSpace === null) {
       return c.json({ error: "not_found", message: "Inbox not found" }, 404);
+    }
+    if (
+      !isSpaceEntitled(
+        { plan: targetSpace.plan, trialEndsAt: targetSpace.trial_ends_at },
+        (options.nowMs ?? Date.now)(),
+      )
+    ) {
+      return c.json(
+        {
+          ok: true,
+          received: true,
+          ignored: true,
+          reason: "space_lapsed",
+        },
+        200,
+      );
     }
 
     const spaceId = targetSpace.id;

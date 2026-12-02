@@ -6,18 +6,21 @@ import type { PrincipalResolver } from "../auth/jwks";
 import type { SpaceDb } from "@almetia/db";
 import type { JobTransport } from "@almetia/jobs";
 import { currentRequestContext, logError } from "@almetia/logger";
+import type { BillingDeps } from "../services/billing";
 import type { SpaceDeleteDeps } from "../services/export";
 import { createCallerFactory, extractTargetConflict } from "../trpc/init";
 import type { AppRouter } from "../trpc/router";
 
 function httpStatusForTrpc(
   code: TRPCError["code"],
-): 400 | 401 | 403 | 404 | 409 | 429 | 500 | 502 | 503 {
+): 400 | 401 | 402 | 403 | 404 | 409 | 429 | 500 | 502 | 503 {
   switch (code) {
     case "BAD_REQUEST":
       return 400;
     case "UNAUTHORIZED":
       return 401;
+    case "PAYMENT_REQUIRED":
+      return 402;
     case "FORBIDDEN":
       return 403;
     case "NOT_FOUND":
@@ -49,10 +52,12 @@ export function buildOpenApiDocument(
       summary: door.mcp.title,
       description: door.mcp.description,
       "x-almetia-scope": door.scope,
+      "x-almetia-lapsed-access": door.lapsedAccess,
       responses: {
         "200": { description: "Success" },
         "400": { description: "Validation error" },
         "401": { description: "Unauthorized" },
+        "402": { description: "Payment required (lapsed trial or plan)" },
         "403": { description: "Forbidden" },
         "429": { description: "Rate limited" },
         "500": { description: "Internal server error" },
@@ -93,6 +98,7 @@ export function createRestApp(
   jobTransport: JobTransport,
   resolver: PrincipalResolver,
   spaceDeleteDeps?: SpaceDeleteDeps,
+  billingDeps?: BillingDeps,
 ): Hono {
   const restApp = new Hono();
   const createCaller = createCallerFactory(router);
@@ -188,6 +194,8 @@ export function createRestApp(
         principal: auth.principal,
         correlationId,
         spaceDeleteDeps,
+        billingDeps,
+        nowMs: billingDeps?.nowMs,
       });
       const fn = resolveDoorCaller(caller, door.path);
       if (fn === null) {

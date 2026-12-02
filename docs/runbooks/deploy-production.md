@@ -53,16 +53,31 @@ Switch `fly` CLI to the Comonad Fly account (`fly auth login`) or export `FLY_AP
 fly apps create almetia-api --org <COMONAD_FLY_ORG>
 fly secrets set -a almetia-api \
   DATABASE_URL="<POOLED_DATABASE_URL>" \
+  SUPABASE_URL="https://aagjyhdhupzruadpoaaq.supabase.co" \
+  SUPABASE_SERVICE_ROLE_KEY="<SUPABASE_SERVICE_ROLE_KEY>" \
   SUPABASE_JWKS_URL="https://aagjyhdhupzruadpoaaq.supabase.co/auth/v1/.well-known/jwks.json" \
+  ALMETIA_APP_URL="https://app.almetia.com" \
   AI_GATEWAY_API_KEY="<AI_GATEWAY_API_KEY>" \
   TRIGGER_SECRET_KEY="<TRIGGER_SECRET_KEY>" \
   RESEND_API_KEY="<RESEND_API_KEY>" \
-  RESEND_WEBHOOK_SECRET="<RESEND_WEBHOOK_SECRET>"
+  RESEND_WEBHOOK_SECRET="<RESEND_WEBHOOK_SECRET>" \
+  STRIPE_SECRET_KEY="<STRIPE_SECRET_KEY>" \
+  STRIPE_WEBHOOK_SECRET="<STRIPE_WEBHOOK_SECRET>" \
+  STRIPE_PRICE_ID_MONTHLY="<STRIPE_PRICE_ID_MONTHLY>" \
+  STRIPE_PRICE_ID_ANNUAL="<STRIPE_PRICE_ID_ANNUAL>"
 fly deploy --config apps/api/fly.toml .
 fly certs add api.almetia.com -a almetia-api
 ```
 
+Stripe webhook endpoint (configure in the Stripe Dashboard under Developers -> Webhooks):
+
+- Endpoint URL: `https://api.almetia.com/webhooks/stripe`
+- Events: `checkout.session.completed`, `customer.subscription.created`, `customer.subscription.updated`, `customer.subscription.deleted`, `invoice.payment_failed`, `invoice.paid`
+- Prices: create two recurring USD prices ($10/month and $96/year) and store their IDs in `STRIPE_PRICE_ID_MONTHLY` and `STRIPE_PRICE_ID_ANNUAL`.
+
 Verify health: `curl -fsS https://api.almetia.com/health`.
+
+See [docs/runbooks/backups.md](./backups.md) for Supabase Pro PITR and logical `pg_dump`/`pg_restore` backup verification.
 
 ## 4. Vercel (`apps/app` and `apps/web`, Comonad Team)
 

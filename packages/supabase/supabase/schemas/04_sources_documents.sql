@@ -62,6 +62,7 @@ create table public.documents (
   fetch_error text,
   fetch_attempts integer not null default 0,
   reading_progress real not null default 0,
+  last_read_at timestamptz,
   word_count integer,
   ai_summary text,
   metadata jsonb not null default '{}',
@@ -97,6 +98,9 @@ create unique index documents_space_asin_uidx
 create index documents_space_external_id_idx
   on public.documents (space_id, external_id, source_id)
   where external_id is not null;
+create index documents_space_last_read_idx
+  on public.documents (space_id, last_read_at desc)
+  where last_read_at is not null and deleted_at is null;
 
 alter table public.documents enable row level security;
 alter table public.documents force row level security;

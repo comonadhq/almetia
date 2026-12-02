@@ -19,12 +19,14 @@ import { createMcpApp } from "./mcp/server";
 import { createOAuthApps } from "./oauth/router";
 import { createInMemoryRateLimiter, type RateLimitOptions } from "./rate-limit";
 import { createRestApp } from "./rest/router";
+import { type BillingDeps, cancelStripePlan } from "./services/billing";
 import type { SpaceDeleteDeps } from "./services/export";
 import { appRouter, type AppRouter } from "./trpc/router";
 import {
   createInboundWebhookApp,
   type FetchReceivedEmailFn,
 } from "./webhooks/resend-inbound";
+import { createStripeWebhookApp } from "./webhooks/stripe";
 
 export interface CreateApiAppOptions {
   readonly spaceDb: SpaceDb;
@@ -38,6 +40,7 @@ export interface CreateApiAppOptions {
   readonly resendApiKey?: string;
   readonly fetchReceivedEmail?: FetchReceivedEmailFn;
   readonly spaceDelete?: SpaceDeleteDeps;
+  readonly billing?: BillingDeps;
 }
 
 function viaForPath(pathname: string): DoorVia | null {
@@ -92,17 +95,32 @@ export function createApiApp(options: CreateApiAppOptions): Hono {
 
   app.get("/health", (c) => c.json({ service: "almetia-api", status: "ok" }));
 
+  const effectiveSpaceDeleteDeps: SpaceDeleteDeps = {
+    ...options.spaceDelete,
+    cancelStripeSubscription:
+      options.spaceDelete?.cancelStripeSubscription ??
+      ((input) => cancelStripePlan(options.spaceDb, input, options.billing)),
+  };
+
   const webhookApp = createInboundWebhookApp(options.spaceDb, {
     webhookSecret: options.resendWebhookSecret,
     resendApiKey: options.resendApiKey,
     fetchReceivedEmail: options.fetchReceivedEmail,
+    nowMs: options.billing?.nowMs,
   });
+  const stripeWebhookApp = createStripeWebhookApp(options.spaceDb, {
+    webhookSecret: options.billing?.webhookSecret,
+    nowMs: options.billing?.nowMs,
+    billing: options.billing,
+  });
+  webhookApp.route("/", stripeWebhookApp);
   app.route("/webhooks", webhookApp);
 
   const { wellKnownApp, oauthApp } = createOAuthApps(
     options.spaceDb,
     resolver,
     issuerBaseUrl,
+    options.billing?.nowMs,
   );
   app.route("/.well-known", wellKnownApp);
   app.route("/oauth", oauthApp);
@@ -112,7 +130,8 @@ export function createApiApp(options: CreateApiAppOptions): Hono {
     options.spaceDb,
     jobTransport,
     resolver,
-    options.spaceDelete,
+    effectiveSpaceDeleteDeps,
+    options.billing,
   );
   app.route("/v1", restApp);
 
@@ -121,7 +140,8 @@ export function createApiApp(options: CreateApiAppOptions): Hono {
     options.spaceDb,
     jobTransport,
     resolver,
-    options.spaceDelete,
+    effectiveSpaceDeleteDeps,
+    options.billing,
   );
   app.route("/mcp", mcpApp);
 
@@ -144,7 +164,9 @@ export function createApiApp(options: CreateApiAppOptions): Hono {
               authFailureMessage: auth.failure.message,
             }),
         correlationId,
-        spaceDeleteDeps: options.spaceDelete,
+        spaceDeleteDeps: effectiveSpaceDeleteDeps,
+        billingDeps: options.billing,
+        nowMs: options.billing?.nowMs,
       }),
       onError: ({ error, path }) => {
         if (error.code === "INTERNAL_SERVER_ERROR") {

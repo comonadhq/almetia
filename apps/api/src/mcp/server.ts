@@ -12,6 +12,7 @@ import {
   type PrincipalResolver,
   principalSatisfiesDoorScope,
 } from "../auth/jwks";
+import type { BillingDeps } from "../services/billing";
 import type { SpaceDeleteDeps } from "../services/export";
 import { createCallerFactory, extractTargetConflict } from "../trpc/init";
 import type { AppRouter } from "../trpc/router";
@@ -22,6 +23,7 @@ export function createMcpApp(
   jobTransport: JobTransport,
   resolver: PrincipalResolver,
   spaceDeleteDeps?: SpaceDeleteDeps,
+  billingDeps?: BillingDeps,
 ): Hono {
   const mcpApp = new Hono();
   const createCaller = createCallerFactory(router);
@@ -59,6 +61,8 @@ export function createMcpApp(
       principal: auth.principal,
       correlationId,
       spaceDeleteDeps,
+      billingDeps,
+      nowMs: billingDeps?.nowMs,
     });
 
     for (const door of exposed) {
@@ -104,6 +108,21 @@ export function createMcpApp(
             if (err instanceof TRPCError) {
               if (err.code === "BAD_REQUEST") {
                 throw new McpError(ErrorCode.InvalidParams, err.message);
+              }
+              if (err.code === "PAYMENT_REQUIRED") {
+                return {
+                  content: [
+                    {
+                      type: "text" as const,
+                      text: JSON.stringify({
+                        error: "payment_required",
+                        status: 402,
+                        message: err.message,
+                      }),
+                    },
+                  ],
+                  isError: true,
+                };
               }
               if (
                 err.code === "FORBIDDEN" ||
