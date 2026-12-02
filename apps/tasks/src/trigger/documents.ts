@@ -99,6 +99,7 @@ export interface CacheDocumentPayload {
 export interface CacheDocumentDeps {
   readonly spaceDb: SpaceDb;
   readonly webFetchLayer?: Layer.Layer<WebFetchService>;
+  readonly aiLayer?: Layer.Layer<AiService>;
 }
 
 async function syncLinkedCaptureEvents(
@@ -520,6 +521,7 @@ export async function executeCacheDocumentUrl(
   const extractedChunks = chunkMarkdown(extracted.markdown);
   const chunkEmbeddings = await embedTextsWithFallback(
     extractedChunks.map((chunk) => chunk.content),
+    { aiLayer: deps.aiLayer },
   );
 
   const settledReady = await withSpaceTransaction<{
@@ -591,22 +593,28 @@ export async function executeCacheDocumentUrl(
         ),
       );
     if (extractedChunks.length > 0) {
-      await tx.insert(chunks).values(
-        extractedChunks.map((chunk, index) => {
-          const vector = chunkEmbeddings[index];
-          return {
-            spaceId: payload.spaceId,
-            documentId: payload.documentId,
-            chunkIndex: chunk.chunkIndex,
-            content: chunk.content,
-            anchor: { ...chunk.anchor },
-            embedding:
-              vector !== undefined && vector.length === 1536
-                ? [...vector]
-                : null,
-          };
-        }),
-      );
+      const rowsToInsert = extractedChunks.map((chunk, index) => {
+        const vector = chunkEmbeddings[index];
+        return {
+          spaceId: payload.spaceId,
+          documentId: payload.documentId,
+          chunkIndex: chunk.chunkIndex,
+          content: chunk.content,
+          anchor: { ...chunk.anchor },
+          embedding:
+            vector !== undefined && vector.length === 1536 ? [...vector] : null,
+        };
+      });
+      const CHUNK_INSERT_BATCH_SIZE = 200;
+      for (
+        let start = 0;
+        start < rowsToInsert.length;
+        start += CHUNK_INSERT_BATCH_SIZE
+      ) {
+        await tx
+          .insert(chunks)
+          .values(rowsToInsert.slice(start, start + CHUNK_INSERT_BATCH_SIZE));
+      }
     }
 
     await syncLinkedCaptureEvents(tx, payload.spaceId, payload.documentId, {
