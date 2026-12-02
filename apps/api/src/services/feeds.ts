@@ -11,6 +11,7 @@ import {
   withSpaceTransaction,
 } from "@almetia/db";
 import {
+  acknowledgeFeedCacheDispatches,
   FEED_ACCEPT_HEADER,
   FetchFailed,
   type FeedFetcherFn,
@@ -81,27 +82,41 @@ function sourceRowToSummary(row: {
 }
 
 async function dispatchDocumentCacheJobs(
+  spaceDb: SpaceDb,
   jobTransport: JobTransport,
-  spaceId: string,
-  documentIds: readonly string[],
+  input: {
+    readonly spaceId: string;
+    readonly ownerId: string;
+    readonly sourceId: string;
+    readonly documentIds: readonly string[];
+  },
 ): Promise<number> {
-  let dispatched = 0;
-  for (const documentId of documentIds) {
+  const succeededIds: string[] = [];
+  for (const documentId of input.documentIds) {
     const dispatchedRes = await dispatchJobResult(
       jobTransport,
       "document.cache_url",
-      { spaceId, documentId },
+      { spaceId: input.spaceId, documentId },
     );
     if (dispatchedRes.ok) {
-      dispatched += 1;
+      succeededIds.push(documentId);
     } else {
       logError("feeds.dispatch_cache_url_failed", {
-        spaceId,
+        spaceId: input.spaceId,
+        sourceId: input.sourceId,
         documentId,
       });
     }
   }
-  return dispatched;
+  if (succeededIds.length > 0) {
+    await acknowledgeFeedCacheDispatches(spaceDb, {
+      spaceId: input.spaceId,
+      ownerId: input.ownerId,
+      sourceId: input.sourceId,
+      dispatchedDocumentIds: succeededIds,
+    });
+  }
+  return succeededIds.length;
 }
 
 export async function listFeeds(
@@ -432,11 +447,12 @@ export async function subscribeFeed(
 
   const cacheJobsDispatched =
     pollCore.kind === "ok"
-      ? await dispatchDocumentCacheJobs(
-          jobTransport,
-          principal.spaceId,
-          pollCore.documentIdsToCache,
-        )
+      ? await dispatchDocumentCacheJobs(spaceDb, jobTransport, {
+          spaceId: principal.spaceId,
+          ownerId: principal.userId,
+          sourceId: upsert.sourceId,
+          documentIds: pollCore.documentIdsToCache,
+        })
       : 0;
 
   const pollOutcome: FeedPollOutcome =
@@ -654,9 +670,14 @@ export async function pollFeed(
     return { kind: "not_found", message: "Feed subscription not found" };
   }
   const cacheJobsDispatched = await dispatchDocumentCacheJobs(
+    spaceDb,
     jobTransport,
-    principal.spaceId,
-    result.documentIdsToCache,
+    {
+      spaceId: principal.spaceId,
+      ownerId: principal.userId,
+      sourceId: input.id,
+      documentIds: result.documentIdsToCache,
+    },
   );
   return {
     kind: "ok",

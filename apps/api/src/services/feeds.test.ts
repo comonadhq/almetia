@@ -12,7 +12,7 @@ import {
   type GuardedResourceRequestOptions,
   type GuardedResourceResult,
 } from "@almetia/domain-ingestion";
-import { createInMemoryJobTransport } from "@almetia/jobs";
+import { createInMemoryJobTransport, type JobTransport } from "@almetia/jobs";
 import { ExportManifestV1Schema } from "@almetia/schemas";
 import { and, eq, isNull } from "drizzle-orm";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
@@ -734,5 +734,130 @@ describe("B23 feeds service and 3-door API", () => {
       body: JSON.stringify({ id: feedId }),
     });
     expect(await readDefaultProjectId()).toBeNull();
+  });
+
+  test("recovers failed document.cache_url job dispatches on a subsequent 304 poll", async () => {
+    await spaceDb.client`
+      update public.sources set deleted_at = now()
+      where space_id = ${spaceId} and kind = 'rss' and deleted_at is null
+    `;
+
+    let failCacheDispatch = true;
+    const dispatchedDocIds: string[] = [];
+    const flakyTransport: JobTransport = {
+      async trigger({ taskId, payload }) {
+        if (taskId === "document.cache_url") {
+          if (failCacheDispatch) {
+            throw new Error("Trigger.dev temporarily unavailable");
+          }
+          if (typeof payload.documentId === "string") {
+            dispatchedDocIds.push(payload.documentId);
+          }
+        }
+        return { runId: `flaky_${dispatchedDocIds.length}` };
+      },
+    };
+
+    const feedFetcher = async (
+      url: string,
+      options?: GuardedResourceRequestOptions,
+    ): Promise<GuardedResourceResult> => {
+      if (options?.allowNotModified && options.ifNoneMatch === '"flaky-v1"') {
+        return {
+          status: "not_modified",
+          statusCode: 304,
+          finalUrl: url,
+          etag: '"flaky-v1"',
+          lastModified: null,
+        };
+      }
+      return {
+        status: "ok",
+        statusCode: 200,
+        finalUrl: url,
+        contentType: "application/rss+xml",
+        etag: '"flaky-v1"',
+        lastModified: null,
+        body: buildRssXml("Flaky Cache Feed", [
+          {
+            guid: "flaky-summary-1",
+            title: "Summary Needing Cache Recovery",
+            link: "https://flaky-cache.example.com/posts/1",
+            description: "Short summary only.",
+          },
+        ]),
+      };
+    };
+
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/b23", fetchFn: jwksFetch },
+      jobTransport: flakyTransport,
+      feedFetcher,
+    });
+
+    const subResp = await app.request("/v1/feeds", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({ url: "https://flaky-cache.example.com/rss.xml" }),
+    });
+    expect(subResp.status).toBe(200);
+    const subBody = z
+      .object({
+        feed: z.object({ id: z.uuid() }),
+        poll: z.object({
+          entriesIngested: z.number(),
+          cacheJobsDispatched: z.number(),
+        }),
+      })
+      .parse(await subResp.json());
+    expect(subBody.poll.entriesIngested).toBe(1);
+    expect(subBody.poll.cacheJobsDispatched).toBe(0);
+    expect(dispatchedDocIds).toHaveLength(0);
+
+    failCacheDispatch = false;
+    const recoverResp = await app.request("/v1/feeds/poll", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({ id: subBody.feed.id }),
+    });
+    expect(recoverResp.status).toBe(200);
+    const recoverBody = z
+      .object({
+        poll: z.object({
+          status: z.string(),
+          cacheJobsDispatched: z.number(),
+        }),
+      })
+      .parse(await recoverResp.json());
+    expect(recoverBody.poll.status).toBe("not_modified");
+    expect(recoverBody.poll.cacheJobsDispatched).toBe(1);
+    expect(dispatchedDocIds).toHaveLength(1);
+
+    const thirdResp = await app.request("/v1/feeds/poll", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({ id: subBody.feed.id }),
+    });
+    expect(thirdResp.status).toBe(200);
+    const thirdBody = z
+      .object({
+        poll: z.object({
+          status: z.string(),
+          cacheJobsDispatched: z.number(),
+        }),
+      })
+      .parse(await thirdResp.json());
+    expect(thirdBody.poll.status).toBe("not_modified");
+    expect(thirdBody.poll.cacheJobsDispatched).toBe(0);
   });
 });

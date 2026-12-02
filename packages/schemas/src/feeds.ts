@@ -27,6 +27,7 @@ export const FeedCursorSchema = z
     lastError: z.string().max(500).nullable().optional(),
     failureCount: z.number().int().nonnegative().optional(),
     skippedEntryHashes: z.array(z.string().max(32)).max(500).optional(),
+    pendingCacheDocumentIds: z.array(z.uuid()).max(200).optional(),
   })
   .catchall(z.unknown());
 export type FeedCursor = z.infer<typeof FeedCursorSchema>;

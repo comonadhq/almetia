@@ -1,11 +1,13 @@
 import { bootSpaceDb, type SpaceDb } from "@almetia/db";
 import { type AiService, embedTextsWithFallback } from "@almetia/domain-ai";
 import {
+  acknowledgeFeedCacheDispatches,
   type FeedFetcherFn,
   pollFeedSourceCore,
 } from "@almetia/domain-ingestion";
 import {
   dispatchJob,
+  dispatchJobResult,
   JOB_SCHEMAS,
   type JobTransport,
   selectTransport,
@@ -83,17 +85,19 @@ export async function executePollFeedSource(
     };
   }
 
-  let cacheJobsDispatched = 0;
+  const succeededCacheIds: string[] = [];
   if (result.documentIdsToCache.length > 0 && deps.jobTransport !== undefined) {
     for (const documentId of result.documentIdsToCache) {
-      const exit = await Effect.runPromiseExit(
-        dispatchJob(deps.jobTransport, "document.cache_url", {
+      const dispatched = await dispatchJobResult(
+        deps.jobTransport,
+        "document.cache_url",
+        {
           spaceId: payload.spaceId,
           documentId,
-        }),
+        },
       );
-      if (Exit.isSuccess(exit)) {
-        cacheJobsDispatched += 1;
+      if (dispatched.ok) {
+        succeededCacheIds.push(documentId);
       } else {
         logError("task.feeds.poll_source.cache_dispatch_failed", {
           spaceId: payload.spaceId,
@@ -102,11 +106,19 @@ export async function executePollFeedSource(
         });
       }
     }
+    if (succeededCacheIds.length > 0) {
+      await acknowledgeFeedCacheDispatches(deps.spaceDb, {
+        spaceId: payload.spaceId,
+        ownerId,
+        sourceId: payload.sourceId,
+        dispatchedDocumentIds: succeededCacheIds,
+      });
+    }
   }
 
   return {
     ...result.outcome,
-    cacheJobsDispatched,
+    cacheJobsDispatched: succeededCacheIds.length,
   };
 }
 
