@@ -2124,11 +2124,8 @@ export async function deleteOwnerSpace(
       }
       if (resp.status === 404) {
         try {
-          await withSpaceTransaction(
-            spaceDb,
-            { userId: principal.userId, role: "authenticated" },
-            (tx) =>
-              tx.execute(sql`select * from public.delete_space_account()`),
+          await lockTx.execute(
+            sql`select * from private.delete_space_account_for_user(${principal.userId}::uuid)`,
           );
         } catch (err) {
           if (extractPgErrorCode(err) !== "P0002") {
@@ -2149,10 +2146,8 @@ export async function deleteOwnerSpace(
     }
 
     try {
-      await withSpaceTransaction(
-        spaceDb,
-        { userId: principal.userId, role: "authenticated" },
-        (tx) => tx.execute(sql`select * from public.delete_space_account()`),
+      await lockTx.execute(
+        sql`select * from private.delete_space_account_for_user(${principal.userId}::uuid)`,
       );
     } catch (err) {
       if (extractPgErrorCode(err) === "P0002") {

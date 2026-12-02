@@ -1,6 +1,11 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createHash, createHmac, randomUUID } from "node:crypto";
-import { bootSpaceDb, type SpaceDb, spaces } from "@almetia/db";
+import {
+  bootSpaceDb,
+  type SpaceDb,
+  spaces,
+  withSpaceTransaction,
+} from "@almetia/db";
 import { createInMemoryJobTransport } from "@almetia/jobs";
 import {
   BillingCheckoutResultSchema,
@@ -10,7 +15,7 @@ import {
   SpaceSettingsSchema,
   WeeklyLoopMetricsSchema,
 } from "@almetia/schemas";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { z } from "zod";
 import { createApiApp } from "../app";
@@ -46,6 +51,7 @@ const USER_CHECKOUT_RACE = "b1811111-1111-4111-8111-111111111106";
 const USER_INVOICE_CANCELED = "b1811111-1111-4111-8111-111111111107";
 const USER_DELETE_RACE = "b1811111-1111-4111-8111-111111111108";
 const USER_EARLY_DELETE = "b1811111-1111-4111-8111-111111111109";
+const USER_DIRECT_RPC = "b1811111-1111-4111-8111-111111111110";
 const ALL_USERS = [
   USER_TRIAL,
   USER_EXPIRED,
@@ -56,6 +62,7 @@ const ALL_USERS = [
   USER_INVOICE_CANCELED,
   USER_DELETE_RACE,
   USER_EARLY_DELETE,
+  USER_DIRECT_RPC,
 ];
 
 function createStubStripeClient(opts?: {
@@ -1836,5 +1843,74 @@ describe("B18 billing lifecycle, entitlement gate, and D16 weekly loop metrics",
       outcome: "applied",
       plan: "pro",
     });
+  });
+
+  test("blocks direct authenticated public.delete_space_account() when Space has Stripe resources while allowing backend space.delete after cleanup", async () => {
+    const directSpaceId = spaceIds.get(USER_DIRECT_RPC);
+    const directJwt = jwts.get(USER_DIRECT_RPC);
+    if (!directSpaceId || !directJwt) {
+      throw new Error("Expected seeded direct-rpc principal");
+    }
+
+    await spaceDb.client`
+      update public.spaces
+      set
+        plan = 'pro',
+        stripe_customer_id = 'cus_b18_direct_rpc',
+        stripe_subscription_id = 'sub_b18_direct_rpc',
+        stripe_subscription_status = 'active'
+      where id = ${directSpaceId}
+    `;
+
+    let deniedCode: string | null = null;
+    try {
+      await withSpaceTransaction(
+        spaceDb,
+        { userId: USER_DIRECT_RPC, role: "authenticated" },
+        (tx) => tx.execute(sql`select * from public.delete_space_account()`),
+      );
+    } catch (error) {
+      let current: unknown = error;
+      for (let i = 0; i < 4 && current && typeof current === "object"; i += 1) {
+        if ("code" in current && typeof current.code === "string") {
+          deniedCode = current.code;
+          break;
+        }
+        current = "cause" in current ? current.cause : null;
+      }
+    }
+    expect(deniedCode).toBe("42501");
+
+    const stillPresent = await spaceDb.db
+      .select({ id: spaces.id })
+      .from(spaces)
+      .where(eq(spaces.id, directSpaceId));
+    expect(stillPresent).toHaveLength(1);
+
+    const cancelledSubs: string[] = [];
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/b18", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+      billing: {
+        stripeClient: createStubStripeClient({ cancelledSubs }),
+      },
+    });
+    const deleteResp = await app.request("/v1/space", {
+      method: "DELETE",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${directJwt}`,
+      },
+      body: JSON.stringify({ confirmation: SPACE_DELETE_CONFIRMATION }),
+    });
+    expect(deleteResp.status).toBe(200);
+    expect(cancelledSubs).toEqual(["sub_b18_direct_rpc"]);
+
+    const afterDelete = await spaceDb.db
+      .select({ id: spaces.id })
+      .from(spaces)
+      .where(eq(spaces.id, directSpaceId));
+    expect(afterDelete).toHaveLength(0);
   });
 });

@@ -1,6 +1,6 @@
 begin;
 
-select plan(191);
+select plan(194);
 
 -- [control:pgtap-space-isolation] [criterion:RLS-1]
 -- 1. All 18 public tables enforce FORCE ROW LEVEL SECURITY.
@@ -1924,6 +1924,44 @@ select throws_ok(
   null,
   'public.spaces enforces unique non-null stripe_subscription_id'
 );
+
+select ok(
+  not has_function_privilege('authenticated', 'private.delete_space_account_for_user(uuid)', 'EXECUTE'),
+  'authenticated cannot execute private.delete_space_account_for_user(uuid)'
+);
+
+update public.spaces
+  set stripe_customer_id = 'cus_b18_guard_rpc'
+  where id = (select alice_space from _probe_ids);
+
+select set_config('request.jwt.claim.sub', '11111111-1111-4111-8111-111111111111', true);
+select set_config('request.jwt.claims', '{"sub":"11111111-1111-4111-8111-111111111111","role":"authenticated"}', true);
+set local role authenticated;
+
+select throws_ok(
+  $$select * from public.delete_space_account()$$,
+  '42501',
+  null,
+  'public.delete_space_account() rejects Spaces with stripe_customer_id so Stripe cleanup cannot be bypassed'
+);
+
+reset role;
+
+update public.spaces
+  set stripe_customer_id = null,
+      stripe_subscription_id = 'sub_b18_guard_rpc'
+  where id = (select alice_space from _probe_ids);
+
+set local role authenticated;
+
+select throws_ok(
+  $$select * from public.delete_space_account()$$,
+  '42501',
+  null,
+  'public.delete_space_account() rejects Spaces with stripe_subscription_id so Stripe cleanup cannot be bypassed'
+);
+
+reset role;
 
 select * from finish();
 rollback;
