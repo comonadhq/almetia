@@ -5,6 +5,9 @@ export const DEFAULT_FEED_SUBSCRIBE_BACKFILL = 10;
 export const DEFAULT_OPML_FEED_BACKFILL = 5;
 export const FEED_SUMMARY_MIN_WORDS = 80;
 export const MAX_OPML_XML_BYTES = 5 * 1024 * 1024;
+export const MAX_FEED_ETAG_LENGTH = 512;
+export const MAX_FEED_LAST_MODIFIED_LENGTH = 128;
+export const MAX_FEED_SITE_URL_LENGTH = 2048;
 
 export const FeedUrlSchema = z.url().refine((value) => {
   try {
@@ -17,9 +20,13 @@ export const FeedUrlSchema = z.url().refine((value) => {
 
 export const FeedCursorSchema = z
   .object({
-    etag: z.string().max(512).nullable().optional(),
-    lastModified: z.string().max(128).nullable().optional(),
-    siteUrl: z.string().max(2048).nullable().optional(),
+    etag: z.string().max(MAX_FEED_ETAG_LENGTH).nullable().optional(),
+    lastModified: z
+      .string()
+      .max(MAX_FEED_LAST_MODIFIED_LENGTH)
+      .nullable()
+      .optional(),
+    siteUrl: z.string().max(MAX_FEED_SITE_URL_LENGTH).nullable().optional(),
     defaultProjectId: z.uuid().nullable().optional(),
     initialBackfillLimit: z.number().int().min(1).max(20).nullable().optional(),
     backfillCompleted: z.boolean().optional(),
@@ -33,9 +40,66 @@ export const FeedCursorSchema = z
   .catchall(z.unknown());
 export type FeedCursor = z.infer<typeof FeedCursorSchema>;
 
+const RawCursorRecordSchema = z.record(z.string(), z.unknown());
+
+function boundRemoteMetadataString(
+  value: string | null | undefined,
+  maxLength: number,
+): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || trimmed.length > maxLength) {
+    return null;
+  }
+  return trimmed;
+}
+
+export function sanitizeFeedRemoteMetadata(meta: {
+  readonly etag?: string | null | undefined;
+  readonly lastModified?: string | null | undefined;
+  readonly siteUrl?: string | null | undefined;
+}): {
+  readonly etag: string | null;
+  readonly lastModified: string | null;
+  readonly siteUrl: string | null;
+} {
+  return {
+    etag: boundRemoteMetadataString(meta.etag, MAX_FEED_ETAG_LENGTH),
+    lastModified: boundRemoteMetadataString(
+      meta.lastModified,
+      MAX_FEED_LAST_MODIFIED_LENGTH,
+    ),
+    siteUrl: boundRemoteMetadataString(meta.siteUrl, MAX_FEED_SITE_URL_LENGTH),
+  };
+}
+
 export function parseFeedCursor(raw: unknown): FeedCursor {
-  const checked = FeedCursorSchema.safeParse(raw);
-  return checked.success ? checked.data : {};
+  const fast = FeedCursorSchema.safeParse(raw);
+  if (fast.success) {
+    return fast.data;
+  }
+  const record = RawCursorRecordSchema.safeParse(raw);
+  if (!record.success) {
+    return {};
+  }
+  const input = record.data;
+  const shape = FeedCursorSchema.shape;
+  const knownKeys = new Set<string>(Object.keys(shape));
+  const recovered: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(input)) {
+    if (!knownKeys.has(key)) {
+      recovered[key] = value;
+    }
+  }
+  for (const [key, fieldSchema] of Object.entries(shape)) {
+    if (!(key in input)) continue;
+    const parsed = fieldSchema.safeParse(input[key]);
+    if (parsed.success) {
+      recovered[key] = parsed.data;
+    }
+  }
+  const validated = FeedCursorSchema.safeParse(recovered);
+  return validated.success ? validated.data : {};
 }
 
 export const FeedListInputSchema = z.strictObject({

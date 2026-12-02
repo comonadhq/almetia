@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import {
   bootSpaceDb,
   documents,
+  projects,
   type SpaceDb,
   sources,
   spaces,
@@ -662,6 +663,90 @@ describe("B23 Trigger.dev feed polling and rss/opml capture replay", () => {
         and payload->>'sourceId' = ${doomedSource.id}
     `;
     expect(createdCaptures[0]?.count ?? 0).toBe(0);
+  });
+
+  test("sanitizes oversized remote ETag and siteUrl without dropping backfill exclusions or project routing", async () => {
+    const [proj] = await spaceDb.db
+      .insert(projects)
+      .values({
+        spaceId: activeSpaceId,
+        name: "Oversized Metadata Routing Project",
+      })
+      .returning({ id: projects.id });
+    if (proj === undefined) throw new Error("Expected routing project");
+
+    const [oversizedSource] = await spaceDb.db
+      .insert(sources)
+      .values({
+        spaceId: activeSpaceId,
+        kind: "rss",
+        name: "Oversized Metadata Feed",
+        externalId: "https://oversized-meta.example.com/rss.xml",
+        cursor: {
+          initialBackfillLimit: 5,
+          defaultProjectId: proj.id,
+        },
+      })
+      .returning({ id: sources.id });
+    if (oversizedSource === undefined) {
+      throw new Error("Expected oversizedSource");
+    }
+
+    const oversizedSiteUrl = `https://oversized-meta.example.com/${"x".repeat(2200)}`;
+    const oversizedEtag = `"${"e".repeat(600)}"`;
+    const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>Oversized Metadata Feed</title>
+    <link>${oversizedSiteUrl}</link>
+    ${Array.from(
+      { length: 8 },
+      (_, idx) => `<item>
+      <title>Meta Post ${idx + 1}</title>
+      <link>https://oversized-meta.example.com/posts/${idx + 1}</link>
+      <guid>meta-post-${idx + 1}</guid>
+      <description>Summary ${idx + 1}</description>
+    </item>`,
+    ).join("\n")}
+  </channel>
+</rss>`;
+
+    const transport = createInMemoryJobTransport();
+    const feedFetcher = async (
+      url: string,
+    ): Promise<GuardedResourceResult> => ({
+      status: "ok",
+      statusCode: 200,
+      finalUrl: url,
+      contentType: "application/rss+xml",
+      etag: oversizedEtag,
+      lastModified: "x".repeat(200),
+      body: xml,
+    });
+
+    const firstPoll = await executePollFeedSource(
+      { spaceId: activeSpaceId, sourceId: oversizedSource.id },
+      { spaceDb, jobTransport: transport, feedFetcher, aiLayer: FakeAiLayer },
+    );
+    expect(firstPoll.status).toBe("ok");
+    expect(firstPoll.entriesIngested).toBe(5);
+
+    const secondPoll = await executePollFeedSource(
+      { spaceId: activeSpaceId, sourceId: oversizedSource.id },
+      { spaceDb, jobTransport: transport, feedFetcher, aiLayer: FakeAiLayer },
+    );
+    expect(secondPoll.status).toBe("ok");
+    expect(secondPoll.entriesIngested).toBe(0);
+    expect(secondPoll.entriesDuplicate).toBe(8);
+
+    const [afterSource] = await spaceDb.db
+      .select({ cursor: sources.cursor })
+      .from(sources)
+      .where(eq(sources.id, oversizedSource.id));
+    expect(afterSource?.cursor.etag).toBeNull();
+    expect(afterSource?.cursor.lastModified).toBeNull();
+    expect(afterSource?.cursor.siteUrl).toBeNull();
+    expect(afterSource?.cursor.defaultProjectId).toBe(proj.id);
   });
 
   test("replays rss and opml Capture Events cleanly", async () => {

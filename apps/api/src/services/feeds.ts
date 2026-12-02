@@ -34,6 +34,7 @@ import {
   type FeedUpdateInput,
   MAX_FEEDS_PER_SPACE,
   parseFeedCursor,
+  sanitizeFeedRemoteMetadata,
 } from "@almetia/schemas";
 import { and, desc, eq, isNull, sql } from "drizzle-orm";
 import { z } from "zod";
@@ -346,12 +347,14 @@ export async function subscribeFeed(
         )
         .limit(1);
 
+      const safeSiteUrl = sanitizeFeedRemoteMetadata({
+        siteUrl: resolved.parsed.siteUrl,
+      }).siteUrl;
+
       const existing = existingRows[0];
       if (existing !== undefined) {
         const cursorPatch: Partial<FeedCursor> = {
-          ...(resolved.parsed.siteUrl !== null
-            ? { siteUrl: resolved.parsed.siteUrl }
-            : {}),
+          ...(safeSiteUrl !== null ? { siteUrl: safeSiteUrl } : {}),
           ...(input.defaultProjectId !== undefined
             ? { defaultProjectId: input.defaultProjectId }
             : {}),
@@ -396,7 +399,7 @@ export async function subscribeFeed(
       const initialCursor: FeedCursor = {
         etag: null,
         lastModified: null,
-        siteUrl: resolved.parsed.siteUrl,
+        siteUrl: safeSiteUrl,
         defaultProjectId: input.defaultProjectId ?? null,
         initialBackfillLimit: input.backfillLimit,
         lastPolledAt: null,

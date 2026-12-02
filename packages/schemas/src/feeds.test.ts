@@ -86,4 +86,28 @@ describe("B23 feed and OPML schemas", () => {
     });
     expect(exported.cursor).toEqual({ etag: '"v1"' });
   });
+
+  test("preserves valid cursor fields when optional remote metadata exceeds limits", () => {
+    const projectId = "22222222-2222-4222-8222-222222222222";
+    const pendingDocId = "44444444-4444-4444-8444-444444444444";
+    const parsed = parseFeedCursor({
+      etag: `"${"e".repeat(600)}"`,
+      lastModified: "x".repeat(200),
+      siteUrl: `https://example.com/${"p".repeat(2200)}`,
+      defaultProjectId: projectId,
+      backfillCompleted: true,
+      skippedEntryHashesBlob: "AQIDBA==",
+      pendingCacheDocumentIds: [pendingDocId],
+      failureCount: 2,
+    });
+
+    expect(parsed.etag).toBeUndefined();
+    expect(parsed.lastModified).toBeUndefined();
+    expect(parsed.siteUrl).toBeUndefined();
+    expect(parsed.defaultProjectId).toBe(projectId);
+    expect(parsed.backfillCompleted).toBe(true);
+    expect(parsed.skippedEntryHashesBlob).toBe("AQIDBA==");
+    expect(parsed.pendingCacheDocumentIds).toEqual([pendingDocId]);
+    expect(parsed.failureCount).toBe(2);
+  });
 });

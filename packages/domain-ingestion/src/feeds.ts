@@ -26,6 +26,7 @@ import {
   isSpaceEntitled,
   MAX_FEEDS_PER_SPACE,
   parseFeedCursor,
+  sanitizeFeedRemoteMetadata,
   SpacePlanSchema,
 } from "@almetia/schemas";
 import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
@@ -727,10 +728,11 @@ export async function insertOpmlFeedSourcesInTx(
       feedsSkippedCap += 1;
       continue;
     }
+    const safeMeta = sanitizeFeedRemoteMetadata({ siteUrl: feed.htmlUrl });
     const cursor: FeedCursor = {
       etag: null,
       lastModified: null,
-      siteUrl: feed.htmlUrl,
+      siteUrl: safeMeta.siteUrl,
       defaultProjectId: input.defaultProjectId,
       initialBackfillLimit: DEFAULT_OPML_FEED_BACKFILL,
       lastPolledAt: null,
@@ -1036,9 +1038,13 @@ export async function pollFeedSourceCore(
               input.spaceId,
               liveCursor.pendingCacheDocumentIds ?? [],
             );
-            const pollPatch: Partial<FeedCursor> = {
+            const safeValidators = sanitizeFeedRemoteMetadata({
               etag: res.etag ?? liveCursor.etag ?? null,
               lastModified: res.lastModified ?? liveCursor.lastModified ?? null,
+            });
+            const pollPatch: Partial<FeedCursor> = {
+              etag: safeValidators.etag,
+              lastModified: safeValidators.lastModified,
               lastPolledAt: nowIso,
               lastError: null,
               failureCount: 0,
@@ -1341,12 +1347,17 @@ export async function pollFeedSourceCore(
         new Set([...priorPending, ...documentIdsToCache]),
       ).slice(0, MAX_PENDING_CACHE_IDS);
 
-      const pollPatch: Partial<FeedCursor> = {
+      const safeMeta = sanitizeFeedRemoteMetadata({
         etag: hasOverflow ? (liveCursor.etag ?? null) : nextEtag,
         lastModified: hasOverflow
           ? (liveCursor.lastModified ?? null)
           : nextLastModified,
         siteUrl: parsedFeed.siteUrl ?? liveCursor.siteUrl ?? null,
+      });
+      const pollPatch: Partial<FeedCursor> = {
+        etag: safeMeta.etag,
+        lastModified: safeMeta.lastModified,
+        siteUrl: safeMeta.siteUrl,
         initialBackfillLimit: null,
         backfillCompleted: true,
         lastPolledAt: nowIso,
