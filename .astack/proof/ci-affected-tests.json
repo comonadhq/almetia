@@ -1,0 +1,185 @@
+{
+  "version": 1,
+  "change": "ci-affected-tests",
+  "base": "08757aa5075304d95e3e6df45cde710365582b45",
+  "scope": [
+    {
+      "path": ".astack/proof/*",
+      "obligation": "CI-AFFECTED-GUARD"
+    },
+    {
+      "path": ".github/workflows/check.yml",
+      "obligation": "CI-AFFECTED-FULL"
+    },
+    {
+      "path": "AGENTS.md",
+      "obligation": "CI-AFFECTED-GUARD"
+    },
+    {
+      "path": "tooling/ci/full-suite-inputs.json",
+      "obligation": "CI-AFFECTED-FULL"
+    },
+    {
+      "path": "tooling/ci-affected.ts",
+      "obligation": "CI-AFFECTED-GRAPH"
+    },
+    {
+      "path": "tooling/ci-affected.test.ts",
+      "obligation": "CI-AFFECTED-GUARD"
+    },
+    {
+      "path": "tooling/ci-db-packages.ts",
+      "obligation": "CI-AFFECTED-GRAPH"
+    },
+    {
+      "path": "tooling/ci-workflow.ts",
+      "obligation": "CI-AFFECTED-GRAPH"
+    },
+    {
+      "path": "tooling/ci-workflow.test.ts",
+      "obligation": "CI-AFFECTED-FULL"
+    },
+    {
+      "path": "formal/CiAffectedTests.tla",
+      "obligation": "CI-AFFECTED-GUARD"
+    },
+    {
+      "path": "formal/CiAffectedTests.cfg",
+      "obligation": "CI-AFFECTED-GUARD"
+    },
+    {
+      "path": "formal/ci-affected-tests-contract.md",
+      "obligation": "CI-AFFECTED-GUARD"
+    },
+    {
+      "path": "formal/ci-affected-tests-links.json",
+      "obligation": "CI-AFFECTED-GUARD"
+    }
+  ],
+  "domain": {
+    "context": "Almetia",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "tooling/ci-affected.ts",
+      "symbol": "selectAffectedTests"
+    },
+    "terms": ["Space", "Document", "Highlight"],
+    "invariants": [
+      {
+        "name": "Merge queue and main always run full suites and zero-selected source diffs fail safe",
+        "modelRef": "FailSafeSelection"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0001-the-tenant-is-the-space-one-per-user.md",
+        "decision": "D1"
+      }
+    ],
+    "controls": {
+      "matrix": "formal/ci-affected-tests-links.json",
+      "criteria": ["CI-AFFECTED-FULL", "CI-AFFECTED-GRAPH", "CI-AFFECTED-GUARD"]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "pure"
+    },
+    "objects": [
+      {
+        "name": "AffectedSelectionInput",
+        "link": {
+          "path": "tooling/ci-affected.ts",
+          "symbol": "AffectedSelectionInput"
+        }
+      },
+      {
+        "name": "AffectedSelectionResult",
+        "link": {
+          "path": "tooling/ci-affected.ts",
+          "symbol": "AffectedSelectionResult"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "selectAffectedTests",
+        "from": "AffectedSelectionInput",
+        "to": "AffectedSelectionResult",
+        "link": {
+          "path": "tooling/ci-affected.ts",
+          "symbol": "selectAffectedTests"
+        },
+        "effects": []
+      }
+    ],
+    "composites": [],
+    "equality": "Deterministic transitive import graph selection with fail-safe zero-selection rejection",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:ci-affected-full-triggers"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:ci-affected-guard"
+      }
+    ],
+    "typedWitness": "tooling/ci-affected.test.ts"
+  },
+  "abstraction": {
+    "hides": "Transitive Bun.Transpiler import graph traversal, UI route mapping, full-suite trigger matching, and no-test-selected guard behind tooling/ci-affected.ts.",
+    "callersKnow": [
+      "Only pull_request events narrow tests; merge_group, main pushes, and workflow_dispatch always run the full suite.",
+      "Lockfile, config, migration, workflow, and harness changes always force the full suite.",
+      "Source file edits that select zero tests fail the select-tests job immediately."
+    ],
+    "deletionTest": "Removing tooling/ci-affected.ts forces every pull request to run all DB and UI tests even for isolated package edits.",
+    "alternatives": [
+      {
+        "name": "Run bun test --changed inside every shard job after booting Supabase",
+        "rejectedBecause": "Booting Postgres and Chromium before discovering zero affected tests wastes 45 to 75 s of setup per unaffected PR."
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "tooling/ci-affected.ts",
+          "symbol": "selectAffectedTests"
+        },
+        "modelAction": "RejectUnmatchedSource"
+      }
+    ],
+    "omitted": [
+      "Live deliberate-miss red run proof is verified directly on the pull request in GitHub Actions."
+    ]
+  },
+  "model": {
+    "module": "formal/CiAffectedTests.tla",
+    "config": "formal/CiAffectedTests.cfg",
+    "dependencies": [],
+    "bounds": [
+      "Finite decision space across pull_request, merge_group, and main with sourceChanged boolean and selected test count 0..2."
+    ],
+    "fairness": ["Weak fairness on ProgressAction"],
+    "invariants": ["TypeOK", "FailSafeSelection"],
+    "properties": ["EventuallyDecided"]
+  },
+  "negative": {
+    "file": "formal/CiAffectedTests.tla",
+    "action": "SelectAffectedZeroDocs",
+    "original": "  /\\ sourceChanged = FALSE",
+    "replacement": "  /\\ TRUE",
+    "defect": "Removing the sourceChanged = FALSE guard allows a pull request with changed source files and zero selected tests to pass.",
+    "expect": {
+      "kind": "invariant",
+      "name": "FailSafeSelection"
+    }
+  },
+  "limits": [
+    "Finite model proves full-suite enforcement on merge_group/main and fail-safe rejection of zero-selected source changes.",
+    "Live GitHub Actions runs verify both a deliberate-miss red run and affected-only PR speedups."
+  ]
+}

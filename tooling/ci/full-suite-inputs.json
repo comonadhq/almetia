@@ -1,0 +1,191 @@
+{
+  "version": 1,
+  "fullSuiteGlobs": [
+    "bun.lock",
+    "bunfig.toml",
+    "package.json",
+    "turbo.json",
+    "tsconfig*.json",
+    "**/package.json",
+    "**/tsconfig*.json",
+    ".oxlintrc.json",
+    ".github/workflows/**",
+    ".github/actions/**",
+    "packages/supabase/**",
+    "packages/tsconfig/**",
+    "tooling/ci/**",
+    "tooling/ci-affected.ts",
+    "tooling/ci-db-packages.ts",
+    "tooling/ci-shard.ts",
+    "tooling/ci-supabase.ts",
+    "tooling/ci-workflow.ts",
+    "tooling/e2e/playwright.config.ts",
+    "tooling/e2e/ui-smoke-api.ts",
+    "tooling/e2e/ui-smoke-helpers.ts"
+  ],
+  "sourceCodeGlobs": [
+    "apps/**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs,css,sql,swift,html}",
+    "packages/**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs,css,sql}",
+    "tooling/**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs}"
+  ],
+  "uiSharedGlobs": [
+    "apps/app/next.config.ts",
+    "apps/app/src/app/layout.tsx",
+    "apps/app/src/app/(portal)/layout.tsx",
+    "apps/app/src/app/globals.css",
+    "apps/app/src/proxy.ts",
+    "apps/app/src/components/shell/**",
+    "apps/app/src/lib/**",
+    "apps/api/**",
+    "packages/ui/src/components/**",
+    "packages/ui/src/styles/**",
+    "packages/ui/src/tokens.ts",
+    "packages/ui/src/index.ts",
+    "packages/schemas/**",
+    "packages/db/**",
+    "packages/runtime/**",
+    "packages/domain-*/**",
+    "packages/connectors/**",
+    "packages/jobs/**"
+  ],
+  "uiSpecGlobs": {
+    "tooling/e2e/ui-smoke.spec.ts": [
+      "tooling/e2e/ui-smoke.spec.ts",
+      "apps/app/src/app/page.tsx",
+      "apps/app/src/app/(portal)/page.tsx",
+      "apps/app/src/app/**/login/**",
+      "apps/app/src/app/**/auth/**",
+      "apps/app/src/app/**/inbox/**",
+      "apps/app/src/app/**/library/**",
+      "apps/app/src/components/inbox/**",
+      "apps/app/src/components/library/**",
+      "apps/app/src/components/today/**"
+    ],
+    "tooling/e2e/ui-smoke-routes-notes.spec.ts": [
+      "tooling/e2e/ui-smoke-routes-notes.spec.ts",
+      "apps/app/src/app/**/highlights/**",
+      "apps/app/src/app/**/notes/**",
+      "apps/app/src/components/highlights/**",
+      "apps/app/src/components/notes/**"
+    ],
+    "tooling/e2e/ui-smoke-routes-projects.spec.ts": [
+      "tooling/e2e/ui-smoke-routes-projects.spec.ts",
+      "apps/app/src/app/**/projects/**",
+      "apps/app/src/app/**/documents/**",
+      "apps/app/src/components/projects/**",
+      "apps/app/src/components/reader/**"
+    ],
+    "tooling/e2e/ui-smoke-routes-tools.spec.ts": [
+      "tooling/e2e/ui-smoke-routes-tools.spec.ts",
+      "apps/app/src/app/**/recall/**",
+      "apps/app/src/app/**/brain/**",
+      "apps/app/src/app/**/import/**",
+      "apps/app/src/app/**/settings/**",
+      "apps/app/src/components/recall/**",
+      "apps/app/src/components/review/**",
+      "apps/app/src/components/brain/**",
+      "apps/app/src/components/import/**",
+      "apps/app/src/components/settings/**"
+    ],
+    "tooling/e2e/ui-smoke-review.spec.ts": [
+      "tooling/e2e/ui-smoke-review.spec.ts",
+      "apps/app/src/app/**/recall/**",
+      "apps/app/src/app/**/projects/**",
+      "apps/app/src/components/recall/**",
+      "apps/app/src/components/review/**",
+      "apps/app/src/components/projects/**"
+    ],
+    "tooling/e2e/ui-smoke-imports.spec.ts": [
+      "tooling/e2e/ui-smoke-imports.spec.ts",
+      "apps/app/src/app/**/import/**",
+      "apps/app/src/app/**/highlights/**",
+      "apps/app/src/components/import/**",
+      "apps/app/src/components/highlights/**",
+      "apps/app/src/components/reader/**"
+    ],
+    "tooling/e2e/ui-smoke-interactions.spec.ts": [
+      "tooling/e2e/ui-smoke-interactions.spec.ts",
+      "apps/app/src/app/**",
+      "apps/app/src/components/**"
+    ],
+    "tooling/e2e/ui-smoke-web-reader.spec.ts": [
+      "tooling/e2e/ui-smoke-web-reader.spec.ts",
+      "apps/app/src/app/**/documents/**",
+      "apps/app/src/components/reader/**",
+      "packages/ui/src/reader-parts*"
+    ],
+    "tooling/e2e/ui-smoke-evergreen-notes.spec.ts": [
+      "tooling/e2e/ui-smoke-evergreen-notes.spec.ts",
+      "apps/app/src/app/**/notes/**",
+      "apps/app/src/components/notes/**",
+      "packages/ui/src/notes-parts*"
+    ]
+  },
+  "pathTestMap": {
+    "apps/api/src/serve.ts": [
+      "apps/api/src/serve.test.ts",
+      "tooling/e2e/pilot-m1/capture.test.ts"
+    ],
+    "packages/ui/src/**/*.{css,ts,tsx,mts,cts}": ["tooling/ui-tokens.test.ts"],
+    "apps/app/src/**/*.{css,mts,cts}": ["tooling/ui-tokens.test.ts"],
+    "apps/web/src/**/*.{css,ts,mts,cts}": ["tooling/ui-tokens.test.ts"],
+    "apps/docs/src/**/*.{css,ts,tsx,mts,cts}": ["tooling/ui-tokens.test.ts"],
+    "apps/extension/src/**/*.{css,mts,cts}": ["tooling/ui-tokens.test.ts"],
+    "apps/mobile/app.json": [
+      "apps/mobile/plugins/with-almetia-share-extension.test.ts",
+      "tooling/e2e/pilot-m3/share-flow.test.ts"
+    ],
+    "apps/mobile/ios-extensions/**": [
+      "apps/mobile/plugins/with-almetia-share-extension.test.ts",
+      "tooling/e2e/pilot-m3/share-flow.test.ts"
+    ],
+    "apps/app/src/**/*.{tsx,jsx,html}": [
+      "tooling/ui-controls.test.ts",
+      "tooling/ui-tokens.test.ts",
+      "tooling/e2e/pilot-m2/portal.test.ts"
+    ],
+    "apps/app/src/**/*.ts": [
+      "tooling/ui-tokens.test.ts",
+      "tooling/e2e/pilot-m2/portal.test.ts"
+    ],
+    "apps/web/src/**/*.{tsx,jsx,html}": [
+      "tooling/ui-controls.test.ts",
+      "tooling/ui-tokens.test.ts",
+      "tooling/e2e/pilot-m2/portal.test.ts"
+    ],
+    "apps/extension/scripts/**": ["apps/extension/src/build.test.ts"],
+    "apps/extension/src/**/*.ts": [
+      "apps/extension/src/build.test.ts",
+      "tooling/ui-tokens.test.ts"
+    ],
+    "apps/extension/src/**/*.{tsx,jsx,html}": [
+      "apps/extension/src/build.test.ts",
+      "tooling/ui-controls.test.ts",
+      "tooling/ui-tokens.test.ts",
+      "tooling/e2e/pilot-m2/portal.test.ts"
+    ],
+    "apps/extension/public/**": [
+      "apps/extension/src/build.test.ts",
+      "tooling/ui-controls.test.ts",
+      "tooling/ui-tokens.test.ts",
+      "tooling/e2e/pilot-m2/portal.test.ts"
+    ],
+    "tooling/fixtures/raw-controls.tsx": [
+      "tooling/ui-controls.test.ts",
+      "tooling/e2e/pilot-m2/portal.test.ts"
+    ],
+    "packages/domain-recall/src/**": [
+      "tooling/e2e/pilot-m4/learning.test.ts",
+      "tooling/e2e/pilot-m4/review-flow.test.ts"
+    ],
+    "packages/domain-ingestion/src/**": [
+      "tooling/e2e/pilot-m5/imports.test.ts"
+    ],
+    "apps/api/Dockerfile": ["tooling/ci-deploy-changes.test.ts"],
+    "lefthook.yml": ["tooling/ci-hooks.test.ts"],
+    "AGENTS.md": ["tooling/ci-affected.test.ts"],
+    "docs/ci/baseline.{json,md}": ["tooling/ci-baseline.test.ts"],
+    "docs/plans/almetia-pilot/**": ["tooling/m5-plan.test.ts"],
+    "docs/adr/**": ["tooling/m5-plan.test.ts"]
+  }
+}
