@@ -394,4 +394,104 @@ describe("B17 portal Settings export/restore, Project export, and Delete Space [
       clearSpy.mockRestore();
     }
   });
+
+  test("ExportRestoreCard invalidates previous manifest immediately on new file selection and ignores stale async file reads", async () => {
+    const user = userEvent.setup();
+    const restoredManifests: ExportManifestV1[] = [];
+
+    installTrpcMock((url, init) => {
+      if (url.includes("/trpc/export.restore")) {
+        const body = readTrpcInput(url, init) as {
+          readonly manifest: ExportManifestV1;
+        };
+        restoredManifests.push(body.manifest);
+        return trpcOk({
+          formatVersion: 1,
+          spaceId: SPACE_ID,
+          restored: {
+            sources: 0,
+            projects: 1,
+            documents: 1,
+            snapshots: 0,
+            highlights: 0,
+            notes: 0,
+            tags: 0,
+            projectItems: 0,
+            knowledgeLinks: 0,
+            learningEnrolments: 0,
+            recallCards: 0,
+            reviewEvents: 0,
+            chunksRebuilt: 0,
+          },
+          skippedReviewEvents: 0,
+        });
+      }
+      return trpcOk({});
+    });
+
+    const manifestA: ExportManifestV1 = {
+      ...sampleManifest(),
+      space: { id: SPACE_ID, name: "Space A" },
+    };
+    const manifestB: ExportManifestV1 = {
+      ...sampleManifest(),
+      space: { id: SPACE_ID, name: "Space B" },
+    };
+    const manifestC: ExportManifestV1 = {
+      ...sampleManifest(),
+      space: { id: SPACE_ID, name: "Space C" },
+    };
+
+    const fileA = new File([JSON.stringify(manifestA)], "manifest-a.json", {
+      type: "application/json",
+    });
+
+    let resolveB: ((text: string) => void) | undefined;
+    const pendingTextB = new Promise<string>((resolve) => {
+      resolveB = resolve;
+    });
+    const fileB = new File([JSON.stringify(manifestB)], "manifest-b.json", {
+      type: "application/json",
+    });
+    fileB.text = () => pendingTextB;
+
+    const fileC = new File([JSON.stringify(manifestC)], "manifest-c.json", {
+      type: "application/json",
+    });
+
+    const { ExportRestoreCard } =
+      await import("../components/settings/export-restore-card");
+    render(<ExportRestoreCard />);
+
+    const fileInput = screen.getByLabelText(/Restore from manifest\.json/i);
+    const restoreBtn = screen.getByRole("button", {
+      name: /Restore manifest/i,
+    });
+
+    // 1. Load manifest A -> Restore enabled
+    fireEvent.change(fileInput, { target: { files: [fileA] } });
+    await screen.findByText("manifest-a.json");
+    expect(restoreBtn.hasAttribute("disabled")).toBe(false);
+
+    // 2. Select manifest B whose read is still pending -> A must be cleared immediately and Restore disabled
+    fireEvent.change(fileInput, { target: { files: [fileB] } });
+    expect(restoreBtn.hasAttribute("disabled")).toBe(true);
+    expect(screen.queryByText("manifest-a.json")).toBeNull();
+
+    // 3. Select manifest C which completes before B -> C loads and enables Restore
+    fireEvent.change(fileInput, { target: { files: [fileC] } });
+    await screen.findByText("manifest-c.json");
+    expect(restoreBtn.hasAttribute("disabled")).toBe(false);
+
+    // 4. Stale manifest B finishes later -> must NOT overwrite C
+    resolveB?.(JSON.stringify(manifestB));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(screen.getByText("manifest-c.json")).toBeDefined();
+    expect(screen.queryByText("manifest-b.json")).toBeNull();
+
+    await user.click(restoreBtn);
+    await waitFor(() => expect(restoredManifests).toHaveLength(1));
+    expect(restoredManifests[0]?.space.name).toBe("Space C");
+  });
 });

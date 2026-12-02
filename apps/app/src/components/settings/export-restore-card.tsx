@@ -21,7 +21,7 @@ import {
   toast,
 } from "@almetia/ui";
 import { AlertCircle, CheckCircle2, Download, Upload } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import {
   createApiClient,
   createSpaceExport,
@@ -61,10 +61,12 @@ export function ExportRestoreCard() {
   const [exportError, setExportError] = useState<string | null>(null);
 
   const [loadedFile, setLoadedFile] = useState<LoadedManifestFile | null>(null);
+  const [readingFile, setReadingFile] = useState(false);
   const [restoring, setRestoring] = useState(false);
   const [restoreError, setRestoreError] = useState<string | null>(null);
   const [restoreSummary, setRestoreSummary] =
     useState<ExportRestoreSummary | null>(null);
+  const fileReadSeqRef = useRef(0);
 
   async function handleExportSpace() {
     setExporting(true);
@@ -86,15 +88,20 @@ export function ExportRestoreCard() {
   }
 
   async function handleFileChange(event: React.ChangeEvent<HTMLInputElement>) {
+    const readId = fileReadSeqRef.current + 1;
+    fileReadSeqRef.current = readId;
+    setLoadedFile(null);
     setRestoreError(null);
     setRestoreSummary(null);
     const file = event.target.files?.[0];
     if (file === undefined) {
-      setLoadedFile(null);
+      setReadingFile(false);
       return;
     }
+    setReadingFile(true);
     try {
       const text = await file.text();
+      if (fileReadSeqRef.current !== readId) return;
       const manifest = parseManifestJson(text);
       if (manifest === null) {
         setLoadedFile(null);
@@ -105,13 +112,18 @@ export function ExportRestoreCard() {
       }
       setLoadedFile({ filename: file.name, manifest });
     } catch {
+      if (fileReadSeqRef.current !== readId) return;
       setLoadedFile(null);
       setRestoreError("Could not read selected manifest file.");
+    } finally {
+      if (fileReadSeqRef.current === readId) {
+        setReadingFile(false);
+      }
     }
   }
 
   async function handleRestore() {
-    if (loadedFile === null) return;
+    if (loadedFile === null || readingFile) return;
     setRestoring(true);
     setRestoreError(null);
     setRestoreSummary(null);
@@ -206,7 +218,7 @@ export function ExportRestoreCard() {
           <div className="flex flex-wrap items-center gap-3">
             <Button
               type="button"
-              disabled={loadedFile === null || restoring}
+              disabled={loadedFile === null || readingFile || restoring}
               onClick={() => void handleRestore()}
             >
               <Upload className="size-4" aria-hidden="true" />
