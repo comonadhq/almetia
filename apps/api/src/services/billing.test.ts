@@ -1122,6 +1122,7 @@ describe("B18 billing lifecycle, entitlement gate, and D16 weekly loop metrics",
     expect(step2Loop.hasHighlight).toBe(true);
     expect(step2Loop.hasRecallOrReflect).toBe(false);
     expect(step2Loop.loopCompleted).toBe(false);
+    expect(step2Loop.onboarding.completedSteps.firstReview).toBe(false);
 
     // Record a Reflect review event -> loopCompleted flips true!
     const reflectResp = await app.request("/v1/review/events", {

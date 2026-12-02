@@ -138,7 +138,12 @@ export async function getWeeklyLoopMetrics(
     tx
       .select({ id: reviewEvents.id })
       .from(reviewEvents)
-      .where(eq(reviewEvents.spaceId, spaceId))
+      .where(
+        and(
+          eq(reviewEvents.spaceId, spaceId),
+          inArray(reviewEvents.mode, ["rediscover", "recall", "reflect"]),
+        ),
+      )
       .limit(1),
   ]);
 
