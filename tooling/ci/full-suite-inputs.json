@@ -186,7 +186,7 @@
     "lefthook.yml": ["tooling/ci-hooks.test.ts"],
     "AGENTS.md": ["tooling/ci-affected.test.ts"],
     "docs/ci/baseline.{json,md}": ["tooling/ci-baseline.test.ts"],
-    "docs/plans/almetia-pilot/**": ["tooling/m5-plan.test.ts"],
-    "docs/adr/**": ["tooling/m5-plan.test.ts"]
+    "docs/plans/almetia-pilot/**": ["tooling/m6-plan.test.ts"],
+    "docs/adr/**": ["tooling/m6-plan.test.ts"]
   }
 }

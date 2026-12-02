@@ -1,0 +1,221 @@
+{
+  "version": 1,
+  "change": "m6-plan",
+  "base": "f9618ead4ec01cae96ddb2480f2eb01542f9d831",
+  "scope": [
+    {
+      "path": ".astack/proof/*",
+      "obligation": "M6-PLAN-EXIT"
+    },
+    {
+      "path": "docs/plans/almetia-pilot/*",
+      "obligation": "M6-PLAN-WAVES"
+    },
+    {
+      "path": "formal/M6Plan.tla",
+      "obligation": "M6-PLAN-WAVES"
+    },
+    {
+      "path": "formal/M6Plan.cfg",
+      "obligation": "M6-PLAN-WAVES"
+    },
+    {
+      "path": "formal/m6-plan-contract.md",
+      "obligation": "M6-PLAN-EXIT"
+    },
+    {
+      "path": "formal/m6-plan-links.json",
+      "obligation": "M6-PLAN-WAVES"
+    },
+    {
+      "path": "tooling/ci/full-suite-inputs.json",
+      "obligation": "M6-PLAN-EXIT"
+    },
+    {
+      "path": "tooling/m5-plan.test.ts",
+      "obligation": "M6-PLAN-EXIT"
+    },
+    {
+      "path": "tooling/m6-plan.test.ts",
+      "obligation": "M6-PLAN-WAVES"
+    }
+  ],
+  "domain": {
+    "context": "Almetia",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "tooling/m6-plan.test.ts",
+      "symbol": "checkM6PlanWaveGate"
+    },
+    "terms": [
+      "Space",
+      "Source",
+      "Document",
+      "Snapshot",
+      "Highlight",
+      "Standalone Highlight",
+      "Project",
+      "Project Membership",
+      "Capture Event",
+      "Learning Enrolment",
+      "Review Event",
+      "Agent Grant",
+      "Recall Card",
+      "Evergreen Note"
+    ],
+    "invariants": [
+      {
+        "name": "Wave 1 execution requires M5 exit and passed S6 spec review",
+        "modelRef": "Wave1RequiresM5ExitAndS6"
+      },
+      {
+        "name": "Later M6 sessions B20 to B22 remain gated while B19 runs",
+        "modelRef": "LaterWavesWaitForB19"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0010-agent-grants-scope-mcp-clients-to-projects-through-an-agent-role.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0010-agent-grants-scope-mcp-clients-to-projects-through-an-agent-role.md",
+        "decision": "D2"
+      },
+      {
+        "file": "docs/adr/0010-agent-grants-scope-mcp-clients-to-projects-through-an-agent-role.md",
+        "decision": "D3"
+      },
+      {
+        "file": "docs/adr/0010-agent-grants-scope-mcp-clients-to-projects-through-an-agent-role.md",
+        "decision": "D4"
+      }
+    ],
+    "controls": {
+      "matrix": "formal/m6-plan-links.json",
+      "criteria": ["M6-PLAN-EXIT", "M6-PLAN-WAVES"]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "pure"
+    },
+    "objects": [
+      {
+        "name": "PlanDocumentText",
+        "link": {
+          "path": "tooling/m6-plan.test.ts",
+          "symbol": "PlanDocumentText"
+        }
+      },
+      {
+        "name": "M6WaveGateVerdict",
+        "link": {
+          "path": "tooling/m6-plan.test.ts",
+          "symbol": "M6WaveGateVerdict"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "readPlanDocument",
+        "from": "PlanDocumentText",
+        "to": "PlanDocumentText",
+        "link": {
+          "path": "tooling/m6-plan.test.ts",
+          "symbol": "readPlanDocument"
+        },
+        "effects": []
+      },
+      {
+        "name": "checkM6PlanWaveGate",
+        "from": "PlanDocumentText",
+        "to": "M6WaveGateVerdict",
+        "link": {
+          "path": "tooling/m6-plan.test.ts",
+          "symbol": "checkM6PlanWaveGate"
+        },
+        "effects": []
+      }
+    ],
+    "composites": [],
+    "equality": "Structural equality of M6WaveGateVerdict flags and validated strict plan files",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:m6-plan-exit"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:m6-plan-waves"
+      }
+    ],
+    "typedWitness": "tooling/m6-plan.test.ts"
+  },
+  "abstraction": {
+    "hides": "Plan file reading, ADR 0010 presence check, and markdown section matching behind checkM6PlanWaveGate.",
+    "callersKnow": [
+      "M5 is marked exited and its finished briefs B16.md to B18.md are removed from docs/plans/almetia-pilot.",
+      "ADR 0010 and decisions D31 to D36 record Agent Grant role isolation, source:read, browser OAuth consent, observed recall evidence, and MCP recipe contracts.",
+      "M6 is marked active with briefs B19.md to B22.md, activating only B19/S1 while B20/S1 to B22/S1 wait in sequence."
+    ],
+    "deletionTest": "Removing the M6 plan gate lets B20 MCP citations or B21 agent reviews start before B19 almetia_agent role isolation exists or leaves stale M5 briefs in the repo.",
+    "alternatives": [
+      {
+        "name": "Start B19, B20, B21, and B22 in one parallel wave",
+        "rejectedBecause": "B20 MCP citations and SDK client tests depend on B19 almetia_agent RLS, B21 agent reviews depend on B20 scoped doors, and B22 recipes plus test:e2e:pilot-m6 depend on B21."
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "tooling/m6-plan.test.ts",
+          "symbol": "readPlanDocument"
+        },
+        "modelAction": "ExitM5"
+      },
+      {
+        "concrete": {
+          "path": "tooling/m6-plan.test.ts",
+          "symbol": "checkM6PlanWaveGate"
+        },
+        "modelAction": "ActivateB19"
+      }
+    ],
+    "omitted": [
+      "GitHub issue graph API side effects from ticket export are external to the static plan file check."
+    ]
+  },
+  "model": {
+    "module": "formal/M6Plan.tla",
+    "config": "formal/M6Plan.cfg",
+    "dependencies": [],
+    "bounds": [
+      "Single M5-to-M6 boundary lifecycle transitioning through exit, S6 review, ticket export, and Wave 1 B19 activation."
+    ],
+    "fairness": ["Weak fairness on ProgressAction"],
+    "invariants": [
+      "TypeOK",
+      "Wave1RequiresM5ExitAndS6",
+      "LaterWavesWaitForB19"
+    ],
+    "properties": ["EventuallyWave1Ready"]
+  },
+  "negative": {
+    "file": "formal/M6Plan.tla",
+    "action": "ExportM6Tickets",
+    "original": "  /\\ s6Passed = TRUE",
+    "replacement": "  /\\ TRUE",
+    "defect": "Removing the S6 spec review guard lets ticket export and B19 activation bypass S6 spec review.",
+    "expect": {
+      "kind": "invariant",
+      "name": "Wave1RequiresM5ExitAndS6"
+    }
+  },
+  "limits": [
+    "Finite model checks M5 exit, S6 review ordering, and sequential gating of B20 to B22 behind B19.",
+    "Exact markdown grammar, STE compliance, and file-level wave dependency assertions are verified by astack check-plan and bun test."
+  ]
+}
