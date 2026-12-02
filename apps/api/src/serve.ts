@@ -47,6 +47,8 @@ const app = createApiApp({
   spaceDb,
   jwks: { jwksUrl },
   issuerBaseUrl,
+  portalBaseUrl:
+    process.env.ALMETIA_APP_URL ?? corsOrigins[0] ?? "http://localhost:3601",
   corsOrigins,
   jobTransport: transport,
   rateLimit: { windowMs: 60_000, maxRequests: rateLimitMax },

@@ -13,6 +13,11 @@ import {
 } from "../auth/jwks";
 import type { BillingDeps } from "../services/billing";
 import type { SpaceDeleteDeps } from "../services/export";
+import {
+  type AgentPolicy,
+  enforceGrantBoundary,
+  recordGrantCall,
+} from "../services/grants";
 
 export interface RestDoorMeta {
   readonly method: "GET" | "POST" | "PATCH" | "DELETE";
@@ -27,7 +32,7 @@ export interface McpDoorMeta {
   readonly destructive?: boolean;
 }
 
-export type DoorMeta =
+export type DoorMeta = { readonly agentPolicy: AgentPolicy } & (
   | {
       readonly portalOnly?: false;
       readonly rest: RestDoorMeta;
@@ -40,17 +45,19 @@ export type DoorMeta =
       readonly portalOnly: true;
       readonly reason: string;
       readonly lapsedAccess: LapsedAccessPolicy;
-    };
+    }
+);
 
 export interface TrpcContext {
   readonly spaceDb: SpaceDb;
   readonly jobTransport: JobTransport;
   readonly principal: SpacePrincipal | null;
-  readonly authFailureStatus?: 401 | 503;
+  readonly authFailureStatus?: 401 | 403 | 503;
   readonly authFailureMessage?: string;
   readonly correlationId: string;
   readonly spaceDeleteDeps?: SpaceDeleteDeps | undefined;
   readonly billingDeps?: BillingDeps | undefined;
+  readonly oauthResource?: string;
   readonly nowMs?: (() => number) | undefined;
 }
 
@@ -130,7 +137,7 @@ export const createCallerFactory = t.createCallerFactory;
 export const publicProcedure = t.procedure;
 
 export function scopedProcedure(requiredScope: DoorScopeRequirement) {
-  return t.procedure.use(async ({ ctx, meta, next }) => {
+  return t.procedure.use(async ({ ctx, meta, next, path, getRawInput }) => {
     if (ctx.principal === null) {
       if (ctx.authFailureStatus === 503) {
         throw new TRPCError({
@@ -139,37 +146,59 @@ export function scopedProcedure(requiredScope: DoorScopeRequirement) {
             ctx.authFailureMessage ?? "Authentication service unavailable",
         });
       }
+      if (ctx.authFailureStatus === 403) {
+        throw new TRPCError({
+          code: "FORBIDDEN",
+          message: ctx.authFailureMessage ?? "Agent Grant is inactive",
+        });
+      }
       throw new TRPCError({
         code: "UNAUTHORIZED",
         message: ctx.authFailureMessage ?? "Unauthorized",
       });
     }
-    if (!principalSatisfiesDoorScope(ctx.principal, requiredScope)) {
-      throw new TRPCError({
-        code: "FORBIDDEN",
-        message: `Missing required scope: ${formatDoorScopeRequirement(requiredScope)}`,
-      });
+    const principal = ctx.principal;
+    const run = async () => {
+      if (principal.grantId !== undefined) {
+        await enforceGrantBoundary(
+          ctx.spaceDb,
+          principal,
+          meta?.agentPolicy ?? { access: "owner_only" },
+          getRawInput,
+        );
+      }
+      if (!principalSatisfiesDoorScope(principal, requiredScope)) {
+        throw new TRPCError({
+          code: "FORBIDDEN",
+          message: `Missing required scope: ${formatDoorScopeRequirement(requiredScope)}`,
+        });
+      }
+      const nowMs = (ctx.nowMs ?? Date.now)();
+      if (
+        meta !== undefined &&
+        meta.lapsedAccess === "block" &&
+        !isSpaceEntitled(
+          { plan: principal.plan, trialEndsAt: principal.trialEndsAt },
+          nowMs,
+        )
+      ) {
+        throw new TRPCError({
+          code: "PAYMENT_REQUIRED",
+          message:
+            "Your Almetia trial or subscription has lapsed. Upgrade in Settings -> Billing to resume writes.",
+        });
+      }
+      return next({ ctx: { ...ctx, principal } });
+    };
+
+    if (principal.grantId === undefined) return run();
+    let outcome: "allowed" | "denied" = "denied";
+    try {
+      const result = await run();
+      if (result.ok) outcome = "allowed";
+      return result;
+    } finally {
+      await recordGrantCall(ctx.spaceDb, principal, path, outcome);
     }
-    const nowMs = (ctx.nowMs ?? Date.now)();
-    if (
-      meta !== undefined &&
-      meta.lapsedAccess === "block" &&
-      !isSpaceEntitled(
-        { plan: ctx.principal.plan, trialEndsAt: ctx.principal.trialEndsAt },
-        nowMs,
-      )
-    ) {
-      throw new TRPCError({
-        code: "PAYMENT_REQUIRED",
-        message:
-          "Your Almetia trial or subscription has lapsed. Upgrade in Settings -> Billing to resume writes.",
-      });
-    }
-    return next({
-      ctx: {
-        ...ctx,
-        principal: ctx.principal,
-      },
-    });
   });
 }

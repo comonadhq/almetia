@@ -46,6 +46,7 @@ import {
   inArray,
   isNull,
   or,
+  sql,
   TransactionRollbackError,
 } from "drizzle-orm";
 import { z } from "zod";
@@ -369,7 +370,9 @@ export interface SpaceProjectPauseScope {
 export async function resolveSpaceProjectPauseScope(
   tx: AlmetiaDb,
   spaceId: string,
+  options?: { readonly isAgent?: boolean },
 ): Promise<SpaceProjectPauseScope> {
+  const isAgent = options?.isAgent ?? false;
   const activeProjectRows = await tx
     .select({
       id: projects.id,
@@ -445,38 +448,58 @@ export async function resolveSpaceProjectPauseScope(
 
   const activeDocIds =
     allDocIds.size > 0
-      ? new Set(
-          (
-            await tx
-              .select({ id: documents.id })
-              .from(documents)
-              .where(
-                and(
-                  eq(documents.spaceId, spaceId),
-                  inArray(documents.id, Array.from(allDocIds)),
-                  isNull(documents.deletedAt),
-                ),
-              )
-          ).map((r) => r.id),
-        )
+      ? isAgent
+        ? new Set(
+            Array.from(
+              await tx.execute<{ id: string }>(
+                sql`select id::text as id from private.grant_document_ids('recall:read') as id`,
+              ),
+            )
+              .map((r) => r.id)
+              .filter((id) => allDocIds.has(id)),
+          )
+        : new Set(
+            (
+              await tx
+                .select({ id: documents.id })
+                .from(documents)
+                .where(
+                  and(
+                    eq(documents.spaceId, spaceId),
+                    inArray(documents.id, Array.from(allDocIds)),
+                    isNull(documents.deletedAt),
+                  ),
+                )
+            ).map((r) => r.id),
+          )
       : new Set<string>();
 
   const activeNoteIds =
     allNoteIds.size > 0
-      ? new Set(
-          (
-            await tx
-              .select({ id: notes.id })
-              .from(notes)
-              .where(
-                and(
-                  eq(notes.spaceId, spaceId),
-                  inArray(notes.id, Array.from(allNoteIds)),
-                  isNull(notes.deletedAt),
-                ),
-              )
-          ).map((r) => r.id),
-        )
+      ? isAgent
+        ? new Set(
+            Array.from(
+              await tx.execute<{ id: string }>(
+                sql`select id::text as id from private.grant_note_ids('recall:read') as id`,
+              ),
+            )
+              .map((r) => r.id)
+              .filter((id) => allNoteIds.has(id)),
+          )
+        : new Set(
+            (
+              await tx
+                .select({ id: notes.id })
+                .from(notes)
+                .where(
+                  and(
+                    eq(notes.spaceId, spaceId),
+                    inArray(notes.id, Array.from(allNoteIds)),
+                    isNull(notes.deletedAt),
+                  ),
+                )
+            ).map((r) => r.id),
+          )
       : new Set<string>();
 
   const highlightFilters = [];
@@ -491,16 +514,31 @@ export async function resolveSpaceProjectPauseScope(
 
   const activeHighlights =
     highlightFilters.length > 0
-      ? await tx
-          .select({ id: highlights.id, documentId: highlights.documentId })
-          .from(highlights)
-          .where(
-            and(
-              eq(highlights.spaceId, spaceId),
-              isNull(highlights.deletedAt),
-              or(...highlightFilters),
+      ? isAgent
+        ? Array.from(
+            await tx.execute<{ id: string; document_id: string | null }>(
+              sql`select highlight_id::text as id, document_id::text as document_id from private.grant_recall_highlight_links()`,
             ),
           )
+            .map((row) => ({
+              id: row.id,
+              documentId: row.document_id,
+            }))
+            .filter(
+              (row) =>
+                allHlIds.has(row.id) ||
+                (row.documentId !== null && activeDocIds.has(row.documentId)),
+            )
+        : await tx
+            .select({ id: highlights.id, documentId: highlights.documentId })
+            .from(highlights)
+            .where(
+              and(
+                eq(highlights.spaceId, spaceId),
+                isNull(highlights.deletedAt),
+                or(...highlightFilters),
+              ),
+            )
       : [];
 
   const subjectMembershipCounts = new Map<
@@ -663,12 +701,15 @@ export async function listLearningEnrolments(
   tx: AlmetiaDb,
   spaceId: string,
   input: LearningListEnrolmentsInput,
+  options?: { readonly isAgent?: boolean },
 ): Promise<
   LearningOutcome<{ readonly enrolments: readonly LearningEnrolmentDto[] }>
 > {
   let allowedSubjectKeys: ReadonlySet<string> | null = null;
   if (input.projectId !== undefined) {
-    const scope = await resolveSpaceProjectPauseScope(tx, spaceId);
+    const scope = await resolveSpaceProjectPauseScope(tx, spaceId, {
+      isAgent: options?.isAgent ?? false,
+    });
     if (!scope.projectsById.has(input.projectId)) {
       return { kind: "not_found", message: "Project not found" };
     }
@@ -1352,19 +1393,47 @@ export async function recordReviewEvents(
   return { outcomes };
 }
 
+export function resolveDocumentEligibilityStatuses(row: {
+  readonly documentReadingStatus: string | null;
+  readonly documentBrainStatus: string | null;
+  readonly documentIsUnreadNone: boolean;
+}): {
+  readonly documentReadingStatus: string | null;
+  readonly documentBrainStatus: string | null;
+} {
+  if (
+    row.documentReadingStatus === null &&
+    row.documentBrainStatus === null &&
+    row.documentIsUnreadNone
+  ) {
+    return {
+      documentReadingStatus: "inbox",
+      documentBrainStatus: "none",
+    };
+  }
+  return {
+    documentReadingStatus: row.documentReadingStatus,
+    documentBrainStatus: row.documentBrainStatus,
+  };
+}
+
 export async function getDailyReviewPlan(
   tx: AlmetiaDb,
   spaceId: string,
   input: DailyReviewQueryInput,
   now: Date = new Date(),
+  options?: { readonly isAgent?: boolean },
 ): Promise<LearningOutcome<DailyReviewPlanDto>> {
+  const isAgent = options?.isAgent ?? false;
   const seed =
     input.seed ??
     now.getUTCFullYear() * 10000 +
       (now.getUTCMonth() + 1) * 100 +
       now.getUTCDate();
 
-  const pauseScope = await resolveSpaceProjectPauseScope(tx, spaceId);
+  const pauseScope = await resolveSpaceProjectPauseScope(tx, spaceId, {
+    isAgent,
+  });
 
   let targetProjectSubjects: ReadonlySet<string> | null = null;
   if (input.projectId !== undefined) {
@@ -1395,6 +1464,11 @@ export async function getDailyReviewPlan(
       highlightId: learningEnrolments.highlightId,
       noteId: learningEnrolments.noteId,
       status: learningEnrolments.status,
+      pausedByProject: isAgent
+        ? sql<boolean>`private.subject_paused_by_project(${learningEnrolments.highlightId}, ${learningEnrolments.noteId})`.as(
+            "paused_by_project",
+          )
+        : sql<boolean>`false`.as("paused_by_project"),
     })
     .from(learningEnrolments)
     .where(
@@ -1406,6 +1480,7 @@ export async function getDailyReviewPlan(
     );
 
   const activeSubjectKeys = new Set<string>();
+  const agentPausedSubjectKeys = new Set<string>();
   const enrolledHighlightIds: string[] = [];
   const enrolledNoteIds: string[] = [];
 
@@ -1416,6 +1491,9 @@ export async function getDailyReviewPlan(
       continue;
     }
     activeSubjectKeys.add(key);
+    if (row.pausedByProject) {
+      agentPausedSubjectKeys.add(key);
+    }
     if (row.highlightId !== null) {
       enrolledHighlightIds.push(row.highlightId);
     } else if (row.noteId !== null) {
@@ -1454,6 +1532,11 @@ export async function getDailyReviewPlan(
             documentAuthor: documents.author,
             documentReadingStatus: documents.readingStatus,
             documentBrainStatus: documents.brainStatus,
+            documentIsUnreadNone: isAgent
+              ? sql<boolean>`private.highlight_from_unread_none_document(${highlights.id})`.as(
+                  "document_is_unread_none",
+                )
+              : sql<boolean>`false`.as("document_is_unread_none"),
           })
           .from(highlights)
           .leftJoin(documents, eq(documents.id, highlights.documentId))
@@ -1489,7 +1572,14 @@ export async function getDailyReviewPlan(
   const noteById = new Map(noteRows.map((row) => [row.id, row]));
 
   const cardRows = await tx
-    .select()
+    .select({
+      card: recallCards,
+      documentIsUnreadNone: isAgent
+        ? sql<boolean>`coalesce(private.highlight_from_unread_none_document(${recallCards.highlightId}), false)`.as(
+            "document_is_unread_none",
+          )
+        : sql<boolean>`false`.as("document_is_unread_none"),
+    })
     .from(recallCards)
     .where(
       and(eq(recallCards.spaceId, spaceId), isNull(recallCards.deletedAt)),
@@ -1525,10 +1615,13 @@ export async function getDailyReviewPlan(
   }
 
   const isPausedByProject = (key: string) =>
-    input.projectId === undefined && pauseScope.pausedOnlySubjectKeys.has(key);
+    input.projectId === undefined &&
+    (isAgent
+      ? agentPausedSubjectKeys.has(key)
+      : pauseScope.pausedOnlySubjectKeys.has(key));
 
   const recallCandidates = cardRows
-    .map((cardRow) => {
+    .map(({ card: cardRow, documentIsUnreadNone }) => {
       const key = subjectKeyFromColumns(cardRow.highlightId, cardRow.noteId);
       if (key === null || !activeSubjectKeys.has(key)) return null;
       const subject: LearningSubject =
@@ -1541,14 +1634,23 @@ export async function getDailyReviewPlan(
           : undefined;
       const nt =
         cardRow.noteId !== null ? noteById.get(cardRow.noteId) : undefined;
-      if (hl === undefined && nt === undefined) return null;
+      if (!isAgent && hl === undefined && nt === undefined) return null;
+
+      const docStatuses =
+        hl !== undefined
+          ? resolveDocumentEligibilityStatuses(hl)
+          : resolveDocumentEligibilityStatuses({
+              documentReadingStatus: null,
+              documentBrainStatus: null,
+              documentIsUnreadNone,
+            });
 
       return {
         subjectKey: key,
         enrolled: true,
         pausedByProject: isPausedByProject(key),
-        documentReadingStatus: hl?.documentReadingStatus ?? null,
-        documentBrainStatus: hl?.documentBrainStatus ?? null,
+        documentReadingStatus: docStatuses.documentReadingStatus,
+        documentBrainStatus: docStatuses.documentBrainStatus,
         card: {
           id: cardRow.id,
           mode: asRecallMode(cardRow.mode),
@@ -1583,12 +1685,13 @@ export async function getDailyReviewPlan(
   const rediscoverCandidates = [
     ...highlightRows.map((hl) => {
       const key = `highlight:${hl.id}`;
+      const docStatuses = resolveDocumentEligibilityStatuses(hl);
       return {
         subjectKey: key,
         enrolled: true,
         pausedByProject: isPausedByProject(key),
-        documentReadingStatus: hl.documentReadingStatus,
-        documentBrainStatus: hl.documentBrainStatus,
+        documentReadingStatus: docStatuses.documentReadingStatus,
+        documentBrainStatus: docStatuses.documentBrainStatus,
         isFavorite: hl.isFavorite,
         lastSeenAt: lastSeenByKey.get(key) ?? null,
         createdAt: hl.createdAt,
@@ -1622,12 +1725,13 @@ export async function getDailyReviewPlan(
   const reflectCandidates = [
     ...highlightRows.map((hl) => {
       const key = `highlight:${hl.id}`;
+      const docStatuses = resolveDocumentEligibilityStatuses(hl);
       return {
         subjectKey: key,
         enrolled: true,
         pausedByProject: isPausedByProject(key),
-        documentReadingStatus: hl.documentReadingStatus,
-        documentBrainStatus: hl.documentBrainStatus,
+        documentReadingStatus: docStatuses.documentReadingStatus,
+        documentBrainStatus: docStatuses.documentBrainStatus,
         lastReflectedAt: lastReflectedByKey.get(key) ?? null,
         createdAt: hl.createdAt,
         subject: { kind: "highlight" as const, highlightId: hl.id },

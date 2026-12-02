@@ -329,7 +329,7 @@ describe("B17 export, restore, and interactive Space deletion", () => {
       },
       body: JSON.stringify({}),
     });
-    expect(oauthExportResp.status).toBe(200);
+    expect(oauthExportResp.status).toBe(403);
 
     const fullExportResp = await app.request("/v1/export", {
       method: "POST",

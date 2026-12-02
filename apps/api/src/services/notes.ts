@@ -34,6 +34,7 @@ import {
   isNull,
   ne,
   or,
+  sql,
   TransactionRollbackError,
 } from "drizzle-orm";
 
@@ -924,6 +925,84 @@ export async function createNote(
     }
     throw error;
   }
+}
+
+export async function updateAgentNote(
+  tx: AlmetiaDb,
+  spaceId: string,
+  input: NoteUpdateInput,
+): Promise<NoteOutcome<NoteWriteResultDto>> {
+  if (input.slug !== undefined || input.links !== undefined) {
+    return {
+      kind: "conflict",
+      message:
+        "Agent Grants can change a Note's title and Markdown, with its existing links",
+    };
+  }
+  const target = and(
+    eq(notes.spaceId, spaceId),
+    eq(notes.id, input.id),
+    isNull(notes.deletedAt),
+  );
+  const [existing] = await tx.select().from(notes).where(target).for("update");
+  if (existing === undefined)
+    return { kind: "not_found", message: "Note not found" };
+  if (input.bodyMarkdown !== undefined) {
+    const referenceKeys = (body: string) =>
+      collectUniqueNoteLinks(body)
+        .map(({ toType, toId, relation }) => `${toType}:${toId}:${relation}`)
+        .sort()
+        .join(",");
+    if (
+      referenceKeys(input.bodyMarkdown) !== referenceKeys(existing.bodyMarkdown)
+    ) {
+      return {
+        kind: "conflict",
+        message: "Editing a Note's typed links requires an owner session",
+      };
+    }
+  }
+  const [updated] = await tx
+    .update(notes)
+    .set({
+      title: input.title?.trim(),
+      bodyMarkdown: input.bodyMarkdown,
+    })
+    .where(target)
+    .returning();
+  if (updated === undefined)
+    return { kind: "not_found", message: "Note not found" };
+  if (
+    updated.title !== existing.title ||
+    updated.bodyMarkdown !== existing.bodyMarkdown
+  ) {
+    const embedding = await embedNoteChunk(updated.title, updated.bodyMarkdown);
+    if (embedding.length === 1536) {
+      const vectorLiteral = `[${embedding.join(",")}]`;
+      await tx.execute(
+        sql`select private.set_agent_chunk_embedding('note', ${updated.id}::uuid, ${vectorLiteral}::extensions.vector(1536))`,
+      );
+    }
+  }
+  const detail = await getNoteById(tx, spaceId, input.id);
+  if (detail.kind !== "ok") return detail;
+  const links = detail.value.outgoingLinks.flatMap(
+    ({ id, toType, toId, relation }) =>
+      relation === "related_ai" ? [] : [{ id, toType, toId, relation }],
+  );
+  return {
+    kind: "ok",
+    value: {
+      ...detail.value,
+      reconciledLinks: {
+        inserted: 0,
+        deleted: 0,
+        reactivated: 0,
+        retained: links.length,
+        links,
+      },
+    },
+  };
 }
 
 /** Updates an Evergreen Note by ID, re-indexes its chunk, and reconciles typed links atomically. */

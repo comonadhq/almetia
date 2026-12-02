@@ -88,6 +88,24 @@ describe("withSpaceTransaction", () => {
     expect(roleCheck?.claims).toBe("");
   });
 
+  test("binds the agent role and grant claim only inside the transaction", async () => {
+    const grantId = "6e3d8de8-479c-4830-afdc-1cfeeebc4a31";
+    const [row] = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_A, role: "almetia_agent", grantId },
+      (tx) =>
+        tx.execute(
+          sql`select current_user as role, current_setting('request.jwt.claims')::jsonb as claims`,
+        ),
+    );
+    expect(row).toMatchObject({
+      role: "almetia_agent",
+      claims: { sub: USER_A, role: "almetia_agent", grant_id: grantId },
+    });
+    const [reset] = await spaceDb.client`select current_user as role`;
+    expect(reset?.role).toBe("postgres");
+  });
+
   test("rolls back partial writes when callback throws", async () => {
     const beforeCount = await withSpaceTransaction(
       spaceDb,

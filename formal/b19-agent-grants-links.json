@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "specs": ["formal/b19-agent-grants-contract.md"],
+  "tests": [
+    "tooling/e2e/pilot-m6/grants.test.ts",
+    "tooling/parity/doors.test.ts",
+    "tooling/ui-controls.test.ts",
+    "tooling/e2e/ui-smoke-agent-grants.spec.ts"
+  ],
+  "links": [
+    {
+      "criterion": "B19-SQL-1",
+      "controls": ["b19-grant-sql"]
+    },
+    {
+      "criterion": "B19-ISOLATION-1",
+      "controls": ["b19-source-gate"]
+    },
+    {
+      "criterion": "B19-AUDIT-1",
+      "controls": ["b19-audit-revoke"]
+    },
+    {
+      "criterion": "B19-OAUTH-PARITY-1",
+      "controls": ["b19-oauth-parity", "parity-doors"]
+    },
+    {
+      "criterion": "B19-UI-1",
+      "controls": ["b19-portal-grants", "raw-controls", "b19-ui-smoke"]
+    }
+  ],
+  "exemptions": []
+}

@@ -11,6 +11,7 @@ export interface ExposedDoorDescriptor {
   readonly mcp: McpDoorMeta;
   readonly scope: DoorScopeRequirement;
   readonly lapsedAccess: LapsedAccessPolicy;
+  readonly agentPolicy: DoorMeta["agentPolicy"];
   readonly inputSchema?: z.ZodType;
 }
 
@@ -18,6 +19,7 @@ export interface PortalOnlyDescriptor {
   readonly path: string;
   readonly reason: string;
   readonly lapsedAccess: LapsedAccessPolicy;
+  readonly agentPolicy: DoorMeta["agentPolicy"];
 }
 
 export interface DoorInventory {
@@ -70,6 +72,7 @@ export function inspectDoorInventory(router: AppRouter): DoorInventory {
         path,
         reason: meta.reason,
         lapsedAccess: meta.lapsedAccess,
+        agentPolicy: meta.agentPolicy,
       });
       continue;
     }
@@ -81,6 +84,7 @@ export function inspectDoorInventory(router: AppRouter): DoorInventory {
       mcp: meta.mcp,
       scope: meta.scope,
       lapsedAccess: meta.lapsedAccess,
+      agentPolicy: meta.agentPolicy,
       ...(meta.inputSchema !== undefined
         ? { inputSchema: meta.inputSchema }
         : {}),

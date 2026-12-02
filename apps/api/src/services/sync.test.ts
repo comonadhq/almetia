@@ -19,7 +19,8 @@ import {
 import { createInMemoryJobTransport, type JobTransport } from "@almetia/jobs";
 import { SyncPushInputSchema } from "@almetia/schemas";
 import { and, eq } from "drizzle-orm";
-import { ALL_SCOPES, type SpacePrincipal } from "../auth/jwks";
+import { API_SCOPES } from "@almetia/schemas";
+import { type SpacePrincipal } from "../auth/jwks";
 import { pullSpaceDelta, pushSpaceOps, validatePushOpScope } from "./sync";
 
 const DB_URL =
@@ -53,7 +54,7 @@ describe("apps/api sync.push and 8-table sync.pull service (B11/S1)", () => {
       kind: "jwt",
       userId: USER_ID,
       spaceId,
-      scopes: [...ALL_SCOPES],
+      scopes: [...API_SCOPES],
       plan: "beta",
       trialEndsAt: null,
     };

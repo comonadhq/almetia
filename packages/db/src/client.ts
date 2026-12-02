@@ -4,7 +4,7 @@ import postgres, { type Sql } from "postgres";
 import * as schema from "./schema/index.generated";
 
 export type AlmetiaDb = PostgresJsDatabase<typeof schema>;
-export type SpaceRole = "authenticated" | "anon";
+export type SpaceRole = "authenticated" | "anon" | "almetia_agent";
 
 export interface SpaceDb {
   readonly db: AlmetiaDb;
@@ -20,6 +20,7 @@ export interface DbConfig {
 export interface SpaceClaims {
   readonly userId: string | null;
   readonly role: SpaceRole;
+  readonly grantId?: string;
 }
 
 export interface SpaceTransactionOptions {
@@ -49,10 +50,11 @@ export async function withSpaceTransaction<T>(
   run: (tx: AlmetiaDb) => Promise<T>,
   options?: SpaceTransactionOptions,
 ): Promise<T> {
-  const jwtPayload =
-    claims.userId === null
-      ? JSON.stringify({ role: claims.role })
-      : JSON.stringify({ sub: claims.userId, role: claims.role });
+  const jwtPayload = JSON.stringify({
+    role: claims.role,
+    ...(claims.userId === null ? {} : { sub: claims.userId }),
+    ...(claims.role === "almetia_agent" ? { grant_id: claims.grantId } : {}),
+  });
   const subValue = claims.userId ?? "";
 
   return spaceDb.db.transaction(async (tx) => {
@@ -61,6 +63,8 @@ export async function withSpaceTransaction<T>(
     );
     if (claims.role === "authenticated") {
       await tx.execute(sql`set local role authenticated`);
+    } else if (claims.role === "almetia_agent") {
+      await tx.execute(sql`set local role almetia_agent`);
     } else {
       await tx.execute(sql`set local role anon`);
     }

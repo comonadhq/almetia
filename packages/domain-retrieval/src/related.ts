@@ -1,4 +1,8 @@
-import { type SpaceDbService, withSpaceTxEffect } from "@almetia/runtime";
+import {
+  type SpaceClaims,
+  type SpaceDbService,
+  withSpaceTxEffect,
+} from "@almetia/runtime";
 import { sql } from "drizzle-orm";
 import { Effect } from "effect";
 import { z } from "zod";
@@ -8,6 +12,7 @@ import { RetrievalError } from "./search";
 
 export interface RelatedHighlightsInput {
   readonly userId: string;
+  readonly claims?: SpaceClaims;
   readonly spaceId: string;
   readonly excludeDocumentId: string;
   readonly queryText: string;
@@ -131,10 +136,32 @@ export function findRelatedHighlights(
   }
 
   return withSpaceTxEffect(
-    { userId: input.userId, role: "authenticated" },
+    input.claims ?? { userId: input.userId, role: "authenticated" },
     (tx) =>
       Effect.tryPromise({
         try: async () => {
+          const isAgent = input.claims?.role === "almetia_agent";
+          const sourceKind = isAgent ? sql`null::text` : sql`s.kind`;
+          const sourceJoin = isAgent
+            ? sql.empty()
+            : sql`left join public.sources s on s.id = d.source_id`;
+          const parentEligiblePredicate = isAgent
+            ? sql`and (
+                  h.document_id is null
+                  or (
+                    h.document_id <> ${input.excludeDocumentId}::uuid
+                    and private.highlight_search_eligible(h.id, 'evergreen')
+                  )
+                )`
+            : sql`and (
+                  h.document_id is null
+                  or (
+                    d.id is not null
+                    and d.deleted_at is null
+                    and d.id <> ${input.excludeDocumentId}::uuid
+                    and d.brain_status = 'evergreen'
+                  )
+                )`;
           let ftsRows: z.infer<typeof RawRelatedRowSchema>[] = [];
           if (orQuery.length > 0) {
             const ftsRaw = await tx.execute(sql`
@@ -143,25 +170,17 @@ export function findRelatedHighlights(
                 d.id::text as document_id,
                 coalesce(d.title, h.attributed_work, h.attributed_to) as document_title,
                 coalesce(d.author, h.attributed_to) as document_author,
-                s.kind as source_kind,
+                ${sourceKind} as source_kind,
                 h.text as text,
                 h.note as note,
                 c.content as content
               from public.chunks c
               inner join public.highlights h on h.id = c.highlight_id
               left join public.documents d on d.id = h.document_id
-              left join public.sources s on s.id = d.source_id
+              ${sourceJoin}
               where c.deleted_at is null
                 and h.deleted_at is null
-                and (
-                  h.document_id is null
-                  or (
-                    d.id is not null
-                    and d.deleted_at is null
-                    and d.id <> ${input.excludeDocumentId}::uuid
-                    and d.brain_status = 'evergreen'
-                  )
-                )
+                ${parentEligiblePredicate}
                 and c.tsv @@ to_tsquery('english', ${orQuery})
               order by ts_rank_cd(c.tsv, to_tsquery('english', ${orQuery})) desc
               limit ${candidateLimit}
@@ -183,25 +202,17 @@ export function findRelatedHighlights(
                 d.id::text as document_id,
                 coalesce(d.title, h.attributed_work, h.attributed_to) as document_title,
                 coalesce(d.author, h.attributed_to) as document_author,
-                s.kind as source_kind,
+                ${sourceKind} as source_kind,
                 h.text as text,
                 h.note as note,
                 c.content as content
               from public.chunks c
               inner join public.highlights h on h.id = c.highlight_id
               left join public.documents d on d.id = h.document_id
-              left join public.sources s on s.id = d.source_id
+              ${sourceJoin}
               where c.deleted_at is null
                 and h.deleted_at is null
-                and (
-                  h.document_id is null
-                  or (
-                    d.id is not null
-                    and d.deleted_at is null
-                    and d.id <> ${input.excludeDocumentId}::uuid
-                    and d.brain_status = 'evergreen'
-                  )
-                )
+                ${parentEligiblePredicate}
                 and c.embedding is not null
               order by c.embedding operator(extensions.<=>) ${vectorLiteral}::extensions.vector asc
               limit ${candidateLimit}

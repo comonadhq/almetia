@@ -119,6 +119,12 @@
       "apps/app/src/app/**/notes/**",
       "apps/app/src/components/notes/**",
       "packages/ui/src/notes-parts*"
+    ],
+    "tooling/e2e/ui-smoke-agent-grants.spec.ts": [
+      "tooling/e2e/ui-smoke-agent-grants.spec.ts",
+      "apps/app/src/app/**/settings/**",
+      "apps/app/src/app/**/oauth/**",
+      "apps/app/src/components/settings/**"
     ]
   },
   "pathTestMap": {
@@ -186,6 +192,8 @@
     "lefthook.yml": ["tooling/ci-hooks.test.ts"],
     "AGENTS.md": ["tooling/ci-affected.test.ts"],
     "docs/ci/baseline.{json,md}": ["tooling/ci-baseline.test.ts"],
+    "packages/schemas/src/grants.ts": ["tooling/e2e/pilot-m6/grants.test.ts"],
+    "apps/api/src/services/grants.ts": ["tooling/e2e/pilot-m6/grants.test.ts"],
     "docs/plans/almetia-pilot/**": ["tooling/m6-plan.test.ts"],
     "docs/adr/**": ["tooling/m6-plan.test.ts"]
   }

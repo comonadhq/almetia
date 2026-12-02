@@ -1,3 +1,4 @@
+import { sessionClaimsForPrincipal } from "../auth/jwks";
 import { createHash } from "node:crypto";
 import type { CanonicalImportBatch } from "@almetia/connectors";
 import {
@@ -65,7 +66,7 @@ export async function createCaptureUpload(
 
   const row = await withSpaceTransaction(
     spaceDb,
-    { userId: actor.userId, role: "authenticated" },
+    sessionClaimsForPrincipal(actor),
     async (tx) => {
       const inserted = await tx
         .insert(captureUploads)
@@ -122,7 +123,7 @@ export async function loadCaptureUpload(
 > {
   const row = await withSpaceTransaction(
     spaceDb,
-    { userId: actor.userId, role: "authenticated" },
+    sessionClaimsForPrincipal(actor),
     async (tx) => {
       const rows = await tx
         .select()

@@ -53,6 +53,7 @@ import {
 } from "drizzle-orm";
 import { z } from "zod";
 import { type SpacePrincipal, sha256Hex } from "../auth/jwks";
+import { sessionClaimsForPrincipal } from "../auth/jwks";
 import {
   createHighlightAndIndex,
   createStandaloneHighlight,
@@ -2293,7 +2294,7 @@ export async function pushSpaceOps(
 
   const results = await withSpaceTransaction(
     spaceDb,
-    { userId: principal.userId, role: "authenticated" },
+    sessionClaimsForPrincipal(principal),
     async (tx) => {
       const batchResults: SyncPushOpResult[] = [];
       const seenInBatch = new Map<
@@ -2452,7 +2453,7 @@ export async function pushSpaceOps(
       try {
         await withSpaceTransaction(
           spaceDb,
-          { userId: principal.userId, role: "authenticated" },
+          sessionClaimsForPrincipal(principal),
           async (tx) => {
             await tx
               .update(documents)

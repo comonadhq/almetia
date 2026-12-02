@@ -1,5 +1,6 @@
 import type { AppRouter } from "@almetia/api/trpc";
 import {
+  type ApiScope,
   type BillingCheckoutResult,
   BillingCheckoutResultSchema,
   type BillingInterval,
@@ -1592,23 +1593,64 @@ export function rotateSpaceInboxSlug(
   );
 }
 
-export const API_SCOPES = [
-  "space:read",
-  "space:write",
-  "documents:read",
-  "documents:write",
-  "highlights:read",
-  "highlights:write",
-  "recall:read",
-  "recall:write",
-  "brain:read",
-  "brain:write",
-  "projects:read",
-  "projects:write",
-  "capture:read",
-  "capture:write",
-] as const;
-export type ApiScope = (typeof API_SCOPES)[number];
+export { API_SCOPES, type ApiScope } from "@almetia/schemas";
+
+async function runGrantDoor<T>(invoke: () => Promise<T>): Promise<T> {
+  try {
+    return await invoke();
+  } catch (error) {
+    throw mapTrpcError(error);
+  }
+}
+
+export function listAgentGrants(client: AlmetiaApiClient) {
+  return runGrantDoor(() => client.trpc.grants.list.query({}));
+}
+
+export function previewAgentGrant(
+  client: AlmetiaApiClient,
+  input: RouterInputs["grants"]["preview"],
+) {
+  return runGrantDoor(() => client.trpc.grants.preview.query(input));
+}
+
+export function createAgentGrant(
+  client: AlmetiaApiClient,
+  input: RouterInputs["grants"]["create"],
+) {
+  return runGrantDoor(() => client.trpc.grants.create.mutate(input));
+}
+
+export function updateAgentGrant(
+  client: AlmetiaApiClient,
+  input: RouterInputs["grants"]["update"],
+) {
+  return runGrantDoor(() => client.trpc.grants.update.mutate(input));
+}
+
+export function revokeAgentGrant(client: AlmetiaApiClient, id: string) {
+  return runGrantDoor(() => client.trpc.grants.revoke.mutate({ id }));
+}
+
+export function listAgentGrantEvents(client: AlmetiaApiClient, id: string) {
+  return runGrantDoor(() => client.trpc.grants.events.query({ id }));
+}
+
+export function inspectOAuthClient(
+  client: AlmetiaApiClient,
+  input: RouterInputs["grants"]["inspectOAuthClient"],
+) {
+  return runGrantDoor(() => client.trpc.grants.inspectOAuthClient.query(input));
+}
+
+export function authorizeOAuthClient(
+  client: AlmetiaApiClient,
+  input: RouterInputs["grants"]["authorizeOAuthClient"],
+) {
+  return runGrantDoor(() =>
+    client.trpc.grants.authorizeOAuthClient.mutate(input),
+  );
+}
 
 export const ApiTokenItemSchema = z.object({
   id: z.string(),

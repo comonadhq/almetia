@@ -51,11 +51,13 @@ import {
   isNull,
   ne,
   or,
+  sql,
   TransactionRollbackError,
 } from "drizzle-orm";
 import { Data, Effect, type Layer } from "effect";
 import { z } from "zod";
 import {
+  resolveDocumentEligibilityStatuses,
   resolveSpaceProjectPauseScope,
   setLearningEnrolment,
   subjectKeyFromColumns,
@@ -790,6 +792,55 @@ async function refreshHighlightChunk(
   }
 }
 
+export async function updateAgentHighlight(
+  tx: AlmetiaDb,
+  spaceId: string,
+  input: HighlightUpdateInput,
+): Promise<StandaloneHighlightOutcome<{ readonly highlight: HighlightDto }>> {
+  const { id, note, color, isFavorite, ...otherFields } = input;
+  if (Object.keys(otherFields).length > 0) {
+    return {
+      kind: "bad_request",
+      message:
+        "Agent Grants can change a Highlight's note, color, and favorite status",
+    };
+  }
+  const target = and(
+    eq(highlights.spaceId, spaceId),
+    eq(highlights.id, id),
+    isNull(highlights.deletedAt),
+  );
+  const [existing] = await tx
+    .select({ note: highlights.note })
+    .from(highlights)
+    .where(target)
+    .for("update");
+  if (existing === undefined) {
+    return { kind: "not_found", message: "Highlight not found" };
+  }
+  const [updated] = await tx
+    .update(highlights)
+    .set({ note, color, isFavorite })
+    .where(target)
+    .returning();
+  if (updated === undefined) {
+    return { kind: "not_found", message: "Highlight not found" };
+  }
+  if (updated.note !== existing.note) {
+    const chunkContent = updated.note
+      ? `${updated.text}\n\nNote: ${updated.note}`
+      : updated.text;
+    const embedding = await embedQueryText(chunkContent);
+    if (embedding.length === 1536) {
+      const vectorLiteral = `[${embedding.join(",")}]`;
+      await tx.execute(
+        sql`select private.set_agent_chunk_embedding('highlight', ${updated.id}::uuid, ${vectorLiteral}::extensions.vector(1536))`,
+      );
+    }
+  }
+  return { kind: "ok", value: { highlight: serializeHighlightRow(updated) } };
+}
+
 export async function updateHighlightById(
   tx: AlmetiaDb,
   spaceId: string,
@@ -1276,7 +1327,9 @@ export async function getDailyRecallQueue(
   spaceId: string,
   limit: number,
   now: Date = new Date(),
+  options?: { readonly isAgent?: boolean },
 ) {
+  const isAgent = options?.isAgent ?? false;
   const [rows, activeEnrolments, pauseScope] = await Promise.all([
     tx
       .select({
@@ -1290,6 +1343,11 @@ export async function getDailyRecallQueue(
         documentAuthor: documents.author,
         documentReadingStatus: documents.readingStatus,
         documentBrainStatus: documents.brainStatus,
+        documentIsUnreadNone: isAgent
+          ? sql<boolean>`coalesce(private.highlight_from_unread_none_document(${recallCards.highlightId}), false)`.as(
+              "document_is_unread_none",
+            )
+          : sql<boolean>`false`.as("document_is_unread_none"),
         noteTitle: notes.title,
       })
       .from(recallCards)
@@ -1304,6 +1362,11 @@ export async function getDailyRecallQueue(
       .select({
         highlightId: learningEnrolments.highlightId,
         noteId: learningEnrolments.noteId,
+        pausedByProject: isAgent
+          ? sql<boolean>`private.subject_paused_by_project(${learningEnrolments.highlightId}, ${learningEnrolments.noteId})`.as(
+              "paused_by_project",
+            )
+          : sql<boolean>`false`.as("paused_by_project"),
       })
       .from(learningEnrolments)
       .where(
@@ -1313,14 +1376,20 @@ export async function getDailyRecallQueue(
           isNull(learningEnrolments.deletedAt),
         ),
       ),
-    resolveSpaceProjectPauseScope(tx, spaceId),
+    isAgent
+      ? Promise.resolve(null)
+      : resolveSpaceProjectPauseScope(tx, spaceId),
   ]);
 
   const activeSubjectKeys = new Set<string>();
+  const agentPausedSubjectKeys = new Set<string>();
   for (const row of activeEnrolments) {
     const key = subjectKeyFromColumns(row.highlightId, row.noteId);
     if (key !== null) {
       activeSubjectKeys.add(key);
+      if (row.pausedByProject) {
+        agentPausedSubjectKeys.add(key);
+      }
     }
   }
 
@@ -1329,6 +1398,12 @@ export async function getDailyRecallQueue(
       row.card.highlightId,
       row.card.noteId,
     );
+    const docStatuses = resolveDocumentEligibilityStatuses(row);
+    const pausedByProject =
+      subjectKey !== null &&
+      (isAgent
+        ? agentPausedSubjectKeys.has(subjectKey)
+        : (pauseScope?.pausedOnlySubjectKeys.has(subjectKey) ?? false));
     return {
       card: {
         id: row.card.id,
@@ -1345,10 +1420,9 @@ export async function getDailyRecallQueue(
         muted: row.card.muted,
       } satisfies RecallCardState,
       enrolled: subjectKey !== null && activeSubjectKeys.has(subjectKey),
-      pausedByProject:
-        subjectKey !== null && pauseScope.pausedOnlySubjectKeys.has(subjectKey),
-      documentReadingStatus: row.documentReadingStatus,
-      documentBrainStatus: row.documentBrainStatus,
+      pausedByProject,
+      documentReadingStatus: docStatuses.documentReadingStatus,
+      documentBrainStatus: docStatuses.documentBrainStatus,
       front: row.card.front,
       back: row.card.back,
       highlightId: row.card.highlightId,

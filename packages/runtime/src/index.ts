@@ -70,6 +70,8 @@ class RollbackWithCause<E> extends Error {
   }
 }
 
+export type { SpaceClaims } from "@almetia/db";
+
 export function withSpaceTxEffect<A, E>(
   claims: SpaceClaims,
   run: (tx: AlmetiaDb) => Effect.Effect<A, E>,

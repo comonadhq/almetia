@@ -14,7 +14,7 @@ import {
   resolveProjectHighlights,
   toSubjectColumns,
 } from "@almetia/schemas";
-import { and, asc, desc, eq, inArray, isNull, or } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 
 export interface ProjectSummaryDto {
   readonly id: string;
@@ -362,10 +362,24 @@ export async function deleteProject(
   };
 }
 
+async function loadAgentHighlightDocumentIds(
+  tx: AlmetiaDb,
+  docIds: ReadonlySet<string>,
+): Promise<Set<string>> {
+  if (docIds.size === 0) return new Set<string>();
+  const rows = Array.from(
+    await tx.execute<{ id: string }>(
+      sql`select id::text as id from private.grant_document_ids('highlights:read') as id`,
+    ),
+  );
+  return new Set(rows.map((r) => r.id).filter((id) => docIds.has(id)));
+}
+
 async function loadProjectCounts(
   tx: AlmetiaDb,
   spaceId: string,
   projectIds: readonly string[],
+  options?: { readonly isAgent?: boolean },
 ): Promise<
   Map<
     string,
@@ -470,13 +484,18 @@ async function loadProjectCounts(
         )
       : new Set<string>();
 
+  const highlightDocIds =
+    options?.isAgent === true
+      ? await loadAgentHighlightDocumentIds(tx, allDocIds)
+      : activeDocIds;
+
   const highlightFilters = [];
   if (allHlIds.size > 0) {
     highlightFilters.push(inArray(highlights.id, Array.from(allHlIds)));
   }
-  if (activeDocIds.size > 0) {
+  if (highlightDocIds.size > 0) {
     highlightFilters.push(
-      inArray(highlights.documentId, Array.from(activeDocIds)),
+      inArray(highlights.documentId, Array.from(highlightDocIds)),
     );
   }
 
@@ -499,28 +518,35 @@ async function loadProjectCounts(
 
   for (const projectId of projectIds) {
     const rawItems = byProject.get(projectId) ?? [];
-    const activeItems = rawItems.filter((item) => {
+    const docIds = new Set<string>();
+    const noteIds = new Set<string>();
+    const highlightItems: ItemSubject[] = [];
+    for (const item of rawItems) {
       switch (item.kind) {
         case "document":
-          return activeDocIds.has(item.documentId);
+          if (activeDocIds.has(item.documentId)) {
+            docIds.add(item.documentId);
+          }
+          if (highlightDocIds.has(item.documentId)) {
+            highlightItems.push(item);
+          }
+          break;
         case "highlight":
-          return true;
+          highlightItems.push(item);
+          break;
         case "note":
-          return activeNoteIds.has(item.noteId);
+          if (activeNoteIds.has(item.noteId)) {
+            noteIds.add(item.noteId);
+          }
+          break;
         default: {
           const exhaustive: never = item;
           return exhaustive;
         }
       }
-    });
-    const docIds = new Set<string>();
-    const noteIds = new Set<string>();
-    for (const item of activeItems) {
-      if (item.kind === "document") docIds.add(item.documentId);
-      if (item.kind === "note") noteIds.add(item.noteId);
     }
     const resolvedHighlights = resolveProjectHighlights({
-      items: activeItems,
+      items: highlightItems,
       highlights: activeHighlights,
     });
     result.set(projectId, {
@@ -540,6 +566,7 @@ export async function listProjects(
     readonly status?: ProjectStatus | undefined;
     readonly limit: number;
   },
+  options?: { readonly isAgent?: boolean },
 ): Promise<readonly ProjectSummaryDto[]> {
   const conditions = [
     eq(projects.spaceId, spaceId),
@@ -560,6 +587,7 @@ export async function listProjects(
     tx,
     spaceId,
     rows.map((r) => r.id),
+    options,
   );
 
   return rows.map((row) =>
@@ -581,12 +609,13 @@ export async function addProjectItems(
     readonly projectId: string;
     readonly items: readonly ItemSubject[];
   },
+  lockMembers = true,
 ): Promise<ProjectOutcome<ProjectItemsAddResult>> {
   const uniqueItems = deduplicateSubjects(input.items);
 
   try {
     return await tx.transaction(async (sp) => {
-      const projectRows = await sp
+      const projectQuery = sp
         .select({ id: projects.id })
         .from(projects)
         .where(
@@ -596,8 +625,10 @@ export async function addProjectItems(
             isNull(projects.deletedAt),
           ),
         )
-        .limit(1)
-        .for("share");
+        .limit(1);
+      const projectRows = await (lockMembers
+        ? projectQuery.for("share")
+        : projectQuery);
       if (projectRows[0] === undefined) {
         return { kind: "not_found", message: "Project not found" } as const;
       }
@@ -624,7 +655,7 @@ export async function addProjectItems(
       }
 
       if (docIds.length > 0) {
-        const foundDocs = await sp
+        const query = sp
           .select({ id: documents.id })
           .from(documents)
           .where(
@@ -634,8 +665,8 @@ export async function addProjectItems(
               isNull(documents.deletedAt),
             ),
           )
-          .orderBy(asc(documents.id))
-          .for("share");
+          .orderBy(asc(documents.id));
+        const foundDocs = await (lockMembers ? query.for("share") : query);
         if (foundDocs.length !== docIds.length) {
           return {
             kind: "not_found",
@@ -645,7 +676,7 @@ export async function addProjectItems(
       }
 
       if (hlIds.length > 0) {
-        const foundHighlights = await sp
+        const query = sp
           .select({ id: highlights.id })
           .from(highlights)
           .where(
@@ -655,8 +686,10 @@ export async function addProjectItems(
               isNull(highlights.deletedAt),
             ),
           )
-          .orderBy(asc(highlights.id))
-          .for("share");
+          .orderBy(asc(highlights.id));
+        const foundHighlights = await (lockMembers
+          ? query.for("share")
+          : query);
         if (foundHighlights.length !== hlIds.length) {
           return {
             kind: "not_found",
@@ -666,7 +699,7 @@ export async function addProjectItems(
       }
 
       if (noteIds.length > 0) {
-        const foundNotes = await sp
+        const query = sp
           .select({ id: notes.id })
           .from(notes)
           .where(
@@ -676,8 +709,8 @@ export async function addProjectItems(
               isNull(notes.deletedAt),
             ),
           )
-          .orderBy(asc(notes.id))
-          .for("share");
+          .orderBy(asc(notes.id));
+        const foundNotes = await (lockMembers ? query.for("share") : query);
         if (foundNotes.length !== noteIds.length) {
           return {
             kind: "not_found",
@@ -737,8 +770,9 @@ export async function removeProjectItems(
     readonly projectId: string;
     readonly items: readonly ItemSubject[];
   },
+  lockProject = true,
 ): Promise<ProjectOutcome<ProjectItemsRemoveResult>> {
-  const projectRows = await tx
+  const projectQuery = tx
     .select({ id: projects.id })
     .from(projects)
     .where(
@@ -748,8 +782,10 @@ export async function removeProjectItems(
         isNull(projects.deletedAt),
       ),
     )
-    .limit(1)
-    .for("share");
+    .limit(1);
+  const projectRows = await (lockProject
+    ? projectQuery.for("share")
+    : projectQuery);
   if (projectRows[0] === undefined) {
     return { kind: "not_found", message: "Project not found" };
   }
@@ -821,6 +857,7 @@ export async function getProjectDetail(
   tx: AlmetiaDb,
   spaceId: string,
   projectId: string,
+  options?: { readonly isAgent?: boolean },
 ): Promise<ProjectOutcome<ProjectDetailDto>> {
   const projectRows = await tx
     .select()
@@ -907,6 +944,10 @@ export async function getProjectDetail(
       : [];
 
   const activeDocIdSet = new Set(activeDocs.map((d) => d.id));
+  const highlightDocIdSet =
+    options?.isAgent === true
+      ? await loadAgentHighlightDocumentIds(tx, docIds)
+      : activeDocIdSet;
   const docTitleById = new Map(activeDocs.map((d) => [d.id, d.title]));
 
   const activeNotes =
@@ -936,9 +977,9 @@ export async function getProjectDetail(
       inArray(highlights.id, Array.from(explicitHighlightIds)),
     );
   }
-  if (activeDocIdSet.size > 0) {
+  if (highlightDocIdSet.size > 0) {
     highlightFilters.push(
-      inArray(highlights.documentId, Array.from(activeDocIdSet)),
+      inArray(highlights.documentId, Array.from(highlightDocIdSet)),
     );
   }
 
@@ -991,8 +1032,8 @@ export async function getProjectDetail(
     }
   }
 
-  const activeItems: ItemSubject[] = [
-    ...Array.from(activeDocIdSet).map((documentId): ItemSubject => ({
+  const highlightItems: ItemSubject[] = [
+    ...Array.from(highlightDocIdSet).map((documentId): ItemSubject => ({
       kind: "document",
       documentId,
     })),
@@ -1000,14 +1041,10 @@ export async function getProjectDetail(
       kind: "highlight",
       highlightId,
     })),
-    ...activeNotes.map((note): ItemSubject => ({
-      kind: "note",
-      noteId: note.id,
-    })),
   ];
 
   const resolvedEntries = resolveProjectHighlights({
-    items: activeItems,
+    items: highlightItems,
     highlights: candidateHighlights.map((h) => ({
       id: h.id,
       documentId: h.documentId,

@@ -185,10 +185,17 @@ function NewTokenRevealCard({
         <div className="space-y-1.5">
           <div className="flex items-center justify-between">
             <p className="text-xs font-medium text-muted-foreground">
-              MCP client configuration (Claude, Cursor, Windsurf)
+              MCP configuration for a Project-scoped token
             </p>
             <CopyButton value={mcpSnippet} label="Copy MCP JSON" />
           </div>
+          <p className="text-xs text-muted-foreground">
+            Before using this configuration,{" "}
+            <a className="underline" href="#agent-grants">
+              add an Agent Grant
+            </a>{" "}
+            to this token. MCP clients can also connect using OAuth.
+          </p>
           <pre className="overflow-x-auto rounded-material-base bg-background p-3 font-mono text-xs text-foreground">
             {mcpSnippet}
           </pre>
@@ -251,7 +258,7 @@ function CreateTokenForm({
       <CardHeader>
         <CardTitle>Create Personal Access Token</CardTitle>
         <CardDescription>
-          Connect MCP clients, CLI scripts, or the Almetia Desktop companion to{" "}
+          Connect CLI scripts or the Almetia Desktop companion to{" "}
           <code>{DEFAULT_API_BASE_URL}</code>.
         </CardDescription>
       </CardHeader>

@@ -1,9 +1,9 @@
 begin;
 
-select plan(198);
+select plan(237);
 
 -- [control:pgtap-space-isolation] [criterion:RLS-1]
--- 1. All 18 public tables enforce FORCE ROW LEVEL SECURITY.
+-- 1. All 21 public tables enforce FORCE ROW LEVEL SECURITY.
 select is(
   (
     select count(*)::integer
@@ -15,13 +15,14 @@ select is(
         'users', 'spaces', 'sources', 'documents', 'document_snapshots',
         'notes', 'tags', 'highlights', 'recall_cards', 'learning_enrolments',
         'review_events', 'knowledge_links', 'chunks', 'projects', 'project_items',
-        'capture_uploads', 'capture_events', 'sync_ops'
+        'capture_uploads', 'capture_events', 'sync_ops',
+        'agent_grants', 'agent_grant_projects', 'agent_grant_events'
       )
       and c.relrowsecurity = true
       and c.relforcerowsecurity = true
   ),
-  18,
-  'all 18 public tables enable and force RLS'
+  21,
+  'all 21 public tables enable and force RLS'
 );
 
 -- 2. Private credential tables grant zero privileges to anon and authenticated.
@@ -1509,7 +1510,7 @@ select ok(
 );
 
 -- [control:b17-space-delete-cascade] [criterion:B17-CASCADE-1]
--- B17 non-superuser public.delete_space_account() and auth.users cascade across all 20 Space-linked tables.
+-- B17 non-superuser public.delete_space_account() and auth.users cascade across all 24 Space-linked tables.
 reset role;
 
 select ok(
@@ -1577,6 +1578,7 @@ declare
   card_id uuid;
   up_id uuid;
   idx integer := 0;
+  grant_row_id uuid;
 begin
   insert into auth.users (id, email) values
     (u_d, 'b17-d@almetia.test'),
@@ -1640,6 +1642,15 @@ begin
       values (s_id, 'b17-op-' || idx, 'project.create', repeat('b', 64), 'applied');
     insert into private.api_tokens (space_id, name, token_hash, scopes)
       values (s_id, 'B17 Token ' || idx, repeat(idx::text, 64), array['space:read']);
+    insert into public.agent_grants (space_id, label, api_token_id, operations, expires_at)
+      select s_id, 'B19 cascade grant', id, array['projects:read'], now() + interval '1 day'
+      from private.api_tokens where space_id = s_id
+      returning id into grant_row_id;
+    insert into public.agent_grant_projects (space_id, grant_id, project_id)
+      values (s_id, grant_row_id, proj_id);
+    insert into public.agent_grant_events (space_id, grant_id, kind, door, outcome)
+      values (s_id, grant_row_id, 'call', 'projects.list', 'allowed');
+    update public.capture_events set grant_id = grant_row_id where space_id = s_id;
     insert into private.oauth_codes (code_hash, client_id, user_id, space_id, redirect_uri, code_challenge, scopes, expires_at)
       values ('b17-code-' || idx, 'b17-cascade-client', u_id, s_id, 'http://localhost/cb', repeat('c', 43), array['space:read'], now() + interval '5 minutes');
     insert into private.oauth_tokens (token_hash, client_id, user_id, space_id, scopes, expires_at)
@@ -1671,7 +1682,7 @@ select throws_ok(
 
 reset role;
 
--- Assert 0 leftover rows for Space D across auth.users, public.users, public.spaces, and all 20 Space-linked tables
+-- Assert 0 leftover rows for Space D across auth.users, public.users, public.spaces, and all 24 Space-linked tables
 select is(
   (
     select
@@ -1694,6 +1705,9 @@ select is(
       + (select count(*) from public.capture_uploads where space_id = s.d_space)
       + (select count(*) from public.capture_events where space_id = s.d_space)
       + (select count(*) from public.sync_ops where space_id = s.d_space)
+      + (select count(*) from public.agent_grants where space_id = s.d_space)
+      + (select count(*) from public.agent_grant_projects where space_id = s.d_space)
+      + (select count(*) from public.agent_grant_events where space_id = s.d_space)
       + (select count(*) from private.api_tokens where space_id = s.d_space)
       + (select count(*) from private.oauth_codes where space_id = s.d_space)
       + (select count(*) from private.oauth_tokens where space_id = s.d_space)
@@ -1702,7 +1716,7 @@ select is(
     from _b17_spaces s
   )::integer,
   0,
-  'public.delete_space_account() leaves 0 rows for Space D across auth.users, public.users, spaces, and all 21 Space tables'
+  'public.delete_space_account() leaves 0 rows for Space D across auth.users, public.users, spaces, and all 24 Space tables'
 );
 
 -- Verify stripe_webhook_events retains deduplication event_id with space_id = null after Space D deletion
@@ -1715,7 +1729,7 @@ select is(
 -- Delete User F via auth.users cascade (Auth Admin deleteUser path)
 select lives_ok(
   $$delete from auth.users where id = (select f_user from _b17_spaces)$$,
-  'deleting auth.users row for User F cascades cleanly across all 20 Space tables'
+  'deleting auth.users row for User F cascades cleanly across all 24 Space tables'
 );
 
 select is(
@@ -1740,6 +1754,9 @@ select is(
       + (select count(*) from public.capture_uploads where space_id = s.f_space)
       + (select count(*) from public.capture_events where space_id = s.f_space)
       + (select count(*) from public.sync_ops where space_id = s.f_space)
+      + (select count(*) from public.agent_grants where space_id = s.f_space)
+      + (select count(*) from public.agent_grant_projects where space_id = s.f_space)
+      + (select count(*) from public.agent_grant_events where space_id = s.f_space)
       + (select count(*) from private.api_tokens where space_id = s.f_space)
       + (select count(*) from private.oauth_codes where space_id = s.f_space)
       + (select count(*) from private.oauth_tokens where space_id = s.f_space)
@@ -1748,10 +1765,10 @@ select is(
     from _b17_spaces s
   )::integer,
   0,
-  'auth.users deletion leaves 0 rows for Space F across auth.users, users, spaces, and all 21 Space tables'
+  'auth.users deletion leaves 0 rows for Space F across auth.users, users, spaces, and all 24 Space tables'
 );
 
--- Assert Space E keeps 100% of its rows across all 21 Space-linked tables + spaces + users + auth.users (24 tables)
+-- Assert Space E keeps 100% of its rows across all 24 Space-linked tables + spaces + users + auth.users (27 tables)
 select is(
   (
     select
@@ -1774,6 +1791,9 @@ select is(
       + (select count(*) from public.capture_uploads where space_id = s.e_space)
       + (select count(*) from public.capture_events where space_id = s.e_space)
       + (select count(*) from public.sync_ops where space_id = s.e_space)
+      + (select count(*) from public.agent_grants where space_id = s.e_space)
+      + (select count(*) from public.agent_grant_projects where space_id = s.e_space)
+      + (select count(*) from public.agent_grant_events where space_id = s.e_space)
       + (select count(*) from private.api_tokens where space_id = s.e_space)
       + (select count(*) from private.oauth_codes where space_id = s.e_space)
       + (select count(*) from private.oauth_tokens where space_id = s.e_space)
@@ -1781,8 +1801,8 @@ select is(
       + (select count(*) from private.stripe_webhook_events where space_id = s.e_space)
     from _b17_spaces s
   )::integer,
-  25,
-  'sibling Space E preserves all 25 rows across auth.users, users, spaces, and all 21 Space tables (including 2 inbox slugs)'
+  28,
+  'sibling Space E preserves all 28 rows across auth.users, users, spaces, and all 24 Space tables (including 2 inbox slugs)'
 );
 
 -- Verify dynamically that every space_id table in public and private was covered (zero untracked space tables)
@@ -1793,8 +1813,8 @@ select is(
     where table_schema in ('public', 'private')
       and column_name = 'space_id'
   ),
-  21,
-  'exact count of space_id tables across public and private is 21 so cascade coverage cannot drift silently'
+  24,
+  'exact count of space_id tables across public and private is 24 so cascade coverage cannot drift silently'
 );
 
 -- B18: 14-day cardless trial sign-up default, restricted billing columns, stripe_webhook_events, and documents.last_read_at
@@ -2000,6 +2020,196 @@ select throws_ok(
   'lapsed Space blocks authenticated public.rotate_space_inbox_slug() with 42501'
 );
 
+reset role;
+
+select ok(
+  (select not rolcanlogin and not rolinherit from pg_roles where rolname = 'almetia_agent'),
+  'the agent role has no login and inherits no privileges'
+);
+select ok(
+  not has_table_privilege('almetia_agent', 'public.sources', 'SELECT')
+  and not has_table_privilege('almetia_agent', 'public.projects', 'INSERT')
+  and not has_table_privilege('almetia_agent', 'public.learning_enrolments', 'INSERT'),
+  'the agent role cannot access Sources or write Projects and Learning Enrolments'
+);
+
+-- [criterion:B19-SQL-1] [control:b19-grant-sql]
+insert into auth.users (id, email) values
+  ('a0190000-0000-4000-8000-000000000001', 'b19-pgtap@almetia.test'),
+  ('a0190000-0000-4000-8000-000000000002', 'b19-pgtap-other@almetia.test');
+
+create temporary table _b19 as select
+  (select id from public.spaces where owner_id = 'a0190000-0000-4000-8000-000000000001') as space_id,
+  (select id from public.spaces where owner_id = 'a0190000-0000-4000-8000-000000000002') as foreign_space,
+  gen_random_uuid() as grant_id, gen_random_uuid() as token_id, gen_random_uuid() as foreign_token,
+  gen_random_uuid() as shared_project, gen_random_uuid() as private_project, gen_random_uuid() as foreign_project,
+  gen_random_uuid() as shared_document, gen_random_uuid() as private_document,
+  gen_random_uuid() as shared_note, gen_random_uuid() as private_note, gen_random_uuid() as shared_highlight;
+
+grant select on _b19 to almetia_agent, authenticated;
+insert into private.api_tokens (id, space_id, name, token_hash, scopes)
+select token_id, space_id, 'B19 token', 'b19-pgtap-token',
+  array['projects:read','projects:write','documents:read','highlights:read','highlights:write','brain:read','brain:write','recall:read','capture:read','capture:write','source:read']
+from _b19
+union all select foreign_token, foreign_space, 'Foreign token', 'b19-pgtap-foreign', array['projects:read'] from _b19;
+insert into private.oauth_clients (client_id, name, redirect_uris)
+values ('b19-pgtap-oauth', 'B19 OAuth', array['https://example.test/callback']);
+
+insert into public.projects (space_id, id, name)
+select space_id, shared_project, 'Shared' from _b19 union all
+select space_id, private_project, 'Private' from _b19 union all
+select foreign_space, foreign_project, 'Foreign' from _b19;
+insert into public.documents (space_id, id, kind, title)
+select space_id, shared_document, 'web', 'Shared Document' from _b19 union all
+select space_id, private_document, 'web', 'Private Document' from _b19;
+insert into public.notes (space_id, id, title, slug, body_markdown)
+select space_id, shared_note, 'Shared Note', 'b19-shared', 'Shared' from _b19 union all
+select space_id, private_note, 'Private Note', 'b19-private', 'Private' from _b19;
+insert into public.highlights (space_id, id, document_id, text, content_hash)
+select space_id, shared_highlight, shared_document, 'Shared passage', 'b19-pgtap-highlight' from _b19;
+insert into public.project_items (space_id, project_id, document_id, note_id)
+select space_id, shared_project, shared_document, null::uuid from _b19 union all
+select space_id, private_project, private_document, null::uuid from _b19 union all
+select space_id, shared_project, null::uuid, shared_note from _b19 union all
+select space_id, private_project, null::uuid, private_note from _b19;
+insert into public.document_snapshots (space_id, document_id, markdown_content, sanitized_html, extracted_with, content_hash)
+select space_id, shared_document, 'Full Source', '<p>Full Source</p>', 'defuddle', 'b19-snapshot' from _b19;
+insert into public.chunks (space_id, document_id, highlight_id, content)
+select space_id, shared_document, null::uuid, 'Full Source' from _b19 union all
+select space_id, shared_document, shared_highlight, 'Shared passage' from _b19;
+insert into public.knowledge_links (space_id, from_type, from_id, to_type, to_id, relation)
+select space_id, 'note', shared_note, 'document', shared_document, 'supports' from _b19 union all
+select space_id, 'note', shared_note, 'document', private_document, 'supports' from _b19;
+
+select throws_ok(
+  $$insert into public.agent_grants (space_id, api_token_id, label, operations, expires_at)
+    select space_id, foreign_token, 'Foreign', array['projects:read'], now() + interval '1 day' from _b19$$,
+  '23503', null, 'a PAT from another Space cannot bind to the grant'
+);
+select throws_ok(
+  $$insert into public.agent_grants (space_id, api_token_id, label, operations, expires_at)
+    select space_id, token_id, 'Too long', array['projects:read'], now() + interval '366 days' from _b19$$,
+  '23514', null, 'expiry cannot exceed 365 days'
+);
+select throws_ok(
+  $$insert into public.agent_grants (space_id, label, operations, expires_at)
+    select space_id, 'No credential', array['projects:read'], now() + interval '1 day' from _b19$$,
+  '23514', null, 'exactly one credential is required'
+);
+select throws_ok(
+  $$insert into public.agent_grants (space_id, api_token_id, oauth_client_id, label, operations, expires_at)
+    select space_id, token_id, 'b19-pgtap-oauth', 'Two credentials', array['projects:read'], now() + interval '1 day' from _b19$$,
+  '23514', null, 'a grant cannot bind a PAT and an OAuth client together'
+);
+select throws_ok(
+  $$insert into public.agent_grants (space_id, api_token_id, label, operations, expires_at)
+    select space_id, token_id, 'Unknown operation', array['root:write'], now() + interval '1 day' from _b19$$,
+  '23514', null, 'unknown operations violate the check'
+);
+insert into public.agent_grants (id, space_id, api_token_id, label, operations, expires_at)
+select grant_id, space_id, token_id, 'B19 shared',
+  array['projects:read','projects:write','documents:read','highlights:read','highlights:write','brain:read','brain:write','recall:read','capture:read','capture:write'],
+  now() + interval '1 day' from _b19;
+select throws_ok(
+  $$insert into public.agent_grants (space_id, api_token_id, label, operations, expires_at)
+    select space_id, token_id, 'Duplicate', array['projects:read'], now() + interval '1 day' from _b19$$,
+  '23505', null, 'a second non-revoked grant cannot bind the same PAT'
+);
+select throws_ok(
+  $$insert into public.agent_grant_projects (space_id, grant_id, project_id)
+    select space_id, grant_id, foreign_project from _b19$$,
+  '23503', null, 'a Project from another Space cannot bind to the grant'
+);
+insert into public.agent_grant_projects (space_id, grant_id, project_id)
+select space_id, grant_id, shared_project from _b19;
+select throws_ok(
+  $$insert into public.agent_grant_projects (space_id, grant_id, project_id)
+    select space_id, grant_id, shared_project from _b19$$,
+  '23505', null, 'Project links are unique for a grant'
+);
+
+select set_config('request.jwt.claim.sub', 'a0190000-0000-4000-8000-000000000001', true);
+select set_config('request.jwt.claims', jsonb_build_object('sub','a0190000-0000-4000-8000-000000000001','role','almetia_agent','grant_id',grant_id)::text, true) from _b19;
+set local role almetia_agent;
+
+select throws_ok($$select * from public.sources$$, '42501', null, 'Sources have no agent privileges');
+select throws_ok($$select * from public.agent_grant_events$$, '42501', null, 'audit events have no agent privileges');
+select throws_ok($$insert into public.projects (space_id, name) select space_id, 'Denied' from _b19$$, '42501', null, 'Projects are read-only for agents');
+select throws_ok($$insert into public.learning_enrolments (space_id, highlight_id, status) select space_id, shared_highlight, 'active' from _b19$$, '42501', null, 'Learning Enrolments are read-only for agents');
+select is((select count(*)::int from public.projects), 1, 'agent sees only the granted Project');
+select is((select count(*)::int from public.documents), 1, 'agent sees granted Document metadata without source:read');
+select is((select count(*)::int from public.document_snapshots), 0, 'Snapshots require source:read');
+select is((select count(*)::int from public.chunks), 1, 'source chunks stay private and the Highlight chunk stays visible');
+select is((select count(*)::int from public.knowledge_links), 1, 'both link endpoints must belong to granted Projects');
+select throws_ok(
+  $$insert into public.project_items (space_id, project_id, document_id) select space_id, shared_project, private_document from _b19$$,
+  '42501', null, 'an agent cannot use a membership insert to make a private Document readable'
+);
+select lives_ok(
+  $$update public.highlights set note = 'Audited note' where id = (select shared_highlight from _b19)$$,
+  'an agent can update an allowed Highlight column'
+);
+select lives_ok(
+  $$select private.set_agent_chunk_embedding('highlight', (select shared_highlight from _b19), ('[' || array_to_string(array_fill(0.01::real, array[1536]), ',') || ']')::extensions.vector(1536))$$,
+  'an agent can refresh the embedding for a granted Highlight chunk'
+);
+select throws_ok(
+  $$select private.set_agent_chunk_embedding('note', (select private_note from _b19), ('[' || array_to_string(array_fill(0.01::real, array[1536]), ',') || ']')::extensions.vector(1536))$$,
+  '42501', null, 'an agent cannot write an embedding for an ungranted Note'
+);
+select throws_ok(
+  $$insert into public.capture_events (space_id, grant_id, provider, idempotency_key, payload_digest, payload, destination_project_id, fallback_to_inbox)
+    select space_id, grant_id, 'web_clip', 'b19-fallback', repeat('a', 64), '{"url":"https://example.com/fallback"}'::jsonb, shared_project, true from _b19$$,
+  '42501', null, 'agent capture cannot fall back to Inbox'
+);
+select lives_ok(
+  $$insert into public.capture_events (space_id, grant_id, provider, idempotency_key, payload_digest, payload, destination_project_id, fallback_to_inbox)
+    select space_id, grant_id, 'web_clip', 'b19-capture', repeat('a', 64), '{"url":"https://example.com/capture"}'::jsonb, shared_project, false from _b19$$,
+  'agent capture can target its granted Project with no Inbox fallback'
+);
+select lives_ok($$select private.record_grant_call('documents.list', 'denied')$$, 'agent call records the outcome');
+reset role;
+
+select is((select count(*)::int from public.agent_grant_events where grant_id = (select grant_id from _b19)), 3, 'two writes and one call are audited');
+update public.agent_grants set operations = array_append(operations, 'source:read') where id = (select grant_id from _b19);
+set local role almetia_agent;
+select is((select count(*)::int from public.document_snapshots), 1, 'source:read opens the granted Snapshot');
+select is((select count(*)::int from public.chunks), 2, 'source:read with brain:read opens the granted source chunk');
+reset role;
+insert into public.highlights (space_id, id, document_id, text, content_hash)
+select space_id, 'a0190000-0000-4000-8000-000000000099'::uuid, private_document, 'Private unread passage', 'b19-pgtap-private-unread' from _b19;
+update public.agent_grants set operations = array['recall:read', 'highlights:read'] where id = (select grant_id from _b19);
+set local role almetia_agent;
+select is(private.highlight_from_unread_none_document((select shared_highlight from _b19)), true, 'unread none eligibility holds without documents:read');
+select is(private.highlight_from_unread_none_document('a0190000-0000-4000-8000-000000000099'::uuid), false, 'ungranted Project highlights cannot be probed for unread status');
+reset role;
+update public.agent_grants set operations = array['brain:read', 'highlights:read'] where id = (select grant_id from _b19);
+set local role almetia_agent;
+select is(private.highlight_search_eligible((select shared_highlight from _b19), 'all'), true, 'highlight search eligibility holds without documents:read');
+select is(private.highlight_search_eligible('a0190000-0000-4000-8000-000000000099'::uuid, 'all'), false, 'ungranted Project highlights cannot be probed for search eligibility');
+reset role;
+update public.agent_grants set operations = array['brain:read', 'source:read'] where id = (select grant_id from _b19);
+set local role almetia_agent;
+select is(private.document_search_eligible((select shared_document from _b19), 'all'), true, 'document source chunk eligibility holds without documents:read');
+select is(private.document_search_eligible((select private_document from _b19), 'all'), false, 'ungranted Project documents cannot be probed for search eligibility');
+reset role;
+update public.projects set learning_paused = true where id = (select shared_project from _b19);
+update public.agent_grants set operations = array['recall:read', 'highlights:read'] where id = (select grant_id from _b19);
+set local role almetia_agent;
+select is(private.subject_paused_by_project((select shared_highlight from _b19), null), true, 'paused-Project suppression holds without projects:read');
+select is(private.subject_paused_by_project('a0190000-0000-4000-8000-000000000099'::uuid, null), false, 'ungranted Project highlights cannot be probed for pause state');
+reset role;
+update public.agent_grants set operations = array['projects:read', 'recall:read'] where id = (select grant_id from _b19);
+set local role almetia_agent;
+select is(
+  (select array_agg(highlight_id order by highlight_id) from private.grant_recall_highlight_links()),
+  array[(select shared_highlight from _b19)],
+  'recall highlight link lookup resolves only granted inherited highlights without highlights:read or documents:read'
+);
+reset role;
+update public.spaces set plan = 'trial', trial_ends_at = now() - interval '1 day' where id = (select space_id from _b19);
+set local role authenticated;
+select lives_ok($$update public.agent_grants set revoked_at = now() where id = (select grant_id from _b19)$$, 'a lapsed Space can revoke its grant');
 reset role;
 
 select * from finish();

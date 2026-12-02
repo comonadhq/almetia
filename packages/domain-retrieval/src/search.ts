@@ -1,4 +1,8 @@
-import { type SpaceDbService, withSpaceTxEffect } from "@almetia/runtime";
+import {
+  type SpaceClaims,
+  type SpaceDbService,
+  withSpaceTxEffect,
+} from "@almetia/runtime";
 import { sql } from "drizzle-orm";
 import { Data, Effect } from "effect";
 import { z } from "zod";
@@ -13,6 +17,7 @@ export type SearchScope = "evergreen" | "all";
 
 export interface HybridSearchInput {
   readonly userId: string;
+  readonly claims?: SpaceClaims;
   readonly spaceId: string;
   readonly query: string;
   readonly queryEmbedding?: readonly number[];
@@ -67,16 +72,27 @@ export function hybridSearch(
   }
 
   return withSpaceTxEffect(
-    { userId: input.userId, role: "authenticated" },
+    input.claims ?? { userId: input.userId, role: "authenticated" },
     (tx) =>
       Effect.tryPromise({
         try: async () => {
-          const scopePredicate =
-            scope === "evergreen"
+          const isAgent = input.claims?.role === "almetia_agent";
+          const documentIdSelect = isAgent
+            ? sql`case when c.highlight_id is not null then d.id::text else c.document_id::text end as document_id`
+            : sql`c.document_id::text as document_id`;
+          const scopePredicate = isAgent
+            ? scope === "evergreen"
+              ? sql`and (c.note_id is not null or (c.highlight_id is not null and private.highlight_search_eligible(c.highlight_id, 'evergreen')) or (c.highlight_id is null and c.document_id is not null and private.document_search_eligible(c.document_id, 'evergreen')))`
+              : sql`and (c.note_id is not null or (c.highlight_id is not null and private.highlight_search_eligible(c.highlight_id, 'all')) or (c.highlight_id is null and c.document_id is not null and private.document_search_eligible(c.document_id, 'all')))`
+            : scope === "evergreen"
               ? sql`and (c.note_id is not null or d.brain_status = 'evergreen' or (c.highlight_id is not null and h.document_id is null))`
               : sql`and (d.reading_status is null or d.reading_status <> 'discarded')`;
 
-          const activeSubjectPredicate = sql`
+          const activeSubjectPredicate = isAgent
+            ? sql`
+            and (c.note_id is null or (n.id is not null and n.deleted_at is null))
+          `
+            : sql`
             and (c.document_id is null or (d.id is not null and d.deleted_at is null))
             and (c.highlight_id is null or (h.id is not null and h.deleted_at is null))
             and (c.note_id is null or (n.id is not null and n.deleted_at is null))
@@ -105,7 +121,7 @@ export function hybridSearch(
           const ftsRaw = await tx.execute(sql`
           select
             c.id::text as chunk_id,
-            c.document_id::text as document_id,
+            ${documentIdSelect},
             c.highlight_id::text as highlight_id,
             c.note_id::text as note_id,
             coalesce(d.title, n.title, h.attributed_work, h.attributed_to) as title,
@@ -136,7 +152,7 @@ export function hybridSearch(
             const vecRaw = await tx.execute(sql`
             select
               c.id::text as chunk_id,
-              c.document_id::text as document_id,
+              ${documentIdSelect},
               c.highlight_id::text as highlight_id,
               c.note_id::text as note_id,
               coalesce(d.title, n.title, h.attributed_work, h.attributed_to) as title,
