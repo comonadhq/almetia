@@ -63,6 +63,7 @@ export type CancelStripeSubscriptionResult =
 export type CancelStripeSubscriptionFn = (input: {
   readonly spaceId: string;
   readonly userId: string;
+  readonly tx?: AlmetiaDb | undefined;
 }) => Promise<CancelStripeSubscriptionResult>;
 
 export interface SpaceDeleteDeps {
@@ -2050,16 +2051,16 @@ export async function deleteOwnerSpace(
       )
     `);
 
-    const existingSpace = await withSpaceTransaction(
-      spaceDb,
-      { userId: principal.userId, role: "authenticated" },
-      (tx) =>
-        tx
-          .select({ id: spaces.id })
-          .from(spaces)
-          .where(eq(spaces.id, principal.spaceId))
-          .limit(1),
-    );
+    const existingSpace = await lockTx
+      .select({ id: spaces.id })
+      .from(spaces)
+      .where(
+        and(
+          eq(spaces.id, principal.spaceId),
+          eq(spaces.ownerId, principal.userId),
+        ),
+      )
+      .limit(1);
     if (existingSpace[0] === undefined) {
       return { kind: "not_found", message: "Space not found" };
     }
@@ -2071,6 +2072,7 @@ export async function deleteOwnerSpace(
         cancelResult = await deps.cancelStripeSubscription({
           spaceId: principal.spaceId,
           userId: principal.userId,
+          tx: lockTx,
         });
       } catch {
         return {

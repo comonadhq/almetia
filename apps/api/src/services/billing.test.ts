@@ -52,6 +52,7 @@ const USER_INVOICE_CANCELED = "b1811111-1111-4111-8111-111111111107";
 const USER_DELETE_RACE = "b1811111-1111-4111-8111-111111111108";
 const USER_EARLY_DELETE = "b1811111-1111-4111-8111-111111111109";
 const USER_DIRECT_RPC = "b1811111-1111-4111-8111-111111111110";
+const USER_SINGLE_CONN = "b1811111-1111-4111-8111-111111111111";
 const ALL_USERS = [
   USER_TRIAL,
   USER_EXPIRED,
@@ -63,6 +64,7 @@ const ALL_USERS = [
   USER_DELETE_RACE,
   USER_EARLY_DELETE,
   USER_DIRECT_RPC,
+  USER_SINGLE_CONN,
 ];
 
 function createStubStripeClient(opts?: {
@@ -1912,5 +1914,61 @@ describe("B18 billing lifecycle, entitlement gate, and D16 weekly loop metrics",
       .from(spaces)
       .where(eq(spaces.id, directSpaceId));
     expect(afterDelete).toHaveLength(0);
+  });
+
+  test("completes Space deletion with Stripe cleanup using a single pooled connection (max: 1)", async () => {
+    const singleSpaceId = spaceIds.get(USER_SINGLE_CONN);
+    const singleJwt = jwts.get(USER_SINGLE_CONN);
+    if (!singleSpaceId || !singleJwt) {
+      throw new Error("Expected seeded single-conn principal");
+    }
+
+    await spaceDb.client`
+      update public.spaces
+      set
+        plan = 'pro',
+        stripe_customer_id = 'cus_b18_single_conn',
+        stripe_subscription_id = 'sub_b18_single_conn',
+        stripe_subscription_status = 'active'
+      where id = ${singleSpaceId}
+    `;
+
+    const singleConnDb = bootSpaceDb({ connectionString: DB_URL, max: 1 });
+    const cancelledSubs: string[] = [];
+    try {
+      const app = createApiApp({
+        spaceDb: singleConnDb,
+        jwks: { jwksUrl: "https://jwks.local/b18", fetchFn: jwksFetch },
+        jobTransport: createInMemoryJobTransport(),
+        billing: {
+          stripeClient: createStubStripeClient({ cancelledSubs }),
+        },
+      });
+
+      const deleteResult = await Promise.race([
+        Promise.resolve(
+          app.request("/v1/space", {
+            method: "DELETE",
+            headers: {
+              "content-type": "application/json",
+              authorization: `Bearer ${singleJwt}`,
+            },
+            body: JSON.stringify({ confirmation: SPACE_DELETE_CONFIRMATION }),
+          }),
+        ),
+        new Promise<"timeout">((resolve) =>
+          setTimeout(() => resolve("timeout"), 1_500),
+        ),
+      ]);
+
+      expect(deleteResult).not.toBe("timeout");
+      if (deleteResult === "timeout") {
+        throw new Error("Pool deadlocked under max: 1");
+      }
+      expect(deleteResult.status).toBe(200);
+      expect(cancelledSubs).toEqual(["sub_b18_single_conn"]);
+    } finally {
+      await singleConnDb.close();
+    }
   });
 });

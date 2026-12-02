@@ -717,10 +717,15 @@ export async function createPortalSession(
 /** Cancels a Space's active Stripe subscriptions and open Checkout sessions before account deletion. */
 export async function cancelStripePlan(
   spaceDb: SpaceDb,
-  input: { readonly spaceId: string; readonly userId: string },
+  input: {
+    readonly spaceId: string;
+    readonly userId: string;
+    readonly tx?: AlmetiaDb | undefined;
+  },
   deps?: BillingDeps,
 ): Promise<CancelStripeSubscriptionResult> {
-  const rawSpaces = await spaceDb.db.execute(sql`
+  const executor = input.tx ?? spaceDb.db;
+  const rawSpaces = await executor.execute(sql`
     select stripe_customer_id, stripe_subscription_id, stripe_subscription_status
     from public.spaces
     where id = ${input.spaceId}
