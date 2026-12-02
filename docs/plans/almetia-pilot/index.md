@@ -30,7 +30,7 @@ Each portal, site and clipper screen moves to a Geist kit built from UI SDK part
 
 Goal. A pilot reader saves, reads offline, highlights, reviews and exports knowledge in Projects on web, desktop, iOS and MCP.
 Decision. Do 7 of 10 pilot readers finish the loop, 6 return in three weeks, and 4 pay, so that Almetia launches in public?
-Done when. `bun run test:e2e:pilot` passes 5 of 5 journey stages, from a share into a Project to a Markdown export. Today 5 of 5 pass on `main` (M1 to M5 exited). M6 now adds scoped Agent Grants and MCP verification.
+Done when. `bun run test:e2e:pilot` passes 5 of 5 journey stages, from a share into a Project to a Markdown export. Today 5 of 5 pass on `main` (M1 to M6 exited, with `test:e2e:pilot-m6` green). M7 now adds feeds, enhanced email, Telegram, YouTube, and zero-mutation digests.
 
 ## Scope
 
@@ -71,12 +71,17 @@ Done when. `bun run test:e2e:pilot` passes 5 of 5 journey stages, from a share i
 | D23 | rule | Borderless tonal form fields keep tonal fill contrast rather than a 3:1 outline while preserving visible focus rings | Re-add 3:1 box borders | two-way | user R4 | plan |
 | D28 | | Graduated to ADR 0011 D1 | | | | |
 | D29 | | Graduated to ADR 0011 D2 | | | | |
-| D31 | decision | Exit M5, ship one CI PR for `#76` and `update-test-timings`, then run M6 (`B19` to `B22`) sequentially through Merge Queue under `delegate: on`, stopping at owner gates | Running M7 first or manual merge approval per PR | two-way | user R8 | plan |
-| D32 | tech | Prove `B19` locally with pgTAP and E2E first, then run the hosted Supabase `set local role almetia_agent` check at the `B19` merge gate | Blocking `B19` coding or deferring until post-merge | two-way | user R8 | ADR 0010 |
-| D33 | tech | Require `expires_at` on grants (`90`-day default, `365`-day cap), block agent writes to `projects` and `learning_enrolments`, expose Document metadata without `source:read`, and log calls plus writes for `90` days | Non-expiring grants or writes-only audit | two-way | user R8 | ADR 0010 D1, D3 |
-| D34 | tech | Ship browser `/oauth/authorize` consent with share preview in `B19`, and add shared citations plus `@modelcontextprotocol/sdk` client tests in `B20` | Deferring browser OAuth consent to `B20` | two-way | user R8 | ADR 0010 D2, D3 |
-| D35 | tech | Require structured `evidence` on agent `recall` events, apply clear grades immediately, queue unclear grades in `pending_agent_reviews` on `/recall` (`30`-day expiry), and block agents on `recall.submitReview` | Queuing clear grades or mutating `review_events` | two-way | user R8 | ADR 0010 D4 |
-| D36 | tech | Ship MCP `registerPrompt` recipes and Fumadocs guides in `B22` for a quiz game (`recall` or `reflect`) and podcast brief (`exposure`, zero FSRS change), proven by `test:e2e:pilot-m6` | Docs-only recipes with zero MCP prompts | two-way | user R8 | ADR 0008, ADR 0010 |
+| D32 | | Graduated to ADR 0010 D1 | | | | |
+| D33 | | Graduated to ADR 0010 D3 | | | | |
+| D34 | | Graduated to ADR 0010 D2 | | | | |
+| D35 | | Graduated to ADR 0010 D4 | | | | |
+| D36 | | Graduated to ADR 0008 D1 | | | | |
+| D37 | decision | Keep hosted `supabase db push` manual at the owner gate, exit M6, and ship M7 (`B23` to `B27`) sequentially through Merge Queue under `delegate: on` | Pushing production migrations automatically or stopping before `B23` | two-way | user R9 | plan |
+| D38 | tech | Store feed subscriptions in `sources` (`kind = 'rss'`) with 60-minute conditional HTTP polling (`304`), 100-feed Space cap, 10-entry subscribe backfill (5 on OPML), and `document.cache_url` for summary-only entries | Separate `feed_subscriptions` table or summary-only storage | two-way | user R9 | ADR 0012 D1 |
+| D39 | tech | Route `<inboxSlug>+<alias>@inbox.almetia.com` to Projects with Inbox fallback, allow all senders when allowlist is empty (`200` + `discarded` Capture Event when blocked), and extract HTML/Markdown/text/PDF/EPUB attachments inline | Mandatory allowlist or hosted Supabase Storage blobs | two-way | user R9 | ADR 0012 D2 |
+| D40 | tech | Run one shared Telegram bot linked via 10-minute `/start <token>` in `private.telegram_links`, capturing URLs as web Documents, plain text as `unverified` Standalone Highlights, and `#project-alias` tags | Per-user BotFather tokens or URL-only forwards | two-way | user R9 | ADR 0012 D3 |
+| D41 | tech | Canonicalize YouTube URLs, fetch official oEmbed metadata (`kind = 'video'` ready with or without transcript), accept pasted or `.vtt`/`.srt`/`.txt` and clipper transcripts, and never scrape timedtext | Scraping undocumented timedtext or OAuth-only captions | two-way | user R9 | ADR 0012 D3 |
+| D42 | tech | Deliver idempotent Resend email and optional Telegram digests per `(space_id, digest_date, channel)` from Settings, write `exposure` (`surface = 'digest'`), and exclude `exposure` from `getDailyReviewPlan` `lastSeenByKey` | Email-only digests or allowing `exposure` to alter `rediscover` order | two-way | user R9 | ADR 0008, ADR 0012 D4 |
 
 ## Milestones
 
@@ -112,30 +117,23 @@ Demo. A new reader signs up, imports Readwise, reads, reviews, exports a Project
 
 ### M6 Agents read and write only the Projects that a grant names
 
-State. now
+State. exited
 Ticket. 6
 Demo. A grant for one Project lists its due Highlights, and ids, search, related items and counts from other Projects show nothing.
-Proof. `bun run test:e2e:pilot-m6`
-Depends on. M5.
-Blocks.
-- B19 Project grants ship with the agent role, a share preview, audit and revocation (A19). Lane. a. Brief. B19.md. Ticket. 21.
-- B20 MCP tools return cited, scoped results on verified clients (A20). Lane. a. Depends on. B19. Brief. B20.md. Ticket. 22.
-- B21 Agents submit observed review results (A21). Lane. c. Depends on. B20. Brief. B21.md. Ticket. 23.
-- B22 Game and podcast recipes run on verified clients (A23). Lane. c. Depends on. B21. Brief. B22.md. Ticket. 24.
 
 ### M7 Feeds, email, Telegram and YouTube land in Inbox, and digests go out
 
-State. later
+State. now
 Ticket. 7
 Demo. A feed entry, an email, a Telegram forward and a YouTube link each land in Inbox once, and a digest changes no review state.
 Proof. `bun run test:e2e:pilot-m7`
 Depends on. M5.
 Blocks.
-- B23 RSS, Atom and OPML feeds land in Inbox (A15). Lane. b. Brief. stub. Ticket. 25.
-- B24 Email capture adds attachments, an allowlist and Project aliases (A16). Lane. b. Brief. stub. Ticket. 26.
-- B25 A linked Telegram bot captures forwards (A17). Lane. b. Brief. stub. Ticket. 27.
-- B26 YouTube links save with metadata and a permitted transcript path (A18). Lane. b. Brief. stub. Ticket. 28.
-- B27 Digests follow preferences and change no learning state (A22). Lane. c. Brief. stub. Ticket. 29.
+- B23 RSS, Atom and OPML feeds land in Inbox (A15). Lane. b. Brief. B23.md. Ticket. 25.
+- B24 Email capture adds attachments, an allowlist and Project aliases (A16). Lane. b. Depends on. B23. Brief. B24.md. Ticket. 26.
+- B25 A linked Telegram bot captures forwards (A17). Lane. b. Depends on. B24. Brief. B25.md. Ticket. 27.
+- B26 YouTube links save with metadata and a permitted transcript path (A18). Lane. b. Depends on. B25. Brief. B26.md. Ticket. 28.
+- B27 Digests follow preferences and change no learning state (A22). Lane. c. Depends on. B26. Brief. B27.md. Ticket. 29.
 
 ### M8 Gated channels pass their policy, cost and API checks
 
@@ -148,11 +146,11 @@ Blocks.
 - B28 WhatsApp capture after a policy and cost gate (A24). Lane. b. Brief. stub. Ticket. 30.
 - B29 A spike on iOS direct share suggestions (A25). Lane. e. Brief. stub. Ticket. 31.
 - B30 More book adapters with capability tests (A26). Lane. b. Brief. stub. Ticket. 32.
-- B31 Semantic routing with sources and no auto-endorsement (A27). Lane. c. Depends on. B23, B20. Brief. stub. Ticket. 33.
+- B31 Semantic routing with sources and no auto-endorsement (A27). Lane. c. Depends on. B23. Brief. stub. Ticket. 33.
 
 ## Not yet specified
 
-- Hosted support for `set local role almetia_agent` is verified at the `B19` merge gate per `D32`.
+- Hosted `supabase db push` for M6 and M7 stays at the owner gate. Manual MCP client checks and Fly.io or Trigger.dev secrets (`RESEND_API_KEY`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_WEBHOOK_SECRET`) stay there too.
 
 ## Premises
 
@@ -168,7 +166,8 @@ Blocks.
 - FK checks ignore RLS. B05, B06, B08, B13 and B19 use composite `(space_id, id)` keys, and pgTAP expects 23503 for a cross-Space row.
 - The sketch lets a client write capture state, bind another Space token, or name another Space upload. B08, B16 and B19 test for 42501, 23503 and not found.
 - A simulator does not prove device readiness. M3 and M4 also need a recorded walk on a physical iPhone.
-- Live MCP client verification (Claude Desktop, Cursor, Windsurf, Codex CLI) stays at an owner gate at M6 exit alongside hosted Supabase migrations.
+- Live MCP client verification (Claude Desktop, Cursor, Windsurf, Codex CLI), hosted Supabase migrations, and production Telegram BotFather webhook secrets remain owner gates.
+- PDF and EPUB attachment extraction in `B24` must bound memory and file size strictly so malformed uploads fail cleanly into `capture_events`.
 
 ## Unresolved questions
 
