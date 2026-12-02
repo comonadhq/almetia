@@ -10,6 +10,7 @@ import {
   isSpaceEntitled,
   parseSpaceSettings,
   SpaceSettingsUpdateInputSchema,
+  WeeklyLoopInputSchema,
   WeeklyLoopMetricsSchema,
 } from "./index";
 
@@ -81,6 +82,15 @@ describe("B18 billing, settings, and D16 weekly loop schemas", () => {
 
   test("validates onboarding settings updates and evaluates D16 weekly loop signals strictly", () => {
     expect(SpaceSettingsUpdateInputSchema.safeParse({}).success).toBe(false);
+    expect(WeeklyLoopInputSchema.parse({ windowDays: "14" })).toEqual({
+      windowDays: 14,
+    });
+    expect(WeeklyLoopInputSchema.safeParse({ windowDays: "0" }).success).toBe(
+      false,
+    );
+    expect(WeeklyLoopInputSchema.safeParse({ windowDays: "" }).success).toBe(
+      false,
+    );
     expect(
       SpaceSettingsUpdateInputSchema.parse({ onboardingDismissed: true }),
     ).toEqual({ onboardingDismissed: true });

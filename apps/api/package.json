@@ -32,6 +32,7 @@
     "effect": "catalog:",
     "hono": "catalog:",
     "jose": "catalog:",
+    "stripe": "catalog:",
     "superjson": "catalog:",
     "zod": "catalog:"
   },

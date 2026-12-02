@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { SpaceDb } from "@almetia/db";
+import { type SpacePlan, SpacePlanSchema } from "@almetia/schemas";
 import {
   createLocalJWKSet,
   decodeProtectedHeader,
@@ -31,6 +32,13 @@ export interface SpacePrincipal {
   readonly userId: string;
   readonly spaceId: string;
   readonly scopes: readonly ApiScope[];
+  readonly plan: SpacePlan;
+  readonly trialEndsAt: Date | null;
+}
+
+function toNullableDate(value: Date | string | null): Date | null {
+  if (value === null) return null;
+  return value instanceof Date ? value : new Date(value);
 }
 
 export type AuthFailure =
@@ -258,9 +266,15 @@ export function createPrincipalResolver(
       if (token.startsWith("alm_pat_")) {
         const hash = sha256Hex(token);
         const rows = await spaceDb.client<
-          { space_id: string; owner_id: string; scopes: string[] }[]
+          {
+            space_id: string;
+            owner_id: string;
+            scopes: string[];
+            plan: string;
+            trial_ends_at: Date | string | null;
+          }[]
         >`
-          select t.space_id, s.owner_id, t.scopes
+          select t.space_id, s.owner_id, t.scopes, s.plan, s.trial_ends_at
           from private.api_tokens t
           join public.spaces s on s.id = t.space_id
           where t.token_hash = ${hash}
@@ -286,6 +300,8 @@ export function createPrincipalResolver(
             userId: row.owner_id,
             spaceId: row.space_id,
             scopes: filterScopes(row.scopes),
+            plan: SpacePlanSchema.parse(row.plan),
+            trialEndsAt: toNullableDate(row.trial_ends_at),
           },
         };
       }
@@ -293,13 +309,20 @@ export function createPrincipalResolver(
       if (token.startsWith("alm_oat_")) {
         const hash = sha256Hex(token);
         const rows = await spaceDb.client<
-          { space_id: string; user_id: string; scopes: string[] }[]
+          {
+            space_id: string;
+            user_id: string;
+            scopes: string[];
+            plan: string;
+            trial_ends_at: Date | string | null;
+          }[]
         >`
-          select space_id, user_id, scopes
-          from private.oauth_tokens
-          where token_hash = ${hash}
-            and revoked_at is null
-            and expires_at > now()
+          select t.space_id, t.user_id, t.scopes, s.plan, s.trial_ends_at
+          from private.oauth_tokens t
+          join public.spaces s on s.id = t.space_id
+          where t.token_hash = ${hash}
+            and t.revoked_at is null
+            and t.expires_at > now()
           limit 1
         `;
         const row = rows[0];
@@ -320,6 +343,8 @@ export function createPrincipalResolver(
             userId: row.user_id,
             spaceId: row.space_id,
             scopes: filterScopes(row.scopes),
+            plan: SpacePlanSchema.parse(row.plan),
+            trialEndsAt: toNullableDate(row.trial_ends_at),
           },
         };
       }
@@ -329,8 +354,13 @@ export function createPrincipalResolver(
         return verified;
       }
 
-      const spaceRows = await spaceDb.client<{ id: string }[]>`
-        select id from public.spaces where owner_id = ${verified.userId} limit 1
+      const spaceRows = await spaceDb.client<
+        { id: string; plan: string; trial_ends_at: Date | string | null }[]
+      >`
+        select id, plan, trial_ends_at
+        from public.spaces
+        where owner_id = ${verified.userId}
+        limit 1
       `;
       const spaceRow = spaceRows[0];
       if (spaceRow === undefined) {
@@ -351,6 +381,8 @@ export function createPrincipalResolver(
           userId: verified.userId,
           spaceId: spaceRow.id,
           scopes: [...ALL_SCOPES],
+          plan: SpacePlanSchema.parse(spaceRow.plan),
+          trialEndsAt: toNullableDate(spaceRow.trial_ends_at),
         },
       };
     },

@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { SpaceDb } from "@almetia/db";
+import { isSpaceEntitled } from "@almetia/schemas";
 import { Hono } from "hono";
 import { z } from "zod";
 import { ALL_SCOPES, type PrincipalResolver, sha256Hex } from "../auth/jwks";
@@ -37,6 +38,7 @@ export function createOAuthApps(
   spaceDb: SpaceDb,
   resolver: PrincipalResolver,
   issuerBaseUrl: string,
+  nowMs: () => number = Date.now,
 ): { readonly wellKnownApp: Hono; readonly oauthApp: Hono } {
   const wellKnownApp = new Hono();
 
@@ -113,6 +115,21 @@ export function createOAuthApps(
           message: "Only interactive user sessions may authorize OAuth",
         },
         403,
+      );
+    }
+    if (
+      !isSpaceEntitled(
+        { plan: auth.principal.plan, trialEndsAt: auth.principal.trialEndsAt },
+        nowMs(),
+      )
+    ) {
+      return c.json(
+        {
+          error: "payment_required",
+          message:
+            "Your Almetia trial or subscription has lapsed. Upgrade in Settings -> Billing to authorize new OAuth apps.",
+        },
+        402,
       );
     }
     let raw: unknown;

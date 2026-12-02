@@ -1,3 +1,4 @@
+import type { LapsedAccessPolicy } from "@almetia/schemas";
 import type { z } from "zod";
 import type { DoorScopeRequirement } from "../auth/jwks";
 import type { DoorMeta, McpDoorMeta, RestDoorMeta } from "../trpc/init";
@@ -9,12 +10,14 @@ export interface ExposedDoorDescriptor {
   readonly rest: RestDoorMeta;
   readonly mcp: McpDoorMeta;
   readonly scope: DoorScopeRequirement;
+  readonly lapsedAccess: LapsedAccessPolicy;
   readonly inputSchema?: z.ZodType;
 }
 
 export interface PortalOnlyDescriptor {
   readonly path: string;
   readonly reason: string;
+  readonly lapsedAccess: LapsedAccessPolicy;
 }
 
 export interface DoorInventory {
@@ -63,7 +66,11 @@ export function inspectDoorInventory(router: AppRouter): DoorInventory {
       continue;
     }
     if (meta.portalOnly === true) {
-      portalOnly.push({ path, reason: meta.reason });
+      portalOnly.push({
+        path,
+        reason: meta.reason,
+        lapsedAccess: meta.lapsedAccess,
+      });
       continue;
     }
     const type = def?.type === "mutation" ? "mutation" : "query";
@@ -73,6 +80,7 @@ export function inspectDoorInventory(router: AppRouter): DoorInventory {
       rest: meta.rest,
       mcp: meta.mcp,
       scope: meta.scope,
+      lapsedAccess: meta.lapsedAccess,
       ...(meta.inputSchema !== undefined
         ? { inputSchema: meta.inputSchema }
         : {}),

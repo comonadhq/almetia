@@ -640,6 +640,8 @@ describe("B13 learning enrolments, review events, project pause, scopes, and syn
       userId: USER_ID,
       spaceId,
       scopes: [...ALL_SCOPES],
+      plan: "beta",
+      trialEndsAt: null,
     };
     const pushRes = await pushSpaceOps(
       spaceDb,
@@ -897,6 +899,8 @@ describe("B13 learning enrolments, review events, project pause, scopes, and syn
       userId: USER_ID,
       spaceId,
       scopes: [...ALL_SCOPES],
+      plan: "beta",
+      trialEndsAt: null,
     };
 
     const stalePush = await pushSpaceOps(

@@ -54,6 +54,8 @@ describe("apps/api sync.push and 8-table sync.pull service (B11/S1)", () => {
       userId: USER_ID,
       spaceId,
       scopes: [...ALL_SCOPES],
+      plan: "beta",
+      trialEndsAt: null,
     };
   });
 
@@ -198,6 +200,8 @@ describe("apps/api sync.push and 8-table sync.pull service (B11/S1)", () => {
       userId: USER_ID,
       spaceId,
       scopes: ["highlights:write"],
+      plan: "beta",
+      trialEndsAt: null,
     };
 
     const deleteOpId = `scope-del-${uniq}`;
@@ -242,6 +246,8 @@ describe("apps/api sync.push and 8-table sync.pull service (B11/S1)", () => {
       userId: USER_ID,
       spaceId,
       scopes: ["highlights:write", "projects:write"],
+      plan: "beta",
+      trialEndsAt: null,
     };
     const retried = await pushSpaceOps(
       spaceDb,

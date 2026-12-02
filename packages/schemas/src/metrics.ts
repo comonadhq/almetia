@@ -51,7 +51,7 @@ export type SpaceSettingsUpdateInput = z.infer<
 >;
 
 export const WeeklyLoopInputSchema = z.strictObject({
-  windowDays: z.number().int().min(1).max(28).default(7),
+  windowDays: z.coerce.number().int().min(1).max(28).default(7),
   asOf: IsoDatetimeSchema.optional(),
 });
 export type WeeklyLoopInput = z.infer<typeof WeeklyLoopInputSchema>;

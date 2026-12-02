@@ -1,0 +1,1102 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { createHash, createHmac, randomUUID } from "node:crypto";
+import { bootSpaceDb, type SpaceDb, spaces } from "@almetia/db";
+import { createInMemoryJobTransport } from "@almetia/jobs";
+import {
+  BillingCheckoutResultSchema,
+  BillingPortalResultSchema,
+  BillingStatusSchema,
+  SPACE_DELETE_CONFIRMATION,
+  SpaceSettingsSchema,
+  WeeklyLoopMetricsSchema,
+} from "@almetia/schemas";
+import { eq } from "drizzle-orm";
+import { exportJWK, generateKeyPair, SignJWT } from "jose";
+import { z } from "zod";
+import { createApiApp } from "../app";
+import { ALL_SCOPES, type FetchLike, sha256Hex } from "../auth/jwks";
+import {
+  signStripeWebhookPayload,
+  verifyStripeWebhookSignature,
+} from "../webhooks/stripe";
+import type { StripeBillingClient } from "./billing";
+
+const DB_URL =
+  process.env.ALMETIA_TEST_DATABASE_URL ??
+  "postgresql://postgres:postgres@127.0.0.1:54922/postgres";
+
+const STRIPE_WEBHOOK_SECRET = "whsec_b18_billing_test_secret_1234567890";
+const RESEND_WEBHOOK_SECRET = "whsec_YjE4X3Jlc2VuZF90ZXN0X3NlY3JldF8xMjM0NTY=";
+const MCP_HEADERS = {
+  "content-type": "application/json",
+  accept: "application/json, text/event-stream",
+};
+
+const USER_TRIAL = "b1811111-1111-4111-8111-111111111101";
+const USER_EXPIRED = "b1811111-1111-4111-8111-111111111102";
+const USER_EXEMPT = "b1811111-1111-4111-8111-111111111103";
+const USER_DELETE = "b1811111-1111-4111-8111-111111111104";
+const USER_METRICS = "b1811111-1111-4111-8111-111111111105";
+const ALL_USERS = [
+  USER_TRIAL,
+  USER_EXPIRED,
+  USER_EXEMPT,
+  USER_DELETE,
+  USER_METRICS,
+];
+
+function createStubStripeClient(opts?: {
+  readonly failCancel?: boolean;
+  readonly cancelledSubs?: string[];
+  readonly checkoutCalls?: { customerId: string; priceId: string }[];
+}): StripeBillingClient {
+  let seq = 0;
+  return {
+    async createCustomer({ spaceId }) {
+      seq += 1;
+      return { id: `cus_b18_${spaceId.slice(0, 8)}_${String(seq)}` };
+    },
+    async createCheckoutSession({ customerId, priceId }) {
+      seq += 1;
+      opts?.checkoutCalls?.push({ customerId, priceId });
+      return {
+        id: `cs_test_${String(seq)}`,
+        url: `https://checkout.stripe.com/c/pay/cs_test_${String(seq)}`,
+      };
+    },
+    async createPortalSession({ customerId }) {
+      return {
+        url: `https://billing.stripe.com/p/session/${customerId}`,
+      };
+    },
+    async cancelSubscription(subscriptionId) {
+      if (opts?.failCancel) {
+        throw new Error("Simulated Stripe outage");
+      }
+      opts?.cancelledSubs?.push(subscriptionId);
+      return { cancelled: true };
+    },
+  };
+}
+
+function signResendSvix(rawBody: string, secret: string, nowMs: number) {
+  const svixId = `msg_b18_${randomUUID().slice(0, 8)}`;
+  const svixTimestamp = String(Math.floor(nowMs / 1_000));
+  const keyBytes = Buffer.from(secret.replace(/^whsec_/, ""), "base64");
+  const sig = createHmac("sha256", keyBytes)
+    .update(`${svixId}.${svixTimestamp}.${rawBody}`, "utf8")
+    .digest("base64");
+  return {
+    "svix-id": svixId,
+    "svix-timestamp": svixTimestamp,
+    "svix-signature": `v1,${sig}`,
+  };
+}
+
+describe("B18 billing lifecycle, entitlement gate, and D16 weekly loop metrics", () => {
+  let spaceDb: SpaceDb;
+  let jwksFetch: FetchLike;
+  const jwts = new Map<string, string>();
+  const spaceIds = new Map<string, string>();
+
+  beforeAll(async () => {
+    spaceDb = bootSpaceDb({ connectionString: DB_URL, max: 4 });
+    await spaceDb.client`delete from auth.users where id in ${spaceDb.client(ALL_USERS)}`;
+
+    const key = await generateKeyPair("ES256");
+    const jwk = {
+      ...(await exportJWK(key.publicKey)),
+      kid: "b18-k1",
+      alg: "ES256",
+      use: "sig",
+    };
+    jwksFetch = async () =>
+      new Response(JSON.stringify({ keys: [jwk] }), { status: 200 });
+
+    for (const [idx, userId] of ALL_USERS.entries()) {
+      await spaceDb.client`
+        insert into auth.users (id, email)
+        values (${userId}, ${`b18-user-${String(idx)}@almetia.test`})
+      `;
+      const [row] = await spaceDb.db
+        .select({ id: spaces.id })
+        .from(spaces)
+        .where(eq(spaces.ownerId, userId))
+        .limit(1);
+      if (row === undefined) {
+        throw new Error(`Expected Space for ${userId}`);
+      }
+      spaceIds.set(userId, row.id);
+
+      const jwt = await new SignJWT({ role: "authenticated" })
+        .setProtectedHeader({ alg: "ES256", kid: "b18-k1" })
+        .setSubject(userId)
+        .setIssuedAt()
+        .setExpirationTime("15m")
+        .sign(key.privateKey);
+      jwts.set(userId, jwt);
+    }
+  });
+
+  afterAll(async () => {
+    await spaceDb.client`
+      delete from private.stripe_webhook_events
+      where event_id like 'evt_b18_%'
+    `;
+    await spaceDb.client`delete from auth.users where id in ${spaceDb.client(ALL_USERS)}`;
+    await spaceDb.close();
+  });
+
+  test("verifies Stripe signatures, transitions trial/pro/past_due/lapsed atomically, ignores stale/deleted events, rejects duplicate checkout 409, and cancels Stripe on space.delete [criterion:B18-STRIPE-1]", async () => {
+    const nowMs = Date.now();
+    const nowSec = Math.floor(nowMs / 1_000);
+    const trialSpaceId = spaceIds.get(USER_TRIAL);
+    const trialJwt = jwts.get(USER_TRIAL);
+    const deleteSpaceId = spaceIds.get(USER_DELETE);
+    const deleteJwt = jwts.get(USER_DELETE);
+    if (!trialSpaceId || !trialJwt || !deleteSpaceId || !deleteJwt) {
+      throw new Error("Expected seeded test principals");
+    }
+
+    const checkoutCalls: { customerId: string; priceId: string }[] = [];
+    const cancelledSubs: string[] = [];
+    const stripeClient = createStubStripeClient({
+      checkoutCalls,
+      cancelledSubs,
+    });
+
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/b18", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+      billing: {
+        stripeClient,
+        priceIdMonthly: "price_monthly_10usd",
+        priceIdAnnual: "price_annual_96usd",
+        webhookSecret: STRIPE_WEBHOOK_SECRET,
+        defaultAppUrl: "http://localhost:3601",
+        nowMs: () => nowMs,
+      },
+    });
+
+    // 1. Fresh sign-up starts on 14-day cardless trial.
+    const initialStatusResp = await app.request("/v1/billing/status", {
+      headers: { authorization: `Bearer ${trialJwt}` },
+    });
+    expect(initialStatusResp.status).toBe(200);
+    const initialStatus = BillingStatusSchema.parse(
+      await initialStatusResp.json(),
+    );
+    expect(initialStatus.plan).toBe("trial");
+    expect(initialStatus.entitlement).toBe("active");
+    expect(initialStatus.trialDaysRemaining).toBeGreaterThanOrEqual(13);
+    expect(initialStatus.trialDaysRemaining).toBeLessThanOrEqual(14);
+    expect(initialStatus.canUpgrade).toBe(true);
+    expect(initialStatus.canManageBilling).toBe(false);
+
+    // 2. Reject open-redirect origins (400) and create valid monthly & annual checkout sessions.
+    const badRedirectResp = await app.request("/v1/billing/checkout", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${trialJwt}`,
+      },
+      body: JSON.stringify({
+        interval: "monthly",
+        successUrl: "https://evil.example/steal",
+      }),
+    });
+    expect(badRedirectResp.status).toBe(400);
+
+    const monthlyCheckoutResp = await app.request("/v1/billing/checkout", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${trialJwt}`,
+      },
+      body: JSON.stringify({ interval: "monthly" }),
+    });
+    expect(monthlyCheckoutResp.status).toBe(200);
+    const monthlyCheckout = BillingCheckoutResultSchema.parse(
+      await monthlyCheckoutResp.json(),
+    );
+    expect(monthlyCheckout.interval).toBe("monthly");
+    expect(checkoutCalls[0]?.priceId).toBe("price_monthly_10usd");
+
+    const annualCheckoutResp = await app.request("/v1/billing/checkout", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${trialJwt}`,
+      },
+      body: JSON.stringify({ interval: "annual" }),
+    });
+    expect(annualCheckoutResp.status).toBe(200);
+    expect(checkoutCalls[1]?.priceId).toBe("price_annual_96usd");
+    const customerId = checkoutCalls[0]?.customerId;
+    if (!customerId) throw new Error("Expected Stripe customerId");
+
+    // 3. Signature verification rejects missing, tampered, and expired headers with 400.
+    const sampleBody = JSON.stringify({
+      id: "evt_b18_bad_sig",
+      type: "checkout.session.completed",
+      created: nowSec,
+      data: { object: {} },
+    });
+    expect(
+      verifyStripeWebhookSignature(
+        sampleBody,
+        signStripeWebhookPayload(
+          sampleBody,
+          STRIPE_WEBHOOK_SECRET,
+          nowSec - 600,
+        ),
+        STRIPE_WEBHOOK_SECRET,
+        nowMs,
+      ),
+    ).toBe(false);
+
+    const badSigResp = await app.request("/webhooks/stripe", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "stripe-signature": `t=${String(nowSec)},v1=${"0".repeat(64)}`,
+      },
+      body: sampleBody,
+    });
+    expect(badSigResp.status).toBe(400);
+
+    const sendSignedWebhook = async (event: Record<string, unknown>) => {
+      const raw = JSON.stringify(event);
+      return app.request("/webhooks/stripe", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "stripe-signature": signStripeWebhookPayload(
+            raw,
+            STRIPE_WEBHOOK_SECRET,
+            nowSec,
+          ),
+        },
+        body: raw,
+      });
+    };
+
+    // 4. Signed checkout.session.completed moves trial -> pro atomically and deduplicates replays.
+    const checkoutEvent = {
+      id: "evt_b18_checkout_1",
+      type: "checkout.session.completed",
+      created: nowSec,
+      data: {
+        object: {
+          mode: "subscription",
+          payment_status: "paid",
+          customer: customerId,
+          subscription: "sub_b18_active_1",
+          client_reference_id: trialSpaceId,
+          metadata: { space_id: trialSpaceId },
+        },
+      },
+    };
+    const firstDelivery = await sendSignedWebhook(checkoutEvent);
+    expect(firstDelivery.status).toBe(200);
+    expect(await firstDelivery.json()).toMatchObject({
+      received: true,
+      outcome: "applied",
+      duplicate: false,
+      plan: "pro",
+    });
+
+    const dupDelivery = await sendSignedWebhook(checkoutEvent);
+    expect(dupDelivery.status).toBe(200);
+    expect(await dupDelivery.json()).toMatchObject({
+      received: true,
+      outcome: "applied",
+      duplicate: true,
+    });
+
+    // 5. Duplicate checkout while already pro fails 409 CONFLICT.
+    const dupCheckoutResp = await app.request("/v1/billing/checkout", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${trialJwt}`,
+      },
+      body: JSON.stringify({ interval: "monthly" }),
+    });
+    expect(dupCheckoutResp.status).toBe(409);
+
+    // 6. Billing portal succeeds once customer exists.
+    const portalResp = await app.request("/v1/billing/portal", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${trialJwt}`,
+      },
+      body: JSON.stringify({}),
+    });
+    expect(portalResp.status).toBe(200);
+    const portal = BillingPortalResultSchema.parse(await portalResp.json());
+    expect(portal.url).toContain(customerId);
+
+    // 7. past_due stays active during Stripe retries; stale subscription ID & out-of-order events are ignored.
+    const pastDueResp = await sendSignedWebhook({
+      id: "evt_b18_past_due_1",
+      type: "customer.subscription.updated",
+      created: nowSec + 10,
+      data: {
+        object: {
+          id: "sub_b18_active_1",
+          customer: customerId,
+          status: "past_due",
+          current_period_end: nowSec + 86_400 * 30,
+          metadata: { space_id: trialSpaceId },
+        },
+      },
+    });
+    expect(pastDueResp.status).toBe(200);
+    expect(await pastDueResp.json()).toMatchObject({
+      outcome: "applied",
+      plan: "pro",
+    });
+
+    const writeDuringPastDue = await app.request("/v1/projects", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${trialJwt}`,
+      },
+      body: JSON.stringify({ name: "Past Due Still Entitled" }),
+    });
+    expect(writeDuringPastDue.status).toBe(200);
+
+    const staleSubDelete = await sendSignedWebhook({
+      id: "evt_b18_stale_sub_delete",
+      type: "customer.subscription.deleted",
+      created: nowSec + 20,
+      data: {
+        object: {
+          id: "sub_b18_old_replaced",
+          customer: customerId,
+          status: "canceled",
+        },
+      },
+    });
+    expect(staleSubDelete.status).toBe(200);
+    expect(await staleSubDelete.json()).toMatchObject({
+      received: true,
+      outcome: "ignored_stale",
+      plan: "pro",
+    });
+
+    const outOfOrderOld = await sendSignedWebhook({
+      id: "evt_b18_out_of_order_old",
+      type: "customer.subscription.updated",
+      created: nowSec - 5,
+      data: {
+        object: {
+          id: "sub_b18_active_1",
+          customer: customerId,
+          status: "unpaid",
+          metadata: { space_id: trialSpaceId },
+        },
+      },
+    });
+    expect(outOfOrderOld.status).toBe(200);
+    expect(await outOfOrderOld.json()).toMatchObject({
+      received: true,
+      outcome: "ignored_stale",
+      plan: "pro",
+    });
+
+    // 8. Deleted Space webhook returns 200 ignored_deleted_space.
+    const deletedSpaceWebhook = await sendSignedWebhook({
+      id: "evt_b18_deleted_space",
+      type: "customer.subscription.deleted",
+      created: nowSec + 25,
+      data: {
+        object: {
+          id: "sub_b18_missing",
+          customer: "cus_b18_missing",
+          metadata: { space_id: "99999999-9999-4999-8999-999999999999" },
+        },
+      },
+    });
+    expect(deletedSpaceWebhook.status).toBe(200);
+    expect(await deletedSpaceWebhook.json()).toMatchObject({
+      received: true,
+      outcome: "ignored_deleted_space",
+      spaceId: null,
+    });
+
+    // 9. unpaid moves pro -> lapsed, invoice.paid recovers lapsed -> pro, deleted moves pro -> lapsed.
+    const unpaidResp = await sendSignedWebhook({
+      id: "evt_b18_unpaid_1",
+      type: "customer.subscription.updated",
+      created: nowSec + 30,
+      data: {
+        object: {
+          id: "sub_b18_active_1",
+          customer: customerId,
+          status: "unpaid",
+          metadata: { space_id: trialSpaceId },
+        },
+      },
+    });
+    expect(unpaidResp.status).toBe(200);
+    expect(await unpaidResp.json()).toMatchObject({
+      outcome: "applied",
+      plan: "lapsed",
+    });
+
+    const paidRecovery = await sendSignedWebhook({
+      id: "evt_b18_invoice_paid_1",
+      type: "invoice.paid",
+      created: nowSec + 40,
+      data: {
+        object: {
+          customer: customerId,
+          subscription: "sub_b18_active_1",
+          period_end: nowSec + 86_400 * 30,
+        },
+      },
+    });
+    expect(paidRecovery.status).toBe(200);
+    expect(await paidRecovery.json()).toMatchObject({
+      outcome: "applied",
+      plan: "pro",
+    });
+
+    const deletedSubResp = await sendSignedWebhook({
+      id: "evt_b18_sub_deleted_1",
+      type: "customer.subscription.deleted",
+      created: nowSec + 50,
+      data: {
+        object: {
+          id: "sub_b18_active_1",
+          customer: customerId,
+          status: "canceled",
+        },
+      },
+    });
+    expect(deletedSubResp.status).toBe(200);
+    expect(await deletedSubResp.json()).toMatchObject({
+      outcome: "applied",
+      plan: "lapsed",
+    });
+
+    // 10. space.delete cancels active Stripe plan before deletion and fails closed if Stripe cancel fails.
+    await spaceDb.client`
+      update public.spaces
+      set
+        plan = 'pro',
+        stripe_customer_id = 'cus_b18_delete_target',
+        stripe_subscription_id = 'sub_b18_delete_target',
+        stripe_subscription_status = 'active'
+      where id = ${deleteSpaceId}
+    `;
+
+    const failingCancelApp = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/b18", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+      billing: {
+        stripeClient: createStubStripeClient({ failCancel: true }),
+      },
+    });
+    const failedDeleteResp = await failingCancelApp.request("/v1/space", {
+      method: "DELETE",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${deleteJwt}`,
+      },
+      body: JSON.stringify({ confirmation: SPACE_DELETE_CONFIRMATION }),
+    });
+    expect(failedDeleteResp.status).toBe(502);
+
+    const stillExists = await spaceDb.db
+      .select({ id: spaces.id })
+      .from(spaces)
+      .where(eq(spaces.id, deleteSpaceId));
+    expect(stillExists).toHaveLength(1);
+
+    const deleteResp = await app.request("/v1/space", {
+      method: "DELETE",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${deleteJwt}`,
+      },
+      body: JSON.stringify({ confirmation: SPACE_DELETE_CONFIRMATION }),
+    });
+    expect(deleteResp.status).toBe(200);
+    expect(await deleteResp.json()).toMatchObject({
+      deleted: true,
+      spaceId: deleteSpaceId,
+      stripeCancelled: true,
+    });
+    expect(cancelledSubs).toEqual(["sub_b18_delete_target"]);
+  });
+
+  test("enforces 402 across tRPC, REST, MCP, PAT, OAuth, returns 200 ignored to Resend, and keeps allowlist and beta/comp/core open [criterion:B18-GATE-1]", async () => {
+    const nowMs = Date.now();
+    const expiredSpaceId = spaceIds.get(USER_EXPIRED);
+    const expiredJwt = jwts.get(USER_EXPIRED);
+    const exemptSpaceId = spaceIds.get(USER_EXEMPT);
+    const exemptJwt = jwts.get(USER_EXEMPT);
+    if (!expiredSpaceId || !expiredJwt || !exemptSpaceId || !exemptJwt) {
+      throw new Error("Expected seeded spaces");
+    }
+
+    // Seed an active PAT and an active OAuth token BEFORE lapsing the Space.
+    const patToken = `alm_pat_b18_gate_${randomUUID().replace(/-/g, "")}`;
+    await spaceDb.client`
+      insert into private.api_tokens (space_id, name, token_hash, scopes)
+      values (${expiredSpaceId}, 'b18-gate-pat', ${sha256Hex(patToken)}, ${[...ALL_SCOPES]})
+    `;
+    const [patRow] = await spaceDb.client<{ id: string }[]>`
+      select id from private.api_tokens where token_hash = ${sha256Hex(patToken)} limit 1
+    `;
+    if (patRow === undefined) throw new Error("Expected PAT row");
+
+    let fetchReceivedEmailCalled = false;
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/b18", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+      resendWebhookSecret: RESEND_WEBHOOK_SECRET,
+      fetchReceivedEmail: async () => {
+        fetchReceivedEmailCalled = true;
+        throw new Error("Should never fetch email body for lapsed Space");
+      },
+      billing: {
+        stripeClient: createStubStripeClient(),
+        priceIdMonthly: "price_monthly_10usd",
+        priceIdAnnual: "price_annual_96usd",
+        webhookSecret: STRIPE_WEBHOOK_SECRET,
+        nowMs: () => nowMs,
+      },
+    });
+
+    // Register OAuth client and mint a valid OAuth token while Space is still in active trial.
+    const regResp = await app.request("/oauth/register", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        name: "B18 OAuth Gate Client",
+        redirectUris: ["https://client.example/cb"],
+      }),
+    });
+    expect(regResp.status).toBe(201);
+    const { clientId } = z
+      .object({ clientId: z.string() })
+      .parse(await regResp.json());
+
+    const verifier = "b18-oauth-pkce-verifier-value-that-is-over-43-chars-long";
+    const challenge = createHash("sha256")
+      .update(verifier, "utf8")
+      .digest("base64url");
+
+    const authActiveResp = await app.request("/oauth/authorize", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${expiredJwt}`,
+      },
+      body: JSON.stringify({
+        clientId,
+        redirectUri: "https://client.example/cb",
+        codeChallenge: challenge,
+        codeChallengeMethod: "S256",
+        scopes: [
+          "space:read",
+          "documents:read",
+          "documents:write",
+          "brain:read",
+        ],
+      }),
+    });
+    expect(authActiveResp.status).toBe(201);
+    const { code } = z
+      .object({ code: z.string() })
+      .parse(await authActiveResp.json());
+
+    const tokenResp = await app.request("/oauth/token", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        grantType: "authorization_code",
+        clientId,
+        redirectUri: "https://client.example/cb",
+        code,
+        codeVerifier: verifier,
+      }),
+    });
+    expect(tokenResp.status).toBe(200);
+    const { access_token: oauthToken } = z
+      .object({ access_token: z.string() })
+      .parse(await tokenResp.json());
+
+    // Expire the DB trial_ends_at while plan stays 'trial'.
+    await spaceDb.client`
+      update public.spaces
+      set plan = 'trial', trial_ends_at = now() - interval '1 hour'
+      where id = ${expiredSpaceId}
+    `;
+
+    const [expiredSpaceRow] = await spaceDb.db
+      .select({ inboxSlug: spaces.inboxSlug })
+      .from(spaces)
+      .where(eq(spaces.id, expiredSpaceId))
+      .limit(1);
+    if (expiredSpaceRow === undefined)
+      throw new Error("Expected expiredSpaceRow");
+
+    // Verify 402 on tRPC, REST, MCP, PAT, OAuth token, and OAuth authorize.
+    const trpcWrite = await app.request("/trpc/documents.saveUrl", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${expiredJwt}`,
+      },
+      body: JSON.stringify({
+        json: { url: "https://example.com/lapsed-trpc" },
+      }),
+    });
+    expect(trpcWrite.status).toBe(402);
+
+    const ghostreaderDocId = "11111111-1111-4111-8111-111111111111";
+    const restGhostreader = await app.request("/v1/brain/ghostreader", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${expiredJwt}`,
+      },
+      body: JSON.stringify({
+        documentId: ghostreaderDocId,
+        prompt: "Summarize my notes",
+      }),
+    });
+    expect(restGhostreader.status).toBe(402);
+
+    const restSyncPush = await app.request("/v1/sync/push", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${expiredJwt}`,
+      },
+      body: JSON.stringify({
+        ops: [
+          {
+            clientOpId: `b18-lapsed-op-${randomUUID()}`,
+            kind: "highlight.standalone.create",
+            text: "Should be blocked 402",
+            provenance: "verified",
+          },
+        ],
+      }),
+    });
+    expect(restSyncPush.status).toBe(402);
+
+    const patWrite = await app.request("/v1/documents/save-url", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${patToken}`,
+      },
+      body: JSON.stringify({ url: "https://example.com/lapsed-pat" }),
+    });
+    expect(patWrite.status).toBe(402);
+
+    const oauthWrite = await app.request("/v1/documents/save-url", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${oauthToken}`,
+      },
+      body: JSON.stringify({ url: "https://example.com/lapsed-oauth" }),
+    });
+    expect(oauthWrite.status).toBe(402);
+
+    const mcpGhostreader = await app.request("/mcp", {
+      method: "POST",
+      headers: { ...MCP_HEADERS, authorization: `Bearer ${oauthToken}` },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "brain_ghostreader",
+          arguments: {
+            documentId: ghostreaderDocId,
+            prompt: "Summarize my reading",
+          },
+        },
+      }),
+    });
+    expect(mcpGhostreader.status).toBe(200);
+    const mcpGhostreaderBody = z
+      .object({
+        result: z.object({
+          isError: z.boolean(),
+          content: z.array(z.object({ text: z.string() })),
+        }),
+      })
+      .parse(await mcpGhostreader.json());
+    expect(mcpGhostreaderBody.result.isError).toBe(true);
+    expect(
+      JSON.parse(mcpGhostreaderBody.result.content[0]?.text ?? "{}"),
+    ).toMatchObject({
+      error: "payment_required",
+      status: 402,
+    });
+
+    const oauthAuthorizeLapsed = await app.request("/oauth/authorize", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${expiredJwt}`,
+      },
+      body: JSON.stringify({
+        clientId,
+        redirectUri: "https://client.example/cb",
+        codeChallenge: challenge,
+        codeChallengeMethod: "S256",
+        scopes: ["space:read"],
+      }),
+    });
+    expect(oauthAuthorizeLapsed.status).toBe(402);
+
+    // Resend inbound webhook returns 200 ignored without writing Capture Events or calling Resend API.
+    const resendPayload = JSON.stringify({
+      type: "email.received",
+      data: {
+        email_id: `email_b18_lapsed_${randomUUID().slice(0, 8)}`,
+        from: "newsletter@example.com",
+        to: [`${expiredSpaceRow.inboxSlug}@inbox.almetia.com`],
+        subject: "Ignored while lapsed",
+      },
+    });
+    const resendResp = await app.request("/webhooks/resend/inbound", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        ...signResendSvix(resendPayload, RESEND_WEBHOOK_SECRET, nowMs),
+      },
+      body: resendPayload,
+    });
+    expect(resendResp.status).toBe(200);
+    expect(await resendResp.json()).toMatchObject({
+      ok: true,
+      received: true,
+      ignored: true,
+      reason: "space_lapsed",
+    });
+    expect(fetchReceivedEmailCalled).toBe(false);
+
+    const lapsedCaptures = await spaceDb.client<{ count: string }[]>`
+      select count(*)::text as count
+      from public.capture_events
+      where space_id = ${expiredSpaceId}
+    `;
+    expect(Number(lapsedCaptures[0]?.count ?? "1")).toBe(0);
+
+    // Allowlist stays open on lapsed Space: reads, listTokens, sync.pull, export, billing, metrics, revokeToken.
+    for (const [method, path, body] of [
+      ["GET", "/v1/space/me", undefined],
+      ["GET", "/v1/space/tokens", undefined],
+      ["GET", "/v1/documents", undefined],
+      ["GET", "/v1/sync/pull", undefined],
+      ["GET", "/v1/billing/status", undefined],
+      ["GET", "/v1/metrics/weekly-loop?windowDays=7", undefined],
+      ["POST", "/v1/export", {}],
+      ["POST", "/v1/billing/checkout", { interval: "monthly" }],
+      ["POST", "/v1/space/tokens/revoke", { tokenId: patRow.id }],
+    ] as const) {
+      const resp = await app.request(path, {
+        method,
+        headers: {
+          ...(body !== undefined ? { "content-type": "application/json" } : {}),
+          authorization: `Bearer ${expiredJwt}`,
+        },
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      });
+      expect(resp.status).toBe(200);
+    }
+
+    // beta, comp, and core Spaces stay entitled with trial_ends_at = null.
+    for (const plan of ["beta", "comp", "core"] as const) {
+      await spaceDb.client`
+        update public.spaces
+        set plan = ${plan}, trial_ends_at = null
+        where id = ${exemptSpaceId}
+      `;
+      const resp = await app.request("/v1/projects", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${exemptJwt}`,
+        },
+        body: JSON.stringify({ name: `Allowed on ${plan}` }),
+      });
+      expect(resp.status).toBe(200);
+    }
+  });
+
+  test("stamps documents.last_read_at on updateProgress and sync.push, merges space.updateSettings concurrently, and derives D16 weeklyLoop accurately [criterion:B18-METRICS-1]", async () => {
+    const metricsSpaceId = spaceIds.get(USER_METRICS);
+    const metricsJwt = jwts.get(USER_METRICS);
+    if (!metricsSpaceId || !metricsJwt) {
+      throw new Error("Expected metrics Space");
+    }
+
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/b18", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+    });
+
+    // Seed two Documents directly with null last_read_at (no Capture Event yet so we isolate read signal!).
+    const [docA] = await spaceDb.client<{ id: string }[]>`
+      insert into public.documents (space_id, kind, title, canonical_url, reading_status, brain_status, fetch_status)
+      values (${metricsSpaceId}, 'web', 'Direct Progress Doc', 'https://metrics.example/a', 'inbox', 'none', 'ready')
+      returning id
+    `;
+    const [docB] = await spaceDb.client<{ id: string }[]>`
+      insert into public.documents (space_id, kind, title, canonical_url, reading_status, brain_status, fetch_status)
+      values (${metricsSpaceId}, 'web', 'Sync Push Progress Doc', 'https://metrics.example/b', 'inbox', 'none', 'ready')
+      returning id
+    `;
+    if (docA === undefined || docB === undefined) {
+      throw new Error("Expected seeded docs");
+    }
+
+    // 1. progress = 0 leaves last_read_at null; progress > 0 stamps last_read_at via updateProgress AND sync.push.
+    const zeroProgressResp = await app.request("/v1/documents/progress", {
+      method: "PATCH",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${metricsJwt}`,
+      },
+      body: JSON.stringify({ documentId: docA.id, readingProgress: 0 }),
+    });
+    expect(zeroProgressResp.status).toBe(200);
+
+    const [docAAfterZero] = await spaceDb.client<
+      { last_read_at: Date | null }[]
+    >`
+      select last_read_at from public.documents where id = ${docA.id}
+    `;
+    expect(docAAfterZero?.last_read_at).toBeNull();
+
+    const positiveProgressResp = await app.request("/v1/documents/progress", {
+      method: "PATCH",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${metricsJwt}`,
+      },
+      body: JSON.stringify({ documentId: docA.id, readingProgress: 0.45 }),
+    });
+    expect(positiveProgressResp.status).toBe(200);
+
+    const syncProgressResp = await app.request("/v1/sync/push", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${metricsJwt}`,
+      },
+      body: JSON.stringify({
+        ops: [
+          {
+            clientOpId: `b18-sync-progress-${randomUUID()}`,
+            kind: "document.update_progress",
+            documentId: docB.id,
+            readingProgress: 0.72,
+          },
+        ],
+      }),
+    });
+    expect(syncProgressResp.status).toBe(200);
+
+    const readRows = await spaceDb.client<
+      { id: string; last_read_at: Date | null }[]
+    >`
+      select id, last_read_at from public.documents
+      where id in (${docA.id}, ${docB.id})
+    `;
+    expect(readRows).toHaveLength(2);
+    for (const row of readRows) {
+      expect(row.last_read_at).not.toBeNull();
+    }
+
+    // 2. Concurrent space.updateSettings calls preserve sibling keys atomically.
+    const [dismissResp, limitResp, tzResp] = await Promise.all([
+      app.request("/v1/space/settings", {
+        method: "PATCH",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${metricsJwt}`,
+        },
+        body: JSON.stringify({ onboardingDismissed: true }),
+      }),
+      app.request("/v1/space/settings", {
+        method: "PATCH",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${metricsJwt}`,
+        },
+        body: JSON.stringify({ dailyRecallLimit: 30 }),
+      }),
+      app.request("/v1/space/settings", {
+        method: "PATCH",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${metricsJwt}`,
+        },
+        body: JSON.stringify({ timezone: "Europe/Berlin" }),
+      }),
+    ]);
+    expect(dismissResp.status).toBe(200);
+    expect(limitResp.status).toBe(200);
+    expect(tzResp.status).toBe(200);
+
+    const [spaceSettingsRow] = await spaceDb.db
+      .select({ settings: spaces.settings })
+      .from(spaces)
+      .where(eq(spaces.id, metricsSpaceId))
+      .limit(1);
+    const parsedSettings = SpaceSettingsSchema.parse(
+      spaceSettingsRow?.settings,
+    );
+    expect(parsedSettings.onboardingDismissed).toBe(true);
+    expect(parsedSettings.onboardingDismissedAt).not.toBeNull();
+    expect(parsedSettings.dailyRecallLimit).toBe(30);
+    expect(parsedSettings.timezone).toBe("Europe/Berlin");
+
+    // 3. Weekly loop starts false with only Capture/Read, stays false with Highlight + exposure-only review,
+    //    and flips true ONLY when Recall or Reflect occurs in-week.
+    const step1LoopResp = await app.request(
+      "/v1/metrics/weekly-loop?windowDays=7",
+      { headers: { authorization: `Bearer ${metricsJwt}` } },
+    );
+    expect(step1LoopResp.status).toBe(200);
+    const step1Loop = WeeklyLoopMetricsSchema.parse(await step1LoopResp.json());
+    expect(step1Loop.documentsReadCount).toBe(2);
+    expect(step1Loop.hasCaptureOrRead).toBe(true);
+    expect(step1Loop.hasHighlight).toBe(false);
+    expect(step1Loop.hasRecallOrReflect).toBe(false);
+    expect(step1Loop.loopCompleted).toBe(false);
+    expect(step1Loop.onboarding.dismissed).toBe(true);
+
+    const hlResp = await app.request("/v1/highlights/standalone", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${metricsJwt}`,
+      },
+      body: JSON.stringify({
+        text: "B18 weekly loop highlight",
+        provenance: "verified",
+      }),
+    });
+    expect(hlResp.status).toBe(200);
+    const { highlight } = z
+      .object({ highlight: z.object({ id: z.uuid() }) })
+      .parse(await hlResp.json());
+
+    // Enrol the highlight so review events record cleanly.
+    const enrolResp = await app.request("/v1/learning/enrolment", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${metricsJwt}`,
+      },
+      body: JSON.stringify({
+        subject: { kind: "highlight", highlightId: highlight.id },
+        status: "active",
+      }),
+    });
+    expect(enrolResp.status).toBe(200);
+
+    const reviewedAt = new Date().toISOString();
+
+    // Exposure-only review event does NOT satisfy Recall/Reflect!
+    const exposureResp = await app.request("/v1/review/events", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${metricsJwt}`,
+      },
+      body: JSON.stringify({
+        events: [
+          {
+            clientEventId: randomUUID(),
+            mode: "exposure",
+            subject: { kind: "highlight", highlightId: highlight.id },
+            reviewedAt,
+            surface: "widget",
+          },
+        ],
+      }),
+    });
+    expect(exposureResp.status).toBe(200);
+
+    const step2LoopResp = await app.request(
+      "/v1/metrics/weekly-loop?windowDays=7",
+      { headers: { authorization: `Bearer ${metricsJwt}` } },
+    );
+    expect(step2LoopResp.status).toBe(200);
+    const step2Loop = WeeklyLoopMetricsSchema.parse(await step2LoopResp.json());
+    expect(step2Loop.hasCaptureOrRead).toBe(true);
+    expect(step2Loop.hasHighlight).toBe(true);
+    expect(step2Loop.hasRecallOrReflect).toBe(false);
+    expect(step2Loop.loopCompleted).toBe(false);
+
+    // Record a Reflect review event -> loopCompleted flips true!
+    const reflectResp = await app.request("/v1/review/events", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${metricsJwt}`,
+      },
+      body: JSON.stringify({
+        events: [
+          {
+            clientEventId: randomUUID(),
+            mode: "reflect",
+            subject: { kind: "highlight", highlightId: highlight.id },
+            reviewedAt,
+          },
+        ],
+      }),
+    });
+    expect(reflectResp.status).toBe(200);
+
+    // Run export.create -> onboarding.completedSteps.firstExport flips true!
+    const exportResp = await app.request("/v1/export", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${metricsJwt}`,
+      },
+      body: JSON.stringify({}),
+    });
+    expect(exportResp.status).toBe(200);
+
+    const step3LoopResp = await app.request(
+      "/v1/metrics/weekly-loop?windowDays=7",
+      { headers: { authorization: `Bearer ${metricsJwt}` } },
+    );
+    expect(step3LoopResp.status).toBe(200);
+    const step3Loop = WeeklyLoopMetricsSchema.parse(await step3LoopResp.json());
+    expect(step3Loop.hasCaptureOrRead).toBe(true);
+    expect(step3Loop.hasHighlight).toBe(true);
+    expect(step3Loop.hasRecallOrReflect).toBe(true);
+    expect(step3Loop.loopCompleted).toBe(true);
+    expect(step3Loop.onboarding.completedSteps).toEqual({
+      firstCapture: true,
+      firstHighlight: true,
+      firstReview: true,
+      firstExport: true,
+    });
+  });
+});

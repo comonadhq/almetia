@@ -2,6 +2,14 @@ import { describe, expect, test } from "bun:test";
 import { inspectDoorInventory } from "../../apps/api/src/api/registry";
 import { appRouter } from "../../apps/api/src/trpc/router";
 
+const ALLOWED_LAPSED_MUTATIONS = new Set([
+  "billing.createCheckoutSession",
+  "billing.createPortalSession",
+  "export.create",
+  "space.delete",
+  "space.revokeToken",
+]);
+
 describe("parity:doors [control:parity-doors]", () => {
   const inventory = inspectDoorInventory(appRouter);
 
@@ -10,7 +18,7 @@ describe("parity:doors [control:parity-doors]", () => {
     expect(inventory.exposed.length).toBeGreaterThan(0);
   });
 
-  test("every exposed procedure declares valid REST path, snake_case MCP tool, and matching readOnlyHint", () => {
+  test("every exposed procedure declares valid REST path, snake_case MCP tool, matching readOnlyHint, and explicit lapsedAccess policy", () => {
     const restKeys = new Set<string>();
     const mcpNames = new Set<string>();
 
@@ -19,6 +27,15 @@ describe("parity:doors [control:parity-doors]", () => {
       expect(door.mcp.tool).toMatch(/^[a-z]+(_[a-z]+)+$/);
       expect(door.mcp.title.trim().length).toBeGreaterThan(0);
       expect(door.mcp.readOnly).toBe(door.type === "query");
+      expect(["allow", "block"]).toContain(door.lapsedAccess);
+
+      if (door.type === "query") {
+        expect(door.lapsedAccess).toBe("allow");
+      } else if (ALLOWED_LAPSED_MUTATIONS.has(door.path)) {
+        expect(door.lapsedAccess).toBe("allow");
+      } else {
+        expect(door.lapsedAccess).toBe("block");
+      }
 
       const restKey = `${door.rest.method} ${door.rest.path}`;
       expect(restKeys.has(restKey)).toBe(false);
@@ -33,5 +50,21 @@ describe("parity:doors [control:parity-doors]", () => {
         expect(door.scope.anyOf.length).toBeGreaterThan(0);
       }
     }
+
+    const byPath = new Map(inventory.exposed.map((door) => [door.path, door]));
+    expect(byPath.get("brain.ghostreader")?.lapsedAccess).toBe("block");
+    expect(byPath.get("sync.push")?.lapsedAccess).toBe("block");
+    expect(byPath.get("sync.pull")?.lapsedAccess).toBe("allow");
+    expect(byPath.get("space.listTokens")?.lapsedAccess).toBe("allow");
+    expect(byPath.get("export.create")?.lapsedAccess).toBe("allow");
+    expect(byPath.get("space.delete")?.lapsedAccess).toBe("allow");
+    expect(byPath.get("billing.status")?.lapsedAccess).toBe("allow");
+    expect(byPath.get("billing.createCheckoutSession")?.lapsedAccess).toBe(
+      "allow",
+    );
+    expect(byPath.get("billing.createPortalSession")?.lapsedAccess).toBe(
+      "allow",
+    );
+    expect(byPath.get("metrics.weeklyLoop")?.lapsedAccess).toBe("allow");
   });
 });

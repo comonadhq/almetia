@@ -1,6 +1,7 @@
 import type { SpaceDb } from "@almetia/db";
 import type { JobTransport } from "@almetia/jobs";
 import { currentRequestContext, logError } from "@almetia/logger";
+import { isSpaceEntitled, type LapsedAccessPolicy } from "@almetia/schemas";
 import { initTRPC, TRPCError } from "@trpc/server";
 import superjson from "superjson";
 import { z } from "zod";
@@ -10,6 +11,7 @@ import {
   principalSatisfiesDoorScope,
   type SpacePrincipal,
 } from "../auth/jwks";
+import type { BillingDeps } from "../services/billing";
 import type { SpaceDeleteDeps } from "../services/export";
 
 export interface RestDoorMeta {
@@ -31,11 +33,13 @@ export type DoorMeta =
       readonly rest: RestDoorMeta;
       readonly mcp: McpDoorMeta;
       readonly scope: DoorScopeRequirement;
+      readonly lapsedAccess: LapsedAccessPolicy;
       readonly inputSchema?: z.ZodType;
     }
   | {
       readonly portalOnly: true;
       readonly reason: string;
+      readonly lapsedAccess: LapsedAccessPolicy;
     };
 
 export interface TrpcContext {
@@ -46,6 +50,8 @@ export interface TrpcContext {
   readonly authFailureMessage?: string;
   readonly correlationId: string;
   readonly spaceDeleteDeps?: SpaceDeleteDeps | undefined;
+  readonly billingDeps?: BillingDeps | undefined;
+  readonly nowMs?: (() => number) | undefined;
 }
 
 export interface TargetConflictDetails {
@@ -124,7 +130,7 @@ export const createCallerFactory = t.createCallerFactory;
 export const publicProcedure = t.procedure;
 
 export function scopedProcedure(requiredScope: DoorScopeRequirement) {
-  return t.procedure.use(async ({ ctx, next }) => {
+  return t.procedure.use(async ({ ctx, meta, next }) => {
     if (ctx.principal === null) {
       if (ctx.authFailureStatus === 503) {
         throw new TRPCError({
@@ -142,6 +148,21 @@ export function scopedProcedure(requiredScope: DoorScopeRequirement) {
       throw new TRPCError({
         code: "FORBIDDEN",
         message: `Missing required scope: ${formatDoorScopeRequirement(requiredScope)}`,
+      });
+    }
+    const nowMs = (ctx.nowMs ?? Date.now)();
+    if (
+      meta !== undefined &&
+      meta.lapsedAccess === "block" &&
+      !isSpaceEntitled(
+        { plan: ctx.principal.plan, trialEndsAt: ctx.principal.trialEndsAt },
+        nowMs,
+      )
+    ) {
+      throw new TRPCError({
+        code: "PAYMENT_REQUIRED",
+        message:
+          "Your Almetia trial or subscription has lapsed. Upgrade in Settings -> Billing to resume writes.",
       });
     }
     return next({

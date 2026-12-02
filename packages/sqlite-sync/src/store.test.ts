@@ -7,7 +7,11 @@ import { openAutoSqlite } from "./driver";
 import type { SqliteDriver } from "./expo-driver";
 import type { SyncDeltaPayload } from "./schema";
 import { createLocalSpaceStore, markFailed, recordReview, wipe } from "./store";
-import { flushOutbox, pullSpacePages } from "./sync-client";
+import {
+  classifyOutboxReply,
+  flushOutbox,
+  pullSpacePages,
+} from "./sync-client";
 
 const PRE_B02_LEGACY_DDL = `
 create table if not exists documents (
@@ -4493,6 +4497,92 @@ describe("@almetia/sqlite-sync", () => {
         "select card_id from acknowledged_reviews where card_id = 'card-passive-old'",
       ),
     ).toHaveLength(0);
+    store.close();
+  });
+
+  test("keeps HTTP 402 payment_required outbox ops queued with backoff and flushes them after plan renewal [criterion:B18-GATE-1]", async () => {
+    expect(classifyOutboxReply(402, "HTTP 402: Plan lapsed")).toEqual({
+      kind: "retry_backoff",
+      status: 402,
+      reason: "HTTP 402: Plan lapsed",
+    });
+
+    const spaceId = "11111111-1111-4111-8111-111111111402";
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceId(spaceId);
+
+    store.enqueueOutbox("b18-op-402-1", "highlight.standalone.create", {
+      text: "Offline quote queued during lapsed trial",
+      provenance: "verified",
+    });
+
+    const lapsedReport = await flushOutbox({
+      store,
+      apiBaseUrl: "http://api.local",
+      authToken: "token-lapsed",
+      nowIso: "2026-12-01T10:00:05.000Z",
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            error: "payment_required",
+            message: "Your Almetia trial has lapsed.",
+          }),
+          {
+            status: 402,
+            headers: { "content-type": "application/json" },
+          },
+        ),
+    });
+
+    expect(lapsedReport).toEqual({
+      flushedCount: 0,
+      failedCount: 0,
+      queuedCount: 1,
+      requiresSignIn: false,
+    });
+    expect(store.listOutbox({ status: "failed" })).toHaveLength(0);
+    const queuedAfter402 = store.listOutbox({ status: "queued" });
+    expect(queuedAfter402).toHaveLength(1);
+    expect(queuedAfter402[0]?.status).toBe("queued");
+    expect(queuedAfter402[0]?.error_reason).toContain("402");
+
+    const renewedReport = await flushOutbox({
+      store,
+      apiBaseUrl: "http://api.local",
+      authToken: "token-pro",
+      nowIso: "2026-12-01T10:05:00.000Z",
+      fetchFn: async (_input, init) => {
+        const parsed = z
+          .object({ ops: z.array(z.object({ clientOpId: z.string() })) })
+          .parse(JSON.parse(String(init?.body ?? "{}")));
+        return new Response(
+          JSON.stringify({
+            results: parsed.ops.map((op) => ({
+              clientOpId: op.clientOpId,
+              kind: "highlight.standalone.create",
+              status: "applied",
+              replayed: false,
+              entityId: "99999999-9999-4999-8999-999999999402",
+            })),
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        );
+      },
+    });
+
+    expect(renewedReport).toEqual({
+      flushedCount: 1,
+      failedCount: 0,
+      queuedCount: 0,
+      requiresSignIn: false,
+    });
+    expect(store.listOutbox()).toHaveLength(0);
+    expect(store.listOutbox({ status: "failed" })).toHaveLength(0);
     store.close();
   });
 });

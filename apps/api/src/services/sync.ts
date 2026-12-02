@@ -1518,7 +1518,10 @@ async function executeOnePushOp(
       }
       const updatedRows = await sp
         .update(documents)
-        .set({ readingProgress: op.readingProgress })
+        .set({
+          readingProgress: op.readingProgress,
+          ...(op.readingProgress > 0 ? { lastReadAt: new Date() } : {}),
+        })
         .where(
           and(
             eq(documents.spaceId, spaceId),

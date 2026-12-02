@@ -55,6 +55,14 @@ const app = createApiApp({
     supabaseServiceRoleKey,
     requireAuthAdmin: process.env.NODE_ENV === "production",
   },
+  billing: {
+    stripeSecretKey: process.env.STRIPE_SECRET_KEY,
+    priceIdMonthly: process.env.STRIPE_PRICE_ID_MONTHLY,
+    priceIdAnnual: process.env.STRIPE_PRICE_ID_ANNUAL,
+    webhookSecret: process.env.STRIPE_WEBHOOK_SECRET,
+    defaultAppUrl: process.env.ALMETIA_APP_URL ?? corsOrigins[0],
+    allowedRedirectOrigins: corsOrigins,
+  },
 });
 
 const hostname = process.env.HOST ?? "0.0.0.0";

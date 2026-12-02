@@ -90,6 +90,8 @@ describe("apps/api Evergreen Notes service, link reconciliation, and sync (B15/S
       userId: USER_A,
       spaceId: spaceA,
       scopes: [...ALL_SCOPES],
+      plan: "beta",
+      trialEndsAt: null,
     };
   });
 

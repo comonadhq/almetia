@@ -175,7 +175,9 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       result: { tools: { name: string }[] };
     };
     expect(listBody.result.tools.map((t) => t.name).sort()).toEqual([
+      "billing_status",
       "export_create",
+      "metrics_weekly_loop",
       "space_me",
       "sync_pull",
     ]);
@@ -211,6 +213,9 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       paths: Record<string, unknown>;
     };
     expect(Object.keys(openApi.paths).sort()).toEqual([
+      "/billing/checkout",
+      "/billing/portal",
+      "/billing/status",
       "/brain/ghostreader",
       "/brain/related-highlights",
       "/brain/search",
@@ -238,6 +243,7 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       "/learning/bulk-pause-project",
       "/learning/enrolment",
       "/learning/enrolments",
+      "/metrics/weekly-loop",
       "/notes",
       "/notes/backlinks",
       "/notes/create",
@@ -256,6 +262,7 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       "/space",
       "/space/me",
       "/space/rotate-inbox-slug",
+      "/space/settings",
       "/space/tokens",
       "/space/tokens/revoke",
       "/sync/pull",
@@ -941,7 +948,9 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       })
       .parse(await mcpReadOnlyList.json());
     expect(roTools.result.tools.map((tool) => tool.name).sort()).toEqual([
+      "billing_status",
       "export_create",
+      "metrics_weekly_loop",
       "space_me",
       "sync_pull",
     ]);
