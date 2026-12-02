@@ -2160,6 +2160,13 @@ export const appRouter = createTRPCRouter({
           return unwrapAgentCaptureOutcome(outcome, input.projectId);
         }
 
+        if (!principalHasScope(ctx.principal, "documents:write")) {
+          throw new TRPCError({
+            code: "FORBIDDEN",
+            message: "Missing required scope: documents:write",
+          });
+        }
+
         if (
           input.projectId !== undefined &&
           !principalHasScope(ctx.principal, "projects:write")
@@ -3694,6 +3701,13 @@ export const appRouter = createTRPCRouter({
           return unwrapAgentCaptureOutcome(outcome, projectId);
         }
 
+        if (!principalHasScope(ctx.principal, "highlights:write")) {
+          throw new TRPCError({
+            code: "FORBIDDEN",
+            message: "Missing required scope: highlights:write",
+          });
+        }
+
         if (
           projectId !== undefined &&
           !principalHasScope(ctx.principal, "projects:write")
@@ -3714,7 +3728,11 @@ export const appRouter = createTRPCRouter({
             idempotencyKey ?? `standalone_highlight:${randomUUID()}`,
           destinationProjectId: projectId ?? null,
           fallbackToInbox: false,
-          payload: { kind: "standalone_highlight", ...standaloneInput },
+          payload: {
+            kind: "standalone_highlight",
+            ...standaloneInput,
+            ...(projectId !== undefined ? { projectId } : {}),
+          },
         });
         if (recorded.kind === "payload_conflict") {
           throw new TRPCError({ code: "CONFLICT", message: recorded.message });
@@ -3773,6 +3791,29 @@ export const appRouter = createTRPCRouter({
             eventId: activeCapture.event.id,
             claimToken: activeCapture.claimToken,
             mutate: async (tx) => {
+              if (projectId !== undefined) {
+                const projRows = await tx
+                  .select({ id: projects.id })
+                  .from(projects)
+                  .where(
+                    and(
+                      eq(projects.spaceId, ctx.principal.spaceId),
+                      eq(projects.id, projectId),
+                      isNull(projects.deletedAt),
+                    ),
+                  )
+                  .limit(1)
+                  .for("share");
+                if (projRows[0] === undefined) {
+                  return {
+                    complete: false as const,
+                    value: {
+                      kind: "not_found" as const,
+                      message: "Destination Project not found",
+                    },
+                  };
+                }
+              }
               const created = await createStandaloneHighlight(
                 tx,
                 ctx.principal.spaceId,
@@ -3780,21 +3821,12 @@ export const appRouter = createTRPCRouter({
               );
               if (created.kind === "ok") {
                 if (projectId !== undefined) {
-                  const attached = await attachHighlightToProject(
+                  await attachHighlightToProject(
                     tx,
                     ctx.principal.spaceId,
                     projectId,
                     created.value.highlight.id,
                   );
-                  if (attached === "project_not_found") {
-                    return {
-                      complete: false as const,
-                      value: {
-                        kind: "not_found" as const,
-                        message: "Destination Project not found",
-                      },
-                    };
-                  }
                 }
                 return {
                   complete: true,
@@ -4418,6 +4450,13 @@ export const appRouter = createTRPCRouter({
             },
           );
           return unwrapAgentCaptureOutcome(outcome, projectId);
+        }
+
+        if (!principalHasScope(ctx.principal, "brain:write")) {
+          throw new TRPCError({
+            code: "FORBIDDEN",
+            message: "Missing required scope: brain:write",
+          });
         }
 
         if (
