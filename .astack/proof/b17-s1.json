@@ -1,7 +1,7 @@
 {
   "version": 1,
   "change": "b17-s1",
-  "base": "1f908e9654546c140c842e9260b9441d5de88bcc",
+  "base": "6a7106280849aa390859ee867e52923d1b7e502b",
   "scope": [
     {
       "path": ".astack/proof/*",

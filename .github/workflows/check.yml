@@ -131,6 +131,11 @@ jobs:
     if: ${{ needs.select-tests.outputs.run_db == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    env:
+      ALMETIA_TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:24922/postgres
+      DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:24922/postgres
+      SUPABASE_URL: http://127.0.0.1:24921
+      SUPABASE_JWKS_URL: http://127.0.0.1:24921/auth/v1/.well-known/jwks.json
     strategy:
       fail-fast: false
       matrix:
@@ -143,7 +148,7 @@ jobs:
       - uses: ./.github/actions/setup-supabase-cli
       - uses: ./.github/actions/setup-workspace
       - name: Start throwaway Postgres-only Supabase
-        run: bun tooling/ci-supabase.ts start-db
+        run: bun tooling/ci-supabase.ts start-db --port-offset -30000
       - name: DB integration shard
         timeout-minutes: 12
         env:
@@ -200,6 +205,11 @@ jobs:
     if: ${{ needs.select-tests.outputs.run_ui == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    env:
+      ALMETIA_TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:24922/postgres
+      DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:24922/postgres
+      SUPABASE_URL: http://127.0.0.1:24921
+      SUPABASE_JWKS_URL: http://127.0.0.1:24921/auth/v1/.well-known/jwks.json
     strategy:
       fail-fast: false
       matrix:
@@ -232,7 +242,7 @@ jobs:
           PW_CACHE_HIT: ${{ steps.pw-cache.outputs.cache-hit }}
         run: |
           set -eo pipefail
-          bun tooling/ci-supabase.ts start-ui > /tmp/supabase-ui.log 2>&1 &
+          bun tooling/ci-supabase.ts start-ui --port-offset -30000 > /tmp/supabase-ui.log 2>&1 &
           supa_pid=$!
           (
             if [ "$PW_CACHE_HIT" = "true" ]; then
@@ -389,9 +399,41 @@ jobs:
           git commit -m "chore(ci): update running-average test shard timings [skip ci]"
           git push origin HEAD:main
 
-  check:
+  budgets:
     needs:
       [static, typecheck, select-tests, test, test-unit, test-ui, build, proof]
+    if: ${{ !cancelled() && needs.static.result == 'success' && needs.typecheck.result == 'success' && needs.select-tests.result == 'success' && needs.test.result == 'success' && needs.test-unit.result == 'success' && needs.test-ui.result == 'success' && needs.build.result == 'success' && needs.proof.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          filter: blob:none
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: "1.4.4"
+      - name: Enforce CI job duration budgets
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bun tooling/ci-budgets.ts --budgets tooling/ci/budgets.json
+
+  check:
+    needs:
+      [
+        static,
+        typecheck,
+        select-tests,
+        test,
+        test-unit,
+        test-ui,
+        build,
+        proof,
+        budgets,
+      ]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -405,8 +447,9 @@ jobs:
              [ "${{ needs.test-unit.result }}" != "success" ] || \
              [ "${{ needs.test-ui.result }}" != "success" ] || \
              [ "${{ needs.build.result }}" != "success" ] || \
-             [ "${{ needs.proof.result }}" != "success" ]; then
-            echo "static=${{ needs.static.result }} typecheck=${{ needs.typecheck.result }} select-tests=${{ needs.select-tests.result }} test=${{ needs.test.result }} test-unit=${{ needs.test-unit.result }} test-ui=${{ needs.test-ui.result }} build=${{ needs.build.result }} proof=${{ needs.proof.result }}"
+             [ "${{ needs.proof.result }}" != "success" ] || \
+             [ "${{ needs.budgets.result }}" != "success" ]; then
+            echo "static=${{ needs.static.result }} typecheck=${{ needs.typecheck.result }} select-tests=${{ needs.select-tests.result }} test=${{ needs.test.result }} test-unit=${{ needs.test-unit.result }} test-ui=${{ needs.test-ui.result }} build=${{ needs.build.result }} proof=${{ needs.proof.result }} budgets=${{ needs.budgets.result }}"
             exit 1
           fi
           echo "All check gates passed."

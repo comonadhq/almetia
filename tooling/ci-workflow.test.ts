@@ -200,6 +200,7 @@ describe("tooling/ci-workflow", () => {
       "test-ui",
       "build",
       "proof",
+      "budgets",
     ]) {
       expect(rollupNeeds).toContain(jobName);
     }
@@ -231,6 +232,7 @@ describe("tooling/ci-workflow", () => {
       "test-ui-shard",
       "test-ui",
       "build",
+      "budgets",
     ]) {
       const checkoutStep = parsed.jobs[jobName]?.steps.find((step) =>
         step.uses?.startsWith("actions/checkout@"),
