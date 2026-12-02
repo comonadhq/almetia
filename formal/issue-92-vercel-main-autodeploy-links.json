@@ -1,0 +1,32 @@
+{
+  "version": 1,
+  "specs": ["formal/issue-92-vercel-main-autodeploy-contract.md"],
+  "tests": ["tooling/deploy-preflight.test.ts"],
+  "links": [
+    {
+      "criterion": "I92-POLICY",
+      "controls": ["vercel-git-config-policy"]
+    },
+    {
+      "criterion": "I92-REPO",
+      "controls": ["vercel-git-config-repo"]
+    }
+  ],
+  "exemptions": [
+    {
+      "control": "deploy-preflight",
+      "kind": "regression",
+      "reason": "Preserves existing Fly secret and schema migration preflight checks in tooling/deploy-preflight.test.ts."
+    },
+    {
+      "control": "vercel-env-placeholder",
+      "kind": "regression",
+      "reason": "Preserves Issue 43 Vercel [SENSITIVE] env placeholder checks in tooling/deploy-preflight.test.ts."
+    },
+    {
+      "control": "vercel-env-workflow",
+      "kind": "regression",
+      "reason": "Preserves Issue 43 production.yml vercel-env preflight workflow ordering checks."
+    }
+  ]
+}

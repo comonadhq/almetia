@@ -1,0 +1,199 @@
+{
+  "version": 1,
+  "change": "issue-92-vercel-main-autodeploy",
+  "base": "2beeb6fc84c2f1d8218622e597b2ec518c218625",
+  "scope": [
+    {
+      "path": ".astack/proof/**",
+      "obligation": "I92-REPO"
+    },
+    {
+      "path": "apps/app/vercel.json",
+      "obligation": "I92-REPO"
+    },
+    {
+      "path": "apps/docs/vercel.json",
+      "obligation": "I92-REPO"
+    },
+    {
+      "path": "apps/web/vercel.json",
+      "obligation": "I92-REPO"
+    },
+    {
+      "path": "formal/Issue92VercelMainAutodeploy.cfg",
+      "obligation": "I92-POLICY"
+    },
+    {
+      "path": "formal/Issue92VercelMainAutodeploy.tla",
+      "obligation": "I92-POLICY"
+    },
+    {
+      "path": "formal/issue-92-vercel-main-autodeploy-contract.md",
+      "obligation": "I92-POLICY"
+    },
+    {
+      "path": "formal/issue-92-vercel-main-autodeploy-links.json",
+      "obligation": "I92-POLICY"
+    },
+    {
+      "path": "tooling/ci/full-suite-inputs.json",
+      "obligation": "I92-REPO"
+    },
+    {
+      "path": "tooling/deploy-preflight.test.ts",
+      "obligation": "I92-POLICY"
+    },
+    {
+      "path": "tooling/deploy-preflight.ts",
+      "obligation": "I92-POLICY"
+    }
+  ],
+  "domain": {
+    "context": "Almetia",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "tooling/deploy-preflight.ts",
+      "symbol": "evaluateVercelGitConfigPreflight"
+    },
+    "terms": ["Space", "Recall Card"],
+    "invariants": [
+      {
+        "name": "No production Vercel app deploy proceeds before schema migrations and API deploy complete",
+        "modelRef": "NoProdDeployWithoutSchemaAndApi"
+      },
+      {
+        "name": "Pull request branches keep Vercel preview deployments active when main auto-deploy is disabled",
+        "modelRef": "PrBranchesReachPreview"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0005-every-capability-ships-across-trpc-rest-and-mcp-from-one-registry.md",
+        "decision": "D1"
+      }
+    ],
+    "controls": {
+      "matrix": "formal/issue-92-vercel-main-autodeploy-links.json",
+      "criteria": ["I92-POLICY", "I92-REPO"]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "pure"
+    },
+    "objects": [
+      {
+        "name": "VercelConfigEntry",
+        "link": {
+          "path": "tooling/deploy-preflight.ts",
+          "symbol": "VercelConfigEntry"
+        }
+      },
+      {
+        "name": "VercelConfigEntryList",
+        "link": {
+          "path": "tooling/deploy-preflight.ts",
+          "symbol": "VercelConfigEntryList"
+        }
+      },
+      {
+        "name": "DeployPreflightVerdict",
+        "link": {
+          "path": "tooling/deploy-preflight.ts",
+          "symbol": "DeployPreflightVerdict"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "evaluateVercelGitConfigPreflight",
+        "from": "VercelConfigEntryList",
+        "to": "DeployPreflightVerdict",
+        "link": {
+          "path": "tooling/deploy-preflight.ts",
+          "symbol": "evaluateVercelGitConfigPreflight"
+        },
+        "effects": []
+      }
+    ],
+    "composites": [],
+    "equality": "Structural equality of DeployPreflightVerdict values and parsed Vercel config shapes",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:vercel-git-config-policy"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:vercel-git-config-repo"
+      }
+    ],
+    "typedWitness": "tooling/deploy-preflight.test.ts"
+  },
+  "abstraction": {
+    "hides": "JSON parsing, Zod schema validation, and branch-map policy enforcement behind evaluateVercelGitConfigPreflight.",
+    "callersKnow": [
+      "evaluateVercelGitConfigPreflight rejects missing, malformed, globally disabled, or main-enabled Vercel configs.",
+      "apps/app/vercel.json, apps/web/vercel.json, and apps/docs/vercel.json set git.deploymentEnabled.main to false so only production.yml ships main.",
+      "tooling/ci/full-suite-inputs.json maps apps/*/vercel.json changes to tooling/deploy-preflight.test.ts."
+    ],
+    "deletionTest": "Removing git.deploymentEnabled.main: false lets Vercel Git integration deploy apps/app on main ahead of hosted migrations and API deploys.",
+    "alternatives": [
+      {
+        "name": "Disable Git auto-deploy only in the Vercel dashboard without repository config",
+        "rejectedBecause": "Dashboard-only toggles are invisible to CI tests, cannot be reviewed in git, and can drift silently across the three Vercel projects."
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "tooling/deploy-preflight.ts",
+          "symbol": "evaluateVercelGitConfigPreflight"
+        },
+        "modelAction": "PreflightSchemaBlock"
+      },
+      {
+        "concrete": {
+          "path": "tooling/deploy-preflight.ts",
+          "symbol": "loadVercelConfigEntries"
+        },
+        "modelAction": "PreflightSchemaPass"
+      }
+    ],
+    "omitted": [
+      "Vercel GitHub App webhook evaluation outside the repository is governed by Vercel's documented vercel.json git.deploymentEnabled contract."
+    ]
+  },
+  "model": {
+    "module": "formal/Issue92VercelMainAutodeploy.tla",
+    "config": "formal/Issue92VercelMainAutodeploy.cfg",
+    "dependencies": [],
+    "bounds": [
+      "Single push across main and pr branches with schemaApplied boolean and mainAutoDeployDisabled guard."
+    ],
+    "fairness": ["Weak fairness on ProgressAction"],
+    "invariants": [
+      "TypeOK",
+      "NoProdDeployWithoutSchemaAndApi",
+      "PrBranchesReachPreview"
+    ],
+    "properties": ["EventuallySettled"]
+  },
+  "negative": {
+    "file": "formal/Issue92VercelMainAutodeploy.tla",
+    "action": "VercelGitMainBypass",
+    "original": "  /\\ mainAutoDeployDisabled = FALSE",
+    "replacement": "  /\\ TRUE",
+    "defect": "Allowing Vercel Git main auto-deploy lets prod_deployed occur while schemaApplied or apiDeployed is FALSE.",
+    "expect": {
+      "kind": "invariant",
+      "name": "NoProdDeployWithoutSchemaAndApi"
+    }
+  },
+  "limits": [
+    "Finite model checks main-branch production ordering and PR preview availability.",
+    "Actual JSON config parsing, exact file presence, and affected-test mapping are verified by bun test."
+  ]
+}
