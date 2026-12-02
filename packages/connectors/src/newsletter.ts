@@ -340,30 +340,54 @@ interface DomNodeLike {
   getAttribute?(name: string): string | null;
 }
 
-function renderInlineMarkdown(node: DomNodeLike, baseUrl?: string): string {
+function formatMarkdownImage(node: DomNodeLike, baseUrl?: string): string {
+  if (typeof node.getAttribute !== "function") return "";
+  const safeSrc = resolveSafeInlineHref(node.getAttribute("src"), baseUrl);
+  if (safeSrc === null) return "";
+  const alt = (node.getAttribute("alt") ?? "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/([[\]])/g, "\\$1");
+  return `![${alt}](${safeSrc})`;
+}
+
+function renderInlineMarkdown(
+  node: DomNodeLike,
+  baseUrl?: string,
+  insideLink = false,
+): string {
   if (node.nodeType === 3) {
-    return node.nodeValue ?? "";
+    const text = node.nodeValue ?? "";
+    return insideLink ? text.replace(/([[\]])/g, "\\$1") : text;
   }
   const tag =
     typeof node.tagName === "string" ? toAsciiLowerCase(node.tagName) : "";
   if (tag === "br") {
     return " ";
   }
+  if (tag === "img") {
+    return formatMarkdownImage(node, baseUrl);
+  }
   const children = node.childNodes ? Array.from(node.childNodes) : [];
-  const inner = children
-    .map((child) => renderInlineMarkdown(child, baseUrl))
-    .join("");
   if (tag === "a" && typeof node.getAttribute === "function") {
+    const inner = children
+      .map((child) => renderInlineMarkdown(child, baseUrl, true))
+      .join("");
     const label = inner.replace(/\s+/g, " ").trim();
     if (label.length === 0) return "";
     const safeHref = resolveSafeInlineHref(node.getAttribute("href"), baseUrl);
     if (safeHref === null) {
-      return label;
+      return children
+        .map((child) => renderInlineMarkdown(child, baseUrl, false))
+        .join("")
+        .replace(/\s+/g, " ")
+        .trim();
     }
-    const escapedLabel = label.replace(/([[\]])/g, "\\$1");
-    return `[${escapedLabel}](${safeHref})`;
+    return `[${label}](${safeHref})`;
   }
-  return inner;
+  return children
+    .map((child) => renderInlineMarkdown(child, baseUrl, insideLink))
+    .join("");
 }
 
 function renderInlineBlockText(node: DomNodeLike, baseUrl?: string): string {
@@ -402,6 +426,20 @@ function formatMarkdownTable(
 }
 
 const OPAQUE_CONTAINER_TAGS = new Set(["pre", "table"]);
+const INLINE_IMAGE_ANCESTOR_TAGS = new Set([
+  "h1",
+  "h2",
+  "h3",
+  "h4",
+  "h5",
+  "h6",
+  "p",
+  "li",
+  "blockquote",
+  "pre",
+  "table",
+  "figcaption",
+]);
 
 export function htmlToCleanMarkdown(html: string, baseUrl?: string): string {
   const safeInput = stripUnclosedRawOpenTags(html);
@@ -422,6 +460,8 @@ export function htmlToCleanMarkdown(html: string, baseUrl?: string): string {
     "template",
     "textarea",
     "title",
+    "img[width='0']",
+    "img[height='0']",
     "img[width='1']",
     "img[height='1']",
   ]) {
@@ -432,12 +472,18 @@ export function htmlToCleanMarkdown(html: string, baseUrl?: string): string {
 
   const blocks: string[] = [];
   const blockNodes = document.querySelectorAll(
-    "h1, h2, h3, h4, p, li, blockquote, pre, table",
+    "h1, h2, h3, h4, h5, h6, p, li, blockquote, pre, table, figcaption, img",
   );
   if (blockNodes.length > 0) {
     for (const node of blockNodes) {
       if (hasAncestorTag(node, OPAQUE_CONTAINER_TAGS)) continue;
       const tag = toAsciiLowerCase(node.tagName);
+      if (tag === "img") {
+        if (hasAncestorTag(node, INLINE_IMAGE_ANCESTOR_TAGS)) continue;
+        const imageMd = formatMarkdownImage(node, baseUrl);
+        if (imageMd.length > 0) blocks.push(imageMd);
+        continue;
+      }
       if (tag === "pre") {
         const fenced = formatCodeFence(node.textContent ?? "");
         if (fenced.length > 0) blocks.push(fenced);
@@ -452,8 +498,9 @@ export function htmlToCleanMarkdown(html: string, baseUrl?: string): string {
       if (raw.length === 0) continue;
       if (tag === "h1") blocks.push(`# ${raw}`);
       else if (tag === "h2") blocks.push(`## ${raw}`);
-      else if (tag === "h3" || tag === "h4") blocks.push(`### ${raw}`);
-      else if (tag === "blockquote") blocks.push(`> ${raw}`);
+      else if (tag === "h3" || tag === "h4" || tag === "h5" || tag === "h6") {
+        blocks.push(`### ${raw}`);
+      } else if (tag === "blockquote") blocks.push(`> ${raw}`);
       else if (tag === "li") blocks.push(`- ${raw}`);
       else blocks.push(raw);
     }

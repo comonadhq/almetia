@@ -365,4 +365,43 @@ describe("B23 RSS 2.0, Atom 1.0, feed discovery, and OPML 2.0 parsers", () => {
     expect(body).not.toContain("javascript:");
     expect(parsed.entries[0]?.needsFullFetch).toBe(false);
   });
+
+  test("preserves safe standalone and inline images while dropping tracking pixels and unsafe image schemes", () => {
+    const filler = Array.from({ length: 85 }, (_, i) => `word${i}`).join(" ");
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+        <channel>
+          <title>Visual Journal</title>
+          <link>https://visual.example.com/</link>
+          <item>
+            <title>Architecture Walkthrough</title>
+            <link>https://visual.example.com/posts/arch</link>
+            <guid>urn:visual:1</guid>
+            <content:encoded><![CDATA[
+              <figure>
+                <img src="/images/diagram.png" alt="System Diagram" />
+                <figcaption>Core pipeline layout</figcaption>
+              </figure>
+              <p>Inline chart: <img src="https://cdn.example.com/chart.png" alt="Latency Chart" /> and <img src="javascript:alert(1)" alt="Bad" />.</p>
+              <img width="1" height="1" src="https://track.example.com/pixel.gif" alt="pixel" />
+              <p>${filler}</p>
+            ]]></content:encoded>
+          </item>
+        </channel>
+      </rss>`;
+
+    const parsed = parseFeedDocument(rss, "https://visual.example.com/rss.xml");
+    expect(parsed.entries).toHaveLength(1);
+    const body = parsed.entries[0]?.markdownBody ?? "";
+    expect(body).toContain(
+      "![System Diagram](https://visual.example.com/images/diagram.png)",
+    );
+    expect(body).toContain("Core pipeline layout");
+    expect(body).toContain(
+      "![Latency Chart](https://cdn.example.com/chart.png)",
+    );
+    expect(body).not.toContain("track.example.com");
+    expect(body).not.toContain("javascript:");
+    expect(parsed.entries[0]?.needsFullFetch).toBe(false);
+  });
 });
