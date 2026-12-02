@@ -28,6 +28,10 @@
       "obligation": "M6-PLAN-WAVES"
     },
     {
+      "path": "tooling/ci/full-suite-inputs.json",
+      "obligation": "M6-PLAN-EXIT"
+    },
+    {
       "path": "tooling/m5-plan.test.ts",
       "obligation": "M6-PLAN-EXIT"
     },

@@ -1,6 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
+import {
+  buildReverseImportGraph,
+  loadFullSuiteInputsConfig,
+  selectAffectedTests,
+} from "./ci-affected";
 
 export type PlanDocumentText = string;
 
@@ -65,5 +70,27 @@ describe("M6 plan structure", () => {
     const verdict = checkM6PlanWaveGate(readPlanDocument("index.md"));
     expect(verdict.wave1Only).toBe(true);
     expect(verdict.dependenciesValid).toBe(true);
+  });
+
+  test("CI affected-test selector runs tooling/m6-plan.test.ts for pilot plan and ADR edits", () => {
+    const config = loadFullSuiteInputsConfig();
+    const graph = buildReverseImportGraph();
+    for (const changedFile of [
+      "docs/plans/almetia-pilot/B19.md",
+      "docs/adr/0010-agent-grants-scope-mcp-clients-to-projects-through-an-agent-role.md",
+    ]) {
+      const result = selectAffectedTests({
+        eventName: "pull_request",
+        changedFiles: [changedFile],
+        allUnitFiles: graph.allUnitFiles,
+        allDbFiles: graph.allDbFiles,
+        allUiFiles: graph.allUiFiles,
+        config,
+        reverseImportGraph: graph.reverseImportGraph,
+        packageFilesByDir: graph.packageFilesByDir,
+      });
+      expect(result.ok).toBe(true);
+      expect(result.dbFiles).toContain("tooling/m6-plan.test.ts");
+    }
   });
 });
