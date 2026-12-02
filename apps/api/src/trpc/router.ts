@@ -5001,10 +5001,15 @@ export const appRouter = createTRPCRouter({
         const result = await runDomainEffect(
           withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
             Effect.promise(() =>
-              listProjects(tx, ctx.principal.spaceId, {
-                status: input.status,
-                limit: input.limit,
-              }),
+              listProjects(
+                tx,
+                ctx.principal.spaceId,
+                {
+                  status: input.status,
+                  limit: input.limit,
+                },
+                { isAgent: ctx.principal.grantId !== undefined },
+              ),
             ),
           ),
           layer,
@@ -5043,7 +5048,9 @@ export const appRouter = createTRPCRouter({
         const result = await runDomainEffect(
           withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
             Effect.promise(() =>
-              getProjectDetail(tx, ctx.principal.spaceId, input.id),
+              getProjectDetail(tx, ctx.principal.spaceId, input.id, {
+                isAgent: ctx.principal.grantId !== undefined,
+              }),
             ),
           ),
           layer,

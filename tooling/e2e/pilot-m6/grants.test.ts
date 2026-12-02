@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { createApiApp } from "@almetia/api";
 import { bootSpaceDb, type SpaceDb } from "@almetia/db";
 import { createInMemoryJobTransport } from "@almetia/jobs";
-import { API_SCOPES } from "@almetia/schemas";
+import { API_SCOPES, HighlightProjectMembershipSchema } from "@almetia/schemas";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { z } from "zod";
 import { inspectDoorInventory } from "../../../apps/api/src/api/registry";
@@ -1014,6 +1014,88 @@ describe("B19 Agent Grant lifecycle", () => {
       await db.client`delete from public.agent_grants where api_token_id = ${pauseTokenId}`;
       await db.client`delete from public.projects where id = ${pausedProjectId}`;
       await db.client`delete from private.api_tokens where id = ${pauseTokenId}`;
+    }
+  });
+
+  test("preserves inherited Highlights in agent Project detail and list counts without documents:read", async () => {
+    const projectTokenId = randomUUID();
+    const projectPat = `alm_pat_${randomUUID()}`;
+    const inheritedOnlyHighlightId = randomUUID();
+    await db.client`insert into public.highlights (id, space_id, document_id, text, content_hash)
+      values (${inheritedOnlyHighlightId}, ${space}, ${ids.documentA}, 'Inherited without documents read', 'b19-project-detail-inherited')`;
+    await db.client`insert into private.api_tokens (id, space_id, name, token_hash, scopes)
+      values (${projectTokenId}, ${space}, 'Project Highlights PAT', ${hash(projectPat)}, array['projects:read', 'highlights:read'])`;
+    const created = await rest("/grants", ownerJwt, {
+      label: "Projects and Highlights without documents:read",
+      projectIds: [ids.projectA],
+      operations: ["projects:read", "highlights:read"],
+      credential: { kind: "pat", apiTokenId: projectTokenId },
+      expiresAt: liveExpiry(),
+    });
+    expect(created.status).toBe(200);
+
+    try {
+      const detailSchema = z.object({
+        project: z.object({
+          id: z.string(),
+          documentCount: z.number().int(),
+          highlightCount: z.number().int(),
+        }),
+        documents: z.array(z.object({ id: z.string() })),
+        highlights: z.array(
+          z.object({
+            id: z.string(),
+            documentTitle: z.string().nullable(),
+            membership: HighlightProjectMembershipSchema,
+          }),
+        ),
+      });
+      const listSchema = z.object({
+        projects: z.array(
+          z.object({
+            id: z.string(),
+            documentCount: z.number().int(),
+            highlightCount: z.number().int(),
+          }),
+        ),
+      });
+
+      const detailRes = await rest(
+        `/projects/detail?id=${ids.projectA}`,
+        projectPat,
+      );
+      expect(detailRes.status).toBe(200);
+      const detail = detailSchema.parse(await detailRes.json());
+      expect(detail.documents).toEqual([]);
+      expect(detail.project.documentCount).toBe(0);
+      expect(detail.project.highlightCount).toBe(2);
+      expect(detail.highlights).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            id: inheritedOnlyHighlightId,
+            documentTitle: null,
+            membership: "inherited",
+          }),
+          expect.objectContaining({
+            id: ids.highlightA,
+            documentTitle: null,
+          }),
+        ]),
+      );
+
+      const listRes = await rest("/projects", projectPat);
+      expect(listRes.status).toBe(200);
+      expect(listSchema.parse(await listRes.json()).projects).toEqual([
+        expect.objectContaining({
+          id: ids.projectA,
+          documentCount: 0,
+          highlightCount: 2,
+        }),
+      ]);
+    } finally {
+      await db.client`delete from public.highlights where id = ${inheritedOnlyHighlightId}`;
+      await db.client`delete from public.agent_grants where api_token_id = ${projectTokenId}`;
+      await db.client`delete from private.api_tokens where id = ${projectTokenId}`;
     }
   });
 
