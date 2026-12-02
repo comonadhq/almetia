@@ -1,0 +1,169 @@
+{
+  "version": 1,
+  "change": "ci-deploy-pipeline",
+  "base": "67c49d9e779e03833d54794b1a6ce08a7f67d37c",
+  "scope": [
+    {
+      "path": ".astack/proof/*",
+      "obligation": "CI-DEPLOY-ISOLATION"
+    },
+    {
+      "path": ".github/workflows/production.yml",
+      "obligation": "CI-DEPLOY-ISOLATION"
+    },
+    {
+      "path": "apps/api/Dockerfile",
+      "obligation": "CI-DEPLOY-ISOLATION"
+    },
+    {
+      "path": "tooling/ci-deploy-changes.ts",
+      "obligation": "CI-DEPLOY-GRAPH"
+    },
+    {
+      "path": "tooling/ci-deploy-changes.test.ts",
+      "obligation": "CI-DEPLOY-ISOLATION"
+    },
+    {
+      "path": "formal/CiDeployPipeline.tla",
+      "obligation": "CI-DEPLOY-ISOLATION"
+    },
+    {
+      "path": "formal/CiDeployPipeline.cfg",
+      "obligation": "CI-DEPLOY-ISOLATION"
+    },
+    {
+      "path": "formal/ci-deploy-pipeline-contract.md",
+      "obligation": "CI-DEPLOY-ISOLATION"
+    },
+    {
+      "path": "formal/ci-deploy-pipeline-links.json",
+      "obligation": "CI-DEPLOY-ISOLATION"
+    }
+  ],
+  "domain": {
+    "context": "Almetia",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "tooling/ci-deploy-changes.ts",
+      "symbol": "evaluateDeployTargets"
+    },
+    "terms": ["Space", "Document", "Highlight"],
+    "invariants": [
+      {
+        "name": "Per-service deploy groups never cancel in-progress deploys and Docker install runs before full source copy",
+        "modelRef": "NonCancellingPerServiceAndLayerOrder"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0005-every-capability-ships-across-trpc-rest-and-mcp-from-one-registry.md",
+        "decision": "D1"
+      }
+    ],
+    "controls": {
+      "matrix": "formal/ci-deploy-pipeline-links.json",
+      "criteria": ["CI-DEPLOY-GRAPH", "CI-DEPLOY-ISOLATION"]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "pure"
+    },
+    "objects": [
+      {
+        "name": "DeployChangesInput",
+        "link": {
+          "path": "tooling/ci-deploy-changes.ts",
+          "symbol": "DeployChangesInput"
+        }
+      },
+      {
+        "name": "DeployTargets",
+        "link": {
+          "path": "tooling/ci-deploy-changes.ts",
+          "symbol": "DeployTargets"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "evaluateDeployTargets",
+        "from": "DeployChangesInput",
+        "to": "DeployTargets",
+        "link": {
+          "path": "tooling/ci-deploy-changes.ts",
+          "symbol": "evaluateDeployTargets"
+        },
+        "effects": []
+      }
+    ],
+    "composites": [],
+    "equality": "Deterministic mapping from Turborepo affected packages and root triggers to deploy targets",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:ci-deploy-graph"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:ci-deploy-concurrency-and-docker"
+      }
+    ],
+    "typedWitness": "tooling/ci-deploy-changes.test.ts"
+  },
+  "abstraction": {
+    "hides": "Turborepo dependency-graph deploy target detection, per-service non-cancelling concurrency groups, and pruned Docker install layer ordering.",
+    "callersKnow": [
+      "Every deploy job preserves existing secrets, prebuilt Vercel builds, preflight schema/Fly/Vercel checks, and health probes.",
+      "Independent services can deploy concurrently while two deploys of the same service queue without cancelling.",
+      "Source-only edits to apps/api reuse the cached Docker bun install layer."
+    ],
+    "deletionTest": "Removing these changes reverts to manual dorny/paths-filter lists, global workflow serialization, and uncached Docker reinstalls.",
+    "alternatives": [
+      {
+        "name": "Keep manual dorny/paths-filter YAML lists",
+        "rejectedBecause": "Manual path lists drift whenever a workspace package gains a new internal dependency."
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "tooling/ci-deploy-changes.ts",
+          "symbol": "evaluateDeployTargets"
+        },
+        "modelAction": "StartApiDeploy"
+      }
+    ],
+    "omitted": [
+      "Live production deploys are deliberately not executed from unmerged pull request branches."
+    ]
+  },
+  "model": {
+    "module": "formal/CiDeployPipeline.tla",
+    "config": "formal/CiDeployPipeline.cfg",
+    "dependencies": [],
+    "bounds": [
+      "Two independent deploy services (API and Web) with per-service queueing and non-cancelling concurrency."
+    ],
+    "fairness": ["Weak fairness on FinishApiDeploy and DrainQueuedApi"],
+    "invariants": ["TypeOK", "NonCancellingPerServiceAndLayerOrder"],
+    "properties": ["EventuallyDrains"]
+  },
+  "negative": {
+    "file": "formal/CiDeployPipeline.tla",
+    "action": "QueueSecondApiDeploy",
+    "original": "  /\\ UNCHANGED <<deployApiRunning, deployWebRunning, cancelInProgress, installBeforeCopy>>",
+    "replacement": "  /\\ cancelInProgress' = TRUE\n  /\\ UNCHANGED <<deployApiRunning, deployWebRunning, installBeforeCopy>>",
+    "defect": "Enabling cancel-in-progress on a deploy group violates NonCancellingPerServiceAndLayerOrder.",
+    "expect": {
+      "kind": "invariant",
+      "name": "NonCancellingPerServiceAndLayerOrder"
+    }
+  },
+  "limits": [
+    "Finite model checks per-service non-cancelling concurrency and Docker layer ordering invariant.",
+    "Local docker build verifies cold and source-edit layer cache reuse; live production deploys wait for merge to main."
+  ]
+}
