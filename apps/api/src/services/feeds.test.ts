@@ -1038,4 +1038,114 @@ describe("B23 feeds service and 3-door API", () => {
     });
     expect(importResp.status).toBe(400);
   });
+
+  test("enforces the 100-feed cap on export restore while keeping unchanged 100-feed restores idempotent", async () => {
+    await spaceDb.client`
+      update public.sources set deleted_at = now()
+      where space_id = ${spaceId} and kind = 'rss' and deleted_at is null
+    `;
+    await spaceDb.db.insert(sources).values({
+      spaceId,
+      kind: "rss",
+      name: "Preexisting Feed",
+      externalId: "https://restore-cap.example.com/existing.xml",
+      cursor: {},
+    });
+
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/b23", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+    });
+
+    const exportResp = await app.request("/v1/export", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({}),
+    });
+    expect(exportResp.status).toBe(200);
+    const baseManifest = z
+      .object({ manifest: ExportManifestV1Schema })
+      .parse(await exportResp.json()).manifest;
+
+    const makeRssSources = (count: number) =>
+      Array.from({ length: count }, (_, idx) => ({
+        id: `99999999-9999-4999-8999-${String(idx + 1).padStart(12, "0")}`,
+        kind: "rss" as const,
+        name: `Restored Feed ${idx + 1}`,
+        externalId: `https://restore-cap.example.com/feed-${idx + 1}.xml`,
+        cursor: {},
+        lastSyncedAt: null,
+        createdAt: "2026-12-01T00:00:00.000Z",
+        updatedAt: "2026-12-01T00:00:00.000Z",
+      }));
+
+    const overCapResp = await app.request("/v1/export/restore", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        manifest: {
+          ...baseManifest,
+          sources: makeRssSources(100),
+        },
+      }),
+    });
+    expect(overCapResp.status).toBe(409);
+
+    const activeAfterReject = await spaceDb.db
+      .select({ id: sources.id })
+      .from(sources)
+      .where(
+        and(
+          eq(sources.spaceId, spaceId),
+          eq(sources.kind, "rss"),
+          isNull(sources.deletedAt),
+        ),
+      );
+    expect(activeAfterReject).toHaveLength(1);
+
+    const atCapResp = await app.request("/v1/export/restore", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        manifest: {
+          ...baseManifest,
+          sources: makeRssSources(99),
+        },
+      }),
+    });
+    expect(atCapResp.status).toBe(200);
+
+    const fullExportResp = await app.request("/v1/export", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({}),
+    });
+    expect(fullExportResp.status).toBe(200);
+    const fullManifest = z
+      .object({ manifest: ExportManifestV1Schema })
+      .parse(await fullExportResp.json()).manifest;
+
+    const idempotentResp = await app.request("/v1/export/restore", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({ manifest: fullManifest }),
+    });
+    expect(idempotentResp.status).toBe(200);
+  });
 });
