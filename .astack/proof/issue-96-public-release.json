@@ -40,6 +40,10 @@
       "obligation": "I96-LICENSE"
     },
     {
+      "path": "github.png",
+      "obligation": "I96-LICENSE"
+    },
+    {
       "path": "package.json",
       "obligation": "I96-LICENSE"
     },

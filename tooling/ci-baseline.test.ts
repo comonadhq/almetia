@@ -203,7 +203,11 @@ describe("tooling/ci-baseline", () => {
       resolve(import.meta.dir, "../README.md"),
       "utf8",
     );
-    expect(readme).toContain("[LICENSE](./LICENSE)");
+    expect(readme).toContain("(./LICENSE)");
+    expect(readme).toContain("![Almetia](github.png)");
+    expect(
+      readFileSync(resolve(import.meta.dir, "../github.png")).length,
+    ).toBeGreaterThan(1024);
 
     const deployRunbook = readFileSync(
       resolve(import.meta.dir, "../docs/runbooks/deploy-production.md"),
