@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { type SpacePlan, SpacePlanSchema } from "./billing";
 import {
   type DocumentKind,
   DocumentKindSchema,
@@ -13,16 +14,6 @@ import {
   TriageStateSchema,
 } from "./sync";
 
-export const SpacePlanSchema = z.enum([
-  "beta",
-  "trial",
-  "core",
-  "pro",
-  "comp",
-  "lapsed",
-]);
-export type SpacePlan = z.infer<typeof SpacePlanSchema>;
-
 export {
   type DocumentKind,
   DocumentKindSchema,
@@ -30,6 +21,8 @@ export {
   FetchStatusSchema,
   type SourceKind,
   SourceKindSchema,
+  type SpacePlan,
+  SpacePlanSchema,
 };
 
 export const SpaceSummarySchema = z.strictObject({
@@ -98,10 +91,12 @@ export const SyncPullQuerySchema = z.strictObject({
 });
 export type SyncPullQuery = z.infer<typeof SyncPullQuerySchema>;
 
+export * from "./billing";
 export * from "./captures";
 export * from "./export";
 export * from "./ghostreader";
 export * from "./highlights";
+export * from "./metrics";
 export * from "./notes";
 export * from "./projects";
 export * from "./reader-text";
