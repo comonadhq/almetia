@@ -628,17 +628,26 @@ describe("B19 Agent Grant lifecycle", () => {
     const embedTokenId = randomUUID();
     const embedPat = `alm_pat_${randomUUID()}`;
     await db.client`insert into private.api_tokens (id, space_id, name, token_hash, scopes)
-      values (${embedTokenId}, ${space}, 'Embed Write PAT', ${hash(embedPat)}, array['brain:read', 'brain:write', 'highlights:read', 'highlights:write'])`;
+      values (${embedTokenId}, ${space}, 'Embed Write PAT', ${hash(embedPat)}, array['documents:read', 'brain:read', 'brain:write', 'highlights:read', 'highlights:write'])`;
     const created = await rest("/grants", ownerJwt, {
       label: "Agent edit embeddings",
       projectIds: [ids.projectA],
-      operations: ["brain:write", "highlights:write"],
+      operations: ["documents:read", "brain:write", "highlights:write"],
       credential: { kind: "pat", apiTokenId: embedTokenId },
       expiresAt: liveExpiry(),
     });
     expect(created.status).toBe(200);
 
     try {
+      const staleVector = `[${Array.from({ length: 1536 }, () => 0.01).join(",")}]`;
+      await db.client`
+        update public.chunks
+        set embedding = ${staleVector}::extensions.vector(1536)
+        where space_id = ${space}
+          and deleted_at is null
+          and (note_id = ${ids.noteA} or highlight_id = ${ids.highlightA})
+      `;
+
       const patchNote = await rest(
         "/notes",
         embedPat,
@@ -668,9 +677,15 @@ describe("B19 Agent Grant lifecycle", () => {
           highlight_id: string | null;
           content: string;
           has_embedding: boolean;
+          matches_stale: boolean;
         }[]
       >`
-        select note_id, highlight_id, content, (embedding is not null) as has_embedding
+        select
+          note_id,
+          highlight_id,
+          content,
+          (embedding is not null) as has_embedding,
+          (embedding = ${staleVector}::extensions.vector(1536)) as matches_stale
         from public.chunks
         where space_id = ${space}
           and deleted_at is null
@@ -683,43 +698,54 @@ describe("B19 Agent Grant lifecycle", () => {
       expect(noteChunk).toMatchObject({
         content: "Atlatl Note A\n\nAgent refreshed evergreen body",
         has_embedding: true,
+        matches_stale: false,
       });
       expect(highlightChunk).toMatchObject({
         content:
           "Atlatl shared passage\n\nNote: Agent refreshed highlight annotation",
         has_embedding: true,
+        matches_stale: false,
       });
 
-      const vectorOnlySearch = z
-        .object({
-          hits: z.array(
-            z.object({
-              noteId: z.string().nullable(),
-              highlightId: z.string().nullable(),
-              sources: z.array(z.string()),
-            }),
-          ),
-        })
-        .parse(
+      const searchSchema = z.object({
+        hits: z.array(
+          z.object({
+            noteId: z.string().nullable(),
+            highlightId: z.string().nullable(),
+            sources: z.array(z.string()),
+          }),
+        ),
+      });
+      const noteQuery = encodeURIComponent(
+        "Atlatl Note A\n\nAgent refreshed evergreen body",
+      );
+      const highlightQuery = encodeURIComponent(
+        "Atlatl shared passage\n\nNote: Agent refreshed highlight annotation",
+      );
+      for (const token of [ownerJwt, embedPat]) {
+        const noteSearch = searchSchema.parse(
           await (
-            await rest(
-              "/brain/search?query=zzzzzznonmatchinglexicaltoken&scope=all",
-              ownerJwt,
-            )
+            await rest(`/brain/search?query=${noteQuery}&scope=all`, token)
           ).json(),
         );
-      expect(
-        vectorOnlySearch.hits.some(
-          (hit) => hit.noteId === ids.noteA && hit.sources.includes("vector"),
-        ),
-      ).toBe(true);
-      expect(
-        vectorOnlySearch.hits.some(
-          (hit) =>
-            hit.highlightId === ids.highlightA &&
-            hit.sources.includes("vector"),
-        ),
-      ).toBe(true);
+        expect(
+          noteSearch.hits.some(
+            (hit) => hit.noteId === ids.noteA && hit.sources.includes("vector"),
+          ),
+        ).toBe(true);
+        const highlightSearch = searchSchema.parse(
+          await (
+            await rest(`/brain/search?query=${highlightQuery}&scope=all`, token)
+          ).json(),
+        );
+        expect(
+          highlightSearch.hits.some(
+            (hit) =>
+              hit.highlightId === ids.highlightA &&
+              hit.sources.includes("vector"),
+          ),
+        ).toBe(true);
+      }
     } finally {
       await db.client`delete from public.agent_grants where api_token_id = ${embedTokenId}`;
       await db.client`delete from private.api_tokens where id = ${embedTokenId}`;
