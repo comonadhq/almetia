@@ -218,4 +218,38 @@ describe("tooling/ci-shard", () => {
       expect(workflow.jobs[requiredJob]).toBeDefined();
     }
   });
+
+  test("[control:ci-shard-timings-artifact] publishes merged timings from main with read-only repository access", () => {
+    const source = readFileSync(CHECK_WORKFLOW_PATH, "utf8");
+    const { jobs } = z
+      .object({
+        jobs: z.object({
+          "update-test-timings": z.object({
+            permissions: z.record(z.string(), z.string()),
+            steps: z.array(z.record(z.string(), z.unknown())),
+          }),
+        }),
+      })
+      .parse(Bun.YAML.parse(source));
+    const job = jobs["update-test-timings"];
+
+    expect(source).not.toContain("git push origin HEAD:main");
+    expect(job.permissions).toEqual({ contents: "read" });
+    const mergeIndex = job.steps.findIndex(
+      (step) =>
+        step.run ===
+        "bun tooling/ci-shard.ts merge-timings --timings tooling/ci/test-timings.json --reports-dir /tmp/shard-reports",
+    );
+    expect(mergeIndex).toBeGreaterThanOrEqual(0);
+    expect(job.steps.slice(mergeIndex + 1)).toContainEqual(
+      expect.objectContaining({
+        uses: "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+        with: {
+          name: "updated-test-timings",
+          path: "tooling/ci/test-timings.json",
+          "retention-days": 14,
+        },
+      }),
+    );
+  });
 });

@@ -371,7 +371,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
-      contents: write
+      contents: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -385,19 +385,12 @@ jobs:
           merge-multiple: true
       - name: Merge running-average test timings
         run: bun tooling/ci-shard.ts merge-timings --timings tooling/ci/test-timings.json --reports-dir /tmp/shard-reports
-      - name: Commit updated test timings on main
-        shell: bash
-        run: |
-          set -eo pipefail
-          if git diff --quiet tooling/ci/test-timings.json; then
-            echo "Test timings unchanged."
-            exit 0
-          fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add tooling/ci/test-timings.json
-          git commit -m "chore(ci): update running-average test shard timings [skip ci]"
-          git push origin HEAD:main
+      - name: Upload updated test timings
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: updated-test-timings
+          path: tooling/ci/test-timings.json
+          retention-days: 14
 
   budgets:
     needs:
