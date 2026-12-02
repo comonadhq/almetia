@@ -46,6 +46,7 @@ import {
   inArray,
   isNull,
   or,
+  sql,
   TransactionRollbackError,
 } from "drizzle-orm";
 import { z } from "zod";
@@ -1352,12 +1353,38 @@ export async function recordReviewEvents(
   return { outcomes };
 }
 
+export function resolveDocumentEligibilityStatuses(row: {
+  readonly documentReadingStatus: string | null;
+  readonly documentBrainStatus: string | null;
+  readonly documentIsUnreadNone: boolean;
+}): {
+  readonly documentReadingStatus: string | null;
+  readonly documentBrainStatus: string | null;
+} {
+  if (
+    row.documentReadingStatus === null &&
+    row.documentBrainStatus === null &&
+    row.documentIsUnreadNone
+  ) {
+    return {
+      documentReadingStatus: "inbox",
+      documentBrainStatus: "none",
+    };
+  }
+  return {
+    documentReadingStatus: row.documentReadingStatus,
+    documentBrainStatus: row.documentBrainStatus,
+  };
+}
+
 export async function getDailyReviewPlan(
   tx: AlmetiaDb,
   spaceId: string,
   input: DailyReviewQueryInput,
   now: Date = new Date(),
+  options?: { readonly isAgent?: boolean },
 ): Promise<LearningOutcome<DailyReviewPlanDto>> {
+  const isAgent = options?.isAgent ?? false;
   const seed =
     input.seed ??
     now.getUTCFullYear() * 10000 +
@@ -1454,6 +1481,11 @@ export async function getDailyReviewPlan(
             documentAuthor: documents.author,
             documentReadingStatus: documents.readingStatus,
             documentBrainStatus: documents.brainStatus,
+            documentIsUnreadNone: isAgent
+              ? sql<boolean>`private.highlight_from_unread_none_document(${highlights.id})`.as(
+                  "document_is_unread_none",
+                )
+              : sql<boolean>`false`.as("document_is_unread_none"),
           })
           .from(highlights)
           .leftJoin(documents, eq(documents.id, highlights.documentId))
@@ -1543,12 +1575,17 @@ export async function getDailyReviewPlan(
         cardRow.noteId !== null ? noteById.get(cardRow.noteId) : undefined;
       if (hl === undefined && nt === undefined) return null;
 
+      const docStatuses =
+        hl !== undefined
+          ? resolveDocumentEligibilityStatuses(hl)
+          : { documentReadingStatus: null, documentBrainStatus: null };
+
       return {
         subjectKey: key,
         enrolled: true,
         pausedByProject: isPausedByProject(key),
-        documentReadingStatus: hl?.documentReadingStatus ?? null,
-        documentBrainStatus: hl?.documentBrainStatus ?? null,
+        documentReadingStatus: docStatuses.documentReadingStatus,
+        documentBrainStatus: docStatuses.documentBrainStatus,
         card: {
           id: cardRow.id,
           mode: asRecallMode(cardRow.mode),
@@ -1583,12 +1620,13 @@ export async function getDailyReviewPlan(
   const rediscoverCandidates = [
     ...highlightRows.map((hl) => {
       const key = `highlight:${hl.id}`;
+      const docStatuses = resolveDocumentEligibilityStatuses(hl);
       return {
         subjectKey: key,
         enrolled: true,
         pausedByProject: isPausedByProject(key),
-        documentReadingStatus: hl.documentReadingStatus,
-        documentBrainStatus: hl.documentBrainStatus,
+        documentReadingStatus: docStatuses.documentReadingStatus,
+        documentBrainStatus: docStatuses.documentBrainStatus,
         isFavorite: hl.isFavorite,
         lastSeenAt: lastSeenByKey.get(key) ?? null,
         createdAt: hl.createdAt,
@@ -1622,12 +1660,13 @@ export async function getDailyReviewPlan(
   const reflectCandidates = [
     ...highlightRows.map((hl) => {
       const key = `highlight:${hl.id}`;
+      const docStatuses = resolveDocumentEligibilityStatuses(hl);
       return {
         subjectKey: key,
         enrolled: true,
         pausedByProject: isPausedByProject(key),
-        documentReadingStatus: hl.documentReadingStatus,
-        documentBrainStatus: hl.documentBrainStatus,
+        documentReadingStatus: docStatuses.documentReadingStatus,
+        documentBrainStatus: docStatuses.documentBrainStatus,
         lastReflectedAt: lastReflectedByKey.get(key) ?? null,
         createdAt: hl.createdAt,
         subject: { kind: "highlight" as const, highlightId: hl.id },

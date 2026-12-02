@@ -508,6 +508,122 @@ describe("B19 Agent Grant lifecycle", () => {
     expect((await rest("/documents", token)).status).toBe(200);
   });
 
+  test("excludes unread none Documents from agent daily review and recall even without documents:read", async () => {
+    const unreadDocId = randomUUID();
+    const unreadHighlightId = randomUUID();
+    const unreadCardId = randomUUID();
+    const recallTokenId = randomUUID();
+    const recallPat = `alm_pat_${randomUUID()}`;
+    await db.client`insert into public.documents (id, space_id, kind, title, reading_status, brain_status)
+      values (${unreadDocId}, ${space}, 'web', 'Unread Inbox Draft', 'inbox', 'none')`;
+    await db.client`insert into public.project_items (space_id, project_id, document_id)
+      values (${space}, ${ids.projectA}, ${unreadDocId})`;
+    await db.client`insert into public.highlights (id, space_id, document_id, text, content_hash)
+      values (${unreadHighlightId}, ${space}, ${unreadDocId}, 'Unread passage never due', 'b19-unread-none')`;
+    await db.client`insert into public.learning_enrolments (space_id, highlight_id, status)
+      values (${space}, ${ids.highlightA}, 'active'), (${space}, ${unreadHighlightId}, 'active')
+      on conflict do nothing`;
+    await db.client`insert into public.recall_cards (id, space_id, highlight_id, mode, front, back, due_at)
+      values (${unreadCardId}, ${space}, ${unreadHighlightId}, 'qa', 'Unread question', 'Unread answer', now() - interval '1 hour')`;
+    await db.client`update public.recall_cards set due_at = now() - interval '1 hour' where space_id = ${space} and highlight_id = ${ids.highlightA}`;
+    await db.client`insert into private.api_tokens (id, space_id, name, token_hash, scopes)
+      values (${recallTokenId}, ${space}, 'Recall Only PAT', ${hash(recallPat)}, array['recall:read', 'highlights:read'])`;
+    const createdGrant = await rest("/grants", ownerJwt, {
+      label: "Recall without documents:read",
+      projectIds: [ids.projectA],
+      operations: ["recall:read", "highlights:read"],
+      credential: { kind: "pat", apiTokenId: recallTokenId },
+      expiresAt: liveExpiry(),
+    });
+    expect(createdGrant.status).toBe(200);
+
+    try {
+      const dailySchema = z.object({
+        recall: z.array(
+          z.object({
+            cardId: z.string(),
+            documentId: z.string().nullable(),
+            documentTitle: z.string().nullable(),
+            subject: z.object({
+              kind: z.string(),
+              highlightId: z.string().optional(),
+            }),
+          }),
+        ),
+        rediscover: z.array(
+          z.object({
+            subject: z.object({
+              kind: z.string(),
+              highlightId: z.string().optional(),
+            }),
+          }),
+        ),
+        reflect: z.array(
+          z.object({
+            subject: z.object({
+              kind: z.string(),
+              highlightId: z.string().optional(),
+            }),
+          }),
+        ),
+      });
+      const recallQueueSchema = z.object({
+        cards: z.array(
+          z.object({
+            id: z.string(),
+            highlightId: z.string().nullable(),
+          }),
+        ),
+      });
+
+      const ownerDaily = dailySchema.parse(
+        await (await rest("/review/daily", ownerJwt)).json(),
+      );
+      expect(ownerDaily.recall.map((item) => item.cardId)).not.toContain(
+        unreadCardId,
+      );
+
+      const agentDailyRes = await rest("/review/daily", recallPat);
+      expect(agentDailyRes.status).toBe(200);
+      const agentDaily = dailySchema.parse(await agentDailyRes.json());
+      expect(
+        agentDaily.recall.some(
+          (item) =>
+            item.subject.kind === "highlight" &&
+            item.subject.highlightId === ids.highlightA &&
+            item.documentTitle === null,
+        ),
+      ).toBe(true);
+      expect(agentDaily.recall.map((item) => item.cardId)).not.toContain(
+        unreadCardId,
+      );
+      expect(
+        agentDaily.rediscover.map((item) => item.subject.highlightId),
+      ).not.toContain(unreadHighlightId);
+      expect(
+        agentDaily.reflect.map((item) => item.subject.highlightId),
+      ).not.toContain(unreadHighlightId);
+
+      const agentQueueRes = await rest("/recall/daily", recallPat);
+      expect(agentQueueRes.status).toBe(200);
+      const agentQueue = recallQueueSchema.parse(await agentQueueRes.json());
+      expect(agentQueue.cards.map((card) => card.highlightId)).toContain(
+        ids.highlightA,
+      );
+      expect(agentQueue.cards.map((card) => card.id)).not.toContain(
+        unreadCardId,
+      );
+    } finally {
+      await db.client`delete from public.recall_cards where id = ${unreadCardId}`;
+      await db.client`delete from public.learning_enrolments where highlight_id = ${unreadHighlightId}`;
+      await db.client`delete from public.highlights where id = ${unreadHighlightId}`;
+      await db.client`delete from public.project_items where document_id = ${unreadDocId}`;
+      await db.client`delete from public.documents where id = ${unreadDocId}`;
+      await db.client`delete from public.agent_grants where api_token_id = ${recallTokenId}`;
+      await db.client`delete from private.api_tokens where id = ${recallTokenId}`;
+    }
+  });
+
   test("mounts Settings and OAuth consent over tRPC using the shared controls [criterion:B19-UI-1] [control:b19-portal-grants]", async () => {
     const result = Bun.spawnSync(
       [

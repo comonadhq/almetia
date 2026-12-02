@@ -4290,7 +4290,13 @@ export const appRouter = createTRPCRouter({
         const result = await runDomainEffect(
           withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
             Effect.promise(() =>
-              getDailyRecallQueue(tx, ctx.principal.spaceId, input.limit),
+              getDailyRecallQueue(
+                tx,
+                ctx.principal.spaceId,
+                input.limit,
+                new Date(),
+                { isAgent: ctx.principal.grantId !== undefined },
+              ),
             ),
           ),
           layer,
@@ -4605,7 +4611,9 @@ export const appRouter = createTRPCRouter({
         const result = await runDomainEffect(
           withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
             Effect.promise(() =>
-              getDailyReviewPlan(tx, ctx.principal.spaceId, input),
+              getDailyReviewPlan(tx, ctx.principal.spaceId, input, new Date(), {
+                isAgent: ctx.principal.grantId !== undefined,
+              }),
             ),
           ),
           layer,

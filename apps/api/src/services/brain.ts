@@ -51,11 +51,13 @@ import {
   isNull,
   ne,
   or,
+  sql,
   TransactionRollbackError,
 } from "drizzle-orm";
 import { Data, Effect, type Layer } from "effect";
 import { z } from "zod";
 import {
+  resolveDocumentEligibilityStatuses,
   resolveSpaceProjectPauseScope,
   setLearningEnrolment,
   subjectKeyFromColumns,
@@ -1305,7 +1307,9 @@ export async function getDailyRecallQueue(
   spaceId: string,
   limit: number,
   now: Date = new Date(),
+  options?: { readonly isAgent?: boolean },
 ) {
+  const isAgent = options?.isAgent ?? false;
   const [rows, activeEnrolments, pauseScope] = await Promise.all([
     tx
       .select({
@@ -1319,6 +1323,11 @@ export async function getDailyRecallQueue(
         documentAuthor: documents.author,
         documentReadingStatus: documents.readingStatus,
         documentBrainStatus: documents.brainStatus,
+        documentIsUnreadNone: isAgent
+          ? sql<boolean>`coalesce(private.highlight_from_unread_none_document(${recallCards.highlightId}), false)`.as(
+              "document_is_unread_none",
+            )
+          : sql<boolean>`false`.as("document_is_unread_none"),
         noteTitle: notes.title,
       })
       .from(recallCards)
@@ -1358,6 +1367,7 @@ export async function getDailyRecallQueue(
       row.card.highlightId,
       row.card.noteId,
     );
+    const docStatuses = resolveDocumentEligibilityStatuses(row);
     return {
       card: {
         id: row.card.id,
@@ -1376,8 +1386,8 @@ export async function getDailyRecallQueue(
       enrolled: subjectKey !== null && activeSubjectKeys.has(subjectKey),
       pausedByProject:
         subjectKey !== null && pauseScope.pausedOnlySubjectKeys.has(subjectKey),
-      documentReadingStatus: row.documentReadingStatus,
-      documentBrainStatus: row.documentBrainStatus,
+      documentReadingStatus: docStatuses.documentReadingStatus,
+      documentBrainStatus: docStatuses.documentBrainStatus,
       front: row.card.front,
       back: row.card.back,
       highlightId: row.card.highlightId,
