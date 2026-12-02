@@ -96,6 +96,7 @@
     }
   },
   "scripts": {
+    "bench:recall-fold": "bun packages/domain-recall/src/bench-fold.ts",
     "boundaries:check": "bun tooling/boundaries.ts",
     "build": "turbo run build",
     "clean": "git clean -xdf node_modules .turbo apps/*/.turbo packages/*/.turbo tooling/.turbo",

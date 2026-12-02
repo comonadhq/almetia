@@ -1,0 +1,173 @@
+{
+  "version": 1,
+  "change": "issue-76",
+  "base": "78f9452f9f90fcbdc5cd40738474f7e618ba83bc",
+  "scope": [
+    { "path": ".astack/proof/**", "obligation": "I76-FOLD" },
+    { "path": ".github/workflows/check.yml", "obligation": "I76-TIMINGS" },
+    { "path": "formal/Issue76RecallFold.cfg", "obligation": "I76-FOLD" },
+    { "path": "formal/Issue76RecallFold.tla", "obligation": "I76-FOLD" },
+    { "path": "formal/b13-learning-contract.md", "obligation": "I76-FOLD" },
+    { "path": "formal/issue-76-contract.md", "obligation": "I76-FOLD" },
+    { "path": "formal/issue-76-links.json", "obligation": "I76-FOLD" },
+    { "path": "package.json", "obligation": "I76-BENCH" },
+    {
+      "path": "packages/domain-recall/package.json",
+      "obligation": "I76-BENCH"
+    },
+    {
+      "path": "packages/domain-recall/src/bench-fold.test.ts",
+      "obligation": "I76-BENCH"
+    },
+    {
+      "path": "packages/domain-recall/src/bench-fold.ts",
+      "obligation": "I76-BENCH"
+    },
+    {
+      "path": "packages/domain-recall/src/learning.test.ts",
+      "obligation": "I76-FOLD"
+    },
+    { "path": "tooling/ci-shard.test.ts", "obligation": "I76-TIMINGS" },
+    {
+      "path": "tooling/e2e/pilot-m4/learning.test.ts",
+      "obligation": "I76-FOLD"
+    }
+  ],
+  "domain": {
+    "context": "Almetia",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "packages/domain-recall/src/learning.ts",
+      "symbol": "foldRecallCard"
+    },
+    "terms": ["Recall Card", "Review Event"],
+    "invariants": [
+      {
+        "name": "Shared test verdict depends on fold correctness",
+        "modelRef": "SharedTestChecksCorrectness"
+      },
+      {
+        "name": "The benchmark verdict uses its median against the budget",
+        "modelRef": "BenchmarkChecksMedian"
+      },
+      {
+        "name": "Merged test timings publish as an artifact",
+        "modelRef": "TimingsPublishToArtifact"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0008-learning-enrolment-is-its-own-axis-and-only-graded-recall-moves-fsrs.md",
+        "decision": "D3"
+      }
+    ],
+    "controls": {
+      "matrix": "formal/issue-76-links.json",
+      "criteria": ["I76-FOLD", "I76-BENCH", "I76-TIMINGS"]
+    }
+  },
+  "category": {
+    "carrier": { "kind": "pure" },
+    "objects": [
+      {
+        "name": "ReviewEvents",
+        "link": {
+          "path": "packages/domain-recall/src/learning.ts",
+          "symbol": "RecallEvent"
+        }
+      },
+      {
+        "name": "RecallCardState",
+        "link": {
+          "path": "packages/domain-recall/src/scheduler.ts",
+          "symbol": "RecallCardState"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "foldRecallCard",
+        "from": "ReviewEvents",
+        "to": "RecallCardState",
+        "link": {
+          "path": "packages/domain-recall/src/learning.ts",
+          "symbol": "foldRecallCard"
+        },
+        "effects": []
+      }
+    ],
+    "composites": [],
+    "equality": "For a fixed Recall Card seed, permuting or replaying identical Review Events yields the same complete Recall Card state.",
+    "laws": [],
+    "typedWitness": "packages/domain-recall/src/bench-fold.test.ts"
+  },
+  "abstraction": {
+    "hides": "FSRS calculations, individual durations, and the timing report contents.",
+    "callersKnow": [
+      "Shared tests check fold results across input orders and duplicate Review Events.",
+      "The standalone benchmark exits with failure when its median exceeds the budget.",
+      "The main-branch workflow uploads merged timings with read-only repository access."
+    ],
+    "deletionTest": "Removing the budget comparison lets a sample with a median over budget pass.",
+    "alternatives": [
+      {
+        "name": "Measure wall-clock latency in shared correctness tests",
+        "rejectedBecause": "Runner contention can make a correct fold fail those tests."
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "packages/domain-recall/src/learning.ts",
+          "symbol": "foldRecallCard"
+        },
+        "modelAction": "RunSharedTest"
+      },
+      {
+        "concrete": {
+          "path": "packages/domain-recall/src/bench-fold.ts",
+          "symbol": "evaluateFoldBudget"
+        },
+        "modelAction": "RunBenchmark"
+      },
+      {
+        "concrete": {
+          "path": "tooling/ci-shard.ts",
+          "symbol": "writeTimingsFile"
+        },
+        "modelAction": "PublishTimings"
+      }
+    ],
+    "omitted": [
+      "Actual runner scheduling and GitHub branch protection enforcement."
+    ]
+  },
+  "model": {
+    "module": "formal/Issue76RecallFold.tla",
+    "config": "formal/Issue76RecallFold.cfg",
+    "dependencies": [],
+    "bounds": [
+      "Boolean fold correctness, shared runner delay, and isolated median budget comparison."
+    ],
+    "fairness": ["Weak fairness for each modeled run and publication."],
+    "invariants": [
+      "TypeOK",
+      "SharedTestChecksCorrectness",
+      "BenchmarkChecksMedian",
+      "TimingsPublishToArtifact"
+    ],
+    "properties": ["EventuallyComplete"]
+  },
+  "negative": {
+    "file": "formal/Issue76RecallFold.tla",
+    "action": "RunSharedTest",
+    "original": "  /\\ sharedResult' = IF foldCorrect THEN \"pass\" ELSE \"fail\"",
+    "replacement": "  /\\ sharedResult' = IF foldCorrect /\\ ~sharedRunnerSlow THEN \"pass\" ELSE \"fail\"",
+    "defect": "Requiring a fast shared runner can fail a correct fold.",
+    "expect": { "kind": "invariant", "name": "SharedTestChecksCorrectness" }
+  },
+  "limits": [
+    "The model checks verdict and publication rules over abstract inputs.",
+    "Bun tests check the 500-event fold and workflow YAML. The standalone benchmark measures elapsed time."
+  ]
+}

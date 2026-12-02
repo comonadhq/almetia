@@ -6,6 +6,7 @@ import {
   type ExposureReviewEventInput,
   type RecallReviewEventInput,
 } from "@almetia/schemas";
+import { createFoldFixture } from "./bench-fold";
 import {
   clampEventReviewedAt,
   classifyReviewReplay,
@@ -209,38 +210,13 @@ describe("@almetia/domain-recall learning", () => {
     );
   });
 
-  test("folds 500 recall events deterministically in under 5 ms", () => {
-    const seed = makeSeed({ createdAt: new Date("2024-01-01T00:00:00.000Z") });
-    const ratings: readonly (1 | 2 | 3 | 4)[] = [3, 3, 4, 2, 3, 1, 3, 4];
-    const events: RecallEvent[] = [];
-
-    for (let i = 0; i < 500; i += 1) {
-      const reviewedMs =
-        seed.createdAt.getTime() + (i + 1) * 12 * 60 * 60 * 1000;
-      events.push({
-        mode: "recall",
-        clientEventId: makeUuid(1000 + i),
-        cardId: CARD_ID,
-        rating: ratings[i % ratings.length] ?? 3,
-        clientReviewedAt: new Date(reviewedMs),
-        receivedAt: new Date(reviewedMs + 60_000),
-      });
-    }
-
-    // Warm up JIT before measuring median across 5 runs
+  test("folds 500 recall events deterministically across repeated runs", () => {
+    const { seed, events } = createFoldFixture();
     const baseline = foldRecallCard(seed, events);
-    const durations: number[] = [];
     for (let run = 0; run < 5; run += 1) {
-      const start = performance.now();
-      const state = foldRecallCard(seed, events);
-      durations.push(performance.now() - start);
-      expect(state).toEqual(baseline);
+      expect(foldRecallCard(seed, events)).toEqual(baseline);
     }
-
-    durations.sort((a, b) => a - b);
-    const medianMs = durations[2] ?? Number.POSITIVE_INFINITY;
     expect(baseline.reps).toBe(500);
-    expect(medianMs).toBeLessThan(5);
   });
 
   test("classifies new, identical duplicate, and conflicting payloads across all four modes", () => {

@@ -1,0 +1,35 @@
+{
+  "version": 1,
+  "specs": [
+    "formal/issue-76-contract.md",
+    "formal/b13-learning-contract.md",
+    "formal/ci-sharding-contract.md"
+  ],
+  "tests": [
+    "packages/domain-recall/src/bench-fold.test.ts",
+    "tooling/e2e/pilot-m4/learning.test.ts",
+    "tooling/ci-shard.test.ts"
+  ],
+  "links": [
+    {
+      "criterion": "I76-FOLD",
+      "controls": ["recall-fold-500", "learning-fold-deterministic"]
+    },
+    { "criterion": "I76-BENCH", "controls": ["recall-fold-benchmark-budget"] },
+    { "criterion": "I76-TIMINGS", "controls": ["ci-shard-timings-artifact"] },
+    { "criterion": "B13-SQL-1", "controls": ["learning-sql-migration"] },
+    {
+      "criterion": "B13-FOLD-1",
+      "controls": ["learning-fold-deterministic", "learning-non-recall-noop"]
+    },
+    { "criterion": "B13-ENROL-1", "controls": ["learning-project-pause"] },
+    { "criterion": "B13-DOORS-1", "controls": ["learning-doors-scopes"] },
+    { "criterion": "B13-SYNC-1", "controls": ["learning-rls-sync"] },
+    {
+      "criterion": "CI-SHARD-BALANCE",
+      "controls": ["ci-shard-balance", "ci-shard-average", "ci-shard-workflow"]
+    },
+    { "criterion": "CI-SHARD-COVERAGE", "controls": ["ci-shard-coverage"] }
+  ],
+  "exemptions": []
+}
