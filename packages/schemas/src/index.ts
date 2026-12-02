@@ -95,6 +95,7 @@ export * from "./billing";
 export * from "./captures";
 export * from "./export";
 export * from "./ghostreader";
+export * from "./grants";
 export * from "./highlights";
 export * from "./metrics";
 export * from "./notes";

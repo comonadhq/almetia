@@ -1,4 +1,8 @@
-import { type SpaceDbService, withSpaceTxEffect } from "@almetia/runtime";
+import {
+  type SpaceClaims,
+  type SpaceDbService,
+  withSpaceTxEffect,
+} from "@almetia/runtime";
 import { sql } from "drizzle-orm";
 import { Data, Effect } from "effect";
 import { z } from "zod";
@@ -13,6 +17,7 @@ export type SearchScope = "evergreen" | "all";
 
 export interface HybridSearchInput {
   readonly userId: string;
+  readonly claims?: SpaceClaims;
   readonly spaceId: string;
   readonly query: string;
   readonly queryEmbedding?: readonly number[];
@@ -67,7 +72,7 @@ export function hybridSearch(
   }
 
   return withSpaceTxEffect(
-    { userId: input.userId, role: "authenticated" },
+    input.claims ?? { userId: input.userId, role: "authenticated" },
     (tx) =>
       Effect.tryPromise({
         try: async () => {

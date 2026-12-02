@@ -48,7 +48,11 @@ import {
   type SpaceDeleteResult,
 } from "@almetia/schemas";
 import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
-import type { FetchLike, SpacePrincipal } from "../auth/jwks";
+import {
+  type FetchLike,
+  sessionClaimsForPrincipal,
+  type SpacePrincipal,
+} from "../auth/jwks";
 import { SPACE_BILLING_LOCK_NAMESPACE } from "./billing";
 import { embedBatchTexts } from "./brain";
 
@@ -1883,7 +1887,7 @@ export async function restoreSpaceExport(
   try {
     const summary = await withSpaceTransaction(
       spaceDb,
-      { userId: actor.userId, role: "authenticated" },
+      sessionClaimsForPrincipal(actor),
       async (tx) => {
         assertUniqueIds("source", manifest.sources);
         assertUniqueIds("project", manifest.projects);

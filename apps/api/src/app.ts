@@ -32,6 +32,7 @@ export interface CreateApiAppOptions {
   readonly spaceDb: SpaceDb;
   readonly jwks: JwksResolverOptions;
   readonly issuerBaseUrl?: string;
+  readonly portalBaseUrl?: string;
   readonly jobTransport: JobTransport;
   readonly rateLimit?: RateLimitOptions;
   readonly router?: AppRouter;
@@ -54,7 +55,10 @@ export function createApiApp(options: CreateApiAppOptions): Hono {
   const app = new Hono();
   const router = options.router ?? appRouter;
   const jobTransport = options.jobTransport;
-  const issuerBaseUrl = options.issuerBaseUrl ?? "http://localhost:3602";
+  const issuerBaseUrl = (
+    options.issuerBaseUrl ?? "http://localhost:3602"
+  ).replace(/\/+$/, "");
+  const portalBaseUrl = options.portalBaseUrl ?? "http://localhost:3601";
   const jwksVerifier = new Es256JwksVerifier(options.jwks);
   const resolver = createPrincipalResolver(options.spaceDb, jwksVerifier);
 
@@ -120,6 +124,7 @@ export function createApiApp(options: CreateApiAppOptions): Hono {
     options.spaceDb,
     resolver,
     issuerBaseUrl,
+    portalBaseUrl,
     options.billing?.nowMs,
   );
   app.route("/.well-known", wellKnownApp);
@@ -132,6 +137,7 @@ export function createApiApp(options: CreateApiAppOptions): Hono {
     resolver,
     effectiveSpaceDeleteDeps,
     options.billing,
+    issuerBaseUrl,
   );
   app.route("/v1", restApp);
 
@@ -142,6 +148,7 @@ export function createApiApp(options: CreateApiAppOptions): Hono {
     resolver,
     effectiveSpaceDeleteDeps,
     options.billing,
+    issuerBaseUrl,
   );
   app.route("/mcp", mcpApp);
 
@@ -166,6 +173,7 @@ export function createApiApp(options: CreateApiAppOptions): Hono {
         correlationId,
         spaceDeleteDeps: effectiveSpaceDeleteDeps,
         billingDeps: options.billing,
+        oauthResource: `${issuerBaseUrl}/mcp`,
         nowMs: options.billing?.nowMs,
       }),
       onError: ({ error, path }) => {

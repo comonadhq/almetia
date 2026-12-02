@@ -9,6 +9,7 @@ create table private.api_tokens (
   last_used_at timestamptz,
   created_at timestamptz not null default now(),
   constraint api_tokens_pkey primary key (id),
+  constraint api_tokens_space_id_id_key unique (space_id, id),
   constraint api_tokens_token_hash_key unique (token_hash),
   constraint api_tokens_space_id_fkey foreign key (space_id) references public.spaces (id) on delete cascade
 );

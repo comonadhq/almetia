@@ -14,6 +14,7 @@ import {
 } from "../auth/jwks";
 import type { BillingDeps } from "../services/billing";
 import type { SpaceDeleteDeps } from "../services/export";
+import { agentGrantAllows } from "../services/grants";
 import { createCallerFactory, extractTargetConflict } from "../trpc/init";
 import type { AppRouter } from "../trpc/router";
 
@@ -24,6 +25,7 @@ export function createMcpApp(
   resolver: PrincipalResolver,
   spaceDeleteDeps?: SpaceDeleteDeps,
   billingDeps?: BillingDeps,
+  issuerBaseUrl = "http://localhost:3602",
 ): Hono {
   const mcpApp = new Hono();
   const createCaller = createCallerFactory(router);
@@ -33,6 +35,12 @@ export function createMcpApp(
     const correlationId = currentRequestContext()?.correlationId ?? "unknown";
     const auth = await resolver.resolvePrincipal(c.req.header("authorization"));
     if (!auth.ok) {
+      if (auth.failure.status === 401) {
+        c.header(
+          "WWW-Authenticate",
+          `Bearer resource_metadata="${issuerBaseUrl}/.well-known/oauth-protected-resource"`,
+        );
+      }
       return c.json(
         {
           jsonrpc: "2.0",
@@ -51,7 +59,7 @@ export function createMcpApp(
       { name: "almetia", version: "0.1.0" },
       {
         instructions:
-          "Almetia MCP server. Tools are scope-filtered for the active Space. Start with space_me or documents_list.",
+          "Almetia MCP server. Tools are scope-filtered for the active Space. Start with projects_list or documents_list.",
       },
     );
 
@@ -62,11 +70,17 @@ export function createMcpApp(
       correlationId,
       spaceDeleteDeps,
       billingDeps,
+      oauthResource: `${issuerBaseUrl}/mcp`,
       nowMs: billingDeps?.nowMs,
     });
 
     for (const door of exposed) {
-      if (!principalSatisfiesDoorScope(auth.principal, door.scope)) {
+      if (door.path.startsWith("grants.") && auth.principal.kind !== "jwt")
+        continue;
+      if (
+        !principalSatisfiesDoorScope(auth.principal, door.scope) ||
+        !agentGrantAllows(auth.principal, door.agentPolicy)
+      ) {
         continue;
       }
 

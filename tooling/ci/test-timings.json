@@ -122,6 +122,7 @@
     "tooling/e2e/pilot-m5/export-delete.test.ts": 446,
     "tooling/e2e/pilot-m5/imports.test.ts": 1041,
     "tooling/e2e/pilot.test.ts": 501,
+    "tooling/e2e/ui-smoke-agent-grants.spec.ts": 15000,
     "tooling/e2e/ui-smoke-billing-onboarding.spec.ts": 19797,
     "tooling/e2e/ui-smoke-evergreen-notes.spec.ts": 24328,
     "tooling/e2e/ui-smoke-export-delete.spec.ts": 15084,

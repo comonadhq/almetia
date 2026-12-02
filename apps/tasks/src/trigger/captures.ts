@@ -1641,3 +1641,25 @@ export const purgeCompletedCapturePayloadsTask = schedules.task({
     }
   },
 });
+
+export const purgeExpiredAgentGrantEventsTask = schedules.task({
+  id: "capture.purge_expired_agent_grant_events",
+  cron: "15 3 * * *",
+  queue: almetiaDbQueue,
+  run: async () => {
+    const databaseUrl = process.env.DATABASE_URL;
+    if (databaseUrl === undefined || databaseUrl.trim().length === 0) {
+      throw new Error("DATABASE_URL is required to purge Agent Grant events");
+    }
+    const spaceDb = bootSpaceDb({ connectionString: databaseUrl, max: 2 });
+    try {
+      const rows = await spaceDb.client`
+        select private.purge_expired_agent_grant_events()::int as purged_count
+      `;
+      const parsed = z.array(SqlPurgedCountSchema).parse(Array.from(rows));
+      return { purgedCount: parsed[0]?.purged_count ?? 0 };
+    } finally {
+      await spaceDb.close();
+    }
+  },
+});

@@ -26,7 +26,8 @@ import {
   type TypedNoteReference,
 } from "@almetia/schemas";
 import { and, eq, isNull } from "drizzle-orm";
-import { ALL_SCOPES, type SpacePrincipal } from "../auth/jwks";
+import { API_SCOPES } from "@almetia/schemas";
+import { type SpacePrincipal } from "../auth/jwks";
 import {
   createNote,
   deleteNoteById,
@@ -89,7 +90,7 @@ describe("apps/api Evergreen Notes service, link reconciliation, and sync (B15/S
       kind: "jwt",
       userId: USER_A,
       spaceId: spaceA,
-      scopes: [...ALL_SCOPES],
+      scopes: [...API_SCOPES],
       plan: "beta",
       trialEndsAt: null,
     };

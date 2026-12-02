@@ -27,7 +27,7 @@ describe("apps/api OAuth2 PKCE flow", () => {
     await spaceDb.close();
   });
 
-  test("serves discovery metadata, exchanges PKCE S256 code once, authenticates /v1/space/me, and revokes cleanly", async () => {
+  test("serves discovery metadata, exchanges a scoped PKCE S256 code once and revokes cleanly", async () => {
     const key = await generateKeyPair("ES256");
     const jwk = {
       ...(await exportJWK(key.publicKey)),
@@ -78,6 +78,11 @@ describe("apps/api OAuth2 PKCE flow", () => {
       .update(codeVerifier, "utf8")
       .digest("base64url");
 
+    const projects = await spaceDb.client<{ id: string }[]>`
+      insert into public.projects (space_id, name)
+      select id, 'OAuth Project' from public.spaces where owner_id = ${USER_OAUTH}
+      returning id
+    `;
     const authzResp = await app.request("/oauth/authorize", {
       method: "POST",
       headers: {
@@ -89,7 +94,11 @@ describe("apps/api OAuth2 PKCE flow", () => {
         redirectUri: "http://127.0.0.1:4444/callback",
         codeChallenge,
         codeChallengeMethod: "S256",
-        scopes: ["space:read"],
+        scopes: ["projects:read"],
+        operations: ["projects:read"],
+        projectIds: projects.map(({ id }) => id),
+        label: "OAuth Project",
+        expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
       }),
     });
     expect(authzResp.status).toBe(201);
@@ -124,11 +133,16 @@ describe("apps/api OAuth2 PKCE flow", () => {
     });
     expect(replayResp.status).toBe(400);
 
-    // Access token reads /v1/space/me and is forbidden on /v1/documents (scope missing).
+    // The token sees its Project and cannot access owner-only or ungranted doors.
     const meResp = await app.request("/v1/space/me", {
       headers: { authorization: `Bearer ${tokenBody.access_token}` },
     });
-    expect(meResp.status).toBe(200);
+    expect(meResp.status).toBe(403);
+    const listed = await app.request("/v1/projects", {
+      headers: { authorization: `Bearer ${tokenBody.access_token}` },
+    });
+    expect(listed.status).toBe(200);
+    expect(await listed.json()).toMatchObject({ projects });
 
     const forbiddenDocs = await app.request("/v1/documents", {
       headers: { authorization: `Bearer ${tokenBody.access_token}` },

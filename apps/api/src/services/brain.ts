@@ -790,6 +790,35 @@ async function refreshHighlightChunk(
   }
 }
 
+export async function updateAgentHighlight(
+  tx: AlmetiaDb,
+  spaceId: string,
+  input: HighlightUpdateInput,
+): Promise<StandaloneHighlightOutcome<{ readonly highlight: HighlightDto }>> {
+  const { id, note, color, isFavorite, ...otherFields } = input;
+  if (Object.keys(otherFields).length > 0) {
+    return {
+      kind: "bad_request",
+      message:
+        "Agent Grants can change a Highlight's note, color, and favorite status",
+    };
+  }
+  const [updated] = await tx
+    .update(highlights)
+    .set({ note, color, isFavorite })
+    .where(
+      and(
+        eq(highlights.spaceId, spaceId),
+        eq(highlights.id, id),
+        isNull(highlights.deletedAt),
+      ),
+    )
+    .returning();
+  return updated === undefined
+    ? { kind: "not_found", message: "Highlight not found" }
+    : { kind: "ok", value: { highlight: serializeHighlightRow(updated) } };
+}
+
 export async function updateHighlightById(
   tx: AlmetiaDb,
   spaceId: string,

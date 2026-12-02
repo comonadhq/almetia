@@ -1,26 +1,35 @@
 ---
 title: REST API & MCP Server
-description: Integrate Almetia with Claude, Cursor, Windsurf, or scripts using Personal Access Tokens.
+description: Connect Claude, Cursor, Windsurf, or scripts to Almetia with Project-scoped Agent Grants, OAuth 2.1, or Personal Access Tokens.
 ---
 
-Almetia exposes every operation across three consistent doors backed by a single tRPC router and scope registry:
+Almetia exposes every capability across three consistent doors backed by a single tRPC router and scope registry:
 
 - **REST API**: `https://api.almetia.com/v1/*` (OpenAPI 3.1 spec at `https://api.almetia.com/v1/openapi.json`)
-- **MCP Server**: `https://api.almetia.com/mcp` (Streamable HTTP)
+- **MCP Server**: `https://api.almetia.com/mcp` (Streamable HTTP with OAuth 2.1 discovery)
 - **Web Portal tRPC**: `https://api.almetia.com/trpc`
 
-## Authentication
+## MCP configuration with OAuth (Recommended)
 
-Pass a Personal Access Token from [app.almetia.com/settings](https://app.almetia.com/settings) in the `Authorization` header:
+Point Claude Desktop, Cursor, Windsurf, or any OAuth-capable MCP client at `https://api.almetia.com/mcp`.
 
-```bash
-curl -H "Authorization: Bearer alm_pat_your_token" \
-  https://api.almetia.com/v1/space/me
-```
+Almetia publishes RFC 9728 protected-resource metadata (`/.well-known/oauth-protected-resource`) and RFC 8414 authorization-server metadata (`/.well-known/oauth-authorization-server`) with dynamic client registration and PKCE (`S256`).
 
-## MCP configuration
+When your client opens `/oauth/authorize` in the portal, you pick:
 
-Add Almetia to Claude Desktop, Cursor, or Windsurf:
+- **Projects to share**: The agent sees only those Projects. IDs, search results, related Highlights, Notes, and counts from every other Project stay hidden at the PostgreSQL row-level security (`almetia_agent`) layer.
+- **Operations**: Select read or write scopes. By default, an Agent Grant shares Document metadata, Highlights, and Evergreen Notes while keeping full Snapshots and Document source chunks private unless you explicitly enable `source:read`.
+- **Expiry**: Every Agent Grant requires an expiration date (90-day default, 365-day maximum).
+
+Before you approve access, Almetia shows a live **Share Preview** with the exact counts of shared Projects, Documents, Highlights, Evergreen Notes, and Recall Cards.
+
+## MCP configuration with a Project-scoped PAT
+
+For clients that do not support MCP OAuth yet:
+
+1. Create a Personal Access Token in [app.almetia.com/settings](https://app.almetia.com/settings).
+2. Under **Agent Grants**, click **New grant**, bind that token to one or more Projects, review the **Share Preview**, and save.
+3. Add the token to your MCP client config:
 
 ```json
 {
@@ -35,13 +44,29 @@ Add Almetia to Claude Desktop, Cursor, or Windsurf:
 }
 ```
 
+## Audit history and revocation
+
+Every write and allowed or denied door call made through an Agent Grant is recorded in **Settings → Agent Grants → Audit history** for 90 days.
+
+Revoking a grant in Settings takes effect immediately (including on lapsed Spaces) and returns `403 grant_inactive` on the next request.
+
+## Whole-Space Personal Access Tokens
+
+Personal Access Tokens with no attached Agent Grant keep whole-Space access for trusted personal tools such as the Almetia desktop companion, web clipper, or personal automation scripts:
+
+```bash
+curl -H "Authorization: Bearer alm_pat_your_token" \
+  https://api.almetia.com/v1/projects
+```
+
 ## Common endpoints
 
-| Method & Path                 | Scope              | Description                                     |
-| ----------------------------- | ------------------ | ----------------------------------------------- |
-| `GET /v1/space/me`            | `space:read`       | Active Space metadata and inbox slug            |
-| `POST /v1/documents/save-url` | `documents:write`  | Idempotently save a URL and enqueue caching     |
-| `POST /v1/highlights`         | `highlights:write` | Create a highlight on a document                |
-| `GET /v1/brain/search`        | `brain:read`       | Hybrid full-text and semantic search            |
-| `GET /v1/recall/daily`        | `recall:read`      | Due FSRS recall cards                           |
-| `GET /v1/sync/pull`           | `documents:read`   | Delta sync stream for desktop and mobile SQLite |
+| Method & Path              | Scope            | Agent Grant access                                         | Description                                     |
+| -------------------------- | ---------------- | ---------------------------------------------------------- | ----------------------------------------------- |
+| `GET /v1/projects`         | `projects:read`  | Granted Projects only                                      | List visible Projects and item counts           |
+| `GET /v1/documents`        | `documents:read` | Granted Projects only                                      | List visible Document metadata                  |
+| `GET /v1/documents/detail` | `documents:read` | Metadata only (`source:read` required for Snapshot)        | Read Document details and optional Snapshot     |
+| `GET /v1/brain/search`     | `brain:read`     | Granted Highlights/Notes (`source:read` for source chunks) | Hybrid full-text and semantic search            |
+| `GET /v1/recall/daily`     | `recall:read`    | Granted Projects only                                      | Due FSRS recall cards                           |
+| `GET /v1/space/me`         | `space:read`     | Owner only                                                 | Active Space metadata and inbox slug            |
+| `GET /v1/sync/pull`        | `documents:read` | Owner only                                                 | Delta sync stream for desktop and mobile SQLite |

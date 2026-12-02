@@ -36,6 +36,15 @@ import {
   withSpaceTxEffect,
 } from "@almetia/runtime";
 import {
+  AgentGrantCreateInputSchema,
+  AgentGrantEventsInputSchema,
+  AgentGrantIdInputSchema,
+  AgentGrantPreviewInputSchema,
+  AgentGrantUpdateInputSchema,
+  API_SCOPES,
+  AuthorizeOAuthClientInputSchema,
+  InspectOAuthClientInputSchema,
+  ApiScopeSchema,
   BillingCheckoutInputSchema,
   BillingPortalInputSchema,
   BrainStateSchema,
@@ -90,7 +99,20 @@ import { TRPCError } from "@trpc/server";
 import { and, desc, eq, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
 import { Cause, Effect, Exit, Option } from "effect";
 import { z } from "zod";
-import { ALL_SCOPES, principalHasScope, sha256Hex } from "../auth/jwks";
+import {
+  principalHasScope,
+  sessionClaimsForPrincipal,
+  sha256Hex,
+} from "../auth/jwks";
+import { authorizeOAuthClient, inspectOAuthClient } from "../oauth/consent";
+import {
+  createAgentGrant,
+  listAgentGrantEvents,
+  listAgentGrants,
+  previewAgentGrant,
+  revokeAgentGrant,
+  updateAgentGrant,
+} from "../services/grants";
 import {
   createCheckoutSession,
   createPortalSession,
@@ -106,6 +128,7 @@ import {
   getDailyRecallQueue,
   type StandaloneHighlightOutcome,
   submitRecallReview,
+  updateAgentHighlight,
   updateHighlightById,
   updateStandaloneHighlight,
   upgradeHighlightToActiveCard,
@@ -166,6 +189,7 @@ import {
   listNoteBacklinks,
   listNotes,
   type NoteOutcome,
+  updateAgentNote,
   updateNoteById,
 } from "../services/notes";
 import {
@@ -227,42 +251,40 @@ async function markDispatchFailed(
 ): Promise<CanonicalUrlDocumentRow> {
   const layer = makeSpaceDbLayer(spaceDb);
   const updated = await runDomainEffect(
-    withSpaceTxEffect(
-      { userId: principal.userId, role: "authenticated" },
-      (tx) =>
-        Effect.promise<CanonicalUrlDocumentRow>(async () => {
-          const failedRows = await tx
-            .update(documents)
-            .set({
-              fetchStatus: "failed",
-              fetchError,
-            })
-            .where(
-              and(
-                eq(documents.spaceId, principal.spaceId),
-                eq(documents.id, document.id),
-                eq(documents.fetchStatus, "pending"),
-                eq(documents.fetchAttempts, document.fetchAttempts),
-                isNull(documents.deletedAt),
-              ),
-            )
-            .returning(CANONICAL_URL_DOCUMENT_FIELDS);
-          if (failedRows[0] !== undefined) {
-            return failedRows[0];
-          }
-          const latestRows = await tx
-            .select(CANONICAL_URL_DOCUMENT_FIELDS)
-            .from(documents)
-            .where(
-              and(
-                eq(documents.spaceId, principal.spaceId),
-                eq(documents.id, document.id),
-                isNull(documents.deletedAt),
-              ),
-            )
-            .limit(1);
-          return latestRows[0] ?? document;
-        }),
+    withSpaceTxEffect(sessionClaimsForPrincipal(principal), (tx) =>
+      Effect.promise<CanonicalUrlDocumentRow>(async () => {
+        const failedRows = await tx
+          .update(documents)
+          .set({
+            fetchStatus: "failed",
+            fetchError,
+          })
+          .where(
+            and(
+              eq(documents.spaceId, principal.spaceId),
+              eq(documents.id, document.id),
+              eq(documents.fetchStatus, "pending"),
+              eq(documents.fetchAttempts, document.fetchAttempts),
+              isNull(documents.deletedAt),
+            ),
+          )
+          .returning(CANONICAL_URL_DOCUMENT_FIELDS);
+        if (failedRows[0] !== undefined) {
+          return failedRows[0];
+        }
+        const latestRows = await tx
+          .select(CANONICAL_URL_DOCUMENT_FIELDS)
+          .from(documents)
+          .where(
+            and(
+              eq(documents.spaceId, principal.spaceId),
+              eq(documents.id, document.id),
+              isNull(documents.deletedAt),
+            ),
+          )
+          .limit(1);
+        return latestRows[0] ?? document;
+      }),
     ),
     layer,
   );
@@ -603,7 +625,7 @@ async function resolveUploadOrCompletedReplay(
       );
       const existingRows = await withSpaceTransaction(
         spaceDb,
-        { userId: actor.userId, role: "authenticated" },
+        sessionClaimsForPrincipal(actor),
         (tx) =>
           tx
             .select({
@@ -765,7 +787,7 @@ async function runCapturedImport(input: {
   try {
     persisted = await withSpaceTransaction(
       input.spaceDb,
-      { userId: input.principal.userId, role: "authenticated" },
+      sessionClaimsForPrincipal(input.principal),
       (tx) => persistImportBatch(tx, input.principal.spaceId, input.batch),
     );
   } catch {
@@ -856,7 +878,7 @@ const GhostreaderInputSchema = z.strictObject({
 
 const CreateApiTokenInputSchema = z.strictObject({
   name: z.string().trim().min(1).max(80),
-  scopes: z.array(z.enum(ALL_SCOPES)).min(1).max(ALL_SCOPES.length),
+  scopes: z.array(ApiScopeSchema).min(1).max(API_SCOPES.length),
   expiresInDays: z.number().int().min(1).max(365).nullable().optional(),
 });
 
@@ -915,6 +937,7 @@ export const appRouter = createTRPCRouter({
   space: createTRPCRouter({
     me: scopedProcedure("space:read")
       .meta({
+        agentPolicy: { access: "owner_only" },
         rest: { method: "GET", path: "/space/me" },
         mcp: {
           tool: "space_me",
@@ -931,24 +954,22 @@ export const appRouter = createTRPCRouter({
       .query(async ({ ctx }) => {
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const result = await runDomainEffect(
-          withSpaceTxEffect(
-            { userId: ctx.principal.userId, role: "authenticated" },
-            (tx) =>
-              Effect.promise(() =>
-                tx
-                  .select({
-                    id: spaces.id,
-                    ownerId: spaces.ownerId,
-                    name: spaces.name,
-                    inboxSlug: spaces.inboxSlug,
-                    inboxSlugRotatedAt: spaces.inboxSlugRotatedAt,
-                    plan: spaces.plan,
-                    createdAt: spaces.createdAt,
-                  })
-                  .from(spaces)
-                  .where(eq(spaces.id, ctx.principal.spaceId))
-                  .limit(1),
-              ),
+          withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
+            Effect.promise(() =>
+              tx
+                .select({
+                  id: spaces.id,
+                  ownerId: spaces.ownerId,
+                  name: spaces.name,
+                  inboxSlug: spaces.inboxSlug,
+                  inboxSlugRotatedAt: spaces.inboxSlugRotatedAt,
+                  plan: spaces.plan,
+                  createdAt: spaces.createdAt,
+                })
+                .from(spaces)
+                .where(eq(spaces.id, ctx.principal.spaceId))
+                .limit(1),
+            ),
           ),
           layer,
         );
@@ -978,6 +999,7 @@ export const appRouter = createTRPCRouter({
 
     rotateInboxSlug: scopedProcedure("space:write")
       .meta({
+        agentPolicy: { access: "owner_only" },
         rest: { method: "POST", path: "/space/rotate-inbox-slug" },
         mcp: {
           tool: "space_rotate_inbox_slug",
@@ -994,11 +1016,9 @@ export const appRouter = createTRPCRouter({
       .mutation(async ({ ctx }) => {
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const result = await runDomainEffect(
-          withSpaceTxEffect(
-            { userId: ctx.principal.userId, role: "authenticated" },
-            (tx) =>
-              Effect.promise(async () => {
-                const raw = await tx.execute(sql`
+          withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
+            Effect.promise(async () => {
+              const raw = await tx.execute(sql`
                   select
                     id::text as id,
                     inbox_slug,
@@ -1008,8 +1028,8 @@ export const appRouter = createTRPCRouter({
                     ) as inbox_slug_rotated_at
                   from public.rotate_space_inbox_slug()
                 `);
-                return z.array(RotatedInboxRowSchema).parse(Array.from(raw));
-              }),
+              return z.array(RotatedInboxRowSchema).parse(Array.from(raw));
+            }),
           ),
           layer,
         );
@@ -1035,6 +1055,7 @@ export const appRouter = createTRPCRouter({
 
     listTokens: scopedProcedure("space:write")
       .meta({
+        agentPolicy: { access: "owner_only" },
         rest: { method: "GET", path: "/space/tokens" },
         mcp: {
           tool: "space_list_tokens",
@@ -1062,6 +1083,7 @@ export const appRouter = createTRPCRouter({
 
     createToken: scopedProcedure("space:write")
       .meta({
+        agentPolicy: { access: "owner_only" },
         rest: { method: "POST", path: "/space/tokens" },
         mcp: {
           tool: "space_create_token",
@@ -1106,6 +1128,7 @@ export const appRouter = createTRPCRouter({
 
     revokeToken: scopedProcedure("space:write")
       .meta({
+        agentPolicy: { access: "owner_only" },
         rest: { method: "POST", path: "/space/tokens/revoke" },
         mcp: {
           tool: "space_revoke_token",
@@ -1146,6 +1169,7 @@ export const appRouter = createTRPCRouter({
 
     updateSettings: scopedProcedure("space:write")
       .meta({
+        agentPolicy: { access: "owner_only" },
         rest: { method: "PATCH", path: "/space/settings" },
         mcp: {
           tool: "space_update_settings",
@@ -1162,7 +1186,7 @@ export const appRouter = createTRPCRouter({
       .mutation(async ({ ctx, input }) => {
         const updated = await withSpaceTransaction(
           ctx.spaceDb,
-          { userId: ctx.principal.userId, role: "authenticated" },
+          sessionClaimsForPrincipal(ctx.principal),
           (tx) =>
             updateSpaceSettings(
               tx,
@@ -1186,6 +1210,7 @@ export const appRouter = createTRPCRouter({
         return next({ ctx });
       })
       .meta({
+        agentPolicy: { access: "owner_only" },
         rest: { method: "DELETE", path: "/space" },
         mcp: {
           tool: "space_delete",
@@ -1242,6 +1267,7 @@ export const appRouter = createTRPCRouter({
   export: createTRPCRouter({
     create: scopedProcedure("space:read")
       .meta({
+        agentPolicy: { access: "owner_only" },
         rest: { method: "POST", path: "/export" },
         mcp: {
           tool: "export_create",
@@ -1258,17 +1284,19 @@ export const appRouter = createTRPCRouter({
       .mutation(async ({ ctx, input }) => {
         const outcome = await withSpaceTransaction(
           ctx.spaceDb,
-          { userId: ctx.principal.userId, role: "authenticated" },
+          sessionClaimsForPrincipal(ctx.principal),
           (tx) => createSpaceExport(tx, ctx.principal.spaceId, input),
           { isolationLevel: "repeatable read", accessMode: "read only" },
         );
         switch (outcome.kind) {
           case "ok":
-            await recordFirstExportOnboardingFlag(
-              ctx.spaceDb.db,
-              ctx.principal.spaceId,
-              outcome.value.manifest.exportedAt,
-            );
+            if (ctx.principal.grantId === undefined) {
+              await recordFirstExportOnboardingFlag(
+                ctx.spaceDb.db,
+                ctx.principal.spaceId,
+                outcome.value.manifest.exportedAt,
+              );
+            }
             return outcome.value;
           case "not_found":
             throw new TRPCError({
@@ -1284,6 +1312,7 @@ export const appRouter = createTRPCRouter({
 
     restore: scopedProcedure("space:write")
       .meta({
+        agentPolicy: { access: "owner_only" },
         rest: { method: "POST", path: "/export/restore" },
         mcp: {
           tool: "export_restore",
@@ -1300,7 +1329,7 @@ export const appRouter = createTRPCRouter({
       .mutation(async ({ ctx, input }) => {
         const outcome = await restoreSpaceExport(
           ctx.spaceDb,
-          { userId: ctx.principal.userId, spaceId: ctx.principal.spaceId },
+          ctx.principal,
           input,
         );
         switch (outcome.kind) {
@@ -1324,9 +1353,175 @@ export const appRouter = createTRPCRouter({
       }),
   }),
 
+  grants: createTRPCRouter({
+    list: scopedProcedure("space:read")
+      .meta({
+        agentPolicy: { access: "owner_only" },
+        rest: { method: "GET", path: "/grants" },
+        mcp: {
+          tool: "grants_list",
+          title: "List Agent Grants",
+          description: "List Agent Grants and their selected Projects.",
+          readOnly: true,
+        },
+        scope: "space:read",
+        lapsedAccess: "allow",
+        inputSchema: EmptyInputSchema,
+      })
+      .input(EmptyInputSchema)
+      .query(async ({ ctx }) => ({
+        grants: await listAgentGrants(ctx.spaceDb, ctx.principal),
+      })),
+
+    preview: scopedProcedure("space:read")
+      .meta({
+        agentPolicy: { access: "owner_only" },
+        rest: { method: "GET", path: "/grants/preview" },
+        mcp: {
+          tool: "grants_preview",
+          title: "Preview Agent Grant",
+          description:
+            "Preview the counts and source-text access for the selected Projects and operations.",
+          readOnly: true,
+        },
+        scope: "space:read",
+        lapsedAccess: "allow",
+        inputSchema: AgentGrantPreviewInputSchema,
+      })
+      .input(AgentGrantPreviewInputSchema)
+      .query(async ({ ctx, input }) =>
+        previewAgentGrant(ctx.spaceDb, ctx.principal, input),
+      ),
+
+    create: scopedProcedure("space:write")
+      .meta({
+        agentPolicy: { access: "owner_only" },
+        rest: { method: "POST", path: "/grants" },
+        mcp: {
+          tool: "grants_create",
+          title: "Create Agent Grant",
+          description:
+            "Bind selected Projects and operations to a personal access token.",
+          readOnly: false,
+        },
+        scope: "space:write",
+        lapsedAccess: "block",
+        inputSchema: AgentGrantCreateInputSchema,
+      })
+      .input(AgentGrantCreateInputSchema)
+      .mutation(async ({ ctx, input }) =>
+        createAgentGrant(ctx.spaceDb, ctx.principal, input),
+      ),
+
+    update: scopedProcedure("space:write")
+      .meta({
+        agentPolicy: { access: "owner_only" },
+        rest: { method: "PATCH", path: "/grants" },
+        mcp: {
+          tool: "grants_update",
+          title: "Update Agent Grant",
+          description: "Update the label or expiry of an Agent Grant.",
+          readOnly: false,
+        },
+        scope: "space:write",
+        lapsedAccess: "block",
+        inputSchema: AgentGrantUpdateInputSchema,
+      })
+      .input(AgentGrantUpdateInputSchema)
+      .mutation(async ({ ctx, input }) =>
+        updateAgentGrant(ctx.spaceDb, ctx.principal, input),
+      ),
+
+    revoke: scopedProcedure("space:write")
+      .meta({
+        agentPolicy: { access: "owner_only" },
+        rest: { method: "POST", path: "/grants/revoke" },
+        mcp: {
+          tool: "grants_revoke",
+          title: "Revoke Agent Grant",
+          description: "Revoke an Agent Grant immediately.",
+          readOnly: false,
+        },
+        scope: "space:write",
+        lapsedAccess: "allow",
+        inputSchema: AgentGrantIdInputSchema,
+      })
+      .input(AgentGrantIdInputSchema)
+      .mutation(async ({ ctx, input }) =>
+        revokeAgentGrant(ctx.spaceDb, ctx.principal, input.id),
+      ),
+
+    events: scopedProcedure("space:read")
+      .meta({
+        agentPolicy: { access: "owner_only" },
+        rest: { method: "GET", path: "/grants/events" },
+        mcp: {
+          tool: "grants_events",
+          title: "List Agent Grant events",
+          description:
+            "List the recent call and write audit events for an Agent Grant.",
+          readOnly: true,
+        },
+        scope: "space:read",
+        lapsedAccess: "allow",
+        inputSchema: AgentGrantEventsInputSchema,
+      })
+      .input(AgentGrantEventsInputSchema)
+      .query(async ({ ctx, input }) => ({
+        events: await listAgentGrantEvents(ctx.spaceDb, ctx.principal, input),
+      })),
+
+    inspectOAuthClient: scopedProcedure("space:read")
+      .meta({
+        agentPolicy: { access: "owner_only" },
+        rest: { method: "GET", path: "/grants/oauth-client" },
+        mcp: {
+          tool: "grants_inspect_oauth_client",
+          title: "Inspect OAuth client",
+          description:
+            "Verify the OAuth client and its registered callback before consent.",
+          readOnly: true,
+        },
+        scope: "space:read",
+        lapsedAccess: "allow",
+        inputSchema: InspectOAuthClientInputSchema,
+      })
+      .input(InspectOAuthClientInputSchema)
+      .query(async ({ ctx, input }) =>
+        inspectOAuthClient(ctx.spaceDb, ctx.principal, input),
+      ),
+
+    authorizeOAuthClient: scopedProcedure("space:write")
+      .meta({
+        agentPolicy: { access: "owner_only" },
+        rest: { method: "POST", path: "/grants/oauth-client/authorize" },
+        mcp: {
+          tool: "grants_authorize_oauth_client",
+          title: "Authorize OAuth client",
+          description:
+            "Create an Agent Grant and issue an OAuth authorization code.",
+          readOnly: false,
+        },
+        scope: "space:write",
+        lapsedAccess: "block",
+        inputSchema: AuthorizeOAuthClientInputSchema,
+      })
+      .input(AuthorizeOAuthClientInputSchema)
+      .mutation(async ({ ctx, input }) =>
+        authorizeOAuthClient(
+          ctx.spaceDb,
+          ctx.principal,
+          input,
+          ctx.oauthResource ?? "http://localhost:3602/mcp",
+          ctx.nowMs,
+        ),
+      ),
+  }),
+
   billing: createTRPCRouter({
     status: scopedProcedure("space:read")
       .meta({
+        agentPolicy: { access: "owner_only" },
         rest: { method: "GET", path: "/billing/status" },
         mcp: {
           tool: "billing_status",
@@ -1343,7 +1538,7 @@ export const appRouter = createTRPCRouter({
       .query(async ({ ctx }) => {
         const status = await withSpaceTransaction(
           ctx.spaceDb,
-          { userId: ctx.principal.userId, role: "authenticated" },
+          sessionClaimsForPrincipal(ctx.principal),
           (tx) =>
             getSpaceBillingStatus(
               tx,
@@ -1362,6 +1557,7 @@ export const appRouter = createTRPCRouter({
 
     createCheckoutSession: scopedProcedure("space:write")
       .meta({
+        agentPolicy: { access: "owner_only" },
         rest: { method: "POST", path: "/billing/checkout" },
         mcp: {
           tool: "billing_create_checkout_session",
@@ -1379,7 +1575,7 @@ export const appRouter = createTRPCRouter({
         requireInteractiveSession(ctx.principal.kind);
         const outcome = await createCheckoutSession(
           ctx.spaceDb,
-          { userId: ctx.principal.userId, spaceId: ctx.principal.spaceId },
+          ctx.principal,
           input,
           ctx.billingDeps,
         );
@@ -1420,6 +1616,7 @@ export const appRouter = createTRPCRouter({
 
     createPortalSession: scopedProcedure("space:write")
       .meta({
+        agentPolicy: { access: "owner_only" },
         rest: { method: "POST", path: "/billing/portal" },
         mcp: {
           tool: "billing_create_portal_session",
@@ -1437,7 +1634,7 @@ export const appRouter = createTRPCRouter({
         requireInteractiveSession(ctx.principal.kind);
         const outcome = await createPortalSession(
           ctx.spaceDb,
-          { userId: ctx.principal.userId, spaceId: ctx.principal.spaceId },
+          ctx.principal,
           input,
           ctx.billingDeps,
         );
@@ -1480,6 +1677,7 @@ export const appRouter = createTRPCRouter({
   metrics: createTRPCRouter({
     weeklyLoop: scopedProcedure("space:read")
       .meta({
+        agentPolicy: { access: "owner_only" },
         rest: { method: "GET", path: "/metrics/weekly-loop" },
         mcp: {
           tool: "metrics_weekly_loop",
@@ -1496,7 +1694,7 @@ export const appRouter = createTRPCRouter({
       .query(async ({ ctx, input }) => {
         const metrics = await withSpaceTransaction(
           ctx.spaceDb,
-          { userId: ctx.principal.userId, role: "authenticated" },
+          sessionClaimsForPrincipal(ctx.principal),
           (tx) =>
             getWeeklyLoopMetrics(
               tx,
@@ -1518,6 +1716,11 @@ export const appRouter = createTRPCRouter({
   documents: createTRPCRouter({
     list: scopedProcedure("documents:read")
       .meta({
+        agentPolicy: {
+          access: "granted",
+          operation: "documents:read",
+          projectTarget: "rls",
+        },
         rest: { method: "GET", path: "/documents" },
         mcp: {
           tool: "documents_list",
@@ -1534,45 +1737,43 @@ export const appRouter = createTRPCRouter({
       .query(async ({ ctx, input }) => {
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const result = await runDomainEffect(
-          withSpaceTxEffect(
-            { userId: ctx.principal.userId, role: "authenticated" },
-            (tx) =>
-              Effect.promise(() => {
-                const conditions = [
-                  eq(documents.spaceId, ctx.principal.spaceId),
-                  isNull(documents.deletedAt),
-                ];
-                if (input.readingStatus !== undefined) {
-                  conditions.push(
-                    eq(documents.readingStatus, input.readingStatus),
-                  );
-                }
-                if (input.brainStatus !== undefined) {
-                  conditions.push(eq(documents.brainStatus, input.brainStatus));
-                }
-                return tx
-                  .select({
-                    id: documents.id,
-                    spaceId: documents.spaceId,
-                    kind: documents.kind,
-                    title: documents.title,
-                    author: documents.author,
-                    canonicalUrl: documents.canonicalUrl,
-                    readingStatus: documents.readingStatus,
-                    brainStatus: documents.brainStatus,
-                    fetchStatus: documents.fetchStatus,
-                    fetchError: documents.fetchError,
-                    fetchAttempts: documents.fetchAttempts,
-                    readingProgress: documents.readingProgress,
-                    syncSeq: documents.syncSeq,
-                    createdAt: documents.createdAt,
-                    updatedAt: documents.updatedAt,
-                  })
-                  .from(documents)
-                  .where(and(...conditions))
-                  .orderBy(desc(documents.updatedAt))
-                  .limit(input.limit);
-              }),
+          withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
+            Effect.promise(() => {
+              const conditions = [
+                eq(documents.spaceId, ctx.principal.spaceId),
+                isNull(documents.deletedAt),
+              ];
+              if (input.readingStatus !== undefined) {
+                conditions.push(
+                  eq(documents.readingStatus, input.readingStatus),
+                );
+              }
+              if (input.brainStatus !== undefined) {
+                conditions.push(eq(documents.brainStatus, input.brainStatus));
+              }
+              return tx
+                .select({
+                  id: documents.id,
+                  spaceId: documents.spaceId,
+                  kind: documents.kind,
+                  title: documents.title,
+                  author: documents.author,
+                  canonicalUrl: documents.canonicalUrl,
+                  readingStatus: documents.readingStatus,
+                  brainStatus: documents.brainStatus,
+                  fetchStatus: documents.fetchStatus,
+                  fetchError: documents.fetchError,
+                  fetchAttempts: documents.fetchAttempts,
+                  readingProgress: documents.readingProgress,
+                  syncSeq: documents.syncSeq,
+                  createdAt: documents.createdAt,
+                  updatedAt: documents.updatedAt,
+                })
+                .from(documents)
+                .where(and(...conditions))
+                .orderBy(desc(documents.updatedAt))
+                .limit(input.limit);
+            }),
           ),
           layer,
         );
@@ -1593,6 +1794,11 @@ export const appRouter = createTRPCRouter({
 
     get: scopedProcedure("documents:read")
       .meta({
+        agentPolicy: {
+          access: "granted",
+          operation: "documents:read",
+          projectTarget: "rls",
+        },
         rest: { method: "GET", path: "/documents/detail" },
         mcp: {
           tool: "documents_get",
@@ -1609,179 +1815,176 @@ export const appRouter = createTRPCRouter({
       .query(async ({ ctx, input }) => {
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const result = await runDomainEffect(
-          withSpaceTxEffect(
-            { userId: ctx.principal.userId, role: "authenticated" },
-            (tx) =>
-              Effect.promise(async () => {
-                const docRows = await tx
-                  .select()
-                  .from(documents)
-                  .where(
-                    and(
-                      eq(documents.spaceId, ctx.principal.spaceId),
-                      eq(documents.id, input.documentId),
-                      isNull(documents.deletedAt),
-                    ),
-                  )
-                  .limit(1);
-                const doc = docRows[0];
-                if (doc === undefined) return null;
+          withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
+            Effect.promise(async () => {
+              const docRows = await tx
+                .select()
+                .from(documents)
+                .where(
+                  and(
+                    eq(documents.spaceId, ctx.principal.spaceId),
+                    eq(documents.id, input.documentId),
+                    isNull(documents.deletedAt),
+                  ),
+                )
+                .limit(1);
+              const doc = docRows[0];
+              if (doc === undefined) return null;
 
-                const snapRows = await tx
+              const snapRows = await tx
+                .select({
+                  id: documentSnapshots.id,
+                  markdownContent: documentSnapshots.markdownContent,
+                  sanitizedHtml: documentSnapshots.sanitizedHtml,
+                  contentHash: documentSnapshots.contentHash,
+                  extractedWith: documentSnapshots.extractedWith,
+                  syncSeq: documentSnapshots.syncSeq,
+                  syncXid: documentSnapshots.syncXid,
+                  capturedAt: documentSnapshots.capturedAt,
+                })
+                .from(documentSnapshots)
+                .where(
+                  and(
+                    eq(documentSnapshots.spaceId, ctx.principal.spaceId),
+                    eq(documentSnapshots.documentId, doc.id),
+                    isNull(documentSnapshots.deletedAt),
+                  ),
+                )
+                .orderBy(desc(documentSnapshots.capturedAt))
+                .limit(1);
+
+              const hlRows = await tx
+                .select({
+                  id: highlights.id,
+                  text: highlights.text,
+                  note: highlights.note,
+                  color: highlights.color,
+                  locationStart: highlights.locationStart,
+                  anchor: highlights.anchor,
+                  isFavorite: highlights.isFavorite,
+                  createdAt: highlights.createdAt,
+                })
+                .from(highlights)
+                .where(
+                  and(
+                    eq(highlights.spaceId, ctx.principal.spaceId),
+                    eq(highlights.documentId, doc.id),
+                    isNull(highlights.deletedAt),
+                  ),
+                )
+                .orderBy(desc(highlights.createdAt));
+
+              const canReadProjects = principalHasScope(
+                ctx.principal,
+                "projects:read",
+              );
+              let assignedProjects:
+                | {
+                    readonly id: string;
+                    readonly name: string;
+                    readonly status: "active" | "archived";
+                  }[]
+                | undefined;
+              if (canReadProjects) {
+                const projectRows = await tx
                   .select({
-                    id: documentSnapshots.id,
-                    markdownContent: documentSnapshots.markdownContent,
-                    sanitizedHtml: documentSnapshots.sanitizedHtml,
-                    contentHash: documentSnapshots.contentHash,
-                    extractedWith: documentSnapshots.extractedWith,
-                    syncSeq: documentSnapshots.syncSeq,
-                    syncXid: documentSnapshots.syncXid,
-                    capturedAt: documentSnapshots.capturedAt,
+                    id: projects.id,
+                    name: projects.name,
+                    status: projects.status,
                   })
-                  .from(documentSnapshots)
-                  .where(
+                  .from(projectItems)
+                  .innerJoin(
+                    projects,
                     and(
-                      eq(documentSnapshots.spaceId, ctx.principal.spaceId),
-                      eq(documentSnapshots.documentId, doc.id),
-                      isNull(documentSnapshots.deletedAt),
+                      eq(projects.id, projectItems.projectId),
+                      eq(projects.spaceId, projectItems.spaceId),
+                      isNull(projects.deletedAt),
                     ),
                   )
-                  .orderBy(desc(documentSnapshots.capturedAt))
-                  .limit(1);
-
-                const hlRows = await tx
-                  .select({
-                    id: highlights.id,
-                    text: highlights.text,
-                    note: highlights.note,
-                    color: highlights.color,
-                    locationStart: highlights.locationStart,
-                    anchor: highlights.anchor,
-                    isFavorite: highlights.isFavorite,
-                    createdAt: highlights.createdAt,
-                  })
-                  .from(highlights)
                   .where(
                     and(
-                      eq(highlights.spaceId, ctx.principal.spaceId),
-                      eq(highlights.documentId, doc.id),
-                      isNull(highlights.deletedAt),
+                      eq(projectItems.spaceId, ctx.principal.spaceId),
+                      eq(projectItems.documentId, doc.id),
+                      isNull(projectItems.deletedAt),
                     ),
                   )
-                  .orderBy(desc(highlights.createdAt));
+                  .orderBy(desc(projects.updatedAt));
 
-                const canReadProjects = principalHasScope(
-                  ctx.principal,
-                  "projects:read",
-                );
-                let assignedProjects:
-                  | {
-                      readonly id: string;
-                      readonly name: string;
-                      readonly status: "active" | "archived";
-                    }[]
-                  | undefined;
-                if (canReadProjects) {
-                  const projectRows = await tx
-                    .select({
-                      id: projects.id,
-                      name: projects.name,
-                      status: projects.status,
-                    })
-                    .from(projectItems)
-                    .innerJoin(
-                      projects,
-                      and(
-                        eq(projects.id, projectItems.projectId),
-                        eq(projects.spaceId, projectItems.spaceId),
-                        isNull(projects.deletedAt),
-                      ),
-                    )
-                    .where(
-                      and(
-                        eq(projectItems.spaceId, ctx.principal.spaceId),
-                        eq(projectItems.documentId, doc.id),
-                        isNull(projectItems.deletedAt),
-                      ),
-                    )
-                    .orderBy(desc(projects.updatedAt));
-
-                  const assignedProjectsById = new Map<
-                    string,
-                    {
-                      readonly id: string;
-                      readonly name: string;
-                      readonly status: "active" | "archived";
-                    }
-                  >();
-                  for (const row of projectRows) {
-                    if (!assignedProjectsById.has(row.id)) {
-                      assignedProjectsById.set(row.id, {
-                        id: row.id,
-                        name: row.name,
-                        status:
-                          row.status === "archived" ? "archived" : "active",
-                      });
-                    }
+                const assignedProjectsById = new Map<
+                  string,
+                  {
+                    readonly id: string;
+                    readonly name: string;
+                    readonly status: "active" | "archived";
                   }
-                  assignedProjects = Array.from(assignedProjectsById.values());
+                >();
+                for (const row of projectRows) {
+                  if (!assignedProjectsById.has(row.id)) {
+                    assignedProjectsById.set(row.id, {
+                      id: row.id,
+                      name: row.name,
+                      status: row.status === "archived" ? "archived" : "active",
+                    });
+                  }
                 }
+                assignedProjects = Array.from(assignedProjectsById.values());
+              }
 
-                const latestSnap = snapRows[0] ?? null;
-                return {
-                  document: {
-                    id: doc.id,
-                    spaceId: doc.spaceId,
-                    kind: doc.kind,
-                    title: doc.title,
-                    author: doc.author,
-                    canonicalUrl: doc.canonicalUrl,
-                    readingStatus: doc.readingStatus,
-                    brainStatus: doc.brainStatus,
-                    fetchStatus: doc.fetchStatus,
-                    fetchError: doc.fetchError,
-                    fetchAttempts: doc.fetchAttempts,
-                    readingProgress: doc.readingProgress,
-                    aiSummary: doc.aiSummary,
-                    createdAt: doc.createdAt.toISOString(),
-                    updatedAt: doc.updatedAt.toISOString(),
-                  },
-                  snapshot:
-                    latestSnap === null
-                      ? null
-                      : {
-                          id: latestSnap.id,
-                          markdownContent: latestSnap.markdownContent,
-                          sanitizedHtml: latestSnap.sanitizedHtml,
-                          contentHash: latestSnap.contentHash,
-                          extractedWith: latestSnap.extractedWith,
-                          syncSeq: latestSnap.syncSeq,
-                          syncXid: latestSnap.syncXid,
-                          capturedAt: latestSnap.capturedAt.toISOString(),
-                        },
-                  highlights: hlRows.map((h) => {
-                    const parsedAnchor = HighlightAnchorSchema.safeParse(
-                      h.anchor,
-                    );
-                    return {
-                      id: h.id,
-                      text: h.text,
-                      note: h.note,
-                      color: h.color,
-                      locationStart: h.locationStart,
-                      anchor: parsedAnchor.success ? parsedAnchor.data : null,
-                      isFavorite: h.isFavorite,
-                      createdAt: h.createdAt.toISOString(),
-                    };
-                  }),
-                  ...(assignedProjects !== undefined
-                    ? {
-                        projectIds: assignedProjects.map((row) => row.id),
-                        projects: assignedProjects,
-                      }
-                    : {}),
-                };
-              }),
+              const latestSnap = snapRows[0] ?? null;
+              return {
+                document: {
+                  id: doc.id,
+                  spaceId: doc.spaceId,
+                  kind: doc.kind,
+                  title: doc.title,
+                  author: doc.author,
+                  canonicalUrl: doc.canonicalUrl,
+                  readingStatus: doc.readingStatus,
+                  brainStatus: doc.brainStatus,
+                  fetchStatus: doc.fetchStatus,
+                  fetchError: doc.fetchError,
+                  fetchAttempts: doc.fetchAttempts,
+                  readingProgress: doc.readingProgress,
+                  aiSummary: doc.aiSummary,
+                  createdAt: doc.createdAt.toISOString(),
+                  updatedAt: doc.updatedAt.toISOString(),
+                },
+                snapshot:
+                  latestSnap === null
+                    ? null
+                    : {
+                        id: latestSnap.id,
+                        markdownContent: latestSnap.markdownContent,
+                        sanitizedHtml: latestSnap.sanitizedHtml,
+                        contentHash: latestSnap.contentHash,
+                        extractedWith: latestSnap.extractedWith,
+                        syncSeq: latestSnap.syncSeq,
+                        syncXid: latestSnap.syncXid,
+                        capturedAt: latestSnap.capturedAt.toISOString(),
+                      },
+                highlights: hlRows.map((h) => {
+                  const parsedAnchor = HighlightAnchorSchema.safeParse(
+                    h.anchor,
+                  );
+                  return {
+                    id: h.id,
+                    text: h.text,
+                    note: h.note,
+                    color: h.color,
+                    locationStart: h.locationStart,
+                    anchor: parsedAnchor.success ? parsedAnchor.data : null,
+                    isFavorite: h.isFavorite,
+                    createdAt: h.createdAt.toISOString(),
+                  };
+                }),
+                ...(assignedProjects !== undefined
+                  ? {
+                      projectIds: assignedProjects.map((row) => row.id),
+                      projects: assignedProjects,
+                    }
+                  : {}),
+              };
+            }),
           ),
           layer,
         );
@@ -1802,6 +2005,7 @@ export const appRouter = createTRPCRouter({
 
     saveUrl: scopedProcedure("documents:write")
       .meta({
+        agentPolicy: { access: "owner_only" },
         rest: { method: "POST", path: "/documents/save-url" },
         mcp: {
           tool: "documents_save_url",
@@ -2268,6 +2472,7 @@ export const appRouter = createTRPCRouter({
 
     retryCache: scopedProcedure("documents:write")
       .meta({
+        agentPolicy: { access: "owner_only" },
         rest: { method: "POST", path: "/documents/retry-cache" },
         mcp: {
           tool: "documents_retry_cache",
@@ -2295,60 +2500,58 @@ export const appRouter = createTRPCRouter({
 
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const result = await runDomainEffect(
-          withSpaceTxEffect(
-            { userId: ctx.principal.userId, role: "authenticated" },
-            (tx) =>
-              Effect.promise<RetryOutcome>(async () => {
-                const updated = await resetFailedDocumentToPending(
-                  tx,
-                  ctx.principal.spaceId,
-                  input.documentId,
-                );
-                if (updated !== undefined) {
-                  const reclaimedCaptures =
-                    await reclaimFailedCapturesForDocumentInTx(
-                      tx,
-                      ctx.principal.spaceId,
-                      updated.id,
-                    );
-                  return {
-                    kind: "reset",
-                    document: updated,
-                    reclaimedCaptures,
-                  };
-                }
+          withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
+            Effect.promise<RetryOutcome>(async () => {
+              const updated = await resetFailedDocumentToPending(
+                tx,
+                ctx.principal.spaceId,
+                input.documentId,
+              );
+              if (updated !== undefined) {
+                const reclaimedCaptures =
+                  await reclaimFailedCapturesForDocumentInTx(
+                    tx,
+                    ctx.principal.spaceId,
+                    updated.id,
+                  );
+                return {
+                  kind: "reset",
+                  document: updated,
+                  reclaimedCaptures,
+                };
+              }
 
-                const rows = await tx
-                  .select({
-                    id: documents.id,
-                    canonicalUrl: documents.canonicalUrl,
-                    fetchStatus: documents.fetchStatus,
-                    fetchError: documents.fetchError,
-                  })
-                  .from(documents)
-                  .where(
-                    and(
-                      eq(documents.spaceId, ctx.principal.spaceId),
-                      eq(documents.id, input.documentId),
-                      isNull(documents.deletedAt),
-                    ),
-                  )
-                  .limit(1);
-                const doc = rows[0];
-                if (doc === undefined) {
-                  return { kind: "not_found" };
-                }
-                if (
-                  doc.canonicalUrl === null ||
-                  doc.canonicalUrl.trim().length === 0
-                ) {
-                  return { kind: "missing_url" };
-                }
-                if (doc.fetchError === "blocked_target") {
-                  return { kind: "blocked_target" };
-                }
-                return { kind: "not_failed" };
-              }),
+              const rows = await tx
+                .select({
+                  id: documents.id,
+                  canonicalUrl: documents.canonicalUrl,
+                  fetchStatus: documents.fetchStatus,
+                  fetchError: documents.fetchError,
+                })
+                .from(documents)
+                .where(
+                  and(
+                    eq(documents.spaceId, ctx.principal.spaceId),
+                    eq(documents.id, input.documentId),
+                    isNull(documents.deletedAt),
+                  ),
+                )
+                .limit(1);
+              const doc = rows[0];
+              if (doc === undefined) {
+                return { kind: "not_found" };
+              }
+              if (
+                doc.canonicalUrl === null ||
+                doc.canonicalUrl.trim().length === 0
+              ) {
+                return { kind: "missing_url" };
+              }
+              if (doc.fetchError === "blocked_target") {
+                return { kind: "blocked_target" };
+              }
+              return { kind: "not_failed" };
+            }),
           ),
           layer,
         );
@@ -2431,6 +2634,7 @@ export const appRouter = createTRPCRouter({
 
     triage: scopedProcedure("documents:write")
       .meta({
+        agentPolicy: { access: "owner_only" },
         rest: { method: "PATCH", path: "/documents/triage" },
         mcp: {
           tool: "documents_triage",
@@ -2456,39 +2660,37 @@ export const appRouter = createTRPCRouter({
         }
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const result = await runDomainEffect(
-          withSpaceTxEffect(
-            { userId: ctx.principal.userId, role: "authenticated" },
-            (tx) =>
-              Effect.promise(async () => {
-                const updates: {
-                  readingStatus?: string;
-                  brainStatus?: string;
-                } = {};
-                if (input.readingStatus !== undefined)
-                  updates.readingStatus = input.readingStatus;
-                if (input.brainStatus !== undefined)
-                  updates.brainStatus = input.brainStatus;
+          withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
+            Effect.promise(async () => {
+              const updates: {
+                readingStatus?: string;
+                brainStatus?: string;
+              } = {};
+              if (input.readingStatus !== undefined)
+                updates.readingStatus = input.readingStatus;
+              if (input.brainStatus !== undefined)
+                updates.brainStatus = input.brainStatus;
 
-                const updatedRows = await tx
-                  .update(documents)
-                  .set(updates)
-                  .where(
-                    and(
-                      eq(documents.spaceId, ctx.principal.spaceId),
-                      eq(documents.id, input.documentId),
-                      isNull(documents.deletedAt),
-                    ),
-                  )
-                  .returning({
-                    id: documents.id,
-                    readingStatus: documents.readingStatus,
-                    brainStatus: documents.brainStatus,
-                  });
-                const updated = updatedRows[0];
-                if (updated === undefined) return null;
+              const updatedRows = await tx
+                .update(documents)
+                .set(updates)
+                .where(
+                  and(
+                    eq(documents.spaceId, ctx.principal.spaceId),
+                    eq(documents.id, input.documentId),
+                    isNull(documents.deletedAt),
+                  ),
+                )
+                .returning({
+                  id: documents.id,
+                  readingStatus: documents.readingStatus,
+                  brainStatus: documents.brainStatus,
+                });
+              const updated = updatedRows[0];
+              if (updated === undefined) return null;
 
-                return { document: updated, recallCardsEnrolled: 0 };
-              }),
+              return { document: updated, recallCardsEnrolled: 0 };
+            }),
           ),
           layer,
         );
@@ -2510,6 +2712,7 @@ export const appRouter = createTRPCRouter({
 
     updateProgress: scopedProcedure("documents:write")
       .meta({
+        agentPolicy: { access: "owner_only" },
         rest: { method: "PATCH", path: "/documents/progress" },
         mcp: {
           tool: "documents_update_progress",
@@ -2526,44 +2729,42 @@ export const appRouter = createTRPCRouter({
       .mutation(async ({ ctx, input }) => {
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const result = await runDomainEffect(
-          withSpaceTxEffect(
-            { userId: ctx.principal.userId, role: "authenticated" },
-            (tx) =>
-              Effect.promise(async () => {
-                const updatedRows = await tx
-                  .update(documents)
-                  .set({
-                    readingProgress: input.readingProgress,
-                    ...(input.readingProgress > 0
-                      ? { lastReadAt: new Date() }
-                      : {}),
-                  })
-                  .where(
-                    and(
-                      eq(documents.spaceId, ctx.principal.spaceId),
-                      eq(documents.id, input.documentId),
-                      isNull(documents.deletedAt),
-                    ),
-                  )
-                  .returning({
-                    id: documents.id,
-                    readingProgress: documents.readingProgress,
-                    syncSeq: documents.syncSeq,
-                    syncXid: documents.syncXid,
-                    updatedAt: documents.updatedAt,
-                  });
-                const updated = updatedRows[0];
-                if (updated === undefined) return null;
-                return {
-                  document: {
-                    id: updated.id,
-                    readingProgress: updated.readingProgress,
-                    syncSeq: updated.syncSeq,
-                    syncXid: updated.syncXid,
-                    updatedAt: updated.updatedAt.toISOString(),
-                  },
-                };
-              }),
+          withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
+            Effect.promise(async () => {
+              const updatedRows = await tx
+                .update(documents)
+                .set({
+                  readingProgress: input.readingProgress,
+                  ...(input.readingProgress > 0
+                    ? { lastReadAt: new Date() }
+                    : {}),
+                })
+                .where(
+                  and(
+                    eq(documents.spaceId, ctx.principal.spaceId),
+                    eq(documents.id, input.documentId),
+                    isNull(documents.deletedAt),
+                  ),
+                )
+                .returning({
+                  id: documents.id,
+                  readingProgress: documents.readingProgress,
+                  syncSeq: documents.syncSeq,
+                  syncXid: documents.syncXid,
+                  updatedAt: documents.updatedAt,
+                });
+              const updated = updatedRows[0];
+              if (updated === undefined) return null;
+              return {
+                document: {
+                  id: updated.id,
+                  readingProgress: updated.readingProgress,
+                  syncSeq: updated.syncSeq,
+                  syncXid: updated.syncXid,
+                  updatedAt: updated.updatedAt.toISOString(),
+                },
+              };
+            }),
           ),
           layer,
         );
@@ -2584,6 +2785,7 @@ export const appRouter = createTRPCRouter({
 
     delete: scopedProcedure("documents:write")
       .meta({
+        agentPolicy: { access: "owner_only" },
         rest: { method: "DELETE", path: "/documents" },
         mcp: {
           tool: "documents_delete",
@@ -2600,16 +2802,14 @@ export const appRouter = createTRPCRouter({
       .mutation(async ({ ctx, input }) => {
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const result = await runDomainEffect(
-          withSpaceTxEffect(
-            { userId: ctx.principal.userId, role: "authenticated" },
-            (tx) =>
-              Effect.promise(() =>
-                deleteDocumentConvertingHighlights(
-                  tx,
-                  ctx.principal.spaceId,
-                  input.documentId,
-                ),
+          withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
+            Effect.promise(() =>
+              deleteDocumentConvertingHighlights(
+                tx,
+                ctx.principal.spaceId,
+                input.documentId,
               ),
+            ),
           ),
           layer,
         );
@@ -2632,6 +2832,7 @@ export const appRouter = createTRPCRouter({
   ingestion: createTRPCRouter({
     importReadwise: scopedProcedure("documents:write")
       .meta({
+        agentPolicy: { access: "owner_only" },
         rest: { method: "POST", path: "/ingestion/readwise" },
         mcp: {
           tool: "ingestion_import_readwise",
@@ -2724,6 +2925,7 @@ export const appRouter = createTRPCRouter({
 
     importKindleClippings: scopedProcedure("documents:write")
       .meta({
+        agentPolicy: { access: "owner_only" },
         rest: { method: "POST", path: "/ingestion/kindle-clippings" },
         mcp: {
           tool: "ingestion_import_kindle_clippings",
@@ -2783,6 +2985,7 @@ export const appRouter = createTRPCRouter({
 
     importKindleCloudHtml: scopedProcedure("documents:write")
       .meta({
+        agentPolicy: { access: "owner_only" },
         rest: { method: "POST", path: "/ingestion/kindle-cloud" },
         mcp: {
           tool: "ingestion_import_kindle_cloud",
@@ -2870,6 +3073,7 @@ export const appRouter = createTRPCRouter({
 
     importAppleBooks: scopedProcedure("documents:write")
       .meta({
+        agentPolicy: { access: "owner_only" },
         rest: { method: "POST", path: "/ingestion/apple-books" },
         mcp: {
           tool: "ingestion_import_apple_books",
@@ -2949,6 +3153,7 @@ export const appRouter = createTRPCRouter({
 
     importKobo: scopedProcedure("documents:write")
       .meta({
+        agentPolicy: { access: "owner_only" },
         rest: { method: "POST", path: "/ingestion/kobo" },
         mcp: {
           tool: "ingestion_import_kobo",
@@ -3024,6 +3229,7 @@ export const appRouter = createTRPCRouter({
 
     importNewsletter: scopedProcedure("documents:write")
       .meta({
+        agentPolicy: { access: "owner_only" },
         rest: { method: "POST", path: "/ingestion/newsletter" },
         mcp: {
           tool: "ingestion_import_newsletter",
@@ -3149,6 +3355,7 @@ export const appRouter = createTRPCRouter({
   highlights: createTRPCRouter({
     create: scopedProcedure("highlights:write")
       .meta({
+        agentPolicy: { access: "owner_only" },
         rest: { method: "POST", path: "/highlights" },
         mcp: {
           tool: "highlights_create",
@@ -3308,6 +3515,7 @@ export const appRouter = createTRPCRouter({
 
     createStandalone: scopedProcedure("highlights:write")
       .meta({
+        agentPolicy: { access: "owner_only" },
         rest: { method: "POST", path: "/highlights/standalone" },
         mcp: {
           tool: "highlights_create_standalone",
@@ -3447,6 +3655,7 @@ export const appRouter = createTRPCRouter({
 
     updateStandalone: scopedProcedure("highlights:write")
       .meta({
+        agentPolicy: { access: "owner_only" },
         rest: { method: "PATCH", path: "/highlights/standalone" },
         mcp: {
           tool: "highlights_update_standalone",
@@ -3463,12 +3672,10 @@ export const appRouter = createTRPCRouter({
       .mutation(async ({ ctx, input }) => {
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const result = await runDomainEffect(
-          withSpaceTxEffect(
-            { userId: ctx.principal.userId, role: "authenticated" },
-            (tx) =>
-              Effect.promise(() =>
-                updateStandaloneHighlight(tx, ctx.principal.spaceId, input),
-              ),
+          withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
+            Effect.promise(() =>
+              updateStandaloneHighlight(tx, ctx.principal.spaceId, input),
+            ),
           ),
           layer,
         );
@@ -3483,6 +3690,11 @@ export const appRouter = createTRPCRouter({
 
     update: scopedProcedure("highlights:write")
       .meta({
+        agentPolicy: {
+          access: "granted",
+          operation: "highlights:write",
+          projectTarget: "rls",
+        },
         rest: { method: "PATCH", path: "/highlights" },
         mcp: {
           tool: "highlights_update",
@@ -3499,12 +3711,12 @@ export const appRouter = createTRPCRouter({
       .mutation(async ({ ctx, input }) => {
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const result = await runDomainEffect(
-          withSpaceTxEffect(
-            { userId: ctx.principal.userId, role: "authenticated" },
-            (tx) =>
-              Effect.promise(() =>
-                updateHighlightById(tx, ctx.principal.spaceId, input),
-              ),
+          withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
+            Effect.promise(() =>
+              ctx.principal.grantId === undefined
+                ? updateHighlightById(tx, ctx.principal.spaceId, input)
+                : updateAgentHighlight(tx, ctx.principal.spaceId, input),
+            ),
           ),
           layer,
         );
@@ -3519,6 +3731,7 @@ export const appRouter = createTRPCRouter({
 
     delete: scopedProcedure("highlights:write")
       .meta({
+        agentPolicy: { access: "owner_only" },
         rest: { method: "DELETE", path: "/highlights" },
         mcp: {
           tool: "highlights_delete",
@@ -3535,12 +3748,10 @@ export const appRouter = createTRPCRouter({
       .mutation(async ({ ctx, input }) => {
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const result = await runDomainEffect(
-          withSpaceTxEffect(
-            { userId: ctx.principal.userId, role: "authenticated" },
-            (tx) =>
-              Effect.promise(() =>
-                deleteHighlightById(tx, ctx.principal.spaceId, input.id),
-              ),
+          withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
+            Effect.promise(() =>
+              deleteHighlightById(tx, ctx.principal.spaceId, input.id),
+            ),
           ),
           layer,
         );
@@ -3561,6 +3772,11 @@ export const appRouter = createTRPCRouter({
 
     list: scopedProcedure("highlights:read")
       .meta({
+        agentPolicy: {
+          access: "granted",
+          operation: "highlights:read",
+          projectTarget: "rls",
+        },
         rest: { method: "GET", path: "/highlights" },
         mcp: {
           tool: "highlights_list",
@@ -3577,51 +3793,49 @@ export const appRouter = createTRPCRouter({
       .query(async ({ ctx, input }) => {
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const result = await runDomainEffect(
-          withSpaceTxEffect(
-            { userId: ctx.principal.userId, role: "authenticated" },
-            (tx) =>
-              Effect.promise(() => {
-                const conditions = [
-                  eq(highlights.spaceId, ctx.principal.spaceId),
-                  isNull(highlights.deletedAt),
-                ];
-                if (input.highlightId !== undefined) {
-                  conditions.push(eq(highlights.id, input.highlightId));
-                }
-                if (input.documentId !== undefined) {
-                  conditions.push(eq(highlights.documentId, input.documentId));
-                }
-                if (input.origin === "standalone") {
-                  conditions.push(isNull(highlights.documentId));
-                } else if (input.origin === "document") {
-                  conditions.push(isNotNull(highlights.documentId));
-                }
-                if (input.provenance !== undefined) {
-                  conditions.push(eq(highlights.provenance, input.provenance));
-                }
-                return tx
-                  .select({
-                    id: highlights.id,
-                    documentId: highlights.documentId,
-                    text: highlights.text,
-                    note: highlights.note,
-                    color: highlights.color,
-                    locationStart: highlights.locationStart,
-                    provenance: highlights.provenance,
-                    attributedTo: highlights.attributedTo,
-                    attributedWork: highlights.attributedWork,
-                    attributedUrl: highlights.attributedUrl,
-                    attributedLocator: highlights.attributedLocator,
-                    convertedFromDocumentId: highlights.convertedFromDocumentId,
-                    anchor: highlights.anchor,
-                    isFavorite: highlights.isFavorite,
-                    createdAt: highlights.createdAt,
-                  })
-                  .from(highlights)
-                  .where(and(...conditions))
-                  .orderBy(desc(highlights.createdAt))
-                  .limit(input.limit);
-              }),
+          withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
+            Effect.promise(() => {
+              const conditions = [
+                eq(highlights.spaceId, ctx.principal.spaceId),
+                isNull(highlights.deletedAt),
+              ];
+              if (input.highlightId !== undefined) {
+                conditions.push(eq(highlights.id, input.highlightId));
+              }
+              if (input.documentId !== undefined) {
+                conditions.push(eq(highlights.documentId, input.documentId));
+              }
+              if (input.origin === "standalone") {
+                conditions.push(isNull(highlights.documentId));
+              } else if (input.origin === "document") {
+                conditions.push(isNotNull(highlights.documentId));
+              }
+              if (input.provenance !== undefined) {
+                conditions.push(eq(highlights.provenance, input.provenance));
+              }
+              return tx
+                .select({
+                  id: highlights.id,
+                  documentId: highlights.documentId,
+                  text: highlights.text,
+                  note: highlights.note,
+                  color: highlights.color,
+                  locationStart: highlights.locationStart,
+                  provenance: highlights.provenance,
+                  attributedTo: highlights.attributedTo,
+                  attributedWork: highlights.attributedWork,
+                  attributedUrl: highlights.attributedUrl,
+                  attributedLocator: highlights.attributedLocator,
+                  convertedFromDocumentId: highlights.convertedFromDocumentId,
+                  anchor: highlights.anchor,
+                  isFavorite: highlights.isFavorite,
+                  createdAt: highlights.createdAt,
+                })
+                .from(highlights)
+                .where(and(...conditions))
+                .orderBy(desc(highlights.createdAt))
+                .limit(input.limit);
+            }),
           ),
           layer,
         );
@@ -3664,6 +3878,7 @@ export const appRouter = createTRPCRouter({
   notes: createTRPCRouter({
     upsert: scopedProcedure("brain:write")
       .meta({
+        agentPolicy: { access: "owner_only" },
         rest: { method: "POST", path: "/notes" },
         mcp: {
           tool: "notes_upsert",
@@ -3822,6 +4037,11 @@ export const appRouter = createTRPCRouter({
 
     list: scopedProcedure("brain:read")
       .meta({
+        agentPolicy: {
+          access: "granted",
+          operation: "brain:read",
+          projectTarget: "rls",
+        },
         rest: { method: "GET", path: "/notes" },
         mcp: {
           tool: "notes_list",
@@ -3837,15 +4057,13 @@ export const appRouter = createTRPCRouter({
       .query(async ({ ctx, input }) => {
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const result = await runDomainEffect(
-          withSpaceTxEffect(
-            { userId: ctx.principal.userId, role: "authenticated" },
-            (tx) =>
-              Effect.promise(() =>
-                listNotes(tx, ctx.principal.spaceId, {
-                  query: input.query,
-                  limit: input.limit,
-                }),
-              ),
+          withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
+            Effect.promise(() =>
+              listNotes(tx, ctx.principal.spaceId, {
+                query: input.query,
+                limit: input.limit,
+              }),
+            ),
           ),
           layer,
         );
@@ -3860,6 +4078,11 @@ export const appRouter = createTRPCRouter({
 
     get: scopedProcedure("brain:read")
       .meta({
+        agentPolicy: {
+          access: "granted",
+          operation: "brain:read",
+          projectTarget: "rls",
+        },
         rest: { method: "GET", path: "/notes/detail" },
         mcp: {
           tool: "notes_get",
@@ -3876,12 +4099,10 @@ export const appRouter = createTRPCRouter({
       .query(async ({ ctx, input }) => {
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const result = await runDomainEffect(
-          withSpaceTxEffect(
-            { userId: ctx.principal.userId, role: "authenticated" },
-            (tx) =>
-              Effect.promise(() =>
-                getNoteById(tx, ctx.principal.spaceId, input.id),
-              ),
+          withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
+            Effect.promise(() =>
+              getNoteById(tx, ctx.principal.spaceId, input.id),
+            ),
           ),
           layer,
         );
@@ -3896,6 +4117,7 @@ export const appRouter = createTRPCRouter({
 
     create: scopedProcedure("brain:write")
       .meta({
+        agentPolicy: { access: "owner_only" },
         rest: { method: "POST", path: "/notes/create" },
         mcp: {
           tool: "notes_create",
@@ -3912,12 +4134,8 @@ export const appRouter = createTRPCRouter({
       .mutation(async ({ ctx, input }) => {
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const result = await runDomainEffect(
-          withSpaceTxEffect(
-            { userId: ctx.principal.userId, role: "authenticated" },
-            (tx) =>
-              Effect.promise(() =>
-                createNote(tx, ctx.principal.spaceId, input),
-              ),
+          withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
+            Effect.promise(() => createNote(tx, ctx.principal.spaceId, input)),
           ),
           layer,
         );
@@ -3932,6 +4150,11 @@ export const appRouter = createTRPCRouter({
 
     update: scopedProcedure("brain:write")
       .meta({
+        agentPolicy: {
+          access: "granted",
+          operation: "brain:write",
+          projectTarget: "rls",
+        },
         rest: { method: "PATCH", path: "/notes" },
         mcp: {
           tool: "notes_update",
@@ -3948,12 +4171,12 @@ export const appRouter = createTRPCRouter({
       .mutation(async ({ ctx, input }) => {
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const result = await runDomainEffect(
-          withSpaceTxEffect(
-            { userId: ctx.principal.userId, role: "authenticated" },
-            (tx) =>
-              Effect.promise(() =>
-                updateNoteById(tx, ctx.principal.spaceId, input),
-              ),
+          withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
+            Effect.promise(() =>
+              ctx.principal.grantId === undefined
+                ? updateNoteById(tx, ctx.principal.spaceId, input)
+                : updateAgentNote(tx, ctx.principal.spaceId, input),
+            ),
           ),
           layer,
         );
@@ -3968,6 +4191,7 @@ export const appRouter = createTRPCRouter({
 
     delete: scopedProcedure("brain:write")
       .meta({
+        agentPolicy: { access: "owner_only" },
         rest: { method: "DELETE", path: "/notes" },
         mcp: {
           tool: "notes_delete",
@@ -3984,12 +4208,10 @@ export const appRouter = createTRPCRouter({
       .mutation(async ({ ctx, input }) => {
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const result = await runDomainEffect(
-          withSpaceTxEffect(
-            { userId: ctx.principal.userId, role: "authenticated" },
-            (tx) =>
-              Effect.promise(() =>
-                deleteNoteById(tx, ctx.principal.spaceId, input.id),
-              ),
+          withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
+            Effect.promise(() =>
+              deleteNoteById(tx, ctx.principal.spaceId, input.id),
+            ),
           ),
           layer,
         );
@@ -4004,6 +4226,11 @@ export const appRouter = createTRPCRouter({
 
     backlinks: scopedProcedure("brain:read")
       .meta({
+        agentPolicy: {
+          access: "granted",
+          operation: "brain:read",
+          projectTarget: "rls",
+        },
         rest: { method: "GET", path: "/notes/backlinks" },
         mcp: {
           tool: "notes_backlinks",
@@ -4020,12 +4247,10 @@ export const appRouter = createTRPCRouter({
       .query(async ({ ctx, input }) => {
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const result = await runDomainEffect(
-          withSpaceTxEffect(
-            { userId: ctx.principal.userId, role: "authenticated" },
-            (tx) =>
-              Effect.promise(() =>
-                listNoteBacklinks(tx, ctx.principal.spaceId, input),
-              ),
+          withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
+            Effect.promise(() =>
+              listNoteBacklinks(tx, ctx.principal.spaceId, input),
+            ),
           ),
           layer,
         );
@@ -4042,6 +4267,11 @@ export const appRouter = createTRPCRouter({
   recall: createTRPCRouter({
     dailyGet: scopedProcedure("recall:read")
       .meta({
+        agentPolicy: {
+          access: "granted",
+          operation: "recall:read",
+          projectTarget: "rls",
+        },
         rest: { method: "GET", path: "/recall/daily" },
         mcp: {
           tool: "recall_daily_get",
@@ -4058,12 +4288,10 @@ export const appRouter = createTRPCRouter({
       .query(async ({ ctx, input }) => {
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const result = await runDomainEffect(
-          withSpaceTxEffect(
-            { userId: ctx.principal.userId, role: "authenticated" },
-            (tx) =>
-              Effect.promise(() =>
-                getDailyRecallQueue(tx, ctx.principal.spaceId, input.limit),
-              ),
+          withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
+            Effect.promise(() =>
+              getDailyRecallQueue(tx, ctx.principal.spaceId, input.limit),
+            ),
           ),
           layer,
         );
@@ -4078,6 +4306,7 @@ export const appRouter = createTRPCRouter({
 
     createCard: scopedProcedure("recall:write")
       .meta({
+        agentPolicy: { access: "owner_only" },
         rest: { method: "POST", path: "/recall/cards" },
         mcp: {
           tool: "recall_create_card",
@@ -4094,12 +4323,10 @@ export const appRouter = createTRPCRouter({
       .mutation(async ({ ctx, input }) => {
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const result = await runDomainEffect(
-          withSpaceTxEffect(
-            { userId: ctx.principal.userId, role: "authenticated" },
-            (tx) =>
-              Effect.promise(() =>
-                createRecallCard(tx, ctx.principal.spaceId, input),
-              ),
+          withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
+            Effect.promise(() =>
+              createRecallCard(tx, ctx.principal.spaceId, input),
+            ),
           ),
           layer,
         );
@@ -4114,6 +4341,7 @@ export const appRouter = createTRPCRouter({
 
     submitReview: scopedProcedure("recall:write")
       .meta({
+        agentPolicy: { access: "owner_only" },
         rest: { method: "POST", path: "/recall/review" },
         mcp: {
           tool: "recall_submit_review",
@@ -4130,12 +4358,10 @@ export const appRouter = createTRPCRouter({
       .mutation(async ({ ctx, input }) => {
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const result = await runDomainEffect(
-          withSpaceTxEffect(
-            { userId: ctx.principal.userId, role: "authenticated" },
-            (tx) =>
-              Effect.promise(() =>
-                submitRecallReview(tx, ctx.principal.spaceId, input),
-              ),
+          withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
+            Effect.promise(() =>
+              submitRecallReview(tx, ctx.principal.spaceId, input),
+            ),
           ),
           layer,
         );
@@ -4172,6 +4398,7 @@ export const appRouter = createTRPCRouter({
 
     upgradeToActiveCard: scopedProcedure("recall:write")
       .meta({
+        agentPolicy: { access: "owner_only" },
         rest: { method: "POST", path: "/recall/upgrade" },
         mcp: {
           tool: "recall_upgrade_to_active_card",
@@ -4188,12 +4415,10 @@ export const appRouter = createTRPCRouter({
       .mutation(async ({ ctx, input }) => {
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const result = await runDomainEffect(
-          withSpaceTxEffect(
-            { userId: ctx.principal.userId, role: "authenticated" },
-            (tx) =>
-              Effect.promise(() =>
-                upgradeHighlightToActiveCard(tx, ctx.principal.spaceId, input),
-              ),
+          withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
+            Effect.promise(() =>
+              upgradeHighlightToActiveCard(tx, ctx.principal.spaceId, input),
+            ),
           ),
           layer,
         );
@@ -4216,6 +4441,7 @@ export const appRouter = createTRPCRouter({
   learning: createTRPCRouter({
     setEnrolment: scopedProcedure("recall:write")
       .meta({
+        agentPolicy: { access: "owner_only" },
         rest: { method: "POST", path: "/learning/enrolment" },
         mcp: {
           tool: "learning_set_enrolment",
@@ -4232,12 +4458,10 @@ export const appRouter = createTRPCRouter({
       .mutation(async ({ ctx, input }) => {
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const result = await runDomainEffect(
-          withSpaceTxEffect(
-            { userId: ctx.principal.userId, role: "authenticated" },
-            (tx) =>
-              Effect.promise(() =>
-                setLearningEnrolment(tx, ctx.principal.spaceId, input),
-              ),
+          withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
+            Effect.promise(() =>
+              setLearningEnrolment(tx, ctx.principal.spaceId, input),
+            ),
           ),
           layer,
         );
@@ -4252,6 +4476,11 @@ export const appRouter = createTRPCRouter({
 
     listEnrolments: scopedProcedure("recall:read")
       .meta({
+        agentPolicy: {
+          access: "granted",
+          operation: "recall:read",
+          projectTarget: "rls",
+        },
         rest: { method: "GET", path: "/learning/enrolments" },
         mcp: {
           tool: "learning_list_enrolments",
@@ -4277,12 +4506,10 @@ export const appRouter = createTRPCRouter({
         }
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const result = await runDomainEffect(
-          withSpaceTxEffect(
-            { userId: ctx.principal.userId, role: "authenticated" },
-            (tx) =>
-              Effect.promise(() =>
-                listLearningEnrolments(tx, ctx.principal.spaceId, input),
-              ),
+          withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
+            Effect.promise(() =>
+              listLearningEnrolments(tx, ctx.principal.spaceId, input),
+            ),
           ),
           layer,
         );
@@ -4297,6 +4524,7 @@ export const appRouter = createTRPCRouter({
 
     bulkPauseProject: scopedProcedure("recall:write")
       .meta({
+        agentPolicy: { access: "owner_only" },
         rest: { method: "POST", path: "/learning/bulk-pause-project" },
         mcp: {
           tool: "learning_bulk_pause_project",
@@ -4319,12 +4547,10 @@ export const appRouter = createTRPCRouter({
         }
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const result = await runDomainEffect(
-          withSpaceTxEffect(
-            { userId: ctx.principal.userId, role: "authenticated" },
-            (tx) =>
-              Effect.promise(() =>
-                bulkPauseProjectLearning(tx, ctx.principal.spaceId, input),
-              ),
+          withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
+            Effect.promise(() =>
+              bulkPauseProjectLearning(tx, ctx.principal.spaceId, input),
+            ),
           ),
           layer,
         );
@@ -4341,6 +4567,11 @@ export const appRouter = createTRPCRouter({
   review: createTRPCRouter({
     daily: scopedProcedure("recall:read")
       .meta({
+        agentPolicy: {
+          access: "granted",
+          operation: "recall:read",
+          projectTarget: "rls",
+        },
         rest: { method: "GET", path: "/review/daily" },
         mcp: {
           tool: "review_daily",
@@ -4372,12 +4603,10 @@ export const appRouter = createTRPCRouter({
         }
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const result = await runDomainEffect(
-          withSpaceTxEffect(
-            { userId: ctx.principal.userId, role: "authenticated" },
-            (tx) =>
-              Effect.promise(() =>
-                getDailyReviewPlan(tx, ctx.principal.spaceId, input),
-              ),
+          withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
+            Effect.promise(() =>
+              getDailyReviewPlan(tx, ctx.principal.spaceId, input),
+            ),
           ),
           layer,
         );
@@ -4392,6 +4621,7 @@ export const appRouter = createTRPCRouter({
 
     recordEvents: scopedProcedure("recall:write")
       .meta({
+        agentPolicy: { access: "owner_only" },
         rest: { method: "POST", path: "/review/events" },
         mcp: {
           tool: "review_record_events",
@@ -4408,12 +4638,10 @@ export const appRouter = createTRPCRouter({
       .mutation(async ({ ctx, input }) => {
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const result = await runDomainEffect(
-          withSpaceTxEffect(
-            { userId: ctx.principal.userId, role: "authenticated" },
-            (tx) =>
-              Effect.promise(() =>
-                recordReviewEvents(tx, ctx.principal.spaceId, input),
-              ),
+          withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
+            Effect.promise(() =>
+              recordReviewEvents(tx, ctx.principal.spaceId, input),
+            ),
           ),
           layer,
         );
@@ -4430,6 +4658,11 @@ export const appRouter = createTRPCRouter({
   brain: createTRPCRouter({
     search: scopedProcedure("brain:read")
       .meta({
+        agentPolicy: {
+          access: "granted",
+          operation: "brain:read",
+          projectTarget: "rls",
+        },
         rest: { method: "GET", path: "/brain/search" },
         mcp: {
           tool: "brain_search",
@@ -4458,6 +4691,7 @@ export const appRouter = createTRPCRouter({
         const result = await runDomainEffect(
           hybridSearch({
             userId: ctx.principal.userId,
+            claims: sessionClaimsForPrincipal(ctx.principal),
             spaceId: ctx.principal.spaceId,
             query: input.query,
             queryEmbedding,
@@ -4480,6 +4714,11 @@ export const appRouter = createTRPCRouter({
 
     relatedHighlights: scopedProcedure("brain:read")
       .meta({
+        agentPolicy: {
+          access: "granted",
+          operation: "brain:read",
+          projectTarget: "rls",
+        },
         rest: { method: "GET", path: "/brain/related-highlights" },
         mcp: {
           tool: "brain_related_highlights",
@@ -4496,47 +4735,45 @@ export const appRouter = createTRPCRouter({
       .query(async ({ ctx, input }) => {
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const docContext = await runDomainEffect(
-          withSpaceTxEffect(
-            { userId: ctx.principal.userId, role: "authenticated" },
-            (tx) =>
-              Effect.promise(async () => {
-                const docRows = await tx
-                  .select({
-                    id: documents.id,
-                    title: documents.title,
-                  })
-                  .from(documents)
-                  .where(
-                    and(
-                      eq(documents.spaceId, ctx.principal.spaceId),
-                      eq(documents.id, input.documentId),
-                      isNull(documents.deletedAt),
-                    ),
-                  )
-                  .limit(1);
-                const doc = docRows[0];
-                if (doc === undefined) return null;
+          withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
+            Effect.promise(async () => {
+              const docRows = await tx
+                .select({
+                  id: documents.id,
+                  title: documents.title,
+                })
+                .from(documents)
+                .where(
+                  and(
+                    eq(documents.spaceId, ctx.principal.spaceId),
+                    eq(documents.id, input.documentId),
+                    isNull(documents.deletedAt),
+                  ),
+                )
+                .limit(1);
+              const doc = docRows[0];
+              if (doc === undefined) return null;
 
-                const snapRows = await tx
-                  .select({
-                    markdownContent: documentSnapshots.markdownContent,
-                  })
-                  .from(documentSnapshots)
-                  .where(
-                    and(
-                      eq(documentSnapshots.spaceId, ctx.principal.spaceId),
-                      eq(documentSnapshots.documentId, doc.id),
-                      isNull(documentSnapshots.deletedAt),
-                    ),
-                  )
-                  .orderBy(desc(documentSnapshots.capturedAt))
-                  .limit(1);
+              const snapRows = await tx
+                .select({
+                  markdownContent: documentSnapshots.markdownContent,
+                })
+                .from(documentSnapshots)
+                .where(
+                  and(
+                    eq(documentSnapshots.spaceId, ctx.principal.spaceId),
+                    eq(documentSnapshots.documentId, doc.id),
+                    isNull(documentSnapshots.deletedAt),
+                  ),
+                )
+                .orderBy(desc(documentSnapshots.capturedAt))
+                .limit(1);
 
-                return {
-                  title: doc.title,
-                  excerpt: snapRows[0]?.markdownContent.slice(0, 1200) ?? "",
-                };
-              }),
+              return {
+                title: doc.title,
+                excerpt: snapRows[0]?.markdownContent.slice(0, 1200) ?? "",
+              };
+            }),
           ),
           layer,
         );
@@ -4563,6 +4800,7 @@ export const appRouter = createTRPCRouter({
         const related = await runDomainEffect(
           findRelatedHighlights({
             userId: ctx.principal.userId,
+            claims: sessionClaimsForPrincipal(ctx.principal),
             spaceId: ctx.principal.spaceId,
             excludeDocumentId: input.documentId,
             queryText,
@@ -4596,6 +4834,7 @@ export const appRouter = createTRPCRouter({
 
     ghostreader: scopedProcedure("brain:read")
       .meta({
+        agentPolicy: { access: "owner_only" },
         rest: { method: "POST", path: "/brain/ghostreader" },
         mcp: {
           tool: "brain_ghostreader",
@@ -4612,61 +4851,59 @@ export const appRouter = createTRPCRouter({
       .mutation(async ({ ctx, input }) => {
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const contextResult = await runDomainEffect(
-          withSpaceTxEffect(
-            { userId: ctx.principal.userId, role: "authenticated" },
-            (tx) =>
-              Effect.promise(async () => {
-                const docRows = await tx
-                  .select({
-                    id: documents.id,
-                    title: documents.title,
-                  })
-                  .from(documents)
-                  .where(
-                    and(
-                      eq(documents.spaceId, ctx.principal.spaceId),
-                      eq(documents.id, input.documentId),
-                      isNull(documents.deletedAt),
-                    ),
-                  )
-                  .limit(1);
-                const doc = docRows[0];
-                if (doc === undefined) return null;
+          withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
+            Effect.promise(async () => {
+              const docRows = await tx
+                .select({
+                  id: documents.id,
+                  title: documents.title,
+                })
+                .from(documents)
+                .where(
+                  and(
+                    eq(documents.spaceId, ctx.principal.spaceId),
+                    eq(documents.id, input.documentId),
+                    isNull(documents.deletedAt),
+                  ),
+                )
+                .limit(1);
+              const doc = docRows[0];
+              if (doc === undefined) return null;
 
-                const snapRows = await tx
-                  .select({
-                    markdownContent: documentSnapshots.markdownContent,
-                  })
-                  .from(documentSnapshots)
-                  .where(
-                    and(
-                      eq(documentSnapshots.spaceId, ctx.principal.spaceId),
-                      eq(documentSnapshots.documentId, doc.id),
-                      isNull(documentSnapshots.deletedAt),
-                    ),
-                  )
-                  .orderBy(desc(documentSnapshots.capturedAt))
-                  .limit(1);
+              const snapRows = await tx
+                .select({
+                  markdownContent: documentSnapshots.markdownContent,
+                })
+                .from(documentSnapshots)
+                .where(
+                  and(
+                    eq(documentSnapshots.spaceId, ctx.principal.spaceId),
+                    eq(documentSnapshots.documentId, doc.id),
+                    isNull(documentSnapshots.deletedAt),
+                  ),
+                )
+                .orderBy(desc(documentSnapshots.capturedAt))
+                .limit(1);
 
-                const hlRows = await tx
-                  .select({ text: highlights.text })
-                  .from(highlights)
-                  .where(
-                    and(
-                      eq(highlights.spaceId, ctx.principal.spaceId),
-                      eq(highlights.documentId, doc.id),
-                      isNull(highlights.deletedAt),
-                    ),
-                  )
-                  .orderBy(desc(highlights.createdAt))
-                  .limit(10);
+              const hlRows = await tx
+                .select({ text: highlights.text })
+                .from(highlights)
+                .where(
+                  and(
+                    eq(highlights.spaceId, ctx.principal.spaceId),
+                    eq(highlights.documentId, doc.id),
+                    isNull(highlights.deletedAt),
+                  ),
+                )
+                .orderBy(desc(highlights.createdAt))
+                .limit(10);
 
-                return {
-                  title: doc.title,
-                  markdown: snapRows[0]?.markdownContent ?? "",
-                  highlights: hlRows.map((h) => h.text),
-                };
-              }),
+              return {
+                title: doc.title,
+                markdown: snapRows[0]?.markdownContent ?? "",
+                highlights: hlRows.map((h) => h.text),
+              };
+            }),
           ),
           layer,
         );
@@ -4731,6 +4968,11 @@ export const appRouter = createTRPCRouter({
   projects: createTRPCRouter({
     list: scopedProcedure("projects:read")
       .meta({
+        agentPolicy: {
+          access: "granted",
+          operation: "projects:read",
+          projectTarget: "rls",
+        },
         rest: { method: "GET", path: "/projects" },
         mcp: {
           tool: "projects_list",
@@ -4747,15 +4989,13 @@ export const appRouter = createTRPCRouter({
       .query(async ({ ctx, input }) => {
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const result = await runDomainEffect(
-          withSpaceTxEffect(
-            { userId: ctx.principal.userId, role: "authenticated" },
-            (tx) =>
-              Effect.promise(() =>
-                listProjects(tx, ctx.principal.spaceId, {
-                  status: input.status,
-                  limit: input.limit,
-                }),
-              ),
+          withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
+            Effect.promise(() =>
+              listProjects(tx, ctx.principal.spaceId, {
+                status: input.status,
+                limit: input.limit,
+              }),
+            ),
           ),
           layer,
         );
@@ -4770,6 +5010,11 @@ export const appRouter = createTRPCRouter({
 
     get: scopedProcedure("projects:read")
       .meta({
+        agentPolicy: {
+          access: "granted",
+          operation: "projects:read",
+          projectTarget: "rls",
+        },
         rest: { method: "GET", path: "/projects/detail" },
         mcp: {
           tool: "projects_get",
@@ -4786,12 +5031,10 @@ export const appRouter = createTRPCRouter({
       .query(async ({ ctx, input }) => {
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const result = await runDomainEffect(
-          withSpaceTxEffect(
-            { userId: ctx.principal.userId, role: "authenticated" },
-            (tx) =>
-              Effect.promise(() =>
-                getProjectDetail(tx, ctx.principal.spaceId, input.id),
-              ),
+          withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
+            Effect.promise(() =>
+              getProjectDetail(tx, ctx.principal.spaceId, input.id),
+            ),
           ),
           layer,
         );
@@ -4806,6 +5049,7 @@ export const appRouter = createTRPCRouter({
 
     create: scopedProcedure("projects:write")
       .meta({
+        agentPolicy: { access: "owner_only" },
         rest: { method: "POST", path: "/projects" },
         mcp: {
           tool: "projects_create",
@@ -4821,12 +5065,10 @@ export const appRouter = createTRPCRouter({
       .mutation(async ({ ctx, input }) => {
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const result = await runDomainEffect(
-          withSpaceTxEffect(
-            { userId: ctx.principal.userId, role: "authenticated" },
-            (tx) =>
-              Effect.promise(() =>
-                createProject(tx, ctx.principal.spaceId, input),
-              ),
+          withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
+            Effect.promise(() =>
+              createProject(tx, ctx.principal.spaceId, input),
+            ),
           ),
           layer,
         );
@@ -4841,6 +5083,7 @@ export const appRouter = createTRPCRouter({
 
     update: scopedProcedure("projects:write")
       .meta({
+        agentPolicy: { access: "owner_only" },
         rest: { method: "PATCH", path: "/projects" },
         mcp: {
           tool: "projects_update",
@@ -4857,12 +5100,10 @@ export const appRouter = createTRPCRouter({
       .mutation(async ({ ctx, input }) => {
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const result = await runDomainEffect(
-          withSpaceTxEffect(
-            { userId: ctx.principal.userId, role: "authenticated" },
-            (tx) =>
-              Effect.promise(() =>
-                updateProject(tx, ctx.principal.spaceId, input),
-              ),
+          withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
+            Effect.promise(() =>
+              updateProject(tx, ctx.principal.spaceId, input),
+            ),
           ),
           layer,
         );
@@ -4877,6 +5118,7 @@ export const appRouter = createTRPCRouter({
 
     setLearningPaused: scopedProcedure("projects:write")
       .meta({
+        agentPolicy: { access: "owner_only" },
         rest: { method: "PATCH", path: "/projects/learning-paused" },
         mcp: {
           tool: "projects_set_learning_paused",
@@ -4893,12 +5135,10 @@ export const appRouter = createTRPCRouter({
       .mutation(async ({ ctx, input }) => {
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const result = await runDomainEffect(
-          withSpaceTxEffect(
-            { userId: ctx.principal.userId, role: "authenticated" },
-            (tx) =>
-              Effect.promise(() =>
-                setProjectLearningPaused(tx, ctx.principal.spaceId, input),
-              ),
+          withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
+            Effect.promise(() =>
+              setProjectLearningPaused(tx, ctx.principal.spaceId, input),
+            ),
           ),
           layer,
         );
@@ -4913,6 +5153,7 @@ export const appRouter = createTRPCRouter({
 
     delete: scopedProcedure("projects:write")
       .meta({
+        agentPolicy: { access: "owner_only" },
         rest: { method: "DELETE", path: "/projects" },
         mcp: {
           tool: "projects_delete",
@@ -4929,12 +5170,10 @@ export const appRouter = createTRPCRouter({
       .mutation(async ({ ctx, input }) => {
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const result = await runDomainEffect(
-          withSpaceTxEffect(
-            { userId: ctx.principal.userId, role: "authenticated" },
-            (tx) =>
-              Effect.promise(() =>
-                deleteProject(tx, ctx.principal.spaceId, input.id),
-              ),
+          withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
+            Effect.promise(() =>
+              deleteProject(tx, ctx.principal.spaceId, input.id),
+            ),
           ),
           layer,
         );
@@ -4949,6 +5188,11 @@ export const appRouter = createTRPCRouter({
 
     addItems: scopedProcedure("projects:write")
       .meta({
+        agentPolicy: {
+          access: "granted",
+          operation: "projects:write",
+          projectTarget: "input_project_id",
+        },
         rest: { method: "POST", path: "/projects/items" },
         mcp: {
           tool: "projects_add_items",
@@ -4965,12 +5209,15 @@ export const appRouter = createTRPCRouter({
       .mutation(async ({ ctx, input }) => {
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const result = await runDomainEffect(
-          withSpaceTxEffect(
-            { userId: ctx.principal.userId, role: "authenticated" },
-            (tx) =>
-              Effect.promise(() =>
-                addProjectItems(tx, ctx.principal.spaceId, input),
+          withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
+            Effect.promise(() =>
+              addProjectItems(
+                tx,
+                ctx.principal.spaceId,
+                input,
+                ctx.principal.grantId === undefined,
               ),
+            ),
           ),
           layer,
         );
@@ -4985,6 +5232,11 @@ export const appRouter = createTRPCRouter({
 
     removeItems: scopedProcedure("projects:write")
       .meta({
+        agentPolicy: {
+          access: "granted",
+          operation: "projects:write",
+          projectTarget: "input_project_id",
+        },
         rest: { method: "POST", path: "/projects/items/remove" },
         mcp: {
           tool: "projects_remove_items",
@@ -5001,12 +5253,15 @@ export const appRouter = createTRPCRouter({
       .mutation(async ({ ctx, input }) => {
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const result = await runDomainEffect(
-          withSpaceTxEffect(
-            { userId: ctx.principal.userId, role: "authenticated" },
-            (tx) =>
-              Effect.promise(() =>
-                removeProjectItems(tx, ctx.principal.spaceId, input),
+          withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
+            Effect.promise(() =>
+              removeProjectItems(
+                tx,
+                ctx.principal.spaceId,
+                input,
+                ctx.principal.grantId === undefined,
               ),
+            ),
           ),
           layer,
         );
@@ -5023,6 +5278,7 @@ export const appRouter = createTRPCRouter({
   captures: createTRPCRouter({
     upload: scopedProcedure({ anyOf: ["capture:write", "documents:write"] })
       .meta({
+        agentPolicy: { access: "owner_only" },
         rest: { method: "POST", path: "/captures/uploads" },
         mcp: {
           tool: "captures_upload",
@@ -5041,7 +5297,7 @@ export const appRouter = createTRPCRouter({
         try {
           outcome = await createCaptureUpload(
             ctx.spaceDb,
-            { userId: ctx.principal.userId, spaceId: ctx.principal.spaceId },
+            ctx.principal,
             input,
           );
         } catch {
@@ -5067,6 +5323,11 @@ export const appRouter = createTRPCRouter({
 
     list: scopedProcedure("capture:read")
       .meta({
+        agentPolicy: {
+          access: "granted",
+          operation: "capture:read",
+          projectTarget: "rls",
+        },
         rest: { method: "GET", path: "/captures" },
         mcp: {
           tool: "captures_list",
@@ -5084,7 +5345,7 @@ export const appRouter = createTRPCRouter({
         try {
           const captures = await listSpaceCaptureEvents(
             ctx.spaceDb,
-            { userId: ctx.principal.userId, spaceId: ctx.principal.spaceId },
+            ctx.principal,
             input,
           );
           return { captures };
@@ -5098,6 +5359,11 @@ export const appRouter = createTRPCRouter({
 
     get: scopedProcedure("capture:read")
       .meta({
+        agentPolicy: {
+          access: "granted",
+          operation: "capture:read",
+          projectTarget: "rls",
+        },
         rest: { method: "GET", path: "/captures/detail" },
         mcp: {
           tool: "captures_get",
@@ -5116,7 +5382,7 @@ export const appRouter = createTRPCRouter({
         try {
           capture = await getSpaceCaptureEvent(
             ctx.spaceDb,
-            { userId: ctx.principal.userId, spaceId: ctx.principal.spaceId },
+            ctx.principal,
             input.id,
           );
         } catch {
@@ -5136,6 +5402,7 @@ export const appRouter = createTRPCRouter({
 
     retry: scopedProcedure("capture:write")
       .meta({
+        agentPolicy: { access: "owner_only" },
         rest: { method: "POST", path: "/captures/retry" },
         mcp: {
           tool: "captures_retry",
@@ -5152,7 +5419,7 @@ export const appRouter = createTRPCRouter({
       .mutation(async ({ ctx, input }) => {
         const outcome = await retryCaptureEvent(
           ctx.spaceDb,
-          { userId: ctx.principal.userId, spaceId: ctx.principal.spaceId },
+          ctx.principal,
           ctx.jobTransport,
           input.id,
         );
@@ -5181,6 +5448,7 @@ export const appRouter = createTRPCRouter({
 
     discard: scopedProcedure("capture:write")
       .meta({
+        agentPolicy: { access: "owner_only" },
         rest: { method: "POST", path: "/captures/discard" },
         mcp: {
           tool: "captures_discard",
@@ -5199,7 +5467,7 @@ export const appRouter = createTRPCRouter({
         try {
           outcome = await discardSpaceCaptureEvent(
             ctx.spaceDb,
-            { userId: ctx.principal.userId, spaceId: ctx.principal.spaceId },
+            ctx.principal,
             input.id,
           );
         } catch {
@@ -5232,6 +5500,7 @@ export const appRouter = createTRPCRouter({
   sync: createTRPCRouter({
     pull: scopedProcedure("space:read")
       .meta({
+        agentPolicy: { access: "owner_only" },
         rest: { method: "GET", path: "/sync/pull" },
         mcp: {
           tool: "sync_pull",
@@ -5248,18 +5517,16 @@ export const appRouter = createTRPCRouter({
       .query(async ({ ctx, input }) => {
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const result = await runDomainEffect(
-          withSpaceTxEffect(
-            { userId: ctx.principal.userId, role: "authenticated" },
-            (tx) =>
-              Effect.promise(() =>
-                pullSpaceDelta(tx, ctx.principal.spaceId, {
-                  ...(input.sinceXid !== undefined
-                    ? { sinceXid: input.sinceXid }
-                    : {}),
-                  sinceSeq: input.sinceSeq,
-                  limit: input.limit,
-                }),
-              ),
+          withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
+            Effect.promise(() =>
+              pullSpaceDelta(tx, ctx.principal.spaceId, {
+                ...(input.sinceXid !== undefined
+                  ? { sinceXid: input.sinceXid }
+                  : {}),
+                sinceSeq: input.sinceSeq,
+                limit: input.limit,
+              }),
+            ),
           ),
           layer,
         );
@@ -5274,6 +5541,7 @@ export const appRouter = createTRPCRouter({
 
     push: scopedProcedure({ anyOf: SYNC_PUSH_WRITE_SCOPES })
       .meta({
+        agentPolicy: { access: "owner_only" },
         rest: { method: "POST", path: "/sync/push" },
         mcp: {
           tool: "sync_push",

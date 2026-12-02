@@ -99,6 +99,7 @@ export function createRestApp(
   resolver: PrincipalResolver,
   spaceDeleteDeps?: SpaceDeleteDeps,
   billingDeps?: BillingDeps,
+  issuerBaseUrl = "http://localhost:3602",
 ): Hono {
   const restApp = new Hono();
   const createCaller = createCallerFactory(router);
@@ -195,6 +196,7 @@ export function createRestApp(
         correlationId,
         spaceDeleteDeps,
         billingDeps,
+        oauthResource: `${issuerBaseUrl}/mcp`,
         nowMs: billingDeps?.nowMs,
       });
       const fn = resolveDoorCaller(caller, door.path);

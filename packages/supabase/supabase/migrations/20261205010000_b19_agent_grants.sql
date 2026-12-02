@@ -1,0 +1,568 @@
+alter table private.api_tokens add constraint api_tokens_space_id_id_key unique (space_id, id);
+alter table public.capture_events add column grant_id uuid;
+
+do $$
+begin
+  if not exists (select 1 from pg_catalog.pg_roles where rolname = 'almetia_agent') then
+    create role almetia_agent nologin noinherit;
+  end if;
+end
+$$;
+
+grant almetia_agent to postgres;
+grant usage on schema public, util, extensions, private to almetia_agent;
+revoke all on table private.api_tokens from almetia_agent;
+grant usage, select on sequence util.sync_seq_counter to almetia_agent;
+grant execute on function util.next_sync_seq() to almetia_agent;
+grant execute on function private.space_ids_for_user(), private.space_is_entitled(uuid) to almetia_agent;
+
+create table public.agent_grants (
+  id uuid not null default gen_random_uuid(),
+  space_id uuid not null,
+  label text not null,
+  api_token_id uuid,
+  oauth_client_id text,
+  operations text[] not null,
+  expires_at timestamptz not null,
+  revoked_at timestamptz,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  constraint agent_grants_pkey primary key (id),
+  constraint agent_grants_space_id_id_key unique (space_id, id),
+  constraint agent_grants_space_id_fkey foreign key (space_id) references public.spaces (id) on delete cascade,
+  constraint agent_grants_api_token_id_fkey foreign key (space_id, api_token_id) references private.api_tokens (space_id, id) on delete cascade,
+  constraint agent_grants_oauth_client_id_fkey foreign key (oauth_client_id) references private.oauth_clients (client_id) on delete cascade,
+  constraint agent_grants_credential_check check (num_nonnulls(api_token_id, oauth_client_id) = 1),
+  constraint agent_grants_label_check check (char_length(label) between 1 and 120),
+  constraint agent_grants_operations_check check (
+    cardinality(operations) > 0
+    and operations <@ array[
+      'space:read', 'space:write',
+      'documents:read', 'documents:write',
+      'highlights:read', 'highlights:write',
+      'recall:read', 'recall:write',
+      'brain:read', 'brain:write',
+      'projects:read', 'projects:write',
+      'capture:read', 'capture:write', 'source:read'
+    ]::text[]
+  ),
+  constraint agent_grants_expiry_check check (expires_at > created_at and expires_at <= created_at + interval '365 days')
+);
+
+create unique index agent_grants_api_token_uidx
+  on public.agent_grants (api_token_id)
+  where api_token_id is not null and revoked_at is null;
+create unique index agent_grants_oauth_client_uidx
+  on public.agent_grants (space_id, oauth_client_id)
+  where oauth_client_id is not null and revoked_at is null;
+
+create index agent_grants_api_token_idx on public.agent_grants (space_id, api_token_id);
+create index agent_grants_oauth_client_idx on public.agent_grants (oauth_client_id);
+
+alter table public.agent_grants enable row level security;
+alter table public.agent_grants force row level security;
+
+create policy agent_grants_space_all on public.agent_grants
+  for all to authenticated
+  using (space_id in (select private.space_ids_for_user()))
+  with check (space_id in (select private.space_ids_for_user()));
+
+revoke all on table public.agent_grants from public, anon, authenticated, almetia_agent;
+grant select, insert on table public.agent_grants to authenticated;
+grant update (label, expires_at, revoked_at) on table public.agent_grants to authenticated;
+
+create trigger agent_grants_set_updated_at
+  before update on public.agent_grants
+  for each row execute function util.set_updated_at();
+
+create table public.agent_grant_projects (
+  id uuid primary key default gen_random_uuid(),
+  space_id uuid not null,
+  grant_id uuid not null,
+  project_id uuid not null,
+  created_at timestamptz not null default now(),
+  constraint agent_grant_projects_membership_key unique (space_id, grant_id, project_id),
+  constraint agent_grant_projects_space_fkey foreign key (space_id) references public.spaces (id) on delete cascade,
+  constraint agent_grant_projects_grant_fkey foreign key (space_id, grant_id) references public.agent_grants (space_id, id) on delete cascade,
+  constraint agent_grant_projects_project_fkey foreign key (space_id, project_id) references public.projects (space_id, id) on delete cascade
+);
+
+create index agent_grant_projects_project_idx on public.agent_grant_projects (space_id, project_id);
+
+alter table public.agent_grant_projects enable row level security;
+alter table public.agent_grant_projects force row level security;
+
+create policy agent_grant_projects_space_all on public.agent_grant_projects
+  for all to authenticated
+  using (space_id in (select private.space_ids_for_user()))
+  with check (space_id in (select private.space_ids_for_user()));
+
+revoke all on table public.agent_grant_projects from public, anon, authenticated, almetia_agent;
+grant select, insert, delete on table public.agent_grant_projects to authenticated;
+
+alter table public.capture_events
+  add constraint capture_events_grant_fkey foreign key (space_id, grant_id)
+  references public.agent_grants (space_id, id) on delete set null (grant_id);
+
+create index capture_events_grant_idx on public.capture_events (space_id, grant_id) where grant_id is not null;
+
+create table public.agent_grant_events (
+  id uuid not null default gen_random_uuid(),
+  space_id uuid not null,
+  grant_id uuid not null,
+  kind text not null,
+  door text,
+  outcome text,
+  table_name text,
+  row_id uuid,
+  operation text,
+  occurred_at timestamptz not null default now(),
+  constraint agent_grant_events_pkey primary key (id),
+  constraint agent_grant_events_grant_fkey foreign key (space_id, grant_id) references public.agent_grants (space_id, id) on delete cascade,
+  constraint agent_grant_events_kind_check check (
+    (
+      kind = 'call'
+      and door is not null
+      and outcome is not null and outcome in ('allowed', 'denied')
+      and num_nonnulls(table_name, row_id, operation) = 0
+    )
+    or (
+      kind = 'write'
+      and num_nonnulls(door, outcome) = 0
+      and table_name is not null
+      and row_id is not null
+      and operation is not null and operation in ('insert', 'update')
+    )
+  )
+);
+
+create index agent_grant_events_grant_idx on public.agent_grant_events (space_id, grant_id, occurred_at desc);
+
+alter table public.agent_grant_events enable row level security;
+alter table public.agent_grant_events force row level security;
+
+create policy agent_grant_events_space_select on public.agent_grant_events
+  for select to authenticated
+  using (space_id in (select private.space_ids_for_user()));
+
+revoke all on table public.agent_grant_events from public, anon, authenticated, almetia_agent;
+grant select on table public.agent_grant_events to authenticated;
+
+create index agent_grant_events_occurred_idx on public.agent_grant_events (occurred_at);
+
+create or replace function private.purge_expired_agent_grant_events()
+returns bigint
+language sql
+volatile
+security definer
+set search_path = ''
+as $$
+  with purged as (
+    delete from public.agent_grant_events where occurred_at < now() - interval '90 days'
+    returning id
+  )
+  select count(*) from purged
+$$;
+
+revoke all on function private.purge_expired_agent_grant_events() from public, anon, authenticated, almetia_agent;
+
+create or replace function private.current_grant_id()
+returns uuid
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select case when current_setting('role', true) = 'almetia_agent'
+    then (nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'grant_id')::uuid
+  end
+$$;
+
+create or replace function private.granted_project_ids(required_operation text)
+returns setof uuid
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select gp.project_id
+  from public.agent_grants g
+  join public.agent_grant_projects gp on gp.grant_id = g.id and gp.space_id = g.space_id
+  join public.projects p on p.space_id = gp.space_id and p.id = gp.project_id and p.deleted_at is null
+  left join private.api_tokens t on t.id = g.api_token_id
+  where g.id = private.current_grant_id()
+    and g.space_id in (select private.space_ids_for_user())
+    and g.revoked_at is null
+    and g.expires_at > statement_timestamp()
+    and required_operation = any (g.operations)
+    and (g.api_token_id is null or (t.revoked_at is null and (t.expires_at is null or t.expires_at > statement_timestamp())))
+$$;
+
+create or replace function private.grant_document_ids(required_operation text)
+returns setof uuid
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select distinct pi.document_id
+  from public.project_items pi
+  join public.documents d on d.space_id = pi.space_id and d.id = pi.document_id and d.deleted_at is null
+  where pi.document_id is not null
+    and pi.deleted_at is null
+    and pi.project_id in (select private.granted_project_ids(required_operation))
+$$;
+
+create or replace function private.grant_highlight_ids(required_operation text)
+returns setof uuid
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select pi.highlight_id
+  from public.project_items pi
+  join public.highlights h on h.space_id = pi.space_id and h.id = pi.highlight_id and h.deleted_at is null
+  where pi.highlight_id is not null
+    and pi.deleted_at is null
+    and pi.project_id in (select private.granted_project_ids(required_operation))
+  union
+  select h.id
+  from public.highlights h
+  where h.deleted_at is null
+    and h.document_id in (select private.grant_document_ids(required_operation))
+$$;
+
+create or replace function private.grant_note_ids(required_operation text)
+returns setof uuid
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select distinct pi.note_id
+  from public.project_items pi
+  join public.notes n on n.space_id = pi.space_id and n.id = pi.note_id and n.deleted_at is null
+  where pi.note_id is not null
+    and pi.deleted_at is null
+    and pi.project_id in (select private.granted_project_ids(required_operation))
+$$;
+
+create or replace function private.record_grant_call(door_name text, call_outcome text)
+returns void
+language sql
+volatile
+security definer
+set search_path = ''
+as $$
+  insert into public.agent_grant_events (space_id, grant_id, kind, door, outcome)
+  select g.space_id, g.id, 'call', door_name, call_outcome
+  from public.agent_grants g
+  where g.id = private.current_grant_id()
+    and g.space_id in (select private.space_ids_for_user())
+$$;
+
+create or replace function private.audit_agent_write()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  acting_grant uuid := private.current_grant_id();
+begin
+  if acting_grant is not null then
+    insert into public.agent_grant_events (space_id, grant_id, kind, table_name, row_id, operation)
+    values (new.space_id, acting_grant, 'write', tg_table_name, new.id, lower(tg_op));
+  end if;
+  return new;
+end;
+$$;
+
+revoke all on function private.current_grant_id() from public, anon, authenticated;
+revoke all on function private.granted_project_ids(text) from public, anon;
+revoke all on function private.grant_document_ids(text) from public, anon;
+revoke all on function private.grant_highlight_ids(text) from public, anon;
+revoke all on function private.grant_note_ids(text) from public, anon;
+revoke all on function private.record_grant_call(text, text) from public, anon, authenticated;
+revoke all on function private.audit_agent_write() from public, anon, authenticated;
+grant execute on function private.current_grant_id() to almetia_agent;
+grant execute on function private.granted_project_ids(text) to almetia_agent;
+grant execute on function private.grant_document_ids(text) to almetia_agent;
+grant execute on function private.grant_highlight_ids(text) to almetia_agent;
+grant execute on function private.grant_note_ids(text) to almetia_agent;
+grant execute on function private.record_grant_call(text, text) to almetia_agent;
+
+grant select on table public.projects to almetia_agent;
+create policy projects_agent_select on public.projects
+  for select to almetia_agent
+  using (
+    space_id in (select private.space_ids_for_user())
+    and id in (select private.granted_project_ids('projects:read'))
+  );
+
+grant select, insert on table public.project_items to almetia_agent;
+grant update (deleted_at) on table public.project_items to almetia_agent;
+create policy project_items_agent_select on public.project_items
+  for select to almetia_agent
+  using (
+    space_id in (select private.space_ids_for_user())
+    and project_id in (select private.granted_project_ids('projects:read'))
+  );
+create policy project_items_agent_insert on public.project_items
+  for insert to almetia_agent
+  with check (
+    space_id in (select private.space_ids_for_user())
+    and project_id in (select private.granted_project_ids('projects:write'))
+    and (
+      document_id in (select private.grant_document_ids('documents:read'))
+      or highlight_id in (select private.grant_highlight_ids('highlights:read'))
+      or note_id in (select private.grant_note_ids('brain:read'))
+    )
+  );
+create policy project_items_agent_update on public.project_items
+  for update to almetia_agent
+  using (
+    space_id in (select private.space_ids_for_user())
+    and project_id in (select private.granted_project_ids('projects:write'))
+  )
+  with check (project_id in (select private.granted_project_ids('projects:write')));
+
+grant select on table public.documents to almetia_agent;
+create policy documents_agent_select on public.documents
+  for select to almetia_agent
+  using (
+    space_id in (select private.space_ids_for_user())
+    and id in (select private.grant_document_ids('documents:read'))
+  );
+
+grant select on table public.document_snapshots to almetia_agent;
+create policy document_snapshots_agent_select on public.document_snapshots
+  for select to almetia_agent
+  using (
+    space_id in (select private.space_ids_for_user())
+    and document_id in (select private.grant_document_ids('source:read'))
+  );
+
+grant select on table public.highlights to almetia_agent;
+grant insert (space_id, document_id, text, note, color, location_start, location_end, chapter, anchor, content_hash)
+  on table public.highlights to almetia_agent;
+grant update (note, color, is_favorite, deleted_at) on table public.highlights to almetia_agent;
+create policy highlights_agent_select on public.highlights
+  for select to almetia_agent
+  using (
+    space_id in (select private.space_ids_for_user())
+    and id in (select private.grant_highlight_ids('highlights:read'))
+  );
+create policy highlights_agent_insert on public.highlights
+  for insert to almetia_agent
+  with check (
+    space_id in (select private.space_ids_for_user())
+    and document_id in (select private.grant_document_ids('highlights:write'))
+  );
+create policy highlights_agent_update on public.highlights
+  for update to almetia_agent
+  using (
+    space_id in (select private.space_ids_for_user())
+    and id in (select private.grant_highlight_ids('highlights:write'))
+  )
+  with check (id in (select private.grant_highlight_ids('highlights:write')));
+
+grant select on table public.notes to almetia_agent;
+grant update (title, body_markdown) on table public.notes to almetia_agent;
+create policy notes_agent_select on public.notes
+  for select to almetia_agent
+  using (
+    space_id in (select private.space_ids_for_user())
+    and id in (select private.grant_note_ids('brain:read'))
+  );
+create policy notes_agent_update on public.notes
+  for update to almetia_agent
+  using (
+    space_id in (select private.space_ids_for_user())
+    and id in (select private.grant_note_ids('brain:write'))
+  )
+  with check (id in (select private.grant_note_ids('brain:write')));
+
+grant select on table public.chunks to almetia_agent;
+create policy chunks_agent_select on public.chunks
+  for select to almetia_agent
+  using (
+    space_id in (select private.space_ids_for_user())
+    and (
+      case
+        when highlight_id is not null then highlight_id in (select private.grant_highlight_ids('brain:read'))
+        when note_id is not null then note_id in (select private.grant_note_ids('brain:read'))
+        else document_id in (select private.grant_document_ids('brain:read'))
+          and document_id in (select private.grant_document_ids('source:read'))
+      end
+    )
+  );
+
+grant select on table public.recall_cards to almetia_agent;
+create policy recall_cards_agent_select on public.recall_cards
+  for select to almetia_agent
+  using (
+    space_id in (select private.space_ids_for_user())
+    and (
+      highlight_id in (select private.grant_highlight_ids('recall:read'))
+      or note_id in (select private.grant_note_ids('recall:read'))
+    )
+  );
+
+create trigger project_items_audit_agent_write
+  after insert or update on public.project_items
+  for each row execute function private.audit_agent_write();
+
+create trigger highlights_audit_agent_write
+  after insert or update on public.highlights
+  for each row execute function private.audit_agent_write();
+
+create trigger notes_audit_agent_write
+  after insert or update on public.notes
+  for each row execute function private.audit_agent_write();
+
+grant select on table public.knowledge_links to almetia_agent;
+create policy knowledge_links_agent_select on public.knowledge_links
+  for select to almetia_agent
+  using (
+    space_id in (select private.space_ids_for_user())
+    and case from_type
+      when 'document' then from_id in (select private.grant_document_ids('brain:read'))
+      when 'highlight' then from_id in (select private.grant_highlight_ids('brain:read'))
+      when 'note' then from_id in (select private.grant_note_ids('brain:read'))
+      else false end
+    and case to_type
+      when 'document' then to_id in (select private.grant_document_ids('brain:read'))
+      when 'highlight' then to_id in (select private.grant_highlight_ids('brain:read'))
+      when 'note' then to_id in (select private.grant_note_ids('brain:read'))
+      else false end
+  );
+
+grant select on table public.learning_enrolments, public.review_events to almetia_agent;
+
+create policy learning_enrolments_agent_select on public.learning_enrolments
+  for select to almetia_agent
+  using (
+    space_id in (select private.space_ids_for_user())
+    and (
+      highlight_id in (select private.grant_highlight_ids('recall:read'))
+      or note_id in (select private.grant_note_ids('recall:read'))
+    )
+  );
+
+create policy review_events_agent_select on public.review_events
+  for select to almetia_agent
+  using (
+    space_id in (select private.space_ids_for_user())
+    and (
+      highlight_id in (select private.grant_highlight_ids('recall:read'))
+      or note_id in (select private.grant_note_ids('recall:read'))
+    )
+  );
+
+grant select on table public.capture_events to almetia_agent;
+grant insert (space_id, grant_id, provider, idempotency_key, payload_digest, payload, destination_project_id, fallback_to_inbox)
+  on table public.capture_events to almetia_agent;
+
+create policy capture_events_agent_select on public.capture_events
+  for select to almetia_agent
+  using (
+    space_id in (select private.space_ids_for_user())
+    and grant_id = (select private.current_grant_id())
+    and exists (select 1 from private.granted_project_ids('capture:read'))
+  );
+
+create policy capture_events_agent_insert on public.capture_events
+  for insert to almetia_agent
+  with check (
+    space_id in (select private.space_ids_for_user())
+    and grant_id = (select private.current_grant_id())
+    and not fallback_to_inbox
+    and destination_project_id in (select private.granted_project_ids('capture:write'))
+  );
+
+create trigger capture_events_audit_agent_write
+  after insert or update on public.capture_events
+  for each row execute function private.audit_agent_write();
+
+create policy project_items_entitled_agent_insert on public.project_items
+  as restrictive for insert to almetia_agent
+  with check (private.space_is_entitled(space_id));
+
+create policy highlights_entitled_agent_insert on public.highlights
+  as restrictive for insert to almetia_agent
+  with check (private.space_is_entitled(space_id));
+
+create policy capture_events_entitled_agent_insert on public.capture_events
+  as restrictive for insert to almetia_agent
+  with check (private.space_is_entitled(space_id));
+
+create policy agent_grants_entitled_grant_insert on public.agent_grants
+  as restrictive for insert to authenticated
+  with check (private.space_is_entitled(space_id));
+
+create policy agent_grant_projects_entitled_grant_insert on public.agent_grant_projects
+  as restrictive for insert to authenticated
+  with check (private.space_is_entitled(space_id));
+
+create policy project_items_entitled_agent_update on public.project_items
+  as restrictive for update to almetia_agent
+  using (private.space_is_entitled(space_id))
+  with check (private.space_is_entitled(space_id));
+
+create policy highlights_entitled_agent_update on public.highlights
+  as restrictive for update to almetia_agent
+  using (private.space_is_entitled(space_id))
+  with check (private.space_is_entitled(space_id));
+
+create policy notes_entitled_agent_update on public.notes
+  as restrictive for update to almetia_agent
+  using (private.space_is_entitled(space_id))
+  with check (private.space_is_entitled(space_id));
+
+create or replace function private.reindex_agent_edit()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  searchable text;
+begin
+  if tg_table_name = 'notes' then
+    if new.title is not distinct from old.title and new.body_markdown is not distinct from old.body_markdown then
+      return new;
+    end if;
+    searchable := new.title || E'\n\n' || new.body_markdown;
+    update public.chunks set content = searchable, embedding = null
+      where space_id = new.space_id and note_id = new.id and deleted_at is null;
+    if not found then
+      insert into public.chunks (space_id, note_id, content) values (new.space_id, new.id, searchable);
+    end if;
+  else
+    if new.note is not distinct from old.note then
+      return new;
+    end if;
+    searchable := new.text || coalesce(E'\n\nNote: ' || nullif(new.note, ''), '');
+    update public.chunks set content = searchable, embedding = null
+      where space_id = new.space_id and highlight_id = new.id and deleted_at is null;
+    if not found then
+      insert into public.chunks (space_id, document_id, highlight_id, content)
+        values (new.space_id, new.document_id, new.id, searchable);
+    end if;
+  end if;
+  return new;
+end;
+$$;
+revoke all on function private.reindex_agent_edit() from public, anon, authenticated, almetia_agent;
+
+create trigger notes_reindex_agent_edit
+  after update of title, body_markdown on public.notes
+  for each row when (current_setting('role', true) = 'almetia_agent')
+  execute function private.reindex_agent_edit();
+
+create trigger highlights_reindex_agent_edit
+  after update of note on public.highlights
+  for each row when (current_setting('role', true) = 'almetia_agent')
+  execute function private.reindex_agent_edit();

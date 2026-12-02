@@ -1,6 +1,15 @@
 import { createHash } from "node:crypto";
 import type { SpaceDb } from "@almetia/db";
-import { type SpacePlan, SpacePlanSchema } from "@almetia/schemas";
+import {
+  type AgentGrantId,
+  AgentGrantIdSchema,
+  type ApiScope,
+  ApiScopeSchema,
+  bindAgentSession,
+  type RequestClaimsBinding,
+  type SpacePlan,
+  SpacePlanSchema,
+} from "@almetia/schemas";
 import {
   createLocalJWKSet,
   decodeProtectedHeader,
@@ -8,33 +17,54 @@ import {
   jwtVerify,
 } from "jose";
 
-export const ALL_SCOPES = [
-  "space:read",
-  "space:write",
-  "documents:read",
-  "documents:write",
-  "highlights:read",
-  "highlights:write",
-  "recall:read",
-  "recall:write",
-  "brain:read",
-  "brain:write",
-  "projects:read",
-  "projects:write",
-  "capture:read",
-  "capture:write",
-] as const;
-
-export type ApiScope = (typeof ALL_SCOPES)[number];
+export type { ApiScope } from "@almetia/schemas";
 
 export interface SpacePrincipal {
   readonly kind: "jwt" | "pat" | "oauth";
   readonly userId: string;
+  readonly tokenId?: string;
+  readonly oauthClientId?: string;
+  readonly grantId?: AgentGrantId;
+  readonly grantOperations?: readonly ApiScope[];
   readonly spaceId: string;
   readonly scopes: readonly ApiScope[];
   readonly plan: SpacePlan;
   readonly trialEndsAt: Date | null;
 }
+
+export function sessionClaimsForPrincipal(
+  principal: Pick<SpacePrincipal, "userId" | "grantId">,
+): RequestClaimsBinding {
+  return bindAgentSession(
+    principal.grantId === undefined
+      ? { kind: "owner", userId: principal.userId }
+      : { kind: "agent", userId: principal.userId, grantId: principal.grantId },
+  );
+}
+
+type CredentialGrant = {
+  readonly grant_id: string | null;
+  readonly grant_operations: string[] | null;
+  readonly grant_active: boolean | null;
+};
+
+function grantBinding(row: CredentialGrant) {
+  return row.grant_id === null
+    ? {}
+    : {
+        grantId: AgentGrantIdSchema.parse(row.grant_id),
+        grantOperations: filterScopes(row.grant_operations ?? []),
+      };
+}
+
+const inactiveGrant = {
+  ok: false,
+  failure: {
+    kind: "grant_inactive",
+    status: 403,
+    message: "Agent Grant is inactive",
+  },
+} as const;
 
 function toNullableDate(value: Date | string | null): Date | null {
   if (value === null) return null;
@@ -45,6 +75,11 @@ export type AuthFailure =
   | {
       readonly kind: "unauthorized";
       readonly status: 401;
+      readonly message: string;
+    }
+  | {
+      readonly kind: "grant_inactive";
+      readonly status: 403;
       readonly message: string;
     }
   | {
@@ -74,7 +109,7 @@ export function sha256Hex(raw: string): string {
 }
 
 function isApiScope(value: string): value is ApiScope {
-  return (ALL_SCOPES as readonly string[]).includes(value);
+  return ApiScopeSchema.safeParse(value).success;
 }
 
 function filterScopes(raw: readonly string[]): ApiScope[] {
@@ -266,17 +301,25 @@ export function createPrincipalResolver(
       if (token.startsWith("alm_pat_")) {
         const hash = sha256Hex(token);
         const rows = await spaceDb.client<
-          {
+          (CredentialGrant & {
+            token_id: string;
             space_id: string;
             owner_id: string;
             scopes: string[];
             plan: string;
             trial_ends_at: Date | string | null;
-          }[]
+          })[]
         >`
-          select t.space_id, s.owner_id, t.scopes, s.plan, s.trial_ends_at
+          select t.id as token_id, t.space_id, s.owner_id, t.scopes, s.plan, s.trial_ends_at,
+                 g.id as grant_id, g.operations as grant_operations,
+                 (g.revoked_at is null and g.expires_at > now()) as grant_active
           from private.api_tokens t
           join public.spaces s on s.id = t.space_id
+          left join lateral (
+            select id, operations, expires_at, revoked_at from public.agent_grants
+            where space_id = t.space_id and api_token_id = t.id
+            order by (revoked_at is null) desc, created_at desc, id desc limit 1
+          ) g on true
           where t.token_hash = ${hash}
             and t.revoked_at is null
             and (t.expires_at is null or t.expires_at > now())
@@ -293,10 +336,18 @@ export function createPrincipalResolver(
             },
           };
         }
+        if (row.grant_id !== null && row.grant_active !== true)
+          return inactiveGrant;
+        await spaceDb.client`
+          update private.api_tokens set last_used_at = now()
+          where id = ${row.token_id} and revoked_at is null
+        `;
         return {
           ok: true,
           principal: {
             kind: "pat",
+            tokenId: row.token_id,
+            ...grantBinding(row),
             userId: row.owner_id,
             spaceId: row.space_id,
             scopes: filterScopes(row.scopes),
@@ -309,17 +360,26 @@ export function createPrincipalResolver(
       if (token.startsWith("alm_oat_")) {
         const hash = sha256Hex(token);
         const rows = await spaceDb.client<
-          {
+          (CredentialGrant & {
+            token_id: string;
+            client_id: string;
             space_id: string;
             user_id: string;
             scopes: string[];
             plan: string;
             trial_ends_at: Date | string | null;
-          }[]
+          })[]
         >`
-          select t.space_id, t.user_id, t.scopes, s.plan, s.trial_ends_at
+          select t.id as token_id, t.client_id, t.space_id, t.user_id, t.scopes, s.plan, s.trial_ends_at,
+                 g.id as grant_id, g.operations as grant_operations,
+                 (g.revoked_at is null and g.expires_at > now()) as grant_active
           from private.oauth_tokens t
-          join public.spaces s on s.id = t.space_id
+          join public.spaces s on s.id = t.space_id and s.owner_id = t.user_id
+          left join lateral (
+            select id, operations, expires_at, revoked_at from public.agent_grants
+            where space_id = t.space_id and oauth_client_id = t.client_id
+            order by (revoked_at is null) desc, created_at desc, id desc limit 1
+          ) g on true
           where t.token_hash = ${hash}
             and t.revoked_at is null
             and t.expires_at > now()
@@ -336,10 +396,15 @@ export function createPrincipalResolver(
             },
           };
         }
+        if (row.grant_active !== true || row.grant_id === null)
+          return inactiveGrant;
         return {
           ok: true,
           principal: {
             kind: "oauth",
+            tokenId: row.token_id,
+            oauthClientId: row.client_id,
+            ...grantBinding(row),
             userId: row.user_id,
             spaceId: row.space_id,
             scopes: filterScopes(row.scopes),
@@ -380,7 +445,7 @@ export function createPrincipalResolver(
           kind: "jwt",
           userId: verified.userId,
           spaceId: spaceRow.id,
-          scopes: [...ALL_SCOPES],
+          scopes: [...ApiScopeSchema.options],
           plan: SpacePlanSchema.parse(spaceRow.plan),
           trialEndsAt: toNullableDate(spaceRow.trial_ends_at),
         },

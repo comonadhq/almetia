@@ -32,12 +32,13 @@ import {
 } from "@almetia/schemas";
 import { and, desc, eq, isNotNull, isNull, lt, or, sql } from "drizzle-orm";
 import { z } from "zod";
+import { sessionClaimsForPrincipal, type SpacePrincipal } from "../auth/jwks";
 import {
   CANONICAL_URL_DOCUMENT_FIELDS,
   type CanonicalUrlDocumentRow,
 } from "./ingestion";
 
-export interface CaptureActor {
+export interface CaptureActor extends Pick<SpacePrincipal, "grantId"> {
   readonly userId: string;
   readonly spaceId: string;
 }
@@ -407,7 +408,7 @@ export async function recordCaptureEvent(
 
   return withSpaceTransaction(
     spaceDb,
-    { userId: actor.userId, role: "authenticated" },
+    sessionClaimsForPrincipal(actor),
     async (tx) => {
       const projectCheck = await resolveProjectForCapture(
         tx,
@@ -674,7 +675,7 @@ export async function runFencedCaptureLinkMutation<
   try {
     return await withSpaceTransaction(
       spaceDb,
-      { userId: actor.userId, role: "authenticated" },
+      sessionClaimsForPrincipal(actor),
       async (tx) => {
         const outcome = await input.mutate(tx);
         if (!outcome.link) {
@@ -777,7 +778,7 @@ export async function runFencedCaptureMutation<
   try {
     return await withSpaceTransaction(
       spaceDb,
-      { userId: actor.userId, role: "authenticated" },
+      sessionClaimsForPrincipal(actor),
       async (tx) => {
         const outcome = await input.mutate(tx);
         if (!outcome.complete) {
@@ -830,7 +831,7 @@ export async function transitionCaptureEvent(
 ): Promise<CaptureTransitionOutcome> {
   return withSpaceTransaction(
     spaceDb,
-    { userId: actor.userId, role: "authenticated" },
+    sessionClaimsForPrincipal(actor),
     async (tx) => {
       switch (input.kind) {
         case "complete":
@@ -905,10 +906,8 @@ export async function listSpaceCaptureEvents(
   actor: CaptureActor,
   input: CaptureListInput,
 ): Promise<readonly CaptureEventSummary[]> {
-  return withSpaceTransaction(
-    spaceDb,
-    { userId: actor.userId, role: "authenticated" },
-    (tx) => listCaptureEvents(tx, actor.spaceId, input),
+  return withSpaceTransaction(spaceDb, sessionClaimsForPrincipal(actor), (tx) =>
+    listCaptureEvents(tx, actor.spaceId, input),
   );
 }
 
@@ -935,10 +934,8 @@ export async function getSpaceCaptureEvent(
   actor: CaptureActor,
   eventId: string,
 ): Promise<CaptureEventDetail | null> {
-  return withSpaceTransaction(
-    spaceDb,
-    { userId: actor.userId, role: "authenticated" },
-    (tx) => getCaptureEvent(tx, actor.spaceId, eventId),
+  return withSpaceTransaction(spaceDb, sessionClaimsForPrincipal(actor), (tx) =>
+    getCaptureEvent(tx, actor.spaceId, eventId),
   );
 }
 
@@ -1020,7 +1017,7 @@ export async function reclaimFailedCaptureEvent(
 
   return withSpaceTransaction(
     spaceDb,
-    { userId: actor.userId, role: "authenticated" },
+    sessionClaimsForPrincipal(actor),
     async (tx) => {
       const rawClaimed = await tx.execute(sql`
         select ${SQL_CAPTURE_COLUMNS}
@@ -1065,7 +1062,7 @@ export async function retryCaptureEvent(
 
   const claimResult = await withSpaceTransaction(
     spaceDb,
-    { userId: actor.userId, role: "authenticated" },
+    sessionClaimsForPrincipal(actor),
     async (tx) => {
       const rawClaimed = await tx.execute(sql`
         select ${SQL_CAPTURE_COLUMNS}
@@ -1192,10 +1189,8 @@ export async function discardSpaceCaptureEvent(
   actor: CaptureActor,
   eventId: string,
 ): Promise<CaptureDiscardOutcome> {
-  return withSpaceTransaction(
-    spaceDb,
-    { userId: actor.userId, role: "authenticated" },
-    (tx) => discardCaptureEvent(tx, actor.spaceId, eventId),
+  return withSpaceTransaction(spaceDb, sessionClaimsForPrincipal(actor), (tx) =>
+    discardCaptureEvent(tx, actor.spaceId, eventId),
   );
 }
 
@@ -1215,7 +1210,7 @@ export async function getCapturedNoteById(
 ): Promise<CapturedNoteRecord | null> {
   return withSpaceTransaction(
     spaceDb,
-    { userId: actor.userId, role: "authenticated" },
+    sessionClaimsForPrincipal(actor),
     async (tx) => {
       const rows = await tx
         .select({
@@ -1275,7 +1270,7 @@ export async function getCapturedHighlightById(
 ): Promise<CapturedHighlightRecord | null> {
   return withSpaceTransaction(
     spaceDb,
-    { userId: actor.userId, role: "authenticated" },
+    sessionClaimsForPrincipal(actor),
     async (tx) => {
       const rows = await tx
         .select()
@@ -1323,7 +1318,7 @@ export async function getCapturedDocumentById(
 ): Promise<CanonicalUrlDocumentRow | null> {
   return withSpaceTransaction(
     spaceDb,
-    { userId: actor.userId, role: "authenticated" },
+    sessionClaimsForPrincipal(actor),
     async (tx) => {
       const rows = await tx
         .select(CANONICAL_URL_DOCUMENT_FIELDS)

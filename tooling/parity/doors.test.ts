@@ -6,6 +6,7 @@ const ALLOWED_LAPSED_MUTATIONS = new Set([
   "billing.createCheckoutSession",
   "billing.createPortalSession",
   "export.create",
+  "grants.revoke",
   "space.delete",
   "space.revokeToken",
 ]);
@@ -16,6 +17,19 @@ describe("parity:doors [control:parity-doors]", () => {
   test("every tRPC procedure carries .meta (0 unannotated procedures)", () => {
     expect(inventory.unannotated).toEqual([]);
     expect(inventory.exposed.length).toBeGreaterThan(0);
+  });
+
+  test("every procedure declares how an Agent Grant may access it", () => {
+    for (const door of [...inventory.exposed, ...inventory.portalOnly]) {
+      expect(door.agentPolicy?.access).toMatch(/^(owner_only|granted)$/);
+      if (door.agentPolicy.access === "granted") {
+        expect([
+          "rls",
+          "input_project_id",
+          "input_destination_project_id",
+        ]).toContain(door.agentPolicy.projectTarget);
+      }
+    }
   });
 
   test("every exposed procedure declares valid REST path, snake_case MCP tool, matching readOnlyHint, and explicit lapsedAccess policy", () => {

@@ -1,0 +1,530 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { createHash, randomUUID } from "node:crypto";
+import { createApiApp } from "@almetia/api";
+import { bootSpaceDb, type SpaceDb } from "@almetia/db";
+import { createInMemoryJobTransport } from "@almetia/jobs";
+import { API_SCOPES } from "@almetia/schemas";
+import { exportJWK, generateKeyPair, SignJWT } from "jose";
+import { z } from "zod";
+import { inspectDoorInventory } from "../../../apps/api/src/api/registry";
+import { appRouter } from "../../../apps/api/src/trpc/router";
+
+const DB_URL =
+  process.env.ALMETIA_TEST_DATABASE_URL ??
+  "postgresql://postgres:postgres@127.0.0.1:54922/postgres";
+const A = randomUUID();
+const B = randomUUID();
+const pat = `alm_pat_${randomUUID()}`;
+const hash = (value: string) =>
+  createHash("sha256").update(value).digest("hex");
+const auth = (token: string) => ({ authorization: `Bearer ${token}` });
+const liveExpiry = () => new Date(Date.now() + 86_400_000).toISOString();
+const issuer = "https://api.almetia.test";
+const portal = "https://portal.almetia.test";
+const mcpHeaders = {
+  accept: "application/json, text/event-stream",
+  "content-type": "application/json",
+};
+const ids = {
+  projectA: randomUUID(),
+  projectB: randomUUID(),
+  foreignProject: randomUUID(),
+  documentA: randomUUID(),
+  documentB: randomUUID(),
+  secondDocumentA: randomUUID(),
+  highlightA: randomUUID(),
+  highlightB: randomUUID(),
+  noteA: randomUUID(),
+  noteB: randomUUID(),
+  tokenA: randomUUID(),
+  tokenB: randomUUID(),
+};
+const baseOperations = [
+  "projects:write",
+  "documents:read",
+  "highlights:write",
+  "brain:write",
+  "recall:read",
+];
+const idOutput = z.object({ id: z.uuid() });
+
+describe("B19 Agent Grant lifecycle", () => {
+  let db: SpaceDb;
+  let app: ReturnType<typeof createApiApp>;
+  let ownerJwt: string;
+  let space: string;
+  let otherSpace: string;
+  let grantId: string;
+
+  beforeAll(async () => {
+    db = bootSpaceDb({ connectionString: DB_URL, max: 3 });
+    await db.client`insert into auth.users (id, email) values (${A}, ${A + "@almetia.test"}), (${B}, ${B + "@almetia.test"})`;
+    const spaces = await db.client<
+      { id: string; owner_id: string }[]
+    >`select id, owner_id from public.spaces where owner_id in (${A}, ${B})`;
+    space = idOutput.parse(spaces.find((row) => row.owner_id === A)).id;
+    otherSpace = idOutput.parse(spaces.find((row) => row.owner_id === B)).id;
+    await db.client`insert into public.projects (id, space_id, name) values
+      (${ids.projectA}, ${space}, 'Project A'), (${ids.projectB}, ${space}, 'Project B'), (${ids.foreignProject}, ${otherSpace}, 'Other Space')`;
+    await db.client`insert into public.documents (id, space_id, kind, title, reading_status, brain_status) values
+      (${ids.documentA}, ${space}, 'web', 'Atlatl Research A', 'later', 'evergreen'),
+      (${ids.secondDocumentA}, ${space}, 'web', 'Atlatl Research A2', 'later', 'evergreen'),
+      (${ids.documentB}, ${space}, 'web', 'Atlatl Research B', 'later', 'evergreen')`;
+    await db.client`insert into public.highlights (id, space_id, document_id, text, content_hash) values
+      (${ids.highlightA}, ${space}, ${ids.secondDocumentA}, 'Atlatl shared passage', 'b19-e2e-shared'),
+      (${ids.highlightB}, ${space}, ${ids.documentB}, 'Atlatl private passage', 'b19-e2e-private')`;
+    await db.client`insert into public.notes (id, space_id, title, slug, body_markdown) values
+      (${ids.noteA}, ${space}, 'Atlatl Note A', 'atlatl-note-a', 'Atlatl shared Note'),
+      (${ids.noteB}, ${space}, 'Atlatl Note B', 'atlatl-note-b', 'Atlatl private Note')`;
+    await db.client`insert into public.project_items (space_id, project_id, document_id, note_id) values
+      (${space}, ${ids.projectA}, ${ids.documentA}, null),
+      (${space}, ${ids.projectA}, ${ids.secondDocumentA}, null),
+      (${space}, ${ids.projectA}, null, ${ids.noteA}),
+      (${space}, ${ids.projectB}, ${ids.documentB}, null),
+      (${space}, ${ids.projectB}, null, ${ids.noteB})`;
+    await db.client`insert into public.chunks (space_id, document_id, highlight_id, note_id, content) values
+      (${space}, ${ids.secondDocumentA}, ${ids.highlightA}, null, 'Atlatl shared passage'),
+      (${space}, ${ids.documentB}, ${ids.highlightB}, null, 'Atlatl private passage'),
+      (${space}, ${ids.documentA}, null, null, 'Atlatl full shared source'),
+      (${space}, ${ids.documentB}, null, null, 'Atlatl full private source'),
+      (${space}, null, null, ${ids.noteA}, 'Atlatl shared Note')`;
+    await db.client`insert into public.document_snapshots (space_id, document_id, markdown_content, extracted_with, content_hash)
+      values (${space}, ${ids.documentA}, 'Atlatl full shared source', 'defuddle', 'a-archive'),
+             (${space}, ${ids.documentB}, 'Atlatl full private source', 'defuddle', 'b-archive')`;
+    await db.client`insert into public.knowledge_links (space_id, from_type, from_id, to_type, to_id, relation) values
+      (${space}, 'note', ${ids.noteA}, 'highlight', ${ids.highlightA}, 'supports'),
+      (${space}, 'note', ${ids.noteA}, 'highlight', ${ids.highlightB}, 'supports'),
+      (${space}, 'note', ${ids.noteB}, 'note', ${ids.noteA}, 'backlink')`;
+    await db.client`insert into public.recall_cards (space_id, highlight_id, mode, front, back) values
+      (${space}, ${ids.highlightA}, 'qa', 'Shared question', 'Shared answer'),
+      (${space}, ${ids.highlightB}, 'qa', 'Private question', 'Private answer')`;
+    await db.client`insert into private.api_tokens (id, space_id, name, token_hash, scopes)
+      values (${ids.tokenA}, ${space}, 'Project PAT', ${hash(pat)}, ${API_SCOPES}),
+             (${ids.tokenB}, ${otherSpace}, 'Foreign PAT', ${hash(B)}, ${API_SCOPES})`;
+    const keys = await generateKeyPair("ES256");
+    const jwk = {
+      ...(await exportJWK(keys.publicKey)),
+      kid: "b19",
+      alg: "ES256",
+    };
+    ownerJwt = await new SignJWT({ role: "authenticated" })
+      .setSubject(A)
+      .setProtectedHeader({ alg: "ES256", kid: "b19" })
+      .setExpirationTime("30m")
+      .sign(keys.privateKey);
+    app = createApiApp({
+      spaceDb: db,
+      issuerBaseUrl: issuer,
+      portalBaseUrl: portal,
+      jobTransport: createInMemoryJobTransport(),
+      jwks: {
+        jwksUrl: "https://jwks.almetia.test",
+        fetchFn: async () => Response.json({ keys: [jwk] }),
+      },
+    });
+  });
+
+  afterAll(async () => {
+    await db.client`delete from auth.users where id in (${A}, ${B})`;
+    await db.client`delete from private.oauth_clients where name = ${"B19 client " + A}`;
+    await db.close();
+  });
+
+  function rest(path: string, token: string, body?: unknown, method = "POST") {
+    return app.request(
+      "/v1" + path,
+      body === undefined
+        ? { headers: auth(token) }
+        : {
+            method,
+            headers: { ...auth(token), "content-type": "application/json" },
+            body: JSON.stringify(body),
+          },
+    );
+  }
+
+  async function createGrant(operations: readonly string[]) {
+    const response = await rest("/grants", ownerJwt, {
+      label: "Research access",
+      projectIds: [ids.projectA],
+      operations,
+      credential: { kind: "pat", apiTokenId: ids.tokenA },
+      expiresAt: liveExpiry(),
+    });
+    expect(response.status).toBe(200);
+    return idOutput.parse(await response.json()).id;
+  }
+
+  test("keeps SQL privileges closed and checks Space tenancy and calendar expiry [criterion:B19-SQL-1] [control:b19-grant-sql] [prop:b19-grant-rls-isolation]", async () => {
+    await expect(db.client`insert into public.agent_grants (space_id, api_token_id, label, operations, expires_at)
+      values (${space}, ${ids.tokenB}, 'Wrong Space', array['projects:read'], now() + interval '1 day')`).rejects.toMatchObject(
+      { code: "23503" },
+    );
+    await expect(db.client`insert into public.agent_grants (space_id, api_token_id, label, operations, expires_at)
+      values (${space}, ${ids.tokenA}, 'Too far', array['projects:read'], now() + interval '366 days')`).rejects.toMatchObject(
+      { code: "23514" },
+    );
+    const [privileges] = await db.client`select
+      has_table_privilege('almetia_agent', 'public.sources', 'select') as sources_read,
+      has_table_privilege('almetia_agent', 'public.projects', 'insert') as projects_insert,
+      has_table_privilege('almetia_agent', 'public.learning_enrolments', 'insert') as learning_insert`;
+    expect(privileges).toMatchObject({
+      sources_read: false,
+      projects_insert: false,
+      learning_insert: false,
+    });
+    expect(await (await rest("/projects", pat)).json()).toMatchObject({
+      projects: expect.arrayContaining(
+        [
+          { id: ids.projectB, name: "Project B", documentCount: 1 },
+          { id: ids.projectA, name: "Project A", documentCount: 2 },
+        ].map((row) => expect.objectContaining(row)),
+      ),
+    });
+    grantId = await createGrant(baseOperations);
+    await expect(db.client`insert into public.agent_grant_projects (space_id, grant_id, project_id)
+      values (${space}, ${grantId}, ${ids.foreignProject})`).rejects.toMatchObject(
+      { code: "23503" },
+    );
+  });
+
+  test("scopes IDs, counts, search, related Highlights, Notes, and Snapshots [criterion:B19-ISOLATION-1] [control:b19-source-gate] [prop:b19-source-read-gate]", async () => {
+    const projectList = await rest("/projects", pat);
+    expect(projectList.status).toBe(200);
+    expect(await projectList.json()).toMatchObject({
+      projects: [
+        { id: ids.projectA, documentCount: 2, highlightCount: 1, noteCount: 1 },
+      ],
+    });
+    expect(
+      (await rest(`/projects/detail?id=${ids.projectB}`, pat)).status,
+    ).toBe(404);
+    expect(
+      (await rest(`/documents/detail?documentId=${ids.documentB}`, pat)).status,
+    ).toBe(404);
+    expect(
+      await (
+        await rest(`/documents/detail?documentId=${ids.documentA}`, pat)
+      ).json(),
+    ).toMatchObject({ document: { id: ids.documentA }, snapshot: null });
+    const search = z
+      .object({ hits: z.array(z.object({ content: z.string() })) })
+      .parse(
+        await (await rest("/brain/search?query=Atlatl&scope=all", pat)).json(),
+      );
+    expect(search.hits.map(({ content }) => content)).toContain(
+      "Atlatl shared passage",
+    );
+    expect(
+      search.hits.every(
+        ({ content }) => !/private|full shared source/i.test(content),
+      ),
+    ).toBe(true);
+    expect(
+      await (
+        await rest(
+          `/brain/search?query=Atlatl&scope=all&projectId=${ids.projectB}`,
+          pat,
+        )
+      ).json(),
+    ).toMatchObject({ hits: [] });
+    const related = await rest(
+      `/brain/related-highlights?documentId=${ids.documentA}&query=Atlatl`,
+      pat,
+    );
+    expect(related.status).toBe(200);
+    expect(await related.json()).toMatchObject({
+      related: [{ highlightId: ids.highlightA, sourceKind: null }],
+    });
+    const note = await rest(`/notes/detail?id=${ids.noteA}`, pat);
+    expect(note.status).toBe(200);
+    expect(await note.json()).toMatchObject({
+      note: { id: ids.noteA },
+      outgoingLinks: [{ toId: ids.highlightA }],
+      backlinks: [],
+    });
+    expect(await (await rest("/notes", pat)).json()).toMatchObject({
+      notes: [{ id: ids.noteA, outgoingLinkCount: 1, backlinkCount: 0 }],
+    });
+    expect((await rest(`/notes/detail?id=${ids.noteB}`, pat)).status).toBe(404);
+    const preview = await rest(
+      `/grants/preview?projectIds=${ids.projectA}&operations=${baseOperations.join(",")}`,
+      ownerJwt,
+    );
+    expect(preview.status).toBe(200);
+    expect(await preview.json()).toMatchObject({
+      projectCount: 1,
+      documentCount: 2,
+      highlightCount: 1,
+      noteCount: 1,
+      recallCardCount: 1,
+      snapshotsShared: false,
+    });
+    await db.client`update public.agent_grants set operations = array_append(operations, 'source:read') where id = ${grantId}`;
+    expect(
+      await (
+        await rest(`/documents/detail?documentId=${ids.documentA}`, pat)
+      ).json(),
+    ).toMatchObject({
+      snapshot: { markdownContent: "Atlatl full shared source" },
+    });
+    expect(
+      await (await rest("/brain/search?query=Atlatl&scope=all", pat)).json(),
+    ).toMatchObject({
+      hits: expect.arrayContaining([
+        expect.objectContaining({ content: "Atlatl full shared source" }),
+      ]),
+    });
+  });
+
+  test("keeps call audit after failure and denies a revoked grant immediately [criterion:B19-AUDIT-1] [control:b19-audit-revoke] [prop:b19-audit-revoke]", async () => {
+    expect((await rest("/space/me", pat)).status).toBe(403);
+    expect((await rest("/export", pat, {})).status).toBe(403);
+    expect(
+      (
+        await rest("/projects/items", pat, {
+          projectId: ids.projectA,
+          items: [{ kind: "highlight", highlightId: ids.highlightB }],
+        })
+      ).status,
+    ).toBe(404);
+    expect(
+      (
+        await rest("/projects/items", pat, {
+          projectId: ids.projectB,
+          items: [{ kind: "highlight", highlightId: ids.highlightA }],
+        })
+      ).status,
+    ).toBe(404);
+    expect(
+      (
+        await rest("/projects/items", pat, {
+          projectId: ids.projectA,
+          items: [{ kind: "highlight", highlightId: ids.highlightA }],
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await rest(
+          "/highlights",
+          pat,
+          { id: ids.highlightA, note: "Audited annotation" },
+          "PATCH",
+        )
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await rest(
+          "/notes",
+          pat,
+          { id: ids.noteA, bodyMarkdown: "Atlatl audited Note" },
+          "PATCH",
+        )
+      ).status,
+    ).toBe(200);
+    const audit = await rest(`/grants/events?id=${grantId}`, ownerJwt);
+    expect(audit.status).toBe(200);
+    expect(await audit.json()).toMatchObject({
+      events: expect.arrayContaining([
+        expect.objectContaining({
+          kind: "call",
+          door: "space.me",
+          outcome: "denied",
+        }),
+        expect.objectContaining({
+          kind: "call",
+          door: "export.create",
+          outcome: "denied",
+        }),
+        expect.objectContaining({
+          kind: "call",
+          door: "projects.addItems",
+          outcome: "denied",
+        }),
+        expect.objectContaining({
+          kind: "call",
+          door: "projects.addItems",
+          outcome: "allowed",
+        }),
+        expect.objectContaining({
+          kind: "write",
+          tableName: "highlights",
+          rowId: ids.highlightA,
+          operation: "update",
+        }),
+        expect.objectContaining({
+          kind: "write",
+          tableName: "notes",
+          rowId: ids.noteA,
+          operation: "update",
+        }),
+      ]),
+    });
+    await db.client`update public.spaces set plan = 'trial', trial_ends_at = now() - interval '1 hour' where id = ${space}`;
+    expect(
+      (
+        await rest(
+          "/highlights",
+          pat,
+          { id: ids.highlightA, note: "Should fail" },
+          "PATCH",
+        )
+      ).status,
+    ).toBe(402);
+    expect((await rest("/export", ownerJwt, {})).status).toBe(200);
+    expect(
+      (await rest("/grants/revoke", ownerJwt, { id: grantId })).status,
+    ).toBe(200);
+    const denied = await rest("/projects", pat);
+    expect(denied.status).toBe(403);
+    expect(await denied.json()).toMatchObject({ error: "grant_inactive" });
+    await db.client`update public.spaces set trial_ends_at = now() + interval '1 day' where id = ${space}`;
+  });
+
+  test("negotiates MCP OAuth, binds consent atomically, and filters tools [criterion:B19-OAUTH-PARITY-1] [control:b19-oauth-parity] [prop:b19-oauth-parity]", async () => {
+    const inventory = inspectDoorInventory(appRouter);
+    expect(inventory.unannotated).toEqual([]);
+    expect(
+      inventory.exposed.every((door) => door.agentPolicy !== undefined),
+    ).toBe(true);
+    const unauth = await app.request("/mcp", { method: "POST" });
+    expect(unauth.status).toBe(401);
+    expect(unauth.headers.get("www-authenticate")).toBe(
+      `Bearer resource_metadata="${issuer}/.well-known/oauth-protected-resource"`,
+    );
+    const redirectUri = "http://127.0.0.1:4777/callback";
+    const registered = await app.request("/oauth/register", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        client_name: "B19 client " + A,
+        redirect_uris: [redirectUri],
+        token_endpoint_auth_method: "none",
+      }),
+    });
+    expect(registered.status).toBe(201);
+    const registration = z
+      .object({ client_id: z.string(), redirect_uris: z.array(z.string()) })
+      .parse(await registered.json());
+    expect(registration.redirect_uris).toEqual([redirectUri]);
+    const clientId = registration.client_id;
+    const codeVerifier = "V".repeat(48);
+    const password = {
+      codeChallenge: createHash("sha256")
+        .update(codeVerifier)
+        .digest("base64url"),
+      codeChallengeMethod: "S256",
+    };
+    const query = new URLSearchParams({
+      client_id: clientId,
+      response_type: "code",
+      redirect_uri: redirectUri,
+      code_challenge: password.codeChallenge,
+      code_challenge_method: "S256",
+      state: "preserve-this-state",
+    });
+    const redirect = await app.request("/oauth/authorize?" + query.toString());
+    expect(redirect.status).toBe(302);
+    expect(redirect.headers.get("location")).toBe(
+      portal + "/oauth/authorize?" + query.toString(),
+    );
+    const consent = {
+      clientId,
+      redirectUri,
+      ...password,
+      operations: ["documents:read"],
+      expiresAt: liveExpiry(),
+      label: "Reader",
+      state: "preserve-this-state",
+    };
+    const authorize = (projectId: string) =>
+      app.request("/oauth/authorize", {
+        method: "POST",
+        headers: { ...auth(ownerJwt), "content-type": "application/json" },
+        body: JSON.stringify({ ...consent, projectIds: [projectId] }),
+      });
+    expect((await authorize(ids.foreignProject)).status).toBe(400);
+    expect(
+      await db.client`select id from public.agent_grants where oauth_client_id = ${clientId}`,
+    ).toHaveLength(0);
+    expect(
+      await db.client`select code_hash from private.oauth_codes where client_id = ${clientId}`,
+    ).toHaveLength(0);
+
+    const issued = await authorize(ids.projectA);
+    expect(issued.status).toBe(201);
+    const { code, redirectUrl } = z
+      .object({ code: z.string(), redirectUrl: z.url() })
+      .parse(await issued.json());
+    expect(new URL(redirectUrl).searchParams.get("state")).toBe(
+      "preserve-this-state",
+    );
+    const exchange = (verifier: string) =>
+      app.request("/oauth/token", {
+        method: "POST",
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          client_id: clientId,
+          redirect_uri: redirectUri,
+          code,
+          code_verifier: verifier,
+          resource: issuer + "/mcp",
+        }),
+      });
+    expect((await exchange("X".repeat(48))).status).toBe(400);
+    const oauth = await exchange(codeVerifier);
+    expect(oauth.status).toBe(200);
+    const { access_token: token } = z
+      .object({ access_token: z.string() })
+      .parse(await oauth.json());
+    expect((await exchange(codeVerifier)).status).toBe(400);
+    expect(await (await rest("/documents", token)).json()).toMatchObject({
+      documents: expect.arrayContaining([
+        expect.objectContaining({ id: ids.documentA }),
+      ]),
+    });
+    expect(
+      (await rest(`/documents/detail?documentId=${ids.documentB}`, token))
+        .status,
+    ).toBe(404);
+    const response = await app.request("/mcp", {
+      method: "POST",
+      headers: { ...mcpHeaders, ...auth(token) },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    });
+    expect(response.status).toBe(200);
+    const tools = z
+      .object({
+        result: z.object({ tools: z.array(z.object({ name: z.string() })) }),
+      })
+      .parse(await response.json());
+    expect(tools.result.tools.map(({ name }) => name).sort()).toEqual([
+      "documents_get",
+      "documents_list",
+    ]);
+    expect((await authorize(ids.foreignProject)).status).toBe(400);
+    expect((await rest("/documents", token)).status).toBe(200);
+  });
+
+  test("mounts Settings and OAuth consent over tRPC using the shared controls [criterion:B19-UI-1] [control:b19-portal-grants]", async () => {
+    const result = Bun.spawnSync(
+      [
+        "bun",
+        "test",
+        "apps/app/src/test/agent-grants.test.tsx",
+        "tooling/ui-controls.test.ts",
+      ],
+      {
+        cwd: new URL("../../..", import.meta.url).pathname,
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
+    expect({
+      status: result.exitCode,
+      errors: result.exitCode === 0 ? "" : result.stderr.toString(),
+    }).toEqual({ status: 0, errors: "" });
+  });
+});

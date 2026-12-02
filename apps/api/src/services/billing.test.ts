@@ -19,7 +19,8 @@ import { eq, sql } from "drizzle-orm";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { z } from "zod";
 import { createApiApp } from "../app";
-import { ALL_SCOPES, type FetchLike, sha256Hex } from "../auth/jwks";
+import { API_SCOPES } from "@almetia/schemas";
+import { type FetchLike, sha256Hex } from "../auth/jwks";
 import {
   signStripeWebhookPayload,
   verifyStripeWebhookSignature,
@@ -623,7 +624,7 @@ describe("B18 billing lifecycle, entitlement gate, and D16 weekly loop metrics",
     const patToken = `alm_pat_b18_gate_${randomUUID().replace(/-/g, "")}`;
     await spaceDb.client`
       insert into private.api_tokens (space_id, name, token_hash, scopes)
-      values (${expiredSpaceId}, 'b18-gate-pat', ${sha256Hex(patToken)}, ${[...ALL_SCOPES]})
+      values (${expiredSpaceId}, 'b18-gate-pat', ${sha256Hex(patToken)}, ${[...API_SCOPES]})
     `;
     const [patRow] = await spaceDb.client<{ id: string }[]>`
       select id from private.api_tokens where token_hash = ${sha256Hex(patToken)} limit 1
@@ -668,6 +669,16 @@ describe("B18 billing lifecycle, entitlement gate, and D16 weekly loop metrics",
       .update(verifier, "utf8")
       .digest("base64url");
 
+    const [project] = await spaceDb.client<{ id: string }[]>`
+      insert into public.projects (space_id, name) values (${expiredSpaceId}, 'B18 Billing Grant Project') returning id
+    `;
+    if (project === undefined) throw new Error("Expected grant Project");
+    const grantSelection = {
+      projectIds: [project.id],
+      operations: ["projects:write"],
+      label: "B18 billing grant",
+      expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+    };
     const authActiveResp = await app.request("/oauth/authorize", {
       method: "POST",
       headers: {
@@ -679,12 +690,8 @@ describe("B18 billing lifecycle, entitlement gate, and D16 weekly loop metrics",
         redirectUri: "https://client.example/cb",
         codeChallenge: challenge,
         codeChallengeMethod: "S256",
-        scopes: [
-          "space:read",
-          "documents:read",
-          "documents:write",
-          "brain:read",
-        ],
+        ...grantSelection,
+        scopes: ["projects:read", "projects:write"],
       }),
     });
     expect(authActiveResp.status).toBe(201);
@@ -779,13 +786,16 @@ describe("B18 billing lifecycle, entitlement gate, and D16 weekly loop metrics",
     });
     expect(patWrite.status).toBe(402);
 
-    const oauthWrite = await app.request("/v1/documents/save-url", {
+    const oauthWrite = await app.request("/v1/projects/items", {
       method: "POST",
       headers: {
         "content-type": "application/json",
         authorization: `Bearer ${oauthToken}`,
       },
-      body: JSON.stringify({ url: "https://example.com/lapsed-oauth" }),
+      body: JSON.stringify({
+        projectId: project.id,
+        items: [{ kind: "document", documentId: ghostreaderDocId }],
+      }),
     });
     expect(oauthWrite.status).toBe(402);
 
@@ -797,10 +807,10 @@ describe("B18 billing lifecycle, entitlement gate, and D16 weekly loop metrics",
         id: 1,
         method: "tools/call",
         params: {
-          name: "brain_ghostreader",
+          name: "projects_add_items",
           arguments: {
-            documentId: ghostreaderDocId,
-            prompt: "Summarize my reading",
+            projectId: project.id,
+            items: [{ kind: "document", documentId: ghostreaderDocId }],
           },
         },
       }),
@@ -833,7 +843,8 @@ describe("B18 billing lifecycle, entitlement gate, and D16 weekly loop metrics",
         redirectUri: "https://client.example/cb",
         codeChallenge: challenge,
         codeChallengeMethod: "S256",
-        scopes: ["space:read"],
+        ...grantSelection,
+        scopes: ["projects:write"],
       }),
     });
     expect(oauthAuthorizeLapsed.status).toBe(402);

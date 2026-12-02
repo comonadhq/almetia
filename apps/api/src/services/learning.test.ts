@@ -16,7 +16,8 @@ import { and, eq } from "drizzle-orm";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { z } from "zod";
 import { createApiApp } from "../app";
-import { ALL_SCOPES, type SpacePrincipal } from "../auth/jwks";
+import { API_SCOPES } from "@almetia/schemas";
+import { type SpacePrincipal } from "../auth/jwks";
 import { pullSpaceDelta, pushSpaceOps } from "./sync";
 
 const DB_URL =
@@ -124,7 +125,7 @@ describe("B13 learning enrolments, review events, project pause, scopes, and syn
 
     recallReadOnlyPat = await createPat("recall-read-only", ["recall:read"]);
     recallWriteOnlyPat = await createPat("recall-write-only", ["recall:write"]);
-    fullPat = await createPat("b13-full", [...ALL_SCOPES]);
+    fullPat = await createPat("b13-full", [...API_SCOPES]);
   });
 
   afterAll(async () => {
@@ -639,7 +640,7 @@ describe("B13 learning enrolments, review events, project pause, scopes, and syn
       kind: "jwt",
       userId: USER_ID,
       spaceId,
-      scopes: [...ALL_SCOPES],
+      scopes: [...API_SCOPES],
       plan: "beta",
       trialEndsAt: null,
     };
@@ -898,7 +899,7 @@ describe("B13 learning enrolments, review events, project pause, scopes, and syn
       kind: "jwt",
       userId: USER_ID,
       spaceId,
-      scopes: [...ALL_SCOPES],
+      scopes: [...API_SCOPES],
       plan: "beta",
       trialEndsAt: null,
     };

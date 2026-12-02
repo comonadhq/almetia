@@ -7,6 +7,7 @@ import {
   ThemeSwitch,
 } from "@almetia/ui";
 import Link from "next/link";
+import { AgentGrantsManager } from "@/components/settings/agent-grants-manager";
 import { BillingCard } from "@/components/settings/billing-card";
 import { DeleteSpaceCard } from "@/components/settings/delete-space-card";
 import { ExportRestoreCard } from "@/components/settings/export-restore-card";
@@ -22,8 +23,8 @@ export default function SettingsPage() {
         </h1>
         <p className="mt-1 text-sm text-muted-foreground">
           Manage your trial or subscription plan, weekly reading loop, theme
-          preferences, Personal Access Tokens, portable Space exports, and
-          account deletion.
+          preferences, Personal Access Tokens, Agent Grants, portable Space
+          exports, and account deletion.
         </p>
       </header>
 
@@ -44,6 +45,8 @@ export default function SettingsPage() {
       </Card>
 
       <TokensManager />
+
+      <AgentGrantsManager />
 
       <ExportRestoreCard />
 

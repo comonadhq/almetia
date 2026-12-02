@@ -581,12 +581,13 @@ export async function addProjectItems(
     readonly projectId: string;
     readonly items: readonly ItemSubject[];
   },
+  lockMembers = true,
 ): Promise<ProjectOutcome<ProjectItemsAddResult>> {
   const uniqueItems = deduplicateSubjects(input.items);
 
   try {
     return await tx.transaction(async (sp) => {
-      const projectRows = await sp
+      const projectQuery = sp
         .select({ id: projects.id })
         .from(projects)
         .where(
@@ -596,8 +597,10 @@ export async function addProjectItems(
             isNull(projects.deletedAt),
           ),
         )
-        .limit(1)
-        .for("share");
+        .limit(1);
+      const projectRows = await (lockMembers
+        ? projectQuery.for("share")
+        : projectQuery);
       if (projectRows[0] === undefined) {
         return { kind: "not_found", message: "Project not found" } as const;
       }
@@ -624,7 +627,7 @@ export async function addProjectItems(
       }
 
       if (docIds.length > 0) {
-        const foundDocs = await sp
+        const query = sp
           .select({ id: documents.id })
           .from(documents)
           .where(
@@ -634,8 +637,8 @@ export async function addProjectItems(
               isNull(documents.deletedAt),
             ),
           )
-          .orderBy(asc(documents.id))
-          .for("share");
+          .orderBy(asc(documents.id));
+        const foundDocs = await (lockMembers ? query.for("share") : query);
         if (foundDocs.length !== docIds.length) {
           return {
             kind: "not_found",
@@ -645,7 +648,7 @@ export async function addProjectItems(
       }
 
       if (hlIds.length > 0) {
-        const foundHighlights = await sp
+        const query = sp
           .select({ id: highlights.id })
           .from(highlights)
           .where(
@@ -655,8 +658,10 @@ export async function addProjectItems(
               isNull(highlights.deletedAt),
             ),
           )
-          .orderBy(asc(highlights.id))
-          .for("share");
+          .orderBy(asc(highlights.id));
+        const foundHighlights = await (lockMembers
+          ? query.for("share")
+          : query);
         if (foundHighlights.length !== hlIds.length) {
           return {
             kind: "not_found",
@@ -666,7 +671,7 @@ export async function addProjectItems(
       }
 
       if (noteIds.length > 0) {
-        const foundNotes = await sp
+        const query = sp
           .select({ id: notes.id })
           .from(notes)
           .where(
@@ -676,8 +681,8 @@ export async function addProjectItems(
               isNull(notes.deletedAt),
             ),
           )
-          .orderBy(asc(notes.id))
-          .for("share");
+          .orderBy(asc(notes.id));
+        const foundNotes = await (lockMembers ? query.for("share") : query);
         if (foundNotes.length !== noteIds.length) {
           return {
             kind: "not_found",
@@ -737,8 +742,9 @@ export async function removeProjectItems(
     readonly projectId: string;
     readonly items: readonly ItemSubject[];
   },
+  lockProject = true,
 ): Promise<ProjectOutcome<ProjectItemsRemoveResult>> {
-  const projectRows = await tx
+  const projectQuery = tx
     .select({ id: projects.id })
     .from(projects)
     .where(
@@ -748,8 +754,10 @@ export async function removeProjectItems(
         isNull(projects.deletedAt),
       ),
     )
-    .limit(1)
-    .for("share");
+    .limit(1);
+  const projectRows = await (lockProject
+    ? projectQuery.for("share")
+    : projectQuery);
   if (projectRows[0] === undefined) {
     return { kind: "not_found", message: "Project not found" };
   }
