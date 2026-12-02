@@ -631,6 +631,33 @@ describe("B19 Agent Grant lifecycle", () => {
         unreadCardId,
       );
 
+      const enrolmentsSchema = z.object({
+        enrolments: z.array(z.object({ highlightId: z.string().nullable() })),
+      });
+      const projectEnrolmentsRes = await rest(
+        `/learning/enrolments?projectId=${ids.projectA}`,
+        recallPat,
+      );
+      expect(projectEnrolmentsRes.status).toBe(200);
+      expect(
+        enrolmentsSchema
+          .parse(await projectEnrolmentsRes.json())
+          .enrolments.map((row) => row.highlightId),
+      ).toContain(inheritedHighlightId);
+
+      await db.client`update private.api_tokens set scopes = array['projects:read', 'recall:read'] where id = ${recallTokenId}`;
+      await db.client`update public.agent_grants set operations = array['projects:read', 'recall:read'] where api_token_id = ${recallTokenId}`;
+      const recallOnlyEnrolmentsRes = await rest(
+        `/learning/enrolments?projectId=${ids.projectA}`,
+        recallPat,
+      );
+      expect(recallOnlyEnrolmentsRes.status).toBe(200);
+      expect(
+        enrolmentsSchema
+          .parse(await recallOnlyEnrolmentsRes.json())
+          .enrolments.map((row) => row.highlightId),
+      ).toContain(inheritedHighlightId);
+
       const agentQueueRes = await rest("/recall/daily", recallPat);
       expect(agentQueueRes.status).toBe(200);
       const agentQueue = recallQueueSchema.parse(await agentQueueRes.json());

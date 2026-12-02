@@ -352,6 +352,20 @@ as $$
      and not exists (select 1 from subject_projects where not learning_paused)
 $$;
 
+create or replace function private.grant_recall_highlight_links()
+returns table (highlight_id uuid, document_id uuid)
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select h.id, h.document_id
+  from public.highlights h
+  where h.deleted_at is null
+    and h.space_id in (select private.space_ids_for_user())
+    and h.id in (select private.grant_highlight_ids('recall:read'))
+$$;
+
 create or replace function private.record_grant_call(door_name text, call_outcome text)
 returns void
 language sql
@@ -391,6 +405,7 @@ revoke all on function private.grant_note_ids(text) from public, anon;
 revoke all on function private.highlight_from_unread_none_document(uuid) from public, anon, authenticated;
 revoke all on function private.highlight_search_eligible(uuid, text) from public, anon, authenticated;
 revoke all on function private.subject_paused_by_project(uuid, uuid) from public, anon, authenticated;
+revoke all on function private.grant_recall_highlight_links() from public, anon, authenticated;
 revoke all on function private.record_grant_call(text, text) from public, anon, authenticated;
 revoke all on function private.audit_agent_write() from public, anon, authenticated;
 grant execute on function private.current_grant_id() to almetia_agent;
@@ -401,6 +416,7 @@ grant execute on function private.grant_note_ids(text) to almetia_agent;
 grant execute on function private.highlight_from_unread_none_document(uuid) to almetia_agent;
 grant execute on function private.highlight_search_eligible(uuid, text) to almetia_agent;
 grant execute on function private.subject_paused_by_project(uuid, uuid) to almetia_agent;
+grant execute on function private.grant_recall_highlight_links() to almetia_agent;
 grant execute on function private.record_grant_call(text, text) to almetia_agent;
 
 grant select on table public.projects to almetia_agent;

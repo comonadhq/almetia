@@ -514,16 +514,31 @@ export async function resolveSpaceProjectPauseScope(
 
   const activeHighlights =
     highlightFilters.length > 0
-      ? await tx
-          .select({ id: highlights.id, documentId: highlights.documentId })
-          .from(highlights)
-          .where(
-            and(
-              eq(highlights.spaceId, spaceId),
-              isNull(highlights.deletedAt),
-              or(...highlightFilters),
+      ? isAgent
+        ? Array.from(
+            await tx.execute<{ id: string; document_id: string | null }>(
+              sql`select highlight_id::text as id, document_id::text as document_id from private.grant_recall_highlight_links()`,
             ),
           )
+            .map((row) => ({
+              id: row.id,
+              documentId: row.document_id,
+            }))
+            .filter(
+              (row) =>
+                allHlIds.has(row.id) ||
+                (row.documentId !== null && activeDocIds.has(row.documentId)),
+            )
+        : await tx
+            .select({ id: highlights.id, documentId: highlights.documentId })
+            .from(highlights)
+            .where(
+              and(
+                eq(highlights.spaceId, spaceId),
+                isNull(highlights.deletedAt),
+                or(...highlightFilters),
+              ),
+            )
       : [];
 
   const subjectMembershipCounts = new Map<
@@ -686,12 +701,15 @@ export async function listLearningEnrolments(
   tx: AlmetiaDb,
   spaceId: string,
   input: LearningListEnrolmentsInput,
+  options?: { readonly isAgent?: boolean },
 ): Promise<
   LearningOutcome<{ readonly enrolments: readonly LearningEnrolmentDto[] }>
 > {
   let allowedSubjectKeys: ReadonlySet<string> | null = null;
   if (input.projectId !== undefined) {
-    const scope = await resolveSpaceProjectPauseScope(tx, spaceId);
+    const scope = await resolveSpaceProjectPauseScope(tx, spaceId, {
+      isAgent: options?.isAgent ?? false,
+    });
     if (!scope.projectsById.has(input.projectId)) {
       return { kind: "not_found", message: "Project not found" };
     }

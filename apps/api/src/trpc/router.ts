@@ -4514,7 +4514,9 @@ export const appRouter = createTRPCRouter({
         const result = await runDomainEffect(
           withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
             Effect.promise(() =>
-              listLearningEnrolments(tx, ctx.principal.spaceId, input),
+              listLearningEnrolments(tx, ctx.principal.spaceId, input, {
+                isAgent: ctx.principal.grantId !== undefined,
+              }),
             ),
           ),
           layer,
