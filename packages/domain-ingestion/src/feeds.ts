@@ -51,7 +51,7 @@ export type FeedFetcherFn = (
 ) => Promise<GuardedResourceResult>;
 
 const MAX_POLL_ENTRIES_PER_RUN = 50;
-const MAX_SKIPPED_ENTRY_HASHES = 500;
+const SKIPPED_HASH_BYTES = 12;
 const MAX_PENDING_CACHE_IDS = 200;
 const CHUNK_INSERT_BATCH_SIZE = 200;
 
@@ -113,6 +113,44 @@ export function computeFeedEntryShortHash(entryKey: string): string {
     .update(entryKey, "utf8")
     .digest("hex")
     .slice(0, 16);
+}
+
+function computeFeedEntryExclusionHex(entryKey: string): string {
+  return createHash("sha256")
+    .update(entryKey, "utf8")
+    .digest()
+    .subarray(0, SKIPPED_HASH_BYTES)
+    .toString("hex");
+}
+
+function decodeSkippedEntryBlob(blob: string | null | undefined): Set<string> {
+  const result = new Set<string>();
+  if (blob === null || blob === undefined || blob.length === 0) return result;
+  const raw = Buffer.from(blob, "base64");
+  for (
+    let offset = 0;
+    offset + SKIPPED_HASH_BYTES <= raw.length;
+    offset += SKIPPED_HASH_BYTES
+  ) {
+    result.add(
+      raw.subarray(offset, offset + SKIPPED_HASH_BYTES).toString("hex"),
+    );
+  }
+  return result;
+}
+
+function encodeSkippedEntryBlob(
+  hexDigests: ReadonlySet<string>,
+): string | null {
+  if (hexDigests.size === 0) return null;
+  const buffers: Buffer[] = [];
+  for (const hex of hexDigests) {
+    if (hex.length === SKIPPED_HASH_BYTES * 2) {
+      buffers.push(Buffer.from(hex, "hex"));
+    }
+  }
+  if (buffers.length === 0) return null;
+  return Buffer.concat(buffers).toString("base64");
 }
 
 function escapeHtml(text: string): string {
@@ -1055,7 +1093,10 @@ export async function pollFeedSourceCore(
   const isInitialPoll =
     cursor.backfillCompleted !== true &&
     (cursor.initialBackfillLimit != null || loaded.lastSyncedAt === null);
-  const skippedHashesSet = new Set(cursor.skippedEntryHashes ?? []);
+  const legacySkippedHashesSet = new Set(cursor.skippedEntryHashes ?? []);
+  const skippedDigestSet = decodeSkippedEntryBlob(
+    cursor.skippedEntryHashesBlob,
+  );
   const effectiveLimit =
     input.maxEntries ??
     (isInitialPoll && cursor.initialBackfillLimit != null
@@ -1072,14 +1113,17 @@ export async function pollFeedSourceCore(
       if (entry === undefined) continue;
       if (selectedEntries.length < effectiveLimit) {
         selectedEntries.push(entry);
-      } else if (skippedHashesSet.size < MAX_SKIPPED_ENTRY_HASHES) {
-        skippedHashesSet.add(computeFeedEntryShortHash(entry.entryKey));
+      } else {
+        skippedDigestSet.add(computeFeedEntryExclusionHex(entry.entryKey));
       }
     }
   } else {
     const nonSkippedEntries: ParsedFeedEntry[] = [];
     for (const entry of parsedFeed.entries) {
-      if (skippedHashesSet.has(computeFeedEntryShortHash(entry.entryKey))) {
+      if (
+        skippedDigestSet.has(computeFeedEntryExclusionHex(entry.entryKey)) ||
+        legacySkippedHashesSet.has(computeFeedEntryShortHash(entry.entryKey))
+      ) {
         skippedFromBackfill += 1;
         continue;
       }
@@ -1273,10 +1317,7 @@ export async function pollFeedSourceCore(
         lastPolledAt: nowIso,
         lastError: null,
         failureCount: 0,
-        skippedEntryHashes: Array.from(skippedHashesSet).slice(
-          0,
-          MAX_SKIPPED_ENTRY_HASHES,
-        ),
+        skippedEntryHashesBlob: encodeSkippedEntryBlob(skippedDigestSet),
         pendingCacheDocumentIds: mergedPendingCacheIds,
       };
 

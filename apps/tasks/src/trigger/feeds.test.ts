@@ -438,6 +438,82 @@ describe("B23 Trigger.dev feed polling and rss/opml capture replay", () => {
     expect(materialized.shouldQueueCache).toBe(false);
   });
 
+  test("preserves backfill exclusions for feeds with more than 500 historical entries", async () => {
+    const [largeSource] = await spaceDb.db
+      .insert(sources)
+      .values({
+        spaceId: activeSpaceId,
+        kind: "rss",
+        name: "Large Archive Feed",
+        externalId: "https://large-archive.example.com/rss.xml",
+        cursor: { initialBackfillLimit: 5 },
+      })
+      .returning({ id: sources.id });
+    if (largeSource === undefined) throw new Error("Expected largeSource");
+
+    const buildArchiveRss = (
+      includeNewest: boolean,
+    ) => `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>Large Archive Feed</title>
+    <link>https://large-archive.example.com/</link>
+    ${
+      includeNewest
+        ? `<item>
+      <title>Brand New Post 601</title>
+      <link>https://large-archive.example.com/posts/601</link>
+      <guid>archive-post-601</guid>
+      <description>Short summary 601</description>
+    </item>`
+        : ""
+    }
+    ${Array.from(
+      { length: 600 },
+      (_, idx) => `<item>
+      <title>Archive Post ${idx + 1}</title>
+      <link>https://large-archive.example.com/posts/${idx + 1}</link>
+      <guid>archive-post-${idx + 1}</guid>
+      <description>Short summary ${idx + 1}</description>
+    </item>`,
+    ).join("\n")}
+  </channel>
+</rss>`;
+
+    let includeNewest = false;
+    let etag = '"archive-v1"';
+    const transport = createInMemoryJobTransport();
+    const feedFetcher = async (
+      url: string,
+    ): Promise<GuardedResourceResult> => ({
+      status: "ok",
+      statusCode: 200,
+      finalUrl: url,
+      contentType: "application/rss+xml",
+      etag,
+      lastModified: null,
+      body: buildArchiveRss(includeNewest),
+    });
+
+    const firstPoll = await executePollFeedSource(
+      { spaceId: activeSpaceId, sourceId: largeSource.id },
+      { spaceDb, jobTransport: transport, feedFetcher, aiLayer: FakeAiLayer },
+    );
+    expect(firstPoll.status).toBe("ok");
+    expect(firstPoll.entriesFound).toBe(600);
+    expect(firstPoll.entriesIngested).toBe(5);
+
+    includeNewest = true;
+    etag = '"archive-v2"';
+    const secondPoll = await executePollFeedSource(
+      { spaceId: activeSpaceId, sourceId: largeSource.id },
+      { spaceDb, jobTransport: transport, feedFetcher, aiLayer: FakeAiLayer },
+    );
+    expect(secondPoll.status).toBe("ok");
+    expect(secondPoll.entriesIngested).toBe(1);
+    expect(secondPoll.entriesDuplicate).toBe(600);
+  });
+
   test("replays rss and opml Capture Events cleanly", async () => {
     const [rssSource] = await spaceDb.db
       .insert(sources)
