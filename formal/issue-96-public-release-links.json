@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "specs": ["formal/issue-96-public-release-contract.md"],
+  "tests": ["tooling/ci-baseline.test.ts"],
+  "links": [
+    {
+      "criterion": "I96-LICENSE",
+      "controls": ["public-release-license"]
+    },
+    {
+      "criterion": "I96-REPO",
+      "controls": ["ci-baseline-metrics", "ci-baseline-sanitization"]
+    }
+  ],
+  "exemptions": []
+}

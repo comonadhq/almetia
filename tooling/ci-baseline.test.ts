@@ -137,7 +137,7 @@ describe("tooling/ci-baseline", () => {
 
     const rendered = formatBaselineMarkdown({
       schemaVersion: 1,
-      repository: "vahaah/almetia",
+      repository: "comonadhq/almetia",
       commitSha: "0facb6a",
       collectedAt: "2026-12-01T19:00:00Z",
       maxRunsPerWorkflow: 150,
@@ -177,5 +177,43 @@ describe("tooling/ci-baseline", () => {
       expect(rawJson).not.toMatch(pattern);
       expect(rawMd).not.toMatch(pattern);
     }
+  });
+
+  test("[control:public-release-license] root LICENSE, package.json, README, and deploy runbook match AGPL-3.0 on comonadhq/almetia", () => {
+    const licenseText = readFileSync(
+      resolve(import.meta.dir, "../LICENSE"),
+      "utf8",
+    );
+    expect(licenseText).toContain(
+      "Copyright (c) 2026-present Comonad Limited.",
+    );
+    expect(licenseText).toContain("GNU AFFERO GENERAL PUBLIC LICENSE");
+    expect(licenseText).toContain("Version 3, 19 November 2007");
+
+    const rootPkg = z
+      .object({ license: z.string() })
+      .parse(
+        JSON.parse(
+          readFileSync(resolve(import.meta.dir, "../package.json"), "utf8"),
+        ),
+      );
+    expect(rootPkg.license).toBe("AGPL-3.0-only");
+
+    const readme = readFileSync(
+      resolve(import.meta.dir, "../README.md"),
+      "utf8",
+    );
+    expect(readme).toContain("(./LICENSE)");
+    expect(readme).toContain("![Almetia](github.png)");
+    expect(
+      readFileSync(resolve(import.meta.dir, "../github.png")).length,
+    ).toBeGreaterThan(1024);
+
+    const deployRunbook = readFileSync(
+      resolve(import.meta.dir, "../docs/runbooks/deploy-production.md"),
+      "utf8",
+    );
+    expect(deployRunbook).toContain("comonadhq/almetia");
+    expect(deployRunbook).not.toContain("vahaah/almetia");
   });
 });

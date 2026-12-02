@@ -81,8 +81,8 @@ See [docs/runbooks/backups.md](./backups.md) for Supabase Pro PITR and logical `
 
 ## 4. Vercel (`apps/app` and `apps/web`, Comonad Team)
 
-- Portal: `comonad/almetia-app` (`prj_wQfwo6Ts1SCdNzzt4jXX9AlLm4pO`) linked to `vahaah/almetia` with `rootDirectory = apps/app` on `app.almetia.com`.
-- Marketing site: `comonad/almetia-web` (`prj_VqnP6gsOiJoB70VNODHMPQZ56DCO`) linked to `vahaah/almetia` with `rootDirectory = apps/web` on `almetia.com`.
+- Portal: `comonad/almetia-app` (`prj_wQfwo6Ts1SCdNzzt4jXX9AlLm4pO`) linked to `comonadhq/almetia` with `rootDirectory = apps/app` on `app.almetia.com`.
+- Marketing site: `comonad/almetia-web` (`prj_VqnP6gsOiJoB70VNODHMPQZ56DCO`) linked to `comonadhq/almetia` with `rootDirectory = apps/web` on `almetia.com`.
 
 ```bash
 vercel deploy --prod --scope comonad --yes

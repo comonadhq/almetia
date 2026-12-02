@@ -193,7 +193,7 @@ describe("tooling/ci-deploy-changes", () => {
     }
     expect(groups.size).toBe(deployJobs.length);
     expect(workflow.permissions?.actions).toBe("read");
-    const runsUrl = buildProductionRunsUrl("vahaah/almetia", "main");
+    const runsUrl = buildProductionRunsUrl("comonadhq/almetia", "main");
     expect(runsUrl).toContain("branch=main");
     expect(runsUrl).toContain("per_page=100");
     expect(runsUrl).not.toContain("event=push");

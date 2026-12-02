@@ -1,0 +1,187 @@
+{
+  "version": 1,
+  "change": "issue-96-public-release",
+  "base": "2e5bb164c1e67d61849e73d492d8193b6ef0b3ff",
+  "scope": [
+    {
+      "path": ".astack/proof/**",
+      "obligation": "I96-LICENSE"
+    },
+    {
+      "path": "LICENSE",
+      "obligation": "I96-LICENSE"
+    },
+    {
+      "path": "README.md",
+      "obligation": "I96-LICENSE"
+    },
+    {
+      "path": "docs/plans/almetia-pilot/index.md",
+      "obligation": "I96-REPO"
+    },
+    {
+      "path": "docs/runbooks/deploy-production.md",
+      "obligation": "I96-REPO"
+    },
+    {
+      "path": "formal/Issue96PublicRelease.cfg",
+      "obligation": "I96-LICENSE"
+    },
+    {
+      "path": "formal/Issue96PublicRelease.tla",
+      "obligation": "I96-LICENSE"
+    },
+    {
+      "path": "formal/issue-96-public-release-contract.md",
+      "obligation": "I96-LICENSE"
+    },
+    {
+      "path": "formal/issue-96-public-release-links.json",
+      "obligation": "I96-LICENSE"
+    },
+    {
+      "path": "github.png",
+      "obligation": "I96-LICENSE"
+    },
+    {
+      "path": "package.json",
+      "obligation": "I96-LICENSE"
+    },
+    {
+      "path": "tooling/ci-baseline.test.ts",
+      "obligation": "I96-LICENSE"
+    },
+    {
+      "path": "tooling/ci-baseline.ts",
+      "obligation": "I96-REPO"
+    },
+    {
+      "path": "tooling/ci-budgets.test.ts",
+      "obligation": "I96-REPO"
+    },
+    {
+      "path": "tooling/ci-deploy-changes.test.ts",
+      "obligation": "I96-REPO"
+    }
+  ],
+  "domain": {
+    "context": "Almetia",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "tooling/ci-baseline.ts",
+      "symbol": "formatBaselineMarkdown"
+    },
+    "terms": ["Space", "Document"],
+    "invariants": [
+      {
+        "name": "Repository never becomes public without AGPL-3.0 license, clean secret audit, and comonadhq repository references",
+        "modelRef": "NoPublicWithoutLicenseAndAudit"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0002-effect-stays-inside-domain-and-runtime-packages.md",
+        "decision": "D2"
+      }
+    ],
+    "controls": {
+      "matrix": "formal/issue-96-public-release-links.json",
+      "criteria": ["I96-LICENSE", "I96-REPO"]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "pure"
+    },
+    "objects": [
+      {
+        "name": "BaselineReport",
+        "link": {
+          "path": "tooling/ci-baseline.ts",
+          "symbol": "BaselineReport"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "formatBaselineMarkdown",
+        "from": "BaselineReport",
+        "to": "BaselineReport",
+        "link": {
+          "path": "tooling/ci-baseline.ts",
+          "symbol": "formatBaselineMarkdown"
+        },
+        "effects": []
+      }
+    ],
+    "composites": [],
+    "equality": "Exact LICENSE text, SPDX package.json license field, and comonadhq/almetia repository slug",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:public-release-license"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:ci-baseline-metrics"
+      }
+    ],
+    "typedWitness": "tooling/ci-baseline.test.ts"
+  },
+  "abstraction": {
+    "hides": "License metadata, public repository slug defaults, and pre-publication readiness checks behind root LICENSE, package.json, and tooling/ci-baseline.ts.",
+    "callersKnow": [
+      "Root LICENSE contains verbatim AGPL-3.0 text attributed to Comonad Limited and package.json declares AGPL-3.0-only.",
+      "Active tooling and documentation default to comonadhq/almetia."
+    ],
+    "deletionTest": "Deleting root LICENSE turns a public repository into All Rights Reserved and breaks public-release-license.",
+    "alternatives": [
+      {
+        "name": "Publish without a root LICENSE file and add it after flipping visibility",
+        "rejectedBecause": "Publishing before adding AGPL-3.0 leaves the public repository unlicensed during the release window."
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "tooling/ci-baseline.ts",
+          "symbol": "formatBaselineMarkdown"
+        },
+        "modelAction": "UpdateRepoOwner"
+      }
+    ],
+    "omitted": [
+      "Full-history secret scans with gitleaks and trufflehog run directly against the GitHub mirror and all 721 issue and PR comments."
+    ]
+  },
+  "model": {
+    "module": "formal/Issue96PublicRelease.tla",
+    "config": "formal/Issue96PublicRelease.cfg",
+    "dependencies": [],
+    "bounds": [
+      "Boolean readiness flags for AGPL-3.0 license, clean secret audit, and comonadhq owner update."
+    ],
+    "fairness": [
+      "Weak fairness on PrepareLicense, VerifySecrets, UpdateRepoOwner, and PublishRepo"
+    ],
+    "invariants": ["TypeOK", "NoPublicWithoutLicenseAndAudit"],
+    "properties": ["EventuallyPublished"]
+  },
+  "negative": {
+    "file": "formal/Issue96PublicRelease.tla",
+    "action": "PublishRepo",
+    "original": "  /\\ hasAgplLicense = TRUE",
+    "replacement": "  /\\ TRUE",
+    "defect": "Dropping the AGPL-3.0 license precondition permits publishing the repository without a LICENSE file.",
+    "expect": {
+      "kind": "invariant",
+      "name": "NoPublicWithoutLicenseAndAudit"
+    }
+  },
+  "limits": [
+    "Finite model checks the precondition ordering between license creation, secret verification, owner update, and public visibility.",
+    "Exact LICENSE text, SPDX metadata, and zero-secret verification are checked by unit tests, gitleaks, and trufflehog."
+  ]
+}
