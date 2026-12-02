@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "specs": ["formal/m6-plan-contract.md"],
+  "tests": ["tooling/m6-plan.test.ts"],
+  "links": [
+    {
+      "criterion": "M6-PLAN-EXIT",
+      "controls": ["m6-plan-exit"]
+    },
+    {
+      "criterion": "M6-PLAN-WAVES",
+      "controls": ["m6-plan-waves"]
+    }
+  ]
+}
