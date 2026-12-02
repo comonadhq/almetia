@@ -44,6 +44,7 @@ const USER_DELETE = "b1811111-1111-4111-8111-111111111104";
 const USER_METRICS = "b1811111-1111-4111-8111-111111111105";
 const USER_CHECKOUT_RACE = "b1811111-1111-4111-8111-111111111106";
 const USER_INVOICE_CANCELED = "b1811111-1111-4111-8111-111111111107";
+const USER_DELETE_RACE = "b1811111-1111-4111-8111-111111111108";
 const ALL_USERS = [
   USER_TRIAL,
   USER_EXPIRED,
@@ -52,6 +53,7 @@ const ALL_USERS = [
   USER_METRICS,
   USER_CHECKOUT_RACE,
   USER_INVOICE_CANCELED,
+  USER_DELETE_RACE,
 ];
 
 function createStubStripeClient(opts?: {
@@ -1633,5 +1635,94 @@ describe("B18 billing lifecycle, entitlement gate, and D16 weekly loop metrics",
     const status = BillingStatusSchema.parse(await statusResp.json());
     expect(status.plan).toBe("lapsed");
     expect(status.stripeSubscriptionStatus).toBe("unpaid");
+  });
+
+  test("serializes Space deletion with Checkout creation so no Checkout session escapes cleanup", async () => {
+    const deleteRaceSpaceId = spaceIds.get(USER_DELETE_RACE);
+    const deleteRaceJwt = jwts.get(USER_DELETE_RACE);
+    if (!deleteRaceSpaceId || !deleteRaceJwt) {
+      throw new Error("Expected seeded delete-race principal");
+    }
+
+    const checkoutCalls: { customerId: string; priceId: string }[] = [];
+    const stripeClient = createStubStripeClient({ checkoutCalls });
+
+    let signalAuthDeleteReached: () => void = () => {};
+    const authDeleteReached = new Promise<void>((resolve) => {
+      signalAuthDeleteReached = resolve;
+    });
+    let releaseAuthDelete: () => void = () => {};
+    const authDeleteGate = new Promise<void>((resolve) => {
+      releaseAuthDelete = resolve;
+    });
+
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/b18", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+      spaceDelete: {
+        supabaseUrl: "https://auth.local",
+        supabaseServiceRoleKey: "srv_b18_delete_race_key",
+        fetchFn: async () => {
+          signalAuthDeleteReached();
+          await authDeleteGate;
+          await spaceDb.client`delete from auth.users where id = ${USER_DELETE_RACE}`;
+          return new Response(JSON.stringify({ deleted: true }), {
+            status: 200,
+          });
+        },
+      },
+      billing: {
+        stripeClient,
+        priceIdMonthly: "price_monthly_10usd",
+        priceIdAnnual: "price_annual_96usd",
+        webhookSecret: STRIPE_WEBHOOK_SECRET,
+        defaultAppUrl: "http://localhost:3601",
+      },
+    });
+
+    const deletePromise = app.request("/v1/space", {
+      method: "DELETE",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${deleteRaceJwt}`,
+      },
+      body: JSON.stringify({ confirmation: SPACE_DELETE_CONFIRMATION }),
+    });
+
+    try {
+      await authDeleteReached;
+
+      let checkoutCompletedEarly = false;
+      const checkoutPromise = Promise.resolve(
+        app.request("/v1/billing/checkout", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${deleteRaceJwt}`,
+          },
+          body: JSON.stringify({ interval: "monthly" }),
+        }),
+      ).then((resp) => {
+        checkoutCompletedEarly = true;
+        return resp;
+      });
+
+      // Give the event loop a tick; shared advisory lock blocks Checkout until delete finishes.
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      expect(checkoutCompletedEarly).toBe(false);
+
+      releaseAuthDelete();
+
+      const [deleteResp, checkoutResp] = await Promise.all([
+        deletePromise,
+        checkoutPromise,
+      ]);
+      expect(deleteResp.status).toBe(200);
+      expect(checkoutResp.status).toBe(404);
+      expect(checkoutCalls).toHaveLength(0);
+    } finally {
+      releaseAuthDelete();
+    }
   });
 });

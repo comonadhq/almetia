@@ -112,6 +112,8 @@ export interface ApplyStripeWebhookResult {
   readonly plan: SpacePlan | null;
 }
 
+export const SPACE_BILLING_LOCK_NAMESPACE = "almetia:billing:checkout";
+
 const DEFAULT_APP_URL = "http://localhost:3601";
 const DEFAULT_ALLOWED_ORIGINS = [
   "http://localhost:3601",
@@ -466,7 +468,7 @@ export async function createCheckoutSession(
   return spaceDb.db.transaction(async (tx) => {
     await tx.execute(sql`
       select pg_advisory_xact_lock(
-        hashtext('almetia:billing:checkout'),
+        hashtext(${SPACE_BILLING_LOCK_NAMESPACE}),
         hashtext(${actor.spaceId})
       )
     `);
