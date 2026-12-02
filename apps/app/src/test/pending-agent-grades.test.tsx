@@ -117,12 +117,13 @@ test("displays observed agent evidence and runs Accept, Adjust (1 to 4), and Dis
 
   const requestedPaths: string[] = [];
   const resolvePayloads: unknown[] = [];
+  let serverQueue: PendingAgentReview[] = [item1, item2, item3];
 
   globalThis.fetch = (async (input, init) => {
     const url = new URL(String(input));
     requestedPaths.push(url.pathname);
     if (url.pathname === "/trpc/review.listPendingAgentReviews") {
-      return trpcOk({ pendingReviews: [item1, item2, item3] });
+      return trpcOk({ pendingReviews: serverQueue });
     }
     if (url.pathname === "/trpc/review.resolvePendingAgentReview") {
       const payload = readTrpcInput(String(input), init) as {
@@ -131,12 +132,11 @@ test("displays observed agent evidence and runs Accept, Adjust (1 to 4), and Dis
         rating?: 1 | 2 | 3 | 4;
       };
       resolvePayloads.push(payload);
-      const source = [item1, item2, item3].find(
-        (entry) => entry.id === payload.id,
-      );
+      const source = serverQueue.find((entry) => entry.id === payload.id);
       if (source === undefined) {
         return trpcError("NOT_FOUND", "Pending review not found", 404);
       }
+      serverQueue = serverQueue.filter((entry) => entry.id !== payload.id);
       const nextStatus =
         payload.action === "accept"
           ? "accepted"
@@ -258,4 +258,80 @@ test("shows an inline alert when resolving an expired pending agent review fails
   const alert = await screen.findByRole("alert");
   expect(alert.textContent).toContain("Pending agent review has expired");
   expect(screen.getByText("Expired question")).toBeDefined();
+});
+
+test("refills remaining pending grades after resolving a batch and reloads on refreshSignal", async () => {
+  const item1 = makePending(
+    PENDING_1_ID,
+    CARD_1_ID,
+    HL_1_ID,
+    "First queued card",
+    "Study Coach",
+    2,
+  );
+  const item2 = makePending(
+    PENDING_2_ID,
+    CARD_2_ID,
+    HL_2_ID,
+    "Next batch card",
+    "Study Coach",
+    3,
+  );
+  const item3 = makePending(
+    PENDING_3_ID,
+    CARD_3_ID,
+    HL_3_ID,
+    "Freshly arrived card",
+    "Quiz Bot",
+    4,
+  );
+
+  let listCalls = 0;
+  let remaining: PendingAgentReview[] = [item1, item2];
+
+  globalThis.fetch = (async (input, init) => {
+    const url = new URL(String(input));
+    if (url.pathname === "/trpc/review.listPendingAgentReviews") {
+      listCalls += 1;
+      if (listCalls === 1) {
+        return trpcOk({ pendingReviews: [item1] });
+      }
+      return trpcOk({ pendingReviews: remaining });
+    }
+    if (url.pathname === "/trpc/review.resolvePendingAgentReview") {
+      const payload = readTrpcInput(String(input), init) as { id: string };
+      const target = remaining.find((entry) => entry.id === payload.id);
+      if (target === undefined) {
+        return trpcError("NOT_FOUND", "Not found", 404);
+      }
+      remaining = remaining.filter((entry) => entry.id !== payload.id);
+      return trpcOk({
+        pendingReview: {
+          ...target,
+          status: "accepted",
+          resolvedRating: target.proposedRating,
+          resolvedEventId: CARD_1_ID,
+          resolvedAt: "2026-12-02T11:00:00.000Z",
+        },
+        eventId: CARD_1_ID,
+        card: null,
+      });
+    }
+    throw new Error(`Unexpected path ${url.pathname}`);
+  }) as typeof fetch;
+
+  const user = userEvent.setup();
+  const view = render(<PendingAgentGrades refreshSignal={0} />);
+  await screen.findByText("First queued card");
+
+  await user.click(
+    screen.getByRole("button", {
+      name: "Accept Hard grade from Study Coach",
+    }),
+  );
+  await screen.findByText("Next batch card");
+
+  remaining = [item2, item3];
+  view.rerender(<PendingAgentGrades refreshSignal={1} />);
+  await screen.findByText("Freshly arrived card");
 });

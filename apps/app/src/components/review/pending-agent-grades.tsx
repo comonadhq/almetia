@@ -16,12 +16,14 @@ import {
   toast,
 } from "@almetia/ui";
 import { Bot, Check, X } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   createApiClient,
   listPendingAgentReviews,
   resolvePendingAgentReview,
 } from "@/lib/api";
+
+const PENDING_PAGE_LIMIT = 50;
 
 const RATING_OPTIONS: readonly {
   readonly value: ReviewRating;
@@ -187,9 +189,11 @@ function PendingAgentGradeRow({
 
 export function PendingAgentGrades({
   offlineMode = false,
+  refreshSignal = 0,
   onResolved,
 }: {
   readonly offlineMode?: boolean;
+  readonly refreshSignal?: number;
   readonly onResolved?: () => void;
 }) {
   const [items, setItems] = useState<readonly PendingAgentReview[]>([]);
@@ -197,32 +201,43 @@ export function PendingAgentGrades({
   const [itemErrors, setItemErrors] = useState<
     Readonly<Record<string, string>>
   >({});
+  const requestSeqRef = useRef(0);
+  const hasMoreRef = useRef(false);
+
+  const fetchPending = useCallback(async () => {
+    if (offlineMode) {
+      return;
+    }
+    const seq = ++requestSeqRef.current;
+    try {
+      const result = await listPendingAgentReviews(createApiClient(), {
+        status: "pending",
+        includeExpired: false,
+        limit: PENDING_PAGE_LIMIT,
+      });
+      if (seq !== requestSeqRef.current) {
+        return;
+      }
+      hasMoreRef.current = result.pendingReviews.length >= PENDING_PAGE_LIMIT;
+      setItems(result.pendingReviews);
+    } catch {
+      if (seq === requestSeqRef.current) {
+        hasMoreRef.current = false;
+        setItems([]);
+      }
+    }
+  }, [offlineMode]);
 
   useEffect(() => {
     if (offlineMode) {
       return;
     }
-    let cancelled = false;
-    void listPendingAgentReviews(createApiClient(), {
-      status: "pending",
-      includeExpired: false,
-      limit: 50,
-    }).then(
-      (result) => {
-        if (!cancelled) {
-          setItems(result.pendingReviews);
-        }
-      },
-      () => {
-        if (!cancelled) {
-          setItems([]);
-        }
-      },
-    );
+    void refreshSignal;
+    void fetchPending();
     return () => {
-      cancelled = true;
+      requestSeqRef.current += 1;
     };
-  }, [offlineMode]);
+  }, [fetchPending, offlineMode, refreshSignal]);
 
   async function handleResolve(
     item: PendingAgentReview,
@@ -245,7 +260,8 @@ export function PendingAgentGrades({
               action: action === "accept" ? "accept" : "dismiss",
             };
       await resolvePendingAgentReview(client, input);
-      setItems((prev) => prev.filter((entry) => entry.id !== item.id));
+      const remaining = items.filter((entry) => entry.id !== item.id);
+      setItems(remaining);
       if (action === "dismiss") {
         toast.info("Pending agent grade dismissed.");
       } else if (action === "adjust" && rating !== undefined) {
@@ -254,6 +270,9 @@ export function PendingAgentGrades({
       } else {
         toast.success("Agent grade accepted.");
         onResolved?.();
+      }
+      if (remaining.length === 0 || hasMoreRef.current) {
+        void fetchPending();
       }
     } catch (error) {
       const message =
