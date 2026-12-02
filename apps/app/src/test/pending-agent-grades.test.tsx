@@ -2,8 +2,10 @@ import { afterEach, expect, test } from "bun:test";
 import type { PendingAgentReview } from "@almetia/schemas";
 import { ClientEventIdSchema } from "@almetia/schemas";
 import superjson from "superjson";
+import { clearOfflineStore } from "@/lib/offline-store";
 import { PendingAgentGrades } from "../components/review/pending-agent-grades";
 import {
+  act,
   cleanup,
   readTrpcInput,
   render,
@@ -334,4 +336,56 @@ test("refills remaining pending grades after resolving a batch and reloads on re
   remaining = [item2, item3];
   view.rerender(<PendingAgentGrades refreshSignal={1} />);
   await screen.findByText("Freshly arrived card");
+});
+
+test("clears pending review evidence on auth invalidation and ignores late in-flight responses", async () => {
+  const secretItem = makePending(
+    PENDING_1_ID,
+    CARD_1_ID,
+    HL_1_ID,
+    "Sensitive owner-a card",
+    "Study Coach",
+    2,
+  );
+  let listCall = 0;
+  let resolveLateFetch: ((response: Response) => void) | null = null;
+
+  globalThis.fetch = (async (input) => {
+    const url = new URL(String(input));
+    if (url.pathname === "/trpc/review.listPendingAgentReviews") {
+      listCall += 1;
+      if (listCall === 1) {
+        return trpcOk({ pendingReviews: [secretItem] });
+      }
+      return new Promise<Response>((resolve) => {
+        resolveLateFetch = resolve;
+      });
+    }
+    throw new Error(`Unexpected path ${url.pathname}`);
+  }) as typeof fetch;
+
+  const view = render(
+    <PendingAgentGrades ownerId="owner-a" refreshSignal={0} />,
+  );
+  await screen.findByText("Sensitive owner-a card");
+
+  view.rerender(<PendingAgentGrades ownerId="owner-a" refreshSignal={1} />);
+  await waitFor(() => {
+    expect(resolveLateFetch).not.toBeNull();
+  });
+
+  await act(async () => {
+    await clearOfflineStore();
+  });
+
+  expect(screen.queryByText("Sensitive owner-a card") === null).toBe(true);
+  expect(screen.queryByText("Pending Agent Grades") === null).toBe(true);
+
+  await act(async () => {
+    resolveLateFetch?.(trpcOk({ pendingReviews: [secretItem] }));
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  });
+
+  expect(screen.queryByText("Sensitive owner-a card") === null).toBe(true);
+  expect(screen.queryByText("Pending Agent Grades") === null).toBe(true);
 });

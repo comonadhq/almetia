@@ -1086,6 +1086,7 @@ function DailyReviewWorkspace() {
 
       <PendingAgentGrades
         offlineMode={offlineMode}
+        ownerId={ownerId}
         refreshSignal={pendingRefreshSignal}
         onResolved={() => void loadDailySession(activeProjectId)}
       />

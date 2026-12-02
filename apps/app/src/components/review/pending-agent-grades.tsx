@@ -16,12 +16,23 @@ import {
   toast,
 } from "@almetia/ui";
 import { Bot, Check, X } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  useCallback,
+  useEffect,
+  useEffectEvent,
+  useRef,
+  useState,
+} from "react";
+import {
+  ApiClientError,
   createApiClient,
   listPendingAgentReviews,
   resolvePendingAgentReview,
 } from "@/lib/api";
+import {
+  getOfflineStoreGeneration,
+  subscribeOfflineAuthInvalidation,
+} from "@/lib/offline-store";
 
 const PENDING_PAGE_LIMIT = 50;
 
@@ -189,10 +200,12 @@ function PendingAgentGradeRow({
 
 export function PendingAgentGrades({
   offlineMode = false,
+  ownerId,
   refreshSignal = 0,
   onResolved,
 }: {
   readonly offlineMode?: boolean;
+  readonly ownerId?: string | null;
   readonly refreshSignal?: number;
   readonly onResolved?: () => void;
 }) {
@@ -204,31 +217,63 @@ export function PendingAgentGrades({
   const requestSeqRef = useRef(0);
   const hasMoreRef = useRef(false);
 
+  const clearQueue = useCallback(() => {
+    requestSeqRef.current += 1;
+    hasMoreRef.current = false;
+    setItems([]);
+    setItemErrors({});
+    setBusyId(null);
+  }, []);
+
+  const onAuthInvalidated = useEffectEvent(() => {
+    clearQueue();
+  });
+
+  useEffect(() => subscribeOfflineAuthInvalidation(onAuthInvalidated), []);
+
   const fetchPending = useCallback(async () => {
+    if (ownerId === null) {
+      clearQueue();
+      return;
+    }
     if (offlineMode) {
       return;
     }
+    const storeGeneration = getOfflineStoreGeneration();
     const seq = ++requestSeqRef.current;
     try {
-      const result = await listPendingAgentReviews(createApiClient(), {
+      const client = createApiClient(
+        ownerId !== undefined ? { expectedOwnerId: ownerId } : undefined,
+      );
+      const result = await listPendingAgentReviews(client, {
         status: "pending",
         includeExpired: false,
         limit: PENDING_PAGE_LIMIT,
       });
-      if (seq !== requestSeqRef.current) {
+      if (
+        seq !== requestSeqRef.current ||
+        storeGeneration !== getOfflineStoreGeneration()
+      ) {
         return;
       }
       hasMoreRef.current = result.pendingReviews.length >= PENDING_PAGE_LIMIT;
       setItems(result.pendingReviews);
     } catch {
-      if (seq === requestSeqRef.current) {
+      if (
+        seq === requestSeqRef.current &&
+        storeGeneration === getOfflineStoreGeneration()
+      ) {
         hasMoreRef.current = false;
         setItems([]);
       }
     }
-  }, [offlineMode]);
+  }, [clearQueue, offlineMode, ownerId]);
 
   useEffect(() => {
+    if (ownerId === null) {
+      clearQueue();
+      return;
+    }
     if (offlineMode) {
       return;
     }
@@ -237,13 +282,15 @@ export function PendingAgentGrades({
     return () => {
       requestSeqRef.current += 1;
     };
-  }, [fetchPending, offlineMode, refreshSignal]);
+  }, [clearQueue, fetchPending, offlineMode, ownerId, refreshSignal]);
 
   async function handleResolve(
     item: PendingAgentReview,
     action: "accept" | "adjust" | "dismiss",
     rating?: ReviewRating,
   ) {
+    const storeGeneration = getOfflineStoreGeneration();
+    const seq = requestSeqRef.current;
     setBusyId(item.id);
     setItemErrors((prev) => {
       const next = { ...prev };
@@ -251,7 +298,9 @@ export function PendingAgentGrades({
       return next;
     });
     try {
-      const client = createApiClient();
+      const client = createApiClient(
+        ownerId !== undefined ? { expectedOwnerId: ownerId } : undefined,
+      );
       const input: ResolvePendingAgentReviewInput =
         action === "adjust" && rating !== undefined
           ? { id: item.id, action: "adjust", rating }
@@ -260,6 +309,12 @@ export function PendingAgentGrades({
               action: action === "accept" ? "accept" : "dismiss",
             };
       await resolvePendingAgentReview(client, input);
+      if (
+        storeGeneration !== getOfflineStoreGeneration() ||
+        seq !== requestSeqRef.current
+      ) {
+        return;
+      }
       const remaining = items.filter((entry) => entry.id !== item.id);
       setItems(remaining);
       if (action === "dismiss") {
@@ -275,6 +330,13 @@ export function PendingAgentGrades({
         void fetchPending();
       }
     } catch (error) {
+      if (
+        storeGeneration !== getOfflineStoreGeneration() ||
+        seq !== requestSeqRef.current ||
+        (error instanceof ApiClientError && error.reason === "owner_changed")
+      ) {
+        return;
+      }
       const message =
         error instanceof Error
           ? error.message
@@ -282,7 +344,9 @@ export function PendingAgentGrades({
       setItemErrors((prev) => ({ ...prev, [item.id]: message }));
       toast.error(message);
     } finally {
-      setBusyId(null);
+      if (storeGeneration === getOfflineStoreGeneration()) {
+        setBusyId(null);
+      }
     }
   }
 
