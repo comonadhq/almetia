@@ -1139,5 +1139,81 @@ describe("B21 observed agent reviews, pending confirmation, and owner resolution
     expect(
       Number(eventRowsCount?.count ?? 0) + Number(pendingRowsCount?.count ?? 0),
     ).toBe(1);
+
+    const deadlockEventId = ClientEventIdSchema.parse(randomUUID());
+    const deadlockReviewedAt = new Date(Date.now() + 30_000).toISOString();
+    const cardLock: { release?: () => void } = {};
+    const cardLockHeld = new Promise<void>((resolve) => {
+      void spaceDb.client.begin(async (tx) => {
+        await tx`select id from public.recall_cards where id = ${cardAId}::uuid for update`;
+        resolve();
+        await new Promise<void>((done) => {
+          cardLock.release = done;
+        });
+      });
+    });
+    await cardLockHeld;
+
+    const clearWhileLocked = app.request("/v1/review/events", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${agentWrite2Token}`,
+      },
+      body: JSON.stringify({
+        events: [
+          {
+            mode: "recall",
+            clientEventId: deadlockEventId,
+            cardId: cardAId,
+            rating: 3,
+            reviewedAt: deadlockReviewedAt,
+            evidence: clearEvidence,
+          },
+        ],
+      }),
+    });
+
+    const unclearWhileLocked = app.request("/v1/review/events", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${agentWriteToken}`,
+      },
+      body: JSON.stringify({
+        events: [
+          {
+            mode: "recall",
+            clientEventId: deadlockEventId,
+            cardId: cardAId,
+            rating: 2,
+            reviewedAt: deadlockReviewedAt,
+            evidence: unclearEvidence,
+          },
+        ],
+      }),
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    cardLock.release?.();
+
+    const [clearResp, unclearResp] = await Promise.all([
+      clearWhileLocked,
+      unclearWhileLocked,
+    ]);
+    expect(clearResp.status).toBe(200);
+    expect(unclearResp.status).toBe(200);
+    const deadlockStatuses = [
+      RecordEventsResponseSchema.parse(await clearResp.json()).outcomes[0]
+        ?.status,
+      RecordEventsResponseSchema.parse(await unclearResp.json()).outcomes[0]
+        ?.status,
+    ].sort();
+    expect(
+      (deadlockStatuses[0] === "conflict" &&
+        deadlockStatuses[1] === "pending_confirmation") ||
+        (deadlockStatuses[0] === "conflict" &&
+          deadlockStatuses[1] === "recorded"),
+    ).toBe(true);
   });
 });

@@ -1201,6 +1201,16 @@ async function resolvePendingReplayOutcome(
   };
 }
 
+export async function reserveReviewClientEventLock(
+  tx: AlmetiaDb,
+  spaceId: string,
+  clientEventId: string,
+): Promise<void> {
+  await tx.execute(
+    sql`select pg_advisory_xact_lock(hashtextextended(${spaceId}::uuid::text || ':' || ${clientEventId}::uuid::text, 0))`,
+  );
+}
+
 async function insertReviewEventRow(
   sp: AlmetiaDb,
   row: {
@@ -1850,6 +1860,12 @@ export async function recordReviewEvents(
   now: Date = new Date(),
   options?: { readonly grantId?: AgentGrantId | undefined },
 ): Promise<{ readonly outcomes: readonly ReviewEventOutcome[] }> {
+  const uniqueEventIds = [
+    ...new Set(input.events.map((event) => event.clientEventId.toLowerCase())),
+  ].sort();
+  for (const clientEventId of uniqueEventIds) {
+    await reserveReviewClientEventLock(tx, spaceId, clientEventId);
+  }
   const outcomes: ReviewEventOutcome[] = [];
   for (const event of input.events) {
     outcomes.push(
@@ -2041,6 +2057,22 @@ export async function resolvePendingAgentReview(
   input: ResolvePendingAgentReviewInput,
   now: Date = new Date(),
 ): Promise<ResolvePendingAgentReviewOutcome> {
+  const lookupRows = await tx
+    .select({ clientEventId: pendingAgentReviews.clientEventId })
+    .from(pendingAgentReviews)
+    .where(
+      and(
+        eq(pendingAgentReviews.spaceId, spaceId),
+        eq(pendingAgentReviews.id, input.id),
+      ),
+    )
+    .limit(1);
+  const lookup = lookupRows[0];
+  if (lookup === undefined) {
+    return { kind: "not_found", message: "Pending agent review not found" };
+  }
+  await reserveReviewClientEventLock(tx, spaceId, lookup.clientEventId);
+
   const lockedRows = await tx
     .select()
     .from(pendingAgentReviews)
