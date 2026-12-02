@@ -87,7 +87,21 @@ function resolvePgToolMajorVersion(binary: string): number | null {
   return match?.[1] ? Number.parseInt(match[1], 10) : null;
 }
 
-function findSupabasePostgresContainer(): string | null {
+function findSupabasePostgresContainer(port: string): string | null {
+  const byPort = Bun.spawnSync(
+    ["docker", "ps", "--filter", `publish=${port}`, "--format", "{{.Names}}"],
+    { stdout: "pipe", stderr: "pipe" },
+  );
+  if (byPort.exitCode === 0) {
+    const matched = byPort.stdout
+      .toString()
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0);
+    if (matched[0] !== undefined) {
+      return matched[0];
+    }
+  }
   const probe = Bun.spawnSync(
     ["docker", "ps", "--filter", "name=supabase_db_", "--format", "{{.Names}}"],
     { stdout: "pipe", stderr: "pipe" },
@@ -107,7 +121,10 @@ interface DumpRunner {
   readonly restore: (dbUrl: string, inFile: string) => void;
 }
 
-function createDumpRunner(serverMajorVersion: number): DumpRunner {
+function createDumpRunner(
+  serverMajorVersion: number,
+  port: string,
+): DumpRunner {
   const localDumpMajor = resolvePgToolMajorVersion("pg_dump");
   const localRestoreMajor = resolvePgToolMajorVersion("pg_restore");
   if (
@@ -168,7 +185,7 @@ function createDumpRunner(serverMajorVersion: number): DumpRunner {
     };
   }
 
-  const container = findSupabasePostgresContainer();
+  const container = findSupabasePostgresContainer(port);
   if (container === null) {
     throw new Error(
       `PostgreSQL ${String(serverMajorVersion)} pg_dump/pg_restore tools not found on PATH and no running supabase_db_* Docker container found.`,
@@ -477,7 +494,8 @@ export async function runBackupRestoreDrill(
     const serverMajor = Math.floor(
       Number.parseInt(verRow?.server_version_num ?? "170000", 10) / 10_000,
     );
-    const runner = createDumpRunner(serverMajor);
+    const dbPort = new URL(baseDatabaseUrl).port || "5432";
+    const runner = createDumpRunner(serverMajor, dbPort);
 
     await adminSql.unsafe(
       `create database "${sourceDbName}" template template0;`,

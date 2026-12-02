@@ -53,8 +53,10 @@ export async function getWeeklyLoopMetrics(
     return null;
   }
 
+  const explicitAsOf = input.asOf;
+  const hasExplicitAsOf = explicitAsOf !== undefined;
   const windowEnd =
-    input.asOf !== undefined ? new Date(input.asOf) : new Date(nowMs);
+    explicitAsOf !== undefined ? new Date(explicitAsOf) : new Date(nowMs);
   const windowStart = new Date(
     windowEnd.getTime() - input.windowDays * 86_400_000,
   );
@@ -77,7 +79,7 @@ export async function getWeeklyLoopMetrics(
           eq(captureEvents.spaceId, spaceId),
           ne(captureEvents.state, "discarded"),
           gte(captureEvents.createdAt, windowStart),
-          lte(captureEvents.createdAt, windowEnd),
+          ...(hasExplicitAsOf ? [lte(captureEvents.createdAt, windowEnd)] : []),
         ),
       ),
     tx
@@ -88,7 +90,7 @@ export async function getWeeklyLoopMetrics(
           eq(documents.spaceId, spaceId),
           isNull(documents.deletedAt),
           gte(documents.lastReadAt, windowStart),
-          lte(documents.lastReadAt, windowEnd),
+          ...(hasExplicitAsOf ? [lte(documents.lastReadAt, windowEnd)] : []),
         ),
       ),
     tx
@@ -99,7 +101,7 @@ export async function getWeeklyLoopMetrics(
           eq(highlights.spaceId, spaceId),
           isNull(highlights.deletedAt),
           gte(highlights.createdAt, windowStart),
-          lte(highlights.createdAt, windowEnd),
+          ...(hasExplicitAsOf ? [lte(highlights.createdAt, windowEnd)] : []),
         ),
       ),
     tx
@@ -110,7 +112,7 @@ export async function getWeeklyLoopMetrics(
           eq(reviewEvents.spaceId, spaceId),
           inArray(reviewEvents.mode, ["recall", "reflect"]),
           gte(reviewEvents.reviewedAt, windowStart),
-          lte(reviewEvents.reviewedAt, windowEnd),
+          ...(hasExplicitAsOf ? [lte(reviewEvents.reviewedAt, windowEnd)] : []),
         ),
       ),
     tx

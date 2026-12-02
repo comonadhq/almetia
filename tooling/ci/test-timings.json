@@ -115,6 +115,7 @@
     "tooling/e2e/pilot-m4/review-flow.test.ts": 470,
     "tooling/e2e/pilot-m5/export-delete.test.ts": 688,
     "tooling/e2e/pilot-m5/imports.test.ts": 794,
+    "tooling/e2e/ui-smoke-billing-onboarding.spec.ts": 6200,
     "tooling/e2e/ui-smoke-evergreen-notes.spec.ts": 20099,
     "tooling/e2e/ui-smoke-export-delete.spec.ts": 9414,
     "tooling/e2e/ui-smoke-imports.spec.ts": 13026,

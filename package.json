@@ -116,6 +116,7 @@
     "test:e2e:m1": "bun test tooling/e2e/m1.test.ts",
     "test:e2e:m2": "bun test tooling/e2e/m2.test.ts",
     "test:e2e:m3": "bun test tooling/e2e/m3.test.ts",
+    "test:e2e:pilot": "bun test tooling/e2e/pilot.test.ts",
     "test:e2e:pilot-m1": "bun test tooling/e2e/pilot-m1",
     "test:e2e:pilot-m2": "bun test tooling/e2e/pilot-m2",
     "test:e2e:pilot-m3": "bun test tooling/e2e/pilot-m3",

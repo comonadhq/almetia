@@ -81,7 +81,7 @@ afterEach(() => {
   globalThis.fetch = ORIGINAL_FETCH;
 });
 
-describe("B18 portal onboarding checklist, lapsed banner, BillingCard, and WeeklyLoopCard [criterion:B18-UX-BACKUP-1]", () => {
+describe("B18 portal onboarding checklist, lapsed banner, BillingCard, and WeeklyLoopCard [criterion:B18-UX-BACKUP-1] [control:b18-portal-ui]", () => {
   test("Today renders the trial onboarding checklist and persists dismissal via tRPC with 0 /v1 calls", async () => {
     const user = userEvent.setup();
     const settingPayloads: unknown[] = [];

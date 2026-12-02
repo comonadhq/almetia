@@ -1,0 +1,43 @@
+{
+  "version": 1,
+  "specs": ["formal/b18-pilot-contract.md"],
+  "tests": [
+    "tooling/e2e/pilot-m5/billing-onboarding.test.ts",
+    "tooling/e2e/pilot.test.ts",
+    "apps/app/src/test/onboarding-billing.test.tsx",
+    "tooling/ui-controls.test.ts",
+    "tooling/e2e/ui-smoke-billing-onboarding.spec.ts"
+  ],
+  "links": [
+    {
+      "criterion": "B18-SQL-1",
+      "controls": ["b18-sql-trial-billing"]
+    },
+    {
+      "criterion": "B18-STRIPE-1",
+      "controls": ["b18-stripe-webhooks"]
+    },
+    {
+      "criterion": "B18-GATE-1",
+      "controls": ["b18-entitlement-gate"]
+    },
+    {
+      "criterion": "B18-METRICS-1",
+      "controls": ["b18-weekly-loop-metrics"]
+    },
+    {
+      "criterion": "B18-UX-BACKUP-1",
+      "controls": [
+        "b18-portal-ui",
+        "raw-controls",
+        "b18-backup-drill",
+        "b18-ui-smoke"
+      ]
+    },
+    {
+      "criterion": "B18-PILOT-E2E-1",
+      "controls": ["b18-pilot-5-stages"]
+    }
+  ],
+  "exemptions": []
+}
