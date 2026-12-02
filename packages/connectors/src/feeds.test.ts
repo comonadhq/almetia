@@ -175,4 +175,44 @@ describe("B23 RSS 2.0, Atom 1.0, feed discovery, and OPML 2.0 parsers", () => {
     expect(entry?.markdownBody).toContain("| Metric | Value |");
     expect(entry?.markdownBody).toContain("| Latency | 12ms |");
   });
+
+  test("parses namespace-prefixed Atom 1.0 feeds and rejects non-Atom prefixed feed roots", () => {
+    const prefixedAtom = `<?xml version="1.0" encoding="UTF-8"?>
+      <atom:feed xmlns:atom="http://www.w3.org/2005/Atom">
+        <atom:title>Prefixed Atom Journal</atom:title>
+        <atom:link rel="alternate" href="https://prefixed.example.com/" />
+        <atom:author><atom:name>Barbara Liskov</atom:name></atom:author>
+        <atom:entry>
+          <atom:id>urn:prefixed:1</atom:id>
+          <atom:title>Data Abstraction</atom:title>
+          <atom:link rel="alternate" href="/posts/abstraction" />
+          <atom:published>2026-12-01T14:00:00Z</atom:published>
+          <atom:summary>Prefixed Atom summary.</atom:summary>
+        </atom:entry>
+      </atom:feed>`;
+
+    const parsed = parseFeedDocument(
+      prefixedAtom,
+      "https://prefixed.example.com/atom.xml",
+    );
+    expect(parsed.format).toBe("atom");
+    expect(parsed.title).toBe("Prefixed Atom Journal");
+    expect(parsed.siteUrl).toBe("https://prefixed.example.com/");
+    expect(parsed.entries).toHaveLength(1);
+    expect(parsed.entries[0]).toMatchObject({
+      entryKey: "urn:prefixed:1",
+      title: "Data Abstraction",
+      url: "https://prefixed.example.com/posts/abstraction",
+      author: "Barbara Liskov",
+      needsFullFetch: true,
+    });
+
+    const foreignFeed = `<?xml version="1.0" encoding="UTF-8"?>
+      <other:feed xmlns:other="https://other.example.com/ns">
+        <other:title>Not Atom</other:title>
+      </other:feed>`;
+    expect(() =>
+      parseFeedDocument(foreignFeed, "https://other.example.com/feed.xml"),
+    ).toThrow(/Unsupported feed root element/);
+  });
 });

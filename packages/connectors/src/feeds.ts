@@ -38,11 +38,94 @@ interface XmlElementLike {
   readonly tagName: string;
   readonly textContent: string | null;
   readonly innerHTML?: string;
+  readonly parentElement?: XmlElementLike | null;
   readonly children?: Iterable<XmlElementLike>;
   getAttribute(name: string): string | null;
   getElementsByTagName(name: string): Iterable<XmlElementLike>;
   querySelector?(selector: string): XmlElementLike | null;
   querySelectorAll?(selector: string): Iterable<XmlElementLike>;
+}
+
+const ATOM_NAMESPACE = "http://www.w3.org/2005/atom";
+
+function splitQualifiedName(tagName: string): {
+  readonly prefix: string;
+  readonly localName: string;
+} {
+  const colonIdx = tagName.indexOf(":");
+  if (colonIdx === -1) {
+    return { prefix: "", localName: tagName.toLowerCase() };
+  }
+  return {
+    prefix: tagName.slice(0, colonIdx),
+    localName: tagName.slice(colonIdx + 1).toLowerCase(),
+  };
+}
+
+function resolveElementNamespace(
+  el: XmlElementLike,
+  prefix: string,
+): string | null {
+  const attrName = prefix.length > 0 ? `xmlns:${prefix}` : "xmlns";
+  const loweredAttrName = attrName.toLowerCase();
+  let current: XmlElementLike | null | undefined = el;
+  while (current !== null && current !== undefined) {
+    const value =
+      current.getAttribute(attrName) ??
+      (loweredAttrName !== attrName
+        ? current.getAttribute(loweredAttrName)
+        : null);
+    if (value !== null) {
+      const trimmed = value.trim().toLowerCase();
+      return trimmed.length > 0 ? trimmed : null;
+    }
+    current = current.parentElement;
+  }
+  return null;
+}
+
+function isAtomElement(
+  el: XmlElementLike,
+  localNames: readonly string[],
+  allowUnqualifiedDefault: boolean,
+): boolean {
+  const { prefix, localName } = splitQualifiedName(el.tagName);
+  if (!localNames.includes(localName)) return false;
+  const ns = resolveElementNamespace(el, prefix);
+  if (ns === ATOM_NAMESPACE) return true;
+  return allowUnqualifiedDefault && prefix.length === 0 && ns === null;
+}
+
+function directAtomChildren(
+  parent: XmlElementLike,
+  localNames: readonly string[],
+  allowUnqualifiedDefault: boolean,
+): XmlElementLike[] {
+  const matches: XmlElementLike[] = [];
+  const children = parent.children ? Array.from(parent.children) : [];
+  for (const child of children) {
+    if (isAtomElement(child, localNames, allowUnqualifiedDefault)) {
+      matches.push(child);
+    }
+  }
+  return matches;
+}
+
+function firstAtomChildText(
+  parent: XmlElementLike,
+  localNames: readonly string[],
+  allowUnqualifiedDefault: boolean,
+): string | null {
+  const [first] = directAtomChildren(
+    parent,
+    localNames,
+    allowUnqualifiedDefault,
+  );
+  if (first !== undefined) {
+    const text = (first.textContent ?? "").trim();
+    if (text.length > 0) return text;
+  }
+  return null;
 }
 
 function normalizeHttpUrl(
@@ -158,8 +241,12 @@ function defaultFeedTitle(feedUrl: string): string {
   }
 }
 
-function pickAtomLink(parent: XmlElementLike, baseUrl: string): string | null {
-  const links = directChildrenByTag(parent, ["link"]);
+function pickAtomLink(
+  parent: XmlElementLike,
+  baseUrl: string,
+  allowUnqualifiedDefault: boolean,
+): string | null {
+  const links = directAtomChildren(parent, ["link"], allowUnqualifiedDefault);
   let fallback: string | null = null;
   for (const link of links) {
     const href = normalizeHttpUrl(getAttrInsensitive(link, ["href"]), baseUrl);
@@ -278,35 +365,63 @@ export function parseFeedDocument(
     return { format: "rss", title, siteUrl, entries };
   }
 
-  if (rootName === "feed") {
-    const title = firstChildText(root, ["title"]) ?? defaultFeedTitle(feedUrl);
-    const siteUrl = pickAtomLink(root, feedUrl);
-    const feedAuthorNode = directChildrenByTag(root, ["author"])[0];
+  if (isAtomElement(root, ["feed"], true)) {
+    const rootParts = splitQualifiedName(root.tagName);
+    const rootNs = resolveElementNamespace(root, rootParts.prefix);
+    const allowUnqualifiedDefault =
+      rootParts.prefix.length === 0 && rootNs === null;
+    const title =
+      firstAtomChildText(root, ["title"], allowUnqualifiedDefault) ??
+      defaultFeedTitle(feedUrl);
+    const siteUrl = pickAtomLink(root, feedUrl, allowUnqualifiedDefault);
+    const feedAuthorNode = directAtomChildren(
+      root,
+      ["author"],
+      allowUnqualifiedDefault,
+    )[0];
     const feedAuthor =
       feedAuthorNode !== undefined
-        ? firstChildText(feedAuthorNode, ["name"])
+        ? firstAtomChildText(feedAuthorNode, ["name"], allowUnqualifiedDefault)
         : null;
-    const rawEntries = directChildrenByTag(root, ["entry"]);
+    const rawEntries = directAtomChildren(
+      root,
+      ["entry"],
+      allowUnqualifiedDefault,
+    );
 
     const entries: ParsedFeedEntry[] = [];
     const seenKeys = new Set<string>();
     for (const entry of rawEntries) {
-      const entryTitle = firstChildText(entry, ["title"]) ?? "Untitled post";
-      const entryUrl = pickAtomLink(entry, feedUrl);
-      const entryId = firstChildText(entry, ["id"]);
-      const authorNode = directChildrenByTag(entry, ["author"])[0];
+      const entryTitle =
+        firstAtomChildText(entry, ["title"], allowUnqualifiedDefault) ??
+        "Untitled post";
+      const entryUrl = pickAtomLink(entry, feedUrl, allowUnqualifiedDefault);
+      const entryId = firstAtomChildText(
+        entry,
+        ["id"],
+        allowUnqualifiedDefault,
+      );
+      const authorNode = directAtomChildren(
+        entry,
+        ["author"],
+        allowUnqualifiedDefault,
+      )[0];
       const author =
         (authorNode !== undefined
-          ? firstChildText(authorNode, ["name"])
+          ? firstAtomChildText(authorNode, ["name"], allowUnqualifiedDefault)
           : null) ?? feedAuthor;
       const publishedAt = parseIsoTimestamp(
-        firstChildText(entry, ["published", "updated"]),
+        firstAtomChildText(
+          entry,
+          ["published", "updated"],
+          allowUnqualifiedDefault,
+        ),
       );
       const contentRaw = extractAtomContent(
-        directChildrenByTag(entry, ["content"])[0],
+        directAtomChildren(entry, ["content"], allowUnqualifiedDefault)[0],
       );
       const summaryRaw = extractAtomContent(
-        directChildrenByTag(entry, ["summary"])[0],
+        directAtomChildren(entry, ["summary"], allowUnqualifiedDefault)[0],
       );
       const hasFullTag = contentRaw !== null && contentRaw.length > 0;
       const markdownBody = normalizeEntryBody(
