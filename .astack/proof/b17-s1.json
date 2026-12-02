@@ -1,7 +1,7 @@
 {
   "version": 1,
   "change": "b17-s1",
-  "base": "67492bf732e715959b60be5ea31a25d8af94b200",
+  "base": "28434f644d535b10c2a57327ef1f1d3622d1b30f",
   "scope": [
     {
       "path": ".astack/proof/*",
@@ -114,6 +114,10 @@
     {
       "path": "packages/supabase/supabase/tests/spaces.test.sql",
       "obligation": "B17-CASCADE-1"
+    },
+    {
+      "path": "tooling/ci/test-timings.json",
+      "obligation": "B17-UI-1"
     },
     {
       "path": "tooling/e2e/pilot-m3/sync-push.test.ts",
