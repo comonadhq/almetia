@@ -1010,7 +1010,7 @@ export async function pollFeedSourceCore(
       });
 
       if (res.status === "not_modified") {
-        const pendingToRetry = await withSpaceTransaction(
+        const notModifiedResult = await withSpaceTransaction(
           input.spaceDb,
           { userId: input.ownerId, role: "authenticated" },
           async (tx) => {
@@ -1026,10 +1026,11 @@ export async function pollFeedSourceCore(
               )
               .limit(1)
               .for("update");
-            const liveCursor =
-              liveRows[0] !== undefined
-                ? parseFeedCursor(liveRows[0].cursor)
-                : cursor;
+            const liveRow = liveRows[0];
+            if (liveRow === undefined) {
+              return { kind: "not_found" as const };
+            }
+            const liveCursor = parseFeedCursor(liveRow.cursor);
             const stillPending = await filterStillPendingCacheIdsInTx(
               tx,
               input.spaceId,
@@ -1056,9 +1057,12 @@ export async function pollFeedSourceCore(
                   isNull(sources.deletedAt),
                 ),
               );
-            return stillPending;
+            return { kind: "ok" as const, stillPending };
           },
         );
+        if (notModifiedResult.kind === "not_found") {
+          return { kind: "not_found" };
+        }
         return {
           kind: "ok",
           outcome: {
@@ -1070,7 +1074,7 @@ export async function pollFeedSourceCore(
             cacheJobsDispatched: 0,
             error: null,
           },
-          documentIdsToCache: pendingToRetry,
+          documentIdsToCache: notModifiedResult.stillPending,
         };
       }
 
@@ -1275,10 +1279,11 @@ export async function pollFeedSourceCore(
         )
         .limit(1)
         .for("update");
-      const liveCursor =
-        liveSourceRows[0] !== undefined
-          ? parseFeedCursor(liveSourceRows[0].cursor)
-          : cursor;
+      const liveSource = liveSourceRows[0];
+      if (liveSource === undefined) {
+        return { kind: "not_found" as const };
+      }
+      const liveCursor = parseFeedCursor(liveSource.cursor);
       const defaultProjectId = liveCursor.defaultProjectId ?? null;
 
       let activeProjectId: string | null = null;
@@ -1366,12 +1371,17 @@ export async function pollFeedSourceCore(
         );
 
       return {
+        kind: "ok" as const,
         entriesIngested,
         entriesDuplicate,
         documentIdsToCache: mergedPendingCacheIds,
       };
     },
   );
+
+  if (txResult.kind === "not_found") {
+    return { kind: "not_found" };
+  }
 
   return {
     kind: "ok",

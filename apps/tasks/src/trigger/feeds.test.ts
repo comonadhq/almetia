@@ -591,6 +591,79 @@ describe("B23 Trigger.dev feed polling and rss/opml capture replay", () => {
     expect(secondPoll.entriesDuplicate).toBe(15);
   });
 
+  test("aborts ingestion and cache dispatch when the subscription is deleted during fetch", async () => {
+    const [doomedSource] = await spaceDb.db
+      .insert(sources)
+      .values({
+        spaceId: activeSpaceId,
+        kind: "rss",
+        name: "Unsubscribed Mid-Fetch Feed",
+        externalId: "https://unsub-race.example.com/rss.xml",
+        cursor: {},
+      })
+      .returning({ id: sources.id });
+    if (doomedSource === undefined) throw new Error("Expected doomedSource");
+
+    const transport = createInMemoryJobTransport();
+    const feedFetcher = async (url: string): Promise<GuardedResourceResult> => {
+      await spaceDb.db
+        .update(sources)
+        .set({ deletedAt: new Date() })
+        .where(eq(sources.id, doomedSource.id));
+      return {
+        status: "ok",
+        statusCode: 200,
+        finalUrl: url,
+        contentType: "application/rss+xml",
+        etag: '"doomed-v1"',
+        lastModified: null,
+        body: `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>Unsubscribed Mid-Fetch Feed</title>
+    <link>https://unsub-race.example.com/</link>
+    <item>
+      <title>Post After Unsubscribe</title>
+      <link>https://unsub-race.example.com/posts/1</link>
+      <guid>unsub-post-1</guid>
+      <description>Short summary needing cache</description>
+    </item>
+  </channel>
+</rss>`,
+      };
+    };
+
+    const outcome = await executePollFeedSource(
+      { spaceId: activeSpaceId, sourceId: doomedSource.id },
+      { spaceDb, jobTransport: transport, feedFetcher, aiLayer: FakeAiLayer },
+    );
+    expect(outcome.status).toBe("error");
+    expect(outcome.error).toBe("feed_not_found");
+    expect(outcome.entriesIngested).toBe(0);
+    expect(outcome.cacheJobsDispatched).toBe(0);
+    expect(transport.runs).toHaveLength(0);
+
+    const createdDocs = await spaceDb.db
+      .select({ id: documents.id })
+      .from(documents)
+      .where(
+        and(
+          eq(documents.spaceId, activeSpaceId),
+          eq(documents.sourceId, doomedSource.id),
+        ),
+      );
+    expect(createdDocs).toHaveLength(0);
+
+    const createdCaptures = await spaceDb.client<{ readonly count: number }[]>`
+      select count(*)::int as count
+      from public.capture_events
+      where space_id = ${activeSpaceId}::uuid
+        and provider = 'rss'
+        and payload->>'sourceId' = ${doomedSource.id}
+    `;
+    expect(createdCaptures[0]?.count ?? 0).toBe(0);
+  });
+
   test("replays rss and opml Capture Events cleanly", async () => {
     const [rssSource] = await spaceDb.db
       .insert(sources)
