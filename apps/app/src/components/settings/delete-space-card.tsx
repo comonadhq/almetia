@@ -60,7 +60,6 @@ export function DeleteSpaceCard() {
         confirmation: SPACE_DELETE_CONFIRMATION,
       });
       writeStoredApiToken("");
-      await clearOfflineStore();
       toast.success("Your Space and account have been permanently deleted.");
       await signOutAccount({
         clearOffline: clearOfflineStore,

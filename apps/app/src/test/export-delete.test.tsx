@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import {
   type ExportBundleV1,
   type ExportManifestV1,
@@ -348,5 +348,50 @@ describe("B17 portal Settings export/restore, Project export, and Delete Space [
     expect(await listOfflineNoteDrafts(SPACE_ID)).toHaveLength(0);
     expect(await getOfflineStore().readActiveSpaceId()).toBeNull();
     expect(tracker.urls.some((u) => u.includes("/v1/"))).toBe(false);
+  });
+
+  test("DeleteSpaceCard still signs out and redirects to /login when clearOfflineStore rejects after server deletion", async () => {
+    const user = userEvent.setup();
+    const store = getOfflineStore();
+    let clearAttempts = 0;
+    const clearSpy = spyOn(store, "clear").mockImplementation(async () => {
+      clearAttempts += 1;
+      throw new Error("IndexedDB open failed");
+    });
+
+    try {
+      installTrpcMock((url) => {
+        if (url.includes("/trpc/space.delete")) {
+          return trpcOk({
+            deleted: true,
+            spaceId: SPACE_ID,
+            userId: "10000000-0000-4000-8000-000000000017",
+            deletionPath: "rpc",
+            stripeCancelled: false,
+          });
+        }
+        return trpcOk({});
+      });
+
+      const { DeleteSpaceCard } =
+        await import("../components/settings/delete-space-card");
+      render(<DeleteSpaceCard />);
+
+      await user.click(screen.getByRole("button", { name: /^Delete Space$/i }));
+      const dialog = await screen.findByRole("alertdialog");
+      const input = within(dialog).getByLabelText(/DELETE MY SPACE/i);
+      await user.type(input, SPACE_DELETE_CONFIRMATION);
+      await user.click(
+        within(dialog).getByRole("button", {
+          name: /Delete Space permanently/i,
+        }),
+      );
+
+      await waitFor(() => expect(testNavigation.pushed).toContain("/login"));
+      expect(clearAttempts).toBeGreaterThanOrEqual(1);
+      expect(within(dialog).queryByRole("alert")).toBeNull();
+    } finally {
+      clearSpy.mockRestore();
+    }
   });
 });
