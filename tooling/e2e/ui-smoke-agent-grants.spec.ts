@@ -158,7 +158,9 @@ smokeTest.describe(
             .getByRole("button", { name: "Revoke Smoke PAT Grant" })
             .click();
           await page.getByRole("button", { name: /^Revoke grant$/ }).click();
-          await expect(page.getByText("Revoked")).toBeVisible();
+          await expect(
+            page.locator("#agent-grants").getByText("Revoked", { exact: true }),
+          ).toBeVisible();
 
           const codeChallenge = createHash("sha256")
             .update("V".repeat(48))
