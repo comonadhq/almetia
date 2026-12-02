@@ -241,6 +241,27 @@ function defaultFeedTitle(feedUrl: string): string {
   }
 }
 
+function resolveElementBaseUrl(
+  el: XmlElementLike,
+  documentBaseUrl: string,
+): string | undefined {
+  const chain: XmlElementLike[] = [];
+  let current: XmlElementLike | null | undefined = el;
+  while (current !== null && current !== undefined) {
+    chain.push(current);
+    current = current.parentElement;
+  }
+  chain.reverse();
+  let base: string | undefined = documentBaseUrl;
+  for (const node of chain) {
+    const xmlBase = getAttrInsensitive(node, ["xml:base"]);
+    if (xmlBase === null) continue;
+    const next = normalizeHttpUrl(xmlBase, base);
+    base = next ?? undefined;
+  }
+  return base;
+}
+
 function pickAtomLink(
   parent: XmlElementLike,
   baseUrl: string,
@@ -249,7 +270,11 @@ function pickAtomLink(
   const links = directAtomChildren(parent, ["link"], allowUnqualifiedDefault);
   let fallback: string | null = null;
   for (const link of links) {
-    const href = normalizeHttpUrl(getAttrInsensitive(link, ["href"]), baseUrl);
+    const effectiveBase = resolveElementBaseUrl(link, baseUrl);
+    const href = normalizeHttpUrl(
+      getAttrInsensitive(link, ["href"]),
+      effectiveBase,
+    );
     if (href === null) continue;
     const rel = (
       getAttrInsensitive(link, ["rel"]) ?? "alternate"

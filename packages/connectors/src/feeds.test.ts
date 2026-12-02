@@ -215,4 +215,35 @@ describe("B23 RSS 2.0, Atom 1.0, feed discovery, and OPML 2.0 parsers", () => {
       parseFeedDocument(foreignFeed, "https://other.example.com/feed.xml"),
     ).toThrow(/Unsupported feed root element/);
   });
+
+  test("resolves Atom links against inherited and overridden xml:base values", () => {
+    const atomWithBase = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom" xml:base="https://example.com/articles/">
+        <title>XML Base Journal</title>
+        <link rel="alternate" href="index.html" />
+        <entry>
+          <id>urn:xmlbase:1</id>
+          <title>Inherited Feed Base</title>
+          <link rel="alternate" href="post-1" />
+          <summary>Uses feed xml:base.</summary>
+        </entry>
+        <entry xml:base="2026/">
+          <id>urn:xmlbase:2</id>
+          <title>Overridden Entry And Link Base</title>
+          <link rel="alternate" xml:base="dec/" href="post-2" />
+          <summary>Uses entry and link xml:base.</summary>
+        </entry>
+      </feed>`;
+
+    const parsed = parseFeedDocument(
+      atomWithBase,
+      "https://example.com/atom.xml",
+    );
+    expect(parsed.siteUrl).toBe("https://example.com/articles/index.html");
+    expect(parsed.entries).toHaveLength(2);
+    expect(parsed.entries[0]?.url).toBe("https://example.com/articles/post-1");
+    expect(parsed.entries[1]?.url).toBe(
+      "https://example.com/articles/2026/dec/post-2",
+    );
+  });
 });
