@@ -357,7 +357,7 @@ function HighlightCard({
           ) : null}
         </div>
 
-        <blockquote className="rounded-material-small bg-highlight px-3 py-2 text-sm leading-relaxed text-highlight-foreground">
+        <blockquote className="rounded-material-small bg-highlight px-3 py-2 text-sm leading-relaxed break-words text-highlight-foreground">
           {item.text}
         </blockquote>
 

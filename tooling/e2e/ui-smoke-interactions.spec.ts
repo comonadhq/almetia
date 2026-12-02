@@ -15,14 +15,103 @@ smokeTest.describe("Almetia UI axe smoke: portal interactions", () => {
 
       await signInPortal(page, seeded.email);
 
-      await page.setViewportSize({ width: 375, height: 812 });
+      await page.setViewportSize({ width: 375, height: 500 });
+      await page.route("**/trpc/highlights.list*", async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            result: {
+              data: {
+                json: {
+                  highlights: [
+                    {
+                      id: "11111111-1111-4111-8111-111111111111",
+                      documentId: seeded.documentId,
+                      text: "In the half-hour from 09:30 GMT on Wed 25 Nov 2026, gas was Great Britain's largest source of electricity at 17.9 GW (41% of generation). Gas supplied 41% and nuclear supplied 12% of total demand across the national grid.",
+                      note: null,
+                      color: "yellow",
+                      locationStart: null,
+                      provenance: null,
+                      attributedTo: null,
+                      attributedWork: null,
+                      attributedUrl: null,
+                      attributedLocator: null,
+                      convertedFromDocumentId: null,
+                      anchor: null,
+                      isFavorite: false,
+                      createdAt: "2026-12-01T10:00:00.000Z",
+                    },
+                  ],
+                },
+              },
+            },
+          }),
+        });
+      });
       await page.goto("/", { waitUntil: "networkidle" });
       await expect(page.getByRole("heading", { name: "Today" })).toBeVisible();
+      await expect(
+        page.getByText("In the half-hour from 09:30 GMT"),
+      ).toBeVisible();
+
+      const layoutMetrics = await page.evaluate(() => {
+        const main = document.querySelector("main");
+        const mainStyle = main ? getComputedStyle(main) : null;
+        const quote = document.querySelector(
+          'section[aria-labelledby="today-highlights-heading"] blockquote',
+        );
+        if (!quote) {
+          return { mainOverflow: null, bleedsIntoBottomPadding: true };
+        }
+        const clamped = quote.querySelector("p") ?? quote;
+        const clampedStyle = getComputedStyle(clamped);
+        const clipBox = clamped.getBoundingClientRect();
+        const clipPaddingBottom = parseFloat(clampedStyle.paddingBottom);
+        const range = document.createRange();
+        range.selectNodeContents(clamped);
+        const bleedsIntoBottomPadding = Array.from(range.getClientRects()).some(
+          (r) =>
+            r.top < clipBox.bottom - 0.5 &&
+            r.bottom > clipBox.bottom - clipPaddingBottom + 1,
+        );
+        return {
+          mainOverflow: mainStyle
+            ? `${mainStyle.overflowX}/${mainStyle.overflowY}`
+            : null,
+          bleedsIntoBottomPadding,
+        };
+      });
+      expect(layoutMetrics.mainOverflow).toBe("visible/visible");
+      expect(layoutMetrics.bleedsIntoBottomPadding).toBe(false);
+      await page.unroute("**/trpc/highlights.list*");
+
       const navTrigger = page.getByRole("button", { name: "Open navigation" });
       await expect(navTrigger).toBeVisible();
       await navTrigger.click();
       const drawer = page.getByRole("dialog", { name: "Almetia" });
       await expect(drawer).toBeVisible();
+      const drawerScrollMetrics = await page.evaluate(() => {
+        const scrollEl = document.querySelector('[data-slot="drawer-scroll"]');
+        if (!scrollEl) return null;
+        scrollEl.scrollTop = scrollEl.scrollHeight;
+        return {
+          overflowY: getComputedStyle(scrollEl).overflowY,
+          scrollTop: scrollEl.scrollTop,
+          scrollable: scrollEl.scrollHeight > scrollEl.clientHeight,
+        };
+      });
+      expect(drawerScrollMetrics).not.toBeNull();
+      expect(drawerScrollMetrics?.overflowY).toBe("auto");
+      expect(drawerScrollMetrics?.scrollable).toBe(true);
+      expect(drawerScrollMetrics?.scrollTop).toBeGreaterThan(0);
+      const settingsBox = await drawer
+        .getByRole("link", { name: "Settings" })
+        .boundingBox();
+      expect(settingsBox).not.toBeNull();
+      if (settingsBox !== null) {
+        expect(settingsBox.y + settingsBox.height).toBeLessThanOrEqual(500);
+      }
       for (const navLabel of [
         "Today",
         "Inbox",
@@ -36,6 +125,7 @@ smokeTest.describe("Almetia UI axe smoke: portal interactions", () => {
       }
       await page.keyboard.press("Escape");
       await expect(drawer).toBeHidden();
+      await page.setViewportSize({ width: 375, height: 812 });
 
       const mobilePaletteTrigger = page.getByRole("button", {
         name: "Open command palette",
@@ -124,6 +214,30 @@ smokeTest.describe("Almetia UI axe smoke: portal interactions", () => {
       await expect(page.getByText("Commonplace Craft")).toBeVisible();
 
       await page.goto("/highlights", { waitUntil: "networkidle" });
+      const firstEnrolSwitch = page.getByRole("switch").first();
+      await expect(firstEnrolSwitch).toBeVisible();
+      if ((await firstEnrolSwitch.getAttribute("aria-checked")) !== "true") {
+        await firstEnrolSwitch.click();
+        await expect(firstEnrolSwitch).toHaveAttribute("aria-checked", "true");
+      }
+      const switchBounds = await firstEnrolSwitch.evaluate((sw) => {
+        const thumb = sw.querySelector('[data-slot="switch-thumb"]');
+        const swRect = sw.getBoundingClientRect();
+        const thumbRect = thumb?.getBoundingClientRect();
+        const thumbStyle = thumb ? getComputedStyle(thumb) : null;
+        return {
+          marginLeft: thumbStyle?.marginLeft ?? null,
+          insideTrack: thumbRect
+            ? thumbRect.left >= swRect.left &&
+              thumbRect.right <= swRect.right &&
+              thumbRect.top >= swRect.top &&
+              thumbRect.bottom <= swRect.bottom
+            : false,
+        };
+      });
+      expect(switchBounds.marginLeft).toBe("0px");
+      expect(switchBounds.insideTrack).toBe(true);
+
       const passageField = page.getByLabel("Passage text");
       const noteField = page.getByLabel("Reflection note");
       await passageField.fill(

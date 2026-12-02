@@ -35,6 +35,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "./select";
+import { Switch, SwitchThumb } from "./switch";
 import { createToaster, Toaster } from "./toast";
 
 afterEach(cleanup);
@@ -182,5 +183,29 @@ describe("Kit layout alignment with UI SDK web.css", () => {
       expect(subMenu?.classList.contains("overflow-hidden")).toBe(false);
       expect(subMenu?.classList.contains("overflow-y-auto")).toBe(true);
     });
+  });
+
+  test("Switch overrides web.css checked margin-inline-start so SwitchThumb translates inside the track [control:switch-thumb-alignment]", () => {
+    render(
+      <Switch defaultChecked aria-label="Enrol in learning">
+        <SwitchThumb />
+      </Switch>,
+    );
+
+    const switchEl = screen.getByRole("switch", { name: "Enrol in learning" });
+    expect(switchEl.classList.contains("border-0")).toBe(true);
+    expect(switchEl.classList.contains("bg-gray-alpha-200")).toBe(true);
+    expect(switchEl.classList.contains("bg-gray-alpha-300")).toBe(false);
+
+    const thumbEl = switchEl.querySelector('[data-slot="switch-thumb"]');
+    expect(thumbEl).not.toBeNull();
+    expect(thumbEl?.classList.contains("ms-0")).toBe(true);
+    expect(thumbEl?.classList.contains("data-checked:translate-x-4")).toBe(
+      true,
+    );
+    expect(thumbEl?.classList.contains("transition-[translate]")).toBe(true);
+    expect(
+      thumbEl?.classList.contains("data-checked:bg-primary-foreground"),
+    ).toBe(true);
   });
 });

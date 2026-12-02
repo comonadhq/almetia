@@ -236,6 +236,16 @@ export function readTrpcInput(url: string, init?: RequestInit): unknown {
 const testingLibrary = await import("@testing-library/react");
 const userEventModule = await import("@testing-library/user-event");
 
-export const { act, cleanup, fireEvent, render, screen, waitFor, within } =
+export const { act, fireEvent, render, screen, waitFor, within } =
   testingLibrary;
+
+export function cleanup(): void {
+  testingLibrary.cleanup();
+  for (const announcer of document.querySelectorAll(
+    "[data-ui-sdk-announcer]",
+  )) {
+    announcer.remove();
+  }
+}
+
 export const userEvent = userEventModule.default;
