@@ -214,6 +214,18 @@ function normalizeEntryBody(rawHtmlOrText: string | null): string {
   return trimmed.replace(/\r\n/g, "\n").trim();
 }
 
+const MAX_INLINE_ENTRY_KEY_LENGTH = 512;
+
+function boundEntryIdentifier(kind: "guid" | "url", raw: string): string {
+  if (raw.length <= MAX_INLINE_ENTRY_KEY_LENGTH) {
+    return raw;
+  }
+  const digest = createHash("sha256")
+    .update(`${kind}\0${raw}`, "utf8")
+    .digest("hex");
+  return `${kind}-sha256:${digest}`;
+}
+
 function deriveEntryKey(
   guid: string | null,
   url: string | null,
@@ -221,10 +233,10 @@ function deriveEntryKey(
   publishedAt: string | null,
 ): string {
   if (guid !== null && guid.length > 0) {
-    return guid.slice(0, 512);
+    return boundEntryIdentifier("guid", guid);
   }
   if (url !== null && url.length > 0) {
-    return url.slice(0, 512);
+    return boundEntryIdentifier("url", url);
   }
   const digest = createHash("sha256")
     .update(`${title}\0${publishedAt ?? ""}`, "utf8")

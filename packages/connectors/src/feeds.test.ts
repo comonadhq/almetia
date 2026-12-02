@@ -246,4 +246,59 @@ describe("B23 RSS 2.0, Atom 1.0, feed discovery, and OPML 2.0 parsers", () => {
       "https://example.com/articles/2026/dec/post-2",
     );
   });
+
+  test("hashes long entry GUIDs and fallback URLs beyond 512 chars without colliding", () => {
+    const sharedPrefix = `https://long.example.com/posts/${"a".repeat(500)}?article=`;
+    const rssWithLongUrls = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0">
+        <channel>
+          <title>Long URL Feed</title>
+          <link>https://long.example.com/</link>
+          <item>
+            <title>Long Post One</title>
+            <link>${sharedPrefix}1</link>
+            <description>First long URL entry.</description>
+          </item>
+          <item>
+            <title>Long Post Two</title>
+            <link>${sharedPrefix}2</link>
+            <description>Second long URL entry.</description>
+          </item>
+        </channel>
+      </rss>`;
+
+    const rssParsed = parseFeedDocument(
+      rssWithLongUrls,
+      "https://long.example.com/rss.xml",
+    );
+    expect(rssParsed.entries).toHaveLength(2);
+    expect(rssParsed.entries[0]?.entryKey).not.toBe(
+      rssParsed.entries[1]?.entryKey,
+    );
+
+    const longGuidPrefix = `urn:example:${"g".repeat(515)}:`;
+    const atomWithLongIds = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>Long ID Atom</title>
+        <entry>
+          <id>${longGuidPrefix}alpha</id>
+          <title>Alpha</title>
+          <summary>First long GUID.</summary>
+        </entry>
+        <entry>
+          <id>${longGuidPrefix}beta</id>
+          <title>Beta</title>
+          <summary>Second long GUID.</summary>
+        </entry>
+      </feed>`;
+
+    const atomParsed = parseFeedDocument(
+      atomWithLongIds,
+      "https://long.example.com/atom.xml",
+    );
+    expect(atomParsed.entries).toHaveLength(2);
+    expect(atomParsed.entries[0]?.entryKey).not.toBe(
+      atomParsed.entries[1]?.entryKey,
+    );
+  });
 });
