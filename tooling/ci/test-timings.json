@@ -145,7 +145,7 @@
     "tooling/e2e/ui-smoke-web-reader.spec.ts": 14065,
     "tooling/e2e/ui-smoke.spec.ts": 15137,
     "tooling/gates.test.ts": 3,
-    "tooling/m5-plan.test.ts": 2,
+    "tooling/m7-plan.test.ts": 70,
     "tooling/parity/doors.test.ts": 2,
     "tooling/schema-drift.test.ts": 13,
     "tooling/spikes/note-editor-spike.test.ts": 3,

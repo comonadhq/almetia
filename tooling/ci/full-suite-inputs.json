@@ -210,7 +210,7 @@
     "apps/docs/content/docs/{agent-recipes.mdx,api-and-mcp.mdx,meta.json}": [
       "tooling/e2e/pilot-m6/index.test.ts"
     ],
-    "docs/plans/almetia-pilot/**": ["tooling/m6-plan.test.ts"],
-    "docs/adr/**": ["tooling/m6-plan.test.ts"]
+    "docs/plans/almetia-pilot/**": ["tooling/m7-plan.test.ts"],
+    "docs/adr/**": ["tooling/m7-plan.test.ts"]
   }
 }
