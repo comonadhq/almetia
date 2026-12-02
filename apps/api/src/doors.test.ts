@@ -1063,6 +1063,9 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       .object({
         result: z.object({
           content: z.array(z.object({ text: z.string() })),
+          structuredContent: z.object({
+            results: z.array(z.object({ status: z.string() })),
+          }),
         }),
       })
       .parse(await mcpPush.json());
@@ -1070,6 +1073,7 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       .object({ results: z.array(z.object({ status: z.string() })) })
       .parse(JSON.parse(mcpBody.result.content[0]?.text ?? "{}"));
     expect(mcpData.results[0]?.status).toBe("applied");
+    expect(mcpBody.result.structuredContent.results[0]?.status).toBe("applied");
 
     const routerSource = readFileSync(
       resolve(import.meta.dir, "trpc/router.ts"),

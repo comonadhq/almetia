@@ -93,6 +93,7 @@ export type SyncPullQuery = z.infer<typeof SyncPullQuerySchema>;
 
 export * from "./billing";
 export * from "./captures";
+export * from "./citations";
 export * from "./export";
 export * from "./ghostreader";
 export * from "./grants";

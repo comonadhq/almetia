@@ -2,6 +2,7 @@ import {
   type AlmetiaDb,
   bootSpaceDb,
   captureEvents,
+  chunks,
   documents,
   documentSnapshots,
   type SpaceDb,
@@ -9,6 +10,7 @@ import {
 } from "@almetia/db";
 import {
   AiService,
+  embedTextsWithFallback,
   enrichDocument,
   FakeAiLayer,
   makeGatewayAiLayer,
@@ -515,6 +517,10 @@ export async function executeCacheDocumentUrl(
 
   const extracted = exit.value;
   const sanitizedHtml = sanitize(extracted.sanitizedHtml);
+  const extractedChunks = chunkMarkdown(extracted.markdown);
+  const chunkEmbeddings = await embedTextsWithFallback(
+    extractedChunks.map((chunk) => chunk.content),
+  );
 
   const settledReady = await withSpaceTransaction<{
     readonly outcome: FetchSettled;
@@ -570,6 +576,37 @@ export async function executeCacheDocumentUrl(
     const snap = insertedSnaps[0];
     if (snap === undefined) {
       throw new Error("Failed to persist document snapshot");
+    }
+
+    await tx
+      .update(chunks)
+      .set({ deletedAt: new Date() })
+      .where(
+        and(
+          eq(chunks.spaceId, payload.spaceId),
+          eq(chunks.documentId, payload.documentId),
+          isNull(chunks.highlightId),
+          isNull(chunks.noteId),
+          isNull(chunks.deletedAt),
+        ),
+      );
+    if (extractedChunks.length > 0) {
+      await tx.insert(chunks).values(
+        extractedChunks.map((chunk, index) => {
+          const vector = chunkEmbeddings[index];
+          return {
+            spaceId: payload.spaceId,
+            documentId: payload.documentId,
+            chunkIndex: chunk.chunkIndex,
+            content: chunk.content,
+            anchor: { ...chunk.anchor },
+            embedding:
+              vector !== undefined && vector.length === 1536
+                ? [...vector]
+                : null,
+          };
+        }),
+      );
     }
 
     await syncLinkedCaptureEvents(tx, payload.spaceId, payload.documentId, {

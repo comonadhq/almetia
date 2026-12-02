@@ -7,7 +7,11 @@ import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
 import { TRPCError } from "@trpc/server";
 import { Hono } from "hono";
 import { z } from "zod";
-import { inspectDoorInventory, resolveDoorCaller } from "../api/registry";
+import {
+  type ExposedDoorDescriptor,
+  inspectDoorInventory,
+  resolveDoorCaller,
+} from "../api/registry";
 import {
   type PrincipalResolver,
   principalSatisfiesDoorScope,
@@ -17,6 +21,106 @@ import type { SpaceDeleteDeps } from "../services/export";
 import { agentGrantAllows } from "../services/grants";
 import { createCallerFactory, extractTargetConflict } from "../trpc/init";
 import type { AppRouter } from "../trpc/router";
+
+const StructuredRecordSchema = z.record(z.string(), z.unknown());
+
+function toStructuredContent(
+  serializedJson: string,
+): Record<string, unknown> | undefined {
+  const parsed: unknown = JSON.parse(serializedJson);
+  const checked = StructuredRecordSchema.safeParse(parsed);
+  return checked.success ? checked.data : undefined;
+}
+
+export async function invokeScopedMcpTool(
+  caller: object,
+  door: ExposedDoorDescriptor,
+  args: unknown,
+  correlationId: string,
+) {
+  const fn = resolveDoorCaller(caller, door.path);
+  if (fn === null) {
+    throw new McpError(
+      ErrorCode.InternalError,
+      `Internal server error (correlationId: ${correlationId})`,
+    );
+  }
+  try {
+    const output = await fn(args);
+    const text = JSON.stringify(output);
+    const structuredContent = toStructuredContent(text);
+    return {
+      content: [{ type: "text" as const, text }],
+      ...(structuredContent !== undefined ? { structuredContent } : {}),
+    };
+  } catch (err) {
+    if (err instanceof McpError) {
+      throw err;
+    }
+    if (err instanceof TRPCError) {
+      if (err.code === "BAD_REQUEST") {
+        throw new McpError(ErrorCode.InvalidParams, err.message);
+      }
+      if (err.code === "PAYMENT_REQUIRED") {
+        const payload = {
+          error: "payment_required",
+          status: 402,
+          message: err.message,
+        };
+        return {
+          content: [{ type: "text" as const, text: JSON.stringify(payload) }],
+          structuredContent: payload,
+          isError: true,
+        };
+      }
+      if (
+        err.code === "FORBIDDEN" ||
+        err.code === "NOT_FOUND" ||
+        err.code === "CONFLICT" ||
+        err.code === "BAD_GATEWAY" ||
+        err.code === "SERVICE_UNAVAILABLE"
+      ) {
+        const targetConflict = extractTargetConflict(err.cause);
+        if (targetConflict !== null) {
+          const payload = {
+            error: "conflict",
+            status: 409,
+            reason: targetConflict.reason,
+            existingHighlightId: targetConflict.existingHighlightId,
+            message: err.message,
+          };
+          return {
+            content: [{ type: "text" as const, text: JSON.stringify(payload) }],
+            structuredContent: payload,
+            isError: true,
+          };
+        }
+        return {
+          content: [{ type: "text" as const, text: err.message }],
+          isError: true,
+        };
+      }
+      logError("mcp.internal_error", {
+        correlationId,
+        tool: door.mcp.tool,
+        error: err.message,
+      });
+      throw new McpError(
+        ErrorCode.InternalError,
+        `Internal server error (correlationId: ${correlationId})`,
+      );
+    }
+    logError("mcp.unhandled_defect", {
+      correlationId,
+      tool: door.mcp.tool,
+      error: err instanceof Error ? err.message : "unknown",
+    });
+    throw new McpError(
+      ErrorCode.InternalError,
+      `Internal server error (correlationId: ${correlationId})`,
+    );
+  }
+}
 
 export function createMcpApp(
   router: AppRouter,
@@ -98,90 +202,10 @@ export function createMcpApp(
           annotations: {
             readOnlyHint: door.mcp.readOnly,
             destructiveHint: door.mcp.destructive ?? false,
+            idempotentHint: door.mcp.idempotent ?? door.mcp.readOnly,
           },
         },
-        async (args) => {
-          const fn = resolveDoorCaller(caller, door.path);
-          if (fn === null) {
-            throw new McpError(
-              ErrorCode.InternalError,
-              `Internal server error (correlationId: ${correlationId})`,
-            );
-          }
-          try {
-            const output = await fn(args);
-            return {
-              content: [
-                { type: "text" as const, text: JSON.stringify(output) },
-              ],
-            };
-          } catch (err) {
-            if (err instanceof McpError) {
-              throw err;
-            }
-            if (err instanceof TRPCError) {
-              if (err.code === "BAD_REQUEST") {
-                throw new McpError(ErrorCode.InvalidParams, err.message);
-              }
-              if (err.code === "PAYMENT_REQUIRED") {
-                return {
-                  content: [
-                    {
-                      type: "text" as const,
-                      text: JSON.stringify({
-                        error: "payment_required",
-                        status: 402,
-                        message: err.message,
-                      }),
-                    },
-                  ],
-                  isError: true,
-                };
-              }
-              if (
-                err.code === "FORBIDDEN" ||
-                err.code === "NOT_FOUND" ||
-                err.code === "CONFLICT" ||
-                err.code === "BAD_GATEWAY" ||
-                err.code === "SERVICE_UNAVAILABLE"
-              ) {
-                const targetConflict = extractTargetConflict(err.cause);
-                const text =
-                  targetConflict !== null
-                    ? JSON.stringify({
-                        error: "conflict",
-                        status: 409,
-                        reason: targetConflict.reason,
-                        existingHighlightId: targetConflict.existingHighlightId,
-                        message: err.message,
-                      })
-                    : err.message;
-                return {
-                  content: [{ type: "text" as const, text }],
-                  isError: true,
-                };
-              }
-              logError("mcp.internal_error", {
-                correlationId,
-                tool: door.mcp.tool,
-                error: err.message,
-              });
-              throw new McpError(
-                ErrorCode.InternalError,
-                `Internal server error (correlationId: ${correlationId})`,
-              );
-            }
-            logError("mcp.unhandled_defect", {
-              correlationId,
-              tool: door.mcp.tool,
-              error: err instanceof Error ? err.message : "unknown",
-            });
-            throw new McpError(
-              ErrorCode.InternalError,
-              `Internal server error (correlationId: ${correlationId})`,
-            );
-          }
-        },
+        (args) => invokeScopedMcpTool(caller, door, args, correlationId),
       );
     }
 

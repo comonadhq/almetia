@@ -48,6 +48,7 @@ import {
   NoteLinkInputSchema,
   type PreparedHighlight,
   prepareHighlight,
+  slugifyNoteTitle,
   StandaloneHighlightCreateInputSchema,
   TriageStateSchema,
   USER_KNOWLEDGE_RELATIONS,
@@ -144,8 +145,9 @@ const StandaloneHighlightPayloadSchema =
 
 const NotePayloadSchema = z.object({
   noteId: z.uuid().optional(),
+  createOnly: z.boolean().optional(),
   title: z.string().min(1).max(300),
-  slug: z.string().min(1).max(120),
+  slug: z.string().min(1).max(120).optional(),
   bodyMarkdown: z.string().max(200_000).default(""),
   links: z.array(NoteLinkInputSchema).max(50).optional(),
 });
@@ -277,6 +279,80 @@ function matchesStandaloneReplayPayload(
 async function embedReplaySearchText(text: string): Promise<readonly number[]> {
   const vectors = await embedTextsWithFallback([text]);
   return vectors[0] ?? [];
+}
+
+async function resolveReplayDestinationProject(
+  tx: AlmetiaDb,
+  spaceId: string,
+  requestedProjectId: string | null,
+  fallbackToInbox: boolean,
+  initialResolvedToInbox: boolean,
+): Promise<{
+  readonly activeProjectId: string | null;
+  readonly resolvedToInbox: boolean;
+}> {
+  if (requestedProjectId === null) {
+    return {
+      activeProjectId: null,
+      resolvedToInbox: initialResolvedToInbox,
+    };
+  }
+  const projRows = await tx
+    .select({ id: projects.id })
+    .from(projects)
+    .where(
+      and(
+        eq(projects.spaceId, spaceId),
+        eq(projects.id, requestedProjectId),
+        isNull(projects.deletedAt),
+      ),
+    )
+    .limit(1)
+    .for("share");
+  if (projRows[0] !== undefined) {
+    return {
+      activeProjectId: projRows[0].id,
+      resolvedToInbox: initialResolvedToInbox,
+    };
+  }
+  if (fallbackToInbox) {
+    return {
+      activeProjectId: null,
+      resolvedToInbox: true,
+    };
+  }
+  throw new CaptureReplayRejectedError(
+    "project_not_found",
+    "Destination Project not found",
+  );
+}
+
+async function resolveReplayAvailableSlug(
+  tx: AlmetiaDb,
+  spaceId: string,
+  title: string,
+): Promise<string> {
+  const baseSlug = slugifyNoteTitle(title);
+  const existing = await tx
+    .select({ slug: notes.slug })
+    .from(notes)
+    .where(
+      and(
+        eq(notes.spaceId, spaceId),
+        isNull(notes.deletedAt),
+        or(
+          eq(notes.slug, baseSlug),
+          sql`${notes.slug} like ${`${baseSlug}-%`}`,
+        ),
+      ),
+    );
+  const taken = new Set(existing.map((row) => row.slug));
+  if (!taken.has(baseSlug)) return baseSlug;
+  for (let suffix = 2; suffix < 10_000; suffix += 1) {
+    const candidate = `${baseSlug}-${String(suffix)}`;
+    if (!taken.has(candidate)) return candidate;
+  }
+  throw new Error("Could not allocate unique Note slug");
 }
 
 async function lookupSpaceIdentity(
@@ -695,6 +771,30 @@ export async function executeCaptureReplay(
                   canonicalUrl,
                 )
               )?.id ?? null;
+            if (
+              documentId !== null &&
+              loaded.grantId !== null &&
+              activeProjectId !== null
+            ) {
+              const existingMembership = await tx
+                .select({ id: projectItems.id })
+                .from(projectItems)
+                .where(
+                  and(
+                    eq(projectItems.spaceId, payload.spaceId),
+                    eq(projectItems.projectId, activeProjectId),
+                    eq(projectItems.documentId, documentId),
+                    isNull(projectItems.deletedAt),
+                  ),
+                )
+                .limit(1);
+              if (existingMembership[0] === undefined) {
+                throw new CaptureReplayRejectedError(
+                  "document_outside_grant",
+                  "URL already exists outside the granted Project",
+                );
+              }
+            }
           }
           if (documentId === null) {
             const [created] = await tx
@@ -890,8 +990,66 @@ export async function executeCaptureReplay(
         deps.spaceDb,
         { userId: ownerId, role: "authenticated" },
         async (tx) => {
+          const { activeProjectId, resolvedToInbox } =
+            await resolveReplayDestinationProject(
+              tx,
+              payload.spaceId,
+              loaded.destinationProjectId,
+              loaded.fallbackToInbox,
+              loaded.resolvedToInbox,
+            );
+          const createOnly =
+            loaded.grantId !== null || noteInput.createOnly === true;
           let noteId: string | undefined;
-          if (noteInput.noteId !== undefined) {
+          if (createOnly) {
+            let resolvedSlug: string;
+            if (noteInput.slug !== undefined) {
+              const colliding = await tx
+                .select({ id: notes.id })
+                .from(notes)
+                .where(
+                  and(
+                    eq(notes.spaceId, payload.spaceId),
+                    eq(notes.slug, noteInput.slug),
+                    isNull(notes.deletedAt),
+                  ),
+                )
+                .limit(1);
+              if (colliding[0] !== undefined) {
+                throw new CaptureReplayRejectedError(
+                  "slug_conflict",
+                  "A Note with this slug already exists",
+                );
+              }
+              resolvedSlug = noteInput.slug;
+            } else {
+              resolvedSlug = await resolveReplayAvailableSlug(
+                tx,
+                payload.spaceId,
+                noteInput.title,
+              );
+            }
+            const [inserted] = await tx
+              .insert(notes)
+              .values({
+                spaceId: payload.spaceId,
+                title: noteInput.title,
+                slug: resolvedSlug,
+                bodyMarkdown: noteInput.bodyMarkdown,
+              })
+              .returning({ id: notes.id });
+            if (inserted === undefined) {
+              throw new Error("Failed to replay Note capture");
+            }
+            noteId = inserted.id;
+          } else if (noteInput.noteId !== undefined) {
+            const targetSlug =
+              noteInput.slug ??
+              (await resolveReplayAvailableSlug(
+                tx,
+                payload.spaceId,
+                noteInput.title,
+              ));
             const byId = await tx
               .select({ id: notes.id, slug: notes.slug })
               .from(notes)
@@ -910,14 +1068,14 @@ export async function executeCaptureReplay(
                 "Note not found",
               );
             }
-            if (byId[0].slug !== noteInput.slug) {
+            if (byId[0].slug !== targetSlug) {
               const colliding = await tx
                 .select({ id: notes.id })
                 .from(notes)
                 .where(
                   and(
                     eq(notes.spaceId, payload.spaceId),
-                    eq(notes.slug, noteInput.slug),
+                    eq(notes.slug, targetSlug),
                     ne(notes.id, byId[0].id),
                     isNull(notes.deletedAt),
                   ),
@@ -934,7 +1092,7 @@ export async function executeCaptureReplay(
               .update(notes)
               .set({
                 title: noteInput.title,
-                slug: noteInput.slug,
+                slug: targetSlug,
                 bodyMarkdown: noteInput.bodyMarkdown,
               })
               .where(
@@ -945,13 +1103,20 @@ export async function executeCaptureReplay(
               );
             noteId = byId[0].id;
           } else {
+            const targetSlug =
+              noteInput.slug ??
+              (await resolveReplayAvailableSlug(
+                tx,
+                payload.spaceId,
+                noteInput.title,
+              ));
             const existingNotes = await tx
               .select({ id: notes.id })
               .from(notes)
               .where(
                 and(
                   eq(notes.spaceId, payload.spaceId),
-                  eq(notes.slug, noteInput.slug),
+                  eq(notes.slug, targetSlug),
                   isNull(notes.deletedAt),
                 ),
               )
@@ -974,7 +1139,7 @@ export async function executeCaptureReplay(
                 .values({
                   spaceId: payload.spaceId,
                   title: noteInput.title,
-                  slug: noteInput.slug,
+                  slug: targetSlug,
                   bodyMarkdown: noteInput.bodyMarkdown,
                 })
                 .returning({ id: notes.id });
@@ -1051,10 +1216,38 @@ export async function executeCaptureReplay(
                 "Linked target not found in this Space",
               );
             }
+            if (loaded.grantId !== null) {
+              if (activeProjectId === null) {
+                throw new CaptureReplayRejectedError(
+                  "target_outside_grant",
+                  "Linked target is outside the granted Project",
+                );
+              }
+              const scopedDocs = await tx
+                .select({ documentId: projectItems.documentId })
+                .from(projectItems)
+                .where(
+                  and(
+                    eq(projectItems.spaceId, payload.spaceId),
+                    eq(projectItems.projectId, activeProjectId),
+                    inArray(projectItems.documentId, docIds),
+                    isNull(projectItems.deletedAt),
+                  ),
+                );
+              if (
+                new Set(scopedDocs.map((r) => r.documentId)).size !==
+                docIds.length
+              ) {
+                throw new CaptureReplayRejectedError(
+                  "target_outside_grant",
+                  "Linked target is outside the granted Project",
+                );
+              }
+            }
           }
           if (hlIds.length > 0) {
             const foundHls = await tx
-              .select({ id: highlights.id })
+              .select({ id: highlights.id, documentId: highlights.documentId })
               .from(highlights)
               .where(
                 and(
@@ -1070,6 +1263,48 @@ export async function executeCaptureReplay(
                 "target_not_found",
                 "Linked target not found in this Space",
               );
+            }
+            if (loaded.grantId !== null) {
+              if (activeProjectId === null) {
+                throw new CaptureReplayRejectedError(
+                  "target_outside_grant",
+                  "Linked target is outside the granted Project",
+                );
+              }
+              const projectMembers = await tx
+                .select({
+                  documentId: projectItems.documentId,
+                  highlightId: projectItems.highlightId,
+                })
+                .from(projectItems)
+                .where(
+                  and(
+                    eq(projectItems.spaceId, payload.spaceId),
+                    eq(projectItems.projectId, activeProjectId),
+                    isNull(projectItems.deletedAt),
+                  ),
+                );
+              const allowedDocIds = new Set(
+                projectMembers
+                  .map((r) => r.documentId)
+                  .filter((id): id is string => id !== null),
+              );
+              const allowedHlIds = new Set(
+                projectMembers
+                  .map((r) => r.highlightId)
+                  .filter((id): id is string => id !== null),
+              );
+              const allScoped = foundHls.every(
+                (hl) =>
+                  allowedHlIds.has(hl.id) ||
+                  (hl.documentId !== null && allowedDocIds.has(hl.documentId)),
+              );
+              if (!allScoped) {
+                throw new CaptureReplayRejectedError(
+                  "target_outside_grant",
+                  "Linked target is outside the granted Project",
+                );
+              }
             }
           }
           if (targetNoteIds.length > 0) {
@@ -1090,6 +1325,34 @@ export async function executeCaptureReplay(
                 "target_not_found",
                 "Linked target not found in this Space",
               );
+            }
+            if (loaded.grantId !== null) {
+              if (activeProjectId === null) {
+                throw new CaptureReplayRejectedError(
+                  "target_outside_grant",
+                  "Linked target is outside the granted Project",
+                );
+              }
+              const scopedNotes = await tx
+                .select({ noteId: projectItems.noteId })
+                .from(projectItems)
+                .where(
+                  and(
+                    eq(projectItems.spaceId, payload.spaceId),
+                    eq(projectItems.projectId, activeProjectId),
+                    inArray(projectItems.noteId, targetNoteIds),
+                    isNull(projectItems.deletedAt),
+                  ),
+                );
+              if (
+                new Set(scopedNotes.map((r) => r.noteId)).size !==
+                targetNoteIds.length
+              ) {
+                throw new CaptureReplayRejectedError(
+                  "target_outside_grant",
+                  "Linked target is outside the granted Project",
+                );
+              }
             }
           }
 
@@ -1206,12 +1469,25 @@ export async function executeCaptureReplay(
             });
           }
 
+          if (activeProjectId !== null) {
+            await tx
+              .insert(projectItems)
+              .values({
+                spaceId: payload.spaceId,
+                projectId: activeProjectId,
+                documentId: null,
+                highlightId: null,
+                noteId,
+              })
+              .onConflictDoNothing();
+          }
+
           const ok = await finishCaptureComplete(tx, {
             spaceId: payload.spaceId,
             eventId: payload.captureEventId,
             claimToken: payload.claimToken,
             resultNoteId: noteId,
-            resolvedToInbox: loaded.resolvedToInbox,
+            resolvedToInbox,
           });
           if (!ok) {
             throw new CaptureFencedOutError();
@@ -1285,6 +1561,14 @@ export async function executeCaptureReplay(
               );
             }
           }
+          const { activeProjectId, resolvedToInbox } =
+            await resolveReplayDestinationProject(
+              tx,
+              payload.spaceId,
+              loaded.destinationProjectId,
+              loaded.fallbackToInbox,
+              loaded.resolvedToInbox,
+            );
           const hash = createHash("sha256")
             .update(prepared.hashMaterial, "utf8")
             .digest("hex");
@@ -1331,13 +1615,25 @@ export async function executeCaptureReplay(
                 .limit(1)
             )[0]?.id ??
             null;
+          if (activeProjectId !== null && resultId !== null) {
+            await tx
+              .insert(projectItems)
+              .values({
+                spaceId: payload.spaceId,
+                projectId: activeProjectId,
+                documentId: null,
+                highlightId: resultId,
+                noteId: null,
+              })
+              .onConflictDoNothing();
+          }
           const ok = await finishCaptureComplete(tx, {
             spaceId: payload.spaceId,
             eventId: payload.captureEventId,
             claimToken: payload.claimToken,
             resultDocumentId: hlInput.documentId,
             resultHighlightId: resultId,
-            resolvedToInbox: loaded.resolvedToInbox,
+            resolvedToInbox,
           });
           if (!ok) {
             throw new CaptureFencedOutError();
@@ -1375,6 +1671,14 @@ export async function executeCaptureReplay(
         deps.spaceDb,
         { userId: ownerId, role: "authenticated" },
         async (tx) => {
+          const { activeProjectId, resolvedToInbox } =
+            await resolveReplayDestinationProject(
+              tx,
+              payload.spaceId,
+              loaded.destinationProjectId,
+              loaded.fallbackToInbox,
+              loaded.resolvedToInbox,
+            );
           const hash = createHash("sha256")
             .update(prepared.hashMaterial, "utf8")
             .digest("hex");
@@ -1435,12 +1739,24 @@ export async function executeCaptureReplay(
             }
             resultId = existing.id;
           }
+          if (activeProjectId !== null) {
+            await tx
+              .insert(projectItems)
+              .values({
+                spaceId: payload.spaceId,
+                projectId: activeProjectId,
+                documentId: null,
+                highlightId: resultId,
+                noteId: null,
+              })
+              .onConflictDoNothing();
+          }
           const ok = await finishCaptureComplete(tx, {
             spaceId: payload.spaceId,
             eventId: payload.captureEventId,
             claimToken: payload.claimToken,
             resultHighlightId: resultId,
-            resolvedToInbox: loaded.resolvedToInbox,
+            resolvedToInbox,
           });
           if (!ok) {
             throw new CaptureFencedOutError();

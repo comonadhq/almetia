@@ -30,6 +30,7 @@ export interface McpDoorMeta {
   readonly description: string;
   readonly readOnly: boolean;
   readonly destructive?: boolean;
+  readonly idempotent?: boolean;
 }
 
 export type DoorMeta = { readonly agentPolicy: AgentPolicy } & (

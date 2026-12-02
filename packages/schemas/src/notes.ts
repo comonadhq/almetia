@@ -70,6 +70,8 @@ export const NoteCreateInputSchema = z.strictObject({
   slug: NoteSlugSchema.optional(),
   bodyMarkdown: z.string().max(NOTE_BODY_MAX_LENGTH).default(""),
   links: z.array(NoteLinkInputSchema).max(50).optional(),
+  projectId: z.uuid().optional(),
+  idempotencyKey: z.string().trim().min(1).max(256).optional(),
 });
 export type NoteCreateInput = z.infer<typeof NoteCreateInputSchema>;
 

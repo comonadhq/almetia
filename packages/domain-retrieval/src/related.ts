@@ -15,6 +15,7 @@ export interface RelatedHighlightsInput {
   readonly claims?: SpaceClaims;
   readonly spaceId: string;
   readonly excludeDocumentId: string;
+  readonly projectId?: string | undefined;
   readonly queryText: string;
   readonly queryEmbedding?: readonly number[];
   readonly limit?: number;
@@ -162,6 +163,24 @@ export function findRelatedHighlights(
                     and d.brain_status = 'evergreen'
                   )
                 )`;
+          const projectPredicate =
+            input.projectId !== undefined
+              ? sql`and exists (
+                  select 1
+                  from public.projects p
+                  join public.project_items pi
+                    on pi.space_id = p.space_id
+                   and pi.project_id = p.id
+                   and pi.deleted_at is null
+                  where p.id = ${input.projectId}::uuid
+                    and p.space_id = ${input.spaceId}::uuid
+                    and p.deleted_at is null
+                    and (
+                      (h.document_id is not null and pi.document_id = h.document_id)
+                      or pi.highlight_id = h.id
+                    )
+                )`
+              : sql.empty();
           let ftsRows: z.infer<typeof RawRelatedRowSchema>[] = [];
           if (orQuery.length > 0) {
             const ftsRaw = await tx.execute(sql`
@@ -181,6 +200,7 @@ export function findRelatedHighlights(
               where c.deleted_at is null
                 and h.deleted_at is null
                 ${parentEligiblePredicate}
+                ${projectPredicate}
                 and c.tsv @@ to_tsquery('english', ${orQuery})
               order by ts_rank_cd(c.tsv, to_tsquery('english', ${orQuery})) desc
               limit ${candidateLimit}
@@ -213,6 +233,7 @@ export function findRelatedHighlights(
               where c.deleted_at is null
                 and h.deleted_at is null
                 ${parentEligiblePredicate}
+                ${projectPredicate}
                 and c.embedding is not null
               order by c.embedding operator(extensions.<=>) ${vectorLiteral}::extensions.vector asc
               limit ${candidateLimit}

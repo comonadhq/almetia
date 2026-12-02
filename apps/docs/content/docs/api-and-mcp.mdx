@@ -1,17 +1,17 @@
 ---
 title: REST API & MCP Server
-description: Connect Claude, Cursor, Windsurf, or scripts to Almetia with Project-scoped Agent Grants, OAuth 2.1, or Personal Access Tokens.
+description: Connect Claude Desktop, Cursor, Windsurf, Codex CLI, or scripts to Almetia with Project-scoped Agent Grants, OAuth 2.1, canonical citations, and two-step capture.
 ---
 
 Almetia exposes every capability across three consistent doors backed by a single tRPC router and scope registry:
 
 - **REST API**: `https://api.almetia.com/v1/*` (OpenAPI 3.1 spec at `https://api.almetia.com/v1/openapi.json`)
-- **MCP Server**: `https://api.almetia.com/mcp` (Streamable HTTP with OAuth 2.1 discovery)
+- **MCP Server**: `https://api.almetia.com/mcp` (Streamable HTTP with OAuth 2.1 discovery and structured tool responses)
 - **Web Portal tRPC**: `https://api.almetia.com/trpc`
 
 ## MCP configuration with OAuth (Recommended)
 
-Point Claude Desktop, Cursor, Windsurf, or any OAuth-capable MCP client at `https://api.almetia.com/mcp`.
+Point Claude Desktop, Cursor, Windsurf, Codex CLI, or any OAuth-capable MCP client at `https://api.almetia.com/mcp`.
 
 Almetia publishes RFC 9728 protected-resource metadata (`/.well-known/oauth-protected-resource`) and RFC 8414 authorization-server metadata (`/.well-known/oauth-authorization-server`) with dynamic client registration and PKCE (`S256`).
 
@@ -22,6 +22,42 @@ When your client opens `/oauth/authorize` in the portal, you pick:
 - **Expiry**: Every Agent Grant requires an expiration date (90-day default, 365-day maximum).
 
 Before you approve access, Almetia shows a live **Share Preview** with the exact counts of shared Projects, Documents, Highlights, Evergreen Notes, and Recall Cards.
+
+## Verified client setup checklists
+
+### Claude Desktop
+
+1. Open **Settings → Connectors → Add custom connector** and enter `https://api.almetia.com/mcp`.
+2. Complete the browser OAuth flow on `/oauth/authorize`, choose the Projects to share, and approve the grant.
+3. Ask Claude to run `projects_list` and `brain_search` to confirm only the granted Projects appear.
+
+### Cursor
+
+1. Add a remote HTTP server entry in `.cursor/mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "almetia": {
+      "url": "https://api.almetia.com/mcp"
+    }
+  }
+}
+```
+
+2. Trigger OAuth sign-in from the MCP panel (or add an `Authorization: Bearer alm_pat_...` header for a Project-scoped PAT).
+3. Verify `listTools` exposes only granted tools and `readOnlyHint` annotations match read-only tools.
+
+### Windsurf
+
+1. Open Windsurf MCP settings and register `https://api.almetia.com/mcp` as a Streamable HTTP server.
+2. Authenticate with OAuth 2.1 or attach a Project-scoped PAT header.
+3. Confirm `documents_get` returns `sourceTextRedacted: true` when `source:read` is disabled.
+
+### Codex CLI
+
+1. Register Almetia as a remote MCP server in `~/.codex/config.toml` pointing to `https://api.almetia.com/mcp` with OAuth or a Project-scoped PAT bearer token.
+2. Run a read query such as `brain_search` and confirm every hit carries a canonical `citation` object with visible-only `projectIds`.
 
 ## MCP configuration with a Project-scoped PAT
 
@@ -44,6 +80,12 @@ For clients that do not support MCP OAuth yet:
 }
 ```
 
+## Canonical citations, `source:read` redaction, and agent captures
+
+- **Canonical citations**: `brain.search`, `brain.relatedHighlights`, `review.daily`, `highlights.list`, `documents.get`, and `notes.get` return a structured `citation` object on every record across tRPC, REST, and MCP (`structuredContent` plus JSON text). Citations include exact anchor, locator, and Standalone Highlight provenance fields and strip any Project ID outside the caller's grant.
+- **Graceful `source:read` redaction**: Without `source:read`, `documents.get` returns Document metadata with `snapshot: null` and `sourceTextRedacted: true`, and `brain.relatedHighlights` builds its query from the Document title and visible Highlights instead of failing. Adding `source:read` exposes the Snapshot and Document source chunks.
+- **Two-step agent capture**: Grants with `capture:write` can call `documents_save_url`, `highlights_create_standalone`, and `notes_create` with a granted `projectId` (without needing `projects:write`). Each call inserts a `capture_events` row under `almetia_agent` with `fallback_to_inbox = false`, and the background worker creates the target row, attaches it to the granted Project, and indexes its search chunks. Missing or ungranted `projectId` values fail with `403`.
+
 ## Audit history and revocation
 
 Every write and allowed or denied door call made through an Agent Grant is recorded in **Settings → Agent Grants → Audit history** for 90 days.
@@ -61,12 +103,16 @@ curl -H "Authorization: Bearer alm_pat_your_token" \
 
 ## Common endpoints
 
-| Method & Path              | Scope            | Agent Grant access                                         | Description                                     |
-| -------------------------- | ---------------- | ---------------------------------------------------------- | ----------------------------------------------- |
-| `GET /v1/projects`         | `projects:read`  | Granted Projects only                                      | List visible Projects and item counts           |
-| `GET /v1/documents`        | `documents:read` | Granted Projects only                                      | List visible Document metadata                  |
-| `GET /v1/documents/detail` | `documents:read` | Metadata only (`source:read` required for Snapshot)        | Read Document details and optional Snapshot     |
-| `GET /v1/brain/search`     | `brain:read`     | Granted Highlights/Notes (`source:read` for source chunks) | Hybrid full-text and semantic search            |
-| `GET /v1/recall/daily`     | `recall:read`    | Granted Projects only                                      | Due FSRS recall cards                           |
-| `GET /v1/space/me`         | `space:read`     | Owner only                                                 | Active Space metadata and inbox slug            |
-| `GET /v1/sync/pull`        | `documents:read` | Owner only                                                 | Delta sync stream for desktop and mobile SQLite |
+| Method & Path                      | Scope                                 | Agent Grant access                                               | Description                                            |
+| ---------------------------------- | ------------------------------------- | ---------------------------------------------------------------- | ------------------------------------------------------ |
+| `GET /v1/projects`                 | `projects:read`                       | Granted Projects only                                            | List visible Projects and item counts                  |
+| `GET /v1/documents`                | `documents:read`                      | Granted Projects only                                            | List visible Document metadata                         |
+| `GET /v1/documents/detail`         | `documents:read`                      | Metadata + citation (`sourceTextRedacted` without `source:read`) | Read Document details, citation, and optional Snapshot |
+| `GET /v1/brain/search`             | `brain:read`                          | Granted Highlights/Notes (`source:read` for source chunks)       | Hybrid full-text and semantic search with citations    |
+| `GET /v1/brain/related-highlights` | `brain:read`                          | Granted Highlights (optional `projectId` filter)                 | Related Evergreen Highlights with citations            |
+| `GET /v1/recall/daily`             | `recall:read`                         | Granted Projects only                                            | Due FSRS recall cards                                  |
+| `POST /v1/documents/save-url`      | `documents:write` or `capture:write`  | Two-step capture into granted `projectId`                        | Save a URL into a granted Project                      |
+| `POST /v1/highlights/standalone`   | `highlights:write` or `capture:write` | Two-step capture into granted `projectId`                        | Capture a Standalone Highlight into a granted Project  |
+| `POST /v1/notes/create`            | `brain:write` or `capture:write`      | Two-step capture into granted `projectId`                        | Capture an Evergreen Note into a granted Project       |
+| `GET /v1/space/me`                 | `space:read`                          | Owner only                                                       | Active Space metadata and inbox slug                   |
+| `GET /v1/sync/pull`                | `documents:read`                      | Owner only                                                       | Delta sync stream for desktop and mobile SQLite        |

@@ -20,6 +20,7 @@
     "@almetia/schemas": "workspace:*",
     "@almetia/sqlite-sync": "workspace:*",
     "@almetia/tasks": "workspace:*",
+    "@modelcontextprotocol/sdk": "catalog:",
     "drizzle-orm": "catalog:",
     "effect": "catalog:",
     "jose": "catalog:",

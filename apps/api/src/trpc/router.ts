@@ -48,6 +48,9 @@ import {
   BillingCheckoutInputSchema,
   BillingPortalInputSchema,
   BrainStateSchema,
+  buildDocumentCitation,
+  buildHighlightCitation,
+  buildNoteCitation,
   CaptureDiscardInputSchema,
   type CaptureEventDetail,
   CaptureIdInputSchema,
@@ -56,6 +59,7 @@ import {
   CaptureRetryInputSchema,
   CaptureUploadCreateInputSchema,
   type CaptureUploadProvider,
+  type Citation,
   CreateRecallCardInputSchema,
   DailyReviewQueryInputSchema,
   DocumentProgressUpdateInputSchema,
@@ -135,7 +139,10 @@ import {
   upsertEvergreenNote,
 } from "../services/brain";
 import {
+  type AgentCaptureOutcome,
   attachDocumentToProject,
+  attachHighlightToProject,
+  attachNoteToProject,
   computeCapturePayloadDigest,
   deriveCaptureIdempotencyKey,
   discardSpaceCaptureEvent,
@@ -151,8 +158,10 @@ import {
   retryCaptureEvent,
   runFencedCaptureLinkMutation,
   runFencedCaptureMutation,
+  submitAgentCapture,
   transitionCaptureEvent,
 } from "../services/captures";
+import { resolveVisibleCitations } from "../services/citations";
 import {
   createSpaceExport,
   deleteOwnerSpace,
@@ -475,10 +484,7 @@ const CreateHighlightInputSchema = z.strictObject({
   idempotencyKey: z.string().trim().min(1).max(256).optional(),
 });
 
-const StandaloneHighlightDoorInputSchema =
-  StandaloneHighlightCreateInputSchema.extend({
-    idempotencyKey: z.string().trim().min(1).max(256).optional(),
-  });
+const StandaloneHighlightDoorInputSchema = StandaloneHighlightCreateInputSchema;
 
 const ListHighlightsInputSchema = z.strictObject({
   highlightId: z.uuid().optional(),
@@ -864,8 +870,52 @@ function unwrapProjectOutcome<T>(outcome: ProjectOutcome<T>): T {
   }
 }
 
+function unwrapAgentCaptureOutcome(
+  outcome: AgentCaptureOutcome,
+  destinationProjectId: string,
+) {
+  switch (outcome.kind) {
+    case "queued":
+      return {
+        queued: true as const,
+        jobQueued: outcome.jobQueued,
+        deduplicated: outcome.deduplicated,
+        captureEventId: outcome.event.id,
+        state: outcome.event.state,
+        destinationProjectId,
+        resolvedToInbox: false as const,
+        resultDocumentId: outcome.event.resultDocumentId,
+        resultHighlightId: outcome.event.resultHighlightId,
+        resultNoteId: outcome.event.resultNoteId,
+      };
+    case "existing":
+      return {
+        queued: false as const,
+        jobQueued: false,
+        deduplicated: true,
+        captureEventId: outcome.event.id,
+        state: outcome.event.state,
+        destinationProjectId:
+          outcome.event.destinationProjectId ?? destinationProjectId,
+        resolvedToInbox: outcome.event.resolvedToInbox,
+        resultDocumentId: outcome.event.resultDocumentId,
+        resultHighlightId: outcome.event.resultHighlightId,
+        resultNoteId: outcome.event.resultNoteId,
+      };
+    case "payload_conflict":
+      throw new TRPCError({ code: "CONFLICT", message: outcome.message });
+    case "forbidden":
+      throw new TRPCError({ code: "FORBIDDEN", message: outcome.message });
+    default: {
+      const exhaustive: never = outcome;
+      return exhaustive;
+    }
+  }
+}
+
 const RelatedHighlightsInputSchema = z.strictObject({
   documentId: z.uuid(),
+  projectId: z.uuid().optional(),
   query: z.string().max(1000).optional(),
   limit: z.coerce.number().int().min(1).max(12).default(6),
 });
@@ -1930,6 +1980,21 @@ export const appRouter = createTRPCRouter({
                 assignedProjects = Array.from(assignedProjectsById.values());
               }
 
+              const citations = await resolveVisibleCitations(
+                tx,
+                ctx.principal.spaceId,
+                {
+                  documentIds: [doc.id],
+                  highlightIds: hlRows.map((h) => h.id),
+                },
+              );
+              const sourceTextRedacted =
+                ctx.principal.grantId !== undefined &&
+                !(
+                  ctx.principal.grantOperations?.includes("source:read") ===
+                    true && principalHasScope(ctx.principal, "source:read")
+                );
+
               const latestSnap = snapRows[0] ?? null;
               return {
                 document: {
@@ -1949,6 +2014,19 @@ export const appRouter = createTRPCRouter({
                   createdAt: doc.createdAt.toISOString(),
                   updatedAt: doc.updatedAt.toISOString(),
                 },
+                citation:
+                  citations.documents.get(doc.id) ??
+                  buildDocumentCitation(
+                    {
+                      documentId: doc.id,
+                      title: doc.title,
+                      author: doc.author,
+                      canonicalUrl: doc.canonicalUrl,
+                      projectIds: [],
+                    },
+                    citations.visibleProjectIds,
+                  ),
+                sourceTextRedacted,
                 snapshot:
                   latestSnap === null
                     ? null
@@ -1975,6 +2053,23 @@ export const appRouter = createTRPCRouter({
                     anchor: parsedAnchor.success ? parsedAnchor.data : null,
                     isFavorite: h.isFavorite,
                     createdAt: h.createdAt.toISOString(),
+                    citation:
+                      citations.highlights.get(h.id) ??
+                      buildHighlightCitation(
+                        {
+                          highlightId: h.id,
+                          documentId: doc.id,
+                          documentTitle: doc.title,
+                          documentAuthor: doc.author,
+                          canonicalUrl: doc.canonicalUrl,
+                          locationStart: h.locationStart,
+                          anchor: parsedAnchor.success
+                            ? parsedAnchor.data
+                            : null,
+                          projectIds: [],
+                        },
+                        citations.visibleProjectIds,
+                      ),
                   };
                 }),
                 ...(assignedProjects !== undefined
@@ -2003,23 +2098,68 @@ export const appRouter = createTRPCRouter({
         return result.value;
       }),
 
-    saveUrl: scopedProcedure("documents:write")
+    saveUrl: scopedProcedure({ anyOf: ["documents:write", "capture:write"] })
       .meta({
-        agentPolicy: { access: "owner_only" },
+        agentPolicy: {
+          access: "granted",
+          operation: "capture:write",
+          projectTarget: "input_project_id",
+        },
         rest: { method: "POST", path: "/documents/save-url" },
         mcp: {
           tool: "documents_save_url",
           title: "Save URL for background caching",
           description:
-            "Creates a pending Document in the active Space and enqueues background caching.",
+            "Creates a pending Document in the active Space and enqueues background caching, or queues a Project-scoped agent Capture Event.",
           readOnly: false,
         },
-        scope: "documents:write",
+        scope: { anyOf: ["documents:write", "capture:write"] },
         lapsedAccess: "block",
         inputSchema: SaveUrlInputSchema,
       })
       .input(SaveUrlInputSchema)
       .mutation(async ({ ctx, input }) => {
+        const canonicalUrl = tryCanonicalizeUrl(input.url);
+        if (canonicalUrl === null) {
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message: "Invalid URL",
+          });
+        }
+
+        if (ctx.principal.grantId !== undefined) {
+          if (input.projectId === undefined) {
+            throw new TRPCError({
+              code: "FORBIDDEN",
+              message: "The Agent Grant requires a destination Project",
+            });
+          }
+          const outcome = await submitAgentCapture(
+            ctx.spaceDb,
+            ctx.jobTransport,
+            {
+              userId: ctx.principal.userId,
+              spaceId: ctx.principal.spaceId,
+              grantId: ctx.principal.grantId,
+            },
+            {
+              provider: "web_clip",
+              destinationProjectId: input.projectId,
+              idempotencyKey: input.idempotencyKey,
+              payload: {
+                kind: "web_clip",
+                url: canonicalUrl,
+                title: input.title ?? null,
+                readingStatus: input.readingStatus,
+                tags: input.tags,
+                requestedProjectId: input.projectId,
+                fallbackToInbox: false,
+              },
+            },
+          );
+          return unwrapAgentCaptureOutcome(outcome, input.projectId);
+        }
+
         if (
           input.projectId !== undefined &&
           !principalHasScope(ctx.principal, "projects:write")
@@ -2043,14 +2183,6 @@ export const appRouter = createTRPCRouter({
               readonly kind: "existing_unchanged";
               readonly document: CanonicalUrlDocumentRow;
             };
-
-        const canonicalUrl = tryCanonicalizeUrl(input.url);
-        if (canonicalUrl === null) {
-          throw new TRPCError({
-            code: "BAD_REQUEST",
-            message: "Invalid URL",
-          });
-        }
 
         const actor = {
           userId: ctx.principal.userId,
@@ -3513,32 +3645,75 @@ export const appRouter = createTRPCRouter({
         }
       }),
 
-    createStandalone: scopedProcedure("highlights:write")
+    createStandalone: scopedProcedure({
+      anyOf: ["highlights:write", "capture:write"],
+    })
       .meta({
-        agentPolicy: { access: "owner_only" },
+        agentPolicy: {
+          access: "granted",
+          operation: "capture:write",
+          projectTarget: "input_project_id",
+        },
         rest: { method: "POST", path: "/highlights/standalone" },
         mcp: {
           tool: "highlights_create_standalone",
           title: "Create a Standalone Highlight",
           description:
-            "Saves a Standalone Highlight with provenance and optional attribution without requiring a Document.",
+            "Saves a Standalone Highlight with provenance and optional attribution without requiring a Document, or queues a Project-scoped agent Capture Event.",
           readOnly: false,
         },
-        scope: "highlights:write",
+        scope: { anyOf: ["highlights:write", "capture:write"] },
         lapsedAccess: "block",
         inputSchema: StandaloneHighlightDoorInputSchema,
       })
       .input(StandaloneHighlightDoorInputSchema)
       .mutation(async ({ ctx, input }) => {
+        const { idempotencyKey, projectId, ...standaloneInput } = input;
+        if (ctx.principal.grantId !== undefined) {
+          if (projectId === undefined) {
+            throw new TRPCError({
+              code: "FORBIDDEN",
+              message: "The Agent Grant requires a destination Project",
+            });
+          }
+          const outcome = await submitAgentCapture(
+            ctx.spaceDb,
+            ctx.jobTransport,
+            {
+              userId: ctx.principal.userId,
+              spaceId: ctx.principal.spaceId,
+              grantId: ctx.principal.grantId,
+            },
+            {
+              provider: "standalone_highlight",
+              destinationProjectId: projectId,
+              idempotencyKey,
+              payload: { kind: "standalone_highlight", ...standaloneInput },
+            },
+          );
+          return unwrapAgentCaptureOutcome(outcome, projectId);
+        }
+
+        if (
+          projectId !== undefined &&
+          !principalHasScope(ctx.principal, "projects:write")
+        ) {
+          throw new TRPCError({
+            code: "FORBIDDEN",
+            message: "Missing required scope: projects:write",
+          });
+        }
+
         const actor = {
           userId: ctx.principal.userId,
           spaceId: ctx.principal.spaceId,
         };
-        const { idempotencyKey, ...standaloneInput } = input;
         const recorded = await recordCaptureEvent(ctx.spaceDb, actor, {
           provider: "standalone_highlight",
           idempotencyKey:
             idempotencyKey ?? `standalone_highlight:${randomUUID()}`,
+          destinationProjectId: projectId ?? null,
+          fallbackToInbox: false,
           payload: { kind: "standalone_highlight", ...standaloneInput },
         });
         if (recorded.kind === "payload_conflict") {
@@ -3604,6 +3779,23 @@ export const appRouter = createTRPCRouter({
                 standaloneInput,
               );
               if (created.kind === "ok") {
+                if (projectId !== undefined) {
+                  const attached = await attachHighlightToProject(
+                    tx,
+                    ctx.principal.spaceId,
+                    projectId,
+                    created.value.highlight.id,
+                  );
+                  if (attached === "project_not_found") {
+                    return {
+                      complete: false as const,
+                      value: {
+                        kind: "not_found" as const,
+                        message: "Destination Project not found",
+                      },
+                    };
+                  }
+                }
                 return {
                   complete: true,
                   value: created,
@@ -3794,7 +3986,7 @@ export const appRouter = createTRPCRouter({
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const result = await runDomainEffect(
           withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
-            Effect.promise(() => {
+            Effect.promise(async () => {
               const conditions = [
                 eq(highlights.spaceId, ctx.principal.spaceId),
                 isNull(highlights.deletedAt),
@@ -3813,7 +4005,7 @@ export const appRouter = createTRPCRouter({
               if (input.provenance !== undefined) {
                 conditions.push(eq(highlights.provenance, input.provenance));
               }
-              return tx
+              const rows = await tx
                 .select({
                   id: highlights.id,
                   documentId: highlights.documentId,
@@ -3835,6 +4027,12 @@ export const appRouter = createTRPCRouter({
                 .where(and(...conditions))
                 .orderBy(desc(highlights.createdAt))
                 .limit(input.limit);
+              const citations = await resolveVisibleCitations(
+                tx,
+                ctx.principal.spaceId,
+                { highlightIds: rows.map((row) => row.id) },
+              );
+              return { rows, citations };
             }),
           ),
           layer,
@@ -3845,8 +4043,9 @@ export const appRouter = createTRPCRouter({
             message: "Highlights lookup failed",
           });
         }
+        const { rows: highlightListRows, citations } = result.value;
         return {
-          highlights: result.value.map((row) => {
+          highlights: highlightListRows.map((row) => {
             const parsedProvenance = HighlightProvenanceSchema.safeParse(
               row.provenance,
             );
@@ -3869,6 +4068,24 @@ export const appRouter = createTRPCRouter({
               anchor: parsedAnchor.success ? parsedAnchor.data : null,
               isFavorite: row.isFavorite,
               createdAt: row.createdAt.toISOString(),
+              citation:
+                citations.highlights.get(row.id) ??
+                buildHighlightCitation(
+                  {
+                    highlightId: row.id,
+                    locationStart: row.locationStart,
+                    anchor: parsedAnchor.success ? parsedAnchor.data : null,
+                    provenance: parsedProvenance.success
+                      ? parsedProvenance.data
+                      : null,
+                    attributedTo: row.attributedTo,
+                    attributedWork: row.attributedWork,
+                    attributedUrl: row.attributedUrl,
+                    attributedLocator: row.attributedLocator,
+                    projectIds: [],
+                  },
+                  citations.visibleProjectIds,
+                ),
             };
           }),
         };
@@ -4100,9 +4317,39 @@ export const appRouter = createTRPCRouter({
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const result = await runDomainEffect(
           withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
-            Effect.promise(() =>
-              getNoteById(tx, ctx.principal.spaceId, input.id),
-            ),
+            Effect.promise(async () => {
+              const outcome = await getNoteById(
+                tx,
+                ctx.principal.spaceId,
+                input.id,
+              );
+              if (outcome.kind !== "ok") {
+                return outcome;
+              }
+              const citations = await resolveVisibleCitations(
+                tx,
+                ctx.principal.spaceId,
+                { noteIds: [outcome.value.note.id] },
+              );
+              const citation =
+                citations.notes.get(outcome.value.note.id) ??
+                buildNoteCitation(
+                  {
+                    noteId: outcome.value.note.id,
+                    title: outcome.value.note.title,
+                    slug: outcome.value.note.slug,
+                    projectIds: [],
+                  },
+                  citations.visibleProjectIds,
+                );
+              return {
+                kind: "ok" as const,
+                value: {
+                  ...outcome.value,
+                  citation,
+                },
+              };
+            }),
           ),
           layer,
         );
@@ -4115,27 +4362,113 @@ export const appRouter = createTRPCRouter({
         return unwrapNoteOutcome(result.value);
       }),
 
-    create: scopedProcedure("brain:write")
+    create: scopedProcedure({ anyOf: ["brain:write", "capture:write"] })
       .meta({
-        agentPolicy: { access: "owner_only" },
+        agentPolicy: {
+          access: "granted",
+          operation: "capture:write",
+          projectTarget: "input_project_id",
+        },
         rest: { method: "POST", path: "/notes/create" },
         mcp: {
           tool: "notes_create",
           title: "Create Evergreen Note",
           description:
-            "Creates a new Evergreen Note in the active Space and reconciles canonical Markdown typed links.",
+            "Creates a new Evergreen Note in the active Space and reconciles canonical Markdown typed links, or queues a Project-scoped agent Capture Event.",
           readOnly: false,
         },
-        scope: "brain:write",
+        scope: { anyOf: ["brain:write", "capture:write"] },
         lapsedAccess: "block",
         inputSchema: NoteCreateInputSchema,
       })
       .input(NoteCreateInputSchema)
       .mutation(async ({ ctx, input }) => {
+        const { idempotencyKey, projectId, ...noteInput } = input;
+        if (ctx.principal.grantId !== undefined) {
+          if (projectId === undefined) {
+            throw new TRPCError({
+              code: "FORBIDDEN",
+              message: "The Agent Grant requires a destination Project",
+            });
+          }
+          const outcome = await submitAgentCapture(
+            ctx.spaceDb,
+            ctx.jobTransport,
+            {
+              userId: ctx.principal.userId,
+              spaceId: ctx.principal.spaceId,
+              grantId: ctx.principal.grantId,
+            },
+            {
+              provider: "note",
+              destinationProjectId: projectId,
+              idempotencyKey,
+              payload: {
+                kind: "note",
+                createOnly: true,
+                title: noteInput.title,
+                ...(noteInput.slug !== undefined
+                  ? { slug: noteInput.slug }
+                  : {}),
+                bodyMarkdown: noteInput.bodyMarkdown,
+                ...(noteInput.links !== undefined
+                  ? { links: noteInput.links }
+                  : {}),
+              },
+            },
+          );
+          return unwrapAgentCaptureOutcome(outcome, projectId);
+        }
+
+        if (
+          projectId !== undefined &&
+          !principalHasScope(ctx.principal, "projects:write")
+        ) {
+          throw new TRPCError({
+            code: "FORBIDDEN",
+            message: "Missing required scope: projects:write",
+          });
+        }
+
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const result = await runDomainEffect(
           withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
-            Effect.promise(() => createNote(tx, ctx.principal.spaceId, input)),
+            Effect.promise(async () => {
+              if (projectId !== undefined) {
+                const projRows = await tx
+                  .select({ id: projects.id })
+                  .from(projects)
+                  .where(
+                    and(
+                      eq(projects.spaceId, ctx.principal.spaceId),
+                      eq(projects.id, projectId),
+                      isNull(projects.deletedAt),
+                    ),
+                  )
+                  .limit(1)
+                  .for("share");
+                if (projRows[0] === undefined) {
+                  return {
+                    kind: "not_found" as const,
+                    message: "Destination Project not found",
+                  };
+                }
+              }
+              const created = await createNote(
+                tx,
+                ctx.principal.spaceId,
+                noteInput,
+              );
+              if (created.kind === "ok" && projectId !== undefined) {
+                await attachNoteToProject(
+                  tx,
+                  ctx.principal.spaceId,
+                  projectId,
+                  created.value.note.id,
+                );
+              }
+              return created;
+            }),
           ),
           layer,
         );
@@ -4612,11 +4945,79 @@ export const appRouter = createTRPCRouter({
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const result = await runDomainEffect(
           withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
-            Effect.promise(() =>
-              getDailyReviewPlan(tx, ctx.principal.spaceId, input, new Date(), {
-                isAgent: ctx.principal.grantId !== undefined,
-              }),
-            ),
+            Effect.promise(async () => {
+              const outcome = await getDailyReviewPlan(
+                tx,
+                ctx.principal.spaceId,
+                input,
+                new Date(),
+                {
+                  isAgent: ctx.principal.grantId !== undefined,
+                },
+              );
+              if (outcome.kind !== "ok") {
+                return outcome;
+              }
+              const plan = outcome.value;
+              const highlightIds: string[] = [];
+              const noteIds: string[] = [];
+              for (const item of [
+                ...plan.recall,
+                ...plan.rediscover,
+                ...plan.reflect,
+              ]) {
+                if (item.subject.kind === "highlight") {
+                  highlightIds.push(item.subject.highlightId);
+                } else {
+                  noteIds.push(item.subject.noteId);
+                }
+              }
+              const citations = await resolveVisibleCitations(
+                tx,
+                ctx.principal.spaceId,
+                { highlightIds, noteIds },
+              );
+              const subjectCitation = (
+                subject:
+                  | { readonly kind: "highlight"; readonly highlightId: string }
+                  | { readonly kind: "note"; readonly noteId: string },
+              ): Citation => {
+                if (subject.kind === "highlight") {
+                  return (
+                    citations.highlights.get(subject.highlightId) ??
+                    buildHighlightCitation(
+                      { highlightId: subject.highlightId, projectIds: [] },
+                      citations.visibleProjectIds,
+                    )
+                  );
+                }
+                return (
+                  citations.notes.get(subject.noteId) ??
+                  buildNoteCitation(
+                    { noteId: subject.noteId, projectIds: [] },
+                    citations.visibleProjectIds,
+                  )
+                );
+              };
+              return {
+                kind: "ok" as const,
+                value: {
+                  ...plan,
+                  recall: plan.recall.map((item) => ({
+                    ...item,
+                    citation: subjectCitation(item.subject),
+                  })),
+                  rediscover: plan.rediscover.map((item) => ({
+                    ...item,
+                    citation: subjectCitation(item.subject),
+                  })),
+                  reflect: plan.reflect.map((item) => ({
+                    ...item,
+                    citation: subjectCitation(item.subject),
+                  })),
+                },
+              };
+            }),
           ),
           layer,
         );
@@ -4719,7 +5120,80 @@ export const appRouter = createTRPCRouter({
             message: "Second-brain search failed",
           });
         }
-        return result.value;
+        const searchHits = result.value.hits;
+        const documentIds: string[] = [];
+        const highlightIds: string[] = [];
+        const noteIds: string[] = [];
+        for (const hit of searchHits) {
+          if (hit.highlightId !== null) {
+            highlightIds.push(hit.highlightId);
+          } else if (hit.noteId !== null) {
+            noteIds.push(hit.noteId);
+          } else if (hit.documentId !== null) {
+            documentIds.push(hit.documentId);
+          }
+        }
+        const citationResult = await runDomainEffect(
+          withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
+            Effect.promise(() =>
+              resolveVisibleCitations(tx, ctx.principal.spaceId, {
+                documentIds,
+                highlightIds,
+                noteIds,
+              }),
+            ),
+          ),
+          layer,
+        );
+        if (!citationResult.ok) {
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Failed to resolve search citations",
+          });
+        }
+        const citations = citationResult.value;
+        return {
+          ...result.value,
+          hits: searchHits.map((hit) => {
+            const citation: Citation =
+              hit.highlightId !== null
+                ? (citations.highlights.get(hit.highlightId) ??
+                  buildHighlightCitation(
+                    { highlightId: hit.highlightId, projectIds: [] },
+                    citations.visibleProjectIds,
+                  ))
+                : hit.noteId !== null
+                  ? (citations.notes.get(hit.noteId) ??
+                    buildNoteCitation(
+                      {
+                        noteId: hit.noteId,
+                        title: hit.title,
+                        projectIds: [],
+                      },
+                      citations.visibleProjectIds,
+                    ))
+                  : buildDocumentCitation(
+                      {
+                        documentId:
+                          hit.documentId ??
+                          "00000000-0000-4000-8000-000000000000",
+                        title: hit.title,
+                        projectIds: [],
+                      },
+                      citations.visibleProjectIds,
+                    );
+            const resolvedDocCitation =
+              hit.highlightId === null &&
+              hit.noteId === null &&
+              hit.documentId !== null
+                ? citations.documents.get(hit.documentId)
+                : undefined;
+            return {
+              ...hit,
+              citation: resolvedDocCitation ?? citation,
+            };
+          }),
+        };
       }),
 
     relatedHighlights: scopedProcedure("brain:read")
@@ -4743,6 +5217,15 @@ export const appRouter = createTRPCRouter({
       })
       .input(RelatedHighlightsInputSchema)
       .query(async ({ ctx, input }) => {
+        if (
+          input.projectId !== undefined &&
+          !principalHasScope(ctx.principal, "projects:read")
+        ) {
+          throw new TRPCError({
+            code: "FORBIDDEN",
+            message: "Missing required scope: projects:read",
+          });
+        }
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const docContext = await runDomainEffect(
           withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
@@ -4779,9 +5262,29 @@ export const appRouter = createTRPCRouter({
                 .orderBy(desc(documentSnapshots.capturedAt))
                 .limit(1);
 
+              let excerpt = snapRows[0]?.markdownContent.slice(0, 1200) ?? "";
+              if (excerpt.trim().length === 0) {
+                const visibleHighlights = await tx
+                  .select({ text: highlights.text })
+                  .from(highlights)
+                  .where(
+                    and(
+                      eq(highlights.spaceId, ctx.principal.spaceId),
+                      eq(highlights.documentId, doc.id),
+                      isNull(highlights.deletedAt),
+                    ),
+                  )
+                  .orderBy(desc(highlights.createdAt))
+                  .limit(5);
+                excerpt = visibleHighlights
+                  .map((row) => row.text)
+                  .join(" ")
+                  .slice(0, 1200);
+              }
+
               return {
                 title: doc.title,
-                excerpt: snapRows[0]?.markdownContent.slice(0, 1200) ?? "",
+                excerpt,
               };
             }),
           ),
@@ -4813,6 +5316,9 @@ export const appRouter = createTRPCRouter({
             claims: sessionClaimsForPrincipal(ctx.principal),
             spaceId: ctx.principal.spaceId,
             excludeDocumentId: input.documentId,
+            ...(input.projectId !== undefined
+              ? { projectId: input.projectId }
+              : {}),
             queryText,
             queryEmbedding,
             limit: input.limit,
@@ -4826,6 +5332,24 @@ export const appRouter = createTRPCRouter({
           });
         }
 
+        const citationResult = await runDomainEffect(
+          withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
+            Effect.promise(() =>
+              resolveVisibleCitations(tx, ctx.principal.spaceId, {
+                highlightIds: related.value.map((item) => item.highlightId),
+              }),
+            ),
+          ),
+          layer,
+        );
+        if (!citationResult.ok) {
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Failed to resolve related highlight citations",
+          });
+        }
+        const citations = citationResult.value;
+
         return {
           documentId: input.documentId,
           related: related.value.map((item) => ({
@@ -4838,6 +5362,18 @@ export const appRouter = createTRPCRouter({
             note: item.note,
             score: item.score,
             sources: item.sources,
+            citation:
+              citations.highlights.get(item.highlightId) ??
+              buildHighlightCitation(
+                {
+                  highlightId: item.highlightId,
+                  documentId: item.documentId,
+                  documentTitle: item.documentTitle,
+                  documentAuthor: item.documentAuthor,
+                  projectIds: [],
+                },
+                citations.visibleProjectIds,
+              ),
           })),
         };
       }),
@@ -5217,6 +5753,7 @@ export const appRouter = createTRPCRouter({
           description:
             "Adds Documents, Highlights, or Notes to a Project atomically and idempotently.",
           readOnly: false,
+          idempotent: true,
         },
         scope: "projects:write",
         lapsedAccess: "block",
@@ -5261,6 +5798,7 @@ export const appRouter = createTRPCRouter({
           description:
             "Soft-deletes Project memberships for the given items without modifying the items themselves.",
           readOnly: false,
+          idempotent: true,
         },
         scope: "projects:write",
         lapsedAccess: "block",
