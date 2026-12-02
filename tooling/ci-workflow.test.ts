@@ -28,6 +28,10 @@ const CHECK_WORKFLOW_PATH = resolve(
   import.meta.dir,
   "../.github/workflows/check.yml",
 );
+const PRODUCTION_WORKFLOW_PATH = resolve(
+  import.meta.dir,
+  "../.github/workflows/production.yml",
+);
 
 const StepSchema = z.object({
   name: z.string().optional(),
@@ -187,6 +191,37 @@ describe("tooling/ci-workflow", () => {
     );
     expect(staticCheckSteps.length).toBe(5);
     for (const step of staticCheckSteps) {
+      expect(step.if ?? "").toContain("!cancelled()");
+    }
+
+    const parsedProduction = z
+      .object({
+        jobs: z.record(z.string(), JobSchema),
+      })
+      .parse(Bun.YAML.parse(readFileSync(PRODUCTION_WORKFLOW_PATH, "utf8")));
+    const productionStaticSteps = (
+      parsedProduction.jobs.static?.steps ?? []
+    ).filter((step) =>
+      [
+        "Lint",
+        "React Doctor",
+        "Format check",
+        "Boundaries check",
+        "Schema drift",
+      ].includes(step.name ?? ""),
+    );
+    expect(productionStaticSteps.length).toBe(5);
+    expect(
+      productionStaticSteps.some((step) =>
+        step.run?.includes("bun run lint:react-doctor"),
+      ),
+    ).toBe(true);
+    expect(
+      productionStaticSteps.some((step) =>
+        step.run?.includes("bun run format:check"),
+      ),
+    ).toBe(true);
+    for (const step of productionStaticSteps) {
       expect(step.if ?? "").toContain("!cancelled()");
     }
 

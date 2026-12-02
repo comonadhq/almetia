@@ -1,0 +1,187 @@
+{
+  "version": 1,
+  "change": "ci-cd-react-doctor-hooks",
+  "base": "8542c99358dbc734c9f0607220fbb2b82e3f988d",
+  "scope": [
+    {
+      "path": ".astack/proof/*",
+      "obligation": "CI-HOOKS-1"
+    },
+    {
+      "path": ".github/workflows/production.yml",
+      "obligation": "CD-STATIC-1"
+    },
+    {
+      "path": "lefthook.yml",
+      "obligation": "CI-HOOKS-1"
+    },
+    {
+      "path": "tooling/ci-hooks.ts",
+      "obligation": "CI-HOOKS-1"
+    },
+    {
+      "path": "tooling/ci-hooks.test.ts",
+      "obligation": "CI-HOOKS-1"
+    },
+    {
+      "path": "tooling/ci-workflow.test.ts",
+      "obligation": "CD-STATIC-1"
+    },
+    {
+      "path": "formal/CiCdReactDoctorHooks.*",
+      "obligation": "CI-HOOKS-1"
+    },
+    {
+      "path": "formal/ci-cd-react-doctor-hooks-*",
+      "obligation": "CD-STATIC-1"
+    }
+  ],
+  "domain": {
+    "context": "Almetia",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "tooling/ci-hooks.ts",
+      "symbol": "buildReactDoctorArgs"
+    },
+    "terms": [
+      "Space",
+      "Source",
+      "Document",
+      "Snapshot",
+      "Highlight",
+      "Standalone Highlight",
+      "Project",
+      "Project Membership",
+      "Capture Event",
+      "Learning Enrolment",
+      "Review Event",
+      "Agent Grant",
+      "Recall Card",
+      "Evergreen Note"
+    ],
+    "invariants": [
+      {
+        "name": "Pre-commit enforces bun fmt, oxlint, and staged React Doctor",
+        "modelRef": "PreCommitEnforcesAllChecks"
+      },
+      {
+        "name": "Production static workflow enforces React Doctor and format checks before deploy",
+        "modelRef": "ProductionRequiresReactDoctor"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0002-effect-stays-inside-domain-and-runtime-packages.md",
+        "decision": "D1"
+      }
+    ],
+    "controls": {
+      "matrix": "formal/ci-cd-react-doctor-hooks-links.json",
+      "criteria": ["CI-HOOKS-1", "CD-STATIC-1"]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "pure"
+    },
+    "objects": [
+      {
+        "name": "ReactDoctorMode",
+        "link": {
+          "path": "tooling/ci-hooks.ts",
+          "symbol": "ReactDoctorMode"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "buildReactDoctorArgs",
+        "from": "ReactDoctorMode",
+        "to": "ReactDoctorMode",
+        "link": {
+          "path": "tooling/ci-hooks.ts",
+          "symbol": "buildReactDoctorArgs"
+        },
+        "effects": []
+      }
+    ],
+    "composites": [],
+    "equality": "Structural equality of React Doctor CLI flags and workflow step names",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:ci-hooks-selection"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:ci-hooks-config"
+      }
+    ],
+    "typedWitness": "tooling/ci-hooks.test.ts"
+  },
+  "abstraction": {
+    "hides": "Package scoping and React Doctor mode flag assembly behind buildReactDoctorArgs and parseReactDoctorCliArgs.",
+    "callersKnow": [
+      "Pre-commit runs bun fmt with stage_fixed, oxlint with --deny-warnings, and react-doctor with --staged.",
+      "Pre-push runs react-doctor with --scope changed.",
+      "Both check.yml and production.yml run bun run lint, bun run lint:react-doctor, and bun run format:check."
+    ],
+    "deletionTest": "Removing React Doctor from production.yml lets production deploys proceed without checking React Doctor on main.",
+    "alternatives": [
+      {
+        "name": "Combining --staged and --scope changed in pre-commit",
+        "rejectedBecause": "react-doctor@0.9.23 rejects combining --staged with --scope changed and exits non-zero."
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "tooling/ci-hooks.ts",
+          "symbol": "buildReactDoctorArgs"
+        },
+        "modelAction": "RunPreCommit"
+      },
+      {
+        "concrete": {
+          "path": "tooling/ci-hooks.ts",
+          "symbol": "parseReactDoctorCliArgs"
+        },
+        "modelAction": "RunProductionGate"
+      }
+    ],
+    "omitted": [
+      "Runtime execution of GitHub Actions runners is verified on the open pull request."
+    ]
+  },
+  "model": {
+    "module": "formal/CiCdReactDoctorHooks.tla",
+    "config": "formal/CiCdReactDoctorHooks.cfg",
+    "dependencies": [],
+    "bounds": [
+      "Single commit-to-production gate sequence covering pre-commit and production static checks."
+    ],
+    "fairness": ["Weak fairness on RunPreCommit and RunProductionGate"],
+    "invariants": [
+      "TypeOK",
+      "PreCommitEnforcesAllChecks",
+      "ProductionRequiresReactDoctor"
+    ],
+    "properties": ["EventuallyCdReady"]
+  },
+  "negative": {
+    "file": "formal/CiCdReactDoctorHooks.tla",
+    "action": "RunProductionGate",
+    "original": "  /\\ cdReactDoctorOk' = TRUE",
+    "replacement": "  /\\ cdReactDoctorOk' = FALSE",
+    "defect": "Skipping React Doctor in production.yml violates ProductionRequiresReactDoctor.",
+    "expect": {
+      "kind": "invariant",
+      "name": "ProductionRequiresReactDoctor"
+    }
+  },
+  "limits": [
+    "Finite state model verifies gate sequencing; tooling/ci-hooks.test.ts and tooling/ci-workflow.test.ts verify exact YAML commands and flags."
+  ]
+}
