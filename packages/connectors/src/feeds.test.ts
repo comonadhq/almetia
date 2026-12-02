@@ -331,4 +331,38 @@ describe("B23 RSS 2.0, Atom 1.0, feed discovery, and OPML 2.0 parsers", () => {
     expect(parsed.entries[0]?.needsFullFetch).toBe(false);
     expect(parsed.entries[1]?.markdownBody).toContain("## Overview");
   });
+
+  test("preserves safe absolute and relative inline links while stripping unsafe href schemes", () => {
+    const filler = Array.from({ length: 85 }, (_, i) => `word${i}`).join(" ");
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+        <channel>
+          <title>Linked Journal</title>
+          <link>https://linked.example.com/</link>
+          <item>
+            <title>Hyperlinked Essay</title>
+            <link>https://linked.example.com/essays/1</link>
+            <guid>urn:linked:1</guid>
+            <content:encoded><![CDATA[
+              <p>Read the <a href="https://spec.example.com/rfc">specification</a> and <a href="/notes/two">follow-up note</a>.</p>
+              <ul>
+                <li>Ignore <a href="javascript:alert(1)">unsafe link</a> destination.</li>
+              </ul>
+              <p>${filler}</p>
+            ]]></content:encoded>
+          </item>
+        </channel>
+      </rss>`;
+
+    const parsed = parseFeedDocument(rss, "https://linked.example.com/rss.xml");
+    expect(parsed.entries).toHaveLength(1);
+    const body = parsed.entries[0]?.markdownBody ?? "";
+    expect(body).toContain("[specification](https://spec.example.com/rfc)");
+    expect(body).toContain(
+      "[follow-up note](https://linked.example.com/notes/two)",
+    );
+    expect(body).toContain("unsafe link");
+    expect(body).not.toContain("javascript:");
+    expect(parsed.entries[0]?.needsFullFetch).toBe(false);
+  });
 });

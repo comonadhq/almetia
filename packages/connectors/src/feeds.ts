@@ -209,15 +209,16 @@ type EntryBodyFormat = "auto" | "text" | "html";
 function normalizeEntryBody(
   rawHtmlOrText: string | null,
   format: EntryBodyFormat = "auto",
+  baseUrl?: string,
 ): string {
   if (rawHtmlOrText === null) return "";
   const trimmed = rawHtmlOrText.trim();
   if (trimmed.length === 0) return "";
   if (format === "html") {
-    return htmlToCleanMarkdown(trimmed);
+    return htmlToCleanMarkdown(trimmed, baseUrl);
   }
   if (format === "auto" && /<[a-z][\s\S]*>/i.test(trimmed)) {
-    return htmlToCleanMarkdown(trimmed);
+    return htmlToCleanMarkdown(trimmed, baseUrl);
   }
   return trimmed.replace(/\r\n/g, "\n").trim();
 }
@@ -408,6 +409,8 @@ export function parseFeedDocument(
       const hasFullTag = fullContentRaw !== null && fullContentRaw.length > 0;
       const markdownBody = normalizeEntryBody(
         hasFullTag ? fullContentRaw : summaryRaw,
+        "auto",
+        itemUrl ?? siteUrl ?? feedUrl,
       );
       const wordCount = countWords(markdownBody);
       const entryKey = deriveEntryKey(guid, itemUrl, itemTitle, publishedAt);
@@ -483,17 +486,31 @@ export function parseFeedDocument(
           allowUnqualifiedDefault,
         ),
       );
-      const contentRaw = extractAtomContent(
-        directAtomChildren(entry, ["content"], allowUnqualifiedDefault)[0],
-      );
-      const summaryRaw = extractAtomContent(
-        directAtomChildren(entry, ["summary"], allowUnqualifiedDefault)[0],
-      );
+      const contentNode = directAtomChildren(
+        entry,
+        ["content"],
+        allowUnqualifiedDefault,
+      )[0];
+      const summaryNode = directAtomChildren(
+        entry,
+        ["summary"],
+        allowUnqualifiedDefault,
+      )[0];
+      const contentRaw = extractAtomContent(contentNode);
+      const summaryRaw = extractAtomContent(summaryNode);
       const hasFullTag = contentRaw !== null;
       const chosenBody = hasFullTag ? contentRaw : summaryRaw;
+      const chosenNode = hasFullTag ? contentNode : summaryNode;
+      const bodyBaseUrl =
+        (chosenNode !== undefined
+          ? resolveElementBaseUrl(chosenNode, feedUrl)
+          : undefined) ??
+        entryUrl ??
+        siteUrl ??
+        feedUrl;
       const markdownBody =
         chosenBody !== null
-          ? normalizeEntryBody(chosenBody.value, chosenBody.format)
+          ? normalizeEntryBody(chosenBody.value, chosenBody.format, bodyBaseUrl)
           : "";
       const wordCount = countWords(markdownBody);
       const entryKey = deriveEntryKey(

@@ -314,21 +314,75 @@ function formatCodeFence(rawCode: string): string {
   return `${fence}\n${normalized}\n${fence}`;
 }
 
-function formatMarkdownTable(tableNode: {
-  querySelectorAll(selector: string): Iterable<{
+function resolveSafeInlineHref(
+  rawHref: string | null,
+  baseUrl?: string,
+): string | null {
+  if (rawHref === null) return null;
+  const trimmed = rawHref.trim();
+  if (trimmed.length === 0) return null;
+  try {
+    const parsed = baseUrl ? new URL(trimmed, baseUrl) : new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return null;
+    }
+    return parsed.toString().replace(/\(/g, "%28").replace(/\)/g, "%29");
+  } catch {
+    return null;
+  }
+}
+
+interface DomNodeLike {
+  readonly nodeType?: number;
+  readonly nodeValue?: string | null;
+  readonly tagName?: string;
+  readonly childNodes?: Iterable<DomNodeLike>;
+  getAttribute?(name: string): string | null;
+}
+
+function renderInlineMarkdown(node: DomNodeLike, baseUrl?: string): string {
+  if (node.nodeType === 3) {
+    return node.nodeValue ?? "";
+  }
+  const tag =
+    typeof node.tagName === "string" ? toAsciiLowerCase(node.tagName) : "";
+  if (tag === "br") {
+    return " ";
+  }
+  const children = node.childNodes ? Array.from(node.childNodes) : [];
+  const inner = children
+    .map((child) => renderInlineMarkdown(child, baseUrl))
+    .join("");
+  if (tag === "a" && typeof node.getAttribute === "function") {
+    const label = inner.replace(/\s+/g, " ").trim();
+    if (label.length === 0) return "";
+    const safeHref = resolveSafeInlineHref(node.getAttribute("href"), baseUrl);
+    if (safeHref === null) {
+      return label;
+    }
+    const escapedLabel = label.replace(/([[\]])/g, "\\$1");
+    return `[${escapedLabel}](${safeHref})`;
+  }
+  return inner;
+}
+
+function renderInlineBlockText(node: DomNodeLike, baseUrl?: string): string {
+  return renderInlineMarkdown(node, baseUrl).replace(/\s+/g, " ").trim();
+}
+
+function formatMarkdownTable(
+  tableNode: {
     querySelectorAll(selector: string): Iterable<{
-      readonly textContent: string | null;
+      querySelectorAll(selector: string): Iterable<DomNodeLike>;
     }>;
-  }>;
-}): string {
+  },
+  baseUrl?: string,
+): string {
   const rows: string[][] = [];
   for (const tr of tableNode.querySelectorAll("tr")) {
     const cells: string[] = [];
     for (const cell of tr.querySelectorAll("th, td")) {
-      const text = (cell.textContent ?? "")
-        .replace(/\s+/g, " ")
-        .trim()
-        .replace(/\|/g, "\\|");
+      const text = renderInlineBlockText(cell, baseUrl).replace(/\|/g, "\\|");
       cells.push(text);
     }
     if (cells.length > 0) {
@@ -349,7 +403,7 @@ function formatMarkdownTable(tableNode: {
 
 const OPAQUE_CONTAINER_TAGS = new Set(["pre", "table"]);
 
-export function htmlToCleanMarkdown(html: string): string {
+export function htmlToCleanMarkdown(html: string, baseUrl?: string): string {
   const safeInput = stripUnclosedRawOpenTags(html);
   const { document } = parseHTML(
     `<!doctype html><html><body>${safeInput}</body></html>`,
@@ -390,11 +444,11 @@ export function htmlToCleanMarkdown(html: string): string {
         continue;
       }
       if (tag === "table") {
-        const tableMd = formatMarkdownTable(node);
+        const tableMd = formatMarkdownTable(node, baseUrl);
         if (tableMd.length > 0) blocks.push(tableMd);
         continue;
       }
-      const raw = (node.textContent ?? "").replace(/\s+/g, " ").trim();
+      const raw = renderInlineBlockText(node, baseUrl);
       if (raw.length === 0) continue;
       if (tag === "h1") blocks.push(`# ${raw}`);
       else if (tag === "h2") blocks.push(`## ${raw}`);
@@ -409,7 +463,7 @@ export function htmlToCleanMarkdown(html: string): string {
     return blocks.join("\n\n");
   }
 
-  return (document.body?.textContent ?? "").replace(/\s+/g, " ").trim();
+  return document.body ? renderInlineBlockText(document.body, baseUrl) : "";
 }
 
 export function parseInboundNewsletter(
