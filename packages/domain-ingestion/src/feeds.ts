@@ -900,6 +900,33 @@ export async function acknowledgeFeedCacheDispatches(
   );
 }
 
+function sortInitialBackfillEntries(
+  entries: readonly ParsedFeedEntry[],
+): ParsedFeedEntry[] {
+  return entries
+    .map((entry, index) => {
+      const parsedMs =
+        entry.publishedAt !== null ? Date.parse(entry.publishedAt) : Number.NaN;
+      const hasDate = Number.isFinite(parsedMs);
+      return {
+        entry,
+        index,
+        hasDate,
+        publishedMs: hasDate ? parsedMs : 0,
+      };
+    })
+    .sort((a, b) => {
+      if (a.hasDate && b.hasDate && a.publishedMs !== b.publishedMs) {
+        return b.publishedMs - a.publishedMs;
+      }
+      if (a.hasDate !== b.hasDate) {
+        return a.hasDate ? -1 : 1;
+      }
+      return a.index - b.index;
+    })
+    .map((item) => item.entry);
+}
+
 export async function pollFeedSourceCore(
   input: PollFeedSourceCoreInput,
 ): Promise<PollFeedSourceCoreOutcome> {
@@ -1108,8 +1135,11 @@ export async function pollFeedSourceCore(
   let hasOverflow = false;
 
   if (isInitialPoll) {
-    for (let i = 0; i < parsedFeed.entries.length; i += 1) {
-      const entry = parsedFeed.entries[i];
+    const orderedInitialEntries = sortInitialBackfillEntries(
+      parsedFeed.entries,
+    );
+    for (let i = 0; i < orderedInitialEntries.length; i += 1) {
+      const entry = orderedInitialEntries[i];
       if (entry === undefined) continue;
       if (selectedEntries.length < effectiveLimit) {
         selectedEntries.push(entry);

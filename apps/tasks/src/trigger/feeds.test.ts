@@ -514,6 +514,83 @@ describe("B23 Trigger.dev feed polling and rss/opml capture replay", () => {
     expect(secondPoll.entriesDuplicate).toBe(600);
   });
 
+  test("selects newest entries first during initial backfill for oldest-first feeds", async () => {
+    const [ascSource] = await spaceDb.db
+      .insert(sources)
+      .values({
+        spaceId: activeSpaceId,
+        kind: "rss",
+        name: "Ascending Feed",
+        externalId: "https://ascending.example.com/rss.xml",
+        cursor: { initialBackfillLimit: 5 },
+      })
+      .returning({ id: sources.id });
+    if (ascSource === undefined) throw new Error("Expected ascSource");
+
+    const ascXml = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>Ascending Feed</title>
+    <link>https://ascending.example.com/</link>
+    ${Array.from({ length: 15 }, (_, idx) => {
+      const day = String(idx + 1).padStart(2, "0");
+      return `<item>
+      <title>Chrono Post ${idx + 1}</title>
+      <link>https://ascending.example.com/posts/${idx + 1}</link>
+      <guid>chrono-${idx + 1}</guid>
+      <pubDate>${new Date(`2026-11-${day}T12:00:00Z`).toUTCString()}</pubDate>
+      <description>Summary ${idx + 1}</description>
+    </item>`;
+    }).join("\n")}
+  </channel>
+</rss>`;
+
+    const transport = createInMemoryJobTransport();
+    const feedFetcher = async (
+      url: string,
+    ): Promise<GuardedResourceResult> => ({
+      status: "ok",
+      statusCode: 200,
+      finalUrl: url,
+      contentType: "application/rss+xml",
+      etag: null,
+      lastModified: null,
+      body: ascXml,
+    });
+
+    const firstPoll = await executePollFeedSource(
+      { spaceId: activeSpaceId, sourceId: ascSource.id },
+      { spaceDb, jobTransport: transport, feedFetcher, aiLayer: FakeAiLayer },
+    );
+    expect(firstPoll.status).toBe("ok");
+    expect(firstPoll.entriesIngested).toBe(5);
+
+    const ingestedDocs = await spaceDb.db
+      .select({ title: documents.title })
+      .from(documents)
+      .where(
+        and(
+          eq(documents.spaceId, activeSpaceId),
+          eq(documents.sourceId, ascSource.id),
+        ),
+      );
+    const titles = ingestedDocs.map((row) => row.title).sort();
+    expect(titles).toEqual([
+      "Chrono Post 11",
+      "Chrono Post 12",
+      "Chrono Post 13",
+      "Chrono Post 14",
+      "Chrono Post 15",
+    ]);
+
+    const secondPoll = await executePollFeedSource(
+      { spaceId: activeSpaceId, sourceId: ascSource.id },
+      { spaceDb, jobTransport: transport, feedFetcher, aiLayer: FakeAiLayer },
+    );
+    expect(secondPoll.entriesIngested).toBe(0);
+    expect(secondPoll.entriesDuplicate).toBe(15);
+  });
+
   test("replays rss and opml Capture Events cleanly", async () => {
     const [rssSource] = await spaceDb.db
       .insert(sources)
