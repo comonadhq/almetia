@@ -47,8 +47,11 @@ beforeAll(async () => {
   await db.client`
     with document as (
       insert into public.documents (space_id, kind, title) values (${space.id}, 'web', 'Shared') returning id
+    ), attached as (
+      insert into public.project_items (space_id, project_id, document_id) select ${space.id}, ${projectId}, id from document
     )
-    insert into public.project_items (space_id, project_id, document_id) select ${space.id}, ${projectId}, id from document
+    insert into public.highlights (space_id, document_id, text, content_hash)
+    select ${space.id}, id, 'Shared passage', 'grants-service-highlight' from document
   `;
 });
 
@@ -67,6 +70,20 @@ test("previews the selected Project and revokes its PAT grant idempotently", asy
     projectCount: 1,
     documentCount: 1,
     highlightCount: 0,
+    noteCount: 0,
+    recallCardCount: 0,
+    snapshotsShared: false,
+    documentChunksShared: false,
+  });
+  expect(
+    await previewAgentGrant(db, owner, {
+      projectIds: [projectId],
+      operations: ["brain:read"],
+    }),
+  ).toMatchObject({
+    projectCount: 0,
+    documentCount: 0,
+    highlightCount: 1,
     noteCount: 0,
     recallCardCount: 0,
     snapshotsShared: false,

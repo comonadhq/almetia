@@ -214,9 +214,10 @@ export async function previewAgentGrant(
     documentCount: includes("documents:read")
       ? (counts?.document_count ?? 0)
       : 0,
-    highlightCount: includes("highlights:read")
-      ? (counts?.highlight_count ?? 0)
-      : 0,
+    highlightCount:
+      includes("highlights:read") || includes("brain:read")
+        ? (counts?.highlight_count ?? 0)
+        : 0,
     noteCount: includes("brain:read") ? (counts?.note_count ?? 0) : 0,
     recallCardCount: includes("recall:read") ? (counts?.recall_count ?? 0) : 0,
     snapshotsShared: includes("source:read"),
