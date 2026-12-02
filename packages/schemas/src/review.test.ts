@@ -3,13 +3,18 @@ import {
   ClientEventIdSchema,
   DailyReviewQueryInputSchema,
   LearningSetEnrolmentInputSchema,
+  ListPendingAgentReviewsInputSchema,
+  ObservedReviewEvidenceSchema,
   ProjectSetLearningPausedInputSchema,
   RecallModeSchema,
   RecordReviewEventsInputSchema,
+  ResolvePendingAgentReviewInputSchema,
   ReviewEventInputSchema,
+  ReviewEventOutcomeSchema,
   requiredScopesForSyncPushOp,
   SyncPushOpSchema,
   toLearningSubjectColumns,
+  validateAgentEvidence,
 } from "./index";
 
 const CARD_ID = "11111111-1111-4111-8111-111111111111";
@@ -153,5 +158,79 @@ describe("@almetia/schemas learning and review events (B13/S1)", () => {
       },
     });
     expect(requiredScopesForSyncPushOp(reviewOp)).toEqual(["recall:write"]);
+  });
+
+  test("validates observed agent evidence, pending_confirmation outcomes, and resolution inputs (B21/S1)", () => {
+    const validEvidence = ObservedReviewEvidenceSchema.parse({
+      prompt: "What does Metis refer to?",
+      userResponse: "Practical craft intelligence",
+      rationale: "User stated the core concept clearly",
+      confidence: "clear",
+    });
+    expect(validateAgentEvidence(validEvidence)).toEqual({
+      ok: true,
+      value: validEvidence,
+    });
+    expect(validateAgentEvidence(undefined).ok).toBe(false);
+    expect(
+      validateAgentEvidence({
+        prompt: "   ",
+        userResponse: "Answer",
+        rationale: "Reason",
+        confidence: "clear",
+      }).ok,
+    ).toBe(false);
+
+    const pendingOutcome = ReviewEventOutcomeSchema.parse({
+      clientEventId: EVENT_ID,
+      status: "pending_confirmation",
+      pendingReviewId: CARD_ID,
+      expiresAt: "2027-01-01T00:00:00.000Z",
+    });
+    expect(pendingOutcome.status).toBe("pending_confirmation");
+
+    expect(ListPendingAgentReviewsInputSchema.parse({})).toEqual({
+      includeExpired: false,
+      limit: 50,
+    });
+
+    expect(
+      ResolvePendingAgentReviewInputSchema.safeParse({
+        id: CARD_ID,
+        action: "accept",
+      }).success,
+    ).toBe(true);
+    expect(
+      ResolvePendingAgentReviewInputSchema.safeParse({
+        id: CARD_ID,
+        action: "adjust",
+        rating: 4,
+      }).success,
+    ).toBe(true);
+    expect(
+      ResolvePendingAgentReviewInputSchema.safeParse({
+        id: CARD_ID,
+        action: "adjust",
+      }).success,
+    ).toBe(false);
+    expect(
+      ResolvePendingAgentReviewInputSchema.safeParse({
+        id: CARD_ID,
+        action: "dismiss",
+        rating: 2,
+      }).success,
+    ).toBe(false);
+    expect(
+      ListPendingAgentReviewsInputSchema.parse({ includeExpired: "false" }),
+    ).toEqual({
+      includeExpired: false,
+      limit: 50,
+    });
+    expect(
+      ListPendingAgentReviewsInputSchema.parse({ includeExpired: "true" }),
+    ).toEqual({
+      includeExpired: true,
+      limit: 50,
+    });
   });
 });

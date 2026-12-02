@@ -73,6 +73,7 @@ import {
   LearningBulkPauseProjectInputSchema,
   LearningListEnrolmentsInputSchema,
   LearningSetEnrolmentInputSchema,
+  ListPendingAgentReviewsInputSchema,
   NoteBacklinksInputSchema,
   NoteCreateInputSchema,
   NoteDeleteInputSchema,
@@ -89,6 +90,7 @@ import {
   ProjectUpdateInputSchema,
   RecallReviewInputSchema,
   RecordReviewEventsInputSchema,
+  ResolvePendingAgentReviewInputSchema,
   SaveUrlInputSchema,
   SpaceDeleteInputSchema,
   SpaceSettingsUpdateInputSchema,
@@ -97,6 +99,7 @@ import {
   SYNC_PUSH_WRITE_SCOPES,
   SyncPushInputSchema,
   TriageStateSchema,
+  validateAgentEvidence,
   WeeklyLoopInputSchema,
 } from "@almetia/schemas";
 import { TRPCError } from "@trpc/server";
@@ -187,7 +190,9 @@ import {
   getDailyReviewPlan,
   type LearningOutcome,
   listLearningEnrolments,
+  listPendingAgentReviews,
   recordReviewEvents,
+  resolvePendingAgentReview,
   setLearningEnrolment,
   setProjectLearningPaused,
 } from "../services/learning";
@@ -5071,13 +5076,17 @@ export const appRouter = createTRPCRouter({
 
     recordEvents: scopedProcedure("recall:write")
       .meta({
-        agentPolicy: { access: "owner_only" },
+        agentPolicy: {
+          access: "granted",
+          operation: "recall:write",
+          projectTarget: "rls",
+        },
         rest: { method: "POST", path: "/review/events" },
         mcp: {
           tool: "review_record_events",
           title: "Record Review Events",
           description:
-            "Records up to 100 idempotent Recall, Rediscover, Reflect, or exposure Review Events and folds Recall FSRS state.",
+            "Records up to 100 idempotent Recall, Rediscover, Reflect, or exposure Review Events. Agents require observed evidence on Recall (clear folds FSRS; unclear queues pending_confirmation), require surface 'agent' on exposure, and cannot submit rediscover.",
           readOnly: false,
         },
         scope: "recall:write",
@@ -5086,11 +5095,39 @@ export const appRouter = createTRPCRouter({
       })
       .input(RecordReviewEventsInputSchema)
       .mutation(async ({ ctx, input }) => {
+        const grantId = ctx.principal.grantId;
+        if (grantId !== undefined) {
+          for (const event of input.events) {
+            if (event.mode === "recall") {
+              const checked = validateAgentEvidence(event.evidence);
+              if (!checked.ok) {
+                throw new TRPCError({
+                  code: "BAD_REQUEST",
+                  message: checked.message,
+                });
+              }
+            } else if (event.mode === "rediscover") {
+              throw new TRPCError({
+                code: "BAD_REQUEST",
+                message:
+                  "mode_not_allowed: Agents cannot record rediscover review events",
+              });
+            } else if (event.mode === "exposure" && event.surface !== "agent") {
+              throw new TRPCError({
+                code: "BAD_REQUEST",
+                message:
+                  "surface_invalid: Agent exposure events require surface 'agent'",
+              });
+            }
+          }
+        }
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const result = await runDomainEffect(
           withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
             Effect.promise(() =>
-              recordReviewEvents(tx, ctx.principal.spaceId, input),
+              recordReviewEvents(tx, ctx.principal.spaceId, input, new Date(), {
+                grantId,
+              }),
             ),
           ),
           layer,
@@ -5102,6 +5139,106 @@ export const appRouter = createTRPCRouter({
           });
         }
         return result.value;
+      }),
+
+    listPendingAgentReviews: scopedProcedure("recall:read")
+      .meta({
+        agentPolicy: { access: "owner_only" },
+        rest: { method: "GET", path: "/review/pending-agent-reviews" },
+        mcp: {
+          tool: "review_list_pending_agent_reviews",
+          title: "List Pending Agent Reviews",
+          description:
+            "Lists unclear agent Recall grades waiting for owner confirmation in the Space.",
+          readOnly: true,
+        },
+        scope: "recall:read",
+        lapsedAccess: "allow",
+        inputSchema: ListPendingAgentReviewsInputSchema,
+      })
+      .input(
+        ListPendingAgentReviewsInputSchema.default({
+          includeExpired: false,
+          limit: 50,
+        }),
+      )
+      .query(async ({ ctx, input }) => {
+        const layer = makeSpaceDbLayer(ctx.spaceDb);
+        const result = await runDomainEffect(
+          withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
+            Effect.promise(() =>
+              listPendingAgentReviews(tx, ctx.principal.spaceId, input),
+            ),
+          ),
+          layer,
+        );
+        if (!result.ok) {
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Pending agent review lookup failed",
+          });
+        }
+        return result.value;
+      }),
+
+    resolvePendingAgentReview: scopedProcedure("recall:write")
+      .meta({
+        agentPolicy: { access: "owner_only" },
+        rest: {
+          method: "POST",
+          path: "/review/pending-agent-reviews/resolve",
+        },
+        mcp: {
+          tool: "review_resolve_pending_agent_review",
+          title: "Resolve Pending Agent Review",
+          description:
+            "Accepts, adjusts (rating 1 to 4), or dismisses a pending agent Recall grade.",
+          readOnly: false,
+        },
+        scope: "recall:write",
+        lapsedAccess: "block",
+        inputSchema: ResolvePendingAgentReviewInputSchema,
+      })
+      .input(ResolvePendingAgentReviewInputSchema)
+      .mutation(async ({ ctx, input }) => {
+        const layer = makeSpaceDbLayer(ctx.spaceDb);
+        const result = await runDomainEffect(
+          withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
+            Effect.promise(() =>
+              resolvePendingAgentReview(tx, ctx.principal.spaceId, input),
+            ),
+          ),
+          layer,
+        );
+        if (!result.ok) {
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Pending agent review resolution failed",
+          });
+        }
+        switch (result.value.kind) {
+          case "ok":
+            return result.value.value;
+          case "not_found":
+            throw new TRPCError({
+              code: "NOT_FOUND",
+              message: result.value.message,
+            });
+          case "not_enrolled":
+            throw new TRPCError({
+              code: "PRECONDITION_FAILED",
+              message: result.value.message,
+            });
+          case "conflict":
+            throw new TRPCError({
+              code: "CONFLICT",
+              message: result.value.message,
+            });
+          default: {
+            const unhandled: never = result.value;
+            return unhandled;
+          }
+        }
       }),
   }),
 

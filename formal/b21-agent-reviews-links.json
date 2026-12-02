@@ -1,0 +1,40 @@
+{
+  "version": 1,
+  "specs": ["formal/b21-agent-reviews-contract.md"],
+  "tests": [
+    "tooling/e2e/pilot-m6/agent-reviews.test.ts",
+    "apps/app/src/test/pending-agent-grades.test.tsx",
+    "tooling/e2e/ui-smoke-review.spec.ts",
+    "tooling/parity/doors.test.ts",
+    "tooling/ui-controls.test.ts"
+  ],
+  "links": [
+    {
+      "criterion": "B21-SQL-1",
+      "controls": ["b21-sql-invariants"]
+    },
+    {
+      "criterion": "B21-CLEAR-1",
+      "controls": [
+        "b21-evidence-required",
+        "b21-exposure-reflect-audit",
+        "parity-doors"
+      ]
+    },
+    {
+      "criterion": "B21-PENDING-1",
+      "controls": ["b21-unclear-pending-hold", "b21-owner-resolution"]
+    },
+    {
+      "criterion": "B21-UI-1",
+      "controls": ["b21-ui-pending-grades", "raw-controls"]
+    }
+  ],
+  "exemptions": [
+    {
+      "control": "b14-ui-smoke",
+      "kind": "regression",
+      "reason": "Preserves the B14 Daily Review and Project pause Playwright smoke test in tooling/e2e/ui-smoke-review.spec.ts."
+    }
+  ]
+}

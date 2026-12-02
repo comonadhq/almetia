@@ -2,6 +2,8 @@ import type {
   BrainState,
   ExposureSurface,
   LearningSubject,
+  ObservedReviewEvidence,
+  PendingAgentReviewStatus,
   RecallMode,
   ReviewEventInput,
   ReviewMode,
@@ -264,6 +266,21 @@ export interface StoredReviewEventFingerprint {
   readonly clientReviewedAt: Date | null;
   readonly reviewedAt: Date;
   readonly durationMs: number | null;
+  readonly evidence?: ObservedReviewEvidence | null | undefined;
+}
+
+export function observedEvidenceMatches(
+  stored: ObservedReviewEvidence | null,
+  incoming: ObservedReviewEvidence | null,
+): boolean {
+  if (stored === null && incoming === null) return true;
+  if (stored === null || incoming === null) return false;
+  return (
+    stored.prompt === incoming.prompt &&
+    stored.userResponse === incoming.userResponse &&
+    stored.rationale === incoming.rationale &&
+    stored.confidence === incoming.confidence
+  );
 }
 
 export type ValidatedReviewEvent =
@@ -616,6 +633,15 @@ export function classifyReviewReplay(
           reason: "Event durationMs mismatch for existing clientEventId",
         };
       }
+      if (
+        stored.evidence !== undefined &&
+        !observedEvidenceMatches(stored.evidence, incoming.evidence ?? null)
+      ) {
+        return {
+          kind: "conflict",
+          reason: "Event evidence mismatch for existing clientEventId",
+        };
+      }
       return { kind: "duplicate", event: incoming };
     }
     case "rediscover":
@@ -872,4 +898,145 @@ export function planDailyReview<
     rediscover: selectedRediscover,
     reflect: selectedReflect,
   };
+}
+
+export interface PendingAgentReviewState {
+  readonly id: string;
+  readonly clientEventId: string;
+  readonly cardId: string;
+  readonly proposedRating: ReviewRating;
+  readonly reviewedAt: Date;
+  readonly durationMs: number | null;
+  readonly evidence: ObservedReviewEvidence;
+  readonly status: PendingAgentReviewStatus;
+  readonly expiresAt: Date;
+}
+
+export type PendingAgentReviewAction =
+  | { readonly kind: "accept" }
+  | { readonly kind: "adjust"; readonly rating: ReviewRating }
+  | { readonly kind: "dismiss" };
+
+export type PendingAgentReviewResolution =
+  | {
+      readonly ok: true;
+      readonly nextStatus: "accepted" | "adjusted";
+      readonly effectiveRating: ReviewRating;
+      readonly shouldRecordReviewEvent: true;
+    }
+  | {
+      readonly ok: true;
+      readonly nextStatus: "dismissed";
+      readonly effectiveRating: null;
+      readonly shouldRecordReviewEvent: false;
+    }
+  | {
+      readonly ok: false;
+      readonly reason: "already_resolved" | "expired";
+      readonly message: string;
+    };
+
+export function resolvePendingAgentReview(
+  pending: Pick<
+    PendingAgentReviewState,
+    "status" | "proposedRating" | "expiresAt"
+  >,
+  action: PendingAgentReviewAction,
+  now: Date,
+): PendingAgentReviewResolution {
+  if (pending.status !== "pending") {
+    return {
+      ok: false,
+      reason: "already_resolved",
+      message: "Pending agent review is already resolved",
+    };
+  }
+  if (pending.expiresAt.getTime() <= now.getTime()) {
+    return {
+      ok: false,
+      reason: "expired",
+      message: "Pending agent review has expired",
+    };
+  }
+  switch (action.kind) {
+    case "accept":
+      return {
+        ok: true,
+        nextStatus: "accepted",
+        effectiveRating: pending.proposedRating,
+        shouldRecordReviewEvent: true,
+      };
+    case "adjust":
+      return {
+        ok: true,
+        nextStatus: "adjusted",
+        effectiveRating: action.rating,
+        shouldRecordReviewEvent: true,
+      };
+    case "dismiss":
+      return {
+        ok: true,
+        nextStatus: "dismissed",
+        effectiveRating: null,
+        shouldRecordReviewEvent: false,
+      };
+    default: {
+      const unreachable: never = action;
+      return unreachable;
+    }
+  }
+}
+
+export type PendingReplayClassification =
+  | { readonly kind: "match" }
+  | { readonly kind: "conflict"; readonly reason: string };
+
+export function classifyPendingAgentReviewReplay(
+  stored: Pick<
+    PendingAgentReviewState,
+    "cardId" | "proposedRating" | "reviewedAt" | "durationMs" | "evidence"
+  >,
+  incoming: ReviewEventInput,
+): PendingReplayClassification {
+  if (incoming.mode !== "recall") {
+    return {
+      kind: "conflict",
+      reason: `Event mode mismatch: stored pending recall, received ${incoming.mode}`,
+    };
+  }
+  if (stored.cardId.toLowerCase() !== incoming.cardId.toLowerCase()) {
+    return {
+      kind: "conflict",
+      reason: "Event cardId mismatch for existing clientEventId",
+    };
+  }
+  if (stored.proposedRating !== incoming.rating) {
+    return {
+      kind: "conflict",
+      reason: "Event rating mismatch for existing clientEventId",
+    };
+  }
+  const incomingMs = Date.parse(incoming.reviewedAt);
+  if (
+    !Number.isFinite(incomingMs) ||
+    stored.reviewedAt.getTime() !== incomingMs
+  ) {
+    return {
+      kind: "conflict",
+      reason: "Event reviewedAt timestamp mismatch for existing clientEventId",
+    };
+  }
+  if (stored.durationMs !== (incoming.durationMs ?? null)) {
+    return {
+      kind: "conflict",
+      reason: "Event durationMs mismatch for existing clientEventId",
+    };
+  }
+  if (!observedEvidenceMatches(stored.evidence, incoming.evidence ?? null)) {
+    return {
+      kind: "conflict",
+      reason: "Event evidence mismatch for existing clientEventId",
+    };
+  }
+  return { kind: "match" };
 }

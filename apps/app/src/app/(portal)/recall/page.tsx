@@ -37,6 +37,7 @@ import {
   useState,
 } from "react";
 import type { NoteMentionTarget } from "@/components/notes/note-editor";
+import { PendingAgentGrades } from "@/components/review/pending-agent-grades";
 import { RecallCard } from "@/components/review/recall-card";
 import { RediscoverCard } from "@/components/review/rediscover-card";
 import {
@@ -298,6 +299,7 @@ function DailyReviewWorkspace() {
     Readonly<Record<string, string>>
   >({});
   const [loading, setLoading] = useState(false);
+  const [pendingRefreshSignal, setPendingRefreshSignal] = useState(0);
   const [submitting, setSubmitting] = useState(false);
   const [flushing, setFlushing] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -1061,7 +1063,10 @@ function DailyReviewWorkspace() {
             variant="outline"
             size="sm"
             disabled={loading || hasPendingSubmission}
-            onClick={() => void loadDailySession(activeProjectId)}
+            onClick={() => {
+              setPendingRefreshSignal((prev) => prev + 1);
+              void loadDailySession(activeProjectId);
+            }}
           >
             <RefreshCw className="size-3.5" aria-hidden="true" />
             <span>{loading ? "Loading..." : "Refresh"}</span>
@@ -1077,6 +1082,13 @@ function DailyReviewWorkspace() {
         flushing={flushing || hasPendingSubmission}
         onSync={() => void handleFlushQueued()}
         onDismissFailed={() => void handleDismissFailedReviews()}
+      />
+
+      <PendingAgentGrades
+        offlineMode={offlineMode}
+        ownerId={ownerId}
+        refreshSignal={pendingRefreshSignal}
+        onResolved={() => void loadDailySession(activeProjectId)}
       />
 
       {session.plan?.projectPaused === true ? (

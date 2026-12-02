@@ -1,9 +1,9 @@
 begin;
 
-select plan(237);
+select plan(264);
 
 -- [control:pgtap-space-isolation] [criterion:RLS-1]
--- 1. All 21 public tables enforce FORCE ROW LEVEL SECURITY.
+-- 1. All 22 public tables enforce FORCE ROW LEVEL SECURITY.
 select is(
   (
     select count(*)::integer
@@ -16,13 +16,14 @@ select is(
         'notes', 'tags', 'highlights', 'recall_cards', 'learning_enrolments',
         'review_events', 'knowledge_links', 'chunks', 'projects', 'project_items',
         'capture_uploads', 'capture_events', 'sync_ops',
-        'agent_grants', 'agent_grant_projects', 'agent_grant_events'
+        'agent_grants', 'agent_grant_projects', 'agent_grant_events',
+        'pending_agent_reviews'
       )
       and c.relrowsecurity = true
       and c.relforcerowsecurity = true
   ),
-  21,
-  'all 21 public tables enable and force RLS'
+  22,
+  'all 22 public tables enable and force RLS'
 );
 
 -- 2. Private credential tables grant zero privileges to anon and authenticated.
@@ -1650,6 +1651,12 @@ begin
       values (s_id, grant_row_id, proj_id);
     insert into public.agent_grant_events (space_id, grant_id, kind, door, outcome)
       values (s_id, grant_row_id, 'call', 'projects.list', 'allowed');
+    insert into public.pending_agent_reviews (
+      space_id, grant_id, client_event_id, card_id, highlight_id, proposed_rating, reviewed_at, evidence
+    ) values (
+      s_id, grant_row_id, gen_random_uuid(), card_id, hl_id, 3, now(),
+      '{"prompt":"What is it?","userResponse":"Close","rationale":"Uncertain phrasing","confidence":"unclear"}'::jsonb
+    );
     update public.capture_events set grant_id = grant_row_id where space_id = s_id;
     insert into private.oauth_codes (code_hash, client_id, user_id, space_id, redirect_uri, code_challenge, scopes, expires_at)
       values ('b17-code-' || idx, 'b17-cascade-client', u_id, s_id, 'http://localhost/cb', repeat('c', 43), array['space:read'], now() + interval '5 minutes');
@@ -1708,6 +1715,7 @@ select is(
       + (select count(*) from public.agent_grants where space_id = s.d_space)
       + (select count(*) from public.agent_grant_projects where space_id = s.d_space)
       + (select count(*) from public.agent_grant_events where space_id = s.d_space)
+      + (select count(*) from public.pending_agent_reviews where space_id = s.d_space)
       + (select count(*) from private.api_tokens where space_id = s.d_space)
       + (select count(*) from private.oauth_codes where space_id = s.d_space)
       + (select count(*) from private.oauth_tokens where space_id = s.d_space)
@@ -1716,7 +1724,7 @@ select is(
     from _b17_spaces s
   )::integer,
   0,
-  'public.delete_space_account() leaves 0 rows for Space D across auth.users, public.users, spaces, and all 24 Space tables'
+  'public.delete_space_account() leaves 0 rows for Space D across auth.users, public.users, spaces, and all 25 Space tables'
 );
 
 -- Verify stripe_webhook_events retains deduplication event_id with space_id = null after Space D deletion
@@ -1729,7 +1737,7 @@ select is(
 -- Delete User F via auth.users cascade (Auth Admin deleteUser path)
 select lives_ok(
   $$delete from auth.users where id = (select f_user from _b17_spaces)$$,
-  'deleting auth.users row for User F cascades cleanly across all 24 Space tables'
+  'deleting auth.users row for User F cascades cleanly across all 25 Space tables'
 );
 
 select is(
@@ -1757,6 +1765,7 @@ select is(
       + (select count(*) from public.agent_grants where space_id = s.f_space)
       + (select count(*) from public.agent_grant_projects where space_id = s.f_space)
       + (select count(*) from public.agent_grant_events where space_id = s.f_space)
+      + (select count(*) from public.pending_agent_reviews where space_id = s.f_space)
       + (select count(*) from private.api_tokens where space_id = s.f_space)
       + (select count(*) from private.oauth_codes where space_id = s.f_space)
       + (select count(*) from private.oauth_tokens where space_id = s.f_space)
@@ -1765,10 +1774,10 @@ select is(
     from _b17_spaces s
   )::integer,
   0,
-  'auth.users deletion leaves 0 rows for Space F across auth.users, users, spaces, and all 24 Space tables'
+  'auth.users deletion leaves 0 rows for Space F across auth.users, users, spaces, and all 25 Space tables'
 );
 
--- Assert Space E keeps 100% of its rows across all 24 Space-linked tables + spaces + users + auth.users (27 tables)
+-- Assert Space E keeps 100% of its rows across all 25 Space-linked tables + spaces + users + auth.users (28 tables)
 select is(
   (
     select
@@ -1794,6 +1803,7 @@ select is(
       + (select count(*) from public.agent_grants where space_id = s.e_space)
       + (select count(*) from public.agent_grant_projects where space_id = s.e_space)
       + (select count(*) from public.agent_grant_events where space_id = s.e_space)
+      + (select count(*) from public.pending_agent_reviews where space_id = s.e_space)
       + (select count(*) from private.api_tokens where space_id = s.e_space)
       + (select count(*) from private.oauth_codes where space_id = s.e_space)
       + (select count(*) from private.oauth_tokens where space_id = s.e_space)
@@ -1801,8 +1811,8 @@ select is(
       + (select count(*) from private.stripe_webhook_events where space_id = s.e_space)
     from _b17_spaces s
   )::integer,
-  28,
-  'sibling Space E preserves all 28 rows across auth.users, users, spaces, and all 24 Space tables (including 2 inbox slugs)'
+  29,
+  'sibling Space E preserves all 29 rows across auth.users, users, spaces, and all 25 Space tables (including 2 inbox slugs)'
 );
 
 -- Verify dynamically that every space_id table in public and private was covered (zero untracked space tables)
@@ -1813,8 +1823,8 @@ select is(
     where table_schema in ('public', 'private')
       and column_name = 'space_id'
   ),
-  24,
-  'exact count of space_id tables across public and private is 24 so cascade coverage cannot drift silently'
+  25,
+  'exact count of space_id tables across public and private is 25 so cascade coverage cannot drift silently'
 );
 
 -- B18: 14-day cardless trial sign-up default, restricted billing columns, stripe_webhook_events, and documents.last_read_at
@@ -2210,6 +2220,247 @@ reset role;
 update public.spaces set plan = 'trial', trial_ends_at = now() - interval '1 day' where id = (select space_id from _b19);
 set local role authenticated;
 select lives_ok($$update public.agent_grants set revoked_at = now() where id = (select grant_id from _b19)$$, 'a lapsed Space can revoke its grant');
+reset role;
+
+-- B21 [criterion:B21-SQL-1]: Observed review evidence, immutable review_events, 9-column recall_cards grant, and pending_agent_reviews RLS.
+create temporary table _b21 (
+  user_id uuid,
+  space_id uuid,
+  other_space_id uuid,
+  project_a uuid,
+  project_b uuid,
+  hl_a uuid,
+  hl_b uuid,
+  card_a uuid,
+  card_b uuid,
+  token_id uuid,
+  grant_id uuid,
+  pending_id uuid,
+  resolved_event_id uuid
+) on commit drop;
+grant select on table _b21 to authenticated, almetia_agent;
+
+do $$
+declare
+  u_id uuid := 'b2100001-1111-4111-8111-111111111111';
+  s_id uuid;
+  other_s_id uuid;
+  pa uuid := 'b2100002-1111-4111-8111-111111111111';
+  pb uuid := 'b2100003-1111-4111-8111-111111111111';
+  ha uuid := 'b2100004-1111-4111-8111-111111111111';
+  hb uuid := 'b2100005-1111-4111-8111-111111111111';
+  ca uuid := 'b2100006-1111-4111-8111-111111111111';
+  cb uuid := 'b2100007-1111-4111-8111-111111111111';
+  tok uuid := 'b2100008-1111-4111-8111-111111111111';
+  gr uuid := 'b2100009-1111-4111-8111-111111111111';
+begin
+  insert into auth.users (id, email) values (u_id, 'b21-pgtap@almetia.test');
+  select id into s_id from public.spaces where owner_id = u_id;
+  select e_space into other_s_id from _b17_spaces;
+  insert into public.projects (id, space_id, name) values (pa, s_id, 'B21 A'), (pb, s_id, 'B21 B');
+  insert into public.highlights (id, space_id, document_id, text, provenance, content_hash) values
+    (ha, s_id, null, 'B21 Shared Recall Quote', 'verified', 'b21-hl-a'),
+    (hb, s_id, null, 'B21 Private Recall Quote', 'verified', 'b21-hl-b');
+  insert into public.project_items (space_id, project_id, highlight_id) values
+    (s_id, pa, ha), (s_id, pb, hb);
+  insert into public.learning_enrolments (space_id, highlight_id, status) values
+    (s_id, ha, 'active'), (s_id, hb, 'active');
+  insert into public.recall_cards (id, space_id, highlight_id, mode, front, back) values
+    (ca, s_id, ha, 'qa', 'What does B21 enforce?', 'Observed evidence'),
+    (cb, s_id, hb, 'qa', 'Private B question', 'Private B answer');
+  insert into private.api_tokens (id, space_id, name, token_hash, scopes) values
+    (tok, s_id, 'B21 PAT', repeat('e', 64), array['recall:read', 'recall:write']);
+  insert into public.agent_grants (id, space_id, api_token_id, label, operations, expires_at) values
+    (gr, s_id, tok, 'B21 Recall Grant', array['recall:read', 'recall:write'], now() + interval '7 days');
+  insert into public.agent_grant_projects (space_id, grant_id, project_id) values (s_id, gr, pa);
+  insert into _b21 (user_id, space_id, other_space_id, project_a, project_b, hl_a, hl_b, card_a, card_b, token_id, grant_id)
+    values (u_id, s_id, other_s_id, pa, pb, ha, hb, ca, cb, tok, gr);
+end $$;
+
+select throws_ok(
+  $$insert into public.review_events (space_id, client_event_id, mode, highlight_id, card_id, rating, reviewed_at, grant_id, evidence)
+    select space_id, gen_random_uuid(), 'recall', hl_a, card_a, 3, now(), grant_id, null from _b21$$,
+  '23514',
+  null,
+  'B21 review_events check constraint rejects agent recall without evidence'
+);
+
+select throws_ok(
+  $$insert into public.pending_agent_reviews (space_id, grant_id, client_event_id, card_id, highlight_id, proposed_rating, reviewed_at, evidence)
+    select other_space_id, grant_id, gen_random_uuid(), card_a, hl_a, 3, now(),
+      '{"prompt":"Q","userResponse":"A","rationale":"R","confidence":"unclear"}'::jsonb from _b21$$,
+  '23503',
+  null,
+  'B21 pending_agent_reviews composite FK rejects cross-Space grant'
+);
+
+select throws_ok(
+  $$insert into public.pending_agent_reviews (space_id, grant_id, client_event_id, card_id, highlight_id, proposed_rating, reviewed_at, evidence)
+    select space_id, grant_id, gen_random_uuid(), card_a, hl_a, 3, now(),
+      '{"prompt":"Q","userResponse":"A","rationale":"R","confidence":"clear"}'::jsonb from _b21$$,
+  '23514',
+  null,
+  'B21 pending_agent_reviews check constraint rejects clear confidence'
+);
+
+select set_config('request.jwt.claim.sub', 'b2100001-1111-4111-8111-111111111111', true);
+select set_config('request.jwt.claims', '{"sub":"b2100001-1111-4111-8111-111111111111","role":"authenticated"}', true);
+set local role authenticated;
+select throws_ok($$update public.review_events set rating = 4 where space_id = (select space_id from _b21)$$, '42501', null, 'authenticated cannot UPDATE immutable review_events');
+select throws_ok($$delete from public.review_events where space_id = (select space_id from _b21)$$, '42501', null, 'authenticated cannot DELETE immutable review_events');
+reset role;
+
+select set_config('request.jwt.claims', '{"sub":"b2100001-1111-4111-8111-111111111111","role":"almetia_agent","grant_id":"b2100009-1111-4111-8111-111111111111"}', true);
+set local role almetia_agent;
+
+select throws_ok($$update public.review_events set rating = 4 where space_id = (select space_id from _b21)$$, '42501', null, 'almetia_agent cannot UPDATE immutable review_events');
+select throws_ok($$delete from public.review_events where space_id = (select space_id from _b21)$$, '42501', null, 'almetia_agent cannot DELETE immutable review_events');
+
+select throws_ok(
+  $$insert into public.review_events (space_id, client_event_id, mode, highlight_id, card_id, rating, reviewed_at, grant_id, evidence)
+    select space_id, gen_random_uuid(), 'recall', hl_a, card_a, 3, now(), grant_id,
+      '{"prompt":"Q","userResponse":"A","rationale":"Unclear","confidence":"unclear"}'::jsonb from _b21$$,
+  '42501',
+  null,
+  'almetia_agent RLS rejects direct insert of unclear recall grade into review_events'
+);
+
+select throws_ok(
+  $$insert into public.review_events (space_id, client_event_id, mode, highlight_id, reviewed_at, grant_id)
+    select space_id, gen_random_uuid(), 'rediscover', hl_a, now(), grant_id from _b21$$,
+  '42501',
+  null,
+  'almetia_agent RLS rejects rediscover events'
+);
+
+select throws_ok(
+  $$insert into public.review_events (space_id, client_event_id, mode, highlight_id, surface, reviewed_at, grant_id)
+    select space_id, gen_random_uuid(), 'exposure', hl_a, 'reader', now(), grant_id from _b21$$,
+  '42501',
+  null,
+  'almetia_agent RLS rejects exposure events with non-agent surface'
+);
+
+select lives_ok(
+  $$insert into public.review_events (space_id, client_event_id, mode, highlight_id, card_id, rating, reviewed_at, grant_id, evidence)
+    select space_id, gen_random_uuid(), 'recall', hl_a, card_a, 3, now(), grant_id,
+      '{"prompt":"What does B21 enforce?","userResponse":"Observed evidence","rationale":"Exact match","confidence":"clear"}'::jsonb from _b21$$,
+  'almetia_agent inserts clear evidenced recall review_events on granted Project A'
+);
+
+select lives_ok(
+  $$insert into public.review_events (space_id, client_event_id, mode, highlight_id, surface, reviewed_at, grant_id)
+    select space_id, gen_random_uuid(), 'exposure', hl_a, 'agent', now(), grant_id from _b21$$,
+  'almetia_agent inserts exposure event with surface = agent'
+);
+
+select lives_ok(
+  $$insert into public.review_events (space_id, client_event_id, mode, highlight_id, reviewed_at, grant_id)
+    select space_id, gen_random_uuid(), 'reflect', hl_a, now(), grant_id from _b21$$,
+  'almetia_agent inserts reflect event on granted Project A'
+);
+
+select lives_ok(
+  $$update public.recall_cards set
+      due_at = now() + interval '3 days',
+      stability = 3.2,
+      difficulty = 4.5,
+      elapsed_days = 1,
+      scheduled_days = 3,
+      reps = 1,
+      lapses = 0,
+      state = 2,
+      last_review_at = now()
+    where id = (select card_a from _b21)$$,
+  'almetia_agent updates the 9 FSRS columns on granted recall_cards'
+);
+
+select throws_ok($$update public.recall_cards set front = 'tampered' where id = (select card_a from _b21)$$, '42501', null, 'almetia_agent cannot update recall_cards.front');
+select throws_ok($$update public.recall_cards set muted = true where id = (select card_a from _b21)$$, '42501', null, 'almetia_agent cannot update recall_cards.muted');
+select throws_ok($$update public.recall_cards set deleted_at = now() where id = (select card_a from _b21)$$, '42501', null, 'almetia_agent cannot update recall_cards.deleted_at');
+
+select lives_ok(
+  $$with ins as (
+      insert into public.pending_agent_reviews (space_id, grant_id, client_event_id, card_id, highlight_id, proposed_rating, reviewed_at, evidence)
+      select space_id, grant_id, 'b2100010-1111-4111-8111-111111111111'::uuid, card_a, hl_a, 2, now(),
+        '{"prompt":"What does B21 enforce?","userResponse":"Maybe evidence","rationale":"Partial answer","confidence":"unclear"}'::jsonb
+      from _b21
+      returning id
+    )
+    select count(*) from ins$$,
+  'almetia_agent inserts unclear grade into pending_agent_reviews'
+);
+
+select throws_ok($$update public.pending_agent_reviews set status = 'dismissed' where space_id = (select space_id from _b21)$$, '42501', null, 'almetia_agent cannot UPDATE pending_agent_reviews');
+select throws_ok($$delete from public.pending_agent_reviews where space_id = (select space_id from _b21)$$, '42501', null, 'almetia_agent cannot DELETE pending_agent_reviews');
+
+select is(
+  (select count(*)::integer from public.pending_agent_reviews where client_event_id = 'b2100010-1111-4111-8111-111111111111'::uuid and expires_at >= created_at + interval '29 days'),
+  1,
+  'pending_agent_reviews defaults expires_at to 30 days after creation'
+);
+
+select throws_ok(
+  $$insert into public.review_events (space_id, client_event_id, mode, highlight_id, card_id, rating, reviewed_at, grant_id, evidence)
+    select space_id, 'b2100010-1111-4111-8111-111111111111'::uuid, 'recall', hl_a, card_a, 3, now(), grant_id,
+      '{"prompt":"Q","userResponse":"A","rationale":"R","confidence":"clear"}'::jsonb from _b21$$,
+  '23505',
+  null,
+  'almetia_agent cannot insert review_events reusing a client_event_id reserved in pending_agent_reviews'
+);
+
+select throws_ok(
+  $$insert into public.pending_agent_reviews (space_id, grant_id, client_event_id, card_id, highlight_id, proposed_rating, reviewed_at, evidence)
+    select space_id, grant_id, (select client_event_id from public.review_events where space_id = _b21.space_id and mode = 'recall' limit 1), card_a, hl_a, 2, now(),
+      '{"prompt":"Q","userResponse":"A","rationale":"R","confidence":"unclear"}'::jsonb from _b21$$,
+  '23505',
+  null,
+  'almetia_agent cannot insert pending_agent_reviews reusing a client_event_id already in review_events'
+);
+
+reset role;
+
+select is(
+  (select count(*)::integer from public.agent_grant_events where grant_id = (select grant_id from _b21) and table_name in ('review_events', 'recall_cards', 'pending_agent_reviews')),
+  5,
+  'audit_agent_write records all 5 B21 agent writes across review_events, recall_cards, and pending_agent_reviews'
+);
+
+select set_config('request.jwt.claims', '{"sub":"b2100001-1111-4111-8111-111111111111","role":"authenticated"}', true);
+set local role authenticated;
+select lives_ok(
+  $$with ev as (
+      insert into public.review_events (space_id, client_event_id, mode, highlight_id, card_id, rating, reviewed_at, grant_id, evidence)
+      select space_id, client_event_id, 'recall', highlight_id, card_id, proposed_rating, reviewed_at, grant_id, evidence
+      from public.pending_agent_reviews
+      where client_event_id = 'b2100010-1111-4111-8111-111111111111'::uuid
+      returning id
+    )
+    update public.pending_agent_reviews
+    set status = 'accepted', resolved_rating = proposed_rating, resolved_event_id = (select id from ev), resolved_at = now()
+    where client_event_id = 'b2100010-1111-4111-8111-111111111111'::uuid$$,
+  'authenticated owner resolves pending_agent_reviews into immutable review_events'
+);
+reset role;
+
+update public.spaces set plan = 'trial', trial_ends_at = now() - interval '1 day' where id = (select space_id from _b21);
+select set_config('request.jwt.claims', '{"sub":"b2100001-1111-4111-8111-111111111111","role":"almetia_agent","grant_id":"b2100009-1111-4111-8111-111111111111"}', true);
+set local role almetia_agent;
+select throws_ok(
+  $$insert into public.pending_agent_reviews (space_id, grant_id, client_event_id, card_id, highlight_id, proposed_rating, reviewed_at, evidence)
+    select space_id, grant_id, gen_random_uuid(), card_a, hl_a, 2, now(),
+      '{"prompt":"Q","userResponse":"A","rationale":"R","confidence":"unclear"}'::jsonb from _b21$$,
+  '42501',
+  null,
+  'lapsed Space blocks almetia_agent insert into pending_agent_reviews'
+);
+select throws_ok(
+  $$insert into public.review_events (space_id, client_event_id, mode, highlight_id, surface, reviewed_at, grant_id)
+    select space_id, gen_random_uuid(), 'exposure', hl_a, 'agent', now(), grant_id from _b21$$,
+  '42501',
+  null,
+  'lapsed Space blocks almetia_agent insert into review_events'
+);
 reset role;
 
 select * from finish();

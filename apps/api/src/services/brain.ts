@@ -57,6 +57,7 @@ import {
 import { Data, Effect, type Layer } from "effect";
 import { z } from "zod";
 import {
+  reserveReviewClientEventLock,
   resolveDocumentEligibilityStatuses,
   resolveSpaceProjectPauseScope,
   setLearningEnrolment,
@@ -1541,6 +1542,9 @@ export async function submitRecallReview(
   },
   now: Date = new Date(),
 ): Promise<SubmitRecallReviewOutcome> {
+  if (input.eventId !== undefined) {
+    await reserveReviewClientEventLock(tx, spaceId, input.eventId);
+  }
   const rows = await tx
     .select()
     .from(recallCards)
