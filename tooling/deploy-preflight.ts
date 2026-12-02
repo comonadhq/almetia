@@ -12,11 +12,46 @@ export const MIGRATIONS_DIR = resolve(
 export const DEFAULT_VERCEL_ENV_FILE = ".vercel/.env.production.local";
 const VERCEL_SENSITIVE_PLACEHOLDER = "[SENSITIVE]";
 
+export const VERCEL_APP_CONFIG_PATHS = [
+  "apps/app/vercel.json",
+  "apps/web/vercel.json",
+  "apps/docs/vercel.json",
+] as const;
+
 const REQUIRED_FLY_SECRETS = ["TRIGGER_SECRET_KEY"] as const;
 
 const FlySecretEntrySchema = z.object({
   name: z.string().min(1),
 });
+
+const VercelGitConfigSchema = z.object({
+  git: z
+    .object({
+      deploymentEnabled: z
+        .union([z.boolean(), z.record(z.string(), z.boolean())])
+        .optional(),
+    })
+    .optional(),
+});
+
+export interface VercelConfigEntry {
+  readonly path: string;
+  readonly raw: string | null;
+}
+
+export type VercelConfigEntryList = readonly VercelConfigEntry[];
+
+export function loadVercelConfigEntries(
+  rootDir: string = ROOT,
+): VercelConfigEntryList {
+  return VERCEL_APP_CONFIG_PATHS.map((relativePath) => {
+    const fullPath = resolve(rootDir, relativePath);
+    return {
+      path: relativePath,
+      raw: existsSync(fullPath) ? readFileSync(fullPath, "utf8") : null,
+    };
+  });
+}
 
 export function extractMigrationVersions(
   filenames: readonly string[],
@@ -228,6 +263,49 @@ export function evaluateVercelEnvPreflight(
         `Pulled Vercel env variable holds [SENSITIVE] placeholder: ${varName}`,
     ),
   };
+}
+
+export function evaluateVercelGitConfigPreflight(
+  entries: VercelConfigEntryList,
+): DeployPreflightVerdict {
+  if (entries.length === 0) {
+    return { ok: false, reasons: ["No Vercel configs supplied"] };
+  }
+
+  const reasons: string[] = [];
+  for (const entry of entries) {
+    if (entry.raw === null) {
+      reasons.push(`Missing Vercel config: ${entry.path}`);
+      continue;
+    }
+
+    let parsedJson: unknown;
+    try {
+      parsedJson = JSON.parse(entry.raw);
+    } catch {
+      reasons.push(`Invalid JSON in Vercel config: ${entry.path}`);
+      continue;
+    }
+
+    const parsed = VercelGitConfigSchema.safeParse(parsedJson);
+    if (!parsed.success) {
+      reasons.push(`Invalid Vercel config schema: ${entry.path}`);
+      continue;
+    }
+
+    const deploymentEnabled = parsed.data.git?.deploymentEnabled;
+    if (
+      typeof deploymentEnabled !== "object" ||
+      deploymentEnabled === null ||
+      deploymentEnabled.main !== false
+    ) {
+      reasons.push(
+        `Vercel config must set git.deploymentEnabled.main to false: ${entry.path}`,
+      );
+    }
+  }
+
+  return reasons.length === 0 ? { ok: true } : { ok: false, reasons };
 }
 
 export function evaluateDeployPreflight(

@@ -182,6 +182,7 @@
       "tooling/e2e/pilot-m5/imports.test.ts"
     ],
     "apps/api/Dockerfile": ["tooling/ci-deploy-changes.test.ts"],
+    "apps/*/vercel.json": ["tooling/deploy-preflight.test.ts"],
     "lefthook.yml": ["tooling/ci-hooks.test.ts"],
     "AGENTS.md": ["tooling/ci-affected.test.ts"],
     "docs/ci/baseline.{json,md}": ["tooling/ci-baseline.test.ts"],

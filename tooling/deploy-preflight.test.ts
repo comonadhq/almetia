@@ -8,9 +8,11 @@ import {
   evaluateDeployPreflight,
   evaluateSchemaPreflight,
   evaluateVercelEnvPreflight,
+  evaluateVercelGitConfigPreflight,
   extractMigrationVersions,
   findSensitiveEnvVars,
   loadRequiredMigrationVersions,
+  loadVercelConfigEntries,
   parseDeployPreflightMode,
   parseFlySecretNames,
 } from "./deploy-preflight";
@@ -339,5 +341,83 @@ describe("tooling/deploy-preflight [control:deploy-preflight]", () => {
       expect(guardIdx).toBeGreaterThan(pullIdx);
       expect(buildIdx).toBeGreaterThan(guardIdx);
     }
+  });
+
+  test("rejects missing, malformed, or main-enabled Vercel git configs while keeping preview deploys allowed [control:vercel-git-config-policy]", () => {
+    expect(evaluateVercelGitConfigPreflight([])).toEqual({
+      ok: false,
+      reasons: ["No Vercel configs supplied"],
+    });
+
+    expect(
+      evaluateVercelGitConfigPreflight([
+        { path: "apps/web/vercel.json", raw: null },
+        { path: "apps/docs/vercel.json", raw: "{not json" },
+        {
+          path: "apps/app/vercel.json",
+          raw: JSON.stringify({ framework: "nextjs" }),
+        },
+        {
+          path: "apps/preview-blocked/vercel.json",
+          raw: JSON.stringify({ git: { deploymentEnabled: false } }),
+        },
+        {
+          path: "apps/main-enabled/vercel.json",
+          raw: JSON.stringify({ git: { deploymentEnabled: { main: true } } }),
+        },
+      ]),
+    ).toEqual({
+      ok: false,
+      reasons: [
+        "Missing Vercel config: apps/web/vercel.json",
+        "Invalid JSON in Vercel config: apps/docs/vercel.json",
+        "Vercel config must set git.deploymentEnabled.main to false: apps/app/vercel.json",
+        "Vercel config must set git.deploymentEnabled.main to false: apps/preview-blocked/vercel.json",
+        "Vercel config must set git.deploymentEnabled.main to false: apps/main-enabled/vercel.json",
+      ],
+    });
+
+    expect(
+      evaluateVercelGitConfigPreflight([
+        {
+          path: "apps/app/vercel.json",
+          raw: JSON.stringify({
+            framework: "nextjs",
+            git: { deploymentEnabled: { main: false } },
+          }),
+        },
+      ]),
+    ).toEqual({ ok: true });
+  });
+
+  test("every Vercel app disables Git auto-deploys on main while keeping apps/app build settings [control:vercel-git-config-repo]", () => {
+    expect(evaluateVercelGitConfigPreflight(loadVercelConfigEntries())).toEqual(
+      { ok: true },
+    );
+
+    const appConfigPath = resolve(import.meta.dir, "../apps/app/vercel.json");
+    const appConfig = z
+      .object({
+        framework: z.string(),
+        installCommand: z.string(),
+        buildCommand: z.string(),
+        git: z.object({
+          deploymentEnabled: z.object({
+            main: z.literal(false),
+          }),
+        }),
+      })
+      .parse(JSON.parse(readFileSync(appConfigPath, "utf8")));
+
+    expect(appConfig).toEqual({
+      framework: "nextjs",
+      installCommand: "cd ../.. && bun install --frozen-lockfile",
+      buildCommand: "cd ../.. && bun run --cwd apps/app build",
+      git: {
+        deploymentEnabled: {
+          main: false,
+        },
+      },
+    });
   });
 });
