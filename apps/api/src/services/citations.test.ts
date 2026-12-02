@@ -194,4 +194,57 @@ describe("resolveVisibleCitations", () => {
       },
     );
   });
+
+  test("filters project_items lookups to the requested records instead of loading all visible memberships", async () => {
+    let loadedMembershipRows = -1;
+    const resolved = await withSpaceTransaction(
+      db,
+      { userId, role: "authenticated" },
+      async (tx) => {
+        const observedTx = new Proxy(tx, {
+          get(target, prop, receiver) {
+            if (prop === "select") {
+              return (...args: unknown[]) => {
+                const fields = args[0];
+                const builder = Reflect.apply(target.select, target, args);
+                const isMembershipSelect =
+                  typeof fields === "object" &&
+                  fields !== null &&
+                  "projectId" in fields &&
+                  "noteId" in fields;
+                if (!isMembershipSelect) {
+                  return builder;
+                }
+                const origFrom = builder.from.bind(builder);
+                builder.from = (...fromArgs: unknown[]) => {
+                  const query = origFrom(...fromArgs);
+                  const origWhere = query.where.bind(query);
+                  query.where = (...whereArgs: unknown[]) => {
+                    const filtered = origWhere(...whereArgs);
+                    return Promise.resolve(filtered).then((rows: unknown) => {
+                      if (Array.isArray(rows)) {
+                        loadedMembershipRows = rows.length;
+                      }
+                      return rows;
+                    });
+                  };
+                  return query;
+                };
+                return builder;
+              };
+            }
+            return Reflect.get(target, prop, receiver);
+          },
+        });
+        return resolveVisibleCitations(observedTx, spaceId, {
+          noteIds: [noteA],
+        });
+      },
+    );
+
+    expect(resolved.notes.get(noteA)?.projectIds).toEqual(
+      [projectA, projectB].sort(),
+    );
+    expect(loadedMembershipRows).toBe(2);
+  });
 });

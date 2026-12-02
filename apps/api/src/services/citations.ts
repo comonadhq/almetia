@@ -16,7 +16,7 @@ import {
   HighlightProvenanceSchema,
   type NoteCitation,
 } from "@almetia/schemas";
-import { and, eq, inArray, isNull } from "drizzle-orm";
+import { and, eq, inArray, isNull, or, type SQL } from "drizzle-orm";
 
 export interface CitationLookupRequest {
   readonly documentIds?: readonly string[];
@@ -121,6 +121,28 @@ export async function resolveVisibleCitations(
     }
   }
   const uniqueDocIds = Array.from(allDocIds);
+  const membershipTargetFilters: SQL[] = [];
+  if (uniqueDocIds.length > 0) {
+    membershipTargetFilters.push(
+      inArray(projectItems.documentId, uniqueDocIds),
+    );
+  }
+  if (requestedHighlightIds.length > 0) {
+    membershipTargetFilters.push(
+      inArray(projectItems.highlightId, requestedHighlightIds),
+    );
+  }
+  if (requestedNoteIds.length > 0) {
+    membershipTargetFilters.push(
+      inArray(projectItems.noteId, requestedNoteIds),
+    );
+  }
+  const membershipTargetPredicate =
+    membershipTargetFilters.length === 1
+      ? membershipTargetFilters[0]
+      : membershipTargetFilters.length > 1
+        ? or(...membershipTargetFilters)
+        : undefined;
 
   const [documentRows, membershipRows] = await Promise.all([
     uniqueDocIds.length > 0
@@ -140,7 +162,7 @@ export async function resolveVisibleCitations(
             ),
           )
       : Promise.resolve([]),
-    visibleProjectIds.size > 0
+    visibleProjectIds.size > 0 && membershipTargetPredicate !== undefined
       ? tx
           .select({
             projectId: projectItems.projectId,
@@ -153,6 +175,7 @@ export async function resolveVisibleCitations(
             and(
               eq(projectItems.spaceId, spaceId),
               inArray(projectItems.projectId, Array.from(visibleProjectIds)),
+              membershipTargetPredicate,
               isNull(projectItems.deletedAt),
             ),
           )
