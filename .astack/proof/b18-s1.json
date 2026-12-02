@@ -56,6 +56,14 @@
       "obligation": "B18-STRIPE-1"
     },
     {
+      "path": "apps/api/src/services/export.ts",
+      "obligation": "B18-METRICS-1"
+    },
+    {
+      "path": "apps/api/src/services/export.test.ts",
+      "obligation": "B18-METRICS-1"
+    },
+    {
       "path": "apps/api/src/services/learning.test.ts",
       "obligation": "B18-GATE-1"
     },

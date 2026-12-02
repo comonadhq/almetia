@@ -81,6 +81,7 @@ function buildSampleManifest() {
         brainStatus: "evergreen",
         fetchStatus: "ready",
         readingProgress: 0.5,
+        lastReadAt: TS,
         wordCount: 1200,
         aiSummary: null,
         metadata: {},
@@ -100,6 +101,7 @@ function buildSampleManifest() {
         brainStatus: "none",
         fetchStatus: "ready",
         readingProgress: 0,
+        lastReadAt: null,
         wordCount: null,
         aiSummary: null,
         metadata: {},
@@ -497,5 +499,28 @@ describe("B17 export, restore, ZIP encoder, and Space delete schemas", () => {
     expect(paths).toContain(
       "highlights/standalone/12345678-0000-4000-8000-000000000002.md",
     );
+  });
+
+  test("ExportDocumentSchema preserves lastReadAt and defaults missing legacy lastReadAt to null", () => {
+    const manifest = buildSampleManifest();
+    const docWithRead = manifest.documents[0];
+    if (docWithRead === undefined) {
+      throw new Error("Expected fixture document");
+    }
+
+    const { lastReadAt: _omitted, ...legacyDoc } = docWithRead;
+    const parsedLegacy = ExportManifestV1Schema.parse({
+      ...manifest,
+      documents: [legacyDoc],
+    });
+    expect(parsedLegacy.documents[0]?.lastReadAt).toBeNull();
+
+    const parsedCurrent = ExportManifestV1Schema.parse(manifest);
+    expect(parsedCurrent.documents[0]?.lastReadAt).toBe(TS);
+    const bundle = renderExportBundle(parsedCurrent);
+    const docMd = bundle.files.find((file) =>
+      file.path.startsWith("documents/meditations-book-i-"),
+    );
+    expect(docMd?.content).toContain(`lastReadAt: "${TS}"`);
   });
 });

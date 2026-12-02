@@ -762,6 +762,24 @@ describe("Almetia Paid Pilot 5-Stage End-to-End Journey [criterion:B18-PILOT-E2E
         .from(notes)
         .where(eq(notes.spaceId, spaceB.id));
       expect(spaceBNote.map((n) => n.id)).toEqual([synthNote.id]);
+
+      const [spaceBDoc] = await spaceDb.db
+        .select({ id: documents.id, lastReadAt: documents.lastReadAt })
+        .from(documents)
+        .where(eq(documents.spaceId, spaceB.id));
+      expect(spaceBDoc?.id).toBe(bookDocId);
+      expect(spaceBDoc?.lastReadAt).not.toBeNull();
+
+      const spaceBLoopResp = await app.request(
+        "/v1/metrics/weekly-loop?windowDays=7",
+        { headers: { authorization: `Bearer ${jwtB}` } },
+      );
+      expect(spaceBLoopResp.status).toBe(200);
+      const spaceBLoop = WeeklyLoopMetricsSchema.parse(
+        await spaceBLoopResp.json(),
+      );
+      expect(spaceBLoop.documentsReadCount).toBe(1);
+      expect(spaceBLoop.hasCaptureOrRead).toBe(true);
     } finally {
       store.close();
     }
