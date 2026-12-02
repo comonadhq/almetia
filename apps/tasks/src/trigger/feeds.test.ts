@@ -269,6 +269,91 @@ describe("B23 Trigger.dev feed polling and rss/opml capture replay", () => {
     expect(repeatThird.entriesIngested).toBe(0);
   });
 
+  test("retains overflow entries beyond 50 per poll without advancing validators prematurely", async () => {
+    const [burstSource] = await spaceDb.db
+      .insert(sources)
+      .values({
+        spaceId: activeSpaceId,
+        kind: "rss",
+        name: "Burst Feed",
+        externalId: "https://burst.example.com/rss.xml",
+        lastSyncedAt: new Date("2026-12-01T00:00:00Z"),
+        cursor: {
+          etag: '"burst-v1"',
+          backfillCompleted: true,
+          lastPolledAt: "2026-12-01T00:00:00.000Z",
+        },
+      })
+      .returning({ id: sources.id });
+    if (burstSource === undefined) throw new Error("Expected burstSource");
+
+    const fiftyFiveRss = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+  <channel>
+    <title>Burst Feed</title>
+    <link>https://burst.example.com/</link>
+    ${Array.from(
+      { length: 55 },
+      (_, idx) => `
+    <item>
+      <title>Burst Post ${idx + 1}</title>
+      <link>https://burst.example.com/posts/${idx + 1}</link>
+      <guid>burst-post-${idx + 1}</guid>
+      <content:encoded><![CDATA[<p>${Array.from({ length: 85 }, (__, w) => `w${w}`).join(" ")}</p>]]></content:encoded>
+    </item>`,
+    ).join("\n")}
+  </channel>
+</rss>`;
+
+    const transport = createInMemoryJobTransport();
+    const seenIfNoneMatch: (string | null | undefined)[] = [];
+    const feedFetcher = async (
+      url: string,
+      options?: GuardedResourceRequestOptions,
+    ): Promise<GuardedResourceResult> => {
+      seenIfNoneMatch.push(options?.ifNoneMatch);
+      if (options?.ifNoneMatch === '"burst-v2"') {
+        return {
+          status: "not_modified",
+          statusCode: 304,
+          finalUrl: url,
+          etag: '"burst-v2"',
+          lastModified: null,
+        };
+      }
+      return {
+        status: "ok",
+        statusCode: 200,
+        finalUrl: url,
+        contentType: "application/rss+xml",
+        etag: '"burst-v2"',
+        lastModified: null,
+        body: fiftyFiveRss,
+      };
+    };
+
+    const poll1 = await executePollFeedSource(
+      { spaceId: activeSpaceId, sourceId: burstSource.id },
+      { spaceDb, jobTransport: transport, feedFetcher, aiLayer: FakeAiLayer },
+    );
+    expect(poll1.status).toBe("ok");
+    expect(poll1.entriesIngested).toBe(50);
+
+    const poll2 = await executePollFeedSource(
+      { spaceId: activeSpaceId, sourceId: burstSource.id },
+      { spaceDb, jobTransport: transport, feedFetcher, aiLayer: FakeAiLayer },
+    );
+    expect(poll2.status).toBe("ok");
+    expect(poll2.entriesIngested).toBe(5);
+
+    const poll3 = await executePollFeedSource(
+      { spaceId: activeSpaceId, sourceId: burstSource.id },
+      { spaceDb, jobTransport: transport, feedFetcher, aiLayer: FakeAiLayer },
+    );
+    expect(poll3.status).toBe("not_modified");
+    expect(seenIfNoneMatch).toEqual(['"burst-v1"', '"burst-v1"', '"burst-v2"']);
+  });
+
   test("replays rss and opml Capture Events cleanly", async () => {
     const [rssSource] = await spaceDb.db
       .insert(sources)

@@ -7,6 +7,7 @@ import {
 } from "@almetia/connectors";
 import {
   type AlmetiaDb,
+  captureEvents,
   chunks,
   documents,
   documentSnapshots,
@@ -27,7 +28,7 @@ import {
   parseFeedCursor,
   SpacePlanSchema,
 } from "@almetia/schemas";
-import { and, asc, eq, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { chunkMarkdown } from "./chunker";
 import {
   FEED_ACCEPT_HEADER,
@@ -881,6 +882,7 @@ export async function pollFeedSourceCore(
 
   const selectedEntries: ParsedFeedEntry[] = [];
   let skippedFromBackfill = 0;
+  let hasOverflow = false;
 
   if (isInitialPoll) {
     for (let i = 0; i < parsedFeed.entries.length; i += 1) {
@@ -893,14 +895,67 @@ export async function pollFeedSourceCore(
       }
     }
   } else {
+    const nonSkippedEntries: ParsedFeedEntry[] = [];
     for (const entry of parsedFeed.entries) {
       if (skippedHashesSet.has(computeFeedEntryShortHash(entry.entryKey))) {
         skippedFromBackfill += 1;
         continue;
       }
-      if (selectedEntries.length < effectiveLimit) {
-        selectedEntries.push(entry);
+      nonSkippedEntries.push(entry);
+    }
+
+    const existingCapturedKeys = new Set<string>();
+    if (nonSkippedEntries.length > 0) {
+      const keysToCheck = nonSkippedEntries.map((entry) =>
+        computeFeedEntryIdempotencyKey(input.sourceId, entry.entryKey),
+      );
+      const existingRows = await withSpaceTransaction(
+        input.spaceDb,
+        { userId: input.ownerId, role: "authenticated" },
+        async (tx) =>
+          tx
+            .select({
+              idempotencyKey: captureEvents.idempotencyKey,
+              state: captureEvents.state,
+              leaseExpiresAt: captureEvents.leaseExpiresAt,
+            })
+            .from(captureEvents)
+            .where(
+              and(
+                eq(captureEvents.spaceId, input.spaceId),
+                eq(captureEvents.provider, "rss"),
+                inArray(captureEvents.idempotencyKey, keysToCheck),
+              ),
+            ),
+      );
+      const checkNowMs = Date.now();
+      for (const row of existingRows) {
+        const leaseExpired =
+          row.state === "processing" &&
+          row.leaseExpiresAt !== null &&
+          row.leaseExpiresAt.getTime() < checkNowMs;
+        if (row.state !== "received" && !leaseExpired) {
+          existingCapturedKeys.add(row.idempotencyKey);
+        }
       }
+    }
+
+    const unseenEntries: ParsedFeedEntry[] = [];
+    for (const entry of nonSkippedEntries) {
+      const key = computeFeedEntryIdempotencyKey(
+        input.sourceId,
+        entry.entryKey,
+      );
+      if (existingCapturedKeys.has(key)) {
+        skippedFromBackfill += 1;
+        continue;
+      }
+      unseenEntries.push(entry);
+    }
+
+    hasOverflow = unseenEntries.length > effectiveLimit;
+    for (const entry of unseenEntries.slice(0, effectiveLimit)) {
+      selectedEntries.push(entry);
     }
   }
 
@@ -1001,8 +1056,10 @@ export async function pollFeedSourceCore(
 
       const nextCursor: FeedCursor = {
         ...cursor,
-        etag: nextEtag,
-        lastModified: nextLastModified,
+        etag: hasOverflow ? (cursor.etag ?? null) : nextEtag,
+        lastModified: hasOverflow
+          ? (cursor.lastModified ?? null)
+          : nextLastModified,
         siteUrl: parsedFeed.siteUrl ?? cursor.siteUrl ?? null,
         initialBackfillLimit: null,
         backfillCompleted: true,
