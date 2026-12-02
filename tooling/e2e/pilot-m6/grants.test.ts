@@ -845,6 +845,106 @@ describe("B19 Agent Grant lifecycle", () => {
     }
   });
 
+  test("suppresses learning-paused Project subjects in agent review and recall without projects:read", async () => {
+    const pausedProjectId = randomUUID();
+    const pausedDocId = randomUUID();
+    const pausedHighlightId = randomUUID();
+    const pausedCardId = randomUUID();
+    const pauseTokenId = randomUUID();
+    const pausePat = `alm_pat_${randomUUID()}`;
+
+    await db.client`insert into public.projects (id, space_id, name, learning_paused)
+      values (${pausedProjectId}, ${space}, 'Paused Project', true)`;
+    await db.client`insert into public.documents (id, space_id, kind, title, reading_status, brain_status)
+      values (${pausedDocId}, ${space}, 'web', 'Paused Project Doc', 'later', 'evergreen')`;
+    await db.client`insert into public.project_items (space_id, project_id, document_id)
+      values (${space}, ${pausedProjectId}, ${pausedDocId})`;
+    await db.client`insert into public.highlights (id, space_id, document_id, text, content_hash)
+      values (${pausedHighlightId}, ${space}, ${pausedDocId}, 'Paused passage suppressed', 'b19-paused-only')`;
+    await db.client`insert into public.learning_enrolments (space_id, highlight_id, status)
+      values (${space}, ${pausedHighlightId}, 'active')`;
+    await db.client`insert into public.recall_cards (id, space_id, highlight_id, mode, front, back, due_at)
+      values (${pausedCardId}, ${space}, ${pausedHighlightId}, 'qa', 'Paused question', 'Paused answer', now() - interval '1 hour')`;
+    await db.client`insert into private.api_tokens (id, space_id, name, token_hash, scopes)
+      values (${pauseTokenId}, ${space}, 'Pause No Projects PAT', ${hash(pausePat)}, array['recall:read', 'highlights:read'])`;
+    const created = await rest("/grants", ownerJwt, {
+      label: "Recall without projects:read",
+      projectIds: [pausedProjectId],
+      operations: ["recall:read", "highlights:read"],
+      credential: { kind: "pat", apiTokenId: pauseTokenId },
+      expiresAt: liveExpiry(),
+    });
+    expect(created.status).toBe(200);
+
+    try {
+      const dailySchema = z.object({
+        recall: z.array(z.object({ cardId: z.string() })),
+        rediscover: z.array(
+          z.object({
+            subject: z.object({ highlightId: z.string().optional() }),
+          }),
+        ),
+        reflect: z.array(
+          z.object({
+            subject: z.object({ highlightId: z.string().optional() }),
+          }),
+        ),
+      });
+      const queueSchema = z.object({
+        cards: z.array(z.object({ id: z.string() })),
+      });
+
+      const ownerDaily = dailySchema.parse(
+        await (await rest("/review/daily", ownerJwt)).json(),
+      );
+      expect(ownerDaily.recall.map((item) => item.cardId)).not.toContain(
+        pausedCardId,
+      );
+
+      const agentDailyRes = await rest("/review/daily", pausePat);
+      expect(agentDailyRes.status).toBe(200);
+      const agentDaily = dailySchema.parse(await agentDailyRes.json());
+      expect(agentDaily.recall.map((item) => item.cardId)).not.toContain(
+        pausedCardId,
+      );
+      expect(
+        agentDaily.rediscover.map((item) => item.subject.highlightId),
+      ).not.toContain(pausedHighlightId);
+      expect(
+        agentDaily.reflect.map((item) => item.subject.highlightId),
+      ).not.toContain(pausedHighlightId);
+
+      const agentQueueRes = await rest("/recall/daily", pausePat);
+      expect(agentQueueRes.status).toBe(200);
+      const agentQueue = queueSchema.parse(await agentQueueRes.json());
+      expect(agentQueue.cards.map((card) => card.id)).not.toContain(
+        pausedCardId,
+      );
+
+      await db.client`insert into public.project_items (space_id, project_id, highlight_id)
+        values (${space}, ${ids.projectA}, ${pausedHighlightId})`;
+      const resumedDaily = dailySchema.parse(
+        await (await rest("/review/daily", pausePat)).json(),
+      );
+      expect(resumedDaily.recall.map((item) => item.cardId)).toContain(
+        pausedCardId,
+      );
+      const resumedQueue = queueSchema.parse(
+        await (await rest("/recall/daily", pausePat)).json(),
+      );
+      expect(resumedQueue.cards.map((card) => card.id)).toContain(pausedCardId);
+    } finally {
+      await db.client`delete from public.recall_cards where id = ${pausedCardId}`;
+      await db.client`delete from public.learning_enrolments where highlight_id = ${pausedHighlightId}`;
+      await db.client`delete from public.project_items where highlight_id = ${pausedHighlightId} or document_id = ${pausedDocId}`;
+      await db.client`delete from public.highlights where id = ${pausedHighlightId}`;
+      await db.client`delete from public.documents where id = ${pausedDocId}`;
+      await db.client`delete from public.agent_grants where api_token_id = ${pauseTokenId}`;
+      await db.client`delete from public.projects where id = ${pausedProjectId}`;
+      await db.client`delete from private.api_tokens where id = ${pauseTokenId}`;
+    }
+  });
+
   test("mounts Settings and OAuth consent over tRPC using the shared controls [criterion:B19-UI-1] [control:b19-portal-grants]", async () => {
     const result = Bun.spawnSync(
       [

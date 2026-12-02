@@ -1422,6 +1422,11 @@ export async function getDailyReviewPlan(
       highlightId: learningEnrolments.highlightId,
       noteId: learningEnrolments.noteId,
       status: learningEnrolments.status,
+      pausedByProject: isAgent
+        ? sql<boolean>`private.subject_paused_by_project(${learningEnrolments.highlightId}, ${learningEnrolments.noteId})`.as(
+            "paused_by_project",
+          )
+        : sql<boolean>`false`.as("paused_by_project"),
     })
     .from(learningEnrolments)
     .where(
@@ -1433,6 +1438,7 @@ export async function getDailyReviewPlan(
     );
 
   const activeSubjectKeys = new Set<string>();
+  const agentPausedSubjectKeys = new Set<string>();
   const enrolledHighlightIds: string[] = [];
   const enrolledNoteIds: string[] = [];
 
@@ -1443,6 +1449,9 @@ export async function getDailyReviewPlan(
       continue;
     }
     activeSubjectKeys.add(key);
+    if (row.pausedByProject) {
+      agentPausedSubjectKeys.add(key);
+    }
     if (row.highlightId !== null) {
       enrolledHighlightIds.push(row.highlightId);
     } else if (row.noteId !== null) {
@@ -1557,7 +1566,10 @@ export async function getDailyReviewPlan(
   }
 
   const isPausedByProject = (key: string) =>
-    input.projectId === undefined && pauseScope.pausedOnlySubjectKeys.has(key);
+    input.projectId === undefined &&
+    (isAgent
+      ? agentPausedSubjectKeys.has(key)
+      : pauseScope.pausedOnlySubjectKeys.has(key));
 
   const recallCandidates = cardRows
     .map((cardRow) => {

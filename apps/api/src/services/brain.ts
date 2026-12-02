@@ -1362,6 +1362,11 @@ export async function getDailyRecallQueue(
       .select({
         highlightId: learningEnrolments.highlightId,
         noteId: learningEnrolments.noteId,
+        pausedByProject: isAgent
+          ? sql<boolean>`private.subject_paused_by_project(${learningEnrolments.highlightId}, ${learningEnrolments.noteId})`.as(
+              "paused_by_project",
+            )
+          : sql<boolean>`false`.as("paused_by_project"),
       })
       .from(learningEnrolments)
       .where(
@@ -1371,14 +1376,20 @@ export async function getDailyRecallQueue(
           isNull(learningEnrolments.deletedAt),
         ),
       ),
-    resolveSpaceProjectPauseScope(tx, spaceId),
+    isAgent
+      ? Promise.resolve(null)
+      : resolveSpaceProjectPauseScope(tx, spaceId),
   ]);
 
   const activeSubjectKeys = new Set<string>();
+  const agentPausedSubjectKeys = new Set<string>();
   for (const row of activeEnrolments) {
     const key = subjectKeyFromColumns(row.highlightId, row.noteId);
     if (key !== null) {
       activeSubjectKeys.add(key);
+      if (row.pausedByProject) {
+        agentPausedSubjectKeys.add(key);
+      }
     }
   }
 
@@ -1388,6 +1399,11 @@ export async function getDailyRecallQueue(
       row.card.noteId,
     );
     const docStatuses = resolveDocumentEligibilityStatuses(row);
+    const pausedByProject =
+      subjectKey !== null &&
+      (isAgent
+        ? agentPausedSubjectKeys.has(subjectKey)
+        : (pauseScope?.pausedOnlySubjectKeys.has(subjectKey) ?? false));
     return {
       card: {
         id: row.card.id,
@@ -1404,8 +1420,7 @@ export async function getDailyRecallQueue(
         muted: row.card.muted,
       } satisfies RecallCardState,
       enrolled: subjectKey !== null && activeSubjectKeys.has(subjectKey),
-      pausedByProject:
-        subjectKey !== null && pauseScope.pausedOnlySubjectKeys.has(subjectKey),
+      pausedByProject,
       documentReadingStatus: docStatuses.documentReadingStatus,
       documentBrainStatus: docStatuses.documentBrainStatus,
       front: row.card.front,

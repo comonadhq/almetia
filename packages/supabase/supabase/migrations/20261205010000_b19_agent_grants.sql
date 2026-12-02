@@ -306,6 +306,55 @@ as $$
   )
 $$;
 
+create or replace function private.subject_paused_by_project(
+  target_highlight_id uuid,
+  target_note_id uuid
+)
+returns boolean
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  with subject_projects as (
+    select distinct p.id, p.learning_paused
+    from public.projects p
+    join public.project_items pi
+      on pi.space_id = p.space_id
+     and pi.project_id = p.id
+     and pi.deleted_at is null
+    left join public.highlights h
+      on h.space_id = p.space_id
+     and h.id = target_highlight_id
+     and h.deleted_at is null
+    left join public.documents d
+      on d.space_id = h.space_id
+     and d.id = h.document_id
+     and d.deleted_at is null
+    where p.deleted_at is null
+      and p.space_id in (select private.space_ids_for_user())
+      and (
+        (
+          target_highlight_id is not null
+          and target_note_id is null
+          and target_highlight_id in (select private.grant_highlight_ids('recall:read'))
+          and (
+            pi.highlight_id = target_highlight_id
+            or (d.id is not null and pi.document_id = d.id)
+          )
+        )
+        or (
+          target_note_id is not null
+          and target_highlight_id is null
+          and target_note_id in (select private.grant_note_ids('recall:read'))
+          and pi.note_id = target_note_id
+        )
+      )
+  )
+  select exists (select 1 from subject_projects where learning_paused)
+     and not exists (select 1 from subject_projects where not learning_paused)
+$$;
+
 create or replace function private.record_grant_call(door_name text, call_outcome text)
 returns void
 language sql
@@ -344,6 +393,7 @@ revoke all on function private.grant_highlight_ids(text) from public, anon;
 revoke all on function private.grant_note_ids(text) from public, anon;
 revoke all on function private.highlight_from_unread_none_document(uuid) from public, anon, authenticated;
 revoke all on function private.highlight_search_eligible(uuid, text) from public, anon, authenticated;
+revoke all on function private.subject_paused_by_project(uuid, uuid) from public, anon, authenticated;
 revoke all on function private.record_grant_call(text, text) from public, anon, authenticated;
 revoke all on function private.audit_agent_write() from public, anon, authenticated;
 grant execute on function private.current_grant_id() to almetia_agent;
@@ -353,6 +403,7 @@ grant execute on function private.grant_highlight_ids(text) to almetia_agent;
 grant execute on function private.grant_note_ids(text) to almetia_agent;
 grant execute on function private.highlight_from_unread_none_document(uuid) to almetia_agent;
 grant execute on function private.highlight_search_eligible(uuid, text) to almetia_agent;
+grant execute on function private.subject_paused_by_project(uuid, uuid) to almetia_agent;
 grant execute on function private.record_grant_call(text, text) to almetia_agent;
 
 grant select on table public.projects to almetia_agent;
