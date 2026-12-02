@@ -841,6 +841,7 @@ describe("B19 Agent Grant lifecycle", () => {
       const searchSchema = z.object({
         hits: z.array(
           z.object({
+            documentId: z.string().nullable(),
             highlightId: z.string().nullable(),
             title: z.string().nullable(),
             content: z.string(),
@@ -907,9 +908,43 @@ describe("B19 Agent Grant lifecycle", () => {
           ]),
         );
       }
+
+      await db.client`insert into public.project_items (space_id, project_id, document_id)
+        values (${space}, ${ids.projectA}, ${discardedDocId})`;
+      await db.client`insert into public.chunks (space_id, document_id, highlight_id, note_id, content)
+        values (${space}, ${discardedDocId}, null, null, 'DiscardedDocSourceToken passage')`;
+      await db.client`update private.api_tokens set scopes = array['brain:read', 'source:read'] where id = ${searchTokenId}`;
+      await db.client`update public.agent_grants set operations = array['brain:read', 'source:read'] where api_token_id = ${searchTokenId}`;
+      for (const scope of ["evergreen", "all"] as const) {
+        const sourceRes = await rest(
+          `/brain/search?query=Atlatl%20full%20shared%20source&scope=${scope}`,
+          searchPat,
+        );
+        expect(sourceRes.status).toBe(200);
+        expect(searchSchema.parse(await sourceRes.json()).hits).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              documentId: ids.documentA,
+              highlightId: null,
+              title: null,
+              content: "Atlatl full shared source",
+            }),
+          ]),
+        );
+      }
+      const discardedSourceRes = await rest(
+        "/brain/search?query=DiscardedDocSourceToken&scope=all",
+        searchPat,
+      );
+      expect(discardedSourceRes.status).toBe(200);
+      expect(
+        searchSchema
+          .parse(await discardedSourceRes.json())
+          .hits.map((hit) => hit.documentId),
+      ).not.toContain(discardedDocId);
     } finally {
-      await db.client`delete from public.chunks where highlight_id in (${directHighlightId}, ${discardedHighlightId})`;
-      await db.client`delete from public.project_items where highlight_id in (${directHighlightId}, ${discardedHighlightId})`;
+      await db.client`delete from public.chunks where highlight_id in (${directHighlightId}, ${discardedHighlightId}) or document_id = ${discardedDocId}`;
+      await db.client`delete from public.project_items where highlight_id in (${directHighlightId}, ${discardedHighlightId}) or document_id = ${discardedDocId}`;
       await db.client`delete from public.highlights where id in (${directHighlightId}, ${discardedHighlightId})`;
       await db.client`delete from public.documents where id in (${unsharedDocId}, ${discardedDocId})`;
       await db.client`delete from public.agent_grants where api_token_id = ${searchTokenId}`;

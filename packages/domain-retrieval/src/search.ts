@@ -82,15 +82,14 @@ export function hybridSearch(
             : sql`c.document_id::text as document_id`;
           const scopePredicate = isAgent
             ? scope === "evergreen"
-              ? sql`and (c.note_id is not null or (c.highlight_id is not null and private.highlight_search_eligible(c.highlight_id, 'evergreen')) or (c.highlight_id is null and d.brain_status = 'evergreen'))`
-              : sql`and (c.note_id is not null or (c.highlight_id is not null and private.highlight_search_eligible(c.highlight_id, 'all')) or (c.highlight_id is null and (d.reading_status is null or d.reading_status <> 'discarded')))`
+              ? sql`and (c.note_id is not null or (c.highlight_id is not null and private.highlight_search_eligible(c.highlight_id, 'evergreen')) or (c.highlight_id is null and c.document_id is not null and private.document_search_eligible(c.document_id, 'evergreen')))`
+              : sql`and (c.note_id is not null or (c.highlight_id is not null and private.highlight_search_eligible(c.highlight_id, 'all')) or (c.highlight_id is null and c.document_id is not null and private.document_search_eligible(c.document_id, 'all')))`
             : scope === "evergreen"
               ? sql`and (c.note_id is not null or d.brain_status = 'evergreen' or (c.highlight_id is not null and h.document_id is null))`
               : sql`and (d.reading_status is null or d.reading_status <> 'discarded')`;
 
           const activeSubjectPredicate = isAgent
             ? sql`
-            and (c.document_id is null or c.highlight_id is not null or (d.id is not null and d.deleted_at is null))
             and (c.note_id is null or (n.id is not null and n.deleted_at is null))
           `
             : sql`

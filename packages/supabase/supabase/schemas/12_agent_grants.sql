@@ -303,6 +303,29 @@ as $$
   )
 $$;
 
+create or replace function private.document_search_eligible(target_document_id uuid, search_scope text)
+returns boolean
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select exists (
+    select 1
+    from public.documents d
+    where d.id = target_document_id
+      and d.deleted_at is null
+      and d.space_id in (select private.space_ids_for_user())
+      and d.id in (select private.grant_document_ids('source:read'))
+      and exists (select 1 from private.granted_project_ids('brain:read'))
+      and case search_scope
+        when 'evergreen' then d.brain_status = 'evergreen'
+        when 'all' then d.reading_status <> 'discarded'
+        else false
+      end
+  )
+$$;
+
 create or replace function private.subject_paused_by_project(
   target_highlight_id uuid,
   target_note_id uuid
@@ -404,6 +427,7 @@ revoke all on function private.grant_highlight_ids(text) from public, anon;
 revoke all on function private.grant_note_ids(text) from public, anon;
 revoke all on function private.highlight_from_unread_none_document(uuid) from public, anon, authenticated;
 revoke all on function private.highlight_search_eligible(uuid, text) from public, anon, authenticated;
+revoke all on function private.document_search_eligible(uuid, text) from public, anon, authenticated;
 revoke all on function private.subject_paused_by_project(uuid, uuid) from public, anon, authenticated;
 revoke all on function private.grant_recall_highlight_links() from public, anon, authenticated;
 revoke all on function private.record_grant_call(text, text) from public, anon, authenticated;
@@ -415,6 +439,7 @@ grant execute on function private.grant_highlight_ids(text) to almetia_agent;
 grant execute on function private.grant_note_ids(text) to almetia_agent;
 grant execute on function private.highlight_from_unread_none_document(uuid) to almetia_agent;
 grant execute on function private.highlight_search_eligible(uuid, text) to almetia_agent;
+grant execute on function private.document_search_eligible(uuid, text) to almetia_agent;
 grant execute on function private.subject_paused_by_project(uuid, uuid) to almetia_agent;
 grant execute on function private.grant_recall_highlight_links() to almetia_agent;
 grant execute on function private.record_grant_call(text, text) to almetia_agent;
