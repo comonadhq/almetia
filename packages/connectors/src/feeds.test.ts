@@ -1,0 +1,407 @@
+import { describe, expect, test } from "bun:test";
+import {
+  discoverFeedUrlsFromHtml,
+  parseFeedDocument,
+  parseOpmlDocument,
+} from "./feeds";
+
+describe("B23 RSS 2.0, Atom 1.0, feed discovery, and OPML 2.0 parsers", () => {
+  test("parses RSS 2.0 full content and summary-only entries deterministically [prop:b23-feed-parse-ssrf]", () => {
+    const longWords = Array.from({ length: 95 }, (_, idx) => `word${idx}`).join(
+      " ",
+    );
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/" xmlns:dc="http://purl.org/dc/elements/1.1/">
+        <channel>
+          <title>Commonplace Journal</title>
+          <link>https://journal.example.com</link>
+          <item>
+            <title>Deep Essay</title>
+            <link>/essays/deep</link>
+            <guid>urn:essay:deep</guid>
+            <dc:creator>Ada Lovelace</dc:creator>
+            <pubDate>Mon, 01 Dec 2026 10:00:00 GMT</pubDate>
+            <content:encoded><![CDATA[<p>${longWords}</p><script>alert(1)</script>]]></content:encoded>
+          </item>
+          <item>
+            <title>Short Summary</title>
+            <link>https://journal.example.com/essays/short</link>
+            <guid>urn:essay:short</guid>
+            <description><![CDATA[<p>A brief teaser paragraph.</p>]]></description>
+          </item>
+          <item>
+            <title>Duplicate Deep Essay</title>
+            <link>/essays/deep</link>
+            <guid>urn:essay:deep</guid>
+            <description>Dup</description>
+          </item>
+        </channel>
+      </rss>`;
+
+    const parsed = parseFeedDocument(
+      rss,
+      "https://journal.example.com/rss.xml",
+    );
+    expect(parsed.format).toBe("rss");
+    expect(parsed.title).toBe("Commonplace Journal");
+    expect(parsed.siteUrl).toBe("https://journal.example.com/");
+    expect(parsed.entries).toHaveLength(2);
+
+    const [first, second] = parsed.entries;
+    expect(first?.entryKey).toBe("urn:essay:deep");
+    expect(first?.url).toBe("https://journal.example.com/essays/deep");
+    expect(first?.author).toBe("Ada Lovelace");
+    expect(first?.markdownBody).not.toContain("alert(1)");
+    expect(first?.needsFullFetch).toBe(false);
+
+    expect(second?.entryKey).toBe("urn:essay:short");
+    expect(second?.needsFullFetch).toBe(true);
+  });
+
+  test("parses Atom 1.0 entries and discovers alternate feed links from HTML", () => {
+    const atom = `<?xml version="1.0" encoding="utf-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>Systems Notes</title>
+        <link rel="self" href="https://sys.example.com/atom.xml"/>
+        <link rel="alternate" href="https://sys.example.com/"/>
+        <author><name>Grace Hopper</name></author>
+        <entry>
+          <id>tag:sys.example.com,2026:1</id>
+          <title>Compilers</title>
+          <link rel="alternate" href="/posts/compilers"/>
+          <updated>2026-12-01T12:00:00Z</updated>
+          <summary type="html">&lt;p&gt;Summary text.&lt;/p&gt;</summary>
+        </entry>
+      </feed>`;
+
+    const parsed = parseFeedDocument(atom, "https://sys.example.com/atom.xml");
+    expect(parsed.format).toBe("atom");
+    expect(parsed.title).toBe("Systems Notes");
+    expect(parsed.entries).toHaveLength(1);
+    expect(parsed.entries[0]).toMatchObject({
+      entryKey: "tag:sys.example.com,2026:1",
+      title: "Compilers",
+      url: "https://sys.example.com/posts/compilers",
+      author: "Grace Hopper",
+      needsFullFetch: true,
+    });
+
+    const html = `<!doctype html><html><head>
+      <link rel="alternate" type="application/rss+xml" title="Main RSS" href="/rss.xml">
+      <link rel="alternate" type="application/atom+xml" title="Atom" href="https://sys.example.com/atom.xml">
+      <link rel="alternate" type="application/rss+xml" href="javascript:alert(1)">
+      <link rel="stylesheet" href="/style.css">
+    </head><body>Hello</body></html>`;
+
+    expect(
+      discoverFeedUrlsFromHtml(html, "https://sys.example.com/blog"),
+    ).toEqual([
+      {
+        url: "https://sys.example.com/rss.xml",
+        title: "Main RSS",
+        type: "rss",
+      },
+      {
+        url: "https://sys.example.com/atom.xml",
+        title: "Atom",
+        type: "atom",
+      },
+    ]);
+  });
+
+  test("parses nested OPML 2.0 feeds, deduplicates URLs, and skips non-http schemes", () => {
+    const opml = `<?xml version="1.0" encoding="UTF-8"?>
+      <opml version="2.0">
+        <head><title>Subscriptions</title></head>
+        <body>
+          <outline text="Engineering">
+            <outline text="Blog A" xmlUrl="https://a.example.com/feed.xml" htmlUrl="https://a.example.com"/>
+            <outline text="Blog A Dup" xmlUrl="https://a.example.com/feed.xml"/>
+            <outline text="Bad Scheme" xmlUrl="file:///etc/passwd"/>
+          </outline>
+          <outline title="Direct Feed" xmlUrl="https://b.example.com/atom.xml"/>
+        </body>
+      </opml>`;
+
+    const feeds = parseOpmlDocument(opml);
+    expect(feeds).toEqual([
+      {
+        xmlUrl: "https://a.example.com/feed.xml",
+        title: "Blog A",
+        htmlUrl: "https://a.example.com/",
+        folder: "Engineering",
+      },
+      {
+        xmlUrl: "https://b.example.com/atom.xml",
+        title: "Direct Feed",
+        htmlUrl: null,
+        folder: null,
+      },
+    ]);
+  });
+
+  test("preserves fenced code blocks and tables when converting full-content HTML feeds", () => {
+    const prose = Array.from({ length: 85 }, (_, idx) => `term${idx}`).join(
+      " ",
+    );
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+        <channel>
+          <title>Engineering Notes</title>
+          <link>https://eng.example.com</link>
+          <item>
+            <title>Code and Benchmarks</title>
+            <link>https://eng.example.com/code</link>
+            <guid>urn:eng:code</guid>
+            <content:encoded><![CDATA[
+              <p>${prose}</p>
+              <pre><code>function add(a, b) {\n  return a + b;\n}</code></pre>
+              <table>
+                <thead><tr><th>Metric</th><th>Value</th></tr></thead>
+                <tbody><tr><td>Latency</td><td>12ms</td></tr></tbody>
+              </table>
+            ]]></content:encoded>
+          </item>
+        </channel>
+      </rss>`;
+
+    const parsed = parseFeedDocument(rss, "https://eng.example.com/rss.xml");
+    expect(parsed.entries).toHaveLength(1);
+    const entry = parsed.entries[0];
+    expect(entry?.needsFullFetch).toBe(false);
+    expect(entry?.markdownBody).toContain("```");
+    expect(entry?.markdownBody).toContain("function add(a, b) {");
+    expect(entry?.markdownBody).toContain("return a + b;");
+    expect(entry?.markdownBody).toContain("| Metric | Value |");
+    expect(entry?.markdownBody).toContain("| Latency | 12ms |");
+  });
+
+  test("parses namespace-prefixed Atom 1.0 feeds and rejects non-Atom prefixed feed roots", () => {
+    const prefixedAtom = `<?xml version="1.0" encoding="UTF-8"?>
+      <atom:feed xmlns:atom="http://www.w3.org/2005/Atom">
+        <atom:title>Prefixed Atom Journal</atom:title>
+        <atom:link rel="alternate" href="https://prefixed.example.com/" />
+        <atom:author><atom:name>Barbara Liskov</atom:name></atom:author>
+        <atom:entry>
+          <atom:id>urn:prefixed:1</atom:id>
+          <atom:title>Data Abstraction</atom:title>
+          <atom:link rel="alternate" href="/posts/abstraction" />
+          <atom:published>2026-12-01T14:00:00Z</atom:published>
+          <atom:summary>Prefixed Atom summary.</atom:summary>
+        </atom:entry>
+      </atom:feed>`;
+
+    const parsed = parseFeedDocument(
+      prefixedAtom,
+      "https://prefixed.example.com/atom.xml",
+    );
+    expect(parsed.format).toBe("atom");
+    expect(parsed.title).toBe("Prefixed Atom Journal");
+    expect(parsed.siteUrl).toBe("https://prefixed.example.com/");
+    expect(parsed.entries).toHaveLength(1);
+    expect(parsed.entries[0]).toMatchObject({
+      entryKey: "urn:prefixed:1",
+      title: "Data Abstraction",
+      url: "https://prefixed.example.com/posts/abstraction",
+      author: "Barbara Liskov",
+      needsFullFetch: true,
+    });
+
+    const foreignFeed = `<?xml version="1.0" encoding="UTF-8"?>
+      <other:feed xmlns:other="https://other.example.com/ns">
+        <other:title>Not Atom</other:title>
+      </other:feed>`;
+    expect(() =>
+      parseFeedDocument(foreignFeed, "https://other.example.com/feed.xml"),
+    ).toThrow(/Unsupported feed root element/);
+  });
+
+  test("resolves Atom links against inherited and overridden xml:base values", () => {
+    const atomWithBase = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom" xml:base="https://example.com/articles/">
+        <title>XML Base Journal</title>
+        <link rel="alternate" href="index.html" />
+        <entry>
+          <id>urn:xmlbase:1</id>
+          <title>Inherited Feed Base</title>
+          <link rel="alternate" href="post-1" />
+          <summary>Uses feed xml:base.</summary>
+        </entry>
+        <entry xml:base="2026/">
+          <id>urn:xmlbase:2</id>
+          <title>Overridden Entry And Link Base</title>
+          <link rel="alternate" xml:base="dec/" href="post-2" />
+          <summary>Uses entry and link xml:base.</summary>
+        </entry>
+      </feed>`;
+
+    const parsed = parseFeedDocument(
+      atomWithBase,
+      "https://example.com/atom.xml",
+    );
+    expect(parsed.siteUrl).toBe("https://example.com/articles/index.html");
+    expect(parsed.entries).toHaveLength(2);
+    expect(parsed.entries[0]?.url).toBe("https://example.com/articles/post-1");
+    expect(parsed.entries[1]?.url).toBe(
+      "https://example.com/articles/2026/dec/post-2",
+    );
+  });
+
+  test("hashes long entry GUIDs and fallback URLs beyond 512 chars without colliding", () => {
+    const sharedPrefix = `https://long.example.com/posts/${"a".repeat(500)}?article=`;
+    const rssWithLongUrls = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0">
+        <channel>
+          <title>Long URL Feed</title>
+          <link>https://long.example.com/</link>
+          <item>
+            <title>Long Post One</title>
+            <link>${sharedPrefix}1</link>
+            <description>First long URL entry.</description>
+          </item>
+          <item>
+            <title>Long Post Two</title>
+            <link>${sharedPrefix}2</link>
+            <description>Second long URL entry.</description>
+          </item>
+        </channel>
+      </rss>`;
+
+    const rssParsed = parseFeedDocument(
+      rssWithLongUrls,
+      "https://long.example.com/rss.xml",
+    );
+    expect(rssParsed.entries).toHaveLength(2);
+    expect(rssParsed.entries[0]?.entryKey).not.toBe(
+      rssParsed.entries[1]?.entryKey,
+    );
+
+    const longGuidPrefix = `urn:example:${"g".repeat(515)}:`;
+    const atomWithLongIds = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>Long ID Atom</title>
+        <entry>
+          <id>${longGuidPrefix}alpha</id>
+          <title>Alpha</title>
+          <summary>First long GUID.</summary>
+        </entry>
+        <entry>
+          <id>${longGuidPrefix}beta</id>
+          <title>Beta</title>
+          <summary>Second long GUID.</summary>
+        </entry>
+      </feed>`;
+
+    const atomParsed = parseFeedDocument(
+      atomWithLongIds,
+      "https://long.example.com/atom.xml",
+    );
+    expect(atomParsed.entries).toHaveLength(2);
+    expect(atomParsed.entries[0]?.entryKey).not.toBe(
+      atomParsed.entries[1]?.entryKey,
+    );
+  });
+
+  test("preserves Atom type=text angle brackets verbatim while converting type=html", () => {
+    const filler = Array.from({ length: 85 }, (_, i) => `term${i}`).join(" ");
+    const atom = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>Type Systems Blog</title>
+        <entry>
+          <id>urn:types:text</id>
+          <title>Generics in Plain Text</title>
+          <link rel="alternate" href="https://types.example.com/generics" />
+          <content type="text">Use List&lt;Widget&gt; and Map&lt;String, Node&gt; carefully. ${filler}</content>
+        </entry>
+        <entry>
+          <id>urn:types:html</id>
+          <title>HTML Entry</title>
+          <link rel="alternate" href="https://types.example.com/html" />
+          <content type="html">&lt;h2&gt;Overview&lt;/h2&gt;&lt;p&gt;${filler}&lt;/p&gt;</content>
+        </entry>
+      </feed>`;
+
+    const parsed = parseFeedDocument(
+      atom,
+      "https://types.example.com/atom.xml",
+    );
+    expect(parsed.entries).toHaveLength(2);
+    expect(parsed.entries[0]?.markdownBody).toContain("List<Widget>");
+    expect(parsed.entries[0]?.markdownBody).toContain("Map<String, Node>");
+    expect(parsed.entries[0]?.needsFullFetch).toBe(false);
+    expect(parsed.entries[1]?.markdownBody).toContain("## Overview");
+  });
+
+  test("preserves safe absolute and relative inline links while stripping unsafe href schemes", () => {
+    const filler = Array.from({ length: 85 }, (_, i) => `word${i}`).join(" ");
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+        <channel>
+          <title>Linked Journal</title>
+          <link>https://linked.example.com/</link>
+          <item>
+            <title>Hyperlinked Essay</title>
+            <link>https://linked.example.com/essays/1</link>
+            <guid>urn:linked:1</guid>
+            <content:encoded><![CDATA[
+              <p>Read the <a href="https://spec.example.com/rfc">specification</a> and <a href="/notes/two">follow-up note</a>.</p>
+              <ul>
+                <li>Ignore <a href="javascript:alert(1)">unsafe link</a> destination.</li>
+              </ul>
+              <p>${filler}</p>
+            ]]></content:encoded>
+          </item>
+        </channel>
+      </rss>`;
+
+    const parsed = parseFeedDocument(rss, "https://linked.example.com/rss.xml");
+    expect(parsed.entries).toHaveLength(1);
+    const body = parsed.entries[0]?.markdownBody ?? "";
+    expect(body).toContain("[specification](https://spec.example.com/rfc)");
+    expect(body).toContain(
+      "[follow-up note](https://linked.example.com/notes/two)",
+    );
+    expect(body).toContain("unsafe link");
+    expect(body).not.toContain("javascript:");
+    expect(parsed.entries[0]?.needsFullFetch).toBe(false);
+  });
+
+  test("preserves safe standalone and inline images while dropping tracking pixels and unsafe image schemes", () => {
+    const filler = Array.from({ length: 85 }, (_, i) => `word${i}`).join(" ");
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+        <channel>
+          <title>Visual Journal</title>
+          <link>https://visual.example.com/</link>
+          <item>
+            <title>Architecture Walkthrough</title>
+            <link>https://visual.example.com/posts/arch</link>
+            <guid>urn:visual:1</guid>
+            <content:encoded><![CDATA[
+              <figure>
+                <img src="/images/diagram.png" alt="System Diagram" />
+                <figcaption>Core pipeline layout</figcaption>
+              </figure>
+              <p>Inline chart: <img src="https://cdn.example.com/chart.png" alt="Latency Chart" /> and <img src="javascript:alert(1)" alt="Bad" />.</p>
+              <img width="1" height="1" src="https://track.example.com/pixel.gif" alt="pixel" />
+              <p>${filler}</p>
+            ]]></content:encoded>
+          </item>
+        </channel>
+      </rss>`;
+
+    const parsed = parseFeedDocument(rss, "https://visual.example.com/rss.xml");
+    expect(parsed.entries).toHaveLength(1);
+    const body = parsed.entries[0]?.markdownBody ?? "";
+    expect(body).toContain(
+      "![System Diagram](https://visual.example.com/images/diagram.png)",
+    );
+    expect(body).toContain("Core pipeline layout");
+    expect(body).toContain(
+      "![Latency Chart](https://cdn.example.com/chart.png)",
+    );
+    expect(body).not.toContain("track.example.com");
+    expect(body).not.toContain("javascript:");
+    expect(parsed.entries[0]?.needsFullFetch).toBe(false);
+  });
+});

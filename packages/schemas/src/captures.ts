@@ -14,6 +14,8 @@ export const CAPTURE_PROVIDERS = [
   "standalone_highlight",
   "note",
   "api",
+  "rss",
+  "opml",
 ] as const;
 
 export const CaptureProviderSchema = z.enum(CAPTURE_PROVIDERS);
@@ -45,6 +47,7 @@ export const CAPTURE_UPLOAD_PROVIDERS = [
   "apple_books",
   "kobo",
   "newsletter",
+  "opml",
 ] as const;
 
 export const CaptureUploadProviderSchema = z.enum(CAPTURE_UPLOAD_PROVIDERS);

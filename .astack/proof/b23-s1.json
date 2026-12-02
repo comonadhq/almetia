@@ -1,0 +1,261 @@
+{
+  "version": 1,
+  "change": "b23-s1",
+  "base": "945098459ed3a9954ff0480add208b29bb2dc234",
+  "scope": [
+    {
+      "path": ".astack/proof/*",
+      "obligation": "B23-POLL-1"
+    },
+    {
+      "path": "formal/B23Feeds.*",
+      "obligation": "B23-POLL-1"
+    },
+    {
+      "path": "formal/b23-feeds-*",
+      "obligation": "B23-POLL-1"
+    },
+    {
+      "path": "packages/supabase/supabase/**",
+      "obligation": "B23-SQL-1"
+    },
+    {
+      "path": "packages/db/src/schema/index.generated.ts",
+      "obligation": "B23-SQL-1"
+    },
+    {
+      "path": "packages/schemas/src/*",
+      "obligation": "B23-PARSE-1"
+    },
+    {
+      "path": "packages/connectors/src/*",
+      "obligation": "B23-PARSE-1"
+    },
+    {
+      "path": "packages/domain-ingestion/src/*",
+      "obligation": "B23-PARSE-1"
+    },
+    {
+      "path": "packages/jobs/src/*",
+      "obligation": "B23-POLL-1"
+    },
+    {
+      "path": "apps/api/src/**",
+      "obligation": "B23-POLL-1"
+    },
+    {
+      "path": "apps/tasks/**",
+      "obligation": "B23-POLL-1"
+    },
+    {
+      "path": "apps/app/src/**",
+      "obligation": "B23-UI-1"
+    },
+    {
+      "path": "tooling/e2e/pilot-m7/*",
+      "obligation": "B23-POLL-1"
+    },
+    {
+      "path": "tooling/ci/*",
+      "obligation": "B23-POLL-1"
+    }
+  ],
+  "domain": {
+    "context": "Almetia",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "apps/api/src/services/feeds.ts",
+      "symbol": "subscribeFeed"
+    },
+    "terms": [
+      "Space",
+      "Source",
+      "Document",
+      "Snapshot",
+      "Project",
+      "Project Membership",
+      "Capture Event",
+      "Triage State",
+      "Brain State"
+    ],
+    "invariants": [
+      {
+        "name": "Each Space holds at most 100 active rss Sources under advisory lock with SSRF blocking",
+        "modelRef": "FeedCapHolds"
+      },
+      {
+        "name": "Repeated polls and HTTP 304 write zero duplicate or non-inbox Documents",
+        "modelRef": "NoDuplicatesOrNonInbox"
+      },
+      {
+        "name": "Lapsed Spaces skip feed polling cleanly without writing",
+        "modelRef": "LapsedSpaceNeverWrites"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0012-permitted-ingestion-channels-and-exposure-only-digests.md",
+        "decision": "D1"
+      }
+    ],
+    "controls": {
+      "matrix": "formal/b23-feeds-links.json",
+      "criteria": ["B23-SQL-1", "B23-PARSE-1", "B23-POLL-1", "B23-UI-1"]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "promise-result",
+      "error": "FeedSubscribeOutcome | FeedPollApiOutcome",
+      "observation": "Resolves to FeedPollOutcome counts, persisted sources and documents rows, and dispatched job IDs.",
+      "rejection": "Rejects only on unexpected database or transport failures; SSRF blocks, cap conflicts, and HTTP 304 settle into typed outcomes."
+    },
+    "objects": [
+      {
+        "name": "ParsedFeedDocument",
+        "link": {
+          "path": "packages/connectors/src/feeds.ts",
+          "symbol": "ParsedFeedDocument"
+        }
+      },
+      {
+        "name": "FeedPollOutcome",
+        "link": {
+          "path": "packages/schemas/src/feeds.ts",
+          "symbol": "FeedPollOutcome"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "parseFeedDocument",
+        "from": "ParsedFeedDocument",
+        "to": "ParsedFeedDocument",
+        "link": {
+          "path": "packages/connectors/src/feeds.ts",
+          "symbol": "parseFeedDocument"
+        },
+        "effects": []
+      },
+      {
+        "name": "executePollFeedSource",
+        "from": "ParsedFeedDocument",
+        "to": "FeedPollOutcome",
+        "link": {
+          "path": "apps/tasks/src/trigger/feeds.ts",
+          "symbol": "executePollFeedSource"
+        },
+        "effects": ["network", "clock"]
+      }
+    ],
+    "composites": [],
+    "equality": "Structural equality of ParsedFeedDocument entries, FeedPollOutcome counts, and deduplicated Document rows",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:b23-parse-ssrf"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:b23-poll-lifecycle"
+      },
+      {
+        "law": "monad-left",
+        "status": "witnessed",
+        "witness": "control:b23-parse-ssrf"
+      },
+      {
+        "law": "monad-right",
+        "status": "witnessed",
+        "witness": "control:b23-poll-lifecycle"
+      },
+      {
+        "law": "monad-assoc",
+        "status": "witnessed",
+        "witness": "control:b23-sql-constraints"
+      }
+    ],
+    "typedWitness": "tooling/e2e/pilot-m7/feeds.test.ts"
+  },
+  "abstraction": {
+    "hides": "XML parsing, 1-hop HTML alternate discovery, conditional ETag/Last-Modified HTTP headers, advisory-locked Space cap checks, and capture_events idempotency behind feeds.* doors and pollFeedSourceCore.",
+    "callersKnow": [
+      "RSS 2.0, Atom 1.0, and OPML 2.0 subscriptions live in public.sources (kind = 'rss') with a 100-feed Space cap.",
+      "Initial subscribe backfills at most 10 entries, OPML dispatches async feeds.poll_source jobs with 5-entry caps, and HTTP 304 or duplicate GUIDs write zero duplicates.",
+      "Every feed entry lands in reading_status inbox and brain_status none, attaches optional default Project, and dispatches document.cache_url only for validated http or https summary links."
+    ],
+    "deletionTest": "Removing pollFeedSourceCore or advisory-locked cap enforcement breaks 304 idempotency, allows feeds past 100, floods Inbox on OPML import, or triggers 42501 RLS errors on lapsed Spaces.",
+    "alternatives": [
+      {
+        "name": "Synchronous OPML feed fetching inside the HTTP request",
+        "rejectedBecause": "Fetching up to 100 feeds synchronously times out API requests and couples OPML upload latency to third-party feed availability."
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "apps/api/src/services/feeds.ts",
+          "symbol": "subscribeFeed"
+        },
+        "modelAction": "SubscribeFeed"
+      },
+      {
+        "concrete": {
+          "path": "apps/api/src/services/feeds.ts",
+          "symbol": "importOpmlFeeds"
+        },
+        "modelAction": "ImportOpmlFeed"
+      },
+      {
+        "concrete": {
+          "path": "packages/domain-ingestion/src/feeds.ts",
+          "symbol": "pollFeedSourceCore"
+        },
+        "modelAction": "PollNotModified"
+      },
+      {
+        "concrete": {
+          "path": "apps/tasks/src/trigger/feeds.ts",
+          "symbol": "executePollScheduledFeeds"
+        },
+        "modelAction": "SkipLapsedSpace"
+      }
+    ],
+    "omitted": [
+      "DNS lookup timeouts, TCP socket retries, and Trigger.dev queue transport retries are external to the finite state model."
+    ]
+  },
+  "model": {
+    "module": "formal/B23Feeds.tla",
+    "config": "formal/B23Feeds.cfg",
+    "dependencies": [],
+    "bounds": [
+      "Scaled cap MaxFeeds = 2 representing the 100-feed Space limit with bounded subscribe (2) and OPML (1) backfills across entitled and lapsed Spaces."
+    ],
+    "fairness": ["Weak fairness on FinishIdle"],
+    "invariants": [
+      "TypeOK",
+      "FeedCapHolds",
+      "NoDuplicatesOrNonInbox",
+      "LapsedSpaceNeverWrites"
+    ],
+    "properties": ["EventuallyFinished"]
+  },
+  "negative": {
+    "file": "formal/B23Feeds.tla",
+    "action": "SubscribeFeed",
+    "original": "  /\\ activeFeeds < MaxFeeds",
+    "replacement": "  /\\ activeFeeds <= MaxFeeds",
+    "defect": "Weakening the strict cap guard lets a Space subscribe past MaxFeeds.",
+    "expect": {
+      "kind": "invariant",
+      "name": "FeedCapHolds"
+    }
+  },
+  "limits": [
+    "Finite model checks scaled Space feed cap, zero duplicate/non-inbox invariant, and lapsed Space write isolation.",
+    "Exact 100-feed lock cap, 10/5 backfills, SSRF blocking, HTTP 304, SQL constraints, and Portal UI are verified by bun test and pgTAP."
+  ]
+}

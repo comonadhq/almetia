@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { logError } from "@almetia/logger";
-import { Data, Effect } from "effect";
+import { Cause, Data, Effect, Exit, Option } from "effect";
 import { z } from "zod";
 
 export const DB_QUEUE_NAME = "almetia-db";
@@ -23,6 +23,10 @@ export const JOB_SCHEMAS = {
     spaceId: z.uuid(),
     captureEventId: z.uuid(),
     claimToken: z.uuid(),
+  }),
+  "feeds.poll_source": z.strictObject({
+    spaceId: z.uuid(),
+    sourceId: z.uuid(),
   }),
 } as const;
 
@@ -143,6 +147,43 @@ export function dispatchJob<K extends JobName>(
       });
     },
   });
+}
+
+export type DispatchJobOutcome =
+  | {
+      readonly ok: true;
+      readonly runId: string;
+      readonly idempotencyKey: string;
+    }
+  | { readonly ok: false; readonly error: JobError };
+
+export async function dispatchJobResult<K extends JobName>(
+  transport: JobTransport,
+  jobName: K,
+  rawPayload: unknown,
+  options: DispatchOptions = {},
+): Promise<DispatchJobOutcome> {
+  const exit = await Effect.runPromiseExit(
+    dispatchJob(transport, jobName, rawPayload, options),
+  );
+  if (Exit.isSuccess(exit)) {
+    return {
+      ok: true,
+      runId: exit.value.runId,
+      idempotencyKey: exit.value.idempotencyKey,
+    };
+  }
+  const failure = Option.getOrUndefined(Cause.failureOption(exit.cause));
+  return {
+    ok: false,
+    error:
+      failure ??
+      new JobDispatchError({
+        jobName,
+        message: "Failed to enqueue background job",
+        retryable: true,
+      }),
+  };
 }
 
 export interface DispatchedJobRecord {

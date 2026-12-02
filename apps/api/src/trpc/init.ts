@@ -13,6 +13,7 @@ import {
 } from "../auth/jwks";
 import type { BillingDeps } from "../services/billing";
 import type { SpaceDeleteDeps } from "../services/export";
+import type { FeedFetcherFn } from "../services/feeds";
 import {
   type AgentPolicy,
   enforceGrantBoundary,
@@ -58,6 +59,7 @@ export interface TrpcContext {
   readonly correlationId: string;
   readonly spaceDeleteDeps?: SpaceDeleteDeps | undefined;
   readonly billingDeps?: BillingDeps | undefined;
+  readonly feedFetcher?: FeedFetcherFn | undefined;
   readonly oauthResource?: string;
   readonly nowMs?: (() => number) | undefined;
 }

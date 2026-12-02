@@ -18,7 +18,8 @@ create table public.capture_uploads (
       'kindle_cloud',
       'apple_books',
       'kobo',
-      'newsletter'
+      'newsletter',
+      'opml'
     )
   ),
   constraint capture_uploads_filename_check check (char_length(btrim(filename)) between 1 and 255),
@@ -99,7 +100,9 @@ create table public.capture_events (
       'highlight',
       'standalone_highlight',
       'note',
-      'api'
+      'api',
+      'rss',
+      'opml'
     )
   ),
   constraint capture_events_idempotency_key_check check (char_length(btrim(idempotency_key)) between 1 and 256),

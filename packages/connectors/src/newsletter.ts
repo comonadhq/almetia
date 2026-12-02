@@ -285,7 +285,163 @@ function stripUnclosedRawOpenTags(html: string): string {
   }
 }
 
-function htmlToCleanMarkdown(html: string): string {
+function hasAncestorTag(
+  node: { readonly parentElement?: unknown },
+  tags: ReadonlySet<string>,
+): boolean {
+  let current: unknown = node.parentElement;
+  while (
+    current !== null &&
+    current !== undefined &&
+    typeof current === "object"
+  ) {
+    const tagName = Reflect.get(current, "tagName");
+    if (typeof tagName === "string" && tags.has(toAsciiLowerCase(tagName))) {
+      return true;
+    }
+    current = Reflect.get(current, "parentElement");
+  }
+  return false;
+}
+
+function formatCodeFence(rawCode: string): string {
+  const normalized = rawCode.replace(/\r\n/g, "\n").replace(/^\n+|\n+$/g, "");
+  if (normalized.length === 0) return "";
+  let fence = "```";
+  while (normalized.includes(fence)) {
+    fence += "`";
+  }
+  return `${fence}\n${normalized}\n${fence}`;
+}
+
+function resolveSafeInlineHref(
+  rawHref: string | null,
+  baseUrl?: string,
+): string | null {
+  if (rawHref === null) return null;
+  const trimmed = rawHref.trim();
+  if (trimmed.length === 0) return null;
+  try {
+    const parsed = baseUrl ? new URL(trimmed, baseUrl) : new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return null;
+    }
+    return parsed.toString().replace(/\(/g, "%28").replace(/\)/g, "%29");
+  } catch {
+    return null;
+  }
+}
+
+interface DomNodeLike {
+  readonly nodeType?: number;
+  readonly nodeValue?: string | null;
+  readonly tagName?: string;
+  readonly childNodes?: Iterable<DomNodeLike>;
+  getAttribute?(name: string): string | null;
+}
+
+function formatMarkdownImage(node: DomNodeLike, baseUrl?: string): string {
+  if (typeof node.getAttribute !== "function") return "";
+  const safeSrc = resolveSafeInlineHref(node.getAttribute("src"), baseUrl);
+  if (safeSrc === null) return "";
+  const alt = (node.getAttribute("alt") ?? "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/([[\]])/g, "\\$1");
+  return `![${alt}](${safeSrc})`;
+}
+
+function renderInlineMarkdown(
+  node: DomNodeLike,
+  baseUrl?: string,
+  insideLink = false,
+): string {
+  if (node.nodeType === 3) {
+    const text = node.nodeValue ?? "";
+    return insideLink ? text.replace(/([[\]])/g, "\\$1") : text;
+  }
+  const tag =
+    typeof node.tagName === "string" ? toAsciiLowerCase(node.tagName) : "";
+  if (tag === "br") {
+    return " ";
+  }
+  if (tag === "img") {
+    return formatMarkdownImage(node, baseUrl);
+  }
+  const children = node.childNodes ? Array.from(node.childNodes) : [];
+  if (tag === "a" && typeof node.getAttribute === "function") {
+    const inner = children
+      .map((child) => renderInlineMarkdown(child, baseUrl, true))
+      .join("");
+    const label = inner.replace(/\s+/g, " ").trim();
+    if (label.length === 0) return "";
+    const safeHref = resolveSafeInlineHref(node.getAttribute("href"), baseUrl);
+    if (safeHref === null) {
+      return children
+        .map((child) => renderInlineMarkdown(child, baseUrl, false))
+        .join("")
+        .replace(/\s+/g, " ")
+        .trim();
+    }
+    return `[${label}](${safeHref})`;
+  }
+  return children
+    .map((child) => renderInlineMarkdown(child, baseUrl, insideLink))
+    .join("");
+}
+
+function renderInlineBlockText(node: DomNodeLike, baseUrl?: string): string {
+  return renderInlineMarkdown(node, baseUrl).replace(/\s+/g, " ").trim();
+}
+
+function formatMarkdownTable(
+  tableNode: {
+    querySelectorAll(selector: string): Iterable<{
+      querySelectorAll(selector: string): Iterable<DomNodeLike>;
+    }>;
+  },
+  baseUrl?: string,
+): string {
+  const rows: string[][] = [];
+  for (const tr of tableNode.querySelectorAll("tr")) {
+    const cells: string[] = [];
+    for (const cell of tr.querySelectorAll("th, td")) {
+      const text = renderInlineBlockText(cell, baseUrl).replace(/\|/g, "\\|");
+      cells.push(text);
+    }
+    if (cells.length > 0) {
+      rows.push(cells);
+    }
+  }
+  const firstRow = rows[0];
+  if (firstRow === undefined) return "";
+  const colCount = rows.reduce((max, row) => Math.max(max, row.length), 0);
+  if (colCount === 0) return "";
+  const pad = (row: readonly string[]) =>
+    Array.from({ length: colCount }, (_, idx) => row[idx] ?? "");
+  const header = `| ${pad(firstRow).join(" | ")} |`;
+  const separator = `| ${Array.from({ length: colCount }, () => "---").join(" | ")} |`;
+  const body = rows.slice(1).map((row) => `| ${pad(row).join(" | ")} |`);
+  return [header, separator, ...body].join("\n");
+}
+
+const OPAQUE_CONTAINER_TAGS = new Set(["pre", "table"]);
+const INLINE_IMAGE_ANCESTOR_TAGS = new Set([
+  "h1",
+  "h2",
+  "h3",
+  "h4",
+  "h5",
+  "h6",
+  "p",
+  "li",
+  "blockquote",
+  "pre",
+  "table",
+  "figcaption",
+]);
+
+export function htmlToCleanMarkdown(html: string, baseUrl?: string): string {
   const safeInput = stripUnclosedRawOpenTags(html);
   const { document } = parseHTML(
     `<!doctype html><html><body>${safeInput}</body></html>`,
@@ -304,6 +460,8 @@ function htmlToCleanMarkdown(html: string): string {
     "template",
     "textarea",
     "title",
+    "img[width='0']",
+    "img[height='0']",
     "img[width='1']",
     "img[height='1']",
   ]) {
@@ -314,17 +472,35 @@ function htmlToCleanMarkdown(html: string): string {
 
   const blocks: string[] = [];
   const blockNodes = document.querySelectorAll(
-    "h1, h2, h3, h4, p, li, blockquote",
+    "h1, h2, h3, h4, h5, h6, p, li, blockquote, pre, table, figcaption, img",
   );
   if (blockNodes.length > 0) {
     for (const node of blockNodes) {
-      const raw = (node.textContent ?? "").replace(/\s+/g, " ").trim();
-      if (raw.length === 0) continue;
+      if (hasAncestorTag(node, OPAQUE_CONTAINER_TAGS)) continue;
       const tag = toAsciiLowerCase(node.tagName);
+      if (tag === "img") {
+        if (hasAncestorTag(node, INLINE_IMAGE_ANCESTOR_TAGS)) continue;
+        const imageMd = formatMarkdownImage(node, baseUrl);
+        if (imageMd.length > 0) blocks.push(imageMd);
+        continue;
+      }
+      if (tag === "pre") {
+        const fenced = formatCodeFence(node.textContent ?? "");
+        if (fenced.length > 0) blocks.push(fenced);
+        continue;
+      }
+      if (tag === "table") {
+        const tableMd = formatMarkdownTable(node, baseUrl);
+        if (tableMd.length > 0) blocks.push(tableMd);
+        continue;
+      }
+      const raw = renderInlineBlockText(node, baseUrl);
+      if (raw.length === 0) continue;
       if (tag === "h1") blocks.push(`# ${raw}`);
       else if (tag === "h2") blocks.push(`## ${raw}`);
-      else if (tag === "h3" || tag === "h4") blocks.push(`### ${raw}`);
-      else if (tag === "blockquote") blocks.push(`> ${raw}`);
+      else if (tag === "h3" || tag === "h4" || tag === "h5" || tag === "h6") {
+        blocks.push(`### ${raw}`);
+      } else if (tag === "blockquote") blocks.push(`> ${raw}`);
       else if (tag === "li") blocks.push(`- ${raw}`);
       else blocks.push(raw);
     }
@@ -334,7 +510,7 @@ function htmlToCleanMarkdown(html: string): string {
     return blocks.join("\n\n");
   }
 
-  return (document.body?.textContent ?? "").replace(/\s+/g, " ").trim();
+  return document.body ? renderInlineBlockText(document.body, baseUrl) : "";
 }
 
 export function parseInboundNewsletter(

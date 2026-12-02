@@ -11,6 +11,7 @@ import {
   parseKindleClippings,
   parseKindleNotebookHighlightsHtml,
   parseKoboBookmarks,
+  parseOpmlDocument,
   parseReadwiseCsv,
   parseReadwiseReaderV3,
   parseReadwiseV2Export,
@@ -34,10 +35,19 @@ import {
 import { embedTextsWithFallback } from "@almetia/domain-ai";
 import {
   canonicalizeUrl,
+  chunkMarkdown,
   findDocumentByCanonicalUrl,
+  insertOpmlFeedSourcesInTx,
+  materializeFeedEntryDocumentInTx,
   persistImportBatch,
+  sanitizeMarkdown,
 } from "@almetia/domain-ingestion";
-import { JOB_SCHEMAS } from "@almetia/jobs";
+import {
+  dispatchJobResult,
+  JOB_SCHEMAS,
+  type JobTransport,
+  selectTransport,
+} from "@almetia/jobs";
 import { logError, logInfo } from "@almetia/logger";
 import {
   type CaptureProvider,
@@ -45,6 +55,7 @@ import {
   collectUniqueNoteLinks,
   DEFAULT_CAPTURE_PURGE_DAYS,
   HighlightAnchorSchema,
+  MAX_OPML_XML_BYTES,
   NoteLinkInputSchema,
   type PreparedHighlight,
   prepareHighlight,
@@ -89,6 +100,7 @@ export type ReplayFetchReceivedEmailFn = (
 export interface CaptureReplayDeps extends CacheDocumentDeps {
   readonly fetchReceivedEmail?: ReplayFetchReceivedEmailFn;
   readonly resendApiKey?: string;
+  readonly jobTransport?: JobTransport;
 }
 
 export type CaptureReplayResult =
@@ -169,6 +181,26 @@ const KindleCloudPayloadSchema = z.object({
   author: z.string().nullable().optional(),
   annotationsHtml: z.string().min(1).optional(),
   uploadId: z.uuid().optional(),
+});
+
+const RssCapturePayloadSchema = z.object({
+  sourceId: z.uuid(),
+  feedUrl: z.string().min(1),
+  entryKey: z.string().min(1),
+  title: z.string().min(1),
+  url: z.string().nullable().optional(),
+  author: z.string().nullable().optional(),
+  publishedAt: z.string().nullable().optional(),
+  markdownBody: z.string().default(""),
+  wordCount: z.number().int().nonnegative().default(0),
+  needsFullFetch: z.boolean().default(false),
+  defaultProjectId: z.uuid().nullable().optional(),
+});
+
+const OpmlCapturePayloadSchema = z.object({
+  opmlXml: z.string().min(1).optional(),
+  uploadId: z.uuid().optional(),
+  defaultProjectId: z.uuid().nullable().optional(),
 });
 
 const EmailRecipientsSchema = z.union([
@@ -648,6 +680,8 @@ async function parseImportBatchFromCapture(
     case "highlight":
     case "standalone_highlight":
     case "note":
+    case "rss":
+    case "opml":
       return null;
     default: {
       const exhaustive: never = provider;
@@ -1796,6 +1830,98 @@ export async function executeCaptureReplay(
       );
     }
 
+    if (provider === "rss") {
+      const rss = RssCapturePayloadSchema.parse(loaded.payload);
+      const cleanedMarkdown =
+        rss.markdownBody.length > 0 ? sanitizeMarkdown(rss.markdownBody) : "";
+      const rawChunks =
+        cleanedMarkdown.length > 0 ? chunkMarkdown(cleanedMarkdown) : [];
+      const vectors =
+        rawChunks.length > 0
+          ? await embedTextsWithFallback(
+              rawChunks.map((chunk) => chunk.content),
+              { aiLayer: deps.aiLayer },
+            )
+          : [];
+      const precomputedChunks = rawChunks.map((chunk, idx) => {
+        const vec = vectors[idx] ?? [];
+        return {
+          chunkIndex: chunk.chunkIndex,
+          content: chunk.content,
+          anchor: chunk.anchor,
+          embedding: vec.length === 1536 ? vec : null,
+        };
+      });
+
+      const replayed = await withSpaceTransaction(
+        deps.spaceDb,
+        { userId: ownerId, role: "authenticated" },
+        async (tx) => {
+          const { activeProjectId, resolvedToInbox } =
+            await resolveReplayDestinationProject(
+              tx,
+              payload.spaceId,
+              loaded.destinationProjectId ?? rss.defaultProjectId ?? null,
+              loaded.fallbackToInbox,
+              loaded.resolvedToInbox,
+            );
+          const materialized = await materializeFeedEntryDocumentInTx(tx, {
+            spaceId: payload.spaceId,
+            sourceId: rss.sourceId,
+            feedUrl: rss.feedUrl,
+            entry: {
+              entryKey: rss.entryKey,
+              title: rss.title,
+              url: rss.url ?? null,
+              author: rss.author ?? null,
+              publishedAt: rss.publishedAt ?? null,
+              markdownBody: rss.markdownBody,
+              wordCount: rss.wordCount,
+              needsFullFetch: rss.needsFullFetch,
+            },
+            activeProjectId,
+            precomputedChunks,
+          });
+          const ok = await finishCaptureComplete(tx, {
+            spaceId: payload.spaceId,
+            eventId: payload.captureEventId,
+            claimToken: payload.claimToken,
+            resultDocumentId: materialized.documentId,
+            resultSummary: {
+              sourceId: rss.sourceId,
+              status: materialized.kind,
+              shouldQueueCache: materialized.shouldQueueCache,
+            },
+            resolvedToInbox,
+          });
+          if (!ok) {
+            throw new CaptureFencedOutError();
+          }
+          return materialized;
+        },
+      );
+
+      if (replayed.shouldQueueCache && replayed.documentId !== null) {
+        if (deps.jobTransport !== undefined) {
+          await dispatchJobResult(deps.jobTransport, "document.cache_url", {
+            spaceId: payload.spaceId,
+            documentId: replayed.documentId,
+          });
+        } else {
+          await executeCacheDocumentUrl(
+            { spaceId: payload.spaceId, documentId: replayed.documentId },
+            deps,
+          );
+        }
+      }
+
+      return {
+        outcome: "completed",
+        captureEventId: payload.captureEventId,
+        resultDocumentId: replayed.documentId,
+      };
+    }
+
     const payloadUploadId =
       typeof loaded.payload.uploadId === "string" &&
       loaded.payload.uploadId.trim().length > 0
@@ -1837,6 +1963,73 @@ export async function executeCaptureReplay(
         );
       }
       loadedUpload = uploadRow;
+    }
+
+    if (provider === "opml") {
+      const opmlInput = OpmlCapturePayloadSchema.parse(loaded.payload);
+      const xmlText = loadedUpload?.contentText ?? opmlInput.opmlXml;
+      if (xmlText === undefined) {
+        throw new CaptureReplayRejectedError(
+          "missing_opml_payload",
+          "Missing OPML XML payload for replay",
+        );
+      }
+      if (Buffer.byteLength(xmlText, "utf8") > MAX_OPML_XML_BYTES) {
+        throw new CaptureReplayRejectedError(
+          "opml_payload_too_large",
+          "OPML payload must be 5 MB or smaller",
+        );
+      }
+      const parsedFeeds = parseOpmlDocument(xmlText);
+      const inserted = await withSpaceTransaction(
+        deps.spaceDb,
+        { userId: ownerId, role: "authenticated" },
+        async (tx) => {
+          const { activeProjectId, resolvedToInbox } =
+            await resolveReplayDestinationProject(
+              tx,
+              payload.spaceId,
+              loaded.destinationProjectId ?? opmlInput.defaultProjectId ?? null,
+              loaded.fallbackToInbox,
+              loaded.resolvedToInbox,
+            );
+          const result = await insertOpmlFeedSourcesInTx(tx, {
+            spaceId: payload.spaceId,
+            feeds: parsedFeeds,
+            defaultProjectId: activeProjectId,
+          });
+          const ok = await finishCaptureComplete(tx, {
+            spaceId: payload.spaceId,
+            eventId: payload.captureEventId,
+            claimToken: payload.claimToken,
+            resultSummary: {
+              feedsParsed: result.feedsParsed,
+              feedsSubscribed: result.feedsSubscribed,
+              feedsExisting: result.feedsExisting,
+              feedsSkippedCap: result.feedsSkippedCap,
+            },
+            resolvedToInbox,
+          });
+          if (!ok) {
+            throw new CaptureFencedOutError();
+          }
+          return result;
+        },
+      );
+
+      if (deps.jobTransport !== undefined) {
+        for (const sourceId of inserted.createdSourceIds) {
+          await dispatchJobResult(deps.jobTransport, "feeds.poll_source", {
+            spaceId: payload.spaceId,
+            sourceId,
+          });
+        }
+      }
+
+      return {
+        outcome: "completed",
+        captureEventId: payload.captureEventId,
+      };
     }
 
     const batch = await parseImportBatchFromCapture(
@@ -1937,9 +2130,15 @@ export const replayCaptureTask = schemaTask({
     if (databaseUrl === undefined || databaseUrl.trim().length === 0) {
       throw new Error("DATABASE_URL is required for capture.replay task");
     }
+    const transportSelection = selectTransport(process.env);
     const spaceDb = bootSpaceDb({ connectionString: databaseUrl, max: 2 });
     try {
-      return await executeCaptureReplay(payload, { spaceDb });
+      return await executeCaptureReplay(payload, {
+        spaceDb,
+        ...(transportSelection.ok
+          ? { jobTransport: transportSelection.transport }
+          : {}),
+      });
     } finally {
       await spaceDb.close();
     }

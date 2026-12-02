@@ -40,6 +40,7 @@ import {
   type ExportTag,
   filterExportManifestForProject,
   type KnowledgeEntityType,
+  MAX_FEEDS_PER_SPACE,
   type RecallMode,
   renderExportBundle,
   type ReviewRating,
@@ -308,6 +309,7 @@ export async function createSpaceExport(
       kind: row.kind,
       name: row.name,
       externalId: row.externalId,
+      cursor: row.cursor,
       lastSyncedAt: row.lastSyncedAt?.toISOString() ?? null,
       createdAt: row.createdAt.toISOString(),
       updatedAt: row.updatedAt.toISOString(),
@@ -595,6 +597,12 @@ async function upsertSources(
   items: readonly ExportSource[],
 ): Promise<number> {
   if (items.length === 0) return 0;
+  const hasRssSources = items.some((item) => item.kind === "rss");
+  if (hasRssSources) {
+    await tx.execute(
+      sql`select pg_advisory_xact_lock(hashtextextended(${`feeds:${spaceId}`}, 0))`,
+    );
+  }
   const existingRows = await tx
     .select({ id: sources.id })
     .from(sources)
@@ -613,6 +621,7 @@ async function upsertSources(
       kind: item.kind,
       name: item.name,
       externalId: item.externalId,
+      ...(item.cursor !== undefined ? { cursor: item.cursor } : {}),
       lastSyncedAt:
         item.lastSyncedAt !== null ? new Date(item.lastSyncedAt) : null,
       deletedAt: null,
@@ -630,6 +639,24 @@ async function upsertSources(
         createdAt: new Date(item.createdAt),
         updatedAt: new Date(item.updatedAt),
       });
+    }
+  }
+  if (hasRssSources) {
+    const activeRssRows = await tx
+      .select({ count: sql<number>`count(*)::int` })
+      .from(sources)
+      .where(
+        and(
+          eq(sources.spaceId, spaceId),
+          eq(sources.kind, "rss"),
+          isNull(sources.deletedAt),
+        ),
+      );
+    if ((activeRssRows[0]?.count ?? 0) > MAX_FEEDS_PER_SPACE) {
+      throw new RestoreAbortError(
+        "conflict",
+        `Feed limit of ${String(MAX_FEEDS_PER_SPACE)} active subscriptions per Space reached`,
+      );
     }
   }
   return items.length;

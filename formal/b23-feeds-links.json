@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "specs": ["formal/b23-feeds-contract.md"],
+  "tests": [
+    "packages/connectors/src/feeds.test.ts",
+    "apps/app/src/test/feeds-panel.test.tsx",
+    "tooling/e2e/pilot-m7/feeds.test.ts"
+  ],
+  "links": [
+    {
+      "criterion": "B23-SQL-1",
+      "controls": ["b23-sql-constraints"]
+    },
+    {
+      "criterion": "B23-PARSE-1",
+      "controls": ["b23-parse-ssrf"]
+    },
+    {
+      "criterion": "B23-POLL-1",
+      "controls": ["b23-poll-lifecycle"]
+    },
+    {
+      "criterion": "B23-UI-1",
+      "controls": ["b23-portal-feeds-ui"]
+    }
+  ],
+  "exemptions": []
+}

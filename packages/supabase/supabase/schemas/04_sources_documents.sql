@@ -14,7 +14,7 @@ create table public.sources (
   constraint sources_pkey primary key (id),
   constraint sources_space_id_fkey foreign key (space_id) references public.spaces (id) on delete cascade,
   constraint sources_kind_check check (
-    kind in ('kindle_cloud', 'kindle_usb', 'readwise_import', 'web_clip', 'apple_books', 'kobo', 'newsletter', 'manual')
+    kind in ('kindle_cloud', 'kindle_usb', 'readwise_import', 'web_clip', 'apple_books', 'kobo', 'newsletter', 'manual', 'rss')
   )
 );
 
@@ -25,7 +25,7 @@ create unique index sources_space_kind_ext_uidx
   where external_id is not null and deleted_at is null;
 create unique index sources_space_kind_name_uidx
   on public.sources (space_id, kind, name)
-  where deleted_at is null;
+  where external_id is null and deleted_at is null;
 
 alter table public.sources enable row level security;
 alter table public.sources force row level security;

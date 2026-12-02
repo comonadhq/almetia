@@ -24,6 +24,12 @@ import {
   type ExportManifestV1,
   type ExportRestoreSummary,
   ExportRestoreSummarySchema,
+  type FeedImportOpmlResult,
+  FeedImportOpmlResultSchema,
+  type FeedPollOutcome,
+  FeedPollOutcomeSchema,
+  type FeedSubscriptionSummary,
+  FeedSubscriptionSummarySchema,
   type GhostreaderResponse,
   GhostreaderResponseSchema,
   type HighlightAnchor,
@@ -2318,5 +2324,131 @@ export function updateSpaceSettings(
   return runTrpc(
     () => client.trpc.space.updateSettings.mutate(input),
     SpaceSettingsResponseSchema,
+  );
+}
+
+const FeedListResponseSchema = z.object({
+  feeds: z.array(FeedSubscriptionSummarySchema),
+});
+
+const FeedSubscribeResponseSchema = z.object({
+  feed: FeedSubscriptionSummarySchema,
+  created: z.boolean(),
+  poll: FeedPollOutcomeSchema,
+});
+
+const FeedUpdateResponseSchema = z.object({
+  feed: FeedSubscriptionSummarySchema,
+});
+
+const FeedUnsubscribeResponseSchema = z.object({
+  id: z.uuid(),
+  deleted: z.literal(true),
+});
+
+const FeedPollResponseSchema = z.object({
+  poll: FeedPollOutcomeSchema,
+});
+
+export function fetchFeeds(
+  client: AlmetiaApiClient,
+  input: { readonly limit?: number } = {},
+): Promise<{ readonly feeds: readonly FeedSubscriptionSummary[] }> {
+  return runTrpc(
+    () => client.trpc.feeds.list.query({ limit: input.limit ?? 100 }),
+    FeedListResponseSchema,
+  );
+}
+
+export function subscribeFeed(
+  client: AlmetiaApiClient,
+  input: {
+    readonly url: string;
+    readonly name?: string;
+    readonly defaultProjectId?: string | null;
+    readonly backfillLimit?: number;
+  },
+): Promise<{
+  readonly feed: FeedSubscriptionSummary;
+  readonly created: boolean;
+  readonly poll: FeedPollOutcome;
+}> {
+  return runTrpc(
+    () =>
+      client.trpc.feeds.subscribe.mutate({
+        url: input.url,
+        ...(input.name !== undefined ? { name: input.name } : {}),
+        ...(input.defaultProjectId !== undefined
+          ? { defaultProjectId: input.defaultProjectId }
+          : {}),
+        backfillLimit: input.backfillLimit ?? 10,
+      }),
+    FeedSubscribeResponseSchema,
+  );
+}
+
+export function updateFeedSubscription(
+  client: AlmetiaApiClient,
+  input: {
+    readonly id: string;
+    readonly name?: string;
+    readonly defaultProjectId?: string | null;
+  },
+): Promise<{ readonly feed: FeedSubscriptionSummary }> {
+  return runTrpc(
+    () =>
+      client.trpc.feeds.update.mutate({
+        id: input.id,
+        ...(input.name !== undefined ? { name: input.name } : {}),
+        ...(input.defaultProjectId !== undefined
+          ? { defaultProjectId: input.defaultProjectId }
+          : {}),
+      }),
+    FeedUpdateResponseSchema,
+  );
+}
+
+export function unsubscribeFeedSubscription(
+  client: AlmetiaApiClient,
+  id: string,
+): Promise<{ readonly id: string; readonly deleted: true }> {
+  return runTrpc(
+    () => client.trpc.feeds.unsubscribe.mutate({ id }),
+    FeedUnsubscribeResponseSchema,
+  );
+}
+
+export function pollFeedSubscription(
+  client: AlmetiaApiClient,
+  id: string,
+): Promise<{ readonly poll: FeedPollOutcome }> {
+  return runTrpc(
+    () => client.trpc.feeds.poll.mutate({ id }),
+    FeedPollResponseSchema,
+  );
+}
+
+export function importOpmlFeeds(
+  client: AlmetiaApiClient,
+  input: {
+    readonly uploadId?: string;
+    readonly opmlXml?: string;
+    readonly defaultProjectId?: string | null;
+    readonly idempotencyKey?: string;
+  },
+): Promise<FeedImportOpmlResult> {
+  return runTrpc(
+    () =>
+      client.trpc.feeds.importOpml.mutate({
+        ...(input.uploadId !== undefined ? { uploadId: input.uploadId } : {}),
+        ...(input.opmlXml !== undefined ? { opmlXml: input.opmlXml } : {}),
+        ...(input.defaultProjectId !== undefined
+          ? { defaultProjectId: input.defaultProjectId }
+          : {}),
+        ...(input.idempotencyKey !== undefined
+          ? { idempotencyKey: input.idempotencyKey }
+          : {}),
+      }),
+    FeedImportOpmlResultSchema,
   );
 }
