@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "specs": ["formal/b22-recipes-m6-contract.md"],
+  "tests": [
+    "apps/api/src/mcp/prompts.test.ts",
+    "tooling/e2e/pilot-m6/index.test.ts"
+  ],
+  "links": [
+    {
+      "criterion": "B22-PROMPTS-1",
+      "controls": ["b22-prompt-scope-gate", "b22-mcp-prompt-transport"]
+    },
+    {
+      "criterion": "B22-DOCS-1",
+      "controls": ["b22-docs-recipes"]
+    },
+    {
+      "criterion": "B22-M6-E2E-1",
+      "controls": ["b22-game-podcast-fsrs", "b22-pilot-m6-e2e"]
+    }
+  ],
+  "exemptions": []
+}

@@ -1,9 +1,23 @@
 import type { SpaceDb } from "@almetia/db";
 import type { JobTransport } from "@almetia/jobs";
 import { currentRequestContext, logError } from "@almetia/logger";
+import {
+  type ApiScope,
+  McpPromptNameSchema,
+  SpacedRetrievalGameArgsSchema,
+  SpacedRetrievalGameArgsShape,
+  StudyPodcastBriefArgsSchema,
+  StudyPodcastBriefArgsShape,
+} from "@almetia/schemas";
 import { StreamableHTTPTransport } from "@hono/mcp";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
+import {
+  ErrorCode,
+  GetPromptRequestSchema,
+  type GetPromptResult,
+  ListPromptsRequestSchema,
+  McpError,
+} from "@modelcontextprotocol/sdk/types.js";
 import { TRPCError } from "@trpc/server";
 import { Hono } from "hono";
 import { z } from "zod";
@@ -15,12 +29,14 @@ import {
 import {
   type PrincipalResolver,
   principalSatisfiesDoorScope,
+  type SpacePrincipal,
 } from "../auth/jwks";
 import type { BillingDeps } from "../services/billing";
 import type { SpaceDeleteDeps } from "../services/export";
 import { agentGrantAllows } from "../services/grants";
 import { createCallerFactory, extractTargetConflict } from "../trpc/init";
 import type { AppRouter } from "../trpc/router";
+import { buildRecipePrompt, eligibleMcpRecipePrompts } from "./prompts";
 
 const StructuredRecordSchema = z.record(z.string(), z.unknown());
 
@@ -123,6 +139,97 @@ export async function invokeScopedMcpTool(
   }
 }
 
+export function effectiveMcpScopes(
+  principal: Pick<SpacePrincipal, "scopes" | "grantId" | "grantOperations">,
+): readonly ApiScope[] {
+  if (principal.grantId === undefined) {
+    return principal.scopes;
+  }
+  const granted = new Set(principal.grantOperations ?? []);
+  return principal.scopes.filter((scope) => granted.has(scope));
+}
+
+function throwInvalidPromptArgs(promptName: string, error: z.ZodError): never {
+  const issue = error.issues[0];
+  const path = issue?.path.join(".");
+  const detail =
+    issue !== undefined
+      ? path && path.length > 0
+        ? `${issue.message} at ${path}`
+        : issue.message
+      : "Invalid prompt arguments";
+  throw new McpError(
+    ErrorCode.InvalidParams,
+    `Invalid arguments for prompt ${promptName}: ${detail}`,
+  );
+}
+
+export function serveMcpPrompt(
+  promptName: string,
+  rawArguments: Record<string, string | undefined> | undefined,
+  scopes: readonly ApiScope[],
+): GetPromptResult {
+  const nameParsed = McpPromptNameSchema.safeParse(promptName);
+  if (!nameParsed.success) {
+    throw new McpError(
+      ErrorCode.InvalidParams,
+      `Prompt ${promptName} not found`,
+    );
+  }
+  const eligible = eligibleMcpRecipePrompts(scopes);
+  const spec = eligible.find((entry) => entry.name === nameParsed.data);
+  if (spec === undefined) {
+    throw new McpError(
+      ErrorCode.InvalidParams,
+      `Prompt ${promptName} not found`,
+    );
+  }
+  const input = rawArguments ?? {};
+  switch (spec.name) {
+    case "almetia_spaced_retrieval_game": {
+      const parsed = SpacedRetrievalGameArgsSchema.safeParse(input);
+      if (!parsed.success) {
+        throwInvalidPromptArgs(promptName, parsed.error);
+      }
+      if (
+        parsed.data.projectId !== undefined &&
+        !scopes.includes("projects:read")
+      ) {
+        throw new McpError(
+          ErrorCode.InvalidParams,
+          `Invalid arguments for prompt ${promptName}: Passing projectId requires the projects:read scope`,
+        );
+      }
+      const rendered = buildRecipePrompt(
+        { name: "almetia_spaced_retrieval_game", args: parsed.data },
+        scopes,
+      );
+      return {
+        description: rendered.description,
+        messages: [...rendered.messages],
+      };
+    }
+    case "almetia_study_podcast_brief": {
+      const parsed = StudyPodcastBriefArgsSchema.safeParse(input);
+      if (!parsed.success) {
+        throwInvalidPromptArgs(promptName, parsed.error);
+      }
+      const rendered = buildRecipePrompt(
+        { name: "almetia_study_podcast_brief", args: parsed.data },
+        scopes,
+      );
+      return {
+        description: rendered.description,
+        messages: [...rendered.messages],
+      };
+    }
+    default: {
+      const unreachable: never = spec.name;
+      return unreachable;
+    }
+  }
+}
+
 export function createMcpApp(
   router: AppRouter,
   spaceDb: SpaceDb,
@@ -163,8 +270,9 @@ export function createMcpApp(
     const server = new McpServer(
       { name: "almetia", version: "0.1.0" },
       {
+        capabilities: { prompts: {} },
         instructions:
-          "Almetia MCP server. Tools are scope-filtered for the active Space. Start with projects_list or documents_list.",
+          "Almetia MCP server. Tools and interactive recipe prompts are scope-filtered for the active Space or Agent Grant. Start with projects_list, review_daily, or documents_list.",
       },
     );
 
@@ -209,6 +317,69 @@ export function createMcpApp(
         (args) => invokeScopedMcpTool(caller, door, args, correlationId),
       );
     }
+
+    const promptScopes = effectiveMcpScopes(auth.principal);
+    const eligiblePrompts = eligibleMcpRecipePrompts(promptScopes);
+    for (const spec of eligiblePrompts) {
+      switch (spec.name) {
+        case "almetia_spaced_retrieval_game":
+          server.registerPrompt(
+            spec.name,
+            {
+              title: spec.title,
+              description: spec.description,
+              argsSchema: SpacedRetrievalGameArgsShape,
+            },
+            (args) => {
+              const rendered = buildRecipePrompt(
+                { name: "almetia_spaced_retrieval_game", args },
+                promptScopes,
+              );
+              return {
+                description: rendered.description,
+                messages: [...rendered.messages],
+              };
+            },
+          );
+          break;
+        case "almetia_study_podcast_brief":
+          server.registerPrompt(
+            spec.name,
+            {
+              title: spec.title,
+              description: spec.description,
+              argsSchema: StudyPodcastBriefArgsShape,
+            },
+            (args) => {
+              const rendered = buildRecipePrompt(
+                { name: "almetia_study_podcast_brief", args },
+                promptScopes,
+              );
+              return {
+                description: rendered.description,
+                messages: [...rendered.messages],
+              };
+            },
+          );
+          break;
+        default: {
+          const unreachable: never = spec.name;
+          throw new Error(`Unhandled MCP prompt: ${String(unreachable)}`);
+        }
+      }
+    }
+    if (eligiblePrompts.length === 0) {
+      server.server.setRequestHandler(ListPromptsRequestSchema, () => ({
+        prompts: [],
+      }));
+    }
+    server.server.setRequestHandler(GetPromptRequestSchema, (request) =>
+      serveMcpPrompt(
+        request.params.name,
+        request.params.arguments,
+        promptScopes,
+      ),
+    );
 
     const transport = new StreamableHTTPTransport({ enableJsonResponse: true });
     await server.connect(transport);

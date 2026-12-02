@@ -193,7 +193,23 @@
     "AGENTS.md": ["tooling/ci-affected.test.ts"],
     "docs/ci/baseline.{json,md}": ["tooling/ci-baseline.test.ts"],
     "packages/schemas/src/grants.ts": ["tooling/e2e/pilot-m6/grants.test.ts"],
+    "packages/schemas/src/mcp-prompts.ts": [
+      "packages/schemas/src/mcp-prompts.test.ts",
+      "apps/api/src/mcp/prompts.test.ts",
+      "tooling/e2e/pilot-m6/index.test.ts"
+    ],
     "apps/api/src/services/grants.ts": ["tooling/e2e/pilot-m6/grants.test.ts"],
+    "apps/api/src/mcp/prompts.ts": [
+      "apps/api/src/mcp/prompts.test.ts",
+      "tooling/e2e/pilot-m6/index.test.ts"
+    ],
+    "apps/api/src/mcp/server.ts": [
+      "apps/api/src/mcp/prompts.test.ts",
+      "tooling/e2e/pilot-m6/index.test.ts"
+    ],
+    "apps/docs/content/docs/{agent-recipes.mdx,api-and-mcp.mdx,meta.json}": [
+      "tooling/e2e/pilot-m6/index.test.ts"
+    ],
     "docs/plans/almetia-pilot/**": ["tooling/m6-plan.test.ts"],
     "docs/adr/**": ["tooling/m6-plan.test.ts"]
   }

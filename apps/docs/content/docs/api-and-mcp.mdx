@@ -86,6 +86,15 @@ For clients that do not support MCP OAuth yet:
 - **Graceful `source:read` redaction**: Without `source:read`, `documents.get` returns Document metadata with `snapshot: null` and `sourceTextRedacted: true`, and `brain.relatedHighlights` builds its query from the Document title and visible Highlights instead of failing. Adding `source:read` exposes the Snapshot and Document source chunks.
 - **Two-step agent capture**: Grants with `capture:write` can call `documents_save_url`, `highlights_create_standalone`, and `notes_create` with a granted `projectId` (without needing `projects:write`). Each call inserts a `capture_events` row under `almetia_agent` with `fallback_to_inbox = false`, and the background worker creates the target row, attaches it to the granted Project, and indexes its search chunks. Missing or ungranted `projectId` values fail with `403`.
 
+## Interactive MCP recipes and observed agent reviews
+
+Almetia publishes two scope-filtered MCP prompts on `https://api.almetia.com/mcp`:
+
+- **`almetia_spaced_retrieval_game`**: Guides an interactive cited quiz over due Recall Cards. Agent `recall` submissions require observed `evidence`; `confidence: "clear"` folds FSRS immediately, while `confidence: "unclear"` holds the grade in **Pending Agent Grades** on `/recall` for owner confirmation without moving FSRS.
+- **`almetia_study_podcast_brief`**: Builds a cited spoken study brief from granted Projects and logs `mode: "exposure"` (`surface: "agent"`) only when `recall:write` is granted, leaving FSRS scheduling untouched.
+
+See [Agent Recipes](/agent-recipes) for required scopes, arguments, and setup checklists for Claude Desktop, Cursor, Windsurf, and Codex CLI.
+
 ## Audit history and revocation
 
 Every write and allowed or denied door call made through an Agent Grant is recorded in **Settings → Agent Grants → Audit history** for 90 days.
