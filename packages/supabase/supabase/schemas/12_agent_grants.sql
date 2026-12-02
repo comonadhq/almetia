@@ -591,3 +591,60 @@ create trigger highlights_reindex_agent_edit
   after update of note on public.highlights
   for each row when (current_setting('role', true) = 'almetia_agent')
   execute function private.reindex_agent_edit();
+
+create or replace function private.set_agent_chunk_embedding(
+  target_kind text,
+  target_id uuid,
+  next_embedding extensions.vector(1536)
+)
+returns void
+language plpgsql
+volatile
+security definer
+set search_path = ''
+as $$
+begin
+  if current_setting('role', true) <> 'almetia_agent' then
+    raise exception 'almetia_agent role required' using errcode = '42501';
+  end if;
+  if target_kind = 'note' then
+    if not exists (
+      select 1
+      from public.notes n
+      where n.id = target_id
+        and n.deleted_at is null
+        and n.space_id in (select private.space_ids_for_user())
+        and n.id in (select private.grant_note_ids('brain:write'))
+        and private.space_is_entitled(n.space_id)
+    ) then
+      raise exception 'note write denied' using errcode = '42501';
+    end if;
+    update public.chunks
+    set embedding = next_embedding
+    where space_id in (select private.space_ids_for_user())
+      and note_id = target_id
+      and deleted_at is null;
+  elsif target_kind = 'highlight' then
+    if not exists (
+      select 1
+      from public.highlights h
+      where h.id = target_id
+        and h.deleted_at is null
+        and h.space_id in (select private.space_ids_for_user())
+        and h.id in (select private.grant_highlight_ids('highlights:write'))
+        and private.space_is_entitled(h.space_id)
+    ) then
+      raise exception 'highlight write denied' using errcode = '42501';
+    end if;
+    update public.chunks
+    set embedding = next_embedding
+    where space_id in (select private.space_ids_for_user())
+      and highlight_id = target_id
+      and deleted_at is null;
+  else
+    raise exception 'unsupported target_kind: %', target_kind using errcode = '22023';
+  end if;
+end;
+$$;
+revoke all on function private.set_agent_chunk_embedding(text, uuid, extensions.vector) from public, anon, authenticated;
+grant execute on function private.set_agent_chunk_embedding(text, uuid, extensions.vector) to almetia_agent;

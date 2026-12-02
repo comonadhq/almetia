@@ -624,6 +624,108 @@ describe("B19 Agent Grant lifecycle", () => {
     }
   });
 
+  test("regenerates Note and Highlight chunk embeddings after agent content edits", async () => {
+    const embedTokenId = randomUUID();
+    const embedPat = `alm_pat_${randomUUID()}`;
+    await db.client`insert into private.api_tokens (id, space_id, name, token_hash, scopes)
+      values (${embedTokenId}, ${space}, 'Embed Write PAT', ${hash(embedPat)}, array['brain:read', 'brain:write', 'highlights:read', 'highlights:write'])`;
+    const created = await rest("/grants", ownerJwt, {
+      label: "Agent edit embeddings",
+      projectIds: [ids.projectA],
+      operations: ["brain:write", "highlights:write"],
+      credential: { kind: "pat", apiTokenId: embedTokenId },
+      expiresAt: liveExpiry(),
+    });
+    expect(created.status).toBe(200);
+
+    try {
+      const patchNote = await rest(
+        "/notes",
+        embedPat,
+        {
+          id: ids.noteA,
+          title: "Atlatl Note A",
+          bodyMarkdown: "Agent refreshed evergreen body",
+        },
+        "PATCH",
+      );
+      expect(patchNote.status).toBe(200);
+
+      const patchHighlight = await rest(
+        "/highlights",
+        embedPat,
+        {
+          id: ids.highlightA,
+          note: "Agent refreshed highlight annotation",
+        },
+        "PATCH",
+      );
+      expect(patchHighlight.status).toBe(200);
+
+      const rows = await db.client<
+        {
+          note_id: string | null;
+          highlight_id: string | null;
+          content: string;
+          has_embedding: boolean;
+        }[]
+      >`
+        select note_id, highlight_id, content, (embedding is not null) as has_embedding
+        from public.chunks
+        where space_id = ${space}
+          and deleted_at is null
+          and (note_id = ${ids.noteA} or highlight_id = ${ids.highlightA})
+      `;
+      const noteChunk = rows.find((row) => row.note_id === ids.noteA);
+      const highlightChunk = rows.find(
+        (row) => row.highlight_id === ids.highlightA,
+      );
+      expect(noteChunk).toMatchObject({
+        content: "Atlatl Note A\n\nAgent refreshed evergreen body",
+        has_embedding: true,
+      });
+      expect(highlightChunk).toMatchObject({
+        content:
+          "Atlatl shared passage\n\nNote: Agent refreshed highlight annotation",
+        has_embedding: true,
+      });
+
+      const vectorOnlySearch = z
+        .object({
+          hits: z.array(
+            z.object({
+              noteId: z.string().nullable(),
+              highlightId: z.string().nullable(),
+              sources: z.array(z.string()),
+            }),
+          ),
+        })
+        .parse(
+          await (
+            await rest(
+              "/brain/search?query=zzzzzznonmatchinglexicaltoken&scope=all",
+              ownerJwt,
+            )
+          ).json(),
+        );
+      expect(
+        vectorOnlySearch.hits.some(
+          (hit) => hit.noteId === ids.noteA && hit.sources.includes("vector"),
+        ),
+      ).toBe(true);
+      expect(
+        vectorOnlySearch.hits.some(
+          (hit) =>
+            hit.highlightId === ids.highlightA &&
+            hit.sources.includes("vector"),
+        ),
+      ).toBe(true);
+    } finally {
+      await db.client`delete from public.agent_grants where api_token_id = ${embedTokenId}`;
+      await db.client`delete from private.api_tokens where id = ${embedTokenId}`;
+    }
+  });
+
   test("mounts Settings and OAuth consent over tRPC using the shared controls [criterion:B19-UI-1] [control:b19-portal-grants]", async () => {
     const result = Bun.spawnSync(
       [

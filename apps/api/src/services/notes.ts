@@ -34,6 +34,7 @@ import {
   isNull,
   ne,
   or,
+  sql,
   TransactionRollbackError,
 } from "drizzle-orm";
 
@@ -971,6 +972,18 @@ export async function updateAgentNote(
     .returning();
   if (updated === undefined)
     return { kind: "not_found", message: "Note not found" };
+  if (
+    updated.title !== existing.title ||
+    updated.bodyMarkdown !== existing.bodyMarkdown
+  ) {
+    const embedding = await embedNoteChunk(updated.title, updated.bodyMarkdown);
+    if (embedding.length === 1536) {
+      const vectorLiteral = `[${embedding.join(",")}]`;
+      await tx.execute(
+        sql`select private.set_agent_chunk_embedding('note', ${updated.id}::uuid, ${vectorLiteral}::extensions.vector(1536))`,
+      );
+    }
+  }
   const detail = await getNoteById(tx, spaceId, input.id);
   if (detail.kind !== "ok") return detail;
   const links = detail.value.outgoingLinks.flatMap(

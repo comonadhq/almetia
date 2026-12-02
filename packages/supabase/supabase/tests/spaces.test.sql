@@ -1,6 +1,6 @@
 begin;
 
-select plan(228);
+select plan(230);
 
 -- [control:pgtap-space-isolation] [criterion:RLS-1]
 -- 1. All 21 public tables enforce FORCE ROW LEVEL SECURITY.
@@ -2148,6 +2148,14 @@ select throws_ok(
 select lives_ok(
   $$update public.highlights set note = 'Audited note' where id = (select shared_highlight from _b19)$$,
   'an agent can update an allowed Highlight column'
+);
+select lives_ok(
+  $$select private.set_agent_chunk_embedding('highlight', (select shared_highlight from _b19), ('[' || array_to_string(array_fill(0.01::real, array[1536]), ',') || ']')::extensions.vector(1536))$$,
+  'an agent can refresh the embedding for a granted Highlight chunk'
+);
+select throws_ok(
+  $$select private.set_agent_chunk_embedding('note', (select private_note from _b19), ('[' || array_to_string(array_fill(0.01::real, array[1536]), ',') || ']')::extensions.vector(1536))$$,
+  '42501', null, 'an agent cannot write an embedding for an ungranted Note'
 );
 select throws_ok(
   $$insert into public.capture_events (space_id, grant_id, provider, idempotency_key, payload_digest, payload, destination_project_id, fallback_to_inbox)

@@ -805,20 +805,40 @@ export async function updateAgentHighlight(
         "Agent Grants can change a Highlight's note, color, and favorite status",
     };
   }
+  const target = and(
+    eq(highlights.spaceId, spaceId),
+    eq(highlights.id, id),
+    isNull(highlights.deletedAt),
+  );
+  const [existing] = await tx
+    .select({ note: highlights.note })
+    .from(highlights)
+    .where(target)
+    .for("update");
+  if (existing === undefined) {
+    return { kind: "not_found", message: "Highlight not found" };
+  }
   const [updated] = await tx
     .update(highlights)
     .set({ note, color, isFavorite })
-    .where(
-      and(
-        eq(highlights.spaceId, spaceId),
-        eq(highlights.id, id),
-        isNull(highlights.deletedAt),
-      ),
-    )
+    .where(target)
     .returning();
-  return updated === undefined
-    ? { kind: "not_found", message: "Highlight not found" }
-    : { kind: "ok", value: { highlight: serializeHighlightRow(updated) } };
+  if (updated === undefined) {
+    return { kind: "not_found", message: "Highlight not found" };
+  }
+  if (updated.note !== existing.note) {
+    const chunkContent = updated.note
+      ? `${updated.text}\n\nNote: ${updated.note}`
+      : updated.text;
+    const embedding = await embedQueryText(chunkContent);
+    if (embedding.length === 1536) {
+      const vectorLiteral = `[${embedding.join(",")}]`;
+      await tx.execute(
+        sql`select private.set_agent_chunk_embedding('highlight', ${updated.id}::uuid, ${vectorLiteral}::extensions.vector(1536))`,
+      );
+    }
+  }
+  return { kind: "ok", value: { highlight: serializeHighlightRow(updated) } };
 }
 
 export async function updateHighlightById(
