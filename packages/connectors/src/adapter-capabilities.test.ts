@@ -693,4 +693,30 @@ By 夏目漱石
     });
     expect(jpBatch.documents[0]?.author).toBe("夏目漱石");
   });
+
+  test("decodes DOCX XML entities in a single pass without double-decoding literal entity notation", () => {
+    const xml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:pPr><w:pStyle w:val="Title"/></w:pPr><w:r><w:t>Notes from &quot;HTML &amp; XML&quot;</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Ada &amp;amp; Co.</w:t></w:r></w:p>
+    <w:tbl><w:tr>
+      <w:tc><w:p><w:r><w:t>Use &amp;lt; and &amp;#65; for literal entities, and &lt;tag&gt; &amp; &#x41; for decoded text.</w:t></w:r></w:p></w:tc>
+      <w:tc><w:p><w:r><w:t>9</w:t></w:r></w:p></w:tc>
+    </w:tr></w:tbl>
+  </w:body>
+</w:document>`;
+    const docxBase64 = buildStoredZip([
+      { name: "word/document.xml", data: Buffer.from(xml, "utf8") },
+    ]).toString("base64");
+    const batch = parseGooglePlayBooksExport({
+      format: "docx",
+      contentBase64: docxBase64,
+    });
+    expect(batch.documents[0]?.title).toBe("HTML & XML");
+    expect(batch.documents[0]?.author).toBe("Ada &amp; Co.");
+    expect(batch.documents[0]?.highlights[0]?.text).toBe(
+      "Use &lt; and &#65; for literal entities, and <tag> & A for decoded text.",
+    );
+  });
 });
