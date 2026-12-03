@@ -17,6 +17,7 @@ import { createInMemoryJobTransport, type JobTransport } from "@almetia/jobs";
 import { and, eq } from "drizzle-orm";
 import {
   DigestDeliveryRetryableError,
+  type DigestRecoveryScheduleInput,
   executeDailyDigest,
   executeScheduledDigests,
   runDailyDigestTaskAttempt,
@@ -180,6 +181,7 @@ describe("B27 recall.daily_digest task and hourly schedule [criterion:B27-DELIVE
         exposureEventsRecorded: 0,
         reason: "Resend returned HTTP 503",
         retryable: true,
+        reclaimAfterIso: null,
       },
       {
         channel: "telegram",
@@ -188,6 +190,7 @@ describe("B27 recall.daily_digest task and hourly schedule [criterion:B27-DELIVE
         exposureEventsRecorded: 1,
         reason: null,
         retryable: false,
+        reclaimAfterIso: null,
       },
     ]);
     expect(sentEmails).toHaveLength(0);
@@ -218,6 +221,7 @@ describe("B27 recall.daily_digest task and hourly schedule [criterion:B27-DELIVE
         exposureEventsRecorded: 1,
         reason: null,
         retryable: false,
+        reclaimAfterIso: null,
       },
       {
         channel: "telegram",
@@ -226,6 +230,7 @@ describe("B27 recall.daily_digest task and hourly schedule [criterion:B27-DELIVE
         exposureEventsRecorded: 0,
         reason: "already_sent",
         retryable: false,
+        reclaimAfterIso: null,
       },
     ]);
     expect(sentEmails).toHaveLength(1);
@@ -390,6 +395,7 @@ describe("B27 recall.daily_digest task and hourly schedule [criterion:B27-DELIVE
         exposureEventsRecorded: 0,
         reason: "missing_email",
         retryable: false,
+        reclaimAfterIso: null,
       },
     ]);
 
@@ -473,6 +479,7 @@ describe("B27 recall.daily_digest task and hourly schedule [criterion:B27-DELIVE
           exposureEventsRecorded: 0,
           reason: "Resend returned HTTP 503",
           retryable: true,
+          reclaimAfterIso: null,
         },
         {
           channel: "telegram",
@@ -481,6 +488,7 @@ describe("B27 recall.daily_digest task and hourly schedule [criterion:B27-DELIVE
           exposureEventsRecorded: 1,
           reason: null,
           retryable: false,
+          reclaimAfterIso: null,
         },
       ]);
     }
@@ -510,6 +518,7 @@ describe("B27 recall.daily_digest task and hourly schedule [criterion:B27-DELIVE
         exposureEventsRecorded: 1,
         reason: null,
         retryable: false,
+        reclaimAfterIso: null,
       },
       {
         channel: "telegram",
@@ -518,6 +527,7 @@ describe("B27 recall.daily_digest task and hourly schedule [criterion:B27-DELIVE
         exposureEventsRecorded: 0,
         reason: "already_sent",
         retryable: false,
+        reclaimAfterIso: null,
       },
     ]);
     expect(sentEmails).toHaveLength(1);
@@ -544,6 +554,7 @@ describe("B27 recall.daily_digest task and hourly schedule [criterion:B27-DELIVE
         exposureEventsRecorded: 0,
         reason: "Resend returned HTTP 403",
         retryable: false,
+        reclaimAfterIso: null,
       },
       {
         channel: "telegram",
@@ -552,6 +563,7 @@ describe("B27 recall.daily_digest task and hourly schedule [criterion:B27-DELIVE
         exposureEventsRecorded: 0,
         reason: "telegram_not_configured",
         retryable: false,
+        reclaimAfterIso: null,
       },
     ]);
   });
@@ -761,5 +773,105 @@ describe("B27 recall.daily_digest task and hourly schedule [criterion:B27-DELIVE
     expect(retriedNoEmail?.idempotencyKey).toBe(
       attempt1Dispatched.get(noEmailSpaceId),
     );
+  });
+
+  test("schedules delayed recovery for in_flight slots and sweeps stale sending rows from the hourly scheduler", async () => {
+    const abandonedDate = "2026-12-07";
+    const abandonedAt = new Date("2026-12-07T13:05:00.000Z");
+
+    await spaceDb.db.insert(digestDeliveries).values({
+      spaceId: mainSpaceId,
+      digestDate: abandonedDate,
+      channel: "email",
+      status: "sending",
+      itemCount: 1,
+      createdAt: abandonedAt,
+      updatedAt: abandonedAt,
+    });
+
+    const scheduledRecoveries: DigestRecoveryScheduleInput[] = [];
+    const sentEmails: TaskSendDigestEmailInput[] = [];
+    const sentTelegrams: TaskSendDigestTelegramInput[] = [];
+
+    const immediateRetry = await runDailyDigestTaskAttempt(
+      { spaceId: mainSpaceId },
+      {
+        spaceDb,
+        nowMs: () => Date.parse("2026-12-07T13:05:05.000Z"),
+        scheduleRecovery: async (input) => {
+          scheduledRecoveries.push(input);
+        },
+        sendEmail: async (input) => {
+          sentEmails.push(input);
+          return { messageId: "re_abandoned_1" };
+        },
+        sendTelegram: async (input) => {
+          sentTelegrams.push(input);
+          return { messageId: "tg_abandoned_1" };
+        },
+      },
+    );
+
+    const emailInFlight = immediateRetry.channels.find(
+      (ch) => ch.channel === "email",
+    );
+    const tgSent = immediateRetry.channels.find(
+      (ch) => ch.channel === "telegram",
+    );
+    expect(emailInFlight?.status).toBe("skipped");
+    expect(emailInFlight?.reason).toBe("in_flight");
+    expect(emailInFlight?.reclaimAfterIso).not.toBeNull();
+    expect(tgSent?.status).toBe("sent");
+    expect(sentEmails).toHaveLength(0);
+    expect(sentTelegrams).toHaveLength(1);
+    expect(scheduledRecoveries).toHaveLength(1);
+    const recovery = scheduledRecoveries[0];
+    expect(recovery?.spaceId).toBe(mainSpaceId);
+    expect(recovery?.digestDate).toBe(abandonedDate);
+    expect(recovery?.delayUntil.getTime()).toBeGreaterThan(
+      abandonedAt.getTime() + 15 * 60 * 1000,
+    );
+
+    const offHourTransport = createInMemoryJobTransport();
+    const hourlyReclaimScan = await executeScheduledDigests({
+      spaceDb,
+      jobTransport: offHourTransport,
+      spaceId: mainSpaceId,
+      nowMs: () => Date.parse("2026-12-07T14:00:00.000Z"),
+    });
+    expect(hourlyReclaimScan.dispatchedJobs).toBe(1);
+    expect(hourlyReclaimScan.skippedNotDue).toBe(0);
+    expect(offHourTransport.runs[0]?.payload).toEqual({
+      spaceId: mainSpaceId,
+    });
+
+    const delayedRun = await runDailyDigestTaskAttempt(
+      { spaceId: mainSpaceId },
+      {
+        spaceDb,
+        nowMs: () => recovery?.delayUntil.getTime() ?? Date.now(),
+        scheduleRecovery: async (input) => {
+          scheduledRecoveries.push(input);
+        },
+        sendEmail: async (input) => {
+          sentEmails.push(input);
+          return { messageId: "re_abandoned_recovered" };
+        },
+        sendTelegram: async (input) => {
+          sentTelegrams.push(input);
+          return { messageId: "tg_should_not_resend" };
+        },
+      },
+    );
+
+    expect(
+      delayedRun.channels.find((ch) => ch.channel === "email")?.status,
+    ).toBe("sent");
+    expect(
+      delayedRun.channels.find((ch) => ch.channel === "telegram")?.reason,
+    ).toBe("already_sent");
+    expect(sentEmails).toHaveLength(1);
+    expect(sentTelegrams).toHaveLength(1);
+    expect(scheduledRecoveries).toHaveLength(1);
   });
 });
