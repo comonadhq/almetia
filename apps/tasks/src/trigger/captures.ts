@@ -2094,13 +2094,11 @@ export async function executeCaptureReplay(
             ...(email.bcc ?? []),
             ...(email.received_for ?? []),
           ];
-          const matchesSpaceInbox = emailRecipients
-            .flatMap((entry) => entry.split(","))
-            .some((recipient) => {
-              const slug = extractInboxSlugFromRecipients(recipient);
-              return slug !== null && inboxSlugs.has(slug);
-            });
-          if (!matchesSpaceInbox) {
+          const matchedSlug = extractInboxSlugFromRecipients(
+            emailRecipients,
+            inboxSlugs,
+          );
+          if (matchedSlug === null) {
             throw new CaptureReplayRejectedError(
               "email_recipient_mismatch",
               "Fetched Resend email does not belong to this Space",
@@ -2212,7 +2210,9 @@ export async function executeCaptureReplay(
         }
       }
 
-      const parsedNewsletter = parseInboundNewsletter(newsletter);
+      const parsedNewsletter = parseInboundNewsletter(newsletter, {
+        allowedInboxSlugs: inboxSlugs,
+      });
       let built: Awaited<
         ReturnType<typeof buildEmailImportBatchWithAttachments>
       >;

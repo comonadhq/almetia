@@ -2799,4 +2799,95 @@ describe("apps/tasks capture replay, URL status sync, and 30-day purge", () => {
       `;
     }
   });
+
+  test("email replay selects the project alias from this Space's recipient address when fetched recipients include another Space first", async () => {
+    const uniq = randomUUID().slice(0, 8);
+    const spaceRow = await spaceDb.db
+      .select({ inboxSlug: spaces.inboxSlug })
+      .from(spaces)
+      .where(eq(spaces.id, spaceId))
+      .then((rows) => rows[0]);
+    if (!spaceRow) {
+      throw new Error("Expected test space row");
+    }
+
+    const otherSlug =
+      spaceRow.inboxSlug === "2222222222" ? "3333333333" : "2222222222";
+    const alphaAlias = `alpha-${uniq}`;
+    const betaAlias = `beta-${uniq}`;
+    const claimToken = randomUUID();
+
+    const seeded = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const alphaRows = await tx.execute(sql`
+          insert into public.projects (space_id, name, email_alias)
+          values (${spaceId}::uuid, ${`Alpha ${uniq}`}, ${alphaAlias})
+          returning id::text as id
+        `);
+        const betaRows = await tx.execute(sql`
+          insert into public.projects (space_id, name, email_alias)
+          values (${spaceId}::uuid, ${`Beta ${uniq}`}, ${betaAlias})
+          returning id::text as id
+        `);
+        const alphaId = String(Array.from(alphaRows)[0]?.id ?? "");
+        const betaId = String(Array.from(betaRows)[0]?.id ?? "");
+        const eventPayload = {
+          kind: "email",
+          emailId: `b24-multi-recipient-${uniq}`,
+          from: "writer@example.com",
+          to: [
+            `${otherSlug}+${alphaAlias}@inbox.almetia.com`,
+            `${spaceRow.inboxSlug}+${betaAlias}@inbox.almetia.com`,
+          ],
+          subject: `Multi-Space Recipient Replay ${uniq}`,
+          attachments: [],
+        };
+        const inserted = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'email', ${`b24-multi-recipient-${uniq}`}, 'db24mr', ${JSON.stringify(eventPayload)}::jsonb)
+          returning id::text as id
+        `);
+        const eventId = String(Array.from(inserted)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${eventId}::uuid, ${claimToken}::uuid, 300)
+        `);
+        return { alphaId, betaId, eventId };
+      },
+    );
+
+    const replay = await executeCaptureReplay(
+      {
+        spaceId,
+        captureEventId: seeded.eventId,
+        claimToken,
+      },
+      {
+        spaceDb,
+        fetchReceivedEmail: async (emailId) => ({
+          id: emailId,
+          from: "writer@example.com",
+          to: [
+            `${otherSlug}+${alphaAlias}@inbox.almetia.com`,
+            `${spaceRow.inboxSlug}+${betaAlias}@inbox.almetia.com`,
+          ],
+          subject: `Multi-Space Recipient Replay ${uniq}`,
+          html: "<p>Route this document to beta, not alpha.</p>",
+          attachments: [],
+        }),
+      },
+    );
+    expect(replay.outcome).toBe("completed");
+
+    const rows = await spaceDb.client<
+      { project_id: string | null; resolved_to_inbox: boolean }[]
+    >`
+      select result_summary->>'projectId' as project_id, resolved_to_inbox
+        from public.capture_events
+       where id = ${seeded.eventId}::uuid
+    `;
+    expect(rows[0]?.project_id).toBe(seeded.betaId);
+    expect(rows[0]?.resolved_to_inbox).toBe(false);
+  });
 });

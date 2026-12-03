@@ -382,6 +382,7 @@ export function createInboundWebhookApp(
 
     let newsletterInput: unknown = jsonBody;
     let targetSpace: SpaceOwnerRow | null = null;
+    let resolvedInboxSlug: string | null = null;
     let explicitCaptureKey: string | undefined =
       svixHeaders.id?.trim() || undefined;
     let resendCapturePayload: Record<string, unknown> | null = null;
@@ -667,6 +668,7 @@ export function createInboundWebhookApp(
         messageId: fetched?.message_id ?? eventData.message_id ?? null,
         receivedAt: fetched?.created_at ?? eventData.created_at ?? null,
       };
+      resolvedInboxSlug = inboxSlug;
       newsletterInput = payload;
     } else if (
       typeof jsonBody === "object" &&
@@ -690,7 +692,12 @@ export function createInboundWebhookApp(
 
     let parsed;
     try {
-      parsed = parseInboundNewsletter(newsletterInput);
+      parsed = parseInboundNewsletter(
+        newsletterInput,
+        resolvedInboxSlug !== null
+          ? { allowedInboxSlugs: new Set([resolvedInboxSlug]) }
+          : undefined,
+      );
     } catch (err) {
       const message =
         err instanceof Error ? err.message : "Invalid newsletter payload";

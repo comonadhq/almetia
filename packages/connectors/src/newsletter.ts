@@ -253,6 +253,7 @@ function splitRecipientList(raw: string): string[] {
 
 export function extractInboxRecipientFromRecipients(
   to: string | readonly string[],
+  allowedInboxSlugs?: ReadonlySet<string>,
 ): ExtractedInboxRecipient | null {
   const rawList = typeof to === "string" ? [to] : to;
   let matched: ExtractedInboxRecipient | null = null;
@@ -264,6 +265,9 @@ export function extractInboxRecipientFromRecipients(
       const match = INBOX_ADDR_SPEC_RE.exec(addrSpec);
       const slug = match?.[1];
       if (slug === undefined) continue;
+      if (allowedInboxSlugs !== undefined && !allowedInboxSlugs.has(slug)) {
+        continue;
+      }
       const alias = match?.[2] !== undefined ? match[2] : null;
       if (matched === null) {
         matched = { inboxSlug: slug, projectAlias: alias };
@@ -282,8 +286,12 @@ export function extractInboxRecipientFromRecipients(
 
 export function extractInboxSlugFromRecipients(
   to: string | readonly string[],
+  allowedInboxSlugs?: ReadonlySet<string>,
 ): string | null {
-  return extractInboxRecipientFromRecipients(to)?.inboxSlug ?? null;
+  return (
+    extractInboxRecipientFromRecipients(to, allowedInboxSlugs)?.inboxSlug ??
+    null
+  );
 }
 
 function parseSenderName(from: string): string {
@@ -755,9 +763,15 @@ export function htmlToCleanMarkdown(html: string, baseUrl?: string): string {
 
 export function parseInboundNewsletter(
   payload: unknown,
+  options?: {
+    readonly allowedInboxSlugs?: ReadonlySet<string>;
+  },
 ): ParsedNewsletterResult {
   const parsed = InboundNewsletterPayloadSchema.parse(payload);
-  const recipient = extractInboxRecipientFromRecipients(parsed.to);
+  const recipient = extractInboxRecipientFromRecipients(
+    parsed.to,
+    options?.allowedInboxSlugs,
+  );
   const inboxSlug = recipient?.inboxSlug ?? null;
   const projectAlias = recipient?.projectAlias ?? null;
   const author = parseSenderName(parsed.from);
