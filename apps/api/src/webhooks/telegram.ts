@@ -1,6 +1,6 @@
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { parseTelegramUpdate } from "@almetia/connectors";
-import type { SpaceDb } from "@almetia/db";
+import { captureEvents, type SpaceDb, withSpaceTransaction } from "@almetia/db";
 import {
   materializeTelegramTextHighlightInTx,
   materializeTelegramUrlsInTx,
@@ -11,7 +11,9 @@ import {
 import { dispatchJobResult, type JobTransport } from "@almetia/jobs";
 import { logError } from "@almetia/logger";
 import { isSpaceEntitled } from "@almetia/schemas";
+import { and, eq } from "drizzle-orm";
 import { Hono } from "hono";
+import { sessionClaimsForPrincipal } from "../auth/jwks";
 import { embedBatchTexts } from "../services/brain";
 import {
   reclaimFailedCaptureEvent,
@@ -304,10 +306,25 @@ export function createTelegramWebhookApp(
 
         if (capturePayload.kind === "telegram_urls") {
           try {
-            const persisted = await runFencedCaptureMutation(spaceDb, actor, {
-              eventId: claimedCapture.eventId,
-              claimToken: claimedCapture.claimToken,
-              mutate: async (tx) => {
+            const materializedResult = await withSpaceTransaction(
+              spaceDb,
+              sessionClaimsForPrincipal(actor),
+              async (tx) => {
+                const locked = await tx
+                  .select({ id: captureEvents.id })
+                  .from(captureEvents)
+                  .where(
+                    and(
+                      eq(captureEvents.spaceId, linked.spaceId),
+                      eq(captureEvents.id, claimedCapture.eventId),
+                      eq(captureEvents.state, "processing"),
+                      eq(captureEvents.claimToken, claimedCapture.claimToken),
+                    ),
+                  )
+                  .limit(1);
+                if (locked[0] === undefined) {
+                  return null;
+                }
                 const aliasRes = await resolveEmailProjectAliasInTx(
                   tx,
                   linked.spaceId,
@@ -319,25 +336,13 @@ export function createTelegramWebhookApp(
                   activeProjectId: aliasRes.activeProjectId,
                 });
                 return {
-                  complete: true,
-                  value: {
-                    ...materialized,
-                    projectId: aliasRes.activeProjectId,
-                    resolvedToInbox: aliasRes.resolvedToInbox,
-                  },
-                  resultDocumentId: materialized.firstDocumentId,
+                  ...materialized,
+                  projectId: aliasRes.activeProjectId,
                   resolvedToInbox: aliasRes.resolvedToInbox,
-                  resultSummary: {
-                    sourceId: materialized.sourceId,
-                    documentsCreated: materialized.documentsCreated,
-                    documentsMatched: materialized.documentsMatched,
-                    documentIds: materialized.documentIds,
-                    projectId: aliasRes.activeProjectId,
-                  },
                 };
               },
-            });
-            if (persisted.kind !== "completed") {
+            );
+            if (materializedResult === null) {
               return c.json(
                 {
                   error: "conflict",
@@ -348,16 +353,22 @@ export function createTelegramWebhookApp(
               );
             }
 
+            const retriedIds = new Set(materializedResult.retriedDocumentIds);
             let cacheJobsDispatched = 0;
-            for (const documentId of persisted.value.cacheUrlDocumentIds) {
+            const failedDocumentIds: string[] = [];
+            for (const documentId of materializedResult.cacheUrlDocumentIds) {
               const dispatched = await dispatchJobResult(
                 jobTransport,
                 "document.cache_url",
                 { spaceId: linked.spaceId, documentId },
+                retriedIds.has(documentId)
+                  ? { retryNonce: `tg-retry:${randomUUID()}` }
+                  : undefined,
               );
               if (dispatched.ok) {
                 cacheJobsDispatched += 1;
               } else {
+                failedDocumentIds.push(documentId);
                 logError("webhooks.telegram.dispatch_cache_url_failed", {
                   spaceId: linked.spaceId,
                   documentId,
@@ -365,25 +376,70 @@ export function createTelegramWebhookApp(
               }
             }
 
+            if (failedDocumentIds.length > 0) {
+              await transitionCaptureEvent(spaceDb, actor, {
+                kind: "fail",
+                eventId: claimedCapture.eventId,
+                claimToken: claimedCapture.claimToken,
+                errorCode: "dispatch_failed",
+                errorMessage: `Failed to enqueue document.cache_url for ${String(failedDocumentIds.length)} Document(s)`,
+                resolvedToInbox: materializedResult.resolvedToInbox,
+              });
+              return c.json(
+                {
+                  error: "dispatch_failed",
+                  message: "Failed to enqueue Telegram URL cache job",
+                  captureEventId: claimedCapture.eventId,
+                  failedDocumentIds,
+                },
+                503,
+              );
+            }
+
+            const completed = await transitionCaptureEvent(spaceDb, actor, {
+              kind: "complete",
+              eventId: claimedCapture.eventId,
+              claimToken: claimedCapture.claimToken,
+              resultDocumentId: materializedResult.firstDocumentId,
+              resolvedToInbox: materializedResult.resolvedToInbox,
+              resultSummary: {
+                sourceId: materializedResult.sourceId,
+                documentsCreated: materializedResult.documentsCreated,
+                documentsMatched: materializedResult.documentsMatched,
+                documentIds: materializedResult.documentIds,
+                projectId: materializedResult.projectId,
+              },
+            });
+            if (completed.kind === "fenced_out") {
+              return c.json(
+                {
+                  error: "conflict",
+                  message: "Capture Event lease lost before completion",
+                  captureEventId: claimedCapture.eventId,
+                },
+                409,
+              );
+            }
+
             await sendTelegramReplyBestEffort(
               options,
               action.chatId,
-              persisted.value.projectId !== null
-                ? `Saved ${String(persisted.value.documentIds.length)} link(s) to your Project.`
-                : `Saved ${String(persisted.value.documentIds.length)} link(s) to Inbox.`,
+              materializedResult.projectId !== null
+                ? `Saved ${String(materializedResult.documentIds.length)} link(s) to your Project.`
+                : `Saved ${String(materializedResult.documentIds.length)} link(s) to Inbox.`,
             );
 
             return c.json({
               ok: true,
               action: "captured_urls",
               captureEventId: claimedCapture.eventId,
-              sourceId: persisted.value.sourceId,
-              documentsCreated: persisted.value.documentsCreated,
-              documentsMatched: persisted.value.documentsMatched,
-              documentIds: persisted.value.documentIds,
+              sourceId: materializedResult.sourceId,
+              documentsCreated: materializedResult.documentsCreated,
+              documentsMatched: materializedResult.documentsMatched,
+              documentIds: materializedResult.documentIds,
               cacheJobsDispatched,
-              projectId: persisted.value.projectId,
-              resolvedToInbox: persisted.value.resolvedToInbox,
+              projectId: materializedResult.projectId,
+              resolvedToInbox: materializedResult.resolvedToInbox,
             });
           } catch (err) {
             const message = err instanceof Error ? err.message : String(err);

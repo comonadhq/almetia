@@ -36,6 +36,7 @@ export interface MaterializedTelegramUrlsResult {
   readonly firstDocumentId: string | null;
   readonly documentIds: readonly string[];
   readonly cacheUrlDocumentIds: readonly string[];
+  readonly retriedDocumentIds: readonly string[];
   readonly documentsCreated: number;
   readonly documentsMatched: number;
 }
@@ -109,6 +110,7 @@ export async function materializeTelegramUrlsInTx(
   const sourceId = await ensureTelegramSourceInTx(tx, input.spaceId);
   const documentIds: string[] = [];
   const cacheUrlDocumentIds: string[] = [];
+  const retriedDocumentIds: string[] = [];
   let documentsCreated = 0;
   let documentsMatched = 0;
 
@@ -165,6 +167,7 @@ export async function materializeTelegramUrlsInTx(
         .select({
           id: documents.id,
           fetchStatus: documents.fetchStatus,
+          fetchError: documents.fetchError,
         })
         .from(documents)
         .where(
@@ -179,11 +182,27 @@ export async function materializeTelegramUrlsInTx(
       if (existing !== undefined) {
         documentsMatched += 1;
         documentIds.push(existing.id);
-        if (
-          existing.fetchStatus === "pending" ||
-          existing.fetchStatus === "failed"
-        ) {
+        if (existing.fetchStatus === "pending") {
           cacheUrlDocumentIds.push(existing.id);
+        } else if (
+          existing.fetchStatus === "failed" &&
+          existing.fetchError !== "blocked_target"
+        ) {
+          const reset = await tx
+            .update(documents)
+            .set({ fetchStatus: "pending", fetchError: null })
+            .where(
+              and(
+                eq(documents.spaceId, input.spaceId),
+                eq(documents.id, existing.id),
+                eq(documents.fetchStatus, "failed"),
+              ),
+            )
+            .returning({ id: documents.id });
+          if (reset[0] !== undefined) {
+            cacheUrlDocumentIds.push(existing.id);
+            retriedDocumentIds.push(existing.id);
+          }
         }
       }
     }
@@ -201,6 +220,7 @@ export async function materializeTelegramUrlsInTx(
     firstDocumentId: documentIds[0] ?? null,
     documentIds,
     cacheUrlDocumentIds,
+    retriedDocumentIds,
     documentsCreated,
     documentsMatched,
   };

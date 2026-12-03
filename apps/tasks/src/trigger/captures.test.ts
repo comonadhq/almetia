@@ -2990,5 +2990,74 @@ describe("apps/tasks capture replay, URL status sync, and 30-day purge", () => {
          and deleted_at is null
     `;
     expect(attached[0]?.cnt).toBe(2);
+
+    const outageClaim = randomUUID();
+    const retryClaim = randomUUID();
+    const outageEventId = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const payload = {
+          kind: "telegram_urls",
+          updateId: 901003,
+          chatId: 880001,
+          messageId: 103,
+          urls: [`https://example.com/tg-replay-outage-${uniq}`],
+          projectAlias: null,
+          attribution: null,
+          sentAtIso: new Date().toISOString(),
+        };
+        const rows = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'telegram', ${`telegram:update:901003-${uniq}`}, 'dtgu3', ${JSON.stringify(payload)}::jsonb)
+          returning id::text as id
+        `);
+        const id = String(Array.from(rows)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${id}::uuid, ${outageClaim}::uuid, 300)
+        `);
+        return id;
+      },
+    );
+
+    const failingTransport = {
+      async trigger() {
+        throw new Error("Simulated replay dispatch outage");
+      },
+    };
+    const failedReplay = await executeCaptureReplay(
+      {
+        spaceId,
+        captureEventId: outageEventId,
+        claimToken: outageClaim,
+      },
+      { spaceDb, jobTransport: failingTransport },
+    );
+    expect(failedReplay.outcome).toBe("failed");
+
+    await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        await tx.execute(sql`
+          select id from public.claim_capture_retry(${spaceId}::uuid, ${outageEventId}::uuid, ${retryClaim}::uuid, 3, 300)
+        `);
+      },
+    );
+    const recoveredReplayTransport = createInMemoryJobTransport();
+    const recoveredReplay = await executeCaptureReplay(
+      {
+        spaceId,
+        captureEventId: outageEventId,
+        claimToken: retryClaim,
+      },
+      { spaceDb, jobTransport: recoveredReplayTransport },
+    );
+    expect(recoveredReplay.outcome).toBe("completed");
+    expect(
+      recoveredReplayTransport.runs.some(
+        (job) => job.taskId === "document.cache_url",
+      ),
+    ).toBe(true);
   });
 });

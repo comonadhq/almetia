@@ -1917,10 +1917,26 @@ export async function executeCaptureReplay(
     if (provider === "telegram") {
       const tg = TelegramCapturePayloadSchema.parse(loaded.payload);
       if (tg.kind === "telegram_urls") {
-        const replayed = await withSpaceTransaction(
+        const prepared = await withSpaceTransaction(
           deps.spaceDb,
           { userId: ownerId, role: "authenticated" },
           async (tx) => {
+            const locked = await tx
+              .select({ id: captureEvents.id })
+              .from(captureEvents)
+              .where(
+                and(
+                  eq(captureEvents.spaceId, payload.spaceId),
+                  eq(captureEvents.id, payload.captureEventId),
+                  eq(captureEvents.state, "processing"),
+                  eq(captureEvents.claimToken, payload.claimToken),
+                ),
+              )
+              .limit(1);
+            if (locked[0] === undefined) {
+              throw new CaptureFencedOutError();
+            }
+
             let activeProjectId: string | null = null;
             let resolvedToInbox = loaded.resolvedToInbox;
             if (loaded.destinationProjectId !== null) {
@@ -1948,33 +1964,28 @@ export async function executeCaptureReplay(
               payload: tg,
               activeProjectId,
             });
-            const ok = await finishCaptureComplete(tx, {
-              spaceId: payload.spaceId,
-              eventId: payload.captureEventId,
-              claimToken: payload.claimToken,
-              resultDocumentId: materialized.firstDocumentId,
-              resultSummary: {
-                sourceId: materialized.sourceId,
-                documentsCreated: materialized.documentsCreated,
-                documentsMatched: materialized.documentsMatched,
-                documentIds: materialized.documentIds,
-                projectId: activeProjectId,
-              },
-              resolvedToInbox,
-            });
-            if (!ok) {
-              throw new CaptureFencedOutError();
-            }
-            return materialized;
+            return { materialized, activeProjectId, resolvedToInbox };
           },
         );
 
-        for (const documentId of replayed.cacheUrlDocumentIds) {
+        const retriedIds = new Set(prepared.materialized.retriedDocumentIds);
+        const failedDispatchIds: string[] = [];
+        for (const documentId of prepared.materialized.cacheUrlDocumentIds) {
           if (deps.jobTransport !== undefined) {
-            await dispatchJobResult(deps.jobTransport, "document.cache_url", {
-              spaceId: payload.spaceId,
-              documentId,
-            });
+            const dispatched = await dispatchJobResult(
+              deps.jobTransport,
+              "document.cache_url",
+              {
+                spaceId: payload.spaceId,
+                documentId,
+              },
+              retriedIds.has(documentId)
+                ? { retryNonce: `tg-replay:${payload.claimToken}` }
+                : undefined,
+            );
+            if (!dispatched.ok) {
+              failedDispatchIds.push(documentId);
+            }
           } else {
             await executeCacheDocumentUrl(
               { spaceId: payload.spaceId, documentId },
@@ -1983,10 +1994,61 @@ export async function executeCaptureReplay(
           }
         }
 
+        if (failedDispatchIds.length > 0) {
+          const errorMessage = `Failed to enqueue document.cache_url for ${String(failedDispatchIds.length)} Document(s)`;
+          const markedFailed = await withSpaceTransaction(
+            deps.spaceDb,
+            { userId: ownerId, role: "authenticated" },
+            (tx) =>
+              finishCaptureFailed(tx, {
+                spaceId: payload.spaceId,
+                eventId: payload.captureEventId,
+                claimToken: payload.claimToken,
+                errorCode: "dispatch_failed",
+                errorMessage,
+                resolvedToInbox: prepared.resolvedToInbox,
+              }),
+          );
+          return markedFailed
+            ? {
+                outcome: "failed",
+                captureEventId: payload.captureEventId,
+                errorCode: "dispatch_failed",
+                errorMessage,
+              }
+            : {
+                outcome: "fenced_out",
+                captureEventId: payload.captureEventId,
+              };
+        }
+
+        const completed = await withSpaceTransaction(
+          deps.spaceDb,
+          { userId: ownerId, role: "authenticated" },
+          (tx) =>
+            finishCaptureComplete(tx, {
+              spaceId: payload.spaceId,
+              eventId: payload.captureEventId,
+              claimToken: payload.claimToken,
+              resultDocumentId: prepared.materialized.firstDocumentId,
+              resultSummary: {
+                sourceId: prepared.materialized.sourceId,
+                documentsCreated: prepared.materialized.documentsCreated,
+                documentsMatched: prepared.materialized.documentsMatched,
+                documentIds: prepared.materialized.documentIds,
+                projectId: prepared.activeProjectId,
+              },
+              resolvedToInbox: prepared.resolvedToInbox,
+            }),
+        );
+        if (!completed) {
+          throw new CaptureFencedOutError();
+        }
+
         return {
           outcome: "completed",
           captureEventId: payload.captureEventId,
-          resultDocumentId: replayed.firstDocumentId,
+          resultDocumentId: prepared.materialized.firstDocumentId,
         };
       }
 

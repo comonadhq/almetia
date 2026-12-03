@@ -12,7 +12,7 @@ import {
   spaces,
   withSpaceTransaction,
 } from "@almetia/db";
-import { createInMemoryJobTransport } from "@almetia/jobs";
+import { createInMemoryJobTransport, type JobTransport } from "@almetia/jobs";
 import { and, eq, isNull } from "drizzle-orm";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { createApiApp } from "../app";
@@ -680,5 +680,132 @@ describe("apps/api Telegram webhook and linking lifecycle (B25/S1)", () => {
       deps,
     );
     expect(statusAfterConcurrent.linked).toBe(false);
+  });
+
+  test("marks Telegram URL capture failed with 503 on cache-job dispatch outage and recovers automatically on redelivery", async () => {
+    let failDispatch = true;
+    const dispatchedDocumentIds: string[] = [];
+    const flakyTransport: JobTransport = {
+      async trigger({ taskId, payload }) {
+        if (taskId === "document.cache_url") {
+          if (failDispatch) {
+            throw new Error("Simulated Trigger.dev outage");
+          }
+          if (typeof payload.documentId === "string") {
+            dispatchedDocumentIds.push(payload.documentId);
+          }
+        }
+        return { runId: `run-${String(dispatchedDocumentIds.length)}` };
+      },
+    };
+
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.test", fetchFn: jwksFetch },
+      jobTransport: flakyTransport,
+      telegram: {
+        botUsername: BOT_USERNAME,
+        webhookSecret: WEBHOOK_SECRET,
+        sendReply: async () => {},
+      },
+    });
+
+    const created = await createTelegramLinkToken(spaceDb, spaceAId, {
+      botUsername: BOT_USERNAME,
+      webhookSecret: WEBHOOK_SECRET,
+    });
+    const token = new URL(created.deepLinkUrl).searchParams.get("start");
+    if (!token) throw new Error("Missing token");
+
+    const claim = await claimTelegramLinkToken(
+      spaceDb,
+      {
+        rawToken: token,
+        chatId: 600201,
+        username: "dispatch_retry_user",
+        firstName: "Retry",
+      },
+      {
+        botUsername: BOT_USERNAME,
+        webhookSecret: WEBHOOK_SECRET,
+      },
+    );
+    expect(claim.kind).toBe("linked");
+
+    const updateBody = {
+      update_id: 2050,
+      message: {
+        message_id: 50,
+        chat: { id: 600201, type: "private" },
+        from: { id: 600201, is_bot: false, first_name: "Retry" },
+        text: "https://example.com/telegram-dispatch-recover-1 https://example.com/telegram-dispatch-recover-2",
+      },
+    };
+
+    const firstAttempt = await app.request("/webhooks/telegram", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-telegram-bot-api-secret-token": WEBHOOK_SECRET,
+      },
+      body: JSON.stringify(updateBody),
+    });
+    expect(firstAttempt.status).toBe(503);
+
+    const [failedEvent] = await spaceDb.db
+      .select({
+        id: captureEvents.id,
+        state: captureEvents.state,
+        errorCode: captureEvents.errorCode,
+      })
+      .from(captureEvents)
+      .where(
+        and(
+          eq(captureEvents.spaceId, spaceAId),
+          eq(captureEvents.idempotencyKey, "telegram:update:2050"),
+        ),
+      );
+    expect(failedEvent?.state).toBe("failed");
+    expect(failedEvent?.errorCode).toBe("dispatch_failed");
+    expect(dispatchedDocumentIds).toHaveLength(0);
+
+    failDispatch = false;
+    const redelivery = await app.request("/webhooks/telegram", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-telegram-bot-api-secret-token": WEBHOOK_SECRET,
+      },
+      body: JSON.stringify(updateBody),
+    });
+    expect(redelivery.status).toBe(200);
+    const redeliveryJson = (await redelivery.json()) as {
+      ok: boolean;
+      action: string;
+      cacheJobsDispatched: number;
+      documentIds: string[];
+    };
+    expect(redeliveryJson.ok).toBe(true);
+    expect(redeliveryJson.action).toBe("captured_urls");
+    expect(redeliveryJson.cacheJobsDispatched).toBe(2);
+    expect(redeliveryJson.documentIds).toHaveLength(2);
+    expect(dispatchedDocumentIds).toHaveLength(2);
+
+    const [recoveredEvent] = await spaceDb.db
+      .select({
+        state: captureEvents.state,
+        resultDocumentId: captureEvents.resultDocumentId,
+      })
+      .from(captureEvents)
+      .where(
+        and(
+          eq(captureEvents.spaceId, spaceAId),
+          eq(captureEvents.idempotencyKey, "telegram:update:2050"),
+        ),
+      );
+    expect(recoveredEvent?.state).toBe("completed");
+    expect(recoveredEvent?.resultDocumentId).toBe(
+      redeliveryJson.documentIds[0] ?? null,
+    );
   });
 });
