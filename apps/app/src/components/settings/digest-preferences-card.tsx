@@ -44,6 +44,7 @@ import {
   sendTestDigest,
   updateSpaceSettings,
 } from "@/lib/api";
+import { subscribeTelegramLinkChange } from "./telegram-link-sync";
 
 const ALL_PROJECTS_SENTINEL = "__all__";
 
@@ -485,8 +486,10 @@ export function DigestPreferencesCard() {
   const [busyAction, setBusyAction] = useState<BusyAction>(null);
   const [preview, setPreview] = useState<DigestPreviewResult | null>(null);
   const mountedRef = useRef(true);
+  const latestTelegramLinkedRef = useRef<boolean | null>(null);
 
   const loadData = useCallback(async () => {
+    latestTelegramLinkedRef.current = null;
     setLoadState({ kind: "loading" });
     try {
       const client = createApiClient();
@@ -505,7 +508,8 @@ export function DigestPreferencesCard() {
       setLoadState({
         kind: "ready",
         projects: projectList.projects,
-        telegramLinked: telegramStatus.linked,
+        telegramLinked:
+          latestTelegramLinkedRef.current ?? telegramStatus.linked,
       });
     } catch (err) {
       if (!mountedRef.current) return;
@@ -521,9 +525,17 @@ export function DigestPreferencesCard() {
 
   useEffect(() => {
     mountedRef.current = true;
+    const unsubscribe = subscribeTelegramLinkChange((linked) => {
+      if (!mountedRef.current) return;
+      latestTelegramLinkedRef.current = linked;
+      setLoadState((prev) =>
+        prev.kind === "ready" ? { ...prev, telegramLinked: linked } : prev,
+      );
+    });
     void loadData();
     return () => {
       mountedRef.current = false;
+      unsubscribe();
     };
   }, [loadData]);
 

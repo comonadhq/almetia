@@ -37,6 +37,7 @@ import {
   fetchTelegramStatus,
   unlinkTelegramBot,
 } from "@/lib/api";
+import { notifyTelegramLinkChange } from "./telegram-link-sync";
 
 type TelegramLoadState =
   | { readonly kind: "loading" }
@@ -283,6 +284,7 @@ export function TelegramBotCard() {
       const data = await fetchTelegramStatus(createApiClient());
       if (!mountedRef.current) return;
       setLoadState({ kind: "ready", data });
+      notifyTelegramLinkChange(data.linked);
       if (data.linked) {
         setPendingLink(null);
       }
@@ -348,6 +350,7 @@ export function TelegramBotCard() {
       await unlinkTelegramBot(createApiClient());
       if (!mountedRef.current) return;
       setPendingLink(null);
+      notifyTelegramLinkChange(false);
       toast.success("Telegram bot unlinked from this Space.");
       await loadStatus(true);
     } catch (err) {
