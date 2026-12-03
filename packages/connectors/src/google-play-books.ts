@@ -275,6 +275,43 @@ export function parseGooglePlayBooksHtml(
   return buildPlayBooksBatch(title, author, entries);
 }
 
+function splitMarkdownTableRow(line: string): string[] | null {
+  if (!line.startsWith("|")) return null;
+  const rawCells: string[] = [];
+  let current = "";
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (ch === "\\" && line[i + 1] === "|") {
+      current += "|";
+      i += 1;
+      continue;
+    }
+    if (ch === "|") {
+      rawCells.push(current.trim());
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  rawCells.push(current.trim());
+  if (rawCells[0] === "") rawCells.shift();
+  if (rawCells[rawCells.length - 1] === "") rawCells.pop();
+  return rawCells.length > 0 ? rawCells : null;
+}
+
+function isMarkdownTableSeparator(cells: readonly string[]): boolean {
+  return (
+    cells.length > 0 && cells.every((cell) => /^:?-{2,}:?$/.test(cell.trim()))
+  );
+}
+
+function cleanMarkdownCellText(raw: string): string {
+  return raw
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 export function parseGooglePlayBooksMarkdown(
   markdown: string,
   filename?: string,
@@ -310,7 +347,8 @@ export function parseGooglePlayBooksMarkdown(
     pendingDate = null;
   };
 
-  for (const rawLine of lines) {
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    const rawLine = lines[idx] ?? "";
     const line = rawLine.trim();
     if (line.length === 0) {
       flushQuote();
@@ -326,6 +364,33 @@ export function parseGooglePlayBooksMarkdown(
     if (h2?.[1]) {
       flushQuote();
       currentChapter = h2[1].trim();
+      continue;
+    }
+    if (line.startsWith("|")) {
+      flushQuote();
+      const cells = splitMarkdownTableRow(line);
+      if (cells === null || isMarkdownTableSeparator(cells)) {
+        continue;
+      }
+      const nextCells = splitMarkdownTableRow((lines[idx + 1] ?? "").trim());
+      if (nextCells !== null && isMarkdownTableSeparator(nextCells)) {
+        continue;
+      }
+      const mainCell = cells[0] ?? "";
+      const mainLines = mainCell
+        .split(/<br\s*\/?>/gi)
+        .map((part) => cleanMarkdownCellText(part))
+        .filter((part) => part.length > 0);
+      const pageCell =
+        cells[1] !== undefined ? cleanMarkdownCellText(cells[1]) : null;
+      const entry = extractEntryFromCellLines(
+        mainLines,
+        pageCell,
+        currentChapter,
+      );
+      if (entry !== null) {
+        entries.push(entry);
+      }
       continue;
     }
     if (

@@ -754,4 +754,35 @@ By 夏目漱石
     );
     expect(elapsedMs).toBeLessThan(500);
   });
+
+  test("parses highlight tables in Google Play Books Markdown Notes exports", () => {
+    const mdTable = `# Notes from "Table Export Book"
+By Ada Lovelace
+
+## Chapter 1: Analytical Engine
+
+| Highlight | Page |
+| --- | --- |
+| Important passage with escaped \\| pipe.<br>Key margin note<br>January 10, 2026 | [12](https://play.google.com/books/reader?id=abc&pg=GBS.PA12) |
+| Second passage in table. | 24 |
+`;
+    const batch = parseGooglePlayBooksExport({
+      format: "markdown",
+      contentText: mdTable,
+    });
+    expect(batch.documents).toHaveLength(1);
+    expect(batch.documents[0]?.title).toBe("Table Export Book");
+    expect(batch.documents[0]?.author).toBe("Ada Lovelace");
+    expect(batch.documents[0]?.highlights).toHaveLength(2);
+    expect(batch.documents[0]?.highlights[0]).toMatchObject({
+      text: "Important passage with escaped | pipe.",
+      note: "Key margin note",
+      chapter: "Chapter 1: Analytical Engine",
+      locationStart: "Page 12",
+    });
+    expect(batch.documents[0]?.highlights[1]).toMatchObject({
+      text: "Second passage in table.",
+      locationStart: "Page 24",
+    });
+  });
 });
