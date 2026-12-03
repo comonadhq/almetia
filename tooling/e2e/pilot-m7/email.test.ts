@@ -299,6 +299,89 @@ describe("Pilot M7 B24 Email Capture E2E", () => {
         ),
       );
     expect(restoredRow?.emailAlias).toBe("research");
+
+    const createSecondRes = await app.request("/v1/projects", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${jwt1}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        name: "B24 Secondary Research",
+        emailAlias: "secondary",
+      }),
+    });
+    expect(createSecondRes.status).toBe(200);
+    const secondCreated = (await createSecondRes.json()) as {
+      project: { id: string; emailAlias: string | null };
+    };
+
+    const preSwapExportRes = await app.request("/v1/export", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${jwt1}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({}),
+    });
+    expect(preSwapExportRes.status).toBe(200);
+    const preSwapBundle = (await preSwapExportRes.json()) as {
+      manifest: {
+        projects: { id: string; emailAlias?: string | null }[];
+      };
+    };
+
+    await app.request("/v1/projects", {
+      method: "PATCH",
+      headers: {
+        authorization: `Bearer ${jwt1}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ id: created.project.id, emailAlias: null }),
+    });
+    await app.request("/v1/projects", {
+      method: "PATCH",
+      headers: {
+        authorization: `Bearer ${jwt1}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        id: secondCreated.project.id,
+        emailAlias: "research",
+      }),
+    });
+    await app.request("/v1/projects", {
+      method: "PATCH",
+      headers: {
+        authorization: `Bearer ${jwt1}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        id: created.project.id,
+        emailAlias: "secondary",
+      }),
+    });
+
+    const swapRestoreRes = await app.request("/v1/export/restore", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${jwt1}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ manifest: preSwapBundle.manifest }),
+    });
+    expect(swapRestoreRes.status).toBe(200);
+
+    const postSwapRows = await spaceDb.db
+      .select({ id: projects.id, emailAlias: projects.emailAlias })
+      .from(projects)
+      .where(eq(projects.spaceId, space1Id));
+    expect(
+      postSwapRows.find((r) => r.id === created.project.id)?.emailAlias,
+    ).toBe("research");
+    expect(
+      postSwapRows.find((r) => r.id === secondCreated.project.id)?.emailAlias,
+    ).toBe("secondary");
   });
 
   test("[criterion:B24-RULES-1] [criterion:B24-ATTACH-1] [prop:b24-email-allowlist] [prop:b24-email-project-alias] [prop:b24-email-attachments] [control:b24-allowlist-alias] [control:b24-attachments-ssrf] enforces allowlist, routes +alias with PDF/EPUB/MD extraction, and blocks SSRF", async () => {
