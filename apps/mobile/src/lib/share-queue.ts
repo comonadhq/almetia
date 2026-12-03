@@ -122,6 +122,85 @@ export async function readRecentProjects(
   return parsed?.projectIds ?? [];
 }
 
+function parseIsoMs(value: string): number | null {
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+export interface DrainedProjectSelection {
+  readonly captureId: string;
+  readonly projectId: string;
+  readonly createdAt: string;
+}
+
+export async function reconcileRecentProjectsFromDrained(options: {
+  readonly spaceId: string;
+  readonly selections: readonly DrainedProjectSelection[];
+  readonly backend?: AppGroupFileBackend | null;
+}): Promise<RecentProjectsRecord | null> {
+  if (options.selections.length === 0) {
+    return null;
+  }
+  const resolved = resolveAppGroupBackend(options.backend);
+  if (resolved === null) {
+    return null;
+  }
+  try {
+    const raw = await resolved.readFile(RECENT_PROJECTS_FILE);
+    const existing =
+      raw !== null ? parseRecentProjects(raw, options.spaceId) : null;
+    const existingMs =
+      existing !== null ? parseIsoMs(existing.updatedAt) : null;
+
+    const eligible = options.selections.filter((entry) => {
+      if (existing === null || existingMs === null) {
+        return true;
+      }
+      const entryMs = parseIsoMs(entry.createdAt);
+      return entryMs !== null && entryMs > existingMs;
+    });
+    if (eligible.length === 0) {
+      return existing;
+    }
+
+    const chronological = [...eligible].sort((left, right) => {
+      const leftMs = parseIsoMs(left.createdAt);
+      const rightMs = parseIsoMs(right.createdAt);
+      if (leftMs !== null && rightMs !== null && leftMs !== rightMs) {
+        return leftMs - rightMs;
+      }
+      const byIso = left.createdAt.localeCompare(right.createdAt);
+      return byIso !== 0
+        ? byIso
+        : left.captureId.localeCompare(right.captureId);
+    });
+
+    let nextIds: readonly string[] = existing?.projectIds ?? [];
+    let latestUpdatedAt =
+      existing?.updatedAt ??
+      chronological[0]?.createdAt ??
+      new Date().toISOString();
+    for (const entry of chronological) {
+      nextIds = mergeRecentProjectIds(nextIds, entry.projectId);
+      latestUpdatedAt = entry.createdAt;
+    }
+
+    const record = RecentProjectsSchema.parse({
+      version: 1,
+      spaceId: options.spaceId,
+      updatedAt: latestUpdatedAt,
+      projectIds: [...nextIds],
+    });
+    const written = await resolved.writeFileAtomic(
+      RECENT_PROJECTS_FILE,
+      JSON.stringify(record),
+    );
+    return written ? record : null;
+  } catch {
+    return null;
+  }
+}
+
 export interface RecordRecentProjectOptions {
   readonly spaceId: string;
   readonly projectId: string;
@@ -438,6 +517,7 @@ export interface DrainShareItemOptions {
   readonly backend: AppGroupFileBackend;
   readonly verifyAuthorizedSpace?: () => string | null;
   readonly signal?: AbortSignal;
+  readonly skipRecentProjectRecord?: boolean;
 }
 
 export type DrainShareItemResult =
@@ -446,6 +526,8 @@ export type DrainShareItemResult =
       readonly fileName: string;
       readonly captureId: string;
       readonly opKind: "capture.create" | "highlight.standalone.create";
+      readonly projectId?: string;
+      readonly createdAt: string;
     }
   | {
       readonly status: "duplicate";
@@ -572,15 +654,21 @@ export async function drainShareItem(
   }
 
   if (
+    options.skipRecentProjectRecord !== true &&
     item.projectId !== undefined &&
     item.projectId !== null &&
     !options.signal?.aborted
   ) {
-    await recordRecentProject({
+    await reconcileRecentProjectsFromDrained({
       spaceId: options.authorizedSpaceId,
-      projectId: item.projectId,
+      selections: [
+        {
+          captureId: item.captureId,
+          projectId: item.projectId,
+          createdAt: item.createdAt,
+        },
+      ],
       backend: options.backend,
-      nowIso: item.createdAt,
     });
   }
 
@@ -592,6 +680,10 @@ export async function drainShareItem(
       built.op.kind === "capture.create"
         ? "capture.create"
         : "highlight.standalone.create",
+    ...(item.projectId !== undefined && item.projectId !== null
+      ? { projectId: item.projectId }
+      : {}),
+    createdAt: item.createdAt,
   };
 }
 
@@ -642,12 +734,14 @@ export async function drainAppGroupShareQueue(
   let alreadyAckedCount = 0;
   let aborted = false;
 
+  const drainedSelections: DrainedProjectSelection[] = [];
   for (const fileName of eligibleFiles) {
     const result = await drainShareItem({
       fileName,
       store: options.store,
       authorizedSpaceId: options.authorizedSpaceId,
       backend,
+      skipRecentProjectRecord: true,
       ...(options.verifyAuthorizedSpace !== undefined
         ? { verifyAuthorizedSpace: options.verifyAuthorizedSpace }
         : {}),
@@ -657,6 +751,13 @@ export async function drainAppGroupShareQueue(
     switch (result.status) {
       case "enqueued":
         enqueuedCount += 1;
+        if (result.projectId !== undefined) {
+          drainedSelections.push({
+            captureId: result.captureId,
+            projectId: result.projectId,
+            createdAt: result.createdAt,
+          });
+        }
         break;
       case "duplicate":
         duplicateCount += 1;
@@ -681,6 +782,14 @@ export async function drainAppGroupShareQueue(
     if (aborted) {
       break;
     }
+  }
+
+  if (drainedSelections.length > 0 && !aborted && !options.signal?.aborted) {
+    await reconcileRecentProjectsFromDrained({
+      spaceId: options.authorizedSpaceId,
+      selections: drainedSelections,
+      backend,
+    });
   }
 
   return {

@@ -509,6 +509,110 @@ describe("@almetia/mobile App Group Share Queue codec and drainer", () => {
     }
   });
 
+  test("preserves chronological selection recency when draining multiple queued shares with out-of-order UUID filenames and newer extension recents", async () => {
+    const p1 = "33333333-3333-4333-8333-333333333311";
+    const p2 = "33333333-3333-4333-8333-333333333312";
+    const p3 = "33333333-3333-4333-8333-333333333313";
+    const p4 = "33333333-3333-4333-8333-333333333314";
+    const p5 = "33333333-3333-4333-8333-333333333315";
+
+    const driver1 = await openAutoSqlite(":memory:");
+    const store1 = createLocalSpaceStore(driver1);
+    store1.initSchema();
+    store1.setActiveSpaceId(SPACE_A);
+    const backend1 = createInMemoryAppGroupBackend();
+
+    const reversedUuids = [
+      {
+        captureId: "ffffffff-ffff-4fff-8fff-fffffffffff1",
+        projectId: p1,
+        createdAt: "2026-12-03T08:01:00.000Z",
+      },
+      {
+        captureId: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee2",
+        projectId: p2,
+        createdAt: "2026-12-03T08:02:00.000Z",
+      },
+      {
+        captureId: "dddddddd-dddd-4ddd-8ddd-ddddddddddd3",
+        projectId: p3,
+        createdAt: "2026-12-03T08:03:00.000Z",
+      },
+      {
+        captureId: "cccccccc-cccc-4ccc-8ccc-ccccccccccc4",
+        projectId: p4,
+        createdAt: "2026-12-03T08:04:00.000Z",
+      },
+      {
+        captureId: "00000000-0000-4000-8000-000000000005",
+        projectId: p5,
+        createdAt: "2026-12-03T08:05:00.000Z",
+      },
+    ];
+    for (const entry of reversedUuids) {
+      await writePendingCaptureAtomic(backend1, {
+        version: 1,
+        captureId: entry.captureId,
+        spaceId: SPACE_A,
+        kind: "url",
+        url: `https://example.com/${entry.captureId}`,
+        projectId: entry.projectId,
+        createdAt: entry.createdAt,
+      });
+    }
+
+    const drained1 = await drainAppGroupShareQueue({
+      store: store1,
+      authorizedSpaceId: SPACE_A,
+      backend: backend1,
+    });
+    expect(drained1.enqueuedCount).toBe(5);
+    expect(await readRecentProjects(SPACE_A, backend1)).toEqual([
+      p5,
+      p4,
+      p3,
+      p2,
+    ]);
+
+    const driver2 = await openAutoSqlite(":memory:");
+    const store2 = createLocalSpaceStore(driver2);
+    store2.initSchema();
+    store2.setActiveSpaceId(SPACE_A);
+    const backend2 = createInMemoryAppGroupBackend();
+
+    await backend2.writeFileAtomic(
+      RECENT_PROJECTS_FILE,
+      JSON.stringify({
+        version: 1,
+        spaceId: SPACE_A,
+        updatedAt: "2026-12-03T08:05:00.000Z",
+        projectIds: [p5, p4, p3, p2],
+      }),
+    );
+    await writePendingCaptureAtomic(backend2, {
+      version: 1,
+      captureId: "ffffffff-ffff-4fff-8fff-fffffffffff9",
+      spaceId: SPACE_A,
+      kind: "passage",
+      text: "Older queued passage",
+      projectId: p1,
+      createdAt: "2026-12-03T08:01:00.000Z",
+    });
+
+    const drained2 = await drainAppGroupShareQueue({
+      store: store2,
+      authorizedSpaceId: SPACE_A,
+      backend: backend2,
+    });
+    expect(drained2.enqueuedCount).toBe(1);
+    expect(await readRecentProjects(SPACE_A, backend2)).toEqual([
+      p5,
+      p4,
+      p3,
+      p2,
+    ]);
+  });
+
   test("[control:b29-app-group-atomic-io] Swift Share Extension and App Group module enforce quick picks, passage projectId, recent-projects wipe, 4-arg init, and zero INSendMessageIntent", () => {
     const shareViewPath = path.resolve(
       import.meta.dir,
