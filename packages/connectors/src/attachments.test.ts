@@ -1329,4 +1329,87 @@ describe("B24 +alias parsing, RFC 5322 allowlist, and bounded attachment extract
       expect(oversizedRes.code).toBe("bomb_detected");
     }
   });
+
+  test("resolves compressed PDF /ObjStm objects for font decoding and rejects unreadable or oversized object streams", () => {
+    const fontBody =
+      "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding 6 0 R >>";
+    const encodingBody =
+      "<< /Type /Encoding /BaseEncoding /WinAnsiEncoding /Differences [65 /X /Y /Z] >>";
+    const header = `5 0 6 ${String(fontBody.length + 1)} `;
+    const objStmRaw = Buffer.from(
+      `${header}${fontBody}\n${encodingBody}`,
+      "latin1",
+    );
+    const objStmCompressed = deflateSync(objStmRaw);
+    const pageStream = Buffer.from("BT /F1 12 Tf (ABC) Tj ET", "latin1");
+
+    const pdfBytes = Buffer.concat([
+      Buffer.from(
+        `%PDF-1.5\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n3 0 obj << /Type /Page /Parent 2 0 R /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >> endobj\n4 0 obj << /Length ${String(pageStream.length)} >>\nstream\n`,
+        "latin1",
+      ),
+      pageStream,
+      Buffer.from(
+        `\nendstream\nendobj\n7 0 obj << /Type /ObjStm /N 2 /First ${String(header.length)} /Filter /FlateDecode /Length ${String(objStmCompressed.length)} >>\nstream\n`,
+        "latin1",
+      ),
+      objStmCompressed,
+      Buffer.from(
+        "\nendstream\nendobj\ntrailer << /Root 1 0 R >>\n%%EOF\n",
+        "latin1",
+      ),
+    ]);
+
+    const res = extractEmailAttachment({
+      filename: "compressed-font-objstm.pdf",
+      contentType: "application/pdf",
+      bytes: pdfBytes,
+    });
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.markdownBody).toBe("XYZ");
+    }
+
+    const unreadableObjStmPdf = Buffer.concat([
+      Buffer.from(
+        `%PDF-1.5\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n3 0 obj << /Type /Page /Parent 2 0 R /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >> endobj\n4 0 obj << /Length ${String(pageStream.length)} >>\nstream\n`,
+        "latin1",
+      ),
+      pageStream,
+      Buffer.from(
+        `\nendstream\nendobj\n7 0 obj << /Type /ObjStm /N 1 /First 4 /Filter /LZWDecode /Length 4 >>\nstream\n\x80\x00\x00\x81\nendstream\nendobj\ntrailer << /Root 1 0 R >>\n%%EOF\n`,
+        "latin1",
+      ),
+    ]);
+    const unreadableRes = extractEmailAttachment({
+      filename: "unreadable-objstm.pdf",
+      contentType: "application/pdf",
+      bytes: unreadableObjStmPdf,
+    });
+    expect(unreadableRes.ok).toBe(false);
+    if (!unreadableRes.ok) {
+      expect(unreadableRes.code).toBe("unsupported_encoding");
+    }
+
+    const bombObjStmPdf = Buffer.concat([
+      Buffer.from(
+        `%PDF-1.5\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R >> endobj\n4 0 obj << /Length ${String(pageStream.length)} >>\nstream\n`,
+        "latin1",
+      ),
+      pageStream,
+      Buffer.from(
+        `\nendstream\nendobj\n7 0 obj << /Type /ObjStm /N 15000 /First 0 /Length 0 >>\nstream\n\nendstream\nendobj\ntrailer << /Root 1 0 R >>\n%%EOF\n`,
+        "latin1",
+      ),
+    ]);
+    const bombRes = extractEmailAttachment({
+      filename: "bomb-objstm.pdf",
+      contentType: "application/pdf",
+      bytes: bombObjStmPdf,
+    });
+    expect(bombRes.ok).toBe(false);
+    if (!bombRes.ok) {
+      expect(bombRes.code).toBe("bomb_detected");
+    }
+  });
 });

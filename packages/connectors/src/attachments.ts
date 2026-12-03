@@ -2577,6 +2577,130 @@ function collectOrderedPdfPages(
   return { ok: true, pages };
 }
 
+function parsePdfDirectIntEntry(dictText: string, name: string): number | null {
+  const re = new RegExp(
+    `/${name}(?![a-zA-Z0-9_.-])\\s+(\\d+)\\b(?!\\s+\\d+\\s+R)`,
+  );
+  const match = re.exec(dictText);
+  if (match?.[1] === undefined) return null;
+  const parsed = Number.parseInt(match[1], 10);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
+}
+
+function expandPdfObjectStream(
+  obj: PdfIndirectObject,
+  maxObjectsRemaining: number,
+):
+  | { readonly ok: true; readonly expanded: readonly PdfIndirectObject[] }
+  | FailedAttachmentExtraction {
+  if (obj.streamError !== null) {
+    return obj.streamError;
+  }
+  if (obj.streamBytes === null) {
+    return {
+      ok: false,
+      code: "corrupt",
+      message: "PDF object stream has no readable bytes",
+    };
+  }
+  const count = parsePdfDirectIntEntry(obj.dictText, "N");
+  const first = parsePdfDirectIntEntry(obj.dictText, "First");
+  if (count === null || first === null || first > obj.streamBytes.length) {
+    return {
+      ok: false,
+      code: "corrupt",
+      message: "Malformed PDF object stream header",
+    };
+  }
+  if (count > maxObjectsRemaining) {
+    return {
+      ok: false,
+      code: "bomb_detected",
+      message: `PDF exceeds maximum of ${String(MAX_PDF_OBJECTS)} objects`,
+    };
+  }
+  if (count === 0) {
+    return { ok: true, expanded: [] };
+  }
+
+  const headerText = obj.streamBytes
+    .subarray(0, first)
+    .toString("latin1")
+    .replace(/%[^\r\n]*/g, " ");
+  const headerNums: number[] = [];
+  const intRe = /\d+/g;
+  let intMatch = intRe.exec(headerText);
+  while (intMatch !== null && headerNums.length < count * 2) {
+    headerNums.push(Number.parseInt(intMatch[0], 10));
+    intMatch = intRe.exec(headerText);
+  }
+  if (headerNums.length < count * 2) {
+    return {
+      ok: false,
+      code: "corrupt",
+      message: "Truncated PDF object stream index",
+    };
+  }
+
+  const bodyLen = obj.streamBytes.length - first;
+  const indexEntries: {
+    readonly objNum: number;
+    readonly relOffset: number;
+    readonly order: number;
+  }[] = [];
+  for (let idx = 0; idx < count; idx += 1) {
+    const objNum = headerNums[idx * 2];
+    const relOffset = headerNums[idx * 2 + 1];
+    if (
+      objNum === undefined ||
+      relOffset === undefined ||
+      objNum <= 0 ||
+      relOffset < 0 ||
+      relOffset > bodyLen
+    ) {
+      return {
+        ok: false,
+        code: "corrupt",
+        message: "Invalid PDF object stream offset",
+      };
+    }
+    indexEntries.push({ objNum, relOffset, order: idx });
+  }
+
+  const byOffset = [...indexEntries].sort(
+    (a, b) => a.relOffset - b.relOffset || a.order - b.order,
+  );
+  const expandedByOrder: (PdfIndirectObject | undefined)[] = Array.from({
+    length: count,
+  });
+  for (let idx = 0; idx < byOffset.length; idx += 1) {
+    const entry = byOffset[idx];
+    if (entry === undefined) continue;
+    const start = first + entry.relOffset;
+    const nextEntry = byOffset[idx + 1];
+    const end =
+      nextEntry !== undefined
+        ? first + nextEntry.relOffset
+        : obj.streamBytes.length;
+    const body = obj.streamBytes.subarray(start, end).toString("latin1").trim();
+    const dictText = body.startsWith("<<")
+      ? (extractBalancedPdfDict(body, 0) ?? body)
+      : body;
+    expandedByOrder[entry.order] = {
+      key: `${String(entry.objNum)} 0`,
+      dictText,
+      streamBytes: null,
+      streamError: null,
+    };
+  }
+
+  const expanded: PdfIndirectObject[] = [];
+  for (const item of expandedByOrder) {
+    if (item !== undefined) expanded.push(item);
+  }
+  return { ok: true, expanded };
+}
+
 function extractPdfAttachment(
   bytes: Uint8Array,
   filename: string,
@@ -2725,6 +2849,45 @@ function extractPdfAttachment(
     };
     objects.set(objKey, record);
     orderedObjects.push(record);
+
+    if (/\/Type\s*\/ObjStm(?![a-zA-Z0-9_])/.test(dictText)) {
+      const expandedRes = expandPdfObjectStream(
+        record,
+        MAX_PDF_OBJECTS - objectCount,
+      );
+      if (!expandedRes.ok) {
+        return expandedRes;
+      }
+      for (const compressedObj of expandedRes.expanded) {
+        objectCount += 1;
+        if (objectCount > MAX_PDF_OBJECTS) {
+          return {
+            ok: false,
+            code: "bomb_detected",
+            message: `PDF exceeds maximum of ${String(MAX_PDF_OBJECTS)} objects`,
+          };
+        }
+        if (/\/Encrypt\b/.test(compressedObj.dictText)) {
+          return {
+            ok: false,
+            code: "corrupt",
+            message: "Encrypted PDF attachments are not supported",
+          };
+        }
+        if (/\/Type\s*\/Page(?![a-zA-Z0-9_])/.test(compressedObj.dictText)) {
+          pageCount += 1;
+          if (pageCount > MAX_PDF_PAGES) {
+            return {
+              ok: false,
+              code: "bomb_detected",
+              message: `PDF exceeds maximum of ${String(MAX_PDF_PAGES)} pages`,
+            };
+          }
+        }
+        objects.set(compressedObj.key, compressedObj);
+        orderedObjects.push(compressedObj);
+      }
+    }
 
     objHeaderRe.lastIndex = Math.max(nextCursor, bodyStart);
     objMatch = objHeaderRe.exec(latin);
