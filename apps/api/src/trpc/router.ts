@@ -3,14 +3,20 @@ import {
   AppleBooksAnnotationRowSchema,
   AppleBooksImportPayloadSchema,
   type CanonicalImportBatch,
+  GooglePlayBooksFormatSchema,
   InboundNewsletterPayloadSchema,
+  InstapaperFormatSchema,
   KoboBookmarkRowSchema,
   KoboImportPayloadSchema,
+  PocketFormatSchema,
   parseAppleBooksAnnotations,
+  parseGooglePlayBooksExport,
   parseInboundNewsletter,
+  parseInstapaperExport,
   parseKindleClippings,
   parseKindleNotebookHighlightsHtml,
   parseKoboBookmarks,
+  parsePocketExport,
   parseReadwiseCsv,
   parseReadwiseReaderV3,
   parseReadwiseV2Export,
@@ -83,6 +89,7 @@ import {
   LearningListEnrolmentsInputSchema,
   LearningSetEnrolmentInputSchema,
   ListPendingAgentReviewsInputSchema,
+  MAX_CAPTURE_UPLOAD_BYTES,
   NoteBacklinksInputSchema,
   NoteCreateInputSchema,
   NoteDeleteInputSchema,
@@ -493,6 +500,60 @@ const ImportNewsletterInputSchema = z
       (v.from !== undefined && v.to !== undefined && v.subject !== undefined),
     {
       message: "Provide uploadId or newsletter from, to, and subject fields",
+    },
+  );
+
+const ImportGooglePlayBooksInputSchema = z
+  .strictObject({
+    format: GooglePlayBooksFormatSchema,
+    filename: z.string().trim().min(1).max(255).optional(),
+    contentText: z.string().max(MAX_CAPTURE_UPLOAD_BYTES).optional(),
+    contentBase64: z.string().max(MAX_CAPTURE_UPLOAD_BYTES).optional(),
+    uploadId: z.uuid().optional(),
+    idempotencyKey: z.string().trim().min(1).max(256).optional(),
+  })
+  .refine(
+    (v) =>
+      v.uploadId !== undefined ||
+      (v.format === "docx"
+        ? typeof v.contentBase64 === "string" &&
+          v.contentBase64.trim().length > 0
+        : typeof v.contentText === "string" && v.contentText.length > 0),
+    {
+      message:
+        "Provide uploadId, contentBase64 for docx, or contentText for html/markdown",
+    },
+  );
+
+const ImportPocketInputSchema = z
+  .strictObject({
+    format: PocketFormatSchema,
+    contentText: z.string().max(MAX_CAPTURE_UPLOAD_BYTES).optional(),
+    uploadId: z.uuid().optional(),
+    idempotencyKey: z.string().trim().min(1).max(256).optional(),
+  })
+  .refine(
+    (v) =>
+      v.uploadId !== undefined ||
+      (typeof v.contentText === "string" && v.contentText.length > 0),
+    {
+      message: "Provide either contentText or uploadId",
+    },
+  );
+
+const ImportInstapaperInputSchema = z
+  .strictObject({
+    format: InstapaperFormatSchema,
+    contentText: z.string().max(MAX_CAPTURE_UPLOAD_BYTES).optional(),
+    uploadId: z.uuid().optional(),
+    idempotencyKey: z.string().trim().min(1).max(256).optional(),
+  })
+  .refine(
+    (v) =>
+      v.uploadId !== undefined ||
+      (typeof v.contentText === "string" && v.contentText.length > 0),
+    {
+      message: "Provide either contentText or uploadId",
     },
   );
 
@@ -3431,6 +3492,243 @@ export const appRouter = createTRPCRouter({
           idempotencyKey: input.idempotencyKey,
           batch,
           errorMessage: "Kobo import failed",
+        });
+      }),
+
+    importGooglePlayBooks: scopedProcedure("documents:write")
+      .meta({
+        agentPolicy: { access: "owner_only" },
+        rest: { method: "POST", path: "/ingestion/google-play-books" },
+        mcp: {
+          tool: "ingestion_import_google_play_books",
+          title: "Import Google Play Books Notes",
+          description:
+            "Idempotently imports user-exported Google Play Books Notes (.html, .md, or base64 .docx).",
+          readOnly: false,
+        },
+        scope: "documents:write",
+        lapsedAccess: "block",
+        inputSchema: ImportGooglePlayBooksInputSchema,
+      })
+      .input(ImportGooglePlayBooksInputSchema)
+      .mutation(async ({ ctx, input }) => {
+        const actor = {
+          userId: ctx.principal.userId,
+          spaceId: ctx.principal.spaceId,
+        };
+        let filename = input.filename;
+        let contentText = input.contentText;
+        let contentBase64 = input.contentBase64;
+        let capturePayload: Record<string, unknown>;
+        if (input.uploadId !== undefined) {
+          capturePayload = {
+            kind: "google_play_books",
+            format: input.format,
+            ...(input.filename !== undefined
+              ? { filename: input.filename }
+              : {}),
+            uploadId: input.uploadId,
+          };
+          const resolved = await resolveUploadOrCompletedReplay(
+            ctx.spaceDb,
+            actor,
+            input.uploadId,
+            "google_play_books",
+            capturePayload,
+            input.idempotencyKey,
+          );
+          if (resolved.kind === "replayed") {
+            return resolved.summary;
+          }
+          filename = filename ?? resolved.upload.filename;
+          if (input.format === "docx") {
+            contentBase64 = resolved.upload.contentText;
+          } else {
+            contentText = resolved.upload.contentText;
+          }
+        } else {
+          capturePayload = {
+            kind: "google_play_books",
+            format: input.format,
+            ...(filename !== undefined ? { filename } : {}),
+            ...(input.format === "docx"
+              ? { contentBase64: contentBase64 ?? "" }
+              : { contentText: contentText ?? "" }),
+          };
+        }
+        let batch: CanonicalImportBatch;
+        try {
+          batch = parseGooglePlayBooksExport({
+            format: input.format,
+            ...(filename !== undefined ? { filename } : {}),
+            ...(input.format === "docx"
+              ? { contentBase64: contentBase64 ?? "" }
+              : { contentText: contentText ?? "" }),
+          });
+        } catch (err) {
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message:
+              err instanceof Error
+                ? err.message
+                : "Invalid Google Play Books Notes payload",
+          });
+        }
+        return runCapturedImport({
+          spaceDb: ctx.spaceDb,
+          principal: ctx.principal,
+          provider: "google_play_books",
+          payload: capturePayload,
+          uploadId: input.uploadId ?? null,
+          idempotencyKey: input.idempotencyKey,
+          batch,
+          errorMessage: "Google Play Books import failed",
+        });
+      }),
+
+    importPocket: scopedProcedure("documents:write")
+      .meta({
+        agentPolicy: { access: "owner_only" },
+        rest: { method: "POST", path: "/ingestion/pocket" },
+        mcp: {
+          tool: "ingestion_import_pocket",
+          title: "Import Pocket export",
+          description:
+            "Idempotently imports Pocket HTML or CSV exports while keeping unread items out of daily recall (ADR 0004).",
+          readOnly: false,
+        },
+        scope: "documents:write",
+        lapsedAccess: "block",
+        inputSchema: ImportPocketInputSchema,
+      })
+      .input(ImportPocketInputSchema)
+      .mutation(async ({ ctx, input }) => {
+        const actor = {
+          userId: ctx.principal.userId,
+          spaceId: ctx.principal.spaceId,
+        };
+        let contentText = input.contentText ?? "";
+        let capturePayload: Record<string, unknown>;
+        if (input.uploadId !== undefined) {
+          capturePayload = {
+            kind: "pocket",
+            format: input.format,
+            uploadId: input.uploadId,
+          };
+          const resolved = await resolveUploadOrCompletedReplay(
+            ctx.spaceDb,
+            actor,
+            input.uploadId,
+            "pocket",
+            capturePayload,
+            input.idempotencyKey,
+          );
+          if (resolved.kind === "replayed") {
+            return resolved.summary;
+          }
+          contentText = resolved.upload.contentText;
+        } else {
+          capturePayload = {
+            kind: "pocket",
+            format: input.format,
+            contentText,
+          };
+        }
+        let batch: CanonicalImportBatch;
+        try {
+          batch = parsePocketExport({
+            format: input.format,
+            contentText,
+          });
+        } catch (err) {
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message:
+              err instanceof Error ? err.message : "Invalid Pocket export",
+          });
+        }
+        return runCapturedImport({
+          spaceDb: ctx.spaceDb,
+          principal: ctx.principal,
+          provider: "pocket",
+          payload: capturePayload,
+          uploadId: input.uploadId ?? null,
+          idempotencyKey: input.idempotencyKey,
+          batch,
+          errorMessage: "Pocket import failed",
+        });
+      }),
+
+    importInstapaper: scopedProcedure("documents:write")
+      .meta({
+        agentPolicy: { access: "owner_only" },
+        rest: { method: "POST", path: "/ingestion/instapaper" },
+        mcp: {
+          tool: "ingestion_import_instapaper",
+          title: "Import Instapaper export",
+          description:
+            "Idempotently imports Instapaper CSV or HTML exports while preserving folder status and ADR 0004 invariants.",
+          readOnly: false,
+        },
+        scope: "documents:write",
+        lapsedAccess: "block",
+        inputSchema: ImportInstapaperInputSchema,
+      })
+      .input(ImportInstapaperInputSchema)
+      .mutation(async ({ ctx, input }) => {
+        const actor = {
+          userId: ctx.principal.userId,
+          spaceId: ctx.principal.spaceId,
+        };
+        let contentText = input.contentText ?? "";
+        let capturePayload: Record<string, unknown>;
+        if (input.uploadId !== undefined) {
+          capturePayload = {
+            kind: "instapaper",
+            format: input.format,
+            uploadId: input.uploadId,
+          };
+          const resolved = await resolveUploadOrCompletedReplay(
+            ctx.spaceDb,
+            actor,
+            input.uploadId,
+            "instapaper",
+            capturePayload,
+            input.idempotencyKey,
+          );
+          if (resolved.kind === "replayed") {
+            return resolved.summary;
+          }
+          contentText = resolved.upload.contentText;
+        } else {
+          capturePayload = {
+            kind: "instapaper",
+            format: input.format,
+            contentText,
+          };
+        }
+        let batch: CanonicalImportBatch;
+        try {
+          batch = parseInstapaperExport({
+            format: input.format,
+            contentText,
+          });
+        } catch (err) {
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message:
+              err instanceof Error ? err.message : "Invalid Instapaper export",
+          });
+        }
+        return runCapturedImport({
+          spaceDb: ctx.spaceDb,
+          principal: ctx.principal,
+          provider: "instapaper",
+          payload: capturePayload,
+          uploadId: input.uploadId ?? null,
+          idempotencyKey: input.idempotencyKey,
+          batch,
+          errorMessage: "Instapaper import failed",
         });
       }),
 

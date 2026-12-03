@@ -19,7 +19,10 @@ create table public.capture_uploads (
       'apple_books',
       'kobo',
       'newsletter',
-      'opml'
+      'opml',
+      'google_play_books',
+      'pocket',
+      'instapaper'
     )
   ),
   constraint capture_uploads_filename_check check (char_length(btrim(filename)) between 1 and 255),
@@ -103,7 +106,10 @@ create table public.capture_events (
       'api',
       'rss',
       'opml',
-      'telegram'
+      'telegram',
+      'google_play_books',
+      'pocket',
+      'instapaper'
     )
   ),
   constraint capture_events_idempotency_key_check check (char_length(btrim(idempotency_key)) between 1 and 256),

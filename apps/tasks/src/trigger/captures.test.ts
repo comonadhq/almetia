@@ -3143,4 +3143,199 @@ describe("apps/tasks capture replay, URL status sync, and 30-day purge", () => {
       }),
     );
   });
+
+  test("replays google_play_books, pocket, and instapaper captures idempotently without dispatching bulk cache jobs", async () => {
+    const uniq = Date.now();
+    const gpbClaim = randomUUID();
+    const pocketClaim = randomUUID();
+    const instapaperClaim = randomUUID();
+
+    const buildStoredDocxBase64 = (xml: string): string => {
+      const nameBuf = Buffer.from("word/document.xml", "utf8");
+      const dataBuf = Buffer.from(xml, "utf8");
+      const local = Buffer.alloc(30 + nameBuf.length);
+      local.writeUInt32LE(0x04034b50, 0);
+      local.writeUInt16LE(20, 4);
+      local.writeUInt32LE(dataBuf.length, 18);
+      local.writeUInt32LE(dataBuf.length, 22);
+      local.writeUInt16LE(nameBuf.length, 26);
+      nameBuf.copy(local, 30);
+
+      const central = Buffer.alloc(46 + nameBuf.length);
+      central.writeUInt32LE(0x02014b50, 0);
+      central.writeUInt16LE(20, 4);
+      central.writeUInt16LE(20, 6);
+      central.writeUInt32LE(dataBuf.length, 20);
+      central.writeUInt32LE(dataBuf.length, 24);
+      central.writeUInt16LE(nameBuf.length, 28);
+      central.writeUInt32LE(0, 42);
+      nameBuf.copy(central, 46);
+
+      const offset = local.length + dataBuf.length;
+      const eocd = Buffer.alloc(22);
+      eocd.writeUInt32LE(0x06054b50, 0);
+      eocd.writeUInt16LE(1, 8);
+      eocd.writeUInt16LE(1, 10);
+      eocd.writeUInt32LE(central.length, 12);
+      eocd.writeUInt32LE(offset, 16);
+      return Buffer.concat([local, dataBuf, central, eocd]).toString("base64");
+    };
+
+    const gpbDocxBase64 =
+      buildStoredDocxBase64(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+      <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+        <w:body>
+          <w:p><w:pPr><w:pStyle w:val="Title"/></w:pPr><w:r><w:t>Notes from "Replay GPB ${uniq}"</w:t></w:r></w:p>
+          <w:p><w:r><w:t>Grace Hopper</w:t></w:r></w:p>
+          <w:tbl><w:tr>
+            <w:tc><w:p><w:r><w:t>A ship in port is safe, but that is not what ships are built for.</w:t></w:r></w:p></w:tc>
+            <w:tc><w:p><w:r><w:t>17</w:t></w:r></w:p></w:tc>
+          </w:tr></w:tbl>
+        </w:body>
+      </w:document>`);
+    const pocketCsv = [
+      "title,url,time_added,tags,status",
+      `"Replay Pocket Unread ${uniq}","https://replay-b30.example/pocket-${uniq}",1730001000,"queue","unread"`,
+    ].join("\n");
+    const instapaperCsv = [
+      "URL,Title,Selection,Folder,Timestamp",
+      `"https://replay-b30.example/insta-${uniq}","Replay Instapaper Folder ${uniq}","","Deep Reading",1730001100`,
+    ].join("\n");
+
+    const seeded = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const [gpbUpload] = await tx
+          .insert(captureUploads)
+          .values({
+            spaceId,
+            provider: "google_play_books",
+            filename: `replay-gpb-${uniq}.docx`,
+            contentType:
+              "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            byteSize: Buffer.byteLength(gpbDocxBase64, "utf8"),
+            sha256: createHash("sha256")
+              .update(gpbDocxBase64, "utf8")
+              .digest("hex"),
+            contentText: gpbDocxBase64,
+          })
+          .returning({ id: captureUploads.id });
+        const [pocketUpload] = await tx
+          .insert(captureUploads)
+          .values({
+            spaceId,
+            provider: "pocket",
+            filename: `replay-pocket-${uniq}.csv`,
+            contentType: "text/csv",
+            byteSize: Buffer.byteLength(pocketCsv, "utf8"),
+            sha256: createHash("sha256")
+              .update(pocketCsv, "utf8")
+              .digest("hex"),
+            contentText: pocketCsv,
+          })
+          .returning({ id: captureUploads.id });
+        if (gpbUpload === undefined || pocketUpload === undefined) {
+          throw new Error("Failed to seed B30 replay uploads");
+        }
+
+        const insertEvent = async (
+          provider: string,
+          key: string,
+          payload: Record<string, unknown>,
+          claim: string,
+          uploadId: string | null,
+        ) => {
+          const rows = await tx.execute(sql`
+            insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload, upload_id)
+            values (${spaceId}::uuid, ${provider}, ${key}, ${`digest-${key}`}, ${JSON.stringify(payload)}::jsonb, ${uploadId}::uuid)
+            returning id::text as id
+          `);
+          const id = String(Array.from(rows)[0]?.id ?? "");
+          await tx.execute(sql`
+            select id from public.begin_capture_processing(${spaceId}::uuid, ${id}::uuid, ${claim}::uuid, 300)
+          `);
+          return id;
+        };
+
+        const gpbEventId = await insertEvent(
+          "google_play_books",
+          `b30-gpb-${uniq}`,
+          {
+            kind: "google_play_books",
+            format: "docx",
+            uploadId: gpbUpload.id,
+          },
+          gpbClaim,
+          gpbUpload.id,
+        );
+        const pocketEventId = await insertEvent(
+          "pocket",
+          `b30-pocket-${uniq}`,
+          { kind: "pocket", format: "csv", uploadId: pocketUpload.id },
+          pocketClaim,
+          pocketUpload.id,
+        );
+        const instapaperEventId = await insertEvent(
+          "instapaper",
+          `b30-insta-${uniq}`,
+          { kind: "instapaper", format: "csv", contentText: instapaperCsv },
+          instapaperClaim,
+          null,
+        );
+        return { gpbEventId, pocketEventId, instapaperEventId };
+      },
+    );
+
+    const transport = createInMemoryJobTransport();
+    const gpbRes = await executeCaptureReplay(
+      { spaceId, captureEventId: seeded.gpbEventId, claimToken: gpbClaim },
+      { spaceDb, jobTransport: transport },
+    );
+    const pocketRes = await executeCaptureReplay(
+      {
+        spaceId,
+        captureEventId: seeded.pocketEventId,
+        claimToken: pocketClaim,
+      },
+      { spaceDb, jobTransport: transport },
+    );
+    const instaRes = await executeCaptureReplay(
+      {
+        spaceId,
+        captureEventId: seeded.instapaperEventId,
+        claimToken: instapaperClaim,
+      },
+      { spaceDb, jobTransport: transport },
+    );
+
+    expect(gpbRes.outcome).toBe("completed");
+    expect(pocketRes.outcome).toBe("completed");
+    expect(instaRes.outcome).toBe("completed");
+    expect(
+      transport.runs.filter((run) => run.taskId === "document.cache_url"),
+    ).toHaveLength(0);
+
+    const persisted = await spaceDb.db
+      .select({
+        canonicalUrl: documents.canonicalUrl,
+        readingStatus: documents.readingStatus,
+        brainStatus: documents.brainStatus,
+      })
+      .from(documents)
+      .where(eq(documents.spaceId, spaceId));
+    const byUrl = new Map(persisted.map((row) => [row.canonicalUrl, row]));
+    expect(
+      byUrl.get(`https://replay-b30.example/pocket-${uniq}`),
+    ).toMatchObject({
+      readingStatus: "inbox",
+      brainStatus: "none",
+    });
+    expect(byUrl.get(`https://replay-b30.example/insta-${uniq}`)).toMatchObject(
+      {
+        readingStatus: "later",
+        brainStatus: "none",
+      },
+    );
+  });
 });

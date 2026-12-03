@@ -2276,4 +2276,330 @@ describe("apps/api ingestion and triage doors [control:ingestion-idempotent]", (
     });
     expect(oversized.status).toBe(400);
   });
+
+  test("imports Google Play Books Notes (HTML/MD/base64 DOCX), Pocket, and Instapaper idempotently with ADR 0004 invariants, corrupt DOCX 400, and lapsed 402 [control:b30-api-replay-idempotent] [criterion:B30-DOORS-1]", async () => {
+    const buildStoredDocxBase64 = (xml: string): string => {
+      const nameBuf = Buffer.from("word/document.xml", "utf8");
+      const dataBuf = Buffer.from(xml, "utf8");
+      const local = Buffer.alloc(30 + nameBuf.length);
+      local.writeUInt32LE(0x04034b50, 0);
+      local.writeUInt16LE(20, 4);
+      local.writeUInt32LE(dataBuf.length, 18);
+      local.writeUInt32LE(dataBuf.length, 22);
+      local.writeUInt16LE(nameBuf.length, 26);
+      nameBuf.copy(local, 30);
+
+      const central = Buffer.alloc(46 + nameBuf.length);
+      central.writeUInt32LE(0x02014b50, 0);
+      central.writeUInt16LE(20, 4);
+      central.writeUInt16LE(20, 6);
+      central.writeUInt32LE(dataBuf.length, 20);
+      central.writeUInt32LE(dataBuf.length, 24);
+      central.writeUInt16LE(nameBuf.length, 28);
+      central.writeUInt32LE(0, 42);
+      nameBuf.copy(central, 46);
+
+      const offset = local.length + dataBuf.length;
+      const eocd = Buffer.alloc(22);
+      eocd.writeUInt32LE(0x06054b50, 0);
+      eocd.writeUInt16LE(1, 8);
+      eocd.writeUInt16LE(1, 10);
+      eocd.writeUInt32LE(central.length, 12);
+      eocd.writeUInt32LE(offset, 16);
+      return Buffer.concat([local, dataBuf, central, eocd]).toString("base64");
+    };
+
+    const transport = createInMemoryJobTransport();
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/ing", fetchFn: jwksFetch },
+      jobTransport: transport,
+    });
+    const authHeaders = {
+      "content-type": "application/json",
+      authorization: `Bearer ${jwt}`,
+    };
+
+    const gpbHtml = `<!doctype html><html><body>
+      <h1>Notes from "B30 Systems Book"</h1>
+      <p>Donella Meadows</p>
+      <h2>Chapter 1: Feedback</h2>
+      <table><tr><td>
+        <p>Balancing feedback loops are sources of stability and resistance to change.</p>
+        <p>Core insight</p>
+        <p>March 4, 2026</p>
+      </td><td><a href="https://play.google.com/books/reader?pg=GBS.PA25">25</a></td></tr></table>
+    </body></html>`;
+
+    const gpbHtml1 = await app.request("/v1/ingestion/google-play-books", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        format: "html",
+        filename: "B30 Systems Book.html",
+        contentText: gpbHtml,
+      }),
+    });
+    expect(gpbHtml1.status).toBe(200);
+    expect(await gpbHtml1.json()).toMatchObject({
+      documentsCreated: 1,
+      highlightsCreated: 1,
+      highlightsSkipped: 0,
+      recallCardsCreated: 0,
+    });
+
+    const gpbHtml2 = await app.request("/v1/ingestion/google-play-books", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        format: "html",
+        filename: "B30 Systems Book.html",
+        contentText: gpbHtml,
+      }),
+    });
+    expect(gpbHtml2.status).toBe(200);
+    expect(await gpbHtml2.json()).toMatchObject({
+      documentsCreated: 0,
+      documentsMatched: 1,
+      highlightsCreated: 0,
+      highlightsSkipped: 1,
+      recallCardsCreated: 0,
+    });
+
+    const docxXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+      <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+        <w:body>
+          <w:p><w:pPr><w:pStyle w:val="Title"/></w:pPr><w:r><w:t>Notes from "B30 DOCX Book"</w:t></w:r></w:p>
+          <w:p><w:r><w:t>Martin Kleppmann</w:t></w:r></w:p>
+          <w:tbl><w:tr>
+            <w:tc><w:p><w:r><w:t>Eventual consistency converges when writes cease.</w:t></w:r></w:p></w:tc>
+            <w:tc><w:p><w:r><w:t>88</w:t></w:r></w:p></w:tc>
+          </w:tr></w:tbl>
+        </w:body>
+      </w:document>`;
+    const uploadResp = await app.request("/v1/captures/uploads", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        provider: "google_play_books",
+        filename: "B30 DOCX Book.docx",
+        contentType:
+          "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        contentText: buildStoredDocxBase64(docxXml),
+      }),
+    });
+    expect(uploadResp.status).toBe(200);
+    const uploadJson = z
+      .object({ upload: z.object({ id: z.uuid() }) })
+      .parse(await uploadResp.json());
+
+    const gpbDocxResp = await app.request("/v1/ingestion/google-play-books", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        format: "docx",
+        uploadId: uploadJson.upload.id,
+      }),
+    });
+    expect(gpbDocxResp.status).toBe(200);
+    expect(await gpbDocxResp.json()).toMatchObject({
+      documentsCreated: 1,
+      highlightsCreated: 1,
+      recallCardsCreated: 0,
+    });
+
+    const corruptDocxResp = await app.request(
+      "/v1/ingestion/google-play-books",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          format: "docx",
+          contentBase64: Buffer.from("not-a-zip-docx", "utf8").toString(
+            "base64",
+          ),
+        }),
+      },
+    );
+    expect(corruptDocxResp.status).toBe(400);
+
+    const pocketCsv = [
+      "title,url,time_added,tags,status",
+      '"B30 Unread Pocket Essay","https://b30.example/pocket-unread?utm_source=test",1730000000,"systems|reading","unread"',
+      '"B30 Archived Pocket Essay","https://b30.example/pocket-archive",1730000100,"done","archive"',
+      '"Bad JS Link","javascript:alert(1)",1730000200,"bad","unread"',
+    ].join("\n");
+    const pocket1 = await app.request("/v1/ingestion/pocket", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ format: "csv", contentText: pocketCsv }),
+    });
+    expect(pocket1.status).toBe(200);
+    expect(await pocket1.json()).toMatchObject({
+      documentsCreated: 2,
+      highlightsCreated: 0,
+      recallCardsCreated: 0,
+    });
+
+    const pocket2 = await app.request("/v1/ingestion/pocket", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ format: "csv", contentText: pocketCsv }),
+    });
+    expect(pocket2.status).toBe(200);
+    expect(await pocket2.json()).toMatchObject({
+      documentsCreated: 0,
+      documentsMatched: 2,
+      recallCardsCreated: 0,
+    });
+
+    const instapaperCsv = [
+      "URL,Title,Selection,Folder,Timestamp",
+      '"https://b30.example/instapaper-unread","B30 Instapaper Unread","Short saved selection","Unread",1730000300',
+      '"https://b30.example/instapaper-folder","B30 Instapaper Folder","","Research",1730000400',
+      '"https://b30.example/instapaper-archive","B30 Instapaper Archive","","Archive",1730000500',
+    ].join("\n");
+    const insta1 = await app.request("/v1/ingestion/instapaper", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ format: "csv", contentText: instapaperCsv }),
+    });
+    expect(insta1.status).toBe(200);
+    expect(await insta1.json()).toMatchObject({
+      documentsCreated: 3,
+      highlightsCreated: 1,
+      recallCardsCreated: 0,
+    });
+
+    const insta2 = await app.request("/v1/ingestion/instapaper", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ format: "csv", contentText: instapaperCsv }),
+    });
+    expect(insta2.status).toBe(200);
+    expect(await insta2.json()).toMatchObject({
+      documentsCreated: 0,
+      documentsMatched: 3,
+      highlightsCreated: 0,
+      highlightsSkipped: 1,
+      recallCardsCreated: 0,
+    });
+
+    const persistedDocs = await spaceDb.db
+      .select({
+        canonicalUrl: documents.canonicalUrl,
+        readingStatus: documents.readingStatus,
+        brainStatus: documents.brainStatus,
+      })
+      .from(documents)
+      .where(eq(documents.spaceId, spaceId));
+    const byUrl = new Map(persistedDocs.map((row) => [row.canonicalUrl, row]));
+    expect(byUrl.get("https://b30.example/pocket-unread")).toMatchObject({
+      readingStatus: "inbox",
+      brainStatus: "none",
+    });
+    expect(byUrl.get("https://b30.example/pocket-archive")).toMatchObject({
+      readingStatus: "archived",
+      brainStatus: "reference",
+    });
+    expect(byUrl.get("https://b30.example/instapaper-unread")).toMatchObject({
+      readingStatus: "inbox",
+      brainStatus: "none",
+    });
+    expect(byUrl.get("https://b30.example/instapaper-folder")).toMatchObject({
+      readingStatus: "later",
+      brainStatus: "none",
+    });
+    expect(byUrl.get("https://b30.example/instapaper-archive")).toMatchObject({
+      readingStatus: "archived",
+      brainStatus: "reference",
+    });
+
+    expect(
+      transport.runs.filter((run) => run.taskId === "document.cache_url"),
+    ).toHaveLength(0);
+
+    const mcpResp = await app.request("/mcp", {
+      method: "POST",
+      headers: {
+        ...authHeaders,
+        accept: "application/json, text/event-stream",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "ingestion_import_pocket",
+          arguments: { format: "csv", contentText: pocketCsv },
+        },
+      }),
+    });
+    expect(mcpResp.status).toBe(200);
+    const mcpBody = await mcpResp.text();
+    expect(mcpBody).toContain('"documentsMatched":2');
+
+    const lapsedUserId = "a9999999-9999-4999-8999-99999999b300";
+    await spaceDb.client`
+      insert into auth.users (id, email)
+      values (${lapsedUserId}, 'b30-lapsed@almetia.test')
+      on conflict (id) do nothing
+    `;
+    try {
+      await spaceDb.client`
+        update public.spaces
+           set plan = 'lapsed',
+               trial_ends_at = now() - interval '2 days'
+         where owner_id = ${lapsedUserId}::uuid
+      `;
+      const lapsedKey = await generateKeyPair("ES256");
+      const lapsedJwk = {
+        ...(await exportJWK(lapsedKey.publicKey)),
+        kid: "b30-lapsed-k1",
+        alg: "ES256",
+        use: "sig",
+      };
+      const lapsedJwt = await new SignJWT({ role: "authenticated" })
+        .setProtectedHeader({ alg: "ES256", kid: "b30-lapsed-k1" })
+        .setSubject(lapsedUserId)
+        .setIssuedAt()
+        .setExpirationTime("5m")
+        .sign(lapsedKey.privateKey);
+      const lapsedApp = createApiApp({
+        spaceDb,
+        jwks: {
+          jwksUrl: "https://jwks.local/b30-lapsed",
+          fetchFn: async () =>
+            new Response(JSON.stringify({ keys: [lapsedJwk] }), {
+              status: 200,
+            }),
+        },
+        jobTransport: createInMemoryJobTransport(),
+      });
+      const lapsedHeaders = {
+        "content-type": "application/json",
+        authorization: `Bearer ${lapsedJwt}`,
+      };
+      for (const [path, body] of [
+        [
+          "/v1/ingestion/google-play-books",
+          { format: "markdown", contentText: "# Notes\n> Quote" },
+        ],
+        ["/v1/ingestion/pocket", { format: "csv", contentText: pocketCsv }],
+        [
+          "/v1/ingestion/instapaper",
+          { format: "csv", contentText: instapaperCsv },
+        ],
+      ] as const) {
+        const res = await lapsedApp.request(path, {
+          method: "POST",
+          headers: lapsedHeaders,
+          body: JSON.stringify(body),
+        });
+        expect(res.status).toBe(402);
+      }
+    } finally {
+      await spaceDb.client`delete from auth.users where id = ${lapsedUserId}::uuid`;
+    }
+  });
 });

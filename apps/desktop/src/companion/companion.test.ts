@@ -1,9 +1,19 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { Database } from "bun:sqlite";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createLocalSpaceStore, openAutoSqlite } from "@almetia/sqlite-sync";
 import { z } from "zod";
+import { scanAppleBooksLocal } from "./apple-books-local";
+import { scanKoboUsb } from "./kobo-usb";
 import { createCompanionApp, generateLaunchToken, pullDelta } from "./server";
 
 const ErrorResponseSchema = z.object({ error: z.string() });
@@ -369,6 +379,8 @@ describe("@almetia/desktop loopback companion", () => {
         headers,
         body: JSON.stringify({ url: "https://almetia.com/blocked" }),
       }),
+      app.request("/apple-books/scan-local", { method: "POST", headers }),
+      app.request("/kobo/scan-usb", { method: "POST", headers }),
     ];
 
     for (const resp of await Promise.all(blockedRequests)) {
@@ -388,5 +400,470 @@ describe("@almetia/desktop loopback companion", () => {
     ).toBe(200);
 
     store.close();
+  });
+
+  test("opens Apple Books and Kobo SQLite databases read-only without mutating files and handles missing, permission, and corrupt states [control:b30-local-sqlite-readonly]", async () => {
+    const scanDir = await mkdtemp(join(tmpdir(), "almetia-b30-ro-"));
+    try {
+      const missingAb = await scanAppleBooksLocal({
+        libraryPath: join(scanDir, "no-lib"),
+        annotationPath: join(scanDir, "no-ann"),
+        previousSha256: null,
+      });
+      expect(missingAb).toEqual({ status: "missing", sha256: null });
+
+      const missingKobo = await scanKoboUsb({
+        sqlitePath: join(scanDir, "no-kobo.sqlite"),
+        previousSha256: null,
+      });
+      expect(missingKobo).toEqual({ status: "missing", sha256: null });
+
+      const libDir = join(scanDir, "BKLibrary");
+      const annDir = join(scanDir, "AEAnnotation");
+      await mkdir(libDir, { recursive: true });
+      await mkdir(annDir, { recursive: true });
+      const libPath = join(libDir, "BKLibrary-1.sqlite");
+      const annPath = join(annDir, "AEAnnotation-1.sqlite");
+      const koboPath = join(scanDir, "KoboReader.sqlite");
+
+      const libDb = new Database(libPath);
+      libDb.exec(`
+        CREATE TABLE ZBKLIBRARYASSET (
+          ZASSETID TEXT,
+          ZTITLE TEXT,
+          ZAUTHOR TEXT
+        );
+        INSERT INTO ZBKLIBRARYASSET VALUES ('asset-ro-1', 'Read Only Book', 'Ada Lovelace');
+      `);
+      libDb.close();
+
+      const annDb = new Database(annPath);
+      annDb.exec(`
+        CREATE TABLE ZAEANNOTATION (
+          ZANNOTATIONASSETID TEXT,
+          ZANNOTATIONSELECTEDTEXT TEXT,
+          ZANNOTATIONNOTE TEXT,
+          ZANNOTATIONSTYLE INTEGER,
+          ZANNOTATIONLOCATION TEXT,
+          ZFUTUREPROOFING5 TEXT,
+          ZANNOTATIONCREATIONDATE REAL,
+          ZANNOTATIONDELETED INTEGER
+        );
+        INSERT INTO ZAEANNOTATION VALUES (
+          'asset-ro-1',
+          'Read-only scans must never alter local e-reader files.',
+          'Check bytes and mtime',
+          1,
+          'epubcfi(/6/2!/4/2)',
+          'Chapter 1',
+          780000000,
+          0
+        );
+      `);
+      annDb.close();
+
+      const koboDb = new Database(koboPath);
+      koboDb.exec(`
+        CREATE TABLE content (ContentID TEXT, Title TEXT, Attribution TEXT);
+        CREATE TABLE Bookmark (
+          BookmarkID TEXT,
+          VolumeID TEXT,
+          ContentID TEXT,
+          Text TEXT,
+          Annotation TEXT,
+          StartContainerPath TEXT,
+          Color INTEGER,
+          Hidden TEXT,
+          DateCreated TEXT
+        );
+        INSERT INTO content VALUES ('vol-ro-1', 'Kobo Read Only', 'Alan Turing');
+        INSERT INTO content VALUES ('ch-ro-1', 'Chapter 1', NULL);
+        INSERT INTO Bookmark VALUES (
+          'bm-ro-1',
+          'vol-ro-1',
+          'ch-ro-1',
+          'Computing machinery must remain untouched by read-only scanners.',
+          'Verified read-only',
+          'span#kobo.1.1',
+          0,
+          'false',
+          '2026-11-01T10:00:00Z'
+        );
+      `);
+      koboDb.close();
+
+      const beforeLib = await readFile(libPath);
+      const beforeAnn = await readFile(annPath);
+      const beforeKobo = await readFile(koboPath);
+      const beforeLibStat = await stat(libPath);
+      const beforeAnnStat = await stat(annPath);
+      const beforeKoboStat = await stat(koboPath);
+
+      const abScan = await scanAppleBooksLocal({
+        libraryPath: libDir,
+        annotationPath: annDir,
+        previousSha256: null,
+      });
+      expect(abScan.status).toBe("changed");
+      if (abScan.status === "changed") {
+        expect(abScan.annotations).toHaveLength(1);
+        expect(abScan.annotations[0]?.title).toBe("Read Only Book");
+      }
+
+      const koboScan = await scanKoboUsb({
+        sqlitePath: koboPath,
+        previousSha256: null,
+      });
+      expect(koboScan.status).toBe("changed");
+      if (koboScan.status === "changed") {
+        expect(koboScan.bookmarks).toHaveLength(1);
+        expect(koboScan.bookmarks[0]?.title).toBe("Kobo Read Only");
+      }
+
+      expect(await readFile(libPath)).toEqual(beforeLib);
+      expect(await readFile(annPath)).toEqual(beforeAnn);
+      expect(await readFile(koboPath)).toEqual(beforeKobo);
+      expect((await stat(libPath)).mtimeMs).toBe(beforeLibStat.mtimeMs);
+      expect((await stat(annPath)).mtimeMs).toBe(beforeAnnStat.mtimeMs);
+      expect((await stat(koboPath)).mtimeMs).toBe(beforeKoboStat.mtimeMs);
+
+      const deniedOpener = async () => {
+        const err = Object.assign(new Error("EACCES: permission denied"), {
+          code: "EACCES",
+        });
+        throw err;
+      };
+      const deniedAb = await scanAppleBooksLocal({
+        libraryPath: libPath,
+        annotationPath: annPath,
+        previousSha256: null,
+        openReadOnlySqliteFn: deniedOpener,
+      });
+      expect(deniedAb.status).toBe("permission_denied");
+
+      const deniedKobo = await scanKoboUsb({
+        sqlitePath: koboPath,
+        previousSha256: null,
+        openReadOnlySqliteFn: deniedOpener,
+      });
+      expect(deniedKobo.status).toBe("permission_denied");
+
+      const corruptPath = join(scanDir, "corrupt.sqlite");
+      await writeFile(corruptPath, "not-a-valid-sqlite-database", "utf8");
+      const corruptKobo = await scanKoboUsb({
+        sqlitePath: corruptPath,
+        previousSha256: null,
+      });
+      expect(corruptKobo.status).toBe("corrupt");
+    } finally {
+      await rm(scanDir, { recursive: true, force: true });
+    }
+  });
+
+  test("scans Apple Books and Kobo SQLite via companion routes with bearer auth, -wal change detection, hash retention on 5xx, and 403/500 mapping [control:b30-desktop-sqlite-scanners] [criterion:B30-DESKTOP-UI-1]", async () => {
+    const scanDir = await mkdtemp(join(tmpdir(), "almetia-b30-wal-"));
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    let abWriter: Database | null = null;
+    let koboWriter: Database | null = null;
+
+    try {
+      const libPath = join(scanDir, "BKLibrary.sqlite");
+      const annPath = join(scanDir, "AEAnnotation.sqlite");
+      const koboPath = join(scanDir, "KoboReader.sqlite");
+
+      const libDb = new Database(libPath);
+      libDb.exec(`
+        CREATE TABLE ZBKLIBRARYASSET (ZASSETID TEXT, ZTITLE TEXT, ZAUTHOR TEXT);
+        INSERT INTO ZBKLIBRARYASSET VALUES ('asset-wal-1', 'WAL Book', 'Author One');
+      `);
+      libDb.close();
+
+      abWriter = new Database(annPath);
+      abWriter.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;");
+      abWriter.exec(`
+        CREATE TABLE ZAEANNOTATION (
+          ZANNOTATIONASSETID TEXT,
+          ZANNOTATIONSELECTEDTEXT TEXT,
+          ZANNOTATIONNOTE TEXT,
+          ZANNOTATIONSTYLE INTEGER,
+          ZANNOTATIONLOCATION TEXT,
+          ZFUTUREPROOFING5 TEXT,
+          ZANNOTATIONCREATIONDATE REAL,
+          ZANNOTATIONDELETED INTEGER
+        );
+        INSERT INTO ZAEANNOTATION VALUES (
+          'asset-wal-1',
+          'Initial Apple Books highlight.',
+          'First note',
+          1,
+          'loc-1',
+          'Ch 1',
+          780000000,
+          0
+        );
+      `);
+      abWriter.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+
+      koboWriter = new Database(koboPath);
+      koboWriter.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;");
+      koboWriter.exec(`
+        CREATE TABLE content (ContentID TEXT, Title TEXT, Attribution TEXT);
+        CREATE TABLE Bookmark (
+          BookmarkID TEXT,
+          VolumeID TEXT,
+          ContentID TEXT,
+          Text TEXT,
+          Annotation TEXT,
+          StartContainerPath TEXT,
+          Color INTEGER,
+          Hidden TEXT,
+          DateCreated TEXT
+        );
+        INSERT INTO content VALUES ('vol-wal-1', 'Kobo WAL Book', 'Author Two');
+        INSERT INTO content VALUES ('ch-wal-1', 'Chapter 1', NULL);
+        INSERT INTO Bookmark VALUES (
+          'bm-wal-1',
+          'vol-wal-1',
+          'ch-wal-1',
+          'Initial Kobo highlight.',
+          'First kobo note',
+          'span#kobo.1.1',
+          0,
+          'false',
+          '2026-11-01T10:00:00Z'
+        );
+      `);
+      koboWriter.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+
+      const token = generateLaunchToken();
+      let failAppleBooksOnce = true;
+      let failKoboOnce = true;
+      const uploadedAppleBooksCounts: number[] = [];
+      const uploadedKoboCounts: number[] = [];
+
+      const app = createCompanionApp({
+        launchToken: token,
+        store,
+        cloudApiBaseUrl: "http://cloud.local",
+        cloudAuthToken: "cloud-jwt-b30",
+        appleBooksLibraryPath: libPath,
+        appleBooksAnnotationPath: annPath,
+        koboUsbSqlitePath: koboPath,
+        fetchFn: async (url, init) => {
+          if (url.includes("/v1/ingestion/apple-books")) {
+            if (failAppleBooksOnce) {
+              failAppleBooksOnce = false;
+              return new Response("Upstream unavailable", { status: 503 });
+            }
+            const parsed = z
+              .object({ annotations: z.array(z.unknown()) })
+              .parse(JSON.parse(String(init?.body ?? "{}")));
+            uploadedAppleBooksCounts.push(parsed.annotations.length);
+            return new Response(
+              JSON.stringify({
+                documentsCreated: 1,
+                highlightsCreated: parsed.annotations.length,
+                highlightsSkipped: 0,
+              }),
+              { status: 200 },
+            );
+          }
+          if (url.includes("/v1/ingestion/kobo")) {
+            if (failKoboOnce) {
+              failKoboOnce = false;
+              return new Response("Upstream unavailable", { status: 503 });
+            }
+            const parsed = z
+              .object({ bookmarks: z.array(z.unknown()) })
+              .parse(JSON.parse(String(init?.body ?? "{}")));
+            uploadedKoboCounts.push(parsed.bookmarks.length);
+            return new Response(
+              JSON.stringify({
+                documentsCreated: 1,
+                highlightsCreated: parsed.bookmarks.length,
+                highlightsSkipped: 0,
+              }),
+              { status: 200 },
+            );
+          }
+          if (url.includes("/v1/sync/pull")) {
+            return new Response(
+              JSON.stringify({
+                cursorSeq: 1,
+                hasMore: false,
+                documents: [],
+                snapshots: [],
+                highlights: [],
+                recallCards: [],
+                notes: [],
+              }),
+              { status: 200 },
+            );
+          }
+          return new Response("Not found", { status: 404 });
+        },
+      });
+
+      expect(
+        (await app.request("/apple-books/scan-local", { method: "POST" }))
+          .status,
+      ).toBe(401);
+      expect(
+        (await app.request("/kobo/scan-usb", { method: "POST" })).status,
+      ).toBe(401);
+
+      const authHeaders = { authorization: `Bearer ${token}` };
+
+      const abFail = await app.request("/apple-books/scan-local", {
+        method: "POST",
+        headers: authHeaders,
+      });
+      expect(abFail.status).toBe(502);
+
+      const abRetry = await app.request("/apple-books/scan-local", {
+        method: "POST",
+        headers: authHeaders,
+      });
+      expect(abRetry.status).toBe(200);
+      expect(await abRetry.json()).toMatchObject({
+        status: "synced",
+        extractedCount: 1,
+      });
+
+      const abUnchanged = await app.request("/apple-books/scan-local", {
+        method: "POST",
+        headers: authHeaders,
+      });
+      expect(abUnchanged.status).toBe(200);
+      expect(await abUnchanged.json()).toMatchObject({ status: "unchanged" });
+
+      abWriter.exec(`
+        INSERT INTO ZAEANNOTATION VALUES (
+          'asset-wal-1',
+          'Uncheckpointed WAL Apple Books highlight.',
+          'Added in WAL',
+          2,
+          'loc-2',
+          'Ch 2',
+          780000100,
+          0
+        );
+      `);
+
+      const abWalChanged = await app.request("/apple-books/scan-local", {
+        method: "POST",
+        headers: authHeaders,
+      });
+      expect(abWalChanged.status).toBe(200);
+      expect(await abWalChanged.json()).toMatchObject({
+        status: "synced",
+        extractedCount: 2,
+      });
+      expect(uploadedAppleBooksCounts).toEqual([1, 2]);
+
+      const koboFail = await app.request("/kobo/scan-usb", {
+        method: "POST",
+        headers: authHeaders,
+      });
+      expect(koboFail.status).toBe(502);
+
+      const koboRetry = await app.request("/kobo/scan-usb", {
+        method: "POST",
+        headers: authHeaders,
+      });
+      expect(koboRetry.status).toBe(200);
+      expect(await koboRetry.json()).toMatchObject({
+        status: "synced",
+        extractedCount: 1,
+      });
+
+      const koboUnchanged = await app.request("/kobo/scan-usb", {
+        method: "POST",
+        headers: authHeaders,
+      });
+      expect(koboUnchanged.status).toBe(200);
+      expect(await koboUnchanged.json()).toMatchObject({ status: "unchanged" });
+
+      koboWriter.exec(`
+        INSERT INTO Bookmark VALUES (
+          'bm-wal-2',
+          'vol-wal-1',
+          'ch-wal-1',
+          'Uncheckpointed WAL Kobo highlight.',
+          'Added in WAL',
+          'span#kobo.2.1',
+          1,
+          'false',
+          '2026-11-02T10:00:00Z'
+        );
+      `);
+
+      const koboWalChanged = await app.request("/kobo/scan-usb", {
+        method: "POST",
+        headers: authHeaders,
+      });
+      expect(koboWalChanged.status).toBe(200);
+      expect(await koboWalChanged.json()).toMatchObject({
+        status: "synced",
+        extractedCount: 2,
+      });
+      expect(uploadedKoboCounts).toEqual([1, 2]);
+
+      const deniedApp = createCompanionApp({
+        launchToken: token,
+        store,
+        cloudApiBaseUrl: "http://cloud.local",
+        cloudAuthToken: "cloud-jwt-b30",
+        appleBooksLibraryPath: libPath,
+        appleBooksAnnotationPath: annPath,
+        koboUsbSqlitePath: koboPath,
+        openReadOnlySqliteFn: async () => {
+          throw Object.assign(new Error("EPERM: operation not permitted"), {
+            code: "EPERM",
+          });
+        },
+      });
+      expect(
+        (
+          await deniedApp.request("/apple-books/scan-local", {
+            method: "POST",
+            headers: authHeaders,
+          })
+        ).status,
+      ).toBe(403);
+      expect(
+        (
+          await deniedApp.request("/kobo/scan-usb", {
+            method: "POST",
+            headers: authHeaders,
+          })
+        ).status,
+      ).toBe(403);
+
+      const corruptFile = join(scanDir, "bad-kobo.sqlite");
+      await writeFile(corruptFile, "corrupt-bytes", "utf8");
+      const corruptApp = createCompanionApp({
+        launchToken: token,
+        store,
+        cloudApiBaseUrl: "http://cloud.local",
+        cloudAuthToken: "cloud-jwt-b30",
+        koboUsbSqlitePath: corruptFile,
+      });
+      expect(
+        (
+          await corruptApp.request("/kobo/scan-usb", {
+            method: "POST",
+            headers: authHeaders,
+          })
+        ).status,
+      ).toBe(500);
+    } finally {
+      abWriter?.close();
+      koboWriter?.close();
+      store.close();
+      await rm(scanDir, { recursive: true, force: true });
+    }
   });
 });

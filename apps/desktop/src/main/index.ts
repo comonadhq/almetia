@@ -16,6 +16,7 @@ import type {
   BrowserWindowConstructorOptions,
 } from "electron";
 import { z } from "zod";
+import type { OpenReadOnlySqliteFn } from "../companion/apple-books-local";
 import { startKindleUsbWatcher } from "../companion/kindle-usb";
 import {
   type CompanionFetch,
@@ -199,6 +200,10 @@ export interface DesktopCompanionBootstrapOptions {
   readonly cloudApiBaseUrl: string;
   readonly cloudAuthToken: string;
   readonly kindleUsbPath?: string;
+  readonly appleBooksLibraryPath?: string;
+  readonly appleBooksAnnotationPath?: string;
+  readonly koboUsbSqlitePath?: string;
+  readonly openReadOnlySqliteFn?: OpenReadOnlySqliteFn;
   readonly fetchFn?: CompanionFetch;
   readonly confirmDiscardPending?: (
     pendingCount: number,
@@ -286,6 +291,18 @@ export async function initializeDesktopCompanion(
       : {}),
     ...(options.kindleUsbPath !== undefined
       ? { kindleUsbPath: options.kindleUsbPath }
+      : {}),
+    ...(options.appleBooksLibraryPath !== undefined
+      ? { appleBooksLibraryPath: options.appleBooksLibraryPath }
+      : {}),
+    ...(options.appleBooksAnnotationPath !== undefined
+      ? { appleBooksAnnotationPath: options.appleBooksAnnotationPath }
+      : {}),
+    ...(options.koboUsbSqlitePath !== undefined
+      ? { koboUsbSqlitePath: options.koboUsbSqlitePath }
+      : {}),
+    ...(options.openReadOnlySqliteFn !== undefined
+      ? { openReadOnlySqliteFn: options.openReadOnlySqliteFn }
       : {}),
     fetchFn,
   });

@@ -17,6 +17,9 @@ export const CAPTURE_PROVIDERS = [
   "rss",
   "opml",
   "telegram",
+  "google_play_books",
+  "pocket",
+  "instapaper",
 ] as const;
 
 export const CaptureProviderSchema = z.enum(CAPTURE_PROVIDERS);
@@ -49,6 +52,9 @@ export const CAPTURE_UPLOAD_PROVIDERS = [
   "kobo",
   "newsletter",
   "opml",
+  "google_play_books",
+  "pocket",
+  "instapaper",
 ] as const;
 
 export const CaptureUploadProviderSchema = z.enum(CAPTURE_UPLOAD_PROVIDERS);

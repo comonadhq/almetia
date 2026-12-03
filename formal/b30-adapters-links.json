@@ -1,0 +1,35 @@
+{
+  "version": 1,
+  "specs": ["formal/b30-adapters-contract.md"],
+  "tests": [
+    "packages/connectors/src/adapter-capabilities.test.ts",
+    "apps/api/src/ingestion.test.ts",
+    "apps/desktop/src/companion/companion.test.ts"
+  ],
+  "links": [
+    {
+      "criterion": "B30-SQL-1",
+      "controls": ["b30-api-replay-idempotent"]
+    },
+    {
+      "criterion": "B30-CONNECTORS-1",
+      "controls": ["b30-adapter-capability-matrix"]
+    },
+    {
+      "criterion": "B30-DOORS-1",
+      "controls": [
+        "ingestion-idempotent",
+        "canonical-url",
+        "b30-api-replay-idempotent"
+      ]
+    },
+    {
+      "criterion": "B30-DESKTOP-UI-1",
+      "controls": [
+        "companion-auth-guard",
+        "b30-local-sqlite-readonly",
+        "b30-desktop-sqlite-scanners"
+      ]
+    }
+  ]
+}

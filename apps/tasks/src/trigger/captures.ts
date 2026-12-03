@@ -4,16 +4,22 @@ import {
   type CanonicalImportBatch,
   detectAttachmentFormat,
   extractInboxSlugFromRecipients,
+  GooglePlayBooksFormatSchema,
   type InboundNewsletterPayload,
   InboundNewsletterPayloadSchema,
+  InstapaperFormatSchema,
   KoboImportPayloadSchema,
   matchesEmailAllowlist,
+  PocketFormatSchema,
   parseAppleBooksAnnotations,
+  parseGooglePlayBooksExport,
   parseInboundNewsletter,
+  parseInstapaperExport,
   parseKindleClippings,
   parseKindleNotebookHighlightsHtml,
   parseKoboBookmarks,
   parseOpmlDocument,
+  parsePocketExport,
   parseReadwiseCsv,
   parseReadwiseReaderV3,
   parseReadwiseV2Export,
@@ -539,6 +545,7 @@ function stripCaptureEnvelopeKind(
 }
 
 interface ReplayLoadedUpload {
+  readonly filename: string;
   readonly contentText: string;
   readonly contentType: string;
 }
@@ -631,6 +638,69 @@ async function parseImportBatchFromCapture(
           ? JSON.parse(loadedUpload.contentText)
           : stripCaptureEnvelopeKind(payload);
       return parseKoboBookmarks(KoboImportPayloadSchema.parse(rawData));
+    }
+    case "google_play_books": {
+      const meta = z
+        .object({
+          format: GooglePlayBooksFormatSchema,
+          filename: z.string().optional(),
+          contentText: z.string().optional(),
+          contentBase64: z.string().optional(),
+        })
+        .parse(payload);
+      const filename = meta.filename ?? loadedUpload?.filename;
+      if (meta.format === "docx") {
+        const contentBase64 = loadedUpload?.contentText ?? meta.contentBase64;
+        if (contentBase64 === undefined) {
+          throw new Error("Missing Google Play Books DOCX payload");
+        }
+        return parseGooglePlayBooksExport({
+          format: "docx",
+          ...(filename !== undefined ? { filename } : {}),
+          contentBase64,
+        });
+      }
+      const contentText = loadedUpload?.contentText ?? meta.contentText;
+      if (contentText === undefined) {
+        throw new Error("Missing Google Play Books Notes payload");
+      }
+      return parseGooglePlayBooksExport({
+        format: meta.format,
+        ...(filename !== undefined ? { filename } : {}),
+        contentText,
+      });
+    }
+    case "pocket": {
+      const meta = z
+        .object({
+          format: PocketFormatSchema,
+          contentText: z.string().optional(),
+        })
+        .parse(payload);
+      const contentText = loadedUpload?.contentText ?? meta.contentText;
+      if (contentText === undefined) {
+        throw new Error("Missing Pocket export payload");
+      }
+      return parsePocketExport({
+        format: meta.format,
+        contentText,
+      });
+    }
+    case "instapaper": {
+      const meta = z
+        .object({
+          format: InstapaperFormatSchema,
+          contentText: z.string().optional(),
+        })
+        .parse(payload);
+      const contentText = loadedUpload?.contentText ?? meta.contentText;
+      if (contentText === undefined) {
+        throw new Error("Missing Instapaper export payload");
+      }
+      return parseInstapaperExport({
+        format: meta.format,
+        contentText,
+      });
     }
     case "newsletter": {
       if (loadedUpload !== null) {
@@ -2140,6 +2210,7 @@ export async function executeCaptureReplay(
         async (tx) => {
           const rows = await tx
             .select({
+              filename: captureUploads.filename,
               contentText: captureUploads.contentText,
               contentType: captureUploads.contentType,
             })
