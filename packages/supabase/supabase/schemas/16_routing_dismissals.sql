@@ -68,3 +68,34 @@ create policy project_routing_dismissals_agent_select on public.project_routing_
 revoke all on table public.project_routing_dismissals from public, anon, authenticated, almetia_agent;
 grant select, insert, delete on table public.project_routing_dismissals to authenticated;
 grant select on table public.project_routing_dismissals to almetia_agent;
+
+create or replace function private.highlight_routing_eligible(target_highlight_id uuid)
+returns boolean
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select exists (
+    select 1
+    from public.highlights h
+    left join public.documents d
+      on d.space_id = h.space_id
+     and d.id = h.document_id
+    where h.id = target_highlight_id
+      and h.deleted_at is null
+      and h.space_id in (select private.space_ids_for_user())
+      and h.id in (select private.grant_highlight_ids('highlights:read'))
+      and (
+        h.document_id is null
+        or (
+          d.id is not null
+          and d.deleted_at is null
+          and d.reading_status <> 'discarded'
+        )
+      )
+  )
+$$;
+
+revoke all on function private.highlight_routing_eligible(uuid) from public, anon, authenticated;
+grant execute on function private.highlight_routing_eligible(uuid) to almetia_agent;

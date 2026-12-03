@@ -63,11 +63,14 @@ describe("B31 routing API service, non-endorsement, and agent isolation", () => 
   let docInGrantedAId = "";
   let docInUngrantedCId = "";
   let standaloneHlId = "";
+  let activeParentHlId = "";
+  let discardedParentHlId = "";
   let lapsedDocId = "";
   let lapsedProjId = "";
 
   let agentPatFull = "";
   let agentPatNoHighlights = "";
+  let agentPatHighlightsOnly = "";
 
   beforeAll(async () => {
     spaceDb = bootSpaceDb({ connectionString: DB_URL, max: 3 });
@@ -245,34 +248,64 @@ describe("B31 routing API service, non-endorsement, and agent isolation", () => 
         docInGrantedAId = dInA.id;
         docInUngrantedCId = dInC.id;
 
-        const [hlStandalone, hlStubOnly] = await tx
-          .insert(highlights)
-          .values([
-            {
-              spaceId,
-              documentId: null,
-              text: "LSM-tree compaction trades write amplification against write-ahead log durability.",
-              contentHash: "b31-api-standalone-hl",
-              provenance: "unverified",
-              attributedWork: "Database Internals",
-            },
-            {
-              spaceId,
-              documentId: null,
-              text: "Replicated state machines with Raft consensus quorums rely on monotonic term numbers.",
-              contentHash: "b31-api-stub-hl",
-              provenance: "unverified",
-              attributedWork: "Hidden Highlight Source",
-            },
-          ])
-          .returning({ id: highlights.id });
-        if (!hlStandalone || !hlStubOnly) {
+        const [hlStandalone, hlStubOnly, hlActiveParent, hlDiscardedParent] =
+          await tx
+            .insert(highlights)
+            .values([
+              {
+                spaceId,
+                documentId: null,
+                text: "LSM-tree compaction trades write amplification against write-ahead log durability.",
+                contentHash: "b31-api-standalone-hl",
+                provenance: "unverified",
+                attributedWork: "Database Internals",
+              },
+              {
+                spaceId,
+                documentId: null,
+                text: "Replicated state machines with Raft consensus quorums rely on monotonic term numbers.",
+                contentHash: "b31-api-stub-hl",
+                provenance: "unverified",
+                attributedWork: "Hidden Highlight Source",
+              },
+              {
+                spaceId,
+                documentId: docInGrantedAId,
+                text: "LSM-tree compaction, write-ahead logs, and Raft consensus durability notes.",
+                contentHash: "b31-api-active-parent-hl",
+              },
+              {
+                spaceId,
+                documentId: discardedDocId,
+                text: "LSM-tree compaction, write-ahead logs, and Raft consensus durability notes.",
+                contentHash: "b31-api-discarded-parent-hl",
+              },
+            ])
+            .returning({ id: highlights.id });
+        if (
+          !hlStandalone ||
+          !hlStubOnly ||
+          !hlActiveParent ||
+          !hlDiscardedParent
+        ) {
           throw new Error("Expected seeded highlights");
         }
         standaloneHlId = hlStandalone.id;
+        activeParentHlId = hlActiveParent.id;
+        discardedParentHlId = hlDiscardedParent.id;
 
         await tx.insert(projectItems).values([
           { spaceId, projectId: projGrantedAId, documentId: docInGrantedAId },
+          {
+            spaceId,
+            projectId: projGrantedAId,
+            highlightId: activeParentHlId,
+          },
+          {
+            spaceId,
+            projectId: projGrantedAId,
+            highlightId: discardedParentHlId,
+          },
           { spaceId, projectId: projGrantedBId, documentId: dInB.id },
           { spaceId, projectId: projStubOnlyId, highlightId: hlStubOnly.id },
           {
@@ -379,7 +412,21 @@ describe("B31 routing API service, non-endorsement, and agent isolation", () => 
       )
       returning id
     `;
-    if (!tokFull || !tokNoHl) throw new Error("Expected agent PAT tokens");
+    // Agent PAT 3: Granted Projects A and B with projects:read and highlights:read ONLY (NO documents:read!)
+    agentPatHighlightsOnly = "alm_pat_b31_agent_hl_only_token_1234567890";
+    const [tokHlOnly] = await spaceDb.client<{ id: string }[]>`
+      insert into private.api_tokens (space_id, name, token_hash, scopes)
+      values (
+        ${spaceId},
+        'B31 Agent Highlights Only',
+        ${sha256Hex(agentPatHighlightsOnly)},
+        ${["projects:read", "highlights:read"]}
+      )
+      returning id
+    `;
+    if (!tokFull || !tokNoHl || !tokHlOnly) {
+      throw new Error("Expected agent PAT tokens");
+    }
 
     await createAgentGrant(spaceDb, ownerPrincipal, {
       projectIds: [projGrantedAId as ProjectId, projGrantedBId as ProjectId],
@@ -398,6 +445,13 @@ describe("B31 routing API service, non-endorsement, and agent isolation", () => 
       operations: ["projects:read", "documents:read", "brain:read"],
       credential: { kind: "pat", apiTokenId: tokNoHl.id },
       label: "B31 No Highlights",
+      expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+    });
+    await createAgentGrant(spaceDb, ownerPrincipal, {
+      projectIds: [projGrantedAId as ProjectId, projGrantedBId as ProjectId],
+      operations: ["projects:read", "highlights:read"],
+      credential: { kind: "pat", apiTokenId: tokHlOnly.id },
+      label: "B31 Highlights Only",
       expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
     });
   });
@@ -678,6 +732,38 @@ describe("B31 routing API service, non-endorsement, and agent isolation", () => 
     expect(agentNoHl.suggestions.map((s) => s.projectId)).not.toContain(
       projStubOnlyId,
     );
+
+    // 3b. Agent with projects:read + highlights:read (NO documents:read) routes active-parent Highlights and excludes discarded-parent Highlights
+    const agentActiveHlResp = await app.request(
+      `/v1/projects/suggestions/item?highlightId=${activeParentHlId}&limit=5`,
+      { headers: { authorization: `Bearer ${agentPatHighlightsOnly}` } },
+    );
+    expect(agentActiveHlResp.status).toBe(200);
+    expect(
+      SuggestForItemOutputSchema.parse(
+        await agentActiveHlResp.json(),
+      ).suggestions.map((s) => s.projectId),
+    ).toEqual([projGrantedBId]);
+
+    const ownerDiscardedHlResp = await app.request(
+      `/v1/projects/suggestions/item?highlightId=${discardedParentHlId}&limit=5`,
+      { headers: { authorization: `Bearer ${ownerJwt}` } },
+    );
+    expect(ownerDiscardedHlResp.status).toBe(200);
+    expect(
+      SuggestForItemOutputSchema.parse(await ownerDiscardedHlResp.json())
+        .suggestions,
+    ).toEqual([]);
+
+    const agentDiscardedHlResp = await app.request(
+      `/v1/projects/suggestions/item?highlightId=${discardedParentHlId}&limit=5`,
+      { headers: { authorization: `Bearer ${agentPatHighlightsOnly}` } },
+    );
+    expect(agentDiscardedHlResp.status).toBe(200);
+    expect(
+      SuggestForItemOutputSchema.parse(await agentDiscardedHlResp.json())
+        .suggestions,
+    ).toEqual([]);
 
     // 4. Owner-only doors reject almetia_agent (403) and stay omitted from agent MCP tools/list
     const agentInboxResp = await app.request("/v1/projects/suggestions/inbox", {

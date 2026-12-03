@@ -447,6 +447,7 @@ const HighlightSubjectRowSchema = z.object({
   attributed_to: z.string().nullable(),
   document_title: z.string().nullable(),
   document_reading_status: z.string().nullable(),
+  routing_eligible: z.boolean(),
 });
 
 const TextRowSchema = z.object({
@@ -495,6 +496,7 @@ async function loadSubjectInTx(
   },
   spaceId: string,
   target: RawRoutingTarget,
+  isAgent: boolean,
 ): Promise<SubjectLoadOutcome> {
   if (target.kind === "document") {
     const docRaw = await tx.execute(sql`
@@ -578,6 +580,10 @@ async function loadSubjectInTx(
     };
   }
 
+  const routingEligibleExpr = isAgent
+    ? sql`private.highlight_routing_eligible(h.id)`
+    : sql`(h.document_id is null or (d.id is not null and d.reading_status <> 'discarded'))`;
+
   const hlRaw = await tx.execute(sql`
     select
       h.id::text as id,
@@ -588,7 +594,8 @@ async function loadSubjectInTx(
       h.attributed_work as attributed_work,
       h.attributed_to as attributed_to,
       d.title as document_title,
-      d.reading_status as document_reading_status
+      d.reading_status as document_reading_status,
+      ${routingEligibleExpr} as routing_eligible
     from public.highlights h
     left join public.documents d
       on d.space_id = h.space_id
@@ -602,7 +609,7 @@ async function loadSubjectInTx(
   const hlRow = Array.from(hlRaw)[0];
   if (hlRow === undefined) return { status: "not_found" };
   const hl = HighlightSubjectRowSchema.parse(hlRow);
-  if (hl.document_reading_status === "discarded") {
+  if (!hl.routing_eligible || hl.document_reading_status === "discarded") {
     return { status: "discarded" };
   }
 
@@ -644,6 +651,7 @@ async function loadSubjectInTx(
 export function loadRoutingSubjectSignals(
   input: LoadRoutingSubjectSignalsInput,
 ): Effect.Effect<RoutingSubjectSignalsResult, RetrievalError, SpaceDbService> {
+  const isAgent = input.claims?.role === "almetia_agent";
   return withSpaceTxEffect(
     input.claims ?? { userId: input.userId, role: "authenticated" },
     (tx) =>
@@ -653,6 +661,7 @@ export function loadRoutingSubjectSignals(
             tx,
             input.spaceId,
             input.target,
+            isAgent,
           );
           if (outcome.status !== "ok") return outcome;
           return {
@@ -697,6 +706,8 @@ export function scoreProjectRouting(
   const limit = Math.max(1, Math.min(10, input.limit ?? 3));
   const candidateLimit = Math.max(limit * 3, 10);
 
+  const isAgent = input.claims?.role === "almetia_agent";
+
   return withSpaceTxEffect(
     input.claims ?? { userId: input.userId, role: "authenticated" },
     (tx) =>
@@ -706,6 +717,7 @@ export function scoreProjectRouting(
             tx,
             input.spaceId,
             input.target,
+            isAgent,
           );
           if (subject.status === "not_found") {
             return { status: "not_found" as const };
@@ -730,7 +742,6 @@ export function scoreProjectRouting(
             };
           }
 
-          const isAgent = input.claims?.role === "almetia_agent";
           const projectFilter =
             input.projectId !== undefined
               ? sql`and p.id = ${input.projectId}::uuid`

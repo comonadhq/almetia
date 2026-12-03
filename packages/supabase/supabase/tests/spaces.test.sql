@@ -1,6 +1,6 @@
 begin;
 
-select plan(318);
+select plan(321);
 
 -- [control:pgtap-space-isolation] [criterion:RLS-1]
 -- 1. All 24 public tables enforce FORCE ROW LEVEL SECURITY.
@@ -2855,6 +2855,7 @@ create temp table _b31 (
   doc_inbox uuid,
   doc_b uuid,
   hl_granted uuid,
+  hl_discarded_parent uuid,
   hl_inbox uuid,
   hl_b uuid,
   grant_id uuid
@@ -2871,9 +2872,11 @@ declare
   p_u uuid;
   p_b uuid;
   d_g uuid;
+  d_disc uuid;
   d_i uuid;
   d_b uuid;
   h_g uuid;
+  h_disc uuid;
   h_i uuid;
   h_b uuid;
   tok_id uuid;
@@ -2893,19 +2896,23 @@ begin
   insert into public.documents (space_id, kind, title, reading_status, brain_status)
     values (s_a, 'web', 'Granted Doc', 'archived', 'evergreen') returning id into d_g;
   insert into public.documents (space_id, kind, title, reading_status, brain_status)
+    values (s_a, 'web', 'Discarded Parent Doc', 'discarded', 'none') returning id into d_disc;
+  insert into public.documents (space_id, kind, title, reading_status, brain_status)
     values (s_a, 'web', 'Unassigned Inbox Doc', 'inbox', 'none') returning id into d_i;
   insert into public.documents (space_id, kind, title, reading_status, brain_status)
     values (s_b, 'web', 'Space B Doc', 'inbox', 'none') returning id into d_b;
 
   insert into public.highlights (space_id, document_id, text, provenance, content_hash)
     values (s_a, null, 'Granted Standalone Highlight', 'unverified', 'b31-hl-granted') returning id into h_g;
+  insert into public.highlights (space_id, document_id, text, content_hash)
+    values (s_a, d_disc, 'Highlight on Discarded Doc', 'b31-hl-disc-parent') returning id into h_disc;
   insert into public.highlights (space_id, document_id, text, provenance, content_hash)
     values (s_a, null, 'Unassigned Standalone Highlight', 'unverified', 'b31-hl-inbox') returning id into h_i;
   insert into public.highlights (space_id, document_id, text, provenance, content_hash)
     values (s_b, null, 'Space B Highlight', 'unverified', 'b31-hl-b') returning id into h_b;
 
   insert into public.project_items (space_id, project_id, document_id) values (s_a, p_g1, d_g);
-  insert into public.project_items (space_id, project_id, highlight_id) values (s_a, p_g1, h_g);
+  insert into public.project_items (space_id, project_id, highlight_id) values (s_a, p_g1, h_g), (s_a, p_g1, h_disc);
 
   insert into private.api_tokens (space_id, name, token_hash, scopes)
     values (s_a, 'b31-agent-tok', encode(sha256('b31-agent-secret'::bytea), 'hex'), array['projects:read', 'documents:read', 'highlights:read'])
@@ -2916,7 +2923,7 @@ begin
   insert into public.agent_grant_projects (space_id, grant_id, project_id)
     values (s_a, g_id, p_g1), (s_a, g_id, p_g2);
 
-  insert into _b31 values (s_a, s_b, p_g1, p_g2, p_u, p_b, d_g, d_i, d_b, h_g, h_i, h_b, g_id);
+  insert into _b31 values (s_a, s_b, p_g1, p_g2, p_u, p_b, d_g, d_i, d_b, h_g, h_disc, h_i, h_b, g_id);
 end $seed_b31$;
 
 grant select on table _b31 to authenticated, almetia_agent, anon;
@@ -3052,11 +3059,30 @@ select throws_ok(
   'almetia_agent cannot write public.project_routing_dismissals'
 );
 
+select is(
+  (select private.highlight_routing_eligible(hl_granted) from _b31),
+  true,
+  'private.highlight_routing_eligible allows granted active highlight for almetia_agent'
+);
+
+select is(
+  (select private.highlight_routing_eligible(hl_discarded_parent) from _b31),
+  false,
+  'private.highlight_routing_eligible rejects granted highlight whose parent document is discarded'
+);
+
 reset role;
 update public.spaces set plan = 'lapsed' where id = (select space_a from _b31);
 select set_config('request.jwt.claim.sub', 'b3100001-1111-4111-8111-111111111111', true);
 select set_config('request.jwt.claims', '{"sub":"b3100001-1111-4111-8111-111111111111","role":"authenticated"}', true);
 set local role authenticated;
+
+select throws_ok(
+  $$select private.highlight_routing_eligible(hl_granted) from _b31$$,
+  '42501',
+  null,
+  'authenticated role cannot execute private.highlight_routing_eligible'
+);
 
 select throws_ok(
   $$insert into public.project_routing_dismissals (space_id, project_id, document_id)
