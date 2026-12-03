@@ -842,4 +842,52 @@ describe("B24 +alias parsing, RFC 5322 allowlist, and bounded attachment extract
       expect(bombRes.code).toBe("bomb_detected");
     }
   });
+
+  test("enforces an extraction-wide budget across multiple ToUnicode CMap streams", () => {
+    const cmapBody = [
+      "begincmap",
+      "1 begincodespacerange",
+      "<0000> <FFFF>",
+      "endcodespacerange",
+      "1 beginbfrange",
+      "<0000> <0FFF> <0041>",
+      "endbfrange",
+      "endcmap",
+    ].join("\n");
+    const fontRefs: string[] = [];
+    const parts: string[] = [
+      "%PDF-1.4",
+      "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj",
+      "2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj",
+    ];
+    for (let idx = 0; idx < 30; idx += 1) {
+      const fontObjNum = 10 + idx * 2;
+      const cmapObjNum = fontObjNum + 1;
+      fontRefs.push(`/F${String(idx)} ${String(fontObjNum)} 0 R`);
+      parts.push(
+        `${String(fontObjNum)} 0 obj << /Type /Font /Subtype /Type0 /Encoding /Identity-H /ToUnicode ${String(cmapObjNum)} 0 R >> endobj`,
+      );
+      parts.push(
+        `${String(cmapObjNum)} 0 obj << /Length ${String(cmapBody.length)} >> stream\n${cmapBody}\nendstream endobj`,
+      );
+    }
+    const contentStream = "BT /F0 12 Tf <0000> Tj ET";
+    parts.splice(
+      3,
+      0,
+      `3 0 obj << /Type /Page /Parent 2 0 R /Resources << /Font << ${fontRefs.join(" ")} >> >> /Contents 4 0 R >> endobj`,
+      `4 0 obj << /Length ${String(contentStream.length)} >> stream\n${contentStream}\nendstream endobj`,
+    );
+    parts.push("trailer << /Root 1 0 R >>", "%%EOF");
+
+    const res = extractEmailAttachment({
+      filename: "multi-cmap-bomb.pdf",
+      contentType: "application/pdf",
+      bytes: Buffer.from(parts.join("\n"), "latin1"),
+    });
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.code).toBe("bomb_detected");
+    }
+  });
 });

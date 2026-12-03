@@ -193,6 +193,8 @@ interface PdfResourceCaches {
   readonly xObjectDictCache: Map<string, ReadonlyMap<string, string>>;
   readonly resourcesCache: Map<string, PdfResolvedResources>;
   entriesRemaining: number;
+  cmapEntriesRemaining: number;
+  cmapBytesRemaining: number;
 }
 
 interface PdfFormExpansionState {
@@ -376,23 +378,31 @@ function incrementUtf16BeHex(baseHex: string, delta: number): string {
   return prefix + String.fromCharCode(lastUnit);
 }
 
-function parseToUnicodeCMap(cmapText: string): PdfToUnicodeCMap | null {
+type ParseCMapResult =
+  | { readonly ok: true; readonly cmap: PdfToUnicodeCMap | null }
+  | { readonly ok: false; readonly reason: "budget_exceeded" };
+
+function parseToUnicodeCMap(
+  cmapText: string,
+  caches: PdfResourceCaches,
+): ParseCMapResult {
   const map = new Map<string, PdfCMapEntry>();
   const lengths = new Set<number>();
-  let totalMappedBytes = 0;
 
   const setMapped = (key: string, decoded: string): boolean => {
     if (decoded.length === 0) return true;
     const utf8Bytes = Buffer.byteLength(decoded, "utf8");
     const existing = map.get(key);
-    const nextTotal = totalMappedBytes - (existing?.utf8Bytes ?? 0) + utf8Bytes;
+    const entryDelta = existing === undefined ? 1 : 0;
+    const byteDelta = utf8Bytes - (existing?.utf8Bytes ?? 0);
     if (
-      (existing === undefined && map.size >= MAX_CMAP_ENTRIES) ||
-      nextTotal > MAX_CMAP_TOTAL_BYTES
+      entryDelta > caches.cmapEntriesRemaining ||
+      byteDelta > caches.cmapBytesRemaining
     ) {
       return false;
     }
-    totalMappedBytes = nextTotal;
+    caches.cmapEntriesRemaining -= entryDelta;
+    caches.cmapBytesRemaining -= byteDelta;
     map.set(key, { text: decoded, utf8Bytes });
     return true;
   };
@@ -425,7 +435,9 @@ function parseToUnicodeCMap(cmapText: string): PdfToUnicodeCMap | null {
       if (srcHex.length >= 2 && srcHex.length % 2 === 0) {
         const decoded = decodeUtf16BeHex(dstHex);
         if (decoded.length > 0) {
-          if (!setMapped(srcHex, decoded)) return null;
+          if (!setMapped(srcHex, decoded)) {
+            return { ok: false, reason: "budget_exceeded" };
+          }
           lengths.add(srcHex.length / 2);
         }
       }
@@ -465,7 +477,7 @@ function parseToUnicodeCMap(cmapText: string): PdfToUnicodeCMap | null {
                 .padStart(startHex.length, "0");
               const decoded = incrementUtf16BeHex(dstStartHex, offset);
               if (decoded.length > 0 && !setMapped(key, decoded)) {
-                return null;
+                return { ok: false, reason: "budget_exceeded" };
               }
             }
           } else if (dstArrayRaw !== undefined) {
@@ -485,7 +497,7 @@ function parseToUnicodeCMap(cmapText: string): PdfToUnicodeCMap | null {
                 .padStart(startHex.length, "0");
               const decoded = decodeUtf16BeHex(dstHex);
               if (decoded.length > 0 && !setMapped(key, decoded)) {
-                return null;
+                return { ok: false, reason: "budget_exceeded" };
               }
             }
           }
@@ -496,12 +508,12 @@ function parseToUnicodeCMap(cmapText: string): PdfToUnicodeCMap | null {
     rangeMatch = bfRangeRe.exec(cmapText);
   }
 
-  if (map.size === 0) return null;
+  if (map.size === 0) return { ok: true, cmap: null };
   const codeLengths = Array.from(lengths)
     .filter((len) => len >= 1 && len <= 4)
     .sort((a, b) => b - a);
-  if (codeLengths.length === 0) return null;
-  return { map, codeLengths };
+  if (codeLengths.length === 0) return { ok: true, cmap: null };
+  return { ok: true, cmap: { map, codeLengths } };
 }
 
 function extractBalancedPdfDict(src: string, openIndex: number): string | null {
@@ -563,22 +575,30 @@ function findDictEntryValue(
 function resolveFontDecoderFromDict(
   fontDict: string,
   objects: ReadonlyMap<string, PdfIndirectObject>,
-  cmapCache: Map<string, PdfToUnicodeCMap | null>,
-): PdfFontDecoder {
+  caches: PdfResourceCaches,
+): PdfFontDecoder | null {
   const isCidFont =
     /\/Subtype\s*\/(?:Type0|CIDFontType0|CIDFontType2)\b/.test(fontDict) ||
     /\/Encoding\s*\/Identity-[HV]\b/.test(fontDict);
 
   const toUnicodeRef = findDictEntryValue(fontDict, "ToUnicode");
   if (toUnicodeRef?.kind === "ref") {
-    let cmap = cmapCache.get(toUnicodeRef.key);
+    let cmap = caches.cmapCache.get(toUnicodeRef.key);
     if (cmap === undefined) {
       const cmapObj = objects.get(toUnicodeRef.key);
-      cmap =
-        cmapObj?.streamBytes !== null && cmapObj?.streamBytes !== undefined
-          ? parseToUnicodeCMap(cmapObj.streamBytes.toString("latin1"))
-          : null;
-      cmapCache.set(toUnicodeRef.key, cmap);
+      if (cmapObj?.streamBytes !== null && cmapObj?.streamBytes !== undefined) {
+        const parsed = parseToUnicodeCMap(
+          cmapObj.streamBytes.toString("latin1"),
+          caches,
+        );
+        if (!parsed.ok) {
+          return null;
+        }
+        cmap = parsed.cmap;
+      } else {
+        cmap = null;
+      }
+      caches.cmapCache.set(toUnicodeRef.key, cmap);
     }
     if (cmap !== null) {
       return { kind: "cmap", cmap };
@@ -631,10 +651,13 @@ function parseFontMapFromFontDict(
         if (inlineDict !== null) {
           if (caches.entriesRemaining <= 0) return null;
           caches.entriesRemaining -= 1;
-          out.set(
-            fontName,
-            resolveFontDecoderFromDict(inlineDict, objects, caches.cmapCache),
+          const decoder = resolveFontDecoderFromDict(
+            inlineDict,
+            objects,
+            caches,
           );
+          if (decoder === null) return null;
+          out.set(fontName, decoder);
           i = cursor + inlineDict.length;
           continue;
         }
@@ -648,11 +671,13 @@ function parseFontMapFromFontDict(
           caches.entriesRemaining -= 1;
           let decoder = caches.fontDecoderCache.get(targetKey);
           if (decoder === undefined) {
-            decoder = resolveFontDecoderFromDict(
+            const resolved = resolveFontDecoderFromDict(
               targetObj.dictText,
               objects,
-              caches.cmapCache,
+              caches,
             );
+            if (resolved === null) return null;
+            decoder = resolved;
             caches.fontDecoderCache.set(targetKey, decoder);
           }
           out.set(fontName, decoder);
@@ -1622,6 +1647,8 @@ function extractPdfAttachment(
     xObjectDictCache: new Map(),
     resourcesCache: new Map(),
     entriesRemaining: MAX_PDF_RESOURCE_ENTRIES,
+    cmapEntriesRemaining: MAX_CMAP_ENTRIES,
+    cmapBytesRemaining: MAX_CMAP_TOTAL_BYTES,
   };
 
   const orderedPagesResult = collectOrderedPdfPages(
