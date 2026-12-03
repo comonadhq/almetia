@@ -3002,6 +3002,180 @@ function extractEpubAttachment(
   };
 }
 
+function parseCharsetFromContentType(
+  contentType?: string | null,
+): string | null {
+  if (!contentType) return null;
+  const match = /;\s*charset\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s;]+))/i.exec(
+    contentType,
+  );
+  const raw = (match?.[1] ?? match?.[2] ?? match?.[3] ?? "").trim();
+  return raw.length > 0 ? raw : null;
+}
+
+function sniffHtmlMetaCharset(bytes: Uint8Array): string | null {
+  const head = Buffer.from(
+    bytes.buffer,
+    bytes.byteOffset,
+    Math.min(bytes.byteLength, 2048),
+  ).toString("latin1");
+  const direct =
+    /<meta\b[^>]*\bcharset\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"';/>]+))/i.exec(
+      head,
+    );
+  const directRaw = (direct?.[1] ?? direct?.[2] ?? direct?.[3] ?? "").trim();
+  if (directRaw.length > 0) return directRaw;
+
+  for (const tagMatch of head.matchAll(/<meta\b[^>]*>/gi)) {
+    const tag = tagMatch[0];
+    if (
+      !/\bhttp-equiv\s*=\s*(?:"content-type"|'content-type'|content-type\b)/i.test(
+        tag,
+      )
+    ) {
+      continue;
+    }
+    const contentMatch =
+      /\bcontent\s*=\s*(?:"[^"]*;\s*charset\s*=\s*([^"\s;]+)|'[^']*;\s*charset\s*=\s*([^'\s;]+))/i.exec(
+        tag,
+      );
+    const httpRaw = (contentMatch?.[1] ?? contentMatch?.[2] ?? "").trim();
+    if (httpRaw.length > 0) return httpRaw;
+  }
+  return null;
+}
+
+type SupportedTextDecoderEncoding = NonNullable<
+  ConstructorParameters<typeof TextDecoder>[0]
+>;
+
+const SUPPORTED_TEXT_CHARSETS: ReadonlyMap<
+  string,
+  SupportedTextDecoderEncoding
+> = new Map<string, SupportedTextDecoderEncoding>([
+  ["utf-8", "utf-8"],
+  ["utf8", "utf-8"],
+  ["unicode11utf8", "utf-8"],
+  ["ascii", "windows-1252"],
+  ["us-ascii", "windows-1252"],
+  ["iso-8859-1", "windows-1252"],
+  ["iso88591", "windows-1252"],
+  ["latin1", "windows-1252"],
+  ["latin-1", "windows-1252"],
+  ["l1", "windows-1252"],
+  ["windows-1252", "windows-1252"],
+  ["cp1252", "windows-1252"],
+  ["x-cp1252", "windows-1252"],
+  ["iso-8859-2", "iso-8859-2"],
+  ["iso-8859-3", "iso-8859-3"],
+  ["iso-8859-4", "iso-8859-4"],
+  ["iso-8859-5", "iso-8859-5"],
+  ["iso-8859-6", "iso-8859-6"],
+  ["iso-8859-7", "iso-8859-7"],
+  ["iso-8859-8", "iso-8859-8"],
+  ["iso-8859-10", "iso-8859-10"],
+  ["iso-8859-13", "iso-8859-13"],
+  ["iso-8859-14", "iso-8859-14"],
+  ["iso-8859-15", "iso-8859-15"],
+  ["latin9", "iso-8859-15"],
+  ["iso-8859-16", "iso-8859-16"],
+  ["windows-1250", "windows-1250"],
+  ["windows-1251", "windows-1251"],
+  ["windows-1253", "windows-1253"],
+  ["windows-1254", "windows-1254"],
+  ["windows-1255", "windows-1255"],
+  ["windows-1256", "windows-1256"],
+  ["windows-1257", "windows-1257"],
+  ["windows-1258", "windows-1258"],
+  ["koi8-r", "koi8-r"],
+  ["koi8-u", "koi8-u"],
+  ["macintosh", "macintosh"],
+  ["mac", "macintosh"],
+  ["utf-16le", "utf-16le"],
+  ["utf16le", "utf-16le"],
+  ["utf-16", "utf-16le"],
+  ["utf-16be", "utf-16be"],
+  ["utf16be", "utf-16be"],
+  ["shift_jis", "shift-jis"],
+  ["shift-jis", "shift-jis"],
+  ["sjis", "shift-jis"],
+  ["euc-jp", "euc-jp"],
+  ["iso-2022-jp", "iso-2022-jp"],
+  ["gbk", "gbk"],
+  ["gb2312", "gbk"],
+  ["gb18030", "gb18030"],
+  ["big5", "big5"],
+  ["euc-kr", "euc-kr"],
+]);
+
+function decodeTextAttachmentBytes(
+  bytes: Uint8Array,
+  contentType: string | null | undefined,
+  allowHtmlMetaSniff: boolean,
+): { readonly ok: true; readonly text: string } | FailedAttachmentExtraction {
+  if (
+    bytes.byteLength >= 4 &&
+    ((bytes[0] === 0x00 &&
+      bytes[1] === 0x00 &&
+      bytes[2] === 0xfe &&
+      bytes[3] === 0xff) ||
+      (bytes[0] === 0xff &&
+        bytes[1] === 0xfe &&
+        bytes[2] === 0x00 &&
+        bytes[3] === 0x00))
+  ) {
+    return {
+      ok: false,
+      code: "unsupported_encoding",
+      message: "UTF-32 text attachments are not supported",
+    };
+  }
+
+  let declaredRaw: string | null = null;
+  let resolvedEncoding: SupportedTextDecoderEncoding | null = null;
+  if (
+    bytes.byteLength >= 3 &&
+    bytes[0] === 0xef &&
+    bytes[1] === 0xbb &&
+    bytes[2] === 0xbf
+  ) {
+    resolvedEncoding = "utf-8";
+  } else if (bytes.byteLength >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
+    resolvedEncoding = "utf-16le";
+  } else if (bytes.byteLength >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
+    resolvedEncoding = "utf-16be";
+  } else {
+    declaredRaw =
+      parseCharsetFromContentType(contentType) ??
+      (allowHtmlMetaSniff ? sniffHtmlMetaCharset(bytes) : null);
+    if (declaredRaw === null) {
+      resolvedEncoding = "utf-8";
+    } else {
+      resolvedEncoding =
+        SUPPORTED_TEXT_CHARSETS.get(declaredRaw.toLowerCase()) ?? null;
+    }
+  }
+
+  if (resolvedEncoding === null) {
+    return {
+      ok: false,
+      code: "unsupported_encoding",
+      message: `Unsupported attachment charset "${declaredRaw ?? ""}"`,
+    };
+  }
+
+  try {
+    const decoder = new TextDecoder(resolvedEncoding, { fatal: true });
+    return { ok: true, text: decoder.decode(bytes) };
+  } catch {
+    return {
+      ok: false,
+      code: "unsupported_encoding",
+      message: `Unable to decode attachment using charset "${declaredRaw ?? resolvedEncoding}"`,
+    };
+  }
+}
+
 /** Extracts HTML, Markdown, plain text, PDF, or EPUB email attachments inline within strict byte and bomb bounds. */
 export function extractEmailAttachment(
   input: EmailAttachmentInput,
@@ -3032,11 +3206,13 @@ export function extractEmailAttachment(
 
   switch (format) {
     case "html": {
-      const html = Buffer.from(
-        input.bytes.buffer,
-        input.bytes.byteOffset,
-        input.bytes.byteLength,
-      ).toString("utf8");
+      const decoded = decodeTextAttachmentBytes(
+        input.bytes,
+        input.contentType,
+        true,
+      );
+      if (!decoded.ok) return decoded;
+      const html = decoded.text;
       const markdownBody = normalizePlainText(htmlToCleanMarkdown(html));
       if (markdownBody.length === 0) {
         return {
@@ -3057,12 +3233,13 @@ export function extractEmailAttachment(
     }
     case "markdown":
     case "text": {
-      const raw = Buffer.from(
-        input.bytes.buffer,
-        input.bytes.byteOffset,
-        input.bytes.byteLength,
-      ).toString("utf8");
-      const markdownBody = normalizePlainText(raw);
+      const decoded = decodeTextAttachmentBytes(
+        input.bytes,
+        input.contentType,
+        false,
+      );
+      if (!decoded.ok) return decoded;
+      const markdownBody = normalizePlainText(decoded.text);
       if (markdownBody.length === 0) {
         return {
           ok: false,

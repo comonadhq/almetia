@@ -974,4 +974,64 @@ describe("B24 +alias parsing, RFC 5322 allowlist, and bounded attachment extract
       expect(res.markdownBody).toBe("First line\nSecond line\nThird line");
     }
   });
+
+  test("decodes text, markdown, and HTML attachments using BOMs or declared charsets and rejects invalid encodings", () => {
+    const latin1Res = extractEmailAttachment({
+      filename: "resume.txt",
+      contentType: "text/plain; charset=iso-8859-1",
+      bytes: Buffer.from("R\xe9sum\xe9: caf\xe9", "latin1"),
+    });
+    expect(latin1Res.ok).toBe(true);
+    if (latin1Res.ok) {
+      expect(latin1Res.markdownBody).toBe("R\u00e9sum\u00e9: caf\u00e9");
+    }
+
+    const utf16LeBytes = Buffer.concat([
+      Buffer.from([0xff, 0xfe]),
+      Buffer.from("\u65e5\u672c\u8a9e\u30e1\u30e2", "utf16le"),
+    ]);
+    const utf16Res = extractEmailAttachment({
+      filename: "notes.md",
+      contentType: "text/markdown",
+      bytes: utf16LeBytes,
+    });
+    expect(utf16Res.ok).toBe(true);
+    if (utf16Res.ok) {
+      expect(utf16Res.markdownBody).toBe("\u65e5\u672c\u8a9e\u30e1\u30e2");
+    }
+
+    const htmlLatin1Res = extractEmailAttachment({
+      filename: "cafe.html",
+      contentType: "text/html",
+      bytes: Buffer.from(
+        '<html><head><meta charset="iso-8859-1"><title>Caf\xe9</title></head><body><p>Caf\xe9 notes</p></body></html>',
+        "latin1",
+      ),
+    });
+    expect(htmlLatin1Res.ok).toBe(true);
+    if (htmlLatin1Res.ok) {
+      expect(htmlLatin1Res.title).toBe("Caf\u00e9");
+      expect(htmlLatin1Res.markdownBody).toContain("Caf\u00e9 notes");
+    }
+
+    const undeclaredInvalidUtf8 = extractEmailAttachment({
+      filename: "broken.txt",
+      contentType: "text/plain",
+      bytes: Buffer.from("R\xe9sum\xe9", "latin1"),
+    });
+    expect(undeclaredInvalidUtf8.ok).toBe(false);
+    if (!undeclaredInvalidUtf8.ok) {
+      expect(undeclaredInvalidUtf8.code).toBe("unsupported_encoding");
+    }
+
+    const unknownCharsetRes = extractEmailAttachment({
+      filename: "bogus.txt",
+      contentType: "text/plain; charset=x-unknown-charset",
+      bytes: Buffer.from("hello", "ascii"),
+    });
+    expect(unknownCharsetRes.ok).toBe(false);
+    if (!unknownCharsetRes.ok) {
+      expect(unknownCharsetRes.code).toBe("unsupported_encoding");
+    }
+  });
 });
