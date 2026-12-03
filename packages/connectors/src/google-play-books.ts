@@ -334,15 +334,23 @@ export function parseGooglePlayBooksMarkdown(
       quoteLines.length === 0 &&
       currentChapter === null
     ) {
-      const byMatch = /^(?:by\s+)?([A-Za-z0-9 .,'-]{2,120})$/i.exec(line);
       if (
-        byMatch?.[1] &&
         !line.startsWith(">") &&
         !line.startsWith("-") &&
-        !line.startsWith("|")
+        !line.startsWith("*") &&
+        !line.startsWith("|") &&
+        !line.startsWith("#") &&
+        !/^https?:\/\//i.test(line)
       ) {
-        author = byMatch[1].trim();
-        continue;
+        const candidate = line.replace(/^by\s+/iu, "").trim();
+        if (
+          candidate.length >= 2 &&
+          candidate.length <= 160 &&
+          /^[\p{L}\p{M}\p{N} .,'’‘&()-]+$/u.test(candidate)
+        ) {
+          author = candidate;
+          continue;
+        }
       }
     }
     if (line.startsWith(">")) {

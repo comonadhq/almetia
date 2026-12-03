@@ -653,4 +653,44 @@ javascript:alert(1),XSS,,Unread,1700000204,"[]"`,
     expect(() => decodeStrictBase64("A===")).toThrow(/base64/i);
     expect(() => decodeStrictBase64("AB$D")).toThrow(/base64/i);
   });
+
+  test("preserves Unicode author names in Markdown exports with identical identity to HTML exports", () => {
+    const mdSpanish = `# Notes from "One Hundred Years of Solitude"
+By Gabriel García Márquez
+
+> Many years later, as he faced the firing squad.
+> Page 1`;
+    const htmlSpanish = `<!doctype html><html><body>
+      <h1>Notes from "One Hundred Years of Solitude"</h1>
+      <p>Gabriel García Márquez</p>
+      <table><tr><td><p>Many years later, as he faced the firing squad.</p></td><td>Page 1</td></tr></table>
+    </body></html>`;
+
+    const mdBatch = parseGooglePlayBooksExport({
+      format: "markdown",
+      contentText: mdSpanish,
+    });
+    const htmlBatch = parseGooglePlayBooksExport({
+      format: "html",
+      contentText: htmlSpanish,
+    });
+    expect(mdBatch.documents[0]?.author).toBe("Gabriel García Márquez");
+    expect(mdBatch.documents[0]?.externalId).toBe(
+      htmlBatch.documents[0]?.externalId,
+    );
+    expect(mdBatch.documents[0]?.highlights[0]?.contentHash).toBe(
+      htmlBatch.documents[0]?.highlights[0]?.contentHash,
+    );
+
+    const mdJapanese = `# Notes from "Kokoro"
+By 夏目漱石
+
+> I always called him Sensei.
+> Page 3`;
+    const jpBatch = parseGooglePlayBooksExport({
+      format: "markdown",
+      contentText: mdJapanese,
+    });
+    expect(jpBatch.documents[0]?.author).toBe("夏目漱石");
+  });
 });
