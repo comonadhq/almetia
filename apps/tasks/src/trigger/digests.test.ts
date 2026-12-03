@@ -12,6 +12,7 @@ import {
   spaces,
   users,
 } from "@almetia/db";
+import { computeDigestExposureEventId } from "@almetia/domain-recall";
 import { createInMemoryJobTransport } from "@almetia/jobs";
 import { and, eq } from "drizzle-orm";
 import {
@@ -549,5 +550,144 @@ describe("B27 recall.daily_digest task and hourly schedule [criterion:B27-DELIVE
         retryable: false,
       },
     ]);
+  });
+
+  test("records Telegram item_count and exposure events only for items rendered within 4096 characters", async () => {
+    const bulkDocId = randomUUID();
+    const longExcerpt =
+      "Spaced retrieval across expanding intervals strengthens durable recall without passive rereading bias. ".repeat(
+        4,
+      );
+    await spaceDb.db.insert(documents).values({
+      id: bulkDocId,
+      spaceId: mainSpaceId,
+      kind: "web",
+      title:
+        "Comprehensive Long-Form Guide to Spaced Retrieval Practice and Memory Consolidation",
+      author: "Memory Research Group",
+      readingStatus: "later",
+      brainStatus: "evergreen",
+      fetchStatus: "ready",
+    });
+
+    for (let i = 0; i < 15; i++) {
+      const id = randomUUID();
+      await spaceDb.db.insert(highlights).values({
+        id,
+        spaceId: mainSpaceId,
+        documentId: bulkDocId,
+        text: `Item ${String(i + 1).padStart(2, "0")}: ${longExcerpt}`,
+        contentHash: `hash-trunc-${id}`,
+      });
+      await spaceDb.db.insert(learningEnrolments).values({
+        spaceId: mainSpaceId,
+        highlightId: id,
+        status: "active",
+      });
+    }
+
+    await spaceDb.db
+      .update(spaces)
+      .set({
+        settings: {
+          digest: {
+            enabled: true,
+            cadence: "daily",
+            localSendHour: 8,
+            weeklyDay: 4,
+            timezone: "America/New_York",
+            maxItems: 15,
+            projectId: null,
+            channels: { email: true, telegram: true },
+          },
+        },
+      })
+      .where(eq(spaces.id, mainSpaceId));
+
+    const sentTelegramTexts: string[] = [];
+    const truncDate = "2026-12-06";
+    const truncRun = await executeDailyDigest(
+      { spaceId: mainSpaceId },
+      {
+        spaceDb,
+        digestDateOverride: truncDate,
+        nowMs: () => Date.parse("2026-12-06T13:05:00.000Z"),
+        sendEmail: async () => ({ messageId: "re_trunc_1" }),
+        sendTelegram: async (input) => {
+          sentTelegramTexts.push(input.text);
+          return { messageId: "tg_trunc_1" };
+        },
+      },
+    );
+
+    const emailOutcome = truncRun.channels.find((ch) => ch.channel === "email");
+    const tgOutcome = truncRun.channels.find((ch) => ch.channel === "telegram");
+    expect(emailOutcome?.status).toBe("sent");
+    expect(tgOutcome?.status).toBe("sent");
+    expect(emailOutcome?.exposureEventsRecorded).toBe(15);
+    expect(tgOutcome?.exposureEventsRecorded).toBeGreaterThan(0);
+    expect(tgOutcome?.exposureEventsRecorded).toBeLessThan(15);
+    expect(sentTelegramTexts[0]).toContain("more in Almetia.");
+
+    const deliveryRows = await spaceDb.db
+      .select({
+        channel: digestDeliveries.channel,
+        itemCount: digestDeliveries.itemCount,
+      })
+      .from(digestDeliveries)
+      .where(
+        and(
+          eq(digestDeliveries.spaceId, mainSpaceId),
+          eq(digestDeliveries.digestDate, truncDate),
+        ),
+      );
+    const emailDelivery = deliveryRows.find((r) => r.channel === "email");
+    const tgDelivery = deliveryRows.find((r) => r.channel === "telegram");
+    expect(emailDelivery?.itemCount).toBe(15);
+    expect(tgDelivery?.itemCount).toBe(tgOutcome?.exposureEventsRecorded);
+
+    const dayExposures = await spaceDb.db
+      .select({
+        highlightId: reviewEvents.highlightId,
+        clientEventId: reviewEvents.clientEventId,
+      })
+      .from(reviewEvents)
+      .where(
+        and(
+          eq(reviewEvents.spaceId, mainSpaceId),
+          eq(reviewEvents.reviewedAt, new Date("2026-12-06T13:05:00.000Z")),
+        ),
+      );
+    expect(dayExposures).toHaveLength(
+      15 + (tgOutcome?.exposureEventsRecorded ?? 0),
+    );
+
+    const allSpaceHighlights = await spaceDb.db
+      .select({ id: highlights.id, text: highlights.text })
+      .from(highlights)
+      .where(eq(highlights.spaceId, mainSpaceId));
+
+    const telegramText = sentTelegramTexts[0] ?? "";
+    const recordedEventIds = new Set(dayExposures.map((r) => r.clientEventId));
+    let renderedCount = 0;
+    let omittedCount = 0;
+    for (const hl of allSpaceHighlights) {
+      const marker = hl.text.slice(0, 40);
+      const tgEventId = computeDigestExposureEventId(
+        mainSpaceId,
+        truncDate,
+        "telegram",
+        `highlight:${hl.id}`,
+      );
+      if (telegramText.includes(marker)) {
+        renderedCount += 1;
+        expect(recordedEventIds.has(tgEventId)).toBe(true);
+      } else {
+        omittedCount += 1;
+        expect(recordedEventIds.has(tgEventId)).toBe(false);
+      }
+    }
+    expect(renderedCount).toBe(tgOutcome?.exposureEventsRecorded ?? -1);
+    expect(omittedCount).toBeGreaterThan(0);
   });
 });

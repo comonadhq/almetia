@@ -15,6 +15,7 @@ import {
   buildDigestPlan,
   type DigestCandidate,
   type DigestDeliveryPlan,
+  renderDigestTelegram,
   resolveLocalScheduleSlot,
   TELEGRAM_MAX_MESSAGE_LENGTH,
 } from "@almetia/domain-recall";
@@ -592,6 +593,24 @@ export async function sendTestSpaceDigest(
     }
   }
 
+  const renderedTestTelegram = renderDigestTelegram({
+    digestDate: plan.digestDate,
+    cadence: plan.cadence,
+    items: plan.items,
+    baseUrl: deps?.appBaseUrl,
+    headingPrefix: "[Test] ",
+  });
+  if (renderedTestTelegram.includedItems.length === 0) {
+    return {
+      status: "skipped",
+      channel: "telegram",
+      digestDate: plan.digestDate,
+      itemCount: 0,
+      providerMessageId: null,
+      reason: "empty_digest",
+    };
+  }
+
   const linkRows = await spaceDb.client<
     { readonly telegram_chat_id: string | number }[]
   >`
@@ -607,7 +626,7 @@ export async function sendTestSpaceDigest(
       status: "skipped",
       channel: "telegram",
       digestDate: plan.digestDate,
-      itemCount: plan.items.length,
+      itemCount: renderedTestTelegram.includedItems.length,
       providerMessageId: null,
       reason: "telegram_not_linked",
     };
@@ -630,20 +649,16 @@ export async function sendTestSpaceDigest(
       return sendDigestTelegramViaBotApi(payload, { botToken });
     });
 
-  const testTelegramText = `[Test] ${plan.telegramText}`.slice(
-    0,
-    TELEGRAM_MAX_MESSAGE_LENGTH,
-  );
   try {
     const sent = await sendTelegram({
       chatId,
-      text: testTelegramText,
+      text: renderedTestTelegram.text,
     });
     return {
       status: "sent",
       channel: "telegram",
       digestDate: plan.digestDate,
-      itemCount: plan.items.length,
+      itemCount: renderedTestTelegram.includedItems.length,
       providerMessageId: sent.messageId,
       reason: null,
     };

@@ -51,9 +51,15 @@ export interface DigestDeliveryPlan {
   readonly projectId: string | null;
   readonly subject: string;
   readonly items: readonly DigestPreviewItem[];
+  readonly telegramItems: readonly DigestPreviewItem[];
   readonly html: string;
   readonly plainText: string;
   readonly telegramText: string;
+}
+
+export interface RenderedTelegramDigest {
+  readonly text: string;
+  readonly includedItems: readonly DigestPreviewItem[];
 }
 
 export interface LocalScheduleSlot {
@@ -327,29 +333,36 @@ function renderDigestPlainText(input: {
   return lines.join("\n").trim();
 }
 
-/** Renders a Telegram digest message strictly bounded to 4096 characters. */
-export function renderDigestTelegramText(input: {
+/** Renders a Telegram digest strictly bounded to 4096 characters with its included item subset. */
+export function renderDigestTelegram(input: {
   readonly digestDate: string;
   readonly cadence: DigestCadence;
   readonly items: readonly DigestPreviewItem[];
-  readonly baseUrl: string;
-}): string {
-  const heading =
+  readonly baseUrl?: string | undefined;
+  readonly headingPrefix?: string | undefined;
+}): RenderedTelegramDigest {
+  const baseUrl = sanitizeBaseUrl(input.baseUrl);
+  const baseHeading =
     input.cadence === "weekly"
       ? `Almetia Weekly Digest (${input.digestDate})`
       : `Almetia Daily Digest (${input.digestDate})`;
-  const footer = `Open Recall: ${input.baseUrl}/recall`;
+  const heading = `${input.headingPrefix ?? ""}${baseHeading}`;
+  const footer = `Open Recall: ${baseUrl}/recall`;
 
   if (input.items.length === 0) {
-    return `${heading}\n\nNo eligible items today.\n${footer}`.slice(
-      0,
-      TELEGRAM_MAX_MESSAGE_LENGTH,
-    );
+    return {
+      text: `${heading}\n\nNo eligible items today.\n${footer}`.slice(
+        0,
+        TELEGRAM_MAX_MESSAGE_LENGTH,
+      ),
+      includedItems: [],
+    };
   }
 
   const sections: string[] = [heading];
+  const includedItems: DigestPreviewItem[] = [];
   let currentLength = heading.length;
-  const reservedFooter = footer.length + 24;
+  const footerAdditionLength = 2 + footer.length;
 
   for (let i = 0; i < input.items.length; i++) {
     const item = input.items[i];
@@ -368,14 +381,22 @@ export function renderDigestTelegramText(input: {
     ].join("\n");
 
     const addition = `\n\n${block}`;
+    const remainingAfter = input.items.length - i - 1;
+    const reservedMoreLength =
+      remainingAfter > 0
+        ? `\n\n…and ${String(remainingAfter)} more in Almetia.`.length
+        : 0;
     if (
-      currentLength + addition.length + reservedFooter >
+      currentLength +
+        addition.length +
+        reservedMoreLength +
+        footerAdditionLength >
       TELEGRAM_MAX_MESSAGE_LENGTH
     ) {
       const remaining = input.items.length - i;
       const moreLine = `\n\n…and ${String(remaining)} more in Almetia.`;
       if (
-        currentLength + moreLine.length + footer.length + 2 <=
+        currentLength + moreLine.length + footerAdditionLength <=
         TELEGRAM_MAX_MESSAGE_LENGTH
       ) {
         sections.push(moreLine.trimStart());
@@ -383,15 +404,29 @@ export function renderDigestTelegramText(input: {
       break;
     }
     sections.push(block);
+    includedItems.push(item);
     currentLength += addition.length;
   }
 
   sections.push(footer);
   const result = sections.join("\n\n");
   if (result.length <= TELEGRAM_MAX_MESSAGE_LENGTH) {
-    return result;
+    return { text: result, includedItems };
   }
-  return `${result.slice(0, TELEGRAM_MAX_MESSAGE_LENGTH - 1)}…`;
+  return {
+    text: `${result.slice(0, TELEGRAM_MAX_MESSAGE_LENGTH - 1)}…`,
+    includedItems,
+  };
+}
+
+/** Renders a Telegram digest message strictly bounded to 4096 characters. */
+export function renderDigestTelegramText(input: {
+  readonly digestDate: string;
+  readonly cadence: DigestCadence;
+  readonly items: readonly DigestPreviewItem[];
+  readonly baseUrl: string;
+}): string {
+  return renderDigestTelegram(input).text;
 }
 
 /** Builds a deterministic, exposure-only Study Digest plan and channel renderings. */
@@ -481,6 +516,13 @@ export function buildDigestPlan(input: DigestPlanInput): DigestDeliveryPlan {
       ? `Almetia Weekly Digest (${input.digestDate})`
       : `Almetia Daily Digest (${input.digestDate})`;
 
+  const telegramRendered = renderDigestTelegram({
+    digestDate: input.digestDate,
+    cadence,
+    items,
+    baseUrl,
+  });
+
   return {
     digestDate: input.digestDate,
     cadence,
@@ -488,6 +530,7 @@ export function buildDigestPlan(input: DigestPlanInput): DigestDeliveryPlan {
     projectId,
     subject,
     items,
+    telegramItems: telegramRendered.includedItems,
     html: renderDigestEmailHtml({
       subject,
       digestDate: input.digestDate,
@@ -501,11 +544,6 @@ export function buildDigestPlan(input: DigestPlanInput): DigestDeliveryPlan {
       items,
       baseUrl,
     }),
-    telegramText: renderDigestTelegramText({
-      digestDate: input.digestDate,
-      cadence,
-      items,
-      baseUrl,
-    }),
+    telegramText: telegramRendered.text,
   };
 }

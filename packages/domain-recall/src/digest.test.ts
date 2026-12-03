@@ -9,6 +9,7 @@ import {
   computeDigestExposureEventId,
   type DigestCandidate,
   isDigestDueAt,
+  renderDigestTelegram,
   resolveLocalScheduleSlot,
   TELEGRAM_MAX_MESSAGE_LENGTH,
 } from "./digest";
@@ -135,6 +136,36 @@ describe("B27 pure digest planner and renderers [criterion:B27-ISOLATION-1] [pro
     expect(plan.telegramText.length).toBeLessThanOrEqual(
       TELEGRAM_MAX_MESSAGE_LENGTH,
     );
+    expect(plan.items).toHaveLength(15);
+    expect(plan.telegramItems.length).toBeGreaterThan(0);
+    expect(plan.telegramItems.length).toBeLessThan(plan.items.length);
+    for (const included of plan.telegramItems) {
+      expect(plan.telegramText).toContain(included.openUrl);
+    }
+    const omitted = plan.items.slice(plan.telegramItems.length);
+    expect(omitted.length).toBeGreaterThan(0);
+    for (const excluded of omitted) {
+      expect(plan.telegramText).not.toContain(excluded.openUrl);
+    }
+    expect(plan.telegramText).toContain(
+      `…and ${String(omitted.length)} more in Almetia.`,
+    );
+
+    const prefixed = renderDigestTelegram({
+      digestDate: "2026-12-03",
+      cadence: "daily",
+      items: plan.items,
+      baseUrl: "https://app.almetia.com",
+      headingPrefix: "[Test] ",
+    });
+    expect(prefixed.text).toStartWith("[Test] Almetia Daily Digest");
+    expect(prefixed.text.length).toBeLessThanOrEqual(
+      TELEGRAM_MAX_MESSAGE_LENGTH,
+    );
+    expect(prefixed.text).toContain(
+      "Open Recall: https://app.almetia.com/recall",
+    );
+    expect(prefixed.includedItems.length).toBeLessThan(plan.items.length);
   });
 
   test("resolves IANA timezone schedule slots and produces deterministic RFC 4122 exposure UUIDs", () => {

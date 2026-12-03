@@ -641,6 +641,19 @@ export async function executeDailyDigest(
   const channelOutcomes: DigestChannelDeliveryOutcome[] = [];
 
   for (const channel of targetChannels) {
+    const channelItems =
+      channel === "telegram" ? digestPlan.telegramItems : digestPlan.items;
+    if (channelItems.length === 0) {
+      channelOutcomes.push({
+        channel,
+        status: "skipped",
+        providerMessageId: null,
+        exposureEventsRecorded: 0,
+        reason: "empty_digest",
+        retryable: false,
+      });
+      continue;
+    }
     if (channel === "email" && ownerEmail.length === 0) {
       channelOutcomes.push({
         channel,
@@ -684,7 +697,7 @@ export async function executeDailyDigest(
             ${digestDate},
             ${channel},
             'sending',
-            ${digestPlan.items.length}
+            ${channelItems.length}
           )
           on conflict (space_id, digest_date, channel) do update
             set status = 'sending',
@@ -856,7 +869,7 @@ export async function executeDailyDigest(
         if (Array.from(settled).length === 0) {
           return { committed: false as const, recordedCount: 0 };
         }
-        const rows = digestPlan.items.map((item) => ({
+        const rows = channelItems.map((item) => ({
           spaceId: payload.spaceId,
           clientEventId: computeDigestExposureEventId(
             payload.spaceId,
