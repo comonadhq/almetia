@@ -330,6 +330,27 @@
     "apps/docs/content/docs/{agent-recipes.mdx,api-and-mcp.mdx,meta.json}": [
       "tooling/e2e/pilot-m6/index.test.ts"
     ],
+    "packages/schemas/src/routing.ts": [
+      "packages/schemas/src/routing.test.ts",
+      "packages/domain-retrieval/src/routing.test.ts",
+      "apps/api/src/services/routing.test.ts",
+      "tooling/e2e/pilot-m8/index.test.ts"
+    ],
+    "packages/domain-retrieval/src/routing.ts": [
+      "packages/domain-retrieval/src/routing.test.ts",
+      "apps/api/src/services/routing.test.ts",
+      "tooling/e2e/pilot-m8/index.test.ts"
+    ],
+    "apps/api/src/services/routing.ts": [
+      "apps/api/src/services/routing.test.ts",
+      "apps/api/src/doors.test.ts",
+      "tooling/e2e/pilot-m8/index.test.ts"
+    ],
+    "apps/app/src/components/routing/project-suggestions-strip.tsx": [
+      "apps/app/src/test/routing-suggestions.test.tsx",
+      "tooling/ui-controls.test.ts",
+      "tooling/e2e/pilot-m8/index.test.ts"
+    ],
     "docs/plans/almetia-pilot/**": ["tooling/m8-plan.test.ts"],
     "docs/adr/**": ["tooling/m8-plan.test.ts"]
   }

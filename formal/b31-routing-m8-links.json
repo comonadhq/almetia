@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "specs": ["formal/b31-routing-m8-contract.md"],
+  "tests": [
+    "packages/domain-retrieval/src/routing.test.ts",
+    "apps/api/src/services/routing.test.ts",
+    "tooling/e2e/pilot-m8/index.test.ts"
+  ],
+  "links": [
+    {
+      "criterion": "B31-SQL-1",
+      "controls": [
+        "b31-routing-no-auto-endorsement",
+        "b31-routing-agent-isolation"
+      ]
+    },
+    {
+      "criterion": "B31-ROUTING-1",
+      "controls": [
+        "b31-routing-evidence-citations",
+        "b31-routing-no-auto-endorsement"
+      ]
+    },
+    {
+      "criterion": "B31-DOORS-1",
+      "controls": ["b31-routing-agent-isolation"]
+    },
+    {
+      "criterion": "B31-M8-E2E-1",
+      "controls": ["b31-pilot-m8-e2e"]
+    }
+  ]
+}

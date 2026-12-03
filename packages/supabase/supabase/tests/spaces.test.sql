@@ -1,9 +1,9 @@
 begin;
 
-select plan(304);
+select plan(318);
 
 -- [control:pgtap-space-isolation] [criterion:RLS-1]
--- 1. All 23 public tables enforce FORCE ROW LEVEL SECURITY.
+-- 1. All 24 public tables enforce FORCE ROW LEVEL SECURITY.
 select is(
   (
     select count(*)::integer
@@ -17,13 +17,13 @@ select is(
         'review_events', 'knowledge_links', 'chunks', 'projects', 'project_items',
         'capture_uploads', 'capture_events', 'sync_ops',
         'agent_grants', 'agent_grant_projects', 'agent_grant_events',
-        'pending_agent_reviews', 'digest_deliveries'
+        'pending_agent_reviews', 'digest_deliveries', 'project_routing_dismissals'
       )
       and c.relrowsecurity = true
       and c.relforcerowsecurity = true
   ),
-  23,
-  'all 23 public tables enable and force RLS'
+  24,
+  'all 24 public tables enable and force RLS'
 );
 
 -- 2. Private credential tables grant zero privileges to anon and authenticated.
@@ -1692,6 +1692,8 @@ begin
       values (s_id, encode(sha256(convert_to('b17-tg-tok-' || idx, 'UTF8')), 'hex'), now() + interval '10 minutes');
     insert into public.digest_deliveries (space_id, digest_date, channel, status, item_count, sent_at)
       values (s_id, '2026-12-03', 'email', 'sent', 3, now());
+    insert into public.project_routing_dismissals (space_id, project_id, document_id)
+      values (s_id, proj_id, doc_id);
   end loop;
 end $seed_b17$;
 
@@ -1750,10 +1752,11 @@ select is(
       + (select count(*) from private.telegram_links where space_id = s.d_space)
       + (select count(*) from private.telegram_link_tokens where space_id = s.d_space)
       + (select count(*) from public.digest_deliveries where space_id = s.d_space)
+      + (select count(*) from public.project_routing_dismissals where space_id = s.d_space)
     from _b17_spaces s
   )::integer,
   0,
-  'public.delete_space_account() leaves 0 rows for Space D across auth.users, public.users, spaces, and all 28 Space tables'
+  'public.delete_space_account() leaves 0 rows for Space D across auth.users, public.users, spaces, and all 29 Space tables'
 );
 
 -- Verify stripe_webhook_events retains deduplication event_id with space_id = null after Space D deletion
@@ -1803,13 +1806,14 @@ select is(
       + (select count(*) from private.telegram_links where space_id = s.f_space)
       + (select count(*) from private.telegram_link_tokens where space_id = s.f_space)
       + (select count(*) from public.digest_deliveries where space_id = s.f_space)
+      + (select count(*) from public.project_routing_dismissals where space_id = s.f_space)
     from _b17_spaces s
   )::integer,
   0,
-  'auth.users deletion leaves 0 rows for Space F across auth.users, users, spaces, and all 28 Space tables'
+  'auth.users deletion leaves 0 rows for Space F across auth.users, users, spaces, and all 29 Space tables'
 );
 
--- Assert Space E keeps 100% of its rows across all 28 Space-linked tables + spaces + users + auth.users (31 tables)
+-- Assert Space E keeps 100% of its rows across all 29 Space-linked tables + spaces + users + auth.users (32 tables)
 select is(
   (
     select
@@ -1844,10 +1848,11 @@ select is(
       + (select count(*) from private.telegram_links where space_id = s.e_space)
       + (select count(*) from private.telegram_link_tokens where space_id = s.e_space)
       + (select count(*) from public.digest_deliveries where space_id = s.e_space)
+      + (select count(*) from public.project_routing_dismissals where space_id = s.e_space)
     from _b17_spaces s
   )::integer,
-  32,
-  'sibling Space E preserves all 32 rows across auth.users, users, spaces, and all 28 Space tables (including 2 inbox slugs)'
+  33,
+  'sibling Space E preserves all 33 rows across auth.users, users, spaces, and all 29 Space tables (including 2 inbox slugs)'
 );
 
 -- Verify dynamically that every space_id table in public and private was covered (zero untracked space tables)
@@ -1858,8 +1863,8 @@ select is(
     where table_schema in ('public', 'private')
       and column_name = 'space_id'
   ),
-  28,
-  'exact count of space_id tables across public and private is 28 so cascade coverage cannot drift silently'
+  29,
+  'exact count of space_id tables across public and private is 29 so cascade coverage cannot drift silently'
 );
 
 -- B18: 14-day cardless trial sign-up default, restricted billing columns, stripe_webhook_events, and documents.last_read_at
@@ -2837,6 +2842,231 @@ select lives_ok(
     select space_id, 'instapaper', 'b30-insta-1', repeat('6', 64), '{"kind":"instapaper"}'::jsonb from _b30$$,
   'capture_events accepts google_play_books, pocket, and instapaper providers'
 );
+
+-- B31 [criterion:B31-SQL-1]: public.project_routing_dismissals composite FKs, constraints, RLS, lapsed write block, and almetia_agent subject-plus-project isolation
+create temp table _b31 (
+  space_a uuid,
+  space_b uuid,
+  proj_granted_1 uuid,
+  proj_granted_2 uuid,
+  proj_ungranted uuid,
+  proj_b uuid,
+  doc_granted uuid,
+  doc_inbox uuid,
+  doc_b uuid,
+  hl_granted uuid,
+  hl_inbox uuid,
+  hl_b uuid,
+  grant_id uuid
+) on commit drop;
+
+do $seed_b31$
+declare
+  u_a uuid := 'b3100001-1111-4111-8111-111111111111';
+  u_b uuid := 'b3100002-1111-4111-8111-111111111111';
+  s_a uuid;
+  s_b uuid;
+  p_g1 uuid;
+  p_g2 uuid;
+  p_u uuid;
+  p_b uuid;
+  d_g uuid;
+  d_i uuid;
+  d_b uuid;
+  h_g uuid;
+  h_i uuid;
+  h_b uuid;
+  tok_id uuid;
+  g_id uuid;
+begin
+  insert into auth.users (id, email) values
+    (u_a, 'b31-owner-a@almetia.test'),
+    (u_b, 'b31-owner-b@almetia.test');
+  select id into s_a from public.spaces where owner_id = u_a;
+  select id into s_b from public.spaces where owner_id = u_b;
+
+  insert into public.projects (space_id, name) values (s_a, 'B31 Granted One') returning id into p_g1;
+  insert into public.projects (space_id, name) values (s_a, 'B31 Granted Two') returning id into p_g2;
+  insert into public.projects (space_id, name) values (s_a, 'B31 Private') returning id into p_u;
+  insert into public.projects (space_id, name) values (s_b, 'B31 Space B') returning id into p_b;
+
+  insert into public.documents (space_id, kind, title, reading_status, brain_status)
+    values (s_a, 'web', 'Granted Doc', 'archived', 'evergreen') returning id into d_g;
+  insert into public.documents (space_id, kind, title, reading_status, brain_status)
+    values (s_a, 'web', 'Unassigned Inbox Doc', 'inbox', 'none') returning id into d_i;
+  insert into public.documents (space_id, kind, title, reading_status, brain_status)
+    values (s_b, 'web', 'Space B Doc', 'inbox', 'none') returning id into d_b;
+
+  insert into public.highlights (space_id, document_id, text, provenance, content_hash)
+    values (s_a, null, 'Granted Standalone Highlight', 'unverified', 'b31-hl-granted') returning id into h_g;
+  insert into public.highlights (space_id, document_id, text, provenance, content_hash)
+    values (s_a, null, 'Unassigned Standalone Highlight', 'unverified', 'b31-hl-inbox') returning id into h_i;
+  insert into public.highlights (space_id, document_id, text, provenance, content_hash)
+    values (s_b, null, 'Space B Highlight', 'unverified', 'b31-hl-b') returning id into h_b;
+
+  insert into public.project_items (space_id, project_id, document_id) values (s_a, p_g1, d_g);
+  insert into public.project_items (space_id, project_id, highlight_id) values (s_a, p_g1, h_g);
+
+  insert into private.api_tokens (space_id, name, token_hash, scopes)
+    values (s_a, 'b31-agent-tok', encode(sha256('b31-agent-secret'::bytea), 'hex'), array['projects:read', 'documents:read', 'highlights:read'])
+    returning id into tok_id;
+  insert into public.agent_grants (space_id, label, api_token_id, operations, expires_at)
+    values (s_a, 'B31 Agent Grant', tok_id, array['projects:read', 'documents:read', 'highlights:read'], now() + interval '7 days')
+    returning id into g_id;
+  insert into public.agent_grant_projects (space_id, grant_id, project_id)
+    values (s_a, g_id, p_g1), (s_a, g_id, p_g2);
+
+  insert into _b31 values (s_a, s_b, p_g1, p_g2, p_u, p_b, d_g, d_i, d_b, h_g, h_i, h_b, g_id);
+end $seed_b31$;
+
+grant select on table _b31 to authenticated, almetia_agent, anon;
+
+select set_config('request.jwt.claim.sub', 'b3100001-1111-4111-8111-111111111111', true);
+select set_config('request.jwt.claims', '{"sub":"b3100001-1111-4111-8111-111111111111","role":"authenticated"}', true);
+set local role authenticated;
+
+select lives_ok(
+  $$insert into public.project_routing_dismissals (space_id, project_id, document_id, highlight_id)
+    select space_a, proj_granted_2, doc_granted, null::uuid from _b31
+    union all
+    select space_a, proj_granted_2, doc_inbox, null::uuid from _b31
+    union all
+    select space_a, proj_ungranted, doc_granted, null::uuid from _b31
+    union all
+    select space_a, proj_granted_2, null::uuid, hl_granted from _b31
+    union all
+    select space_a, proj_granted_2, null::uuid, hl_inbox from _b31$$,
+  'authenticated owner inserts document and highlight routing dismissals'
+);
+
+select throws_ok(
+  $$insert into public.project_routing_dismissals (space_id, project_id, document_id)
+    select space_a, proj_granted_2, doc_granted from _b31$$,
+  '23505',
+  null,
+  'duplicate (space_id, document_id, project_id) dismissal fails with 23505'
+);
+
+select throws_ok(
+  $$insert into public.project_routing_dismissals (space_id, project_id, highlight_id)
+    select space_a, proj_granted_2, hl_granted from _b31$$,
+  '23505',
+  null,
+  'duplicate (space_id, highlight_id, project_id) dismissal fails with 23505'
+);
+
+select throws_ok(
+  $$insert into public.project_routing_dismissals (space_id, project_id, document_id, highlight_id)
+    select space_a, proj_granted_1, null, null from _b31$$,
+  '23514',
+  null,
+  'dismissal with neither document_id nor highlight_id fails num_nonnulls check with 23514'
+);
+
+select throws_ok(
+  $$insert into public.project_routing_dismissals (space_id, project_id, document_id, highlight_id)
+    select space_a, proj_granted_1, doc_granted, hl_granted from _b31$$,
+  '23514',
+  null,
+  'dismissal with both document_id and highlight_id fails num_nonnulls check with 23514'
+);
+
+reset role;
+
+select throws_ok(
+  $$insert into public.project_routing_dismissals (space_id, project_id, document_id)
+    select space_a, proj_b, doc_granted from _b31$$,
+  '23503',
+  null,
+  'cross-Space project_id on project_routing_dismissals fails composite FK with 23503'
+);
+
+select throws_ok(
+  $$insert into public.project_routing_dismissals (space_id, project_id, document_id)
+    select space_a, proj_granted_1, doc_b from _b31$$,
+  '23503',
+  null,
+  'cross-Space document_id on project_routing_dismissals fails composite FK with 23503'
+);
+
+select throws_ok(
+  $$insert into public.project_routing_dismissals (space_id, project_id, highlight_id)
+    select space_a, proj_granted_1, hl_b from _b31$$,
+  '23503',
+  null,
+  'cross-Space highlight_id on project_routing_dismissals fails composite FK with 23503'
+);
+
+select set_config('request.jwt.claim.sub', 'b3100002-1111-4111-8111-111111111111', true);
+select set_config('request.jwt.claims', '{"sub":"b3100002-1111-4111-8111-111111111111","role":"authenticated"}', true);
+set local role authenticated;
+
+select is(
+  (select count(*)::integer from public.project_routing_dismissals where space_id = (select space_a from _b31)),
+  0,
+  'cross-tenant Space B sees 0 project_routing_dismissals belonging to Space A'
+);
+
+select throws_ok(
+  $$insert into public.project_routing_dismissals (space_id, project_id, document_id)
+    select space_a, proj_granted_1, doc_granted from _b31$$,
+  '42501',
+  null,
+  'cross-tenant Space B cannot insert project_routing_dismissals into Space A'
+);
+
+reset role;
+set local role anon;
+
+select throws_ok(
+  $$select * from public.project_routing_dismissals$$,
+  '42501',
+  null,
+  'anon cannot read public.project_routing_dismissals'
+);
+
+reset role;
+select set_config('request.jwt.claim.sub', 'b3100001-1111-4111-8111-111111111111', true);
+select set_config(
+  'request.jwt.claims',
+  jsonb_build_object(
+    'sub', 'b3100001-1111-4111-8111-111111111111',
+    'role', 'almetia_agent',
+    'grant_id', grant_id
+  )::text,
+  true
+) from _b31;
+set local role almetia_agent;
+
+select is(
+  (select count(*)::integer from public.project_routing_dismissals where space_id = (select space_a from _b31)),
+  2,
+  'almetia_agent sees only dismissals whose project_id AND subject are granted (hides unassigned Inbox and ungranted Project rows)'
+);
+
+select throws_ok(
+  $$insert into public.project_routing_dismissals (space_id, project_id, document_id)
+    select space_a, proj_granted_1, doc_granted from _b31$$,
+  '42501',
+  null,
+  'almetia_agent cannot write public.project_routing_dismissals'
+);
+
+reset role;
+update public.spaces set plan = 'lapsed' where id = (select space_a from _b31);
+select set_config('request.jwt.claim.sub', 'b3100001-1111-4111-8111-111111111111', true);
+select set_config('request.jwt.claims', '{"sub":"b3100001-1111-4111-8111-111111111111","role":"authenticated"}', true);
+set local role authenticated;
+
+select throws_ok(
+  $$insert into public.project_routing_dismissals (space_id, project_id, document_id)
+    select space_a, proj_granted_1, doc_inbox from _b31$$,
+  '42501',
+  null,
+  'lapsed Space owner cannot insert public.project_routing_dismissals under restrictive entitlement policy'
+);
+
+reset role;
 
 select * from finish();
 rollback;

@@ -269,6 +269,9 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       "/projects/items",
       "/projects/items/remove",
       "/projects/learning-paused",
+      "/projects/suggestions/dismiss",
+      "/projects/suggestions/inbox",
+      "/projects/suggestions/item",
       "/recall/cards",
       "/recall/daily",
       "/recall/review",
@@ -1511,5 +1514,103 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       }),
     });
     expect(mcpSendTest.status).toBe(200);
+  });
+
+  test("B31 projects.suggestForItem, projects.suggestInboxItems, and projects.dismissSuggestion work identically across tRPC, REST, and MCP [criterion:B31-DOORS-1]", async () => {
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/doors", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+    });
+
+    const projResp = await app.request("/v1/projects", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt1}`,
+      },
+      body: JSON.stringify({
+        name: "B31 Door Compilers",
+        descriptionMarkdown:
+          "Bytecode compilers, SSA register allocation, and JIT inline caches.",
+      }),
+    });
+    expect(projResp.status).toBe(200);
+    const proj = (await projResp.json()) as { project: { id: string } };
+    const projectId = proj.project.id;
+
+    const docResp = await app.request("/v1/documents/save-url", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt1}`,
+      },
+      body: JSON.stringify({
+        url: "https://almetia.com/notes/b31-ssa-jit",
+        title: "SSA Register Allocation and JIT Inline Caches",
+      }),
+    });
+    expect(docResp.status).toBe(200);
+    const doc = (await docResp.json()) as { document: { id: string } };
+
+    // REST suggestForItem
+    const restSuggest = await app.request(
+      `/v1/projects/suggestions/item?documentId=${doc.document.id}&limit=3`,
+      { headers: { authorization: `Bearer ${jwt1}` } },
+    );
+    expect(restSuggest.status).toBe(200);
+    const restSuggestBody = (await restSuggest.json()) as {
+      suggestions: { projectId: string; citedSources: unknown[] }[];
+    };
+    expect(restSuggestBody.suggestions.map((s) => s.projectId)).toContain(
+      projectId,
+    );
+
+    // tRPC suggestInboxItems
+    const trpcInbox = await app.request(
+      `/trpc/projects.suggestInboxItems?input=${encodeURIComponent(JSON.stringify({ json: { projectId, limit: 5 } }))}`,
+      { headers: { authorization: `Bearer ${jwt1}` } },
+    );
+    expect(trpcInbox.status).toBe(200);
+    const trpcInboxBody = (await trpcInbox.json()) as {
+      result: { data: { json: { items: { documentId: string }[] } } };
+    };
+    expect(
+      trpcInboxBody.result.data.json.items.some(
+        (item) => item.documentId === doc.document.id,
+      ),
+    ).toBe(true);
+
+    // MCP dismissSuggestion
+    const mcpDismiss = await app.request("/mcp", {
+      method: "POST",
+      headers: { ...MCP_HEADERS, authorization: `Bearer ${jwt1}` },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "projects_dismiss_suggestion",
+          arguments: { projectId, documentId: doc.document.id },
+        },
+      }),
+    });
+    expect(mcpDismiss.status).toBe(200);
+    const mcpDismissBody = (await mcpDismiss.json()) as {
+      result: {
+        structuredContent: { dismissed: boolean; alreadyDismissed: boolean };
+      };
+    };
+    expect(mcpDismissBody.result.structuredContent.dismissed).toBe(true);
+    expect(mcpDismissBody.result.structuredContent.alreadyDismissed).toBe(
+      false,
+    );
+
+    // Scoped PAT without projects:read gets 403 on REST
+    const patDenied = await app.request(
+      `/v1/projects/suggestions/item?documentId=${doc.document.id}`,
+      { headers: { authorization: `Bearer ${patSpaceReadOnly}` } },
+    );
+    expect(patDenied.status).toBe(403);
   });
 });

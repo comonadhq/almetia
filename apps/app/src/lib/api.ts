@@ -26,6 +26,8 @@ import {
   DigestPreviewResultSchema,
   type DigestSendTestResult,
   DigestSendTestResultSchema,
+  type DismissSuggestionOutput,
+  DismissSuggestionOutputSchema,
   type ExportBundleV1,
   ExportBundleV1Schema,
   type ExportManifestV1,
@@ -45,6 +47,7 @@ import {
   HighlightProjectMembershipSchema,
   type HighlightProvenance,
   HighlightProvenanceSchema,
+  type InboxRoutingItemSuggestions,
   type ItemSubject,
   type KnowledgeEntityType,
   type LearningBulkPauseProjectInput,
@@ -63,6 +66,7 @@ import {
   PendingAgentReviewSchema,
   type ProjectId,
   ProjectIdSchema,
+  type ProjectRoutingSuggestion,
   type ProjectStatus,
   ProjectStatusSchema,
   RecallModeSchema,
@@ -71,12 +75,17 @@ import {
   type ReviewEventOutcome,
   ReviewEventOutcomeSchema,
   type ReviewRating,
+  type RoutingCitedSource,
   type SpaceDeleteInput,
   type SpaceDeleteResult,
   SpaceDeleteResultSchema,
   type SpaceSettings,
   SpaceSettingsSchema,
   type SpaceSettingsUpdateInput,
+  type SuggestForItemOutput,
+  SuggestForItemOutputSchema,
+  type SuggestInboxItemsOutput,
+  SuggestInboxItemsOutputSchema,
   SYNC_PUSH_OP_KINDS,
   type SyncPushOpInput,
   type TelegramCreateLinkTokenResult,
@@ -1348,6 +1357,82 @@ export function removeProjectItems(
         items: [...input.items],
       }),
     ProjectItemsRemoveResponseSchema,
+  );
+}
+
+export type {
+  DismissSuggestionOutput,
+  InboxRoutingItemSuggestions,
+  ProjectRoutingSuggestion,
+  RoutingCitedSource,
+  SuggestForItemOutput,
+  SuggestInboxItemsOutput,
+};
+
+export function suggestProjectsForItem(
+  client: AlmetiaApiClient,
+  input: {
+    readonly documentId?: string;
+    readonly highlightId?: string;
+    readonly limit?: number;
+  },
+): Promise<SuggestForItemOutput> {
+  const payload: RouterInputs["projects"]["suggestForItem"] = {
+    ...(input.documentId !== undefined ? { documentId: input.documentId } : {}),
+    ...(input.highlightId !== undefined
+      ? { highlightId: input.highlightId }
+      : {}),
+    ...(input.limit !== undefined ? { limit: input.limit } : {}),
+  };
+  return runTrpc(
+    () => client.trpc.projects.suggestForItem.query(payload),
+    SuggestForItemOutputSchema,
+  );
+}
+
+export function suggestInboxItems(
+  client: AlmetiaApiClient,
+  input?: {
+    readonly projectId?: string;
+    readonly documentIds?: readonly string[];
+    readonly limit?: number;
+    readonly limitPerItem?: number;
+  },
+): Promise<SuggestInboxItemsOutput> {
+  const payload: RouterInputs["projects"]["suggestInboxItems"] = {
+    ...(input?.projectId !== undefined ? { projectId: input.projectId } : {}),
+    ...(input?.documentIds !== undefined && input.documentIds.length > 0
+      ? { documentIds: [...input.documentIds] }
+      : {}),
+    ...(input?.limit !== undefined ? { limit: input.limit } : {}),
+    ...(input?.limitPerItem !== undefined
+      ? { limitPerItem: input.limitPerItem }
+      : {}),
+  };
+  return runTrpc(
+    () => client.trpc.projects.suggestInboxItems.query(payload),
+    SuggestInboxItemsOutputSchema,
+  );
+}
+
+export function dismissProjectSuggestion(
+  client: AlmetiaApiClient,
+  input: {
+    readonly projectId: string;
+    readonly documentId?: string;
+    readonly highlightId?: string;
+  },
+): Promise<DismissSuggestionOutput> {
+  const payload: RouterInputs["projects"]["dismissSuggestion"] = {
+    projectId: input.projectId,
+    ...(input.documentId !== undefined ? { documentId: input.documentId } : {}),
+    ...(input.highlightId !== undefined
+      ? { highlightId: input.highlightId }
+      : {}),
+  };
+  return runTrpc(
+    () => client.trpc.projects.dismissSuggestion.mutate(payload),
+    DismissSuggestionOutputSchema,
   );
 }
 

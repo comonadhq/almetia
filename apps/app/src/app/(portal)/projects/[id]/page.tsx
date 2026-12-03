@@ -59,6 +59,7 @@ import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ProjectEmailAliasCard } from "@/components/projects/project-email-alias-card";
+import { ProjectSuggestedInboxCard } from "@/components/routing/project-suggestions-strip";
 import {
   addProjectItems,
   ApiClientError,
@@ -1461,6 +1462,18 @@ export default function ProjectDetailPage() {
           void handleBulkPauseStatus(nextStatus)
         }
       />
+
+      {detail.project.status === "active" ? (
+        <ProjectSuggestedInboxCard
+          projectId={detail.project.id}
+          projectName={detail.project.name}
+          projectStatus={detail.project.status}
+          refreshKey={detail.documents.length}
+          onAdded={async () => {
+            await loadDetail();
+          }}
+        />
+      ) : null}
 
       <ProjectDocumentsSection
         documents={detail.documents}
