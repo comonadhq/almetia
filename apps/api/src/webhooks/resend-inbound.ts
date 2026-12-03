@@ -393,6 +393,7 @@ export function createInboundWebhookApp(
     let claimedCapture: {
       readonly eventId: string;
       readonly claimToken: string;
+      readonly idempotencyKey: string;
     } | null = null;
 
     const envelope = ResendEventEnvelopeSchema.safeParse(jsonBody);
@@ -512,6 +513,7 @@ export function createInboundWebhookApp(
           claimedCapture = {
             eventId: recorded.event.id,
             claimToken: recorded.claimToken,
+            idempotencyKey: recorded.event.idempotencyKey,
           };
         } else if (recorded.event.state === "failed") {
           const reclaimed = await reclaimFailedCaptureEvent(
@@ -523,6 +525,7 @@ export function createInboundWebhookApp(
             claimedCapture = {
               eventId: reclaimed.event.id,
               claimToken: reclaimed.claimToken,
+              idempotencyKey: reclaimed.event.idempotencyKey,
             };
           } else {
             return c.json(
@@ -834,6 +837,7 @@ export function createInboundWebhookApp(
         claimedCapture = {
           eventId: recorded.event.id,
           claimToken: recorded.claimToken,
+          idempotencyKey: recorded.event.idempotencyKey,
         };
       } else if (recorded.event.state === "failed") {
         const reclaimed = await reclaimFailedCaptureEvent(
@@ -845,6 +849,7 @@ export function createInboundWebhookApp(
           claimedCapture = {
             eventId: reclaimed.event.id,
             claimToken: reclaimed.claimToken,
+            idempotencyKey: reclaimed.event.idempotencyKey,
           };
         } else {
           return c.json(
@@ -935,10 +940,7 @@ export function createInboundWebhookApp(
     try {
       built = await buildEmailImportBatchWithAttachments({
         parsedNewsletter: parsed,
-        emailKey:
-          explicitCaptureKey ??
-          parsed.batch.documents[0]?.externalId ??
-          "email",
+        emailKey: claimedCapture.idempotencyKey,
         attachments: resolvedAttachments,
         downloadBytes: options.downloadAttachmentBytes,
       });

@@ -663,4 +663,79 @@ describe("apps/api resend inbound webhook (Svix + inbox.almetia.com)", () => {
     expect(retryJson.attachmentsExtracted).toBe(1);
     expect(downloadAttempts).toBe(2);
   });
+
+  test("derives distinct attachment external IDs from the recorded capture identity on direct HMAC submissions", async () => {
+    const hmacSecret = "almetia-direct-hmac-secret";
+    const app = createInboundWebhookApp(spaceDb, {
+      webhookSecret: hmacSecret,
+    });
+    const signHmac = (rawBody: string): Record<string, string> => ({
+      "content-type": "application/json",
+      "x-almetia-webhook-signature": `sha256=${createHmac("sha256", hmacSecret).update(rawBody, "utf8").digest("hex")}`,
+    });
+
+    const firstBody = JSON.stringify({
+      from: "analyst@research.example",
+      to: [`${inboxSlug}@inbox.almetia.com`],
+      subject: "Quarterly Packet",
+      text: "",
+      attachments: [
+        {
+          filename: "report.txt",
+          content_type: "text/plain",
+          content: Buffer.from("First quarterly report body", "utf8").toString(
+            "base64",
+          ),
+        },
+      ],
+    });
+    const secondBody = JSON.stringify({
+      from: "analyst@research.example",
+      to: [`${inboxSlug}@inbox.almetia.com`],
+      subject: "Quarterly Packet",
+      text: "",
+      attachments: [
+        {
+          filename: "report.txt",
+          content_type: "text/plain",
+          content: Buffer.from("Second quarterly report body", "utf8").toString(
+            "base64",
+          ),
+        },
+      ],
+    });
+
+    const res1 = await app.request("/resend/inbound", {
+      method: "POST",
+      headers: signHmac(firstBody),
+      body: firstBody,
+    });
+    expect(res1.status).toBe(200);
+    const json1 = (await res1.json()) as {
+      documentsCreated: number;
+      captureEventId: string;
+    };
+    expect(json1.documentsCreated).toBe(1);
+
+    const res2 = await app.request("/resend/inbound", {
+      method: "POST",
+      headers: signHmac(secondBody),
+      body: secondBody,
+    });
+    expect(res2.status).toBe(200);
+    const json2 = (await res2.json()) as {
+      documentsCreated: number;
+      captureEventId: string;
+    };
+    expect(json2.captureEventId).not.toBe(json1.captureEventId);
+    expect(json2.documentsCreated).toBe(1);
+
+    const snaps = await spaceDb.db
+      .select({ markdownContent: documentSnapshots.markdownContent })
+      .from(documentSnapshots)
+      .where(eq(documentSnapshots.spaceId, spaceId));
+    const bodies = snaps.map((row) => row.markdownContent);
+    expect(bodies).toContain("First quarterly report body");
+    expect(bodies).toContain("Second quarterly report body");
+  });
 });
