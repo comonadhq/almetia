@@ -78,6 +78,7 @@ interface SelectedImportFile {
   readonly contentType: string;
   readonly byteSize: number;
   readonly contentText: string;
+  readonly rawFile?: File;
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
@@ -103,9 +104,21 @@ async function readSelectedImportFile(
     readonly maxRawBytes?: number;
   },
 ): Promise<SelectedImportFile | null> {
+  const lowerName = file.name.toLowerCase();
+  const isExplicitTextExt =
+    lowerName.endsWith(".html") ||
+    lowerName.endsWith(".htm") ||
+    lowerName.endsWith(".md") ||
+    lowerName.endsWith(".markdown") ||
+    lowerName.endsWith(".txt") ||
+    lowerName.endsWith(".csv") ||
+    lowerName.endsWith(".json");
+  const isDocxFile =
+    lowerName.endsWith(".docx") ||
+    file.type ===
+      "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
   const readAsBase64 =
-    options?.binaryAsBase64 === true ||
-    file.name.toLowerCase().endsWith(".docx");
+    isDocxFile || (options?.binaryAsBase64 === true && !isExplicitTextExt);
   if (readAsBase64) {
     const buffer = await file.arrayBuffer();
     const byteSize = buffer.byteLength;
@@ -130,6 +143,7 @@ async function readSelectedImportFile(
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
       byteSize,
       contentText,
+      rawFile: file,
     };
   }
   const contentText = await file.text();
@@ -147,6 +161,7 @@ async function readSelectedImportFile(
     contentType: file.type || "text/plain",
     byteSize,
     contentText,
+    rawFile: file,
   };
 }
 
@@ -592,6 +607,21 @@ function PlayBooksImportForm({
     null,
   );
 
+  async function handleFormatChange(next: "html" | "markdown" | "docx") {
+    setFormat(next);
+    const currentRaw = selectedFile?.rawFile;
+    if (currentRaw !== undefined) {
+      const reloaded = await readSelectedImportFile(currentRaw, {
+        binaryAsBase64: next === "docx",
+      });
+      if (reloaded !== null) {
+        setSelectedFile((prev) =>
+          prev?.rawFile === currentRaw ? reloaded : prev,
+        );
+      }
+    }
+  }
+
   function handleSelectFile(file: SelectedImportFile) {
     setSelectedFile(file);
     const lower = file.filename.toLowerCase();
@@ -664,7 +694,7 @@ function PlayBooksImportForm({
               value={format}
               onValueChange={(next) => {
                 if (next === "html" || next === "markdown" || next === "docx") {
-                  setFormat(next);
+                  void handleFormatChange(next);
                 }
               }}
             >

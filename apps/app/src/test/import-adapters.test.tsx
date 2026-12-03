@@ -215,4 +215,76 @@ describe("B30 portal /import tabs for Play Books, Pocket, and Instapaper [criter
     ]);
     expect(tracker.urls.some((u) => u.includes("/v1/"))).toBe(false);
   });
+
+  test("reads a newly selected Play Books HTML file as plain text even when DOCX format was previously active", async () => {
+    const user = userEvent.setup();
+    const uploadInputs: unknown[] = [];
+    const importInputs: unknown[] = [];
+
+    installTrpcMock((url, init) => {
+      if (url.includes("/trpc/captures.upload")) {
+        uploadInputs.push(readTrpcInput(url, init));
+        return trpcOk({
+          upload: {
+            id: UPLOAD_GPB_ID,
+            spaceId: SPACE_ID,
+            provider: "google_play_books",
+            filename: "Notes.html",
+            contentType: "text/html",
+            byteSize: 33,
+            sha256: "d".repeat(64),
+            createdAt: "2026-12-03T08:00:00.000Z",
+          },
+        });
+      }
+      if (url.includes("/trpc/ingestion.importGooglePlayBooks")) {
+        importInputs.push(readTrpcInput(url, init));
+        return trpcOk({
+          sourceId: SOURCE_ID,
+          documentsCreated: 1,
+          documentsMatched: 0,
+          highlightsCreated: 1,
+          highlightsSkipped: 0,
+          recallCardsCreated: 0,
+        });
+      }
+      return trpcOk({});
+    });
+
+    const { default: ImportSourcesPage } =
+      await import("../app/(portal)/import/page");
+    render(<ImportSourcesPage />);
+
+    await user.click(screen.getByRole("tab", { name: /Play Books/i }));
+    await user.click(screen.getByRole("radio", { name: /^DOCX$/i }));
+
+    const fileInput = screen.getByLabelText(
+      /Upload Google Play Books Notes file/i,
+    );
+    const htmlContent = '<h1>Notes from "Switch Test"</h1>';
+    const htmlFile = new File([htmlContent], "Notes.html", {
+      type: "text/html",
+    });
+    fireEvent.change(fileInput, { target: { files: [htmlFile] } });
+
+    await screen.findByText(/Notes\.html \(33 B\)/i);
+    await user.click(
+      screen.getByRole("button", { name: /Import Play Books Notes/i }),
+    );
+    await screen.findByText(/Import Complete/i);
+
+    expect(uploadInputs).toHaveLength(1);
+    expect(uploadInputs[0]).toMatchObject({
+      provider: "google_play_books",
+      filename: "Notes.html",
+      contentText: htmlContent,
+    });
+    expect(importInputs).toEqual([
+      {
+        format: "html",
+        filename: "Notes.html",
+        uploadId: UPLOAD_GPB_ID,
+      },
+    ]);
+  });
 });
