@@ -45,19 +45,22 @@ export function ProjectEmailAliasCard({
     normalizedDraft.length > 0
       ? ProjectEmailAliasSchema.safeParse(normalizedDraft)
       : null;
-  const previewAlias =
-    parsedDraft !== null && parsedDraft.success
-      ? parsedDraft.data
-      : currentAlias;
-  const routingAddress =
-    inboxSlug !== null && previewAlias !== null
-      ? formatProjectInboxAddress(inboxSlug, previewAlias)
+  const savedRoutingAddress =
+    inboxSlug !== null && currentAlias !== null
+      ? formatProjectInboxAddress(inboxSlug, currentAlias)
+      : null;
+  const draftPreviewAddress =
+    inboxSlug !== null &&
+    parsedDraft !== null &&
+    parsedDraft.success &&
+    parsedDraft.data !== currentAlias
+      ? formatProjectInboxAddress(inboxSlug, parsedDraft.data)
       : null;
 
   async function handleCopyAddress() {
-    if (routingAddress === null) return;
+    if (savedRoutingAddress === null) return;
     try {
-      await navigator.clipboard.writeText(routingAddress);
+      await navigator.clipboard.writeText(savedRoutingAddress);
       setCopied(true);
       toast.success("Project email routing address copied.");
     } catch {
@@ -152,14 +155,14 @@ export function ProjectEmailAliasCard({
         </CardDescription>
       </CardHeader>
       <CardContent className="flex flex-col gap-4">
-        {routingAddress !== null ? (
+        {savedRoutingAddress !== null ? (
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-material-base bg-background px-3 py-2.5">
             <div className="min-w-0">
               <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
                 Project routing address
               </p>
               <p className="mt-0.5 truncate font-mono text-sm text-foreground">
-                {routingAddress}
+                {savedRoutingAddress}
               </p>
             </div>
             <Button
@@ -216,8 +219,17 @@ export function ProjectEmailAliasCard({
               placeholder="research"
             />
             <FieldDescription>
-              Lowercase letters, digits, and hyphens (1–32 characters). Unique
-              across active Projects in your Space.
+              {draftPreviewAddress !== null ? (
+                <>
+                  Save to activate{" "}
+                  <span className="font-mono text-foreground">
+                    {draftPreviewAddress}
+                  </span>
+                  .
+                </>
+              ) : (
+                "Lowercase letters, digits, and hyphens (1–32 characters). Unique across active Projects in your Space."
+              )}
             </FieldDescription>
           </Field>
           <div className="flex items-center gap-2 sm:mb-6">

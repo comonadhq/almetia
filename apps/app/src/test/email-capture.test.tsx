@@ -222,4 +222,134 @@ describe("B24 portal email allowlist and Project alias UI [criterion:B24-UI-1]",
     ]);
     expect(tracker.urls.every((url) => !url.includes("/v1"))).toBe(true);
   });
+
+  test("does not offer copying an unsaved or 409-rejected Project alias and binds copy strictly to the saved alias", async () => {
+    const user = userEvent.setup();
+    const copiedTexts: string[] = [];
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText: async (text: string) => {
+          copiedTexts.push(text);
+        },
+      },
+    });
+    testNavigation.params = { id: PROJECT_ID };
+    testNavigation.pathname = `/projects/${PROJECT_ID}`;
+
+    let currentAlias: string | null = null;
+    const projectRecord = () => ({
+      id: PROJECT_ID,
+      spaceId: SPACE_ID,
+      name: "Systems Research",
+      descriptionMarkdown: "",
+      emailAlias: currentAlias,
+      status: "active" as const,
+      learningPaused: false,
+      documentCount: 0,
+      highlightCount: 0,
+      noteCount: 0,
+      syncSeq: 1,
+      syncXid: 1,
+      createdAt: "2026-12-01T08:00:00.000Z",
+      updatedAt: "2026-12-01T08:00:00.000Z",
+    });
+
+    installTrpcMock((url, init) => {
+      if (url.includes("/trpc/projects.get")) {
+        return trpcOk({
+          project: projectRecord(),
+          documents: [],
+          highlights: [],
+          notes: [],
+        });
+      }
+      if (url.includes("/trpc/space.me")) {
+        return trpcOk({
+          id: SPACE_ID,
+          ownerId: "10000000-0000-4000-8000-000000000001",
+          name: "Reader Space",
+          inboxSlug: "abc2345678",
+          inboxSlugRotatedAt: null,
+          plan: "beta",
+          settings: {
+            onboardingDismissed: false,
+            onboardingDismissedAt: null,
+            dailyRecallLimit: 10,
+            timezone: "UTC",
+            emailAllowlist: [],
+          },
+          createdAt: "2026-12-01T08:00:00.000Z",
+        });
+      }
+      if (url.includes("/trpc/learning.listEnrolments")) {
+        return trpcOk({ enrolments: [] });
+      }
+      if (url.includes("/trpc/projects.update")) {
+        const input = readTrpcInput(url, init) as {
+          emailAlias?: string | null;
+        };
+        if (input.emailAlias === "taken") {
+          return new Response(
+            JSON.stringify({
+              error: {
+                json: {
+                  message: "A Project with this email alias already exists",
+                  code: -32009,
+                  data: {
+                    code: "CONFLICT",
+                    httpStatus: 409,
+                    path: "projects.update",
+                  },
+                },
+              },
+            }),
+            { status: 409, headers: { "content-type": "application/json" } },
+          );
+        }
+        currentAlias = input.emailAlias ?? null;
+        return trpcOk({ project: projectRecord() });
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+
+    const { default: ProjectDetailPage } =
+      await import("../app/(portal)/projects/[id]/page");
+    render(<ProjectDetailPage />);
+
+    await waitFor(() => {
+      expect(screen.getByText("Email Capture Alias")).toBeTruthy();
+    });
+
+    const aliasInput = screen.getByLabelText("Project email alias");
+    await user.type(aliasInput, "taken");
+
+    expect(
+      screen.queryByRole("button", { name: /Copy address/i }) === null,
+    ).toBe(true);
+
+    await user.click(screen.getByRole("button", { name: "Save alias" }));
+
+    await waitFor(() => {
+      expect(screen.getByRole("alert").textContent).toContain("already exists");
+    });
+    expect(
+      screen.queryByRole("button", { name: /Copy address/i }) === null,
+    ).toBe(true);
+
+    await user.clear(aliasInput);
+    await user.type(aliasInput, "saved-one");
+    await user.click(screen.getByRole("button", { name: "Save alias" }));
+
+    await waitFor(() => {
+      expect(screen.getByText("+saved-one")).toBeTruthy();
+    });
+
+    const refreshedInput = screen.getByLabelText("Project email alias");
+    await user.clear(refreshedInput);
+    await user.type(refreshedInput, "taken");
+
+    await user.click(screen.getByRole("button", { name: /Copy address/i }));
+    expect(copiedTexts).toEqual(["abc2345678+saved-one@inbox.almetia.com"]);
+  });
 });
