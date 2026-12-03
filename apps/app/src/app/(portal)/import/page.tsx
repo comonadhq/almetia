@@ -44,6 +44,7 @@ import {
   Tablet,
   Upload,
 } from "lucide-react";
+import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   type AllowlistLoadState,
@@ -836,6 +837,23 @@ export default function ImportSourcesPage() {
           <FeedsPanel />
         </TabsPanel>
       </Tabs>
+
+      <Card>
+        <CardHeader>
+          <CardTitle>Telegram Bot Capture</CardTitle>
+          <CardDescription>
+            Link your Space to the shared Almetia Telegram bot to forward URLs
+            and passages from private chats on{" "}
+            <Link
+              href="/settings#telegram-bot"
+              className="font-medium text-accent underline"
+            >
+              Settings
+            </Link>
+            .
+          </CardDescription>
+        </CardHeader>
+      </Card>
     </div>
   );
 }

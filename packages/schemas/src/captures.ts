@@ -16,6 +16,7 @@ export const CAPTURE_PROVIDERS = [
   "api",
   "rss",
   "opml",
+  "telegram",
 ] as const;
 
 export const CaptureProviderSchema = z.enum(CAPTURE_PROVIDERS);

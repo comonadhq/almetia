@@ -1,0 +1,277 @@
+{
+  "version": 1,
+  "change": "b25-s1",
+  "base": "595cd321ebc4dab52aa943bcd9efbbb73d1debe1",
+  "scope": [
+    {
+      "path": ".astack/proof/*",
+      "obligation": "B25-LINK-1"
+    },
+    {
+      "path": "formal/B25Telegram.*",
+      "obligation": "B25-LINK-1"
+    },
+    {
+      "path": "formal/b25-telegram-*",
+      "obligation": "B25-LINK-1"
+    },
+    {
+      "path": "packages/supabase/supabase/**",
+      "obligation": "B25-SQL-1"
+    },
+    {
+      "path": "packages/db/src/schema/index.generated.ts",
+      "obligation": "B25-SQL-1"
+    },
+    {
+      "path": "packages/schemas/src/*",
+      "obligation": "B25-CAPTURE-1"
+    },
+    {
+      "path": "packages/connectors/src/*",
+      "obligation": "B25-LINK-1"
+    },
+    {
+      "path": "packages/domain-ingestion/src/*",
+      "obligation": "B25-CAPTURE-1"
+    },
+    {
+      "path": "apps/api/src/**",
+      "obligation": "B25-LINK-1"
+    },
+    {
+      "path": "apps/tasks/**",
+      "obligation": "B25-CAPTURE-1"
+    },
+    {
+      "path": "apps/app/src/**",
+      "obligation": "B25-UI-1"
+    },
+    {
+      "path": "tooling/parity/*",
+      "obligation": "B25-CAPTURE-1"
+    },
+    {
+      "path": "tooling/e2e/pilot-m3/sync-push.test.ts",
+      "obligation": "B25-CAPTURE-1"
+    },
+    {
+      "path": "tooling/e2e/pilot-m7/*",
+      "obligation": "B25-CAPTURE-1"
+    },
+    {
+      "path": "tooling/ci/*",
+      "obligation": "B25-CAPTURE-1"
+    }
+  ],
+  "domain": {
+    "context": "Almetia",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "apps/api/src/webhooks/telegram.ts",
+      "symbol": "createTelegramWebhookApp"
+    },
+    "terms": [
+      "Space",
+      "Source",
+      "Document",
+      "Standalone Highlight",
+      "Project",
+      "Project Membership",
+      "Capture Event",
+      "Triage State",
+      "Brain State"
+    ],
+    "invariants": [
+      {
+        "name": "Unset secret returns 503, invalid secret fails 401, and non-private or unentitled chats write nothing",
+        "modelRef": "UnauthorizedNeverWrites"
+      },
+      {
+        "name": "A 10-minute single-use /start token claims at most once and never binds a foreign already-linked chat",
+        "modelRef": "TokenClaimedAtMostOnce"
+      },
+      {
+        "name": "Repeated Telegram update_id deliveries deduplicate via capture_events with zero duplicate writes",
+        "modelRef": "UpdateDeduplicated"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0012-permitted-ingestion-channels-and-exposure-only-digests.md",
+        "decision": "D3"
+      }
+    ],
+    "controls": {
+      "matrix": "formal/b25-telegram-links.json",
+      "criteria": ["B25-SQL-1", "B25-LINK-1", "B25-CAPTURE-1", "B25-UI-1"]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "promise-result",
+      "error": "ClaimTelegramLinkTokenOutcome | MaterializedTelegramUrlsResult | MaterializedTelegramTextResult",
+      "observation": "Resolves to linked chat state, Inbox web Documents under a telegram Source, unverified Standalone Highlights, and Project Membership rows.",
+      "rejection": "Rejects on unexpected DB failures; invalid/expired/used/foreign tokens and unlinked or lapsed chats settle into typed ignored outcomes."
+    },
+    "objects": [
+      {
+        "name": "TelegramParsedAction",
+        "link": {
+          "path": "packages/connectors/src/telegram.ts",
+          "symbol": "TelegramParsedAction"
+        }
+      },
+      {
+        "name": "ClaimTelegramLinkTokenOutcome",
+        "link": {
+          "path": "apps/api/src/services/telegram.ts",
+          "symbol": "ClaimTelegramLinkTokenOutcome"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "parseTelegramUpdate",
+        "from": "TelegramParsedAction",
+        "to": "TelegramParsedAction",
+        "link": {
+          "path": "packages/connectors/src/telegram.ts",
+          "symbol": "parseTelegramUpdate"
+        },
+        "effects": []
+      },
+      {
+        "name": "verifyTelegramWebhookSecret",
+        "from": "TelegramParsedAction",
+        "to": "TelegramParsedAction",
+        "link": {
+          "path": "apps/api/src/webhooks/telegram.ts",
+          "symbol": "verifyTelegramWebhookSecret"
+        },
+        "effects": []
+      },
+      {
+        "name": "claimTelegramLinkToken",
+        "from": "TelegramParsedAction",
+        "to": "ClaimTelegramLinkTokenOutcome",
+        "link": {
+          "path": "apps/api/src/services/telegram.ts",
+          "symbol": "claimTelegramLinkToken"
+        },
+        "effects": ["clock"]
+      }
+    ],
+    "composites": [],
+    "equality": "Structural equality of parsed Telegram actions, link claim outcomes, and materialized Document or Highlight rows",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:b25-telegram-link-auth"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:b25-telegram-capture"
+      },
+      {
+        "law": "monad-left",
+        "status": "witnessed",
+        "witness": "control:b25-telegram-link-auth"
+      },
+      {
+        "law": "monad-right",
+        "status": "witnessed",
+        "witness": "control:b25-telegram-capture"
+      },
+      {
+        "law": "monad-assoc",
+        "status": "witnessed",
+        "witness": "control:b25-sql-telegram"
+      }
+    ],
+    "typedWitness": "tooling/e2e/pilot-m7/telegram.test.ts"
+  },
+  "abstraction": {
+    "hides": "SHA-256 constant-time secret validation, private-chat entity and forward attribution parsing, hashed 10-minute token claiming, and capture_events fencing behind createTelegramWebhookApp and claimTelegramLinkToken.",
+    "callersKnow": [
+      "POST /webhooks/telegram returns 503 when TELEGRAM_WEBHOOK_SECRET is unset and 401 when the secret token header mismatches.",
+      "Only private non-bot chats can claim a 10-minute /start token or capture forwards; group, unlinked, and lapsed-Space updates return HTTP 200 ignored with zero writes.",
+      "Forwarded URLs create inbox/none web Documents under a telegram Source with IDs-only document.cache_url dispatch; plain text creates unverified Standalone Highlights with optional #project-alias routing."
+    ],
+    "deletionTest": "Removing SHA-256 constant-time secret verification, private-chat filtering, foreign-chat conflict checks, or capture_events idempotency allows forged webhooks, group injection, cross-Space chat hijacking, or duplicate captures.",
+    "alternatives": [
+      {
+        "name": "Per-Space user-supplied BotFather tokens stored in Postgres",
+        "rejectedBecause": "Storing user bot tokens expands secret management risk and complicates setup compared with one shared Almetia bot linked by hashed single-use deep-link tokens."
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "apps/api/src/webhooks/telegram.ts",
+          "symbol": "verifyTelegramWebhookSecret"
+        },
+        "modelAction": "RejectUnauthorized"
+      },
+      {
+        "concrete": {
+          "path": "apps/api/src/services/telegram.ts",
+          "symbol": "claimTelegramLinkToken"
+        },
+        "modelAction": "ClaimLinkToken"
+      },
+      {
+        "concrete": {
+          "path": "apps/api/src/webhooks/telegram.ts",
+          "symbol": "createTelegramWebhookApp"
+        },
+        "modelAction": "IgnoreUnlinkedOrLapsed"
+      },
+      {
+        "concrete": {
+          "path": "packages/domain-ingestion/src/telegram.ts",
+          "symbol": "materializeTelegramUrlsInTx"
+        },
+        "modelAction": "CaptureLinkedUpdate"
+      }
+    ],
+    "omitted": [
+      "Best-effort outbound Telegram sendMessage confirmation replies and Trigger.dev cache_url retries are external to the finite state model."
+    ]
+  },
+  "model": {
+    "module": "formal/B25Telegram.tla",
+    "config": "formal/B25Telegram.cfg",
+    "dependencies": [],
+    "bounds": [
+      "Finite boolean matrix across webhook secret validity, private-chat flag, foreign-chat binding, Space entitlement, and 10-minute token expiry."
+    ],
+    "fairness": [
+      "Weak fairness on RejectUnauthorized \\/ ClaimLinkToken \\/ IgnoreUnlinkedOrLapsed \\/ CaptureLinkedUpdate"
+    ],
+    "invariants": [
+      "TypeOK",
+      "UnauthorizedNeverWrites",
+      "TokenClaimedAtMostOnce",
+      "UpdateDeduplicated"
+    ],
+    "properties": ["EventuallySettled"]
+  },
+  "negative": {
+    "file": "formal/B25Telegram.tla",
+    "action": "ClaimLinkToken",
+    "original": "  /\\ tokenClaims = 0",
+    "replacement": "  /\\ tokenClaims <= 1",
+    "defect": "Weakening the single-claim guard allows a /start deep-link token to be claimed twice.",
+    "expect": {
+      "kind": "invariant",
+      "name": "TokenClaimedAtMostOnce"
+    }
+  },
+  "limits": [
+    "Finite model checks webhook auth, private-chat filtering, single-use token claims, foreign-chat conflict rejection, and update deduplication.",
+    "Exact 10-minute TTL, SHA-256 timingSafeEqual digest comparison, pgTAP 42501 denial, 3-door parity, replay, and Portal UI are verified by bun test and pgTAP."
+  ]
+}

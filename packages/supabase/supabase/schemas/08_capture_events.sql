@@ -102,7 +102,8 @@ create table public.capture_events (
       'note',
       'api',
       'rss',
-      'opml'
+      'opml',
+      'telegram'
     )
   ),
   constraint capture_events_idempotency_key_check check (char_length(btrim(idempotency_key)) between 1 and 256),

@@ -187,7 +187,8 @@
     "packages/domain-ingestion/src/**": [
       "tooling/e2e/pilot-m5/imports.test.ts",
       "tooling/e2e/pilot-m7/feeds.test.ts",
-      "tooling/e2e/pilot-m7/email.test.ts"
+      "tooling/e2e/pilot-m7/email.test.ts",
+      "tooling/e2e/pilot-m7/telegram.test.ts"
     ],
     "packages/connectors/src/feeds.ts": [
       "packages/connectors/src/feeds.test.ts",
@@ -202,17 +203,35 @@
       "apps/api/src/webhooks/resend-inbound.test.ts",
       "tooling/e2e/pilot-m7/email.test.ts"
     ],
+    "packages/connectors/src/telegram.ts": [
+      "packages/connectors/src/telegram.test.ts",
+      "apps/api/src/webhooks/telegram.test.ts",
+      "tooling/e2e/pilot-m7/telegram.test.ts"
+    ],
     "packages/schemas/src/feeds.ts": [
       "packages/schemas/src/feeds.test.ts",
       "tooling/e2e/pilot-m7/feeds.test.ts"
+    ],
+    "packages/schemas/src/telegram.ts": [
+      "packages/connectors/src/telegram.test.ts",
+      "apps/api/src/webhooks/telegram.test.ts",
+      "tooling/e2e/pilot-m7/telegram.test.ts"
     ],
     "apps/api/src/services/feeds.ts": [
       "apps/api/src/services/feeds.test.ts",
       "tooling/e2e/pilot-m7/feeds.test.ts"
     ],
+    "apps/api/src/services/telegram.ts": [
+      "apps/api/src/webhooks/telegram.test.ts",
+      "tooling/e2e/pilot-m7/telegram.test.ts"
+    ],
     "apps/api/src/webhooks/resend-inbound.ts": [
       "apps/api/src/webhooks/resend-inbound.test.ts",
       "tooling/e2e/pilot-m7/email.test.ts"
+    ],
+    "apps/api/src/webhooks/telegram.ts": [
+      "apps/api/src/webhooks/telegram.test.ts",
+      "tooling/e2e/pilot-m7/telegram.test.ts"
     ],
     "apps/tasks/src/trigger/feeds.ts": [
       "apps/tasks/src/trigger/feeds.test.ts",
@@ -232,6 +251,11 @@
       "apps/app/src/test/email-capture.test.tsx",
       "tooling/ui-controls.test.ts",
       "tooling/e2e/pilot-m7/email.test.ts"
+    ],
+    "apps/app/src/components/settings/telegram-bot-card.tsx": [
+      "apps/app/src/test/telegram-bot.test.tsx",
+      "tooling/ui-controls.test.ts",
+      "tooling/e2e/pilot-m7/telegram.test.ts"
     ],
     "apps/api/Dockerfile": ["tooling/ci-deploy-changes.test.ts"],
     "apps/*/vercel.json": ["tooling/deploy-preflight.test.ts"],

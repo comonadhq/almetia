@@ -65,6 +65,11 @@ const app = createApiApp({
     defaultAppUrl: process.env.ALMETIA_APP_URL ?? corsOrigins[0],
     allowedRedirectOrigins: corsOrigins,
   },
+  telegram: {
+    botToken: process.env.TELEGRAM_BOT_TOKEN,
+    botUsername: process.env.TELEGRAM_BOT_USERNAME,
+    webhookSecret: process.env.TELEGRAM_WEBHOOK_SECRET,
+  },
 });
 
 const hostname = process.env.HOST ?? "0.0.0.0";

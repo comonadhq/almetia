@@ -108,3 +108,4 @@ export * from "./result";
 export * from "./review";
 export * from "./subjects";
 export * from "./sync";
+export * from "./telegram";

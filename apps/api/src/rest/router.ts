@@ -9,6 +9,7 @@ import { currentRequestContext, logError } from "@almetia/logger";
 import type { BillingDeps } from "../services/billing";
 import type { SpaceDeleteDeps } from "../services/export";
 import type { FeedFetcherFn } from "../services/feeds";
+import type { TelegramDeps } from "../services/telegram";
 import { createCallerFactory, extractTargetConflict } from "../trpc/init";
 import type { AppRouter } from "../trpc/router";
 
@@ -102,6 +103,7 @@ export function createRestApp(
   billingDeps?: BillingDeps,
   issuerBaseUrl = "http://localhost:3602",
   feedFetcher?: FeedFetcherFn,
+  telegramDeps?: TelegramDeps,
 ): Hono {
   const restApp = new Hono();
   const createCaller = createCallerFactory(router);
@@ -199,6 +201,7 @@ export function createRestApp(
         spaceDeleteDeps,
         billingDeps,
         feedFetcher,
+        telegramDeps,
         oauthResource: `${issuerBaseUrl}/mcp`,
         nowMs: billingDeps?.nowMs,
       });

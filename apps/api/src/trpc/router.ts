@@ -185,6 +185,11 @@ import {
   updateFeed,
 } from "../services/feeds";
 import {
+  createTelegramLinkToken,
+  getTelegramStatus,
+  unlinkTelegramSpace,
+} from "../services/telegram";
+import {
   getWeeklyLoopMetrics,
   recordFirstExportOnboardingFlag,
   updateSpaceSettings,
@@ -6504,6 +6509,73 @@ export const appRouter = createTRPCRouter({
             return exhaustive;
           }
         }
+      }),
+  }),
+
+  telegram: createTRPCRouter({
+    status: scopedProcedure("space:read")
+      .meta({
+        agentPolicy: { access: "owner_only" },
+        rest: { method: "GET", path: "/telegram/status" },
+        mcp: {
+          tool: "telegram_status",
+          title: "Get Telegram Bot Link Status",
+          description:
+            "Returns whether the active Space is linked to the shared Almetia Telegram bot.",
+          readOnly: true,
+        },
+        scope: "space:read",
+        lapsedAccess: "allow",
+      })
+      .query(({ ctx }) =>
+        getTelegramStatus(ctx.spaceDb, ctx.principal.spaceId, ctx.telegramDeps),
+      ),
+
+    createLinkToken: scopedProcedure("space:write")
+      .meta({
+        agentPolicy: { access: "owner_only" },
+        rest: { method: "POST", path: "/telegram/link-token" },
+        mcp: {
+          tool: "telegram_create_link_token",
+          title: "Create Telegram Bot Link Token",
+          description:
+            "Creates a 10-minute single-use /start deep link to connect a private Telegram chat to this Space.",
+          readOnly: false,
+        },
+        scope: "space:write",
+        lapsedAccess: "block",
+      })
+      .mutation(({ ctx }) => {
+        requireInteractiveSession(ctx.principal.kind);
+        return createTelegramLinkToken(
+          ctx.spaceDb,
+          ctx.principal.spaceId,
+          ctx.telegramDeps,
+        );
+      }),
+
+    unlink: scopedProcedure("space:write")
+      .meta({
+        agentPolicy: { access: "owner_only" },
+        rest: { method: "DELETE", path: "/telegram/link" },
+        mcp: {
+          tool: "telegram_unlink",
+          title: "Unlink Telegram Bot",
+          description:
+            "Unlinks the connected Telegram chat from this Space and invalidates pending link tokens.",
+          readOnly: false,
+          destructive: true,
+        },
+        scope: "space:write",
+        lapsedAccess: "allow",
+      })
+      .mutation(({ ctx }) => {
+        requireInteractiveSession(ctx.principal.kind);
+        return unlinkTelegramSpace(
+          ctx.spaceDb,
+          ctx.principal.spaceId,
+          ctx.telegramDeps,
+        );
       }),
   }),
 

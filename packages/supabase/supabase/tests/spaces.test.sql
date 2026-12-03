@@ -1,6 +1,6 @@
 begin;
 
-select plan(276);
+select plan(291);
 
 -- [control:pgtap-space-isolation] [criterion:RLS-1]
 -- 1. All 22 public tables enforce FORCE ROW LEVEL SECURITY.
@@ -1577,7 +1577,7 @@ security definer
 set search_path = ''
 as $$
 begin
-  return 'b17test00' || nextval('pg_temp._b17_slug_seq')::text;
+  return 'b17test' || lpad(nextval('pg_temp._b17_slug_seq')::text, 3, '0');
 end;
 $$;
 
@@ -1686,6 +1686,10 @@ begin
       values ('b17slug00' || idx, s_id);
     insert into private.stripe_webhook_events (event_id, event_type, space_id, outcome)
       values ('evt_b17_cascade_' || idx, 'checkout.session.completed', s_id, 'applied');
+    insert into private.telegram_links (space_id, telegram_chat_id, telegram_username, telegram_first_name)
+      values (s_id, 9000000000::bigint + idx, 'b17_tg_' || idx, 'User ' || idx);
+    insert into private.telegram_link_tokens (space_id, token_hash, expires_at)
+      values (s_id, encode(sha256(convert_to('b17-tg-tok-' || idx, 'UTF8')), 'hex'), now() + interval '10 minutes');
   end loop;
 end $seed_b17$;
 
@@ -1741,10 +1745,12 @@ select is(
       + (select count(*) from private.oauth_tokens where space_id = s.d_space)
       + (select count(*) from private.space_inbox_slugs where space_id = s.d_space)
       + (select count(*) from private.stripe_webhook_events where space_id = s.d_space)
+      + (select count(*) from private.telegram_links where space_id = s.d_space)
+      + (select count(*) from private.telegram_link_tokens where space_id = s.d_space)
     from _b17_spaces s
   )::integer,
   0,
-  'public.delete_space_account() leaves 0 rows for Space D across auth.users, public.users, spaces, and all 25 Space tables'
+  'public.delete_space_account() leaves 0 rows for Space D across auth.users, public.users, spaces, and all 27 Space tables'
 );
 
 -- Verify stripe_webhook_events retains deduplication event_id with space_id = null after Space D deletion
@@ -1791,13 +1797,15 @@ select is(
       + (select count(*) from private.oauth_tokens where space_id = s.f_space)
       + (select count(*) from private.space_inbox_slugs where space_id = s.f_space)
       + (select count(*) from private.stripe_webhook_events where space_id = s.f_space)
+      + (select count(*) from private.telegram_links where space_id = s.f_space)
+      + (select count(*) from private.telegram_link_tokens where space_id = s.f_space)
     from _b17_spaces s
   )::integer,
   0,
-  'auth.users deletion leaves 0 rows for Space F across auth.users, users, spaces, and all 25 Space tables'
+  'auth.users deletion leaves 0 rows for Space F across auth.users, users, spaces, and all 27 Space tables'
 );
 
--- Assert Space E keeps 100% of its rows across all 25 Space-linked tables + spaces + users + auth.users (28 tables)
+-- Assert Space E keeps 100% of its rows across all 27 Space-linked tables + spaces + users + auth.users (30 tables)
 select is(
   (
     select
@@ -1829,10 +1837,12 @@ select is(
       + (select count(*) from private.oauth_tokens where space_id = s.e_space)
       + (select count(*) from private.space_inbox_slugs where space_id = s.e_space)
       + (select count(*) from private.stripe_webhook_events where space_id = s.e_space)
+      + (select count(*) from private.telegram_links where space_id = s.e_space)
+      + (select count(*) from private.telegram_link_tokens where space_id = s.e_space)
     from _b17_spaces s
   )::integer,
-  29,
-  'sibling Space E preserves all 29 rows across auth.users, users, spaces, and all 25 Space tables (including 2 inbox slugs)'
+  31,
+  'sibling Space E preserves all 31 rows across auth.users, users, spaces, and all 27 Space tables (including 2 inbox slugs)'
 );
 
 -- Verify dynamically that every space_id table in public and private was covered (zero untracked space tables)
@@ -1843,8 +1853,8 @@ select is(
     where table_schema in ('public', 'private')
       and column_name = 'space_id'
   ),
-  25,
-  'exact count of space_id tables across public and private is 25 so cascade coverage cannot drift silently'
+  27,
+  'exact count of space_id tables across public and private is 27 so cascade coverage cannot drift silently'
 );
 
 -- B18: 14-day cardless trial sign-up default, restricted billing columns, stripe_webhook_events, and documents.last_read_at
@@ -2570,6 +2580,103 @@ select lives_ok(
   $$insert into public.projects (space_id, name, email_alias)
     select space_b, 'Other Space AI', 'ai-research' from _b24$$,
   'distinct Spaces can share the same active email_alias'
+);
+
+-- B25 [criterion:B25-SQL-1]: private.telegram_links, private.telegram_link_tokens, 42501 denials, and telegram Source/Capture checks
+select ok(
+  not has_table_privilege('authenticated', 'private.telegram_links', 'SELECT')
+  and not has_table_privilege('anon', 'private.telegram_links', 'SELECT')
+  and not has_table_privilege('almetia_agent', 'private.telegram_links', 'SELECT')
+  and not has_table_privilege('authenticated', 'private.telegram_link_tokens', 'SELECT')
+  and not has_table_privilege('anon', 'private.telegram_link_tokens', 'SELECT')
+  and not has_table_privilege('almetia_agent', 'private.telegram_link_tokens', 'SELECT'),
+  'private.telegram_links and private.telegram_link_tokens grant zero privileges to authenticated, anon, and almetia_agent'
+);
+
+create temp table _b25 (space_a uuid, space_b uuid) on commit drop;
+insert into auth.users (id, email) values
+  ('b2500001-1111-4111-8111-111111111111', 'b25-a@almetia.test'),
+  ('b2500002-1111-4111-8111-111111111111', 'b25-b@almetia.test');
+insert into _b25
+select
+  (select id from public.spaces where owner_id = 'b2500001-1111-4111-8111-111111111111'),
+  (select id from public.spaces where owner_id = 'b2500002-1111-4111-8111-111111111111');
+
+select set_config('request.jwt.claim.sub', 'b2500001-1111-4111-8111-111111111111', true);
+select set_config('request.jwt.claims', '{"sub":"b2500001-1111-4111-8111-111111111111","role":"authenticated"}', true);
+set local role authenticated;
+select throws_ok($$select * from private.telegram_links$$, '42501', null, 'authenticated cannot read private.telegram_links');
+select throws_ok($$select * from private.telegram_link_tokens$$, '42501', null, 'authenticated cannot read private.telegram_link_tokens');
+reset role;
+
+set local role almetia_agent;
+select throws_ok($$select * from private.telegram_links$$, '42501', null, 'almetia_agent cannot read private.telegram_links');
+select throws_ok($$select * from private.telegram_link_tokens$$, '42501', null, 'almetia_agent cannot read private.telegram_link_tokens');
+reset role;
+
+set local role anon;
+select throws_ok($$select * from private.telegram_links$$, '42501', null, 'anon cannot read private.telegram_links');
+select throws_ok($$select * from private.telegram_link_tokens$$, '42501', null, 'anon cannot read private.telegram_link_tokens');
+reset role;
+
+select throws_ok(
+  $$insert into private.telegram_links (space_id, telegram_chat_id)
+    select space_a, -1001234567890::bigint from _b25$$,
+  '23514',
+  null,
+  'private.telegram_links rejects negative group chat IDs with 23514'
+);
+
+select lives_ok(
+  $$insert into private.telegram_links (space_id, telegram_chat_id, telegram_username, telegram_first_name)
+    select space_a, 777000111222::bigint, 'alice_tg', 'Alice' from _b25$$,
+  'private.telegram_links accepts positive 64-bit telegram_chat_id'
+);
+
+select throws_ok(
+  $$insert into private.telegram_links (space_id, telegram_chat_id)
+    select space_b, 777000111222::bigint from _b25$$,
+  '23505',
+  null,
+  'private.telegram_links blocks binding the same telegram_chat_id to another Space with 23505'
+);
+
+select throws_ok(
+  $$insert into private.telegram_links (space_id, telegram_chat_id)
+    select space_a, 777000111999::bigint from _b25$$,
+  '23505',
+  null,
+  'private.telegram_links allows at most one Telegram link per Space with 23505'
+);
+
+select throws_ok(
+  $$insert into private.telegram_link_tokens (space_id, token_hash, expires_at)
+    select space_a, 'not-a-sha256-hex', now() + interval '10 minutes' from _b25$$,
+  '23514',
+  null,
+  'private.telegram_link_tokens rejects non-hex token_hash with 23514'
+);
+
+select throws_ok(
+  $$insert into private.telegram_link_tokens (space_id, token_hash, expires_at)
+    select space_a, repeat('a', 64), now() + interval '30 minutes' from _b25$$,
+  '23514',
+  null,
+  'private.telegram_link_tokens rejects TTL above 15 minutes with 23514'
+);
+
+select lives_ok(
+  $$insert into private.telegram_link_tokens (space_id, token_hash, expires_at)
+    select space_a, repeat('b', 64), now() + interval '10 minutes' from _b25$$,
+  'private.telegram_link_tokens accepts valid SHA-256 token_hash with 10-minute TTL'
+);
+
+select lives_ok(
+  $$insert into public.sources (space_id, kind, name)
+    select space_a, 'telegram', 'Telegram Bot' from _b25;
+    insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+    select space_a, 'telegram', 'tg-update-1', repeat('c', 64), '{"kind":"telegram"}'::jsonb from _b25$$,
+  'public.sources and public.capture_events accept telegram kind and provider'
 );
 
 select * from finish();

@@ -25,6 +25,7 @@ export const SourceKindSchema = z.enum([
   "newsletter",
   "manual",
   "rss",
+  "telegram",
 ]);
 export type SourceKind = z.infer<typeof SourceKindSchema>;
 

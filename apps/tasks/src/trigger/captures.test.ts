@@ -19,6 +19,7 @@ import {
   withSpaceTransaction,
 } from "@almetia/db";
 import { IngestionError, WebFetchService } from "@almetia/domain-ingestion";
+import { createInMemoryJobTransport } from "@almetia/jobs";
 import { contentHashMaterial, prepareHighlight } from "@almetia/schemas";
 import { eq, sql } from "drizzle-orm";
 import { Layer } from "effect";
@@ -2889,5 +2890,105 @@ describe("apps/tasks capture replay, URL status sync, and 30-day purge", () => {
     `;
     expect(rows[0]?.project_id).toBe(seeded.betaId);
     expect(rows[0]?.resolved_to_inbox).toBe(false);
+  });
+
+  test("replays telegram URL and plain-text Capture Events with #project-alias routing and cache_url dispatch [criterion:B25-CAPTURE-1]", async () => {
+    const uniq = randomUUID().slice(0, 8);
+    const alias = `tg-replay-${uniq}`;
+    const urlClaim = randomUUID();
+    const textClaim = randomUUID();
+
+    const seeded = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const projRows = await tx.execute(sql`
+          insert into public.projects (space_id, name, email_alias)
+          values (${spaceId}::uuid, ${`TG Replay ${uniq}`}, ${alias})
+          returning id::text as id
+        `);
+        const projectId = String(Array.from(projRows)[0]?.id ?? "");
+
+        const urlPayload = {
+          kind: "telegram_urls",
+          updateId: 901001,
+          chatId: 880001,
+          messageId: 101,
+          urls: [`https://example.com/tg-replay-${uniq}`],
+          projectAlias: alias,
+          attribution: null,
+          sentAtIso: new Date().toISOString(),
+        };
+        const textPayload = {
+          kind: "telegram_text",
+          updateId: 901002,
+          chatId: 880001,
+          messageId: 102,
+          text: `Telegram replayed passage ${uniq}`,
+          projectAlias: alias,
+          attribution: "Forwarded from Systems Digest (Telegram)",
+          username: "tg_user",
+          firstName: "Ada",
+          sentAtIso: new Date().toISOString(),
+        };
+
+        const urlEvent = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'telegram', ${`telegram:update:901001-${uniq}`}, 'dtgu1', ${JSON.stringify(urlPayload)}::jsonb)
+          returning id::text as id
+        `);
+        const textEvent = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'telegram', ${`telegram:update:901002-${uniq}`}, 'dtgt1', ${JSON.stringify(textPayload)}::jsonb)
+          returning id::text as id
+        `);
+        const urlEventId = String(Array.from(urlEvent)[0]?.id ?? "");
+        const textEventId = String(Array.from(textEvent)[0]?.id ?? "");
+
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${urlEventId}::uuid, ${urlClaim}::uuid, 300)
+        `);
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${textEventId}::uuid, ${textClaim}::uuid, 300)
+        `);
+        return { projectId, urlEventId, textEventId };
+      },
+    );
+
+    const jobTransport = createInMemoryJobTransport();
+    const urlReplay = await executeCaptureReplay(
+      {
+        spaceId,
+        captureEventId: seeded.urlEventId,
+        claimToken: urlClaim,
+      },
+      { spaceDb, jobTransport },
+    );
+    expect(urlReplay.outcome).toBe("completed");
+    expect(
+      jobTransport.runs.some((job) => job.taskId === "document.cache_url"),
+    ).toBe(true);
+
+    const textReplay = await executeCaptureReplay(
+      {
+        spaceId,
+        captureEventId: seeded.textEventId,
+        claimToken: textClaim,
+      },
+      { spaceDb, jobTransport },
+    );
+    expect(textReplay.outcome).toBe("completed");
+    if (textReplay.outcome === "completed") {
+      expect(textReplay.resultHighlightId).toBeDefined();
+    }
+
+    const attached = await spaceDb.client<{ cnt: number }[]>`
+      select count(*)::integer as cnt
+        from public.project_items
+       where space_id = ${spaceId}::uuid
+         and project_id = ${seeded.projectId}::uuid
+         and deleted_at is null
+    `;
+    expect(attached[0]?.cnt).toBe(2);
   });
 });
