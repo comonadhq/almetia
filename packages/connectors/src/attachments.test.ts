@@ -1034,4 +1034,106 @@ describe("B24 +alias parsing, RFC 5322 allowlist, and bounded attachment extract
       expect(unknownCharsetRes.code).toBe("unsupported_encoding");
     }
   });
+
+  test("bounds EPUB XML nesting and namespace expansion while restoring shadowed prefixes", () => {
+    const deepOpen = Array.from(
+      { length: 200 },
+      (_, i) => `<d${i} xmlns:p${i}="urn:test:${i}">`,
+    ).join("");
+    const deepClose = Array.from(
+      { length: 200 },
+      (_, i) => `<s/></d${199 - i}>`,
+    ).join("");
+    const deepContainer = `<?xml version="1.0" encoding="UTF-8"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">${deepOpen}<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>${deepClose}</container>`;
+    const deepEpub = buildZipBuffer([
+      { name: "mimetype", content: "application/epub+zip", compress: false },
+      {
+        name: "META-INF/container.xml",
+        content: deepContainer,
+        compress: true,
+      },
+      {
+        name: "OEBPS/content.opf",
+        content: `<package xmlns="http://www.idpf.org/2007/opf"><manifest><item id="c0" href="c0.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c0"/></spine></package>`,
+        compress: true,
+      },
+      {
+        name: "OEBPS/c0.xhtml",
+        content: "<html><body><p>Deep chapter</p></body></html>",
+        compress: true,
+      },
+    ]);
+    const deepRes = extractEmailAttachment({
+      filename: "deep-ns.epub",
+      contentType: "application/epub+zip",
+      bytes: deepEpub,
+    });
+    expect(deepRes.ok).toBe(false);
+    if (!deepRes.ok) {
+      expect(deepRes.code).toBe("bomb_detected");
+    }
+
+    const nsFloodAttrs = Array.from(
+      { length: 4_500 },
+      (_, i) => `xmlns:x${i}="urn:flood:${i}"`,
+    ).join(" ");
+    const floodOpf = `<?xml version="1.0" encoding="UTF-8"?><package xmlns="http://www.idpf.org/2007/opf" ${nsFloodAttrs}><manifest><item id="c0" href="c0.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c0"/></spine></package>`;
+    const floodEpub = buildZipBuffer([
+      { name: "mimetype", content: "application/epub+zip", compress: false },
+      {
+        name: "META-INF/container.xml",
+        content: `<?xml version="1.0" encoding="UTF-8"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>`,
+        compress: true,
+      },
+      { name: "OEBPS/content.opf", content: floodOpf, compress: true },
+      {
+        name: "OEBPS/c0.xhtml",
+        content: "<html><body><p>Flood chapter</p></body></html>",
+        compress: true,
+      },
+    ]);
+    const floodRes = extractEmailAttachment({
+      filename: "flood-ns.epub",
+      contentType: "application/epub+zip",
+      bytes: floodEpub,
+    });
+    expect(floodRes.ok).toBe(false);
+    if (!floodRes.ok) {
+      expect(floodRes.code).toBe("bomb_detected");
+    }
+
+    const shadowedOpf = `<?xml version="1.0" encoding="UTF-8"?>
+<opf:package xmlns:opf="http://www.idpf.org/2007/opf" version="3.0">
+  <opf:metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Scoped Prefix Book</dc:title>
+    <other xmlns:opf="urn:other:shadow"><opf:item id="ignored" href="bad.xhtml" media-type="application/xhtml+xml"/></other>
+  </opf:metadata>
+  <opf:manifest><opf:item id="c0" href="c0.xhtml" media-type="application/xhtml+xml"/></opf:manifest>
+  <opf:spine><opf:itemref idref="c0"/></opf:spine>
+</opf:package>`;
+    const shadowedEpub = buildZipBuffer([
+      { name: "mimetype", content: "application/epub+zip", compress: false },
+      {
+        name: "META-INF/container.xml",
+        content: `<?xml version="1.0" encoding="UTF-8"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>`,
+        compress: true,
+      },
+      { name: "OEBPS/content.opf", content: shadowedOpf, compress: true },
+      {
+        name: "OEBPS/c0.xhtml",
+        content: "<html><body><p>Restored scope body</p></body></html>",
+        compress: true,
+      },
+    ]);
+    const shadowedRes = extractEmailAttachment({
+      filename: "shadowed.epub",
+      contentType: "application/epub+zip",
+      bytes: shadowedEpub,
+    });
+    expect(shadowedRes.ok).toBe(true);
+    if (shadowedRes.ok) {
+      expect(shadowedRes.title).toBe("Scoped Prefix Book");
+      expect(shadowedRes.markdownBody).toContain("Restored scope body");
+    }
+  });
 });
