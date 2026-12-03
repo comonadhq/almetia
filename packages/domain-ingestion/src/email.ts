@@ -13,9 +13,45 @@ import { type AlmetiaDb, projectItems, projects } from "@almetia/db";
 import { ProjectEmailAliasSchema } from "@almetia/schemas";
 import { and, eq, isNull } from "drizzle-orm";
 import {
+  BlockedTarget,
+  FetchFailed,
   fetchGuardedBinaryResource,
   type GuardedResourceRequestOptions,
 } from "./extract";
+
+export class RetryableAttachmentDownloadError extends Error {
+  readonly filename: string;
+  readonly causeError: unknown;
+
+  constructor(filename: string, message: string, causeError?: unknown) {
+    super(
+      `Transient download failure for attachment "${filename}": ${message}`,
+    );
+    this.name = "RetryableAttachmentDownloadError";
+    this.filename = filename;
+    this.causeError = causeError;
+  }
+}
+
+export function isRetryableAttachmentDownloadError(error: unknown): boolean {
+  if (error instanceof RetryableAttachmentDownloadError) {
+    return true;
+  }
+  if (error instanceof BlockedTarget) {
+    return false;
+  }
+  if (error instanceof FetchFailed) {
+    if (error.retryable) return true;
+    if (
+      error.code === "http_error" &&
+      /\b(?:408|429|5\d\d)\b/.test(error.reason)
+    ) {
+      return true;
+    }
+    return false;
+  }
+  return true;
+}
 
 const RESEND_RECEIVING_BASE_URL = "https://api.resend.com/emails/receiving";
 
@@ -186,7 +222,16 @@ export async function buildEmailImportBatchWithAttachments(input: {
       } else if (meta.download_url != null) {
         bytes = await downloadFn(meta.download_url);
       }
-    } catch {
+    } catch (err) {
+      if (isRetryableAttachmentDownloadError(err)) {
+        const reason =
+          err instanceof FetchFailed
+            ? `${err.code}: ${err.reason}`
+            : err instanceof Error
+              ? err.message
+              : String(err);
+        throw new RetryableAttachmentDownloadError(meta.filename, reason, err);
+      }
       attachmentsSkipped += 1;
       continue;
     }

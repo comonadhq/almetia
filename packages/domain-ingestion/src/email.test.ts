@@ -6,6 +6,7 @@ import {
   downloadAttachmentBytesGuarded,
   parseResendEmailAttachmentList,
 } from "./email";
+import { BlockedTarget, FetchFailed } from "./extract";
 
 function buildMinimalPdf(text: string): Uint8Array {
   const escaped = text.replace(/([()\\])/g, "\\$1");
@@ -231,5 +232,75 @@ describe("@almetia/domain-ingestion email attachments", () => {
     expect(builtEmptyParent.batch.documents[0]?.htmlContent).toBe(
       "Standalone plain text memo.",
     );
+  });
+
+  test("rethrows transient attachment download failures while skipping permanent blocked or 4xx failures", async () => {
+    const parsed = parseInboundNewsletter({
+      from: "reader@trusted.example",
+      to: ["abc2345678@inbox.almetia.com"],
+      subject: "Transient Download Test",
+      text: "Parent body.",
+      messageId: "<transient-dl-1@trusted.example>",
+    });
+
+    await expect(
+      buildEmailImportBatchWithAttachments({
+        parsedNewsletter: parsed,
+        emailKey: "email_transient_503",
+        attachments: [
+          {
+            id: "a1",
+            filename: "brief.pdf",
+            content_type: "application/pdf",
+            download_url: "https://files.example.com/brief.pdf",
+          },
+        ],
+        downloadBytes: async () => {
+          throw new FetchFailed({
+            url: "https://files.example.com/brief.pdf",
+            code: "http_error",
+            reason: "HTTP 503",
+            retryable: true,
+          });
+        },
+      }),
+    ).rejects.toThrow(/503/);
+
+    const permanentSkipped = await buildEmailImportBatchWithAttachments({
+      parsedNewsletter: parsed,
+      emailKey: "email_permanent_skip",
+      attachments: [
+        {
+          id: "a1",
+          filename: "blocked.pdf",
+          content_type: "application/pdf",
+          download_url: "https://127.0.0.1/blocked.pdf",
+        },
+        {
+          id: "a2",
+          filename: "missing.pdf",
+          content_type: "application/pdf",
+          download_url: "https://files.example.com/missing.pdf",
+        },
+      ],
+      downloadBytes: async (url) => {
+        if (url.includes("blocked")) {
+          throw new BlockedTarget({
+            url,
+            code: "blocked_target",
+            reason: "Private address blocked",
+          });
+        }
+        throw new FetchFailed({
+          url,
+          code: "http_error",
+          reason: "HTTP 404",
+          retryable: false,
+        });
+      },
+    });
+    expect(permanentSkipped.attachmentsExtracted).toBe(0);
+    expect(permanentSkipped.attachmentsSkipped).toBe(2);
+    expect(permanentSkipped.batch.documents).toHaveLength(1);
   });
 });

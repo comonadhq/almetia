@@ -578,4 +578,89 @@ describe("apps/api resend inbound webhook (Svix + inbox.almetia.com)", () => {
       .where(eq(captureEvents.id, fallbackJson.captureEventId));
     expect(fallbackEvent?.resolvedToInbox).toBe(true);
   });
+
+  test("marks Capture Event failed on transient attachment download error and recovers on retry", async () => {
+    let downloadAttempts = 0;
+    const app = createInboundWebhookApp(spaceDb, {
+      webhookSecret: SVIX_SECRET,
+      fetchReceivedEmail: async (emailId): Promise<ResendReceivedEmail> => ({
+        id: emailId,
+        from: "analyst@research.example",
+        to: [`${inboxSlug}@inbox.almetia.com`],
+        subject: "Attachment Only Transient Recovery",
+        html: null,
+        text: "",
+        message_id: `<${emailId}@research.example>`,
+      }),
+      fetchEmailAttachments: async () => [
+        {
+          id: "att_md",
+          filename: "memo.md",
+          content_type: "text/markdown",
+          download_url: "https://attachments.example.com/memo.md",
+        },
+      ],
+      downloadAttachmentBytes: async () => {
+        downloadAttempts += 1;
+        if (downloadAttempts === 1) {
+          throw new Error("ETIMEDOUT downloading attachment");
+        }
+        return new Uint8Array(
+          Buffer.from("# Recovered Memo\n\nRetried successfully.", "utf8"),
+        );
+      },
+    });
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const rawBody = JSON.stringify({
+      type: "email.received",
+      data: {
+        email_id: "evt_b24_transient_retry",
+        from: "analyst@research.example",
+        to: [`${inboxSlug}@inbox.almetia.com`],
+        subject: "Attachment Only Transient Recovery",
+        attachments: [
+          {
+            id: "att_md",
+            filename: "memo.md",
+            content_type: "text/markdown",
+          },
+        ],
+      },
+    });
+
+    const firstRes = await app.request("/resend/inbound", {
+      method: "POST",
+      headers: signSvix(rawBody, "msg_b24_transient_1", nowSec),
+      body: rawBody,
+    });
+    expect(firstRes.status).toBe(502);
+    const firstJson = (await firstRes.json()) as {
+      captureEventId: string;
+    };
+
+    const [failedEvent] = await spaceDb.db
+      .select({
+        state: captureEvents.state,
+        errorCode: captureEvents.errorCode,
+      })
+      .from(captureEvents)
+      .where(eq(captureEvents.id, firstJson.captureEventId));
+    expect(failedEvent?.state).toBe("failed");
+    expect(failedEvent?.errorCode).toBe("attachment_download_failed");
+
+    const retryRes = await app.request("/resend/inbound", {
+      method: "POST",
+      headers: signSvix(rawBody, "msg_b24_transient_2", nowSec + 1),
+      body: rawBody,
+    });
+    expect(retryRes.status).toBe(200);
+    const retryJson = (await retryRes.json()) as {
+      documentsCreated: number;
+      attachmentsExtracted: number;
+    };
+    expect(retryJson.documentsCreated).toBe(1);
+    expect(retryJson.attachmentsExtracted).toBe(1);
+    expect(downloadAttempts).toBe(2);
+  });
 });

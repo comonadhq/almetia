@@ -1,5 +1,6 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import {
+  detectAttachmentFormat,
   extractInboxSlugFromRecipients,
   type InboundNewsletterPayload,
   matchesEmailAllowlist,
@@ -15,6 +16,7 @@ import {
   parseResendEmailAttachmentList,
   type ResendEmailAttachmentMeta,
   resolveEmailProjectAliasInTx,
+  RetryableAttachmentDownloadError,
 } from "@almetia/domain-ingestion";
 import { logError } from "@almetia/logger";
 import {
@@ -855,7 +857,10 @@ export function createInboundWebhookApp(
       const explicitlyEmpty =
         resendRawAttachments !== undefined && resendRawAttachments.length === 0;
       const inlineNeedsFetch = rawInline.some(
-        (item) => item.download_url == null && item.content == null,
+        (item) =>
+          detectAttachmentFormat(item.filename, item.content_type) !== null &&
+          item.download_url == null &&
+          item.content == null,
       );
       const shouldFetchAttachments =
         !explicitlyEmpty &&
@@ -887,35 +892,63 @@ export function createInboundWebhookApp(
               emailId: resendEmailId,
               error: message,
             });
-            if (parsed.markdownBody.length === 0 && rawInline.length > 0) {
-              await transitionCaptureEvent(spaceDb, actor, {
-                kind: "fail",
-                eventId: claimedCapture.eventId,
-                claimToken: claimedCapture.claimToken,
-                errorCode: "resend_attachments_fetch_failed",
-                errorMessage: message,
-              });
-              return c.json(
-                {
-                  error: "upstream_error",
-                  message:
-                    "Failed to retrieve inbound email attachments from Resend",
-                },
-                502,
-              );
-            }
+            await transitionCaptureEvent(spaceDb, actor, {
+              kind: "fail",
+              eventId: claimedCapture.eventId,
+              claimToken: claimedCapture.claimToken,
+              errorCode: "resend_attachments_fetch_failed",
+              errorMessage: message,
+            });
+            return c.json(
+              {
+                error: "upstream_error",
+                message:
+                  "Failed to retrieve inbound email attachments from Resend",
+                captureEventId,
+              },
+              502,
+            );
           }
         }
       }
     }
 
-    const built = await buildEmailImportBatchWithAttachments({
-      parsedNewsletter: parsed,
-      emailKey:
-        explicitCaptureKey ?? parsed.batch.documents[0]?.externalId ?? "email",
-      attachments: resolvedAttachments,
-      downloadBytes: options.downloadAttachmentBytes,
-    });
+    let built: Awaited<ReturnType<typeof buildEmailImportBatchWithAttachments>>;
+    try {
+      built = await buildEmailImportBatchWithAttachments({
+        parsedNewsletter: parsed,
+        emailKey:
+          explicitCaptureKey ??
+          parsed.batch.documents[0]?.externalId ??
+          "email",
+        attachments: resolvedAttachments,
+        downloadBytes: options.downloadAttachmentBytes,
+      });
+    } catch (err) {
+      if (err instanceof RetryableAttachmentDownloadError) {
+        logError("webhooks.resend_attachment_download_failed", {
+          emailId: resendEmailId,
+          filename: err.filename,
+          error: err.message,
+        });
+        await transitionCaptureEvent(spaceDb, actor, {
+          kind: "fail",
+          eventId: claimedCapture.eventId,
+          claimToken: claimedCapture.claimToken,
+          errorCode: "attachment_download_failed",
+          errorMessage: err.message,
+        });
+        return c.json(
+          {
+            error: "upstream_error",
+            message: err.message,
+            captureEventId,
+          },
+          502,
+        );
+      }
+      throw err;
+    }
 
     type InboundPersistOutcome = Awaited<
       ReturnType<typeof persistImportBatch>

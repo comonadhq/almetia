@@ -2518,5 +2518,70 @@ describe("apps/tasks capture replay, URL status sync, and 30-day purge", () => {
       select resolved_to_inbox from public.capture_events where id = ${seeded.fallbackEventId}::uuid
     `;
     expect(fallbackRow[0]?.resolved_to_inbox).toBe(true);
+
+    const transientClaim = randomUUID();
+    const transientEventId = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const transientPayload = {
+          kind: "email",
+          emailId: `b24-replay-transient-${uniq}`,
+          from: "editor@example.com",
+          to: [`${spaceRow.inboxSlug}@inbox.almetia.com`],
+          subject: `B24 Replay Transient ${uniq}`,
+          attachments: [
+            {
+              id: "att_md",
+              filename: "retry.md",
+              content_type: "text/markdown",
+            },
+          ],
+        };
+        const res = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'email', ${`b24-replay-transient-${uniq}`}, 'db24t', ${JSON.stringify(transientPayload)}::jsonb)
+          returning id::text as id
+        `);
+        const id = String(Array.from(res)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${id}::uuid, ${transientClaim}::uuid, 300)
+        `);
+        return id;
+      },
+    );
+
+    const transientReplay = await executeCaptureReplay(
+      {
+        spaceId,
+        captureEventId: transientEventId,
+        claimToken: transientClaim,
+      },
+      {
+        spaceDb,
+        fetchReceivedEmail: async (emailId) => ({
+          id: emailId,
+          from: "editor@example.com",
+          to: [`${spaceRow.inboxSlug}@inbox.almetia.com`],
+          subject: `B24 Replay Transient ${uniq}`,
+          html: "<p>Body waiting on attachment.</p>",
+        }),
+        fetchEmailAttachments: async () => [
+          {
+            id: "att_md",
+            filename: "retry.md",
+            content_type: "text/markdown",
+            download_url: "https://attachments.example.com/retry.md",
+          },
+        ],
+        downloadAttachmentBytes: async () => {
+          throw new Error("Upstream 503 during replay");
+        },
+      },
+    );
+    expect(transientReplay.outcome).toBe("failed");
+    if (transientReplay.outcome === "failed") {
+      expect(transientReplay.errorCode).toBe("attachment_download_failed");
+    }
   });
 });

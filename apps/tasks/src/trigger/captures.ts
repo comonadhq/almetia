@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import {
   AppleBooksImportPayloadSchema,
   type CanonicalImportBatch,
+  detectAttachmentFormat,
   extractInboxSlugFromRecipients,
   type InboundNewsletterPayload,
   InboundNewsletterPayloadSchema,
@@ -48,6 +49,7 @@ import {
   persistImportBatch,
   type ResendEmailAttachmentMeta,
   resolveEmailProjectAliasInTx,
+  RetryableAttachmentDownloadError,
   sanitizeMarkdown,
 } from "@almetia/domain-ingestion";
 import {
@@ -2053,7 +2055,10 @@ export async function executeCaptureReplay(
         const explicitlyEmpty =
           rawRawAttachments !== undefined && rawRawAttachments.length === 0;
         const inlineNeedsFetch = rawInline.some(
-          (item) => item.download_url == null && item.content == null,
+          (item) =>
+            detectAttachmentFormat(item.filename, item.content_type) !== null &&
+            item.download_url == null &&
+            item.content == null,
         );
         const shouldFetchAttachments =
           !explicitlyEmpty &&
@@ -2115,28 +2120,35 @@ export async function executeCaptureReplay(
                 emailId: parsedEmail.emailId,
                 error: message,
               });
-              const previewParsed = parseInboundNewsletter(newsletter);
-              if (
-                previewParsed.markdownBody.length === 0 &&
-                rawInline.length > 0
-              ) {
-                throw new CaptureReplayRejectedError(
-                  "resend_attachments_fetch_failed",
-                  message,
-                );
-              }
+              throw new CaptureReplayRejectedError(
+                "resend_attachments_fetch_failed",
+                message,
+              );
             }
           }
         }
       }
 
       const parsedNewsletter = parseInboundNewsletter(newsletter);
-      const built = await buildEmailImportBatchWithAttachments({
-        parsedNewsletter,
-        emailKey: loaded.idempotencyKey,
-        attachments: resolvedAttachments,
-        downloadBytes: deps.downloadAttachmentBytes,
-      });
+      let built: Awaited<
+        ReturnType<typeof buildEmailImportBatchWithAttachments>
+      >;
+      try {
+        built = await buildEmailImportBatchWithAttachments({
+          parsedNewsletter,
+          emailKey: loaded.idempotencyKey,
+          attachments: resolvedAttachments,
+          downloadBytes: deps.downloadAttachmentBytes,
+        });
+      } catch (err) {
+        if (err instanceof RetryableAttachmentDownloadError) {
+          throw new CaptureReplayRejectedError(
+            "attachment_download_failed",
+            err.message,
+          );
+        }
+        throw err;
+      }
 
       return await withSpaceTransaction(
         deps.spaceDb,
