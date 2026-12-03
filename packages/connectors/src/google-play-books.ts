@@ -681,6 +681,15 @@ function parseOoxmlDocument(
       continue;
     }
 
+    if (
+      paragraphDepth === 1 &&
+      (!hasExplicitBody || bodyDepth > 0) &&
+      (tagName === "w:br" || tagName === "w:cr" || tagName === "w:tab")
+    ) {
+      currentParagraphParts.push(" ");
+      continue;
+    }
+
     if (selfClosing) continue;
 
     if (tagName === "w:body") {

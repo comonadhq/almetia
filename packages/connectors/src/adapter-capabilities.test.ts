@@ -785,4 +785,28 @@ By Ada Lovelace
       locationStart: "Page 24",
     });
   });
+
+  test("preserves DOCX line breaks and tabs between text runs", () => {
+    const xml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:pPr><w:pStyle w:val="Title"/></w:pPr><w:r><w:t>Notes from "Breaks Book"</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Author Name</w:t></w:r></w:p>
+    <w:tbl><w:tr>
+      <w:tc><w:p><w:r><w:t>Hello</w:t><w:br/><w:t>world</w:t><w:tab/><w:t>again</w:t><w:cr/><w:t>done.</w:t></w:r></w:p></w:tc>
+      <w:tc><w:p><w:r><w:t>5</w:t></w:r></w:p></w:tc>
+    </w:tr></w:tbl>
+  </w:body>
+</w:document>`;
+    const docxBase64 = buildStoredZip([
+      { name: "word/document.xml", data: Buffer.from(xml, "utf8") },
+    ]).toString("base64");
+    const batch = parseGooglePlayBooksExport({
+      format: "docx",
+      contentBase64: docxBase64,
+    });
+    expect(batch.documents[0]?.highlights[0]?.text).toBe(
+      "Hello world again done.",
+    );
+  });
 });
