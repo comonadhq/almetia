@@ -10,6 +10,7 @@ import Link from "next/link";
 import { AgentGrantsManager } from "@/components/settings/agent-grants-manager";
 import { BillingCard } from "@/components/settings/billing-card";
 import { DeleteSpaceCard } from "@/components/settings/delete-space-card";
+import { DigestPreferencesCard } from "@/components/settings/digest-preferences-card";
 import { ExportRestoreCard } from "@/components/settings/export-restore-card";
 import { TelegramBotCard } from "@/components/settings/telegram-bot-card";
 import { TokensManager } from "@/components/settings/tokens-manager";
@@ -32,6 +33,8 @@ export default function SettingsPage() {
       <BillingCard />
 
       <WeeklyLoopCard />
+
+      <DigestPreferencesCard />
 
       <Card>
         <CardHeader>

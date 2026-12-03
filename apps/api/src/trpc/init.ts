@@ -12,6 +12,7 @@ import {
   type SpacePrincipal,
 } from "../auth/jwks";
 import type { BillingDeps } from "../services/billing";
+import type { DigestDeps } from "../services/digests";
 import type { SpaceDeleteDeps } from "../services/export";
 import type { FeedFetcherFn } from "../services/feeds";
 import type { TelegramDeps } from "../services/telegram";
@@ -60,6 +61,7 @@ export interface TrpcContext {
   readonly correlationId: string;
   readonly spaceDeleteDeps?: SpaceDeleteDeps | undefined;
   readonly billingDeps?: BillingDeps | undefined;
+  readonly digestDeps?: DigestDeps | undefined;
   readonly feedFetcher?: FeedFetcherFn | undefined;
   readonly telegramDeps?: TelegramDeps | undefined;
   readonly oauthResource?: string;

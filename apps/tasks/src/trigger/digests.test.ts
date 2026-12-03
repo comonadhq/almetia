@@ -1,0 +1,420 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { randomUUID } from "node:crypto";
+import {
+  bootSpaceDb,
+  digestDeliveries,
+  documents,
+  highlights,
+  learningEnrolments,
+  recallCards,
+  reviewEvents,
+  type SpaceDb,
+  spaces,
+  users,
+} from "@almetia/db";
+import { createInMemoryJobTransport } from "@almetia/jobs";
+import { and, eq } from "drizzle-orm";
+import {
+  executeDailyDigest,
+  executeScheduledDigests,
+  type TaskSendDigestEmailInput,
+  type TaskSendDigestTelegramInput,
+} from "./digests";
+
+const DB_URL =
+  process.env.ALMETIA_TEST_DATABASE_URL ??
+  "postgresql://postgres:postgres@127.0.0.1:54922/postgres";
+const USER_MAIN = "d2710001-1111-4111-8111-111111111111";
+const USER_LAPSED = "d2710002-2222-4222-8222-222222222222";
+const USER_NO_EMAIL = "d2710003-3333-4333-8333-333333333333";
+
+describe("B27 recall.daily_digest task and hourly schedule [criterion:B27-DELIVERY-1] [prop:b27-digest-idempotent]", () => {
+  let spaceDb: SpaceDb;
+  let mainSpaceId: string;
+  let lapsedSpaceId: string;
+  let noEmailSpaceId: string;
+
+  beforeAll(async () => {
+    spaceDb = bootSpaceDb({ connectionString: DB_URL, max: 6 });
+
+    for (const userId of [USER_MAIN, USER_LAPSED, USER_NO_EMAIL]) {
+      await spaceDb.client`delete from auth.users where id = ${userId}::uuid`;
+    }
+    await spaceDb.client`
+      insert into auth.users (id, email) values
+        (${USER_MAIN}::uuid, 'b27-task-main@almetia.test'),
+        (${USER_LAPSED}::uuid, 'b27-task-lapsed@almetia.test'),
+        (${USER_NO_EMAIL}::uuid, 'b27-task-noemail@almetia.test')
+    `;
+
+    const spaceRows = await spaceDb.db
+      .select({ id: spaces.id, ownerId: spaces.ownerId })
+      .from(spaces);
+    mainSpaceId = spaceRows.find((r) => r.ownerId === USER_MAIN)?.id ?? "";
+    lapsedSpaceId = spaceRows.find((r) => r.ownerId === USER_LAPSED)?.id ?? "";
+    noEmailSpaceId =
+      spaceRows.find((r) => r.ownerId === USER_NO_EMAIL)?.id ?? "";
+    expect(mainSpaceId.length).toBeGreaterThan(0);
+    expect(lapsedSpaceId.length).toBeGreaterThan(0);
+    expect(noEmailSpaceId.length).toBeGreaterThan(0);
+
+    await spaceDb.db
+      .update(spaces)
+      .set({ plan: "lapsed" })
+      .where(eq(spaces.id, lapsedSpaceId));
+    await spaceDb.db
+      .update(users)
+      .set({ email: null })
+      .where(eq(users.id, USER_NO_EMAIL));
+  });
+
+  afterAll(async () => {
+    for (const userId of [USER_MAIN, USER_LAPSED, USER_NO_EMAIL]) {
+      await spaceDb.client`delete from auth.users where id = ${userId}::uuid`;
+    }
+    await spaceDb.close();
+  });
+
+  test("enforces two-phase idempotency, retries 5xx failures without double-sending, logs exposure with surface=digest, and preserves FSRS", async () => {
+    const docId = randomUUID();
+    const hlId = randomUUID();
+    const cardId = randomUUID();
+    const initialDueAt = new Date("2026-12-10T08:00:00.000Z");
+
+    await spaceDb.db.insert(documents).values({
+      id: docId,
+      spaceId: mainSpaceId,
+      kind: "web",
+      title: "Spaced Repetition Foundations",
+      author: "P. Wozniak",
+      readingStatus: "later",
+      brainStatus: "evergreen",
+      fetchStatus: "ready",
+    });
+    await spaceDb.db.insert(highlights).values({
+      id: hlId,
+      spaceId: mainSpaceId,
+      documentId: docId,
+      text: "Spacing intervals compound long-term memory durability.",
+      contentHash: `hash-${hlId}`,
+    });
+    await spaceDb.db.insert(learningEnrolments).values({
+      spaceId: mainSpaceId,
+      highlightId: hlId,
+      status: "active",
+    });
+    await spaceDb.db.insert(recallCards).values({
+      id: cardId,
+      spaceId: mainSpaceId,
+      highlightId: hlId,
+      mode: "qa",
+      front: "Why does spacing work?",
+      back: "It strengthens retrieval routes over expanding delays.",
+      dueAt: initialDueAt,
+      stability: 12.5,
+      difficulty: 4.5,
+      reps: 3,
+      lapses: 0,
+      state: 2,
+    });
+    await spaceDb.client`
+      insert into private.telegram_links (space_id, telegram_chat_id, telegram_username, telegram_first_name)
+      values (${mainSpaceId}::uuid, 7700112233, 'b27_task_tg', 'TaskReader')
+    `;
+    await spaceDb.db
+      .update(spaces)
+      .set({
+        settings: {
+          digest: {
+            enabled: true,
+            cadence: "daily",
+            localSendHour: 8,
+            weeklyDay: 4,
+            timezone: "America/New_York",
+            maxItems: 5,
+            projectId: null,
+            channels: { email: true, telegram: true },
+          },
+        },
+      })
+      .where(eq(spaces.id, mainSpaceId));
+
+    const sentEmails: TaskSendDigestEmailInput[] = [];
+    const sentTelegrams: TaskSendDigestTelegramInput[] = [];
+    let failEmailOnce = true;
+
+    const nowMs = () => Date.parse("2026-12-03T13:05:00.000Z");
+
+    const run1 = await executeDailyDigest(
+      { spaceId: mainSpaceId },
+      {
+        spaceDb,
+        nowMs,
+        sendEmail: async (input) => {
+          if (failEmailOnce) {
+            failEmailOnce = false;
+            throw new Error("Resend returned HTTP 503");
+          }
+          sentEmails.push(input);
+          return { messageId: `re_prod_${String(sentEmails.length)}` };
+        },
+        sendTelegram: async (input) => {
+          sentTelegrams.push(input);
+          return { messageId: `tg_prod_${String(sentTelegrams.length)}` };
+        },
+      },
+    );
+
+    expect(run1.status).toBe("processed");
+    expect(run1.digestDate).toBe("2026-12-03");
+    expect(run1.channels).toEqual([
+      {
+        channel: "email",
+        status: "failed",
+        providerMessageId: null,
+        exposureEventsRecorded: 0,
+        reason: "Resend returned HTTP 503",
+      },
+      {
+        channel: "telegram",
+        status: "sent",
+        providerMessageId: "tg_prod_1",
+        exposureEventsRecorded: 1,
+        reason: null,
+      },
+    ]);
+    expect(sentEmails).toHaveLength(0);
+    expect(sentTelegrams).toHaveLength(1);
+
+    const run2 = await executeDailyDigest(
+      { spaceId: mainSpaceId },
+      {
+        spaceDb,
+        nowMs,
+        sendEmail: async (input) => {
+          sentEmails.push(input);
+          return { messageId: `re_prod_${String(sentEmails.length)}` };
+        },
+        sendTelegram: async (input) => {
+          sentTelegrams.push(input);
+          return { messageId: `tg_prod_${String(sentTelegrams.length)}` };
+        },
+      },
+    );
+
+    expect(run2.status).toBe("processed");
+    expect(run2.channels).toEqual([
+      {
+        channel: "email",
+        status: "sent",
+        providerMessageId: "re_prod_1",
+        exposureEventsRecorded: 1,
+        reason: null,
+      },
+      {
+        channel: "telegram",
+        status: "skipped",
+        providerMessageId: null,
+        exposureEventsRecorded: 0,
+        reason: "already_sent",
+      },
+    ]);
+    expect(sentEmails).toHaveLength(1);
+    expect(sentTelegrams).toHaveLength(1);
+
+    const run3 = await executeDailyDigest(
+      { spaceId: mainSpaceId },
+      {
+        spaceDb,
+        nowMs,
+        sendEmail: async (input) => {
+          sentEmails.push(input);
+          return { messageId: "should_not_send" };
+        },
+        sendTelegram: async (input) => {
+          sentTelegrams.push(input);
+          return { messageId: "should_not_send" };
+        },
+      },
+    );
+    expect(run3.channels.every((ch) => ch.reason === "already_sent")).toBe(
+      true,
+    );
+    expect(sentEmails).toHaveLength(1);
+    expect(sentTelegrams).toHaveLength(1);
+
+    const deliveries = await spaceDb.db
+      .select({
+        channel: digestDeliveries.channel,
+        status: digestDeliveries.status,
+        providerMessageId: digestDeliveries.providerMessageId,
+      })
+      .from(digestDeliveries)
+      .where(
+        and(
+          eq(digestDeliveries.spaceId, mainSpaceId),
+          eq(digestDeliveries.digestDate, "2026-12-03"),
+        ),
+      );
+    expect(deliveries).toHaveLength(2);
+    expect(deliveries.every((d) => d.status === "sent")).toBe(true);
+
+    const events = await spaceDb.db
+      .select({
+        mode: reviewEvents.mode,
+        surface: reviewEvents.surface,
+        highlightId: reviewEvents.highlightId,
+        cardId: reviewEvents.cardId,
+        rating: reviewEvents.rating,
+      })
+      .from(reviewEvents)
+      .where(eq(reviewEvents.spaceId, mainSpaceId));
+    expect(events).toHaveLength(2);
+    expect(
+      events.every(
+        (ev) =>
+          ev.mode === "exposure" &&
+          ev.surface === "digest" &&
+          ev.highlightId === hlId &&
+          ev.cardId === null &&
+          ev.rating === null,
+      ),
+    ).toBe(true);
+
+    const [cardAfter] = await spaceDb.db
+      .select({
+        dueAt: recallCards.dueAt,
+        stability: recallCards.stability,
+        difficulty: recallCards.difficulty,
+        reps: recallCards.reps,
+        lapses: recallCards.lapses,
+        state: recallCards.state,
+      })
+      .from(recallCards)
+      .where(eq(recallCards.id, cardId));
+    expect(cardAfter).toEqual({
+      dueAt: initialDueAt,
+      stability: 12.5,
+      difficulty: 4.5,
+      reps: 3,
+      lapses: 0,
+      state: 2,
+    });
+  });
+
+  test("skips lapsed Spaces, disabled prefs, empty candidate sets, null emails, and dispatches scheduled IDs-only jobs", async () => {
+    await spaceDb.db
+      .update(spaces)
+      .set({
+        settings: {
+          digest: {
+            enabled: true,
+            cadence: "daily",
+            localSendHour: 8,
+            timezone: "America/New_York",
+            channels: { email: true, telegram: false },
+          },
+        },
+      })
+      .where(eq(spaces.id, lapsedSpaceId));
+
+    const lapsedRes = await executeDailyDigest(
+      { spaceId: lapsedSpaceId },
+      { spaceDb },
+    );
+    expect(lapsedRes.status).toBe("skipped");
+    expect(lapsedRes.reason).toBe("space_lapsed");
+
+    const disabledRes = await executeDailyDigest(
+      { spaceId: noEmailSpaceId },
+      { spaceDb },
+    );
+    expect(disabledRes.status).toBe("skipped");
+    expect(disabledRes.reason).toBe("disabled");
+
+    await spaceDb.db
+      .update(spaces)
+      .set({
+        settings: {
+          digest: {
+            enabled: true,
+            cadence: "daily",
+            localSendHour: 8,
+            timezone: "UTC",
+            channels: { email: true, telegram: false },
+          },
+        },
+      })
+      .where(eq(spaces.id, noEmailSpaceId));
+
+    const emptyRes = await executeDailyDigest(
+      { spaceId: noEmailSpaceId },
+      { spaceDb },
+    );
+    expect(emptyRes.status).toBe("skipped");
+    expect(emptyRes.reason).toBe("empty_digest");
+
+    const noEmailHlId = randomUUID();
+    await spaceDb.db.insert(highlights).values({
+      id: noEmailHlId,
+      spaceId: noEmailSpaceId,
+      text: "Highlight for null-email Space.",
+      provenance: "unverified",
+      contentHash: `hash-${noEmailHlId}`,
+    });
+    await spaceDb.db.insert(learningEnrolments).values({
+      spaceId: noEmailSpaceId,
+      highlightId: noEmailHlId,
+      status: "active",
+    });
+
+    const missingEmailRes = await executeDailyDigest(
+      { spaceId: noEmailSpaceId },
+      { spaceDb },
+    );
+    expect(missingEmailRes.status).toBe("processed");
+    expect(missingEmailRes.channels).toEqual([
+      {
+        channel: "email",
+        status: "skipped",
+        providerMessageId: null,
+        exposureEventsRecorded: 0,
+        reason: "missing_email",
+      },
+    ]);
+
+    const transport = createInMemoryJobTransport();
+    const dueRun = await executeScheduledDigests({
+      spaceDb,
+      jobTransport: transport,
+      spaceId: mainSpaceId,
+      nowMs: () => Date.parse("2026-12-03T13:05:00.000Z"),
+    });
+    expect(dueRun).toEqual({
+      scannedSpaces: 1,
+      dispatchedJobs: 1,
+      skippedLapsed: 0,
+      skippedNotDue: 0,
+    });
+    expect(transport.runs[0]?.taskId).toBe("recall.daily_digest");
+    expect(transport.runs[0]?.payload).toEqual({ spaceId: mainSpaceId });
+
+    const notDueRun = await executeScheduledDigests({
+      spaceDb,
+      jobTransport: createInMemoryJobTransport(),
+      spaceId: mainSpaceId,
+      nowMs: () => Date.parse("2026-12-03T15:05:00.000Z"),
+    });
+    expect(notDueRun.dispatchedJobs).toBe(0);
+    expect(notDueRun.skippedNotDue).toBe(1);
+
+    const lapsedSchedule = await executeScheduledDigests({
+      spaceDb,
+      jobTransport: createInMemoryJobTransport(),
+      spaceId: lapsedSpaceId,
+      nowMs: () => Date.parse("2026-12-03T13:05:00.000Z"),
+    });
+    expect(lapsedSchedule.dispatchedJobs).toBe(0);
+    expect(lapsedSchedule.skippedLapsed).toBe(1);
+  });
+});

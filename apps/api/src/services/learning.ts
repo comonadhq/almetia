@@ -2628,7 +2628,7 @@ export async function getDailyReviewPlan(
       if (prev === undefined || row.reviewedAt.getTime() > prev.getTime()) {
         lastReflectedByKey.set(key, row.reviewedAt);
       }
-    } else {
+    } else if (row.mode === "rediscover" || row.mode === "recall") {
       const prev = lastSeenByKey.get(key);
       if (prev === undefined || row.reviewedAt.getTime() > prev.getTime()) {
         lastSeenByKey.set(key, row.reviewedAt);

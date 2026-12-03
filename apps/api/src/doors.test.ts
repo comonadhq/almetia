@@ -225,6 +225,8 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       "/captures/discard",
       "/captures/retry",
       "/captures/uploads",
+      "/digests/preview",
+      "/digests/send-test",
       "/documents",
       "/documents/attach-transcript",
       "/documents/detail",
@@ -1418,5 +1420,93 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
     expect(detail.snapshot.markdownContent).toContain(
       "[00:10] MCP attached SRT line.",
     );
+  });
+
+  test("B27 digests.preview and digests.sendTest work identically across tRPC, REST, and MCP with scope enforcement [criterion:B27-DELIVERY-1]", async () => {
+    const sentEmails: string[] = [];
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/doors", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+      digests: {
+        sendEmail: async (input) => {
+          sentEmails.push(input.subject);
+          return { messageId: `re_door_${String(sentEmails.length)}` };
+        },
+      },
+    });
+
+    const restPreview = await app.request(
+      "/v1/digests/preview?date=2026-12-03",
+      {
+        headers: { authorization: `Bearer ${jwt1}` },
+      },
+    );
+    expect(restPreview.status).toBe(200);
+    const restBody = z
+      .object({
+        digestDate: z.string(),
+        subject: z.string(),
+        items: z.array(z.unknown()),
+      })
+      .parse(await restPreview.json());
+    expect(restBody.digestDate).toBe("2026-12-03");
+
+    const trpcPreview = await app.request(
+      `/trpc/digests.preview?input=${encodeURIComponent(JSON.stringify({ json: { date: "2026-12-03" } }))}`,
+      { headers: { authorization: `Bearer ${jwt1}` } },
+    );
+    expect(trpcPreview.status).toBe(200);
+
+    const mcpPreview = await app.request("/mcp", {
+      method: "POST",
+      headers: {
+        ...MCP_HEADERS,
+        authorization: `Bearer ${jwt1}`,
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "digests_preview",
+          arguments: { date: "2026-12-03" },
+        },
+      }),
+    });
+    expect(mcpPreview.status).toBe(200);
+
+    const patDeniedPreview = await app.request("/v1/digests/preview", {
+      headers: { authorization: `Bearer ${patSpaceReadOnly}` },
+    });
+    expect(patDeniedPreview.status).toBe(403);
+
+    const restSendTest = await app.request("/v1/digests/send-test", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt1}`,
+      },
+      body: JSON.stringify({ channel: "email", date: "2026-12-03" }),
+    });
+    expect(restSendTest.status).toBe(200);
+
+    const mcpSendTest = await app.request("/mcp", {
+      method: "POST",
+      headers: {
+        ...MCP_HEADERS,
+        authorization: `Bearer ${jwt1}`,
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "digests_send_test",
+          arguments: { channel: "email", date: "2026-12-03" },
+        },
+      }),
+    });
+    expect(mcpSendTest.status).toBe(200);
   });
 });

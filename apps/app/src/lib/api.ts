@@ -21,6 +21,11 @@ import {
   CaptureUploadSummarySchema,
   type ClientEventId,
   ClientEventIdSchema,
+  type DigestChannel,
+  type DigestPreviewResult,
+  DigestPreviewResultSchema,
+  type DigestSendTestResult,
+  DigestSendTestResultSchema,
   type ExportBundleV1,
   ExportBundleV1Schema,
   type ExportManifestV1,
@@ -2522,5 +2527,49 @@ export function attachDocumentTranscript(
         ...(input.filename !== undefined ? { filename: input.filename } : {}),
       }),
     AttachTranscriptResultSchema,
+  );
+}
+
+export function previewDigest(
+  client: AlmetiaApiClient,
+  input: {
+    readonly date?: string;
+    readonly maxItems?: number;
+    readonly projectId?: string | null;
+  } = {},
+): Promise<DigestPreviewResult> {
+  return runTrpc(
+    () =>
+      client.trpc.digests.preview.query({
+        ...(input.date !== undefined ? { date: input.date } : {}),
+        ...(input.maxItems !== undefined ? { maxItems: input.maxItems } : {}),
+        ...(input.projectId !== undefined
+          ? { projectId: input.projectId }
+          : {}),
+      }),
+    DigestPreviewResultSchema,
+  );
+}
+
+export function sendTestDigest(
+  client: AlmetiaApiClient,
+  input: {
+    readonly channel: DigestChannel;
+    readonly date?: string;
+    readonly maxItems?: number;
+    readonly projectId?: string | null;
+  },
+): Promise<DigestSendTestResult> {
+  return runTrpc(
+    () =>
+      client.trpc.digests.sendTest.mutate({
+        channel: input.channel,
+        ...(input.date !== undefined ? { date: input.date } : {}),
+        ...(input.maxItems !== undefined ? { maxItems: input.maxItems } : {}),
+        ...(input.projectId !== undefined
+          ? { projectId: input.projectId }
+          : {}),
+      }),
+    DigestSendTestResultSchema,
   );
 }

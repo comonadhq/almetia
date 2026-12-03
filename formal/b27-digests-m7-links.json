@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "specs": ["formal/b27-digests-m7-contract.md"],
+  "tests": [
+    "packages/domain-recall/src/digest.test.ts",
+    "apps/api/src/services/digests.test.ts",
+    "apps/tasks/src/trigger/digests.test.ts",
+    "apps/app/src/test/digest-preferences.test.tsx",
+    "tooling/e2e/pilot-m7/index.test.ts"
+  ],
+  "links": [
+    {
+      "criterion": "B27-SQL-1",
+      "controls": ["b27-m7-e2e"]
+    },
+    {
+      "criterion": "B27-ISOLATION-1",
+      "controls": ["b27-digest-isolation"]
+    },
+    {
+      "criterion": "B27-DELIVERY-1",
+      "controls": ["b27-digest-delivery"]
+    },
+    {
+      "criterion": "B27-M7-E2E-1",
+      "controls": ["b27-m7-e2e"]
+    }
+  ],
+  "exemptions": []
+}
