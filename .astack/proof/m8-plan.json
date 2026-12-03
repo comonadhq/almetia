@@ -1,0 +1,228 @@
+{
+  "version": 1,
+  "change": "m8-plan",
+  "base": "f7188512813ae6ad9bdfdc5b164a714224f1af51",
+  "scope": [
+    {
+      "path": ".astack/proof/*",
+      "obligation": "M8-PLAN-EXIT"
+    },
+    {
+      "path": "docs/adr/**",
+      "obligation": "M8-PLAN-EXIT"
+    },
+    {
+      "path": "docs/plans/almetia-pilot/*",
+      "obligation": "M8-PLAN-WAVES"
+    },
+    {
+      "path": "formal/M8Plan.tla",
+      "obligation": "M8-PLAN-WAVES"
+    },
+    {
+      "path": "formal/M8Plan.cfg",
+      "obligation": "M8-PLAN-WAVES"
+    },
+    {
+      "path": "formal/m8-plan-contract.md",
+      "obligation": "M8-PLAN-EXIT"
+    },
+    {
+      "path": "formal/m8-plan-links.json",
+      "obligation": "M8-PLAN-WAVES"
+    },
+    {
+      "path": "tooling/ci/full-suite-inputs.json",
+      "obligation": "M8-PLAN-EXIT"
+    },
+    {
+      "path": "tooling/ci/test-timings.json",
+      "obligation": "M8-PLAN-EXIT"
+    },
+    {
+      "path": "tooling/m7-plan.test.ts",
+      "obligation": "M8-PLAN-EXIT"
+    },
+    {
+      "path": "tooling/m8-plan.test.ts",
+      "obligation": "M8-PLAN-WAVES"
+    }
+  ],
+  "domain": {
+    "context": "Almetia",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "tooling/m8-plan.test.ts",
+      "symbol": "checkM8PlanWaveGate"
+    },
+    "terms": [
+      "Space",
+      "Source",
+      "Document",
+      "Highlight",
+      "Standalone Highlight",
+      "Project",
+      "Project Membership",
+      "Capture Event",
+      "Evergreen Note",
+      "Triage State",
+      "Brain State",
+      "Agent Grant",
+      "Sync Cursor"
+    ],
+    "invariants": [
+      {
+        "name": "Wave 1 execution requires M7 exit, B28 closure, and passed S6 spec review",
+        "modelRef": "Wave1RequiresM7ExitAndS6"
+      },
+      {
+        "name": "Later M8 sessions B30 and B31 remain gated while B29 runs",
+        "modelRef": "LaterWavesWaitForB29"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0013-m8-p2-channel-gates-adapters-and-non-endorsing-routing.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0013-m8-p2-channel-gates-adapters-and-non-endorsing-routing.md",
+        "decision": "D2"
+      },
+      {
+        "file": "docs/adr/0013-m8-p2-channel-gates-adapters-and-non-endorsing-routing.md",
+        "decision": "D3"
+      },
+      {
+        "file": "docs/adr/0013-m8-p2-channel-gates-adapters-and-non-endorsing-routing.md",
+        "decision": "D4"
+      }
+    ],
+    "controls": {
+      "matrix": "formal/m8-plan-links.json",
+      "criteria": ["M8-PLAN-EXIT", "M8-PLAN-WAVES"]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "pure"
+    },
+    "objects": [
+      {
+        "name": "PlanDocumentText",
+        "link": {
+          "path": "tooling/m8-plan.test.ts",
+          "symbol": "PlanDocumentText"
+        }
+      },
+      {
+        "name": "M8WaveGateVerdict",
+        "link": {
+          "path": "tooling/m8-plan.test.ts",
+          "symbol": "M8WaveGateVerdict"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "readPlanDocument",
+        "from": "PlanDocumentText",
+        "to": "PlanDocumentText",
+        "link": {
+          "path": "tooling/m8-plan.test.ts",
+          "symbol": "readPlanDocument"
+        },
+        "effects": []
+      },
+      {
+        "name": "checkM8PlanWaveGate",
+        "from": "PlanDocumentText",
+        "to": "M8WaveGateVerdict",
+        "link": {
+          "path": "tooling/m8-plan.test.ts",
+          "symbol": "checkM8PlanWaveGate"
+        },
+        "effects": []
+      }
+    ],
+    "composites": [],
+    "equality": "Structural equality of M8WaveGateVerdict flags and validated strict plan files",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:m8-plan-exit"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:m8-plan-waves"
+      }
+    ],
+    "typedWitness": "tooling/m8-plan.test.ts"
+  },
+  "abstraction": {
+    "hides": "Plan file reading, ADR 0013 and B28 closure checks, and markdown section matching behind checkM8PlanWaveGate.",
+    "callersKnow": [
+      "M7 is marked exited and its finished briefs B23.md to B27.md are removed from docs/plans/almetia-pilot.",
+      "ADR 0013 and decisions D43 to D47 close B28 WhatsApp capture, close iOS INSendMessageIntent contact donations, decline Google Drive drive.readonly CASA scope, and define B29 to B31.",
+      "M8 is marked active with briefs B29.md to B31.md, activating only B29/S1 while B30/S1 and B31/S1 wait in sequence."
+    ],
+    "deletionTest": "Removing the M8 plan gate lets B30 and B31 start out of order before B29 or leaves stale M7 briefs and broken m7-plan.test.ts in CI.",
+    "alternatives": [
+      {
+        "name": "Start B29 to B31 in one parallel wave",
+        "rejectedBecause": "B30 and B31 share SQL migrations, spaces.test.sql counts, doors.test.ts parity assertions, and full-suite CI mappings."
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "tooling/m8-plan.test.ts",
+          "symbol": "readPlanDocument"
+        },
+        "modelAction": "ExitM7"
+      },
+      {
+        "concrete": {
+          "path": "tooling/m8-plan.test.ts",
+          "symbol": "checkM8PlanWaveGate"
+        },
+        "modelAction": "ActivateB29"
+      }
+    ],
+    "omitted": [
+      "GitHub issue creation and B28 issue closure side effects are external to the static plan file check."
+    ]
+  },
+  "model": {
+    "module": "formal/M8Plan.tla",
+    "config": "formal/M8Plan.cfg",
+    "dependencies": [],
+    "bounds": [
+      "Single M7-to-M8 boundary lifecycle transitioning through exit, B28 closure, S6 review, ticket export, and Wave 1 B29 activation."
+    ],
+    "fairness": ["Weak fairness on ProgressAction"],
+    "invariants": [
+      "TypeOK",
+      "Wave1RequiresM7ExitAndS6",
+      "LaterWavesWaitForB29"
+    ],
+    "properties": ["EventuallyWave1Ready"]
+  },
+  "negative": {
+    "file": "formal/M8Plan.tla",
+    "action": "ExportM8Tickets",
+    "original": "  /\\ s6Passed = TRUE",
+    "replacement": "  /\\ TRUE",
+    "defect": "Removing the S6 spec review guard lets ticket export and B29 activation bypass S6 spec review.",
+    "expect": {
+      "kind": "invariant",
+      "name": "Wave1RequiresM7ExitAndS6"
+    }
+  },
+  "limits": [
+    "Finite model checks M7 exit, B28 closure, S6 review ordering, and sequential gating of B30 and B31 behind B29.",
+    "Exact markdown grammar, STE compliance, and file-level wave dependency assertions are verified by astack check-plan and bun test."
+  ]
+}

@@ -8,7 +8,7 @@ delegate: on
 checkpoints: report
 owner-gates: [production merge, hosted migration, money, legal, accounts, secrets, client messages, destructive resets]
 execute: none
-reviewed: 2026-12-02
+reviewed: 2026-12-03
 terms: [Space, Source, Document, Snapshot, Highlight, Standalone Highlight, Project, Project Membership, Capture Event, Recall Card, Review Log, Review Event, Learning Enrolment, Agent Grant, Evergreen Note, Triage State, Brain State, Sync Cursor]
 supersedes: almetia-v1
 ---
@@ -16,7 +16,7 @@ supersedes: almetia-v1
 # Almetia becomes a pilot-ready commonplace book with Projects, Highlights, daily review and scoped agents
 
 The product spec adds Projects, standalone Highlights, capture, review modes, notes, export and agent grants to the finished `almetia-v1`.
-M1 to M5 reach the paid pilot. M6 and M7 add P1 agents and channels. M8 holds the P2 gates.
+M1 to M5 reach the paid pilot. M6 and M7 add P1 agents and channels. M8 settles the P2 gates, adapters, and non-endorsing semantic routing.
 Each portal, site and clipper screen moves to a Geist kit built from UI SDK parts.
 
 ## Context
@@ -30,14 +30,14 @@ Each portal, site and clipper screen moves to a Geist kit built from UI SDK part
 
 Goal. A pilot reader saves, reads offline, highlights, reviews and exports knowledge in Projects on web, desktop, iOS and MCP.
 Decision. Do 7 of 10 pilot readers finish the loop, 6 return in three weeks, and 4 pay, so that Almetia launches in public?
-Done when. `bun run test:e2e:pilot` passes 5 of 5 journey stages, from a share into a Project to a Markdown export. Today 5 of 5 pass on `main` (M1 to M6 exited, with `test:e2e:pilot-m6` green). M7 now adds feeds, enhanced email, Telegram, YouTube, and zero-mutation digests.
+Done when. `bun run test:e2e:pilot` passes 5 of 5 journey stages, from a share into a Project to a Markdown export. Today 5 of 5 pass on `main` (M1 to M7 exited, with `test:e2e:pilot-m6` and `test:e2e:pilot-m7` green and hosted M6/M7 live). M8 now closes `B28` at its policy/cost gate and ships `B29`, `B30`, and `B31`.
 
 ## Scope
 
-- In. Spec tickets A02 to A14 (P0) in M1 to M5, A15 to A23 (P1) in M6 and M7, and A24 to A27 (P2) in M8.
+- In. Spec tickets A02 to A14 (P0) in M1 to M5, and A15 to A23 (P1) in M6 and M7. M8 covers A24 to A27 (P2), closing `B28` with ADR `0013` D1 and shipping `B29` to `B31`.
 - In. The defects that break the core loop, and the Geist kit on UI SDK for each screen.
 - Out. Shared Spaces, collaboration, graph views, a podcast studio, a game engine, general AI chat and social feeds.
-- Out. Android before the pilot shows demand, pilot recruiting, and launch marketing.
+- Out. Android before pilot demand, pilot recruiting, launch marketing, WhatsApp (`B28`), iOS `INSendMessageIntent`, and Google Drive `drive.readonly` (ADR `0013`).
 
 ## Lanes
 
@@ -77,11 +77,16 @@ Done when. `bun run test:e2e:pilot` passes 5 of 5 journey stages, from a share i
 | D35 | | Graduated to ADR 0010 D4 | | | | |
 | D36 | | Graduated to ADR 0008 D1 | | | | |
 | D37 | decision | Keep hosted `supabase db push` manual at the owner gate, exit M6, and ship M7 (`B23` to `B27`) sequentially through Merge Queue under `delegate: on` | Pushing production migrations automatically or stopping before `B23` | two-way | user R9 | plan |
-| D38 | tech | Store feed subscriptions in `sources` (`kind = 'rss'`) with 60-minute conditional HTTP polling (`304`), 100-feed Space cap, 10-entry subscribe backfill (5 on OPML), and `document.cache_url` for summary-only entries | Separate `feed_subscriptions` table or summary-only storage | two-way | user R9 | ADR 0012 D1 |
-| D39 | tech | Route `<inboxSlug>+<alias>@inbox.almetia.com` to Projects with Inbox fallback, allow all senders when allowlist is empty (`200` + `discarded` Capture Event when blocked), and extract HTML/Markdown/text/PDF/EPUB attachments inline | Mandatory allowlist or hosted Supabase Storage blobs | two-way | user R9 | ADR 0012 D2 |
-| D40 | tech | Run one shared Telegram bot linked via 10-minute `/start <token>` in `private.telegram_links`, capturing URLs as web Documents, plain text as `unverified` Standalone Highlights, and `#project-alias` tags | Per-user BotFather tokens or URL-only forwards | two-way | user R9 | ADR 0012 D3 |
-| D41 | tech | Canonicalize YouTube URLs, fetch official oEmbed metadata (`kind = 'video'` ready with or without transcript), accept pasted or `.vtt`/`.srt`/`.txt` and clipper transcripts, and never scrape timedtext | Scraping undocumented timedtext or OAuth-only captions | two-way | user R9 | ADR 0012 D3 |
-| D42 | tech | Deliver idempotent Resend email and optional Telegram digests per `(space_id, digest_date, channel)` from Settings, write `exposure` (`surface = 'digest'`), and exclude `exposure` from `getDailyReviewPlan` `lastSeenByKey` | Email-only digests or allowing `exposure` to alter `rediscover` order | two-way | user R9 | ADR 0008, ADR 0012 D4 |
+| D38 | | Graduated to ADR 0012 D1 | | | | |
+| D39 | | Graduated to ADR 0012 D2 | | | | |
+| D40 | | Graduated to ADR 0012 D3 | | | | |
+| D41 | | Graduated to ADR 0012 D3 | | | | |
+| D42 | | Graduated to ADR 0012 D4 | | | | |
+| D43 | decision | Close `B28` (`#30`) WhatsApp capture with a written policy and cost gate reason in ADR `0013` D1 and reopen only on paid user demand | Shipping a disabled WhatsApp webhook scaffold with no pilot demand | two-way | user R10 | ADR 0013 D1 |
+| D44 | tech | Close iOS top-row `INSendMessageIntent` suggestions in ADR `0013` D2 for App Store rejection risk, and ship `B29` recent-Project quick picks plus passage Project routing in `ShareExtensionView.swift` | Donating `INSendMessageIntent` contacts or skipping passage Project selection | two-way | user R10 | ADR 0013 D2 |
+| D45 | tech | Decline Google Drive `drive.readonly` OAuth for CASA audit cost, and ship `B30` with Play Books Note files (`.docx`, `.html`, `.md`), Pocket, Instapaper, Desktop Apple Books and Kobo SQLite scanners, portal `/import` tabs, and a shared fixture capability harness | Paying annual CASA audit fees or leaving Desktop SQLite and B16 deferred exports unbuilt | two-way | user R10 | ADR 0013 D3 |
+| D46 | tech | Compute `B31` semantic routing on demand from `public.chunks` and `project_items` with cited matching Project sources, store dismissals in `public.project_routing_dismissals`, confirm via explicit `projects.addItems` with zero auto-endorsement, expose across 3 doors, and add Portal Inbox, Reader, and Project cards | Background Trigger.dev suggestion jobs or auto-endorsing Inbox items | two-way | user R10 | ADR 0013 D4 |
+| D47 | decision | Exit M7, promote M8 to `now`, close `#30`, merge the M8 plan PR, execute `B29` to `B31` sequentially through Merge Queue under `delegate: on`, and stop at M8 exit before deleting `docs/plans/almetia-pilot/` | Deleting the programme plan without owner sign-off or pausing before M8 code | two-way | user R10 | plan |
 
 ## Milestones
 
@@ -123,34 +128,26 @@ Demo. A grant for one Project lists its due Highlights, and ids, search, related
 
 ### M7 Feeds, email, Telegram and YouTube land in Inbox, and digests go out
 
-State. now
+State. exited
 Ticket. 7
 Demo. A feed entry, an email, a Telegram forward and a YouTube link each land in Inbox once, and a digest changes no review state.
-Proof. `bun run test:e2e:pilot-m7`
-Depends on. M5.
-Blocks.
-- B23 RSS, Atom and OPML feeds land in Inbox (A15). Lane. b. Brief. B23.md. Ticket. 25.
-- B24 Email capture adds attachments, an allowlist and Project aliases (A16). Lane. b. Depends on. B23. Brief. B24.md. Ticket. 26.
-- B25 A linked Telegram bot captures forwards (A17). Lane. b. Depends on. B24. Brief. B25.md. Ticket. 27.
-- B26 YouTube links save with metadata and a permitted transcript path (A18). Lane. b. Depends on. B25. Brief. B26.md. Ticket. 28.
-- B27 Digests follow preferences and change no learning state (A22). Lane. c. Depends on. B26. Brief. B27.md. Ticket. 29.
 
 ### M8 Gated channels pass their policy, cost and API checks
 
-State. later
+State. now
 Ticket. 8
 Demo. Each P2 channel ships with capability tests or closes with a written reason.
+Proof. `bun run test:e2e:pilot-m8`
 Depends on. M7.
-Fog. WhatsApp cost and policy, iOS suggestion APIs, Google Play Books access, and routing quality.
 Blocks.
-- B28 WhatsApp capture after a policy and cost gate (A24). Lane. b. Brief. stub. Ticket. 30.
-- B29 A spike on iOS direct share suggestions (A25). Lane. e. Brief. stub. Ticket. 31.
-- B30 More book adapters with capability tests (A26). Lane. b. Brief. stub. Ticket. 32.
-- B31 Semantic routing with sources and no auto-endorsement (A27). Lane. c. Depends on. B23. Brief. stub. Ticket. 33.
+- B28 WhatsApp capture closed at policy and cost gate (A24, ADR 0013 D1). Lane. b. Brief. done. Ticket. 30.
+- B29 Safe iOS Share Extension recent-Project quick picks and passage Project routing after closing `INSendMessageIntent` (A25). Lane. e. Brief. B29.md. Ticket. 31.
+- B30 Zero-CASA book and highlight adapters, Desktop SQLite scanners, and shared capability tests (A26). Lane. b. Depends on. B29. Brief. B30.md. Ticket. 32.
+- B31 On-demand semantic Project routing with cited sources, zero auto-endorsement, and M8 E2E proof (A27). Lane. c. Depends on. B30. Brief. B31.md. Ticket. 33.
 
 ## Not yet specified
 
-- Hosted `supabase db push` for M6 and M7 stays at the owner gate. Manual MCP client checks and Fly.io or Trigger.dev secrets (`RESEND_API_KEY`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_WEBHOOK_SECRET`) stay there too.
+- Hosted `supabase db push` for M8 migrations (`B30` check constraints and `B31` `public.project_routing_dismissals`) and final programme plan cleanup (`docs/plans/almetia-pilot/` deletion) stay at the owner gate.
 
 ## Premises
 
@@ -162,12 +159,11 @@ Blocks.
 ## Risks
 
 - UI SDK is in beta. Pin both packages to one exact version and move them together with the kit tests.
-- B01, B02 and B03 each add a migration. Merge them in that order, and rerun `schema:drift` and pgTAP after each merge.
-- FK checks ignore RLS. B05, B06, B08, B13 and B19 use composite `(space_id, id)` keys, and pgTAP expects 23503 for a cross-Space row.
-- The sketch lets a client write capture state, bind another Space token, or name another Space upload. B08, B16 and B19 test for 42501, 23503 and not found.
-- A simulator does not prove device readiness. M3 and M4 also need a recorded walk on a physical iPhone.
-- Live MCP client verification (Claude Desktop, Cursor, Windsurf, Codex CLI), hosted Supabase migrations, and production Telegram BotFather webhook secrets remain owner gates.
-- PDF and EPUB attachment extraction in `B24` must bound memory and file size strictly so malformed uploads fail cleanly into `capture_events`.
+- B01, B02, B03, B30 and B31 add migrations. Merge them in order, and rerun `schema:drift` and pgTAP after each merge.
+- FK checks ignore RLS. B05, B06, B08, B13, B19 and B31 use composite `(space_id, id)` keys, and pgTAP expects 23503 for a cross-Space row.
+- A simulator does not prove device readiness. M3, M4, and B29 iOS Share Extension changes need Xcode/TestFlight verification on an iPhone before public release.
+- Bounded `.docx` extraction in `B30` must enforce the same `20 MB` decompressed cap, entry cap, and zip-traversal guards as `B24` attachments.
+- `B31` semantic routing must never expose ungranted Projects or unassigned Inbox items to `almetia_agent`, and must never alter `reading_status`, `brain_status`, or FSRS state.
 
 ## Unresolved questions
 

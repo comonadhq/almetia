@@ -14,3 +14,4 @@
 | [0010](./0010-agent-grants-scope-mcp-clients-to-projects-through-an-agent-role.md)     | Agent grants scope MCP clients to Projects through an agent role                                 | Accepted |
 | [0011](./0011-space-deletion-and-paid-trial-lifecycle.md)                              | Space deletion cascades user auth and new Spaces start a 14-day cardless trial                   | Accepted |
 | [0012](./0012-permitted-ingestion-channels-and-exposure-only-digests.md)               | Permitted ingestion channels and exposure-only digests                                           | Accepted |
+| [0013](./0013-m8-p2-channel-gates-adapters-and-non-endorsing-routing.md)               | M8 P2 channel gates, zero-CASA book adapters, and non-endorsing semantic routing                 | Accepted |

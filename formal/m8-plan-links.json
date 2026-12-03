@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "specs": ["formal/m8-plan-contract.md"],
+  "tests": ["tooling/m8-plan.test.ts"],
+  "links": [
+    {
+      "criterion": "M8-PLAN-EXIT",
+      "controls": ["m8-plan-exit"]
+    },
+    {
+      "criterion": "M8-PLAN-WAVES",
+      "controls": ["m8-plan-waves"]
+    }
+  ]
+}
