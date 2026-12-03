@@ -17,6 +17,12 @@ import { and, eq, isNull } from "drizzle-orm";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { createApiApp } from "../app";
 import { type FetchLike, sha256Hex } from "../auth/jwks";
+import {
+  claimTelegramLinkToken,
+  createTelegramLinkToken,
+  getTelegramStatus,
+  unlinkTelegramSpace,
+} from "../services/telegram";
 import { verifyTelegramWebhookSecret } from "./telegram";
 
 const DB_URL =
@@ -581,5 +587,98 @@ describe("apps/api Telegram webhook and linking lifecycle (B25/S1)", () => {
       );
     expect(tgEvents).toHaveLength(3);
     expect(replies.length).toBeGreaterThan(0);
+  });
+
+  test("serializes unlinkTelegramSpace with an in-flight token claim so unlinking never leaves a newly committed chat linked", async () => {
+    const deps = {
+      botUsername: BOT_USERNAME,
+      webhookSecret: WEBHOOK_SECRET,
+    };
+    const created = await createTelegramLinkToken(spaceDb, spaceAId, deps);
+    const token = new URL(created.deepLinkUrl).searchParams.get("start");
+    expect(token).toBeTruthy();
+    if (!token) throw new Error("Missing token");
+
+    let markLocked!: () => void;
+    const tokenLocked = new Promise<void>((resolve) => {
+      markLocked = resolve;
+    });
+    let releaseClaim!: () => void;
+    const allowClaimCommit = new Promise<void>((resolve) => {
+      releaseClaim = resolve;
+    });
+
+    const inFlightClaimTx = spaceDb.client.begin(async (tx) => {
+      const rows = await tx<{ id: string }[]>`
+        select id::text as id
+          from private.telegram_link_tokens
+         where space_id = ${spaceAId}::uuid
+           and consumed_at is null
+           for update
+      `;
+      expect(rows).toHaveLength(1);
+      const lockedRow = rows[0];
+      if (lockedRow === undefined) {
+        throw new Error("Missing locked token row");
+      }
+      markLocked();
+      await allowClaimCommit;
+      await tx`
+        update private.telegram_link_tokens
+           set consumed_at = now()
+         where id = ${lockedRow.id}::uuid
+      `;
+      await tx`
+        insert into private.telegram_links (
+          space_id,
+          telegram_chat_id,
+          telegram_username,
+          telegram_first_name,
+          linked_at
+        )
+        values (
+          ${spaceAId}::uuid,
+          ${600099}::bigint,
+          ${"race_user"},
+          ${"Race"},
+          now()
+        )
+        on conflict (space_id) do update
+          set telegram_chat_id = excluded.telegram_chat_id
+      `;
+    });
+
+    await tokenLocked;
+    const unlinkPromise = unlinkTelegramSpace(spaceDb, spaceAId, deps);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    releaseClaim();
+
+    const [, unlinkRes] = await Promise.all([inFlightClaimTx, unlinkPromise]);
+    const statusAfterRace = await getTelegramStatus(spaceDb, spaceAId, deps);
+    expect(statusAfterRace.linked).toBe(false);
+    expect(unlinkRes.unlinked).toBe(true);
+
+    const created2 = await createTelegramLinkToken(spaceDb, spaceAId, deps);
+    const token2 = new URL(created2.deepLinkUrl).searchParams.get("start");
+    if (!token2) throw new Error("Missing token2");
+    await Promise.all([
+      claimTelegramLinkToken(
+        spaceDb,
+        {
+          rawToken: token2,
+          chatId: 600100,
+          username: "race_user_2",
+          firstName: "Race2",
+        },
+        deps,
+      ),
+      unlinkTelegramSpace(spaceDb, spaceAId, deps),
+    ]);
+    const statusAfterConcurrent = await getTelegramStatus(
+      spaceDb,
+      spaceAId,
+      deps,
+    );
+    expect(statusAfterConcurrent.linked).toBe(false);
   });
 });

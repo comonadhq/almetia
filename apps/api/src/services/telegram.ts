@@ -206,6 +206,11 @@ export async function createTelegramLinkToken(
 
   await spaceDb.client.begin(async (sqlTx) => {
     await sqlTx`
+      select pg_advisory_xact_lock(
+        hashtextextended('telegram_link_space:' || ${spaceId}, 0)
+      )
+    `;
+    await sqlTx`
       update private.telegram_link_tokens
          set consumed_at = ${nowIso}::timestamptz
        where space_id = ${spaceId}::uuid
@@ -231,16 +236,21 @@ export async function unlinkTelegramSpace(
 ): Promise<TelegramUnlinkResult> {
   const nowIso = new Date((deps?.nowMs ?? Date.now)()).toISOString();
   const deletedCount = await spaceDb.client.begin(async (sqlTx) => {
-    const deleted = await sqlTx<{ id: string }[]>`
-      delete from private.telegram_links
-       where space_id = ${spaceId}::uuid
-      returning id::text as id
+    await sqlTx`
+      select pg_advisory_xact_lock(
+        hashtextextended('telegram_link_space:' || ${spaceId}, 0)
+      )
     `;
     await sqlTx`
       update private.telegram_link_tokens
          set consumed_at = ${nowIso}::timestamptz
        where space_id = ${spaceId}::uuid
          and consumed_at is null
+    `;
+    const deleted = await sqlTx<{ id: string }[]>`
+      delete from private.telegram_links
+       where space_id = ${spaceId}::uuid
+      returning id::text as id
     `;
     return deleted.length;
   });
@@ -263,6 +273,23 @@ export async function claimTelegramLinkToken(
 
   try {
     return await spaceDb.client.begin(async (sqlTx) => {
+      const lookupRows = await sqlTx<{ space_id: string }[]>`
+        select space_id::text as space_id
+          from private.telegram_link_tokens
+         where token_hash = ${tokenHash}
+         limit 1
+      `;
+      const lookup = lookupRows[0];
+      if (lookup === undefined) {
+        return { kind: "invalid_token" } as const;
+      }
+
+      await sqlTx`
+        select pg_advisory_xact_lock(
+          hashtextextended('telegram_link_space:' || ${lookup.space_id}, 0)
+        )
+      `;
+
       const tokenRows = await sqlTx<
         {
           id: string;
