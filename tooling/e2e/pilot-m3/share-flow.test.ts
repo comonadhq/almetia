@@ -188,6 +188,7 @@ describe("pilot-m3 B12 native iOS Share Extension, App Group drain, Inbox fallba
   });
 
   afterAll(async () => {
+    resetMobileSpaceVerificationState();
     setDefaultAppGroupBackendForTests(undefined);
     await spaceDb.client`delete from auth.users where id in (${USER_A}, ${USER_B})`;
     await spaceDb.close();

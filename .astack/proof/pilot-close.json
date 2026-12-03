@@ -42,6 +42,18 @@
     {
       "path": "formal/pilot-close-links.json",
       "obligation": "PILOT-CLOSE-1"
+    },
+    {
+      "path": "tooling/e2e/pilot-m1/sync.test.ts",
+      "obligation": "PILOT-CLOSE-1"
+    },
+    {
+      "path": "tooling/e2e/pilot-m3/share-flow.test.ts",
+      "obligation": "PILOT-CLOSE-1"
+    },
+    {
+      "path": "tooling/e2e/pilot-m7/index.test.ts",
+      "obligation": "PILOT-CLOSE-1"
     }
   ],
   "domain": {

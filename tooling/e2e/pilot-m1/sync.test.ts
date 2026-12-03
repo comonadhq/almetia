@@ -26,6 +26,7 @@ import {
   type SecureStoreBackend,
 } from "@almetia/mobile/auth";
 import { saveShare } from "@almetia/mobile/share";
+import { resetMobileSpaceVerificationState } from "@almetia/mobile/space-view";
 import {
   flushOutbox,
   pullMobileDelta,
@@ -72,6 +73,7 @@ describe("Almetia B02 pilot-m1 sync journey", () => {
   let tempDir = "";
 
   beforeAll(async () => {
+    resetMobileSpaceVerificationState();
     spaceDb = bootSpaceDb({ connectionString: DB_URL, max: 8 });
     await spaceDb.client`
       insert into auth.users (id, email)
@@ -125,6 +127,7 @@ describe("Almetia B02 pilot-m1 sync journey", () => {
   });
 
   afterAll(async () => {
+    resetMobileSpaceVerificationState();
     await spaceDb.client`delete from auth.users where id in (${USER_A}, ${USER_B})`;
     await spaceDb.close();
     await rm(tempDir, { recursive: true, force: true });
