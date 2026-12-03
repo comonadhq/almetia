@@ -489,4 +489,37 @@ describe("B24 +alias parsing, RFC 5322 allowlist, and bounded attachment extract
       expect(res.code).toBe("bomb_detected");
     }
   });
+
+  test("extracts PDF pages in catalog page-tree order regardless of object serialization order", () => {
+    const firstStream = "BT /F1 12 Tf (First page) Tj ET";
+    const secondStream = "BT /F1 12 Tf (Second page) Tj ET";
+    const thirdStream = "BT /F1 12 Tf (Third page) Tj ET";
+    const outOfOrderPdf = Buffer.from(
+      [
+        "%PDF-1.4",
+        `5 0 obj << /Length ${String(secondStream.length)} >> stream\n${secondStream}\nendstream endobj`,
+        `7 0 obj << /Length ${String(thirdStream.length)} >> stream\n${thirdStream}\nendstream endobj`,
+        `6 0 obj << /Length ${String(firstStream.length)} >> stream\n${firstStream}\nendstream endobj`,
+        "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj",
+        "2 0 obj << /Type /Pages /Kids [3 0 R 8 0 R] /Count 3 >> endobj",
+        "3 0 obj << /Type /Page /Parent 2 0 R /Contents 6 0 R >> endobj",
+        "8 0 obj << /Type /Pages /Parent 2 0 R /Kids [4 0 R 9 0 R] /Count 2 >> endobj",
+        "4 0 obj << /Type /Page /Parent 8 0 R /Contents 5 0 R >> endobj",
+        "9 0 obj << /Type /Page /Parent 8 0 R /Contents 7 0 R >> endobj",
+        "trailer << /Root 1 0 R >>",
+        "%%EOF",
+      ].join("\n"),
+      "latin1",
+    );
+
+    const res = extractEmailAttachment({
+      filename: "ordered.pdf",
+      contentType: "application/pdf",
+      bytes: outOfOrderPdf,
+    });
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.markdownBody).toBe("First page\n\nSecond page\n\nThird page");
+    }
+  });
 });
