@@ -45,15 +45,17 @@ function formatSeconds(totalSeconds: number): string {
   return hours > 0 ? `${String(hours)}:${mm}:${ss}` : `${mm}:${ss}`;
 }
 
-function parseTimestampSeconds(
+function parseTimestampMs(
   hoursStr: string | undefined,
   minutesStr: string,
   secondsStr: string,
+  millisStr: string,
 ): number {
   const hours = hoursStr !== undefined ? Number.parseInt(hoursStr, 10) : 0;
   const minutes = Number.parseInt(minutesStr, 10);
   const seconds = Number.parseInt(secondsStr, 10);
-  return hours * 3600 + minutes * 60 + seconds;
+  const millis = Number.parseInt(millisStr, 10);
+  return (hours * 3600 + minutes * 60 + seconds) * 1000 + millis;
 }
 
 function parsePlainTimestampLabel(raw: string): {
@@ -283,7 +285,7 @@ function detectTranscriptFormat(
 function parseWebVttCues(normalized: string): readonly TranscriptCue[] {
   const blocks = normalized.split(/\n{2,}/);
   const cues: TranscriptCue[] = [];
-  let prevText: string | null = null;
+  let prevCue: { readonly text: string; readonly endMs: number } | null = null;
 
   for (const block of blocks) {
     const lines = block
@@ -322,19 +324,42 @@ function parseWebVttCues(normalized: string): readonly TranscriptCue[] {
     if (textLines.length === 0) continue;
 
     const joined = textLines.join(" ").replace(/\s+/g, " ").trim();
-    if (joined.length === 0 || joined === prevText) continue;
+    if (joined.length === 0) continue;
 
-    const startSeconds = parseTimestampSeconds(
+    const startMs = parseTimestampMs(
       timeMatch[1],
       timeMatch[2] ?? "00",
       timeMatch[3] ?? "00",
+      timeMatch[4] ?? "000",
     );
+    const endMs = Math.max(
+      startMs,
+      parseTimestampMs(
+        timeMatch[5],
+        timeMatch[6] ?? "00",
+        timeMatch[7] ?? "00",
+        timeMatch[8] ?? "000",
+      ),
+    );
+    if (
+      prevCue !== null &&
+      joined === prevCue.text &&
+      startMs <= prevCue.endMs
+    ) {
+      prevCue = {
+        text: prevCue.text,
+        endMs: Math.max(prevCue.endMs, endMs),
+      };
+      continue;
+    }
+
+    const startSeconds = Math.floor(startMs / 1000);
     cues.push({
       startSeconds,
       timestampLabel: formatSeconds(startSeconds),
       text: joined,
     });
-    prevText = joined;
+    prevCue = { text: joined, endMs };
   }
 
   return cues;
@@ -343,7 +368,7 @@ function parseWebVttCues(normalized: string): readonly TranscriptCue[] {
 function parseSrtCues(normalized: string): readonly TranscriptCue[] {
   const blocks = normalized.split(/\n{2,}/);
   const cues: TranscriptCue[] = [];
-  let prevText: string | null = null;
+  let prevCue: { readonly text: string; readonly endMs: number } | null = null;
 
   for (const block of blocks) {
     const lines = block
@@ -372,19 +397,42 @@ function parseSrtCues(normalized: string): readonly TranscriptCue[] {
     if (textLines.length === 0) continue;
 
     const joined = textLines.join(" ").replace(/\s+/g, " ").trim();
-    if (joined.length === 0 || joined === prevText) continue;
+    if (joined.length === 0) continue;
 
-    const startSeconds = parseTimestampSeconds(
+    const startMs = parseTimestampMs(
       timeMatch[1],
       timeMatch[2] ?? "00",
       timeMatch[3] ?? "00",
+      timeMatch[4] ?? "000",
     );
+    const endMs = Math.max(
+      startMs,
+      parseTimestampMs(
+        timeMatch[5],
+        timeMatch[6] ?? "00",
+        timeMatch[7] ?? "00",
+        timeMatch[8] ?? "000",
+      ),
+    );
+    if (
+      prevCue !== null &&
+      joined === prevCue.text &&
+      startMs <= prevCue.endMs
+    ) {
+      prevCue = {
+        text: prevCue.text,
+        endMs: Math.max(prevCue.endMs, endMs),
+      };
+      continue;
+    }
+
+    const startSeconds = Math.floor(startMs / 1000);
     cues.push({
       startSeconds,
       timestampLabel: formatSeconds(startSeconds),
       text: joined,
     });
-    prevText = joined;
+    prevCue = { text: joined, endMs };
   }
 
   return cues;

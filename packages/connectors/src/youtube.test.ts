@@ -152,4 +152,49 @@ describe("B26 YouTube transcript parser [criterion:B26-TRANSCRIPT-1]", () => {
     expect(nestedAndEncoded.value.cues[0]?.text).toContain("End.");
     expect(nestedAndEncoded.value.sanitizedHtml).not.toContain("<script");
   });
+
+  test("preserves repeated VTT and SRT captions at distinct timestamps while deduplicating overlapping cues", () => {
+    const vtt = [
+      "WEBVTT",
+      "",
+      "00:00:01.000 --> 00:00:02.000",
+      "No.",
+      "",
+      "00:00:02.000 --> 00:00:02.500",
+      "No.",
+      "",
+      "00:00:10.000 --> 00:00:11.000",
+      "No.",
+    ].join("\n");
+
+    const parsedVtt = parseTranscript({ content: vtt, format: "vtt" });
+    expect(parsedVtt.ok).toBe(true);
+    if (!parsedVtt.ok) return;
+    expect(parsedVtt.value.cues).toEqual([
+      { startSeconds: 1, timestampLabel: "00:01", text: "No." },
+      { startSeconds: 10, timestampLabel: "00:10", text: "No." },
+    ]);
+
+    const srt = [
+      "1",
+      "00:00:01,000 --> 00:00:02,000",
+      "No.",
+      "",
+      "2",
+      "00:00:01,500 --> 00:00:02,500",
+      "No.",
+      "",
+      "3",
+      "00:00:10,000 --> 00:00:11,000",
+      "No.",
+    ].join("\n");
+
+    const parsedSrt = parseTranscript({ content: srt, format: "srt" });
+    expect(parsedSrt.ok).toBe(true);
+    if (!parsedSrt.ok) return;
+    expect(parsedSrt.value.cues).toEqual([
+      { startSeconds: 1, timestampLabel: "00:01", text: "No." },
+      { startSeconds: 10, timestampLabel: "00:10", text: "No." },
+    ]);
+  });
 });
