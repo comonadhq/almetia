@@ -268,7 +268,11 @@ export function parseGooglePlayBooksHtml(
       if (tag === "table") {
         const rows = child.querySelectorAll("tr");
         for (const row of rows) {
+          if (row.closest("thead") !== null) continue;
           const cells = [...row.querySelectorAll("td, th")];
+          if (cells.every((cell) => cell.tagName.toLowerCase() === "th")) {
+            continue;
+          }
           const mainCell = cells[0];
           if (mainCell === undefined) continue;
           const paragraphs: string[] = [];

@@ -826,4 +826,33 @@ By Ada Lovelace
       "First line second line",
     ]);
   });
+
+  test("excludes HTML table header rows from imported Play Books highlights", () => {
+    const headerOnlyHtml = `<!doctype html><html><body>
+      <h1>Notes from "Empty Header Table"</h1>
+      <table><thead><tr><th>Highlight</th><th>Page</th></tr></thead><tbody></tbody></table>
+    </body></html>`;
+    expect(
+      parseGooglePlayBooksExport({
+        format: "html",
+        contentText: headerOnlyHtml,
+      }).documents,
+    ).toEqual([]);
+
+    const withHeaderHtml = `<!doctype html><html><body>
+      <h1>Notes from "Header Plus Body"</h1>
+      <table>
+        <tr><th>Highlight</th><th>Page</th></tr>
+        <tr><td><p>Real imported passage.</p></td><td>19</td></tr>
+      </table>
+    </body></html>`;
+    const batch = parseGooglePlayBooksExport({
+      format: "html",
+      contentText: withHeaderHtml,
+    });
+    expect(batch.documents).toHaveLength(1);
+    expect(batch.documents[0]?.highlights.map((h) => h.text)).toEqual([
+      "Real imported passage.",
+    ]);
+  });
 });
