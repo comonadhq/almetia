@@ -770,4 +770,76 @@ describe("B24 +alias parsing, RFC 5322 allowlist, and bounded attachment extract
       expect(res.markdownBody).toBe("Z\nZ\nX\nZ");
     }
   });
+
+  test("shares cached PDF font-resource maps across Forms and rejects unshared resource bombs", () => {
+    const sharedFontEntries = Array.from(
+      { length: 1_000 },
+      (_, idx) => `/F${String(idx)} 5 0 R`,
+    ).join(" ");
+    const pageStream = "BT /F0 12 Tf (Shared resources ok) Tj ET";
+    const sharedParts: string[] = [
+      "%PDF-1.4",
+      "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj",
+      "2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj",
+      "3 0 obj << /Type /Page /Parent 2 0 R /Resources 6 0 R /Contents 4 0 R >> endobj",
+      `4 0 obj << /Length ${String(pageStream.length)} >> stream\n${pageStream}\nendstream endobj`,
+      "5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj",
+      `6 0 obj << /Font 7 0 R >> endobj`,
+      `7 0 obj << ${sharedFontEntries} >> endobj`,
+    ];
+    for (let idx = 0; idx < 2_000; idx += 1) {
+      sharedParts.push(
+        `${String(10 + idx)} 0 obj << /Type /XObject /Subtype /Form /Resources 6 0 R /Length 0 >> stream\n\nendstream endobj`,
+      );
+    }
+    sharedParts.push("trailer << /Root 1 0 R >>", "%%EOF");
+
+    const sharedStart = performance.now();
+    const sharedRes = extractEmailAttachment({
+      filename: "shared-resources.pdf",
+      contentType: "application/pdf",
+      bytes: Buffer.from(sharedParts.join("\n"), "latin1"),
+    });
+    const sharedElapsedMs = performance.now() - sharedStart;
+    expect(sharedRes.ok).toBe(true);
+    if (sharedRes.ok) {
+      expect(sharedRes.markdownBody).toBe("Shared resources ok");
+    }
+    expect(sharedElapsedMs).toBeLessThan(1_000);
+
+    const inlineFontEntries = Array.from(
+      { length: 1_000 },
+      (_, idx) => `/F${String(idx)} 5 0 R`,
+    ).join(" ");
+    const bombPageRefs: string[] = [];
+    const bombParts: string[] = [
+      "%PDF-1.4",
+      "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj",
+    ];
+    for (let idx = 0; idx < 60; idx += 1) {
+      const pageNum = 10 + idx;
+      bombPageRefs.push(`${String(pageNum)} 0 R`);
+      bombParts.push(
+        `${String(pageNum)} 0 obj << /Type /Page /Parent 2 0 R /Resources << /Font << ${inlineFontEntries} >> >> /Contents 4 0 R >> endobj`,
+      );
+    }
+    bombParts.splice(
+      2,
+      0,
+      `2 0 obj << /Type /Pages /Kids [${bombPageRefs.join(" ")}] /Count 60 >> endobj`,
+      `4 0 obj << /Length ${String(pageStream.length)} >> stream\n${pageStream}\nendstream endobj`,
+      "5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj",
+    );
+    bombParts.push("trailer << /Root 1 0 R >>", "%%EOF");
+
+    const bombRes = extractEmailAttachment({
+      filename: "inline-resource-bomb.pdf",
+      contentType: "application/pdf",
+      bytes: Buffer.from(bombParts.join("\n"), "latin1"),
+    });
+    expect(bombRes.ok).toBe(false);
+    if (!bombRes.ok) {
+      expect(bombRes.code).toBe("bomb_detected");
+    }
+  });
 });

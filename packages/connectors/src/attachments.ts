@@ -138,6 +138,7 @@ const MAX_CMAP_TOTAL_BYTES = 2 * 1024 * 1024;
 const MAX_PDF_PAGE_TREE_DEPTH = 64;
 const MAX_PDF_FORM_DEPTH = 16;
 const MAX_PDF_FORM_INVOCATIONS = 1_000;
+const MAX_PDF_RESOURCE_ENTRIES = 50_000;
 
 interface PdfCMapEntry {
   readonly text: string;
@@ -153,16 +154,57 @@ interface PdfDecodedTextBudget {
   remainingBytes: number;
 }
 
+type PdfScopedMap<V> = readonly ReadonlyMap<string, V>[];
+
+function extendScopedMap<V>(
+  parent: PdfScopedMap<V>,
+  own: ReadonlyMap<string, V>,
+): PdfScopedMap<V> {
+  if (own.size === 0) return parent;
+  if (parent.length === 0) return [own];
+  return [own, ...parent];
+}
+
+function lookupScopedMap<V>(
+  layers: PdfScopedMap<V>,
+  key: string,
+): V | undefined {
+  for (const layer of layers) {
+    const found = layer.get(key);
+    if (found !== undefined) return found;
+  }
+  return undefined;
+}
+
+interface PdfResolvedResources {
+  readonly fonts: ReadonlyMap<string, PdfFontDecoder>;
+  readonly xObjects: ReadonlyMap<string, string>;
+}
+
+const EMPTY_PDF_RESOURCES: PdfResolvedResources = {
+  fonts: new Map(),
+  xObjects: new Map(),
+};
+
+interface PdfResourceCaches {
+  readonly cmapCache: Map<string, PdfToUnicodeCMap | null>;
+  readonly fontDecoderCache: Map<string, PdfFontDecoder>;
+  readonly fontDictCache: Map<string, ReadonlyMap<string, PdfFontDecoder>>;
+  readonly xObjectDictCache: Map<string, ReadonlyMap<string, string>>;
+  readonly resourcesCache: Map<string, PdfResolvedResources>;
+  entriesRemaining: number;
+}
+
 interface PdfFormExpansionState {
   readonly objects: ReadonlyMap<string, PdfIndirectObject>;
-  readonly cmapCache: Map<string, PdfToUnicodeCMap | null>;
+  readonly resourceCaches: PdfResourceCaches;
   readonly streamBudget: PdfDecodedTextBudget;
   invocationsRemaining: number;
 }
 
 interface PdfFormExpansionContext {
   readonly state: PdfFormExpansionState;
-  readonly xObjectMap: ReadonlyMap<string, string>;
+  readonly xObjectLayers: PdfScopedMap<string>;
   readonly activeForms: ReadonlySet<string>;
   readonly depth: number;
 }
@@ -555,8 +597,8 @@ function resolveFontDecoderFromDict(
 function parseFontMapFromFontDict(
   fontDictText: string,
   objects: ReadonlyMap<string, PdfIndirectObject>,
-  cmapCache: Map<string, PdfToUnicodeCMap | null>,
-): Map<string, PdfFontDecoder> {
+  caches: PdfResourceCaches,
+): Map<string, PdfFontDecoder> | null {
   const out = new Map<string, PdfFontDecoder>();
   const inner =
     fontDictText.startsWith("<<") && fontDictText.endsWith(">>")
@@ -587,9 +629,11 @@ function parseFontMapFromFontDict(
       if (inner[cursor] === "<" && inner[cursor + 1] === "<") {
         const inlineDict = extractBalancedPdfDict(inner, cursor);
         if (inlineDict !== null) {
+          if (caches.entriesRemaining <= 0) return null;
+          caches.entriesRemaining -= 1;
           out.set(
             fontName,
-            resolveFontDecoderFromDict(inlineDict, objects, cmapCache),
+            resolveFontDecoderFromDict(inlineDict, objects, caches.cmapCache),
           );
           i = cursor + inlineDict.length;
           continue;
@@ -597,12 +641,21 @@ function parseFontMapFromFontDict(
       }
       const refMatch = /^(\d+)\s+(\d+)\s+R\b/.exec(inner.slice(cursor));
       if (refMatch?.[1] !== undefined && refMatch[2] !== undefined) {
-        const targetObj = objects.get(`${refMatch[1]} ${refMatch[2]}`);
+        const targetKey = `${refMatch[1]} ${refMatch[2]}`;
+        const targetObj = objects.get(targetKey);
         if (targetObj !== undefined) {
-          out.set(
-            fontName,
-            resolveFontDecoderFromDict(targetObj.dictText, objects, cmapCache),
-          );
+          if (caches.entriesRemaining <= 0) return null;
+          caches.entriesRemaining -= 1;
+          let decoder = caches.fontDecoderCache.get(targetKey);
+          if (decoder === undefined) {
+            decoder = resolveFontDecoderFromDict(
+              targetObj.dictText,
+              objects,
+              caches.cmapCache,
+            );
+            caches.fontDecoderCache.set(targetKey, decoder);
+          }
+          out.set(fontName, decoder);
         }
         i = cursor + refMatch[0].length;
         continue;
@@ -613,55 +666,6 @@ function parseFontMapFromFontDict(
     i += 1;
   }
   return out;
-}
-
-function resolveResourcesFontMap(
-  ownerDict: string,
-  objects: ReadonlyMap<string, PdfIndirectObject>,
-  cmapCache: Map<string, PdfToUnicodeCMap | null>,
-): Map<string, PdfFontDecoder> {
-  let currentDict: string | null = ownerDict;
-  const visitedParents = new Set<string>();
-
-  for (let hop = 0; hop < 16 && currentDict !== null; hop += 1) {
-    const resEntry = findDictEntryValue(currentDict, "Resources");
-    let resDictText: string | null = null;
-    if (resEntry?.kind === "dict") {
-      resDictText = resEntry.text;
-    } else if (resEntry?.kind === "ref") {
-      resDictText = objects.get(resEntry.key)?.dictText ?? null;
-    }
-
-    if (resDictText !== null) {
-      const fontEntry = findDictEntryValue(resDictText, "Font");
-      let fontDictText: string | null = null;
-      if (fontEntry?.kind === "dict") {
-        fontDictText = fontEntry.text;
-      } else if (fontEntry?.kind === "ref") {
-        fontDictText = objects.get(fontEntry.key)?.dictText ?? null;
-      }
-      if (fontDictText !== null) {
-        const resolved = parseFontMapFromFontDict(
-          fontDictText,
-          objects,
-          cmapCache,
-        );
-        if (resolved.size > 0) {
-          return resolved;
-        }
-      }
-    }
-
-    const parentEntry = findDictEntryValue(currentDict, "Parent");
-    if (parentEntry?.kind === "ref" && !visitedParents.has(parentEntry.key)) {
-      visitedParents.add(parentEntry.key);
-      currentDict = objects.get(parentEntry.key)?.dictText ?? null;
-    } else {
-      currentDict = null;
-    }
-  }
-
-  return new Map();
 }
 
 function decodePdfStringBytes(
@@ -759,7 +763,7 @@ function decodePdfStringBytes(
 
 function extractTextFromPdfContentStream(
   streamText: string,
-  fontMap: ReadonlyMap<string, PdfFontDecoder>,
+  fontLayers: PdfScopedMap<PdfFontDecoder>,
   budget: PdfDecodedTextBudget,
   formContext?: PdfFormExpansionContext,
   initialFontDecoder?: PdfFontDecoder,
@@ -824,7 +828,7 @@ function extractTextFromPdfContentStream(
           sliceFromI,
         );
       if (tfMatch?.[1] !== undefined) {
-        activeFontDecoder = fontMap.get(tfMatch[1]);
+        activeFontDecoder = lookupScopedMap(fontLayers, tfMatch[1]);
         i += tfMatch[0].length;
         continue;
       }
@@ -834,7 +838,10 @@ function extractTextFromPdfContentStream(
           sliceFromI,
         );
         if (doMatch?.[1] !== undefined) {
-          const xObjKey = formContext.xObjectMap.get(doMatch[1]);
+          const xObjKey = lookupScopedMap(
+            formContext.xObjectLayers,
+            doMatch[1],
+          );
           i += doMatch[0].length;
           if (xObjKey !== undefined && !formContext.activeForms.has(xObjKey)) {
             const formObj = formContext.state.objects.get(xObjKey);
@@ -863,16 +870,16 @@ function extractTextFromPdfContentStream(
                 const formRes = resolveDirectResources(
                   formObj.dictText,
                   formContext.state.objects,
-                  formContext.state.cmapCache,
+                  formContext.state.resourceCaches,
                 );
-                const childFonts =
-                  formRes.fonts.size > 0
-                    ? new Map([...fontMap, ...formRes.fonts])
-                    : fontMap;
-                const childXObjects =
-                  formRes.xObjects.size > 0
-                    ? new Map([...formContext.xObjectMap, ...formRes.xObjects])
-                    : formContext.xObjectMap;
+                if (formRes === null) {
+                  return { ok: false, reason: "budget_exceeded" };
+                }
+                const childFonts = extendScopedMap(fontLayers, formRes.fonts);
+                const childXObjects = extendScopedMap(
+                  formContext.xObjectLayers,
+                  formRes.xObjects,
+                );
                 const nextActive = new Set(formContext.activeForms);
                 nextActive.add(xObjKey);
 
@@ -882,7 +889,7 @@ function extractTextFromPdfContentStream(
                   budget,
                   {
                     state: formContext.state,
-                    xObjectMap: childXObjects,
+                    xObjectLayers: childXObjects,
                     activeForms: nextActive,
                     depth: formContext.depth + 1,
                   },
@@ -1183,16 +1190,14 @@ function collectEntryRefs(
 
 interface OrderedPdfPage {
   readonly contentKeys: readonly string[];
-  readonly fontMap: ReadonlyMap<string, PdfFontDecoder>;
-  readonly xObjectMap: ReadonlyMap<string, string>;
+  readonly fontLayers: PdfScopedMap<PdfFontDecoder>;
+  readonly xObjectLayers: PdfScopedMap<string>;
 }
 
-interface PdfResolvedResources {
-  readonly fonts: Map<string, PdfFontDecoder>;
-  readonly xObjects: Map<string, string>;
-}
-
-function parseXObjectMapFromDict(xObjectDictText: string): Map<string, string> {
+function parseXObjectMapFromDict(
+  xObjectDictText: string,
+  caches: PdfResourceCaches,
+): Map<string, string> | null {
   const out = new Map<string, string>();
   const inner =
     xObjectDictText.startsWith("<<") && xObjectDictText.endsWith(">>")
@@ -1222,6 +1227,8 @@ function parseXObjectMapFromDict(xObjectDictText: string): Map<string, string> {
       }
       const refMatch = /^(\d+)\s+(\d+)\s+R\b/.exec(inner.slice(cursor));
       if (refMatch?.[1] !== undefined && refMatch[2] !== undefined) {
+        if (caches.entriesRemaining <= 0) return null;
+        caches.entriesRemaining -= 1;
         out.set(xObjName, `${refMatch[1]} ${refMatch[2]}`);
         i = cursor + refMatch[0].length;
         continue;
@@ -1234,46 +1241,80 @@ function parseXObjectMapFromDict(xObjectDictText: string): Map<string, string> {
   return out;
 }
 
+function resolveFontMapEntry(
+  resDictText: string,
+  objects: ReadonlyMap<string, PdfIndirectObject>,
+  caches: PdfResourceCaches,
+): ReadonlyMap<string, PdfFontDecoder> | null {
+  const fontEntry = findDictEntryValue(resDictText, "Font");
+  if (fontEntry === null) return EMPTY_PDF_RESOURCES.fonts;
+  if (fontEntry.kind === "ref") {
+    const cached = caches.fontDictCache.get(fontEntry.key);
+    if (cached !== undefined) return cached;
+    const fontDictText = objects.get(fontEntry.key)?.dictText ?? null;
+    if (fontDictText === null) {
+      caches.fontDictCache.set(fontEntry.key, EMPTY_PDF_RESOURCES.fonts);
+      return EMPTY_PDF_RESOURCES.fonts;
+    }
+    const parsed = parseFontMapFromFontDict(fontDictText, objects, caches);
+    if (parsed === null) return null;
+    caches.fontDictCache.set(fontEntry.key, parsed);
+    return parsed;
+  }
+  return parseFontMapFromFontDict(fontEntry.text, objects, caches);
+}
+
+function resolveXObjectMapEntry(
+  resDictText: string,
+  objects: ReadonlyMap<string, PdfIndirectObject>,
+  caches: PdfResourceCaches,
+): ReadonlyMap<string, string> | null {
+  const xObjEntry = findDictEntryValue(resDictText, "XObject");
+  if (xObjEntry === null) return EMPTY_PDF_RESOURCES.xObjects;
+  if (xObjEntry.kind === "ref") {
+    const cached = caches.xObjectDictCache.get(xObjEntry.key);
+    if (cached !== undefined) return cached;
+    const xObjDictText = objects.get(xObjEntry.key)?.dictText ?? null;
+    if (xObjDictText === null) {
+      caches.xObjectDictCache.set(xObjEntry.key, EMPTY_PDF_RESOURCES.xObjects);
+      return EMPTY_PDF_RESOURCES.xObjects;
+    }
+    const parsed = parseXObjectMapFromDict(xObjDictText, caches);
+    if (parsed === null) return null;
+    caches.xObjectDictCache.set(xObjEntry.key, parsed);
+    return parsed;
+  }
+  return parseXObjectMapFromDict(xObjEntry.text, caches);
+}
+
 function resolveDirectResources(
   ownerDict: string,
   objects: ReadonlyMap<string, PdfIndirectObject>,
-  cmapCache: Map<string, PdfToUnicodeCMap | null>,
-): PdfResolvedResources {
+  caches: PdfResourceCaches,
+): PdfResolvedResources | null {
   const resEntry = findDictEntryValue(ownerDict, "Resources");
-  let resDictText: string | null = null;
-  if (resEntry?.kind === "dict") {
-    resDictText = resEntry.text;
-  } else if (resEntry?.kind === "ref") {
-    resDictText = objects.get(resEntry.key)?.dictText ?? null;
-  }
-  if (resDictText === null) {
-    return { fonts: new Map(), xObjects: new Map() };
-  }
-
-  let fonts = new Map<string, PdfFontDecoder>();
-  const fontEntry = findDictEntryValue(resDictText, "Font");
-  let fontDictText: string | null = null;
-  if (fontEntry?.kind === "dict") {
-    fontDictText = fontEntry.text;
-  } else if (fontEntry?.kind === "ref") {
-    fontDictText = objects.get(fontEntry.key)?.dictText ?? null;
-  }
-  if (fontDictText !== null) {
-    fonts = parseFontMapFromFontDict(fontDictText, objects, cmapCache);
+  if (resEntry === null) return EMPTY_PDF_RESOURCES;
+  if (resEntry.kind === "ref") {
+    const cached = caches.resourcesCache.get(resEntry.key);
+    if (cached !== undefined) return cached;
+    const resDictText = objects.get(resEntry.key)?.dictText ?? null;
+    if (resDictText === null) {
+      caches.resourcesCache.set(resEntry.key, EMPTY_PDF_RESOURCES);
+      return EMPTY_PDF_RESOURCES;
+    }
+    const fonts = resolveFontMapEntry(resDictText, objects, caches);
+    if (fonts === null) return null;
+    const xObjects = resolveXObjectMapEntry(resDictText, objects, caches);
+    if (xObjects === null) return null;
+    const resolved: PdfResolvedResources = { fonts, xObjects };
+    caches.resourcesCache.set(resEntry.key, resolved);
+    return resolved;
   }
 
-  let xObjects = new Map<string, string>();
-  const xObjEntry = findDictEntryValue(resDictText, "XObject");
-  let xObjDictText: string | null = null;
-  if (xObjEntry?.kind === "dict") {
-    xObjDictText = xObjEntry.text;
-  } else if (xObjEntry?.kind === "ref") {
-    xObjDictText = objects.get(xObjEntry.key)?.dictText ?? null;
-  }
-  if (xObjDictText !== null) {
-    xObjects = parseXObjectMapFromDict(xObjDictText);
-  }
-
+  const fonts = resolveFontMapEntry(resEntry.text, objects, caches);
+  if (fonts === null) return null;
+  const xObjects = resolveXObjectMapEntry(resEntry.text, objects, caches);
+  if (xObjects === null) return null;
   return { fonts, xObjects };
 }
 
@@ -1281,7 +1322,7 @@ function collectOrderedPdfPages(
   latin: string,
   objects: ReadonlyMap<string, PdfIndirectObject>,
   orderedObjects: readonly PdfIndirectObject[],
-  cmapCache: Map<string, PdfToUnicodeCMap | null>,
+  caches: PdfResourceCaches,
 ):
   | { readonly ok: true; readonly pages: readonly OrderedPdfPage[] }
   | FailedAttachmentExtraction {
@@ -1343,14 +1384,14 @@ function collectOrderedPdfPages(
   const stack: {
     readonly key: string;
     readonly depth: number;
-    readonly inheritedFonts: ReadonlyMap<string, PdfFontDecoder>;
-    readonly inheritedXObjects: ReadonlyMap<string, string>;
+    readonly inheritedFonts: PdfScopedMap<PdfFontDecoder>;
+    readonly inheritedXObjects: PdfScopedMap<string>;
   }[] = [
     {
       key: pagesRootKey,
       depth: 0,
-      inheritedFonts: new Map(),
-      inheritedXObjects: new Map(),
+      inheritedFonts: [],
+      inheritedXObjects: [],
     },
   ];
 
@@ -1370,15 +1411,19 @@ function collectOrderedPdfPages(
     const node = objects.get(frame.key);
     if (node === undefined) continue;
 
-    const ownRes = resolveDirectResources(node.dictText, objects, cmapCache);
-    const mergedFonts =
-      ownRes.fonts.size > 0
-        ? new Map([...frame.inheritedFonts, ...ownRes.fonts])
-        : frame.inheritedFonts;
-    const mergedXObjects =
-      ownRes.xObjects.size > 0
-        ? new Map([...frame.inheritedXObjects, ...ownRes.xObjects])
-        : frame.inheritedXObjects;
+    const ownRes = resolveDirectResources(node.dictText, objects, caches);
+    if (ownRes === null) {
+      return {
+        ok: false,
+        code: "bomb_detected",
+        message: "PDF resource dictionaries exceed maximum entry limit",
+      };
+    }
+    const mergedFonts = extendScopedMap(frame.inheritedFonts, ownRes.fonts);
+    const mergedXObjects = extendScopedMap(
+      frame.inheritedXObjects,
+      ownRes.xObjects,
+    );
 
     const isPagesNode =
       /\/Type\s*\/Pages(?![a-zA-Z0-9_])/.test(node.dictText) ||
@@ -1411,8 +1456,8 @@ function collectOrderedPdfPages(
       }
       pages.push({
         contentKeys: collectEntryRefs(node.dictText, "Contents", objects),
-        fontMap: mergedFonts,
-        xObjectMap: mergedXObjects,
+        fontLayers: mergedFonts,
+        xObjectLayers: mergedXObjects,
       });
     }
   }
@@ -1570,63 +1615,20 @@ function extractPdfAttachment(
     objMatch = objHeaderRe.exec(latin);
   }
 
-  const cmapCache = new Map<string, PdfToUnicodeCMap | null>();
-  const streamFontMaps = new Map<string, Map<string, PdfFontDecoder>>();
-  const fallbackFontMap = new Map<string, PdfFontDecoder>();
-
-  for (const obj of orderedObjects) {
-    if (
-      /\/Type\s*\/Page(?![a-zA-Z0-9_])/.test(obj.dictText) ||
-      /\/Subtype\s*\/Form(?![a-zA-Z0-9_])/.test(obj.dictText)
-    ) {
-      const resolvedFonts = resolveResourcesFontMap(
-        obj.dictText,
-        objects,
-        cmapCache,
-      );
-      for (const [name, decoder] of resolvedFonts.entries()) {
-        if (!fallbackFontMap.has(name)) {
-          fallbackFontMap.set(name, decoder);
-        }
-      }
-      if (/\/Subtype\s*\/Form(?![a-zA-Z0-9_])/.test(obj.dictText)) {
-        streamFontMaps.set(obj.key, resolvedFonts);
-      }
-      for (const contentKey of collectEntryRefs(
-        obj.dictText,
-        "Contents",
-        objects,
-      )) {
-        streamFontMaps.set(contentKey, resolvedFonts);
-      }
-    } else if (/\/Font(?![a-zA-Z0-9_.-])/.test(obj.dictText)) {
-      const fontEntry = findDictEntryValue(obj.dictText, "Font");
-      let fontDictText: string | null = null;
-      if (fontEntry?.kind === "dict") {
-        fontDictText = fontEntry.text;
-      } else if (fontEntry?.kind === "ref") {
-        fontDictText = objects.get(fontEntry.key)?.dictText ?? null;
-      }
-      if (fontDictText !== null) {
-        const resolved = parseFontMapFromFontDict(
-          fontDictText,
-          objects,
-          cmapCache,
-        );
-        for (const [name, decoder] of resolved.entries()) {
-          if (!fallbackFontMap.has(name)) {
-            fallbackFontMap.set(name, decoder);
-          }
-        }
-      }
-    }
-  }
+  const resourceCaches: PdfResourceCaches = {
+    cmapCache: new Map(),
+    fontDecoderCache: new Map(),
+    fontDictCache: new Map(),
+    xObjectDictCache: new Map(),
+    resourcesCache: new Map(),
+    entriesRemaining: MAX_PDF_RESOURCE_ENTRIES,
+  };
 
   const orderedPagesResult = collectOrderedPdfPages(
     latin,
     objects,
     orderedObjects,
-    cmapCache,
+    resourceCaches,
   );
   if (!orderedPagesResult.ok) {
     return orderedPagesResult;
@@ -1641,7 +1643,7 @@ function extractPdfAttachment(
   };
   const formExpansionState: PdfFormExpansionState = {
     objects,
-    cmapCache,
+    resourceCaches,
     streamBudget,
     invocationsRemaining: MAX_PDF_FORM_INVOCATIONS,
   };
@@ -1650,17 +1652,17 @@ function extractPdfAttachment(
 
   const appendExtractedSection = (
     streamStr: string,
-    fontMap: ReadonlyMap<string, PdfFontDecoder>,
-    xObjectMap?: ReadonlyMap<string, string>,
+    fontLayers: PdfScopedMap<PdfFontDecoder>,
+    xObjectLayers?: PdfScopedMap<string>,
   ): FailedAttachmentExtraction | null => {
     const extracted = extractTextFromPdfContentStream(
       streamStr,
-      fontMap,
+      fontLayers,
       decodedBudget,
-      xObjectMap !== undefined
+      xObjectLayers !== undefined
         ? {
             state: formExpansionState,
-            xObjectMap,
+            xObjectLayers,
             activeForms: new Set(),
             depth: 0,
           }
@@ -1715,19 +1717,81 @@ function extractPdfAttachment(
       if (!combined.includes("BT") && !/\bDo(?![a-zA-Z0-9_])/.test(combined)) {
         continue;
       }
-      const fontMap = page.fontMap.size > 0 ? page.fontMap : fallbackFontMap;
-      const err = appendExtractedSection(combined, fontMap, page.xObjectMap);
+      const err = appendExtractedSection(
+        combined,
+        page.fontLayers,
+        page.xObjectLayers,
+      );
       if (err !== null) return err;
     }
   } else {
+    const streamFontLayers = new Map<string, PdfScopedMap<PdfFontDecoder>>();
+    const fallbackLayers: ReadonlyMap<string, PdfFontDecoder>[] = [];
+    const seenFallbackMaps = new Set<ReadonlyMap<string, PdfFontDecoder>>();
+
+    const addFallbackMap = (map: ReadonlyMap<string, PdfFontDecoder>) => {
+      if (map.size > 0 && !seenFallbackMaps.has(map)) {
+        seenFallbackMaps.add(map);
+        fallbackLayers.push(map);
+      }
+    };
+
+    for (const obj of orderedObjects) {
+      if (
+        /\/Type\s*\/Page(?![a-zA-Z0-9_])/.test(obj.dictText) ||
+        /\/Subtype\s*\/Form(?![a-zA-Z0-9_])/.test(obj.dictText)
+      ) {
+        const ownRes = resolveDirectResources(
+          obj.dictText,
+          objects,
+          resourceCaches,
+        );
+        if (ownRes === null) {
+          return {
+            ok: false,
+            code: "bomb_detected",
+            message: "PDF resource dictionaries exceed maximum entry limit",
+          };
+        }
+        addFallbackMap(ownRes.fonts);
+        if (ownRes.fonts.size > 0) {
+          const layers: PdfScopedMap<PdfFontDecoder> = [ownRes.fonts];
+          if (/\/Subtype\s*\/Form(?![a-zA-Z0-9_])/.test(obj.dictText)) {
+            streamFontLayers.set(obj.key, layers);
+          }
+          for (const contentKey of collectEntryRefs(
+            obj.dictText,
+            "Contents",
+            objects,
+          )) {
+            streamFontLayers.set(contentKey, layers);
+          }
+        }
+      } else if (/\/Font(?![a-zA-Z0-9_.-])/.test(obj.dictText)) {
+        const resolved = resolveFontMapEntry(
+          obj.dictText,
+          objects,
+          resourceCaches,
+        );
+        if (resolved === null) {
+          return {
+            ok: false,
+            code: "bomb_detected",
+            message: "PDF resource dictionaries exceed maximum entry limit",
+          };
+        }
+        addFallbackMap(resolved);
+      }
+    }
+
     for (const obj of orderedObjects) {
       if (obj.streamBytes === null) continue;
       if (/\/Subtype\s*\/Image(?![a-zA-Z0-9_])/.test(obj.dictText)) continue;
       const streamStr = obj.streamBytes.toString("latin1");
       if (streamStr.includes("begincmap") || !streamStr.includes("BT"))
         continue;
-      const fontMap = streamFontMaps.get(obj.key) ?? fallbackFontMap;
-      const err = appendExtractedSection(streamStr, fontMap);
+      const fontLayers = streamFontLayers.get(obj.key) ?? fallbackLayers;
+      const err = appendExtractedSection(streamStr, fontLayers);
       if (err !== null) return err;
     }
   }
