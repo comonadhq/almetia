@@ -870,10 +870,9 @@ export function createInboundWebhookApp(
 
       if (shouldFetchAttachments) {
         const apiKey =
-          options.resendApiKey ??
-          (options.fetchReceivedEmail !== undefined
+          options.fetchReceivedEmail !== undefined
             ? undefined
-            : process.env.RESEND_API_KEY);
+            : (options.resendApiKey ?? process.env.RESEND_API_KEY);
         const attachmentsFetcher =
           options.fetchEmailAttachments ??
           (apiKey && apiKey.trim().length > 0

@@ -2503,6 +2503,7 @@ describe("apps/tasks capture replay, URL status sync, and 30-day purge", () => {
       },
       {
         spaceDb,
+        resendApiKey: "re_test_b24_unused",
         fetchReceivedEmail: async (emailId) => ({
           id: emailId,
           from: "editor@example.com",

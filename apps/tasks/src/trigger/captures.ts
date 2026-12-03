@@ -2085,10 +2085,9 @@ export async function executeCaptureReplay(
 
         if (shouldFetchAttachments) {
           const attachmentsApiKey =
-            deps.resendApiKey ??
-            (deps.fetchReceivedEmail !== undefined
+            deps.fetchReceivedEmail !== undefined
               ? undefined
-              : process.env.RESEND_API_KEY);
+              : (deps.resendApiKey ?? process.env.RESEND_API_KEY);
           const attachmentsFetcher =
             deps.fetchEmailAttachments ??
             (attachmentsApiKey !== undefined &&
