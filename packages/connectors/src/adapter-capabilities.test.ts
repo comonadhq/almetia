@@ -809,4 +809,21 @@ By Ada Lovelace
       "Hello world again done.",
     );
   });
+
+  test("preserves HTML line breaks inside Play Books paragraphs and blockquotes", () => {
+    const html = `<!doctype html><html><body>
+      <h1>Notes from "HTML Breaks Book"</h1>
+      <p>Ada Lovelace</p>
+      <table><tr><td><p>Hello<br>world</p></td><td>7</td></tr></table>
+      <blockquote>First line<br/>second line</blockquote>
+    </body></html>`;
+    const batch = parseGooglePlayBooksExport({
+      format: "html",
+      contentText: html,
+    });
+    expect(batch.documents[0]?.highlights.map((h) => h.text)).toEqual([
+      "Hello world",
+      "First line second line",
+    ]);
+  });
 });

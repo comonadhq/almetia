@@ -192,6 +192,41 @@ function extractEntryFromCellLines(
   };
 }
 
+interface HtmlNodeLike {
+  readonly nodeType: number;
+  readonly nodeName?: string;
+  readonly nodeValue?: string | null;
+  readonly childNodes?: Iterable<HtmlNodeLike>;
+}
+
+function extractHtmlTextWithBreaks(root: HtmlNodeLike): string {
+  const parts: string[] = [];
+  const stack: HtmlNodeLike[] = [root];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (node === undefined) continue;
+    if (node.nodeType === 3) {
+      if (node.nodeValue) parts.push(node.nodeValue);
+      continue;
+    }
+    if (node.nodeType === 1 && node.nodeName?.toLowerCase() === "br") {
+      parts.push(" ");
+      continue;
+    }
+    if (node.childNodes !== undefined) {
+      const children: HtmlNodeLike[] = [];
+      for (const child of node.childNodes) {
+        children.push(child);
+      }
+      for (let i = children.length - 1; i >= 0; i -= 1) {
+        const child = children[i];
+        if (child !== undefined) stack.push(child);
+      }
+    }
+  }
+  return parts.join("").replace(/\s+/g, " ").trim();
+}
+
 export function parseGooglePlayBooksHtml(
   html: string,
   filename?: string,
@@ -238,13 +273,13 @@ export function parseGooglePlayBooksHtml(
           if (mainCell === undefined) continue;
           const paragraphs: string[] = [];
           for (const p of mainCell.querySelectorAll("p")) {
-            const pText = (p.textContent ?? "").trim();
+            const pText = extractHtmlTextWithBreaks(p);
             if (pText.length > 0) paragraphs.push(pText);
           }
           const lines =
             paragraphs.length > 0
               ? paragraphs
-              : [(mainCell.textContent ?? "").trim()].filter(
+              : [extractHtmlTextWithBreaks(mainCell)].filter(
                   (t) => t.length > 0,
                 );
           const pageCell = cells[1]?.textContent ?? null;
@@ -258,7 +293,7 @@ export function parseGooglePlayBooksHtml(
         continue;
       }
       if (tag === "blockquote") {
-        const text = (child.textContent ?? "").replace(/\s+/g, " ").trim();
+        const text = extractHtmlTextWithBreaks(child);
         if (text.length > 0) {
           entries.push({
             text,
