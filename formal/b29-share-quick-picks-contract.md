@@ -1,0 +1,5 @@
+# B29/S1 Share Extension Quick Picks and Passage Project Routing Contract
+
+- [criterion:B29-SYNC-1] `highlight.standalone.create` requires `highlights:write` plus `projects:write` when `projectId` is present, prevents orphan Highlights on missing Projects, attaches active Projects on fresh and deduplicated writes, leaves `target_conflict` clean, and resolves deleted Projects when `fallbackToInbox` is true.
+- [criterion:B29-QUEUE-1] `recent-projects.json` holds at most 4 unique Space-scoped MRU Project IDs, prunes inactive Projects on `syncProjectsSnapshot`, deletes on `clearProjectsSnapshot`/`wipeQueue()`/`syncProjectsSnapshot(spaceId: null)`, ignores corrupt or foreign Spaces, and forwards `projectId` plus `fallbackToInbox: true` on `passage` drain.
+- [criterion:B29-SWIFT-1] `ShareExtensionView.swift` and `AlmetiaAppGroupModule.swift` render `Recent` chips and the Project picker for `.url` and `.passage`, preserve the 4-argument initializer, write `PendingPassageCaptureRecord.projectId` and non-fatal `recent-projects.json`, delete `recent-projects.json` on wipe, keep zero host launch, and contain zero `INSendMessageIntent` references.
