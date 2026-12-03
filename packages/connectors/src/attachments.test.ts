@@ -447,4 +447,46 @@ describe("B24 +alias parsing, RFC 5322 allowlist, and bounded attachment extract
       expect(unmappedRes.code).toBe("unsupported_encoding");
     }
   });
+
+  test("aborts PDF CMap expansion bombs before exceeding the decoded output budget", () => {
+    const longTargetHex = "0041".repeat(2048);
+    const cmapStream = [
+      "/CIDInit /ProcSet findresource begin",
+      "12 dict begin",
+      "begincmap",
+      "1 begincodespacerange",
+      "<0000> <FFFF>",
+      "endcodespacerange",
+      "1 beginbfchar",
+      `<0001> <${longTargetHex}>`,
+      "endbfchar",
+      "endcmap",
+      "end",
+      "end",
+    ].join("\n");
+    const contentStream = `BT /F1 12 Tf <${"0001".repeat(11_000)}> Tj ET`;
+    const cmapBombPdf = Buffer.from(
+      [
+        "%PDF-1.4",
+        "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj",
+        "2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj",
+        "3 0 obj << /Type /Page /Parent 2 0 R /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >> endobj",
+        `4 0 obj << /Length ${String(contentStream.length)} >> stream\n${contentStream}\nendstream endobj`,
+        "5 0 obj << /Type /Font /Subtype /Type0 /BaseFont /BombCID /Encoding /Identity-H /ToUnicode 6 0 R >> endobj",
+        `6 0 obj << /Length ${String(cmapStream.length)} >> stream\n${cmapStream}\nendstream endobj`,
+        "%%EOF",
+      ].join("\n"),
+      "latin1",
+    );
+
+    const res = extractEmailAttachment({
+      filename: "cmap-bomb.pdf",
+      contentType: "application/pdf",
+      bytes: cmapBombPdf,
+    });
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.code).toBe("bomb_detected");
+    }
+  });
 });
