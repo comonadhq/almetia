@@ -350,8 +350,6 @@
       "apps/app/src/test/routing-suggestions.test.tsx",
       "tooling/ui-controls.test.ts",
       "tooling/e2e/pilot-m8/index.test.ts"
-    ],
-    "docs/plans/almetia-pilot/**": ["tooling/m8-plan.test.ts"],
-    "docs/adr/**": ["tooling/m8-plan.test.ts"]
+    ]
   }
 }

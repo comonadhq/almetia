@@ -24,6 +24,8 @@ import {
   TELEGRAM_MAX_MESSAGE_LENGTH,
 } from "@almetia/domain-recall";
 import { createInMemoryJobTransport } from "@almetia/jobs";
+import { readVerifiedMobileReviewSession } from "@almetia/mobile/review";
+import { resetMobileSpaceVerificationState } from "@almetia/mobile/space-view";
 import {
   DEFAULT_DIGEST_SETTINGS,
   DigestPreviewResultSchema,
@@ -34,7 +36,6 @@ import { and, eq } from "drizzle-orm";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { z } from "zod";
 import { createApiApp } from "../../../apps/api/src/app";
-import { readVerifiedMobileReviewSession } from "../../../apps/mobile/src/lib/mobile-review";
 import {
   executeDailyDigest,
   executeScheduledDigests,
@@ -69,6 +70,7 @@ describe("M7 B27 Study Digests, Exposure Isolation, and Milestone Exit E2E", () 
   }
 
   beforeAll(async () => {
+    resetMobileSpaceVerificationState();
     spaceDb = bootSpaceDb({ connectionString: DB_URL, max: 6 });
     const kp = await generateKeyPair("ES256");
     privateKey = kp.privateKey;
@@ -131,6 +133,7 @@ describe("M7 B27 Study Digests, Exposure Isolation, and Milestone Exit E2E", () 
   });
 
   afterAll(async () => {
+    resetMobileSpaceVerificationState();
     for (const userId of [USER_MAIN, USER_LAPSED, USER_NULL_EMAIL]) {
       await spaceDb.client`delete from auth.users where id = ${userId}::uuid`;
     }

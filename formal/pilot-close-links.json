@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "specs": ["formal/pilot-close-contract.md"],
+  "tests": ["tooling/pilot-close.test.ts"],
+  "links": [
+    {
+      "criterion": "PILOT-CLOSE-1",
+      "controls": ["pilot-plan-closed"]
+    }
+  ]
+}
