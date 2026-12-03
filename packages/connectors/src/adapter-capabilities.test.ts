@@ -719,4 +719,39 @@ By 夏目漱石
       "Use &lt; and &#65; for literal entities, and <tag> & A for decoded text.",
     );
   });
+
+  test("parses DOCX XML with 20,000 self-closing paragraphs in linear time without swallowing following highlights", () => {
+    const emptySelfClosing = '<w:p w:rsidR="0001"/>'.repeat(20_000);
+    const xml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:pPr><w:pStyle w:val="Title"/></w:pPr><w:r><w:t>Notes from "Sparse Export"</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Linear Author</w:t></w:r></w:p>
+    ${emptySelfClosing}
+    <w:tbl><w:tr>
+      <w:tc><w:p/><w:p><w:r><w:t>Surviving highlight after self-closing paragraphs.</w:t></w:r></w:p></w:tc>
+      <w:tc><w:p><w:r><w:t>42</w:t></w:r></w:p></w:tc>
+    </w:tr></w:tbl>
+    ${'<w:p w:rsidR="0002"/>'.repeat(20_000)}
+  </w:body>
+</w:document>`;
+    const docxBase64 = buildStoredZip([
+      {
+        name: "word/document.xml",
+        data: Buffer.from(xml, "utf8"),
+        compress: true,
+      },
+    ]).toString("base64");
+    const started = performance.now();
+    const batch = parseGooglePlayBooksExport({
+      format: "docx",
+      contentBase64: docxBase64,
+    });
+    const elapsedMs = performance.now() - started;
+    expect(batch.documents).toHaveLength(1);
+    expect(batch.documents[0]?.highlights[0]?.text).toBe(
+      "Surviving highlight after self-closing paragraphs.",
+    );
+    expect(elapsedMs).toBeLessThan(500);
+  });
 });

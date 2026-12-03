@@ -407,34 +407,21 @@ export function decodeStrictBase64(raw: string): Buffer {
   return buf;
 }
 
-function validateOoxmlSafety(xml: string): void {
-  if (/<!DOCTYPE\b/i.test(xml) || /<!ENTITY\b/i.test(xml)) {
-    throw new Error("Unsupported DOCTYPE or ENTITY declaration in DOCX XML");
-  }
-  let elementCount = 0;
-  let depth = 0;
-  const tagRe = /<\/?([A-Za-z_][\w:.-]*)(?:\s[^>]*)?>/g;
-  let match = tagRe.exec(xml);
-  while (match !== null) {
-    const full = match[0];
-    const isClosing = full.startsWith("</");
-    const selfClosing = !isClosing && full.endsWith("/>");
-    if (isClosing) {
-      depth = Math.max(0, depth - 1);
-    } else {
-      elementCount += 1;
-      if (elementCount > MAX_OOXML_ELEMENTS) {
-        throw new Error("DOCX XML exceeds maximum element limit");
-      }
-      if (!selfClosing) {
-        depth += 1;
-        if (depth > MAX_OOXML_DEPTH) {
-          throw new Error("DOCX XML exceeds maximum nesting depth");
-        }
-      }
+function findXmlTagEnd(xml: string, startIndex: number): number {
+  let quote = 0;
+  for (let i = startIndex; i < xml.length; i += 1) {
+    const ch = xml.charCodeAt(i);
+    if (quote !== 0) {
+      if (ch === quote) quote = 0;
+      continue;
     }
-    match = tagRe.exec(xml);
+    if (ch === 34 || ch === 39) {
+      quote = ch;
+    } else if (ch === 62) {
+      return i;
+    }
   }
+  return -1;
 }
 
 const XML_NAMED_ENTITIES: Readonly<Record<string, string>> = {
@@ -466,22 +453,193 @@ function decodeXmlEntities(raw: string): string {
   );
 }
 
-function extractParagraphText(paragraphXml: string): string {
-  const parts: string[] = [];
-  const textRe = /<w:t(?:\s[^>]*)?>([\s\S]*?)<\/w:t>/g;
-  let match = textRe.exec(paragraphXml);
-  while (match !== null) {
-    if (match[1] !== undefined) {
-      parts.push(decodeXmlEntities(match[1]));
-    }
-    match = textRe.exec(paragraphXml);
+function parseOoxmlDocument(
+  xml: string,
+  filename?: string,
+): CanonicalImportBatch {
+  if (/<!DOCTYPE\b/i.test(xml) || /<!ENTITY\b/i.test(xml)) {
+    throw new Error("Unsupported DOCTYPE or ENTITY declaration in DOCX XML");
   }
-  return parts.join("").replace(/\s+/g, " ").trim();
-}
 
-function extractParagraphStyle(paragraphXml: string): string | null {
-  const styleMatch = /<w:pStyle\b[^>]*\bw:val="([^"]+)"/.exec(paragraphXml);
-  return styleMatch?.[1] ?? null;
+  let title = titleFromFilename(filename);
+  let titleCaptured = false;
+  let author: string | null = null;
+  let currentChapter: string | null = null;
+  const entries: ExtractedHighlightEntry[] = [];
+
+  let elementCount = 0;
+  let depth = 0;
+  let bodyDepth = 0;
+  let tableDepth = 0;
+  let rowDepth = 0;
+  let cellDepth = 0;
+  let paragraphDepth = 0;
+  let textDepth = 0;
+  const hasExplicitBody =
+    xml.includes("<w:body>") || /<w:body\s[^>]*[^/]>/.test(xml);
+
+  let currentRowCells: string[][] = [];
+  let currentCellLines: string[] = [];
+  let currentParagraphParts: string[] = [];
+  let currentParagraphStyle = "";
+
+  const len = xml.length;
+  let pos = 0;
+  while (pos < len) {
+    const lt = xml.indexOf("<", pos);
+    if (lt === -1) break;
+    if (textDepth > 0 && lt > pos && (!hasExplicitBody || bodyDepth > 0)) {
+      currentParagraphParts.push(decodeXmlEntities(xml.slice(pos, lt)));
+    }
+    if (xml.startsWith("<!--", lt)) {
+      const commentEnd = xml.indexOf("-->", lt + 4);
+      pos = commentEnd === -1 ? len : commentEnd + 3;
+      continue;
+    }
+    if (xml.startsWith("<![CDATA[", lt)) {
+      const cdataEnd = xml.indexOf("]]>", lt + 9);
+      const end = cdataEnd === -1 ? len : cdataEnd;
+      if (textDepth > 0 && (!hasExplicitBody || bodyDepth > 0)) {
+        currentParagraphParts.push(xml.slice(lt + 9, end));
+      }
+      pos = cdataEnd === -1 ? len : cdataEnd + 3;
+      continue;
+    }
+    if (xml.startsWith("<?", lt)) {
+      const piEnd = xml.indexOf("?>", lt + 2);
+      pos = piEnd === -1 ? len : piEnd + 2;
+      continue;
+    }
+    const gt = findXmlTagEnd(xml, lt + 1);
+    if (gt === -1) break;
+    pos = gt + 1;
+
+    const tagBody = xml.slice(lt + 1, gt).trim();
+    if (tagBody.length === 0 || tagBody.startsWith("!")) continue;
+    const isClosing = tagBody.startsWith("/");
+    const selfClosing = !isClosing && tagBody.endsWith("/");
+    const nameStart = isClosing ? 1 : 0;
+    let nameEnd = nameStart;
+    while (nameEnd < tagBody.length) {
+      const ch = tagBody.charCodeAt(nameEnd);
+      if (ch === 32 || ch === 9 || ch === 10 || ch === 13 || ch === 47) break;
+      nameEnd += 1;
+    }
+    const tagName = tagBody.slice(nameStart, nameEnd);
+    if (!/^[A-Za-z_][\w:.-]*$/.test(tagName)) continue;
+
+    if (isClosing) {
+      depth = Math.max(0, depth - 1);
+      if (tagName === "w:body") {
+        bodyDepth = Math.max(0, bodyDepth - 1);
+      } else if (tagName === "w:t") {
+        textDepth = Math.max(0, textDepth - 1);
+      } else if (tagName === "w:p") {
+        if (paragraphDepth === 1 && (!hasExplicitBody || bodyDepth > 0)) {
+          const text = currentParagraphParts
+            .join("")
+            .replace(/\s+/g, " ")
+            .trim();
+          if (text.length > 0) {
+            if (tableDepth > 0 && cellDepth > 0) {
+              currentCellLines.push(text);
+            } else if (tableDepth === 0) {
+              const style = currentParagraphStyle.toLowerCase();
+              if (
+                !titleCaptured &&
+                (style === "title" ||
+                  style === "heading1" ||
+                  /^notes\s+from\s+/i.test(text))
+              ) {
+                title = cleanBookTitle(text);
+                titleCaptured = true;
+              } else if (style.startsWith("heading")) {
+                currentChapter = text;
+              } else if (
+                author === null &&
+                entries.length === 0 &&
+                currentChapter === null &&
+                text.length <= 160
+              ) {
+                author = text.replace(/^by\s+/i, "").trim();
+              }
+            }
+          }
+          currentParagraphParts = [];
+          currentParagraphStyle = "";
+        }
+        paragraphDepth = Math.max(0, paragraphDepth - 1);
+      } else if (tagName === "w:tc") {
+        if (cellDepth === 1 && rowDepth === 1) {
+          currentRowCells.push(currentCellLines);
+          currentCellLines = [];
+        }
+        cellDepth = Math.max(0, cellDepth - 1);
+      } else if (tagName === "w:tr") {
+        if (rowDepth === 1 && tableDepth === 1) {
+          const mainLines = currentRowCells[0];
+          if (mainLines !== undefined && mainLines.length > 0) {
+            const pageCell = currentRowCells[1]?.join(" ") ?? null;
+            const entry = extractEntryFromCellLines(
+              mainLines,
+              pageCell,
+              currentChapter,
+            );
+            if (entry !== null) entries.push(entry);
+          }
+          currentRowCells = [];
+        }
+        rowDepth = Math.max(0, rowDepth - 1);
+      } else if (tagName === "w:tbl") {
+        tableDepth = Math.max(0, tableDepth - 1);
+      }
+      continue;
+    }
+
+    elementCount += 1;
+    if (elementCount > MAX_OOXML_ELEMENTS) {
+      throw new Error("DOCX XML exceeds maximum element limit");
+    }
+    if (!selfClosing) {
+      depth += 1;
+      if (depth > MAX_OOXML_DEPTH) {
+        throw new Error("DOCX XML exceeds maximum nesting depth");
+      }
+    }
+
+    if (tagName === "w:pStyle" && paragraphDepth === 1) {
+      const styleMatch = /\bw:val=(?:"([^"]+)"|'([^']+)')/.exec(tagBody);
+      const val = styleMatch?.[1] ?? styleMatch?.[2];
+      if (val !== undefined) {
+        currentParagraphStyle = decodeXmlEntities(val);
+      }
+      continue;
+    }
+
+    if (selfClosing) continue;
+
+    if (tagName === "w:body") {
+      bodyDepth += 1;
+    } else if (tagName === "w:tbl" && (!hasExplicitBody || bodyDepth > 0)) {
+      tableDepth += 1;
+    } else if (tagName === "w:tr" && tableDepth === 1) {
+      rowDepth += 1;
+      if (rowDepth === 1) currentRowCells = [];
+    } else if (tagName === "w:tc" && rowDepth === 1) {
+      cellDepth += 1;
+      if (cellDepth === 1) currentCellLines = [];
+    } else if (tagName === "w:p" && (!hasExplicitBody || bodyDepth > 0)) {
+      paragraphDepth += 1;
+      if (paragraphDepth === 1) {
+        currentParagraphParts = [];
+        currentParagraphStyle = "";
+      }
+    } else if (tagName === "w:t" && paragraphDepth === 1) {
+      textDepth += 1;
+    }
+  }
+
+  return buildPlayBooksBatch(title, author, entries);
 }
 
 export function parseGooglePlayBooksDocx(
@@ -509,80 +667,7 @@ export function parseGooglePlayBooksDocx(
     throw new Error(inflated.message.replace(/^EPUB/, "DOCX"));
   }
   const xml = inflated.data.toString("utf8");
-  validateOoxmlSafety(xml);
-
-  const bodyMatch = /<w:body\b[^>]*>([\s\S]*?)<\/w:body>/.exec(xml);
-  const bodyXml = bodyMatch?.[1] ?? xml;
-
-  let title = titleFromFilename(filename);
-  let titleCaptured = false;
-  let author: string | null = null;
-  let currentChapter: string | null = null;
-  const entries: ExtractedHighlightEntry[] = [];
-
-  const blockRe = /<w:tbl\b[\s\S]*?<\/w:tbl>|<w:p\b[\s\S]*?<\/w:p>/g;
-  let blockMatch = blockRe.exec(bodyXml);
-  while (blockMatch !== null) {
-    const block = blockMatch[0];
-    if (block.startsWith("<w:tbl")) {
-      const rowRe = /<w:tr\b[\s\S]*?<\/w:tr>/g;
-      let rowMatch = rowRe.exec(block);
-      while (rowMatch !== null) {
-        const cellTexts: string[][] = [];
-        const cellRe = /<w:tc\b[\s\S]*?<\/w:tc>/g;
-        let cellMatch = cellRe.exec(rowMatch[0]);
-        while (cellMatch !== null) {
-          const pLines: string[] = [];
-          const pRe = /<w:p\b[\s\S]*?<\/w:p>/g;
-          let pMatch = pRe.exec(cellMatch[0]);
-          while (pMatch !== null) {
-            const text = extractParagraphText(pMatch[0]);
-            if (text.length > 0) pLines.push(text);
-            pMatch = pRe.exec(cellMatch[0]);
-          }
-          cellTexts.push(pLines);
-          cellMatch = cellRe.exec(rowMatch[0]);
-        }
-        const mainLines = cellTexts[0];
-        if (mainLines !== undefined && mainLines.length > 0) {
-          const pageCell = cellTexts[1]?.join(" ") ?? null;
-          const entry = extractEntryFromCellLines(
-            mainLines,
-            pageCell,
-            currentChapter,
-          );
-          if (entry !== null) entries.push(entry);
-        }
-        rowMatch = rowRe.exec(block);
-      }
-    } else {
-      const text = extractParagraphText(block);
-      if (text.length > 0) {
-        const style = extractParagraphStyle(block)?.toLowerCase() ?? "";
-        if (
-          !titleCaptured &&
-          (style === "title" ||
-            style === "heading1" ||
-            /^notes\s+from\s+/i.test(text))
-        ) {
-          title = cleanBookTitle(text);
-          titleCaptured = true;
-        } else if (style.startsWith("heading")) {
-          currentChapter = text;
-        } else if (
-          author === null &&
-          entries.length === 0 &&
-          currentChapter === null &&
-          text.length <= 160
-        ) {
-          author = text.replace(/^by\s+/i, "").trim();
-        }
-      }
-    }
-    blockMatch = blockRe.exec(bodyXml);
-  }
-
-  return buildPlayBooksBatch(title, author, entries);
+  return parseOoxmlDocument(xml, filename);
 }
 
 export function parseGooglePlayBooksExport(raw: unknown): CanonicalImportBatch {
