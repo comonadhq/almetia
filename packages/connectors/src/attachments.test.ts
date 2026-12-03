@@ -378,4 +378,73 @@ describe("B24 +alias parsing, RFC 5322 allowlist, and bounded attachment extract
     expect(pdfBombRes.ok).toBe(false);
     if (!pdfBombRes.ok) expect(pdfBombRes.code).toBe("bomb_detected");
   });
+
+  test("decodes CID PDF text via selected font /ToUnicode CMap and rejects unmapped CID glyph streams", () => {
+    const cmapStream = [
+      "/CIDInit /ProcSet findresource begin",
+      "12 dict begin",
+      "begincmap",
+      "1 begincodespacerange",
+      "<0000> <FFFF>",
+      "endcodespacerange",
+      "2 beginbfchar",
+      "<0001> <0048>",
+      "<0002> <0069>",
+      "endbfchar",
+      "2 beginbfrange",
+      "<0010> <0012> <0061>",
+      "<0020> <0021> [<0021> <003F>]",
+      "endbfrange",
+      "endcmap",
+      "end",
+      "end",
+    ].join("\n");
+    const contentStream =
+      "BT /F1 12 Tf <00010002> Tj T* [<001000110012> -200 <00200021>] TJ ET";
+    const mappedCidPdf = Buffer.from(
+      [
+        "%PDF-1.4",
+        "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj",
+        "2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj",
+        "3 0 obj << /Type /Page /Parent 2 0 R /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >> endobj",
+        `4 0 obj << /Length ${String(contentStream.length)} >> stream\n${contentStream}\nendstream endobj`,
+        "5 0 obj << /Type /Font /Subtype /Type0 /BaseFont /CustomCID /Encoding /Identity-H /ToUnicode 6 0 R >> endobj",
+        `6 0 obj << /Length ${String(cmapStream.length)} >> stream\n${cmapStream}\nendstream endobj`,
+        "%%EOF",
+      ].join("\n"),
+      "latin1",
+    );
+
+    const mappedRes = extractEmailAttachment({
+      filename: "cid-mapped.pdf",
+      contentType: "application/pdf",
+      bytes: mappedCidPdf,
+    });
+    expect(mappedRes.ok).toBe(true);
+    if (mappedRes.ok) {
+      expect(mappedRes.markdownBody).toBe("Hi\nabc !?");
+    }
+
+    const unmappedCidPdf = Buffer.from(
+      [
+        "%PDF-1.4",
+        "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj",
+        "2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj",
+        "3 0 obj << /Type /Page /Parent 2 0 R /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >> endobj",
+        `4 0 obj << /Length ${String(contentStream.length)} >> stream\n${contentStream}\nendstream endobj`,
+        "5 0 obj << /Type /Font /Subtype /Type0 /BaseFont /UnmappedCID /Encoding /Identity-H >> endobj",
+        "%%EOF",
+      ].join("\n"),
+      "latin1",
+    );
+    const unmappedRes = extractEmailAttachment({
+      filename: "cid-unmapped.pdf",
+      contentType: "application/pdf",
+      bytes: unmappedCidPdf,
+    });
+    expect(unmappedRes.ok).toBe(false);
+    if (!unmappedRes.ok) {
+      expect(unmappedRes.code).toBe("unsupported_encoding");
+    }
+  });
 });
