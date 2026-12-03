@@ -10,6 +10,7 @@ import {
 } from "./apple-books";
 import type { CanonicalImportBatch } from "./canonical";
 import {
+  decodeStrictBase64,
   MAX_GOOGLE_PLAY_BOOKS_DOCX_RAW_BYTES,
   parseAdapterExport,
   parseGooglePlayBooksExport,
@@ -640,5 +641,16 @@ javascript:alert(1),XSS,,Unread,1700000204,"[]"`,
     expect(() =>
       parseGooglePlayBooksExport({ format: "docx", contentBase64: deepZip }),
     ).toThrow(/nesting depth/i);
+  });
+
+  test("validates multi-megabyte strict base64 payloads without regex backtracking exhaustion", () => {
+    const largeValid = "A".repeat(16_000_000);
+    const decoded = decodeStrictBase64(largeValid);
+    expect(decoded.byteLength).toBe(12_000_000);
+
+    expect(() => decodeStrictBase64("ABC")).toThrow(/base64/i);
+    expect(() => decodeStrictBase64("AB=A")).toThrow(/base64/i);
+    expect(() => decodeStrictBase64("A===")).toThrow(/base64/i);
+    expect(() => decodeStrictBase64("AB$D")).toThrow(/base64/i);
   });
 });

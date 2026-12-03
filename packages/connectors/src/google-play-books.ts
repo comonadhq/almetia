@@ -18,8 +18,27 @@ import { parsePocketExport } from "./pocket";
 export const MAX_GOOGLE_PLAY_BOOKS_DOCX_RAW_BYTES = 15 * 1024 * 1024;
 const MAX_OOXML_ELEMENTS = 100_000;
 const MAX_OOXML_DEPTH = 64;
-const STRICT_BASE64_RE =
-  /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+function isStrictBase64(compact: string): boolean {
+  if (compact.length === 0 || compact.length % 4 !== 0) return false;
+  let bodyEnd = compact.length;
+  if (compact.endsWith("==")) {
+    bodyEnd -= 2;
+  } else if (compact.endsWith("=")) {
+    bodyEnd -= 1;
+  }
+  for (let i = 0; i < bodyEnd; i += 1) {
+    const c = compact.charCodeAt(i);
+    const valid =
+      (c >= 65 && c <= 90) ||
+      (c >= 97 && c <= 122) ||
+      (c >= 48 && c <= 57) ||
+      c === 43 ||
+      c === 47;
+    if (!valid) return false;
+  }
+  return true;
+}
 
 export const GooglePlayBooksFormatSchema = z.enum(["html", "markdown", "docx"]);
 export type GooglePlayBooksFormat = z.infer<typeof GooglePlayBooksFormatSchema>;
@@ -370,7 +389,7 @@ export function decodeStrictBase64(raw: string): Buffer {
   if (compact.length > maxEncodedChars) {
     throw new Error("DOCX payload exceeds 15 MB raw byte limit");
   }
-  if (!STRICT_BASE64_RE.test(compact)) {
+  if (!isStrictBase64(compact)) {
     throw new Error("Invalid base64 encoding for DOCX payload");
   }
   const buf = Buffer.from(compact, "base64");
