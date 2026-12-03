@@ -762,12 +762,13 @@ function extractTextFromPdfContentStream(
   fontMap: ReadonlyMap<string, PdfFontDecoder>,
   budget: PdfDecodedTextBudget,
   formContext?: PdfFormExpansionContext,
+  initialFontDecoder?: PdfFontDecoder,
 ): ExtractPdfStreamResult {
   const lines: string[] = [];
-  const graphicsFontStack: (string | null)[] = [];
+  const graphicsFontStack: (PdfFontDecoder | undefined)[] = [];
   let inText = false;
   let currentLine = "";
-  let activeFontName: string | null = null;
+  let activeFontDecoder: PdfFontDecoder | undefined = initialFontDecoder;
   let mappedCount = 0;
   let unmappedCount = 0;
   let i = 0;
@@ -791,9 +792,7 @@ function extractTextFromPdfContentStream(
   };
 
   const appendDecoded = (bytes: Buffer, isHex: boolean): boolean => {
-    const decoder =
-      activeFontName !== null ? fontMap.get(activeFontName) : undefined;
-    const res = decodePdfStringBytes(bytes, decoder, isHex, budget);
+    const res = decodePdfStringBytes(bytes, activeFontDecoder, isHex, budget);
     if (!res.ok) {
       return false;
     }
@@ -825,7 +824,7 @@ function extractTextFromPdfContentStream(
           sliceFromI,
         );
       if (tfMatch?.[1] !== undefined) {
-        activeFontName = tfMatch[1];
+        activeFontDecoder = fontMap.get(tfMatch[1]);
         i += tfMatch[0].length;
         continue;
       }
@@ -887,6 +886,7 @@ function extractTextFromPdfContentStream(
                     activeForms: nextActive,
                     depth: formContext.depth + 1,
                   },
+                  activeFontDecoder,
                 );
                 if (!nested.ok) {
                   return nested;
@@ -917,7 +917,7 @@ function extractTextFromPdfContentStream(
         isPdfOpBoundary(streamText[i + 1])
       ) {
         if (graphicsFontStack.length < 1_024) {
-          graphicsFontStack.push(activeFontName);
+          graphicsFontStack.push(activeFontDecoder);
         }
         i += 1;
         continue;
@@ -928,7 +928,7 @@ function extractTextFromPdfContentStream(
         isPdfOpBoundary(streamText[i + 1])
       ) {
         if (graphicsFontStack.length > 0) {
-          activeFontName = graphicsFontStack.pop() ?? null;
+          activeFontDecoder = graphicsFontStack.pop();
         }
         i += 1;
         continue;

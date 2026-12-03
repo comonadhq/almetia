@@ -710,4 +710,64 @@ describe("B24 +alias parsing, RFC 5322 allowlist, and bounded attachment extract
       expect(res.markdownBody).toContain("Namespace aware body.");
     }
   });
+
+  test("carries the active PDF font into Form XObjects without leaking inner font changes back", () => {
+    const cmap1 = [
+      "begincmap",
+      "1 begincodespacerange",
+      "<00> <FF>",
+      "endcodespacerange",
+      "1 beginbfchar",
+      "<41> <005A>",
+      "endbfchar",
+      "endcmap",
+    ].join("\n");
+    const cmap2 = [
+      "begincmap",
+      "1 begincodespacerange",
+      "<00> <FF>",
+      "endcodespacerange",
+      "1 beginbfchar",
+      "<41> <0058>",
+      "endbfchar",
+      "endcmap",
+    ].join("\n");
+    const pageStream = [
+      "BT /F1 12 Tf (A) Tj ET",
+      "/InheritForm Do",
+      "/OverrideForm Do",
+      "BT (A) Tj ET",
+    ].join("\n");
+    const inheritFormStream = "BT (A) Tj ET";
+    const overrideFormStream = "BT /F2 12 Tf (A) Tj ET";
+
+    const pdfBytes = Buffer.from(
+      [
+        "%PDF-1.4",
+        "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj",
+        "2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj",
+        "3 0 obj << /Type /Page /Parent 2 0 R /Resources << /Font << /F1 5 0 R /F2 7 0 R >> /XObject << /InheritForm 9 0 R /OverrideForm 10 0 R >> >> /Contents 4 0 R >> endobj",
+        `4 0 obj << /Length ${String(pageStream.length)} >> stream\n${pageStream}\nendstream endobj`,
+        "5 0 obj << /Type /Font /Subtype /Type0 /Encoding /Identity-H /ToUnicode 6 0 R >> endobj",
+        `6 0 obj << /Length ${String(cmap1.length)} >> stream\n${cmap1}\nendstream endobj`,
+        "7 0 obj << /Type /Font /Subtype /Type0 /Encoding /Identity-H /ToUnicode 8 0 R >> endobj",
+        `8 0 obj << /Length ${String(cmap2.length)} >> stream\n${cmap2}\nendstream endobj`,
+        `9 0 obj << /Type /XObject /Subtype /Form /Length ${String(inheritFormStream.length)} >> stream\n${inheritFormStream}\nendstream endobj`,
+        `10 0 obj << /Type /XObject /Subtype /Form /Length ${String(overrideFormStream.length)} >> stream\n${overrideFormStream}\nendstream endobj`,
+        "trailer << /Root 1 0 R >>",
+        "%%EOF",
+      ].join("\n"),
+      "latin1",
+    );
+
+    const res = extractEmailAttachment({
+      filename: "form-inherit-font.pdf",
+      contentType: "application/pdf",
+      bytes: pdfBytes,
+    });
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.markdownBody).toBe("Z\nZ\nX\nZ");
+    }
+  });
 });
