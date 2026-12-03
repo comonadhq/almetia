@@ -7,6 +7,7 @@ import {
   type InboundNewsletterPayload,
   InboundNewsletterPayloadSchema,
   KoboImportPayloadSchema,
+  matchesEmailAllowlist,
   parseAppleBooksAnnotations,
   parseInboundNewsletter,
   parseKindleClippings,
@@ -67,9 +68,11 @@ import {
   HighlightAnchorSchema,
   MAX_OPML_XML_BYTES,
   NoteLinkInputSchema,
+  parseSpaceSettings,
   type PreparedHighlight,
   prepareHighlight,
   slugifyNoteTitle,
+  type SpaceSettings,
   StandaloneHighlightCreateInputSchema,
   TriageStateSchema,
   USER_KNOWLEDGE_RELATIONS,
@@ -134,6 +137,11 @@ export type CaptureReplayResult =
       readonly outcome: "processing";
       readonly captureEventId: string;
       readonly resultDocumentId: string;
+    }
+  | {
+      readonly outcome: "discarded";
+      readonly captureEventId: string;
+      readonly reason: string;
     }
   | {
       readonly outcome: "fenced_out";
@@ -409,11 +417,16 @@ async function lookupSpaceIdentity(
 ): Promise<{
   readonly ownerId: string;
   readonly inboxSlugs: ReadonlySet<string>;
+  readonly settings: SpaceSettings;
 } | null> {
   const rows = await spaceDb.client<
-    { readonly owner_id: string; readonly inbox_slug: string }[]
+    {
+      readonly owner_id: string;
+      readonly inbox_slug: string;
+      readonly settings: unknown;
+    }[]
   >`
-    select owner_id, inbox_slug from public.spaces where id = ${spaceId} limit 1
+    select owner_id, inbox_slug, settings from public.spaces where id = ${spaceId} limit 1
   `;
   const row = rows[0];
   if (row === undefined) return null;
@@ -426,7 +439,11 @@ async function lookupSpaceIdentity(
   for (const item of historicalRows) {
     inboxSlugs.add(item.inbox_slug);
   }
-  return { ownerId: row.owner_id, inboxSlugs };
+  return {
+    ownerId: row.owner_id,
+    inboxSlugs,
+    settings: parseSpaceSettings(row.settings),
+  };
 }
 
 async function finishCaptureComplete(
@@ -484,6 +501,39 @@ async function finishCaptureFailed(
       ${input.errorMessage}::text,
       ${input.resolvedToInbox}::boolean,
       false::boolean
+    )
+  `);
+  return z.array(SqlUpdatedIdSchema).parse(Array.from(raw)).length > 0;
+}
+
+async function finishCaptureDiscarded(
+  tx: AlmetiaDb,
+  input: {
+    readonly spaceId: string;
+    readonly eventId: string;
+    readonly claimToken: string;
+  },
+): Promise<boolean> {
+  const owned = await tx
+    .select({ id: captureEvents.id })
+    .from(captureEvents)
+    .where(
+      and(
+        eq(captureEvents.spaceId, input.spaceId),
+        eq(captureEvents.id, input.eventId),
+        eq(captureEvents.state, "processing"),
+        eq(captureEvents.claimToken, input.claimToken),
+      ),
+    )
+    .limit(1);
+  if (owned.length === 0) {
+    return false;
+  }
+  const raw = await tx.execute(sql`
+    select id::text as id
+    from public.discard_capture_event(
+      ${input.spaceId}::uuid,
+      ${input.eventId}::uuid
     )
   `);
   return z.array(SqlUpdatedIdSchema).parse(Array.from(raw)).length > 0;
@@ -653,7 +703,7 @@ export async function executeCaptureReplay(
   if (spaceIdentity === null) {
     return { outcome: "not_found", captureEventId: payload.captureEventId };
   }
-  const { ownerId, inboxSlugs } = spaceIdentity;
+  const { ownerId, inboxSlugs, settings } = spaceIdentity;
 
   const loaded = await withSpaceTransaction(
     deps.spaceDb,
@@ -1989,13 +2039,45 @@ export async function executeCaptureReplay(
       let newsletter: InboundNewsletterPayload;
       let resolvedAttachments: readonly ResendEmailAttachmentMeta[] = [];
 
+      const discardBlockedEmailSender =
+        async (): Promise<CaptureReplayResult> => {
+          const discarded = await withSpaceTransaction(
+            deps.spaceDb,
+            { userId: ownerId, role: "authenticated" },
+            (tx) =>
+              finishCaptureDiscarded(tx, {
+                spaceId: payload.spaceId,
+                eventId: payload.captureEventId,
+                claimToken: payload.claimToken,
+              }),
+          );
+          return discarded
+            ? {
+                outcome: "discarded",
+                captureEventId: payload.captureEventId,
+                reason: "sender_not_allowed",
+              }
+            : { outcome: "fenced_out", captureEventId: payload.captureEventId };
+        };
+
       if ("newsletter" in parsedEmail) {
+        if (
+          !matchesEmailAllowlist(
+            parsedEmail.newsletter.from,
+            settings.emailAllowlist,
+          )
+        ) {
+          return await discardBlockedEmailSender();
+        }
         newsletter = parsedEmail.newsletter;
         resolvedAttachments =
           parsedEmail.attachments !== undefined
             ? parseResendEmailAttachmentList(parsedEmail.attachments)
             : [];
       } else {
+        if (!matchesEmailAllowlist(parsedEmail.from, settings.emailAllowlist)) {
+          return await discardBlockedEmailSender();
+        }
         const hasInlineBody = Boolean(
           parsedEmail.html?.trim() || parsedEmail.text?.trim(),
         );
@@ -2044,6 +2126,14 @@ export async function executeCaptureReplay(
         let fetchedRecipients: string[] = [];
         if (fetched !== null) {
           fetchedRecipients = assertFetchedBelongsToSpace(fetched);
+          if (
+            !matchesEmailAllowlist(
+              fetched.from ?? parsedEmail.from,
+              settings.emailAllowlist,
+            )
+          ) {
+            return await discardBlockedEmailSender();
+          }
         }
 
         const rawRawAttachments =
@@ -2105,6 +2195,14 @@ export async function executeCaptureReplay(
               }
               const verified = await emailFetcher(parsedEmail.emailId);
               assertFetchedBelongsToSpace(verified);
+              if (
+                !matchesEmailAllowlist(
+                  verified.from ?? parsedEmail.from,
+                  settings.emailAllowlist,
+                )
+              ) {
+                return await discardBlockedEmailSender();
+              }
             }
             try {
               const fetchedList = await attachmentsFetcher(parsedEmail.emailId);

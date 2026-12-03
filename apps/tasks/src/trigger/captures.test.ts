@@ -2585,4 +2585,139 @@ describe("apps/tasks capture replay, URL status sync, and 30-day purge", () => {
       expect(transientReplay.errorCode).toBe("attachment_download_failed");
     }
   });
+
+  test("discards email replays whose sender no longer matches the Space emailAllowlist before fetching body or attachments", async () => {
+    const uniq = `${Date.now()}-${Math.random().toString(16).slice(2, 6)}`;
+    const [spaceRow] = await spaceDb.db
+      .select({ inboxSlug: spaces.inboxSlug, settings: spaces.settings })
+      .from(spaces)
+      .where(eq(spaces.id, spaceId))
+      .limit(1);
+    if (spaceRow === undefined) {
+      throw new Error("Expected Space row for allowlist replay test");
+    }
+
+    const previousSettings = spaceRow.settings;
+    await spaceDb.client`
+      update public.spaces
+         set settings = ${JSON.stringify({ emailAllowlist: ["trusted@allowed.example"] })}::jsonb
+       where id = ${spaceId}::uuid
+    `;
+
+    try {
+      const blockedClaim = randomUUID();
+      const spoofedClaim = randomUUID();
+
+      const seeded = await withSpaceTransaction(
+        spaceDb,
+        { userId: USER_ID, role: "authenticated" },
+        async (tx) => {
+          const blockedPayload = {
+            kind: "email",
+            emailId: `b24-replay-blocked-${uniq}`,
+            from: "removed@former.example",
+            to: [`${spaceRow.inboxSlug}@inbox.almetia.com`],
+            subject: `B24 Replay Blocked ${uniq}`,
+          };
+          const spoofedPayload = {
+            kind: "email",
+            emailId: `b24-replay-spoofed-${uniq}`,
+            from: "trusted@allowed.example",
+            to: [`${spaceRow.inboxSlug}@inbox.almetia.com`],
+            subject: `B24 Replay Spoofed ${uniq}`,
+          };
+          const r1 = await tx.execute(sql`
+            insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+            values (${spaceId}::uuid, 'email', ${`b24-replay-blocked-${uniq}`}, 'db24blk', ${JSON.stringify(blockedPayload)}::jsonb)
+            returning id::text as id
+          `);
+          const r2 = await tx.execute(sql`
+            insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+            values (${spaceId}::uuid, 'email', ${`b24-replay-spoofed-${uniq}`}, 'db24spf', ${JSON.stringify(spoofedPayload)}::jsonb)
+            returning id::text as id
+          `);
+          const blockedId = String(Array.from(r1)[0]?.id ?? "");
+          const spoofedId = String(Array.from(r2)[0]?.id ?? "");
+          await tx.execute(sql`
+            select id from public.begin_capture_processing(${spaceId}::uuid, ${blockedId}::uuid, ${blockedClaim}::uuid, 300)
+          `);
+          await tx.execute(sql`
+            select id from public.begin_capture_processing(${spaceId}::uuid, ${spoofedId}::uuid, ${spoofedClaim}::uuid, 300)
+          `);
+          return { blockedId, spoofedId };
+        },
+      );
+
+      let blockedEmailFetched = false;
+      let blockedAttachmentsFetched = false;
+      const blockedReplay = await executeCaptureReplay(
+        {
+          spaceId,
+          captureEventId: seeded.blockedId,
+          claimToken: blockedClaim,
+        },
+        {
+          spaceDb,
+          fetchReceivedEmail: async (emailId) => {
+            blockedEmailFetched = true;
+            return {
+              id: emailId,
+              from: "removed@former.example",
+              to: [`${spaceRow.inboxSlug}@inbox.almetia.com`],
+              subject: `B24 Replay Blocked ${uniq}`,
+              html: "<p>Should not be fetched.</p>",
+            };
+          },
+          fetchEmailAttachments: async () => {
+            blockedAttachmentsFetched = true;
+            return [];
+          },
+        },
+      );
+      expect(blockedReplay.outcome).toBe("discarded");
+      expect(blockedEmailFetched).toBe(false);
+      expect(blockedAttachmentsFetched).toBe(false);
+
+      const blockedState = await spaceDb.client<{ state: string }[]>`
+        select state from public.capture_events where id = ${seeded.blockedId}::uuid
+      `;
+      expect(blockedState[0]?.state).toBe("discarded");
+
+      let spoofedAttachmentsFetched = false;
+      const spoofedReplay = await executeCaptureReplay(
+        {
+          spaceId,
+          captureEventId: seeded.spoofedId,
+          claimToken: spoofedClaim,
+        },
+        {
+          spaceDb,
+          fetchReceivedEmail: async (emailId) => ({
+            id: emailId,
+            from: '"trusted@allowed.example" <attacker@evil.example>',
+            to: [`${spaceRow.inboxSlug}@inbox.almetia.com`],
+            subject: `B24 Replay Spoofed ${uniq}`,
+            html: "<p>Fetched sender mismatches allowlist.</p>",
+          }),
+          fetchEmailAttachments: async () => {
+            spoofedAttachmentsFetched = true;
+            return [];
+          },
+        },
+      );
+      expect(spoofedReplay.outcome).toBe("discarded");
+      expect(spoofedAttachmentsFetched).toBe(false);
+
+      const spoofedState = await spaceDb.client<{ state: string }[]>`
+        select state from public.capture_events where id = ${seeded.spoofedId}::uuid
+      `;
+      expect(spoofedState[0]?.state).toBe("discarded");
+    } finally {
+      await spaceDb.client`
+        update public.spaces
+           set settings = ${JSON.stringify(previousSettings ?? {})}::jsonb
+         where id = ${spaceId}::uuid
+      `;
+    }
+  });
 });
