@@ -2024,6 +2024,87 @@ function resolveOpfRelativePath(
   return joined;
 }
 
+const EPUB_CONTAINER_NS = "urn:oasis:names:tc:opendocument:xmlns:container";
+const EPUB_OPF_NS = "http://www.idpf.org/2007/opf";
+const EPUB_DC_NS = "http://purl.org/dc/elements/1.1/";
+
+interface XmlNodeLike {
+  readonly nodeType: number;
+  readonly tagName?: string;
+  readonly textContent?: string | null;
+  readonly childNodes?: Iterable<XmlNodeLike>;
+  readonly attributes?: Iterable<{
+    readonly name: string;
+    readonly value: string;
+  }>;
+  getAttribute?: (name: string) => string | null;
+}
+
+function findXmlElementsByLocalNameNs(
+  root: XmlNodeLike,
+  expectedLocalName: string,
+  expectedNamespace: string,
+): XmlNodeLike[] {
+  const matches: XmlNodeLike[] = [];
+  const targetLocal = expectedLocalName.toLowerCase();
+  const stack: {
+    readonly node: XmlNodeLike;
+    readonly nsMap: ReadonlyMap<string, string>;
+  }[] = [{ node: root, nsMap: new Map() }];
+
+  while (stack.length > 0) {
+    const frame = stack.pop();
+    if (frame === undefined) break;
+    const { node } = frame;
+    let nsMap = frame.nsMap;
+
+    if (node.nodeType === 1) {
+      let cloned: Map<string, string> | null = null;
+      if (node.attributes !== undefined) {
+        for (const attr of node.attributes) {
+          if (attr.name === "xmlns") {
+            cloned ??= new Map(nsMap);
+            cloned.set("", attr.value.trim());
+          } else if (attr.name.startsWith("xmlns:")) {
+            const prefix = attr.name.slice(6);
+            cloned ??= new Map(nsMap);
+            cloned.set(prefix, attr.value.trim());
+          }
+        }
+      }
+      if (cloned !== null) {
+        nsMap = cloned;
+      }
+
+      const rawTag = node.tagName ?? "";
+      const colonIdx = rawTag.indexOf(":");
+      const prefix = colonIdx === -1 ? "" : rawTag.slice(0, colonIdx);
+      const localName = colonIdx === -1 ? rawTag : rawTag.slice(colonIdx + 1);
+      const resolvedNs = nsMap.get(prefix) ?? "";
+
+      if (
+        localName.toLowerCase() === targetLocal &&
+        (resolvedNs === expectedNamespace ||
+          (resolvedNs === "" && prefix === ""))
+      ) {
+        matches.push(node);
+      }
+    }
+
+    if (node.childNodes !== undefined) {
+      const children = Array.from(node.childNodes);
+      for (let i = children.length - 1; i >= 0; i -= 1) {
+        const child = children[i];
+        if (child !== undefined) {
+          stack.push({ node: child, nsMap });
+        }
+      }
+    }
+  }
+
+  return matches;
+}
+
 function extractEpubAttachment(
   bytes: Uint8Array,
   filename: string,
@@ -2073,8 +2154,12 @@ function extractEpubAttachment(
 
   const parser = new DOMParser();
   const containerDoc = parser.parseFromString(containerRes.text, "text/xml");
-  const rootfiles = Array.from(containerDoc.getElementsByTagName("rootfile"));
-  const opfPathRaw = rootfiles[0]?.getAttribute("full-path")?.trim() ?? "";
+  const rootfiles = findXmlElementsByLocalNameNs(
+    containerDoc,
+    "rootfile",
+    EPUB_CONTAINER_NS,
+  );
+  const opfPathRaw = rootfiles[0]?.getAttribute?.("full-path")?.trim() ?? "";
   if (!isSafeArchiveEntryPath(opfPathRaw)) {
     return {
       ok: false,
@@ -2087,22 +2172,30 @@ function extractEpubAttachment(
   if (!opfRes.ok) return opfRes;
 
   const opfDoc = parser.parseFromString(opfRes.text, "text/xml");
-  const titleNode =
-    Array.from(opfDoc.getElementsByTagName("dc:title"))[0] ??
-    Array.from(opfDoc.getElementsByTagName("title"))[0];
-  const creatorNode =
-    Array.from(opfDoc.getElementsByTagName("dc:creator"))[0] ??
-    Array.from(opfDoc.getElementsByTagName("creator"))[0];
+  const titleNode = findXmlElementsByLocalNameNs(
+    opfDoc,
+    "title",
+    EPUB_DC_NS,
+  )[0];
+  const creatorNode = findXmlElementsByLocalNameNs(
+    opfDoc,
+    "creator",
+    EPUB_DC_NS,
+  )[0];
   const title =
     titleNode?.textContent?.trim().slice(0, 300) ||
     stripFilenameExtension(filename);
   const author = creatorNode?.textContent?.trim().slice(0, 200) || null;
 
   const manifestMap = new Map<string, { href: string; mediaType: string }>();
-  for (const item of Array.from(opfDoc.getElementsByTagName("item"))) {
-    const id = item.getAttribute("id")?.trim();
-    const href = item.getAttribute("href")?.trim();
-    const mediaType = (item.getAttribute("media-type") ?? "")
+  for (const item of findXmlElementsByLocalNameNs(
+    opfDoc,
+    "item",
+    EPUB_OPF_NS,
+  )) {
+    const id = item.getAttribute?.("id")?.trim();
+    const href = item.getAttribute?.("href")?.trim();
+    const mediaType = (item.getAttribute?.("media-type") ?? "")
       .trim()
       .toLowerCase();
     if (id && href) {
@@ -2111,8 +2204,12 @@ function extractEpubAttachment(
   }
 
   const spineIds: string[] = [];
-  for (const itemref of Array.from(opfDoc.getElementsByTagName("itemref"))) {
-    const idref = itemref.getAttribute("idref")?.trim();
+  for (const itemref of findXmlElementsByLocalNameNs(
+    opfDoc,
+    "itemref",
+    EPUB_OPF_NS,
+  )) {
+    const idref = itemref.getAttribute?.("idref")?.trim();
     if (idref) spineIds.push(idref);
   }
 

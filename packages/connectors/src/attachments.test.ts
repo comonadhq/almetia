@@ -663,4 +663,51 @@ describe("B24 +alias parsing, RFC 5322 allowlist, and bounded attachment extract
       expect(res.markdownBody).toBe("One\nTwo\nOne");
     }
   });
+
+  test("extracts EPUBs whose container and OPF documents use explicit XML namespace prefixes", () => {
+    const container = `<?xml version="1.0" encoding="UTF-8"?>
+<c:container version="1.0" xmlns:c="urn:oasis:names:tc:opendocument:xmlns:container">
+  <c:rootfiles>
+    <c:rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </c:rootfiles>
+</c:container>`;
+    const opf = `<?xml version="1.0" encoding="UTF-8"?>
+<opf:package xmlns:opf="http://www.idpf.org/2007/opf" xmlns:dublin="http://purl.org/dc/elements/1.1/" version="3.0">
+  <opf:metadata>
+    <dublin:title>Prefixed Handbook</dublin:title>
+    <dublin:creator>Ada Lovelace</dublin:creator>
+    <other:item xmlns:other="http://other.example/ns" id="c0" href="../etc/passwd" media-type="application/xhtml+xml"/>
+  </opf:metadata>
+  <opf:manifest>
+    <opf:item id="c0" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+  </opf:manifest>
+  <opf:spine>
+    <opf:itemref idref="c0"/>
+  </opf:spine>
+</opf:package>`;
+    const prefixedEpub = buildZipBuffer([
+      { name: "mimetype", content: "application/epub+zip", compress: false },
+      { name: "META-INF/container.xml", content: container, compress: true },
+      { name: "OEBPS/content.opf", content: opf, compress: true },
+      {
+        name: "OEBPS/ch1.xhtml",
+        content:
+          "<html><body><h1>Prefixed Chapter</h1><p>Namespace aware body.</p></body></html>",
+        compress: true,
+      },
+    ]);
+
+    const res = extractEmailAttachment({
+      filename: "prefixed.epub",
+      contentType: "application/epub+zip",
+      bytes: prefixedEpub,
+    });
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.title).toBe("Prefixed Handbook");
+      expect(res.author).toBe("Ada Lovelace");
+      expect(res.markdownBody).toContain("# Prefixed Chapter");
+      expect(res.markdownBody).toContain("Namespace aware body.");
+    }
+  });
 });
