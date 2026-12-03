@@ -352,4 +352,81 @@ describe("B24 portal email allowlist and Project alias UI [criterion:B24-UI-1]",
     await user.click(screen.getByRole("button", { name: /Copy address/i }));
     expect(copiedTexts).toEqual(["abc2345678+saved-one@inbox.almetia.com"]);
   });
+
+  test("disables email allowlist editing when space.me fails and preserves existing rules after retry", async () => {
+    const user = userEvent.setup();
+    let spaceMeAttempts = 0;
+    const updateInputs: unknown[] = [];
+
+    installTrpcMock((url, init) => {
+      if (url.includes("/trpc/space.me")) {
+        spaceMeAttempts += 1;
+        if (spaceMeAttempts === 1) {
+          return new Response("Internal Server Error", { status: 500 });
+        }
+        return trpcOk({
+          id: SPACE_ID,
+          ownerId: "10000000-0000-4000-8000-000000000001",
+          name: "Reader Space",
+          inboxSlug: "abc2345678",
+          inboxSlugRotatedAt: null,
+          plan: "beta",
+          settings: {
+            onboardingDismissed: false,
+            onboardingDismissedAt: null,
+            dailyRecallLimit: 10,
+            timezone: "UTC",
+            emailAllowlist: ["@existing.example"],
+          },
+          createdAt: "2026-12-01T08:00:00.000Z",
+        });
+      }
+      if (url.includes("/trpc/space.updateSettings")) {
+        const input = readTrpcInput(url, init) as { emailAllowlist?: string[] };
+        updateInputs.push(input);
+        return trpcOk({
+          settings: {
+            onboardingDismissed: false,
+            onboardingDismissedAt: null,
+            dailyRecallLimit: 10,
+            timezone: "UTC",
+            emailAllowlist: input.emailAllowlist ?? [],
+          },
+        });
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+
+    const { default: ImportSourcesPage } =
+      await import("../app/(portal)/import/page");
+    render(<ImportSourcesPage />);
+
+    await user.click(screen.getByRole("tab", { name: /Newsletter/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText("Unavailable")).toBeTruthy();
+    });
+
+    expect(screen.queryByText("All senders allowed") === null).toBe(true);
+    const ruleInput = screen.getByLabelText("Allowed sender or domain");
+    expect((ruleInput as HTMLInputElement).disabled).toBe(true);
+
+    await user.click(screen.getByRole("button", { name: /Retry/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText("@existing.example")).toBeTruthy();
+    });
+    expect((ruleInput as HTMLInputElement).disabled).toBe(false);
+
+    await user.type(ruleInput, "editor@new.example");
+    await user.click(screen.getByRole("button", { name: /Add rule/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText("editor@new.example")).toBeTruthy();
+    });
+
+    expect(updateInputs).toEqual([
+      { emailAllowlist: ["@existing.example", "editor@new.example"] },
+    ]);
+  });
 });

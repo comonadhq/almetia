@@ -18,27 +18,34 @@ import {
   Input,
   toast,
 } from "@almetia/ui";
-import { AlertCircle, Plus, ShieldCheck, X } from "lucide-react";
+import { AlertCircle, Plus, RefreshCw, ShieldCheck, X } from "lucide-react";
 import { useState } from "react";
 import { createApiClient, updateSpaceSettings } from "@/lib/api";
 
+export type AllowlistLoadState = "loading" | "ready" | "error";
+
 export function EmailAllowlistCard({
   allowlist,
-  loading,
+  loadState,
   onAllowlistChange,
+  onRetry,
 }: {
   readonly allowlist: readonly string[];
-  readonly loading: boolean;
+  readonly loadState: AllowlistLoadState;
   readonly onAllowlistChange: (next: readonly string[]) => void;
+  readonly onRetry?: () => void;
 }) {
   const [draftRule, setDraftRule] = useState("");
   const [validationError, setValidationError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
+  const canEdit = loadState === "ready" && !saving;
+
   async function persistAllowlist(
     nextRules: readonly string[],
     successMessage: string,
   ): Promise<boolean> {
+    if (loadState !== "ready") return false;
     setSaving(true);
     setValidationError(null);
     try {
@@ -62,6 +69,7 @@ export function EmailAllowlistCard({
 
   async function handleAddRule(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (loadState !== "ready") return;
     const parsed = EmailAllowlistRuleSchema.safeParse(draftRule);
     if (!parsed.success) {
       setValidationError(
@@ -89,16 +97,27 @@ export function EmailAllowlistCard({
   }
 
   async function handleRemoveRule(rule: string) {
+    if (loadState !== "ready") return;
     const next = allowlist.filter((entry) => entry !== rule);
     await persistAllowlist(next, `Removed ${rule} from email allowlist.`);
   }
 
   async function handleClearAll() {
+    if (loadState !== "ready") return;
     await persistAllowlist(
       [],
       "Email sender allowlist cleared. All senders are now allowed.",
     );
   }
+
+  const statusBadgeText =
+    loadState === "loading"
+      ? "Loading..."
+      : loadState === "error"
+        ? "Unavailable"
+        : allowlist.length === 0
+          ? "All senders allowed"
+          : `${String(allowlist.length)} ${allowlist.length === 1 ? "rule" : "rules"} active`;
 
   return (
     <Card>
@@ -111,12 +130,14 @@ export function EmailAllowlistCard({
             />
             <CardTitle>Sender Allowlist</CardTitle>
           </div>
-          <Badge variant={allowlist.length === 0 ? "outline" : "evergreen"}>
-            {loading
-              ? "Loading..."
-              : allowlist.length === 0
-                ? "All senders allowed"
-                : `${String(allowlist.length)} ${allowlist.length === 1 ? "rule" : "rules"} active`}
+          <Badge
+            variant={
+              loadState === "ready" && allowlist.length > 0
+                ? "evergreen"
+                : "outline"
+            }
+          >
+            {statusBadgeText}
           </Badge>
         </div>
         <CardDescription>
@@ -126,6 +147,35 @@ export function EmailAllowlistCard({
         </CardDescription>
       </CardHeader>
       <CardContent className="flex flex-col gap-4">
+        {loadState === "error" ? (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center justify-between gap-3 rounded-material-base bg-destructive-surface px-3 py-2.5 text-sm text-destructive"
+          >
+            <div className="flex items-start gap-2">
+              <AlertCircle
+                className="mt-0.5 size-4 shrink-0"
+                aria-hidden="true"
+              />
+              <span>
+                Could not load current sender allowlist settings. Retry before
+                editing to avoid overwriting existing rules.
+              </span>
+            </div>
+            {onRetry !== undefined ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={onRetry}
+              >
+                <RefreshCw className="size-3.5" aria-hidden="true" />
+                <span>Retry</span>
+              </Button>
+            ) : null}
+          </div>
+        ) : null}
+
         <form
           onSubmit={(event) => void handleAddRule(event)}
           className="flex flex-col gap-3 sm:flex-row sm:items-end"
@@ -134,7 +184,7 @@ export function EmailAllowlistCard({
             <FieldLabel>Allowed sender or domain</FieldLabel>
             <Input
               value={draftRule}
-              disabled={loading || saving}
+              disabled={!canEdit}
               onValueChange={(value) => {
                 setDraftRule(value);
                 if (validationError !== null) {
@@ -149,7 +199,7 @@ export function EmailAllowlistCard({
           </Field>
           <Button
             type="submit"
-            disabled={loading || saving || draftRule.trim().length === 0}
+            disabled={!canEdit || draftRule.trim().length === 0}
             className="sm:mb-6"
           >
             <Plus className="size-3.5" aria-hidden="true" />
@@ -170,7 +220,7 @@ export function EmailAllowlistCard({
           </div>
         ) : null}
 
-        {allowlist.length > 0 ? (
+        {loadState === "ready" && allowlist.length > 0 ? (
           <div className="flex flex-col gap-3">
             <ul
               aria-label="Allowed email senders"
@@ -186,7 +236,7 @@ export function EmailAllowlistCard({
                     type="button"
                     size="sm"
                     variant="ghost"
-                    disabled={saving}
+                    disabled={!canEdit}
                     aria-label={`Remove ${rule}`}
                     onClick={() => void handleRemoveRule(rule)}
                     className="h-6 w-6 p-0"
@@ -201,19 +251,19 @@ export function EmailAllowlistCard({
                 type="button"
                 size="sm"
                 variant="ghost"
-                disabled={saving}
+                disabled={!canEdit}
                 onClick={() => void handleClearAll()}
               >
                 Clear allowlist (allow all senders)
               </Button>
             </div>
           </div>
-        ) : (
+        ) : loadState === "ready" ? (
           <p className="text-xs text-muted-foreground">
             No allowlist rules configured. Every email sent to your{" "}
             <code>inbox.almetia.com</code> address is accepted.
           </p>
-        )}
+        ) : null}
       </CardContent>
     </Card>
   );

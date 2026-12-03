@@ -44,8 +44,11 @@ import {
   Tablet,
   Upload,
 } from "lucide-react";
-import { useEffect, useState } from "react";
-import { EmailAllowlistCard } from "@/components/import/email-allowlist-card";
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  type AllowlistLoadState,
+  EmailAllowlistCard,
+} from "@/components/import/email-allowlist-card";
 import { FeedsPanel } from "@/components/import/feeds-panel";
 import {
   createApiClient,
@@ -377,37 +380,39 @@ function NewsletterImportForm({
 }) {
   const [inboxAddress, setInboxAddress] = useState<string | null>(null);
   const [emailAllowlist, setEmailAllowlist] = useState<readonly string[]>([]);
-  const [loadingAddress, setLoadingAddress] = useState(true);
+  const [spaceLoadState, setSpaceLoadState] =
+    useState<AllowlistLoadState>("loading");
   const [rotatingAddress, setRotatingAddress] = useState(false);
   const [from, setFrom] = useState("");
   const [subject, setSubject] = useState("");
   const [body, setBody] = useState("");
+  const requestIdRef = useRef(0);
 
-  useEffect(() => {
-    let active = true;
+  const loadSpaceSettings = useCallback(() => {
+    const requestId = requestIdRef.current + 1;
+    requestIdRef.current = requestId;
+    setSpaceLoadState("loading");
     const client = createApiClient();
     fetchSpaceMe(client)
       .then((space) => {
-        if (active) {
-          setInboxAddress(formatSpaceInboxAddress(space.inboxSlug));
-          setEmailAllowlist(space.settings?.emailAllowlist ?? []);
-        }
+        if (requestIdRef.current !== requestId) return;
+        setInboxAddress(formatSpaceInboxAddress(space.inboxSlug));
+        setEmailAllowlist(space.settings?.emailAllowlist ?? []);
+        setSpaceLoadState("ready");
       })
       .catch(() => {
-        if (active) {
-          setInboxAddress(null);
-          setEmailAllowlist([]);
-        }
-      })
-      .finally(() => {
-        if (active) {
-          setLoadingAddress(false);
-        }
+        if (requestIdRef.current !== requestId) return;
+        setInboxAddress(null);
+        setSpaceLoadState("error");
       });
-    return () => {
-      active = false;
-    };
   }, []);
+
+  useEffect(() => {
+    loadSpaceSettings();
+    return () => {
+      requestIdRef.current += 1;
+    };
+  }, [loadSpaceSettings]);
 
   async function handleRotateAddress() {
     setRotatingAddress(true);
@@ -460,7 +465,7 @@ function NewsletterImportForm({
         <CardContent>
           <SpaceInboxAddressBox
             inboxAddress={inboxAddress}
-            loading={loadingAddress}
+            loading={spaceLoadState === "loading"}
             rotating={rotatingAddress}
             onRotate={handleRotateAddress}
           />
@@ -509,8 +514,9 @@ function NewsletterImportForm({
 
       <EmailAllowlistCard
         allowlist={emailAllowlist}
-        loading={loadingAddress}
+        loadState={spaceLoadState}
         onAllowlistChange={setEmailAllowlist}
+        onRetry={loadSpaceSettings}
       />
     </div>
   );
