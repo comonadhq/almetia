@@ -3,6 +3,7 @@ import {
   captureEvents,
   documents,
   highlights,
+  projects,
   reviewEvents,
   spaces,
 } from "@almetia/db";
@@ -14,6 +15,7 @@ import {
   type WeeklyLoopInput,
   type WeeklyLoopMetrics,
 } from "@almetia/schemas";
+import { TRPCError } from "@trpc/server";
 import { and, eq, gte, inArray, isNull, lte, ne, sql } from "drizzle-orm";
 import { z } from "zod";
 
@@ -222,6 +224,72 @@ export async function updateSpaceSettings(
   }
   if (input.emailAllowlist !== undefined) {
     patch.emailAllowlist = Array.from(new Set(input.emailAllowlist));
+  }
+  if (input.digest !== undefined) {
+    if (
+      input.digest.projectId !== undefined &&
+      input.digest.projectId !== null
+    ) {
+      const targetProjects = await tx
+        .select({ id: projects.id })
+        .from(projects)
+        .where(
+          and(
+            eq(projects.spaceId, spaceId),
+            eq(projects.id, input.digest.projectId),
+            isNull(projects.deletedAt),
+          ),
+        )
+        .limit(1);
+      if (targetProjects[0] === undefined) {
+        throw new TRPCError({
+          code: "NOT_FOUND",
+          message: "Digest filter Project not found",
+        });
+      }
+    }
+
+    const lockedRows = await tx
+      .select({ settings: spaces.settings })
+      .from(spaces)
+      .where(eq(spaces.id, spaceId))
+      .for("update")
+      .limit(1);
+    const currentRow = lockedRows[0];
+    if (currentRow === undefined) {
+      return null;
+    }
+    const existing = parseSpaceSettings(currentRow.settings);
+    const nextDigest = {
+      ...existing.digest,
+      ...(input.digest.enabled !== undefined
+        ? { enabled: input.digest.enabled }
+        : {}),
+      ...(input.digest.cadence !== undefined
+        ? { cadence: input.digest.cadence }
+        : {}),
+      ...(input.digest.localSendHour !== undefined
+        ? { localSendHour: input.digest.localSendHour }
+        : {}),
+      ...(input.digest.weeklyDay !== undefined
+        ? { weeklyDay: input.digest.weeklyDay }
+        : {}),
+      ...(input.digest.timezone !== undefined
+        ? { timezone: input.digest.timezone }
+        : {}),
+      ...(input.digest.maxItems !== undefined
+        ? { maxItems: input.digest.maxItems }
+        : {}),
+      ...(input.digest.projectId !== undefined
+        ? { projectId: input.digest.projectId }
+        : {}),
+      channels: {
+        email: input.digest.channels?.email ?? existing.digest.channels.email,
+        telegram:
+          input.digest.channels?.telegram ?? existing.digest.channels.telegram,
+      },
+    };
+    patch.digest = nextDigest;
   }
 
   const rawUpdated = await tx.execute(sql`

@@ -7,6 +7,7 @@ import type { SpaceDb } from "@almetia/db";
 import type { JobTransport } from "@almetia/jobs";
 import { currentRequestContext, logError } from "@almetia/logger";
 import type { BillingDeps } from "../services/billing";
+import type { DigestDeps } from "../services/digests";
 import type { SpaceDeleteDeps } from "../services/export";
 import type { FeedFetcherFn } from "../services/feeds";
 import type { TelegramDeps } from "../services/telegram";
@@ -104,6 +105,7 @@ export function createRestApp(
   issuerBaseUrl = "http://localhost:3602",
   feedFetcher?: FeedFetcherFn,
   telegramDeps?: TelegramDeps,
+  digestDeps?: DigestDeps,
 ): Hono {
   const restApp = new Hono();
   const createCaller = createCallerFactory(router);
@@ -200,6 +202,7 @@ export function createRestApp(
         correlationId,
         spaceDeleteDeps,
         billingDeps,
+        digestDeps,
         feedFetcher,
         telegramDeps,
         oauthResource: `${issuerBaseUrl}/mcp`,

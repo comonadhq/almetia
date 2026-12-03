@@ -20,6 +20,7 @@ import { createOAuthApps } from "./oauth/router";
 import { createInMemoryRateLimiter, type RateLimitOptions } from "./rate-limit";
 import { createRestApp } from "./rest/router";
 import { type BillingDeps, cancelStripePlan } from "./services/billing";
+import type { DigestDeps } from "./services/digests";
 import type { SpaceDeleteDeps } from "./services/export";
 import type { FeedFetcherFn } from "./services/feeds";
 import type { TelegramDeps } from "./services/telegram";
@@ -49,6 +50,7 @@ export interface CreateApiAppOptions {
   readonly downloadAttachmentBytes?: DownloadAttachmentBytesFn;
   readonly spaceDelete?: SpaceDeleteDeps;
   readonly billing?: BillingDeps;
+  readonly digests?: DigestDeps;
   readonly feedFetcher?: FeedFetcherFn;
   readonly telegram?: TelegramDeps;
 }
@@ -123,6 +125,15 @@ export function createApiApp(options: CreateApiAppOptions): Hono {
         }
       : undefined;
 
+  const effectiveDigestDeps: DigestDeps = {
+    ...options.digests,
+    resendApiKey: options.digests?.resendApiKey ?? options.resendApiKey,
+    telegramBotToken:
+      options.digests?.telegramBotToken ?? options.telegram?.botToken,
+    appBaseUrl: options.digests?.appBaseUrl ?? portalBaseUrl,
+    nowMs: options.digests?.nowMs ?? options.billing?.nowMs,
+  };
+
   const webhookApp = createInboundWebhookApp(options.spaceDb, {
     webhookSecret: options.resendWebhookSecret,
     resendApiKey: options.resendApiKey,
@@ -165,6 +176,7 @@ export function createApiApp(options: CreateApiAppOptions): Hono {
     issuerBaseUrl,
     options.feedFetcher,
     effectiveTelegramDeps,
+    effectiveDigestDeps,
   );
   app.route("/v1", restApp);
 
@@ -178,6 +190,7 @@ export function createApiApp(options: CreateApiAppOptions): Hono {
     issuerBaseUrl,
     options.feedFetcher,
     effectiveTelegramDeps,
+    effectiveDigestDeps,
   );
   app.route("/mcp", mcpApp);
 
@@ -202,6 +215,7 @@ export function createApiApp(options: CreateApiAppOptions): Hono {
         correlationId,
         spaceDeleteDeps: effectiveSpaceDeleteDeps,
         billingDeps: options.billing,
+        digestDeps: effectiveDigestDeps,
         feedFetcher: options.feedFetcher,
         telegramDeps: effectiveTelegramDeps,
         oauthResource: `${issuerBaseUrl}/mcp`,

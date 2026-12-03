@@ -1664,4 +1664,138 @@ describe("B14 mobile offline review, local FSRS fold, Reflect-to-Note, and widge
 
     store.close();
   });
+
+  test("excludes synced and queued mode=exposure events from mobile rediscover lastSeen ordering [criterion:B27-ISOLATION-1] [prop:b27-digest-zero-learning-drift]", async () => {
+    const store = await seedMobileStore();
+
+    store.applyDelta({
+      cursorSeq: 41,
+      nextCursor: { xid: 1, seq: 41 },
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [],
+      notes: [],
+      recallCards: [
+        {
+          id: CARD_ID,
+          spaceId: SPACE_ID,
+          highlightId: HL_RECALL_ID,
+          noteId: null,
+          mode: "cloze",
+          front: "Active {{c1::retrieval}} strengthens memory traces.",
+          back: "retrieval",
+          dueAt: "2027-01-15T08:00:00.000Z",
+          stability: 30,
+          difficulty: 5,
+          elapsedDays: 14,
+          scheduledDays: 45,
+          reps: 1,
+          lapses: 0,
+          state: 2,
+          lastReviewAt: "2026-11-30T12:00:00.000Z",
+          muted: false,
+          syncSeq: 40,
+          createdAt: "2026-10-01T08:00:00.000Z",
+          updatedAt: "2026-11-30T12:00:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      reviewEvents: [
+        {
+          id: "91000000-0000-4000-8000-000000000201",
+          spaceId: SPACE_ID,
+          clientEventId: "90000000-0000-4000-8000-000000000201",
+          mode: "rediscover",
+          highlightId: HL_REFLECT_ID,
+          noteId: null,
+          cardId: null,
+          rating: null,
+          surface: null,
+          reviewedAt: "2026-11-26T12:00:00.000Z",
+          clientReviewedAt: "2026-11-26T12:00:00.000Z",
+          receivedAt: "2026-11-26T12:00:00.000Z",
+          durationMs: 500,
+          syncSeq: 41,
+          syncXid: 1,
+          createdAt: "2026-11-26T12:00:00.000Z",
+        },
+      ],
+    });
+
+    const baseline = readVerifiedMobileReviewSession({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      nowIso: NOW_ISO,
+      seed: 20261201,
+      limits: { recall: 5, rediscover: 3, reflect: 2 },
+    });
+    const baselineOrder = baseline.rediscover.map((item) => item.key);
+    expect(baselineOrder[0]).toBe(`rediscover:highlight:${HL_REDISCOVER_ID}`);
+
+    store.applyDelta({
+      cursorSeq: 42,
+      nextCursor: { xid: 1, seq: 42 },
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [],
+      notes: [],
+      recallCards: [],
+      reviewEvents: [
+        {
+          id: "91000000-0000-4000-8000-000000000202",
+          spaceId: SPACE_ID,
+          clientEventId: "90000000-0000-4000-8000-000000000202",
+          mode: "exposure",
+          highlightId: HL_REDISCOVER_ID,
+          noteId: null,
+          cardId: null,
+          rating: null,
+          surface: "digest",
+          reviewedAt: NOW_ISO,
+          clientReviewedAt: NOW_ISO,
+          receivedAt: NOW_ISO,
+          durationMs: null,
+          syncSeq: 42,
+          syncXid: 1,
+          createdAt: NOW_ISO,
+        },
+      ],
+    });
+
+    const afterSyncedExposure = readVerifiedMobileReviewSession({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      nowIso: NOW_ISO,
+      seed: 20261201,
+      limits: { recall: 5, rediscover: 3, reflect: 2 },
+    });
+    expect(afterSyncedExposure.rediscover.map((item) => item.key)).toEqual(
+      baselineOrder,
+    );
+
+    const queuedExposure = recordMobileWidgetExposure({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      source: "widget",
+      subjectKind: "highlight",
+      subjectId: HL_REDISCOVER_ID,
+      reviewedAtIso: NOW_ISO,
+    });
+    expect(queuedExposure.kind).toBe("recorded");
+
+    const afterQueuedExposure = readVerifiedMobileReviewSession({
+      sessionUserId: USER_ID,
+      getStore: () => store,
+      nowIso: NOW_ISO,
+      seed: 20261201,
+      limits: { recall: 5, rediscover: 3, reflect: 2 },
+    });
+    expect(afterQueuedExposure.rediscover.map((item) => item.key)).toEqual(
+      baselineOrder,
+    );
+
+    store.close();
+  });
 });

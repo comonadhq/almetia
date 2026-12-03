@@ -1,9 +1,9 @@
 begin;
 
-select plan(291);
+select plan(301);
 
 -- [control:pgtap-space-isolation] [criterion:RLS-1]
--- 1. All 22 public tables enforce FORCE ROW LEVEL SECURITY.
+-- 1. All 23 public tables enforce FORCE ROW LEVEL SECURITY.
 select is(
   (
     select count(*)::integer
@@ -17,13 +17,13 @@ select is(
         'review_events', 'knowledge_links', 'chunks', 'projects', 'project_items',
         'capture_uploads', 'capture_events', 'sync_ops',
         'agent_grants', 'agent_grant_projects', 'agent_grant_events',
-        'pending_agent_reviews'
+        'pending_agent_reviews', 'digest_deliveries'
       )
       and c.relrowsecurity = true
       and c.relforcerowsecurity = true
   ),
-  22,
-  'all 22 public tables enable and force RLS'
+  23,
+  'all 23 public tables enable and force RLS'
 );
 
 -- 2. Private credential tables grant zero privileges to anon and authenticated.
@@ -1690,6 +1690,8 @@ begin
       values (s_id, 9000000000::bigint + idx, 'b17_tg_' || idx, 'User ' || idx);
     insert into private.telegram_link_tokens (space_id, token_hash, expires_at)
       values (s_id, encode(sha256(convert_to('b17-tg-tok-' || idx, 'UTF8')), 'hex'), now() + interval '10 minutes');
+    insert into public.digest_deliveries (space_id, digest_date, channel, status, item_count, sent_at)
+      values (s_id, '2026-12-03', 'email', 'sent', 3, now());
   end loop;
 end $seed_b17$;
 
@@ -1747,10 +1749,11 @@ select is(
       + (select count(*) from private.stripe_webhook_events where space_id = s.d_space)
       + (select count(*) from private.telegram_links where space_id = s.d_space)
       + (select count(*) from private.telegram_link_tokens where space_id = s.d_space)
+      + (select count(*) from public.digest_deliveries where space_id = s.d_space)
     from _b17_spaces s
   )::integer,
   0,
-  'public.delete_space_account() leaves 0 rows for Space D across auth.users, public.users, spaces, and all 27 Space tables'
+  'public.delete_space_account() leaves 0 rows for Space D across auth.users, public.users, spaces, and all 28 Space tables'
 );
 
 -- Verify stripe_webhook_events retains deduplication event_id with space_id = null after Space D deletion
@@ -1799,13 +1802,14 @@ select is(
       + (select count(*) from private.stripe_webhook_events where space_id = s.f_space)
       + (select count(*) from private.telegram_links where space_id = s.f_space)
       + (select count(*) from private.telegram_link_tokens where space_id = s.f_space)
+      + (select count(*) from public.digest_deliveries where space_id = s.f_space)
     from _b17_spaces s
   )::integer,
   0,
-  'auth.users deletion leaves 0 rows for Space F across auth.users, users, spaces, and all 27 Space tables'
+  'auth.users deletion leaves 0 rows for Space F across auth.users, users, spaces, and all 28 Space tables'
 );
 
--- Assert Space E keeps 100% of its rows across all 27 Space-linked tables + spaces + users + auth.users (30 tables)
+-- Assert Space E keeps 100% of its rows across all 28 Space-linked tables + spaces + users + auth.users (31 tables)
 select is(
   (
     select
@@ -1839,10 +1843,11 @@ select is(
       + (select count(*) from private.stripe_webhook_events where space_id = s.e_space)
       + (select count(*) from private.telegram_links where space_id = s.e_space)
       + (select count(*) from private.telegram_link_tokens where space_id = s.e_space)
+      + (select count(*) from public.digest_deliveries where space_id = s.e_space)
     from _b17_spaces s
   )::integer,
-  31,
-  'sibling Space E preserves all 31 rows across auth.users, users, spaces, and all 27 Space tables (including 2 inbox slugs)'
+  32,
+  'sibling Space E preserves all 32 rows across auth.users, users, spaces, and all 28 Space tables (including 2 inbox slugs)'
 );
 
 -- Verify dynamically that every space_id table in public and private was covered (zero untracked space tables)
@@ -1853,8 +1858,8 @@ select is(
     where table_schema in ('public', 'private')
       and column_name = 'space_id'
   ),
-  27,
-  'exact count of space_id tables across public and private is 27 so cascade coverage cannot drift silently'
+  28,
+  'exact count of space_id tables across public and private is 28 so cascade coverage cannot drift silently'
 );
 
 -- B18: 14-day cardless trial sign-up default, restricted billing columns, stripe_webhook_events, and documents.last_read_at
@@ -2678,6 +2683,125 @@ select lives_ok(
     select space_a, 'telegram', 'tg-update-1', repeat('c', 64), '{"kind":"telegram"}'::jsonb from _b25$$,
   'public.sources and public.capture_events accept telegram kind and provider'
 );
+
+-- B27 [criterion:B27-SQL-1]: public.digest_deliveries RLS, constraints, almetia_agent denial, and lapsed write restriction
+create temp table _b27 as
+select
+  'b2700001-1111-4111-8111-111111111111'::uuid as user_a,
+  'b2700002-2222-4222-8222-222222222222'::uuid as user_b,
+  null::uuid as space_a,
+  null::uuid as space_b;
+
+insert into auth.users (id, email) values
+  ('b2700001-1111-4111-8111-111111111111', 'b27-a@almetia.test'),
+  ('b2700002-2222-4222-8222-222222222222', 'b27-b@almetia.test');
+
+update _b27 set
+  space_a = (select id from public.spaces where owner_id = 'b2700001-1111-4111-8111-111111111111'),
+  space_b = (select id from public.spaces where owner_id = 'b2700002-2222-4222-8222-222222222222');
+
+grant select on _b27 to authenticated, anon, almetia_agent;
+
+set local role almetia_agent;
+select throws_ok(
+  $$select * from public.digest_deliveries$$,
+  '42501',
+  null,
+  'almetia_agent cannot read public.digest_deliveries'
+);
+reset role;
+
+set local role anon;
+select throws_ok(
+  $$select * from public.digest_deliveries$$,
+  '42501',
+  null,
+  'anon cannot read public.digest_deliveries'
+);
+reset role;
+
+select set_config('request.jwt.claim.sub', 'b2700001-1111-4111-8111-111111111111', true);
+select set_config('request.jwt.claims', '{"sub":"b2700001-1111-4111-8111-111111111111","role":"authenticated"}', true);
+set local role authenticated;
+
+select lives_ok(
+  $$insert into public.digest_deliveries (space_id, digest_date, channel, status, item_count)
+    select space_a, '2026-12-03', 'email', 'sending', 5 from _b27;
+    update public.digest_deliveries
+      set status = 'sent', sent_at = now(), provider_message_id = 're_b27_1'
+      where space_id = (select space_a from _b27) and digest_date = '2026-12-03' and channel = 'email'$$,
+  'authenticated owner inserts sending digest_deliveries slot and updates to sent'
+);
+
+select throws_ok(
+  $$insert into public.digest_deliveries (space_id, digest_date, channel, status)
+    select space_a, '2026-12-03', 'email', 'sending' from _b27$$,
+  '23505',
+  null,
+  'duplicate (space_id, digest_date, channel) in public.digest_deliveries fails with 23505'
+);
+
+select throws_ok(
+  $$insert into public.digest_deliveries (space_id, digest_date, channel, status)
+    select space_a, '2026-13-40', 'telegram', 'sending' from _b27$$,
+  '23514',
+  null,
+  'invalid digest_date fails ISO regex check with 23514'
+);
+
+select throws_ok(
+  $$insert into public.digest_deliveries (space_id, digest_date, channel, status)
+    select space_a, '2026-12-04', 'sms', 'sending' from _b27$$,
+  '23514',
+  null,
+  'unsupported digest channel fails with 23514'
+);
+
+select throws_ok(
+  $$insert into public.digest_deliveries (space_id, digest_date, channel, status, sent_at)
+    select space_a, '2026-12-04', 'telegram', 'sent', null from _b27$$,
+  '23514',
+  null,
+  'sent status with null sent_at fails with 23514'
+);
+
+reset role;
+
+select set_config('request.jwt.claim.sub', 'b2700002-2222-4222-8222-222222222222', true);
+select set_config('request.jwt.claims', '{"sub":"b2700002-2222-4222-8222-222222222222","role":"authenticated"}', true);
+set local role authenticated;
+
+select is(
+  (select count(*)::integer from public.digest_deliveries where space_id = (select space_a from _b27)),
+  0,
+  'cross-tenant Space B sees 0 digest_deliveries rows belonging to Space A'
+);
+
+select throws_ok(
+  $$insert into public.digest_deliveries (space_id, digest_date, channel, status)
+    select space_a, '2026-12-05', 'email', 'sending' from _b27$$,
+  '42501',
+  null,
+  'cross-tenant Space B cannot insert digest_deliveries into Space A'
+);
+
+reset role;
+
+update public.spaces set plan = 'lapsed' where id = (select space_a from _b27);
+
+select set_config('request.jwt.claim.sub', 'b2700001-1111-4111-8111-111111111111', true);
+select set_config('request.jwt.claims', '{"sub":"b2700001-1111-4111-8111-111111111111","role":"authenticated"}', true);
+set local role authenticated;
+
+select throws_ok(
+  $$insert into public.digest_deliveries (space_id, digest_date, channel, status)
+    select space_a, '2026-12-06', 'email', 'sending' from _b27$$,
+  '42501',
+  null,
+  'lapsed Space owner cannot insert public.digest_deliveries under restrictive entitlement policy'
+);
+
+reset role;
 
 select * from finish();
 rollback;

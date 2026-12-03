@@ -5,6 +5,7 @@ import {
   highlights,
   learningEnrolments,
   notes,
+  projectItems,
   recallCards,
   reviewEvents,
   type SpaceDb,
@@ -1063,5 +1064,125 @@ describe("B13 learning enrolments, review events, project pause, scopes, and syn
       body.enrolments.some((row) => row.highlightId === oldHighlightId),
     ).toBe(true);
     expect(body.enrolments.some((row) => row.noteId === oldNoteId)).toBe(true);
+  });
+
+  test("excludes mode=exposure review events from API rediscover lastSeenByKey ordering [criterion:B27-ISOLATION-1] [prop:b27-digest-zero-learning-drift]", async () => {
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/b13", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+    });
+
+    const projectRes = await app.request("/v1/projects", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({ name: "B27 Exposure Isolation Project" }),
+    });
+    expect(projectRes.status).toBe(200);
+    const projectId = z
+      .object({ project: z.object({ id: z.uuid() }) })
+      .parse(await projectRes.json()).project.id;
+
+    const hlAId = randomUUID();
+    const hlBId = randomUUID();
+    const seenThirtyDaysAgo = new Date(Date.now() - 30 * 86_400_000);
+    const createdAt = new Date(Date.now() - 60 * 86_400_000);
+
+    await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        await tx.insert(highlights).values([
+          {
+            id: hlAId,
+            spaceId,
+            text: "Exposure-isolated highlight A never seen in review.",
+            provenance: "unverified",
+            contentHash: `hash-b27-a-${hlAId}`,
+            createdAt,
+            updatedAt: createdAt,
+          },
+          {
+            id: hlBId,
+            spaceId,
+            text: "Highlight B seen in rediscover thirty days ago.",
+            provenance: "unverified",
+            contentHash: `hash-b27-b-${hlBId}`,
+            createdAt,
+            updatedAt: createdAt,
+          },
+        ]);
+        await tx.insert(learningEnrolments).values([
+          { spaceId, highlightId: hlAId, status: "active" },
+          { spaceId, highlightId: hlBId, status: "active" },
+        ]);
+        await tx.insert(reviewEvents).values({
+          spaceId,
+          clientEventId: randomUUID(),
+          mode: "rediscover",
+          highlightId: hlBId,
+          reviewedAt: seenThirtyDaysAgo,
+          clientReviewedAt: seenThirtyDaysAgo,
+        });
+        await tx.insert(projectItems).values([
+          { spaceId, projectId, highlightId: hlAId },
+          { spaceId, projectId, highlightId: hlBId },
+        ]);
+      },
+    );
+
+    const DailySchema = z.object({
+      rediscover: z.array(
+        z.object({
+          subject: z.object({
+            kind: z.literal("highlight"),
+            highlightId: z.uuid(),
+          }),
+        }),
+      ),
+    });
+
+    const beforeRes = await app.request(
+      `/v1/review/daily?projectId=${projectId}&rediscoverLimit=2&seed=20261203`,
+      { headers: { authorization: `Bearer ${jwt}` } },
+    );
+    expect(beforeRes.status).toBe(200);
+    const beforeIds = DailySchema.parse(await beforeRes.json()).rediscover.map(
+      (item) => item.subject.highlightId,
+    );
+    expect(beforeIds).toEqual([hlAId, hlBId]);
+
+    const recordRes = await app.request("/v1/review/events", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        events: [
+          {
+            clientEventId: randomUUID(),
+            mode: "exposure",
+            surface: "digest",
+            subject: { kind: "highlight", highlightId: hlAId },
+            reviewedAt: new Date().toISOString(),
+          },
+        ],
+      }),
+    });
+    expect(recordRes.status).toBe(200);
+
+    const afterRes = await app.request(
+      `/v1/review/daily?projectId=${projectId}&rediscoverLimit=2&seed=20261203`,
+      { headers: { authorization: `Bearer ${jwt}` } },
+    );
+    expect(afterRes.status).toBe(200);
+    const afterIds = DailySchema.parse(await afterRes.json()).rediscover.map(
+      (item) => item.subject.highlightId,
+    );
+    expect(afterIds).toEqual(beforeIds);
   });
 });

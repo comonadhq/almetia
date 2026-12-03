@@ -5,6 +5,7 @@
   "type": "module",
   "exports": {
     "./captures": "./src/trigger/captures.ts",
+    "./digests": "./src/trigger/digests.ts",
     "./documents": "./src/trigger/documents.ts",
     "./feeds": "./src/trigger/feeds.ts"
   },
@@ -20,6 +21,7 @@
     "@almetia/db": "workspace:*",
     "@almetia/domain-ai": "workspace:*",
     "@almetia/domain-ingestion": "workspace:*",
+    "@almetia/domain-recall": "workspace:*",
     "@almetia/jobs": "workspace:*",
     "@almetia/logger": "workspace:*",
     "@almetia/schemas": "workspace:*",

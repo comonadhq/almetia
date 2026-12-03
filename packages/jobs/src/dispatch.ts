@@ -18,6 +18,7 @@ export const JOB_SCHEMAS = {
   }),
   "recall.daily_digest": z.strictObject({
     spaceId: z.uuid(),
+    deliveryId: z.uuid().optional(),
   }),
   "capture.replay": z.strictObject({
     spaceId: z.uuid(),
@@ -60,9 +61,9 @@ export function computeJobIdempotencyKey<K extends JobName>(
   payload: JobPayloadFor<K>,
   retryNonce?: string,
 ): string {
-  const entries = Object.entries(payload).sort(([a], [b]) =>
-    a.localeCompare(b),
-  );
+  const entries = Object.entries(payload)
+    .filter(([, value]) => value !== undefined)
+    .sort(([a], [b]) => a.localeCompare(b));
   const canonical =
     retryNonce !== undefined
       ? JSON.stringify([jobName, entries, retryNonce])
@@ -116,6 +117,13 @@ export function dispatchJob<K extends JobName>(
       : computeJobIdempotencyKey(jobName, parsed.payload, options.retryNonce);
   const timeoutMs = options.timeoutMs ?? 5_000;
 
+  const cleanPayload: Record<string, string> = {};
+  for (const [key, value] of Object.entries(parsed.payload)) {
+    if (typeof value === "string") {
+      cleanPayload[key] = value;
+    }
+  }
+
   return Effect.tryPromise({
     try: async () => {
       const controller = new AbortController();
@@ -123,7 +131,7 @@ export function dispatchJob<K extends JobName>(
       try {
         const result = await transport.trigger({
           taskId: jobName,
-          payload: parsed.payload,
+          payload: cleanPayload,
           idempotencyKey,
           signal: controller.signal,
         });

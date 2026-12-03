@@ -6,8 +6,11 @@ import {
   BillingStatusSchema,
   computeSpaceBillingStatus,
   computeTrialDaysRemaining,
+  DEFAULT_DIGEST_SETTINGS,
+  DigestSettingsSchema,
   evaluateWeeklyLoop,
   isSpaceEntitled,
+  isValidIanaTimeZone,
   parseSpaceSettings,
   SpaceSettingsUpdateInputSchema,
   WeeklyLoopInputSchema,
@@ -106,6 +109,46 @@ describe("B18 billing, settings, and D16 weekly loop schemas", () => {
       dailyRecallLimit: 25,
       timezone: null,
       emailAllowlist: [],
+      digest: DEFAULT_DIGEST_SETTINGS,
+    });
+
+    expect(isValidIanaTimeZone("America/New_York")).toBe(true);
+    expect(isValidIanaTimeZone("UTC")).toBe(true);
+    expect(isValidIanaTimeZone("Mars/Olympus")).toBe(false);
+    expect(
+      DigestSettingsSchema.safeParse({
+        maxItems: 2,
+      }).success,
+    ).toBe(false);
+    expect(
+      DigestSettingsSchema.safeParse({
+        maxItems: 16,
+      }).success,
+    ).toBe(false);
+    expect(
+      DigestSettingsSchema.safeParse({
+        timezone: "Invalid/Zone",
+      }).success,
+    ).toBe(false);
+    expect(
+      DigestSettingsSchema.parse({
+        enabled: true,
+        cadence: "weekly",
+        localSendHour: 9,
+        weeklyDay: 3,
+        timezone: "Europe/Berlin",
+        maxItems: 10,
+        channels: { email: true, telegram: true },
+      }),
+    ).toEqual({
+      enabled: true,
+      cadence: "weekly",
+      localSendHour: 9,
+      weeklyDay: 3,
+      timezone: "Europe/Berlin",
+      maxItems: 10,
+      projectId: null,
+      channels: { email: true, telegram: true },
     });
 
     expect(

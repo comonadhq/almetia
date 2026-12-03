@@ -64,6 +64,8 @@ import {
   type Citation,
   CreateRecallCardInputSchema,
   DailyReviewQueryInputSchema,
+  DigestPreviewInputSchema,
+  DigestSendTestInputSchema,
   DocumentProgressUpdateInputSchema,
   ExportCreateInputSchema,
   ExportRestoreInputSchema,
@@ -133,6 +135,7 @@ import {
   createPortalSession,
   getSpaceBillingStatus,
 } from "../services/billing";
+import { previewSpaceDigest, sendTestSpaceDigest } from "../services/digests";
 import {
   askGhostreaderWithAi,
   createHighlightAndIndex,
@@ -6616,6 +6619,50 @@ export const appRouter = createTRPCRouter({
           ctx.telegramDeps,
         );
       }),
+  }),
+
+  digests: createTRPCRouter({
+    preview: scopedProcedure("recall:read")
+      .meta({
+        agentPolicy: { access: "owner_only" },
+        rest: { method: "GET", path: "/digests/preview" },
+        mcp: {
+          tool: "digests_preview",
+          title: "Preview Study Digest",
+          description:
+            "Renders a deterministic study digest preview for this Space without sending or recording exposure events.",
+          readOnly: true,
+          idempotent: true,
+        },
+        scope: "recall:read",
+        lapsedAccess: "allow",
+        inputSchema: DigestPreviewInputSchema,
+      })
+      .input(DigestPreviewInputSchema.default({}))
+      .query(({ ctx, input }) =>
+        previewSpaceDigest(ctx.spaceDb, ctx.principal, input, ctx.digestDeps),
+      ),
+
+    sendTest: scopedProcedure("recall:write")
+      .meta({
+        agentPolicy: { access: "owner_only" },
+        rest: { method: "POST", path: "/digests/send-test" },
+        mcp: {
+          tool: "digests_send_test",
+          title: "Send Test Study Digest",
+          description:
+            "Sends an isolated test study digest over email or linked Telegram without touching scheduled delivery slots or review events.",
+          readOnly: false,
+          idempotent: false,
+        },
+        scope: "recall:write",
+        lapsedAccess: "block",
+        inputSchema: DigestSendTestInputSchema,
+      })
+      .input(DigestSendTestInputSchema.default({ channel: "email" }))
+      .mutation(({ ctx, input }) =>
+        sendTestSpaceDigest(ctx.spaceDb, ctx.principal, input, ctx.digestDeps),
+      ),
   }),
 
   sync: createTRPCRouter({

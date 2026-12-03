@@ -258,11 +258,6 @@ function readPendingReviewOverlay(
           break;
         }
         case "exposure": {
-          const key = mobileLearningSubjectKey(event.subject);
-          const prev = queuedLastSeenBySubject.get(key);
-          if (prev === undefined || reviewedAt.getTime() > prev.getTime()) {
-            queuedLastSeenBySubject.set(key, reviewedAt);
-          }
           break;
         }
         default: {
@@ -811,7 +806,7 @@ export function readVerifiedMobileReviewSession(params: {
       if (prev === undefined || reviewedAt.getTime() > prev.getTime()) {
         lastReflectedBySubject.set(key, reviewedAt);
       }
-    } else {
+    } else if (event.mode === "rediscover" || event.mode === "recall") {
       recordLastSeen(key, reviewedAt);
     }
   }

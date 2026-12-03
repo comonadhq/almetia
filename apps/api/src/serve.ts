@@ -70,6 +70,12 @@ const app = createApiApp({
     botUsername: process.env.TELEGRAM_BOT_USERNAME,
     webhookSecret: process.env.TELEGRAM_WEBHOOK_SECRET,
   },
+  digests: {
+    resendApiKey: process.env.RESEND_API_KEY,
+    resendFromEmail: process.env.RESEND_FROM_EMAIL,
+    telegramBotToken: process.env.TELEGRAM_BOT_TOKEN,
+    appBaseUrl: process.env.ALMETIA_APP_URL ?? corsOrigins[0],
+  },
 });
 
 const hostname = process.env.HOST ?? "0.0.0.0";

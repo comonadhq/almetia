@@ -182,7 +182,8 @@
     ],
     "packages/domain-recall/src/**": [
       "tooling/e2e/pilot-m4/learning.test.ts",
-      "tooling/e2e/pilot-m4/review-flow.test.ts"
+      "tooling/e2e/pilot-m4/review-flow.test.ts",
+      "tooling/e2e/pilot-m7/index.test.ts"
     ],
     "packages/domain-ingestion/src/**": [
       "tooling/e2e/pilot-m5/imports.test.ts",
@@ -240,6 +241,20 @@
       "apps/api/src/doors.test.ts",
       "apps/api/src/ingestion.test.ts",
       "tooling/e2e/pilot-m7/youtube.test.ts"
+    ],
+    "apps/api/src/services/digests.ts": [
+      "apps/api/src/doors.test.ts",
+      "apps/api/src/services/digests.test.ts",
+      "tooling/e2e/pilot-m7/index.test.ts"
+    ],
+    "apps/tasks/src/trigger/digests.ts": [
+      "apps/tasks/src/trigger/digests.test.ts",
+      "tooling/e2e/pilot-m7/index.test.ts"
+    ],
+    "apps/app/src/components/settings/digest-preferences-card.tsx": [
+      "apps/app/src/test/digest-preferences.test.tsx",
+      "tooling/ui-controls.test.ts",
+      "tooling/e2e/pilot-m7/index.test.ts"
     ],
     "apps/api/src/webhooks/resend-inbound.ts": [
       "apps/api/src/webhooks/resend-inbound.test.ts",

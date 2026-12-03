@@ -202,6 +202,7 @@
         "@almetia/db": "workspace:*",
         "@almetia/domain-ai": "workspace:*",
         "@almetia/domain-ingestion": "workspace:*",
+        "@almetia/domain-recall": "workspace:*",
         "@almetia/jobs": "workspace:*",
         "@almetia/logger": "workspace:*",
         "@almetia/schemas": "workspace:*",
