@@ -12,6 +12,7 @@ import {
   highlights,
   knowledgeLinks,
   notes,
+  projects,
   recallCards,
   type SpaceDb,
   spaces,
@@ -2374,5 +2375,148 @@ describe("apps/tasks capture replay, URL status sync, and 30-day purge", () => {
       where space_id = ${spaceId} and highlight_id = ${privateHighlightId} and deleted_at is null
     `;
     expect(leakedShMemberships.map((r) => r.project_id)).toEqual([projectB]);
+  });
+
+  test("replays +alias emails with attachments into the matching Project and sets resolvedToInbox for unknown aliases", async () => {
+    const uniq = Date.now();
+    const matchClaim = randomUUID();
+    const fallbackClaim = randomUUID();
+
+    const [spaceRow] = await spaceDb.db
+      .select({ inboxSlug: spaces.inboxSlug })
+      .from(spaces)
+      .where(eq(spaces.id, spaceId))
+      .limit(1);
+    if (spaceRow === undefined) {
+      throw new Error("Expected Space inboxSlug");
+    }
+
+    const seeded = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const [proj] = await tx
+          .insert(projects)
+          .values({
+            spaceId,
+            name: `B24 Replay Project ${uniq}`,
+            emailAlias: `b24-${String(uniq).slice(-6)}`,
+          })
+          .returning({ id: projects.id, emailAlias: projects.emailAlias });
+        if (proj === undefined || proj.emailAlias === null) {
+          throw new Error("Expected Project with emailAlias");
+        }
+
+        const matchPayload = {
+          kind: "email",
+          emailId: `b24-replay-match-${uniq}`,
+          from: "editor@example.com",
+          to: [`${spaceRow.inboxSlug}+${proj.emailAlias}@inbox.almetia.com`],
+          subject: `B24 Replay Matched ${uniq}`,
+          attachments: [
+            {
+              id: "att_md",
+              filename: "notes.md",
+              content_type: "text/markdown",
+            },
+          ],
+        };
+        const resA = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'email', ${`b24-replay-match-${uniq}`}, 'db24a', ${JSON.stringify(matchPayload)}::jsonb)
+          returning id::text as id
+        `);
+        const matchEventId = String(Array.from(resA)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${matchEventId}::uuid, ${matchClaim}::uuid, 300)
+        `);
+
+        const fallbackPayload = {
+          kind: "email",
+          emailId: `b24-replay-fallback-${uniq}`,
+          from: "editor@example.com",
+          to: [`${spaceRow.inboxSlug}+no-such-alias@inbox.almetia.com`],
+          subject: `B24 Replay Fallback ${uniq}`,
+          attachments: [],
+        };
+        const resB = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'email', ${`b24-replay-fallback-${uniq}`}, 'db24b', ${JSON.stringify(fallbackPayload)}::jsonb)
+          returning id::text as id
+        `);
+        const fallbackEventId = String(Array.from(resB)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${fallbackEventId}::uuid, ${fallbackClaim}::uuid, 300)
+        `);
+
+        return {
+          projectId: proj.id,
+          emailAlias: proj.emailAlias,
+          matchEventId,
+          fallbackEventId,
+        };
+      },
+    );
+
+    const matchReplay = await executeCaptureReplay(
+      {
+        spaceId,
+        captureEventId: seeded.matchEventId,
+        claimToken: matchClaim,
+      },
+      {
+        spaceDb,
+        fetchReceivedEmail: async (emailId) => ({
+          id: emailId,
+          from: "editor@example.com",
+          to: [`${spaceRow.inboxSlug}+${seeded.emailAlias}@inbox.almetia.com`],
+          subject: `B24 Replay Matched ${uniq}`,
+          html: "<p>Replay body content.</p>",
+        }),
+        fetchEmailAttachments: async () => [
+          {
+            id: "att_md",
+            filename: "notes.md",
+            content_type: "text/markdown",
+            download_url: "https://attachments.example.com/notes.md",
+          },
+        ],
+        downloadAttachmentBytes: async () =>
+          new Uint8Array(
+            Buffer.from("# Replay Memo\n\nAttached markdown body.", "utf8"),
+          ),
+      },
+    );
+    expect(matchReplay.outcome).toBe("completed");
+
+    const attachedDocs = await spaceDb.client<{ document_id: string }[]>`
+      select document_id::text as document_id from public.project_items
+      where space_id = ${spaceId} and project_id = ${seeded.projectId} and deleted_at is null
+    `;
+    expect(attachedDocs).toHaveLength(2);
+
+    const fallbackReplay = await executeCaptureReplay(
+      {
+        spaceId,
+        captureEventId: seeded.fallbackEventId,
+        claimToken: fallbackClaim,
+      },
+      {
+        spaceDb,
+        fetchReceivedEmail: async (emailId) => ({
+          id: emailId,
+          from: "editor@example.com",
+          to: [`${spaceRow.inboxSlug}+no-such-alias@inbox.almetia.com`],
+          subject: `B24 Replay Fallback ${uniq}`,
+          html: "<p>Fallback body content.</p>",
+        }),
+      },
+    );
+    expect(fallbackReplay.outcome).toBe("completed");
+
+    const fallbackRow = await spaceDb.client<{ resolved_to_inbox: boolean }[]>`
+      select resolved_to_inbox from public.capture_events where id = ${seeded.fallbackEventId}::uuid
+    `;
+    expect(fallbackRow[0]?.resolved_to_inbox).toBe(true);
   });
 });

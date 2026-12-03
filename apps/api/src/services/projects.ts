@@ -21,6 +21,7 @@ export interface ProjectSummaryDto {
   readonly spaceId: string;
   readonly name: string;
   readonly descriptionMarkdown: string;
+  readonly emailAlias: string | null;
   readonly status: ProjectStatus;
   readonly learningPaused: boolean;
   readonly documentCount: number;
@@ -97,6 +98,39 @@ function asProjectStatus(value: string): ProjectStatus {
   return value === "archived" ? "archived" : "active";
 }
 
+function extractPgConstraintName(error: unknown): string | null {
+  let current: unknown = error;
+  for (
+    let depth = 0;
+    depth < 4 && current !== null && current !== undefined;
+    depth += 1
+  ) {
+    if (typeof current === "object") {
+      if (
+        "constraint_name" in current &&
+        typeof current.constraint_name === "string"
+      ) {
+        return current.constraint_name;
+      }
+      if ("constraint" in current && typeof current.constraint === "string") {
+        return current.constraint;
+      }
+      current = "cause" in current ? current.cause : null;
+    } else {
+      break;
+    }
+  }
+  return null;
+}
+
+function projectUniqueConflictMessage(error: unknown): string {
+  const constraint = extractPgConstraintName(error);
+  if (constraint === "projects_space_email_alias_uidx") {
+    return "A Project with this email alias already exists";
+  }
+  return "A Project with this name already exists";
+}
+
 function isPgErrorCode(error: unknown, code: string): boolean {
   let current: unknown = error;
   for (
@@ -156,6 +190,7 @@ function serializeProject(
     readonly spaceId: string;
     readonly name: string;
     readonly descriptionMarkdown: string;
+    readonly emailAlias: string | null;
     readonly status: string;
     readonly learningPaused: boolean;
     readonly syncSeq: number;
@@ -174,6 +209,7 @@ function serializeProject(
     spaceId: row.spaceId,
     name: row.name,
     descriptionMarkdown: row.descriptionMarkdown,
+    emailAlias: row.emailAlias,
     status: asProjectStatus(row.status),
     learningPaused: row.learningPaused,
     documentCount: counts.documentCount,
@@ -192,6 +228,7 @@ export async function createProject(
   input: {
     readonly name: string;
     readonly descriptionMarkdown: string;
+    readonly emailAlias?: string | null | undefined;
   },
 ): Promise<ProjectOutcome<ProjectSummaryDto>> {
   const trimmedName = input.name.trim();
@@ -203,6 +240,7 @@ export async function createProject(
           spaceId,
           name: trimmedName,
           descriptionMarkdown: input.descriptionMarkdown,
+          emailAlias: input.emailAlias ?? null,
         })
         .returning(),
     );
@@ -222,7 +260,7 @@ export async function createProject(
     if (isPgErrorCode(error, "23505")) {
       return {
         kind: "conflict",
-        message: "A Project with this name already exists",
+        message: projectUniqueConflictMessage(error),
       };
     }
     throw error;
@@ -236,6 +274,7 @@ export async function updateProject(
     readonly id: string;
     readonly name?: string | undefined;
     readonly descriptionMarkdown?: string | undefined;
+    readonly emailAlias?: string | null | undefined;
     readonly status?: ProjectStatus | undefined;
     readonly learningPaused?: boolean | undefined;
   },
@@ -260,6 +299,7 @@ export async function updateProject(
   const patch: {
     name?: string;
     descriptionMarkdown?: string;
+    emailAlias?: string | null;
     status?: ProjectStatus;
     learningPaused?: boolean;
   } = {};
@@ -268,6 +308,9 @@ export async function updateProject(
   }
   if (input.descriptionMarkdown !== undefined) {
     patch.descriptionMarkdown = input.descriptionMarkdown;
+  }
+  if (input.emailAlias !== undefined) {
+    patch.emailAlias = input.emailAlias;
   }
   if (input.status !== undefined) {
     patch.status = input.status;
@@ -301,7 +344,7 @@ export async function updateProject(
       if (isPgErrorCode(error, "23505")) {
         return {
           kind: "conflict",
-          message: "A Project with this name already exists",
+          message: projectUniqueConflictMessage(error),
         };
       }
       throw error;

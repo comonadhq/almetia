@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { HighlightProvenanceSchema } from "./highlights";
 import { type KnowledgeEntityType, KnowledgeEntityTypeSchema } from "./notes";
-import { ProjectStatusSchema } from "./projects";
+import { ProjectEmailAliasSchema, ProjectStatusSchema } from "./projects";
 import {
   ExposureSurfaceSchema,
   LearningEnrolmentStatusSchema,
@@ -96,6 +96,7 @@ export const ExportProjectSchema = z.strictObject({
   descriptionMarkdown: z.string(),
   status: ProjectStatusSchema,
   learningPaused: z.boolean(),
+  emailAlias: ProjectEmailAliasSchema.nullable().optional(),
   createdAt: IsoDatetimeSchema,
   updatedAt: IsoDatetimeSchema,
 });

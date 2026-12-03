@@ -1,4 +1,5 @@
 export * from "./apple-books";
+export * from "./attachments";
 export * from "./canonical";
 export * from "./feeds";
 export * from "./kindle-clippings";

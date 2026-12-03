@@ -87,6 +87,7 @@ import {
   NoteListInputSchema,
   NoteSlugSchema,
   NoteUpdateInputSchema,
+  parseSpaceSettings,
   ProjectCreateInputSchema,
   ProjectIdInputSchema,
   ProjectItemsChangeInputSchema,
@@ -1032,6 +1033,7 @@ export const appRouter = createTRPCRouter({
                   inboxSlug: spaces.inboxSlug,
                   inboxSlugRotatedAt: spaces.inboxSlugRotatedAt,
                   plan: spaces.plan,
+                  settings: spaces.settings,
                   createdAt: spaces.createdAt,
                 })
                 .from(spaces)
@@ -1061,6 +1063,7 @@ export const appRouter = createTRPCRouter({
           inboxSlug: row.inboxSlug,
           inboxSlugRotatedAt: row.inboxSlugRotatedAt?.toISOString() ?? null,
           plan: row.plan,
+          settings: parseSpaceSettings(row.settings),
           createdAt: row.createdAt.toISOString(),
         };
       }),
@@ -5831,7 +5834,7 @@ export const appRouter = createTRPCRouter({
           tool: "projects_update",
           title: "Update Project",
           description:
-            "Updates a Project name, descriptionMarkdown, status, or learningPaused.",
+            "Updates a Project name, descriptionMarkdown, emailAlias, status, or learningPaused.",
           readOnly: false,
         },
         scope: "projects:write",

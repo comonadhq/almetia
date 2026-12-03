@@ -1,10 +1,15 @@
 import { describe, expect, test } from "bun:test";
 import {
+  EmailAllowlistRuleSchema,
+  ExportProjectSchema,
   fromLearningSubjectColumns,
   fromSubjectColumns,
+  parseSpaceSettings,
   ProjectCreateInputSchema,
+  ProjectEmailAliasSchema,
   ProjectItemsChangeInputSchema,
   resolveProjectHighlights,
+  SpaceSettingsSchema,
   toSubjectColumns,
 } from "./index";
 
@@ -75,6 +80,45 @@ describe("Project schemas", () => {
         items: [],
       }).success,
     ).toBe(false);
+
+    expect(ProjectEmailAliasSchema.parse("  AI-Research  ")).toBe(
+      "ai-research",
+    );
+    expect(ProjectEmailAliasSchema.safeParse("-bad").success).toBe(false);
+    expect(ProjectEmailAliasSchema.safeParse("bad_alias").success).toBe(false);
+    expect(
+      ExportProjectSchema.parse({
+        id: PROJECT_1,
+        name: "AI",
+        descriptionMarkdown: "",
+        status: "active",
+        learningPaused: false,
+        emailAlias: "ai-research",
+        createdAt: "2026-12-01T00:00:00.000Z",
+        updatedAt: "2026-12-01T00:00:00.000Z",
+      }).emailAlias,
+    ).toBe("ai-research");
+
+    expect(EmailAllowlistRuleSchema.parse("  @Substack.COM ")).toBe(
+      "@substack.com",
+    );
+    expect(EmailAllowlistRuleSchema.parse("News@Example.Org")).toBe(
+      "news@example.org",
+    );
+    expect(EmailAllowlistRuleSchema.safeParse("not-valid").success).toBe(false);
+    expect(
+      SpaceSettingsSchema.parse({
+        onboardingDismissed: false,
+        onboardingDismissedAt: null,
+        dailyRecallLimit: 15,
+        timezone: null,
+      }).emailAllowlist,
+    ).toEqual([]);
+    expect(
+      parseSpaceSettings({
+        emailAllowlist: ["@Substack.com", "bad-entry", "@substack.com"],
+      }).emailAllowlist,
+    ).toEqual(["@substack.com"]);
   });
 });
 

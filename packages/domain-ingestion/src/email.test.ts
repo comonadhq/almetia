@@ -1,0 +1,235 @@
+import { describe, expect, test } from "bun:test";
+import { deflateRawSync } from "node:zlib";
+import { parseInboundNewsletter } from "@almetia/connectors";
+import {
+  buildEmailImportBatchWithAttachments,
+  downloadAttachmentBytesGuarded,
+  parseResendEmailAttachmentList,
+} from "./email";
+
+function buildMinimalPdf(text: string): Uint8Array {
+  const escaped = text.replace(/([()\\])/g, "\\$1");
+  const stream = `BT /F1 12 Tf (${escaped}) Tj ET`;
+  const pdf = [
+    "%PDF-1.4",
+    "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj",
+    "2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj",
+    "3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R >> endobj",
+    `4 0 obj << /Length ${String(stream.length)} >> stream\n${stream}\nendstream endobj`,
+    "%%EOF",
+  ].join("\n");
+  return new Uint8Array(Buffer.from(pdf, "utf8"));
+}
+
+function buildMinimalZip(
+  entries: readonly { name: string; data: Uint8Array }[],
+): Uint8Array {
+  const localParts: Buffer[] = [];
+  const centralParts: Buffer[] = [];
+  let offset = 0;
+
+  for (const entry of entries) {
+    const nameBuf = Buffer.from(entry.name, "utf8");
+    const compressed = deflateRawSync(entry.data);
+    const localHeader = Buffer.alloc(30);
+    localHeader.writeUInt32LE(0x04034b50, 0);
+    localHeader.writeUInt16LE(20, 4);
+    localHeader.writeUInt16LE(0, 6);
+    localHeader.writeUInt16LE(8, 8);
+    localHeader.writeUInt32LE(0, 14);
+    localHeader.writeUInt32LE(compressed.length, 18);
+    localHeader.writeUInt32LE(entry.data.byteLength, 22);
+    localHeader.writeUInt16LE(nameBuf.length, 26);
+    localHeader.writeUInt16LE(0, 28);
+
+    const centralHeader = Buffer.alloc(46);
+    centralHeader.writeUInt32LE(0x02014b50, 0);
+    centralHeader.writeUInt16LE(20, 4);
+    centralHeader.writeUInt16LE(20, 6);
+    centralHeader.writeUInt16LE(0, 8);
+    centralHeader.writeUInt16LE(8, 10);
+    centralHeader.writeUInt32LE(0, 16);
+    centralHeader.writeUInt32LE(compressed.length, 20);
+    centralHeader.writeUInt32LE(entry.data.byteLength, 24);
+    centralHeader.writeUInt16LE(nameBuf.length, 28);
+    centralHeader.writeUInt16LE(0, 30);
+    centralHeader.writeUInt16LE(0, 32);
+    centralHeader.writeUInt32LE(offset, 42);
+
+    localParts.push(localHeader, nameBuf, compressed);
+    centralParts.push(centralHeader, nameBuf);
+    offset += localHeader.length + nameBuf.length + compressed.length;
+  }
+
+  const centralBuf = Buffer.concat(centralParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(centralBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+
+  return new Uint8Array(Buffer.concat([...localParts, centralBuf, eocd]));
+}
+
+function buildMinimalEpub(title: string, bodyText: string): Uint8Array {
+  const containerXml = `<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>`;
+  const opf = `<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>${title}</dc:title><dc:creator>Ada Lovelace</dc:creator></metadata><manifest><item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="ch1"/></spine></package>`;
+  const xhtml = `<html><body><h1>${title}</h1><p>${bodyText}</p></body></html>`;
+  return buildMinimalZip([
+    { name: "META-INF/container.xml", data: Buffer.from(containerXml, "utf8") },
+    { name: "OEBPS/content.opf", data: Buffer.from(opf, "utf8") },
+    { name: "OEBPS/ch1.xhtml", data: Buffer.from(xhtml, "utf8") },
+  ]);
+}
+
+describe("@almetia/domain-ingestion email attachments", () => {
+  test("downloadAttachmentBytesGuarded rejects http:, private/loopback targets, and metadata IPs [criterion:B24-ATTACH-1]", async () => {
+    await expect(
+      downloadAttachmentBytesGuarded("http://example.com/report.pdf"),
+    ).rejects.toThrow();
+
+    await expect(
+      downloadAttachmentBytesGuarded("https://127.0.0.1/secret.pdf"),
+    ).rejects.toThrow();
+
+    await expect(
+      downloadAttachmentBytesGuarded(
+        "https://169.254.169.254/latest/meta-data",
+      ),
+    ).rejects.toThrow();
+
+    await expect(
+      downloadAttachmentBytesGuarded("https://10.0.0.1/internal.pdf"),
+    ).rejects.toThrow();
+  });
+
+  test("parseResendEmailAttachmentList parses both raw arrays and Resend { data } envelopes", () => {
+    const parsed = parseResendEmailAttachmentList({
+      data: [
+        {
+          id: "att_1",
+          filename: "brief.pdf",
+          content_type: "application/pdf",
+          download_url: "https://cdn.example.com/brief.pdf",
+        },
+        { id: "att_bad", filename: "" },
+      ],
+    });
+    expect(parsed).toEqual([
+      {
+        id: "att_1",
+        filename: "brief.pdf",
+        content_type: "application/pdf",
+        download_url: "https://cdn.example.com/brief.pdf",
+        content: null,
+      },
+    ]);
+  });
+
+  test("buildEmailImportBatchWithAttachments extracts PDF, EPUB, and Markdown while isolating corrupt/unsupported attachments and omitting empty parent body", async () => {
+    const parsedWithBody = parseInboundNewsletter({
+      from: '"Research Desk" <editor@trusted.example>',
+      to: ["abc2345678+research@inbox.almetia.com"],
+      subject: "Quarterly Packet",
+      text: "Please review the attached reports.",
+      messageId: "<packet-1@trusted.example>",
+    });
+
+    const pdfBytes = buildMinimalPdf("Quarterly margins expanded 14 percent.");
+    const epubBytes = buildMinimalEpub(
+      "Systems Monograph",
+      "Deep modules hide complexity behind simple interfaces.",
+    );
+
+    const built = await buildEmailImportBatchWithAttachments({
+      parsedNewsletter: parsedWithBody,
+      emailKey: "email_packet_1",
+      attachments: [
+        {
+          id: "a1",
+          filename: "margins.pdf",
+          content_type: "application/pdf",
+          download_url: "https://files.example.com/margins.pdf",
+        },
+        {
+          id: "a2",
+          filename: "monograph.epub",
+          content_type: "application/epub+zip",
+          download_url: "https://files.example.com/monograph.epub",
+        },
+        {
+          id: "a3",
+          filename: "notes.md",
+          content_type: "text/markdown",
+          content: Buffer.from(
+            "# Field Notes\n\nObserved stable latency.",
+            "utf8",
+          ).toString("base64"),
+        },
+        {
+          id: "a4",
+          filename: "logo.png",
+          content_type: "image/png",
+          download_url: "https://files.example.com/logo.png",
+        },
+        {
+          id: "a5",
+          filename: "broken.pdf",
+          content_type: "application/pdf",
+          download_url: "https://files.example.com/broken.pdf",
+        },
+      ],
+      downloadBytes: async (url) => {
+        if (url.endsWith("margins.pdf")) return pdfBytes;
+        if (url.endsWith("monograph.epub")) return epubBytes;
+        if (url.endsWith("broken.pdf"))
+          return new Uint8Array(Buffer.from("not-a-pdf"));
+        throw new Error(`Unexpected download ${url}`);
+      },
+    });
+
+    expect(built.attachmentsExtracted).toBe(3);
+    expect(built.attachmentsSkipped).toBe(2);
+    expect(built.batch.documents.map((d) => d.kind)).toEqual([
+      "newsletter",
+      "pdf",
+      "epub",
+      "web",
+    ]);
+    expect(built.batch.documents[1]?.htmlContent).toContain(
+      "Quarterly margins expanded 14 percent.",
+    );
+    expect(built.batch.documents[2]?.title).toBe("Systems Monograph");
+    expect(built.batch.documents[2]?.author).toBe("Ada Lovelace");
+
+    const parsedEmptyBody = parseInboundNewsletter({
+      from: "reader@trusted.example",
+      to: ["abc2345678@inbox.almetia.com"],
+      subject: "Attachment Only",
+      text: "",
+      html: null,
+      messageId: "<attach-only@trusted.example>",
+    });
+    const builtEmptyParent = await buildEmailImportBatchWithAttachments({
+      parsedNewsletter: parsedEmptyBody,
+      emailKey: "email_attach_only",
+      attachments: [
+        {
+          id: "a1",
+          filename: "brief.txt",
+          content_type: "text/plain",
+          content: Buffer.from("Standalone plain text memo.", "utf8").toString(
+            "base64",
+          ),
+        },
+      ],
+    });
+    expect(builtEmptyParent.attachmentsExtracted).toBe(1);
+    expect(builtEmptyParent.batch.documents).toHaveLength(1);
+    expect(builtEmptyParent.batch.documents[0]?.kind).toBe("web");
+    expect(builtEmptyParent.batch.documents[0]?.htmlContent).toBe(
+      "Standalone plain text memo.",
+    );
+  });
+});

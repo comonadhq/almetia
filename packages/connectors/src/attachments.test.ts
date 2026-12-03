@@ -1,0 +1,381 @@
+import { describe, expect, test } from "bun:test";
+import { deflateRawSync, deflateSync } from "node:zlib";
+import {
+  extractEmailAttachment,
+  extractInboxRecipientFromRecipients,
+  extractInboxSlugFromRecipients,
+  extractSenderAddress,
+  MAX_EMAIL_ATTACHMENT_WIRE_BYTES,
+  matchesEmailAllowlist,
+  parseInboundNewsletter,
+} from "./index";
+
+function buildZipBuffer(
+  entries: readonly {
+    readonly name: string;
+    readonly content: Buffer | string;
+    readonly compress?: boolean;
+    readonly fakeUncompressedSize?: number;
+  }[],
+): Buffer {
+  const localParts: Buffer[] = [];
+  const centralParts: Buffer[] = [];
+  let offset = 0;
+
+  for (const entry of entries) {
+    const nameBuf = Buffer.from(entry.name, "utf8");
+    const rawBuf = Buffer.isBuffer(entry.content)
+      ? entry.content
+      : Buffer.from(entry.content, "utf8");
+    const method = entry.compress ? 8 : 0;
+    const dataBuf = entry.compress ? deflateRawSync(rawBuf) : rawBuf;
+    const reportedUncompressed = entry.fakeUncompressedSize ?? rawBuf.length;
+
+    const localHeader = Buffer.alloc(30);
+    localHeader.writeUInt32LE(0x04034b50, 0);
+    localHeader.writeUInt16LE(20, 4);
+    localHeader.writeUInt16LE(0, 6);
+    localHeader.writeUInt16LE(method, 8);
+    localHeader.writeUInt32LE(dataBuf.length, 18);
+    localHeader.writeUInt32LE(reportedUncompressed, 22);
+    localHeader.writeUInt16LE(nameBuf.length, 26);
+    localHeader.writeUInt16LE(0, 28);
+
+    localParts.push(localHeader, nameBuf, dataBuf);
+
+    const centralHeader = Buffer.alloc(46);
+    centralHeader.writeUInt32LE(0x02014b50, 0);
+    centralHeader.writeUInt16LE(20, 4);
+    centralHeader.writeUInt16LE(20, 6);
+    centralHeader.writeUInt16LE(0, 8);
+    centralHeader.writeUInt16LE(method, 10);
+    centralHeader.writeUInt32LE(dataBuf.length, 20);
+    centralHeader.writeUInt32LE(reportedUncompressed, 24);
+    centralHeader.writeUInt16LE(nameBuf.length, 28);
+    centralHeader.writeUInt16LE(0, 30);
+    centralHeader.writeUInt16LE(0, 32);
+    centralHeader.writeUInt32LE(offset, 42);
+
+    centralParts.push(centralHeader, nameBuf);
+    offset += localHeader.length + nameBuf.length + dataBuf.length;
+  }
+
+  const centralDir = Buffer.concat(centralParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(centralDir.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(0, 20);
+
+  return Buffer.concat([...localParts, centralDir, eocd]);
+}
+
+function buildMinimalPdf(
+  lines: readonly string[],
+  options?: {
+    readonly compress?: boolean;
+    readonly title?: string;
+    readonly extraPages?: number;
+    readonly encrypted?: boolean;
+  },
+): Buffer {
+  const ops = [
+    "BT",
+    "/F1 12 Tf",
+    ...lines.map((line, idx) =>
+      idx === 0 ? `(${line}) Tj` : `T* (${line}) Tj`,
+    ),
+    "ET",
+  ].join("\n");
+  const rawStream = Buffer.from(ops, "latin1");
+  const streamBytes = options?.compress ? deflateSync(rawStream) : rawStream;
+  const filterSpec = options?.compress ? "/Filter /FlateDecode " : "";
+  const extraPageObjects = Array.from(
+    { length: options?.extraPages ?? 0 },
+    (_, i) => `${i + 10} 0 obj\n<< /Type /Page >>\nendobj\n`,
+  ).join("");
+  const encryptDict = options?.encrypted ? "/Encrypt 99 0 R " : "";
+  const titleDict = options?.title ? `/Title (${options.title}) ` : "";
+
+  const head = Buffer.from(
+    `%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R ${encryptDict}${titleDict}>>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n3 0 obj\n<< /Type /Page /Contents 4 0 R >>\nendobj\n${extraPageObjects}4 0 obj\n<< ${filterSpec}/Length ${streamBytes.length} >>\nstream\n`,
+    "latin1",
+  );
+  const tail = Buffer.from("\nendstream\nendobj\n%%EOF\n", "latin1");
+  return Buffer.concat([head, streamBytes, tail]);
+}
+
+function buildMinimalEpub(
+  chapters: readonly { readonly name: string; readonly html: string }[],
+): Buffer {
+  const manifestItems = chapters
+    .map(
+      (ch, i) =>
+        `<item id="c${i}" href="${ch.name}" media-type="application/xhtml+xml"/>`,
+    )
+    .join("");
+  const spineItems = chapters
+    .map((_, i) => `<itemref idref="c${i}"/>`)
+    .join("");
+  const opf = `<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Pocket Systems Handbook</dc:title>
+    <dc:creator>Edsger Dijkstra</dc:creator>
+  </metadata>
+  <manifest>${manifestItems}</manifest>
+  <spine>${spineItems}</spine>
+</package>`;
+  const container = `<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>`;
+
+  return buildZipBuffer([
+    { name: "mimetype", content: "application/epub+zip", compress: false },
+    { name: "META-INF/container.xml", content: container, compress: true },
+    { name: "OEBPS/content.opf", content: opf, compress: true },
+    ...chapters.map((ch) => ({
+      name: `OEBPS/${ch.name}`,
+      content: ch.html,
+      compress: true,
+    })),
+  ]);
+}
+
+describe("B24 +alias parsing, RFC 5322 allowlist, and bounded attachment extraction", () => {
+  test("parses inboxSlug+alias cleanly and prevents recipient display-name spoofing [prop:b24-email-project-alias]", () => {
+    expect(
+      extractInboxRecipientFromRecipients(
+        '"Fake fake000001@inbox.almetia.com" <abc2345678+ai-research@inbox.almetia.com>',
+      ),
+    ).toEqual({
+      inboxSlug: "abc2345678",
+      projectAlias: "ai-research",
+    });
+
+    expect(
+      extractInboxRecipientFromRecipients([
+        "abc2345678@inbox.almetia.com",
+        "abc2345678+Systems-Lab@inbox.almetia.com",
+      ]),
+    ).toEqual({
+      inboxSlug: "abc2345678",
+      projectAlias: "systems-lab",
+    });
+
+    expect(
+      extractInboxSlugFromRecipients("abc2345678+notes@inbox.almetia.com"),
+    ).toBe("abc2345678");
+
+    const parsed = parseInboundNewsletter({
+      from: "Editor <editor@journal.example.com>",
+      to: "abc2345678+reading-list@inbox.almetia.com",
+      subject: "Aliased Issue",
+      text: "Hello project.",
+    });
+    expect(parsed.inboxSlug).toBe("abc2345678");
+    expect(parsed.projectAlias).toBe("reading-list");
+  });
+
+  test("matches empty allowlist as allow-all and blocks RFC 5322 display-name spoofing [prop:b24-email-allowlist]", () => {
+    expect(matchesEmailAllowlist("anyone@anywhere.example.com", [])).toBe(true);
+
+    const rules = ["editor@stratechery.com", "@substack.com"];
+    expect(
+      matchesEmailAllowlist('"Ben Thompson" <Editor@Stratechery.com>', rules),
+    ).toBe(true);
+    expect(
+      matchesEmailAllowlist(
+        "Substack Digest (Weekly) <digest@substack.com>",
+        rules,
+      ),
+    ).toBe(true);
+    expect(
+      matchesEmailAllowlist(
+        '"editor@stratechery.com" <attacker@evil.example.com>',
+        rules,
+      ),
+    ).toBe(false);
+    expect(
+      matchesEmailAllowlist(
+        '"<editor@stratechery.com>" <attacker@evil.example.com>',
+        rules,
+      ),
+    ).toBe(false);
+    expect(
+      matchesEmailAllowlist(
+        "Spoof <editor@stratechery.com> <attacker@evil.example.com>",
+        rules,
+      ),
+    ).toBe(false);
+    expect(matchesEmailAllowlist("sender@evilsubstack.com", rules)).toBe(false);
+    expect(matchesEmailAllowlist("sender@sub.substack.com", rules)).toBe(false);
+    expect(extractSenderAddress("malformed <unclosed@example.com")).toBeNull();
+  });
+
+  test("extracts HTML, Markdown, plain text, compressed PDF, and EPUB attachments inline [prop:b24-email-attachments]", () => {
+    const htmlRes = extractEmailAttachment({
+      filename: "essay.html",
+      contentType: "text/html",
+      bytes: Buffer.from(
+        "<html><head><title>Deep Essay</title></head><body><h1>Deep Essay</h1><p>Hello world.</p><script>alert(1)</script></body></html>",
+      ),
+    });
+    expect(htmlRes.ok).toBe(true);
+    if (htmlRes.ok) {
+      expect(htmlRes.documentKind).toBe("web");
+      expect(htmlRes.title).toBe("Deep Essay");
+      expect(htmlRes.markdownBody).toContain("Hello world.");
+      expect(htmlRes.markdownBody).not.toContain("alert(1)");
+    }
+
+    const mdRes = extractEmailAttachment({
+      filename: "notes.md",
+      contentType: "text/markdown",
+      bytes: Buffer.from("# Field Notes\n\nKey takeaway."),
+    });
+    expect(mdRes.ok).toBe(true);
+    if (mdRes.ok) {
+      expect(mdRes.title).toBe("notes");
+      expect(mdRes.markdownBody).toContain("Key takeaway.");
+    }
+
+    const txtRes = extractEmailAttachment({
+      filename: "memo.txt",
+      contentType: "text/plain",
+      bytes: Buffer.from("Line one\r\nLine two"),
+    });
+    expect(txtRes.ok).toBe(true);
+    if (txtRes.ok) {
+      expect(txtRes.markdownBody).toBe("Line one\nLine two");
+    }
+
+    const pdfBytes = buildMinimalPdf(
+      ["Structured Concurrency", "Second paragraph line."],
+      { compress: true, title: "Concurrency Paper" },
+    );
+    const pdfRes = extractEmailAttachment({
+      filename: "paper.pdf",
+      contentType: "application/pdf",
+      bytes: pdfBytes,
+    });
+    expect(pdfRes.ok).toBe(true);
+    if (pdfRes.ok) {
+      expect(pdfRes.documentKind).toBe("pdf");
+      expect(pdfRes.title).toBe("Concurrency Paper");
+      expect(pdfRes.markdownBody).toContain("Structured Concurrency");
+      expect(pdfRes.markdownBody).toContain("Second paragraph line.");
+    }
+
+    const epubBytes = buildMinimalEpub([
+      {
+        name: "ch1.xhtml",
+        html: "<html><body><h1>Chapter 1</h1><p>First insight.</p></body></html>",
+      },
+      {
+        name: "ch2.xhtml",
+        html: "<html><body><h2>Chapter 2</h2><p>Second insight.</p></body></html>",
+      },
+    ]);
+    const epubRes = extractEmailAttachment({
+      filename: "handbook.epub",
+      contentType: "application/epub+zip",
+      bytes: epubBytes,
+    });
+    expect(epubRes.ok).toBe(true);
+    if (epubRes.ok) {
+      expect(epubRes.documentKind).toBe("epub");
+      expect(epubRes.title).toBe("Pocket Systems Handbook");
+      expect(epubRes.author).toBe("Edsger Dijkstra");
+      expect(epubRes.markdownBody).toContain("# Chapter 1");
+      expect(epubRes.markdownBody).toContain("Second insight.");
+    }
+  });
+
+  test("rejects oversized files, EPUB path traversal, ZIP bombs, excessive entries, and PDF bombs safely", () => {
+    const tooLarge = extractEmailAttachment({
+      filename: "huge.txt",
+      bytes: new Uint8Array(MAX_EMAIL_ATTACHMENT_WIRE_BYTES + 1),
+    });
+    expect(tooLarge.ok).toBe(false);
+    if (!tooLarge.ok) expect(tooLarge.code).toBe("too_large");
+
+    const traversalZip = buildZipBuffer([
+      { name: "../etc/passwd", content: "root:x:0:0" },
+    ]);
+    const traversalRes = extractEmailAttachment({
+      filename: "evil.epub",
+      bytes: traversalZip,
+    });
+    expect(traversalRes.ok).toBe(false);
+    if (!traversalRes.ok) expect(traversalRes.code).toBe("path_traversal");
+
+    const manyEntriesZip = buildZipBuffer(
+      Array.from({ length: 505 }, (_, i) => ({
+        name: `file-${i}.txt`,
+        content: "x",
+      })),
+    );
+    const manyEntriesRes = extractEmailAttachment({
+      filename: "many.epub",
+      bytes: manyEntriesZip,
+    });
+    expect(manyEntriesRes.ok).toBe(false);
+    if (!manyEntriesRes.ok) expect(manyEntriesRes.code).toBe("bomb_detected");
+
+    const sixMbZeros = Buffer.alloc(6 * 1024 * 1024, 0x41);
+    const zipBomb = buildZipBuffer([
+      {
+        name: "META-INF/container.xml",
+        content: sixMbZeros,
+        compress: true,
+        fakeUncompressedSize: 128,
+      },
+    ]);
+    const bombRes = extractEmailAttachment({
+      filename: "bomb.epub",
+      bytes: zipBomb,
+    });
+    expect(bombRes.ok).toBe(false);
+    if (!bombRes.ok) expect(bombRes.code).toBe("bomb_detected");
+
+    const manyPagesPdf = buildMinimalPdf(["Hi"], { extraPages: 505 });
+    const pdfPagesRes = extractEmailAttachment({
+      filename: "huge.pdf",
+      bytes: manyPagesPdf,
+    });
+    expect(pdfPagesRes.ok).toBe(false);
+    if (!pdfPagesRes.ok) expect(pdfPagesRes.code).toBe("bomb_detected");
+
+    const encryptedPdf = buildMinimalPdf(["Secret"], { encrypted: true });
+    const encryptedRes = extractEmailAttachment({
+      filename: "locked.pdf",
+      bytes: encryptedPdf,
+    });
+    expect(encryptedRes.ok).toBe(false);
+    if (!encryptedRes.ok) expect(encryptedRes.code).toBe("corrupt");
+
+    const pdfBombPayload = deflateSync(Buffer.alloc(21 * 1024 * 1024, 0x42));
+    const pdfBomb = Buffer.concat([
+      Buffer.from(
+        `%PDF-1.4\n1 0 obj\n<< /Filter /FlateDecode /Length ${pdfBombPayload.length} >>\nstream\n`,
+        "latin1",
+      ),
+      pdfBombPayload,
+      Buffer.from("\nendstream\nendobj\n%%EOF\n", "latin1"),
+    ]);
+    const pdfBombRes = extractEmailAttachment({
+      filename: "bomb.pdf",
+      bytes: pdfBomb,
+    });
+    expect(pdfBombRes.ok).toBe(false);
+    if (!pdfBombRes.ok) expect(pdfBombRes.code).toBe("bomb_detected");
+  });
+});

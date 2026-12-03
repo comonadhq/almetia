@@ -34,12 +34,20 @@ import {
 } from "@almetia/db";
 import { embedTextsWithFallback } from "@almetia/domain-ai";
 import {
+  attachDocumentsToProjectInTx,
+  buildEmailImportBatchWithAttachments,
   canonicalizeUrl,
   chunkMarkdown,
+  type DownloadAttachmentBytesFn,
+  type FetchEmailAttachmentsFn,
+  fetchResendEmailAttachments,
   findDocumentByCanonicalUrl,
   insertOpmlFeedSourcesInTx,
   materializeFeedEntryDocumentInTx,
+  parseResendEmailAttachmentList,
   persistImportBatch,
+  type ResendEmailAttachmentMeta,
+  resolveEmailProjectAliasInTx,
   sanitizeMarkdown,
 } from "@almetia/domain-ingestion";
 import {
@@ -91,6 +99,7 @@ export interface ReplayResendReceivedEmail {
   readonly text?: string | null | undefined;
   readonly message_id?: string | null | undefined;
   readonly created_at?: string | null | undefined;
+  readonly attachments?: readonly unknown[] | undefined;
 }
 
 export type ReplayFetchReceivedEmailFn = (
@@ -99,6 +108,8 @@ export type ReplayFetchReceivedEmailFn = (
 
 export interface CaptureReplayDeps extends CacheDocumentDeps {
   readonly fetchReceivedEmail?: ReplayFetchReceivedEmailFn;
+  readonly fetchEmailAttachments?: FetchEmailAttachmentsFn;
+  readonly downloadAttachmentBytes?: DownloadAttachmentBytesFn;
   readonly resendApiKey?: string;
   readonly jobTransport?: JobTransport;
 }
@@ -217,11 +228,13 @@ const ResendEnvelopeEmailPayloadSchema = z.object({
   text: z.string().nullable().optional(),
   messageId: z.string().nullable().optional(),
   receivedAt: z.string().nullable().optional(),
+  attachments: z.array(z.unknown()).optional(),
 });
 
 const EmailPayloadSchema = z.union([
   z.object({
     newsletter: InboundNewsletterPayloadSchema,
+    attachments: z.array(z.unknown()).optional(),
   }),
   ResendEnvelopeEmailPayloadSchema,
 ]);
@@ -238,6 +251,7 @@ const ReplayResendReceivedEmailSchema = z.object({
   text: z.string().nullable().optional(),
   message_id: z.string().nullable().optional(),
   created_at: z.string().nullable().optional(),
+  attachments: z.array(z.unknown()).optional(),
 });
 
 async function fetchResendReceivedEmailForReplay(
@@ -500,8 +514,6 @@ const UploadEnvelopeNewsletterHeaderSchema = z.object({
 async function parseImportBatchFromCapture(
   provider: CaptureProvider,
   payload: Readonly<Record<string, unknown>>,
-  deps: CaptureReplayDeps,
-  spaceInboxSlugs: ReadonlySet<string>,
   loadedUpload: ReplayLoadedUpload | null,
 ): Promise<CanonicalImportBatch | null> {
   switch (provider) {
@@ -611,69 +623,7 @@ async function parseImportBatchFromCapture(
         InboundNewsletterPayloadSchema.parse(stripCaptureEnvelopeKind(payload)),
       ).batch;
     }
-    case "email": {
-      const parsed = EmailPayloadSchema.parse(payload);
-      if ("newsletter" in parsed) {
-        return parseInboundNewsletter(parsed.newsletter).batch;
-      }
-      const hasInlineBody = Boolean(parsed.html?.trim() || parsed.text?.trim());
-      let fetched: ReplayResendReceivedEmail | null = null;
-      if (!hasInlineBody) {
-        const apiKey = deps.resendApiKey ?? process.env.RESEND_API_KEY;
-        const fetcher =
-          deps.fetchReceivedEmail ??
-          (apiKey !== undefined && apiKey.trim().length > 0
-            ? (emailId: string) =>
-                fetchResendReceivedEmailForReplay(emailId, apiKey)
-            : null);
-        if (fetcher === null) {
-          throw new Error(
-            "Resend API key is not configured for email capture replay",
-          );
-        }
-        fetched = await fetcher(parsed.emailId);
-      }
-      const fetchedRecipients =
-        fetched !== null
-          ? [
-              ...normalizeEmailRecipients(fetched.to),
-              ...(fetched.cc ?? []),
-              ...(fetched.bcc ?? []),
-              ...(fetched.received_for ?? []),
-            ]
-          : [];
-      if (fetched !== null) {
-        const matchesSpaceInbox = fetchedRecipients
-          .flatMap((entry) => entry.split(","))
-          .some((recipient) => {
-            const slug = extractInboxSlugFromRecipients(recipient);
-            return slug !== null && spaceInboxSlugs.has(slug);
-          });
-        if (!matchesSpaceInbox) {
-          throw new CaptureReplayRejectedError(
-            "email_recipient_mismatch",
-            "Fetched Resend email does not belong to this Space",
-          );
-        }
-      }
-      const recipients =
-        fetched !== null
-          ? fetchedRecipients
-          : normalizeEmailRecipients(parsed.to);
-      const newsletter: InboundNewsletterPayload = {
-        from: fetched?.from ?? parsed.from,
-        to: recipients.length > 0 ? recipients : parsed.to,
-        subject:
-          fetched?.subject?.trim() ||
-          parsed.subject?.trim() ||
-          "(Untitled newsletter)",
-        html: fetched?.html ?? parsed.html ?? null,
-        text: fetched?.text ?? parsed.text ?? null,
-        messageId: fetched?.message_id ?? parsed.messageId ?? null,
-        receivedAt: fetched?.created_at ?? parsed.receivedAt ?? null,
-      };
-      return parseInboundNewsletter(newsletter).batch;
-    }
+    case "email":
     case "web_clip":
     case "ios_share":
     case "api":
@@ -2032,11 +1982,241 @@ export async function executeCaptureReplay(
       };
     }
 
+    if (provider === "email") {
+      const parsedEmail = EmailPayloadSchema.parse(loaded.payload);
+      let newsletter: InboundNewsletterPayload;
+      let resolvedAttachments: readonly ResendEmailAttachmentMeta[] = [];
+
+      if ("newsletter" in parsedEmail) {
+        newsletter = parsedEmail.newsletter;
+        resolvedAttachments =
+          parsedEmail.attachments !== undefined
+            ? parseResendEmailAttachmentList(parsedEmail.attachments)
+            : [];
+      } else {
+        const hasInlineBody = Boolean(
+          parsedEmail.html?.trim() || parsedEmail.text?.trim(),
+        );
+        const apiKey = deps.resendApiKey ?? process.env.RESEND_API_KEY;
+        const emailFetcher =
+          deps.fetchReceivedEmail ??
+          (apiKey !== undefined && apiKey.trim().length > 0
+            ? (emailId: string) =>
+                fetchResendReceivedEmailForReplay(emailId, apiKey)
+            : null);
+
+        let fetched: ReplayResendReceivedEmail | null = null;
+        if (!hasInlineBody) {
+          if (emailFetcher === null) {
+            throw new Error(
+              "Resend API key is not configured for email capture replay",
+            );
+          }
+          fetched = await emailFetcher(parsedEmail.emailId);
+        }
+
+        const assertFetchedBelongsToSpace = (
+          email: ReplayResendReceivedEmail,
+        ): string[] => {
+          const emailRecipients = [
+            ...normalizeEmailRecipients(email.to),
+            ...(email.cc ?? []),
+            ...(email.bcc ?? []),
+            ...(email.received_for ?? []),
+          ];
+          const matchesSpaceInbox = emailRecipients
+            .flatMap((entry) => entry.split(","))
+            .some((recipient) => {
+              const slug = extractInboxSlugFromRecipients(recipient);
+              return slug !== null && inboxSlugs.has(slug);
+            });
+          if (!matchesSpaceInbox) {
+            throw new CaptureReplayRejectedError(
+              "email_recipient_mismatch",
+              "Fetched Resend email does not belong to this Space",
+            );
+          }
+          return emailRecipients;
+        };
+
+        let fetchedRecipients: string[] = [];
+        if (fetched !== null) {
+          fetchedRecipients = assertFetchedBelongsToSpace(fetched);
+        }
+
+        const rawRawAttachments =
+          fetched?.attachments ?? parsedEmail.attachments;
+        const rawInline =
+          rawRawAttachments !== undefined
+            ? parseResendEmailAttachmentList(rawRawAttachments)
+            : [];
+        const explicitlyEmpty =
+          rawRawAttachments !== undefined && rawRawAttachments.length === 0;
+        const inlineNeedsFetch = rawInline.some(
+          (item) => item.download_url == null && item.content == null,
+        );
+        const shouldFetchAttachments =
+          !explicitlyEmpty &&
+          (inlineNeedsFetch ||
+            (rawInline.length === 0 && rawRawAttachments === undefined));
+        resolvedAttachments = rawInline;
+
+        const recipients =
+          fetched !== null
+            ? fetchedRecipients
+            : normalizeEmailRecipients(parsedEmail.to);
+        newsletter = {
+          from: fetched?.from ?? parsedEmail.from,
+          to: recipients.length > 0 ? recipients : parsedEmail.to,
+          subject:
+            fetched?.subject?.trim() ||
+            parsedEmail.subject?.trim() ||
+            "(Untitled newsletter)",
+          html: fetched?.html ?? parsedEmail.html ?? null,
+          text: fetched?.text ?? parsedEmail.text ?? null,
+          messageId: fetched?.message_id ?? parsedEmail.messageId ?? null,
+          receivedAt: fetched?.created_at ?? parsedEmail.receivedAt ?? null,
+        };
+
+        if (shouldFetchAttachments) {
+          const attachmentsApiKey =
+            deps.resendApiKey ??
+            (deps.fetchReceivedEmail !== undefined
+              ? undefined
+              : process.env.RESEND_API_KEY);
+          const attachmentsFetcher =
+            deps.fetchEmailAttachments ??
+            (attachmentsApiKey !== undefined &&
+            attachmentsApiKey.trim().length > 0
+              ? (emailId: string) =>
+                  fetchResendEmailAttachments(emailId, attachmentsApiKey)
+              : null);
+          if (attachmentsFetcher !== null) {
+            if (fetched === null) {
+              if (emailFetcher === null) {
+                throw new CaptureReplayRejectedError(
+                  "email_recipient_mismatch",
+                  "Cannot verify Resend email ownership before fetching attachments",
+                );
+              }
+              const verified = await emailFetcher(parsedEmail.emailId);
+              assertFetchedBelongsToSpace(verified);
+            }
+            try {
+              const fetchedList = await attachmentsFetcher(parsedEmail.emailId);
+              if (fetchedList.length > 0) {
+                resolvedAttachments = fetchedList;
+              }
+            } catch (err) {
+              const message = err instanceof Error ? err.message : String(err);
+              logError("task.capture.replay.email_attachments_failed", {
+                spaceId: payload.spaceId,
+                captureEventId: payload.captureEventId,
+                emailId: parsedEmail.emailId,
+                error: message,
+              });
+              const previewParsed = parseInboundNewsletter(newsletter);
+              if (
+                previewParsed.markdownBody.length === 0 &&
+                rawInline.length > 0
+              ) {
+                throw new CaptureReplayRejectedError(
+                  "resend_attachments_fetch_failed",
+                  message,
+                );
+              }
+            }
+          }
+        }
+      }
+
+      const parsedNewsletter = parseInboundNewsletter(newsletter);
+      const built = await buildEmailImportBatchWithAttachments({
+        parsedNewsletter,
+        emailKey: loaded.idempotencyKey,
+        attachments: resolvedAttachments,
+        downloadBytes: deps.downloadAttachmentBytes,
+      });
+
+      return await withSpaceTransaction(
+        deps.spaceDb,
+        { userId: ownerId, role: "authenticated" },
+        async (tx) => {
+          let activeProjectId: string | null = null;
+          let resolvedToInbox = loaded.resolvedToInbox;
+          if (loaded.destinationProjectId !== null) {
+            const dest = await resolveReplayDestinationProject(
+              tx,
+              payload.spaceId,
+              loaded.destinationProjectId,
+              loaded.fallbackToInbox,
+              loaded.resolvedToInbox,
+            );
+            activeProjectId = dest.activeProjectId;
+            resolvedToInbox = dest.resolvedToInbox;
+          } else if (parsedNewsletter.projectAlias !== null) {
+            const aliasResolution = await resolveEmailProjectAliasInTx(
+              tx,
+              payload.spaceId,
+              parsedNewsletter.projectAlias,
+            );
+            activeProjectId = aliasResolution.activeProjectId;
+            resolvedToInbox =
+              loaded.resolvedToInbox || aliasResolution.resolvedToInbox;
+          }
+
+          let firstDocumentId: string | null = null;
+          const activeDocumentIds: string[] = [];
+          const persisted = await persistImportBatch(
+            tx,
+            payload.spaceId,
+            built.batch,
+            {
+              onFirstDocumentId: (docId) => {
+                firstDocumentId = docId;
+              },
+              onDocumentId: (docId, isDeleted) => {
+                if (!isDeleted) {
+                  activeDocumentIds.push(docId);
+                }
+              },
+              embedTexts: embedTextsWithFallback,
+            },
+          );
+          await attachDocumentsToProjectInTx(
+            tx,
+            payload.spaceId,
+            activeProjectId,
+            activeDocumentIds,
+          );
+          const ok = await finishCaptureComplete(tx, {
+            spaceId: payload.spaceId,
+            eventId: payload.captureEventId,
+            claimToken: payload.claimToken,
+            resultDocumentId: firstDocumentId,
+            resultSummary: {
+              ...persisted,
+              attachmentsExtracted: built.attachmentsExtracted,
+              attachmentsSkipped: built.attachmentsSkipped,
+              projectId: activeProjectId,
+            },
+            resolvedToInbox,
+          });
+          if (!ok) {
+            throw new CaptureFencedOutError();
+          }
+          return {
+            outcome: "completed",
+            captureEventId: payload.captureEventId,
+            resultDocumentId: firstDocumentId,
+          };
+        },
+      );
+    }
+
     const batch = await parseImportBatchFromCapture(
       provider,
       loaded.payload,
-      deps,
-      inboxSlugs,
       loadedUpload,
     );
     if (batch === null) {

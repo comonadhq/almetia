@@ -45,6 +45,7 @@ import {
   Upload,
 } from "lucide-react";
 import { useEffect, useState } from "react";
+import { EmailAllowlistCard } from "@/components/import/email-allowlist-card";
 import { FeedsPanel } from "@/components/import/feeds-panel";
 import {
   createApiClient,
@@ -375,6 +376,7 @@ function NewsletterImportForm({
   readonly callbacks: ImportCallbacks;
 }) {
   const [inboxAddress, setInboxAddress] = useState<string | null>(null);
+  const [emailAllowlist, setEmailAllowlist] = useState<readonly string[]>([]);
   const [loadingAddress, setLoadingAddress] = useState(true);
   const [rotatingAddress, setRotatingAddress] = useState(false);
   const [from, setFrom] = useState("");
@@ -388,11 +390,13 @@ function NewsletterImportForm({
       .then((space) => {
         if (active) {
           setInboxAddress(formatSpaceInboxAddress(space.inboxSlug));
+          setEmailAllowlist(space.settings?.emailAllowlist ?? []);
         }
       })
       .catch(() => {
         if (active) {
           setInboxAddress(null);
+          setEmailAllowlist([]);
         }
       })
       .finally(() => {
@@ -442,64 +446,73 @@ function NewsletterImportForm({
   }
 
   return (
-    <Card>
-      <CardHeader>
-        <CardTitle>Newsletter Issue Import</CardTitle>
-        <CardDescription>
-          Subscribe with or forward newsletters to your personal{" "}
-          <code>inbox.almetia.com</code> address, or paste an HTML issue below.
-          Issues arrive in your Inbox without auto-enrolling recall.
-        </CardDescription>
-      </CardHeader>
-      <CardContent>
-        <SpaceInboxAddressBox
-          inboxAddress={inboxAddress}
-          loading={loadingAddress}
-          rotating={rotatingAddress}
-          onRotate={handleRotateAddress}
-        />
-        <form
-          onSubmit={(event) => void handleSubmit(event)}
-          className="flex flex-col gap-3"
-        >
-          <Field>
-            <FieldLabel>Newsletter sender</FieldLabel>
-            <Input
-              required
-              value={from}
-              onValueChange={setFrom}
-              placeholder="Stratechery <ben@stratechery.com>"
-            />
-          </Field>
-          <Field>
-            <FieldLabel>Newsletter subject</FieldLabel>
-            <Input
-              required
-              value={subject}
-              onValueChange={setSubject}
-              placeholder="Issue subject"
-            />
-          </Field>
-          <Field>
-            <FieldLabel>Newsletter content</FieldLabel>
-            <Textarea
-              required
-              value={body}
-              onValueChange={setBody}
-              placeholder="Paste newsletter HTML or plain text..."
-              className="min-h-40 font-mono text-xs"
-            />
-          </Field>
-          <Button
-            type="submit"
-            disabled={callbacks.busy}
-            className="self-start"
+    <div className="flex flex-col gap-6">
+      <Card>
+        <CardHeader>
+          <CardTitle>Newsletter Issue Import</CardTitle>
+          <CardDescription>
+            Subscribe with or forward newsletters and attachments (PDF, EPUB,
+            HTML, Markdown, or text) to your personal{" "}
+            <code>inbox.almetia.com</code> address, or paste an HTML issue
+            below. Issues arrive in your Inbox without auto-enrolling recall.
+          </CardDescription>
+        </CardHeader>
+        <CardContent>
+          <SpaceInboxAddressBox
+            inboxAddress={inboxAddress}
+            loading={loadingAddress}
+            rotating={rotatingAddress}
+            onRotate={handleRotateAddress}
+          />
+          <form
+            onSubmit={(event) => void handleSubmit(event)}
+            className="flex flex-col gap-3"
           >
-            {callbacks.busy ? "Importing..." : "Import Newsletter"}
-          </Button>
-        </form>
-      </CardContent>
-    </Card>
+            <Field>
+              <FieldLabel>Newsletter sender</FieldLabel>
+              <Input
+                required
+                value={from}
+                onValueChange={setFrom}
+                placeholder="Stratechery <ben@stratechery.com>"
+              />
+            </Field>
+            <Field>
+              <FieldLabel>Newsletter subject</FieldLabel>
+              <Input
+                required
+                value={subject}
+                onValueChange={setSubject}
+                placeholder="Issue subject"
+              />
+            </Field>
+            <Field>
+              <FieldLabel>Newsletter content</FieldLabel>
+              <Textarea
+                required
+                value={body}
+                onValueChange={setBody}
+                placeholder="Paste newsletter HTML or plain text..."
+                className="min-h-40 font-mono text-xs"
+              />
+            </Field>
+            <Button
+              type="submit"
+              disabled={callbacks.busy}
+              className="self-start"
+            >
+              {callbacks.busy ? "Importing..." : "Import Newsletter"}
+            </Button>
+          </form>
+        </CardContent>
+      </Card>
+
+      <EmailAllowlistCard
+        allowlist={emailAllowlist}
+        loading={loadingAddress}
+        onAllowlistChange={setEmailAllowlist}
+      />
+    </div>
   );
 }
 

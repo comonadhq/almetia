@@ -3,6 +3,37 @@ import { z } from "zod";
 const IsoDatetimeSchema = z.iso.datetime({ offset: true });
 
 export const DEFAULT_DAILY_RECALL_LIMIT = 15 as const;
+export const MAX_EMAIL_ALLOWLIST_RULES = 100 as const;
+
+const EXACT_EMAIL_ALLOWLIST_RE =
+  /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+const DOMAIN_EMAIL_ALLOWLIST_RE =
+  /^@[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+
+function isValidEmailAllowlistRule(value: string): boolean {
+  if (value.length === 0 || value.length > 254) return false;
+  if (value.startsWith("@")) {
+    return DOMAIN_EMAIL_ALLOWLIST_RE.test(value);
+  }
+  const atIndex = value.indexOf("@");
+  if (atIndex <= 0 || atIndex > 64) return false;
+  const local = value.slice(0, atIndex);
+  if (local.startsWith(".") || local.endsWith(".") || local.includes("..")) {
+    return false;
+  }
+  return EXACT_EMAIL_ALLOWLIST_RE.test(value);
+}
+
+export const EmailAllowlistRuleSchema = z
+  .string()
+  .trim()
+  .toLowerCase()
+  .max(254)
+  .refine(
+    isValidEmailAllowlistRule,
+    "Allowlist entry must be a valid email address or @domain.tld rule",
+  );
+export type EmailAllowlistRule = z.infer<typeof EmailAllowlistRuleSchema>;
 
 export const OnboardingCompletedStepsSchema = z.strictObject({
   firstCapture: z.boolean(),
@@ -28,6 +59,10 @@ export const SpaceSettingsSchema = z.strictObject({
   onboardingDismissedAt: IsoDatetimeSchema.nullable(),
   dailyRecallLimit: z.number().int().min(1).max(100),
   timezone: z.string().nullable(),
+  emailAllowlist: z
+    .array(EmailAllowlistRuleSchema)
+    .max(MAX_EMAIL_ALLOWLIST_RULES)
+    .default([]),
 });
 export type SpaceSettings = z.infer<typeof SpaceSettingsSchema>;
 
@@ -37,13 +72,18 @@ export const SpaceSettingsUpdateInputSchema = z
     onboardingDismissedAt: IsoDatetimeSchema.nullable().optional(),
     dailyRecallLimit: z.number().int().min(1).max(100).optional(),
     timezone: z.string().trim().min(1).max(100).nullable().optional(),
+    emailAllowlist: z
+      .array(EmailAllowlistRuleSchema)
+      .max(MAX_EMAIL_ALLOWLIST_RULES)
+      .optional(),
   })
   .refine(
     (input) =>
       input.onboardingDismissed !== undefined ||
       input.onboardingDismissedAt !== undefined ||
       input.dailyRecallLimit !== undefined ||
-      input.timezone !== undefined,
+      input.timezone !== undefined ||
+      input.emailAllowlist !== undefined,
     { message: "Provide at least one setting to update" },
   );
 export type SpaceSettingsUpdateInput = z.infer<
@@ -128,11 +168,24 @@ export function parseSpaceSettings(raw: unknown): SpaceSettings {
     typeof obj.timezone === "string" && obj.timezone.trim().length > 0
       ? obj.timezone.trim()
       : null;
+  const emailAllowlist: EmailAllowlistRule[] = [];
+  if (Array.isArray(obj.emailAllowlist)) {
+    const seenRules = new Set<string>();
+    for (const item of obj.emailAllowlist) {
+      if (emailAllowlist.length >= MAX_EMAIL_ALLOWLIST_RULES) break;
+      const checked = EmailAllowlistRuleSchema.safeParse(item);
+      if (checked.success && !seenRules.has(checked.data)) {
+        seenRules.add(checked.data);
+        emailAllowlist.push(checked.data);
+      }
+    }
+  }
 
   return {
     onboardingDismissed,
     onboardingDismissedAt,
     dailyRecallLimit,
     timezone,
+    emailAllowlist,
   };
 }

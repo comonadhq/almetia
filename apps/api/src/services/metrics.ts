@@ -220,6 +220,9 @@ export async function updateSpaceSettings(
   if (input.timezone !== undefined) {
     patch.timezone = input.timezone;
   }
+  if (input.emailAllowlist !== undefined) {
+    patch.emailAllowlist = Array.from(new Set(input.emailAllowlist));
+  }
 
   const rawUpdated = await tx.execute(sql`
     update public.spaces

@@ -58,6 +58,7 @@ import {
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { ProjectEmailAliasCard } from "@/components/projects/project-email-alias-card";
 import {
   addProjectItems,
   ApiClientError,
@@ -66,6 +67,7 @@ import {
   createSpaceExport,
   type DocumentItem,
   deleteProject,
+  fetchSpaceMe,
   fetchTriageQueue,
   type HighlightItem,
   listHighlights,
@@ -925,6 +927,7 @@ export default function ProjectDetailPage() {
 
   const [status, setStatus] = useState<LoadStatus>("loading");
   const [detail, setDetail] = useState<ProjectDetail | null>(null);
+  const [inboxSlug, setInboxSlug] = useState<string | null>(null);
   const [enrolmentStatusByKey, setEnrolmentStatusByKey] = useState<
     ReadonlyMap<string, LearningEnrolmentStatus>
   >(() => new Map());
@@ -960,7 +963,10 @@ export default function ProjectDetailPage() {
       setErrorMessage("");
       try {
         const client = createApiClient();
-        const loaded = await loadProjectDetail(client, targetId);
+        const [loaded, spaceMe] = await Promise.all([
+          loadProjectDetail(client, targetId),
+          fetchSpaceMe(client).catch(() => null),
+        ]);
         if (!detailGuard.isCurrent(token, targetId)) {
           return;
         }
@@ -973,6 +979,9 @@ export default function ProjectDetailPage() {
         }));
         if (detailGuard.isCurrent(token, targetId)) {
           setDetail(loaded);
+          if (spaceMe !== null) {
+            setInboxSlug(spaceMe.inboxSlug);
+          }
           const nextStatuses = new Map<string, LearningEnrolmentStatus>();
           for (const enrolment of enrolmentsRes.enrolments) {
             if (enrolment.highlightId !== null) {
@@ -1417,6 +1426,26 @@ export default function ProjectDetailPage() {
           </Badge>
         </div>
       </header>
+
+      <ProjectEmailAliasCard
+        key={`${detail.project.id}:${detail.project.emailAlias ?? ""}`}
+        projectId={detail.project.id}
+        currentAlias={detail.project.emailAlias ?? null}
+        inboxSlug={inboxSlug}
+        onUpdated={(nextAlias) => {
+          setDetail((prev) =>
+            prev === null
+              ? null
+              : {
+                  ...prev,
+                  project: {
+                    ...prev.project,
+                    emailAlias: nextAlias,
+                  },
+                },
+          );
+        }}
+      />
 
       <ProjectLearningControlsCard
         learningPaused={detail.project.learningPaused}

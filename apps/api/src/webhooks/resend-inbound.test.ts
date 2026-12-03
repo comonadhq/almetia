@@ -2,12 +2,16 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createHmac } from "node:crypto";
 import {
   bootSpaceDb,
+  captureEvents,
   documents,
   documentSnapshots,
+  projectItems,
+  projects,
   type SpaceDb,
   spaces,
+  withSpaceTransaction,
 } from "@almetia/db";
-import { and, eq } from "drizzle-orm";
+import { and, eq, isNull } from "drizzle-orm";
 import {
   createInboundWebhookApp,
   type ResendReceivedEmail,
@@ -326,5 +330,252 @@ describe("apps/api resend inbound webhook (Svix + inbox.almetia.com)", () => {
     expect(snap?.markdownContent).toBe(
       'Use \\<script>example\\</script>.\n\nMention \\<img> and \\<img src="x" onerror="alert(1)"> here.',
     );
+  });
+
+  test("discards non-allowlisted and spoofed display-name senders before fetching body or attachments [criterion:B24-RULES-1]", async () => {
+    await spaceDb.db
+      .update(spaces)
+      .set({
+        settings: {
+          emailAllowlist: ["@trusted.example", "alice@exact.example"],
+        },
+      })
+      .where(eq(spaces.id, spaceId));
+
+    try {
+      const fetchedBodies: string[] = [];
+      const fetchedAttachments: string[] = [];
+      const app = createInboundWebhookApp(spaceDb, {
+        webhookSecret: SVIX_SECRET,
+        fetchReceivedEmail: async (emailId): Promise<ResendReceivedEmail> => {
+          fetchedBodies.push(emailId);
+          return {
+            id: emailId,
+            from: "editor@trusted.example",
+            to: [`${inboxSlug}@inbox.almetia.com`],
+            subject: "Allowed Newsletter",
+            html: "<p>Trusted newsletter content.</p>",
+            message_id: `<${emailId}@trusted.example>`,
+          };
+        },
+        fetchEmailAttachments: async (emailId) => {
+          fetchedAttachments.push(emailId);
+          return [];
+        },
+      });
+
+      const nowSec = Math.floor(Date.now() / 1000);
+      const spoofedBody = JSON.stringify({
+        type: "email.received",
+        data: {
+          email_id: "evt_b24_spoofed_1",
+          from: '"alice@exact.example" <attacker@evil.test>',
+          to: [`${inboxSlug}@inbox.almetia.com`],
+          subject: "Spoofed Sender",
+          attachments: [],
+        },
+      });
+      const spoofedRes = await app.request("/resend/inbound", {
+        method: "POST",
+        headers: signSvix(spoofedBody, "msg_b24_spoofed", nowSec),
+        body: spoofedBody,
+      });
+      expect(spoofedRes.status).toBe(200);
+      const spoofedJson = (await spoofedRes.json()) as {
+        ok: boolean;
+        ignored: boolean;
+        reason: string;
+        captureEventId: string;
+      };
+      expect(spoofedJson.ignored).toBe(true);
+      expect(spoofedJson.reason).toBe("sender_not_allowed");
+      expect(fetchedBodies).toEqual([]);
+      expect(fetchedAttachments).toEqual([]);
+
+      const [discardedEvent] = await spaceDb.db
+        .select({ state: captureEvents.state })
+        .from(captureEvents)
+        .where(eq(captureEvents.id, spoofedJson.captureEventId));
+      expect(discardedEvent?.state).toBe("discarded");
+
+      const allowedBody = JSON.stringify({
+        type: "email.received",
+        data: {
+          email_id: "evt_b24_allowed_1",
+          from: '"Editor" <editor@trusted.example>',
+          to: [`${inboxSlug}@inbox.almetia.com`],
+          subject: "Allowed Newsletter",
+          attachments: [],
+        },
+      });
+      const allowedRes = await app.request("/resend/inbound", {
+        method: "POST",
+        headers: signSvix(allowedBody, "msg_b24_allowed", nowSec),
+        body: allowedBody,
+      });
+      expect(allowedRes.status).toBe(200);
+      const allowedJson = (await allowedRes.json()) as {
+        documentsCreated: number;
+      };
+      expect(allowedJson.documentsCreated).toBe(1);
+      expect(fetchedBodies).toEqual(["evt_b24_allowed_1"]);
+    } finally {
+      await spaceDb.db
+        .update(spaces)
+        .set({ settings: {} })
+        .where(eq(spaces.id, spaceId));
+    }
+  });
+
+  test("routes +alias emails and extracted attachments into the matching Project and falls back to Inbox for unknown aliases [criterion:B24-RULES-1] [criterion:B24-ATTACH-1]", async () => {
+    const projectId = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_INBOUND, role: "authenticated" },
+      async (tx) => {
+        const [proj] = await tx
+          .insert(projects)
+          .values({
+            spaceId,
+            name: "B24 Research",
+            emailAlias: "research",
+          })
+          .returning({ id: projects.id });
+        if (proj === undefined) throw new Error("Expected Project");
+        return proj.id;
+      },
+    );
+
+    const pdfStream = "BT /F1 12 Tf (B24 attached briefing findings.) Tj ET";
+    const pdfBytes = Buffer.from(
+      [
+        "%PDF-1.4",
+        "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj",
+        "2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj",
+        "3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R >> endobj",
+        `4 0 obj << /Length ${String(pdfStream.length)} >> stream\n${pdfStream}\nendstream endobj`,
+        "%%EOF",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const app = createInboundWebhookApp(spaceDb, {
+      webhookSecret: SVIX_SECRET,
+      fetchReceivedEmail: async (emailId): Promise<ResendReceivedEmail> => ({
+        id: emailId,
+        from: "analyst@research.example",
+        to: [
+          emailId === "evt_b24_alias_match"
+            ? `${inboxSlug}+research@inbox.almetia.com`
+            : `${inboxSlug}+missing-alias@inbox.almetia.com`,
+        ],
+        subject:
+          emailId === "evt_b24_alias_match"
+            ? "Research Briefing With PDF"
+            : "Unknown Alias Fallback",
+        html: "<p>Key summary paragraph in email body.</p>",
+        message_id: `<${emailId}@research.example>`,
+      }),
+      fetchEmailAttachments: async (emailId) =>
+        emailId === "evt_b24_alias_match"
+          ? [
+              {
+                id: "att_pdf",
+                filename: "briefing.pdf",
+                content_type: "application/pdf",
+                download_url: "https://attachments.example.com/briefing.pdf",
+              },
+              {
+                id: "att_img",
+                filename: "banner.png",
+                content_type: "image/png",
+                download_url: "https://attachments.example.com/banner.png",
+              },
+            ]
+          : [],
+      downloadAttachmentBytes: async () => new Uint8Array(pdfBytes),
+    });
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const matchedRaw = JSON.stringify({
+      type: "email.received",
+      data: {
+        email_id: "evt_b24_alias_match",
+        from: "analyst@research.example",
+        to: [`${inboxSlug}+research@inbox.almetia.com`],
+        subject: "Research Briefing With PDF",
+        attachments: [
+          {
+            id: "att_pdf",
+            filename: "briefing.pdf",
+            content_type: "application/pdf",
+          },
+          {
+            id: "att_img",
+            filename: "banner.png",
+            content_type: "image/png",
+          },
+        ],
+      },
+    });
+    const matchedRes = await app.request("/resend/inbound", {
+      method: "POST",
+      headers: signSvix(matchedRaw, "msg_b24_alias_match", nowSec),
+      body: matchedRaw,
+    });
+    expect(matchedRes.status).toBe(200);
+    const matchedJson = (await matchedRes.json()) as {
+      documentsCreated: number;
+      attachmentsExtracted: number;
+      attachmentsSkipped: number;
+      projectId: string | null;
+      resolvedToInbox: boolean;
+    };
+    expect(matchedJson.documentsCreated).toBe(2);
+    expect(matchedJson.attachmentsExtracted).toBe(1);
+    expect(matchedJson.attachmentsSkipped).toBe(1);
+    expect(matchedJson.projectId).toBe(projectId);
+    expect(matchedJson.resolvedToInbox).toBe(false);
+
+    const members = await spaceDb.db
+      .select({ documentId: projectItems.documentId })
+      .from(projectItems)
+      .where(
+        and(
+          eq(projectItems.spaceId, spaceId),
+          eq(projectItems.projectId, projectId),
+          isNull(projectItems.deletedAt),
+        ),
+      );
+    expect(members).toHaveLength(2);
+
+    const fallbackRaw = JSON.stringify({
+      type: "email.received",
+      data: {
+        email_id: "evt_b24_alias_missing",
+        from: "analyst@research.example",
+        to: [`${inboxSlug}+missing-alias@inbox.almetia.com`],
+        subject: "Unknown Alias Fallback",
+        attachments: [],
+      },
+    });
+    const fallbackRes = await app.request("/resend/inbound", {
+      method: "POST",
+      headers: signSvix(fallbackRaw, "msg_b24_alias_missing", nowSec),
+      body: fallbackRaw,
+    });
+    expect(fallbackRes.status).toBe(200);
+    const fallbackJson = (await fallbackRes.json()) as {
+      captureEventId: string;
+      projectId: string | null;
+      resolvedToInbox: boolean;
+    };
+    expect(fallbackJson.projectId).toBeNull();
+    expect(fallbackJson.resolvedToInbox).toBe(true);
+
+    const [fallbackEvent] = await spaceDb.db
+      .select({ resolvedToInbox: captureEvents.resolvedToInbox })
+      .from(captureEvents)
+      .where(eq(captureEvents.id, fallbackJson.captureEventId));
+    expect(fallbackEvent?.resolvedToInbox).toBe(true);
   });
 });

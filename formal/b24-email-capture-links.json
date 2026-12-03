@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "specs": ["formal/b24-email-capture-contract.md"],
+  "tests": [
+    "packages/connectors/src/attachments.test.ts",
+    "packages/domain-ingestion/src/email.test.ts",
+    "apps/api/src/services/projects.test.ts",
+    "apps/api/src/webhooks/resend-inbound.test.ts",
+    "apps/app/src/test/email-capture.test.tsx",
+    "tooling/e2e/pilot-m7/email.test.ts"
+  ],
+  "links": [
+    {
+      "criterion": "B24-SQL-1",
+      "controls": ["b24-sql-alias"]
+    },
+    {
+      "criterion": "B24-RULES-1",
+      "controls": ["b24-allowlist-alias"]
+    },
+    {
+      "criterion": "B24-ATTACH-1",
+      "controls": ["b24-attachments-ssrf"]
+    },
+    {
+      "criterion": "B24-UI-1",
+      "controls": ["b24-portal-email-ui"]
+    }
+  ],
+  "exemptions": []
+}

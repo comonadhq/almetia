@@ -19,12 +19,21 @@ export type InboundNewsletterPayload = z.infer<
 
 export interface ParsedNewsletterResult {
   readonly inboxSlug: string | null;
+  readonly projectAlias: string | null;
   readonly markdownBody: string;
   readonly batch: CanonicalImportBatch;
 }
 
-const SLUG_ADDRESS_RE =
-  /([0-9a-hjkmnp-tv-z]{10})@(?:mail|inbox)\.almetia\.com/i;
+export interface ExtractedInboxRecipient {
+  readonly inboxSlug: string;
+  readonly projectAlias: string | null;
+}
+
+const INBOX_ADDR_SPEC_RE =
+  /^([0-9a-hjkmnp-tv-z]{10})(?:\+([^@]+))?@(?:mail|inbox)\.almetia\.com$/;
+
+const ADDR_SPEC_RE =
+  /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
 
 function toAsciiLowerCase(value: string): string {
   return value.replace(/[A-Z]/g, (ch) =>
@@ -32,18 +41,249 @@ function toAsciiLowerCase(value: string): string {
   );
 }
 
+function hasControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 32 || code === 127) return true;
+  }
+  return false;
+}
+
+function stripRfc5322Comments(input: string): string {
+  let out = "";
+  let inQuotes = false;
+  let commentDepth = 0;
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i];
+    if (ch === undefined) break;
+    if (commentDepth > 0) {
+      if (ch === "\\" && i + 1 < input.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === "(") {
+        commentDepth += 1;
+      } else if (ch === ")") {
+        commentDepth -= 1;
+      }
+      continue;
+    }
+    if (inQuotes) {
+      out += ch;
+      if (ch === "\\" && i + 1 < input.length) {
+        out += input[i + 1] ?? "";
+        i += 1;
+        continue;
+      }
+      if (ch === '"') {
+        inQuotes = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inQuotes = true;
+      out += ch;
+      continue;
+    }
+    if (ch === "(") {
+      commentDepth = 1;
+      out += " ";
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function normalizeAddrSpec(raw: string): string | null {
+  const withoutComments = stripRfc5322Comments(raw).trim();
+  if (
+    withoutComments.length === 0 ||
+    withoutComments.length > 254 ||
+    hasControlChars(withoutComments)
+  ) {
+    return null;
+  }
+  const normalized = toAsciiLowerCase(withoutComments);
+  const atIdx = normalized.indexOf("@");
+  if (atIdx <= 0 || atIdx > 64 || normalized.indexOf("@", atIdx + 1) !== -1) {
+    return null;
+  }
+  const local = normalized.slice(0, atIdx);
+  if (local.startsWith(".") || local.endsWith(".") || local.includes("..")) {
+    return null;
+  }
+  return ADDR_SPEC_RE.test(normalized) ? normalized : null;
+}
+
+/** Extracts the RFC 5322 final `<...>` addr-spec (or bare addr-spec) to prevent display-name spoofing. */
+export function extractSenderAddress(headerValue: string): string | null {
+  const trimmed = headerValue.trim();
+  if (trimmed.length === 0 || hasControlChars(trimmed)) {
+    return null;
+  }
+
+  let inQuotes = false;
+  let commentDepth = 0;
+  let angleStart = -1;
+  let lastAngleSpan: string | null = null;
+  let hasAnyAngle = false;
+
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i];
+    if (ch === undefined) break;
+    if (commentDepth > 0) {
+      if (ch === "\\" && i + 1 < trimmed.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === "(") commentDepth += 1;
+      else if (ch === ")") commentDepth -= 1;
+      continue;
+    }
+    if (inQuotes) {
+      if (ch === "\\" && i + 1 < trimmed.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === '"') inQuotes = false;
+      continue;
+    }
+    if (ch === '"') {
+      inQuotes = true;
+      continue;
+    }
+    if (ch === "(") {
+      commentDepth = 1;
+      continue;
+    }
+    if (ch === "<") {
+      hasAnyAngle = true;
+      angleStart = i + 1;
+      continue;
+    }
+    if (ch === ">") {
+      hasAnyAngle = true;
+      if (angleStart !== -1) {
+        lastAngleSpan = trimmed.slice(angleStart, i);
+        angleStart = -1;
+      }
+    }
+  }
+
+  if (inQuotes || commentDepth > 0 || angleStart !== -1) {
+    return null;
+  }
+  if (hasAnyAngle) {
+    return lastAngleSpan !== null ? normalizeAddrSpec(lastAngleSpan) : null;
+  }
+  return normalizeAddrSpec(trimmed);
+}
+
+/** Evaluates a sender header against Space email allowlist rules (empty allowlist allows all senders). */
+export function matchesEmailAllowlist(
+  fromHeader: string,
+  allowlist: readonly string[],
+): boolean {
+  if (allowlist.length === 0) return true;
+  const sender = extractSenderAddress(fromHeader);
+  if (sender === null) return false;
+  const atIdx = sender.indexOf("@");
+  if (atIdx <= 0) return false;
+  const senderDomain = sender.slice(atIdx + 1);
+
+  for (const rawRule of allowlist) {
+    const rule = toAsciiLowerCase(rawRule.trim());
+    if (rule.length === 0) continue;
+    if (rule.startsWith("@")) {
+      const ruleDomain = rule.slice(1);
+      if (ruleDomain.length > 0 && senderDomain === ruleDomain) {
+        return true;
+      }
+    } else if (sender === rule) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function splitRecipientList(raw: string): string[] {
+  const parts: string[] = [];
+  let inQuotes = false;
+  let commentDepth = 0;
+  let start = 0;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (ch === undefined) break;
+    if (commentDepth > 0) {
+      if (ch === "\\" && i + 1 < raw.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === "(") commentDepth += 1;
+      else if (ch === ")") commentDepth -= 1;
+      continue;
+    }
+    if (inQuotes) {
+      if (ch === "\\" && i + 1 < raw.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === '"') inQuotes = false;
+      continue;
+    }
+    if (ch === '"') {
+      inQuotes = true;
+      continue;
+    }
+    if (ch === "(") {
+      commentDepth = 1;
+      continue;
+    }
+    if (ch === ",") {
+      const piece = raw.slice(start, i).trim();
+      if (piece.length > 0) parts.push(piece);
+      start = i + 1;
+    }
+  }
+  const tail = raw.slice(start).trim();
+  if (tail.length > 0) parts.push(tail);
+  return parts;
+}
+
+export function extractInboxRecipientFromRecipients(
+  to: string | readonly string[],
+): ExtractedInboxRecipient | null {
+  const rawList = typeof to === "string" ? [to] : to;
+  let matched: ExtractedInboxRecipient | null = null;
+
+  for (const rawRecipient of rawList) {
+    for (const mailbox of splitRecipientList(rawRecipient)) {
+      const addrSpec = extractSenderAddress(mailbox);
+      if (addrSpec === null) continue;
+      const match = INBOX_ADDR_SPEC_RE.exec(addrSpec);
+      const slug = match?.[1];
+      if (slug === undefined) continue;
+      const alias = match?.[2] !== undefined ? match[2] : null;
+      if (matched === null) {
+        matched = { inboxSlug: slug, projectAlias: alias };
+      } else if (
+        matched.inboxSlug === slug &&
+        matched.projectAlias === null &&
+        alias !== null
+      ) {
+        matched = { inboxSlug: slug, projectAlias: alias };
+      }
+    }
+  }
+
+  return matched;
+}
+
 export function extractInboxSlugFromRecipients(
   to: string | readonly string[],
 ): string | null {
-  const recipients = typeof to === "string" ? [to] : to;
-  for (const recipient of recipients) {
-    const match = SLUG_ADDRESS_RE.exec(recipient);
-    const slug = match?.[1];
-    if (slug !== undefined) {
-      return toAsciiLowerCase(slug);
-    }
-  }
-  return null;
+  return extractInboxRecipientFromRecipients(to)?.inboxSlug ?? null;
 }
 
 function parseSenderName(from: string): string {
@@ -517,7 +757,9 @@ export function parseInboundNewsletter(
   payload: unknown,
 ): ParsedNewsletterResult {
   const parsed = InboundNewsletterPayloadSchema.parse(payload);
-  const inboxSlug = extractInboxSlugFromRecipients(parsed.to);
+  const recipient = extractInboxRecipientFromRecipients(parsed.to);
+  const inboxSlug = recipient?.inboxSlug ?? null;
+  const projectAlias = recipient?.projectAlias ?? null;
   const author = parseSenderName(parsed.from);
 
   const markdownBody =
@@ -558,6 +800,7 @@ export function parseInboundNewsletter(
 
   return {
     inboxSlug,
+    projectAlias,
     markdownBody,
     batch,
   };

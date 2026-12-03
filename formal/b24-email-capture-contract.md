@@ -1,0 +1,8 @@
+# B24 Email Capture Attachments, Allowlist, and Project Aliases Contract
+
+This contract defines the acceptance criteria for Milestone M7 block B24/S1.
+
+- [criterion:B24-SQL-1] Given declarative PostgreSQL schema, migration, Drizzle derivation, and pgTAP tests, `projects.email_alias` validates `^[a-z0-9][a-z0-9-]{0,31}$`, enforces partial active uniqueness per Space (`projects_space_email_alias_uidx`), permits reuse after soft delete or across Spaces, and round-trips through `export.create`/`export.restore`.
+- [criterion:B24-RULES-1] Given `spaces.settings.emailAllowlist` (default `[]` allow-all) exposed via `space.me` and `space.updateSettings` plus RFC 5322 anti-spoof sender parsing and `<slug>+<alias>@inbox.almetia.com` parsing, non-allowlisted senders discard Capture Events before Resend body or attachment fetch, matching active `+alias` Projects attach parent and extracted attachment Documents, and unknown/deleted aliases fall back to Inbox with `resolvedToInbox: true`.
+- [criterion:B24-ATTACH-1] Given Resend inbound attachments and SSRF-guarded HTTPS downloads (`10` max attachments, `10 MB` wire cap, `20 MB` decompressed cap), pure Node `zlib` extraction ingests HTML, Markdown, TXT, PDF, and EPUB into `reading_status = 'inbox'`, `brain_status = 'none'`, `fetch_status = 'ready'` Documents with snapshots while isolating corrupt, encrypted, bomb, traversal, and unsupported attachments.
+- [criterion:B24-UI-1] Given Portal `/import` sender allowlist and `/projects/[id]` email alias controls built strictly on `@almetia/ui` over `/trpc`, mounted tests, `ui-controls.test.ts`, and `react-doctor` pass with 0 raw controls and 0 `/v1` calls.

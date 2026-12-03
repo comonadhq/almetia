@@ -318,6 +318,7 @@ export async function createSpaceExport(
       id: row.id,
       name: row.name,
       descriptionMarkdown: row.descriptionMarkdown,
+      emailAlias: row.emailAlias,
       status: row.status,
       learningPaused: row.learningPaused,
       createdAt: row.createdAt.toISOString(),
@@ -685,6 +686,7 @@ async function upsertProjects(
     const values = {
       name: item.name,
       descriptionMarkdown: item.descriptionMarkdown,
+      ...(item.emailAlias !== undefined ? { emailAlias: item.emailAlias } : {}),
       status: item.status,
       learningPaused: item.learningPaused,
       deletedAt: null,
