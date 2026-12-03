@@ -1247,4 +1247,86 @@ describe("B24 +alias parsing, RFC 5322 allowlist, and bounded attachment extract
       expect(unsupportedRes.code).toBe("unsupported_encoding");
     }
   });
+
+  test("resolves large CMap bfranges within the shared budget and rejects ranges exceeding the budget instead of dropping them", () => {
+    const largeRangeCmap = [
+      "begincmap",
+      "1 begincodespacerange",
+      "<0000> <FFFF>",
+      "endcodespacerange",
+      "2 beginbfchar",
+      "<0001> <0048>",
+      "<0002> <0069>",
+      "endbfchar",
+      "1 beginbfrange",
+      "<1000> <2388> <4E00>",
+      "endbfrange",
+      "endcmap",
+    ].join("\n");
+    const pageStream = "BT /F1 12 Tf <00010002> Tj T* <10001001> Tj ET";
+    const validLargeRangePdf = Buffer.from(
+      [
+        "%PDF-1.4",
+        "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj",
+        "2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj",
+        "3 0 obj << /Type /Page /Parent 2 0 R /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >> endobj",
+        `4 0 obj << /Length ${String(pageStream.length)} >> stream\n${pageStream}\nendstream endobj`,
+        "5 0 obj << /Type /Font /Subtype /Type0 /Encoding /Identity-H /ToUnicode 6 0 R >> endobj",
+        `6 0 obj << /Length ${String(largeRangeCmap.length)} >> stream\n${largeRangeCmap}\nendstream endobj`,
+        "trailer << /Root 1 0 R >>",
+        "%%EOF",
+      ].join("\n"),
+      "latin1",
+    );
+
+    const largeRangeRes = extractEmailAttachment({
+      filename: "cjk-bfrange.pdf",
+      contentType: "application/pdf",
+      bytes: validLargeRangePdf,
+    });
+    expect(largeRangeRes.ok).toBe(true);
+    if (largeRangeRes.ok) {
+      expect(largeRangeRes.markdownBody).toBe("Hi\n\u4e00\u4e01");
+    }
+
+    const oversizedRangeCmap = [
+      "begincmap",
+      "1 begincodespacerange",
+      "<000000> <FFFFFF>",
+      "endcodespacerange",
+      "2 beginbfchar",
+      "<000001> <0048>",
+      "<000002> <0069>",
+      "endbfchar",
+      "1 beginbfrange",
+      "<010000> <030000> <0041>",
+      "endbfrange",
+      "endcmap",
+    ].join("\n");
+    const oversizedPageStream = "BT /F1 12 Tf <000001000002> Tj ET";
+    const oversizedPdf = Buffer.from(
+      [
+        "%PDF-1.4",
+        "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj",
+        "2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj",
+        "3 0 obj << /Type /Page /Parent 2 0 R /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >> endobj",
+        `4 0 obj << /Length ${String(oversizedPageStream.length)} >> stream\n${oversizedPageStream}\nendstream endobj`,
+        "5 0 obj << /Type /Font /Subtype /Type0 /Encoding /Identity-H /ToUnicode 6 0 R >> endobj",
+        `6 0 obj << /Length ${String(oversizedRangeCmap.length)} >> stream\n${oversizedRangeCmap}\nendstream endobj`,
+        "trailer << /Root 1 0 R >>",
+        "%%EOF",
+      ].join("\n"),
+      "latin1",
+    );
+
+    const oversizedRes = extractEmailAttachment({
+      filename: "oversized-bfrange.pdf",
+      contentType: "application/pdf",
+      bytes: oversizedPdf,
+    });
+    expect(oversizedRes.ok).toBe(false);
+    if (!oversizedRes.ok) {
+      expect(oversizedRes.code).toBe("bomb_detected");
+    }
+  });
 });

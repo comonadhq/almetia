@@ -132,7 +132,6 @@ function extractHtmlTitle(html: string): string | null {
   return raw && raw.length > 0 ? raw.slice(0, 300) : null;
 }
 
-const MAX_CMAP_RANGE_EXPANSION = 4_096;
 const MAX_CMAP_ENTRIES = 65_536;
 const MAX_CMAP_TOTAL_BYTES = 2 * 1024 * 1024;
 const MAX_PDF_PAGE_TREE_DEPTH = 64;
@@ -1056,16 +1055,20 @@ function parseToUnicodeCMap(
       const dstArrayRaw = entry[4];
       if (
         startHex.length >= 2 &&
+        startHex.length <= 8 &&
         startHex.length === endHex.length &&
         startHex.length % 2 === 0
       ) {
         const startCode = Number.parseInt(startHex, 16);
         const endCode = Number.parseInt(endHex, 16);
         const span = endCode - startCode + 1;
-        if (span > 0 && span <= MAX_CMAP_RANGE_EXPANSION) {
+        if (span > 0) {
           const byteLen = startHex.length / 2;
           lengths.add(byteLen);
           if (dstStartHex !== undefined) {
+            if (span > caches.cmapEntriesRemaining) {
+              return { ok: false, reason: "budget_exceeded" };
+            }
             for (let offset = 0; offset < span; offset += 1) {
               const key = (startCode + offset)
                 .toString(16)
@@ -1077,24 +1080,23 @@ function parseToUnicodeCMap(
               }
             }
           } else if (dstArrayRaw !== undefined) {
-            const hexItems: string[] = [];
             const itemRe = /<([0-9a-fA-F]+)>/g;
             let item = itemRe.exec(dstArrayRaw);
-            while (item !== null && hexItems.length < span) {
-              if (item[1] !== undefined) hexItems.push(item[1]);
-              item = itemRe.exec(dstArrayRaw);
-            }
-            for (let offset = 0; offset < hexItems.length; offset += 1) {
-              const dstHex = hexItems[offset];
-              if (dstHex === undefined) continue;
-              const key = (startCode + offset)
-                .toString(16)
-                .toUpperCase()
-                .padStart(startHex.length, "0");
-              const decoded = decodeUtf16BeHex(dstHex);
-              if (decoded.length > 0 && !setMapped(key, decoded)) {
-                return { ok: false, reason: "budget_exceeded" };
+            let offset = 0;
+            while (item !== null && offset < span) {
+              const dstHex = item[1];
+              if (dstHex !== undefined) {
+                const key = (startCode + offset)
+                  .toString(16)
+                  .toUpperCase()
+                  .padStart(startHex.length, "0");
+                const decoded = decodeUtf16BeHex(dstHex);
+                if (decoded.length > 0 && !setMapped(key, decoded)) {
+                  return { ok: false, reason: "budget_exceeded" };
+                }
+                offset += 1;
               }
+              item = itemRe.exec(dstArrayRaw);
             }
           }
         }
