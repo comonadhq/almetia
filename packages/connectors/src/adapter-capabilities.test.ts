@@ -604,4 +604,41 @@ javascript:alert(1),XSS,,Unread,1700000204,"[]"`,
       ["https://example.com/a2", "archived", "evergreen"],
     ]);
   });
+
+  test("counts self-closing OOXML tags with attributes without inflating nesting depth", () => {
+    const styledRows = Array.from(
+      { length: 75 },
+      (_, idx) =>
+        `<w:tr><w:tc><w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr><w:r><w:t>Highlight ${String(idx + 1)}</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>${String(idx + 1)}</w:t></w:r></w:p></w:tc></w:tr>`,
+    ).join("");
+    const xml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:pPr><w:pStyle w:val="Title"/></w:pPr><w:r><w:t>Notes from "Long Styled Export"</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Author Example</w:t></w:r></w:p>
+    <w:tbl>${styledRows}</w:tbl>
+  </w:body>
+</w:document>`;
+    const docxBase64 = buildStoredZip([
+      {
+        name: "word/document.xml",
+        data: Buffer.from(xml, "utf8"),
+        compress: true,
+      },
+    ]).toString("base64");
+    const batch = parseGooglePlayBooksExport({
+      format: "docx",
+      contentBase64: docxBase64,
+    });
+    expect(batch.documents).toHaveLength(1);
+    expect(batch.documents[0]?.highlights).toHaveLength(75);
+
+    const deepXml = `${"<w:r>".repeat(70)}deep${"</w:r>".repeat(70)}`;
+    const deepZip = buildStoredZip([
+      { name: "word/document.xml", data: Buffer.from(deepXml, "utf8") },
+    ]).toString("base64");
+    expect(() =>
+      parseGooglePlayBooksExport({ format: "docx", contentBase64: deepZip }),
+    ).toThrow(/nesting depth/i);
+  });
 });

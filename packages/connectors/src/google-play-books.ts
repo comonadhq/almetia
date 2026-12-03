@@ -386,12 +386,13 @@ function validateOoxmlSafety(xml: string): void {
   }
   let elementCount = 0;
   let depth = 0;
-  const tagRe = /<\/?([A-Za-z_][\w:.-]*)(?:\s[^>]*)?(\/?)>/g;
+  const tagRe = /<\/?([A-Za-z_][\w:.-]*)(?:\s[^>]*)?>/g;
   let match = tagRe.exec(xml);
   while (match !== null) {
     const full = match[0];
-    const selfClosing = match[2] === "/";
-    if (full.startsWith("</")) {
+    const isClosing = full.startsWith("</");
+    const selfClosing = !isClosing && full.endsWith("/>");
+    if (isClosing) {
       depth = Math.max(0, depth - 1);
     } else {
       elementCount += 1;
