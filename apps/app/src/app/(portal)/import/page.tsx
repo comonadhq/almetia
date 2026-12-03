@@ -34,10 +34,13 @@ import {
   toast,
 } from "@almetia/ui";
 import {
+  Bookmark,
   BookMarked,
   BookOpen,
+  BookText,
   Check,
   Copy,
+  FileText,
   Mail,
   RefreshCw,
   Rss,
@@ -57,19 +60,34 @@ import {
   formatSpaceInboxAddress,
   type ImportSummaryResponse,
   importAppleBooks,
+  importGooglePlayBooks,
+  importInstapaper,
   importKindleClippings,
   importKobo,
   importNewsletter,
+  importPocket,
   importReadwise,
   rotateSpaceInboxSlug,
   uploadCaptureFile,
 } from "@/lib/api";
+
+const MAX_DOCX_RAW_BYTES = 15 * 1024 * 1024;
 
 interface SelectedImportFile {
   readonly filename: string;
   readonly contentType: string;
   readonly byteSize: number;
   readonly contentText: string;
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  const chunkSize = 0x8000;
+  const parts: string[] = [];
+  for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+    const slice = bytes.subarray(offset, offset + chunkSize);
+    parts.push(String.fromCharCode(...slice));
+  }
+  return btoa(parts.join(""));
 }
 
 function formatByteSize(bytes: number): string {
@@ -80,7 +98,40 @@ function formatByteSize(bytes: number): string {
 
 async function readSelectedImportFile(
   file: File,
+  options?: {
+    readonly binaryAsBase64?: boolean;
+    readonly maxRawBytes?: number;
+  },
 ): Promise<SelectedImportFile | null> {
+  const readAsBase64 =
+    options?.binaryAsBase64 === true ||
+    file.name.toLowerCase().endsWith(".docx");
+  if (readAsBase64) {
+    const buffer = await file.arrayBuffer();
+    const byteSize = buffer.byteLength;
+    const maxRaw = options?.maxRawBytes ?? MAX_DOCX_RAW_BYTES;
+    if (byteSize < 1) {
+      toast.error("Selected file is empty.");
+      return null;
+    }
+    if (byteSize > maxRaw) {
+      toast.error("DOCX file exceeds the 15 MB upload cap.");
+      return null;
+    }
+    const contentText = bytesToBase64(new Uint8Array(buffer));
+    if (contentText.length > MAX_CAPTURE_UPLOAD_BYTES) {
+      toast.error("Encoded file exceeds the 20 MB Space upload cap.");
+      return null;
+    }
+    return {
+      filename: file.name || "notes.docx",
+      contentType:
+        file.type ||
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      byteSize,
+      contentText,
+    };
+  }
   const contentText = await file.text();
   const byteSize = new TextEncoder().encode(contentText).byteLength;
   if (byteSize < 1) {
@@ -104,6 +155,8 @@ function CaptureFilePicker({
   accept,
   selectedFile,
   disabled,
+  binaryAsBase64,
+  description,
   onSelect,
   onClear,
 }: {
@@ -111,13 +164,18 @@ function CaptureFilePicker({
   readonly accept: string;
   readonly selectedFile: SelectedImportFile | null;
   readonly disabled: boolean;
+  readonly binaryAsBase64?: boolean;
+  readonly description?: string;
   readonly onSelect: (file: SelectedImportFile) => void;
   readonly onClear: () => void;
 }) {
   async function handleFileChange(event: React.ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0];
     if (file === undefined) return;
-    const loaded = await readSelectedImportFile(file);
+    const loaded = await readSelectedImportFile(
+      file,
+      binaryAsBase64 !== undefined ? { binaryAsBase64 } : undefined,
+    );
     if (loaded !== null) {
       onSelect(loaded);
     }
@@ -134,8 +192,8 @@ function CaptureFilePicker({
         className="h-auto py-1.5 file:mr-3 file:rounded-material-small file:border-0 file:bg-background file:px-2.5 file:py-1 file:text-xs file:font-medium file:text-foreground"
       />
       <FieldDescription>
-        Uploaded files stay inside your Space capture_uploads table (up to 20
-        MB) and purge automatically 30 days after completion.
+        {description ??
+          "Uploaded files stay inside your Space capture_uploads table (up to 20 MB) and purge automatically 30 days after completion."}
       </FieldDescription>
       {selectedFile !== null ? (
         <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
@@ -523,6 +581,289 @@ function NewsletterImportForm({
   );
 }
 
+function PlayBooksImportForm({
+  callbacks,
+}: {
+  readonly callbacks: ImportCallbacks;
+}) {
+  const [format, setFormat] = useState<"html" | "markdown" | "docx">("html");
+  const [text, setText] = useState("");
+  const [selectedFile, setSelectedFile] = useState<SelectedImportFile | null>(
+    null,
+  );
+
+  function handleSelectFile(file: SelectedImportFile) {
+    setSelectedFile(file);
+    const lower = file.filename.toLowerCase();
+    if (lower.endsWith(".docx")) {
+      setFormat("docx");
+    } else if (lower.endsWith(".md") || lower.endsWith(".markdown")) {
+      setFormat("markdown");
+    } else if (lower.endsWith(".html") || lower.endsWith(".htm")) {
+      setFormat("html");
+    }
+  }
+
+  async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    callbacks.onStart();
+    try {
+      const client = createApiClient();
+      let result: ImportSummaryResponse;
+      if (selectedFile !== null) {
+        const uploaded = await uploadCaptureFile(client, {
+          provider: "google_play_books",
+          filename: selectedFile.filename,
+          contentType: selectedFile.contentType,
+          contentText: selectedFile.contentText,
+        });
+        result = await importGooglePlayBooks(client, {
+          format,
+          filename: selectedFile.filename,
+          uploadId: uploaded.upload.id,
+        });
+      } else if (format === "docx") {
+        result = await importGooglePlayBooks(client, {
+          format: "docx",
+          contentBase64: text.trim(),
+        });
+      } else {
+        result = await importGooglePlayBooks(client, {
+          format,
+          contentText: text,
+        });
+      }
+      callbacks.onDone(result);
+    } catch (err) {
+      callbacks.onError(
+        err instanceof Error ? err.message : "Google Play Books import failed.",
+      );
+    } finally {
+      callbacks.onFinish();
+    }
+  }
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>Google Play Books Notes</CardTitle>
+        <CardDescription>
+          Export your Play Books Notes file from Google Docs as HTML, Markdown,
+          or DOCX (up to 15 MB) and upload it directly without Google Drive
+          OAuth.
+        </CardDescription>
+      </CardHeader>
+      <CardContent>
+        <form
+          onSubmit={(event) => void handleSubmit(event)}
+          className="flex flex-col gap-3"
+        >
+          <Field>
+            <FieldLabel>Play Books export format</FieldLabel>
+            <SegmentedControl
+              value={format}
+              onValueChange={(next) => {
+                if (next === "html" || next === "markdown" || next === "docx") {
+                  setFormat(next);
+                }
+              }}
+            >
+              <SegmentedControlIndicator />
+              <SegmentedControlItem value="html">HTML</SegmentedControlItem>
+              <SegmentedControlItem value="markdown">
+                Markdown
+              </SegmentedControlItem>
+              <SegmentedControlItem value="docx">DOCX</SegmentedControlItem>
+            </SegmentedControl>
+          </Field>
+          <CaptureFilePicker
+            label="Upload Google Play Books Notes file"
+            accept=".html,.htm,.md,.markdown,.docx,text/html,text/markdown,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            binaryAsBase64={format === "docx"}
+            description="DOCX files encode safely to base64 UTF-8 (up to 15 MB raw) before upload and purge 30 days after completion."
+            selectedFile={selectedFile}
+            disabled={callbacks.busy}
+            onSelect={handleSelectFile}
+            onClear={() => setSelectedFile(null)}
+          />
+          <Field>
+            <FieldLabel>
+              {format === "docx"
+                ? "Google Play Books DOCX base64 payload"
+                : "Google Play Books Notes payload"}
+            </FieldLabel>
+            <Textarea
+              required={selectedFile === null}
+              value={text}
+              onValueChange={setText}
+              placeholder={
+                format === "docx"
+                  ? "Upload a .docx file above or paste base64 DOCX..."
+                  : "Paste exported Google Play Books HTML or Markdown notes..."
+              }
+              className="min-h-48 font-mono text-xs"
+            />
+          </Field>
+          <Button
+            type="submit"
+            disabled={
+              callbacks.busy ||
+              (selectedFile === null && text.trim().length === 0)
+            }
+            className="self-start"
+          >
+            {callbacks.busy ? "Importing..." : "Import Play Books Notes"}
+          </Button>
+        </form>
+      </CardContent>
+    </Card>
+  );
+}
+
+function BookmarkExportImportForm({
+  provider,
+  title,
+  description,
+  fileLabel,
+  fieldLabel,
+  submitLabel,
+  defaultFormat,
+  formats,
+  placeholder,
+  onSubmitFormat,
+  callbacks,
+}: {
+  readonly provider: "pocket" | "instapaper";
+  readonly title: string;
+  readonly description: string;
+  readonly fileLabel: string;
+  readonly fieldLabel: string;
+  readonly submitLabel: string;
+  readonly defaultFormat: "html" | "csv";
+  readonly formats: readonly {
+    readonly value: "html" | "csv";
+    readonly label: string;
+  }[];
+  readonly placeholder: string;
+  readonly onSubmitFormat: (input: {
+    readonly format: "html" | "csv";
+    readonly contentText?: string;
+    readonly uploadId?: string;
+  }) => Promise<ImportSummaryResponse>;
+  readonly callbacks: ImportCallbacks;
+}) {
+  const [format, setFormat] = useState<"html" | "csv">(defaultFormat);
+  const [text, setText] = useState("");
+  const [selectedFile, setSelectedFile] = useState<SelectedImportFile | null>(
+    null,
+  );
+
+  function handleSelectFile(file: SelectedImportFile) {
+    setSelectedFile(file);
+    const lower = file.filename.toLowerCase();
+    if (lower.endsWith(".csv")) {
+      setFormat("csv");
+    } else if (lower.endsWith(".html") || lower.endsWith(".htm")) {
+      setFormat("html");
+    }
+  }
+
+  async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    callbacks.onStart();
+    try {
+      const client = createApiClient();
+      let result: ImportSummaryResponse;
+      if (selectedFile !== null) {
+        const uploaded = await uploadCaptureFile(client, {
+          provider,
+          filename: selectedFile.filename,
+          contentType: selectedFile.contentType,
+          contentText: selectedFile.contentText,
+        });
+        result = await onSubmitFormat({
+          format,
+          uploadId: uploaded.upload.id,
+        });
+      } else {
+        result = await onSubmitFormat({
+          format,
+          contentText: text,
+        });
+      }
+      callbacks.onDone(result);
+    } catch (err) {
+      callbacks.onError(
+        err instanceof Error ? err.message : `${title} import failed.`,
+      );
+    } finally {
+      callbacks.onFinish();
+    }
+  }
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>{title}</CardTitle>
+        <CardDescription>{description}</CardDescription>
+      </CardHeader>
+      <CardContent>
+        <form
+          onSubmit={(event) => void handleSubmit(event)}
+          className="flex flex-col gap-3"
+        >
+          <Field>
+            <FieldLabel>{title} format</FieldLabel>
+            <SegmentedControl
+              value={format}
+              onValueChange={(next) => {
+                if (next === "html" || next === "csv") {
+                  setFormat(next);
+                }
+              }}
+            >
+              <SegmentedControlIndicator />
+              {formats.map((item) => (
+                <SegmentedControlItem key={item.value} value={item.value}>
+                  {item.label}
+                </SegmentedControlItem>
+              ))}
+            </SegmentedControl>
+          </Field>
+          <CaptureFilePicker
+            label={fileLabel}
+            accept=".html,.htm,.csv,text/html,text/csv"
+            selectedFile={selectedFile}
+            disabled={callbacks.busy}
+            onSelect={handleSelectFile}
+            onClear={() => setSelectedFile(null)}
+          />
+          <Field>
+            <FieldLabel>{fieldLabel}</FieldLabel>
+            <Textarea
+              required={selectedFile === null}
+              value={text}
+              onValueChange={setText}
+              placeholder={placeholder}
+              className="min-h-48 font-mono text-xs"
+            />
+          </Field>
+          <Button
+            type="submit"
+            disabled={
+              callbacks.busy ||
+              (selectedFile === null && text.trim().length === 0)
+            }
+            className="self-start"
+          >
+            {callbacks.busy ? "Importing..." : submitLabel}
+          </Button>
+        </form>
+      </CardContent>
+    </Card>
+  );
+}
+
 export default function ImportSourcesPage() {
   const [readwiseFormat, setReadwiseFormat] = useState<
     "v2_json" | "csv" | "reader_v3"
@@ -625,8 +966,9 @@ export default function ImportSourcesPage() {
           Import
         </h1>
         <p className="mt-1 text-sm text-muted-foreground">
-          Bring Readwise, Kindle, Apple Books, Kobo, and newsletters into
-          Almetia. Re-importing is idempotent with zero duplicate Highlights.
+          Bring Readwise, Kindle, Apple Books, Kobo, Google Play Books, Pocket,
+          Instapaper, and newsletters into Almetia. Re-importing is idempotent
+          with zero duplicate Highlights.
         </p>
       </header>
 
@@ -644,7 +986,7 @@ export default function ImportSourcesPage() {
       ) : null}
 
       <Tabs defaultValue="readwise">
-        <TabsList aria-label="Import source tabs">
+        <TabsList aria-label="Import source tabs" className="h-auto flex-wrap">
           <TabsTab value="readwise">
             <Upload className="size-3.5" aria-hidden="true" />
             <span>Readwise</span>
@@ -660,6 +1002,18 @@ export default function ImportSourcesPage() {
           <TabsTab value="kobo">
             <Tablet className="size-3.5" aria-hidden="true" />
             <span>Kobo</span>
+          </TabsTab>
+          <TabsTab value="play-books">
+            <BookText className="size-3.5" aria-hidden="true" />
+            <span>Play Books</span>
+          </TabsTab>
+          <TabsTab value="pocket">
+            <Bookmark className="size-3.5" aria-hidden="true" />
+            <span>Pocket</span>
+          </TabsTab>
+          <TabsTab value="instapaper">
+            <FileText className="size-3.5" aria-hidden="true" />
+            <span>Instapaper</span>
           </TabsTab>
           <TabsTab value="newsletter">
             <Mail className="size-3.5" aria-hidden="true" />
@@ -824,6 +1178,50 @@ export default function ImportSourcesPage() {
             }
             onSubmitUploadId={(uploadId) =>
               importKobo(createApiClient(), { uploadId })
+            }
+            callbacks={callbacks}
+          />
+        </TabsPanel>
+
+        <TabsPanel value="play-books">
+          <PlayBooksImportForm callbacks={callbacks} />
+        </TabsPanel>
+
+        <TabsPanel value="pocket">
+          <BookmarkExportImportForm
+            provider="pocket"
+            title="Pocket Export"
+            description="Import Pocket HTML (ril_export.html) or CSV exports. Unread saves stay in your Inbox with zero auto-enrolled recall."
+            fileLabel="Upload Pocket export file"
+            fieldLabel="Pocket HTML or CSV payload"
+            submitLabel="Import Pocket Export"
+            defaultFormat="html"
+            formats={[
+              { value: "html", label: "HTML" },
+              { value: "csv", label: "CSV" },
+            ]}
+            placeholder="Paste Pocket ril_export.html or CSV rows..."
+            onSubmitFormat={(input) => importPocket(createApiClient(), input)}
+            callbacks={callbacks}
+          />
+        </TabsPanel>
+
+        <TabsPanel value="instapaper">
+          <BookmarkExportImportForm
+            provider="instapaper"
+            title="Instapaper Export"
+            description="Import Instapaper CSV or HTML exports. Unread saves arrive in Inbox, custom folders in Later, and Archive in Reference."
+            fileLabel="Upload Instapaper export file"
+            fieldLabel="Instapaper CSV or HTML payload"
+            submitLabel="Import Instapaper Export"
+            defaultFormat="csv"
+            formats={[
+              { value: "csv", label: "CSV" },
+              { value: "html", label: "HTML" },
+            ]}
+            placeholder="Paste Instapaper CSV or HTML rows..."
+            onSubmitFormat={(input) =>
+              importInstapaper(createApiClient(), input)
             }
             callbacks={callbacks}
           />

@@ -1,6 +1,6 @@
 begin;
 
-select plan(301);
+select plan(304);
 
 -- [control:pgtap-space-isolation] [criterion:RLS-1]
 -- 1. All 23 public tables enforce FORCE ROW LEVEL SECURITY.
@@ -2802,6 +2802,41 @@ select throws_ok(
 );
 
 reset role;
+
+-- B30 [criterion:B30-SQL-1]: google_play_books, pocket, and instapaper source kinds and capture providers
+create temp table _b30 (space_id uuid) on commit drop;
+insert into auth.users (id, email) values ('b3000001-1111-4111-8111-111111111111', 'b30-adapters@almetia.test');
+insert into _b30 select id from public.spaces where owner_id = 'b3000001-1111-4111-8111-111111111111';
+
+select lives_ok(
+  $$insert into public.sources (space_id, kind, name)
+    select space_id, 'google_play_books', 'Google Play Books' from _b30
+    union all
+    select space_id, 'pocket', 'Pocket' from _b30
+    union all
+    select space_id, 'instapaper', 'Instapaper' from _b30$$,
+  'sources accepts google_play_books, pocket, and instapaper kinds'
+);
+
+select lives_ok(
+  $$insert into public.capture_uploads (space_id, provider, filename, content_type, byte_size, sha256, content_text)
+    select space_id, 'google_play_books', 'notes.md', 'text/markdown', 5, repeat('1', 64), 'notes' from _b30
+    union all
+    select space_id, 'pocket', 'ril_export.html', 'text/html', 6, repeat('2', 64), 'pocket' from _b30
+    union all
+    select space_id, 'instapaper', 'instapaper.csv', 'text/csv', 10, repeat('3', 64), 'instapaper' from _b30$$,
+  'capture_uploads accepts google_play_books, pocket, and instapaper providers'
+);
+
+select lives_ok(
+  $$insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+    select space_id, 'google_play_books', 'b30-gpb-1', repeat('4', 64), '{"kind":"google_play_books"}'::jsonb from _b30
+    union all
+    select space_id, 'pocket', 'b30-pocket-1', repeat('5', 64), '{"kind":"pocket"}'::jsonb from _b30
+    union all
+    select space_id, 'instapaper', 'b30-insta-1', repeat('6', 64), '{"kind":"instapaper"}'::jsonb from _b30$$,
+  'capture_events accepts google_play_books, pocket, and instapaper providers'
+);
 
 select * from finish();
 rollback;

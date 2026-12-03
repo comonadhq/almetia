@@ -3127,7 +3127,7 @@ function extractPdfAttachment(
   };
 }
 
-interface ZipCentralEntry {
+export interface ZipCentralEntry {
   readonly name: string;
   readonly compressionMethod: number;
   readonly compressedSize: number;
@@ -3135,7 +3135,7 @@ interface ZipCentralEntry {
   readonly localHeaderOffset: number;
 }
 
-function isSafeArchiveEntryPath(rawPath: string): boolean {
+export function isSafeArchiveEntryPath(rawPath: string): boolean {
   if (rawPath.length === 0 || rawPath.includes("\0")) return false;
   if (rawPath.startsWith("/") || rawPath.startsWith("\\")) return false;
   if (/^[a-zA-Z]:/.test(rawPath)) return false;
@@ -3147,7 +3147,7 @@ function isSafeArchiveEntryPath(rawPath: string): boolean {
   return true;
 }
 
-function parseZipCentralDirectory(
+export function parseZipCentralDirectory(
   buf: Buffer,
 ):
   | { readonly ok: true; readonly entries: readonly ZipCentralEntry[] }
@@ -3283,7 +3283,7 @@ function parseZipCentralDirectory(
   return { ok: true, entries };
 }
 
-function inflateZipEntry(
+export function inflateZipEntry(
   buf: Buffer,
   entry: ZipCentralEntry,
   remainingBudget: number,

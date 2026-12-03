@@ -1564,6 +1564,50 @@ export function importKobo(
   );
 }
 
+export function importGooglePlayBooks(
+  client: AlmetiaApiClient,
+  input: {
+    readonly format: "html" | "markdown" | "docx";
+    readonly filename?: string;
+    readonly contentText?: string;
+    readonly contentBase64?: string;
+    readonly uploadId?: string;
+  },
+): Promise<ImportSummaryResponse> {
+  return runTrpc(
+    () => client.trpc.ingestion.importGooglePlayBooks.mutate(input),
+    ImportSummaryResponseSchema,
+  );
+}
+
+export function importPocket(
+  client: AlmetiaApiClient,
+  input: {
+    readonly format: "html" | "csv";
+    readonly contentText?: string;
+    readonly uploadId?: string;
+  },
+): Promise<ImportSummaryResponse> {
+  return runTrpc(
+    () => client.trpc.ingestion.importPocket.mutate(input),
+    ImportSummaryResponseSchema,
+  );
+}
+
+export function importInstapaper(
+  client: AlmetiaApiClient,
+  input: {
+    readonly format: "csv" | "html";
+    readonly contentText?: string;
+    readonly uploadId?: string;
+  },
+): Promise<ImportSummaryResponse> {
+  return runTrpc(
+    () => client.trpc.ingestion.importInstapaper.mutate(input),
+    ImportSummaryResponseSchema,
+  );
+}
+
 export function importNewsletter(
   client: AlmetiaApiClient,
   input: {

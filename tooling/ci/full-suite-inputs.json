@@ -198,7 +198,21 @@
     ],
     "packages/connectors/src/attachments.ts": [
       "packages/connectors/src/attachments.test.ts",
+      "packages/connectors/src/adapter-capabilities.test.ts",
       "tooling/e2e/pilot-m7/email.test.ts"
+    ],
+    "packages/connectors/src/{google-play-books,pocket,instapaper}.ts": [
+      "packages/connectors/src/adapter-capabilities.test.ts",
+      "apps/api/src/ingestion.test.ts",
+      "apps/tasks/src/trigger/captures.test.ts"
+    ],
+    "apps/desktop/src/companion/{apple-books-local,kobo-usb,server}.ts": [
+      "apps/desktop/src/companion/companion.test.ts"
+    ],
+    "apps/app/src/app/(portal)/import/page.tsx": [
+      "apps/app/src/test/import-adapters.test.tsx",
+      "apps/app/src/test/imports-edit.test.tsx",
+      "tooling/ui-controls.test.ts"
     ],
     "packages/connectors/src/newsletter.ts": [
       "packages/connectors/src/attachments.test.ts",
