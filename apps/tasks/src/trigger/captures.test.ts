@@ -12,6 +12,7 @@ import {
   highlights,
   knowledgeLinks,
   notes,
+  projects,
   recallCards,
   type SpaceDb,
   spaces,
@@ -2374,5 +2375,519 @@ describe("apps/tasks capture replay, URL status sync, and 30-day purge", () => {
       where space_id = ${spaceId} and highlight_id = ${privateHighlightId} and deleted_at is null
     `;
     expect(leakedShMemberships.map((r) => r.project_id)).toEqual([projectB]);
+  });
+
+  test("replays +alias emails with attachments into the matching Project and sets resolvedToInbox for unknown aliases", async () => {
+    const uniq = Date.now();
+    const matchClaim = randomUUID();
+    const fallbackClaim = randomUUID();
+
+    const [spaceRow] = await spaceDb.db
+      .select({ inboxSlug: spaces.inboxSlug })
+      .from(spaces)
+      .where(eq(spaces.id, spaceId))
+      .limit(1);
+    if (spaceRow === undefined) {
+      throw new Error("Expected Space inboxSlug");
+    }
+
+    const seeded = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const [proj] = await tx
+          .insert(projects)
+          .values({
+            spaceId,
+            name: `B24 Replay Project ${uniq}`,
+            emailAlias: `b24-${String(uniq).slice(-6)}`,
+          })
+          .returning({ id: projects.id, emailAlias: projects.emailAlias });
+        if (proj === undefined || proj.emailAlias === null) {
+          throw new Error("Expected Project with emailAlias");
+        }
+
+        const matchPayload = {
+          kind: "email",
+          emailId: `b24-replay-match-${uniq}`,
+          from: "editor@example.com",
+          to: [`${spaceRow.inboxSlug}+${proj.emailAlias}@inbox.almetia.com`],
+          subject: `B24 Replay Matched ${uniq}`,
+          attachments: [
+            {
+              id: "att_md",
+              filename: "notes.md",
+              content_type: "text/markdown",
+            },
+          ],
+        };
+        const resA = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'email', ${`b24-replay-match-${uniq}`}, 'db24a', ${JSON.stringify(matchPayload)}::jsonb)
+          returning id::text as id
+        `);
+        const matchEventId = String(Array.from(resA)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${matchEventId}::uuid, ${matchClaim}::uuid, 300)
+        `);
+
+        const fallbackPayload = {
+          kind: "email",
+          emailId: `b24-replay-fallback-${uniq}`,
+          from: "editor@example.com",
+          to: [`${spaceRow.inboxSlug}+no-such-alias@inbox.almetia.com`],
+          subject: `B24 Replay Fallback ${uniq}`,
+          attachments: [],
+        };
+        const resB = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'email', ${`b24-replay-fallback-${uniq}`}, 'db24b', ${JSON.stringify(fallbackPayload)}::jsonb)
+          returning id::text as id
+        `);
+        const fallbackEventId = String(Array.from(resB)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${fallbackEventId}::uuid, ${fallbackClaim}::uuid, 300)
+        `);
+
+        return {
+          projectId: proj.id,
+          emailAlias: proj.emailAlias,
+          matchEventId,
+          fallbackEventId,
+        };
+      },
+    );
+
+    const matchReplay = await executeCaptureReplay(
+      {
+        spaceId,
+        captureEventId: seeded.matchEventId,
+        claimToken: matchClaim,
+      },
+      {
+        spaceDb,
+        fetchReceivedEmail: async (emailId) => ({
+          id: emailId,
+          from: "editor@example.com",
+          to: [`${spaceRow.inboxSlug}+${seeded.emailAlias}@inbox.almetia.com`],
+          subject: `B24 Replay Matched ${uniq}`,
+          html: "<p>Replay body content.</p>",
+        }),
+        fetchEmailAttachments: async () => [
+          {
+            id: "att_md",
+            filename: "notes.md",
+            content_type: "text/markdown",
+            download_url: "https://attachments.example.com/notes.md",
+          },
+        ],
+        downloadAttachmentBytes: async () =>
+          new Uint8Array(
+            Buffer.from("# Replay Memo\n\nAttached markdown body.", "utf8"),
+          ),
+      },
+    );
+    expect(matchReplay.outcome).toBe("completed");
+
+    const attachedDocs = await spaceDb.client<{ document_id: string }[]>`
+      select document_id::text as document_id from public.project_items
+      where space_id = ${spaceId} and project_id = ${seeded.projectId} and deleted_at is null
+    `;
+    expect(attachedDocs).toHaveLength(2);
+
+    const fallbackReplay = await executeCaptureReplay(
+      {
+        spaceId,
+        captureEventId: seeded.fallbackEventId,
+        claimToken: fallbackClaim,
+      },
+      {
+        spaceDb,
+        resendApiKey: "re_test_b24_unused",
+        fetchReceivedEmail: async (emailId) => ({
+          id: emailId,
+          from: "editor@example.com",
+          to: [`${spaceRow.inboxSlug}+no-such-alias@inbox.almetia.com`],
+          subject: `B24 Replay Fallback ${uniq}`,
+          html: "<p>Fallback body content.</p>",
+        }),
+      },
+    );
+    expect(fallbackReplay.outcome).toBe("completed");
+
+    const fallbackRow = await spaceDb.client<{ resolved_to_inbox: boolean }[]>`
+      select resolved_to_inbox from public.capture_events where id = ${seeded.fallbackEventId}::uuid
+    `;
+    expect(fallbackRow[0]?.resolved_to_inbox).toBe(true);
+
+    const transientClaim = randomUUID();
+    const transientEventId = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const transientPayload = {
+          kind: "email",
+          emailId: `b24-replay-transient-${uniq}`,
+          from: "editor@example.com",
+          to: [`${spaceRow.inboxSlug}@inbox.almetia.com`],
+          subject: `B24 Replay Transient ${uniq}`,
+          attachments: [
+            {
+              id: "att_md",
+              filename: "retry.md",
+              content_type: "text/markdown",
+            },
+          ],
+        };
+        const res = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'email', ${`b24-replay-transient-${uniq}`}, 'db24t', ${JSON.stringify(transientPayload)}::jsonb)
+          returning id::text as id
+        `);
+        const id = String(Array.from(res)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${id}::uuid, ${transientClaim}::uuid, 300)
+        `);
+        return id;
+      },
+    );
+
+    const transientReplay = await executeCaptureReplay(
+      {
+        spaceId,
+        captureEventId: transientEventId,
+        claimToken: transientClaim,
+      },
+      {
+        spaceDb,
+        fetchReceivedEmail: async (emailId) => ({
+          id: emailId,
+          from: "editor@example.com",
+          to: [`${spaceRow.inboxSlug}@inbox.almetia.com`],
+          subject: `B24 Replay Transient ${uniq}`,
+          html: "<p>Body waiting on attachment.</p>",
+        }),
+        fetchEmailAttachments: async () => [
+          {
+            id: "att_md",
+            filename: "retry.md",
+            content_type: "text/markdown",
+            download_url: "https://attachments.example.com/retry.md",
+          },
+        ],
+        downloadAttachmentBytes: async () => {
+          throw new Error("Upstream 503 during replay");
+        },
+      },
+    );
+    expect(transientReplay.outcome).toBe("failed");
+    if (transientReplay.outcome === "failed") {
+      expect(transientReplay.errorCode).toBe("attachment_download_failed");
+    }
+  });
+
+  test("discards email replays whose sender no longer matches the Space emailAllowlist before fetching body or attachments", async () => {
+    const uniq = `${Date.now()}-${Math.random().toString(16).slice(2, 6)}`;
+    const [spaceRow] = await spaceDb.db
+      .select({ inboxSlug: spaces.inboxSlug, settings: spaces.settings })
+      .from(spaces)
+      .where(eq(spaces.id, spaceId))
+      .limit(1);
+    if (spaceRow === undefined) {
+      throw new Error("Expected Space row for allowlist replay test");
+    }
+
+    const previousSettings = spaceRow.settings;
+    await spaceDb.client`
+      update public.spaces
+         set settings = ${JSON.stringify({ emailAllowlist: ["trusted@allowed.example"] })}::jsonb
+       where id = ${spaceId}::uuid
+    `;
+
+    try {
+      const blockedClaim = randomUUID();
+      const spoofedClaim = randomUUID();
+
+      const seeded = await withSpaceTransaction(
+        spaceDb,
+        { userId: USER_ID, role: "authenticated" },
+        async (tx) => {
+          const blockedPayload = {
+            kind: "email",
+            emailId: `b24-replay-blocked-${uniq}`,
+            from: "removed@former.example",
+            to: [`${spaceRow.inboxSlug}@inbox.almetia.com`],
+            subject: `B24 Replay Blocked ${uniq}`,
+          };
+          const spoofedPayload = {
+            kind: "email",
+            emailId: `b24-replay-spoofed-${uniq}`,
+            from: "trusted@allowed.example",
+            to: [`${spaceRow.inboxSlug}@inbox.almetia.com`],
+            subject: `B24 Replay Spoofed ${uniq}`,
+          };
+          const r1 = await tx.execute(sql`
+            insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+            values (${spaceId}::uuid, 'email', ${`b24-replay-blocked-${uniq}`}, 'db24blk', ${JSON.stringify(blockedPayload)}::jsonb)
+            returning id::text as id
+          `);
+          const r2 = await tx.execute(sql`
+            insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+            values (${spaceId}::uuid, 'email', ${`b24-replay-spoofed-${uniq}`}, 'db24spf', ${JSON.stringify(spoofedPayload)}::jsonb)
+            returning id::text as id
+          `);
+          const blockedId = String(Array.from(r1)[0]?.id ?? "");
+          const spoofedId = String(Array.from(r2)[0]?.id ?? "");
+          await tx.execute(sql`
+            select id from public.begin_capture_processing(${spaceId}::uuid, ${blockedId}::uuid, ${blockedClaim}::uuid, 300)
+          `);
+          await tx.execute(sql`
+            select id from public.begin_capture_processing(${spaceId}::uuid, ${spoofedId}::uuid, ${spoofedClaim}::uuid, 300)
+          `);
+          return { blockedId, spoofedId };
+        },
+      );
+
+      let blockedEmailFetched = false;
+      let blockedAttachmentsFetched = false;
+      const blockedReplay = await executeCaptureReplay(
+        {
+          spaceId,
+          captureEventId: seeded.blockedId,
+          claimToken: blockedClaim,
+        },
+        {
+          spaceDb,
+          fetchReceivedEmail: async (emailId) => {
+            blockedEmailFetched = true;
+            return {
+              id: emailId,
+              from: "removed@former.example",
+              to: [`${spaceRow.inboxSlug}@inbox.almetia.com`],
+              subject: `B24 Replay Blocked ${uniq}`,
+              html: "<p>Should not be fetched.</p>",
+            };
+          },
+          fetchEmailAttachments: async () => {
+            blockedAttachmentsFetched = true;
+            return [];
+          },
+        },
+      );
+      expect(blockedReplay.outcome).toBe("discarded");
+      expect(blockedEmailFetched).toBe(false);
+      expect(blockedAttachmentsFetched).toBe(false);
+
+      const blockedState = await spaceDb.client<{ state: string }[]>`
+        select state from public.capture_events where id = ${seeded.blockedId}::uuid
+      `;
+      expect(blockedState[0]?.state).toBe("discarded");
+
+      let spoofedAttachmentsFetched = false;
+      const spoofedReplay = await executeCaptureReplay(
+        {
+          spaceId,
+          captureEventId: seeded.spoofedId,
+          claimToken: spoofedClaim,
+        },
+        {
+          spaceDb,
+          fetchReceivedEmail: async (emailId) => ({
+            id: emailId,
+            from: '"trusted@allowed.example" <attacker@evil.example>',
+            to: [`${spaceRow.inboxSlug}@inbox.almetia.com`],
+            subject: `B24 Replay Spoofed ${uniq}`,
+            html: "<p>Fetched sender mismatches allowlist.</p>",
+          }),
+          fetchEmailAttachments: async () => {
+            spoofedAttachmentsFetched = true;
+            return [];
+          },
+        },
+      );
+      expect(spoofedReplay.outcome).toBe("discarded");
+      expect(spoofedAttachmentsFetched).toBe(false);
+
+      const spoofedState = await spaceDb.client<{ state: string }[]>`
+        select state from public.capture_events where id = ${seeded.spoofedId}::uuid
+      `;
+      expect(spoofedState[0]?.state).toBe("discarded");
+
+      const raceOldClaim = randomUUID();
+      const raceNewClaim = randomUUID();
+      const raceEventId = await withSpaceTransaction(
+        spaceDb,
+        { userId: USER_ID, role: "authenticated" },
+        async (tx) => {
+          const racePayload = {
+            kind: "email",
+            emailId: `b24-replay-race-${uniq}`,
+            from: "trusted@allowed.example",
+            to: [`${spaceRow.inboxSlug}@inbox.almetia.com`],
+            subject: `B24 Replay Race ${uniq}`,
+          };
+          const inserted = await tx.execute(sql`
+            insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+            values (${spaceId}::uuid, 'email', ${`b24-replay-race-${uniq}`}, 'db24rc', ${JSON.stringify(racePayload)}::jsonb)
+            returning id::text as id
+          `);
+          const id = String(Array.from(inserted)[0]?.id ?? "");
+          await tx.execute(sql`
+            select id from public.begin_capture_processing(${spaceId}::uuid, ${id}::uuid, ${raceOldClaim}::uuid, 300)
+          `);
+          return id;
+        },
+      );
+
+      let releaseReclaimTx!: () => void;
+      const reclaimLockAcquired = new Promise<void>((resolve) => {
+        const reclaimPromise = spaceDb.client.begin(async (sqlTx) => {
+          await sqlTx`
+            update public.capture_events
+               set claim_token = ${raceNewClaim}::uuid,
+                   lease_expires_at = now() + interval '5 minutes'
+             where id = ${raceEventId}::uuid
+               and space_id = ${spaceId}::uuid
+          `;
+          resolve();
+          await new Promise<void>((done) => {
+            releaseReclaimTx = done;
+          });
+        });
+        void reclaimPromise;
+      });
+
+      const raceReplay = await executeCaptureReplay(
+        {
+          spaceId,
+          captureEventId: raceEventId,
+          claimToken: raceOldClaim,
+        },
+        {
+          spaceDb,
+          fetchReceivedEmail: async (emailId) => {
+            await reclaimLockAcquired;
+            setTimeout(() => {
+              releaseReclaimTx();
+            }, 60);
+            return {
+              id: emailId,
+              from: "blocked@other.example",
+              to: [`${spaceRow.inboxSlug}@inbox.almetia.com`],
+              subject: `B24 Replay Race ${uniq}`,
+              html: "<p>Blocked sender while another worker reclaims lease.</p>",
+            };
+          },
+        },
+      );
+      expect(raceReplay.outcome).toBe("fenced_out");
+
+      const raceState = await spaceDb.client<
+        { state: string; claim_token: string | null }[]
+      >`
+        select state, claim_token::text as claim_token
+          from public.capture_events
+         where id = ${raceEventId}::uuid
+      `;
+      expect(raceState[0]?.state).toBe("processing");
+      expect(raceState[0]?.claim_token).toBe(raceNewClaim);
+    } finally {
+      await spaceDb.client`
+        update public.spaces
+           set settings = ${JSON.stringify(previousSettings ?? {})}::jsonb
+         where id = ${spaceId}::uuid
+      `;
+    }
+  });
+
+  test("email replay selects the project alias from this Space's recipient address when fetched recipients include another Space first", async () => {
+    const uniq = randomUUID().slice(0, 8);
+    const spaceRow = await spaceDb.db
+      .select({ inboxSlug: spaces.inboxSlug })
+      .from(spaces)
+      .where(eq(spaces.id, spaceId))
+      .then((rows) => rows[0]);
+    if (!spaceRow) {
+      throw new Error("Expected test space row");
+    }
+
+    const otherSlug =
+      spaceRow.inboxSlug === "2222222222" ? "3333333333" : "2222222222";
+    const alphaAlias = `alpha-${uniq}`;
+    const betaAlias = `beta-${uniq}`;
+    const claimToken = randomUUID();
+
+    const seeded = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const alphaRows = await tx.execute(sql`
+          insert into public.projects (space_id, name, email_alias)
+          values (${spaceId}::uuid, ${`Alpha ${uniq}`}, ${alphaAlias})
+          returning id::text as id
+        `);
+        const betaRows = await tx.execute(sql`
+          insert into public.projects (space_id, name, email_alias)
+          values (${spaceId}::uuid, ${`Beta ${uniq}`}, ${betaAlias})
+          returning id::text as id
+        `);
+        const alphaId = String(Array.from(alphaRows)[0]?.id ?? "");
+        const betaId = String(Array.from(betaRows)[0]?.id ?? "");
+        const eventPayload = {
+          kind: "email",
+          emailId: `b24-multi-recipient-${uniq}`,
+          from: "writer@example.com",
+          to: [
+            `${otherSlug}+${alphaAlias}@inbox.almetia.com`,
+            `${spaceRow.inboxSlug}+${betaAlias}@inbox.almetia.com`,
+          ],
+          subject: `Multi-Space Recipient Replay ${uniq}`,
+          attachments: [],
+        };
+        const inserted = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'email', ${`b24-multi-recipient-${uniq}`}, 'db24mr', ${JSON.stringify(eventPayload)}::jsonb)
+          returning id::text as id
+        `);
+        const eventId = String(Array.from(inserted)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${eventId}::uuid, ${claimToken}::uuid, 300)
+        `);
+        return { alphaId, betaId, eventId };
+      },
+    );
+
+    const replay = await executeCaptureReplay(
+      {
+        spaceId,
+        captureEventId: seeded.eventId,
+        claimToken,
+      },
+      {
+        spaceDb,
+        fetchReceivedEmail: async (emailId) => ({
+          id: emailId,
+          from: "writer@example.com",
+          to: [
+            `${otherSlug}+${alphaAlias}@inbox.almetia.com`,
+            `${spaceRow.inboxSlug}+${betaAlias}@inbox.almetia.com`,
+          ],
+          subject: `Multi-Space Recipient Replay ${uniq}`,
+          html: "<p>Route this document to beta, not alpha.</p>",
+          attachments: [],
+        }),
+      },
+    );
+    expect(replay.outcome).toBe("completed");
+
+    const rows = await spaceDb.client<
+      { project_id: string | null; resolved_to_inbox: boolean }[]
+    >`
+      select result_summary->>'projectId' as project_id, resolved_to_inbox
+        from public.capture_events
+       where id = ${seeded.eventId}::uuid
+    `;
+    expect(rows[0]?.project_id).toBe(seeded.betaId);
+    expect(rows[0]?.resolved_to_inbox).toBe(false);
   });
 });

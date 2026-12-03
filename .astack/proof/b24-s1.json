@@ -1,0 +1,268 @@
+{
+  "version": 1,
+  "change": "b24-s1",
+  "base": "1374eccb82355b6287c129549544d3027d1b1a6f",
+  "scope": [
+    {
+      "path": ".astack/proof/*",
+      "obligation": "B24-RULES-1"
+    },
+    {
+      "path": "formal/B24EmailCapture.*",
+      "obligation": "B24-RULES-1"
+    },
+    {
+      "path": "formal/b24-email-capture-*",
+      "obligation": "B24-RULES-1"
+    },
+    {
+      "path": "packages/supabase/supabase/**",
+      "obligation": "B24-SQL-1"
+    },
+    {
+      "path": "packages/db/src/schema/index.generated.ts",
+      "obligation": "B24-SQL-1"
+    },
+    {
+      "path": "packages/schemas/src/*",
+      "obligation": "B24-RULES-1"
+    },
+    {
+      "path": "packages/connectors/src/*",
+      "obligation": "B24-ATTACH-1"
+    },
+    {
+      "path": "packages/domain-ingestion/src/*",
+      "obligation": "B24-ATTACH-1"
+    },
+    {
+      "path": "apps/api/src/**",
+      "obligation": "B24-RULES-1"
+    },
+    {
+      "path": "apps/tasks/**",
+      "obligation": "B24-RULES-1"
+    },
+    {
+      "path": "apps/app/src/**",
+      "obligation": "B24-UI-1"
+    },
+    {
+      "path": "tooling/e2e/pilot-m7/*",
+      "obligation": "B24-RULES-1"
+    },
+    {
+      "path": "tooling/ci/*",
+      "obligation": "B24-RULES-1"
+    }
+  ],
+  "domain": {
+    "context": "Almetia",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "apps/api/src/webhooks/resend-inbound.ts",
+      "symbol": "createInboundWebhookApp"
+    },
+    "terms": [
+      "Space",
+      "Document",
+      "Snapshot",
+      "Project",
+      "Project Membership",
+      "Capture Event",
+      "Triage State",
+      "Brain State"
+    ],
+    "invariants": [
+      {
+        "name": "Each inbound email extracts at most the bounded attachment count under wire and decompressed limits",
+        "modelRef": "AttachmentCapHolds"
+      },
+      {
+        "name": "A sender blocked by a non-empty Space emailAllowlist is discarded without persisting Documents",
+        "modelRef": "BlockedSenderNeverPersists"
+      },
+      {
+        "name": "Plus-alias routing either attaches to an active Project or marks resolvedToInbox without overlap",
+        "modelRef": "AliasRoutingSound"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0012-permitted-ingestion-channels-and-exposure-only-digests.md",
+        "decision": "D2"
+      }
+    ],
+    "controls": {
+      "matrix": "formal/b24-email-capture-links.json",
+      "criteria": ["B24-SQL-1", "B24-RULES-1", "B24-ATTACH-1", "B24-UI-1"]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "promise-result",
+      "error": "AttachmentExtractionResult | ProjectOutcome<ProjectSummaryDto>",
+      "observation": "Resolves to extracted attachment Documents, Capture Event discard or completion states, and Project membership rows.",
+      "rejection": "Rejects on SSRF or unexpected DB failures; corrupt, oversized, encrypted, or unsupported attachments settle into typed skip outcomes without dropping the email."
+    },
+    "objects": [
+      {
+        "name": "AttachmentExtractionResult",
+        "link": {
+          "path": "packages/connectors/src/attachments.ts",
+          "symbol": "AttachmentExtractionResult"
+        }
+      },
+      {
+        "name": "EmailAttachmentsBuildResult",
+        "link": {
+          "path": "packages/domain-ingestion/src/email.ts",
+          "symbol": "EmailAttachmentsBuildResult"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "extractEmailAttachment",
+        "from": "AttachmentExtractionResult",
+        "to": "AttachmentExtractionResult",
+        "link": {
+          "path": "packages/connectors/src/attachments.ts",
+          "symbol": "extractEmailAttachment"
+        },
+        "effects": []
+      },
+      {
+        "name": "matchesEmailAllowlist",
+        "from": "AttachmentExtractionResult",
+        "to": "AttachmentExtractionResult",
+        "link": {
+          "path": "packages/connectors/src/newsletter.ts",
+          "symbol": "matchesEmailAllowlist"
+        },
+        "effects": []
+      },
+      {
+        "name": "buildEmailImportBatchWithAttachments",
+        "from": "AttachmentExtractionResult",
+        "to": "EmailAttachmentsBuildResult",
+        "link": {
+          "path": "packages/domain-ingestion/src/email.ts",
+          "symbol": "buildEmailImportBatchWithAttachments"
+        },
+        "effects": ["network"]
+      }
+    ],
+    "composites": [],
+    "equality": "Structural equality of extracted attachment Markdown, allowlist decisions, and Project alias routing rows",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:b24-allowlist-alias"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:b24-attachments-ssrf"
+      },
+      {
+        "law": "monad-left",
+        "status": "witnessed",
+        "witness": "control:b24-allowlist-alias"
+      },
+      {
+        "law": "monad-right",
+        "status": "witnessed",
+        "witness": "control:b24-attachments-ssrf"
+      },
+      {
+        "law": "monad-assoc",
+        "status": "witnessed",
+        "witness": "control:b24-sql-alias"
+      }
+    ],
+    "typedWitness": "tooling/e2e/pilot-m7/email.test.ts"
+  },
+  "abstraction": {
+    "hides": "RFC 5322 addr-spec extraction, Resend attachment fetching, DNS-pinned HTTPS binary downloads, zero-dependency PDF/EPUB zlib parsing, and plus-alias Project lookup behind createInboundWebhookApp and buildEmailImportBatchWithAttachments.",
+    "callersKnow": [
+      "Empty spaces.settings.emailAllowlist accepts all senders; non-empty rules discard blocked or display-name-spoofed senders before Resend body or attachment fetch.",
+      "Recipients using <inboxSlug>+<alias>@inbox.almetia.com attach the parent email and all extracted attachment Documents to the matching active Project, or fall back to Inbox with resolvedToInbox = true.",
+      "Supported HTML, Markdown, TXT, PDF, and EPUB attachments up to 10 files, 10 MB wire, and 20 MB decompressed persist as reading_status inbox and brain_status none Documents while isolating corrupt or unsupported files."
+    ],
+    "deletionTest": "Removing allowlist pre-fetch checks, SSRF-guarded attachment downloads, or plus-alias resolution allows spoofed senders to trigger upstream fetches, enables SSRF via Resend download URLs, or drops Project routing.",
+    "alternatives": [
+      {
+        "name": "Adding third-party native PDF and EPUB parsing dependencies",
+        "rejectedBecause": "External native or WASM parsers enlarge attack surface and complicate Bun/Docker bundling when zero-dependency Node zlib and bounded structural parsing suffice."
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "apps/api/src/webhooks/resend-inbound.ts",
+          "symbol": "createInboundWebhookApp"
+        },
+        "modelAction": "DiscardBlockedSender"
+      },
+      {
+        "concrete": {
+          "path": "packages/domain-ingestion/src/email.ts",
+          "symbol": "buildEmailImportBatchWithAttachments"
+        },
+        "modelAction": "ExtractAttachment"
+      },
+      {
+        "concrete": {
+          "path": "packages/domain-ingestion/src/email.ts",
+          "symbol": "resolveEmailProjectAliasInTx"
+        },
+        "modelAction": "RouteToAliasProject"
+      },
+      {
+        "concrete": {
+          "path": "packages/domain-ingestion/src/email.ts",
+          "symbol": "attachDocumentsToProjectInTx"
+        },
+        "modelAction": "FallbackToInbox"
+      }
+    ],
+    "omitted": [
+      "Transient Resend API retries, Svix webhook redelivery scheduling, and Postgres row lock timing are external to the finite state model."
+    ]
+  },
+  "model": {
+    "module": "formal/B24EmailCapture.tla",
+    "config": "formal/B24EmailCapture.cfg",
+    "dependencies": [],
+    "bounds": [
+      "Scaled attachment cap MaxAttachments = 2 representing the 10-attachment limit across allowlist-on/off, sender-allowed/blocked, and alias-matched/missing states."
+    ],
+    "fairness": [
+      "Weak fairness on DiscardBlockedSender \\/ RouteToAliasProject \\/ FallbackToInbox"
+    ],
+    "invariants": [
+      "TypeOK",
+      "AttachmentCapHolds",
+      "BlockedSenderNeverPersists",
+      "AliasRoutingSound"
+    ],
+    "properties": ["EventuallyDone"]
+  },
+  "negative": {
+    "file": "formal/B24EmailCapture.tla",
+    "action": "ExtractAttachment",
+    "original": "  /\\ attachmentsExtracted < MaxAttachments",
+    "replacement": "  /\\ attachmentsExtracted <= MaxAttachments",
+    "defect": "Weakening the strict attachment cap guard permits extracting more than MaxAttachments files per email.",
+    "expect": {
+      "kind": "invariant",
+      "name": "AttachmentCapHolds"
+    }
+  },
+  "limits": [
+    "Finite model checks scaled attachment cap, blocked-sender non-persistence, and mutually exclusive plus-alias routing.",
+    "Exact 10-file, 10 MB wire, 20 MB decompressed, ZIP/PDF bomb defenses, SSRF guard, pgTAP uniqueness, and Portal UI are verified by bun test and pgTAP."
+  ]
+}

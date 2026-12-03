@@ -44,7 +44,11 @@ import {
   Tablet,
   Upload,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  type AllowlistLoadState,
+  EmailAllowlistCard,
+} from "@/components/import/email-allowlist-card";
 import { FeedsPanel } from "@/components/import/feeds-panel";
 import {
   createApiClient,
@@ -375,35 +379,40 @@ function NewsletterImportForm({
   readonly callbacks: ImportCallbacks;
 }) {
   const [inboxAddress, setInboxAddress] = useState<string | null>(null);
-  const [loadingAddress, setLoadingAddress] = useState(true);
+  const [emailAllowlist, setEmailAllowlist] = useState<readonly string[]>([]);
+  const [spaceLoadState, setSpaceLoadState] =
+    useState<AllowlistLoadState>("loading");
   const [rotatingAddress, setRotatingAddress] = useState(false);
   const [from, setFrom] = useState("");
   const [subject, setSubject] = useState("");
   const [body, setBody] = useState("");
+  const requestIdRef = useRef(0);
 
-  useEffect(() => {
-    let active = true;
+  const loadSpaceSettings = useCallback(() => {
+    const requestId = requestIdRef.current + 1;
+    requestIdRef.current = requestId;
+    setSpaceLoadState("loading");
     const client = createApiClient();
     fetchSpaceMe(client)
       .then((space) => {
-        if (active) {
-          setInboxAddress(formatSpaceInboxAddress(space.inboxSlug));
-        }
+        if (requestIdRef.current !== requestId) return;
+        setInboxAddress(formatSpaceInboxAddress(space.inboxSlug));
+        setEmailAllowlist(space.settings?.emailAllowlist ?? []);
+        setSpaceLoadState("ready");
       })
       .catch(() => {
-        if (active) {
-          setInboxAddress(null);
-        }
-      })
-      .finally(() => {
-        if (active) {
-          setLoadingAddress(false);
-        }
+        if (requestIdRef.current !== requestId) return;
+        setInboxAddress(null);
+        setSpaceLoadState("error");
       });
-    return () => {
-      active = false;
-    };
   }, []);
+
+  useEffect(() => {
+    loadSpaceSettings();
+    return () => {
+      requestIdRef.current += 1;
+    };
+  }, [loadSpaceSettings]);
 
   async function handleRotateAddress() {
     setRotatingAddress(true);
@@ -442,64 +451,74 @@ function NewsletterImportForm({
   }
 
   return (
-    <Card>
-      <CardHeader>
-        <CardTitle>Newsletter Issue Import</CardTitle>
-        <CardDescription>
-          Subscribe with or forward newsletters to your personal{" "}
-          <code>inbox.almetia.com</code> address, or paste an HTML issue below.
-          Issues arrive in your Inbox without auto-enrolling recall.
-        </CardDescription>
-      </CardHeader>
-      <CardContent>
-        <SpaceInboxAddressBox
-          inboxAddress={inboxAddress}
-          loading={loadingAddress}
-          rotating={rotatingAddress}
-          onRotate={handleRotateAddress}
-        />
-        <form
-          onSubmit={(event) => void handleSubmit(event)}
-          className="flex flex-col gap-3"
-        >
-          <Field>
-            <FieldLabel>Newsletter sender</FieldLabel>
-            <Input
-              required
-              value={from}
-              onValueChange={setFrom}
-              placeholder="Stratechery <ben@stratechery.com>"
-            />
-          </Field>
-          <Field>
-            <FieldLabel>Newsletter subject</FieldLabel>
-            <Input
-              required
-              value={subject}
-              onValueChange={setSubject}
-              placeholder="Issue subject"
-            />
-          </Field>
-          <Field>
-            <FieldLabel>Newsletter content</FieldLabel>
-            <Textarea
-              required
-              value={body}
-              onValueChange={setBody}
-              placeholder="Paste newsletter HTML or plain text..."
-              className="min-h-40 font-mono text-xs"
-            />
-          </Field>
-          <Button
-            type="submit"
-            disabled={callbacks.busy}
-            className="self-start"
+    <div className="flex flex-col gap-6">
+      <Card>
+        <CardHeader>
+          <CardTitle>Newsletter Issue Import</CardTitle>
+          <CardDescription>
+            Subscribe with or forward newsletters and attachments (PDF, EPUB,
+            HTML, Markdown, or text) to your personal{" "}
+            <code>inbox.almetia.com</code> address, or paste an HTML issue
+            below. Issues arrive in your Inbox without auto-enrolling recall.
+          </CardDescription>
+        </CardHeader>
+        <CardContent>
+          <SpaceInboxAddressBox
+            inboxAddress={inboxAddress}
+            loading={spaceLoadState === "loading"}
+            rotating={rotatingAddress}
+            onRotate={handleRotateAddress}
+          />
+          <form
+            onSubmit={(event) => void handleSubmit(event)}
+            className="flex flex-col gap-3"
           >
-            {callbacks.busy ? "Importing..." : "Import Newsletter"}
-          </Button>
-        </form>
-      </CardContent>
-    </Card>
+            <Field>
+              <FieldLabel>Newsletter sender</FieldLabel>
+              <Input
+                required
+                value={from}
+                onValueChange={setFrom}
+                placeholder="Stratechery <ben@stratechery.com>"
+              />
+            </Field>
+            <Field>
+              <FieldLabel>Newsletter subject</FieldLabel>
+              <Input
+                required
+                value={subject}
+                onValueChange={setSubject}
+                placeholder="Issue subject"
+              />
+            </Field>
+            <Field>
+              <FieldLabel>Newsletter content</FieldLabel>
+              <Textarea
+                required
+                value={body}
+                onValueChange={setBody}
+                placeholder="Paste newsletter HTML or plain text..."
+                className="min-h-40 font-mono text-xs"
+              />
+            </Field>
+            <Button
+              type="submit"
+              disabled={callbacks.busy}
+              className="self-start"
+            >
+              {callbacks.busy ? "Importing..." : "Import Newsletter"}
+            </Button>
+          </form>
+        </CardContent>
+      </Card>
+
+      <EmailAllowlistCard
+        allowlist={emailAllowlist}
+        loadState={spaceLoadState}
+        onAllowlistChange={setEmailAllowlist}
+        onRetry={loadSpaceSettings}
+      />
+    </div>
   );
 }
 

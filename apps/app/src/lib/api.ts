@@ -222,6 +222,7 @@ export const ProjectSummarySchema = z.object({
   spaceId: z.string(),
   name: z.string(),
   descriptionMarkdown: z.string(),
+  emailAlias: z.string().nullable().optional().default(null),
   status: ProjectStatusSchema,
   learningPaused: z.boolean().optional().default(false),
   documentCount: z.number().int().nonnegative(),
@@ -1247,6 +1248,7 @@ export function createProject(
   input: {
     readonly name: string;
     readonly descriptionMarkdown?: string;
+    readonly emailAlias?: string | null;
   },
 ): Promise<ProjectMutationResponse> {
   const payload: RouterInputs["projects"]["create"] = {
@@ -1254,6 +1256,7 @@ export function createProject(
     ...(input.descriptionMarkdown !== undefined
       ? { descriptionMarkdown: input.descriptionMarkdown }
       : {}),
+    ...(input.emailAlias !== undefined ? { emailAlias: input.emailAlias } : {}),
   };
   return runTrpc(
     () => client.trpc.projects.create.mutate(payload),
@@ -1267,6 +1270,7 @@ export function updateProject(
     readonly id: string;
     readonly name?: string;
     readonly descriptionMarkdown?: string;
+    readonly emailAlias?: string | null;
     readonly status?: ProjectStatus;
   },
 ): Promise<ProjectMutationResponse> {
@@ -1277,6 +1281,7 @@ export function updateProject(
     ...(input.descriptionMarkdown !== undefined
       ? { descriptionMarkdown: input.descriptionMarkdown }
       : {}),
+    ...(input.emailAlias !== undefined ? { emailAlias: input.emailAlias } : {}),
     ...(input.status !== undefined ? { status: input.status } : {}),
   };
   return runTrpc(
@@ -1569,6 +1574,7 @@ export const SpaceMeResponseSchema = z.object({
   inboxSlug: z.string(),
   inboxSlugRotatedAt: z.string().nullable().optional(),
   plan: z.string(),
+  settings: SpaceSettingsSchema.optional(),
   createdAt: z.string(),
 });
 export type SpaceMeResponse = z.infer<typeof SpaceMeResponseSchema>;
@@ -1586,6 +1592,13 @@ export const INBOUND_EMAIL_DOMAIN = "inbox.almetia.com";
 
 export function formatSpaceInboxAddress(inboxSlug: string): string {
   return `${inboxSlug.trim().toLowerCase()}@${INBOUND_EMAIL_DOMAIN}`;
+}
+
+export function formatProjectInboxAddress(
+  inboxSlug: string,
+  emailAlias: string,
+): string {
+  return `${inboxSlug.trim().toLowerCase()}+${emailAlias.trim().toLowerCase()}@${INBOUND_EMAIL_DOMAIN}`;
 }
 
 export function fetchSpaceMe(

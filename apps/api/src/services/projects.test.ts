@@ -540,4 +540,85 @@ describe("Projects service", () => {
       }
     }
   });
+
+  test("persists Project emailAlias, distinguishes alias conflicts from name conflicts, and allows reuse after soft delete [criterion:B24-SQL-1]", async () => {
+    const first = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_A, role: "authenticated" },
+      (tx) =>
+        createProject(tx, spaceAId, {
+          name: "Alias Alpha",
+          descriptionMarkdown: "",
+          emailAlias: "research-notes",
+        }),
+    );
+    expect(first.kind).toBe("ok");
+    if (first.kind !== "ok") return;
+    expect(first.value.emailAlias).toBe("research-notes");
+
+    const dupAlias = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_A, role: "authenticated" },
+      (tx) =>
+        createProject(tx, spaceAId, {
+          name: "Alias Beta",
+          descriptionMarkdown: "",
+          emailAlias: "research-notes",
+        }),
+    );
+    expect(dupAlias.kind).toBe("conflict");
+    if (dupAlias.kind === "conflict") {
+      expect(dupAlias.message).toContain("email alias");
+    }
+
+    const cleared = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_A, role: "authenticated" },
+      (tx) =>
+        updateProject(tx, spaceAId, {
+          id: first.value.id,
+          emailAlias: null,
+        }),
+    );
+    expect(cleared.kind).toBe("ok");
+    if (cleared.kind === "ok") {
+      expect(cleared.value.emailAlias).toBeNull();
+    }
+
+    const assigned = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_A, role: "authenticated" },
+      (tx) =>
+        updateProject(tx, spaceAId, {
+          id: first.value.id,
+          emailAlias: "research-notes",
+        }),
+    );
+    expect(assigned.kind).toBe("ok");
+    if (assigned.kind === "ok") {
+      expect(assigned.value.emailAlias).toBe("research-notes");
+    }
+
+    const deleted = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_A, role: "authenticated" },
+      (tx) => deleteProject(tx, spaceAId, first.value.id),
+    );
+    expect(deleted.kind).toBe("ok");
+
+    const reused = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_A, role: "authenticated" },
+      (tx) =>
+        createProject(tx, spaceAId, {
+          name: "Alias Gamma",
+          descriptionMarkdown: "",
+          emailAlias: "research-notes",
+        }),
+    );
+    expect(reused.kind).toBe("ok");
+    if (reused.kind === "ok") {
+      expect(reused.value.emailAlias).toBe("research-notes");
+    }
+  });
 });

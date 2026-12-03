@@ -592,6 +592,7 @@ interface SingleHopResult {
   readonly etag: string | null;
   readonly lastModified: string | null;
   readonly body: string;
+  readonly bodyBytes: Buffer;
 }
 
 interface PinnedRequestHeaders {
@@ -747,6 +748,7 @@ function sendPinnedRequestAttempt(
           etag,
           lastModified,
           body: "",
+          bodyBytes: Buffer.alloc(0),
         });
         return;
       }
@@ -760,6 +762,7 @@ function sendPinnedRequestAttempt(
           etag,
           lastModified,
           body: "",
+          bodyBytes: Buffer.alloc(0),
         });
         return;
       }
@@ -877,13 +880,15 @@ function sendPinnedRequestAttempt(
       });
 
       current.on("end", () => {
+        const bodyBytes = Buffer.concat(chunks);
         finishOk({
           statusCode,
           location: undefined,
           contentType,
           etag,
           lastModified,
-          body: Buffer.concat(chunks).toString("utf8"),
+          body: bodyBytes.toString("utf8"),
+          bodyBytes,
         });
       });
     };
@@ -1059,6 +1064,14 @@ export interface GuardedResourceRequestOptions extends GuardedFetchOptions {
   readonly ifNoneMatch?: string | null;
   readonly ifModifiedSince?: string | null;
   readonly allowNotModified?: boolean;
+  readonly requireHttps?: boolean;
+}
+
+export interface GuardedBinaryResourceResult {
+  readonly statusCode: number;
+  readonly finalUrl: string;
+  readonly contentType: string | null;
+  readonly bytes: Uint8Array;
 }
 
 export type GuardedResourceResult =
@@ -1079,15 +1092,34 @@ export type GuardedResourceResult =
       readonly body: string;
     };
 
-export async function fetchGuardedResource(
+async function fetchGuardedResourceInternal(
   initialUrl: string,
   options: GuardedResourceRequestOptions = {},
-): Promise<GuardedResourceResult> {
+): Promise<
+  | {
+      readonly status: "not_modified";
+      readonly statusCode: 304;
+      readonly finalUrl: string;
+      readonly etag: string | null;
+      readonly lastModified: string | null;
+    }
+  | {
+      readonly status: "ok";
+      readonly statusCode: number;
+      readonly finalUrl: string;
+      readonly contentType: string | null;
+      readonly etag: string | null;
+      readonly lastModified: string | null;
+      readonly body: string;
+      readonly bodyBytes: Buffer;
+    }
+> {
   const lookup = options.lookup ?? defaultDnsLookup;
   const connectFn = options.createConnection ?? defaultPinnedConnect;
   const maxBytes = options.maxBytes ?? MAX_FETCH_BODY_BYTES;
   const maxRedirects = options.maxRedirects ?? MAX_FETCH_REDIRECTS;
   const timeoutMs = options.timeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS;
+  const requireHttps = options.requireHttps ?? false;
   const deadlineMs = Date.now() + timeoutMs;
   const headerOptions: PinnedRequestHeaders = {
     accept: options.accept ?? "text/html,application/xhtml+xml",
@@ -1122,6 +1154,15 @@ export async function fetchGuardedResource(
       }
     }
 
+    if (requireHttps && validated.target.protocol !== "https:") {
+      throw new FetchFailed({
+        url: currentUrl,
+        code: "blocked_target",
+        reason: "HTTPS is required for guarded download target",
+        retryable: false,
+      });
+    }
+
     const hop = await sendPinnedRequest(
       validated.target,
       connectFn,
@@ -1150,6 +1191,7 @@ export async function fetchGuardedResource(
         etag: hop.etag,
         lastModified: hop.lastModified,
         body: hop.body,
+        bodyBytes: hop.bodyBytes,
       };
     }
 
@@ -1189,6 +1231,54 @@ export async function fetchGuardedResource(
     reason: `Exceeded ${String(maxRedirects)} redirects`,
     retryable: false,
   });
+}
+
+export async function fetchGuardedResource(
+  initialUrl: string,
+  options: GuardedResourceRequestOptions = {},
+): Promise<GuardedResourceResult> {
+  const result = await fetchGuardedResourceInternal(initialUrl, options);
+  if (result.status === "not_modified") {
+    return result;
+  }
+  return {
+    status: "ok",
+    statusCode: result.statusCode,
+    finalUrl: result.finalUrl,
+    contentType: result.contentType,
+    etag: result.etag,
+    lastModified: result.lastModified,
+    body: result.body,
+  };
+}
+
+export async function fetchGuardedBinaryResource(
+  initialUrl: string,
+  options: GuardedResourceRequestOptions = {},
+): Promise<GuardedBinaryResourceResult> {
+  const result = await fetchGuardedResourceInternal(initialUrl, {
+    ...options,
+    accept: options.accept ?? "*/*",
+    allowNotModified: false,
+  });
+  if (result.status !== "ok") {
+    throw new FetchFailed({
+      url: initialUrl,
+      code: "http_error",
+      reason: `HTTP ${String(result.statusCode)}`,
+      retryable: false,
+    });
+  }
+  return {
+    statusCode: result.statusCode,
+    finalUrl: result.finalUrl,
+    contentType: result.contentType,
+    bytes: new Uint8Array(
+      result.bodyBytes.buffer,
+      result.bodyBytes.byteOffset,
+      result.bodyBytes.byteLength,
+    ),
+  };
 }
 
 async function fetchGuardedHtml(

@@ -1,25 +1,48 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import {
+  detectAttachmentFormat,
   extractInboxSlugFromRecipients,
   type InboundNewsletterPayload,
+  matchesEmailAllowlist,
   parseInboundNewsletter,
 } from "@almetia/connectors";
 import type { SpaceDb } from "@almetia/db";
+import {
+  attachDocumentsToProjectInTx,
+  buildEmailImportBatchWithAttachments,
+  type DownloadAttachmentBytesFn,
+  type FetchEmailAttachmentsFn,
+  fetchResendEmailAttachments,
+  parseResendEmailAttachmentList,
+  type ResendEmailAttachmentMeta,
+  resolveEmailProjectAliasInTx,
+  RetryableAttachmentDownloadError,
+} from "@almetia/domain-ingestion";
 import { logError } from "@almetia/logger";
 import {
   isSpaceEntitled,
+  parseSpaceSettings,
   type SpacePlan,
   SpacePlanSchema,
+  type SpaceSettings,
 } from "@almetia/schemas";
 import { Hono } from "hono";
 import { z } from "zod";
 import {
+  discardClaimedSpaceCaptureEvent,
+  discardSpaceCaptureEvent,
   reclaimFailedCaptureEvent,
   recordCaptureEvent,
   runFencedCaptureMutation,
   transitionCaptureEvent,
 } from "../services/captures";
 import { persistImportBatch } from "../services/ingestion";
+
+export type {
+  DownloadAttachmentBytesFn,
+  FetchEmailAttachmentsFn,
+  ResendEmailAttachmentMeta,
+};
 
 const SVIX_MAX_SKEW_SECONDS = 300;
 const RESEND_RECEIVING_BASE_URL = "https://api.resend.com/emails/receiving";
@@ -53,6 +76,7 @@ const ResendEmailReceivedDataSchema = z.object({
   text: z.string().nullable().optional(),
   message_id: z.string().nullable().optional(),
   created_at: z.string().nullable().optional(),
+  attachments: z.array(z.unknown()).optional(),
 });
 
 export const ResendReceivedEmailSchema = z.object({
@@ -67,6 +91,7 @@ export const ResendReceivedEmailSchema = z.object({
   text: z.string().nullable().optional(),
   message_id: z.string().nullable().optional(),
   created_at: z.string().nullable().optional(),
+  attachments: z.array(z.unknown()).optional(),
 });
 export type ResendReceivedEmail = z.infer<typeof ResendReceivedEmailSchema>;
 
@@ -78,6 +103,8 @@ export interface InboundWebhookOptions {
   readonly webhookSecret?: string | undefined;
   readonly resendApiKey?: string | undefined;
   readonly fetchReceivedEmail?: FetchReceivedEmailFn | undefined;
+  readonly fetchEmailAttachments?: FetchEmailAttachmentsFn | undefined;
+  readonly downloadAttachmentBytes?: DownloadAttachmentBytesFn | undefined;
   readonly nowMs?: (() => number) | undefined;
 }
 
@@ -86,6 +113,7 @@ interface SpaceOwnerRow {
   readonly owner_id: string;
   readonly plan: SpacePlan;
   readonly trial_ends_at: Date | null;
+  readonly settings: SpaceSettings;
 }
 
 function toNullableDate(value: Date | string | null): Date | null {
@@ -204,9 +232,10 @@ async function lookupSpaceBySlug(
       owner_id: string;
       plan: string;
       trial_ends_at: Date | string | null;
+      settings: unknown;
     }[]
   >`
-    select id, owner_id, plan, trial_ends_at
+    select id, owner_id, plan, trial_ends_at, settings
     from public.spaces
     where inbox_slug = ${inboxSlug}
     limit 1
@@ -218,6 +247,82 @@ async function lookupSpaceBySlug(
     owner_id: row.owner_id,
     plan: SpacePlanSchema.parse(row.plan),
     trial_ends_at: toNullableDate(row.trial_ends_at),
+    settings: parseSpaceSettings(row.settings),
+  };
+}
+
+type BlockedEmailOutcome =
+  | {
+      readonly status: 200;
+      readonly body: Record<string, unknown>;
+    }
+  | {
+      readonly status: 404 | 409;
+      readonly body: Record<string, unknown>;
+    };
+
+async function recordAndDiscardBlockedEmail(
+  spaceDb: SpaceDb,
+  actor: { readonly userId: string; readonly spaceId: string },
+  input: {
+    readonly inboxSlug: string;
+    readonly idempotencyKey: string;
+    readonly payload: Record<string, unknown>;
+  },
+): Promise<BlockedEmailOutcome> {
+  const recorded = await recordCaptureEvent(spaceDb, actor, {
+    provider: "email",
+    idempotencyKey: input.idempotencyKey,
+    payload: input.payload,
+  });
+  if (recorded.kind === "payload_conflict") {
+    return {
+      status: 409,
+      body: {
+        error: "conflict",
+        message: recorded.message,
+        captureEventId: recorded.event.id,
+      },
+    };
+  }
+  if (recorded.kind === "project_not_found") {
+    return {
+      status: 404,
+      body: { error: "not_found", message: recorded.message },
+    };
+  }
+  if (recorded.kind === "claimed" || recorded.event.state === "failed") {
+    await discardSpaceCaptureEvent(spaceDb, actor, recorded.event.id);
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        ignored: true,
+        reason: "sender_not_allowed",
+        captureEventId: recorded.event.id,
+      },
+    };
+  }
+  if (recorded.event.state === "discarded") {
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        ignored: true,
+        reason: "sender_not_allowed",
+        captureEventId: recorded.event.id,
+        deduplicated: true,
+      },
+    };
+  }
+  return {
+    status: 200,
+    body: {
+      ok: true,
+      inboxSlug: input.inboxSlug,
+      captureEventId: recorded.event.id,
+      deduplicated: true,
+    },
   };
 }
 
@@ -277,12 +382,18 @@ export function createInboundWebhookApp(
 
     let newsletterInput: unknown = jsonBody;
     let targetSpace: SpaceOwnerRow | null = null;
+    let resolvedInboxSlug: string | null = null;
     let explicitCaptureKey: string | undefined =
       svixHeaders.id?.trim() || undefined;
     let resendCapturePayload: Record<string, unknown> | null = null;
+    let resendEmailId: string | null = null;
+    let resendRawAttachments: readonly unknown[] | undefined;
+    let directAttachments: readonly ResendEmailAttachmentMeta[] = [];
+    let senderHeaderForAllowlist: string | null = null;
     let claimedCapture: {
       readonly eventId: string;
       readonly claimToken: string;
+      readonly idempotencyKey: string;
     } | null = null;
 
     const envelope = ResendEventEnvelopeSchema.safeParse(jsonBody);
@@ -306,6 +417,9 @@ export function createInboundWebhookApp(
       }
 
       const eventData = receivedEvent.data;
+      resendEmailId = eventData.email_id;
+      resendRawAttachments = eventData.attachments;
+      senderHeaderForAllowlist = eventData.from;
       explicitCaptureKey =
         eventData.email_id.trim() ||
         eventData.message_id?.trim() ||
@@ -329,6 +443,9 @@ export function createInboundWebhookApp(
               html: eventData.html ?? null,
               text: eventData.text ?? null,
             }
+          : {}),
+        ...(eventData.attachments !== undefined
+          ? { attachments: eventData.attachments }
           : {}),
       };
 
@@ -360,6 +477,20 @@ export function createInboundWebhookApp(
           userId: targetSpace.owner_id,
           spaceId: targetSpace.id,
         };
+        if (
+          !matchesEmailAllowlist(
+            eventData.from,
+            targetSpace.settings.emailAllowlist,
+          )
+        ) {
+          const blocked = await recordAndDiscardBlockedEmail(spaceDb, actor, {
+            inboxSlug,
+            idempotencyKey:
+              explicitCaptureKey ?? `resend:${eventData.email_id}`,
+            payload: resendCapturePayload,
+          });
+          return c.json(blocked.body, blocked.status);
+        }
         const recorded = await recordCaptureEvent(spaceDb, actor, {
           provider: "email",
           idempotencyKey: explicitCaptureKey ?? `resend:${eventData.email_id}`,
@@ -382,6 +513,7 @@ export function createInboundWebhookApp(
           claimedCapture = {
             eventId: recorded.event.id,
             claimToken: recorded.claimToken,
+            idempotencyKey: recorded.event.idempotencyKey,
           };
         } else if (recorded.event.state === "failed") {
           const reclaimed = await reclaimFailedCaptureEvent(
@@ -393,6 +525,7 @@ export function createInboundWebhookApp(
             claimedCapture = {
               eventId: reclaimed.event.id,
               claimToken: reclaimed.claimToken,
+              idempotencyKey: reclaimed.event.idempotencyKey,
             };
           } else {
             return c.json(
@@ -478,10 +611,51 @@ export function createInboundWebhookApp(
           );
         }
 
+        const fetchedRecipients = collectRecipients(fetched);
+        if (fetchedRecipients.length > 0) {
+          recipients = [...recipients, ...fetchedRecipients];
+        }
         if (inboxSlug === null) {
-          recipients = [...recipients, ...collectRecipients(fetched)];
           inboxSlug = extractInboxSlugFromRecipients(recipients);
         }
+        if (fetched.attachments !== undefined) {
+          resendRawAttachments = fetched.attachments;
+        }
+      }
+
+      const effectiveFrom = fetched?.from ?? eventData.from;
+      senderHeaderForAllowlist = effectiveFrom;
+
+      if (
+        targetSpace !== null &&
+        claimedCapture !== null &&
+        !matchesEmailAllowlist(
+          effectiveFrom,
+          targetSpace.settings.emailAllowlist,
+        )
+      ) {
+        const discarded = await discardClaimedSpaceCaptureEvent(
+          spaceDb,
+          { userId: targetSpace.owner_id, spaceId: targetSpace.id },
+          claimedCapture.eventId,
+          claimedCapture.claimToken,
+        );
+        if (discarded.kind !== "ok") {
+          return c.json(
+            {
+              error: "conflict",
+              message: discarded.message,
+              captureEventId: claimedCapture.eventId,
+            },
+            409,
+          );
+        }
+        return c.json({
+          ok: true,
+          ignored: true,
+          reason: "sender_not_allowed",
+          captureEventId: claimedCapture.eventId,
+        });
       }
 
       const subject =
@@ -489,7 +663,7 @@ export function createInboundWebhookApp(
         eventData.subject?.trim() ||
         "(Untitled newsletter)";
       const payload: InboundNewsletterPayload = {
-        from: fetched?.from ?? eventData.from,
+        from: effectiveFrom,
         to: recipients.length > 0 ? recipients : eventData.to,
         subject,
         html: fetched?.html ?? eventData.html ?? null,
@@ -497,12 +671,36 @@ export function createInboundWebhookApp(
         messageId: fetched?.message_id ?? eventData.message_id ?? null,
         receivedAt: fetched?.created_at ?? eventData.created_at ?? null,
       };
+      resolvedInboxSlug = inboxSlug;
       newsletterInput = payload;
+    } else if (
+      typeof jsonBody === "object" &&
+      jsonBody !== null &&
+      !Array.isArray(jsonBody)
+    ) {
+      const rawFrom = Reflect.get(jsonBody, "from");
+      if (typeof rawFrom === "string") {
+        senderHeaderForAllowlist = rawFrom;
+      }
+      if ("attachments" in jsonBody) {
+        directAttachments = parseResendEmailAttachmentList(
+          Reflect.get(jsonBody, "attachments"),
+        );
+        const strippedEntries = Object.entries(jsonBody).filter(
+          ([key]) => key !== "attachments",
+        );
+        newsletterInput = Object.fromEntries(strippedEntries);
+      }
     }
 
     let parsed;
     try {
-      parsed = parseInboundNewsletter(newsletterInput);
+      parsed = parseInboundNewsletter(
+        newsletterInput,
+        resolvedInboxSlug !== null
+          ? { allowedInboxSlugs: new Set([resolvedInboxSlug]) }
+          : undefined,
+      );
     } catch (err) {
       const message =
         err instanceof Error ? err.message : "Invalid newsletter payload";
@@ -573,6 +771,37 @@ export function createInboundWebhookApp(
     const actor = { userId: ownerId, spaceId };
     let captureEventId = claimedCapture?.eventId ?? "";
 
+    const effectiveSender =
+      senderHeaderForAllowlist ??
+      (typeof newsletterInput === "object" &&
+      newsletterInput !== null &&
+      typeof Reflect.get(newsletterInput, "from") === "string"
+        ? String(Reflect.get(newsletterInput, "from"))
+        : "");
+
+    if (
+      claimedCapture === null &&
+      !matchesEmailAllowlist(
+        effectiveSender,
+        targetSpace.settings.emailAllowlist,
+      )
+    ) {
+      const capturePayload: Record<string, unknown> = resendCapturePayload ?? {
+        kind: "email",
+        inboxSlug: parsed.inboxSlug,
+        newsletter:
+          typeof newsletterInput === "object" && newsletterInput !== null
+            ? newsletterInput
+            : { raw: newsletterInput },
+      };
+      const blocked = await recordAndDiscardBlockedEmail(spaceDb, actor, {
+        inboxSlug: parsed.inboxSlug,
+        idempotencyKey: explicitCaptureKey ?? "",
+        payload: capturePayload,
+      });
+      return c.json(blocked.body, blocked.status);
+    }
+
     if (claimedCapture === null) {
       const capturePayload: Record<string, unknown> = resendCapturePayload ?? {
         kind: "email",
@@ -581,6 +810,9 @@ export function createInboundWebhookApp(
           typeof newsletterInput === "object" && newsletterInput !== null
             ? newsletterInput
             : { raw: newsletterInput },
+        ...(directAttachments.length > 0
+          ? { attachments: directAttachments }
+          : {}),
       };
       const recorded = await recordCaptureEvent(spaceDb, actor, {
         provider: "email",
@@ -605,6 +837,7 @@ export function createInboundWebhookApp(
         claimedCapture = {
           eventId: recorded.event.id,
           claimToken: recorded.claimToken,
+          idempotencyKey: recorded.event.idempotencyKey,
         };
       } else if (recorded.event.state === "failed") {
         const reclaimed = await reclaimFailedCaptureEvent(
@@ -616,6 +849,7 @@ export function createInboundWebhookApp(
           claimedCapture = {
             eventId: reclaimed.event.id,
             claimToken: reclaimed.claimToken,
+            idempotencyKey: reclaimed.event.idempotencyKey,
           };
         } else {
           return c.json(
@@ -637,33 +871,163 @@ export function createInboundWebhookApp(
       }
     }
 
+    let resolvedAttachments: readonly ResendEmailAttachmentMeta[] =
+      directAttachments;
+    if (resendEmailId !== null) {
+      const rawInline =
+        resendRawAttachments !== undefined
+          ? parseResendEmailAttachmentList(resendRawAttachments)
+          : [];
+      const explicitlyEmpty =
+        resendRawAttachments !== undefined && resendRawAttachments.length === 0;
+      const inlineNeedsFetch = rawInline.some(
+        (item) =>
+          detectAttachmentFormat(item.filename, item.content_type) !== null &&
+          item.download_url == null &&
+          item.content == null,
+      );
+      const shouldFetchAttachments =
+        !explicitlyEmpty &&
+        (inlineNeedsFetch ||
+          (rawInline.length === 0 && resendRawAttachments === undefined));
+      resolvedAttachments = rawInline;
+
+      if (shouldFetchAttachments) {
+        const apiKey =
+          options.fetchReceivedEmail !== undefined
+            ? undefined
+            : (options.resendApiKey ?? process.env.RESEND_API_KEY);
+        const attachmentsFetcher =
+          options.fetchEmailAttachments ??
+          (apiKey && apiKey.trim().length > 0
+            ? (emailId: string) => fetchResendEmailAttachments(emailId, apiKey)
+            : null);
+
+        if (attachmentsFetcher !== null) {
+          try {
+            const fetchedList = await attachmentsFetcher(resendEmailId);
+            if (fetchedList.length > 0) {
+              resolvedAttachments = fetchedList;
+            }
+          } catch (err) {
+            const message = err instanceof Error ? err.message : String(err);
+            logError("webhooks.resend_attachments_fetch_failed", {
+              emailId: resendEmailId,
+              error: message,
+            });
+            await transitionCaptureEvent(spaceDb, actor, {
+              kind: "fail",
+              eventId: claimedCapture.eventId,
+              claimToken: claimedCapture.claimToken,
+              errorCode: "resend_attachments_fetch_failed",
+              errorMessage: message,
+            });
+            return c.json(
+              {
+                error: "upstream_error",
+                message:
+                  "Failed to retrieve inbound email attachments from Resend",
+                captureEventId,
+              },
+              502,
+            );
+          }
+        }
+      }
+    }
+
+    let built: Awaited<ReturnType<typeof buildEmailImportBatchWithAttachments>>;
+    try {
+      built = await buildEmailImportBatchWithAttachments({
+        parsedNewsletter: parsed,
+        emailKey: claimedCapture.idempotencyKey,
+        attachments: resolvedAttachments,
+        downloadBytes: options.downloadAttachmentBytes,
+      });
+    } catch (err) {
+      if (err instanceof RetryableAttachmentDownloadError) {
+        logError("webhooks.resend_attachment_download_failed", {
+          emailId: resendEmailId,
+          filename: err.filename,
+          error: err.message,
+        });
+        await transitionCaptureEvent(spaceDb, actor, {
+          kind: "fail",
+          eventId: claimedCapture.eventId,
+          claimToken: claimedCapture.claimToken,
+          errorCode: "attachment_download_failed",
+          errorMessage: err.message,
+        });
+        return c.json(
+          {
+            error: "upstream_error",
+            message: err.message,
+            captureEventId,
+          },
+          502,
+        );
+      }
+      throw err;
+    }
+
+    type InboundPersistOutcome = Awaited<
+      ReturnType<typeof persistImportBatch>
+    > & {
+      readonly attachmentsExtracted: number;
+      readonly attachmentsSkipped: number;
+      readonly projectId: string | null;
+      readonly resolvedToInbox: boolean;
+    };
+
     let fenced: Awaited<
-      ReturnType<
-        typeof runFencedCaptureMutation<
-          Awaited<ReturnType<typeof persistImportBatch>>
-        >
-      >
+      ReturnType<typeof runFencedCaptureMutation<InboundPersistOutcome>>
     >;
     try {
       fenced = await runFencedCaptureMutation(spaceDb, actor, {
         eventId: claimedCapture.eventId,
         claimToken: claimedCapture.claimToken,
         mutate: async (tx) => {
-          let firstDocumentId: string | null = null;
-          const persisted = await persistImportBatch(
+          const aliasResolution = await resolveEmailProjectAliasInTx(
             tx,
             spaceId,
-            parsed.batch,
-            {
-              onFirstDocumentId: (docId) => {
-                firstDocumentId = docId;
-              },
-            },
+            parsed.projectAlias,
           );
+          let firstDocumentId: string | null = null;
+          const activeDocumentIds: string[] = [];
+          const persisted = await persistImportBatch(tx, spaceId, built.batch, {
+            onFirstDocumentId: (docId) => {
+              firstDocumentId = docId;
+            },
+            onDocumentId: (docId, isDeleted) => {
+              if (!isDeleted) {
+                activeDocumentIds.push(docId);
+              }
+            },
+          });
+          await attachDocumentsToProjectInTx(
+            tx,
+            spaceId,
+            aliasResolution.activeProjectId,
+            activeDocumentIds,
+          );
+          const summaryValue: InboundPersistOutcome = {
+            ...persisted,
+            attachmentsExtracted: built.attachmentsExtracted,
+            attachmentsSkipped: built.attachmentsSkipped,
+            projectId: aliasResolution.activeProjectId,
+            resolvedToInbox: aliasResolution.resolvedToInbox,
+          };
           return {
             complete: true,
-            value: persisted,
+            value: summaryValue,
             resultDocumentId: firstDocumentId,
+            resultSummary: {
+              ...persisted,
+              attachmentsExtracted: built.attachmentsExtracted,
+              attachmentsSkipped: built.attachmentsSkipped,
+              projectId: aliasResolution.activeProjectId,
+            },
+            resolvedToInbox: aliasResolution.resolvedToInbox,
           };
         },
       });

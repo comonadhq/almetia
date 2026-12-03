@@ -171,6 +171,7 @@ export type EmbedTextsFn = (
 export interface PersistImportBatchOptions {
   readonly bodyFormat?: CanonicalContentFormat;
   readonly onFirstDocumentId?: (documentId: string) => void;
+  readonly onDocumentId?: (documentId: string, isDeleted: boolean) => void;
   readonly embedTexts?: EmbedTextsFn;
 }
 
@@ -676,6 +677,7 @@ export async function persistImportBatch(
       }
     }
 
+    options?.onDocumentId?.(documentId, isDeletedDocument);
     if (!notifiedFirstDocument) {
       notifiedFirstDocument = true;
       options?.onFirstDocumentId?.(documentId);

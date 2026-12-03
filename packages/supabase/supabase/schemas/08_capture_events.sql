@@ -388,6 +388,38 @@ $$;
 revoke all on function public.discard_capture_event(uuid, uuid) from public, anon;
 grant execute on function public.discard_capture_event(uuid, uuid) to authenticated;
 
+create or replace function public.discard_claimed_capture_event(
+  p_space_id uuid,
+  p_event_id uuid,
+  p_claim_token uuid
+)
+returns setof public.capture_events
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  if not private.space_is_entitled(p_space_id) then
+    raise exception 'Forbidden' using errcode = '42501';
+  end if;
+
+  return query
+  update public.capture_events ce
+     set state = 'discarded',
+         completed_at = null,
+         claim_token = null,
+         lease_expires_at = null
+   where ce.id = p_event_id
+     and ce.space_id = p_space_id
+     and ce.state = 'processing'
+     and ce.claim_token = p_claim_token
+  returning ce.*;
+end;
+$$;
+
+revoke all on function public.discard_claimed_capture_event(uuid, uuid, uuid) from public, anon;
+grant execute on function public.discard_claimed_capture_event(uuid, uuid, uuid) to authenticated;
+
 create or replace function private.purge_completed_capture_payloads(
   p_older_than_days integer default 30
 )

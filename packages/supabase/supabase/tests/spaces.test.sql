@@ -1,6 +1,6 @@
 begin;
 
-select plan(269);
+select plan(276);
 
 -- [control:pgtap-space-isolation] [criterion:RLS-1]
 -- 1. All 22 public tables enforce FORCE ROW LEVEL SECURITY.
@@ -908,6 +908,19 @@ select is(
   'stale claim_token cannot transition capture_events'
 );
 
+select is(
+  (
+    select count(*)::integer
+    from public.discard_claimed_capture_event(
+      (select alice_space from _probe_ids),
+      (select id from _alice_capture_id),
+      '99999999-9999-4999-8999-999999999999'
+    )
+  ),
+  0,
+  'stale claim_token cannot discard claimed capture_events'
+);
+
 reset role;
 select set_config('request.jwt.claim.sub', '22222222-2222-4222-8222-222222222222', true);
 select set_config('request.jwt.claims', '{"sub":"22222222-2222-4222-8222-222222222222","role":"authenticated"}', true);
@@ -925,6 +938,13 @@ select throws_ok(
   '42501',
   null,
   'Bob calling discard_capture_event on Alice Space fails with 42501'
+);
+
+select throws_ok(
+  $$select * from public.discard_claimed_capture_event((select alice_space from _probe_ids), (select id from _alice_capture_id), '11111111-aaaa-4111-8111-111111111111')$$,
+  '42501',
+  null,
+  'Bob calling discard_claimed_capture_event on Alice Space fails with 42501'
 );
 
 reset role;
@@ -2504,6 +2524,52 @@ select lives_ok(
     union all
     select space_id, 'opml', 'b23-opml-1', repeat('d', 64), '{"uploadId":"test"}'::jsonb from _b23$$,
   'capture_events accepts rss and opml providers'
+);
+
+-- B24 projects.email_alias constraints and partial unique index
+create temp table _b24 (space_a uuid, space_b uuid) on commit drop;
+insert into auth.users (id, email) values
+  ('b2400001-1111-4111-8111-111111111111', 'b24-a@almetia.test'),
+  ('b2400002-1111-4111-8111-111111111111', 'b24-b@almetia.test');
+insert into _b24
+select
+  (select id from public.spaces where owner_id = 'b2400001-1111-4111-8111-111111111111'),
+  (select id from public.spaces where owner_id = 'b2400002-1111-4111-8111-111111111111');
+
+select lives_ok(
+  $$insert into public.projects (space_id, name, email_alias)
+    select space_a, 'AI Research', 'ai-research' from _b24$$,
+  'projects accepts valid lowercase email_alias slug'
+);
+
+select throws_ok(
+  $$insert into public.projects (space_id, name, email_alias)
+    select space_a, 'Bad Alias Project', 'Bad Alias!' from _b24$$,
+  '23514',
+  null,
+  'projects rejects invalid email_alias with 23514'
+);
+
+select throws_ok(
+  $$insert into public.projects (space_id, name, email_alias)
+    select space_a, 'Duplicate Alias Project', 'ai-research' from _b24$$,
+  '23505',
+  null,
+  'projects rejects duplicate active email_alias in the same Space with 23505'
+);
+
+select lives_ok(
+  $$update public.projects set deleted_at = now()
+    where space_id = (select space_a from _b24) and email_alias = 'ai-research';
+    insert into public.projects (space_id, name, email_alias)
+    select space_a, 'AI Research Reborn', 'ai-research' from _b24$$,
+  'soft-deleted Project email_alias stays reusable in the same Space'
+);
+
+select lives_ok(
+  $$insert into public.projects (space_id, name, email_alias)
+    select space_b, 'Other Space AI', 'ai-research' from _b24$$,
+  'distinct Spaces can share the same active email_alias'
 );
 
 select * from finish();

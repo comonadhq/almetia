@@ -318,6 +318,7 @@ export async function createSpaceExport(
       id: row.id,
       name: row.name,
       descriptionMarkdown: row.descriptionMarkdown,
+      emailAlias: row.emailAlias,
       status: row.status,
       learningPaused: row.learningPaused,
       createdAt: row.createdAt.toISOString(),
@@ -681,10 +682,22 @@ async function upsertProjects(
       ),
     );
   const existingIds = new Set(existingRows.map((row) => row.id));
+  const aliasResetIds = items
+    .filter((item) => existingIds.has(item.id) && item.emailAlias !== undefined)
+    .map((item) => item.id);
+  if (aliasResetIds.length > 0) {
+    await tx
+      .update(projects)
+      .set({ emailAlias: null })
+      .where(
+        and(eq(projects.spaceId, spaceId), inArray(projects.id, aliasResetIds)),
+      );
+  }
   for (const item of items) {
     const values = {
       name: item.name,
       descriptionMarkdown: item.descriptionMarkdown,
+      ...(item.emailAlias !== undefined ? { emailAlias: item.emailAlias } : {}),
       status: item.status,
       learningPaused: item.learningPaused,
       deletedAt: null,

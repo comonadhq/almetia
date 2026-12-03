@@ -105,6 +105,7 @@ describe("B18 billing, settings, and D16 weekly loop schemas", () => {
       onboardingDismissedAt: null,
       dailyRecallLimit: 25,
       timezone: null,
+      emailAllowlist: [],
     });
 
     expect(

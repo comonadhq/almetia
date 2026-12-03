@@ -25,6 +25,8 @@ import type { FeedFetcherFn } from "./services/feeds";
 import { appRouter, type AppRouter } from "./trpc/router";
 import {
   createInboundWebhookApp,
+  type DownloadAttachmentBytesFn,
+  type FetchEmailAttachmentsFn,
   type FetchReceivedEmailFn,
 } from "./webhooks/resend-inbound";
 import { createStripeWebhookApp } from "./webhooks/stripe";
@@ -41,6 +43,8 @@ export interface CreateApiAppOptions {
   readonly resendWebhookSecret?: string;
   readonly resendApiKey?: string;
   readonly fetchReceivedEmail?: FetchReceivedEmailFn;
+  readonly fetchEmailAttachments?: FetchEmailAttachmentsFn;
+  readonly downloadAttachmentBytes?: DownloadAttachmentBytesFn;
   readonly spaceDelete?: SpaceDeleteDeps;
   readonly billing?: BillingDeps;
   readonly feedFetcher?: FeedFetcherFn;
@@ -112,6 +116,8 @@ export function createApiApp(options: CreateApiAppOptions): Hono {
     webhookSecret: options.resendWebhookSecret,
     resendApiKey: options.resendApiKey,
     fetchReceivedEmail: options.fetchReceivedEmail,
+    fetchEmailAttachments: options.fetchEmailAttachments,
+    downloadAttachmentBytes: options.downloadAttachmentBytes,
     nowMs: options.billing?.nowMs,
   });
   const stripeWebhookApp = createStripeWebhookApp(options.spaceDb, {

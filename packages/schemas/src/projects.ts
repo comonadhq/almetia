@@ -7,9 +7,22 @@ export type ProjectId = z.infer<typeof ProjectIdSchema>;
 export const ProjectStatusSchema = z.enum(["active", "archived"]);
 export type ProjectStatus = z.infer<typeof ProjectStatusSchema>;
 
+export const PROJECT_EMAIL_ALIAS_REGEX = /^[a-z0-9][a-z0-9-]{0,31}$/;
+
+export const ProjectEmailAliasSchema = z
+  .string()
+  .trim()
+  .toLowerCase()
+  .regex(
+    PROJECT_EMAIL_ALIAS_REGEX,
+    "Project email alias must be 1 to 32 lowercase letters, digits, or hyphens starting with a letter or digit",
+  );
+export type ProjectEmailAlias = z.infer<typeof ProjectEmailAliasSchema>;
+
 export const ProjectCreateInputSchema = z.strictObject({
   name: z.string().trim().min(1).max(200),
   descriptionMarkdown: z.string().max(100_000).default(""),
+  emailAlias: ProjectEmailAliasSchema.nullable().optional(),
 });
 export type ProjectCreateInput = z.infer<typeof ProjectCreateInputSchema>;
 
@@ -19,6 +32,7 @@ export const ProjectUpdateInputSchema = z.strictObject({
   descriptionMarkdown: z.string().max(100_000).optional(),
   status: ProjectStatusSchema.optional(),
   learningPaused: z.boolean().optional(),
+  emailAlias: ProjectEmailAliasSchema.nullable().optional(),
 });
 export type ProjectUpdateInput = z.infer<typeof ProjectUpdateInputSchema>;
 

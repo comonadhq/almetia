@@ -5,6 +5,7 @@ create table public.projects (
   description_markdown text not null default '',
   status text not null default 'active',
   learning_paused boolean not null default false,
+  email_alias text,
   sync_seq bigint not null default util.next_sync_seq(),
   sync_xid bigint not null default (pg_current_xact_id()::text::bigint),
   created_at timestamptz not null default now(),
@@ -14,7 +15,8 @@ create table public.projects (
   constraint projects_space_id_id_key unique (space_id, id),
   constraint projects_space_id_fkey foreign key (space_id) references public.spaces (id) on delete cascade,
   constraint projects_name_check check (char_length(btrim(name)) between 1 and 200),
-  constraint projects_status_check check (status in ('active', 'archived'))
+  constraint projects_status_check check (status in ('active', 'archived')),
+  constraint projects_email_alias_check check (email_alias is null or email_alias ~ '^[a-z0-9][a-z0-9-]{0,31}$')
 );
 
 create index projects_space_sync_idx on public.projects (space_id, sync_seq);
@@ -22,6 +24,9 @@ create index projects_space_sync_xid_idx on public.projects (space_id, sync_xid,
 create unique index projects_space_name_uidx
   on public.projects (space_id, lower(btrim(name)))
   where deleted_at is null;
+create unique index projects_space_email_alias_uidx
+  on public.projects (space_id, email_alias)
+  where email_alias is not null and deleted_at is null;
 
 alter table public.projects enable row level security;
 alter table public.projects force row level security;
