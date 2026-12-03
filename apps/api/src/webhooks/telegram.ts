@@ -1,4 +1,4 @@
-import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
 import { parseTelegramUpdate } from "@almetia/connectors";
 import { captureEvents, type SpaceDb, withSpaceTransaction } from "@almetia/db";
 import {
@@ -311,7 +311,10 @@ export function createTelegramWebhookApp(
               sessionClaimsForPrincipal(actor),
               async (tx) => {
                 const locked = await tx
-                  .select({ id: captureEvents.id })
+                  .select({
+                    id: captureEvents.id,
+                    retryCount: captureEvents.retryCount,
+                  })
                   .from(captureEvents)
                   .where(
                     and(
@@ -322,7 +325,8 @@ export function createTelegramWebhookApp(
                     ),
                   )
                   .limit(1);
-                if (locked[0] === undefined) {
+                const activeEvent = locked[0];
+                if (activeEvent === undefined) {
                   return null;
                 }
                 const aliasRes = await resolveEmailProjectAliasInTx(
@@ -337,6 +341,7 @@ export function createTelegramWebhookApp(
                 });
                 return {
                   ...materialized,
+                  retryCount: activeEvent.retryCount,
                   projectId: aliasRes.activeProjectId,
                   resolvedToInbox: aliasRes.resolvedToInbox,
                 };
@@ -357,12 +362,14 @@ export function createTelegramWebhookApp(
             let cacheJobsDispatched = 0;
             const failedDocumentIds: string[] = [];
             for (const documentId of materializedResult.cacheUrlDocumentIds) {
+              const needsRetryNonce =
+                retriedIds.has(documentId) || materializedResult.retryCount > 0;
               const dispatched = await dispatchJobResult(
                 jobTransport,
                 "document.cache_url",
                 { spaceId: linked.spaceId, documentId },
-                retriedIds.has(documentId)
-                  ? { retryNonce: `tg-retry:${randomUUID()}` }
+                needsRetryNonce
+                  ? { retryNonce: `tg-retry:${claimedCapture.claimToken}` }
                   : undefined,
               );
               if (dispatched.ok) {

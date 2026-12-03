@@ -3059,5 +3059,88 @@ describe("apps/tasks capture replay, URL status sync, and 30-day purge", () => {
         (job) => job.taskId === "document.cache_url",
       ),
     ).toBe(true);
+
+    const priorUrl = `https://example.com/tg-replay-prior-failed-${uniq}`;
+    const priorDocId = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const rows = await tx.execute(sql`
+          insert into public.documents (
+            space_id, kind, title, canonical_url, reading_status, brain_status,
+            fetch_status, fetch_error, fetch_attempts
+          )
+          values (
+            ${spaceId}::uuid, 'web', 'Prior Failed Replay Doc', ${priorUrl},
+            'inbox', 'none', 'failed', 'http_error: HTTP 500', 1
+          )
+          returning id::text as id
+        `);
+        return String(Array.from(rows)[0]?.id ?? "");
+      },
+    );
+    const priorClaim1 = randomUUID();
+    const priorClaim2 = randomUUID();
+    const priorEventId = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const payload = {
+          kind: "telegram_urls",
+          updateId: 901004,
+          chatId: 880001,
+          messageId: 104,
+          urls: [priorUrl],
+          projectAlias: null,
+          attribution: null,
+          sentAtIso: new Date().toISOString(),
+        };
+        const rows = await tx.execute(sql`
+          insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+          values (${spaceId}::uuid, 'telegram', ${`telegram:update:901004-${uniq}`}, 'dtgu4', ${JSON.stringify(payload)}::jsonb)
+          returning id::text as id
+        `);
+        const id = String(Array.from(rows)[0]?.id ?? "");
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${id}::uuid, ${priorClaim1}::uuid, 300)
+        `);
+        return id;
+      },
+    );
+
+    const priorFailReplay = await executeCaptureReplay(
+      { spaceId, captureEventId: priorEventId, claimToken: priorClaim1 },
+      { spaceDb, jobTransport: failingTransport },
+    );
+    expect(priorFailReplay.outcome).toBe("failed");
+
+    await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        await tx.execute(sql`
+          select id from public.claim_capture_retry(${spaceId}::uuid, ${priorEventId}::uuid, ${priorClaim2}::uuid, 3, 300)
+        `);
+      },
+    );
+    const priorRecoverTransport = createInMemoryJobTransport();
+    const priorOkReplay = await executeCaptureReplay(
+      { spaceId, captureEventId: priorEventId, claimToken: priorClaim2 },
+      { spaceDb, jobTransport: priorRecoverTransport },
+    );
+    expect(priorOkReplay.outcome).toBe("completed");
+    const replayRun = priorRecoverTransport.runs.find(
+      (job) =>
+        job.taskId === "document.cache_url" &&
+        job.payload.documentId === priorDocId,
+    );
+    expect(replayRun).toBeDefined();
+    const { computeJobIdempotencyKey } = await import("@almetia/jobs");
+    expect(replayRun?.idempotencyKey).not.toBe(
+      computeJobIdempotencyKey("document.cache_url", {
+        spaceId,
+        documentId: priorDocId,
+      }),
+    );
   });
 });

@@ -1922,7 +1922,10 @@ export async function executeCaptureReplay(
           { userId: ownerId, role: "authenticated" },
           async (tx) => {
             const locked = await tx
-              .select({ id: captureEvents.id })
+              .select({
+                id: captureEvents.id,
+                retryCount: captureEvents.retryCount,
+              })
               .from(captureEvents)
               .where(
                 and(
@@ -1933,7 +1936,8 @@ export async function executeCaptureReplay(
                 ),
               )
               .limit(1);
-            if (locked[0] === undefined) {
+            const activeEvent = locked[0];
+            if (activeEvent === undefined) {
               throw new CaptureFencedOutError();
             }
 
@@ -1964,7 +1968,12 @@ export async function executeCaptureReplay(
               payload: tg,
               activeProjectId,
             });
-            return { materialized, activeProjectId, resolvedToInbox };
+            return {
+              materialized,
+              retryCount: activeEvent.retryCount,
+              activeProjectId,
+              resolvedToInbox,
+            };
           },
         );
 
@@ -1972,6 +1981,8 @@ export async function executeCaptureReplay(
         const failedDispatchIds: string[] = [];
         for (const documentId of prepared.materialized.cacheUrlDocumentIds) {
           if (deps.jobTransport !== undefined) {
+            const needsRetryNonce =
+              retriedIds.has(documentId) || prepared.retryCount > 0;
             const dispatched = await dispatchJobResult(
               deps.jobTransport,
               "document.cache_url",
@@ -1979,7 +1990,7 @@ export async function executeCaptureReplay(
                 spaceId: payload.spaceId,
                 documentId,
               },
-              retriedIds.has(documentId)
+              needsRetryNonce
                 ? { retryNonce: `tg-replay:${payload.claimToken}` }
                 : undefined,
             );

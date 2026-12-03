@@ -168,6 +168,7 @@ export async function materializeTelegramUrlsInTx(
           id: documents.id,
           fetchStatus: documents.fetchStatus,
           fetchError: documents.fetchError,
+          fetchAttempts: documents.fetchAttempts,
         })
         .from(documents)
         .where(
@@ -184,6 +185,9 @@ export async function materializeTelegramUrlsInTx(
         documentIds.push(existing.id);
         if (existing.fetchStatus === "pending") {
           cacheUrlDocumentIds.push(existing.id);
+          if (existing.fetchAttempts > 0) {
+            retriedDocumentIds.push(existing.id);
+          }
         } else if (
           existing.fetchStatus === "failed" &&
           existing.fetchError !== "blocked_target"

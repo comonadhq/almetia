@@ -12,7 +12,11 @@ import {
   spaces,
   withSpaceTransaction,
 } from "@almetia/db";
-import { createInMemoryJobTransport, type JobTransport } from "@almetia/jobs";
+import {
+  computeJobIdempotencyKey,
+  createInMemoryJobTransport,
+  type JobTransport,
+} from "@almetia/jobs";
 import { and, eq, isNull } from "drizzle-orm";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { createApiApp } from "../app";
@@ -807,5 +811,83 @@ describe("apps/api Telegram webhook and linking lifecycle (B25/S1)", () => {
     expect(recoveredEvent?.resultDocumentId).toBe(
       redeliveryJson.documentIds[0] ?? null,
     );
+
+    const priorFailedUrl = "https://example.com/telegram-prior-failed-doc";
+    const [priorFailedDoc] = await spaceDb.db
+      .insert(documents)
+      .values({
+        spaceId: spaceAId,
+        kind: "web",
+        title: "Prior failed doc",
+        canonicalUrl: priorFailedUrl,
+        readingStatus: "inbox",
+        brainStatus: "none",
+        fetchStatus: "failed",
+        fetchError: "http_error: HTTP 500",
+        fetchAttempts: 1,
+      })
+      .returning({ id: documents.id });
+    if (priorFailedDoc === undefined) {
+      throw new Error("Missing seeded failed Document");
+    }
+
+    const baseKey = computeJobIdempotencyKey("document.cache_url", {
+      spaceId: spaceAId,
+      documentId: priorFailedDoc.id,
+    });
+    const observedKeys: string[] = [];
+    let failPriorRetry = true;
+    const keyCaptureTransport: JobTransport = {
+      async trigger({ taskId, idempotencyKey }) {
+        if (taskId === "document.cache_url") {
+          if (failPriorRetry) {
+            throw new Error("Transient dispatch failure");
+          }
+          observedKeys.push(idempotencyKey);
+        }
+        return { runId: "run-key-check" };
+      },
+    };
+    const keyApp = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.test", fetchFn: jwksFetch },
+      jobTransport: keyCaptureTransport,
+      telegram: {
+        botUsername: BOT_USERNAME,
+        webhookSecret: WEBHOOK_SECRET,
+        sendReply: async () => {},
+      },
+    });
+    const priorUpdate = {
+      update_id: 2051,
+      message: {
+        message_id: 51,
+        chat: { id: 600201, type: "private" },
+        from: { id: 600201, is_bot: false, first_name: "Retry" },
+        text: priorFailedUrl,
+      },
+    };
+    const firstRetryOutage = await keyApp.request("/webhooks/telegram", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-telegram-bot-api-secret-token": WEBHOOK_SECRET,
+      },
+      body: JSON.stringify(priorUpdate),
+    });
+    expect(firstRetryOutage.status).toBe(503);
+
+    failPriorRetry = false;
+    const secondRetryOk = await keyApp.request("/webhooks/telegram", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-telegram-bot-api-secret-token": WEBHOOK_SECRET,
+      },
+      body: JSON.stringify(priorUpdate),
+    });
+    expect(secondRetryOk.status).toBe(200);
+    expect(observedKeys).toHaveLength(1);
+    expect(observedKeys[0]).not.toBe(baseKey);
   });
 });
