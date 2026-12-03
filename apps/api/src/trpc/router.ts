@@ -27,6 +27,7 @@ import {
   spaces,
   withSpaceTransaction,
 } from "@almetia/db";
+import { parseYouTubeVideoUrl } from "@almetia/domain-ingestion";
 import { findRelatedHighlights, hybridSearch } from "@almetia/domain-retrieval";
 import { dispatchJob, type JobError, type JobTransport } from "@almetia/jobs";
 import { logError } from "@almetia/logger";
@@ -42,6 +43,7 @@ import {
   AgentGrantPreviewInputSchema,
   AgentGrantUpdateInputSchema,
   API_SCOPES,
+  AttachTranscriptInputSchema,
   AuthorizeOAuthClientInputSchema,
   InspectOAuthClientInputSchema,
   ApiScopeSchema,
@@ -189,6 +191,7 @@ import {
   getTelegramStatus,
   unlinkTelegramSpace,
 } from "../services/telegram";
+import { attachDocumentTranscript } from "../services/youtube";
 import {
   getWeeklyLoopMetrics,
   recordFirstExportOnboardingFlag,
@@ -2037,6 +2040,12 @@ export const appRouter = createTRPCRouter({
                   fetchAttempts: doc.fetchAttempts,
                   readingProgress: doc.readingProgress,
                   aiSummary: doc.aiSummary,
+                  metadata: (() => {
+                    const parsedMeta = z
+                      .record(z.string(), z.unknown())
+                      .safeParse(doc.metadata);
+                    return parsedMeta.success ? parsedMeta.data : {};
+                  })(),
                   createdAt: doc.createdAt.toISOString(),
                   updatedAt: doc.updatedAt.toISOString(),
                 },
@@ -2415,16 +2424,26 @@ export const appRouter = createTRPCRouter({
               if (existingMatch !== undefined) {
                 saveOutcome = await resolveExisting(tx, existingMatch);
               } else {
+                const ytParsed = parseYouTubeVideoUrl(canonicalUrl);
                 const insertedRows = await tx
                   .insert(documents)
                   .values({
                     spaceId: ctx.principal.spaceId,
-                    kind: "web",
+                    kind: ytParsed.kind === "youtube_video" ? "video" : "web",
                     title: input.title ?? canonicalUrl,
                     canonicalUrl,
                     readingStatus: input.readingStatus,
                     brainStatus: "none",
                     fetchStatus: "pending",
+                    ...(ytParsed.kind === "youtube_video"
+                      ? {
+                          metadata: {
+                            provider: "youtube",
+                            videoId: ytParsed.videoId,
+                            hasTranscript: false,
+                          },
+                        }
+                      : {}),
                   })
                   .onConflictDoNothing()
                   .returning(CANONICAL_URL_DOCUMENT_FIELDS);
@@ -2947,6 +2966,26 @@ export const appRouter = createTRPCRouter({
         }
         return result.value;
       }),
+
+    attachTranscript: scopedProcedure("documents:write")
+      .meta({
+        agentPolicy: { access: "owner_only" },
+        rest: { method: "POST", path: "/documents/attach-transcript" },
+        mcp: {
+          tool: "documents_attach_transcript",
+          title: "Attach transcript to a Document",
+          description:
+            "Sanitizes a user-supplied .vtt, .srt, or plain-text transcript up to 2 MB, appends a new Document Snapshot preserving existing Highlight anchors, and refreshes Document-level search chunks.",
+          readOnly: false,
+        },
+        scope: "documents:write",
+        lapsedAccess: "block",
+        inputSchema: AttachTranscriptInputSchema,
+      })
+      .input(AttachTranscriptInputSchema)
+      .mutation(({ ctx, input }) =>
+        attachDocumentTranscript(ctx.spaceDb, ctx.principal, input),
+      ),
 
     delete: scopedProcedure("documents:write")
       .meta({

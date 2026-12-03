@@ -191,6 +191,17 @@ async function findLatestSnapshotId(
   return latestSnaps[0]?.id ?? "";
 }
 
+const PlainRecordSchema = z.record(z.string(), z.unknown());
+
+function parseMetadataRecord(value: unknown): Record<string, unknown> {
+  const parsed = PlainRecordSchema.safeParse(value);
+  return parsed.success ? { ...parsed.data } : {};
+}
+
+function hasAttachedTranscript(metadata: unknown): boolean {
+  return parseMetadataRecord(metadata).hasTranscript === true;
+}
+
 async function resolveStaleOutcome(
   tx: AlmetiaDb,
   spaceId: string,
@@ -327,6 +338,7 @@ export async function executeCacheDocumentUrl(
           fetchStatus: documents.fetchStatus,
           fetchError: documents.fetchError,
           fetchAttempts: documents.fetchAttempts,
+          metadata: documents.metadata,
         })
         .from(documents)
         .where(
@@ -369,6 +381,39 @@ export async function executeCacheDocumentUrl(
       }
 
       if (doc.canonicalUrl === null || doc.canonicalUrl.trim().length === 0) {
+        if (hasAttachedTranscript(doc.metadata)) {
+          const snapshotId = await findLatestSnapshotId(
+            tx,
+            payload.spaceId,
+            payload.documentId,
+          );
+          if (snapshotId.length > 0) {
+            const readyRows = await tx
+              .update(documents)
+              .set({
+                fetchStatus: "ready",
+                fetchError: null,
+              })
+              .where(
+                and(
+                  eq(documents.spaceId, payload.spaceId),
+                  eq(documents.id, payload.documentId),
+                  eq(documents.fetchStatus, "pending"),
+                  isNull(documents.deletedAt),
+                ),
+              )
+              .returning({ id: documents.id });
+            if (readyRows[0] !== undefined) {
+              await syncLinkedCaptureEvents(
+                tx,
+                payload.spaceId,
+                payload.documentId,
+                { kind: "completed" },
+              );
+              return { kind: "already_ready", snapshotId };
+            }
+          }
+        }
         const updated = await tx
           .update(documents)
           .set({
@@ -460,51 +505,133 @@ export async function executeCacheDocumentUrl(
     const fetchError = formatFetchError(
       failure instanceof IngestionError ? failure : undefined,
     );
-    const settledFailure = await withSpaceTransaction<FetchSettled>(
-      deps.spaceDb,
-      { userId: ownerId, role: "authenticated" },
-      async (tx) => {
-        const failedRows = await tx
-          .update(documents)
-          .set({
-            fetchStatus: "failed",
-            fetchError,
-          })
-          .where(
-            and(
-              eq(documents.spaceId, payload.spaceId),
-              eq(documents.id, payload.documentId),
-              eq(documents.fetchStatus, "fetching"),
-              eq(documents.fetchAttempts, claim.attempts),
-              isNull(documents.deletedAt),
-            ),
-          )
-          .returning({ id: documents.id });
-        if (failedRows[0] === undefined) {
-          return resolveStaleOutcome(
+    const settledFailure = await withSpaceTransaction<{
+      readonly outcome: FetchSettled;
+      readonly committed: boolean;
+    }>(deps.spaceDb, { userId: ownerId, role: "authenticated" }, async (tx) => {
+      const currentRows = await tx
+        .select({
+          id: documents.id,
+          metadata: documents.metadata,
+        })
+        .from(documents)
+        .where(
+          and(
+            eq(documents.spaceId, payload.spaceId),
+            eq(documents.id, payload.documentId),
+            eq(documents.fetchStatus, "fetching"),
+            eq(documents.fetchAttempts, claim.attempts),
+            isNull(documents.deletedAt),
+          ),
+        )
+        .for("update")
+        .limit(1);
+      const current = currentRows[0];
+      if (current === undefined) {
+        return {
+          outcome: await resolveStaleOutcome(
             tx,
             payload.spaceId,
             payload.documentId,
             claim.attempts,
+          ),
+          committed: false,
+        };
+      }
+
+      if (hasAttachedTranscript(current.metadata)) {
+        const existingSnapId = await findLatestSnapshotId(
+          tx,
+          payload.spaceId,
+          payload.documentId,
+        );
+        if (existingSnapId.length > 0) {
+          await tx
+            .update(documents)
+            .set({
+              fetchStatus: "ready",
+              fetchError: null,
+            })
+            .where(
+              and(
+                eq(documents.spaceId, payload.spaceId),
+                eq(documents.id, payload.documentId),
+                eq(documents.fetchStatus, "fetching"),
+                eq(documents.fetchAttempts, claim.attempts),
+                isNull(documents.deletedAt),
+              ),
+            );
+          await syncLinkedCaptureEvents(
+            tx,
+            payload.spaceId,
+            payload.documentId,
+            { kind: "completed" },
           );
+          return {
+            outcome: {
+              status: "ready",
+              documentId: payload.documentId,
+              snapshotId: existingSnapId,
+            },
+            committed: true,
+          };
         }
-        const errorCode = fetchError.split(":")[0]?.trim() || fetchError;
-        await syncLinkedCaptureEvents(tx, payload.spaceId, payload.documentId, {
-          kind: "failed",
-          errorCode,
-          errorMessage: fetchError,
-        });
+      }
+
+      const failedRows = await tx
+        .update(documents)
+        .set({
+          fetchStatus: "failed",
+          fetchError,
+        })
+        .where(
+          and(
+            eq(documents.spaceId, payload.spaceId),
+            eq(documents.id, payload.documentId),
+            eq(documents.fetchStatus, "fetching"),
+            eq(documents.fetchAttempts, claim.attempts),
+            isNull(documents.deletedAt),
+          ),
+        )
+        .returning({ id: documents.id });
+      if (failedRows[0] === undefined) {
         return {
+          outcome: await resolveStaleOutcome(
+            tx,
+            payload.spaceId,
+            payload.documentId,
+            claim.attempts,
+          ),
+          committed: false,
+        };
+      }
+      const errorCode = fetchError.split(":")[0]?.trim() || fetchError;
+      await syncLinkedCaptureEvents(tx, payload.spaceId, payload.documentId, {
+        kind: "failed",
+        errorCode,
+        errorMessage: fetchError,
+      });
+      return {
+        outcome: {
           status: "failed",
           documentId: payload.documentId,
           error: fetchError,
           attempts: claim.attempts,
-        };
-      },
-    );
-    if (
-      settledFailure.status === "failed" &&
-      settledFailure.error === fetchError
+        },
+        committed: true,
+      };
+    });
+    if (settledFailure.committed && settledFailure.outcome.status === "ready") {
+      logInfo("task.document.cache_url.ready", {
+        spaceId: payload.spaceId,
+        documentId: payload.documentId,
+        snapshotId: settledFailure.outcome.snapshotId,
+        attempts: claim.attempts,
+        preservedTranscriptOnFetchError: fetchError,
+      });
+    } else if (
+      settledFailure.committed &&
+      settledFailure.outcome.status === "failed"
     ) {
       logError("task.document.cache_url.failed", {
         spaceId: payload.spaceId,
@@ -513,7 +640,7 @@ export async function executeCacheDocumentUrl(
         error: fetchError,
       });
     }
-    return settledFailure;
+    return settledFailure.outcome;
   }
 
   const extracted = exit.value;
@@ -528,8 +655,71 @@ export async function executeCacheDocumentUrl(
     readonly outcome: FetchSettled;
     readonly committed: boolean;
   }>(deps.spaceDb, { userId: ownerId, role: "authenticated" }, async (tx) => {
-    const nextTitle =
-      claim.title === claim.canonicalUrl ? extracted.title : claim.title;
+    const isPlaceholderTitle =
+      claim.title === claim.canonicalUrl ||
+      (extracted.documentKind === "video" &&
+        claim.title === "watch (www.youtube.com)");
+    const nextTitle = isPlaceholderTitle ? extracted.title : claim.title;
+
+    const currentDocRows = await tx
+      .select({
+        metadata: documents.metadata,
+        kind: documents.kind,
+      })
+      .from(documents)
+      .where(
+        and(
+          eq(documents.spaceId, payload.spaceId),
+          eq(documents.id, payload.documentId),
+          eq(documents.fetchStatus, "fetching"),
+          eq(documents.fetchAttempts, claim.attempts),
+          isNull(documents.deletedAt),
+        ),
+      )
+      .for("update")
+      .limit(1);
+
+    const currentDoc = currentDocRows[0];
+    if (currentDoc === undefined) {
+      return {
+        outcome: await resolveStaleOutcome(
+          tx,
+          payload.spaceId,
+          payload.documentId,
+          claim.attempts,
+        ),
+        committed: false,
+      };
+    }
+
+    const existingMetadata = parseMetadataRecord(currentDoc.metadata);
+    const existingHasTranscript =
+      extracted.documentKind === "video" &&
+      existingMetadata.hasTranscript === true;
+    const mergedMetadata =
+      extracted.metadata !== undefined
+        ? {
+            ...existingMetadata,
+            ...extracted.metadata,
+            ...(existingHasTranscript
+              ? {
+                  hasTranscript: true,
+                  ...(existingMetadata.transcriptSource !== undefined
+                    ? { transcriptSource: existingMetadata.transcriptSource }
+                    : {}),
+                  ...(existingMetadata.transcriptFormat !== undefined
+                    ? { transcriptFormat: existingMetadata.transcriptFormat }
+                    : {}),
+                  ...(existingMetadata.transcriptAttachedAt !== undefined
+                    ? {
+                        transcriptAttachedAt:
+                          existingMetadata.transcriptAttachedAt,
+                      }
+                    : {}),
+                }
+              : {}),
+          }
+        : undefined;
 
     const updatedRows = await tx
       .update(documents)
@@ -538,7 +728,11 @@ export async function executeCacheDocumentUrl(
         author: claim.author ?? extracted.author,
         fetchStatus: "ready",
         fetchError: null,
-        wordCount: extracted.wordCount,
+        ...(extracted.documentKind !== undefined
+          ? { kind: extracted.documentKind }
+          : {}),
+        ...(mergedMetadata !== undefined ? { metadata: mergedMetadata } : {}),
+        ...(!existingHasTranscript ? { wordCount: extracted.wordCount } : {}),
       })
       .where(
         and(
@@ -560,6 +754,25 @@ export async function executeCacheDocumentUrl(
           claim.attempts,
         ),
         committed: false,
+      };
+    }
+
+    if (existingHasTranscript) {
+      const existingSnapId = await findLatestSnapshotId(
+        tx,
+        payload.spaceId,
+        payload.documentId,
+      );
+      await syncLinkedCaptureEvents(tx, payload.spaceId, payload.documentId, {
+        kind: "completed",
+      });
+      return {
+        outcome: {
+          status: "ready",
+          documentId: payload.documentId,
+          snapshotId: existingSnapId,
+        },
+        committed: true,
       };
     }
 
@@ -716,12 +929,12 @@ export async function sweepStalled(
       spaceDb,
       { userId: row.owner_id, role: "authenticated" },
       async (tx) => {
-        const stalledRows = await tx
-          .update(documents)
-          .set({
-            fetchStatus: "failed",
-            fetchError: "stalled",
+        const stalledCandidates = await tx
+          .select({
+            id: documents.id,
+            metadata: documents.metadata,
           })
+          .from(documents)
           .where(
             and(
               eq(documents.spaceId, row.space_id),
@@ -730,13 +943,59 @@ export async function sweepStalled(
               isNull(documents.deletedAt),
             ),
           )
-          .returning({ id: documents.id });
-        for (const item of stalledRows) {
-          await syncLinkedCaptureEvents(tx, row.space_id, item.id, {
-            kind: "failed",
-            errorCode: "stalled",
-            errorMessage: "stalled",
-          });
+          .for("update");
+        const stalledRows: { readonly id: string }[] = [];
+        for (const item of stalledCandidates) {
+          if (hasAttachedTranscript(item.metadata)) {
+            const existingSnapId = await findLatestSnapshotId(
+              tx,
+              row.space_id,
+              item.id,
+            );
+            if (existingSnapId.length > 0) {
+              await tx
+                .update(documents)
+                .set({
+                  fetchStatus: "ready",
+                  fetchError: null,
+                })
+                .where(
+                  and(
+                    eq(documents.spaceId, row.space_id),
+                    eq(documents.id, item.id),
+                    inArray(documents.fetchStatus, ["pending", "fetching"]),
+                    isNull(documents.deletedAt),
+                  ),
+                );
+              await syncLinkedCaptureEvents(tx, row.space_id, item.id, {
+                kind: "completed",
+              });
+              continue;
+            }
+          }
+          const markedFailed = await tx
+            .update(documents)
+            .set({
+              fetchStatus: "failed",
+              fetchError: "stalled",
+            })
+            .where(
+              and(
+                eq(documents.spaceId, row.space_id),
+                eq(documents.id, item.id),
+                inArray(documents.fetchStatus, ["pending", "fetching"]),
+                isNull(documents.deletedAt),
+              ),
+            )
+            .returning({ id: documents.id });
+          if (markedFailed[0] !== undefined) {
+            await syncLinkedCaptureEvents(tx, row.space_id, item.id, {
+              kind: "failed",
+              errorCode: "stalled",
+              errorMessage: "stalled",
+            });
+            stalledRows.push({ id: item.id });
+          }
         }
         return stalledRows;
       },

@@ -2125,4 +2125,155 @@ describe("apps/api ingestion and triage doors [control:ingestion-idempotent]", (
       expect(activeEnrolments).toHaveLength(0);
     }
   });
+
+  test("attaching a YouTube transcript appends a Snapshot, preserves prior Highlight anchors and Highlight chunks, and replaces only Document-level chunks [criterion:B26-TRANSCRIPT-1]", async () => {
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.test", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+    });
+
+    const malformedYt = await app.request("/v1/documents/save-url", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        url: "https://www.youtube.com/watch?v=bad",
+      }),
+    });
+    expect(malformedYt.status).toBe(400);
+
+    const savedResp = await app.request("/v1/documents/save-url", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        url: "https://m.youtube.com/watch?v=b26Ingest01&si=foo&t=30",
+      }),
+    });
+    expect(savedResp.status).toBe(200);
+    const saved = (await savedResp.json()) as {
+      document: { id: string; canonicalUrl: string };
+    };
+    expect(saved.document.canonicalUrl).toBe(
+      "https://www.youtube.com/watch?v=b26Ingest01",
+    );
+
+    const firstAttach = await app.request("/v1/documents/attach-transcript", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        documentId: saved.document.id,
+        transcript:
+          "WEBVTT\n\n00:00:05.000 --> 00:00:10.000\nSpaced repetition preserves long-term recall cleanly.",
+        format: "vtt",
+        source: "upload",
+      }),
+    });
+    expect(firstAttach.status).toBe(200);
+    const firstSnap = (await firstAttach.json()) as { snapshotId: string };
+
+    const hlResp = await app.request("/v1/highlights", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        documentId: saved.document.id,
+        text: "Spaced repetition preserves long-term recall cleanly.",
+        anchor: {
+          snapshotId: firstSnap.snapshotId,
+          startOffset: 8,
+          endOffset: 61,
+          prefix: "[00:05] ",
+          exact: "Spaced repetition preserves long-term recall cleanly.",
+          suffix: "",
+        },
+      }),
+    });
+    expect(hlResp.status).toBe(200);
+    const createdHl = (await hlResp.json()) as { highlight: { id: string } };
+
+    const secondAttach = await app.request("/v1/documents/attach-transcript", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        documentId: saved.document.id,
+        transcript:
+          "1\n00:00:05,000 --> 00:00:10,000\nSpaced repetition preserves long-term recall cleanly.\n\n2\n00:00:12,000 --> 00:00:16,000\nSecond updated cue with new phrasing.",
+        format: "srt",
+        source: "paste",
+      }),
+    });
+    expect(secondAttach.status).toBe(200);
+    const secondSnap = (await secondAttach.json()) as { snapshotId: string };
+    expect(secondSnap.snapshotId).not.toBe(firstSnap.snapshotId);
+
+    const allSnaps = await spaceDb.db
+      .select({ id: documentSnapshots.id })
+      .from(documentSnapshots)
+      .where(
+        and(
+          eq(documentSnapshots.spaceId, spaceId),
+          eq(documentSnapshots.documentId, saved.document.id),
+          isNull(documentSnapshots.deletedAt),
+        ),
+      );
+    expect(allSnaps).toHaveLength(2);
+
+    const activeDocChunks = await spaceDb.db
+      .select({ content: chunks.content })
+      .from(chunks)
+      .where(
+        and(
+          eq(chunks.spaceId, spaceId),
+          eq(chunks.documentId, saved.document.id),
+          isNull(chunks.highlightId),
+          isNull(chunks.noteId),
+          isNull(chunks.deletedAt),
+        ),
+      );
+    expect(
+      activeDocChunks.some((c) =>
+        c.content.includes("Second updated cue with new phrasing."),
+      ),
+    ).toBe(true);
+
+    const activeHlChunks = await spaceDb.db
+      .select({ id: chunks.id })
+      .from(chunks)
+      .where(
+        and(
+          eq(chunks.spaceId, spaceId),
+          eq(chunks.highlightId, createdHl.highlight.id),
+          isNull(chunks.deletedAt),
+        ),
+      );
+    expect(activeHlChunks).toHaveLength(1);
+
+    const oversized = await app.request("/v1/documents/attach-transcript", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt}`,
+      },
+      body: JSON.stringify({
+        documentId: saved.document.id,
+        transcript: "x".repeat(2 * 1024 * 1024 + 10),
+        format: "txt",
+      }),
+    });
+    expect(oversized.status).toBe(400);
+  });
 });

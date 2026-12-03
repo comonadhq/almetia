@@ -14,6 +14,7 @@ interface MockChromeOptions {
     readonly title: string;
   };
   readonly selection?: string;
+  readonly scriptResult?: unknown;
 }
 
 function installMockChrome(options: MockChromeOptions = {}): {
@@ -60,7 +61,14 @@ function installMockChrome(options: MockChromeOptions = {}): {
     },
     scripting: {
       async executeScript() {
-        return [{ result: selection }];
+        return [
+          {
+            result:
+              options.scriptResult !== undefined
+                ? options.scriptResult
+                : selection,
+          },
+        ];
       },
     },
     contextMenus: {
@@ -244,5 +252,86 @@ describe("ClipperPopup", () => {
         "Saved to Triage Inbox.",
       );
     });
+  });
+
+  test("captures open YouTube tab title and visible transcript lines without background scraping [criterion:B26-UI-1]", async () => {
+    installMockChrome({
+      stored: {
+        [STORAGE_KEY_CONFIG]: {
+          apiBaseUrl: "https://api.almetia.com",
+          token: "alm_pat_stored_token",
+        },
+      },
+      tab: {
+        id: 77,
+        url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=15",
+        title: "Spaced Repetition Talk - YouTube",
+      },
+      scriptResult: {
+        selection: "",
+        title: "Spaced Repetition Talk",
+        transcript: "[00:04] Active recall beats passive rereading.",
+      },
+    });
+
+    const requests: Array<{ url: string; body: unknown }> = [];
+    const fetchImpl: FetchLike = async (url, init) => {
+      const parsedBody: unknown =
+        typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+      requests.push({ url, body: parsedBody });
+      if (url.endsWith("/v1/documents/save-url")) {
+        return new Response(
+          JSON.stringify({
+            document: {
+              id: "doc_yt_popup_1",
+              title: "Spaced Repetition Talk",
+              canonicalUrl: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+              readingStatus: "inbox",
+              fetchStatus: "pending",
+            },
+            jobQueued: true,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/v1/documents/attach-transcript")) {
+        return new Response(
+          JSON.stringify({
+            documentId: "doc_yt_popup_1",
+            snapshotId: "snap_yt_popup_1",
+            format: "txt",
+            cueCount: 1,
+            wordCount: 5,
+            chunksCreated: 1,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("Not Found", { status: 404 });
+    };
+
+    const user = userEvent.setup();
+    render(<ClipperPopup fetchImpl={fetchImpl} />);
+
+    const saveButton = await waitFor(() =>
+      screen.getByRole("button", { name: "Save video and transcript" }),
+    );
+    expect(screen.getByText("Spaced Repetition Talk")).toBeTruthy();
+    await user.click(saveButton);
+
+    await waitFor(() => {
+      const link = screen.getByRole("link", { name: "Open in Almetia" });
+      expect(link.getAttribute("href")).toBe(
+        "https://app.almetia.com/documents/doc_yt_popup_1",
+      );
+      expect(link.closest("[data-slot='card']")?.textContent).toContain(
+        "Video and transcript saved.",
+      );
+    });
+    expect(requests.map((r) => r.url)).toEqual([
+      "https://api.almetia.com/v1/documents/save-url",
+      "https://api.almetia.com/v1/documents/attach-transcript",
+    ]);
+    expect(requests.some((r) => r.url.includes("timedtext"))).toBe(false);
   });
 });

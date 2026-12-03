@@ -1,0 +1,262 @@
+{
+  "version": 1,
+  "change": "b26-s1",
+  "base": "dac501102071cd7457feb9105e2d6b42a36136e3",
+  "scope": [
+    {
+      "path": ".astack/proof/*",
+      "obligation": "B26-CANON-1"
+    },
+    {
+      "path": "formal/B26YouTube.*",
+      "obligation": "B26-OEMBED-1"
+    },
+    {
+      "path": "formal/b26-youtube-*",
+      "obligation": "B26-OEMBED-1"
+    },
+    {
+      "path": "packages/schemas/src/*",
+      "obligation": "B26-TRANSCRIPT-1"
+    },
+    {
+      "path": "packages/connectors/src/*",
+      "obligation": "B26-TRANSCRIPT-1"
+    },
+    {
+      "path": "packages/domain-ingestion/src/*",
+      "obligation": "B26-CANON-1"
+    },
+    {
+      "path": "apps/api/src/**",
+      "obligation": "B26-TRANSCRIPT-1"
+    },
+    {
+      "path": "apps/tasks/**",
+      "obligation": "B26-OEMBED-1"
+    },
+    {
+      "path": "apps/extension/src/**",
+      "obligation": "B26-UI-1"
+    },
+    {
+      "path": "apps/app/src/**",
+      "obligation": "B26-UI-1"
+    },
+    {
+      "path": "tooling/e2e/pilot-m7/*",
+      "obligation": "B26-OEMBED-1"
+    },
+    {
+      "path": "tooling/ci/*",
+      "obligation": "B26-OEMBED-1"
+    }
+  ],
+  "domain": {
+    "context": "Almetia",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "packages/domain-ingestion/src/extract.ts",
+      "symbol": "fetchYouTubeOEmbed"
+    },
+    "terms": [
+      "Space",
+      "Document",
+      "Snapshot",
+      "Highlight",
+      "Project",
+      "Capture Event",
+      "Triage State",
+      "Brain State"
+    ],
+    "invariants": [
+      {
+        "name": "YouTube caching never accesses undocumented timedtext endpoints",
+        "modelRef": "ZeroTimedtextAccess"
+      },
+      {
+        "name": "Malformed YouTube video URLs fail canonicalization and never trigger oEmbed caching",
+        "modelRef": "MalformedNeverCaches"
+      },
+      {
+        "name": "Attaching a transcript appends a new Snapshot while keeping prior Highlight anchors intact",
+        "modelRef": "SnapshotsAppendOnly"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0012-permitted-ingestion-channels-and-exposure-only-digests.md",
+        "decision": "D3"
+      }
+    ],
+    "controls": {
+      "matrix": "formal/b26-youtube-links.json",
+      "criteria": [
+        "B26-CANON-1",
+        "B26-OEMBED-1",
+        "B26-TRANSCRIPT-1",
+        "B26-UI-1"
+      ]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "promise-result",
+      "error": "ParseTranscriptResult | YouTubeOEmbedResult",
+      "observation": "Resolves to canonical YouTube watch URLs, video Documents with oEmbed metadata, appended transcript Snapshots, and refreshed Document-level chunks.",
+      "rejection": "Rejects malformed YouTube IDs, non-YouTube oEmbed targets, and transcripts over 2 MB; non-https thumbnail URLs normalize safely to null."
+    },
+    "objects": [
+      {
+        "name": "ParsedYouTubeUrl",
+        "link": {
+          "path": "packages/domain-ingestion/src/extract.ts",
+          "symbol": "ParsedYouTubeUrl"
+        }
+      },
+      {
+        "name": "ParseTranscriptResult",
+        "link": {
+          "path": "packages/connectors/src/youtube.ts",
+          "symbol": "ParseTranscriptResult"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "canonicalizeYouTubeUrl",
+        "from": "ParsedYouTubeUrl",
+        "to": "ParsedYouTubeUrl",
+        "link": {
+          "path": "packages/domain-ingestion/src/extract.ts",
+          "symbol": "canonicalizeYouTubeUrl"
+        },
+        "effects": []
+      },
+      {
+        "name": "parseTranscript",
+        "from": "ParseTranscriptResult",
+        "to": "ParseTranscriptResult",
+        "link": {
+          "path": "packages/connectors/src/youtube.ts",
+          "symbol": "parseTranscript"
+        },
+        "effects": []
+      },
+      {
+        "name": "fetchYouTubeOEmbed",
+        "from": "ParsedYouTubeUrl",
+        "to": "ParseTranscriptResult",
+        "link": {
+          "path": "packages/domain-ingestion/src/extract.ts",
+          "symbol": "fetchYouTubeOEmbed"
+        },
+        "effects": ["network"]
+      }
+    ],
+    "composites": [],
+    "equality": "Structural equality of canonical watch URLs, oEmbed metadata payloads, and sanitized transcript cues",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:b26-youtube-canon"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:b26-youtube-oembed"
+      },
+      {
+        "law": "monad-left",
+        "status": "witnessed",
+        "witness": "control:b26-youtube-canon"
+      },
+      {
+        "law": "monad-right",
+        "status": "witnessed",
+        "witness": "control:b26-youtube-transcript"
+      },
+      {
+        "law": "monad-assoc",
+        "status": "witnessed",
+        "witness": "control:b26-youtube-ui"
+      }
+    ],
+    "typedWitness": "tooling/e2e/pilot-m7/youtube.test.ts"
+  },
+  "abstraction": {
+    "hides": "Host-scoped YouTube URL normalization, pinned https://www.youtube.com/oembed HTTP fetching, thumbnail scheme validation, and multi-pass XSS-sanitized VTT/SRT/TXT cue parsing behind extractUrl and attachDocumentTranscript.",
+    "callersKnow": [
+      "Only YouTube video URLs normalize to https://www.youtube.com/watch?v=<11-char-id> while non-YouTube URLs retain t, list, si, feature, and pp query parameters.",
+      "executeCacheDocumentUrl caches YouTube videos strictly through pinned https://www.youtube.com/oembed without touching timedtext and preserves pre-attached clipper transcripts.",
+      "documents.attachTranscript enforces owner_only access, a 2 MB UTF-8 cap, append-only Snapshots preserving Highlight anchors, and Document-only chunk replacement."
+    ],
+    "deletionTest": "Removing host-scoped parameter stripping corrupts non-YouTube query strings; removing pinned oEmbed or append-only Snapshots breaks YouTube ToS compliance or invalidates existing Highlight anchors.",
+    "alternatives": [
+      {
+        "name": "Scraping undocumented YouTube timedtext caption endpoints",
+        "rejectedBecause": "Automated caption scraping violates YouTube Terms of Service and ADR 0012 D3."
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "packages/domain-ingestion/src/extract.ts",
+          "symbol": "canonicalizeYouTubeUrl"
+        },
+        "modelAction": "RejectMalformedVideo"
+      },
+      {
+        "concrete": {
+          "path": "packages/domain-ingestion/src/extract.ts",
+          "symbol": "fetchYouTubeOEmbed"
+        },
+        "modelAction": "CacheViaOEmbed"
+      },
+      {
+        "concrete": {
+          "path": "apps/api/src/services/youtube.ts",
+          "symbol": "attachDocumentTranscript"
+        },
+        "modelAction": "AttachSanitizedTranscript"
+      }
+    ],
+    "omitted": [
+      "Browser tab DOM availability of YouTube's 'Show transcript' panel and embedding gateway latency are external to the finite state model."
+    ]
+  },
+  "model": {
+    "module": "formal/B26YouTube.tla",
+    "config": "formal/B26YouTube.cfg",
+    "dependencies": [],
+    "bounds": [
+      "Scaled snapshot bound MaxSnapshots = 2 covering initial oEmbed Snapshot plus appended transcript Snapshot across valid and malformed YouTube video IDs."
+    ],
+    "fairness": [
+      "Weak fairness on RejectMalformedVideo \\/ CacheViaOEmbed \\/ AttachSanitizedTranscript \\/ FinishWithoutTranscript"
+    ],
+    "invariants": [
+      "TypeOK",
+      "ZeroTimedtextAccess",
+      "MalformedNeverCaches",
+      "SnapshotsAppendOnly"
+    ],
+    "properties": ["EventuallySettled"]
+  },
+  "negative": {
+    "file": "formal/B26YouTube.tla",
+    "action": "AttachSanitizedTranscript",
+    "original": "  /\\ snapshotCount' = snapshotCount + 1",
+    "replacement": "  /\\ snapshotCount' = snapshotCount",
+    "defect": "Overwriting the existing Snapshot in place instead of appending violates SnapshotsAppendOnly.",
+    "expect": {
+      "kind": "invariant",
+      "name": "SnapshotsAppendOnly"
+    }
+  },
+  "limits": [
+    "Finite model checks malformed video rejection, zero timedtext access, oEmbed readiness, and append-only transcript Snapshots.",
+    "Exact 2 MB UTF-8 cap, VTT/SRT/TXT XSS sanitization, Highlight chunk preservation, 3-door parity, Web Clipper, and Web Reader UI are verified by bun test."
+  ]
+}

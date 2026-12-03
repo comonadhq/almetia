@@ -50,6 +50,78 @@ export type CreateHighlightResponse = z.infer<
   typeof CreateHighlightResponseSchema
 >;
 
+export const AttachTranscriptResponseSchema = z.object({
+  documentId: z.string(),
+  snapshotId: z.string(),
+  format: z.enum(["vtt", "srt", "txt"]),
+  cueCount: z.number().int().nonnegative(),
+  wordCount: z.number().int().nonnegative(),
+  chunksCreated: z.number().int().nonnegative(),
+});
+export type AttachTranscriptResponse = z.infer<
+  typeof AttachTranscriptResponseSchema
+>;
+
+const YOUTUBE_VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
+const YOUTUBE_HOSTS = new Set([
+  "youtube.com",
+  "www.youtube.com",
+  "m.youtube.com",
+  "music.youtube.com",
+  "youtube-nocookie.com",
+  "www.youtube-nocookie.com",
+]);
+
+export function isYouTubeVideoUrl(rawUrl: string | undefined): boolean {
+  if (rawUrl === undefined || rawUrl.trim().length === 0) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return false;
+  }
+  const host = parsed.hostname.toLowerCase();
+  const segments = parsed.pathname
+    .split("/")
+    .map((segment) => segment.trim())
+    .filter((segment) => segment.length > 0);
+  if (host === "youtu.be" || host === "www.youtu.be") {
+    return segments.length === 1 && YOUTUBE_VIDEO_ID_RE.test(segments[0] ?? "");
+  }
+  if (!YOUTUBE_HOSTS.has(host)) return false;
+  const head = (segments[0] ?? "").toLowerCase();
+  if (head === "watch") {
+    return (
+      segments.length === 1 &&
+      YOUTUBE_VIDEO_ID_RE.test(parsed.searchParams.get("v") ?? "")
+    );
+  }
+  if (
+    head === "shorts" ||
+    head === "embed" ||
+    head === "live" ||
+    head === "v"
+  ) {
+    return segments.length === 2 && YOUTUBE_VIDEO_ID_RE.test(segments[1] ?? "");
+  }
+  return false;
+}
+
+export function cleanYouTubeTabTitle(
+  rawTitle: string | undefined,
+): string | undefined {
+  if (rawTitle === undefined) return undefined;
+  const cleaned = rawTitle
+    .trim()
+    .replace(/^\(\d+\)\s+/, "")
+    .replace(/\s+-\s+YouTube$/i, "")
+    .trim();
+  return cleaned.length > 0 ? cleaned : undefined;
+}
+
 const ApiErrorBodySchema = z.object({
   error: z.string().optional(),
   message: z.string().optional(),
@@ -176,6 +248,7 @@ export interface ClipInput {
   readonly title?: string | undefined;
   readonly selectionText?: string | undefined;
   readonly note?: string | undefined;
+  readonly transcriptText?: string | undefined;
 }
 
 export interface ClipResult {
@@ -184,6 +257,7 @@ export interface ClipResult {
   readonly portalUrl: string;
   readonly highlightId: string | null;
   readonly highlightDeduplicated: boolean;
+  readonly transcriptAttached?: boolean;
 }
 
 export async function clipPageAndOptionalHighlight(
@@ -197,10 +271,12 @@ export async function clipPageAndOptionalHighlight(
     throw new Error(checkedUrl.reason);
   }
 
-  const trimmedTitle = input.title?.trim();
+  const normalizedTitle = isYouTubeVideoUrl(checkedUrl.url)
+    ? cleanYouTubeTabTitle(input.title)
+    : input.title?.trim();
   const savePayload: { url: string; title?: string } =
-    trimmedTitle !== undefined && trimmedTitle.length > 0
-      ? { url: checkedUrl.url, title: trimmedTitle.slice(0, 500) }
+    normalizedTitle !== undefined && normalizedTitle.length > 0
+      ? { url: checkedUrl.url, title: normalizedTitle.slice(0, 500) }
       : { url: checkedUrl.url };
 
   const saved = await apiJsonRequest(
@@ -210,6 +286,27 @@ export async function clipPageAndOptionalHighlight(
     SaveUrlResponseSchema,
     fetchImpl,
   );
+
+  const trimmedTranscript = input.transcriptText?.trim() ?? "";
+  let transcriptAttached = false;
+  if (trimmedTranscript.length > 0) {
+    await apiJsonRequest(
+      validConfig,
+      "/v1/documents/attach-transcript",
+      {
+        method: "POST",
+        body: {
+          documentId: saved.document.id,
+          transcript: trimmedTranscript,
+          format: "auto",
+          source: "clipper",
+        },
+      },
+      AttachTranscriptResponseSchema,
+      fetchImpl,
+    );
+    transcriptAttached = true;
+  }
 
   const trimmedSelection = input.selectionText?.trim() ?? "";
   const trimmedNote = input.note?.trim() ?? "";
@@ -221,6 +318,7 @@ export async function clipPageAndOptionalHighlight(
       portalUrl: buildPortalDocumentUrl(saved.document.id),
       highlightId: null,
       highlightDeduplicated: false,
+      ...(transcriptAttached ? { transcriptAttached: true } : {}),
     };
   }
 
@@ -254,5 +352,6 @@ export async function clipPageAndOptionalHighlight(
     portalUrl: buildPortalDocumentUrl(saved.document.id),
     highlightId: createdHighlight.highlight.id,
     highlightDeduplicated: createdHighlight.deduplicated,
+    ...(transcriptAttached ? { transcriptAttached: true } : {}),
   };
 }

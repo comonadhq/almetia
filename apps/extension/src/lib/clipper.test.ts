@@ -1,10 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import {
   buildPortalDocumentUrl,
+  cleanYouTubeTabTitle,
   clipPageAndOptionalHighlight,
   type ExtensionConfig,
   type FetchLike,
   formatSpaceDisplayName,
+  isYouTubeVideoUrl,
   testApiConnection,
   validateClippableUrl,
 } from "./clipper";
@@ -216,5 +218,82 @@ describe("clipPageAndOptionalHighlight", () => {
       highlightId: "hl-777",
       highlightDeduplicated: false,
     });
+  });
+
+  test("clips an open YouTube tab title and visible transcript via /v1/documents/attach-transcript without timedtext scraping [criterion:B26-UI-1]", async () => {
+    expect(
+      isYouTubeVideoUrl("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=10"),
+    ).toBe(true);
+    expect(isYouTubeVideoUrl("https://youtu.be/dQw4w9WgXcQ")).toBe(true);
+    expect(isYouTubeVideoUrl("https://example.com/watch?v=dQw4w9WgXcQ")).toBe(
+      false,
+    );
+    expect(cleanYouTubeTabTitle("(2) Memory Systems - YouTube")).toBe(
+      "Memory Systems",
+    );
+
+    const requests: { url: string; body: unknown }[] = [];
+    const fakeFetch: FetchLike = async (input, init) => {
+      const parsedBody: unknown =
+        typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+      requests.push({ url: input, body: parsedBody });
+      if (input.endsWith("/v1/documents/save-url")) {
+        return new Response(
+          JSON.stringify({
+            document: {
+              id: "doc-yt-1",
+              title: "Memory Systems",
+              canonicalUrl: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+              readingStatus: "inbox",
+              fetchStatus: "pending",
+            },
+            jobQueued: true,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          documentId: "doc-yt-1",
+          snapshotId: "snap-yt-1",
+          format: "txt",
+          cueCount: 2,
+          wordCount: 8,
+          chunksCreated: 1,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+
+    const result = await clipPageAndOptionalHighlight(
+      BASE_CONFIG,
+      {
+        url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ&si=track",
+        title: "(1) Memory Systems - YouTube",
+        transcriptText: "[00:05] First idea.\n[00:12] Second idea.",
+      },
+      fakeFetch,
+    );
+
+    expect(requests.some((req) => req.url.includes("timedtext"))).toBe(false);
+    expect(requests).toEqual([
+      {
+        url: "https://api.almetia.com/v1/documents/save-url",
+        body: {
+          url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ&si=track",
+          title: "Memory Systems",
+        },
+      },
+      {
+        url: "https://api.almetia.com/v1/documents/attach-transcript",
+        body: {
+          documentId: "doc-yt-1",
+          transcript: "[00:05] First idea.\n[00:12] Second idea.",
+          format: "auto",
+          source: "clipper",
+        },
+      },
+    ]);
+    expect(result.transcriptAttached).toBe(true);
   });
 });

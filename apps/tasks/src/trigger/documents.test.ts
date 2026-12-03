@@ -3,6 +3,7 @@ import http from "node:http";
 import net from "node:net";
 import {
   bootSpaceDb,
+  captureEvents,
   chunks,
   documents,
   documentSnapshots,
@@ -681,5 +682,307 @@ describe("apps/tasks cacheDocumentUrlTask [control:cache-terminal]", () => {
         ),
       );
     expect(insertedChunks.length).toBeGreaterThan(11_000);
+  });
+
+  test("caches YouTube URL via pinned oEmbed to kind=video ready with 0 timedtext calls and preserves pre-attached transcripts [criterion:B26-OEMBED-1]", async () => {
+    const requestedUrls: string[] = [];
+    const ytLayer = Layer.succeed(WebFetchService, {
+      fetchHtml: async (url: string) => {
+        requestedUrls.push(url);
+        return JSON.stringify({
+          title: "Designing Spaced Repetition Systems",
+          author_name: "Almetia Lectures",
+          author_url: "https://www.youtube.com/@almetia",
+          thumbnail_url: "https://i.ytimg.com/vi/ytB26Task01/hqdefault.jpg",
+          thumbnail_width: 480,
+          thumbnail_height: 360,
+        });
+      },
+    });
+
+    const [ytDoc] = await spaceDb.db
+      .insert(documents)
+      .values({
+        spaceId,
+        kind: "web",
+        title: "https://www.youtube.com/watch?v=ytB26Task01",
+        canonicalUrl: "https://www.youtube.com/watch?v=ytB26Task01",
+        fetchStatus: "pending",
+        metadata: { telegramUpdateId: 42 },
+      })
+      .returning({ id: documents.id });
+    if (ytDoc === undefined) {
+      throw new Error("Expected seeded YouTube Document");
+    }
+
+    const settled = await executeCacheDocumentUrl(
+      { spaceId, documentId: ytDoc.id },
+      { spaceDb, webFetchLayer: ytLayer, aiLayer: FakeAiLayer },
+    );
+    expect(settled.status).toBe("ready");
+    expect(requestedUrls).toEqual([
+      "https://www.youtube.com/oembed?url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3DytB26Task01&format=json",
+    ]);
+    expect(requestedUrls.some((url) => url.includes("timedtext"))).toBe(false);
+
+    const [updatedDoc] = await spaceDb.db
+      .select({
+        kind: documents.kind,
+        title: documents.title,
+        author: documents.author,
+        fetchStatus: documents.fetchStatus,
+        metadata: documents.metadata,
+      })
+      .from(documents)
+      .where(eq(documents.id, ytDoc.id));
+    expect(updatedDoc?.kind).toBe("video");
+    expect(updatedDoc?.title).toBe("Designing Spaced Repetition Systems");
+    expect(updatedDoc?.author).toBe("Almetia Lectures");
+    expect(updatedDoc?.fetchStatus).toBe("ready");
+    expect(updatedDoc?.metadata).toMatchObject({
+      telegramUpdateId: 42,
+      provider: "youtube",
+      videoId: "ytB26Task01",
+      channelName: "Almetia Lectures",
+      thumbnailUrl: "https://i.ytimg.com/vi/ytB26Task01/hqdefault.jpg",
+      hasTranscript: false,
+    });
+
+    const [preClipDoc] = await spaceDb.db
+      .insert(documents)
+      .values({
+        spaceId,
+        kind: "video",
+        title: "https://www.youtube.com/watch?v=ytB26Task02",
+        canonicalUrl: "https://www.youtube.com/watch?v=ytB26Task02",
+        fetchStatus: "pending",
+        wordCount: 5,
+        metadata: {
+          provider: "youtube",
+          videoId: "ytB26Task02",
+          hasTranscript: true,
+          transcriptSource: "clipper",
+          transcriptFormat: "txt",
+        },
+      })
+      .returning({ id: documents.id });
+    if (preClipDoc === undefined) {
+      throw new Error("Expected pre-clipped YouTube Document");
+    }
+    const [preSnap] = await spaceDb.db
+      .insert(documentSnapshots)
+      .values({
+        spaceId,
+        documentId: preClipDoc.id,
+        markdownContent: "[00:01] Pre-attached clipper transcript line.",
+        sanitizedHtml:
+          '<p><span data-timestamp="1">[00:01]</span> Pre-attached clipper transcript line.</p>',
+        extractedWith: "youtube_transcript_txt",
+        contentHash: "pre-clip-hash-001",
+      })
+      .returning({ id: documentSnapshots.id });
+
+    const settledPre = await executeCacheDocumentUrl(
+      { spaceId, documentId: preClipDoc.id },
+      { spaceDb, webFetchLayer: ytLayer, aiLayer: FakeAiLayer },
+    );
+    expect(settledPre.status).toBe("ready");
+    if (settledPre.status === "ready") {
+      expect(settledPre.snapshotId).toBe(preSnap?.id ?? "");
+    }
+    const [preAfter] = await spaceDb.db
+      .select({
+        title: documents.title,
+        wordCount: documents.wordCount,
+        metadata: documents.metadata,
+      })
+      .from(documents)
+      .where(eq(documents.id, preClipDoc.id));
+    expect(preAfter?.title).toBe("Designing Spaced Repetition Systems");
+    expect(preAfter?.wordCount).toBe(5);
+    expect(preAfter?.metadata).toMatchObject({
+      hasTranscript: true,
+      transcriptSource: "clipper",
+      channelName: "Almetia Lectures",
+    });
+  });
+
+  test("preserves ready status and completes linked capture when transcript attaches during failing or stalled oEmbed fetch", async () => {
+    const [raceDoc] = await spaceDb.db
+      .insert(documents)
+      .values({
+        spaceId,
+        kind: "video",
+        title: "https://www.youtube.com/watch?v=ytB26Race01",
+        canonicalUrl: "https://www.youtube.com/watch?v=ytB26Race01",
+        fetchStatus: "pending",
+        metadata: {
+          provider: "youtube",
+          videoId: "ytB26Race01",
+          hasTranscript: false,
+        },
+      })
+      .returning({ id: documents.id });
+    if (raceDoc === undefined) {
+      throw new Error("Expected race YouTube Document");
+    }
+
+    const claimToken = crypto.randomUUID();
+    const [captureRow] = await spaceDb.db
+      .insert(captureEvents)
+      .values({
+        spaceId,
+        provider: "telegram",
+        idempotencyKey: `yt-race-${crypto.randomUUID()}`,
+        payloadDigest: "sha256:yt-race-test",
+        state: "processing",
+        payload: { url: "https://www.youtube.com/watch?v=ytB26Race01" },
+        claimToken,
+        leaseExpiresAt: new Date(Date.now() + 60_000),
+        resultDocumentId: raceDoc.id,
+        resolvedToInbox: true,
+      })
+      .returning({ id: captureEvents.id });
+    if (captureRow === undefined) {
+      throw new Error("Expected linked processing capture event");
+    }
+
+    let notifyFetchStarted: (() => void) | undefined;
+    const fetchStarted = new Promise<void>((resolve) => {
+      notifyFetchStarted = resolve;
+    });
+    let releaseFetch: (() => void) | undefined;
+    const fetchGate = new Promise<void>((resolve) => {
+      releaseFetch = resolve;
+    });
+
+    const failingOEmbedLayer = Layer.succeed(WebFetchService, {
+      fetchHtml: async () => {
+        notifyFetchStarted?.();
+        await fetchGate;
+        throw new Error("HTTP 500 oEmbed unavailable");
+      },
+    });
+
+    const fetchPromise = executeCacheDocumentUrl(
+      { spaceId, documentId: raceDoc.id },
+      { spaceDb, webFetchLayer: failingOEmbedLayer, aiLayer: FakeAiLayer },
+    );
+    await fetchStarted;
+
+    const [attachedSnap] = await spaceDb.db
+      .insert(documentSnapshots)
+      .values({
+        spaceId,
+        documentId: raceDoc.id,
+        markdownContent:
+          "[00:05] Transcript attached while oEmbed is fetching.",
+        sanitizedHtml:
+          '<p><span data-timestamp="5">[00:05]</span> Transcript attached while oEmbed is fetching.</p>',
+        extractedWith: "youtube_transcript_txt",
+        contentHash: "yt-race-transcript-hash",
+      })
+      .returning({ id: documentSnapshots.id });
+    if (attachedSnap === undefined) {
+      throw new Error("Expected attached transcript Snapshot");
+    }
+
+    await spaceDb.db
+      .update(documents)
+      .set({
+        wordCount: 7,
+        metadata: {
+          provider: "youtube",
+          videoId: "ytB26Race01",
+          hasTranscript: true,
+          transcriptSource: "clipper",
+          transcriptFormat: "txt",
+        },
+      })
+      .where(eq(documents.id, raceDoc.id));
+
+    releaseFetch?.();
+    const settled = await fetchPromise;
+
+    expect(settled).toEqual({
+      status: "ready",
+      documentId: raceDoc.id,
+      snapshotId: attachedSnap.id,
+    });
+
+    const [raceDocAfter] = await spaceDb.db
+      .select({
+        fetchStatus: documents.fetchStatus,
+        fetchError: documents.fetchError,
+        wordCount: documents.wordCount,
+      })
+      .from(documents)
+      .where(eq(documents.id, raceDoc.id));
+    expect(raceDocAfter).toEqual({
+      fetchStatus: "ready",
+      fetchError: null,
+      wordCount: 7,
+    });
+
+    const [captureAfter] = await spaceDb.db
+      .select({
+        state: captureEvents.state,
+        errorCode: captureEvents.errorCode,
+      })
+      .from(captureEvents)
+      .where(eq(captureEvents.id, captureRow.id));
+    expect(captureAfter).toEqual({
+      state: "completed",
+      errorCode: null,
+    });
+
+    const stalledAt = new Date(Date.now() - STALL_TIMEOUT_MS - 60_000);
+    const [stalledTranscriptDoc] = await spaceDb.db
+      .insert(documents)
+      .values({
+        spaceId,
+        kind: "video",
+        title: "Stalled Video With Transcript",
+        canonicalUrl: "https://www.youtube.com/watch?v=ytB26Race02",
+        fetchStatus: "pending",
+        wordCount: 4,
+        updatedAt: stalledAt,
+        metadata: {
+          provider: "youtube",
+          videoId: "ytB26Race02",
+          hasTranscript: true,
+          transcriptSource: "clipper",
+        },
+      })
+      .returning({ id: documents.id });
+    if (stalledTranscriptDoc === undefined) {
+      throw new Error("Expected stalled transcript Document");
+    }
+    await spaceDb.db.insert(documentSnapshots).values({
+      spaceId,
+      documentId: stalledTranscriptDoc.id,
+      markdownContent: "[00:01] Attached before stall.",
+      sanitizedHtml:
+        '<p><span data-timestamp="1">[00:01]</span> Attached before stall.</p>',
+      extractedWith: "youtube_transcript_txt",
+      contentHash: "yt-stalled-transcript-hash",
+    });
+
+    const sweepResult = await sweepStalled(spaceDb, { spaceId });
+    expect(sweepResult.stalledDocumentIds).not.toContain(
+      stalledTranscriptDoc.id,
+    );
+
+    const [stalledDocAfter] = await spaceDb.db
+      .select({
+        fetchStatus: documents.fetchStatus,
+        fetchError: documents.fetchError,
+      })
+      .from(documents)
+      .where(eq(documents.id, stalledTranscriptDoc.id));
+    expect(stalledDocAfter).toEqual({
+      fetchStatus: "ready",
+      fetchError: null,
+    });
   });
 });

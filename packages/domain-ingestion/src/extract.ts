@@ -6,6 +6,11 @@ import net from "node:net";
 import { type Duplex, Transform } from "node:stream";
 import tls from "node:tls";
 import zlib from "node:zlib";
+import {
+  YOUTUBE_VIDEO_ID_RE,
+  type YouTubeDocumentMetadata,
+  YouTubeOEmbedResponseSchema,
+} from "@almetia/schemas";
 import { Defuddle } from "defuddle/node";
 import { Context, Data, Effect, Layer } from "effect";
 import { parseHTML } from "linkedom";
@@ -95,13 +100,308 @@ const STRIP_QUERY_PARAMS = new Set([
   "s",
 ]);
 
+const YOUTUBE_PRIMARY_HOSTS = new Set([
+  "youtube.com",
+  "www.youtube.com",
+  "m.youtube.com",
+  "music.youtube.com",
+  "youtube-nocookie.com",
+  "www.youtube-nocookie.com",
+]);
+
+const YOUTU_BE_HOSTS = new Set(["youtu.be", "www.youtu.be"]);
+
+const YOUTUBE_NON_VIDEO_STRIP_PARAMS = new Set(["si", "feature", "pp"]);
+
+export const YOUTUBE_OEMBED_ENDPOINT =
+  "https://www.youtube.com/oembed" as const;
+
+export type ParsedYouTubeUrl =
+  | { readonly kind: "not_youtube" }
+  | { readonly kind: "youtube_non_video" }
+  | {
+      readonly kind: "youtube_video";
+      readonly videoId: string;
+      readonly canonicalUrl: string;
+    }
+  | { readonly kind: "invalid_youtube_video"; readonly reason: string };
+
+export function parseYouTubeVideoUrl(raw: string): ParsedYouTubeUrl {
+  let url: URL;
+  try {
+    url = new URL(raw.trim());
+  } catch {
+    return { kind: "not_youtube" };
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    return { kind: "not_youtube" };
+  }
+  const host = url.hostname.toLowerCase();
+  const segments = url.pathname
+    .split("/")
+    .map((segment) => segment.trim())
+    .filter((segment) => segment.length > 0);
+
+  if (YOUTU_BE_HOSTS.has(host)) {
+    if (segments.length !== 1) {
+      return {
+        kind: "invalid_youtube_video",
+        reason: "Malformed youtu.be video URL",
+      };
+    }
+    const videoId = segments[0] ?? "";
+    if (!YOUTUBE_VIDEO_ID_RE.test(videoId)) {
+      return {
+        kind: "invalid_youtube_video",
+        reason: "Invalid YouTube video ID",
+      };
+    }
+    return {
+      kind: "youtube_video",
+      videoId,
+      canonicalUrl: `https://www.youtube.com/watch?v=${videoId}`,
+    };
+  }
+
+  if (!YOUTUBE_PRIMARY_HOSTS.has(host)) {
+    return { kind: "not_youtube" };
+  }
+
+  const head = (segments[0] ?? "").toLowerCase();
+  if (head === "watch") {
+    if (segments.length !== 1) {
+      return {
+        kind: "invalid_youtube_video",
+        reason: "Malformed YouTube watch URL",
+      };
+    }
+    const vParams = url.searchParams.getAll("v");
+    const videoId = vParams[0] ?? "";
+    if (vParams.length !== 1 || !YOUTUBE_VIDEO_ID_RE.test(videoId)) {
+      return {
+        kind: "invalid_youtube_video",
+        reason: "Invalid YouTube video ID in watch?v=",
+      };
+    }
+    return {
+      kind: "youtube_video",
+      videoId,
+      canonicalUrl: `https://www.youtube.com/watch?v=${videoId}`,
+    };
+  }
+
+  if (
+    head === "shorts" ||
+    head === "embed" ||
+    head === "live" ||
+    head === "v"
+  ) {
+    const videoId = segments[1] ?? "";
+    if (segments.length !== 2 || !YOUTUBE_VIDEO_ID_RE.test(videoId)) {
+      return {
+        kind: "invalid_youtube_video",
+        reason: `Invalid YouTube video ID in /${head}/`,
+      };
+    }
+    return {
+      kind: "youtube_video",
+      videoId,
+      canonicalUrl: `https://www.youtube.com/watch?v=${videoId}`,
+    };
+  }
+
+  return { kind: "youtube_non_video" };
+}
+
+export function canonicalizeYouTubeUrl(raw: string): string | null {
+  const parsed = parseYouTubeVideoUrl(raw);
+  switch (parsed.kind) {
+    case "youtube_video":
+      return parsed.canonicalUrl;
+    case "invalid_youtube_video":
+      throw new Error(parsed.reason);
+    case "youtube_non_video":
+    case "not_youtube":
+      return null;
+    default: {
+      const _exhaustive: never = parsed;
+      return _exhaustive;
+    }
+  }
+}
+
+export function buildYouTubeOEmbedUrl(canonicalVideoUrl: string): string {
+  const parsed = parseYouTubeVideoUrl(canonicalVideoUrl);
+  if (parsed.kind !== "youtube_video") {
+    throw new Error("URL is not a valid YouTube video URL");
+  }
+  const endpoint = new URL(YOUTUBE_OEMBED_ENDPOINT);
+  endpoint.searchParams.set("url", parsed.canonicalUrl);
+  endpoint.searchParams.set("format", "json");
+  return endpoint.toString();
+}
+
+function validateHttpsUrlOrNull(raw: string | undefined): string | null {
+  if (raw === undefined || raw.trim().length === 0) return null;
+  try {
+    const parsed = new URL(raw.trim());
+    return parsed.protocol === "https:" ? parsed.toString() : null;
+  } catch {
+    return null;
+  }
+}
+
+export interface YouTubeOEmbedResult {
+  readonly videoId: string;
+  readonly canonicalUrl: string;
+  readonly title: string;
+  readonly channelName: string | null;
+  readonly channelUrl: string | null;
+  readonly thumbnailUrl: string | null;
+  readonly thumbnailWidth: number | null;
+  readonly thumbnailHeight: number | null;
+  readonly metadata: YouTubeDocumentMetadata;
+}
+
+export function parseYouTubeOEmbedJson(
+  rawJson: string,
+  videoId: string,
+  canonicalUrl: string,
+): YouTubeOEmbedResult {
+  let decoded: unknown;
+  try {
+    decoded = JSON.parse(rawJson);
+  } catch {
+    throw new Error("YouTube oEmbed response was not valid JSON");
+  }
+  const parsed = YouTubeOEmbedResponseSchema.safeParse(decoded);
+  if (!parsed.success) {
+    throw new Error("YouTube oEmbed payload failed schema validation");
+  }
+  const channelName = parsed.data.author_name ?? null;
+  const channelUrl = validateHttpsUrlOrNull(parsed.data.author_url);
+  const thumbnailUrl = validateHttpsUrlOrNull(parsed.data.thumbnail_url);
+  const thumbnailWidth =
+    thumbnailUrl !== null ? (parsed.data.thumbnail_width ?? null) : null;
+  const thumbnailHeight =
+    thumbnailUrl !== null ? (parsed.data.thumbnail_height ?? null) : null;
+
+  const metadata: YouTubeDocumentMetadata = {
+    provider: "youtube",
+    videoId,
+    channelName,
+    channelUrl,
+    thumbnailUrl,
+    thumbnailWidth,
+    thumbnailHeight,
+    hasTranscript: false,
+  };
+
+  return {
+    videoId,
+    canonicalUrl,
+    title: parsed.data.title,
+    channelName,
+    channelUrl,
+    thumbnailUrl,
+    thumbnailWidth,
+    thumbnailHeight,
+    metadata,
+  };
+}
+
+export async function fetchYouTubeOEmbed(
+  rawVideoUrl: string,
+  options?: GuardedResourceRequestOptions,
+): Promise<YouTubeOEmbedResult> {
+  const parsed = parseYouTubeVideoUrl(rawVideoUrl);
+  if (parsed.kind !== "youtube_video") {
+    throw new FetchFailed({
+      url: rawVideoUrl,
+      code: "blocked_target",
+      reason:
+        parsed.kind === "invalid_youtube_video"
+          ? parsed.reason
+          : "URL is not a YouTube video",
+      retryable: false,
+    });
+  }
+  const oembedUrl = buildYouTubeOEmbedUrl(parsed.canonicalUrl);
+  const resource = await fetchGuardedResource(oembedUrl, {
+    ...options,
+    accept: "application/json",
+    allowNotModified: false,
+    maxRedirects: 2,
+  });
+  if (resource.status !== "ok") {
+    throw new FetchFailed({
+      url: oembedUrl,
+      code: "http_error",
+      reason: `HTTP ${String(resource.statusCode)}`,
+      retryable: false,
+    });
+  }
+  return parseYouTubeOEmbedJson(
+    resource.body,
+    parsed.videoId,
+    parsed.canonicalUrl,
+  );
+}
+
+function escapeOEmbedHtml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function renderYouTubeOEmbedSnapshot(oembed: YouTubeOEmbedResult): {
+  readonly markdown: string;
+  readonly sanitizedHtml: string;
+  readonly wordCount: number;
+  readonly contentHash: string;
+} {
+  const lines: string[] = [`# ${oembed.title}`];
+  const htmlParts: string[] = [`<h1>${escapeOEmbedHtml(oembed.title)}</h1>`];
+  if (oembed.channelName !== null) {
+    lines.push(`Channel: ${oembed.channelName}`);
+    htmlParts.push(`<p>Channel: ${escapeOEmbedHtml(oembed.channelName)}</p>`);
+  }
+  lines.push(`Watch on YouTube: ${oembed.canonicalUrl}`);
+  htmlParts.push(
+    `<p>Watch on YouTube: <a href="${escapeOEmbedHtml(oembed.canonicalUrl)}">${escapeOEmbedHtml(oembed.canonicalUrl)}</a></p>`,
+  );
+  const markdown = lines.join("\n\n");
+  const sanitizedHtml = htmlParts.join("\n");
+  const wordCount = markdown
+    .trim()
+    .split(/\s+/)
+    .filter((token) => token.length > 0).length;
+  const contentHash = createHash("sha256")
+    .update(markdown, "utf8")
+    .digest("hex");
+  return { markdown, sanitizedHtml, wordCount, contentHash };
+}
+
 export function canonicalizeUrl(raw: string): string {
+  const ytCanonical = canonicalizeYouTubeUrl(raw);
+  if (ytCanonical !== null) {
+    return ytCanonical;
+  }
+
   const url = new URL(raw.trim());
   url.hash = "";
   url.hostname = url.hostname.toLowerCase();
+  const isYouTubeHost = YOUTUBE_PRIMARY_HOSTS.has(url.hostname);
   for (const key of Array.from(url.searchParams.keys())) {
     const lower = key.toLowerCase();
-    if (lower.startsWith("utm_") || STRIP_QUERY_PARAMS.has(lower)) {
+    if (
+      lower.startsWith("utm_") ||
+      STRIP_QUERY_PARAMS.has(lower) ||
+      (isYouTubeHost && YOUTUBE_NON_VIDEO_STRIP_PARAMS.has(lower))
+    ) {
       url.searchParams.delete(key);
     }
   }
@@ -1312,12 +1612,15 @@ export interface ExtractedDocument {
   readonly sanitizedHtml: string;
   readonly wordCount: number;
   readonly contentHash: string;
-  readonly extractedWith: "defuddle" | "defuddle_playwright";
+  readonly extractedWith: "defuddle" | "defuddle_playwright" | "youtube_oembed";
   readonly imageUrls: readonly string[];
+  readonly documentKind?: "web" | "video";
+  readonly metadata?: Readonly<Record<string, unknown>>;
 }
 
 export interface WebFetcher {
   readonly fetchHtml: (url: string) => Promise<string>;
+  readonly fetchOEmbedJson?: (oembedUrl: string) => Promise<string>;
   readonly fetchRenderedHtml?: (url: string) => Promise<string>;
   readonly lookup?: DnsLookupFn;
   readonly createConnection?: PinnedSocketConnectFn;
@@ -1343,6 +1646,25 @@ export function makeGuardedWebFetchLayer(
         lookup,
         createConnection: connectFn,
       }),
+    fetchOEmbedJson: async (url: string) => {
+      const resource = await fetchGuardedResource(url, {
+        ...options,
+        lookup,
+        createConnection: connectFn,
+        accept: "application/json",
+        allowNotModified: false,
+        maxRedirects: 2,
+      });
+      if (resource.status !== "ok") {
+        throw new FetchFailed({
+          url,
+          code: "http_error",
+          reason: `HTTP ${String(resource.statusCode)}`,
+          retryable: false,
+        });
+      }
+      return resource.body;
+    },
     ...(options.renderedFallback !== undefined
       ? { fetchRenderedHtml: options.renderedFallback }
       : {}),
@@ -2559,6 +2881,92 @@ export function extractUrl(
     });
 
     const fetcher = yield* WebFetchService;
+    const ytParsed = parseYouTubeVideoUrl(canonicalUrl);
+    if (ytParsed.kind === "youtube_video") {
+      const oembedUrl = buildYouTubeOEmbedUrl(ytParsed.canonicalUrl);
+      if (fetcher.lookup !== undefined) {
+        yield* guardTarget(oembedUrl).pipe(
+          Effect.mapError(
+            (err) =>
+              new IngestionError({
+                url: oembedUrl,
+                stage: "fetch",
+                message: err.reason,
+                code: err.code,
+              }),
+          ),
+        );
+      }
+
+      const rawOEmbed = yield* Effect.tryPromise({
+        try: () =>
+          fetcher.fetchOEmbedJson !== undefined
+            ? fetcher.fetchOEmbedJson(oembedUrl)
+            : fetcher.fetchHtml(oembedUrl),
+        catch: (err) => {
+          if (err instanceof FetchFailed) {
+            return new IngestionError({
+              url: oembedUrl,
+              stage: "fetch",
+              message: err.reason,
+              code: err.code,
+            });
+          }
+          if (err instanceof BlockedTarget) {
+            return new IngestionError({
+              url: oembedUrl,
+              stage: "fetch",
+              message: err.reason,
+              code: "blocked_target",
+            });
+          }
+          return new IngestionError({
+            url: oembedUrl,
+            stage: "fetch",
+            message:
+              err instanceof Error
+                ? err.message
+                : "Failed to fetch YouTube oEmbed metadata",
+            code: "network_error",
+          });
+        },
+      });
+
+      const oembed = yield* Effect.try({
+        try: () =>
+          parseYouTubeOEmbedJson(
+            rawOEmbed,
+            ytParsed.videoId,
+            ytParsed.canonicalUrl,
+          ),
+        catch: (err) =>
+          new IngestionError({
+            url: oembedUrl,
+            stage: "extract",
+            message:
+              err instanceof Error
+                ? err.message
+                : "Invalid YouTube oEmbed response",
+            code: "extract_error",
+          }),
+      });
+
+      const rendered = renderYouTubeOEmbedSnapshot(oembed);
+      return {
+        canonicalUrl: ytParsed.canonicalUrl,
+        title: oembed.title,
+        author: oembed.channelName,
+        markdown: rendered.markdown,
+        sanitizedHtml: rendered.sanitizedHtml,
+        wordCount: rendered.wordCount,
+        contentHash: rendered.contentHash,
+        extractedWith: "youtube_oembed",
+        imageUrls: oembed.thumbnailUrl !== null ? [oembed.thumbnailUrl] : [],
+        documentKind: "video",
+        metadata: oembed.metadata,
+      };
+    }
+
     if (fetcher.lookup !== undefined) {
       yield* guardTarget(canonicalUrl).pipe(
         Effect.mapError(

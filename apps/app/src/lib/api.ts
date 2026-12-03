@@ -1,6 +1,8 @@
 import type { AppRouter } from "@almetia/api/trpc";
 import {
   type ApiScope,
+  type AttachTranscriptResult,
+  AttachTranscriptResultSchema,
   type BillingCheckoutResult,
   BillingCheckoutResultSchema,
   type BillingInterval,
@@ -148,6 +150,7 @@ export const DocumentItemSchema = z.object({
   fetchAttempts: z.number().int().nonnegative().optional(),
   readingProgress: z.number().optional(),
   aiSummary: z.string().nullable().optional(),
+  metadata: z.record(z.string(), z.unknown()).optional().default({}),
   createdAt: z.string(),
   updatedAt: z.string(),
 });
@@ -2496,5 +2499,28 @@ export function unlinkTelegramBot(
   return runTrpc(
     () => client.trpc.telegram.unlink.mutate(),
     TelegramUnlinkResultSchema,
+  );
+}
+
+export function attachDocumentTranscript(
+  client: AlmetiaApiClient,
+  input: {
+    readonly documentId: string;
+    readonly transcript: string;
+    readonly format?: "auto" | "vtt" | "srt" | "txt";
+    readonly source?: "paste" | "upload" | "clipper";
+    readonly filename?: string;
+  },
+): Promise<AttachTranscriptResult> {
+  return runTrpc(
+    () =>
+      client.trpc.documents.attachTranscript.mutate({
+        documentId: input.documentId,
+        transcript: input.transcript,
+        format: input.format ?? "auto",
+        source: input.source ?? "paste",
+        ...(input.filename !== undefined ? { filename: input.filename } : {}),
+      }),
+    AttachTranscriptResultSchema,
   );
 }
