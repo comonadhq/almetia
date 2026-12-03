@@ -514,26 +514,12 @@ async function finishCaptureDiscarded(
     readonly claimToken: string;
   },
 ): Promise<boolean> {
-  const owned = await tx
-    .select({ id: captureEvents.id })
-    .from(captureEvents)
-    .where(
-      and(
-        eq(captureEvents.spaceId, input.spaceId),
-        eq(captureEvents.id, input.eventId),
-        eq(captureEvents.state, "processing"),
-        eq(captureEvents.claimToken, input.claimToken),
-      ),
-    )
-    .limit(1);
-  if (owned.length === 0) {
-    return false;
-  }
   const raw = await tx.execute(sql`
     select id::text as id
-    from public.discard_capture_event(
+    from public.discard_claimed_capture_event(
       ${input.spaceId}::uuid,
-      ${input.eventId}::uuid
+      ${input.eventId}::uuid,
+      ${input.claimToken}::uuid
     )
   `);
   return z.array(SqlUpdatedIdSchema).parse(Array.from(raw)).length > 0;

@@ -1,6 +1,6 @@
 begin;
 
-select plan(274);
+select plan(276);
 
 -- [control:pgtap-space-isolation] [criterion:RLS-1]
 -- 1. All 22 public tables enforce FORCE ROW LEVEL SECURITY.
@@ -908,6 +908,19 @@ select is(
   'stale claim_token cannot transition capture_events'
 );
 
+select is(
+  (
+    select count(*)::integer
+    from public.discard_claimed_capture_event(
+      (select alice_space from _probe_ids),
+      (select id from _alice_capture_id),
+      '99999999-9999-4999-8999-999999999999'
+    )
+  ),
+  0,
+  'stale claim_token cannot discard claimed capture_events'
+);
+
 reset role;
 select set_config('request.jwt.claim.sub', '22222222-2222-4222-8222-222222222222', true);
 select set_config('request.jwt.claims', '{"sub":"22222222-2222-4222-8222-222222222222","role":"authenticated"}', true);
@@ -925,6 +938,13 @@ select throws_ok(
   '42501',
   null,
   'Bob calling discard_capture_event on Alice Space fails with 42501'
+);
+
+select throws_ok(
+  $$select * from public.discard_claimed_capture_event((select alice_space from _probe_ids), (select id from _alice_capture_id), '11111111-aaaa-4111-8111-111111111111')$$,
+  '42501',
+  null,
+  'Bob calling discard_claimed_capture_event on Alice Space fails with 42501'
 );
 
 reset role;

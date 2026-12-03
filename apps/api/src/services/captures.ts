@@ -1194,6 +1194,40 @@ export async function discardSpaceCaptureEvent(
   );
 }
 
+export async function discardClaimedSpaceCaptureEvent(
+  spaceDb: SpaceDb,
+  actor: CaptureActor,
+  eventId: string,
+  claimToken: string,
+): Promise<CaptureDiscardOutcome> {
+  return withSpaceTransaction(
+    spaceDb,
+    sessionClaimsForPrincipal(actor),
+    async (tx) => {
+      const raw = await tx.execute(sql`
+        select ${SQL_CAPTURE_COLUMNS}
+        from public.discard_claimed_capture_event(
+          ${actor.spaceId}::uuid,
+          ${eventId}::uuid,
+          ${claimToken}::uuid
+        )
+      `);
+      const rows = z.array(SqlCaptureRowSchema).parse(Array.from(raw));
+      if (rows[0] !== undefined) {
+        return { kind: "ok", event: sqlRowToDetail(rows[0]) };
+      }
+      const existing = await getCaptureEvent(tx, actor.spaceId, eventId);
+      if (existing === null) {
+        return { kind: "not_found", message: "Capture Event not found" };
+      }
+      return {
+        kind: "conflict",
+        message: "Capture Event claim token is no longer active",
+      };
+    },
+  );
+}
+
 export interface CapturedNoteRecord {
   readonly id: string;
   readonly title: string;

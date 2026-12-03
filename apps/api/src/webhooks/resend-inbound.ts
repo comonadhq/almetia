@@ -29,6 +29,7 @@ import {
 import { Hono } from "hono";
 import { z } from "zod";
 import {
+  discardClaimedSpaceCaptureEvent,
   discardSpaceCaptureEvent,
   reclaimFailedCaptureEvent,
   recordCaptureEvent,
@@ -629,11 +630,22 @@ export function createInboundWebhookApp(
           targetSpace.settings.emailAllowlist,
         )
       ) {
-        await discardSpaceCaptureEvent(
+        const discarded = await discardClaimedSpaceCaptureEvent(
           spaceDb,
           { userId: targetSpace.owner_id, spaceId: targetSpace.id },
           claimedCapture.eventId,
+          claimedCapture.claimToken,
         );
+        if (discarded.kind !== "ok") {
+          return c.json(
+            {
+              error: "conflict",
+              message: discarded.message,
+              captureEventId: claimedCapture.eventId,
+            },
+            409,
+          );
+        }
         return c.json({
           ok: true,
           ignored: true,

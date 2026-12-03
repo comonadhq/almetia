@@ -2712,6 +2712,85 @@ describe("apps/tasks capture replay, URL status sync, and 30-day purge", () => {
         select state from public.capture_events where id = ${seeded.spoofedId}::uuid
       `;
       expect(spoofedState[0]?.state).toBe("discarded");
+
+      const raceOldClaim = randomUUID();
+      const raceNewClaim = randomUUID();
+      const raceEventId = await withSpaceTransaction(
+        spaceDb,
+        { userId: USER_ID, role: "authenticated" },
+        async (tx) => {
+          const racePayload = {
+            kind: "email",
+            emailId: `b24-replay-race-${uniq}`,
+            from: "trusted@allowed.example",
+            to: [`${spaceRow.inboxSlug}@inbox.almetia.com`],
+            subject: `B24 Replay Race ${uniq}`,
+          };
+          const inserted = await tx.execute(sql`
+            insert into public.capture_events (space_id, provider, idempotency_key, payload_digest, payload)
+            values (${spaceId}::uuid, 'email', ${`b24-replay-race-${uniq}`}, 'db24rc', ${JSON.stringify(racePayload)}::jsonb)
+            returning id::text as id
+          `);
+          const id = String(Array.from(inserted)[0]?.id ?? "");
+          await tx.execute(sql`
+            select id from public.begin_capture_processing(${spaceId}::uuid, ${id}::uuid, ${raceOldClaim}::uuid, 300)
+          `);
+          return id;
+        },
+      );
+
+      let releaseReclaimTx!: () => void;
+      const reclaimLockAcquired = new Promise<void>((resolve) => {
+        const reclaimPromise = spaceDb.client.begin(async (sqlTx) => {
+          await sqlTx`
+            update public.capture_events
+               set claim_token = ${raceNewClaim}::uuid,
+                   lease_expires_at = now() + interval '5 minutes'
+             where id = ${raceEventId}::uuid
+               and space_id = ${spaceId}::uuid
+          `;
+          resolve();
+          await new Promise<void>((done) => {
+            releaseReclaimTx = done;
+          });
+        });
+        void reclaimPromise;
+      });
+
+      const raceReplay = await executeCaptureReplay(
+        {
+          spaceId,
+          captureEventId: raceEventId,
+          claimToken: raceOldClaim,
+        },
+        {
+          spaceDb,
+          fetchReceivedEmail: async (emailId) => {
+            await reclaimLockAcquired;
+            setTimeout(() => {
+              releaseReclaimTx();
+            }, 60);
+            return {
+              id: emailId,
+              from: "blocked@other.example",
+              to: [`${spaceRow.inboxSlug}@inbox.almetia.com`],
+              subject: `B24 Replay Race ${uniq}`,
+              html: "<p>Blocked sender while another worker reclaims lease.</p>",
+            };
+          },
+        },
+      );
+      expect(raceReplay.outcome).toBe("fenced_out");
+
+      const raceState = await spaceDb.client<
+        { state: string; claim_token: string | null }[]
+      >`
+        select state, claim_token::text as claim_token
+          from public.capture_events
+         where id = ${raceEventId}::uuid
+      `;
+      expect(raceState[0]?.state).toBe("processing");
+      expect(raceState[0]?.claim_token).toBe(raceNewClaim);
     } finally {
       await spaceDb.client`
         update public.spaces
