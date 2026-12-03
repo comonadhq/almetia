@@ -246,6 +246,28 @@ describe("sync.push and capture_events pull schemas", () => {
     expect(requiredScopesForSyncPushOp(captureWithoutProject)).toEqual([
       "documents:write",
     ]);
+
+    const standaloneWithoutProject = SyncPushOpSchema.parse({
+      clientOpId: "op-sh-inbox",
+      kind: "highlight.standalone.create",
+      text: "Passage without project",
+    });
+    expect(requiredScopesForSyncPushOp(standaloneWithoutProject)).toEqual([
+      "highlights:write",
+    ]);
+    expect("fallbackToInbox" in standaloneWithoutProject).toBe(false);
+
+    const standaloneWithProject = SyncPushOpSchema.parse({
+      clientOpId: "op-sh-project",
+      kind: "highlight.standalone.create",
+      text: "Passage routed to project",
+      projectId: UUID_A,
+      fallbackToInbox: true,
+    });
+    expect(requiredScopesForSyncPushOp(standaloneWithProject)).toEqual([
+      "highlights:write",
+      "projects:write",
+    ]);
   });
 
   test("computes deterministic key-order-independent canonical material per op", () => {

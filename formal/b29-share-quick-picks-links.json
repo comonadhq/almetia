@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "specs": ["formal/b29-share-quick-picks-contract.md"],
+  "tests": [
+    "apps/api/src/services/sync.test.ts",
+    "apps/mobile/src/lib/share-queue.test.ts"
+  ],
+  "links": [
+    {
+      "criterion": "B29-SYNC-1",
+      "controls": ["b29-sync-passage-project"]
+    },
+    {
+      "criterion": "B29-QUEUE-1",
+      "controls": [
+        "b12-projects-snapshot",
+        "b12-queue-idempotent",
+        "b29-recent-projects-bounds",
+        "b29-passage-project-drain"
+      ]
+    },
+    {
+      "criterion": "B29-SWIFT-1",
+      "controls": ["b29-app-group-atomic-io"]
+    }
+  ]
+}

@@ -14,6 +14,8 @@ export {
 };
 
 export const PROJECTS_SNAPSHOT_FILE = "projects-snapshot.json";
+export const RECENT_PROJECTS_FILE = "recent-projects.json";
+export const MAX_RECENT_PROJECTS = 4;
 export const PENDING_CAPTURES_DIR = "pending-captures";
 export const QUARANTINE_DIR = "quarantine";
 
@@ -43,6 +45,194 @@ export const ProjectsSnapshotSchema = z.strictObject({
   projects: z.array(ActiveProjectSummarySchema),
 });
 export type ProjectsSnapshot = z.infer<typeof ProjectsSnapshotSchema>;
+
+export const RecentProjectsSchema = z.strictObject({
+  version: z.literal(1),
+  spaceId: z.uuid(),
+  updatedAt: z.string().min(1),
+  projectIds: z.array(z.uuid()).max(MAX_RECENT_PROJECTS),
+});
+export type RecentProjectsRecord = z.infer<typeof RecentProjectsSchema>;
+
+export function mergeRecentProjectIds(
+  current: readonly string[],
+  projectId: string,
+  maxCount: number = MAX_RECENT_PROJECTS,
+): readonly string[] {
+  const next: string[] = [projectId];
+  const seen = new Set<string>([projectId]);
+  for (const id of current) {
+    if (seen.has(id)) continue;
+    seen.add(id);
+    next.push(id);
+    if (next.length >= maxCount) break;
+  }
+  return next.slice(0, maxCount);
+}
+
+export function pruneRecentProjectIds(
+  record: RecentProjectsRecord | null,
+  spaceId: string,
+  activeProjectIds: ReadonlySet<string>,
+): readonly string[] {
+  if (record === null || record.spaceId !== spaceId) {
+    return [];
+  }
+  const seen = new Set<string>();
+  const kept: string[] = [];
+  for (const id of record.projectIds) {
+    if (!activeProjectIds.has(id) || seen.has(id)) continue;
+    seen.add(id);
+    kept.push(id);
+    if (kept.length >= MAX_RECENT_PROJECTS) break;
+  }
+  return kept;
+}
+
+export function parseRecentProjects(
+  rawJson: string,
+  expectedSpaceId: string,
+): RecentProjectsRecord | null {
+  let decoded: unknown;
+  try {
+    decoded = JSON.parse(rawJson);
+  } catch {
+    return null;
+  }
+  const parsed = RecentProjectsSchema.safeParse(decoded);
+  if (!parsed.success || parsed.data.spaceId !== expectedSpaceId) {
+    return null;
+  }
+  return parsed.data;
+}
+
+export async function readRecentProjects(
+  spaceId: string,
+  backend?: AppGroupFileBackend | null,
+): Promise<readonly string[]> {
+  const resolved = resolveAppGroupBackend(backend);
+  if (resolved === null) {
+    return [];
+  }
+  const raw = await resolved.readFile(RECENT_PROJECTS_FILE);
+  if (raw === null) {
+    return [];
+  }
+  const parsed = parseRecentProjects(raw, spaceId);
+  return parsed?.projectIds ?? [];
+}
+
+function parseIsoMs(value: string): number | null {
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+export interface DrainedProjectSelection {
+  readonly captureId: string;
+  readonly projectId: string;
+  readonly createdAt: string;
+}
+
+export async function reconcileRecentProjectsFromDrained(options: {
+  readonly spaceId: string;
+  readonly selections: readonly DrainedProjectSelection[];
+  readonly backend?: AppGroupFileBackend | null;
+}): Promise<RecentProjectsRecord | null> {
+  if (options.selections.length === 0) {
+    return null;
+  }
+  const resolved = resolveAppGroupBackend(options.backend);
+  if (resolved === null) {
+    return null;
+  }
+  try {
+    const raw = await resolved.readFile(RECENT_PROJECTS_FILE);
+    const existing =
+      raw !== null ? parseRecentProjects(raw, options.spaceId) : null;
+    const existingMs =
+      existing !== null ? parseIsoMs(existing.updatedAt) : null;
+
+    const eligible = options.selections.filter((entry) => {
+      if (existing === null || existingMs === null) {
+        return true;
+      }
+      const entryMs = parseIsoMs(entry.createdAt);
+      return entryMs !== null && entryMs > existingMs;
+    });
+    if (eligible.length === 0) {
+      return existing;
+    }
+
+    const chronological = [...eligible].sort((left, right) => {
+      const leftMs = parseIsoMs(left.createdAt);
+      const rightMs = parseIsoMs(right.createdAt);
+      if (leftMs !== null && rightMs !== null && leftMs !== rightMs) {
+        return leftMs - rightMs;
+      }
+      const byIso = left.createdAt.localeCompare(right.createdAt);
+      return byIso !== 0
+        ? byIso
+        : left.captureId.localeCompare(right.captureId);
+    });
+
+    let nextIds: readonly string[] = existing?.projectIds ?? [];
+    let latestUpdatedAt =
+      existing?.updatedAt ??
+      chronological[0]?.createdAt ??
+      new Date().toISOString();
+    for (const entry of chronological) {
+      nextIds = mergeRecentProjectIds(nextIds, entry.projectId);
+      latestUpdatedAt = entry.createdAt;
+    }
+
+    const record = RecentProjectsSchema.parse({
+      version: 1,
+      spaceId: options.spaceId,
+      updatedAt: latestUpdatedAt,
+      projectIds: [...nextIds],
+    });
+    const written = await resolved.writeFileAtomic(
+      RECENT_PROJECTS_FILE,
+      JSON.stringify(record),
+    );
+    return written ? record : null;
+  } catch {
+    return null;
+  }
+}
+
+export interface RecordRecentProjectOptions {
+  readonly spaceId: string;
+  readonly projectId: string;
+  readonly backend?: AppGroupFileBackend | null;
+  readonly nowIso?: string;
+}
+
+export async function recordRecentProject(
+  options: RecordRecentProjectOptions,
+): Promise<RecentProjectsRecord | null> {
+  const resolved = resolveAppGroupBackend(options.backend);
+  if (resolved === null) {
+    return null;
+  }
+  try {
+    const existing = await readRecentProjects(options.spaceId, resolved);
+    const nextIds = mergeRecentProjectIds(existing, options.projectId);
+    const record = RecentProjectsSchema.parse({
+      version: 1,
+      spaceId: options.spaceId,
+      updatedAt: options.nowIso ?? new Date().toISOString(),
+      projectIds: [...nextIds],
+    });
+    const written = await resolved.writeFileAtomic(
+      RECENT_PROJECTS_FILE,
+      JSON.stringify(record),
+    );
+    return written ? record : null;
+  } catch {
+    return null;
+  }
+}
 
 const BaseShareFields = {
   version: z.literal(1),
@@ -144,6 +334,9 @@ export function buildSyncOpFromShareItem(
         ...(item.sourceUrl !== undefined && item.sourceUrl !== null
           ? { attributedUrl: item.sourceUrl }
           : {}),
+        ...(item.projectId !== undefined && item.projectId !== null
+          ? { projectId: item.projectId, fallbackToInbox: true }
+          : {}),
       };
       break;
     }
@@ -235,7 +428,9 @@ export async function clearProjectsSnapshot(
   if (resolved === null) {
     return true;
   }
-  return resolved.deleteFile(PROJECTS_SNAPSHOT_FILE);
+  const snapshotCleared = await resolved.deleteFile(PROJECTS_SNAPSHOT_FILE);
+  const recentsCleared = await resolved.deleteFile(RECENT_PROJECTS_FILE);
+  return snapshotCleared && recentsCleared;
 }
 
 export async function syncProjectsSnapshot(
@@ -250,6 +445,7 @@ export async function syncProjectsSnapshot(
   }
   if (options.spaceId === null || options.spaceId.trim().length === 0) {
     await backend.deleteFile(PROJECTS_SNAPSHOT_FILE);
+    await backend.deleteFile(RECENT_PROJECTS_FILE);
     return { status: "cleared" };
   }
 
@@ -265,6 +461,35 @@ export async function syncProjectsSnapshot(
     PROJECTS_SNAPSHOT_FILE,
     JSON.stringify(snapshot),
   );
+  const rawRecents = await backend.readFile(RECENT_PROJECTS_FILE);
+  if (rawRecents !== null) {
+    const parsedRecents = parseRecentProjects(rawRecents, snapshot.spaceId);
+    const activeIds = new Set(snapshot.projects.map((p) => p.id));
+    const prunedIds = pruneRecentProjectIds(
+      parsedRecents,
+      snapshot.spaceId,
+      activeIds,
+    );
+    if (prunedIds.length === 0) {
+      await backend.deleteFile(RECENT_PROJECTS_FILE);
+    } else if (
+      parsedRecents === null ||
+      prunedIds.length !== parsedRecents.projectIds.length ||
+      prunedIds.some((id, idx) => id !== parsedRecents.projectIds[idx])
+    ) {
+      await backend.writeFileAtomic(
+        RECENT_PROJECTS_FILE,
+        JSON.stringify(
+          RecentProjectsSchema.parse({
+            version: 1,
+            spaceId: snapshot.spaceId,
+            updatedAt: snapshot.updatedAt,
+            projectIds: [...prunedIds],
+          }),
+        ),
+      );
+    }
+  }
   return {
     status: "written",
     spaceId: snapshot.spaceId,
@@ -292,6 +517,7 @@ export interface DrainShareItemOptions {
   readonly backend: AppGroupFileBackend;
   readonly verifyAuthorizedSpace?: () => string | null;
   readonly signal?: AbortSignal;
+  readonly skipRecentProjectRecord?: boolean;
 }
 
 export type DrainShareItemResult =
@@ -300,6 +526,8 @@ export type DrainShareItemResult =
       readonly fileName: string;
       readonly captureId: string;
       readonly opKind: "capture.create" | "highlight.standalone.create";
+      readonly projectId?: string;
+      readonly createdAt: string;
     }
   | {
       readonly status: "duplicate";
@@ -425,6 +653,25 @@ export async function drainShareItem(
     };
   }
 
+  if (
+    options.skipRecentProjectRecord !== true &&
+    item.projectId !== undefined &&
+    item.projectId !== null &&
+    !options.signal?.aborted
+  ) {
+    await reconcileRecentProjectsFromDrained({
+      spaceId: options.authorizedSpaceId,
+      selections: [
+        {
+          captureId: item.captureId,
+          projectId: item.projectId,
+          createdAt: item.createdAt,
+        },
+      ],
+      backend: options.backend,
+    });
+  }
+
   return {
     status: "enqueued",
     fileName: options.fileName,
@@ -433,6 +680,10 @@ export async function drainShareItem(
       built.op.kind === "capture.create"
         ? "capture.create"
         : "highlight.standalone.create",
+    ...(item.projectId !== undefined && item.projectId !== null
+      ? { projectId: item.projectId }
+      : {}),
+    createdAt: item.createdAt,
   };
 }
 
@@ -483,12 +734,14 @@ export async function drainAppGroupShareQueue(
   let alreadyAckedCount = 0;
   let aborted = false;
 
+  const drainedSelections: DrainedProjectSelection[] = [];
   for (const fileName of eligibleFiles) {
     const result = await drainShareItem({
       fileName,
       store: options.store,
       authorizedSpaceId: options.authorizedSpaceId,
       backend,
+      skipRecentProjectRecord: true,
       ...(options.verifyAuthorizedSpace !== undefined
         ? { verifyAuthorizedSpace: options.verifyAuthorizedSpace }
         : {}),
@@ -498,6 +751,13 @@ export async function drainAppGroupShareQueue(
     switch (result.status) {
       case "enqueued":
         enqueuedCount += 1;
+        if (result.projectId !== undefined) {
+          drainedSelections.push({
+            captureId: result.captureId,
+            projectId: result.projectId,
+            createdAt: result.createdAt,
+          });
+        }
         break;
       case "duplicate":
         duplicateCount += 1;
@@ -522,6 +782,14 @@ export async function drainAppGroupShareQueue(
     if (aborted) {
       break;
     }
+  }
+
+  if (drainedSelections.length > 0 && !aborted && !options.signal?.aborted) {
+    await reconcileRecentProjectsFromDrained({
+      spaceId: options.authorizedSpaceId,
+      selections: drainedSelections,
+      backend,
+    });
   }
 
   return {
@@ -647,6 +915,7 @@ export function createInMemoryAppGroupBackend(): InMemoryAppGroupBackend {
     },
     async wipeQueue() {
       files.delete(PROJECTS_SNAPSHOT_FILE);
+      files.delete(RECENT_PROJECTS_FILE);
       for (const key of files.keys()) {
         if (
           key.startsWith(`${PENDING_CAPTURES_DIR}/`) ||

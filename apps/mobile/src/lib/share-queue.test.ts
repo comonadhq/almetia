@@ -1,14 +1,25 @@
 import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { createLocalSpaceStore, openAutoSqlite } from "@almetia/sqlite-sync";
 import {
+  buildSyncOpFromShareItem,
+  clearProjectsSnapshot,
   createInMemoryAppGroupBackend,
   drainAppGroupShareQueue,
   drainShareItem,
+  MAX_RECENT_PROJECTS,
+  mergeRecentProjectIds,
   PENDING_CAPTURES_DIR,
   PROJECTS_SNAPSHOT_FILE,
   ProjectsSnapshotSchema,
   parseAppGroupCapture,
+  parseRecentProjects,
   QUARANTINE_DIR,
+  RECENT_PROJECTS_FILE,
+  RecentProjectsSchema,
+  readRecentProjects,
+  recordRecentProject,
   syncProjectsSnapshot,
   wipeAppGroupQueue,
   writePendingCaptureAtomic,
@@ -322,5 +333,322 @@ describe("@almetia/mobile App Group Share Queue codec and drainer", () => {
     expect(await backend.readFile(PROJECTS_SNAPSHOT_FILE)).toBeNull();
     expect(await backend.listFiles(PENDING_CAPTURES_DIR)).toEqual([]);
     expect(await backend.listFiles(QUARANTINE_DIR)).toEqual([]);
+  });
+
+  test("[control:b29-recent-projects-bounds] caps recent-projects.json at 4 unique MRU IDs, prunes inactive Projects on snapshot sync, ignores corrupt or foreign Spaces, and deletes on clear or wipe", async () => {
+    const p1 = "33333333-3333-4333-8333-333333333301";
+    const p2 = "33333333-3333-4333-8333-333333333302";
+    const p3 = "33333333-3333-4333-8333-333333333303";
+    const p4 = "33333333-3333-4333-8333-333333333304";
+    const p5 = "33333333-3333-4333-8333-333333333305";
+
+    expect(MAX_RECENT_PROJECTS).toBe(4);
+    expect(mergeRecentProjectIds([p1, p2, p3, p4], p5)).toEqual([
+      p5,
+      p1,
+      p2,
+      p3,
+    ]);
+    expect(mergeRecentProjectIds([p5, p1, p2, p3], p2)).toEqual([
+      p2,
+      p5,
+      p1,
+      p3,
+    ]);
+
+    const backend = createInMemoryAppGroupBackend();
+    for (const pid of [p1, p2, p3, p4, p5, p2]) {
+      await recordRecentProject({
+        spaceId: SPACE_A,
+        projectId: pid,
+        backend,
+        nowIso: "2026-12-03T08:00:00.000Z",
+      });
+    }
+    const raw = await backend.readFile(RECENT_PROJECTS_FILE);
+    expect(raw).not.toBeNull();
+    const parsed = RecentProjectsSchema.parse(JSON.parse(raw ?? "{}"));
+    expect(parsed.spaceId).toBe(SPACE_A);
+    expect(parsed.projectIds).toEqual([p2, p5, p4, p3]);
+    expect(await readRecentProjects(SPACE_A, backend)).toEqual([
+      p2,
+      p5,
+      p4,
+      p3,
+    ]);
+    expect(await readRecentProjects(SPACE_B, backend)).toEqual([]);
+    expect(parseRecentProjects("{broken-json", SPACE_A)).toBeNull();
+
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceId(SPACE_A);
+    store.applyDelta({
+      cursorXid: 1,
+      cursorSeq: 2,
+      hasMore: false,
+      documents: [],
+      snapshots: [],
+      highlights: [],
+      recallCards: [],
+      notes: [],
+      projects: [
+        {
+          id: p2,
+          spaceId: SPACE_A,
+          name: "Active Two",
+          descriptionMarkdown: "",
+          status: "active",
+          syncSeq: 1,
+          syncXid: 1,
+          updatedAt: "2026-12-03T00:00:00.000Z",
+          deletedAt: null,
+        },
+        {
+          id: p5,
+          spaceId: SPACE_A,
+          name: "Archived Five",
+          descriptionMarkdown: "",
+          status: "archived",
+          syncSeq: 2,
+          syncXid: 1,
+          updatedAt: "2026-12-03T00:01:00.000Z",
+          deletedAt: null,
+        },
+      ],
+      projectItems: [],
+    });
+
+    await syncProjectsSnapshot({
+      store,
+      spaceId: SPACE_A,
+      backend,
+      nowIso: "2026-12-03T08:05:00.000Z",
+    });
+    expect(await readRecentProjects(SPACE_A, backend)).toEqual([p2]);
+
+    await clearProjectsSnapshot(backend);
+    expect(await backend.readFile(PROJECTS_SNAPSHOT_FILE)).toBeNull();
+    expect(await backend.readFile(RECENT_PROJECTS_FILE)).toBeNull();
+
+    await recordRecentProject({ spaceId: SPACE_A, projectId: p2, backend });
+    await syncProjectsSnapshot({ store, spaceId: null, backend });
+    expect(await backend.readFile(RECENT_PROJECTS_FILE)).toBeNull();
+
+    await recordRecentProject({ spaceId: SPACE_A, projectId: p2, backend });
+    await wipeAppGroupQueue(backend);
+    expect(await backend.readFile(RECENT_PROJECTS_FILE)).toBeNull();
+  });
+
+  test("[control:b29-passage-project-drain] forwards passage projectId with fallbackToInbox true and records recent Project non-fatally", async () => {
+    const driver = await openAutoSqlite(":memory:");
+    const store = createLocalSpaceStore(driver);
+    store.initSchema();
+    store.setActiveSpaceId(SPACE_A);
+
+    const passageCaptureId = "dddddddd-dddd-4ddd-8ddd-ddddddddddd1";
+    const rawPassage = JSON.stringify({
+      version: 1,
+      captureId: passageCaptureId,
+      spaceId: SPACE_A,
+      kind: "passage",
+      text: "The obstacle is the way.",
+      note: "From Meditations",
+      sourceTitle: "Meditations",
+      projectId: PROJECT_ACTIVE_1,
+      createdAt: "2026-12-03T08:10:00.000Z",
+    });
+    const parsed = parseAppGroupCapture(rawPassage);
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+
+    const built = buildSyncOpFromShareItem(parsed.item);
+    expect(built.ok).toBe(true);
+    if (!built.ok) return;
+    expect(built.op).toEqual({
+      clientOpId: passageCaptureId,
+      kind: "highlight.standalone.create",
+      text: "The obstacle is the way.",
+      provenance: "unverified",
+      note: "From Meditations",
+      attributedWork: "Meditations",
+      projectId: PROJECT_ACTIVE_1,
+      fallbackToInbox: true,
+    });
+
+    const backend = createInMemoryAppGroupBackend();
+    await writePendingCaptureAtomic(backend, parsed.item);
+    const drained = await drainAppGroupShareQueue({
+      store,
+      authorizedSpaceId: SPACE_A,
+      backend,
+    });
+    expect(drained.enqueuedCount).toBe(1);
+    expect(await readRecentProjects(SPACE_A, backend)).toEqual([
+      PROJECT_ACTIVE_1,
+    ]);
+
+    const passageNoProjectId = "dddddddd-dddd-4ddd-8ddd-ddddddddddd2";
+    const inboxPassage = parseAppGroupCapture(
+      JSON.stringify({
+        version: 1,
+        captureId: passageNoProjectId,
+        spaceId: SPACE_A,
+        kind: "passage",
+        text: "Unrouted passage.",
+        createdAt: "2026-12-03T08:11:00.000Z",
+      }),
+    );
+    expect(inboxPassage.ok).toBe(true);
+    if (!inboxPassage.ok) return;
+    const inboxOp = buildSyncOpFromShareItem(inboxPassage.item);
+    expect(inboxOp.ok).toBe(true);
+    if (inboxOp.ok) {
+      expect("projectId" in inboxOp.op).toBe(false);
+      expect("fallbackToInbox" in inboxOp.op).toBe(false);
+    }
+  });
+
+  test("preserves chronological selection recency when draining multiple queued shares with out-of-order UUID filenames and newer extension recents", async () => {
+    const p1 = "33333333-3333-4333-8333-333333333311";
+    const p2 = "33333333-3333-4333-8333-333333333312";
+    const p3 = "33333333-3333-4333-8333-333333333313";
+    const p4 = "33333333-3333-4333-8333-333333333314";
+    const p5 = "33333333-3333-4333-8333-333333333315";
+
+    const driver1 = await openAutoSqlite(":memory:");
+    const store1 = createLocalSpaceStore(driver1);
+    store1.initSchema();
+    store1.setActiveSpaceId(SPACE_A);
+    const backend1 = createInMemoryAppGroupBackend();
+
+    const reversedUuids = [
+      {
+        captureId: "ffffffff-ffff-4fff-8fff-fffffffffff1",
+        projectId: p1,
+        createdAt: "2026-12-03T08:01:00.000Z",
+      },
+      {
+        captureId: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee2",
+        projectId: p2,
+        createdAt: "2026-12-03T08:02:00.000Z",
+      },
+      {
+        captureId: "dddddddd-dddd-4ddd-8ddd-ddddddddddd3",
+        projectId: p3,
+        createdAt: "2026-12-03T08:03:00.000Z",
+      },
+      {
+        captureId: "cccccccc-cccc-4ccc-8ccc-ccccccccccc4",
+        projectId: p4,
+        createdAt: "2026-12-03T08:04:00.000Z",
+      },
+      {
+        captureId: "00000000-0000-4000-8000-000000000005",
+        projectId: p5,
+        createdAt: "2026-12-03T08:05:00.000Z",
+      },
+    ];
+    for (const entry of reversedUuids) {
+      await writePendingCaptureAtomic(backend1, {
+        version: 1,
+        captureId: entry.captureId,
+        spaceId: SPACE_A,
+        kind: "url",
+        url: `https://example.com/${entry.captureId}`,
+        projectId: entry.projectId,
+        createdAt: entry.createdAt,
+      });
+    }
+
+    const drained1 = await drainAppGroupShareQueue({
+      store: store1,
+      authorizedSpaceId: SPACE_A,
+      backend: backend1,
+    });
+    expect(drained1.enqueuedCount).toBe(5);
+    expect(await readRecentProjects(SPACE_A, backend1)).toEqual([
+      p5,
+      p4,
+      p3,
+      p2,
+    ]);
+
+    const driver2 = await openAutoSqlite(":memory:");
+    const store2 = createLocalSpaceStore(driver2);
+    store2.initSchema();
+    store2.setActiveSpaceId(SPACE_A);
+    const backend2 = createInMemoryAppGroupBackend();
+
+    await backend2.writeFileAtomic(
+      RECENT_PROJECTS_FILE,
+      JSON.stringify({
+        version: 1,
+        spaceId: SPACE_A,
+        updatedAt: "2026-12-03T08:05:00.000Z",
+        projectIds: [p5, p4, p3, p2],
+      }),
+    );
+    await writePendingCaptureAtomic(backend2, {
+      version: 1,
+      captureId: "ffffffff-ffff-4fff-8fff-fffffffffff9",
+      spaceId: SPACE_A,
+      kind: "passage",
+      text: "Older queued passage",
+      projectId: p1,
+      createdAt: "2026-12-03T08:01:00.000Z",
+    });
+
+    const drained2 = await drainAppGroupShareQueue({
+      store: store2,
+      authorizedSpaceId: SPACE_A,
+      backend: backend2,
+    });
+    expect(drained2.enqueuedCount).toBe(1);
+    expect(await readRecentProjects(SPACE_A, backend2)).toEqual([
+      p5,
+      p4,
+      p3,
+      p2,
+    ]);
+  });
+
+  test("[control:b29-app-group-atomic-io] Swift Share Extension and App Group module enforce quick picks, passage projectId, recent-projects wipe, 4-arg init, and zero INSendMessageIntent", () => {
+    const shareViewPath = path.resolve(
+      import.meta.dir,
+      "../../ios-extensions/ShareExtension/ShareExtensionView.swift",
+    );
+    const shareControllerPath = path.resolve(
+      import.meta.dir,
+      "../../ios-extensions/ShareExtension/ShareViewController.swift",
+    );
+    const appGroupModulePath = path.resolve(
+      import.meta.dir,
+      "../../modules/almetia-app-group/ios/AlmetiaAppGroupModule.swift",
+    );
+
+    const shareView = readFileSync(shareViewPath, "utf8");
+    const shareController = readFileSync(shareControllerPath, "utf8");
+    const appGroupModule = readFileSync(appGroupModulePath, "utf8");
+
+    expect(shareView).not.toMatch(/INSendMessageIntent|INInteraction/);
+    expect(shareController).not.toMatch(/INSendMessageIntent|INInteraction/);
+    expect(shareView).toContain(
+      'static let recentProjectsFile = "recent-projects.json"',
+    );
+    expect(shareView).toContain("static let maxRecentProjects = 4");
+    expect(shareView).toMatch(
+      /struct PendingPassageCaptureRecord: Encodable[\s\S]*?let projectId: String\?/,
+    );
+    expect(shareView).toContain("func recordRecentProject(");
+    expect(shareView).toContain("loadRecentProjectIds(");
+    expect(shareView).toContain('Section("Destination")');
+    expect(shareView).toMatch(
+      /init\(\s*payload: SharedDraftPayload,\s*snapshot: ShareProjectsSnapshot\?,\s*onSaved: @escaping \(\) -> Void,\s*onCancel: @escaping \(\) -> Void/,
+    );
+    expect(appGroupModule).toContain(
+      'private static let recentProjectsFile = "recent-projects.json"',
+    );
+    expect(appGroupModule).toContain("Self.recentProjectsFile");
   });
 });

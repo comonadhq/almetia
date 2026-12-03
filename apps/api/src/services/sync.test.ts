@@ -9,6 +9,7 @@ import {
   highlights,
   learningEnrolments,
   notes,
+  projectItems,
   projects,
   recallCards,
   type SpaceDb,
@@ -970,5 +971,242 @@ describe("apps/api sync.push and 8-table sync.pull service (B11/S1)", () => {
       .where(eq(documents.id, doc3.id));
     expect(finalDoc3?.readingProgress).toBeCloseTo(0.55, 5);
     expect(finalDoc3?.readingStatus).toBe("later");
+  });
+
+  test("[control:b29-sync-passage-project] highlight.standalone.create enforces projects:write, links active Projects on fresh and dedup creates, prevents orphans on missing Projects, keeps target_conflict clean, and resolves deleted Projects when fallbackToInbox is true", async () => {
+    const uniq = randomUUID().slice(0, 8);
+    const highlightsOnlyPrincipal: SpacePrincipal = {
+      kind: "pat",
+      userId: USER_ID,
+      spaceId,
+      scopes: ["highlights:write"],
+      plan: "beta",
+      trialEndsAt: null,
+    };
+    const transport = createInMemoryJobTransport();
+
+    const [project] = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      (tx) =>
+        tx
+          .insert(projects)
+          .values({
+            spaceId,
+            name: `B29 Project ${uniq}`,
+            descriptionMarkdown: "",
+          })
+          .returning({ id: projects.id }),
+    );
+    if (project === undefined) throw new Error("Expected Project");
+
+    const missingProjectId = randomUUID();
+
+    const scopeDenied = await pushSpaceOps(
+      spaceDb,
+      highlightsOnlyPrincipal,
+      transport,
+      SyncPushInputSchema.parse({
+        ops: [
+          {
+            clientOpId: `b29-scope-${uniq}`,
+            kind: "highlight.standalone.create",
+            text: `Scope gated passage ${uniq}`,
+            provenance: "unverified",
+            projectId: project.id,
+          },
+        ],
+      }),
+    );
+    expect(scopeDenied.results[0]).toMatchObject({
+      status: "rejected",
+      reason: "forbidden_scope",
+      missingScopes: ["projects:write"],
+    });
+
+    const missingStrict = await pushSpaceOps(
+      spaceDb,
+      fullPrincipal,
+      transport,
+      SyncPushInputSchema.parse({
+        ops: [
+          {
+            clientOpId: `b29-missing-strict-${uniq}`,
+            kind: "highlight.standalone.create",
+            text: `No orphan passage ${uniq}`,
+            provenance: "unverified",
+            projectId: missingProjectId,
+          },
+        ],
+      }),
+    );
+    expect(missingStrict.results[0]).toMatchObject({
+      status: "rejected",
+      reason: "project_not_found",
+    });
+    const orphanRows = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      (tx) =>
+        tx
+          .select({ id: highlights.id })
+          .from(highlights)
+          .where(
+            and(
+              eq(highlights.spaceId, spaceId),
+              eq(highlights.text, `No orphan passage ${uniq}`),
+            ),
+          ),
+    );
+    expect(orphanRows).toHaveLength(0);
+
+    const passageText = `Routed standalone passage ${uniq}`;
+    const created = await pushSpaceOps(
+      spaceDb,
+      fullPrincipal,
+      transport,
+      SyncPushInputSchema.parse({
+        ops: [
+          {
+            clientOpId: `b29-active-${uniq}`,
+            kind: "highlight.standalone.create",
+            text: passageText,
+            provenance: "unverified",
+            attributedWork: "Essays",
+            projectId: project.id,
+            fallbackToInbox: true,
+          },
+        ],
+      }),
+    );
+    const createdResult = created.results[0];
+    expect(createdResult).toMatchObject({
+      status: "applied",
+      replayed: false,
+      deduplicated: false,
+      resolvedToInbox: false,
+    });
+    const createdHighlightId =
+      createdResult?.status === "applied" ? createdResult.entityId : null;
+    if (!createdHighlightId) throw new Error("Expected highlight ID");
+
+    const [project2] = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      (tx) =>
+        tx
+          .insert(projects)
+          .values({
+            spaceId,
+            name: `B29 Project Two ${uniq}`,
+            descriptionMarkdown: "",
+          })
+          .returning({ id: projects.id }),
+    );
+    if (project2 === undefined) throw new Error("Expected second Project");
+
+    const dedupAttach = await pushSpaceOps(
+      spaceDb,
+      fullPrincipal,
+      transport,
+      SyncPushInputSchema.parse({
+        ops: [
+          {
+            clientOpId: `b29-dedup-${uniq}`,
+            kind: "highlight.standalone.create",
+            text: passageText,
+            provenance: "unverified",
+            attributedWork: "Essays",
+            projectId: project2.id,
+            fallbackToInbox: true,
+          },
+        ],
+      }),
+    );
+    expect(dedupAttach.results[0]).toMatchObject({
+      status: "applied",
+      entityId: createdHighlightId,
+      deduplicated: true,
+      resolvedToInbox: false,
+    });
+
+    const [project3] = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      (tx) =>
+        tx
+          .insert(projects)
+          .values({
+            spaceId,
+            name: `B29 Project Conflict ${uniq}`,
+            descriptionMarkdown: "",
+          })
+          .returning({ id: projects.id }),
+    );
+    if (project3 === undefined) throw new Error("Expected third Project");
+
+    const conflictRes = await pushSpaceOps(
+      spaceDb,
+      fullPrincipal,
+      transport,
+      SyncPushInputSchema.parse({
+        ops: [
+          {
+            clientOpId: `b29-conflict-${uniq}`,
+            kind: "highlight.standalone.create",
+            text: passageText,
+            provenance: "verified",
+            attributedTo: "Different Author",
+            projectId: project3.id,
+            fallbackToInbox: true,
+          },
+        ],
+      }),
+    );
+    expect(conflictRes.results[0]).toMatchObject({
+      status: "conflict",
+      reason: "target_conflict",
+      existingHighlightId: createdHighlightId,
+    });
+
+    const linkedProjects = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      (tx) =>
+        tx
+          .select({ projectId: projectItems.projectId })
+          .from(projectItems)
+          .where(
+            and(
+              eq(projectItems.spaceId, spaceId),
+              eq(projectItems.highlightId, createdHighlightId),
+            ),
+          ),
+    );
+    expect(linkedProjects.map((r) => r.projectId).sort()).toEqual(
+      [project.id, project2.id].sort(),
+    );
+
+    const fallbackRes = await pushSpaceOps(
+      spaceDb,
+      fullPrincipal,
+      transport,
+      SyncPushInputSchema.parse({
+        ops: [
+          {
+            clientOpId: `b29-fallback-${uniq}`,
+            kind: "highlight.standalone.create",
+            text: `Fallback standalone passage ${uniq}`,
+            provenance: "unverified",
+            projectId: missingProjectId,
+            fallbackToInbox: true,
+          },
+        ],
+      }),
+    );
+    expect(fallbackRes.results[0]).toMatchObject({
+      status: "applied",
+      resolvedToInbox: true,
+    });
   });
 });

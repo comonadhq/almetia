@@ -64,6 +64,7 @@ import {
 } from "./brain";
 import {
   attachDocumentToProject,
+  attachHighlightToProject,
   computeCapturePayloadDigest,
   linkCaptureEventAndReconcileDocumentInTx,
   linkCaptureEventResultInTx,
@@ -1112,6 +1113,42 @@ async function executeOnePushOp(
     }
 
     case "highlight.standalone.create": {
+      let resolvedProjectId: string | null = null;
+      let resolvedToInbox = false;
+      if (op.projectId !== undefined) {
+        const activeProject = await sp
+          .select({ id: projects.id })
+          .from(projects)
+          .where(
+            and(
+              eq(projects.spaceId, spaceId),
+              eq(projects.id, op.projectId),
+              isNull(projects.deletedAt),
+            ),
+          )
+          .limit(1)
+          .for("share");
+        if (activeProject[0] === undefined) {
+          if (op.fallbackToInbox === true) {
+            resolvedToInbox = true;
+          } else {
+            return {
+              entityId: null,
+              result: {
+                clientOpId: op.clientOpId,
+                kind: op.kind,
+                status: "rejected",
+                replayed: false,
+                reason: "project_not_found",
+                message: "Target Project not found in Space",
+              },
+            };
+          }
+        } else {
+          resolvedProjectId = op.projectId;
+        }
+      }
+
       const outcome = await createStandaloneHighlight(sp, spaceId, {
         text: op.text,
         note: op.note,
@@ -1123,7 +1160,18 @@ async function executeOnePushOp(
         attributedLocator: op.attributedLocator,
       });
       switch (outcome.kind) {
-        case "ok":
+        case "ok": {
+          if (resolvedProjectId !== null) {
+            const attached = await attachHighlightToProject(
+              sp,
+              spaceId,
+              resolvedProjectId,
+              outcome.value.highlight.id,
+            );
+            if (attached === "project_not_found") {
+              resolvedToInbox = true;
+            }
+          }
           return {
             entityId: outcome.value.highlight.id,
             result: {
@@ -1133,9 +1181,11 @@ async function executeOnePushOp(
               replayed: false,
               entityId: outcome.value.highlight.id,
               deduplicated: outcome.value.deduplicated,
+              ...(op.projectId !== undefined ? { resolvedToInbox } : {}),
               serverRecord: { ...outcome.value.highlight },
             },
           };
+        }
         case "conflict": {
           const existingRows = await sp
             .select()

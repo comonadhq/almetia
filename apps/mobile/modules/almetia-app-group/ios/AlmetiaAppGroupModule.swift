@@ -5,6 +5,7 @@ import Foundation
 public final class AlmetiaAppGroupModule: Module {
   private static let defaultAppGroupId = "group.com.almetia.shared"
   private static let projectsSnapshotFile = "projects-snapshot.json"
+  private static let recentProjectsFile = "recent-projects.json"
   private static let pendingCapturesDir = "pending-captures"
   private static let quarantineDir = "quarantine"
 
@@ -112,6 +113,7 @@ public final class AlmetiaAppGroupModule: Module {
       }
       let targets = [
         rootUrl.appendingPathComponent(Self.projectsSnapshotFile, isDirectory: false),
+        rootUrl.appendingPathComponent(Self.recentProjectsFile, isDirectory: false),
         rootUrl.appendingPathComponent(Self.pendingCapturesDir, isDirectory: true),
         rootUrl.appendingPathComponent(Self.quarantineDir, isDirectory: true),
       ]

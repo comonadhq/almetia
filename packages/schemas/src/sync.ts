@@ -140,6 +140,7 @@ export const StandaloneHighlightCreateSyncOpSchema =
   StandaloneHighlightCreateInputSchema.extend({
     clientOpId: ClientOpIdSchema,
     kind: z.literal("highlight.standalone.create"),
+    fallbackToInbox: z.boolean().optional(),
   });
 
 export const StandaloneHighlightUpdateSyncOpSchema =
@@ -370,9 +371,12 @@ export function requiredScopesForSyncPushOp(
     case "project.items.remove":
       return ["projects:write"];
     case "highlight.create":
-    case "highlight.standalone.create":
     case "highlight.standalone.update":
       return ["highlights:write"];
+    case "highlight.standalone.create":
+      return op.projectId !== undefined
+        ? ["highlights:write", "projects:write"]
+        : ["highlights:write"];
     case "document.triage":
     case "document.update_progress":
     case "document.delete":

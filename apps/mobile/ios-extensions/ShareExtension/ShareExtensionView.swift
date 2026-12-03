@@ -14,6 +14,13 @@ struct ShareProjectsSnapshot: Codable {
   let projects: [ShareProjectOption]
 }
 
+struct ShareRecentProjectsRecord: Codable {
+  let version: Int
+  let spaceId: String
+  let updatedAt: String
+  let projectIds: [String]
+}
+
 enum SharedDraftPayload: Equatable {
   case url(url: String, title: String)
   case passage(text: String, sourceTitle: String)
@@ -39,12 +46,15 @@ struct PendingPassageCaptureRecord: Encodable {
   let text: String
   let note: String?
   let sourceTitle: String?
+  let projectId: String?
   let createdAt: String
 }
 
 enum ShareAppGroupStore {
   static let appGroupId = "group.com.almetia.shared"
   static let projectsSnapshotFile = "projects-snapshot.json"
+  static let recentProjectsFile = "recent-projects.json"
+  static let maxRecentProjects = 4
   static let pendingCapturesDir = "pending-captures"
 
   static func containerUrl() -> URL? {
@@ -74,6 +84,75 @@ enum ShareAppGroupStore {
     return decoded
   }
 
+  static func loadRecentProjectIds(
+    for spaceId: String,
+    validProjectIds: Set<String>
+  ) -> [String] {
+    guard let root = containerUrl() else {
+      return []
+    }
+    let recentsUrl = root.appendingPathComponent(
+      recentProjectsFile,
+      isDirectory: false
+    )
+    guard let data = try? Data(contentsOf: recentsUrl) else {
+      return []
+    }
+    guard let decoded = try? JSONDecoder().decode(ShareRecentProjectsRecord.self, from: data) else {
+      return []
+    }
+    guard decoded.version == 1, decoded.spaceId == spaceId else {
+      return []
+    }
+    var seen = Set<String>()
+    var filtered: [String] = []
+    for projectId in decoded.projectIds {
+      if validProjectIds.contains(projectId), !seen.contains(projectId) {
+        seen.insert(projectId)
+        filtered.append(projectId)
+        if filtered.count >= maxRecentProjects {
+          break
+        }
+      }
+    }
+    return filtered
+  }
+
+  static func recordRecentProject(spaceId: String, projectId: String) {
+    guard let root = containerUrl() else {
+      return
+    }
+    let recentsUrl = root.appendingPathComponent(
+      recentProjectsFile,
+      isDirectory: false
+    )
+    var existingIds: [String] = []
+    if let data = try? Data(contentsOf: recentsUrl),
+       let decoded = try? JSONDecoder().decode(ShareRecentProjectsRecord.self, from: data),
+       decoded.version == 1,
+       decoded.spaceId == spaceId {
+      existingIds = decoded.projectIds
+    }
+    var nextIds: [String] = [projectId]
+    var seen = Set<String>([projectId])
+    for candidate in existingIds {
+      if !seen.contains(candidate) {
+        seen.insert(candidate)
+        nextIds.append(candidate)
+        if nextIds.count >= maxRecentProjects {
+          break
+        }
+      }
+    }
+    let record = ShareRecentProjectsRecord(
+      version: 1,
+      spaceId: spaceId,
+      updatedAt: isoNow(),
+      projectIds: Array(nextIds.prefix(maxRecentProjects))
+    )
+    try? writeJsonAtomically(record: record, to: recentsUrl)
+  }
+
   static func enqueueUrlCapture(
     spaceId: String,
     url: String,
@@ -96,7 +175,8 @@ enum ShareAppGroupStore {
     spaceId: String,
     text: String,
     note: String?,
-    sourceTitle: String?
+    sourceTitle: String?,
+    projectId: String? = nil
   ) throws {
     let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
     let boundedText = truncateUtf16(trimmedText, maxUtf16Units: 20_000)
@@ -115,6 +195,7 @@ enum ShareAppGroupStore {
       text: boundedText,
       note: normalizedOptional(note, maxUtf16Units: 20_000),
       sourceTitle: normalizedOptional(sourceTitle, maxUtf16Units: 512),
+      projectId: projectId,
       createdAt: isoNow()
     )
     try writeCaptureAtomically(captureId: captureId, record: record)
@@ -132,16 +213,24 @@ enum ShareAppGroupStore {
       )
     }
     let pendingDir = root.appendingPathComponent(pendingCapturesDir, isDirectory: true)
+    let finalUrl = pendingDir.appendingPathComponent("\(captureId).json", isDirectory: false)
+    try writeJsonAtomically(record: record, to: finalUrl)
+  }
+
+  private static func writeJsonAtomically<T: Encodable>(
+    record: T,
+    to finalUrl: URL
+  ) throws {
+    let parentDir = finalUrl.deletingLastPathComponent()
     try FileManager.default.createDirectory(
-      at: pendingDir,
+      at: parentDir,
       withIntermediateDirectories: true,
       attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
     )
 
     let data = try JSONEncoder().encode(record)
-    let finalUrl = pendingDir.appendingPathComponent("\(captureId).json", isDirectory: false)
-    let tmpUrl = pendingDir.appendingPathComponent(
-      "\(captureId).json.\(UUID().uuidString).tmp",
+    let tmpUrl = parentDir.appendingPathComponent(
+      "\(finalUrl.lastPathComponent).\(UUID().uuidString).tmp",
       isDirectory: false
     )
 
@@ -205,6 +294,7 @@ enum ShareAppGroupStore {
 struct ShareExtensionView: View {
   let payload: SharedDraftPayload
   let snapshot: ShareProjectsSnapshot?
+  let recentProjects: [ShareProjectOption]
   let onSaved: () -> Void
   let onCancel: () -> Void
 
@@ -224,6 +314,18 @@ struct ShareExtensionView: View {
     self.snapshot = snapshot
     self.onSaved = onSaved
     self.onCancel = onCancel
+    if let activeSnapshot = snapshot {
+      let projectsById = Dictionary(
+        uniqueKeysWithValues: activeSnapshot.projects.map { ($0.id, $0) }
+      )
+      let recentIds = ShareAppGroupStore.loadRecentProjectIds(
+        for: activeSnapshot.spaceId,
+        validProjectIds: Set(projectsById.keys)
+      )
+      self.recentProjects = recentIds.compactMap { projectsById[$0] }
+    } else {
+      self.recentProjects = []
+    }
     switch payload {
     case .url(_, let title):
       _editableTitle = State(initialValue: title)
@@ -298,6 +400,41 @@ struct ShareExtensionView: View {
   }
 
   @ViewBuilder
+  private func destinationSection(snapshot: ShareProjectsSnapshot) -> some View {
+    if !recentProjects.isEmpty {
+      Section("Recent Projects") {
+        ScrollView(.horizontal, showsIndicators: false) {
+          HStack(spacing: 8) {
+            ForEach(recentProjects) { project in
+              let isSelected = selectedProjectId == project.id
+              Button {
+                selectedProjectId = isSelected ? nil : project.id
+              } label: {
+                Text(project.name)
+                  .font(.subheadline)
+                  .lineLimit(1)
+              }
+              .buttonStyle(.bordered)
+              .tint(isSelected ? .accentColor : .secondary)
+              .accessibilityLabel("Save to \(project.name)")
+            }
+          }
+          .padding(.vertical, 2)
+        }
+      }
+    }
+    Section("Destination") {
+      Picker("Save to", selection: $selectedProjectId) {
+        Text("Inbox").tag(Optional<String>.none)
+        ForEach(snapshot.projects) { project in
+          Text(project.name).tag(Optional<String>.some(project.id))
+        }
+      }
+      .pickerStyle(.inline)
+    }
+  }
+
+  @ViewBuilder
   private func signedInForm(snapshot: ShareProjectsSnapshot) -> some View {
     Form {
       switch payload {
@@ -309,15 +446,7 @@ struct ShareExtensionView: View {
             .lineLimit(3)
           TextField("Title (optional)", text: $editableTitle)
         }
-        Section("Destination") {
-          Picker("Save to", selection: $selectedProjectId) {
-            Text("Inbox").tag(Optional<String>.none)
-            ForEach(snapshot.projects) { project in
-              Text(project.name).tag(Optional<String>.some(project.id))
-            }
-          }
-          .pickerStyle(.inline)
-        }
+        destinationSection(snapshot: snapshot)
 
       case .passage(let text, _):
         Section("Passage") {
@@ -333,6 +462,7 @@ struct ShareExtensionView: View {
           TextField("Note (optional)", text: $passageNote, axis: .vertical)
             .lineLimit(2...4)
         }
+        destinationSection(snapshot: snapshot)
 
       case .empty:
         Section {
@@ -370,11 +500,18 @@ struct ShareExtensionView: View {
           spaceId: snapshot.spaceId,
           text: text,
           note: passageNote,
-          sourceTitle: editableTitle
+          sourceTitle: editableTitle,
+          projectId: selectedProjectId
         )
       case .empty:
         isSaving = false
         return
+      }
+      if let chosenProjectId = selectedProjectId {
+        ShareAppGroupStore.recordRecentProject(
+          spaceId: snapshot.spaceId,
+          projectId: chosenProjectId
+        )
       }
       onSaved()
     } catch {
