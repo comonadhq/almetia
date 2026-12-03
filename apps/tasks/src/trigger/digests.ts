@@ -45,6 +45,11 @@ import { almetiaDbQueue } from "./documents";
 const DEFAULT_RESEND_FROM = "Almetia <digest@mail.almetia.com>";
 const SEND_TIMEOUT_MS = 10_000;
 export const STALE_SENDING_TIMEOUT_MS = 15 * 60 * 1000;
+const NON_RETRYABLE_DIGEST_ERRORS = new Set([
+  "resend_not_configured",
+  "telegram_not_configured",
+]);
+const HTTP_STATUS_PATTERN = /\bHTTP\s+(\d{3})\b/i;
 
 export interface TaskSendDigestEmailInput {
   readonly to: string;
@@ -98,6 +103,7 @@ export interface DigestChannelDeliveryOutcome {
   readonly providerMessageId: string | null;
   readonly exposureEventsRecorded: number;
   readonly reason: string | null;
+  readonly retryable: boolean;
 }
 
 export interface DailyDigestRunResult {
@@ -107,6 +113,40 @@ export interface DailyDigestRunResult {
   readonly reason: string | null;
   readonly itemCount: number;
   readonly channels: readonly DigestChannelDeliveryOutcome[];
+}
+
+export function isRetryableDigestError(errorMessage: string): boolean {
+  if (NON_RETRYABLE_DIGEST_ERRORS.has(errorMessage)) {
+    return false;
+  }
+  const statusMatch = HTTP_STATUS_PATTERN.exec(errorMessage);
+  if (statusMatch !== null) {
+    const status = Number.parseInt(statusMatch[1] ?? "", 10);
+    if (status >= 400 && status < 500 && status !== 408 && status !== 429) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export class DigestDeliveryRetryableError extends Error {
+  readonly result: DailyDigestRunResult;
+  readonly failedChannels: readonly DigestChannel[];
+
+  constructor(result: DailyDigestRunResult) {
+    const retryableChannels = result.channels.filter(
+      (ch) => ch.status === "failed" && ch.retryable,
+    );
+    const detail = retryableChannels
+      .map((ch) => `${ch.channel}: ${ch.reason ?? "send_failed"}`)
+      .join("; ");
+    super(
+      `Retryable digest delivery failure for Space ${result.spaceId} (${detail})`,
+    );
+    this.name = "DigestDeliveryRetryableError";
+    this.result = result;
+    this.failedChannels = retryableChannels.map((ch) => ch.channel);
+  }
 }
 
 const ResendResponseSchema = z.object({
@@ -608,6 +648,7 @@ export async function executeDailyDigest(
         providerMessageId: null,
         exposureEventsRecorded: 0,
         reason: "missing_email",
+        retryable: false,
       });
       continue;
     }
@@ -621,6 +662,7 @@ export async function executeDailyDigest(
         providerMessageId: null,
         exposureEventsRecorded: 0,
         reason: "telegram_not_linked",
+        retryable: false,
       });
       continue;
     }
@@ -687,6 +729,7 @@ export async function executeDailyDigest(
         providerMessageId: null,
         exposureEventsRecorded: 0,
         reason: claimResult.reason,
+        retryable: false,
       });
       continue;
     }
@@ -774,10 +817,12 @@ export async function executeDailyDigest(
           `);
         },
       );
+      const retryable = isRetryableDigestError(sendResult.errorMessage);
       logError("task.recall.daily_digest.channel_failed", {
         spaceId: payload.spaceId,
         digestDate,
         channel,
+        retryable,
         error: sendResult.errorMessage,
       });
       channelOutcomes.push({
@@ -786,6 +831,7 @@ export async function executeDailyDigest(
         providerMessageId: null,
         exposureEventsRecorded: 0,
         reason: sendResult.errorMessage,
+        retryable,
       });
       continue;
     }
@@ -846,6 +892,7 @@ export async function executeDailyDigest(
         providerMessageId: null,
         exposureEventsRecorded: 0,
         reason: "stale_claim",
+        retryable: false,
       });
       continue;
     }
@@ -856,6 +903,7 @@ export async function executeDailyDigest(
       providerMessageId: messageId,
       exposureEventsRecorded: settledOutcome.recordedCount,
       reason: null,
+      retryable: false,
     });
   }
 
@@ -867,6 +915,18 @@ export async function executeDailyDigest(
     itemCount: digestPlan.items.length,
     channels: channelOutcomes,
   };
+}
+
+/** Runs one task attempt and propagates retryable channel failures for Trigger.dev retries. */
+export async function runDailyDigestTaskAttempt(
+  payload: DailyDigestPayload,
+  deps: DailyDigestDeps,
+): Promise<DailyDigestRunResult> {
+  const result = await executeDailyDigest(payload, deps);
+  if (result.channels.some((ch) => ch.status === "failed" && ch.retryable)) {
+    throw new DigestDeliveryRetryableError(result);
+  }
+  return result;
 }
 
 export interface ScheduledDigestsDeps {
@@ -993,7 +1053,7 @@ export const recallDailyDigestTask = schemaTask({
     }
     const spaceDb = bootSpaceDb({ connectionString: databaseUrl, max: 2 });
     try {
-      const result = await executeDailyDigest(payload, {
+      const result = await runDailyDigestTaskAttempt(payload, {
         spaceDb,
         appBaseUrl: process.env.ALMETIA_APP_URL,
       });

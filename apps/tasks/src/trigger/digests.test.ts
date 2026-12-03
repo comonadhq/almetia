@@ -15,8 +15,10 @@ import {
 import { createInMemoryJobTransport } from "@almetia/jobs";
 import { and, eq } from "drizzle-orm";
 import {
+  DigestDeliveryRetryableError,
   executeDailyDigest,
   executeScheduledDigests,
+  runDailyDigestTaskAttempt,
   type TaskSendDigestEmailInput,
   type TaskSendDigestTelegramInput,
 } from "./digests";
@@ -174,6 +176,7 @@ describe("B27 recall.daily_digest task and hourly schedule [criterion:B27-DELIVE
         providerMessageId: null,
         exposureEventsRecorded: 0,
         reason: "Resend returned HTTP 503",
+        retryable: true,
       },
       {
         channel: "telegram",
@@ -181,6 +184,7 @@ describe("B27 recall.daily_digest task and hourly schedule [criterion:B27-DELIVE
         providerMessageId: "tg_prod_1",
         exposureEventsRecorded: 1,
         reason: null,
+        retryable: false,
       },
     ]);
     expect(sentEmails).toHaveLength(0);
@@ -210,6 +214,7 @@ describe("B27 recall.daily_digest task and hourly schedule [criterion:B27-DELIVE
         providerMessageId: "re_prod_1",
         exposureEventsRecorded: 1,
         reason: null,
+        retryable: false,
       },
       {
         channel: "telegram",
@@ -217,6 +222,7 @@ describe("B27 recall.daily_digest task and hourly schedule [criterion:B27-DELIVE
         providerMessageId: null,
         exposureEventsRecorded: 0,
         reason: "already_sent",
+        retryable: false,
       },
     ]);
     expect(sentEmails).toHaveLength(1);
@@ -380,6 +386,7 @@ describe("B27 recall.daily_digest task and hourly schedule [criterion:B27-DELIVE
         providerMessageId: null,
         exposureEventsRecorded: 0,
         reason: "missing_email",
+        retryable: false,
       },
     ]);
 
@@ -416,5 +423,131 @@ describe("B27 recall.daily_digest task and hourly schedule [criterion:B27-DELIVE
     });
     expect(lapsedSchedule.dispatchedJobs).toBe(0);
     expect(lapsedSchedule.skippedLapsed).toBe(1);
+  });
+
+  test("propagates retryable channel failures from task attempt while keeping permanent failures non-throwing", async () => {
+    const sentEmails: TaskSendDigestEmailInput[] = [];
+    const sentTelegrams: TaskSendDigestTelegramInput[] = [];
+    let failEmailTransient = true;
+
+    const retryNowMs = () => Date.parse("2026-12-04T13:05:00.000Z");
+
+    let caughtError: unknown = null;
+    try {
+      await runDailyDigestTaskAttempt(
+        { spaceId: mainSpaceId },
+        {
+          spaceDb,
+          nowMs: retryNowMs,
+          sendEmail: async (input) => {
+            if (failEmailTransient) {
+              failEmailTransient = false;
+              throw new Error("Resend returned HTTP 503");
+            }
+            sentEmails.push(input);
+            return { messageId: "re_retry_1" };
+          },
+          sendTelegram: async (input) => {
+            sentTelegrams.push(input);
+            return { messageId: "tg_retry_1" };
+          },
+        },
+      );
+    } catch (err) {
+      caughtError = err;
+    }
+
+    expect(caughtError).toBeInstanceOf(DigestDeliveryRetryableError);
+    if (caughtError instanceof DigestDeliveryRetryableError) {
+      expect(caughtError.failedChannels).toEqual(["email"]);
+      expect(caughtError.result.channels).toEqual([
+        {
+          channel: "email",
+          status: "failed",
+          providerMessageId: null,
+          exposureEventsRecorded: 0,
+          reason: "Resend returned HTTP 503",
+          retryable: true,
+        },
+        {
+          channel: "telegram",
+          status: "sent",
+          providerMessageId: "tg_retry_1",
+          exposureEventsRecorded: 1,
+          reason: null,
+          retryable: false,
+        },
+      ]);
+    }
+    expect(sentEmails).toHaveLength(0);
+    expect(sentTelegrams).toHaveLength(1);
+
+    const recovered = await runDailyDigestTaskAttempt(
+      { spaceId: mainSpaceId },
+      {
+        spaceDb,
+        nowMs: retryNowMs,
+        sendEmail: async (input) => {
+          sentEmails.push(input);
+          return { messageId: "re_retry_1" };
+        },
+        sendTelegram: async (input) => {
+          sentTelegrams.push(input);
+          return { messageId: "tg_retry_duplicate" };
+        },
+      },
+    );
+    expect(recovered.channels).toEqual([
+      {
+        channel: "email",
+        status: "sent",
+        providerMessageId: "re_retry_1",
+        exposureEventsRecorded: 1,
+        reason: null,
+        retryable: false,
+      },
+      {
+        channel: "telegram",
+        status: "skipped",
+        providerMessageId: null,
+        exposureEventsRecorded: 0,
+        reason: "already_sent",
+        retryable: false,
+      },
+    ]);
+    expect(sentEmails).toHaveLength(1);
+    expect(sentTelegrams).toHaveLength(1);
+
+    const permanentFailure = await runDailyDigestTaskAttempt(
+      { spaceId: mainSpaceId },
+      {
+        spaceDb,
+        nowMs: () => Date.parse("2026-12-05T13:05:00.000Z"),
+        sendEmail: async () => {
+          throw new Error("Resend returned HTTP 403");
+        },
+        sendTelegram: async () => {
+          throw new Error("telegram_not_configured");
+        },
+      },
+    );
+    expect(permanentFailure.channels).toEqual([
+      {
+        channel: "email",
+        status: "failed",
+        providerMessageId: null,
+        exposureEventsRecorded: 0,
+        reason: "Resend returned HTTP 403",
+        retryable: false,
+      },
+      {
+        channel: "telegram",
+        status: "failed",
+        providerMessageId: null,
+        exposureEventsRecorded: 0,
+        reason: "telegram_not_configured",
+        retryable: false,
+      },
+    ]);
   });
 });
