@@ -36,18 +36,22 @@ import { useReadingProgressSync } from "@/components/reader/reader-progress";
 import { ReaderSurface } from "@/components/reader/reader-surface";
 import { ReaderToolbar } from "@/components/reader/reader-toolbar";
 import { YouTubeTranscriptCard } from "@/components/reader/youtube-transcript-card";
+import { ProjectSuggestionsStrip } from "@/components/routing/project-suggestions-strip";
 import {
   addProjectItems,
   createApiClient,
   createHighlight,
+  dismissProjectSuggestion,
   type DocumentAssignedProject,
   type DocumentDetailResponse,
   getDocumentDetail,
   listLearningEnrolmentsForSubjects,
   listProjects,
+  type ProjectRoutingSuggestion,
   type ProjectSummary,
   removeProjectItems,
   setLearningEnrolment,
+  suggestProjectsForItem,
   triageDocument,
 } from "@/lib/api";
 import { createLatestRequestGuard } from "@/lib/latest-request";
@@ -64,9 +68,15 @@ function DocumentProjectsCard({
   readonly onMembershipChanged: () => Promise<void>;
 }) {
   const [projects, setProjects] = useState<readonly ProjectSummary[]>([]);
+  const [suggestions, setSuggestions] = useState<
+    readonly ProjectRoutingSuggestion[]
+  >([]);
   const [selectedProjectId, setSelectedProjectId] = useState<string>("");
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
+  const [busySuggestionProjectId, setBusySuggestionProjectId] = useState<
+    string | null
+  >(null);
   const [guard] = useState(() => createLatestRequestGuard<string>(documentId));
 
   const loadProjects = useCallback(
@@ -78,17 +88,31 @@ function DocumentProjectsCard({
       setLoading(true);
       try {
         const client = createApiClient();
-        const res = await listProjects(client, {
-          status: "active",
-          limit: 100,
-        });
+        const [projectsRes, suggestionsRes] = await Promise.allSettled([
+          listProjects(client, {
+            status: "active",
+            limit: 100,
+          }),
+          suggestProjectsForItem(client, {
+            documentId: targetDocumentId,
+            limit: 3,
+          }),
+        ]);
         if (!guard.isCurrent(token, targetDocumentId)) {
           return;
         }
-        setProjects(res.projects);
+        setProjects(
+          projectsRes.status === "fulfilled" ? projectsRes.value.projects : [],
+        );
+        setSuggestions(
+          suggestionsRes.status === "fulfilled"
+            ? suggestionsRes.value.suggestions
+            : [],
+        );
       } catch {
         if (guard.isCurrent(token, targetDocumentId)) {
           setProjects([]);
+          setSuggestions([]);
         }
       } finally {
         setLoading((prev) =>
@@ -176,6 +200,48 @@ function DocumentProjectsCard({
       setBusy(false);
     }
   }
+
+  async function handleConfirmSuggestion(projectId: string) {
+    setBusySuggestionProjectId(projectId);
+    try {
+      const client = createApiClient();
+      await addProjectItems(client, {
+        projectId,
+        items: [{ kind: "document", documentId }],
+      });
+      setSuggestions((prev) => prev.filter((s) => s.projectId !== projectId));
+      toast.success("Document added to Project.");
+      await onMembershipChanged();
+    } catch (err) {
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : "Could not add Document to Project.",
+      );
+    } finally {
+      setBusySuggestionProjectId((prev) => (prev === projectId ? null : prev));
+    }
+  }
+
+  async function handleDismissSuggestion(projectId: string) {
+    setBusySuggestionProjectId(projectId);
+    try {
+      const client = createApiClient();
+      await dismissProjectSuggestion(client, { projectId, documentId });
+      setSuggestions((prev) => prev.filter((s) => s.projectId !== projectId));
+      toast.success("Suggestion dismissed.");
+    } catch (err) {
+      toast.error(
+        err instanceof Error ? err.message : "Could not dismiss suggestion.",
+      );
+    } finally {
+      setBusySuggestionProjectId((prev) => (prev === projectId ? null : prev));
+    }
+  }
+
+  const visibleSuggestions = suggestions.filter(
+    (s) => !assignedIds.has(s.projectId),
+  );
 
   return (
     <Card>
@@ -278,6 +344,14 @@ function DocumentProjectsCard({
                 </Button>
               </div>
             ) : null}
+
+            <ProjectSuggestionsStrip
+              suggestions={visibleSuggestions}
+              busyProjectId={busySuggestionProjectId}
+              onConfirm={(projectId) => void handleConfirmSuggestion(projectId)}
+              onDismiss={(projectId) => void handleDismissSuggestion(projectId)}
+              compact
+            />
           </>
         )}
       </CardContent>

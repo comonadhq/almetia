@@ -22,15 +22,19 @@ import { Plus, RefreshCw, RotateCcw, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { DocumentListCard } from "@/components/document-list-card";
 import {
+  addProjectItems,
   type CaptureListItem,
   createApiClient,
   type DocumentItem,
   discardCapture,
+  dismissProjectSuggestion,
   fetchTriageQueue,
   listCaptures,
+  type ProjectRoutingSuggestion,
   retryCapture,
   retryDocumentCache,
   saveUrl,
+  suggestInboxItems,
   triageDocument,
 } from "@/lib/api";
 import {
@@ -197,6 +201,12 @@ export default function TriageQueuePage() {
   const [saving, setSaving] = useState(false);
   const [retryingId, setRetryingId] = useState<string | null>(null);
   const [captureRefreshTick, setCaptureRefreshTick] = useState(0);
+  const [suggestionsByDocId, setSuggestionsByDocId] = useState<
+    Readonly<Record<string, readonly ProjectRoutingSuggestion[]>>
+  >({});
+  const [busySuggestionKey, setBusySuggestionKey] = useState<string | null>(
+    null,
+  );
   const [requestGuard] = useState(() =>
     createLatestRequestGuard<TriageState>("inbox"),
   );
@@ -214,8 +224,33 @@ export default function TriageQueuePage() {
           readingStatus: tab,
           limit: 50,
         });
-        if (requestGuard.isCurrent(token, tab)) {
-          setLoadedDocuments({ view: tab, items: res.documents });
+        if (!requestGuard.isCurrent(token, tab)) {
+          return;
+        }
+        setLoadedDocuments({ view: tab, items: res.documents });
+        if (tab === "inbox" && res.documents.length > 0) {
+          try {
+            const suggested = await suggestInboxItems(client, {
+              documentIds: res.documents.map((doc) => doc.id),
+              limitPerItem: 3,
+            });
+            if (requestGuard.isCurrent(token, tab)) {
+              const nextMap: Record<
+                string,
+                readonly ProjectRoutingSuggestion[]
+              > = {};
+              for (const entry of suggested.items) {
+                nextMap[entry.documentId] = entry.suggestions;
+              }
+              setSuggestionsByDocId(nextMap);
+            }
+          } catch {
+            if (requestGuard.isCurrent(token, tab)) {
+              setSuggestionsByDocId({});
+            }
+          }
+        } else {
+          setSuggestionsByDocId({});
         }
       } catch (err) {
         if (requestGuard.isCurrent(token, tab)) {
@@ -310,6 +345,66 @@ export default function TriageQueuePage() {
       );
     } finally {
       setRetryingId((prev) => (prev === documentId ? null : prev));
+    }
+  }
+
+  function removeSuggestionLocally(documentId: string, projectId: string) {
+    setSuggestionsByDocId((prev) => {
+      const existing = prev[documentId];
+      if (existing === undefined) return prev;
+      const filtered = existing.filter((s) => s.projectId !== projectId);
+      const next = { ...prev };
+      if (filtered.length === 0) {
+        delete next[documentId];
+      } else {
+        next[documentId] = filtered;
+      }
+      return next;
+    });
+  }
+
+  async function handleConfirmSuggestion(
+    documentId: string,
+    projectId: string,
+  ) {
+    const key = `${documentId}:${projectId}`;
+    setBusySuggestionKey(key);
+    try {
+      const client = createApiClient();
+      await addProjectItems(client, {
+        projectId,
+        items: [{ kind: "document", documentId }],
+      });
+      removeSuggestionLocally(documentId, projectId);
+      toast.success("Document added to Project.");
+    } catch (err) {
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : "Could not add Document to Project.",
+      );
+    } finally {
+      setBusySuggestionKey((prev) => (prev === key ? null : prev));
+    }
+  }
+
+  async function handleDismissSuggestion(
+    documentId: string,
+    projectId: string,
+  ) {
+    const key = `${documentId}:${projectId}`;
+    setBusySuggestionKey(key);
+    try {
+      const client = createApiClient();
+      await dismissProjectSuggestion(client, { projectId, documentId });
+      removeSuggestionLocally(documentId, projectId);
+      toast.success("Suggestion dismissed.");
+    } catch (err) {
+      toast.error(
+        err instanceof Error ? err.message : "Could not dismiss suggestion.",
+      );
+    } finally {
+      setBusySuggestionKey((prev) => (prev === key ? null : prev));
     }
   }
 
@@ -412,16 +507,35 @@ export default function TriageQueuePage() {
                 />
               ) : (
                 <ul className="flex flex-col gap-3">
-                  {tabDocuments.map((doc) => (
-                    <li key={doc.id}>
-                      <DocumentListCard
-                        doc={doc}
-                        retrying={retryingId === doc.id}
-                        onRetryCache={(id) => void handleRetryCache(id)}
-                        onTriage={(id, patch) => void handleTriage(id, patch)}
-                      />
-                    </li>
-                  ))}
+                  {tabDocuments.map((doc) => {
+                    const docSuggestions =
+                      tab.value === "inbox"
+                        ? suggestionsByDocId[doc.id]
+                        : undefined;
+                    const busyProjectId =
+                      busySuggestionKey !== null &&
+                      busySuggestionKey.startsWith(`${doc.id}:`)
+                        ? busySuggestionKey.slice(doc.id.length + 1)
+                        : null;
+                    return (
+                      <li key={doc.id}>
+                        <DocumentListCard
+                          doc={doc}
+                          retrying={retryingId === doc.id}
+                          onRetryCache={(id) => void handleRetryCache(id)}
+                          onTriage={(id, patch) => void handleTriage(id, patch)}
+                          suggestions={docSuggestions}
+                          busySuggestionProjectId={busyProjectId}
+                          onConfirmSuggestion={(docId, projectId) =>
+                            void handleConfirmSuggestion(docId, projectId)
+                          }
+                          onDismissSuggestion={(docId, projectId) =>
+                            void handleDismissSuggestion(docId, projectId)
+                          }
+                        />
+                      </li>
+                    );
+                  })}
                 </ul>
               )}
             </TabsPanel>

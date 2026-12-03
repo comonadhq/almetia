@@ -106,6 +106,7 @@ export * from "./projects";
 export * from "./reader-text";
 export * from "./result";
 export * from "./review";
+export * from "./routing";
 export * from "./subjects";
 export * from "./sync";
 export * from "./telegram";

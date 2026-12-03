@@ -1,0 +1,323 @@
+{
+  "version": 1,
+  "change": "b31-s1",
+  "base": "aadf27072e738721d4baee5496351bbf6bbd44e0",
+  "scope": [
+    {
+      "path": ".astack/proof/*",
+      "obligation": "B31-ROUTING-1"
+    },
+    {
+      "path": "packages/supabase/supabase/schemas/16_routing_dismissals.sql",
+      "obligation": "B31-SQL-1"
+    },
+    {
+      "path": "packages/supabase/supabase/migrations/20261212010000_b31_routing_dismissals.sql",
+      "obligation": "B31-SQL-1"
+    },
+    {
+      "path": "packages/db/src/schema/index.generated.ts",
+      "obligation": "B31-SQL-1"
+    },
+    {
+      "path": "packages/supabase/supabase/tests/spaces.test.sql",
+      "obligation": "B31-SQL-1"
+    },
+    {
+      "path": "packages/schemas/src/routing.ts",
+      "obligation": "B31-ROUTING-1"
+    },
+    {
+      "path": "packages/schemas/src/routing.test.ts",
+      "obligation": "B31-ROUTING-1"
+    },
+    {
+      "path": "packages/schemas/src/index.ts",
+      "obligation": "B31-ROUTING-1"
+    },
+    {
+      "path": "packages/domain-retrieval/src/routing.ts",
+      "obligation": "B31-ROUTING-1"
+    },
+    {
+      "path": "packages/domain-retrieval/src/routing.test.ts",
+      "obligation": "B31-ROUTING-1"
+    },
+    {
+      "path": "packages/domain-retrieval/src/index.ts",
+      "obligation": "B31-ROUTING-1"
+    },
+    {
+      "path": "apps/api/src/services/routing.ts",
+      "obligation": "B31-DOORS-1"
+    },
+    {
+      "path": "apps/api/src/services/routing.test.ts",
+      "obligation": "B31-DOORS-1"
+    },
+    {
+      "path": "apps/api/src/trpc/router.ts",
+      "obligation": "B31-DOORS-1"
+    },
+    {
+      "path": "apps/api/src/doors.test.ts",
+      "obligation": "B31-DOORS-1"
+    },
+    {
+      "path": "apps/app/src/lib/api.ts",
+      "obligation": "B31-M8-E2E-1"
+    },
+    {
+      "path": "apps/app/src/components/routing/project-suggestions-strip.tsx",
+      "obligation": "B31-M8-E2E-1"
+    },
+    {
+      "path": "apps/app/src/components/document-list-card.tsx",
+      "obligation": "B31-M8-E2E-1"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/inbox/page.tsx",
+      "obligation": "B31-M8-E2E-1"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/documents/[id]/page.tsx",
+      "obligation": "B31-M8-E2E-1"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/projects/[id]/page.tsx",
+      "obligation": "B31-M8-E2E-1"
+    },
+    {
+      "path": "apps/app/src/test/routing-suggestions.test.tsx",
+      "obligation": "B31-M8-E2E-1"
+    },
+    {
+      "path": "tooling/e2e/pilot-m8/index.test.ts",
+      "obligation": "B31-M8-E2E-1"
+    },
+    {
+      "path": "package.json",
+      "obligation": "B31-M8-E2E-1"
+    },
+    {
+      "path": "tooling/ci/full-suite-inputs.json",
+      "obligation": "B31-M8-E2E-1"
+    },
+    {
+      "path": "tooling/ci/test-timings.json",
+      "obligation": "B31-M8-E2E-1"
+    },
+    {
+      "path": "formal/B31RoutingM8.tla",
+      "obligation": "B31-ROUTING-1"
+    },
+    {
+      "path": "formal/B31RoutingM8.cfg",
+      "obligation": "B31-ROUTING-1"
+    },
+    {
+      "path": "formal/b31-routing-m8-contract.md",
+      "obligation": "B31-SQL-1"
+    },
+    {
+      "path": "formal/b31-routing-m8-links.json",
+      "obligation": "B31-ROUTING-1"
+    }
+  ],
+  "domain": {
+    "context": "Almetia",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "packages/domain-retrieval/src/routing.ts",
+      "symbol": "scoreProjectRouting"
+    },
+    "terms": [
+      "Space",
+      "Document",
+      "Highlight",
+      "Standalone Highlight",
+      "Project",
+      "Project Membership",
+      "Evergreen Note",
+      "Triage State",
+      "Brain State",
+      "Agent Grant"
+    ],
+    "invariants": [
+      {
+        "name": "Every routing suggestion targets an active non-linked non-dismissed Project for a non-discarded subject with at least one hydrated cited source",
+        "modelRef": "SuggestedOnlyActiveEligible"
+      },
+      {
+        "name": "Suggesting, dismissing, and confirming via projects.addItems never mutate reading_status, brain_status, learning_enrolments, or recall_cards",
+        "modelRef": "NoAutoEndorsement"
+      },
+      {
+        "name": "almetia_agent receives strictly granted Projects and hydrated citations with zero unhydrated stub leaks and zero unassigned Inbox Documents",
+        "modelRef": "AgentStrictlyGranted"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0013-m8-p2-channel-gates-adapters-and-non-endorsing-routing.md",
+        "decision": "D4"
+      }
+    ],
+    "controls": {
+      "matrix": "formal/b31-routing-m8-links.json",
+      "criteria": ["B31-SQL-1", "B31-ROUTING-1", "B31-DOORS-1", "B31-M8-E2E-1"]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "promise-result",
+      "error": "RoutingOutcome",
+      "observation": "Returned ProjectRoutingSuggestion lists, HTTP status codes, and untouched PostgreSQL endorsement tables",
+      "rejection": "Structured RoutingOutcome failure variants mapped to HTTP 400, 402, 403, 404, or 500"
+    },
+    "objects": [
+      {
+        "name": "ScoreProjectRoutingInput",
+        "link": {
+          "path": "packages/domain-retrieval/src/routing.ts",
+          "symbol": "ScoreProjectRoutingInput"
+        }
+      },
+      {
+        "name": "ScoreProjectRoutingResult",
+        "link": {
+          "path": "packages/domain-retrieval/src/routing.ts",
+          "symbol": "ScoreProjectRoutingResult"
+        }
+      },
+      {
+        "name": "ProjectRoutingSuggestion",
+        "link": {
+          "path": "packages/schemas/src/routing.ts",
+          "symbol": "ProjectRoutingSuggestion"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "scoreProjectRouting",
+        "from": "ScoreProjectRoutingInput",
+        "to": "ScoreProjectRoutingResult",
+        "link": {
+          "path": "packages/domain-retrieval/src/routing.ts",
+          "symbol": "scoreProjectRouting"
+        },
+        "effects": ["network"]
+      },
+      {
+        "name": "hydrateRoutingCitations",
+        "from": "ScoreProjectRoutingResult",
+        "to": "ProjectRoutingSuggestion",
+        "link": {
+          "path": "apps/api/src/services/routing.ts",
+          "symbol": "hydrateRoutingCitations"
+        },
+        "effects": ["network"]
+      }
+    ],
+    "composites": [],
+    "equality": "Idempotent dismissal and deterministic suggestion ranking over unchanged evidence pools",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:b31-routing-evidence-citations"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:b31-routing-no-auto-endorsement"
+      },
+      {
+        "law": "monad-left",
+        "status": "witnessed",
+        "witness": "control:b31-routing-evidence-citations"
+      },
+      {
+        "law": "monad-right",
+        "status": "witnessed",
+        "witness": "control:b31-routing-no-auto-endorsement"
+      },
+      {
+        "law": "monad-assoc",
+        "status": "witnessed",
+        "witness": "control:b31-routing-agent-isolation"
+      }
+    ],
+    "typedWitness": "apps/api/src/services/routing.ts"
+  },
+  "abstraction": {
+    "hides": "pgvector centroid averaging, Postgres FTS lexeme overlap floors, RLS-scoped citation hydration stub filtering, and idempotent dismissal storage behind typed routing doors and Portal cards.",
+    "callersKnow": [
+      "projects.suggestForItem, projects.suggestInboxItems, and projects.dismissSuggestion work across /trpc, /v1, and /mcp with flat Zod schemas.",
+      "Every suggestion carries at least one hydrated Citation or project_description and never mutates reading_status, brain_status, or recall cards.",
+      "almetia_agent sees only granted Projects and hydrated visible citations, receives 404 on invisible subjects, and is rejected on owner_only Inbox and dismiss doors."
+    ],
+    "deletionTest": "Removing on-demand routing, project_routing_dismissals, and Portal cards leaves Inbox Documents and Standalone Highlights without explainable Project routing suggestions or M8 exit proof.",
+    "alternatives": [
+      {
+        "name": "Precompute persisted project_routing_suggestions rows in a Trigger.dev background queue",
+        "rejectedBecause": "Precomputed suggestion tables drift stale whenever Projects, Highlights, or memberships change and add unnecessary background queue cost (ADR 0013 D4)."
+      },
+      {
+        "name": "Auto-promote confirmed Documents to brain_status evergreen or auto-enrol Highlights into FSRS",
+        "rejectedBecause": "ADR 0004 and ADR 0008 require explicit reader endorsement before unread Documents or Highlights enter daily spaced recall."
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "apps/api/src/services/routing.ts",
+          "symbol": "suggestProjectsForItem"
+        },
+        "modelAction": "SuggestOwner"
+      },
+      {
+        "concrete": {
+          "path": "apps/api/src/services/routing.ts",
+          "symbol": "dismissRoutingSuggestion"
+        },
+        "modelAction": "Dismiss"
+      }
+    ],
+    "omitted": [
+      "Live external OpenAI gateway latency is omitted because tests exercise stored pgvector embeddings and deterministic FTS-only fallback."
+    ]
+  },
+  "model": {
+    "module": "formal/B31RoutingM8.tla",
+    "config": "formal/B31RoutingM8.cfg",
+    "dependencies": [],
+    "bounds": [
+      "Bounded 3 Projects (2 active, 1 archived), 1 Inbox Document with dismiss/confirm/discard/archive transitions, and 1 agent grant over 1 Project."
+    ],
+    "fairness": [],
+    "invariants": [
+      "TypeOK",
+      "SuggestedOnlyActiveEligible",
+      "NoAutoEndorsement",
+      "AgentStrictlyGranted"
+    ],
+    "properties": []
+  },
+  "negative": {
+    "file": "formal/B31RoutingM8.tla",
+    "action": "Confirm",
+    "original": "  /\\ brainStatus' = brainStatus",
+    "replacement": "  /\\ brainStatus' = \"evergreen\"",
+    "defect": "Auto-promoting brain_status to evergreen when confirming a Project suggestion violates ADR 0004 and ADR 0013 D4 non-endorsement.",
+    "expect": {
+      "kind": "invariant",
+      "name": "NoAutoEndorsement"
+    }
+  },
+  "limits": [
+    "Finite TLA+ model checks active-only eligibility, strict non-endorsement across suggest/dismiss/confirm, and agent grant scoping.",
+    "Real PostgreSQL composite FKs, FORCE RLS policies, hybrid pgvector+FTS ranking, 3-door parity, Portal cards, and full M8 stages are proved by pgTAP and bun test."
+  ]
+}

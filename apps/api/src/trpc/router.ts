@@ -72,6 +72,7 @@ import {
   DailyReviewQueryInputSchema,
   DigestPreviewInputSchema,
   DigestSendTestInputSchema,
+  DismissSuggestionInputSchema,
   DocumentProgressUpdateInputSchema,
   ExportCreateInputSchema,
   ExportRestoreInputSchema,
@@ -113,6 +114,8 @@ import {
   SpaceSettingsUpdateInputSchema,
   StandaloneHighlightCreateInputSchema,
   StandaloneHighlightUpdateInputSchema,
+  SuggestForItemInputSchema,
+  SuggestInboxItemsInputSchema,
   SYNC_PUSH_WRITE_SCOPES,
   SyncPushInputSchema,
   TriageStateSchema,
@@ -248,6 +251,12 @@ import {
   removeProjectItems,
   updateProject,
 } from "../services/projects";
+import {
+  dismissRoutingSuggestion,
+  type RoutingOutcome,
+  suggestInboxItemsForRouting,
+  suggestProjectsForItem,
+} from "../services/routing";
 import { pullSpaceDelta, pushSpaceOps } from "../services/sync";
 import { createTRPCRouter, scopedProcedure, TargetConflictCause } from "./init";
 
@@ -954,6 +963,26 @@ function unwrapProjectOutcome<T>(outcome: ProjectOutcome<T>): T {
       throw new TRPCError({ code: "NOT_FOUND", message: outcome.message });
     case "conflict":
       throw new TRPCError({ code: "CONFLICT", message: outcome.message });
+    default: {
+      const exhaustive: never = outcome;
+      return exhaustive;
+    }
+  }
+}
+
+function unwrapRoutingOutcome<T>(outcome: RoutingOutcome<T>): T {
+  switch (outcome.kind) {
+    case "ok":
+      return outcome.value;
+    case "not_found":
+      throw new TRPCError({ code: "NOT_FOUND", message: outcome.message });
+    case "bad_request":
+      throw new TRPCError({ code: "BAD_REQUEST", message: outcome.message });
+    case "error":
+      throw new TRPCError({
+        code: "INTERNAL_SERVER_ERROR",
+        message: outcome.message,
+      });
     default: {
       const exhaustive: never = outcome;
       return exhaustive;
@@ -6364,6 +6393,86 @@ export const appRouter = createTRPCRouter({
           });
         }
         return unwrapProjectOutcome(result.value);
+      }),
+
+    suggestForItem: scopedProcedure("projects:read")
+      .meta({
+        agentPolicy: {
+          access: "granted",
+          operation: "projects:read",
+          projectTarget: "rls",
+        },
+        rest: { method: "GET", path: "/projects/suggestions/item" },
+        mcp: {
+          tool: "projects_suggest_for_item",
+          title: "Suggest Projects for Item",
+          description:
+            "Computes on-demand cited Project routing suggestions for an active Document or Highlight with zero membership or learning mutations.",
+          readOnly: true,
+        },
+        scope: "projects:read",
+        lapsedAccess: "allow",
+        inputSchema: SuggestForItemInputSchema,
+      })
+      .input(SuggestForItemInputSchema)
+      .query(async ({ ctx, input }) => {
+        const outcome = await suggestProjectsForItem(
+          ctx.spaceDb,
+          ctx.principal,
+          input,
+        );
+        return unwrapRoutingOutcome(outcome);
+      }),
+
+    suggestInboxItems: scopedProcedure("projects:read")
+      .meta({
+        agentPolicy: { access: "owner_only" },
+        rest: { method: "GET", path: "/projects/suggestions/inbox" },
+        mcp: {
+          tool: "projects_suggest_inbox_items",
+          title: "Suggest Projects for Inbox Items",
+          description:
+            "Computes on-demand cited Project routing suggestions for active Inbox Documents, optionally scoped to one Project or batch of Document IDs.",
+          readOnly: true,
+        },
+        scope: "projects:read",
+        lapsedAccess: "allow",
+        inputSchema: SuggestInboxItemsInputSchema,
+      })
+      .input(SuggestInboxItemsInputSchema)
+      .query(async ({ ctx, input }) => {
+        const outcome = await suggestInboxItemsForRouting(
+          ctx.spaceDb,
+          ctx.principal,
+          input,
+        );
+        return unwrapRoutingOutcome(outcome);
+      }),
+
+    dismissSuggestion: scopedProcedure("projects:write")
+      .meta({
+        agentPolicy: { access: "owner_only" },
+        rest: { method: "POST", path: "/projects/suggestions/dismiss" },
+        mcp: {
+          tool: "projects_dismiss_suggestion",
+          title: "Dismiss Project Suggestion",
+          description:
+            "Idempotently records a routing suggestion dismissal for a Document or Highlight without modifying Project memberships, reading_status, brain_status, or recall cards.",
+          readOnly: false,
+          idempotent: true,
+        },
+        scope: "projects:write",
+        lapsedAccess: "block",
+        inputSchema: DismissSuggestionInputSchema,
+      })
+      .input(DismissSuggestionInputSchema)
+      .mutation(async ({ ctx, input }) => {
+        const outcome = await dismissRoutingSuggestion(
+          ctx.spaceDb,
+          ctx.principal,
+          input,
+        );
+        return unwrapRoutingOutcome(outcome);
       }),
   }),
 
