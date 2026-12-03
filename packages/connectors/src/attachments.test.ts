@@ -555,4 +555,56 @@ describe("B24 +alias parsing, RFC 5322 allowlist, and bounded attachment extract
       expect(res.code).toBe("bomb_detected");
     }
   });
+
+  test("extracts text from invoked PDF Form XObjects in invocation order including Form-only pages", () => {
+    const page1Content =
+      "BT /F1 12 Tf (Heading) Tj ET\nq 1 0 0 1 0 0 cm /Body Do Q\nBT /F1 12 Tf (Closing note) Tj ET";
+    const bodyFormContent = "BT /F2 12 Tf <00010002> Tj ET";
+    const bodyCmap = [
+      "begincmap",
+      "1 begincodespacerange",
+      "<0000> <FFFF>",
+      "endcodespacerange",
+      "2 beginbfchar",
+      "<0001> <004D00610069006E>",
+      "<0002> <00200062006F00640079>",
+      "endbfchar",
+      "endcmap",
+    ].join("\n");
+    const page2Content = "q 1 0 0 1 0 0 cm /FormOnly Do Q";
+    const formOnlyContent = "q /SubForm Do Q";
+    const subFormContent = "BT /F1 12 Tf (Nested form paragraph) Tj ET";
+
+    const formPdf = Buffer.from(
+      [
+        "%PDF-1.4",
+        "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj",
+        "2 0 obj << /Type /Pages /Kids [3 0 R 9 0 R] /Count 2 >> endobj",
+        "3 0 obj << /Type /Page /Parent 2 0 R /Resources << /XObject << /Body 5 0 R >> >> /Contents 4 0 R >> endobj",
+        `4 0 obj << /Length ${String(page1Content.length)} >> stream\n${page1Content}\nendstream endobj`,
+        `5 0 obj << /Type /XObject /Subtype /Form /Resources << /Font << /F2 6 0 R >> >> /Length ${String(bodyFormContent.length)} >> stream\n${bodyFormContent}\nendstream endobj`,
+        "6 0 obj << /Type /Font /Subtype /Type0 /Encoding /Identity-H /ToUnicode 7 0 R >> endobj",
+        `7 0 obj << /Length ${String(bodyCmap.length)} >> stream\n${bodyCmap}\nendstream endobj`,
+        "9 0 obj << /Type /Page /Parent 2 0 R /Resources << /XObject << /FormOnly 11 0 R >> >> /Contents 10 0 R >> endobj",
+        `10 0 obj << /Length ${String(page2Content.length)} >> stream\n${page2Content}\nendstream endobj`,
+        `11 0 obj << /Type /XObject /Subtype /Form /Resources << /XObject << /SubForm 12 0 R >> >> /Length ${String(formOnlyContent.length)} >> stream\n${formOnlyContent}\nendstream endobj`,
+        `12 0 obj << /Type /XObject /Subtype /Form /Length ${String(subFormContent.length)} >> stream\n${subFormContent}\nendstream endobj`,
+        "trailer << /Root 1 0 R >>",
+        "%%EOF",
+      ].join("\n"),
+      "latin1",
+    );
+
+    const res = extractEmailAttachment({
+      filename: "forms.pdf",
+      contentType: "application/pdf",
+      bytes: formPdf,
+    });
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.markdownBody).toBe(
+        "Heading\nMain body\nClosing note\n\nNested form paragraph",
+      );
+    }
+  });
 });

@@ -136,6 +136,8 @@ const MAX_CMAP_RANGE_EXPANSION = 4_096;
 const MAX_CMAP_ENTRIES = 65_536;
 const MAX_CMAP_TOTAL_BYTES = 2 * 1024 * 1024;
 const MAX_PDF_PAGE_TREE_DEPTH = 64;
+const MAX_PDF_FORM_DEPTH = 16;
+const MAX_PDF_FORM_INVOCATIONS = 1_000;
 
 interface PdfCMapEntry {
   readonly text: string;
@@ -149,6 +151,20 @@ interface PdfToUnicodeCMap {
 
 interface PdfDecodedTextBudget {
   remainingBytes: number;
+}
+
+interface PdfFormExpansionState {
+  readonly objects: ReadonlyMap<string, PdfIndirectObject>;
+  readonly cmapCache: Map<string, PdfToUnicodeCMap | null>;
+  readonly streamBudget: PdfDecodedTextBudget;
+  invocationsRemaining: number;
+}
+
+interface PdfFormExpansionContext {
+  readonly state: PdfFormExpansionState;
+  readonly xObjectMap: ReadonlyMap<string, string>;
+  readonly activeForms: ReadonlySet<string>;
+  readonly depth: number;
 }
 
 type DecodePdfStringResult =
@@ -745,6 +761,7 @@ function extractTextFromPdfContentStream(
   streamText: string,
   fontMap: ReadonlyMap<string, PdfFontDecoder>,
   budget: PdfDecodedTextBudget,
+  formContext?: PdfFormExpansionContext,
 ): ExtractPdfStreamResult {
   const lines: string[] = [];
   let inText = false;
@@ -792,15 +809,100 @@ function extractTextFromPdfContentStream(
       continue;
     }
 
+    if (!inText && ch === "(") {
+      i = decodePdfLiteralBytes(streamText, i).nextIndex;
+      continue;
+    }
+
     if (ch === "/") {
+      const sliceFromI = streamText.slice(i);
       const tfMatch =
         /^\/([^\s/<>()[\]{}%]+)\s+[+-]?(?:\d+(?:\.\d*)?|\.\d+)\s+Tf(?![a-zA-Z0-9_])/.exec(
-          streamText.slice(i),
+          sliceFromI,
         );
       if (tfMatch?.[1] !== undefined) {
         activeFontName = tfMatch[1];
         i += tfMatch[0].length;
         continue;
+      }
+
+      if (!inText && formContext !== undefined) {
+        const doMatch = /^\/([^\s/<>()[\]{}%]+)\s+Do(?![a-zA-Z0-9_])/.exec(
+          sliceFromI,
+        );
+        if (doMatch?.[1] !== undefined) {
+          const xObjKey = formContext.xObjectMap.get(doMatch[1]);
+          i += doMatch[0].length;
+          if (xObjKey !== undefined && !formContext.activeForms.has(xObjKey)) {
+            const formObj = formContext.state.objects.get(xObjKey);
+            if (
+              formObj !== undefined &&
+              formObj.streamBytes !== null &&
+              /\/Subtype\s*\/Form(?![a-zA-Z0-9_])/.test(formObj.dictText)
+            ) {
+              if (
+                formContext.depth >= MAX_PDF_FORM_DEPTH ||
+                formContext.state.invocationsRemaining <= 0 ||
+                formObj.streamBytes.length >
+                  formContext.state.streamBudget.remainingBytes
+              ) {
+                return { ok: false, reason: "budget_exceeded" };
+              }
+              formContext.state.invocationsRemaining -= 1;
+              formContext.state.streamBudget.remainingBytes -=
+                formObj.streamBytes.length;
+
+              const formStreamStr = formObj.streamBytes.toString("latin1");
+              if (!formStreamStr.includes("begincmap")) {
+                if (!flushLine()) {
+                  return { ok: false, reason: "budget_exceeded" };
+                }
+                const formRes = resolveDirectResources(
+                  formObj.dictText,
+                  formContext.state.objects,
+                  formContext.state.cmapCache,
+                );
+                const childFonts =
+                  formRes.fonts.size > 0
+                    ? new Map([...fontMap, ...formRes.fonts])
+                    : fontMap;
+                const childXObjects =
+                  formRes.xObjects.size > 0
+                    ? new Map([...formContext.xObjectMap, ...formRes.xObjects])
+                    : formContext.xObjectMap;
+                const nextActive = new Set(formContext.activeForms);
+                nextActive.add(xObjKey);
+
+                const nested = extractTextFromPdfContentStream(
+                  formStreamStr,
+                  childFonts,
+                  budget,
+                  {
+                    state: formContext.state,
+                    xObjectMap: childXObjects,
+                    activeForms: nextActive,
+                    depth: formContext.depth + 1,
+                  },
+                );
+                if (!nested.ok) {
+                  return nested;
+                }
+                mappedCount += nested.mappedCount;
+                unmappedCount += nested.unmappedCount;
+                if (nested.text.length > 0) {
+                  if (lines.length > 0) {
+                    if (budget.remainingBytes < 1) {
+                      return { ok: false, reason: "budget_exceeded" };
+                    }
+                    budget.remainingBytes -= 1;
+                  }
+                  lines.push(nested.text);
+                }
+              }
+            }
+          }
+          continue;
+        }
       }
     }
 
@@ -1056,13 +1158,61 @@ function collectEntryRefs(
 interface OrderedPdfPage {
   readonly contentKeys: readonly string[];
   readonly fontMap: ReadonlyMap<string, PdfFontDecoder>;
+  readonly xObjectMap: ReadonlyMap<string, string>;
 }
 
-function resolveDirectResourcesFontMap(
+interface PdfResolvedResources {
+  readonly fonts: Map<string, PdfFontDecoder>;
+  readonly xObjects: Map<string, string>;
+}
+
+function parseXObjectMapFromDict(xObjectDictText: string): Map<string, string> {
+  const out = new Map<string, string>();
+  const inner =
+    xObjectDictText.startsWith("<<") && xObjectDictText.endsWith(">>")
+      ? xObjectDictText.slice(2, -2)
+      : xObjectDictText;
+
+  let i = 0;
+  while (i < inner.length) {
+    const ch = inner[i];
+    if (ch === "%") {
+      const nl = inner.indexOf("\n", i);
+      i = nl === -1 ? inner.length : nl + 1;
+      continue;
+    }
+    if (ch === "/") {
+      let nameEnd = i + 1;
+      while (
+        nameEnd < inner.length &&
+        /[^\s/<>()[\]{}%]/.test(inner[nameEnd] ?? "")
+      ) {
+        nameEnd += 1;
+      }
+      const xObjName = inner.slice(i + 1, nameEnd);
+      let cursor = nameEnd;
+      while (cursor < inner.length && /\s/.test(inner[cursor] ?? "")) {
+        cursor += 1;
+      }
+      const refMatch = /^(\d+)\s+(\d+)\s+R\b/.exec(inner.slice(cursor));
+      if (refMatch?.[1] !== undefined && refMatch[2] !== undefined) {
+        out.set(xObjName, `${refMatch[1]} ${refMatch[2]}`);
+        i = cursor + refMatch[0].length;
+        continue;
+      }
+      i = nameEnd;
+      continue;
+    }
+    i += 1;
+  }
+  return out;
+}
+
+function resolveDirectResources(
   ownerDict: string,
   objects: ReadonlyMap<string, PdfIndirectObject>,
   cmapCache: Map<string, PdfToUnicodeCMap | null>,
-): Map<string, PdfFontDecoder> {
+): PdfResolvedResources {
   const resEntry = findDictEntryValue(ownerDict, "Resources");
   let resDictText: string | null = null;
   if (resEntry?.kind === "dict") {
@@ -1070,8 +1220,11 @@ function resolveDirectResourcesFontMap(
   } else if (resEntry?.kind === "ref") {
     resDictText = objects.get(resEntry.key)?.dictText ?? null;
   }
-  if (resDictText === null) return new Map();
+  if (resDictText === null) {
+    return { fonts: new Map(), xObjects: new Map() };
+  }
 
+  let fonts = new Map<string, PdfFontDecoder>();
   const fontEntry = findDictEntryValue(resDictText, "Font");
   let fontDictText: string | null = null;
   if (fontEntry?.kind === "dict") {
@@ -1079,9 +1232,23 @@ function resolveDirectResourcesFontMap(
   } else if (fontEntry?.kind === "ref") {
     fontDictText = objects.get(fontEntry.key)?.dictText ?? null;
   }
-  if (fontDictText === null) return new Map();
+  if (fontDictText !== null) {
+    fonts = parseFontMapFromFontDict(fontDictText, objects, cmapCache);
+  }
 
-  return parseFontMapFromFontDict(fontDictText, objects, cmapCache);
+  let xObjects = new Map<string, string>();
+  const xObjEntry = findDictEntryValue(resDictText, "XObject");
+  let xObjDictText: string | null = null;
+  if (xObjEntry?.kind === "dict") {
+    xObjDictText = xObjEntry.text;
+  } else if (xObjEntry?.kind === "ref") {
+    xObjDictText = objects.get(xObjEntry.key)?.dictText ?? null;
+  }
+  if (xObjDictText !== null) {
+    xObjects = parseXObjectMapFromDict(xObjDictText);
+  }
+
+  return { fonts, xObjects };
 }
 
 function collectOrderedPdfPages(
@@ -1151,7 +1318,15 @@ function collectOrderedPdfPages(
     readonly key: string;
     readonly depth: number;
     readonly inheritedFonts: ReadonlyMap<string, PdfFontDecoder>;
-  }[] = [{ key: pagesRootKey, depth: 0, inheritedFonts: new Map() }];
+    readonly inheritedXObjects: ReadonlyMap<string, string>;
+  }[] = [
+    {
+      key: pagesRootKey,
+      depth: 0,
+      inheritedFonts: new Map(),
+      inheritedXObjects: new Map(),
+    },
+  ];
 
   while (stack.length > 0) {
     const frame = stack.pop();
@@ -1169,15 +1344,15 @@ function collectOrderedPdfPages(
     const node = objects.get(frame.key);
     if (node === undefined) continue;
 
-    const ownFonts = resolveDirectResourcesFontMap(
-      node.dictText,
-      objects,
-      cmapCache,
-    );
+    const ownRes = resolveDirectResources(node.dictText, objects, cmapCache);
     const mergedFonts =
-      ownFonts.size > 0
-        ? new Map([...frame.inheritedFonts, ...ownFonts])
+      ownRes.fonts.size > 0
+        ? new Map([...frame.inheritedFonts, ...ownRes.fonts])
         : frame.inheritedFonts;
+    const mergedXObjects =
+      ownRes.xObjects.size > 0
+        ? new Map([...frame.inheritedXObjects, ...ownRes.xObjects])
+        : frame.inheritedXObjects;
 
     const isPagesNode =
       /\/Type\s*\/Pages(?![a-zA-Z0-9_])/.test(node.dictText) ||
@@ -1193,6 +1368,7 @@ function collectOrderedPdfPages(
             key: kidKey,
             depth: frame.depth + 1,
             inheritedFonts: mergedFonts,
+            inheritedXObjects: mergedXObjects,
           });
         }
       }
@@ -1210,6 +1386,7 @@ function collectOrderedPdfPages(
       pages.push({
         contentKeys: collectEntryRefs(node.dictText, "Contents", objects),
         fontMap: mergedFonts,
+        xObjectMap: mergedXObjects,
       });
     }
   }
@@ -1433,18 +1610,35 @@ function extractPdfAttachment(
   const decodedBudget: PdfDecodedTextBudget = {
     remainingBytes: MAX_EMAIL_ATTACHMENT_DECOMPRESSED_BYTES,
   };
-  let totalEvaluatedStreamBytes = 0;
+  const streamBudget: PdfDecodedTextBudget = {
+    remainingBytes: MAX_EMAIL_ATTACHMENT_DECOMPRESSED_BYTES,
+  };
+  const formExpansionState: PdfFormExpansionState = {
+    objects,
+    cmapCache,
+    streamBudget,
+    invocationsRemaining: MAX_PDF_FORM_INVOCATIONS,
+  };
   let totalMappedChars = 0;
   let totalUnmappedGlyphs = 0;
 
   const appendExtractedSection = (
     streamStr: string,
     fontMap: ReadonlyMap<string, PdfFontDecoder>,
+    xObjectMap?: ReadonlyMap<string, string>,
   ): FailedAttachmentExtraction | null => {
     const extracted = extractTextFromPdfContentStream(
       streamStr,
       fontMap,
       decodedBudget,
+      xObjectMap !== undefined
+        ? {
+            state: formExpansionState,
+            xObjectMap,
+            activeForms: new Set(),
+            depth: 0,
+          }
+        : undefined,
     );
     if (!extracted.ok) {
       return {
@@ -1478,25 +1672,25 @@ function extractPdfAttachment(
         const obj = objects.get(contentKey);
         if (obj === undefined || obj.streamBytes === null) continue;
         if (/\/Subtype\s*\/Image(?![a-zA-Z0-9_])/.test(obj.dictText)) continue;
-        totalEvaluatedStreamBytes += obj.streamBytes.length;
-        if (
-          totalEvaluatedStreamBytes > MAX_EMAIL_ATTACHMENT_DECOMPRESSED_BYTES
-        ) {
+        if (obj.streamBytes.length > streamBudget.remainingBytes) {
           return {
             ok: false,
             code: "bomb_detected",
             message: "PDF decompressed content exceeds 20 MB limit",
           };
         }
+        streamBudget.remainingBytes -= obj.streamBytes.length;
         const streamStr = obj.streamBytes.toString("latin1");
         if (streamStr.includes("begincmap")) continue;
         pageStreamParts.push(streamStr);
       }
       if (pageStreamParts.length === 0) continue;
       const combined = pageStreamParts.join("\n");
-      if (!combined.includes("BT")) continue;
+      if (!combined.includes("BT") && !/\bDo(?![a-zA-Z0-9_])/.test(combined)) {
+        continue;
+      }
       const fontMap = page.fontMap.size > 0 ? page.fontMap : fallbackFontMap;
-      const err = appendExtractedSection(combined, fontMap);
+      const err = appendExtractedSection(combined, fontMap, page.xObjectMap);
       if (err !== null) return err;
     }
   } else {
