@@ -1136,4 +1136,115 @@ describe("B24 +alias parsing, RFC 5322 allowlist, and bounded attachment extract
       expect(shadowedRes.markdownBody).toContain("Restored scope body");
     }
   });
+
+  test("decodes PDF filter chains in declared order and rejects unsupported page stream filters without partial success", () => {
+    const headingStream = Buffer.from("BT /F1 12 Tf (Heading) Tj ET", "latin1");
+    const bodyPlain = Buffer.from(
+      "BT /F1 12 Tf (Main body via chained filters) Tj ET",
+      "latin1",
+    );
+    const bodyHexFlate = Buffer.from(
+      `${deflateSync(bodyPlain).toString("hex")}>`,
+      "ascii",
+    );
+    const chainedPdf = Buffer.concat([
+      Buffer.from(
+        `%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n3 0 obj\n<< /Type /Page /Contents [4 0 R 5 0 R] /Resources << /XObject << /Im1 6 0 R >> >> >>\nendobj\n4 0 obj\n<< /Length ${headingStream.length} >>\nstream\n`,
+        "latin1",
+      ),
+      headingStream,
+      Buffer.from(
+        `\nendstream\nendobj\n5 0 obj\n<< /Filter [/ASCIIHexDecode /FlateDecode] /Length ${bodyHexFlate.length} >>\nstream\n`,
+        "latin1",
+      ),
+      bodyHexFlate,
+      Buffer.from(
+        `\nendstream\nendobj\n6 0 obj\n<< /Type /XObject /Subtype /Image /Filter /DCTDecode /Length 4 >>\nstream\n\xff\xd8\xff\xd9\nendstream\nendobj\n%%EOF\n`,
+        "latin1",
+      ),
+    ]);
+
+    const chainedRes = extractEmailAttachment({
+      filename: "chained.pdf",
+      contentType: "application/pdf",
+      bytes: chainedPdf,
+    });
+    expect(chainedRes.ok).toBe(true);
+    if (chainedRes.ok) {
+      expect(chainedRes.markdownBody).toContain("Heading");
+      expect(chainedRes.markdownBody).toContain(
+        "Main body via chained filters",
+      );
+    }
+
+    const ascii85Encode = (input: Buffer): string => {
+      let out = "";
+      for (let i = 0; i < input.length; i += 4) {
+        const chunkLen = Math.min(4, input.length - i);
+        let value = 0;
+        for (let j = 0; j < 4; j += 1) {
+          value = value * 256 + (j < chunkLen ? (input[i + j] ?? 0) : 0);
+        }
+        if (chunkLen === 4 && value === 0) {
+          out += "z";
+          continue;
+        }
+        const digits: number[] = [];
+        for (let d = 0; d < 5; d += 1) {
+          digits.unshift(value % 85);
+          value = Math.floor(value / 85);
+        }
+        for (let d = 0; d < chunkLen + 1; d += 1) {
+          out += String.fromCharCode((digits[d] ?? 0) + 33);
+        }
+      }
+      return `${out}~>`;
+    };
+    const ascii85Stream = Buffer.from(
+      ascii85Encode(
+        deflateSync(
+          Buffer.from("BT /F1 12 Tf (ASCII85 Flate text) Tj ET", "latin1"),
+        ),
+      ),
+      "ascii",
+    );
+    const ascii85Pdf = Buffer.concat([
+      Buffer.from(
+        `%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n3 0 obj\n<< /Type /Page /Contents 4 0 R >>\nendobj\n4 0 obj\n<< /Filter [/ASCII85Decode /FlateDecode] /Length ${ascii85Stream.length} >>\nstream\n`,
+        "latin1",
+      ),
+      ascii85Stream,
+      Buffer.from("\nendstream\nendobj\n%%EOF\n", "latin1"),
+    ]);
+    const ascii85Res = extractEmailAttachment({
+      filename: "ascii85.pdf",
+      contentType: "application/pdf",
+      bytes: ascii85Pdf,
+    });
+    expect(ascii85Res.ok).toBe(true);
+    if (ascii85Res.ok) {
+      expect(ascii85Res.markdownBody).toBe("ASCII85 Flate text");
+    }
+
+    const partialUnsupportedPdf = Buffer.concat([
+      Buffer.from(
+        `%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n3 0 obj\n<< /Type /Page /Contents [4 0 R 5 0 R] >>\nendobj\n4 0 obj\n<< /Length ${headingStream.length} >>\nstream\n`,
+        "latin1",
+      ),
+      headingStream,
+      Buffer.from(
+        `\nendstream\nendobj\n5 0 obj\n<< /Filter /LZWDecode /Length 4 >>\nstream\n\x80\x00\x00\x81\nendstream\nendobj\n%%EOF\n`,
+        "latin1",
+      ),
+    ]);
+    const unsupportedRes = extractEmailAttachment({
+      filename: "unsupported-filter.pdf",
+      contentType: "application/pdf",
+      bytes: partialUnsupportedPdf,
+    });
+    expect(unsupportedRes.ok).toBe(false);
+    if (!unsupportedRes.ok) {
+      expect(unsupportedRes.code).toBe("unsupported_encoding");
+    }
+  });
 });

@@ -227,7 +227,12 @@ type ExtractPdfStreamResult =
       readonly mappedCount: number;
       readonly unmappedCount: number;
     }
-  | { readonly ok: false; readonly reason: "budget_exceeded" };
+  | { readonly ok: false; readonly reason: "budget_exceeded" }
+  | {
+      readonly ok: false;
+      readonly reason: "stream_error";
+      readonly error: FailedAttachmentExtraction;
+    };
 
 type PdfFontDecoder =
   | { readonly kind: "cmap"; readonly cmap: PdfToUnicodeCMap }
@@ -828,6 +833,7 @@ interface PdfIndirectObject {
   readonly key: string;
   readonly dictText: string;
   readonly streamBytes: Buffer | null;
+  readonly streamError: FailedAttachmentExtraction | null;
 }
 
 function decodePdfLiteralBytes(
@@ -1173,9 +1179,12 @@ function resolveFontDecoderFromDict(
 
   const toUnicodeRef = findDictEntryValue(fontDict, "ToUnicode");
   if (toUnicodeRef?.kind === "ref") {
+    const cmapObj = objects.get(toUnicodeRef.key);
+    if (cmapObj?.streamError !== null && cmapObj?.streamError !== undefined) {
+      return { kind: "unmapped_cid" };
+    }
     let cmap = caches.cmapCache.get(toUnicodeRef.key);
     if (cmap === undefined) {
-      const cmapObj = objects.get(toUnicodeRef.key);
       if (cmapObj?.streamBytes !== null && cmapObj?.streamBytes !== undefined) {
         const parsed = parseToUnicodeCMap(
           cmapObj.streamBytes.toString("latin1"),
@@ -1488,67 +1497,75 @@ function extractTextFromPdfContentStream(
             const formObj = formContext.state.objects.get(xObjKey);
             if (
               formObj !== undefined &&
-              formObj.streamBytes !== null &&
               /\/Subtype\s*\/Form(?![a-zA-Z0-9_])/.test(formObj.dictText)
             ) {
-              if (
-                formContext.depth >= MAX_PDF_FORM_DEPTH ||
-                formContext.state.invocationsRemaining <= 0 ||
-                formObj.streamBytes.length >
-                  formContext.state.streamBudget.remainingBytes
-              ) {
-                return { ok: false, reason: "budget_exceeded" };
+              if (formObj.streamError !== null) {
+                return {
+                  ok: false,
+                  reason: "stream_error",
+                  error: formObj.streamError,
+                };
               }
-              formContext.state.invocationsRemaining -= 1;
-              formContext.state.streamBudget.remainingBytes -=
-                formObj.streamBytes.length;
-
-              const formStreamStr = formObj.streamBytes.toString("latin1");
-              if (!formStreamStr.includes("begincmap")) {
-                if (!flushLine()) {
+              if (formObj.streamBytes !== null) {
+                if (
+                  formContext.depth >= MAX_PDF_FORM_DEPTH ||
+                  formContext.state.invocationsRemaining <= 0 ||
+                  formObj.streamBytes.length >
+                    formContext.state.streamBudget.remainingBytes
+                ) {
                   return { ok: false, reason: "budget_exceeded" };
                 }
-                const formRes = resolveDirectResources(
-                  formObj.dictText,
-                  formContext.state.objects,
-                  formContext.state.resourceCaches,
-                );
-                if (formRes === null) {
-                  return { ok: false, reason: "budget_exceeded" };
-                }
-                const childFonts = extendScopedMap(fontLayers, formRes.fonts);
-                const childXObjects = extendScopedMap(
-                  formContext.xObjectLayers,
-                  formRes.xObjects,
-                );
-                const nextActive = new Set(formContext.activeForms);
-                nextActive.add(xObjKey);
+                formContext.state.invocationsRemaining -= 1;
+                formContext.state.streamBudget.remainingBytes -=
+                  formObj.streamBytes.length;
 
-                const nested = extractTextFromPdfContentStream(
-                  formStreamStr,
-                  childFonts,
-                  budget,
-                  {
-                    state: formContext.state,
-                    xObjectLayers: childXObjects,
-                    activeForms: nextActive,
-                    depth: formContext.depth + 1,
-                  },
-                  activeFontDecoder,
-                );
-                if (!nested.ok) {
-                  return nested;
-                }
-                mappedCount += nested.mappedCount;
-                unmappedCount += nested.unmappedCount;
-                if (nested.text.length > 0) {
-                  if (lines.length > 0) {
-                    if (budget.remainingBytes < 1) {
-                      return { ok: false, reason: "budget_exceeded" };
-                    }
-                    budget.remainingBytes -= 1;
+                const formStreamStr = formObj.streamBytes.toString("latin1");
+                if (!formStreamStr.includes("begincmap")) {
+                  if (!flushLine()) {
+                    return { ok: false, reason: "budget_exceeded" };
                   }
-                  lines.push(nested.text);
+                  const formRes = resolveDirectResources(
+                    formObj.dictText,
+                    formContext.state.objects,
+                    formContext.state.resourceCaches,
+                  );
+                  if (formRes === null) {
+                    return { ok: false, reason: "budget_exceeded" };
+                  }
+                  const childFonts = extendScopedMap(fontLayers, formRes.fonts);
+                  const childXObjects = extendScopedMap(
+                    formContext.xObjectLayers,
+                    formRes.xObjects,
+                  );
+                  const nextActive = new Set(formContext.activeForms);
+                  nextActive.add(xObjKey);
+
+                  const nested = extractTextFromPdfContentStream(
+                    formStreamStr,
+                    childFonts,
+                    budget,
+                    {
+                      state: formContext.state,
+                      xObjectLayers: childXObjects,
+                      activeForms: nextActive,
+                      depth: formContext.depth + 1,
+                    },
+                    activeFontDecoder,
+                  );
+                  if (!nested.ok) {
+                    return nested;
+                  }
+                  mappedCount += nested.mappedCount;
+                  unmappedCount += nested.unmappedCount;
+                  if (nested.text.length > 0) {
+                    if (lines.length > 0) {
+                      if (budget.remainingBytes < 1) {
+                        return { ok: false, reason: "budget_exceeded" };
+                      }
+                      budget.remainingBytes -= 1;
+                    }
+                    lines.push(nested.text);
+                  }
                 }
               }
             }
@@ -1756,12 +1773,400 @@ function extractTextFromPdfContentStream(
   return { ok: true, text: lines.join("\n"), mappedCount, unmappedCount };
 }
 
+const MAX_PDF_STREAM_FILTERS = 8;
+
+function isPdfWhitespaceByte(code: number): boolean {
+  return (
+    code === 0x00 ||
+    code === 0x09 ||
+    code === 0x0a ||
+    code === 0x0c ||
+    code === 0x0d ||
+    code === 0x20
+  );
+}
+
+function parseHexDigit(code: number): number {
+  if (code >= 0x30 && code <= 0x39) return code - 0x30;
+  if (code >= 0x41 && code <= 0x46) return code - 0x41 + 10;
+  if (code >= 0x61 && code <= 0x66) return code - 0x61 + 10;
+  return -1;
+}
+
+function decodePdfAsciiHex(
+  input: Buffer,
+  maxOutputBytes: number,
+): { readonly ok: true; readonly bytes: Buffer } | FailedAttachmentExtraction {
+  const out: number[] = [];
+  let highNibble = -1;
+  for (let i = 0; i < input.length; i += 1) {
+    const code = input[i];
+    if (code === undefined) break;
+    if (isPdfWhitespaceByte(code)) continue;
+    if (code === 0x3e) break;
+    const digit = parseHexDigit(code);
+    if (digit === -1) {
+      return {
+        ok: false,
+        code: "corrupt",
+        message: "Malformed ASCIIHexDecode PDF stream",
+      };
+    }
+    if (highNibble === -1) {
+      highNibble = digit;
+    } else {
+      if (out.length >= maxOutputBytes) {
+        return {
+          ok: false,
+          code: "bomb_detected",
+          message: "PDF decompressed content exceeds 20 MB limit",
+        };
+      }
+      out.push((highNibble << 4) | digit);
+      highNibble = -1;
+    }
+  }
+  if (highNibble !== -1) {
+    if (out.length >= maxOutputBytes) {
+      return {
+        ok: false,
+        code: "bomb_detected",
+        message: "PDF decompressed content exceeds 20 MB limit",
+      };
+    }
+    out.push(highNibble << 4);
+  }
+  return { ok: true, bytes: Buffer.from(out) };
+}
+
+function decodePdfAscii85(
+  input: Buffer,
+  maxOutputBytes: number,
+): { readonly ok: true; readonly bytes: Buffer } | FailedAttachmentExtraction {
+  const out: number[] = [];
+  const tuple: number[] = [];
+  let i = 0;
+  while (i < input.length) {
+    const code = input[i];
+    if (code === undefined) break;
+    if (isPdfWhitespaceByte(code)) {
+      i += 1;
+      continue;
+    }
+    if (code === 0x7e) {
+      let nextIdx = i + 1;
+      while (
+        nextIdx < input.length &&
+        isPdfWhitespaceByte(input[nextIdx] ?? 0)
+      ) {
+        nextIdx += 1;
+      }
+      if (input[nextIdx] !== 0x3e) {
+        return {
+          ok: false,
+          code: "corrupt",
+          message: "Malformed ASCII85Decode EOD marker",
+        };
+      }
+      break;
+    }
+    if (code === 0x7a) {
+      if (tuple.length !== 0) {
+        return {
+          ok: false,
+          code: "corrupt",
+          message: "Malformed ASCII85Decode zero-tuple placement",
+        };
+      }
+      if (out.length + 4 > maxOutputBytes) {
+        return {
+          ok: false,
+          code: "bomb_detected",
+          message: "PDF decompressed content exceeds 20 MB limit",
+        };
+      }
+      out.push(0, 0, 0, 0);
+      i += 1;
+      continue;
+    }
+    if (code < 0x21 || code > 0x75) {
+      return {
+        ok: false,
+        code: "corrupt",
+        message: "Malformed ASCII85Decode character",
+      };
+    }
+    tuple.push(code - 0x21);
+    if (tuple.length === 5) {
+      let val = 0;
+      for (const d of tuple) {
+        val = val * 85 + d;
+      }
+      if (val > 0xffffffff) {
+        return {
+          ok: false,
+          code: "corrupt",
+          message: "ASCII85Decode tuple overflow",
+        };
+      }
+      if (out.length + 4 > maxOutputBytes) {
+        return {
+          ok: false,
+          code: "bomb_detected",
+          message: "PDF decompressed content exceeds 20 MB limit",
+        };
+      }
+      out.push(
+        (val >>> 24) & 0xff,
+        (val >>> 16) & 0xff,
+        (val >>> 8) & 0xff,
+        val & 0xff,
+      );
+      tuple.length = 0;
+    }
+    i += 1;
+  }
+
+  if (tuple.length === 1) {
+    return {
+      ok: false,
+      code: "corrupt",
+      message: "Truncated ASCII85Decode final tuple",
+    };
+  }
+  if (tuple.length > 1) {
+    const emitCount = tuple.length - 1;
+    while (tuple.length < 5) {
+      tuple.push(84);
+    }
+    let val = 0;
+    for (const d of tuple) {
+      val = val * 85 + d;
+    }
+    if (val > 0xffffffff) {
+      return {
+        ok: false,
+        code: "corrupt",
+        message: "ASCII85Decode final tuple overflow",
+      };
+    }
+    if (out.length + emitCount > maxOutputBytes) {
+      return {
+        ok: false,
+        code: "bomb_detected",
+        message: "PDF decompressed content exceeds 20 MB limit",
+      };
+    }
+    const bytes4 = [
+      (val >>> 24) & 0xff,
+      (val >>> 16) & 0xff,
+      (val >>> 8) & 0xff,
+      val & 0xff,
+    ];
+    for (let k = 0; k < emitCount; k += 1) {
+      out.push(bytes4[k] ?? 0);
+    }
+  }
+  return { ok: true, bytes: Buffer.from(out) };
+}
+
+function decodePdfFlate(
+  input: Buffer,
+  maxOutputBytes: number,
+): { readonly ok: true; readonly bytes: Buffer } | FailedAttachmentExtraction {
+  try {
+    return {
+      ok: true,
+      bytes: inflateSync(input, { maxOutputLength: maxOutputBytes }),
+    };
+  } catch (err) {
+    if (isZlibRangeError(err)) {
+      return {
+        ok: false,
+        code: "bomb_detected",
+        message: "PDF decompressed content exceeds 20 MB limit",
+      };
+    }
+    try {
+      return {
+        ok: true,
+        bytes: inflateRawSync(input, { maxOutputLength: maxOutputBytes }),
+      };
+    } catch (rawErr) {
+      if (isZlibRangeError(rawErr)) {
+        return {
+          ok: false,
+          code: "bomb_detected",
+          message: "PDF decompressed content exceeds 20 MB limit",
+        };
+      }
+      return {
+        ok: false,
+        code: "corrupt",
+        message: "Corrupt FlateDecode PDF stream",
+      };
+    }
+  }
+}
+
+function parsePdfTopLevelFilterEntry(
+  dictText: string,
+):
+  | { readonly ok: true; readonly filters: readonly string[] }
+  | FailedAttachmentExtraction {
+  const inner =
+    dictText.startsWith("<<") && dictText.endsWith(">>")
+      ? dictText.slice(2, -2)
+      : dictText;
+  let dictDepth = 0;
+  let i = 0;
+
+  while (i < inner.length) {
+    const ch = inner[i];
+    if (ch === "%") {
+      const nl = inner.indexOf("\n", i);
+      i = nl === -1 ? inner.length : nl + 1;
+      continue;
+    }
+    if (ch === "(") {
+      i = decodePdfLiteralBytes(inner, i).nextIndex;
+      continue;
+    }
+    if (ch === "<" && inner[i + 1] === "<") {
+      dictDepth += 1;
+      i += 2;
+      continue;
+    }
+    if (ch === ">" && inner[i + 1] === ">") {
+      dictDepth = Math.max(0, dictDepth - 1);
+      i += 2;
+      continue;
+    }
+    if (
+      dictDepth === 0 &&
+      ch === "/" &&
+      inner.startsWith("/Filter", i) &&
+      !/[a-zA-Z0-9_.-]/.test(inner[i + 7] ?? "")
+    ) {
+      let cursor = i + 7;
+      while (cursor < inner.length) {
+        const c = inner[cursor];
+        if (c === "%") {
+          const nl = inner.indexOf("\n", cursor);
+          cursor = nl === -1 ? inner.length : nl + 1;
+          continue;
+        }
+        if (c !== undefined && /\s/.test(c)) {
+          cursor += 1;
+          continue;
+        }
+        break;
+      }
+
+      if (inner[cursor] === "/") {
+        let nameEnd = cursor + 1;
+        while (
+          nameEnd < inner.length &&
+          /[^\s/<>()[\]{}%]/.test(inner[nameEnd] ?? "")
+        ) {
+          nameEnd += 1;
+        }
+        const name = inner.slice(cursor + 1, nameEnd);
+        if (name.length === 0) {
+          return {
+            ok: false,
+            code: "unsupported_encoding",
+            message: "Malformed PDF /Filter name",
+          };
+        }
+        return { ok: true, filters: [name] };
+      }
+
+      if (inner[cursor] === "[") {
+        const filters: string[] = [];
+        let arrCursor = cursor + 1;
+        while (arrCursor < inner.length) {
+          const c = inner[arrCursor];
+          if (c === "%") {
+            const nl = inner.indexOf("\n", arrCursor);
+            arrCursor = nl === -1 ? inner.length : nl + 1;
+            continue;
+          }
+          if (c !== undefined && /\s/.test(c)) {
+            arrCursor += 1;
+            continue;
+          }
+          if (c === "]") {
+            return { ok: true, filters };
+          }
+          if (c === "/") {
+            let nameEnd = arrCursor + 1;
+            while (
+              nameEnd < inner.length &&
+              /[^\s/<>()[\]{}%]/.test(inner[nameEnd] ?? "")
+            ) {
+              nameEnd += 1;
+            }
+            const name = inner.slice(arrCursor + 1, nameEnd);
+            if (name.length === 0) {
+              return {
+                ok: false,
+                code: "unsupported_encoding",
+                message: "Malformed PDF /Filter array entry",
+              };
+            }
+            filters.push(name);
+            if (filters.length > MAX_PDF_STREAM_FILTERS) {
+              return {
+                ok: false,
+                code: "bomb_detected",
+                message: "PDF stream filter chain exceeds safe length",
+              };
+            }
+            arrCursor = nameEnd;
+            continue;
+          }
+          return {
+            ok: false,
+            code: "unsupported_encoding",
+            message: "Unsupported PDF /Filter array token",
+          };
+        }
+        return {
+          ok: false,
+          code: "corrupt",
+          message: "Unterminated PDF /Filter array",
+        };
+      }
+
+      return {
+        ok: false,
+        code: "unsupported_encoding",
+        message: "Unsupported PDF /Filter value",
+      };
+    }
+    i += 1;
+  }
+
+  return { ok: true, filters: [] };
+}
+
+function hasUnsupportedDecodePredictor(dictText: string): boolean {
+  const predictorMatch = /\/Predictor\s+(\d+)/.exec(dictText);
+  if (predictorMatch?.[1] === undefined) return false;
+  return Number.parseInt(predictorMatch[1], 10) > 1;
+}
+
 function decompressPdfStream(
   rawStream: Buffer,
   dictText: string,
   remainingBudget: number,
 ):
-  | { readonly ok: true; readonly bytes: Buffer | null }
+  | {
+      readonly ok: true;
+      readonly bytes: Buffer | null;
+      readonly error: FailedAttachmentExtraction | null;
+    }
   | FailedAttachmentExtraction {
   if (remainingBudget <= 0) {
     return {
@@ -1770,41 +2175,16 @@ function decompressPdfStream(
       message: "PDF decompressed content exceeds 20 MB limit",
     };
   }
-  const isFlate = /\/FlateDecode\b/.test(dictText);
-  if (isFlate) {
-    try {
-      return {
-        ok: true,
-        bytes: inflateSync(rawStream, { maxOutputLength: remainingBudget }),
-      };
-    } catch (err) {
-      if (isZlibRangeError(err)) {
-        return {
-          ok: false,
-          code: "bomb_detected",
-          message: "PDF decompressed content exceeds 20 MB limit",
-        };
-      }
-      try {
-        return {
-          ok: true,
-          bytes: inflateRawSync(rawStream, {
-            maxOutputLength: remainingBudget,
-          }),
-        };
-      } catch (rawErr) {
-        if (isZlibRangeError(rawErr)) {
-          return {
-            ok: false,
-            code: "bomb_detected",
-            message: "PDF decompressed content exceeds 20 MB limit",
-          };
-        }
-        return { ok: true, bytes: null };
-      }
+
+  const parsedFilters = parsePdfTopLevelFilterEntry(dictText);
+  if (!parsedFilters.ok) {
+    if (parsedFilters.code === "bomb_detected") {
+      return parsedFilters;
     }
+    return { ok: true, bytes: null, error: parsedFilters };
   }
-  if (!/\/Filter\b/.test(dictText)) {
+
+  if (parsedFilters.filters.length === 0) {
     if (rawStream.length > remainingBudget) {
       return {
         ok: false,
@@ -1812,9 +2192,64 @@ function decompressPdfStream(
         message: "PDF content exceeds 20 MB limit",
       };
     }
-    return { ok: true, bytes: Buffer.from(rawStream) };
+    return { ok: true, bytes: Buffer.from(rawStream), error: null };
   }
-  return { ok: true, bytes: null };
+
+  let current = rawStream;
+  for (const filter of parsedFilters.filters) {
+    if (filter === "FlateDecode" || filter === "Fl") {
+      if (hasUnsupportedDecodePredictor(dictText)) {
+        return {
+          ok: true,
+          bytes: null,
+          error: {
+            ok: false,
+            code: "unsupported_encoding",
+            message: "Unsupported PDF FlateDecode predictor",
+          },
+        };
+      }
+      const flateRes = decodePdfFlate(current, remainingBudget);
+      if (!flateRes.ok) {
+        if (flateRes.code === "bomb_detected") return flateRes;
+        return { ok: true, bytes: null, error: flateRes };
+      }
+      current = flateRes.bytes;
+      continue;
+    }
+
+    if (filter === "ASCIIHexDecode" || filter === "AHx") {
+      const hexRes = decodePdfAsciiHex(current, remainingBudget);
+      if (!hexRes.ok) {
+        if (hexRes.code === "bomb_detected") return hexRes;
+        return { ok: true, bytes: null, error: hexRes };
+      }
+      current = hexRes.bytes;
+      continue;
+    }
+
+    if (filter === "ASCII85Decode" || filter === "A85") {
+      const a85Res = decodePdfAscii85(current, remainingBudget);
+      if (!a85Res.ok) {
+        if (a85Res.code === "bomb_detected") return a85Res;
+        return { ok: true, bytes: null, error: a85Res };
+      }
+      current = a85Res.bytes;
+      continue;
+    }
+
+    return {
+      ok: true,
+      bytes: null,
+      error: {
+        ok: false,
+        code: "unsupported_encoding",
+        message: `Unsupported PDF stream filter /${filter}`,
+      },
+    };
+  }
+
+  return { ok: true, bytes: current, error: null };
 }
 
 function extractRefsFromArrayBody(arrBody: string): string[] {
@@ -2203,6 +2638,7 @@ function extractPdfAttachment(
 
     let dictText = "";
     let streamBytes: Buffer | null = null;
+    let streamError: FailedAttachmentExtraction | null = null;
     let nextCursor = endObjPos === -1 ? latin.length : endObjPos + 6;
 
     if (streamMarkerMatch !== null) {
@@ -2256,6 +2692,7 @@ function extractPdfAttachment(
           return decompressed;
         }
         streamBytes = decompressed.bytes;
+        streamError = decompressed.error;
         if (streamBytes !== null) {
           totalDecompressed += streamBytes.length;
           if (totalDecompressed > MAX_EMAIL_ATTACHMENT_DECOMPRESSED_BYTES) {
@@ -2282,6 +2719,7 @@ function extractPdfAttachment(
       key: objKey,
       dictText,
       streamBytes,
+      streamError,
     };
     objects.set(objKey, record);
     orderedObjects.push(record);
@@ -2346,6 +2784,9 @@ function extractPdfAttachment(
         : undefined,
     );
     if (!extracted.ok) {
+      if (extracted.reason === "stream_error") {
+        return extracted.error;
+      }
       return {
         ok: false,
         code: "bomb_detected",
@@ -2375,8 +2816,12 @@ function extractPdfAttachment(
       const pageStreamParts: string[] = [];
       for (const contentKey of page.contentKeys) {
         const obj = objects.get(contentKey);
-        if (obj === undefined || obj.streamBytes === null) continue;
+        if (obj === undefined) continue;
         if (/\/Subtype\s*\/Image(?![a-zA-Z0-9_])/.test(obj.dictText)) continue;
+        if (obj.streamError !== null) {
+          return obj.streamError;
+        }
+        if (obj.streamBytes === null) continue;
         if (obj.streamBytes.length > streamBudget.remainingBytes) {
           return {
             ok: false,
@@ -2462,8 +2907,19 @@ function extractPdfAttachment(
     }
 
     for (const obj of orderedObjects) {
+      if (
+        /\/Subtype\s*\/Image(?![a-zA-Z0-9_])/.test(obj.dictText) ||
+        /\/Type\s*\/(?:XRef|ObjStm|Metadata)(?![a-zA-Z0-9_])/.test(
+          obj.dictText,
+        ) ||
+        /\/Length[123](?![a-zA-Z0-9_])/.test(obj.dictText)
+      ) {
+        continue;
+      }
+      if (obj.streamError !== null) {
+        return obj.streamError;
+      }
       if (obj.streamBytes === null) continue;
-      if (/\/Subtype\s*\/Image(?![a-zA-Z0-9_])/.test(obj.dictText)) continue;
       const streamStr = obj.streamBytes.toString("latin1");
       if (streamStr.includes("begincmap") || !streamStr.includes("BT"))
         continue;
