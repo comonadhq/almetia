@@ -124,4 +124,32 @@ describe("B26 YouTube transcript parser [criterion:B26-TRANSCRIPT-1]", () => {
       expect(oversized.code).toBe("transcript_too_large");
     }
   });
+
+  test("sanitizes repeated unclosed script tags in linear time without quadratic regex backtracking", () => {
+    const hostilePayload = `${"<script>".repeat(16_000)} Safe caption text.`;
+    const startedAt = performance.now();
+    const parsed = parseTranscript({
+      content: hostilePayload,
+      format: "txt",
+    });
+    const elapsedMs = performance.now() - startedAt;
+
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(elapsedMs).toBeLessThan(200);
+    expect(parsed.value.cues[0]?.text).toBe("Safe caption text.");
+    expect(parsed.value.sanitizedHtml).not.toContain("<script");
+
+    const nestedAndEncoded = parseTranscript({
+      content:
+        "Intro <script>alert(1)</script> &lt;script&gt;alert(2)&lt;/script&gt; <foo<script>alert(3)</script> End.",
+      format: "txt",
+    });
+    expect(nestedAndEncoded.ok).toBe(true);
+    if (!nestedAndEncoded.ok) return;
+    expect(nestedAndEncoded.value.cues[0]?.text).not.toContain("alert(");
+    expect(nestedAndEncoded.value.cues[0]?.text).toContain("Intro");
+    expect(nestedAndEncoded.value.cues[0]?.text).toContain("End.");
+    expect(nestedAndEncoded.value.sanitizedHtml).not.toContain("<script");
+  });
 });

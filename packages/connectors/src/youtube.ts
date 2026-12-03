@@ -95,34 +95,148 @@ function decodeSafeEntities(text: string): string {
     .replace(/&amp;/gi, "&");
 }
 
+const DANGEROUS_BLOCK_TAGS = new Set([
+  "script",
+  "style",
+  "iframe",
+  "object",
+  "svg",
+]);
+
+function isAsciiLetter(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function isTagNameChar(code: number): boolean {
+  return (
+    isAsciiLetter(code) ||
+    (code >= 48 && code <= 57) ||
+    code === 45 ||
+    code === 58
+  );
+}
+
+function isWhitespaceCode(code: number): boolean {
+  return code === 32 || code === 9 || code === 10 || code === 13 || code === 12;
+}
+
+function findClosingTagEnd(
+  lower: string,
+  tagName: string,
+  fromIndex: number,
+): number {
+  const needle = `</${tagName}`;
+  let pos = fromIndex;
+  while (pos < lower.length) {
+    const found = lower.indexOf(needle, pos);
+    if (found === -1) return -1;
+    let after = found + needle.length;
+    while (after < lower.length && isWhitespaceCode(lower.charCodeAt(after))) {
+      after += 1;
+    }
+    if (after < lower.length && lower.charCodeAt(after) === 62) {
+      return after + 1;
+    }
+    pos = found + needle.length;
+  }
+  return -1;
+}
+
+function stripHtmlTagsAndBlocksPass(text: string): string {
+  const len = text.length;
+  const lower = text.toLowerCase();
+  const missingCloseTags = new Set<string>();
+  const out: string[] = [];
+  let i = 0;
+
+  while (i < len) {
+    const nextLt = text.indexOf("<", i);
+    if (nextLt === -1) {
+      out.push(text.slice(i));
+      break;
+    }
+    if (nextLt > i) {
+      out.push(text.slice(i, nextLt));
+    }
+
+    let cursor = nextLt + 1;
+    let isClosing = false;
+    if (cursor < len && text.charCodeAt(cursor) === 47) {
+      isClosing = true;
+      cursor += 1;
+    }
+
+    if (cursor >= len || !isAsciiLetter(text.charCodeAt(cursor))) {
+      out.push("<");
+      i = nextLt + 1;
+      continue;
+    }
+
+    const nameStart = cursor;
+    while (cursor < len && isTagNameChar(text.charCodeAt(cursor))) {
+      cursor += 1;
+    }
+    const tagName = lower.slice(nameStart, cursor);
+
+    let gt = -1;
+    let nestedLt = -1;
+    for (let j = cursor; j < len; j++) {
+      const code = text.charCodeAt(j);
+      if (code === 62) {
+        gt = j;
+        break;
+      }
+      if (code === 60) {
+        nestedLt = j;
+        break;
+      }
+    }
+
+    if (gt === -1) {
+      if (nestedLt !== -1) {
+        out.push(text.slice(nextLt, nestedLt));
+        i = nestedLt;
+        continue;
+      }
+      out.push(text.slice(nextLt));
+      break;
+    }
+
+    if (!isClosing && DANGEROUS_BLOCK_TAGS.has(tagName)) {
+      if (!missingCloseTags.has(tagName)) {
+        const closeEnd = findClosingTagEnd(lower, tagName, gt + 1);
+        if (closeEnd !== -1) {
+          out.push(" ");
+          i = closeEnd;
+          continue;
+        }
+        missingCloseTags.add(tagName);
+      }
+    }
+
+    out.push(" ");
+    i = gt + 1;
+  }
+
+  return out.join("");
+}
+
+function stripHtmlBounded(text: string): string {
+  let cleaned = text;
+  for (let pass = 0; pass < 3; pass++) {
+    const next = stripHtmlTagsAndBlocksPass(cleaned);
+    if (next === cleaned) break;
+    cleaned = next;
+  }
+  return cleaned;
+}
+
 function stripRawHtmlAndDangerousBlocks(raw: string): string {
-  let cleaned = raw
+  const preCleaned = raw
     .replace(/\{\\an\d\}/gi, " ")
     .replace(/<\d{1,2}:\d{2}(?::\d{2})?\.\d{3}>/g, " ");
-  for (let pass = 0; pass < 5; pass++) {
-    const next = cleaned
-      .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, " ")
-      .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, " ")
-      .replace(/<iframe\b[^>]*>[\s\S]*?<\/iframe>/gi, " ")
-      .replace(/<object\b[^>]*>[\s\S]*?<\/object>/gi, " ")
-      .replace(/<svg\b[^>]*>[\s\S]*?<\/svg>/gi, " ")
-      .replace(/<\/?[a-zA-Z][^>]*>/g, " ");
-    if (next === cleaned) break;
-    cleaned = next;
-  }
-  cleaned = decodeSafeEntities(cleaned);
-  for (let pass = 0; pass < 5; pass++) {
-    const next = cleaned
-      .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, " ")
-      .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, " ")
-      .replace(/<iframe\b[^>]*>[\s\S]*?<\/iframe>/gi, " ")
-      .replace(/<object\b[^>]*>[\s\S]*?<\/object>/gi, " ")
-      .replace(/<svg\b[^>]*>[\s\S]*?<\/svg>/gi, " ")
-      .replace(/<\/?[a-zA-Z][^>]*>/g, " ");
-    if (next === cleaned) break;
-    cleaned = next;
-  }
-  return cleaned
+  const decoded = decodeSafeEntities(stripHtmlBounded(preCleaned));
+  return stripHtmlBounded(decoded)
     .replace(/\b(?:javascript|vbscript|data):/gi, "")
     .replace(/[ \t]+/g, " ")
     .trim();
