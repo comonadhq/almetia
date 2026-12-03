@@ -764,12 +764,16 @@ function extractTextFromPdfContentStream(
   formContext?: PdfFormExpansionContext,
 ): ExtractPdfStreamResult {
   const lines: string[] = [];
+  const graphicsFontStack: (string | null)[] = [];
   let inText = false;
   let currentLine = "";
   let activeFontName: string | null = null;
   let mappedCount = 0;
   let unmappedCount = 0;
   let i = 0;
+
+  const isPdfOpBoundary = (c: string | undefined): boolean =>
+    c === undefined || /[\s()<>[\]{}/%]/.test(c);
 
   const flushLine = (): boolean => {
     const trimmed = currentLine.replace(/[ \t]+/g, " ").trim();
@@ -908,10 +912,32 @@ function extractTextFromPdfContentStream(
 
     if (!inText) {
       if (
+        ch === "q" &&
+        isPdfOpBoundary(streamText[i - 1]) &&
+        isPdfOpBoundary(streamText[i + 1])
+      ) {
+        if (graphicsFontStack.length < 1_024) {
+          graphicsFontStack.push(activeFontName);
+        }
+        i += 1;
+        continue;
+      }
+      if (
+        ch === "Q" &&
+        isPdfOpBoundary(streamText[i - 1]) &&
+        isPdfOpBoundary(streamText[i + 1])
+      ) {
+        if (graphicsFontStack.length > 0) {
+          activeFontName = graphicsFontStack.pop() ?? null;
+        }
+        i += 1;
+        continue;
+      }
+      if (
         ch === "B" &&
         streamText[i + 1] === "T" &&
-        (i === 0 || /\s/.test(streamText[i - 1] ?? "")) &&
-        (i + 2 >= streamText.length || /\s/.test(streamText[i + 2] ?? ""))
+        isPdfOpBoundary(streamText[i - 1]) &&
+        isPdfOpBoundary(streamText[i + 2])
       ) {
         inText = true;
         i += 2;

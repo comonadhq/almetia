@@ -607,4 +607,60 @@ describe("B24 +alias parsing, RFC 5322 allowlist, and bounded attachment extract
       );
     }
   });
+
+  test("restores the active PDF font across q and Q graphics-state scopes", () => {
+    const cmap1 = [
+      "begincmap",
+      "1 begincodespacerange",
+      "<0000> <FFFF>",
+      "endcodespacerange",
+      "1 beginbfchar",
+      "<0001> <004F006E0065>",
+      "endbfchar",
+      "endcmap",
+    ].join("\n");
+    const cmap2 = [
+      "begincmap",
+      "1 begincodespacerange",
+      "<0000> <FFFF>",
+      "endcodespacerange",
+      "1 beginbfchar",
+      "<0001> <00540077006F>",
+      "endbfchar",
+      "endcmap",
+    ].join("\n");
+    const contentStream = [
+      "BT /F1 12 Tf <0001> Tj ET",
+      "q",
+      "BT /F2 12 Tf <0001> Tj ET",
+      "Q",
+      "BT <0001> Tj ET",
+    ].join("\n");
+    const pdfBytes = Buffer.from(
+      [
+        "%PDF-1.4",
+        "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj",
+        "2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj",
+        "3 0 obj << /Type /Page /Parent 2 0 R /Resources << /Font << /F1 5 0 R /F2 7 0 R >> >> /Contents 4 0 R >> endobj",
+        `4 0 obj << /Length ${String(contentStream.length)} >> stream\n${contentStream}\nendstream endobj`,
+        "5 0 obj << /Type /Font /Subtype /Type0 /Encoding /Identity-H /ToUnicode 6 0 R >> endobj",
+        `6 0 obj << /Length ${String(cmap1.length)} >> stream\n${cmap1}\nendstream endobj`,
+        "7 0 obj << /Type /Font /Subtype /Type0 /Encoding /Identity-H /ToUnicode 8 0 R >> endobj",
+        `8 0 obj << /Length ${String(cmap2.length)} >> stream\n${cmap2}\nendstream endobj`,
+        "trailer << /Root 1 0 R >>",
+        "%%EOF",
+      ].join("\n"),
+      "latin1",
+    );
+
+    const res = extractEmailAttachment({
+      filename: "graphics-state-font.pdf",
+      contentType: "application/pdf",
+      bytes: pdfBytes,
+    });
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.markdownBody).toBe("One\nTwo\nOne");
+    }
+  });
 });
