@@ -890,4 +890,61 @@ describe("B24 +alias parsing, RFC 5322 allowlist, and bounded attachment extract
       expect(res.code).toBe("bomb_detected");
     }
   });
+
+  test("honors simple-font WinAnsi encodings, /Differences overrides, and rejects unknown custom glyph names", () => {
+    const diffStream =
+      "BT /F1 12 Tf (ABC) Tj T* /F2 12 Tf (\\223Hello\\224 \\227 \\2005) Tj ET";
+    const diffPdf = Buffer.from(
+      [
+        "%PDF-1.4",
+        "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj",
+        "2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj",
+        "3 0 obj << /Type /Page /Parent 2 0 R /Resources << /Font << /F1 5 0 R /F2 7 0 R >> >> /Contents 4 0 R >> endobj",
+        `4 0 obj << /Length ${String(diffStream.length)} >> stream\n${diffStream}\nendstream endobj`,
+        "5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding 6 0 R >> endobj",
+        "6 0 obj << /Type /Encoding /BaseEncoding /WinAnsiEncoding /Differences [65 /X /Y /Z] >> endobj",
+        "7 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >> endobj",
+        "trailer << /Root 1 0 R >>",
+        "%%EOF",
+      ].join("\n"),
+      "latin1",
+    );
+
+    const diffRes = extractEmailAttachment({
+      filename: "winansi-diff.pdf",
+      contentType: "application/pdf",
+      bytes: diffPdf,
+    });
+    expect(diffRes.ok).toBe(true);
+    if (diffRes.ok) {
+      expect(diffRes.markdownBody).toBe(
+        "XYZ\n\u201CHello\u201D \u2014 \u20AC5",
+      );
+    }
+
+    const customStream = "BT /F1 12 Tf (ABC) Tj ET";
+    const customPdf = Buffer.from(
+      [
+        "%PDF-1.4",
+        "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj",
+        "2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj",
+        "3 0 obj << /Type /Page /Parent 2 0 R /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >> endobj",
+        `4 0 obj << /Length ${String(customStream.length)} >> stream\n${customStream}\nendstream endobj`,
+        "5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding << /Type /Encoding /BaseEncoding /WinAnsiEncoding /Differences [65 /g100 /g101 /g102] >> >> endobj",
+        "trailer << /Root 1 0 R >>",
+        "%%EOF",
+      ].join("\n"),
+      "latin1",
+    );
+
+    const customRes = extractEmailAttachment({
+      filename: "custom-glyphs.pdf",
+      contentType: "application/pdf",
+      bytes: customPdf,
+    });
+    expect(customRes.ok).toBe(false);
+    if (!customRes.ok) {
+      expect(customRes.code).toBe("unsupported_encoding");
+    }
+  });
 });

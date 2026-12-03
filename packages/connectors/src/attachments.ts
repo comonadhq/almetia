@@ -231,8 +231,598 @@ type ExtractPdfStreamResult =
 
 type PdfFontDecoder =
   | { readonly kind: "cmap"; readonly cmap: PdfToUnicodeCMap }
+  | {
+      readonly kind: "simple_table";
+      readonly table: readonly (string | null)[];
+    }
   | { readonly kind: "unmapped_cid" }
   | { readonly kind: "standard" };
+
+function buildSimpleEncodingTable(
+  overrides: Readonly<Record<number, string | null>>,
+  latin1High: boolean,
+): readonly (string | null)[] {
+  const table: (string | null)[] = Array.from({ length: 256 }, () => null);
+  table[0x09] = "\t";
+  table[0x0a] = "\n";
+  table[0x0d] = "\r";
+  for (let code = 0x20; code <= 0x7e; code += 1) {
+    table[code] = String.fromCharCode(code);
+  }
+  if (latin1High) {
+    for (let code = 0xa0; code <= 0xff; code += 1) {
+      table[code] = String.fromCharCode(code);
+    }
+  }
+  for (const [rawCode, ch] of Object.entries(overrides)) {
+    const idx = Number.parseInt(rawCode, 10);
+    if (idx >= 0 && idx <= 255) {
+      table[idx] = ch;
+    }
+  }
+  return table;
+}
+
+const WIN_ANSI_TABLE = buildSimpleEncodingTable(
+  {
+    0x80: "\u20AC",
+    0x82: "\u201A",
+    0x83: "\u0192",
+    0x84: "\u201E",
+    0x85: "\u2026",
+    0x86: "\u2020",
+    0x87: "\u2021",
+    0x88: "\u02C6",
+    0x89: "\u2030",
+    0x8a: "\u0160",
+    0x8b: "\u2039",
+    0x8c: "\u0152",
+    0x8e: "\u017D",
+    0x91: "\u2018",
+    0x92: "\u2019",
+    0x93: "\u201C",
+    0x94: "\u201D",
+    0x95: "\u2022",
+    0x96: "\u2013",
+    0x97: "\u2014",
+    0x98: "\u02DC",
+    0x99: "\u2122",
+    0x9a: "\u0161",
+    0x9b: "\u203A",
+    0x9c: "\u0153",
+    0x9e: "\u017E",
+    0x9f: "\u0178",
+  },
+  true,
+);
+
+const PDF_DOC_ENCODING_TABLE = buildSimpleEncodingTable(
+  {
+    0x80: "\u2022",
+    0x81: "\u2020",
+    0x82: "\u2021",
+    0x83: "\u2026",
+    0x84: "\u2014",
+    0x85: "\u2013",
+    0x86: "\u0192",
+    0x87: "\u2044",
+    0x88: "\u2039",
+    0x89: "\u203A",
+    0x8a: "\u2212",
+    0x8b: "\u2030",
+    0x8c: "\u201E",
+    0x8d: "\u201C",
+    0x8e: "\u201D",
+    0x8f: "\u2018",
+    0x90: "\u2019",
+    0x91: "\u201A",
+    0x92: "\u2122",
+    0x93: "fi",
+    0x94: "fl",
+    0x95: "\u0141",
+    0x96: "\u0152",
+    0x97: "\u0160",
+    0x98: "\u0178",
+    0x99: "\u017D",
+    0x9a: "\u0131",
+    0x9b: "\u0142",
+    0x9c: "\u0153",
+    0x9d: "\u0161",
+    0x9e: "\u017E",
+    0xa0: "\u20AC",
+  },
+  true,
+);
+
+const MAC_ROMAN_TABLE = buildSimpleEncodingTable(
+  {
+    0x80: "\u00C4",
+    0x81: "\u00C5",
+    0x82: "\u00C7",
+    0x83: "\u00C9",
+    0x84: "\u00D1",
+    0x85: "\u00D6",
+    0x86: "\u00DC",
+    0x87: "\u00E1",
+    0x88: "\u00E0",
+    0x89: "\u00E2",
+    0x8a: "\u00E4",
+    0x8b: "\u00E3",
+    0x8c: "\u00E5",
+    0x8d: "\u00E7",
+    0x8e: "\u00E9",
+    0x8f: "\u00E8",
+    0x90: "\u00EA",
+    0x91: "\u00EB",
+    0x92: "\u00ED",
+    0x93: "\u00EC",
+    0x94: "\u00EE",
+    0x95: "\u00EF",
+    0x96: "\u00F1",
+    0x97: "\u00F3",
+    0x98: "\u00F2",
+    0x99: "\u00F4",
+    0x9a: "\u00F6",
+    0x9b: "\u00F5",
+    0x9c: "\u00FA",
+    0x9d: "\u00F9",
+    0x9e: "\u00FB",
+    0x9f: "\u00FC",
+    0xa0: "\u2020",
+    0xa1: "\u00B0",
+    0xa2: "\u00A2",
+    0xa3: "\u00A3",
+    0xa4: "\u00A7",
+    0xa5: "\u2022",
+    0xa6: "\u00B6",
+    0xa7: "\u00DF",
+    0xa8: "\u00AE",
+    0xa9: "\u00A9",
+    0xaa: "\u2122",
+    0xab: "\u00B4",
+    0xac: "\u00A8",
+    0xae: "\u00C6",
+    0xaf: "\u00D8",
+    0xb1: "\u00B1",
+    0xb4: "\u00A5",
+    0xb5: "\u00B5",
+    0xbb: "\u00AA",
+    0xbc: "\u00BA",
+    0xbe: "\u00E6",
+    0xbf: "\u00F8",
+    0xc0: "\u00BF",
+    0xc1: "\u00A1",
+    0xc2: "\u00AC",
+    0xc4: "\u0192",
+    0xc7: "\u00AB",
+    0xc8: "\u00BB",
+    0xc9: "\u2026",
+    0xca: "\u00A0",
+    0xcb: "\u00C0",
+    0xcc: "\u00C3",
+    0xcd: "\u00D5",
+    0xce: "\u0152",
+    0xcf: "\u0153",
+    0xd0: "\u2013",
+    0xd1: "\u2014",
+    0xd2: "\u201C",
+    0xd3: "\u201D",
+    0xd4: "\u2018",
+    0xd5: "\u2019",
+    0xd6: "\u00F7",
+    0xd8: "\u00FF",
+    0xd9: "\u0178",
+    0xda: "\u2044",
+    0xdb: "\u20AC",
+    0xdc: "\u2039",
+    0xdd: "\u203A",
+    0xde: "fi",
+    0xdf: "fl",
+    0xe0: "\u2021",
+    0xe1: "\u00B7",
+    0xe2: "\u201A",
+    0xe3: "\u201E",
+    0xe4: "\u2030",
+    0xe5: "\u00C2",
+    0xe6: "\u00CA",
+    0xe7: "\u00C1",
+    0xe8: "\u00CB",
+    0xe9: "\u00C8",
+    0xea: "\u00CD",
+    0xeb: "\u00CE",
+    0xec: "\u00CF",
+    0xed: "\u00CC",
+    0xee: "\u00D3",
+    0xef: "\u00D4",
+    0xf1: "\u00D2",
+    0xf2: "\u00DA",
+    0xf3: "\u00DB",
+    0xf4: "\u00D9",
+    0xf5: "\u0131",
+    0xf6: "\u02C6",
+    0xf7: "\u02DC",
+    0xf8: "\u00AF",
+    0xf9: "\u02D8",
+    0xfa: "\u02D9",
+    0xfb: "\u02DA",
+    0xfc: "\u00B8",
+    0xfd: "\u02DD",
+    0xfe: "\u02DB",
+    0xff: "\u02C7",
+  },
+  false,
+);
+
+const STANDARD_ENCODING_TABLE = buildSimpleEncodingTable(
+  {
+    0x27: "\u2019",
+    0x60: "\u2018",
+    0xa1: "\u00A1",
+    0xa2: "\u00A2",
+    0xa3: "\u00A3",
+    0xa4: "\u2044",
+    0xa5: "\u00A5",
+    0xa6: "\u0192",
+    0xa7: "\u00A7",
+    0xa8: "\u00A4",
+    0xa9: "'",
+    0xaa: "\u201C",
+    0xab: "\u00AB",
+    0xac: "\u2039",
+    0xad: "\u203A",
+    0xae: "fi",
+    0xaf: "fl",
+    0xb1: "\u2013",
+    0xb2: "\u2020",
+    0xb3: "\u2021",
+    0xb4: "\u00B7",
+    0xb6: "\u00B6",
+    0xb7: "\u2022",
+    0xb8: "\u201A",
+    0xb9: "\u201E",
+    0xba: "\u201D",
+    0xbb: "\u00BB",
+    0xbc: "\u2026",
+    0xbd: "\u2030",
+    0xbf: "\u00BF",
+    0xc1: "`",
+    0xc2: "\u00B4",
+    0xc3: "\u02C6",
+    0xc4: "\u02DC",
+    0xc5: "\u00AF",
+    0xc6: "\u02D8",
+    0xc7: "\u02D9",
+    0xc8: "\u00A8",
+    0xca: "\u02DA",
+    0xcb: "\u00B8",
+    0xcd: "\u02DD",
+    0xce: "\u02DB",
+    0xcf: "\u02C7",
+    0xd0: "\u2014",
+    0xe1: "\u00C6",
+    0xe3: "\u00AA",
+    0xe8: "\u0141",
+    0xe9: "\u00D8",
+    0xea: "\u0152",
+    0xeb: "\u00BA",
+    0xf1: "\u00E6",
+    0xf5: "\u0131",
+    0xf8: "\u0142",
+    0xf9: "\u00F8",
+    0xfa: "\u0153",
+    0xfb: "\u00DF",
+  },
+  false,
+);
+
+const NAMED_SIMPLE_ENCODINGS: Readonly<
+  Record<string, readonly (string | null)[]>
+> = {
+  WinAnsiEncoding: WIN_ANSI_TABLE,
+  MacRomanEncoding: MAC_ROMAN_TABLE,
+  StandardEncoding: STANDARD_ENCODING_TABLE,
+  PDFDocEncoding: PDF_DOC_ENCODING_TABLE,
+};
+
+const ADOBE_GLYPH_MAP: Readonly<Record<string, string>> = {
+  space: " ",
+  nbspace: "\u00A0",
+  nonbreakingspace: "\u00A0",
+  exclam: "!",
+  quotedbl: '"',
+  numbersign: "#",
+  dollar: "$",
+  percent: "%",
+  ampersand: "&",
+  quotesingle: "'",
+  parenleft: "(",
+  parenright: ")",
+  asterisk: "*",
+  plus: "+",
+  comma: ",",
+  hyphen: "-",
+  minus: "-",
+  sfthyphen: "\u00AD",
+  period: ".",
+  slash: "/",
+  zero: "0",
+  one: "1",
+  two: "2",
+  three: "3",
+  four: "4",
+  five: "5",
+  six: "6",
+  seven: "7",
+  eight: "8",
+  nine: "9",
+  colon: ":",
+  semicolon: ";",
+  less: "<",
+  equal: "=",
+  greater: ">",
+  question: "?",
+  at: "@",
+  bracketleft: "[",
+  backslash: "\\",
+  bracketright: "]",
+  asciicircum: "^",
+  underscore: "_",
+  grave: "`",
+  braceleft: "{",
+  bar: "|",
+  braceright: "}",
+  asciitilde: "~",
+  fi: "fi",
+  fl: "fl",
+  ff: "ff",
+  ffi: "ffi",
+  ffl: "ffl",
+  endash: "\u2013",
+  emdash: "\u2014",
+  quoteleft: "\u2018",
+  quoteright: "\u2019",
+  quotesinglbase: "\u201A",
+  quotedblleft: "\u201C",
+  quotedblright: "\u201D",
+  quotedblbase: "\u201E",
+  guilsinglleft: "\u2039",
+  guilsinglright: "\u203A",
+  guillemotleft: "\u00AB",
+  guillemotright: "\u00BB",
+  bullet: "\u2022",
+  ellipsis: "\u2026",
+  Euro: "\u20AC",
+  trademark: "\u2122",
+  copyright: "\u00A9",
+  registered: "\u00AE",
+  dagger: "\u2020",
+  daggerdbl: "\u2021",
+  perthousand: "\u2030",
+  section: "\u00A7",
+  paragraph: "\u00B6",
+  degree: "\u00B0",
+  plusminus: "\u00B1",
+  multiply: "\u00D7",
+  divide: "\u00F7",
+  cent: "\u00A2",
+  sterling: "\u00A3",
+  yen: "\u00A5",
+  currency: "\u00A4",
+  brokenbar: "\u00A6",
+  periodcentered: "\u00B7",
+  exclamdown: "\u00A1",
+  questiondown: "\u00BF",
+  logicalnot: "\u00AC",
+  mu: "\u00B5",
+  fraction: "\u2044",
+  florin: "\u0192",
+  ordfeminine: "\u00AA",
+  ordmasculine: "\u00BA",
+  macron: "\u00AF",
+  cedilla: "\u00B8",
+  dieresis: "\u00A8",
+  acute: "\u00B4",
+  circumflex: "\u02C6",
+  tilde: "\u02DC",
+  ring: "\u02DA",
+  caron: "\u02C7",
+  breve: "\u02D8",
+  dotaccent: "\u02D9",
+  hungarumlaut: "\u02DD",
+  ogonek: "\u02DB",
+  Agrave: "\u00C0",
+  Aacute: "\u00C1",
+  Acircumflex: "\u00C2",
+  Atilde: "\u00C3",
+  Adieresis: "\u00C4",
+  Aring: "\u00C5",
+  AE: "\u00C6",
+  Ccedilla: "\u00C7",
+  Egrave: "\u00C8",
+  Eacute: "\u00C9",
+  Ecircumflex: "\u00CA",
+  Edieresis: "\u00CB",
+  Igrave: "\u00CC",
+  Iacute: "\u00CD",
+  Icircumflex: "\u00CE",
+  Idieresis: "\u00CF",
+  Eth: "\u00D0",
+  Ntilde: "\u00D1",
+  Ograve: "\u00D2",
+  Oacute: "\u00D3",
+  Ocircumflex: "\u00D4",
+  Otilde: "\u00D5",
+  Odieresis: "\u00D6",
+  Oslash: "\u00D8",
+  Ugrave: "\u00D9",
+  Uacute: "\u00DA",
+  Ucircumflex: "\u00DB",
+  Udieresis: "\u00DC",
+  Yacute: "\u00DD",
+  Thorn: "\u00DE",
+  germandbls: "\u00DF",
+  agrave: "\u00E0",
+  aacute: "\u00E1",
+  acircumflex: "\u00E2",
+  atilde: "\u00E3",
+  adieresis: "\u00E4",
+  aring: "\u00E5",
+  ae: "\u00E6",
+  ccedilla: "\u00E7",
+  egrave: "\u00E8",
+  eacute: "\u00E9",
+  ecircumflex: "\u00EA",
+  edieresis: "\u00EB",
+  igrave: "\u00EC",
+  iacute: "\u00ED",
+  icircumflex: "\u00EE",
+  idieresis: "\u00EF",
+  eth: "\u00F0",
+  ntilde: "\u00F1",
+  ograve: "\u00F2",
+  oacute: "\u00F3",
+  ocircumflex: "\u00F4",
+  otilde: "\u00F5",
+  odieresis: "\u00F6",
+  oslash: "\u00F8",
+  ugrave: "\u00F9",
+  uacute: "\u00FA",
+  ucircumflex: "\u00FB",
+  udieresis: "\u00FC",
+  yacute: "\u00FD",
+  thorn: "\u00FE",
+  ydieresis: "\u00FF",
+  Scaron: "\u0160",
+  scaron: "\u0161",
+  Zcaron: "\u017D",
+  zcaron: "\u017E",
+  OE: "\u0152",
+  oe: "\u0153",
+  Ydieresis: "\u0178",
+  Lslash: "\u0141",
+  lslash: "\u0142",
+  dotlessi: "\u0131",
+};
+
+function resolveAdobeGlyphName(rawName: string): string | null {
+  if (rawName.length === 0 || rawName === ".notdef") return null;
+  const baseName = rawName.split(".")[0] ?? "";
+  if (baseName.length === 0) return null;
+  if (/^[A-Za-z]$/.test(baseName)) return baseName;
+  const mapped = ADOBE_GLYPH_MAP[baseName];
+  if (mapped !== undefined) return mapped;
+  const uniMatch = /^uni([0-9A-Fa-f]{4}(?:[0-9A-Fa-f]{4})*)$/.exec(baseName);
+  if (uniMatch?.[1] !== undefined) {
+    const decoded = decodeUtf16BeHex(uniMatch[1]);
+    return decoded.length > 0 ? decoded : null;
+  }
+  const uMatch = /^u([0-9A-Fa-f]{4,6})$/.exec(baseName);
+  if (uMatch?.[1] !== undefined) {
+    const cp = Number.parseInt(uMatch[1], 16);
+    if (
+      Number.isFinite(cp) &&
+      cp >= 0x20 &&
+      cp <= 0x10ffff &&
+      !(cp >= 0xd800 && cp <= 0xdfff)
+    ) {
+      return String.fromCodePoint(cp);
+    }
+  }
+  return null;
+}
+
+function resolveSimpleFontEncoding(
+  fontDict: string,
+  objects: ReadonlyMap<string, PdfIndirectObject>,
+): PdfFontDecoder {
+  if (
+    /\/BaseFont\s*\/(?:Symbol|ZapfDingbats)(?![a-zA-Z0-9_.-])/.test(fontDict)
+  ) {
+    return { kind: "unmapped_cid" };
+  }
+
+  const encMatch = /\/Encoding(?![a-zA-Z0-9_.-])\s*/.exec(fontDict);
+  if (encMatch === null) {
+    return { kind: "standard" };
+  }
+  const tail = fontDict.slice(encMatch.index + encMatch[0].length);
+  if (tail.startsWith("/")) {
+    const nameMatch = /^\/([^\s/<>()[\]{}%]+)/.exec(tail);
+    const encName = nameMatch?.[1] ?? "";
+    const table = NAMED_SIMPLE_ENCODINGS[encName];
+    return table !== undefined
+      ? { kind: "simple_table", table }
+      : { kind: "unmapped_cid" };
+  }
+
+  const encEntry = findDictEntryValue(fontDict, "Encoding");
+  let encDictText: string | null = null;
+  if (encEntry?.kind === "dict") {
+    encDictText = encEntry.text;
+  } else if (encEntry?.kind === "ref") {
+    encDictText = objects.get(encEntry.key)?.dictText ?? null;
+  }
+  if (encDictText === null) {
+    return { kind: "unmapped_cid" };
+  }
+
+  let baseTable: readonly (string | null)[] = STANDARD_ENCODING_TABLE;
+  const baseMatch =
+    /\/BaseEncoding(?![a-zA-Z0-9_.-])\s*\/([^\s/<>()[\]{}%]+)/.exec(
+      encDictText,
+    );
+  if (baseMatch?.[1] !== undefined) {
+    const named = NAMED_SIMPLE_ENCODINGS[baseMatch[1]];
+    if (named === undefined) {
+      return { kind: "unmapped_cid" };
+    }
+    baseTable = named;
+  }
+
+  const diffMatch = /\/Differences(?![a-zA-Z0-9_.-])\s*/.exec(encDictText);
+  if (diffMatch === null) {
+    return { kind: "simple_table", table: baseTable };
+  }
+
+  const diffTail = encDictText.slice(diffMatch.index + diffMatch[0].length);
+  let diffArrayBody: string | null = null;
+  if (diffTail.startsWith("[")) {
+    const end = diffTail.indexOf("]");
+    if (end !== -1) {
+      diffArrayBody = diffTail.slice(1, end);
+    }
+  } else {
+    const refMatch = /^(\d+)\s+(\d+)\s+R\b/.exec(diffTail);
+    if (refMatch?.[1] !== undefined && refMatch[2] !== undefined) {
+      const refObj = objects.get(`${refMatch[1]} ${refMatch[2]}`);
+      const trimmed = refObj?.dictText.trim() ?? "";
+      if (trimmed.startsWith("[")) {
+        const end = trimmed.indexOf("]");
+        if (end !== -1) {
+          diffArrayBody = trimmed.slice(1, end);
+        }
+      }
+    }
+  }
+  if (diffArrayBody === null) {
+    return { kind: "unmapped_cid" };
+  }
+
+  const patched = [...baseTable];
+  const tokenRe = /(\d+)|\/([^\s/<>()[\]{}%]+)/g;
+  let currentCode = -1;
+  let tok = tokenRe.exec(diffArrayBody);
+  while (tok !== null) {
+    if (tok[1] !== undefined) {
+      currentCode = Number.parseInt(tok[1], 10);
+    } else if (tok[2] !== undefined && currentCode >= 0 && currentCode <= 255) {
+      patched[currentCode] = resolveAdobeGlyphName(tok[2]);
+      currentCode += 1;
+    }
+    tok = tokenRe.exec(diffArrayBody);
+  }
+  return { kind: "simple_table", table: patched };
+}
 
 interface PdfIndirectObject {
   readonly key: string;
@@ -611,7 +1201,7 @@ function resolveFontDecoderFromDict(
   if (isCidFont) {
     return { kind: "unmapped_cid" };
   }
-  return { kind: "standard" };
+  return resolveSimpleFontEncoding(fontDict, objects);
 }
 
 function parseFontMapFromFontDict(
@@ -742,6 +1332,28 @@ function decodePdfStringBytes(
       if (!matched) {
         unmappedCount += 1;
         offset += 1;
+      }
+    }
+    return { ok: true, text: parts.join(""), mappedCount, unmappedCount };
+  }
+
+  if (decoder?.kind === "simple_table") {
+    const parts: string[] = [];
+    let mappedCount = 0;
+    let unmappedCount = 0;
+    for (let i = 0; i < bytes.length; i += 1) {
+      const b = bytes[i] ?? 0;
+      const mapped = decoder.table[b] ?? null;
+      if (mapped === null) {
+        unmappedCount += 1;
+      } else {
+        const chunkBytes = Buffer.byteLength(mapped, "utf8");
+        if (chunkBytes > budget.remainingBytes) {
+          return { ok: false, reason: "budget_exceeded" };
+        }
+        budget.remainingBytes -= chunkBytes;
+        parts.push(mapped);
+        mappedCount += mapped.length;
       }
     }
     return { ok: true, text: parts.join(""), mappedCount, unmappedCount };
