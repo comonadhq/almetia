@@ -952,8 +952,22 @@ export interface ScheduledDigestsDeps {
 export interface ScheduledDigestsResult {
   readonly scannedSpaces: number;
   readonly dispatchedJobs: number;
+  readonly failedDispatches: number;
+  readonly failedSpaceIds: readonly string[];
   readonly skippedLapsed: number;
   readonly skippedNotDue: number;
+}
+
+export class ScheduledDigestsDispatchError extends Error {
+  readonly result: ScheduledDigestsResult;
+
+  constructor(result: ScheduledDigestsResult) {
+    super(
+      `Failed to dispatch scheduled digest jobs for ${String(result.failedDispatches)} Space(s): ${result.failedSpaceIds.join(", ")}`,
+    );
+    this.name = "ScheduledDigestsDispatchError";
+    this.result = result;
+  }
 }
 
 /** Dispatches IDs-only `recall.daily_digest` jobs for entitled Spaces due in the current local hour. */
@@ -1002,6 +1016,7 @@ export async function executeScheduledDigests(
         `;
 
   let dispatchedJobs = 0;
+  const failedSpaceIds: string[] = [];
   let skippedLapsed = 0;
   let skippedNotDue = 0;
 
@@ -1038,6 +1053,7 @@ export async function executeScheduledDigests(
     if (Exit.isSuccess(exit)) {
       dispatchedJobs += 1;
     } else {
+      failedSpaceIds.push(row.space_id);
       logError("task.recall.daily_digest_schedule.dispatch_failed", {
         spaceId: row.space_id,
       });
@@ -1047,9 +1063,22 @@ export async function executeScheduledDigests(
   return {
     scannedSpaces: rows.length,
     dispatchedJobs,
+    failedDispatches: failedSpaceIds.length,
+    failedSpaceIds,
     skippedLapsed,
     skippedNotDue,
   };
+}
+
+/** Runs one hourly scheduler attempt and throws if any due Space dispatch fails. */
+export async function runScheduledDigestsTaskAttempt(
+  deps: ScheduledDigestsDeps,
+): Promise<ScheduledDigestsResult> {
+  const result = await executeScheduledDigests(deps);
+  if (result.failedDispatches > 0) {
+    throw new ScheduledDigestsDispatchError(result);
+  }
+  return result;
 }
 
 export const recallDailyDigestTask = schemaTask({
@@ -1100,13 +1129,14 @@ export const recallDailyDigestScheduleTask = schedules.task({
     }
     const spaceDb = bootSpaceDb({ connectionString: databaseUrl, max: 2 });
     try {
-      const result = await executeScheduledDigests({
+      const result = await runScheduledDigestsTaskAttempt({
         spaceDb,
         jobTransport: transportSelection.transport,
       });
       logInfo("task.recall.daily_digest_schedule.done", {
         scannedSpaces: result.scannedSpaces,
         dispatchedJobs: result.dispatchedJobs,
+        failedDispatches: result.failedDispatches,
         skippedLapsed: result.skippedLapsed,
         skippedNotDue: result.skippedNotDue,
       });

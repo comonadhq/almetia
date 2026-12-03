@@ -13,13 +13,15 @@ import {
   users,
 } from "@almetia/db";
 import { computeDigestExposureEventId } from "@almetia/domain-recall";
-import { createInMemoryJobTransport } from "@almetia/jobs";
+import { createInMemoryJobTransport, type JobTransport } from "@almetia/jobs";
 import { and, eq } from "drizzle-orm";
 import {
   DigestDeliveryRetryableError,
   executeDailyDigest,
   executeScheduledDigests,
   runDailyDigestTaskAttempt,
+  runScheduledDigestsTaskAttempt,
+  ScheduledDigestsDispatchError,
   type TaskSendDigestEmailInput,
   type TaskSendDigestTelegramInput,
 } from "./digests";
@@ -401,6 +403,8 @@ describe("B27 recall.daily_digest task and hourly schedule [criterion:B27-DELIVE
     expect(dueRun).toEqual({
       scannedSpaces: 1,
       dispatchedJobs: 1,
+      failedDispatches: 0,
+      failedSpaceIds: [],
       skippedLapsed: 0,
       skippedNotDue: 0,
     });
@@ -689,5 +693,73 @@ describe("B27 recall.daily_digest task and hourly schedule [criterion:B27-DELIVE
     }
     expect(renderedCount).toBe(tgOutcome?.exposureEventsRecorded ?? -1);
     expect(omittedCount).toBeGreaterThan(0);
+  });
+
+  test("scans remaining due Spaces and propagates scheduler dispatch failures for retry", async () => {
+    await spaceDb.db
+      .update(spaces)
+      .set({
+        settings: {
+          digest: {
+            enabled: true,
+            cadence: "daily",
+            localSendHour: 13,
+            timezone: "UTC",
+            channels: { email: true, telegram: false },
+          },
+        },
+      })
+      .where(eq(spaces.id, noEmailSpaceId));
+
+    const attempt1Dispatched = new Map<string, string>();
+    const flakyTransport: JobTransport = {
+      async trigger({ payload, idempotencyKey }) {
+        const spaceId = payload.spaceId ?? "";
+        if (spaceId === mainSpaceId) {
+          throw new Error("Trigger.dev returned HTTP 503");
+        }
+        attempt1Dispatched.set(spaceId, idempotencyKey);
+        return { runId: `run_1_${spaceId}` };
+      },
+    };
+
+    const dueNowMs = () => Date.parse("2026-12-03T13:05:00.000Z");
+    let caught: unknown = null;
+    try {
+      await runScheduledDigestsTaskAttempt({
+        spaceDb,
+        jobTransport: flakyTransport,
+        nowMs: dueNowMs,
+      });
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(ScheduledDigestsDispatchError);
+    if (caught instanceof ScheduledDigestsDispatchError) {
+      expect(caught.result.failedDispatches).toBe(1);
+      expect(caught.result.failedSpaceIds).toEqual([mainSpaceId]);
+      expect(caught.result.dispatchedJobs).toBeGreaterThanOrEqual(1);
+    }
+    expect(attempt1Dispatched.has(noEmailSpaceId)).toBe(true);
+
+    const healthyTransport = createInMemoryJobTransport();
+    const retryResult = await runScheduledDigestsTaskAttempt({
+      spaceDb,
+      jobTransport: healthyTransport,
+      nowMs: dueNowMs,
+    });
+    expect(retryResult.failedDispatches).toBe(0);
+    expect(retryResult.failedSpaceIds).toEqual([]);
+    const retriedMain = healthyTransport.runs.find(
+      (r) => r.payload.spaceId === mainSpaceId,
+    );
+    const retriedNoEmail = healthyTransport.runs.find(
+      (r) => r.payload.spaceId === noEmailSpaceId,
+    );
+    expect(retriedMain).toBeDefined();
+    expect(retriedNoEmail?.idempotencyKey).toBe(
+      attempt1Dispatched.get(noEmailSpaceId),
+    );
   });
 });
