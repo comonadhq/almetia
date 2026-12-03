@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "specs": ["formal/b26-youtube-contract.md"],
+  "tests": [
+    "packages/connectors/src/youtube.test.ts",
+    "apps/extension/src/lib/clipper.test.ts",
+    "apps/extension/src/popup.test.tsx",
+    "apps/app/src/test/youtube-transcript.test.tsx",
+    "tooling/e2e/pilot-m7/youtube.test.ts"
+  ],
+  "links": [
+    {
+      "criterion": "B26-CANON-1",
+      "controls": ["b26-youtube-canon"]
+    },
+    {
+      "criterion": "B26-OEMBED-1",
+      "controls": ["b26-youtube-oembed"]
+    },
+    {
+      "criterion": "B26-TRANSCRIPT-1",
+      "controls": ["b26-youtube-transcript"]
+    },
+    {
+      "criterion": "B26-UI-1",
+      "controls": ["b26-youtube-ui"]
+    }
+  ],
+  "exemptions": []
+}

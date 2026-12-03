@@ -35,6 +35,7 @@ import { READER_PREFERENCES } from "@/components/reader/reader-preferences";
 import { useReadingProgressSync } from "@/components/reader/reader-progress";
 import { ReaderSurface } from "@/components/reader/reader-surface";
 import { ReaderToolbar } from "@/components/reader/reader-toolbar";
+import { YouTubeTranscriptCard } from "@/components/reader/youtube-transcript-card";
 import {
   addProjectItems,
   createApiClient,
@@ -584,6 +585,17 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
                 description="Background caching archives a clean Markdown copy of this Document here. You can still capture Highlights on the right."
               />
             )}
+
+            {detail.document.kind === "video" ||
+            detail.document.metadata.provider === "youtube" ? (
+              <YouTubeTranscriptCard
+                documentId={detail.document.id}
+                title={detail.document.title}
+                canonicalUrl={detail.document.canonicalUrl}
+                metadata={detail.document.metadata}
+                onTranscriptAttached={loadDocument}
+              />
+            ) : null}
           </article>
 
           <aside className="flex flex-col gap-4">

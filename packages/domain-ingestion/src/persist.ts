@@ -77,6 +77,17 @@ function urlHostCandidates(canonicalUrl: string): readonly string[] {
   const unicodeHost = domainToUnicode(asciiHost).toLowerCase();
   const hosts =
     unicodeHost !== asciiHost ? [asciiHost, unicodeHost] : [asciiHost];
+  if (asciiHost === "www.youtube.com") {
+    hosts.push(
+      "youtube.com",
+      "m.youtube.com",
+      "music.youtube.com",
+      "youtu.be",
+      "www.youtu.be",
+      "youtube-nocookie.com",
+      "www.youtube-nocookie.com",
+    );
+  }
   const defaultPort =
     parsed.protocol === "https:"
       ? "443"

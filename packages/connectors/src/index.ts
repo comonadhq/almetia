@@ -8,3 +8,4 @@ export * from "./kobo";
 export * from "./newsletter";
 export * from "./readwise";
 export * from "./telegram";
+export * from "./youtube";

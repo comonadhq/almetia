@@ -13,15 +13,19 @@ import { Cause, Effect, Exit, Layer, Option } from "effect";
 import { chunkMarkdown } from "./chunker";
 import {
   buildPinnedTlsConnectOptions,
+  buildYouTubeOEmbedUrl,
   canonicalizeUrl,
+  canonicalizeYouTubeUrl,
   extractUrl,
   FEED_ACCEPT_HEADER,
   fetchGuarded,
   fetchGuardedResource,
   fetchPage,
+  fetchYouTubeOEmbed,
   guardTarget,
   MAX_FETCH_BODY_BYTES,
   makeGuardedWebFetchLayer,
+  parseYouTubeVideoUrl,
   rewriteMarkdownImageUrls,
   sanitize,
   sanitizeMarkdown,
@@ -1308,5 +1312,115 @@ describe("@almetia/domain-ingestion", () => {
     } finally {
       server.close();
     }
+  });
+
+  test("canonicalizes YouTube video URLs host-scoped while keeping non-YouTube t/list params and rejecting malformed IDs [criterion:B26-CANON-1] [prop:b26-youtube-canonicalize]", () => {
+    const expected = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+    const variants = [
+      "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s&si=abc123&feature=youtu.be&list=PL123&pp=ygU",
+      "https://youtu.be/dQw4w9WgXcQ?si=xyz987&t=90",
+      "https://m.youtube.com/watch?v=dQw4w9WgXcQ&list=RD123&index=2",
+      "https://youtube.com/shorts/dQw4w9WgXcQ?feature=share",
+      "https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ?start=15",
+      "https://www.youtube.com/live/dQw4w9WgXcQ?si=live123",
+    ];
+    for (const raw of variants) {
+      expect(canonicalizeUrl(raw)).toBe(expected);
+      expect(canonicalizeYouTubeUrl(raw)).toBe(expected);
+    }
+
+    const nonYoutube =
+      "https://docs.example.com/search?list=active&t=42&si=keep&feature=v2&pp=1&utm_source=x";
+    expect(canonicalizeUrl(nonYoutube)).toBe(
+      "https://docs.example.com/search?feature=v2&list=active&pp=1&si=keep&t=42",
+    );
+    expect(parseYouTubeVideoUrl(nonYoutube)).toEqual({ kind: "not_youtube" });
+
+    expect(
+      canonicalizeUrl(
+        "https://www.youtube.com/playlist?list=PLxyz&si=drop&feature=share",
+      ),
+    ).toBe("https://www.youtube.com/playlist?list=PLxyz");
+
+    const malformed = [
+      "https://www.youtube.com/watch?v=short",
+      "https://www.youtube.com/watch?v=bad!chars12",
+      "https://www.youtube.com/watch",
+      "https://youtu.be/tooShort",
+      "https://www.youtube.com/shorts/bad",
+      "https://www.youtube.com/embed/12345",
+    ];
+    for (const bad of malformed) {
+      expect(() => canonicalizeUrl(bad)).toThrow();
+    }
+  });
+
+  test("extracts YouTube metadata exclusively from pinned https://www.youtube.com/oembed with https thumbnail validation and zero timedtext calls [criterion:B26-OEMBED-1] [prop:b26-youtube-oembed-ready]", async () => {
+    const requestedUrls: string[] = [];
+    const stubLayer = Layer.succeed(WebFetchService, {
+      fetchHtml: async (url: string) => {
+        requestedUrls.push(url);
+        return JSON.stringify({
+          title: "How Memory Systems Work",
+          author_name: "Systems Channel",
+          author_url: "https://www.youtube.com/@systemschannel",
+          thumbnail_url: "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg",
+          thumbnail_width: 480,
+          thumbnail_height: 360,
+        });
+      },
+    });
+
+    const extracted = await Effect.runPromise(
+      Effect.provide(
+        extractUrl("https://youtu.be/dQw4w9WgXcQ?t=12&si=track"),
+        stubLayer,
+      ),
+    );
+
+    expect(requestedUrls).toEqual([
+      buildYouTubeOEmbedUrl("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+    ]);
+    expect(requestedUrls.some((url) => url.includes("timedtext"))).toBe(false);
+    expect(extracted.canonicalUrl).toBe(
+      "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+    );
+    expect(extracted.documentKind).toBe("video");
+    expect(extracted.extractedWith).toBe("youtube_oembed");
+    expect(extracted.title).toBe("How Memory Systems Work");
+    expect(extracted.author).toBe("Systems Channel");
+    expect(extracted.metadata).toEqual({
+      provider: "youtube",
+      videoId: "dQw4w9WgXcQ",
+      channelName: "Systems Channel",
+      channelUrl: "https://www.youtube.com/@systemschannel",
+      thumbnailUrl: "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg",
+      thumbnailWidth: 480,
+      thumbnailHeight: 360,
+      hasTranscript: false,
+    });
+
+    const badThumbLayer = Layer.succeed(WebFetchService, {
+      fetchHtml: async () =>
+        JSON.stringify({
+          title: "Unsafe Thumbnail Video",
+          author_name: "Tester",
+          author_url: "javascript:alert(1)",
+          thumbnail_url: "http://insecure.example.com/thumb.jpg",
+        }),
+    });
+    const sanitized = await Effect.runPromise(
+      Effect.provide(
+        extractUrl("https://www.youtube.com/watch?v=abcDEF12345"),
+        badThumbLayer,
+      ),
+    );
+    expect(sanitized.metadata?.thumbnailUrl).toBeNull();
+    expect(sanitized.metadata?.channelUrl).toBeNull();
+    expect(sanitized.imageUrls).toEqual([]);
+
+    await expect(
+      fetchYouTubeOEmbed("https://example.com/not-youtube"),
+    ).rejects.toThrow();
   });
 });

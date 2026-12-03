@@ -226,6 +226,7 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       "/captures/retry",
       "/captures/uploads",
       "/documents",
+      "/documents/attach-transcript",
       "/documents/detail",
       "/documents/progress",
       "/documents/retry-cache",
@@ -1277,5 +1278,145 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       headers: { authorization: `Bearer ${jwt1}` },
     });
     expect(restUnlink.status).toBe(200);
+  });
+
+  test("exposes documents.attachTranscript consistently across /trpc, /v1, and /mcp and enforces owner_only and 2 MB cap [criterion:B26-TRANSCRIPT-1]", async () => {
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.test", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+    });
+
+    const savedResp = await app.request("/v1/documents/save-url", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt1}`,
+      },
+      body: JSON.stringify({
+        url: "https://youtu.be/b26Doors001?si=track&t=12",
+      }),
+    });
+    expect(savedResp.status).toBe(200);
+    const saved = z
+      .object({
+        document: z.object({
+          id: z.uuid(),
+          canonicalUrl: z.string(),
+        }),
+      })
+      .parse(await savedResp.json());
+    expect(saved.document.canonicalUrl).toBe(
+      "https://www.youtube.com/watch?v=b26Doors001",
+    );
+
+    const restAttach = await app.request("/v1/documents/attach-transcript", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt1}`,
+      },
+      body: JSON.stringify({
+        documentId: saved.document.id,
+        transcript:
+          "WEBVTT\n\n00:00:02.000 --> 00:00:05.000\nREST attached transcript line.",
+        format: "auto",
+        source: "upload",
+        filename: "talk.vtt",
+      }),
+    });
+    expect(restAttach.status).toBe(200);
+    const restAttachJson = z
+      .object({
+        documentId: z.uuid(),
+        snapshotId: z.uuid(),
+        format: z.literal("vtt"),
+        cueCount: z.number(),
+      })
+      .parse(await restAttach.json());
+    expect(restAttachJson.cueCount).toBe(1);
+
+    const trpcAttach = await app.request("/trpc/documents.attachTranscript", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwt1}`,
+      },
+      body: JSON.stringify({
+        json: {
+          documentId: saved.document.id,
+          transcript: "0:08\ntRPC attached transcript line.",
+          format: "txt",
+          source: "paste",
+        },
+      }),
+    });
+    expect(trpcAttach.status).toBe(200);
+
+    const mcpAttach = await app.request("/mcp", {
+      method: "POST",
+      headers: {
+        ...MCP_HEADERS,
+        authorization: `Bearer ${jwt1}`,
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "documents_attach_transcript",
+          arguments: {
+            documentId: saved.document.id,
+            transcript:
+              "1\n00:00:10,000 --> 00:00:14,000\nMCP attached SRT line.",
+            format: "srt",
+            source: "clipper",
+          },
+        },
+      }),
+    });
+    expect(mcpAttach.status).toBe(200);
+
+    const readOnlyForbidden = await app.request(
+      "/v1/documents/attach-transcript",
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${patSpaceReadOnly}`,
+        },
+        body: JSON.stringify({
+          documentId: saved.document.id,
+          transcript: "Should fail scope",
+        }),
+      },
+    );
+    expect(readOnlyForbidden.status).toBe(403);
+
+    const detailResp = await app.request(
+      `/v1/documents/detail?documentId=${saved.document.id}`,
+      { headers: { authorization: `Bearer ${jwt1}` } },
+    );
+    expect(detailResp.status).toBe(200);
+    const detail = z
+      .object({
+        document: z.object({
+          kind: z.string(),
+          metadata: z.record(z.string(), z.unknown()),
+        }),
+        snapshot: z.object({
+          extractedWith: z.string(),
+          markdownContent: z.string(),
+        }),
+      })
+      .parse(await detailResp.json());
+    expect(detail.document.kind).toBe("video");
+    expect(detail.document.metadata.provider).toBe("youtube");
+    expect(detail.document.metadata.hasTranscript).toBe(true);
+    expect(detail.document.metadata.transcriptFormat).toBe("srt");
+    expect(detail.snapshot.extractedWith).toBe("youtube_transcript_srt");
+    expect(detail.snapshot.markdownContent).toContain(
+      "[00:10] MCP attached SRT line.",
+    );
   });
 });

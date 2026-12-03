@@ -23,12 +23,14 @@ import { ArrowUpRight } from "lucide-react";
 import { type FormEvent, useCallback, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
+  cleanYouTubeTabTitle,
   clipPageAndOptionalHighlight,
   DEFAULT_API_BASE_URL,
   type ExtensionConfig,
   ExtensionConfigSchema,
   type FetchLike,
   formatSpaceDisplayName,
+  isYouTubeVideoUrl,
   normalizeBaseUrl,
   STORAGE_KEY_CONFIG,
   testApiConnection,
@@ -58,29 +60,80 @@ async function readStoredConfig(): Promise<ExtensionConfig | null> {
 async function queryActiveTab(): Promise<{
   readonly tab: ActiveTabState;
   readonly selection: string;
+  readonly transcript: string;
 }> {
   const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
   const tab = tabs[0];
   let selection = "";
+  let transcript = "";
+  let pageTitle = tab?.title;
 
   if (tab?.id !== undefined) {
     try {
       const results = await chrome.scripting.executeScript({
         target: { tabId: tab.id },
-        func: () => window.getSelection()?.toString() ?? "",
+        func: () => {
+          const selectedText = window.getSelection()?.toString() ?? "";
+          const segments = Array.from(
+            document.querySelectorAll("ytd-transcript-segment-renderer"),
+          );
+          const transcriptLines: string[] = [];
+          for (const segment of segments) {
+            const ts =
+              segment
+                .querySelector(".segment-timestamp")
+                ?.textContent?.trim() ?? "";
+            const body =
+              segment.querySelector(".segment-text")?.textContent?.trim() ?? "";
+            if (body.length > 0) {
+              transcriptLines.push(ts.length > 0 ? `[${ts}] ${body}` : body);
+            }
+          }
+          const ytHeading =
+            document
+              .querySelector("ytd-watch-metadata h1 yt-formatted-string")
+              ?.textContent?.trim() ?? "";
+          return {
+            selection: selectedText,
+            transcript: transcriptLines.join("\n"),
+            title: ytHeading,
+          };
+        },
       });
-      const selected = results[0]?.result;
-      if (typeof selected === "string" && selected.trim().length > 0) {
-        selection = selected.trim();
+      const raw: unknown = results[0]?.result;
+      if (typeof raw === "string") {
+        if (raw.trim().length > 0) {
+          selection = raw.trim();
+        }
+      } else if (typeof raw === "object" && raw !== null) {
+        const sel = Reflect.get(raw, "selection");
+        if (typeof sel === "string" && sel.trim().length > 0) {
+          selection = sel.trim();
+        }
+        const tr = Reflect.get(raw, "transcript");
+        if (typeof tr === "string" && tr.trim().length > 0) {
+          transcript = tr.trim();
+        }
+        const heading = Reflect.get(raw, "title");
+        if (typeof heading === "string" && heading.trim().length > 0) {
+          pageTitle = heading.trim();
+        }
       }
     } catch {
       selection = "";
+      transcript = "";
     }
   }
 
   return {
-    tab: { url: tab?.url, title: tab?.title },
+    tab: {
+      url: tab?.url,
+      title: isYouTubeVideoUrl(tab?.url)
+        ? (cleanYouTubeTabTitle(pageTitle) ?? pageTitle)
+        : pageTitle,
+    },
     selection,
+    transcript,
   };
 }
 
@@ -100,6 +153,7 @@ export function ClipperPopup({ fetchImpl = fetch }: ClipperPopupProps) {
     title: undefined,
   });
   const [selectionText, setSelectionText] = useState("");
+  const [transcriptText, setTranscriptText] = useState("");
   const [note, setNote] = useState("");
   const [saving, setSaving] = useState(false);
   const [outcome, setOutcome] = useState<ClipOutcome | null>(null);
@@ -109,6 +163,9 @@ export function ClipperPopup({ fetchImpl = fetch }: ClipperPopupProps) {
     setActiveTab(result.tab);
     if (result.selection.length > 0) {
       setSelectionText(result.selection);
+    }
+    if (result.transcript.length > 0) {
+      setTranscriptText(result.transcript);
     }
   }, []);
 
@@ -134,6 +191,9 @@ export function ClipperPopup({ fetchImpl = fetch }: ClipperPopupProps) {
       if (tabResult.selection.length > 0) {
         setSelectionText(tabResult.selection);
       }
+      if (tabResult.transcript.length > 0) {
+        setTranscriptText(tabResult.transcript);
+      }
       setReady(true);
     })();
     return () => {
@@ -142,6 +202,7 @@ export function ClipperPopup({ fetchImpl = fetch }: ClipperPopupProps) {
   }, []);
 
   const urlCheck = validateClippableUrl(activeTab.url);
+  const isYouTubeTab = urlCheck.ok && isYouTubeVideoUrl(urlCheck.url);
 
   async function handleConnect(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -192,17 +253,24 @@ export function ClipperPopup({ fetchImpl = fetch }: ClipperPopupProps) {
           title: activeTab.title,
           selectionText,
           note,
+          ...(isYouTubeTab && transcriptText.trim().length > 0
+            ? { transcriptText }
+            : {}),
         },
         fetchImpl,
       );
-      const message =
-        result.highlightId !== null
+      const message = result.transcriptAttached
+        ? result.highlightId !== null
+          ? "Video, transcript, and highlight saved."
+          : "Video and transcript saved."
+        : result.highlightId !== null
           ? result.highlightDeduplicated
             ? "Page saved (highlight already exists)."
             : "Page and highlight saved."
           : "Saved to Triage Inbox.";
       setOutcome({ message, portalUrl: result.portalUrl });
       setSelectionText("");
+      setTranscriptText("");
       setNote("");
       toast.success(message);
     } catch (error) {
@@ -359,6 +427,17 @@ export function ClipperPopup({ fetchImpl = fetch }: ClipperPopupProps) {
               }}
               className="flex flex-col gap-3"
             >
+              {isYouTubeTab ? (
+                <Field>
+                  <FieldLabel>Visible YouTube transcript (optional)</FieldLabel>
+                  <Textarea
+                    rows={4}
+                    placeholder="Open 'Show transcript' on YouTube or paste transcript lines..."
+                    value={transcriptText}
+                    onChange={(event) => setTranscriptText(event.target.value)}
+                  />
+                </Field>
+              ) : null}
               <Field>
                 <FieldLabel>Highlight excerpt (optional)</FieldLabel>
                 <Textarea
@@ -384,9 +463,11 @@ export function ClipperPopup({ fetchImpl = fetch }: ClipperPopupProps) {
               >
                 {saving
                   ? "Saving..."
-                  : selectionText.trim().length > 0
-                    ? "Save page and highlight"
-                    : "Save page to Almetia"}
+                  : isYouTubeTab && transcriptText.trim().length > 0
+                    ? "Save video and transcript"
+                    : selectionText.trim().length > 0
+                      ? "Save page and highlight"
+                      : "Save page to Almetia"}
               </Button>
             </form>
 

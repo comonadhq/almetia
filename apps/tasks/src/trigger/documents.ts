@@ -528,8 +528,76 @@ export async function executeCacheDocumentUrl(
     readonly outcome: FetchSettled;
     readonly committed: boolean;
   }>(deps.spaceDb, { userId: ownerId, role: "authenticated" }, async (tx) => {
-    const nextTitle =
-      claim.title === claim.canonicalUrl ? extracted.title : claim.title;
+    const isPlaceholderTitle =
+      claim.title === claim.canonicalUrl ||
+      (extracted.documentKind === "video" &&
+        claim.title === "watch (www.youtube.com)");
+    const nextTitle = isPlaceholderTitle ? extracted.title : claim.title;
+
+    const currentDocRows = await tx
+      .select({
+        metadata: documents.metadata,
+        kind: documents.kind,
+      })
+      .from(documents)
+      .where(
+        and(
+          eq(documents.spaceId, payload.spaceId),
+          eq(documents.id, payload.documentId),
+          eq(documents.fetchStatus, "fetching"),
+          eq(documents.fetchAttempts, claim.attempts),
+          isNull(documents.deletedAt),
+        ),
+      )
+      .for("update")
+      .limit(1);
+
+    const currentDoc = currentDocRows[0];
+    if (currentDoc === undefined) {
+      return {
+        outcome: await resolveStaleOutcome(
+          tx,
+          payload.spaceId,
+          payload.documentId,
+          claim.attempts,
+        ),
+        committed: false,
+      };
+    }
+
+    const parsedExistingMeta = z
+      .record(z.string(), z.unknown())
+      .safeParse(currentDoc.metadata);
+    const existingMetadata: Record<string, unknown> = parsedExistingMeta.success
+      ? { ...parsedExistingMeta.data }
+      : {};
+    const existingHasTranscript =
+      extracted.documentKind === "video" &&
+      existingMetadata.hasTranscript === true;
+    const mergedMetadata =
+      extracted.metadata !== undefined
+        ? {
+            ...existingMetadata,
+            ...extracted.metadata,
+            ...(existingHasTranscript
+              ? {
+                  hasTranscript: true,
+                  ...(existingMetadata.transcriptSource !== undefined
+                    ? { transcriptSource: existingMetadata.transcriptSource }
+                    : {}),
+                  ...(existingMetadata.transcriptFormat !== undefined
+                    ? { transcriptFormat: existingMetadata.transcriptFormat }
+                    : {}),
+                  ...(existingMetadata.transcriptAttachedAt !== undefined
+                    ? {
+                        transcriptAttachedAt:
+                          existingMetadata.transcriptAttachedAt,
+                      }
+                    : {}),
+                }
+              : {}),
+          }
+        : undefined;
 
     const updatedRows = await tx
       .update(documents)
@@ -538,7 +606,11 @@ export async function executeCacheDocumentUrl(
         author: claim.author ?? extracted.author,
         fetchStatus: "ready",
         fetchError: null,
-        wordCount: extracted.wordCount,
+        ...(extracted.documentKind !== undefined
+          ? { kind: extracted.documentKind }
+          : {}),
+        ...(mergedMetadata !== undefined ? { metadata: mergedMetadata } : {}),
+        ...(!existingHasTranscript ? { wordCount: extracted.wordCount } : {}),
       })
       .where(
         and(
@@ -560,6 +632,25 @@ export async function executeCacheDocumentUrl(
           claim.attempts,
         ),
         committed: false,
+      };
+    }
+
+    if (existingHasTranscript) {
+      const existingSnapId = await findLatestSnapshotId(
+        tx,
+        payload.spaceId,
+        payload.documentId,
+      );
+      await syncLinkedCaptureEvents(tx, payload.spaceId, payload.documentId, {
+        kind: "completed",
+      });
+      return {
+        outcome: {
+          status: "ready",
+          documentId: payload.documentId,
+          snapshotId: existingSnapId,
+        },
+        committed: true,
       };
     }
 

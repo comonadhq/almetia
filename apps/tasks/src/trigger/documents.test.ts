@@ -682,4 +682,127 @@ describe("apps/tasks cacheDocumentUrlTask [control:cache-terminal]", () => {
       );
     expect(insertedChunks.length).toBeGreaterThan(11_000);
   });
+
+  test("caches YouTube URL via pinned oEmbed to kind=video ready with 0 timedtext calls and preserves pre-attached transcripts [criterion:B26-OEMBED-1]", async () => {
+    const requestedUrls: string[] = [];
+    const ytLayer = Layer.succeed(WebFetchService, {
+      fetchHtml: async (url: string) => {
+        requestedUrls.push(url);
+        return JSON.stringify({
+          title: "Designing Spaced Repetition Systems",
+          author_name: "Almetia Lectures",
+          author_url: "https://www.youtube.com/@almetia",
+          thumbnail_url: "https://i.ytimg.com/vi/ytB26Task01/hqdefault.jpg",
+          thumbnail_width: 480,
+          thumbnail_height: 360,
+        });
+      },
+    });
+
+    const [ytDoc] = await spaceDb.db
+      .insert(documents)
+      .values({
+        spaceId,
+        kind: "web",
+        title: "https://www.youtube.com/watch?v=ytB26Task01",
+        canonicalUrl: "https://www.youtube.com/watch?v=ytB26Task01",
+        fetchStatus: "pending",
+        metadata: { telegramUpdateId: 42 },
+      })
+      .returning({ id: documents.id });
+    if (ytDoc === undefined) {
+      throw new Error("Expected seeded YouTube Document");
+    }
+
+    const settled = await executeCacheDocumentUrl(
+      { spaceId, documentId: ytDoc.id },
+      { spaceDb, webFetchLayer: ytLayer, aiLayer: FakeAiLayer },
+    );
+    expect(settled.status).toBe("ready");
+    expect(requestedUrls).toEqual([
+      "https://www.youtube.com/oembed?url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3DytB26Task01&format=json",
+    ]);
+    expect(requestedUrls.some((url) => url.includes("timedtext"))).toBe(false);
+
+    const [updatedDoc] = await spaceDb.db
+      .select({
+        kind: documents.kind,
+        title: documents.title,
+        author: documents.author,
+        fetchStatus: documents.fetchStatus,
+        metadata: documents.metadata,
+      })
+      .from(documents)
+      .where(eq(documents.id, ytDoc.id));
+    expect(updatedDoc?.kind).toBe("video");
+    expect(updatedDoc?.title).toBe("Designing Spaced Repetition Systems");
+    expect(updatedDoc?.author).toBe("Almetia Lectures");
+    expect(updatedDoc?.fetchStatus).toBe("ready");
+    expect(updatedDoc?.metadata).toMatchObject({
+      telegramUpdateId: 42,
+      provider: "youtube",
+      videoId: "ytB26Task01",
+      channelName: "Almetia Lectures",
+      thumbnailUrl: "https://i.ytimg.com/vi/ytB26Task01/hqdefault.jpg",
+      hasTranscript: false,
+    });
+
+    const [preClipDoc] = await spaceDb.db
+      .insert(documents)
+      .values({
+        spaceId,
+        kind: "video",
+        title: "https://www.youtube.com/watch?v=ytB26Task02",
+        canonicalUrl: "https://www.youtube.com/watch?v=ytB26Task02",
+        fetchStatus: "pending",
+        wordCount: 5,
+        metadata: {
+          provider: "youtube",
+          videoId: "ytB26Task02",
+          hasTranscript: true,
+          transcriptSource: "clipper",
+          transcriptFormat: "txt",
+        },
+      })
+      .returning({ id: documents.id });
+    if (preClipDoc === undefined) {
+      throw new Error("Expected pre-clipped YouTube Document");
+    }
+    const [preSnap] = await spaceDb.db
+      .insert(documentSnapshots)
+      .values({
+        spaceId,
+        documentId: preClipDoc.id,
+        markdownContent: "[00:01] Pre-attached clipper transcript line.",
+        sanitizedHtml:
+          '<p><span data-timestamp="1">[00:01]</span> Pre-attached clipper transcript line.</p>',
+        extractedWith: "youtube_transcript_txt",
+        contentHash: "pre-clip-hash-001",
+      })
+      .returning({ id: documentSnapshots.id });
+
+    const settledPre = await executeCacheDocumentUrl(
+      { spaceId, documentId: preClipDoc.id },
+      { spaceDb, webFetchLayer: ytLayer, aiLayer: FakeAiLayer },
+    );
+    expect(settledPre.status).toBe("ready");
+    if (settledPre.status === "ready") {
+      expect(settledPre.snapshotId).toBe(preSnap?.id ?? "");
+    }
+    const [preAfter] = await spaceDb.db
+      .select({
+        title: documents.title,
+        wordCount: documents.wordCount,
+        metadata: documents.metadata,
+      })
+      .from(documents)
+      .where(eq(documents.id, preClipDoc.id));
+    expect(preAfter?.title).toBe("Designing Spaced Repetition Systems");
+    expect(preAfter?.wordCount).toBe(5);
+    expect(preAfter?.metadata).toMatchObject({
+      hasTranscript: true,
+      transcriptSource: "clipper",
+      channelName: "Almetia Lectures",
+    });
+  });
 });

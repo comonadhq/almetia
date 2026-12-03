@@ -1,0 +1,127 @@
+import { describe, expect, test } from "bun:test";
+import { MAX_TRANSCRIPT_BYTES } from "@almetia/schemas";
+import { parseTranscript } from "./youtube";
+
+describe("B26 YouTube transcript parser [criterion:B26-TRANSCRIPT-1]", () => {
+  test("parses WebVTT with headers, NOTE/STYLE blocks, inline tags, and rolling duplicates cleanly", () => {
+    const vtt = [
+      "\uFEFFWEBVTT",
+      "Kind: captions",
+      "Language: en",
+      "",
+      "NOTE ignore this comment",
+      "",
+      "STYLE",
+      "::cue { color: white; }",
+      "",
+      "00:00:01.000 --> 00:00:04.500 align:start position:0%",
+      "<v Speaker><c>Welcome</c> to <00:00:02.000>Almetia &amp; Recall.</v>",
+      "",
+      "00:00:04.500 --> 00:00:08.000",
+      "Welcome to Almetia & Recall.",
+      "",
+      "01:02:05.250 --> 01:02:09.000",
+      "Spaced repetition strengthens memory.",
+    ].join("\n");
+
+    const parsed = parseTranscript({ content: vtt, format: "auto" });
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+
+    expect(parsed.value.format).toBe("vtt");
+    expect(parsed.value.cues).toHaveLength(2);
+    expect(parsed.value.cues[0]).toEqual({
+      startSeconds: 1,
+      timestampLabel: "00:01",
+      text: "Welcome to Almetia & Recall.",
+    });
+    expect(parsed.value.cues[1]).toEqual({
+      startSeconds: 3725,
+      timestampLabel: "1:02:05",
+      text: "Spaced repetition strengthens memory.",
+    });
+    expect(parsed.value.markdown).toBe(
+      "[00:01] Welcome to Almetia & Recall.\n\n[1:02:05] Spaced repetition strengthens memory.",
+    );
+    expect(parsed.value.sanitizedHtml).toContain("Almetia &amp; Recall.");
+    expect(parsed.value.wordCount).toBe(9);
+  });
+
+  test("parses SubRip (.srt) and strips XSS payloads from cues [prop:b26-youtube-transcript-attach]", () => {
+    const srt = [
+      "1",
+      "00:00:10,000 --> 00:00:14,000",
+      "<i>First idea</i> <script>alert(1)</script><img src=x onerror=alert(2)>",
+      "",
+      "2",
+      "00:01:20,500 --> 00:01:25,000",
+      '{\\an8}Click <a href="javascript:evil()">here</a> safely.',
+    ].join("\r\n");
+
+    const parsed = parseTranscript({
+      content: srt,
+      format: "auto",
+      filename: "lecture.srt",
+    });
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+
+    expect(parsed.value.format).toBe("srt");
+    expect(parsed.value.cues).toHaveLength(2);
+    expect(parsed.value.markdown).not.toContain("<script");
+    expect(parsed.value.markdown).not.toContain("onerror");
+    expect(parsed.value.markdown).not.toContain("javascript:");
+    expect(parsed.value.sanitizedHtml).not.toContain("<script");
+    expect(parsed.value.sanitizedHtml).not.toContain("onerror");
+    expect(parsed.value.sanitizedHtml).not.toContain("javascript:");
+    expect(parsed.value.cues[0]?.text).toBe("First idea");
+    expect(parsed.value.cues[1]?.text).toBe("Click here safely.");
+  });
+
+  test("parses plain text and YouTube open-tab alternating timestamp lines", () => {
+    const clipperDump = [
+      "0:12",
+      "Systems thinking starts with boundaries.",
+      "1:05",
+      "Feedback loops shape long-term behavior.",
+    ].join("\n");
+
+    const parsed = parseTranscript({ content: clipperDump, format: "txt" });
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+
+    expect(parsed.value.format).toBe("txt");
+    expect(parsed.value.cues).toEqual([
+      {
+        startSeconds: 12,
+        timestampLabel: "00:12",
+        text: "Systems thinking starts with boundaries.",
+      },
+      {
+        startSeconds: 65,
+        timestampLabel: "01:05",
+        text: "Feedback loops shape long-term behavior.",
+      },
+    ]);
+    expect(parsed.value.markdown).toBe(
+      "[00:12] Systems thinking starts with boundaries.\n\n[01:05] Feedback loops shape long-term behavior.",
+    );
+  });
+
+  test("rejects empty transcripts and payloads larger than 2 MB", () => {
+    const empty = parseTranscript({ content: "   \n  " });
+    expect(empty.ok).toBe(false);
+    if (!empty.ok) {
+      expect(empty.code).toBe("empty_transcript");
+    }
+
+    const oversized = parseTranscript({
+      content: "a".repeat(MAX_TRANSCRIPT_BYTES + 1),
+      format: "txt",
+    });
+    expect(oversized.ok).toBe(false);
+    if (!oversized.ok) {
+      expect(oversized.code).toBe("transcript_too_large");
+    }
+  });
+});
