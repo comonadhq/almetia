@@ -11,6 +11,7 @@ import { AgentGrantsManager } from "@/components/settings/agent-grants-manager";
 import { BillingCard } from "@/components/settings/billing-card";
 import { DeleteSpaceCard } from "@/components/settings/delete-space-card";
 import { ExportRestoreCard } from "@/components/settings/export-restore-card";
+import { TelegramBotCard } from "@/components/settings/telegram-bot-card";
 import { TokensManager } from "@/components/settings/tokens-manager";
 import { WeeklyLoopCard } from "@/components/settings/weekly-loop-card";
 
@@ -49,6 +50,8 @@ export default function SettingsPage() {
       <AgentGrantsManager />
 
       <ExportRestoreCard />
+
+      <TelegramBotCard />
 
       <Card>
         <CardHeader>

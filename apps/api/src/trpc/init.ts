@@ -14,6 +14,7 @@ import {
 import type { BillingDeps } from "../services/billing";
 import type { SpaceDeleteDeps } from "../services/export";
 import type { FeedFetcherFn } from "../services/feeds";
+import type { TelegramDeps } from "../services/telegram";
 import {
   type AgentPolicy,
   enforceGrantBoundary,
@@ -60,6 +61,7 @@ export interface TrpcContext {
   readonly spaceDeleteDeps?: SpaceDeleteDeps | undefined;
   readonly billingDeps?: BillingDeps | undefined;
   readonly feedFetcher?: FeedFetcherFn | undefined;
+  readonly telegramDeps?: TelegramDeps | undefined;
   readonly oauthResource?: string;
   readonly nowMs?: (() => number) | undefined;
 }

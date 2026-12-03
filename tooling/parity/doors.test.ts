@@ -9,6 +9,7 @@ const ALLOWED_LAPSED_MUTATIONS = new Set([
   "grants.revoke",
   "space.delete",
   "space.revokeToken",
+  "telegram.unlink",
 ]);
 
 describe("parity:doors [control:parity-doors]", () => {
@@ -120,5 +121,17 @@ describe("parity:doors [control:parity-doors]", () => {
     expect(byPath.get("review.resolvePendingAgentReview")?.lapsedAccess).toBe(
       "block",
     );
+    expect(byPath.get("telegram.status")?.agentPolicy).toEqual({
+      access: "owner_only",
+    });
+    expect(byPath.get("telegram.status")?.lapsedAccess).toBe("allow");
+    expect(byPath.get("telegram.createLinkToken")?.agentPolicy).toEqual({
+      access: "owner_only",
+    });
+    expect(byPath.get("telegram.createLinkToken")?.lapsedAccess).toBe("block");
+    expect(byPath.get("telegram.unlink")?.agentPolicy).toEqual({
+      access: "owner_only",
+    });
+    expect(byPath.get("telegram.unlink")?.lapsedAccess).toBe("allow");
   });
 });

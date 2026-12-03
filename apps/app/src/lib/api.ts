@@ -72,6 +72,12 @@ import {
   type SpaceSettingsUpdateInput,
   SYNC_PUSH_OP_KINDS,
   type SyncPushOpInput,
+  type TelegramCreateLinkTokenResult,
+  TelegramCreateLinkTokenResultSchema,
+  type TelegramStatus,
+  TelegramStatusSchema,
+  type TelegramUnlinkResult,
+  TelegramUnlinkResultSchema,
   type TriageState,
   TriageStateSchema,
   type WeeklyLoopMetrics,
@@ -2463,5 +2469,32 @@ export function importOpmlFeeds(
           : {}),
       }),
     FeedImportOpmlResultSchema,
+  );
+}
+
+export function fetchTelegramStatus(
+  client: AlmetiaApiClient,
+): Promise<TelegramStatus> {
+  return runTrpc(
+    () => client.trpc.telegram.status.query(),
+    TelegramStatusSchema,
+  );
+}
+
+export function createTelegramLinkToken(
+  client: AlmetiaApiClient,
+): Promise<TelegramCreateLinkTokenResult> {
+  return runTrpc(
+    () => client.trpc.telegram.createLinkToken.mutate(),
+    TelegramCreateLinkTokenResultSchema,
+  );
+}
+
+export function unlinkTelegramBot(
+  client: AlmetiaApiClient,
+): Promise<TelegramUnlinkResult> {
+  return runTrpc(
+    () => client.trpc.telegram.unlink.mutate(),
+    TelegramUnlinkResultSchema,
   );
 }

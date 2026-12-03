@@ -14,7 +14,7 @@ create table public.sources (
   constraint sources_pkey primary key (id),
   constraint sources_space_id_fkey foreign key (space_id) references public.spaces (id) on delete cascade,
   constraint sources_kind_check check (
-    kind in ('kindle_cloud', 'kindle_usb', 'readwise_import', 'web_clip', 'apple_books', 'kobo', 'newsletter', 'manual', 'rss')
+    kind in ('kindle_cloud', 'kindle_usb', 'readwise_import', 'web_clip', 'apple_books', 'kobo', 'newsletter', 'manual', 'rss', 'telegram')
   )
 );
 

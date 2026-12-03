@@ -46,12 +46,15 @@ import {
   findDocumentByCanonicalUrl,
   insertOpmlFeedSourcesInTx,
   materializeFeedEntryDocumentInTx,
+  materializeTelegramTextHighlightInTx,
+  materializeTelegramUrlsInTx,
   parseResendEmailAttachmentList,
   persistImportBatch,
   type ResendEmailAttachmentMeta,
   resolveEmailProjectAliasInTx,
   RetryableAttachmentDownloadError,
   sanitizeMarkdown,
+  TelegramCapturePayloadSchema,
 } from "@almetia/domain-ingestion";
 import {
   dispatchJobResult,
@@ -670,6 +673,7 @@ async function parseImportBatchFromCapture(
     case "note":
     case "rss":
     case "opml":
+    case "telegram":
       return null;
     default: {
       const exhaustive: never = provider;
@@ -1908,6 +1912,212 @@ export async function executeCaptureReplay(
         captureEventId: payload.captureEventId,
         resultDocumentId: replayed.documentId,
       };
+    }
+
+    if (provider === "telegram") {
+      const tg = TelegramCapturePayloadSchema.parse(loaded.payload);
+      if (tg.kind === "telegram_urls") {
+        const prepared = await withSpaceTransaction(
+          deps.spaceDb,
+          { userId: ownerId, role: "authenticated" },
+          async (tx) => {
+            const locked = await tx
+              .select({
+                id: captureEvents.id,
+                retryCount: captureEvents.retryCount,
+              })
+              .from(captureEvents)
+              .where(
+                and(
+                  eq(captureEvents.spaceId, payload.spaceId),
+                  eq(captureEvents.id, payload.captureEventId),
+                  eq(captureEvents.state, "processing"),
+                  eq(captureEvents.claimToken, payload.claimToken),
+                ),
+              )
+              .limit(1);
+            const activeEvent = locked[0];
+            if (activeEvent === undefined) {
+              throw new CaptureFencedOutError();
+            }
+
+            let activeProjectId: string | null = null;
+            let resolvedToInbox = loaded.resolvedToInbox;
+            if (loaded.destinationProjectId !== null) {
+              const dest = await resolveReplayDestinationProject(
+                tx,
+                payload.spaceId,
+                loaded.destinationProjectId,
+                loaded.fallbackToInbox,
+                loaded.resolvedToInbox,
+              );
+              activeProjectId = dest.activeProjectId;
+              resolvedToInbox = dest.resolvedToInbox;
+            } else if (tg.projectAlias !== null) {
+              const aliasRes = await resolveEmailProjectAliasInTx(
+                tx,
+                payload.spaceId,
+                tg.projectAlias,
+              );
+              activeProjectId = aliasRes.activeProjectId;
+              resolvedToInbox =
+                loaded.resolvedToInbox || aliasRes.resolvedToInbox;
+            }
+            const materialized = await materializeTelegramUrlsInTx(tx, {
+              spaceId: payload.spaceId,
+              payload: tg,
+              activeProjectId,
+            });
+            return {
+              materialized,
+              retryCount: activeEvent.retryCount,
+              activeProjectId,
+              resolvedToInbox,
+            };
+          },
+        );
+
+        const retriedIds = new Set(prepared.materialized.retriedDocumentIds);
+        const failedDispatchIds: string[] = [];
+        for (const documentId of prepared.materialized.cacheUrlDocumentIds) {
+          if (deps.jobTransport !== undefined) {
+            const needsRetryNonce =
+              retriedIds.has(documentId) || prepared.retryCount > 0;
+            const dispatched = await dispatchJobResult(
+              deps.jobTransport,
+              "document.cache_url",
+              {
+                spaceId: payload.spaceId,
+                documentId,
+              },
+              needsRetryNonce
+                ? { retryNonce: `tg-replay:${payload.claimToken}` }
+                : undefined,
+            );
+            if (!dispatched.ok) {
+              failedDispatchIds.push(documentId);
+            }
+          } else {
+            await executeCacheDocumentUrl(
+              { spaceId: payload.spaceId, documentId },
+              deps,
+            );
+          }
+        }
+
+        if (failedDispatchIds.length > 0) {
+          const errorMessage = `Failed to enqueue document.cache_url for ${String(failedDispatchIds.length)} Document(s)`;
+          const markedFailed = await withSpaceTransaction(
+            deps.spaceDb,
+            { userId: ownerId, role: "authenticated" },
+            (tx) =>
+              finishCaptureFailed(tx, {
+                spaceId: payload.spaceId,
+                eventId: payload.captureEventId,
+                claimToken: payload.claimToken,
+                errorCode: "dispatch_failed",
+                errorMessage,
+                resolvedToInbox: prepared.resolvedToInbox,
+              }),
+          );
+          return markedFailed
+            ? {
+                outcome: "failed",
+                captureEventId: payload.captureEventId,
+                errorCode: "dispatch_failed",
+                errorMessage,
+              }
+            : {
+                outcome: "fenced_out",
+                captureEventId: payload.captureEventId,
+              };
+        }
+
+        const completed = await withSpaceTransaction(
+          deps.spaceDb,
+          { userId: ownerId, role: "authenticated" },
+          (tx) =>
+            finishCaptureComplete(tx, {
+              spaceId: payload.spaceId,
+              eventId: payload.captureEventId,
+              claimToken: payload.claimToken,
+              resultDocumentId: prepared.materialized.firstDocumentId,
+              resultSummary: {
+                sourceId: prepared.materialized.sourceId,
+                documentsCreated: prepared.materialized.documentsCreated,
+                documentsMatched: prepared.materialized.documentsMatched,
+                documentIds: prepared.materialized.documentIds,
+                projectId: prepared.activeProjectId,
+              },
+              resolvedToInbox: prepared.resolvedToInbox,
+            }),
+        );
+        if (!completed) {
+          throw new CaptureFencedOutError();
+        }
+
+        return {
+          outcome: "completed",
+          captureEventId: payload.captureEventId,
+          resultDocumentId: prepared.materialized.firstDocumentId,
+        };
+      }
+
+      const embedding = await embedReplaySearchText(tg.text);
+      return await withSpaceTransaction(
+        deps.spaceDb,
+        { userId: ownerId, role: "authenticated" },
+        async (tx) => {
+          let activeProjectId: string | null = null;
+          let resolvedToInbox = loaded.resolvedToInbox;
+          if (loaded.destinationProjectId !== null) {
+            const dest = await resolveReplayDestinationProject(
+              tx,
+              payload.spaceId,
+              loaded.destinationProjectId,
+              loaded.fallbackToInbox,
+              loaded.resolvedToInbox,
+            );
+            activeProjectId = dest.activeProjectId;
+            resolvedToInbox = dest.resolvedToInbox;
+          } else if (tg.projectAlias !== null) {
+            const aliasRes = await resolveEmailProjectAliasInTx(
+              tx,
+              payload.spaceId,
+              tg.projectAlias,
+            );
+            activeProjectId = aliasRes.activeProjectId;
+            resolvedToInbox =
+              loaded.resolvedToInbox || aliasRes.resolvedToInbox;
+          }
+          const materialized = await materializeTelegramTextHighlightInTx(tx, {
+            spaceId: payload.spaceId,
+            payload: tg,
+            activeProjectId,
+            embedding: embedding.length === 1536 ? embedding : null,
+          });
+          const ok = await finishCaptureComplete(tx, {
+            spaceId: payload.spaceId,
+            eventId: payload.captureEventId,
+            claimToken: payload.claimToken,
+            resultHighlightId: materialized.highlightId,
+            resultSummary: {
+              highlightId: materialized.highlightId,
+              created: materialized.created,
+              projectId: activeProjectId,
+            },
+            resolvedToInbox,
+          });
+          if (!ok) {
+            throw new CaptureFencedOutError();
+          }
+          return {
+            outcome: "completed",
+            captureEventId: payload.captureEventId,
+            resultHighlightId: materialized.highlightId,
+          };
+        },
+      );
     }
 
     const payloadUploadId =

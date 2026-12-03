@@ -586,6 +586,7 @@ describe("pilot-m3 B11 sync.push and capture_events pull end-to-end journey", ()
       "metrics_weekly_loop",
       "space_me",
       "sync_pull",
+      "telegram_status",
     ]);
 
     const upgradedResp = await app.request("/v1/sync/push", {

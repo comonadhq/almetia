@@ -22,6 +22,7 @@ import { createRestApp } from "./rest/router";
 import { type BillingDeps, cancelStripePlan } from "./services/billing";
 import type { SpaceDeleteDeps } from "./services/export";
 import type { FeedFetcherFn } from "./services/feeds";
+import type { TelegramDeps } from "./services/telegram";
 import { appRouter, type AppRouter } from "./trpc/router";
 import {
   createInboundWebhookApp,
@@ -30,6 +31,7 @@ import {
   type FetchReceivedEmailFn,
 } from "./webhooks/resend-inbound";
 import { createStripeWebhookApp } from "./webhooks/stripe";
+import { createTelegramWebhookApp } from "./webhooks/telegram";
 
 export interface CreateApiAppOptions {
   readonly spaceDb: SpaceDb;
@@ -48,6 +50,7 @@ export interface CreateApiAppOptions {
   readonly spaceDelete?: SpaceDeleteDeps;
   readonly billing?: BillingDeps;
   readonly feedFetcher?: FeedFetcherFn;
+  readonly telegram?: TelegramDeps;
 }
 
 function viaForPath(pathname: string): DoorVia | null {
@@ -112,6 +115,14 @@ export function createApiApp(options: CreateApiAppOptions): Hono {
       ((input) => cancelStripePlan(options.spaceDb, input, options.billing)),
   };
 
+  const effectiveTelegramDeps: TelegramDeps | undefined =
+    options.telegram !== undefined || options.billing?.nowMs !== undefined
+      ? {
+          ...options.telegram,
+          nowMs: options.telegram?.nowMs ?? options.billing?.nowMs,
+        }
+      : undefined;
+
   const webhookApp = createInboundWebhookApp(options.spaceDb, {
     webhookSecret: options.resendWebhookSecret,
     resendApiKey: options.resendApiKey,
@@ -126,6 +137,12 @@ export function createApiApp(options: CreateApiAppOptions): Hono {
     billing: options.billing,
   });
   webhookApp.route("/", stripeWebhookApp);
+  const telegramWebhookApp = createTelegramWebhookApp(
+    options.spaceDb,
+    jobTransport,
+    effectiveTelegramDeps,
+  );
+  webhookApp.route("/", telegramWebhookApp);
   app.route("/webhooks", webhookApp);
 
   const { wellKnownApp, oauthApp } = createOAuthApps(
@@ -147,6 +164,7 @@ export function createApiApp(options: CreateApiAppOptions): Hono {
     options.billing,
     issuerBaseUrl,
     options.feedFetcher,
+    effectiveTelegramDeps,
   );
   app.route("/v1", restApp);
 
@@ -159,6 +177,7 @@ export function createApiApp(options: CreateApiAppOptions): Hono {
     options.billing,
     issuerBaseUrl,
     options.feedFetcher,
+    effectiveTelegramDeps,
   );
   app.route("/mcp", mcpApp);
 
@@ -184,6 +203,7 @@ export function createApiApp(options: CreateApiAppOptions): Hono {
         spaceDeleteDeps: effectiveSpaceDeleteDeps,
         billingDeps: options.billing,
         feedFetcher: options.feedFetcher,
+        telegramDeps: effectiveTelegramDeps,
         oauthResource: `${issuerBaseUrl}/mcp`,
         nowMs: options.billing?.nowMs,
       }),

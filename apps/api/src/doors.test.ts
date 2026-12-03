@@ -180,6 +180,7 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       "metrics_weekly_loop",
       "space_me",
       "sync_pull",
+      "telegram_status",
     ]);
 
     const mcpCallMe = await app.request("/mcp", {
@@ -278,6 +279,9 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       "/space/tokens/revoke",
       "/sync/pull",
       "/sync/push",
+      "/telegram/link",
+      "/telegram/link-token",
+      "/telegram/status",
     ]);
 
     const meBeforeResp = await app.request("/v1/space/me", {
@@ -964,6 +968,7 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       "metrics_weekly_loop",
       "space_me",
       "sync_pull",
+      "telegram_status",
     ]);
 
     const uniq = Date.now();
@@ -1197,5 +1202,80 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       }),
     });
     expect(mismatchCreate.status).toBe(409);
+  });
+
+  test("exposes telegram.status, telegram.createLinkToken, and telegram.unlink consistently across /trpc, /v1, and /mcp [criterion:B25-CAPTURE-1]", async () => {
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.test", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+      telegram: {
+        botUsername: "AlmetiaDoorsBot",
+        webhookSecret: "doors-tg-secret",
+      },
+    });
+
+    const trpcStatus = await app.request("/trpc/telegram.status", {
+      headers: { authorization: `Bearer ${jwt1}` },
+    });
+    expect(trpcStatus.status).toBe(200);
+
+    const restStatus = await app.request("/v1/telegram/status", {
+      headers: { authorization: `Bearer ${jwt1}` },
+    });
+    expect(restStatus.status).toBe(200);
+    const restStatusJson = z
+      .object({
+        botConfigured: z.boolean(),
+        botUsername: z.string().nullable(),
+        linked: z.boolean(),
+      })
+      .parse(await restStatus.json());
+    expect(restStatusJson.botConfigured).toBe(true);
+    expect(restStatusJson.botUsername).toBe("AlmetiaDoorsBot");
+
+    const restToken = await app.request("/v1/telegram/link-token", {
+      method: "POST",
+      headers: { authorization: `Bearer ${jwt1}` },
+    });
+    expect(restToken.status).toBe(200);
+    const tokenJson = z
+      .object({
+        deepLinkUrl: z.url(),
+        botUsername: z.string(),
+      })
+      .parse(await restToken.json());
+    expect(tokenJson.deepLinkUrl).toContain(
+      "https://t.me/AlmetiaDoorsBot?start=",
+    );
+
+    const mcpResp = await app.request("/mcp", {
+      method: "POST",
+      headers: {
+        ...MCP_HEADERS,
+        authorization: `Bearer ${jwt1}`,
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "telegram_status",
+          arguments: {},
+        },
+      }),
+    });
+    expect(mcpResp.status).toBe(200);
+
+    const patStatus = await app.request("/v1/telegram/status", {
+      headers: { authorization: `Bearer ${patSpaceReadOnly}` },
+    });
+    expect(patStatus.status).toBe(200);
+
+    const restUnlink = await app.request("/v1/telegram/link", {
+      method: "DELETE",
+      headers: { authorization: `Bearer ${jwt1}` },
+    });
+    expect(restUnlink.status).toBe(200);
   });
 });

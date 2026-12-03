@@ -35,6 +35,7 @@ import type { BillingDeps } from "../services/billing";
 import type { SpaceDeleteDeps } from "../services/export";
 import type { FeedFetcherFn } from "../services/feeds";
 import { agentGrantAllows } from "../services/grants";
+import type { TelegramDeps } from "../services/telegram";
 import { createCallerFactory, extractTargetConflict } from "../trpc/init";
 import type { AppRouter } from "../trpc/router";
 import { buildRecipePrompt, eligibleMcpRecipePrompts } from "./prompts";
@@ -240,6 +241,7 @@ export function createMcpApp(
   billingDeps?: BillingDeps,
   issuerBaseUrl = "http://localhost:3602",
   feedFetcher?: FeedFetcherFn,
+  telegramDeps?: TelegramDeps,
 ): Hono {
   const mcpApp = new Hono();
   const createCaller = createCallerFactory(router);
@@ -286,6 +288,7 @@ export function createMcpApp(
       spaceDeleteDeps,
       billingDeps,
       feedFetcher,
+      telegramDeps,
       oauthResource: `${issuerBaseUrl}/mcp`,
       nowMs: billingDeps?.nowMs,
     });
