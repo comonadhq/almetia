@@ -32,6 +32,10 @@
       "obligation": "B27-ISOLATION-1"
     },
     {
+      "path": "packages/jobs/src/*",
+      "obligation": "B27-DELIVERY-1"
+    },
+    {
       "path": "apps/api/src/**",
       "obligation": "B27-DELIVERY-1"
     },

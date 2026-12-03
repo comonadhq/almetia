@@ -273,4 +273,37 @@ describe("@almetia/jobs [criterion:JOB-1] [control:trigger-ids-only]", () => {
     );
     expect(rejected._tag).toBe("Left");
   });
+
+  test("recall.daily_digest accepts optional deliveryId UUID while rejecting non-ID fields", async () => {
+    const transport = createInMemoryJobTransport();
+    const deliveryId = "66666666-6666-4666-8666-666666666666";
+
+    await Effect.runPromise(
+      dispatchJob(transport, "recall.daily_digest", {
+        spaceId: SPACE_ID,
+      }),
+    );
+    await Effect.runPromise(
+      dispatchJob(transport, "recall.daily_digest", {
+        spaceId: SPACE_ID,
+        deliveryId,
+      }),
+    );
+
+    expect(transport.runs[0]?.payload).toEqual({ spaceId: SPACE_ID });
+    expect(transport.runs[1]?.payload).toEqual({
+      spaceId: SPACE_ID,
+      deliveryId,
+    });
+
+    const rejected = await Effect.runPromise(
+      Effect.either(
+        dispatchJob(transport, "recall.daily_digest", {
+          spaceId: SPACE_ID,
+          digestDate: "2026-12-08",
+        }),
+      ),
+    );
+    expect(rejected._tag).toBe("Left");
+  });
 });

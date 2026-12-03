@@ -30,6 +30,7 @@ import {
 import { logError, logInfo } from "@almetia/logger";
 import {
   type DigestChannel,
+  DigestChannelSchema,
   fromSubjectColumns,
   isSpaceEntitled,
   type ItemSubject,
@@ -84,10 +85,12 @@ export type TaskSendDigestTelegramFn = (
 
 export interface DailyDigestPayload {
   readonly spaceId: string;
+  readonly deliveryId?: string | undefined;
 }
 
 export interface DigestRecoveryScheduleInput {
   readonly spaceId: string;
+  readonly deliveryId: string;
   readonly digestDate: string;
   readonly delayUntil: Date;
   readonly idempotencyKey: string;
@@ -119,6 +122,7 @@ export interface DigestChannelDeliveryOutcome {
   readonly reason: string | null;
   readonly retryable: boolean;
   readonly reclaimAfterIso: string | null;
+  readonly inFlightDeliveryId: string | null;
 }
 
 export interface DailyDigestRunResult {
@@ -611,9 +615,57 @@ export async function executeDailyDigest(
     };
   }
 
-  const digestDate =
+  let digestDate =
     deps.digestDateOverride ??
     resolveLocalScheduleSlot(now, preferences.timezone).digestDate;
+  let effectiveChannels: readonly DigestChannel[] = targetChannels;
+
+  if (payload.deliveryId !== undefined) {
+    const targetDeliveryId = payload.deliveryId;
+    const slotRow = await withSpaceTransaction(
+      deps.spaceDb,
+      { userId: spaceRow.owner_id, role: "authenticated" },
+      async (tx) => {
+        const rows = await tx
+          .select({
+            digestDate: digestDeliveries.digestDate,
+            channel: digestDeliveries.channel,
+          })
+          .from(digestDeliveries)
+          .where(
+            and(
+              eq(digestDeliveries.spaceId, payload.spaceId),
+              eq(digestDeliveries.id, targetDeliveryId),
+            ),
+          )
+          .limit(1);
+        return rows[0];
+      },
+    );
+    if (slotRow === undefined) {
+      return {
+        spaceId: payload.spaceId,
+        digestDate: null,
+        status: "skipped",
+        reason: "delivery_not_found",
+        itemCount: 0,
+        channels: [],
+      };
+    }
+    const slotChannel = DigestChannelSchema.parse(slotRow.channel);
+    if (!targetChannels.includes(slotChannel)) {
+      return {
+        spaceId: payload.spaceId,
+        digestDate: slotRow.digestDate,
+        status: "skipped",
+        reason: "channel_disabled",
+        itemCount: 0,
+        channels: [],
+      };
+    }
+    digestDate = slotRow.digestDate;
+    effectiveChannels = [slotChannel];
+  }
 
   const digestPlan = await withSpaceTransaction(
     deps.spaceDb,
@@ -655,7 +707,7 @@ export async function executeDailyDigest(
 
   const channelOutcomes: DigestChannelDeliveryOutcome[] = [];
 
-  for (const channel of targetChannels) {
+  for (const channel of effectiveChannels) {
     const channelItems =
       channel === "telegram" ? digestPlan.telegramItems : digestPlan.items;
     if (channelItems.length === 0) {
@@ -667,6 +719,7 @@ export async function executeDailyDigest(
         reason: "empty_digest",
         retryable: false,
         reclaimAfterIso: null,
+        inFlightDeliveryId: null,
       });
       continue;
     }
@@ -679,6 +732,7 @@ export async function executeDailyDigest(
         reason: "missing_email",
         retryable: false,
         reclaimAfterIso: null,
+        inFlightDeliveryId: null,
       });
       continue;
     }
@@ -694,6 +748,7 @@ export async function executeDailyDigest(
         reason: "telegram_not_linked",
         retryable: false,
         reclaimAfterIso: null,
+        inFlightDeliveryId: null,
       });
       continue;
     }
@@ -737,6 +792,7 @@ export async function executeDailyDigest(
         }
         const existing = await tx
           .select({
+            id: digestDeliveries.id,
             status: digestDeliveries.status,
             updatedAt: digestDeliveries.updatedAt,
           })
@@ -754,6 +810,7 @@ export async function executeDailyDigest(
             kind: "skipped" as const,
             reason: "already_sent" as const,
             reclaimAfterIso: null,
+            inFlightDeliveryId: null,
           };
         }
         const existingUpdatedMs = existing[0]?.updatedAt.getTime() ?? nowValue;
@@ -765,6 +822,7 @@ export async function executeDailyDigest(
           kind: "skipped" as const,
           reason: "in_flight" as const,
           reclaimAfterIso: new Date(reclaimAtMs).toISOString(),
+          inFlightDeliveryId: existing[0]?.id ?? null,
         };
       },
     );
@@ -778,6 +836,7 @@ export async function executeDailyDigest(
         reason: claimResult.reason,
         retryable: false,
         reclaimAfterIso: claimResult.reclaimAfterIso,
+        inFlightDeliveryId: claimResult.inFlightDeliveryId,
       });
       continue;
     }
@@ -881,6 +940,7 @@ export async function executeDailyDigest(
         reason: sendResult.errorMessage,
         retryable,
         reclaimAfterIso: null,
+        inFlightDeliveryId: null,
       });
       continue;
     }
@@ -943,6 +1003,7 @@ export async function executeDailyDigest(
         reason: "stale_claim",
         retryable: false,
         reclaimAfterIso: null,
+        inFlightDeliveryId: null,
       });
       continue;
     }
@@ -955,6 +1016,7 @@ export async function executeDailyDigest(
       reason: null,
       retryable: false,
       reclaimAfterIso: null,
+      inFlightDeliveryId: null,
     });
   }
 
@@ -978,34 +1040,39 @@ export async function runDailyDigestTaskAttempt(
     (ch) =>
       ch.status === "skipped" &&
       ch.reason === "in_flight" &&
-      ch.reclaimAfterIso !== null,
+      ch.reclaimAfterIso !== null &&
+      ch.inFlightDeliveryId !== null,
   );
   if (
     inFlightChannels.length > 0 &&
     result.digestDate !== null &&
     deps.scheduleRecovery !== undefined
   ) {
-    const earliestReclaimMs = Math.min(
-      ...inFlightChannels.map((ch) => Date.parse(ch.reclaimAfterIso ?? "")),
-    );
-    const delayUntil = new Date(
-      Number.isFinite(earliestReclaimMs)
-        ? earliestReclaimMs
-        : (deps.nowMs ?? Date.now)() +
-            (deps.staleSendingTimeoutMs ?? STALE_SENDING_TIMEOUT_MS) +
-            RECLAIM_SAFETY_BUFFER_MS,
-    );
-    const idempotencyKey = computeJobIdempotencyKey(
-      "recall.daily_digest",
-      { spaceId: payload.spaceId },
-      `${result.digestDate}:reclaim:${delayUntil.toISOString()}`,
-    );
-    await deps.scheduleRecovery({
-      spaceId: payload.spaceId,
-      digestDate: result.digestDate,
-      delayUntil,
-      idempotencyKey,
-    });
+    for (const ch of inFlightChannels) {
+      if (ch.inFlightDeliveryId === null || ch.reclaimAfterIso === null) {
+        continue;
+      }
+      const parsedMs = Date.parse(ch.reclaimAfterIso);
+      const delayUntil = new Date(
+        Number.isFinite(parsedMs)
+          ? parsedMs
+          : (deps.nowMs ?? Date.now)() +
+              (deps.staleSendingTimeoutMs ?? STALE_SENDING_TIMEOUT_MS) +
+              RECLAIM_SAFETY_BUFFER_MS,
+      );
+      const idempotencyKey = computeJobIdempotencyKey(
+        "recall.daily_digest",
+        { spaceId: payload.spaceId, deliveryId: ch.inFlightDeliveryId },
+        `${result.digestDate}:reclaim:${delayUntil.toISOString()}`,
+      );
+      await deps.scheduleRecovery({
+        spaceId: payload.spaceId,
+        deliveryId: ch.inFlightDeliveryId,
+        digestDate: result.digestDate,
+        delayUntil,
+        idempotencyKey,
+      });
+    }
   }
   if (result.channels.some((ch) => ch.status === "failed" && ch.retryable)) {
     throw new DigestDeliveryRetryableError(result);
@@ -1095,12 +1162,14 @@ export async function executeScheduledDigests(
     deps.spaceId !== undefined
       ? await deps.spaceDb.client<
           {
+            readonly delivery_id: string;
             readonly space_id: string;
             readonly digest_date: string;
             readonly channel: string;
           }[]
         >`
-          select distinct
+          select
+            id::text as delivery_id,
             space_id::text as space_id,
             digest_date,
             channel
@@ -1108,33 +1177,48 @@ export async function executeScheduledDigests(
           where space_id = ${deps.spaceId}::uuid
             and status = 'sending'
             and updated_at < ${staleSendingCutoffIso}::timestamptz
+          order by updated_at asc
         `
       : await deps.spaceDb.client<
           {
+            readonly delivery_id: string;
             readonly space_id: string;
             readonly digest_date: string;
             readonly channel: string;
           }[]
         >`
-          select distinct
+          select
+            id::text as delivery_id,
             space_id::text as space_id,
             digest_date,
             channel
           from public.digest_deliveries
           where status = 'sending'
             and updated_at < ${staleSendingCutoffIso}::timestamptz
+          order by updated_at asc
         `;
 
-  const staleChannelsBySpaceDate = new Map<string, Set<string>>();
+  const staleBySpace = new Map<
+    string,
+    {
+      readonly deliveryId: string;
+      readonly digestDate: string;
+      readonly channel: string;
+    }[]
+  >();
   for (const stale of staleRows) {
-    const key = `${stale.space_id}:${stale.digest_date}`;
-    const set = staleChannelsBySpaceDate.get(key) ?? new Set<string>();
-    set.add(stale.channel);
-    staleChannelsBySpaceDate.set(key, set);
+    const list = staleBySpace.get(stale.space_id) ?? [];
+    list.push({
+      deliveryId: stale.delivery_id,
+      digestDate: stale.digest_date,
+      channel: stale.channel,
+    });
+    staleBySpace.set(stale.space_id, list);
   }
 
   let dispatchedJobs = 0;
-  const failedSpaceIds: string[] = [];
+  let failedDispatches = 0;
+  const failedSpaceIdSet = new Set<string>();
   let skippedLapsed = 0;
   let skippedNotDue = 0;
 
@@ -1153,44 +1237,68 @@ export async function executeScheduledDigests(
 
     const preferences = parseSpaceSettings(row.settings).digest;
     const dueSlot = isDigestDueAt(preferences, now);
-    const staleChannels = staleChannelsBySpaceDate.get(
-      `${row.space_id}:${dueSlot.digestDate}`,
+    const eligibleStaleSlots = (staleBySpace.get(row.space_id) ?? []).filter(
+      (stale) =>
+        ((stale.channel === "email" && preferences.channels.email) ||
+          (stale.channel === "telegram" && preferences.channels.telegram)) &&
+        !(dueSlot.due && stale.digestDate === dueSlot.digestDate),
     );
-    const hasStaleSending =
-      staleChannels !== undefined &&
-      ((preferences.channels.email && staleChannels.has("email")) ||
-        (preferences.channels.telegram && staleChannels.has("telegram")));
-    if (!dueSlot.due && !hasStaleSending) {
+    if (!dueSlot.due && eligibleStaleSlots.length === 0) {
       skippedNotDue += 1;
       continue;
     }
 
-    const retryNonce = dueSlot.due
-      ? `${dueSlot.digestDate}:h${String(dueSlot.localHour)}`
-      : `${dueSlot.digestDate}:reclaim:h${String(dueSlot.localHour)}`;
-    const exit = await Effect.runPromiseExit(
-      dispatchJob(
-        deps.jobTransport,
-        "recall.daily_digest",
-        { spaceId: row.space_id },
-        { retryNonce },
-      ),
-    );
-    if (Exit.isSuccess(exit)) {
-      dispatchedJobs += 1;
-    } else {
-      failedSpaceIds.push(row.space_id);
-      logError("task.recall.daily_digest_schedule.dispatch_failed", {
-        spaceId: row.space_id,
-      });
+    if (dueSlot.due) {
+      const exit = await Effect.runPromiseExit(
+        dispatchJob(
+          deps.jobTransport,
+          "recall.daily_digest",
+          { spaceId: row.space_id },
+          {
+            retryNonce: `${dueSlot.digestDate}:h${String(dueSlot.localHour)}`,
+          },
+        ),
+      );
+      if (Exit.isSuccess(exit)) {
+        dispatchedJobs += 1;
+      } else {
+        failedDispatches += 1;
+        failedSpaceIdSet.add(row.space_id);
+        logError("task.recall.daily_digest_schedule.dispatch_failed", {
+          spaceId: row.space_id,
+        });
+      }
+    }
+
+    for (const stale of eligibleStaleSlots) {
+      const exit = await Effect.runPromiseExit(
+        dispatchJob(
+          deps.jobTransport,
+          "recall.daily_digest",
+          { spaceId: row.space_id, deliveryId: stale.deliveryId },
+          {
+            retryNonce: `reclaim:${stale.deliveryId}:h${String(dueSlot.localHour)}`,
+          },
+        ),
+      );
+      if (Exit.isSuccess(exit)) {
+        dispatchedJobs += 1;
+      } else {
+        failedDispatches += 1;
+        failedSpaceIdSet.add(row.space_id);
+        logError("task.recall.daily_digest_schedule.dispatch_failed", {
+          spaceId: row.space_id,
+          deliveryId: stale.deliveryId,
+        });
+      }
     }
   }
 
   return {
     scannedSpaces: rows.length,
     dispatchedJobs,
-    failedDispatches: failedSpaceIds.length,
-    failedSpaceIds,
+    failedDispatches,
+    failedSpaceIds: [...failedSpaceIdSet],
     skippedLapsed,
     skippedNotDue,
   };
@@ -1224,10 +1332,15 @@ export const recallDailyDigestTask = schemaTask({
       const result = await runDailyDigestTaskAttempt(payload, {
         spaceDb,
         appBaseUrl: process.env.ALMETIA_APP_URL,
-        scheduleRecovery: async ({ spaceId, delayUntil, idempotencyKey }) => {
+        scheduleRecovery: async ({
+          spaceId,
+          deliveryId,
+          delayUntil,
+          idempotencyKey,
+        }) => {
           await tasks.trigger(
             "recall.daily_digest",
-            { spaceId },
+            { spaceId, deliveryId },
             {
               delay: delayUntil,
               idempotencyKey,

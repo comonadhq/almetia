@@ -182,6 +182,7 @@ describe("B27 recall.daily_digest task and hourly schedule [criterion:B27-DELIVE
         reason: "Resend returned HTTP 503",
         retryable: true,
         reclaimAfterIso: null,
+        inFlightDeliveryId: null,
       },
       {
         channel: "telegram",
@@ -191,6 +192,7 @@ describe("B27 recall.daily_digest task and hourly schedule [criterion:B27-DELIVE
         reason: null,
         retryable: false,
         reclaimAfterIso: null,
+        inFlightDeliveryId: null,
       },
     ]);
     expect(sentEmails).toHaveLength(0);
@@ -222,6 +224,7 @@ describe("B27 recall.daily_digest task and hourly schedule [criterion:B27-DELIVE
         reason: null,
         retryable: false,
         reclaimAfterIso: null,
+        inFlightDeliveryId: null,
       },
       {
         channel: "telegram",
@@ -231,6 +234,7 @@ describe("B27 recall.daily_digest task and hourly schedule [criterion:B27-DELIVE
         reason: "already_sent",
         retryable: false,
         reclaimAfterIso: null,
+        inFlightDeliveryId: null,
       },
     ]);
     expect(sentEmails).toHaveLength(1);
@@ -396,6 +400,7 @@ describe("B27 recall.daily_digest task and hourly schedule [criterion:B27-DELIVE
         reason: "missing_email",
         retryable: false,
         reclaimAfterIso: null,
+        inFlightDeliveryId: null,
       },
     ]);
 
@@ -480,6 +485,7 @@ describe("B27 recall.daily_digest task and hourly schedule [criterion:B27-DELIVE
           reason: "Resend returned HTTP 503",
           retryable: true,
           reclaimAfterIso: null,
+          inFlightDeliveryId: null,
         },
         {
           channel: "telegram",
@@ -489,6 +495,7 @@ describe("B27 recall.daily_digest task and hourly schedule [criterion:B27-DELIVE
           reason: null,
           retryable: false,
           reclaimAfterIso: null,
+          inFlightDeliveryId: null,
         },
       ]);
     }
@@ -519,6 +526,7 @@ describe("B27 recall.daily_digest task and hourly schedule [criterion:B27-DELIVE
         reason: null,
         retryable: false,
         reclaimAfterIso: null,
+        inFlightDeliveryId: null,
       },
       {
         channel: "telegram",
@@ -528,6 +536,7 @@ describe("B27 recall.daily_digest task and hourly schedule [criterion:B27-DELIVE
         reason: "already_sent",
         retryable: false,
         reclaimAfterIso: null,
+        inFlightDeliveryId: null,
       },
     ]);
     expect(sentEmails).toHaveLength(1);
@@ -555,6 +564,7 @@ describe("B27 recall.daily_digest task and hourly schedule [criterion:B27-DELIVE
         reason: "Resend returned HTTP 403",
         retryable: false,
         reclaimAfterIso: null,
+        inFlightDeliveryId: null,
       },
       {
         channel: "telegram",
@@ -564,6 +574,7 @@ describe("B27 recall.daily_digest task and hourly schedule [criterion:B27-DELIVE
         reason: "telegram_not_configured",
         retryable: false,
         reclaimAfterIso: null,
+        inFlightDeliveryId: null,
       },
     ]);
   });
@@ -776,10 +787,12 @@ describe("B27 recall.daily_digest task and hourly schedule [criterion:B27-DELIVE
   });
 
   test("schedules delayed recovery for in_flight slots and sweeps stale sending rows from the hourly scheduler", async () => {
+    const abandonedId = randomUUID();
     const abandonedDate = "2026-12-07";
     const abandonedAt = new Date("2026-12-07T13:05:00.000Z");
 
     await spaceDb.db.insert(digestDeliveries).values({
+      id: abandonedId,
       spaceId: mainSpaceId,
       digestDate: abandonedDate,
       channel: "email",
@@ -843,6 +856,7 @@ describe("B27 recall.daily_digest task and hourly schedule [criterion:B27-DELIVE
     expect(hourlyReclaimScan.skippedNotDue).toBe(0);
     expect(offHourTransport.runs[0]?.payload).toEqual({
       spaceId: mainSpaceId,
+      deliveryId: abandonedId,
     });
 
     const delayedRun = await runDailyDigestTaskAttempt(
@@ -873,5 +887,108 @@ describe("B27 recall.daily_digest task and hourly schedule [criterion:B27-DELIVE
     expect(sentEmails).toHaveLength(1);
     expect(sentTelegrams).toHaveLength(1);
     expect(scheduledRecoveries).toHaveLength(1);
+  });
+
+  test("preserves original deliveryId and digestDate across local midnight for delayed recovery and hourly sweeps", async () => {
+    const preMidnightDate = "2026-12-08";
+    const abandonedEmailId = randomUUID();
+    const abandonedAt = new Date("2026-12-09T04:55:00.000Z");
+
+    await spaceDb.db.insert(digestDeliveries).values({
+      id: abandonedEmailId,
+      spaceId: mainSpaceId,
+      digestDate: preMidnightDate,
+      channel: "email",
+      status: "sending",
+      itemCount: 1,
+      createdAt: abandonedAt,
+      updatedAt: abandonedAt,
+    });
+
+    const scheduledRecoveries: DigestRecoveryScheduleInput[] = [];
+    const sentEmails: TaskSendDigestEmailInput[] = [];
+
+    await runDailyDigestTaskAttempt(
+      { spaceId: mainSpaceId },
+      {
+        spaceDb,
+        nowMs: () => Date.parse("2026-12-09T04:55:05.000Z"),
+        scheduleRecovery: async (input) => {
+          scheduledRecoveries.push(input);
+        },
+        sendEmail: async (input) => {
+          sentEmails.push(input);
+          return { messageId: "re_should_not_send_yet" };
+        },
+        sendTelegram: async () => ({ messageId: "tg_pre_midnight" }),
+      },
+    );
+
+    expect(scheduledRecoveries).toHaveLength(1);
+    const recovery = scheduledRecoveries[0];
+    expect(recovery?.deliveryId).toBe(abandonedEmailId);
+    expect(recovery?.digestDate).toBe(preMidnightDate);
+
+    const recoveredAcrossMidnight = await runDailyDigestTaskAttempt(
+      { spaceId: mainSpaceId, deliveryId: recovery?.deliveryId },
+      {
+        spaceDb,
+        nowMs: () => recovery?.delayUntil.getTime() ?? Date.now(),
+        scheduleRecovery: async (input) => {
+          scheduledRecoveries.push(input);
+        },
+        sendEmail: async (input) => {
+          sentEmails.push(input);
+          return { messageId: "re_cross_midnight" };
+        },
+        sendTelegram: async () => {
+          throw new Error("Telegram should not run during email slot recovery");
+        },
+      },
+    );
+
+    expect(recoveredAcrossMidnight.digestDate).toBe(preMidnightDate);
+    expect(recoveredAcrossMidnight.channels).toHaveLength(1);
+    expect(recoveredAcrossMidnight.channels[0]?.channel).toBe("email");
+    expect(recoveredAcrossMidnight.channels[0]?.status).toBe("sent");
+    expect(sentEmails).toHaveLength(1);
+    expect(sentEmails[0]?.subject).toContain(preMidnightDate);
+
+    const nextDayRows = await spaceDb.db
+      .select({ id: digestDeliveries.id })
+      .from(digestDeliveries)
+      .where(
+        and(
+          eq(digestDeliveries.spaceId, mainSpaceId),
+          eq(digestDeliveries.digestDate, "2026-12-09"),
+        ),
+      );
+    expect(nextDayRows).toHaveLength(0);
+
+    const sweepAbandonedId = randomUUID();
+    const sweepAbandonedAt = new Date("2026-12-10T04:55:00.000Z");
+    await spaceDb.db.insert(digestDeliveries).values({
+      id: sweepAbandonedId,
+      spaceId: mainSpaceId,
+      digestDate: "2026-12-09",
+      channel: "email",
+      status: "sending",
+      itemCount: 1,
+      createdAt: sweepAbandonedAt,
+      updatedAt: sweepAbandonedAt,
+    });
+
+    const sweepTransport = createInMemoryJobTransport();
+    const crossMidnightSweep = await executeScheduledDigests({
+      spaceDb,
+      jobTransport: sweepTransport,
+      spaceId: mainSpaceId,
+      nowMs: () => Date.parse("2026-12-10T06:00:00.000Z"),
+    });
+    expect(crossMidnightSweep.dispatchedJobs).toBe(1);
+    expect(sweepTransport.runs[0]?.payload).toEqual({
+      spaceId: mainSpaceId,
+      deliveryId: sweepAbandonedId,
+    });
   });
 });
