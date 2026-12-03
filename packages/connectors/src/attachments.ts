@@ -1409,6 +1409,10 @@ function extractTextFromPdfContentStream(
   const graphicsFontStack: (PdfFontDecoder | undefined)[] = [];
   let inText = false;
   let currentLine = "";
+  let pendingString: {
+    readonly bytes: Buffer;
+    readonly isHex: boolean;
+  } | null = null;
   let activeFontDecoder: PdfFontDecoder | undefined = initialFontDecoder;
   let mappedCount = 0;
   let unmappedCount = 0;
@@ -1594,9 +1598,10 @@ function extractTextFromPdfContentStream(
     if (
       ch === "E" &&
       streamText[i + 1] === "T" &&
-      (i === 0 || /\s/.test(streamText[i - 1] ?? "")) &&
-      (i + 2 >= streamText.length || /\s/.test(streamText[i + 2] ?? ""))
+      isPdfOpBoundary(streamText[i - 1]) &&
+      isPdfOpBoundary(streamText[i + 2])
     ) {
+      pendingString = null;
       if (!flushLine()) {
         return { ok: false, reason: "budget_exceeded" };
       }
@@ -1605,11 +1610,17 @@ function extractTextFromPdfContentStream(
       continue;
     }
 
+    if (ch === "<" && streamText[i + 1] === "<") {
+      const skippedDict = extractBalancedPdfDict(streamText, i);
+      if (skippedDict !== null) {
+        i += skippedDict.length;
+        continue;
+      }
+    }
+
     if (ch === "(") {
       const decoded = decodePdfLiteralBytes(streamText, i);
-      if (!appendDecoded(decoded.bytes, false)) {
-        return { ok: false, reason: "budget_exceeded" };
-      }
+      pendingString = { bytes: decoded.bytes, isHex: false };
       i = decoded.nextIndex;
       continue;
     }
@@ -1617,20 +1628,17 @@ function extractTextFromPdfContentStream(
     if (ch === "<" && streamText[i + 1] !== "<") {
       const close = streamText.indexOf(">", i + 1);
       if (close !== -1) {
-        if (
-          !appendDecoded(
-            decodePdfHexBytes(streamText.slice(i + 1, close)),
-            true,
-          )
-        ) {
-          return { ok: false, reason: "budget_exceeded" };
-        }
+        pendingString = {
+          bytes: decodePdfHexBytes(streamText.slice(i + 1, close)),
+          isHex: true,
+        };
         i = close + 1;
         continue;
       }
     }
 
     if (ch === "[") {
+      pendingString = null;
       i += 1;
       while (i < streamText.length && streamText[i] !== "]") {
         const inner = streamText[i];
@@ -1687,26 +1695,56 @@ function extractTextFromPdfContentStream(
     }
 
     if (
-      (ch === "T" &&
-        (streamText[i + 1] === "*" ||
-          streamText[i + 1] === "d" ||
-          streamText[i + 1] === "D" ||
-          streamText[i + 1] === "m")) ||
-      ch === "'"
+      ch === "T" &&
+      streamText[i + 1] === "j" &&
+      isPdfOpBoundary(streamText[i - 1]) &&
+      isPdfOpBoundary(streamText[i + 2])
     ) {
-      const prev = streamText[i - 1];
-      const step = ch === "'" ? 1 : 2;
-      const next = streamText[i + step];
-      if (
-        (i === 0 || /[\s)\]>]/.test(prev ?? "")) &&
-        (next === undefined || /[\s([<]/.test(next))
-      ) {
-        if (!flushLine()) {
+      if (pendingString !== null) {
+        const operand = pendingString;
+        pendingString = null;
+        if (!appendDecoded(operand.bytes, operand.isHex)) {
           return { ok: false, reason: "budget_exceeded" };
         }
-        i += step;
-        continue;
       }
+      i += 2;
+      continue;
+    }
+
+    if (
+      (ch === "'" || ch === '"') &&
+      isPdfOpBoundary(streamText[i - 1]) &&
+      isPdfOpBoundary(streamText[i + 1])
+    ) {
+      if (!flushLine()) {
+        return { ok: false, reason: "budget_exceeded" };
+      }
+      if (pendingString !== null) {
+        const operand = pendingString;
+        pendingString = null;
+        if (!appendDecoded(operand.bytes, operand.isHex)) {
+          return { ok: false, reason: "budget_exceeded" };
+        }
+      }
+      i += 1;
+      continue;
+    }
+
+    if (
+      ch === "T" &&
+      (streamText[i + 1] === "*" ||
+        streamText[i + 1] === "d" ||
+        streamText[i + 1] === "D" ||
+        streamText[i + 1] === "m") &&
+      isPdfOpBoundary(streamText[i - 1]) &&
+      isPdfOpBoundary(streamText[i + 2])
+    ) {
+      pendingString = null;
+      if (!flushLine()) {
+        return { ok: false, reason: "budget_exceeded" };
+      }
+      i += 2;
+      continue;
     }
 
     i += 1;

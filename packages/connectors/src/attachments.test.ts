@@ -947,4 +947,31 @@ describe("B24 +alias parsing, RFC 5322 allowlist, and bounded attachment extract
       expect(customRes.code).toBe("unsupported_encoding");
     }
   });
+
+  test("applies PDF single-quote and double-quote line breaks before showing operand text", () => {
+    const stream =
+      "BT /F1 12 Tf (First line) Tj (Second line) ' 0 0 (Third line) \" ET";
+    const pdfBytes = Buffer.from(
+      [
+        "%PDF-1.4",
+        "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj",
+        "2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj",
+        "3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R >> endobj",
+        `4 0 obj << /Length ${String(stream.length)} >> stream\n${stream}\nendstream endobj`,
+        "trailer << /Root 1 0 R >>",
+        "%%EOF",
+      ].join("\n"),
+      "latin1",
+    );
+
+    const res = extractEmailAttachment({
+      filename: "quote-ops.pdf",
+      contentType: "application/pdf",
+      bytes: pdfBytes,
+    });
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.markdownBody).toBe("First line\nSecond line\nThird line");
+    }
+  });
 });
