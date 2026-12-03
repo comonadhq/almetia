@@ -135,6 +135,7 @@ function extractHtmlTitle(html: string): string | null {
 const MAX_CMAP_RANGE_EXPANSION = 4_096;
 const MAX_CMAP_ENTRIES = 65_536;
 const MAX_CMAP_TOTAL_BYTES = 2 * 1024 * 1024;
+const MAX_PDF_PAGE_TREE_DEPTH = 64;
 
 interface PdfCMapEntry {
   readonly text: string;
@@ -1146,16 +1147,27 @@ function collectOrderedPdfPages(
 
   const pages: OrderedPdfPage[] = [];
   const visited = new Set<string>();
+  const stack: {
+    readonly key: string;
+    readonly depth: number;
+    readonly inheritedFonts: ReadonlyMap<string, PdfFontDecoder>;
+  }[] = [{ key: pagesRootKey, depth: 0, inheritedFonts: new Map() }];
 
-  const walk = (
-    nodeKey: string,
-    inheritedFonts: ReadonlyMap<string, PdfFontDecoder>,
-  ): FailedAttachmentExtraction | null => {
-    if (visited.has(nodeKey)) return null;
-    visited.add(nodeKey);
+  while (stack.length > 0) {
+    const frame = stack.pop();
+    if (frame === undefined) break;
+    if (frame.depth > MAX_PDF_PAGE_TREE_DEPTH) {
+      return {
+        ok: false,
+        code: "bomb_detected",
+        message: `PDF page tree exceeds maximum depth of ${String(MAX_PDF_PAGE_TREE_DEPTH)}`,
+      };
+    }
+    if (visited.has(frame.key)) continue;
+    visited.add(frame.key);
 
-    const node = objects.get(nodeKey);
-    if (node === undefined) return null;
+    const node = objects.get(frame.key);
+    if (node === undefined) continue;
 
     const ownFonts = resolveDirectResourcesFontMap(
       node.dictText,
@@ -1164,8 +1176,8 @@ function collectOrderedPdfPages(
     );
     const mergedFonts =
       ownFonts.size > 0
-        ? new Map([...inheritedFonts, ...ownFonts])
-        : inheritedFonts;
+        ? new Map([...frame.inheritedFonts, ...ownFonts])
+        : frame.inheritedFonts;
 
     const isPagesNode =
       /\/Type\s*\/Pages(?![a-zA-Z0-9_])/.test(node.dictText) ||
@@ -1173,11 +1185,18 @@ function collectOrderedPdfPages(
         !/\/Type\s*\/Page(?![a-zA-Z0-9_])/.test(node.dictText));
 
     if (isPagesNode) {
-      for (const kidKey of collectEntryRefs(node.dictText, "Kids", objects)) {
-        const err = walk(kidKey, mergedFonts);
-        if (err !== null) return err;
+      const kids = collectEntryRefs(node.dictText, "Kids", objects);
+      for (let idx = kids.length - 1; idx >= 0; idx -= 1) {
+        const kidKey = kids[idx];
+        if (kidKey !== undefined) {
+          stack.push({
+            key: kidKey,
+            depth: frame.depth + 1,
+            inheritedFonts: mergedFonts,
+          });
+        }
       }
-      return null;
+      continue;
     }
 
     if (/\/Type\s*\/Page(?![a-zA-Z0-9_])/.test(node.dictText)) {
@@ -1193,11 +1212,8 @@ function collectOrderedPdfPages(
         fontMap: mergedFonts,
       });
     }
-    return null;
-  };
+  }
 
-  const err = walk(pagesRootKey, new Map());
-  if (err !== null) return err;
   return { ok: true, pages };
 }
 

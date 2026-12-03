@@ -522,4 +522,37 @@ describe("B24 +alias parsing, RFC 5322 allowlist, and bounded attachment extract
       expect(res.markdownBody).toBe("First page\n\nSecond page\n\nThird page");
     }
   });
+
+  test("rejects deeply nested PDF page trees iteratively without overflowing the call stack", () => {
+    const depth = 8_000;
+    const parts: string[] = [
+      "%PDF-1.4",
+      "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj",
+    ];
+    for (let i = 2; i < depth + 2; i += 1) {
+      parts.push(
+        `${String(i)} 0 obj << /Type /Pages /Kids [${String(i + 1)} 0 R] /Count 1 >> endobj`,
+      );
+    }
+    const pageObjNum = depth + 2;
+    const contentObjNum = depth + 3;
+    const stream = "BT /F1 12 Tf (Deep page) Tj ET";
+    parts.push(
+      `${String(pageObjNum)} 0 obj << /Type /Page /Contents ${String(contentObjNum)} 0 R >> endobj`,
+    );
+    parts.push(
+      `${String(contentObjNum)} 0 obj << /Length ${String(stream.length)} >> stream\n${stream}\nendstream endobj`,
+    );
+    parts.push("trailer << /Root 1 0 R >>", "%%EOF");
+
+    const res = extractEmailAttachment({
+      filename: "deep-tree.pdf",
+      contentType: "application/pdf",
+      bytes: Buffer.from(parts.join("\n"), "latin1"),
+    });
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.code).toBe("bomb_detected");
+    }
+  });
 });
