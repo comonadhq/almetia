@@ -3,6 +3,7 @@ import http from "node:http";
 import net from "node:net";
 import {
   bootSpaceDb,
+  captureEvents,
   chunks,
   documents,
   documentSnapshots,
@@ -803,6 +804,185 @@ describe("apps/tasks cacheDocumentUrlTask [control:cache-terminal]", () => {
       hasTranscript: true,
       transcriptSource: "clipper",
       channelName: "Almetia Lectures",
+    });
+  });
+
+  test("preserves ready status and completes linked capture when transcript attaches during failing or stalled oEmbed fetch", async () => {
+    const [raceDoc] = await spaceDb.db
+      .insert(documents)
+      .values({
+        spaceId,
+        kind: "video",
+        title: "https://www.youtube.com/watch?v=ytB26Race01",
+        canonicalUrl: "https://www.youtube.com/watch?v=ytB26Race01",
+        fetchStatus: "pending",
+        metadata: {
+          provider: "youtube",
+          videoId: "ytB26Race01",
+          hasTranscript: false,
+        },
+      })
+      .returning({ id: documents.id });
+    if (raceDoc === undefined) {
+      throw new Error("Expected race YouTube Document");
+    }
+
+    const claimToken = crypto.randomUUID();
+    const [captureRow] = await spaceDb.db
+      .insert(captureEvents)
+      .values({
+        spaceId,
+        provider: "telegram",
+        idempotencyKey: `yt-race-${crypto.randomUUID()}`,
+        payloadDigest: "sha256:yt-race-test",
+        state: "processing",
+        payload: { url: "https://www.youtube.com/watch?v=ytB26Race01" },
+        claimToken,
+        leaseExpiresAt: new Date(Date.now() + 60_000),
+        resultDocumentId: raceDoc.id,
+        resolvedToInbox: true,
+      })
+      .returning({ id: captureEvents.id });
+    if (captureRow === undefined) {
+      throw new Error("Expected linked processing capture event");
+    }
+
+    let notifyFetchStarted: (() => void) | undefined;
+    const fetchStarted = new Promise<void>((resolve) => {
+      notifyFetchStarted = resolve;
+    });
+    let releaseFetch: (() => void) | undefined;
+    const fetchGate = new Promise<void>((resolve) => {
+      releaseFetch = resolve;
+    });
+
+    const failingOEmbedLayer = Layer.succeed(WebFetchService, {
+      fetchHtml: async () => {
+        notifyFetchStarted?.();
+        await fetchGate;
+        throw new Error("HTTP 500 oEmbed unavailable");
+      },
+    });
+
+    const fetchPromise = executeCacheDocumentUrl(
+      { spaceId, documentId: raceDoc.id },
+      { spaceDb, webFetchLayer: failingOEmbedLayer, aiLayer: FakeAiLayer },
+    );
+    await fetchStarted;
+
+    const [attachedSnap] = await spaceDb.db
+      .insert(documentSnapshots)
+      .values({
+        spaceId,
+        documentId: raceDoc.id,
+        markdownContent:
+          "[00:05] Transcript attached while oEmbed is fetching.",
+        sanitizedHtml:
+          '<p><span data-timestamp="5">[00:05]</span> Transcript attached while oEmbed is fetching.</p>',
+        extractedWith: "youtube_transcript_txt",
+        contentHash: "yt-race-transcript-hash",
+      })
+      .returning({ id: documentSnapshots.id });
+    if (attachedSnap === undefined) {
+      throw new Error("Expected attached transcript Snapshot");
+    }
+
+    await spaceDb.db
+      .update(documents)
+      .set({
+        wordCount: 7,
+        metadata: {
+          provider: "youtube",
+          videoId: "ytB26Race01",
+          hasTranscript: true,
+          transcriptSource: "clipper",
+          transcriptFormat: "txt",
+        },
+      })
+      .where(eq(documents.id, raceDoc.id));
+
+    releaseFetch?.();
+    const settled = await fetchPromise;
+
+    expect(settled).toEqual({
+      status: "ready",
+      documentId: raceDoc.id,
+      snapshotId: attachedSnap.id,
+    });
+
+    const [raceDocAfter] = await spaceDb.db
+      .select({
+        fetchStatus: documents.fetchStatus,
+        fetchError: documents.fetchError,
+        wordCount: documents.wordCount,
+      })
+      .from(documents)
+      .where(eq(documents.id, raceDoc.id));
+    expect(raceDocAfter).toEqual({
+      fetchStatus: "ready",
+      fetchError: null,
+      wordCount: 7,
+    });
+
+    const [captureAfter] = await spaceDb.db
+      .select({
+        state: captureEvents.state,
+        errorCode: captureEvents.errorCode,
+      })
+      .from(captureEvents)
+      .where(eq(captureEvents.id, captureRow.id));
+    expect(captureAfter).toEqual({
+      state: "completed",
+      errorCode: null,
+    });
+
+    const stalledAt = new Date(Date.now() - STALL_TIMEOUT_MS - 60_000);
+    const [stalledTranscriptDoc] = await spaceDb.db
+      .insert(documents)
+      .values({
+        spaceId,
+        kind: "video",
+        title: "Stalled Video With Transcript",
+        canonicalUrl: "https://www.youtube.com/watch?v=ytB26Race02",
+        fetchStatus: "pending",
+        wordCount: 4,
+        updatedAt: stalledAt,
+        metadata: {
+          provider: "youtube",
+          videoId: "ytB26Race02",
+          hasTranscript: true,
+          transcriptSource: "clipper",
+        },
+      })
+      .returning({ id: documents.id });
+    if (stalledTranscriptDoc === undefined) {
+      throw new Error("Expected stalled transcript Document");
+    }
+    await spaceDb.db.insert(documentSnapshots).values({
+      spaceId,
+      documentId: stalledTranscriptDoc.id,
+      markdownContent: "[00:01] Attached before stall.",
+      sanitizedHtml:
+        '<p><span data-timestamp="1">[00:01]</span> Attached before stall.</p>',
+      extractedWith: "youtube_transcript_txt",
+      contentHash: "yt-stalled-transcript-hash",
+    });
+
+    const sweepResult = await sweepStalled(spaceDb, { spaceId });
+    expect(sweepResult.stalledDocumentIds).not.toContain(
+      stalledTranscriptDoc.id,
+    );
+
+    const [stalledDocAfter] = await spaceDb.db
+      .select({
+        fetchStatus: documents.fetchStatus,
+        fetchError: documents.fetchError,
+      })
+      .from(documents)
+      .where(eq(documents.id, stalledTranscriptDoc.id));
+    expect(stalledDocAfter).toEqual({
+      fetchStatus: "ready",
+      fetchError: null,
     });
   });
 });
