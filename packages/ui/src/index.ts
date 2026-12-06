@@ -1,4 +1,14 @@
-export { useShortcut, useShortcutHint } from "@ui-sdk/react/shortcuts";
+export {
+  ariaKeyshortcuts,
+  formatShortcut,
+  registerShortcut,
+  type ShortcutHandler,
+  type ShortcutInfo,
+  shortcuts,
+  type UseShortcutOptions,
+  useShortcut,
+  useShortcutHint,
+} from "@ui-sdk/react/shortcuts";
 export {
   AlertDialog,
   AlertDialogBackdrop,
@@ -11,6 +21,13 @@ export {
 export { AlmetiaMark } from "./components/almetia-mark";
 export { Button } from "./components/button";
 export { buttonVariants } from "./components/button-variants";
+export {
+  Collapsible,
+  type CollapsibleController,
+  CollapsiblePanel,
+  CollapsibleTrigger,
+  createCollapsibleController,
+} from "./components/collapsible";
 export {
   Command,
   CommandEmpty,
@@ -112,6 +129,12 @@ export {
   SelectTrigger,
   SelectValue,
 } from "./components/select";
+export { Separator } from "./components/separator";
+export {
+  ShortcutHelpDialog,
+  type ShortcutHelpDialogProps,
+} from "./components/shortcut-help-dialog";
+export { Skeleton } from "./components/skeleton";
 export {
   createSliderController,
   Slider,
@@ -128,6 +151,7 @@ export {
   CardDescription,
   CardHeader,
   CardTitle,
+  type CardTitleLevel,
   EmptyState,
 } from "./components/surface";
 export {
@@ -202,6 +226,19 @@ export {
   textFieldAdapter,
 } from "./components/trigger-menu";
 export {
+  type FocusedControlPolicy,
+  type HotkeyCatalog,
+  type HotkeyChord,
+  type HotkeyGroup,
+  type HotkeyHandlers,
+  type HotkeySpec,
+  listShortcutHelp,
+  type ShortcutHelpRow,
+  type ShortcutHelpSection,
+  type UseHotkeysOptions,
+  useHotkeys,
+} from "./lib/hotkeys";
+export {
   createLocalStorage,
   createPreference,
   type Preference,
@@ -209,6 +246,18 @@ export {
   Preferences,
   usePreference,
 } from "./lib/preferences";
+export {
+  parseSidebarCookieValue,
+  readBrowserSidebarCookie,
+  readSidebarCookieFromHeader,
+  SIDEBAR_COOKIE,
+  SIDEBAR_COOKIE_MAX_AGE_SECONDS,
+  SIDEBAR_STATES,
+  type SidebarState,
+  serializeSidebarCookie,
+  toggleSidebarRail,
+  writeSidebarCookie,
+} from "./lib/sidebar-cookie";
 export { cn, type PartClassName, partClass } from "./lib/utils";
 export {
   type ColorPair,
