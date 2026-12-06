@@ -105,3 +105,8 @@ _Code_: `brain_status`
 One global sequence number and one writer transaction id on each synced record that Expo and Electron use to pull deltas in commit order.
 _Avoid_: Watermark, checkpoint timestamp
 _Code_: `sync_seq`, `sync_xid`
+
+**Document Media**:
+A private, tenant-scoped image file rehosted into Supabase Storage for one Snapshot and referenced by an opaque `almetia-media:<uuid>` URI so Readers display figures offline without link rot.
+_Avoid_: Image asset, media blob, attachment file
+_Code_: `document_media`
