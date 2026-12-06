@@ -63,6 +63,69 @@ export const DocumentSummarySchema = z.strictObject({
 });
 export type DocumentSummary = z.infer<typeof DocumentSummarySchema>;
 
+const PostgresTimestamptzTextSchema = z
+  .string()
+  .regex(
+    /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(\.\d{1,6})?([+-]\d{2}(:?\d{2})?|Z)$/,
+  );
+
+const DocumentListCursorPayloadSchema = z.tuple([
+  PostgresTimestamptzTextSchema,
+  z.uuid(),
+]);
+
+export interface DocumentListCursor {
+  readonly updatedAt: string;
+  readonly id: string;
+}
+
+export function encodeDocumentListCursor(cursor: DocumentListCursor): string {
+  return btoa(JSON.stringify([cursor.updatedAt, cursor.id]))
+    .replaceAll("+", "-")
+    .replaceAll("/", "_")
+    .replace(/=+$/, "");
+}
+
+function decodeDocumentListCursor(raw: string): DocumentListCursor | null {
+  let payload: unknown;
+  try {
+    payload = JSON.parse(atob(raw.replaceAll("-", "+").replaceAll("_", "/")));
+  } catch {
+    return null;
+  }
+  const parsed = DocumentListCursorPayloadSchema.safeParse(payload);
+  return parsed.success
+    ? { updatedAt: parsed.data[0], id: parsed.data[1] }
+    : null;
+}
+
+export const DocumentListCursorSchema = z
+  .string()
+  .min(1)
+  .max(512)
+  .transform((raw, ctx) => {
+    const cursor = decodeDocumentListCursor(raw);
+    if (cursor === null) {
+      ctx.addIssue({ code: "custom", message: "Invalid Document list cursor" });
+      return z.NEVER;
+    }
+    return cursor;
+  });
+
+const QueryBooleanSchema = z.union([
+  z.boolean(),
+  z.enum(["true", "false"]).transform((value) => value === "true"),
+]);
+
+export const ListDocumentsInputSchema = z.strictObject({
+  readingStatus: TriageStateSchema.optional(),
+  brainStatus: BrainStateSchema.optional(),
+  excludeDiscarded: QueryBooleanSchema.optional(),
+  cursor: DocumentListCursorSchema.optional(),
+  limit: z.coerce.number().int().min(1).max(100).default(25),
+});
+export type ListDocumentsInput = z.infer<typeof ListDocumentsInputSchema>;
+
 export const HighlightCreateInputSchema = z.strictObject({
   documentId: z.uuid(),
   text: z.string().min(1).max(20_000),
@@ -110,4 +173,5 @@ export * from "./routing";
 export * from "./subjects";
 export * from "./sync";
 export * from "./telegram";
+export * from "./today";
 export * from "./youtube";

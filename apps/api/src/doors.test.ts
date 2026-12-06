@@ -15,6 +15,8 @@ const DB_URL =
 
 const USER_1 = "f1111111-1111-4111-8111-111111111111";
 const USER_2 = "f2222222-2222-4222-8222-222222222222";
+const USER_TODAY = "f3333333-3333-4333-8333-333333333333";
+const USER_LIBRARY = "f4444444-4444-4444-8444-444444444444";
 
 const MCP_HEADERS = {
   "content-type": "application/json",
@@ -28,6 +30,7 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
   let jwt2 = "";
   let patSpaceReadOnly = "";
   let jwksFetch: FetchLike;
+  let signUserJwt: (userId: string) => Promise<string>;
 
   beforeAll(async () => {
     spaceDb = bootSpaceDb({ connectionString: DB_URL, max: 3 });
@@ -56,18 +59,15 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
         status: 200,
       });
 
-    jwt1 = await new SignJWT({ role: "authenticated" })
-      .setProtectedHeader({ alg: "ES256", kid: "doors-k1" })
-      .setSubject(USER_1)
-      .setIssuedAt()
-      .setExpirationTime("5m")
-      .sign(key.privateKey);
-    jwt2 = await new SignJWT({ role: "authenticated" })
-      .setProtectedHeader({ alg: "ES256", kid: "doors-k1" })
-      .setSubject(USER_2)
-      .setIssuedAt()
-      .setExpirationTime("5m")
-      .sign(key.privateKey);
+    signUserJwt = (userId) =>
+      new SignJWT({ role: "authenticated" })
+        .setProtectedHeader({ alg: "ES256", kid: "doors-k1" })
+        .setSubject(userId)
+        .setIssuedAt()
+        .setExpirationTime("5m")
+        .sign(key.privateKey);
+    jwt1 = await signUserJwt(USER_1);
+    jwt2 = await signUserJwt(USER_2);
 
     patSpaceReadOnly = "alm_pat_space_only_scope_token_1234567890";
     await spaceDb.client`
@@ -77,7 +77,7 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
   });
 
   afterAll(async () => {
-    await spaceDb.client`delete from auth.users where id in (${USER_1}, ${USER_2})`;
+    await spaceDb.client`delete from auth.users where id in (${USER_1}, ${USER_2}, ${USER_TODAY}, ${USER_LIBRARY})`;
     await spaceDb.close();
   });
 
@@ -205,7 +205,10 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       headers: { authorization: `Bearer ${jwt2}` },
     });
     expect(user2DocsResp.status).toBe(200);
-    expect(await user2DocsResp.json()).toEqual({ documents: [] });
+    expect(await user2DocsResp.json()).toEqual({
+      documents: [],
+      nextCursor: null,
+    });
 
     // OpenAPI 3.1 includes all exposed routes
     const openApiResp = await app.request("/v1/openapi.json");
@@ -291,6 +294,7 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       "/telegram/link",
       "/telegram/link-token",
       "/telegram/status",
+      "/today/summary",
     ]);
 
     const meBeforeResp = await app.request("/v1/space/me", {
@@ -1612,5 +1616,400 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
       { headers: { authorization: `Bearer ${patSpaceReadOnly}` } },
     );
     expect(patDenied.status).toBe(403);
+  });
+
+  const SubjectSchema = z.discriminatedUnion("kind", [
+    z.object({ kind: z.literal("highlight"), highlightId: z.string() }),
+    z.object({ kind: z.literal("note"), noteId: z.string() }),
+  ]);
+  const ReviewPlanIdsSchema = z.object({
+    seed: z.number(),
+    totalDueRecall: z.number(),
+    recall: z.array(z.object({ cardId: z.string(), subject: SubjectSchema })),
+    rediscover: z.array(z.object({ subject: SubjectSchema })),
+    reflect: z.array(z.object({ subject: SubjectSchema })),
+  });
+  const TodayBodySchema = z.object({
+    review: ReviewPlanIdsSchema,
+    inbox: z.object({
+      count: z.number(),
+      items: z.array(z.object({ id: z.string() })),
+    }),
+    continueReading: z.array(z.object({ id: z.string() })),
+    recentHighlights: z.array(
+      z.object({ id: z.string(), sourceTitle: z.string().nullable() }),
+    ),
+    projects: z.array(z.object({ id: z.string(), highlightCount: z.number() })),
+    recentCaptures: z.array(z.object({ id: z.string() })),
+  });
+
+  async function ensureUserSpace(userId: string, email: string) {
+    await spaceDb.client`
+      insert into auth.users (id, email) values (${userId}, ${email})
+      on conflict (id) do nothing
+    `;
+    const rows = await spaceDb.db
+      .select({ id: spaces.id })
+      .from(spaces)
+      .where(eq(spaces.ownerId, userId));
+    const row = rows[0];
+    if (row === undefined) throw new Error(`Expected Space for ${email}`);
+    return row.id;
+  }
+
+  test("today.summary Review counts equal review.daily 10/5/3 with totalDueRecall and stay readable for a lapsed trial [control:b02-today-review-parity]", async () => {
+    const todaySpaceId = await ensureUserSpace(
+      USER_TODAY,
+      "doors-today@almetia.test",
+    );
+    const jwtToday = await signUserJwt(USER_TODAY);
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/doors", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+    });
+    const postJson = (path: string, body: unknown) =>
+      app.request(path, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${jwtToday}`,
+        },
+        body: JSON.stringify(body),
+      });
+
+    const highlightIds: string[] = [];
+    for (let index = 0; index < 9; index += 1) {
+      const created = await postJson("/v1/highlights/standalone", {
+        text: `Today parity passage ${String(index)}`,
+        attributedWork: "Seeing Like a State",
+      });
+      expect(created.status).toBe(200);
+      const id = z
+        .object({ highlight: z.object({ id: z.string() }) })
+        .parse(await created.json()).highlight.id;
+      highlightIds.push(id);
+      const enrolled = await postJson("/v1/learning/enrolment", {
+        subject: { kind: "highlight", highlightId: id },
+        status: "active",
+      });
+      expect(enrolled.status).toBe(200);
+    }
+    const [cardHighlightId] = highlightIds;
+    const card = await postJson("/v1/recall/cards", {
+      subject: { kind: "highlight", highlightId: cardHighlightId },
+      mode: "qa",
+      front: "What does a State need to see?",
+    });
+    expect(card.status).toBe(200);
+
+    const reviewResp = await app.request(
+      "/v1/review/daily?recallLimit=10&rediscoverLimit=5&reflectLimit=3",
+      { headers: { authorization: `Bearer ${jwtToday}` } },
+    );
+    expect(reviewResp.status).toBe(200);
+    const reviewPlan = ReviewPlanIdsSchema.parse(await reviewResp.json());
+
+    const todayResp = await app.request("/v1/today/summary", {
+      headers: { authorization: `Bearer ${jwtToday}` },
+    });
+    expect(todayResp.status).toBe(200);
+    const today = TodayBodySchema.parse(await todayResp.json());
+
+    expect(today.review).toEqual({
+      seed: reviewPlan.seed,
+      totalDueRecall: reviewPlan.totalDueRecall,
+      recall: reviewPlan.recall.map(({ cardId, subject }) => ({
+        cardId,
+        subject,
+      })),
+      rediscover: reviewPlan.rediscover.map(({ subject }) => ({ subject })),
+      reflect: reviewPlan.reflect.map(({ subject }) => ({ subject })),
+    });
+    expect({
+      recall: today.review.recall.length,
+      rediscover: today.review.rediscover.length,
+      reflect: today.review.reflect.length,
+      totalDueRecall: today.review.totalDueRecall,
+    }).toEqual({ recall: 1, rediscover: 5, reflect: 3, totalDueRecall: 1 });
+    const now = new Date();
+    expect(today.review.seed).toBe(
+      now.getUTCFullYear() * 10000 +
+        (now.getUTCMonth() + 1) * 100 +
+        now.getUTCDate(),
+    );
+    expect(today.recentHighlights[0]?.sourceTitle).toBe("Seeing Like a State");
+
+    const [original] = await spaceDb.client<
+      { plan: string; trial_ends_at: Date | null }[]
+    >`
+      select plan, trial_ends_at from public.spaces where id = ${todaySpaceId}
+    `;
+    if (original === undefined) throw new Error("Expected Today Space row");
+    await spaceDb.client`
+      update public.spaces set plan = 'trial', trial_ends_at = now() - interval '1 day'
+      where id = ${todaySpaceId}
+    `;
+    try {
+      const lapsedWrite = await postJson("/v1/documents/save-url", {
+        url: "https://almetia.com/notes/lapsed-today",
+      });
+      expect(lapsedWrite.status).toBe(402);
+      const lapsedToday = await app.request("/v1/today/summary", {
+        headers: { authorization: `Bearer ${jwtToday}` },
+      });
+      expect(lapsedToday.status).toBe(200);
+      expect(TodayBodySchema.parse(await lapsedToday.json()).review).toEqual(
+        today.review,
+      );
+    } finally {
+      await spaceDb.client`
+        update public.spaces
+        set plan = ${original.plan}, trial_ends_at = ${original.trial_ends_at}
+        where id = ${todaySpaceId}
+      `;
+    }
+  });
+
+  test("today.summary serves tRPC, REST, and MCP alike, keeps Space RLS, and admits owner JWT and scoped owner PAT but not Agent Grants [control:b02-today-doors-rls]", async () => {
+    const todaySpaceId = await ensureUserSpace(
+      USER_TODAY,
+      "doors-today@almetia.test",
+    );
+    const jwtToday = await signUserJwt(USER_TODAY);
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/doors", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+    });
+    const uniq = crypto.randomUUID();
+    const saved = await app.request("/v1/documents/save-url", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwtToday}`,
+      },
+      body: JSON.stringify({
+        url: `https://almetia.com/notes/today-doors-${uniq}`,
+        title: "Today doors",
+      }),
+    });
+    expect(saved.status).toBe(200);
+    const savedId = z
+      .object({ document: z.object({ id: z.string() }) })
+      .parse(await saved.json()).document.id;
+
+    const restResp = await app.request("/v1/today/summary", {
+      headers: { authorization: `Bearer ${jwtToday}` },
+    });
+    expect(restResp.status).toBe(200);
+    const rest = TodayBodySchema.parse(await restResp.json());
+    expect(rest.inbox.items.map((doc) => doc.id)).toContain(savedId);
+
+    const trpcResp = await app.request("/trpc/today.summary", {
+      headers: { authorization: `Bearer ${jwtToday}` },
+    });
+    expect(trpcResp.status).toBe(200);
+    const trpc = TodayBodySchema.parse(
+      z
+        .object({ result: z.object({ data: z.object({ json: z.unknown() }) }) })
+        .parse(await trpcResp.json()).result.data.json,
+    );
+
+    const mcpResp = await app.request("/mcp", {
+      method: "POST",
+      headers: { ...MCP_HEADERS, authorization: `Bearer ${jwtToday}` },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "today_summary", arguments: {} },
+      }),
+    });
+    expect(mcpResp.status).toBe(200);
+    const mcp = TodayBodySchema.parse(
+      z
+        .object({ result: z.object({ structuredContent: z.unknown() }) })
+        .parse(await mcpResp.json()).result.structuredContent,
+    );
+
+    for (const door of [trpc, mcp]) {
+      expect(door.review).toEqual(rest.review);
+      expect(door.inbox).toEqual(rest.inbox);
+      expect(door.recentHighlights).toEqual(rest.recentHighlights);
+    }
+
+    const user2Resp = await app.request("/v1/today/summary", {
+      headers: { authorization: `Bearer ${jwt2}` },
+    });
+    expect(user2Resp.status).toBe(200);
+    const user2 = TodayBodySchema.parse(await user2Resp.json());
+    expect(user2.inbox.items.map((doc) => doc.id)).not.toContain(savedId);
+    const todayHighlightIds = new Set(rest.recentHighlights.map((h) => h.id));
+    expect(
+      user2.recentHighlights.filter((h) => todayHighlightIds.has(h.id)),
+    ).toEqual([]);
+
+    const todayScopes = [
+      "recall:read",
+      "documents:read",
+      "highlights:read",
+      "projects:read",
+      "capture:read",
+    ];
+    const ownerPat = `alm_pat_today_owner_${uniq}`;
+    const recallOnlyPat = `alm_pat_today_recall_only_${uniq}`;
+    const agentPat = `alm_pat_today_agent_${uniq}`;
+    await spaceDb.client`
+      insert into private.api_tokens (space_id, name, token_hash, scopes)
+      values
+        (${todaySpaceId}, ${`today-owner-${uniq}`}, ${sha256Hex(ownerPat)}, ${todayScopes}),
+        (${todaySpaceId}, ${`today-recall-${uniq}`}, ${sha256Hex(recallOnlyPat)}, ${["recall:read"]})
+    `;
+    const [agentToken] = await spaceDb.client<{ id: string }[]>`
+      insert into private.api_tokens (space_id, name, token_hash, scopes)
+      values (${todaySpaceId}, ${`today-agent-${uniq}`}, ${sha256Hex(agentPat)}, ${todayScopes})
+      returning id
+    `;
+    const [project] = await spaceDb.client<{ id: string }[]>`
+      insert into public.projects (space_id, name)
+      values (${todaySpaceId}, ${`Today grant ${uniq}`}) returning id
+    `;
+    const grantResp = await app.request("/v1/grants", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwtToday}`,
+      },
+      body: JSON.stringify({
+        projectIds: [project?.id],
+        operations: ["recall:read", "projects:read"],
+        label: "Today agent",
+        expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+        credential: { kind: "pat", apiTokenId: agentToken?.id },
+      }),
+    });
+    expect(grantResp.status).toBe(200);
+
+    const statusFor = async (token: string) =>
+      (
+        await app.request("/v1/today/summary", {
+          headers: { authorization: `Bearer ${token}` },
+        })
+      ).status;
+    expect({
+      ownerPat: await statusFor(ownerPat),
+      recallOnlyPat: await statusFor(recallOnlyPat),
+      agentGrantPat: await statusFor(agentPat),
+      patSpaceReadOnly: await statusFor(patSpaceReadOnly),
+    }).toEqual({
+      ownerPat: 200,
+      recallOnlyPat: 403,
+      agentGrantPat: 403,
+      patSpaceReadOnly: 403,
+    });
+
+    const agentReviewDaily = await app.request("/v1/review/daily", {
+      headers: { authorization: `Bearer ${agentPat}` },
+    });
+    expect(agentReviewDaily.status).toBe(200);
+
+    const agentTools = await app.request("/mcp", {
+      method: "POST",
+      headers: { ...MCP_HEADERS, authorization: `Bearer ${agentPat}` },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/list",
+        params: {},
+      }),
+    });
+    expect(agentTools.status).toBe(200);
+    const agentToolNames = z
+      .object({
+        result: z.object({ tools: z.array(z.object({ name: z.string() })) }),
+      })
+      .parse(await agentTools.json())
+      .result.tools.map((tool) => tool.name);
+    expect(agentToolNames).toContain("review_daily");
+    expect(agentToolNames).not.toContain("today_summary");
+  });
+
+  test("documents.list with excludeDiscarded pages past 100 Documents with 0 duplicates, 0 skips, and 0 discarded [control:b02-library-filters]", async () => {
+    const librarySpaceId = await ensureUserSpace(
+      USER_LIBRARY,
+      "doors-library@almetia.test",
+    );
+    const jwtLibrary = await signUserJwt(USER_LIBRARY);
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/doors", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+    });
+    const inserted = await spaceDb.client<
+      { id: string; reading_status: string }[]
+    >`
+      insert into public.documents (space_id, kind, title, reading_status)
+      select ${librarySpaceId}, 'web', 'Library ' || n,
+        case when n <= 5 then 'discarded' when n % 3 = 0 then 'later' else 'inbox' end
+      from generate_series(1, 110) as n
+      returning id, reading_status
+    `;
+    const expectedIds = inserted
+      .filter((row) => row.reading_status !== "discarded")
+      .map((row) => row.id)
+      .sort();
+    expect(expectedIds).toHaveLength(105);
+
+    const PageSchema = z.object({
+      documents: z.array(
+        z.object({ id: z.string(), readingStatus: z.string() }),
+      ),
+      nextCursor: z.string().nullable(),
+    });
+    const readAllPages = async (limit: number, excludeDiscarded: boolean) => {
+      const seen: { id: string; readingStatus: string }[] = [];
+      const pageSizes: number[] = [];
+      let cursor: string | null = null;
+      do {
+        const params = new URLSearchParams({
+          excludeDiscarded: String(excludeDiscarded),
+          limit: String(limit),
+        });
+        if (cursor !== null) params.set("cursor", cursor);
+        const resp = await app.request(`/v1/documents?${params.toString()}`, {
+          headers: { authorization: `Bearer ${jwtLibrary}` },
+        });
+        expect(resp.status).toBe(200);
+        const page = PageSchema.parse(await resp.json());
+        seen.push(...page.documents);
+        pageSizes.push(page.documents.length);
+        cursor = page.nextCursor;
+      } while (cursor !== null);
+      return { seen, pageSizes };
+    };
+
+    for (const [limit, expectedPageSizes] of [
+      [100, [100, 5]],
+      [25, [25, 25, 25, 25, 5]],
+    ] as const) {
+      const { seen, pageSizes } = await readAllPages(limit, true);
+      expect(pageSizes).toEqual([...expectedPageSizes]);
+      expect(seen.filter((doc) => doc.readingStatus === "discarded")).toEqual(
+        [],
+      );
+      expect(seen.map((doc) => doc.id).sort()).toEqual(expectedIds);
+    }
+
+    const unfiltered = await readAllPages(100, false);
+    expect(unfiltered.pageSizes).toEqual([100, 10]);
+    expect(
+      unfiltered.seen.filter((doc) => doc.readingStatus === "discarded"),
+    ).toHaveLength(5);
+
+    const badCursor = await app.request("/v1/documents?cursor=not-a-cursor", {
+      headers: { authorization: `Bearer ${jwtLibrary}` },
+    });
+    expect(badCursor.status).toBe(400);
   });
 });
