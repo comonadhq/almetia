@@ -1,7 +1,6 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
-import { Input, SIDEBAR_COOKIE, Textarea } from "@almetia/ui";
 import {
   buildReverseImportGraph,
   loadFullSuiteInputsConfig,
@@ -18,6 +17,8 @@ import {
   waitFor,
   within,
 } from "./setup";
+
+const { Input, SIDEBAR_COOKIE, Textarea } = await import("@almetia/ui");
 
 const ORIGINAL_MATCH_MEDIA = window.matchMedia;
 
@@ -262,6 +263,25 @@ describe("AppShell collapsible sidebar, hotkeys, Drawer resize, and CI selection
     );
 
     const openDrawer = screen.getByRole("button", { name: "Open navigation" });
+    await user.click(openDrawer);
+    const mobileDialog = await screen.findByRole("dialog", { name: "Almetia" });
+    expect(mobileDialog).toBeTruthy();
+
+    await user.click(
+      within(mobileDialog).getByRole("button", { name: /Shortcuts/ }),
+    );
+    const mobileHelp = await screen.findByRole("dialog", {
+      name: "Keyboard shortcuts",
+    });
+    expect(mobileHelp.textContent).toContain("Open command palette");
+    expect(mobileHelp.textContent).toContain("Toggle sidebar");
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", { name: "Keyboard shortcuts" }),
+      ).toBeNull();
+    });
+
     await user.click(openDrawer);
     expect(await screen.findByRole("dialog", { name: "Almetia" })).toBeTruthy();
 

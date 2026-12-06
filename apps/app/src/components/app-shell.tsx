@@ -935,6 +935,7 @@ export function AppShell({
   const paletteContentRef = useRef<HTMLDivElement>(null);
   const desktopToggleRef = useRef<HTMLButtonElement>(null);
   const prePaletteHelpRef = useRef<readonly ShortcutHelpSection[]>([]);
+  const preDrawerHelpRef = useRef<readonly ShortcutHelpSection[]>([]);
   const drawerOpenRef = useRef(drawerOpen);
   const restoreDesktopFocusRef = useRef(false);
 
@@ -957,10 +958,20 @@ export function AppShell({
     setPaletteOpen(true);
   }
 
-  function openShortcutsHelp(fromPalette = false) {
-    const sections = fromPalette
-      ? prePaletteHelpRef.current
-      : listShortcutHelp();
+  function handleDrawerOpenChange(next: boolean) {
+    if (next) {
+      preDrawerHelpRef.current = listShortcutHelp();
+    }
+    setDrawerOpen(next);
+  }
+
+  function openShortcutsHelp(source: "page" | "palette" | "drawer" = "page") {
+    const sections =
+      source === "palette"
+        ? prePaletteHelpRef.current
+        : source === "drawer"
+          ? preDrawerHelpRef.current
+          : listShortcutHelp();
     setHelpSections(sections);
     setHelpOpen(true);
   }
@@ -1040,7 +1051,7 @@ export function AppShell({
       handleToggleSidebar();
     } else if (value === "show-shortcuts") {
       setPaletteOpen(false);
-      openShortcutsHelp(true);
+      openShortcutsHelp("palette");
     } else if (value === "theme-light") {
       colorScheme.set("light");
       setPaletteOpen(false);
@@ -1062,9 +1073,9 @@ export function AppShell({
         drawerOpen={drawerOpen}
         badgeCounts={badgeCounts}
         paletteAriaKeyshortcuts={paletteShortcut.ariaKeyshortcuts}
-        onDrawerOpenChange={setDrawerOpen}
+        onDrawerOpenChange={handleDrawerOpenChange}
         onOpenPalette={openPalette}
-        onOpenShortcuts={() => openShortcutsHelp(false)}
+        onOpenShortcuts={() => openShortcutsHelp("drawer")}
         onSignOut={() => void handleSignOut()}
       />
 
@@ -1079,7 +1090,7 @@ export function AppShell({
         sidebarShortcut={sidebarShortcut}
         onToggleSidebar={handleToggleSidebar}
         onOpenPalette={openPalette}
-        onOpenShortcuts={() => openShortcutsHelp(false)}
+        onOpenShortcuts={() => openShortcutsHelp("page")}
         onSignOut={() => void handleSignOut()}
       />
 
