@@ -33,6 +33,7 @@ import {
   ShortcutHelpDialog,
   type ShortcutHelpSection,
   type SidebarState,
+  type ThemeChoice,
   ThemeSwitch,
   Toaster,
   Tooltip,
@@ -356,12 +357,23 @@ function NavList({
   );
 }
 
+const THEME_CYCLE = {
+  light: { next: "dark", icon: Sun },
+  dark: { next: "system", icon: Moon },
+  system: { next: "light", icon: Monitor },
+} as const satisfies Record<
+  ThemeChoice,
+  {
+    readonly next: ThemeChoice;
+    readonly icon: React.ComponentType<{ readonly className?: string }>;
+  }
+>;
+
 function CompactThemeButton() {
   const { value } = usePreference(colorScheme);
-  const nextTheme =
-    value === "light" ? "dark" : value === "dark" ? "system" : "light";
-  const Icon = value === "light" ? Sun : value === "dark" ? Moon : Monitor;
-  const label = `Theme: ${value} (switch to ${nextTheme})`;
+  const current = THEME_CYCLE[value];
+  const Icon = current.icon;
+  const label = `Theme: ${value} (switch to ${current.next})`;
 
   return (
     <Tooltip>
@@ -373,7 +385,7 @@ function CompactThemeButton() {
             size="icon"
             aria-label={label}
             onClick={() => {
-              colorScheme.set(nextTheme);
+              colorScheme.set(current.next);
             }}
           />
         }
@@ -1047,27 +1059,30 @@ export function AppShell({
   }
 
   function handleCommandAction(value: string) {
+    setPaletteOpen(false);
     const navMatch = ALL_NAV_ITEMS.find((item) => item.id === value);
     if (navMatch !== undefined) {
-      setPaletteOpen(false);
       router.push(navMatch.href);
       return;
     }
-    if (value === "toggle-sidebar") {
-      setPaletteOpen(false);
-      handleToggleSidebar();
-    } else if (value === "show-shortcuts") {
-      setPaletteOpen(false);
-      openShortcutsHelp("palette");
-    } else if (value === "theme-light") {
-      colorScheme.set("light");
-      setPaletteOpen(false);
-    } else if (value === "theme-dark") {
-      colorScheme.set("dark");
-      setPaletteOpen(false);
-    } else if (value === "theme-system") {
-      colorScheme.set("system");
-      setPaletteOpen(false);
+    switch (value) {
+      case "toggle-sidebar":
+        handleToggleSidebar();
+        return;
+      case "show-shortcuts":
+        openShortcutsHelp("palette");
+        return;
+      case "theme-light":
+        colorScheme.set("light");
+        return;
+      case "theme-dark":
+        colorScheme.set("dark");
+        return;
+      case "theme-system":
+        colorScheme.set("system");
+        return;
+      default:
+        return;
     }
   }
 

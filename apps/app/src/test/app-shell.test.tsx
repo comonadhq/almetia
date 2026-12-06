@@ -106,7 +106,7 @@ describe("AppShell collapsible sidebar, hotkeys, Drawer resize, and CI selection
     });
     input.dispatchEvent(inputShortcut);
     expect(inputShortcut.defaultPrevented).toBe(false);
-    expect(aside?.getAttribute("data-sidebar")).toBe("collapsed");
+    expect(aside.getAttribute("data-sidebar")).toBe("collapsed");
 
     const textarea = screen.getByRole("textbox", { name: "Reflection draft" });
     textarea.focus();
@@ -119,12 +119,12 @@ describe("AppShell collapsible sidebar, hotkeys, Drawer resize, and CI selection
     });
     textarea.dispatchEvent(textareaShortcut);
     expect(textareaShortcut.defaultPrevented).toBe(false);
-    expect(aside?.getAttribute("data-sidebar")).toBe("collapsed");
+    expect(aside.getAttribute("data-sidebar")).toBe("collapsed");
 
     textarea.blur();
     fireEvent.keyDown(document.body, { key: "b", code: "KeyB", ctrlKey: true });
-    expect(aside?.getAttribute("data-sidebar")).toBe("expanded");
-    expect(aside?.classList.contains("md:w-64")).toBe(true);
+    expect(aside.getAttribute("data-sidebar")).toBe("expanded");
+    expect(aside.classList.contains("md:w-64")).toBe(true);
     expect(document.cookie).toContain(`${SIDEBAR_COOKIE}=expanded`);
 
     const collapseButton = screen.getByRole("button", {
@@ -133,7 +133,7 @@ describe("AppShell collapsible sidebar, hotkeys, Drawer resize, and CI selection
     expect(collapseButton.getAttribute("aria-expanded")).toBe("true");
 
     await user.click(collapseButton);
-    expect(aside?.getAttribute("data-sidebar")).toBe("collapsed");
+    expect(aside.getAttribute("data-sidebar")).toBe("collapsed");
     expect(document.cookie).toContain(`${SIDEBAR_COOKIE}=collapsed`);
   });
 
