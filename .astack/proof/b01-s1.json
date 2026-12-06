@@ -1,0 +1,276 @@
+{
+  "version": 1,
+  "change": "b01-s1",
+  "base": "b04263f8962940273a0a6c3e0c015f72eb72f741",
+  "scope": [
+    {
+      "path": ".astack/proof/*",
+      "obligation": "B01-SHELL-1"
+    },
+    {
+      "path": ".astack/profile.json",
+      "obligation": "B01-UI-EXPORTS-1"
+    },
+    {
+      "path": "CONTEXT.md",
+      "obligation": "B01-UI-EXPORTS-1"
+    },
+    {
+      "path": "docs/adr/0012-permitted-ingestion-channels-and-exposure-only-digests.md",
+      "obligation": "B01-UI-EXPORTS-1"
+    },
+    {
+      "path": "docs/adr/0014-private-document-media-zero-drift-projection-and-extension-auth.md",
+      "obligation": "B01-UI-EXPORTS-1"
+    },
+    {
+      "path": "docs/adr/README.md",
+      "obligation": "B01-UI-EXPORTS-1"
+    },
+    {
+      "path": "docs/plans/almetia-experience/*",
+      "obligation": "B01-SHELL-1"
+    },
+    {
+      "path": "packages/ui/src/lib/hotkeys.ts",
+      "obligation": "B01-HOTKEYS-1"
+    },
+    {
+      "path": "packages/ui/src/lib/hotkeys.test-d.ts",
+      "obligation": "B01-HELP-1"
+    },
+    {
+      "path": "packages/ui/src/lib/sidebar-cookie.ts",
+      "obligation": "B01-UI-EXPORTS-1"
+    },
+    {
+      "path": "packages/ui/src/components/shortcut-help-dialog.tsx",
+      "obligation": "B01-HELP-1"
+    },
+    {
+      "path": "packages/ui/src/components/collapsible.tsx",
+      "obligation": "B01-UI-EXPORTS-1"
+    },
+    {
+      "path": "packages/ui/src/components/separator.tsx",
+      "obligation": "B01-UI-EXPORTS-1"
+    },
+    {
+      "path": "packages/ui/src/components/skeleton.tsx",
+      "obligation": "B01-UI-EXPORTS-1"
+    },
+    {
+      "path": "packages/ui/src/components/surface.tsx",
+      "obligation": "B01-UI-EXPORTS-1"
+    },
+    {
+      "path": "packages/ui/src/components/hotkeys.test.tsx",
+      "obligation": "B01-HOTKEYS-1"
+    },
+    {
+      "path": "packages/ui/src/index.ts",
+      "obligation": "B01-UI-EXPORTS-1"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/layout.tsx",
+      "obligation": "B01-SHELL-1"
+    },
+    {
+      "path": "apps/app/src/components/app-shell.tsx",
+      "obligation": "B01-SHELL-1"
+    },
+    {
+      "path": "apps/app/src/test/app-shell.test.tsx",
+      "obligation": "B01-SHELL-1"
+    },
+    {
+      "path": "apps/app/src/test/highlights-scroll.test.tsx",
+      "obligation": "B01-SHELL-1"
+    },
+    {
+      "path": "tooling/ci/full-suite-inputs.json",
+      "obligation": "B01-SHELL-1"
+    },
+    {
+      "path": "formal/B01Shell.tla",
+      "obligation": "B01-SHELL-1"
+    },
+    {
+      "path": "formal/B01Shell.cfg",
+      "obligation": "B01-SHELL-1"
+    },
+    {
+      "path": "formal/b01-shell-contract.md",
+      "obligation": "B01-HOTKEYS-1"
+    },
+    {
+      "path": "formal/b01-shell-links.json",
+      "obligation": "B01-HOTKEYS-1"
+    }
+  ],
+  "domain": {
+    "context": "Almetia",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "apps/app/src/components/app-shell.tsx",
+      "symbol": "AppShell"
+    },
+    "terms": ["Space", "Document", "Highlight", "Project", "Evergreen Note"],
+    "invariants": [
+      {
+        "name": "useHotkeys suppresses IME composition, yields space and enter on focused native controls, and blocks mod+b in editable fields without double-fire",
+        "modelRef": "NoEditorOrImeHotkeyLeak"
+      },
+      {
+        "name": "ShortcutHelpDialog snapshots active shortcuts before opening its modal layer so page shortcuts appear in help",
+        "modelRef": "HelpSnapshotCapturedBeforeOpen"
+      },
+      {
+        "name": "Sidebar rail state stays synchronized with server-safe cookie storage and mobile Drawer closes with visible desktop focus on resize",
+        "modelRef": "CookieMatchesSidebarAndDrawerFocusSafe"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0014-private-document-media-zero-drift-projection-and-extension-auth.md",
+        "decision": "D5"
+      }
+    ],
+    "controls": {
+      "matrix": "formal/b01-shell-links.json",
+      "criteria": [
+        "B01-HOTKEYS-1",
+        "B01-HELP-1",
+        "B01-UI-EXPORTS-1",
+        "B01-SHELL-1"
+      ]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "pure"
+    },
+    "objects": [
+      {
+        "name": "SidebarState",
+        "link": {
+          "path": "packages/ui/src/lib/sidebar-cookie.ts",
+          "symbol": "SidebarState"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "parseSidebarCookieValue",
+        "from": "SidebarState",
+        "to": "SidebarState",
+        "link": {
+          "path": "packages/ui/src/lib/sidebar-cookie.ts",
+          "symbol": "parseSidebarCookieValue"
+        },
+        "effects": []
+      },
+      {
+        "name": "toggleSidebarRail",
+        "from": "SidebarState",
+        "to": "SidebarState",
+        "link": {
+          "path": "packages/ui/src/lib/sidebar-cookie.ts",
+          "symbol": "toggleSidebarRail"
+        },
+        "effects": []
+      }
+    ],
+    "composites": [],
+    "equality": "Structural equality of SidebarState values and deterministic route match booleans",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:b01-cookie-pref-safe"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:b01-sidebar-ssr-collapse"
+      }
+    ],
+    "typedWitness": "packages/ui/src/lib/sidebar-cookie.ts"
+  },
+  "abstraction": {
+    "hides": "UI SDK shortcut registration, window capture IME and editable-field gating, server-safe cookie parsing, and responsive Drawer focus restoration behind @almetia/ui exports and AppShell.",
+    "callersKnow": [
+      "useHotkeys accepts a typed HotkeyCatalog, yields space/enter on focused native controls, blocks mod+b inside editors, and fires 1 to 4 and s on focused buttons and tabs.",
+      "ShortcutHelpDialog snapshots shortcuts.list() before opening on shift+? and restores focus on close.",
+      "PortalLayout parses SIDEBAR_COOKIE on the server via sidebar-cookie.ts (no use client) and AppShell matches SSR width, rail tooltips, modal Cmd+K close, and Drawer resize focus restore."
+    ],
+    "deletionTest": "Removing hotkeys.ts, sidebar-cookie.ts, and ShortcutHelpDialog pushes raw keydown listeners, duplicated focus blocklists, and client-only sidebar flicker into every portal page.",
+    "alternatives": [
+      {
+        "name": "Install react-hotkeys-hook or wrap per-call useHotkey hooks",
+        "rejectedBecause": "Adding a second keyboard dispatcher conflicts with @ui-sdk/react/shortcuts modal layer pausing and cannot feed one grouped ShortcutHelpDialog."
+      },
+      {
+        "name": "Store sidebar collapse only in localStorage",
+        "rejectedBecause": "Client-only storage causes a 256px to 64px width flash on every full page navigation and server render."
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "packages/ui/src/lib/hotkeys.ts",
+          "symbol": "useHotkeys"
+        },
+        "modelAction": "PressModB"
+      },
+      {
+        "concrete": {
+          "path": "packages/ui/src/components/shortcut-help-dialog.tsx",
+          "symbol": "ShortcutHelpDialog"
+        },
+        "modelAction": "OpenHelpWithShiftQuestion"
+      },
+      {
+        "concrete": {
+          "path": "apps/app/src/components/app-shell.tsx",
+          "symbol": "AppShell"
+        },
+        "modelAction": "ResizeDrawerToDesktop"
+      }
+    ],
+    "omitted": [
+      "Browser CSS transition timing and visual contrast rendering are verified directly in Chromium screenshots rather than the discrete TLA+ model."
+    ]
+  },
+  "model": {
+    "module": "formal/B01Shell.tla",
+    "config": "formal/B01Shell.cfg",
+    "dependencies": [],
+    "bounds": [
+      "Finite shell model covering expanded/collapsed sidebar, cookie sync, IME composition, editable focus, focused controls, modal Command palette, ShortcutHelpDialog snapshot, and mobile Drawer resize."
+    ],
+    "fairness": [],
+    "invariants": [
+      "TypeOK",
+      "NoEditorOrImeHotkeyLeak",
+      "HelpSnapshotCapturedBeforeOpen",
+      "CookieMatchesSidebarAndDrawerFocusSafe"
+    ],
+    "properties": []
+  },
+  "negative": {
+    "file": "formal/B01Shell.tla",
+    "action": "PressModB",
+    "original": "  /\\ ~inEditable",
+    "replacement": "  /\\ TRUE",
+    "defect": "Removing the editable-field guard allows mod+b to toggle the sidebar while typing in an input or rich text editor.",
+    "expect": {
+      "kind": "invariant",
+      "name": "NoEditorOrImeHotkeyLeak"
+    }
+  },
+  "limits": [
+    "Finite TLA+ model verifies hotkey gating, pre-open help snapshot, cookie parity, and desktop resize focus invariants.",
+    "Real DOM focus, compile-time HotkeyChord rejections, Next.js RSC cookie reads, and zero raw controls are proved by bun test, tsc, next build, and Chromium checks."
+  ]
+}

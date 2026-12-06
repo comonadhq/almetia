@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "specs": ["formal/b01-shell-contract.md"],
+  "tests": [
+    "packages/ui/src/components/hotkeys.test.tsx",
+    "apps/app/src/test/app-shell.test.tsx",
+    "tooling/ui-controls.test.ts"
+  ],
+  "links": [
+    {
+      "criterion": "B01-HOTKEYS-1",
+      "controls": ["b01-hotkeys-focus-policy"]
+    },
+    {
+      "criterion": "B01-HELP-1",
+      "controls": ["b01-shortcut-help-snapshot"]
+    },
+    {
+      "criterion": "B01-UI-EXPORTS-1",
+      "controls": ["b01-cookie-pref-safe"]
+    },
+    {
+      "criterion": "B01-SHELL-1",
+      "controls": ["b01-sidebar-ssr-collapse", "raw-controls"]
+    }
+  ],
+  "exemptions": []
+}

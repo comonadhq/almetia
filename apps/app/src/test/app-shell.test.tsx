@@ -33,7 +33,7 @@ afterEach(() => {
   testNavigation.pushed = [];
 });
 
-describe("AppShell collapsible sidebar, hotkeys, Drawer resize, and CI selection [prop:b01-sidebar-ssr-collapse]", () => {
+describe("AppShell collapsible sidebar, hotkeys, Drawer resize, and CI selection [control:b01-sidebar-ssr-collapse]", () => {
   test("honors SSR initialSidebarState collapsed, toggles via Cmd+B and button, writes cookie, and ignores Cmd+B inside inputs", async () => {
     const user = userEvent.setup();
     const { AppShell } = await import("../components/app-shell");
@@ -166,7 +166,7 @@ describe("AppShell collapsible sidebar, hotkeys, Drawer resize, and CI selection
     expect(desktopScope.getByText("7")).toBeTruthy();
   });
 
-  test("toggles Command palette open and closed via modal-layer Cmd+K, filters by keywords, and opens shift+? help [prop:b01-shortcut-help-snapshot]", async () => {
+  test("toggles Command palette open and closed via modal-layer Cmd+K, filters by keywords, and opens shift+? help", async () => {
     const user = userEvent.setup();
     const { AppShell } = await import("../components/app-shell");
 

@@ -80,7 +80,7 @@ const REVIEW_TEST_CATALOG = {
   },
 } as const satisfies HotkeyCatalog;
 
-describe("useHotkeys focus, IME, editable, and modal layer policies [prop:b01-hotkeys-focus-policy]", () => {
+describe("useHotkeys focus, IME, editable, and modal layer policies [control:b01-hotkeys-focus-policy]", () => {
   test("fires 1 and s on focused buttons and tabs, yields space/enter on focused controls, and ignores held repeats", async () => {
     const user = userEvent.setup();
     const events: string[] = [];
@@ -278,7 +278,7 @@ describe("useHotkeys focus, IME, editable, and modal layer policies [prop:b01-ho
     expect(events).toEqual(["save", "sidebar"]);
   });
 
-  test("pauses page shortcuts under a modal while running modal-layer shortcuts [prop:b01-shortcut-help-snapshot]", async () => {
+  test("pauses page shortcuts under a modal while running modal-layer shortcuts", async () => {
     const events: string[] = [];
 
     const MODAL_CATALOG = {
@@ -343,7 +343,7 @@ describe("useHotkeys focus, IME, editable, and modal layer policies [prop:b01-ho
   });
 });
 
-describe("ShortcutHelpDialog [prop:b01-shortcut-help-snapshot]", () => {
+describe("ShortcutHelpDialog [control:b01-shortcut-help-snapshot]", () => {
   test("shift+? snapshots shortcuts before opening and Escape restores prior focus", async () => {
     const user = userEvent.setup();
 
@@ -389,7 +389,7 @@ describe("ShortcutHelpDialog [prop:b01-shortcut-help-snapshot]", () => {
   });
 });
 
-describe("Server-safe sidebar-cookie and new UI exports [prop:b01-cookie-pref-safe]", () => {
+describe("Server-safe sidebar-cookie and new UI exports [control:b01-cookie-pref-safe]", () => {
   test("sidebar-cookie.ts omits use client, parses safely, and round-trips Path=/ SameSite=Lax", () => {
     const source = readFileSync(
       resolve(import.meta.dir, "../lib/sidebar-cookie.ts"),
