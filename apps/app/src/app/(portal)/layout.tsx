@@ -1,3 +1,5 @@
+import { parseSidebarCookieValue, SIDEBAR_COOKIE } from "@almetia/ui";
+import { cookies } from "next/headers";
 import { AppShell } from "@/components/app-shell";
 import { readSupabasePublicEnv } from "@/lib/supabase/env";
 import { createServerSupabaseClient } from "@/lib/supabase/server";
@@ -16,5 +18,14 @@ export default async function PortalLayout({
     userEmail = user?.email ?? null;
   }
 
-  return <AppShell userEmail={userEmail}>{children}</AppShell>;
+  const cookieStore = await cookies();
+  const initialSidebarState = parseSidebarCookieValue(
+    cookieStore.get(SIDEBAR_COOKIE)?.value,
+  );
+
+  return (
+    <AppShell userEmail={userEmail} initialSidebarState={initialSidebarState}>
+      {children}
+    </AppShell>
+  );
 }

@@ -65,20 +65,42 @@ export function CardHeader({
   );
 }
 
+export type CardTitleLevel = 1 | 2 | 3 | 4 | 5 | 6;
+
 export function CardTitle({
+  level = 3,
   className,
   ...props
-}: React.HTMLAttributes<HTMLHeadingElement>) {
-  return (
-    <h3
-      data-slot="card-title"
-      className={cn(
-        "text-base font-semibold tracking-tight text-foreground",
-        className,
-      )}
-      {...props}
-    />
-  );
+}: React.HTMLAttributes<HTMLHeadingElement> & {
+  readonly level?: CardTitleLevel;
+}) {
+  const shared = {
+    "data-slot": "card-title",
+    className: cn(
+      "text-base font-semibold tracking-tight text-foreground",
+      className,
+    ),
+    ...props,
+  };
+
+  switch (level) {
+    case 1:
+      return <h1 {...shared} />;
+    case 2:
+      return <h2 {...shared} />;
+    case 3:
+      return <h3 {...shared} />;
+    case 4:
+      return <h4 {...shared} />;
+    case 5:
+      return <h5 {...shared} />;
+    case 6:
+      return <h6 {...shared} />;
+    default: {
+      const exhaustive: never = level;
+      return exhaustive;
+    }
+  }
 }
 
 export function CardDescription({

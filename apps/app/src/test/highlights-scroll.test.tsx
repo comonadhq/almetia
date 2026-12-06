@@ -136,6 +136,7 @@ describe("Highlights visibility and AppShell scroll layout", () => {
 
     const aside = container.querySelector("aside");
     expect(aside).not.toBeNull();
+    expect(aside?.getAttribute("data-sidebar")).toBe("expanded");
     expect(aside?.classList.contains("md:sticky")).toBe(true);
     expect(aside?.classList.contains("md:top-0")).toBe(true);
     expect(aside?.classList.contains("md:h-dvh")).toBe(true);

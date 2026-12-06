@@ -38,6 +38,7 @@
     "apps/app/src/lib/**",
     "apps/api/**",
     "packages/ui/src/components/**",
+    "packages/ui/src/lib/**",
     "packages/ui/src/styles/**",
     "packages/ui/src/tokens.ts",
     "packages/ui/src/index.ts",
