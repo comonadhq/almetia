@@ -27,6 +27,7 @@ export interface CanonicalDocument {
   readonly externalId: string | null;
   readonly kind: DocumentKind;
   readonly title: string;
+  readonly titleSource?: "url_fallback";
   readonly author: string | null;
   readonly canonicalUrl: string | null;
   readonly asin: string | null;

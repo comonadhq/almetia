@@ -18,7 +18,7 @@ import {
 } from "@almetia/schemas";
 import { and, eq, isNull } from "drizzle-orm";
 import { attachDocumentsToProjectInTx } from "./email";
-import { canonicalizeUrl } from "./extract";
+import { canonicalizeUrl, type ExtractedDocument } from "./extract";
 
 export {
   type TelegramCapturePayload,
@@ -46,7 +46,12 @@ export interface MaterializedTelegramTextResult {
   readonly created: boolean;
 }
 
-function derivePlaceholderTitleFromUrl(canonicalUrl: string): string {
+export const TITLE_SOURCE_URL_FALLBACK = "url_fallback" as const;
+export const TITLE_SOURCE_EXTRACTED = "extracted" as const;
+
+const YOUTUBE_PLACEHOLDER_TITLE = "watch (www.youtube.com)";
+
+export function derivePlaceholderTitleFromUrl(canonicalUrl: string): string {
   try {
     const parsed = new URL(canonicalUrl);
     const segments = parsed.pathname.split("/").filter((s) => s.length > 0);
@@ -61,6 +66,47 @@ function derivePlaceholderTitleFromUrl(canonicalUrl: string): string {
   } catch {
     return canonicalUrl.slice(0, 300);
   }
+}
+
+export interface TitleCheckInput {
+  readonly title: string;
+  readonly canonicalUrl: string | null;
+  readonly documentKind: ExtractedDocument["documentKind"];
+  readonly extractedTitle: string;
+}
+
+export type TitleDecision =
+  | { readonly kind: "replace"; readonly title: string }
+  | { readonly kind: "keep" };
+
+function urlFallbackTitles(canonicalUrl: string): readonly string[] {
+  const fallbacks = [
+    canonicalUrl,
+    canonicalUrl.slice(0, 300),
+    derivePlaceholderTitleFromUrl(canonicalUrl),
+  ];
+  try {
+    return [...fallbacks, new URL(canonicalUrl).hostname.slice(0, 300)];
+  } catch {
+    return fallbacks;
+  }
+}
+
+export function isPlaceholderDocumentTitle(
+  input: TitleCheckInput,
+): TitleDecision {
+  const fallbacks =
+    input.canonicalUrl === null ? [] : urlFallbackTitles(input.canonicalUrl);
+  const extractedTitle = input.extractedTitle.trim();
+  if (extractedTitle.length === 0 || fallbacks.includes(extractedTitle)) {
+    return { kind: "keep" };
+  }
+  const isUrlFallback = fallbacks.includes(input.title);
+  const isYoutubePlaceholder =
+    input.documentKind === "video" && input.title === YOUTUBE_PLACEHOLDER_TITLE;
+  return isUrlFallback || isYoutubePlaceholder
+    ? { kind: "replace", title: extractedTitle }
+    : { kind: "keep" };
 }
 
 export async function ensureTelegramSourceInTx(
@@ -130,6 +176,7 @@ export async function materializeTelegramUrlsInTx(
     seenCanonical.add(canonical);
 
     const metadata: Record<string, unknown> = {
+      titleSource: TITLE_SOURCE_URL_FALLBACK,
       telegramUpdateId: input.payload.updateId,
       telegramMessageId: input.payload.messageId,
       ...(input.payload.attribution !== null

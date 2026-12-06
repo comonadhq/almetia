@@ -76,7 +76,8 @@ export function parsePocketHtml(html: string): CanonicalImportBatch {
     seenUrls.add(url);
 
     const rawTitle = (node.textContent ?? "").replace(/\s+/g, " ").trim();
-    const title = rawTitle.length > 0 ? rawTitle : fallbackTitleFromUrl(url);
+    const usedFallbackTitle = rawTitle.length === 0;
+    const title = usedFallbackTitle ? fallbackTitleFromUrl(url) : rawTitle;
     const tags = parseTags(node.getAttribute("tags"));
     const { readingStatus, brainStatus } = mapPocketStatus(currentSection);
 
@@ -84,6 +85,7 @@ export function parsePocketHtml(html: string): CanonicalImportBatch {
       externalId: `pocket:${url}`,
       kind: "web",
       title: title.slice(0, 500),
+      ...(usedFallbackTitle ? { titleSource: "url_fallback" as const } : {}),
       author: null,
       canonicalUrl: url,
       asin: null,
@@ -117,7 +119,8 @@ export function parsePocketCsv(csv: string): CanonicalImportBatch {
     seenUrls.add(url);
 
     const rawTitle = (row.title ?? row.Title ?? "").replace(/\s+/g, " ").trim();
-    const title = rawTitle.length > 0 ? rawTitle : fallbackTitleFromUrl(url);
+    const usedFallbackTitle = rawTitle.length === 0;
+    const title = usedFallbackTitle ? fallbackTitleFromUrl(url) : rawTitle;
     const tags = parseTags(row.tags ?? row.Tags);
     const { readingStatus, brainStatus } = mapPocketStatus(
       row.status ?? row.Status ?? "unread",
@@ -127,6 +130,7 @@ export function parsePocketCsv(csv: string): CanonicalImportBatch {
       externalId: `pocket:${url}`,
       kind: "web",
       title: title.slice(0, 500),
+      ...(usedFallbackTitle ? { titleSource: "url_fallback" as const } : {}),
       author: null,
       canonicalUrl: url,
       asin: null,

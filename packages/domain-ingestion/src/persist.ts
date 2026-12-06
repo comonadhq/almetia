@@ -612,6 +612,9 @@ export async function persistImportBatch(
           readingStatus: doc.readingStatus,
           brainStatus: doc.brainStatus,
           fetchStatus: "ready",
+          ...(doc.titleSource !== undefined
+            ? { metadata: { titleSource: doc.titleSource } }
+            : {}),
         })
         .onConflictDoNothing()
         .returning({ id: documents.id });
