@@ -452,15 +452,16 @@ describe("Server-safe sidebar-cookie and new UI exports [control:b01-cookie-pref
     expect(parseSidebarCookieValue(null)).toBe("expanded");
     expect(parseSidebarCookieValue("unexpected")).toBe("expanded");
 
-    const serializedCollapsed = serializeSidebarCookie("collapsed");
-    expect(serializedCollapsed).toContain(`${SIDEBAR_COOKIE}=collapsed`);
-    expect(serializedCollapsed).toContain("Path=/");
-    expect(serializedCollapsed).toContain("SameSite=Lax");
-    expect(serializedCollapsed).toContain("Max-Age=");
-
-    expect(
-      readSidebarCookieFromHeader(`theme=dark; ${serializedCollapsed}`),
-    ).toBe("collapsed");
+    for (const state of ["collapsed", "expanded"] as const) {
+      const serialized = serializeSidebarCookie(state);
+      expect(serialized).toContain(`${SIDEBAR_COOKIE}=${state}`);
+      expect(serialized).toContain("Path=/");
+      expect(serialized).toContain("SameSite=Lax");
+      expect(serialized).toContain("Max-Age=");
+      expect(readSidebarCookieFromHeader(`theme=dark; ${serialized}`)).toBe(
+        state,
+      );
+    }
     expect(readSidebarCookieFromHeader(`${SIDEBAR_COOKIE}=%E0%A4%A`)).toBe(
       "expanded",
     );
@@ -514,7 +515,9 @@ describe("Server-safe sidebar-cookie and new UI exports [control:b01-cookie-pref
     expect(skeleton).not.toBeNull();
     expect(skeleton?.getAttribute("aria-hidden")).toBe("true");
 
-    expect(typeof shortcuts.list).toBe("function");
-    expect(typeof shortcuts.setScope).toBe("function");
+    shortcuts.setScope("b01-check", true);
+    expect(shortcuts.isScopeActive("b01-check")).toBe(true);
+    shortcuts.setScope("b01-check", false);
+    expect(shortcuts.isScopeActive("b01-check")).toBe(false);
   });
 });

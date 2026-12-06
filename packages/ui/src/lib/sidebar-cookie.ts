@@ -52,13 +52,6 @@ export function writeSidebarCookie(state: SidebarState): void {
   document.cookie = serializeSidebarCookie(state);
 }
 
-export function readBrowserSidebarCookie(): SidebarState {
-  if (typeof document === "undefined") {
-    return "expanded";
-  }
-  return readSidebarCookieFromHeader(document.cookie);
-}
-
 export function toggleSidebarRail(state: SidebarState): SidebarState {
   return state === "expanded" ? "collapsed" : "expanded";
 }

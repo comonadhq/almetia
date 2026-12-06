@@ -108,13 +108,22 @@ const GROUP_ORDER: readonly HotkeyGroup[] = [
   "General",
 ];
 
+const EDITABLE_SELECTORS = [
+  "input",
+  "textarea",
+  "select",
+  '[contenteditable=""]',
+  '[contenteditable="true"]',
+  '[contenteditable="plaintext-only"]',
+] as const;
+
+const EDITABLE_SELECTOR = EDITABLE_SELECTORS.join(",");
+
 const INTERACTIVE_CONTROL_SELECTOR = [
+  ...EDITABLE_SELECTORS,
   "button",
   "a[href]",
   "summary",
-  "select",
-  "input",
-  "textarea",
   '[role="button"]',
   '[role="tab"]',
   '[role="link"]',
@@ -125,18 +134,6 @@ const INTERACTIVE_CONTROL_SELECTOR = [
   '[role="menuitemcheckbox"]',
   '[role="menuitemradio"]',
   '[role="option"]',
-  '[contenteditable=""]',
-  '[contenteditable="true"]',
-  '[contenteditable="plaintext-only"]',
-].join(",");
-
-const EDITABLE_SELECTOR = [
-  "input",
-  "textarea",
-  "select",
-  '[contenteditable=""]',
-  '[contenteditable="true"]',
-  '[contenteditable="plaintext-only"]',
 ].join(",");
 
 const registeredMeta = new Map<symbol, RegisteredMeta>();
@@ -215,24 +212,25 @@ function retainKeydownObserver(): () => void {
   };
 }
 
-function isEditableElement(target: Element | null): boolean {
+function matchesInteractiveSelector(
+  target: Element | null,
+  selector: string,
+): boolean {
   if (target === null) {
     return false;
   }
   if (target instanceof HTMLElement && target.isContentEditable) {
     return true;
   }
-  return target.closest(EDITABLE_SELECTOR) !== null;
+  return target.closest(selector) !== null;
+}
+
+function isEditableElement(target: Element | null): boolean {
+  return matchesInteractiveSelector(target, EDITABLE_SELECTOR);
 }
 
 function isFocusedInteractiveControl(target: Element | null): boolean {
-  if (target === null) {
-    return false;
-  }
-  if (target instanceof HTMLElement && target.isContentEditable) {
-    return true;
-  }
-  return target.closest(INTERACTIVE_CONTROL_SELECTOR) !== null;
+  return matchesInteractiveSelector(target, INTERACTIVE_CONTROL_SELECTOR);
 }
 
 function isImeComposing(event: KeyboardEvent | null): boolean {

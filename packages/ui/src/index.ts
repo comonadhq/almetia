@@ -248,7 +248,6 @@ export {
 } from "./lib/preferences";
 export {
   parseSidebarCookieValue,
-  readBrowserSidebarCookie,
   readSidebarCookieFromHeader,
   SIDEBAR_COOKIE,
   SIDEBAR_COOKIE_MAX_AGE_SECONDS,
