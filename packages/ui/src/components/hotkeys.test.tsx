@@ -49,13 +49,11 @@ const REVIEW_TEST_CATALOG = {
     keys: "space",
     description: "Show answer",
     group: "Review",
-    focusedControl: "yield",
   },
   continue: {
     keys: "enter",
     description: "Continue",
     group: "Review",
-    focusedControl: "yield",
   },
   again: {
     keys: "1",
@@ -82,8 +80,7 @@ const REVIEW_TEST_CATALOG = {
 } as const satisfies HotkeyCatalog;
 
 describe("useHotkeys focus, IME, editable, and modal layer policies [control:b01-hotkeys-focus-policy]", () => {
-  test("fires 1 and s on focused buttons and tabs, yields space/enter on focused controls, and ignores held repeats", async () => {
-    const user = userEvent.setup();
+  test("fires 1 and s on focused buttons and tabs, yields space/enter on focused controls, and ignores held repeats", () => {
     const events: string[] = [];
 
     function ReviewHarness() {
@@ -143,8 +140,29 @@ describe("useHotkeys focus, IME, editable, and modal layer policies [control:b01
     const showButton = screen.getByRole("button", { name: "Show answer" });
     showButton.focus();
 
-    await user.keyboard("{Enter}");
-    expect(events).toEqual(["button:reveal"]);
+    const buttonSpace = new KeyboardEvent("keydown", {
+      key: " ",
+      code: "Space",
+      bubbles: true,
+      cancelable: true,
+    });
+    showButton.dispatchEvent(buttonSpace);
+    expect(buttonSpace.defaultPrevented).toBe(false);
+    expect(events).toEqual([]);
+
+    const buttonEnter = new KeyboardEvent("keydown", {
+      key: "Enter",
+      code: "Enter",
+      bubbles: true,
+      cancelable: true,
+    });
+    showButton.dispatchEvent(buttonEnter);
+    expect(buttonEnter.defaultPrevented).toBe(false);
+    expect(events).toEqual([]);
+
+    showButton.blur();
+    fireEvent.keyDown(document.body, { key: " ", code: "Space" });
+    expect(events).toEqual(["hotkey:reveal"]);
 
     const recallTab = screen.getByRole("tab", { name: "Recall" });
     recallTab.focus();
@@ -153,12 +171,12 @@ describe("useHotkeys focus, IME, editable, and modal layer policies [control:b01
     fireEvent.keyDown(recallTab, { key: "1", code: "Digit1", repeat: true });
     fireEvent.keyDown(recallTab, { key: "s", code: "KeyS" });
 
-    expect(events).toEqual(["button:reveal", "hotkey:again", "hotkey:skip"]);
+    expect(events).toEqual(["hotkey:reveal", "hotkey:again", "hotkey:skip"]);
 
-    showButton.blur();
+    recallTab.blur();
     fireEvent.keyDown(document.body, { key: "Enter", code: "Enter" });
     expect(events).toEqual([
-      "button:reveal",
+      "hotkey:reveal",
       "hotkey:again",
       "hotkey:skip",
       "hotkey:continue",
