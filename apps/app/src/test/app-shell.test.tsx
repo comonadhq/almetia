@@ -1,6 +1,4 @@
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, mock, test } from "bun:test";
 import {
   buildReverseImportGraph,
   loadFullSuiteInputsConfig,
@@ -17,6 +15,16 @@ import {
   waitFor,
   within,
 } from "./setup";
+
+const mockedCookies = new Map<string, string>();
+mock.module("next/headers", () => ({
+  cookies: async () => ({
+    get: (name: string) => {
+      const value = mockedCookies.get(name);
+      return value === undefined ? undefined : { name, value };
+    },
+  }),
+}));
 
 const { Input, SIDEBAR_COOKIE, Textarea } = await import("@almetia/ui");
 
@@ -313,15 +321,48 @@ describe("AppShell collapsible sidebar, hotkeys, Drawer resize, and CI selection
     expect(mobileTriggerFocusAfterResize).toBe(0);
   });
 
-  test("PortalLayout reads SIDEBAR_COOKIE on the server and full-suite-inputs selects UI specs for packages/ui/src/lib", () => {
-    const layoutSource = readFileSync(
-      resolve(import.meta.dir, "../app/(portal)/layout.tsx"),
-      "utf8",
-    );
-    expect(layoutSource).toContain("cookies");
-    expect(layoutSource).toContain("SIDEBAR_COOKIE");
-    expect(layoutSource).toContain("parseSidebarCookieValue");
-    expect(layoutSource).toContain("initialSidebarState");
+  test("PortalLayout renders SSR sidebar state from SIDEBAR_COOKIE and full-suite-inputs selects UI specs for packages/ui/src/lib", async () => {
+    const previousUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
+    const previousKey = process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
+    delete process.env.NEXT_PUBLIC_SUPABASE_URL;
+    delete process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
+
+    try {
+      const { default: PortalLayout } = await import("../app/(portal)/layout");
+
+      mockedCookies.clear();
+      mockedCookies.set(SIDEBAR_COOKIE, "collapsed");
+      const collapsedTree = await PortalLayout({
+        children: <div>Collapsed body</div>,
+      });
+      const collapsedView = render(collapsedTree);
+      expect(
+        collapsedView.container
+          .querySelector("aside")
+          ?.getAttribute("data-sidebar"),
+      ).toBe("collapsed");
+      collapsedView.unmount();
+
+      mockedCookies.set(SIDEBAR_COOKIE, "invalid-value");
+      const fallbackTree = await PortalLayout({
+        children: <div>Fallback body</div>,
+      });
+      const fallbackView = render(fallbackTree);
+      expect(
+        fallbackView.container
+          .querySelector("aside")
+          ?.getAttribute("data-sidebar"),
+      ).toBe("expanded");
+      fallbackView.unmount();
+    } finally {
+      mockedCookies.clear();
+      if (previousUrl !== undefined) {
+        process.env.NEXT_PUBLIC_SUPABASE_URL = previousUrl;
+      }
+      if (previousKey !== undefined) {
+        process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY = previousKey;
+      }
+    }
 
     const graph = buildReverseImportGraph();
     const config = loadFullSuiteInputsConfig();
