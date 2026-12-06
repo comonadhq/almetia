@@ -3,7 +3,7 @@ plan: almetia-experience
 tier: programme
 status: active
 home: repo
-tracker: none
+tracker: 128
 delegate: off
 checkpoints: report
 owner-gates: [production merge, hosted migration, money, legal, accounts, secrets, client messages, destructive resets]
@@ -74,48 +74,52 @@ Done when. `bun run test:e2e:experience` passes all 4 milestone checks on trunk.
 ### M1 Web portal navigation, Today, collapsible sidebar, Review hotkeys, and WYSIWYG Markdown
 
 State. now
+Ticket. 9
 Demo. A reader collapses the sidebar with `⌘B`, sees real Today counts, edits WYSIWYG Markdown by default, and finishes Review using `useHotkeys` and `shift+?`.
 Proof. `bun run test:e2e:experience-m1`
 Depends on. None.
 Blocks.
-- B01 Export `useHotkeys`, `ShortcutHelpDialog`, collapsible sidebar primitives, and Geist `AppShell` navigation shell. Lane. c. Brief. B01.md.
-- B02 Add `today.summary`, redesign Today, Inbox, Library, `/feeds`, and `/search`, and fix URL-slug titles. Lane. c. Depends on. B01. Brief. B02.md.
-- B03 Rebuild `/review` (`/recall` redirect) on `useHotkeys` with `shift+?` help, lazy Reflect mentions, Reflect auto-links, and Reader polish. Lane. c. Depends on. B01. Brief. B03.md.
-- B04 Ship `@almetia/ui` `<MarkdownContent>` and Tiptap v3 `<MarkdownEditor>` WYSIWYG across Notes, Reflect, Projects, Highlights, Review, and AI cards. Lane. c. Depends on. B01, B03. Brief. B04.md.
-- B05 Clean Highlights, Notes, Projects, Import, and Settings layouts, strip internal copy, and prove M1 end to end. Lane. c. Depends on. B02, B04. Brief. B05.md.
+- B01 Export `useHotkeys`, `ShortcutHelpDialog`, collapsible sidebar primitives, and Geist `AppShell` navigation shell. Lane. c. Brief. B01.md. Ticket. 129.
+- B02 Add `today.summary`, redesign Today, Inbox, Library, `/feeds`, and `/search`, and fix URL-slug titles. Lane. c. Depends on. B01. Brief. B02.md. Ticket. 130.
+- B03 Rebuild `/review` (`/recall` redirect) on `useHotkeys` with `shift+?` help, lazy Reflect mentions, Reflect auto-links, and Reader polish. Lane. c. Depends on. B01. Brief. B03.md. Ticket. 131.
+- B04 Ship `@almetia/ui` `<MarkdownContent>` and Tiptap v3 `<MarkdownEditor>` WYSIWYG across Notes, Reflect, Projects, Highlights, Review, and AI cards. Lane. c. Depends on. B01, B03. Brief. B04.md. Ticket. 132.
+- B05 Clean Highlights, Notes, Projects, Import, and Settings layouts, strip internal copy, and prove M1 end to end. Lane. c. Depends on. B02, B04. Brief. B05.md. Ticket. 133.
 
 ### M2 Imported Documents preserve images across storage, ingestion, Readers, and offline sync
 
 State. next
+Ticket. 10
 Demo. A saved web Document, newsletter, feed entry, and EPUB each display rehosted images in Web Reader without hotlinks or shifted Highlight offsets.
 Proof. `bun run test:e2e:experience-m2`
 Depends on. M1.
 Blocks.
-- B06 Add private Supabase Storage `document-media`, `document_media` RLS table, JSON-only media doors, storage CI split, export, and out-of-cascade purge. Lane. a. Brief. stub.
-- B07 Fix `extract.ts` redirect and binary decode overhead, rehost media across all Sources, and wire `renderedFallback` plus on-demand rehost. Lane. b. Depends on. B06. Brief. stub.
-- B08 Add zero-drift `ReaderProjection.media` (`assertProjectionParity`), render signed images in Web Reader, and sync media into SQLite LRU cache. Lane. c. Depends on. B06, B07. Brief. stub.
+- B06 Add private Supabase Storage `document-media`, `document_media` RLS table, JSON-only media doors, storage CI split, export, and out-of-cascade purge. Lane. a. Brief. stub. Ticket. 134.
+- B07 Fix `extract.ts` redirect and binary decode overhead, rehost media across all Sources, and wire `renderedFallback` plus on-demand rehost. Lane. b. Depends on. B06. Brief. stub. Ticket. 135.
+- B08 Add zero-drift `ReaderProjection.media` (`assertProjectionParity`), render signed images in Web Reader, and sync media into SQLite LRU cache. Lane. c. Depends on. B06, B07. Brief. stub. Ticket. 136.
 
 ### M3 Chrome, Edge, and Firefox extensions sign in cleanly and clip pages with images and Highlights
 
 State. later
+Ticket. 11
 Demo. A reader signs into the extension from the portal, clips a cookie-gated page with images into a Project, and highlights text.
 Depends on. M2.
 Fog. Chrome Web Store, Edge Add-ons, and Firefox AMO credentials and review screenshots wait on owner accounts.
 Blocks.
-- B09 Add `/extension/connect` PKCE S256 handoff to 180-day scoped revocable PAT and `captures.page` DOM plus media door. Lane. a. Depends on. B06. Brief. stub.
-- B10 Ship Chrome, Edge, and Firefox WebExtensions with `page_as_seen` default ON, Project picker, offline queue, sidepanel, and page Highlights. Lane. d. Depends on. B09. Brief. stub.
-- B11 Add dark-toolbar icons, privacy disclosures, Playwright MV3 E2E, and store zip CI. Lane. d. Depends on. B10. Brief. stub.
+- B09 Add `/extension/connect` PKCE S256 handoff to 180-day scoped revocable PAT and `captures.page` DOM plus media door. Lane. a. Depends on. B06. Brief. stub. Ticket. 137.
+- B10 Ship Chrome, Edge, and Firefox WebExtensions with `page_as_seen` default ON, Project picker, offline queue, sidepanel, and page Highlights. Lane. d. Depends on. B09. Brief. stub. Ticket. 138.
+- B11 Add dark-toolbar icons, privacy disclosures, Playwright MV3 E2E, and store zip CI. Lane. d. Depends on. B10. Brief. stub. Ticket. 139.
 
 ### M4 iOS app matches Geist style in light and dark modes with core parity, images, WYSIWYG, and Share
 
 State. later
+Ticket. 12
 Demo. A reader signs in with Apple or Google, uses Geist themes across 5 tabs, edits WYSIWYG Markdown, reads offline images, and shares into a Project.
 Depends on. M2.
 Fog. Physical iPhone Xcode signing credentials, Apple Sign-In service ID, and TestFlight release keys wait on owner accounts.
 Blocks.
-- B12 Generate mobile Geist light and dark tokens (`TS` and `Swift`), isolate `@expo/ui/swift-ui` to `.ios.tsx`, and add Sign in with Apple. Lane. e. Brief. stub.
-- B13 Build 5-tab mobile navigation, core parity screens, offline Reader images, and mobile rendered plus WebView Tiptap WYSIWYG Markdown. Lane. e. Depends on. B08, B12. Brief. stub.
-- B14 Fix iOS Share target UUID, shared `classifySharedText`, `kind = 'image'` Document plus HEIC-to-JPEG Share, Android intent duplicates, and EAS checks. Lane. e. Depends on. B12. Brief. stub.
+- B12 Generate mobile Geist light and dark tokens (`TS` and `Swift`), isolate `@expo/ui/swift-ui` to `.ios.tsx`, and add Sign in with Apple. Lane. e. Brief. stub. Ticket. 140.
+- B13 Build 5-tab mobile navigation, core parity screens, offline Reader images, and mobile rendered plus WebView Tiptap WYSIWYG Markdown. Lane. e. Depends on. B08, B12. Brief. stub. Ticket. 141.
+- B14 Fix iOS Share target UUID, shared `classifySharedText`, `kind = 'image'` Document plus HEIC-to-JPEG Share, Android intent duplicates, and EAS checks. Lane. e. Depends on. B12. Brief. stub. Ticket. 142.
 
 ## Not yet specified
 
