@@ -18,11 +18,14 @@ smokeTest.describe(
           if (pathname.startsWith("/v1/")) v1Requests.push(pathname);
         });
 
-        await smokeRoutes(["/recall", "/brain", "/import", "/settings"], {
-          page,
-          screenshotDir,
-          checkSidewaysScroll: true,
-        });
+        await smokeRoutes(
+          ["/recall", "/feeds", "/search", "/brain", "/import", "/settings"],
+          {
+            page,
+            screenshotDir,
+            checkSidewaysScroll: true,
+          },
+        );
 
         expect(trpcRequests.length).toBeGreaterThan(0);
         expect(v1Requests).toEqual([]);

@@ -1,0 +1,510 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { ClientEventIdSchema, type TodaySummary } from "@almetia/schemas";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  readTrpcInput,
+  render,
+  screen,
+  TestNextRedirectError,
+  testNavigation,
+  trpcOk,
+  userEvent,
+  waitFor,
+  within,
+} from "./setup";
+
+const ORIGINAL_FETCH = globalThis.fetch;
+const SPACE_ID = "b0200000-0000-4000-8000-000000000001";
+const DOC_1_ID = "b0200000-0000-4000-8000-000000000011";
+const DOC_2_ID = "b0200000-0000-4000-8000-000000000012";
+const DOC_3_ID = "b0200000-0000-4000-8000-000000000013";
+const HL_1_ID = "b0200000-0000-4000-8000-000000000021";
+const HL_2_ID = "b0200000-0000-4000-8000-000000000022";
+const HL_3_ID = "b0200000-0000-4000-8000-000000000023";
+const CARD_1_ID = "b0200000-0000-4000-8000-000000000031";
+const PROJECT_1_ID = "b0200000-0000-4000-8000-000000000041";
+const FEED_1_ID = "b0200000-0000-4000-8000-000000000051";
+
+function installFetchMock(
+  handler: (url: string, init?: RequestInit) => Promise<Response> | Response,
+): { readonly urls: string[] } {
+  const urls: string[] = [];
+  const mocked = async (input: string | URL | Request, init?: RequestInit) => {
+    const url =
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.toString()
+          : input.url;
+    urls.push(url);
+    return handler(url, init);
+  };
+  Reflect.set(globalThis, "fetch", mocked);
+  return { urls };
+}
+
+function createDeferred<T>() {
+  let resolve: (value: T) => void = () => {};
+  const promise = new Promise<T>((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
+}
+
+function makeTodaySummary(overrides: Partial<TodaySummary> = {}): TodaySummary {
+  return {
+    generatedAt: "2026-12-06T12:00:00.000Z",
+    review: {
+      seed: 20261206,
+      totalDueRecall: 4,
+      recall: [
+        {
+          cardId: CARD_1_ID,
+          subject: { kind: "highlight", highlightId: HL_1_ID },
+        },
+      ],
+      rediscover: [
+        { subject: { kind: "highlight", highlightId: HL_2_ID } },
+        { subject: { kind: "highlight", highlightId: HL_3_ID } },
+      ],
+      reflect: [{ subject: { kind: "highlight", highlightId: HL_1_ID } }],
+    },
+    inbox: {
+      count: 3,
+      items: [
+        {
+          id: DOC_1_ID,
+          kind: "web",
+          title: "Attention as a Resource",
+          author: "Ada Lovelace",
+          canonicalUrl: "https://example.com/attention",
+          readingStatus: "inbox",
+          brainStatus: "none",
+          fetchStatus: "ready",
+          readingProgress: 0,
+          lastReadAt: null,
+          createdAt: "2026-12-06T10:00:00.000Z",
+          updatedAt: "2026-12-06T10:00:00.000Z",
+        },
+      ],
+    },
+    continueReading: [
+      {
+        id: DOC_2_ID,
+        kind: "web",
+        title: "Designing Deep Modules",
+        author: "John Ousterhout",
+        canonicalUrl: "https://example.com/deep-modules",
+        readingStatus: "later",
+        brainStatus: "reference",
+        fetchStatus: "ready",
+        readingProgress: 0.42,
+        lastReadAt: "2026-12-06T11:30:00.000Z",
+        createdAt: "2026-12-05T10:00:00.000Z",
+        updatedAt: "2026-12-06T11:30:00.000Z",
+      },
+    ],
+    recentHighlights: [
+      {
+        id: HL_1_ID,
+        documentId: DOC_2_ID,
+        sourceTitle: "Designing Deep Modules",
+        text: "Modules should be deep: simple interface, powerful functionality.",
+        note: "Key architecture rule",
+        provenance: null,
+        attributedTo: null,
+        attributedWork: null,
+        createdAt: "2026-12-06T11:35:00.000Z",
+      },
+    ],
+    projects: [
+      {
+        id: PROJECT_1_ID,
+        name: "Systems Craft",
+        descriptionMarkdown: "Software design principles.",
+        status: "active",
+        learningPaused: false,
+        documentCount: 4,
+        highlightCount: 9,
+        noteCount: 2,
+        updatedAt: "2026-12-06T11:00:00.000Z",
+      },
+    ],
+    recentCaptures: [],
+    ...overrides,
+  };
+}
+
+function makeDocument(overrides: {
+  readonly id: string;
+  readonly title: string;
+  readonly readingStatus?: "inbox" | "later" | "archived" | "discarded";
+  readonly brainStatus?: "none" | "reference" | "evergreen";
+  readonly kind?: string;
+}) {
+  return {
+    id: overrides.id,
+    spaceId: SPACE_ID,
+    kind: overrides.kind ?? "web",
+    title: overrides.title,
+    author: "Ada Lovelace",
+    canonicalUrl: `https://example.com/${overrides.id}`,
+    readingStatus: overrides.readingStatus ?? "inbox",
+    brainStatus: overrides.brainStatus ?? "none",
+    fetchStatus: "ready",
+    readingProgress: 0,
+    createdAt: "2026-12-06T10:00:00.000Z",
+    updatedAt: "2026-12-06T10:00:00.000Z",
+  };
+}
+
+afterEach(async () => {
+  cleanup();
+  globalThis.fetch = ORIGINAL_FETCH;
+  testNavigation.params = {};
+  testNavigation.pathname = "/";
+  testNavigation.pushed = [];
+  testNavigation.redirected = [];
+  testNavigation.searchParams = new URLSearchParams();
+  window.history.replaceState(null, "", "/");
+  const { resetDefaultOfflineStoreForTests } =
+    await import("../lib/offline-store");
+  resetDefaultOfflineStoreForTests();
+});
+
+describe("B02/S1 Today, Inbox, Library, Feeds, and Search views", () => {
+  test("Today renders today.summary counts, subtracts offline queued Review Events, shows titled Highlights, and avoids EmptyState flash [control:b02-today-review-parity]", async () => {
+    const { ensureOfflineSpace, enqueueOfflineReviewEvent } =
+      await import("../lib/offline-store");
+    await ensureOfflineSpace(SPACE_ID);
+    await enqueueOfflineReviewEvent({
+      spaceId: SPACE_ID,
+      event: {
+        clientEventId: ClientEventIdSchema.parse(
+          "b0200000-0000-4000-8000-000000000099",
+        ),
+        mode: "rediscover",
+        subject: { kind: "highlight", highlightId: HL_2_ID },
+        reviewedAt: "2026-12-06T12:05:00.000Z",
+      },
+    });
+
+    const summaryDeferred = createDeferred<Response>();
+    installFetchMock((url) => {
+      if (url.includes("/trpc/billing.status")) {
+        return trpcOk({
+          plan: "trial",
+          entitlement: "active",
+          trialEndsAt: "2026-12-20T00:00:00.000Z",
+          trialDaysRemaining: 14,
+          currentPeriodEnd: null,
+          stripeSubscriptionStatus: null,
+          hasStripeCustomer: false,
+          hasActiveSubscription: false,
+          canUpgrade: true,
+          canManageBilling: false,
+          pricing: { monthlyUsd: 10, annualUsd: 96 },
+        });
+      }
+      if (url.includes("/trpc/metrics.weeklyLoop")) {
+        return trpcOk({
+          windowDays: 7,
+          windowStart: "2026-11-29T00:00:00.000Z",
+          windowEnd: "2026-12-06T00:00:00.000Z",
+          captureOrReadCount: 1,
+          captureEventCount: 1,
+          documentsReadCount: 1,
+          highlightCount: 1,
+          recallOrReflectCount: 0,
+          hasCaptureOrRead: true,
+          hasHighlight: true,
+          hasRecallOrReflect: false,
+          loopCompleted: false,
+          onboarding: {
+            dismissed: true,
+            dismissedAt: "2026-12-06T00:00:00.000Z",
+            completedSteps: {
+              firstCapture: true,
+              firstHighlight: true,
+              firstReview: false,
+              firstExport: false,
+            },
+          },
+        });
+      }
+      if (url.includes("/trpc/today.summary")) {
+        return summaryDeferred.promise;
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+
+    const { default: TodayPage } = await import("../app/(portal)/page");
+    render(<TodayPage />);
+
+    expect(screen.queryByText("No Highlights yet")).toBeNull();
+    expect(screen.queryByText("No active Projects")).toBeNull();
+    expect(screen.queryByText("All caught up on Review")).toBeNull();
+
+    await act(async () => {
+      summaryDeferred.resolve(trpcOk(makeTodaySummary()));
+      await Promise.resolve();
+    });
+
+    await screen.findByText("3 due");
+    expect(screen.getByText(/1 Recall/)).toBeTruthy();
+    expect(screen.getByText(/1 Rediscover/)).toBeTruthy();
+    expect(screen.getByText(/1 Reflect/)).toBeTruthy();
+    expect(screen.getByText("Attention as a Resource")).toBeTruthy();
+    expect(
+      screen.getAllByText("Designing Deep Modules").length,
+    ).toBeGreaterThanOrEqual(2);
+    expect(screen.getByText("42%")).toBeTruthy();
+    expect(
+      document.querySelector('[data-slot="progress-indicator"]'),
+    ).not.toBeNull();
+    expect(screen.getByText("Systems Craft")).toBeTruthy();
+  });
+
+  test("Inbox exposes Inbox and Later tabs only, wires useHotkeys triage shortcuts, hides none pills, and avoids EmptyState flash", async () => {
+    const queueDeferred = createDeferred<Response>();
+    const triageMutations: unknown[] = [];
+
+    installFetchMock((url, init) => {
+      if (url.includes("/trpc/captures.list")) {
+        return trpcOk({ captures: [] });
+      }
+      if (url.includes("/trpc/documents.list")) {
+        return queueDeferred.promise;
+      }
+      if (url.includes("/trpc/projects.suggestInboxItems")) {
+        return trpcOk({ items: [] });
+      }
+      if (url.includes("/trpc/documents.triage")) {
+        triageMutations.push(readTrpcInput(url, init));
+        return trpcOk({
+          document: makeDocument({
+            id: DOC_1_ID,
+            title: "First Inbox Read",
+            readingStatus: "later",
+          }),
+        });
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+
+    const { default: InboxPage } = await import("../app/(portal)/inbox/page");
+    render(<InboxPage />);
+
+    const tabs = screen
+      .getAllByRole("tab")
+      .map((tab) => tab.textContent?.trim());
+    expect(tabs).toEqual(["Inbox", "Later"]);
+    expect(screen.queryByText("No Documents in Inbox")).toBeNull();
+
+    await act(async () => {
+      queueDeferred.resolve(
+        trpcOk({
+          documents: [
+            makeDocument({
+              id: DOC_1_ID,
+              title: "First Inbox Read",
+              readingStatus: "inbox",
+              brainStatus: "none",
+            }),
+            makeDocument({
+              id: DOC_2_ID,
+              title: "Second Inbox Read",
+              readingStatus: "inbox",
+              brainStatus: "evergreen",
+            }),
+          ],
+          nextCursor: null,
+        }),
+      );
+      await Promise.resolve();
+    });
+
+    await screen.findByText("First Inbox Read");
+    expect(screen.queryByText("none")).toBeNull();
+
+    fireEvent.keyDown(document.body, { key: "j", code: "KeyJ" });
+    fireEvent.keyDown(document.body, { key: "l", code: "KeyL" });
+
+    await waitFor(() => {
+      expect(triageMutations).toEqual([
+        { documentId: DOC_2_ID, readingStatus: "later" },
+      ]);
+    });
+  });
+
+  test("Library loads All non-discarded Documents with cursor pagination, Unsorted chip, stale-response guard, and zero EmptyState flash [control:b02-library-filters]", async () => {
+    const user = userEvent.setup();
+    const listInputs: unknown[] = [];
+    const firstPageDeferred = createDeferred<Response>();
+    const unsortedDeferred = createDeferred<Response>();
+
+    installFetchMock((url, init) => {
+      if (url.includes("/trpc/documents.list")) {
+        const input = readTrpcInput(url, init);
+        listInputs.push(input);
+        if (
+          typeof input === "object" &&
+          input !== null &&
+          "cursor" in input &&
+          input.cursor === "cursor-page-2"
+        ) {
+          return trpcOk({
+            documents: [
+              makeDocument({
+                id: DOC_3_ID,
+                title: "Page Two Document",
+                readingStatus: "archived",
+                brainStatus: "reference",
+              }),
+            ],
+            nextCursor: null,
+          });
+        }
+        if (
+          typeof input === "object" &&
+          input !== null &&
+          "brainStatus" in input &&
+          input.brainStatus === "none"
+        ) {
+          return unsortedDeferred.promise;
+        }
+        return firstPageDeferred.promise;
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+
+    const { default: LibraryPage } =
+      await import("../app/(portal)/library/page");
+    render(<LibraryPage />);
+
+    expect(screen.queryByText(/No Documents/i)).toBeNull();
+
+    await user.click(screen.getByRole("radio", { name: "Unsorted" }));
+
+    await act(async () => {
+      unsortedDeferred.resolve(
+        trpcOk({
+          documents: [
+            makeDocument({
+              id: DOC_2_ID,
+              title: "Unsorted Draft",
+              readingStatus: "later",
+              brainStatus: "none",
+            }),
+          ],
+          nextCursor: "cursor-page-2",
+        }),
+      );
+      await Promise.resolve();
+    });
+
+    await screen.findByText("Unsorted Draft");
+    expect(screen.queryByText("none")).toBeNull();
+
+    await act(async () => {
+      firstPageDeferred.resolve(
+        trpcOk({
+          documents: [
+            makeDocument({
+              id: DOC_1_ID,
+              title: "Stale All Page Doc",
+              readingStatus: "archived",
+              brainStatus: "evergreen",
+            }),
+          ],
+          nextCursor: null,
+        }),
+      );
+      await Promise.resolve();
+    });
+
+    expect(screen.queryByText("Stale All Page Doc")).toBeNull();
+    expect(listInputs[0]).toMatchObject({ excludeDiscarded: true });
+    expect(listInputs[1]).toMatchObject({
+      excludeDiscarded: true,
+      brainStatus: "none",
+    });
+
+    await user.click(screen.getByRole("button", { name: "Load more" }));
+    await screen.findByText("Page Two Document");
+  });
+
+  test("Standalone /feeds route loads FeedsPanel, /search drops pgvector and duplicate Note form, and /brain redirects to /search", async () => {
+    installFetchMock((url) => {
+      if (url.includes("/trpc/projects.list")) {
+        return trpcOk({ projects: [] });
+      }
+      if (url.includes("/trpc/feeds.list")) {
+        return trpcOk({
+          feeds: [
+            {
+              id: FEED_1_ID,
+              name: "Architecture Notes",
+              feedUrl: "https://arch.example.com/rss.xml",
+              siteUrl: "https://arch.example.com/",
+              defaultProjectId: null,
+              etag: null,
+              lastModified: null,
+              lastSyncedAt: "2026-12-06T10:00:00.000Z",
+              lastPolledAt: "2026-12-06T10:00:00.000Z",
+              lastError: null,
+              failureCount: 0,
+              createdAt: "2026-12-06T10:00:00.000Z",
+              updatedAt: "2026-12-06T10:00:00.000Z",
+            },
+          ],
+        });
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+
+    const { default: FeedsPage } = await import("../app/(portal)/feeds/page");
+    render(<FeedsPage />);
+    expect(
+      screen.getByRole("heading", { level: 1, name: "Feeds" }),
+    ).toBeTruthy();
+    await screen.findByText("Architecture Notes");
+
+    cleanup();
+
+    const { default: SearchPage } = await import("../app/(portal)/search/page");
+    const { container } = render(<SearchPage />);
+    expect(
+      screen.getByRole("heading", { level: 1, name: "Search" }),
+    ).toBeTruthy();
+    expect(container.textContent?.toLowerCase()).not.toContain("pgvector");
+    expect(screen.queryByText("New Evergreen Note")).toBeNull();
+
+    const { default: BrainRedirectPage } =
+      await import("../app/(portal)/brain/page");
+    expect(() => BrainRedirectPage()).toThrow(TestNextRedirectError);
+    expect(testNavigation.redirected).toEqual(["/search"]);
+  });
+
+  test("AppShell NAV_GROUPS includes /feeds and /search on live routes", async () => {
+    const { AppShell } = await import("../components/app-shell");
+    const { container } = render(
+      <AppShell userEmail="reader@example.com" initialSidebarState="expanded">
+        <div>Body</div>
+      </AppShell>,
+    );
+    const aside = container.querySelector("aside");
+    expect(aside).not.toBeNull();
+    if (!(aside instanceof HTMLElement)) {
+      throw new Error("Expected desktop aside");
+    }
+    const hrefs = within(aside)
+      .getAllByRole("link")
+      .map((link) => link.getAttribute("href"));
+    expect(hrefs).toContain("/feeds");
+    expect(hrefs).toContain("/search");
+    expect(hrefs).not.toContain("/brain");
+  });
+});

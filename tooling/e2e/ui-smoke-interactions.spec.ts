@@ -194,23 +194,23 @@ smokeTest.describe("Almetia UI axe smoke: portal interactions", () => {
       await page.keyboard.press("Escape");
       await expect(palette).toBeHidden();
 
-      await page.route("**/trpc/projects.list*", async (route) => {
+      await page.route("**/trpc/today.summary*", async (route) => {
         await route.fulfill({
           status: 500,
           contentType: "application/json",
-          body: JSON.stringify({ message: "Simulated Projects outage" }),
+          body: JSON.stringify({ message: "Simulated Today outage" }),
         });
       });
       await page.goto("/", { waitUntil: "networkidle" });
+      await expect(page.getByText("Could not load Today")).toBeVisible();
+      await page.unroute("**/trpc/today.summary*");
+      await page.getByRole("button", { name: "Retry Today" }).click();
       await expect(
         page.getByRole("heading", { name: "Due for Review" }),
       ).toBeVisible();
       await expect(
         page.getByRole("heading", { name: "Recent Highlights" }),
       ).toBeVisible();
-      await expect(page.getByText("Could not load Projects")).toBeVisible();
-      await page.unroute("**/trpc/projects.list*");
-      await page.getByRole("button", { name: "Retry Projects" }).click();
       await expect(page.getByText("Commonplace Craft")).toBeVisible();
 
       await page.goto("/highlights", { waitUntil: "networkidle" });

@@ -15,17 +15,101 @@ import Link from "next/link";
 import { ProjectSuggestionsStrip } from "@/components/routing/project-suggestions-strip";
 import type { DocumentItem, ProjectRoutingSuggestion } from "@/lib/api";
 
+function brainBadgeLabel(state: Exclude<BrainState, "none">): string {
+  return state === "evergreen" ? "Evergreen" : "Reference";
+}
+
 function brainBadgeVariant(
-  state: BrainState,
-): "evergreen" | "primary" | "default" {
-  if (state === "evergreen") return "evergreen";
-  if (state === "reference") return "primary";
-  return "default";
+  state: Exclude<BrainState, "none">,
+): "evergreen" | "primary" {
+  return state === "evergreen" ? "evergreen" : "primary";
+}
+
+function DocumentCardActions({
+  doc,
+  showInboxAction,
+  retrying,
+  onRetryCache,
+  onTriage,
+}: {
+  readonly doc: DocumentItem;
+  readonly showInboxAction: boolean;
+  readonly retrying: boolean;
+  readonly onRetryCache?: (documentId: string) => void;
+  readonly onTriage: (
+    documentId: string,
+    patch: { readingStatus?: TriageState; brainStatus?: BrainState },
+  ) => void;
+}) {
+  const canRetry =
+    onRetryCache !== undefined &&
+    doc.fetchStatus === "failed" &&
+    doc.fetchError !== "blocked_target";
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      {canRetry ? (
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          disabled={retrying}
+          onClick={() => onRetryCache(doc.id)}
+        >
+          <RefreshCw className="size-3.5" aria-hidden="true" />
+          <span>{retrying ? "Retrying..." : "Retry cache"}</span>
+        </Button>
+      ) : null}
+      {showInboxAction ? (
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          onClick={() => onTriage(doc.id, { readingStatus: "inbox" })}
+        >
+          <Inbox className="size-3.5" aria-hidden="true" />
+          <span>Inbox</span>
+        </Button>
+      ) : doc.readingStatus !== "later" ? (
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          onClick={() => onTriage(doc.id, { readingStatus: "later" })}
+        >
+          <Clock className="size-3.5" aria-hidden="true" />
+          <span>Later</span>
+        </Button>
+      ) : null}
+      {doc.readingStatus !== "archived" ? (
+        <Button
+          type="button"
+          size="sm"
+          variant="secondary"
+          onClick={() => onTriage(doc.id, { readingStatus: "archived" })}
+        >
+          <Archive className="size-3.5" aria-hidden="true" />
+          <span>Archive</span>
+        </Button>
+      ) : null}
+      {doc.brainStatus !== "evergreen" ? (
+        <Button
+          type="button"
+          size="sm"
+          variant="evergreen"
+          onClick={() => onTriage(doc.id, { brainStatus: "evergreen" })}
+        >
+          <BookMarked className="size-3.5" aria-hidden="true" />
+          <span>Keep in Second Brain</span>
+        </Button>
+      ) : null}
+    </div>
+  );
 }
 
 export function DocumentListCard({
   doc,
   showInboxAction = false,
+  selected = false,
   retrying = false,
   onRetryCache,
   onTriage,
@@ -36,6 +120,7 @@ export function DocumentListCard({
 }: {
   readonly doc: DocumentItem;
   readonly showInboxAction?: boolean;
+  readonly selected?: boolean;
   readonly retrying?: boolean;
   readonly onRetryCache?: (documentId: string) => void;
   readonly onTriage: (
@@ -54,7 +139,10 @@ export function DocumentListCard({
   ) => void;
 }) {
   return (
-    <Card>
+    <Card
+      className={selected ? "ring-2 ring-accent/50" : undefined}
+      data-selected={selected ? "true" : undefined}
+    >
       <CardContent className="flex flex-col gap-3 pt-5">
         <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
           <div className="min-w-0 flex-1">
@@ -65,12 +153,14 @@ export function DocumentListCard({
               >
                 {doc.title}
               </Link>
-              <Badge variant={brainBadgeVariant(doc.brainStatus)}>
-                {doc.brainStatus === "evergreen" ? (
-                  <Sprout className="size-3" aria-hidden="true" />
-                ) : null}
-                <span>{doc.brainStatus}</span>
-              </Badge>
+              {doc.brainStatus !== "none" ? (
+                <Badge variant={brainBadgeVariant(doc.brainStatus)}>
+                  {doc.brainStatus === "evergreen" ? (
+                    <Sprout className="size-3" aria-hidden="true" />
+                  ) : null}
+                  <span>{brainBadgeLabel(doc.brainStatus)}</span>
+                </Badge>
+              ) : null}
               <Badge variant="outline">{doc.kind}</Badge>
               {doc.fetchStatus === "failed" ? (
                 <Badge variant="destructive">Cache failed</Badge>
@@ -98,65 +188,13 @@ export function DocumentListCard({
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            {onRetryCache !== undefined &&
-            doc.fetchStatus === "failed" &&
-            doc.fetchError !== "blocked_target" ? (
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                disabled={retrying}
-                onClick={() => onRetryCache(doc.id)}
-              >
-                <RefreshCw className="size-3.5" aria-hidden="true" />
-                <span>{retrying ? "Retrying..." : "Retry cache"}</span>
-              </Button>
-            ) : null}
-            {showInboxAction ? (
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                onClick={() => onTriage(doc.id, { readingStatus: "inbox" })}
-              >
-                <Inbox className="size-3.5" aria-hidden="true" />
-                <span>Inbox</span>
-              </Button>
-            ) : doc.readingStatus !== "later" ? (
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                onClick={() => onTriage(doc.id, { readingStatus: "later" })}
-              >
-                <Clock className="size-3.5" aria-hidden="true" />
-                <span>Later</span>
-              </Button>
-            ) : null}
-            {doc.readingStatus !== "archived" ? (
-              <Button
-                type="button"
-                size="sm"
-                variant="secondary"
-                onClick={() => onTriage(doc.id, { readingStatus: "archived" })}
-              >
-                <Archive className="size-3.5" aria-hidden="true" />
-                <span>Archive</span>
-              </Button>
-            ) : null}
-            {doc.brainStatus !== "evergreen" ? (
-              <Button
-                type="button"
-                size="sm"
-                variant="evergreen"
-                onClick={() => onTriage(doc.id, { brainStatus: "evergreen" })}
-              >
-                <BookMarked className="size-3.5" aria-hidden="true" />
-                <span>Keep in Second Brain</span>
-              </Button>
-            ) : null}
-          </div>
+          <DocumentCardActions
+            doc={doc}
+            showInboxAction={showInboxAction}
+            retrying={retrying}
+            onRetryCache={onRetryCache}
+            onTriage={onTriage}
+          />
         </div>
         {suggestions !== undefined &&
         suggestions.length > 0 &&

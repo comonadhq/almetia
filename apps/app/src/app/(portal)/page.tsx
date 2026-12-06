@@ -1,6 +1,15 @@
 "use client";
 
-import type { BillingStatus, WeeklyLoopMetrics } from "@almetia/schemas";
+import type {
+  BillingStatus,
+  CaptureEventSummary,
+  ReviewEventInput,
+  TodayDocument,
+  TodayHighlight,
+  TodayProject,
+  TodaySummary,
+  WeeklyLoopMetrics,
+} from "@almetia/schemas";
 import {
   Badge,
   Button,
@@ -10,11 +19,16 @@ import {
   CardHeader,
   CardTitle,
   EmptyState,
+  Progress,
+  ProgressIndicator,
+  ProgressTrack,
+  Skeleton,
 } from "@almetia/ui";
 import {
   AlertCircle,
   ArrowRight,
   BookOpen,
+  Clock,
   FolderKanban,
   Highlighter,
   Inbox,
@@ -28,42 +42,32 @@ import { LapsedSpaceBanner } from "@/components/settings/billing-card";
 import {
   createApiClient,
   fetchBillingStatus,
-  fetchDailyRecall,
+  fetchTodaySummary,
   fetchWeeklyLoopMetrics,
-  type HighlightItem,
-  listHighlights,
-  listProjects,
-  type ProjectSummary,
-  type RecallCardItem,
   updateSpaceSettings,
 } from "@/lib/api";
+import {
+  getOfflineStoreGeneration,
+  listOfflineReviewEvents,
+  recoverAuthorizedOfflineSpaceId,
+  subscribeOfflineStoreClear,
+} from "@/lib/offline-store";
 import {
   formatCount,
   formatProvenanceLabel,
   provenanceBadgeVariant,
 } from "@/lib/portal-m2";
+import { normalizeTodayView, type TodayViewModel } from "@/lib/today-view";
 
-type SectionState<T> =
+type TodayLoadState =
   | { readonly kind: "loading" }
-  | { readonly kind: "ready"; readonly data: readonly T[] }
+  | { readonly kind: "ready"; readonly data: TodayViewModel }
   | { readonly kind: "error"; readonly message: string };
 
-interface TodayRecallData {
-  readonly cards: readonly RecallCardItem[];
-  readonly totalDue: number;
-}
-
-type RecallSectionState =
-  | { readonly kind: "loading" }
-  | { readonly kind: "ready"; readonly data: TodayRecallData }
-  | { readonly kind: "error"; readonly message: string };
-
-function SectionErrorCard({
-  sectionLabel,
+function TodayErrorCard({
   message,
   onRetry,
 }: {
-  readonly sectionLabel: string;
   readonly message: string;
   readonly onRetry: () => void;
 }) {
@@ -76,46 +80,78 @@ function SectionErrorCard({
             aria-hidden="true"
           />
           <div>
-            <p className="font-medium text-foreground">
-              Could not load {sectionLabel}
-            </p>
+            <p className="font-medium text-foreground">Could not load Today</p>
             <p className="mt-0.5 text-xs text-muted-foreground">{message}</p>
           </div>
         </div>
         <Button type="button" variant="outline" size="sm" onClick={onRetry}>
           <RefreshCw className="size-3.5" aria-hidden="true" />
-          <span>Retry {sectionLabel}</span>
+          <span>Retry Today</span>
         </Button>
       </CardContent>
     </Card>
   );
 }
 
-function DueRecallSection({
-  state,
-  onRetry,
+function TodayLoadingSkeleton() {
+  return (
+    <div
+      className="flex flex-col gap-6"
+      aria-busy="true"
+      aria-label="Loading Today"
+    >
+      <Card>
+        <CardContent className="flex flex-col gap-3 pt-5">
+          <Skeleton className="h-5 w-40" />
+          <Skeleton className="h-4 w-72 max-w-full" />
+          <div className="flex gap-2">
+            <Skeleton className="h-6 w-20" />
+            <Skeleton className="h-6 w-24" />
+            <Skeleton className="h-6 w-20" />
+          </div>
+        </CardContent>
+      </Card>
+      <div className="grid gap-6 lg:grid-cols-2">
+        <Card>
+          <CardContent className="flex flex-col gap-3 pt-5">
+            <Skeleton className="h-5 w-32" />
+            <Skeleton className="h-12 w-full" />
+            <Skeleton className="h-12 w-full" />
+          </CardContent>
+        </Card>
+        <Card>
+          <CardContent className="flex flex-col gap-3 pt-5">
+            <Skeleton className="h-5 w-40" />
+            <Skeleton className="h-12 w-full" />
+            <Skeleton className="h-12 w-full" />
+          </CardContent>
+        </Card>
+      </div>
+    </div>
+  );
+}
+
+function DueReviewSection({
+  review,
 }: {
-  readonly state: RecallSectionState;
-  readonly onRetry: () => void;
+  readonly review: TodayViewModel["review"];
 }) {
   return (
     <section
-      aria-labelledby="today-recall-heading"
+      aria-labelledby="today-review-heading"
       className="flex flex-col gap-3"
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <h2
-            id="today-recall-heading"
+            id="today-review-heading"
             className="text-base font-semibold tracking-tight text-foreground"
           >
             Due for Review
           </h2>
-          {state.kind === "ready" ? (
-            <Badge variant={state.data.totalDue > 0 ? "evergreen" : "default"}>
-              {state.data.totalDue} due
-            </Badge>
-          ) : null}
+          <Badge variant={review.dueTotal > 0 ? "evergreen" : "default"}>
+            {review.dueTotal} due
+          </Badge>
         </div>
         <Link
           href="/recall"
@@ -126,24 +162,12 @@ function DueRecallSection({
         </Link>
       </div>
 
-      {state.kind === "error" ? (
-        <SectionErrorCard
-          sectionLabel="Daily Recall"
-          message={state.message}
-          onRetry={onRetry}
-        />
-      ) : state.kind === "loading" ? (
-        <Card>
-          <CardContent className="pt-5 text-sm text-muted-foreground">
-            Checking your daily review queue...
-          </CardContent>
-        </Card>
-      ) : state.data.totalDue === 0 ? (
+      {review.dueTotal === 0 ? (
         <Card>
           <CardContent className="flex flex-wrap items-center justify-between gap-4 pt-5">
             <div>
               <p className="text-sm font-medium text-foreground">
-                No Recall Cards due right now
+                All caught up on Review
               </p>
               <p className="mt-0.5 text-xs text-muted-foreground">
                 Enrol Highlights or Evergreen Notes from Reader, Highlights, or
@@ -164,15 +188,17 @@ function DueRecallSection({
         <Card>
           <CardHeader>
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <CardTitle className="flex items-center gap-2 text-sm">
+              <CardTitle level={3} className="flex items-center gap-2 text-sm">
                 <Sparkles
                   className="size-4 text-evergreen"
                   aria-hidden="true"
                 />
                 <span>
-                  {state.data.totalDue === 1
-                    ? "1 card ready for review"
-                    : `${state.data.totalDue} cards ready for review`}
+                  {formatCount(
+                    review.dueTotal,
+                    "item ready for review",
+                    "items ready for review",
+                  )}
                 </span>
               </CardTitle>
               <Link
@@ -183,16 +209,20 @@ function DueRecallSection({
               </Link>
             </div>
           </CardHeader>
-          <CardContent className="flex flex-col gap-2">
-            {state.data.cards[0] !== undefined ? (
-              <blockquote className="rounded-material-small bg-highlight px-3 py-2 text-sm leading-relaxed break-words text-highlight-foreground">
-                {state.data.cards[0].front}
-              </blockquote>
-            ) : null}
-            {state.data.cards[0]?.documentTitle ? (
-              <p className="text-xs text-muted-foreground">
-                From {state.data.cards[0].documentTitle}
-              </p>
+          <CardContent className="flex flex-wrap items-center gap-2">
+            <Badge variant={review.recall > 0 ? "evergreen" : "outline"}>
+              {review.recall} Recall
+            </Badge>
+            <Badge variant={review.rediscover > 0 ? "primary" : "outline"}>
+              {review.rediscover} Rediscover
+            </Badge>
+            <Badge variant={review.reflect > 0 ? "primary" : "outline"}>
+              {review.reflect} Reflect
+            </Badge>
+            {review.totalDueRecall > review.recall ? (
+              <span className="text-xs text-muted-foreground">
+                {review.totalDueRecall} total Recall cards due
+              </span>
             ) : null}
           </CardContent>
         </Card>
@@ -201,12 +231,162 @@ function DueRecallSection({
   );
 }
 
-function RecentHighlightsSection({
-  state,
-  onRetry,
+function InboxPreviewSection({
+  count,
+  items,
 }: {
-  readonly state: SectionState<HighlightItem>;
-  readonly onRetry: () => void;
+  readonly count: number;
+  readonly items: readonly TodayDocument[];
+}) {
+  return (
+    <section
+      aria-labelledby="today-inbox-heading"
+      className="flex flex-col gap-3"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <h2
+            id="today-inbox-heading"
+            className="text-base font-semibold tracking-tight text-foreground"
+          >
+            Inbox
+          </h2>
+          <Badge variant={count > 0 ? "primary" : "default"}>{count}</Badge>
+        </div>
+        <Link
+          href="/inbox"
+          className="inline-flex items-center gap-1 text-xs font-medium text-accent hover:underline"
+        >
+          <span>Open Inbox</span>
+          <ArrowRight className="size-3.5" aria-hidden="true" />
+        </Link>
+      </div>
+
+      {items.length === 0 ? (
+        <EmptyState
+          title="Inbox is clear"
+          description="Save a link, subscribe to a feed, or import reads to start triaging."
+          action={
+            <Link
+              href="/inbox"
+              className={buttonVariants({ variant: "outline", size: "sm" })}
+            >
+              <Inbox className="size-3.5" aria-hidden="true" />
+              <span>Save Link</span>
+            </Link>
+          }
+        />
+      ) : (
+        <ul className="flex flex-col gap-2.5">
+          {items.map((doc) => (
+            <li key={doc.id}>
+              <Card>
+                <CardContent className="flex items-center justify-between gap-3 pt-4">
+                  <div className="min-w-0 flex-1">
+                    <Link
+                      href={`/documents/${doc.id}`}
+                      className="block truncate text-sm font-medium text-foreground hover:underline"
+                    >
+                      {doc.title}
+                    </Link>
+                    <p className="mt-0.5 truncate text-xs text-muted-foreground">
+                      {doc.author ?? doc.kind}
+                    </p>
+                  </div>
+                  <Badge variant="outline">{doc.kind}</Badge>
+                </CardContent>
+              </Card>
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
+
+function ContinueReadingSection({
+  items,
+}: {
+  readonly items: readonly TodayDocument[];
+}) {
+  return (
+    <section
+      aria-labelledby="today-continue-heading"
+      className="flex flex-col gap-3"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2
+          id="today-continue-heading"
+          className="text-base font-semibold tracking-tight text-foreground"
+        >
+          Continue Reading
+        </h2>
+        <Link
+          href="/library"
+          className="inline-flex items-center gap-1 text-xs font-medium text-accent hover:underline"
+        >
+          <span>Open Library</span>
+          <ArrowRight className="size-3.5" aria-hidden="true" />
+        </Link>
+      </div>
+
+      {items.length === 0 ? (
+        <EmptyState
+          title="Nothing in progress"
+          description="Open any Document from Inbox or Library and your reading progress appears here."
+          action={
+            <Link
+              href="/library"
+              className={buttonVariants({ variant: "outline", size: "sm" })}
+            >
+              <BookOpen className="size-3.5" aria-hidden="true" />
+              <span>Browse Library</span>
+            </Link>
+          }
+        />
+      ) : (
+        <ul className="flex flex-col gap-2.5">
+          {items.map((doc) => {
+            const percent = Math.round(doc.readingProgress * 100);
+            return (
+              <li key={doc.id}>
+                <Card>
+                  <CardContent className="flex flex-col gap-2 pt-4">
+                    <div className="flex items-center justify-between gap-2">
+                      <Link
+                        href={`/documents/${doc.id}`}
+                        className="truncate text-sm font-medium text-foreground hover:underline"
+                      >
+                        {doc.title}
+                      </Link>
+                      <span className="shrink-0 text-xs font-medium text-muted-foreground">
+                        {percent}%
+                      </span>
+                    </div>
+                    <Progress
+                      value={percent}
+                      max={100}
+                      aria-label={`Reading progress for ${doc.title}`}
+                    >
+                      <ProgressTrack>
+                        <ProgressIndicator />
+                      </ProgressTrack>
+                    </Progress>
+                  </CardContent>
+                </Card>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </section>
+  );
+}
+
+function RecentHighlightsSection({
+  items,
+}: {
+  readonly items: readonly TodayHighlight[];
 }) {
   return (
     <section
@@ -229,19 +409,7 @@ function RecentHighlightsSection({
         </Link>
       </div>
 
-      {state.kind === "error" ? (
-        <SectionErrorCard
-          sectionLabel="Highlights"
-          message={state.message}
-          onRetry={onRetry}
-        />
-      ) : state.kind === "loading" ? (
-        <Card>
-          <CardContent className="pt-5 text-sm text-muted-foreground">
-            Loading recent passages...
-          </CardContent>
-        </Card>
-      ) : state.data.length === 0 ? (
+      {items.length === 0 ? (
         <EmptyState
           title="No Highlights yet"
           description="Save a Standalone Highlight or highlight passages while reading Documents."
@@ -257,7 +425,7 @@ function RecentHighlightsSection({
         />
       ) : (
         <ul className="flex flex-col gap-3">
-          {state.data.map((item) => (
+          {items.map((item) => (
             <li key={item.id}>
               <Card>
                 <CardContent className="flex flex-col gap-2.5 pt-4">
@@ -279,14 +447,19 @@ function RecentHighlightsSection({
                     {item.documentId !== null ? (
                       <Link
                         href={`/documents/${item.documentId}`}
-                        className="inline-flex items-center gap-1 text-xs font-medium text-accent hover:underline"
+                        className="inline-flex max-w-60 items-center gap-1 text-xs font-medium text-accent hover:underline"
                       >
-                        <BookOpen className="size-3.5" aria-hidden="true" />
-                        <span>Open Document</span>
+                        <BookOpen
+                          className="size-3.5 shrink-0"
+                          aria-hidden="true"
+                        />
+                        <span className="truncate">
+                          {item.sourceTitle ?? "Open Document"}
+                        </span>
                       </Link>
-                    ) : item.attributedWork || item.attributedTo ? (
+                    ) : item.sourceTitle || item.attributedTo ? (
                       <span className="truncate text-xs text-muted-foreground">
-                        {item.attributedWork ?? item.attributedTo}
+                        {item.sourceTitle ?? item.attributedTo}
                       </span>
                     ) : null}
                   </div>
@@ -311,11 +484,9 @@ function RecentHighlightsSection({
 }
 
 function ActiveProjectsSection({
-  state,
-  onRetry,
+  items,
 }: {
-  readonly state: SectionState<ProjectSummary>;
-  readonly onRetry: () => void;
+  readonly items: readonly TodayProject[];
 }) {
   return (
     <section
@@ -338,19 +509,7 @@ function ActiveProjectsSection({
         </Link>
       </div>
 
-      {state.kind === "error" ? (
-        <SectionErrorCard
-          sectionLabel="Projects"
-          message={state.message}
-          onRetry={onRetry}
-        />
-      ) : state.kind === "loading" ? (
-        <Card>
-          <CardContent className="pt-5 text-sm text-muted-foreground">
-            Loading active Projects...
-          </CardContent>
-        </Card>
-      ) : state.data.length === 0 ? (
+      {items.length === 0 ? (
         <EmptyState
           title="No active Projects"
           description="Group Documents, Highlights, and Evergreen Notes into a focused Project workspace."
@@ -366,7 +525,7 @@ function ActiveProjectsSection({
         />
       ) : (
         <ul className="flex flex-col gap-3">
-          {state.data.map((project) => (
+          {items.map((project) => (
             <li key={project.id}>
               <Card>
                 <CardContent className="flex flex-col gap-2.5 pt-4">
@@ -417,16 +576,90 @@ function ActiveProjectsSection({
   );
 }
 
+function RecentCapturesSection({
+  items,
+}: {
+  readonly items: readonly CaptureEventSummary[];
+}) {
+  if (items.length === 0) {
+    return null;
+  }
+  return (
+    <section
+      aria-labelledby="today-captures-heading"
+      className="flex flex-col gap-3"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2
+          id="today-captures-heading"
+          className="text-base font-semibold tracking-tight text-foreground"
+        >
+          Recent Captures
+        </h2>
+        <Link
+          href="/import"
+          className="inline-flex items-center gap-1 text-xs font-medium text-accent hover:underline"
+        >
+          <span>Import Sources</span>
+          <ArrowRight className="size-3.5" aria-hidden="true" />
+        </Link>
+      </div>
+      <ul className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+        {items.map((capture) => (
+          <li key={capture.id}>
+            <Card>
+              <CardContent className="flex items-center justify-between gap-2 pt-4">
+                <div className="flex min-w-0 items-center gap-2">
+                  <Clock
+                    className="size-3.5 shrink-0 text-muted-foreground"
+                    aria-hidden="true"
+                  />
+                  <span className="truncate text-xs font-medium text-foreground">
+                    {capture.provider}
+                  </span>
+                </div>
+                <Badge
+                  variant={
+                    capture.state === "failed"
+                      ? "destructive"
+                      : capture.state === "completed"
+                        ? "evergreen"
+                        : "outline"
+                  }
+                >
+                  {capture.state}
+                </Badge>
+              </CardContent>
+            </Card>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
+async function readQueuedOfflineReviewEvents(): Promise<
+  readonly ReviewEventInput[]
+> {
+  const generation = getOfflineStoreGeneration();
+  const spaceId = await recoverAuthorizedOfflineSpaceId().catch(() => null);
+  if (spaceId === null || generation !== getOfflineStoreGeneration()) {
+    return [];
+  }
+  const queued = await listOfflineReviewEvents(spaceId).catch(() => []);
+  if (generation !== getOfflineStoreGeneration()) {
+    return [];
+  }
+  return queued
+    .filter((entry) => entry.status === "queued")
+    .map((entry) => entry.event);
+}
+
 export default function TodayPage() {
-  const [recallState, setRecallState] = useState<RecallSectionState>({
+  const [summaryState, setSummaryState] = useState<TodayLoadState>({
     kind: "loading",
   });
-  const [highlightsState, setHighlightsState] = useState<
-    SectionState<HighlightItem>
-  >({ kind: "loading" });
-  const [projectsState, setProjectsState] = useState<
-    SectionState<ProjectSummary>
-  >({ kind: "loading" });
+  const [rawSummary, setRawSummary] = useState<TodaySummary | null>(null);
   const [billingStatus, setBillingStatus] = useState<BillingStatus | null>(
     null,
   );
@@ -435,9 +668,7 @@ export default function TodayPage() {
   );
 
   const mountedRef = useRef(true);
-  const recallSeqRef = useRef(0);
-  const highlightsSeqRef = useRef(0);
-  const projectsSeqRef = useRef(0);
+  const summarySeqRef = useRef(0);
   const onboardingSeqRef = useRef(0);
 
   const loadOnboarding = useCallback(async () => {
@@ -454,6 +685,32 @@ export default function TodayPage() {
       setWeeklyMetrics(
         metricsRes.status === "fulfilled" ? metricsRes.value : null,
       );
+    }
+  }, []);
+
+  const loadToday = useCallback(async () => {
+    const seq = ++summarySeqRef.current;
+    setSummaryState({ kind: "loading" });
+    try {
+      const client = createApiClient();
+      const [summary, queuedEvents] = await Promise.all([
+        fetchTodaySummary(client),
+        readQueuedOfflineReviewEvents(),
+      ]);
+      if (mountedRef.current && seq === summarySeqRef.current) {
+        setRawSummary(summary);
+        setSummaryState({
+          kind: "ready",
+          data: normalizeTodayView(summary, queuedEvents),
+        });
+      }
+    } catch (err) {
+      if (mountedRef.current && seq === summarySeqRef.current) {
+        setSummaryState({
+          kind: "error",
+          message: err instanceof Error ? err.message : "Could not load Today.",
+        });
+      }
     }
   }, []);
 
@@ -478,82 +735,9 @@ export default function TodayPage() {
     }
   }, []);
 
-  const loadRecall = useCallback(async () => {
-    const seq = ++recallSeqRef.current;
-    setRecallState({ kind: "loading" });
-    try {
-      const client = createApiClient();
-      const res = await fetchDailyRecall(client, 5);
-      if (mountedRef.current && seq === recallSeqRef.current) {
-        setRecallState({
-          kind: "ready",
-          data: {
-            cards: res.cards,
-            totalDue: res.totalDue ?? res.cards.length,
-          },
-        });
-      }
-    } catch (err) {
-      if (mountedRef.current && seq === recallSeqRef.current) {
-        setRecallState({
-          kind: "error",
-          message:
-            err instanceof Error
-              ? err.message
-              : "Could not load Daily Recall queue.",
-        });
-      }
-    }
-  }, []);
-
-  const loadHighlights = useCallback(async () => {
-    const seq = ++highlightsSeqRef.current;
-    setHighlightsState({ kind: "loading" });
-    try {
-      const client = createApiClient();
-      const res = await listHighlights(client, { limit: 6 });
-      if (mountedRef.current && seq === highlightsSeqRef.current) {
-        setHighlightsState({ kind: "ready", data: res.highlights });
-      }
-    } catch (err) {
-      if (mountedRef.current && seq === highlightsSeqRef.current) {
-        setHighlightsState({
-          kind: "error",
-          message:
-            err instanceof Error ? err.message : "Could not load Highlights.",
-        });
-      }
-    }
-  }, []);
-
-  const loadProjects = useCallback(async () => {
-    const seq = ++projectsSeqRef.current;
-    setProjectsState({ kind: "loading" });
-    try {
-      const client = createApiClient();
-      const res = await listProjects(client, { status: "active", limit: 6 });
-      if (mountedRef.current && seq === projectsSeqRef.current) {
-        setProjectsState({ kind: "ready", data: res.projects });
-      }
-    } catch (err) {
-      if (mountedRef.current && seq === projectsSeqRef.current) {
-        setProjectsState({
-          kind: "error",
-          message:
-            err instanceof Error ? err.message : "Could not load Projects.",
-        });
-      }
-    }
-  }, []);
-
   const refreshAll = useCallback(() => {
-    void Promise.allSettled([
-      loadOnboarding(),
-      loadRecall(),
-      loadHighlights(),
-      loadProjects(),
-    ]);
-  }, [loadHighlights, loadOnboarding, loadProjects, loadRecall]);
+    void Promise.allSettled([loadOnboarding(), loadToday()]);
+  }, [loadOnboarding, loadToday]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -563,10 +747,19 @@ export default function TodayPage() {
     };
   }, [refreshAll]);
 
-  const anyLoading =
-    recallState.kind === "loading" ||
-    highlightsState.kind === "loading" ||
-    projectsState.kind === "loading";
+  useEffect(() => {
+    return subscribeOfflineStoreClear(() => {
+      if (rawSummary !== null) {
+        setSummaryState({
+          kind: "ready",
+          data: normalizeTodayView(rawSummary, []),
+        });
+      }
+    });
+  }, [rawSummary]);
+
+  const inboxCount =
+    summaryState.kind === "ready" ? summaryState.data.inboxCount : null;
 
   return (
     <div className="flex flex-col gap-6">
@@ -576,7 +769,7 @@ export default function TodayPage() {
             Today
           </h1>
           <p className="mt-1 text-sm text-muted-foreground">
-            Your daily review queue, recent passages, and active research
+            Your daily review queue, Inbox, reading in progress, and active
             Projects.
           </p>
         </div>
@@ -586,7 +779,11 @@ export default function TodayPage() {
             className={buttonVariants({ variant: "outline", size: "sm" })}
           >
             <Inbox className="size-3.5" aria-hidden="true" />
-            <span>Inbox</span>
+            <span>
+              {inboxCount !== null && inboxCount > 0
+                ? `Inbox (${inboxCount})`
+                : "Inbox"}
+            </span>
           </Link>
           <Link
             href="/highlights"
@@ -599,7 +796,7 @@ export default function TodayPage() {
             type="button"
             variant="outline"
             size="sm"
-            disabled={anyLoading}
+            disabled={summaryState.kind === "loading"}
             onClick={refreshAll}
           >
             <RefreshCw className="size-3.5" aria-hidden="true" />
@@ -621,18 +818,35 @@ export default function TodayPage() {
         />
       ) : null}
 
-      <DueRecallSection state={recallState} onRetry={() => void loadRecall()} />
+      {summaryState.kind === "loading" ? (
+        <TodayLoadingSkeleton />
+      ) : summaryState.kind === "error" ? (
+        <TodayErrorCard
+          message={summaryState.message}
+          onRetry={() => void loadToday()}
+        />
+      ) : (
+        <>
+          <DueReviewSection review={summaryState.data.review} />
 
-      <div className="grid gap-6 lg:grid-cols-2">
-        <RecentHighlightsSection
-          state={highlightsState}
-          onRetry={() => void loadHighlights()}
-        />
-        <ActiveProjectsSection
-          state={projectsState}
-          onRetry={() => void loadProjects()}
-        />
-      </div>
+          <div className="grid gap-6 lg:grid-cols-2">
+            <InboxPreviewSection
+              count={summaryState.data.inboxCount}
+              items={summaryState.data.inboxItems}
+            />
+            <ContinueReadingSection items={summaryState.data.continueReading} />
+          </div>
+
+          <div className="grid gap-6 lg:grid-cols-2">
+            <RecentHighlightsSection
+              items={summaryState.data.recentHighlights}
+            />
+            <ActiveProjectsSection items={summaryState.data.projects} />
+          </div>
+
+          <RecentCapturesSection items={summaryState.data.recentCaptures} />
+        </>
+      )}
     </div>
   );
 }

@@ -220,4 +220,44 @@ describe("B23 portal /import Feeds & OPML panel [criterion:B23-UI-1]", () => {
     expect(tracker.urls.every((url) => url.includes("/trpc/"))).toBe(true);
     expect(tracker.urls.some((url) => url.includes("/v1/"))).toBe(false);
   });
+
+  test("standalone /feeds route renders FeedsPanel directly over /trpc with 0 /v1 calls", async () => {
+    const tracker = installTrpcMock((url) => {
+      if (url.includes("/trpc/projects.list")) {
+        return trpcOk({ projects: [] });
+      }
+      if (url.includes("/trpc/feeds.list")) {
+        return trpcOk({
+          feeds: [
+            {
+              id: FEED_ID,
+              name: "Systems Journal",
+              feedUrl: "https://systems.example.com/rss.xml",
+              siteUrl: "https://systems.example.com/",
+              defaultProjectId: null,
+              etag: '"v1"',
+              lastModified: null,
+              lastSyncedAt: "2026-12-01T10:00:00.000Z",
+              lastPolledAt: "2026-12-01T10:00:00.000Z",
+              lastError: null,
+              failureCount: 0,
+              createdAt: "2026-12-01T10:00:00.000Z",
+              updatedAt: "2026-12-01T10:00:00.000Z",
+            },
+          ],
+        });
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+
+    const { default: FeedsPage } = await import("../app/(portal)/feeds/page");
+    render(<FeedsPage />);
+
+    expect(
+      screen.getByRole("heading", { level: 1, name: "Feeds" }),
+    ).toBeTruthy();
+    await screen.findByText("Systems Journal");
+    expect(tracker.urls.every((url) => url.includes("/trpc/"))).toBe(true);
+    expect(tracker.urls.some((url) => url.includes("/v1/"))).toBe(false);
+  });
 });

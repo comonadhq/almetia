@@ -11,14 +11,18 @@ import {
   EmptyState,
   Field,
   FieldLabel,
+  type HotkeyCatalog,
   Input,
+  Skeleton,
   Tabs,
   TabsList,
   TabsPanel,
   TabsTab,
   toast,
+  useHotkeys,
 } from "@almetia/ui";
 import { Plus, RefreshCw, RotateCcw, Trash2 } from "lucide-react";
+import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 import { DocumentListCard } from "@/components/document-list-card";
 import {
@@ -40,19 +44,79 @@ import {
 import {
   createLatestRequestGuard,
   runWithViewRefresh,
-  selectViewItems,
-  switchViewItems,
-  type ViewItems,
 } from "@/lib/latest-request";
 
+type InboxTab = "inbox" | "later";
+
 const TRIAGE_TABS: readonly {
-  readonly value: TriageState;
+  readonly value: InboxTab;
   readonly label: string;
 }[] = [
   { value: "inbox", label: "Inbox" },
   { value: "later", label: "Later" },
-  { value: "archived", label: "Archived" },
 ];
+
+const INBOX_HOTKEYS = {
+  next: {
+    keys: "j",
+    description: "Select next Document",
+    group: "Navigation",
+  },
+  previous: {
+    keys: "k",
+    description: "Select previous Document",
+    group: "Navigation",
+  },
+  open: {
+    keys: "o",
+    description: "Open selected Document",
+    group: "Navigation",
+  },
+  later: {
+    keys: "l",
+    description: "Move selected Document to Later",
+    group: "General",
+  },
+  archive: {
+    keys: "e",
+    description: "Archive selected Document",
+    group: "General",
+  },
+  evergreen: {
+    keys: "s",
+    description: "Keep selected Document in Second Brain",
+    group: "General",
+  },
+} as const satisfies HotkeyCatalog;
+
+interface InboxViewState {
+  readonly view: InboxTab;
+  readonly loaded: boolean;
+  readonly items: readonly DocumentItem[];
+}
+
+function InboxLoadingSkeleton() {
+  return (
+    <div
+      className="flex flex-col gap-3"
+      aria-busy="true"
+      aria-label="Loading Documents"
+    >
+      <Card>
+        <CardContent className="flex flex-col gap-2 pt-5">
+          <Skeleton className="h-5 w-64 max-w-full" />
+          <Skeleton className="h-4 w-40" />
+        </CardContent>
+      </Card>
+      <Card>
+        <CardContent className="flex flex-col gap-2 pt-5">
+          <Skeleton className="h-5 w-52 max-w-full" />
+          <Skeleton className="h-4 w-32" />
+        </CardContent>
+      </Card>
+    </div>
+  );
+}
 
 function FailedCapturesCard({
   refreshTick,
@@ -190,29 +254,278 @@ function FailedCapturesCard({
   );
 }
 
-export default function TriageQueuePage() {
-  const [activeTab, setActiveTab] = useState<TriageState>("inbox");
-  const [loadedDocuments, setLoadedDocuments] = useState<
-    ViewItems<TriageState, DocumentItem>
-  >({ view: "inbox", items: [] });
-  const [loading, setLoading] = useState(false);
+function SaveUrlCard({ onSaved }: { readonly onSaved: () => Promise<void> }) {
   const [urlInput, setUrlInput] = useState("");
   const [titleInput, setTitleInput] = useState("");
   const [saving, setSaving] = useState(false);
-  const [retryingId, setRetryingId] = useState<string | null>(null);
-  const [captureRefreshTick, setCaptureRefreshTick] = useState(0);
+
+  async function handleSaveUrl(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const trimmedUrl = urlInput.trim();
+    if (trimmedUrl.length === 0) return;
+    setSaving(true);
+    try {
+      const client = createApiClient();
+      await saveUrl(client, {
+        url: trimmedUrl,
+        ...(titleInput.trim().length > 0 ? { title: titleInput.trim() } : {}),
+      });
+      setUrlInput("");
+      setTitleInput("");
+      toast.success("Link saved to Inbox.");
+      await onSaved();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to save URL.");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="text-sm font-medium">
+          Save link for background caching
+        </CardTitle>
+      </CardHeader>
+      <CardContent>
+        <form
+          onSubmit={(event) => void handleSaveUrl(event)}
+          className="flex flex-col gap-3 sm:flex-row sm:items-end"
+        >
+          <Field className="min-w-0 flex-1">
+            <FieldLabel>URL to cache</FieldLabel>
+            <Input
+              type="url"
+              required
+              value={urlInput}
+              onValueChange={setUrlInput}
+              placeholder="https://example.com/essay-worth-reading"
+            />
+          </Field>
+          <Field className="sm:w-56">
+            <FieldLabel>Optional title</FieldLabel>
+            <Input
+              type="text"
+              value={titleInput}
+              onValueChange={setTitleInput}
+              placeholder="Optional title"
+            />
+          </Field>
+          <Button type="submit" disabled={saving}>
+            <Plus className="size-4" aria-hidden="true" />
+            <span>{saving ? "Saving..." : "Save Link"}</span>
+          </Button>
+        </form>
+      </CardContent>
+    </Card>
+  );
+}
+
+function InboxQueueTabs({
+  activeTab,
+  viewState,
+  clampedSelectedIndex,
+  retryingId,
+  suggestionsByDocId,
+  busySuggestionKey,
+  onSelectTab,
+  onRetryCache,
+  onTriage,
+  onConfirmSuggestion,
+  onDismissSuggestion,
+}: {
+  readonly activeTab: InboxTab;
+  readonly viewState: InboxViewState;
+  readonly clampedSelectedIndex: number;
+  readonly retryingId: string | null;
+  readonly suggestionsByDocId: Readonly<
+    Record<string, readonly ProjectRoutingSuggestion[]>
+  >;
+  readonly busySuggestionKey: string | null;
+  readonly onSelectTab: (tab: InboxTab) => void;
+  readonly onRetryCache: (documentId: string) => void;
+  readonly onTriage: (
+    documentId: string,
+    patch: { readingStatus?: TriageState; brainStatus?: BrainState },
+  ) => void;
+  readonly onConfirmSuggestion: (documentId: string, projectId: string) => void;
+  readonly onDismissSuggestion: (documentId: string, projectId: string) => void;
+}) {
+  return (
+    <Tabs
+      value={activeTab}
+      onValueChange={(value) => {
+        if (value === "inbox" || value === "later") {
+          onSelectTab(value);
+        }
+      }}
+    >
+      <TabsList aria-label="Reading queue views">
+        {TRIAGE_TABS.map((tab) => (
+          <TabsTab key={tab.value} value={tab.value}>
+            {tab.label}
+          </TabsTab>
+        ))}
+      </TabsList>
+
+      {TRIAGE_TABS.map((tab) => {
+        const isReady = viewState.view === tab.value && viewState.loaded;
+        const tabDocuments = isReady ? viewState.items : [];
+        return (
+          <TabsPanel key={tab.value} value={tab.value}>
+            {!isReady ? (
+              <InboxLoadingSkeleton />
+            ) : tabDocuments.length === 0 ? (
+              <EmptyState
+                title={`No Documents in ${tab.label}`}
+                description="Save a link above or import your Readwise and Kindle libraries from Import."
+              />
+            ) : (
+              <ul className="flex flex-col gap-3">
+                {tabDocuments.map((doc, index) => {
+                  const docSuggestions =
+                    tab.value === "inbox"
+                      ? suggestionsByDocId[doc.id]
+                      : undefined;
+                  const busyProjectId =
+                    busySuggestionKey !== null &&
+                    busySuggestionKey.startsWith(`${doc.id}:`)
+                      ? busySuggestionKey.slice(doc.id.length + 1)
+                      : null;
+                  return (
+                    <li key={doc.id}>
+                      <DocumentListCard
+                        doc={doc}
+                        selected={
+                          tab.value === activeTab &&
+                          index === clampedSelectedIndex
+                        }
+                        retrying={retryingId === doc.id}
+                        onRetryCache={onRetryCache}
+                        onTriage={onTriage}
+                        suggestions={docSuggestions}
+                        busySuggestionProjectId={busyProjectId}
+                        onConfirmSuggestion={onConfirmSuggestion}
+                        onDismissSuggestion={onDismissSuggestion}
+                      />
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </TabsPanel>
+        );
+      })}
+    </Tabs>
+  );
+}
+
+function useInboxSuggestions() {
   const [suggestionsByDocId, setSuggestionsByDocId] = useState<
     Readonly<Record<string, readonly ProjectRoutingSuggestion[]>>
   >({});
   const [busySuggestionKey, setBusySuggestionKey] = useState<string | null>(
     null,
   );
+
+  const removeSuggestionLocally = useCallback(
+    (documentId: string, projectId: string) => {
+      setSuggestionsByDocId((prev) => {
+        const existing = prev[documentId];
+        if (existing === undefined) return prev;
+        const filtered = existing.filter((s) => s.projectId !== projectId);
+        const next = { ...prev };
+        if (filtered.length === 0) {
+          delete next[documentId];
+        } else {
+          next[documentId] = filtered;
+        }
+        return next;
+      });
+    },
+    [],
+  );
+
+  const confirmSuggestion = useCallback(
+    async (documentId: string, projectId: string) => {
+      const key = `${documentId}:${projectId}`;
+      setBusySuggestionKey(key);
+      try {
+        const client = createApiClient();
+        await addProjectItems(client, {
+          projectId,
+          items: [{ kind: "document", documentId }],
+        });
+        removeSuggestionLocally(documentId, projectId);
+        toast.success("Document added to Project.");
+      } catch (err) {
+        toast.error(
+          err instanceof Error
+            ? err.message
+            : "Could not add Document to Project.",
+        );
+      } finally {
+        setBusySuggestionKey((prev) => (prev === key ? null : prev));
+      }
+    },
+    [removeSuggestionLocally],
+  );
+
+  const dismissSuggestion = useCallback(
+    async (documentId: string, projectId: string) => {
+      const key = `${documentId}:${projectId}`;
+      setBusySuggestionKey(key);
+      try {
+        const client = createApiClient();
+        await dismissProjectSuggestion(client, { projectId, documentId });
+        removeSuggestionLocally(documentId, projectId);
+        toast.success("Suggestion dismissed.");
+      } catch (err) {
+        toast.error(
+          err instanceof Error ? err.message : "Could not dismiss suggestion.",
+        );
+      } finally {
+        setBusySuggestionKey((prev) => (prev === key ? null : prev));
+      }
+    },
+    [removeSuggestionLocally],
+  );
+
+  return {
+    suggestionsByDocId,
+    setSuggestionsByDocId,
+    busySuggestionKey,
+    confirmSuggestion,
+    dismissSuggestion,
+  };
+}
+
+export default function TriageQueuePage() {
+  const router = useRouter();
+  const [activeTab, setActiveTab] = useState<InboxTab>("inbox");
+  const [viewState, setViewState] = useState<InboxViewState>({
+    view: "inbox",
+    loaded: false,
+    items: [],
+  });
+  const [selectedIndex, setSelectedIndex] = useState(0);
+  const [loading, setLoading] = useState(true);
+  const [retryingId, setRetryingId] = useState<string | null>(null);
+  const [captureRefreshTick, setCaptureRefreshTick] = useState(0);
+  const {
+    suggestionsByDocId,
+    setSuggestionsByDocId,
+    busySuggestionKey,
+    confirmSuggestion,
+    dismissSuggestion,
+  } = useInboxSuggestions();
   const [requestGuard] = useState(() =>
-    createLatestRequestGuard<TriageState>("inbox"),
+    createLatestRequestGuard<InboxTab>("inbox"),
   );
 
   const loadQueue = useCallback(
-    async (tab: TriageState) => {
+    async (tab: InboxTab) => {
       const token = requestGuard.begin(tab);
       if (!requestGuard.isCurrent(token, tab)) {
         return;
@@ -227,7 +540,7 @@ export default function TriageQueuePage() {
         if (!requestGuard.isCurrent(token, tab)) {
           return;
         }
-        setLoadedDocuments({ view: tab, items: res.documents });
+        setViewState({ view: tab, loaded: true, items: res.documents });
         if (tab === "inbox" && res.documents.length > 0) {
           try {
             const suggested = await suggestInboxItems(client, {
@@ -254,6 +567,9 @@ export default function TriageQueuePage() {
         }
       } catch (err) {
         if (requestGuard.isCurrent(token, tab)) {
+          setViewState((prev) =>
+            prev.view === tab ? { ...prev, loaded: true } : prev,
+          );
           toast.error(
             err instanceof Error
               ? err.message
@@ -266,7 +582,7 @@ export default function TriageQueuePage() {
         );
       }
     },
-    [requestGuard],
+    [requestGuard, setSuggestionsByDocId],
   );
 
   useEffect(() => {
@@ -277,55 +593,29 @@ export default function TriageQueuePage() {
     };
   }, [activeTab, loadQueue, requestGuard]);
 
-  async function handleSaveUrl(event: React.FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const trimmedUrl = urlInput.trim();
-    if (trimmedUrl.length === 0) return;
-    setSaving(true);
-    try {
-      await runWithViewRefresh(
-        requestGuard,
-        async () => {
-          const client = createApiClient();
-          await saveUrl(client, {
-            url: trimmedUrl,
-            ...(titleInput.trim().length > 0
-              ? { title: titleInput.trim() }
-              : {}),
-          });
-          setUrlInput("");
-          setTitleInput("");
-          toast.success("Link saved to Inbox.");
-        },
-        loadQueue,
-      );
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Failed to save URL.");
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  async function handleTriage(
-    documentId: string,
-    patch: { readingStatus?: TriageState; brainStatus?: BrainState },
-  ) {
-    try {
-      await runWithViewRefresh(
-        requestGuard,
-        async () => {
-          const client = createApiClient();
-          await triageDocument(client, { documentId, ...patch });
-          toast.success("Document updated.");
-        },
-        loadQueue,
-      );
-    } catch (err) {
-      toast.error(
-        err instanceof Error ? err.message : "Failed to update Document.",
-      );
-    }
-  }
+  const handleTriage = useCallback(
+    async (
+      documentId: string,
+      patch: { readingStatus?: TriageState; brainStatus?: BrainState },
+    ) => {
+      try {
+        await runWithViewRefresh(
+          requestGuard,
+          async () => {
+            const client = createApiClient();
+            await triageDocument(client, { documentId, ...patch });
+            toast.success("Document updated.");
+          },
+          loadQueue,
+        );
+      } catch (err) {
+        toast.error(
+          err instanceof Error ? err.message : "Failed to update Document.",
+        );
+      }
+    },
+    [loadQueue, requestGuard],
+  );
 
   async function handleRetryCache(documentId: string) {
     setRetryingId(documentId);
@@ -348,65 +638,55 @@ export default function TriageQueuePage() {
     }
   }
 
-  function removeSuggestionLocally(documentId: string, projectId: string) {
-    setSuggestionsByDocId((prev) => {
-      const existing = prev[documentId];
-      if (existing === undefined) return prev;
-      const filtered = existing.filter((s) => s.projectId !== projectId);
-      const next = { ...prev };
-      if (filtered.length === 0) {
-        delete next[documentId];
-      } else {
-        next[documentId] = filtered;
-      }
-      return next;
-    });
-  }
+  const activeItems =
+    viewState.view === activeTab && viewState.loaded ? viewState.items : [];
+  const clampedSelectedIndex =
+    activeItems.length === 0
+      ? -1
+      : Math.min(selectedIndex, activeItems.length - 1);
+  const selectedDoc =
+    clampedSelectedIndex >= 0 ? activeItems[clampedSelectedIndex] : undefined;
 
-  async function handleConfirmSuggestion(
-    documentId: string,
-    projectId: string,
-  ) {
-    const key = `${documentId}:${projectId}`;
-    setBusySuggestionKey(key);
-    try {
-      const client = createApiClient();
-      await addProjectItems(client, {
-        projectId,
-        items: [{ kind: "document", documentId }],
-      });
-      removeSuggestionLocally(documentId, projectId);
-      toast.success("Document added to Project.");
-    } catch (err) {
-      toast.error(
-        err instanceof Error
-          ? err.message
-          : "Could not add Document to Project.",
-      );
-    } finally {
-      setBusySuggestionKey((prev) => (prev === key ? null : prev));
-    }
-  }
-
-  async function handleDismissSuggestion(
-    documentId: string,
-    projectId: string,
-  ) {
-    const key = `${documentId}:${projectId}`;
-    setBusySuggestionKey(key);
-    try {
-      const client = createApiClient();
-      await dismissProjectSuggestion(client, { projectId, documentId });
-      removeSuggestionLocally(documentId, projectId);
-      toast.success("Suggestion dismissed.");
-    } catch (err) {
-      toast.error(
-        err instanceof Error ? err.message : "Could not dismiss suggestion.",
-      );
-    } finally {
-      setBusySuggestionKey((prev) => (prev === key ? null : prev));
-    }
-  }
+  useHotkeys(INBOX_HOTKEYS, {
+    next:
+      activeItems.length > 1
+        ? () => {
+            setSelectedIndex((prev) =>
+              Math.min(activeItems.length - 1, prev + 1),
+            );
+          }
+        : null,
+    previous:
+      activeItems.length > 1
+        ? () => {
+            setSelectedIndex((prev) => Math.max(0, prev - 1));
+          }
+        : null,
+    open:
+      selectedDoc !== undefined
+        ? () => {
+            router.push(`/documents/${selectedDoc.id}`);
+          }
+        : null,
+    later:
+      selectedDoc !== undefined && activeTab === "inbox"
+        ? () => {
+            void handleTriage(selectedDoc.id, { readingStatus: "later" });
+          }
+        : null,
+    archive:
+      selectedDoc !== undefined
+        ? () => {
+            void handleTriage(selectedDoc.id, { readingStatus: "archived" });
+          }
+        : null,
+    evergreen:
+      selectedDoc !== undefined && selectedDoc.brainStatus !== "evergreen"
+        ? () => {
+            void handleTriage(selectedDoc.id, { brainStatus: "evergreen" });
+          }
+        : null,
+  });
 
   return (
     <div className="flex flex-col gap-6">
@@ -416,8 +696,8 @@ export default function TriageQueuePage() {
             Inbox
           </h1>
           <p className="mt-1 text-sm text-muted-foreground">
-            Archive fleeting reads freely. Promote keepers to Evergreen to
-            enroll their Highlights into daily review.
+            Triage incoming links and Later queue reads. Archived Documents live
+            in Library.
           </p>
         </div>
         <Button
@@ -440,108 +720,34 @@ export default function TriageQueuePage() {
         onRetried={() => void loadQueue(activeTab)}
       />
 
-      <Card>
-        <CardHeader>
-          <CardTitle className="text-sm font-medium">
-            Save link for background caching
-          </CardTitle>
-        </CardHeader>
-        <CardContent>
-          <form
-            onSubmit={(event) => void handleSaveUrl(event)}
-            className="flex flex-col gap-3 sm:flex-row sm:items-end"
-          >
-            <Field className="min-w-0 flex-1">
-              <FieldLabel>URL to cache</FieldLabel>
-              <Input
-                type="url"
-                required
-                value={urlInput}
-                onValueChange={setUrlInput}
-                placeholder="https://example.com/essay-worth-reading"
-              />
-            </Field>
-            <Field className="sm:w-56">
-              <FieldLabel>Optional title</FieldLabel>
-              <Input
-                type="text"
-                value={titleInput}
-                onValueChange={setTitleInput}
-                placeholder="Optional title"
-              />
-            </Field>
-            <Button type="submit" disabled={saving}>
-              <Plus className="size-4" aria-hidden="true" />
-              <span>{saving ? "Saving..." : "Save Link"}</span>
-            </Button>
-          </form>
-        </CardContent>
-      </Card>
+      <SaveUrlCard onSaved={() => loadQueue(activeTab)} />
 
-      <Tabs
-        value={activeTab}
-        onValueChange={(value) => {
-          if (value === "inbox" || value === "later" || value === "archived") {
-            requestGuard.setActiveView(value);
-            setLoadedDocuments((prev) => switchViewItems(prev, value));
-            setActiveTab(value);
-          }
-        }}
-      >
-        <TabsList aria-label="Reading queue views">
-          {TRIAGE_TABS.map((tab) => (
-            <TabsTab key={tab.value} value={tab.value}>
-              {tab.label}
-            </TabsTab>
-          ))}
-        </TabsList>
-
-        {TRIAGE_TABS.map((tab) => {
-          const tabDocuments = selectViewItems(loadedDocuments, tab.value);
-          return (
-            <TabsPanel key={tab.value} value={tab.value}>
-              {tabDocuments.length === 0 ? (
-                <EmptyState
-                  title={`No Documents in ${tab.label}`}
-                  description="Save a link above or import your Readwise and Kindle libraries from Import."
-                />
-              ) : (
-                <ul className="flex flex-col gap-3">
-                  {tabDocuments.map((doc) => {
-                    const docSuggestions =
-                      tab.value === "inbox"
-                        ? suggestionsByDocId[doc.id]
-                        : undefined;
-                    const busyProjectId =
-                      busySuggestionKey !== null &&
-                      busySuggestionKey.startsWith(`${doc.id}:`)
-                        ? busySuggestionKey.slice(doc.id.length + 1)
-                        : null;
-                    return (
-                      <li key={doc.id}>
-                        <DocumentListCard
-                          doc={doc}
-                          retrying={retryingId === doc.id}
-                          onRetryCache={(id) => void handleRetryCache(id)}
-                          onTriage={(id, patch) => void handleTriage(id, patch)}
-                          suggestions={docSuggestions}
-                          busySuggestionProjectId={busyProjectId}
-                          onConfirmSuggestion={(docId, projectId) =>
-                            void handleConfirmSuggestion(docId, projectId)
-                          }
-                          onDismissSuggestion={(docId, projectId) =>
-                            void handleDismissSuggestion(docId, projectId)
-                          }
-                        />
-                      </li>
-                    );
-                  })}
-                </ul>
-              )}
-            </TabsPanel>
+      <InboxQueueTabs
+        activeTab={activeTab}
+        viewState={viewState}
+        clampedSelectedIndex={clampedSelectedIndex}
+        retryingId={retryingId}
+        suggestionsByDocId={suggestionsByDocId}
+        busySuggestionKey={busySuggestionKey}
+        onSelectTab={(value) => {
+          requestGuard.setActiveView(value);
+          setSelectedIndex(0);
+          setViewState((prev) =>
+            prev.view === value
+              ? prev
+              : { view: value, loaded: false, items: [] },
           );
-        })}
-      </Tabs>
+          setActiveTab(value);
+        }}
+        onRetryCache={(id) => void handleRetryCache(id)}
+        onTriage={(id, patch) => void handleTriage(id, patch)}
+        onConfirmSuggestion={(docId, projectId) =>
+          void confirmSuggestion(docId, projectId)
+        }
+        onDismissSuggestion={(docId, projectId) =>
+          void dismissSuggestion(docId, projectId)
+        }
+      />
     </div>
   );
 }

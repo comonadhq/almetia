@@ -59,6 +59,7 @@ import {
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
+  Rss,
   Search,
   Settings,
   Sparkles,
@@ -119,6 +120,13 @@ export const NAV_GROUPS: readonly NavGroup[] = [
         icon: Library,
         keywords: ["documents", "articles", "books", "archive"],
       },
+      {
+        id: "feeds",
+        href: "/feeds",
+        label: "Feeds",
+        icon: Rss,
+        keywords: ["rss", "atom", "opml", "subscriptions"],
+      },
     ],
   },
   {
@@ -160,10 +168,10 @@ export const NAV_GROUPS: readonly NavGroup[] = [
       },
       {
         id: "search",
-        href: "/brain",
+        href: "/search",
         label: "Search",
         icon: Search,
-        keywords: ["brain", "find", "semantic"],
+        keywords: ["brain", "find", "semantic", "full-text"],
       },
     ],
   },
@@ -226,6 +234,13 @@ export function resolveShellNav(pathname: string, item: NavItem): boolean {
       pathname === "/inbox" ||
       pathname.startsWith("/inbox/") ||
       pathname.startsWith("/documents")
+    );
+  }
+  if (item.href === "/search") {
+    return (
+      pathname === "/search" ||
+      pathname.startsWith("/search/") ||
+      pathname === "/brain"
     );
   }
   return pathname === item.href || pathname.startsWith(`${item.href}/`);

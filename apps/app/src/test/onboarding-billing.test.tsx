@@ -104,14 +104,22 @@ describe("B18 portal onboarding checklist, lapsed banner, BillingCard, and Weekl
           },
         });
       }
-      if (url.includes("/trpc/recall.dailyGet")) {
-        return trpcOk({ cards: [], totalDue: 0 });
-      }
-      if (url.includes("/trpc/highlights.list")) {
-        return trpcOk({ highlights: [] });
-      }
-      if (url.includes("/trpc/projects.list")) {
-        return trpcOk({ projects: [] });
+      if (url.includes("/trpc/today.summary")) {
+        return trpcOk({
+          generatedAt: "2026-12-02T00:00:00.000Z",
+          review: {
+            seed: 20261202,
+            totalDueRecall: 0,
+            recall: [],
+            rediscover: [],
+            reflect: [],
+          },
+          inbox: { count: 0, items: [] },
+          continueReading: [],
+          recentHighlights: [],
+          projects: [],
+          recentCaptures: [],
+        });
       }
       throw new Error(`Unexpected request: ${url}`);
     });
@@ -149,14 +157,22 @@ describe("B18 portal onboarding checklist, lapsed banner, BillingCard, and Weekl
       if (url.includes("/trpc/metrics.weeklyLoop")) {
         return trpcOk(makeWeeklyMetrics());
       }
-      if (url.includes("/trpc/recall.dailyGet")) {
-        return trpcOk({ cards: [], totalDue: 0 });
-      }
-      if (url.includes("/trpc/highlights.list")) {
-        return trpcOk({ highlights: [] });
-      }
-      if (url.includes("/trpc/projects.list")) {
-        return trpcOk({ projects: [] });
+      if (url.includes("/trpc/today.summary")) {
+        return trpcOk({
+          generatedAt: "2026-12-02T00:00:00.000Z",
+          review: {
+            seed: 20261202,
+            totalDueRecall: 0,
+            recall: [],
+            rediscover: [],
+            reflect: [],
+          },
+          inbox: { count: 0, items: [] },
+          continueReading: [],
+          recentHighlights: [],
+          projects: [],
+          recentCaptures: [],
+        });
       }
       throw new Error(`Unexpected request: ${url}`);
     });
