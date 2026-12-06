@@ -2,6 +2,7 @@
 
 import {
   AlmetiaMark,
+  Badge,
   Button,
   Command,
   CommandEmpty,
@@ -12,6 +13,7 @@ import {
   CommandItemIcon,
   CommandList,
   CommandSeparator,
+  CommandShortcut,
   colorScheme,
   Dialog,
   DialogBackdrop,
@@ -25,21 +27,37 @@ import {
   DrawerDescription,
   DrawerTitle,
   DrawerTrigger,
+  type HotkeyCatalog,
+  listShortcutHelp,
+  Separator,
+  ShortcutHelpDialog,
+  type ShortcutHelpSection,
+  type SidebarState,
   ThemeSwitch,
   Toaster,
-  useShortcut,
+  Tooltip,
+  TooltipContent,
+  TooltipShortcut,
+  TooltipTrigger,
+  toggleSidebarRail,
+  useHotkeys,
+  usePreference,
   useShortcutHint,
+  writeSidebarCookie,
 } from "@almetia/ui";
 import {
   BookText,
   FolderKanban,
   Highlighter,
   Inbox,
+  Keyboard,
   Library,
   LogOut,
   Menu as MenuIcon,
   Monitor,
   Moon,
+  PanelLeftClose,
+  PanelLeftOpen,
   Search,
   Settings,
   Sparkles,
@@ -52,38 +70,153 @@ import {
 import type { Route } from "next";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { useEffect, useState } from "react";
+import { Fragment, type RefObject, useEffect, useRef, useState } from "react";
 import {
   signOutAccount,
   subscribeOfflineAuthSignOutCleanup,
 } from "@/lib/auth/sign-in";
 
-interface NavItem {
+export type NavBadgeKey = "inbox" | "review";
+
+export interface NavItem {
   readonly id: string;
   readonly href: Route;
   readonly label: string;
   readonly icon: React.ComponentType<{ readonly className?: string }>;
+  readonly keywords: readonly string[];
+  readonly badge?: NavBadgeKey;
 }
 
-const NAV_ITEMS: readonly NavItem[] = [
-  { id: "today", href: "/", label: "Today", icon: Sunrise },
-  { id: "inbox", href: "/inbox", label: "Inbox", icon: Inbox },
-  { id: "library", href: "/library", label: "Library", icon: Library },
+export interface NavGroup {
+  readonly label: "Read" | "Remember" | "Organise" | "Manage";
+  readonly items: readonly NavItem[];
+}
+
+export const NAV_GROUPS: readonly NavGroup[] = [
   {
-    id: "highlights",
-    href: "/highlights",
-    label: "Highlights",
-    icon: Highlighter,
+    label: "Read",
+    items: [
+      {
+        id: "today",
+        href: "/",
+        label: "Today",
+        icon: Sunrise,
+        keywords: ["home", "daily", "dashboard"],
+      },
+      {
+        id: "inbox",
+        href: "/inbox",
+        label: "Inbox",
+        icon: Inbox,
+        keywords: ["triage", "later", "queue"],
+        badge: "inbox",
+      },
+      {
+        id: "library",
+        href: "/library",
+        label: "Library",
+        icon: Library,
+        keywords: ["documents", "articles", "books", "archive"],
+      },
+    ],
   },
-  { id: "notes", href: "/notes", label: "Notes", icon: BookText },
-  { id: "projects", href: "/projects", label: "Projects", icon: FolderKanban },
-  { id: "review", href: "/recall", label: "Review", icon: Sparkles },
-  { id: "search", href: "/brain", label: "Search", icon: Search },
-  { id: "import", href: "/import", label: "Import", icon: Upload },
-  { id: "settings", href: "/settings", label: "Settings", icon: Settings },
+  {
+    label: "Remember",
+    items: [
+      {
+        id: "review",
+        href: "/recall",
+        label: "Review",
+        icon: Sparkles,
+        keywords: ["recall", "rediscover", "reflect", "fsrs", "daily review"],
+        badge: "review",
+      },
+      {
+        id: "highlights",
+        href: "/highlights",
+        label: "Highlights",
+        icon: Highlighter,
+        keywords: ["passages", "quotes", "annotations"],
+      },
+      {
+        id: "notes",
+        href: "/notes",
+        label: "Notes",
+        icon: BookText,
+        keywords: ["evergreen", "markdown", "writing"],
+      },
+    ],
+  },
+  {
+    label: "Organise",
+    items: [
+      {
+        id: "projects",
+        href: "/projects",
+        label: "Projects",
+        icon: FolderKanban,
+        keywords: ["folders", "topics", "collections"],
+      },
+      {
+        id: "search",
+        href: "/brain",
+        label: "Search",
+        icon: Search,
+        keywords: ["brain", "find", "semantic"],
+      },
+    ],
+  },
+  {
+    label: "Manage",
+    items: [
+      {
+        id: "import",
+        href: "/import",
+        label: "Import",
+        icon: Upload,
+        keywords: ["feeds", "rss", "kindle", "epub", "pdf", "clip"],
+      },
+      {
+        id: "settings",
+        href: "/settings",
+        label: "Settings",
+        icon: Settings,
+        keywords: ["account", "billing", "tokens", "theme"],
+      },
+    ],
+  },
 ];
 
-function isNavActive(pathname: string, item: NavItem): boolean {
+const ALL_NAV_ITEMS: readonly NavItem[] = NAV_GROUPS.flatMap(
+  (group) => group.items,
+);
+
+const SHELL_HOTKEYS = {
+  palette: {
+    keys: "mod+k",
+    description: "Open command palette",
+    group: "General",
+  },
+  sidebar: {
+    keys: "mod+b",
+    description: "Toggle sidebar",
+    group: "General",
+    allowInInput: false,
+  },
+} as const satisfies HotkeyCatalog;
+
+const PALETTE_MODAL_HOTKEYS = {
+  closePalette: {
+    keys: "mod+k",
+    description: "Close command palette",
+    group: "General",
+    allowInInput: true,
+  },
+} as const satisfies HotkeyCatalog;
+
+const DESKTOP_MEDIA_QUERY = "(min-width: 768px)";
+
+export function resolveShellNav(pathname: string, item: NavItem): boolean {
   if (item.href === "/") {
     return pathname === "/";
   }
@@ -98,52 +231,265 @@ function isNavActive(pathname: string, item: NavItem): boolean {
 }
 
 function NavList({
+  id,
   pathname,
   ariaLabel,
+  collapsed = false,
+  badgeCounts,
   onNavigate,
 }: {
+  readonly id?: string;
   readonly pathname: string;
   readonly ariaLabel: string;
+  readonly collapsed?: boolean;
+  readonly badgeCounts?: Readonly<Partial<Record<NavBadgeKey, number>>>;
   readonly onNavigate?: () => void;
 }) {
   return (
-    <nav aria-label={ariaLabel} className="flex flex-1 flex-col gap-1">
-      {NAV_ITEMS.map((item) => {
-        const Icon = item.icon;
-        const active = isNavActive(pathname, item);
-        return (
-          <Link
-            key={item.href}
-            href={item.href}
-            aria-current={active ? "page" : undefined}
-            onClick={onNavigate}
-            className={`flex items-center gap-2.5 rounded-material-base px-3 py-2 text-sm transition-colors ${
-              active
-                ? "bg-muted font-medium text-foreground"
-                : "text-muted-foreground hover:bg-muted hover:text-foreground"
-            }`}
+    <nav
+      id={id}
+      aria-label={ariaLabel}
+      className={
+        collapsed
+          ? "flex flex-1 flex-col items-center gap-1"
+          : "flex flex-1 flex-col gap-4"
+      }
+    >
+      {NAV_GROUPS.map((group, groupIndex) => (
+        <Fragment key={group.label}>
+          {collapsed && groupIndex > 0 ? (
+            <Separator decorative className="my-1 w-6" />
+          ) : null}
+          <div
+            className={
+              collapsed
+                ? "flex w-full flex-col items-center gap-1"
+                : "flex flex-col gap-0.5"
+            }
           >
-            <Icon className="size-4 shrink-0" aria-hidden="true" />
-            <span>{item.label}</span>
-          </Link>
-        );
-      })}
+            {collapsed ? null : (
+              <p className="px-2.5 pb-1 text-[11px] font-medium tracking-wide text-muted-foreground uppercase">
+                {group.label}
+              </p>
+            )}
+            {group.items.map((item) => {
+              const Icon = item.icon;
+              const active = resolveShellNav(pathname, item);
+              const rawBadge =
+                item.badge !== undefined
+                  ? badgeCounts?.[item.badge]
+                  : undefined;
+              const badgeCount =
+                rawBadge !== undefined && rawBadge > 0 ? rawBadge : null;
+
+              const linkClassName = collapsed
+                ? `relative flex size-9 items-center justify-center rounded-material-base border-0 text-sm transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                    active
+                      ? "bg-muted font-medium text-foreground"
+                      : "bg-transparent text-muted-foreground hover:bg-muted hover:text-foreground"
+                  }`
+                : `flex items-center gap-2.5 rounded-material-base px-2.5 py-1.5 text-sm transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                    active
+                      ? "bg-muted font-medium text-foreground"
+                      : "text-muted-foreground hover:bg-muted hover:text-foreground"
+                  }`;
+
+              if (collapsed) {
+                return (
+                  <Tooltip key={item.id}>
+                    <TooltipTrigger
+                      render={
+                        <Link
+                          href={item.href}
+                          aria-current={active ? "page" : undefined}
+                          onClick={onNavigate}
+                          className={linkClassName}
+                        />
+                      }
+                    >
+                      <Icon className="size-4 shrink-0" aria-hidden="true" />
+                      <span className="sr-only">{item.label}</span>
+                      {badgeCount !== null ? (
+                        <span
+                          aria-hidden="true"
+                          className="absolute top-1.5 right-1.5 size-1.5 rounded-full bg-accent"
+                        />
+                      ) : null}
+                    </TooltipTrigger>
+                    <TooltipContent side="right">
+                      <span>{item.label}</span>
+                      {badgeCount !== null ? (
+                        <span className="font-mono text-[11px] opacity-80">
+                          {badgeCount}
+                        </span>
+                      ) : null}
+                    </TooltipContent>
+                  </Tooltip>
+                );
+              }
+
+              return (
+                <Link
+                  key={item.id}
+                  href={item.href}
+                  aria-current={active ? "page" : undefined}
+                  onClick={onNavigate}
+                  className={linkClassName}
+                >
+                  <Icon className="size-4 shrink-0" aria-hidden="true" />
+                  <span className="flex-1 truncate">{item.label}</span>
+                  {badgeCount !== null ? (
+                    <Badge
+                      variant={active ? "primary" : "default"}
+                      className="px-1.5 py-0 font-mono text-[11px]"
+                    >
+                      {badgeCount}
+                    </Badge>
+                  ) : null}
+                </Link>
+              );
+            })}
+          </div>
+        </Fragment>
+      ))}
     </nav>
+  );
+}
+
+function CompactThemeButton() {
+  const { value } = usePreference(colorScheme);
+  const nextTheme =
+    value === "light" ? "dark" : value === "dark" ? "system" : "light";
+  const Icon = value === "light" ? Sun : value === "dark" ? Moon : Monitor;
+  const label = `Theme: ${value} (switch to ${nextTheme})`;
+
+  return (
+    <Tooltip>
+      <TooltipTrigger
+        render={
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            aria-label={label}
+            onClick={() => {
+              colorScheme.set(nextTheme);
+            }}
+          />
+        }
+      >
+        <Icon className="size-4" aria-hidden="true" />
+      </TooltipTrigger>
+      <TooltipContent side="right">{label}</TooltipContent>
+    </Tooltip>
   );
 }
 
 function AccountPanel({
   userEmail,
   signingOut,
+  collapsed = false,
+  onOpenShortcuts,
   onSignOut,
 }: {
   readonly userEmail: string | null;
   readonly signingOut: boolean;
+  readonly collapsed?: boolean;
+  readonly onOpenShortcuts: () => void;
   readonly onSignOut: () => void;
 }) {
+  const helpShortcut = useShortcutHint("shift+?");
+
+  if (collapsed) {
+    return (
+      <div className="mt-4 flex flex-col items-center gap-1.5 border-t border-gray-alpha-100 pt-3">
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                aria-label="Keyboard shortcuts"
+                aria-keyshortcuts={helpShortcut.ariaKeyshortcuts}
+                onClick={onOpenShortcuts}
+              />
+            }
+          >
+            <Keyboard className="size-4" aria-hidden="true" />
+          </TooltipTrigger>
+          <TooltipContent side="right">
+            <span>Keyboard shortcuts</span>
+            <TooltipShortcut>?</TooltipShortcut>
+          </TooltipContent>
+        </Tooltip>
+
+        <CompactThemeButton />
+
+        {userEmail ? (
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  aria-label="Sign out"
+                  disabled={signingOut}
+                  onClick={onSignOut}
+                />
+              }
+            >
+              <LogOut className="size-4" aria-hidden="true" />
+            </TooltipTrigger>
+            <TooltipContent side="right">
+              <span>{signingOut ? "Signing out..." : "Sign out"}</span>
+            </TooltipContent>
+          </Tooltip>
+        ) : (
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Link
+                  href="/login"
+                  aria-label="Sign in"
+                  className="flex size-9 items-center justify-center rounded-material-base border-0 bg-transparent text-foreground transition-colors hover:bg-muted"
+                />
+              }
+            >
+              <User className="size-4" aria-hidden="true" />
+            </TooltipTrigger>
+            <TooltipContent side="right">Sign in</TooltipContent>
+          </Tooltip>
+        )}
+      </div>
+    );
+  }
+
   return (
     <div className="mt-4 flex flex-col gap-3 border-t border-gray-alpha-100 pt-4">
+      <Button
+        type="button"
+        variant="ghost"
+        size="sm"
+        className="w-full justify-between text-muted-foreground hover:text-foreground"
+        aria-keyshortcuts={helpShortcut.ariaKeyshortcuts}
+        onClick={onOpenShortcuts}
+      >
+        <span className="inline-flex items-center gap-2">
+          <Keyboard className="size-3.5" aria-hidden="true" />
+          <span>Shortcuts</span>
+        </span>
+        <kbd
+          aria-hidden="true"
+          className="rounded-sm bg-gray-alpha-100 px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground"
+        >
+          ?
+        </kbd>
+      </Button>
+
       <ThemeSwitch className="w-full" />
+
       {userEmail ? (
         <div className="flex flex-col gap-1.5">
           <div className="flex items-center gap-2 rounded-material-base px-2.5 py-1.5 text-xs">
@@ -180,29 +526,498 @@ function AccountPanel({
   );
 }
 
+function MobileHeader({
+  pathname,
+  userEmail,
+  signingOut,
+  drawerOpen,
+  badgeCounts,
+  paletteAriaKeyshortcuts,
+  onDrawerOpenChange,
+  onOpenPalette,
+  onOpenShortcuts,
+  onSignOut,
+}: {
+  readonly pathname: string;
+  readonly userEmail: string | null;
+  readonly signingOut: boolean;
+  readonly drawerOpen: boolean;
+  readonly badgeCounts?: Readonly<Partial<Record<NavBadgeKey, number>>>;
+  readonly paletteAriaKeyshortcuts: string;
+  readonly onDrawerOpenChange: (open: boolean) => void;
+  readonly onOpenPalette: () => void;
+  readonly onOpenShortcuts: () => void;
+  readonly onSignOut: () => void;
+}) {
+  return (
+    <header className="flex items-center justify-between border-b border-gray-alpha-100 bg-background px-4 py-3 md:hidden">
+      <div className="flex items-center gap-2.5">
+        <Drawer side="left" open={drawerOpen} onOpenChange={onDrawerOpenChange}>
+          <DrawerTrigger
+            variant="outline"
+            size="icon"
+            aria-label="Open navigation"
+          >
+            <MenuIcon className="size-4" aria-hidden="true" />
+          </DrawerTrigger>
+          <DrawerBackdrop />
+          <DrawerContent className="overflow-hidden">
+            <div className="flex shrink-0 items-center justify-between">
+              <div className="flex items-center gap-2">
+                <AlmetiaMark className="size-6 text-foreground" />
+                <DrawerTitle>Almetia</DrawerTitle>
+              </div>
+              <DrawerClose
+                variant="ghost"
+                size="icon"
+                aria-label="Close navigation"
+              >
+                <X className="size-4" aria-hidden="true" />
+              </DrawerClose>
+            </div>
+            <DrawerDescription className="sr-only">
+              Portal navigation and theme controls.
+            </DrawerDescription>
+            <div
+              data-slot="drawer-scroll"
+              className="flex min-h-0 flex-1 flex-col justify-between overflow-y-auto overscroll-contain"
+            >
+              <NavList
+                pathname={pathname}
+                ariaLabel="Mobile navigation"
+                badgeCounts={badgeCounts}
+                onNavigate={() => onDrawerOpenChange(false)}
+              />
+              <AccountPanel
+                userEmail={userEmail}
+                signingOut={signingOut}
+                onOpenShortcuts={() => {
+                  onDrawerOpenChange(false);
+                  onOpenShortcuts();
+                }}
+                onSignOut={onSignOut}
+              />
+            </div>
+          </DrawerContent>
+        </Drawer>
+
+        <Link
+          href="/"
+          className="flex items-center gap-2 text-sm font-semibold tracking-tight text-foreground"
+        >
+          <AlmetiaMark className="size-6 text-foreground" />
+          <span>Almetia</span>
+        </Link>
+      </div>
+
+      <Button
+        type="button"
+        variant="outline"
+        size="icon"
+        aria-label="Open command palette"
+        aria-keyshortcuts={paletteAriaKeyshortcuts}
+        onClick={onOpenPalette}
+      >
+        <Search className="size-4" aria-hidden="true" />
+      </Button>
+    </header>
+  );
+}
+
+function DesktopSidebar({
+  pathname,
+  userEmail,
+  signingOut,
+  sidebarState,
+  badgeCounts,
+  desktopToggleRef,
+  paletteShortcut,
+  sidebarShortcut,
+  onToggleSidebar,
+  onOpenPalette,
+  onOpenShortcuts,
+  onSignOut,
+}: {
+  readonly pathname: string;
+  readonly userEmail: string | null;
+  readonly signingOut: boolean;
+  readonly sidebarState: SidebarState;
+  readonly badgeCounts?: Readonly<Partial<Record<NavBadgeKey, number>>>;
+  readonly desktopToggleRef: RefObject<HTMLButtonElement | null>;
+  readonly paletteShortcut: {
+    readonly text: string;
+    readonly ariaKeyshortcuts: string;
+  };
+  readonly sidebarShortcut: {
+    readonly text: string;
+    readonly ariaKeyshortcuts: string;
+  };
+  readonly onToggleSidebar: () => void;
+  readonly onOpenPalette: () => void;
+  readonly onOpenShortcuts: () => void;
+  readonly onSignOut: () => void;
+}) {
+  const isCollapsed = sidebarState === "collapsed";
+
+  return (
+    <aside
+      data-sidebar={sidebarState}
+      className={`hidden shrink-0 flex-col border-r border-gray-alpha-100 bg-background-subtle py-4 transition-[width] duration-150 md:sticky md:top-0 md:flex md:h-dvh md:overflow-y-auto ${
+        isCollapsed ? "items-center px-2 md:w-16" : "px-4 md:w-64"
+      }`}
+    >
+      <div
+        className={
+          isCollapsed
+            ? "flex flex-col items-center gap-2"
+            : "flex items-center justify-between gap-2"
+        }
+      >
+        <Link
+          href="/"
+          aria-label={isCollapsed ? "Almetia" : undefined}
+          className={
+            isCollapsed
+              ? "flex size-9 items-center justify-center rounded-material-base text-foreground transition-colors hover:bg-muted"
+              : "flex min-w-0 items-center gap-2.5 rounded-material-base px-2 py-1.5 text-foreground transition-colors hover:bg-muted"
+          }
+        >
+          <AlmetiaMark className="size-6 shrink-0 text-foreground" />
+          {isCollapsed ? null : (
+            <div className="min-w-0">
+              <p className="truncate text-sm font-semibold tracking-tight text-foreground">
+                Almetia
+              </p>
+              <p className="truncate text-xs text-muted-foreground">
+                Reading and Recall
+              </p>
+            </div>
+          )}
+        </Link>
+
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <Button
+                ref={desktopToggleRef}
+                type="button"
+                variant="ghost"
+                size="icon"
+                aria-expanded={!isCollapsed}
+                aria-controls="portal-desktop-nav"
+                aria-label={isCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+                aria-keyshortcuts={sidebarShortcut.ariaKeyshortcuts}
+                onClick={onToggleSidebar}
+              />
+            }
+          >
+            {isCollapsed ? (
+              <PanelLeftOpen className="size-4" aria-hidden="true" />
+            ) : (
+              <PanelLeftClose className="size-4" aria-hidden="true" />
+            )}
+          </TooltipTrigger>
+          <TooltipContent side="right">
+            <span>{isCollapsed ? "Expand sidebar" : "Collapse sidebar"}</span>
+            <TooltipShortcut>{sidebarShortcut.text}</TooltipShortcut>
+          </TooltipContent>
+        </Tooltip>
+      </div>
+
+      {isCollapsed ? (
+        <div className="mt-3">
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="icon"
+                  aria-label="Open command palette"
+                  aria-keyshortcuts={paletteShortcut.ariaKeyshortcuts}
+                  onClick={onOpenPalette}
+                />
+              }
+            >
+              <Search className="size-4" aria-hidden="true" />
+            </TooltipTrigger>
+            <TooltipContent side="right">
+              <span>Command palette</span>
+              <TooltipShortcut>{paletteShortcut.text}</TooltipShortcut>
+            </TooltipContent>
+          </Tooltip>
+        </div>
+      ) : (
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          className="mt-4 w-full justify-between text-muted-foreground hover:text-foreground"
+          aria-keyshortcuts={paletteShortcut.ariaKeyshortcuts}
+          onClick={onOpenPalette}
+        >
+          <span className="inline-flex items-center gap-2">
+            <Search className="size-3.5" aria-hidden="true" />
+            <span>Jump to...</span>
+          </span>
+          <kbd
+            aria-hidden="true"
+            className="rounded-sm border-0 bg-gray-alpha-100 px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground"
+          >
+            {paletteShortcut.text}
+          </kbd>
+        </Button>
+      )}
+
+      <div className="mt-5 flex w-full flex-1 flex-col">
+        <NavList
+          id="portal-desktop-nav"
+          pathname={pathname}
+          ariaLabel="Main navigation"
+          collapsed={isCollapsed}
+          badgeCounts={badgeCounts}
+        />
+      </div>
+
+      <AccountPanel
+        userEmail={userEmail}
+        signingOut={signingOut}
+        collapsed={isCollapsed}
+        onOpenShortcuts={onOpenShortcuts}
+        onSignOut={onSignOut}
+      />
+    </aside>
+  );
+}
+
+function CommandPaletteDialog({
+  open,
+  isCollapsed,
+  sidebarShortcutText,
+  contentRef,
+  onOpenChange,
+  onAction,
+}: {
+  readonly open: boolean;
+  readonly isCollapsed: boolean;
+  readonly sidebarShortcutText: string;
+  readonly contentRef: RefObject<HTMLDivElement | null>;
+  readonly onOpenChange: (open: boolean) => void;
+  readonly onAction: (value: string) => void;
+}) {
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogBackdrop />
+      <DialogContent
+        ref={contentRef}
+        className="max-w-lg gap-0 overflow-hidden p-0"
+      >
+        <DialogTitle className="sr-only">Command palette</DialogTitle>
+        <DialogDescription className="sr-only">
+          Search portal navigation targets, actions, and theme controls.
+        </DialogDescription>
+        <Command onAction={onAction}>
+          <CommandInput
+            aria-label="Search commands"
+            placeholder="Jump to Today, Inbox, Library, Highlights, Projects, Review..."
+          />
+          <CommandEmpty>No matching destination.</CommandEmpty>
+          <CommandList>
+            <CommandGroup>
+              <CommandGroupLabel>Navigation</CommandGroupLabel>
+              {ALL_NAV_ITEMS.map((item) => {
+                const Icon = item.icon;
+                return (
+                  <CommandItem
+                    key={item.id}
+                    value={item.id}
+                    keywords={[...item.keywords]}
+                  >
+                    <CommandItemIcon>
+                      <Icon aria-hidden="true" />
+                    </CommandItemIcon>
+                    <span>{item.label}</span>
+                  </CommandItem>
+                );
+              })}
+            </CommandGroup>
+            <CommandSeparator />
+            <CommandGroup>
+              <CommandGroupLabel>Actions</CommandGroupLabel>
+              <CommandItem
+                value="toggle-sidebar"
+                keywords={["sidebar", "rail", "collapse", "expand", "menu"]}
+              >
+                <CommandItemIcon>
+                  {isCollapsed ? (
+                    <PanelLeftOpen aria-hidden="true" />
+                  ) : (
+                    <PanelLeftClose aria-hidden="true" />
+                  )}
+                </CommandItemIcon>
+                <span>
+                  {isCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+                </span>
+                <CommandShortcut>{sidebarShortcutText}</CommandShortcut>
+              </CommandItem>
+              <CommandItem
+                value="show-shortcuts"
+                keywords={["hotkeys", "keyboard", "help", "keys"]}
+              >
+                <CommandItemIcon>
+                  <Keyboard aria-hidden="true" />
+                </CommandItemIcon>
+                <span>Keyboard shortcuts</span>
+                <CommandShortcut>?</CommandShortcut>
+              </CommandItem>
+            </CommandGroup>
+            <CommandSeparator />
+            <CommandGroup>
+              <CommandGroupLabel>Theme</CommandGroupLabel>
+              <CommandItem
+                value="theme-light"
+                keywords={["appearance", "color", "bright"]}
+              >
+                <CommandItemIcon>
+                  <Sun aria-hidden="true" />
+                </CommandItemIcon>
+                <span>Theme: Light</span>
+              </CommandItem>
+              <CommandItem
+                value="theme-dark"
+                keywords={["appearance", "color", "night"]}
+              >
+                <CommandItemIcon>
+                  <Moon aria-hidden="true" />
+                </CommandItemIcon>
+                <span>Theme: Dark</span>
+              </CommandItem>
+              <CommandItem
+                value="theme-system"
+                keywords={["appearance", "color", "auto"]}
+              >
+                <CommandItemIcon>
+                  <Monitor aria-hidden="true" />
+                </CommandItemIcon>
+                <span>Theme: System</span>
+              </CommandItem>
+            </CommandGroup>
+          </CommandList>
+        </Command>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 export function AppShell({
   userEmail,
+  initialSidebarState = "expanded",
+  badgeCounts,
   children,
 }: {
   readonly userEmail: string | null;
+  readonly initialSidebarState?: SidebarState;
+  readonly badgeCounts?: Readonly<Partial<Record<NavBadgeKey, number>>>;
   readonly children: React.ReactNode;
 }) {
   const pathname = usePathname();
   const router = useRouter();
   const [signingOut, setSigningOut] = useState(false);
+  const [sidebarState, setSidebarState] =
+    useState<SidebarState>(initialSidebarState);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(false);
+  const [helpSections, setHelpSections] = useState<
+    readonly ShortcutHelpSection[] | undefined
+  >(undefined);
 
+  const paletteContentRef = useRef<HTMLDivElement>(null);
+  const desktopToggleRef = useRef<HTMLButtonElement>(null);
+  const prePaletteHelpRef = useRef<readonly ShortcutHelpSection[]>([]);
+  const drawerOpenRef = useRef(drawerOpen);
+  const restoreDesktopFocusRef = useRef(false);
+
+  const isCollapsed = sidebarState === "collapsed";
   const paletteShortcut = useShortcutHint("mod+k");
-  useShortcut(
-    "mod+k",
-    () => {
-      setPaletteOpen((current) => !current);
+  const sidebarShortcut = useShortcutHint("mod+b");
+
+  useEffect(() => {
+    drawerOpenRef.current = drawerOpen;
+  }, [drawerOpen]);
+
+  function handleToggleSidebar() {
+    const next = toggleSidebarRail(sidebarState);
+    setSidebarState(next);
+    writeSidebarCookie(next);
+  }
+
+  function openPalette() {
+    prePaletteHelpRef.current = listShortcutHelp();
+    setPaletteOpen(true);
+  }
+
+  function openShortcutsHelp(fromPalette = false) {
+    const sections = fromPalette
+      ? prePaletteHelpRef.current
+      : listShortcutHelp();
+    setHelpSections(sections);
+    setHelpOpen(true);
+  }
+
+  function handleHelpOpenChange(next: boolean) {
+    setHelpOpen(next);
+    if (!next) {
+      setHelpSections(undefined);
+    }
+  }
+
+  useHotkeys(SHELL_HOTKEYS, {
+    palette: paletteOpen ? false : openPalette,
+    sidebar: handleToggleSidebar,
+  });
+
+  useHotkeys(
+    PALETTE_MODAL_HOTKEYS,
+    {
+      closePalette: paletteOpen ? () => setPaletteOpen(false) : false,
     },
-    { description: "Open command palette" },
+    { layer: paletteContentRef },
   );
 
   useEffect(() => subscribeOfflineAuthSignOutCleanup(), []);
+
+  useEffect(() => {
+    if (
+      typeof window === "undefined" ||
+      typeof window.matchMedia !== "function"
+    ) {
+      return;
+    }
+    const mql = window.matchMedia(DESKTOP_MEDIA_QUERY);
+    const handleViewportChange = (event: MediaQueryListEvent) => {
+      if (event.matches && drawerOpenRef.current) {
+        restoreDesktopFocusRef.current = true;
+        setDrawerOpen(false);
+      }
+    };
+    mql.addEventListener("change", handleViewportChange);
+    return () => {
+      mql.removeEventListener("change", handleViewportChange);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!drawerOpen && restoreDesktopFocusRef.current) {
+      restoreDesktopFocusRef.current = false;
+      queueMicrotask(() => {
+        const target = desktopToggleRef.current;
+        if (target !== null && target.isConnected) {
+          target.focus();
+        }
+      });
+    }
+  }, [drawerOpen]);
 
   async function handleSignOut() {
     setSigningOut(true);
@@ -214,13 +1029,19 @@ export function AppShell({
   }
 
   function handleCommandAction(value: string) {
-    const navMatch = NAV_ITEMS.find((item) => item.id === value);
+    const navMatch = ALL_NAV_ITEMS.find((item) => item.id === value);
     if (navMatch !== undefined) {
       setPaletteOpen(false);
       router.push(navMatch.href);
       return;
     }
-    if (value === "theme-light") {
+    if (value === "toggle-sidebar") {
+      setPaletteOpen(false);
+      handleToggleSidebar();
+    } else if (value === "show-shortcuts") {
+      setPaletteOpen(false);
+      openShortcutsHelp(true);
+    } else if (value === "theme-light") {
       colorScheme.set("light");
       setPaletteOpen(false);
     } else if (value === "theme-dark") {
@@ -234,176 +1055,52 @@ export function AppShell({
 
   return (
     <div className="flex min-h-screen flex-col overflow-x-clip bg-background text-foreground md:flex-row">
-      <header className="flex items-center justify-between border-b border-gray-alpha-100 bg-background px-4 py-3 md:hidden">
-        <div className="flex items-center gap-2.5">
-          <Drawer side="left" open={drawerOpen} onOpenChange={setDrawerOpen}>
-            <DrawerTrigger
-              variant="outline"
-              size="icon"
-              aria-label="Open navigation"
-            >
-              <MenuIcon className="size-4" aria-hidden="true" />
-            </DrawerTrigger>
-            <DrawerBackdrop />
-            <DrawerContent className="overflow-hidden">
-              <div className="flex shrink-0 items-center justify-between">
-                <div className="flex items-center gap-2">
-                  <AlmetiaMark className="size-6 text-foreground" />
-                  <DrawerTitle>Almetia</DrawerTitle>
-                </div>
-                <DrawerClose
-                  variant="ghost"
-                  size="icon"
-                  aria-label="Close navigation"
-                >
-                  <X className="size-4" aria-hidden="true" />
-                </DrawerClose>
-              </div>
-              <DrawerDescription className="sr-only">
-                Portal navigation and theme controls.
-              </DrawerDescription>
-              <div
-                data-slot="drawer-scroll"
-                className="flex min-h-0 flex-1 flex-col justify-between overflow-y-auto overscroll-contain"
-              >
-                <NavList
-                  pathname={pathname}
-                  ariaLabel="Mobile navigation"
-                  onNavigate={() => setDrawerOpen(false)}
-                />
-                <AccountPanel
-                  userEmail={userEmail}
-                  signingOut={signingOut}
-                  onSignOut={() => void handleSignOut()}
-                />
-              </div>
-            </DrawerContent>
-          </Drawer>
+      <MobileHeader
+        pathname={pathname}
+        userEmail={userEmail}
+        signingOut={signingOut}
+        drawerOpen={drawerOpen}
+        badgeCounts={badgeCounts}
+        paletteAriaKeyshortcuts={paletteShortcut.ariaKeyshortcuts}
+        onDrawerOpenChange={setDrawerOpen}
+        onOpenPalette={openPalette}
+        onOpenShortcuts={() => openShortcutsHelp(false)}
+        onSignOut={() => void handleSignOut()}
+      />
 
-          <Link
-            href="/"
-            className="flex items-center gap-2 text-sm font-semibold tracking-tight text-foreground"
-          >
-            <AlmetiaMark className="size-6 text-foreground" />
-            <span>Almetia</span>
-          </Link>
-        </div>
-
-        <Button
-          type="button"
-          variant="outline"
-          size="icon"
-          aria-label="Open command palette"
-          aria-keyshortcuts={paletteShortcut.ariaKeyshortcuts}
-          onClick={() => setPaletteOpen(true)}
-        >
-          <Search className="size-4" aria-hidden="true" />
-        </Button>
-      </header>
-
-      <aside className="hidden w-64 shrink-0 flex-col border-r border-gray-alpha-100 bg-background-subtle px-4 py-5 md:sticky md:top-0 md:flex md:h-dvh md:overflow-y-auto">
-        <Link
-          href="/"
-          className="flex items-center gap-2.5 rounded-material-base px-2 py-1.5 text-foreground transition-colors hover:bg-muted"
-        >
-          <AlmetiaMark className="size-7 text-foreground" />
-          <div>
-            <p className="text-sm font-semibold tracking-tight text-foreground">
-              Almetia
-            </p>
-            <p className="text-xs text-muted-foreground">Reading and Recall</p>
-          </div>
-        </Link>
-
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          className="mt-4 w-full justify-between text-muted-foreground hover:text-foreground"
-          aria-keyshortcuts={paletteShortcut.ariaKeyshortcuts}
-          onClick={() => setPaletteOpen(true)}
-        >
-          <span className="inline-flex items-center gap-2">
-            <Search className="size-3.5" aria-hidden="true" />
-            <span>Jump to...</span>
-          </span>
-          <kbd
-            aria-hidden="true"
-            className="rounded-sm border-0 bg-gray-alpha-100 px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground"
-          >
-            {paletteShortcut.text}
-          </kbd>
-        </Button>
-
-        <div className="mt-5 flex flex-1 flex-col">
-          <NavList pathname={pathname} ariaLabel="Main navigation" />
-        </div>
-
-        <AccountPanel
-          userEmail={userEmail}
-          signingOut={signingOut}
-          onSignOut={() => void handleSignOut()}
-        />
-      </aside>
+      <DesktopSidebar
+        pathname={pathname}
+        userEmail={userEmail}
+        signingOut={signingOut}
+        sidebarState={sidebarState}
+        badgeCounts={badgeCounts}
+        desktopToggleRef={desktopToggleRef}
+        paletteShortcut={paletteShortcut}
+        sidebarShortcut={sidebarShortcut}
+        onToggleSidebar={handleToggleSidebar}
+        onOpenPalette={openPalette}
+        onOpenShortcuts={() => openShortcutsHelp(false)}
+        onSignOut={() => void handleSignOut()}
+      />
 
       <main className="min-w-0 flex-1 px-4 pt-6 pb-[calc(2rem+env(safe-area-inset-bottom))] sm:px-6 md:px-10 md:py-8">
         <div className="mx-auto max-w-5xl">{children}</div>
       </main>
 
-      <Dialog open={paletteOpen} onOpenChange={setPaletteOpen}>
-        <DialogBackdrop />
-        <DialogContent className="max-w-lg gap-0 overflow-hidden p-0">
-          <DialogTitle className="sr-only">Command palette</DialogTitle>
-          <DialogDescription className="sr-only">
-            Search portal navigation targets and theme actions.
-          </DialogDescription>
-          <Command onAction={handleCommandAction}>
-            <CommandInput
-              aria-label="Search commands"
-              placeholder="Jump to Today, Inbox, Library, Highlights, Projects, Review..."
-            />
-            <CommandEmpty>No matching destination.</CommandEmpty>
-            <CommandList>
-              <CommandGroup>
-                <CommandGroupLabel>Navigation</CommandGroupLabel>
-                {NAV_ITEMS.map((item) => {
-                  const Icon = item.icon;
-                  return (
-                    <CommandItem key={item.id} value={item.id}>
-                      <CommandItemIcon>
-                        <Icon aria-hidden="true" />
-                      </CommandItemIcon>
-                      <span>{item.label}</span>
-                    </CommandItem>
-                  );
-                })}
-              </CommandGroup>
-              <CommandSeparator />
-              <CommandGroup>
-                <CommandGroupLabel>Theme</CommandGroupLabel>
-                <CommandItem value="theme-light">
-                  <CommandItemIcon>
-                    <Sun aria-hidden="true" />
-                  </CommandItemIcon>
-                  <span>Theme: Light</span>
-                </CommandItem>
-                <CommandItem value="theme-dark">
-                  <CommandItemIcon>
-                    <Moon aria-hidden="true" />
-                  </CommandItemIcon>
-                  <span>Theme: Dark</span>
-                </CommandItem>
-                <CommandItem value="theme-system">
-                  <CommandItemIcon>
-                    <Monitor aria-hidden="true" />
-                  </CommandItemIcon>
-                  <span>Theme: System</span>
-                </CommandItem>
-              </CommandGroup>
-            </CommandList>
-          </Command>
-        </DialogContent>
-      </Dialog>
+      <CommandPaletteDialog
+        open={paletteOpen}
+        isCollapsed={isCollapsed}
+        sidebarShortcutText={sidebarShortcut.text}
+        contentRef={paletteContentRef}
+        onOpenChange={setPaletteOpen}
+        onAction={handleCommandAction}
+      />
+
+      <ShortcutHelpDialog
+        open={helpOpen}
+        onOpenChange={handleHelpOpenChange}
+        sections={helpSections}
+      />
 
       <Toaster />
     </div>
