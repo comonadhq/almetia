@@ -51,6 +51,19 @@ export function ShortcutHelpDialog({
   const wasOpenRef = useRef(false);
 
   const open = controlledOpen ?? uncontrolledOpen;
+  const [prevOpen, setPrevOpen] = useState(open);
+  if (open !== prevOpen) {
+    setPrevOpen(open);
+    if (
+      open &&
+      controlledSections === undefined &&
+      snapshotSections.length === 0
+    ) {
+      setSnapshotSections(listShortcutHelp());
+    } else if (!open && snapshotSections.length > 0) {
+      setSnapshotSections([]);
+    }
+  }
   const sections = controlledSections ?? snapshotSections;
 
   function setDialogOpen(next: boolean) {

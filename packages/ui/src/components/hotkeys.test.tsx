@@ -2,7 +2,17 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
 import { useRef, useState } from "react";
+import type { HotkeyCatalog } from "../index";
 import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  userEvent,
+  waitFor,
+} from "../test/setup";
+
+const {
   Button,
   Card,
   CardHeader,
@@ -15,7 +25,6 @@ import {
   DialogContent,
   DialogDescription,
   DialogTitle,
-  type HotkeyCatalog,
   listShortcutHelp,
   parseSidebarCookieValue,
   readSidebarCookieFromHeader,
@@ -31,15 +40,7 @@ import {
   TabsTab,
   toggleSidebarRail,
   useHotkeys,
-} from "../index";
-import {
-  cleanup,
-  fireEvent,
-  render,
-  screen,
-  userEvent,
-  waitFor,
-} from "../test/setup";
+} = await import("../index");
 
 afterEach(cleanup);
 
@@ -386,6 +387,36 @@ describe("ShortcutHelpDialog [control:b01-shortcut-help-snapshot]", () => {
       ).toBeNull();
     });
     expect(document.activeElement).toBe(anchor);
+  });
+
+  test("controlled open without explicit sections snapshots active shortcuts before modal pause", async () => {
+    const user = userEvent.setup();
+
+    function ControlledHelpHarness() {
+      const [open, setOpen] = useState(false);
+      useHotkeys(REVIEW_TEST_CATALOG, {
+        skip: () => {},
+        sidebar: () => {},
+      });
+
+      return (
+        <div>
+          <Button type="button" onClick={() => setOpen(true)}>
+            Open shortcuts
+          </Button>
+          <ShortcutHelpDialog open={open} onOpenChange={setOpen} />
+        </div>
+      );
+    }
+
+    render(<ControlledHelpHarness />);
+
+    await user.click(screen.getByRole("button", { name: "Open shortcuts" }));
+    const dialog = await screen.findByRole("dialog", {
+      name: "Keyboard shortcuts",
+    });
+    expect(dialog.textContent).toContain("Skip card");
+    expect(dialog.textContent).toContain("Toggle sidebar");
   });
 });
 
