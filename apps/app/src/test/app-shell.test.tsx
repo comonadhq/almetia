@@ -285,6 +285,11 @@ describe("AppShell collapsible sidebar, hotkeys, Drawer resize, and CI selection
     await user.click(openDrawer);
     expect(await screen.findByRole("dialog", { name: "Almetia" })).toBeTruthy();
 
+    let mobileTriggerFocusAfterResize = 0;
+    openDrawer.addEventListener("focus", () => {
+      mobileTriggerFocusAfterResize += 1;
+    });
+
     isDesktop = true;
     const changeEvent = new Event("change");
     Object.defineProperty(changeEvent, "matches", { value: true });
@@ -305,6 +310,7 @@ describe("AppShell collapsible sidebar, hotkeys, Drawer resize, and CI selection
       name: "Collapse sidebar",
     });
     expect(document.activeElement).toBe(desktopToggle);
+    expect(mobileTriggerFocusAfterResize).toBe(0);
   });
 
   test("PortalLayout reads SIDEBAR_COOKIE on the server and full-suite-inputs selects UI specs for packages/ui/src/lib", () => {

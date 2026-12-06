@@ -533,6 +533,8 @@ function MobileHeader({
   drawerOpen,
   badgeCounts,
   paletteAriaKeyshortcuts,
+  mobileTriggerRef,
+  resolveDrawerFinalFocus,
   onDrawerOpenChange,
   onOpenPalette,
   onOpenShortcuts,
@@ -544,6 +546,8 @@ function MobileHeader({
   readonly drawerOpen: boolean;
   readonly badgeCounts?: Readonly<Partial<Record<NavBadgeKey, number>>>;
   readonly paletteAriaKeyshortcuts: string;
+  readonly mobileTriggerRef: RefObject<HTMLButtonElement | null>;
+  readonly resolveDrawerFinalFocus: () => HTMLElement | null;
   readonly onDrawerOpenChange: (open: boolean) => void;
   readonly onOpenPalette: () => void;
   readonly onOpenShortcuts: () => void;
@@ -554,6 +558,7 @@ function MobileHeader({
       <div className="flex items-center gap-2.5">
         <Drawer side="left" open={drawerOpen} onOpenChange={onDrawerOpenChange}>
           <DrawerTrigger
+            ref={mobileTriggerRef}
             variant="outline"
             size="icon"
             aria-label="Open navigation"
@@ -561,7 +566,10 @@ function MobileHeader({
             <MenuIcon className="size-4" aria-hidden="true" />
           </DrawerTrigger>
           <DrawerBackdrop />
-          <DrawerContent className="overflow-hidden">
+          <DrawerContent
+            finalFocus={resolveDrawerFinalFocus}
+            className="overflow-hidden"
+          >
             <div className="flex shrink-0 items-center justify-between">
               <div className="flex items-center gap-2">
                 <AlmetiaMark className="size-6 text-foreground" />
@@ -934,6 +942,7 @@ export function AppShell({
 
   const paletteContentRef = useRef<HTMLDivElement>(null);
   const desktopToggleRef = useRef<HTMLButtonElement>(null);
+  const mobileTriggerRef = useRef<HTMLButtonElement>(null);
   const prePaletteHelpRef = useRef<readonly ShortcutHelpSection[]>([]);
   const preDrawerHelpRef = useRef<readonly ShortcutHelpSection[]>([]);
   const drawerOpenRef = useRef(drawerOpen);
@@ -998,6 +1007,16 @@ export function AppShell({
 
   useEffect(() => subscribeOfflineAuthSignOutCleanup(), []);
 
+  function resolveDrawerFinalFocus(): HTMLElement | null {
+    if (restoreDesktopFocusRef.current) {
+      restoreDesktopFocusRef.current = false;
+      const target = desktopToggleRef.current;
+      return target !== null && target.isConnected ? target : null;
+    }
+    const trigger = mobileTriggerRef.current;
+    return trigger !== null && trigger.isConnected ? trigger : null;
+  }
+
   useEffect(() => {
     if (
       typeof window === "undefined" ||
@@ -1017,18 +1036,6 @@ export function AppShell({
       mql.removeEventListener("change", handleViewportChange);
     };
   }, []);
-
-  useEffect(() => {
-    if (!drawerOpen && restoreDesktopFocusRef.current) {
-      restoreDesktopFocusRef.current = false;
-      queueMicrotask(() => {
-        const target = desktopToggleRef.current;
-        if (target !== null && target.isConnected) {
-          target.focus();
-        }
-      });
-    }
-  }, [drawerOpen]);
 
   async function handleSignOut() {
     setSigningOut(true);
@@ -1073,6 +1080,8 @@ export function AppShell({
         drawerOpen={drawerOpen}
         badgeCounts={badgeCounts}
         paletteAriaKeyshortcuts={paletteShortcut.ariaKeyshortcuts}
+        mobileTriggerRef={mobileTriggerRef}
+        resolveDrawerFinalFocus={resolveDrawerFinalFocus}
         onDrawerOpenChange={handleDrawerOpenChange}
         onOpenPalette={openPalette}
         onOpenShortcuts={() => openShortcutsHelp("drawer")}
