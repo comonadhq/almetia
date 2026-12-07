@@ -26,7 +26,7 @@ import {
   storageKeyFor,
   UNATTACHED_MEDIA_TTL_HOURS,
 } from "@almetia/schemas";
-import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import {
   BlockedTarget,
   type DnsLookupFn,
@@ -771,6 +771,32 @@ export async function markSnapshotMediaRehostDispatched(
   });
 }
 
+async function retireExpiredReadyMediaForHashInTx(
+  tx: Parameters<Parameters<SpaceDb["db"]["transaction"]>[0]>[0],
+  spaceId: string,
+  contentHash: string,
+  nowIso: string,
+): Promise<void> {
+  await tx.execute(sql`
+    update public.document_media m
+    set deleted_at = greatest(${nowIso}::timestamptz, now()),
+        expires_at = null,
+        retirement_reason = 'expired_unattached'
+    where m.space_id = ${spaceId}::uuid
+      and m.content_hash = ${contentHash}
+      and m.status = 'ready'
+      and m.deleted_at is null
+      and m.expires_at is not null
+      and m.expires_at <= greatest(${nowIso}::timestamptz, now())
+      and not exists (
+        select 1
+        from public.document_media_links l
+        where l.space_id = m.space_id
+          and l.media_id = m.id
+      )
+  `);
+}
+
 async function retirePendingMediaRows(
   spaceDb: SpaceDb,
   spaceId: string,
@@ -1267,6 +1293,7 @@ export async function rehostSnapshotMedia(
       continue;
     }
 
+    const dedupCheckNowIso = new Date(nowMs()).toISOString();
     const existingRows = await deps.spaceDb.db
       .select({ id: documentMedia.id })
       .from(documentMedia)
@@ -1276,6 +1303,10 @@ export async function rehostSnapshotMedia(
           eq(documentMedia.contentHash, contentHash),
           eq(documentMedia.status, "ready"),
           isNull(documentMedia.deletedAt),
+          or(
+            isNull(documentMedia.expiresAt),
+            sql`${documentMedia.expiresAt} > greatest(${dedupCheckNowIso}::timestamptz, now()) + interval '5 minutes'`,
+          ),
         ),
       )
       .limit(1);
@@ -1524,10 +1555,18 @@ export async function rehostSnapshotMedia(
 
       const canonicalIdByHash = new Map<string, string>();
       let deduplicatedCount = 0;
+      const publishNowIso = new Date(nowMs()).toISOString();
 
       for (const hash of sortedHashesToCommit) {
         const prep = preparedByHash.get(hash);
         if (prep === undefined) continue;
+
+        await retireExpiredReadyMediaForHashInTx(
+          tx,
+          input.spaceId,
+          hash,
+          publishNowIso,
+        );
 
         const existingReadyRows = await tx.execute<{ readonly id: string }>(sql`
           select id
@@ -1536,6 +1575,10 @@ export async function rehostSnapshotMedia(
             and content_hash = ${hash}
             and status = 'ready'
             and deleted_at is null
+            and (
+              expires_at is null
+              or expires_at > greatest(${publishNowIso}::timestamptz, now())
+            )
           order by created_at asc, id asc
           limit 1
           for update
@@ -2000,6 +2043,7 @@ export async function rehostEmbeddedAssets(
   }[] = [];
 
   for (const [contentHash, sample] of uniqueByHash.entries()) {
+    const dedupCheckNowIso = new Date(nowMs()).toISOString();
     const existingRows = await deps.spaceDb.db
       .select({ id: documentMedia.id })
       .from(documentMedia)
@@ -2009,6 +2053,10 @@ export async function rehostEmbeddedAssets(
           eq(documentMedia.contentHash, contentHash),
           eq(documentMedia.status, "ready"),
           isNull(documentMedia.deletedAt),
+          or(
+            isNull(documentMedia.expiresAt),
+            sql`${documentMedia.expiresAt} > greatest(${dedupCheckNowIso}::timestamptz, now()) + interval '5 minutes'`,
+          ),
         ),
       )
       .limit(1);
@@ -2194,9 +2242,17 @@ export async function rehostEmbeddedAssets(
       }
 
       const map = new Map<string, string>();
+      const publishNowIso = new Date(nowMs()).toISOString();
       for (const hash of sortedHashes) {
         const prep = preparedByHash.get(hash);
         if (prep === undefined) continue;
+
+        await retireExpiredReadyMediaForHashInTx(
+          tx,
+          input.spaceId,
+          hash,
+          publishNowIso,
+        );
 
         const readyRows = await tx.execute<{ readonly id: string }>(sql`
           select id from public.document_media
@@ -2204,6 +2260,10 @@ export async function rehostEmbeddedAssets(
             and content_hash = ${hash}
             and status = 'ready'
             and deleted_at is null
+            and (
+              expires_at is null
+              or expires_at > greatest(${publishNowIso}::timestamptz, now())
+            )
           order by created_at asc, id asc
           limit 1
           for update
@@ -2580,6 +2640,7 @@ export async function stageEmbeddedMediaForBatch(
       };
     }
 
+    const dedupCheckNowIso = new Date(nowMs()).toISOString();
     const existingRows = await spaceDb.db
       .select({ id: documentMedia.id })
       .from(documentMedia)
@@ -2589,6 +2650,10 @@ export async function stageEmbeddedMediaForBatch(
           eq(documentMedia.contentHash, contentHash),
           eq(documentMedia.status, "ready"),
           isNull(documentMedia.deletedAt),
+          or(
+            isNull(documentMedia.expiresAt),
+            sql`${documentMedia.expiresAt} > greatest(${dedupCheckNowIso}::timestamptz, now()) + interval '5 minutes'`,
+          ),
         ),
       )
       .limit(1);
@@ -2733,22 +2798,46 @@ export async function stageEmbeddedMediaForBatch(
       const unattachedExpiresAt = new Date(
         nowMs() + UNATTACHED_MEDIA_TTL_HOURS * 60 * 60 * 1000,
       );
+      const publishNowIso = new Date(nowMs()).toISOString();
       const map = new Map<string, string>();
       for (const hash of sortedHashes) {
         const prep = preparedByHash.get(hash);
         if (prep === undefined) continue;
-        const readyRows = await tx.execute<{ readonly id: string }>(sql`
-          select id from public.document_media
+        await retireExpiredReadyMediaForHashInTx(
+          tx,
+          input.spaceId,
+          hash,
+          publishNowIso,
+        );
+        const readyRows = await tx.execute<{
+          readonly id: string;
+          readonly expires_at: string | Date | null;
+        }>(sql`
+          select id, expires_at from public.document_media
           where space_id = ${input.spaceId}::uuid
             and content_hash = ${hash}
             and status = 'ready'
             and deleted_at is null
+            and (
+              expires_at is null
+              or expires_at > greatest(${publishNowIso}::timestamptz, now())
+            )
           order by created_at asc, id asc
           limit 1
           for update
         `);
         if (readyRows[0] !== undefined) {
           const winnerId = readyRows[0].id;
+          if (readyRows[0].expires_at !== null) {
+            await tx.execute(sql`
+              update public.document_media
+              set expires_at = greatest(expires_at, ${unattachedExpiresAt.toISOString()}::timestamptz)
+              where space_id = ${input.spaceId}::uuid
+                and id = ${winnerId}::uuid
+                and deleted_at is null
+                and expires_at is not null
+            `);
+          }
           map.set(hash, winnerId);
           if (prep.reservedMediaId !== null) {
             await tx
@@ -2958,6 +3047,10 @@ export async function linkStagedEmbeddedMedia(
           inArray(documentMedia.id, Array.from(allRequestedMediaIds)),
           eq(documentMedia.status, "ready"),
           isNull(documentMedia.deletedAt),
+          or(
+            isNull(documentMedia.expiresAt),
+            sql`${documentMedia.expiresAt} > now()`,
+          ),
         ),
       )
       .orderBy(asc(documentMedia.contentHash), asc(documentMedia.id))

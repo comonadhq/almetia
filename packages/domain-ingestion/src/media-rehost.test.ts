@@ -1873,4 +1873,163 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
     expect(snapAfter?.sanitizedHtml).not.toContain("/assets/cover.png");
     expect(snapAfter?.sanitizedHtml).toMatch(/data-almetia-media="[0-9a-f-]+"/);
   });
+
+  test("retires unswept expired ready media during staging and repairs expired CID refs by stored content_hash even after external rehost", async () => {
+    const pngCid = makeRealPng(12, 12, 0x91);
+    const pngExt = makeRealPng(12, 12, 0x92);
+    const storage = createInMemoryStorage();
+    const seed = await seedSpaceDocSnap({
+      markdown: "Seed",
+      sanitizedHtml: null,
+    });
+
+    const stage1 = await stageEmbeddedMediaForBatch(spaceDb, {
+      spaceId: seed.spaceId,
+      assets: [
+        { placeholderUri: "almetia-cid:unswept@example", bytes: pngCid },
+      ],
+      storage: storage.client,
+    });
+    expect(stage1.kind).toBe("ok");
+    if (stage1.kind !== "ok") return;
+    const oldCidId = Array.from(stage1.staged.mediaIdByContentHash.values())[0];
+    if (oldCidId === undefined) throw new Error("Expected staged CID media id");
+
+    await spaceDb.client`
+      update public.document_media
+      set expires_at = now() - interval '1 hour'
+      where id = ${oldCidId}::uuid
+    `;
+
+    const stage2 = await stageEmbeddedMediaForBatch(spaceDb, {
+      spaceId: seed.spaceId,
+      assets: [
+        { placeholderUri: "almetia-cid:unswept@example", bytes: pngCid },
+      ],
+      storage: storage.client,
+    });
+    expect(stage2.kind).toBe("ok");
+    if (stage2.kind !== "ok") return;
+    const freshCidId = Array.from(
+      stage2.staged.mediaIdByContentHash.values(),
+    )[0];
+    expect(freshCidId).toBeDefined();
+    expect(freshCidId).not.toBe(oldCidId);
+
+    const extStage = await stageEmbeddedMediaForBatch(spaceDb, {
+      spaceId: seed.spaceId,
+      assets: [{ placeholderUri: "almetia-cid:ext@example", bytes: pngExt }],
+      storage: storage.client,
+    });
+    expect(extStage.kind).toBe("ok");
+    if (extStage.kind !== "ok") return;
+    const liveExtId = Array.from(
+      extStage.staged.mediaIdByContentHash.values(),
+    )[0];
+    if (liveExtId === undefined) throw new Error("Expected live ext media id");
+
+    const batch = {
+      sourceKind: "newsletter" as const,
+      sourceName: "Hash Repair Mail",
+      documents: [
+        {
+          kind: "newsletter" as const,
+          title: "Mixed CID And External",
+          author: null,
+          canonicalUrl: null,
+          asin: null,
+          externalId: "mixed-cid-ext-1",
+          readingStatus: "inbox" as const,
+          brainStatus: "none" as const,
+          contentFormat: "text" as const,
+          htmlContent:
+            "Intro ![CID](almetia-cid:unswept@example) and ![Ext](https://cdn.example/ext.png)",
+          embeddedMedia: [
+            { placeholderUri: "almetia-cid:unswept@example", bytes: pngCid },
+          ],
+          tags: [],
+          highlights: [],
+        },
+      ],
+    };
+
+    const t1: PersistedSnapshotMediaTarget[] = [];
+    await withSpaceTransaction(
+      spaceDb,
+      { userId: seed.userId, role: "authenticated" },
+      (tx) =>
+        persistImportBatch(tx, seed.spaceId, batch, {
+          stagedEmbeddedMedia: stage2.staged,
+          onSnapshotCreated: (target) => t1.push(target),
+        }),
+    );
+    const snapId = t1[0]?.snapshotId ?? "";
+    const docId = t1[0]?.documentId ?? "";
+    await spaceDb.db
+      .update(documentSnapshots)
+      .set({
+        markdownContent: `Intro ![CID](${formatMediaRef(freshCidId ?? "")}) and ![Ext](${formatMediaRef(liveExtId)})`,
+        sanitizedHtml: `<p>Intro <img data-almetia-media="${freshCidId ?? ""}" /> and <img data-almetia-media="${liveExtId}" /></p>`,
+      })
+      .where(eq(documentSnapshots.id, snapId));
+    await spaceDb.db
+      .delete(documentMediaLinks)
+      .where(eq(documentMediaLinks.mediaId, freshCidId ?? ""));
+    await spaceDb.client`
+      update public.document_media
+      set deleted_at = now(), retirement_reason = 'expired_unattached'
+      where id = ${freshCidId ?? ""}::uuid
+    `;
+
+    const stage3 = await stageEmbeddedMediaForBatch(spaceDb, {
+      spaceId: seed.spaceId,
+      assets: [
+        { placeholderUri: "almetia-cid:unswept@example", bytes: pngCid },
+      ],
+      storage: storage.client,
+    });
+    expect(stage3.kind).toBe("ok");
+    if (stage3.kind !== "ok") return;
+    const newestCidId = Array.from(
+      stage3.staged.mediaIdByContentHash.values(),
+    )[0];
+    expect(newestCidId).toBeDefined();
+    expect(newestCidId).not.toBe(freshCidId);
+
+    await withSpaceTransaction(
+      spaceDb,
+      { userId: seed.userId, role: "authenticated" },
+      (tx) =>
+        persistImportBatch(tx, seed.spaceId, batch, {
+          stagedEmbeddedMedia: stage3.staged,
+        }),
+    );
+    const [repaired] = await spaceDb.db
+      .select({
+        markdownContent: documentSnapshots.markdownContent,
+        sanitizedHtml: documentSnapshots.sanitizedHtml,
+      })
+      .from(documentSnapshots)
+      .where(eq(documentSnapshots.id, snapId));
+    expect(repaired?.markdownContent).toContain(
+      formatMediaRef(newestCidId ?? ""),
+    );
+    expect(repaired?.markdownContent).toContain(formatMediaRef(liveExtId));
+    expect(repaired?.markdownContent).not.toContain(
+      formatMediaRef(freshCidId ?? ""),
+    );
+    expect(repaired?.sanitizedHtml).toContain(
+      `data-almetia-media="${newestCidId ?? ""}"`,
+    );
+    expect(repaired?.sanitizedHtml).toContain(
+      `data-almetia-media="${liveExtId}"`,
+    );
+    expect(repaired?.sanitizedHtml).not.toContain(freshCidId ?? "");
+
+    const links = await spaceDb.db
+      .select({ mediaId: documentMediaLinks.mediaId })
+      .from(documentMediaLinks)
+      .where(eq(documentMediaLinks.documentId, docId));
+    expect(links.map((l) => l.mediaId)).toContain(newestCidId);
+  });
 });

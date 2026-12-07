@@ -569,18 +569,29 @@ async function findExistingImportHighlight(
 
 const ALMETIA_MEDIA_REF_RE =
   /almetia-media:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/gi;
+const DATA_ALMETIA_MEDIA_ATTR_RE =
+  /data-almetia-media="([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"/gi;
 
-function extractMediaRefIds(markdown: string): readonly string[] {
+function extractMediaRefIds(
+  markdown: string,
+  sanitizedHtml?: string | null,
+): readonly string[] {
   const ids: string[] = [];
   for (const match of markdown.matchAll(ALMETIA_MEDIA_REF_RE)) {
     const id = match[1]?.toLowerCase();
     if (id !== undefined) ids.push(id);
   }
+  if (sanitizedHtml !== undefined && sanitizedHtml !== null) {
+    for (const match of sanitizedHtml.matchAll(ALMETIA_MEDIA_REF_RE)) {
+      const id = match[1]?.toLowerCase();
+      if (id !== undefined) ids.push(id);
+    }
+    for (const match of sanitizedHtml.matchAll(DATA_ALMETIA_MEDIA_ATTR_RE)) {
+      const id = match[1]?.toLowerCase();
+      if (id !== undefined) ids.push(id);
+    }
+  }
   return ids;
-}
-
-function normalizeMediaRefTemplate(markdown: string): string {
-  return markdown.replace(ALMETIA_MEDIA_REF_RE, "almetia-media:__MEDIA__");
 }
 
 interface StagedMediaEntry {
@@ -770,11 +781,13 @@ export async function persistImportBatch(
           doc.embeddedMedia.length > 0
         ) {
           const candidateHashByMediaId = new Map<string, string>();
+          const candidateMediaIdByHash = new Map<string, string>();
           for (const asset of doc.embeddedMedia) {
             const hash = createHash("sha256").update(asset.bytes).digest("hex");
             const mediaId = stagedBatch.mediaIdByContentHash.get(hash);
             if (mediaId !== undefined) {
               candidateHashByMediaId.set(mediaId, hash);
+              candidateMediaIdByHash.set(hash, mediaId);
             }
           }
           if (candidateHashByMediaId.size > 0) {
@@ -798,102 +811,111 @@ export async function persistImportBatch(
             const latestSnap = latestSnaps[0];
             if (latestSnap !== undefined) {
               let effectiveMarkdown = latestSnap.markdownContent;
-              const existingRefIds = extractMediaRefIds(effectiveMarkdown);
-              if (
-                existingRefIds.length > 0 &&
-                doc.htmlContent !== null &&
-                doc.htmlContent.trim().length > 0
-              ) {
+              let effectiveSanitizedHtml = latestSnap.sanitizedHtml;
+              const existingRefIds = extractMediaRefIds(
+                effectiveMarkdown,
+                effectiveSanitizedHtml,
+              );
+              if (existingRefIds.length > 0) {
                 const uniqueExistingRefIds = Array.from(
                   new Set(existingRefIds),
                 );
-                const aliveRows = await tx
-                  .select({ id: documentMedia.id })
+                const refRows = await tx
+                  .select({
+                    id: documentMedia.id,
+                    contentHash: documentMedia.contentHash,
+                    status: documentMedia.status,
+                    deletedAt: documentMedia.deletedAt,
+                    isExpired: sql<boolean>`(${documentMedia.expiresAt} is not null and ${documentMedia.expiresAt} <= now())`,
+                  })
                   .from(documentMedia)
                   .where(
                     and(
                       eq(documentMedia.spaceId, spaceId),
                       inArray(documentMedia.id, uniqueExistingRefIds),
-                      eq(documentMedia.status, "ready"),
-                      isNull(documentMedia.deletedAt),
                     ),
                   );
-                const aliveSet = new Set(
-                  aliveRows.map((row) => row.id.toLowerCase()),
-                );
-                const hasExpiredRef = uniqueExistingRefIds.some(
-                  (id) => !aliveSet.has(id),
-                );
-                if (hasExpiredRef) {
-                  const bodyFormat: CanonicalContentFormat =
-                    options?.bodyFormat ??
-                    doc.contentFormat ??
-                    (normalizedBatch.sourceKind === "newsletter"
-                      ? "text"
-                      : "html");
-                  const rebuilt = buildSnapshotContentWithStagedMedia({
-                    rawHtmlContent: doc.htmlContent,
-                    bodyFormat,
-                    sourceKind: normalizedBatch.sourceKind,
-                    hasExplicitBodyFormat: options?.bodyFormat !== undefined,
-                    normalizedUrl,
-                    embeddedMedia: doc.embeddedMedia,
-                    stagedBatch,
-                    hasSnapshotCallback: true,
-                  });
+                const replacementByOldId = new Map<string, string>();
+                for (const row of refRows) {
+                  const isDead =
+                    row.deletedAt !== null ||
+                    row.status !== "ready" ||
+                    row.isExpired;
+                  if (!isDead || row.contentHash === null) continue;
+                  const replacementId = candidateMediaIdByHash.get(
+                    row.contentHash,
+                  );
                   if (
-                    normalizeMediaRefTemplate(effectiveMarkdown) ===
-                    normalizeMediaRefTemplate(rebuilt.markdownContent)
+                    replacementId !== undefined &&
+                    replacementId.toLowerCase() !== row.id.toLowerCase()
                   ) {
-                    const rebuiltRefIds = extractMediaRefIds(
-                      rebuilt.markdownContent,
-                    );
-                    let refIndex = 0;
-                    const repairedMarkdown = effectiveMarkdown.replace(
-                      ALMETIA_MEDIA_REF_RE,
-                      (fullMatch, rawId: string) => {
-                        const existingId = rawId.toLowerCase();
-                        const replacementId = rebuiltRefIds[refIndex];
-                        refIndex += 1;
-                        if (
-                          !aliveSet.has(existingId) &&
-                          replacementId !== undefined &&
-                          candidateHashByMediaId.has(replacementId)
-                        ) {
-                          return formatMediaRef(replacementId);
-                        }
-                        return fullMatch;
-                      },
-                    );
-                    if (repairedMarkdown !== effectiveMarkdown) {
-                      const repairedSanitizedHtml =
-                        bodyFormat === "text" ||
-                        latestSnap.sanitizedHtml === null
-                          ? sanitizePlainTextSnapshot(repairedMarkdown)
-                              .sanitizedHtml
-                          : rebuilt.sanitizedHtml;
-                      const repairedHash = createHash("sha256")
-                        .update(
-                          `${repairedMarkdown}\0${repairedSanitizedHtml}`,
-                          "utf8",
-                        )
-                        .digest("hex");
-                      await tx
-                        .update(documentSnapshots)
-                        .set({
-                          markdownContent: repairedMarkdown,
-                          sanitizedHtml: repairedSanitizedHtml,
-                          contentHash: repairedHash,
-                        })
-                        .where(
-                          and(
-                            eq(documentSnapshots.spaceId, spaceId),
-                            eq(documentSnapshots.id, latestSnap.id),
-                            isNull(documentSnapshots.deletedAt),
-                          ),
-                        );
-                      effectiveMarkdown = repairedMarkdown;
-                    }
+                    replacementByOldId.set(row.id.toLowerCase(), replacementId);
+                  }
+                }
+                if (replacementByOldId.size > 0) {
+                  const repairedMarkdown = effectiveMarkdown.replace(
+                    ALMETIA_MEDIA_REF_RE,
+                    (fullMatch, rawId: string) => {
+                      const replacement = replacementByOldId.get(
+                        rawId.toLowerCase(),
+                      );
+                      return replacement !== undefined
+                        ? formatMediaRef(replacement)
+                        : fullMatch;
+                    },
+                  );
+                  const repairedSanitizedHtml =
+                    effectiveSanitizedHtml !== null
+                      ? effectiveSanitizedHtml
+                          .replace(
+                            ALMETIA_MEDIA_REF_RE,
+                            (fullMatch, rawId: string) => {
+                              const replacement = replacementByOldId.get(
+                                rawId.toLowerCase(),
+                              );
+                              return replacement !== undefined
+                                ? formatMediaRef(replacement)
+                                : fullMatch;
+                            },
+                          )
+                          .replace(
+                            DATA_ALMETIA_MEDIA_ATTR_RE,
+                            (fullMatch, rawId: string) => {
+                              const replacement = replacementByOldId.get(
+                                rawId.toLowerCase(),
+                              );
+                              return replacement !== undefined
+                                ? `data-almetia-media="${replacement}"`
+                                : fullMatch;
+                            },
+                          )
+                      : null;
+                  if (
+                    repairedMarkdown !== effectiveMarkdown ||
+                    repairedSanitizedHtml !== effectiveSanitizedHtml
+                  ) {
+                    const repairedHash = createHash("sha256")
+                      .update(
+                        `${repairedMarkdown}\0${repairedSanitizedHtml ?? ""}`,
+                        "utf8",
+                      )
+                      .digest("hex");
+                    await tx
+                      .update(documentSnapshots)
+                      .set({
+                        markdownContent: repairedMarkdown,
+                        sanitizedHtml: repairedSanitizedHtml,
+                        contentHash: repairedHash,
+                      })
+                      .where(
+                        and(
+                          eq(documentSnapshots.spaceId, spaceId),
+                          eq(documentSnapshots.id, latestSnap.id),
+                          isNull(documentSnapshots.deletedAt),
+                        ),
+                      );
+                    effectiveMarkdown = repairedMarkdown;
+                    effectiveSanitizedHtml = repairedSanitizedHtml;
                   }
                 }
               }
@@ -903,7 +925,15 @@ export async function persistImportBatch(
                 mediaId,
                 contentHash,
               ] of candidateHashByMediaId.entries()) {
-                if (effectiveMarkdown.includes(formatMediaRef(mediaId))) {
+                const refToken = formatMediaRef(mediaId);
+                if (
+                  effectiveMarkdown.includes(refToken) ||
+                  (effectiveSanitizedHtml !== null &&
+                    (effectiveSanitizedHtml.includes(refToken) ||
+                      effectiveSanitizedHtml.includes(
+                        `data-almetia-media="${mediaId}"`,
+                      )))
+                ) {
                   referencedEntries.push({ mediaId, contentHash });
                 }
               }
