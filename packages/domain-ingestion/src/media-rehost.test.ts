@@ -2329,4 +2329,118 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
       .where(eq(documents.id, stalledSeed.documentId));
     expect(parseMediaRehostState(stalledDoc?.metadata)?.retryCount).toBe(1);
   });
+
+  test("repairs expired staged media refs only in image destinations and attributes without altering inline code spans or Reader text", async () => {
+    const pngCid = makeRealPng(12, 12, 0xb1);
+    const storage = createInMemoryStorage();
+    const seed = await seedSpaceDocSnap({
+      markdown: "Seed",
+      sanitizedHtml: null,
+    });
+
+    const stage1 = await stageEmbeddedMediaForBatch(spaceDb, {
+      spaceId: seed.spaceId,
+      assets: [
+        { placeholderUri: "almetia-cid:code-span@example", bytes: pngCid },
+      ],
+      storage: storage.client,
+    });
+    expect(stage1.kind).toBe("ok");
+    if (stage1.kind !== "ok") return;
+    const oldId = Array.from(stage1.staged.mediaIdByContentHash.values())[0];
+    if (oldId === undefined) throw new Error("Expected staged media id");
+
+    const batch = {
+      sourceKind: "newsletter" as const,
+      sourceName: "Code Span Mail",
+      documents: [
+        {
+          kind: "newsletter" as const,
+          title: "Code Span Parity",
+          author: null,
+          canonicalUrl: null,
+          asin: null,
+          externalId: "code-span-parity-1",
+          readingStatus: "inbox" as const,
+          brainStatus: "none" as const,
+          contentFormat: "text" as const,
+          htmlContent: "See ![CID](almetia-cid:code-span@example)",
+          embeddedMedia: [
+            { placeholderUri: "almetia-cid:code-span@example", bytes: pngCid },
+          ],
+          tags: [],
+          highlights: [],
+        },
+      ],
+    };
+
+    const targets: PersistedSnapshotMediaTarget[] = [];
+    await withSpaceTransaction(
+      spaceDb,
+      { userId: seed.userId, role: "authenticated" },
+      (tx) =>
+        persistImportBatch(tx, seed.spaceId, batch, {
+          stagedEmbeddedMedia: stage1.staged,
+          onSnapshotCreated: (target) => targets.push(target),
+        }),
+    );
+    const snapId = targets[0]?.snapshotId ?? "";
+    const oldRef = formatMediaRef(oldId);
+    const markdownWithCodeSpan = `See ![CID](${oldRef}) and literal \`${oldRef}\` in code.`;
+    const beforeReaderText =
+      projectMarkdownToReaderText(markdownWithCodeSpan).plainText;
+    await spaceDb.db
+      .update(documentSnapshots)
+      .set({
+        markdownContent: markdownWithCodeSpan,
+        sanitizedHtml: `<p>See <img data-almetia-media="${oldId}" /> and <code>${oldRef}</code></p>`,
+      })
+      .where(eq(documentSnapshots.id, snapId));
+    await spaceDb.db
+      .delete(documentMediaLinks)
+      .where(eq(documentMediaLinks.mediaId, oldId));
+    await spaceDb.client`
+      update public.document_media
+      set deleted_at = now(), retirement_reason = 'expired_unattached'
+      where id = ${oldId}::uuid
+    `;
+
+    const stage2 = await stageEmbeddedMediaForBatch(spaceDb, {
+      spaceId: seed.spaceId,
+      assets: [
+        { placeholderUri: "almetia-cid:code-span@example", bytes: pngCid },
+      ],
+      storage: storage.client,
+    });
+    expect(stage2.kind).toBe("ok");
+    if (stage2.kind !== "ok") return;
+    const newId = Array.from(stage2.staged.mediaIdByContentHash.values())[0];
+    if (newId === undefined) throw new Error("Expected fresh media id");
+
+    await withSpaceTransaction(
+      spaceDb,
+      { userId: seed.userId, role: "authenticated" },
+      (tx) =>
+        persistImportBatch(tx, seed.spaceId, batch, {
+          stagedEmbeddedMedia: stage2.staged,
+        }),
+    );
+
+    const [repaired] = await spaceDb.db
+      .select({
+        markdownContent: documentSnapshots.markdownContent,
+        sanitizedHtml: documentSnapshots.sanitizedHtml,
+      })
+      .from(documentSnapshots)
+      .where(eq(documentSnapshots.id, snapId));
+    expect(repaired?.markdownContent).toBe(
+      `See ![CID](${formatMediaRef(newId)}) and literal \`${oldRef}\` in code.`,
+    );
+    expect(
+      projectMarkdownToReaderText(repaired?.markdownContent ?? "").plainText,
+    ).toBe(beforeReaderText);
+    expect(repaired?.sanitizedHtml).toBe(
+      `<p>See <img data-almetia-media="${newId}" /> and <code>${oldRef}</code></p>`,
+    );
+  });
 });
