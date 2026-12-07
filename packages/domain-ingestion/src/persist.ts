@@ -13,6 +13,7 @@ import {
 import {
   type AlmetiaDb,
   chunks,
+  documentMedia,
   documentSnapshots,
   documents,
   highlights,
@@ -24,6 +25,7 @@ import {
   asc,
   desc,
   eq,
+  inArray,
   isNotNull,
   isNull,
   ne,
@@ -564,6 +566,117 @@ async function findExistingImportHighlight(
   return byLiveHash[0];
 }
 
+const ALMETIA_MEDIA_REF_RE =
+  /almetia-media:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/gi;
+
+function extractMediaRefIds(markdown: string): readonly string[] {
+  const ids: string[] = [];
+  for (const match of markdown.matchAll(ALMETIA_MEDIA_REF_RE)) {
+    const id = match[1]?.toLowerCase();
+    if (id !== undefined) ids.push(id);
+  }
+  return ids;
+}
+
+function normalizeMediaRefTemplate(markdown: string): string {
+  return markdown.replace(ALMETIA_MEDIA_REF_RE, "almetia-media:__MEDIA__");
+}
+
+function buildSnapshotContentWithStagedMedia(input: {
+  readonly rawHtmlContent: string;
+  readonly bodyFormat: CanonicalContentFormat;
+  readonly sourceKind: CanonicalImportBatch["sourceKind"];
+  readonly hasExplicitBodyFormat: boolean;
+  readonly normalizedUrl: string | null;
+  readonly embeddedMedia: readonly CanonicalEmbeddedMedia[];
+  readonly stagedBatch: StagedEmbeddedMediaBatch | undefined;
+  readonly hasSnapshotCallback: boolean;
+}): {
+  readonly sanitizedHtml: string;
+  readonly markdownContent: string;
+  readonly stagedMediaIds: readonly string[] | undefined;
+  readonly remainingEmbeddedMedia: readonly CanonicalEmbeddedMedia[];
+} {
+  const allowEmbeddedPlaceholders =
+    input.embeddedMedia.length > 0 &&
+    (input.stagedBatch !== undefined || input.hasSnapshotCallback);
+  let snapshotContent: {
+    readonly sanitizedHtml: string;
+    readonly markdownContent: string;
+  };
+  if (input.bodyFormat === "text") {
+    snapshotContent = sanitizePlainTextSnapshot(input.rawHtmlContent, {
+      allowEmbeddedPlaceholders,
+    });
+  } else if (
+    input.sourceKind === "readwise_import" &&
+    !input.hasExplicitBodyFormat
+  ) {
+    const converted = htmlToCleanMarkdown(
+      input.rawHtmlContent,
+      input.normalizedUrl ?? undefined,
+    );
+    snapshotContent = {
+      sanitizedHtml: sanitize(input.rawHtmlContent),
+      markdownContent: sanitizeMarkdown(
+        converted.length > 0 ? converted : input.rawHtmlContent,
+        { allowEmbeddedPlaceholders },
+      ),
+    };
+  } else {
+    snapshotContent = {
+      sanitizedHtml: sanitize(input.rawHtmlContent),
+      markdownContent: sanitizeMarkdown(input.rawHtmlContent, {
+        allowEmbeddedPlaceholders,
+      }),
+    };
+  }
+
+  let { sanitizedHtml, markdownContent } = snapshotContent;
+  let stagedMediaIds: readonly string[] | undefined;
+  let remainingEmbeddedMedia: readonly CanonicalEmbeddedMedia[] =
+    input.embeddedMedia;
+
+  if (input.stagedBatch !== undefined && input.embeddedMedia.length > 0) {
+    const docRewrites = new Map<string, string>();
+    const candidateIds = new Set<string>();
+    for (const asset of input.embeddedMedia) {
+      const hash = createHash("sha256").update(asset.bytes).digest("hex");
+      const mediaId = input.stagedBatch.mediaIdByContentHash.get(hash);
+      if (mediaId !== undefined) {
+        docRewrites.set(asset.placeholderUri, formatMediaRef(mediaId));
+        candidateIds.add(mediaId);
+      }
+    }
+    const rewrittenMd =
+      docRewrites.size > 0
+        ? rewriteMarkdownImageUrls(markdownContent, docRewrites, {
+            includeSchemes: EMBEDDED_MEDIA_PLACEHOLDER_SCHEMES,
+          })
+        : markdownContent;
+    markdownContent = stripUnresolvedEmbeddedImagePlaceholders(rewrittenMd);
+    stagedMediaIds = Array.from(candidateIds).filter((mediaId) =>
+      markdownContent.includes(formatMediaRef(mediaId)),
+    );
+    remainingEmbeddedMedia = [];
+    const htmlHasPlaceholder =
+      input.bodyFormat === "text" ||
+      EMBEDDED_MEDIA_PLACEHOLDER_SCHEMES.some((scheme) =>
+        sanitizedHtml.toLowerCase().includes(scheme),
+      );
+    if (htmlHasPlaceholder) {
+      sanitizedHtml = sanitizePlainTextSnapshot(markdownContent).sanitizedHtml;
+    }
+  }
+
+  return {
+    sanitizedHtml,
+    markdownContent,
+    stagedMediaIds,
+    remainingEmbeddedMedia,
+  };
+}
+
 async function defaultEmbedTexts(
   texts: readonly string[],
 ): Promise<readonly (readonly number[])[]> {
@@ -644,6 +757,7 @@ export async function persistImportBatch(
               .select({
                 id: documentSnapshots.id,
                 markdownContent: documentSnapshots.markdownContent,
+                sanitizedHtml: documentSnapshots.sanitizedHtml,
               })
               .from(documentSnapshots)
               .where(
@@ -654,12 +768,114 @@ export async function persistImportBatch(
                 ),
               )
               .orderBy(desc(documentSnapshots.capturedAt))
-              .limit(1);
+              .limit(1)
+              .for("update");
             const latestSnap = latestSnaps[0];
             if (latestSnap !== undefined) {
+              let effectiveMarkdown = latestSnap.markdownContent;
+              const existingRefIds = extractMediaRefIds(effectiveMarkdown);
+              if (
+                existingRefIds.length > 0 &&
+                doc.htmlContent !== null &&
+                doc.htmlContent.trim().length > 0
+              ) {
+                const uniqueExistingRefIds = Array.from(
+                  new Set(existingRefIds),
+                );
+                const aliveRows = await tx
+                  .select({ id: documentMedia.id })
+                  .from(documentMedia)
+                  .where(
+                    and(
+                      eq(documentMedia.spaceId, spaceId),
+                      inArray(documentMedia.id, uniqueExistingRefIds),
+                      eq(documentMedia.status, "ready"),
+                      isNull(documentMedia.deletedAt),
+                    ),
+                  );
+                const aliveSet = new Set(
+                  aliveRows.map((row) => row.id.toLowerCase()),
+                );
+                const hasExpiredRef = uniqueExistingRefIds.some(
+                  (id) => !aliveSet.has(id),
+                );
+                if (hasExpiredRef) {
+                  const bodyFormat: CanonicalContentFormat =
+                    options?.bodyFormat ??
+                    doc.contentFormat ??
+                    (normalizedBatch.sourceKind === "newsletter"
+                      ? "text"
+                      : "html");
+                  const rebuilt = buildSnapshotContentWithStagedMedia({
+                    rawHtmlContent: doc.htmlContent,
+                    bodyFormat,
+                    sourceKind: normalizedBatch.sourceKind,
+                    hasExplicitBodyFormat: options?.bodyFormat !== undefined,
+                    normalizedUrl,
+                    embeddedMedia: doc.embeddedMedia,
+                    stagedBatch,
+                    hasSnapshotCallback: true,
+                  });
+                  if (
+                    normalizeMediaRefTemplate(effectiveMarkdown) ===
+                    normalizeMediaRefTemplate(rebuilt.markdownContent)
+                  ) {
+                    const rebuiltRefIds = extractMediaRefIds(
+                      rebuilt.markdownContent,
+                    );
+                    let refIndex = 0;
+                    const repairedMarkdown = effectiveMarkdown.replace(
+                      ALMETIA_MEDIA_REF_RE,
+                      (fullMatch, rawId: string) => {
+                        const existingId = rawId.toLowerCase();
+                        const replacementId = rebuiltRefIds[refIndex];
+                        refIndex += 1;
+                        if (
+                          !aliveSet.has(existingId) &&
+                          replacementId !== undefined &&
+                          candidateMediaIds.has(replacementId)
+                        ) {
+                          return formatMediaRef(replacementId);
+                        }
+                        return fullMatch;
+                      },
+                    );
+                    if (repairedMarkdown !== effectiveMarkdown) {
+                      const repairedSanitizedHtml =
+                        bodyFormat === "text" ||
+                        latestSnap.sanitizedHtml === null
+                          ? sanitizePlainTextSnapshot(repairedMarkdown)
+                              .sanitizedHtml
+                          : rebuilt.sanitizedHtml;
+                      const repairedHash = createHash("sha256")
+                        .update(
+                          `${repairedMarkdown}\0${repairedSanitizedHtml}`,
+                          "utf8",
+                        )
+                        .digest("hex");
+                      await tx
+                        .update(documentSnapshots)
+                        .set({
+                          markdownContent: repairedMarkdown,
+                          sanitizedHtml: repairedSanitizedHtml,
+                          contentHash: repairedHash,
+                        })
+                        .where(
+                          and(
+                            eq(documentSnapshots.spaceId, spaceId),
+                            eq(documentSnapshots.id, latestSnap.id),
+                            isNull(documentSnapshots.deletedAt),
+                          ),
+                        );
+                      effectiveMarkdown = repairedMarkdown;
+                    }
+                  }
+                }
+              }
+
               const referencedMediaIds = Array.from(candidateMediaIds).filter(
                 (mediaId) =>
-                  latestSnap.markdownContent.includes(formatMediaRef(mediaId)),
+                  effectiveMarkdown.includes(formatMediaRef(mediaId)),
               );
               if (referencedMediaIds.length > 0) {
                 options.onSnapshotCreated({
@@ -727,88 +943,25 @@ export async function persistImportBatch(
         documentsCreated += 1;
 
         if (doc.htmlContent !== null && doc.htmlContent.trim().length > 0) {
-          const embeddedMedia = doc.embeddedMedia ?? [];
-          const stagedBatch = options?.stagedEmbeddedMedia;
-          const allowEmbeddedPlaceholders =
-            embeddedMedia.length > 0 &&
-            (stagedBatch !== undefined ||
-              options?.onSnapshotCreated !== undefined);
           const bodyFormat: CanonicalContentFormat =
             options?.bodyFormat ??
             doc.contentFormat ??
             (normalizedBatch.sourceKind === "newsletter" ? "text" : "html");
-          let snapshotContent: {
-            readonly sanitizedHtml: string;
-            readonly markdownContent: string;
-          };
-          if (bodyFormat === "text") {
-            snapshotContent = sanitizePlainTextSnapshot(doc.htmlContent, {
-              allowEmbeddedPlaceholders,
-            });
-          } else if (
-            normalizedBatch.sourceKind === "readwise_import" &&
-            options?.bodyFormat === undefined
-          ) {
-            const converted = htmlToCleanMarkdown(
-              doc.htmlContent,
-              normalizedUrl ?? undefined,
-            );
-            snapshotContent = {
-              sanitizedHtml: sanitize(doc.htmlContent),
-              markdownContent: sanitizeMarkdown(
-                converted.length > 0 ? converted : doc.htmlContent,
-                { allowEmbeddedPlaceholders },
-              ),
-            };
-          } else {
-            snapshotContent = {
-              sanitizedHtml: sanitize(doc.htmlContent),
-              markdownContent: sanitizeMarkdown(doc.htmlContent, {
-                allowEmbeddedPlaceholders,
-              }),
-            };
-          }
-
-          let { sanitizedHtml, markdownContent } = snapshotContent;
-          let stagedMediaIds: readonly string[] | undefined;
-          let remainingEmbeddedMedia: readonly CanonicalEmbeddedMedia[] =
-            embeddedMedia;
-
-          if (stagedBatch !== undefined && embeddedMedia.length > 0) {
-            const docRewrites = new Map<string, string>();
-            const candidateIds = new Set<string>();
-            for (const asset of embeddedMedia) {
-              const hash = createHash("sha256")
-                .update(asset.bytes)
-                .digest("hex");
-              const mediaId = stagedBatch.mediaIdByContentHash.get(hash);
-              if (mediaId !== undefined) {
-                docRewrites.set(asset.placeholderUri, formatMediaRef(mediaId));
-                candidateIds.add(mediaId);
-              }
-            }
-            const rewrittenMd =
-              docRewrites.size > 0
-                ? rewriteMarkdownImageUrls(markdownContent, docRewrites, {
-                    includeSchemes: EMBEDDED_MEDIA_PLACEHOLDER_SCHEMES,
-                  })
-                : markdownContent;
-            markdownContent =
-              stripUnresolvedEmbeddedImagePlaceholders(rewrittenMd);
-            stagedMediaIds = Array.from(candidateIds).filter((mediaId) =>
-              markdownContent.includes(formatMediaRef(mediaId)),
-            );
-            remainingEmbeddedMedia = [];
-            const htmlHasPlaceholder =
-              bodyFormat === "text" ||
-              EMBEDDED_MEDIA_PLACEHOLDER_SCHEMES.some((scheme) =>
-                sanitizedHtml.toLowerCase().includes(scheme),
-              );
-            if (htmlHasPlaceholder) {
-              sanitizedHtml =
-                sanitizePlainTextSnapshot(markdownContent).sanitizedHtml;
-            }
-          }
+          const {
+            sanitizedHtml,
+            markdownContent,
+            stagedMediaIds,
+            remainingEmbeddedMedia,
+          } = buildSnapshotContentWithStagedMedia({
+            rawHtmlContent: doc.htmlContent,
+            bodyFormat,
+            sourceKind: normalizedBatch.sourceKind,
+            hasExplicitBodyFormat: options?.bodyFormat !== undefined,
+            normalizedUrl,
+            embeddedMedia: doc.embeddedMedia ?? [],
+            stagedBatch: options?.stagedEmbeddedMedia,
+            hasSnapshotCallback: options?.onSnapshotCreated !== undefined,
+          });
 
           const snapshotHash = createHash("sha256")
             .update(`${markdownContent}\0${sanitizedHtml}`, "utf8")

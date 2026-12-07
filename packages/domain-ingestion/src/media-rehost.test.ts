@@ -1446,4 +1446,178 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
       expect(run2.rehostedCount).toBe(1);
     }
   });
+
+  test("repairs expired unattached staged media refs on retry after 24h expiry without altering unrelated matched Snapshots", async () => {
+    const pngA = makeRealPng(12, 12, 0x61);
+    const pngOther = makeRealPng(12, 12, 0x62);
+    const storage = createInMemoryStorage();
+    const seed = await seedSpaceDocSnap({
+      markdown: "Seed",
+      sanitizedHtml: null,
+    });
+
+    const stage1 = await stageEmbeddedMediaForBatch(spaceDb, {
+      spaceId: seed.spaceId,
+      assets: [
+        {
+          placeholderUri: "almetia-cid:expired@example",
+          bytes: pngA,
+        },
+      ],
+      storage: storage.client,
+    });
+    expect(stage1.kind).toBe("ok");
+    if (stage1.kind !== "ok") return;
+
+    const batch = {
+      sourceKind: "newsletter" as const,
+      sourceName: "Retry Mail",
+      documents: [
+        {
+          kind: "newsletter" as const,
+          title: "Delayed Retry Issue",
+          author: null,
+          canonicalUrl: null,
+          asin: null,
+          externalId: "delayed-retry-cid-1",
+          readingStatus: "inbox" as const,
+          brainStatus: "none" as const,
+          contentFormat: "text" as const,
+          htmlContent:
+            "Header paragraph.\n\n![Chart](almetia-cid:expired@example)\n\nFooter paragraph.",
+          embeddedMedia: [
+            {
+              placeholderUri: "almetia-cid:expired@example",
+              bytes: pngA,
+            },
+          ],
+          tags: [],
+          highlights: [],
+        },
+      ],
+    };
+
+    const targets1: PersistedSnapshotMediaTarget[] = [];
+    await withSpaceTransaction(
+      spaceDb,
+      { userId: seed.userId, role: "authenticated" },
+      (tx) =>
+        persistImportBatch(tx, seed.spaceId, batch, {
+          stagedEmbeddedMedia: stage1.staged,
+          onSnapshotCreated: (t) => targets1.push(t),
+        }),
+    );
+    expect(targets1).toHaveLength(1);
+    const oldMediaId = targets1[0]?.stagedMediaIds?.[0];
+    const snapId = targets1[0]?.snapshotId ?? "";
+    expect(oldMediaId).toBeDefined();
+
+    await spaceDb.client`
+      select private.expire_stale_document_media(100, now() + interval '25 hours')
+    `;
+
+    const stage2 = await stageEmbeddedMediaForBatch(spaceDb, {
+      spaceId: seed.spaceId,
+      assets: [
+        {
+          placeholderUri: "almetia-cid:expired@example",
+          bytes: pngA,
+        },
+      ],
+      storage: storage.client,
+    });
+    expect(stage2.kind).toBe("ok");
+    if (stage2.kind !== "ok") return;
+    const newMediaId = Array.from(
+      stage2.staged.mediaIdByContentHash.values(),
+    )[0];
+    expect(newMediaId).toBeDefined();
+    expect(newMediaId).not.toBe(oldMediaId);
+
+    const targets2: PersistedSnapshotMediaTarget[] = [];
+    await withSpaceTransaction(
+      spaceDb,
+      { userId: seed.userId, role: "authenticated" },
+      (tx) =>
+        persistImportBatch(tx, seed.spaceId, batch, {
+          stagedEmbeddedMedia: stage2.staged,
+          onSnapshotCreated: (t) => targets2.push(t),
+        }),
+    );
+    expect(targets2).toHaveLength(1);
+    expect(targets2[0]?.stagedMediaIds).toEqual([newMediaId ?? ""]);
+
+    const [repairedSnap] = await spaceDb.db
+      .select({
+        markdownContent: documentSnapshots.markdownContent,
+        sanitizedHtml: documentSnapshots.sanitizedHtml,
+      })
+      .from(documentSnapshots)
+      .where(eq(documentSnapshots.id, snapId));
+    expect(repairedSnap?.markdownContent).toContain(
+      formatMediaRef(newMediaId ?? ""),
+    );
+    expect(repairedSnap?.markdownContent).not.toContain(
+      formatMediaRef(oldMediaId ?? ""),
+    );
+    expect(repairedSnap?.sanitizedHtml ?? "").toContain(
+      formatMediaRef(newMediaId ?? ""),
+    );
+
+    const linked = await linkStagedEmbeddedMedia(spaceDb, {
+      spaceId: seed.spaceId,
+      links: targets2.map((t) => ({
+        documentId: t.documentId,
+        snapshotId: t.snapshotId,
+        mediaIds: t.stagedMediaIds ?? [],
+      })),
+    });
+    expect(linked).toEqual({ kind: "ok", linkedCount: 1 });
+
+    const stageOther = await stageEmbeddedMediaForBatch(spaceDb, {
+      spaceId: seed.spaceId,
+      assets: [
+        {
+          placeholderUri: "almetia-cid:other@example",
+          bytes: pngOther,
+        },
+      ],
+      storage: storage.client,
+    });
+    expect(stageOther.kind).toBe("ok");
+    if (stageOther.kind !== "ok") return;
+    const otherTargets: PersistedSnapshotMediaTarget[] = [];
+    const baseDoc = batch.documents[0];
+    if (baseDoc === undefined) return;
+    await withSpaceTransaction(
+      spaceDb,
+      { userId: seed.userId, role: "authenticated" },
+      (tx) =>
+        persistImportBatch(
+          tx,
+          seed.spaceId,
+          {
+            ...batch,
+            documents: [
+              {
+                ...baseDoc,
+                htmlContent:
+                  "Completely different body ![Other](almetia-cid:other@example)",
+                embeddedMedia: [
+                  {
+                    placeholderUri: "almetia-cid:other@example",
+                    bytes: pngOther,
+                  },
+                ],
+              },
+            ],
+          },
+          {
+            stagedEmbeddedMedia: stageOther.staged,
+            onSnapshotCreated: (t) => otherTargets.push(t),
+          },
+        ),
+    );
+    expect(otherTargets).toHaveLength(0);
+  });
 });
