@@ -166,7 +166,7 @@ smokeTest.describe("Almetia UI axe smoke: Milestone M1 experience", () => {
               values (
                 ${docSpace.space_id},
                 ${unreadDoc.document.id},
-                ${"# Systems Overview\n\nFeedback loops govern how resilient systems correct drift over time."},
+                ${"## Systems Overview\n\n#### Deep Leverage\n\nFeedback loops govern how resilient systems correct drift over time."},
                 '<p>Systems Overview</p>',
                 'defuddle',
                 ${`m1-snap-${unique}`},
@@ -229,7 +229,7 @@ smokeTest.describe("Almetia UI axe smoke: Milestone M1 experience", () => {
           throw new Error("Expected seeded standalone highlights");
         }
 
-        for (const highlightId of seededStandaloneIds.slice(0, 7)) {
+        for (const highlightId of seededStandaloneIds.slice(0, 10)) {
           const enrolRes = await fetch(
             `${API_BASE_URL}/v1/learning/enrolment`,
             {
@@ -244,18 +244,21 @@ smokeTest.describe("Almetia UI axe smoke: Milestone M1 experience", () => {
           expect(enrolRes.ok).toBe(true);
         }
 
-        const cardRes = await fetch(`${API_BASE_URL}/v1/recall/cards`, {
-          method: "POST",
-          headers: apiHeaders,
-          body: JSON.stringify({
-            subject: { kind: "highlight", highlightId: oldestStandaloneId },
-            mode: "cloze",
-            front:
-              "{{c1::Feedback loops}} govern how resilient systems correct drift over time.",
-            back: "Feedback loops",
-          }),
-        });
-        expect(cardRes.ok).toBe(true);
+        for (const [cardIndex, highlightId] of seededStandaloneIds
+          .slice(0, 4)
+          .entries()) {
+          const cardRes = await fetch(`${API_BASE_URL}/v1/recall/cards`, {
+            method: "POST",
+            headers: apiHeaders,
+            body: JSON.stringify({
+              subject: { kind: "highlight", highlightId },
+              mode: "cloze",
+              front: `{{c1::Feedback loop ${String(cardIndex + 1)}}} governs how resilient systems correct drift over time.`,
+              back: `Feedback loop ${String(cardIndex + 1)}`,
+            }),
+          });
+          expect(cardRes.ok).toBe(true);
+        }
 
         const noteRes = await fetch(`${API_BASE_URL}/v1/notes/create`, {
           method: "POST",
@@ -358,7 +361,7 @@ smokeTest.describe("Almetia UI axe smoke: Milestone M1 experience", () => {
               .textContent()
           )?.trim() ?? "";
         const todayRecallCount = Number.parseInt(recallBadgeText, 10);
-        expect(todayRecallCount).toBeGreaterThanOrEqual(1);
+        expect(todayRecallCount).toBe(4);
         await assertValidHeadingOrder(page, "/");
 
         await page.getByRole("link", { name: "Open Review" }).click();
@@ -385,16 +388,25 @@ smokeTest.describe("Almetia UI axe smoke: Milestone M1 experience", () => {
         await expect(shortcutsDialog).toBeHidden();
 
         await page.getByRole("tab", { name: /^Recall\s+/i }).click();
-        await expect(
-          page.getByRole("button", { name: /Reveal Answer/i }),
-        ).toBeVisible();
-        await page.locator("h1").click();
-        await page.keyboard.press("Space");
-        await expect(page.getByRole("button", { name: /Good/i })).toBeVisible();
-        await page.keyboard.press("3");
-        await expect(
-          page.getByRole("tab", { name: /^Recall\s+0$/ }),
-        ).toBeVisible();
+        for (const [stepIndex, ratingKey] of (
+          ["1", "2", "3", "4"] as const
+        ).entries()) {
+          const remainingAfter = todayRecallCount - stepIndex - 1;
+          await expect(
+            page.getByRole("button", { name: /Reveal Answer/i }),
+          ).toBeVisible();
+          await page.locator("h1").click();
+          await page.keyboard.press("Space");
+          await expect(
+            page.getByRole("button", { name: /Good/i }),
+          ).toBeVisible();
+          await page.keyboard.press(ratingKey);
+          await expect(
+            page.getByRole("tab", {
+              name: new RegExp(`^Recall\\s+${String(remainingAfter)}$`),
+            }),
+          ).toBeVisible();
+        }
 
         const rediscoverTab = page.getByRole("tab", {
           name: /^Rediscover\s+/i,
@@ -607,6 +619,17 @@ smokeTest.describe("Almetia UI axe smoke: Milestone M1 experience", () => {
         expect(tabOverflow.scrollWidth).toBeLessThanOrEqual(
           tabOverflow.clientWidth + 2,
         );
+        await page.setViewportSize({ width: 375, height: 812 });
+        const mobileTabOverflow = await importTabList.evaluate((el) => ({
+          scrollWidth: el.scrollWidth,
+          clientWidth: el.clientWidth,
+          docOverflow: document.documentElement.scrollWidth - window.innerWidth,
+        }));
+        expect(mobileTabOverflow.scrollWidth).toBeLessThanOrEqual(
+          mobileTabOverflow.clientWidth + 2,
+        );
+        expect(mobileTabOverflow.docOverflow).toBeLessThanOrEqual(2);
+        await page.setViewportSize({ width: 1440, height: 900 });
         expect((await page.locator("main").textContent()) ?? "").not.toContain(
           "capture_uploads",
         );
@@ -650,6 +673,13 @@ smokeTest.describe("Almetia UI axe smoke: Milestone M1 experience", () => {
         await page.goto(`/documents/${unreadDoc.document.id}`, {
           waitUntil: "networkidle",
         });
+        await expect(page).toHaveTitle("Reader · Almetia");
+        await expect(
+          page.getByRole("heading", { level: 2, name: "Systems Overview" }),
+        ).toBeVisible();
+        await expect(
+          page.getByRole("heading", { level: 3, name: "Deep Leverage" }),
+        ).toBeVisible();
         await expect(
           page.getByRole("heading", { level: 2, name: "Reader AI" }),
         ).toBeVisible();

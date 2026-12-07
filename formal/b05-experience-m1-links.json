@@ -35,7 +35,8 @@
       "controls": [
         "b05-project-links",
         "b05-copy-headings",
-        "b05-route-layouts"
+        "b05-route-layouts",
+        "b05-reader-headings"
       ]
     },
     {

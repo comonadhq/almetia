@@ -32,6 +32,14 @@
       "obligation": "B05-E2E-1"
     },
     {
+      "path": "packages/domain-ai/src/service.ts",
+      "obligation": "B05-COPY-1"
+    },
+    {
+      "path": "packages/domain-ai/src/service.test.ts",
+      "obligation": "B05-COPY-1"
+    },
+    {
       "path": "packages/schemas/src/cursor.ts",
       "obligation": "B05-HIGHLIGHTS-1"
     },
@@ -122,6 +130,10 @@
     {
       "path": "apps/app/src/test/portal-polish.test.tsx",
       "obligation": "B05-LAYOUT-1"
+    },
+    {
+      "path": "apps/app/src/test/today-navigation.test.tsx",
+      "obligation": "B05-COPY-1"
     },
     {
       "path": "apps/app/src/test/portal-m2.test.tsx",
