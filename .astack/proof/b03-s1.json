@@ -1,0 +1,302 @@
+{
+  "version": 1,
+  "change": "b03-s1",
+  "base": "d33164343d4ba53b1c992d13157793f854a6578a",
+  "scope": [
+    {
+      "path": ".astack/proof/*",
+      "obligation": "B03-ROUTE-1"
+    },
+    {
+      "path": "docs/plans/almetia-experience/*",
+      "obligation": "B03-ROUTE-1"
+    },
+    {
+      "path": "formal/B03ReviewReader.tla",
+      "obligation": "B03-HOTKEYS-1"
+    },
+    {
+      "path": "formal/B03ReviewReader.cfg",
+      "obligation": "B03-HOTKEYS-1"
+    },
+    {
+      "path": "formal/b03-review-reader-contract.md",
+      "obligation": "B03-ROUTE-1"
+    },
+    {
+      "path": "formal/b03-review-reader-links.json",
+      "obligation": "B03-ROUTE-1"
+    },
+    {
+      "path": "apps/app/src/components/review/review-session.ts",
+      "obligation": "B03-ROUTE-1"
+    },
+    {
+      "path": "apps/app/src/lib/offline-store.ts",
+      "obligation": "B03-REFLECT-1"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/review/page.tsx",
+      "obligation": "B03-HOTKEYS-1"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/recall/page.tsx",
+      "obligation": "B03-ROUTE-1"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/page.tsx",
+      "obligation": "B03-ROUTE-1"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/projects/[id]/page.tsx",
+      "obligation": "B03-ROUTE-1"
+    },
+    {
+      "path": "apps/app/src/components/app-shell.tsx",
+      "obligation": "B03-ROUTE-1"
+    },
+    {
+      "path": "apps/app/src/components/onboarding/onboarding-checklist.tsx",
+      "obligation": "B03-ROUTE-1"
+    },
+    {
+      "path": "apps/app/src/components/review/recall-card.tsx",
+      "obligation": "B03-HOTKEYS-1"
+    },
+    {
+      "path": "apps/app/src/components/review/rediscover-card.tsx",
+      "obligation": "B03-HOTKEYS-1"
+    },
+    {
+      "path": "apps/app/src/components/review/reflect-card.tsx",
+      "obligation": "B03-REFLECT-1"
+    },
+    {
+      "path": "apps/app/src/app/(portal)/documents/[id]/page.tsx",
+      "obligation": "B03-READER-1"
+    },
+    {
+      "path": "apps/app/src/components/reader/reader-toolbar.tsx",
+      "obligation": "B03-READER-1"
+    },
+    {
+      "path": "apps/app/src/components/reader/reader-find-bar.tsx",
+      "obligation": "B03-READER-1"
+    },
+    {
+      "path": "apps/app/src/test/app-shell.test.tsx",
+      "obligation": "B03-ROUTE-1"
+    },
+    {
+      "path": "apps/app/src/test/learning-controls.test.tsx",
+      "obligation": "B03-ROUTE-1"
+    },
+    {
+      "path": "apps/app/src/test/review-hotkeys.test.tsx",
+      "obligation": "B03-HOTKEYS-1"
+    },
+    {
+      "path": "apps/app/src/test/review-session.test.tsx",
+      "obligation": "B03-REFLECT-1"
+    },
+    {
+      "path": "apps/app/src/test/web-reader.test.tsx",
+      "obligation": "B03-READER-1"
+    },
+    {
+      "path": "tooling/ci/full-suite-inputs.json",
+      "obligation": "B03-ROUTE-1"
+    },
+    {
+      "path": "tooling/e2e/ui-smoke-interactions.spec.ts",
+      "obligation": "B03-READER-1"
+    },
+    {
+      "path": "tooling/e2e/ui-smoke-review.spec.ts",
+      "obligation": "B03-ROUTE-1"
+    },
+    {
+      "path": "tooling/e2e/ui-smoke-routes-tools.spec.ts",
+      "obligation": "B03-ROUTE-1"
+    }
+  ],
+  "domain": {
+    "context": "Almetia",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "apps/app/src/components/review/review-session.ts",
+      "symbol": "applyReviewAction"
+    },
+    "terms": [
+      "Space",
+      "Document",
+      "Highlight",
+      "Project",
+      "Learning Enrolment",
+      "Review Event",
+      "Recall Card",
+      "Evergreen Note",
+      "Triage State"
+    ],
+    "invariants": [
+      {
+        "name": "Recall keys fire at most one grade per revealed card and pause under modals while Rediscover, Reflect, and Skip stay FSRS-neutral",
+        "modelRef": "SingleGradeAndModalPause"
+      },
+      {
+        "name": "Skip Undo invalidates on reset or completion and filtered mode tabs display exact per-mode remaining counts",
+        "modelRef": "SkipUndoInvalidatedAndCountsExact"
+      },
+      {
+        "name": "Reflect save preserves source Highlight link across online submit, offline flush, and later body edits without losing text if target deletes",
+        "modelRef": "ReflectTextPreservedAcrossTargetDelete"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0004-reading-triage-and-second-brain-curation-are-separate-axes.md",
+        "decision": "D1"
+      }
+    ],
+    "controls": {
+      "matrix": "formal/b03-review-reader-links.json",
+      "criteria": [
+        "B03-ROUTE-1",
+        "B03-HOTKEYS-1",
+        "B03-REFLECT-1",
+        "B03-READER-1"
+      ]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "pure"
+    },
+    "objects": [
+      {
+        "name": "ReviewSessionState",
+        "link": {
+          "path": "apps/app/src/components/review/review-session.ts",
+          "symbol": "ReviewSessionState"
+        }
+      },
+      {
+        "name": "ReviewSessionCommand",
+        "link": {
+          "path": "apps/app/src/components/review/review-session.ts",
+          "symbol": "ReviewSessionCommand"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "applyReviewAction",
+        "from": "ReviewSessionState",
+        "to": "ReviewSessionState",
+        "link": {
+          "path": "apps/app/src/components/review/review-session.ts",
+          "symbol": "applyReviewAction"
+        },
+        "effects": []
+      }
+    ],
+    "composites": [],
+    "equality": "Structural equality of ReviewSessionState values, skipToken guards, and deterministic per-mode counts",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:b03-skip-undo-counts"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:b03-reflect-autolink"
+      }
+    ],
+    "typedWitness": "apps/app/src/components/review/review-session.ts"
+  },
+  "abstraction": {
+    "hides": "Reset-safe skip token validation, synchronous Recall single-grade locking, lazy mention request guarding, canonical Reflect source citations with deleted-target recovery, and validated Reader origin links behind pure session reducers and @almetia/ui primitives.",
+    "callersKnow": [
+      "applyReviewAction handles skip_current and undo_skip with monotonic skipToken invalidation on reset, load, or completion while countRemainingForMode reports exact per-mode counts.",
+      "submitReflectWithCitation inserts a visible canonical [Source](almetia://highlight/<uuid>?rel=supports) citation and forwards explicit links through OfflineNoteDraftSchema and flushOfflineNoteDrafts with missing-target fallback.",
+      "/recall server-redirects 307 to /review preserving query params, Review registers REVIEW_HOTKEYS via useHotkeys and ShortcutHelpDialog, and Reader exposes Skeleton, 404 vs retryable error, origin Back link, Triage State controls, Collapsible inspector, and mod+f autofocus."
+    ],
+    "deletionTest": "Removing applyReviewAction skipToken checks, lazy mention guards, durable Reflect source citations, or Reader load/404 states breaks Skip Undo safety, fires 3 eager limit=100 queries on every mount, drops Reflect links offline or on body edit, and restores blank Reader states.",
+    "alternatives": [
+      {
+        "name": "Store hidden explicit Reflect links without a visible canonical Markdown citation",
+        "rejectedBecause": "Decision D3 inserts a visible [Source](almetia://highlight/<uuid>?rel=supports) citation so subsequent body-only Note edits preserve the link through reconcileNoteLinks without changing server link reconciliation."
+      },
+      {
+        "name": "Keep Review at /recall or redirect on the client with router.replace",
+        "rejectedBecause": "Decision D1 serves Review at /review and redirects /recall on the server with HTTP 307 so query params survive /login?next= without a client redirect flash."
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "apps/app/src/components/review/review-session.ts",
+          "symbol": "applyReviewAction"
+        },
+        "modelAction": "ClickUndoSkip"
+      },
+      {
+        "concrete": {
+          "path": "apps/app/src/app/(portal)/review/page.tsx",
+          "symbol": "DailyReviewPage"
+        },
+        "modelAction": "PressRecallGradeKey"
+      },
+      {
+        "concrete": {
+          "path": "apps/app/src/components/review/reflect-card.tsx",
+          "symbol": "submitReflectWithCitation"
+        },
+        "modelAction": "QueueReflectDraft"
+      },
+      {
+        "concrete": {
+          "path": "apps/app/src/lib/offline-store.ts",
+          "symbol": "flushOfflineNoteDrafts"
+        },
+        "modelAction": "FlushReflectDraft"
+      }
+    ],
+    "omitted": [
+      "DOM keyboard event bubbling, Next.js App Router 307 wire headers, and dark/light visual layout are proved directly by mounted bun tests, next build, and headless Chromium verification rather than the discrete TLA+ model."
+    ]
+  },
+  "model": {
+    "module": "formal/B03ReviewReader.tla",
+    "config": "formal/B03ReviewReader.cfg",
+    "dependencies": [],
+    "bounds": [
+      "Finite B03 Review and Reflect state model covering single-grade Recall guard with modal pause, monotonic skipToken undo invalidation across reset or completion, and Reflect citation plus offline deleted-target recovery."
+    ],
+    "fairness": [],
+    "invariants": [
+      "TypeOK",
+      "SingleGradeAndModalPause",
+      "SkipUndoInvalidatedAndCountsExact",
+      "ReflectTextPreservedAcrossTargetDelete"
+    ],
+    "properties": []
+  },
+  "negative": {
+    "file": "formal/B03ReviewReader.tla",
+    "action": "ClickUndoSkip",
+    "original": "  /\\ IF lastSkipped /\\ toastToken = activeSkipToken /\\ ~itemCompleted",
+    "replacement": "  /\\ IF toastToken > 0",
+    "defect": "Omitting lastSkipped, skipToken, and completion guards in ClickUndoSkip allows a stale undo action after reset or completion to resurrect an invalidated entry.",
+    "expect": {
+      "kind": "invariant",
+      "name": "SkipUndoInvalidatedAndCountsExact"
+    }
+  },
+  "limits": [
+    "Finite TLA+ model verifies single-grade Recall bounds under modals, skipToken invalidation after reset or completion, and Reflect link citation plus text preservation on deleted targets.",
+    "Mounted DOM hotkey dispatch, server 307 query preservation, lazy mention request guarding, offline IndexedDB/localStorage fallback flushing, Reader 404/retryable/triage/Collapsible/mod+f behavior, and zero raw HTML controls are proved by bun test, oxlint, react-doctor, typecheck, next build, and Chromium screenshots."
+  ]
+}
