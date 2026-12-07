@@ -1702,6 +1702,7 @@ describe("Web Reader polish: skeleton, 404 vs retryable error, origin Back link,
     ).toBe("Unsaved highlight draft text");
 
     const findToggle = screen.getByRole("button", { name: "Find in Document" });
+    expect(findToggle.getAttribute("aria-label")).toBeNull();
     expect(findToggle.getAttribute("aria-keyshortcuts")).toBeTruthy();
 
     fireEvent.keyDown(document.body, { key: "f", code: "KeyF", ctrlKey: true });

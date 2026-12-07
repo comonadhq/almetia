@@ -92,13 +92,14 @@ export function ReaderToolbar({
 
       <Toolbar aria-label="Reader controls" className="bg-transparent p-0">
         <Toggle
-          aria-label="Find in Document"
           aria-keyshortcuts={findShortcut.ariaKeyshortcuts}
           pressed={findOpen}
           onPressedChange={onFindOpenChange}
         >
           <Search className="size-3.5" aria-hidden="true" />
-          <span>Find</span>
+          <span>
+            Find <span className="sr-only">in Document</span>
+          </span>
           <kbd
             aria-hidden="true"
             className="ml-1 rounded-sm border-0 bg-current/10 px-1.5 py-0.5 font-mono text-[10px]"
