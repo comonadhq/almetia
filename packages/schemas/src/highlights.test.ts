@@ -150,7 +150,7 @@ describe("Highlight origin, anchor, and hash material", () => {
     );
   });
 
-  test("ListHighlightsInputSchema validates microsecond cursors, projectId, query trimming, and limit coercion [control:b05-highlights-paging]", () => {
+  test("ListHighlightsInputSchema validates microsecond cursors, projectId, query trimming, and limit coercion [control:b05-highlights-cursor-schema]", () => {
     const cursor = encodeHighlightListCursor({
       createdAt: "2026-12-07T12:34:56.789123Z",
       id: DOC_1,
