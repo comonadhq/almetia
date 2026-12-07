@@ -1710,14 +1710,31 @@ export function createOfflineStore(options?: {
             parsedLinks = [...existingReflectLinks];
           } else {
             const editedRefs = parseNoteReferences(input.bodyMarkdown);
-            const stillCited = existingReflectLinks.filter((link) =>
-              editedRefs.some(
-                (ref) =>
-                  ref.toType === link.toType &&
-                  ref.toId === link.toId.toLowerCase(),
+            const sourceTargetKeys = new Set(
+              existingReflectLinks.map(
+                (link) => `${link.toType}:${link.toId.toLowerCase()}`,
               ),
             );
-            parsedLinks = stillCited.length > 0 ? [...stillCited] : undefined;
+            const seenRefreshed = new Set<string>();
+            const refreshedLinks: NoteLinkInput[] = [];
+            for (const ref of editedRefs) {
+              const targetKey = `${ref.toType}:${ref.toId}`;
+              if (!sourceTargetKeys.has(targetKey)) {
+                continue;
+              }
+              const edgeKey = `${targetKey}:${ref.relation}`;
+              if (seenRefreshed.has(edgeKey)) {
+                continue;
+              }
+              seenRefreshed.add(edgeKey);
+              refreshedLinks.push({
+                toType: ref.toType,
+                toId: ref.toId,
+                relation: ref.relation,
+              });
+            }
+            parsedLinks =
+              refreshedLinks.length > 0 ? refreshedLinks : undefined;
           }
         }
 

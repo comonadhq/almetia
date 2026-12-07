@@ -2707,14 +2707,17 @@ describe("Offline Reflect draft links and deleted-target recovery [control:b03-r
       bodyMarkdown: `Initial thought.\n\n[Source](almetia://highlight/${HIGHLIGHT_1}?rel=supports)`,
       links: [sourceLink],
     });
-    await saveOfflineNoteDraft({
+    const editedNormal = await saveOfflineNoteDraft({
       spaceId: SPACE_A,
       draftKey: queuedNormal.draftKey,
       noteId: null,
       title: "Queued reflection",
       slug: queuedNormal.slug,
-      bodyMarkdown: `Edited thought.\n\n[Source](almetia://highlight/${HIGHLIGHT_1}?rel=supports)`,
+      bodyMarkdown: `Edited thought.\n\n[Source](almetia://highlight/${HIGHLIGHT_1}?rel=contradicts)`,
     });
+    expect(editedNormal.links).toEqual([
+      { toType: "highlight", toId: HIGHLIGHT_1, relation: "contradicts" },
+    ]);
 
     const queuedSourceDeleted = await saveOfflineNoteDraft({
       spaceId: SPACE_A,
@@ -2737,6 +2740,14 @@ describe("Offline Reflect draft links and deleted-target recovery [control:b03-r
       bodyMarkdown: `Edited draft with [Broken](almetia://note/${deletedNoteId}).`,
     });
 
+    const pushedInitialLinksBySlug = new Map<
+      string,
+      readonly {
+        readonly toType: string;
+        readonly toId: string;
+        readonly relation?: string;
+      }[]
+    >();
     const appliedBodiesBySlug = new Map<string, string>();
     const flush = await flushOfflineNoteDrafts({
       spaceId: SPACE_A,
@@ -2744,6 +2755,9 @@ describe("Offline Reflect draft links and deleted-target recovery [control:b03-r
         results: ops.map((op) => {
           if (op.kind !== "note.upsert") {
             return { clientOpId: op.clientOpId, status: "applied" as const };
+          }
+          if (!pushedInitialLinksBySlug.has(op.slug)) {
+            pushedInitialLinksBySlug.set(op.slug, op.links ?? []);
           }
           const bodyMarkdown = op.bodyMarkdown ?? "";
           if (
@@ -2772,7 +2786,12 @@ describe("Offline Reflect draft links and deleted-target recovery [control:b03-r
 
     expect(flush.flushedCount).toBe(2);
     expect(flush.errorCount).toBe(0);
-    expect(appliedBodiesBySlug.get(queuedNormal.slug)).toBe("Edited thought.");
+    expect(pushedInitialLinksBySlug.get(queuedNormal.slug)).toEqual([
+      { toType: "highlight", toId: HIGHLIGHT_1, relation: "contradicts" },
+    ]);
+    expect(appliedBodiesBySlug.get(queuedNormal.slug)).toBe(
+      "Edited thought.\n\nSource",
+    );
     expect(appliedBodiesBySlug.get(queuedSourceDeleted.slug)).toBe(
       "Edited draft with Broken.",
     );
