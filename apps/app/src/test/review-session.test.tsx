@@ -1980,8 +1980,8 @@ describe("Offline Reflect draft links and deleted-target recovery [control:b03-r
       }),
     });
 
-    expect(attempts).toHaveLength(3);
-    expect(attempts[2]).toBe("Builds on Removed Concept.");
+    expect(attempts).toHaveLength(4);
+    expect(attempts[3]).toBe("Builds on Removed Concept.");
     expect(result.flushedCount).toBe(1);
     expect(result.errorCount).toBe(0);
     expect(await listOfflineNoteDrafts(SPACE_A)).toEqual([]);
@@ -2020,5 +2020,185 @@ describe("Offline Reflect draft links and deleted-target recovery [control:b03-r
     const drafts = await listOfflineNoteDrafts(SPACE_A);
     expect(drafts).toHaveLength(1);
     expect(drafts[0]?.status).toBe("error");
+  });
+
+  test("does not strip links from an existing Note edit when a linked target was deleted", async () => {
+    await ensureOfflineSpace(SPACE_A, OWNER_A);
+    const healthyDocId = "77777777-7777-4777-8777-777777777710";
+    const originalBody = `See [Reference](almetia://document/${healthyDocId}) and [Deleted](almetia://highlight/${HIGHLIGHT_1}).`;
+    await saveOfflineNoteDraft({
+      spaceId: SPACE_A,
+      noteId: "88888888-8888-4888-8888-888888888802",
+      title: "Existing Note with broken link",
+      slug: "existing-note-broken-link",
+      bodyMarkdown: originalBody,
+    });
+
+    let pushCalls = 0;
+    const result = await flushOfflineNoteDrafts({
+      spaceId: SPACE_A,
+      pushSyncOps: async (ops) => {
+        pushCalls += 1;
+        return {
+          results: ops.map((op) => ({
+            clientOpId: op.clientOpId,
+            status: "rejected" as const,
+            reason: "not_found",
+            message: "Linked target not found in this Space",
+          })),
+        };
+      },
+    });
+
+    expect(pushCalls).toBe(1);
+    expect(result.flushedCount).toBe(0);
+    expect(result.errorCount).toBe(1);
+    const drafts = await listOfflineNoteDrafts(SPACE_A);
+    expect(drafts).toHaveLength(1);
+    expect(drafts[0]?.status).toBe("error");
+    expect(drafts[0]?.bodyMarkdown).toBe(originalBody);
+  });
+
+  test("preserves the healthy Reflect source link when only a secondary inline mention was deleted", async () => {
+    await ensureOfflineSpace(SPACE_A, OWNER_A);
+    const deletedNoteId = "77777777-7777-4777-8777-777777777709";
+    const sourceLink = {
+      toType: "highlight" as const,
+      toId: HIGHLIGHT_1,
+      relation: "supports" as const,
+    };
+
+    await saveOfflineNoteDraft({
+      spaceId: SPACE_A,
+      title: "Healthy source with deleted mention",
+      slug: "healthy-source-deleted-mention",
+      bodyMarkdown: `Paragraph 1.\n\n\nMentions [Deleted Note](almetia://note/${deletedNoteId}).\n\n[Source](almetia://highlight/${HIGHLIGHT_1}?rel=supports)`,
+      links: [sourceLink],
+    });
+
+    const appliedPayloads: {
+      readonly bodyMarkdown: string;
+      readonly links: readonly unknown[] | undefined;
+    }[] = [];
+
+    const result = await flushOfflineNoteDrafts({
+      spaceId: SPACE_A,
+      pushSyncOps: async (ops) => ({
+        results: ops.map((op) => {
+          if (op.kind !== "note.upsert") {
+            return { clientOpId: op.clientOpId, status: "applied" as const };
+          }
+          const bodyMarkdown = op.bodyMarkdown ?? "";
+          const citesDeletedNote = parseNoteReferences(bodyMarkdown).some(
+            (ref) => ref.toType === "note" && ref.toId === deletedNoteId,
+          );
+          if (citesDeletedNote) {
+            return {
+              clientOpId: op.clientOpId,
+              status: "rejected" as const,
+              reason: "not_found",
+              message: "Linked target not found in this Space",
+            };
+          }
+          appliedPayloads.push({ bodyMarkdown, links: op.links });
+          return {
+            clientOpId: op.clientOpId,
+            status: "applied" as const,
+            entityId: "99999999-9999-4999-8999-999999999904",
+          };
+        }),
+      }),
+    });
+
+    expect(result.flushedCount).toBe(1);
+    expect(result.errorCount).toBe(0);
+    expect(appliedPayloads).toHaveLength(1);
+    expect(appliedPayloads[0]?.links).toEqual([sourceLink]);
+    expect(appliedPayloads[0]?.bodyMarkdown).toBe(
+      `Paragraph 1.\n\n\nMentions Deleted Note.\n\n[Source](almetia://highlight/${HIGHLIGHT_1}?rel=supports)`,
+    );
+  });
+
+  test("persists a stable recovery clientOpId before retry push so lost retry responses replay idempotently", async () => {
+    await ensureOfflineSpace(SPACE_A, OWNER_A);
+    await saveOfflineNoteDraft({
+      spaceId: SPACE_A,
+      title: "Idempotent recovery reflection",
+      slug: "idempotent-recovery-reflection",
+      bodyMarkdown: `Preserved insight.\n\n[Source](almetia://highlight/${HIGHLIGHT_1}?rel=supports)`,
+      links: [{ toType: "highlight", toId: HIGHLIGHT_1, relation: "supports" }],
+    });
+
+    const seenOpIds = new Set<string>();
+    const retryOpIds: string[] = [];
+    let shouldDropRetryResponse = true;
+
+    await expect(
+      flushOfflineNoteDrafts({
+        spaceId: SPACE_A,
+        pushSyncOps: async (ops) => {
+          const results = ops.map((op) => {
+            if (op.kind !== "note.upsert") {
+              return { clientOpId: op.clientOpId, status: "applied" as const };
+            }
+            const bodyMarkdown = op.bodyMarkdown ?? "";
+            const hasSource =
+              parseNoteReferences(bodyMarkdown).length > 0 ||
+              (op.links?.length ?? 0) > 0;
+            if (hasSource) {
+              return {
+                clientOpId: op.clientOpId,
+                status: "rejected" as const,
+                reason: "not_found",
+                message: "Linked target not found in this Space",
+              };
+            }
+            retryOpIds.push(op.clientOpId);
+            seenOpIds.add(op.clientOpId);
+            return {
+              clientOpId: op.clientOpId,
+              status: "applied" as const,
+              entityId: "99999999-9999-4999-8999-999999999905",
+            };
+          });
+          if (retryOpIds.length > 0 && shouldDropRetryResponse) {
+            shouldDropRetryResponse = false;
+            throw new TypeError("Network response dropped after server commit");
+          }
+          return { results };
+        },
+      }),
+    ).rejects.toThrow("Network response dropped");
+
+    const secondFlush = await flushOfflineNoteDrafts({
+      spaceId: SPACE_A,
+      pushSyncOps: async (ops) => ({
+        results: ops.map((op) => {
+          if (op.kind !== "note.upsert") {
+            return { clientOpId: op.clientOpId, status: "applied" as const };
+          }
+          retryOpIds.push(op.clientOpId);
+          if (seenOpIds.has(op.clientOpId)) {
+            return {
+              clientOpId: op.clientOpId,
+              status: "applied" as const,
+              entityId: "99999999-9999-4999-8999-999999999905",
+            };
+          }
+          return {
+            clientOpId: op.clientOpId,
+            status: "conflict" as const,
+            reason: "slug_conflict",
+            message: "Duplicate slug created under a new clientOpId",
+          };
+        }),
+      }),
+    });
+
+    expect(retryOpIds).toHaveLength(2);
+    expect(retryOpIds[1]).toBe(retryOpIds[0]);
+    expect(secondFlush.flushedCount).toBe(1);
+    expect(secondFlush.conflictCount).toBe(0);
+    expect(await listOfflineNoteDrafts(SPACE_A)).toEqual([]);
   });
 });

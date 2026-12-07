@@ -270,13 +270,12 @@ async function createReflectNoteWithRecovery(params: {
     }
 
     await params.assertActiveSaveSession();
-    const sourceTargets = new Set([
-      `${params.sourceLink.toType}:${params.sourceLink.toId}`,
-    ]);
-    const withoutSource = stripNoteReferences(
-      params.bodyMarkdown,
-      sourceTargets,
-    );
+    const sourceKey = `${params.sourceLink.toType}:${params.sourceLink.toId}`;
+    const sourceTargets = new Set([sourceKey]);
+    const withoutSource = stripNoteReferences(params.bodyMarkdown, {
+      targetKeys: sourceTargets,
+      removeTrailingAutoSourceKey: sourceKey,
+    });
     try {
       return await createWithSlugRetry(withoutSource);
     } catch (secondErr) {
