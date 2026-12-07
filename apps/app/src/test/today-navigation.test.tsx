@@ -677,4 +677,22 @@ describe("B02/S1 Today, Inbox, Library, Feeds, and Search views", () => {
       expect(screen.queryByText("Session One Doc")).toBeNull();
     });
   });
+
+  test("DocumentListCard styles selection via data-selected attribute rather than conditional className", async () => {
+    const { DocumentListCard } =
+      await import("../components/document-list-card");
+    const doc = makeDocument({ id: DOC_1_ID, title: "Styled Card" });
+    const { container, rerender } = render(
+      <DocumentListCard doc={doc} selected={false} onTriage={() => {}} />,
+    );
+    const card = container.querySelector('[data-slot="card"]');
+    expect(card).not.toBeNull();
+    const unselectedClass = card?.getAttribute("class") ?? "";
+    expect(card?.getAttribute("data-selected")).toBeNull();
+    expect(unselectedClass).toContain("data-[selected=true]:ring-2");
+
+    rerender(<DocumentListCard doc={doc} selected onTriage={() => {}} />);
+    expect(card?.getAttribute("data-selected")).toBe("true");
+    expect(card?.getAttribute("class")).toBe(unselectedClass);
+  });
 });

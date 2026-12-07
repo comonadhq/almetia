@@ -140,7 +140,7 @@ export function DocumentListCard({
 }) {
   return (
     <Card
-      className={selected ? "ring-2 ring-accent/50" : undefined}
+      className="data-[selected=true]:ring-2 data-[selected=true]:ring-accent/50"
       data-selected={selected ? "true" : undefined}
     >
       <CardContent className="flex flex-col gap-3 pt-5">

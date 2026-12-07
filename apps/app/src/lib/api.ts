@@ -95,10 +95,6 @@ import {
   TelegramStatusSchema,
   type TelegramUnlinkResult,
   TelegramUnlinkResultSchema,
-  type TodayDocument,
-  type TodayHighlight,
-  type TodayProject,
-  type TodayReview,
   type TodaySummary,
   TodaySummarySchema,
   type TriageState,
@@ -182,14 +178,6 @@ export const DocumentListResponseSchema = z.object({
   nextCursor: z.string().nullable().optional().default(null),
 });
 export type DocumentListResponse = z.infer<typeof DocumentListResponseSchema>;
-
-export type {
-  TodayDocument,
-  TodayHighlight,
-  TodayProject,
-  TodayReview,
-  TodaySummary,
-};
 
 export const HighlightItemSchema = z.object({
   id: z.string(),
