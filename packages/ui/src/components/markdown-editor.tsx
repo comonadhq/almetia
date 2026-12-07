@@ -2,6 +2,7 @@
 
 import { TableKit } from "@tiptap/extension-table/kit";
 import { Markdown, MarkdownManager } from "@tiptap/markdown";
+import { EditorState } from "@tiptap/pm/state";
 import {
   type Editor,
   EditorContent,
@@ -702,29 +703,52 @@ const WYSIWYG_PROSE_CLASSES = cn(
   "[&_.ProseMirror_td]:border [&_.ProseMirror_td]:border-border [&_.ProseMirror_td]:px-2.5 [&_.ProseMirror_td]:py-1.5",
 );
 
+function parseSanitizedProseMirrorDoc(editor: Editor, markdown: string) {
+  const manager = editor.markdown ?? getSharedMarkdownManager();
+  const parsed = sanitizeMarkdownJsonLinks(manager.parse(markdown));
+  return editor.schema.nodeFromJSON(parsed);
+}
+
 function syncEditorMarkdownContent(
   editor: Editor,
   markdown: string,
-  refs: {
+  options: {
+    readonly resetHistory: boolean;
     readonly isProgrammaticSyncRef: { current: boolean };
     readonly prosemirrorValueRef: { current: string | null };
     readonly lastEmittedRef: { current: string };
+    readonly historyNeedsResetRef: { current: boolean };
   },
 ): void {
-  refs.isProgrammaticSyncRef.current = true;
+  options.isProgrammaticSyncRef.current = true;
   try {
-    editor.commands.setContent(markdown, {
-      contentType: "markdown",
-      emitUpdate: false,
-    });
+    const nextDoc = parseSanitizedProseMirrorDoc(editor, markdown);
+    if (options.resetHistory || options.historyNeedsResetRef.current) {
+      const freshState = EditorState.create({
+        doc: nextDoc,
+        schema: editor.state.schema,
+        plugins: editor.state.plugins,
+      });
+      editor.view.updateState(freshState);
+      options.historyNeedsResetRef.current = false;
+    } else {
+      const tr = editor.state.tr.replaceWith(
+        0,
+        editor.state.doc.content.size,
+        nextDoc.content,
+      );
+      tr.setMeta("addToHistory", false);
+      tr.setMeta("preventUpdate", true);
+      editor.view.dispatch(tr);
+    }
     const sanitizeTr = createRemoveUnsafeLinksTransaction(editor.state);
     if (sanitizeTr !== null) {
       editor.view.dispatch(sanitizeTr);
     }
-    refs.prosemirrorValueRef.current = markdown;
-    refs.lastEmittedRef.current = markdown;
+    options.prosemirrorValueRef.current = markdown;
+    options.lastEmittedRef.current = markdown;
   } finally {
-    refs.isProgrammaticSyncRef.current = false;
+    options.isProgrammaticSyncRef.current = false;
   }
 }
 
@@ -752,6 +776,7 @@ function useMarkdownTiptapEditor(params: {
     params.effectiveMode === "wysiwyg" ? params.value : null,
   );
   const hydratedDocumentKeyRef = useRef(params.documentKey);
+  const historyNeedsResetRef = useRef(false);
   const pendingEmittedValuesRef = useRef<string[]>([]);
 
   useEffect(() => {
@@ -809,6 +834,7 @@ function useMarkdownTiptapEditor(params: {
           initialModeRef.current === "wysiwyg" ? params.value : null;
         lastEmittedRef.current = params.value;
         hydratedDocumentKeyRef.current = params.documentKey;
+        historyNeedsResetRef.current = false;
         pendingEmittedValuesRef.current = [];
       } finally {
         isProgrammaticSyncRef.current = false;
@@ -861,8 +887,13 @@ function useMarkdownTiptapEditor(params: {
     const documentChanged =
       params.documentKey !== hydratedDocumentKeyRef.current;
     if (params.effectiveMode !== "wysiwyg") {
-      if (documentChanged || params.value !== prosemirrorValueRef.current) {
+      if (documentChanged) {
         hydratedDocumentKeyRef.current = params.documentKey;
+        historyNeedsResetRef.current = true;
+        prosemirrorValueRef.current = null;
+        lastEmittedRef.current = params.value;
+        pendingEmittedValuesRef.current = [];
+      } else if (params.value !== prosemirrorValueRef.current) {
         prosemirrorValueRef.current = null;
         lastEmittedRef.current = params.value;
         pendingEmittedValuesRef.current = [];
@@ -872,21 +903,23 @@ function useMarkdownTiptapEditor(params: {
     if (documentChanged) {
       hydratedDocumentKeyRef.current = params.documentKey;
       pendingEmittedValuesRef.current = [];
-      if (params.value !== prosemirrorValueRef.current) {
-        syncEditorMarkdownContent(editor, params.value, {
-          isProgrammaticSyncRef,
-          prosemirrorValueRef,
-          lastEmittedRef,
-        });
-      }
+      syncEditorMarkdownContent(editor, params.value, {
+        resetHistory: true,
+        isProgrammaticSyncRef,
+        prosemirrorValueRef,
+        lastEmittedRef,
+        historyNeedsResetRef,
+      });
       return;
     }
     if (prosemirrorValueRef.current === null) {
       pendingEmittedValuesRef.current = [];
       syncEditorMarkdownContent(editor, params.value, {
+        resetHistory: historyNeedsResetRef.current,
         isProgrammaticSyncRef,
         prosemirrorValueRef,
         lastEmittedRef,
+        historyNeedsResetRef,
       });
       return;
     }
@@ -903,9 +936,11 @@ function useMarkdownTiptapEditor(params: {
     }
     pendingEmittedValuesRef.current = [];
     syncEditorMarkdownContent(editor, params.value, {
+      resetHistory: false,
       isProgrammaticSyncRef,
       prosemirrorValueRef,
       lastEmittedRef,
+      historyNeedsResetRef,
     });
   }, [editor, params.documentKey, params.effectiveMode, params.value]);
 
@@ -932,9 +967,11 @@ function useMarkdownTiptapEditor(params: {
       }
       pendingEmittedValuesRef.current = [];
       syncEditorMarkdownContent(editor, markdown, {
+        resetHistory: historyNeedsResetRef.current,
         isProgrammaticSyncRef,
         prosemirrorValueRef,
         lastEmittedRef,
+        historyNeedsResetRef,
       });
     },
     [editor],

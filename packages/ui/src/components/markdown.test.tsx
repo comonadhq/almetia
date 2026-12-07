@@ -707,4 +707,51 @@ describe("MarkdownEditor Tiptap v3 WYSIWYG, B15 corpus, and TriggerMenu [criteri
     });
     expect(changes).toEqual([]);
   });
+
+  test("resets ProseMirror undo history when documentKey changes so undo never restores a previous document", async () => {
+    const user = userEvent.setup();
+    const docAChanges: string[] = [];
+    const docBChanges: string[] = [];
+
+    const { container, rerender } = render(
+      <MarkdownEditor
+        aria-label="Switched note"
+        documentKey="doc-a"
+        value="Alpha"
+        onChange={(next) => docAChanges.push(next)}
+      />,
+    );
+
+    const box = await screen.findByRole("textbox", { name: "Switched note" });
+    await user.click(box);
+    await user.type(box, " edited");
+    await waitFor(() => {
+      expect(docAChanges.at(-1)).toContain("edited");
+    });
+
+    rerender(
+      <MarkdownEditor
+        aria-label="Switched note"
+        documentKey="doc-b"
+        value="Beta"
+        onChange={(next) => docBChanges.push(next)}
+      />,
+    );
+    await waitFor(() => {
+      expect(container.querySelector(".ProseMirror")?.textContent).toBe("Beta");
+    });
+
+    const proseMirror = container.querySelector(".ProseMirror");
+    expect(proseMirror).not.toBeNull();
+    if (proseMirror !== null) {
+      fireEvent.keyDown(proseMirror, {
+        key: "z",
+        code: "KeyZ",
+        ctrlKey: true,
+      });
+    }
+
+    expect(container.querySelector(".ProseMirror")?.textContent).toBe("Beta");
+    expect(docBChanges).toEqual([]);
+  });
 });
