@@ -522,4 +522,97 @@ describe("Document Media schemas and binary inspection", () => {
       reason: "unsupported_format",
     });
   });
+
+  test("rejects PNG payloads with invalid zlib IDAT data, invalid IHDR fields, or pixel area exceeding 40 MP [criterion:B07-VALIDATE-1]", () => {
+    const buildPngWithIdat = (
+      width: number,
+      height: number,
+      idatBytes: readonly number[],
+      ihdrTail: readonly [number, number, number, number, number] = [
+        8, 2, 0, 0, 0,
+      ],
+    ): Uint8Array =>
+      new Uint8Array([
+        0x89,
+        0x50,
+        0x4e,
+        0x47,
+        0x0d,
+        0x0a,
+        0x1a,
+        0x0a,
+        ...u32BE(13),
+        ...ascii("IHDR"),
+        ...u32BE(width),
+        ...u32BE(height),
+        ...ihdrTail,
+        0,
+        0,
+        0,
+        0,
+        ...u32BE(idatBytes.length),
+        ...ascii("IDAT"),
+        ...idatBytes,
+        0,
+        0,
+        0,
+        0,
+        ...u32BE(0),
+        ...ascii("IEND"),
+        0,
+        0,
+        0,
+        0,
+      ]);
+
+    const badZlibHeader = buildPngWithIdat(
+      2,
+      2,
+      [0xde, 0xad, 0xbe, 0xef, 0x00, 0x01, 0x02],
+    );
+    expect(inspectImageBytes(badZlibHeader)).toMatchObject({
+      ok: false,
+      reason: "corrupt_header",
+    });
+
+    const badDeflateBtype = buildPngWithIdat(
+      2,
+      2,
+      [0x78, 0x9c, 0x06, 0x00, 0x00, 0x00, 0x01],
+    );
+    expect(inspectImageBytes(badDeflateBtype)).toMatchObject({
+      ok: false,
+      reason: "corrupt_header",
+    });
+
+    const badStoredNlen = buildPngWithIdat(
+      2,
+      2,
+      [
+        0x78, 0x9c, 0x01, 0x04, 0x00, 0x00, 0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0x00,
+        0x00, 0x00, 0x01,
+      ],
+    );
+    expect(inspectImageBytes(badStoredNlen)).toMatchObject({
+      ok: false,
+      reason: "corrupt_header",
+    });
+
+    const badIhdrCompression = buildPngWithIdat(
+      8,
+      8,
+      [0x78, 0x9c, 0x63, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01],
+      [8, 2, 1, 0, 0],
+    );
+    expect(inspectImageBytes(badIhdrCompression)).toMatchObject({
+      ok: false,
+      reason: "corrupt_header",
+    });
+
+    const pixelBomb = makePng(10_000, 10_000);
+    expect(inspectImageBytes(pixelBomb)).toMatchObject({
+      ok: false,
+      reason: "too_large",
+    });
+  });
 });

@@ -16,9 +16,11 @@ import {
   buildYouTubeOEmbedUrl,
   canonicalizeUrl,
   canonicalizeYouTubeUrl,
+  extractMarkdownImageUrls,
   extractUrl,
   FEED_ACCEPT_HEADER,
   fetchGuarded,
+  fetchGuardedBinaryResource,
   fetchGuardedResource,
   fetchPage,
   fetchYouTubeOEmbed,
@@ -1422,5 +1424,260 @@ describe("@almetia/domain-ingestion", () => {
     await expect(
       fetchYouTubeOEmbed("https://example.com/not-youtube"),
     ).rejects.toThrow();
+  });
+
+  test("propagates post-redirect finalUrl into Defuddle and renderedFallback, skips UTF-8 decode on binary fetches, and validates renderer finalUrl [criterion:B07-EXTRACT-1]", async () => {
+    const rawBinary = Buffer.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xff, 0xfe, 0x80, 0x81,
+    ]);
+    const server = http.createServer((req, res) => {
+      if (req.url === "/short") {
+        res.writeHead(302, {
+          location: `http://dest.example:${String(port)}/blog/2026/post`,
+        });
+        res.end();
+        return;
+      }
+      if (req.url === "/blog/2026/post") {
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+        res.end(
+          `<html><body><article><h1>Redirected Essay</h1>` +
+            `<p>${"Substantive body prose discussing thermodynamic measurements in living cells. ".repeat(8)}</p>` +
+            `<figure><a href="full/diagram.png"><img src="assets/diagram.png" alt="Cell diagram"></a><figcaption>Caption text</figcaption></figure>` +
+            `</article></body></html>`,
+        );
+        return;
+      }
+      if (req.url === "/spa-short") {
+        res.writeHead(302, {
+          location: `http://dest.example:${String(port)}/app/article`,
+        });
+        res.end();
+        return;
+      }
+      if (req.url === "/app/article") {
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+        res.end(
+          `<html><body><div id="root"><p>Loading...</p></div></body></html>`,
+        );
+        return;
+      }
+      if (req.url === "/img.png") {
+        res.writeHead(200, { "content-type": "image/png" });
+        res.end(rawBinary);
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", resolve),
+    );
+    const addr = server.address();
+    if (addr === null || typeof addr === "string") {
+      throw new Error("Expected TCP server address");
+    }
+    const port = addr.port;
+    const publicDns = async (hostname: string) => {
+      if (hostname === "short.example" || hostname === "dest.example") {
+        return [{ address: "93.184.216.34", family: 4 as const }];
+      }
+      if (hostname === "evil.example") {
+        return [{ address: "127.0.0.1", family: 4 as const }];
+      }
+      return [];
+    };
+    const connectToLocal = () =>
+      net.createConnection({ host: "127.0.0.1", port });
+
+    try {
+      const layer = makeGuardedWebFetchLayer({
+        lookup: publicDns,
+        createConnection: connectToLocal,
+      });
+      const redirected = await Effect.runPromise(
+        Effect.provide(
+          extractUrl(`http://short.example:${String(port)}/short`),
+          layer,
+        ),
+      );
+      expect(redirected.imageUrls).toEqual([
+        `http://dest.example:${String(port)}/blog/2026/assets/diagram.png`,
+      ]);
+      expect(redirected.markdown).toContain(
+        `http://dest.example:${String(port)}/blog/2026/assets/diagram.png`,
+      );
+
+      let utf8DecodeCalls = 0;
+      const origToString = Buffer.prototype.toString;
+      Buffer.prototype.toString = function patchedToString(
+        encoding?: BufferEncoding,
+        start?: number,
+        end?: number,
+      ): string {
+        if (
+          this.byteLength === rawBinary.byteLength &&
+          this[0] === 0x89 &&
+          this[1] === 0x50 &&
+          (encoding === undefined ||
+            encoding === "utf8" ||
+            encoding === "utf-8")
+        ) {
+          utf8DecodeCalls += 1;
+        }
+        return origToString.call(this, encoding, start, end);
+      };
+      try {
+        const bin = await fetchGuardedBinaryResource(
+          `http://dest.example:${String(port)}/img.png`,
+          {
+            lookup: publicDns,
+            createConnection: connectToLocal,
+          },
+        );
+        expect(Buffer.from(bin.bytes).equals(rawBinary)).toBe(true);
+        expect(utf8DecodeCalls).toBe(0);
+      } finally {
+        Buffer.prototype.toString = origToString;
+      }
+
+      const fallbackCalls: string[] = [];
+      const fallbackLayer = makeGuardedWebFetchLayer({
+        lookup: publicDns,
+        createConnection: connectToLocal,
+        renderedFallback: async (url) => {
+          fallbackCalls.push(url);
+          return {
+            html: `<html><body><article><h1>Hydrated SPA</h1><p>${"Hydrated essay body text for fallback verification across relative images. ".repeat(8)}</p><img src="media/chart.webp" alt="Chart"></article></body></html>`,
+            finalUrl: `http://dest.example:${String(port)}/hydrated/post`,
+          };
+        },
+      });
+      const hydrated = await Effect.runPromise(
+        Effect.provide(
+          extractUrl(`http://short.example:${String(port)}/spa-short`),
+          fallbackLayer,
+        ),
+      );
+      expect(fallbackCalls).toEqual([
+        `http://dest.example:${String(port)}/app/article`,
+      ]);
+      expect(hydrated.extractedWith).toBe("defuddle_playwright");
+      expect(hydrated.imageUrls).toEqual([
+        `http://dest.example:${String(port)}/hydrated/media/chart.webp`,
+      ]);
+
+      const blockedFallbackLayer = makeGuardedWebFetchLayer({
+        lookup: publicDns,
+        createConnection: connectToLocal,
+        renderedFallback: async () => ({
+          html: `<html><body><article><p>${"Blocked private redirect content should be rejected. ".repeat(10)}</p></article></body></html>`,
+          finalUrl: "http://evil.example/internal",
+        }),
+      });
+      const keptStatic = await Effect.runPromise(
+        Effect.provide(
+          extractUrl(`http://short.example:${String(port)}/spa-short`),
+          blockedFallbackLayer,
+        ),
+      );
+      expect(keptStatic.extractedWith).toBe("defuddle");
+
+      const throwingFallbackLayer = makeGuardedWebFetchLayer({
+        lookup: publicDns,
+        createConnection: connectToLocal,
+        renderedFallback: async () => {
+          throw new Error("Renderer service down");
+        },
+      });
+      const degraded = await Effect.runPromise(
+        Effect.provide(
+          extractUrl(`http://short.example:${String(port)}/spa-short`),
+          throwingFallbackLayer,
+        ),
+      );
+      expect(degraded.extractedWith).toBe("defuddle");
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  test("balances nested Substack linked images in sanitizeMarkdown and rewrites Markdown images without touching code spans or alt text [criterion:B07-EXTRACT-1]", () => {
+    const mediaUri = "almetia-media:11111111-1111-4111-8111-111111111111";
+    const nestedUnsafeOuter =
+      "[![Chart](https://cdn.example/a.png)](javascript:alert(1))";
+    const cleanedOuter = sanitizeMarkdown(nestedUnsafeOuter);
+    expect(cleanedOuter).not.toContain("javascript:");
+    expect(cleanedOuter).toBe("![Chart](https://cdn.example/a.png)");
+
+    const nestedUnsafeInner =
+      "[![Chart](data:image/png;base64,AAAA)](https://example.com/full)";
+    const cleanedInner = sanitizeMarkdown(nestedUnsafeInner);
+    expect(cleanedInner).not.toContain("data:");
+    expect(cleanedInner).not.toContain("![Chart](https://example.com/full)");
+
+    expect(sanitizeMarkdown(`![Private](${mediaUri})`)).toBe(
+      `![Private](${mediaUri})`,
+    );
+
+    const sampleMd = [
+      "[![](https://substackcdn.com/image/a.png)](https://substackcdn.com/full/a.png)",
+      '![Escaped \\] alt](https://cdn.example/with\\(paren\\).png "Caption")',
+      "![https://cdn.example/same.png](https://cdn.example/same.png)",
+      "![Angle](<https://cdn.example/path%201.webp>)",
+      "Inline `![ignored](https://cdn.example/inline-code.png)` text",
+      "```md",
+      "![ignored](https://cdn.example/fenced-code.png)",
+      "```",
+    ].join("\n\n");
+
+    const extracted = extractMarkdownImageUrls(sampleMd);
+    expect(extracted).toEqual([
+      "https://substackcdn.com/image/a.png",
+      "https://cdn.example/with(paren).png",
+      "https://cdn.example/same.png",
+      "https://cdn.example/path%201.webp",
+    ]);
+
+    const rewritten = rewriteMarkdownImageUrls(
+      sampleMd,
+      new Map([
+        [
+          "https://substackcdn.com/image/a.png",
+          "almetia-media:11111111-1111-4111-8111-111111111111",
+        ],
+        [
+          "https://cdn.example/with(paren).png",
+          "almetia-media:22222222-2222-4222-8222-222222222222",
+        ],
+        [
+          "https://cdn.example/same.png",
+          "almetia-media:33333333-3333-4333-8333-333333333333",
+        ],
+        [
+          "https://cdn.example/path%201.webp",
+          "almetia-media:44444444-4444-4444-8444-444444444444",
+        ],
+      ]),
+    );
+    expect(rewritten).toContain(
+      "[![](almetia-media:11111111-1111-4111-8111-111111111111)](https://substackcdn.com/full/a.png)",
+    );
+    expect(rewritten).toContain(
+      '![Escaped \\] alt](almetia-media:22222222-2222-4222-8222-222222222222 "Caption")',
+    );
+    expect(rewritten).toContain(
+      "![https://cdn.example/same.png](almetia-media:33333333-3333-4333-8333-333333333333)",
+    );
+    expect(rewritten).toContain(
+      "![Angle](almetia-media:44444444-4444-4444-8444-444444444444)",
+    );
+    expect(rewritten).toContain(
+      "`![ignored](https://cdn.example/inline-code.png)`",
+    );
+    expect(rewritten).toContain(
+      "![ignored](https://cdn.example/fenced-code.png)",
+    );
   });
 });

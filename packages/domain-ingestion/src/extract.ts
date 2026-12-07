@@ -7,6 +7,7 @@ import { type Duplex, Transform } from "node:stream";
 import tls from "node:tls";
 import zlib from "node:zlib";
 import {
+  parseMediaRef,
   YOUTUBE_VIDEO_ID_RE,
   type YouTubeDocumentMetadata,
   YouTubeOEmbedResponseSchema,
@@ -900,6 +901,7 @@ interface PinnedRequestHeaders {
   readonly ifNoneMatch?: string | null;
   readonly ifModifiedSince?: string | null;
   readonly allowNotModified: boolean;
+  readonly decodeUtf8: boolean;
 }
 
 function firstHeaderString(
@@ -1187,7 +1189,7 @@ function sendPinnedRequestAttempt(
           contentType,
           etag,
           lastModified,
-          body: bodyBytes.toString("utf8"),
+          body: headerOptions.decodeUtf8 ? bodyBytes.toString("utf8") : "",
           bodyBytes,
         });
       });
@@ -1350,13 +1352,16 @@ async function sendPinnedRequest(
 export const FEED_ACCEPT_HEADER =
   "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, text/html;q=0.8, */*;q=0.1";
 
+export type WebFetchHtmlResult =
+  string | { readonly html: string; readonly finalUrl?: string };
+
 export interface GuardedFetchOptions {
   readonly lookup?: DnsLookupFn;
   readonly createConnection?: PinnedSocketConnectFn;
   readonly timeoutMs?: number;
   readonly maxBytes?: number;
   readonly maxRedirects?: number;
-  readonly renderedFallback?: (url: string) => Promise<string>;
+  readonly renderedFallback?: (url: string) => Promise<WebFetchHtmlResult>;
 }
 
 export interface GuardedResourceRequestOptions extends GuardedFetchOptions {
@@ -1365,6 +1370,7 @@ export interface GuardedResourceRequestOptions extends GuardedFetchOptions {
   readonly ifModifiedSince?: string | null;
   readonly allowNotModified?: boolean;
   readonly requireHttps?: boolean;
+  readonly decodeUtf8?: boolean;
 }
 
 export interface GuardedBinaryResourceResult {
@@ -1426,6 +1432,7 @@ async function fetchGuardedResourceInternal(
     ifNoneMatch: options.ifNoneMatch ?? null,
     ifModifiedSince: options.ifModifiedSince ?? null,
     allowNotModified: options.allowNotModified ?? false,
+    decodeUtf8: options.decodeUtf8 ?? true,
   };
 
   let currentUrl = initialUrl;
@@ -1560,6 +1567,7 @@ export async function fetchGuardedBinaryResource(
     ...options,
     accept: options.accept ?? "*/*",
     allowNotModified: false,
+    decodeUtf8: false,
   });
   if (result.status !== "ok") {
     throw new FetchFailed({
@@ -1584,7 +1592,7 @@ export async function fetchGuardedBinaryResource(
 async function fetchGuardedHtml(
   initialUrl: string,
   options: GuardedFetchOptions = {},
-): Promise<string> {
+): Promise<{ readonly html: string; readonly finalUrl: string }> {
   const result = await fetchGuardedResource(initialUrl, options);
   if (result.status !== "ok") {
     throw new FetchFailed({
@@ -1594,7 +1602,7 @@ async function fetchGuardedHtml(
       retryable: false,
     });
   }
-  return result.body;
+  return { html: result.body, finalUrl: result.finalUrl };
 }
 
 export class IngestionError extends Data.TaggedError("IngestionError")<{
@@ -1619,9 +1627,9 @@ export interface ExtractedDocument {
 }
 
 export interface WebFetcher {
-  readonly fetchHtml: (url: string) => Promise<string>;
+  readonly fetchHtml: (url: string) => Promise<WebFetchHtmlResult>;
   readonly fetchOEmbedJson?: (oembedUrl: string) => Promise<string>;
-  readonly fetchRenderedHtml?: (url: string) => Promise<string>;
+  readonly fetchRenderedHtml?: (url: string) => Promise<WebFetchHtmlResult>;
   readonly lookup?: DnsLookupFn;
   readonly createConnection?: PinnedSocketConnectFn;
 }
@@ -1672,7 +1680,7 @@ export function makeGuardedWebFetchLayer(
 }
 
 export function makeDefaultWebFetchLayer(
-  renderedFallback?: (url: string) => Promise<string>,
+  renderedFallback?: (url: string) => Promise<WebFetchHtmlResult>,
 ): Layer.Layer<WebFetchService> {
   return makeGuardedWebFetchLayer(
     renderedFallback !== undefined ? { renderedFallback } : {},
@@ -1722,7 +1730,7 @@ export function fetchPage(
 ): Effect.Effect<string, FetchFailed, Web> {
   return Effect.gen(function* () {
     const web = yield* WebFetchService;
-    return yield* Effect.tryPromise({
+    const raw = yield* Effect.tryPromise({
       try: () => web.fetchHtml(rawUrl),
       catch: (err) => {
         if (err instanceof FetchFailed) return err;
@@ -1742,6 +1750,7 @@ export function fetchPage(
         });
       },
     });
+    return typeof raw === "string" ? raw : raw.html;
   });
 }
 
@@ -1751,14 +1760,228 @@ export function fetchGuarded(
   return Effect.flatMap(guardTarget(rawUrl), fetchPage);
 }
 
-const IMAGE_MD_RE = /!\[[^\]]*\]\((https?:\/\/[^)\s]+)\)/g;
+export interface MarkdownImageOccurrence {
+  readonly url: string;
+  readonly fullStart: number;
+  readonly fullEnd: number;
+  readonly destStart: number;
+  readonly destEnd: number;
+  readonly angleBracketed: boolean;
+}
+
+function findMatchingCloseBracket(
+  source: string,
+  openBracketIdx: number,
+): number {
+  let depth = 1;
+  let i = openBracketIdx + 1;
+  while (i < source.length) {
+    const ch = source[i];
+    if (ch === "\n") return -1;
+    if (ch === "\\" && i + 1 < source.length && source[i + 1] !== "\n") {
+      i += 2;
+      continue;
+    }
+    if (ch === "[") {
+      depth += 1;
+    } else if (ch === "]") {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+function findMatchingCloseParen(source: string, openParenIdx: number): number {
+  let i = openParenIdx + 1;
+  while (i < source.length && (source[i] === " " || source[i] === "\t")) {
+    i += 1;
+  }
+  if (i < source.length && source[i] === "<") {
+    let j = i + 1;
+    while (j < source.length && source[j] !== "\n") {
+      if (source[j] === "\\" && j + 1 < source.length) {
+        j += 2;
+        continue;
+      }
+      if (source[j] === ">") {
+        let k = j + 1;
+        let inQuote: '"' | "'" | null = null;
+        while (k < source.length && source[k] !== "\n") {
+          const ch = source[k];
+          if (ch === "\\" && k + 1 < source.length) {
+            k += 2;
+            continue;
+          }
+          if (inQuote !== null) {
+            if (ch === inQuote) inQuote = null;
+          } else if (ch === '"' || ch === "'") {
+            inQuote = ch;
+          } else if (ch === ")") {
+            return k;
+          }
+          k += 1;
+        }
+        return -1;
+      }
+      j += 1;
+    }
+    return -1;
+  }
+
+  let depth = 1;
+  let inQuote: '"' | "'" | null = null;
+  while (i < source.length && depth > 0 && source[i] !== "\n") {
+    const ch = source[i];
+    if (ch === "\\" && i + 1 < source.length) {
+      i += 2;
+      continue;
+    }
+    if (inQuote !== null) {
+      if (ch === inQuote) inQuote = null;
+    } else if (ch === '"' || ch === "'") {
+      inQuote = ch;
+    } else if (ch === "(") {
+      depth += 1;
+    } else if (ch === ")") {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+function unescapeMarkdownUrl(raw: string): string {
+  return raw.replace(/\\([\\`*_{}[\]()#+\-.!>~|])/g, "$1");
+}
+
+function parseDestinationSpan(
+  source: string,
+  destContentStart: number,
+  destContentEnd: number,
+): {
+  readonly url: string;
+  readonly spanStart: number;
+  readonly spanEnd: number;
+  readonly angleBracketed: boolean;
+} | null {
+  let start = destContentStart;
+  while (
+    start < destContentEnd &&
+    (source[start] === " " || source[start] === "\t")
+  ) {
+    start += 1;
+  }
+  if (start >= destContentEnd) return null;
+
+  if (source[start] === "<") {
+    let j = start + 1;
+    while (j < destContentEnd) {
+      if (source[j] === "\\" && j + 1 < destContentEnd) {
+        j += 2;
+        continue;
+      }
+      if (source[j] === ">") {
+        const inner = unescapeMarkdownUrl(source.slice(start + 1, j).trim());
+        return inner.length > 0
+          ? {
+              url: inner,
+              spanStart: start,
+              spanEnd: j + 1,
+              angleBracketed: true,
+            }
+          : null;
+      }
+      j += 1;
+    }
+    return null;
+  }
+
+  let j = start;
+  while (j < destContentEnd) {
+    const ch = source[j];
+    if (ch === "\\" && j + 1 < destContentEnd) {
+      j += 2;
+      continue;
+    }
+    if (ch === " " || ch === "\t") {
+      break;
+    }
+    j += 1;
+  }
+  const raw = source.slice(start, j);
+  const url = unescapeMarkdownUrl(raw);
+  return url.length > 0
+    ? { url, spanStart: start, spanEnd: j, angleBracketed: false }
+    : null;
+}
+
+export function scanMarkdownImageOccurrences(
+  markdown: string,
+  options?: { readonly includeSchemes?: readonly string[] },
+): readonly MarkdownImageOccurrence[] {
+  const allowedSchemes = options?.includeSchemes ?? ["http:", "https:"];
+  const segments = splitMarkdownCodeSegments(markdown);
+  const occurrences: MarkdownImageOccurrence[] = [];
+  let offset = 0;
+
+  for (const segment of segments) {
+    if (segment.kind === "code") {
+      offset += segment.text.length;
+      continue;
+    }
+    const prose = segment.text;
+    let i = 0;
+    while (i < prose.length) {
+      if (
+        prose[i] === "!" &&
+        prose[i + 1] === "[" &&
+        countPrecedingBackslashes(prose, i) % 2 === 0
+      ) {
+        const closeBracket = findMatchingCloseBracket(prose, i + 1);
+        if (closeBracket !== -1 && prose[closeBracket + 1] === "(") {
+          const closeParen = findMatchingCloseParen(prose, closeBracket + 1);
+          if (closeParen !== -1) {
+            const parsed = parseDestinationSpan(
+              prose,
+              closeBracket + 2,
+              closeParen,
+            );
+            if (parsed !== null) {
+              const lower = parsed.url.toLowerCase();
+              const matchesScheme = allowedSchemes.some((scheme) =>
+                lower.startsWith(scheme),
+              );
+              if (matchesScheme) {
+                occurrences.push({
+                  url: parsed.url,
+                  fullStart: offset + i,
+                  fullEnd: offset + closeParen + 1,
+                  destStart: offset + parsed.spanStart,
+                  destEnd: offset + parsed.spanEnd,
+                  angleBracketed: parsed.angleBracketed,
+                });
+              }
+            }
+            i = closeParen + 1;
+            continue;
+          }
+        }
+      }
+      i += 1;
+    }
+    offset += prose.length;
+  }
+
+  return occurrences;
+}
 
 export function extractMarkdownImageUrls(markdown: string): string[] {
   const urls = new Set<string>();
-  let match: RegExpExecArray | null;
-  IMAGE_MD_RE.lastIndex = 0;
-  while ((match = IMAGE_MD_RE.exec(markdown)) !== null) {
-    if (match[1] !== undefined) urls.add(match[1]);
+  for (const occurrence of scanMarkdownImageOccurrences(markdown)) {
+    urls.add(occurrence.url);
   }
   return Array.from(urls);
 }
@@ -1766,11 +1989,23 @@ export function extractMarkdownImageUrls(markdown: string): string[] {
 export function rewriteMarkdownImageUrls(
   markdown: string,
   rewrites: ReadonlyMap<string, string>,
+  options?: { readonly includeSchemes?: readonly string[] },
 ): string {
-  return markdown.replace(IMAGE_MD_RE, (full, url: string) => {
-    const replacement = rewrites.get(url);
-    return replacement !== undefined ? full.replace(url, replacement) : full;
-  });
+  if (rewrites.size === 0) return markdown;
+  const occurrences = scanMarkdownImageOccurrences(markdown, options);
+  if (occurrences.length === 0) return markdown;
+
+  let out = "";
+  let cursor = 0;
+  for (const occurrence of occurrences) {
+    const replacement = rewrites.get(occurrence.url);
+    if (replacement === undefined) continue;
+    out += markdown.slice(cursor, occurrence.destStart);
+    out += replacement;
+    cursor = occurrence.destEnd;
+  }
+  if (cursor === 0) return markdown;
+  return out + markdown.slice(cursor);
 }
 
 const ALLOWED_HTML_TAGS = new Set([
@@ -1940,6 +2175,7 @@ function isSafeHtmlUrl(raw: string, allowMailto: boolean): boolean {
   }
   const scheme = probe.slice(0, colonIdx + 1);
   if (scheme === "http:" || scheme === "https:") return true;
+  if (!allowMailto && parseMediaRef(raw.trim()) !== null) return true;
   if (allowMailto && scheme === "mailto:") return true;
   return false;
 }
@@ -2001,16 +2237,22 @@ function sanitizeAttribute(
   return rawValue;
 }
 
-function serializeSanitizedChildren(node: SanitizeDomNode): string {
+function serializeSanitizedChildren(
+  node: SanitizeDomNode,
+  scrubRemoteImages?: ReadonlyMap<string, string>,
+): string {
   if (node.childNodes === undefined) return "";
   let out = "";
   for (const child of node.childNodes) {
-    out += serializeSanitizedNode(child);
+    out += serializeSanitizedNode(child, scrubRemoteImages);
   }
   return out;
 }
 
-function serializeSanitizedNode(node: SanitizeDomNode): string {
+function serializeSanitizedNode(
+  node: SanitizeDomNode,
+  scrubRemoteImages?: ReadonlyMap<string, string>,
+): string {
   if (node.nodeType === 3) {
     return escapeHtmlText(node.nodeValue ?? "");
   }
@@ -2023,7 +2265,7 @@ function serializeSanitizedNode(node: SanitizeDomNode): string {
     return "";
   }
 
-  const childrenHtml = serializeSanitizedChildren(node);
+  const childrenHtml = serializeSanitizedChildren(node, scrubRemoteImages);
   if (!ALLOWED_HTML_TAGS.has(tag)) {
     return childrenHtml;
   }
@@ -2033,9 +2275,33 @@ function serializeSanitizedNode(node: SanitizeDomNode): string {
   let hasRel = false;
   if (node.attributes !== undefined) {
     for (const attr of node.attributes) {
+      const lowerName = toAsciiLowerCase(attr.name);
+      if (tag === "img" && scrubRemoteImages !== undefined) {
+        if (lowerName === "srcset") continue;
+        if (lowerName === "src") {
+          const trimmed = attr.value.trim();
+          const rewritten = scrubRemoteImages.get(trimmed);
+          if (rewritten !== undefined) {
+            const mediaId = parseMediaRef(rewritten);
+            if (mediaId !== null) {
+              attrs.push(` data-almetia-media="${escapeHtmlAttr(mediaId)}"`);
+            }
+            continue;
+          }
+          if (/^https?:\/\//i.test(trimmed)) {
+            continue;
+          }
+        }
+        if (lowerName === "data-almetia-media") {
+          const trimmed = attr.value.trim();
+          if (parseMediaRef(`almetia-media:${trimmed}`) !== null) {
+            attrs.push(` data-almetia-media="${escapeHtmlAttr(trimmed)}"`);
+          }
+          continue;
+        }
+      }
       const cleaned = sanitizeAttribute(tag, attr.name, attr.value);
       if (cleaned === null) continue;
-      const lowerName = toAsciiLowerCase(attr.name);
       if (lowerName === "target" && cleaned === "_blank") {
         hasTargetBlank = true;
       }
@@ -2056,14 +2322,17 @@ function serializeSanitizedNode(node: SanitizeDomNode): string {
   return `<${tag}${attrStr}>${childrenHtml}</${tag}>`;
 }
 
-function sanitizeHtmlFragment(html: string): string {
+function sanitizeHtmlFragment(
+  html: string,
+  scrubRemoteImages?: ReadonlyMap<string, string>,
+): string {
   const withoutUnclosedRaw = stripUnclosedRawOpenTags(html);
   const { document } = parseHTML(
     `<!doctype html><html><body>${withoutUnclosedRaw}</body></html>`,
   );
   const body: SanitizeDomNode | null = document.body;
   if (body === null) return "";
-  return serializeSanitizedChildren(body);
+  return serializeSanitizedChildren(body, scrubRemoteImages);
 }
 
 export function sanitize(html: string): string {
@@ -2563,44 +2832,44 @@ function stripUnsafeMarkdownLinks(prose: string): string {
         continue;
       }
     }
-    const isImage = prose[i] === "!" && prose[i + 1] === "[";
-    const bracketStart = isImage ? i + 1 : prose[i] === "[" ? i : -1;
+    const isImage =
+      prose[i] === "!" &&
+      prose[i + 1] === "[" &&
+      countPrecedingBackslashes(prose, i) % 2 === 0;
+    const bracketStart = isImage
+      ? i + 1
+      : prose[i] === "[" && countPrecedingBackslashes(prose, i) % 2 === 0
+        ? i
+        : -1;
     if (bracketStart === -1) {
       out += prose[i] ?? "";
       i += 1;
       continue;
     }
-    const closeBracket = prose.indexOf("]", bracketStart + 1);
-    if (
-      closeBracket === -1 ||
-      prose[closeBracket + 1] !== "(" ||
-      prose.slice(bracketStart + 1, closeBracket).includes("\n")
-    ) {
+    const closeBracket = findMatchingCloseBracket(prose, bracketStart);
+    if (closeBracket === -1 || prose[closeBracket + 1] !== "(") {
       out += prose[i] ?? "";
       i += 1;
       continue;
     }
-    let j = closeBracket + 2;
-    let depth = 1;
-    while (j < prose.length && depth > 0 && prose[j] !== "\n") {
-      if (prose[j] === "(") depth += 1;
-      else if (prose[j] === ")") depth -= 1;
-      j += 1;
-    }
-    if (depth !== 0) {
+    const closeParen = findMatchingCloseParen(prose, closeBracket + 1);
+    if (closeParen === -1) {
       out += prose[i] ?? "";
       i += 1;
       continue;
     }
     const label = prose.slice(bracketStart + 1, closeBracket);
-    const dest = prose.slice(closeBracket + 2, j - 1);
+    const dest = prose.slice(closeBracket + 2, closeParen);
     const target = extractMarkdownLinkTarget(dest);
+    const sanitizedLabel = isImage ? label : stripUnsafeMarkdownLinks(label);
     if (target.length > 0 && !isSafeHtmlUrl(target, !isImage)) {
-      out += isImage ? "" : label;
+      out += isImage ? "" : sanitizedLabel;
+    } else if (isImage) {
+      out += `![${sanitizedLabel}](${dest})`;
     } else {
-      out += prose.slice(i, j);
+      out += `[${sanitizedLabel}](${dest})`;
     }
-    i = j;
+    i = closeParen + 1;
   }
   return out;
 }
@@ -2840,15 +3109,22 @@ export function sanitizeMarkdown(content: string): string {
 }
 
 async function runDefuddle(html: string, url: string) {
-  const mdResult = await Defuddle(html, url, { markdown: true });
-  const htmlResult = await Defuddle(html, url, { markdown: false });
+  const result = await Defuddle(html, url, { separateMarkdown: true });
   return {
-    title: mdResult.title || htmlResult.title || url,
-    author: mdResult.author || htmlResult.author || null,
-    markdown: sanitizeMarkdown(mdResult.content),
-    sanitizedHtml: sanitize(htmlResult.content),
-    wordCount: mdResult.wordCount,
+    title: result.title || url,
+    author: result.author || null,
+    markdown: sanitizeMarkdown(result.contentMarkdown ?? ""),
+    sanitizedHtml: sanitize(result.content),
+    wordCount: result.wordCount,
   };
+}
+
+export function scrubSanitizedHtmlRemoteImages(
+  html: string,
+  rewrites: ReadonlyMap<string, string>,
+): string {
+  if (html.trim().length === 0) return html;
+  return sanitizeHtmlFragment(html, rewrites).trim();
 }
 
 const MIN_USABLE_WORDS = 25;
@@ -2898,7 +3174,7 @@ export function extractUrl(
         );
       }
 
-      const rawOEmbed = yield* Effect.tryPromise({
+      const rawOEmbedResult = yield* Effect.tryPromise({
         try: () =>
           fetcher.fetchOEmbedJson !== undefined
             ? fetcher.fetchOEmbedJson(oembedUrl)
@@ -2931,6 +3207,10 @@ export function extractUrl(
           });
         },
       });
+      const rawOEmbed =
+        typeof rawOEmbedResult === "string"
+          ? rawOEmbedResult
+          : rawOEmbedResult.html;
 
       const oembed = yield* Effect.try({
         try: () =>
@@ -2981,7 +3261,7 @@ export function extractUrl(
       );
     }
 
-    const rawHtml = yield* Effect.tryPromise({
+    const fetchedHtml = yield* Effect.tryPromise({
       try: () => fetcher.fetchHtml(canonicalUrl),
       catch: (err) => {
         if (err instanceof FetchFailed) {
@@ -3008,12 +3288,20 @@ export function extractUrl(
         });
       },
     });
+    const rawHtml =
+      typeof fetchedHtml === "string" ? fetchedHtml : fetchedHtml.html;
+    const resolvedBaseUrl =
+      typeof fetchedHtml === "string" ||
+      fetchedHtml.finalUrl === undefined ||
+      fetchedHtml.finalUrl.trim().length === 0
+        ? canonicalUrl
+        : fetchedHtml.finalUrl;
 
     let extracted = yield* Effect.tryPromise({
-      try: () => runDefuddle(rawHtml, canonicalUrl),
+      try: () => runDefuddle(rawHtml, resolvedBaseUrl),
       catch: (err) =>
         new IngestionError({
-          url: canonicalUrl,
+          url: resolvedBaseUrl,
           stage: "extract",
           message:
             err instanceof Error ? err.message : "Defuddle extraction failed",
@@ -3027,33 +3315,51 @@ export function extractUrl(
       extracted.wordCount < MIN_USABLE_WORDS &&
       fetcher.fetchRenderedHtml !== undefined
     ) {
-      const renderedHtml = yield* Effect.tryPromise({
-        try: () =>
-          fetcher.fetchRenderedHtml?.(canonicalUrl) ?? Promise.resolve(""),
-        catch: (err) =>
-          new IngestionError({
-            url: canonicalUrl,
-            stage: "fallback",
-            message:
-              err instanceof Error ? err.message : "Rendered fallback failed",
-            code: "network_error",
-          }),
+      const renderedOutcome = yield* Effect.promise(async () => {
+        try {
+          const result = await fetcher.fetchRenderedHtml?.(resolvedBaseUrl);
+          if (result === undefined) return null;
+          const html = typeof result === "string" ? result : result.html;
+          const candidateFinalUrl =
+            typeof result === "string" ? undefined : result.finalUrl?.trim();
+          if (html.trim().length === 0) return null;
+
+          let validatedBaseUrl = resolvedBaseUrl;
+          if (candidateFinalUrl !== undefined && candidateFinalUrl.length > 0) {
+            const syncCheck = resolveTargetSyncCheck(candidateFinalUrl);
+            if (!syncCheck.ok) return null;
+            if (fetcher.lookup !== undefined) {
+              const checked = await resolveAndValidateTarget(
+                candidateFinalUrl,
+                fetcher.lookup,
+              );
+              if (!checked.ok) return null;
+              validatedBaseUrl = checked.target.url.toString();
+            } else {
+              validatedBaseUrl = candidateFinalUrl;
+            }
+          }
+          return { html, baseUrl: validatedBaseUrl };
+        } catch {
+          return null;
+        }
       });
-      if (renderedHtml.trim().length > 0) {
-        const fallbackResult = yield* Effect.tryPromise({
-          try: () => runDefuddle(renderedHtml, canonicalUrl),
-          catch: (err) =>
-            new IngestionError({
-              url: canonicalUrl,
-              stage: "fallback",
-              message:
-                err instanceof Error
-                  ? err.message
-                  : "Fallback extraction failed",
-              code: "extract_error",
-            }),
+
+      if (renderedOutcome !== null) {
+        const fallbackResult = yield* Effect.promise(async () => {
+          try {
+            return await runDefuddle(
+              renderedOutcome.html,
+              renderedOutcome.baseUrl,
+            );
+          } catch {
+            return null;
+          }
         });
-        if (fallbackResult.wordCount > extracted.wordCount) {
+        if (
+          fallbackResult !== null &&
+          fallbackResult.wordCount > extracted.wordCount
+        ) {
           extracted = fallbackResult;
           extractedWith = "defuddle_playwright";
         }
