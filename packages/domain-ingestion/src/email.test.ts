@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { deflateRawSync, deflateSync } from "node:zlib";
 import { parseInboundNewsletter } from "@almetia/connectors";
+import { projectMarkdownToReaderText } from "@almetia/schemas";
 import {
   buildEmailImportBatchWithAttachments,
   downloadAttachmentBytesGuarded,
@@ -426,5 +428,37 @@ describe("@almetia/domain-ingestion email attachments", () => {
     expect(built.batch.documents[0]?.htmlContent).toBe(
       "Before Visible chart after",
     );
+  });
+
+  test("escapes unresolved cid alt text as literal Markdown and preserves legacy fallback Document identity without Message-ID", async () => {
+    const html =
+      '<p><img src="cid:missing-heading@example" alt="# Literal heading" /></p><p>Follow up paragraph.</p>';
+    const from = '"Research Desk" <editor@trusted.example>';
+    const subject = "No Message ID Dispatch";
+
+    const parsed = parseInboundNewsletter({
+      from,
+      to: ["abc2345678@inbox.almetia.com"],
+      subject,
+      html,
+    });
+
+    const expectedLegacyKey = createHash("sha256")
+      .update(`${from}\0${subject}\0Follow up paragraph.`, "utf8")
+      .digest("hex")
+      .slice(0, 24);
+    expect(parsed.batch.documents[0]?.externalId).toBe(
+      `newsletter:${expectedLegacyKey}`,
+    );
+
+    const built = await buildEmailImportBatchWithAttachments({
+      parsedNewsletter: parsed,
+      emailKey: "email_cid_literal_heading",
+      attachments: [],
+    });
+    const body = built.batch.documents[0]?.htmlContent ?? "";
+    const projected = projectMarkdownToReaderText(body);
+    expect(projected.plainText).toContain("# Literal heading");
+    expect(projected.blocks[0]?.kind).toBe("paragraph");
   });
 });

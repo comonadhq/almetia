@@ -2326,7 +2326,10 @@ export function stripUnresolvedEmbeddedImagePlaceholders(
     out += markdown.slice(cursor, occ.fullStart);
     const closeBracket = findMatchingCloseBracket(markdown, occ.fullStart + 1);
     if (closeBracket !== -1 && closeBracket < occ.destStart) {
-      out += markdown.slice(occ.fullStart + 2, closeBracket);
+      const rawAlt = markdown
+        .slice(occ.fullStart + 2, closeBracket)
+        .replace(/\\([\\`*_{}[\]()#+\-.!>~|])/g, "$1");
+      out += rawAlt.replace(/([\\`*_{}[\]()#+\-.!>~|])/g, "\\$1");
     }
     cursor = occ.fullEnd;
   }

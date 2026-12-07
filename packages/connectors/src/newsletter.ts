@@ -592,6 +592,11 @@ interface DomNodeLike {
 
 export interface HtmlToCleanMarkdownOptions {
   readonly resolveImageSrc?: (rawSrc: string) => string | null;
+  readonly preserveUnresolvedCidAlt?: boolean | undefined;
+}
+
+function escapeMarkdownLiteralText(text: string): string {
+  return text.replace(/([\\`*_{}[\]()#+\-.!>~|])/g, "\\$1");
 }
 
 function extractRankedSrcsetUrls(rawSrcset: string | null): readonly string[] {
@@ -703,13 +708,15 @@ function formatMarkdownImage(
       break;
     }
   }
-  const alt = (node.getAttribute("alt") ?? "")
-    .replace(/\s+/g, " ")
-    .trim()
-    .replace(/([[\]])/g, "\\$1");
+  const rawAlt = (node.getAttribute("alt") ?? "").replace(/\s+/g, " ").trim();
+  const alt = rawAlt.replace(/([[\]])/g, "\\$1");
   if (safeSrc === null) {
-    if (alt.length > 0 && candidates.some((c) => /^cid:/i.test(c))) {
-      return alt;
+    if (
+      options?.preserveUnresolvedCidAlt !== false &&
+      rawAlt.length > 0 &&
+      candidates.some((c) => /^cid:/i.test(c))
+    ) {
+      return escapeMarkdownLiteralText(rawAlt);
     }
     return "";
   }
@@ -910,16 +917,26 @@ export function parseInboundNewsletter(
   const projectAlias = recipient?.projectAlias ?? null;
   const author = parseSenderName(parsed.from);
 
-  const markdownBody =
-    parsed.html && parsed.html.trim().length > 0
-      ? htmlToCleanMarkdown(parsed.html)
-      : (parsed.text ?? "").trim();
+  const hasHtml = Boolean(parsed.html && parsed.html.trim().length > 0);
+  const markdownBody = hasHtml
+    ? htmlToCleanMarkdown(parsed.html ?? "")
+    : (parsed.text ?? "").trim();
+
+  const messageId = parsed.messageId?.trim();
+  const identityBody =
+    messageId && messageId.length > 0
+      ? ""
+      : hasHtml
+        ? htmlToCleanMarkdown(parsed.html ?? "", undefined, {
+            preserveUnresolvedCidAlt: false,
+          })
+        : markdownBody;
 
   const stableKey =
-    parsed.messageId?.trim() ||
+    messageId ||
     createHash("sha256")
       .update(
-        `${parsed.from}\0${parsed.subject}\0${markdownBody.slice(0, 500)}`,
+        `${parsed.from}\0${parsed.subject}\0${identityBody.slice(0, 500)}`,
         "utf8",
       )
       .digest("hex")
