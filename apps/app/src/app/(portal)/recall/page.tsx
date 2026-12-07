@@ -46,8 +46,8 @@ import {
   type SavedReflectNote,
 } from "@/components/review/reflect-card";
 import {
-  advanceReviewSession,
   applyQueuedEventsToPlan,
+  applyReviewAction,
   countRemainingByMode,
   createInitialReviewSessionState,
   type ReviewModeFilter,
@@ -303,7 +303,7 @@ function DailyReviewWorkspace() {
   const [submitting, setSubmitting] = useState(false);
   const [flushing, setFlushing] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [session, dispatch] = useReducer(advanceReviewSession, undefined, () =>
+  const [session, dispatch] = useReducer(applyReviewAction, undefined, () =>
     createInitialReviewSessionState(),
   );
   const loadSeqRef = useRef(0);

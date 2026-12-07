@@ -34,13 +34,15 @@ export interface ReviewSessionState {
   readonly modeFilter: ReviewModeFilter;
   readonly completedKeys: readonly string[];
   readonly skippedKeys: readonly string[];
+  readonly lastSkippedKey: string | null;
+  readonly skipToken: number;
   readonly revealed: boolean;
   readonly revealedKeys: readonly string[];
   readonly completedCount: number;
   readonly itemStartedAtMs: number;
 }
 
-export type ReviewAction =
+export type ReviewSessionCommand =
   | {
       readonly type: "load";
       readonly plan: DailyReviewPlan;
@@ -64,6 +66,12 @@ export type ReviewAction =
   | {
       readonly type: "skip_current";
       readonly key: string;
+      readonly nowMs?: number | undefined;
+    }
+  | {
+      readonly type: "undo_skip";
+      readonly key: string;
+      readonly skipToken?: number | undefined;
       readonly nowMs?: number | undefined;
     }
   | {
@@ -112,6 +120,8 @@ export function createInitialReviewSessionState(
     modeFilter: "all",
     completedKeys: [],
     skippedKeys: [],
+    lastSkippedKey: null,
+    skipToken: 0,
     revealed: false,
     revealedKeys: [],
     completedCount: 0,
@@ -223,9 +233,16 @@ export function countRemainingByMode(state: ReviewSessionState): {
   };
 }
 
-export function advanceReviewSession(
+export function countRemainingForMode(
   state: ReviewSessionState,
-  action: ReviewAction,
+  mode: ReviewModeFilter = state.modeFilter,
+): number {
+  return countRemainingByMode(state)[mode];
+}
+
+export function applyReviewAction(
+  state: ReviewSessionState,
+  action: ReviewSessionCommand,
 ): ReviewSessionState {
   switch (action.type) {
     case "load":
@@ -234,6 +251,8 @@ export function advanceReviewSession(
         modeFilter: action.modeFilter ?? state.modeFilter,
         completedKeys: [],
         skippedKeys: [],
+        lastSkippedKey: null,
+        skipToken: state.skipToken + 1,
         revealed: false,
         revealedKeys: [],
         completedCount: state.completedCount,
@@ -273,6 +292,8 @@ export function advanceReviewSession(
       return {
         ...state,
         completedKeys: [...state.completedKeys, action.key],
+        lastSkippedKey: null,
+        skipToken: state.skipToken + 1,
         revealed: completedCurrent ? false : state.revealed,
         revealedKeys: state.revealedKeys.filter((key) => key !== action.key),
         completedCount: state.completedCount + 1,
@@ -282,19 +303,61 @@ export function advanceReviewSession(
       };
     }
     case "skip_current": {
-      if (state.skippedKeys.includes(action.key)) {
+      if (
+        state.skippedKeys.includes(action.key) ||
+        state.completedKeys.includes(action.key)
+      ) {
+        return state;
+      }
+      const existsInPlan = buildReviewSessionItems(state.plan).some(
+        (entry) => entry.key === action.key,
+      );
+      if (!existsInPlan) {
         return state;
       }
       return {
         ...state,
         skippedKeys: [...state.skippedKeys, action.key],
+        lastSkippedKey: action.key,
+        skipToken: state.skipToken + 1,
         revealed: false,
         revealedKeys: state.revealedKeys.filter((key) => key !== action.key),
         itemStartedAtMs: action.nowMs ?? Date.now(),
       };
     }
+    case "undo_skip": {
+      if (
+        state.lastSkippedKey === null ||
+        state.lastSkippedKey !== action.key
+      ) {
+        return state;
+      }
+      if (
+        action.skipToken !== undefined &&
+        action.skipToken !== state.skipToken
+      ) {
+        return state;
+      }
+      if (
+        state.completedKeys.includes(action.key) ||
+        !state.skippedKeys.includes(action.key)
+      ) {
+        return state;
+      }
+      return {
+        ...state,
+        skippedKeys: state.skippedKeys.filter((key) => key !== action.key),
+        lastSkippedKey: null,
+        skipToken: state.skipToken + 1,
+        revealed: false,
+        itemStartedAtMs: action.nowMs ?? Date.now(),
+      };
+    }
     case "reset":
-      return createInitialReviewSessionState(action.nowMs);
+      return {
+        ...createInitialReviewSessionState(action.nowMs),
+        skipToken: state.skipToken + 1,
+      };
     default: {
       const unhandled: never = action;
       return unhandled;
