@@ -2120,6 +2120,7 @@ function findMatchingCloseParen(source: string, openParenIdx: number): number {
   }
 
   let depth = 1;
+  let inTitle = false;
   let inQuote: '"' | "'" | null = null;
   while (i < source.length && depth > 0 && source[i] !== "\n") {
     const ch = source[i];
@@ -2129,6 +2130,17 @@ function findMatchingCloseParen(source: string, openParenIdx: number): number {
     }
     if (inQuote !== null) {
       if (ch === inQuote) inQuote = null;
+    } else if (!inTitle) {
+      if (ch === " " || ch === "\t") {
+        if (depth === 1) {
+          inTitle = true;
+        }
+      } else if (ch === "(") {
+        depth += 1;
+      } else if (ch === ")") {
+        depth -= 1;
+        if (depth === 0) return i;
+      }
     } else if (ch === '"' || ch === "'") {
       inQuote = ch;
     } else if (ch === "(") {

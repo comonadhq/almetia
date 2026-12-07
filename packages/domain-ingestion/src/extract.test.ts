@@ -1810,4 +1810,43 @@ describe("@almetia/domain-ingestion", () => {
     expect(Date.now() - t1).toBeLessThan(150);
     expect(finalErr).toBeInstanceOf(FetchFailed);
   });
+
+  test("extracts and rewrites Markdown image destinations containing apostrophes while preserving quoted titles", () => {
+    const md = [
+      "![cover](https://cdn.example/o'reilly.png)",
+      "![titled](https://cdn.example/o'reilly-2.png \"O'Reilly (2026) Cover\")",
+      "![single](https://cdn.example/d'angelo.png 'Caption with ) paren')",
+    ].join("\n\n");
+
+    expect(extractMarkdownImageUrls(md)).toEqual([
+      "https://cdn.example/o'reilly.png",
+      "https://cdn.example/o'reilly-2.png",
+      "https://cdn.example/d'angelo.png",
+    ]);
+
+    const rewritten = rewriteMarkdownImageUrls(
+      md,
+      new Map([
+        [
+          "https://cdn.example/o'reilly.png",
+          "almetia-media:11111111-1111-4111-8111-111111111111",
+        ],
+        [
+          "https://cdn.example/o'reilly-2.png",
+          "almetia-media:22222222-2222-4222-8222-222222222222",
+        ],
+        [
+          "https://cdn.example/d'angelo.png",
+          "almetia-media:33333333-3333-4333-8333-333333333333",
+        ],
+      ]),
+    );
+    expect(rewritten).toBe(
+      [
+        "![cover](almetia-media:11111111-1111-4111-8111-111111111111)",
+        '![titled](almetia-media:22222222-2222-4222-8222-222222222222 "O\'Reilly (2026) Cover")',
+        "![single](almetia-media:33333333-3333-4333-8333-333333333333 'Caption with ) paren')",
+      ].join("\n\n"),
+    );
+  });
 });
