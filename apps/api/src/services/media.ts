@@ -34,7 +34,17 @@ import {
   storageKeyFor,
   UNATTACHED_MEDIA_TTL_HOURS,
 } from "@almetia/schemas";
-import { and, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
+import {
+  and,
+  eq,
+  gt,
+  inArray,
+  isNotNull,
+  isNull,
+  lte,
+  or,
+  sql,
+} from "drizzle-orm";
 import { z } from "zod";
 import {
   type FetchLike,
@@ -1212,18 +1222,32 @@ export async function finalizeMediaUpload(
           return { kind: "expired" };
         }
 
-        const [existingMatch] = await tx
-          .select()
-          .from(documentMedia)
-          .where(
-            and(
-              eq(documentMedia.spaceId, principal.spaceId),
-              eq(documentMedia.contentHash, actualHash),
-              eq(documentMedia.status, "ready"),
-              isNull(documentMedia.deletedAt),
-            ),
-          )
-          .limit(1);
+        const lockedExisting = await tx.execute<{ readonly id: string }>(
+          sql`select id
+              from public.document_media
+              where space_id = ${principal.spaceId}::uuid
+                and content_hash = ${actualHash}
+                and status = 'ready'
+                and deleted_at is null
+              limit 1
+              for update`,
+        );
+        const existingId = lockedExisting[0]?.id;
+        const [existingMatch] =
+          existingId === undefined
+            ? []
+            : await tx
+                .select()
+                .from(documentMedia)
+                .where(
+                  and(
+                    eq(documentMedia.spaceId, principal.spaceId),
+                    eq(documentMedia.id, existingId),
+                    eq(documentMedia.status, "ready"),
+                    isNull(documentMedia.deletedAt),
+                  ),
+                )
+                .limit(1);
 
         let canonicalWinner = existingMatch;
         if (
@@ -1231,7 +1255,7 @@ export async function finalizeMediaUpload(
           canonicalWinner.expiresAt !== null &&
           canonicalWinner.expiresAt.getTime() <= nowDate.getTime()
         ) {
-          await tx
+          const retiredUnattached = await tx
             .update(documentMedia)
             .set({
               deletedAt: nowDate,
@@ -1243,9 +1267,34 @@ export async function finalizeMediaUpload(
                 eq(documentMedia.spaceId, principal.spaceId),
                 eq(documentMedia.id, canonicalWinner.id),
                 isNull(documentMedia.deletedAt),
+                isNotNull(documentMedia.expiresAt),
+                lte(documentMedia.expiresAt, nowDate),
+                sql`not exists (
+                  select 1
+                  from public.document_media_links l
+                  where l.space_id = ${documentMedia.spaceId}
+                    and l.media_id = ${documentMedia.id}
+                )`,
               ),
-            );
-          canonicalWinner = undefined;
+            )
+            .returning({ id: documentMedia.id });
+          if (retiredUnattached.length > 0) {
+            canonicalWinner = undefined;
+          } else {
+            const [reloaded] = await tx
+              .select()
+              .from(documentMedia)
+              .where(
+                and(
+                  eq(documentMedia.spaceId, principal.spaceId),
+                  eq(documentMedia.id, canonicalWinner.id),
+                  eq(documentMedia.status, "ready"),
+                  isNull(documentMedia.deletedAt),
+                ),
+              )
+              .limit(1);
+            canonicalWinner = reloaded;
+          }
         }
 
         if (canonicalWinner !== undefined) {

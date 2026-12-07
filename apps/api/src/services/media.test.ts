@@ -388,4 +388,119 @@ describe("Document Media DB locking, concurrency, and privilege invariants", () 
     }
     expect(updateErrCode).toBe("42501");
   });
+
+  test("concurrent dedup finalize does not retire a canonical unattached media row that another transaction just attached", async () => {
+    const { userId, spaceId, documentId: doc1 } = await seedSpaceDocSnapshot();
+    const doc2Rows = await spaceDb.client<{ readonly id: string }[]>`
+      insert into public.documents (space_id, kind, title)
+      values (${spaceId}::uuid, 'web', 'B06 Dedup Doc 2')
+      returning id
+    `;
+    const doc2 = doc2Rows[0]?.id;
+    if (doc2 === undefined) {
+      throw new Error("Expected second Document row");
+    }
+
+    const principal = makeOwnerPrincipal(userId, spaceId);
+    const pngBytes = makeValidPng(96, 64, 33);
+    const contentHash = createHash("sha256").update(pngBytes).digest("hex");
+    const m1Id = randomUUID();
+    const m1Key = `${spaceId}/${m1Id}`;
+    createdStorageKeys.push(m1Key);
+
+    const nowMs = Date.now();
+    const m1ExpiresIso = new Date(nowMs + 30_000).toISOString();
+    await spaceDb.client`
+      insert into public.document_media (
+        id, space_id, storage_key, content_hash, mime_type, byte_size, width, height, origin, status, expires_at
+      ) values (
+        ${m1Id}::uuid, ${spaceId}::uuid, ${m1Key}, ${contentHash},
+        'image/png', ${pngBytes.byteLength}, 96, 64, 'upload', 'ready', ${m1ExpiresIso}::timestamptz
+      )
+    `;
+
+    const reserve2 = await reserveMediaUpload(
+      spaceDb,
+      principal,
+      {
+        mimeType: "image/png",
+        byteSize: pngBytes.byteLength,
+        origin: "upload",
+        documentId: doc2,
+      },
+      {
+        supabaseUrl: "http://storage.local",
+        supabaseServiceRoleKey: "service-key",
+        fetchFn: async () =>
+          new Response(
+            JSON.stringify({
+              url: "/object/upload/sign/document-media/key2?token=tok2",
+              token: "tok2",
+            }),
+            { status: 200 },
+          ),
+      },
+    );
+    expect(reserve2.kind).toBe("ok");
+    if (reserve2.kind !== "ok") return;
+    createdStorageKeys.push(reserve2.value.storageKey);
+
+    let markAttachLocked: (() => void) | null = null;
+    const attachLocked = new Promise<void>((resolve) => {
+      markAttachLocked = resolve;
+    });
+    let releaseAttach: (() => void) | null = null;
+    const allowAttachCommit = new Promise<void>((resolve) => {
+      releaseAttach = resolve;
+    });
+
+    const attachTx = spaceDb.client.begin(async (tx) => {
+      await tx`
+        insert into public.document_media_links (space_id, media_id, document_id)
+        values (${spaceId}::uuid, ${m1Id}::uuid, ${doc1}::uuid)
+      `;
+      if (markAttachLocked !== null) markAttachLocked();
+      await allowAttachCommit;
+    });
+
+    await attachLocked;
+
+    const finalizePromise = finalizeMediaUpload(
+      spaceDb,
+      principal,
+      { mediaId: reserve2.value.mediaId },
+      {
+        supabaseUrl: "http://storage.local",
+        supabaseServiceRoleKey: "service-key",
+        nowMs: () => nowMs + 60_000,
+        fetchFn: async () =>
+          new Response(new Uint8Array(pngBytes), { status: 200 }),
+      },
+    );
+
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    if (releaseAttach !== null) releaseAttach();
+
+    const [, finalizeRes] = await Promise.all([attachTx, finalizePromise]);
+    expect(finalizeRes.kind).toBe("ok");
+    if (finalizeRes.kind !== "ok") return;
+    expect(finalizeRes.value.deduplicated).toBe(true);
+    expect(finalizeRes.value.media.id).toBe(m1Id);
+
+    const m1Row = await spaceDb.client<
+      { readonly deleted_at: Date | null; readonly expires_at: Date | null }[]
+    >`
+      select deleted_at, expires_at
+      from public.document_media
+      where space_id = ${spaceId}::uuid and id = ${m1Id}::uuid
+    `;
+    expect(m1Row[0]).toEqual({ deleted_at: null, expires_at: null });
+
+    const m1Purges = await spaceDb.client<{ readonly count: number }[]>`
+      select count(*)::int as count
+      from private.document_media_purge_queue
+      where storage_key = ${m1Key}
+    `;
+    expect(m1Purges[0]?.count).toBe(0);
+  });
 });
