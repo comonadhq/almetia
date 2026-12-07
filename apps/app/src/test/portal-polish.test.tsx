@@ -927,4 +927,158 @@ describe("B05/S1 portal polish, Highlights paging, copy scrub, layouts, and head
       screen.getByRole("heading", { level: 3, name: "Sibling Subsection" }),
     ).toBeTruthy();
   });
+
+  test("Highlights preserves loaded pages after editing, deleting, and capturing on a Load more page [criterion:B05-HIGHLIGHTS-1] [control:b05-highlights-refresh-pages]", async () => {
+    const user = userEvent.setup();
+    let page1Items = [
+      makeHighlight({
+        id: "40000000-0000-4000-8000-000000000701",
+        text: "Row 1 on page one",
+      }),
+      makeHighlight({
+        id: "40000000-0000-4000-8000-000000000702",
+        text: "Row 2 on page one",
+      }),
+    ];
+    let page2Items = [
+      makeHighlight({
+        id: "40000000-0000-4000-8000-000000000703",
+        text: "Row 36 on page two",
+      }),
+      makeHighlight({
+        id: "40000000-0000-4000-8000-000000000704",
+        text: "Row 37 to delete on page two",
+      }),
+    ];
+
+    installFetchMock((url, init) => {
+      if (url.includes("/trpc/projects.list")) {
+        return trpcOk({ projects: [] });
+      }
+      if (url.includes("/trpc/learning.listEnrolmentsForSubjects")) {
+        return trpcOk({ enrolments: [] });
+      }
+      if (url.includes("/trpc/highlights.updateStandalone")) {
+        const input = z
+          .object({ id: z.string(), text: z.string() })
+          .parse(readTrpcInput(url, init));
+        page2Items = page2Items.map((item) =>
+          item.id === input.id ? { ...item, text: input.text } : item,
+        );
+        const updated = page2Items.find((item) => item.id === input.id);
+        return trpcOk({ highlight: updated });
+      }
+      if (url.includes("/trpc/highlights.delete")) {
+        const input = z
+          .object({ id: z.string() })
+          .parse(readTrpcInput(url, init));
+        page2Items = page2Items.filter((item) => item.id !== input.id);
+        return trpcOk({
+          highlightId: input.id,
+          deletedAt: "2026-12-07T17:00:00.000Z",
+          recallCardsDeleted: 0,
+          enrolmentsDeleted: 0,
+        });
+      }
+      if (url.includes("/trpc/highlights.createStandalone")) {
+        const input = z
+          .object({ text: z.string() })
+          .parse(readTrpcInput(url, init));
+        const created = makeHighlight({
+          id: "40000000-0000-4000-8000-000000000705",
+          text: input.text,
+        });
+        const all = [created, ...page1Items, ...page2Items];
+        page1Items = all.slice(0, 2);
+        page2Items = all.slice(2);
+        return trpcOk({
+          highlight: created,
+          deduplicated: false,
+          recallCardCreated: false,
+        });
+      }
+      if (url.includes("/trpc/highlights.list")) {
+        const parsed = z
+          .object({ cursor: z.string().optional() })
+          .safeParse(readTrpcInput(url, init));
+        if (parsed.success && parsed.data.cursor === "cursor-p2") {
+          return trpcOk({ highlights: page2Items, nextCursor: null });
+        }
+        return trpcOk({
+          highlights: page1Items,
+          nextCursor: page2Items.length > 0 ? "cursor-p2" : null,
+        });
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+
+    const { default: HighlightsPage } =
+      await import("@/app/(portal)/highlights/page");
+    render(<HighlightsPage />);
+
+    await screen.findByText("Row 1 on page one");
+    await user.click(screen.getByRole("button", { name: "Load more" }));
+    await screen.findByText("Row 36 on page two");
+    expect(screen.getByText("Saved passages (4)")).toBeTruthy();
+
+    const row36Card = screen
+      .getByText("Row 36 on page two")
+      .closest('[data-slot="card"]');
+    if (!(row36Card instanceof HTMLElement)) {
+      throw new Error("Expected Row 36 card");
+    }
+    await user.click(within(row36Card).getByRole("button", { name: "Edit" }));
+    const editDialog = await screen.findByRole("dialog", {
+      name: "Edit Standalone Highlight",
+    });
+    const passageInput = within(editDialog).getByRole("textbox", {
+      name: "Passage text",
+    });
+    await user.clear(passageInput);
+    await user.type(passageInput, "Row 36 updated on page two");
+    await user.click(
+      within(editDialog).getByRole("button", { name: "Save changes" }),
+    );
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", { name: "Edit Standalone Highlight" }),
+      ).toBeNull();
+    });
+    await screen.findByText("Row 36 updated on page two");
+    expect(screen.getByText("Saved passages (4)")).toBeTruthy();
+
+    const row37Card = screen
+      .getByText("Row 37 to delete on page two")
+      .closest('[data-slot="card"]');
+    if (!(row37Card instanceof HTMLElement)) {
+      throw new Error("Expected Row 37 card");
+    }
+    await user.click(within(row37Card).getByRole("button", { name: "Delete" }));
+    const deleteDialog = await screen.findByRole("alertdialog");
+    await user.click(
+      within(deleteDialog).getByRole("button", { name: "Delete Highlight" }),
+    );
+    await waitFor(() => {
+      expect(screen.queryByText("Row 37 to delete on page two")).toBeNull();
+    });
+    expect(screen.getByText("Row 36 updated on page two")).toBeTruthy();
+    expect(screen.getByText("Saved passages (3)")).toBeTruthy();
+
+    await user.click(screen.getByRole("button", { name: "New highlight" }));
+    const captureDialog = await screen.findByRole("dialog", {
+      name: "Capture Standalone Highlight",
+    });
+    await user.type(
+      within(captureDialog).getByRole("textbox", { name: "Passage text" }),
+      "Newly captured row on expanded view",
+    );
+    await user.click(
+      within(captureDialog).getByRole("button", {
+        name: "Save Standalone Highlight",
+      }),
+    );
+    await screen.findByText("Newly captured row on expanded view");
+    expect(screen.getByText("Row 36 updated on page two")).toBeTruthy();
+    expect(screen.getByText("Saved passages (4)")).toBeTruthy();
+  });
 });

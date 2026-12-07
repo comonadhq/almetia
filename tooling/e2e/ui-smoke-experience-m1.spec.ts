@@ -148,32 +148,33 @@ smokeTest.describe("Almetia UI axe smoke: Milestone M1 experience", () => {
           const [docSpace] = await seedDb.client<{ space_id: string }[]>`
             select space_id from public.documents where id = ${unreadDoc.document.id}
           `;
-          if (docSpace !== undefined) {
-            await seedDb.client`
-              update public.documents
-              set author = 'Donella H. Meadows', fetch_status = 'ready'
-              where id = ${unreadDoc.document.id}
-            `;
-            await seedDb.client`
-              update public.documents
-              set author = 'Peter C. Brown', fetch_status = 'ready'
-              where id = ${evergreenDoc.document.id}
-            `;
-            await seedDb.client`
-              insert into public.document_snapshots (
-                space_id, document_id, markdown_content, sanitized_html, extracted_with, content_hash, captured_at
-              )
-              values (
-                ${docSpace.space_id},
-                ${unreadDoc.document.id},
-                ${"## Systems Overview\n\n#### Deep Leverage\n\nFeedback loops govern how resilient systems correct drift over time."},
-                '<p>Systems Overview</p>',
-                'defuddle',
-                ${`m1-snap-${unique}`},
-                now()
-              )
-            `;
+          if (docSpace === undefined) {
+            throw new Error("Expected seeded document space_id");
           }
+          await seedDb.client`
+            update public.documents
+            set author = 'Donella H. Meadows', fetch_status = 'ready'
+            where id = ${unreadDoc.document.id}
+          `;
+          await seedDb.client`
+            update public.documents
+            set author = 'Peter C. Brown', fetch_status = 'ready'
+            where id = ${evergreenDoc.document.id}
+          `;
+          await seedDb.client`
+            insert into public.document_snapshots (
+              space_id, document_id, markdown_content, sanitized_html, extracted_with, content_hash, captured_at
+            )
+            values (
+              ${docSpace.space_id},
+              ${unreadDoc.document.id},
+              ${"## Systems Overview\n\n#### Deep Leverage\n\nFeedback loops govern how resilient systems correct drift over time."},
+              '<p>Systems Overview</p>',
+              'defuddle',
+              ${`m1-snap-${unique}`},
+              now()
+            )
+          `;
         } finally {
           await seedDb.close();
         }
@@ -303,10 +304,34 @@ smokeTest.describe("Almetia UI axe smoke: Milestone M1 experience", () => {
         const trpcRequests: string[] = [];
         const v1Requests: string[] = [];
         const pageErrors: string[] = [];
+        const recordedRecallRatings: number[] = [];
         page.on("request", (req) => {
           const pathname = new URL(req.url()).pathname;
           if (pathname.startsWith("/trpc/")) trpcRequests.push(pathname);
           if (pathname.startsWith("/v1/")) v1Requests.push(pathname);
+          if (pathname === "/trpc/review.recordEvents") {
+            const rawBody = req.postData();
+            if (rawBody !== null) {
+              const eventSchema = z.object({
+                mode: z.string(),
+                rating: z.number().int().optional(),
+              });
+              const parsed = z
+                .object({
+                  json: z.object({ events: z.array(eventSchema) }).optional(),
+                  events: z.array(eventSchema).optional(),
+                })
+                .safeParse(JSON.parse(rawBody));
+              const events = parsed.success
+                ? (parsed.data.json?.events ?? parsed.data.events ?? [])
+                : [];
+              for (const event of events) {
+                if (event.mode === "recall" && event.rating !== undefined) {
+                  recordedRecallRatings.push(event.rating);
+                }
+              }
+            }
+          }
         });
         page.on("pageerror", (err) => {
           pageErrors.push(err.message);
@@ -407,6 +432,7 @@ smokeTest.describe("Almetia UI axe smoke: Milestone M1 experience", () => {
             }),
           ).toBeVisible();
         }
+        expect(recordedRecallRatings).toEqual([1, 2, 3, 4]);
 
         const rediscoverTab = page.getByRole("tab", {
           name: /^Rediscover\s+/i,
@@ -489,17 +515,43 @@ smokeTest.describe("Almetia UI axe smoke: Milestone M1 experience", () => {
         const loadMoreBtn = page.getByRole("button", { name: "Load more" });
         await expect(loadMoreBtn).toBeVisible();
         await loadMoreBtn.click();
+        const pageTwoPassage = page.getByText(
+          "M1 seeded standalone passage #01 for cursor paging proof.",
+        );
+        await expect(pageTwoPassage).toBeVisible();
+        await expect(page.getByText("Saved passages (28)")).toBeVisible();
+
+        const pageTwoCard = page
+          .locator('[data-slot="card"]')
+          .filter({
+            hasText:
+              "M1 seeded standalone passage #01 for cursor paging proof.",
+          })
+          .first();
+        await pageTwoCard.getByRole("button", { name: "Edit" }).click();
+        const pageTwoEditDialog = page.getByRole("dialog", {
+          name: "Edit Standalone Highlight",
+        });
+        await expect(pageTwoEditDialog).toBeVisible();
+        await pageTwoEditDialog
+          .getByRole("textbox", { name: "Passage text" })
+          .fill("M1 seeded standalone passage #01 updated on page two.");
+        await pageTwoEditDialog
+          .getByRole("button", { name: "Save changes" })
+          .click();
+        await expect(pageTwoEditDialog).toBeHidden();
         await expect(
           page.getByText(
-            "M1 seeded standalone passage #01 for cursor paging proof.",
+            "M1 seeded standalone passage #01 updated on page two.",
           ),
         ).toBeVisible();
+        await expect(page.getByText("Saved passages (28)")).toBeVisible();
 
         await page.getByRole("combobox", { name: "Project filter" }).click();
         await page.getByRole("option", { name: "Systems Mastery" }).click();
         await expect(
           page.getByText(
-            "M1 seeded standalone passage #01 for cursor paging proof.",
+            "M1 seeded standalone passage #01 updated on page two.",
           ),
         ).toBeVisible();
         await expect(
@@ -528,9 +580,7 @@ smokeTest.describe("Almetia UI axe smoke: Milestone M1 experience", () => {
         await expect(offPageDialog).toBeVisible();
         await expect(
           offPageDialog.getByRole("textbox", { name: "Passage text" }),
-        ).toHaveValue(
-          "M1 seeded standalone passage #01 for cursor paging proof.",
-        );
+        ).toHaveValue("M1 seeded standalone passage #01 updated on page two.");
         await page.keyboard.press("Escape");
         await expect(offPageDialog).toBeHidden();
 

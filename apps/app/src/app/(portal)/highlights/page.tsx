@@ -90,6 +90,7 @@ type ProvenanceFilter = "all" | HighlightProvenance;
 type LoadPhase = "idle" | "initial" | "more";
 
 const HIGHLIGHTS_PAGE_SIZE = 25;
+const ENROLMENT_BATCH_SIZE = 200;
 const ALL_PROJECTS_VALUE = "all";
 const EMPTY_HIGHLIGHTS: readonly HighlightItem[] = [];
 
@@ -104,6 +105,7 @@ interface HighlightPageState {
   readonly view: string;
   readonly items: readonly HighlightItem[];
   readonly nextCursor: string | null;
+  readonly pagesLoaded: number;
 }
 
 const DEFAULT_FILTER: HighlightViewFilter = {
@@ -167,7 +169,12 @@ function switchHighlightPage(
 ): HighlightPageState {
   return current.view === nextView
     ? current
-    : { view: nextView, items: EMPTY_HIGHLIGHTS, nextCursor: null };
+    : {
+        view: nextView,
+        items: EMPTY_HIGHLIGHTS,
+        nextCursor: null,
+        pagesLoaded: 0,
+      };
 }
 
 function mergeUniqueHighlights(
@@ -177,6 +184,82 @@ function mergeUniqueHighlights(
   const seen = new Set(existing.map((item) => item.id));
   const additions = incoming.filter((item) => !seen.has(item.id));
   return additions.length === 0 ? existing : [...existing, ...additions];
+}
+
+async function fetchHighlightPages(params: {
+  readonly client: ReturnType<typeof createApiClient>;
+  readonly filter: HighlightViewFilter;
+  readonly pagesToFetch: number;
+  readonly isCurrent: () => boolean;
+  readonly pageIndex?: number;
+  readonly cursor?: string | null;
+  readonly accumulated?: readonly HighlightItem[];
+}): Promise<{
+  readonly items: readonly HighlightItem[];
+  readonly nextCursor: string | null;
+  readonly pagesLoaded: number;
+} | null> {
+  const pageIndex = params.pageIndex ?? 0;
+  const cursor = params.cursor ?? null;
+  const accumulated = params.accumulated ?? EMPTY_HIGHLIGHTS;
+  const res = await listHighlights(params.client, {
+    ...(params.filter.origin !== "all" ? { origin: params.filter.origin } : {}),
+    ...(params.filter.origin !== "document" &&
+    params.filter.provenance !== "all"
+      ? { provenance: params.filter.provenance }
+      : {}),
+    ...(params.filter.projectId !== ALL_PROJECTS_VALUE
+      ? { projectId: params.filter.projectId }
+      : {}),
+    ...(params.filter.query.length > 0 ? { query: params.filter.query } : {}),
+    ...(cursor !== null ? { cursor } : {}),
+    limit: HIGHLIGHTS_PAGE_SIZE,
+  });
+  if (!params.isCurrent()) {
+    return null;
+  }
+  const merged = mergeUniqueHighlights(accumulated, res.highlights);
+  const pagesLoaded = pageIndex + 1;
+  if (res.nextCursor === null || pagesLoaded >= params.pagesToFetch) {
+    return { items: merged, nextCursor: res.nextCursor, pagesLoaded };
+  }
+  return fetchHighlightPages({
+    ...params,
+    pageIndex: pagesLoaded,
+    cursor: res.nextCursor,
+    accumulated: merged,
+  });
+}
+
+async function fetchActiveEnrolmentIds(
+  client: ReturnType<typeof createApiClient>,
+  highlightIds: readonly string[],
+): Promise<Set<string>> {
+  const batches: string[][] = [];
+  for (
+    let start = 0;
+    start < highlightIds.length;
+    start += ENROLMENT_BATCH_SIZE
+  ) {
+    batches.push(highlightIds.slice(start, start + ENROLMENT_BATCH_SIZE));
+  }
+  const responses = await Promise.all(
+    batches.map((batch) =>
+      listLearningEnrolmentsForSubjects(client, {
+        status: "active",
+        highlightIds: batch,
+      }),
+    ),
+  );
+  const enrolled = new Set<string>();
+  for (const res of responses) {
+    for (const enrolment of res.enrolments) {
+      if (enrolment.highlightId !== null && enrolment.status === "active") {
+        enrolled.add(enrolment.highlightId);
+      }
+    }
+  }
+  return enrolled;
 }
 
 function isSameStandaloneDraft(
@@ -1074,6 +1157,11 @@ export default function HighlightsPage() {
     view: INITIAL_VIEW_KEY,
     items: EMPTY_HIGHLIGHTS,
     nextCursor: null,
+    pagesLoaded: 0,
+  });
+  const loadedPagesRef = useRef<{ view: string; pagesLoaded: number }>({
+    view: INITIAL_VIEW_KEY,
+    pagesLoaded: 0,
   });
   const [loadPhase, setLoadPhase] = useState<LoadPhase>("initial");
   const loading = loadPhase === "initial";
@@ -1121,6 +1209,13 @@ export default function HighlightsPage() {
   const visibleHighlightsRef = useRef<readonly HighlightItem[]>([]);
 
   useEffect(() => {
+    loadedPagesRef.current = {
+      view: loadedPage.view,
+      pagesLoaded: loadedPage.pagesLoaded,
+    };
+  }, [loadedPage.pagesLoaded, loadedPage.view]);
+
+  useEffect(() => {
     visibleHighlightsRef.current = visibleHighlights;
   }, [visibleHighlights]);
 
@@ -1138,67 +1233,76 @@ export default function HighlightsPage() {
     };
   }, []);
 
-  const loadHighlightsForView = useCallback(
-    async (viewKey: string, cursor?: string) => {
+  const loadHighlightsWindow = useCallback(
+    async (
+      viewKey: string,
+      options?: {
+        readonly cursor?: string;
+        readonly pagesToFetch?: number;
+      },
+    ) => {
+      const cursor = options?.cursor;
       const isAppend = cursor !== undefined;
+      const pagesToFetch = isAppend
+        ? 1
+        : Math.max(1, options?.pagesToFetch ?? 1);
       const token = requestGuard.begin(viewKey);
       if (!requestGuard.isCurrent(token, viewKey)) {
         return;
       }
-      const { origin, provenance, projectId, query } =
-        filtersByKey.get(viewKey) ?? DEFAULT_FILTER;
+      const filter = filtersByKey.get(viewKey) ?? DEFAULT_FILTER;
       setLoadPhase(isAppend ? "more" : "initial");
       try {
         const client = createApiClient();
-        const res = await listHighlights(client, {
-          ...(origin !== "all" ? { origin } : {}),
-          ...(origin !== "document" && provenance !== "all"
-            ? { provenance }
-            : {}),
-          ...(projectId !== ALL_PROJECTS_VALUE ? { projectId } : {}),
-          ...(query.length > 0 ? { query } : {}),
-          ...(cursor !== undefined ? { cursor } : {}),
-          limit: HIGHLIGHTS_PAGE_SIZE,
+        const fetched = await fetchHighlightPages({
+          client,
+          filter,
+          pagesToFetch,
+          cursor: cursor ?? null,
+          isCurrent: () => requestGuard.isCurrent(token, viewKey),
         });
-        if (!requestGuard.isCurrent(token, viewKey)) {
+        if (fetched === null) {
           return;
         }
+        const nextPagesLoaded = isAppend
+          ? (loadedPagesRef.current.view === viewKey
+              ? loadedPagesRef.current.pagesLoaded
+              : 0) + fetched.pagesLoaded
+          : fetched.pagesLoaded;
+        loadedPagesRef.current = {
+          view: viewKey,
+          pagesLoaded: nextPagesLoaded,
+        };
         setLoadedPage((prev) =>
           isAppend && prev.view === viewKey
             ? {
                 view: viewKey,
-                items: mergeUniqueHighlights(prev.items, res.highlights),
-                nextCursor: res.nextCursor,
+                items: mergeUniqueHighlights(prev.items, fetched.items),
+                nextCursor: fetched.nextCursor,
+                pagesLoaded: prev.pagesLoaded + fetched.pagesLoaded,
               }
             : {
                 view: viewKey,
-                items: res.highlights,
-                nextCursor: res.nextCursor,
+                items: fetched.items,
+                nextCursor: fetched.nextCursor,
+                pagesLoaded: fetched.pagesLoaded,
               },
         );
-        if (res.highlights.length === 0) {
+        if (fetched.items.length === 0) {
           if (!isAppend && requestGuard.isCurrent(token, viewKey)) {
             setEnrolledHighlightIds(new Set());
           }
         } else {
           try {
-            const enrolmentsRes = await listLearningEnrolmentsForSubjects(
+            const activeIds = await fetchActiveEnrolmentIds(
               client,
-              {
-                status: "active",
-                highlightIds: res.highlights.map((hl) => hl.id),
-              },
+              fetched.items.map((hl) => hl.id),
             );
             if (requestGuard.isCurrent(token, viewKey)) {
               setEnrolledHighlightIds((prev) => {
                 const next = isAppend ? new Set(prev) : new Set<string>();
-                for (const enrolment of enrolmentsRes.enrolments) {
-                  if (
-                    enrolment.highlightId !== null &&
-                    enrolment.status === "active"
-                  ) {
-                    next.add(enrolment.highlightId);
-                  }
+                for (const id of activeIds) {
+                  next.add(id);
                 }
                 return next;
               });
@@ -1226,6 +1330,27 @@ export default function HighlightsPage() {
       }
     },
     [filtersByKey, requestGuard],
+  );
+
+  const loadHighlightsForView = useCallback(
+    async (viewKey: string, cursor?: string) => {
+      await loadHighlightsWindow(
+        viewKey,
+        cursor !== undefined ? { cursor } : undefined,
+      );
+    },
+    [loadHighlightsWindow],
+  );
+
+  const refreshLoadedHighlightsForView = useCallback(
+    async (viewKey: string) => {
+      const pagesToFetch =
+        loadedPagesRef.current.view === viewKey
+          ? Math.max(1, loadedPagesRef.current.pagesLoaded)
+          : 1;
+      await loadHighlightsWindow(viewKey, { pagesToFetch });
+    },
+    [loadHighlightsWindow],
   );
 
   useEffect(() => {
@@ -1344,6 +1469,9 @@ export default function HighlightsPage() {
     };
     const nextKey = buildFilterKey(normalizedFilter);
     filtersByKey.set(nextKey, normalizedFilter);
+    if (loadedPagesRef.current.view !== nextKey) {
+      loadedPagesRef.current = { view: nextKey, pagesLoaded: 0 };
+    }
     requestGuard.setActiveView(nextKey);
     setLoadedPage((prev) => switchHighlightPage(prev, nextKey));
     setLoadPhase("initial");
@@ -1452,7 +1580,7 @@ export default function HighlightsPage() {
               : "Standalone Highlight saved.",
           );
         },
-        loadHighlightsForView,
+        refreshLoadedHighlightsForView,
       );
     } catch (err) {
       const parsedConflict = parseTargetConflict(err);
@@ -1532,7 +1660,7 @@ export default function HighlightsPage() {
           await deleteHighlight(client, highlightId);
           toast.success("Highlight deleted.");
         },
-        loadHighlightsForView,
+        refreshLoadedHighlightsForView,
       );
     } catch (err) {
       toast.error(
@@ -1570,7 +1698,7 @@ export default function HighlightsPage() {
             type="button"
             variant="outline"
             size="sm"
-            onClick={() => void loadHighlightsForView(activeViewKey)}
+            onClick={() => void refreshLoadedHighlightsForView(activeViewKey)}
             disabled={loading || loadingMore}
           >
             <RefreshCw className="size-3.5" aria-hidden="true" />
@@ -1733,7 +1861,7 @@ export default function HighlightsPage() {
           }
           setEditDialogOpen(nextOpen);
         }}
-        onSaved={() => loadHighlightsForView(activeViewKey)}
+        onSaved={() => refreshLoadedHighlightsForView(activeViewKey)}
         onOpenExisting={(id) => void openEditById(id)}
       />
 
