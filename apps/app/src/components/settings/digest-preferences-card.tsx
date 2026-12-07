@@ -650,12 +650,12 @@ export function DigestPreferencesCard() {
   }
 
   return (
-    <Card id="study-digests">
+    <Card id="study-digests" className="scroll-mt-20">
       <CardHeader>
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <Mail className="size-4 text-muted-foreground" aria-hidden="true" />
-            <CardTitle>Study Digests</CardTitle>
+            <CardTitle level={2}>Study Digests</CardTitle>
           </div>
           <Badge variant={draft.enabled ? "evergreen" : "outline"}>
             {draft.enabled ? "Enabled" : "Paused"}

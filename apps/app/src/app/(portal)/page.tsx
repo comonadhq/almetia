@@ -56,6 +56,7 @@ import {
 import {
   formatCount,
   formatProvenanceLabel,
+  formatSourceLabel,
   provenanceBadgeVariant,
 } from "@/lib/portal-m2";
 import { normalizeTodayView, type TodayViewModel } from "@/lib/today-view";
@@ -595,7 +596,7 @@ function RecentCapturesSection({
                     aria-hidden="true"
                   />
                   <span className="truncate text-xs font-medium text-foreground">
-                    {capture.provider}
+                    {formatSourceLabel(capture.provider)}
                   </span>
                 </div>
                 <Badge

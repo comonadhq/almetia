@@ -75,11 +75,13 @@ import {
   CreateRecallCardInputSchema,
   DailyReviewQueryInputSchema,
   decodeDocumentListCursor,
+  decodeHighlightListCursor,
   DigestPreviewInputSchema,
   DigestSendTestInputSchema,
   DismissSuggestionInputSchema,
   DocumentProgressUpdateInputSchema,
   encodeDocumentListCursor,
+  encodeHighlightListCursor,
   ExportCreateInputSchema,
   ExportRestoreInputSchema,
   FeedIdInputSchema,
@@ -96,6 +98,7 @@ import {
   LearningListEnrolmentsInputSchema,
   LearningSetEnrolmentInputSchema,
   ListDocumentsInputSchema,
+  ListHighlightsInputSchema,
   ListPendingAgentReviewsInputSchema,
   MAX_CAPTURE_UPLOAD_BYTES,
   NoteBacklinksInputSchema,
@@ -131,7 +134,17 @@ import {
   WeeklyLoopInputSchema,
 } from "@almetia/schemas";
 import { TRPCError } from "@trpc/server";
-import { and, desc, eq, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
+import {
+  and,
+  desc,
+  eq,
+  ilike,
+  isNotNull,
+  isNull,
+  ne,
+  or,
+  sql,
+} from "drizzle-orm";
 import { Cause, Effect, Exit, Option } from "effect";
 import { z } from "zod";
 import {
@@ -588,14 +601,6 @@ const CreateHighlightInputSchema = z.strictObject({
 });
 
 const StandaloneHighlightDoorInputSchema = StandaloneHighlightCreateInputSchema;
-
-const ListHighlightsInputSchema = z.strictObject({
-  highlightId: z.uuid().optional(),
-  documentId: z.uuid().optional(),
-  origin: z.enum(["document", "standalone"]).optional(),
-  provenance: HighlightProvenanceSchema.optional(),
-  limit: z.coerce.number().int().min(1).max(100).default(50),
-});
 
 function unwrapLearningOutcome<T>(outcome: LearningOutcome<T>): T {
   switch (outcome.kind) {
@@ -4440,7 +4445,7 @@ export const appRouter = createTRPCRouter({
           tool: "highlights_list",
           title: "List Highlights",
           description:
-            "Lists Highlights in the active Space, optionally filtered by documentId, origin, or provenance.",
+            "Lists Highlights in the active Space, newest first, optionally filtered by highlightId, documentId, projectId, origin, provenance, or query. Pass nextCursor back as cursor to read the next page.",
           readOnly: true,
         },
         scope: "highlights:read",
@@ -4449,6 +4454,28 @@ export const appRouter = createTRPCRouter({
       })
       .input(ListHighlightsInputSchema.default({ limit: 50 }))
       .query(async ({ ctx, input }) => {
+        if (
+          input.projectId !== undefined &&
+          (!principalHasScope(ctx.principal, "projects:read") ||
+            (ctx.principal.grantId !== undefined &&
+              ctx.principal.grantOperations?.includes("projects:read") !==
+                true))
+        ) {
+          throw new TRPCError({
+            code: "FORBIDDEN",
+            message: "Missing required scope: projects:read",
+          });
+        }
+        const decodedCursor =
+          input.cursor !== undefined
+            ? decodeHighlightListCursor(input.cursor)
+            : null;
+        if (input.cursor !== undefined && decodedCursor === null) {
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message: "Invalid Highlight list cursor",
+          });
+        }
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const result = await runDomainEffect(
           withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
@@ -4463,6 +4490,48 @@ export const appRouter = createTRPCRouter({
               if (input.documentId !== undefined) {
                 conditions.push(eq(highlights.documentId, input.documentId));
               }
+              if (input.projectId !== undefined) {
+                const visibleProject = await tx
+                  .select({ id: projects.id })
+                  .from(projects)
+                  .where(
+                    and(
+                      eq(projects.spaceId, ctx.principal.spaceId),
+                      eq(projects.id, input.projectId),
+                      isNull(projects.deletedAt),
+                    ),
+                  )
+                  .limit(1);
+                if (visibleProject.length === 0) {
+                  return {
+                    page: [],
+                    hasMore: false,
+                    citations: {
+                      visibleProjectIds: new Set<string>(),
+                      documents: new Map(),
+                      highlights: new Map(),
+                      notes: new Map(),
+                    },
+                  };
+                }
+                const inheritedDocumentCondition =
+                  ctx.principal.grantId !== undefined
+                    ? sql`(${projectItems.documentId} = ${highlights.documentId} and ${highlights.documentId} in (select id from private.grant_document_ids('highlights:read') as id))`
+                    : sql`(${projectItems.documentId} = ${highlights.documentId} and exists (select 1 from ${documents} d where d.space_id = ${ctx.principal.spaceId}::uuid and d.id = ${highlights.documentId} and d.deleted_at is null))`;
+                conditions.push(
+                  sql`exists (
+                    select 1
+                    from ${projectItems}
+                    where ${projectItems.spaceId} = ${ctx.principal.spaceId}::uuid
+                      and ${projectItems.projectId} = ${input.projectId}::uuid
+                      and ${projectItems.deletedAt} is null
+                      and (
+                        ${projectItems.highlightId} = ${highlights.id}
+                        or ${inheritedDocumentCondition}
+                      )
+                  )`,
+                );
+              }
               if (input.origin === "standalone") {
                 conditions.push(isNull(highlights.documentId));
               } else if (input.origin === "document") {
@@ -4471,10 +4540,34 @@ export const appRouter = createTRPCRouter({
               if (input.provenance !== undefined) {
                 conditions.push(eq(highlights.provenance, input.provenance));
               }
+              const trimmedQuery = input.query?.trim();
+              if (trimmedQuery !== undefined && trimmedQuery.length > 0) {
+                const escaped = trimmedQuery.replace(/[%_\\]/g, "\\$&");
+                const pattern = `%${escaped}%`;
+                const queryPredicate = or(
+                  ilike(highlights.text, pattern),
+                  ilike(highlights.note, pattern),
+                  ilike(highlights.chapter, pattern),
+                  ilike(highlights.attributedTo, pattern),
+                  ilike(highlights.attributedWork, pattern),
+                  ilike(documents.title, pattern),
+                  ilike(documents.author, pattern),
+                );
+                if (queryPredicate !== undefined) {
+                  conditions.push(queryPredicate);
+                }
+              }
+              if (decodedCursor !== null) {
+                conditions.push(
+                  sql`(${highlights.createdAt}, ${highlights.id}) < (${decodedCursor.createdAt}::timestamptz, ${decodedCursor.id}::uuid)`,
+                );
+              }
               const rows = await tx
                 .select({
                   id: highlights.id,
                   documentId: highlights.documentId,
+                  documentTitle: documents.title,
+                  documentAuthor: documents.author,
                   text: highlights.text,
                   note: highlights.note,
                   color: highlights.color,
@@ -4488,17 +4581,28 @@ export const appRouter = createTRPCRouter({
                   anchor: highlights.anchor,
                   isFavorite: highlights.isFavorite,
                   createdAt: highlights.createdAt,
+                  cursorCreatedAt: sql<string>`to_char(${highlights.createdAt} at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
                 })
                 .from(highlights)
+                .leftJoin(
+                  documents,
+                  and(
+                    eq(documents.spaceId, ctx.principal.spaceId),
+                    eq(documents.id, highlights.documentId),
+                    isNull(documents.deletedAt),
+                  ),
+                )
                 .where(and(...conditions))
-                .orderBy(desc(highlights.createdAt))
-                .limit(input.limit);
+                .orderBy(desc(highlights.createdAt), desc(highlights.id))
+                .limit(input.limit + 1);
+              const page = rows.slice(0, input.limit);
+              const hasMore = rows.length > input.limit;
               const citations = await resolveVisibleCitations(
                 tx,
                 ctx.principal.spaceId,
-                { highlightIds: rows.map((row) => row.id) },
+                { highlightIds: page.map((row) => row.id) },
               );
-              return { rows, citations };
+              return { page, hasMore, citations };
             }),
           ),
           layer,
@@ -4509,7 +4613,8 @@ export const appRouter = createTRPCRouter({
             message: "Highlights lookup failed",
           });
         }
-        const { rows: highlightListRows, citations } = result.value;
+        const { page: highlightListRows, hasMore, citations } = result.value;
+        const lastRow = highlightListRows.at(-1);
         return {
           highlights: highlightListRows.map((row) => {
             const parsedProvenance = HighlightProvenanceSchema.safeParse(
@@ -4519,6 +4624,8 @@ export const appRouter = createTRPCRouter({
             return {
               id: row.id,
               documentId: row.documentId,
+              documentTitle: row.documentTitle ?? null,
+              documentAuthor: row.documentAuthor ?? null,
               text: row.text,
               note: row.note,
               color: row.color,
@@ -4554,6 +4661,13 @@ export const appRouter = createTRPCRouter({
                 ),
             };
           }),
+          nextCursor:
+            hasMore && lastRow !== undefined
+              ? encodeHighlightListCursor({
+                  createdAt: lastRow.cursorCreatedAt,
+                  id: lastRow.id,
+                })
+              : null,
         };
       }),
   }),
@@ -5309,7 +5423,10 @@ export const appRouter = createTRPCRouter({
       .query(async ({ ctx, input }) => {
         if (
           input.projectId !== undefined &&
-          !principalHasScope(ctx.principal, "projects:read")
+          (!principalHasScope(ctx.principal, "projects:read") ||
+            (ctx.principal.grantId !== undefined &&
+              ctx.principal.grantOperations?.includes("projects:read") !==
+                true))
         ) {
           throw new TRPCError({
             code: "FORBIDDEN",
@@ -5408,7 +5525,10 @@ export const appRouter = createTRPCRouter({
       .query(async ({ ctx, input }) => {
         if (
           input.projectId !== undefined &&
-          !principalHasScope(ctx.principal, "projects:read")
+          (!principalHasScope(ctx.principal, "projects:read") ||
+            (ctx.principal.grantId !== undefined &&
+              ctx.principal.grantOperations?.includes("projects:read") !==
+                true))
         ) {
           throw new TRPCError({
             code: "FORBIDDEN",
@@ -5745,7 +5865,10 @@ export const appRouter = createTRPCRouter({
       .query(async ({ ctx, input }) => {
         if (
           input.projectId !== undefined &&
-          !principalHasScope(ctx.principal, "projects:read")
+          (!principalHasScope(ctx.principal, "projects:read") ||
+            (ctx.principal.grantId !== undefined &&
+              ctx.principal.grantOperations?.includes("projects:read") !==
+                true))
         ) {
           throw new TRPCError({
             code: "FORBIDDEN",
@@ -5874,7 +5997,10 @@ export const appRouter = createTRPCRouter({
       .query(async ({ ctx, input }) => {
         if (
           input.projectId !== undefined &&
-          !principalHasScope(ctx.principal, "projects:read")
+          (!principalHasScope(ctx.principal, "projects:read") ||
+            (ctx.principal.grantId !== undefined &&
+              ctx.principal.grantOperations?.includes("projects:read") !==
+                true))
         ) {
           throw new TRPCError({
             code: "FORBIDDEN",

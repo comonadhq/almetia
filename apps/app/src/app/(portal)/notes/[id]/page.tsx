@@ -28,6 +28,7 @@ import {
   type OfflineNoteDraft,
   recoverAuthorizedOfflineSpaceId,
 } from "@/lib/offline-store";
+import { formatReadingStatusLabel } from "@/lib/portal-m2";
 
 type LoadStatus = "loading" | "ready" | "not_found" | "error";
 
@@ -105,7 +106,7 @@ export default function NoteDetailPage() {
             toType: "document",
             toId: doc.id,
             label: doc.title,
-            subtitle: doc.author ?? doc.readingStatus,
+            subtitle: doc.author ?? formatReadingStatusLabel(doc.readingStatus),
           });
         }
       }
@@ -117,7 +118,7 @@ export default function NoteDetailPage() {
             toType: "highlight",
             toId: hl.id,
             label: snippet,
-            subtitle: hl.attributedWork ?? "Highlight",
+            subtitle: hl.documentTitle ?? hl.attributedWork ?? "Highlight",
           });
         }
       }
@@ -128,7 +129,7 @@ export default function NoteDetailPage() {
             toType: "note",
             toId: item.id,
             label: item.title,
-            subtitle: `/${item.slug}`,
+            subtitle: "Evergreen Note",
           });
         }
       }
@@ -278,9 +279,6 @@ export default function NoteDetailPage() {
             <h1 className="text-2xl font-semibold tracking-tight text-foreground">
               {offlineDraft?.title ?? detail.note.title}
             </h1>
-            <p className="font-mono text-xs text-muted-foreground">
-              /{offlineDraft?.slug ?? detail.note.slug}
-            </p>
           </header>
 
           <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_320px]">

@@ -109,6 +109,7 @@ describe("tooling/ci-affected", () => {
       "tooling/ui-tokens.test.ts",
     ]);
     expect(readerRes.uiFiles).toEqual([
+      "tooling/e2e/ui-smoke-experience-m1.spec.ts",
       "tooling/e2e/ui-smoke-imports.spec.ts",
       "tooling/e2e/ui-smoke-interactions.spec.ts",
       "tooling/e2e/ui-smoke-routes-projects.spec.ts",
@@ -178,6 +179,23 @@ describe("tooling/ci-affected", () => {
     });
     expect(portalLayoutRes.ok).toBe(true);
     expect(portalLayoutRes.uiFiles).toEqual(graph.allUiFiles);
+
+    for (const experienceM1Input of [
+      "apps/app/src/app/(portal)/highlights/page.tsx",
+      "apps/app/src/app/(portal)/settings/page.tsx",
+      "apps/app/src/components/ghostreader/reader-margin-intelligence.tsx",
+    ]) {
+      const m1Res = selectAffectedTests({
+        eventName: "pull_request",
+        changedFiles: [experienceM1Input],
+        ...graph,
+        config,
+      });
+      expect(m1Res.ok).toBe(true);
+      expect(m1Res.uiFiles).toContain(
+        "tooling/e2e/ui-smoke-experience-m1.spec.ts",
+      );
+    }
 
     for (const mobileDiskInput of [
       "apps/mobile/app.json",

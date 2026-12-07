@@ -17,6 +17,7 @@ const USER_1 = "f1111111-1111-4111-8111-111111111111";
 const USER_2 = "f2222222-2222-4222-8222-222222222222";
 const USER_TODAY = "f3333333-3333-4333-8333-333333333333";
 const USER_LIBRARY = "f4444444-4444-4444-8444-444444444444";
+const USER_HIGHLIGHTS = "f5555555-5555-4555-8555-555555555555";
 
 const MCP_HEADERS = {
   "content-type": "application/json",
@@ -77,7 +78,7 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
   });
 
   afterAll(async () => {
-    await spaceDb.client`delete from auth.users where id in (${USER_1}, ${USER_2}, ${USER_TODAY}, ${USER_LIBRARY})`;
+    await spaceDb.client`delete from auth.users where id in (${USER_1}, ${USER_2}, ${USER_TODAY}, ${USER_LIBRARY}, ${USER_HIGHLIGHTS})`;
     await spaceDb.close();
   });
 
@@ -2112,6 +2113,540 @@ describe("apps/api all-three-doors parity and DOOR-1", () => {
     const pdfPage = PageSchema.parse(await pdfResp.json());
     expect(pdfPage.documents.map((doc) => doc.id).sort()).toEqual(
       expectedPdfIds,
+    );
+  });
+
+  test("highlights.list pages past 100 tied-timestamp Highlights across tRPC, REST, and MCP with projectId, query, hydrated Document metadata, off-page lookup, and RLS [criterion:B05-HIGHLIGHTS-1] [control:b05-highlights-paging]", async () => {
+    const hlSpaceId = await ensureUserSpace(
+      USER_HIGHLIGHTS,
+      "doors-highlights@almetia.test",
+    );
+    const jwtHl = await signUserJwt(USER_HIGHLIGHTS);
+    const app = createApiApp({
+      spaceDb,
+      jwks: { jwksUrl: "https://jwks.local/doors", fetchFn: jwksFetch },
+      jobTransport: createInMemoryJobTransport(),
+    });
+
+    const [docA] = await spaceDb.client<{ id: string }[]>`
+      insert into public.documents (space_id, kind, title, author, reading_status)
+      values (${hlSpaceId}, 'book', 'Deep Modules Handbook', 'John Ousterhout', 'later')
+      returning id
+    `;
+    const [docB] = await spaceDb.client<{ id: string }[]>`
+      insert into public.documents (space_id, kind, title, author, reading_status)
+      values (${hlSpaceId}, 'web', '100% Wildcard_Guide', 'Ada Lovelace', 'inbox')
+      returning id
+    `;
+    const [docWildcardDecoy] = await spaceDb.client<{ id: string }[]>`
+      insert into public.documents (space_id, kind, title, author, reading_status)
+      values (${hlSpaceId}, 'web', '100X WildcardXGuide', 'Decoy Author', 'inbox')
+      returning id
+    `;
+    const [projectActive] = await spaceDb.client<{ id: string }[]>`
+      insert into public.projects (space_id, name, description_markdown)
+      values (${hlSpaceId}, 'Architecture Focus', 'Core systems reading')
+      returning id
+    `;
+    const [projectOther] = await spaceDb.client<{ id: string }[]>`
+      insert into public.projects (space_id, name, description_markdown)
+      values (${hlSpaceId}, 'Private Ungranted Project', 'Not shared with agent')
+      returning id
+    `;
+    const [projectDeleted] = await spaceDb.client<{ id: string }[]>`
+      insert into public.projects (space_id, name, description_markdown, deleted_at)
+      values (${hlSpaceId}, 'Deleted Focus', 'Old', now())
+      returning id
+    `;
+    if (
+      docA === undefined ||
+      docB === undefined ||
+      docWildcardDecoy === undefined ||
+      projectActive === undefined ||
+      projectOther === undefined ||
+      projectDeleted === undefined
+    ) {
+      throw new Error("Expected seed rows for highlights.list test");
+    }
+
+    const tiedTs = "2026-12-07T12:00:00.123456Z";
+    const docAHighlights = await spaceDb.client<{ id: string }[]>`
+      insert into public.highlights (space_id, document_id, text, note, content_hash, created_at)
+      select ${hlSpaceId}, ${docA.id}, 'Module insight ' || n, 'Note ' || n, 'b05_doca_' || n, ${tiedTs}::timestamptz
+      from generate_series(1, 100) as n
+      returning id
+    `;
+    const docBHighlights = await spaceDb.client<{ id: string }[]>`
+      insert into public.highlights (space_id, document_id, text, note, content_hash, created_at)
+      select ${hlSpaceId}, ${docB.id}, 'Analytical engine quote ' || n, null, 'b05_docb_' || n, ${tiedTs}::timestamptz
+      from generate_series(1, 2) as n
+      returning id
+    `;
+    const decoyHighlights = await spaceDb.client<{ id: string }[]>`
+      insert into public.highlights (space_id, document_id, text, note, content_hash, created_at)
+      values (${hlSpaceId}, ${docWildcardDecoy.id}, '100X WildcardXGuide decoy quote', null, 'b05_decoy_1', ${tiedTs}::timestamptz)
+      returning id
+    `;
+    const standaloneHighlights = await spaceDb.client<{ id: string }[]>`
+      insert into public.highlights (
+        space_id,
+        document_id,
+        text,
+        provenance,
+        attributed_to,
+        attributed_work,
+        content_hash,
+        created_at
+      )
+      select
+        ${hlSpaceId},
+        null,
+        'Stoic remark ' || n,
+        'verified',
+        'Seneca',
+        'Moral Letters',
+        'b05_standalone_' || n,
+        ${tiedTs}::timestamptz
+      from generate_series(1, 3) as n
+      returning id
+    `;
+    const explicitStandaloneId = standaloneHighlights[0]?.id;
+    if (explicitStandaloneId === undefined) {
+      throw new Error("Expected standalone highlight seed row");
+    }
+
+    await spaceDb.client`
+      insert into public.project_items (space_id, project_id, document_id, highlight_id)
+      values
+        (${hlSpaceId}, ${projectActive.id}, ${docB.id}, null),
+        (${hlSpaceId}, ${projectActive.id}, null, ${explicitStandaloneId}),
+        (${hlSpaceId}, ${projectOther.id}, ${docA.id}, null),
+        (${hlSpaceId}, ${projectDeleted.id}, ${docA.id}, null)
+    `;
+
+    const allExpectedIds = [
+      ...docAHighlights.map((row) => row.id),
+      ...docBHighlights.map((row) => row.id),
+      ...decoyHighlights.map((row) => row.id),
+      ...standaloneHighlights.map((row) => row.id),
+    ].sort();
+    expect(allExpectedIds).toHaveLength(106);
+
+    const expectedDescIds = [...allExpectedIds].reverse();
+
+    const HighlightPageSchema = z.object({
+      highlights: z.array(
+        z.object({
+          id: z.string(),
+          documentId: z.string().nullable(),
+          documentTitle: z.string().nullable(),
+          documentAuthor: z.string().nullable(),
+          text: z.string(),
+        }),
+      ),
+      nextCursor: z.string().nullable(),
+    });
+
+    const readAllRestPages = async (
+      paramsObj: Record<string, string>,
+    ): Promise<{
+      readonly seen: z.infer<typeof HighlightPageSchema>["highlights"];
+      readonly pageSizes: number[];
+    }> => {
+      const seen: z.infer<typeof HighlightPageSchema>["highlights"] = [];
+      const pageSizes: number[] = [];
+      let cursor: string | null = null;
+      do {
+        const params = new URLSearchParams(paramsObj);
+        if (cursor !== null) params.set("cursor", cursor);
+        const resp = await app.request(`/v1/highlights?${params.toString()}`, {
+          headers: { authorization: `Bearer ${jwtHl}` },
+        });
+        expect(resp.status).toBe(200);
+        const page = HighlightPageSchema.parse(await resp.json());
+        seen.push(...page.highlights);
+        pageSizes.push(page.highlights.length);
+        cursor = page.nextCursor;
+      } while (cursor !== null);
+      return { seen, pageSizes };
+    };
+
+    for (const [limit, expectedSizes] of [
+      [100, [100, 6]],
+      [25, [25, 25, 25, 25, 6]],
+    ] as const) {
+      const { seen, pageSizes } = await readAllRestPages({
+        limit: String(limit),
+      });
+      expect(pageSizes).toEqual([...expectedSizes]);
+      expect(seen.map((row) => row.id)).toEqual(expectedDescIds);
+      const docARow = seen.find((row) => row.documentId === docA.id);
+      expect(docARow?.documentTitle).toBe("Deep Modules Handbook");
+      expect(docARow?.documentAuthor).toBe("John Ousterhout");
+      const standaloneRow = seen.find((row) => row.id === explicitStandaloneId);
+      expect(standaloneRow?.documentTitle).toBeNull();
+      expect(standaloneRow?.documentAuthor).toBeNull();
+    }
+
+    const projectExpectedIds = [
+      ...docBHighlights.map((row) => row.id),
+      explicitStandaloneId,
+    ].sort();
+    const projectRes = await readAllRestPages({
+      projectId: projectActive.id,
+      limit: "25",
+    });
+    expect(projectRes.seen.map((row) => row.id).sort()).toEqual(
+      projectExpectedIds,
+    );
+
+    const deletedProjectRes = await readAllRestPages({
+      projectId: projectDeleted.id,
+      limit: "25",
+    });
+    expect(deletedProjectRes.seen).toEqual([]);
+
+    const wildcardQueryRes = await readAllRestPages({
+      query: "100% Wildcard_Guide",
+      limit: "25",
+    });
+    expect(wildcardQueryRes.seen.map((row) => row.id).sort()).toEqual(
+      docBHighlights.map((row) => row.id).sort(),
+    );
+
+    const authorQueryRes = await readAllRestPages({
+      query: "Ousterhout",
+      limit: "60",
+    });
+    expect(authorQueryRes.pageSizes).toEqual([60, 40]);
+    expect(authorQueryRes.seen.map((row) => row.id).sort()).toEqual(
+      docAHighlights.map((row) => row.id).sort(),
+    );
+
+    const workQueryRes = await readAllRestPages({
+      query: "Moral Letters",
+      limit: "25",
+    });
+    expect(workQueryRes.seen.map((row) => row.id).sort()).toEqual(
+      standaloneHighlights.map((row) => row.id).sort(),
+    );
+
+    const offPageId = expectedDescIds.at(-1);
+    if (offPageId === undefined) throw new Error("Expected offPageId");
+    const directResp = await app.request(
+      `/v1/highlights?highlightId=${encodeURIComponent(offPageId)}&limit=1`,
+      { headers: { authorization: `Bearer ${jwtHl}` } },
+    );
+    expect(directResp.status).toBe(200);
+    const directPage = HighlightPageSchema.parse(await directResp.json());
+    expect(directPage.highlights.map((row) => row.id)).toEqual([offPageId]);
+
+    const badCursorResp = await app.request(
+      "/v1/highlights?cursor=not-a-cursor",
+      { headers: { authorization: `Bearer ${jwtHl}` } },
+    );
+    expect(badCursorResp.status).toBe(400);
+
+    const mcpSeen: string[] = [];
+    let mcpCursor: string | null = null;
+    let mcpId = 30;
+    do {
+      const mcpResp = await app.request("/mcp", {
+        method: "POST",
+        headers: { ...MCP_HEADERS, authorization: `Bearer ${jwtHl}` },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: mcpId++,
+          method: "tools/call",
+          params: {
+            name: "highlights_list",
+            arguments: {
+              limit: 60,
+              ...(mcpCursor !== null ? { cursor: mcpCursor } : {}),
+            },
+          },
+        }),
+      });
+      expect(mcpResp.status).toBe(200);
+      const rpc = z
+        .object({
+          result: z.object({
+            isError: z.boolean().optional(),
+            structuredContent: HighlightPageSchema.optional(),
+          }),
+        })
+        .parse(await mcpResp.json());
+      expect(rpc.result.isError).not.toBe(true);
+      const page = HighlightPageSchema.parse(rpc.result.structuredContent);
+      mcpSeen.push(...page.highlights.map((row) => row.id));
+      mcpCursor = page.nextCursor;
+    } while (mcpCursor !== null);
+    expect(mcpSeen).toEqual(expectedDescIds);
+
+    const trpcPage1Resp = await app.request(
+      `/trpc/highlights.list?input=${encodeURIComponent(
+        JSON.stringify({ json: { limit: 60 } }),
+      )}`,
+      { headers: { authorization: `Bearer ${jwtHl}` } },
+    );
+    expect(trpcPage1Resp.status).toBe(200);
+    const trpcPage1 = HighlightPageSchema.parse(
+      z
+        .object({ result: z.object({ data: z.object({ json: z.unknown() }) }) })
+        .parse(await trpcPage1Resp.json()).result.data.json,
+    );
+    expect(trpcPage1.highlights).toHaveLength(60);
+    expect(trpcPage1.nextCursor).not.toBeNull();
+    const trpcPage2Resp = await app.request(
+      `/trpc/highlights.list?input=${encodeURIComponent(
+        JSON.stringify({ json: { limit: 60, cursor: trpcPage1.nextCursor } }),
+      )}`,
+      { headers: { authorization: `Bearer ${jwtHl}` } },
+    );
+    expect(trpcPage2Resp.status).toBe(200);
+    const trpcPage2 = HighlightPageSchema.parse(
+      z
+        .object({ result: z.object({ data: z.object({ json: z.unknown() }) }) })
+        .parse(await trpcPage2Resp.json()).result.data.json,
+    );
+    expect(
+      [...trpcPage1.highlights, ...trpcPage2.highlights].map((row) => row.id),
+    ).toEqual(expectedDescIds);
+
+    const otherSpaceResp = await app.request(
+      `/v1/highlights?projectId=${encodeURIComponent(projectActive.id)}`,
+      { headers: { authorization: `Bearer ${jwt2}` } },
+    );
+    expect(otherSpaceResp.status).toBe(200);
+    expect(
+      HighlightPageSchema.parse(await otherSpaceResp.json()).highlights,
+    ).toEqual([]);
+
+    const narrowHlPat = "alm_pat_highlights_read_only_b05_test_123456";
+    await spaceDb.client`
+      insert into private.api_tokens (space_id, name, token_hash, scopes)
+      values (${hlSpaceId}, 'hl-only', ${sha256Hex(narrowHlPat)}, ${["highlights:read"]})
+    `;
+    const narrowAllowed = await app.request("/v1/highlights?limit=5", {
+      headers: { authorization: `Bearer ${narrowHlPat}` },
+    });
+    expect(narrowAllowed.status).toBe(200);
+    const narrowProjectDenied = await app.request(
+      `/v1/highlights?projectId=${encodeURIComponent(projectActive.id)}`,
+      { headers: { authorization: `Bearer ${narrowHlPat}` } },
+    );
+    expect(narrowProjectDenied.status).toBe(403);
+
+    const agentScopedPat = "alm_pat_highlights_agent_grant_b05_123456";
+    const [agentToken] = await spaceDb.client<{ id: string }[]>`
+      insert into private.api_tokens (space_id, name, token_hash, scopes)
+      values (
+        ${hlSpaceId},
+        'b05-agent-grant',
+        ${sha256Hex(agentScopedPat)},
+        ${["highlights:read", "projects:read", "documents:read"]}
+      )
+      returning id
+    `;
+    const grantCreateResp = await app.request("/v1/grants", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwtHl}`,
+      },
+      body: JSON.stringify({
+        projectIds: [projectActive.id],
+        operations: ["highlights:read", "projects:read"],
+        label: "B05 highlights agent",
+        expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+        credential: { kind: "pat", apiTokenId: agentToken?.id },
+      }),
+    });
+    expect(grantCreateResp.status).toBe(200);
+
+    const agentGrantedRest = await app.request(
+      `/v1/highlights?projectId=${encodeURIComponent(projectActive.id)}&limit=25`,
+      { headers: { authorization: `Bearer ${agentScopedPat}` } },
+    );
+    expect(agentGrantedRest.status).toBe(200);
+    const agentRestPage = HighlightPageSchema.parse(
+      await agentGrantedRest.json(),
+    );
+    expect(agentRestPage.highlights.map((row) => row.id).sort()).toEqual(
+      projectExpectedIds,
+    );
+    expect(
+      agentRestPage.highlights.every((row) => row.documentTitle === null),
+    ).toBe(true);
+
+    const agentHiddenDocTitleMcp = await app.request("/mcp", {
+      method: "POST",
+      headers: { ...MCP_HEADERS, authorization: `Bearer ${agentScopedPat}` },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 98,
+        method: "tools/call",
+        params: {
+          name: "highlights_list",
+          arguments: {
+            projectId: projectActive.id,
+            query: "100% Wildcard_Guide",
+          },
+        },
+      }),
+    });
+    expect(agentHiddenDocTitleMcp.status).toBe(200);
+    expect(
+      HighlightPageSchema.parse(
+        z
+          .object({ result: z.object({ structuredContent: z.unknown() }) })
+          .parse(await agentHiddenDocTitleMcp.json()).result.structuredContent,
+      ).highlights,
+    ).toEqual([]);
+
+    const agentGrantedMcp = await app.request("/mcp", {
+      method: "POST",
+      headers: { ...MCP_HEADERS, authorization: `Bearer ${agentScopedPat}` },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 99,
+        method: "tools/call",
+        params: {
+          name: "highlights_list",
+          arguments: {
+            projectId: projectActive.id,
+            query: "Analytical engine",
+          },
+        },
+      }),
+    });
+    expect(agentGrantedMcp.status).toBe(200);
+    const agentMcpPage = HighlightPageSchema.parse(
+      z
+        .object({ result: z.object({ structuredContent: z.unknown() }) })
+        .parse(await agentGrantedMcp.json()).result.structuredContent,
+    );
+    expect(agentMcpPage.highlights.map((row) => row.id).sort()).toEqual(
+      docBHighlights.map((row) => row.id).sort(),
+    );
+
+    const agentWithDocsPat = "alm_pat_highlights_agent_with_docs_b05_123456";
+    const [agentWithDocsToken] = await spaceDb.client<{ id: string }[]>`
+      insert into private.api_tokens (space_id, name, token_hash, scopes)
+      values (
+        ${hlSpaceId},
+        'b05-agent-with-docs',
+        ${sha256Hex(agentWithDocsPat)},
+        ${["highlights:read", "projects:read", "documents:read"]}
+      )
+      returning id
+    `;
+    const docsGrantResp = await app.request("/v1/grants", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwtHl}`,
+      },
+      body: JSON.stringify({
+        projectIds: [projectActive.id],
+        operations: ["highlights:read", "projects:read", "documents:read"],
+        label: "B05 highlights + docs agent",
+        expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+        credential: { kind: "pat", apiTokenId: agentWithDocsToken?.id },
+      }),
+    });
+    expect(docsGrantResp.status).toBe(200);
+    const agentWithDocsMcp = await app.request("/mcp", {
+      method: "POST",
+      headers: { ...MCP_HEADERS, authorization: `Bearer ${agentWithDocsPat}` },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 100,
+        method: "tools/call",
+        params: {
+          name: "highlights_list",
+          arguments: {
+            projectId: projectActive.id,
+            query: "100% Wildcard_Guide",
+          },
+        },
+      }),
+    });
+    expect(agentWithDocsMcp.status).toBe(200);
+    const agentWithDocsPage = HighlightPageSchema.parse(
+      z
+        .object({ result: z.object({ structuredContent: z.unknown() }) })
+        .parse(await agentWithDocsMcp.json()).result.structuredContent,
+    );
+    expect(agentWithDocsPage.highlights.map((row) => row.id).sort()).toEqual(
+      docBHighlights.map((row) => row.id).sort(),
+    );
+    expect(agentWithDocsPage.highlights[0]?.documentTitle).toBe(
+      "100% Wildcard_Guide",
+    );
+
+    const agentUngrantedProject = await app.request(
+      `/v1/highlights?projectId=${encodeURIComponent(projectOther.id)}&limit=25`,
+      { headers: { authorization: `Bearer ${agentScopedPat}` } },
+    );
+    expect(agentUngrantedProject.status).toBe(200);
+    expect(
+      HighlightPageSchema.parse(await agentUngrantedProject.json()).highlights,
+    ).toEqual([]);
+
+    const agentNoProjectsScopePat =
+      "alm_pat_highlights_agent_noproj_b05_123456";
+    const [agentNoProjToken] = await spaceDb.client<{ id: string }[]>`
+      insert into private.api_tokens (space_id, name, token_hash, scopes)
+      values (
+        ${hlSpaceId},
+        'b05-agent-no-projects',
+        ${sha256Hex(agentNoProjectsScopePat)},
+        ${["highlights:read", "projects:read"]}
+      )
+      returning id
+    `;
+    const narrowGrantResp = await app.request("/v1/grants", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${jwtHl}`,
+      },
+      body: JSON.stringify({
+        projectIds: [projectActive.id],
+        operations: ["highlights:read"],
+        label: "B05 narrow highlights agent",
+        expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+        credential: { kind: "pat", apiTokenId: agentNoProjToken?.id },
+      }),
+    });
+    expect(narrowGrantResp.status).toBe(200);
+    const agentNarrowDenied = await app.request(
+      `/v1/highlights?projectId=${encodeURIComponent(projectActive.id)}`,
+      { headers: { authorization: `Bearer ${agentNoProjectsScopePat}` } },
+    );
+    expect(agentNarrowDenied.status).toBe(403);
+
+    const trpcProjectQueryResp = await app.request(
+      `/trpc/highlights.list?input=${encodeURIComponent(
+        JSON.stringify({
+          json: {
+            projectId: projectActive.id,
+            query: "100% Wildcard_Guide",
+            limit: 25,
+          },
+        }),
+      )}`,
+      { headers: { authorization: `Bearer ${jwtHl}` } },
+    );
+    expect(trpcProjectQueryResp.status).toBe(200);
+    const trpcProjectQuery = HighlightPageSchema.parse(
+      z
+        .object({ result: z.object({ data: z.object({ json: z.unknown() }) }) })
+        .parse(await trpcProjectQueryResp.json()).result.data.json,
+    );
+    expect(trpcProjectQuery.highlights.map((row) => row.id).sort()).toEqual(
+      docBHighlights.map((row) => row.id).sort(),
     );
   });
 });

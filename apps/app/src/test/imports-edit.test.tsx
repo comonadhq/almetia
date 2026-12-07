@@ -322,6 +322,8 @@ describe("B16 portal /import uploads and Document Highlight edit/delete [criteri
           {
             id: HL_1,
             documentId: DOC_ID,
+            documentTitle: null,
+            documentAuthor: null,
             text: "Sidebar quote",
             note: "Old sidebar note",
             color: "amber",

@@ -63,7 +63,10 @@ export function NoteBacklinks({
   return (
     <Card>
       <CardHeader>
-        <CardTitle className="flex items-center justify-between gap-2 text-sm">
+        <CardTitle
+          level={2}
+          className="flex items-center justify-between gap-2 text-sm"
+        >
           <span className="inline-flex items-center gap-1.5">
             <ArrowUpLeft
               className="size-4 text-muted-foreground"

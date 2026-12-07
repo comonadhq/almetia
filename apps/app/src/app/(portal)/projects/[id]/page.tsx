@@ -89,8 +89,11 @@ import {
 } from "@/lib/api";
 import { createLatestRequestGuard } from "@/lib/latest-request";
 import {
+  formatBrainStatusLabel,
   formatCount,
   formatMembershipLabel,
+  formatReadingStatusLabel,
+  formatSourceLabel,
   membershipBadgeVariant,
 } from "@/lib/portal-m2";
 import { downloadExportZip } from "@/lib/zip";
@@ -518,6 +521,7 @@ function ProjectDocumentsSection({
         <ul className="flex flex-col gap-3">
           {documents.map((doc) => {
             const key = `doc:${doc.id}`;
+            const brainLabel = formatBrainStatusLabel(doc.brainStatus);
             return (
               <li key={doc.id}>
                 <Card>
@@ -542,17 +546,23 @@ function ProjectDocumentsSection({
                         </p>
                       ) : null}
                       <div className="mt-2 flex flex-wrap gap-1.5">
-                        <Badge
-                          variant={
-                            doc.brainStatus === "evergreen"
-                              ? "evergreen"
-                              : "default"
-                          }
-                        >
-                          {doc.brainStatus}
+                        {brainLabel !== null ? (
+                          <Badge
+                            variant={
+                              doc.brainStatus === "evergreen"
+                                ? "evergreen"
+                                : "primary"
+                            }
+                          >
+                            {brainLabel}
+                          </Badge>
+                        ) : null}
+                        <Badge variant="outline">
+                          {formatReadingStatusLabel(doc.readingStatus)}
                         </Badge>
-                        <Badge variant="outline">{doc.readingStatus}</Badge>
-                        <Badge variant="outline">{doc.kind}</Badge>
+                        <Badge variant="outline">
+                          {formatSourceLabel(doc.kind)}
+                        </Badge>
                       </div>
                     </div>
                     <Button
@@ -755,13 +765,16 @@ function ProjectNotesSection({
                   <CardContent className="flex flex-col gap-3 pt-4">
                     <div className="flex flex-wrap items-start justify-between gap-3">
                       <div className="min-w-0 flex-1">
-                        <p className="inline-flex items-center gap-2 text-sm font-semibold text-foreground">
+                        <Link
+                          href={`/notes/${note.id}`}
+                          className="inline-flex items-center gap-2 text-sm font-semibold text-foreground hover:underline"
+                        >
                           <BookText
                             className="size-4 shrink-0 text-evergreen"
                             aria-hidden="true"
                           />
                           <span>{note.title}</span>
-                        </p>
+                        </Link>
                         {note.bodyMarkdown.trim().length > 0 ? (
                           <MarkdownContent
                             content={note.bodyMarkdown}

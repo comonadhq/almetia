@@ -82,6 +82,11 @@ import {
 } from "@/lib/api";
 import { internalPath } from "@/lib/auth/internal-path";
 import { createLatestRequestGuard } from "@/lib/latest-request";
+import {
+  formatBrainStatusLabel,
+  formatReadingStatusLabel,
+  formatSourceLabel,
+} from "@/lib/portal-m2";
 
 type DocumentReaderLoadState =
   | { readonly kind: "loading"; readonly documentId: string }
@@ -549,7 +554,7 @@ function DocumentProjectsCard({
   return (
     <Card>
       <CardHeader>
-        <CardTitle className="flex items-center gap-2 text-sm">
+        <CardTitle level={2} className="flex items-center gap-2 text-sm">
           <FolderKanban className="size-4 text-foreground" aria-hidden="true" />
           <span>Projects</span>
         </CardTitle>
@@ -1044,14 +1049,28 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
           <article className="flex min-w-0 flex-col gap-5">
             <header className="border-b border-gray-alpha-100 pb-5">
               <div className="flex flex-wrap items-center gap-2">
-                {loadState.detail.document.brainStatus === "evergreen" ? (
-                  <Badge variant="evergreen">evergreen</Badge>
+                {formatBrainStatusLabel(
+                  loadState.detail.document.brainStatus,
+                ) !== null ? (
+                  <Badge
+                    variant={
+                      loadState.detail.document.brainStatus === "evergreen"
+                        ? "evergreen"
+                        : "primary"
+                    }
+                  >
+                    {formatBrainStatusLabel(
+                      loadState.detail.document.brainStatus,
+                    )}
+                  </Badge>
                 ) : null}
                 <Badge variant="outline">
-                  {loadState.detail.document.readingStatus}
+                  {formatReadingStatusLabel(
+                    loadState.detail.document.readingStatus,
+                  )}
                 </Badge>
                 <Badge variant="outline">
-                  {loadState.detail.document.kind}
+                  {formatSourceLabel(loadState.detail.document.kind)}
                 </Badge>
               </div>
               <h1 className="mt-3 font-serif text-3xl leading-tight font-semibold tracking-tight text-foreground">

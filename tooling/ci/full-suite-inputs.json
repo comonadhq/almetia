@@ -130,6 +130,19 @@
       "apps/app/src/app/**/settings/**",
       "apps/app/src/app/**/oauth/**",
       "apps/app/src/components/settings/**"
+    ],
+    "tooling/e2e/ui-smoke-experience-m1.spec.ts": [
+      "tooling/e2e/ui-smoke-experience-m1.spec.ts",
+      "apps/app/src/app/(portal)/**",
+      "apps/app/src/components/app-shell.tsx",
+      "apps/app/src/components/document-list-card.tsx",
+      "apps/app/src/components/ghostreader/**",
+      "apps/app/src/components/import/**",
+      "apps/app/src/components/notes/**",
+      "apps/app/src/components/projects/**",
+      "apps/app/src/components/reader/**",
+      "apps/app/src/components/review/**",
+      "apps/app/src/components/settings/**"
     ]
   },
   "pathTestMap": {

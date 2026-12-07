@@ -13,8 +13,6 @@ import {
   Button,
   Card,
   CardContent,
-  CardHeader,
-  CardTitle,
   Dialog,
   DialogBackdrop,
   DialogClose,
@@ -35,6 +33,7 @@ import {
   SelectItem,
   SelectTrigger,
   SelectValue,
+  Skeleton,
   Switch,
   SwitchThumb,
   Textarea,
@@ -48,11 +47,13 @@ import {
   Pencil,
   Plus,
   RefreshCw,
+  Search,
   Sparkles,
   Trash2,
+  X,
 } from "lucide-react";
 import Link from "next/link";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { buildDocumentReaderHref } from "@/components/document-list-card";
 import {
   addProjectItems,
@@ -72,9 +73,6 @@ import {
 import {
   createLatestRequestGuard,
   runWithViewRefresh,
-  selectViewItems,
-  switchViewItems,
-  type ViewItems,
 } from "@/lib/latest-request";
 import {
   formatProvenanceLabel,
@@ -89,6 +87,33 @@ import {
 
 type OriginFilter = "all" | "standalone" | "document";
 type ProvenanceFilter = "all" | HighlightProvenance;
+type LoadPhase = "idle" | "initial" | "more";
+
+const HIGHLIGHTS_PAGE_SIZE = 25;
+const ENROLMENT_BATCH_SIZE = 200;
+const ALL_PROJECTS_VALUE = "all";
+const EMPTY_HIGHLIGHTS: readonly HighlightItem[] = [];
+
+interface HighlightViewFilter {
+  readonly origin: OriginFilter;
+  readonly provenance: ProvenanceFilter;
+  readonly projectId: string;
+  readonly query: string;
+}
+
+interface HighlightPageState {
+  readonly view: string;
+  readonly items: readonly HighlightItem[];
+  readonly nextCursor: string | null;
+  readonly pagesLoaded: number;
+}
+
+const DEFAULT_FILTER: HighlightViewFilter = {
+  origin: "all",
+  provenance: "all",
+  projectId: ALL_PROJECTS_VALUE,
+  query: "",
+};
 
 const PROVENANCE_FILTER_ITEMS = [
   { value: "all", label: "All provenance" },
@@ -127,25 +152,114 @@ function draftFromHighlight(item: HighlightItem): StandaloneDraft {
   };
 }
 
-function buildFilterKey(
-  origin: OriginFilter,
-  provenance: ProvenanceFilter,
-): string {
-  return `${origin}:${origin === "document" ? "all" : provenance}`;
+function buildFilterKey(filter: HighlightViewFilter): string {
+  return JSON.stringify([
+    filter.origin,
+    filter.origin === "document" ? "all" : filter.provenance,
+    filter.projectId,
+    filter.query,
+  ]);
 }
 
-function parseFilterKey(key: string): {
-  readonly origin: OriginFilter;
-  readonly provenance: ProvenanceFilter;
-} {
-  const [rawOrigin, rawProvenance] = key.split(":");
-  const origin: OriginFilter =
-    rawOrigin === "standalone" || rawOrigin === "document" ? rawOrigin : "all";
-  const provenance: ProvenanceFilter =
-    rawProvenance !== undefined && isHighlightProvenance(rawProvenance)
-      ? rawProvenance
-      : "all";
-  return { origin, provenance };
+const INITIAL_VIEW_KEY = buildFilterKey(DEFAULT_FILTER);
+
+function switchHighlightPage(
+  current: HighlightPageState,
+  nextView: string,
+): HighlightPageState {
+  return current.view === nextView
+    ? current
+    : {
+        view: nextView,
+        items: EMPTY_HIGHLIGHTS,
+        nextCursor: null,
+        pagesLoaded: 0,
+      };
+}
+
+function mergeUniqueHighlights(
+  existing: readonly HighlightItem[],
+  incoming: readonly HighlightItem[],
+): readonly HighlightItem[] {
+  const seen = new Set(existing.map((item) => item.id));
+  const additions = incoming.filter((item) => !seen.has(item.id));
+  return additions.length === 0 ? existing : [...existing, ...additions];
+}
+
+async function fetchHighlightPages(params: {
+  readonly client: ReturnType<typeof createApiClient>;
+  readonly filter: HighlightViewFilter;
+  readonly pagesToFetch: number;
+  readonly isCurrent: () => boolean;
+  readonly pageIndex?: number;
+  readonly cursor?: string | null;
+  readonly accumulated?: readonly HighlightItem[];
+}): Promise<{
+  readonly items: readonly HighlightItem[];
+  readonly nextCursor: string | null;
+  readonly pagesLoaded: number;
+} | null> {
+  const pageIndex = params.pageIndex ?? 0;
+  const cursor = params.cursor ?? null;
+  const accumulated = params.accumulated ?? EMPTY_HIGHLIGHTS;
+  const res = await listHighlights(params.client, {
+    ...(params.filter.origin !== "all" ? { origin: params.filter.origin } : {}),
+    ...(params.filter.origin !== "document" &&
+    params.filter.provenance !== "all"
+      ? { provenance: params.filter.provenance }
+      : {}),
+    ...(params.filter.projectId !== ALL_PROJECTS_VALUE
+      ? { projectId: params.filter.projectId }
+      : {}),
+    ...(params.filter.query.length > 0 ? { query: params.filter.query } : {}),
+    ...(cursor !== null ? { cursor } : {}),
+    limit: HIGHLIGHTS_PAGE_SIZE,
+  });
+  if (!params.isCurrent()) {
+    return null;
+  }
+  const merged = mergeUniqueHighlights(accumulated, res.highlights);
+  const pagesLoaded = pageIndex + 1;
+  if (res.nextCursor === null || pagesLoaded >= params.pagesToFetch) {
+    return { items: merged, nextCursor: res.nextCursor, pagesLoaded };
+  }
+  return fetchHighlightPages({
+    ...params,
+    pageIndex: pagesLoaded,
+    cursor: res.nextCursor,
+    accumulated: merged,
+  });
+}
+
+async function fetchActiveEnrolmentIds(
+  client: ReturnType<typeof createApiClient>,
+  highlightIds: readonly string[],
+): Promise<Set<string>> {
+  const batches: string[][] = [];
+  for (
+    let start = 0;
+    start < highlightIds.length;
+    start += ENROLMENT_BATCH_SIZE
+  ) {
+    batches.push(highlightIds.slice(start, start + ENROLMENT_BATCH_SIZE));
+  }
+  const responses = await Promise.all(
+    batches.map((batch) =>
+      listLearningEnrolmentsForSubjects(client, {
+        status: "active",
+        highlightIds: batch,
+      }),
+    ),
+  );
+  const enrolled = new Set<string>();
+  for (const res of responses) {
+    for (const enrolment of res.enrolments) {
+      if (enrolment.highlightId !== null && enrolment.status === "active") {
+        enrolled.add(enrolment.highlightId);
+      }
+    }
+  }
+  return enrolled;
 }
 
 function isSameStandaloneDraft(
@@ -358,10 +472,17 @@ function HighlightCard({
           {item.documentId !== null ? (
             <Link
               href={buildDocumentReaderHref(item.documentId, "/highlights")}
-              className="inline-flex items-center gap-1 text-xs font-medium text-accent hover:underline"
+              className="inline-flex min-w-0 max-w-full items-center gap-1.5 text-xs font-medium text-accent hover:underline"
             >
-              <BookOpen className="size-3.5" aria-hidden="true" />
-              <span>Open Document</span>
+              <BookOpen className="size-3.5 shrink-0" aria-hidden="true" />
+              <span className="truncate">
+                {item.documentTitle ?? "Untitled Document"}
+              </span>
+              {item.documentAuthor ? (
+                <span className="truncate font-normal text-muted-foreground">
+                  · {item.documentAuthor}
+                </span>
+              ) : null}
             </Link>
           ) : null}
         </div>
@@ -770,7 +891,10 @@ function AssignHighlightProjectDialog({
   );
 }
 
-function StandaloneCaptureCard({
+function CaptureStandaloneDialog({
+  open,
+  onOpenChange,
+  sessionId,
   draft,
   onDraftChange,
   saving,
@@ -778,6 +902,9 @@ function StandaloneCaptureCard({
   onSubmit,
   onOpenExisting,
 }: {
+  readonly open: boolean;
+  readonly onOpenChange: (open: boolean) => void;
+  readonly sessionId: number;
   readonly draft: StandaloneDraft;
   readonly onDraftChange: React.Dispatch<React.SetStateAction<StandaloneDraft>>;
   readonly saving: boolean;
@@ -786,45 +913,223 @@ function StandaloneCaptureCard({
   readonly onOpenExisting: (highlightId: string) => void;
 }) {
   return (
-    <section aria-labelledby="capture-standalone-heading">
-      <h2 id="capture-standalone-heading" className="sr-only">
-        Capture Standalone Highlight
-      </h2>
-      <Card>
-        <CardHeader>
-          <CardTitle className="text-sm font-medium">
-            Capture Standalone Highlight
-          </CardTitle>
-        </CardHeader>
-        <CardContent>
-          <form onSubmit={onSubmit} className="flex flex-col gap-4">
-            {conflict !== null ? (
-              <TargetConflictAlert
-                conflict={conflict}
-                onOpenExisting={onOpenExisting}
-              />
-            ) : null}
-
-            <StandaloneHighlightFields
-              draft={draft}
-              onChange={onDraftChange}
-              disabled={saving}
-              noteDocumentKey="capture-standalone"
-              passagePlaceholder="Save a quote, excerpt, or passage without needing a full Document..."
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogBackdrop />
+      <DialogContent className="max-h-[90vh] max-w-xl overflow-y-auto">
+        <DialogTitle>Capture Standalone Highlight</DialogTitle>
+        <DialogDescription>
+          Save a quote, excerpt, or passage without needing a full Document.
+        </DialogDescription>
+        <form onSubmit={onSubmit} className="flex flex-col gap-4">
+          {conflict !== null ? (
+            <TargetConflictAlert
+              conflict={conflict}
+              onOpenExisting={onOpenExisting}
             />
+          ) : null}
 
-            <div className="flex justify-end">
-              <Button type="submit" disabled={saving}>
-                <Plus className="size-4" aria-hidden="true" />
-                <span>
-                  {saving ? "Saving..." : "Save Standalone Highlight"}
-                </span>
-              </Button>
-            </div>
-          </form>
+          <StandaloneHighlightFields
+            draft={draft}
+            onChange={onDraftChange}
+            disabled={saving}
+            noteDocumentKey={`capture-standalone:${String(sessionId)}`}
+            passagePlaceholder="Save a quote, excerpt, or passage without needing a full Document..."
+          />
+
+          <div className="mt-1 flex justify-end gap-2">
+            <DialogClose disabled={saving}>Cancel</DialogClose>
+            <Button type="submit" disabled={saving}>
+              <Plus className="size-4" aria-hidden="true" />
+              <span>{saving ? "Saving..." : "Save Standalone Highlight"}</span>
+            </Button>
+          </div>
+        </form>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function HighlightsSkeletonList() {
+  return (
+    <div
+      className="flex flex-col gap-3"
+      aria-busy="true"
+      aria-label="Loading Highlights"
+    >
+      <Card>
+        <CardContent className="flex flex-col gap-3 pt-4">
+          <Skeleton className="h-4 w-48" />
+          <Skeleton className="h-14 w-full" />
+          <Skeleton className="h-4 w-36" />
         </CardContent>
       </Card>
-    </section>
+      <Card>
+        <CardContent className="flex flex-col gap-3 pt-4">
+          <Skeleton className="h-4 w-56" />
+          <Skeleton className="h-14 w-full" />
+          <Skeleton className="h-4 w-28" />
+        </CardContent>
+      </Card>
+    </div>
+  );
+}
+
+function HighlightsFilterBar({
+  searchInput,
+  submittedQuery,
+  originFilter,
+  provenanceFilter,
+  projectFilter,
+  projects,
+  loading,
+  onSearchInputChange,
+  onSearchSubmit,
+  onClearSearch,
+  onOriginChange,
+  onProvenanceChange,
+  onProjectChange,
+}: {
+  readonly searchInput: string;
+  readonly submittedQuery: string;
+  readonly originFilter: OriginFilter;
+  readonly provenanceFilter: ProvenanceFilter;
+  readonly projectFilter: string;
+  readonly projects: readonly ProjectSummary[];
+  readonly loading: boolean;
+  readonly onSearchInputChange: (value: string) => void;
+  readonly onSearchSubmit: (event: React.FormEvent<HTMLFormElement>) => void;
+  readonly onClearSearch: () => void;
+  readonly onOriginChange: (next: OriginFilter) => void;
+  readonly onProvenanceChange: (next: ProvenanceFilter) => void;
+  readonly onProjectChange: (next: string) => void;
+}) {
+  const projectFilterItems = useMemo(
+    () => [
+      { value: ALL_PROJECTS_VALUE, label: "All Projects" },
+      ...projects.map((project) => ({
+        value: project.id,
+        label: project.name,
+      })),
+    ],
+    [projects],
+  );
+
+  return (
+    <Card>
+      <CardContent className="flex flex-col gap-4 pt-4">
+        <form
+          onSubmit={onSearchSubmit}
+          className="flex flex-col gap-2 sm:flex-row sm:items-end"
+        >
+          <Field className="min-w-0 flex-1">
+            <FieldLabel>Search highlights</FieldLabel>
+            <Input
+              value={searchInput}
+              onValueChange={onSearchInputChange}
+              placeholder="Search passages, notes, Document titles, or authors..."
+            />
+          </Field>
+          <div className="flex items-center gap-2">
+            <Button type="submit" variant="outline" disabled={loading}>
+              <Search className="size-4" aria-hidden="true" />
+              <span>Search</span>
+            </Button>
+            {submittedQuery.length > 0 || searchInput.length > 0 ? (
+              <Button
+                type="button"
+                variant="ghost"
+                disabled={loading}
+                onClick={onClearSearch}
+              >
+                <X className="size-4" aria-hidden="true" />
+                <span>Clear</span>
+              </Button>
+            ) : null}
+          </div>
+        </form>
+
+        <div className="flex flex-wrap items-end gap-3">
+          <Field>
+            <FieldLabel>Origin filter</FieldLabel>
+            <SegmentedControl
+              value={originFilter}
+              onValueChange={(next) => {
+                if (
+                  next === "all" ||
+                  next === "standalone" ||
+                  next === "document"
+                ) {
+                  onOriginChange(next);
+                }
+              }}
+            >
+              <SegmentedControlIndicator />
+              <SegmentedControlItem value="all">All</SegmentedControlItem>
+              <SegmentedControlItem value="standalone">
+                Standalone
+              </SegmentedControlItem>
+              <SegmentedControlItem value="document">
+                From Documents
+              </SegmentedControlItem>
+            </SegmentedControl>
+          </Field>
+
+          <Field className="w-52">
+            <FieldLabel>Project filter</FieldLabel>
+            <Select
+              items={projectFilterItems}
+              value={projectFilter}
+              onValueChange={(next) => {
+                if (typeof next === "string") {
+                  onProjectChange(next);
+                }
+              }}
+            >
+              <SelectTrigger>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {projectFilterItems.map((option) => (
+                  <SelectItem key={option.value} value={option.value}>
+                    {option.label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </Field>
+
+          <Field className="w-48">
+            <FieldLabel>Provenance filter</FieldLabel>
+            <Select
+              items={PROVENANCE_FILTER_ITEMS}
+              value={originFilter === "document" ? "all" : provenanceFilter}
+              disabled={originFilter === "document"}
+              onValueChange={(next) => {
+                if (next === "all") {
+                  onProvenanceChange("all");
+                } else if (
+                  typeof next === "string" &&
+                  isHighlightProvenance(next)
+                ) {
+                  onProvenanceChange(next);
+                }
+              }}
+            >
+              <SelectTrigger>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {PROVENANCE_FILTER_ITEMS.map((option) => (
+                  <SelectItem key={option.value} value={option.value}>
+                    {option.label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </Field>
+        </div>
+      </CardContent>
+    </Card>
   );
 }
 
@@ -832,12 +1137,38 @@ export default function HighlightsPage() {
   const [originFilter, setOriginFilter] = useState<OriginFilter>("all");
   const [provenanceFilter, setProvenanceFilter] =
     useState<ProvenanceFilter>("all");
-  const activeViewKey = buildFilterKey(originFilter, provenanceFilter);
+  const [projectFilter, setProjectFilter] =
+    useState<string>(ALL_PROJECTS_VALUE);
+  const [searchInput, setSearchInput] = useState("");
+  const [submittedQuery, setSubmittedQuery] = useState("");
 
-  const [loadedHighlights, setLoadedHighlights] = useState<
-    ViewItems<string, HighlightItem>
-  >({ view: "all:all", items: [] });
-  const [loading, setLoading] = useState(false);
+  const activeFilter: HighlightViewFilter = useMemo(
+    () => ({
+      origin: originFilter,
+      provenance: originFilter === "document" ? "all" : provenanceFilter,
+      projectId: projectFilter,
+      query: submittedQuery,
+    }),
+    [originFilter, provenanceFilter, projectFilter, submittedQuery],
+  );
+  const activeViewKey = buildFilterKey(activeFilter);
+
+  const [loadedPage, setLoadedPage] = useState<HighlightPageState>({
+    view: INITIAL_VIEW_KEY,
+    items: EMPTY_HIGHLIGHTS,
+    nextCursor: null,
+    pagesLoaded: 0,
+  });
+  const loadedPagesRef = useRef<{ view: string; pagesLoaded: number }>({
+    view: INITIAL_VIEW_KEY,
+    pagesLoaded: 0,
+  });
+  const [loadPhase, setLoadPhase] = useState<LoadPhase>("initial");
+  const loading = loadPhase === "initial";
+  const loadingMore = loadPhase === "more";
+  const [captureDialogOpen, setCaptureDialogOpen] = useState(false);
+  const captureDialogOpenRef = useRef(false);
+  const [captureSessionId, setCaptureSessionId] = useState(0);
   const [draft, setDraft] = useState<StandaloneDraft>(EMPTY_DRAFT);
   const [saving, setSaving] = useState(false);
   const [conflict, setConflict] = useState<TargetConflictInfo | null>(null);
@@ -859,17 +1190,42 @@ export default function HighlightsPage() {
   const [assignDialogOpen, setAssignDialogOpen] = useState(false);
 
   const [requestGuard] = useState(() =>
-    createLatestRequestGuard<string>("all:all"),
+    createLatestRequestGuard<string>(INITIAL_VIEW_KEY),
+  );
+  const [filtersByKey] = useState(
+    () =>
+      new Map<string, HighlightViewFilter>([
+        [INITIAL_VIEW_KEY, DEFAULT_FILTER],
+      ]),
   );
   const editLookupSeqRef = useRef(0);
   const activeEditSessionRef = useRef(0);
   const consumedEditParamRef = useRef<string | null>(null);
-  const visibleHighlights = selectViewItems(loadedHighlights, activeViewKey);
+
+  const visibleHighlights =
+    loadedPage.view === activeViewKey ? loadedPage.items : EMPTY_HIGHLIGHTS;
+  const visibleNextCursor =
+    loadedPage.view === activeViewKey ? loadedPage.nextCursor : null;
   const visibleHighlightsRef = useRef<readonly HighlightItem[]>([]);
+
+  useEffect(() => {
+    loadedPagesRef.current = {
+      view: loadedPage.view,
+      pagesLoaded: loadedPage.pagesLoaded,
+    };
+  }, [loadedPage.pagesLoaded, loadedPage.view]);
 
   useEffect(() => {
     visibleHighlightsRef.current = visibleHighlights;
   }, [visibleHighlights]);
+
+  useEffect(() => {
+    captureDialogOpenRef.current = captureDialogOpen;
+  }, [captureDialogOpen]);
+
+  useEffect(() => {
+    filtersByKey.set(activeViewKey, activeFilter);
+  }, [activeFilter, activeViewKey, filtersByKey]);
 
   useEffect(() => {
     return () => {
@@ -877,44 +1233,89 @@ export default function HighlightsPage() {
     };
   }, []);
 
-  const loadHighlightsForView = useCallback(
-    async (viewKey: string) => {
+  const loadHighlightsWindow = useCallback(
+    async (
+      viewKey: string,
+      options?: {
+        readonly cursor?: string;
+        readonly pagesToFetch?: number;
+      },
+    ) => {
+      const cursor = options?.cursor;
+      const isAppend = cursor !== undefined;
+      const pagesToFetch = isAppend
+        ? 1
+        : Math.max(1, options?.pagesToFetch ?? 1);
       const token = requestGuard.begin(viewKey);
       if (!requestGuard.isCurrent(token, viewKey)) {
         return;
       }
-      const { origin, provenance } = parseFilterKey(viewKey);
-      setLoading(true);
+      const filter = filtersByKey.get(viewKey) ?? DEFAULT_FILTER;
+      setLoadPhase(isAppend ? "more" : "initial");
       try {
         const client = createApiClient();
-        const res = await listHighlights(client, {
-          ...(origin !== "all" ? { origin } : {}),
-          ...(origin !== "document" && provenance !== "all"
-            ? { provenance }
-            : {}),
-          limit: 100,
+        const fetched = await fetchHighlightPages({
+          client,
+          filter,
+          pagesToFetch,
+          cursor: cursor ?? null,
+          isCurrent: () => requestGuard.isCurrent(token, viewKey),
         });
-        if (!requestGuard.isCurrent(token, viewKey)) {
+        if (fetched === null) {
           return;
         }
-        setLoadedHighlights({ view: viewKey, items: res.highlights });
-        const enrolmentsRes = await listLearningEnrolmentsForSubjects(client, {
-          status: "active",
-          highlightIds: res.highlights.map((hl) => hl.id),
-        }).catch(() => ({
-          enrolments: [],
-        }));
-        if (requestGuard.isCurrent(token, viewKey)) {
-          const activeIds = new Set<string>();
-          for (const enrolment of enrolmentsRes.enrolments) {
-            if (
-              enrolment.highlightId !== null &&
-              enrolment.status === "active"
-            ) {
-              activeIds.add(enrolment.highlightId);
+        const nextPagesLoaded = isAppend
+          ? (loadedPagesRef.current.view === viewKey
+              ? loadedPagesRef.current.pagesLoaded
+              : 0) + fetched.pagesLoaded
+          : fetched.pagesLoaded;
+        loadedPagesRef.current = {
+          view: viewKey,
+          pagesLoaded: nextPagesLoaded,
+        };
+        setLoadedPage((prev) =>
+          isAppend && prev.view === viewKey
+            ? {
+                view: viewKey,
+                items: mergeUniqueHighlights(prev.items, fetched.items),
+                nextCursor: fetched.nextCursor,
+                pagesLoaded: prev.pagesLoaded + fetched.pagesLoaded,
+              }
+            : {
+                view: viewKey,
+                items: fetched.items,
+                nextCursor: fetched.nextCursor,
+                pagesLoaded: fetched.pagesLoaded,
+              },
+        );
+        if (fetched.items.length === 0) {
+          if (!isAppend && requestGuard.isCurrent(token, viewKey)) {
+            setEnrolledHighlightIds(new Set());
+          }
+        } else {
+          try {
+            const activeIds = await fetchActiveEnrolmentIds(
+              client,
+              fetched.items.map((hl) => hl.id),
+            );
+            if (requestGuard.isCurrent(token, viewKey)) {
+              setEnrolledHighlightIds((prev) => {
+                const next = isAppend ? new Set(prev) : new Set<string>();
+                for (const id of activeIds) {
+                  next.add(id);
+                }
+                return next;
+              });
+            }
+          } catch (enrolmentErr) {
+            if (requestGuard.isCurrent(token, viewKey)) {
+              toast.error(
+                enrolmentErr instanceof Error
+                  ? enrolmentErr.message
+                  : "Could not load learning enrolment status.",
+              );
             }
           }
-          setEnrolledHighlightIds(activeIds);
         }
       } catch (err) {
         if (requestGuard.isCurrent(token, viewKey)) {
@@ -923,12 +1324,33 @@ export default function HighlightsPage() {
           );
         }
       } finally {
-        setLoading((prev) =>
-          requestGuard.isCurrent(token, viewKey) ? false : prev,
+        setLoadPhase((prev) =>
+          requestGuard.isCurrent(token, viewKey) ? "idle" : prev,
         );
       }
     },
-    [requestGuard],
+    [filtersByKey, requestGuard],
+  );
+
+  const loadHighlightsForView = useCallback(
+    async (viewKey: string, cursor?: string) => {
+      await loadHighlightsWindow(
+        viewKey,
+        cursor !== undefined ? { cursor } : undefined,
+      );
+    },
+    [loadHighlightsWindow],
+  );
+
+  const refreshLoadedHighlightsForView = useCallback(
+    async (viewKey: string) => {
+      const pagesToFetch =
+        loadedPagesRef.current.view === viewKey
+          ? Math.max(1, loadedPagesRef.current.pagesLoaded)
+          : 1;
+      await loadHighlightsWindow(viewKey, { pagesToFetch });
+    },
+    [loadHighlightsWindow],
   );
 
   useEffect(() => {
@@ -971,6 +1393,13 @@ export default function HighlightsPage() {
     setEditDialogOpen(true);
   }, []);
 
+  const openCaptureDialog = useCallback(() => {
+    editLookupSeqRef.current += 1;
+    captureDialogOpenRef.current = true;
+    setConflict(null);
+    setCaptureDialogOpen(true);
+  }, []);
+
   const openEditById = useCallback(
     async (highlightId: string) => {
       const seq = ++editLookupSeqRef.current;
@@ -978,7 +1407,9 @@ export default function HighlightsPage() {
         (item) => item.id === highlightId,
       );
       if (inCurrent !== undefined) {
-        openEditSession(inCurrent);
+        if (!captureDialogOpenRef.current) {
+          openEditSession(inCurrent);
+        }
         return;
       }
       try {
@@ -987,7 +1418,7 @@ export default function HighlightsPage() {
           highlightId,
           limit: 1,
         });
-        if (seq !== editLookupSeqRef.current) {
+        if (seq !== editLookupSeqRef.current || captureDialogOpenRef.current) {
           return;
         }
         const match = res.highlights.find((item) => item.id === highlightId);
@@ -1030,23 +1461,84 @@ export default function HighlightsPage() {
     }
   }, [openEditById]);
 
-  function handleOriginChange(nextOrigin: OriginFilter) {
-    const nextProvenance: ProvenanceFilter =
-      nextOrigin === "document" ? "all" : provenanceFilter;
-    const nextKey = buildFilterKey(nextOrigin, nextProvenance);
-    requestGuard.setActiveView(nextKey);
-    setLoadedHighlights((prev) => switchViewItems(prev, nextKey));
-    setOriginFilter(nextOrigin);
-    if (nextOrigin === "document") {
-      setProvenanceFilter("all");
+  function transitionFilter(nextFilter: HighlightViewFilter) {
+    const normalizedFilter: HighlightViewFilter = {
+      ...nextFilter,
+      provenance:
+        nextFilter.origin === "document" ? "all" : nextFilter.provenance,
+    };
+    const nextKey = buildFilterKey(normalizedFilter);
+    filtersByKey.set(nextKey, normalizedFilter);
+    if (loadedPagesRef.current.view !== nextKey) {
+      loadedPagesRef.current = { view: nextKey, pagesLoaded: 0 };
     }
+    requestGuard.setActiveView(nextKey);
+    setLoadedPage((prev) => switchHighlightPage(prev, nextKey));
+    setLoadPhase("initial");
+    setOriginFilter(normalizedFilter.origin);
+    setProvenanceFilter(normalizedFilter.provenance);
+    setProjectFilter(normalizedFilter.projectId);
+    setSubmittedQuery(normalizedFilter.query);
+  }
+
+  function handleOriginChange(nextOrigin: OriginFilter) {
+    transitionFilter({
+      origin: nextOrigin,
+      provenance: nextOrigin === "document" ? "all" : provenanceFilter,
+      projectId: projectFilter,
+      query: submittedQuery,
+    });
   }
 
   function handleProvenanceChange(nextProvenance: ProvenanceFilter) {
-    const nextKey = buildFilterKey(originFilter, nextProvenance);
-    requestGuard.setActiveView(nextKey);
-    setLoadedHighlights((prev) => switchViewItems(prev, nextKey));
-    setProvenanceFilter(nextProvenance);
+    transitionFilter({
+      origin: originFilter,
+      provenance: nextProvenance,
+      projectId: projectFilter,
+      query: submittedQuery,
+    });
+  }
+
+  function handleProjectChange(nextProjectId: string) {
+    transitionFilter({
+      origin: originFilter,
+      provenance: provenanceFilter,
+      projectId: nextProjectId,
+      query: submittedQuery,
+    });
+  }
+
+  function handleSearchSubmit(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const trimmed = searchInput.trim();
+    if (trimmed === submittedQuery) {
+      void loadHighlightsForView(activeViewKey);
+      return;
+    }
+    transitionFilter({
+      origin: originFilter,
+      provenance: provenanceFilter,
+      projectId: projectFilter,
+      query: trimmed,
+    });
+  }
+
+  function handleClearSearch() {
+    setSearchInput("");
+    if (submittedQuery.length === 0) {
+      return;
+    }
+    transitionFilter({
+      origin: originFilter,
+      provenance: provenanceFilter,
+      projectId: projectFilter,
+      query: "",
+    });
+  }
+
+  function handleResetFilters() {
+    setSearchInput("");
+    transitionFilter(DEFAULT_FILTER);
   }
 
   async function handleCaptureSubmit(event: React.FormEvent<HTMLFormElement>) {
@@ -1079,14 +1571,16 @@ export default function HighlightsPage() {
               ? EMPTY_DRAFT
               : current,
           );
+          setCaptureSessionId((prev) => prev + 1);
           setConflict(null);
+          setCaptureDialogOpen(false);
           toast.success(
             res.deduplicated
               ? "Matching Standalone Highlight already saved."
               : "Standalone Highlight saved.",
           );
         },
-        loadHighlightsForView,
+        refreshLoadedHighlightsForView,
       );
     } catch (err) {
       const parsedConflict = parseTargetConflict(err);
@@ -1166,7 +1660,7 @@ export default function HighlightsPage() {
           await deleteHighlight(client, highlightId);
           toast.success("Highlight deleted.");
         },
-        loadHighlightsForView,
+        refreshLoadedHighlightsForView,
       );
     } catch (err) {
       toast.error(
@@ -1177,6 +1671,12 @@ export default function HighlightsPage() {
     }
   }
 
+  const hasActiveFilters =
+    originFilter !== "all" ||
+    provenanceFilter !== "all" ||
+    projectFilter !== ALL_PROJECTS_VALUE ||
+    submittedQuery.length > 0;
+
   return (
     <div className="flex flex-col gap-6">
       <header className="flex flex-wrap items-end justify-between gap-4">
@@ -1185,134 +1685,167 @@ export default function HighlightsPage() {
             Highlights
           </h1>
           <p className="mt-1 text-sm text-muted-foreground">
-            Browse passages from Documents and capture Standalone Highlights
-            with provenance and attribution.
+            Search and filter passages from Documents and capture Standalone
+            Highlights with provenance and attribution.
           </p>
         </div>
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          onClick={() => void loadHighlightsForView(activeViewKey)}
-          disabled={loading}
-        >
-          <RefreshCw className="size-3.5" aria-hidden="true" />
-          <span>Refresh</span>
-        </Button>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button type="button" size="sm" onClick={openCaptureDialog}>
+            <Plus className="size-3.5" aria-hidden="true" />
+            <span>New highlight</span>
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => void refreshLoadedHighlightsForView(activeViewKey)}
+            disabled={loading || loadingMore}
+          >
+            <RefreshCw className="size-3.5" aria-hidden="true" />
+            <span>Refresh</span>
+          </Button>
+        </div>
       </header>
 
-      <StandaloneCaptureCard
-        draft={draft}
-        onDraftChange={setDraft}
-        saving={saving}
-        conflict={conflict}
-        onSubmit={(event) => void handleCaptureSubmit(event)}
-        onOpenExisting={(id) => void openEditById(id)}
+      <HighlightsFilterBar
+        searchInput={searchInput}
+        submittedQuery={submittedQuery}
+        originFilter={originFilter}
+        provenanceFilter={provenanceFilter}
+        projectFilter={projectFilter}
+        projects={projects}
+        loading={loading}
+        onSearchInputChange={setSearchInput}
+        onSearchSubmit={handleSearchSubmit}
+        onClearSearch={handleClearSearch}
+        onOriginChange={handleOriginChange}
+        onProvenanceChange={handleProvenanceChange}
+        onProjectChange={handleProjectChange}
       />
 
       <section
         aria-labelledby="highlights-library-heading"
         className="flex flex-col gap-4"
       >
-        <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <h2
             id="highlights-library-heading"
             className="text-base font-semibold tracking-tight text-foreground"
           >
-            Saved passages ({visibleHighlights.length})
+            Saved passages ({visibleHighlights.length}
+            {visibleNextCursor !== null ? "+" : ""})
           </h2>
-
-          <div className="flex flex-wrap items-end gap-3">
-            <Field>
-              <FieldLabel>Origin filter</FieldLabel>
-              <SegmentedControl
-                value={originFilter}
-                onValueChange={(next) => {
-                  if (
-                    next === "all" ||
-                    next === "standalone" ||
-                    next === "document"
-                  ) {
-                    handleOriginChange(next);
-                  }
-                }}
-              >
-                <SegmentedControlIndicator />
-                <SegmentedControlItem value="all">All</SegmentedControlItem>
-                <SegmentedControlItem value="standalone">
-                  Standalone
-                </SegmentedControlItem>
-                <SegmentedControlItem value="document">
-                  From Documents
-                </SegmentedControlItem>
-              </SegmentedControl>
-            </Field>
-
-            <Field className="w-48">
-              <FieldLabel>Provenance filter</FieldLabel>
-              <Select
-                items={PROVENANCE_FILTER_ITEMS}
-                value={originFilter === "document" ? "all" : provenanceFilter}
-                disabled={originFilter === "document"}
-                onValueChange={(next) => {
-                  if (next === "all") {
-                    handleProvenanceChange("all");
-                  } else if (
-                    typeof next === "string" &&
-                    isHighlightProvenance(next)
-                  ) {
-                    handleProvenanceChange(next);
-                  }
-                }}
-              >
-                <SelectTrigger>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {PROVENANCE_FILTER_ITEMS.map((option) => (
-                    <SelectItem key={option.value} value={option.value}>
-                      {option.label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </Field>
-          </div>
+          {hasActiveFilters ? (
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              onClick={handleResetFilters}
+            >
+              Reset filters
+            </Button>
+          ) : null}
         </div>
 
-        {visibleHighlights.length === 0 ? (
+        {loading && visibleHighlights.length === 0 ? (
+          <HighlightsSkeletonList />
+        ) : visibleHighlights.length === 0 ? (
           <EmptyState
-            title="No Highlights match this filter"
-            description="Capture a Standalone Highlight above or highlight passages while reading Documents."
+            title={
+              hasActiveFilters
+                ? "No Highlights match this filter"
+                : "No Highlights yet"
+            }
+            description={
+              hasActiveFilters
+                ? "Adjust your search or filters, or capture a new Standalone Highlight."
+                : "Capture a Standalone Highlight or highlight passages while reading Documents."
+            }
+            action={
+              hasActiveFilters ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={handleResetFilters}
+                >
+                  Clear filters
+                </Button>
+              ) : (
+                <Button type="button" onClick={openCaptureDialog}>
+                  <Plus className="size-4" aria-hidden="true" />
+                  <span>New highlight</span>
+                </Button>
+              )
+            }
           />
         ) : (
-          <ul className="flex flex-col gap-3">
-            {visibleHighlights.map((item) => (
-              <li key={item.id} id={`highlight-${item.id}`}>
-                <HighlightCard
-                  item={item}
-                  enrolled={enrolledHighlightIds.has(item.id)}
-                  enrolmentBusy={busyEnrolmentId === item.id}
-                  deleting={deletingHighlightId === item.id}
-                  onToggleEnrolment={(id, enrol) =>
-                    void handleToggleEnrolment(id, enrol)
+          <>
+            <ul className="flex flex-col gap-3">
+              {visibleHighlights.map((item) => (
+                <li key={item.id} id={`highlight-${item.id}`}>
+                  <HighlightCard
+                    item={item}
+                    enrolled={enrolledHighlightIds.has(item.id)}
+                    enrolmentBusy={busyEnrolmentId === item.id}
+                    deleting={deletingHighlightId === item.id}
+                    onToggleEnrolment={(id, enrol) =>
+                      void handleToggleEnrolment(id, enrol)
+                    }
+                    onEdit={(target) => {
+                      editLookupSeqRef.current += 1;
+                      openEditSession(target);
+                    }}
+                    onDelete={(id) => void handleDeleteHighlight(id)}
+                    onAssign={(target) => {
+                      setAssignHighlight(target);
+                      setAssignDialogOpen(true);
+                    }}
+                    onUpgrade={(id, mode) => void handleUpgrade(id, mode)}
+                  />
+                </li>
+              ))}
+            </ul>
+
+            {visibleNextCursor !== null ? (
+              <div className="flex justify-center pt-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={loading || loadingMore}
+                  onClick={() =>
+                    void loadHighlightsForView(activeViewKey, visibleNextCursor)
                   }
-                  onEdit={(target) => {
-                    editLookupSeqRef.current += 1;
-                    openEditSession(target);
-                  }}
-                  onDelete={(id) => void handleDeleteHighlight(id)}
-                  onAssign={(target) => {
-                    setAssignHighlight(target);
-                    setAssignDialogOpen(true);
-                  }}
-                  onUpgrade={(id, mode) => void handleUpgrade(id, mode)}
-                />
-              </li>
-            ))}
-          </ul>
+                >
+                  {loadingMore ? "Loading more..." : "Load more"}
+                </Button>
+              </div>
+            ) : null}
+          </>
         )}
       </section>
+
+      <CaptureStandaloneDialog
+        open={captureDialogOpen}
+        onOpenChange={(nextOpen) => {
+          captureDialogOpenRef.current = nextOpen;
+          setCaptureDialogOpen(nextOpen);
+          if (!nextOpen) {
+            setConflict(null);
+          }
+        }}
+        sessionId={captureSessionId}
+        draft={draft}
+        onDraftChange={setDraft}
+        saving={saving}
+        conflict={conflict}
+        onSubmit={(event) => void handleCaptureSubmit(event)}
+        onOpenExisting={(id) => {
+          captureDialogOpenRef.current = false;
+          setCaptureDialogOpen(false);
+          setConflict(null);
+          void openEditById(id);
+        }}
+      />
 
       <EditStandaloneDialog
         key={`${editingHighlight?.id ?? "none"}:${String(editSessionId)}`}
@@ -1328,7 +1861,7 @@ export default function HighlightsPage() {
           }
           setEditDialogOpen(nextOpen);
         }}
-        onSaved={() => loadHighlightsForView(activeViewKey)}
+        onSaved={() => refreshLoadedHighlightsForView(activeViewKey)}
         onOpenExisting={(id) => void openEditById(id)}
       />
 

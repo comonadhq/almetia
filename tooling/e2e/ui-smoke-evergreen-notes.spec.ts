@@ -48,7 +48,7 @@ smokeTest.describe("Almetia UI axe smoke: evergreen notes", () => {
       await editor.press("End");
       await editor.pressSequentially(" See @Spaced");
       const mentionOption = page.getByRole("option", {
-        name: /Spaced Memory and Commonplace Reading/i,
+        name: /Spaced Memory and Commonplace Reading.*Document$/i,
       });
       await expect(mentionOption).toBeVisible();
       await mentionOption.click();

@@ -785,7 +785,10 @@ export function ReflectCard({
             {remaining} remaining in session
           </span>
         </div>
-        <CardTitle className="mt-2 text-sm font-medium text-muted-foreground">
+        <CardTitle
+          level={2}
+          className="mt-2 text-sm font-medium text-muted-foreground"
+        >
           {item.title ?? "Synthesis Prompt"}
           {item.author ? ` · ${item.author}` : ""}
         </CardTitle>

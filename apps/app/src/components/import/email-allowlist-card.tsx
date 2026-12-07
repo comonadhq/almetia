@@ -128,7 +128,7 @@ export function EmailAllowlistCard({
               className="size-4 text-muted-foreground"
               aria-hidden="true"
             />
-            <CardTitle>Sender Allowlist</CardTitle>
+            <CardTitle level={2}>Sender Allowlist</CardTitle>
           </div>
           <Badge
             variant={

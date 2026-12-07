@@ -12,6 +12,7 @@ import {
   type MarkdownAlmetiaLink,
   type MarkdownAlmetiaLinkPreview,
   MarkdownContent,
+  Skeleton,
   toast,
 } from "@almetia/ui";
 import {
@@ -56,6 +57,7 @@ import {
   type OfflineNoteDraft,
   recoverAuthorizedOfflineSpaceId,
 } from "@/lib/offline-store";
+import { formatReadingStatusLabel } from "@/lib/portal-m2";
 
 function OfflineDraftsBanner({
   drafts,
@@ -124,9 +126,6 @@ function OfflineDraftsBanner({
                     {draft.status}
                   </Badge>
                 </div>
-                <p className="font-mono text-xs text-muted-foreground">
-                  /{draft.slug}
-                </p>
                 {draft.errorMessage !== undefined ? (
                   <p className="mt-0.5 text-xs text-destructive">
                     {draft.errorMessage}
@@ -226,7 +225,28 @@ function NotesCardGrid({
   readonly onOpenComposer: () => void;
 }) {
   if (loading && notes.length === 0) {
-    return <p className="text-sm text-muted-foreground">Loading Notes...</p>;
+    return (
+      <div
+        className="grid gap-4 md:grid-cols-2"
+        aria-busy="true"
+        aria-label="Loading Notes"
+      >
+        <Card>
+          <CardContent className="flex flex-col gap-3 pt-4">
+            <Skeleton className="h-5 w-44" />
+            <Skeleton className="h-12 w-full" />
+            <Skeleton className="h-4 w-28" />
+          </CardContent>
+        </Card>
+        <Card>
+          <CardContent className="flex flex-col gap-3 pt-4">
+            <Skeleton className="h-5 w-52" />
+            <Skeleton className="h-12 w-full" />
+            <Skeleton className="h-4 w-32" />
+          </CardContent>
+        </Card>
+      </div>
+    );
   }
   if (notes.length === 0) {
     return (
@@ -259,9 +279,6 @@ function NotesCardGrid({
                   />
                   <span>{note.title}</span>
                 </Link>
-                <p className="font-mono text-xs text-muted-foreground">
-                  /{note.slug}
-                </p>
                 {note.bodyMarkdown.trim().length > 0 ? (
                   <MarkdownContent
                     content={note.bodyMarkdown}
@@ -363,7 +380,7 @@ export default function NotesIndexPage() {
             toType: "document",
             toId: doc.id,
             label: doc.title,
-            subtitle: doc.author ?? doc.readingStatus,
+            subtitle: doc.author ?? formatReadingStatusLabel(doc.readingStatus),
           });
         }
       }
@@ -375,7 +392,7 @@ export default function NotesIndexPage() {
             toType: "highlight",
             toId: hl.id,
             label: snippet,
-            subtitle: hl.attributedWork ?? "Highlight",
+            subtitle: hl.documentTitle ?? hl.attributedWork ?? "Highlight",
           });
         }
       }
@@ -384,7 +401,7 @@ export default function NotesIndexPage() {
           toType: "note",
           toId: note.id,
           label: note.title,
-          subtitle: `/${note.slug}`,
+          subtitle: "Evergreen Note",
         });
       }
       setLinkTargets(targets);
@@ -644,7 +661,7 @@ export default function NotesIndexPage() {
               <Input
                 value={searchQuery}
                 onValueChange={setSearchQuery}
-                placeholder="Search by Note title, slug, or Markdown text..."
+                placeholder="Search by Note title or Markdown text..."
               />
             </Field>
             <Button type="submit" variant="outline" disabled={loading}>

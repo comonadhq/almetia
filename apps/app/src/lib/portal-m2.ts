@@ -1,6 +1,11 @@
 import type {
+  BrainState,
+  CaptureProvider,
+  DocumentKind,
   HighlightProjectMembership,
   HighlightProvenance,
+  SourceKind,
+  TriageState,
 } from "@almetia/schemas";
 import { ApiClientError } from "./api";
 
@@ -136,4 +141,87 @@ export function parseTargetConflict(error: unknown): TargetConflictInfo | null {
     };
   }
   return null;
+}
+
+export type KnownSourceLabelKey = SourceKind | DocumentKind | CaptureProvider;
+
+const SOURCE_LABELS = {
+  kindle_cloud: "Kindle",
+  kindle_usb: "Kindle",
+  kindle_clippings: "Kindle",
+  readwise: "Readwise",
+  readwise_import: "Readwise",
+  apple_books: "Apple Books",
+  kobo: "Kobo",
+  google_play_books: "Google Play Books",
+  pocket: "Pocket",
+  instapaper: "Instapaper",
+  newsletter: "Newsletter",
+  email: "Email",
+  rss: "RSS Feed",
+  opml: "OPML Feed",
+  telegram: "Telegram",
+  web: "Web",
+  web_clip: "Web",
+  ios_share: "iOS Share",
+  book: "Book",
+  pdf: "PDF",
+  epub: "EPUB",
+  video: "Video",
+  podcast: "Podcast",
+  manual: "Standalone",
+  standalone_highlight: "Standalone",
+  highlight: "Highlight",
+  note: "Note",
+  api: "API",
+} satisfies Readonly<Record<KnownSourceLabelKey, string>>;
+
+const SOURCE_LABEL_MAP = new Map<string, string>(Object.entries(SOURCE_LABELS));
+
+function titleCaseToken(raw: string): string {
+  return raw
+    .trim()
+    .split(/[_\s-]+/)
+    .filter((part) => part.length > 0)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1).toLowerCase())
+    .join(" ");
+}
+
+export function formatSourceLabel(
+  raw: KnownSourceLabelKey | (string & {}),
+): string {
+  const normalized = raw.trim().toLowerCase();
+  return SOURCE_LABEL_MAP.get(normalized) ?? titleCaseToken(raw);
+}
+
+export function formatReadingStatusLabel(status: TriageState): string {
+  switch (status) {
+    case "inbox":
+      return "Inbox";
+    case "later":
+      return "Later";
+    case "archived":
+      return "Archived";
+    case "discarded":
+      return "Discarded";
+    default: {
+      const exhaustive: never = status;
+      return exhaustive;
+    }
+  }
+}
+
+export function formatBrainStatusLabel(status: BrainState): string | null {
+  switch (status) {
+    case "evergreen":
+      return "Evergreen";
+    case "reference":
+      return "Reference";
+    case "none":
+      return null;
+    default: {
+      const exhaustive: never = status;
+      return exhaustive;
+    }
+  }
 }

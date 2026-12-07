@@ -142,7 +142,7 @@ export function ProjectEmailAliasCard({
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <Mail className="size-4 text-muted-foreground" aria-hidden="true" />
-            <CardTitle>Email Capture Alias</CardTitle>
+            <CardTitle level={2}>Email Capture Alias</CardTitle>
           </div>
           <Badge variant={currentAlias !== null ? "evergreen" : "outline"}>
             {currentAlias !== null ? `+${currentAlias}` : "Not configured"}

@@ -168,14 +168,51 @@ function ReaderBlockContent({
   );
 }
 
+type ReaderHeadingLevel = 2 | 3 | 4 | 5 | 6;
+
+function toReaderHeadingLevel(value: number): ReaderHeadingLevel {
+  if (value <= 2) return 2;
+  if (value === 3) return 3;
+  if (value === 4) return 4;
+  if (value === 5) return 5;
+  return 6;
+}
+
+function computeReaderHeadingLevels(
+  blocks: readonly ReaderBlock[],
+): ReadonlyMap<string, ReaderHeadingLevel> {
+  let minSourceLevel = Number.POSITIVE_INFINITY;
+  for (const block of blocks) {
+    if (block.kind === "heading" && block.level !== undefined) {
+      minSourceLevel = Math.min(minSourceLevel, block.level);
+    }
+  }
+  const shift = Number.isFinite(minSourceLevel) ? 2 - minSourceLevel : 1;
+  const result = new Map<string, ReaderHeadingLevel>();
+  let previousRendered = 1;
+  for (const block of blocks) {
+    if (block.kind !== "heading") continue;
+    const rawLevel = block.level ?? 1;
+    const desired = Math.max(2, rawLevel + shift);
+    const clamped = toReaderHeadingLevel(
+      Math.min(desired, previousRendered + 1),
+    );
+    result.set(block.id, clamped);
+    previousRendered = clamped;
+  }
+  return result;
+}
+
 function ReaderBlockElement({
   block,
   segments,
   focusedHighlightId,
+  headingLevel,
 }: {
   readonly block: ReaderBlock;
   readonly segments: readonly ReaderBlockSegment[];
   readonly focusedHighlightId: string | null;
+  readonly headingLevel: ReaderHeadingLevel;
 }) {
   const commonProps = {
     "data-reader-block-id": block.id,
@@ -191,34 +228,57 @@ function ReaderBlockElement({
 
   switch (block.kind) {
     case "heading":
-      if (block.level === 1) {
-        return (
-          <h2
-            {...commonProps}
-            className="pt-2 text-2xl font-semibold tracking-tight text-foreground"
-          >
-            {content}
-          </h2>
-        );
+      switch (headingLevel) {
+        case 2:
+          return (
+            <h2
+              {...commonProps}
+              className="pt-2 text-2xl font-semibold tracking-tight text-foreground"
+            >
+              {content}
+            </h2>
+          );
+        case 3:
+          return (
+            <h3
+              {...commonProps}
+              className="pt-2 text-xl font-semibold tracking-tight text-foreground"
+            >
+              {content}
+            </h3>
+          );
+        case 4:
+          return (
+            <h4
+              {...commonProps}
+              className="pt-1 text-lg font-semibold text-foreground"
+            >
+              {content}
+            </h4>
+          );
+        case 5:
+          return (
+            <h5
+              {...commonProps}
+              className="pt-1 text-base font-semibold text-foreground"
+            >
+              {content}
+            </h5>
+          );
+        case 6:
+          return (
+            <h6
+              {...commonProps}
+              className="pt-1 text-sm font-semibold text-foreground"
+            >
+              {content}
+            </h6>
+          );
+        default: {
+          const exhaustive: never = headingLevel;
+          return exhaustive;
+        }
       }
-      if (block.level === 2) {
-        return (
-          <h3
-            {...commonProps}
-            className="pt-2 text-xl font-semibold tracking-tight text-foreground"
-          >
-            {content}
-          </h3>
-        );
-      }
-      return (
-        <h4
-          {...commonProps}
-          className="pt-1 text-lg font-semibold text-foreground"
-        >
-          {content}
-        </h4>
-      );
     case "blockquote":
       return (
         <blockquote
@@ -314,6 +374,11 @@ export function ReaderSurface({
   const matchesByBlock = useMemo(
     () => indexMatchesByBlock(projection.blocks, findMatches),
     [projection.blocks, findMatches],
+  );
+
+  const headingLevelByBlockId = useMemo(
+    () => computeReaderHeadingLevels(projection.blocks),
+    [projection.blocks],
   );
 
   const segmentsByBlockId = useMemo(() => {
@@ -532,6 +597,7 @@ export function ReaderSurface({
               block={block}
               segments={segmentsByBlockId.get(block.id) ?? []}
               focusedHighlightId={focusedHighlightId}
+              headingLevel={headingLevelByBlockId.get(block.id) ?? 2}
             />
           ))}
         </div>

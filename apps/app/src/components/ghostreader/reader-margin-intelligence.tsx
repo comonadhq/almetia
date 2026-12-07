@@ -23,6 +23,7 @@ import {
   fetchRelatedHighlights,
   type RelatedHighlightItem,
 } from "@/lib/api";
+import { formatSourceLabel } from "@/lib/portal-m2";
 import { GhostreaderRenderer } from "./ghostreader-renderer";
 
 const QUICK_PROMPTS = [
@@ -79,7 +80,7 @@ export function ReaderMarginIntelligence({
       setGhostResponse(res);
     } catch (err) {
       toast.error(
-        err instanceof Error ? err.message : "Ghostreader request failed.",
+        err instanceof Error ? err.message : "Reader AI request failed.",
       );
     } finally {
       setLoadingGhost(false);
@@ -90,9 +91,9 @@ export function ReaderMarginIntelligence({
     <div className="flex flex-col gap-4">
       <Card>
         <CardHeader className="pb-2">
-          <CardTitle className="flex items-center gap-2 text-sm">
+          <CardTitle level={2} className="flex items-center gap-2 text-sm">
             <Sparkles className="size-4 text-evergreen" aria-hidden="true" />
-            <span>Ghostreader</span>
+            <span>Reader AI</span>
           </CardTitle>
         </CardHeader>
         <CardContent className="space-y-3">
@@ -104,7 +105,7 @@ export function ReaderMarginIntelligence({
             }}
           >
             <Field className="min-w-0 flex-1">
-              <FieldLabel className="sr-only">Ask Ghostreader</FieldLabel>
+              <FieldLabel className="sr-only">Ask Reader AI</FieldLabel>
               <Input
                 value={prompt}
                 onValueChange={setPrompt}
@@ -187,7 +188,7 @@ export function ReaderMarginIntelligence({
                   )}
                   {item.sourceKind ? (
                     <Badge variant="outline" className="text-[10px]">
-                      {item.sourceKind}
+                      {formatSourceLabel(item.sourceKind)}
                     </Badge>
                   ) : item.documentId === null ? (
                     <Badge variant="primary" className="text-[10px]">

@@ -1,5 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { ClientEventIdSchema, type TodaySummary } from "@almetia/schemas";
+import {
+  ClientEventIdSchema,
+  type DocumentKind,
+  type TodaySummary,
+} from "@almetia/schemas";
 import {
   act,
   cleanup,
@@ -142,7 +146,7 @@ function makeDocument(overrides: {
   readonly title: string;
   readonly readingStatus?: "inbox" | "later" | "archived" | "discarded";
   readonly brainStatus?: "none" | "reference" | "evergreen";
-  readonly kind?: string;
+  readonly kind?: DocumentKind;
 }) {
   return {
     id: overrides.id,

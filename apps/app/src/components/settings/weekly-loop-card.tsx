@@ -134,11 +134,11 @@ export function WeeklyLoopCard() {
       : [];
 
   return (
-    <Card>
+    <Card id="weekly-loop" className="scroll-mt-20">
       <CardHeader>
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <CardTitle>Weekly Reading Loop</CardTitle>
+            <CardTitle level={2}>Weekly Reading Loop</CardTitle>
             {state.kind === "ready" ? (
               <Badge
                 variant={state.data.loopCompleted ? "evergreen" : "default"}

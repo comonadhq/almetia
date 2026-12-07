@@ -202,7 +202,7 @@ export function DocumentHighlightsSidebar({
     <>
       <Card>
         <CardHeader>
-          <CardTitle className="flex items-center gap-2 text-sm">
+          <CardTitle level={2} className="flex items-center gap-2 text-sm">
             <Highlighter
               className="size-4 text-foreground"
               aria-hidden="true"

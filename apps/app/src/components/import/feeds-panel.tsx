@@ -152,7 +152,7 @@ function SubscribeFeedCard({
   return (
     <Card>
       <CardHeader>
-        <CardTitle>Subscribe to an RSS or Atom Feed</CardTitle>
+        <CardTitle level={2}>Subscribe to an RSS or Atom Feed</CardTitle>
         <CardDescription>
           Enter a feed URL or blog homepage. New posts arrive in Inbox once,
           with up to 10 recent entries backfilled on subscribe.
@@ -282,7 +282,7 @@ function OpmlImportCard({
   return (
     <Card>
       <CardHeader>
-        <CardTitle>Import OPML 2.0 Subscriptions</CardTitle>
+        <CardTitle level={2}>Import OPML 2.0 Subscriptions</CardTitle>
         <CardDescription>
           Upload an OPML file or paste OPML XML to subscribe up to{" "}
           {String(MAX_FEEDS_PER_SPACE)} feeds. Each newly imported feed polls in
@@ -387,7 +387,7 @@ function FeedSubscriptionsListCard({
       <CardHeader>
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <CardTitle>Subscribed Feeds</CardTitle>
+            <CardTitle level={2}>Subscribed Feeds</CardTitle>
             <CardDescription>
               Feeds poll hourly with conditional HTTP headers so unchanged feeds
               skip cleanly.

@@ -38,6 +38,7 @@ import {
   switchViewItems,
   type ViewItems,
 } from "@/lib/latest-request";
+import { formatSourceLabel } from "@/lib/portal-m2";
 
 function buildSearchViewKey(
   trimmedQuery: string,
@@ -72,9 +73,17 @@ function SearchResultsSkeleton() {
 }
 
 function formatSearchSource(source: string): string {
-  if (source === "fts") return "Exact";
-  if (source === "vector" || source === "semantic") return "Semantic";
-  return source;
+  const normalized = source.trim().toLowerCase();
+  if (normalized === "fts") return "Exact";
+  if (
+    normalized === "vector" ||
+    normalized === "semantic" ||
+    normalized === "pgvector"
+  ) {
+    return "Semantic";
+  }
+  if (normalized === "hybrid") return "Exact + Semantic";
+  return formatSourceLabel(source);
 }
 
 export default function SearchPage() {

@@ -156,8 +156,9 @@ describe("tooling/ci-shard", () => {
 
   test("[control:ci-shard-workflow] repo timings cover every split UI spec without monolith dominance and workflow keeps required check names", () => {
     const uiFiles = discoverSuiteFiles("ui");
-    expect(uiFiles.length).toBeGreaterThanOrEqual(7);
+    expect(uiFiles.length).toBeGreaterThanOrEqual(8);
     expect(uiFiles).toContain("tooling/e2e/ui-smoke.spec.ts");
+    expect(uiFiles).toContain("tooling/e2e/ui-smoke-experience-m1.spec.ts");
 
     const timings = loadTimingsFile(TIMINGS_FILE_PATH);
     const uiDurations = uiFiles.map((file) => {
@@ -197,10 +198,42 @@ describe("tooling/ci-shard", () => {
           z.string(),
           z.object({
             needs: z.union([z.string(), z.array(z.string())]).optional(),
+            strategy: z
+              .object({
+                matrix: z
+                  .object({
+                    shard: z.array(z.number().int().positive()).optional(),
+                  })
+                  .optional(),
+              })
+              .optional(),
           }),
         ),
       })
       .parse(Bun.YAML.parse(readFileSync(CHECK_WORKFLOW_PATH, "utf8")));
+
+    const uiShardCount =
+      workflow.jobs["test-ui-shard"]?.strategy?.matrix?.shard?.length ?? 0;
+    expect(uiShardCount).toBeGreaterThanOrEqual(2);
+    const uiShards = assignShards(uiFiles, uiShardCount, timings, () => 100);
+    const simulatedUiReports: ShardReport[] = uiShards.map((shard) => ({
+      suite: "ui",
+      shardIndex: shard.shardIndex,
+      shardCount: uiShardCount,
+      wallDurationMs: shard.estimatedMs,
+      files: [...shard.files],
+      fileDurationsMs: Object.fromEntries(
+        shard.files.map((file) => [file, timings[file] ?? 100]),
+      ),
+    }));
+    const uiCoverage = verifyShardReports(uiFiles, simulatedUiReports, 0.5);
+    expect(uiCoverage.coverageOk).toBe(true);
+    expect(uiCoverage.missing).toEqual([]);
+    expect(uiCoverage.duplicates).toEqual([]);
+    const m1Occurrences = simulatedUiReports
+      .flatMap((report) => report.files)
+      .filter((file) => file === "tooling/e2e/ui-smoke-experience-m1.spec.ts");
+    expect(m1Occurrences).toHaveLength(1);
 
     for (const requiredJob of [
       "static",

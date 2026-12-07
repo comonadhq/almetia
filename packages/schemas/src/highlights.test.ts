@@ -1,11 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import {
   contentHashMaterial,
+  decodeHighlightListCursor,
+  encodeHighlightListCursor,
   HighlightAnchorSchema,
   HighlightDeleteInputSchema,
   HighlightUpdateInputSchema,
   highlightOriginFromColumns,
   highlightOriginToColumns,
+  ListHighlightsInputSchema,
   prepareHighlight,
   StandaloneHighlightCreateInputSchema,
 } from "./index";
@@ -145,5 +148,41 @@ describe("Highlight origin, anchor, and hash material", () => {
     expect(HighlightDeleteInputSchema.safeParse({ id: "bad-id" }).success).toBe(
       false,
     );
+  });
+
+  test("ListHighlightsInputSchema validates microsecond cursors, projectId, query trimming, and limit coercion [control:b05-highlights-cursor-schema]", () => {
+    const cursor = encodeHighlightListCursor({
+      createdAt: "2026-12-07T12:34:56.789123Z",
+      id: DOC_1,
+    });
+    expect(decodeHighlightListCursor(cursor)).toEqual({
+      createdAt: "2026-12-07T12:34:56.789123Z",
+      id: DOC_1,
+    });
+
+    const parsed = ListHighlightsInputSchema.parse({
+      projectId: SNAP_1,
+      query: "  spaced repetition  ",
+      cursor,
+      limit: "25",
+    });
+    expect(parsed).toEqual({
+      projectId: SNAP_1,
+      query: "spaced repetition",
+      cursor,
+      limit: 25,
+    });
+    expect(ListHighlightsInputSchema.parse(parsed)).toEqual(parsed);
+
+    for (const badCursor of [
+      "not-base64-json",
+      btoa(JSON.stringify(["2026-12-07T12:34:56Z", "not-a-uuid"])),
+      btoa(JSON.stringify(["2026-02-30T12:00:00Z", DOC_1])),
+      btoa(JSON.stringify(["2026-13-01T25:00:00Z", DOC_1])),
+    ]) {
+      expect(
+        ListHighlightsInputSchema.safeParse({ cursor: badCursor }).success,
+      ).toBe(false);
+    }
   });
 });
