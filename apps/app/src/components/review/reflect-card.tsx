@@ -58,6 +58,7 @@ import {
 } from "@/lib/api";
 import {
   type BrowserSessionIdentity,
+  computeNextReflectRecoveryStep,
   enqueueOfflineReviewEvent,
   getOfflineStoreGeneration,
   isMissingLinkTargetError,
@@ -65,6 +66,7 @@ import {
   type OfflineNoteDraft,
   OfflineStoreStaleGenerationError,
   pruneCachedDailyReviewPlans,
+  type ReflectRecoveryAttemptStage,
   saveOfflineNoteDraft,
   stripNoteReferences,
 } from "@/lib/offline-store";
@@ -129,6 +131,8 @@ export interface ReflectDraftInput {
 export interface SavedReflectNote {
   readonly mode: "online" | "offline";
   readonly event: ReflectReviewEventInput;
+  readonly reviewEventStatus?:
+    "recorded" | "queued_offline" | "skipped_subject_not_found" | undefined;
   readonly noteDetail?: NoteDetailResponse | undefined;
   readonly offlineDraft?: OfflineNoteDraft | undefined;
 }
@@ -188,13 +192,17 @@ export function ensureReflectSourceCitation(
 } {
   const sourceLink = buildReflectSourceLink(subject);
   const existingRefs = parseNoteReferences(bodyMarkdown);
-  const alreadyCited = existingRefs.some(
+  const existingSourceRef = existingRefs.find(
     (ref) => ref.toType === sourceLink.toType && ref.toId === sourceLink.toId,
   );
-  if (alreadyCited) {
+  if (existingSourceRef !== undefined) {
     return {
       bodyMarkdown,
-      sourceLink,
+      sourceLink: {
+        toType: sourceLink.toType,
+        toId: sourceLink.toId,
+        relation: existingSourceRef.relation,
+      },
       citationInserted: false,
     };
   }
@@ -218,8 +226,9 @@ async function createReflectNoteWithRecovery(params: {
   readonly title: string;
   readonly slug: string;
   readonly bodyMarkdown: string;
-  readonly links?: readonly NoteLinkInput[] | undefined;
+  readonly links: readonly NoteLinkInput[];
   readonly sourceLink: NoteLinkInput;
+  readonly sourceKnownMissing: boolean;
   readonly clientEventId: string;
   readonly assertActiveSaveSession: () => Promise<void>;
 }): Promise<NoteDetailResponse> {
@@ -252,50 +261,75 @@ async function createReflectNoteWithRecovery(params: {
     }
   };
 
-  try {
-    return await createWithSlugRetry(params.bodyMarkdown, params.links);
-  } catch (err) {
-    const hasLinks =
-      (params.links?.length ?? 0) > 0 ||
-      parseNoteReferences(params.bodyMarkdown).length > 0;
-    if (
-      !(err instanceof ApiClientError) ||
-      err.status !== 404 ||
-      !isMissingLinkTargetError(
-        { reason: "not_found", message: err.message },
-        { hasLinks, isNewNote: true },
-      )
-    ) {
-      throw err;
-    }
+  let stage: ReflectRecoveryAttemptStage = "initial";
+  let currentBody = params.bodyMarkdown;
+  let includeLinks = params.links.length > 0;
 
-    await params.assertActiveSaveSession();
-    const sourceKey = `${params.sourceLink.toType}:${params.sourceLink.toId}`;
-    const sourceTargets = new Set([sourceKey]);
-    const withoutSource = stripNoteReferences(params.bodyMarkdown, {
-      targetKeys: sourceTargets,
-      removeTrailingAutoSourceKey: sourceKey,
+  if (params.sourceKnownMissing) {
+    const initialCandidate = computeNextReflectRecoveryStep({
+      originalBodyMarkdown: params.bodyMarkdown,
+      sourceLinks: [params.sourceLink],
+      currentStage: "initial",
     });
-    try {
-      return await createWithSlugRetry(withoutSource);
-    } catch (secondErr) {
-      const stillHasRefs = parseNoteReferences(withoutSource).length > 0;
-      if (
-        !stillHasRefs ||
-        !(secondErr instanceof ApiClientError) ||
-        secondErr.status !== 404 ||
-        !isMissingLinkTargetError(
-          { reason: "not_found", message: secondErr.message },
-          { hasLinks: true, isNewNote: true },
-        )
-      ) {
-        throw secondErr;
-      }
-      await params.assertActiveSaveSession();
-      const withoutAnyRefs = stripNoteReferences(withoutSource);
-      return createWithSlugRetry(withoutAnyRefs);
+    if (initialCandidate !== null) {
+      stage = initialCandidate.stage;
+      currentBody = initialCandidate.bodyMarkdown;
+      includeLinks = initialCandidate.includeLinks;
     }
   }
+
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    try {
+      return await createWithSlugRetry(
+        currentBody,
+        includeLinks ? params.links : undefined,
+      );
+    } catch (err) {
+      const hasLinks =
+        (includeLinks && params.links.length > 0) ||
+        parseNoteReferences(currentBody).length > 0;
+      if (
+        !(err instanceof ApiClientError) ||
+        err.status !== 404 ||
+        !isMissingLinkTargetError(
+          { reason: "not_found", message: err.message },
+          { hasLinks, isNewNote: true },
+        )
+      ) {
+        throw err;
+      }
+
+      let nextCandidate = computeNextReflectRecoveryStep({
+        originalBodyMarkdown: params.bodyMarkdown,
+        sourceLinks: [params.sourceLink],
+        currentStage: stage,
+      });
+      if (
+        params.sourceKnownMissing &&
+        nextCandidate?.stage === "stripped_non_source"
+      ) {
+        nextCandidate = computeNextReflectRecoveryStep({
+          originalBodyMarkdown: params.bodyMarkdown,
+          sourceLinks: [params.sourceLink],
+          currentStage: "stripped_non_source",
+        });
+      }
+      if (nextCandidate === null) {
+        throw err;
+      }
+      await params.assertActiveSaveSession();
+      stage = nextCandidate.stage;
+      currentBody = nextCandidate.bodyMarkdown;
+      includeLinks = nextCandidate.includeLinks;
+    }
+  }
+
+  const autoSourceKey = `${params.sourceLink.toType}:${params.sourceLink.toId}`;
+  return createWithSlugRetry(
+    stripNoteReferences(params.bodyMarkdown, {
+      removeTrailingAutoSourceKey: autoSourceKey,
+    }),
+  );
 }
 
 export async function submitReflectWithCitation(
@@ -323,12 +357,13 @@ export async function submitReflectWithCitation(
     input.bodyMarkdown,
     input.item.subject,
   );
-  const bodyMarkdownWithCitation =
-    cited.bodyMarkdown.length <= NOTE_BODY_MAX_LENGTH
-      ? cited.bodyMarkdown
-      : input.bodyMarkdown;
-  const explicitLinks: readonly NoteLinkInput[] | undefined =
-    cited.citationInserted ? [cited.sourceLink] : undefined;
+  if (cited.bodyMarkdown.length > NOTE_BODY_MAX_LENGTH) {
+    throw new Error(
+      `Reflection text plus source citation must be ${NOTE_BODY_MAX_LENGTH.toLocaleString("en-US")} characters or fewer.`,
+    );
+  }
+  const bodyMarkdownWithCitation = cited.bodyMarkdown;
+  const explicitLinks: readonly NoteLinkInput[] = [cited.sourceLink];
 
   const event: ReflectReviewEventInput = input.event ?? {
     mode: "reflect",
@@ -349,14 +384,26 @@ export async function submitReflectWithCitation(
 
   const saveDraftOffline = async (
     includeReviewEvent: boolean,
+    offlineBodyOverride?: {
+      readonly bodyMarkdown: string;
+      readonly links?: readonly NoteLinkInput[] | undefined;
+    },
   ): Promise<SavedReflectNote> => {
+    const offlineBody =
+      offlineBodyOverride?.bodyMarkdown ?? bodyMarkdownWithCitation;
+    const offlineLinks =
+      offlineBodyOverride !== undefined
+        ? offlineBodyOverride.links
+        : explicitLinks;
     const offlineDraft = await saveOfflineNoteDraft({
       spaceId: input.spaceId,
       noteId: null,
       title,
       slug,
-      bodyMarkdown: bodyMarkdownWithCitation,
-      ...(explicitLinks !== undefined ? { links: explicitLinks } : {}),
+      bodyMarkdown: offlineBody,
+      ...(offlineLinks !== undefined && offlineLinks.length > 0
+        ? { links: offlineLinks }
+        : {}),
       autoAllocateSlug: true,
       ...(input.existingSlugs !== undefined
         ? { extraOccupiedSlugs: input.existingSlugs }
@@ -385,9 +432,16 @@ export async function submitReflectWithCitation(
     return {
       mode: "offline",
       event,
+      reviewEventStatus: includeReviewEvent
+        ? "queued_offline"
+        : sourceDeletedBeforeSave
+          ? "skipped_subject_not_found"
+          : "recorded",
       offlineDraft,
     };
   };
+
+  let sourceDeletedBeforeSave = false;
 
   const assertActiveSaveSession = async (): Promise<void> => {
     if (
@@ -425,9 +479,20 @@ export async function submitReflectWithCitation(
     if (!eventAccepted) {
       const response = await recordReviewEvents(client, [event]);
       await assertActiveSaveSession();
-      assertReviewEventAccepted(response, event.clientEventId);
-      eventAccepted = true;
-      input.onEventAccepted?.(event);
+      const outcome = response.outcomes.find(
+        (entry) => entry.clientEventId === event.clientEventId,
+      );
+      if (
+        outcome !== undefined &&
+        outcome.status === "rejected" &&
+        outcome.reason === "subject_not_found"
+      ) {
+        sourceDeletedBeforeSave = true;
+      } else {
+        assertReviewEventAccepted(response, event.clientEventId);
+        eventAccepted = true;
+        input.onEventAccepted?.(event);
+      }
     }
 
     await assertActiveSaveSession();
@@ -438,6 +503,7 @@ export async function submitReflectWithCitation(
       bodyMarkdown: bodyMarkdownWithCitation,
       links: explicitLinks,
       sourceLink: cited.sourceLink,
+      sourceKnownMissing: sourceDeletedBeforeSave,
       clientEventId: event.clientEventId,
       assertActiveSaveSession,
     });
@@ -453,6 +519,9 @@ export async function submitReflectWithCitation(
     return {
       mode: "online",
       event,
+      reviewEventStatus: sourceDeletedBeforeSave
+        ? "skipped_subject_not_found"
+        : "recorded",
       noteDetail,
     };
   } catch (err) {
@@ -466,6 +535,18 @@ export async function submitReflectWithCitation(
     }
     if (isOfflineNetworkFailure(err)) {
       await assertActiveSaveSession();
+      if (sourceDeletedBeforeSave) {
+        const strippedCandidate = computeNextReflectRecoveryStep({
+          originalBodyMarkdown: bodyMarkdownWithCitation,
+          sourceLinks: [cited.sourceLink],
+          currentStage: "initial",
+        });
+        return saveDraftOffline(false, {
+          bodyMarkdown:
+            strippedCandidate?.bodyMarkdown ?? bodyMarkdownWithCitation,
+          links: undefined,
+        });
+      }
       return saveDraftOffline(!eventAccepted);
     }
     throw err;

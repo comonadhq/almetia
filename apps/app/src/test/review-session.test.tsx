@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
+  NOTE_BODY_MAX_LENGTH,
   parseNoteReferences,
   type ReviewEventInput,
   type SyncPushOpInput,
 } from "@almetia/schemas";
+import { z } from "zod";
 import {
   type ReflectDraftInput,
   type SavedReflectNote,
@@ -1813,6 +1815,7 @@ describe("Offline Reflect draft links and deleted-target recovery [control:b03-r
   });
 
   afterEach(async () => {
+    globalThis.fetch = originalFetch;
     await clearOfflineStore();
     resetDefaultOfflineStoreForTests(null);
   });
@@ -2200,5 +2203,325 @@ describe("Offline Reflect draft links and deleted-target recovery [control:b03-r
     expect(secondFlush.flushedCount).toBe(1);
     expect(secondFlush.conflictCount).toBe(0);
     expect(await listOfflineNoteDrafts(SPACE_A)).toEqual([]);
+  });
+
+  test("saves Reflection Note without deleted source citation when review.recordEvents rejects with subject_not_found", async () => {
+    await ensureOfflineSpace(SPACE_A, OWNER_A);
+    const healthyNoteId = "77777777-7777-4777-8777-777777777721";
+    const createdPayloads: {
+      readonly bodyMarkdown: string;
+      readonly links?: readonly unknown[];
+    }[] = [];
+
+    const createInputSchema = z.object({
+      title: z.string(),
+      slug: z.string(),
+      bodyMarkdown: z.string(),
+      links: z.array(z.unknown()).optional(),
+    });
+    const recordInputSchema = z.object({
+      events: z.array(z.object({ clientEventId: z.string() })),
+    });
+
+    Reflect.set(
+      globalThis,
+      "fetch",
+      async (input: string | URL | Request, init?: RequestInit) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.includes("/trpc/review.recordEvents")) {
+          const parsed = recordInputSchema.parse(readTrpcInput(url, init));
+          return trpcOk({
+            outcomes: parsed.events.map((ev) => ({
+              clientEventId: ev.clientEventId,
+              status: "rejected",
+              reason: "subject_not_found",
+              message: "Learning subject not found",
+            })),
+          });
+        }
+        if (url.includes("/trpc/notes.create")) {
+          const parsed = createInputSchema.parse(readTrpcInput(url, init));
+          createdPayloads.push(parsed);
+          return trpcOk({
+            note: {
+              id: "99999999-9999-4999-8999-999999999921",
+              spaceId: SPACE_A,
+              title: parsed.title,
+              slug: parsed.slug,
+              bodyMarkdown: parsed.bodyMarkdown,
+              syncSeq: 1,
+              syncXid: 1,
+              createdAt: "2026-12-07T12:00:00.000Z",
+              updatedAt: "2026-12-07T12:00:00.000Z",
+            },
+            outgoingLinks: [],
+            backlinks: [],
+          });
+        }
+        return trpcOk({});
+      },
+    );
+
+    const saved = await submitReflectWithCitation({
+      spaceId: SPACE_A,
+      ownerId: OWNER_A,
+      readSessionIdentity: async () => ({
+        kind: "authenticated",
+        userId: OWNER_A,
+      }),
+      item: {
+        subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+        text: "Deleted before save",
+        note: null,
+        title: "Source Book",
+        author: null,
+        documentId: null,
+        lastReflectedAt: null,
+        createdAt: "2026-11-28T10:00:00.000Z",
+      },
+      title: "Deleted source reflection",
+      bodyMarkdown: `Still connects to [Healthy Note](almetia://note/${healthyNoteId}).`,
+    });
+
+    expect(saved.mode).toBe("online");
+    expect(saved.reviewEventStatus).toBe("skipped_subject_not_found");
+    expect(createdPayloads).toHaveLength(1);
+    expect(createdPayloads[0]?.links).toBeUndefined();
+    expect(createdPayloads[0]?.bodyMarkdown).toBe(
+      `Still connects to [Healthy Note](almetia://note/${healthyNoteId}).`,
+    );
+  });
+
+  test("online submitReflectWithCitation preserves healthy source link when only a secondary mention is deleted", async () => {
+    await ensureOfflineSpace(SPACE_A, OWNER_A);
+    const deletedNoteId = "77777777-7777-4777-8777-777777777722";
+    const createInputSchema = z.object({
+      title: z.string(),
+      slug: z.string(),
+      bodyMarkdown: z.string(),
+      links: z.array(z.unknown()).optional(),
+    });
+    const recordInputSchema = z.object({
+      events: z.array(z.object({ clientEventId: z.string() })),
+    });
+    let savedBody = "";
+    let savedLinks: readonly unknown[] | undefined;
+
+    Reflect.set(
+      globalThis,
+      "fetch",
+      async (input: string | URL | Request, init?: RequestInit) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.includes("/trpc/review.recordEvents")) {
+          const parsed = recordInputSchema.parse(readTrpcInput(url, init));
+          return trpcOk({
+            outcomes: parsed.events.map((ev) => ({
+              clientEventId: ev.clientEventId,
+              status: "recorded",
+              eventId: "88888888-8888-4888-8888-888888888822",
+            })),
+          });
+        }
+        if (url.includes("/trpc/notes.create")) {
+          const parsed = createInputSchema.parse(readTrpcInput(url, init));
+          const citesDeletedNote = parseNoteReferences(
+            parsed.bodyMarkdown,
+          ).some((ref) => ref.toType === "note" && ref.toId === deletedNoteId);
+          if (citesDeletedNote) {
+            return new Response(
+              JSON.stringify({
+                error: {
+                  json: {
+                    message: "Linked target not found in this Space",
+                    code: -32004,
+                    data: { code: "NOT_FOUND", httpStatus: 404 },
+                  },
+                },
+              }),
+              { status: 404, headers: { "content-type": "application/json" } },
+            );
+          }
+          savedBody = parsed.bodyMarkdown;
+          savedLinks = parsed.links;
+          return trpcOk({
+            note: {
+              id: "99999999-9999-4999-8999-999999999922",
+              spaceId: SPACE_A,
+              title: parsed.title,
+              slug: parsed.slug,
+              bodyMarkdown: parsed.bodyMarkdown,
+              syncSeq: 1,
+              syncXid: 1,
+              createdAt: "2026-12-07T12:00:00.000Z",
+              updatedAt: "2026-12-07T12:00:00.000Z",
+            },
+            outgoingLinks: [],
+            backlinks: [],
+          });
+        }
+        return trpcOk({});
+      },
+    );
+
+    const saved = await submitReflectWithCitation({
+      spaceId: SPACE_A,
+      ownerId: OWNER_A,
+      readSessionIdentity: async () => ({
+        kind: "authenticated",
+        userId: OWNER_A,
+      }),
+      item: {
+        subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+        text: "Healthy source highlight",
+        note: null,
+        title: "Source Book",
+        author: null,
+        documentId: null,
+        lastReflectedAt: null,
+        createdAt: "2026-11-28T10:00:00.000Z",
+      },
+      title: "Online mixed recovery",
+      bodyMarkdown: `Links to [Gone Note](almetia://note/${deletedNoteId}).`,
+    });
+
+    expect(saved.mode).toBe("online");
+    expect(savedLinks).toEqual([
+      { toType: "highlight", toId: HIGHLIGHT_1, relation: "supports" },
+    ]);
+    expect(savedBody).toBe(
+      `Links to Gone Note.\n\n[Source](almetia://highlight/${HIGHLIGHT_1}?rel=supports)`,
+    );
+  });
+
+  test("rejects a full-length Reflection before calling review.recordEvents when the durable source citation exceeds NOTE_BODY_MAX_LENGTH", async () => {
+    await ensureOfflineSpace(SPACE_A, OWNER_A);
+    let fetchCalls = 0;
+    Reflect.set(globalThis, "fetch", async () => {
+      fetchCalls += 1;
+      return trpcOk({});
+    });
+
+    await expect(
+      submitReflectWithCitation({
+        spaceId: SPACE_A,
+        ownerId: OWNER_A,
+        readSessionIdentity: async () => ({
+          kind: "authenticated",
+          userId: OWNER_A,
+        }),
+        item: {
+          subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+          text: "Long body test",
+          note: null,
+          title: "Source Book",
+          author: null,
+          documentId: null,
+          lastReflectedAt: null,
+          createdAt: "2026-11-28T10:00:00.000Z",
+        },
+        title: "Near max length reflection",
+        bodyMarkdown: "x".repeat(NOTE_BODY_MAX_LENGTH - 5),
+      }),
+    ).rejects.toThrow(/source citation/i);
+    expect(fetchCalls).toBe(0);
+  });
+
+  test("inserts a canonical Note source citation for Note-subject Reflections", async () => {
+    await ensureOfflineSpace(SPACE_A, OWNER_A);
+    const sourceNoteId = "77777777-7777-4777-8777-777777777723";
+    const createInputSchema = z.object({
+      title: z.string(),
+      slug: z.string(),
+      bodyMarkdown: z.string(),
+      links: z.array(z.unknown()).optional(),
+    });
+    const recordInputSchema = z.object({
+      events: z.array(z.object({ clientEventId: z.string() })),
+    });
+    let savedBody = "";
+    let savedLinks: readonly unknown[] | undefined;
+
+    Reflect.set(
+      globalThis,
+      "fetch",
+      async (input: string | URL | Request, init?: RequestInit) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.includes("/trpc/review.recordEvents")) {
+          const parsed = recordInputSchema.parse(readTrpcInput(url, init));
+          return trpcOk({
+            outcomes: parsed.events.map((ev) => ({
+              clientEventId: ev.clientEventId,
+              status: "recorded",
+              eventId: "88888888-8888-4888-8888-888888888823",
+            })),
+          });
+        }
+        if (url.includes("/trpc/notes.create")) {
+          const parsed = createInputSchema.parse(readTrpcInput(url, init));
+          savedBody = parsed.bodyMarkdown;
+          savedLinks = parsed.links;
+          return trpcOk({
+            note: {
+              id: "99999999-9999-4999-8999-999999999923",
+              spaceId: SPACE_A,
+              title: parsed.title,
+              slug: parsed.slug,
+              bodyMarkdown: parsed.bodyMarkdown,
+              syncSeq: 1,
+              syncXid: 1,
+              createdAt: "2026-12-07T12:00:00.000Z",
+              updatedAt: "2026-12-07T12:00:00.000Z",
+            },
+            outgoingLinks: [],
+            backlinks: [],
+          });
+        }
+        return trpcOk({});
+      },
+    );
+
+    const saved = await submitReflectWithCitation({
+      spaceId: SPACE_A,
+      ownerId: OWNER_A,
+      readSessionIdentity: async () => ({
+        kind: "authenticated",
+        userId: OWNER_A,
+      }),
+      item: {
+        subject: { kind: "note", noteId: sourceNoteId },
+        text: "Original evergreen note",
+        note: null,
+        title: "Evergreen Synthesis",
+        author: null,
+        documentId: null,
+        lastReflectedAt: null,
+        createdAt: "2026-11-28T10:00:00.000Z",
+      },
+      title: "Follow-up synthesis",
+      bodyMarkdown: "Extends the earlier argument.",
+    });
+
+    expect(saved.mode).toBe("online");
+    expect(savedLinks).toEqual([
+      { toType: "note", toId: sourceNoteId, relation: "supports" },
+    ]);
+    expect(savedBody).toBe(
+      `Extends the earlier argument.\n\n[Source](almetia://note/${sourceNoteId}?rel=supports)`,
+    );
   });
 });

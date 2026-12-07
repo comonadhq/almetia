@@ -1303,7 +1303,11 @@ function DailyReviewWorkspace() {
         if (saved.noteDetail !== undefined) {
           recordSlug(saved.noteDetail.note.slug);
         }
-        toast.success("Reflection saved as an Evergreen Note.");
+        toast.success(
+          saved.reviewEventStatus === "skipped_subject_not_found"
+            ? "Reflection saved as an Evergreen Note. The source item was deleted, so the Reflect event was skipped."
+            : "Reflection saved as an Evergreen Note.",
+        );
       }
       dispatch({
         type: "complete_current",
