@@ -19,13 +19,19 @@ smokeTest.describe(
         });
 
         await smokeRoutes(
-          ["/recall", "/feeds", "/search", "/brain", "/import", "/settings"],
+          ["/recall", "/feeds", "/search", "/import", "/settings"],
           {
             page,
             screenshotDir,
             checkSidewaysScroll: true,
           },
         );
+
+        await page.goto("/brain", { waitUntil: "networkidle" });
+        expect(new URL(page.url()).pathname).toBe("/search");
+        await expect(
+          page.getByRole("heading", { name: "Search" }),
+        ).toBeVisible();
 
         expect(trpcRequests.length).toBeGreaterThan(0);
         expect(v1Requests).toEqual([]);
