@@ -3181,4 +3181,110 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
     );
     expect(outB.status).toBe("done");
   });
+
+  test("reuses a concurrently linked image even after an earlier candidate exhausts the 200-media Document cap", async () => {
+    const pngFresh = makeRealPng(20, 20, 0x91);
+    const pngShared = makeRealPng(20, 20, 0x92);
+    const sharedHash = createHash("sha256").update(pngShared).digest("hex");
+    const storage = createInMemoryStorage();
+    const doc = await seedSpaceDocSnap({
+      markdown:
+        "![Fresh](https://cdn.example/fresh.png)\n\n![Shared](https://cdn.example/shared.png)",
+      sanitizedHtml: null,
+    });
+
+    const media199 = Array.from({ length: 199 }, (_, i) => {
+      const mId = randomUUID();
+      return {
+        id: mId,
+        spaceId: doc.spaceId,
+        storageKey: `${doc.spaceId}/${mId}`,
+        contentHash: createHash("sha256")
+          .update(`existing-cap-skip-${i}`)
+          .digest("hex"),
+        mimeType: "image/png" as const,
+        byteSize: 64,
+        width: 12,
+        height: 12,
+        origin: "rehost" as const,
+        status: "ready" as const,
+      };
+    });
+    await spaceDb.db.insert(documentMedia).values(media199);
+    await spaceDb.db.insert(documentMediaLinks).values(
+      media199.map((m) => ({
+        spaceId: doc.spaceId,
+        mediaId: m.id,
+        documentId: doc.documentId,
+        snapshotId: null,
+      })),
+    );
+
+    const sharedMediaId = randomUUID();
+    let concurrentLinked = false;
+    const out = await rehostSnapshotMedia(
+      {
+        spaceId: doc.spaceId,
+        documentId: doc.documentId,
+        snapshotId: doc.snapshotId,
+      },
+      {
+        spaceDb,
+        concurrency: 1,
+        storage: storage.client,
+        fetchBinary: async (url) => {
+          if (!concurrentLinked && url.includes("fresh")) {
+            concurrentLinked = true;
+            await spaceDb.db.insert(documentMedia).values({
+              id: sharedMediaId,
+              spaceId: doc.spaceId,
+              storageKey: `${doc.spaceId}/${sharedMediaId}`,
+              contentHash: sharedHash,
+              mimeType: "image/png",
+              byteSize: pngShared.byteLength,
+              width: 20,
+              height: 20,
+              origin: "rehost",
+              status: "ready",
+            });
+            await spaceDb.db.insert(documentMediaLinks).values({
+              spaceId: doc.spaceId,
+              mediaId: sharedMediaId,
+              documentId: doc.documentId,
+              snapshotId: null,
+            });
+          }
+          return {
+            statusCode: 200,
+            finalUrl: url,
+            contentType: "image/png",
+            bytes: url.includes("shared") ? pngShared : pngFresh,
+          };
+        },
+      },
+    );
+
+    expect(out.status).toBe("done");
+    if (out.status === "done") {
+      expect(out.rehostedCount).toBe(1);
+      expect(out.skippedCount).toBe(1);
+    }
+    const [updatedSnap] = await spaceDb.db
+      .select({ markdownContent: documentSnapshots.markdownContent })
+      .from(documentSnapshots)
+      .where(eq(documentSnapshots.id, doc.snapshotId));
+    expect(updatedSnap?.markdownContent).toContain(
+      `![Shared](${formatMediaRef(sharedMediaId)})`,
+    );
+    const snapLinks = await spaceDb.db
+      .select({ mediaId: documentMediaLinks.mediaId })
+      .from(documentMediaLinks)
+      .where(
+        and(
+          eq(documentMediaLinks.spaceId, doc.spaceId),
+          eq(documentMediaLinks.snapshotId, doc.snapshotId),
+        ),
+      );
+    expect(snapLinks.map((row) => row.mediaId)).toEqual([sharedMediaId]);
+  });
 });

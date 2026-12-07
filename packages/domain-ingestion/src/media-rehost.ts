@@ -1485,13 +1485,6 @@ export async function rehostSnapshotMedia(
       continue;
     }
 
-    if (remainingNewMediaSlots <= 0) {
-      for (const dl of validatedDownloads) {
-        if (dl.contentHash === contentHash) terminalFailed.add(dl.url);
-      }
-      continue;
-    }
-
     const remainingMs = hardDeadlineMs - nowMs();
     if (remainingMs <= 250) {
       for (const dl of validatedDownloads) {
@@ -1501,24 +1494,62 @@ export async function rehostSnapshotMedia(
     }
 
     const dedupCheckNowIso = new Date(nowMs()).toISOString();
-    const existingRows = await deps.spaceDb.db
-      .select({ id: documentMedia.id })
-      .from(documentMedia)
-      .where(
-        and(
-          eq(documentMedia.spaceId, input.spaceId),
-          eq(documentMedia.contentHash, contentHash),
-          eq(documentMedia.status, "ready"),
-          isNull(documentMedia.deletedAt),
-          or(
-            isNull(documentMedia.expiresAt),
-            sql`${documentMedia.expiresAt} > greatest(${dedupCheckNowIso}::timestamptz, now()) + interval '5 minutes'`,
-          ),
-        ),
-      )
-      .limit(1);
+    const existingRows = await deps.spaceDb.db.execute<{
+      readonly id: string;
+      readonly already_linked_to_doc: boolean;
+    }>(sql`
+      select
+        m.id::text as id,
+        exists (
+          select 1
+          from public.document_media_links l
+          where l.space_id = m.space_id
+            and l.document_id = ${input.documentId}::uuid
+            and l.media_id = m.id
+        ) as already_linked_to_doc
+      from public.document_media m
+      where m.space_id = ${input.spaceId}::uuid
+        and m.content_hash = ${contentHash}
+        and m.status = 'ready'
+        and m.deleted_at is null
+        and (
+          m.expires_at is null
+          or m.expires_at > greatest(${dedupCheckNowIso}::timestamptz, now()) + interval '5 minutes'
+          or exists (
+            select 1
+            from public.document_media_links l
+            where l.space_id = m.space_id
+              and l.document_id = ${input.documentId}::uuid
+              and l.media_id = m.id
+          )
+        )
+      order by already_linked_to_doc desc, m.created_at asc, m.id asc
+      limit 1
+    `);
 
     const existingReady = existingRows[0];
+    if (existingReady !== undefined && existingReady.already_linked_to_doc) {
+      preparedByHash.set(contentHash, {
+        contentHash,
+        mimeType: sample.mimeType,
+        width: sample.width,
+        height: sample.height,
+        byteSize: sample.byteSize,
+        existingMediaId: existingReady.id,
+        reservedMediaId: null,
+        reservedStorageKey: null,
+        uploadRecheckAfterIso: null,
+      });
+      continue;
+    }
+
+    if (remainingNewMediaSlots <= 0) {
+      for (const dl of validatedDownloads) {
+        if (dl.contentHash === contentHash) terminalFailed.add(dl.url);
+      }
+      continue;
+    }
+
     if (existingReady !== undefined) {
       remainingNewMediaSlots -= 1;
       preparedNewMediaIds.add(existingReady.id);
@@ -1569,6 +1600,24 @@ export async function rehostSnapshotMedia(
         combinedMediaIds.add(preparedId);
       }
       if (combinedMediaIds.size >= MAX_MEDIA_PER_DOCUMENT) {
+        const liveLinkedForHash = await tx.execute<{ readonly id: string }>(sql`
+          select m.id::text as id
+          from public.document_media_links l
+          join public.document_media m
+            on m.space_id = l.space_id
+           and m.id = l.media_id
+          where l.space_id = ${input.spaceId}::uuid
+            and l.document_id = ${input.documentId}::uuid
+            and m.content_hash = ${contentHash}
+            and m.status = 'ready'
+            and m.deleted_at is null
+          order by m.created_at asc, m.id asc
+          limit 1
+        `);
+        const reusable = liveLinkedForHash[0];
+        if (reusable !== undefined) {
+          return { kind: "already_linked" as const, mediaId: reusable.id };
+        }
         return { kind: "cap_exhausted" as const };
       }
       await tx.insert(documentMedia).values({
@@ -1588,6 +1637,20 @@ export async function rehostSnapshotMedia(
       return { kind: "reserved" as const };
     });
 
+    if (reservedOutcome.kind === "already_linked") {
+      preparedByHash.set(contentHash, {
+        contentHash,
+        mimeType: sample.mimeType,
+        width: sample.width,
+        height: sample.height,
+        byteSize: sample.byteSize,
+        existingMediaId: reservedOutcome.mediaId,
+        reservedMediaId: null,
+        reservedStorageKey: null,
+        uploadRecheckAfterIso: null,
+      });
+      continue;
+    }
     if (reservedOutcome.kind === "cap_exhausted") {
       remainingNewMediaSlots = 0;
       for (const dl of validatedDownloads) {
