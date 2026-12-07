@@ -30,6 +30,19 @@ export type LossyMarkdownReason =
 interface CodeFence {
   readonly char: "`" | "~";
   readonly length: number;
+  readonly quoteDepth: number;
+  readonly baseIndent: number;
+}
+
+interface ListFrame {
+  readonly quoteDepth: number;
+  readonly contentIndent: number;
+}
+
+interface ScannedMarkdownLine {
+  readonly line: string;
+  readonly isCode: boolean;
+  readonly openedFenceChar: "`" | "~" | null;
 }
 
 const IMAGE_RE = /!\[[\s\S]*?\]\([^)\n]+\)|!\[[\s\S]*?\]\[[^\]]*\]/;
@@ -38,36 +51,263 @@ const FOOTNOTE_REF_RE = /\[\^[^\]\s]+\]/;
 const REF_LINK_DEF_RE = /^(?: {0,3}> ?)*[ ]{0,3}\[[^\]^][^\]]*\]:[ \t]+\S+/;
 const TASK_LIST_RE =
   /^(?: {0,3}> ?)*[ \t]*(?:[-*+]|\d+[.)])[ \t]+\[[ xX]\](?:[ \t]+|$)/;
+const THEMATIC_BREAK_RE =
+  /^(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$/;
+const ATX_HEADING_RE = /^#{1,6}(?:[ \t]|$)/;
 
-function matchFenceStart(line: string): CodeFence | null {
-  const stripped = line.replace(/^(?: {0,3}> ?)* {0,3}/, "");
-  const first = stripped[0];
+function stripBlockquotePrefix(line: string): {
+  readonly quoteDepth: number;
+  readonly leadingBeforeQuote: number;
+  readonly rest: string;
+} {
+  let quoteDepth = 0;
+  let leadingBeforeQuote = 0;
+  let rest = line;
+  for (;;) {
+    const match = /^( {0,3})> ?/.exec(rest);
+    if (match === null) {
+      break;
+    }
+    if (quoteDepth === 0) {
+      leadingBeforeQuote = match[1]?.length ?? 0;
+    }
+    quoteDepth += 1;
+    rest = rest.slice(match[0].length);
+  }
+  return { quoteDepth, leadingBeforeQuote, rest };
+}
+
+function countLeadingColumns(text: string): {
+  readonly columns: number;
+  readonly index: number;
+} {
+  let columns = 0;
+  let index = 0;
+  while (index < text.length) {
+    const ch = text[index];
+    if (ch === " ") {
+      columns += 1;
+      index += 1;
+    } else if (ch === "\t") {
+      columns += 4 - (columns % 4);
+      index += 1;
+    } else {
+      break;
+    }
+  }
+  return { columns, index };
+}
+
+function matchFenceOpen(
+  afterIndent: string,
+  columns: number,
+  quoteDepth: number,
+  baseIndent: number,
+): CodeFence | null {
+  if (columns > baseIndent + 3) {
+    return null;
+  }
+  const first = afterIndent[0];
   if (first !== "`" && first !== "~") {
     return null;
   }
   let count = 0;
-  while (count < stripped.length && stripped[count] === first) {
+  while (count < afterIndent.length && afterIndent[count] === first) {
     count += 1;
   }
   if (count < 3) {
     return null;
   }
-  if (first === "`" && stripped.slice(count).includes("`")) {
+  if (first === "`" && afterIndent.slice(count).includes("`")) {
     return null;
   }
-  return { char: first, length: count };
+  return { char: first, length: count, quoteDepth, baseIndent };
 }
 
-function isFenceEnd(line: string, fence: CodeFence): boolean {
-  const stripped = line.replace(/^(?: {0,3}> ?)* {0,3}/, "");
+function isFenceClose(
+  afterIndent: string,
+  columns: number,
+  fence: CodeFence,
+): boolean {
+  if (columns > fence.baseIndent + 3) {
+    return false;
+  }
   let count = 0;
-  while (count < stripped.length && stripped[count] === fence.char) {
+  while (count < afterIndent.length && afterIndent[count] === fence.char) {
     count += 1;
   }
   if (count < fence.length) {
     return false;
   }
-  return /^[ \t]*$/.test(stripped.slice(count));
+  return /^[ \t]*$/.test(afterIndent.slice(count));
+}
+
+function matchListMarker(
+  afterIndent: string,
+  markerIndent: number,
+): {
+  readonly contentIndent: number;
+  readonly isEmptyItem: boolean;
+  readonly rest: string;
+} | null {
+  if (THEMATIC_BREAK_RE.test(afterIndent)) {
+    return null;
+  }
+  const match = /^(?:[-*+]|\d{1,9}[.)])(?:([ \t]+)|$)/.exec(afterIndent);
+  if (match === null) {
+    return null;
+  }
+  const full = match[0];
+  const trailingSpace = match[1] ?? "";
+  const markerLen = full.length - trailingSpace.length;
+  const markerEndCol = markerIndent + markerLen;
+  if (trailingSpace.length === 0 || full.length === afterIndent.length) {
+    return { contentIndent: markerEndCol + 1, isEmptyItem: true, rest: "" };
+  }
+  let col = markerEndCol;
+  for (const ch of trailingSpace) {
+    col += ch === "\t" ? 4 - (col % 4) : 1;
+  }
+  const spaceCols = col - markerEndCol;
+  return {
+    contentIndent: spaceCols >= 5 ? markerEndCol + 1 : col,
+    isEmptyItem: false,
+    rest: afterIndent.slice(full.length),
+  };
+}
+
+function scanMarkdownLines(markdown: string): readonly ScannedMarkdownLine[] {
+  const lines = markdown.split("\n");
+  const scanned: ScannedMarkdownLine[] = [];
+  const listStack: ListFrame[] = [];
+  let activeFence: CodeFence | null = null;
+  let prevBlankOrStart = true;
+  let indentedCodeQuoteDepth: number | null = null;
+
+  for (const line of lines) {
+    const { quoteDepth, leadingBeforeQuote, rest } =
+      stripBlockquotePrefix(line);
+    const { columns, index } = countLeadingColumns(rest);
+    const afterIndent = rest.slice(index);
+    const isBlank = afterIndent.length === 0;
+
+    if (activeFence !== null) {
+      const fenceBroken =
+        quoteDepth < activeFence.quoteDepth ||
+        (!isBlank &&
+          quoteDepth === activeFence.quoteDepth &&
+          columns < activeFence.baseIndent);
+      if (!fenceBroken) {
+        if (
+          quoteDepth === activeFence.quoteDepth &&
+          isFenceClose(afterIndent, columns, activeFence)
+        ) {
+          activeFence = null;
+          prevBlankOrStart = false;
+        }
+        scanned.push({ line, isCode: true, openedFenceChar: null });
+        continue;
+      }
+      activeFence = null;
+    }
+
+    if (isBlank) {
+      while (listStack.length > 0) {
+        const top = listStack[listStack.length - 1];
+        if (top !== undefined && top.quoteDepth > quoteDepth) {
+          listStack.pop();
+        } else {
+          break;
+        }
+      }
+      prevBlankOrStart = true;
+      scanned.push({ line, isCode: false, openedFenceChar: null });
+      continue;
+    }
+
+    const startsNewBlock =
+      THEMATIC_BREAK_RE.test(afterIndent) ||
+      ATX_HEADING_RE.test(afterIndent) ||
+      REF_LINK_DEF_RE.test(line) ||
+      matchFenceOpen(afterIndent, columns, quoteDepth, 0) !== null ||
+      matchListMarker(afterIndent, columns) !== null;
+
+    while (listStack.length > 0) {
+      const top = listStack[listStack.length - 1];
+      if (top === undefined) {
+        break;
+      }
+      if (top.quoteDepth > quoteDepth) {
+        listStack.pop();
+        continue;
+      }
+      if (top.quoteDepth < quoteDepth) {
+        if (leadingBeforeQuote < top.contentIndent) {
+          listStack.pop();
+          continue;
+        }
+        break;
+      }
+      if (columns < top.contentIndent) {
+        if (!prevBlankOrStart && !startsNewBlock) {
+          break;
+        }
+        listStack.pop();
+        continue;
+      }
+      break;
+    }
+
+    const topList = listStack[listStack.length - 1];
+    const baseIndent =
+      topList !== undefined && topList.quoteDepth === quoteDepth
+        ? topList.contentIndent
+        : 0;
+    const inIndentedCode = indentedCodeQuoteDepth === quoteDepth;
+
+    if (columns >= baseIndent + 4 && (prevBlankOrStart || inIndentedCode)) {
+      indentedCodeQuoteDepth = quoteDepth;
+      scanned.push({ line, isCode: true, openedFenceChar: null });
+      continue;
+    }
+    indentedCodeQuoteDepth = null;
+
+    const opened = matchFenceOpen(afterIndent, columns, quoteDepth, baseIndent);
+    if (opened !== null) {
+      activeFence = opened;
+      prevBlankOrStart = false;
+      scanned.push({ line, isCode: true, openedFenceChar: opened.char });
+      continue;
+    }
+
+    if (columns <= baseIndent + 3) {
+      let currentIndent = columns;
+      let remaining = afterIndent;
+      let matchedList = false;
+      let lastEmptyItem = false;
+      while (remaining.length > 0) {
+        const listMatch = matchListMarker(remaining, currentIndent);
+        if (listMatch === null) {
+          break;
+        }
+        matchedList = true;
+        lastEmptyItem = listMatch.isEmptyItem;
+        listStack.push({ quoteDepth, contentIndent: listMatch.contentIndent });
+        currentIndent = listMatch.contentIndent;
+        remaining = listMatch.rest;
+      }
+      if (matchedList) {
+        prevBlankOrStart = lastEmptyItem;
+        scanned.push({ line, isCode: false, openedFenceChar: null });
+        continue;
+      }
+    }
+
+    prevBlankOrStart = false;
+    scanned.push({ line, isCode: false, openedFenceChar: null });
+  }
+
+  return scanned;
 }
 
 function findMatchingBacktickRun(
@@ -137,56 +377,25 @@ export function detectLossyMarkdown(
     return "crlf";
   }
 
-  const lines = markdown.split("\n");
-  const nonFencedLines: string[] = [];
-  let activeFence: CodeFence | null = null;
-  let prevBlankOrStart = true;
-  let inIndentedCode = false;
-
-  for (const line of lines) {
-    if (activeFence !== null) {
-      if (isFenceEnd(line, activeFence)) {
-        activeFence = null;
-        prevBlankOrStart = false;
-      }
-      nonFencedLines.push("");
+  const nonCodeLines: string[] = [];
+  for (const entry of scanMarkdownLines(markdown)) {
+    if (entry.openedFenceChar === "~") {
+      return "tilde_fence";
+    }
+    if (entry.isCode) {
+      nonCodeLines.push("");
       continue;
     }
-
-    const opened = matchFenceStart(line);
-    if (opened !== null) {
-      if (opened.char === "~") {
-        return "tilde_fence";
-      }
-      activeFence = opened;
-      inIndentedCode = false;
-      prevBlankOrStart = false;
-      nonFencedLines.push("");
-      continue;
-    }
-
-    const isBlank = /^[ \t]*$/.test(line);
-    const isIndented = /^(?: {4}|\t)/.test(line);
-    if (isIndented && (prevBlankOrStart || inIndentedCode)) {
-      inIndentedCode = true;
-      nonFencedLines.push("");
-      continue;
-    }
-    if (!isBlank) {
-      inIndentedCode = false;
-    }
-    prevBlankOrStart = isBlank;
-
-    if (REF_LINK_DEF_RE.test(line)) {
+    if (REF_LINK_DEF_RE.test(entry.line)) {
       return "reference_link";
     }
-    if (TASK_LIST_RE.test(line)) {
+    if (TASK_LIST_RE.test(entry.line)) {
       return "task_list";
     }
-    nonFencedLines.push(line);
+    nonCodeLines.push(entry.line);
   }
 
-  const sanitized = stripInlineCodeAndEscapes(nonFencedLines.join("\n"));
+  const sanitized = stripInlineCodeAndEscapes(nonCodeLines.join("\n"));
   if (IMAGE_RE.test(sanitized)) {
     return "image";
   }
@@ -329,50 +538,16 @@ export function isRawCursorInCodeOrLink(
   cursorOffset: number,
 ): boolean {
   const clamped = Math.max(0, Math.min(cursorOffset, markdown.length));
-  const lines = markdown.split("\n");
   const maskedLines: string[] = [];
-  let activeFence: CodeFence | null = null;
-  let prevBlankOrStart = true;
-  let inIndentedCode = false;
   let lineOffset = 0;
 
-  for (const line of lines) {
-    const lineEnd = lineOffset + line.length;
+  for (const entry of scanMarkdownLines(markdown)) {
+    const lineEnd = lineOffset + entry.line.length;
     const cursorOnLine = clamped >= lineOffset && clamped <= lineEnd;
-    let isCodeLine = false;
-
-    if (activeFence !== null) {
-      isCodeLine = true;
-      if (isFenceEnd(line, activeFence)) {
-        activeFence = null;
-        prevBlankOrStart = false;
-      }
-    } else {
-      const opened = matchFenceStart(line);
-      if (opened !== null) {
-        isCodeLine = true;
-        activeFence = opened;
-        inIndentedCode = false;
-        prevBlankOrStart = false;
-      } else {
-        const isBlank = /^[ \t]*$/.test(line);
-        const isIndented = /^(?: {4}|\t)/.test(line);
-        if (isIndented && (prevBlankOrStart || inIndentedCode)) {
-          isCodeLine = true;
-          inIndentedCode = true;
-        } else {
-          if (!isBlank) {
-            inIndentedCode = false;
-          }
-          prevBlankOrStart = isBlank;
-        }
-      }
-    }
-
-    if (isCodeLine && cursorOnLine) {
+    if (entry.isCode && cursorOnLine) {
       return true;
     }
-    maskedLines.push(isCodeLine ? " ".repeat(line.length) : line);
+    maskedLines.push(entry.isCode ? " ".repeat(entry.line.length) : entry.line);
     lineOffset = lineEnd + 1;
   }
 

@@ -223,6 +223,32 @@ describe("MarkdownEditor Tiptap v3 WYSIWYG, B15 corpus, and TriggerMenu [criteri
     expect(detectLossyMarkdown("a\\<b>literal")).toBeNull();
     expect(detectLossyMarkdown("> - [x] done")).toBe("task_list");
     expect(detectLossyMarkdown("  - [ ] nested task")).toBe("task_list");
+    expect(
+      detectLossyMarkdown(
+        "- Parent\n\n    ![Diagram](https://example.com/diagram.png)",
+      ),
+    ).toBe("image");
+    expect(detectLossyMarkdown("- Parent\n\n    - [x] Nested task")).toBe(
+      "task_list",
+    );
+    expect(
+      detectLossyMarkdown(
+        "- Parent\n\n      ![Code block image](https://example.com/a.png)",
+      ),
+    ).toBeNull();
+    expect(
+      detectLossyMarkdown(
+        "- - -\n\n    ![Code after rule](https://example.com/a.png)",
+      ),
+    ).toBeNull();
+    expect(
+      detectLossyMarkdown(
+        "- Parent\n\nParagraph\n\n    ![Code after list](https://example.com/a.png)",
+      ),
+    ).toBeNull();
+    expect(
+      detectLossyMarkdown("- Parent\n\n    ~~~ts\n    code\n    ~~~"),
+    ).toBe("tilde_fence");
     expect(detectLossyMarkdown("![alt\nline](https://example.com/a.png)")).toBe(
       "image",
     );
@@ -1044,6 +1070,7 @@ describe("MarkdownEditor Tiptap v3 WYSIWYG, B15 corpus, and TriggerMenu [criteri
 
     const cases = [
       { text: "    const x = 1;", cursor: 14 },
+      { text: "- Parent\n\n      const x = 1;", cursor: 24 },
       { text: "Start `line one\nline two` end", cursor: 20 },
       { text: "See [link label](https://example.com) tail", cursor: 10 },
       { text: "See [link label](https://example.com) tail", cursor: 25 },
@@ -1077,31 +1104,41 @@ describe("MarkdownEditor Tiptap v3 WYSIWYG, B15 corpus, and TriggerMenu [criteri
       unmount();
     }
 
-    render(
-      <MarkdownEditor
-        aria-label="Raw cursor allowed"
-        documentKey="raw-guard-allowed"
-        defaultMode="raw"
-        value="See [link label](https://example.com) tail "
-        mentions={mentions}
-        onChange={() => {}}
-      />,
-    );
-    const allowedBox = screen.getByRole("textbox", {
-      name: "Raw cursor allowed",
-    });
-    if (!(allowedBox instanceof HTMLTextAreaElement)) {
-      throw new Error("Expected allowed raw textarea");
+    const allowedCases = [
+      "See [link label](https://example.com) tail ",
+      "- Parent\n\n    continuation ",
+    ];
+
+    for (const [idx, allowedText] of allowedCases.entries()) {
+      const { unmount } = render(
+        <MarkdownEditor
+          aria-label={`Raw cursor allowed ${idx}`}
+          documentKey={`raw-guard-allowed-${idx}`}
+          defaultMode="raw"
+          value={allowedText}
+          mentions={mentions}
+          onChange={() => {}}
+        />,
+      );
+      const allowedBox = screen.getByRole("textbox", {
+        name: `Raw cursor allowed ${idx}`,
+      });
+      if (!(allowedBox instanceof HTMLTextAreaElement)) {
+        throw new Error("Expected allowed raw textarea");
+      }
+      allowedBox.focus();
+      allowedBox.setSelectionRange(
+        allowedBox.value.length,
+        allowedBox.value.length,
+      );
+      await user.click(
+        screen.getByRole("button", { name: "Insert @ citation" }),
+      );
+      expect(
+        await screen.findByRole("option", { name: /Spaced Repetition Notes/i }),
+      ).toBeTruthy();
+      unmount();
     }
-    allowedBox.focus();
-    allowedBox.setSelectionRange(
-      allowedBox.value.length,
-      allowedBox.value.length,
-    );
-    await user.click(screen.getByRole("button", { name: "Insert @ citation" }));
-    expect(
-      await screen.findByRole("option", { name: /Spaced Repetition Notes/i }),
-    ).toBeTruthy();
   });
 
   test("ignores Mod-Enter submit shortcut during IME composition, key repeat, or disabled state in raw and rich modes", async () => {
