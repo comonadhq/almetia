@@ -108,6 +108,10 @@
       "obligation": "B06-DOORS-1"
     },
     {
+      "path": "apps/api/src/doors.test.ts",
+      "obligation": "B06-DOORS-1"
+    },
+    {
       "path": "apps/app/src/lib/api.ts",
       "obligation": "B06-EXPORT-PURGE-1"
     },
