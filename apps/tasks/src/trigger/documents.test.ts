@@ -1016,7 +1016,11 @@ describe("apps/tasks cacheDocumentUrlTask [control:cache-terminal]", () => {
 
     async function readTitleAndMetadata(documentId: string) {
       const [row] = await spaceDb.db
-        .select({ title: documents.title, metadata: documents.metadata })
+        .select({
+          title: documents.title,
+          author: documents.author,
+          metadata: documents.metadata,
+        })
         .from(documents)
         .where(eq(documents.id, documentId));
       return row;
@@ -1127,6 +1131,47 @@ describe("apps/tasks cacheDocumentUrlTask [control:cache-terminal]", () => {
       const after = await readTitleAndMetadata(documentId);
       expect(after?.title).toBe("fixtures.almetia.test");
       expect(after?.metadata).toMatchObject({ titleSource: "user" });
+    });
+
+    test("preserves an author edited while the fetch is in flight", async () => {
+      const url = "https://fixtures.almetia.test/b02-author-rename/article";
+      const documentId = await seedPending(
+        derivePlaceholderTitleFromUrl(url),
+        url,
+      );
+
+      let notifyFetchStarted: (() => void) | undefined;
+      const fetchStarted = new Promise<void>((resolve) => {
+        notifyFetchStarted = resolve;
+      });
+      let releaseFetch: (() => void) | undefined;
+      const fetchGate = new Promise<void>((resolve) => {
+        releaseFetch = resolve;
+      });
+      const authoredHtml = `<!doctype html><html><head><title>${EXTRACTED_TITLE}</title><meta name="author" content="Extracted Author"></head><body><article><h1>${EXTRACTED_TITLE}</h1><p>${FIXTURE_PAGES[0]?.body ?? ""}</p></article></body></html>`;
+      const gatedLayer = Layer.succeed(WebFetchService, {
+        fetchHtml: async () => {
+          notifyFetchStarted?.();
+          await fetchGate;
+          return authoredHtml;
+        },
+      });
+
+      const runPromise = executeCacheDocumentUrl(
+        { spaceId, documentId },
+        { spaceDb, webFetchLayer: gatedLayer },
+      );
+      await fetchStarted;
+      await spaceDb.db
+        .update(documents)
+        .set({ author: "User Mid-Fetch Author" })
+        .where(eq(documents.id, documentId));
+      releaseFetch?.();
+      const settled = await runPromise;
+
+      expect(settled.status).toBe("ready");
+      const after = await readTitleAndMetadata(documentId);
+      expect(after?.author).toBe("User Mid-Fetch Author");
     });
   });
 });

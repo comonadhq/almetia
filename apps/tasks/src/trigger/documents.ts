@@ -657,6 +657,7 @@ export async function executeCacheDocumentUrl(
     const currentDocRows = await tx
       .select({
         title: documents.title,
+        author: documents.author,
         metadata: documents.metadata,
         kind: documents.kind,
       })
@@ -736,7 +737,7 @@ export async function executeCacheDocumentUrl(
       .update(documents)
       .set({
         title: nextTitle,
-        author: claim.author ?? extracted.author,
+        author: currentDoc.author ?? extracted.author,
         fetchStatus: "ready",
         fetchError: null,
         ...(extracted.documentKind !== undefined
