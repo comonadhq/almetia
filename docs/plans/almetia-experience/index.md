@@ -80,7 +80,7 @@ Proof. `bun run test:e2e:experience-m1`
 Depends on. None.
 Blocks.
 - B01 Export `useHotkeys`, `ShortcutHelpDialog`, collapsible sidebar primitives, and Geist `AppShell` navigation shell. Lane. c. Brief. done. Ticket. 129.
-- B02 Add `today.summary`, redesign Today, Inbox, Library, `/feeds`, and `/search`, and fix URL-slug titles. Lane. c. Depends on. B01. Brief. B02.md. Ticket. 130.
+- B02 Add `today.summary`, redesign Today, Inbox, Library, `/feeds`, and `/search`, and fix URL-slug titles. Lane. c. Depends on. B01. Brief. done. Ticket. 130.
 - B03 Rebuild `/review` (`/recall` redirect) on `useHotkeys` with `shift+?` help, lazy Reflect mentions, Reflect auto-links, and Reader polish. Lane. c. Depends on. B01. Brief. B03.md. Ticket. 131.
 - B04 Ship `@almetia/ui` `<MarkdownContent>` and Tiptap v3 `<MarkdownEditor>` WYSIWYG across Notes, Reflect, Projects, Highlights, Review, and AI cards. Lane. c. Depends on. B01, B03. Brief. B04.md. Ticket. 132.
 - B05 Clean Highlights, Notes, Projects, Import, and Settings layouts, strip internal copy, and prove M1 end to end. Lane. c. Depends on. B02, B04. Brief. B05.md. Ticket. 133.
