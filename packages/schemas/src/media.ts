@@ -158,6 +158,62 @@ export const MediaResolveResultSchema = z.strictObject({
 });
 export type MediaResolveResult = z.infer<typeof MediaResolveResultSchema>;
 
+export const MAX_REHOST_FAILED_URLS_STORED = 50;
+
+export const SnapshotMediaRehostStateSchema = z.object({
+  snapshotId: z.uuid(),
+  contentHash: z.string().min(1),
+  claimToken: z.uuid(),
+  status: z.enum(["queued", "running", "done", "partial"]),
+  claimedAt: z.string(),
+  leaseExpiresAt: z.string(),
+  dispatchConfirmed: z.boolean().default(false),
+  completedAt: z.string().nullable().default(null),
+  rehostedCount: z.number().int().nonnegative().default(0),
+  skippedCount: z.number().int().nonnegative().default(0),
+  failedUrls: z
+    .array(z.string())
+    .max(MAX_REHOST_FAILED_URLS_STORED)
+    .default([]),
+  retryCount: z.number().int().nonnegative().default(0),
+});
+export type SnapshotMediaRehostState = z.infer<
+  typeof SnapshotMediaRehostStateSchema
+>;
+
+export const RenderedFallbackJsonSchema = z.object({
+  html: z.string(),
+  finalUrl: z.string().optional(),
+});
+export type RenderedFallbackJson = z.infer<typeof RenderedFallbackJsonSchema>;
+
+export const DocumentRehostMediaInputSchema = z.strictObject({
+  documentId: z.uuid(),
+  force: z.boolean().optional(),
+});
+export type DocumentRehostMediaInput = z.infer<
+  typeof DocumentRehostMediaInputSchema
+>;
+
+export const DocumentRehostMediaResultSchema = z.strictObject({
+  queued: z.boolean(),
+  reason: z.enum([
+    "queued",
+    "reused_pending_dispatch",
+    "in_flight",
+    "already_done",
+    "no_external_media",
+    "retries_exhausted",
+    "dispatch_unavailable",
+  ]),
+  documentId: z.uuid(),
+  snapshotId: z.uuid().nullable(),
+  externalImageCount: z.number().int().nonnegative(),
+});
+export type DocumentRehostMediaResult = z.infer<
+  typeof DocumentRehostMediaResultSchema
+>;
+
 export type ImageInspectionFailureReason =
   | "empty"
   | "too_large"

@@ -16,6 +16,7 @@ import {
   makeGuardedWebFetchLayer,
   WebFetchService,
 } from "@almetia/domain-ingestion";
+import { createInMemoryJobTransport } from "@almetia/jobs";
 import { and, eq, isNull } from "drizzle-orm";
 import { Effect, Layer } from "effect";
 import {
@@ -1172,6 +1173,36 @@ describe("apps/tasks cacheDocumentUrlTask [control:cache-terminal]", () => {
       expect(settled.status).toBe("ready");
       const after = await readTitleAndMetadata(documentId);
       expect(after?.author).toBe("User Mid-Fetch Author");
+    });
+
+    test("dispatches IDs-only document.rehost_media with fenced claimToken when cached web article contains images [criterion:B07-REHOST-1]", async () => {
+      const url = "https://fixtures.almetia.test/b07-rehost-dispatch/article";
+      const documentId = await seedPending(
+        derivePlaceholderTitleFromUrl(url),
+        url,
+      );
+      const transport = createInMemoryJobTransport();
+      const htmlWithImg = `<!doctype html><html><head><title>Illustrated Essay</title></head><body><article><h1>Illustrated Essay</h1><p>${FIXTURE_PAGES[0]?.body ?? ""}</p><figure><img src="https://cdn.example/illustrated.png" alt="Figure 1"></figure></article></body></html>`;
+
+      const settled = await executeCacheDocumentUrl(
+        { spaceId, documentId },
+        {
+          spaceDb,
+          webFetchLayer: staticLayer(htmlWithImg),
+          jobTransport: transport,
+        },
+      );
+
+      expect(settled.status).toBe("ready");
+      if (settled.status !== "ready") return;
+      expect(transport.runs).toHaveLength(1);
+      expect(transport.runs[0]?.taskId).toBe("document.rehost_media");
+      expect(transport.runs[0]?.payload).toMatchObject({
+        spaceId,
+        documentId,
+        snapshotId: settled.snapshotId,
+      });
+      expect(transport.runs[0]?.payload.claimToken).toBeDefined();
     });
   });
 });

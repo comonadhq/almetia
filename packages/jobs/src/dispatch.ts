@@ -16,6 +16,12 @@ export const JOB_SCHEMAS = {
     documentId: z.uuid(),
     snapshotId: z.uuid(),
   }),
+  "document.rehost_media": z.strictObject({
+    spaceId: z.uuid(),
+    documentId: z.uuid(),
+    snapshotId: z.uuid(),
+    claimToken: z.uuid().optional(),
+  }),
   "recall.daily_digest": z.strictObject({
     spaceId: z.uuid(),
     deliveryId: z.uuid().optional(),

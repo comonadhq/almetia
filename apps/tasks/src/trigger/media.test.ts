@@ -1,7 +1,13 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { bootSpaceDb, type SpaceDb } from "@almetia/db";
-import { createStorageDeleteFn, executeMediaPurgeSweep } from "./media";
+import zlib from "node:zlib";
+import { bootSpaceDb, documentSnapshots, type SpaceDb } from "@almetia/db";
+import { eq } from "drizzle-orm";
+import {
+  createStorageDeleteFn,
+  executeMediaPurgeSweep,
+  executeRehostSnapshotMedia,
+} from "./media";
 
 const DATABASE_URL =
   process.env.DATABASE_URL ??
@@ -405,5 +411,110 @@ describe("media purge scheduled task [control:b06-media-purge-queue]", () => {
       select status from private.document_media_purge_queue where storage_key = ${pendingKey}
     `;
     expect(doneRow[0]?.status).toBe("done");
+  });
+
+  test("executeRehostSnapshotMedia rehosts Snapshot images via document.rehost_media worker seam [criterion:B07-REHOST-1]", async () => {
+    const { spaceId } = await seedSpace();
+    const docRows = await spaceDb.client<{ readonly id: string }[]>`
+      insert into public.documents (space_id, kind, title, fetch_status)
+      values (${spaceId}::uuid, 'web', 'Task Rehost Doc', 'ready')
+      returning id
+    `;
+    const documentId = docRows[0]?.id;
+    if (documentId === undefined) throw new Error("Expected document");
+    const snapRows = await spaceDb.client<{ readonly id: string }[]>`
+      insert into public.document_snapshots (
+        space_id, document_id, markdown_content, sanitized_html, extracted_with, content_hash
+      ) values (
+        ${spaceId}::uuid,
+        ${documentId}::uuid,
+        'Lead text.\n\n![Diagram](https://cdn.example/task-img.png)\n\nTail text.',
+        '<p>Lead text.</p><img src="https://cdn.example/task-img.png"><p>Tail text.</p>',
+        'defuddle',
+        'task-snap-hash'
+      )
+      returning id
+    `;
+    const snapshotId = snapRows[0]?.id;
+    if (snapshotId === undefined) throw new Error("Expected snapshot");
+
+    const raw = Buffer.alloc(16 * (1 + 16 * 3), 0x77);
+    for (let y = 0; y < 16; y += 1) raw[y * (1 + 16 * 3)] = 0;
+    const idat = zlib.deflateSync(raw);
+    const u32 = (n: number) => [
+      (n >>> 24) & 0xff,
+      (n >>> 16) & 0xff,
+      (n >>> 8) & 0xff,
+      n & 0xff,
+    ];
+    const asc = (s: string) => Array.from(s, (c) => c.charCodeAt(0));
+    const pngBytes = new Uint8Array([
+      0x89,
+      0x50,
+      0x4e,
+      0x47,
+      0x0d,
+      0x0a,
+      0x1a,
+      0x0a,
+      ...u32(13),
+      ...asc("IHDR"),
+      ...u32(16),
+      ...u32(16),
+      8,
+      2,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      ...u32(idat.byteLength),
+      ...asc("IDAT"),
+      ...idat,
+      0,
+      0,
+      0,
+      0,
+      ...u32(0),
+      ...asc("IEND"),
+      0,
+      0,
+      0,
+      0,
+    ]);
+
+    const uploadedKeys: string[] = [];
+    const outcome = await executeRehostSnapshotMedia(
+      { spaceId, documentId, snapshotId },
+      {
+        spaceDb,
+        storage: {
+          uploadObject: async (key) => {
+            uploadedKeys.push(key);
+            return { ok: true };
+          },
+          deleteObject: async () => ({ ok: true, alreadyAbsent: false }),
+        },
+        fetchBinary: async (url) => ({
+          statusCode: 200,
+          finalUrl: url,
+          contentType: "image/png",
+          bytes: pngBytes,
+        }),
+      },
+    );
+
+    expect(outcome.status).toBe("done");
+    expect(uploadedKeys).toHaveLength(1);
+    const updatedSnap = await spaceDb.db
+      .select()
+      .from(documentSnapshots)
+      .where(eq(documentSnapshots.id, snapshotId));
+    expect(updatedSnap[0]?.markdownContent).toContain("almetia-media:");
+    expect(updatedSnap[0]?.sanitizedHtml).not.toContain(
+      "https://cdn.example/task-img.png",
+    );
   });
 });

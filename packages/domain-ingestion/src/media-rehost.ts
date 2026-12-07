@@ -1,0 +1,1925 @@
+import { createHash, randomUUID } from "node:crypto";
+import zlib from "node:zlib";
+import {
+  documentMedia,
+  documentMediaLinks,
+  documentSnapshots,
+  documents,
+  type SpaceDb,
+} from "@almetia/db";
+import {
+  encodeStorageKey,
+  formatMediaRef,
+  type ImageInspectionResult,
+  inspectImageBytes,
+  isStorageObjectNotFound,
+  MAX_MEDIA_BYTES,
+  MAX_MEDIA_PER_DOCUMENT,
+  MAX_REHOST_FAILED_URLS_STORED,
+  MEDIA_BUCKET,
+  type MediaMime,
+  PENDING_MEDIA_TTL_MINUTES,
+  projectMarkdownToReaderText,
+  type SnapshotMediaRehostState,
+  SnapshotMediaRehostStateSchema,
+  storageKeyFor,
+} from "@almetia/schemas";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import {
+  BlockedTarget,
+  type DnsLookupFn,
+  extractMarkdownImageUrls,
+  FetchFailed,
+  fetchGuardedBinaryResource,
+  type PinnedSocketConnectFn,
+  rewriteMarkdownImageUrls,
+  scrubSanitizedHtmlRemoteImages,
+} from "./extract";
+
+export const MAX_REHOST_CANDIDATES_PER_RUN = 50;
+export const MAX_REHOST_TOTAL_BYTES_PER_RUN = 50 * 1024 * 1024;
+export const MAX_REHOST_DEADLINE_MS = 120_000;
+export const REHOST_IMAGE_TIMEOUT_MS = 15_000;
+export const REHOST_CONCURRENCY = 4;
+export const REHOST_UPLOAD_WINDOW_MS = 5 * 60 * 1000;
+export const REHOST_CLAIM_LEASE_MS = 10 * 60 * 1000;
+export const MAX_REHOST_ATTEMPTS = 3;
+const MAX_PNG_INFLATE_BYTES = 64 * 1024 * 1024;
+
+export interface RehostStorageConfig {
+  readonly supabaseUrl: string;
+  readonly supabaseServiceRoleKey: string;
+  readonly fetchFn?: typeof fetch | undefined;
+  readonly timeoutMs?: number | undefined;
+}
+
+export type StorageUploadOutcome =
+  { readonly ok: true } | { readonly ok: false; readonly message: string };
+
+export type StorageDeleteOutcome =
+  | { readonly ok: true; readonly alreadyAbsent: boolean }
+  | { readonly ok: false; readonly message: string };
+
+export interface RehostStorageClient {
+  readonly uploadObject: (
+    storageKey: string,
+    bytes: Uint8Array,
+    mimeType: MediaMime,
+  ) => Promise<StorageUploadOutcome>;
+  readonly deleteObject: (storageKey: string) => Promise<StorageDeleteOutcome>;
+}
+
+export function resolveRehostStorageConfig(input?: {
+  readonly supabaseUrl?: string | undefined;
+  readonly supabaseServiceRoleKey?: string | undefined;
+}): RehostStorageConfig | null {
+  const url = (input?.supabaseUrl ?? process.env.SUPABASE_URL ?? "").trim();
+  const key = (
+    input?.supabaseServiceRoleKey ??
+    process.env.SUPABASE_SERVICE_ROLE_KEY ??
+    ""
+  ).trim();
+  if (url.length === 0 || key.length === 0) {
+    return null;
+  }
+  return { supabaseUrl: url, supabaseServiceRoleKey: key };
+}
+
+export function createRehostStorageClient(
+  config: RehostStorageConfig,
+): RehostStorageClient {
+  const baseUrl = config.supabaseUrl.trim().replace(/\/+$/, "");
+  const serviceKey = config.supabaseServiceRoleKey.trim();
+  const fetchFn = config.fetchFn ?? fetch;
+  const timeoutMs = config.timeoutMs ?? REHOST_IMAGE_TIMEOUT_MS;
+
+  return {
+    uploadObject: async (
+      storageKey: string,
+      bytes: Uint8Array,
+      mimeType: MediaMime,
+    ): Promise<StorageUploadOutcome> => {
+      const endpoint = `${baseUrl}/storage/v1/object/${MEDIA_BUCKET}/${encodeStorageKey(storageKey)}`;
+      const body = new Uint8Array(bytes.byteLength);
+      body.set(bytes);
+      let response: Response;
+      try {
+        response = await fetchFn(endpoint, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${serviceKey}`,
+            apikey: serviceKey,
+            "Content-Type": mimeType,
+            "x-upsert": "false",
+          },
+          body,
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : "network error";
+        return { ok: false, message: `Storage upload failed: ${detail}` };
+      }
+      if (response.ok) {
+        return { ok: true };
+      }
+      const text = await response.text().catch(() => "");
+      return {
+        ok: false,
+        message: `Storage upload failed with HTTP ${String(response.status)}${text.length > 0 ? `: ${text.slice(0, 200)}` : ""}`,
+      };
+    },
+    deleteObject: async (storageKey: string): Promise<StorageDeleteOutcome> => {
+      const endpoint = `${baseUrl}/storage/v1/object/${MEDIA_BUCKET}/${encodeStorageKey(storageKey)}`;
+      let response: Response;
+      try {
+        response = await fetchFn(endpoint, {
+          method: "DELETE",
+          headers: {
+            Authorization: `Bearer ${serviceKey}`,
+            apikey: serviceKey,
+          },
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : "network error";
+        return { ok: false, message: `Storage delete failed: ${detail}` };
+      }
+      if (response.ok) {
+        return { ok: true, alreadyAbsent: false };
+      }
+      const text = await response.text().catch(() => "");
+      if (isStorageObjectNotFound(response.status, text)) {
+        return { ok: true, alreadyAbsent: true };
+      }
+      return {
+        ok: false,
+        message: `Storage delete failed with HTTP ${String(response.status)}${text.length > 0 ? `: ${text.slice(0, 200)}` : ""}`,
+      };
+    },
+  };
+}
+
+function sha256HexBytes(bytes: Uint8Array): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+function sha256HexText(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+function extractPngIdatBuffer(bytes: Uint8Array): Buffer | null {
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let offset = 8;
+  while (offset + 12 <= bytes.byteLength) {
+    const b0 = bytes[offset];
+    const b1 = bytes[offset + 1];
+    const b2 = bytes[offset + 2];
+    const b3 = bytes[offset + 3];
+    if (
+      b0 === undefined ||
+      b1 === undefined ||
+      b2 === undefined ||
+      b3 === undefined
+    ) {
+      return null;
+    }
+    const len = ((b0 << 24) | (b1 << 16) | (b2 << 8) | b3) >>> 0;
+    const type = String.fromCharCode(
+      bytes[offset + 4] ?? 0,
+      bytes[offset + 5] ?? 0,
+      bytes[offset + 6] ?? 0,
+      bytes[offset + 7] ?? 0,
+    );
+    const nextOffset = offset + 12 + len;
+    if (nextOffset > bytes.byteLength) return null;
+    if (type === "IDAT" && len > 0) {
+      chunks.push(bytes.subarray(offset + 8, offset + 8 + len));
+      total += len;
+    }
+    offset = nextOffset;
+    if (type === "IEND") break;
+  }
+  if (total === 0) return null;
+  const combined = Buffer.allocUnsafe(total);
+  let pos = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, pos);
+    pos += chunk.byteLength;
+  }
+  return combined;
+}
+
+/** Runs pure magic/header/dimension checks plus bounded server-side zlib inflate verification on PNG IDAT streams. */
+export function verifyRehostImageBytes(
+  bytes: Uint8Array,
+): ImageInspectionResult {
+  const base = inspectImageBytes(bytes);
+  if (!base.ok) return base;
+  if (base.mimeType !== "image/png") {
+    return base;
+  }
+  const idat = extractPngIdatBuffer(bytes);
+  if (idat === null) {
+    return {
+      ok: false,
+      reason: "corrupt_header",
+      message: "PNG IDAT stream could not be extracted",
+    };
+  }
+  const maxOutputLength = Math.min(
+    MAX_PNG_INFLATE_BYTES,
+    Math.max(4096, base.width * base.height * 8 + base.height + 1024),
+  );
+  try {
+    const inflated = zlib.inflateSync(idat, { maxOutputLength });
+    if (inflated.byteLength === 0) {
+      return {
+        ok: false,
+        reason: "corrupt_header",
+        message: "PNG IDAT stream inflated to zero bytes",
+      };
+    }
+  } catch {
+    return {
+      ok: false,
+      reason: "corrupt_header",
+      message: "PNG IDAT compressed stream failed inflate verification",
+    };
+  }
+  return base;
+}
+
+function projectionsAreIdentical(
+  a: ReturnType<typeof projectMarkdownToReaderText>,
+  b: ReturnType<typeof projectMarkdownToReaderText>,
+): boolean {
+  if (a.plainText !== b.plainText) return false;
+  if (a.blocks.length !== b.blocks.length) return false;
+  for (let i = 0; i < a.blocks.length; i += 1) {
+    const ba = a.blocks[i];
+    const bb = b.blocks[i];
+    if (ba === undefined || bb === undefined) return false;
+    if (
+      ba.kind !== bb.kind ||
+      ba.startOffset !== bb.startOffset ||
+      ba.endOffset !== bb.endOffset ||
+      ba.text !== bb.text
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Rewrites only candidate Markdown image URLs that preserve byte-identical Reader plainText and block offsets. */
+export function rewriteMarkdownPreservingParity(
+  originalMarkdown: string,
+  candidates: ReadonlyMap<string, string>,
+): {
+  readonly markdown: string;
+  readonly applied: ReadonlyMap<string, string>;
+  readonly paritySkipped: readonly string[];
+} {
+  const baseProjection = projectMarkdownToReaderText(originalMarkdown);
+  let working = originalMarkdown;
+  const applied = new Map<string, string>();
+  const paritySkipped: string[] = [];
+
+  for (const [url, mediaRef] of candidates.entries()) {
+    const trial = rewriteMarkdownImageUrls(working, new Map([[url, mediaRef]]));
+    if (trial === working) continue;
+    const trialProjection = projectMarkdownToReaderText(trial);
+    if (projectionsAreIdentical(baseProjection, trialProjection)) {
+      working = trial;
+      applied.set(url, mediaRef);
+    } else {
+      paritySkipped.push(url);
+    }
+  }
+
+  return { markdown: working, applied, paritySkipped };
+}
+
+function asPlainMetadata(value: unknown): Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return {};
+  }
+  return Object.fromEntries(Object.entries(value));
+}
+
+export function parseMediaRehostState(
+  metadata: unknown,
+): SnapshotMediaRehostState | null {
+  const meta = asPlainMetadata(metadata);
+  const raw = meta.mediaRehost;
+  if (raw === undefined || raw === null) return null;
+  const parsed = SnapshotMediaRehostStateSchema.safeParse(raw);
+  return parsed.success ? parsed.data : null;
+}
+
+function readYouTubeThumbnailUrl(
+  docKind: string,
+  metadata: unknown,
+): string | null {
+  if (docKind !== "video") return null;
+  const meta = asPlainMetadata(metadata);
+  if (
+    typeof meta.thumbnailMediaId === "string" &&
+    meta.thumbnailMediaId.length > 0
+  ) {
+    return null;
+  }
+  const raw = meta.thumbnailUrl;
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  return /^https:\/\//i.test(trimmed) ? trimmed : null;
+}
+
+function readPgErrorCode(err: unknown): string | null {
+  if (typeof err !== "object" || err === null) return null;
+  if ("code" in err && typeof err.code === "string") return err.code;
+  if ("cause" in err) return readPgErrorCode(err.cause);
+  return null;
+}
+
+async function lockEntitledSpaceInTx(
+  tx: Parameters<Parameters<SpaceDb["db"]["transaction"]>[0]>[0],
+  spaceId: string,
+): Promise<
+  | { readonly kind: "ok"; readonly ownerId: string }
+  | { readonly kind: "space_deleted" }
+  | { readonly kind: "space_not_entitled" }
+> {
+  const rows = await tx.execute<{
+    readonly id: string;
+    readonly owner_id: string;
+  }>(sql`
+    select id, owner_id
+    from public.spaces
+    where id = ${spaceId}::uuid
+    for key share
+  `);
+  const row = rows[0];
+  if (row === undefined) return { kind: "space_deleted" };
+  await tx.execute(sql`
+    select set_config(
+      'request.jwt.claims',
+      json_build_object('sub', ${row.owner_id}::text, 'role', 'authenticated')::text,
+      true
+    )
+  `);
+  const entRows = await tx.execute<{ readonly entitled: boolean }>(sql`
+    select private.space_is_entitled(${spaceId}::uuid) as entitled
+  `);
+  if (entRows[0]?.entitled !== true) return { kind: "space_not_entitled" };
+  return { kind: "ok", ownerId: row.owner_id };
+}
+
+export type ClaimSnapshotRehostResult =
+  | {
+      readonly claimed: true;
+      readonly reusedPendingDispatch: boolean;
+      readonly claimToken: string;
+      readonly snapshotId: string;
+      readonly externalImageCount: number;
+    }
+  | {
+      readonly claimed: false;
+      readonly reason:
+        | "space_not_found"
+        | "space_not_entitled"
+        | "document_not_found"
+        | "snapshot_not_found"
+        | "no_external_media"
+        | "already_done"
+        | "retries_exhausted"
+        | "in_flight";
+      readonly claimToken?: string | undefined;
+    };
+
+/** Atomically claims a fenced rehost run on documents.metadata.mediaRehost for one Snapshot revision. */
+export async function claimSnapshotMediaRehost(
+  spaceDb: SpaceDb,
+  input: {
+    readonly spaceId: string;
+    readonly documentId: string;
+    readonly snapshotId: string;
+    readonly force?: boolean | undefined;
+    readonly nowMs?: (() => number) | undefined;
+  },
+): Promise<ClaimSnapshotRehostResult> {
+  const now = new Date(input.nowMs !== undefined ? input.nowMs() : Date.now());
+  const nowIso = now.toISOString();
+  const leaseExpiresIso = new Date(
+    now.getTime() + REHOST_CLAIM_LEASE_MS,
+  ).toISOString();
+  const force = input.force === true;
+
+  return spaceDb.db.transaction(async (tx) => {
+    const spaceCheck = await lockEntitledSpaceInTx(tx, input.spaceId);
+    if (spaceCheck.kind === "space_deleted") {
+      return { claimed: false, reason: "space_not_found" };
+    }
+    if (spaceCheck.kind === "space_not_entitled") {
+      return { claimed: false, reason: "space_not_entitled" };
+    }
+
+    const docRows = await tx.execute<{
+      readonly id: string;
+      readonly kind: string;
+      readonly metadata: unknown;
+    }>(sql`
+      select id, kind, metadata
+      from public.documents
+      where space_id = ${input.spaceId}::uuid
+        and id = ${input.documentId}::uuid
+        and deleted_at is null
+      for update
+    `);
+    const docRow = docRows[0];
+    if (docRow === undefined) {
+      return { claimed: false, reason: "document_not_found" };
+    }
+
+    const snapRows = await tx.execute<{
+      readonly id: string;
+      readonly markdown_content: string;
+      readonly content_hash: string;
+    }>(sql`
+      select id, markdown_content, content_hash
+      from public.document_snapshots
+      where space_id = ${input.spaceId}::uuid
+        and document_id = ${input.documentId}::uuid
+        and id = ${input.snapshotId}::uuid
+        and deleted_at is null
+      for share
+    `);
+    const snapRow = snapRows[0];
+    if (snapRow === undefined) {
+      return { claimed: false, reason: "snapshot_not_found" };
+    }
+
+    const externalUrls = extractMarkdownImageUrls(snapRow.markdown_content);
+    const ytThumb = readYouTubeThumbnailUrl(docRow.kind, docRow.metadata);
+    const externalImageCount = externalUrls.length + (ytThumb !== null ? 1 : 0);
+    if (externalImageCount === 0) {
+      return { claimed: false, reason: "no_external_media" };
+    }
+
+    const existing = parseMediaRehostState(docRow.metadata);
+    if (existing !== null && existing.snapshotId === input.snapshotId) {
+      if (!force) {
+        if (existing.status === "done") {
+          return { claimed: false, reason: "already_done" };
+        }
+        if (
+          existing.status === "partial" &&
+          existing.retryCount >= MAX_REHOST_ATTEMPTS
+        ) {
+          return { claimed: false, reason: "retries_exhausted" };
+        }
+        const leaseActive = Date.parse(existing.leaseExpiresAt) > now.getTime();
+        if (existing.status === "queued" && !existing.dispatchConfirmed) {
+          if (leaseActive) {
+            return {
+              claimed: true,
+              reusedPendingDispatch: true,
+              claimToken: existing.claimToken,
+              snapshotId: input.snapshotId,
+              externalImageCount,
+            };
+          }
+        } else if (
+          (existing.status === "queued" || existing.status === "running") &&
+          leaseActive
+        ) {
+          return {
+            claimed: false,
+            reason: "in_flight",
+            claimToken: existing.claimToken,
+          };
+        }
+      }
+    }
+
+    const claimToken = randomUUID();
+    const preservedFailed =
+      !force && existing !== null && existing.snapshotId === input.snapshotId
+        ? existing.failedUrls
+        : [];
+    const nextRetryCount =
+      force || existing === null || existing.snapshotId !== input.snapshotId
+        ? 0
+        : existing.retryCount;
+
+    const nextState: SnapshotMediaRehostState = {
+      snapshotId: input.snapshotId,
+      contentHash: snapRow.content_hash,
+      claimToken,
+      status: "queued",
+      claimedAt: nowIso,
+      leaseExpiresAt: leaseExpiresIso,
+      dispatchConfirmed: false,
+      completedAt: null,
+      rehostedCount:
+        existing !== null && existing.snapshotId === input.snapshotId
+          ? existing.rehostedCount
+          : 0,
+      skippedCount:
+        existing !== null && existing.snapshotId === input.snapshotId
+          ? existing.skippedCount
+          : 0,
+      failedUrls: preservedFailed.slice(0, MAX_REHOST_FAILED_URLS_STORED),
+      retryCount: nextRetryCount,
+    };
+
+    const nextMeta = {
+      ...asPlainMetadata(docRow.metadata),
+      mediaRehost: nextState,
+    };
+
+    await tx
+      .update(documents)
+      .set({ metadata: nextMeta })
+      .where(
+        and(
+          eq(documents.spaceId, input.spaceId),
+          eq(documents.id, input.documentId),
+          isNull(documents.deletedAt),
+        ),
+      );
+
+    return {
+      claimed: true,
+      reusedPendingDispatch: false,
+      claimToken,
+      snapshotId: input.snapshotId,
+      externalImageCount,
+    };
+  });
+}
+
+/** Marks a claimed rehost dispatch confirmed so future reads treat it as in-flight rather than re-dispatching. */
+export async function markSnapshotMediaRehostDispatched(
+  spaceDb: SpaceDb,
+  input: {
+    readonly spaceId: string;
+    readonly documentId: string;
+    readonly claimToken: string;
+  },
+): Promise<boolean> {
+  return spaceDb.db.transaction(async (tx) => {
+    const docRows = await tx.execute<{ readonly metadata: unknown }>(sql`
+      select metadata
+      from public.documents
+      where space_id = ${input.spaceId}::uuid
+        and id = ${input.documentId}::uuid
+        and deleted_at is null
+      for update
+    `);
+    const row = docRows[0];
+    if (row === undefined) return false;
+    const state = parseMediaRehostState(row.metadata);
+    if (state === null || state.claimToken !== input.claimToken) {
+      return false;
+    }
+    if (state.dispatchConfirmed) return true;
+    const nextMeta = {
+      ...asPlainMetadata(row.metadata),
+      mediaRehost: { ...state, dispatchConfirmed: true },
+    };
+    await tx
+      .update(documents)
+      .set({ metadata: nextMeta })
+      .where(
+        and(
+          eq(documents.spaceId, input.spaceId),
+          eq(documents.id, input.documentId),
+          isNull(documents.deletedAt),
+        ),
+      );
+    return true;
+  });
+}
+
+async function retirePendingMediaRows(
+  spaceDb: SpaceDb,
+  spaceId: string,
+  mediaIds: readonly string[],
+  reason: "rejected" | "upload_sign_failed",
+): Promise<void> {
+  if (mediaIds.length === 0) return;
+  await spaceDb.db.transaction(async (tx) => {
+    await tx
+      .update(documentMedia)
+      .set({
+        deletedAt: new Date(),
+        retirementReason: reason,
+        pendingDocumentId: null,
+        pendingSnapshotId: null,
+      })
+      .where(
+        and(
+          eq(documentMedia.spaceId, spaceId),
+          inArray(documentMedia.id, [...mediaIds]),
+          eq(documentMedia.status, "pending"),
+          isNull(documentMedia.deletedAt),
+        ),
+      );
+  });
+}
+
+async function enqueueSpaceDeletedOrphans(
+  spaceDb: SpaceDb,
+  storage: RehostStorageClient,
+  spaceId: string,
+  reserved: readonly {
+    readonly mediaId: string;
+    readonly storageKey: string;
+    readonly recheckAfterIso: string;
+  }[],
+): Promise<void> {
+  const nowIso = new Date().toISOString();
+  for (const item of reserved) {
+    await spaceDb.client`
+      select private.enqueue_media_purge(
+        ${spaceId}::uuid,
+        ${item.mediaId}::uuid,
+        ${item.storageKey},
+        'space_deleted_during_finalize',
+        ${nowIso}::timestamptz,
+        ${item.recheckAfterIso}::timestamptz
+      )
+    `;
+    await storage.deleteObject(item.storageKey).catch(() => undefined);
+  }
+}
+
+interface ValidatedDownload {
+  readonly url: string;
+  readonly isYouTubeThumbnail: boolean;
+  readonly bytes: Uint8Array;
+  readonly mimeType: MediaMime;
+  readonly width: number;
+  readonly height: number;
+  readonly byteSize: number;
+  readonly contentHash: string;
+}
+
+interface PreparedBlob {
+  readonly contentHash: string;
+  readonly mimeType: MediaMime;
+  readonly width: number;
+  readonly height: number;
+  readonly byteSize: number;
+  readonly existingMediaId: string | null;
+  readonly reservedMediaId: string | null;
+  readonly reservedStorageKey: string | null;
+  readonly uploadRecheckAfterIso: string | null;
+}
+
+async function runWithConcurrency<T>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T) => Promise<void>,
+): Promise<void> {
+  if (items.length === 0) return;
+  let nextIdx = 0;
+  const workerCount = Math.min(Math.max(1, limit), items.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (true) {
+        const idx = nextIdx;
+        nextIdx += 1;
+        if (idx >= items.length) break;
+        const item = items[idx];
+        if (item === undefined) break;
+        await worker(item);
+      }
+    }),
+  );
+}
+
+export interface RehostSnapshotMediaInput {
+  readonly spaceId: string;
+  readonly documentId: string;
+  readonly snapshotId: string;
+  readonly claimToken?: string | undefined;
+  readonly force?: boolean | undefined;
+}
+
+export interface RehostSnapshotMediaDeps {
+  readonly spaceDb: SpaceDb;
+  readonly storage: RehostStorageClient;
+  readonly fetchBinary?: typeof fetchGuardedBinaryResource | undefined;
+  readonly lookup?: DnsLookupFn | undefined;
+  readonly createConnection?: PinnedSocketConnectFn | undefined;
+  readonly nowMs?: (() => number) | undefined;
+  readonly deadlineMs?: number | undefined;
+  readonly maxCandidates?: number | undefined;
+  readonly maxTotalBytes?: number | undefined;
+  readonly imageTimeoutMs?: number | undefined;
+  readonly concurrency?: number | undefined;
+}
+
+export type RehostSnapshotMediaOutcome =
+  | {
+      readonly status: "done" | "partial";
+      readonly snapshotId: string;
+      readonly rehostedCount: number;
+      readonly deduplicatedCount: number;
+      readonly skippedCount: number;
+      readonly paritySkippedCount: number;
+      readonly transientFailureCount: number;
+      readonly contentHash: string;
+    }
+  | {
+      readonly status:
+        | "space_not_found"
+        | "space_not_entitled"
+        | "document_not_found"
+        | "snapshot_not_found"
+        | "stale_claim"
+        | "cas_conflict"
+        | "noop";
+      readonly snapshotId: string;
+    };
+
+class SpaceDeletedDuringPublishError extends Error {
+  constructor() {
+    super("Space was deleted during media rehost publish");
+  }
+}
+
+class PublishAbortError extends Error {
+  readonly reason:
+    | "stale_claim"
+    | "cas_conflict"
+    | "space_not_entitled"
+    | "snapshot_not_found";
+  constructor(
+    reason:
+      | "stale_claim"
+      | "cas_conflict"
+      | "space_not_entitled"
+      | "snapshot_not_found",
+  ) {
+    super(`Publish aborted: ${reason}`);
+    this.reason = reason;
+  }
+}
+
+/** Downloads, verifies, reserves, uploads, deduplicates, and atomically rewrites Snapshot Markdown to almetia-media:<uuid>. */
+export async function rehostSnapshotMedia(
+  input: RehostSnapshotMediaInput,
+  deps: RehostSnapshotMediaDeps,
+): Promise<RehostSnapshotMediaOutcome> {
+  const nowMs = deps.nowMs ?? (() => Date.now());
+  const startMs = nowMs();
+  const hardDeadlineMs = startMs + (deps.deadlineMs ?? MAX_REHOST_DEADLINE_MS);
+  const maxCandidates = deps.maxCandidates ?? MAX_REHOST_CANDIDATES_PER_RUN;
+  const maxTotalBytes = deps.maxTotalBytes ?? MAX_REHOST_TOTAL_BYTES_PER_RUN;
+  const imageTimeoutMs = deps.imageTimeoutMs ?? REHOST_IMAGE_TIMEOUT_MS;
+  const concurrency = deps.concurrency ?? REHOST_CONCURRENCY;
+  const fetchBinary = deps.fetchBinary ?? fetchGuardedBinaryResource;
+  const force = input.force === true;
+
+  const loaded = await deps.spaceDb.db.transaction(async (tx) => {
+    const spaceCheck = await lockEntitledSpaceInTx(tx, input.spaceId);
+    if (spaceCheck.kind === "space_deleted") {
+      return { kind: "abort" as const, status: "space_not_found" as const };
+    }
+    if (spaceCheck.kind === "space_not_entitled") {
+      return { kind: "abort" as const, status: "space_not_entitled" as const };
+    }
+
+    const docRows = await tx.execute<{
+      readonly id: string;
+      readonly kind: string;
+      readonly metadata: unknown;
+    }>(sql`
+      select id, kind, metadata
+      from public.documents
+      where space_id = ${input.spaceId}::uuid
+        and id = ${input.documentId}::uuid
+        and deleted_at is null
+      for update
+    `);
+    const docRow = docRows[0];
+    if (docRow === undefined) {
+      return { kind: "abort" as const, status: "document_not_found" as const };
+    }
+
+    const snapRows = await tx.execute<{
+      readonly id: string;
+      readonly markdown_content: string;
+      readonly sanitized_html: string | null;
+      readonly content_hash: string;
+    }>(sql`
+      select id, markdown_content, sanitized_html, content_hash
+      from public.document_snapshots
+      where space_id = ${input.spaceId}::uuid
+        and document_id = ${input.documentId}::uuid
+        and id = ${input.snapshotId}::uuid
+        and deleted_at is null
+      for share
+    `);
+    const snapRow = snapRows[0];
+    if (snapRow === undefined) {
+      return { kind: "abort" as const, status: "snapshot_not_found" as const };
+    }
+
+    const existingState = parseMediaRehostState(docRow.metadata);
+    if (
+      input.claimToken !== undefined &&
+      existingState !== null &&
+      existingState.snapshotId === input.snapshotId &&
+      existingState.claimToken !== input.claimToken
+    ) {
+      return { kind: "abort" as const, status: "stale_claim" as const };
+    }
+
+    const activeClaimToken =
+      input.claimToken ??
+      (existingState !== null && existingState.snapshotId === input.snapshotId
+        ? existingState.claimToken
+        : randomUUID());
+
+    const linkCountRows = await tx.execute<{ readonly count: number }>(sql`
+      select count(*)::int as count
+      from public.document_media_links
+      where space_id = ${input.spaceId}::uuid
+        and document_id = ${input.documentId}::uuid
+    `);
+    const existingLinkCount = Number(linkCountRows[0]?.count ?? 0);
+
+    const priorFailedSet = new Set<string>(
+      !force &&
+        existingState !== null &&
+        existingState.snapshotId === input.snapshotId
+        ? existingState.failedUrls
+        : [],
+    );
+
+    const nowDate = new Date(nowMs());
+    const runningState: SnapshotMediaRehostState = {
+      snapshotId: input.snapshotId,
+      contentHash: snapRow.content_hash,
+      claimToken: activeClaimToken,
+      status: "running",
+      claimedAt: existingState?.claimedAt ?? nowDate.toISOString(),
+      leaseExpiresAt: new Date(
+        nowDate.getTime() + REHOST_CLAIM_LEASE_MS,
+      ).toISOString(),
+      dispatchConfirmed: true,
+      completedAt: null,
+      rehostedCount:
+        existingState !== null && existingState.snapshotId === input.snapshotId
+          ? existingState.rehostedCount
+          : 0,
+      skippedCount:
+        existingState !== null && existingState.snapshotId === input.snapshotId
+          ? existingState.skippedCount
+          : 0,
+      failedUrls: Array.from(priorFailedSet).slice(
+        0,
+        MAX_REHOST_FAILED_URLS_STORED,
+      ),
+      retryCount:
+        existingState !== null && existingState.snapshotId === input.snapshotId
+          ? existingState.retryCount
+          : 0,
+    };
+
+    await tx
+      .update(documents)
+      .set({
+        metadata: {
+          ...asPlainMetadata(docRow.metadata),
+          mediaRehost: runningState,
+        },
+      })
+      .where(
+        and(
+          eq(documents.spaceId, input.spaceId),
+          eq(documents.id, input.documentId),
+          isNull(documents.deletedAt),
+        ),
+      );
+
+    return {
+      kind: "loaded" as const,
+      docKind: docRow.kind,
+      docMetadata: docRow.metadata,
+      markdownContent: snapRow.markdown_content,
+      sanitizedHtml: snapRow.sanitized_html,
+      expectedContentHash: snapRow.content_hash,
+      existingLinkCount,
+      priorFailedSet,
+      activeClaimToken,
+      priorRetryCount: runningState.retryCount,
+    };
+  });
+
+  if (loaded.kind === "abort") {
+    return { status: loaded.status, snapshotId: input.snapshotId };
+  }
+
+  const allExternalUrls = extractMarkdownImageUrls(loaded.markdownContent);
+  const ytThumbUrl = readYouTubeThumbnailUrl(
+    loaded.docKind,
+    loaded.docMetadata,
+  );
+
+  const rawCandidates: {
+    readonly url: string;
+    readonly isYouTubeThumbnail: boolean;
+  }[] = [];
+  for (const url of allExternalUrls) {
+    if (!loaded.priorFailedSet.has(url)) {
+      rawCandidates.push({ url, isYouTubeThumbnail: false });
+    }
+  }
+  if (ytThumbUrl !== null && !loaded.priorFailedSet.has(ytThumbUrl)) {
+    rawCandidates.push({ url: ytThumbUrl, isYouTubeThumbnail: true });
+  }
+
+  if (rawCandidates.length === 0) {
+    return { status: "noop", snapshotId: input.snapshotId };
+  }
+
+  const remainingLinkBudget = Math.max(
+    0,
+    MAX_MEDIA_PER_DOCUMENT - loaded.existingLinkCount,
+  );
+  const effectiveCap = Math.min(maxCandidates, remainingLinkBudget);
+  const candidatesToProcess = rawCandidates.slice(0, effectiveCap);
+  const hadDeferredCandidates =
+    rawCandidates.length > candidatesToProcess.length;
+
+  let aggregateBytesUsed = 0;
+  const terminalFailed = new Set<string>(loaded.priorFailedSet);
+  const transientFailed = new Set<string>();
+  const validatedDownloads: ValidatedDownload[] = [];
+
+  await runWithConcurrency(
+    candidatesToProcess,
+    concurrency,
+    async (candidate) => {
+      const remainingMs = hardDeadlineMs - nowMs();
+      if (remainingMs <= 250) {
+        transientFailed.add(candidate.url);
+        return;
+      }
+      const perFetchTimeout = Math.min(imageTimeoutMs, remainingMs);
+      let binary: Awaited<ReturnType<typeof fetchGuardedBinaryResource>>;
+      try {
+        binary = await fetchBinary(candidate.url, {
+          maxBytes: MAX_MEDIA_BYTES,
+          timeoutMs: perFetchTimeout,
+          ...(deps.lookup !== undefined ? { lookup: deps.lookup } : {}),
+          ...(deps.createConnection !== undefined
+            ? { createConnection: deps.createConnection }
+            : {}),
+        });
+      } catch (err) {
+        if (err instanceof BlockedTarget) {
+          terminalFailed.add(candidate.url);
+          return;
+        }
+        if (err instanceof FetchFailed) {
+          if (err.retryable) {
+            transientFailed.add(candidate.url);
+          } else {
+            terminalFailed.add(candidate.url);
+          }
+          return;
+        }
+        transientFailed.add(candidate.url);
+        return;
+      }
+
+      if (aggregateBytesUsed + binary.bytes.byteLength > maxTotalBytes) {
+        transientFailed.add(candidate.url);
+        return;
+      }
+      aggregateBytesUsed += binary.bytes.byteLength;
+
+      const inspected = verifyRehostImageBytes(binary.bytes);
+      if (!inspected.ok) {
+        terminalFailed.add(candidate.url);
+        return;
+      }
+
+      const contentHash = sha256HexBytes(binary.bytes);
+      validatedDownloads.push({
+        url: candidate.url,
+        isYouTubeThumbnail: candidate.isYouTubeThumbnail,
+        bytes: binary.bytes,
+        mimeType: inspected.mimeType,
+        width: inspected.width,
+        height: inspected.height,
+        byteSize: inspected.byteSize,
+        contentHash,
+      });
+    },
+  );
+
+  const uniqueByHash = new Map<string, ValidatedDownload>();
+  for (const dl of validatedDownloads) {
+    if (!uniqueByHash.has(dl.contentHash)) {
+      uniqueByHash.set(dl.contentHash, dl);
+    }
+  }
+
+  const preparedByHash = new Map<string, PreparedBlob>();
+  const allReservedMediaIds: string[] = [];
+  const allReservedForSpaceDelete: {
+    readonly mediaId: string;
+    readonly storageKey: string;
+    readonly recheckAfterIso: string;
+  }[] = [];
+
+  for (const [contentHash, sample] of uniqueByHash.entries()) {
+    const remainingMs = hardDeadlineMs - nowMs();
+    if (remainingMs <= 250) {
+      for (const dl of validatedDownloads) {
+        if (dl.contentHash === contentHash) transientFailed.add(dl.url);
+      }
+      continue;
+    }
+
+    const existingRows = await deps.spaceDb.db
+      .select({ id: documentMedia.id })
+      .from(documentMedia)
+      .where(
+        and(
+          eq(documentMedia.spaceId, input.spaceId),
+          eq(documentMedia.contentHash, contentHash),
+          eq(documentMedia.status, "ready"),
+          isNull(documentMedia.deletedAt),
+        ),
+      )
+      .limit(1);
+
+    const existingReady = existingRows[0];
+    if (existingReady !== undefined) {
+      preparedByHash.set(contentHash, {
+        contentHash,
+        mimeType: sample.mimeType,
+        width: sample.width,
+        height: sample.height,
+        byteSize: sample.byteSize,
+        existingMediaId: existingReady.id,
+        reservedMediaId: null,
+        reservedStorageKey: null,
+        uploadRecheckAfterIso: null,
+      });
+      continue;
+    }
+
+    const mediaId = randomUUID();
+    const storageKey = storageKeyFor(input.spaceId, mediaId);
+    const nowDate = new Date(nowMs());
+    const pendingExpiresAt = new Date(
+      nowDate.getTime() + PENDING_MEDIA_TTL_MINUTES * 60 * 1000,
+    );
+    const uploadWindowExpiresAt = new Date(
+      nowDate.getTime() + REHOST_UPLOAD_WINDOW_MS,
+    );
+    const uploadRecheckAfterIso = new Date(
+      uploadWindowExpiresAt.getTime() + REHOST_UPLOAD_WINDOW_MS,
+    ).toISOString();
+
+    const reservedOutcome = await deps.spaceDb.db.transaction(async (tx) => {
+      const spaceCheck = await lockEntitledSpaceInTx(tx, input.spaceId);
+      if (spaceCheck.kind !== "ok") {
+        return { kind: spaceCheck.kind } as const;
+      }
+      await tx.insert(documentMedia).values({
+        id: mediaId,
+        spaceId: input.spaceId,
+        storageKey,
+        mimeType: sample.mimeType,
+        byteSize: sample.byteSize,
+        origin: "rehost",
+        sourceUrl: sample.url.slice(0, 2048),
+        status: "pending",
+        expiresAt: pendingExpiresAt,
+        uploadUrlExpiresAt: uploadWindowExpiresAt,
+        pendingDocumentId: input.documentId,
+        pendingSnapshotId: sample.isYouTubeThumbnail ? null : input.snapshotId,
+      });
+      return { kind: "reserved" as const };
+    });
+
+    if (reservedOutcome.kind === "space_deleted") {
+      await enqueueSpaceDeletedOrphans(
+        deps.spaceDb,
+        deps.storage,
+        input.spaceId,
+        allReservedForSpaceDelete,
+      );
+      return { status: "space_not_found", snapshotId: input.snapshotId };
+    }
+    if (reservedOutcome.kind === "space_not_entitled") {
+      await retirePendingMediaRows(
+        deps.spaceDb,
+        input.spaceId,
+        allReservedMediaIds,
+        "rejected",
+      );
+      return { status: "space_not_entitled", snapshotId: input.snapshotId };
+    }
+
+    allReservedMediaIds.push(mediaId);
+    allReservedForSpaceDelete.push({
+      mediaId,
+      storageKey,
+      recheckAfterIso: uploadRecheckAfterIso,
+    });
+
+    const uploadOutcome = await deps.storage.uploadObject(
+      storageKey,
+      sample.bytes,
+      sample.mimeType,
+    );
+    if (!uploadOutcome.ok) {
+      await retirePendingMediaRows(
+        deps.spaceDb,
+        input.spaceId,
+        [mediaId],
+        "rejected",
+      );
+      for (const dl of validatedDownloads) {
+        if (dl.contentHash === contentHash) transientFailed.add(dl.url);
+      }
+      continue;
+    }
+
+    preparedByHash.set(contentHash, {
+      contentHash,
+      mimeType: sample.mimeType,
+      width: sample.width,
+      height: sample.height,
+      byteSize: sample.byteSize,
+      existingMediaId: null,
+      reservedMediaId: mediaId,
+      reservedStorageKey: storageKey,
+      uploadRecheckAfterIso,
+    });
+  }
+
+  const provisionalMarkdownCandidates = new Map<string, string>();
+  const urlToHash = new Map<string, string>();
+  let ytThumbnailHash: string | null = null;
+
+  for (const dl of validatedDownloads) {
+    const prep = preparedByHash.get(dl.contentHash);
+    if (prep === undefined) continue;
+    const provisionalId = prep.existingMediaId ?? prep.reservedMediaId;
+    if (provisionalId === null) continue;
+    if (dl.isYouTubeThumbnail) {
+      ytThumbnailHash = dl.contentHash;
+    } else {
+      provisionalMarkdownCandidates.set(dl.url, formatMediaRef(provisionalId));
+      urlToHash.set(dl.url, dl.contentHash);
+    }
+  }
+
+  const parityCheck = rewriteMarkdownPreservingParity(
+    loaded.markdownContent,
+    provisionalMarkdownCandidates,
+  );
+  for (const skippedUrl of parityCheck.paritySkipped) {
+    terminalFailed.add(skippedUrl);
+  }
+
+  const hashesNeededForSnapshot = new Set<string>();
+  for (const appliedUrl of parityCheck.applied.keys()) {
+    const hash = urlToHash.get(appliedUrl);
+    if (hash !== undefined) hashesNeededForSnapshot.add(hash);
+  }
+  const hashesNeededTotal = new Set<string>(hashesNeededForSnapshot);
+  if (ytThumbnailHash !== null) {
+    hashesNeededTotal.add(ytThumbnailHash);
+  }
+
+  const sortedHashesToCommit = Array.from(hashesNeededTotal).sort();
+  const unusedReservedIds: string[] = [];
+  for (const prep of preparedByHash.values()) {
+    if (
+      prep.reservedMediaId !== null &&
+      !hashesNeededTotal.has(prep.contentHash)
+    ) {
+      unusedReservedIds.push(prep.reservedMediaId);
+    }
+  }
+
+  try {
+    const published = await deps.spaceDb.db.transaction(async (tx) => {
+      const spaceCheck = await lockEntitledSpaceInTx(tx, input.spaceId);
+      if (spaceCheck.kind === "space_deleted") {
+        throw new SpaceDeletedDuringPublishError();
+      }
+      if (spaceCheck.kind === "space_not_entitled") {
+        throw new PublishAbortError("space_not_entitled");
+      }
+
+      for (const hash of sortedHashesToCommit) {
+        await tx.execute(sql`
+          select pg_advisory_xact_lock(
+            pg_catalog.hashtext(${`almetia:media:dedup:${input.spaceId}`}),
+            pg_catalog.hashtext(${hash})
+          )
+        `);
+      }
+
+      const docRows = await tx.execute<{
+        readonly id: string;
+        readonly metadata: unknown;
+      }>(sql`
+        select id, metadata
+        from public.documents
+        where space_id = ${input.spaceId}::uuid
+          and id = ${input.documentId}::uuid
+          and deleted_at is null
+        for update
+      `);
+      const docRow = docRows[0];
+      if (docRow === undefined) {
+        throw new PublishAbortError("snapshot_not_found");
+      }
+
+      const currentState = parseMediaRehostState(docRow.metadata);
+      if (
+        currentState !== null &&
+        currentState.snapshotId === input.snapshotId &&
+        currentState.claimToken !== loaded.activeClaimToken
+      ) {
+        throw new PublishAbortError("stale_claim");
+      }
+
+      const snapRows = await tx.execute<{
+        readonly id: string;
+        readonly markdown_content: string;
+        readonly sanitized_html: string | null;
+        readonly content_hash: string;
+      }>(sql`
+        select id, markdown_content, sanitized_html, content_hash
+        from public.document_snapshots
+        where space_id = ${input.spaceId}::uuid
+          and document_id = ${input.documentId}::uuid
+          and id = ${input.snapshotId}::uuid
+          and deleted_at is null
+        for update
+      `);
+      const snapRow = snapRows[0];
+      if (snapRow === undefined) {
+        throw new PublishAbortError("snapshot_not_found");
+      }
+      if (snapRow.content_hash !== loaded.expectedContentHash) {
+        throw new PublishAbortError("cas_conflict");
+      }
+
+      const canonicalIdByHash = new Map<string, string>();
+      let deduplicatedCount = 0;
+
+      for (const hash of sortedHashesToCommit) {
+        const prep = preparedByHash.get(hash);
+        if (prep === undefined) continue;
+
+        const existingReadyRows = await tx.execute<{ readonly id: string }>(sql`
+          select id
+          from public.document_media
+          where space_id = ${input.spaceId}::uuid
+            and content_hash = ${hash}
+            and status = 'ready'
+            and deleted_at is null
+          order by created_at asc, id asc
+          limit 1
+          for update
+        `);
+        const canonicalReady = existingReadyRows[0];
+
+        let canonicalId: string;
+        if (canonicalReady !== undefined) {
+          canonicalId = canonicalReady.id;
+          deduplicatedCount += 1;
+          if (prep.reservedMediaId !== null) {
+            await tx
+              .update(documentMedia)
+              .set({
+                deletedAt: new Date(nowMs()),
+                deduplicatedToMediaId: canonicalId,
+                retirementReason: "dedup_loser",
+                pendingDocumentId: null,
+                pendingSnapshotId: null,
+              })
+              .where(
+                and(
+                  eq(documentMedia.spaceId, input.spaceId),
+                  eq(documentMedia.id, prep.reservedMediaId),
+                  eq(documentMedia.status, "pending"),
+                  isNull(documentMedia.deletedAt),
+                ),
+              );
+          }
+        } else if (prep.reservedMediaId !== null) {
+          const promoted = await tx
+            .update(documentMedia)
+            .set({
+              status: "ready",
+              contentHash: prep.contentHash,
+              mimeType: prep.mimeType,
+              byteSize: prep.byteSize,
+              width: prep.width,
+              height: prep.height,
+              expiresAt: null,
+              pendingDocumentId: null,
+              pendingSnapshotId: null,
+            })
+            .where(
+              and(
+                eq(documentMedia.spaceId, input.spaceId),
+                eq(documentMedia.id, prep.reservedMediaId),
+                eq(documentMedia.status, "pending"),
+                isNull(documentMedia.deletedAt),
+              ),
+            )
+            .returning({ id: documentMedia.id });
+          if (promoted[0] === undefined) {
+            throw new PublishAbortError("cas_conflict");
+          }
+          canonicalId = promoted[0].id;
+        } else {
+          continue;
+        }
+
+        canonicalIdByHash.set(hash, canonicalId);
+
+        if (hashesNeededForSnapshot.has(hash)) {
+          await tx
+            .insert(documentMediaLinks)
+            .values({
+              spaceId: input.spaceId,
+              mediaId: canonicalId,
+              documentId: input.documentId,
+              snapshotId: input.snapshotId,
+            })
+            .onConflictDoNothing();
+        }
+        if (ytThumbnailHash === hash) {
+          await tx
+            .insert(documentMediaLinks)
+            .values({
+              spaceId: input.spaceId,
+              mediaId: canonicalId,
+              documentId: input.documentId,
+              snapshotId: null,
+            })
+            .onConflictDoNothing();
+        }
+      }
+
+      if (unusedReservedIds.length > 0) {
+        await tx
+          .update(documentMedia)
+          .set({
+            deletedAt: new Date(nowMs()),
+            retirementReason: "rejected",
+            pendingDocumentId: null,
+            pendingSnapshotId: null,
+          })
+          .where(
+            and(
+              eq(documentMedia.spaceId, input.spaceId),
+              inArray(documentMedia.id, unusedReservedIds),
+              eq(documentMedia.status, "pending"),
+              isNull(documentMedia.deletedAt),
+            ),
+          );
+      }
+
+      const finalRewrites = new Map<string, string>();
+      for (const appliedUrl of parityCheck.applied.keys()) {
+        const hash = urlToHash.get(appliedUrl);
+        if (hash === undefined) continue;
+        const canonicalId = canonicalIdByHash.get(hash);
+        if (canonicalId !== undefined) {
+          finalRewrites.set(appliedUrl, formatMediaRef(canonicalId));
+        }
+      }
+
+      const finalRewriteResult = rewriteMarkdownPreservingParity(
+        snapRow.markdown_content,
+        finalRewrites,
+      );
+      const nextMarkdown = finalRewriteResult.markdown;
+      const nextContentHash = sha256HexText(nextMarkdown);
+      const nextSanitizedHtml =
+        snapRow.sanitized_html !== null
+          ? scrubSanitizedHtmlRemoteImages(
+              snapRow.sanitized_html,
+              finalRewrites,
+            )
+          : null;
+
+      if (
+        nextMarkdown !== snapRow.markdown_content ||
+        nextSanitizedHtml !== snapRow.sanitized_html
+      ) {
+        const updatedSnap = await tx
+          .update(documentSnapshots)
+          .set({
+            markdownContent: nextMarkdown,
+            sanitizedHtml: nextSanitizedHtml,
+            contentHash: nextContentHash,
+          })
+          .where(
+            and(
+              eq(documentSnapshots.spaceId, input.spaceId),
+              eq(documentSnapshots.id, input.snapshotId),
+              eq(documentSnapshots.contentHash, loaded.expectedContentHash),
+              isNull(documentSnapshots.deletedAt),
+            ),
+          )
+          .returning({ id: documentSnapshots.id });
+        if (updatedSnap[0] === undefined) {
+          throw new PublishAbortError("cas_conflict");
+        }
+      }
+
+      const ytThumbCanonicalId =
+        ytThumbnailHash !== null
+          ? (canonicalIdByHash.get(ytThumbnailHash) ?? null)
+          : null;
+      const rehostedCount =
+        finalRewriteResult.applied.size + (ytThumbCanonicalId !== null ? 1 : 0);
+      const hasMoreWork = transientFailed.size > 0 || hadDeferredCandidates;
+      const nextStatus: "done" | "partial" = hasMoreWork ? "partial" : "done";
+      const nowIso = new Date(nowMs()).toISOString();
+
+      const finalState: SnapshotMediaRehostState = {
+        snapshotId: input.snapshotId,
+        contentHash: nextContentHash,
+        claimToken: loaded.activeClaimToken,
+        status: nextStatus,
+        claimedAt: currentState?.claimedAt ?? nowIso,
+        leaseExpiresAt: nowIso,
+        dispatchConfirmed: true,
+        completedAt: nowIso,
+        rehostedCount:
+          (currentState !== null && currentState.snapshotId === input.snapshotId
+            ? currentState.rehostedCount
+            : 0) + rehostedCount,
+        skippedCount: terminalFailed.size,
+        failedUrls: Array.from(terminalFailed).slice(
+          0,
+          MAX_REHOST_FAILED_URLS_STORED,
+        ),
+        retryCount: hasMoreWork
+          ? loaded.priorRetryCount + 1
+          : loaded.priorRetryCount,
+      };
+
+      const nextDocMeta: Record<string, unknown> = {
+        ...asPlainMetadata(docRow.metadata),
+        mediaRehost: finalState,
+        ...(ytThumbCanonicalId !== null
+          ? { thumbnailMediaId: ytThumbCanonicalId }
+          : {}),
+      };
+
+      await tx
+        .update(documents)
+        .set({ metadata: nextDocMeta })
+        .where(
+          and(
+            eq(documents.spaceId, input.spaceId),
+            eq(documents.id, input.documentId),
+            isNull(documents.deletedAt),
+          ),
+        );
+
+      return {
+        status: nextStatus,
+        snapshotId: input.snapshotId,
+        rehostedCount,
+        deduplicatedCount,
+        skippedCount: terminalFailed.size,
+        paritySkippedCount: parityCheck.paritySkipped.length,
+        transientFailureCount: transientFailed.size,
+        contentHash: nextContentHash,
+      };
+    });
+
+    return published;
+  } catch (err) {
+    if (err instanceof SpaceDeletedDuringPublishError) {
+      await enqueueSpaceDeletedOrphans(
+        deps.spaceDb,
+        deps.storage,
+        input.spaceId,
+        allReservedForSpaceDelete,
+      );
+      return { status: "space_not_found", snapshotId: input.snapshotId };
+    }
+    const pgCode = readPgErrorCode(err);
+    await retirePendingMediaRows(
+      deps.spaceDb,
+      input.spaceId,
+      allReservedMediaIds,
+      "rejected",
+    );
+    if (err instanceof PublishAbortError) {
+      return { status: err.reason, snapshotId: input.snapshotId };
+    }
+    if (pgCode === "54000" || pgCode === "P0002" || pgCode === "23503") {
+      return { status: "cas_conflict", snapshotId: input.snapshotId };
+    }
+    throw err;
+  }
+}
+
+export interface EmbeddedMediaAsset {
+  readonly placeholderUri: string;
+  readonly bytes: Uint8Array;
+  readonly sourceUrl?: string | null | undefined;
+}
+
+export interface RehostEmbeddedAssetsResult {
+  readonly rewrites: ReadonlyMap<string, string>;
+  readonly mediaIds: readonly string[];
+  readonly skippedCount: number;
+}
+
+/** Validates, reserves, uploads, deduplicates, and links embedded binary assets (EPUB chapters, newsletter CIDs) for a Snapshot. */
+export async function rehostEmbeddedAssets(
+  input: {
+    readonly spaceId: string;
+    readonly documentId: string;
+    readonly snapshotId: string | null;
+    readonly assets: readonly EmbeddedMediaAsset[];
+  },
+  deps: {
+    readonly spaceDb: SpaceDb;
+    readonly storage: RehostStorageClient;
+    readonly nowMs?: (() => number) | undefined;
+  },
+): Promise<RehostEmbeddedAssetsResult> {
+  if (input.assets.length === 0) {
+    return { rewrites: new Map(), mediaIds: [], skippedCount: 0 };
+  }
+  const nowMs = deps.nowMs ?? (() => Date.now());
+  const validAssets: {
+    readonly placeholderUri: string;
+    readonly sourceUrl: string | null;
+    readonly bytes: Uint8Array;
+    readonly mimeType: MediaMime;
+    readonly width: number;
+    readonly height: number;
+    readonly byteSize: number;
+    readonly contentHash: string;
+  }[] = [];
+  let skippedCount = 0;
+
+  for (const asset of input.assets.slice(0, MAX_MEDIA_PER_DOCUMENT)) {
+    const inspected = verifyRehostImageBytes(asset.bytes);
+    if (!inspected.ok) {
+      skippedCount += 1;
+      continue;
+    }
+    validAssets.push({
+      placeholderUri: asset.placeholderUri,
+      sourceUrl: asset.sourceUrl ?? null,
+      bytes: asset.bytes,
+      mimeType: inspected.mimeType,
+      width: inspected.width,
+      height: inspected.height,
+      byteSize: inspected.byteSize,
+      contentHash: sha256HexBytes(asset.bytes),
+    });
+  }
+
+  if (validAssets.length === 0) {
+    return { rewrites: new Map(), mediaIds: [], skippedCount };
+  }
+
+  const uniqueByHash = new Map<string, (typeof validAssets)[number]>();
+  for (const asset of validAssets) {
+    if (!uniqueByHash.has(asset.contentHash)) {
+      uniqueByHash.set(asset.contentHash, asset);
+    }
+  }
+
+  const preparedByHash = new Map<string, PreparedBlob>();
+  const reservedMediaIds: string[] = [];
+  const reservedForSpaceDelete: {
+    readonly mediaId: string;
+    readonly storageKey: string;
+    readonly recheckAfterIso: string;
+  }[] = [];
+
+  for (const [contentHash, sample] of uniqueByHash.entries()) {
+    const existingRows = await deps.spaceDb.db
+      .select({ id: documentMedia.id })
+      .from(documentMedia)
+      .where(
+        and(
+          eq(documentMedia.spaceId, input.spaceId),
+          eq(documentMedia.contentHash, contentHash),
+          eq(documentMedia.status, "ready"),
+          isNull(documentMedia.deletedAt),
+        ),
+      )
+      .limit(1);
+    if (existingRows[0] !== undefined) {
+      preparedByHash.set(contentHash, {
+        contentHash,
+        mimeType: sample.mimeType,
+        width: sample.width,
+        height: sample.height,
+        byteSize: sample.byteSize,
+        existingMediaId: existingRows[0].id,
+        reservedMediaId: null,
+        reservedStorageKey: null,
+        uploadRecheckAfterIso: null,
+      });
+      continue;
+    }
+
+    const mediaId = randomUUID();
+    const storageKey = storageKeyFor(input.spaceId, mediaId);
+    const nowDate = new Date(nowMs());
+    const pendingExpiresAt = new Date(
+      nowDate.getTime() + PENDING_MEDIA_TTL_MINUTES * 60 * 1000,
+    );
+    const uploadWindowExpiresAt = new Date(
+      nowDate.getTime() + REHOST_UPLOAD_WINDOW_MS,
+    );
+    const uploadRecheckAfterIso = new Date(
+      uploadWindowExpiresAt.getTime() + REHOST_UPLOAD_WINDOW_MS,
+    ).toISOString();
+
+    const reservedOutcome = await deps.spaceDb.db.transaction(async (tx) => {
+      const spaceCheck = await lockEntitledSpaceInTx(tx, input.spaceId);
+      if (spaceCheck.kind !== "ok") return { kind: spaceCheck.kind } as const;
+      await tx.insert(documentMedia).values({
+        id: mediaId,
+        spaceId: input.spaceId,
+        storageKey,
+        mimeType: sample.mimeType,
+        byteSize: sample.byteSize,
+        origin: "rehost",
+        sourceUrl: sample.sourceUrl,
+        status: "pending",
+        expiresAt: pendingExpiresAt,
+        uploadUrlExpiresAt: uploadWindowExpiresAt,
+        pendingDocumentId: input.documentId,
+        pendingSnapshotId: input.snapshotId,
+      });
+      return { kind: "reserved" as const };
+    });
+
+    if (reservedOutcome.kind === "space_deleted") {
+      await enqueueSpaceDeletedOrphans(
+        deps.spaceDb,
+        deps.storage,
+        input.spaceId,
+        reservedForSpaceDelete,
+      );
+      return {
+        rewrites: new Map(),
+        mediaIds: [],
+        skippedCount: input.assets.length,
+      };
+    }
+    if (reservedOutcome.kind === "space_not_entitled") {
+      await retirePendingMediaRows(
+        deps.spaceDb,
+        input.spaceId,
+        reservedMediaIds,
+        "rejected",
+      );
+      return {
+        rewrites: new Map(),
+        mediaIds: [],
+        skippedCount: input.assets.length,
+      };
+    }
+
+    reservedMediaIds.push(mediaId);
+    reservedForSpaceDelete.push({
+      mediaId,
+      storageKey,
+      recheckAfterIso: uploadRecheckAfterIso,
+    });
+
+    const uploadOutcome = await deps.storage.uploadObject(
+      storageKey,
+      sample.bytes,
+      sample.mimeType,
+    );
+    if (!uploadOutcome.ok) {
+      await retirePendingMediaRows(
+        deps.spaceDb,
+        input.spaceId,
+        [mediaId],
+        "rejected",
+      );
+      skippedCount += 1;
+      continue;
+    }
+
+    preparedByHash.set(contentHash, {
+      contentHash,
+      mimeType: sample.mimeType,
+      width: sample.width,
+      height: sample.height,
+      byteSize: sample.byteSize,
+      existingMediaId: null,
+      reservedMediaId: mediaId,
+      reservedStorageKey: storageKey,
+      uploadRecheckAfterIso,
+    });
+  }
+
+  const sortedHashes = Array.from(preparedByHash.keys()).sort();
+  if (sortedHashes.length === 0) {
+    return { rewrites: new Map(), mediaIds: [], skippedCount };
+  }
+
+  try {
+    const canonicalByHash = await deps.spaceDb.db.transaction(async (tx) => {
+      const spaceCheck = await lockEntitledSpaceInTx(tx, input.spaceId);
+      if (spaceCheck.kind === "space_deleted") {
+        throw new SpaceDeletedDuringPublishError();
+      }
+      if (spaceCheck.kind === "space_not_entitled") {
+        throw new PublishAbortError("space_not_entitled");
+      }
+
+      for (const hash of sortedHashes) {
+        await tx.execute(sql`
+          select pg_advisory_xact_lock(
+            pg_catalog.hashtext(${`almetia:media:dedup:${input.spaceId}`}),
+            pg_catalog.hashtext(${hash})
+          )
+        `);
+      }
+
+      const docRows = await tx.execute<{ readonly id: string }>(sql`
+        select id from public.documents
+        where space_id = ${input.spaceId}::uuid
+          and id = ${input.documentId}::uuid
+          and deleted_at is null
+        for update
+      `);
+      if (docRows[0] === undefined) {
+        throw new PublishAbortError("snapshot_not_found");
+      }
+
+      if (input.snapshotId !== null) {
+        const snapRows = await tx.execute<{ readonly id: string }>(sql`
+          select id from public.document_snapshots
+          where space_id = ${input.spaceId}::uuid
+            and document_id = ${input.documentId}::uuid
+            and id = ${input.snapshotId}::uuid
+            and deleted_at is null
+          for share
+        `);
+        if (snapRows[0] === undefined) {
+          throw new PublishAbortError("snapshot_not_found");
+        }
+      }
+
+      const map = new Map<string, string>();
+      for (const hash of sortedHashes) {
+        const prep = preparedByHash.get(hash);
+        if (prep === undefined) continue;
+
+        const readyRows = await tx.execute<{ readonly id: string }>(sql`
+          select id from public.document_media
+          where space_id = ${input.spaceId}::uuid
+            and content_hash = ${hash}
+            and status = 'ready'
+            and deleted_at is null
+          order by created_at asc, id asc
+          limit 1
+          for update
+        `);
+        let canonicalId: string;
+        if (readyRows[0] !== undefined) {
+          canonicalId = readyRows[0].id;
+          if (prep.reservedMediaId !== null) {
+            await tx
+              .update(documentMedia)
+              .set({
+                deletedAt: new Date(nowMs()),
+                deduplicatedToMediaId: canonicalId,
+                retirementReason: "dedup_loser",
+                pendingDocumentId: null,
+                pendingSnapshotId: null,
+              })
+              .where(
+                and(
+                  eq(documentMedia.spaceId, input.spaceId),
+                  eq(documentMedia.id, prep.reservedMediaId),
+                  eq(documentMedia.status, "pending"),
+                  isNull(documentMedia.deletedAt),
+                ),
+              );
+          }
+        } else if (prep.reservedMediaId !== null) {
+          const promoted = await tx
+            .update(documentMedia)
+            .set({
+              status: "ready",
+              contentHash: prep.contentHash,
+              mimeType: prep.mimeType,
+              byteSize: prep.byteSize,
+              width: prep.width,
+              height: prep.height,
+              expiresAt: null,
+              pendingDocumentId: null,
+              pendingSnapshotId: null,
+            })
+            .where(
+              and(
+                eq(documentMedia.spaceId, input.spaceId),
+                eq(documentMedia.id, prep.reservedMediaId),
+                eq(documentMedia.status, "pending"),
+                isNull(documentMedia.deletedAt),
+              ),
+            )
+            .returning({ id: documentMedia.id });
+          if (promoted[0] === undefined) continue;
+          canonicalId = promoted[0].id;
+        } else {
+          continue;
+        }
+
+        map.set(hash, canonicalId);
+        await tx
+          .insert(documentMediaLinks)
+          .values({
+            spaceId: input.spaceId,
+            mediaId: canonicalId,
+            documentId: input.documentId,
+            snapshotId: input.snapshotId,
+          })
+          .onConflictDoNothing();
+      }
+      return map;
+    });
+
+    const rewrites = new Map<string, string>();
+    const mediaIds = new Set<string>();
+    for (const asset of validAssets) {
+      const canonicalId = canonicalByHash.get(asset.contentHash);
+      if (canonicalId !== undefined) {
+        rewrites.set(asset.placeholderUri, formatMediaRef(canonicalId));
+        mediaIds.add(canonicalId);
+      } else {
+        skippedCount += 1;
+      }
+    }
+    return { rewrites, mediaIds: Array.from(mediaIds), skippedCount };
+  } catch (err) {
+    if (err instanceof SpaceDeletedDuringPublishError) {
+      await enqueueSpaceDeletedOrphans(
+        deps.spaceDb,
+        deps.storage,
+        input.spaceId,
+        reservedForSpaceDelete,
+      );
+      return {
+        rewrites: new Map(),
+        mediaIds: [],
+        skippedCount: input.assets.length,
+      };
+    }
+    await retirePendingMediaRows(
+      deps.spaceDb,
+      input.spaceId,
+      reservedMediaIds,
+      "rejected",
+    );
+    const pgCode = readPgErrorCode(err);
+    if (
+      err instanceof PublishAbortError ||
+      pgCode === "54000" ||
+      pgCode === "P0002" ||
+      pgCode === "23503"
+    ) {
+      return {
+        rewrites: new Map(),
+        mediaIds: [],
+        skippedCount: input.assets.length,
+      };
+    }
+    throw err;
+  }
+}

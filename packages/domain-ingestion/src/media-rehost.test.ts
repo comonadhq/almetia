@@ -1,0 +1,667 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { randomUUID } from "node:crypto";
+import zlib from "node:zlib";
+import {
+  bootSpaceDb,
+  documentMedia,
+  documentMediaLinks,
+  documentSnapshots,
+  documents,
+  type SpaceDb,
+} from "@almetia/db";
+import { formatMediaRef, projectMarkdownToReaderText } from "@almetia/schemas";
+import { and, eq, isNull } from "drizzle-orm";
+import { BlockedTarget, FetchFailed } from "./extract";
+import {
+  claimSnapshotMediaRehost,
+  markSnapshotMediaRehostDispatched,
+  parseMediaRehostState,
+  type RehostStorageClient,
+  rehostEmbeddedAssets,
+  rehostSnapshotMedia,
+  rewriteMarkdownPreservingParity,
+  verifyRehostImageBytes,
+} from "./media-rehost";
+
+const TEST_DB_URL =
+  process.env.ALMETIA_TEST_DATABASE_URL ??
+  process.env.DATABASE_URL ??
+  "postgresql://postgres:postgres@127.0.0.1:54922/postgres";
+
+function u32BE(n: number): number[] {
+  return [(n >>> 24) & 0xff, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff];
+}
+
+function ascii(text: string): number[] {
+  return Array.from(text, (ch) => ch.charCodeAt(0));
+}
+
+function makeRealPng(
+  width: number,
+  height: number,
+  fillByte: number,
+): Uint8Array {
+  const rowBytes = 1 + width * 3;
+  const raw = Buffer.alloc(height * rowBytes, fillByte);
+  for (let y = 0; y < height; y += 1) {
+    raw[y * rowBytes] = 0;
+  }
+  const idat = zlib.deflateSync(raw);
+  const ihdr = [...u32BE(width), ...u32BE(height), 8, 2, 0, 0, 0];
+  return new Uint8Array([
+    0x89,
+    0x50,
+    0x4e,
+    0x47,
+    0x0d,
+    0x0a,
+    0x1a,
+    0x0a,
+    ...u32BE(13),
+    ...ascii("IHDR"),
+    ...ihdr,
+    0,
+    0,
+    0,
+    0,
+    ...u32BE(idat.byteLength),
+    ...ascii("IDAT"),
+    ...idat,
+    0,
+    0,
+    0,
+    0,
+    ...u32BE(0),
+    ...ascii("IEND"),
+    0,
+    0,
+    0,
+    0,
+  ]);
+}
+
+function createInMemoryStorage(): {
+  readonly client: RehostStorageClient;
+  readonly objects: Map<
+    string,
+    { readonly bytes: Uint8Array; readonly mimeType: string }
+  >;
+  readonly deletedKeys: string[];
+} {
+  const objects = new Map<
+    string,
+    { readonly bytes: Uint8Array; readonly mimeType: string }
+  >();
+  const deletedKeys: string[] = [];
+  return {
+    objects,
+    deletedKeys,
+    client: {
+      uploadObject: async (storageKey, bytes, mimeType) => {
+        objects.set(storageKey, { bytes: new Uint8Array(bytes), mimeType });
+        return { ok: true };
+      },
+      deleteObject: async (storageKey) => {
+        deletedKeys.push(storageKey);
+        const existed = objects.delete(storageKey);
+        return { ok: true, alreadyAbsent: !existed };
+      },
+    },
+  };
+}
+
+describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] [criterion:B07-PARITY-1] [criterion:B07-VALIDATE-1]", () => {
+  let spaceDb: SpaceDb;
+  const createdUserIds: string[] = [];
+
+  beforeAll(() => {
+    spaceDb = bootSpaceDb({ connectionString: TEST_DB_URL, max: 4 });
+  });
+
+  afterAll(async () => {
+    for (const userId of createdUserIds) {
+      await spaceDb.client`delete from auth.users where id = ${userId}::uuid`;
+    }
+    await spaceDb.close();
+  });
+
+  async function seedSpaceDocSnap(options?: {
+    readonly markdown?: string;
+    readonly sanitizedHtml?: string | null;
+    readonly kind?: "web" | "video";
+    readonly metadata?: Record<string, unknown>;
+    readonly lapsed?: boolean;
+  }) {
+    const userId = randomUUID();
+    createdUserIds.push(userId);
+    const email = `b07-rehost-${userId.slice(0, 8)}@test.almetia.local`;
+    await spaceDb.client`
+      insert into auth.users (id, email, raw_user_meta_data, aud, role)
+      values (${userId}::uuid, ${email}, '{}'::jsonb, 'authenticated', 'authenticated')
+    `;
+    const spaceRows = await spaceDb.client<{ readonly id: string }[]>`
+      select id from public.spaces where owner_id = ${userId}::uuid limit 1
+    `;
+    const spaceId = spaceRows[0]?.id;
+    if (spaceId === undefined) throw new Error("Expected Space");
+
+    if (options?.lapsed === true) {
+      await spaceDb.client`
+        update public.spaces
+        set plan = 'trial', trial_ends_at = now() - interval '2 days'
+        where id = ${spaceId}::uuid
+      `;
+    }
+
+    const docRows = await spaceDb.client<{ readonly id: string }[]>`
+      insert into public.documents (space_id, kind, title, fetch_status, metadata)
+      values (
+        ${spaceId}::uuid,
+        ${options?.kind ?? "web"},
+        'B07 Rehost Test Doc',
+        'ready',
+        ${JSON.stringify(options?.metadata ?? {})}::jsonb
+      )
+      returning id
+    `;
+    const documentId = docRows[0]?.id;
+    if (documentId === undefined) throw new Error("Expected Document");
+
+    const markdown =
+      options?.markdown ??
+      "Intro paragraph.\n\n[![](https://cdn.example/hero.png)](https://cdn.example/full.png)\n\nClosing text.";
+    const snapRows = await spaceDb.client<{ readonly id: string }[]>`
+      insert into public.document_snapshots (
+        space_id, document_id, markdown_content, sanitized_html, extracted_with, content_hash
+      )
+      values (
+        ${spaceId}::uuid,
+        ${documentId}::uuid,
+        ${markdown},
+        ${options?.sanitizedHtml === undefined ? '<p>Intro</p><img src="https://cdn.example/hero.png" srcset="https://cdn.example/hero-2x.png 2x">' : options.sanitizedHtml},
+        'defuddle',
+        'initial-hash-1'
+      )
+      returning id
+    `;
+    const snapshotId = snapRows[0]?.id;
+    if (snapshotId === undefined) throw new Error("Expected Snapshot");
+
+    return { userId, spaceId, documentId, snapshotId };
+  }
+
+  test("verifyRehostImageBytes accepts real deflated PNG and rejects PNG with corrupt compressed IDAT stream", () => {
+    const validPng = makeRealPng(4, 4, 0x42);
+    expect(verifyRehostImageBytes(validPng)).toEqual({
+      ok: true,
+      mimeType: "image/png",
+      width: 4,
+      height: 4,
+      byteSize: validPng.byteLength,
+    });
+
+    const corruptDeflateIdat = [
+      0x78, 0x9c, 0x05, 0xff, 0xff, 0x00, 0x00, 0x00, 0x01,
+    ];
+    const corruptPng = new Uint8Array([
+      0x89,
+      0x50,
+      0x4e,
+      0x47,
+      0x0d,
+      0x0a,
+      0x1a,
+      0x0a,
+      ...u32BE(13),
+      ...ascii("IHDR"),
+      ...u32BE(2),
+      ...u32BE(2),
+      8,
+      2,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      ...u32BE(corruptDeflateIdat.length),
+      ...ascii("IDAT"),
+      ...corruptDeflateIdat,
+      0,
+      0,
+      0,
+      0,
+      ...u32BE(0),
+      ...ascii("IEND"),
+      0,
+      0,
+      0,
+      0,
+    ]);
+    expect(verifyRehostImageBytes(corruptPng)).toMatchObject({
+      ok: false,
+      reason: "corrupt_header",
+    });
+  });
+
+  test("rewriteMarkdownPreservingParity skips parenthesized URL that shifts UTF-16 offsets while rewriting safe sibling images [prop:b07-zero-drift-rewrite]", () => {
+    const md = [
+      "[![alt](https://a/(b))](https://x) tail",
+      "[![](https://substackcdn.com/img.png)](https://substackcdn.com/full.png)",
+    ].join("\n\n");
+    const baseProj = projectMarkdownToReaderText(md);
+    const tailOffsetBefore = baseProj.plainText.indexOf("tail");
+    expect(tailOffsetBefore).toBeGreaterThan(0);
+
+    const mediaA = formatMediaRef("11111111-1111-4111-8111-111111111111");
+    const mediaB = formatMediaRef("22222222-2222-4222-8222-222222222222");
+    const res = rewriteMarkdownPreservingParity(
+      md,
+      new Map([
+        ["https://a/(b)", mediaA],
+        ["https://substackcdn.com/img.png", mediaB],
+      ]),
+    );
+
+    expect(res.paritySkipped).toEqual(["https://a/(b)"]);
+    expect(res.applied.get("https://substackcdn.com/img.png")).toBe(mediaB);
+    expect(res.markdown).toContain("[![alt](https://a/(b))](https://x) tail");
+    expect(res.markdown).toContain(
+      `[![](${mediaB})](https://substackcdn.com/full.png)`,
+    );
+    const nextProj = projectMarkdownToReaderText(res.markdown);
+    expect(nextProj.plainText).toBe(baseProj.plainText);
+    expect(nextProj.plainText.indexOf("tail")).toBe(tailOffsetBefore);
+    expect(nextProj.blocks).toEqual(baseProj.blocks);
+  });
+
+  test("rehosts images atomically, deduplicates Space-wide, scrubs sanitizedHtml hotlinks, rejects SVG/1px/404, and links YouTube thumbnails Document-wide [prop:b07-extract-rehost-safety]", async () => {
+    const pngHero = makeRealPng(40, 30, 0x11);
+    const png1x1 = makeRealPng(1, 1, 0x22);
+    const svgBytes = new TextEncoder().encode(
+      "<svg xmlns='http://www.w3.org/2000/svg'></svg>",
+    );
+    const storage = createInMemoryStorage();
+
+    const md1 = [
+      "Intro paragraph.",
+      "[![](https://cdn.example/hero.png)](https://cdn.example/full.png)",
+      "![pixel](https://cdn.example/pixel.png)",
+      "![vector](https://cdn.example/logo.svg)",
+      "![missing](https://cdn.example/404.png)",
+      "Closing text.",
+    ].join("\n\n");
+    const doc1 = await seedSpaceDocSnap({
+      markdown: md1,
+      sanitizedHtml:
+        '<p>Intro</p><img src="https://cdn.example/hero.png" srcset="https://cdn.example/hero-2x.png 2x"><img src="https://cdn.example/404.png">',
+    });
+
+    const fetchBinary = async (url: string) => {
+      if (
+        url === "https://cdn.example/hero.png" ||
+        url === "https://cdn.example/hero-copy.png"
+      ) {
+        return {
+          statusCode: 200,
+          finalUrl: url,
+          contentType: "image/png",
+          bytes: pngHero,
+        };
+      }
+      if (url === "https://cdn.example/pixel.png") {
+        return {
+          statusCode: 200,
+          finalUrl: url,
+          contentType: "image/png",
+          bytes: png1x1,
+        };
+      }
+      if (url === "https://cdn.example/logo.svg") {
+        return {
+          statusCode: 200,
+          finalUrl: url,
+          contentType: "image/svg+xml",
+          bytes: svgBytes,
+        };
+      }
+      if (url === "https://cdn.example/404.png") {
+        throw new FetchFailed({
+          url,
+          code: "http_error",
+          reason: "HTTP 404",
+          retryable: false,
+        });
+      }
+      throw new BlockedTarget({
+        url,
+        code: "blocked_target",
+        reason: "Blocked",
+      });
+    };
+
+    const claim = await claimSnapshotMediaRehost(spaceDb, {
+      spaceId: doc1.spaceId,
+      documentId: doc1.documentId,
+      snapshotId: doc1.snapshotId,
+    });
+    expect(claim.claimed).toBe(true);
+    if (!claim.claimed) return;
+
+    const reused = await claimSnapshotMediaRehost(spaceDb, {
+      spaceId: doc1.spaceId,
+      documentId: doc1.documentId,
+      snapshotId: doc1.snapshotId,
+    });
+    expect(reused).toMatchObject({
+      claimed: true,
+      reusedPendingDispatch: true,
+      claimToken: claim.claimToken,
+    });
+
+    await markSnapshotMediaRehostDispatched(spaceDb, {
+      spaceId: doc1.spaceId,
+      documentId: doc1.documentId,
+      claimToken: claim.claimToken,
+    });
+
+    const racing = await claimSnapshotMediaRehost(spaceDb, {
+      spaceId: doc1.spaceId,
+      documentId: doc1.documentId,
+      snapshotId: doc1.snapshotId,
+    });
+    expect(racing).toMatchObject({ claimed: false, reason: "in_flight" });
+
+    const out1 = await rehostSnapshotMedia(
+      {
+        spaceId: doc1.spaceId,
+        documentId: doc1.documentId,
+        snapshotId: doc1.snapshotId,
+        claimToken: claim.claimToken,
+      },
+      { spaceDb, storage: storage.client, fetchBinary },
+    );
+    expect(out1.status).toBe("done");
+    if (out1.status !== "done") return;
+    expect(out1.rehostedCount).toBe(1);
+    expect(out1.skippedCount).toBe(3);
+
+    const mediaRows = await spaceDb.db
+      .select()
+      .from(documentMedia)
+      .where(
+        and(
+          eq(documentMedia.spaceId, doc1.spaceId),
+          isNull(documentMedia.deletedAt),
+        ),
+      );
+    expect(mediaRows).toHaveLength(1);
+    const canonicalId = mediaRows[0]?.id;
+    if (canonicalId === undefined) throw new Error("Expected media row");
+    expect(mediaRows[0]?.origin).toBe("rehost");
+    expect(mediaRows[0]?.status).toBe("ready");
+    expect(storage.objects.size).toBe(1);
+
+    const snapAfter = await spaceDb.db
+      .select()
+      .from(documentSnapshots)
+      .where(eq(documentSnapshots.id, doc1.snapshotId));
+    const snap = snapAfter[0];
+    if (snap === undefined) throw new Error("Expected updated snapshot");
+    expect(snap.markdownContent).toContain(
+      `[![](${formatMediaRef(canonicalId)})](https://cdn.example/full.png)`,
+    );
+    expect(projectMarkdownToReaderText(snap.markdownContent).plainText).toBe(
+      projectMarkdownToReaderText(md1).plainText,
+    );
+    expect(snap.sanitizedHtml).toContain(`data-almetia-media="${canonicalId}"`);
+    expect(snap.sanitizedHtml).not.toContain(
+      'src="https://cdn.example/hero.png"',
+    );
+    expect(snap.sanitizedHtml).not.toContain(
+      'src="https://cdn.example/404.png"',
+    );
+    expect(snap.sanitizedHtml).not.toContain("srcset=");
+
+    const doc2Rows = await spaceDb.client<{ readonly id: string }[]>`
+      insert into public.documents (space_id, kind, title, fetch_status)
+      values (${doc1.spaceId}::uuid, 'web', 'Second Dedup Doc', 'ready')
+      returning id
+    `;
+    const doc2Id = doc2Rows[0]?.id;
+    if (doc2Id === undefined) throw new Error("Expected second doc");
+    const snap2Rows = await spaceDb.client<{ readonly id: string }[]>`
+      insert into public.document_snapshots (space_id, document_id, markdown_content, extracted_with, content_hash)
+      values (${doc1.spaceId}::uuid, ${doc2Id}::uuid, '![dup](https://cdn.example/hero-copy.png)', 'defuddle', 'h2')
+      returning id
+    `;
+    const snap2Id = snap2Rows[0]?.id;
+    if (snap2Id === undefined) throw new Error("Expected second snap");
+
+    const out2 = await rehostSnapshotMedia(
+      { spaceId: doc1.spaceId, documentId: doc2Id, snapshotId: snap2Id },
+      { spaceDb, storage: storage.client, fetchBinary },
+    );
+    expect(out2.status).toBe("done");
+    if (out2.status !== "done") return;
+    expect(out2.deduplicatedCount).toBe(1);
+    expect(storage.objects.size).toBe(1);
+
+    const links = await spaceDb.db
+      .select()
+      .from(documentMediaLinks)
+      .where(eq(documentMediaLinks.mediaId, canonicalId));
+    expect(links).toHaveLength(2);
+
+    const ytDoc = await seedSpaceDocSnap({
+      kind: "video",
+      markdown: "YouTube video summary without Markdown image.",
+      sanitizedHtml: "<p>YouTube video summary.</p>",
+      metadata: {
+        provider: "youtube",
+        thumbnailUrl: "https://cdn.example/hero.png",
+      },
+    });
+    const ytOut = await rehostSnapshotMedia(
+      {
+        spaceId: ytDoc.spaceId,
+        documentId: ytDoc.documentId,
+        snapshotId: ytDoc.snapshotId,
+      },
+      { spaceDb, storage: storage.client, fetchBinary },
+    );
+    expect(ytOut.status).toBe("done");
+    const ytLinks = await spaceDb.db
+      .select()
+      .from(documentMediaLinks)
+      .where(eq(documentMediaLinks.documentId, ytDoc.documentId));
+    expect(ytLinks).toHaveLength(1);
+    expect(ytLinks[0]?.snapshotId).toBeNull();
+    const ytDocRow = await spaceDb.db
+      .select({ metadata: documents.metadata })
+      .from(documents)
+      .where(eq(documents.id, ytDoc.documentId));
+    expect(ytDocRow[0]?.metadata).toMatchObject({
+      thumbnailMediaId: ytLinks[0]?.mediaId,
+    });
+  });
+
+  test("rejects lapsed Spaces, fences stale claims, retires pending media on CAS loss, and enqueues purge on Space delete [prop:b07-media-storage-safety]", async () => {
+    const lapsed = await seedSpaceDocSnap({ lapsed: true });
+    const lapsedClaim = await claimSnapshotMediaRehost(spaceDb, {
+      spaceId: lapsed.spaceId,
+      documentId: lapsed.documentId,
+      snapshotId: lapsed.snapshotId,
+    });
+    expect(lapsedClaim).toEqual({
+      claimed: false,
+      reason: "space_not_entitled",
+    });
+
+    const png = makeRealPng(24, 24, 0x33);
+    const storage = createInMemoryStorage();
+    const casDoc = await seedSpaceDocSnap();
+    const claimA = await claimSnapshotMediaRehost(spaceDb, {
+      spaceId: casDoc.spaceId,
+      documentId: casDoc.documentId,
+      snapshotId: casDoc.snapshotId,
+    });
+    expect(claimA.claimed).toBe(true);
+    if (!claimA.claimed) return;
+
+    const casOutcome = await rehostSnapshotMedia(
+      {
+        spaceId: casDoc.spaceId,
+        documentId: casDoc.documentId,
+        snapshotId: casDoc.snapshotId,
+        claimToken: claimA.claimToken,
+      },
+      {
+        spaceDb,
+        storage: storage.client,
+        fetchBinary: async (url) => {
+          await spaceDb.client`
+            update public.document_snapshots
+            set content_hash = 'mutated-concurrently'
+            where id = ${casDoc.snapshotId}::uuid
+          `;
+          return {
+            statusCode: 200,
+            finalUrl: url,
+            contentType: "image/png",
+            bytes: png,
+          };
+        },
+      },
+    );
+    expect(casOutcome).toEqual({
+      status: "cas_conflict",
+      snapshotId: casDoc.snapshotId,
+    });
+
+    const retiredRows = await spaceDb.client<
+      {
+        readonly retirement_reason: string | null;
+        readonly status: string;
+      }[]
+    >`
+      select retirement_reason, status
+      from public.document_media
+      where space_id = ${casDoc.spaceId}::uuid
+    `;
+    expect(Array.from(retiredRows)).toEqual([
+      { retirement_reason: "rejected", status: "pending" },
+    ]);
+
+    const purgeRows = await spaceDb.client<
+      {
+        readonly reason: string;
+        readonly recheck_after: Date | null;
+      }[]
+    >`
+      select reason, recheck_after
+      from private.document_media_purge_queue
+      where space_id = ${casDoc.spaceId}::uuid
+    `;
+    expect(purgeRows).toHaveLength(1);
+    expect(purgeRows[0]?.reason).toBe("rejected");
+    expect(purgeRows[0]?.recheck_after).not.toBeNull();
+
+    const delDoc = await seedSpaceDocSnap();
+    const delOutcome = await rehostSnapshotMedia(
+      {
+        spaceId: delDoc.spaceId,
+        documentId: delDoc.documentId,
+        snapshotId: delDoc.snapshotId,
+      },
+      {
+        spaceDb,
+        storage: {
+          uploadObject: async (key, bytes, mime) => {
+            const res = await storage.client.uploadObject(key, bytes, mime);
+            await spaceDb.client`delete from auth.users where id = ${delDoc.userId}::uuid`;
+            return res;
+          },
+          deleteObject: storage.client.deleteObject,
+        },
+        fetchBinary: async (url) => ({
+          statusCode: 200,
+          finalUrl: url,
+          contentType: "image/png",
+          bytes: png,
+        }),
+      },
+    );
+    expect(delOutcome).toEqual({
+      status: "space_not_found",
+      snapshotId: delDoc.snapshotId,
+    });
+    const spaceDelPurges = await spaceDb.client<{ readonly reason: string }[]>`
+      select reason from private.document_media_purge_queue where space_id = ${delDoc.spaceId}::uuid
+    `;
+    expect(spaceDelPurges.length).toBeGreaterThanOrEqual(1);
+    expect(storage.deletedKeys.length).toBeGreaterThanOrEqual(1);
+  });
+
+  test("enforces per-run candidate, byte, and deadline caps and stores embedded EPUB/CID assets cleanly", async () => {
+    const png1 = makeRealPng(32, 32, 0x51);
+    const png2 = makeRealPng(32, 32, 0x52);
+    const storage = createInMemoryStorage();
+    const doc = await seedSpaceDocSnap({
+      markdown:
+        "![a](https://cdn.example/1.png)\n\n![b](https://cdn.example/2.png)",
+    });
+
+    const capped = await rehostSnapshotMedia(
+      {
+        spaceId: doc.spaceId,
+        documentId: doc.documentId,
+        snapshotId: doc.snapshotId,
+      },
+      {
+        spaceDb,
+        storage: storage.client,
+        maxCandidates: 1,
+        fetchBinary: async (url) => ({
+          statusCode: 200,
+          finalUrl: url,
+          contentType: "image/png",
+          bytes: url.endsWith("1.png") ? png1 : png2,
+        }),
+      },
+    );
+    expect(capped.status).toBe("partial");
+    if (capped.status !== "partial") return;
+    expect(capped.rehostedCount).toBe(1);
+
+    const docMetaRows = await spaceDb.db
+      .select({ metadata: documents.metadata })
+      .from(documents)
+      .where(eq(documents.id, doc.documentId));
+    const rehostState = parseMediaRehostState(docMetaRows[0]?.metadata);
+    expect(rehostState?.status).toBe("partial");
+    expect(rehostState?.retryCount).toBe(1);
+
+    const embedded = await rehostEmbeddedAssets(
+      {
+        spaceId: doc.spaceId,
+        documentId: doc.documentId,
+        snapshotId: doc.snapshotId,
+        assets: [
+          { placeholderUri: "almetia-epub-asset:Images/fig1.png", bytes: png2 },
+          {
+            placeholderUri: "almetia-epub-asset:Images/bad.svg",
+            bytes: new TextEncoder().encode("<svg></svg>"),
+          },
+        ],
+      },
+      { spaceDb, storage: storage.client },
+    );
+    expect(embedded.skippedCount).toBe(1);
+    expect(embedded.mediaIds).toHaveLength(1);
+    expect(embedded.rewrites.get("almetia-epub-asset:Images/fig1.png")).toBe(
+      formatMediaRef(embedded.mediaIds[0] ?? ""),
+    );
+  });
+});

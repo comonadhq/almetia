@@ -8,6 +8,7 @@ import tls from "node:tls";
 import zlib from "node:zlib";
 import {
   parseMediaRef,
+  RenderedFallbackJsonSchema,
   YOUTUBE_VIDEO_ID_RE,
   type YouTubeDocumentMetadata,
   YouTubeOEmbedResponseSchema,
@@ -1685,6 +1686,139 @@ export function makeDefaultWebFetchLayer(
   return makeGuardedWebFetchLayer(
     renderedFallback !== undefined ? { renderedFallback } : {},
   );
+}
+
+/** Builds an SSRF-guarded renderedFallback callback for an optional configured renderer endpoint, validating both target and returned finalUrl. */
+export function createGuardedRenderedFallback(options: {
+  readonly endpointUrl: string;
+  readonly bearerToken?: string | undefined;
+  readonly lookup?: DnsLookupFn | undefined;
+  readonly fetchFn?: typeof fetch | undefined;
+  readonly timeoutMs?: number | undefined;
+  readonly maxBytes?: number | undefined;
+}): (url: string) => Promise<WebFetchHtmlResult> {
+  const endpoint = options.endpointUrl.trim();
+  const parsedEndpoint = new URL(endpoint);
+  if (
+    parsedEndpoint.protocol !== "https:" &&
+    parsedEndpoint.protocol !== "http:"
+  ) {
+    throw new Error("Rendered fallback endpoint must use http or https");
+  }
+  const token = options.bearerToken?.trim();
+  const lookup = options.lookup ?? defaultDnsLookup;
+  const fetchFn = options.fetchFn ?? fetch;
+  const timeoutMs = options.timeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS;
+  const maxBytes = options.maxBytes ?? MAX_FETCH_BODY_BYTES;
+
+  return async (targetUrl: string): Promise<WebFetchHtmlResult> => {
+    const validatedTarget = await resolveAndValidateTarget(targetUrl, lookup);
+    if (!validatedTarget.ok) {
+      throw new BlockedTarget({
+        url: targetUrl,
+        code: "blocked_target",
+        reason: validatedTarget.reason,
+      });
+    }
+
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      Accept: "application/json, text/html",
+    };
+    if (token !== undefined && token.length > 0) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+
+    const response = await fetchFn(parsedEndpoint.toString(), {
+      method: "POST",
+      headers,
+      redirect: "error",
+      body: JSON.stringify({
+        url: validatedTarget.target.url.toString(),
+        blockPrivateNetwork: true,
+      }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!response.ok) {
+      throw new FetchFailed({
+        url: targetUrl,
+        code: "http_error",
+        reason: `Rendered fallback HTTP ${String(response.status)}`,
+        retryable: response.status >= 500 || response.status === 429,
+      });
+    }
+
+    const contentLengthHeader = response.headers.get("content-length");
+    if (contentLengthHeader !== null) {
+      const declared = Number.parseInt(contentLengthHeader, 10);
+      if (Number.isFinite(declared) && declared > maxBytes) {
+        throw new FetchFailed({
+          url: targetUrl,
+          code: "body_too_large",
+          reason: `Rendered fallback exceeded ${String(maxBytes)} bytes`,
+          retryable: false,
+        });
+      }
+    }
+
+    const rawBytes = new Uint8Array(await response.arrayBuffer());
+    if (rawBytes.byteLength > maxBytes) {
+      throw new FetchFailed({
+        url: targetUrl,
+        code: "body_too_large",
+        reason: `Rendered fallback exceeded ${String(maxBytes)} bytes`,
+        retryable: false,
+      });
+    }
+
+    const text = new TextDecoder("utf-8").decode(rawBytes);
+    const contentType =
+      response.headers.get("content-type")?.toLowerCase() ?? "";
+    if (contentType.includes("application/json")) {
+      const parsed = RenderedFallbackJsonSchema.safeParse(JSON.parse(text));
+      if (!parsed.success) {
+        throw new FetchFailed({
+          url: targetUrl,
+          code: "network_error",
+          reason: "Rendered fallback returned invalid JSON shape",
+          retryable: false,
+        });
+      }
+      if (parsed.data.finalUrl !== undefined) {
+        const validatedFinal = await resolveAndValidateTarget(
+          parsed.data.finalUrl,
+          lookup,
+        );
+        if (!validatedFinal.ok) {
+          throw new BlockedTarget({
+            url: parsed.data.finalUrl,
+            code: "blocked_target",
+            reason: validatedFinal.reason,
+          });
+        }
+        return {
+          html: parsed.data.html,
+          finalUrl: validatedFinal.target.url.toString(),
+        };
+      }
+      return { html: parsed.data.html };
+    }
+
+    return { html: text };
+  };
+}
+
+export function createGuardedRenderedFallbackFromEnv(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): ((url: string) => Promise<WebFetchHtmlResult>) | undefined {
+  const endpointUrl = env.ALMETIA_RENDERED_HTML_ENDPOINT?.trim();
+  if (endpointUrl === undefined || endpointUrl.length === 0) {
+    return undefined;
+  }
+  return createGuardedRenderedFallback({
+    endpointUrl,
+    bearerToken: env.ALMETIA_RENDERED_HTML_TOKEN,
+  });
 }
 
 export function guardTarget(

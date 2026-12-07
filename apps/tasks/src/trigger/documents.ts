@@ -17,11 +17,14 @@ import {
 } from "@almetia/domain-ai";
 import {
   chunkMarkdown,
+  claimSnapshotMediaRehost,
+  createGuardedRenderedFallbackFromEnv,
   extractUrl,
   type FetchSettled,
   IngestionError,
   isPlaceholderDocumentTitle,
   makeDefaultWebFetchLayer,
+  markSnapshotMediaRehostDispatched,
   sanitize,
   TITLE_SOURCE_EXTRACTED,
   type WebFetchService,
@@ -29,7 +32,10 @@ import {
 import {
   DB_QUEUE_CONCURRENCY_LIMIT,
   DB_QUEUE_NAME,
+  dispatchJobResult,
   JOB_SCHEMAS,
+  type JobTransport,
+  selectTransport,
 } from "@almetia/jobs";
 import { logError, logInfo } from "@almetia/logger";
 import { queue, schedules, schemaTask } from "@trigger.dev/sdk/v3";
@@ -71,7 +77,8 @@ export async function runCacheAndEnrichPipeline(
   const extracted = await Effect.runPromise(
     Effect.provide(
       extractUrl(rawUrl),
-      options?.webFetchLayer ?? makeDefaultWebFetchLayer(),
+      options?.webFetchLayer ??
+        makeDefaultWebFetchLayer(createGuardedRenderedFallbackFromEnv()),
     ),
   );
   const chunks = chunkMarkdown(extracted.markdown);
@@ -102,6 +109,7 @@ export interface CacheDocumentDeps {
   readonly spaceDb: SpaceDb;
   readonly webFetchLayer?: Layer.Layer<WebFetchService>;
   readonly aiLayer?: Layer.Layer<AiService>;
+  readonly jobTransport?: JobTransport;
 }
 
 async function syncLinkedCaptureEvents(
@@ -495,7 +503,8 @@ export async function executeCacheDocumentUrl(
   const exit = await Effect.runPromiseExit(
     Effect.provide(
       extractUrl(claim.canonicalUrl),
-      deps.webFetchLayer ?? makeDefaultWebFetchLayer(),
+      deps.webFetchLayer ??
+        makeDefaultWebFetchLayer(createGuardedRenderedFallbackFromEnv()),
     ),
   );
 
@@ -863,6 +872,38 @@ export async function executeCacheDocumentUrl(
       snapshotId: settledReady.outcome.snapshotId,
       attempts: claim.attempts,
     });
+
+    if (
+      deps.jobTransport !== undefined &&
+      settledReady.outcome.snapshotId !== null &&
+      extracted.imageUrls.length > 0
+    ) {
+      const rehostClaim = await claimSnapshotMediaRehost(deps.spaceDb, {
+        spaceId: payload.spaceId,
+        documentId: payload.documentId,
+        snapshotId: settledReady.outcome.snapshotId,
+      }).catch(() => null);
+      if (rehostClaim !== null && rehostClaim.claimed) {
+        const dispatchOutcome = await dispatchJobResult(
+          deps.jobTransport,
+          "document.rehost_media",
+          {
+            spaceId: payload.spaceId,
+            documentId: payload.documentId,
+            snapshotId: settledReady.outcome.snapshotId,
+            claimToken: rehostClaim.claimToken,
+          },
+          { retryNonce: rehostClaim.claimToken },
+        );
+        if (dispatchOutcome.ok) {
+          await markSnapshotMediaRehostDispatched(deps.spaceDb, {
+            spaceId: payload.spaceId,
+            documentId: payload.documentId,
+            claimToken: rehostClaim.claimToken,
+          }).catch(() => undefined);
+        }
+      }
+    }
   }
 
   return settledReady.outcome;
@@ -882,8 +923,15 @@ export const cacheDocumentUrlTask = schemaTask({
       throw new Error("DATABASE_URL is required for document.cache_url task");
     }
     const spaceDb = bootSpaceDb({ connectionString: databaseUrl, max: 2 });
+    const transportResult = selectTransport(process.env);
+    const jobTransport = transportResult.ok
+      ? transportResult.transport
+      : undefined;
     try {
-      return await executeCacheDocumentUrl(payload, { spaceDb });
+      return await executeCacheDocumentUrl(payload, {
+        spaceDb,
+        ...(jobTransport !== undefined ? { jobTransport } : {}),
+      });
     } finally {
       await spaceDb.close();
     }
