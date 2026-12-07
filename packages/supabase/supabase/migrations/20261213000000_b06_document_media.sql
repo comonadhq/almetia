@@ -246,6 +246,7 @@ create table private.document_media_purge_queue (
   last_error text,
   available_at timestamptz not null default now(),
   leased_until timestamptz,
+  lease_token uuid,
   created_at timestamptz not null default now(),
   completed_at timestamptz,
   constraint document_media_purge_queue_pkey primary key (id),
@@ -714,7 +715,8 @@ returns table (
   media_id uuid,
   storage_key text,
   reason text,
-  attempts integer
+  attempts integer,
+  lease_token uuid
 )
 language plpgsql
 volatile
@@ -739,12 +741,13 @@ begin
   claimed as (
     update private.document_media_purge_queue q
        set status = 'processing',
-           leased_until = effective_now + make_interval(secs => capped_lease)
+           leased_until = effective_now + make_interval(secs => capped_lease),
+           lease_token = gen_random_uuid()
       from candidates c
      where q.id = c.id
-    returning q.id, q.space_id, q.media_id, q.storage_key, q.reason, q.attempts
+    returning q.id, q.space_id, q.media_id, q.storage_key, q.reason, q.attempts, q.lease_token
   )
-  select c.id, c.space_id, c.media_id, c.storage_key, c.reason, c.attempts
+  select c.id, c.space_id, c.media_id, c.storage_key, c.reason, c.attempts, c.lease_token
   from claimed c;
 end;
 $$;
@@ -754,6 +757,7 @@ revoke all on function private.claim_media_purge_batch(integer, integer, timesta
 
 create or replace function private.complete_media_purge(
   target_id uuid,
+  expected_lease_token uuid,
   now_ts timestamptz default now()
 )
 returns boolean
@@ -769,18 +773,21 @@ begin
      set status = 'done',
          completed_at = effective_now,
          leased_until = null,
+         lease_token = null,
          last_error = null
    where id = target_id
-     and status = 'processing';
+     and status = 'processing'
+     and lease_token = expected_lease_token;
   return found;
 end;
 $$;
 
-revoke all on function private.complete_media_purge(uuid, timestamptz)
+revoke all on function private.complete_media_purge(uuid, uuid, timestamptz)
   from public, anon, authenticated, almetia_agent;
 
 create or replace function private.fail_media_purge(
   target_id uuid,
+  expected_lease_token uuid,
   error_message text,
   max_attempts integer default 10,
   now_ts timestamptz default now()
@@ -800,6 +807,7 @@ begin
      set attempts = attempts + 1,
          last_error = left(coalesce(error_message, 'unknown error'), 1000),
          leased_until = null,
+         lease_token = null,
          status = case
            when attempts + 1 >= capped_max then 'failed'
            else 'pending'
@@ -810,11 +818,12 @@ begin
          end
    where id = target_id
      and status = 'processing'
+     and lease_token = expected_lease_token
   returning status into next_status;
 
   return next_status;
 end;
 $$;
 
-revoke all on function private.fail_media_purge(uuid, text, integer, timestamptz)
+revoke all on function private.fail_media_purge(uuid, uuid, text, integer, timestamptz)
   from public, anon, authenticated, almetia_agent;

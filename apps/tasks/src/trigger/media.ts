@@ -53,6 +53,7 @@ interface ClaimedPurgeRow {
   readonly storage_key: string;
   readonly reason: string;
   readonly attempts: number;
+  readonly lease_token: string;
 }
 
 export function createStorageDeleteFn(input: {
@@ -128,19 +129,14 @@ export async function executeMediaPurgeSweep(
   const leaseSeconds = deps.leaseSeconds ?? DEFAULT_LEASE_SECONDS;
   const maxAttempts = deps.maxAttempts ?? DEFAULT_MAX_ATTEMPTS;
 
-  const expiredRows =
-    explicitNowIso !== null
-      ? await deps.spaceDb.client<{ readonly expired_count: number }[]>`
-          select private.expire_stale_document_media(
-            ${expireBatchLimit}::integer,
-            ${explicitNowIso}::timestamptz
-          ) as expired_count
-        `
-      : await deps.spaceDb.client<{ readonly expired_count: number }[]>`
-          select private.expire_stale_document_media(
-            ${expireBatchLimit}::integer
-          ) as expired_count
-        `;
+  const expiredRows = await deps.spaceDb.client<
+    { readonly expired_count: number }[]
+  >`
+    select private.expire_stale_document_media(
+      ${expireBatchLimit}::integer,
+      ${explicitNowIso}::timestamptz
+    ) as expired_count
+  `;
   const expiredCount = Number(expiredRows[0]?.expired_count ?? 0);
 
   let claimedCount = 0;
@@ -149,23 +145,14 @@ export async function executeMediaPurgeSweep(
   let failedCount = 0;
 
   for (let batchIdx = 0; batchIdx < maxBatches; batchIdx += 1) {
-    const claimed =
-      explicitNowIso !== null
-        ? await deps.spaceDb.client<ClaimedPurgeRow[]>`
-            select id, space_id, media_id, storage_key, reason, attempts
-            from private.claim_media_purge_batch(
-              ${purgeBatchLimit}::integer,
-              ${leaseSeconds}::integer,
-              ${explicitNowIso}::timestamptz
-            )
-          `
-        : await deps.spaceDb.client<ClaimedPurgeRow[]>`
-            select id, space_id, media_id, storage_key, reason, attempts
-            from private.claim_media_purge_batch(
-              ${purgeBatchLimit}::integer,
-              ${leaseSeconds}::integer
-            )
-          `;
+    const claimed = await deps.spaceDb.client<ClaimedPurgeRow[]>`
+      select id, space_id, media_id, storage_key, reason, attempts, lease_token
+      from private.claim_media_purge_batch(
+        ${purgeBatchLimit}::integer,
+        ${leaseSeconds}::integer,
+        ${explicitNowIso}::timestamptz
+      )
+    `;
 
     if (claimed.length === 0) {
       break;
@@ -176,42 +163,31 @@ export async function executeMediaPurgeSweep(
     for (const item of claimed) {
       const outcome = await deleteObject(item.storage_key);
       if (outcome.ok) {
-        if (explicitNowIso !== null) {
-          await deps.spaceDb.client`
-            select private.complete_media_purge(
-              ${item.id}::uuid,
-              ${explicitNowIso}::timestamptz
-            )
-          `;
-        } else {
-          await deps.spaceDb.client`
-            select private.complete_media_purge(${item.id}::uuid)
-          `;
+        const completedRows = await deps.spaceDb.client<
+          { readonly completed: boolean }[]
+        >`
+          select private.complete_media_purge(
+            ${item.id}::uuid,
+            ${item.lease_token}::uuid,
+            ${explicitNowIso}::timestamptz
+          ) as completed
+        `;
+        if (completedRows[0]?.completed === true) {
+          purgedCount += 1;
         }
-        purgedCount += 1;
       } else {
-        const failRows =
-          explicitNowIso !== null
-            ? await deps.spaceDb.client<
-                { readonly next_status: string | null }[]
-              >`
-                select private.fail_media_purge(
-                  ${item.id}::uuid,
-                  ${outcome.message},
-                  ${maxAttempts}::integer,
-                  ${explicitNowIso}::timestamptz
-                ) as next_status
-              `
-            : await deps.spaceDb.client<
-                { readonly next_status: string | null }[]
-              >`
-                select private.fail_media_purge(
-                  ${item.id}::uuid,
-                  ${outcome.message},
-                  ${maxAttempts}::integer
-                ) as next_status
-              `;
-        const nextStatus = failRows[0]?.next_status ?? "pending";
+        const failRows = await deps.spaceDb.client<
+          { readonly next_status: string | null }[]
+        >`
+          select private.fail_media_purge(
+            ${item.id}::uuid,
+            ${item.lease_token}::uuid,
+            ${outcome.message},
+            ${maxAttempts}::integer,
+            ${explicitNowIso}::timestamptz
+          ) as next_status
+        `;
+        const nextStatus = failRows[0]?.next_status ?? null;
         if (nextStatus === "failed") {
           failedCount += 1;
           logError("task.media.purge_failed_terminal", {
@@ -221,7 +197,7 @@ export async function executeMediaPurgeSweep(
             attempts: item.attempts + 1,
             error: outcome.message,
           });
-        } else {
+        } else if (nextStatus === "pending") {
           retriedCount += 1;
         }
       }

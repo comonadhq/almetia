@@ -1,6 +1,6 @@
 begin;
 
-select plan(381);
+select plan(383);
 
 -- [control:pgtap-space-isolation] [criterion:RLS-1]
 -- 1. All 26 public tables enforce FORCE ROW LEVEL SECURITY.
@@ -3163,8 +3163,8 @@ select ok(
 select ok(
   not has_function_privilege('authenticated', 'private.expire_stale_document_media(integer, timestamptz)', 'EXECUTE')
   and not has_function_privilege('authenticated', 'private.claim_media_purge_batch(integer, integer, timestamptz)', 'EXECUTE')
-  and not has_function_privilege('authenticated', 'private.complete_media_purge(uuid, timestamptz)', 'EXECUTE')
-  and not has_function_privilege('authenticated', 'private.fail_media_purge(uuid, text, integer, timestamptz)', 'EXECUTE')
+  and not has_function_privilege('authenticated', 'private.complete_media_purge(uuid, uuid, timestamptz)', 'EXECUTE')
+  and not has_function_privilege('authenticated', 'private.fail_media_purge(uuid, uuid, text, integer, timestamptz)', 'EXECUTE')
   and not has_function_privilege('almetia_agent', 'private.claim_media_purge_batch(integer, integer, timestamptz)', 'EXECUTE'),
   'private media expiry and purge helper functions grant zero EXECUTE privileges to authenticated and almetia_agent'
 );
@@ -3711,7 +3711,18 @@ select is(
 
 select is(
   (
-    select private.complete_media_purge(id, now())
+    select private.complete_media_purge(id, gen_random_uuid(), now())
+    from _b06_claimed
+    order by id asc
+    limit 1
+  ),
+  false,
+  'complete_media_purge rejects a mismatched or stale lease_token'
+);
+
+select is(
+  (
+    select private.complete_media_purge(id, lease_token, now())
     from _b06_claimed
     order by id asc
     limit 1
@@ -3722,7 +3733,18 @@ select is(
 
 select is(
   (
-    select private.fail_media_purge(id, 'storage 503', 2, now())
+    select private.fail_media_purge(id, gen_random_uuid(), 'stale worker', 2, now())
+    from _b06_claimed
+    order by id desc
+    limit 1
+  ),
+  null,
+  'fail_media_purge ignores a mismatched or stale lease_token'
+);
+
+select is(
+  (
+    select private.fail_media_purge(id, lease_token, 'storage 503', 2, now())
     from _b06_claimed
     order by id desc
     limit 1
@@ -3740,10 +3762,13 @@ select ok(
   'failed purge row increments attempts and schedules backoff delay'
 );
 
+create temp table _b06_reclaimed as
+select * from private.claim_media_purge_batch(50, 120, now() + interval '5 minutes');
+
 select is(
   (
     select count(*)::integer
-    from private.claim_media_purge_batch(50, 120, now() + interval '5 minutes') c
+    from _b06_reclaimed c
     where c.id = (select id from _b06_claimed order by id desc limit 1)
   ),
   1,
@@ -3752,9 +3777,9 @@ select is(
 
 select is(
   (
-    select private.fail_media_purge(id, 'storage persistent 500', 2, now() + interval '5 minutes')
-    from _b06_claimed
-    order by id desc
+    select private.fail_media_purge(c.id, c.lease_token, 'storage persistent 500', 2, now() + interval '5 minutes')
+    from _b06_reclaimed c
+    where c.id = (select id from _b06_claimed order by id desc limit 1)
     limit 1
   ),
   'failed',

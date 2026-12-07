@@ -267,4 +267,97 @@ describe("media purge scheduled task [control:b06-media-purge-queue]", () => {
       expect(seenByWorker.get(key)).toBe(1);
     }
   });
+
+  test("stale worker whose lease expired cannot clobber a newer worker reclaim", async () => {
+    const { spaceId } = await seedSpace();
+    const mediaId = randomUUID();
+    const key = `${spaceId}/${mediaId}`;
+    createdStorageKeys.push(key);
+    const t0 = Date.now();
+    await spaceDb.client`
+      select private.enqueue_media_purge(
+        ${spaceId}::uuid,
+        ${mediaId}::uuid,
+        ${key},
+        'rejected',
+        ${new Date(t0).toISOString()}::timestamptz
+      )
+    `;
+
+    let workerAClaimed: (() => void) | null = null;
+    const workerAStarted = new Promise<void>((resolve) => {
+      workerAClaimed = resolve;
+    });
+    let releaseWorkerA: (() => void) | null = null;
+    const allowWorkerAFinish = new Promise<void>((resolve) => {
+      releaseWorkerA = resolve;
+    });
+
+    const workerAPromise = executeMediaPurgeSweep({
+      spaceDb,
+      leaseSeconds: 30,
+      nowMs: () => t0,
+      deleteObject: async (storageKey) => {
+        if (storageKey === key) {
+          if (workerAClaimed !== null) workerAClaimed();
+          await allowWorkerAFinish;
+          return { ok: false, message: "stale worker A failure" };
+        }
+        return { ok: true, alreadyAbsent: true };
+      },
+    });
+
+    await workerAStarted;
+
+    let workerBClaimed: (() => void) | null = null;
+    const workerBStarted = new Promise<void>((resolve) => {
+      workerBClaimed = resolve;
+    });
+    let releaseWorkerB: (() => void) | null = null;
+    const allowWorkerBFinish = new Promise<void>((resolve) => {
+      releaseWorkerB = resolve;
+    });
+
+    const workerBPromise = executeMediaPurgeSweep({
+      spaceDb,
+      leaseSeconds: 60,
+      nowMs: () => t0 + 60_000,
+      deleteObject: async (storageKey) => {
+        if (storageKey === key) {
+          if (workerBClaimed !== null) workerBClaimed();
+          await allowWorkerBFinish;
+          return { ok: true, alreadyAbsent: false };
+        }
+        return { ok: true, alreadyAbsent: true };
+      },
+    });
+
+    await workerBStarted;
+    if (releaseWorkerA !== null) releaseWorkerA();
+    const resA = await workerAPromise;
+
+    if (releaseWorkerB !== null) releaseWorkerB();
+    const resB = await workerBPromise;
+
+    expect(resA.retriedCount).toBe(0);
+    expect(resA.failedCount).toBe(0);
+    expect(resB.purgedCount).toBeGreaterThanOrEqual(1);
+
+    const finalRow = await spaceDb.client<
+      {
+        readonly status: string;
+        readonly attempts: number;
+        readonly last_error: string | null;
+      }[]
+    >`
+      select status, attempts, last_error
+      from private.document_media_purge_queue
+      where storage_key = ${key}
+    `;
+    expect(finalRow[0]).toEqual({
+      status: "done",
+      attempts: 0,
+      last_error: null,
+    });
+  });
 });
