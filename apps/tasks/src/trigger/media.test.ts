@@ -136,10 +136,10 @@ describe("media purge scheduled task [control:b06-media-purge-queue]", () => {
 
     await spaceDb.client`
       insert into public.document_media (
-        id, space_id, storage_key, mime_type, byte_size, origin, status, expires_at
+        id, space_id, storage_key, mime_type, byte_size, origin, status, expires_at, upload_url_expires_at
       ) values (
         ${pendingId}::uuid, ${spaceId}::uuid, ${pendingKey},
-        'image/png', 1024, 'upload', 'pending', ${pastPendingIso}::timestamptz
+        'image/png', 1024, 'upload', 'pending', ${pastPendingIso}::timestamptz, ${pastPendingIso}::timestamptz
       )
     `;
     await spaceDb.client`
@@ -359,5 +359,63 @@ describe("media purge scheduled task [control:b06-media-purge-queue]", () => {
       attempts: 0,
       last_error: null,
     });
+  });
+
+  test("schedules a post-URL-expiry recheck for expired pending uploads so late uploads inside the 2h Supabase window are purged", async () => {
+    const { spaceId } = await seedSpace();
+    const pendingId = randomUUID();
+    const pendingKey = `${spaceId}/${pendingId}`;
+    createdStorageKeys.push(pendingKey);
+
+    const t0 = Date.now();
+    const expiredAtIso = new Date(t0 - 5 * 60_000).toISOString();
+    await spaceDb.client`
+      insert into public.document_media (
+        id, space_id, storage_key, mime_type, byte_size, origin, status, expires_at
+      ) values (
+        ${pendingId}::uuid, ${spaceId}::uuid, ${pendingKey},
+        'image/png', 1024, 'upload', 'pending', ${expiredAtIso}::timestamptz
+      )
+    `;
+
+    const firstDeleted: string[] = [];
+    await executeMediaPurgeSweep({
+      spaceDb,
+      nowMs: () => t0,
+      deleteObject: async (storageKey) => {
+        firstDeleted.push(storageKey);
+        return { ok: true, alreadyAbsent: true };
+      },
+    });
+    expect(firstDeleted).toContain(pendingKey);
+
+    const midRow = await spaceDb.client<
+      { readonly status: string; readonly available_at: string | Date }[]
+    >`
+      select status, available_at
+      from private.document_media_purge_queue
+      where storage_key = ${pendingKey}
+    `;
+    expect(midRow[0]?.status).toBe("pending");
+    const scheduledMs =
+      midRow[0] !== undefined ? new Date(midRow[0].available_at).getTime() : 0;
+    expect(scheduledMs - t0).toBeGreaterThan(115 * 60_000);
+
+    const afterUrlExpiryMs = t0 + 130 * 60_000;
+    const secondDeleted: string[] = [];
+    await executeMediaPurgeSweep({
+      spaceDb,
+      nowMs: () => afterUrlExpiryMs,
+      deleteObject: async (storageKey) => {
+        secondDeleted.push(storageKey);
+        return { ok: true, alreadyAbsent: false };
+      },
+    });
+    expect(secondDeleted).toContain(pendingKey);
+
+    const doneRow = await spaceDb.client<{ readonly status: string }[]>`
+      select status from private.document_media_purge_queue where storage_key = ${pendingKey}
+    `;
+    expect(doneRow[0]?.status).toBe("done");
   });
 });

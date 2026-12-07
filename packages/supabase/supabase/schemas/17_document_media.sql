@@ -35,6 +35,7 @@ create table public.document_media (
   source_url text,
   status text not null default 'pending',
   expires_at timestamptz,
+  upload_url_expires_at timestamptz,
   pending_document_id uuid,
   pending_snapshot_id uuid,
   deduplicated_to_media_id uuid,
@@ -241,6 +242,7 @@ create table private.document_media_purge_queue (
   attempts integer not null default 0,
   last_error text,
   available_at timestamptz not null default now(),
+  recheck_after timestamptz,
   leased_until timestamptz,
   lease_token uuid,
   created_at timestamptz not null default now(),
@@ -282,7 +284,8 @@ create or replace function private.enqueue_media_purge(
   target_media_id uuid,
   target_storage_key text,
   purge_reason text,
-  run_after timestamptz default now()
+  run_after timestamptz default now(),
+  recheck_after_ts timestamptz default null
 )
 returns void
 language plpgsql
@@ -292,20 +295,27 @@ set search_path = ''
 as $$
 declare
   effective_available_at timestamptz := coalesce(run_after, now());
+  effective_recheck_after timestamptz := case
+    when recheck_after_ts is not null and recheck_after_ts > effective_available_at
+      then recheck_after_ts
+    else null
+  end;
 begin
   insert into private.document_media_purge_queue (
     space_id,
     media_id,
     storage_key,
     reason,
-    available_at
+    available_at,
+    recheck_after
   )
   values (
     target_space_id,
     target_media_id,
     target_storage_key,
     purge_reason,
-    effective_available_at
+    effective_available_at,
+    effective_recheck_after
   )
   on conflict (storage_key) where status in ('pending', 'processing')
   do update set
@@ -317,11 +327,16 @@ begin
       when excluded.reason = 'space_deleted_during_finalize'
         then least(private.document_media_purge_queue.available_at, excluded.available_at)
       else greatest(private.document_media_purge_queue.available_at, excluded.available_at)
+    end,
+    recheck_after = case
+      when private.document_media_purge_queue.recheck_after is null then excluded.recheck_after
+      when excluded.recheck_after is null then private.document_media_purge_queue.recheck_after
+      else greatest(private.document_media_purge_queue.recheck_after, excluded.recheck_after)
     end;
 end;
 $$;
 
-revoke all on function private.enqueue_media_purge(uuid, uuid, text, text, timestamptz)
+revoke all on function private.enqueue_media_purge(uuid, uuid, text, text, timestamptz, timestamptz)
   from public, anon, authenticated, almetia_agent;
 
 create or replace function private.document_media_after_retire()
@@ -339,6 +354,8 @@ declare
     end
   );
   run_after timestamptz;
+  url_window_end timestamptz;
+  recheck_ts timestamptz := null;
 begin
   if effective_reason = 'last_unlink' and old.status = 'pending' then
     run_after := greatest(now(), coalesce(old.expires_at, now() + interval '15 minutes'));
@@ -348,12 +365,29 @@ begin
     run_after := now();
   end if;
 
+  if effective_reason <> 'upload_sign_failed' then
+    if old.status = 'pending' then
+      url_window_end := coalesce(
+        new.upload_url_expires_at,
+        old.upload_url_expires_at,
+        old.created_at + interval '2 hours 5 minutes'
+      );
+    else
+      url_window_end := coalesce(new.upload_url_expires_at, old.upload_url_expires_at);
+    end if;
+
+    if url_window_end is not null and url_window_end > run_after then
+      recheck_ts := url_window_end;
+    end if;
+  end if;
+
   perform private.enqueue_media_purge(
     new.space_id,
     new.id,
     new.storage_key,
     effective_reason,
-    run_after
+    run_after,
+    recheck_ts
   );
   return null;
 end;
@@ -370,7 +404,18 @@ set search_path = ''
 as $$
 declare
   run_after timestamptz;
+  url_window_end timestamptz;
+  recheck_ts timestamptz := null;
 begin
+  if old.status = 'pending' then
+    url_window_end := coalesce(
+      old.upload_url_expires_at,
+      old.created_at + interval '2 hours 5 minutes'
+    );
+  else
+    url_window_end := old.upload_url_expires_at;
+  end if;
+
   if old.status = 'ready'
      and old.deleted_at is not null
      and exists (
@@ -378,7 +423,7 @@ begin
        from private.document_media_purge_queue q
        where q.storage_key = old.storage_key
          and q.status = 'done'
-         and q.completed_at >= old.deleted_at
+         and q.completed_at >= greatest(old.deleted_at, coalesce(url_window_end, old.deleted_at))
      )
   then
     return old;
@@ -390,12 +435,17 @@ begin
     run_after := now();
   end if;
 
+  if url_window_end is not null and url_window_end > run_after then
+    recheck_ts := url_window_end;
+  end if;
+
   perform private.enqueue_media_purge(
     old.space_id,
     old.id,
     old.storage_key,
     'space_delete',
-    run_after
+    run_after,
+    recheck_ts
   );
   return old;
 end;
@@ -766,10 +816,25 @@ declare
   effective_now timestamptz := coalesce(now_ts, now());
 begin
   update private.document_media_purge_queue
-     set status = 'done',
-         completed_at = effective_now,
+     set status = case
+           when recheck_after is not null and effective_now < recheck_after then 'pending'
+           else 'done'
+         end,
+         available_at = case
+           when recheck_after is not null and effective_now < recheck_after then recheck_after
+           else available_at
+         end,
+         completed_at = case
+           when recheck_after is not null and effective_now < recheck_after then null
+           else effective_now
+         end,
+         recheck_after = null,
          leased_until = null,
          lease_token = null,
+         attempts = case
+           when recheck_after is not null and effective_now < recheck_after then 0
+           else attempts
+         end,
          last_error = null
    where id = target_id
      and status = 'processing'

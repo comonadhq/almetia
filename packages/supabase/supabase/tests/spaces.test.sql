@@ -3678,8 +3678,9 @@ select ok(
     where media_id = (select media_c_pending from _b06)
       and reason = 'space_delete'
       and available_at >= now() + interval '14 minutes'
+      and recheck_after >= now() + interval '2 hours'
   ),
-  'deleting Space C with a pending upload enqueues space_delete with available_at delayed past upload expiry'
+  'deleting Space C with a pending upload enqueues space_delete with available_at delayed past upload expiry and recheck_after past 2h URL window'
 );
 rollback to savepoint b06_space_c_rollback;
 release savepoint b06_space_c_rollback;

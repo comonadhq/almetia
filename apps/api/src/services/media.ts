@@ -43,6 +43,34 @@ import {
 } from "../auth/jwks";
 
 const DEFAULT_STORAGE_TIMEOUT_MS = 15_000;
+const FALLBACK_SIGNED_UPLOAD_URL_TTL_MS = 125 * 60_000;
+const SIGNED_UPLOAD_RECHECK_SKEW_MS = 60_000;
+
+const SignedUploadJwtClaimsSchema = z.object({
+  exp: z.number().int().positive(),
+});
+
+function parseSignedUploadExpiry(token: string, nowDate: Date): Date {
+  const fallback = new Date(
+    nowDate.getTime() + FALLBACK_SIGNED_UPLOAD_URL_TTL_MS,
+  );
+  const parts = token.split(".");
+  const payloadSegment = parts[1];
+  if (parts.length !== 3 || payloadSegment === undefined) {
+    return fallback;
+  }
+  try {
+    const decoded = Buffer.from(payloadSegment, "base64url").toString("utf8");
+    const parsed = SignedUploadJwtClaimsSchema.safeParse(JSON.parse(decoded));
+    if (!parsed.success) {
+      return fallback;
+    }
+    const jwtExpiryMs = parsed.data.exp * 1000 + SIGNED_UPLOAD_RECHECK_SKEW_MS;
+    return new Date(Math.max(jwtExpiryMs, nowDate.getTime()));
+  } catch {
+    return fallback;
+  }
+}
 
 export interface MediaStorageDeps {
   readonly supabaseUrl?: string | undefined;
@@ -661,6 +689,9 @@ export async function reserveMediaUpload(
         sourceUrl: input.sourceUrl ?? null,
         status: "pending",
         expiresAt,
+        uploadUrlExpiresAt: new Date(
+          nowDate.getTime() + FALLBACK_SIGNED_UPLOAD_URL_TTL_MS,
+        ),
         pendingDocumentId: input.documentId ?? null,
         pendingSnapshotId: input.snapshotId ?? null,
       });
@@ -688,6 +719,16 @@ export async function reserveMediaUpload(
       message: signed.message,
     };
   }
+
+  const uploadUrlExpiresAt = parseSignedUploadExpiry(signed.token, nowDate);
+  await spaceDb.client`
+    update public.document_media
+       set upload_url_expires_at = ${uploadUrlExpiresAt.toISOString()}::timestamptz
+     where space_id = ${principal.spaceId}::uuid
+       and id = ${mediaId}::uuid
+       and status = 'pending'
+       and deleted_at is null
+  `;
 
   return {
     kind: "ok",
