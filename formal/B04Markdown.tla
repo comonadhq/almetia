@@ -1,105 +1,202 @@
 ----------------------------- MODULE B04Markdown -----------------------------
 EXTENDS Integers
 
-DocKinds == {"clean", "lossy_crlf", "lossy_image"}
+DocKeys == {1, 2}
+DocKinds == {"clean", "lossy"}
 EditorModes == {"wysiwyg", "raw"}
 CursorContexts == {"prose", "code", "link"}
+Values == 0..2
+PmValues == {-1, 0, 1, 2}
 
 VARIABLES
+  docKey,
   docKind,
-  editorMode,
-  noticeShown,
-  dirtyWrites,
-  userEdited,
+  mode,
+  modeLatched,
+  lossyConfirmed,
+  propVal,
+  pmVal,
+  pendingEchoes,
+  historyDocKey,
+  historyNeedsReset,
   cursorContext,
   mentionOpen,
-  pendingEchoes,
-  editorTextLen,
-  syncedTextLen,
-  unsafeLinksInDoc,
-  remoteImgRendered,
-  readerPlainLen,
-  readerDomTextLen
+  dirtyWrites,
+  userEdited
 
 vars == <<
+  docKey,
   docKind,
-  editorMode,
-  noticeShown,
-  dirtyWrites,
-  userEdited,
+  mode,
+  modeLatched,
+  lossyConfirmed,
+  propVal,
+  pmVal,
+  pendingEchoes,
+  historyDocKey,
+  historyNeedsReset,
   cursorContext,
   mentionOpen,
-  pendingEchoes,
-  editorTextLen,
-  syncedTextLen,
-  unsafeLinksInDoc,
-  remoteImgRendered,
-  readerPlainLen,
-  readerDomTextLen
+  dirtyWrites,
+  userEdited
 >>
 
 Init ==
+  /\ docKey = 1
   /\ docKind \in DocKinds
-  /\ editorMode = IF docKind = "clean" THEN "wysiwyg" ELSE "raw"
-  /\ noticeShown = (docKind # "clean")
-  /\ dirtyWrites = 0
-  /\ userEdited = FALSE
+  /\ mode = IF docKind = "clean" THEN "wysiwyg" ELSE "raw"
+  /\ modeLatched = FALSE
+  /\ lossyConfirmed = FALSE
+  /\ propVal \in {0, 1}
+  /\ pmVal = IF docKind = "clean" THEN propVal ELSE -1
+  /\ pendingEchoes = 0
+  /\ historyDocKey = 1
+  /\ historyNeedsReset = FALSE
   /\ cursorContext = "prose"
   /\ mentionOpen = FALSE
-  /\ pendingEchoes = 0
-  /\ editorTextLen = 0
-  /\ syncedTextLen = 0
-  /\ unsafeLinksInDoc = FALSE
-  /\ remoteImgRendered = FALSE
-  /\ readerPlainLen \in 1..2
-  /\ readerDomTextLen = readerPlainLen
+  /\ dirtyWrites = 0
+  /\ userEdited = FALSE
 
-TypeChar ==
-  /\ editorTextLen < 3
+WysiwygEdit ==
+  /\ mode = "wysiwyg"
+  /\ pmVal >= 0
+  /\ pmVal < 2
   /\ pendingEchoes < 2
-  /\ dirtyWrites < 3
-  /\ editorTextLen' = editorTextLen + 1
+  /\ dirtyWrites < 2
+  /\ pmVal' = pmVal + 1
   /\ pendingEchoes' = pendingEchoes + 1
+  /\ modeLatched' = TRUE
   /\ dirtyWrites' = dirtyWrites + 1
   /\ userEdited' = TRUE
   /\ UNCHANGED <<
-       docKind, editorMode, noticeShown, cursorContext, mentionOpen,
-       syncedTextLen, unsafeLinksInDoc, remoteImgRendered,
-       readerPlainLen, readerDomTextLen
+       docKey, docKind, mode, lossyConfirmed, propVal,
+       historyDocKey, historyNeedsReset, cursorContext, mentionOpen
      >>
 
 DeliverEcho ==
+  /\ mode = "wysiwyg"
   /\ pendingEchoes > 0
-  /\ syncedTextLen < editorTextLen
-  /\ syncedTextLen' = syncedTextLen + 1
+  /\ propVal' = IF pendingEchoes = 1 THEN pmVal ELSE propVal
   /\ pendingEchoes' = pendingEchoes - 1
-  /\ editorTextLen' = editorTextLen
   /\ UNCHANGED <<
-       docKind, editorMode, noticeShown, dirtyWrites, userEdited,
-       cursorContext, mentionOpen, unsafeLinksInDoc, remoteImgRendered,
-       readerPlainLen, readerDomTextLen
+       docKey, docKind, mode, modeLatched, lossyConfirmed, pmVal,
+       historyDocKey, historyNeedsReset, cursorContext, mentionOpen,
+       dirtyWrites, userEdited
      >>
 
-ExternalSync(nextLen) ==
-  /\ nextLen \in 0..2
-  /\ pendingEchoes = 0
-  /\ editorTextLen' = nextLen
-  /\ syncedTextLen' = nextLen
+ExternalSync(nextVal) ==
+  /\ nextVal \in Values
+  /\ propVal' = nextVal
+  /\ pendingEchoes' = 0
+  /\ pmVal' = IF mode = "wysiwyg" THEN nextVal ELSE -1
   /\ mentionOpen' = FALSE
   /\ UNCHANGED <<
-       docKind, editorMode, noticeShown, dirtyWrites, userEdited,
-       cursorContext, pendingEchoes, unsafeLinksInDoc, remoteImgRendered,
-       readerPlainLen, readerDomTextLen
+       docKey, docKind, mode, modeLatched, lossyConfirmed,
+       historyDocKey, historyNeedsReset, cursorContext,
+       dirtyWrites, userEdited
      >>
+
+AsyncLoadLossy ==
+  /\ ~modeLatched
+  /\ mode = "wysiwyg"
+  /\ propVal = 0
+  /\ docKind = "clean"
+  /\ docKind' = "lossy"
+  /\ propVal' = 1
+  /\ mode' = "raw"
+  /\ pmVal' = -1
+  /\ pendingEchoes' = 0
+  /\ mentionOpen' = FALSE
+  /\ UNCHANGED <<
+       docKey, modeLatched, lossyConfirmed, historyDocKey,
+       historyNeedsReset, cursorContext, dirtyWrites, userEdited
+     >>
+
+RawEdit(nextKind, nextVal) ==
+  /\ mode = "raw"
+  /\ nextKind \in DocKinds
+  /\ nextVal \in Values
+  /\ dirtyWrites < 2
+  /\ docKind' = nextKind
+  /\ propVal' = nextVal
+  /\ pmVal' = -1
+  /\ pendingEchoes' = 0
+  /\ modeLatched' = TRUE
+  /\ lossyConfirmed' = IF nextKind = "clean" THEN FALSE ELSE lossyConfirmed
+  /\ dirtyWrites' = dirtyWrites + 1
+  /\ userEdited' = TRUE
+  /\ UNCHANGED <<
+       docKey, mode, historyDocKey, historyNeedsReset,
+       cursorContext, mentionOpen
+     >>
+
+SwitchRawToRichClean ==
+  /\ mode = "raw"
+  /\ docKind = "clean"
+  /\ mode' = "wysiwyg"
+  /\ modeLatched' = TRUE
+  /\ pmVal' = propVal
+  /\ pendingEchoes' = 0
+  /\ historyDocKey' = IF historyNeedsReset THEN docKey ELSE historyDocKey
+  /\ historyNeedsReset' = FALSE
+  /\ mentionOpen' = FALSE
+  /\ UNCHANGED <<
+       docKey, docKind, lossyConfirmed, propVal,
+       cursorContext, dirtyWrites, userEdited
+     >>
+
+ConfirmSwitchRawToRichLossy ==
+  /\ mode = "raw"
+  /\ docKind = "lossy"
+  /\ mode' = "wysiwyg"
+  /\ modeLatched' = TRUE
+  /\ lossyConfirmed' = TRUE
+  /\ pmVal' = propVal
+  /\ pendingEchoes' = 0
+  /\ historyDocKey' = IF historyNeedsReset THEN docKey ELSE historyDocKey
+  /\ historyNeedsReset' = FALSE
+  /\ mentionOpen' = FALSE
+  /\ UNCHANGED <<
+       docKey, docKind, propVal, cursorContext, dirtyWrites, userEdited
+     >>
+
+SwitchRichToRaw ==
+  /\ mode = "wysiwyg"
+  /\ mode' = "raw"
+  /\ modeLatched' = TRUE
+  /\ mentionOpen' = FALSE
+  /\ UNCHANGED <<
+       docKey, docKind, lossyConfirmed, propVal, pmVal, pendingEchoes,
+       historyDocKey, historyNeedsReset, cursorContext,
+       dirtyWrites, userEdited
+     >>
+
+SwitchDocument(nextKey, nextKind, nextVal) ==
+  /\ nextKey \in DocKeys
+  /\ nextKey # docKey
+  /\ nextKind \in DocKinds
+  /\ nextVal \in {0, 1}
+  /\ docKey' = nextKey
+  /\ docKind' = nextKind
+  /\ mode' = IF nextKind = "clean" THEN "wysiwyg" ELSE "raw"
+  /\ modeLatched' = FALSE
+  /\ lossyConfirmed' = FALSE
+  /\ propVal' = nextVal
+  /\ pmVal' = IF nextKind = "clean" THEN nextVal ELSE -1
+  /\ pendingEchoes' = 0
+  /\ historyDocKey' = IF nextKind = "clean" THEN nextKey ELSE historyDocKey
+  /\ historyNeedsReset' = (nextKind = "lossy")
+  /\ mentionOpen' = FALSE
+  /\ UNCHANGED << cursorContext, dirtyWrites, userEdited >>
 
 MoveCursor(nextCtx) ==
   /\ nextCtx \in CursorContexts
   /\ cursorContext' = nextCtx
   /\ mentionOpen' = IF nextCtx = "prose" THEN mentionOpen ELSE FALSE
   /\ UNCHANGED <<
-       docKind, editorMode, noticeShown, dirtyWrites, userEdited,
-       pendingEchoes, editorTextLen, syncedTextLen, unsafeLinksInDoc,
-       remoteImgRendered, readerPlainLen, readerDomTextLen
+       docKey, docKind, mode, modeLatched, lossyConfirmed, propVal, pmVal,
+       pendingEchoes, historyDocKey, historyNeedsReset,
+       dirtyWrites, userEdited
      >>
 
 TriggerMention ==
@@ -107,95 +204,52 @@ TriggerMention ==
   /\ ~mentionOpen
   /\ mentionOpen' = TRUE
   /\ UNCHANGED <<
-       docKind, editorMode, noticeShown, dirtyWrites, userEdited,
-       cursorContext, pendingEchoes, editorTextLen, syncedTextLen,
-       unsafeLinksInDoc, remoteImgRendered, readerPlainLen, readerDomTextLen
-     >>
-
-InsertMention ==
-  /\ mentionOpen
-  /\ cursorContext = "prose"
-  /\ editorTextLen < 3
-  /\ pendingEchoes < 2
-  /\ dirtyWrites < 3
-  /\ mentionOpen' = FALSE
-  /\ editorTextLen' = editorTextLen + 1
-  /\ pendingEchoes' = pendingEchoes + 1
-  /\ dirtyWrites' = dirtyWrites + 1
-  /\ userEdited' = TRUE
-  /\ unsafeLinksInDoc' = FALSE
-  /\ UNCHANGED <<
-       docKind, editorMode, noticeShown, cursorContext, syncedTextLen,
-       remoteImgRendered, readerPlainLen, readerDomTextLen
-     >>
-
-SanitizeUnsafeContent ==
-  /\ unsafeLinksInDoc' = FALSE
-  /\ remoteImgRendered' = FALSE
-  /\ UNCHANGED <<
-       docKind, editorMode, noticeShown, dirtyWrites, userEdited,
-       cursorContext, mentionOpen, pendingEchoes, editorTextLen,
-       syncedTextLen, readerPlainLen, readerDomTextLen
-     >>
-
-ToggleMode ==
-  /\ editorMode' = IF editorMode = "raw" THEN "wysiwyg" ELSE "raw"
-  /\ noticeShown' = (editorMode' = "raw" /\ docKind # "clean")
-  /\ mentionOpen' = FALSE
-  /\ UNCHANGED <<
-       docKind, dirtyWrites, userEdited, cursorContext, pendingEchoes,
-       editorTextLen, syncedTextLen, unsafeLinksInDoc, remoteImgRendered,
-       readerPlainLen, readerDomTextLen
-     >>
-
-RenderReaderSpans ==
-  /\ readerDomTextLen' = readerPlainLen
-  /\ UNCHANGED <<
-       docKind, editorMode, noticeShown, dirtyWrites, userEdited,
-       cursorContext, mentionOpen, pendingEchoes, editorTextLen,
-       syncedTextLen, unsafeLinksInDoc, remoteImgRendered, readerPlainLen
+       docKey, docKind, mode, modeLatched, lossyConfirmed, propVal, pmVal,
+       pendingEchoes, historyDocKey, historyNeedsReset, cursorContext,
+       dirtyWrites, userEdited
      >>
 
 Next ==
-  \/ TypeChar
+  \/ WysiwygEdit
   \/ DeliverEcho
-  \/ \E len \in 0..2 : ExternalSync(len)
+  \/ \E v \in Values : ExternalSync(v)
+  \/ AsyncLoadLossy
+  \/ \E k \in DocKinds, v \in Values : RawEdit(k, v)
+  \/ SwitchRawToRichClean
+  \/ ConfirmSwitchRawToRichLossy
+  \/ SwitchRichToRaw
+  \/ \E dk \in DocKeys, k \in DocKinds, v \in {0, 1} : SwitchDocument(dk, k, v)
   \/ \E ctx \in CursorContexts : MoveCursor(ctx)
   \/ TriggerMention
-  \/ InsertMention
-  \/ SanitizeUnsafeContent
-  \/ ToggleMode
-  \/ RenderReaderSpans
 
 Spec == Init /\ [][Next]_vars
 
 TypeOK ==
+  /\ docKey \in DocKeys
   /\ docKind \in DocKinds
-  /\ editorMode \in EditorModes
-  /\ noticeShown \in BOOLEAN
-  /\ dirtyWrites \in 0..3
-  /\ userEdited \in BOOLEAN
+  /\ mode \in EditorModes
+  /\ modeLatched \in BOOLEAN
+  /\ lossyConfirmed \in BOOLEAN
+  /\ propVal \in Values
+  /\ pmVal \in PmValues
+  /\ pendingEchoes \in 0..2
+  /\ historyDocKey \in DocKeys
+  /\ historyNeedsReset \in BOOLEAN
   /\ cursorContext \in CursorContexts
   /\ mentionOpen \in BOOLEAN
-  /\ pendingEchoes \in 0..2
-  /\ editorTextLen \in 0..3
-  /\ syncedTextLen \in 0..3
-  /\ unsafeLinksInDoc \in BOOLEAN
-  /\ remoteImgRendered \in BOOLEAN
-  /\ readerPlainLen \in 1..2
-  /\ readerDomTextLen \in 1..2
+  /\ dirtyWrites \in 0..2
+  /\ userEdited \in BOOLEAN
 
-SafeUrlsAndNoRemoteImages ==
-  /\ ~unsafeLinksInDoc
-  /\ ~remoteImgRendered
+RichEditorHydratedAndNoSilentLoss ==
+  /\ (mode = "wysiwyg" => pmVal # -1)
+  /\ ((mode = "wysiwyg" /\ pendingEchoes = 0) => pmVal = propVal)
+  /\ ((mode = "wysiwyg" /\ docKind = "lossy") => lossyConfirmed)
 
-NoOpMountLossyRawAndCodeSafeMention ==
+NoCrossDocumentUndo ==
+  mode = "wysiwyg" => (historyDocKey = docKey /\ ~historyNeedsReset)
+
+NoOpMountAndCodeSafeMention ==
   /\ (~userEdited => dirtyWrites = 0)
-  /\ ((docKind # "clean" /\ editorMode = "raw") => noticeShown)
   /\ (mentionOpen => cursorContext = "prose")
-  /\ (pendingEchoes > 0 => editorTextLen >= syncedTextLen)
-
-ReaderOffsetParity ==
-  readerDomTextLen = readerPlainLen
 
 =============================================================================

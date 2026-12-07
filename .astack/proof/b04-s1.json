@@ -189,16 +189,16 @@
     ],
     "invariants": [
       {
-        "name": "MarkdownContent and MarkdownEditor enforce custom urlTransform across display, input, and paste with zero dangerouslySetInnerHTML and block remote images by default",
-        "modelRef": "SafeUrlsAndNoRemoteImages"
+        "name": "MarkdownEditor always hydrates ProseMirror on entry to rich mode, settles to the controlled prop value, and never enters rich mode on lossy Markdown without explicit confirmation",
+        "modelRef": "RichEditorHydratedAndNoSilentLoss"
       },
       {
-        "name": "MarkdownEditor avoids no-op writes, opens lossy Markdown in raw mode with a status notice, disables @ in code, and protects rapid typing from stale React echoes",
-        "modelRef": "NoOpMountLossyRawAndCodeSafeMention"
+        "name": "MarkdownEditor resets ProseMirror undo history across documentKey switches even when switching through raw mode",
+        "modelRef": "NoCrossDocumentUndo"
       },
       {
-        "name": "ReaderSurface inline style spans compose with Find and Highlight marks while keeping plainText UTF-16 DOM offsets byte-identical",
-        "modelRef": "ReaderOffsetParity"
+        "name": "MarkdownEditor avoids no-op writes on mount or external sync and suppresses @ mentions outside prose",
+        "modelRef": "NoOpMountAndCodeSafeMention"
       }
     ],
     "adrs": [
@@ -276,13 +276,13 @@
     "typedWitness": "packages/ui/src/index.ts"
   },
   "abstraction": {
-    "hides": "Custom allowlist URL sanitization across react-markdown and Tiptap MarkdownManager/ProseMirror transactions, D3 remote-image blocking, lossy-syntax raw fallback with CRLF preservation, echo-queue rapid typing reconciliation, paragraph-start-aware TriggerMenu ProseMirror offset mapping, and lockstep inline style span projection inside reader-text.ts.",
+    "hides": "Custom allowlist URL sanitization with destination encoding across react-markdown and Tiptap, D3 remote-image blocking without nested anchors, lossy-syntax raw fallback with confirmation dialog, mode latching across raw edits, ProseMirror history reset on documentKey switch, filterTransaction maxLength enforcement, settled echo-queue cleanup, code- and link-safe TriggerMenu adapters, and single-pass linear inline style span projection inside reader-text.ts.",
     "callersKnow": [
-      "MarkdownContent renders GFM Markdown with zero dangerouslySetInnerHTML, resolves almetia:// URIs into portal HoverCard links, blocks unsafe or protocol-relative URLs, and blocks remote images by default.",
-      "MarkdownEditor opens in Geist WYSIWYG mode by default for clean Markdown, falls back to raw mode with a status notice for lossy syntax, suppresses @ mentions inside code or link contexts, preserves rapid controlled typing, and handles Mod-Enter submit shortcuts.",
-      "projectMarkdownToReaderText emits non-overlapping global UTF-16 inlineSpans without changing plainText or block offsets, and ReaderSurface renders semantic inline styles inside Highlight and Find marks with exact DOM offset parity."
+      "MarkdownContent renders GFM Markdown with zero dangerouslySetInnerHTML, renders default and resolver-enriched HoverCards for canonical almetia:// links, blocks unsafe or protocol-relative URLs, and blocks remote images by default without nested anchors.",
+      "MarkdownEditor opens in Geist WYSIWYG mode by default for clean Markdown (H1-H6), falls back to raw mode with confirmation before switching lossy documents to rich mode, hydrates ProseMirror on raw-to-rich entry, isolates undo history per documentKey, enforces maxLength at the ProseMirror transaction boundary, suppresses @ mentions in code or links, and guards Mod-Enter against IME composition, repeat, and disabled states.",
+      "projectMarkdownToReaderText emits non-overlapping global UTF-16 inlineSpans in linear time without changing plainText or block offsets, and ReaderSurface renders semantic inline styles inside Highlight and Find marks with exact DOM offset parity."
     ],
-    "deletionTest": "Removing transformMarkdownUrl, createRemoveUnsafeLinksTransaction, the pendingEmittedValuesRef echo queue, the TriggerMenu block-start offset mapping, or lockstep inlineSpans projection reintroduces unsafe javascript:/protocol-relative links, hotlinked AI images, dropped characters during rapid typing, broken paragraph-start @ mentions, or drifted Web Reader Highlight anchors.",
+    "deletionTest": "Removing raw-to-rich ProseMirror hydration, lossy switch confirmation, EditorState history reset on documentKey change, filterTransaction maxLength enforcement, transformMarkdownUrl destination encoding, or linear literal restoration reintroduces blank rich editors, silent lossy conversion, cross-document undo corruption, over-limit divergence, broken links, or quadratic Reader stalls.",
     "alternatives": [
       {
         "name": "Use react-markdown defaultUrlTransform or rehype-raw with dangerouslySetInnerHTML",
@@ -296,35 +296,35 @@
     "relation": [
       {
         "concrete": {
-          "path": "packages/ui/src/components/markdown-content.tsx",
-          "symbol": "transformMarkdownUrl"
+          "path": "packages/ui/src/components/markdown-editor.tsx",
+          "symbol": "MarkdownEditor"
         },
-        "modelAction": "SanitizeUnsafeContent"
+        "modelAction": "SwitchRawToRichClean"
       },
       {
         "concrete": {
           "path": "packages/ui/src/components/markdown-editor.tsx",
           "symbol": "MarkdownEditor"
         },
-        "modelAction": "DeliverEcho"
+        "modelAction": "ConfirmSwitchRawToRichLossy"
+      },
+      {
+        "concrete": {
+          "path": "packages/ui/src/components/markdown-editor.tsx",
+          "symbol": "MarkdownEditor"
+        },
+        "modelAction": "SwitchDocument"
       },
       {
         "concrete": {
           "path": "packages/ui/src/lib/markdown-editor-helpers.ts",
           "symbol": "createTiptapTriggerAdapter"
         },
-        "modelAction": "InsertMention"
-      },
-      {
-        "concrete": {
-          "path": "packages/schemas/src/reader-text.ts",
-          "symbol": "projectMarkdownToReaderText"
-        },
-        "modelAction": "RenderReaderSpans"
+        "modelAction": "TriggerMention"
       }
     ],
     "omitted": [
-      "Full ProseMirror DOM reconciliation, React concurrent scheduling, and Tailwind CSS Geist typography are verified by mounted jsdom bun tests, react-doctor, oxlint, and live headless Chromium runs rather than the discrete TLA+ model."
+      "Full ProseMirror DOM reconciliation, URL allowlist sanitization, ReaderSurface UTF-16 offset parity, and Geist typography are verified by mounted jsdom bun tests, react-doctor, oxlint, and live headless Chromium runs rather than the discrete TLA+ editor state model."
     ]
   },
   "model": {
@@ -332,30 +332,30 @@
     "config": "formal/B04Markdown.cfg",
     "dependencies": [],
     "bounds": [
-      "Finite B04 Markdown editor, mention adapter, URL sanitization, and ReaderSurface offset-parity state model over clean/lossy document classes, 2-deep React echo queues, and prose/code/link cursor contexts."
+      "Finite B04 MarkdownEditor state model over 2 document keys, clean/lossy syntax transitions, raw/wysiwyg mode latching, explicit lossy confirmation, 2-deep in-flight echo queues, deferred history reset, and prose/code/link cursor contexts."
     ],
     "fairness": [],
     "invariants": [
       "TypeOK",
-      "SafeUrlsAndNoRemoteImages",
-      "NoOpMountLossyRawAndCodeSafeMention",
-      "ReaderOffsetParity"
+      "RichEditorHydratedAndNoSilentLoss",
+      "NoCrossDocumentUndo",
+      "NoOpMountAndCodeSafeMention"
     ],
     "properties": []
   },
   "negative": {
     "file": "formal/B04Markdown.tla",
-    "action": "DeliverEcho",
-    "original": "  /\\ editorTextLen' = editorTextLen",
-    "replacement": "  /\\ editorTextLen' = syncedTextLen",
-    "defect": "Omitting the echo-queue guard in DeliverEcho causes a stale React prop echo during rapid typing to overwrite newer ProseMirror text and drop characters.",
+    "action": "SwitchRawToRichClean",
+    "original": "  /\\ pmVal' = propVal",
+    "replacement": "  /\\ pmVal' = pmVal",
+    "defect": "Skipping ProseMirror hydration on SwitchRawToRichClean leaves pmVal stale (-1) after raw edits removed lossy syntax, reproducing a blank rich editor that wipes the draft on the next keystroke.",
     "expect": {
       "kind": "invariant",
-      "name": "NoOpMountLossyRawAndCodeSafeMention"
+      "name": "RichEditorHydratedAndNoSilentLoss"
     }
   },
   "limits": [
-    "Finite TLA+ model checks URL and remote-image sanitization, no-op mount and lossy-raw notice invariants, rapid-typing echo-queue preservation, code-safe @ mentions, and Reader DOM text-length parity.",
-    "GFM tables, XSS DOM checks, B15 corpus round-trips, Mod-Enter save, single-step undo, portal surface wiring, zero raw HTML controls, and real browser layout are proved by committed bun test suites, react-doctor, oxlint, typecheck, and live Chromium verification."
+    "Finite TLA+ model checks ProseMirror hydration across raw-to-rich switches, explicit lossy-switch confirmation, cross-document undo history isolation, no-op mount writes, and code-safe @ mentions.",
+    "URL allowlist sanitization, remote-image blocking, GFM tables, XSS DOM checks, B15 corpus round-trips, maxLength boundary enforcement, Mod-Enter shortcut guards, Reader UTF-16 offset parity, zero raw HTML controls, and real browser layout are proved by committed bun test suites, react-doctor, oxlint, typecheck, and live Chromium verification."
   ]
 }

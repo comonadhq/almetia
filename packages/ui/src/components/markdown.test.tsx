@@ -48,6 +48,16 @@ describe("MarkdownContent and URL safety [criterion:B04-CONTENT-1] [control:b04-
       "mailto:reader@almetia.com",
     );
     expect(transformMarkdownUrl("#section-one")).toBe("#section-one");
+    for (const validUrl of [
+      `almetia://highlight/${HIGHLIGHT_ID}?rel=supports`,
+      "https://almetia.com/docs?q=1",
+      "https://example.invalid/a b",
+      "mailto:reader@almetia.com",
+      "#section-one",
+    ]) {
+      const normalized = transformMarkdownUrl(validUrl);
+      expect(transformMarkdownUrl(normalized)).toBe(normalized);
+    }
 
     const blocked = [
       "//evil.example/phish",
@@ -333,6 +343,7 @@ describe("MarkdownEditor Tiptap v3 WYSIWYG, B15 corpus, and TriggerMenu [criteri
     expect(roundTripped).toContain(
       `[Doc](almetia://document/${DOCUMENT_ID}?rel=contradicts)`,
     );
+    expect(roundTripWysiwyg(roundTripped)).toBe(roundTripped);
 
     const unsafeRoundTripped = roundTripWysiwyg(
       `[Bad](javascript:alert(1)) [Proto](//evil.example) [Good](almetia://note/${NOTE_ID})`,
