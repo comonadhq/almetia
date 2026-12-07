@@ -12,7 +12,7 @@ import {
   withSpaceTransaction,
 } from "@almetia/db";
 import { formatMediaRef, projectMarkdownToReaderText } from "@almetia/schemas";
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import { BlockedTarget, FetchFailed } from "./extract";
 import {
   claimSnapshotMediaRehost,
@@ -2031,5 +2031,112 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
       .from(documentMediaLinks)
       .where(eq(documentMediaLinks.documentId, docId));
     expect(links.map((l) => l.mediaId)).toContain(newestCidId);
+  });
+
+  test("locks matched Documents before Snapshots during staged-media import retry so concurrent rehost cannot deadlock", async () => {
+    const pngCid = makeRealPng(12, 12, 0x95);
+    const storage = createInMemoryStorage();
+    const seed = await seedSpaceDocSnap({
+      markdown: "Seed",
+      sanitizedHtml: null,
+    });
+
+    const stage = await stageEmbeddedMediaForBatch(spaceDb, {
+      spaceId: seed.spaceId,
+      assets: [{ placeholderUri: "almetia-cid:lock@example", bytes: pngCid }],
+      storage: storage.client,
+    });
+    expect(stage.kind).toBe("ok");
+    if (stage.kind !== "ok") return;
+
+    const batch = {
+      sourceKind: "newsletter" as const,
+      sourceName: "Lock Order Mail",
+      documents: [
+        {
+          kind: "newsletter" as const,
+          title: "Lock Order Doc",
+          author: null,
+          canonicalUrl: null,
+          asin: null,
+          externalId: "lock-order-1",
+          readingStatus: "inbox" as const,
+          brainStatus: "none" as const,
+          contentFormat: "text" as const,
+          htmlContent: "Body ![CID](almetia-cid:lock@example)",
+          embeddedMedia: [
+            { placeholderUri: "almetia-cid:lock@example", bytes: pngCid },
+          ],
+          tags: [],
+          highlights: [],
+        },
+      ],
+    };
+
+    const created: PersistedSnapshotMediaTarget[] = [];
+    await withSpaceTransaction(
+      spaceDb,
+      { userId: seed.userId, role: "authenticated" },
+      (tx) =>
+        persistImportBatch(tx, seed.spaceId, batch, {
+          stagedEmbeddedMedia: stage.staged,
+          onSnapshotCreated: (target) => created.push(target),
+        }),
+    );
+    const target = created[0];
+    if (target === undefined) throw new Error("Expected persisted target");
+
+    let releaseRehostTx!: () => void;
+    const rehostHeldDoc = new Promise<void>((resolve) => {
+      releaseRehostTx = resolve;
+    });
+
+    const rehostPromise = spaceDb.db.transaction(async (tx) => {
+      await tx.execute(sql`
+        select id from public.documents
+        where space_id = ${seed.spaceId}::uuid
+          and id = ${target.documentId}::uuid
+          and deleted_at is null
+        for update
+      `);
+      const pidRow = await tx.execute<{ readonly pid: number }>(
+        sql`select pg_backend_pid()::int as pid`,
+      );
+      const rehostPid = pidRow[0]?.pid ?? 0;
+      releaseRehostTx();
+
+      for (let i = 0; i < 60; i += 1) {
+        const waiters = await spaceDb.client<{ readonly pid: number }[]>`
+          select pid::int as pid
+          from pg_stat_activity
+          where pid <> ${rehostPid}
+            and ${rehostPid} = any(pg_blocking_pids(pid))
+        `;
+        if (waiters.length > 0) break;
+        await new Promise((r) => setTimeout(r, 10));
+      }
+
+      await tx.execute(sql`
+        select id from public.document_snapshots
+        where space_id = ${seed.spaceId}::uuid
+          and document_id = ${target.documentId}::uuid
+          and id = ${target.snapshotId}::uuid
+          and deleted_at is null
+        for update
+      `);
+    });
+
+    await rehostHeldDoc;
+    const retryPromise = withSpaceTransaction(
+      spaceDb,
+      { userId: seed.userId, role: "authenticated" },
+      (tx) =>
+        persistImportBatch(tx, seed.spaceId, batch, {
+          stagedEmbeddedMedia: stage.staged,
+        }),
+    );
+
+    const [, retrySummary] = await Promise.all([rehostPromise, retryPromise]);
+    expect(retrySummary.documentsMatched).toBe(1);
   });
 });

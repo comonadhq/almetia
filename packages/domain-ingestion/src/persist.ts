@@ -742,6 +742,49 @@ export async function persistImportBatch(
     readonly contentHash: string;
   }[] = [];
 
+  const lockedMatchedDocIds = new Set<string>();
+  if (options?.stagedEmbeddedMedia !== undefined) {
+    const preMatchedIds = new Set<string>();
+    for (const doc of normalizedBatch.documents) {
+      if (doc.embeddedMedia === undefined || doc.embeddedMedia.length === 0) {
+        continue;
+      }
+      const normalizedUrl =
+        doc.canonicalUrl !== null
+          ? (tryCanonicalizeUrl(doc.canonicalUrl) ?? doc.canonicalUrl)
+          : null;
+      const preMatched = await findExistingImportDocument(
+        tx,
+        spaceId,
+        sourceId,
+        doc,
+        normalizedUrl,
+      );
+      if (preMatched !== undefined && preMatched.deletedAt === null) {
+        preMatchedIds.add(preMatched.id);
+      }
+    }
+    const sortedMatchedDocIds = Array.from(preMatchedIds).sort((a, b) =>
+      a.localeCompare(b),
+    );
+    for (const matchedId of sortedMatchedDocIds) {
+      const lockedRows = await tx
+        .select({ id: documents.id })
+        .from(documents)
+        .where(
+          and(
+            eq(documents.spaceId, spaceId),
+            eq(documents.id, matchedId),
+            isNull(documents.deletedAt),
+          ),
+        )
+        .for("update");
+      if (lockedRows[0] !== undefined) {
+        lockedMatchedDocIds.add(matchedId);
+      }
+    }
+  }
+
   for (const doc of normalizedBatch.documents) {
     const normalizedUrl =
       doc.canonicalUrl !== null
@@ -791,6 +834,26 @@ export async function persistImportBatch(
             }
           }
           if (candidateHashByMediaId.size > 0) {
+            if (!lockedMatchedDocIds.has(matched.id)) {
+              const lockedDoc = await tx
+                .select({ id: documents.id })
+                .from(documents)
+                .where(
+                  and(
+                    eq(documents.spaceId, spaceId),
+                    eq(documents.id, matched.id),
+                    isNull(documents.deletedAt),
+                  ),
+                )
+                .for("update");
+              if (lockedDoc[0] === undefined) {
+                isDeletedDocument = true;
+              } else {
+                lockedMatchedDocIds.add(matched.id);
+              }
+            }
+          }
+          if (!isDeletedDocument && candidateHashByMediaId.size > 0) {
             const latestSnaps = await tx
               .select({
                 id: documentSnapshots.id,
