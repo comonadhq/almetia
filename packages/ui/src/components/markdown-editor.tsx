@@ -357,15 +357,23 @@ function MarkdownEditorToolbar({
     }) ?? EMPTY_ACTIVE_STATE;
 
   const formattingDisabled = disabled || mode === "raw" || editor === null;
+  const buttonClass = toolbarVariant === "compact" ? "h-7 px-1.5" : "h-7 px-2";
 
   return (
-    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-gray-alpha-100/60 px-2 py-1.5">
+    <div
+      className={cn(
+        "flex flex-wrap items-center justify-between border-b border-border bg-gray-alpha-100/60",
+        toolbarVariant === "compact"
+          ? "gap-1 px-1.5 py-1"
+          : "gap-2 px-2 py-1.5",
+      )}
+    >
       <Toolbar aria-label="Markdown formatting" className="bg-transparent p-0">
         <Toggle
           aria-label="Bold"
           pressed={active.bold}
           disabled={formattingDisabled}
-          className="h-7 px-2"
+          className={buttonClass}
           onPressedChange={() => editor?.chain().focus().toggleBold().run()}
         >
           <ToggleIcon>
@@ -376,7 +384,7 @@ function MarkdownEditorToolbar({
           aria-label="Italic"
           pressed={active.italic}
           disabled={formattingDisabled}
-          className="h-7 px-2"
+          className={buttonClass}
           onPressedChange={() => editor?.chain().focus().toggleItalic().run()}
         >
           <ToggleIcon>
@@ -388,7 +396,7 @@ function MarkdownEditorToolbar({
             aria-label="Strikethrough"
             pressed={active.strike}
             disabled={formattingDisabled}
-            className="h-7 px-2"
+            className={buttonClass}
             onPressedChange={() => editor?.chain().focus().toggleStrike().run()}
           >
             <ToggleIcon>
@@ -400,7 +408,7 @@ function MarkdownEditorToolbar({
           aria-label="Inline code"
           pressed={active.code}
           disabled={formattingDisabled}
-          className="h-7 px-2"
+          className={buttonClass}
           onPressedChange={() => editor?.chain().focus().toggleCode().run()}
         >
           <ToggleIcon>
@@ -416,7 +424,7 @@ function MarkdownEditorToolbar({
               aria-label="Heading 2"
               pressed={active.heading2}
               disabled={formattingDisabled}
-              className="h-7 px-2"
+              className={buttonClass}
               onPressedChange={() =>
                 editor?.chain().focus().toggleHeading({ level: 2 }).run()
               }
@@ -429,7 +437,7 @@ function MarkdownEditorToolbar({
               aria-label="Heading 3"
               pressed={active.heading3}
               disabled={formattingDisabled}
-              className="h-7 px-2"
+              className={buttonClass}
               onPressedChange={() =>
                 editor?.chain().focus().toggleHeading({ level: 3 }).run()
               }
@@ -445,7 +453,7 @@ function MarkdownEditorToolbar({
           aria-label="Bullet list"
           pressed={active.bulletList}
           disabled={formattingDisabled}
-          className="h-7 px-2"
+          className={buttonClass}
           onPressedChange={() =>
             editor?.chain().focus().toggleBulletList().run()
           }
@@ -461,7 +469,7 @@ function MarkdownEditorToolbar({
               aria-label="Ordered list"
               pressed={active.orderedList}
               disabled={formattingDisabled}
-              className="h-7 px-2"
+              className={buttonClass}
               onPressedChange={() =>
                 editor?.chain().focus().toggleOrderedList().run()
               }
@@ -474,7 +482,7 @@ function MarkdownEditorToolbar({
               aria-label="Blockquote"
               pressed={active.blockquote}
               disabled={formattingDisabled}
-              className="h-7 px-2"
+              className={buttonClass}
               onPressedChange={() =>
                 editor?.chain().focus().toggleBlockquote().run()
               }
@@ -487,7 +495,7 @@ function MarkdownEditorToolbar({
               aria-label="Code block"
               pressed={active.codeBlock}
               disabled={formattingDisabled}
-              className="h-7 px-2"
+              className={buttonClass}
               onPressedChange={() =>
                 editor?.chain().focus().toggleCodeBlock().run()
               }
@@ -499,7 +507,7 @@ function MarkdownEditorToolbar({
             <ToolbarButton
               aria-label="Insert table"
               disabled={formattingDisabled}
-              className="h-7 px-2"
+              className={buttonClass}
               onClick={() =>
                 editor
                   ?.chain()
@@ -525,7 +533,7 @@ function MarkdownEditorToolbar({
           <ToolbarButton
             aria-label="Insert @ citation"
             disabled={disabled}
-            className="h-7 px-2"
+            className={buttonClass}
             onMouseDown={(event) => event.preventDefault()}
             onClick={onOpenMentions}
           >
@@ -534,13 +542,13 @@ function MarkdownEditorToolbar({
         ) : null}
       </Toolbar>
 
-      <div className="flex items-center gap-1.5">
+      <div className="ml-auto flex shrink-0 items-center gap-1.5">
         {toolbarExtra}
         <Button
           type="button"
           size="sm"
           variant="ghost"
-          className="h-7 px-2 text-xs text-muted-foreground hover:text-foreground"
+          className="h-7 px-1.5 text-xs text-muted-foreground hover:text-foreground"
           disabled={disabled}
           aria-label={mode === "raw" ? "Rich editor" : "Raw Markdown"}
           onClick={onModeToggle}
@@ -620,11 +628,13 @@ function MarkdownMentionPopover({
         <TriggerMenuStatus />
       </div>
       <TriggerMenuContent>
-        <TriggerMenuEmpty>
+        <TriggerMenuEmpty className="hidden data-empty:block data-loading:block">
           {(state) =>
             state.loading
               ? "Loading targets…"
-              : (mentions.emptyMessage ?? "No matching targets.")
+              : state.empty
+                ? (mentions.emptyMessage ?? "No matching targets.")
+                : null
           }
         </TriggerMenuEmpty>
         <TriggerMenuList>

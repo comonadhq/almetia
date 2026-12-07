@@ -543,6 +543,7 @@ describe("MarkdownEditor Tiptap v3 WYSIWYG, B15 corpus, and TriggerMenu [criteri
     const option = await screen.findByRole("option", {
       name: /Spaced Repetition Notes/i,
     });
+    expect(screen.queryByText("No matching targets.")).toBeNull();
     await user.click(option);
     await user.type(box, "Spacing multiplies retrieval strength.", {
       skipClick: true,

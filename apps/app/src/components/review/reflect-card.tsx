@@ -635,7 +635,12 @@ export function ReflectCard({
         value: `${target.toType}:${target.toId}`,
         label: target.label,
         subtitle: target.subtitle.length > 0 ? target.subtitle : undefined,
-        badge: target.toType,
+        badge:
+          target.toType === "document"
+            ? "Document"
+            : target.toType === "highlight"
+              ? "Highlight"
+              : "Note",
         keywords: [target.toType, target.subtitle],
       })),
     [linkTargets],
