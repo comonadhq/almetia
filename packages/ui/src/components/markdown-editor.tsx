@@ -48,6 +48,7 @@ import {
   formatLossySwitchWarning,
   isEditorSelectionInCodeOrLink,
   isRawCursorInCodeOrLink,
+  isSubmitShortcutEvent,
   type LossyMarkdownReason,
   sanitizeMarkdownJsonLinks,
   serializeMarkdownLink,
@@ -1215,10 +1216,18 @@ export function MarkdownEditor({
   };
 
   const handleRawKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (disabled || readOnly || onSubmitShortcut === undefined) {
+      return;
+    }
     if (
-      (event.metaKey || event.ctrlKey) &&
-      event.key === "Enter" &&
-      onSubmitShortcut !== undefined
+      isSubmitShortcutEvent({
+        key: event.key,
+        metaKey: event.metaKey,
+        ctrlKey: event.ctrlKey,
+        altKey: event.altKey,
+        repeat: event.repeat,
+        isComposing: event.nativeEvent.isComposing,
+      })
     ) {
       event.preventDefault();
       onSubmitShortcut();

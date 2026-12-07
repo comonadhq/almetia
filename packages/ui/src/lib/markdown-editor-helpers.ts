@@ -801,26 +801,48 @@ export function createSafeLinkGuardExtension() {
   });
 }
 
+const SUBMIT_SHORTCUT_KEY = new PluginKey("almetiaSubmitShortcut");
+
+export function isSubmitShortcutEvent(event: {
+  readonly key: string;
+  readonly metaKey: boolean;
+  readonly ctrlKey: boolean;
+  readonly altKey: boolean;
+  readonly repeat: boolean;
+  readonly isComposing: boolean;
+}): boolean {
+  if (event.repeat || event.isComposing || event.altKey) {
+    return false;
+  }
+  return event.key === "Enter" && (event.metaKey || event.ctrlKey);
+}
+
 export function createSubmitShortcutExtension(onSubmitRef: {
   readonly current: (() => void) | undefined;
 }) {
-  const handleSubmit = (): boolean => {
-    const handler = onSubmitRef.current;
-    if (handler === undefined) {
-      return false;
-    }
-    handler();
-    return true;
-  };
   return Extension.create({
     name: "almetiaSubmitShortcut",
     priority: 1000,
-    addKeyboardShortcuts() {
-      return {
-        "Mod-Enter": handleSubmit,
-        "Meta-Enter": handleSubmit,
-        "Control-Enter": handleSubmit,
-      };
+    addProseMirrorPlugins() {
+      return [
+        new Plugin({
+          key: SUBMIT_SHORTCUT_KEY,
+          props: {
+            handleKeyDown(view, event) {
+              const handler = onSubmitRef.current;
+              if (handler === undefined || !view.editable || view.composing) {
+                return false;
+              }
+              if (!isSubmitShortcutEvent(event)) {
+                return false;
+              }
+              event.preventDefault();
+              handler();
+              return true;
+            },
+          },
+        }),
+      ];
     },
   });
 }

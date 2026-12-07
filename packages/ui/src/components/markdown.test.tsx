@@ -1044,4 +1044,93 @@ describe("MarkdownEditor Tiptap v3 WYSIWYG, B15 corpus, and TriggerMenu [criteri
       await screen.findByRole("option", { name: /Spaced Repetition Notes/i }),
     ).toBeTruthy();
   });
+
+  test("ignores Mod-Enter submit shortcut during IME composition, key repeat, or disabled state in raw and rich modes", async () => {
+    let submitted = 0;
+    const { container, rerender } = render(
+      <MarkdownEditor
+        aria-label="Shortcut guarded"
+        documentKey="shortcut-guard-raw"
+        defaultMode="raw"
+        value="Draft"
+        onChange={() => {}}
+        onSubmitShortcut={() => {
+          submitted += 1;
+        }}
+      />,
+    );
+
+    const rawBox = screen.getByRole("textbox", { name: "Shortcut guarded" });
+    fireEvent.keyDown(rawBox, {
+      key: "Enter",
+      code: "Enter",
+      metaKey: true,
+      repeat: true,
+    });
+    const composingEvent = new KeyboardEvent("keydown", {
+      key: "Enter",
+      code: "Enter",
+      metaKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    Object.defineProperty(composingEvent, "isComposing", { value: true });
+    rawBox.dispatchEvent(composingEvent);
+    expect(submitted).toBe(0);
+
+    fireEvent.keyDown(rawBox, {
+      key: "Enter",
+      code: "Enter",
+      metaKey: true,
+    });
+    expect(submitted).toBe(1);
+
+    rerender(
+      <MarkdownEditor
+        aria-label="Shortcut guarded"
+        documentKey="shortcut-guard-rich"
+        defaultMode="wysiwyg"
+        value="Draft"
+        onChange={() => {}}
+        onSubmitShortcut={() => {
+          submitted += 1;
+        }}
+      />,
+    );
+    await waitFor(() => {
+      expect(container.querySelector(".ProseMirror")).not.toBeNull();
+    });
+    const proseMirror = container.querySelector(".ProseMirror");
+    if (proseMirror !== null) {
+      fireEvent.keyDown(proseMirror, {
+        key: "Enter",
+        code: "Enter",
+        metaKey: true,
+        repeat: true,
+      });
+    }
+    expect(submitted).toBe(1);
+
+    rerender(
+      <MarkdownEditor
+        aria-label="Shortcut guarded"
+        documentKey="shortcut-guard-rich"
+        defaultMode="wysiwyg"
+        disabled={true}
+        value="Draft"
+        onChange={() => {}}
+        onSubmitShortcut={() => {
+          submitted += 1;
+        }}
+      />,
+    );
+    if (proseMirror !== null) {
+      fireEvent.keyDown(proseMirror, {
+        key: "Enter",
+        code: "Enter",
+        metaKey: true,
+      });
+    }
+    expect(submitted).toBe(1);
+  });
 });
