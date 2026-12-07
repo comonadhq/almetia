@@ -246,56 +246,180 @@ export function formatLossySwitchWarning(reason: LossyMarkdownReason): string {
   }
 }
 
-/** Returns true when a raw Markdown caret sits inside a fenced code block or an inline code span. */
-export function isRawCursorInCode(
-  markdown: string,
-  cursorOffset: number,
-): boolean {
-  const clamped = Math.max(0, Math.min(cursorOffset, markdown.length));
-  const prefix = markdown.slice(0, clamped);
-  const lines = prefix.split("\n");
-  let activeFence: CodeFence | null = null;
-
-  for (let i = 0; i < lines.length - 1; i += 1) {
-    const line = lines[i] ?? "";
-    if (activeFence === null) {
-      const opened = matchFenceStart(line);
-      if (opened !== null) {
-        activeFence = opened;
-      }
-    } else if (isFenceEnd(line, activeFence)) {
-      activeFence = null;
+function findInlineLinkEnd(text: string, openBracket: number): number {
+  let i = openBracket + 1;
+  let bracketDepth = 1;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === "\\" && i + 1 < text.length && text[i + 1] !== "\n") {
+      i += 2;
+      continue;
     }
-  }
-
-  if (activeFence !== null) {
-    return true;
-  }
-
-  const currentLine = lines.at(-1) ?? "";
-  let inInlineCode = false;
-  let openTickLen = 0;
-  let i = 0;
-  while (i < currentLine.length) {
-    if (currentLine[i] === "`" && (i === 0 || currentLine[i - 1] !== "\\")) {
+    if (ch === "\n" && text[i + 1] === "\n") {
+      return -1;
+    }
+    if (ch === "`") {
       let run = 0;
-      while (i + run < currentLine.length && currentLine[i + run] === "`") {
+      while (i + run < text.length && text[i + run] === "`") {
         run += 1;
       }
-      if (!inInlineCode) {
-        inInlineCode = true;
-        openTickLen = run;
-      } else if (run === openTickLen) {
-        inInlineCode = false;
-        openTickLen = 0;
+      const closeIdx = findMatchingBacktickRun(text, i + run, run);
+      if (closeIdx !== -1) {
+        i = closeIdx + run;
+        continue;
       }
       i += run;
       continue;
     }
+    if (ch === "[") {
+      bracketDepth += 1;
+    } else if (ch === "]") {
+      bracketDepth -= 1;
+      if (bracketDepth === 0) {
+        break;
+      }
+    }
+    i += 1;
+  }
+  if (bracketDepth !== 0 || text[i + 1] !== "(") {
+    return -1;
+  }
+  let j = i + 2;
+  let parenDepth = 1;
+  let inAngle = false;
+  while (j < text.length) {
+    const ch = text[j];
+    if (ch === "\\" && j + 1 < text.length && text[j + 1] !== "\n") {
+      j += 2;
+      continue;
+    }
+    if (ch === "\n" && text[j + 1] === "\n") {
+      return -1;
+    }
+    if (!inAngle && ch === "<" && j === i + 2) {
+      inAngle = true;
+      j += 1;
+      continue;
+    }
+    if (inAngle) {
+      if (ch === ">") {
+        inAngle = false;
+      } else if (ch === "\n") {
+        return -1;
+      }
+      j += 1;
+      continue;
+    }
+    if (ch === "(") {
+      parenDepth += 1;
+    } else if (ch === ")") {
+      parenDepth -= 1;
+      if (parenDepth === 0) {
+        return j;
+      }
+    }
+    j += 1;
+  }
+  return -1;
+}
+
+/** Returns true when a raw Markdown caret sits inside fenced/indented code, a code span, or a Markdown link. */
+export function isRawCursorInCodeOrLink(
+  markdown: string,
+  cursorOffset: number,
+): boolean {
+  const clamped = Math.max(0, Math.min(cursorOffset, markdown.length));
+  const lines = markdown.split("\n");
+  const maskedLines: string[] = [];
+  let activeFence: CodeFence | null = null;
+  let prevBlankOrStart = true;
+  let inIndentedCode = false;
+  let lineOffset = 0;
+
+  for (const line of lines) {
+    const lineEnd = lineOffset + line.length;
+    const cursorOnLine = clamped >= lineOffset && clamped <= lineEnd;
+    let isCodeLine = false;
+
+    if (activeFence !== null) {
+      isCodeLine = true;
+      if (isFenceEnd(line, activeFence)) {
+        activeFence = null;
+        prevBlankOrStart = false;
+      }
+    } else {
+      const opened = matchFenceStart(line);
+      if (opened !== null) {
+        isCodeLine = true;
+        activeFence = opened;
+        inIndentedCode = false;
+        prevBlankOrStart = false;
+      } else {
+        const isBlank = /^[ \t]*$/.test(line);
+        const isIndented = /^(?: {4}|\t)/.test(line);
+        if (isIndented && (prevBlankOrStart || inIndentedCode)) {
+          isCodeLine = true;
+          inIndentedCode = true;
+        } else {
+          if (!isBlank) {
+            inIndentedCode = false;
+          }
+          prevBlankOrStart = isBlank;
+        }
+      }
+    }
+
+    if (isCodeLine && cursorOnLine) {
+      return true;
+    }
+    maskedLines.push(isCodeLine ? " ".repeat(line.length) : line);
+    lineOffset = lineEnd + 1;
+  }
+
+  const masked = maskedLines.join("\n");
+  let i = 0;
+  while (i < masked.length && i <= clamped) {
+    const ch = masked[i];
+    if (ch === "\\" && i + 1 < masked.length && masked[i + 1] !== "\n") {
+      i += 2;
+      continue;
+    }
+    if (ch === "`") {
+      let run = 0;
+      while (i + run < masked.length && masked[i + run] === "`") {
+        run += 1;
+      }
+      const closeIdx = findMatchingBacktickRun(masked, i + run, run);
+      if (closeIdx !== -1) {
+        if (clamped > i && clamped < closeIdx + run) {
+          return true;
+        }
+        i = closeIdx + run;
+        continue;
+      }
+      if (
+        clamped >= i + run &&
+        !masked.slice(i + run, clamped).includes("\n\n")
+      ) {
+        return true;
+      }
+      i += run;
+      continue;
+    }
+    if (ch === "[") {
+      const linkEnd = findInlineLinkEnd(masked, i);
+      if (linkEnd !== -1) {
+        if (clamped > i && clamped <= linkEnd) {
+          return true;
+        }
+        i = linkEnd + 1;
+        continue;
+      }
+    }
     i += 1;
   }
 
-  return inInlineCode;
+  return false;
 }
 
 export function escapeMarkdownLinkLabel(label: string): string {
@@ -351,7 +475,7 @@ export function createCodeSafeTextFieldAdapter(
     },
     textBefore(length) {
       const start = field.selectionStart ?? 0;
-      if (isRawCursorInCode(field.value, start)) {
+      if (isRawCursorInCodeOrLink(field.value, start)) {
         return null;
       }
       return base.textBefore(length);

@@ -47,7 +47,7 @@ import {
   formatLossyMarkdownNotice,
   formatLossySwitchWarning,
   isEditorSelectionInCodeOrLink,
-  isRawCursorInCode,
+  isRawCursorInCodeOrLink,
   type LossyMarkdownReason,
   sanitizeMarkdownJsonLinks,
   serializeMarkdownLink,
@@ -1242,7 +1242,7 @@ export function MarkdownEditor({
         return;
       }
       field.focus();
-      if (isRawCursorInCode(field.value, field.selectionStart ?? 0)) {
+      if (isRawCursorInCodeOrLink(field.value, field.selectionStart ?? 0)) {
         return;
       }
     }

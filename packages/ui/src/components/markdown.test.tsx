@@ -966,4 +966,82 @@ describe("MarkdownEditor Tiptap v3 WYSIWYG, B15 corpus, and TriggerMenu [criteri
       );
     });
   });
+
+  test("suppresses raw @ citations inside indented code, multiline backtick spans, and Markdown link labels", async () => {
+    const user = userEvent.setup();
+    const mentions: MarkdownEditorMentionConfig = {
+      items: [
+        {
+          value: `note:${NOTE_ID}`,
+          label: "Spaced Repetition Notes",
+          badge: "Note",
+        },
+      ],
+      formatInsert: (item) => ({
+        label: item.label,
+        href: `almetia://note/${NOTE_ID}`,
+      }),
+    };
+
+    const cases = [
+      { text: "    const x = 1;", cursor: 14 },
+      { text: "Start `line one\nline two` end", cursor: 20 },
+      { text: "See [link label](https://example.com) tail", cursor: 10 },
+      { text: "See [link label](https://example.com) tail", cursor: 25 },
+    ];
+
+    for (const [idx, item] of cases.entries()) {
+      const { unmount } = render(
+        <MarkdownEditor
+          aria-label={`Raw cursor guard ${idx}`}
+          documentKey={`raw-guard-${idx}`}
+          defaultMode="raw"
+          value={item.text}
+          mentions={mentions}
+          onChange={() => {}}
+        />,
+      );
+      const box = screen.getByRole("textbox", {
+        name: `Raw cursor guard ${idx}`,
+      });
+      if (!(box instanceof HTMLTextAreaElement)) {
+        throw new Error("Expected raw textarea");
+      }
+      box.focus();
+      box.setSelectionRange(item.cursor, item.cursor);
+      await user.click(
+        screen.getByRole("button", { name: "Insert @ citation" }),
+      );
+      expect(
+        screen.queryByRole("option", { name: /Spaced Repetition Notes/i }),
+      ).toBeNull();
+      unmount();
+    }
+
+    render(
+      <MarkdownEditor
+        aria-label="Raw cursor allowed"
+        documentKey="raw-guard-allowed"
+        defaultMode="raw"
+        value="See [link label](https://example.com) tail "
+        mentions={mentions}
+        onChange={() => {}}
+      />,
+    );
+    const allowedBox = screen.getByRole("textbox", {
+      name: "Raw cursor allowed",
+    });
+    if (!(allowedBox instanceof HTMLTextAreaElement)) {
+      throw new Error("Expected allowed raw textarea");
+    }
+    allowedBox.focus();
+    allowedBox.setSelectionRange(
+      allowedBox.value.length,
+      allowedBox.value.length,
+    );
+    await user.click(screen.getByRole("button", { name: "Insert @ citation" }));
+    expect(
+      await screen.findByRole("option", { name: /Spaced Repetition Notes/i }),
+    ).toBeTruthy();
+  });
 });
