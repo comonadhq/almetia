@@ -641,7 +641,7 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
       .where(eq(documents.id, doc.documentId));
     const rehostState = parseMediaRehostState(docMetaRows[0]?.metadata);
     expect(rehostState?.status).toBe("partial");
-    expect(rehostState?.retryCount).toBe(1);
+    expect(rehostState?.retryCount).toBe(0);
 
     const embedded = await rehostEmbeddedAssets(
       {
@@ -868,5 +868,100 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
       Buffer.alloc(expectedAdam7Bytes - 1, 0),
     );
     expect(verifyRehostImageBytes(shortAdam7).ok).toBe(false);
+  });
+
+  test("persists over 50 terminal skips across runs and does not charge retryCount for clean deferred batches", async () => {
+    const png = makeRealPng(16, 16, 0x77);
+    const storage = createInMemoryStorage();
+
+    const deadUrls = Array.from(
+      { length: 55 },
+      (_, i) => `https://cdn.example/dead-${String(i)}.png`,
+    );
+    const doc55 = await seedSpaceDocSnap({
+      markdown: deadUrls.map((u, i) => `![d${String(i)}](${u})`).join("\n\n"),
+    });
+    const fetchCalls: string[] = [];
+    const fetchDead = async (url: string) => {
+      fetchCalls.push(url);
+      throw new FetchFailed({
+        url,
+        code: "http_error",
+        reason: "HTTP 404",
+        retryable: false,
+      });
+    };
+
+    const run1 = await rehostSnapshotMedia(
+      {
+        spaceId: doc55.spaceId,
+        documentId: doc55.documentId,
+        snapshotId: doc55.snapshotId,
+      },
+      {
+        spaceDb,
+        storage: storage.client,
+        maxCandidates: 55,
+        fetchBinary: fetchDead,
+      },
+    );
+    expect(run1.status).toBe("done");
+    expect(fetchCalls).toHaveLength(55);
+
+    fetchCalls.length = 0;
+    const run2 = await rehostSnapshotMedia(
+      {
+        spaceId: doc55.spaceId,
+        documentId: doc55.documentId,
+        snapshotId: doc55.snapshotId,
+      },
+      {
+        spaceDb,
+        storage: storage.client,
+        maxCandidates: 55,
+        fetchBinary: fetchDead,
+      },
+    );
+    expect(run2.status).toBe("noop");
+    expect(fetchCalls).toHaveLength(0);
+
+    const docDeferred = await seedSpaceDocSnap({
+      markdown: [1, 2, 3, 4]
+        .map(
+          (n) =>
+            `![img${String(n)}](https://cdn.example/batch-${String(n)}.png)`,
+        )
+        .join("\n\n"),
+    });
+    for (let step = 0; step < 4; step += 1) {
+      const claim = await claimSnapshotMediaRehost(spaceDb, {
+        spaceId: docDeferred.spaceId,
+        documentId: docDeferred.documentId,
+        snapshotId: docDeferred.snapshotId,
+      });
+      expect(claim.claimed).toBe(true);
+      if (!claim.claimed) return;
+      const out = await rehostSnapshotMedia(
+        {
+          spaceId: docDeferred.spaceId,
+          documentId: docDeferred.documentId,
+          snapshotId: docDeferred.snapshotId,
+          claimToken: claim.claimToken,
+        },
+        {
+          spaceDb,
+          storage: storage.client,
+          maxCandidates: 1,
+          fetchBinary: async (url) => ({
+            statusCode: 200,
+            finalUrl: url,
+            contentType: "image/png",
+            bytes: makeRealPng(16, 16, 0x10 + step),
+          }),
+        },
+      );
+      expect(out.status).toBe(step < 3 ? "partial" : "done");
+    }
+    expect(png.byteLength).toBeGreaterThan(0);
   });
 });

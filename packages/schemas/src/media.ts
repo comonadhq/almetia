@@ -159,6 +159,7 @@ export const MediaResolveResultSchema = z.strictObject({
 export type MediaResolveResult = z.infer<typeof MediaResolveResultSchema>;
 
 export const MAX_REHOST_FAILED_URLS_STORED = 50;
+export const MAX_REHOST_FAILED_URL_HASHES_STORED = 800;
 
 export const SnapshotMediaRehostStateSchema = z.object({
   snapshotId: z.uuid(),
@@ -174,6 +175,10 @@ export const SnapshotMediaRehostStateSchema = z.object({
   failedUrls: z
     .array(z.string())
     .max(MAX_REHOST_FAILED_URLS_STORED)
+    .default([]),
+  failedUrlHashes: z
+    .array(z.string().min(16).max(64))
+    .max(MAX_REHOST_FAILED_URL_HASHES_STORED)
     .default([]),
   retryCount: z.number().int().nonnegative().default(0),
 });

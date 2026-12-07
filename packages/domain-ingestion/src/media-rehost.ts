@@ -15,6 +15,7 @@ import {
   isStorageObjectNotFound,
   MAX_MEDIA_BYTES,
   MAX_MEDIA_PER_DOCUMENT,
+  MAX_REHOST_FAILED_URL_HASHES_STORED,
   MAX_REHOST_FAILED_URLS_STORED,
   MEDIA_BUCKET,
   type MediaMime,
@@ -163,6 +164,10 @@ export function createRehostStorageClient(
 
 function sha256HexBytes(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");
+}
+
+function hashFailedUrl(url: string): string {
+  return createHash("sha256").update(url, "utf8").digest("hex").slice(0, 32);
 }
 
 function sha256HexText(text: string): string {
@@ -634,6 +639,10 @@ export async function claimSnapshotMediaRehost(
       !force && existing !== null && existing.snapshotId === input.snapshotId
         ? existing.failedUrls
         : [];
+    const preservedFailedHashes =
+      !force && existing !== null && existing.snapshotId === input.snapshotId
+        ? existing.failedUrlHashes
+        : [];
     const nextRetryCount =
       force || existing === null || existing.snapshotId !== input.snapshotId
         ? 0
@@ -657,6 +666,10 @@ export async function claimSnapshotMediaRehost(
           ? existing.skippedCount
           : 0,
       failedUrls: preservedFailed.slice(0, MAX_REHOST_FAILED_URLS_STORED),
+      failedUrlHashes: preservedFailedHashes.slice(
+        0,
+        MAX_REHOST_FAILED_URL_HASHES_STORED,
+      ),
       retryCount: nextRetryCount,
     };
 
@@ -987,6 +1000,16 @@ export async function rehostSnapshotMedia(
         ? existingState.failedUrls
         : [],
     );
+    const priorFailedHashes = new Set<string>(
+      !force &&
+        existingState !== null &&
+        existingState.snapshotId === input.snapshotId
+        ? [
+            ...existingState.failedUrlHashes,
+            ...existingState.failedUrls.map(hashFailedUrl),
+          ]
+        : [],
+    );
 
     const nowDate = new Date(nowMs());
     const runningState: SnapshotMediaRehostState = {
@@ -1011,6 +1034,10 @@ export async function rehostSnapshotMedia(
       failedUrls: Array.from(priorFailedSet).slice(
         0,
         MAX_REHOST_FAILED_URLS_STORED,
+      ),
+      failedUrlHashes: Array.from(priorFailedHashes).slice(
+        0,
+        MAX_REHOST_FAILED_URL_HASHES_STORED,
       ),
       retryCount:
         existingState !== null && existingState.snapshotId === input.snapshotId
@@ -1043,6 +1070,7 @@ export async function rehostSnapshotMedia(
       expectedContentHash: snapRow.content_hash,
       existingLinkCount,
       priorFailedSet,
+      priorFailedHashes,
       activeClaimToken,
       priorRetryCount: runningState.retryCount,
     };
@@ -1058,16 +1086,20 @@ export async function rehostSnapshotMedia(
     loaded.docMetadata,
   );
 
+  const isPreviouslyFailed = (url: string): boolean =>
+    loaded.priorFailedSet.has(url) ||
+    loaded.priorFailedHashes.has(hashFailedUrl(url));
+
   const rawCandidates: {
     readonly url: string;
     readonly isYouTubeThumbnail: boolean;
   }[] = [];
   for (const url of allExternalUrls) {
-    if (!loaded.priorFailedSet.has(url)) {
+    if (!isPreviouslyFailed(url)) {
       rawCandidates.push({ url, isYouTubeThumbnail: false });
     }
   }
-  if (ytThumbUrl !== null && !loaded.priorFailedSet.has(ytThumbUrl)) {
+  if (ytThumbUrl !== null && !isPreviouslyFailed(ytThumbUrl)) {
     rawCandidates.push({ url: ytThumbUrl, isYouTubeThumbnail: true });
   }
 
@@ -1587,6 +1619,15 @@ export async function rehostSnapshotMedia(
       const nextStatus: "done" | "partial" = hasMoreWork ? "partial" : "done";
       const nowIso = new Date(nowMs()).toISOString();
 
+      const allTerminalHashes = new Set<string>(loaded.priorFailedHashes);
+      for (const failedUrl of terminalFailed) {
+        allTerminalHashes.add(hashFailedUrl(failedUrl));
+      }
+      const nextRetryCount =
+        transientFailed.size > 0
+          ? loaded.priorRetryCount + 1
+          : loaded.priorRetryCount;
+
       const finalState: SnapshotMediaRehostState = {
         snapshotId: input.snapshotId,
         contentHash: nextContentHash,
@@ -1600,14 +1641,16 @@ export async function rehostSnapshotMedia(
           (currentState !== null && currentState.snapshotId === input.snapshotId
             ? currentState.rehostedCount
             : 0) + rehostedCount,
-        skippedCount: terminalFailed.size,
+        skippedCount: allTerminalHashes.size,
         failedUrls: Array.from(terminalFailed).slice(
           0,
           MAX_REHOST_FAILED_URLS_STORED,
         ),
-        retryCount: hasMoreWork
-          ? loaded.priorRetryCount + 1
-          : loaded.priorRetryCount,
+        failedUrlHashes: Array.from(allTerminalHashes).slice(
+          0,
+          MAX_REHOST_FAILED_URL_HASHES_STORED,
+        ),
+        retryCount: nextRetryCount,
       };
 
       const nextDocMeta: Record<string, unknown> = {
