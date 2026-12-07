@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { deflateSync } from "node:zlib";
 import {
   bootSpaceDb,
   captureEvents,
@@ -77,6 +78,9 @@ describe("apps/tasks capture replay, URL status sync, and 30-day purge", () => {
 
   afterAll(async () => {
     await spaceDb.client`delete from auth.users where id = ${USER_ID}`;
+    if (spaceId.length > 0) {
+      await spaceDb.client`delete from private.document_media_purge_queue where space_id = ${spaceId}::uuid`;
+    }
     await spaceDb.close();
   });
 
@@ -3337,5 +3341,123 @@ describe("apps/tasks capture replay, URL status sync, and 30-day purge", () => {
         brainStatus: "none",
       },
     );
+  });
+
+  test("clears deleted destinationProjectId on email replay when falling back to Inbox with staged embedded media", async () => {
+    const uniq = Date.now();
+    const claimToken = randomUUID();
+    const [spaceRow] = await spaceDb.db
+      .select({ inboxSlug: spaces.inboxSlug })
+      .from(spaces)
+      .where(eq(spaces.id, spaceId))
+      .limit(1);
+    if (spaceRow === undefined) {
+      throw new Error("Expected Space inboxSlug");
+    }
+
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(4, 0);
+    ihdr.writeUInt32BE(4, 4);
+    ihdr[8] = 8;
+    ihdr[9] = 2;
+    const idat = deflateSync(Buffer.alloc(4 * (1 + 4 * 3), 0x42));
+    const chunk = (type: string, data: Buffer): Buffer => {
+      const len = Buffer.alloc(4);
+      len.writeUInt32BE(data.length, 0);
+      return Buffer.concat([
+        len,
+        Buffer.from(type, "ascii"),
+        data,
+        Buffer.alloc(4),
+      ]);
+    };
+    const inlinePng = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      chunk("IHDR", ihdr),
+      chunk("IDAT", idat),
+      chunk("IEND", Buffer.alloc(0)),
+    ]);
+
+    const seeded = await withSpaceTransaction(
+      spaceDb,
+      { userId: USER_ID, role: "authenticated" },
+      async (tx) => {
+        const [proj] = await tx
+          .insert(projects)
+          .values({
+            spaceId,
+            name: `Deleted Email Dest ${uniq}`,
+          })
+          .returning({ id: projects.id });
+        if (proj === undefined) throw new Error("Expected Project");
+        const emailPayload = {
+          kind: "email",
+          emailId: `b07-deleted-dest-${uniq}`,
+          from: "editor@example.com",
+          to: [`${spaceRow.inboxSlug}@inbox.almetia.com`],
+          subject: `Deleted Dest Email ${uniq}`,
+          html: '<p>See chart <img src="cid:chart@example" alt="Chart" /></p>',
+          messageId: `<b07-deleted-dest-${uniq}@example.com>`,
+          attachments: [
+            {
+              id: "att_cid_deleted_dest",
+              filename: "chart.png",
+              content_id: "<chart@example>",
+              content_disposition: "inline",
+              content_type: "image/png",
+              content: inlinePng.toString("base64"),
+            },
+          ],
+        };
+        const inserted = await tx.execute(sql`
+          insert into public.capture_events (
+            space_id, provider, idempotency_key, payload_digest, payload,
+            destination_project_id, fallback_to_inbox
+          )
+          values (
+            ${spaceId}::uuid, 'email', ${`b07-deleted-dest-${uniq}`}, 'ddest1',
+            ${JSON.stringify(emailPayload)}::jsonb, ${proj.id}::uuid, true
+          )
+          returning id::text as id
+        `);
+        const eventId = String(Array.from(inserted)[0]?.id ?? "");
+        await tx
+          .update(projects)
+          .set({ deletedAt: new Date() })
+          .where(eq(projects.id, proj.id));
+        await tx.execute(sql`
+          select id from public.begin_capture_processing(${spaceId}::uuid, ${eventId}::uuid, ${claimToken}::uuid, 300)
+        `);
+        return { eventId, deletedProjectId: proj.id };
+      },
+    );
+
+    const out = await executeCaptureReplay(
+      { spaceId, captureEventId: seeded.eventId, claimToken },
+      {
+        spaceDb,
+        mediaStorage: {
+          uploadObject: async () => ({ ok: true as const }),
+          deleteObject: async () => ({
+            ok: true as const,
+            alreadyAbsent: false,
+          }),
+        },
+      },
+    );
+    expect(out.outcome).toBe("completed");
+
+    const rows = await spaceDb.client<
+      {
+        readonly destination_project_id: string | null;
+        readonly resolved_to_inbox: boolean;
+      }[]
+    >`
+      select destination_project_id::text as destination_project_id, resolved_to_inbox
+      from public.capture_events
+      where id = ${seeded.eventId}::uuid
+    `;
+    expect(rows[0]?.resolved_to_inbox).toBe(true);
+    expect(rows[0]?.destination_project_id).toBeNull();
   });
 });

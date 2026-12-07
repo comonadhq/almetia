@@ -474,6 +474,7 @@ async function finishCaptureComplete(
     readonly resultNoteId?: string | null;
     readonly resultSummary?: Readonly<Record<string, unknown>> | null;
     readonly resolvedToInbox: boolean;
+    readonly clearDestinationProject?: boolean;
   },
 ): Promise<boolean> {
   const resultSummaryJson =
@@ -490,7 +491,7 @@ async function finishCaptureComplete(
       ${input.resultHighlightId ?? null}::uuid,
       ${input.resultNoteId ?? null}::uuid,
       ${input.resolvedToInbox}::boolean,
-      false::boolean,
+      ${input.clearDestinationProject ?? false}::boolean,
       ${resultSummaryJson}::jsonb
     )
   `);
@@ -2671,6 +2672,8 @@ export async function executeCaptureReplay(
             resultDocumentId: firstDocumentId,
             resultSummary,
             resolvedToInbox,
+            clearDestinationProject:
+              activeProjectId === null && loaded.destinationProjectId !== null,
           });
           if (!ok) {
             throw new CaptureFencedOutError();
