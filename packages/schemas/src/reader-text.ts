@@ -331,6 +331,46 @@ function buildLocalInlineSpans(
   return spans;
 }
 
+function restoreLiteralsInString(
+  value: string,
+  marker: string,
+  literals: readonly { readonly text: string }[],
+): string {
+  if (literals.length === 0 || !value.includes(marker)) {
+    return value;
+  }
+  const parts: string[] = [];
+  let searchFrom = 0;
+  let found = value.indexOf(marker, searchFrom);
+  while (found !== -1) {
+    const endMarker = value.indexOf("\uE001", found + marker.length);
+    if (endMarker === -1) {
+      break;
+    }
+    const idx = Number.parseInt(
+      value.slice(found + marker.length, endMarker),
+      10,
+    );
+    const literal = literals[idx];
+    if (literal === undefined) {
+      parts.push(value.slice(searchFrom, endMarker + 1));
+      searchFrom = endMarker + 1;
+      found = value.indexOf(marker, searchFrom);
+      continue;
+    }
+    if (found > searchFrom) {
+      parts.push(value.slice(searchFrom, found));
+    }
+    parts.push(literal.text);
+    searchFrom = endMarker + 1;
+    found = value.indexOf(marker, searchFrom);
+  }
+  if (searchFrom < value.length) {
+    parts.push(value.slice(searchFrom));
+  }
+  return parts.join("");
+}
+
 function projectInlineMarkdown(raw: string): {
   readonly text: string;
   readonly inlineSpans: readonly ReaderInlineStyleSpan[];
@@ -389,9 +429,10 @@ function projectInlineMarkdown(raw: string): {
     (match, matchMeta) => {
       const label = match[1] ?? "";
       const openParenIdx = match.index + 1 + label.length + 1;
-      const rawDestination = extractMarkdownLinkDestination(
-        state.text,
-        openParenIdx,
+      const rawDestination = restoreLiteralsInString(
+        extractMarkdownLinkDestination(state.text, openParenIdx),
+        marker,
+        literals,
       );
       const safeHref = sanitizeReaderLinkHref(rawDestination);
       const slice = matchMeta.slice(1, 1 + label.length);

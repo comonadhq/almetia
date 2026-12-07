@@ -366,11 +366,13 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
     ]);
   });
 
-  test("extracts titled, angle-bracket, uppercase-scheme, and balanced-parenthesis Reader link hrefs without shifting plainText offsets", () => {
+  test("extracts titled, angle-bracket, uppercase-scheme, escaped, and balanced-parenthesis Reader link hrefs without shifting plainText offsets", () => {
     const md =
-      '[guide](https://example.invalid/docs "Title"), [angled](<https://example.invalid/spec>), [upper](HTTPS://EXAMPLE.INVALID/path), and [wiki](https://en.wikipedia.org/wiki/Foo_(bar))';
+      '[guide](https://example.invalid/docs "Title"), [angled](<https://example.invalid/spec>), [upper](HTTPS://EXAMPLE.INVALID/path), [escaped](https://example.invalid/a\\_b), and [wiki](https://en.wikipedia.org/wiki/Foo_(bar))';
     const projected = projectMarkdownToReaderText(md);
-    expect(projected.plainText).toBe("guide, angled, upper, and wiki)");
+    expect(projected.plainText).toBe(
+      "guide, angled, upper, escaped, and wiki)",
+    );
 
     const spans = projected.blocks[0]?.inlineSpans ?? [];
     expect(
@@ -382,6 +384,7 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
       { text: "guide", href: "https://example.invalid/docs" },
       { text: "angled", href: "https://example.invalid/spec" },
       { text: "upper", href: "HTTPS://EXAMPLE.INVALID/path" },
+      { text: "escaped", href: "https://example.invalid/a_b" },
       {
         text: "wiki",
         href: "https://en.wikipedia.org/wiki/Foo_(bar)",
