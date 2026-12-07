@@ -3688,9 +3688,8 @@ function normalizeHtmlImagesForDefuddle(html: string, baseUrl: string): string {
         }
       }
       if (pictureParent !== null) {
-        for (const source of Array.from(
-          pictureParent.querySelectorAll("source"),
-        )) {
+        const sources = [...pictureParent.querySelectorAll("source")];
+        for (const source of sources) {
           source.remove();
           changed = true;
         }
