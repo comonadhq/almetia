@@ -2842,4 +2842,140 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
       expect(run2.rehostedCount).toBe(1);
     }
   });
+
+  test("checks Reader parity before spending the 200-media slot and re-checks cap before uploading when another writer fills the 200th slot", async () => {
+    const pngBad = makeRealPng(12, 12, 0xf1);
+    const pngGood = makeRealPng(12, 12, 0xf2);
+    const storage1 = createInMemoryStorage();
+    const doc1 = await seedSpaceDocSnap({
+      markdown:
+        "Before ![ParitySkip](https://cdn.example/img(1).png) middle ![Valid200](https://cdn.example/valid-200.png) after.",
+      sanitizedHtml: null,
+    });
+
+    const media199 = Array.from({ length: 199 }, (_, i) => {
+      const id = randomUUID();
+      return {
+        id,
+        spaceId: doc1.spaceId,
+        storageKey: `${doc1.spaceId}/${id}`,
+        mimeType: "image/png" as const,
+        byteSize: 64,
+        width: 12,
+        height: 12,
+        contentHash: `c${String(i + 1).padStart(63, "0")}`,
+        origin: "rehost" as const,
+        status: "ready" as const,
+      };
+    });
+    await spaceDb.db.insert(documentMedia).values(media199);
+    await spaceDb.db.insert(documentMediaLinks).values(
+      media199.map((m) => ({
+        spaceId: doc1.spaceId,
+        mediaId: m.id,
+        documentId: doc1.documentId,
+        snapshotId: doc1.snapshotId,
+      })),
+    );
+
+    const out1 = await rehostSnapshotMedia(
+      {
+        spaceId: doc1.spaceId,
+        documentId: doc1.documentId,
+        snapshotId: doc1.snapshotId,
+      },
+      {
+        spaceDb,
+        concurrency: 1,
+        storage: storage1.client,
+        fetchBinary: async (url) => ({
+          statusCode: 200,
+          finalUrl: url,
+          contentType: "image/png",
+          bytes: url.includes("img(1)") ? pngBad : pngGood,
+        }),
+      },
+    );
+    expect(out1.status).toBe("done");
+    if (out1.status === "done") {
+      expect(out1.rehostedCount).toBe(1);
+      expect(out1.paritySkippedCount).toBe(1);
+    }
+    expect(storage1.objects.size).toBe(1);
+
+    const storage2 = createInMemoryStorage();
+    const doc2 = await seedSpaceDocSnap({
+      markdown: "![Late](https://cdn.example/concurrent-cap.png)",
+      sanitizedHtml: null,
+    });
+    const media199B = Array.from({ length: 199 }, (_, i) => {
+      const id = randomUUID();
+      return {
+        id,
+        spaceId: doc2.spaceId,
+        storageKey: `${doc2.spaceId}/${id}`,
+        mimeType: "image/png" as const,
+        byteSize: 64,
+        width: 12,
+        height: 12,
+        contentHash: `d${String(i + 1).padStart(63, "0")}`,
+        origin: "rehost" as const,
+        status: "ready" as const,
+      };
+    });
+    await spaceDb.db.insert(documentMedia).values(media199B);
+    await spaceDb.db.insert(documentMediaLinks).values(
+      media199B.map((m) => ({
+        spaceId: doc2.spaceId,
+        mediaId: m.id,
+        documentId: doc2.documentId,
+        snapshotId: doc2.snapshotId,
+      })),
+    );
+
+    const out2 = await rehostSnapshotMedia(
+      {
+        spaceId: doc2.spaceId,
+        documentId: doc2.documentId,
+        snapshotId: doc2.snapshotId,
+      },
+      {
+        spaceDb,
+        storage: storage2.client,
+        fetchBinary: async (url) => {
+          const racerId = randomUUID();
+          await spaceDb.db.insert(documentMedia).values({
+            id: racerId,
+            spaceId: doc2.spaceId,
+            storageKey: `${doc2.spaceId}/${racerId}`,
+            mimeType: "image/png",
+            byteSize: 64,
+            width: 12,
+            height: 12,
+            contentHash: "e".repeat(64),
+            origin: "rehost",
+            status: "ready",
+          });
+          await spaceDb.db.insert(documentMediaLinks).values({
+            spaceId: doc2.spaceId,
+            mediaId: racerId,
+            documentId: doc2.documentId,
+            snapshotId: doc2.snapshotId,
+          });
+          return {
+            statusCode: 200,
+            finalUrl: url,
+            contentType: "image/png",
+            bytes: pngGood,
+          };
+        },
+      },
+    );
+    expect(out2.status).toBe("done");
+    if (out2.status === "done") {
+      expect(out2.rehostedCount).toBe(0);
+      expect(out2.skippedCount).toBe(1);
+    }
+    expect(storage2.objects.size).toBe(0);
+  });
 });

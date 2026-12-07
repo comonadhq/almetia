@@ -1294,9 +1294,52 @@ export async function rehostSnapshotMedia(
     },
   );
 
+  const provisionalParityRef = formatMediaRef(
+    "00000000-0000-4000-8000-000000000000",
+  );
+  const provisionalMarkdownCandidates = new Map<string, string>();
+  const urlToHash = new Map<string, string>();
+  let ytThumbnailHash: string | null = null;
+  for (const dl of validatedDownloads) {
+    if (dl.isYouTubeThumbnail) {
+      ytThumbnailHash = dl.contentHash;
+    } else {
+      provisionalMarkdownCandidates.set(dl.url, provisionalParityRef);
+      urlToHash.set(dl.url, dl.contentHash);
+    }
+  }
+
+  const parityCheck = rewriteMarkdownPreservingParity(
+    loaded.markdownContent,
+    provisionalMarkdownCandidates,
+  );
+  for (const skippedUrl of parityCheck.paritySkipped) {
+    terminalFailed.add(skippedUrl);
+  }
+
+  const htmlOnlyAppliedUrls = new Set<string>();
+  const hashesNeededForSnapshot = new Set<string>();
+  for (const appliedUrl of parityCheck.applied.keys()) {
+    const hash = urlToHash.get(appliedUrl);
+    if (hash !== undefined) hashesNeededForSnapshot.add(hash);
+  }
+  for (const [url, hash] of urlToHash.entries()) {
+    if (!markdownUrlSet.has(url) && htmlUrlSet.has(url)) {
+      htmlOnlyAppliedUrls.add(url);
+      hashesNeededForSnapshot.add(hash);
+    }
+  }
+  const hashesNeededTotal = new Set<string>(hashesNeededForSnapshot);
+  if (ytThumbnailHash !== null) {
+    hashesNeededTotal.add(ytThumbnailHash);
+  }
+
   const uniqueByHash = new Map<string, ValidatedDownload>();
   for (const dl of validatedDownloads) {
-    if (!uniqueByHash.has(dl.contentHash)) {
+    if (
+      hashesNeededTotal.has(dl.contentHash) &&
+      !uniqueByHash.has(dl.contentHash)
+    ) {
       uniqueByHash.set(dl.contentHash, dl);
     }
   }
@@ -1313,6 +1356,7 @@ export async function rehostSnapshotMedia(
     0,
     MAX_MEDIA_PER_DOCUMENT - loaded.existingLinkCount,
   );
+  let newSlotsPrepared = 0;
   for (const [contentHash, sample] of uniqueByHash.entries()) {
     const alreadyLinkedId = loaded.existingLinkedMediaByHash.get(contentHash);
     if (alreadyLinkedId !== undefined) {
@@ -1366,6 +1410,7 @@ export async function rehostSnapshotMedia(
     const existingReady = existingRows[0];
     if (existingReady !== undefined) {
       remainingNewMediaSlots -= 1;
+      newSlotsPrepared += 1;
       preparedByHash.set(contentHash, {
         contentHash,
         mimeType: sample.mimeType,
@@ -1398,6 +1443,16 @@ export async function rehostSnapshotMedia(
       if (spaceCheck.kind !== "ok") {
         return { kind: spaceCheck.kind } as const;
       }
+      const liveLinkCountRows = await tx.execute<{ readonly cnt: number }>(sql`
+        select count(distinct media_id)::int as cnt
+        from public.document_media_links
+        where space_id = ${input.spaceId}::uuid
+          and document_id = ${input.documentId}::uuid
+      `);
+      const liveLinkCount = Number(liveLinkCountRows[0]?.cnt ?? 0);
+      if (liveLinkCount + newSlotsPrepared >= MAX_MEDIA_PER_DOCUMENT) {
+        return { kind: "cap_exhausted" as const };
+      }
       await tx.insert(documentMedia).values({
         id: mediaId,
         spaceId: input.spaceId,
@@ -1415,6 +1470,13 @@ export async function rehostSnapshotMedia(
       return { kind: "reserved" as const };
     });
 
+    if (reservedOutcome.kind === "cap_exhausted") {
+      remainingNewMediaSlots = 0;
+      for (const dl of validatedDownloads) {
+        if (dl.contentHash === contentHash) terminalFailed.add(dl.url);
+      }
+      continue;
+    }
     if (reservedOutcome.kind === "space_deleted") {
       await enqueueSpaceDeletedOrphans(
         deps.spaceDb,
@@ -1485,6 +1547,7 @@ export async function rehostSnapshotMedia(
     }
 
     remainingNewMediaSlots -= 1;
+    newSlotsPrepared += 1;
     preparedByHash.set(contentHash, {
       contentHash,
       mimeType: sample.mimeType,
@@ -1498,58 +1561,8 @@ export async function rehostSnapshotMedia(
     });
   }
 
-  const provisionalMarkdownCandidates = new Map<string, string>();
-  const urlToHash = new Map<string, string>();
-  let ytThumbnailHash: string | null = null;
-
-  for (const dl of validatedDownloads) {
-    const prep = preparedByHash.get(dl.contentHash);
-    if (prep === undefined) continue;
-    const provisionalId = prep.existingMediaId ?? prep.reservedMediaId;
-    if (provisionalId === null) continue;
-    if (dl.isYouTubeThumbnail) {
-      ytThumbnailHash = dl.contentHash;
-    } else {
-      provisionalMarkdownCandidates.set(dl.url, formatMediaRef(provisionalId));
-      urlToHash.set(dl.url, dl.contentHash);
-    }
-  }
-
-  const parityCheck = rewriteMarkdownPreservingParity(
-    loaded.markdownContent,
-    provisionalMarkdownCandidates,
-  );
-  for (const skippedUrl of parityCheck.paritySkipped) {
-    terminalFailed.add(skippedUrl);
-  }
-
-  const htmlOnlyAppliedUrls = new Set<string>();
-  const hashesNeededForSnapshot = new Set<string>();
-  for (const appliedUrl of parityCheck.applied.keys()) {
-    const hash = urlToHash.get(appliedUrl);
-    if (hash !== undefined) hashesNeededForSnapshot.add(hash);
-  }
-  for (const [url, hash] of urlToHash.entries()) {
-    if (!markdownUrlSet.has(url) && htmlUrlSet.has(url)) {
-      htmlOnlyAppliedUrls.add(url);
-      hashesNeededForSnapshot.add(hash);
-    }
-  }
-  const hashesNeededTotal = new Set<string>(hashesNeededForSnapshot);
-  if (ytThumbnailHash !== null) {
-    hashesNeededTotal.add(ytThumbnailHash);
-  }
-
-  const sortedHashesToCommit = Array.from(hashesNeededTotal).sort();
+  const sortedHashesToCommit = Array.from(preparedByHash.keys()).sort();
   const unusedReservedIds: string[] = [];
-  for (const prep of preparedByHash.values()) {
-    if (
-      prep.reservedMediaId !== null &&
-      !hashesNeededTotal.has(prep.contentHash)
-    ) {
-      unusedReservedIds.push(prep.reservedMediaId);
-    }
-  }
 
   try {
     const published = await deps.spaceDb.db.transaction(async (tx) => {
