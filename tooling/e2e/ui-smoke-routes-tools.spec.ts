@@ -27,17 +27,32 @@ smokeTest.describe(
           },
         );
 
-        await page.goto("/recall?projectId=smoke-project", {
-          waitUntil: "networkidle",
-        });
+        const recallRedirectRes = await page.request.get(
+          `/recall?projectId=${encodeURIComponent(seeded.projectId)}`,
+          { maxRedirects: 0 },
+        );
+        expect(recallRedirectRes.status()).toBe(307);
+        expect(recallRedirectRes.headers().location).toContain(
+          `/review?projectId=${seeded.projectId}`,
+        );
+
+        await page.goto(
+          `/recall?projectId=${encodeURIComponent(seeded.projectId)}`,
+          {
+            waitUntil: "networkidle",
+          },
+        );
         const redirectedReviewUrl = new URL(page.url());
         expect(redirectedReviewUrl.pathname).toBe("/review");
         expect(redirectedReviewUrl.searchParams.get("projectId")).toBe(
-          "smoke-project",
+          seeded.projectId,
         );
         await expect(
           page.getByRole("heading", { name: "Daily Review" }),
         ).toBeVisible();
+        await expect(page.getByText("Could not load Daily Review")).toHaveCount(
+          0,
+        );
 
         await page.goto("/brain", { waitUntil: "networkidle" });
         expect(new URL(page.url()).pathname).toBe("/search");
