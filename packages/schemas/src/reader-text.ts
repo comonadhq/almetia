@@ -260,22 +260,25 @@ function applyRegexWithMeta(
 ): { readonly text: string; readonly meta: readonly InlineCharMeta[] } {
   const flags = regex.flags.includes("g") ? regex.flags : `${regex.flags}g`;
   const re = new RegExp(regex.source, flags);
-  let outText = "";
+  let match = re.exec(state.text);
+  if (match === null) {
+    return state;
+  }
+  const textParts: string[] = [];
   const outMeta: InlineCharMeta[] = [];
   let cursor = 0;
 
-  let match = re.exec(state.text);
   while (match !== null) {
     const start = match.index;
     const end = start + match[0].length;
     if (start > cursor) {
-      outText += state.text.slice(cursor, start);
+      textParts.push(state.text.slice(cursor, start));
       for (let i = cursor; i < start; i += 1) {
         outMeta.push(state.meta[i] ?? EMPTY_INLINE_META);
       }
     }
     const replaced = replacer(match, state.meta.slice(start, end));
-    outText += replaced.text;
+    textParts.push(replaced.text);
     for (const entry of replaced.meta) {
       outMeta.push(entry);
     }
@@ -287,13 +290,13 @@ function applyRegexWithMeta(
   }
 
   if (cursor < state.text.length) {
-    outText += state.text.slice(cursor);
+    textParts.push(state.text.slice(cursor));
     for (let i = cursor; i < state.text.length; i += 1) {
       outMeta.push(state.meta[i] ?? EMPTY_INLINE_META);
     }
   }
 
-  return { text: outText, meta: outMeta };
+  return { text: textParts.join(""), meta: outMeta };
 }
 
 function buildLocalInlineSpans(
@@ -491,36 +494,51 @@ function projectInlineMarkdown(raw: string): {
     meta: [matchMeta[0] ?? EMPTY_INLINE_META],
   }));
 
-  for (let idx = 0; idx < literals.length; idx += 1) {
-    const literal = literals[idx];
-    if (literal === undefined) continue;
-    const token = `${marker}${idx}\uE001`;
-    let outText = "";
+  if (literals.length > 0) {
+    const textParts: string[] = [];
     const outMeta: InlineCharMeta[] = [];
     let searchFrom = 0;
-    let found = state.text.indexOf(token, searchFrom);
+    let found = state.text.indexOf(marker, searchFrom);
     while (found !== -1) {
+      const endMarker = state.text.indexOf("\uE001", found + marker.length);
+      if (endMarker === -1) {
+        break;
+      }
+      const idx = Number.parseInt(
+        state.text.slice(found + marker.length, endMarker),
+        10,
+      );
+      const literal = literals[idx];
+      if (literal === undefined) {
+        textParts.push(state.text.slice(searchFrom, endMarker + 1));
+        for (let i = searchFrom; i <= endMarker; i += 1) {
+          outMeta.push(state.meta[i] ?? EMPTY_INLINE_META);
+        }
+        searchFrom = endMarker + 1;
+        found = state.text.indexOf(marker, searchFrom);
+        continue;
+      }
       if (found > searchFrom) {
-        outText += state.text.slice(searchFrom, found);
+        textParts.push(state.text.slice(searchFrom, found));
         for (let i = searchFrom; i < found; i += 1) {
           outMeta.push(state.meta[i] ?? EMPTY_INLINE_META);
         }
       }
       const outer = state.meta[found] ?? EMPTY_INLINE_META;
-      outText += literal.text;
+      textParts.push(literal.text);
       for (const item of literal.meta) {
         outMeta.push(mergeMeta(item, outer));
       }
-      searchFrom = found + token.length;
-      found = state.text.indexOf(token, searchFrom);
+      searchFrom = endMarker + 1;
+      found = state.text.indexOf(marker, searchFrom);
     }
     if (searchFrom < state.text.length) {
-      outText += state.text.slice(searchFrom);
+      textParts.push(state.text.slice(searchFrom));
       for (let i = searchFrom; i < state.text.length; i += 1) {
         outMeta.push(state.meta[i] ?? EMPTY_INLINE_META);
       }
     }
-    state = { text: outText, meta: outMeta };
+    state = { text: textParts.join(""), meta: outMeta };
   }
 
   const trimmedStart = state.text.length - state.text.trimStart().length;

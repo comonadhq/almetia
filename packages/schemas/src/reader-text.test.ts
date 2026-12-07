@@ -389,6 +389,25 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
     ]);
   });
 
+  test("projects thousands of inline code spans in a single block in linear time with exact spans", () => {
+    const count = 4_000;
+    const md = Array.from({ length: count }, (_, idx) => `\`c${idx}\``).join(
+      " ",
+    );
+    const projected = projectMarkdownToReaderText(md);
+    const block = projected.blocks[0];
+    expect(block).toBeDefined();
+    expect(block?.inlineSpans).toHaveLength(count);
+    const lastSpan = block?.inlineSpans?.at(-1);
+    expect(lastSpan).toBeDefined();
+    if (lastSpan !== undefined) {
+      expect(
+        projected.plainText.slice(lastSpan.startOffset, lastSpan.endOffset),
+      ).toBe(`c${count - 1}`);
+      expect(lastSpan.code).toBe(true);
+    }
+  });
+
   test("rejects non-finite and out-of-range Document progress payloads", () => {
     expect(
       DocumentProgressUpdateInputSchema.safeParse({

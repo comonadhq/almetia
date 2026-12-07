@@ -202,6 +202,7 @@ export function buildBlockSegments(
   const sorted = Array.from(points).sort((a, b) => a - b);
   const segments: ReaderBlockSegment[] = [];
   let matchCursor = 0;
+  let inlineCursor = 0;
 
   for (let i = 0; i < sorted.length - 1; i += 1) {
     const segStart = sorted[i];
@@ -233,13 +234,22 @@ export function buildBlockSegments(
           );
     const coveringHighlight = coveringHighlights[0];
 
+    while (inlineCursor < blockInlineSpans.length) {
+      const candidate = blockInlineSpans[inlineCursor];
+      if (candidate === undefined || candidate.endOffset > segStart) {
+        break;
+      }
+      inlineCursor += 1;
+    }
+
     let bold = false;
     let italic = false;
     let strike = false;
     let code = false;
     let href: string | null = null;
-    for (const span of blockInlineSpans) {
-      if (span.startOffset >= segEnd) {
+    for (let j = inlineCursor; j < blockInlineSpans.length; j += 1) {
+      const span = blockInlineSpans[j];
+      if (span === undefined || span.startOffset >= segEnd) {
         break;
       }
       if (span.startOffset <= segStart && span.endOffset >= segEnd) {
