@@ -175,7 +175,7 @@ afterEach(async () => {
 });
 
 describe("B02/S1 Today, Inbox, Library, Feeds, and Search views", () => {
-  test("Today renders today.summary counts, subtracts offline queued Review Events, shows titled Highlights, and avoids EmptyState flash [control:b02-today-review-parity]", async () => {
+  test("Today renders today.summary counts, subtracts offline queued Review Events, shows titled Highlights, and avoids EmptyState flash [control:b02-today-view-ui]", async () => {
     const { ensureOfflineSpace, enqueueOfflineReviewEvent } =
       await import("../lib/offline-store");
     await ensureOfflineSpace(SPACE_ID);
@@ -339,7 +339,7 @@ describe("B02/S1 Today, Inbox, Library, Feeds, and Search views", () => {
     });
   });
 
-  test("Library loads All non-discarded Documents with cursor pagination, Unsorted chip, stale-response guard, and zero EmptyState flash [control:b02-library-filters]", async () => {
+  test("Library loads All non-discarded Documents with cursor pagination, Unsorted chip, stale-response guard, and zero EmptyState flash [control:b02-library-view-ui]", async () => {
     const user = userEvent.setup();
     const listInputs: unknown[] = [];
     const firstPageDeferred = createDeferred<Response>();

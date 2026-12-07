@@ -38,7 +38,7 @@ function event(raw: Record<string, unknown>, index: number): ReviewEventInput {
   });
 }
 
-describe("countTodayReview [control:b02-today-review-parity]", () => {
+describe("countTodayReview [control:b02-today-review-unit]", () => {
   test("counts the full plan when no Review Event is queued", () => {
     expect(countTodayReview(review, [])).toEqual({
       recall: 2,
@@ -90,7 +90,7 @@ describe("countTodayReview [control:b02-today-review-parity]", () => {
   });
 });
 
-describe("ListDocumentsInputSchema cursor and excludeDiscarded [control:b02-library-filters]", () => {
+describe("ListDocumentsInputSchema cursor and excludeDiscarded [control:b02-library-cursor-schema]", () => {
   test("reads REST query booleans by value, not by truthiness", () => {
     expect(
       ListDocumentsInputSchema.parse({ excludeDiscarded: "false" })

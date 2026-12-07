@@ -37,7 +37,7 @@ describe("derivePlaceholderTitleFromUrl", () => {
   });
 });
 
-describe("isPlaceholderDocumentTitle [control:b02-slug-title-replace]", () => {
+describe("isPlaceholderDocumentTitle [control:b02-slug-title-unit]", () => {
   test.each([
     ["derived slug fallback", "some article (example.com)", SLUG_URL],
     ["bare hostname fallback", "example.com", SLUG_URL],
