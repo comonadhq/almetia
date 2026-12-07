@@ -284,14 +284,8 @@ describe("media purge scheduled task [control:b06-media-purge-queue]", () => {
       )
     `;
 
-    let workerAClaimed: (() => void) | null = null;
-    const workerAStarted = new Promise<void>((resolve) => {
-      workerAClaimed = resolve;
-    });
-    let releaseWorkerA: (() => void) | null = null;
-    const allowWorkerAFinish = new Promise<void>((resolve) => {
-      releaseWorkerA = resolve;
-    });
+    const workerAStarted = Promise.withResolvers<void>();
+    const allowWorkerAFinish = Promise.withResolvers<void>();
 
     const workerAPromise = executeMediaPurgeSweep({
       spaceDb,
@@ -299,24 +293,18 @@ describe("media purge scheduled task [control:b06-media-purge-queue]", () => {
       nowMs: () => t0,
       deleteObject: async (storageKey) => {
         if (storageKey === key) {
-          if (workerAClaimed !== null) workerAClaimed();
-          await allowWorkerAFinish;
+          workerAStarted.resolve();
+          await allowWorkerAFinish.promise;
           return { ok: false, message: "stale worker A failure" };
         }
         return { ok: true, alreadyAbsent: true };
       },
     });
 
-    await workerAStarted;
+    await workerAStarted.promise;
 
-    let workerBClaimed: (() => void) | null = null;
-    const workerBStarted = new Promise<void>((resolve) => {
-      workerBClaimed = resolve;
-    });
-    let releaseWorkerB: (() => void) | null = null;
-    const allowWorkerBFinish = new Promise<void>((resolve) => {
-      releaseWorkerB = resolve;
-    });
+    const workerBStarted = Promise.withResolvers<void>();
+    const allowWorkerBFinish = Promise.withResolvers<void>();
 
     const workerBPromise = executeMediaPurgeSweep({
       spaceDb,
@@ -324,19 +312,19 @@ describe("media purge scheduled task [control:b06-media-purge-queue]", () => {
       nowMs: () => t0 + 60_000,
       deleteObject: async (storageKey) => {
         if (storageKey === key) {
-          if (workerBClaimed !== null) workerBClaimed();
-          await allowWorkerBFinish;
+          workerBStarted.resolve();
+          await allowWorkerBFinish.promise;
           return { ok: true, alreadyAbsent: false };
         }
         return { ok: true, alreadyAbsent: true };
       },
     });
 
-    await workerBStarted;
-    if (releaseWorkerA !== null) releaseWorkerA();
+    await workerBStarted.promise;
+    allowWorkerAFinish.resolve();
     const resA = await workerAPromise;
 
-    if (releaseWorkerB !== null) releaseWorkerB();
+    allowWorkerBFinish.resolve();
     const resB = await workerBPromise;
 
     expect(resA.retriedCount).toBe(0);

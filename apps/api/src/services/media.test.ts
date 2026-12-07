@@ -144,27 +144,19 @@ describe("Document Media DB locking, concurrency, and privilege invariants", () 
       )
     `;
 
-    let markInsertReady: (() => void) | null = null;
-    const insertReady = new Promise<void>((resolve) => {
-      markInsertReady = resolve;
-    });
-    let releaseInsertTx: (() => void) | null = null;
-    const allowInsertCommit = new Promise<void>((resolve) => {
-      releaseInsertTx = resolve;
-    });
+    const insertReady = Promise.withResolvers<void>();
+    const allowInsertCommit = Promise.withResolvers<void>();
 
     const txInsert = spaceDb.client.begin(async (tx) => {
       await tx`
         insert into public.document_media_links (space_id, media_id, document_id, snapshot_id)
         values (${spaceId}::uuid, ${mediaId}::uuid, ${documentId}::uuid, ${snapshotId}::uuid)
       `;
-      if (markInsertReady !== null) {
-        markInsertReady();
-      }
-      await allowInsertCommit;
+      insertReady.resolve();
+      await allowInsertCommit.promise;
     });
 
-    await insertReady;
+    await insertReady.promise;
 
     let softDeleteFinishedBeforeCommit = false;
     const txSoftDelete = spaceDb.client.begin(async (tx) => {
@@ -179,9 +171,7 @@ describe("Document Media DB locking, concurrency, and privilege invariants", () 
 
     await new Promise((resolve) => setTimeout(resolve, 100));
     const finishedEarly = softDeleteFinishedBeforeCommit;
-    if (releaseInsertTx !== null) {
-      releaseInsertTx();
-    }
+    allowInsertCommit.resolve();
 
     await Promise.all([txInsert, txSoftDelete]);
 
@@ -241,14 +231,8 @@ describe("Document Media DB locking, concurrency, and privilege invariants", () 
     const { mediaId, storageKey } = reserveRes.value;
     createdStorageKeys.push(storageKey);
 
-    let markBadDownloadStarted: (() => void) | null = null;
-    const badDownloadStarted = new Promise<void>((resolve) => {
-      markBadDownloadStarted = resolve;
-    });
-    let releaseBadDownload: (() => void) | null = null;
-    const allowBadDownloadFinish = new Promise<void>((resolve) => {
-      releaseBadDownload = resolve;
-    });
+    const badDownloadStarted = Promise.withResolvers<void>();
+    const allowBadDownloadFinish = Promise.withResolvers<void>();
 
     const badFinalizePromise = finalizeMediaUpload(
       spaceDb,
@@ -258,14 +242,14 @@ describe("Document Media DB locking, concurrency, and privilege invariants", () 
         supabaseUrl: "http://storage.local",
         supabaseServiceRoleKey: "service-key",
         fetchFn: async () => {
-          if (markBadDownloadStarted !== null) markBadDownloadStarted();
-          await allowBadDownloadFinish;
+          badDownloadStarted.resolve();
+          await allowBadDownloadFinish.promise;
           return new Response(new Uint8Array(pngBytes), { status: 200 });
         },
       },
     );
 
-    await badDownloadStarted;
+    await badDownloadStarted.promise;
 
     const goodFinalize = await finalizeMediaUpload(
       spaceDb,
@@ -280,7 +264,7 @@ describe("Document Media DB locking, concurrency, and privilege invariants", () 
     );
     expect(goodFinalize.kind).toBe("ok");
 
-    if (releaseBadDownload !== null) releaseBadDownload();
+    allowBadDownloadFinish.resolve();
     const badFinalize = await badFinalizePromise;
     expect(badFinalize.kind).toBe("bad_request");
 
@@ -445,25 +429,19 @@ describe("Document Media DB locking, concurrency, and privilege invariants", () 
     if (reserve2.kind !== "ok") return;
     createdStorageKeys.push(reserve2.value.storageKey);
 
-    let markAttachLocked: (() => void) | null = null;
-    const attachLocked = new Promise<void>((resolve) => {
-      markAttachLocked = resolve;
-    });
-    let releaseAttach: (() => void) | null = null;
-    const allowAttachCommit = new Promise<void>((resolve) => {
-      releaseAttach = resolve;
-    });
+    const attachLocked = Promise.withResolvers<void>();
+    const allowAttachCommit = Promise.withResolvers<void>();
 
     const attachTx = spaceDb.client.begin(async (tx) => {
       await tx`
         insert into public.document_media_links (space_id, media_id, document_id)
         values (${spaceId}::uuid, ${m1Id}::uuid, ${doc1}::uuid)
       `;
-      if (markAttachLocked !== null) markAttachLocked();
-      await allowAttachCommit;
+      attachLocked.resolve();
+      await allowAttachCommit.promise;
     });
 
-    await attachLocked;
+    await attachLocked.promise;
 
     const finalizePromise = finalizeMediaUpload(
       spaceDb,
@@ -479,7 +457,7 @@ describe("Document Media DB locking, concurrency, and privilege invariants", () 
     );
 
     await new Promise((resolve) => setTimeout(resolve, 100));
-    if (releaseAttach !== null) releaseAttach();
+    allowAttachCommit.resolve();
 
     const [, finalizeRes] = await Promise.all([attachTx, finalizePromise]);
     expect(finalizeRes.kind).toBe("ok");
