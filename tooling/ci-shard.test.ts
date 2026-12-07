@@ -156,10 +156,16 @@ describe("tooling/ci-shard", () => {
 
   test("[control:ci-shard-workflow] repo timings cover every split UI spec without monolith dominance and workflow keeps required check names", () => {
     const uiFiles = discoverSuiteFiles("ui");
-    expect(uiFiles.length).toBeGreaterThanOrEqual(7);
+    expect(uiFiles.length).toBeGreaterThanOrEqual(8);
     expect(uiFiles).toContain("tooling/e2e/ui-smoke.spec.ts");
+    expect(uiFiles).toContain("tooling/e2e/ui-smoke-experience-m1.spec.ts");
 
     const timings = loadTimingsFile(TIMINGS_FILE_PATH);
+    const uiShards = assignShards(uiFiles, 3, timings, () => 100);
+    const m1Occurrences = uiShards
+      .flatMap((shard) => shard.files)
+      .filter((file) => file === "tooling/e2e/ui-smoke-experience-m1.spec.ts");
+    expect(m1Occurrences).toHaveLength(1);
     const uiDurations = uiFiles.map((file) => {
       const ms = timings[file];
       expect(ms).toBeDefined();

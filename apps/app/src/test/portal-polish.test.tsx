@@ -109,7 +109,7 @@ afterEach(() => {
 });
 
 describe("B05/S1 portal polish, Highlights paging, copy scrub, layouts, and headings", () => {
-  test("Highlights collapses capture into a Dialog, hydrates Document titles, pages via cursor, and drops stale Load more responses [criterion:B05-HIGHLIGHTS-1] [criterion:B05-LAYOUT-1] [prop:b05-highlights-paging]", async () => {
+  test("Highlights collapses capture into a Dialog, hydrates Document titles, pages via cursor, and drops stale Load more responses [criterion:B05-HIGHLIGHTS-1] [criterion:B05-LAYOUT-1] [prop:b05-highlights-paging] [control:b05-highlights-ui]", async () => {
     const user = userEvent.setup();
     const projectAId = "10000000-0000-4000-8000-000000000001";
     const docId = "30000000-0000-4000-8000-000000000001";
@@ -275,7 +275,7 @@ describe("B05/S1 portal polish, Highlights paging, copy scrub, layouts, and head
     });
   });
 
-  test("Highlights resolves off-page ?edit=<id> lookup directly without paging to page 2 [criterion:B05-HIGHLIGHTS-1] [prop:b05-highlights-paging]", async () => {
+  test("Highlights resolves off-page ?edit=<id> lookup directly without paging to page 2 [criterion:B05-HIGHLIGHTS-1] [prop:b05-highlights-paging] [control:b05-highlights-offpage-edit]", async () => {
     const offPageHighlight = makeHighlight({
       id: "40000000-0000-4000-8000-000000000555",
       text: "Off-page highlight 105",
@@ -331,7 +331,7 @@ describe("B05/S1 portal polish, Highlights paging, copy scrub, layouts, and head
     ).toHaveProperty("value", "Off-page highlight 105");
   });
 
-  test("Projects detail links Notes to /notes/[id], hides raw none brainStatus pills, and keeps valid headings [criterion:B05-LAYOUT-1] [criterion:B05-COPY-1] [prop:b05-copy-headings]", async () => {
+  test("Projects detail links Notes to /notes/[id], hides raw none brainStatus pills, and keeps valid headings [criterion:B05-LAYOUT-1] [criterion:B05-COPY-1] [prop:b05-copy-headings] [control:b05-project-links]", async () => {
     const projectId = "10000000-0000-4000-8000-000000000011";
     const docId = "30000000-0000-4000-8000-000000000011";
     const noteId = "70000000-0000-4000-8000-000000000011";
@@ -418,7 +418,7 @@ describe("B05/S1 portal polish, Highlights paging, copy scrub, layouts, and head
     assertValidHeadingHierarchy(container);
   });
 
-  test("Notes hides raw slugs, Import wraps tabs without capture_uploads, Settings has section jump nav, Search maps pgvector, and Reader AI strips Ghostreader [criterion:B05-LAYOUT-1] [criterion:B05-COPY-1] [prop:b05-copy-headings]", async () => {
+  test("Notes hides raw slugs, Import wraps tabs without capture_uploads, Settings has section jump nav, Search maps pgvector, and Reader AI strips Ghostreader [criterion:B05-LAYOUT-1] [criterion:B05-COPY-1] [prop:b05-copy-headings] [control:b05-copy-headings]", async () => {
     const user = userEvent.setup();
     const noteId = "70000000-0000-4000-8000-000000000022";
 
@@ -679,7 +679,7 @@ describe("B05/S1 portal polish, Highlights paging, copy scrub, layouts, and head
     assertValidHeadingHierarchy(marginRender.container);
   });
 
-  test("All 10 portal route server layouts export metadata.title and render children [criterion:B05-COPY-1] [prop:b05-copy-headings]", async () => {
+  test("All 10 portal route server layouts export metadata.title and render children [criterion:B05-COPY-1] [prop:b05-copy-headings] [control:b05-route-layouts]", async () => {
     const routeLayouts = [
       {
         expectedTitle: "Inbox",

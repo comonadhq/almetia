@@ -1,0 +1,100 @@
+{
+  "version": 1,
+  "specs": ["formal/b05-experience-m1-contract.md"],
+  "tests": [
+    "packages/schemas/src/highlights.test.ts",
+    "apps/api/src/doors.test.ts",
+    "apps/app/src/test/portal-polish.test.tsx",
+    "tooling/e2e/ui-smoke-experience-m1.spec.ts",
+    "tooling/ci-affected.test.ts",
+    "tooling/ci-shard.test.ts",
+    "tooling/ui-controls.test.ts"
+  ],
+  "links": [
+    {
+      "criterion": "B05-HIGHLIGHTS-1",
+      "controls": [
+        "b05-highlights-paging",
+        "b05-highlights-ui",
+        "b05-highlights-offpage-edit"
+      ]
+    },
+    {
+      "criterion": "B05-LAYOUT-1",
+      "controls": [
+        "b05-highlights-ui",
+        "b05-project-links",
+        "b05-copy-headings",
+        "raw-controls"
+      ]
+    },
+    {
+      "criterion": "B05-COPY-1",
+      "controls": [
+        "b05-project-links",
+        "b05-copy-headings",
+        "b05-route-layouts"
+      ]
+    },
+    {
+      "criterion": "B05-E2E-1",
+      "controls": [
+        "b05-experience-m1-e2e",
+        "ci-affected-graph",
+        "ci-shard-workflow"
+      ]
+    }
+  ],
+  "exemptions": [
+    {
+      "control": "door-auth-parity",
+      "kind": "regression",
+      "reason": "Preserves the existing 3-door rate-limit and malformed JSON parity suite in apps/api/src/doors.test.ts."
+    },
+    {
+      "control": "b02-today-review-parity",
+      "kind": "regression",
+      "reason": "Preserves the existing B02 Today-Review parity suite in apps/api/src/doors.test.ts."
+    },
+    {
+      "control": "b02-today-doors-rls",
+      "kind": "regression",
+      "reason": "Preserves the existing B02 Today 3-door RLS suite in apps/api/src/doors.test.ts."
+    },
+    {
+      "control": "b02-library-filters",
+      "kind": "regression",
+      "reason": "Preserves the existing B02 Library cursor pagination suite in apps/api/src/doors.test.ts."
+    },
+    {
+      "control": "ci-affected-full-triggers",
+      "kind": "regression",
+      "reason": "Preserves existing full-suite CI trigger guards in tooling/ci-affected.test.ts."
+    },
+    {
+      "control": "ci-affected-guard",
+      "kind": "regression",
+      "reason": "Preserves existing fail-safe unmapped source guards in tooling/ci-affected.test.ts."
+    },
+    {
+      "control": "ci-shard-balance",
+      "kind": "regression",
+      "reason": "Preserves existing shard duration balance tests in tooling/ci-shard.test.ts."
+    },
+    {
+      "control": "ci-shard-average",
+      "kind": "regression",
+      "reason": "Preserves existing shard timing average tests in tooling/ci-shard.test.ts."
+    },
+    {
+      "control": "ci-shard-coverage",
+      "kind": "regression",
+      "reason": "Preserves existing shard coverage and imbalance checks in tooling/ci-shard.test.ts."
+    },
+    {
+      "control": "ci-shard-timings-artifact",
+      "kind": "regression",
+      "reason": "Preserves existing read-only timing artifact workflow checks in tooling/ci-shard.test.ts."
+    }
+  ]
+}
