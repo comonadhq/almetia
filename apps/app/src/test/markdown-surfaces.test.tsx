@@ -53,7 +53,7 @@ afterEach(() => {
 });
 
 describe("B04 web Markdown edit and display surfaces [criterion:B04-EDIT-1] [criterion:B04-RENDER-1]", () => {
-  test("opens NoteEditor, ReflectCard, and Highlight reflection notes in WYSIWYG by default while keeping verbatim Highlight passages plain text [criterion:B04-EDIT-1]", async () => {
+  test("opens NoteEditor, ReflectCard, and Highlight reflection notes in WYSIWYG by default while keeping verbatim Highlight passages plain text [criterion:B04-EDIT-1] [control:b04-edit-surfaces]", async () => {
     const { container: noteContainer, unmount: unmountNote } = render(
       <NoteEditor
         mode="create"
@@ -162,7 +162,7 @@ describe("B04 web Markdown edit and display surfaces [criterion:B04-EDIT-1] [cri
     ).toBe("code");
   });
 
-  test("renders Markdown across Backlinks, Recall, Rediscover, PendingAgentGrades, Ghostreader, and Digest preview while blocking remote AI images and preserving verbatim passages [criterion:B04-RENDER-1]", async () => {
+  test("renders Markdown across Backlinks, Recall, Rediscover, PendingAgentGrades, Ghostreader, and Digest preview while blocking remote AI images and preserving verbatim passages [criterion:B04-RENDER-1] [control:b04-render-surfaces]", async () => {
     const user = userEvent.setup();
 
     const { container: backlinksContainer, unmount: unmountBacklinks } = render(

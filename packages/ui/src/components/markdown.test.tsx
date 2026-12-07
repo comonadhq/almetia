@@ -502,7 +502,7 @@ describe("MarkdownEditor Tiptap v3 WYSIWYG, B15 corpus, and TriggerMenu [criteri
     expect(screen.queryByRole("option", { name: /Deep Modules/ })).toBeNull();
   });
 
-  test("preserves rapid controlled typing without echo-queue loss, opens @ mentions at document start, and syncs aria-disabled [control:b04-mention-adapter]", async () => {
+  test("preserves rapid controlled typing without echo-queue loss, opens @ mentions at document start, and syncs aria-disabled [control:b04-echo-queue-mentions]", async () => {
     const user = userEvent.setup();
     const mentions: MarkdownEditorMentionConfig = {
       items: [
