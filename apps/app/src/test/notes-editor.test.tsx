@@ -222,13 +222,16 @@ describe("Web Evergreen Notes editor and offline store [control:notes-offline-dr
       expect(insertedAnchor?.textContent).toBe("Spaced Repetition Systems");
     });
 
-    const previewSwitch = screen.getByRole("switch", {
-      name: "Live Markdown preview",
-    });
-    await user.click(previewSwitch);
-    await waitFor(() => {
-      expect(screen.getByTestId("note-markdown-preview")).toBeTruthy();
-    });
+    expect(
+      screen.queryByRole("switch", { name: "Live Markdown preview" }),
+    ).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Raw Markdown" }));
+    const rawBody = screen.getByRole("textbox", { name: "Note body" });
+    expect(rawBody).toHaveProperty(
+      "value",
+      expect.stringContaining(expectedLink),
+    );
+    await user.click(screen.getByRole("button", { name: "Rich editor" }));
 
     await user.click(screen.getByRole("button", { name: "Save Note" }));
     await waitFor(() => {

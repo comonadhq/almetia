@@ -31,9 +31,6 @@ import {
   HoverCardContent,
   HoverCardTrigger,
   Input,
-  type MarkdownAlmetiaLink,
-  type MarkdownAlmetiaLinkPreview,
-  MarkdownContent,
   MarkdownEditor,
   type MarkdownEditorMentionConfig,
   type MarkdownMentionItem,
@@ -42,11 +39,9 @@ import {
   SelectItem,
   SelectTrigger,
   SelectValue,
-  Switch,
-  SwitchThumb,
   toast,
 } from "@almetia/ui";
-import { CloudOff, Eye, Link2, RefreshCw, Save, Trash2 } from "lucide-react";
+import { CloudOff, Link2, RefreshCw, Save, Trash2 } from "lucide-react";
 import {
   useCallback,
   useEffect,
@@ -227,7 +222,6 @@ function NoteMentionBodyField({
   documentKey,
   bodyMarkdown,
   mentionRelation,
-  showPreview,
   linkTargets,
   targetByKey,
   onBodyChange,
@@ -235,7 +229,6 @@ function NoteMentionBodyField({
   readonly documentKey: string;
   readonly bodyMarkdown: string;
   readonly mentionRelation: UserKnowledgeRelation;
-  readonly showPreview: boolean;
   readonly linkTargets: readonly NoteMentionTarget[];
   readonly targetByKey: ReadonlyMap<string, NoteMentionTarget>;
   readonly onBodyChange: (next: string) => void;
@@ -273,66 +266,20 @@ function NoteMentionBodyField({
     [mentionItems, mentionRelation, targetByKey],
   );
 
-  const resolveAlmetiaLink = useCallback(
-    (link: MarkdownAlmetiaLink): MarkdownAlmetiaLinkPreview => {
-      const target = targetByKey.get(`${link.toType}:${link.toId}`);
-      return {
-        href: targetHref(link.toType, link.toId),
-        typeLabel: entityTypeBadgeLabel(link.toType),
-        title: target?.label ?? link.toId,
-        subtitle:
-          target !== undefined && target.subtitle.length > 0
-            ? target.subtitle
-            : undefined,
-        relationLabel: formatRelationLabel(link.relation),
-      };
-    },
-    [targetByKey],
-  );
-
   return (
-    <div
-      className={
-        showPreview ? "grid gap-4 lg:grid-cols-2" : "flex flex-col gap-4"
-      }
-    >
-      <div className="flex flex-col gap-1.5">
-        <span className="text-sm font-medium text-foreground">Note body</span>
-        <MarkdownEditor
-          documentKey={documentKey}
-          value={bodyMarkdown}
-          onChange={onBodyChange}
-          aria-label="Note body"
-          toolbar="full"
-          maxLength={NOTE_BODY_MAX_LENGTH}
-          minHeightClassName="min-h-60"
-          placeholder="Write canonical Markdown or type @ to cite a source..."
-          mentions={mentions}
-        />
-      </div>
-
-      {showPreview ? (
-        <div
-          data-testid="note-markdown-preview"
-          className="flex flex-col gap-2 rounded-material-base border border-gray-alpha-200 bg-background-subtle p-4"
-        >
-          <div className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
-            <Eye className="size-3.5" aria-hidden="true" />
-            <span>Preview</span>
-          </div>
-          {bodyMarkdown.trim().length === 0 ? (
-            <p className="text-sm text-muted-foreground">
-              Nothing to preview yet. Write Markdown or type @ to link a
-              Document, Highlight, or Note.
-            </p>
-          ) : (
-            <MarkdownContent
-              content={bodyMarkdown}
-              resolveAlmetiaLink={resolveAlmetiaLink}
-            />
-          )}
-        </div>
-      ) : null}
+    <div className="flex flex-col gap-1.5">
+      <span className="text-sm font-medium text-foreground">Note body</span>
+      <MarkdownEditor
+        documentKey={documentKey}
+        value={bodyMarkdown}
+        onChange={onBodyChange}
+        aria-label="Note body"
+        toolbar="full"
+        maxLength={NOTE_BODY_MAX_LENGTH}
+        minHeightClassName="min-h-60"
+        placeholder="Write canonical Markdown or type @ to cite a source..."
+        mentions={mentions}
+      />
     </div>
   );
 }
@@ -526,7 +473,6 @@ export function NoteEditor({
   );
   const [mentionRelation, setMentionRelation] =
     useState<UserKnowledgeRelation>("backlink");
-  const [showPreview, setShowPreview] = useState(false);
   const [saving, setSaving] = useState(false);
   const [flushing, setFlushing] = useState(false);
   const [deleting, setDeleting] = useState(false);
@@ -833,34 +779,24 @@ export function NoteEditor({
               ? "Resume Offline Note Draft"
               : "New Evergreen Note"}
         </CardTitle>
-        <div className="flex flex-wrap items-center gap-3">
-          {effectiveActiveDraft !== null ? (
-            <Badge
-              variant={
-                effectiveActiveDraft.status === "queued"
-                  ? "primary"
-                  : "destructive"
-              }
-            >
-              <CloudOff className="mr-1 size-3" aria-hidden="true" />
-              <span>
-                {effectiveActiveDraft.status === "queued"
-                  ? "Offline draft queued"
-                  : effectiveActiveDraft.status === "conflict"
-                    ? "Sync conflict"
-                    : "Sync error"}
-              </span>
-            </Badge>
-          ) : null}
-          <Field className="flex-row items-center gap-2">
-            <FieldLabel className="mb-0 text-xs font-medium text-muted-foreground">
-              Live Markdown preview
-            </FieldLabel>
-            <Switch checked={showPreview} onCheckedChange={setShowPreview}>
-              <SwitchThumb />
-            </Switch>
-          </Field>
-        </div>
+        {effectiveActiveDraft !== null ? (
+          <Badge
+            variant={
+              effectiveActiveDraft.status === "queued"
+                ? "primary"
+                : "destructive"
+            }
+          >
+            <CloudOff className="mr-1 size-3" aria-hidden="true" />
+            <span>
+              {effectiveActiveDraft.status === "queued"
+                ? "Offline draft queued"
+                : effectiveActiveDraft.status === "conflict"
+                  ? "Sync conflict"
+                  : "Sync error"}
+            </span>
+          </Badge>
+        ) : null}
       </CardHeader>
 
       <CardContent>
@@ -954,7 +890,6 @@ export function NoteEditor({
             documentKey={`${noteId ?? "new"}:${effectiveActiveDraft?.draftKey ?? "live"}`}
             bodyMarkdown={bodyMarkdown}
             mentionRelation={mentionRelation}
-            showPreview={showPreview}
             linkTargets={linkTargets}
             targetByKey={targetByKey}
             onBodyChange={(nextBody) => {

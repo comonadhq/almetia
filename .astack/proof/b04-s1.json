@@ -162,6 +162,14 @@
     {
       "path": "apps/app/src/test/markdown-surfaces.test.tsx",
       "obligation": "B04-RENDER-1"
+    },
+    {
+      "path": "tooling/e2e/ui-smoke-evergreen-notes.spec.ts",
+      "obligation": "B04-EDIT-1"
+    },
+    {
+      "path": "tooling/e2e/ui-smoke-interactions.spec.ts",
+      "obligation": "B04-EDIT-1"
     }
   ],
   "domain": {
