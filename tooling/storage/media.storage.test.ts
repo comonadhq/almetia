@@ -1258,6 +1258,9 @@ describe("B06 live Supabase Storage media doors, binary export, and out-of-casca
 
     const legacyManifest = {
       ...spaceBundle.manifest,
+      documents: spaceBundle.manifest.documents.map(
+        ({ mediaIds: _omit, ...doc }) => doc,
+      ),
       snapshots: spaceBundle.manifest.snapshots.map(
         ({ mediaIds: _omit, ...snap }) => snap,
       ),

@@ -378,17 +378,41 @@ export async function createSpaceExport(
   }
 
   const exportedMediaIds = new Set<string>();
+  const exportedDocuments = docRows.map((row) => {
+    const mediaIds = Array.from(docWideMediaIdsByDoc.get(row.id) ?? []).sort();
+    for (const id of mediaIds) {
+      exportedMediaIds.add(id);
+    }
+    return {
+      id: row.id,
+      sourceId:
+        row.sourceId !== null && activeSourceIds.has(row.sourceId)
+          ? row.sourceId
+          : null,
+      kind: row.kind,
+      title: row.title,
+      author: row.author,
+      canonicalUrl: row.canonicalUrl,
+      asin: row.asin,
+      externalId: row.externalId,
+      readingStatus: row.readingStatus,
+      brainStatus: row.brainStatus,
+      fetchStatus: row.fetchStatus,
+      readingProgress: row.readingProgress,
+      lastReadAt: row.lastReadAt?.toISOString() ?? null,
+      wordCount: row.wordCount,
+      aiSummary: row.aiSummary,
+      metadata: row.metadata,
+      mediaIds,
+      createdAt: row.createdAt.toISOString(),
+      updatedAt: row.updatedAt.toISOString(),
+    };
+  });
+
   const exportedSnapshots = snapshotRows
     .filter((row) => activeDocIds.has(row.documentId))
     .map((row) => {
-      const mediaIdSet = new Set<string>();
-      for (const id of docWideMediaIdsByDoc.get(row.documentId) ?? []) {
-        mediaIdSet.add(id);
-      }
-      for (const id of snapMediaIdsBySnap.get(row.id) ?? []) {
-        mediaIdSet.add(id);
-      }
-      const mediaIds = Array.from(mediaIdSet).sort();
+      const mediaIds = Array.from(snapMediaIdsBySnap.get(row.id) ?? []).sort();
       for (const id of mediaIds) {
         exportedMediaIds.add(id);
       }
@@ -441,29 +465,7 @@ export async function createSpaceExport(
       createdAt: row.createdAt.toISOString(),
       updatedAt: row.updatedAt.toISOString(),
     })),
-    documents: docRows.map((row) => ({
-      id: row.id,
-      sourceId:
-        row.sourceId !== null && activeSourceIds.has(row.sourceId)
-          ? row.sourceId
-          : null,
-      kind: row.kind,
-      title: row.title,
-      author: row.author,
-      canonicalUrl: row.canonicalUrl,
-      asin: row.asin,
-      externalId: row.externalId,
-      readingStatus: row.readingStatus,
-      brainStatus: row.brainStatus,
-      fetchStatus: row.fetchStatus,
-      readingProgress: row.readingProgress,
-      lastReadAt: row.lastReadAt?.toISOString() ?? null,
-      wordCount: row.wordCount,
-      aiSummary: row.aiSummary,
-      metadata: row.metadata,
-      createdAt: row.createdAt.toISOString(),
-      updatedAt: row.updatedAt.toISOString(),
-    })),
+    documents: exportedDocuments,
     snapshots: exportedSnapshots,
     media: exportedMedia,
     highlights: activeHighlights.map((row) => ({

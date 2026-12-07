@@ -130,6 +130,7 @@ export const ExportDocumentSchema = z.strictObject({
   wordCount: z.number().int().nonnegative().nullable(),
   aiSummary: z.string().nullable(),
   metadata: JsonObjectSchema,
+  mediaIds: z.array(MediaIdSchema).default([]),
   createdAt: IsoDatetimeSchema,
   updatedAt: IsoDatetimeSchema,
 });
@@ -531,6 +532,11 @@ export function filterExportManifestForProject(
     resolvedDocIds.has(snap.documentId),
   );
   const includedMediaIds = new Set<string>();
+  for (const doc of documents) {
+    for (const mediaId of doc.mediaIds) {
+      includedMediaIds.add(mediaId);
+    }
+  }
   for (const snap of snapshots) {
     for (const mediaId of snap.mediaIds) {
       includedMediaIds.add(mediaId);

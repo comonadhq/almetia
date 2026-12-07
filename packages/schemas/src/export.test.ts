@@ -551,17 +551,24 @@ describe("B17 export, restore, ZIP encoder, and Space delete schemas", () => {
     expect(() => listZipBinaryEntries(corrupted)).toThrow(/CRC32 mismatch/i);
   });
 
-  test("filters manifest media strictly to exported Project Snapshots and accepts legacy V1 manifests without media fields", () => {
+  test("filters manifest media strictly to exported Project Documents and Snapshots and accepts legacy V1 manifests without media fields", () => {
     const base = buildSampleManifest();
     const MEDIA_IN = "e0000000-0000-4000-8000-000000000001";
     const MEDIA_OUT = "e0000000-0000-4000-8000-000000000002";
+    const MEDIA_DOC_ONLY = "e0000000-0000-4000-8000-000000000003";
+    const MEDIA_DOC_OUT = "e0000000-0000-4000-8000-000000000004";
     const SNAP_2 = "50000000-0000-4000-8000-000000000002";
 
     expect(base.media).toEqual([]);
+    expect(base.documents[0]?.mediaIds).toEqual([]);
     expect(base.snapshots[0]?.mediaIds).toEqual([]);
 
     const withMedia = ExportManifestV1Schema.parse({
       ...base,
+      documents: [
+        { ...base.documents[0], mediaIds: [MEDIA_DOC_ONLY] },
+        { ...base.documents[1], mediaIds: [MEDIA_DOC_OUT] },
+      ],
       snapshots: [
         { ...base.snapshots[0], mediaIds: [MEDIA_IN] },
         {
@@ -604,13 +611,52 @@ describe("B17 export, restore, ZIP encoder, and Space delete schemas", () => {
           createdAt: TS,
           updatedAt: TS,
         },
+        {
+          id: MEDIA_DOC_ONLY,
+          path: `media/${MEDIA_DOC_ONLY}.webp`,
+          contentHash: "c".repeat(64),
+          mimeType: "image/webp",
+          byteSize: 128,
+          width: 16,
+          height: 16,
+          origin: "upload",
+          sourceUrl: null,
+          createdAt: TS,
+          updatedAt: TS,
+        },
+        {
+          id: MEDIA_DOC_OUT,
+          path: `media/${MEDIA_DOC_OUT}.png`,
+          contentHash: "d".repeat(64),
+          mimeType: "image/png",
+          byteSize: 128,
+          width: 16,
+          height: 16,
+          origin: "upload",
+          sourceUrl: null,
+          createdAt: TS,
+          updatedAt: TS,
+        },
       ],
     });
 
     const projectFiltered = filterExportManifestForProject(withMedia, PROJ_ID);
-    expect(projectFiltered?.media.map((m) => m.id)).toEqual([MEDIA_IN]);
+    expect(projectFiltered?.media.map((m) => m.id).sort()).toEqual(
+      [MEDIA_DOC_ONLY, MEDIA_IN].sort(),
+    );
+    expect(projectFiltered?.documents.map((d) => d.mediaIds)).toEqual([
+      [MEDIA_DOC_ONLY],
+    ]);
     expect(projectFiltered?.snapshots.map((s) => s.mediaIds)).toEqual([
       [MEDIA_IN],
+    ]);
+
+    const snapshotlessProject = filterExportManifestForProject(
+      { ...withMedia, snapshots: [] },
+      PROJ_ID,
+    );
+    expect(snapshotlessProject?.media.map((m) => m.id)).toEqual([
+      MEDIA_DOC_ONLY,
     ]);
   });
 });

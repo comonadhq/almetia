@@ -86,6 +86,7 @@ function sampleManifest(
         wordCount: 500,
         aiSummary: null,
         metadata: {},
+        mediaIds: [],
         createdAt: TS,
         updatedAt: TS,
       },

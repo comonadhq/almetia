@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { bootSpaceDb, type SpaceDb, withSpaceTransaction } from "@almetia/db";
 import { sql } from "drizzle-orm";
 import type { SpacePrincipal } from "../auth/jwks";
+import { createSpaceExport } from "./export";
 import { finalizeMediaUpload, reserveMediaUpload } from "./media";
 
 function u32BE(n: number): number[] {
@@ -592,5 +593,93 @@ describe("Document Media DB locking, concurrency, and privilege invariants", () 
         snapshot_id: snapshotId,
       },
     ]);
+  });
+
+  test("Space and Project exports include Document-wide media on Documents that have no active Snapshot", async () => {
+    const { userId, spaceId } = await seedSpaceDocSnapshot();
+    const projRows = await spaceDb.client<{ readonly id: string }[]>`
+      insert into public.projects (space_id, name)
+      values (${spaceId}::uuid, 'Snapshot-less Media Project')
+      returning id
+    `;
+    const projectId = projRows[0]?.id;
+    if (projectId === undefined) {
+      throw new Error("Expected Project row");
+    }
+
+    const inDocRows = await spaceDb.client<{ readonly id: string }[]>`
+      insert into public.documents (space_id, kind, title, fetch_status)
+      values (${spaceId}::uuid, 'web', 'Pending Project Doc', 'pending')
+      returning id
+    `;
+    const inDocId = inDocRows[0]?.id;
+    const outDocRows = await spaceDb.client<{ readonly id: string }[]>`
+      insert into public.documents (space_id, kind, title, fetch_status)
+      values (${spaceId}::uuid, 'web', 'Pending Outside Doc', 'failed')
+      returning id
+    `;
+    const outDocId = outDocRows[0]?.id;
+    if (inDocId === undefined || outDocId === undefined) {
+      throw new Error("Expected Document rows");
+    }
+
+    await spaceDb.client`
+      insert into public.project_items (space_id, project_id, document_id)
+      values (${spaceId}::uuid, ${projectId}::uuid, ${inDocId}::uuid)
+    `;
+
+    const inMediaId = randomUUID();
+    const outMediaId = randomUUID();
+    createdStorageKeys.push(
+      `${spaceId}/${inMediaId}`,
+      `${spaceId}/${outMediaId}`,
+    );
+    await spaceDb.client`
+      insert into public.document_media (
+        id, space_id, storage_key, content_hash, mime_type, byte_size, width, height, origin, status
+      ) values
+        (${inMediaId}::uuid, ${spaceId}::uuid, ${`${spaceId}/${inMediaId}`}, ${"1".repeat(64)}, 'image/png', 256, 32, 32, 'upload', 'ready'),
+        (${outMediaId}::uuid, ${spaceId}::uuid, ${`${spaceId}/${outMediaId}`}, ${"2".repeat(64)}, 'image/png', 256, 32, 32, 'upload', 'ready')
+    `;
+    await spaceDb.client`
+      insert into public.document_media_links (space_id, media_id, document_id)
+      values
+        (${spaceId}::uuid, ${inMediaId}::uuid, ${inDocId}::uuid),
+        (${spaceId}::uuid, ${outMediaId}::uuid, ${outDocId}::uuid)
+    `;
+
+    const spaceExport = await withSpaceTransaction(
+      spaceDb,
+      { userId, role: "authenticated" },
+      (tx) => createSpaceExport(tx, spaceId, {}),
+    );
+    expect(spaceExport.kind).toBe("ok");
+    if (spaceExport.kind !== "ok") return;
+    expect(spaceExport.value.manifest.media.map((m) => m.id).sort()).toEqual(
+      [inMediaId, outMediaId].sort(),
+    );
+    expect(
+      spaceExport.value.manifest.documents.find((d) => d.id === inDocId)
+        ?.mediaIds,
+    ).toEqual([inMediaId]);
+    expect(
+      spaceExport.value.manifest.documents.find((d) => d.id === outDocId)
+        ?.mediaIds,
+    ).toEqual([outMediaId]);
+
+    const projectExport = await withSpaceTransaction(
+      spaceDb,
+      { userId, role: "authenticated" },
+      (tx) => createSpaceExport(tx, spaceId, { projectId }),
+    );
+    expect(projectExport.kind).toBe("ok");
+    if (projectExport.kind !== "ok") return;
+    expect(projectExport.value.manifest.media.map((m) => m.id)).toEqual([
+      inMediaId,
+    ]);
+    expect(
+      projectExport.value.manifest.documents.find((d) => d.id === inDocId)
+        ?.mediaIds,
+    ).toEqual([inMediaId]);
   });
 });
