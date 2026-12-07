@@ -442,6 +442,14 @@ export function NoteEditor({
     | ((result: FlushOfflineNoteDraftsResult, meta: NoteFlushMeta) => void)
     | undefined;
 }) {
+  const [initialNoteId] = useState(noteId);
+  const [editorSessionKey] = useState(
+    () => noteId ?? offlineDraft?.draftKey ?? "create",
+  );
+  const editorDocumentKey =
+    noteId !== null && initialNoteId !== null && noteId !== editorSessionKey
+      ? noteId
+      : editorSessionKey;
   const [title, setTitle] = useState(offlineDraft?.title ?? initialTitle);
   const [slug, setSlug] = useState(offlineDraft?.slug ?? initialSlug);
   const slugEditedRef = useRef(
@@ -887,7 +895,7 @@ export function NoteEditor({
           </div>
 
           <NoteMentionBodyField
-            documentKey={`${noteId ?? "new"}:${effectiveActiveDraft?.draftKey ?? "live"}`}
+            documentKey={editorDocumentKey}
             bodyMarkdown={bodyMarkdown}
             mentionRelation={mentionRelation}
             linkTargets={linkTargets}
