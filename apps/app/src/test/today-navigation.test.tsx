@@ -155,6 +155,7 @@ function makeDocument(overrides: {
     brainStatus: overrides.brainStatus ?? "none",
     fetchStatus: "ready",
     readingProgress: 0,
+    metadata: {},
     createdAt: "2026-12-06T10:00:00.000Z",
     updatedAt: "2026-12-06T10:00:00.000Z",
   };
