@@ -8,6 +8,7 @@ import {
   type RehostSnapshotMediaOutcome,
   rehostSnapshotMedia,
   type RehostStorageClient,
+  revertUnconfirmedFollowUpClaim,
 } from "@almetia/domain-ingestion";
 import {
   dispatchJobResult,
@@ -357,6 +358,18 @@ export async function executeRehostSnapshotMedia(
           documentId: payload.documentId,
           claimToken: followUpClaim.claimToken,
         }).catch(() => undefined);
+      } else {
+        await revertUnconfirmedFollowUpClaim(deps.spaceDb, {
+          spaceId: payload.spaceId,
+          documentId: payload.documentId,
+          snapshotId: payload.snapshotId,
+          claimToken: followUpClaim.claimToken,
+          priorClaimToken: outcome.claimToken,
+          nowMs: deps.nowMs,
+        }).catch(() => undefined);
+        throw new Error(
+          `Failed to enqueue follow-up document.rehost_media job: ${dispatched.error.message}`,
+        );
       }
     }
   }

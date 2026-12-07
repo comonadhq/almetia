@@ -798,4 +798,131 @@ describe("media purge scheduled task [control:b06-media-purge-queue]", () => {
     );
     expect(outB.status).toBe("done");
   });
+
+  test("reverts unconfirmed follow-up claim and throws when follow-up enqueue fails so redelivery finishes remaining images", async () => {
+    const { spaceId } = await seedSpace();
+    const documentId = randomUUID();
+    const snapshotId = randomUUID();
+    await spaceDb.client`
+      insert into public.documents (id, space_id, kind, title, reading_status, brain_status)
+      values (${documentId}::uuid, ${spaceId}::uuid, 'web', 'Queue Recovery Test', 'inbox', 'none')
+    `;
+    await spaceDb.client`
+      insert into public.document_snapshots (id, space_id, document_id, markdown_content, sanitized_html, extracted_with, content_hash)
+      values (
+        ${snapshotId}::uuid,
+        ${spaceId}::uuid,
+        ${documentId}::uuid,
+        '![Q1](https://cdn.example/q1.png)\n\n![Q2](https://cdn.example/q2.png)\n\n![Q3](https://cdn.example/q3.png)',
+        null,
+        'defuddle',
+        'queue-recovery-hash'
+      )
+    `;
+
+    const u32 = (n: number) => [
+      (n >>> 24) & 0xff,
+      (n >>> 16) & 0xff,
+      (n >>> 8) & 0xff,
+      n & 0xff,
+    ];
+    const asc = (s: string) => Array.from(s, (c) => c.charCodeAt(0));
+    const makePng = (fill: number) => {
+      const r = new Uint8Array(16 * (1 + 16 * 3));
+      r.fill(fill);
+      for (let y = 0; y < 16; y += 1) r[y * (1 + 16 * 3)] = 0;
+      const d = zlib.deflateSync(r);
+      return new Uint8Array([
+        0x89,
+        0x50,
+        0x4e,
+        0x47,
+        0x0d,
+        0x0a,
+        0x1a,
+        0x0a,
+        ...u32(13),
+        ...asc("IHDR"),
+        ...u32(16),
+        ...u32(16),
+        8,
+        2,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        ...u32(d.byteLength),
+        ...asc("IDAT"),
+        ...d,
+        0,
+        0,
+        0,
+        0,
+        ...u32(0),
+        ...asc("IEND"),
+        0,
+        0,
+        0,
+        0,
+      ]);
+    };
+
+    const claim1 = await claimSnapshotMediaRehost(spaceDb, {
+      spaceId,
+      documentId,
+      snapshotId,
+    });
+    expect(claim1.claimed).toBe(true);
+    if (!claim1.claimed) return;
+
+    const storage = {
+      uploadObject: async () => ({ ok: true as const }),
+      deleteObject: async () => ({ ok: true as const, alreadyAbsent: false }),
+    };
+    const fetchBinary = async (url: string) => ({
+      statusCode: 200,
+      finalUrl: url,
+      contentType: "image/png",
+      bytes: makePng(
+        url.includes("q1") ? 0x61 : url.includes("q2") ? 0x62 : 0x63,
+      ),
+    });
+
+    await expect(
+      executeRehostSnapshotMedia(
+        { spaceId, documentId, snapshotId, claimToken: claim1.claimToken },
+        {
+          spaceDb,
+          storage,
+          fetchBinary,
+          maxCandidates: 2,
+          jobTransport: {
+            trigger: async () => {
+              throw new Error("Queue outage");
+            },
+          },
+        },
+      ),
+    ).rejects.toThrow(/follow-up/i);
+
+    const recoveredTransport = createInMemoryJobTransport();
+    const retryOut = await executeRehostSnapshotMedia(
+      { spaceId, documentId, snapshotId, claimToken: claim1.claimToken },
+      {
+        spaceDb,
+        storage,
+        fetchBinary,
+        maxCandidates: 2,
+        jobTransport: recoveredTransport,
+      },
+    );
+    expect(retryOut.status).toBe("done");
+    if (retryOut.status === "done") {
+      expect(retryOut.rehostedCount).toBe(1);
+    }
+    expect(recoveredTransport.runs).toHaveLength(0);
+  });
 });

@@ -785,6 +785,69 @@ export async function markSnapshotMediaRehostDispatched(
   });
 }
 
+/** Reverts an unconfirmed follow-up claim back to partial with the prior claimToken so job retries can resume cleanly. */
+export async function revertUnconfirmedFollowUpClaim(
+  spaceDb: SpaceDb,
+  input: {
+    readonly spaceId: string;
+    readonly documentId: string;
+    readonly snapshotId: string;
+    readonly claimToken: string;
+    readonly priorClaimToken: string;
+    readonly nowMs?: (() => number) | undefined;
+  },
+): Promise<boolean> {
+  const nowIso = new Date(
+    input.nowMs !== undefined ? input.nowMs() : Date.now(),
+  ).toISOString();
+  return spaceDb.db.transaction(async (tx) => {
+    const docRows = await tx.execute<{ readonly metadata: unknown }>(sql`
+      select metadata
+      from public.documents
+      where space_id = ${input.spaceId}::uuid
+        and id = ${input.documentId}::uuid
+        and deleted_at is null
+      for update
+    `);
+    const row = docRows[0];
+    if (row === undefined) return false;
+    const state = parseMediaRehostState(row.metadata);
+    if (
+      state === null ||
+      state.snapshotId !== input.snapshotId ||
+      state.claimToken !== input.claimToken ||
+      state.status !== "queued" ||
+      state.dispatchConfirmed
+    ) {
+      return false;
+    }
+    const revertedState: SnapshotMediaRehostState = {
+      ...state,
+      claimToken: input.priorClaimToken,
+      status: "partial",
+      leaseExpiresAt: nowIso,
+      completedAt: nowIso,
+      dispatchConfirmed: true,
+    };
+    await tx
+      .update(documents)
+      .set({
+        metadata: {
+          ...asPlainMetadata(row.metadata),
+          mediaRehost: revertedState,
+        },
+      })
+      .where(
+        and(
+          eq(documents.spaceId, input.spaceId),
+          eq(documents.id, input.documentId),
+          isNull(documents.deletedAt),
+        ),
+      );
+    return true;
+  });
+}
+
 async function retireExpiredReadyMediaForHashInTx(
   tx: Parameters<Parameters<SpaceDb["db"]["transaction"]>[0]>[0],
   spaceId: string,
