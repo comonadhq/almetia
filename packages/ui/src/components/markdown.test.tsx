@@ -189,6 +189,15 @@ describe("MarkdownContent and URL safety [criterion:B04-CONTENT-1] [control:b04-
     expect(await screen.findByText("Note")).toBeTruthy();
     expect(screen.getByText("Supports")).toBeTruthy();
   });
+
+  test("preserves the starting number on ordered Markdown lists", () => {
+    const { container } = render(
+      <MarkdownContent content={"5. Continue here\n6. Next step"} />,
+    );
+    const list = container.querySelector("ol");
+    expect(list).not.toBeNull();
+    expect(list?.getAttribute("start")).toBe("5");
+  });
 });
 
 describe("MarkdownEditor Tiptap v3 WYSIWYG, B15 corpus, and TriggerMenu [criterion:B04-EDITOR-1] [control:b04-tiptap-roundtrip]", () => {

@@ -341,8 +341,11 @@ function createMarkdownComponents(options: {
         {children}
       </ul>
     ),
-    ol: ({ children }) => (
-      <ol className="my-2 list-decimal space-y-1 pl-5 text-foreground first:mt-0 last:mb-0">
+    ol: ({ children, start }) => (
+      <ol
+        start={start}
+        className="my-2 list-decimal space-y-1 pl-5 text-foreground first:mt-0 last:mb-0"
+      >
         {children}
       </ol>
     ),
