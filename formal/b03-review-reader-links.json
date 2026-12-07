@@ -1,0 +1,56 @@
+{
+  "version": 1,
+  "specs": ["formal/b03-review-reader-contract.md"],
+  "tests": [
+    "apps/app/src/test/review-session.test.tsx",
+    "apps/app/src/test/review-hotkeys.test.tsx",
+    "apps/app/src/test/web-reader.test.tsx",
+    "tooling/ui-controls.test.ts",
+    "tooling/ci-affected.test.ts"
+  ],
+  "links": [
+    {
+      "criterion": "B03-ROUTE-1",
+      "controls": ["b03-skip-undo-counts", "ci-affected-graph"]
+    },
+    {
+      "criterion": "B03-HOTKEYS-1",
+      "controls": ["b03-review-hotkeys-fsrs", "raw-controls"]
+    },
+    {
+      "criterion": "B03-REFLECT-1",
+      "controls": ["b03-reflect-autolink", "b03-lazy-mentions-redirect"]
+    },
+    {
+      "criterion": "B03-READER-1",
+      "controls": ["b03-reader-polish"]
+    }
+  ],
+  "exemptions": [
+    {
+      "control": "b14-web-review",
+      "kind": "regression",
+      "reason": "Preserves the existing offline daily review and auth-invalidation suite in review-session.test.tsx."
+    },
+    {
+      "control": "b09-reader-selection-marks",
+      "kind": "regression",
+      "reason": "Preserves the existing Web Reader selection anchoring suite in web-reader.test.tsx."
+    },
+    {
+      "control": "b09-trpc-reader",
+      "kind": "regression",
+      "reason": "Preserves the existing Web Reader reading-progress sync suite in web-reader.test.tsx."
+    },
+    {
+      "control": "ci-affected-full-triggers",
+      "kind": "regression",
+      "reason": "Preserves the existing CI full-suite trigger contract in tooling/ci-affected.test.ts."
+    },
+    {
+      "control": "ci-affected-guard",
+      "kind": "regression",
+      "reason": "Preserves the existing CI fail-safe guard contract in tooling/ci-affected.test.ts."
+    }
+  ]
+}

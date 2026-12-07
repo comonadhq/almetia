@@ -1,13 +1,22 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { parseNoteReferences, type ReviewEventInput } from "@almetia/schemas";
 import {
+  NOTE_BODY_MAX_LENGTH,
+  parseNoteReferences,
+  type ReviewEventInput,
+  type SyncPushOpInput,
+} from "@almetia/schemas";
+import { z } from "zod";
+import {
+  ensureReflectSourceCitation,
   type ReflectDraftInput,
   type SavedReflectNote,
-  saveReflectNote,
+  submitReflectWithCitation,
 } from "@/components/review/reflect-card";
 import {
-  advanceReviewSession,
   applyQueuedEventsToPlan,
+  applyReviewAction,
+  countRemainingByMode,
+  countRemainingForMode,
   createInitialReviewSessionState,
   type ReviewSessionState,
   selectCurrentReviewItem,
@@ -24,15 +33,19 @@ import {
   createOfflineStore,
   enqueueOfflineReviewEvent,
   ensureOfflineSpace,
+  flushOfflineNoteDrafts,
   type FlushOfflineReviewQueueResult,
   flushOfflineReviewQueue,
   getOfflineStoreGeneration,
   listOfflineNoteDrafts,
   listOfflineReviewEvents,
+  OfflineNoteDraftSchema,
   OfflineStoreStaleGenerationError,
   readCachedDailyReviewPlan,
   readOfflineStoreSpaceId,
   resetDefaultOfflineStoreForTests,
+  saveOfflineNoteDraft,
+  stripNoteReferences,
 } from "@/lib/offline-store";
 import {
   act,
@@ -131,7 +144,7 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
   test("advanceReviewSession blocks rating unrevealed Recall cards and orders Rediscover -> Recall -> Reflect", () => {
     const reflectArrow: (
       input: ReflectDraftInput,
-    ) => Promise<SavedReflectNote> = saveReflectNote;
+    ) => Promise<SavedReflectNote> = submitReflectWithCitation;
     const flushArrow: (params: {
       readonly spaceId: string;
       readonly pushSyncOps: Parameters<
@@ -143,7 +156,7 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
 
     const plan = makePlan();
     let state: ReviewSessionState = createInitialReviewSessionState(1_000);
-    state = advanceReviewSession(state, { type: "load", plan, nowMs: 1_000 });
+    state = applyReviewAction(state, { type: "load", plan, nowMs: 1_000 });
 
     const first = selectCurrentReviewItem(state);
     expect(first?.kind).toBe("rediscover");
@@ -155,7 +168,7 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
       subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
       reviewedAt: "2026-12-01T12:00:00.000Z",
     };
-    state = advanceReviewSession(state, {
+    state = applyReviewAction(state, {
       type: "complete_current",
       key: first.key,
       event: rediscoverEvent,
@@ -173,7 +186,7 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
       rating: 3,
       reviewedAt: "2026-12-01T12:01:00.000Z",
     };
-    const blocked = advanceReviewSession(state, {
+    const blocked = applyReviewAction(state, {
       type: "complete_current",
       key: second.key,
       event: recallEvent,
@@ -181,9 +194,9 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
     expect(blocked.completedCount).toBe(1);
     expect(selectCurrentReviewItem(blocked)?.kind).toBe("recall");
 
-    state = advanceReviewSession(state, { type: "reveal_recall" });
+    state = applyReviewAction(state, { type: "reveal_recall" });
     expect(state.revealed).toBe(true);
-    state = advanceReviewSession(state, {
+    state = applyReviewAction(state, {
       type: "complete_current",
       key: second.key,
       event: recallEvent,
@@ -298,7 +311,7 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
     globalThis.fetch = mockFetch as typeof fetch;
 
     const { default: DailyRecallPage } =
-      await import("@/app/(portal)/recall/page");
+      await import("@/app/(portal)/review/page");
     const user = userEvent.setup();
 
     const firstRender = render(<DailyRecallPage />);
@@ -443,7 +456,7 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
     globalThis.fetch = mockFetch as typeof fetch;
 
     const { default: DailyRecallPage } =
-      await import("@/app/(portal)/recall/page");
+      await import("@/app/(portal)/review/page");
     await act(async () => {
       render(<DailyRecallPage />);
     });
@@ -509,7 +522,7 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
     globalThis.fetch = mockFetch as typeof fetch;
 
     const { default: DailyRecallPage } =
-      await import("@/app/(portal)/recall/page");
+      await import("@/app/(portal)/review/page");
     const firstRender = render(<DailyRecallPage />);
 
     await screen.findByText("Spaced retrieval builds durable memory traces.");
@@ -609,7 +622,7 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
     globalThis.fetch = mockFetch as typeof fetch;
 
     const { default: DailyRecallPage } =
-      await import("@/app/(portal)/recall/page");
+      await import("@/app/(portal)/review/page");
     render(<DailyRecallPage />);
 
     await screen.findByText("Spaced retrieval builds durable memory traces.");
@@ -695,7 +708,7 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
     globalThis.fetch = mockFetch as typeof fetch;
 
     const { default: DailyRecallPage } =
-      await import("@/app/(portal)/recall/page");
+      await import("@/app/(portal)/review/page");
     render(<DailyRecallPage />);
 
     await screen.findByText("Spaced retrieval builds durable memory traces.");
@@ -828,7 +841,7 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
     globalThis.fetch = mockFetch as typeof fetch;
 
     const { default: DailyRecallPage } =
-      await import("@/app/(portal)/recall/page");
+      await import("@/app/(portal)/review/page");
     render(<DailyRecallPage />);
 
     await screen.findByText("Spaced retrieval builds durable memory traces.");
@@ -933,7 +946,7 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
     globalThis.fetch = mockFetch as typeof fetch;
 
     const { default: DailyRecallPage } =
-      await import("@/app/(portal)/recall/page");
+      await import("@/app/(portal)/review/page");
     render(<DailyRecallPage />);
 
     await screen.findByText(/Learning enrolment is paused/i);
@@ -1007,7 +1020,7 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
     globalThis.fetch = mockFetch as typeof fetch;
 
     const { default: DailyRecallPage } =
-      await import("@/app/(portal)/recall/page");
+      await import("@/app/(portal)/review/page");
     render(<DailyRecallPage />);
 
     await screen.findByText("Spaced retrieval builds durable memory traces.");
@@ -1038,7 +1051,7 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
   });
 
   test("does not repopulate offline review cache or UI when sign-out clears storage while initial load is in flight", async () => {
-    let resolveDocuments: ((res: Response) => void) | null = null;
+    let resolveProjects: ((res: Response) => void) | null = null;
     let spaceMeResolved = false;
     let reviewDailyResolved = false;
 
@@ -1065,7 +1078,9 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
         return trpcOk(makePlan());
       }
       if (url.includes("/trpc/projects.list")) {
-        return trpcOk({ projects: [] });
+        return new Promise<Response>((resolve) => {
+          resolveProjects = resolve;
+        });
       }
       if (url.includes("/trpc/highlights.list")) {
         return trpcOk({ highlights: [] });
@@ -1074,22 +1089,20 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
         return trpcOk({ notes: [] });
       }
       if (url.includes("/trpc/documents.list")) {
-        return new Promise<Response>((resolve) => {
-          resolveDocuments = resolve;
-        });
+        return trpcOk({ documents: [] });
       }
       return trpcOk({});
     };
     globalThis.fetch = mockFetch as typeof fetch;
 
     const { default: DailyRecallPage } =
-      await import("@/app/(portal)/recall/page");
+      await import("@/app/(portal)/review/page");
     render(<DailyRecallPage />);
 
     await waitFor(() => {
       expect(spaceMeResolved).toBe(true);
       expect(reviewDailyResolved).toBe(true);
-      expect(resolveDocuments).not.toBeNull();
+      expect(resolveProjects).not.toBeNull();
     });
 
     await act(async () => {
@@ -1097,7 +1110,7 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
     });
 
     await act(async () => {
-      resolveDocuments?.(trpcOk({ documents: [] }));
+      resolveProjects?.(trpcOk({ projects: [] }));
       await new Promise((resolve) => setTimeout(resolve, 25));
     });
 
@@ -1189,7 +1202,7 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
     globalThis.fetch = mockFetch as typeof fetch;
 
     const { default: DailyRecallPage } =
-      await import("@/app/(portal)/recall/page");
+      await import("@/app/(portal)/review/page");
     render(<DailyRecallPage />);
 
     await screen.findByText("Spaced retrieval builds durable memory traces.");
@@ -1274,7 +1287,7 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
     }
 
     await expect(
-      saveReflectNote({
+      submitReflectWithCitation({
         spaceId: SPACE_A,
         ownerId: OWNER_A,
         item: reflectItem,
@@ -1361,7 +1374,7 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
     }) as typeof fetch;
 
     const { default: DailyRecallPage } =
-      await import("@/app/(portal)/recall/page");
+      await import("@/app/(portal)/review/page");
     render(<DailyRecallPage />);
 
     await screen.findByText("Spaced retrieval builds durable memory traces.");
@@ -1482,7 +1495,7 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
     }) as typeof fetch;
 
     const { default: DailyRecallPage } =
-      await import("@/app/(portal)/recall/page");
+      await import("@/app/(portal)/review/page");
     render(<DailyRecallPage />);
 
     await screen.findByText("Spaced retrieval builds durable memory traces.");
@@ -1590,7 +1603,7 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
     }) as typeof fetch;
 
     const { default: DailyRecallPage } =
-      await import("@/app/(portal)/recall/page");
+      await import("@/app/(portal)/review/page");
     render(<DailyRecallPage />);
 
     await screen.findByText("Spaced retrieval builds durable memory traces.");
@@ -1626,5 +1639,1161 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
 
     await screen.findByText(/Session complete · 1 reviewed/i);
     expect(screen.queryByRole("button", { name: /Reveal Answer/i })).toBeNull();
+  });
+});
+
+describe("Review session skip-undo and per-mode counts [control:b03-skip-undo-counts]", () => {
+  test("restores the last skipped item on undo_skip and keeps exact per-mode counts", () => {
+    const basePlan = makePlan();
+    const extraRediscover = basePlan.rediscover[0];
+    if (extraRediscover === undefined) {
+      throw new Error("Expected rediscover item");
+    }
+    const plan: DailyReviewPlan = {
+      ...basePlan,
+      rediscover: [
+        extraRediscover,
+        {
+          ...extraRediscover,
+          subject: { kind: "highlight", highlightId: HIGHLIGHT_2 },
+          text: "Interleaving strengthens discrimination across topics.",
+        },
+      ],
+    };
+
+    let state = createInitialReviewSessionState(1_000);
+    state = applyReviewAction(state, { type: "load", plan, nowMs: 1_000 });
+
+    expect(countRemainingByMode(state)).toEqual({
+      all: 4,
+      rediscover: 2,
+      recall: 1,
+      reflect: 1,
+    });
+    expect(countRemainingForMode(state)).toBe(4);
+    expect(countRemainingForMode(state, "recall")).toBe(1);
+
+    state = applyReviewAction(state, {
+      type: "set_mode",
+      mode: "recall",
+      nowMs: 1_500,
+    });
+    expect(countRemainingForMode(state)).toBe(1);
+
+    const recallItem = selectCurrentReviewItem(state);
+    if (recallItem === null) throw new Error("Expected recall item");
+
+    state = applyReviewAction(state, {
+      type: "skip_current",
+      key: recallItem.key,
+      nowMs: 2_000,
+    });
+    expect(state.completedCount).toBe(0);
+    expect(state.lastSkippedKey).toBe(recallItem.key);
+    expect(countRemainingForMode(state)).toBe(0);
+    expect(countRemainingByMode(state).all).toBe(3);
+
+    const tokenBeforeUndo = state.skipToken;
+    state = applyReviewAction(state, {
+      type: "undo_skip",
+      key: recallItem.key,
+      skipToken: tokenBeforeUndo,
+      nowMs: 2_500,
+    });
+    expect(state.lastSkippedKey).toBeNull();
+    expect(selectCurrentReviewItem(state)?.key).toBe(recallItem.key);
+    expect(countRemainingForMode(state)).toBe(1);
+    expect(countRemainingByMode(state).all).toBe(4);
+
+    const replayUndo = applyReviewAction(state, {
+      type: "undo_skip",
+      key: recallItem.key,
+      skipToken: tokenBeforeUndo,
+      nowMs: 2_600,
+    });
+    expect(replayUndo).toBe(state);
+  });
+
+  test("invalidates skip undo after reset, reload, or completion", () => {
+    const plan = makePlan();
+    let state = applyReviewAction(createInitialReviewSessionState(1_000), {
+      type: "load",
+      plan,
+      nowMs: 1_000,
+    });
+
+    const first = selectCurrentReviewItem(state);
+    if (first === null) throw new Error("Expected first item");
+
+    state = applyReviewAction(state, {
+      type: "skip_current",
+      key: first.key,
+      nowMs: 2_000,
+    });
+    const staleResetToken = state.skipToken;
+
+    const afterReset = applyReviewAction(state, {
+      type: "reset",
+      nowMs: 3_000,
+    });
+    expect(afterReset.lastSkippedKey).toBeNull();
+    expect(afterReset.skipToken).toBeGreaterThan(staleResetToken);
+
+    const reloaded = applyReviewAction(afterReset, {
+      type: "load",
+      plan,
+      nowMs: 3_100,
+    });
+    const skippedAgain = applyReviewAction(reloaded, {
+      type: "skip_current",
+      key: first.key,
+      nowMs: 3_200,
+    });
+    const staleAfterResetUndo = applyReviewAction(skippedAgain, {
+      type: "undo_skip",
+      key: first.key,
+      skipToken: staleResetToken,
+      nowMs: 3_300,
+    });
+    expect(staleAfterResetUndo).toBe(skippedAgain);
+    expect(staleAfterResetUndo.skippedKeys).toContain(first.key);
+
+    const afterReload = applyReviewAction(skippedAgain, {
+      type: "load",
+      plan,
+      nowMs: 3_400,
+    });
+    expect(afterReload.lastSkippedKey).toBeNull();
+    expect(
+      applyReviewAction(afterReload, {
+        type: "undo_skip",
+        key: first.key,
+        skipToken: skippedAgain.skipToken,
+        nowMs: 3_500,
+      }),
+    ).toBe(afterReload);
+
+    const skippedBeforeComplete = applyReviewAction(afterReload, {
+      type: "skip_current",
+      key: first.key,
+      nowMs: 4_000,
+    });
+    const skipTokenBeforeComplete = skippedBeforeComplete.skipToken;
+    const revealedRecall = applyReviewAction(skippedBeforeComplete, {
+      type: "reveal_recall",
+    });
+    const recallItem = selectCurrentReviewItem(revealedRecall);
+    if (recallItem === null) throw new Error("Expected recall item");
+
+    const afterComplete = applyReviewAction(revealedRecall, {
+      type: "complete_current",
+      key: recallItem.key,
+      event: {
+        mode: "recall",
+        clientEventId: createClientEventId(),
+        cardId: CARD_1,
+        rating: 3,
+        reviewedAt: "2026-12-01T12:01:00.000Z",
+      },
+      nowMs: 4_500,
+    });
+    expect(afterComplete.lastSkippedKey).toBeNull();
+    expect(
+      applyReviewAction(afterComplete, {
+        type: "undo_skip",
+        key: first.key,
+        skipToken: skipTokenBeforeComplete,
+        nowMs: 4_600,
+      }),
+    ).toBe(afterComplete);
+    expect(afterComplete.skippedKeys).toContain(first.key);
+  });
+
+  test("satisfies left and right identity laws for no-op applyReviewAction commands", () => {
+    const plan = makePlan();
+    const loaded = applyReviewAction(createInitialReviewSessionState(1_000), {
+      type: "load",
+      plan,
+      nowMs: 1_000,
+    });
+    const first = selectCurrentReviewItem(loaded);
+    if (first === null) throw new Error("Expected first review item");
+
+    const idCommand = { type: "set_mode", mode: loaded.modeFilter } as const;
+    const afterIdBeforeSkip = applyReviewAction(loaded, idCommand);
+    expect(afterIdBeforeSkip).toBe(loaded);
+
+    const skippedAfterId = applyReviewAction(afterIdBeforeSkip, {
+      type: "skip_current",
+      key: first.key,
+      nowMs: 1_500,
+    });
+    const skippedDirect = applyReviewAction(loaded, {
+      type: "skip_current",
+      key: first.key,
+      nowMs: 1_500,
+    });
+    expect(skippedAfterId).toEqual(skippedDirect);
+
+    const afterIdAfterSkip = applyReviewAction(skippedDirect, {
+      type: "set_mode",
+      mode: skippedDirect.modeFilter,
+    });
+    expect(afterIdAfterSkip).toBe(skippedDirect);
+    expect(
+      applyReviewAction(skippedDirect, {
+        type: "undo_skip",
+        key: "unknown-key",
+        skipToken: skippedDirect.skipToken,
+      }),
+    ).toBe(skippedDirect);
+  });
+});
+
+describe("Offline Reflect draft links and deleted-target recovery [control:b03-reflect-autolink]", () => {
+  beforeEach(async () => {
+    resetDefaultOfflineStoreForTests(createOfflineStore({ indexedDB: null }));
+    await clearOfflineStore();
+  });
+
+  afterEach(async () => {
+    globalThis.fetch = originalFetch;
+    await clearOfflineStore();
+    resetDefaultOfflineStoreForTests(null);
+  });
+
+  test("persists links on OfflineNoteDraftSchema and forwards links during flushOfflineNoteDrafts", async () => {
+    await ensureOfflineSpace(SPACE_A, OWNER_A);
+    const sourceLink = {
+      toType: "highlight" as const,
+      toId: HIGHLIGHT_1,
+      relation: "supports" as const,
+    };
+
+    const saved = await saveOfflineNoteDraft({
+      spaceId: SPACE_A,
+      title: "Spacing reflection",
+      slug: "spacing-reflection",
+      bodyMarkdown: `My reflection.\n\n[Source](almetia://highlight/${HIGHLIGHT_1}?rel=supports)`,
+      links: [sourceLink],
+    });
+    expect(OfflineNoteDraftSchema.parse(saved).links).toEqual([sourceLink]);
+
+    const pushedOps: SyncPushOpInput[] = [];
+    const result = await flushOfflineNoteDrafts({
+      spaceId: SPACE_A,
+      pushSyncOps: async (ops) => {
+        for (const op of ops) {
+          pushedOps.push(op);
+        }
+        return {
+          results: ops.map((op) => ({
+            clientOpId: op.clientOpId,
+            status: "applied" as const,
+            entityId: "99999999-9999-4999-8999-999999999901",
+          })),
+        };
+      },
+    });
+
+    expect(result.flushedCount).toBe(1);
+    expect(result.errorCount).toBe(0);
+    expect(pushedOps).toHaveLength(1);
+    const firstOp = pushedOps[0];
+    expect(firstOp?.kind).toBe("note.upsert");
+    if (firstOp?.kind === "note.upsert") {
+      expect(firstOp.links).toEqual([sourceLink]);
+    }
+    expect(await listOfflineNoteDrafts(SPACE_A)).toEqual([]);
+  });
+
+  test("recovers without losing Reflection text when a linked target was deleted before offline flush", async () => {
+    await ensureOfflineSpace(SPACE_A, OWNER_A);
+    const otherNoteId = "77777777-7777-4777-8777-777777777701";
+    const sourceLink = {
+      toType: "highlight" as const,
+      toId: HIGHLIGHT_1,
+      relation: "supports" as const,
+    };
+
+    await saveOfflineNoteDraft({
+      spaceId: SPACE_A,
+      title: "Deleted highlight reflection",
+      slug: "deleted-highlight-reflection",
+      bodyMarkdown: `Spaced retrieval connects to [Memory Palace](almetia://note/${otherNoteId}).\n\n[Source](almetia://highlight/${HIGHLIGHT_1}?rel=supports)`,
+      links: [sourceLink],
+    });
+
+    const attempts: {
+      readonly clientOpId: string;
+      readonly bodyMarkdown: string;
+      readonly links: readonly unknown[] | undefined;
+    }[] = [];
+
+    const result = await flushOfflineNoteDrafts({
+      spaceId: SPACE_A,
+      pushSyncOps: async (ops) => ({
+        results: ops.map((op) => {
+          if (op.kind !== "note.upsert") {
+            return { clientOpId: op.clientOpId, status: "applied" as const };
+          }
+          const bodyMarkdown = op.bodyMarkdown ?? "";
+          attempts.push({
+            clientOpId: op.clientOpId,
+            bodyMarkdown,
+            links: op.links,
+          });
+          const refs = parseNoteReferences(bodyMarkdown);
+          const citesDeletedHighlight =
+            refs.some(
+              (ref) => ref.toType === "highlight" && ref.toId === HIGHLIGHT_1,
+            ) ||
+            (op.links ?? []).some(
+              (link) =>
+                link.toType === "highlight" && link.toId === HIGHLIGHT_1,
+            );
+          if (citesDeletedHighlight) {
+            return {
+              clientOpId: op.clientOpId,
+              status: "rejected" as const,
+              reason: "not_found",
+              message: "Linked target not found in this Space",
+            };
+          }
+          return {
+            clientOpId: op.clientOpId,
+            status: "applied" as const,
+            entityId: "99999999-9999-4999-8999-999999999902",
+          };
+        }),
+      }),
+    });
+
+    expect(attempts).toHaveLength(2);
+    expect(attempts[1]?.clientOpId).not.toBe(attempts[0]?.clientOpId);
+    expect(attempts[1]?.links).toBeUndefined();
+    expect(attempts[1]?.bodyMarkdown).toContain(
+      `Spaced retrieval connects to [Memory Palace](almetia://note/${otherNoteId}).`,
+    );
+    expect(attempts[1]?.bodyMarkdown).not.toContain(HIGHLIGHT_1);
+    expect(result.flushedCount).toBe(1);
+    expect(result.errorCount).toBe(0);
+    expect(result.appliedNotes[0]?.bodyMarkdown).toBe(
+      attempts[1]?.bodyMarkdown,
+    );
+    expect(await listOfflineNoteDrafts(SPACE_A)).toEqual([]);
+  });
+
+  test("falls back to stripping all broken inline mentions when both source Highlight and inline target were deleted", async () => {
+    await ensureOfflineSpace(SPACE_A, OWNER_A);
+    const deletedNoteId = "77777777-7777-4777-8777-777777777702";
+    await saveOfflineNoteDraft({
+      spaceId: SPACE_A,
+      title: "Two deleted targets reflection",
+      slug: "two-deleted-targets-reflection",
+      bodyMarkdown: `Builds on [Removed Concept](almetia://note/${deletedNoteId}).\n\n[Source](almetia://highlight/${HIGHLIGHT_1}?rel=supports)`,
+      links: [{ toType: "highlight", toId: HIGHLIGHT_1, relation: "supports" }],
+    });
+
+    const attempts: string[] = [];
+    const result = await flushOfflineNoteDrafts({
+      spaceId: SPACE_A,
+      pushSyncOps: async (ops) => ({
+        results: ops.map((op) => {
+          if (op.kind !== "note.upsert") {
+            return { clientOpId: op.clientOpId, status: "applied" as const };
+          }
+          const bodyMarkdown = op.bodyMarkdown ?? "";
+          attempts.push(bodyMarkdown);
+          if (
+            parseNoteReferences(bodyMarkdown).length > 0 ||
+            (op.links?.length ?? 0) > 0
+          ) {
+            return {
+              clientOpId: op.clientOpId,
+              status: "rejected" as const,
+              reason: "not_found",
+              message: "Linked target not found in this Space",
+            };
+          }
+          return {
+            clientOpId: op.clientOpId,
+            status: "applied" as const,
+            entityId: "99999999-9999-4999-8999-999999999903",
+          };
+        }),
+      }),
+    });
+
+    expect(attempts).toHaveLength(4);
+    expect(attempts[3]).toBe("Builds on Removed Concept.");
+    expect(result.flushedCount).toBe(1);
+    expect(result.errorCount).toBe(0);
+    expect(await listOfflineNoteDrafts(SPACE_A)).toEqual([]);
+  });
+
+  test("does not strip links when an existing Note update fails because the Note itself was deleted", async () => {
+    await ensureOfflineSpace(SPACE_A, OWNER_A);
+    await saveOfflineNoteDraft({
+      spaceId: SPACE_A,
+      noteId: "88888888-8888-4888-8888-888888888801",
+      title: "Deleted note update",
+      slug: "deleted-note-update",
+      bodyMarkdown: `Body citing [Source](almetia://highlight/${HIGHLIGHT_1}?rel=supports)`,
+      links: [{ toType: "highlight", toId: HIGHLIGHT_1, relation: "supports" }],
+    });
+
+    let pushCalls = 0;
+    const result = await flushOfflineNoteDrafts({
+      spaceId: SPACE_A,
+      pushSyncOps: async (ops) => {
+        pushCalls += 1;
+        return {
+          results: ops.map((op) => ({
+            clientOpId: op.clientOpId,
+            status: "rejected" as const,
+            reason: "not_found",
+            message: "Note not found",
+          })),
+        };
+      },
+    });
+
+    expect(pushCalls).toBe(1);
+    expect(result.flushedCount).toBe(0);
+    expect(result.errorCount).toBe(1);
+    const drafts = await listOfflineNoteDrafts(SPACE_A);
+    expect(drafts).toHaveLength(1);
+    expect(drafts[0]?.status).toBe("error");
+  });
+
+  test("does not strip links from an existing Note edit when a linked target was deleted", async () => {
+    await ensureOfflineSpace(SPACE_A, OWNER_A);
+    const healthyDocId = "77777777-7777-4777-8777-777777777710";
+    const originalBody = `See [Reference](almetia://document/${healthyDocId}) and [Deleted](almetia://highlight/${HIGHLIGHT_1}).`;
+    await saveOfflineNoteDraft({
+      spaceId: SPACE_A,
+      noteId: "88888888-8888-4888-8888-888888888802",
+      title: "Existing Note with broken link",
+      slug: "existing-note-broken-link",
+      bodyMarkdown: originalBody,
+    });
+
+    let pushCalls = 0;
+    const result = await flushOfflineNoteDrafts({
+      spaceId: SPACE_A,
+      pushSyncOps: async (ops) => {
+        pushCalls += 1;
+        return {
+          results: ops.map((op) => ({
+            clientOpId: op.clientOpId,
+            status: "rejected" as const,
+            reason: "not_found",
+            message: "Linked target not found in this Space",
+          })),
+        };
+      },
+    });
+
+    expect(pushCalls).toBe(1);
+    expect(result.flushedCount).toBe(0);
+    expect(result.errorCount).toBe(1);
+    const drafts = await listOfflineNoteDrafts(SPACE_A);
+    expect(drafts).toHaveLength(1);
+    expect(drafts[0]?.status).toBe("error");
+    expect(drafts[0]?.bodyMarkdown).toBe(originalBody);
+  });
+
+  test("preserves the healthy Reflect source link when only a secondary inline mention was deleted", async () => {
+    await ensureOfflineSpace(SPACE_A, OWNER_A);
+    const deletedNoteId = "77777777-7777-4777-8777-777777777709";
+    const sourceLink = {
+      toType: "highlight" as const,
+      toId: HIGHLIGHT_1,
+      relation: "supports" as const,
+    };
+
+    await saveOfflineNoteDraft({
+      spaceId: SPACE_A,
+      title: "Healthy source with deleted mention",
+      slug: "healthy-source-deleted-mention",
+      bodyMarkdown: `Paragraph 1.\n\n\nMentions [Deleted Note](almetia://note/${deletedNoteId}).\n\n[Source](almetia://highlight/${HIGHLIGHT_1}?rel=supports)`,
+      links: [sourceLink],
+    });
+
+    const appliedPayloads: {
+      readonly bodyMarkdown: string;
+      readonly links: readonly unknown[] | undefined;
+    }[] = [];
+
+    const result = await flushOfflineNoteDrafts({
+      spaceId: SPACE_A,
+      pushSyncOps: async (ops) => ({
+        results: ops.map((op) => {
+          if (op.kind !== "note.upsert") {
+            return { clientOpId: op.clientOpId, status: "applied" as const };
+          }
+          const bodyMarkdown = op.bodyMarkdown ?? "";
+          const citesDeletedNote = parseNoteReferences(bodyMarkdown).some(
+            (ref) => ref.toType === "note" && ref.toId === deletedNoteId,
+          );
+          if (citesDeletedNote) {
+            return {
+              clientOpId: op.clientOpId,
+              status: "rejected" as const,
+              reason: "not_found",
+              message: "Linked target not found in this Space",
+            };
+          }
+          appliedPayloads.push({ bodyMarkdown, links: op.links });
+          return {
+            clientOpId: op.clientOpId,
+            status: "applied" as const,
+            entityId: "99999999-9999-4999-8999-999999999904",
+          };
+        }),
+      }),
+    });
+
+    expect(result.flushedCount).toBe(1);
+    expect(result.errorCount).toBe(0);
+    expect(appliedPayloads).toHaveLength(1);
+    expect(appliedPayloads[0]?.links).toEqual([sourceLink]);
+    expect(appliedPayloads[0]?.bodyMarkdown).toBe(
+      `Paragraph 1.\n\n\nMentions Deleted Note.\n\n[Source](almetia://highlight/${HIGHLIGHT_1}?rel=supports)`,
+    );
+  });
+
+  test("persists a stable recovery clientOpId before retry push so lost retry responses replay idempotently", async () => {
+    await ensureOfflineSpace(SPACE_A, OWNER_A);
+    await saveOfflineNoteDraft({
+      spaceId: SPACE_A,
+      title: "Idempotent recovery reflection",
+      slug: "idempotent-recovery-reflection",
+      bodyMarkdown: `Preserved insight.\n\n[Source](almetia://highlight/${HIGHLIGHT_1}?rel=supports)`,
+      links: [{ toType: "highlight", toId: HIGHLIGHT_1, relation: "supports" }],
+    });
+
+    const seenOpIds = new Set<string>();
+    const retryOpIds: string[] = [];
+    let shouldDropRetryResponse = true;
+
+    await expect(
+      flushOfflineNoteDrafts({
+        spaceId: SPACE_A,
+        pushSyncOps: async (ops) => {
+          const results = ops.map((op) => {
+            if (op.kind !== "note.upsert") {
+              return { clientOpId: op.clientOpId, status: "applied" as const };
+            }
+            const bodyMarkdown = op.bodyMarkdown ?? "";
+            const hasSource =
+              parseNoteReferences(bodyMarkdown).length > 0 ||
+              (op.links?.length ?? 0) > 0;
+            if (hasSource) {
+              return {
+                clientOpId: op.clientOpId,
+                status: "rejected" as const,
+                reason: "not_found",
+                message: "Linked target not found in this Space",
+              };
+            }
+            retryOpIds.push(op.clientOpId);
+            seenOpIds.add(op.clientOpId);
+            return {
+              clientOpId: op.clientOpId,
+              status: "applied" as const,
+              entityId: "99999999-9999-4999-8999-999999999905",
+            };
+          });
+          if (retryOpIds.length > 0 && shouldDropRetryResponse) {
+            shouldDropRetryResponse = false;
+            throw new TypeError("Network response dropped after server commit");
+          }
+          return { results };
+        },
+      }),
+    ).rejects.toThrow("Network response dropped");
+
+    const secondFlush = await flushOfflineNoteDrafts({
+      spaceId: SPACE_A,
+      pushSyncOps: async (ops) => ({
+        results: ops.map((op) => {
+          if (op.kind !== "note.upsert") {
+            return { clientOpId: op.clientOpId, status: "applied" as const };
+          }
+          retryOpIds.push(op.clientOpId);
+          if (seenOpIds.has(op.clientOpId)) {
+            return {
+              clientOpId: op.clientOpId,
+              status: "applied" as const,
+              entityId: "99999999-9999-4999-8999-999999999905",
+            };
+          }
+          return {
+            clientOpId: op.clientOpId,
+            status: "conflict" as const,
+            reason: "slug_conflict",
+            message: "Duplicate slug created under a new clientOpId",
+          };
+        }),
+      }),
+    });
+
+    expect(retryOpIds).toHaveLength(2);
+    expect(retryOpIds[1]).toBe(retryOpIds[0]);
+    expect(secondFlush.flushedCount).toBe(1);
+    expect(secondFlush.conflictCount).toBe(0);
+    expect(await listOfflineNoteDrafts(SPACE_A)).toEqual([]);
+  });
+
+  test("saves Reflection Note without deleted source citation when review.recordEvents rejects with subject_not_found", async () => {
+    await ensureOfflineSpace(SPACE_A, OWNER_A);
+    const healthyNoteId = "77777777-7777-4777-8777-777777777721";
+    const createdPayloads: {
+      readonly bodyMarkdown: string;
+      readonly links?: readonly unknown[];
+    }[] = [];
+
+    const createInputSchema = z.object({
+      title: z.string(),
+      slug: z.string(),
+      bodyMarkdown: z.string(),
+      links: z.array(z.unknown()).optional(),
+    });
+    const recordInputSchema = z.object({
+      events: z.array(z.object({ clientEventId: z.string() })),
+    });
+
+    Reflect.set(
+      globalThis,
+      "fetch",
+      async (input: string | URL | Request, init?: RequestInit) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.includes("/trpc/review.recordEvents")) {
+          const parsed = recordInputSchema.parse(readTrpcInput(url, init));
+          return trpcOk({
+            outcomes: parsed.events.map((ev) => ({
+              clientEventId: ev.clientEventId,
+              status: "rejected",
+              reason: "subject_not_found",
+              message: "Learning subject not found",
+            })),
+          });
+        }
+        if (url.includes("/trpc/notes.create")) {
+          const parsed = createInputSchema.parse(readTrpcInput(url, init));
+          createdPayloads.push(parsed);
+          return trpcOk({
+            note: {
+              id: "99999999-9999-4999-8999-999999999921",
+              spaceId: SPACE_A,
+              title: parsed.title,
+              slug: parsed.slug,
+              bodyMarkdown: parsed.bodyMarkdown,
+              syncSeq: 1,
+              syncXid: 1,
+              createdAt: "2026-12-07T12:00:00.000Z",
+              updatedAt: "2026-12-07T12:00:00.000Z",
+            },
+            outgoingLinks: [],
+            backlinks: [],
+          });
+        }
+        return trpcOk({});
+      },
+    );
+
+    const saved = await submitReflectWithCitation({
+      spaceId: SPACE_A,
+      ownerId: OWNER_A,
+      readSessionIdentity: async () => ({
+        kind: "authenticated",
+        userId: OWNER_A,
+      }),
+      item: {
+        subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+        text: "Deleted before save",
+        note: null,
+        title: "Source Book",
+        author: null,
+        documentId: null,
+        lastReflectedAt: null,
+        createdAt: "2026-11-28T10:00:00.000Z",
+      },
+      title: "Deleted source reflection",
+      bodyMarkdown: `Still connects to [Healthy Note](almetia://note/${healthyNoteId}).`,
+    });
+
+    expect(saved.mode).toBe("online");
+    expect(saved.reviewEventStatus).toBe("skipped_subject_not_found");
+    expect(createdPayloads).toHaveLength(1);
+    expect(createdPayloads[0]?.links).toBeUndefined();
+    expect(createdPayloads[0]?.bodyMarkdown).toBe(
+      `Still connects to [Healthy Note](almetia://note/${healthyNoteId}).`,
+    );
+  });
+
+  test("online submitReflectWithCitation preserves healthy source link when only a secondary mention is deleted", async () => {
+    await ensureOfflineSpace(SPACE_A, OWNER_A);
+    const deletedNoteId = "77777777-7777-4777-8777-777777777722";
+    const createInputSchema = z.object({
+      title: z.string(),
+      slug: z.string(),
+      bodyMarkdown: z.string(),
+      links: z.array(z.unknown()).optional(),
+    });
+    const recordInputSchema = z.object({
+      events: z.array(z.object({ clientEventId: z.string() })),
+    });
+    let savedBody = "";
+    let savedLinks: readonly unknown[] | undefined;
+
+    Reflect.set(
+      globalThis,
+      "fetch",
+      async (input: string | URL | Request, init?: RequestInit) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.includes("/trpc/review.recordEvents")) {
+          const parsed = recordInputSchema.parse(readTrpcInput(url, init));
+          return trpcOk({
+            outcomes: parsed.events.map((ev) => ({
+              clientEventId: ev.clientEventId,
+              status: "recorded",
+              eventId: "88888888-8888-4888-8888-888888888822",
+            })),
+          });
+        }
+        if (url.includes("/trpc/notes.create")) {
+          const parsed = createInputSchema.parse(readTrpcInput(url, init));
+          const citesDeletedNote = parseNoteReferences(
+            parsed.bodyMarkdown,
+          ).some((ref) => ref.toType === "note" && ref.toId === deletedNoteId);
+          if (citesDeletedNote) {
+            return new Response(
+              JSON.stringify({
+                error: {
+                  json: {
+                    message: "Linked target not found in this Space",
+                    code: -32004,
+                    data: { code: "NOT_FOUND", httpStatus: 404 },
+                  },
+                },
+              }),
+              { status: 404, headers: { "content-type": "application/json" } },
+            );
+          }
+          savedBody = parsed.bodyMarkdown;
+          savedLinks = parsed.links;
+          return trpcOk({
+            note: {
+              id: "99999999-9999-4999-8999-999999999922",
+              spaceId: SPACE_A,
+              title: parsed.title,
+              slug: parsed.slug,
+              bodyMarkdown: parsed.bodyMarkdown,
+              syncSeq: 1,
+              syncXid: 1,
+              createdAt: "2026-12-07T12:00:00.000Z",
+              updatedAt: "2026-12-07T12:00:00.000Z",
+            },
+            outgoingLinks: [],
+            backlinks: [],
+          });
+        }
+        return trpcOk({});
+      },
+    );
+
+    const saved = await submitReflectWithCitation({
+      spaceId: SPACE_A,
+      ownerId: OWNER_A,
+      readSessionIdentity: async () => ({
+        kind: "authenticated",
+        userId: OWNER_A,
+      }),
+      item: {
+        subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+        text: "Healthy source highlight",
+        note: null,
+        title: "Source Book",
+        author: null,
+        documentId: null,
+        lastReflectedAt: null,
+        createdAt: "2026-11-28T10:00:00.000Z",
+      },
+      title: "Online mixed recovery",
+      bodyMarkdown: `Links to [Gone Note](almetia://note/${deletedNoteId}).`,
+    });
+
+    expect(saved.mode).toBe("online");
+    expect(savedLinks).toEqual([
+      { toType: "highlight", toId: HIGHLIGHT_1, relation: "supports" },
+    ]);
+    expect(savedBody).toBe(
+      `Links to Gone Note.\n\n[Source](almetia://highlight/${HIGHLIGHT_1}?rel=supports)`,
+    );
+  });
+
+  test("rejects a full-length Reflection before calling review.recordEvents when the durable source citation exceeds NOTE_BODY_MAX_LENGTH", async () => {
+    await ensureOfflineSpace(SPACE_A, OWNER_A);
+    let fetchCalls = 0;
+    Reflect.set(globalThis, "fetch", async () => {
+      fetchCalls += 1;
+      return trpcOk({});
+    });
+
+    await expect(
+      submitReflectWithCitation({
+        spaceId: SPACE_A,
+        ownerId: OWNER_A,
+        readSessionIdentity: async () => ({
+          kind: "authenticated",
+          userId: OWNER_A,
+        }),
+        item: {
+          subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+          text: "Long body test",
+          note: null,
+          title: "Source Book",
+          author: null,
+          documentId: null,
+          lastReflectedAt: null,
+          createdAt: "2026-11-28T10:00:00.000Z",
+        },
+        title: "Near max length reflection",
+        bodyMarkdown: "x".repeat(NOTE_BODY_MAX_LENGTH - 5),
+      }),
+    ).rejects.toThrow(/source citation/i);
+    expect(fetchCalls).toBe(0);
+  });
+
+  test("inserts a canonical Note source citation for Note-subject Reflections", async () => {
+    await ensureOfflineSpace(SPACE_A, OWNER_A);
+    const sourceNoteId = "77777777-7777-4777-8777-777777777723";
+    const createInputSchema = z.object({
+      title: z.string(),
+      slug: z.string(),
+      bodyMarkdown: z.string(),
+      links: z.array(z.unknown()).optional(),
+    });
+    const recordInputSchema = z.object({
+      events: z.array(z.object({ clientEventId: z.string() })),
+    });
+    let savedBody = "";
+    let savedLinks: readonly unknown[] | undefined;
+
+    Reflect.set(
+      globalThis,
+      "fetch",
+      async (input: string | URL | Request, init?: RequestInit) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.includes("/trpc/review.recordEvents")) {
+          const parsed = recordInputSchema.parse(readTrpcInput(url, init));
+          return trpcOk({
+            outcomes: parsed.events.map((ev) => ({
+              clientEventId: ev.clientEventId,
+              status: "recorded",
+              eventId: "88888888-8888-4888-8888-888888888823",
+            })),
+          });
+        }
+        if (url.includes("/trpc/notes.create")) {
+          const parsed = createInputSchema.parse(readTrpcInput(url, init));
+          savedBody = parsed.bodyMarkdown;
+          savedLinks = parsed.links;
+          return trpcOk({
+            note: {
+              id: "99999999-9999-4999-8999-999999999923",
+              spaceId: SPACE_A,
+              title: parsed.title,
+              slug: parsed.slug,
+              bodyMarkdown: parsed.bodyMarkdown,
+              syncSeq: 1,
+              syncXid: 1,
+              createdAt: "2026-12-07T12:00:00.000Z",
+              updatedAt: "2026-12-07T12:00:00.000Z",
+            },
+            outgoingLinks: [],
+            backlinks: [],
+          });
+        }
+        return trpcOk({});
+      },
+    );
+
+    const saved = await submitReflectWithCitation({
+      spaceId: SPACE_A,
+      ownerId: OWNER_A,
+      readSessionIdentity: async () => ({
+        kind: "authenticated",
+        userId: OWNER_A,
+      }),
+      item: {
+        subject: { kind: "note", noteId: sourceNoteId },
+        text: "Original evergreen note",
+        note: null,
+        title: "Evergreen Synthesis",
+        author: null,
+        documentId: null,
+        lastReflectedAt: null,
+        createdAt: "2026-11-28T10:00:00.000Z",
+      },
+      title: "Follow-up synthesis",
+      bodyMarkdown: "Extends the earlier argument.",
+    });
+
+    expect(saved.mode).toBe("online");
+    expect(savedLinks).toEqual([
+      { toType: "note", toId: sourceNoteId, relation: "supports" },
+    ]);
+    expect(savedBody).toBe(
+      `Extends the earlier argument.\n\n[Source](almetia://note/${sourceNoteId}?rel=supports)`,
+    );
+  });
+
+  test("preserves Reflect recovery metadata when subject_not_found falls back offline and a secondary mention is also deleted", async () => {
+    await ensureOfflineSpace(SPACE_A, OWNER_A);
+    const deletedNoteId = "77777777-7777-4777-8777-777777777724";
+    const recordInputSchema = z.object({
+      events: z.array(z.object({ clientEventId: z.string() })),
+    });
+
+    Reflect.set(
+      globalThis,
+      "fetch",
+      async (input: string | URL | Request, init?: RequestInit) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.includes("/trpc/review.recordEvents")) {
+          const parsed = recordInputSchema.parse(readTrpcInput(url, init));
+          return trpcOk({
+            outcomes: parsed.events.map((ev) => ({
+              clientEventId: ev.clientEventId,
+              status: "rejected",
+              reason: "subject_not_found",
+              message: "Learning subject not found",
+            })),
+          });
+        }
+        if (url.includes("/trpc/notes.create")) {
+          throw new TypeError("Failed to fetch");
+        }
+        return trpcOk({});
+      },
+    );
+
+    const saved = await submitReflectWithCitation({
+      spaceId: SPACE_A,
+      ownerId: OWNER_A,
+      readSessionIdentity: async () => ({
+        kind: "authenticated",
+        userId: OWNER_A,
+      }),
+      item: {
+        subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+        text: "Deleted source highlight",
+        note: null,
+        title: "Source Book",
+        author: null,
+        documentId: null,
+        lastReflectedAt: null,
+        createdAt: "2026-11-28T10:00:00.000Z",
+      },
+      title: "Offline after subject_not_found",
+      bodyMarkdown: `Cites [Also Deleted](almetia://note/${deletedNoteId}).`,
+    });
+
+    expect(saved.mode).toBe("offline");
+    expect(saved.reviewEventStatus).toBe("skipped_subject_not_found");
+
+    const pushedBodies: string[] = [];
+    const pushedLinks: (readonly unknown[] | undefined)[] = [];
+    const flush = await flushOfflineNoteDrafts({
+      spaceId: SPACE_A,
+      pushSyncOps: async (ops) => ({
+        results: ops.map((op) => {
+          if (op.kind !== "note.upsert") {
+            return { clientOpId: op.clientOpId, status: "applied" as const };
+          }
+          const bodyMarkdown = op.bodyMarkdown ?? "";
+          pushedBodies.push(bodyMarkdown);
+          pushedLinks.push(op.links);
+          if (
+            parseNoteReferences(bodyMarkdown).length > 0 ||
+            (op.links?.length ?? 0) > 0
+          ) {
+            return {
+              clientOpId: op.clientOpId,
+              status: "rejected" as const,
+              reason: "not_found",
+              message: "Linked target not found in this Space",
+            };
+          }
+          return {
+            clientOpId: op.clientOpId,
+            status: "applied" as const,
+            entityId: "99999999-9999-4999-8999-999999999924",
+          };
+        }),
+      }),
+    });
+
+    expect(flush.flushedCount).toBe(1);
+    expect(flush.errorCount).toBe(0);
+    expect(pushedBodies).toEqual([
+      `Cites [Also Deleted](almetia://note/${deletedNoteId}).`,
+      "Cites Also Deleted.",
+    ]);
+    expect(pushedLinks).toEqual([undefined, undefined]);
+  });
+
+  test("inserts the Reflect source citation outside an unclosed Markdown code fence so parseNoteReferences and recovery still see it", () => {
+    const bodyWithUnclosedFence = "Notes:\n```ts\nconst spacing = true;";
+    const cited = ensureReflectSourceCitation(bodyWithUnclosedFence, {
+      kind: "highlight",
+      highlightId: HIGHLIGHT_1,
+    });
+
+    expect(cited.citationInserted).toBe(true);
+    expect(parseNoteReferences(cited.bodyMarkdown)).toEqual([
+      expect.objectContaining({
+        label: "Source",
+        toType: "highlight",
+        toId: HIGHLIGHT_1,
+        relation: "supports",
+      }),
+    ]);
+
+    const stripped = stripNoteReferences(cited.bodyMarkdown, {
+      targetKeys: new Set([`highlight:${HIGHLIGHT_1}`]),
+      removeTrailingAutoSourceKey: `highlight:${HIGHLIGHT_1}`,
+    });
+    expect(stripped).toBe(bodyWithUnclosedFence);
+  });
+
+  test("preserves Reflect recovery metadata across offline NoteEditor edits and recomputes recovery body from edited text", async () => {
+    await ensureOfflineSpace(SPACE_A, OWNER_A);
+    const sourceLink = {
+      toType: "highlight" as const,
+      toId: HIGHLIGHT_1,
+      relation: "supports" as const,
+    };
+    const deletedNoteId = "77777777-7777-4777-8777-777777777725";
+
+    const queuedNormal = await saveOfflineNoteDraft({
+      spaceId: SPACE_A,
+      title: "Queued reflection",
+      slug: "queued-reflection",
+      bodyMarkdown: `Initial thought.\n\n[Source](almetia://highlight/${HIGHLIGHT_1}?rel=supports)`,
+      links: [sourceLink],
+    });
+    const editedNormal = await saveOfflineNoteDraft({
+      spaceId: SPACE_A,
+      draftKey: queuedNormal.draftKey,
+      noteId: null,
+      title: "Queued reflection",
+      slug: queuedNormal.slug,
+      bodyMarkdown: `Edited thought.\n\n[Source](almetia://highlight/${HIGHLIGHT_1}?rel=contradicts)`,
+    });
+    expect(editedNormal.links).toEqual([
+      { toType: "highlight", toId: HIGHLIGHT_1, relation: "contradicts" },
+    ]);
+
+    const queuedSourceDeleted = await saveOfflineNoteDraft({
+      spaceId: SPACE_A,
+      title: "Source-deleted reflection",
+      slug: "source-deleted-reflection",
+      bodyMarkdown: `Draft.\n\n[Source](almetia://highlight/${HIGHLIGHT_1}?rel=supports)`,
+      links: [sourceLink],
+      initialRecovery: {
+        stage: "stripped_all",
+        bodyMarkdown: "Draft.",
+        includeLinks: false,
+      },
+    });
+    await saveOfflineNoteDraft({
+      spaceId: SPACE_A,
+      draftKey: queuedSourceDeleted.draftKey,
+      noteId: null,
+      title: "Source-deleted reflection",
+      slug: queuedSourceDeleted.slug,
+      bodyMarkdown: `Edited draft with [Broken](almetia://note/${deletedNoteId}).`,
+    });
+
+    const pushedInitialLinksBySlug = new Map<
+      string,
+      readonly {
+        readonly toType: string;
+        readonly toId: string;
+        readonly relation?: string;
+      }[]
+    >();
+    const appliedBodiesBySlug = new Map<string, string>();
+    const flush = await flushOfflineNoteDrafts({
+      spaceId: SPACE_A,
+      pushSyncOps: async (ops) => ({
+        results: ops.map((op) => {
+          if (op.kind !== "note.upsert") {
+            return { clientOpId: op.clientOpId, status: "applied" as const };
+          }
+          if (!pushedInitialLinksBySlug.has(op.slug)) {
+            pushedInitialLinksBySlug.set(op.slug, op.links ?? []);
+          }
+          const bodyMarkdown = op.bodyMarkdown ?? "";
+          if (
+            parseNoteReferences(bodyMarkdown).length > 0 ||
+            (op.links?.length ?? 0) > 0
+          ) {
+            return {
+              clientOpId: op.clientOpId,
+              status: "rejected" as const,
+              reason: "not_found",
+              message: "Linked target not found in this Space",
+            };
+          }
+          appliedBodiesBySlug.set(op.slug, bodyMarkdown);
+          return {
+            clientOpId: op.clientOpId,
+            status: "applied" as const,
+            entityId:
+              op.slug === queuedNormal.slug
+                ? "99999999-9999-4999-8999-999999999925"
+                : "99999999-9999-4999-8999-999999999926",
+          };
+        }),
+      }),
+    });
+
+    expect(flush.flushedCount).toBe(2);
+    expect(flush.errorCount).toBe(0);
+    expect(pushedInitialLinksBySlug.get(queuedNormal.slug)).toEqual([
+      { toType: "highlight", toId: HIGHLIGHT_1, relation: "contradicts" },
+    ]);
+    expect(appliedBodiesBySlug.get(queuedNormal.slug)).toBe(
+      "Edited thought.\n\nSource",
+    );
+    expect(appliedBodiesBySlug.get(queuedSourceDeleted.slug)).toBe(
+      "Edited draft with Broken.",
+    );
   });
 });

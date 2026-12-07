@@ -176,7 +176,7 @@ smokeTest.describe("Almetia UI axe smoke: review and project pause", () => {
         await signInPortal(page, email);
 
         await page.setViewportSize({ width: 1440, height: 900 });
-        await page.goto("/recall", { waitUntil: "networkidle" });
+        await page.goto("/review", { waitUntil: "networkidle" });
         await expect(page.getByRole("tab", { name: /Recall/i })).toBeVisible();
 
         for (const theme of ["light", "dark"] as const) {
@@ -194,7 +194,7 @@ smokeTest.describe("Almetia UI axe smoke: review and project pause", () => {
             });
             expect(
               violations,
-              `Serious axe issues on /recall (${theme}, ${vp.width}px): ${JSON.stringify(violations)}`,
+              `Serious axe issues on /review (${theme}, ${vp.width}px): ${JSON.stringify(violations)}`,
             ).toEqual([]);
             if (vp.width <= 375) {
               const overflow = await page.evaluate(
@@ -255,7 +255,7 @@ smokeTest.describe("Almetia UI axe smoke: review and project pause", () => {
           page.getByRole("link", { name: "Review Project" }),
         ).toHaveAttribute(
           "href",
-          `/recall?projectId=${savedProject.project.id}`,
+          `/review?projectId=${savedProject.project.id}`,
         );
 
         for (const theme of ["light", "dark"] as const) {
@@ -323,7 +323,7 @@ smokeTest.describe("Almetia UI axe smoke: review and project pause", () => {
   );
 
   smokeTest(
-    "seeded user reviews Pending Agent Grades on /recall with Adjust and Dismiss in light and dark at 1440px and 375px with 0 axe errors and 0 /v1 calls [criterion:B21-UI-1] [control:b21-ui-pending-grades]",
+    "seeded user reviews Pending Agent Grades on /review with Adjust and Dismiss in light and dark at 1440px and 375px with 0 axe errors and 0 /v1 calls [criterion:B21-UI-1] [control:b21-ui-pending-grades]",
     async ({ page }) => {
       const unique = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       const email = `ui-smoke-b21-${unique}@almetia.test`;
@@ -491,7 +491,7 @@ smokeTest.describe("Almetia UI axe smoke: review and project pause", () => {
 
         await signInPortal(page, email);
         await page.setViewportSize({ width: 1440, height: 900 });
-        await page.goto("/recall", { waitUntil: "networkidle" });
+        await page.goto("/review", { waitUntil: "networkidle" });
 
         await expect(
           page.getByRole("heading", { name: "Pending Agent Grades" }),
@@ -513,7 +513,7 @@ smokeTest.describe("Almetia UI axe smoke: review and project pause", () => {
             });
             expect(
               violations,
-              `Serious axe issues on /recall pending grades (${theme}, ${vp.width}px): ${JSON.stringify(violations)}`,
+              `Serious axe issues on /review pending grades (${theme}, ${vp.width}px): ${JSON.stringify(violations)}`,
             ).toEqual([]);
             if (vp.width <= 375) {
               const overflow = await page.evaluate(

@@ -72,13 +72,28 @@ import {
 import type { Route } from "next";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { Fragment, type RefObject, useEffect, useRef, useState } from "react";
+import {
+  createContext,
+  Fragment,
+  type RefObject,
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import {
   signOutAccount,
   subscribeOfflineAuthSignOutCleanup,
 } from "@/lib/auth/sign-in";
 
 export type NavBadgeKey = "inbox" | "review";
+
+const ShortcutHelpTriggerContext = createContext<(() => void) | null>(null);
+
+export function useAppShellShortcutHelp(): (() => void) | null {
+  return useContext(ShortcutHelpTriggerContext);
+}
 
 export interface NavItem {
   readonly id: string;
@@ -134,7 +149,7 @@ export const NAV_GROUPS: readonly NavGroup[] = [
     items: [
       {
         id: "review",
-        href: "/recall",
+        href: "/review",
         label: "Review",
         icon: Sparkles,
         keywords: ["recall", "rediscover", "reflect", "fsrs", "daily review"],
@@ -241,6 +256,13 @@ export function resolveShellNav(pathname: string, item: NavItem): boolean {
       pathname === "/search" ||
       pathname.startsWith("/search/") ||
       pathname === "/brain"
+    );
+  }
+  if (item.href === "/review") {
+    return (
+      pathname === "/review" ||
+      pathname.startsWith("/review/") ||
+      pathname === "/recall"
     );
   }
   return pathname === item.href || pathname.startsWith(`${item.href}/`);
@@ -1001,16 +1023,24 @@ export function AppShell({
     setDrawerOpen(next);
   }
 
-  function openShortcutsHelp(source: "page" | "palette" | "drawer" = "page") {
-    const sections =
-      source === "palette"
-        ? prePaletteHelpRef.current
-        : source === "drawer"
-          ? preDrawerHelpRef.current
-          : listShortcutHelp();
-    setHelpSections(sections);
-    setHelpOpen(true);
-  }
+  const openShortcutsHelp = useCallback(
+    (source: "page" | "palette" | "drawer" = "page") => {
+      const sections =
+        source === "palette"
+          ? prePaletteHelpRef.current
+          : source === "drawer"
+            ? preDrawerHelpRef.current
+            : listShortcutHelp();
+      setHelpSections(sections);
+      setHelpOpen(true);
+    },
+    [],
+  );
+
+  const openPageShortcutsHelp = useCallback(
+    () => openShortcutsHelp("page"),
+    [openShortcutsHelp],
+  );
 
   function handleHelpOpenChange(next: boolean) {
     setHelpOpen(next);
@@ -1134,7 +1164,9 @@ export function AppShell({
       />
 
       <main className="min-w-0 flex-1 px-4 pt-6 pb-[calc(2rem+env(safe-area-inset-bottom))] sm:px-6 md:px-10 md:py-8">
-        <div className="mx-auto max-w-5xl">{children}</div>
+        <ShortcutHelpTriggerContext.Provider value={openPageShortcutsHelp}>
+          <div className="mx-auto max-w-5xl">{children}</div>
+        </ShortcutHelpTriggerContext.Provider>
       </main>
 
       <CommandPaletteDialog

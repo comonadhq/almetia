@@ -3,6 +3,9 @@
 import {
   allocateAvailableNoteSlug,
   type LearningSubject,
+  type NoteLinkInput,
+  NoteLinkInputSchema,
+  parseNoteReferences,
   type ReviewEventInput,
   ReviewEventInputSchema,
   SYNC_PUSH_MAX_BATCH_SIZE,
@@ -32,6 +35,30 @@ export type OfflineNoteDraftStatus = z.infer<
   typeof OfflineNoteDraftStatusSchema
 >;
 
+const OfflineNoteLinksSchema = z.array(NoteLinkInputSchema).max(50);
+
+export const OfflineNoteDraftRecoveryStageSchema = z.enum([
+  "stripped_source",
+  "stripped_source_deleted",
+  "stripped_non_source",
+  "stripped_all",
+]);
+export type OfflineNoteDraftRecoveryStage = z.infer<
+  typeof OfflineNoteDraftRecoveryStageSchema
+>;
+export type ReflectRecoveryAttemptStage =
+  "initial" | OfflineNoteDraftRecoveryStage;
+
+export const OfflineNoteDraftRecoverySchema = z.object({
+  stage: OfflineNoteDraftRecoveryStageSchema,
+  clientOpId: z.string().min(1),
+  bodyMarkdown: z.string(),
+  includeLinks: z.boolean(),
+});
+export type OfflineNoteDraftRecovery = z.infer<
+  typeof OfflineNoteDraftRecoverySchema
+>;
+
 export const OfflineNoteDraftSchema = z.object({
   draftKey: z.string().min(1),
   spaceId: z.string().min(1),
@@ -40,6 +67,8 @@ export const OfflineNoteDraftSchema = z.object({
   title: z.string(),
   slug: z.string().min(1),
   bodyMarkdown: z.string(),
+  links: OfflineNoteLinksSchema.optional(),
+  recovery: OfflineNoteDraftRecoverySchema.optional(),
   baseSyncSeq: z.number().int().nonnegative().optional(),
   baseUpdatedAt: z.string().min(1).optional(),
   updatedAt: z.string().min(1),
@@ -96,6 +125,9 @@ export interface SaveOfflineNoteDraftInput {
   readonly title: string;
   readonly slug: string;
   readonly bodyMarkdown: string;
+  readonly links?: readonly NoteLinkInput[] | undefined;
+  readonly initialRecovery?:
+    Omit<OfflineNoteDraftRecovery, "clientOpId"> | undefined;
   readonly baseSyncSeq?: number | undefined;
   readonly baseUpdatedAt?: string | undefined;
   readonly clientOpId?: string | undefined;
@@ -245,6 +277,190 @@ export function buildReviewCacheKey(
   projectId?: string | null | undefined,
 ): string {
   return `${spaceId}:${projectId !== undefined && projectId !== null && projectId.length > 0 ? projectId : "all"}`;
+}
+
+export function isMissingLinkTargetError(
+  error: {
+    readonly reason?: string | undefined;
+    readonly message?: string | undefined;
+  },
+  options: {
+    readonly hasLinks: boolean;
+    readonly isNewNote: boolean;
+  },
+): boolean {
+  if (!options.isNewNote || !options.hasLinks) {
+    return false;
+  }
+  const normalizedMessage = (error.message ?? "").toLowerCase();
+  if (normalizedMessage.includes("linked target")) {
+    return true;
+  }
+  return (
+    error.reason === "not_found" &&
+    !normalizedMessage.includes("note not found")
+  );
+}
+
+export interface StripNoteReferencesOptions {
+  readonly targetKeys?: ReadonlySet<string> | undefined;
+  readonly excludeTargetKeys?: ReadonlySet<string> | undefined;
+  readonly removeTrailingAutoSourceKey?: string | undefined;
+}
+
+export function stripNoteReferences(
+  markdown: string,
+  options?: StripNoteReferencesOptions | undefined,
+): string {
+  const targetKeys = options?.targetKeys;
+  const excludeTargetKeys = options?.excludeTargetKeys;
+  const removeTrailingAutoSourceKey = options?.removeTrailingAutoSourceKey;
+  const refs = parseNoteReferences(markdown).filter((ref) => {
+    const key = `${ref.toType}:${ref.toId}`;
+    if (targetKeys !== undefined && !targetKeys.has(key)) {
+      return false;
+    }
+    if (excludeTargetKeys !== undefined && excludeTargetKeys.has(key)) {
+      return false;
+    }
+    return true;
+  });
+  if (refs.length === 0) {
+    return markdown;
+  }
+
+  let output = "";
+  let cursor = 0;
+  for (const ref of refs) {
+    const key = `${ref.toType}:${ref.toId}`;
+    const lineStart = markdown.lastIndexOf("\n", ref.startOffset - 1) + 1;
+    const beforeOnLine = markdown.slice(lineStart, ref.startOffset);
+    const afterRef = markdown.slice(ref.endOffset);
+    const isAutoSourceRef =
+      removeTrailingAutoSourceKey !== undefined &&
+      key === removeTrailingAutoSourceKey &&
+      ref.label === "Source" &&
+      ref.relation === "supports";
+    const isTrailingAutoSource =
+      isAutoSourceRef &&
+      beforeOnLine.length === 0 &&
+      afterRef.trim().length === 0;
+    const isLeadingAutoSource =
+      isAutoSourceRef &&
+      ref.startOffset === 0 &&
+      (afterRef.startsWith("\n\n") || afterRef.startsWith("\n"));
+
+    if (isTrailingAutoSource) {
+      let cutStart = lineStart;
+      if (cutStart >= 2 && markdown.slice(cutStart - 2, cutStart) === "\n\n") {
+        cutStart -= 2;
+      } else if (cutStart >= 1 && markdown[cutStart - 1] === "\n") {
+        cutStart -= 1;
+      }
+      output += markdown.slice(cursor, Math.max(cursor, cutStart));
+      cursor = markdown.length;
+    } else if (isLeadingAutoSource) {
+      cursor = afterRef.startsWith("\n\n")
+        ? ref.endOffset + 2
+        : ref.endOffset + 1;
+    } else {
+      output += markdown.slice(cursor, ref.startOffset) + ref.label;
+      cursor = ref.endOffset;
+    }
+  }
+  output += markdown.slice(cursor);
+  return output;
+}
+
+export interface ReflectRecoveryCandidate {
+  readonly stage: OfflineNoteDraftRecoveryStage;
+  readonly bodyMarkdown: string;
+  readonly includeLinks: boolean;
+}
+
+export function computeNextReflectRecoveryStep(params: {
+  readonly originalBodyMarkdown: string;
+  readonly sourceLinks: readonly NoteLinkInput[];
+  readonly currentStage: ReflectRecoveryAttemptStage;
+}): ReflectRecoveryCandidate | null {
+  if (params.sourceLinks.length === 0) {
+    return null;
+  }
+  const sourceKeys = new Set(
+    params.sourceLinks.map(
+      (link) => `${link.toType}:${link.toId.toLowerCase()}`,
+    ),
+  );
+  const firstSource = params.sourceLinks[0];
+  const autoSourceKey =
+    params.sourceLinks.length === 1 && firstSource !== undefined
+      ? `${firstSource.toType}:${firstSource.toId.toLowerCase()}`
+      : undefined;
+  const allRefs = parseNoteReferences(params.originalBodyMarkdown);
+  const hasNonSourceRefs = allRefs.some(
+    (ref) => !sourceKeys.has(`${ref.toType}:${ref.toId}`),
+  );
+
+  switch (params.currentStage) {
+    case "initial": {
+      const strippedSource = stripNoteReferences(params.originalBodyMarkdown, {
+        targetKeys: sourceKeys,
+        removeTrailingAutoSourceKey: autoSourceKey,
+      });
+      if (!hasNonSourceRefs) {
+        return {
+          stage: "stripped_all",
+          bodyMarkdown: strippedSource,
+          includeLinks: false,
+        };
+      }
+      return {
+        stage: "stripped_source",
+        bodyMarkdown: strippedSource,
+        includeLinks: false,
+      };
+    }
+    case "stripped_source": {
+      const strippedNonSource = stripNoteReferences(
+        params.originalBodyMarkdown,
+        {
+          excludeTargetKeys: sourceKeys,
+        },
+      );
+      if (strippedNonSource === params.originalBodyMarkdown) {
+        const strippedAll = stripNoteReferences(params.originalBodyMarkdown, {
+          removeTrailingAutoSourceKey: autoSourceKey,
+        });
+        return {
+          stage: "stripped_all",
+          bodyMarkdown: strippedAll,
+          includeLinks: false,
+        };
+      }
+      return {
+        stage: "stripped_non_source",
+        bodyMarkdown: strippedNonSource,
+        includeLinks: true,
+      };
+    }
+    case "stripped_source_deleted":
+    case "stripped_non_source": {
+      const strippedAll = stripNoteReferences(params.originalBodyMarkdown, {
+        removeTrailingAutoSourceKey: autoSourceKey,
+      });
+      return {
+        stage: "stripped_all",
+        bodyMarkdown: strippedAll,
+        includeLinks: false,
+      };
+    }
+    case "stripped_all":
+      return null;
+    default: {
+      const unhandled: never = params.currentStage;
+      return unhandled;
+    }
+  }
 }
 
 function reviewSubjectKey(subject: LearningSubject): string {
@@ -1098,39 +1314,45 @@ export function createOfflineStore(options?: {
     let errorCount = 0;
     const appliedNotes: AppliedOfflineNote[] = [];
 
-    for (
-      let offset = 0;
-      offset < queued.length;
-      offset += SYNC_PUSH_MAX_BATCH_SIZE
-    ) {
-      if (
-        generation !== startGeneration ||
-        (await backend.getMeta(ACTIVE_SPACE_KEY)) !== params.spaceId
-      ) {
-        break;
-      }
-      const batch = queued.slice(offset, offset + SYNC_PUSH_MAX_BATCH_SIZE);
-      const ops: SyncPushOpInput[] = batch.map((draft) => ({
-        clientOpId: draft.clientOpId,
-        kind: "note.upsert",
-        ...(draft.noteId !== null
-          ? { noteId: draft.noteId }
-          : { createOnly: true }),
-        title: draft.title,
-        slug: draft.slug,
-        bodyMarkdown: draft.bodyMarkdown,
-        ...(draft.baseSyncSeq !== undefined
-          ? { baseSyncSeq: draft.baseSyncSeq }
-          : {}),
-        ...(draft.baseUpdatedAt !== undefined
-          ? { baseUpdatedAt: draft.baseUpdatedAt }
-          : {}),
-      }));
+    interface FlushAttemptDescriptor {
+      readonly draft: OfflineNoteDraft;
+      readonly sentOpId: string;
+      readonly sentBodyMarkdown: string;
+      readonly includeLinks: boolean;
+      readonly stage: ReflectRecoveryAttemptStage;
+    }
 
-      const response = await params.pushSyncOps(ops);
-      const resultsByOpId = new Map(
-        response.results.map((result) => [result.clientOpId, result]),
-      );
+    const buildPushOp = (entry: FlushAttemptDescriptor): SyncPushOpInput => ({
+      clientOpId: entry.sentOpId,
+      kind: "note.upsert",
+      ...(entry.draft.noteId !== null
+        ? { noteId: entry.draft.noteId }
+        : { createOnly: true }),
+      title: entry.draft.title,
+      slug: entry.draft.slug,
+      bodyMarkdown: entry.sentBodyMarkdown,
+      ...(entry.includeLinks &&
+      entry.draft.links !== undefined &&
+      entry.draft.links.length > 0
+        ? { links: [...entry.draft.links] }
+        : {}),
+      ...(entry.draft.baseSyncSeq !== undefined
+        ? { baseSyncSeq: entry.draft.baseSyncSeq }
+        : {}),
+      ...(entry.draft.baseUpdatedAt !== undefined
+        ? { baseUpdatedAt: entry.draft.baseUpdatedAt }
+        : {}),
+    });
+
+    const applyBatchResults = async (
+      entries: readonly FlushAttemptDescriptor[],
+      resultsByOpId: ReadonlyMap<string, SyncPushNoteOpResult>,
+    ): Promise<{
+      readonly continued: boolean;
+      readonly nextRetries: readonly FlushAttemptDescriptor[];
+    }> => {
+      const nextRetries: FlushAttemptDescriptor[] = [];
+
       const continued = await enqueueMutation(async () => {
         if (
           generation !== startGeneration ||
@@ -1143,15 +1365,16 @@ export function createOfflineStore(options?: {
           currentDrafts.map((entry) => [entry.draftKey, entry]),
         );
 
-        for (const draft of batch) {
+        for (const entry of entries) {
           if (generation !== startGeneration) {
             return false;
           }
+          const { draft, sentOpId, sentBodyMarkdown } = entry;
           const latest = latestByKey.get(draft.draftKey);
           if (latest === undefined) {
             continue;
           }
-          const result = resultsByOpId.get(draft.clientOpId);
+          const result = resultsByOpId.get(sentOpId);
           if (result === undefined) {
             continue;
           }
@@ -1195,7 +1418,7 @@ export function createOfflineStore(options?: {
                 noteId: resolvedId,
                 slug: server?.slug ?? draft.slug,
                 title: server?.title ?? draft.title,
-                bodyMarkdown: server?.bodyMarkdown ?? draft.bodyMarkdown,
+                bodyMarkdown: server?.bodyMarkdown ?? sentBodyMarkdown,
                 ...(server?.syncSeq !== undefined
                   ? { syncSeq: server.syncSeq }
                   : {}),
@@ -1225,7 +1448,7 @@ export function createOfflineStore(options?: {
                   noteId: resolvedId,
                   slug: server?.slug ?? draft.slug,
                   title: server?.title ?? draft.title,
-                  bodyMarkdown: server?.bodyMarkdown ?? draft.bodyMarkdown,
+                  bodyMarkdown: server?.bodyMarkdown ?? sentBodyMarkdown,
                   ...(server?.syncSeq !== undefined
                     ? { syncSeq: server.syncSeq }
                     : {}),
@@ -1250,8 +1473,49 @@ export function createOfflineStore(options?: {
               break;
             }
             case "rejected": {
+              const sourceLinks = draft.links ?? [];
+              const isReflectDraft =
+                draft.noteId === null && sourceLinks.length > 0;
+              const hasExplicitLinks = entry.includeLinks && isReflectDraft;
+              const hasBodyLinks =
+                parseNoteReferences(sentBodyMarkdown).length > 0;
+              const canRecover =
+                isReflectDraft &&
+                entry.stage !== "stripped_all" &&
+                isMissingLinkTargetError(result, {
+                  hasLinks: hasExplicitLinks || hasBodyLinks,
+                  isNewNote: true,
+                });
+              if (canRecover) {
+                const candidate = computeNextReflectRecoveryStep({
+                  originalBodyMarkdown: draft.bodyMarkdown,
+                  sourceLinks,
+                  currentStage: entry.stage,
+                });
+                if (candidate !== null) {
+                  const nextRecovery: OfflineNoteDraftRecovery = {
+                    stage: candidate.stage,
+                    clientOpId: createDraftOpId(),
+                    bodyMarkdown: candidate.bodyMarkdown,
+                    includeLinks: candidate.includeLinks,
+                  };
+                  const persistedDraft: OfflineNoteDraft = {
+                    ...latest,
+                    recovery: nextRecovery,
+                  };
+                  await backend.putDraft(persistedDraft);
+                  nextRetries.push({
+                    draft: persistedDraft,
+                    sentOpId: nextRecovery.clientOpId,
+                    sentBodyMarkdown: nextRecovery.bodyMarkdown,
+                    includeLinks: nextRecovery.includeLinks,
+                    stage: nextRecovery.stage,
+                  });
+                  break;
+                }
+              }
               await backend.putDraft({
-                ...draft,
+                ...latest,
                 status: "error",
                 errorMessage:
                   result.message ?? result.reason ?? "Note sync was rejected.",
@@ -1267,7 +1531,84 @@ export function createOfflineStore(options?: {
         }
         return true;
       });
-      if (!continued) {
+
+      return { continued, nextRetries };
+    };
+
+    for (
+      let offset = 0;
+      offset < queued.length;
+      offset += SYNC_PUSH_MAX_BATCH_SIZE
+    ) {
+      if (
+        generation !== startGeneration ||
+        (await backend.getMeta(ACTIVE_SPACE_KEY)) !== params.spaceId
+      ) {
+        break;
+      }
+      const batch = queued.slice(offset, offset + SYNC_PUSH_MAX_BATCH_SIZE);
+      const initialDescriptors: FlushAttemptDescriptor[] = batch.map(
+        (draft) => {
+          if (draft.recovery !== undefined) {
+            return {
+              draft,
+              sentOpId: draft.recovery.clientOpId,
+              sentBodyMarkdown: draft.recovery.bodyMarkdown,
+              includeLinks: draft.recovery.includeLinks,
+              stage: draft.recovery.stage,
+            };
+          }
+          return {
+            draft,
+            sentOpId: draft.clientOpId,
+            sentBodyMarkdown: draft.bodyMarkdown,
+            includeLinks: draft.links !== undefined && draft.links.length > 0,
+            stage: "initial",
+          };
+        },
+      );
+      const ops: SyncPushOpInput[] = initialDescriptors.map(buildPushOp);
+
+      const response = await params.pushSyncOps(ops);
+      const resultsByOpId = new Map(
+        response.results.map((result) => [result.clientOpId, result]),
+      );
+      let stepResult = await applyBatchResults(
+        initialDescriptors,
+        resultsByOpId,
+      );
+      if (!stepResult.continued) {
+        break;
+      }
+
+      for (
+        let retryAttempt = 0;
+        retryAttempt < 3 && stepResult.nextRetries.length > 0;
+        retryAttempt += 1
+      ) {
+        if (
+          generation !== startGeneration ||
+          (await backend.getMeta(ACTIVE_SPACE_KEY)) !== params.spaceId
+        ) {
+          stepResult = { continued: false, nextRetries: [] };
+          break;
+        }
+        const retryDescriptors = stepResult.nextRetries;
+        const retryOps: SyncPushOpInput[] = retryDescriptors.map(buildPushOp);
+        const retryResponse = await params.pushSyncOps(retryOps);
+        const retryResultsByOpId = new Map(
+          retryResponse.results.map((result) => [result.clientOpId, result]),
+        );
+        stepResult = await applyBatchResults(
+          retryDescriptors,
+          retryResultsByOpId,
+        );
+        if (!stepResult.continued) {
+          break;
+        }
+      }
+
+      if (!stepResult.continued) {
         break;
       }
     }
@@ -1343,6 +1684,89 @@ export function createOfflineStore(options?: {
           }
           resolvedSlug = allocateAvailableNoteSlug(resolvedSlug, occupiedSlugs);
         }
+        const existingDraft = existingDrafts.find(
+          (existing) =>
+            existing.spaceId === input.spaceId &&
+            existing.draftKey === draftKey,
+        );
+        const existingReflectLinks =
+          existingDraft !== undefined &&
+          existingDraft.noteId === null &&
+          (input.noteId ?? null) === null &&
+          existingDraft.links !== undefined &&
+          existingDraft.links.length > 0
+            ? existingDraft.links
+            : undefined;
+        const existingSourceDeleted =
+          existingDraft?.recovery?.stage === "stripped_source_deleted" ||
+          (existingDraft?.recovery?.stage === "stripped_all" &&
+            !existingDraft.recovery.includeLinks);
+
+        let parsedLinks: NoteLinkInput[] | undefined;
+        if (input.links !== undefined) {
+          parsedLinks = OfflineNoteLinksSchema.parse(input.links);
+        } else if (existingReflectLinks !== undefined) {
+          if (existingSourceDeleted) {
+            parsedLinks = [...existingReflectLinks];
+          } else {
+            const editedRefs = parseNoteReferences(input.bodyMarkdown);
+            const sourceTargetKeys = new Set(
+              existingReflectLinks.map(
+                (link) => `${link.toType}:${link.toId.toLowerCase()}`,
+              ),
+            );
+            const seenRefreshed = new Set<string>();
+            const refreshedLinks: NoteLinkInput[] = [];
+            for (const ref of editedRefs) {
+              const targetKey = `${ref.toType}:${ref.toId}`;
+              if (!sourceTargetKeys.has(targetKey)) {
+                continue;
+              }
+              const edgeKey = `${targetKey}:${ref.relation}`;
+              if (seenRefreshed.has(edgeKey)) {
+                continue;
+              }
+              seenRefreshed.add(edgeKey);
+              refreshedLinks.push({
+                toType: ref.toType,
+                toId: ref.toId,
+                relation: ref.relation,
+              });
+            }
+            parsedLinks =
+              refreshedLinks.length > 0 ? refreshedLinks : undefined;
+          }
+        }
+
+        let parsedRecovery: OfflineNoteDraftRecovery | undefined;
+        if (input.initialRecovery !== undefined) {
+          parsedRecovery = OfflineNoteDraftRecoverySchema.parse({
+            ...input.initialRecovery,
+            clientOpId: createDraftOpId(),
+          });
+        } else if (
+          existingReflectLinks !== undefined &&
+          existingSourceDeleted &&
+          parsedLinks !== undefined &&
+          parsedLinks.length > 0
+        ) {
+          const candidate = computeNextReflectRecoveryStep({
+            originalBodyMarkdown: input.bodyMarkdown,
+            sourceLinks: parsedLinks,
+            currentStage: "initial",
+          });
+          if (candidate !== null) {
+            parsedRecovery = OfflineNoteDraftRecoverySchema.parse({
+              stage:
+                candidate.stage === "stripped_all"
+                  ? "stripped_all"
+                  : "stripped_source_deleted",
+              clientOpId: createDraftOpId(),
+              bodyMarkdown: candidate.bodyMarkdown,
+              includeLinks: false,
+            });
+          }
+        }
         const draft: OfflineNoteDraft = {
           draftKey,
           spaceId: input.spaceId,
@@ -1351,6 +1775,8 @@ export function createOfflineStore(options?: {
           title: input.title,
           slug: resolvedSlug,
           bodyMarkdown: input.bodyMarkdown,
+          ...(parsedLinks !== undefined ? { links: parsedLinks } : {}),
+          ...(parsedRecovery !== undefined ? { recovery: parsedRecovery } : {}),
           ...(input.baseSyncSeq !== undefined
             ? { baseSyncSeq: input.baseSyncSeq }
             : {}),

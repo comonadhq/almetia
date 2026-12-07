@@ -24,7 +24,7 @@ interface OnboardingStepItem {
   readonly id: string;
   readonly label: string;
   readonly description: string;
-  readonly href: "/import" | "/highlights" | "/recall" | "/settings";
+  readonly href: "/import" | "/highlights" | "/review" | "/settings";
   readonly ctaLabel: string;
   readonly completed: boolean;
 }
@@ -69,7 +69,7 @@ export function OnboardingChecklist({
       label: "Complete your first daily review",
       description:
         "Enrol a passage and finish one Rediscover, Recall, or Reflect prompt.",
-      href: "/recall",
+      href: "/review",
       ctaLabel: "Start Review",
       completed: metrics.onboarding.completedSteps.firstReview,
     },

@@ -2,6 +2,7 @@
 
 import type { ReviewRating } from "@almetia/schemas";
 import {
+  ariaKeyshortcuts,
   Badge,
   Button,
   Card,
@@ -105,7 +106,12 @@ export function RecallCard({
 
         {!revealed ? (
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <Button type="button" variant="secondary" onClick={onReveal}>
+            <Button
+              type="button"
+              variant="secondary"
+              aria-keyshortcuts={ariaKeyshortcuts("space")}
+              onClick={onReveal}
+            >
               <Eye className="size-4" aria-hidden="true" />
               <span>Reveal Answer</span>
               <kbd
@@ -119,11 +125,18 @@ export function RecallCard({
               type="button"
               variant="ghost"
               size="sm"
+              aria-keyshortcuts={ariaKeyshortcuts("s")}
               disabled={submitting}
               onClick={onSkip}
             >
               <SkipForward className="size-3.5" aria-hidden="true" />
               <span>Skip</span>
+              <kbd
+                aria-hidden="true"
+                className="ml-1 rounded-sm border-0 bg-current/10 px-1.5 py-0.5 font-mono text-[10px]"
+              >
+                s
+              </kbd>
             </Button>
           </div>
         ) : null}
@@ -142,6 +155,7 @@ export function RecallCard({
                 key={rating.value}
                 type="button"
                 variant={rating.value === 3 ? "evergreen" : "outline"}
+                aria-keyshortcuts={ariaKeyshortcuts(rating.hint)}
                 disabled={submitting}
                 onClick={() => onRate(rating.value)}
               >

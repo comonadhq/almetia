@@ -15,6 +15,16 @@ import Link from "next/link";
 import { ProjectSuggestionsStrip } from "@/components/routing/project-suggestions-strip";
 import type { DocumentItem, ProjectRoutingSuggestion } from "@/lib/api";
 
+export function buildDocumentReaderHref(
+  documentId: string,
+  fromPath?: string | undefined,
+): `/documents/${string}` {
+  if (fromPath === undefined || fromPath.length === 0) {
+    return `/documents/${documentId}`;
+  }
+  return `/documents/${documentId}?from=${encodeURIComponent(fromPath)}`;
+}
+
 function brainBadgeLabel(state: Exclude<BrainState, "none">): string {
   return state === "evergreen" ? "Evergreen" : "Reference";
 }
@@ -108,6 +118,7 @@ function DocumentCardActions({
 
 export function DocumentListCard({
   doc,
+  fromPath,
   showInboxAction = false,
   selected = false,
   retrying = false,
@@ -119,6 +130,7 @@ export function DocumentListCard({
   onDismissSuggestion,
 }: {
   readonly doc: DocumentItem;
+  readonly fromPath?: string | undefined;
   readonly showInboxAction?: boolean;
   readonly selected?: boolean;
   readonly retrying?: boolean;
@@ -148,7 +160,7 @@ export function DocumentListCard({
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-2">
               <Link
-                href={`/documents/${doc.id}`}
+                href={buildDocumentReaderHref(doc.id, fromPath)}
                 className="truncate text-base font-medium text-foreground hover:underline"
               >
                 {doc.title}

@@ -149,6 +149,7 @@ function LibraryResultsSection({
           <li key={doc.id}>
             <DocumentListCard
               doc={doc}
+              fromPath="/library"
               showInboxAction={doc.readingStatus !== "inbox"}
               retrying={retryingId === doc.id}
               onRetryCache={onRetryCache}

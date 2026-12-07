@@ -427,7 +427,7 @@ describe("B14 learning enrolment and Project pause controls [criterion:B14-CONTR
       name: "Review Project",
     });
     expect(reviewProjectLink.getAttribute("href")).toBe(
-      `/recall?projectId=${PROJECT_ID}`,
+      `/review?projectId=${PROJECT_ID}`,
     );
 
     const pauseSwitch = screen.getByRole("switch", {
