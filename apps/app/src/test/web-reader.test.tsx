@@ -1675,17 +1675,31 @@ describe("Web Reader polish: skeleton, 404 vs retryable error, origin Back link,
       name: /Hide inspector/i,
     });
     expect(hideInspectorBtn.getAttribute("aria-expanded")).toBe("true");
-    expect(screen.getByText("Projects")).toBeTruthy();
+    const highlightDraftInput = screen.getByRole("textbox", {
+      name: "Highlight passage",
+    });
+    await user.type(highlightDraftInput, "Unsaved highlight draft text");
 
     await user.click(hideInspectorBtn);
     const showInspectorBtn = await screen.findByRole("button", {
       name: /Show inspector/i,
     });
     expect(showInspectorBtn.getAttribute("aria-expanded")).toBe("false");
-    expect(screen.queryByText("Projects")).toBeNull();
+    const panel = document.querySelector('[data-slot="collapsible-panel"]');
+    expect(panel?.hasAttribute("hidden")).toBe(true);
 
     await user.click(showInspectorBtn);
-    await screen.findByText("Projects");
+    await waitFor(() => {
+      expect(panel?.hasAttribute("hidden")).toBe(false);
+    });
+    const restoredDraftInput = screen.getByRole("textbox", {
+      name: "Highlight passage",
+    });
+    expect(
+      restoredDraftInput instanceof HTMLTextAreaElement
+        ? restoredDraftInput.value
+        : "",
+    ).toBe("Unsaved highlight draft text");
 
     const findToggle = screen.getByRole("button", { name: "Find in Document" });
     expect(findToggle.getAttribute("aria-keyshortcuts")).toBeTruthy();
@@ -1700,5 +1714,90 @@ describe("Web Reader polish: skeleton, 404 vs retryable error, origin Back link,
     expect(document.activeElement).toBe(findToggle);
     fireEvent.keyDown(findToggle, { key: "f", code: "KeyF", ctrlKey: true });
     expect(document.activeElement).toBe(findInput);
+  });
+
+  test("treats a non-UUID document route parameter as Not Found without Retry and without API fetch", async () => {
+    testNavigation.params = { id: "not-a-valid-uuid" };
+    testNavigation.searchParams = new URLSearchParams();
+    let apiCalls = 0;
+    installFetchMock(() => {
+      apiCalls += 1;
+      return trpcOk({});
+    });
+
+    render(<DocumentReaderPage />);
+    await screen.findByText("Document not found");
+    expect(screen.queryByRole("button", { name: /Retry/i })).toBeNull();
+    expect(apiCalls).toBe(0);
+  });
+
+  test("wires ?from= origin from real portal DocumentListCard links into Reader Back link", async () => {
+    const { DocumentListCard } =
+      await import("../components/document-list-card");
+    const doc = {
+      id: DOC_A_ID,
+      spaceId: "00000000-0000-4000-8000-000000000001",
+      kind: "pdf" as const,
+      title: "Library Origin Paper",
+      author: "Grace Hopper",
+      canonicalUrl: "https://example.com/paper.pdf",
+      readingStatus: "archived" as const,
+      brainStatus: "evergreen" as const,
+      fetchStatus: "ready" as const,
+      fetchError: null,
+      readingProgress: 0.4,
+      lastReadAt: null,
+      metadata: {},
+      createdAt: "2026-11-30T10:00:00.000Z",
+      updatedAt: "2026-11-30T10:00:00.000Z",
+    };
+
+    const { unmount } = render(
+      <DocumentListCard
+        doc={doc}
+        fromPath="/library?format=pdf"
+        onTriage={() => {}}
+      />,
+    );
+    const cardLink = screen.getByRole("link", { name: "Library Origin Paper" });
+    const href = cardLink.getAttribute("href") ?? "";
+    expect(href).toBe(
+      `/documents/${DOC_A_ID}?from=${encodeURIComponent("/library?format=pdf")}`,
+    );
+    unmount();
+
+    const parsedHref = new URL(href, "http://almetia.local");
+    testNavigation.params = { id: DOC_A_ID };
+    testNavigation.searchParams = parsedHref.searchParams;
+    installFetchMock((url) => {
+      if (url.includes("/trpc/documents.get")) {
+        return trpcOk({
+          document: {
+            ...doc,
+            metadata: {},
+          },
+          snapshot: {
+            id: SNAP_A_V2,
+            markdownContent: MARKDOWN_A,
+            extractedWith: "defuddle",
+            capturedAt: "2026-11-30T10:00:00.000Z",
+          },
+          highlights: [],
+          projectIds: [],
+          projects: [],
+        });
+      }
+      if (url.includes("/trpc/projects.list")) return trpcOk({ projects: [] });
+      if (url.includes("/trpc/brain.relatedHighlights")) {
+        return trpcOk({ documentId: DOC_A_ID, related: [] });
+      }
+      return trpcOk({});
+    });
+
+    render(<DocumentReaderPage />);
+    const backLink = await screen.findByRole("link", {
+      name: "Back to Library",
+    });
+    expect(backLink.getAttribute("href")).toBe("/library?format=pdf");
   });
 });

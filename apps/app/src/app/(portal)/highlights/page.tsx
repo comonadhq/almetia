@@ -51,6 +51,7 @@ import {
 } from "lucide-react";
 import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { buildDocumentReaderHref } from "@/components/document-list-card";
 import {
   addProjectItems,
   createApiClient,
@@ -348,7 +349,7 @@ function HighlightCard({
 
           {item.documentId !== null ? (
             <Link
-              href={`/documents/${item.documentId}`}
+              href={buildDocumentReaderHref(item.documentId, "/highlights")}
               className="inline-flex items-center gap-1 text-xs font-medium text-accent hover:underline"
             >
               <BookOpen className="size-3.5" aria-hidden="true" />

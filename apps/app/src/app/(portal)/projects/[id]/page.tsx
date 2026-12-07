@@ -58,6 +58,7 @@ import {
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { buildDocumentReaderHref } from "@/components/document-list-card";
 import { ProjectEmailAliasCard } from "@/components/projects/project-email-alias-card";
 import { ProjectSuggestedInboxCard } from "@/components/routing/project-suggestions-strip";
 import {
@@ -481,10 +482,12 @@ function EditProjectDialog({
 }
 
 function ProjectDocumentsSection({
+  projectId,
   documents,
   busyKey,
   onRemove,
 }: {
+  readonly projectId: string;
   readonly documents: readonly ProjectDetailDocument[];
   readonly busyKey: string | null;
   readonly onRemove: (item: ItemSubject, key: string) => void;
@@ -514,7 +517,10 @@ function ProjectDocumentsSection({
                   <CardContent className="flex flex-col gap-3 pt-4 sm:flex-row sm:items-center sm:justify-between">
                     <div className="min-w-0 flex-1">
                       <Link
-                        href={`/documents/${doc.id}`}
+                        href={buildDocumentReaderHref(
+                          doc.id,
+                          `/projects/${projectId}`,
+                        )}
                         className="flex min-w-0 items-center gap-2 text-sm font-semibold text-foreground hover:underline"
                       >
                         <BookOpen
@@ -567,6 +573,7 @@ function ProjectDocumentsSection({
 }
 
 function ProjectHighlightsSection({
+  projectId,
   highlights,
   enrolledHighlightIds,
   busyEnrolmentKey,
@@ -574,6 +581,7 @@ function ProjectHighlightsSection({
   onToggleEnrolment,
   onRemove,
 }: {
+  readonly projectId: string;
   readonly highlights: readonly ProjectDetailHighlight[];
   readonly enrolledHighlightIds: ReadonlySet<string>;
   readonly busyEnrolmentKey: string | null;
@@ -618,7 +626,10 @@ function ProjectHighlightsSection({
                         </Badge>
                         {hl.documentId !== null ? (
                           <Link
-                            href={`/documents/${hl.documentId}`}
+                            href={buildDocumentReaderHref(
+                              hl.documentId,
+                              `/projects/${projectId}`,
+                            )}
                             className="inline-flex items-center gap-1 text-xs font-medium text-accent hover:underline"
                           >
                             <BookOpen className="size-3.5" aria-hidden="true" />
@@ -1476,12 +1487,14 @@ export default function ProjectDetailPage() {
       ) : null}
 
       <ProjectDocumentsSection
+        projectId={detail.project.id}
         documents={detail.documents}
         busyKey={busyKey}
         onRemove={(item, key) => void handleRemoveItem(item, key)}
       />
 
       <ProjectHighlightsSection
+        projectId={detail.project.id}
         highlights={detail.highlights}
         enrolledHighlightIds={enrolledHighlightIds}
         busyEnrolmentKey={busyEnrolmentKey}

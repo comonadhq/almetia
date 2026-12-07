@@ -24,7 +24,10 @@ import {
 import { Plus, RefreshCw, RotateCcw, Trash2 } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
-import { DocumentListCard } from "@/components/document-list-card";
+import {
+  buildDocumentReaderHref,
+  DocumentListCard,
+} from "@/components/document-list-card";
 import { PortalErrorCard } from "@/components/portal-error-card";
 import {
   addProjectItems,
@@ -415,6 +418,7 @@ function InboxQueueTabs({
                     <li key={doc.id}>
                       <DocumentListCard
                         doc={doc}
+                        fromPath="/inbox"
                         selected={
                           tab.value === activeTab &&
                           index === clampedSelectedIndex
@@ -687,7 +691,7 @@ export default function TriageQueuePage() {
     open:
       selectedDoc !== undefined
         ? () => {
-            router.push(`/documents/${selectedDoc.id}`);
+            router.push(buildDocumentReaderHref(selectedDoc.id, "/inbox"));
           }
         : null,
     later:

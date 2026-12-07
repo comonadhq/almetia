@@ -35,6 +35,7 @@ import {
 } from "lucide-react";
 import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { buildDocumentReaderHref } from "@/components/document-list-card";
 import { OnboardingChecklist } from "@/components/onboarding/onboarding-checklist";
 import { PortalErrorCard } from "@/components/portal-error-card";
 import { LapsedSpaceBanner } from "@/components/settings/billing-card";
@@ -258,7 +259,7 @@ function InboxPreviewSection({
                 <CardContent className="flex items-center justify-between gap-3 pt-4">
                   <div className="min-w-0 flex-1">
                     <Link
-                      href={`/documents/${doc.id}`}
+                      href={buildDocumentReaderHref(doc.id, "/")}
                       className="block truncate text-sm font-medium text-foreground hover:underline"
                     >
                       {doc.title}
@@ -328,7 +329,7 @@ function ContinueReadingSection({
                   <CardContent className="flex flex-col gap-2 pt-4">
                     <div className="flex items-center justify-between gap-2">
                       <Link
-                        href={`/documents/${doc.id}`}
+                        href={buildDocumentReaderHref(doc.id, "/")}
                         className="truncate text-sm font-medium text-foreground hover:underline"
                       >
                         {doc.title}
@@ -420,7 +421,7 @@ function RecentHighlightsSection({
                     </div>
                     {item.documentId !== null ? (
                       <Link
-                        href={`/documents/${item.documentId}`}
+                        href={buildDocumentReaderHref(item.documentId, "/")}
                         className="inline-flex max-w-60 items-center gap-1 text-xs font-medium text-accent hover:underline"
                       >
                         <BookOpen

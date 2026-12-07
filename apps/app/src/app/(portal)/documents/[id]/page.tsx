@@ -50,6 +50,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { z } from "zod";
 import { ReaderMarginIntelligence } from "@/components/ghostreader/reader-margin-intelligence";
 import { PortalErrorCard } from "@/components/portal-error-card";
 import { DocumentHighlightsSidebar } from "@/components/reader/document-highlights-sidebar";
@@ -662,15 +663,17 @@ function DocumentProjectsCard({
 }
 
 function DocumentReaderView({ documentId }: { readonly documentId: string }) {
+  const validDocumentId = z.uuid().safeParse(documentId).success;
   const searchParams = useSearchParams();
   const backOrigin = useMemo(
     () => resolveReaderBackOrigin(searchParams.get("from")),
     [searchParams],
   );
-  const [loadState, setLoadState] = useState<DocumentReaderLoadState>({
-    kind: "loading",
-    documentId,
-  });
+  const [loadState, setLoadState] = useState<DocumentReaderLoadState>(
+    validDocumentId
+      ? { kind: "loading", documentId }
+      : { kind: "not_found", documentId },
+  );
   const [enrolledHighlightIds, setEnrolledHighlightIds] = useState<
     ReadonlySet<string>
   >(() => new Set<string>());
@@ -697,6 +700,10 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
 
   const loadDocument = useCallback(
     async (options?: { readonly background?: boolean }) => {
+      if (!validDocumentId) {
+        setLoadState({ kind: "not_found", documentId });
+        return;
+      }
       const token = requestGuard.begin(documentId);
       if (!requestGuard.isCurrent(token, documentId)) {
         return;
@@ -733,7 +740,11 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
         if (!requestGuard.isCurrent(token, documentId)) {
           return;
         }
-        if (err instanceof ApiClientError && err.status === 404) {
+        if (
+          err instanceof ApiClientError &&
+          (err.status === 404 ||
+            (err.status === 400 && err.message.toLowerCase().includes("uuid")))
+        ) {
           setLoadState({ kind: "not_found", documentId });
           return;
         }
@@ -746,7 +757,7 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
         setLoadState({ kind: "error", documentId, message });
       }
     },
-    [documentId, requestGuard],
+    [documentId, requestGuard, validDocumentId],
   );
 
   const reloadInBackground = useCallback(
@@ -1134,7 +1145,7 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
             ) : null}
           </article>
 
-          <CollapsiblePanel>
+          <CollapsiblePanel keepMounted>
             <aside
               aria-label="Document inspector"
               className="flex flex-col gap-4"

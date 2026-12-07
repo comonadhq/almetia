@@ -24,6 +24,7 @@ import {
 import { BookText, Search, Sprout } from "lucide-react";
 import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
+import { buildDocumentReaderHref } from "@/components/document-list-card";
 import {
   createApiClient,
   listProjects,
@@ -290,7 +291,10 @@ export default function SearchPage() {
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       {hit.documentId !== null ? (
                         <Link
-                          href={`/documents/${hit.documentId}`}
+                          href={buildDocumentReaderHref(
+                            hit.documentId,
+                            "/search",
+                          )}
                           className="text-sm font-semibold text-foreground hover:underline"
                         >
                           {hit.title ?? "Untitled Document"}
