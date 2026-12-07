@@ -3632,25 +3632,25 @@ function normalizeHtmlImagesForDefuddle(html: string, baseUrl: string): string {
       }
     };
     const parent = img.parentElement;
-    if (parent !== null && parent.tagName.toLowerCase() === "picture") {
-      for (const source of parent.querySelectorAll("source")) {
+    const pictureParent =
+      parent !== null && parent.tagName.toLowerCase() === "picture"
+        ? parent
+        : null;
+    if (pictureParent !== null) {
+      for (const source of pictureParent.querySelectorAll("source")) {
         const typeAttr = (source.getAttribute("type") ?? "").toLowerCase();
         if (typeAttr.includes("svg")) continue;
-        for (const u of parseRankedSrcsetUrls(source.getAttribute("srcset"))) {
-          pushUnique(u);
-        }
-        for (const u of parseRankedSrcsetUrls(
-          source.getAttribute("data-srcset"),
-        )) {
-          pushUnique(u);
+        for (const attr of ["srcset", "data-srcset", "data-lazy-srcset"]) {
+          for (const u of parseRankedSrcsetUrls(source.getAttribute(attr))) {
+            pushUnique(u);
+          }
         }
       }
     }
-    for (const u of parseRankedSrcsetUrls(img.getAttribute("srcset"))) {
-      pushUnique(u);
-    }
-    for (const u of parseRankedSrcsetUrls(img.getAttribute("data-srcset"))) {
-      pushUnique(u);
+    for (const attr of ["srcset", "data-srcset", "data-lazy-srcset"]) {
+      for (const u of parseRankedSrcsetUrls(img.getAttribute(attr))) {
+        pushUnique(u);
+      }
     }
     if (existingSrc === null) {
       for (const attr of [
@@ -3677,12 +3677,21 @@ function normalizeHtmlImagesForDefuddle(html: string, baseUrl: string): string {
       for (const staleAttr of [
         "srcset",
         "data-srcset",
+        "data-lazy-srcset",
         "data-src",
         "data-original",
         "data-lazy-src",
       ] as const) {
         if (img.hasAttribute(staleAttr)) {
           img.removeAttribute(staleAttr);
+          changed = true;
+        }
+      }
+      if (pictureParent !== null) {
+        for (const source of Array.from(
+          pictureParent.querySelectorAll("source"),
+        )) {
+          source.remove();
           changed = true;
         }
       }

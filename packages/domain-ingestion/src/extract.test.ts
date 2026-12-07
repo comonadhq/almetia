@@ -2031,4 +2031,27 @@ describe("@almetia/domain-ingestion", () => {
       "https://cdn.example/preview.png",
     );
   });
+
+  test("extractUrl strips normalized picture source elements so Defuddle keeps 2e0x and comma-containing srcset images", async () => {
+    const html = `<!doctype html><html><head><title>Picture Sci Srcset Essay</title></head><body><article><h1>Picture Sci Srcset Essay</h1><p>This article has plenty of body words so Defuddle keeps the full content and every picture element intact without discarding paragraphs or falling back.</p><picture><source srcset="https://cdn.example/one.png 1x, https://cdn.example/two.png 2e0x" /><img alt="Picture Sci" /></picture><picture><source data-lazy-srcset="https://res.cloudinary.com/demo/image/upload/w_500,h_500/sample.jpg 2x" /><img src="https://cdn.example/low.png" alt="Picture Comma" /></picture></article></body></html>`;
+    const layer = Layer.succeed(WebFetchService, {
+      lookup: async () => [{ address: "93.184.216.34", family: 4 as const }],
+      fetchHtml: async () => html,
+    });
+
+    const extracted = await Effect.runPromise(
+      extractUrl("https://article.example/picture-sci-srcset").pipe(
+        Effect.provide(layer),
+      ),
+    );
+    expect(extracted.markdown).toContain(
+      "![Picture Sci](https://cdn.example/two.png)",
+    );
+    expect(extracted.sanitizedHtml).toContain("https://cdn.example/two.png");
+    expect(extracted.imageUrls).toContain("https://cdn.example/two.png");
+    expect(extracted.imageUrls).not.toContain("https://cdn.example/one.png");
+    expect(extracted.imageUrls).toContain(
+      "https://res.cloudinary.com/demo/image/upload/w_500,h_500/sample.jpg",
+    );
+  });
 });
