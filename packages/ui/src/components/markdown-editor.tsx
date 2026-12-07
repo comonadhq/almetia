@@ -38,6 +38,7 @@ import {
 } from "react";
 import {
   createCodeSafeTextFieldAdapter,
+  createMaxLengthGuardExtension,
   createRemoveUnsafeLinksTransaction,
   createSafeLinkGuardExtension,
   createSubmitShortcutExtension,
@@ -800,9 +801,14 @@ function useMarkdownTiptapEditor(params: {
     () => [
       ...buildMarkdownBaseExtensions(),
       createSafeLinkGuardExtension(),
+      createMaxLengthGuardExtension({
+        maxLengthRef,
+        isProgrammaticSync,
+        serializeDoc: (doc) => getSharedMarkdownManager().serialize(doc),
+      }),
       createSubmitShortcutExtension(onSubmitRef),
     ],
-    [],
+    [isProgrammaticSync],
   );
 
   const editor = useEditor({
@@ -851,20 +857,15 @@ function useMarkdownTiptapEditor(params: {
         return;
       }
       const serialized = current.getMarkdown();
-      const limit = maxLengthRef.current;
-      const bounded =
-        limit !== undefined && serialized.length > limit
-          ? serialized.slice(0, limit)
-          : serialized;
-      if (bounded === lastEmittedRef.current) {
+      if (serialized === lastEmittedRef.current) {
         return;
       }
-      lastEmittedRef.current = bounded;
-      prosemirrorValueRef.current = bounded;
+      lastEmittedRef.current = serialized;
+      prosemirrorValueRef.current = serialized;
       emissionSeqRef.current += 1;
       const capturedSeq = emissionSeqRef.current;
-      pendingEmittedValuesRef.current.push(bounded);
-      if (bounded === lastPropValueRef.current) {
+      pendingEmittedValuesRef.current.push(serialized);
+      if (serialized === lastPropValueRef.current) {
         queueMicrotask(() => {
           if (
             emissionSeqRef.current === capturedSeq &&
@@ -874,7 +875,7 @@ function useMarkdownTiptapEditor(params: {
           }
         });
       }
-      onChangeRef.current(bounded);
+      onChangeRef.current(serialized);
     },
   });
 

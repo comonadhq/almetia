@@ -572,6 +572,39 @@ export function createTiptapTriggerAdapter(options: {
 }
 
 const SAFE_LINK_GUARD_KEY = new PluginKey("almetiaSafeLinkGuard");
+const MAX_LENGTH_GUARD_KEY = new PluginKey("almetiaMaxLengthGuard");
+
+export function createMaxLengthGuardExtension(options: {
+  readonly maxLengthRef: { readonly current: number | undefined };
+  readonly isProgrammaticSync: () => boolean;
+  readonly serializeDoc: (doc: JSONContent) => string;
+}) {
+  return Extension.create({
+    name: "almetiaMaxLengthGuard",
+    addProseMirrorPlugins() {
+      return [
+        new Plugin({
+          key: MAX_LENGTH_GUARD_KEY,
+          filterTransaction(tr, state) {
+            if (!tr.docChanged || options.isProgrammaticSync()) {
+              return true;
+            }
+            const limit = options.maxLengthRef.current;
+            if (limit === undefined) {
+              return true;
+            }
+            const nextLen = options.serializeDoc(tr.doc.toJSON()).length;
+            if (nextLen <= limit) {
+              return true;
+            }
+            const prevLen = options.serializeDoc(state.doc.toJSON()).length;
+            return nextLen < prevLen;
+          },
+        }),
+      ];
+    },
+  });
+}
 
 export function createRemoveUnsafeLinksTransaction(
   state: EditorState,

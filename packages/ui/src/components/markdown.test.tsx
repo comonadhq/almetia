@@ -811,4 +811,34 @@ describe("MarkdownEditor Tiptap v3 WYSIWYG, B15 corpus, and TriggerMenu [criteri
       expect(container.querySelector(".ProseMirror")?.textContent).toBe("ab");
     });
   });
+
+  test("enforces maxLength at the ProseMirror transaction boundary so visible content and emitted Markdown match", async () => {
+    const user = userEvent.setup();
+    let latestValue = "";
+    function BoundedHarness() {
+      const [val, setVal] = useState("");
+      return (
+        <MarkdownEditor
+          aria-label="Bounded note"
+          documentKey="bounded-doc"
+          maxLength={3}
+          value={val}
+          onChange={(next) => {
+            latestValue = next;
+            setVal(next);
+          }}
+        />
+      );
+    }
+
+    const { container } = render(<BoundedHarness />);
+    const box = await screen.findByRole("textbox", { name: "Bounded note" });
+    await user.click(box);
+    await user.type(box, "abcd");
+
+    await waitFor(() => {
+      expect(latestValue).toBe("abc");
+      expect(container.querySelector(".ProseMirror")?.textContent).toBe("abc");
+    });
+  });
 });
