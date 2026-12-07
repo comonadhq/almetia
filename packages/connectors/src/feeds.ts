@@ -487,7 +487,7 @@ export function parseFeedDocument(
         baseMarkdownBody,
         mediaImageUrls,
       );
-      const wordCount = countWords(markdownBody);
+      const wordCount = countWords(baseMarkdownBody);
       const entryKey = deriveEntryKey(guid, itemUrl, itemTitle, publishedAt);
       if (seenKeys.has(entryKey)) continue;
       seenKeys.add(entryKey);
@@ -592,7 +592,7 @@ export function parseFeedDocument(
         baseMarkdownBody,
         mediaImageUrls,
       );
-      const wordCount = countWords(markdownBody);
+      const wordCount = countWords(baseMarkdownBody);
       const entryKey = deriveEntryKey(
         entryId,
         entryUrl,

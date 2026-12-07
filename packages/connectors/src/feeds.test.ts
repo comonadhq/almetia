@@ -491,4 +491,52 @@ describe("B23 RSS 2.0, Atom 1.0, feed discovery, and OPML 2.0 parsers", () => {
     );
     expect(body).not.toContain("https://blog.example.com/posts/h_500");
   });
+
+  test("computes feed wordCount and needsFullFetch before prepending media:thumbnail images", () => {
+    const teaser79 = Array.from({ length: 79 }, (_, i) => `word${i}`).join(" ");
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+        <channel>
+          <title>Teaser Feed</title>
+          <link>https://teaser.example.com/</link>
+          <item>
+            <title>Short Teaser</title>
+            <link>https://teaser.example.com/posts/short</link>
+            <guid>urn:teaser:1</guid>
+            <media:thumbnail url="https://cdn.example.com/thumb.jpg" />
+            <content:encoded><![CDATA[<p>${teaser79}</p>]]></content:encoded>
+          </item>
+        </channel>
+      </rss>`;
+    const parsedRss = parseFeedDocument(
+      rss,
+      "https://teaser.example.com/rss.xml",
+    );
+    expect(parsedRss.entries[0]?.wordCount).toBe(79);
+    expect(parsedRss.entries[0]?.needsFullFetch).toBe(true);
+    expect(parsedRss.entries[0]?.markdownBody).toContain(
+      "![](https://cdn.example.com/thumb.jpg)",
+    );
+
+    const atom = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom" xmlns:media="http://search.yahoo.com/mrss/">
+        <title>Atom Teaser Feed</title>
+        <entry>
+          <id>urn:atom:teaser:1</id>
+          <title>Atom Short Teaser</title>
+          <link rel="alternate" href="https://teaser.example.com/atom/short" />
+          <media:thumbnail url="https://cdn.example.com/atom-thumb.jpg" />
+          <content type="html"><![CDATA[<p>${teaser79}</p>]]></content>
+        </entry>
+      </feed>`;
+    const parsedAtom = parseFeedDocument(
+      atom,
+      "https://teaser.example.com/atom.xml",
+    );
+    expect(parsedAtom.entries[0]?.wordCount).toBe(79);
+    expect(parsedAtom.entries[0]?.needsFullFetch).toBe(true);
+    expect(parsedAtom.entries[0]?.markdownBody).toContain(
+      "![](https://cdn.example.com/atom-thumb.jpg)",
+    );
+  });
 });
