@@ -7,6 +7,7 @@ import {
   render,
   screen,
   testNavigation,
+  trpcConflict,
   trpcOk,
   userEvent,
   waitFor,
@@ -728,5 +729,137 @@ describe("B05/S1 portal polish, Highlights paging, copy scrub, layouts, and head
       const rendered = mod.default({ children: expectedTitle });
       expect(rendered).toBe(expectedTitle);
     }
+  });
+
+  test("Highlights resets Load more state when Refresh interrupts an append and keeps Capture/Edit dialogs mutually exclusive during pending conflict lookup [criterion:B05-HIGHLIGHTS-1] [criterion:B05-LAYOUT-1] [control:b05-highlights-concurrency]", async () => {
+    const user = userEvent.setup();
+    const hl1 = makeHighlight({
+      id: "40000000-0000-4000-8000-000000000601",
+      text: "Page one passage before refresh",
+    });
+    const hlConflict = makeHighlight({
+      id: "40000000-0000-4000-8000-000000000602",
+      text: "Existing conflict passage",
+    });
+
+    let resolveAppend: ((response: Response) => void) | undefined;
+    let resolveConflictLookup: ((response: Response) => void) | undefined;
+    let page1Calls = 0;
+
+    installFetchMock((url, init) => {
+      if (url.includes("/trpc/projects.list")) {
+        return trpcOk({ projects: [] });
+      }
+      if (url.includes("/trpc/learning.listEnrolmentsForSubjects")) {
+        return trpcOk({ enrolments: [] });
+      }
+      if (url.includes("/trpc/highlights.createStandalone")) {
+        return trpcConflict("Duplicate standalone highlight", hlConflict.id);
+      }
+      if (url.includes("/trpc/highlights.list")) {
+        const input = readTrpcInput(url, init);
+        const parsed = z
+          .object({
+            cursor: z.string().optional(),
+            highlightId: z.string().optional(),
+          })
+          .safeParse(input);
+        const rec = parsed.success ? parsed.data : {};
+        if (rec.highlightId === hlConflict.id) {
+          return new Promise<Response>((resolve) => {
+            resolveConflictLookup = resolve;
+          });
+        }
+        if (rec.cursor === "cursor-p2") {
+          return new Promise<Response>((resolve) => {
+            resolveAppend = resolve;
+          });
+        }
+        page1Calls += 1;
+        return trpcOk({
+          highlights: [hl1],
+          nextCursor: "cursor-p2",
+        });
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+
+    const { default: HighlightsPage } =
+      await import("@/app/(portal)/highlights/page");
+    render(<HighlightsPage />);
+
+    await screen.findByText("Page one passage before refresh");
+
+    await user.click(screen.getByRole("button", { name: "Load more" }));
+    await waitFor(() => {
+      expect(resolveAppend).toBeDefined();
+    });
+
+    await user.click(screen.getByRole("button", { name: "Search" }));
+    await waitFor(() => {
+      expect(page1Calls).toBe(2);
+    });
+
+    await act(async () => {
+      resolveAppend?.(
+        trpcOk({
+          highlights: [
+            makeHighlight({
+              id: "40000000-0000-4000-8000-000000000699",
+              text: "Stale interrupted append row",
+            }),
+          ],
+          nextCursor: null,
+        }),
+      );
+      await Promise.resolve();
+    });
+
+    const loadMoreAfterInterrupt = screen.getByRole("button", {
+      name: "Load more",
+    });
+    expect(loadMoreAfterInterrupt).toHaveProperty("disabled", false);
+    expect(screen.queryByText("Stale interrupted append row")).toBeNull();
+
+    await user.click(screen.getByRole("button", { name: "New highlight" }));
+    const captureDialog = await screen.findByRole("dialog", {
+      name: "Capture Standalone Highlight",
+    });
+    await user.type(
+      within(captureDialog).getByRole("textbox", { name: "Passage text" }),
+      hlConflict.text,
+    );
+    await user.click(
+      within(captureDialog).getByRole("button", {
+        name: "Save Standalone Highlight",
+      }),
+    );
+    const editExistingLink = await within(captureDialog).findByRole("link", {
+      name: "Edit existing Highlight",
+    });
+    await user.click(editExistingLink);
+
+    await waitFor(() => {
+      expect(resolveConflictLookup).toBeDefined();
+    });
+
+    await user.click(screen.getByRole("button", { name: "New highlight" }));
+    await screen.findByRole("dialog", {
+      name: "Capture Standalone Highlight",
+    });
+
+    await act(async () => {
+      resolveConflictLookup?.(
+        trpcOk({ highlights: [hlConflict], nextCursor: null }),
+      );
+      await Promise.resolve();
+    });
+
+    expect(
+      screen.queryByRole("dialog", { name: "Edit Standalone Highlight" }),
+    ).toBeNull();
+    expect(
+      screen.getByRole("dialog", { name: "Capture Standalone Highlight" }),
+    ).toBeTruthy();
   });
 });

@@ -54,7 +54,6 @@ import {
 } from "lucide-react";
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { z } from "zod";
 import { buildDocumentReaderHref } from "@/components/document-list-card";
 import {
   addProjectItems,
@@ -88,6 +87,7 @@ import {
 
 type OriginFilter = "all" | "standalone" | "document";
 type ProvenanceFilter = "all" | HighlightProvenance;
+type LoadPhase = "idle" | "initial" | "more";
 
 const HIGHLIGHTS_PAGE_SIZE = 25;
 const ALL_PROJECTS_VALUE = "all";
@@ -105,19 +105,6 @@ interface HighlightPageState {
   readonly items: readonly HighlightItem[];
   readonly nextCursor: string | null;
 }
-
-const HighlightFilterKeySchema = z.object({
-  origin: z.enum(["all", "standalone", "document"]),
-  provenance: z.enum([
-    "all",
-    "unverified",
-    "verified",
-    "secondhand",
-    "disputed",
-  ]),
-  projectId: z.string(),
-  query: z.string(),
-});
 
 const DEFAULT_FILTER: HighlightViewFilter = {
   origin: "all",
@@ -164,28 +151,15 @@ function draftFromHighlight(item: HighlightItem): StandaloneDraft {
 }
 
 function buildFilterKey(filter: HighlightViewFilter): string {
-  return JSON.stringify({
-    origin: filter.origin,
-    provenance: filter.origin === "document" ? "all" : filter.provenance,
-    projectId: filter.projectId,
-    query: filter.query,
-  });
+  return JSON.stringify([
+    filter.origin,
+    filter.origin === "document" ? "all" : filter.provenance,
+    filter.projectId,
+    filter.query,
+  ]);
 }
 
 const INITIAL_VIEW_KEY = buildFilterKey(DEFAULT_FILTER);
-
-function parseFilterKey(key: string): HighlightViewFilter {
-  try {
-    const parsed: unknown = JSON.parse(key);
-    const result = HighlightFilterKeySchema.safeParse(parsed);
-    if (result.success) {
-      return result.data;
-    }
-  } catch {
-    return DEFAULT_FILTER;
-  }
-  return DEFAULT_FILTER;
-}
 
 function switchHighlightPage(
   current: HighlightPageState,
@@ -1085,21 +1059,27 @@ export default function HighlightsPage() {
   const [searchInput, setSearchInput] = useState("");
   const [submittedQuery, setSubmittedQuery] = useState("");
 
-  const activeViewKey = buildFilterKey({
-    origin: originFilter,
-    provenance: provenanceFilter,
-    projectId: projectFilter,
-    query: submittedQuery,
-  });
+  const activeFilter: HighlightViewFilter = useMemo(
+    () => ({
+      origin: originFilter,
+      provenance: originFilter === "document" ? "all" : provenanceFilter,
+      projectId: projectFilter,
+      query: submittedQuery,
+    }),
+    [originFilter, provenanceFilter, projectFilter, submittedQuery],
+  );
+  const activeViewKey = buildFilterKey(activeFilter);
 
   const [loadedPage, setLoadedPage] = useState<HighlightPageState>({
     view: INITIAL_VIEW_KEY,
     items: EMPTY_HIGHLIGHTS,
     nextCursor: null,
   });
-  const [loading, setLoading] = useState(true);
-  const [loadingMore, setLoadingMore] = useState(false);
+  const [loadPhase, setLoadPhase] = useState<LoadPhase>("initial");
+  const loading = loadPhase === "initial";
+  const loadingMore = loadPhase === "more";
   const [captureDialogOpen, setCaptureDialogOpen] = useState(false);
+  const captureDialogOpenRef = useRef(false);
   const [captureSessionId, setCaptureSessionId] = useState(0);
   const [draft, setDraft] = useState<StandaloneDraft>(EMPTY_DRAFT);
   const [saving, setSaving] = useState(false);
@@ -1124,6 +1104,9 @@ export default function HighlightsPage() {
   const [requestGuard] = useState(() =>
     createLatestRequestGuard<string>(INITIAL_VIEW_KEY),
   );
+  const filtersByKeyRef = useRef<Map<string, HighlightViewFilter>>(
+    new Map([[INITIAL_VIEW_KEY, DEFAULT_FILTER]]),
+  );
   const editLookupSeqRef = useRef(0);
   const activeEditSessionRef = useRef(0);
   const consumedEditParamRef = useRef<string | null>(null);
@@ -1139,6 +1122,14 @@ export default function HighlightsPage() {
   }, [visibleHighlights]);
 
   useEffect(() => {
+    captureDialogOpenRef.current = captureDialogOpen;
+  }, [captureDialogOpen]);
+
+  useEffect(() => {
+    filtersByKeyRef.current.set(activeViewKey, activeFilter);
+  }, [activeFilter, activeViewKey]);
+
+  useEffect(() => {
     return () => {
       editLookupSeqRef.current += 1;
     };
@@ -1151,12 +1142,9 @@ export default function HighlightsPage() {
       if (!requestGuard.isCurrent(token, viewKey)) {
         return;
       }
-      const { origin, provenance, projectId, query } = parseFilterKey(viewKey);
-      if (isAppend) {
-        setLoadingMore(true);
-      } else {
-        setLoading(true);
-      }
+      const { origin, provenance, projectId, query } =
+        filtersByKeyRef.current.get(viewKey) ?? DEFAULT_FILTER;
+      setLoadPhase(isAppend ? "more" : "initial");
       try {
         const client = createApiClient();
         const res = await listHighlights(client, {
@@ -1185,28 +1173,42 @@ export default function HighlightsPage() {
                 nextCursor: res.nextCursor,
               },
         );
-        const enrolmentsRes =
-          res.highlights.length > 0
-            ? await listLearningEnrolmentsForSubjects(client, {
+        if (res.highlights.length === 0) {
+          if (!isAppend && requestGuard.isCurrent(token, viewKey)) {
+            setEnrolledHighlightIds(new Set());
+          }
+        } else {
+          try {
+            const enrolmentsRes = await listLearningEnrolmentsForSubjects(
+              client,
+              {
                 status: "active",
                 highlightIds: res.highlights.map((hl) => hl.id),
-              }).catch(() => ({
-                enrolments: [],
-              }))
-            : { enrolments: [] };
-        if (requestGuard.isCurrent(token, viewKey)) {
-          setEnrolledHighlightIds((prev) => {
-            const next = isAppend ? new Set(prev) : new Set<string>();
-            for (const enrolment of enrolmentsRes.enrolments) {
-              if (
-                enrolment.highlightId !== null &&
-                enrolment.status === "active"
-              ) {
-                next.add(enrolment.highlightId);
-              }
+              },
+            );
+            if (requestGuard.isCurrent(token, viewKey)) {
+              setEnrolledHighlightIds((prev) => {
+                const next = isAppend ? new Set(prev) : new Set<string>();
+                for (const enrolment of enrolmentsRes.enrolments) {
+                  if (
+                    enrolment.highlightId !== null &&
+                    enrolment.status === "active"
+                  ) {
+                    next.add(enrolment.highlightId);
+                  }
+                }
+                return next;
+              });
             }
-            return next;
-          });
+          } catch (enrolmentErr) {
+            if (requestGuard.isCurrent(token, viewKey)) {
+              toast.error(
+                enrolmentErr instanceof Error
+                  ? enrolmentErr.message
+                  : "Could not load learning enrolment status.",
+              );
+            }
+          }
         }
       } catch (err) {
         if (requestGuard.isCurrent(token, viewKey)) {
@@ -1215,15 +1217,9 @@ export default function HighlightsPage() {
           );
         }
       } finally {
-        if (isAppend) {
-          setLoadingMore((prev) =>
-            requestGuard.isCurrent(token, viewKey) ? false : prev,
-          );
-        } else {
-          setLoading((prev) =>
-            requestGuard.isCurrent(token, viewKey) ? false : prev,
-          );
-        }
+        setLoadPhase((prev) =>
+          requestGuard.isCurrent(token, viewKey) ? "idle" : prev,
+        );
       }
     },
     [requestGuard],
@@ -1269,6 +1265,13 @@ export default function HighlightsPage() {
     setEditDialogOpen(true);
   }, []);
 
+  const openCaptureDialog = useCallback(() => {
+    editLookupSeqRef.current += 1;
+    captureDialogOpenRef.current = true;
+    setConflict(null);
+    setCaptureDialogOpen(true);
+  }, []);
+
   const openEditById = useCallback(
     async (highlightId: string) => {
       const seq = ++editLookupSeqRef.current;
@@ -1276,7 +1279,9 @@ export default function HighlightsPage() {
         (item) => item.id === highlightId,
       );
       if (inCurrent !== undefined) {
-        openEditSession(inCurrent);
+        if (!captureDialogOpenRef.current) {
+          openEditSession(inCurrent);
+        }
         return;
       }
       try {
@@ -1285,7 +1290,7 @@ export default function HighlightsPage() {
           highlightId,
           limit: 1,
         });
-        if (seq !== editLookupSeqRef.current) {
+        if (seq !== editLookupSeqRef.current || captureDialogOpenRef.current) {
           return;
         }
         const match = res.highlights.find((item) => item.id === highlightId);
@@ -1329,16 +1334,20 @@ export default function HighlightsPage() {
   }, [openEditById]);
 
   function transitionFilter(nextFilter: HighlightViewFilter) {
-    const nextKey = buildFilterKey(nextFilter);
+    const normalizedFilter: HighlightViewFilter = {
+      ...nextFilter,
+      provenance:
+        nextFilter.origin === "document" ? "all" : nextFilter.provenance,
+    };
+    const nextKey = buildFilterKey(normalizedFilter);
+    filtersByKeyRef.current.set(nextKey, normalizedFilter);
     requestGuard.setActiveView(nextKey);
     setLoadedPage((prev) => switchHighlightPage(prev, nextKey));
-    setLoadingMore(false);
-    setOriginFilter(nextFilter.origin);
-    setProvenanceFilter(
-      nextFilter.origin === "document" ? "all" : nextFilter.provenance,
-    );
-    setProjectFilter(nextFilter.projectId);
-    setSubmittedQuery(nextFilter.query);
+    setLoadPhase("initial");
+    setOriginFilter(normalizedFilter.origin);
+    setProvenanceFilter(normalizedFilter.provenance);
+    setProjectFilter(normalizedFilter.projectId);
+    setSubmittedQuery(normalizedFilter.query);
   }
 
   function handleOriginChange(nextOrigin: OriginFilter) {
@@ -1550,14 +1559,7 @@ export default function HighlightsPage() {
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <Button
-            type="button"
-            size="sm"
-            onClick={() => {
-              setConflict(null);
-              setCaptureDialogOpen(true);
-            }}
-          >
+          <Button type="button" size="sm" onClick={openCaptureDialog}>
             <Plus className="size-3.5" aria-hidden="true" />
             <span>New highlight</span>
           </Button>
@@ -1638,13 +1640,7 @@ export default function HighlightsPage() {
                   Clear filters
                 </Button>
               ) : (
-                <Button
-                  type="button"
-                  onClick={() => {
-                    setConflict(null);
-                    setCaptureDialogOpen(true);
-                  }}
-                >
+                <Button type="button" onClick={openCaptureDialog}>
                   <Plus className="size-4" aria-hidden="true" />
                   <span>New highlight</span>
                 </Button>
@@ -1700,6 +1696,7 @@ export default function HighlightsPage() {
       <CaptureStandaloneDialog
         open={captureDialogOpen}
         onOpenChange={(nextOpen) => {
+          captureDialogOpenRef.current = nextOpen;
           setCaptureDialogOpen(nextOpen);
           if (!nextOpen) {
             setConflict(null);
@@ -1712,6 +1709,7 @@ export default function HighlightsPage() {
         conflict={conflict}
         onSubmit={(event) => void handleCaptureSubmit(event)}
         onOpenExisting={(id) => {
+          captureDialogOpenRef.current = false;
           setCaptureDialogOpen(false);
           setConflict(null);
           void openEditById(id);
