@@ -49,6 +49,8 @@ import {
   useRef,
   useState,
 } from "react";
+import { z } from "zod";
+import { useAppShellShortcutHelp } from "@/components/app-shell";
 import type { NoteMentionTarget } from "@/components/notes/note-editor";
 import { PendingAgentGrades } from "@/components/review/pending-agent-grades";
 import { RecallCard } from "@/components/review/recall-card";
@@ -62,7 +64,6 @@ import {
   applyQueuedEventsToPlan,
   applyReviewAction,
   countRemainingByMode,
-  countRemainingForMode,
   createInitialReviewSessionState,
   type ReviewModeFilter,
   type ReviewSessionItem,
@@ -107,6 +108,30 @@ import {
 } from "@/lib/offline-store";
 
 const ALL_PROJECTS_VALUE = "__all__";
+const EMPTY_SCOPED_SESSION: ReviewSessionState =
+  createInitialReviewSessionState(0);
+const EMPTY_COUNTS = {
+  all: 0,
+  rediscover: 0,
+  recall: 0,
+  reflect: 0,
+} as const;
+
+type DeferredScopeLoad =
+  | { readonly pending: false }
+  | { readonly pending: true; readonly projectId: string | undefined };
+
+function parseUrlProjectId(raw: string | null): string {
+  if (raw === null) {
+    return ALL_PROJECTS_VALUE;
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return ALL_PROJECTS_VALUE;
+  }
+  const parsed = z.uuid().safeParse(trimmed);
+  return parsed.success ? parsed.data : ALL_PROJECTS_VALUE;
+}
 const REVIEW_MODES: readonly ReviewModeFilter[] = [
   "all",
   "rediscover",
@@ -428,6 +453,23 @@ function SkipUndoBanner({
   );
 }
 
+function mergeMentionTargets(
+  remoteTargets: readonly NoteMentionTarget[],
+  planTargets: readonly NoteMentionTarget[],
+): readonly NoteMentionTarget[] {
+  const seen = new Set<string>();
+  const merged: NoteMentionTarget[] = [];
+  for (const target of [...remoteTargets, ...planTargets]) {
+    const key = `${target.toType}:${target.toId}`;
+    if (seen.has(key)) {
+      continue;
+    }
+    seen.add(key);
+    merged.push(target);
+  }
+  return merged;
+}
+
 function useLazyMentionTargets(params: {
   readonly active: boolean;
   readonly offlineMode: boolean;
@@ -436,62 +478,90 @@ function useLazyMentionTargets(params: {
   readonly plan: DailyReviewPlan | null;
 }) {
   const { active, offlineMode, spaceId, ownerId, plan } = params;
-  const [remoteTargets, setRemoteTargets] = useState<
-    readonly NoteMentionTarget[] | null
-  >(null);
-  const [existingSlugs, setExistingSlugs] = useState<ReadonlySet<string>>(
-    () => new Set<string>(),
-  );
+  const [remoteState, setRemoteState] = useState<{
+    readonly scopeKey: string;
+    readonly targets: readonly NoteMentionTarget[];
+    readonly slugs: ReadonlySet<string>;
+  } | null>(null);
+  const [recordedSlugsState, setRecordedSlugsState] = useState<{
+    readonly scopeKey: string;
+    readonly slugs: ReadonlySet<string>;
+  } | null>(null);
   const scopeKey =
     spaceId !== null ? `${ownerId ?? ""}:${spaceId}` : "__none__";
-  const guardRef = useRef(createLatestRequestGuard<string>(scopeKey));
-  const fetchedScopeRef = useRef<string | null>(null);
+  const guardRef = useRef<ReturnType<
+    typeof createLatestRequestGuard<string>
+  > | null>(null);
+  const completedScopeRef = useRef<string | null>(null);
+  const inFlightScopeRef = useRef<string | null>(null);
+
+  const getGuard = useCallback(() => {
+    if (guardRef.current === null) {
+      guardRef.current = createLatestRequestGuard<string>("__none__");
+    }
+    return guardRef.current;
+  }, []);
 
   const resetMentions = useCallback(() => {
-    guardRef.current.invalidate();
-    guardRef.current = createLatestRequestGuard<string>("__none__");
-    fetchedScopeRef.current = null;
-    setRemoteTargets(null);
-    setExistingSlugs(new Set<string>());
+    guardRef.current?.invalidate();
+    guardRef.current = null;
+    completedScopeRef.current = null;
+    inFlightScopeRef.current = null;
+    setRemoteState(null);
+    setRecordedSlugsState(null);
   }, []);
 
-  const recordSlug = useCallback((slug: string) => {
-    setExistingSlugs((prev) => new Set([...prev, slug]));
-  }, []);
-
-  useEffect(() => {
-    if (guardRef.current.getActiveView() !== scopeKey) {
-      guardRef.current.setActiveView(scopeKey);
-      fetchedScopeRef.current = null;
-      setRemoteTargets(null);
-      setExistingSlugs(new Set<string>());
-    }
-  }, [scopeKey]);
+  const recordSlug = useCallback(
+    (slug: string) => {
+      setRecordedSlugsState((prev) => {
+        const next = new Set(prev?.scopeKey === scopeKey ? prev.slugs : []);
+        next.add(slug);
+        return { scopeKey, slugs: next };
+      });
+    },
+    [scopeKey],
+  );
 
   useEffect(() => {
     if (!active || offlineMode || spaceId === null) {
       return;
     }
-    if (fetchedScopeRef.current === scopeKey) {
+    if (
+      completedScopeRef.current === scopeKey ||
+      inFlightScopeRef.current === scopeKey
+    ) {
       return;
     }
-    fetchedScopeRef.current = scopeKey;
-    guardRef.current.setActiveView(scopeKey);
-    const token = guardRef.current.begin(scopeKey);
+    const guard = getGuard();
+    guard.setActiveView(scopeKey);
+    const token = guard.begin(scopeKey);
     const storeGeneration = getOfflineStoreGeneration();
+    inFlightScopeRef.current = scopeKey;
+    let cancelled = false;
 
-    void (async () => {
+    const loadMentions = async () => {
       const client = createApiClient({ expectedOwnerId: ownerId });
       const [highlightsRes, notesRes, docsRes] = await Promise.allSettled([
         listHighlights(client, { limit: 100 }),
         listNotes(client, { limit: 100 }),
         fetchTriageQueue(client, { limit: 100 }),
       ]);
+      if (inFlightScopeRef.current === scopeKey) {
+        inFlightScopeRef.current = null;
+      }
       if (
-        !guardRef.current.isCurrent(token, scopeKey) ||
+        cancelled ||
+        !guard.isCurrent(token, scopeKey) ||
         storeGeneration !== getOfflineStoreGeneration()
       ) {
         return;
+      }
+      const allSucceeded =
+        highlightsRes.status === "fulfilled" &&
+        notesRes.status === "fulfilled" &&
+        docsRes.status === "fulfilled";
+      if (allSucceeded) {
+        completedScopeRef.current = scopeKey;
       }
       const nextTargets: NoteMentionTarget[] = [];
       const nextSlugs = new Set<string>();
@@ -528,21 +598,58 @@ function useLazyMentionTargets(params: {
           });
         }
       }
-      if (nextTargets.length > 0) {
-        setRemoteTargets(nextTargets);
+      if (nextTargets.length > 0 || nextSlugs.size > 0 || allSucceeded) {
+        setRemoteState((prev) => {
+          const prevTargets = prev?.scopeKey === scopeKey ? prev.targets : [];
+          const prevSlugs =
+            prev?.scopeKey === scopeKey ? prev.slugs : new Set<string>();
+          return {
+            scopeKey,
+            targets: allSucceeded
+              ? nextTargets
+              : mergeMentionTargets(nextTargets, prevTargets),
+            slugs: new Set([...prevSlugs, ...nextSlugs]),
+          };
+        });
       }
-      if (nextSlugs.size > 0) {
-        setExistingSlugs(nextSlugs);
+    };
+
+    void loadMentions();
+    return () => {
+      cancelled = true;
+      guard.invalidate();
+      if (inFlightScopeRef.current === scopeKey) {
+        inFlightScopeRef.current = null;
       }
-    })();
-  }, [active, offlineMode, ownerId, scopeKey, spaceId]);
+    };
+  }, [active, getGuard, offlineMode, ownerId, scopeKey, spaceId]);
 
   const linkTargets = useMemo(() => {
-    if (remoteTargets !== null) {
-      return remoteTargets;
+    const planTargets = plan !== null ? deriveMentionTargetsFromPlan(plan) : [];
+    const scopedRemote =
+      remoteState !== null && remoteState.scopeKey === scopeKey
+        ? remoteState.targets
+        : [];
+    return mergeMentionTargets(scopedRemote, planTargets);
+  }, [plan, remoteState, scopeKey]);
+
+  const existingSlugs = useMemo(() => {
+    const merged = new Set<string>();
+    if (remoteState !== null && remoteState.scopeKey === scopeKey) {
+      for (const slug of remoteState.slugs) {
+        merged.add(slug);
+      }
     }
-    return plan !== null ? deriveMentionTargetsFromPlan(plan) : [];
-  }, [plan, remoteTargets]);
+    if (
+      recordedSlugsState !== null &&
+      recordedSlugsState.scopeKey === scopeKey
+    ) {
+      for (const slug of recordedSlugsState.slugs) {
+        merged.add(slug);
+      }
+    }
+    return merged;
+  }, [recordedSlugsState, remoteState, scopeKey]);
 
   return {
     linkTargets,
@@ -699,14 +806,14 @@ function ReviewPanelBody({
 function DailyReviewWorkspace() {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const urlProjectParam = searchParams.get("projectId");
-  const normalizedUrlProject =
-    urlProjectParam !== null && urlProjectParam.length > 0
-      ? urlProjectParam
-      : ALL_PROJECTS_VALUE;
+  const openShellShortcutHelp = useAppShellShortcutHelp();
+  const normalizedUrlProject = parseUrlProjectId(searchParams.get("projectId"));
 
   const [selectedProjectId, setSelectedProjectId] =
     useState<string>(normalizedUrlProject);
+  const [loadedProjectScope, setLoadedProjectScope] = useState<string | null>(
+    null,
+  );
   const [spaceId, setSpaceId] = useState<string | null>(null);
   const [ownerId, setOwnerId] = useState<string | null>(null);
   const [projects, setProjects] = useState<readonly ProjectSummary[]>([]);
@@ -730,13 +837,14 @@ function DailyReviewWorkspace() {
   const [submitting, setSubmitting] = useState(false);
   const [flushing, setFlushing] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [helpOpen, setHelpOpen] = useState(false);
+  const [fallbackHelpOpen, setFallbackHelpOpen] = useState(false);
   const [session, dispatch] = useReducer(applyReviewAction, undefined, () =>
     createInitialReviewSessionState(),
   );
 
   const loadSeqRef = useRef(0);
-  const activeLoadsRef = useRef(0);
+  const activeLoadSeqRef = useRef<number | null>(null);
+  const deferredScopeLoadRef = useRef<DeferredScopeLoad>({ pending: false });
   const draftOwnerScopeRef = useRef<string | null>(null);
   const savingReflectKeysRef = useRef<Set<string>>(new Set<string>());
   const pendingSubmissionsRef = useRef(0);
@@ -755,10 +863,12 @@ function DailyReviewWorkspace() {
 
   const activeProjectId =
     selectedProjectId === ALL_PROJECTS_VALUE ? undefined : selectedProjectId;
-
-  const current = selectCurrentReviewItem(session);
-  const counts = countRemainingByMode(session);
-  const activeRemaining = countRemainingForMode(session);
+  const scopeMatches = loadedProjectScope === selectedProjectId;
+  const scopedSession = scopeMatches ? session : EMPTY_SCOPED_SESSION;
+  const current = scopeMatches ? selectCurrentReviewItem(session) : null;
+  const counts = scopeMatches ? countRemainingByMode(session) : EMPTY_COUNTS;
+  const activeRemaining = counts[session.modeFilter];
+  const effectiveLoading = loading || (!scopeMatches && loadError === null);
 
   const { linkTargets, existingSlugs, recordSlug, resetMentions } =
     useLazyMentionTargets({
@@ -766,7 +876,7 @@ function DailyReviewWorkspace() {
       offlineMode,
       spaceId,
       ownerId,
-      plan: session.plan,
+      plan: scopedSession.plan,
     });
 
   const handleProjectSelectChange = useCallback(
@@ -832,10 +942,16 @@ function DailyReviewWorkspace() {
   const loadDailySession = useCallback(
     async (projectIdParam?: string) => {
       if (pendingSubmissionsRef.current > 0) {
+        deferredScopeLoadRef.current = {
+          pending: true,
+          projectId: projectIdParam,
+        };
         return;
       }
+      deferredScopeLoadRef.current = { pending: false };
+      const targetScope = projectIdParam ?? ALL_PROJECTS_VALUE;
       const seq = ++loadSeqRef.current;
-      activeLoadsRef.current += 1;
+      activeLoadSeqRef.current = seq;
       const storeGeneration = getOfflineStoreGeneration();
       const isStaleLoad = () =>
         seq !== loadSeqRef.current ||
@@ -943,6 +1059,7 @@ function DailyReviewWorkspace() {
             }
           }
           setOfflineMode(false);
+          setLoadedProjectScope(targetScope);
           dispatch({
             type: "load",
             plan: applyQueuedEventsToPlan(reviewRes.value, queuedEvents),
@@ -960,6 +1077,7 @@ function DailyReviewWorkspace() {
           }
           if (cached !== null) {
             setOfflineMode(true);
+            setLoadedProjectScope(targetScope);
             dispatch({
               type: "load",
               plan: applyQueuedEventsToPlan(cached.plan, queuedEvents),
@@ -971,6 +1089,7 @@ function DailyReviewWorkspace() {
         if (isStaleLoad()) {
           return;
         }
+        setLoadedProjectScope(null);
         const err = reviewRes.reason;
         setLoadError(
           err instanceof Error
@@ -978,8 +1097,8 @@ function DailyReviewWorkspace() {
             : "Could not load your daily review session.",
         );
       } finally {
-        activeLoadsRef.current = Math.max(0, activeLoadsRef.current - 1);
-        if (seq === loadSeqRef.current || activeLoadsRef.current === 0) {
+        if (activeLoadSeqRef.current === seq) {
+          activeLoadSeqRef.current = null;
           setLoading(false);
         }
       }
@@ -987,15 +1106,30 @@ function DailyReviewWorkspace() {
     [refreshQueuedCounts],
   );
 
+  const flushDeferredScopeLoad = useCallback(() => {
+    if (pendingSubmissionsRef.current > 0) {
+      return;
+    }
+    const deferred = deferredScopeLoadRef.current;
+    if (!deferred.pending) {
+      return;
+    }
+    deferredScopeLoadRef.current = { pending: false };
+    void loadDailySession(deferred.projectId);
+  }, [loadDailySession]);
+
   const onAuthInvalidated = useEffectEvent(() => {
     loadSeqRef.current += 1;
-    activeLoadsRef.current = 0;
+    activeLoadSeqRef.current = null;
+    deferredScopeLoadRef.current = { pending: false };
     draftOwnerScopeRef.current = null;
     savingReflectKeysRef.current.clear();
     pendingSubmissionsRef.current = 0;
     submittingRef.current = false;
     inFlightKeyRef.current = null;
     resetMentions();
+    setLoadedProjectScope(null);
+    setLoading(false);
     setSpaceId(null);
     setOwnerId(null);
     setProjects([]);
@@ -1151,9 +1285,10 @@ function DailyReviewWorkspace() {
         submittingRef.current = false;
         inFlightKeyRef.current = null;
         setSubmitting(false);
+        flushDeferredScopeLoad();
       }
     },
-    [ownerId, refreshQueuedCounts, spaceId],
+    [flushDeferredScopeLoad, ownerId, refreshQueuedCounts, spaceId],
   );
 
   const handleRediscoverContinue = useCallback(async () => {
@@ -1276,16 +1411,20 @@ function DailyReviewWorkspace() {
     return true;
   }, []);
 
-  const finishReflectSave = useCallback((itemKey: string) => {
-    if (!savingReflectKeysRef.current.delete(itemKey)) {
-      return;
-    }
-    pendingSubmissionsRef.current = Math.max(
-      0,
-      pendingSubmissionsRef.current - 1,
-    );
-    setSavingReflectKeys(new Set(savingReflectKeysRef.current));
-  }, []);
+  const finishReflectSave = useCallback(
+    (itemKey: string) => {
+      if (!savingReflectKeysRef.current.delete(itemKey)) {
+        return;
+      }
+      pendingSubmissionsRef.current = Math.max(
+        0,
+        pendingSubmissionsRef.current - 1,
+      );
+      setSavingReflectKeys(new Set(savingReflectKeysRef.current));
+      flushDeferredScopeLoad();
+    },
+    [flushDeferredScopeLoad],
+  );
 
   const handleReflectSaved = useCallback(
     (itemKey: string, saved: SavedReflectNote) => {
@@ -1394,7 +1533,13 @@ function DailyReviewWorkspace() {
             variant="outline"
             size="sm"
             aria-keyshortcuts={helpShortcut.ariaKeyshortcuts}
-            onClick={() => setHelpOpen(true)}
+            onClick={() => {
+              if (openShellShortcutHelp !== null) {
+                openShellShortcutHelp();
+              } else {
+                setFallbackHelpOpen(true);
+              }
+            }}
           >
             <Keyboard className="size-3.5" aria-hidden="true" />
             <span>Shortcuts</span>
@@ -1439,7 +1584,7 @@ function DailyReviewWorkspace() {
         onResolved={() => void loadDailySession(activeProjectId)}
       />
 
-      {session.plan?.projectPaused === true ? (
+      {scopedSession.plan?.projectPaused === true ? (
         <Card>
           <CardContent className="flex items-start gap-2.5 pt-4 text-sm">
             <PauseCircle
@@ -1496,13 +1641,13 @@ function DailyReviewWorkspace() {
             className="mt-6 flex flex-col gap-4"
           >
             <SkipUndoBanner
-              lastSkippedKey={session.lastSkippedKey}
+              lastSkippedKey={scopedSession.lastSkippedKey}
               onUndo={handleUndoSkip}
             />
             <ReviewPanelBody
-              session={session}
+              session={scopedSession}
               current={current}
-              loading={loading}
+              loading={effectiveLoading}
               loadError={loadError}
               activeRemaining={activeRemaining}
               submitting={submitting}
@@ -1530,11 +1675,13 @@ function DailyReviewWorkspace() {
         ))}
       </Tabs>
 
-      <ShortcutHelpDialog
-        open={helpOpen}
-        onOpenChange={setHelpOpen}
-        enableHotkey={false}
-      />
+      {openShellShortcutHelp === null ? (
+        <ShortcutHelpDialog
+          open={fallbackHelpOpen}
+          onOpenChange={setFallbackHelpOpen}
+          enableHotkey={false}
+        />
+      ) : null}
     </div>
   );
 }

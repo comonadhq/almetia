@@ -1,15 +1,3 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { parseNoteReferences } from "@almetia/schemas";
-import { z } from "zod";
-import { AppShell } from "@/components/app-shell";
-import type { DailyReviewPlan } from "@/lib/api";
-import { safePostAuthPath } from "@/lib/auth/internal-path";
-import {
-  clearOfflineStore,
-  createOfflineStore,
-  listOfflineNoteDrafts,
-  resetDefaultOfflineStoreForTests,
-} from "@/lib/offline-store";
 import {
   act,
   cleanup,
@@ -22,7 +10,19 @@ import {
   trpcOk,
   userEvent,
   waitFor,
+  within,
 } from "./setup";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { parseNoteReferences } from "@almetia/schemas";
+import { z } from "zod";
+import type { DailyReviewPlan } from "@/lib/api";
+import { safePostAuthPath } from "@/lib/auth/internal-path";
+import {
+  clearOfflineStore,
+  createOfflineStore,
+  listOfflineNoteDrafts,
+  resetDefaultOfflineStoreForTests,
+} from "@/lib/offline-store";
 
 const SPACE_A = "11111111-1111-4111-8111-111111111111";
 const OWNER_A = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
@@ -210,6 +210,7 @@ describe("Review hotkeys, single-grade guard, Skip Undo, and ShortcutHelpDialog 
       return trpcOk({});
     });
 
+    const { AppShell } = await import("@/components/app-shell");
     const { default: DailyReviewPage } =
       await import("@/app/(portal)/review/page");
     render(
@@ -221,6 +222,25 @@ describe("Review hotkeys, single-grade guard, Skip Undo, and ShortcutHelpDialog 
     await screen.findByText("Spaced retrieval builds durable memory traces.");
     expect(screen.getByRole("tabpanel")).toBeTruthy();
     expect(screen.getByText(/4 remaining/i)).toBeTruthy();
+
+    await user.click(
+      within(screen.getByRole("main")).getByRole("button", {
+        name: /Shortcuts/i,
+      }),
+    );
+    const buttonHelpDialog = await screen.findByRole("dialog", {
+      name: "Keyboard shortcuts",
+    });
+    expect(screen.getAllByRole("dialog")).toHaveLength(1);
+    expect(buttonHelpDialog.textContent).toContain("General");
+    expect(buttonHelpDialog.textContent).toContain("Open command palette");
+    expect(buttonHelpDialog.textContent).toContain("Review");
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", { name: "Keyboard shortcuts" }),
+      ).toBeNull();
+    });
 
     const continueBtn = screen.getByRole("button", { name: "Continue" });
     const skipBtn = screen.getByRole("button", { name: "Skip" });
@@ -613,22 +633,51 @@ describe("Lazy Reflect mentions, durable source auto-links, and /recall redirect
     failMentions = false;
   });
 
-  test("discards late mention target responses when auth clears while lazy mention load is in flight", async () => {
+  test("merges plan targets on partial mention failure, retries failed mention scopes, and drops stale Space mentions in the live @ popover", async () => {
     const user = userEvent.setup();
-    let resolveStaleHighlights: ((value: Response) => void) | null = null;
+    const SPACE_B = "22222222-2222-4222-8222-222222222222";
+    const OWNER_B = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    const HIGHLIGHT_B = "33333333-3333-4333-8333-333333333399";
+    const NOTE_1 = "66666666-6666-4666-8666-666666666601";
+
+    let activeSpace = SPACE_A;
+    let activeOwner = OWNER_A;
+    let failHighlights = true;
+    let highlightsCalls = 0;
+    let resolveStaleSpaceAHighlights: ((value: Response) => void) | null = null;
 
     installFetchMock((url) => {
       if (url.includes("/trpc/space.me")) {
         return trpcOk({
-          id: SPACE_A,
-          ownerId: OWNER_A,
-          name: "Pilot Space",
+          id: activeSpace,
+          ownerId: activeOwner,
+          name: activeSpace === SPACE_A ? "Space A" : "Space B",
           inboxSlug: "0123456789",
           plan: "pro",
           createdAt: "2026-11-01T00:00:00.000Z",
         });
       }
       if (url.includes("/trpc/review.daily")) {
+        if (activeSpace === SPACE_B) {
+          return trpcOk({
+            ...makeMultiItemPlan(),
+            rediscover: [],
+            recall: [],
+            totalDueRecall: 0,
+            reflect: [
+              {
+                subject: { kind: "highlight", highlightId: HIGHLIGHT_B },
+                text: "Space B current highlight prompt.",
+                note: null,
+                title: "Space B Book",
+                author: null,
+                documentId: null,
+                lastReflectedAt: null,
+                createdAt: "2026-11-28T10:00:00.000Z",
+              },
+            ],
+          });
+        }
         return trpcOk(makeMultiItemPlan());
       }
       if (url.includes("/trpc/projects.list")) {
@@ -638,11 +687,54 @@ describe("Lazy Reflect mentions, durable source auto-links, and /recall redirect
         return trpcOk({ items: [] });
       }
       if (url.includes("/trpc/highlights.list")) {
-        return new Promise<Response>((resolve) => {
-          resolveStaleHighlights = resolve;
+        highlightsCalls += 1;
+        if (failHighlights && highlightsCalls === 1) {
+          return new Response(
+            JSON.stringify({
+              error: {
+                json: {
+                  message: "Highlights transient outage",
+                  code: -32603,
+                  data: { code: "INTERNAL_SERVER_ERROR", httpStatus: 500 },
+                },
+              },
+            }),
+            { status: 500, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (activeSpace === SPACE_A) {
+          return new Promise<Response>((resolve) => {
+            resolveStaleSpaceAHighlights = resolve;
+          });
+        }
+        return trpcOk({
+          highlights: [
+            {
+              id: HIGHLIGHT_B,
+              documentId: null,
+              text: "Space B verified mention highlight",
+              note: null,
+              color: "amber",
+              createdAt: "2026-11-29T10:00:00.000Z",
+            },
+          ],
         });
       }
       if (url.includes("/trpc/notes.list")) {
+        if (activeSpace === SPACE_A) {
+          return trpcOk({
+            notes: [
+              {
+                id: NOTE_1,
+                title: "Spaced Repetition Notes",
+                slug: "spaced-repetition-notes",
+                bodyMarkdown: "Notes",
+                createdAt: "2026-11-29T10:00:00.000Z",
+                updatedAt: "2026-11-29T10:00:00.000Z",
+              },
+            ],
+          });
+        }
         return trpcOk({ notes: [] });
       }
       if (url.includes("/trpc/documents.list")) {
@@ -657,18 +749,36 @@ describe("Lazy Reflect mentions, durable source auto-links, and /recall redirect
 
     await screen.findByText("Spaced retrieval builds durable memory traces.");
     await user.click(screen.getByRole("tab", { name: /Reflect/i }));
-    await screen.findByRole("textbox", { name: "Reflection answer" });
+    const answerBox = await screen.findByRole("textbox", {
+      name: "Reflection answer",
+    });
 
     await waitFor(() => {
-      expect(resolveStaleHighlights).not.toBeNull();
+      expect(highlightsCalls).toBe(1);
+    });
+    await user.type(answerBox, "@Spaced");
+    await user.keyboard("{Control>} {/Control}");
+    await screen.findByRole("option", { name: /Spaced Repetition Notes/i });
+    expect(
+      screen.getByRole("option", {
+        name: /Spaced retrieval builds durable memory traces/i,
+      }),
+    ).toBeTruthy();
+
+    failHighlights = false;
+    await user.click(screen.getByRole("tab", { name: /Rediscover/i }));
+    await user.click(screen.getByRole("tab", { name: /Reflect/i }));
+    await waitFor(() => {
+      expect(resolveStaleSpaceAHighlights).not.toBeNull();
     });
 
-    await act(async () => {
-      await clearOfflineStore();
-    });
+    activeSpace = SPACE_B;
+    activeOwner = OWNER_B;
+    await user.click(screen.getByRole("button", { name: "Refresh" }));
+    await screen.findByText("Space B current highlight prompt.");
 
     await act(async () => {
-      resolveStaleHighlights?.(
+      resolveStaleSpaceAHighlights?.(
         trpcOk({
           highlights: [
             {
@@ -685,7 +795,182 @@ describe("Lazy Reflect mentions, durable source auto-links, and /recall redirect
       await new Promise((resolve) => setTimeout(resolve, 25));
     });
 
-    expect(screen.queryByText(/Secret stale account highlight/i)).toBeNull();
+    const spaceBBox = await screen.findByRole("textbox", {
+      name: "Reflection answer",
+    });
+    await user.clear(spaceBBox);
+    await user.type(spaceBBox, "@Space");
+    await user.keyboard("{Control>} {/Control}");
+    await screen.findByRole("option", {
+      name: /Space B verified mention highlight/i,
+    });
+    expect(
+      screen.queryByRole("option", {
+        name: /Secret stale account highlight/i,
+      }),
+    ).toBeNull();
+  });
+
+  test("ignores invalid URL projectId, binds scope errors to requested Project, and defers scope reload while a grade is in flight", async () => {
+    const user = userEvent.setup();
+    const PROJECT_2 = "55555555-5555-4555-8555-555555555502";
+    testNavigation.searchParams = new URLSearchParams("projectId=not-a-uuid");
+
+    const requestedProjectIds: (string | undefined)[] = [];
+    let resolveGrade: (() => void) | null = null;
+    let failProject2 = false;
+
+    const DailyInputSchema = z.object({
+      projectId: z.string().optional(),
+    });
+
+    installFetchMock((url, init) => {
+      if (url.includes("/trpc/space.me")) {
+        return trpcOk({
+          id: SPACE_A,
+          ownerId: OWNER_A,
+          name: "Pilot Space",
+          inboxSlug: "0123456789",
+          plan: "pro",
+          createdAt: "2026-11-01T00:00:00.000Z",
+        });
+      }
+      if (url.includes("/trpc/projects.list")) {
+        return trpcOk({
+          projects: [
+            {
+              id: PROJECT_1,
+              spaceId: SPACE_A,
+              name: "Memory Science",
+              descriptionMarkdown: "",
+              status: "active",
+              learningPaused: false,
+              documentCount: 1,
+              highlightCount: 2,
+              noteCount: 0,
+              syncSeq: 1,
+              syncXid: 1,
+              createdAt: "2026-11-01T00:00:00.000Z",
+              updatedAt: "2026-11-01T00:00:00.000Z",
+            },
+            {
+              id: PROJECT_2,
+              spaceId: SPACE_A,
+              name: "Systems Engineering",
+              descriptionMarkdown: "",
+              status: "active",
+              learningPaused: false,
+              documentCount: 1,
+              highlightCount: 1,
+              noteCount: 0,
+              syncSeq: 1,
+              syncXid: 1,
+              createdAt: "2026-11-01T00:00:00.000Z",
+              updatedAt: "2026-11-01T00:00:00.000Z",
+            },
+          ],
+        });
+      }
+      if (url.includes("/trpc/review.listPendingAgentReviews")) {
+        return trpcOk({ items: [] });
+      }
+      if (url.includes("/trpc/review.daily")) {
+        const parsed = DailyInputSchema.parse(readTrpcInput(url, init) ?? {});
+        requestedProjectIds.push(parsed.projectId);
+        if (parsed.projectId === PROJECT_2 && failProject2) {
+          return new Response(
+            JSON.stringify({
+              error: {
+                json: {
+                  message: "Project 2 unavailable",
+                  code: -32603,
+                  data: { code: "INTERNAL_SERVER_ERROR", httpStatus: 500 },
+                },
+              },
+            }),
+            { status: 500, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (parsed.projectId === PROJECT_1) {
+          return trpcOk({
+            ...makeMultiItemPlan(PROJECT_1),
+            rediscover: [
+              {
+                subject: { kind: "highlight", highlightId: HIGHLIGHT_1 },
+                text: "Project 1 scoped Rediscover card.",
+                note: null,
+                title: "Memory Science",
+                author: null,
+                documentId: null,
+                isFavorite: false,
+                lastSeenAt: null,
+                createdAt: "2026-11-29T10:00:00.000Z",
+              },
+            ],
+            recall: [],
+            reflect: [],
+            totalDueRecall: 0,
+          });
+        }
+        return trpcOk(makeMultiItemPlan(parsed.projectId ?? null));
+      }
+      if (url.includes("/trpc/review.recordEvents")) {
+        const parsed = RecordEventsInputSchema.parse(readTrpcInput(url, init));
+        return new Promise<Response>((resolve) => {
+          resolveGrade = () =>
+            resolve(
+              trpcOk({
+                outcomes: parsed.events.map((ev) => ({
+                  clientEventId: ev.clientEventId,
+                  status: "recorded",
+                  eventId: "88888888-8888-4888-8888-888888888844",
+                })),
+              }),
+            );
+        });
+      }
+      return trpcOk({});
+    });
+
+    const { default: DailyReviewPage } =
+      await import("@/app/(portal)/review/page");
+    const { rerender } = render(<DailyReviewPage />);
+
+    await screen.findByText("Spaced retrieval builds durable memory traces.");
+    expect(requestedProjectIds).toEqual([undefined]);
+
+    failProject2 = true;
+    await user.click(screen.getByRole("combobox", { name: /Project scope/i }));
+    await user.click(
+      await screen.findByRole("option", { name: "Systems Engineering" }),
+    );
+    await screen.findByText(/Project 2 unavailable/i);
+    expect(
+      screen.queryByText("Spaced retrieval builds durable memory traces."),
+    ).toBeNull();
+
+    failProject2 = false;
+    await user.click(screen.getByRole("combobox", { name: /Project scope/i }));
+    await user.click(
+      await screen.findByRole("option", { name: "All active Projects" }),
+    );
+    await screen.findByText("Spaced retrieval builds durable memory traces.");
+
+    await user.click(screen.getByRole("button", { name: "Continue" }));
+    await waitFor(() => {
+      expect(resolveGrade).not.toBeNull();
+    });
+
+    testNavigation.searchParams = new URLSearchParams(`projectId=${PROJECT_1}`);
+    rerender(<DailyReviewPage />);
+
+    await act(async () => {
+      resolveGrade?.();
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+
+    await screen.findByText("Project 1 scoped Rediscover card.");
+    expect(requestedProjectIds[requestedProjectIds.length - 1]).toBe(PROJECT_1);
   });
 
   test("queues offline Reflect Note with canonical source citation and links, and syncs projectId filter to URL", async () => {
