@@ -56,6 +56,10 @@
       "obligation": "B02-TITLE-1"
     },
     {
+      "path": "apps/tasks/src/trigger/captures.ts",
+      "obligation": "B02-TITLE-1"
+    },
+    {
       "path": "apps/tasks/src/trigger/documents.ts",
       "obligation": "B02-TITLE-1"
     },
@@ -101,6 +105,10 @@
     },
     {
       "path": "apps/app/src/components/document-list-card.tsx",
+      "obligation": "B02-VIEWS-1"
+    },
+    {
+      "path": "apps/app/src/components/portal-error-card.tsx",
       "obligation": "B02-VIEWS-1"
     },
     {
@@ -339,8 +347,8 @@
   "negative": {
     "file": "formal/B02Navigation.tla",
     "action": "FinishExtractWithRealTitle",
-    "original": "  /\\ IF lockedTitle = \"fallback\"",
-    "replacement": "  /\\ IF claimTitle = \"fallback\"",
+    "original": "  /\\ IF lockedTitle = \"fallback\" /\\ titleSource = \"url_fallback\"",
+    "replacement": "  /\\ IF claimTitle = \"fallback\" /\\ titleSource = \"url_fallback\"",
     "defect": "Checking stale claimTitle instead of the locked FOR UPDATE row title overwrites a mid-fetch user rename when extraction finishes.",
     "expect": {
       "kind": "invariant",
@@ -348,7 +356,7 @@
     }
   },
   "limits": [
-    "Finite TLA+ model verifies locked-row rename preservation, owner_only Today parity with lapsed trial access and offline queue subtraction, and stale Library filter response dropping.",
-    "Real Postgres FOR UPDATE locking, RLS policies, 3-door parity across tRPC/REST/MCP, 101-Document microsecond cursor paging, and portal rendering are proved by bun test, parity:doors, next build, and Chromium checks."
+    "Finite TLA+ model verifies locked-row rename and explicit titleSource preservation, owner_only Today parity with lapsed trial access and offline queue subtraction, and Library excludeDiscarded plus stale filter response dropping.",
+    "Postgres FOR UPDATE row selection, sequential mid-fetch rename and author preservation, RLS policies, 3-door cursor and Today parity across tRPC/REST/MCP, 101-Document microsecond cursor paging, and portal rendering are proved by bun test, parity:doors, next build, and Chromium checks."
   ]
 }
