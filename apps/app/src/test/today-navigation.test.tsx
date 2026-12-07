@@ -782,4 +782,69 @@ describe("B02/S1 Today, Inbox, Library, Feeds, and Search views", () => {
       }
     }
   });
+
+  test("Inbox k shortcut navigates backward from clamped selection index after triaging the last item", async () => {
+    let queueDocs = [
+      makeDocument({ id: DOC_1_ID, title: "First Inbox Doc" }),
+      makeDocument({ id: DOC_2_ID, title: "Second Inbox Doc" }),
+      makeDocument({ id: DOC_3_ID, title: "Third Inbox Doc" }),
+    ];
+
+    installFetchMock((url, init) => {
+      if (url.includes("/trpc/captures.list")) {
+        return trpcOk({ captures: [] });
+      }
+      if (url.includes("/trpc/projects.suggestInboxItems")) {
+        return trpcOk({ items: [] });
+      }
+      if (url.includes("/trpc/documents.list")) {
+        return trpcOk({ documents: queueDocs, nextCursor: null });
+      }
+      if (url.includes("/trpc/documents.triage")) {
+        const input = readTrpcInput(url, init);
+        if (
+          typeof input === "object" &&
+          input !== null &&
+          "documentId" in input
+        ) {
+          queueDocs = queueDocs.filter((doc) => doc.id !== input.documentId);
+        }
+        return trpcOk({
+          document: makeDocument({
+            id: DOC_3_ID,
+            title: "Third Inbox Doc",
+            readingStatus: "archived",
+          }),
+          recallCardsEnrolled: 0,
+        });
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+
+    const { default: InboxPage } = await import("../app/(portal)/inbox/page");
+    const { container } = render(<InboxPage />);
+    await screen.findByText("Third Inbox Doc");
+
+    fireEvent.keyDown(document.body, { key: "j", code: "KeyJ" });
+    fireEvent.keyDown(document.body, { key: "j", code: "KeyJ" });
+    await waitFor(() => {
+      const selected = container.querySelector('[data-selected="true"]');
+      expect(selected?.textContent).toContain("Third Inbox Doc");
+    });
+
+    fireEvent.keyDown(document.body, { key: "e", code: "KeyE" });
+    await waitFor(() => {
+      expect(screen.queryByText("Third Inbox Doc") === null).toBe(true);
+    });
+    await waitFor(() => {
+      const selected = container.querySelector('[data-selected="true"]');
+      expect(selected?.textContent).toContain("Second Inbox Doc");
+    });
+
+    fireEvent.keyDown(document.body, { key: "k", code: "KeyK" });
+    await waitFor(() => {
+      const selected = container.querySelector('[data-selected="true"]');
+      expect(selected?.textContent).toContain("First Inbox Doc");
+    });
+  });
 });

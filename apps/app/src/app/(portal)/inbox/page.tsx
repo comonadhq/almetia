@@ -669,14 +669,19 @@ export default function TriageQueuePage() {
       activeItems.length > 1
         ? () => {
             setSelectedIndex((prev) =>
-              Math.min(activeItems.length - 1, prev + 1),
+              Math.min(
+                activeItems.length - 1,
+                Math.min(prev, activeItems.length - 1) + 1,
+              ),
             );
           }
         : null,
     previous:
       activeItems.length > 1
         ? () => {
-            setSelectedIndex((prev) => Math.max(0, prev - 1));
+            setSelectedIndex((prev) =>
+              Math.max(0, Math.min(prev, activeItems.length - 1) - 1),
+            );
           }
         : null,
     open:
