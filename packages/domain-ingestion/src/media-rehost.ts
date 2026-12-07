@@ -1630,6 +1630,7 @@ export async function rehostSnapshotMedia(
       );
       const capOverflowUrls = new Set<string>();
       const capOverflowReservedIds: string[] = [];
+      const vanishedDedupUrls = new Set<string>();
 
       const canonicalIdByHash = new Map<string, string>();
       let deduplicatedCount = 0;
@@ -1728,6 +1729,9 @@ export async function rehostSnapshotMedia(
           }
           canonicalId = promoted[0].id;
         } else {
+          for (const dl of validatedDownloads) {
+            if (dl.contentHash === hash) vanishedDedupUrls.add(dl.url);
+          }
           continue;
         }
 
@@ -1810,6 +1814,9 @@ export async function rehostSnapshotMedia(
         effectiveTerminalFailed.add(overflowUrl);
       }
       const effectiveTransientFailed = new Set<string>(transientFailed);
+      for (const retryUrl of vanishedDedupUrls) {
+        effectiveTransientFailed.add(retryUrl);
+      }
       const effectiveBudgetDeferred = new Set<string>(budgetDeferred);
       const allTerminalHashes = new Set<string>(loaded.priorFailedHashes);
       for (const failedUrl of effectiveTerminalFailed) {
@@ -2973,7 +2980,13 @@ export async function stageEmbeddedMediaForBatch(
             .returning({ id: documentMedia.id });
           if (promoted[0] !== undefined) {
             map.set(hash, promoted[0].id);
+          } else {
+            throw new Error("Reserved staged media row unavailable at publish");
           }
+        } else {
+          throw new Error(
+            "Deduplicated ready media retired before staging publication",
+          );
         }
       }
       return map;

@@ -2706,4 +2706,140 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
       .where(eq(documents.id, emptyDoc.documentId));
     expect(parseMediaRehostState(afterEmpty?.metadata)?.status).toBe("done");
   });
+
+  test("retries dedup candidates whose ready media is retired before publication while preserving HTML img src", async () => {
+    const pngShared = makeRealPng(12, 12, 0xe1);
+    const pngFresh = makeRealPng(12, 12, 0xe2);
+    const sharedHash = createHash("sha256").update(pngShared).digest("hex");
+    const storage = createInMemoryStorage();
+
+    const docA = await seedSpaceDocSnap({
+      markdown: "Owner of shared media",
+      sanitizedHtml: null,
+    });
+    const sharedMediaId = randomUUID();
+    await spaceDb.db.insert(documentMedia).values({
+      id: sharedMediaId,
+      spaceId: docA.spaceId,
+      storageKey: `${docA.spaceId}/${sharedMediaId}`,
+      mimeType: "image/png",
+      byteSize: pngShared.byteLength,
+      width: 12,
+      height: 12,
+      contentHash: sharedHash,
+      origin: "rehost",
+      status: "ready",
+    });
+    await spaceDb.db.insert(documentMediaLinks).values({
+      spaceId: docA.spaceId,
+      mediaId: sharedMediaId,
+      documentId: docA.documentId,
+      snapshotId: docA.snapshotId,
+    });
+
+    const [docB] = await spaceDb.db
+      .insert(documents)
+      .values({
+        spaceId: docA.spaceId,
+        kind: "web",
+        title: "Doc B Vanishing Dedup",
+        canonicalUrl: "https://example.com/vanish-dedup-b",
+        readingStatus: "inbox",
+        brainStatus: "none",
+      })
+      .returning({ id: documents.id });
+    if (docB === undefined) throw new Error("Expected docB");
+    const [snapB] = await spaceDb.db
+      .insert(documentSnapshots)
+      .values({
+        spaceId: docA.spaceId,
+        documentId: docB.id,
+        markdownContent:
+          "![Shared](https://cdn.example/vanish-shared.png)\n\n![Fresh](https://cdn.example/vanish-fresh.png)",
+        sanitizedHtml:
+          '<p><img src="https://cdn.example/vanish-shared.png" /><img src="https://cdn.example/vanish-fresh.png" /></p>',
+        extractedWith: "test",
+        contentHash: "vanish-dedup-snap-b",
+      })
+      .returning({ id: documentSnapshots.id });
+    if (snapB === undefined) throw new Error("Expected snapB");
+
+    let retiredDocA = false;
+    const run1 = await rehostSnapshotMedia(
+      {
+        spaceId: docA.spaceId,
+        documentId: docB.id,
+        snapshotId: snapB.id,
+      },
+      {
+        spaceDb,
+        concurrency: 1,
+        storage: {
+          uploadObject: async (key, bytes, mimeType, opts) => {
+            if (!retiredDocA) {
+              retiredDocA = true;
+              await spaceDb.db
+                .update(documents)
+                .set({ deletedAt: new Date() })
+                .where(eq(documents.id, docA.documentId));
+            }
+            return storage.client.uploadObject(key, bytes, mimeType, opts);
+          },
+          deleteObject: storage.client.deleteObject,
+        },
+        fetchBinary: async (url) => ({
+          statusCode: 200,
+          finalUrl: url,
+          contentType: "image/png",
+          bytes: url.includes("shared") ? pngShared : pngFresh,
+        }),
+      },
+    );
+    expect(run1.status).toBe("partial");
+    if (run1.status === "partial") {
+      expect(run1.rehostedCount).toBe(1);
+      expect(run1.transientFailureCount).toBe(1);
+    }
+
+    const [snapBAfter1] = await spaceDb.db
+      .select({
+        markdownContent: documentSnapshots.markdownContent,
+        sanitizedHtml: documentSnapshots.sanitizedHtml,
+      })
+      .from(documentSnapshots)
+      .where(eq(documentSnapshots.id, snapB.id));
+    expect(snapBAfter1?.sanitizedHtml).toContain(
+      "https://cdn.example/vanish-shared.png",
+    );
+
+    const claim2 = await claimSnapshotMediaRehost(spaceDb, {
+      spaceId: docA.spaceId,
+      documentId: docB.id,
+      snapshotId: snapB.id,
+    });
+    expect(claim2.claimed).toBe(true);
+    if (!claim2.claimed) return;
+    const run2 = await rehostSnapshotMedia(
+      {
+        spaceId: docA.spaceId,
+        documentId: docB.id,
+        snapshotId: snapB.id,
+        claimToken: claim2.claimToken,
+      },
+      {
+        spaceDb,
+        storage: storage.client,
+        fetchBinary: async (url) => ({
+          statusCode: 200,
+          finalUrl: url,
+          contentType: "image/png",
+          bytes: pngShared,
+        }),
+      },
+    );
+    expect(run2.status).toBe("done");
+    if (run2.status === "done") {
+      expect(run2.rehostedCount).toBe(1);
+    }
+  });
 });
