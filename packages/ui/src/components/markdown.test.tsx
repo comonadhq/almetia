@@ -841,4 +841,63 @@ describe("MarkdownEditor Tiptap v3 WYSIWYG, B15 corpus, and TriggerMenu [criteri
       expect(container.querySelector(".ProseMirror")?.textContent).toBe("abc");
     });
   });
+
+  test("closes Link popover when disabled and percent-encodes whitespace or parentheses in applied destinations", async () => {
+    const user = userEvent.setup();
+    expect(transformMarkdownUrl("https://example.invalid/a b")).toBe(
+      "https://example.invalid/a%20b",
+    );
+    expect(transformMarkdownUrl("https://example.invalid/a(b)")).toBe(
+      "https://example.invalid/a%28b%29",
+    );
+
+    const changes: string[] = [];
+    const { container, rerender } = render(
+      <MarkdownEditor
+        aria-label="Link note"
+        documentKey="link-popover-doc"
+        value="hello"
+        disabled={false}
+        onChange={(next) => changes.push(next)}
+      />,
+    );
+
+    const box = await screen.findByRole("textbox", { name: "Link note" });
+    await user.click(box);
+    const textNode = box.querySelector("p")?.firstChild;
+    const sel = window.getSelection();
+    if (sel !== null && textNode !== null && textNode !== undefined) {
+      const range = document.createRange();
+      range.setStart(textNode, 0);
+      range.setEnd(textNode, textNode.textContent?.length ?? 0);
+      sel.removeAllRanges();
+      sel.addRange(range);
+      fireEvent.mouseUp(box);
+    }
+
+    await user.click(
+      screen.getByRole("button", { name: "Insert or edit link" }),
+    );
+    const urlInput = await screen.findByRole("textbox", {
+      name: "Link destination URL",
+    });
+    await user.type(urlInput, "https://example.invalid/a b");
+
+    rerender(
+      <MarkdownEditor
+        aria-label="Link note"
+        documentKey="link-popover-doc"
+        value="hello"
+        disabled={true}
+        onChange={(next) => changes.push(next)}
+      />,
+    );
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("textbox", { name: "Link destination URL" }),
+      ).toBeNull();
+    });
+    expect(changes).toEqual([]);
+    expect(container.querySelector("a")).toBeNull();
+  });
 });

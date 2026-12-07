@@ -118,6 +118,16 @@ export function parseAlmetiaMarkdownUri(
   return { toType, toId, relation, href };
 }
 
+function sanitizeMarkdownDestination(url: string): string {
+  return url
+    .replace(/\s/g, "%20")
+    .replace(/\(/g, "%28")
+    .replace(/\)/g, "%29")
+    .replace(/</g, "%3C")
+    .replace(/>/g, "%3E")
+    .replace(/"/g, "%22");
+}
+
 /** Allows valid `almetia:`, `http:`, `https:`, `mailto:`, and `#fragment` URLs and drops unsafe URIs. */
 export function transformMarkdownUrl(rawUrl: string): string {
   const trimmed = rawUrl.trim();
@@ -140,10 +150,17 @@ export function transformMarkdownUrl(rawUrl: string): string {
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol === "http:" || parsed.protocol === "https:") {
-      return parsed.hostname.length > 0 ? trimmed : "";
+      if (parsed.hostname.length === 0) {
+        return "";
+      }
+      if (/[\s()<>"]/.test(trimmed)) {
+        return sanitizeMarkdownDestination(parsed.href);
+      }
+      return trimmed;
     }
     if (parsed.protocol === "mailto:") {
-      return trimmed.slice("mailto:".length).trim().length > 0 ? trimmed : "";
+      const target = trimmed.slice("mailto:".length).trim();
+      return target.length > 0 ? sanitizeMarkdownDestination(trimmed) : "";
     }
     return "";
   } catch {

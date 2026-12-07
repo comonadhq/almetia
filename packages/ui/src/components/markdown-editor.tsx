@@ -203,7 +203,12 @@ function MarkdownLinkPopover({
   const [urlInput, setUrlInput] = useState("");
   const [error, setError] = useState<string | null>(null);
 
+  const effectiveOpen = !disabled && editor !== null && open;
+
   const handleOpenChange = (nextOpen: boolean) => {
+    if (nextOpen && (disabled || editor === null || !editor.isEditable)) {
+      return;
+    }
     setOpen(nextOpen);
     setError(null);
     if (nextOpen && editor !== null) {
@@ -213,7 +218,13 @@ function MarkdownLinkPopover({
   };
 
   const applyLink = () => {
-    if (editor === null) {
+    if (
+      disabled ||
+      editor === null ||
+      editor.isDestroyed ||
+      !editor.isEditable
+    ) {
+      setOpen(false);
       return;
     }
     const trimmed = urlInput.trim();
@@ -238,7 +249,7 @@ function MarkdownLinkPopover({
   };
 
   return (
-    <Popover open={open} onOpenChange={handleOpenChange}>
+    <Popover open={effectiveOpen} onOpenChange={handleOpenChange}>
       <ToolbarButton
         render={<PopoverTrigger />}
         aria-label="Insert or edit link"
@@ -257,6 +268,7 @@ function MarkdownLinkPopover({
           <Input
             aria-label="Link destination URL"
             placeholder="https://... or almetia://..."
+            disabled={disabled}
             value={urlInput}
             onChange={(event) => {
               setUrlInput(event.target.value);
@@ -279,7 +291,12 @@ function MarkdownLinkPopover({
               type="button"
               size="sm"
               variant="ghost"
+              disabled={disabled}
               onClick={() => {
+                if (disabled || editor.isDestroyed || !editor.isEditable) {
+                  setOpen(false);
+                  return;
+                }
                 editor.chain().focus().unsetLink().run();
                 setOpen(false);
               }}
@@ -288,7 +305,12 @@ function MarkdownLinkPopover({
               Remove
             </Button>
           ) : null}
-          <Button type="button" size="sm" onClick={applyLink}>
+          <Button
+            type="button"
+            size="sm"
+            disabled={disabled}
+            onClick={applyLink}
+          >
             Apply
           </Button>
         </div>
