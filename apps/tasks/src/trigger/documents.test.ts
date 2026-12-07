@@ -1204,5 +1204,37 @@ describe("apps/tasks cacheDocumentUrlTask [control:cache-terminal]", () => {
       });
       expect(transport.runs[0]?.payload.claimToken).toBeDefined();
     });
+
+    test("preserves feed-only cover images through cache_url when extracted web HTML has no images and dispatches rehost", async () => {
+      const url = "https://fixtures.almetia.test/b07-feed-cover/article";
+      const documentId = await seedPending("Feed Cover Story", url, {
+        feedEntryKey: "guid-feed-cover-1",
+        feedUrl: "https://fixtures.almetia.test/rss.xml",
+        feedMediaUrls: ["https://cdn.example/feed-cover.png"],
+      });
+      const transport = createInMemoryJobTransport();
+      const textOnlyHtml = `<!doctype html><html><head><title>Feed Cover Story</title></head><body><article><h1>Feed Cover Story</h1><p>${FIXTURE_PAGES[0]?.body ?? ""}</p></article></body></html>`;
+
+      const settled = await executeCacheDocumentUrl(
+        { spaceId, documentId },
+        {
+          spaceDb,
+          webFetchLayer: staticLayer(textOnlyHtml),
+          jobTransport: transport,
+        },
+      );
+
+      expect(settled.status).toBe("ready");
+      if (settled.status !== "ready") return;
+      const [snap] = await spaceDb.db
+        .select({ markdownContent: documentSnapshots.markdownContent })
+        .from(documentSnapshots)
+        .where(eq(documentSnapshots.id, settled.snapshotId ?? ""));
+      expect(snap?.markdownContent).toContain(
+        "![](https://cdn.example/feed-cover.png)",
+      );
+      expect(transport.runs).toHaveLength(1);
+      expect(transport.runs[0]?.taskId).toBe("document.rehost_media");
+    });
   });
 });

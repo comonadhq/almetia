@@ -594,13 +594,18 @@ export interface HtmlToCleanMarkdownOptions {
   readonly resolveImageSrc?: (rawSrc: string) => string | null;
 }
 
-function extractLargestSrcFromSrcset(rawSrcset: string | null): string | null {
-  if (rawSrcset === null) return null;
+function extractRankedSrcsetUrls(rawSrcset: string | null): readonly string[] {
+  if (rawSrcset === null) return [];
   const trimmed = rawSrcset.trim();
-  if (trimmed.length === 0) return null;
-  const candidates: { readonly url: string; readonly score: number }[] = [];
+  if (trimmed.length === 0) return [];
+  const candidates: {
+    readonly url: string;
+    readonly score: number;
+    readonly index: number;
+  }[] = [];
   const regex = /(\S+?)(?:\s+(\d+(?:\.\d+)?)(w|x))?(?:\s*,\s*|\s*$)/g;
   let match: RegExpExecArray | null;
+  let idx = 0;
   while ((match = regex.exec(trimmed)) !== null) {
     if (match[0].length === 0) break;
     const rawUrl = (match[1] ?? "").replace(/,+$/, "");
@@ -615,19 +620,22 @@ function extractLargestSrcFromSrcset(rawSrcset: string | null): string | null {
           : Number.isFinite(num)
             ? num
             : 1;
-    candidates.push({ url: rawUrl, score });
+    candidates.push({ url: rawUrl, score, index: idx });
+    idx += 1;
   }
-  let best: { readonly url: string; readonly score: number } | null = null;
-  for (const candidate of candidates) {
-    if (best === null || candidate.score > best.score) {
-      best = candidate;
-    }
-  }
-  return best?.url ?? null;
+  candidates.sort((a, b) => b.score - a.score || a.index - b.index);
+  return candidates.map((c) => c.url);
 }
 
-function pickBestImageRawSrc(node: DomNodeLike): string | null {
-  if (typeof node.getAttribute !== "function") return null;
+function collectImageRawSrcCandidates(node: DomNodeLike): readonly string[] {
+  if (typeof node.getAttribute !== "function") return [];
+  const candidates: string[] = [];
+  const pushUnique = (raw: string | null | undefined) => {
+    const val = raw?.trim();
+    if (val !== undefined && val.length > 0 && !candidates.includes(val)) {
+      candidates.push(val);
+    }
+  };
   const parent = node.parentNode;
   if (
     parent !== null &&
@@ -644,18 +652,26 @@ function pickBestImageRawSrc(node: DomNodeLike): string | null {
       ) {
         const typeAttr = (sibling.getAttribute("type") ?? "").toLowerCase();
         if (typeAttr.includes("svg")) continue;
-        const fromSource =
-          extractLargestSrcFromSrcset(sibling.getAttribute("srcset")) ??
-          extractLargestSrcFromSrcset(sibling.getAttribute("data-srcset"));
-        if (fromSource !== null) return fromSource;
+        for (const u of extractRankedSrcsetUrls(
+          sibling.getAttribute("srcset"),
+        )) {
+          pushUnique(u);
+        }
+        for (const u of extractRankedSrcsetUrls(
+          sibling.getAttribute("data-srcset"),
+        )) {
+          pushUnique(u);
+        }
       }
     }
   }
 
-  const fromSrcset =
-    extractLargestSrcFromSrcset(node.getAttribute("srcset")) ??
-    extractLargestSrcFromSrcset(node.getAttribute("data-srcset"));
-  if (fromSrcset !== null) return fromSrcset;
+  for (const u of extractRankedSrcsetUrls(node.getAttribute("srcset"))) {
+    pushUnique(u);
+  }
+  for (const u of extractRankedSrcsetUrls(node.getAttribute("data-srcset"))) {
+    pushUnique(u);
+  }
 
   for (const attr of [
     "data-src",
@@ -663,12 +679,9 @@ function pickBestImageRawSrc(node: DomNodeLike): string | null {
     "data-lazy-src",
     "src",
   ] as const) {
-    const val = node.getAttribute(attr)?.trim();
-    if (val !== undefined && val.length > 0) {
-      return val;
-    }
+    pushUnique(node.getAttribute(attr));
   }
-  return null;
+  return candidates;
 }
 
 function formatMarkdownImage(
@@ -677,13 +690,19 @@ function formatMarkdownImage(
   options?: HtmlToCleanMarkdownOptions,
 ): string {
   if (typeof node.getAttribute !== "function") return "";
-  const rawSrc = pickBestImageRawSrc(node);
-  if (rawSrc === null) return "";
-  const customResolved = options?.resolveImageSrc?.(rawSrc) ?? null;
-  const safeSrc =
-    customResolved !== null
-      ? customResolved
-      : resolveSafeInlineHref(rawSrc, baseUrl);
+  const candidates = collectImageRawSrcCandidates(node);
+  let safeSrc: string | null = null;
+  for (const rawSrc of candidates) {
+    const customResolved = options?.resolveImageSrc?.(rawSrc) ?? null;
+    const resolved =
+      customResolved !== null
+        ? customResolved
+        : resolveSafeInlineHref(rawSrc, baseUrl);
+    if (resolved !== null) {
+      safeSrc = resolved;
+      break;
+    }
+  }
   if (safeSrc === null) return "";
   const alt = (node.getAttribute("alt") ?? "")
     .replace(/\s+/g, " ")

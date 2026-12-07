@@ -308,6 +308,10 @@ export async function materializeFeedEntryDocumentInTx(
     input.entry.markdownBody.length > 0
       ? sanitizeMarkdown(input.entry.markdownBody)
       : "";
+  const feedMediaUrls =
+    shouldQueueCache && cleanedMarkdown.length > 0
+      ? extractMarkdownImageUrls(cleanedMarkdown).slice(0, 10)
+      : [];
 
   let created: { readonly id: string } | undefined;
   try {
@@ -333,6 +337,7 @@ export async function materializeFeedEntryDocumentInTx(
               ? { publishedAt: input.entry.publishedAt }
               : {}),
             ...(shouldQueueCache ? { cacheDispatchPending: true } : {}),
+            ...(feedMediaUrls.length > 0 ? { feedMediaUrls } : {}),
           },
         })
         .onConflictDoNothing()

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   type AlmetiaDb,
   bootSpaceDb,
@@ -662,6 +663,7 @@ export async function executeCacheDocumentUrl(
   const settledReady = await withSpaceTransaction<{
     readonly outcome: FetchSettled;
     readonly committed: boolean;
+    readonly hasRehostableMedia: boolean;
   }>(deps.spaceDb, { userId: ownerId, role: "authenticated" }, async (tx) => {
     const currentDocRows = await tx
       .select({
@@ -693,6 +695,7 @@ export async function executeCacheDocumentUrl(
           claim.attempts,
         ),
         committed: false,
+        hasRehostableMedia: false,
       };
     }
 
@@ -775,6 +778,7 @@ export async function executeCacheDocumentUrl(
           claim.attempts,
         ),
         committed: false,
+        hasRehostableMedia: false,
       };
     }
 
@@ -794,7 +798,39 @@ export async function executeCacheDocumentUrl(
           snapshotId: existingSnapId,
         },
         committed: true,
+        hasRehostableMedia: false,
       };
+    }
+
+    let snapshotMarkdown = extracted.markdown;
+    let snapshotContentHash = extracted.contentHash;
+    let prependedFeedMediaCount = 0;
+    if (extracted.imageUrls.length === 0) {
+      const parsedFeedMedia = z
+        .array(z.string().url())
+        .max(10)
+        .safeParse(existingMetadata.feedMediaUrls);
+      if (parsedFeedMedia.success) {
+        const safeFeedUrls = parsedFeedMedia.data.filter(
+          (url) => url.startsWith("https://") || url.startsWith("http://"),
+        );
+        if (safeFeedUrls.length > 0) {
+          const prefix = safeFeedUrls
+            .map(
+              (url) =>
+                `![](${url.replace(/\(/g, "%28").replace(/\)/g, "%29")})`,
+            )
+            .join("\n\n");
+          snapshotMarkdown =
+            snapshotMarkdown.length > 0
+              ? `${prefix}\n\n${snapshotMarkdown}`
+              : prefix;
+          snapshotContentHash = createHash("sha256")
+            .update(snapshotMarkdown, "utf8")
+            .digest("hex");
+          prependedFeedMediaCount = safeFeedUrls.length;
+        }
+      }
     }
 
     const insertedSnaps = await tx
@@ -802,10 +838,10 @@ export async function executeCacheDocumentUrl(
       .values({
         spaceId: payload.spaceId,
         documentId: payload.documentId,
-        markdownContent: extracted.markdown,
+        markdownContent: snapshotMarkdown,
         sanitizedHtml,
         extractedWith: extracted.extractedWith,
-        contentHash: extracted.contentHash,
+        contentHash: snapshotContentHash,
       })
       .returning({ id: documentSnapshots.id });
 
@@ -862,6 +898,8 @@ export async function executeCacheDocumentUrl(
         snapshotId: snap.id,
       },
       committed: true,
+      hasRehostableMedia:
+        extracted.imageUrls.length > 0 || prependedFeedMediaCount > 0,
     };
   });
 
@@ -876,7 +914,7 @@ export async function executeCacheDocumentUrl(
     if (
       deps.jobTransport !== undefined &&
       settledReady.outcome.snapshotId !== null &&
-      extracted.imageUrls.length > 0
+      settledReady.hasRehostableMedia
     ) {
       const rehostClaim = await claimSnapshotMediaRehost(deps.spaceDb, {
         spaceId: payload.spaceId,

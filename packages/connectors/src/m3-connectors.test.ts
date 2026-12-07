@@ -368,4 +368,28 @@ describe("Inbound newsletter connector", () => {
     );
     expect(parsed.markdownBody).not.toContain("icon.svg");
   });
+
+  test("falls back from unresolvable or unsafe picture source srcset to valid img src", () => {
+    const html = [
+      '<picture><source srcset="javascript:alert(1) 2x" /><img src="https://cdn.example/safe-fallback.png" alt="Safe Hero" /></picture>',
+      '<picture><source srcset="/relative-only.webp 2x" /><img src="https://cdn.example/abs-fallback.jpg" alt="Abs Hero" /></picture>',
+      '<p><img srcset="/relative-only.png 2x" data-src="https://cdn.example/lazy-fallback.png" alt="Lazy Hero" /></p>',
+    ].join("\n");
+    const parsed = parseInboundNewsletter({
+      from: "Visual Dispatch <visual@example.com>",
+      to: "k7m9p2q4x8@inbox.almetia.com",
+      subject: "Picture Fallback Order",
+      html,
+      messageId: "<msg-picture-fallback@example.com>",
+    });
+    expect(parsed.markdownBody).toContain(
+      "![Safe Hero](https://cdn.example/safe-fallback.png)",
+    );
+    expect(parsed.markdownBody).toContain(
+      "![Abs Hero](https://cdn.example/abs-fallback.jpg)",
+    );
+    expect(parsed.markdownBody).toContain(
+      "![Lazy Hero](https://cdn.example/lazy-fallback.png)",
+    );
+  });
 });

@@ -367,33 +367,57 @@ function extractFeedEntryMediaImageUrls(
   baseUrl: string,
 ): readonly string[] {
   const urls = new Set<string>();
-  const addSafe = (raw: string | null) => {
-    const normalized = normalizeHttpUrl(raw, baseUrl);
+  const addSafe = (raw: string | null, effectiveBase: string) => {
+    const normalized = normalizeHttpUrl(raw, effectiveBase);
     if (normalized !== null) {
       urls.add(normalized.replace(/\(/g, "%28").replace(/\)/g, "%29"));
     }
   };
-  const children = element.children ? Array.from(element.children) : [];
-  for (const child of children) {
-    const tagLower = child.tagName.toLowerCase();
-    const localName = tagLower.includes(":")
-      ? (tagLower.split(":")[1] ?? tagLower)
-      : tagLower;
-    if (tagLower === "media:thumbnail" || localName === "thumbnail") {
-      addSafe(child.getAttribute("url"));
-    } else if (tagLower === "media:content") {
-      const medium = (child.getAttribute("medium") ?? "").toLowerCase();
-      const type = (child.getAttribute("type") ?? "").toLowerCase();
-      if (medium === "image" || type.startsWith("image/")) {
-        addSafe(child.getAttribute("url"));
-      }
-    } else if (localName === "enclosure") {
-      const type = (child.getAttribute("type") ?? "").toLowerCase();
-      if (type.startsWith("image/")) {
-        addSafe(child.getAttribute("url"));
+  const visit = (
+    parent: XmlElementLike,
+    currentBase: string,
+    depth: number,
+  ) => {
+    if (depth > 3) return;
+    const children = parent.children ? Array.from(parent.children) : [];
+    for (const child of children) {
+      const childBase =
+        resolveElementBaseUrl(child, currentBase) ?? currentBase;
+      const tagLower = child.tagName.toLowerCase();
+      const localName = tagLower.includes(":")
+        ? (tagLower.split(":")[1] ?? tagLower)
+        : tagLower;
+      if (tagLower === "media:group" || localName === "group") {
+        visit(child, childBase, depth + 1);
+      } else if (tagLower === "media:thumbnail" || localName === "thumbnail") {
+        addSafe(child.getAttribute("url"), childBase);
+      } else if (tagLower === "media:content") {
+        const medium = (child.getAttribute("medium") ?? "").toLowerCase();
+        const type = (child.getAttribute("type") ?? "").toLowerCase();
+        if (medium === "image" || type.startsWith("image/")) {
+          addSafe(child.getAttribute("url"), childBase);
+        }
+      } else if (localName === "enclosure") {
+        const type = (child.getAttribute("type") ?? "").toLowerCase();
+        if (type.startsWith("image/")) {
+          addSafe(
+            child.getAttribute("url") ?? child.getAttribute("href"),
+            childBase,
+          );
+        }
+      } else if (localName === "link") {
+        const rel = (child.getAttribute("rel") ?? "").trim().toLowerCase();
+        const type = (child.getAttribute("type") ?? "").trim().toLowerCase();
+        if (rel === "enclosure" && type.startsWith("image/")) {
+          addSafe(
+            child.getAttribute("href") ?? child.getAttribute("url"),
+            childBase,
+          );
+        }
       }
     }
-  }
+  };
+  visit(element, baseUrl, 0);
   return Array.from(urls);
 }
 

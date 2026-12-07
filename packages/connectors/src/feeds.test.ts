@@ -438,4 +438,31 @@ describe("B23 RSS 2.0, Atom 1.0, feed discovery, and OPML 2.0 parsers", () => {
     const thumbMatches = body.match(/https:\/\/cdn\.example\.com\/thumb\.png/g);
     expect(thumbMatches).toHaveLength(1);
   });
+
+  test("extracts nested media:group image elements and Atom rel=enclosure image links", () => {
+    const filler = Array.from({ length: 85 }, (_, i) => `word${i}`).join(" ");
+    const atom = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom" xmlns:media="http://search.yahoo.com/mrss/">
+        <title>Visual Atom Feed</title>
+        <entry>
+          <id>urn:atom:visual:1</id>
+          <title>Atom With Media Group and Enclosure</title>
+          <link rel="alternate" href="https://atom.example.com/posts/1" />
+          <link rel="enclosure" type="image/jpeg" href="https://cdn.example.com/atom-cover.jpg" />
+          <link rel="enclosure" type="audio/mpeg" href="https://cdn.example.com/podcast.mp3" />
+          <media:group>
+            <media:content url="https://cdn.example.com/group-hero.png" medium="image" type="image/png" />
+            <media:thumbnail url="https://cdn.example.com/group-thumb.webp" />
+          </media:group>
+          <content type="html"><![CDATA[<p>${filler}</p>]]></content>
+        </entry>
+      </feed>`;
+
+    const parsed = parseFeedDocument(atom, "https://atom.example.com/feed.xml");
+    const body = parsed.entries[0]?.markdownBody ?? "";
+    expect(body).toContain("![](https://cdn.example.com/atom-cover.jpg)");
+    expect(body).toContain("![](https://cdn.example.com/group-hero.png)");
+    expect(body).toContain("![](https://cdn.example.com/group-thumb.webp)");
+    expect(body).not.toContain("podcast.mp3");
+  });
 });
