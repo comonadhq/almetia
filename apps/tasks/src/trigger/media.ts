@@ -1,13 +1,20 @@
 import { bootSpaceDb, type SpaceDb } from "@almetia/db";
 import {
+  claimSnapshotMediaRehost,
   createRehostStorageClient,
+  markSnapshotMediaRehostDispatched,
   type RehostSnapshotMediaDeps,
   type RehostSnapshotMediaInput,
   type RehostSnapshotMediaOutcome,
   rehostSnapshotMedia,
   type RehostStorageClient,
 } from "@almetia/domain-ingestion";
-import { JOB_SCHEMAS } from "@almetia/jobs";
+import {
+  dispatchJobResult,
+  JOB_SCHEMAS,
+  type JobTransport,
+  selectTransport,
+} from "@almetia/jobs";
 import { logError, logInfo } from "@almetia/logger";
 import {
   encodeStorageKey,
@@ -286,6 +293,7 @@ export interface ExecuteRehostSnapshotMediaDeps {
   readonly maxTotalBytes?: number | undefined;
   readonly imageTimeoutMs?: number | undefined;
   readonly concurrency?: number | undefined;
+  readonly jobTransport?: JobTransport | undefined;
 }
 
 /** Executes IDs-only document.rehost_media against Storage and Postgres with bounded caps and fenced claims. */
@@ -309,7 +317,7 @@ export async function executeRehostSnapshotMedia(
       timeoutMs: deps.imageTimeoutMs,
     });
   }
-  return rehostSnapshotMedia(payload, {
+  const outcome = await rehostSnapshotMedia(payload, {
     spaceDb: deps.spaceDb,
     storage,
     fetchBinary: deps.fetchBinary,
@@ -322,6 +330,37 @@ export async function executeRehostSnapshotMedia(
     imageTimeoutMs: deps.imageTimeoutMs,
     concurrency: deps.concurrency,
   });
+
+  if (outcome.status === "partial" && deps.jobTransport !== undefined) {
+    const followUpClaim = await claimSnapshotMediaRehost(deps.spaceDb, {
+      spaceId: payload.spaceId,
+      documentId: payload.documentId,
+      snapshotId: payload.snapshotId,
+      nowMs: deps.nowMs,
+    }).catch(() => null);
+    if (followUpClaim !== null && followUpClaim.claimed) {
+      const dispatched = await dispatchJobResult(
+        deps.jobTransport,
+        "document.rehost_media",
+        {
+          spaceId: payload.spaceId,
+          documentId: payload.documentId,
+          snapshotId: payload.snapshotId,
+          claimToken: followUpClaim.claimToken,
+        },
+        { retryNonce: followUpClaim.claimToken },
+      );
+      if (dispatched.ok) {
+        await markSnapshotMediaRehostDispatched(deps.spaceDb, {
+          spaceId: payload.spaceId,
+          documentId: payload.documentId,
+          claimToken: followUpClaim.claimToken,
+        }).catch(() => undefined);
+      }
+    }
+  }
+
+  return outcome;
 }
 
 export const documentRehostMediaTask = schemaTask({
@@ -349,11 +388,16 @@ export const documentRehostMediaTask = schemaTask({
     }
 
     const spaceDb = bootSpaceDb({ connectionString: databaseUrl, max: 2 });
+    const transportResult = selectTransport(process.env);
+    const jobTransport = transportResult.ok
+      ? transportResult.transport
+      : undefined;
     try {
       const outcome = await executeRehostSnapshotMedia(payload, {
         spaceDb,
         supabaseUrl,
         supabaseServiceRoleKey,
+        ...(jobTransport !== undefined ? { jobTransport } : {}),
       });
       logInfo("task.document.rehost_media.done", {
         spaceId: payload.spaceId,

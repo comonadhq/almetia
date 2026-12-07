@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import zlib from "node:zlib";
 import { bootSpaceDb, documentSnapshots, type SpaceDb } from "@almetia/db";
+import { createInMemoryJobTransport } from "@almetia/jobs";
 import { eq } from "drizzle-orm";
 import {
   createStorageDeleteFn,
@@ -524,5 +525,128 @@ describe("media purge scheduled task [control:b06-media-purge-queue]", () => {
     expect(updatedSnap[0]?.sanitizedHtml).not.toContain(
       "https://cdn.example/task-img.png",
     );
+  });
+
+  test("executeRehostSnapshotMedia chains a fenced follow-up job when a batch ends partial with deferred images", async () => {
+    const { spaceId } = await seedSpace();
+    const documentId = randomUUID();
+    const snapshotId = randomUUID();
+    await spaceDb.client`
+      insert into public.documents (id, space_id, kind, title, reading_status, brain_status)
+      values (${documentId}::uuid, ${spaceId}::uuid, 'web', 'Deferred Chain Test', 'inbox', 'none')
+    `;
+    await spaceDb.client`
+      insert into public.document_snapshots (id, space_id, document_id, markdown_content, sanitized_html, extracted_with, content_hash)
+      values (
+        ${snapshotId}::uuid,
+        ${spaceId}::uuid,
+        ${documentId}::uuid,
+        '![One](https://cdn.example/chain-1.png)\n\n![Two](https://cdn.example/chain-2.png)\n\n![Three](https://cdn.example/chain-3.png)',
+        null,
+        'defuddle',
+        'chain-hash-1'
+      )
+    `;
+
+    const makePng = (fill: number) => {
+      const raw = new Uint8Array(16 * (1 + 16 * 3));
+      raw.fill(fill);
+      for (let y = 0; y < 16; y += 1) raw[y * (1 + 16 * 3)] = 0;
+      const idat = zlib.deflateSync(raw);
+      const u32 = (n: number) => [
+        (n >>> 24) & 0xff,
+        (n >>> 16) & 0xff,
+        (n >>> 8) & 0xff,
+        n & 0xff,
+      ];
+      const asc = (s: string) => Array.from(s, (c) => c.charCodeAt(0));
+      return new Uint8Array([
+        0x89,
+        0x50,
+        0x4e,
+        0x47,
+        0x0d,
+        0x0a,
+        0x1a,
+        0x0a,
+        ...u32(13),
+        ...asc("IHDR"),
+        ...u32(16),
+        ...u32(16),
+        8,
+        2,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        ...u32(idat.byteLength),
+        ...asc("IDAT"),
+        ...idat,
+        0,
+        0,
+        0,
+        0,
+        ...u32(0),
+        ...asc("IEND"),
+        0,
+        0,
+        0,
+        0,
+      ]);
+    };
+
+    const transport = createInMemoryJobTransport();
+    const storage = {
+      uploadObject: async () => ({ ok: true as const }),
+      deleteObject: async () => ({ ok: true as const, alreadyAbsent: false }),
+    };
+    const fetchBinary = async (url: string) => ({
+      statusCode: 200,
+      finalUrl: url,
+      contentType: "image/png",
+      bytes: makePng(
+        url.includes("chain-1") ? 0x11 : url.includes("chain-2") ? 0x22 : 0x33,
+      ),
+    });
+
+    const pass1 = await executeRehostSnapshotMedia(
+      { spaceId, documentId, snapshotId },
+      {
+        spaceDb,
+        storage,
+        fetchBinary,
+        maxCandidates: 2,
+        jobTransport: transport,
+      },
+    );
+    expect(pass1.status).toBe("partial");
+    expect(transport.runs).toHaveLength(1);
+    const queued = transport.runs[0];
+    expect(queued?.taskId).toBe("document.rehost_media");
+    const nextClaimToken = queued?.payload.claimToken;
+    expect(typeof nextClaimToken).toBe("string");
+
+    const pass2 = await executeRehostSnapshotMedia(
+      {
+        spaceId,
+        documentId,
+        snapshotId,
+        ...(typeof nextClaimToken === "string"
+          ? { claimToken: nextClaimToken }
+          : {}),
+      },
+      {
+        spaceDb,
+        storage,
+        fetchBinary,
+        maxCandidates: 2,
+        jobTransport: transport,
+      },
+    );
+    expect(pass2.status).toBe("done");
+    expect(transport.runs).toHaveLength(1);
   });
 });
