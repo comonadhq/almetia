@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import zlib from "node:zlib";
 import { bootSpaceDb, documentSnapshots, type SpaceDb } from "@almetia/db";
+import { claimSnapshotMediaRehost } from "@almetia/domain-ingestion";
 import { createInMemoryJobTransport } from "@almetia/jobs";
 import { eq } from "drizzle-orm";
 import {
@@ -648,5 +649,153 @@ describe("media purge scheduled task [control:b06-media-purge-queue]", () => {
     );
     expect(pass2.status).toBe("done");
     expect(transport.runs).toHaveLength(1);
+  });
+
+  test("follow-up claim from an older Snapshot never steals a newer Snapshot claim", async () => {
+    const { spaceId } = await seedSpace();
+    const documentId = randomUUID();
+    const snapAId = randomUUID();
+    const snapBId = randomUUID();
+    await spaceDb.client`
+      insert into public.documents (id, space_id, kind, title, reading_status, brain_status)
+      values (${documentId}::uuid, ${spaceId}::uuid, 'web', 'Snap Steal Guard', 'inbox', 'none')
+    `;
+    await spaceDb.client`
+      insert into public.document_snapshots (id, space_id, document_id, markdown_content, sanitized_html, extracted_with, content_hash, captured_at)
+      values
+        (${snapAId}::uuid, ${spaceId}::uuid, ${documentId}::uuid, '![A1](https://cdn.example/a1.png)\n\n![A2](https://cdn.example/a2.png)', null, 'defuddle', 'snap-a-hash', now() - interval '1 minute'),
+        (${snapBId}::uuid, ${spaceId}::uuid, ${documentId}::uuid, '![B1](https://cdn.example/b1.png)', null, 'defuddle', 'snap-b-hash', now())
+    `;
+
+    const raw = new Uint8Array(16 * (1 + 16 * 3));
+    raw.fill(0x55);
+    for (let y = 0; y < 16; y += 1) raw[y * (1 + 16 * 3)] = 0;
+    const idat = zlib.deflateSync(raw);
+    const u32 = (n: number) => [
+      (n >>> 24) & 0xff,
+      (n >>> 16) & 0xff,
+      (n >>> 8) & 0xff,
+      n & 0xff,
+    ];
+    const asc = (s: string) => Array.from(s, (c) => c.charCodeAt(0));
+    const makePng = (fill: number) => {
+      const r = new Uint8Array(16 * (1 + 16 * 3));
+      r.fill(fill);
+      for (let y = 0; y < 16; y += 1) r[y * (1 + 16 * 3)] = 0;
+      const d = zlib.deflateSync(r);
+      return new Uint8Array([
+        0x89,
+        0x50,
+        0x4e,
+        0x47,
+        0x0d,
+        0x0a,
+        0x1a,
+        0x0a,
+        ...u32(13),
+        ...asc("IHDR"),
+        ...u32(16),
+        ...u32(16),
+        8,
+        2,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        ...u32(d.byteLength),
+        ...asc("IDAT"),
+        ...d,
+        0,
+        0,
+        0,
+        0,
+        ...u32(0),
+        ...asc("IEND"),
+        0,
+        0,
+        0,
+        0,
+      ]);
+    };
+    expect(idat.byteLength).toBeGreaterThan(0);
+
+    const claimA = await claimSnapshotMediaRehost(spaceDb, {
+      spaceId,
+      documentId,
+      snapshotId: snapAId,
+    });
+    expect(claimA.claimed).toBe(true);
+    if (!claimA.claimed) return;
+
+    let claimBToken = "";
+    let txCount = 0;
+    const interceptingDb = new Proxy(spaceDb.db, {
+      get(target, prop, receiver) {
+        if (prop === "transaction") {
+          return async (...args: Parameters<typeof target.transaction>) => {
+            txCount += 1;
+            if (txCount === 4) {
+              const claimB = await claimSnapshotMediaRehost(spaceDb, {
+                spaceId,
+                documentId,
+                snapshotId: snapBId,
+              });
+              if (claimB.claimed) claimBToken = claimB.claimToken;
+            }
+            return target.transaction(...args);
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    const interceptedSpaceDb: SpaceDb = { ...spaceDb, db: interceptingDb };
+
+    const transport = createInMemoryJobTransport();
+    const storage = {
+      uploadObject: async () => ({ ok: true as const }),
+      deleteObject: async () => ({ ok: true as const, alreadyAbsent: false }),
+    };
+
+    const outA = await executeRehostSnapshotMedia(
+      {
+        spaceId,
+        documentId,
+        snapshotId: snapAId,
+        claimToken: claimA.claimToken,
+      },
+      {
+        spaceDb: interceptedSpaceDb,
+        storage,
+        maxCandidates: 1,
+        jobTransport: transport,
+        fetchBinary: async (url) => ({
+          statusCode: 200,
+          finalUrl: url,
+          contentType: "image/png",
+          bytes: makePng(0x41),
+        }),
+      },
+    );
+    expect(outA.status).toBe("partial");
+    expect(claimBToken.length).toBeGreaterThan(0);
+    expect(transport.runs).toHaveLength(0);
+
+    const outB = await executeRehostSnapshotMedia(
+      { spaceId, documentId, snapshotId: snapBId, claimToken: claimBToken },
+      {
+        spaceDb,
+        storage,
+        fetchBinary: async (url) => ({
+          statusCode: 200,
+          finalUrl: url,
+          contentType: "image/png",
+          bytes: makePng(0x42),
+        }),
+      },
+    );
+    expect(outB.status).toBe("done");
   });
 });

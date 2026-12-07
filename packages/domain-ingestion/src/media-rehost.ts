@@ -560,6 +560,7 @@ export async function claimSnapshotMediaRehost(
     readonly documentId: string;
     readonly snapshotId: string;
     readonly force?: boolean | undefined;
+    readonly expectedPriorClaimToken?: string | undefined;
     readonly nowMs?: (() => number) | undefined;
   },
 ): Promise<ClaimSnapshotRehostResult> {
@@ -628,6 +629,19 @@ export async function claimSnapshotMediaRehost(
     }
 
     const existing = parseMediaRehostState(docRow.metadata);
+    if (
+      input.expectedPriorClaimToken !== undefined &&
+      (existing === null ||
+        existing.snapshotId !== input.snapshotId ||
+        existing.claimToken !== input.expectedPriorClaimToken ||
+        existing.status !== "partial")
+    ) {
+      return {
+        claimed: false,
+        reason: "in_flight",
+        ...(existing !== null ? { claimToken: existing.claimToken } : {}),
+      };
+    }
     if (existing !== null && existing.snapshotId === input.snapshotId) {
       if (!force) {
         if (existing.status === "done") {
@@ -921,6 +935,7 @@ export type RehostSnapshotMediaOutcome =
   | {
       readonly status: "done" | "partial";
       readonly snapshotId: string;
+      readonly claimToken: string;
       readonly rehostedCount: number;
       readonly deduplicatedCount: number;
       readonly skippedCount: number;
@@ -1963,6 +1978,7 @@ export async function rehostSnapshotMedia(
       return {
         status: nextStatus,
         snapshotId: input.snapshotId,
+        claimToken: loaded.activeClaimToken,
         rehostedCount,
         deduplicatedCount,
         skippedCount: effectiveTerminalFailed.size,

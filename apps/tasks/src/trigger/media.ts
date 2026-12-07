@@ -336,6 +336,7 @@ export async function executeRehostSnapshotMedia(
       spaceId: payload.spaceId,
       documentId: payload.documentId,
       snapshotId: payload.snapshotId,
+      expectedPriorClaimToken: outcome.claimToken,
       nowMs: deps.nowMs,
     }).catch(() => null);
     if (followUpClaim !== null && followUpClaim.claimed) {
