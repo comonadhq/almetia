@@ -1,0 +1,248 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { randomUUID } from "node:crypto";
+import { bootSpaceDb, type SpaceDb } from "@almetia/db";
+import { createStorageDeleteFn, executeMediaPurgeSweep } from "./media";
+
+const DATABASE_URL =
+  process.env.DATABASE_URL ??
+  "postgresql://postgres:postgres@127.0.0.1:54922/postgres";
+
+describe("media purge scheduled task [control:b06-media-purge-queue]", () => {
+  let spaceDb: SpaceDb;
+  const createdUserIds: string[] = [];
+  const createdStorageKeys: string[] = [];
+
+  beforeAll(() => {
+    spaceDb = bootSpaceDb({ connectionString: DATABASE_URL, max: 4 });
+  });
+
+  afterAll(async () => {
+    if (createdStorageKeys.length > 0) {
+      await spaceDb.client`
+        delete from private.document_media_purge_queue
+        where storage_key = any(${createdStorageKeys}::text[])
+      `;
+    }
+    for (const userId of createdUserIds) {
+      await spaceDb.client`delete from auth.users where id = ${userId}::uuid`;
+    }
+    await spaceDb.close();
+  });
+
+  async function seedSpace(): Promise<{
+    readonly userId: string;
+    readonly spaceId: string;
+  }> {
+    const userId = randomUUID();
+    createdUserIds.push(userId);
+    await spaceDb.client`
+      insert into auth.users (id, email)
+      values (${userId}::uuid, ${`b06-task-${userId}@almetia.test`})
+    `;
+    const rows = await spaceDb.client<{ readonly id: string }[]>`
+      select id from public.spaces where owner_id = ${userId}::uuid limit 1
+    `;
+    const spaceId = rows[0]?.id;
+    if (spaceId === undefined) {
+      throw new Error("Expected trigger-created Space");
+    }
+    return { userId, spaceId };
+  }
+
+  test("createStorageDeleteFn treats 200 and 404/400-not_found as idempotent success and 503 as failure", async () => {
+    const calls: string[] = [];
+    const responses = [
+      new Response(JSON.stringify({ message: "Successfully deleted" }), {
+        status: 200,
+      }),
+      new Response(JSON.stringify({ statusCode: "404", error: "not_found" }), {
+        status: 400,
+      }),
+      new Response("Service Unavailable", { status: 503 }),
+    ];
+    let idx = 0;
+
+    const mockFetch: typeof fetch = Object.assign(
+      async (input: Parameters<typeof fetch>[0]) => {
+        calls.push(
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url,
+        );
+        const res = responses[idx] ?? new Response("ok", { status: 200 });
+        idx += 1;
+        return res;
+      },
+      { preconnect: fetch.preconnect },
+    );
+
+    const del = createStorageDeleteFn({
+      supabaseUrl: "http://127.0.0.1:54921",
+      supabaseServiceRoleKey: "service-role-test",
+      fetchFn: mockFetch,
+    });
+
+    expect(await del("space-1/media-1")).toEqual({
+      ok: true,
+      alreadyAbsent: false,
+    });
+    expect(await del("space-1/media-2")).toEqual({
+      ok: true,
+      alreadyAbsent: true,
+    });
+    expect(await del("space-1/media-3")).toMatchObject({
+      ok: false,
+    });
+    expect(calls[0]).toBe(
+      "http://127.0.0.1:54921/storage/v1/object/document-media/space-1/media-1",
+    );
+  });
+
+  test("expires stale pending and unattached media, retries transient errors with backoff, and retains terminal failed rows", async () => {
+    const { spaceId } = await seedSpace();
+    const pendingId = randomUUID();
+    const unattachedId = randomUUID();
+    const pendingKey = `${spaceId}/${pendingId}`;
+    const unattachedKey = `${spaceId}/${unattachedId}`;
+    createdStorageKeys.push(pendingKey, unattachedKey);
+
+    const baseMs = Date.now();
+    const pastPendingIso = new Date(baseMs - 20 * 60_000).toISOString();
+    const futureUnattachedIso = new Date(baseMs + 24 * 3_600_000).toISOString();
+
+    await spaceDb.client`
+      insert into public.document_media (
+        id, space_id, storage_key, mime_type, byte_size, origin, status, expires_at
+      ) values (
+        ${pendingId}::uuid, ${spaceId}::uuid, ${pendingKey},
+        'image/png', 1024, 'upload', 'pending', ${pastPendingIso}::timestamptz
+      )
+    `;
+    await spaceDb.client`
+      insert into public.document_media (
+        id, space_id, storage_key, content_hash, mime_type, byte_size, width, height, origin, status, expires_at
+      ) values (
+        ${unattachedId}::uuid, ${spaceId}::uuid, ${unattachedKey},
+        ${"a".repeat(64)}, 'image/png', 1024, 32, 32, 'clip', 'ready', ${futureUnattachedIso}::timestamptz
+      )
+    `;
+
+    const deletedKeys: string[] = [];
+    const firstPass = await executeMediaPurgeSweep({
+      spaceDb,
+      nowMs: () => baseMs,
+      deleteObject: async (key) => {
+        deletedKeys.push(key);
+        if (key === pendingKey) {
+          return { ok: true, alreadyAbsent: false };
+        }
+        return { ok: false, message: "unexpected key" };
+      },
+    });
+
+    expect(firstPass.expiredCount).toBeGreaterThanOrEqual(1);
+    expect(deletedKeys).toContain(pendingKey);
+    expect(deletedKeys).not.toContain(unattachedKey);
+
+    const pendingRow = await spaceDb.client<{ readonly status: string }[]>`
+      select status from private.document_media_purge_queue where storage_key = ${pendingKey}
+    `;
+    expect(pendingRow[0]?.status).toBe("done");
+
+    const after25hMs = baseMs + 25 * 3_600_000;
+    const failAttempt1 = await executeMediaPurgeSweep({
+      spaceDb,
+      nowMs: () => after25hMs,
+      maxAttempts: 2,
+      deleteObject: async (key) => {
+        if (key === unattachedKey) {
+          return { ok: false, message: "storage 503" };
+        }
+        return { ok: true, alreadyAbsent: true };
+      },
+    });
+    expect(failAttempt1.retriedCount).toBeGreaterThanOrEqual(1);
+
+    const afterBackoffMs = after25hMs + 5 * 60_000;
+    const failAttempt2 = await executeMediaPurgeSweep({
+      spaceDb,
+      nowMs: () => afterBackoffMs,
+      maxAttempts: 2,
+      deleteObject: async (key) => {
+        if (key === unattachedKey) {
+          return { ok: false, message: "storage permanent 500" };
+        }
+        return { ok: true, alreadyAbsent: true };
+      },
+    });
+    expect(failAttempt2.failedCount).toBeGreaterThanOrEqual(1);
+
+    const terminalRow = await spaceDb.client<
+      {
+        readonly status: string;
+        readonly attempts: number;
+        readonly last_error: string;
+      }[]
+    >`
+      select status, attempts, last_error
+      from private.document_media_purge_queue
+      where storage_key = ${unattachedKey}
+    `;
+    expect(terminalRow[0]).toEqual({
+      status: "failed",
+      attempts: 2,
+      last_error: "storage permanent 500",
+    });
+  });
+
+  test("overlapping purge workers never double-claim the same storage key", async () => {
+    const { spaceId } = await seedSpace();
+    const keys: string[] = [];
+    for (let i = 0; i < 4; i += 1) {
+      const mediaId = randomUUID();
+      const key = `${spaceId}/${mediaId}`;
+      keys.push(key);
+      createdStorageKeys.push(key);
+      await spaceDb.client`
+        select private.enqueue_media_purge(
+          ${spaceId}::uuid,
+          ${mediaId}::uuid,
+          ${key},
+          'rejected',
+          now()
+        )
+      `;
+    }
+
+    const seenByWorker = new Map<string, number>();
+    const [resA, resB] = await Promise.all([
+      executeMediaPurgeSweep({
+        spaceDb,
+        purgeBatchLimit: 2,
+        maxBatches: 4,
+        deleteObject: async (key) => {
+          await new Promise((resolve) => setTimeout(resolve, 25));
+          seenByWorker.set(key, (seenByWorker.get(key) ?? 0) + 1);
+          return { ok: true, alreadyAbsent: false };
+        },
+      }),
+      executeMediaPurgeSweep({
+        spaceDb,
+        purgeBatchLimit: 2,
+        maxBatches: 4,
+        deleteObject: async (key) => {
+          await new Promise((resolve) => setTimeout(resolve, 25));
+          seenByWorker.set(key, (seenByWorker.get(key) ?? 0) + 1);
+          return { ok: true, alreadyAbsent: false };
+        },
+      }),
+    ]);
+
+    expect(resA.purgedCount + resB.purgedCount).toBeGreaterThanOrEqual(4);
+    for (const key of keys) {
+      expect(seenByWorker.get(key)).toBe(1);
+    }
+  });
+});

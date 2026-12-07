@@ -7,7 +7,8 @@
     "./captures": "./src/trigger/captures.ts",
     "./digests": "./src/trigger/digests.ts",
     "./documents": "./src/trigger/documents.ts",
-    "./feeds": "./src/trigger/feeds.ts"
+    "./feeds": "./src/trigger/feeds.ts",
+    "./media": "./src/trigger/media.ts"
   },
   "scripts": {
     "deploy": "trigger.dev deploy",

@@ -3,10 +3,19 @@
 import {
   encodeZipArchive,
   type ExportBundleV1,
+  listZipBinaryEntries,
   listZipEntries,
+  type ZipArchiveEntry,
 } from "@almetia/schemas";
 
-export { encodeZipArchive, listZipEntries };
+export { encodeZipArchive, listZipBinaryEntries, listZipEntries };
+
+export interface ExportZipAssemblyOptions {
+  readonly fetchFn?: typeof fetch;
+  readonly refreshUrls?: (
+    mediaIds: readonly string[],
+  ) => Promise<ReadonlyMap<string, string>>;
+}
 
 function slugifyFilenameSegment(value: string): string {
   const slug = value
@@ -19,6 +28,58 @@ function slugifyFilenameSegment(value: string): string {
   return slug.length > 0 ? slug : "export";
 }
 
+function compareAscii(a: string, b: string): number {
+  if (a < b) return -1;
+  if (a > b) return 1;
+  return 0;
+}
+
+async function sha256HexBytes(bytes: Uint8Array): Promise<string> {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  const digest = await crypto.subtle.digest("SHA-256", copy.buffer);
+  const view = new Uint8Array(digest);
+  let hex = "";
+  for (let i = 0; i < view.length; i += 1) {
+    const byte = view[i];
+    if (byte === undefined) continue;
+    hex += byte.toString(16).padStart(2, "0");
+  }
+  return hex;
+}
+
+async function fetchMediaBlob(
+  mediaId: string,
+  initialUrl: string,
+  fetchFn: typeof fetch,
+  refreshUrls?: ExportZipAssemblyOptions["refreshUrls"],
+): Promise<Uint8Array> {
+  let response = await fetchFn(initialUrl, { method: "GET" });
+  if (
+    (response.status === 400 ||
+      response.status === 401 ||
+      response.status === 403) &&
+    refreshUrls !== undefined
+  ) {
+    const refreshed = await refreshUrls([mediaId]);
+    const nextUrl = refreshed.get(mediaId);
+    if (nextUrl === undefined) {
+      throw new Error(
+        `Export aborted: could not refresh signed download URL for Document Media ${mediaId}.`,
+      );
+    }
+    response = await fetchFn(nextUrl, { method: "GET" });
+  }
+
+  if (!response.ok) {
+    throw new Error(
+      `Export aborted: failed to download Document Media ${mediaId} (HTTP ${String(response.status)}).`,
+    );
+  }
+
+  return new Uint8Array(await response.arrayBuffer());
+}
+
 export function buildExportZipFilename(bundle: ExportBundleV1): string {
   const datePart = bundle.manifest.exportedAt.slice(0, 10);
   if (bundle.manifest.scope.kind === "project") {
@@ -28,11 +89,64 @@ export function buildExportZipFilename(bundle: ExportBundleV1): string {
   return `almetia-space-${datePart}.zip`;
 }
 
-export function downloadExportZip(bundle: ExportBundleV1): {
+export async function assembleExportZipBytes(
+  bundle: ExportBundleV1,
+  options: ExportZipAssemblyOptions = {},
+): Promise<{
+  readonly bytes: Uint8Array;
+  readonly entryCount: number;
+}> {
+  const entries: ZipArchiveEntry[] = [...bundle.files];
+
+  if (bundle.manifest.media.length > 0) {
+    const fetchFn = options.fetchFn ?? fetch;
+    const downloadByMediaId = new Map(
+      bundle.mediaDownloads.map((item) => [item.mediaId, item] as const),
+    );
+
+    for (const item of bundle.manifest.media) {
+      const download = downloadByMediaId.get(item.id);
+      if (download === undefined) {
+        throw new Error(
+          `Export aborted: missing signed download URL for Document Media ${item.id}.`,
+        );
+      }
+
+      const blobBytes = await fetchMediaBlob(
+        item.id,
+        download.url,
+        fetchFn,
+        options.refreshUrls,
+      );
+      if (blobBytes.byteLength !== item.byteSize) {
+        throw new Error(
+          `Export aborted: Document Media ${item.id} byte size mismatch (expected ${String(item.byteSize)}, received ${String(blobBytes.byteLength)}).`,
+        );
+      }
+      const actualHash = await sha256HexBytes(blobBytes);
+      if (actualHash !== item.contentHash) {
+        throw new Error(
+          `Export aborted: Document Media ${item.id} SHA-256 verification failed.`,
+        );
+      }
+      entries.push({ path: item.path, bytes: blobBytes });
+    }
+  }
+
+  entries.sort((a, b) => compareAscii(a.path, b.path));
+  const bytes = encodeZipArchive(entries);
+  return { bytes, entryCount: entries.length };
+}
+
+export async function downloadExportZip(
+  bundle: ExportBundleV1,
+  options: ExportZipAssemblyOptions = {},
+): Promise<{
   readonly filename: string;
   readonly bytes: Uint8Array;
-} {
-  const bytes = encodeZipArchive(bundle.files);
+  readonly entryCount: number;
+}> {
+  const { bytes, entryCount } = await assembleExportZipBytes(bundle, options);
   const filename = buildExportZipFilename(bundle);
   const copy = new Uint8Array(bytes.byteLength);
   copy.set(bytes);
@@ -56,5 +170,5 @@ export function downloadExportZip(bundle: ExportBundleV1): {
     }
   }
 
-  return { filename, bytes };
+  return { filename, bytes, entryCount };
 }

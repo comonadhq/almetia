@@ -101,6 +101,9 @@ import {
   ListHighlightsInputSchema,
   ListPendingAgentReviewsInputSchema,
   MAX_CAPTURE_UPLOAD_BYTES,
+  MediaCreateUploadInputSchema,
+  MediaFinalizeInputSchema,
+  MediaResolveInputSchema,
   NoteBacklinksInputSchema,
   NoteCreateInputSchema,
   NoteDeleteInputSchema,
@@ -208,10 +211,17 @@ import {
 } from "../services/captures";
 import { resolveVisibleCitations } from "../services/citations";
 import {
+  attachExportMediaDownloads,
   createSpaceExport,
   deleteOwnerSpace,
   restoreSpaceExport,
 } from "../services/export";
+import {
+  finalizeMediaUpload,
+  type MediaServiceOutcome,
+  reserveMediaUpload,
+  resolveMediaUrls,
+} from "../services/media";
 import {
   importOpmlFeeds,
   listFeeds,
@@ -1469,15 +1479,30 @@ export const appRouter = createTRPCRouter({
           { isolationLevel: "repeatable read", accessMode: "read only" },
         );
         switch (outcome.kind) {
-          case "ok":
+          case "ok": {
+            const withDownloads = await attachExportMediaDownloads(
+              outcome.value,
+              ctx.principal.spaceId,
+              ctx.mediaDeps,
+            );
+            if (withDownloads.kind === "upstream_error") {
+              throw new TRPCError({
+                code:
+                  withDownloads.status === 503
+                    ? "SERVICE_UNAVAILABLE"
+                    : "BAD_GATEWAY",
+                message: withDownloads.message,
+              });
+            }
             if (ctx.principal.grantId === undefined) {
               await recordFirstExportOnboardingFlag(
                 ctx.spaceDb.db,
                 ctx.principal.spaceId,
-                outcome.value.manifest.exportedAt,
+                withDownloads.value.manifest.exportedAt,
               );
             }
-            return outcome.value;
+            return withDownloads.value;
+          }
           case "not_found":
             throw new TRPCError({
               code: "NOT_FOUND",
@@ -7349,6 +7374,118 @@ export const appRouter = createTRPCRouter({
         pushSpaceOps(ctx.spaceDb, ctx.principal, ctx.jobTransport, input),
       ),
   }),
+
+  media: createTRPCRouter({
+    createUpload: scopedProcedure("documents:write")
+      .meta({
+        agentPolicy: { access: "owner_only" },
+        rest: { method: "POST", path: "/media/uploads" },
+        mcp: {
+          tool: "media_create_upload",
+          title: "Reserve Document Media upload",
+          description:
+            "Reserves a private Space-scoped Document Media upload and returns a short-lived signed upload URL.",
+          readOnly: false,
+        },
+        scope: "documents:write",
+        lapsedAccess: "block",
+        inputSchema: MediaCreateUploadInputSchema,
+      })
+      .input(MediaCreateUploadInputSchema)
+      .mutation(async ({ ctx, input }) =>
+        unwrapMediaOutcome(
+          await reserveMediaUpload(
+            ctx.spaceDb,
+            ctx.principal,
+            input,
+            ctx.mediaDeps,
+          ),
+        ),
+      ),
+
+    finalize: scopedProcedure("documents:write")
+      .meta({
+        agentPolicy: { access: "owner_only" },
+        rest: { method: "POST", path: "/media/finalize" },
+        mcp: {
+          tool: "media_finalize",
+          title: "Finalize Document Media upload",
+          description:
+            "Verifies uploaded image bytes, enforces byte and format limits, deduplicates within the Space, and publishes ready Document Media.",
+          readOnly: false,
+          idempotent: true,
+        },
+        scope: "documents:write",
+        lapsedAccess: "block",
+        inputSchema: MediaFinalizeInputSchema,
+      })
+      .input(MediaFinalizeInputSchema)
+      .mutation(async ({ ctx, input }) =>
+        unwrapMediaOutcome(
+          await finalizeMediaUpload(
+            ctx.spaceDb,
+            ctx.principal,
+            input,
+            ctx.mediaDeps,
+          ),
+        ),
+      ),
+
+    resolve: scopedProcedure({ anyOf: ["documents:read", "source:read"] })
+      .meta({
+        agentPolicy: {
+          access: "granted",
+          operation: "source:read",
+          projectTarget: "rls",
+        },
+        rest: { method: "POST", path: "/media/resolve" },
+        mcp: {
+          tool: "media_resolve",
+          title: "Resolve Document Media URLs",
+          description:
+            "Returns short-lived 600s signed download URLs for visible ready Document Media in the caller's Space or granted Projects.",
+          readOnly: true,
+        },
+        scope: { anyOf: ["documents:read", "source:read"] },
+        lapsedAccess: "allow",
+        inputSchema: MediaResolveInputSchema,
+      })
+      .input(MediaResolveInputSchema)
+      .query(async ({ ctx, input }) =>
+        unwrapMediaOutcome(
+          await resolveMediaUrls(
+            ctx.spaceDb,
+            ctx.principal,
+            input,
+            ctx.mediaDeps,
+          ),
+        ),
+      ),
+  }),
 });
+
+function unwrapMediaOutcome<T>(outcome: MediaServiceOutcome<T>): T {
+  switch (outcome.kind) {
+    case "ok":
+      return outcome.value;
+    case "bad_request":
+      throw new TRPCError({ code: "BAD_REQUEST", message: outcome.message });
+    case "forbidden":
+      throw new TRPCError({ code: "FORBIDDEN", message: outcome.message });
+    case "not_found":
+      throw new TRPCError({ code: "NOT_FOUND", message: outcome.message });
+    case "conflict":
+      throw new TRPCError({ code: "CONFLICT", message: outcome.message });
+    case "upstream_error":
+      throw new TRPCError({
+        code: outcome.status === 503 ? "SERVICE_UNAVAILABLE" : "BAD_GATEWAY",
+        message: outcome.message,
+      });
+    default: {
+      const exhaustive: never = outcome;
+      return exhaustive;
+    }
+  }
+}
 
 export type AppRouter = typeof appRouter;

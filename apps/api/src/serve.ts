@@ -57,6 +57,10 @@ const app = createApiApp({
     supabaseServiceRoleKey,
     requireAuthAdmin: process.env.NODE_ENV === "production",
   },
+  media: {
+    supabaseUrl,
+    supabaseServiceRoleKey,
+  },
   billing: {
     stripeSecretKey: process.env.STRIPE_SECRET_KEY,
     priceIdMonthly: process.env.STRIPE_PRICE_ID_MONTHLY,

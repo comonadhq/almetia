@@ -1,9 +1,9 @@
 begin;
 
-select plan(321);
+select plan(381);
 
 -- [control:pgtap-space-isolation] [criterion:RLS-1]
--- 1. All 24 public tables enforce FORCE ROW LEVEL SECURITY.
+-- 1. All 26 public tables enforce FORCE ROW LEVEL SECURITY.
 select is(
   (
     select count(*)::integer
@@ -17,13 +17,14 @@ select is(
         'review_events', 'knowledge_links', 'chunks', 'projects', 'project_items',
         'capture_uploads', 'capture_events', 'sync_ops',
         'agent_grants', 'agent_grant_projects', 'agent_grant_events',
-        'pending_agent_reviews', 'digest_deliveries', 'project_routing_dismissals'
+        'pending_agent_reviews', 'digest_deliveries', 'project_routing_dismissals',
+        'document_media', 'document_media_links'
       )
       and c.relrowsecurity = true
       and c.relforcerowsecurity = true
   ),
-  24,
-  'all 24 public tables enable and force RLS'
+  26,
+  'all 26 public tables enable and force RLS'
 );
 
 -- 2. Private credential tables grant zero privileges to anon and authenticated.
@@ -1598,6 +1599,8 @@ declare
   proj_id uuid;
   card_id uuid;
   up_id uuid;
+  snap_id uuid;
+  media_id uuid;
   idx integer := 0;
   grant_row_id uuid;
 begin
@@ -1624,7 +1627,17 @@ begin
       values (s_id, src_id, 'book', 'B17 Book ' || idx)
       returning id into doc_id;
     insert into public.document_snapshots (space_id, document_id, markdown_content, sanitized_html, extracted_with, content_hash)
-      values (s_id, doc_id, '# Book', '<p>Book</p>', 'defuddle', 'b17-snap-' || idx);
+      values (s_id, doc_id, '# Book', '<p>Book</p>', 'defuddle', 'b17-snap-' || idx)
+      returning id into snap_id;
+    media_id := gen_random_uuid();
+    insert into public.document_media (
+      id, space_id, storage_key, content_hash, mime_type, byte_size, width, height, origin, status
+    ) values (
+      media_id, s_id, s_id::text || '/' || media_id::text, repeat(idx::text, 64),
+      'image/png', 1024, 64, 64, 'upload', 'ready'
+    );
+    insert into public.document_media_links (space_id, media_id, document_id, snapshot_id)
+      values (s_id, media_id, doc_id, snap_id);
     insert into public.highlights (space_id, document_id, text, content_hash)
       values (s_id, doc_id, 'B17 Highlight ' || idx, 'b17-hl-hash-' || idx)
       returning id into hl_id;
@@ -1753,10 +1766,12 @@ select is(
       + (select count(*) from private.telegram_link_tokens where space_id = s.d_space)
       + (select count(*) from public.digest_deliveries where space_id = s.d_space)
       + (select count(*) from public.project_routing_dismissals where space_id = s.d_space)
+      + (select count(*) from public.document_media where space_id = s.d_space)
+      + (select count(*) from public.document_media_links where space_id = s.d_space)
     from _b17_spaces s
   )::integer,
   0,
-  'public.delete_space_account() leaves 0 rows for Space D across auth.users, public.users, spaces, and all 29 Space tables'
+  'public.delete_space_account() leaves 0 rows for Space D across auth.users, public.users, spaces, and all 31 Space tables'
 );
 
 -- Verify stripe_webhook_events retains deduplication event_id with space_id = null after Space D deletion
@@ -1764,6 +1779,18 @@ select is(
   (select count(*)::integer from private.stripe_webhook_events where event_id = 'evt_b17_cascade_1' and space_id is null),
   1,
   'deleting Space D sets private.stripe_webhook_events.space_id = null while retaining event_id for deduplication'
+);
+
+select is(
+  (
+    select count(*)::integer
+    from private.document_media_purge_queue
+    where space_id = (select d_space from _b17_spaces)
+      and reason = 'space_delete'
+      and status = 'pending'
+  ),
+  1,
+  'public.delete_space_account() persists Space D media key in out-of-cascade private.document_media_purge_queue'
 );
 
 -- Delete User F via auth.users cascade (Auth Admin deleteUser path)
@@ -1807,10 +1834,24 @@ select is(
       + (select count(*) from private.telegram_link_tokens where space_id = s.f_space)
       + (select count(*) from public.digest_deliveries where space_id = s.f_space)
       + (select count(*) from public.project_routing_dismissals where space_id = s.f_space)
+      + (select count(*) from public.document_media where space_id = s.f_space)
+      + (select count(*) from public.document_media_links where space_id = s.f_space)
     from _b17_spaces s
   )::integer,
   0,
-  'auth.users deletion leaves 0 rows for Space F across auth.users, users, spaces, and all 29 Space tables'
+  'auth.users deletion leaves 0 rows for Space F across auth.users, users, spaces, and all 31 Space tables'
+);
+
+select is(
+  (
+    select count(*)::integer
+    from private.document_media_purge_queue
+    where space_id = (select f_space from _b17_spaces)
+      and reason = 'space_delete'
+      and status = 'pending'
+  ),
+  1,
+  'auth.users deletion persists Space F media key in out-of-cascade private.document_media_purge_queue'
 );
 
 -- Assert Space E keeps 100% of its rows across all 29 Space-linked tables + spaces + users + auth.users (32 tables)
@@ -1849,10 +1890,12 @@ select is(
       + (select count(*) from private.telegram_link_tokens where space_id = s.e_space)
       + (select count(*) from public.digest_deliveries where space_id = s.e_space)
       + (select count(*) from public.project_routing_dismissals where space_id = s.e_space)
+      + (select count(*) from public.document_media where space_id = s.e_space)
+      + (select count(*) from public.document_media_links where space_id = s.e_space)
     from _b17_spaces s
   )::integer,
-  33,
-  'sibling Space E preserves all 33 rows across auth.users, users, spaces, and all 29 Space tables (including 2 inbox slugs)'
+  35,
+  'sibling Space E preserves all 35 rows across auth.users, users, spaces, and all 31 Space tables (including 2 inbox slugs)'
 );
 
 -- Verify dynamically that every space_id table in public and private was covered (zero untracked space tables)
@@ -1863,8 +1906,8 @@ select is(
     where table_schema in ('public', 'private')
       and column_name = 'space_id'
   ),
-  29,
-  'exact count of space_id tables across public and private is 29 so cascade coverage cannot drift silently'
+  32,
+  'exact count of space_id tables across public and private is 32 so cascade coverage cannot drift silently'
 );
 
 -- B18: 14-day cardless trial sign-up default, restricted billing columns, stripe_webhook_events, and documents.last_read_at
@@ -3093,6 +3136,716 @@ select throws_ok(
 );
 
 reset role;
+
+-- [control:b06-media-rls] [control:b06-media-purge-queue] [criterion:B06-SQL-1] [criterion:B06-LINK-1] [criterion:B06-LINK-2] [criterion:B06-RLS-1] [criterion:B06-RLS-2] [criterion:B06-PURGE-1] [criterion:B06-PURGE-2] [criterion:B06-PURGE-3]
+select ok(
+  exists (
+    select 1
+    from storage.buckets
+    where id = 'document-media'
+      and name = 'document-media'
+      and public = false
+      and file_size_limit = 10485760
+      and allowed_mime_types = array['image/jpeg', 'image/png', 'image/webp', 'image/gif', 'image/avif']
+  ),
+  'document-media storage container is private with 10 MiB cap and exact 5 image MIME types'
+);
+
+select ok(
+  not has_table_privilege('public', 'private.document_media_purge_queue', 'SELECT')
+  and not has_table_privilege('anon', 'private.document_media_purge_queue', 'SELECT')
+  and not has_table_privilege('authenticated', 'private.document_media_purge_queue', 'SELECT')
+  and not has_table_privilege('authenticated', 'private.document_media_purge_queue', 'INSERT')
+  and not has_table_privilege('almetia_agent', 'private.document_media_purge_queue', 'SELECT'),
+  'private.document_media_purge_queue grants zero privileges to public, anon, authenticated, and almetia_agent'
+);
+
+select ok(
+  not has_function_privilege('authenticated', 'private.expire_stale_document_media(integer, timestamptz)', 'EXECUTE')
+  and not has_function_privilege('authenticated', 'private.claim_media_purge_batch(integer, integer, timestamptz)', 'EXECUTE')
+  and not has_function_privilege('authenticated', 'private.complete_media_purge(uuid, timestamptz)', 'EXECUTE')
+  and not has_function_privilege('authenticated', 'private.fail_media_purge(uuid, text, integer, timestamptz)', 'EXECUTE')
+  and not has_function_privilege('almetia_agent', 'private.claim_media_purge_batch(integer, integer, timestamptz)', 'EXECUTE'),
+  'private media expiry and purge helper functions grant zero EXECUTE privileges to authenticated and almetia_agent'
+);
+
+create temp table _b06 (
+  user_a uuid,
+  space_a uuid,
+  user_b uuid,
+  space_b uuid,
+  user_c uuid,
+  space_c uuid,
+  proj_granted uuid,
+  doc_granted uuid,
+  doc_shared uuid,
+  doc_inbox uuid,
+  doc_b uuid,
+  snap_granted uuid,
+  snap_shared uuid,
+  media_shared uuid,
+  media_unattached uuid,
+  media_pending uuid,
+  media_inbox uuid,
+  media_b uuid,
+  media_snap_only uuid,
+  media_c_pending uuid,
+  grant_source_read uuid,
+  grant_docs_only uuid
+);
+
+do $seed_b06$
+declare
+  u_a uuid := 'b0600001-1111-4111-8111-111111111111';
+  u_b uuid := 'b0600002-1111-4111-8111-111111111111';
+  u_c uuid := 'b0600003-1111-4111-8111-111111111111';
+  s_a uuid;
+  s_b uuid;
+  s_c uuid;
+  p_granted uuid;
+  d_granted uuid;
+  d_shared uuid;
+  d_inbox uuid;
+  d_b uuid;
+  sn_granted uuid;
+  sn_shared uuid;
+  m_shared uuid := gen_random_uuid();
+  m_unattached uuid := gen_random_uuid();
+  m_pending uuid := gen_random_uuid();
+  m_inbox uuid := gen_random_uuid();
+  m_b uuid := gen_random_uuid();
+  m_snap_only uuid := gen_random_uuid();
+  m_c_pending uuid := gen_random_uuid();
+  tok_sr uuid;
+  tok_do uuid;
+  g_sr uuid;
+  g_do uuid;
+begin
+  insert into auth.users (id, email) values
+    (u_a, 'b06-a@almetia.test'),
+    (u_b, 'b06-b@almetia.test'),
+    (u_c, 'b06-c@almetia.test');
+
+  select id into s_a from public.spaces where owner_id = u_a;
+  select id into s_b from public.spaces where owner_id = u_b;
+  select id into s_c from public.spaces where owner_id = u_c;
+
+  insert into public.projects (space_id, name) values (s_a, 'B06 Granted Project') returning id into p_granted;
+  insert into public.documents (space_id, kind, title) values (s_a, 'web', 'B06 Granted Doc') returning id into d_granted;
+  insert into public.documents (space_id, kind, title) values (s_a, 'web', 'B06 Shared Doc') returning id into d_shared;
+  insert into public.documents (space_id, kind, title) values (s_a, 'web', 'B06 Inbox Doc') returning id into d_inbox;
+  insert into public.documents (space_id, kind, title) values (s_b, 'web', 'B06 Space B Doc') returning id into d_b;
+
+  insert into public.project_items (space_id, project_id, document_id) values (s_a, p_granted, d_granted);
+
+  insert into public.document_snapshots (space_id, document_id, markdown_content, sanitized_html, extracted_with, content_hash)
+    values (s_a, d_granted, '# Granted', '<p>Granted</p>', 'defuddle', 'b06-snap-granted')
+    returning id into sn_granted;
+  insert into public.document_snapshots (space_id, document_id, markdown_content, sanitized_html, extracted_with, content_hash)
+    values (s_a, d_shared, '# Shared', '<p>Shared</p>', 'defuddle', 'b06-snap-shared')
+    returning id into sn_shared;
+
+  insert into public.document_media (
+    id, space_id, storage_key, content_hash, mime_type, byte_size, width, height, origin, status, expires_at
+  ) values
+    (m_shared, s_a, s_a::text || '/' || m_shared::text, repeat('1', 64), 'image/png', 2048, 120, 80, 'upload', 'ready', now() + interval '24 hours'),
+    (m_unattached, s_a, s_a::text || '/' || m_unattached::text, repeat('2', 64), 'image/webp', 1500, 100, 100, 'clip', 'ready', now() + interval '24 hours'),
+    (m_pending, s_a, s_a::text || '/' || m_pending::text, null, 'image/jpeg', 4096, null, null, 'upload', 'pending', now() + interval '15 minutes'),
+    (m_inbox, s_a, s_a::text || '/' || m_inbox::text, repeat('3', 64), 'image/gif', 1024, 50, 50, 'rehost', 'ready', now() + interval '24 hours'),
+    (m_snap_only, s_a, s_a::text || '/' || m_snap_only::text, repeat('4', 64), 'image/avif', 2048, 200, 150, 'share', 'ready', now() + interval '24 hours'),
+    (m_b, s_b, s_b::text || '/' || m_b::text, repeat('1', 64), 'image/png', 2048, 120, 80, 'upload', 'ready', now() + interval '24 hours'),
+    (m_c_pending, s_c, s_c::text || '/' || m_c_pending::text, null, 'image/png', 512, null, null, 'upload', 'pending', now() + interval '15 minutes');
+
+  insert into public.document_media_links (space_id, media_id, document_id, snapshot_id) values
+    (s_a, m_shared, d_granted, sn_granted),
+    (s_a, m_shared, d_shared, sn_shared),
+    (s_a, m_inbox, d_inbox, null),
+    (s_a, m_snap_only, d_shared, sn_shared),
+    (s_b, m_b, d_b, null);
+
+  insert into storage.objects (bucket_id, name, owner, metadata) values
+    ('document-media', s_a::text || '/' || m_shared::text, u_a, '{"mimetype":"image/png"}'::jsonb),
+    ('document-media', s_b::text || '/' || m_b::text, u_b, '{"mimetype":"image/png"}'::jsonb),
+    ('document-media', 'not-a-uuid/malformed.png', null, '{"mimetype":"image/png"}'::jsonb);
+
+  insert into private.api_tokens (space_id, name, token_hash, scopes)
+    values (s_a, 'B06 source:read token', repeat('a', 64), array['space:read'])
+    returning id into tok_sr;
+  insert into private.api_tokens (space_id, name, token_hash, scopes)
+    values (s_a, 'B06 docs-only token', repeat('b', 64), array['space:read'])
+    returning id into tok_do;
+
+  insert into public.agent_grants (space_id, label, api_token_id, operations, expires_at)
+    values (s_a, 'B06 source:read grant', tok_sr, array['projects:read', 'documents:read', 'source:read'], now() + interval '1 day')
+    returning id into g_sr;
+  insert into public.agent_grants (space_id, label, api_token_id, operations, expires_at)
+    values (s_a, 'B06 docs-only grant', tok_do, array['projects:read', 'documents:read'], now() + interval '1 day')
+    returning id into g_do;
+
+  insert into public.agent_grant_projects (space_id, grant_id, project_id) values
+    (s_a, g_sr, p_granted),
+    (s_a, g_do, p_granted);
+
+  insert into _b06 values (
+    u_a, s_a, u_b, s_b, u_c, s_c,
+    p_granted, d_granted, d_shared, d_inbox, d_b,
+    sn_granted, sn_shared,
+    m_shared, m_unattached, m_pending, m_inbox, m_b, m_snap_only, m_c_pending,
+    g_sr, g_do
+  );
+end $seed_b06$;
+
+grant select on table _b06 to authenticated, almetia_agent;
+
+select is(
+  (select expires_at is null from public.document_media where id = (select media_shared from _b06)),
+  true,
+  'linking an unattached ready document_media row clears expires_at automatically'
+);
+
+select is(
+  (select count(*)::integer from public.document_media where content_hash = repeat('1', 64) and deleted_at is null),
+  2,
+  'identical content_hash stays independent across two Spaces'
+);
+
+select throws_ok(
+  $$insert into public.document_media (id, space_id, storage_key, content_hash, mime_type, byte_size, width, height, origin, status)
+    select gen_random_uuid(), space_a, 'wrong/prefix', repeat('9', 64), 'image/png', 100, 10, 10, 'upload', 'ready' from _b06$$,
+  '23514',
+  null,
+  'document_media rejects storage_key not equal to space_id/id'
+);
+
+select throws_ok(
+  $$insert into public.document_media (id, space_id, storage_key, content_hash, mime_type, byte_size, width, height, origin, status)
+    select '00000000-0000-4000-8000-000000000001'::uuid, space_a, space_a::text || '/00000000-0000-4000-8000-000000000001',
+           repeat('8', 64), 'image/svg+xml', 100, 10, 10, 'upload', 'ready' from _b06$$,
+  '23514',
+  null,
+  'document_media rejects image/svg+xml MIME type'
+);
+
+select throws_ok(
+  $$insert into public.document_media (id, space_id, storage_key, content_hash, mime_type, byte_size, width, height, origin, status)
+    select '00000000-0000-4000-8000-000000000002'::uuid, space_a, space_a::text || '/00000000-0000-4000-8000-000000000002',
+           repeat('7', 64), 'image/png', 100, 1, 1, 'upload', 'ready' from _b06$$,
+  '23514',
+  null,
+  'document_media rejects 1x1 tracking pixel dimensions'
+);
+
+select throws_ok(
+  $$insert into public.document_media (id, space_id, storage_key, content_hash, mime_type, byte_size, width, height, origin, status)
+    select '00000000-0000-4000-8000-000000000003'::uuid, space_a, space_a::text || '/00000000-0000-4000-8000-000000000003',
+           repeat('6', 64), 'image/png', 10485761, 10, 10, 'upload', 'ready' from _b06$$,
+  '23514',
+  null,
+  'document_media rejects byte_size above 10 MiB cap'
+);
+
+select throws_ok(
+  $$insert into public.document_media (id, space_id, storage_key, content_hash, mime_type, byte_size, width, height, origin, status)
+    select '00000000-0000-4000-8000-000000000004'::uuid, space_a, space_a::text || '/00000000-0000-4000-8000-000000000004',
+           null, 'image/png', 100, 10, 10, 'upload', 'ready' from _b06$$,
+  '23514',
+  null,
+  'document_media rejects ready row with null content_hash'
+);
+
+select throws_ok(
+  $$insert into public.document_media (id, space_id, storage_key, mime_type, byte_size, origin, status, expires_at)
+    select '00000000-0000-4000-8000-000000000005'::uuid, space_a, space_a::text || '/00000000-0000-4000-8000-000000000005',
+           'image/png', 100, 'upload', 'pending', null from _b06$$,
+  '23514',
+  null,
+  'document_media rejects pending row with null expires_at'
+);
+
+select throws_ok(
+  $$insert into public.document_media (id, space_id, storage_key, content_hash, mime_type, byte_size, width, height, origin, status)
+    select '00000000-0000-4000-8000-000000000006'::uuid, space_a, space_a::text || '/00000000-0000-4000-8000-000000000006',
+           repeat('1', 64), 'image/png', 2048, 120, 80, 'upload', 'ready' from _b06$$,
+  '23505',
+  null,
+  'document_media enforces unique live (space_id, content_hash) within one Space'
+);
+
+select throws_ok(
+  $$insert into public.document_media_links (space_id, media_id, document_id, snapshot_id)
+    select space_a, media_shared, doc_granted, snap_shared from _b06$$,
+  '23503',
+  null,
+  'document_media_links rejects snapshot_id belonging to a different Document in the same Space'
+);
+
+select throws_ok(
+  $$insert into public.document_media_links (space_id, media_id, document_id)
+    select space_a, media_b, doc_granted from _b06$$,
+  '23503',
+  null,
+  'document_media_links rejects cross-Space media_id via composite FK'
+);
+
+select throws_ok(
+  $$insert into public.document_media_links (space_id, media_id, document_id)
+    select space_a, media_pending, doc_granted from _b06$$,
+  'P0002',
+  null,
+  'document_media_links rejects linking a pending document_media row'
+);
+
+select set_config('request.jwt.claim.sub', 'b0600001-1111-4111-8111-111111111111', true);
+select set_config('request.jwt.claims', '{"sub":"b0600001-1111-4111-8111-111111111111","role":"authenticated"}', true);
+set local role authenticated;
+
+select is(
+  (select count(*)::integer from storage.objects where bucket_id = 'document-media'),
+  1,
+  'storage.objects RLS returns only Space A objects and does not throw on malformed non-UUID prefixes'
+);
+
+select throws_ok(
+  $$insert into storage.objects (bucket_id, name) select 'document-media', space_a::text || '/direct.png' from _b06$$,
+  '42501',
+  null,
+  'authenticated cannot insert directly into storage.objects for document-media'
+);
+
+select is(
+  (select count(*)::integer from public.document_media),
+  5,
+  'Space A owner sees all 5 own document_media rows and 0 from other Spaces'
+);
+
+reset role;
+select set_config('request.jwt.claim.sub', 'b0600002-1111-4111-8111-111111111111', true);
+select set_config('request.jwt.claims', '{"sub":"b0600002-1111-4111-8111-111111111111","role":"authenticated"}', true);
+set local role authenticated;
+
+select is(
+  (select count(*)::integer from public.document_media where space_id = (select space_a from _b06)),
+  0,
+  'Space B sees 0 public.document_media rows belonging to Space A'
+);
+
+select is(
+  (select count(*)::integer from public.document_media_links where space_id = (select space_a from _b06)),
+  0,
+  'Space B sees 0 public.document_media_links rows belonging to Space A'
+);
+
+select throws_ok(
+  $$insert into public.document_media_links (space_id, media_id, document_id)
+    select space_a, media_shared, doc_granted from _b06$$,
+  '42501',
+  null,
+  'Space B cannot insert into Space A public.document_media_links'
+);
+
+reset role;
+set local role anon;
+
+select throws_ok(
+  $$select * from public.document_media$$,
+  '42501',
+  null,
+  'anon cannot read public.document_media'
+);
+
+select throws_ok(
+  $$select * from public.document_media_links$$,
+  '42501',
+  null,
+  'anon cannot read public.document_media_links'
+);
+
+select is(
+  (select count(*)::integer from storage.objects where bucket_id = 'document-media'),
+  0,
+  'anon sees 0 rows in storage.objects for document-media'
+);
+
+reset role;
+select set_config('request.jwt.claim.sub', 'b0600001-1111-4111-8111-111111111111', true);
+select set_config(
+  'request.jwt.claims',
+  jsonb_build_object(
+    'sub', 'b0600001-1111-4111-8111-111111111111',
+    'role', 'almetia_agent',
+    'grant_id', grant_docs_only
+  )::text,
+  true
+) from _b06;
+set local role almetia_agent;
+
+select is(
+  (select count(*)::integer from public.document_media),
+  0,
+  'almetia_agent with documents:read but without source:read sees 0 public.document_media rows'
+);
+
+select is(
+  (select count(*)::integer from public.document_media_links),
+  0,
+  'almetia_agent with documents:read but without source:read sees 0 public.document_media_links rows'
+);
+
+reset role;
+select set_config('request.jwt.claim.sub', 'b0600001-1111-4111-8111-111111111111', true);
+select set_config(
+  'request.jwt.claims',
+  jsonb_build_object(
+    'sub', 'b0600001-1111-4111-8111-111111111111',
+    'role', 'almetia_agent',
+    'grant_id', grant_source_read
+  )::text,
+  true
+) from _b06;
+set local role almetia_agent;
+
+select is(
+  (select array_agg(id) from public.document_media),
+  array[(select media_shared from _b06)],
+  'almetia_agent with source:read sees only ready media linked to granted Documents (hides unattached, pending, and inbox media)'
+);
+
+select is(
+  (select count(*)::integer from public.document_media_links),
+  1,
+  'almetia_agent with source:read sees only links on granted Documents'
+);
+
+select throws_ok(
+  $$select * from storage.objects$$,
+  '42501',
+  null,
+  'almetia_agent cannot query storage.objects directly'
+);
+
+select throws_ok(
+  $$delete from public.document_media$$,
+  '42501',
+  null,
+  'almetia_agent cannot delete public.document_media'
+);
+
+reset role;
+
+-- Soft-delete shared Document 1: media_shared stays alive because Document 2 still links to it.
+update public.documents set deleted_at = now() where id = (select doc_granted from _b06);
+
+select is(
+  (select deleted_at is null from public.document_media where id = (select media_shared from _b06)),
+  true,
+  'soft-deleting first shared Document keeps document_media alive while second Document remains linked'
+);
+
+select is(
+  (select count(*)::integer from private.document_media_purge_queue where media_id = (select media_shared from _b06)),
+  0,
+  'soft-deleting first shared Document does not enqueue media_shared for purge'
+);
+
+select throws_ok(
+  $$insert into public.document_media_links (space_id, media_id, document_id)
+    select space_a, media_unattached, doc_granted from _b06$$,
+  'P0002',
+  null,
+  'document_media_links rejects attaching media to a soft-deleted Document'
+);
+
+-- Soft-delete Snapshot on Document 2: media_snap_only was linked only to that Snapshot -> retires + enqueues!
+update public.document_snapshots set deleted_at = now() where id = (select snap_shared from _b06);
+
+select is(
+  (
+    select deleted_at is not null and retirement_reason = 'last_unlink'
+    from public.document_media
+    where id = (select media_snap_only from _b06)
+  ),
+  true,
+  'soft-deleting the last Snapshot referencing media_snap_only retires it with reason last_unlink'
+);
+
+select is(
+  (
+    select count(*)::integer
+    from private.document_media_purge_queue
+    where media_id = (select media_snap_only from _b06)
+      and reason = 'last_unlink'
+      and status = 'pending'
+  ),
+  1,
+  'soft-deleting the last Snapshot enqueues media_snap_only in private.document_media_purge_queue'
+);
+
+select is(
+  (
+    select deleted_at is not null and retirement_reason = 'last_unlink'
+    from public.document_media
+    where id = (select media_shared from _b06)
+  ),
+  true,
+  'soft-deleting the last remaining Snapshot link for media_shared retires it atomically'
+);
+
+select is(
+  (
+    select count(*)::integer
+    from private.document_media_purge_queue
+    where media_id = (select media_shared from _b06)
+      and reason = 'last_unlink'
+      and status = 'pending'
+  ),
+  1,
+  'last unlink enqueues media_shared into private.document_media_purge_queue'
+);
+
+select throws_ok(
+  $$insert into public.document_media_links (space_id, media_id, document_id)
+    select space_a, media_shared, doc_shared from _b06$$,
+  'P0002',
+  null,
+  'document_media_links rejects linking an already-retired document_media row'
+);
+
+-- Lapsed Space: reads stay open, writes are blocked by restrictive entitlement policies.
+update public.spaces set plan = 'lapsed' where id = (select space_a from _b06);
+select set_config('request.jwt.claim.sub', 'b0600001-1111-4111-8111-111111111111', true);
+select set_config('request.jwt.claims', '{"sub":"b0600001-1111-4111-8111-111111111111","role":"authenticated"}', true);
+set local role authenticated;
+
+select is(
+  (select count(*)::integer from public.document_media where id = (select media_inbox from _b06)),
+  1,
+  'lapsed Space owner can still read own public.document_media rows'
+);
+
+select throws_ok(
+  $$insert into public.document_media (id, space_id, storage_key, mime_type, byte_size, origin, status, expires_at)
+    select '00000000-0000-4000-8000-000000000009'::uuid, space_a, space_a::text || '/00000000-0000-4000-8000-000000000009',
+           'image/png', 256, 'upload', 'pending', now() + interval '15 minutes' from _b06$$,
+  '42501',
+  null,
+  'lapsed Space owner cannot insert public.document_media'
+);
+
+select throws_ok(
+  $$insert into public.document_media_links (space_id, media_id, document_id)
+    select space_a, media_unattached, doc_inbox from _b06$$,
+  '42501',
+  null,
+  'lapsed Space owner cannot insert public.document_media_links'
+);
+
+reset role;
+
+-- Expiry sweeps (15m pending vs 24h unattached ready) + purge lease claiming, backoff, and terminal failure retention.
+select is(
+  (select private.expire_stale_document_media(100, now() + interval '20 minutes')),
+  2,
+  'expire_stale_document_media at +20m expires both stale pending uploads without touching 24h unattached ready media'
+);
+
+select is(
+  (select deleted_at is null from public.document_media where id = (select media_unattached from _b06)),
+  true,
+  '24h unattached ready media stays live at +20m'
+);
+
+select is(
+  (select private.expire_stale_document_media(100, now() + interval '25 hours')),
+  1,
+  'expire_stale_document_media at +25h expires unattached ready media without touching attached media'
+);
+
+select is(
+  (select deleted_at is null from public.document_media where id = (select media_inbox from _b06)),
+  true,
+  'attached ready media stays live after +25h expiry sweep'
+);
+
+-- Space C delete with a pending upload delays purge available_at until expires_at and respects transaction rollback.
+update public.document_media
+   set deleted_at = null,
+       retirement_reason = null,
+       expires_at = now() + interval '15 minutes'
+ where id = (select media_c_pending from _b06);
+delete from private.document_media_purge_queue where media_id = (select media_c_pending from _b06);
+
+savepoint b06_space_c_rollback;
+delete from auth.users where id = (select user_c from _b06);
+select ok(
+  exists (
+    select 1
+    from private.document_media_purge_queue
+    where media_id = (select media_c_pending from _b06)
+      and reason = 'space_delete'
+      and available_at >= now() + interval '14 minutes'
+  ),
+  'deleting Space C with a pending upload enqueues space_delete with available_at delayed past upload expiry'
+);
+rollback to savepoint b06_space_c_rollback;
+release savepoint b06_space_c_rollback;
+
+select is(
+  (select count(*)::integer from private.document_media_purge_queue where media_id = (select media_c_pending from _b06)),
+  0,
+  'rolling back Space C deletion also rolls back its private.document_media_purge_queue entry'
+);
+
+-- Purge queue claiming, non-overlap, lease expiry reclaim, backoff, max_attempts failed retention, and completion.
+create temp table _b06_claimed as
+select * from private.claim_media_purge_batch(2, 120, now());
+
+select is(
+  (select count(*)::integer from _b06_claimed),
+  2,
+  'claim_media_purge_batch claims bounded batch of 2 due purge rows'
+);
+
+select is(
+  (
+    select count(*)::integer
+    from private.claim_media_purge_batch(100, 120, now()) c
+    where c.id in (select id from _b06_claimed)
+  ),
+  0,
+  'overlapping claim_media_purge_batch does not double-claim actively leased processing rows'
+);
+
+select is(
+  (
+    select private.complete_media_purge(id, now())
+    from _b06_claimed
+    order by id asc
+    limit 1
+  ),
+  true,
+  'complete_media_purge marks first claimed row as done'
+);
+
+select is(
+  (
+    select private.fail_media_purge(id, 'storage 503', 2, now())
+    from _b06_claimed
+    order by id desc
+    limit 1
+  ),
+  'pending',
+  'first fail_media_purge returns pending with exponential backoff before max_attempts'
+);
+
+select ok(
+  (
+    select status = 'pending' and attempts = 1 and available_at > now() + interval '25 seconds' and last_error = 'storage 503'
+    from private.document_media_purge_queue
+    where id = (select id from _b06_claimed order by id desc limit 1)
+  ),
+  'failed purge row increments attempts and schedules backoff delay'
+);
+
+select is(
+  (
+    select count(*)::integer
+    from private.claim_media_purge_batch(50, 120, now() + interval '5 minutes') c
+    where c.id = (select id from _b06_claimed order by id desc limit 1)
+  ),
+  1,
+  'backoff-delayed purge row becomes reclaimable after backoff window elapses'
+);
+
+select is(
+  (
+    select private.fail_media_purge(id, 'storage persistent 500', 2, now() + interval '5 minutes')
+    from _b06_claimed
+    order by id desc
+    limit 1
+  ),
+  'failed',
+  'fail_media_purge transitions row to terminal failed status at max_attempts and retains it for inspection'
+);
+
+-- Lease expiry reclaim: crashed worker processing row becomes reclaimable after leased_until elapses.
+do $b06_lease_reclaim$
+declare
+  s_a uuid;
+  m_lease uuid := gen_random_uuid();
+begin
+  select space_a into s_a from _b06;
+  perform private.enqueue_media_purge(s_a, m_lease, s_a::text || '/' || m_lease::text, 'rejected', now());
+  perform private.claim_media_purge_batch(50, 60, now());
+  create temp table _b06_lease_target (media_id uuid);
+  insert into _b06_lease_target values (m_lease);
+end $b06_lease_reclaim$;
+
+select is(
+  (
+    select count(*)::integer
+    from private.claim_media_purge_batch(50, 60, now() + interval '30 seconds') c
+    where c.media_id = (select media_id from _b06_lease_target)
+  ),
+  0,
+  'leased processing purge row is not reclaimed before leased_until elapses'
+);
+
+select is(
+  (
+    select count(*)::integer
+    from private.claim_media_purge_batch(50, 60, now() + interval '70 seconds') c
+    where c.media_id = (select media_id from _b06_lease_target)
+  ),
+  1,
+  'abandoned processing purge row is reclaimed cleanly once leased_until elapses'
+);
+
+-- Expired unattached ready media rejects attachment before expiry cron runs, and 200-per-Document cap enforces 54000.
+do $b06_cap_seed$
+declare
+  s_c uuid;
+  d_cap uuid;
+  m_exp uuid := gen_random_uuid();
+  m_cur uuid;
+  m_over uuid := gen_random_uuid();
+  i integer;
+begin
+  select space_c into s_c from _b06;
+  insert into public.documents (space_id, kind, title) values (s_c, 'web', 'B06 Cap Doc') returning id into d_cap;
+
+  insert into public.document_media (id, space_id, storage_key, content_hash, mime_type, byte_size, width, height, origin, status, expires_at)
+  values (m_exp, s_c, s_c::text || '/' || m_exp::text, lpad('e', 64, 'e'), 'image/png', 128, 10, 10, 'clip', 'ready', now() - interval '1 minute');
+
+  for i in 1..200 loop
+    m_cur := gen_random_uuid();
+    insert into public.document_media (id, space_id, storage_key, content_hash, mime_type, byte_size, width, height, origin, status)
+    values (m_cur, s_c, s_c::text || '/' || m_cur::text, encode(sha256(convert_to('b06-cap-' || i, 'UTF8')), 'hex'), 'image/png', 128, 10, 10, 'upload', 'ready');
+    insert into public.document_media_links (space_id, media_id, document_id)
+    values (s_c, m_cur, d_cap);
+  end loop;
+
+  insert into public.document_media (id, space_id, storage_key, content_hash, mime_type, byte_size, width, height, origin, status)
+  values (m_over, s_c, s_c::text || '/' || m_over::text, encode(sha256(convert_to('b06-cap-201', 'UTF8')), 'hex'), 'image/png', 128, 10, 10, 'upload', 'ready');
+
+  create temp table _b06_cap (space_c uuid, doc_cap uuid, media_expired uuid, media_over uuid);
+  insert into _b06_cap values (s_c, d_cap, m_exp, m_over);
+end $b06_cap_seed$;
+
+select throws_ok(
+  $$insert into public.document_media_links (space_id, media_id, document_id)
+    select space_c, media_expired, doc_cap from _b06_cap$$,
+  'P0002',
+  null,
+  'document_media_links rejects attaching an expired unattached ready media row even before cron runs'
+);
+
+select throws_ok(
+  $$insert into public.document_media_links (space_id, media_id, document_id)
+    select space_c, media_over, doc_cap from _b06_cap$$,
+  '54000',
+  null,
+  'document_media_links enforces max 200 distinct media rows per Document with SQLSTATE 54000'
+);
 
 select * from finish();
 rollback;

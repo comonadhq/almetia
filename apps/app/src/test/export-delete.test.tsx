@@ -91,6 +91,7 @@ function sampleManifest(
       },
     ],
     snapshots: [],
+    media: [],
     highlights: [],
     notes: [],
     tags: [],

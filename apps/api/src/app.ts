@@ -23,6 +23,7 @@ import { type BillingDeps, cancelStripePlan } from "./services/billing";
 import type { DigestDeps } from "./services/digests";
 import type { SpaceDeleteDeps } from "./services/export";
 import type { FeedFetcherFn } from "./services/feeds";
+import type { MediaStorageDeps } from "./services/media";
 import type { TelegramDeps } from "./services/telegram";
 import { appRouter, type AppRouter } from "./trpc/router";
 import {
@@ -53,6 +54,7 @@ export interface CreateApiAppOptions {
   readonly digests?: DigestDeps;
   readonly feedFetcher?: FeedFetcherFn;
   readonly telegram?: TelegramDeps;
+  readonly media?: MediaStorageDeps;
 }
 
 function viaForPath(pathname: string): DoorVia | null {
@@ -134,6 +136,15 @@ export function createApiApp(options: CreateApiAppOptions): Hono {
     nowMs: options.digests?.nowMs ?? options.billing?.nowMs,
   };
 
+  const effectiveMediaDeps: MediaStorageDeps = {
+    ...options.media,
+    supabaseUrl: options.media?.supabaseUrl ?? options.spaceDelete?.supabaseUrl,
+    supabaseServiceRoleKey:
+      options.media?.supabaseServiceRoleKey ??
+      options.spaceDelete?.supabaseServiceRoleKey,
+    nowMs: options.media?.nowMs ?? options.billing?.nowMs,
+  };
+
   const webhookApp = createInboundWebhookApp(options.spaceDb, {
     webhookSecret: options.resendWebhookSecret,
     resendApiKey: options.resendApiKey,
@@ -177,6 +188,7 @@ export function createApiApp(options: CreateApiAppOptions): Hono {
     options.feedFetcher,
     effectiveTelegramDeps,
     effectiveDigestDeps,
+    effectiveMediaDeps,
   );
   app.route("/v1", restApp);
 
@@ -191,6 +203,7 @@ export function createApiApp(options: CreateApiAppOptions): Hono {
     options.feedFetcher,
     effectiveTelegramDeps,
     effectiveDigestDeps,
+    effectiveMediaDeps,
   );
   app.route("/mcp", mcpApp);
 
@@ -218,6 +231,7 @@ export function createApiApp(options: CreateApiAppOptions): Hono {
         digestDeps: effectiveDigestDeps,
         feedFetcher: options.feedFetcher,
         telegramDeps: effectiveTelegramDeps,
+        mediaDeps: effectiveMediaDeps,
         oauthResource: `${issuerBaseUrl}/mcp`,
         nowMs: options.billing?.nowMs,
       }),

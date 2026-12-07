@@ -83,6 +83,7 @@ import {
   type ProjectDetailHighlight,
   type ProjectDetailNote,
   removeProjectItems,
+  resolveMediaUrls,
   setLearningEnrolment,
   setProjectLearningPaused,
   updateProject,
@@ -1108,7 +1109,14 @@ export default function ProjectDetailPage() {
       const bundle = await createSpaceExport(client, {
         projectId: detail.project.id,
       });
-      const { filename } = downloadExportZip(bundle);
+      const { filename } = await downloadExportZip(bundle, {
+        refreshUrls: async (mediaIds) => {
+          const resolved = await resolveMediaUrls(client, mediaIds);
+          return new Map(
+            resolved.items.map((item) => [item.mediaId, item.url] as const),
+          );
+        },
+      });
       toast.success(`Exported ${filename}.`);
     } catch (err) {
       toast.error(

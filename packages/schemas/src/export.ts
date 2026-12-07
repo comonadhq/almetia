@@ -1,5 +1,12 @@
 import { z } from "zod";
 import { HighlightProvenanceSchema } from "./highlights";
+import {
+  MAX_MEDIA_BYTES,
+  MediaIdSchema,
+  MediaMimeSchema,
+  MediaOriginSchema,
+  MediaSha256Schema,
+} from "./media";
 import { type KnowledgeEntityType, KnowledgeEntityTypeSchema } from "./notes";
 import { ProjectEmailAliasSchema, ProjectStatusSchema } from "./projects";
 import {
@@ -135,11 +142,37 @@ export const ExportSnapshotSchema = z.strictObject({
   sanitizedHtml: z.string().nullable(),
   extractedWith: z.string().min(1),
   contentHash: z.string().min(1),
+  mediaIds: z.array(MediaIdSchema).default([]),
   capturedAt: IsoDatetimeSchema,
   createdAt: IsoDatetimeSchema,
   updatedAt: IsoDatetimeSchema,
 });
 export type ExportSnapshot = z.infer<typeof ExportSnapshotSchema>;
+
+export const ExportMediaItemSchema = z.strictObject({
+  id: MediaIdSchema,
+  path: z.string().regex(/^media\/[0-9a-f-]{36}\.(jpg|png|webp|gif|avif)$/),
+  contentHash: MediaSha256Schema,
+  mimeType: MediaMimeSchema,
+  byteSize: z.number().int().min(1).max(MAX_MEDIA_BYTES),
+  width: z.number().int().positive(),
+  height: z.number().int().positive(),
+  origin: MediaOriginSchema,
+  sourceUrl: z.string().nullable(),
+  createdAt: IsoDatetimeSchema,
+  updatedAt: IsoDatetimeSchema,
+});
+export type ExportMediaItem = z.infer<typeof ExportMediaItemSchema>;
+
+export const ExportMediaDownloadSchema = z.strictObject({
+  mediaId: MediaIdSchema,
+  path: z.string().regex(/^media\/[0-9a-f-]{36}\.(jpg|png|webp|gif|avif)$/),
+  contentHash: MediaSha256Schema,
+  byteSize: z.number().int().min(1).max(MAX_MEDIA_BYTES),
+  url: z.url(),
+  expiresAt: IsoDatetimeSchema,
+});
+export type ExportMediaDownload = z.infer<typeof ExportMediaDownloadSchema>;
 
 export const ExportHighlightSchema = z
   .strictObject({
@@ -325,6 +358,7 @@ export const ExportManifestV1Schema = z.strictObject({
   projects: z.array(ExportProjectSchema),
   documents: z.array(ExportDocumentSchema),
   snapshots: z.array(ExportSnapshotSchema),
+  media: z.array(ExportMediaItemSchema).default([]),
   highlights: z.array(ExportHighlightSchema),
   notes: z.array(ExportNoteSchema),
   tags: z.array(ExportTagSchema),
@@ -346,6 +380,7 @@ export const ExportBundleV1Schema = z.strictObject({
   formatVersion: z.literal(1),
   manifest: ExportManifestV1Schema,
   files: z.array(ExportMarkdownFileSchema),
+  mediaDownloads: z.array(ExportMediaDownloadSchema).default([]),
 });
 export type ExportBundleV1 = z.infer<typeof ExportBundleV1Schema>;
 
@@ -495,6 +530,13 @@ export function filterExportManifestForProject(
   const snapshots = manifest.snapshots.filter((snap) =>
     resolvedDocIds.has(snap.documentId),
   );
+  const includedMediaIds = new Set<string>();
+  for (const snap of snapshots) {
+    for (const mediaId of snap.mediaIds) {
+      includedMediaIds.add(mediaId);
+    }
+  }
+  const media = manifest.media.filter((item) => includedMediaIds.has(item.id));
 
   const sourceIds = new Set<string>();
   for (const doc of documents) {
@@ -569,6 +611,7 @@ export function filterExportManifestForProject(
     projects: [project],
     documents,
     snapshots,
+    media,
     highlights,
     notes,
     tags: [],
@@ -599,6 +642,7 @@ export function renderExportBundle(manifest: ExportManifestV1): ExportBundleV1 {
     `- Projects: ${String(manifest.projects.length)}`,
     `- Documents: ${String(manifest.documents.length)}`,
     `- Snapshots: ${String(manifest.snapshots.length)}`,
+    `- Document Media: ${String(manifest.media.length)}`,
     `- Highlights: ${String(manifest.highlights.length)}`,
     `- Notes: ${String(manifest.notes.length)}`,
     `- Tags: ${String(manifest.tags.length)}`,
@@ -814,6 +858,7 @@ export function renderExportBundle(manifest: ExportManifestV1): ExportBundleV1 {
     formatVersion: 1,
     manifest,
     files,
+    mediaDownloads: [],
   };
 }
 
@@ -851,9 +896,17 @@ const ZIP_MAX_ENTRIES = 0xfffe;
 const ZIP_MAX_NAME_BYTES = 0xffff;
 const ZIP_MAX_UINT32 = 0xfffffffe;
 
-/** Encodes UTF-8 export files into a deterministic PKZIP STORE archive without Node-only APIs. */
+export type ZipArchiveEntry =
+  ExportMarkdownFile | { readonly path: string; readonly bytes: Uint8Array };
+
+export interface ZipBinaryEntry {
+  readonly path: string;
+  readonly bytes: Uint8Array;
+}
+
+/** Encodes UTF-8 or binary export files into a deterministic PKZIP STORE archive without Node-only APIs. */
 export function encodeZipArchive(
-  files: readonly ExportMarkdownFile[],
+  files: readonly ZipArchiveEntry[],
 ): Uint8Array {
   if (files.length > ZIP_MAX_ENTRIES) {
     throw new RangeError(
@@ -869,7 +922,8 @@ export function encodeZipArchive(
         `Export path exceeds maximum PKZIP filename length (${String(ZIP_MAX_NAME_BYTES)} bytes)`,
       );
     }
-    const dataBytes = encoder.encode(file.content);
+    const dataBytes =
+      "bytes" in file ? file.bytes : encoder.encode(file.content);
     if (dataBytes.length > ZIP_MAX_UINT32) {
       throw new RangeError(
         `Export entry ${file.path} exceeds maximum PKZIP entry size (${String(ZIP_MAX_UINT32)} bytes)`,
@@ -955,10 +1009,10 @@ export function encodeZipArchive(
   return out;
 }
 
-/** Reads entries from a PKZIP STORE archive and verifies every CRC32 checksum. */
-export function listZipEntries(
+/** Reads raw binary entries from a PKZIP STORE archive and verifies every CRC32 checksum. */
+export function listZipBinaryEntries(
   archive: Uint8Array,
-): readonly ExportMarkdownFile[] {
+): readonly ZipBinaryEntry[] {
   if (archive.byteLength < 22) {
     throw new Error("ZIP archive is too short");
   }
@@ -990,7 +1044,7 @@ export function listZipEntries(
     throw new Error("ZIP64 archives are not supported");
   }
   const decoder = new TextDecoder();
-  const entries: ExportMarkdownFile[] = [];
+  const entries: ZipBinaryEntry[] = [];
 
   let cursor = centralOffset;
   for (let i = 0; i < totalEntries; i += 1) {
@@ -1034,13 +1088,24 @@ export function listZipEntries(
     if (dataEnd > archive.byteLength) {
       throw new Error("Truncated ZIP entry payload");
     }
-    const dataBytes = archive.subarray(dataStart, dataEnd);
+    const dataBytes = archive.slice(dataStart, dataEnd);
     const actualCrc = computeCrc32(dataBytes);
     if (actualCrc !== expectedCrc) {
       throw new Error(`ZIP CRC32 mismatch for ${path}`);
     }
-    entries.push({ path, content: decoder.decode(dataBytes) });
+    entries.push({ path, bytes: dataBytes });
   }
 
   return entries;
+}
+
+/** Reads UTF-8 entries from a PKZIP STORE archive and verifies every CRC32 checksum. */
+export function listZipEntries(
+  archive: Uint8Array,
+): readonly ExportMarkdownFile[] {
+  const decoder = new TextDecoder();
+  return listZipBinaryEntries(archive).map((entry) => ({
+    path: entry.path,
+    content: decoder.decode(entry.bytes),
+  }));
 }

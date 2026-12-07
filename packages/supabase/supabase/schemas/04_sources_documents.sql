@@ -137,6 +137,8 @@ create table public.document_snapshots (
   updated_at timestamptz not null default now(),
   deleted_at timestamptz,
   constraint document_snapshots_pkey primary key (id),
+  constraint document_snapshots_space_id_id_key unique (space_id, id),
+  constraint document_snapshots_space_doc_id_key unique (space_id, document_id, id),
   constraint document_snapshots_space_id_fkey foreign key (space_id) references public.spaces (id) on delete cascade,
   constraint document_snapshots_document_id_fkey foreign key (document_id) references public.documents (id) on delete cascade
 );
