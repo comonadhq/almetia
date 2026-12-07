@@ -149,6 +149,19 @@ describe("MarkdownContent and URL safety [criterion:B04-CONTENT-1] [control:b04-
     expect(editorSource).not.toContain("dangerouslySetInnerHTML");
     expect(contentSource).not.toContain("rehype-raw");
   });
+
+  test("renders linked blocked images without nested anchors", () => {
+    const { container } = render(
+      <MarkdownContent content="[![Diagram](https://example.invalid/image.png)](https://example.invalid/page)" />,
+    );
+
+    expect(container.querySelector("a a")).toBeNull();
+    const outerLink = screen.getByRole("link", { name: "Diagram" });
+    expect(outerLink.getAttribute("href")).toBe("https://example.invalid/page");
+    expect(
+      container.querySelector('a[href="https://example.invalid/image.png"]'),
+    ).toBeNull();
+  });
 });
 
 describe("MarkdownEditor Tiptap v3 WYSIWYG, B15 corpus, and TriggerMenu [criterion:B04-EDITOR-1] [control:b04-tiptap-roundtrip]", () => {

@@ -1,6 +1,12 @@
 "use client";
 
-import type * as React from "react";
+import {
+  createContext,
+  type MouseEvent,
+  type ReactElement,
+  type ReactNode,
+  useContext,
+} from "react";
 import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { cn } from "../lib/utils";
@@ -44,8 +50,61 @@ export interface MarkdownContentProps {
   ) => MarkdownAlmetiaLinkPreview | null | undefined;
   readonly onAlmetiaLinkClick?: (
     link: MarkdownAlmetiaLink,
-    event: React.MouseEvent<HTMLAnchorElement>,
+    event: MouseEvent<HTMLAnchorElement>,
   ) => void;
+}
+
+const InsideMarkdownLinkContext = createContext(false);
+
+function MarkdownImageFallback({
+  src,
+  alt,
+  allowRemoteImages,
+}: {
+  readonly src: unknown;
+  readonly alt: unknown;
+  readonly allowRemoteImages: boolean;
+}): ReactElement {
+  const insideLink = useContext(InsideMarkdownLinkContext);
+  const safeSrc = typeof src === "string" ? transformMarkdownUrl(src) : "";
+  const label =
+    typeof alt === "string" && alt.trim().length > 0 ? alt.trim() : "Image";
+  if (allowRemoteImages && isHttpUrl(safeSrc)) {
+    return (
+      <img
+        src={safeSrc}
+        alt={label}
+        loading="lazy"
+        referrerPolicy="no-referrer"
+        className="my-2 max-w-full rounded-material-base border border-border"
+      />
+    );
+  }
+  if (!insideLink && isHttpUrl(safeSrc)) {
+    return (
+      <span
+        data-slot="markdown-blocked-image"
+        className="inline-flex items-center gap-1.5 rounded-material-small bg-gray-alpha-100 px-2 py-0.5 text-xs text-muted-foreground"
+      >
+        <a
+          href={safeSrc}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="font-medium text-foreground underline decoration-border underline-offset-2 hover:decoration-foreground"
+        >
+          {label}
+        </a>
+      </span>
+    );
+  }
+  return (
+    <span
+      data-slot="markdown-blocked-image"
+      className="inline-flex items-center rounded-material-small bg-gray-alpha-100 px-2 py-0.5 text-xs text-muted-foreground"
+    >
+      {label}
+    </span>
+  );
 }
 
 function hasControlChars(value: string): boolean {
@@ -307,9 +366,14 @@ function createMarkdownComponents(options: {
         const preview = options.resolveAlmetiaLink?.(almetia) ?? null;
         const resolvedHref =
           preview?.href ?? defaultAlmetiaHref(almetia.toType, almetia.toId);
-        const handleClick = (event: React.MouseEvent<HTMLAnchorElement>) => {
+        const handleClick = (event: MouseEvent<HTMLAnchorElement>) => {
           options.onAlmetiaLinkClick?.(almetia, event);
         };
+        const linkChildren: ReactNode = (
+          <InsideMarkdownLinkContext.Provider value={true}>
+            {children}
+          </InsideMarkdownLinkContext.Provider>
+        );
         if (preview !== null) {
           return (
             <HoverCard delay={150} closeDelay={100}>
@@ -320,7 +384,7 @@ function createMarkdownComponents(options: {
                 data-almetia-relation={almetia.relation}
                 className="inline-flex items-center gap-1 rounded-sm bg-gray-alpha-100 px-1.5 py-0.5 text-xs font-medium text-foreground no-underline transition-colors hover:bg-gray-alpha-200"
               >
-                {children}
+                {linkChildren}
               </HoverCardTrigger>
               <HoverCardContent render={<span />}>
                 <HoverCardArrow />
@@ -352,7 +416,7 @@ function createMarkdownComponents(options: {
             data-almetia-relation={almetia.relation}
             className="inline-flex items-center gap-1 rounded-sm bg-gray-alpha-100 px-1.5 py-0.5 text-xs font-medium text-foreground no-underline transition-colors hover:bg-gray-alpha-200"
           >
-            {children}
+            {linkChildren}
           </a>
         );
       }
@@ -364,58 +428,24 @@ function createMarkdownComponents(options: {
           rel={isExternal ? "noopener noreferrer" : undefined}
           className="font-medium text-foreground underline decoration-border underline-offset-4 transition-colors hover:decoration-foreground"
         >
-          {children}
+          <InsideMarkdownLinkContext.Provider value={true}>
+            {children}
+          </InsideMarkdownLinkContext.Provider>
         </a>
       );
     },
-    img: ({ src, alt }) => {
-      const safeSrc = typeof src === "string" ? transformMarkdownUrl(src) : "";
-      const label =
-        typeof alt === "string" && alt.trim().length > 0 ? alt.trim() : "Image";
-      if (options.allowRemoteImages && isHttpUrl(safeSrc)) {
-        return (
-          <img
-            src={safeSrc}
-            alt={label}
-            loading="lazy"
-            referrerPolicy="no-referrer"
-            className="my-2 max-w-full rounded-material-base border border-border"
-          />
-        );
-      }
-      if (isHttpUrl(safeSrc)) {
-        return (
-          <span
-            data-slot="markdown-blocked-image"
-            className="inline-flex items-center gap-1.5 rounded-material-small bg-gray-alpha-100 px-2 py-0.5 text-xs text-muted-foreground"
-          >
-            <a
-              href={safeSrc}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="font-medium text-foreground underline decoration-border underline-offset-2 hover:decoration-foreground"
-            >
-              {label}
-            </a>
-          </span>
-        );
-      }
-      return (
-        <span
-          data-slot="markdown-blocked-image"
-          className="inline-flex items-center rounded-material-small bg-gray-alpha-100 px-2 py-0.5 text-xs text-muted-foreground"
-        >
-          {label}
-        </span>
-      );
-    },
+    img: ({ src, alt }) => (
+      <MarkdownImageFallback
+        src={src}
+        alt={alt}
+        allowRemoteImages={options.allowRemoteImages}
+      />
+    ),
   };
 }
 
 /** Renders Markdown via AST-to-React without HTML injection, enforcing URL and image policy. */
-export function renderMarkdownAst(
-  props: MarkdownContentProps,
-): React.ReactElement {
+export function renderMarkdownAst(props: MarkdownContentProps): ReactElement {
   const {
     content,
     className,
@@ -452,8 +482,6 @@ export function renderMarkdownAst(
 }
 
 /** Displays formatted GFM Markdown with safe URL filtering, blocked remote images by default, and almetia:// previews. */
-export function MarkdownContent(
-  props: MarkdownContentProps,
-): React.ReactElement {
+export function MarkdownContent(props: MarkdownContentProps): ReactElement {
   return renderMarkdownAst(props);
 }
