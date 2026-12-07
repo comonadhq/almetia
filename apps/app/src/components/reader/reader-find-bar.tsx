@@ -7,11 +7,13 @@ import {
   ToolbarSeparator,
 } from "@almetia/ui";
 import { ChevronDown, ChevronUp, X } from "lucide-react";
+import { useEffect, useRef } from "react";
 
 export function ReaderFindBar({
   query,
   matchCount,
   activeMatchIndex,
+  focusRequestSeq = 0,
   onQueryChange,
   onPrevious,
   onNext,
@@ -20,11 +22,23 @@ export function ReaderFindBar({
   readonly query: string;
   readonly matchCount: number;
   readonly activeMatchIndex: number;
+  readonly focusRequestSeq?: number | undefined;
   readonly onQueryChange: (value: string) => void;
   readonly onPrevious: () => void;
   readonly onNext: () => void;
   readonly onClose: () => void;
 }) {
+  const inputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    const input = inputRef.current;
+    if (input === null) {
+      return;
+    }
+    input.focus();
+    input.select();
+  }, [focusRequestSeq]);
+
   const counterLabel =
     matchCount === 0
       ? "0 / 0"
@@ -37,6 +51,7 @@ export function ReaderFindBar({
     >
       <div className="flex min-w-0 flex-1 items-center gap-2">
         <ToolbarInput
+          ref={inputRef}
           aria-label="Search passage text"
           placeholder="Find in Document..."
           value={query}

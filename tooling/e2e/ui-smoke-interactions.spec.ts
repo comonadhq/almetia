@@ -276,6 +276,32 @@ smokeTest.describe("Almetia UI axe smoke: portal interactions", () => {
       await expect(
         page.getByRole("link", { name: "Commonplace Craft" }),
       ).toBeVisible();
+      await page.keyboard.press("ControlOrMeta+f");
+      const readerFindInput = page.getByRole("textbox", {
+        name: "Search passage text",
+      });
+      await expect(readerFindInput).toBeFocused();
+      await page.keyboard.press("Escape");
+      await expect(readerFindInput).toBeHidden();
+      await page.getByRole("button", { name: "Hide inspector" }).click();
+      await expect(
+        page.getByRole("button", { name: "Show inspector" }),
+      ).toBeVisible();
+      await page.getByRole("button", { name: "Show inspector" }).click();
+      await expect(
+        page.getByRole("link", { name: "Commonplace Craft" }),
+      ).toBeVisible();
+
+      await page.goto(
+        "/documents/99999999-9999-4999-8999-999999999999?from=/library",
+        {
+          waitUntil: "networkidle",
+        },
+      );
+      await expect(page.getByText("Document not found")).toBeVisible();
+      await expect(
+        page.getByRole("link", { name: "Back to Library" }).first(),
+      ).toHaveAttribute("href", "/library");
 
       await page.goto(`/projects/${seeded.projectId}`, {
         waitUntil: "networkidle",

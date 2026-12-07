@@ -5,14 +5,19 @@ import {
   type HighlightAnchor,
   projectMarkdownToReaderText,
   type ResolvedHighlightAnchor,
+  type TriageState,
 } from "@almetia/schemas";
 import {
   Badge,
   Button,
+  buttonVariants,
   Card,
   CardContent,
   CardHeader,
   CardTitle,
+  Collapsible,
+  CollapsiblePanel,
+  CollapsibleTrigger,
   EmptyState,
   Field,
   FieldLabel,
@@ -21,13 +26,32 @@ import {
   SelectItem,
   SelectTrigger,
   SelectValue,
+  Skeleton,
+  Toggle,
+  ToggleGroup,
   toast,
 } from "@almetia/ui";
-import { ArrowLeft, FolderKanban, Plus, Sprout, X } from "lucide-react";
+import {
+  ArrowLeft,
+  FolderKanban,
+  PanelRightClose,
+  PanelRightOpen,
+  Plus,
+  Sprout,
+  X,
+} from "lucide-react";
 import Link from "next/link";
-import { useParams } from "next/navigation";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useParams, useSearchParams } from "next/navigation";
+import {
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { ReaderMarginIntelligence } from "@/components/ghostreader/reader-margin-intelligence";
+import { PortalErrorCard } from "@/components/portal-error-card";
 import { DocumentHighlightsSidebar } from "@/components/reader/document-highlights-sidebar";
 import { resolveHighlightsAgainstProjection } from "@/components/reader/reader-anchors";
 import { ReaderFindBar } from "@/components/reader/reader-find-bar";
@@ -38,6 +62,7 @@ import { ReaderToolbar } from "@/components/reader/reader-toolbar";
 import { YouTubeTranscriptCard } from "@/components/reader/youtube-transcript-card";
 import { ProjectSuggestionsStrip } from "@/components/routing/project-suggestions-strip";
 import {
+  ApiClientError,
   addProjectItems,
   createApiClient,
   createHighlight,
@@ -54,7 +79,284 @@ import {
   suggestProjectsForItem,
   triageDocument,
 } from "@/lib/api";
+import { internalPath } from "@/lib/auth/internal-path";
 import { createLatestRequestGuard } from "@/lib/latest-request";
+
+type DocumentReaderLoadState =
+  | { readonly kind: "loading"; readonly documentId: string }
+  | { readonly kind: "not_found"; readonly documentId: string }
+  | {
+      readonly kind: "error";
+      readonly documentId: string;
+      readonly message: string;
+    }
+  | {
+      readonly kind: "ready";
+      readonly documentId: string;
+      readonly detail: DocumentDetailResponse;
+    };
+
+type StaticPortalRoute =
+  | "/"
+  | "/inbox"
+  | "/library"
+  | "/feeds"
+  | "/review"
+  | "/highlights"
+  | "/notes"
+  | "/projects"
+  | "/search";
+
+type StaticPortalHref = StaticPortalRoute | `${StaticPortalRoute}?${string}`;
+
+type ReaderBackOrigin =
+  | {
+      readonly kind: "static";
+      readonly href: StaticPortalHref;
+      readonly label: string;
+    }
+  | {
+      readonly kind: "project";
+      readonly id: string;
+      readonly search: string;
+      readonly label: "Back to Project";
+    }
+  | {
+      readonly kind: "note";
+      readonly id: string;
+      readonly search: string;
+      readonly label: "Back to Note";
+    };
+
+const DEFAULT_BACK_ORIGIN: ReaderBackOrigin = {
+  kind: "static",
+  href: "/inbox",
+  label: "Back to Inbox",
+};
+
+const READER_TRIAGE_STATES: readonly {
+  readonly value: TriageState;
+  readonly label: string;
+}[] = [
+  { value: "inbox", label: "Inbox" },
+  { value: "later", label: "Later" },
+  { value: "archived", label: "Archive" },
+];
+
+function isTriageState(value: string): value is TriageState {
+  return value === "inbox" || value === "later" || value === "archived";
+}
+
+function withOptionalQuery(
+  base: StaticPortalRoute,
+  search: string,
+): StaticPortalHref {
+  return search.length > 1 ? `${base}?${search.slice(1)}` : base;
+}
+
+function resolveReaderBackOrigin(rawFrom: string | null): ReaderBackOrigin {
+  if (rawFrom === null) {
+    return DEFAULT_BACK_ORIGIN;
+  }
+  const trimmed = rawFrom.trim();
+  if (trimmed.length === 0 || internalPath(trimmed) !== trimmed) {
+    return DEFAULT_BACK_ORIGIN;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed, "http://almetia.local");
+  } catch {
+    return DEFAULT_BACK_ORIGIN;
+  }
+  if (parsed.origin !== "http://almetia.local") {
+    return DEFAULT_BACK_ORIGIN;
+  }
+  const { pathname, search } = parsed;
+  if (
+    pathname === "/login" ||
+    pathname.startsWith("/login/") ||
+    pathname === "/auth" ||
+    pathname.startsWith("/auth/") ||
+    pathname === "/documents" ||
+    pathname.startsWith("/documents/")
+  ) {
+    return DEFAULT_BACK_ORIGIN;
+  }
+  if (pathname === "/") {
+    return {
+      kind: "static",
+      href: withOptionalQuery("/", search),
+      label: "Back to Today",
+    };
+  }
+  if (pathname === "/inbox") {
+    return {
+      kind: "static",
+      href: withOptionalQuery("/inbox", search),
+      label: "Back to Inbox",
+    };
+  }
+  if (pathname === "/library") {
+    return {
+      kind: "static",
+      href: withOptionalQuery("/library", search),
+      label: "Back to Library",
+    };
+  }
+  if (pathname === "/feeds") {
+    return {
+      kind: "static",
+      href: withOptionalQuery("/feeds", search),
+      label: "Back to Feeds",
+    };
+  }
+  if (pathname === "/review") {
+    return {
+      kind: "static",
+      href: withOptionalQuery("/review", search),
+      label: "Back to Review",
+    };
+  }
+  if (pathname === "/highlights") {
+    return {
+      kind: "static",
+      href: withOptionalQuery("/highlights", search),
+      label: "Back to Highlights",
+    };
+  }
+  if (pathname === "/search") {
+    return {
+      kind: "static",
+      href: withOptionalQuery("/search", search),
+      label: "Back to Search",
+    };
+  }
+  if (pathname === "/projects") {
+    return {
+      kind: "static",
+      href: withOptionalQuery("/projects", search),
+      label: "Back to Projects",
+    };
+  }
+  if (pathname.startsWith("/projects/")) {
+    const projectSegment = pathname.slice("/projects/".length);
+    if (projectSegment.length > 0 && !projectSegment.includes("/")) {
+      return {
+        kind: "project",
+        id: projectSegment,
+        search,
+        label: "Back to Project",
+      };
+    }
+  }
+  if (pathname === "/notes") {
+    return {
+      kind: "static",
+      href: withOptionalQuery("/notes", search),
+      label: "Back to Notes",
+    };
+  }
+  if (pathname.startsWith("/notes/")) {
+    const noteSegment = pathname.slice("/notes/".length);
+    if (noteSegment.length > 0 && !noteSegment.includes("/")) {
+      return {
+        kind: "note",
+        id: noteSegment,
+        search,
+        label: "Back to Note",
+      };
+    }
+  }
+  return DEFAULT_BACK_ORIGIN;
+}
+
+function ReaderBackLink({
+  origin,
+  className,
+  children,
+}: {
+  readonly origin: ReaderBackOrigin;
+  readonly className: string;
+  readonly children: React.ReactNode;
+}) {
+  switch (origin.kind) {
+    case "static":
+      return (
+        <Link href={origin.href} className={className}>
+          {children}
+        </Link>
+      );
+    case "project": {
+      const href =
+        origin.search.length > 1
+          ? (`/projects/${origin.id}?${origin.search.slice(1)}` as const)
+          : (`/projects/${origin.id}` as const);
+      return (
+        <Link href={href} className={className}>
+          {children}
+        </Link>
+      );
+    }
+    case "note": {
+      const href =
+        origin.search.length > 1
+          ? (`/notes/${origin.id}?${origin.search.slice(1)}` as const)
+          : (`/notes/${origin.id}` as const);
+      return (
+        <Link href={href} className={className}>
+          {children}
+        </Link>
+      );
+    }
+    default: {
+      const unhandled: never = origin;
+      return unhandled;
+    }
+  }
+}
+
+function ReaderLoadingSkeleton() {
+  return (
+    <div
+      className="grid gap-8 lg:grid-cols-[minmax(0,1fr)_320px]"
+      aria-busy="true"
+      aria-label="Loading Document"
+    >
+      <div className="flex flex-col gap-5">
+        <div className="flex flex-col gap-3 border-b border-gray-alpha-100 pb-5">
+          <div className="flex gap-2">
+            <Skeleton className="h-5 w-16" />
+            <Skeleton className="h-5 w-14" />
+          </div>
+          <Skeleton className="h-9 w-3/4 max-w-lg" />
+          <Skeleton className="h-4 w-40" />
+        </div>
+        <Skeleton className="h-12 w-full" />
+        <div className="flex flex-col gap-3">
+          <Skeleton className="h-4 w-full" />
+          <Skeleton className="h-4 w-11/12" />
+          <Skeleton className="h-4 w-5/6" />
+          <Skeleton className="h-4 w-full" />
+          <Skeleton className="h-4 w-4/5" />
+        </div>
+      </div>
+      <div className="flex flex-col gap-4">
+        <Card>
+          <CardContent className="flex flex-col gap-3 pt-5">
+            <Skeleton className="h-5 w-24" />
+            <Skeleton className="h-10 w-full" />
+          </CardContent>
+        </Card>
+        <Card>
+          <CardContent className="flex flex-col gap-3 pt-5">
+            <Skeleton className="h-5 w-32" />
+            <Skeleton className="h-16 w-full" />
+          </CardContent>
+        </Card>
+      </div>
+    </div>
+  );
+}
 
 function DocumentProjectsCard({
   documentId,
@@ -360,13 +662,24 @@ function DocumentProjectsCard({
 }
 
 function DocumentReaderView({ documentId }: { readonly documentId: string }) {
-  const [detail, setDetail] = useState<DocumentDetailResponse | null>(null);
+  const searchParams = useSearchParams();
+  const backOrigin = useMemo(
+    () => resolveReaderBackOrigin(searchParams.get("from")),
+    [searchParams],
+  );
+  const [loadState, setLoadState] = useState<DocumentReaderLoadState>({
+    kind: "loading",
+    documentId,
+  });
   const [enrolledHighlightIds, setEnrolledHighlightIds] = useState<
     ReadonlySet<string>
   >(() => new Set<string>());
   const [busyEnrolmentId, setBusyEnrolmentId] = useState<string | null>(null);
+  const [busyTriage, setBusyTriage] = useState(false);
   const [savingSelection, setSavingSelection] = useState(false);
+  const [inspectorOpen, setInspectorOpen] = useState(true);
   const [findOpen, setFindOpen] = useState(false);
+  const [findFocusSeq, setFindFocusSeq] = useState(0);
   const [findQuery, setFindQuery] = useState("");
   const [activeMatchIndex, setActiveMatchIndex] = useState(0);
   const [locateRequest, setLocateRequest] = useState<{
@@ -377,41 +690,69 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
     createLatestRequestGuard<string>(documentId),
   );
 
-  const loadDocument = useCallback(async () => {
-    const token = requestGuard.begin(documentId);
-    if (!requestGuard.isCurrent(token, documentId)) {
-      return;
-    }
-    try {
-      const client = createApiClient();
-      const data = await getDocumentDetail(client, documentId);
+  const detail =
+    loadState.kind === "ready" && loadState.documentId === documentId
+      ? loadState.detail
+      : null;
+
+  const loadDocument = useCallback(
+    async (options?: { readonly background?: boolean }) => {
+      const token = requestGuard.begin(documentId);
       if (!requestGuard.isCurrent(token, documentId)) {
         return;
       }
-      setDetail(data);
-      const enrolmentsRes = await listLearningEnrolmentsForSubjects(client, {
-        status: "active",
-        highlightIds: data.highlights.map((hl) => hl.id),
-      }).catch(() => ({
-        enrolments: [],
-      }));
-      if (requestGuard.isCurrent(token, documentId)) {
-        const activeIds = new Set<string>();
-        for (const enrolment of enrolmentsRes.enrolments) {
-          if (enrolment.highlightId !== null && enrolment.status === "active") {
-            activeIds.add(enrolment.highlightId);
-          }
+      if (options?.background !== true) {
+        setLoadState({ kind: "loading", documentId });
+      }
+      try {
+        const client = createApiClient();
+        const data = await getDocumentDetail(client, documentId);
+        if (!requestGuard.isCurrent(token, documentId)) {
+          return;
         }
-        setEnrolledHighlightIds(activeIds);
+        setLoadState({ kind: "ready", documentId, detail: data });
+        const enrolmentsRes = await listLearningEnrolmentsForSubjects(client, {
+          status: "active",
+          highlightIds: data.highlights.map((hl) => hl.id),
+        }).catch(() => ({
+          enrolments: [],
+        }));
+        if (requestGuard.isCurrent(token, documentId)) {
+          const activeIds = new Set<string>();
+          for (const enrolment of enrolmentsRes.enrolments) {
+            if (
+              enrolment.highlightId !== null &&
+              enrolment.status === "active"
+            ) {
+              activeIds.add(enrolment.highlightId);
+            }
+          }
+          setEnrolledHighlightIds(activeIds);
+        }
+      } catch (err) {
+        if (!requestGuard.isCurrent(token, documentId)) {
+          return;
+        }
+        if (err instanceof ApiClientError && err.status === 404) {
+          setLoadState({ kind: "not_found", documentId });
+          return;
+        }
+        const message =
+          err instanceof Error ? err.message : "Failed to load Document.";
+        if (options?.background === true) {
+          toast.error(message);
+          return;
+        }
+        setLoadState({ kind: "error", documentId, message });
       }
-    } catch (err) {
-      if (requestGuard.isCurrent(token, documentId)) {
-        toast.error(
-          err instanceof Error ? err.message : "Failed to load Document.",
-        );
-      }
-    }
-  }, [documentId, requestGuard]);
+    },
+    [documentId, requestGuard],
+  );
+
+  const reloadInBackground = useCallback(
+    () => loadDocument({ background: true }),
+    [loadDocument],
+  );
 
   useEffect(() => {
     requestGuard.setActiveView(documentId);
@@ -460,8 +801,55 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
     contentRef: readerProseRef,
   });
 
+  async function handleTriageChange(nextStatus: TriageState) {
+    if (
+      detail === null ||
+      busyTriage ||
+      detail.document.readingStatus === nextStatus
+    ) {
+      return;
+    }
+    setBusyTriage(true);
+    try {
+      const client = createApiClient();
+      await triageDocument(client, {
+        documentId: detail.document.id,
+        readingStatus: nextStatus,
+      });
+      setLoadState((prev) =>
+        prev.kind === "ready" && prev.documentId === documentId
+          ? {
+              ...prev,
+              detail: {
+                ...prev.detail,
+                document: {
+                  ...prev.detail.document,
+                  readingStatus: nextStatus,
+                },
+              },
+            }
+          : prev,
+      );
+      toast.success(
+        nextStatus === "inbox"
+          ? "Moved back to Inbox."
+          : nextStatus === "later"
+            ? "Moved to Later."
+            : "Document archived.",
+      );
+      await reloadInBackground();
+    } catch (err) {
+      toast.error(
+        err instanceof Error ? err.message : "Could not update Triage State.",
+      );
+    } finally {
+      setBusyTriage(false);
+    }
+  }
+
   async function handlePromoteEvergreen() {
-    if (!detail) return;
+    if (!detail || busyTriage) return;
+    setBusyTriage(true);
     try {
       const client = createApiClient();
       const res = await triageDocument(client, {
@@ -471,9 +859,11 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
       toast.success(
         `Promoted to Evergreen (${res.recallCardsEnrolled} Recall Cards enrolled).`,
       );
-      await loadDocument();
+      await reloadInBackground();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Promotion failed.");
+    } finally {
+      setBusyTriage(false);
     }
   }
 
@@ -497,7 +887,7 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
           ? "Highlight anchored and enrolled in Review."
           : "Highlight anchored.",
       );
-      await loadDocument();
+      await reloadInBackground();
       return true;
     } catch (err) {
       toast.error(
@@ -545,52 +935,120 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
     }
   }
 
+  const handleFindRequest = useCallback(() => {
+    setFindOpen(true);
+    setFindFocusSeq((prev) => prev + 1);
+  }, []);
+
   return (
-    <div className="flex flex-col gap-6">
+    <Collapsible
+      open={inspectorOpen}
+      onOpenChange={setInspectorOpen}
+      className="flex flex-col gap-6"
+    >
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <Link
-          href="/inbox"
+        <ReaderBackLink
+          origin={backOrigin}
           className="inline-flex items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground hover:underline"
         >
           <ArrowLeft className="size-4" aria-hidden="true" />
-          <span>Back to Inbox</span>
-        </Link>
-        {detail && detail.document.brainStatus !== "evergreen" ? (
-          <Button
-            type="button"
-            size="sm"
-            variant="evergreen"
-            onClick={() => void handlePromoteEvergreen()}
-          >
-            <Sprout className="size-4" aria-hidden="true" />
-            <span>Keep in Second Brain</span>
-          </Button>
+          <span>{backOrigin.label}</span>
+        </ReaderBackLink>
+
+        {detail !== null ? (
+          <div className="flex flex-wrap items-center gap-2">
+            <ToggleGroup
+              aria-label="Document triage actions"
+              value={[detail.document.readingStatus]}
+              deselectable={false}
+              disabled={busyTriage}
+              onValueChange={(next) => {
+                const target = next[0];
+                if (target !== undefined && isTriageState(target)) {
+                  void handleTriageChange(target);
+                }
+              }}
+            >
+              {READER_TRIAGE_STATES.map((item) => (
+                <Toggle key={item.value} value={item.value}>
+                  {item.label}
+                </Toggle>
+              ))}
+            </ToggleGroup>
+
+            {detail.document.brainStatus !== "evergreen" ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="evergreen"
+                disabled={busyTriage}
+                onClick={() => void handlePromoteEvergreen()}
+              >
+                <Sprout className="size-4" aria-hidden="true" />
+                <span>Keep in Second Brain</span>
+              </Button>
+            ) : null}
+
+            <CollapsibleTrigger
+              className={buttonVariants({ variant: "outline", size: "sm" })}
+            >
+              {inspectorOpen ? (
+                <PanelRightClose className="size-3.5" aria-hidden="true" />
+              ) : (
+                <PanelRightOpen className="size-3.5" aria-hidden="true" />
+              )}
+              <span>{inspectorOpen ? "Hide inspector" : "Show inspector"}</span>
+            </CollapsibleTrigger>
+          </div>
         ) : null}
       </div>
 
-      {detail ? (
-        <div className="grid gap-8 lg:grid-cols-[minmax(0,1fr)_320px]">
+      {loadState.kind === "loading" || loadState.documentId !== documentId ? (
+        <ReaderLoadingSkeleton />
+      ) : loadState.kind === "not_found" ? (
+        <EmptyState
+          title="Document not found"
+          description="This Document may have been deleted or belongs to another Space."
+          action={
+            <ReaderBackLink
+              origin={backOrigin}
+              className={buttonVariants({ variant: "outline", size: "sm" })}
+            >
+              {backOrigin.label}
+            </ReaderBackLink>
+          }
+        />
+      ) : loadState.kind === "error" ? (
+        <PortalErrorCard
+          title="Could not load Document"
+          message={loadState.message}
+          retryLabel="Retry Document"
+          onRetry={() => void loadDocument()}
+        />
+      ) : (
+        <div
+          data-inspector-open={inspectorOpen ? "true" : "false"}
+          className="grid gap-8 data-[inspector-open=true]:lg:grid-cols-[minmax(0,1fr)_320px]"
+        >
           <article className="flex min-w-0 flex-col gap-5">
             <header className="border-b border-gray-alpha-100 pb-5">
               <div className="flex flex-wrap items-center gap-2">
-                <Badge
-                  variant={
-                    detail.document.brainStatus === "evergreen"
-                      ? "evergreen"
-                      : "default"
-                  }
-                >
-                  {detail.document.brainStatus}
+                {loadState.detail.document.brainStatus === "evergreen" ? (
+                  <Badge variant="evergreen">evergreen</Badge>
+                ) : null}
+                <Badge variant="outline">
+                  {loadState.detail.document.readingStatus}
                 </Badge>
-                <Badge variant="outline">{detail.document.readingStatus}</Badge>
-                <Badge variant="outline">{detail.document.kind}</Badge>
+                <Badge variant="outline">
+                  {loadState.detail.document.kind}
+                </Badge>
               </div>
               <h1 className="mt-3 font-serif text-3xl leading-tight font-semibold tracking-tight text-foreground">
-                {detail.document.title}
+                {loadState.detail.document.title}
               </h1>
-              {detail.document.author ? (
+              {loadState.detail.document.author ? (
                 <p className="mt-1 text-sm text-muted-foreground">
-                  By {detail.document.author}
+                  By {loadState.detail.document.author}
                 </p>
               ) : null}
             </header>
@@ -599,9 +1057,12 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
               preferences={READER_PREFERENCES}
               readingProgress={readingProgress}
               findOpen={findOpen}
+              onFindRequest={handleFindRequest}
               onFindOpenChange={(open) => {
                 setFindOpen(open);
-                if (!open) {
+                if (open) {
+                  setFindFocusSeq((prev) => prev + 1);
+                } else {
                   setFindQuery("");
                   setActiveMatchIndex(0);
                 }
@@ -613,6 +1074,7 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
                 query={findQuery}
                 matchCount={findMatches.length}
                 activeMatchIndex={safeActiveMatchIndex}
+                focusRequestSeq={findFocusSeq}
                 onQueryChange={(next) => {
                   setFindQuery(next);
                   setActiveMatchIndex(0);
@@ -638,10 +1100,10 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
               />
             ) : null}
 
-            {detail.snapshot !== null && projection !== null ? (
+            {loadState.detail.snapshot !== null && projection !== null ? (
               <ReaderSurface
-                key={detail.snapshot.id}
-                snapshotId={detail.snapshot.id}
+                key={loadState.detail.snapshot.id}
+                snapshotId={loadState.detail.snapshot.id}
                 projection={projection}
                 preferences={READER_PREFERENCES}
                 highlightSpans={highlightSpans}
@@ -660,60 +1122,71 @@ function DocumentReaderView({ documentId }: { readonly documentId: string }) {
               />
             )}
 
-            {detail.document.kind === "video" ||
-            detail.document.metadata.provider === "youtube" ? (
+            {loadState.detail.document.kind === "video" ||
+            loadState.detail.document.metadata.provider === "youtube" ? (
               <YouTubeTranscriptCard
-                documentId={detail.document.id}
-                title={detail.document.title}
-                canonicalUrl={detail.document.canonicalUrl}
-                metadata={detail.document.metadata}
-                onTranscriptAttached={loadDocument}
+                documentId={loadState.detail.document.id}
+                title={loadState.detail.document.title}
+                canonicalUrl={loadState.detail.document.canonicalUrl}
+                metadata={loadState.detail.document.metadata}
+                onTranscriptAttached={reloadInBackground}
               />
             ) : null}
           </article>
 
-          <aside className="flex flex-col gap-4">
-            <DocumentProjectsCard
-              documentId={detail.document.id}
-              assignedProjectIds={detail.projectIds}
-              assignedProjectSummaries={detail.projects}
-              onMembershipChanged={loadDocument}
-            />
+          <CollapsiblePanel>
+            <aside
+              aria-label="Document inspector"
+              className="flex flex-col gap-4"
+            >
+              <DocumentProjectsCard
+                documentId={loadState.detail.document.id}
+                assignedProjectIds={loadState.detail.projectIds}
+                assignedProjectSummaries={loadState.detail.projects}
+                onMembershipChanged={reloadInBackground}
+              />
 
-            <DocumentHighlightsSidebar
-              documentId={detail.document.id}
-              highlights={detail.highlights}
-              resolvedByHighlightId={byHighlightId}
-              enrolledHighlightIds={enrolledHighlightIds}
-              busyEnrolmentId={busyEnrolmentId}
-              onToggleEnrolment={(highlightId, nextEnrolled) =>
-                void handleToggleHighlightEnrolment(highlightId, nextEnrolled)
-              }
-              onHighlightEnrolled={(highlightId) =>
-                setEnrolledHighlightIds((prev) => {
-                  const next = new Set(prev);
-                  next.add(highlightId);
-                  return next;
-                })
-              }
-              onLocateHighlight={(highlightId) =>
-                setLocateRequest((prev) => ({
-                  highlightId,
-                  seq: (prev?.seq ?? 0) + 1,
-                }))
-              }
-              onHighlightsChanged={loadDocument}
-            />
+              <DocumentHighlightsSidebar
+                documentId={loadState.detail.document.id}
+                highlights={loadState.detail.highlights}
+                resolvedByHighlightId={byHighlightId}
+                enrolledHighlightIds={enrolledHighlightIds}
+                busyEnrolmentId={busyEnrolmentId}
+                onToggleEnrolment={(highlightId, nextEnrolled) =>
+                  void handleToggleHighlightEnrolment(highlightId, nextEnrolled)
+                }
+                onHighlightEnrolled={(highlightId) =>
+                  setEnrolledHighlightIds((prev) => {
+                    const next = new Set(prev);
+                    next.add(highlightId);
+                    return next;
+                  })
+                }
+                onLocateHighlight={(highlightId) =>
+                  setLocateRequest((prev) => ({
+                    highlightId,
+                    seq: (prev?.seq ?? 0) + 1,
+                  }))
+                }
+                onHighlightsChanged={reloadInBackground}
+              />
 
-            <ReaderMarginIntelligence documentId={detail.document.id} />
-          </aside>
+              <ReaderMarginIntelligence
+                documentId={loadState.detail.document.id}
+              />
+            </aside>
+          </CollapsiblePanel>
         </div>
-      ) : null}
-    </div>
+      )}
+    </Collapsible>
   );
 }
 
 export default function DocumentReaderPage() {
   const params = useParams<{ id: string }>();
-  return <DocumentReaderView key={params.id} documentId={params.id} />;
+  return (
+    <Suspense fallback={<ReaderLoadingSkeleton />}>
+      <DocumentReaderView key={params.id} documentId={params.id} />
+    </Suspense>
+  );
 }

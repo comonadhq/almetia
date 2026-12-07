@@ -1,6 +1,7 @@
 "use client";
 
 import {
+  type HotkeyCatalog,
   Popover,
   PopoverContent,
   PopoverTitle,
@@ -20,7 +21,9 @@ import {
   ToggleGroup,
   Toolbar,
   ToolbarSeparator,
+  useHotkeys,
   usePreference,
+  useShortcutHint,
 } from "@almetia/ui";
 import { Search, Type } from "lucide-react";
 import {
@@ -33,21 +36,43 @@ import {
   type ReaderPreferenceSet,
 } from "./reader-preferences";
 
+const READER_TOOLBAR_HOTKEYS = {
+  findInDocument: {
+    keys: "mod+f",
+    description: "Find in Document",
+    group: "Reader",
+    allowInInput: true,
+  },
+} as const satisfies HotkeyCatalog;
+
 export function ReaderToolbar({
   preferences,
   readingProgress,
   findOpen,
   onFindOpenChange,
+  onFindRequest,
 }: {
   readonly preferences: ReaderPreferenceSet;
   readonly readingProgress: number;
   readonly findOpen: boolean;
   readonly onFindOpenChange: (open: boolean) => void;
+  readonly onFindRequest?: (() => void) | undefined;
 }) {
   const { value: fontFamily } = usePreference(preferences.fontFamily);
   const { value: fontSize } = usePreference(preferences.fontSize);
   const { value: lineHeight } = usePreference(preferences.lineHeight);
   const { value: measure } = usePreference(preferences.measure);
+  const findShortcut = useShortcutHint("mod+f");
+
+  useHotkeys(READER_TOOLBAR_HOTKEYS, {
+    findInDocument: () => {
+      if (onFindRequest !== undefined) {
+        onFindRequest();
+      } else {
+        onFindOpenChange(true);
+      }
+    },
+  });
 
   const percent = Math.round(Math.min(1, Math.max(0, readingProgress)) * 100);
 
@@ -68,11 +93,18 @@ export function ReaderToolbar({
       <Toolbar aria-label="Reader controls" className="bg-transparent p-0">
         <Toggle
           aria-label="Find in Document"
+          aria-keyshortcuts={findShortcut.ariaKeyshortcuts}
           pressed={findOpen}
           onPressedChange={onFindOpenChange}
         >
           <Search className="size-3.5" aria-hidden="true" />
           <span>Find</span>
+          <kbd
+            aria-hidden="true"
+            className="ml-1 rounded-sm border-0 bg-current/10 px-1.5 py-0.5 font-mono text-[10px]"
+          >
+            {findShortcut.text}
+          </kbd>
         </Toggle>
         <ToolbarSeparator />
         <Popover>

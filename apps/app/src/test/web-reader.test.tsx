@@ -82,6 +82,7 @@ afterEach(() => {
   testNavigation.params = {};
   testNavigation.pathname = "/";
   testNavigation.pushed = [];
+  testNavigation.searchParams = new URLSearchParams();
   window.localStorage.clear();
 });
 
@@ -1434,5 +1435,268 @@ describe("Web Reader mounted behavior", () => {
       );
       expect(popover).not.toBeNull();
     });
+  });
+});
+
+describe("Web Reader polish: skeleton, 404 vs retryable error, origin Back link, triage, collapsible inspector, and mod+f [control:b03-reader-polish]", () => {
+  test("renders Document-scoped Skeleton while loading, distinct 404 without Retry, and retryable error with recovery", async () => {
+    const user = userEvent.setup();
+    let resolvePendingDoc: ((res: Response) => void) | null = null;
+    let mode: "pending" | "not_found" | "server_error" | "ready" = "pending";
+
+    testNavigation.params = { id: DOC_A_ID };
+    testNavigation.searchParams = new URLSearchParams("from=/library");
+
+    installFetchMock((url) => {
+      if (url.includes("/trpc/documents.get")) {
+        if (mode === "pending") {
+          return new Promise<Response>((resolve) => {
+            resolvePendingDoc = resolve;
+          });
+        }
+        if (mode === "not_found") {
+          return new Response(
+            JSON.stringify({
+              error: {
+                json: {
+                  message: "Document not found",
+                  code: -32004,
+                  data: { code: "NOT_FOUND", httpStatus: 404 },
+                },
+              },
+            }),
+            { status: 404, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (mode === "server_error") {
+          return new Response(
+            JSON.stringify({
+              error: {
+                json: {
+                  message: "Database temporarily unavailable",
+                  code: -32603,
+                  data: { code: "INTERNAL_SERVER_ERROR", httpStatus: 500 },
+                },
+              },
+            }),
+            { status: 500, headers: { "content-type": "application/json" } },
+          );
+        }
+        return trpcOk({
+          document: {
+            id: DOC_B_ID,
+            spaceId: "99999999-9999-4999-8999-999999999999",
+            kind: "web",
+            title: "Recovered Essay",
+            author: null,
+            canonicalUrl: null,
+            readingStatus: "inbox",
+            brainStatus: "none",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            createdAt: "2026-11-30T10:00:00.000Z",
+            updatedAt: "2026-11-30T10:00:00.000Z",
+          },
+          snapshot: {
+            id: SNAP_B,
+            markdownContent: MARKDOWN_B,
+            extractedWith: "defuddle",
+            capturedAt: "2026-11-30T10:00:00.000Z",
+          },
+          highlights: [],
+          projectIds: [],
+          projects: [],
+        });
+      }
+      if (url.includes("/trpc/projects.list")) return trpcOk({ projects: [] });
+      if (url.includes("/trpc/brain.relatedHighlights")) {
+        return trpcOk({ documentId: DOC_B_ID, related: [] });
+      }
+      return trpcOk({});
+    });
+
+    const view = render(<DocumentReaderPage />);
+    expect(document.querySelector('[data-slot="skeleton"]')).not.toBeNull();
+    const libraryBackLink = screen.getByRole("link", {
+      name: "Back to Library",
+    });
+    expect(libraryBackLink.getAttribute("href")).toBe("/library");
+
+    await waitFor(() => {
+      expect(resolvePendingDoc).not.toBeNull();
+    });
+
+    await act(async () => {
+      resolvePendingDoc?.(
+        new Response(
+          JSON.stringify({
+            error: {
+              json: {
+                message: "Document not found",
+                code: -32004,
+                data: { code: "NOT_FOUND", httpStatus: 404 },
+              },
+            },
+          }),
+          { status: 404, headers: { "content-type": "application/json" } },
+        ),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+
+    await screen.findByText("Document not found");
+    expect(screen.queryByRole("button", { name: /Retry/i })).toBeNull();
+
+    mode = "server_error";
+    testNavigation.params = { id: DOC_B_ID };
+    testNavigation.searchParams = new URLSearchParams(
+      "from=https://evil.com/x",
+    );
+    await act(async () => {
+      view.rerender(<DocumentReaderPage />);
+    });
+
+    await screen.findByText("Could not load Document");
+    const fallbackBackLink = screen.getByRole("link", {
+      name: "Back to Inbox",
+    });
+    expect(fallbackBackLink.getAttribute("href")).toBe("/inbox");
+
+    mode = "ready";
+    await user.click(screen.getByRole("button", { name: /Retry Document/i }));
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { level: 1 }).textContent).toBe(
+        "Recovered Essay",
+      );
+    });
+  });
+
+  test("supports Triage State actions, collapsible inspector toggle, and mod+f Find bar autofocus", async () => {
+    const user = userEvent.setup();
+    let readingStatus: "inbox" | "later" | "archived" = "inbox";
+    const triagePayloads: {
+      readonly documentId: string;
+      readonly readingStatus?: string;
+      readonly brainStatus?: string;
+    }[] = [];
+
+    testNavigation.params = { id: DOC_A_ID };
+    testNavigation.searchParams = new URLSearchParams(
+      "from=/projects/55555555-5555-4555-8555-555555555501",
+    );
+
+    installFetchMock((url, init) => {
+      if (url.includes("/trpc/documents.get")) {
+        return trpcOk({
+          document: {
+            id: DOC_A_ID,
+            spaceId: "99999999-9999-4999-8999-999999999999",
+            kind: "web",
+            title: "Polished Reader Article",
+            author: "Ada Lovelace",
+            canonicalUrl: "https://example.com/polished",
+            readingStatus,
+            brainStatus: "none",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            createdAt: "2026-11-30T10:00:00.000Z",
+            updatedAt: "2026-11-30T10:00:00.000Z",
+          },
+          snapshot: {
+            id: SNAP_A_V2,
+            markdownContent: MARKDOWN_A,
+            extractedWith: "defuddle",
+            capturedAt: "2026-11-30T10:00:00.000Z",
+          },
+          highlights: [],
+          projectIds: [],
+          projects: [],
+        });
+      }
+      if (url.includes("/trpc/documents.triage")) {
+        const parsed = readTrpcInput(url, init) as {
+          documentId: string;
+          readingStatus?: "inbox" | "later" | "archived";
+          brainStatus?: "none" | "evergreen";
+        };
+        triagePayloads.push(parsed);
+        if (parsed.readingStatus !== undefined) {
+          readingStatus = parsed.readingStatus;
+        }
+        return trpcOk({
+          document: {
+            id: DOC_A_ID,
+            readingStatus,
+            brainStatus: parsed.brainStatus ?? "none",
+          },
+          recallCardsEnrolled: 0,
+        });
+      }
+      if (url.includes("/trpc/projects.list")) return trpcOk({ projects: [] });
+      if (url.includes("/trpc/brain.relatedHighlights")) {
+        return trpcOk({ documentId: DOC_A_ID, related: [] });
+      }
+      return trpcOk({});
+    });
+
+    render(<DocumentReaderPage />);
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { level: 1 }).textContent).toBe(
+        "Polished Reader Article",
+      );
+    });
+
+    const projectBackLink = screen.getByRole("link", {
+      name: "Back to Project",
+    });
+    expect(projectBackLink.getAttribute("href")).toBe(
+      "/projects/55555555-5555-4555-8555-555555555501",
+    );
+
+    await user.click(screen.getByRole("button", { name: "Later" }));
+    await waitFor(() => {
+      expect(triagePayloads).toEqual([
+        { documentId: DOC_A_ID, readingStatus: "later" },
+      ]);
+    });
+
+    await user.click(screen.getByRole("button", { name: "Archive" }));
+    await waitFor(() => {
+      expect(triagePayloads).toHaveLength(2);
+      expect(triagePayloads[1]).toEqual({
+        documentId: DOC_A_ID,
+        readingStatus: "archived",
+      });
+    });
+
+    const hideInspectorBtn = screen.getByRole("button", {
+      name: /Hide inspector/i,
+    });
+    expect(hideInspectorBtn.getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getByText("Projects")).toBeTruthy();
+
+    await user.click(hideInspectorBtn);
+    const showInspectorBtn = await screen.findByRole("button", {
+      name: /Show inspector/i,
+    });
+    expect(showInspectorBtn.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByText("Projects")).toBeNull();
+
+    await user.click(showInspectorBtn);
+    await screen.findByText("Projects");
+
+    const findToggle = screen.getByRole("button", { name: "Find in Document" });
+    expect(findToggle.getAttribute("aria-keyshortcuts")).toBeTruthy();
+
+    fireEvent.keyDown(document.body, { key: "f", code: "KeyF", ctrlKey: true });
+    const findInput = await screen.findByRole("textbox", {
+      name: "Search passage text",
+    });
+    expect(document.activeElement).toBe(findInput);
+
+    findToggle.focus();
+    expect(document.activeElement).toBe(findToggle);
+    fireEvent.keyDown(findToggle, { key: "f", code: "KeyF", ctrlKey: true });
+    expect(document.activeElement).toBe(findInput);
   });
 });
