@@ -144,6 +144,10 @@
       "obligation": "B07-SOURCES-1"
     },
     {
+      "path": "apps/api/src/webhooks/resend-inbound.test.ts",
+      "obligation": "B07-SOURCES-1"
+    },
+    {
       "path": "apps/api/src/app.ts",
       "obligation": "B07-SOURCES-1"
     },
