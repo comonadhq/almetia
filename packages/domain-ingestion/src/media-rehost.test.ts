@@ -2396,7 +2396,7 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
       .update(documentSnapshots)
       .set({
         markdownContent: markdownWithCodeSpan,
-        sanitizedHtml: `<p>See <img data-almetia-media="${oldId}" /> and <code>${oldRef}</code></p>`,
+        sanitizedHtml: `<p>See <img data-almetia-media="${oldId}" /> and <code>${oldRef} data-almetia-media=&quot;${oldId}&quot; src=&quot;${oldRef}&quot;</code> and <pre>data-almetia-media="${oldId}" src="${oldRef}"</pre></p>`,
       })
       .where(eq(documentSnapshots.id, snapId));
     await spaceDb.db
@@ -2442,8 +2442,12 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
     expect(
       projectMarkdownToReaderText(repaired?.markdownContent ?? "").plainText,
     ).toBe(beforeReaderText);
-    expect(repaired?.sanitizedHtml).toBe(
-      `<p>See <img data-almetia-media="${newId}" /> and <code>${oldRef}</code></p>`,
+    expect(repaired?.sanitizedHtml).toContain(`data-almetia-media="${newId}"`);
+    expect(repaired?.sanitizedHtml).toContain(
+      `data-almetia-media="${oldId}" src="${oldRef}"`,
+    );
+    expect(repaired?.sanitizedHtml).toContain(
+      `<code>${oldRef} data-almetia-media`,
     );
   });
 

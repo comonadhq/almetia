@@ -33,6 +33,7 @@ import {
   or,
   sql,
 } from "drizzle-orm";
+import { parseHTML } from "linkedom";
 import {
   canonicalizeUrl,
   EMBEDDED_MEDIA_PLACEHOLDER_SCHEMES,
@@ -568,12 +569,63 @@ async function findExistingImportHighlight(
   return byLiveHash[0];
 }
 
+const MEDIA_UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MEDIA_REF_URI_RE =
   /^almetia-media:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
-const DATA_ALMETIA_MEDIA_ATTR_RE =
-  /data-almetia-media="([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"/gi;
-const SRC_ALMETIA_MEDIA_ATTR_RE =
-  /src="almetia-media:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"/gi;
+
+function extractHtmlMediaAttrIds(sanitizedHtml: string): readonly string[] {
+  const { document } = parseHTML(
+    `<!doctype html><html><body>${sanitizedHtml}</body></html>`,
+  );
+  const ids: string[] = [];
+  for (const img of document.querySelectorAll("img")) {
+    const dataId = img.getAttribute("data-almetia-media")?.trim();
+    if (dataId !== undefined && MEDIA_UUID_RE.test(dataId)) {
+      ids.push(dataId.toLowerCase());
+    }
+    const src = img.getAttribute("src")?.trim();
+    if (src !== undefined) {
+      const match = MEDIA_REF_URI_RE.exec(src);
+      const id = match?.[1]?.toLowerCase();
+      if (id !== undefined) ids.push(id);
+    }
+  }
+  return ids;
+}
+
+function repairHtmlImgMediaAttributes(
+  sanitizedHtml: string,
+  replacementByOldId: ReadonlyMap<string, string>,
+): string {
+  const { document } = parseHTML(
+    `<!doctype html><html><body>${sanitizedHtml}</body></html>`,
+  );
+  let changed = false;
+  for (const img of document.querySelectorAll("img")) {
+    const dataId = img.getAttribute("data-almetia-media")?.trim();
+    if (dataId !== undefined && MEDIA_UUID_RE.test(dataId)) {
+      const replacement = replacementByOldId.get(dataId.toLowerCase());
+      if (replacement !== undefined) {
+        img.setAttribute("data-almetia-media", replacement);
+        changed = true;
+      }
+    }
+    const src = img.getAttribute("src")?.trim();
+    if (src !== undefined) {
+      const match = MEDIA_REF_URI_RE.exec(src);
+      const oldId = match?.[1]?.toLowerCase();
+      if (oldId !== undefined) {
+        const replacement = replacementByOldId.get(oldId);
+        if (replacement !== undefined) {
+          img.setAttribute("src", formatMediaRef(replacement));
+          changed = true;
+        }
+      }
+    }
+  }
+  return changed ? document.body.innerHTML : sanitizedHtml;
+}
 
 function extractMediaRefIds(
   markdown: string,
@@ -588,13 +640,8 @@ function extractMediaRefIds(
     if (id !== undefined) ids.push(id);
   }
   if (sanitizedHtml !== undefined && sanitizedHtml !== null) {
-    for (const match of sanitizedHtml.matchAll(DATA_ALMETIA_MEDIA_ATTR_RE)) {
-      const id = match[1]?.toLowerCase();
-      if (id !== undefined) ids.push(id);
-    }
-    for (const match of sanitizedHtml.matchAll(SRC_ALMETIA_MEDIA_ATTR_RE)) {
-      const id = match[1]?.toLowerCase();
-      if (id !== undefined) ids.push(id);
+    for (const id of extractHtmlMediaAttrIds(sanitizedHtml)) {
+      ids.push(id);
     }
   }
   return ids;
@@ -951,29 +998,10 @@ export async function persistImportBatch(
                             .sanitizedHtml
                         ? sanitizePlainTextSnapshot(repairedMarkdown)
                             .sanitizedHtml
-                        : effectiveSanitizedHtml
-                            .replace(
-                              DATA_ALMETIA_MEDIA_ATTR_RE,
-                              (fullMatch, rawId: string) => {
-                                const replacement = replacementByOldId.get(
-                                  rawId.toLowerCase(),
-                                );
-                                return replacement !== undefined
-                                  ? `data-almetia-media="${replacement}"`
-                                  : fullMatch;
-                              },
-                            )
-                            .replace(
-                              SRC_ALMETIA_MEDIA_ATTR_RE,
-                              (fullMatch, rawId: string) => {
-                                const replacement = replacementByOldId.get(
-                                  rawId.toLowerCase(),
-                                );
-                                return replacement !== undefined
-                                  ? `src="${formatMediaRef(replacement)}"`
-                                  : fullMatch;
-                              },
-                            );
+                        : repairHtmlImgMediaAttributes(
+                            effectiveSanitizedHtml,
+                            replacementByOldId,
+                          );
                   if (
                     repairedMarkdown !== effectiveMarkdown ||
                     repairedSanitizedHtml !== effectiveSanitizedHtml
