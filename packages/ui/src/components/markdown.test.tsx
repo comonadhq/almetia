@@ -10,6 +10,7 @@ import {
   screen,
   userEvent,
   waitFor,
+  within,
 } from "../test/setup";
 import {
   detectLossyMarkdown,
@@ -313,7 +314,7 @@ describe("MarkdownEditor Tiptap v3 WYSIWYG, B15 corpus, and TriggerMenu [criteri
     const crlfMarkdown = `Line one.\r\n\r\n[Source](almetia://highlight/${HIGHLIGHT_ID}?rel=supports)\r\n`;
     const changes: string[] = [];
 
-    const { rerender } = render(
+    const { container, rerender } = render(
       <MarkdownEditor
         aria-label="CRLF note"
         documentKey="crlf-doc"
@@ -322,7 +323,7 @@ describe("MarkdownEditor Tiptap v3 WYSIWYG, B15 corpus, and TriggerMenu [criteri
       />,
     );
 
-    const notice = screen.getByRole("status");
+    const notice = within(container).getByRole("status");
     expect(notice.textContent).toContain("raw Markdown");
     expect(notice.textContent).toContain("CRLF");
     const textarea = screen.getByRole("textbox", { name: "CRLF note" });
@@ -351,7 +352,9 @@ describe("MarkdownEditor Tiptap v3 WYSIWYG, B15 corpus, and TriggerMenu [criteri
         onChange={(next) => imageChanges.push(next)}
       />,
     );
-    expect(screen.getByRole("status").textContent).toContain("image syntax");
+    expect(within(container).getByRole("status").textContent).toContain(
+      "image syntax",
+    );
     const imageBox = screen.getByRole("textbox", { name: "CRLF note" });
     if (!(imageBox instanceof HTMLTextAreaElement)) {
       throw new Error("Expected image fallback textarea element");
