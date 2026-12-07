@@ -23,7 +23,8 @@ import {
   DialogTitle,
   Field,
   FieldLabel,
-  Input,
+  MarkdownContent,
+  MarkdownEditor,
   Switch,
   SwitchThumb,
   Textarea,
@@ -223,14 +224,21 @@ export function DocumentHighlightsSidebar({
                 placeholder="Paste or type a passage worth keeping..."
               />
             </Field>
-            <Field>
-              <FieldLabel>Reflection note</FieldLabel>
-              <Input
+            <div className="flex flex-col gap-1.5">
+              <span className="text-sm font-medium text-foreground">
+                Reflection note
+              </span>
+              <MarkdownEditor
+                documentKey="doc-hl-capture"
                 value={highlightNote}
-                onValueChange={setHighlightNote}
+                onChange={setHighlightNote}
+                aria-label="Reflection note"
+                toolbar="compact"
+                disabled={submitting}
+                minHeightClassName="min-h-20"
                 placeholder="Optional reflection note"
               />
-            </Field>
+            </div>
             <Button type="submit" size="sm" disabled={submitting}>
               {submitting ? "Saving..." : "Save Highlight"}
             </Button>
@@ -268,7 +276,11 @@ export function DocumentHighlightsSidebar({
                   {hl.text}
                 </blockquote>
                 {hl.note ? (
-                  <p className="text-xs text-muted-foreground">{hl.note}</p>
+                  <MarkdownContent
+                    content={hl.note}
+                    variant="compact"
+                    className="text-xs text-muted-foreground"
+                  />
                 ) : null}
                 {onToggleEnrolment !== undefined ? (
                   <Field className="flex-row items-center justify-between gap-2 border-t border-gray-alpha-100 pt-2">
@@ -396,15 +408,21 @@ export function DocumentHighlightsSidebar({
                 onValueChange={setEditText}
               />
             </Field>
-            <Field>
-              <FieldLabel>Reflection note</FieldLabel>
-              <Input
-                disabled={editSaving}
+            <div className="flex flex-col gap-1.5">
+              <span className="text-sm font-medium text-foreground">
+                Reflection note
+              </span>
+              <MarkdownEditor
+                documentKey={`doc-hl-edit:${editingHighlight?.id ?? "none"}`}
                 value={editNote}
-                onValueChange={setEditNote}
+                onChange={setEditNote}
+                aria-label="Reflection note"
+                toolbar="compact"
+                disabled={editSaving}
+                minHeightClassName="min-h-20"
                 placeholder="Optional reflection note"
               />
-            </Field>
+            </div>
             <div className="mt-2 flex justify-end gap-2">
               <DialogClose disabled={editSaving}>Cancel</DialogClose>
               <Button type="submit" disabled={editSaving}>

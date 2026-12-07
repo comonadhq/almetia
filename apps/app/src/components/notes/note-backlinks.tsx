@@ -10,6 +10,7 @@ import {
   HoverCardArrow,
   HoverCardContent,
   HoverCardTrigger,
+  MarkdownContent,
 } from "@almetia/ui";
 import { ArrowUpLeft } from "lucide-react";
 import type { NoteBacklinkDto } from "@/lib/api";
@@ -110,9 +111,11 @@ export function NoteBacklinks({
                           /{item.fromNoteSlug}
                         </p>
                         {item.excerpt.length > 0 ? (
-                          <p className="text-xs leading-relaxed text-muted-foreground">
-                            {item.excerpt}
-                          </p>
+                          <MarkdownContent
+                            content={item.excerpt}
+                            variant="compact"
+                            className="text-xs leading-relaxed text-muted-foreground"
+                          />
                         ) : null}
                       </div>
                     </HoverCardContent>
@@ -122,9 +125,11 @@ export function NoteBacklinks({
                   </Badge>
                 </div>
                 {item.excerpt.length > 0 ? (
-                  <p className="mt-1.5 line-clamp-3 text-xs leading-relaxed text-muted-foreground">
-                    {item.excerpt}
-                  </p>
+                  <MarkdownContent
+                    content={item.excerpt}
+                    variant="compact"
+                    className="mt-1.5 line-clamp-3 text-xs leading-relaxed text-muted-foreground"
+                  />
                 ) : null}
               </li>
             ))}

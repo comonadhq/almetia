@@ -9,6 +9,7 @@ import {
   Field,
   FieldLabel,
   Input,
+  MarkdownContent,
   toast,
 } from "@almetia/ui";
 import {
@@ -207,11 +208,17 @@ function NotesCardGrid({
                 <p className="font-mono text-xs text-muted-foreground">
                   /{note.slug}
                 </p>
-                <p className="mt-1 line-clamp-3 text-sm text-muted-foreground">
-                  {note.bodyMarkdown.length > 0
-                    ? note.bodyMarkdown
-                    : "Empty Note"}
-                </p>
+                {note.bodyMarkdown.trim().length > 0 ? (
+                  <MarkdownContent
+                    content={note.bodyMarkdown}
+                    variant="compact"
+                    className="mt-1 line-clamp-3 text-sm text-muted-foreground"
+                  />
+                ) : (
+                  <p className="mt-1 text-sm text-muted-foreground">
+                    Empty Note
+                  </p>
+                )}
               </div>
               <div className="flex flex-wrap items-center gap-2 border-t border-gray-alpha-100 pt-2 text-xs text-muted-foreground">
                 <Badge variant="default">

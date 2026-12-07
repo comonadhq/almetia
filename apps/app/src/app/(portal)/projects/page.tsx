@@ -19,11 +19,12 @@ import {
   Field,
   FieldLabel,
   Input,
+  MarkdownContent,
+  MarkdownEditor,
   Tabs,
   TabsList,
   TabsPanel,
   TabsTab,
-  Textarea,
   toast,
 } from "@almetia/ui";
 import {
@@ -95,9 +96,11 @@ function ProjectSummaryCard({
       </CardHeader>
       <CardContent className="flex flex-col gap-4">
         {project.descriptionMarkdown.trim().length > 0 ? (
-          <p className="line-clamp-2 text-sm text-muted-foreground">
-            {project.descriptionMarkdown}
-          </p>
+          <MarkdownContent
+            content={project.descriptionMarkdown}
+            variant="compact"
+            className="line-clamp-2 text-sm text-muted-foreground"
+          />
         ) : null}
 
         <div className="flex flex-wrap gap-1.5">
@@ -243,15 +246,21 @@ function CreateProjectDialog({
             />
           </Field>
 
-          <Field>
-            <FieldLabel>Description</FieldLabel>
-            <Textarea
-              disabled={creating}
+          <div className="flex flex-col gap-1.5">
+            <span className="text-sm font-medium text-foreground">
+              Description
+            </span>
+            <MarkdownEditor
+              documentKey="create-project"
               value={descriptionInput}
-              onValueChange={setDescriptionInput}
+              onChange={setDescriptionInput}
+              aria-label="Description"
+              toolbar="compact"
+              disabled={creating}
+              minHeightClassName="min-h-24"
               placeholder="Optional research questions or framing notes..."
             />
-          </Field>
+          </div>
 
           <div className="flex justify-end gap-2">
             <DialogClose disabled={creating}>Cancel</DialogClose>

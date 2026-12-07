@@ -11,6 +11,16 @@ export const ReaderBlockKindSchema = z.enum([
 ]);
 export type ReaderBlockKind = z.infer<typeof ReaderBlockKindSchema>;
 
+export interface ReaderInlineStyleSpan {
+  readonly startOffset: number;
+  readonly endOffset: number;
+  readonly bold?: boolean | undefined;
+  readonly italic?: boolean | undefined;
+  readonly strike?: boolean | undefined;
+  readonly code?: boolean | undefined;
+  readonly href?: string | undefined;
+}
+
 export interface ReaderBlock {
   readonly id: string;
   readonly kind: ReaderBlockKind;
@@ -20,6 +30,7 @@ export interface ReaderBlock {
   readonly text: string;
   readonly startOffset: number;
   readonly endOffset: number;
+  readonly inlineSpans?: readonly ReaderInlineStyleSpan[] | undefined;
 }
 
 export interface ReaderProjection {
@@ -69,48 +80,386 @@ interface RawBlock {
   readonly ordered?: boolean;
   readonly orderIndex?: number;
   readonly text: string;
+  readonly inlineSpans?: readonly ReaderInlineStyleSpan[] | undefined;
 }
 
-function stripInlineMarkdown(raw: string): string {
-  const literals: string[] = [];
+interface InlineCharMeta {
+  readonly bold: boolean;
+  readonly italic: boolean;
+  readonly strike: boolean;
+  readonly code: boolean;
+  readonly href: string | null;
+}
+
+const EMPTY_INLINE_META: InlineCharMeta = {
+  bold: false,
+  italic: false,
+  strike: false,
+  code: false,
+  href: null,
+};
+
+const READER_ALMETIA_URI_RE =
+  /^almetia:\/\/(document|highlight|note)\/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12})(?:\?rel=(backlink|supports|contradicts))?$/;
+
+function hasControlCharacters(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function sanitizeReaderLinkHref(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (
+    trimmed.length === 0 ||
+    hasControlCharacters(trimmed) ||
+    trimmed.startsWith("//") ||
+    trimmed.startsWith("/\\") ||
+    trimmed.startsWith("\\\\")
+  ) {
+    return null;
+  }
+  if (READER_ALMETIA_URI_RE.test(trimmed)) {
+    return trimmed;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return parsed.hostname.length > 0 ? trimmed : null;
+    }
+    if (parsed.protocol === "mailto:") {
+      return trimmed.slice("mailto:".length).trim().length > 0 ? trimmed : null;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function fillMeta(length: number, entry: InlineCharMeta): InlineCharMeta[] {
+  return Array.from({ length }, () => entry);
+}
+
+function mergeMeta(
+  base: InlineCharMeta,
+  patch: Partial<InlineCharMeta>,
+): InlineCharMeta {
+  return {
+    bold: base.bold || (patch.bold ?? false),
+    italic: base.italic || (patch.italic ?? false),
+    strike: base.strike || (patch.strike ?? false),
+    code: base.code || (patch.code ?? false),
+    href: base.href ?? patch.href ?? null,
+  };
+}
+
+function overlayMeta(
+  slice: readonly InlineCharMeta[],
+  patch: Partial<InlineCharMeta>,
+): InlineCharMeta[] {
+  return slice.map((item) => mergeMeta(item, patch));
+}
+
+function hasAnyInlineStyle(entry: InlineCharMeta): boolean {
+  return (
+    entry.bold ||
+    entry.italic ||
+    entry.strike ||
+    entry.code ||
+    entry.href !== null
+  );
+}
+
+function inlineMetaEqual(a: InlineCharMeta, b: InlineCharMeta): boolean {
+  return (
+    a.bold === b.bold &&
+    a.italic === b.italic &&
+    a.strike === b.strike &&
+    a.code === b.code &&
+    a.href === b.href
+  );
+}
+
+function applyRegexWithMeta(
+  state: { readonly text: string; readonly meta: readonly InlineCharMeta[] },
+  regex: RegExp,
+  replacer: (
+    match: RegExpExecArray,
+    matchMeta: readonly InlineCharMeta[],
+  ) => { readonly text: string; readonly meta: readonly InlineCharMeta[] },
+): { readonly text: string; readonly meta: readonly InlineCharMeta[] } {
+  const flags = regex.flags.includes("g") ? regex.flags : `${regex.flags}g`;
+  const re = new RegExp(regex.source, flags);
+  let outText = "";
+  const outMeta: InlineCharMeta[] = [];
+  let cursor = 0;
+
+  let match = re.exec(state.text);
+  while (match !== null) {
+    const start = match.index;
+    const end = start + match[0].length;
+    if (start > cursor) {
+      outText += state.text.slice(cursor, start);
+      for (let i = cursor; i < start; i += 1) {
+        outMeta.push(state.meta[i] ?? EMPTY_INLINE_META);
+      }
+    }
+    const replaced = replacer(match, state.meta.slice(start, end));
+    outText += replaced.text;
+    for (const entry of replaced.meta) {
+      outMeta.push(entry);
+    }
+    cursor = end;
+    if (match[0].length === 0) {
+      re.lastIndex += 1;
+    }
+    match = re.exec(state.text);
+  }
+
+  if (cursor < state.text.length) {
+    outText += state.text.slice(cursor);
+    for (let i = cursor; i < state.text.length; i += 1) {
+      outMeta.push(state.meta[i] ?? EMPTY_INLINE_META);
+    }
+  }
+
+  return { text: outText, meta: outMeta };
+}
+
+function buildLocalInlineSpans(
+  meta: readonly InlineCharMeta[],
+): readonly ReaderInlineStyleSpan[] {
+  const spans: ReaderInlineStyleSpan[] = [];
+  let i = 0;
+  while (i < meta.length) {
+    const entry = meta[i] ?? EMPTY_INLINE_META;
+    if (!hasAnyInlineStyle(entry)) {
+      i += 1;
+      continue;
+    }
+    let j = i + 1;
+    while (
+      j < meta.length &&
+      inlineMetaEqual(entry, meta[j] ?? EMPTY_INLINE_META)
+    ) {
+      j += 1;
+    }
+    spans.push({
+      startOffset: i,
+      endOffset: j,
+      ...(entry.bold ? { bold: true } : {}),
+      ...(entry.italic ? { italic: true } : {}),
+      ...(entry.strike ? { strike: true } : {}),
+      ...(entry.code ? { code: true } : {}),
+      ...(entry.href !== null ? { href: entry.href } : {}),
+    });
+    i = j;
+  }
+  return spans;
+}
+
+function projectInlineMarkdown(raw: string): {
+  readonly text: string;
+  readonly inlineSpans: readonly ReaderInlineStyleSpan[];
+} {
+  const literals: {
+    readonly text: string;
+    readonly meta: readonly InlineCharMeta[];
+  }[] = [];
   let marker = "\uE000ALMETIALIT";
   while (raw.includes(marker)) {
     marker += "_";
   }
-  const protect = (value: string): string => {
+  const protect = (
+    value: string,
+    literalMeta: readonly InlineCharMeta[],
+  ): { readonly text: string; readonly meta: readonly InlineCharMeta[] } => {
     const idx = literals.length;
-    literals.push(value);
-    return `${marker}${idx}\uE001`;
+    literals.push({ text: value, meta: literalMeta });
+    const token = `${marker}${idx}\uE001`;
+    return { text: token, meta: fillMeta(token.length, EMPTY_INLINE_META) };
   };
 
-  let text = raw.replace(
-    /(?<!\\)(`+)([^\n]+?)\1/g,
-    (_match, _ticks: string, body: string) => protect(body),
-  );
-  text = text.replace(
-    /\\([\\`*_{}[\]()#+\-.!>~|])/g,
-    (_match, escaped: string) => protect(escaped),
-  );
-  text = text.replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1");
-  text = text.replace(/\[([^\]]+)\]\([^)]*\)/g, "$1");
-  text = text.replace(/\*\*(?!\s)([^\n]*?\S)\*\*/g, "$1");
-  text = text.replace(/(^|[^\w])__(?!\s)([^\n]*?\S)__(?=[^\w]|$)/g, "$1$2");
-  text = text.replace(/~~(?!\s)([^\n]*?\S)~~/g, "$1");
-  text = text.replace(
-    /(^|[^\w])\*(?!\s)([^*\n]*?[^*\s\n])\*(?=[^\w]|$)/g,
-    "$1$2",
-  );
-  text = text.replace(
-    /(^|[^\w])_(?!\s)([^_\n]*?[^_\s\n])_(?=[^\w]|$)/g,
-    "$1$2",
-  );
-  text = text.replace(/[ \t]+/g, " ");
+  let state: {
+    readonly text: string;
+    readonly meta: readonly InlineCharMeta[];
+  } = {
+    text: raw,
+    meta: fillMeta(raw.length, EMPTY_INLINE_META),
+  };
 
-  for (let i = 0; i < literals.length; i += 1) {
-    const literal = literals[i] ?? "";
-    text = text.replaceAll(`${marker}${i}\uE001`, () => literal);
+  state = applyRegexWithMeta(state, /(?<!\\)(`+)([^\n]+?)\1/g, (match) => {
+    const body = match[2] ?? "";
+    return protect(
+      body,
+      fillMeta(body.length, { ...EMPTY_INLINE_META, code: true }),
+    );
+  });
+  state = applyRegexWithMeta(state, /\\([\\`*_{}[\]()#+\-.!>~|])/g, (match) => {
+    const escaped = match[1] ?? "";
+    return protect(escaped, fillMeta(escaped.length, EMPTY_INLINE_META));
+  });
+  state = applyRegexWithMeta(
+    state,
+    /!\[([^\]]*)\]\([^)]*\)/g,
+    (match, matchMeta) => {
+      const alt = match[1] ?? "";
+      return {
+        text: alt,
+        meta: matchMeta.slice(2, 2 + alt.length),
+      };
+    },
+  );
+  state = applyRegexWithMeta(
+    state,
+    /\[([^\]]+)\]\(([^)]*)\)/g,
+    (match, matchMeta) => {
+      const label = match[1] ?? "";
+      const safeHref = sanitizeReaderLinkHref(match[2] ?? "");
+      const slice = matchMeta.slice(1, 1 + label.length);
+      return {
+        text: label,
+        meta:
+          safeHref !== null ? overlayMeta(slice, { href: safeHref }) : slice,
+      };
+    },
+  );
+  state = applyRegexWithMeta(
+    state,
+    /\*\*(?!\s)([^\n]*?\S)\*\*/g,
+    (match, matchMeta) => {
+      const inner = match[1] ?? "";
+      return {
+        text: inner,
+        meta: overlayMeta(matchMeta.slice(2, 2 + inner.length), { bold: true }),
+      };
+    },
+  );
+  state = applyRegexWithMeta(
+    state,
+    /(^|[^\w])__(?!\s)([^\n]*?\S)__(?=[^\w]|$)/g,
+    (match, matchMeta) => {
+      const lead = match[1] ?? "";
+      const inner = match[2] ?? "";
+      const innerStart = lead.length + 2;
+      return {
+        text: `${lead}${inner}`,
+        meta: [
+          ...matchMeta.slice(0, lead.length),
+          ...overlayMeta(
+            matchMeta.slice(innerStart, innerStart + inner.length),
+            {
+              bold: true,
+            },
+          ),
+        ],
+      };
+    },
+  );
+  state = applyRegexWithMeta(
+    state,
+    /~~(?!\s)([^\n]*?\S)~~/g,
+    (match, matchMeta) => {
+      const inner = match[1] ?? "";
+      return {
+        text: inner,
+        meta: overlayMeta(matchMeta.slice(2, 2 + inner.length), {
+          strike: true,
+        }),
+      };
+    },
+  );
+  state = applyRegexWithMeta(
+    state,
+    /(^|[^\w])\*(?!\s)([^*\n]*?[^*\s\n])\*(?=[^\w]|$)/g,
+    (match, matchMeta) => {
+      const lead = match[1] ?? "";
+      const inner = match[2] ?? "";
+      const innerStart = lead.length + 1;
+      return {
+        text: `${lead}${inner}`,
+        meta: [
+          ...matchMeta.slice(0, lead.length),
+          ...overlayMeta(
+            matchMeta.slice(innerStart, innerStart + inner.length),
+            {
+              italic: true,
+            },
+          ),
+        ],
+      };
+    },
+  );
+  state = applyRegexWithMeta(
+    state,
+    /(^|[^\w])_(?!\s)([^_\n]*?[^_\s\n])_(?=[^\w]|$)/g,
+    (match, matchMeta) => {
+      const lead = match[1] ?? "";
+      const inner = match[2] ?? "";
+      const innerStart = lead.length + 1;
+      return {
+        text: `${lead}${inner}`,
+        meta: [
+          ...matchMeta.slice(0, lead.length),
+          ...overlayMeta(
+            matchMeta.slice(innerStart, innerStart + inner.length),
+            {
+              italic: true,
+            },
+          ),
+        ],
+      };
+    },
+  );
+  state = applyRegexWithMeta(state, /[ \t]+/g, (_match, matchMeta) => ({
+    text: " ",
+    meta: [matchMeta[0] ?? EMPTY_INLINE_META],
+  }));
+
+  for (let idx = 0; idx < literals.length; idx += 1) {
+    const literal = literals[idx];
+    if (literal === undefined) continue;
+    const token = `${marker}${idx}\uE001`;
+    let outText = "";
+    const outMeta: InlineCharMeta[] = [];
+    let searchFrom = 0;
+    let found = state.text.indexOf(token, searchFrom);
+    while (found !== -1) {
+      if (found > searchFrom) {
+        outText += state.text.slice(searchFrom, found);
+        for (let i = searchFrom; i < found; i += 1) {
+          outMeta.push(state.meta[i] ?? EMPTY_INLINE_META);
+        }
+      }
+      const outer = state.meta[found] ?? EMPTY_INLINE_META;
+      outText += literal.text;
+      for (const item of literal.meta) {
+        outMeta.push(mergeMeta(item, outer));
+      }
+      searchFrom = found + token.length;
+      found = state.text.indexOf(token, searchFrom);
+    }
+    if (searchFrom < state.text.length) {
+      outText += state.text.slice(searchFrom);
+      for (let i = searchFrom; i < state.text.length; i += 1) {
+        outMeta.push(state.meta[i] ?? EMPTY_INLINE_META);
+      }
+    }
+    state = { text: outText, meta: outMeta };
   }
-  return text.trim();
+
+  const trimmedStart = state.text.length - state.text.trimStart().length;
+  const trimmedEnd = Math.max(trimmedStart, state.text.trimEnd().length);
+  const finalText = state.text.slice(trimmedStart, trimmedEnd);
+  const finalMeta = state.meta.slice(trimmedStart, trimmedEnd);
+  return {
+    text: finalText,
+    inlineSpans: buildLocalInlineSpans(finalMeta),
+  };
 }
 
 function isHorizontalRule(trimmed: string): boolean {
@@ -166,12 +515,15 @@ export function projectMarkdownToReaderText(
     if (headingMatch !== null) {
       const hashes = headingMatch[1] ?? "#";
       const rawHeading = (headingMatch[2] ?? "").replace(/(?:^|\s+)#+\s*$/, "");
-      const content = stripInlineMarkdown(rawHeading);
-      if (content.length > 0) {
+      const content = projectInlineMarkdown(rawHeading);
+      if (content.text.length > 0) {
         rawBlocks.push({
           kind: "heading",
           level: hashes.length,
-          text: content,
+          text: content.text,
+          ...(content.inlineSpans.length > 0
+            ? { inlineSpans: content.inlineSpans }
+            : {}),
         });
       }
       index += 1;
@@ -191,21 +543,30 @@ export function projectMarkdownToReaderText(
         }
         index += 1;
       }
-      const quoteText = stripInlineMarkdown(quoteLines.join(" "));
-      if (quoteText.length > 0) {
-        rawBlocks.push({ kind: "blockquote", text: quoteText });
+      const quote = projectInlineMarkdown(quoteLines.join(" "));
+      if (quote.text.length > 0) {
+        rawBlocks.push({
+          kind: "blockquote",
+          text: quote.text,
+          ...(quote.inlineSpans.length > 0
+            ? { inlineSpans: quote.inlineSpans }
+            : {}),
+        });
       }
       continue;
     }
 
     const unorderedMatch = /^[-*+]\s+(.+)$/.exec(trimmed);
     if (unorderedMatch !== null) {
-      const itemText = stripInlineMarkdown(unorderedMatch[1] ?? "");
-      if (itemText.length > 0) {
+      const item = projectInlineMarkdown(unorderedMatch[1] ?? "");
+      if (item.text.length > 0) {
         rawBlocks.push({
           kind: "list_item",
           ordered: false,
-          text: itemText,
+          text: item.text,
+          ...(item.inlineSpans.length > 0
+            ? { inlineSpans: item.inlineSpans }
+            : {}),
         });
       }
       index += 1;
@@ -215,13 +576,16 @@ export function projectMarkdownToReaderText(
     const orderedMatch = /^(\d+)[.)]\s+(.+)$/.exec(trimmed);
     if (orderedMatch !== null) {
       const orderIndex = Number.parseInt(orderedMatch[1] ?? "1", 10);
-      const itemText = stripInlineMarkdown(orderedMatch[2] ?? "");
-      if (itemText.length > 0) {
+      const item = projectInlineMarkdown(orderedMatch[2] ?? "");
+      if (item.text.length > 0) {
         rawBlocks.push({
           kind: "list_item",
           ordered: true,
           orderIndex: Number.isFinite(orderIndex) ? orderIndex : 1,
-          text: itemText,
+          text: item.text,
+          ...(item.inlineSpans.length > 0
+            ? { inlineSpans: item.inlineSpans }
+            : {}),
         });
       }
       index += 1;
@@ -245,9 +609,15 @@ export function projectMarkdownToReaderText(
       paragraphLines.push(current);
       index += 1;
     }
-    const paragraphText = stripInlineMarkdown(paragraphLines.join(" "));
-    if (paragraphText.length > 0) {
-      rawBlocks.push({ kind: "paragraph", text: paragraphText });
+    const paragraph = projectInlineMarkdown(paragraphLines.join(" "));
+    if (paragraph.text.length > 0) {
+      rawBlocks.push({
+        kind: "paragraph",
+        text: paragraph.text,
+        ...(paragraph.inlineSpans.length > 0
+          ? { inlineSpans: paragraph.inlineSpans }
+          : {}),
+      });
     }
   }
 
@@ -266,6 +636,14 @@ export function projectMarkdownToReaderText(
     const endOffset = startOffset + raw.text.length;
     parts.push(raw.text);
     cursor = endOffset;
+    const globalInlineSpans =
+      raw.inlineSpans !== undefined && raw.inlineSpans.length > 0
+        ? raw.inlineSpans.map((span) => ({
+            ...span,
+            startOffset: startOffset + span.startOffset,
+            endOffset: startOffset + span.endOffset,
+          }))
+        : undefined;
     blocks.push({
       id: `block-${blockIdx}`,
       kind: raw.kind,
@@ -275,6 +653,9 @@ export function projectMarkdownToReaderText(
       text: raw.text,
       startOffset,
       endOffset,
+      ...(globalInlineSpans !== undefined
+        ? { inlineSpans: globalInlineSpans }
+        : {}),
     });
   }
 

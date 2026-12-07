@@ -8,6 +8,7 @@ import {
   CardContent,
   CardHeader,
   CardTitle,
+  MarkdownContent,
 } from "@almetia/ui";
 import { ArrowRight, BookOpen, SkipForward } from "lucide-react";
 import type { DailyReviewRediscoverItem } from "@/lib/api";
@@ -52,14 +53,24 @@ export function RediscoverCard({
       </CardHeader>
 
       <CardContent className="flex flex-col gap-5">
-        <blockquote className="rounded-material-base bg-background p-6 font-serif text-xl leading-relaxed text-foreground">
-          {item.text}
-        </blockquote>
+        {item.subject.kind === "note" ? (
+          <div className="rounded-material-base bg-background p-6 font-serif text-xl leading-relaxed text-foreground">
+            <MarkdownContent content={item.text} />
+          </div>
+        ) : (
+          <blockquote className="rounded-material-base bg-background p-6 font-serif text-xl leading-relaxed text-foreground">
+            {item.text}
+          </blockquote>
+        )}
 
         {item.note !== null && item.note.trim().length > 0 ? (
           <div className="rounded-material-base bg-gray-alpha-100 p-4 text-sm text-muted-foreground">
             <p className="font-medium text-foreground">Your note</p>
-            <p className="mt-1">{item.note}</p>
+            <MarkdownContent
+              content={item.note}
+              variant="compact"
+              className="mt-1"
+            />
           </div>
         ) : null}
 

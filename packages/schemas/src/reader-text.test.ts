@@ -278,6 +278,94 @@ describe("reader-text shared Markdown projection, anchors, and Find", () => {
     );
   });
 
+  test("emits zero-drift inline style spans for bold, italic, strike, code, safe links, and nested styles while blocking unsafe link hrefs [control:b04-reader-offset-parity]", () => {
+    const md = [
+      "# Heading 🧪 with **bold**",
+      "",
+      "Read **bold**, *italic*, ~~cut~~, `code()`, **[bold link](https://almetia.com/guide)**, **`bold code`**, [bad](javascript:void), and [proto](//evil.example) 👩‍🔬.",
+    ].join("\n");
+    const projected = projectMarkdownToReaderText(md);
+
+    expect(projected.plainText).toBe(
+      "Heading 🧪 with bold\n\nRead bold, italic, cut, code(), bold link, bold code, bad, and proto 👩‍🔬.",
+    );
+
+    const heading = projected.blocks[0];
+    const para = projected.blocks[1];
+    expect(heading).toBeDefined();
+    expect(para).toBeDefined();
+    if (heading === undefined || para === undefined) return;
+
+    const headingSpans = heading.inlineSpans ?? [];
+    expect(
+      headingSpans.map((span) => ({
+        text: projected.plainText.slice(span.startOffset, span.endOffset),
+        bold: span.bold ?? false,
+      })),
+    ).toEqual([{ text: "bold", bold: true }]);
+
+    const paraSpans = para.inlineSpans ?? [];
+    expect(
+      paraSpans.map((span) => ({
+        text: projected.plainText.slice(span.startOffset, span.endOffset),
+        bold: span.bold ?? false,
+        italic: span.italic ?? false,
+        strike: span.strike ?? false,
+        code: span.code ?? false,
+        href: span.href ?? null,
+      })),
+    ).toEqual([
+      {
+        text: "bold",
+        bold: true,
+        italic: false,
+        strike: false,
+        code: false,
+        href: null,
+      },
+      {
+        text: "italic",
+        bold: false,
+        italic: true,
+        strike: false,
+        code: false,
+        href: null,
+      },
+      {
+        text: "cut",
+        bold: false,
+        italic: false,
+        strike: true,
+        code: false,
+        href: null,
+      },
+      {
+        text: "code()",
+        bold: false,
+        italic: false,
+        strike: false,
+        code: true,
+        href: null,
+      },
+      {
+        text: "bold link",
+        bold: true,
+        italic: false,
+        strike: false,
+        code: false,
+        href: "https://almetia.com/guide",
+      },
+      {
+        text: "bold code",
+        bold: true,
+        italic: false,
+        strike: false,
+        code: true,
+        href: null,
+      },
+    ]);
+  });
+
   test("rejects non-finite and out-of-range Document progress payloads", () => {
     expect(
       DocumentProgressUpdateInputSchema.safeParse({

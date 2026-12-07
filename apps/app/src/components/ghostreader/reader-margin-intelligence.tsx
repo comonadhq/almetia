@@ -11,6 +11,7 @@ import {
   Field,
   FieldLabel,
   Input,
+  MarkdownContent,
   toast,
 } from "@almetia/ui";
 import { BookOpen, Sparkles } from "lucide-react";
@@ -198,7 +199,11 @@ export function ReaderMarginIntelligence({
                   {item.text}
                 </blockquote>
                 {item.note ? (
-                  <p className="text-xs text-muted-foreground">{item.note}</p>
+                  <MarkdownContent
+                    content={item.note}
+                    variant="compact"
+                    className="text-xs text-muted-foreground"
+                  />
                 ) : null}
               </CardContent>
             </Card>

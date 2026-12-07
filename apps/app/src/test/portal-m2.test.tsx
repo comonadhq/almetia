@@ -843,7 +843,8 @@ describe("B07 portal M2 regression guards", () => {
     );
 
     expect(nameInputA).toHaveProperty("disabled", true);
-    expect(descriptionInputA).toHaveProperty("disabled", true);
+    expect(descriptionInputA.getAttribute("aria-disabled")).toBe("true");
+    expect(descriptionInputA.getAttribute("contenteditable")).toBe("false");
 
     await user.keyboard("{Escape}");
     await waitFor(() => {
@@ -941,9 +942,11 @@ describe("B07 portal M2 regression guards", () => {
       within(dialogA).getByRole("button", { name: "Save changes" }),
     );
     expect(nameInputA).toHaveProperty("disabled", true);
-    expect(
-      within(dialogA).getByRole("textbox", { name: "Description" }),
-    ).toHaveProperty("disabled", true);
+    const editDescription = within(dialogA).getByRole("textbox", {
+      name: "Description",
+    });
+    expect(editDescription.getAttribute("aria-disabled")).toBe("true");
+    expect(editDescription.getAttribute("contenteditable")).toBe("false");
 
     await user.keyboard("{Escape}");
     await waitFor(() => {

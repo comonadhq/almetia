@@ -22,23 +22,18 @@ import {
   CardHeader,
   CardTitle,
   Field,
-  FieldControl,
   FieldLabel,
   type HotkeyCatalog,
   Input,
+  MarkdownContent,
+  MarkdownEditor,
+  type MarkdownEditorMentionConfig,
+  type MarkdownMentionItem,
   Select,
   SelectContent,
   SelectItem,
   SelectTrigger,
   SelectValue,
-  TriggerMenu,
-  TriggerMenuContent,
-  type TriggerMenuDataItem,
-  TriggerMenuEmpty,
-  TriggerMenuInput,
-  TriggerMenuItem,
-  TriggerMenuList,
-  TriggerMenuStatus,
   useHotkeys,
   useShortcutHint,
 } from "@almetia/ui";
@@ -89,19 +84,6 @@ const RELATION_OPTIONS: {
   { value: "backlink", label: "Backlink" },
   { value: "contradicts", label: "Contradicts" },
 ];
-
-function isTriggerMenuDataItem(
-  item: unknown,
-): item is TriggerMenuDataItem<string> {
-  return (
-    typeof item === "object" &&
-    item !== null &&
-    "value" in item &&
-    typeof item.value === "string" &&
-    "label" in item &&
-    typeof item.label === "string"
-  );
-}
 
 function isUserKnowledgeRelation(
   value: unknown,
@@ -603,6 +585,7 @@ export function ReflectCard({
     initialDraft?.mentionRelation ?? "supports",
   );
   const [localSaving, setLocalSaving] = useState(false);
+  const localSavingRef = useRef(false);
   const [localErrorMessage, setLocalErrorMessage] = useState<string | null>(
     null,
   );
@@ -646,36 +629,43 @@ export function ReflectCard({
     return map;
   }, [linkTargets]);
 
-  const mentionItems = useMemo<TriggerMenuDataItem<string>[]>(
+  const mentionItems = useMemo<readonly MarkdownMentionItem[]>(
     () =>
       linkTargets.map((target) => ({
         value: `${target.toType}:${target.toId}`,
         label: target.label,
+        subtitle: target.subtitle.length > 0 ? target.subtitle : undefined,
+        badge: target.toType,
+        keywords: [target.toType, target.subtitle],
       })),
     [linkTargets],
   );
 
-  const triggers = useMemo(
-    () => [
-      {
-        char: "@",
-        items: mentionItems,
-        insert: (menuItem: TriggerMenuDataItem<string>) => {
-          const target = targetByKey.get(menuItem.value);
-          if (target === undefined) {
-            return `@${menuItem.label} `;
-          }
-          return `${serializeNoteReference({
-            label: target.label,
-            toType: target.toType,
-            toId: target.toId,
-            relation: mentionRelation,
-          })} `;
-        },
+  const mentions = useMemo<MarkdownEditorMentionConfig>(
+    () => ({
+      items: mentionItems,
+      emptyMessage: "No matching Highlights, Documents, or Notes",
+      formatInsert: (menuItem) => {
+        const target = targetByKey.get(menuItem.value);
+        if (target === undefined) {
+          return { label: menuItem.label, href: "" };
+        }
+        const normalizedId = target.toId.toLowerCase();
+        const query =
+          mentionRelation === "backlink" ? "" : `?rel=${mentionRelation}`;
+        return {
+          label: target.label,
+          href: `almetia://${target.toType}/${normalizedId}${query}`,
+        };
       },
-    ],
+    }),
     [mentionItems, mentionRelation, targetByKey],
   );
+
+  const reflectDocumentKey =
+    item.subject.kind === "highlight"
+      ? `reflect:highlight:${item.subject.highlightId}`
+      : `reflect:note:${item.subject.noteId}`;
 
   const citedCount = useMemo(
     () => parseNoteReferences(bodyMarkdown).length,
@@ -684,7 +674,7 @@ export function ReflectCard({
   const saveShortcut = useShortcutHint("mod+enter");
 
   async function submitReflection() {
-    if (isSaving) {
+    if (isSaving || localSavingRef.current) {
       return;
     }
     if (spaceId === null) {
@@ -696,6 +686,7 @@ export function ReflectCard({
         return;
       }
     } else {
+      localSavingRef.current = true;
       setLocalSaving(true);
     }
     const storeGeneration = getOfflineStoreGeneration();
@@ -757,6 +748,7 @@ export function ReflectCard({
       if (onFinishSave !== undefined) {
         onFinishSave();
       } else {
+        localSavingRef.current = false;
         setLocalSaving(false);
       }
     }
@@ -795,9 +787,15 @@ export function ReflectCard({
       </CardHeader>
 
       <CardContent className="flex flex-col gap-4">
-        <blockquote className="rounded-material-base bg-background p-5 font-serif text-lg leading-relaxed text-foreground">
-          {item.text}
-        </blockquote>
+        {item.subject.kind === "note" ? (
+          <div className="rounded-material-base bg-background p-5 font-serif text-lg leading-relaxed text-foreground">
+            <MarkdownContent content={item.text} />
+          </div>
+        ) : (
+          <blockquote className="rounded-material-base bg-background p-5 font-serif text-lg leading-relaxed text-foreground">
+            {item.text}
+          </blockquote>
+        )}
 
         <form
           onSubmit={(event) => void handleSubmit(event)}
@@ -852,57 +850,29 @@ export function ReflectCard({
             </Field>
           </div>
 
-          <TriggerMenu triggers={triggers}>
-            <Field>
-              <FieldLabel>Reflection answer</FieldLabel>
-              <FieldControl
-                render={
-                  <TriggerMenuInput
-                    rows={6}
-                    defaultValue={initialBodyMarkdown}
-                    onChange={(e) => {
-                      const next = e.currentTarget.value;
-                      setBodyMarkdown(next);
-                      notifyDraft({ bodyMarkdown: next });
-                    }}
-                    placeholder="Connect this passage to what you know. Type @ to cite Highlights, Documents, or Notes..."
-                    className="min-h-32 font-mono text-sm"
-                  />
-                }
-              />
-            </Field>
-            <TriggerMenuStatus />
-            <TriggerMenuContent>
-              <TriggerMenuEmpty>
-                No matching Highlights, Documents, or Notes
-              </TriggerMenuEmpty>
-              <TriggerMenuList>
-                {(state) =>
-                  (Array.isArray(state.items) ? state.items : [])
-                    .filter(isTriggerMenuDataItem)
-                    .map((menuItem) => {
-                      const target = targetByKey.get(menuItem.value);
-                      return (
-                        <TriggerMenuItem
-                          key={menuItem.value}
-                          value={menuItem.value}
-                          label={menuItem.label}
-                        >
-                          <div className="flex w-full items-center justify-between gap-2">
-                            <span className="truncate font-medium">
-                              {menuItem.label}
-                            </span>
-                            {target !== undefined ? (
-                              <Badge variant="default">{target.toType}</Badge>
-                            ) : null}
-                          </div>
-                        </TriggerMenuItem>
-                      );
-                    })
-                }
-              </TriggerMenuList>
-            </TriggerMenuContent>
-          </TriggerMenu>
+          <div className="flex flex-col gap-1.5">
+            <span className="text-sm font-medium text-foreground">
+              Reflection answer
+            </span>
+            <MarkdownEditor
+              documentKey={reflectDocumentKey}
+              value={bodyMarkdown}
+              onChange={(next) => {
+                setBodyMarkdown(next);
+                notifyDraft({ bodyMarkdown: next });
+              }}
+              aria-label="Reflection answer"
+              toolbar="compact"
+              disabled={isSaving}
+              maxLength={NOTE_BODY_MAX_LENGTH}
+              minHeightClassName="min-h-32"
+              placeholder="Connect this passage to what you know. Type @ to cite Highlights, Documents, or Notes..."
+              mentions={mentions}
+              onSubmitShortcut={() => {
+                void submitReflection();
+              }}
+            />
+          </div>
 
           <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
             <p className="text-xs text-muted-foreground">

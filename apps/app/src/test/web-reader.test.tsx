@@ -1801,4 +1801,186 @@ describe("Web Reader polish: skeleton, 404 vs retryable error, origin Back link,
     });
     expect(backLink.getAttribute("href")).toBe("/library?format=pdf");
   });
+
+  test("renders inline Markdown styles inside ReaderSurface while keeping DOM selection UTF-16 offsets byte-identical across styles, emoji, Highlight, and Find marks [control:b04-reader-offset-parity]", async () => {
+    const user = userEvent.setup();
+    const styledMarkdown = [
+      "# Inline **Styled** Title",
+      "",
+      "Study **bold 🧪 notes**, *italic recall*, ~~old draft~~, `code span`, [Evergreen](almetia://note/11111111-1111-4111-8111-111111111111), [Ref](https://example.com/guide), and [Blocked](javascript:void).",
+    ].join("\n");
+    const projection = projectMarkdownToReaderText(styledMarkdown);
+    const hlTarget = "bold 🧪 notes, italic recall";
+    const hlStart = projection.plainText.indexOf(hlTarget);
+    const hlEnd = hlStart + hlTarget.length;
+    const createdHighlights: unknown[] = [];
+
+    testNavigation.params = { id: DOC_A_ID };
+    installFetchMock((url, init) => {
+      if (url.includes("/trpc/documents.get")) {
+        return trpcOk({
+          document: {
+            id: DOC_A_ID,
+            spaceId: "99999999-9999-4999-8999-999999999999",
+            kind: "web",
+            title: "Inline Styled Title",
+            author: "Ada Lovelace",
+            canonicalUrl: "https://example.com/styled",
+            readingStatus: "inbox",
+            brainStatus: "evergreen",
+            fetchStatus: "ready",
+            readingProgress: 0,
+            createdAt: "2026-11-30T10:00:00.000Z",
+            updatedAt: "2026-11-30T10:00:00.000Z",
+          },
+          snapshot: {
+            id: SNAP_A_V2,
+            markdownContent: styledMarkdown,
+            sanitizedHtml: null,
+            contentHash: "styled-hash",
+            extractedWith: "defuddle",
+            syncSeq: 15,
+            syncXid: 405,
+            capturedAt: "2026-11-30T10:00:00.000Z",
+          },
+          highlights: [
+            {
+              id: "55555555-5555-4555-8555-555555555561",
+              documentId: DOC_A_ID,
+              text: hlTarget,
+              note: null,
+              color: "amber",
+              locationStart: `offset:${hlStart}`,
+              anchor: {
+                snapshotId: SNAP_A_V2,
+                exact: hlTarget,
+                prefix: "Study ",
+                suffix: ", old draft",
+                startOffset: hlStart,
+                endOffset: hlEnd,
+              },
+              createdAt: "2026-11-30T10:00:00.000Z",
+            },
+          ],
+          projectIds: [],
+          projects: [],
+        });
+      }
+      if (url.includes("/trpc/projects.list")) return trpcOk({ projects: [] });
+      if (url.includes("/trpc/brain.relatedHighlights")) {
+        return trpcOk({ documentId: DOC_A_ID, related: [] });
+      }
+      if (url.includes("/trpc/highlights.create")) {
+        createdHighlights.push(readTrpcInput(url, init));
+        return trpcOk({
+          highlight: {
+            id: "55555555-5555-4555-8555-555555555562",
+            documentId: DOC_A_ID,
+            text: "italic recall, old draft, code span, Evergreen",
+            note: null,
+            color: "amber",
+            locationStart: "offset:36",
+            anchor: null,
+            createdAt: "2026-11-30T10:01:00.000Z",
+          },
+          deduplicated: false,
+          recallCardCreated: true,
+        });
+      }
+      return trpcOk({});
+    });
+
+    render(<DocumentReaderPage />);
+
+    const proseEl = await waitFor(() => {
+      const node = document.querySelector('[data-slot="reader-prose"]');
+      expect(node).toBeTruthy();
+      return node;
+    });
+    if (!(proseEl instanceof HTMLElement)) return;
+
+    await user.click(screen.getByRole("button", { name: "Find in Document" }));
+    await user.type(
+      screen.getByRole("textbox", { name: "Search passage text" }),
+      "recall",
+    );
+    await waitFor(() => {
+      expect(screen.getByText("1 / 1")).toBeTruthy();
+    });
+
+    const block1 = proseEl.querySelector('[data-reader-block-id="block-1"]');
+    expect(block1).toBeTruthy();
+    if (!(block1 instanceof HTMLElement)) return;
+
+    expect(block1.querySelector("strong")?.textContent).toBe("bold 🧪 notes");
+    expect(block1.querySelector("em")).toBeTruthy();
+    expect(block1.querySelector("del")?.textContent).toBe("old draft");
+    expect(block1.querySelector("code")?.textContent).toBe("code span");
+
+    const anchors = Array.from(block1.querySelectorAll("a"));
+    expect(anchors.map((el) => el.getAttribute("href"))).toEqual([
+      "/notes/11111111-1111-4111-8111-111111111111",
+      "https://example.com/guide",
+    ]);
+    expect(block1.textContent).toBe(projection.blocks[1]?.text ?? "");
+
+    const walker = document.createTreeWalker(block1, NodeFilter.SHOW_TEXT);
+    const textNodes: Text[] = [];
+    let node = walker.nextNode();
+    while (node !== null) {
+      if (node instanceof Text) {
+        textNodes.push(node);
+      }
+      node = walker.nextNode();
+    }
+    const startNode = textNodes.find((t) => t.data.includes("italic "));
+    const endNode = textNodes.find((t) => t.data.includes("Evergreen"));
+    expect(startNode).toBeDefined();
+    expect(endNode).toBeDefined();
+    if (startNode === undefined || endNode === undefined) return;
+
+    const range = document.createRange();
+    range.setStart(startNode, startNode.data.indexOf("italic "));
+    range.setEnd(
+      endNode,
+      endNode.data.indexOf("Evergreen") + "Evergreen".length,
+    );
+    const selection = window.getSelection();
+    selection?.removeAllRanges();
+    selection?.addRange(range);
+    fireEvent.mouseUp(proseEl);
+
+    await waitFor(() => {
+      expect(
+        document.querySelector('[data-slot="selection-highlight-popover"]'),
+      ).toBeTruthy();
+    });
+    await user.click(
+      screen.getByRole("button", { name: "Highlight selection" }),
+    );
+    await waitFor(() => {
+      expect(createdHighlights).toHaveLength(1);
+    });
+
+    const SavedSchema = z.object({
+      anchor: z.object({
+        exact: z.string(),
+        startOffset: z.number(),
+        endOffset: z.number(),
+      }),
+    });
+    const saved = SavedSchema.parse(createdHighlights[0]);
+    expect(saved.anchor.exact).toBe(
+      "italic recall, old draft, code span, Evergreen",
+    );
+    expect(
+      projection.plainText.slice(
+        saved.anchor.startOffset,
+        saved.anchor.endOffset,
+      ),
+    ).toBe(saved.anchor.exact);
+    expect(saved.anchor.startOffset).toBe(
+      projection.plainText.indexOf(saved.anchor.exact),
+    );
+  });
 });

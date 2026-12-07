@@ -1,5 +1,16 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
+  act,
+  cleanup,
+  readTrpcInput,
+  render,
+  screen,
+  testNavigation,
+  trpcOk,
+  userEvent,
+  waitFor,
+} from "./setup";
+import {
   NOTE_BODY_MAX_LENGTH,
   parseNoteReferences,
   type ReviewEventInput,
@@ -47,17 +58,6 @@ import {
   saveOfflineNoteDraft,
   stripNoteReferences,
 } from "@/lib/offline-store";
-import {
-  act,
-  cleanup,
-  readTrpcInput,
-  render,
-  screen,
-  testNavigation,
-  trpcOk,
-  userEvent,
-  waitFor,
-} from "./setup";
 
 const SPACE_A = "11111111-1111-4111-8111-111111111111";
 const OWNER_A = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
@@ -1385,10 +1385,11 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
     })) as HTMLInputElement;
     const answerBox = screen.getByRole("textbox", {
       name: "Reflection answer",
-    }) as HTMLTextAreaElement;
+    });
 
     await user.clear(titleInput);
     await user.type(titleInput, "My Preserved Reflection");
+    await user.click(answerBox);
     await user.type(answerBox, "Draft synthesis across modes.");
 
     await user.click(screen.getByRole("tab", { name: /Recall/i }));
@@ -1400,10 +1401,10 @@ describe("Web daily review session (Rediscover, Recall, Reflect) [control:b14-we
     })) as HTMLInputElement;
     const restoredAnswer = screen.getByRole("textbox", {
       name: "Reflection answer",
-    }) as HTMLTextAreaElement;
+    });
 
     expect(restoredTitle.value).toBe("My Preserved Reflection");
-    expect(restoredAnswer.value).toBe("Draft synthesis across modes.");
+    expect(restoredAnswer.textContent).toBe("Draft synthesis across modes.");
 
     await act(async () => {
       await clearOfflineStore();

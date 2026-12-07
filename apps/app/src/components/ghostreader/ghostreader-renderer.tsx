@@ -8,7 +8,14 @@ import {
   GhostreaderStackPropsSchema,
   KeyTakeawaysCardPropsSchema,
 } from "@almetia/schemas";
-import { Badge, Card, CardContent, CardHeader, CardTitle } from "@almetia/ui";
+import {
+  Badge,
+  Card,
+  CardContent,
+  CardHeader,
+  CardTitle,
+  MarkdownContent,
+} from "@almetia/ui";
 import { defineCatalog } from "@json-render/core";
 import { defineRegistry, JSONUIProvider, Renderer } from "@json-render/react";
 import { schema } from "@json-render/react/schema";
@@ -76,7 +83,12 @@ const { registry: ghostreaderRegistry } = defineRegistry(ghostreaderCatalog, {
             {props.bullets.map((bullet) => (
               <li key={bullet} className="flex items-start gap-2">
                 <span className="mt-1.5 size-1 shrink-0 rounded-full bg-evergreen" />
-                <span>{bullet}</span>
+                <MarkdownContent
+                  content={bullet}
+                  variant="compact"
+                  allowRemoteImages={false}
+                  className="min-w-0 flex-1 text-xs leading-relaxed text-foreground"
+                />
               </li>
             ))}
           </ul>
@@ -104,7 +116,12 @@ const { registry: ghostreaderRegistry } = defineRegistry(ghostreaderCatalog, {
             {props.excerpt}
           </blockquote>
           {props.note ? (
-            <p className="text-xs text-muted-foreground">{props.note}</p>
+            <MarkdownContent
+              content={props.note}
+              variant="compact"
+              allowRemoteImages={false}
+              className="text-xs text-muted-foreground"
+            />
           ) : null}
         </CardContent>
       </Card>
@@ -122,12 +139,22 @@ const { registry: ghostreaderRegistry } = defineRegistry(ghostreaderCatalog, {
         </CardHeader>
         <CardContent className="space-y-2 text-xs leading-relaxed">
           <div className="rounded-material-base bg-evergreen-surface p-2 text-foreground">
-            <span className="font-semibold text-evergreen">Supports: </span>
-            {props.supports}
+            <p className="font-semibold text-evergreen">Supports</p>
+            <MarkdownContent
+              content={props.supports}
+              variant="compact"
+              allowRemoteImages={false}
+              className="mt-0.5 text-xs leading-relaxed text-foreground"
+            />
           </div>
           <div className="rounded-material-base bg-muted p-2 text-foreground">
-            <span className="font-semibold text-accent">Tension: </span>
-            {props.tension}
+            <p className="font-semibold text-accent">Tension</p>
+            <MarkdownContent
+              content={props.tension}
+              variant="compact"
+              allowRemoteImages={false}
+              className="mt-0.5 text-xs leading-relaxed text-foreground"
+            />
           </div>
         </CardContent>
       </Card>
@@ -146,11 +173,22 @@ const { registry: ghostreaderRegistry } = defineRegistry(ghostreaderCatalog, {
           </div>
         </CardHeader>
         <CardContent className="space-y-1.5 text-xs">
-          <p className="font-serif text-sm leading-relaxed text-foreground">
-            {props.prompt}
-          </p>
+          <MarkdownContent
+            content={props.prompt}
+            variant="compact"
+            allowRemoteImages={false}
+            className="font-serif text-sm leading-relaxed text-foreground"
+          />
           {props.answer ? (
-            <p className="text-muted-foreground">Answer: {props.answer}</p>
+            <div className="text-muted-foreground">
+              <p className="font-medium text-foreground">Answer</p>
+              <MarkdownContent
+                content={props.answer}
+                variant="compact"
+                allowRemoteImages={false}
+                className="mt-0.5 text-xs text-muted-foreground"
+              />
+            </div>
           ) : null}
         </CardContent>
       </Card>
