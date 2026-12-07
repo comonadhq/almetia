@@ -197,4 +197,61 @@ describe("assembleExportZipBytes [criterion:B06-EXPORT-1]", () => {
       assembleExportZipBytes(bundle, { fetchFn: corruptFetch }),
     ).rejects.toThrow(/SHA-256 verification failed/i);
   });
+
+  test("bounds concurrent media blob downloads while assembling multi-image ZIP exports", async () => {
+    const baseBundle = buildMediaBundle(samplePng, "https://storage.local/0");
+    const count = 10;
+    const contentHash = createHash("sha256").update(samplePng).digest("hex");
+    const mediaItems = Array.from({ length: count }, (_, idx) => {
+      const id = `40000000-0000-4000-8000-${String(idx + 1).padStart(12, "0")}`;
+      return {
+        id,
+        path: `media/${id}.png`,
+        contentHash,
+        mimeType: "image/png" as const,
+        byteSize: samplePng.byteLength,
+        width: 16,
+        height: 16,
+        origin: "upload" as const,
+        sourceUrl: null,
+        createdAt: TS,
+        updatedAt: TS,
+      };
+    });
+    const manifest = ExportManifestV1Schema.parse({
+      ...baseBundle.manifest,
+      media: mediaItems,
+    });
+    const multiBundle: ExportBundleV1 = {
+      ...renderExportBundle(manifest),
+      mediaDownloads: mediaItems.map((item) => ({
+        mediaId: item.id,
+        path: item.path,
+        contentHash: item.contentHash,
+        byteSize: item.byteSize,
+        url: `https://storage.local/${item.id}`,
+        expiresAt: "2026-12-07T12:10:00.000Z",
+      })),
+    };
+
+    let active = 0;
+    let peak = 0;
+    const mockFetch: typeof fetch = Object.assign(
+      async () => {
+        active += 1;
+        peak = Math.max(peak, active);
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        active -= 1;
+        return new Response(samplePng, { status: 200 });
+      },
+      { preconnect: fetch.preconnect },
+    );
+
+    const { entryCount } = await assembleExportZipBytes(multiBundle, {
+      fetchFn: mockFetch,
+    });
+    expect(entryCount).toBe(multiBundle.files.length + count);
+    expect(peak).toBeLessThanOrEqual(4);
+    expect(peak).toBeGreaterThan(1);
+  });
 });

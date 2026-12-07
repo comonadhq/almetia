@@ -336,7 +336,9 @@ export async function createSpaceExport(
   const readyMediaById = new Map<string, ExportMediaItem>();
   for (const row of mediaRows) {
     if (row.contentHash === null || row.width === null || row.height === null) {
-      continue;
+      throw new Error(
+        `Invariant violation: ready Document Media ${row.id} is missing contentHash or dimensions`,
+      );
     }
     const mimeType = MediaMimeSchema.parse(row.mimeType);
     readyMediaById.set(row.id, {

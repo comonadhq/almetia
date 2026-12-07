@@ -34,15 +34,15 @@ function compareAscii(a: string, b: string): number {
   return 0;
 }
 
+const MAX_EXPORT_MEDIA_CONCURRENCY = 4;
+
 async function sha256HexBytes(bytes: Uint8Array): Promise<string> {
   const copy = new Uint8Array(bytes.byteLength);
   copy.set(bytes);
   const digest = await crypto.subtle.digest("SHA-256", copy.buffer);
   const view = new Uint8Array(digest);
   let hex = "";
-  for (let i = 0; i < view.length; i += 1) {
-    const byte = view[i];
-    if (byte === undefined) continue;
+  for (const byte of view) {
     hex += byte.toString(16).padStart(2, "0");
   }
   return hex;
@@ -104,35 +104,50 @@ export async function assembleExportZipBytes(
       bundle.mediaDownloads.map((item) => [item.mediaId, item] as const),
     );
 
-    const mediaEntries = await Promise.all(
-      bundle.manifest.media.map(async (item) => {
-        const download = downloadByMediaId.get(item.id);
-        if (download === undefined) {
-          throw new Error(
-            `Export aborted: missing signed download URL for Document Media ${item.id}.`,
-          );
-        }
+    const items = bundle.manifest.media;
+    const mediaEntries: ZipArchiveEntry[] = [];
+    let nextIndex = 0;
+    const workerCount = Math.min(MAX_EXPORT_MEDIA_CONCURRENCY, items.length);
 
-        const blobBytes = await fetchMediaBlob(
-          item.id,
-          download.url,
-          fetchFn,
-          options.refreshUrls,
+    const runWorker = async (): Promise<void> => {
+      const idx = nextIndex;
+      if (idx >= items.length) {
+        return;
+      }
+      nextIndex += 1;
+      const item = items[idx];
+      if (item === undefined) {
+        return;
+      }
+      const download = downloadByMediaId.get(item.id);
+      if (download === undefined) {
+        throw new Error(
+          `Export aborted: missing signed download URL for Document Media ${item.id}.`,
         );
-        if (blobBytes.byteLength !== item.byteSize) {
-          throw new Error(
-            `Export aborted: Document Media ${item.id} byte size mismatch (expected ${String(item.byteSize)}, received ${String(blobBytes.byteLength)}).`,
-          );
-        }
-        const actualHash = await sha256HexBytes(blobBytes);
-        if (actualHash !== item.contentHash) {
-          throw new Error(
-            `Export aborted: Document Media ${item.id} SHA-256 verification failed.`,
-          );
-        }
-        return { path: item.path, bytes: blobBytes };
-      }),
-    );
+      }
+
+      const blobBytes = await fetchMediaBlob(
+        item.id,
+        download.url,
+        fetchFn,
+        options.refreshUrls,
+      );
+      if (blobBytes.byteLength !== item.byteSize) {
+        throw new Error(
+          `Export aborted: Document Media ${item.id} byte size mismatch (expected ${String(item.byteSize)}, received ${String(blobBytes.byteLength)}).`,
+        );
+      }
+      const actualHash = await sha256HexBytes(blobBytes);
+      if (actualHash !== item.contentHash) {
+        throw new Error(
+          `Export aborted: Document Media ${item.id} SHA-256 verification failed.`,
+        );
+      }
+      mediaEntries.push({ path: item.path, bytes: blobBytes });
+      return runWorker();
+    };
+
+    await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
 
     for (const entry of mediaEntries) {
       entries.push(entry);
