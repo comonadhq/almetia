@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { deriveSchemaSource } from "./schema-derive";
 import { checkSchemaDrift } from "./schema-drift";
 
@@ -33,5 +33,34 @@ describe("schema:drift [control:schema-drift-zero]", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test("keeps B06 forward migration aligned verbatim with 17_document_media.sql and document_snapshots unique keys", () => {
+    const root = resolve(import.meta.dir, "..");
+    const snapshotsSchema = readFileSync(
+      join(root, "packages/supabase/supabase/schemas/04_sources_documents.sql"),
+      "utf8",
+    );
+    const mediaSchema = readFileSync(
+      join(root, "packages/supabase/supabase/schemas/17_document_media.sql"),
+      "utf8",
+    );
+    const b06Migration = readFileSync(
+      join(
+        root,
+        "packages/supabase/supabase/migrations/20261213000000_b06_document_media.sql",
+      ),
+      "utf8",
+    );
+
+    expect(snapshotsSchema).toContain("unique (space_id, id)");
+    expect(snapshotsSchema).toContain("unique (space_id, document_id, id)");
+    expect(b06Migration).toContain(
+      "add constraint document_snapshots_space_id_id_key unique (space_id, id)",
+    );
+    expect(b06Migration).toContain(
+      "add constraint document_snapshots_space_doc_id_key unique (space_id, document_id, id)",
+    );
+    expect(b06Migration.endsWith(mediaSchema)).toBe(true);
   });
 });

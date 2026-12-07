@@ -80,6 +80,10 @@
       "obligation": "B06-DOORS-1"
     },
     {
+      "path": "apps/api/src/services/media.test.ts",
+      "obligation": "B06-DOORS-1"
+    },
+    {
       "path": "apps/api/src/services/export.ts",
       "obligation": "B06-EXPORT-PURGE-1"
     },
@@ -178,6 +182,10 @@
     {
       "path": "tooling/ci-affected.test.ts",
       "obligation": "B06-CI-1"
+    },
+    {
+      "path": "tooling/schema-drift.test.ts",
+      "obligation": "B06-SQL-1"
     },
     {
       "path": "tooling/ci-workflow.test.ts",
