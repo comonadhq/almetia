@@ -92,6 +92,7 @@ export interface ResolvedMediaStorageConfig {
 export type MediaServiceOutcome<T> =
   | { readonly kind: "ok"; readonly value: T }
   | { readonly kind: "bad_request"; readonly message: string }
+  | { readonly kind: "payment_required"; readonly message: string }
   | { readonly kind: "forbidden"; readonly message: string }
   | { readonly kind: "not_found"; readonly message: string }
   | { readonly kind: "conflict"; readonly message: string }
@@ -596,6 +597,30 @@ async function enqueueSpaceDeletedOrphan(
   }
 }
 
+async function lockOwnedEntitledSpace(
+  tx: AlmetiaDb,
+  principal: Pick<SpacePrincipal, "spaceId" | "userId">,
+): Promise<"ok" | "not_found" | "payment_required"> {
+  const jwtPayload = JSON.stringify({
+    role: "authenticated",
+    sub: principal.userId,
+  });
+  await tx.execute(
+    sql`select set_config('request.jwt.claims', ${jwtPayload}, true), set_config('request.jwt.claim.sub', ${principal.userId}, true)`,
+  );
+  const spaceRows = await tx.execute<{ readonly entitled: boolean }>(
+    sql`select private.space_is_entitled(id) as entitled
+        from public.spaces
+        where id = ${principal.spaceId}::uuid
+          and owner_id = ${principal.userId}::uuid
+        for key share`,
+  );
+  if (spaceRows.length === 0) {
+    return "not_found";
+  }
+  return spaceRows[0]?.entitled === true ? "ok" : "payment_required";
+}
+
 async function checkDocumentTargetAndCap(
   tx: AlmetiaDb,
   spaceId: string,
@@ -691,10 +716,20 @@ export async function reserveMediaUpload(
   const mediaId = randomUUID();
   const storageKey = storageKeyFor(principal.spaceId, mediaId);
 
-  const reserved = await withSpaceTransaction(
-    spaceDb,
-    sessionClaimsForPrincipal(principal),
+  const reserved = await spaceDb.db.transaction(
     async (tx): Promise<MediaServiceOutcome<{ readonly mediaId: string }>> => {
+      const spaceState = await lockOwnedEntitledSpace(tx, principal);
+      if (spaceState === "not_found") {
+        return { kind: "not_found", message: "Space not found" };
+      }
+      if (spaceState === "payment_required") {
+        return {
+          kind: "payment_required",
+          message:
+            "Your Almetia trial or subscription has lapsed. Upgrade in Settings -> Billing to resume writes.",
+        };
+      }
+
       if (input.documentId !== undefined) {
         const target = await checkDocumentTargetAndCap(
           tx,
@@ -1069,6 +1104,7 @@ export async function finalizeMediaUpload(
         readonly value: MediaFinalizeResult;
       }
     | { readonly kind: "space_deleted" }
+    | { readonly kind: "payment_required" }
     | { readonly kind: "expired" }
     | { readonly kind: "retired" }
     | { readonly kind: "target_unavailable"; readonly message: string }
@@ -1076,15 +1112,14 @@ export async function finalizeMediaUpload(
 
   let publishOutcome: PublishResult;
   try {
-    publishOutcome = await withSpaceTransaction(
-      spaceDb,
-      sessionClaimsForPrincipal(principal),
+    publishOutcome = await spaceDb.db.transaction(
       async (tx): Promise<PublishResult> => {
-        const spaceCheck = await tx.execute(
-          sql`select id from public.spaces where id = ${principal.spaceId}::uuid for key share`,
-        );
-        if (spaceCheck.length === 0) {
+        const spaceState = await lockOwnedEntitledSpace(tx, principal);
+        if (spaceState === "not_found") {
           return { kind: "space_deleted" };
+        }
+        if (spaceState === "payment_required") {
+          return { kind: "payment_required" };
         }
 
         await tx.execute(
@@ -1361,6 +1396,12 @@ export async function finalizeMediaUpload(
       return {
         kind: "not_found",
         message: "Space or upload reservation no longer exists",
+      };
+    case "payment_required":
+      return {
+        kind: "payment_required",
+        message:
+          "Your Almetia trial or subscription has lapsed. Upgrade in Settings -> Billing to resume writes.",
       };
     case "expired":
       await retirePendingMediaRow(

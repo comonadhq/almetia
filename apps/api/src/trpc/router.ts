@@ -7470,6 +7470,11 @@ function unwrapMediaOutcome<T>(outcome: MediaServiceOutcome<T>): T {
       return outcome.value;
     case "bad_request":
       throw new TRPCError({ code: "BAD_REQUEST", message: outcome.message });
+    case "payment_required":
+      throw new TRPCError({
+        code: "PAYMENT_REQUIRED",
+        message: outcome.message,
+      });
     case "forbidden":
       throw new TRPCError({ code: "FORBIDDEN", message: outcome.message });
     case "not_found":

@@ -204,7 +204,7 @@ create policy document_media_agent_select on public.document_media
   );
 
 revoke all on table public.document_media from public, anon, authenticated, almetia_agent;
-grant select, insert, update, delete on table public.document_media to authenticated;
+grant select on table public.document_media to authenticated;
 grant select on table public.document_media to almetia_agent;
 
 alter table public.document_media_links enable row level security;

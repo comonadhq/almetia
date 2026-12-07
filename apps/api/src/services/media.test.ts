@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
-import { bootSpaceDb, type SpaceDb } from "@almetia/db";
+import { bootSpaceDb, type SpaceDb, withSpaceTransaction } from "@almetia/db";
+import { sql } from "drizzle-orm";
 import type { SpacePrincipal } from "../auth/jwks";
 import { finalizeMediaUpload, reserveMediaUpload } from "./media";
 
@@ -298,5 +299,93 @@ describe("Document Media DB locking, concurrency, and privilege invariants", () 
       where storage_key = ${storageKey}
     `;
     expect(purgeRows[0]?.count).toBe(0);
+  });
+
+  test("authenticated role cannot forge ready rows or mutate public.document_media directly", async () => {
+    const { userId, spaceId } = await seedSpaceDocSnapshot();
+    const forgedId = randomUUID();
+    const forgedKey = `${spaceId}/${forgedId}`;
+
+    let insertErrCode: string | null = null;
+    try {
+      await withSpaceTransaction(
+        spaceDb,
+        { userId, role: "authenticated" },
+        async (tx) => {
+          await tx.execute(sql`
+            insert into public.document_media (
+              id, space_id, storage_key, content_hash, mime_type, byte_size, width, height, origin, status
+            ) values (
+              ${forgedId}::uuid, ${spaceId}::uuid, ${forgedKey},
+              ${"c".repeat(64)}, 'image/png', 256, 64, 64, 'upload', 'ready'
+            )
+          `);
+        },
+      );
+    } catch (err) {
+      insertErrCode =
+        err !== null &&
+        typeof err === "object" &&
+        "cause" in err &&
+        err.cause !== null &&
+        typeof err.cause === "object" &&
+        "code" in err.cause &&
+        typeof err.cause.code === "string"
+          ? err.cause.code
+          : err !== null &&
+              typeof err === "object" &&
+              "code" in err &&
+              typeof err.code === "string"
+            ? err.code
+            : "unknown";
+    }
+    expect(insertErrCode).toBe("42501");
+
+    const pendingId = randomUUID();
+    const pendingKey = `${spaceId}/${pendingId}`;
+    await spaceDb.client`
+      insert into public.document_media (
+        id, space_id, storage_key, mime_type, byte_size, origin, status, expires_at
+      ) values (
+        ${pendingId}::uuid, ${spaceId}::uuid, ${pendingKey},
+        'image/png', 256, 'upload', 'pending', now() + interval '15 minutes'
+      )
+    `;
+
+    let updateErrCode: string | null = null;
+    try {
+      await withSpaceTransaction(
+        spaceDb,
+        { userId, role: "authenticated" },
+        async (tx) => {
+          await tx.execute(sql`
+            update public.document_media
+               set status = 'ready',
+                   content_hash = ${"d".repeat(64)},
+                   width = 32,
+                   height = 32,
+                   expires_at = null
+             where space_id = ${spaceId}::uuid and id = ${pendingId}::uuid
+          `);
+        },
+      );
+    } catch (err) {
+      updateErrCode =
+        err !== null &&
+        typeof err === "object" &&
+        "cause" in err &&
+        err.cause !== null &&
+        typeof err.cause === "object" &&
+        "code" in err.cause &&
+        typeof err.cause.code === "string"
+          ? err.cause.code
+          : err !== null &&
+              typeof err === "object" &&
+              "code" in err &&
+              typeof err.code === "string"
+            ? err.code
+            : "unknown";
+    }
+    expect(updateErrCode).toBe("42501");
   });
 });

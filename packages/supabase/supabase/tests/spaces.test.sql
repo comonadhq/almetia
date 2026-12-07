@@ -1,6 +1,6 @@
 begin;
 
-select plan(383);
+select plan(385);
 
 -- [control:pgtap-space-isolation] [criterion:RLS-1]
 -- 1. All 26 public tables enforce FORCE ROW LEVEL SECURITY.
@@ -3416,6 +3416,24 @@ select is(
   (select count(*)::integer from public.document_media),
   5,
   'Space A owner sees all 5 own document_media rows and 0 from other Spaces'
+);
+
+select throws_ok(
+  $$insert into public.document_media (id, space_id, storage_key, content_hash, mime_type, byte_size, width, height, origin, status)
+    select '00000000-0000-4000-8000-000000000099'::uuid, space_a, space_a::text || '/00000000-0000-4000-8000-000000000099',
+           repeat('9', 64), 'image/png', 256, 64, 64, 'upload', 'ready' from _b06$$,
+  '42501',
+  null,
+  'authenticated role cannot directly insert forged ready rows into public.document_media'
+);
+
+select throws_ok(
+  $$update public.document_media
+       set status = 'ready', content_hash = repeat('8', 64), width = 32, height = 32, expires_at = null
+     where id = (select media_pending from _b06)$$,
+  '42501',
+  null,
+  'authenticated role cannot directly mutate pending document_media rows to ready'
 );
 
 reset role;
