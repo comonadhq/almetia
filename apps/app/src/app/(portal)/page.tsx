@@ -651,6 +651,7 @@ export default function TodayPage() {
   const mountedRef = useRef(true);
   const summarySeqRef = useRef(0);
   const onboardingSeqRef = useRef(0);
+  const offlineQueueReadDepthRef = useRef(0);
 
   const loadOnboarding = useCallback(async () => {
     const seq = ++onboardingSeqRef.current;
@@ -669,31 +670,47 @@ export default function TodayPage() {
     }
   }, []);
 
-  const loadToday = useCallback(async () => {
-    const seq = ++summarySeqRef.current;
-    setSummaryState({ kind: "loading" });
-    try {
-      const client = createApiClient();
-      const [summary, offlineQueue] = await Promise.all([
-        fetchTodaySummary(client),
-        readQueuedOfflineReviewEvents(),
-      ]);
-      if (mountedRef.current && seq === summarySeqRef.current) {
-        setSummaryState({
-          kind: "ready",
-          data: normalizeTodayView(summary, offlineQueue.events),
-          offlineQueueUnavailable: offlineQueue.offlineQueueUnavailable,
-        });
+  const loadToday = useCallback(
+    async (options?: { readonly includeOfflineQueue?: boolean }) => {
+      const seq = ++summarySeqRef.current;
+      const includeOfflineQueue = options?.includeOfflineQueue ?? true;
+      setSummaryState({ kind: "loading" });
+      try {
+        const client = createApiClient();
+        const readOfflineQueue = async () => {
+          if (!includeOfflineQueue) {
+            return { events: [], offlineQueueUnavailable: false };
+          }
+          offlineQueueReadDepthRef.current += 1;
+          try {
+            return await readQueuedOfflineReviewEvents();
+          } finally {
+            offlineQueueReadDepthRef.current -= 1;
+          }
+        };
+        const [summary, offlineQueue] = await Promise.all([
+          fetchTodaySummary(client),
+          readOfflineQueue(),
+        ]);
+        if (mountedRef.current && seq === summarySeqRef.current) {
+          setSummaryState({
+            kind: "ready",
+            data: normalizeTodayView(summary, offlineQueue.events),
+            offlineQueueUnavailable: offlineQueue.offlineQueueUnavailable,
+          });
+        }
+      } catch (err) {
+        if (mountedRef.current && seq === summarySeqRef.current) {
+          setSummaryState({
+            kind: "error",
+            message:
+              err instanceof Error ? err.message : "Could not load Today.",
+          });
+        }
       }
-    } catch (err) {
-      if (mountedRef.current && seq === summarySeqRef.current) {
-        setSummaryState({
-          kind: "error",
-          message: err instanceof Error ? err.message : "Could not load Today.",
-        });
-      }
-    }
-  }, []);
+    },
+    [],
+  );
 
   const handleDismissOnboarding = useCallback(async () => {
     const client = createApiClient();
@@ -730,7 +747,10 @@ export default function TodayPage() {
 
   useEffect(() => {
     return subscribeOfflineStoreClear(() => {
-      void loadToday();
+      if (offlineQueueReadDepthRef.current > 0) {
+        return;
+      }
+      void loadToday({ includeOfflineQueue: false });
     });
   }, [loadToday]);
 

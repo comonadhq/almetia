@@ -696,4 +696,90 @@ describe("B02/S1 Today, Inbox, Library, Feeds, and Search views", () => {
     expect(card?.getAttribute("data-selected")).toBe("true");
     expect(card?.getAttribute("class")).toBe(unselectedClass);
   });
+
+  test("Today does not reload recursively when offline-store clear fires during a signed-out session", async () => {
+    const prevUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
+    const prevKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+    process.env.NEXT_PUBLIC_SUPABASE_URL = "http://127.0.0.1:54921";
+    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY = "test-anon-key";
+
+    let todayCalls = 0;
+    let clearEvents = 0;
+    const { clearOfflineStore, subscribeOfflineStoreClear } =
+      await import("../lib/offline-store");
+    const unsubscribe = subscribeOfflineStoreClear(() => {
+      clearEvents += 1;
+    });
+
+    try {
+      installFetchMock((url) => {
+        if (url.includes("/trpc/billing.status")) {
+          return trpcOk({
+            plan: "trial",
+            entitlement: "active",
+            trialEndsAt: null,
+            trialDaysRemaining: 0,
+            currentPeriodEnd: null,
+            stripeSubscriptionStatus: null,
+            hasStripeCustomer: false,
+            hasActiveSubscription: false,
+            canUpgrade: true,
+            canManageBilling: false,
+            pricing: { monthlyUsd: 10, annualUsd: 96 },
+          });
+        }
+        if (url.includes("/trpc/metrics.weeklyLoop")) {
+          return trpcOk({
+            windowDays: 7,
+            windowStart: "2026-11-29T00:00:00.000Z",
+            windowEnd: "2026-12-06T00:00:00.000Z",
+            activeReviewDays: 0,
+            documentsCaptured: 0,
+            highlightsCreated: 0,
+            reviewsCompleted: 0,
+            onboarding: {
+              dismissed: true,
+              dismissedAt: "2026-12-06T00:00:00.000Z",
+              steps: [],
+            },
+          });
+        }
+        if (url.includes("/trpc/today.summary")) {
+          todayCalls += 1;
+          return new Response(
+            JSON.stringify({ error: { json: { message: "Unauthorized" } } }),
+            { status: 401, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({}), {
+          status: 401,
+          headers: { "content-type": "application/json" },
+        });
+      });
+
+      const { default: TodayPage } = await import("../app/(portal)/page");
+      render(<TodayPage />);
+      await screen.findByText("Could not load Today");
+
+      await act(async () => {
+        await clearOfflineStore();
+        await new Promise((resolve) => setTimeout(resolve, 60));
+      });
+
+      expect(todayCalls).toBeLessThanOrEqual(2);
+      expect(clearEvents).toBeLessThanOrEqual(2);
+    } finally {
+      unsubscribe();
+      if (prevUrl === undefined) {
+        delete process.env.NEXT_PUBLIC_SUPABASE_URL;
+      } else {
+        process.env.NEXT_PUBLIC_SUPABASE_URL = prevUrl;
+      }
+      if (prevKey === undefined) {
+        delete process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+      } else {
+        process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY = prevKey;
+      }
+    }
+  });
 });
