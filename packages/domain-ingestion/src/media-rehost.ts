@@ -1035,6 +1035,14 @@ export async function rehostSnapshotMedia(
     ) {
       return { kind: "abort" as const, status: "stale_claim" as const };
     }
+    if (
+      !force &&
+      existingState !== null &&
+      existingState.snapshotId === input.snapshotId &&
+      existingState.status === "done"
+    ) {
+      return { kind: "abort" as const, status: "noop" as const };
+    }
 
     const activeClaimToken =
       input.claimToken ??
@@ -1082,18 +1090,44 @@ export async function rehostSnapshotMedia(
         : [],
     );
 
+    const markdownUrls = extractMarkdownImageUrls(snapRow.markdown_content);
+    const markdownUrlSet = new Set<string>(markdownUrls);
+    const htmlUrls =
+      snapRow.sanitized_html !== null && snapRow.sanitized_html.length > 0
+        ? extractHtmlImageUrls(snapRow.sanitized_html, docRow.canonical_url)
+        : [];
+    const htmlUrlSet = new Set<string>(htmlUrls);
+    const allExternalUrls = Array.from(new Set([...markdownUrls, ...htmlUrls]));
+    const ytThumbUrl = readYouTubeThumbnailUrl(docRow.kind, docRow.metadata);
+    const isPreviouslyFailed = (url: string): boolean =>
+      priorFailedSet.has(url) || priorFailedHashes.has(hashFailedUrl(url));
+    const rawCandidates: {
+      readonly url: string;
+      readonly isYouTubeThumbnail: boolean;
+    }[] = [];
+    for (const url of allExternalUrls) {
+      if (!isPreviouslyFailed(url)) {
+        rawCandidates.push({ url, isYouTubeThumbnail: false });
+      }
+    }
+    if (ytThumbUrl !== null && !isPreviouslyFailed(ytThumbUrl)) {
+      rawCandidates.push({ url: ytThumbUrl, isYouTubeThumbnail: true });
+    }
+
     const nowDate = new Date(nowMs());
-    const runningState: SnapshotMediaRehostState = {
+    const nowIso = nowDate.toISOString();
+    const isZeroWork = rawCandidates.length === 0;
+    const nextClaimState: SnapshotMediaRehostState = {
       snapshotId: input.snapshotId,
       contentHash: snapRow.content_hash,
       claimToken: activeClaimToken,
-      status: "running",
-      claimedAt: existingState?.claimedAt ?? nowDate.toISOString(),
-      leaseExpiresAt: new Date(
-        nowDate.getTime() + REHOST_CLAIM_LEASE_MS,
-      ).toISOString(),
+      status: isZeroWork ? "done" : "running",
+      claimedAt: existingState?.claimedAt ?? nowIso,
+      leaseExpiresAt: isZeroWork
+        ? nowIso
+        : new Date(nowDate.getTime() + REHOST_CLAIM_LEASE_MS).toISOString(),
       dispatchConfirmed: true,
-      completedAt: null,
+      completedAt: isZeroWork ? nowIso : null,
       rehostedCount:
         existingState !== null && existingState.snapshotId === input.snapshotId
           ? existingState.rehostedCount
@@ -1121,7 +1155,7 @@ export async function rehostSnapshotMedia(
       .set({
         metadata: {
           ...asPlainMetadata(docRow.metadata),
-          mediaRehost: runningState,
+          mediaRehost: nextClaimState,
         },
       })
       .where(
@@ -1132,20 +1166,24 @@ export async function rehostSnapshotMedia(
         ),
       );
 
+    if (isZeroWork) {
+      return { kind: "abort" as const, status: "noop" as const };
+    }
+
     return {
       kind: "loaded" as const,
-      docKind: docRow.kind,
       docCanonicalUrl: docRow.canonical_url,
-      docMetadata: docRow.metadata,
       markdownContent: snapRow.markdown_content,
-      sanitizedHtml: snapRow.sanitized_html,
       expectedContentHash: snapRow.content_hash,
       existingLinkCount,
       existingLinkedMediaByHash,
       priorFailedSet,
       priorFailedHashes,
       activeClaimToken,
-      priorRetryCount: runningState.retryCount,
+      priorRetryCount: nextClaimState.retryCount,
+      markdownUrlSet,
+      htmlUrlSet,
+      rawCandidates,
     };
   });
 
@@ -1153,39 +1191,7 @@ export async function rehostSnapshotMedia(
     return { status: loaded.status, snapshotId: input.snapshotId };
   }
 
-  const markdownUrls = extractMarkdownImageUrls(loaded.markdownContent);
-  const markdownUrlSet = new Set<string>(markdownUrls);
-  const htmlUrls =
-    loaded.sanitizedHtml !== null && loaded.sanitizedHtml.length > 0
-      ? extractHtmlImageUrls(loaded.sanitizedHtml, loaded.docCanonicalUrl)
-      : [];
-  const htmlUrlSet = new Set<string>(htmlUrls);
-  const allExternalUrls = Array.from(new Set([...markdownUrls, ...htmlUrls]));
-  const ytThumbUrl = readYouTubeThumbnailUrl(
-    loaded.docKind,
-    loaded.docMetadata,
-  );
-
-  const isPreviouslyFailed = (url: string): boolean =>
-    loaded.priorFailedSet.has(url) ||
-    loaded.priorFailedHashes.has(hashFailedUrl(url));
-
-  const rawCandidates: {
-    readonly url: string;
-    readonly isYouTubeThumbnail: boolean;
-  }[] = [];
-  for (const url of allExternalUrls) {
-    if (!isPreviouslyFailed(url)) {
-      rawCandidates.push({ url, isYouTubeThumbnail: false });
-    }
-  }
-  if (ytThumbUrl !== null && !isPreviouslyFailed(ytThumbUrl)) {
-    rawCandidates.push({ url: ytThumbUrl, isYouTubeThumbnail: true });
-  }
-
-  if (rawCandidates.length === 0) {
-    return { status: "noop", snapshotId: input.snapshotId };
-  }
+  const { markdownUrlSet, htmlUrlSet, rawCandidates } = loaded;
 
   const candidatesToProcess = rawCandidates.slice(0, maxCandidates);
   const unprocessedCandidates = rawCandidates.slice(candidatesToProcess.length);

@@ -2594,4 +2594,116 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
       .where(eq(documents.id, doc.documentId));
     expect(parseMediaRehostState(docRow?.metadata)?.retryCount).toBe(0);
   });
+
+  test("does not reopen a completed claim on repeat job delivery and settles zero-candidate claims to done", async () => {
+    const storage = createInMemoryStorage();
+    const doc = await seedSpaceDocSnap({
+      markdown: "![Missing](https://cdn.example/permanent-404-repeat.png)",
+      sanitizedHtml: null,
+    });
+
+    const claim = await claimSnapshotMediaRehost(spaceDb, {
+      spaceId: doc.spaceId,
+      documentId: doc.documentId,
+      snapshotId: doc.snapshotId,
+    });
+    expect(claim.claimed).toBe(true);
+    if (!claim.claimed) return;
+
+    const firstRun = await rehostSnapshotMedia(
+      {
+        spaceId: doc.spaceId,
+        documentId: doc.documentId,
+        snapshotId: doc.snapshotId,
+        claimToken: claim.claimToken,
+      },
+      {
+        spaceDb,
+        storage: storage.client,
+        fetchBinary: async (url) => {
+          throw new FetchFailed({
+            url,
+            code: "http_error",
+            reason: "HTTP 404",
+            retryable: false,
+          });
+        },
+      },
+    );
+    expect(firstRun.status).toBe("done");
+
+    const [afterFirst] = await spaceDb.db
+      .select({ metadata: documents.metadata })
+      .from(documents)
+      .where(eq(documents.id, doc.documentId));
+    const stateAfterFirst = parseMediaRehostState(afterFirst?.metadata);
+    expect(stateAfterFirst?.status).toBe("done");
+
+    const redelivery = await rehostSnapshotMedia(
+      {
+        spaceId: doc.spaceId,
+        documentId: doc.documentId,
+        snapshotId: doc.snapshotId,
+        claimToken: claim.claimToken,
+      },
+      {
+        spaceDb,
+        storage: storage.client,
+        fetchBinary: async () => {
+          throw new Error("should not fetch on redelivery of completed claim");
+        },
+      },
+    );
+    expect(redelivery.status).toBe("noop");
+
+    const [afterRedelivery] = await spaceDb.db
+      .select({ metadata: documents.metadata })
+      .from(documents)
+      .where(eq(documents.id, doc.documentId));
+    const stateAfterRedelivery = parseMediaRehostState(
+      afterRedelivery?.metadata,
+    );
+    expect(stateAfterRedelivery?.status).toBe("done");
+    expect(stateAfterRedelivery?.leaseExpiresAt).toBe(
+      stateAfterFirst?.leaseExpiresAt,
+    );
+
+    const nextClaim = await claimSnapshotMediaRehost(spaceDb, {
+      spaceId: doc.spaceId,
+      documentId: doc.documentId,
+      snapshotId: doc.snapshotId,
+    });
+    expect(nextClaim).toEqual({ claimed: false, reason: "already_done" });
+
+    const emptyDoc = await seedSpaceDocSnap({
+      markdown: "![SoonRemoved](https://cdn.example/soon-removed.png)",
+      sanitizedHtml: null,
+    });
+    const emptyClaim = await claimSnapshotMediaRehost(spaceDb, {
+      spaceId: emptyDoc.spaceId,
+      documentId: emptyDoc.documentId,
+      snapshotId: emptyDoc.snapshotId,
+    });
+    expect(emptyClaim.claimed).toBe(true);
+    if (!emptyClaim.claimed) return;
+    await spaceDb.db
+      .update(documentSnapshots)
+      .set({ markdownContent: "Pure text snapshot with no images." })
+      .where(eq(documentSnapshots.id, emptyDoc.snapshotId));
+    const emptyRun = await rehostSnapshotMedia(
+      {
+        spaceId: emptyDoc.spaceId,
+        documentId: emptyDoc.documentId,
+        snapshotId: emptyDoc.snapshotId,
+        claimToken: emptyClaim.claimToken,
+      },
+      { spaceDb, storage: storage.client },
+    );
+    expect(emptyRun.status).toBe("noop");
+    const [afterEmpty] = await spaceDb.db
+      .select({ metadata: documents.metadata })
+      .from(documents)
+      .where(eq(documents.id, emptyDoc.documentId));
+    expect(parseMediaRehostState(afterEmpty?.metadata)?.status).toBe("done");
+  });
 });
