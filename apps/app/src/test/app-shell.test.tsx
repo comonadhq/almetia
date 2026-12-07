@@ -164,11 +164,11 @@ describe("AppShell collapsible sidebar, hotkeys, Drawer resize, and CI selection
     const hrefs = desktopScope
       .getAllByRole("link")
       .map((link) => link.getAttribute("href"));
-    expect(hrefs).not.toContain("/feeds");
+    expect(hrefs).toContain("/feeds");
     expect(hrefs).not.toContain("/review");
-    expect(hrefs).not.toContain("/search");
+    expect(hrefs).toContain("/search");
     expect(hrefs).toContain("/recall");
-    expect(hrefs).toContain("/brain");
+    expect(hrefs).not.toContain("/brain");
     expect(hrefs).toContain("/import");
 
     expect(desktopScope.getByText("4")).toBeTruthy();
@@ -192,7 +192,7 @@ describe("AppShell collapsible sidebar, hotkeys, Drawer resize, and CI selection
     expect(paletteInput).toBeTruthy();
 
     await user.type(paletteInput, "rss");
-    expect(screen.getByRole("option", { name: /Import/ })).toBeTruthy();
+    expect(screen.getByRole("option", { name: /Feeds/ })).toBeTruthy();
 
     fireEvent.keyDown(paletteInput, { key: "k", code: "KeyK", ctrlKey: true });
     await waitFor(() => {

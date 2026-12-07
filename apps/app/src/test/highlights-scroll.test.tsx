@@ -73,34 +73,34 @@ describe("Highlights visibility and AppShell scroll layout", () => {
           },
         });
       }
-      if (url.includes("/trpc/recall.dailyGet")) {
-        return trpcOk({ cards: [], totalDue: 0 });
-      }
-      if (url.includes("/trpc/highlights.list")) {
+      if (url.includes("/trpc/today.summary")) {
         return trpcOk({
-          highlights: [
+          generatedAt: "2026-12-02T00:00:00.000Z",
+          review: {
+            seed: 20261202,
+            totalDueRecall: 0,
+            recall: [],
+            rediscover: [],
+            reflect: [],
+          },
+          inbox: { count: 0, items: [] },
+          continueReading: [],
+          recentHighlights: [
             {
               id: "11111111-1111-4111-8111-111111111111",
               documentId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+              sourceTitle: "Great Britain Grid Report",
               text: longPassage,
               note: null,
-              color: "yellow",
-              locationStart: null,
               provenance: null,
               attributedTo: null,
               attributedWork: null,
-              attributedUrl: null,
-              attributedLocator: null,
-              convertedFromDocumentId: null,
-              anchor: null,
-              isFavorite: false,
               createdAt: "2026-12-01T10:00:00.000Z",
             },
           ],
+          projects: [],
+          recentCaptures: [],
         });
-      }
-      if (url.includes("/trpc/projects.list")) {
-        return trpcOk({ projects: [] });
       }
       throw new Error(`Unexpected request: ${url}`);
     });

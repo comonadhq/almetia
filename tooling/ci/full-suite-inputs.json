@@ -80,6 +80,8 @@
       "tooling/e2e/ui-smoke-routes-tools.spec.ts",
       "apps/app/src/app/**/recall/**",
       "apps/app/src/app/**/brain/**",
+      "apps/app/src/app/**/feeds/**",
+      "apps/app/src/app/**/search/**",
       "apps/app/src/app/**/import/**",
       "apps/app/src/app/**/settings/**",
       "apps/app/src/components/recall/**",

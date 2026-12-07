@@ -12,6 +12,7 @@ import {
 } from "@almetia/db";
 import { AiService, FakeAiLayer } from "@almetia/domain-ai";
 import {
+  derivePlaceholderTitleFromUrl,
   makeGuardedWebFetchLayer,
   WebFetchService,
 } from "@almetia/domain-ingestion";
@@ -983,6 +984,194 @@ describe("apps/tasks cacheDocumentUrlTask [control:cache-terminal]", () => {
     expect(stalledDocAfter).toEqual({
       fetchStatus: "ready",
       fetchError: null,
+    });
+  });
+
+  describe("locked-row placeholder titles [control:b02-slug-title-replace]", () => {
+    const EXTRACTED_TITLE = "Extracted B02 Title";
+    const pageHtml = (title: string | null) =>
+      `<!doctype html><html><head>${title === null ? "" : `<title>${title}</title>`}</head><body><article>${title === null ? "" : `<h1>${title}</h1>`}<p>${FIXTURE_PAGES[0]?.body ?? ""}</p></article></body></html>`;
+    const staticLayer = (html: string) =>
+      Layer.succeed(WebFetchService, { fetchHtml: async () => html });
+
+    async function seedPending(
+      title: string,
+      canonicalUrl: string,
+      metadata: Record<string, unknown> = { titleSource: "url_fallback" },
+    ): Promise<string> {
+      const [row] = await spaceDb.db
+        .insert(documents)
+        .values({
+          spaceId,
+          kind: "web",
+          title,
+          canonicalUrl,
+          fetchStatus: "pending",
+          metadata,
+        })
+        .returning({ id: documents.id });
+      if (row === undefined) throw new Error("Expected seeded Document");
+      return row.id;
+    }
+
+    async function readTitleAndMetadata(documentId: string) {
+      const [row] = await spaceDb.db
+        .select({
+          title: documents.title,
+          author: documents.author,
+          metadata: documents.metadata,
+        })
+        .from(documents)
+        .where(eq(documents.id, documentId));
+      return row;
+    }
+
+    const slugUrl = "https://fixtures.almetia.test/b02-slug/some-article";
+    const hostUrl = "https://fixtures.almetia.test/b02-host/some-article";
+    const longUrl = `https://fixtures.almetia.test/b02-long/${"a".repeat(290)}`;
+
+    test.each([
+      [
+        "derived slug fallback",
+        derivePlaceholderTitleFromUrl(slugUrl),
+        slugUrl,
+      ],
+      ["bare hostname fallback", "fixtures.almetia.test", hostUrl],
+      [
+        "300-character slice of an over-300-character URL",
+        longUrl.slice(0, 300),
+        longUrl,
+      ],
+    ])(
+      "replaces the %s with the extracted title and records titleSource extracted",
+      async (_name, title, canonicalUrl) => {
+        const documentId = await seedPending(title, canonicalUrl);
+
+        const settled = await executeCacheDocumentUrl(
+          { spaceId, documentId },
+          { spaceDb, webFetchLayer: staticLayer(pageHtml(EXTRACTED_TITLE)) },
+        );
+
+        expect(settled.status).toBe("ready");
+        const after = await readTitleAndMetadata(documentId);
+        expect(after?.title).toBe(EXTRACTED_TITLE);
+        expect(after?.metadata).toMatchObject({ titleSource: "extracted" });
+      },
+    );
+
+    test("keeps the fallback title when the page has no title and the extractor falls back to the URL", async () => {
+      const url = "https://fixtures.almetia.test/b02-untitled/some-article";
+      const title = derivePlaceholderTitleFromUrl(url);
+      const documentId = await seedPending(title, url);
+
+      const settled = await executeCacheDocumentUrl(
+        { spaceId, documentId },
+        { spaceDb, webFetchLayer: staticLayer(pageHtml(null)) },
+      );
+
+      expect(settled.status).toBe("ready");
+      const after = await readTitleAndMetadata(documentId);
+      expect(after?.title).toBe(title);
+      expect(after?.metadata).toMatchObject({ titleSource: "url_fallback" });
+    });
+
+    test("preserves a title the user renames while the fetch is in flight", async () => {
+      const url = "https://fixtures.almetia.test/b02-rename/some-article";
+      const documentId = await seedPending(
+        derivePlaceholderTitleFromUrl(url),
+        url,
+      );
+
+      let notifyFetchStarted: (() => void) | undefined;
+      const fetchStarted = new Promise<void>((resolve) => {
+        notifyFetchStarted = resolve;
+      });
+      let releaseFetch: (() => void) | undefined;
+      const fetchGate = new Promise<void>((resolve) => {
+        releaseFetch = resolve;
+      });
+      const gatedLayer = Layer.succeed(WebFetchService, {
+        fetchHtml: async () => {
+          notifyFetchStarted?.();
+          await fetchGate;
+          return pageHtml(EXTRACTED_TITLE);
+        },
+      });
+
+      const runPromise = executeCacheDocumentUrl(
+        { spaceId, documentId },
+        { spaceDb, webFetchLayer: gatedLayer },
+      );
+      await fetchStarted;
+      await spaceDb.db
+        .update(documents)
+        .set({ title: "My Custom Reading Title" })
+        .where(eq(documents.id, documentId));
+      releaseFetch?.();
+      const settled = await runPromise;
+
+      expect(settled.status).toBe("ready");
+      const after = await readTitleAndMetadata(documentId);
+      expect(after?.title).toBe("My Custom Reading Title");
+      expect(after?.metadata).not.toMatchObject({ titleSource: "extracted" });
+    });
+
+    test("preserves an explicit user title even when it equals the bare hostname", async () => {
+      const url = "https://fixtures.almetia.test/b02-explicit-host/article";
+      const documentId = await seedPending("fixtures.almetia.test", url, {
+        titleSource: "user",
+      });
+
+      const settled = await executeCacheDocumentUrl(
+        { spaceId, documentId },
+        { spaceDb, webFetchLayer: staticLayer(pageHtml(EXTRACTED_TITLE)) },
+      );
+
+      expect(settled.status).toBe("ready");
+      const after = await readTitleAndMetadata(documentId);
+      expect(after?.title).toBe("fixtures.almetia.test");
+      expect(after?.metadata).toMatchObject({ titleSource: "user" });
+    });
+
+    test("preserves an author edited while the fetch is in flight", async () => {
+      const url = "https://fixtures.almetia.test/b02-author-rename/article";
+      const documentId = await seedPending(
+        derivePlaceholderTitleFromUrl(url),
+        url,
+      );
+
+      let notifyFetchStarted: (() => void) | undefined;
+      const fetchStarted = new Promise<void>((resolve) => {
+        notifyFetchStarted = resolve;
+      });
+      let releaseFetch: (() => void) | undefined;
+      const fetchGate = new Promise<void>((resolve) => {
+        releaseFetch = resolve;
+      });
+      const authoredHtml = `<!doctype html><html><head><title>${EXTRACTED_TITLE}</title><meta name="author" content="Extracted Author"></head><body><article><h1>${EXTRACTED_TITLE}</h1><p>${FIXTURE_PAGES[0]?.body ?? ""}</p></article></body></html>`;
+      const gatedLayer = Layer.succeed(WebFetchService, {
+        fetchHtml: async () => {
+          notifyFetchStarted?.();
+          await fetchGate;
+          return authoredHtml;
+        },
+      });
+
+      const runPromise = executeCacheDocumentUrl(
+        { spaceId, documentId },
+        { spaceDb, webFetchLayer: gatedLayer },
+      );
+      await fetchStarted;
+      await spaceDb.db
+        .update(documents)
+        .set({ author: "User Mid-Fetch Author" })
+        .where(eq(documents.id, documentId));
+      releaseFetch?.();
+      const settled = await runPromise;
+
+      expect(settled.status).toBe("ready");
+      const after = await readTitleAndMetadata(documentId);
+      expect(after?.author).toBe("User Mid-Fetch Author");
     });
   });
 });

@@ -7,12 +7,30 @@ declare global {
   var __UI_SDK_STRICT__: boolean | undefined;
 }
 
-export const testNavigation = {
+export const testNavigation: {
+  pathname: string;
+  params: Record<string, string>;
+  pushed: string[];
+  redirected: string[];
+  searchParams: URLSearchParams;
+} = {
   pathname: "/",
-  params: {} as Record<string, string>,
-  pushed: [] as string[],
+  params: {},
+  pushed: [],
+  redirected: [],
   searchParams: new URLSearchParams(),
 };
+
+export class TestNextRedirectError extends Error {
+  readonly target: string;
+  readonly permanent: boolean;
+  constructor(target: string, permanent: boolean) {
+    super(`NEXT_REDIRECT:${target}`);
+    this.name = "TestNextRedirectError";
+    this.target = target;
+    this.permanent = permanent;
+  }
+}
 
 let initialized = false;
 
@@ -153,6 +171,14 @@ export function ensureDom(): void {
     useParams: () => testNavigation.params,
     usePathname: () => testNavigation.pathname,
     useSearchParams: () => testNavigation.searchParams,
+    redirect: (href: string): never => {
+      testNavigation.redirected.push(href);
+      throw new TestNextRedirectError(href, false);
+    },
+    permanentRedirect: (href: string): never => {
+      testNavigation.redirected.push(href);
+      throw new TestNextRedirectError(href, true);
+    },
     useRouter: () => ({
       push: (href: string) => {
         testNavigation.pushed.push(href);

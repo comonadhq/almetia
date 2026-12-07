@@ -1,0 +1,50 @@
+{
+  "version": 1,
+  "specs": ["formal/b02-navigation-contract.md"],
+  "tests": [
+    "packages/domain-ingestion/src/telegram.test.ts",
+    "apps/tasks/src/trigger/documents.test.ts",
+    "packages/schemas/src/today.test.ts",
+    "apps/api/src/doors.test.ts",
+    "apps/app/src/test/today-navigation.test.tsx",
+    "tooling/parity/doors.test.ts",
+    "tooling/ui-controls.test.ts"
+  ],
+  "links": [
+    {
+      "criterion": "B02-TITLE-1",
+      "controls": ["b02-slug-title-unit", "b02-slug-title-replace"]
+    },
+    {
+      "criterion": "B02-TODAY-1",
+      "controls": [
+        "b02-today-review-unit",
+        "b02-today-review-parity",
+        "b02-today-doors-rls",
+        "b02-today-view-ui",
+        "parity-doors"
+      ]
+    },
+    {
+      "criterion": "B02-VIEWS-1",
+      "controls": [
+        "b02-library-cursor-schema",
+        "b02-library-filters",
+        "b02-library-view-ui",
+        "raw-controls"
+      ]
+    }
+  ],
+  "exemptions": [
+    {
+      "control": "cache-terminal",
+      "kind": "regression",
+      "reason": "Preserves the existing URL cache terminal-state contract in documents.test.ts."
+    },
+    {
+      "control": "door-auth-parity",
+      "kind": "regression",
+      "reason": "Preserves the existing rate-limit and malformed-JSON door contract in doors.test.ts."
+    }
+  ]
+}

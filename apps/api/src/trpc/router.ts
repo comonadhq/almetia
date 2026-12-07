@@ -33,7 +33,11 @@ import {
   spaces,
   withSpaceTransaction,
 } from "@almetia/db";
-import { parseYouTubeVideoUrl } from "@almetia/domain-ingestion";
+import {
+  parseYouTubeVideoUrl,
+  TITLE_SOURCE_URL_FALLBACK,
+  TITLE_SOURCE_USER,
+} from "@almetia/domain-ingestion";
 import { findRelatedHighlights, hybridSearch } from "@almetia/domain-retrieval";
 import { dispatchJob, type JobError, type JobTransport } from "@almetia/jobs";
 import { logError } from "@almetia/logger";
@@ -70,10 +74,12 @@ import {
   type Citation,
   CreateRecallCardInputSchema,
   DailyReviewQueryInputSchema,
+  decodeDocumentListCursor,
   DigestPreviewInputSchema,
   DigestSendTestInputSchema,
   DismissSuggestionInputSchema,
   DocumentProgressUpdateInputSchema,
+  encodeDocumentListCursor,
   ExportCreateInputSchema,
   ExportRestoreInputSchema,
   FeedIdInputSchema,
@@ -89,6 +95,7 @@ import {
   LearningBulkPauseProjectInputSchema,
   LearningListEnrolmentsInputSchema,
   LearningSetEnrolmentInputSchema,
+  ListDocumentsInputSchema,
   ListPendingAgentReviewsInputSchema,
   MAX_CAPTURE_UPLOAD_BYTES,
   NoteBacklinksInputSchema,
@@ -118,6 +125,7 @@ import {
   SuggestInboxItemsInputSchema,
   SYNC_PUSH_WRITE_SCOPES,
   SyncPushInputSchema,
+  TodaySummaryInputSchema,
   TriageStateSchema,
   validateAgentEvidence,
   WeeklyLoopInputSchema,
@@ -258,6 +266,7 @@ import {
   suggestProjectsForItem,
 } from "../services/routing";
 import { pullSpaceDelta, pushSpaceOps } from "../services/sync";
+import { fetchTodaySummary } from "../services/today";
 import { createTRPCRouter, scopedProcedure, TargetConflictCause } from "./init";
 
 async function resetFailedDocumentToPending(
@@ -409,12 +418,6 @@ function toRetryDocumentView(document: CanonicalUrlDocumentRow) {
 }
 
 const EmptyInputSchema = z.strictObject({});
-
-const ListDocumentsInputSchema = z.strictObject({
-  readingStatus: TriageStateSchema.optional(),
-  brainStatus: BrainStateSchema.optional(),
-  limit: z.coerce.number().int().min(1).max(100).default(25),
-});
 
 const GetDocumentInputSchema = z.strictObject({
   documentId: z.uuid(),
@@ -1898,7 +1901,7 @@ export const appRouter = createTRPCRouter({
           tool: "documents_list",
           title: "List Documents",
           description:
-            "Lists Documents in the active Space filtered by readingStatus and brainStatus.",
+            "Lists Documents in the active Space, newest update first, filtered by readingStatus, brainStatus, and kind. Set excludeDiscarded to drop discarded Documents. Pass nextCursor back as cursor to read the next page.",
           readOnly: true,
         },
         scope: "documents:read",
@@ -1907,6 +1910,16 @@ export const appRouter = createTRPCRouter({
       })
       .input(ListDocumentsInputSchema.default({ limit: 25 }))
       .query(async ({ ctx, input }) => {
+        const decodedCursor =
+          input.cursor !== undefined
+            ? decodeDocumentListCursor(input.cursor)
+            : null;
+        if (input.cursor !== undefined && decodedCursor === null) {
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message: "Invalid Document list cursor",
+          });
+        }
         const layer = makeSpaceDbLayer(ctx.spaceDb);
         const result = await runDomainEffect(
           withSpaceTxEffect(sessionClaimsForPrincipal(ctx.principal), (tx) =>
@@ -1922,6 +1935,17 @@ export const appRouter = createTRPCRouter({
               }
               if (input.brainStatus !== undefined) {
                 conditions.push(eq(documents.brainStatus, input.brainStatus));
+              }
+              if (input.kind !== undefined) {
+                conditions.push(eq(documents.kind, input.kind));
+              }
+              if (input.excludeDiscarded === true) {
+                conditions.push(ne(documents.readingStatus, "discarded"));
+              }
+              if (decodedCursor !== null) {
+                conditions.push(
+                  sql`(${documents.updatedAt}, ${documents.id}) < (${decodedCursor.updatedAt}::timestamptz, ${decodedCursor.id}::uuid)`,
+                );
               }
               return tx
                 .select({
@@ -1940,11 +1964,12 @@ export const appRouter = createTRPCRouter({
                   syncSeq: documents.syncSeq,
                   createdAt: documents.createdAt,
                   updatedAt: documents.updatedAt,
+                  cursorUpdatedAt: sql<string>`to_char(${documents.updatedAt} at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
                 })
                 .from(documents)
                 .where(and(...conditions))
-                .orderBy(desc(documents.updatedAt))
-                .limit(input.limit);
+                .orderBy(desc(documents.updatedAt), desc(documents.id))
+                .limit(input.limit + 1);
             }),
           ),
           layer,
@@ -1955,12 +1980,21 @@ export const appRouter = createTRPCRouter({
             message: "Document query failed",
           });
         }
+        const page = result.value.slice(0, input.limit);
+        const lastRow = page.at(-1);
         return {
-          documents: result.value.map((row) => ({
+          documents: page.map(({ cursorUpdatedAt: _cursor, ...row }) => ({
             ...row,
             createdAt: row.createdAt.toISOString(),
             updatedAt: row.updatedAt.toISOString(),
           })),
+          nextCursor:
+            result.value.length > input.limit && lastRow !== undefined
+              ? encodeDocumentListCursor({
+                  updatedAt: lastRow.cursorUpdatedAt,
+                  id: lastRow.id,
+                })
+              : null,
         };
       }),
 
@@ -2518,6 +2552,10 @@ export const appRouter = createTRPCRouter({
                 saveOutcome = await resolveExisting(tx, existingMatch);
               } else {
                 const ytParsed = parseYouTubeVideoUrl(canonicalUrl);
+                const titleSource =
+                  input.title !== undefined
+                    ? TITLE_SOURCE_USER
+                    : TITLE_SOURCE_URL_FALLBACK;
                 const insertedRows = await tx
                   .insert(documents)
                   .values({
@@ -2528,15 +2566,16 @@ export const appRouter = createTRPCRouter({
                     readingStatus: input.readingStatus,
                     brainStatus: "none",
                     fetchStatus: "pending",
-                    ...(ytParsed.kind === "youtube_video"
-                      ? {
-                          metadata: {
+                    metadata: {
+                      titleSource,
+                      ...(ytParsed.kind === "youtube_video"
+                        ? {
                             provider: "youtube",
                             videoId: ytParsed.videoId,
                             hasTranscript: false,
-                          },
-                        }
-                      : {}),
+                          }
+                        : {}),
+                    },
                   })
                   .onConflictDoNothing()
                   .returning(CANONICAL_URL_DOCUMENT_FIELDS);
@@ -5628,6 +5667,56 @@ export const appRouter = createTRPCRouter({
             const unhandled: never = result.value;
             return unhandled;
           }
+        }
+      }),
+  }),
+
+  today: createTRPCRouter({
+    summary: scopedProcedure("recall:read")
+      .meta({
+        agentPolicy: { access: "owner_only" },
+        rest: { method: "GET", path: "/today/summary" },
+        mcp: {
+          tool: "today_summary",
+          title: "Get Today Summary",
+          description:
+            "Returns the owner's Today dashboard: the Space-wide daily Review plan identifiers (10 Recall, 5 Rediscover, 3 Reflect) with totalDueRecall, the Inbox count and preview, Continue Reading, recent Highlights with source titles, active Projects, and recent captures.",
+          readOnly: true,
+        },
+        scope: "recall:read",
+        lapsedAccess: "allow",
+        inputSchema: TodaySummaryInputSchema,
+      })
+      .input(TodaySummaryInputSchema.default({}))
+      .query(async ({ ctx }) => {
+        for (const scope of [
+          "documents:read",
+          "highlights:read",
+          "projects:read",
+          "capture:read",
+        ] as const) {
+          if (!principalHasScope(ctx.principal, scope)) {
+            throw new TRPCError({
+              code: "FORBIDDEN",
+              message: `Missing required scope: ${scope}`,
+            });
+          }
+        }
+        try {
+          return await fetchTodaySummary(
+            ctx.spaceDb,
+            ctx.principal,
+            new Date(),
+          );
+        } catch (error) {
+          logError("today.summary_failed", {
+            spaceId: ctx.principal.spaceId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Today summary query failed",
+          });
         }
       }),
   }),

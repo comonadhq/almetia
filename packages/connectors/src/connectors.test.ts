@@ -1,10 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import { normalizeBookKey, normalizeImportBatch } from "./canonical";
+import { parseInstapaperCsv, parseInstapaperHtml } from "./instapaper";
 import { parseKindleClippings } from "./kindle-clippings";
 import {
   parseKindleNotebookBooksHtml,
   parseKindleNotebookHighlightsHtml,
 } from "./kindle-cloud";
+import { parsePocketCsv, parsePocketHtml } from "./pocket";
 import {
   parseReadwiseCsv,
   parseReadwiseReaderV3,
@@ -194,5 +196,45 @@ describe("@almetia/connectors", () => {
     expect(normalized.documents[0]?.highlights[0]?.externalId).toBe(
       "readwise:v2:77701",
     );
+  });
+
+  test("marks Pocket and Instapaper fallback titles with titleSource url_fallback only when raw title is empty", () => {
+    const pocketHtml = parsePocketHtml(
+      `<h1>Unread</h1><a href="https://example.com/no-title"></a><a href="https://example.com/titled">Real Pocket Title</a>`,
+    );
+    expect(pocketHtml.documents[0]?.title).toBe("example.com");
+    expect(pocketHtml.documents[0]?.titleSource).toBe("url_fallback");
+    expect(pocketHtml.documents[1]?.title).toBe("Real Pocket Title");
+    expect(pocketHtml.documents[1]?.titleSource).toBeUndefined();
+
+    const pocketCsv = parsePocketCsv(
+      [
+        "title,url,tags,status",
+        ",https://news.example.org/a,,unread",
+        "Named CSV,https://news.example.org/b,,unread",
+      ].join("\n"),
+    );
+    expect(pocketCsv.documents[0]?.titleSource).toBe("url_fallback");
+    expect(pocketCsv.documents[1]?.titleSource).toBeUndefined();
+
+    const instapaperCsv = parseInstapaperCsv(
+      [
+        "URL,Title,Selection,Folder,Timestamp,Tags",
+        "https://blog.example.net/x,,,Unread,,",
+        "https://blog.example.net/y,Named Instapaper,,Unread,,",
+      ].join("\n"),
+    );
+    expect(instapaperCsv.documents[0]?.title).toBe("blog.example.net");
+    expect(instapaperCsv.documents[0]?.titleSource).toBe("url_fallback");
+    expect(instapaperCsv.documents[1]?.titleSource).toBeUndefined();
+
+    const instapaperHtml = parseInstapaperHtml(
+      `<h1>Unread</h1><a href="https://notes.example.io/p">   </a><a href="https://notes.example.io/q">Explicit HTML Title</a>`,
+    );
+    expect(instapaperHtml.documents[0]?.titleSource).toBe("url_fallback");
+    expect(instapaperHtml.documents[1]?.titleSource).toBeUndefined();
+
+    const normalized = normalizeImportBatch(pocketHtml);
+    expect(normalized.documents[0]?.titleSource).toBe("url_fallback");
   });
 });

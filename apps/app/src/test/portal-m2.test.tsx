@@ -152,9 +152,6 @@ describe("B07 portal M2 regression guards", () => {
     let resolveSearch: ((response: Response) => void) | undefined;
 
     installFetchMock((url) => {
-      if (url.includes("/trpc/notes.list")) {
-        return trpcOk({ notes: [] });
-      }
       if (url.includes("/trpc/projects.list")) {
         return trpcOk({ projects: [projectA, projectB] });
       }
@@ -166,9 +163,8 @@ describe("B07 portal M2 regression guards", () => {
       throw new Error(`Unexpected request: ${url}`);
     });
 
-    const { default: SecondBrainPage } =
-      await import("../app/(portal)/brain/page");
-    render(<SecondBrainPage />);
+    const { default: SearchPage } = await import("../app/(portal)/search/page");
+    render(<SearchPage />);
 
     const queryInput = screen.getByRole("textbox", { name: "Search query" });
     await user.type(queryInput, "metis");
@@ -536,23 +532,13 @@ describe("B07 portal M2 regression guards", () => {
     ).toHaveProperty("value", hlB.text);
   });
 
-  test("Today displays the true totalDue count when more than 5 Recall Cards are due", async () => {
-    const previewCards = Array.from({ length: 5 }, (_, idx) => ({
-      id: `50000000-0000-4000-8000-${String(idx + 1).padStart(12, "0")}`,
-      mode: "cloze" as const,
-      front: `Due card ${String(idx + 1)}`,
-      back: null,
-      dueAt: "2026-11-30T09:00:00.000Z",
-      reps: 1,
-      lapses: 0,
-      stability: 2,
-      difficulty: 5,
-      state: 2,
-      highlightId: null,
-      highlightNote: null,
-      documentId: null,
-      documentTitle: null,
-      documentAuthor: null,
+  test("Today displays the true dueTotal and totalDueRecall counts from today.summary", async () => {
+    const recallEntries = Array.from({ length: 6 }, (_, idx) => ({
+      cardId: `50000000-0000-4000-8000-${String(idx + 1).padStart(12, "0")}`,
+      subject: {
+        kind: "highlight" as const,
+        highlightId: `51000000-0000-4000-8000-${String(idx + 1).padStart(12, "0")}`,
+      },
     }));
 
     installFetchMock((url) => {
@@ -597,14 +583,22 @@ describe("B07 portal M2 regression guards", () => {
           },
         });
       }
-      if (url.includes("/trpc/recall.dailyGet")) {
-        return trpcOk({ cards: previewCards, totalDue: 6 });
-      }
-      if (url.includes("/trpc/highlights.list")) {
-        return trpcOk({ highlights: [] });
-      }
-      if (url.includes("/trpc/projects.list")) {
-        return trpcOk({ projects: [] });
+      if (url.includes("/trpc/today.summary")) {
+        return trpcOk({
+          generatedAt: "2026-12-02T00:00:00.000Z",
+          review: {
+            seed: 20261202,
+            totalDueRecall: 12,
+            recall: recallEntries,
+            rediscover: [],
+            reflect: [],
+          },
+          inbox: { count: 0, items: [] },
+          continueReading: [],
+          recentHighlights: [],
+          projects: [],
+          recentCaptures: [],
+        });
       }
       throw new Error(`Unexpected request: ${url}`);
     });
@@ -614,7 +608,8 @@ describe("B07 portal M2 regression guards", () => {
 
     await waitFor(() => {
       expect(screen.getByText("6 due")).toBeTruthy();
-      expect(screen.getByText("6 cards ready for review")).toBeTruthy();
+      expect(screen.getByText("6 items ready for review")).toBeTruthy();
+      expect(screen.getByText("12 total Recall cards due")).toBeTruthy();
     });
   });
 

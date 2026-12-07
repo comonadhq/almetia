@@ -28,6 +28,7 @@ import {
   DigestSendTestResultSchema,
   type DismissSuggestionOutput,
   DismissSuggestionOutputSchema,
+  type DocumentKind,
   type ExportBundleV1,
   ExportBundleV1Schema,
   type ExportManifestV1,
@@ -94,6 +95,8 @@ import {
   TelegramStatusSchema,
   type TelegramUnlinkResult,
   TelegramUnlinkResultSchema,
+  type TodaySummary,
+  TodaySummarySchema,
   type TriageState,
   TriageStateSchema,
   type WeeklyLoopMetrics,
@@ -172,6 +175,7 @@ export type DocumentItem = z.infer<typeof DocumentItemSchema>;
 
 export const DocumentListResponseSchema = z.object({
   documents: z.array(DocumentItemSchema),
+  nextCursor: z.string().nullable().optional().default(null),
 });
 export type DocumentListResponse = z.infer<typeof DocumentListResponseSchema>;
 
@@ -852,6 +856,9 @@ async function runTrpc<T>(
 export interface TriageFilter {
   readonly readingStatus?: TriageState;
   readonly brainStatus?: BrainState;
+  readonly kind?: DocumentKind;
+  readonly excludeDiscarded?: boolean;
+  readonly cursor?: string;
   readonly limit?: number;
 }
 
@@ -866,12 +873,23 @@ export function fetchTriageQueue(
     ...(filter.brainStatus !== undefined
       ? { brainStatus: filter.brainStatus }
       : {}),
+    ...(filter.kind !== undefined ? { kind: filter.kind } : {}),
+    ...(filter.excludeDiscarded !== undefined
+      ? { excludeDiscarded: filter.excludeDiscarded }
+      : {}),
+    ...(filter.cursor !== undefined ? { cursor: filter.cursor } : {}),
     ...(filter.limit !== undefined ? { limit: filter.limit } : {}),
   };
   return runTrpc(
     () => client.trpc.documents.list.query(input),
     DocumentListResponseSchema,
   );
+}
+
+export function fetchTodaySummary(
+  client: AlmetiaApiClient,
+): Promise<TodaySummary> {
+  return runTrpc(() => client.trpc.today.summary.query({}), TodaySummarySchema);
 }
 
 export function getDocumentDetail(

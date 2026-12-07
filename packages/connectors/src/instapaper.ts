@@ -119,6 +119,7 @@ export function parseInstapaperCsv(csv: string): CanonicalImportBatch {
     string,
     {
       title: string;
+      usedFallbackTitle: boolean;
       folder: string;
       tags: Set<string>;
       highlights: CanonicalHighlight[];
@@ -136,8 +137,10 @@ export function parseInstapaperCsv(csv: string): CanonicalImportBatch {
 
     let entry = byUrl.get(url);
     if (entry === undefined) {
+      const usedFallbackTitle = rawTitle.length === 0;
       entry = {
-        title: rawTitle.length > 0 ? rawTitle : fallbackTitleFromUrl(url),
+        title: usedFallbackTitle ? fallbackTitleFromUrl(url) : rawTitle,
+        usedFallbackTitle,
         folder,
         tags: new Set<string>(rowTags),
         highlights: [],
@@ -145,6 +148,10 @@ export function parseInstapaperCsv(csv: string): CanonicalImportBatch {
       };
       byUrl.set(url, entry);
     } else {
+      if (entry.usedFallbackTitle && rawTitle.length > 0) {
+        entry.title = rawTitle;
+        entry.usedFallbackTitle = false;
+      }
       for (const tag of rowTags) {
         entry.tags.add(tag);
       }
@@ -187,6 +194,9 @@ export function parseInstapaperCsv(csv: string): CanonicalImportBatch {
       externalId: `instapaper:${url}`,
       kind: "web",
       title: entry.title.slice(0, 500),
+      ...(entry.usedFallbackTitle
+        ? { titleSource: "url_fallback" as const }
+        : {}),
       author: null,
       canonicalUrl: url,
       asin: null,
@@ -223,7 +233,8 @@ export function parseInstapaperHtml(html: string): CanonicalImportBatch {
     seenUrls.add(url);
 
     const rawTitle = (node.textContent ?? "").replace(/\s+/g, " ").trim();
-    const title = rawTitle.length > 0 ? rawTitle : fallbackTitleFromUrl(url);
+    const usedFallbackTitle = rawTitle.length === 0;
+    const title = usedFallbackTitle ? fallbackTitleFromUrl(url) : rawTitle;
     const { readingStatus, brainStatus } = mapInstapaperFolder(
       currentFolder,
       false,
@@ -233,6 +244,7 @@ export function parseInstapaperHtml(html: string): CanonicalImportBatch {
       externalId: `instapaper:${url}`,
       kind: "web",
       title: title.slice(0, 500),
+      ...(usedFallbackTitle ? { titleSource: "url_fallback" as const } : {}),
       author: null,
       canonicalUrl: url,
       asin: null,

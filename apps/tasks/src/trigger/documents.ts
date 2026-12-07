@@ -20,8 +20,10 @@ import {
   extractUrl,
   type FetchSettled,
   IngestionError,
+  isPlaceholderDocumentTitle,
   makeDefaultWebFetchLayer,
   sanitize,
+  TITLE_SOURCE_EXTRACTED,
   type WebFetchService,
 } from "@almetia/domain-ingestion";
 import {
@@ -253,7 +255,6 @@ type ClaimResult =
   | { readonly kind: "missing_url"; readonly attempts: number }
   | {
       readonly kind: "claimed";
-      readonly title: string;
       readonly author: string | null;
       readonly canonicalUrl: string;
       readonly attempts: number;
@@ -314,7 +315,6 @@ export async function executeCacheDocumentUrl(
           ),
         )
         .returning({
-          title: documents.title,
           author: documents.author,
           canonicalUrl: documents.canonicalUrl,
           fetchAttempts: documents.fetchAttempts,
@@ -324,7 +324,6 @@ export async function executeCacheDocumentUrl(
       if (claimed !== undefined && claimed.canonicalUrl !== null) {
         return {
           kind: "claimed",
-          title: claimed.title,
           author: claimed.author,
           canonicalUrl: claimed.canonicalUrl,
           attempts: claimed.fetchAttempts,
@@ -655,14 +654,10 @@ export async function executeCacheDocumentUrl(
     readonly outcome: FetchSettled;
     readonly committed: boolean;
   }>(deps.spaceDb, { userId: ownerId, role: "authenticated" }, async (tx) => {
-    const isPlaceholderTitle =
-      claim.title === claim.canonicalUrl ||
-      (extracted.documentKind === "video" &&
-        claim.title === "watch (www.youtube.com)");
-    const nextTitle = isPlaceholderTitle ? extracted.title : claim.title;
-
     const currentDocRows = await tx
       .select({
+        title: documents.title,
+        author: documents.author,
         metadata: documents.metadata,
         kind: documents.kind,
       })
@@ -693,6 +688,16 @@ export async function executeCacheDocumentUrl(
     }
 
     const existingMetadata = parseMetadataRecord(currentDoc.metadata);
+    const titleDecision = isPlaceholderDocumentTitle({
+      title: currentDoc.title,
+      canonicalUrl: claim.canonicalUrl,
+      documentKind: extracted.documentKind,
+      extractedTitle: extracted.title,
+      titleSource: existingMetadata.titleSource,
+    });
+    const nextTitle =
+      titleDecision.kind === "replace" ? titleDecision.title : currentDoc.title;
+
     const existingHasTranscript =
       extracted.documentKind === "video" &&
       existingMetadata.hasTranscript === true;
@@ -720,18 +725,25 @@ export async function executeCacheDocumentUrl(
               : {}),
           }
         : undefined;
+    const nextMetadata =
+      titleDecision.kind === "replace"
+        ? {
+            ...(mergedMetadata ?? existingMetadata),
+            titleSource: TITLE_SOURCE_EXTRACTED,
+          }
+        : mergedMetadata;
 
     const updatedRows = await tx
       .update(documents)
       .set({
         title: nextTitle,
-        author: claim.author ?? extracted.author,
+        author: currentDoc.author ?? extracted.author,
         fetchStatus: "ready",
         fetchError: null,
         ...(extracted.documentKind !== undefined
           ? { kind: extracted.documentKind }
           : {}),
-        ...(mergedMetadata !== undefined ? { metadata: mergedMetadata } : {}),
+        ...(nextMetadata !== undefined ? { metadata: nextMetadata } : {}),
         ...(!existingHasTranscript ? { wordCount: extracted.wordCount } : {}),
       })
       .where(
