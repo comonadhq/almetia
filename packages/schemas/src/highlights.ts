@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { decodeTimestampIdCursor, encodeTimestampIdCursor } from "./cursor";
 import type { Result } from "./result";
 
 export const HighlightProvenanceSchema = z.enum([
@@ -112,6 +113,42 @@ export const HighlightDeleteInputSchema = z.strictObject({
   id: z.uuid(),
 });
 export type HighlightDeleteInput = z.infer<typeof HighlightDeleteInputSchema>;
+
+export interface HighlightListCursor {
+  readonly createdAt: string;
+  readonly id: string;
+}
+
+export function encodeHighlightListCursor(cursor: HighlightListCursor): string {
+  return encodeTimestampIdCursor(cursor.createdAt, cursor.id);
+}
+
+export function decodeHighlightListCursor(
+  raw: string,
+): HighlightListCursor | null {
+  const decoded = decodeTimestampIdCursor(raw);
+  return decoded !== null ? { createdAt: decoded[0], id: decoded[1] } : null;
+}
+
+export const HighlightListCursorSchema = z
+  .string()
+  .min(1)
+  .max(512)
+  .refine((raw) => decodeHighlightListCursor(raw) !== null, {
+    message: "Invalid Highlight list cursor",
+  });
+
+export const ListHighlightsInputSchema = z.strictObject({
+  highlightId: z.uuid().optional(),
+  documentId: z.uuid().optional(),
+  projectId: z.uuid().optional(),
+  origin: z.enum(["document", "standalone"]).optional(),
+  provenance: HighlightProvenanceSchema.optional(),
+  query: z.string().trim().max(200).optional(),
+  cursor: HighlightListCursorSchema.optional(),
+  limit: z.coerce.number().int().min(1).max(100).default(50),
+});
+export type ListHighlightsInput = z.infer<typeof ListHighlightsInputSchema>;
 
 export type HighlightOrigin =
   | { readonly kind: "document"; readonly documentId: string }
