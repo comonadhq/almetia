@@ -990,3 +990,65 @@ export function inspectImageBytes(bytes: Uint8Array): ImageInspectionResult {
     message: "Unsupported or unrecognized image format",
   };
 }
+
+const StorageErrorPayloadSchema = z.object({
+  statusCode: z.union([z.number(), z.string()]).optional(),
+  error: z.string().optional(),
+  message: z.string().optional(),
+});
+
+export function encodeStorageKey(storageKey: string): string {
+  return storageKey
+    .split("/")
+    .map((segment) => encodeURIComponent(segment))
+    .join("/");
+}
+
+export function isStorageObjectNotFound(
+  status: number,
+  bodyText: string,
+): boolean {
+  if (status !== 400 && status !== 404) {
+    return false;
+  }
+
+  let parsedPayload: z.infer<typeof StorageErrorPayloadSchema> | null = null;
+  const trimmed = bodyText.trim();
+  if (trimmed.length > 0) {
+    try {
+      const raw: unknown = JSON.parse(trimmed);
+      const parsed = StorageErrorPayloadSchema.safeParse(raw);
+      if (parsed.success) {
+        parsedPayload = parsed.data;
+      }
+    } catch {
+      parsedPayload = null;
+    }
+  }
+
+  const errorText = (parsedPayload?.error ?? "").trim().toLowerCase();
+  const messageText = (parsedPayload?.message ?? "").trim().toLowerCase();
+  if (errorText.includes("bucket") || messageText.includes("bucket")) {
+    return false;
+  }
+
+  if (status === 404) {
+    return true;
+  }
+
+  if (parsedPayload === null) {
+    return false;
+  }
+
+  const statusCode =
+    parsedPayload.statusCode === undefined
+      ? null
+      : String(parsedPayload.statusCode).trim();
+  const isObjectMissingError =
+    errorText === "not_found" ||
+    errorText === "not found" ||
+    messageText === "object not found" ||
+    messageText === "the resource was not found";
+
+  return statusCode === "404" && isObjectMissingError;
+}

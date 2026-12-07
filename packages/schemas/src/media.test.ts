@@ -1,8 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import {
+  encodeStorageKey,
   exportMediaPathFor,
   formatMediaRef,
   inspectImageBytes,
+  isStorageObjectNotFound,
   MAX_MEDIA_BYTES,
   MediaCreateUploadInputSchema,
   MediaFinalizeInputSchema,
@@ -222,6 +224,47 @@ describe("Document Media schemas and binary inspection", () => {
     expect(exportMediaPathFor(mediaId, "image/avif")).toBe(
       "media/20000000-0000-4000-8000-00000000000b.avif",
     );
+    expect(encodeStorageKey("space a/media#1")).toBe("space%20a/media%231");
+  });
+
+  test("isStorageObjectNotFound distinguishes missing objects from missing buckets", () => {
+    expect(
+      isStorageObjectNotFound(
+        400,
+        JSON.stringify({
+          statusCode: "404",
+          error: "not_found",
+          message: "Object not found",
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      isStorageObjectNotFound(
+        404,
+        JSON.stringify({ statusCode: "404", message: "Object not found" }),
+      ),
+    ).toBe(true);
+    expect(
+      isStorageObjectNotFound(
+        400,
+        JSON.stringify({
+          statusCode: "404",
+          error: "Bucket not found",
+          message: "Bucket not found",
+        }),
+      ),
+    ).toBe(false);
+    expect(
+      isStorageObjectNotFound(
+        404,
+        JSON.stringify({
+          statusCode: "404",
+          error: "Bucket not found",
+          message: "Bucket not found",
+        }),
+      ),
+    ).toBe(false);
+    expect(isStorageObjectNotFound(400, "not_found raw text")).toBe(false);
   });
 
   test("rejects snapshotId without documentId on upload and finalize inputs", () => {

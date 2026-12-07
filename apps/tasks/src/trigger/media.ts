@@ -1,6 +1,10 @@
 import { bootSpaceDb, type SpaceDb } from "@almetia/db";
 import { logError, logInfo } from "@almetia/logger";
-import { MEDIA_BUCKET } from "@almetia/schemas";
+import {
+  encodeStorageKey,
+  isStorageObjectNotFound,
+  MEDIA_BUCKET,
+} from "@almetia/schemas";
 import { schedules } from "@trigger.dev/sdk/v3";
 import { almetiaDbQueue } from "./documents";
 
@@ -51,24 +55,6 @@ interface ClaimedPurgeRow {
   readonly attempts: number;
 }
 
-function encodeStorageKey(storageKey: string): string {
-  return storageKey
-    .split("/")
-    .map((segment) => encodeURIComponent(segment))
-    .join("/");
-}
-
-function isStorageNotFoundPayload(status: number, bodyText: string): boolean {
-  if (status === 404) return true;
-  if (status !== 400) return false;
-  const lowered = bodyText.toLowerCase();
-  return (
-    lowered.includes("not_found") ||
-    lowered.includes("object not found") ||
-    lowered.includes('"statuscode":"404"')
-  );
-}
-
 export function createStorageDeleteFn(input: {
   readonly supabaseUrl: string;
   readonly supabaseServiceRoleKey: string;
@@ -102,7 +88,7 @@ export function createStorageDeleteFn(input: {
     }
 
     const bodyText = await response.text().catch(() => "");
-    if (isStorageNotFoundPayload(response.status, bodyText)) {
+    if (isStorageObjectNotFound(response.status, bodyText)) {
       return { ok: true, alreadyAbsent: true };
     }
 

@@ -58,6 +58,22 @@ describe("media purge scheduled task [control:b06-media-purge-queue]", () => {
       new Response(JSON.stringify({ statusCode: "404", error: "not_found" }), {
         status: 400,
       }),
+      new Response(
+        JSON.stringify({
+          statusCode: "404",
+          error: "Bucket not found",
+          message: "Bucket not found",
+        }),
+        { status: 400 },
+      ),
+      new Response(
+        JSON.stringify({
+          statusCode: "404",
+          error: "Bucket not found",
+          message: "Bucket not found",
+        }),
+        { status: 404 },
+      ),
       new Response("Service Unavailable", { status: 503 }),
     ];
     let idx = 0;
@@ -91,6 +107,12 @@ describe("media purge scheduled task [control:b06-media-purge-queue]", () => {
     expect(await del("space-1/media-2")).toEqual({
       ok: true,
       alreadyAbsent: true,
+    });
+    expect(await del("space-1/media-bucket-400")).toMatchObject({
+      ok: false,
+    });
+    expect(await del("space-1/media-bucket-404")).toMatchObject({
+      ok: false,
     });
     expect(await del("space-1/media-3")).toMatchObject({
       ok: false,

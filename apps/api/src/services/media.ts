@@ -11,7 +11,9 @@ import {
 import {
   type DocumentMedia,
   DocumentMediaSchema,
+  encodeStorageKey,
   inspectImageBytes,
+  isStorageObjectNotFound,
   MAX_MEDIA_BYTES,
   MAX_MEDIA_PER_DOCUMENT,
   MEDIA_BUCKET,
@@ -99,13 +101,6 @@ export function resolveMediaStorageConfig(
   };
 }
 
-export function encodeStorageKey(storageKey: string): string {
-  return storageKey
-    .split("/")
-    .map((segment) => encodeURIComponent(segment))
-    .join("/");
-}
-
 function normalizeStorageUrl(baseUrl: string, rawPathOrUrl: string): string {
   if (
     rawPathOrUrl.startsWith("http://") ||
@@ -120,17 +115,6 @@ function normalizeStorageUrl(baseUrl: string, rawPathOrUrl: string): string {
     return `${baseUrl}/storage/v1${rawPathOrUrl}`;
   }
   return `${baseUrl}/storage/v1/${rawPathOrUrl}`;
-}
-
-function isStorageNotFoundPayload(status: number, bodyText: string): boolean {
-  if (status === 404) return true;
-  if (status !== 400) return false;
-  const lowered = bodyText.toLowerCase();
-  return (
-    lowered.includes("not_found") ||
-    lowered.includes("object not found") ||
-    lowered.includes('"statuscode":"404"')
-  );
 }
 
 function upstreamStatusFromHttp(status: number): 502 | 503 {
@@ -272,7 +256,7 @@ async function downloadStorageObjectBounded(
 
   if (!response.ok) {
     const bodyText = await response.text().catch(() => "");
-    if (isStorageNotFoundPayload(response.status, bodyText)) {
+    if (isStorageObjectNotFound(response.status, bodyText)) {
       return {
         ok: false,
         kind: "not_found",
@@ -484,7 +468,7 @@ export async function deleteStorageObject(
   }
 
   const bodyText = await response.text().catch(() => "");
-  if (isStorageNotFoundPayload(response.status, bodyText)) {
+  if (isStorageObjectNotFound(response.status, bodyText)) {
     return { ok: true, alreadyAbsent: true };
   }
 
