@@ -1042,7 +1042,7 @@ export async function rehostSnapshotMedia(
         : randomUUID());
 
     const linkCountRows = await tx.execute<{ readonly count: number }>(sql`
-      select count(*)::int as count
+      select count(distinct media_id)::int as count
       from public.document_media_links
       where space_id = ${input.spaceId}::uuid
         and document_id = ${input.documentId}::uuid
@@ -1709,7 +1709,7 @@ export async function rehostSnapshotMedia(
       const nextMarkdown = finalRewriteResult.markdown;
       const nextContentHash = sha256HexText(nextMarkdown);
       const linkCountRows = await tx.execute<{ readonly cnt: number }>(sql`
-        select count(*)::int as cnt
+        select count(distinct media_id)::int as cnt
         from public.document_media_links
         where space_id = ${input.spaceId}::uuid
           and document_id = ${input.documentId}::uuid

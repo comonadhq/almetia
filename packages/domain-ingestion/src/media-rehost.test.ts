@@ -2139,4 +2139,89 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
     const [, retrySummary] = await Promise.all([rehostPromise, retryPromise]);
     expect(retrySummary.documentsMatched).toBe(1);
   });
+
+  test("counts distinct media_id values for the 200-media Document cap at load and publish", async () => {
+    const pngExt = makeRealPng(12, 12, 0x96);
+    const storage = createInMemoryStorage();
+    const docDistinct = await seedSpaceDocSnap({
+      markdown: "![New](https://cdn.example/distinct-cap-new.png)",
+      sanitizedHtml:
+        '<p><img src="https://cdn.example/distinct-cap-html.png" /></p>',
+    });
+    const [snap2] = await spaceDb.db
+      .insert(documentSnapshots)
+      .values({
+        spaceId: docDistinct.spaceId,
+        documentId: docDistinct.documentId,
+        markdownContent: "Older snapshot",
+        sanitizedHtml: null,
+        extractedWith: "test",
+        contentHash: "older-snap-distinct-hash",
+      })
+      .returning({ id: documentSnapshots.id });
+    const media100 = Array.from({ length: 100 }, (_, i) => {
+      const id = randomUUID();
+      return {
+        id,
+        spaceId: docDistinct.spaceId,
+        storageKey: `${docDistinct.spaceId}/${id}`,
+        mimeType: "image/png" as const,
+        byteSize: 64,
+        width: 16,
+        height: 16,
+        contentHash: `a${String(i + 1).padStart(63, "0")}`,
+        origin: "rehost" as const,
+        status: "ready" as const,
+      };
+    });
+    await spaceDb.db.insert(documentMedia).values(media100);
+    await spaceDb.db.insert(documentMediaLinks).values([
+      ...media100.map((m) => ({
+        spaceId: docDistinct.spaceId,
+        mediaId: m.id,
+        documentId: docDistinct.documentId,
+        snapshotId: docDistinct.snapshotId,
+      })),
+      ...media100.map((m) => ({
+        spaceId: docDistinct.spaceId,
+        mediaId: m.id,
+        documentId: docDistinct.documentId,
+        snapshotId: snap2?.id ?? null,
+      })),
+    ]);
+
+    const distinctOut = await rehostSnapshotMedia(
+      {
+        spaceId: docDistinct.spaceId,
+        documentId: docDistinct.documentId,
+        snapshotId: docDistinct.snapshotId,
+      },
+      {
+        spaceDb,
+        storage: storage.client,
+        fetchBinary: async (url) => ({
+          statusCode: 200,
+          finalUrl: url,
+          contentType: "image/png",
+          bytes: url.includes("html") ? makeRealPng(14, 14, 0x97) : pngExt,
+        }),
+      },
+    );
+    expect(distinctOut.status).toBe("done");
+    if (distinctOut.status === "done") {
+      expect(distinctOut.rehostedCount).toBe(2);
+      expect(distinctOut.skippedCount).toBe(0);
+    }
+    const [updatedSnap] = await spaceDb.db
+      .select({
+        markdownContent: documentSnapshots.markdownContent,
+        sanitizedHtml: documentSnapshots.sanitizedHtml,
+      })
+      .from(documentSnapshots)
+      .where(eq(documentSnapshots.id, docDistinct.snapshotId));
+    expect(updatedSnap?.markdownContent).toMatch(/almetia-media:[0-9a-f-]+/);
+    expect(updatedSnap?.sanitizedHtml).toMatch(
+      /data-almetia-media="[0-9a-f-]+"/,
+    );
+  });
 });
