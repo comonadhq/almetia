@@ -903,6 +903,7 @@ interface PinnedRequestHeaders {
   readonly ifModifiedSince?: string | null;
   readonly allowNotModified: boolean;
   readonly decodeUtf8: boolean;
+  readonly onBytesReceived?: ((chunkBytes: number) => boolean) | undefined;
 }
 
 function firstHeaderString(
@@ -1179,6 +1180,21 @@ function sendPinnedRequestAttempt(
         if (settled) return;
         const buf =
           typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+        if (
+          headerOptions.onBytesReceived !== undefined &&
+          !headerOptions.onBytesReceived(buf.byteLength)
+        ) {
+          finishFailure(
+            "request_failed",
+            new FetchFailed({
+              url: target.url.toString(),
+              code: "body_too_large",
+              reason: "Shared byte budget exhausted",
+              retryable: true,
+            }),
+          );
+          return;
+        }
         chunks.push(buf);
       });
 
@@ -1372,6 +1388,7 @@ export interface GuardedResourceRequestOptions extends GuardedFetchOptions {
   readonly allowNotModified?: boolean;
   readonly requireHttps?: boolean;
   readonly decodeUtf8?: boolean;
+  readonly onBytesReceived?: ((chunkBytes: number) => boolean) | undefined;
 }
 
 export interface GuardedBinaryResourceResult {
@@ -1434,11 +1451,40 @@ async function fetchGuardedResourceInternal(
     ifModifiedSince: options.ifModifiedSince ?? null,
     allowNotModified: options.allowNotModified ?? false,
     decodeUtf8: options.decodeUtf8 ?? true,
+    onBytesReceived: options.onBytesReceived,
   };
 
   let currentUrl = initialUrl;
   for (let redirects = 0; redirects <= maxRedirects; redirects += 1) {
-    const validated = await resolveAndValidateTarget(currentUrl, lookup);
+    const dnsRemainingMs = deadlineMs - Date.now();
+    if (dnsRemainingMs <= 0) {
+      throw new FetchFailed({
+        url: currentUrl,
+        code: "network_error",
+        reason: `DNS lookup timed out after ${String(timeoutMs)}ms`,
+        retryable: true,
+      });
+    }
+    let dnsTimer: ReturnType<typeof setTimeout> | undefined;
+    const validated = await Promise.race([
+      resolveAndValidateTarget(currentUrl, lookup),
+      new Promise<never>((_resolve, reject) => {
+        dnsTimer = setTimeout(() => {
+          reject(
+            new FetchFailed({
+              url: currentUrl,
+              code: "network_error",
+              reason: `DNS lookup timed out after ${String(timeoutMs)}ms`,
+              retryable: true,
+            }),
+          );
+        }, dnsRemainingMs);
+      }),
+    ]).finally(() => {
+      if (dnsTimer !== undefined) {
+        clearTimeout(dnsTimer);
+      }
+    });
     if (!validated.ok) {
       switch (validated.kind) {
         case "blocked_target":
@@ -1761,15 +1807,52 @@ export function createGuardedRenderedFallback(options: {
       }
     }
 
-    const rawBytes = new Uint8Array(await response.arrayBuffer());
-    if (rawBytes.byteLength > maxBytes) {
-      throw new FetchFailed({
-        url: targetUrl,
-        code: "body_too_large",
-        reason: `Rendered fallback exceeded ${String(maxBytes)} bytes`,
-        retryable: false,
-      });
-    }
+    const readBoundedResponseBytes = async (): Promise<Uint8Array> => {
+      if (response.body === null) {
+        const buf = new Uint8Array(await response.arrayBuffer());
+        if (buf.byteLength > maxBytes) {
+          throw new FetchFailed({
+            url: targetUrl,
+            code: "body_too_large",
+            reason: `Rendered fallback exceeded ${String(maxBytes)} bytes`,
+            retryable: false,
+          });
+        }
+        return buf;
+      }
+      const reader = response.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value === undefined || value.byteLength === 0) continue;
+          total += value.byteLength;
+          if (total > maxBytes) {
+            await reader.cancel().catch(() => {});
+            throw new FetchFailed({
+              url: targetUrl,
+              code: "body_too_large",
+              reason: `Rendered fallback exceeded ${String(maxBytes)} bytes`,
+              retryable: false,
+            });
+          }
+          chunks.push(value);
+        }
+      } finally {
+        reader.releaseLock();
+      }
+      const out = new Uint8Array(total);
+      let offset = 0;
+      for (const chunk of chunks) {
+        out.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      return out;
+    };
+
+    const rawBytes = await readBoundedResponseBytes();
 
     const text = new TextDecoder("utf-8").decode(rawBytes);
     const contentType =
@@ -1815,10 +1898,14 @@ export function createGuardedRenderedFallbackFromEnv(
   if (endpointUrl === undefined || endpointUrl.length === 0) {
     return undefined;
   }
-  return createGuardedRenderedFallback({
-    endpointUrl,
-    bearerToken: env.ALMETIA_RENDERED_HTML_TOKEN,
-  });
+  try {
+    return createGuardedRenderedFallback({
+      endpointUrl,
+      bearerToken: env.ALMETIA_RENDERED_HTML_TOKEN,
+    });
+  } catch {
+    return undefined;
+  }
 }
 
 export function guardTarget(

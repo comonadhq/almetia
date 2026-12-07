@@ -16,9 +16,12 @@ import {
   buildYouTubeOEmbedUrl,
   canonicalizeUrl,
   canonicalizeYouTubeUrl,
+  createGuardedRenderedFallback,
+  createGuardedRenderedFallbackFromEnv,
   extractMarkdownImageUrls,
   extractUrl,
   FEED_ACCEPT_HEADER,
+  FetchFailed,
   fetchGuarded,
   fetchGuardedBinaryResource,
   fetchGuardedResource,
@@ -1679,5 +1682,63 @@ describe("@almetia/domain-ingestion", () => {
     expect(rewritten).toContain(
       "![ignored](https://cdn.example/fenced-code.png)",
     );
+  });
+
+  test("degrades gracefully on invalid renderer config, streams renderer body limit, and enforces DNS lookup deadline", async () => {
+    expect(
+      createGuardedRenderedFallbackFromEnv({
+        ALMETIA_RENDERED_HTML_ENDPOINT: "not-a-valid-url",
+      }),
+    ).toBeUndefined();
+    expect(
+      createGuardedRenderedFallbackFromEnv({
+        ALMETIA_RENDERED_HTML_ENDPOINT: "ftp://renderer.example/render",
+      }),
+    ).toBeUndefined();
+
+    let chunksPulled = 0;
+    const oversizedStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        chunksPulled += 1;
+        controller.enqueue(new Uint8Array(64).fill(0x61));
+        if (chunksPulled >= 100) controller.close();
+      },
+    });
+    const fallback = createGuardedRenderedFallback({
+      endpointUrl: "https://renderer.example/render",
+      maxBytes: 128,
+      lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+      fetchFn: async () =>
+        new Response(oversizedStream, {
+          status: 200,
+          headers: { "content-type": "text/html" },
+        }),
+    });
+    let fallbackErr: unknown;
+    try {
+      await fallback("https://example.com/page");
+    } catch (err) {
+      fallbackErr = err;
+    }
+    expect(fallbackErr).toBeInstanceOf(FetchFailed);
+    if (fallbackErr instanceof FetchFailed) {
+      expect(fallbackErr.code).toBe("body_too_large");
+    }
+    expect(chunksPulled).toBeLessThan(10);
+
+    let dnsErr: unknown;
+    try {
+      await fetchGuardedBinaryResource("https://slow-dns.example/img.png", {
+        timeoutMs: 60,
+        lookup: () => new Promise(() => {}),
+      });
+    } catch (err) {
+      dnsErr = err;
+    }
+    expect(dnsErr).toBeInstanceOf(FetchFailed);
+    if (dnsErr instanceof FetchFailed) {
+      expect(dnsErr.retryable).toBe(true);
+      expect(dnsErr.reason).toMatch(/DNS lookup timed out/i);
+    }
   });
 });

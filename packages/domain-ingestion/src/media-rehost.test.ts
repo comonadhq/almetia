@@ -964,4 +964,52 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
     }
     expect(png.byteLength).toBeGreaterThan(0);
   });
+
+  test("enforces shared streaming byte budget before fetch and propagates remaining deadline to uploadObject", async () => {
+    const png = makeRealPng(20, 20, 0x42);
+    const seenMaxBytes: number[] = [];
+    const seenUploadTimeouts: number[] = [];
+    const doc = await seedSpaceDocSnap({
+      markdown:
+        "![a](https://cdn.example/first.png)\n\n![b](https://cdn.example/second.png)\n\n![c](https://cdn.example/third.png)",
+    });
+
+    const out = await rehostSnapshotMedia(
+      {
+        spaceId: doc.spaceId,
+        documentId: doc.documentId,
+        snapshotId: doc.snapshotId,
+      },
+      {
+        spaceDb,
+        maxTotalBytes: png.byteLength + 10,
+        concurrency: 1,
+        deadlineMs: 5_000,
+        storage: {
+          uploadObject: async (_key, _bytes, _mime, opts) => {
+            if (opts?.timeoutMs !== undefined) {
+              seenUploadTimeouts.push(opts.timeoutMs);
+            }
+            return { ok: true };
+          },
+          deleteObject: async () => ({ ok: true, alreadyAbsent: false }),
+        },
+        fetchBinary: async (url, opts) => {
+          seenMaxBytes.push(opts?.maxBytes ?? -1);
+          return {
+            statusCode: 200,
+            finalUrl: url,
+            contentType: "image/png",
+            bytes: png,
+          };
+        },
+      },
+    );
+
+    expect(out.status).toBe("partial");
+    expect(seenMaxBytes).toEqual([png.byteLength + 10, 10]);
+    expect(seenUploadTimeouts).toHaveLength(1);
+    expect(seenUploadTimeouts[0]).toBeGreaterThan(0);
+    expect(seenUploadTimeouts[0]).toBeLessThanOrEqual(5_000);
+  });
 });

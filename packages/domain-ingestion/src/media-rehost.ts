@@ -68,6 +68,7 @@ export interface RehostStorageClient {
     storageKey: string,
     bytes: Uint8Array,
     mimeType: MediaMime,
+    options?: { readonly timeoutMs?: number | undefined },
   ) => Promise<StorageUploadOutcome>;
   readonly deleteObject: (storageKey: string) => Promise<StorageDeleteOutcome>;
 }
@@ -101,10 +102,15 @@ export function createRehostStorageClient(
       storageKey: string,
       bytes: Uint8Array,
       mimeType: MediaMime,
+      options?: { readonly timeoutMs?: number | undefined },
     ): Promise<StorageUploadOutcome> => {
       const endpoint = `${baseUrl}/storage/v1/object/${MEDIA_BUCKET}/${encodeStorageKey(storageKey)}`;
       const body = new Uint8Array(bytes.byteLength);
       body.set(bytes);
+      const effectiveTimeoutMs =
+        options?.timeoutMs !== undefined
+          ? Math.max(250, Math.min(timeoutMs, options.timeoutMs))
+          : timeoutMs;
       let response: Response;
       try {
         response = await fetchFn(endpoint, {
@@ -116,7 +122,7 @@ export function createRehostStorageClient(
             "x-upsert": "false",
           },
           body,
-          signal: AbortSignal.timeout(timeoutMs),
+          signal: AbortSignal.timeout(effectiveTimeoutMs),
         });
       } catch (err) {
         const detail = err instanceof Error ? err.message : "network error";
@@ -1116,7 +1122,7 @@ export async function rehostSnapshotMedia(
   const hadDeferredCandidates =
     rawCandidates.length > candidatesToProcess.length;
 
-  let aggregateBytesUsed = 0;
+  let remainingBytes = maxTotalBytes;
   const terminalFailed = new Set<string>(loaded.priorFailedSet);
   const transientFailed = new Set<string>();
   const validatedDownloads: ValidatedDownload[] = [];
@@ -1126,22 +1132,38 @@ export async function rehostSnapshotMedia(
     concurrency,
     async (candidate) => {
       const remainingMs = hardDeadlineMs - nowMs();
-      if (remainingMs <= 250) {
+      if (remainingMs <= 250 || remainingBytes <= 0) {
         transientFailed.add(candidate.url);
         return;
       }
       const perFetchTimeout = Math.min(imageTimeoutMs, remainingMs);
+      const allowedBytes = Math.min(MAX_MEDIA_BYTES, remainingBytes);
+      let streamedBytesForCandidate = 0;
+      let budgetExhausted = false;
       let binary: Awaited<ReturnType<typeof fetchGuardedBinaryResource>>;
       try {
         binary = await fetchBinary(candidate.url, {
-          maxBytes: MAX_MEDIA_BYTES,
+          maxBytes: allowedBytes,
           timeoutMs: perFetchTimeout,
+          onBytesReceived: (chunkBytes) => {
+            streamedBytesForCandidate += chunkBytes;
+            remainingBytes -= chunkBytes;
+            if (remainingBytes < 0) {
+              budgetExhausted = true;
+              return false;
+            }
+            return true;
+          },
           ...(deps.lookup !== undefined ? { lookup: deps.lookup } : {}),
           ...(deps.createConnection !== undefined
             ? { createConnection: deps.createConnection }
             : {}),
         });
       } catch (err) {
+        if (budgetExhausted) {
+          transientFailed.add(candidate.url);
+          return;
+        }
         if (err instanceof BlockedTarget) {
           terminalFailed.add(candidate.url);
           return;
@@ -1158,11 +1180,15 @@ export async function rehostSnapshotMedia(
         return;
       }
 
-      if (aggregateBytesUsed + binary.bytes.byteLength > maxTotalBytes) {
+      const unchargedBytes = Math.max(
+        0,
+        binary.bytes.byteLength - streamedBytesForCandidate,
+      );
+      remainingBytes -= unchargedBytes;
+      if (remainingBytes < 0) {
         transientFailed.add(candidate.url);
         return;
       }
-      aggregateBytesUsed += binary.bytes.byteLength;
 
       const inspected = verifyRehostImageBytes(binary.bytes);
       if (!inspected.ok) {
@@ -1302,6 +1328,7 @@ export async function rehostSnapshotMedia(
       storageKey,
       sample.bytes,
       sample.mimeType,
+      { timeoutMs: Math.max(250, hardDeadlineMs - nowMs()) },
     );
     if (!uploadOutcome.ok) {
       await retirePendingMediaRows(
@@ -1794,6 +1821,7 @@ export async function rehostEmbeddedAssets(
     return { rewrites: new Map(), mediaIds: [], skippedCount: 0 };
   }
   const nowMs = deps.nowMs ?? (() => Date.now());
+  const hardDeadlineMs = nowMs() + MAX_REHOST_DEADLINE_MS;
   const validAssets: {
     readonly placeholderUri: string;
     readonly sourceUrl: string | null;
@@ -1949,6 +1977,7 @@ export async function rehostEmbeddedAssets(
       storageKey,
       sample.bytes,
       sample.mimeType,
+      { timeoutMs: Math.max(250, hardDeadlineMs - nowMs()) },
     );
     if (!uploadOutcome.ok) {
       await retirePendingMediaRows(
