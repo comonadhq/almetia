@@ -1368,4 +1368,82 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
     });
     expect(nextClaim).toEqual({ claimed: false, reason: "already_done" });
   });
+
+  test("retries body_too_large failures caused by reduced per-run byte budget instead of permanently skipping them", async () => {
+    const png1 = makeRealPng(16, 16, 0x31);
+    const png2 = makeRealPng(16, 16, 0x32);
+    const storage = createInMemoryStorage();
+    const doc = await seedSpaceDocSnap({
+      markdown:
+        "![One](https://cdn.example/budget-1.png)\n\n![Two](https://cdn.example/budget-2.png)",
+      sanitizedHtml: null,
+    });
+
+    const run1 = await rehostSnapshotMedia(
+      {
+        spaceId: doc.spaceId,
+        documentId: doc.documentId,
+        snapshotId: doc.snapshotId,
+      },
+      {
+        spaceDb,
+        storage: storage.client,
+        maxTotalBytes: png1.byteLength + 10,
+        concurrency: 1,
+        fetchBinary: async (url, opts) => {
+          const bytes = url.endsWith("budget-1.png") ? png1 : png2;
+          if ((opts?.maxBytes ?? Number.POSITIVE_INFINITY) < bytes.byteLength) {
+            throw new FetchFailed({
+              url,
+              code: "body_too_large",
+              reason: "Content-Length exceeds per-run remaining bytes",
+              retryable: false,
+            });
+          }
+          return {
+            statusCode: 200,
+            finalUrl: url,
+            contentType: "image/png",
+            bytes,
+          };
+        },
+      },
+    );
+    expect(run1.status).toBe("partial");
+    if (run1.status !== "partial") return;
+    expect(run1.rehostedCount).toBe(1);
+    expect(run1.skippedCount).toBe(0);
+    expect(run1.transientFailureCount).toBe(1);
+
+    const claim2 = await claimSnapshotMediaRehost(spaceDb, {
+      spaceId: doc.spaceId,
+      documentId: doc.documentId,
+      snapshotId: doc.snapshotId,
+    });
+    expect(claim2.claimed).toBe(true);
+    if (!claim2.claimed) return;
+
+    const run2 = await rehostSnapshotMedia(
+      {
+        spaceId: doc.spaceId,
+        documentId: doc.documentId,
+        snapshotId: doc.snapshotId,
+        claimToken: claim2.claimToken,
+      },
+      {
+        spaceDb,
+        storage: storage.client,
+        fetchBinary: async (url) => ({
+          statusCode: 200,
+          finalUrl: url,
+          contentType: "image/png",
+          bytes: png2,
+        }),
+      },
+    );
+    expect(run2.status).toBe("done");
+    if (run2.status === "done") {
+      expect(run2.rehostedCount).toBe(1);
+    }
+  });
 });

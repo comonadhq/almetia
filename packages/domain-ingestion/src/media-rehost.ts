@@ -1192,7 +1192,9 @@ export async function rehostSnapshotMedia(
           return;
         }
         if (err instanceof FetchFailed) {
-          if (err.retryable) {
+          const cappedByRunBudget =
+            err.code === "body_too_large" && allowedBytes < MAX_MEDIA_BYTES;
+          if (err.retryable || cappedByRunBudget) {
             transientFailed.add(candidate.url);
           } else {
             terminalFailed.add(candidate.url);
