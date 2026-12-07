@@ -325,6 +325,7 @@ function inspectPng(bytes: Uint8Array): ImageInspectionResult {
 
   let offset = 8;
   let sawIend = false;
+  let sawIdat = false;
   while (offset + 12 <= bytes.byteLength) {
     const chunkLen = readU32BE(bytes, offset);
     const chunkType = readAscii(bytes, offset + 4, 4);
@@ -343,11 +344,21 @@ function inspectPng(bytes: Uint8Array): ImageInspectionResult {
         message: "PNG chunk payload is truncated",
       };
     }
+    if (chunkType === "IDAT" && chunkLen > 0) {
+      sawIdat = true;
+    }
     offset = nextOffset;
     if (chunkType === "IEND") {
       sawIend = true;
       break;
     }
+  }
+  if (!sawIdat) {
+    return {
+      ok: false,
+      reason: "corrupt_header",
+      message: "PNG missing IDAT image data",
+    };
   }
   if (!sawIend) {
     return {
@@ -455,8 +466,39 @@ function inspectJpeg(bytes: Uint8Array): ImageInspectionResult {
       message: "JPEG missing EOI terminator",
     };
   }
+  if (end - 2 <= offset) {
+    return {
+      ok: false,
+      reason: "corrupt_header",
+      message: "JPEG missing entropy-coded scan data",
+    };
+  }
 
   return validateDimensions("image/jpeg", width, height, bytes.byteLength);
+}
+
+function skipGifSubBlocks(
+  bytes: Uint8Array,
+  startOffset: number,
+): { readonly nextOffset: number; readonly dataBytes: number } | null {
+  let offset = startOffset;
+  let dataBytes = 0;
+  while (offset < bytes.byteLength) {
+    const blockLen = bytes[offset];
+    if (blockLen === undefined) {
+      return null;
+    }
+    offset += 1;
+    if (blockLen === 0) {
+      return { nextOffset: offset, dataBytes };
+    }
+    if (offset + blockLen > bytes.byteLength) {
+      return null;
+    }
+    dataBytes += blockLen;
+    offset += blockLen;
+  }
+  return null;
 }
 
 function inspectGif(bytes: Uint8Array): ImageInspectionResult {
@@ -469,18 +511,133 @@ function inspectGif(bytes: Uint8Array): ImageInspectionResult {
   }
   const width = readU16LE(bytes, 6);
   const height = readU16LE(bytes, 8);
-  if (width === null || height === null) {
+  const packed = bytes[10];
+  if (width === null || height === null || packed === undefined) {
     return {
       ok: false,
       reason: "corrupt_header",
       message: "GIF missing logical screen dimensions",
     };
   }
-  let end = bytes.byteLength;
-  while (end > 13 && bytes[end - 1] === 0x00) {
-    end -= 1;
+
+  let offset = 13;
+  if ((packed & 0x80) !== 0) {
+    const gctSize = 3 * (1 << ((packed & 0x07) + 1));
+    offset += gctSize;
+    if (offset > bytes.byteLength) {
+      return {
+        ok: false,
+        reason: "corrupt_header",
+        message: "GIF global color table is truncated",
+      };
+    }
   }
-  if (bytes[end - 1] !== 0x3b) {
+
+  let sawImageFrame = false;
+  let sawTrailer = false;
+  while (offset < bytes.byteLength) {
+    const introducer = bytes[offset];
+    offset += 1;
+    if (introducer === 0x3b) {
+      sawTrailer = true;
+      break;
+    }
+    if (introducer === 0x21) {
+      if (offset >= bytes.byteLength) {
+        return {
+          ok: false,
+          reason: "corrupt_header",
+          message: "GIF extension block is truncated",
+        };
+      }
+      offset += 1;
+      const skipped = skipGifSubBlocks(bytes, offset);
+      if (skipped === null) {
+        return {
+          ok: false,
+          reason: "corrupt_header",
+          message: "GIF extension sub-blocks are truncated",
+        };
+      }
+      offset = skipped.nextOffset;
+      continue;
+    }
+    if (introducer === 0x2c) {
+      if (offset + 9 > bytes.byteLength) {
+        return {
+          ok: false,
+          reason: "corrupt_header",
+          message: "GIF image descriptor is truncated",
+        };
+      }
+      const frameW = readU16LE(bytes, offset + 4);
+      const frameH = readU16LE(bytes, offset + 6);
+      const framePacked = bytes[offset + 8];
+      if (
+        frameW === null ||
+        frameH === null ||
+        framePacked === undefined ||
+        frameW <= 0 ||
+        frameH <= 0
+      ) {
+        return {
+          ok: false,
+          reason: "corrupt_header",
+          message: "GIF image frame dimensions are invalid",
+        };
+      }
+      offset += 9;
+      if ((framePacked & 0x80) !== 0) {
+        const lctSize = 3 * (1 << ((framePacked & 0x07) + 1));
+        offset += lctSize;
+        if (offset > bytes.byteLength) {
+          return {
+            ok: false,
+            reason: "corrupt_header",
+            message: "GIF local color table is truncated",
+          };
+        }
+      }
+      const lzwMinCodeSize = bytes[offset];
+      if (
+        lzwMinCodeSize === undefined ||
+        lzwMinCodeSize < 2 ||
+        lzwMinCodeSize > 11
+      ) {
+        return {
+          ok: false,
+          reason: "corrupt_header",
+          message: "GIF LZW minimum code size is invalid",
+        };
+      }
+      offset += 1;
+      const skipped = skipGifSubBlocks(bytes, offset);
+      if (skipped === null || skipped.dataBytes === 0) {
+        return {
+          ok: false,
+          reason: "corrupt_header",
+          message: "GIF image frame data is truncated or empty",
+        };
+      }
+      offset = skipped.nextOffset;
+      sawImageFrame = true;
+      continue;
+    }
+    return {
+      ok: false,
+      reason: "corrupt_header",
+      message: "GIF contains an unexpected block introducer",
+    };
+  }
+
+  if (!sawImageFrame) {
+    return {
+      ok: false,
+      reason: "corrupt_header",
+      message: "GIF contains zero image frames",
+    };
+  }
+  if (!sawTrailer) {
     return {
       ok: false,
       reason: "corrupt_header",
@@ -595,6 +752,34 @@ function inspectWebp(bytes: Uint8Array): ImageInspectionResult {
         message: "WebP VP8X dimensions are missing",
       };
     }
+    const riffEnd = 8 + riffSize;
+    let cursor = 20 + chunkSize + (chunkSize & 1);
+    let sawImageBitstream = false;
+    while (cursor + 8 <= riffEnd) {
+      const subType = readAscii(bytes, cursor, 4);
+      const subSize = readU32LE(bytes, cursor + 4);
+      if (subSize === null || cursor + 8 + subSize > riffEnd) {
+        return {
+          ok: false,
+          reason: "corrupt_header",
+          message: "WebP VP8X sub-chunk is truncated",
+        };
+      }
+      if (
+        (subType === "VP8 " || subType === "VP8L" || subType === "ANMF") &&
+        subSize > 0
+      ) {
+        sawImageBitstream = true;
+      }
+      cursor += 8 + subSize + (subSize & 1);
+    }
+    if (!sawImageBitstream) {
+      return {
+        ok: false,
+        reason: "corrupt_header",
+        message: "WebP VP8X container missing image bitstream chunk",
+      };
+    }
     const width = (w0 | (w1 << 8) | (w2 << 16)) + 1;
     const height = (h0 | (h1 << 8) | (h2 << 16)) + 1;
     return validateDimensions("image/webp", width, height, bytes.byteLength);
@@ -676,6 +861,17 @@ function inspectAvif(bytes: Uint8Array): ImageInspectionResult {
       ok: false,
       reason: "unsupported_format",
       message: "ISO BMFF payload is not an AVIF image",
+    };
+  }
+
+  const hasMediaData = topBoxes.some(
+    (box) => box.type === "mdat" && box.end > box.payloadStart,
+  );
+  if (!hasMediaData) {
+    return {
+      ok: false,
+      reason: "corrupt_header",
+      message: "AVIF container missing non-empty mdat payload",
     };
   }
 

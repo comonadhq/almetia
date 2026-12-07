@@ -56,6 +56,7 @@ function ascii(text: string): number[] {
 function makePng(width: number, height: number, tag: number): Uint8Array {
   const ihdrData = [...u32BE(width), ...u32BE(height), 8, 2, 0, 0, 0];
   const textPayload = [...ascii("Comment"), 0, tag & 0xff];
+  const idatPayload = [0x78, 0x9c, 0x63, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01];
   return new Uint8Array([
     0x89,
     0x50,
@@ -75,6 +76,13 @@ function makePng(width: number, height: number, tag: number): Uint8Array {
     ...u32BE(textPayload.length),
     ...ascii("tEXt"),
     ...textPayload,
+    0,
+    0,
+    0,
+    0,
+    ...u32BE(idatPayload.length),
+    ...ascii("IDAT"),
+    ...idatPayload,
     0,
     0,
     0,
@@ -140,8 +148,25 @@ function makeGif(width: number, height: number): Uint8Array {
     ...ascii("GIF89a"),
     ...u16LE(width),
     ...u16LE(height),
+    0x80,
     0x00,
     0x00,
+    0x00,
+    0x00,
+    0x00,
+    0xff,
+    0xff,
+    0xff,
+    0x2c,
+    ...u16LE(0),
+    ...u16LE(0),
+    ...u16LE(width),
+    ...u16LE(height),
+    0x00,
+    0x02,
+    0x02,
+    0x4c,
+    0x01,
     0x00,
     0x3b,
   ]);
@@ -176,7 +201,8 @@ function makeAvif(width: number, height: number): Uint8Array {
   const ipco = isoBox("ipco", ispe);
   const iprp = isoBox("iprp", ipco);
   const meta = isoBox("meta", [0, 0, 0, 0, ...iprp]);
-  return new Uint8Array([...ftyp, ...meta]);
+  const mdat = isoBox("mdat", [0x12, 0x00, 0x0a, 0x00]);
+  return new Uint8Array([...ftyp, ...meta, ...mdat]);
 }
 
 function sha256Hex(bytes: Uint8Array | string): string {

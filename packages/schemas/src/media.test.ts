@@ -32,6 +32,7 @@ function ascii(text: string): number[] {
 
 function makePng(width: number, height: number): Uint8Array {
   const ihdrData = [...u32BE(width), ...u32BE(height), 8, 2, 0, 0, 0];
+  const idatData = [0x78, 0x9c, 0x63, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01];
   return new Uint8Array([
     0x89,
     0x50,
@@ -44,6 +45,13 @@ function makePng(width: number, height: number): Uint8Array {
     ...u32BE(13),
     ...ascii("IHDR"),
     ...ihdrData,
+    0,
+    0,
+    0,
+    0,
+    ...u32BE(idatData.length),
+    ...ascii("IDAT"),
+    ...idatData,
     0,
     0,
     0,
@@ -105,8 +113,25 @@ function makeGif(width: number, height: number): Uint8Array {
     ...ascii("GIF89a"),
     ...u16LE(width),
     ...u16LE(height),
+    0x80,
     0x00,
     0x00,
+    0x00,
+    0x00,
+    0x00,
+    0xff,
+    0xff,
+    0xff,
+    0x2c,
+    ...u16LE(0),
+    ...u16LE(0),
+    ...u16LE(width),
+    ...u16LE(height),
+    0x00,
+    0x02,
+    0x02,
+    0x4c,
+    0x01,
     0x00,
     0x3b,
   ]);
@@ -129,7 +154,7 @@ function makeWebpVp8l(width: number, height: number): Uint8Array {
 function makeWebpVp8x(width: number, height: number): Uint8Array {
   const w = width - 1;
   const h = height - 1;
-  const chunkPayload = [
+  const vp8xPayload = [
     0x00,
     0x00,
     0x00,
@@ -141,14 +166,19 @@ function makeWebpVp8x(width: number, height: number): Uint8Array {
     (h >>> 8) & 0xff,
     (h >>> 16) & 0xff,
   ];
-  const riffSize = 4 + 8 + chunkPayload.length;
+  const bits = ((width - 1) & 0x3fff) | (((height - 1) & 0x3fff) << 14);
+  const vp8lPayload = [0x2f, ...u32LE(bits), 0x00, 0x00, 0x00, 0x00, 0x00];
+  const riffSize = 4 + 8 + vp8xPayload.length + 8 + vp8lPayload.length;
   return new Uint8Array([
     ...ascii("RIFF"),
     ...u32LE(riffSize),
     ...ascii("WEBP"),
     ...ascii("VP8X"),
-    ...u32LE(chunkPayload.length),
-    ...chunkPayload,
+    ...u32LE(vp8xPayload.length),
+    ...vp8xPayload,
+    ...ascii("VP8L"),
+    ...u32LE(vp8lPayload.length),
+    ...vp8lPayload,
   ]);
 }
 
@@ -167,7 +197,8 @@ function makeAvif(width: number, height: number): Uint8Array {
   const ipco = isoBox("ipco", ispe);
   const iprp = isoBox("iprp", ipco);
   const meta = isoBox("meta", [0, 0, 0, 0, ...iprp]);
-  return new Uint8Array([...ftyp, ...meta]);
+  const mdat = isoBox("mdat", [0x12, 0x00, 0x0a, 0x00]);
+  return new Uint8Array([...ftyp, ...meta, ...mdat]);
 }
 
 describe("Document Media schemas and binary inspection", () => {
@@ -212,12 +243,13 @@ describe("Document Media schemas and binary inspection", () => {
   });
 
   test("inspectImageBytes parses valid PNG, JPEG, GIF, WebP, and AVIF images", () => {
-    expect(inspectImageBytes(makePng(320, 240))).toEqual({
+    const validPng = makePng(320, 240);
+    expect(inspectImageBytes(validPng)).toEqual({
       ok: true,
       mimeType: "image/png",
       width: 320,
       height: 240,
-      byteSize: 45,
+      byteSize: validPng.byteLength,
     });
     expect(inspectImageBytes(makeJpeg(640, 480))).toMatchObject({
       ok: true,
@@ -307,6 +339,125 @@ describe("Document Media schemas and binary inspection", () => {
     });
     const truncatedGif = makeGif(100, 100).subarray(0, 13);
     expect(inspectImageBytes(truncatedGif)).toMatchObject({
+      ok: false,
+      reason: "corrupt_header",
+    });
+
+    const headerOnlyPng = new Uint8Array([
+      0x89,
+      0x50,
+      0x4e,
+      0x47,
+      0x0d,
+      0x0a,
+      0x1a,
+      0x0a,
+      ...u32BE(13),
+      ...ascii("IHDR"),
+      ...u32BE(64),
+      ...u32BE(64),
+      8,
+      2,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      ...u32BE(0),
+      ...ascii("IEND"),
+      0,
+      0,
+      0,
+      0,
+    ]);
+    expect(inspectImageBytes(headerOnlyPng)).toMatchObject({
+      ok: false,
+      reason: "corrupt_header",
+    });
+
+    const emptyScanJpeg = new Uint8Array([
+      0xff,
+      0xd8,
+      0xff,
+      0xc0,
+      ...u16BE(11),
+      0x08,
+      ...u16BE(64),
+      ...u16BE(64),
+      0x01,
+      0x01,
+      0x11,
+      0x00,
+      0xff,
+      0xda,
+      ...u16BE(8),
+      0x01,
+      0x01,
+      0x00,
+      0x00,
+      0x3f,
+      0x00,
+      0xff,
+      0xd9,
+    ]);
+    expect(inspectImageBytes(emptyScanJpeg)).toMatchObject({
+      ok: false,
+      reason: "corrupt_header",
+    });
+
+    const frameLessGif = new Uint8Array([
+      ...ascii("GIF89a"),
+      ...u16LE(64),
+      ...u16LE(64),
+      0x00,
+      0x00,
+      0x00,
+      0x3b,
+    ]);
+    expect(inspectImageBytes(frameLessGif)).toMatchObject({
+      ok: false,
+      reason: "corrupt_header",
+    });
+
+    const headerOnlyVp8x = new Uint8Array([
+      ...ascii("RIFF"),
+      ...u32LE(22),
+      ...ascii("WEBP"),
+      ...ascii("VP8X"),
+      ...u32LE(10),
+      0,
+      0,
+      0,
+      0,
+      63,
+      0,
+      0,
+      63,
+      0,
+      0,
+    ]);
+    expect(inspectImageBytes(headerOnlyVp8x)).toMatchObject({
+      ok: false,
+      reason: "corrupt_header",
+    });
+
+    const mdatLessAvif = new Uint8Array([
+      ...isoBox("ftyp", [...ascii("avif"), ...u32BE(0), ...ascii("avif")]),
+      ...isoBox("meta", [
+        0,
+        0,
+        0,
+        0,
+        ...isoBox("iprp", [
+          ...isoBox("ipco", [
+            ...isoBox("ispe", [0, 0, 0, 0, ...u32BE(64), ...u32BE(64)]),
+          ]),
+        ]),
+      ]),
+    ]);
+    expect(inspectImageBytes(mdatLessAvif)).toMatchObject({
       ok: false,
       reason: "corrupt_header",
     });
