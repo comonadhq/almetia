@@ -537,4 +537,144 @@ describe("B02/S1 Today, Inbox, Library, Feeds, and Search views", () => {
     expect(hrefs).toContain("/search");
     expect(hrefs).not.toContain("/brain");
   });
+
+  test("Library and Inbox show retryable error states on failed initial loads, and Today reloads after offline store clear", async () => {
+    const user = userEvent.setup();
+    let libraryCalls = 0;
+    installFetchMock((url) => {
+      if (url.includes("/trpc/documents.list")) {
+        libraryCalls += 1;
+        if (libraryCalls === 1) {
+          return new Response(
+            JSON.stringify({ error: { json: { message: "Library offline" } } }),
+            { status: 500, headers: { "content-type": "application/json" } },
+          );
+        }
+        return trpcOk({
+          documents: [
+            makeDocument({ id: DOC_1_ID, title: "Recovered Library Doc" }),
+          ],
+          nextCursor: null,
+        });
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+
+    const { default: LibraryPage } =
+      await import("../app/(portal)/library/page");
+    render(<LibraryPage />);
+    await screen.findByText("Could not load Library");
+    expect(screen.queryByText("No Documents match these filters")).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    await screen.findByText("Recovered Library Doc");
+    cleanup();
+
+    let inboxCalls = 0;
+    installFetchMock((url) => {
+      if (url.includes("/trpc/captures.list")) {
+        return trpcOk({ captures: [] });
+      }
+      if (url.includes("/trpc/projects.suggestInbox")) {
+        return trpcOk({ items: [] });
+      }
+      if (url.includes("/trpc/documents.list")) {
+        inboxCalls += 1;
+        if (inboxCalls === 1) {
+          return new Response(
+            JSON.stringify({ error: { json: { message: "Inbox offline" } } }),
+            { status: 500, headers: { "content-type": "application/json" } },
+          );
+        }
+        return trpcOk({
+          documents: [
+            makeDocument({ id: DOC_2_ID, title: "Recovered Inbox Doc" }),
+          ],
+          nextCursor: null,
+        });
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+
+    const { default: InboxPage } = await import("../app/(portal)/inbox/page");
+    render(<InboxPage />);
+    await screen.findByText("Could not load Inbox");
+    expect(screen.queryByText("No Documents in Inbox")).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    await screen.findByText("Recovered Inbox Doc");
+    cleanup();
+
+    let todayCalls = 0;
+    installFetchMock((url) => {
+      if (url.includes("/trpc/billing.status")) {
+        return trpcOk({
+          plan: "trial",
+          lapsed: false,
+          trialEndsAt: null,
+          stripeCustomerId: null,
+          stripeSubscriptionStatus: null,
+        });
+      }
+      if (url.includes("/trpc/metrics.weeklyLoop")) {
+        return trpcOk({
+          windowDays: 7,
+          activeReviewDays: 0,
+          documentsCaptured: 0,
+          highlightsCreated: 0,
+          reviewsCompleted: 0,
+          onboarding: {
+            dismissed: true,
+            dismissedAt: "2026-12-06T00:00:00.000Z",
+            steps: [],
+          },
+        });
+      }
+      if (url.includes("/trpc/today.summary")) {
+        todayCalls += 1;
+        return trpcOk(
+          makeTodaySummary({
+            inbox: {
+              count: todayCalls === 1 ? 1 : 0,
+              items:
+                todayCalls === 1
+                  ? [
+                      {
+                        id: DOC_1_ID,
+                        kind: "web",
+                        title: "Session One Doc",
+                        author: null,
+                        canonicalUrl: null,
+                        readingStatus: "inbox",
+                        brainStatus: "none",
+                        fetchStatus: "ready",
+                        readingProgress: 0,
+                        lastReadAt: null,
+                        createdAt: "2026-12-06T08:00:00.000Z",
+                        updatedAt: "2026-12-06T08:00:00.000Z",
+                      },
+                    ]
+                  : [],
+            },
+          }),
+        );
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+
+    const { default: TodayPage } = await import("../app/(portal)/page");
+    render(<TodayPage />);
+    await screen.findByText("Session One Doc");
+    expect(todayCalls).toBe(1);
+
+    const { clearOfflineStore } = await import("../lib/offline-store");
+    await act(async () => {
+      await clearOfflineStore();
+    });
+
+    await waitFor(() => {
+      expect(todayCalls).toBe(2);
+    });
+    await waitFor(() => {
+      expect(screen.queryByText("Session One Doc")).toBeNull();
+    });
+  });
 });

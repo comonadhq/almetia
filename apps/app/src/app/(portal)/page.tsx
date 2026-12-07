@@ -7,7 +7,6 @@ import type {
   TodayDocument,
   TodayHighlight,
   TodayProject,
-  TodaySummary,
   WeeklyLoopMetrics,
 } from "@almetia/schemas";
 import {
@@ -25,7 +24,6 @@ import {
   Skeleton,
 } from "@almetia/ui";
 import {
-  AlertCircle,
   ArrowRight,
   BookOpen,
   Clock,
@@ -38,6 +36,7 @@ import {
 import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { OnboardingChecklist } from "@/components/onboarding/onboarding-checklist";
+import { PortalErrorCard } from "@/components/portal-error-card";
 import { LapsedSpaceBanner } from "@/components/settings/billing-card";
 import {
   createApiClient,
@@ -61,37 +60,12 @@ import { normalizeTodayView, type TodayViewModel } from "@/lib/today-view";
 
 type TodayLoadState =
   | { readonly kind: "loading" }
-  | { readonly kind: "ready"; readonly data: TodayViewModel }
+  | {
+      readonly kind: "ready";
+      readonly data: TodayViewModel;
+      readonly offlineQueueUnavailable: boolean;
+    }
   | { readonly kind: "error"; readonly message: string };
-
-function TodayErrorCard({
-  message,
-  onRetry,
-}: {
-  readonly message: string;
-  readonly onRetry: () => void;
-}) {
-  return (
-    <Card>
-      <CardContent className="flex flex-col gap-3 pt-5 sm:flex-row sm:items-center sm:justify-between">
-        <div role="alert" className="flex items-start gap-2.5 text-sm">
-          <AlertCircle
-            className="mt-0.5 size-4 shrink-0 text-destructive"
-            aria-hidden="true"
-          />
-          <div>
-            <p className="font-medium text-foreground">Could not load Today</p>
-            <p className="mt-0.5 text-xs text-muted-foreground">{message}</p>
-          </div>
-        </div>
-        <Button type="button" variant="outline" size="sm" onClick={onRetry}>
-          <RefreshCw className="size-3.5" aria-hidden="true" />
-          <span>Retry Today</span>
-        </Button>
-      </CardContent>
-    </Card>
-  );
-}
 
 function TodayLoadingSkeleton() {
   return (
@@ -638,28 +612,35 @@ function RecentCapturesSection({
   );
 }
 
-async function readQueuedOfflineReviewEvents(): Promise<
-  readonly ReviewEventInput[]
-> {
+async function readQueuedOfflineReviewEvents(): Promise<{
+  readonly events: readonly ReviewEventInput[];
+  readonly offlineQueueUnavailable: boolean;
+}> {
   const generation = getOfflineStoreGeneration();
-  const spaceId = await recoverAuthorizedOfflineSpaceId().catch(() => null);
-  if (spaceId === null || generation !== getOfflineStoreGeneration()) {
-    return [];
+  try {
+    const spaceId = await recoverAuthorizedOfflineSpaceId();
+    if (spaceId === null || generation !== getOfflineStoreGeneration()) {
+      return { events: [], offlineQueueUnavailable: false };
+    }
+    const queued = await listOfflineReviewEvents(spaceId);
+    if (generation !== getOfflineStoreGeneration()) {
+      return { events: [], offlineQueueUnavailable: false };
+    }
+    return {
+      events: queued
+        .filter((entry) => entry.status === "queued")
+        .map((entry) => entry.event),
+      offlineQueueUnavailable: false,
+    };
+  } catch {
+    return { events: [], offlineQueueUnavailable: true };
   }
-  const queued = await listOfflineReviewEvents(spaceId).catch(() => []);
-  if (generation !== getOfflineStoreGeneration()) {
-    return [];
-  }
-  return queued
-    .filter((entry) => entry.status === "queued")
-    .map((entry) => entry.event);
 }
 
 export default function TodayPage() {
   const [summaryState, setSummaryState] = useState<TodayLoadState>({
     kind: "loading",
   });
-  const [rawSummary, setRawSummary] = useState<TodaySummary | null>(null);
   const [billingStatus, setBillingStatus] = useState<BillingStatus | null>(
     null,
   );
@@ -693,15 +674,15 @@ export default function TodayPage() {
     setSummaryState({ kind: "loading" });
     try {
       const client = createApiClient();
-      const [summary, queuedEvents] = await Promise.all([
+      const [summary, offlineQueue] = await Promise.all([
         fetchTodaySummary(client),
         readQueuedOfflineReviewEvents(),
       ]);
       if (mountedRef.current && seq === summarySeqRef.current) {
-        setRawSummary(summary);
         setSummaryState({
           kind: "ready",
-          data: normalizeTodayView(summary, queuedEvents),
+          data: normalizeTodayView(summary, offlineQueue.events),
+          offlineQueueUnavailable: offlineQueue.offlineQueueUnavailable,
         });
       }
     } catch (err) {
@@ -749,14 +730,17 @@ export default function TodayPage() {
 
   useEffect(() => {
     return subscribeOfflineStoreClear(() => {
-      if (rawSummary !== null) {
-        setSummaryState({
-          kind: "ready",
-          data: normalizeTodayView(rawSummary, []),
-        });
-      }
+      void loadToday();
     });
-  }, [rawSummary]);
+  }, [loadToday]);
+
+  useEffect(() => {
+    const handleOnline = () => {
+      void loadToday();
+    };
+    window.addEventListener("online", handleOnline);
+    return () => window.removeEventListener("online", handleOnline);
+  }, [loadToday]);
 
   const inboxCount =
     summaryState.kind === "ready" ? summaryState.data.inboxCount : null;
@@ -821,12 +805,21 @@ export default function TodayPage() {
       {summaryState.kind === "loading" ? (
         <TodayLoadingSkeleton />
       ) : summaryState.kind === "error" ? (
-        <TodayErrorCard
+        <PortalErrorCard
+          title="Could not load Today"
           message={summaryState.message}
+          retryLabel="Retry Today"
           onRetry={() => void loadToday()}
         />
       ) : (
         <>
+          {summaryState.offlineQueueUnavailable ? (
+            <p role="status" className="text-xs text-muted-foreground">
+              Offline review queue could not be read. Review counts reflect
+              synced server state.
+            </p>
+          ) : null}
+
           <DueReviewSection review={summaryState.data.review} />
 
           <div className="grid gap-6 lg:grid-cols-2">

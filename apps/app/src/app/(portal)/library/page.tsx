@@ -22,6 +22,7 @@ import {
 import { RefreshCw } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { DocumentListCard } from "@/components/document-list-card";
+import { PortalErrorCard } from "@/components/portal-error-card";
 import {
   createApiClient,
   type DocumentItem,
@@ -86,11 +87,91 @@ const LIBRARY_KIND_OPTIONS: readonly {
 
 const LIBRARY_PAGE_SIZE = 50;
 
-interface LibraryViewState {
-  readonly view: LibraryFilter;
-  readonly loaded: boolean;
-  readonly items: readonly DocumentItem[];
-  readonly nextCursor: string | null;
+type LibraryViewState =
+  | { readonly kind: "loading"; readonly view: LibraryFilter }
+  | {
+      readonly kind: "error";
+      readonly view: LibraryFilter;
+      readonly message: string;
+    }
+  | {
+      readonly kind: "ready";
+      readonly view: LibraryFilter;
+      readonly items: readonly DocumentItem[];
+      readonly nextCursor: string | null;
+    };
+
+function LibraryResultsSection({
+  state,
+  loadingMore,
+  retryingId,
+  onRetry,
+  onLoadMore,
+  onRetryCache,
+  onTriage,
+}: {
+  readonly state: LibraryViewState;
+  readonly loadingMore: boolean;
+  readonly retryingId: string | null;
+  readonly onRetry: () => void;
+  readonly onLoadMore: (cursor: string) => void;
+  readonly onRetryCache: (documentId: string) => void;
+  readonly onTriage: (
+    documentId: string,
+    patch: { readingStatus?: TriageState; brainStatus?: BrainState },
+  ) => void;
+}) {
+  if (state.kind === "loading") {
+    return <LibraryLoadingSkeleton />;
+  }
+  if (state.kind === "error") {
+    return (
+      <PortalErrorCard
+        title="Could not load Library"
+        message={state.message}
+        onRetry={onRetry}
+      />
+    );
+  }
+  if (state.items.length === 0) {
+    return (
+      <EmptyState
+        title="No Documents match these filters"
+        description="Try widening the tier, reading state, or format filter, or save a link from Inbox."
+      />
+    );
+  }
+  const nextCursor = state.nextCursor;
+  return (
+    <div className="flex flex-col gap-4">
+      <ul className="flex flex-col gap-3">
+        {state.items.map((doc) => (
+          <li key={doc.id}>
+            <DocumentListCard
+              doc={doc}
+              showInboxAction={doc.readingStatus !== "inbox"}
+              retrying={retryingId === doc.id}
+              onRetryCache={onRetryCache}
+              onTriage={onTriage}
+            />
+          </li>
+        ))}
+      </ul>
+
+      {nextCursor !== null ? (
+        <div className="flex justify-center">
+          <Button
+            type="button"
+            variant="outline"
+            disabled={loadingMore}
+            onClick={() => onLoadMore(nextCursor)}
+          >
+            <span>{loadingMore ? "Loading..." : "Load more"}</span>
+          </Button>
+        </div>
+      ) : null}
+    </div>
+  );
 }
 
 function LibraryLoadingSkeleton() {
@@ -229,10 +310,8 @@ function LibraryFilterCard({
 export default function LibraryPage() {
   const [filter, setFilter] = useState<LibraryFilter>(INITIAL_LIBRARY_FILTER);
   const [viewState, setViewState] = useState<LibraryViewState>({
+    kind: "loading",
     view: INITIAL_LIBRARY_FILTER,
-    loaded: false,
-    items: [],
-    nextCursor: null,
   });
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -271,33 +350,41 @@ export default function LibraryPage() {
           return;
         }
         setViewState((prev) => {
-          if (isLoadMore && prev.view === targetFilter) {
+          if (
+            isLoadMore &&
+            prev.kind === "ready" &&
+            prev.view === targetFilter
+          ) {
             const seen = new Set(prev.items.map((item) => item.id));
             const appended = res.documents.filter((doc) => !seen.has(doc.id));
             return {
+              kind: "ready",
               view: targetFilter,
-              loaded: true,
               items: [...prev.items, ...appended],
               nextCursor: res.nextCursor,
             };
           }
           return {
+            kind: "ready",
             view: targetFilter,
-            loaded: true,
             items: res.documents,
             nextCursor: res.nextCursor,
           };
         });
       } catch (err) {
         if (requestGuard.isCurrent(token, targetFilter)) {
-          setViewState((prev) =>
-            prev.view === targetFilter ? { ...prev, loaded: true } : prev,
-          );
-          toast.error(
+          const message =
             err instanceof Error
               ? err.message
-              : "Could not load Library documents.",
-          );
+              : "Could not load Library documents.";
+          if (!isLoadMore) {
+            setViewState({
+              kind: "error",
+              view: targetFilter,
+              message,
+            });
+          }
+          toast.error(message);
         }
       } finally {
         setLoading((prev) =>
@@ -334,10 +421,8 @@ export default function LibraryPage() {
     }
     requestGuard.setActiveView(nextFilter);
     setViewState({
+      kind: "loading",
       view: nextFilter,
-      loaded: false,
-      items: [],
-      nextCursor: null,
     });
     setFilter(nextFilter);
   }
@@ -384,9 +469,10 @@ export default function LibraryPage() {
     }
   }
 
-  const isReady = viewState.view === filter && viewState.loaded;
-  const visibleItems = isReady ? viewState.items : [];
-  const nextCursor = isReady ? viewState.nextCursor : null;
+  const activeState =
+    viewState.view === filter
+      ? viewState
+      : ({ kind: "loading", view: filter } as const);
 
   return (
     <div className="flex flex-col gap-6">
@@ -421,43 +507,15 @@ export default function LibraryPage() {
         onKindChange={(kind) => switchFilter({ kind })}
       />
 
-      {!isReady ? (
-        <LibraryLoadingSkeleton />
-      ) : visibleItems.length === 0 ? (
-        <EmptyState
-          title="No Documents match these filters"
-          description="Try widening the tier, reading state, or format filter, or save a link from Inbox."
-        />
-      ) : (
-        <div className="flex flex-col gap-4">
-          <ul className="flex flex-col gap-3">
-            {visibleItems.map((doc) => (
-              <li key={doc.id}>
-                <DocumentListCard
-                  doc={doc}
-                  showInboxAction={doc.readingStatus !== "inbox"}
-                  retrying={retryingId === doc.id}
-                  onRetryCache={(id) => void handleRetryCache(id)}
-                  onTriage={(id, patch) => void handleTriage(id, patch)}
-                />
-              </li>
-            ))}
-          </ul>
-
-          {nextCursor !== null ? (
-            <div className="flex justify-center">
-              <Button
-                type="button"
-                variant="outline"
-                disabled={loadingMore}
-                onClick={() => void loadLibrary(filter, nextCursor)}
-              >
-                <span>{loadingMore ? "Loading..." : "Load more"}</span>
-              </Button>
-            </div>
-          ) : null}
-        </div>
-      )}
+      <LibraryResultsSection
+        state={activeState}
+        loadingMore={loadingMore}
+        retryingId={retryingId}
+        onRetry={() => void loadLibrary(filter)}
+        onLoadMore={(cursor) => void loadLibrary(filter, cursor)}
+        onRetryCache={(id) => void handleRetryCache(id)}
+        onTriage={(id, patch) => void handleTriage(id, patch)}
+      />
     </div>
   );
 }

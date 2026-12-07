@@ -25,6 +25,7 @@ import { Plus, RefreshCw, RotateCcw, Trash2 } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 import { DocumentListCard } from "@/components/document-list-card";
+import { PortalErrorCard } from "@/components/portal-error-card";
 import {
   addProjectItems,
   type CaptureListItem,
@@ -89,11 +90,18 @@ const INBOX_HOTKEYS = {
   },
 } as const satisfies HotkeyCatalog;
 
-interface InboxViewState {
-  readonly view: InboxTab;
-  readonly loaded: boolean;
-  readonly items: readonly DocumentItem[];
-}
+type InboxViewState =
+  | { readonly kind: "loading"; readonly view: InboxTab }
+  | {
+      readonly kind: "error";
+      readonly view: InboxTab;
+      readonly message: string;
+    }
+  | {
+      readonly kind: "ready";
+      readonly view: InboxTab;
+      readonly items: readonly DocumentItem[];
+    };
 
 function InboxLoadingSkeleton() {
   return (
@@ -330,6 +338,7 @@ function InboxQueueTabs({
   suggestionsByDocId,
   busySuggestionKey,
   onSelectTab,
+  onRetryLoad,
   onRetryCache,
   onTriage,
   onConfirmSuggestion,
@@ -344,6 +353,7 @@ function InboxQueueTabs({
   >;
   readonly busySuggestionKey: string | null;
   readonly onSelectTab: (tab: InboxTab) => void;
+  readonly onRetryLoad: (tab: InboxTab) => void;
   readonly onRetryCache: (documentId: string) => void;
   readonly onTriage: (
     documentId: string,
@@ -370,20 +380,28 @@ function InboxQueueTabs({
       </TabsList>
 
       {TRIAGE_TABS.map((tab) => {
-        const isReady = viewState.view === tab.value && viewState.loaded;
-        const tabDocuments = isReady ? viewState.items : [];
+        const tabState =
+          viewState.view === tab.value
+            ? viewState
+            : ({ kind: "loading", view: tab.value } as const);
         return (
           <TabsPanel key={tab.value} value={tab.value}>
-            {!isReady ? (
+            {tabState.kind === "loading" ? (
               <InboxLoadingSkeleton />
-            ) : tabDocuments.length === 0 ? (
+            ) : tabState.kind === "error" ? (
+              <PortalErrorCard
+                title="Could not load Inbox"
+                message={tabState.message}
+                onRetry={() => onRetryLoad(tab.value)}
+              />
+            ) : tabState.items.length === 0 ? (
               <EmptyState
                 title={`No Documents in ${tab.label}`}
                 description="Save a link above or import your Readwise and Kindle libraries from Import."
               />
             ) : (
               <ul className="flex flex-col gap-3">
-                {tabDocuments.map((doc, index) => {
+                {tabState.items.map((doc, index) => {
                   const docSuggestions =
                     tab.value === "inbox"
                       ? suggestionsByDocId[doc.id]
@@ -505,9 +523,8 @@ export default function TriageQueuePage() {
   const router = useRouter();
   const [activeTab, setActiveTab] = useState<InboxTab>("inbox");
   const [viewState, setViewState] = useState<InboxViewState>({
+    kind: "loading",
     view: "inbox",
-    loaded: false,
-    items: [],
   });
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [loading, setLoading] = useState(true);
@@ -540,7 +557,7 @@ export default function TriageQueuePage() {
         if (!requestGuard.isCurrent(token, tab)) {
           return;
         }
-        setViewState({ view: tab, loaded: true, items: res.documents });
+        setViewState({ kind: "ready", view: tab, items: res.documents });
         if (tab === "inbox" && res.documents.length > 0) {
           try {
             const suggested = await suggestInboxItems(client, {
@@ -567,14 +584,12 @@ export default function TriageQueuePage() {
         }
       } catch (err) {
         if (requestGuard.isCurrent(token, tab)) {
-          setViewState((prev) =>
-            prev.view === tab ? { ...prev, loaded: true } : prev,
-          );
-          toast.error(
+          const message =
             err instanceof Error
               ? err.message
-              : "Could not load Documents. Check your connection.",
-          );
+              : "Could not load Documents. Check your connection.";
+          setViewState({ kind: "error", view: tab, message });
+          toast.error(message);
         }
       } finally {
         setLoading((prev) =>
@@ -639,7 +654,9 @@ export default function TriageQueuePage() {
   }
 
   const activeItems =
-    viewState.view === activeTab && viewState.loaded ? viewState.items : [];
+    viewState.kind === "ready" && viewState.view === activeTab
+      ? viewState.items
+      : [];
   const clampedSelectedIndex =
     activeItems.length === 0
       ? -1
@@ -733,12 +750,11 @@ export default function TriageQueuePage() {
           requestGuard.setActiveView(value);
           setSelectedIndex(0);
           setViewState((prev) =>
-            prev.view === value
-              ? prev
-              : { view: value, loaded: false, items: [] },
+            prev.view === value ? prev : { kind: "loading", view: value },
           );
           setActiveTab(value);
         }}
+        onRetryLoad={(tab) => void loadQueue(tab)}
         onRetryCache={(id) => void handleRetryCache(id)}
         onTriage={(id, patch) => void handleTriage(id, patch)}
         onConfirmSuggestion={(docId, projectId) =>
