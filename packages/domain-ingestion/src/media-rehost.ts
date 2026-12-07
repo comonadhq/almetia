@@ -1434,7 +1434,7 @@ export async function rehostSnapshotMedia(
     0,
     MAX_MEDIA_PER_DOCUMENT - loaded.existingLinkCount,
   );
-  let newSlotsPrepared = 0;
+  const preparedNewMediaIds = new Set<string>();
   for (const [contentHash, sample] of uniqueByHash.entries()) {
     const alreadyLinkedId = loaded.existingLinkedMediaByHash.get(contentHash);
     if (alreadyLinkedId !== undefined) {
@@ -1488,7 +1488,7 @@ export async function rehostSnapshotMedia(
     const existingReady = existingRows[0];
     if (existingReady !== undefined) {
       remainingNewMediaSlots -= 1;
-      newSlotsPrepared += 1;
+      preparedNewMediaIds.add(existingReady.id);
       preparedByHash.set(contentHash, {
         contentHash,
         mimeType: sample.mimeType,
@@ -1521,14 +1521,21 @@ export async function rehostSnapshotMedia(
       if (spaceCheck.kind !== "ok") {
         return { kind: spaceCheck.kind } as const;
       }
-      const liveLinkCountRows = await tx.execute<{ readonly cnt: number }>(sql`
-        select count(distinct media_id)::int as cnt
-        from public.document_media_links
-        where space_id = ${input.spaceId}::uuid
-          and document_id = ${input.documentId}::uuid
-      `);
-      const liveLinkCount = Number(liveLinkCountRows[0]?.cnt ?? 0);
-      if (liveLinkCount + newSlotsPrepared >= MAX_MEDIA_PER_DOCUMENT) {
+      const liveLinkedRows = await tx.execute<{ readonly media_id: string }>(
+        sql`
+          select distinct media_id::text as media_id
+          from public.document_media_links
+          where space_id = ${input.spaceId}::uuid
+            and document_id = ${input.documentId}::uuid
+        `,
+      );
+      const combinedMediaIds = new Set<string>(
+        liveLinkedRows.map((row) => row.media_id),
+      );
+      for (const preparedId of preparedNewMediaIds) {
+        combinedMediaIds.add(preparedId);
+      }
+      if (combinedMediaIds.size >= MAX_MEDIA_PER_DOCUMENT) {
         return { kind: "cap_exhausted" as const };
       }
       await tx.insert(documentMedia).values({
@@ -1625,7 +1632,7 @@ export async function rehostSnapshotMedia(
     }
 
     remainingNewMediaSlots -= 1;
-    newSlotsPrepared += 1;
+    preparedNewMediaIds.add(mediaId);
     preparedByHash.set(contentHash, {
       contentHash,
       mimeType: sample.mimeType,

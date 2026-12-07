@@ -2982,4 +2982,122 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
     }
     expect(storage2.objects.size).toBe(0);
   });
+
+  test("does not double-count a concurrently linked dedup media ID against the 200-media reservation cap", async () => {
+    const pngDedup = makeRealPng(12, 12, 0xf8);
+    const pngFresh = makeRealPng(12, 12, 0xf9);
+    const dedupHash = createHash("sha256").update(pngDedup).digest("hex");
+    const storage = createInMemoryStorage();
+
+    const doc = await seedSpaceDocSnap({
+      markdown:
+        "![Dedup](https://cdn.example/dedup-199.png)\n\n![Fresh](https://cdn.example/fresh-200.png)",
+      sanitizedHtml: null,
+    });
+
+    const media198 = Array.from({ length: 198 }, (_, i) => {
+      const id = randomUUID();
+      return {
+        id,
+        spaceId: doc.spaceId,
+        storageKey: `${doc.spaceId}/${id}`,
+        mimeType: "image/png" as const,
+        byteSize: 64,
+        width: 12,
+        height: 12,
+        contentHash: `f${String(i + 1).padStart(63, "0")}`,
+        origin: "rehost" as const,
+        status: "ready" as const,
+      };
+    });
+    await spaceDb.db.insert(documentMedia).values(media198);
+    await spaceDb.db.insert(documentMediaLinks).values(
+      media198.map((m) => ({
+        spaceId: doc.spaceId,
+        mediaId: m.id,
+        documentId: doc.documentId,
+        snapshotId: doc.snapshotId,
+      })),
+    );
+
+    const [otherDoc] = await spaceDb.db
+      .insert(documents)
+      .values({
+        spaceId: doc.spaceId,
+        kind: "web",
+        title: "Other Doc Holding Dedup",
+        readingStatus: "inbox",
+        brainStatus: "none",
+      })
+      .returning({ id: documents.id });
+    if (otherDoc === undefined) throw new Error("Expected otherDoc");
+    const dedupMediaId = randomUUID();
+    await spaceDb.db.insert(documentMedia).values({
+      id: dedupMediaId,
+      spaceId: doc.spaceId,
+      storageKey: `${doc.spaceId}/${dedupMediaId}`,
+      mimeType: "image/png",
+      byteSize: pngDedup.byteLength,
+      width: 12,
+      height: 12,
+      contentHash: dedupHash,
+      origin: "rehost",
+      status: "ready",
+    });
+    await spaceDb.db.insert(documentMediaLinks).values({
+      spaceId: doc.spaceId,
+      mediaId: dedupMediaId,
+      documentId: otherDoc.id,
+      snapshotId: null,
+    });
+
+    let txCount = 0;
+    const proxiedDb = new Proxy(spaceDb.db, {
+      get(target, prop, receiver) {
+        if (prop === "transaction") {
+          return async (...args: Parameters<typeof target.transaction>) => {
+            txCount += 1;
+            if (txCount === 2) {
+              await spaceDb.db
+                .insert(documentMediaLinks)
+                .values({
+                  spaceId: doc.spaceId,
+                  mediaId: dedupMediaId,
+                  documentId: doc.documentId,
+                  snapshotId: null,
+                })
+                .onConflictDoNothing();
+            }
+            return target.transaction(...args);
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    const interceptedSpaceDb: SpaceDb = { ...spaceDb, db: proxiedDb };
+
+    const out = await rehostSnapshotMedia(
+      {
+        spaceId: doc.spaceId,
+        documentId: doc.documentId,
+        snapshotId: doc.snapshotId,
+      },
+      {
+        spaceDb: interceptedSpaceDb,
+        concurrency: 1,
+        storage: storage.client,
+        fetchBinary: async (url) => ({
+          statusCode: 200,
+          finalUrl: url,
+          contentType: "image/png",
+          bytes: url.includes("dedup") ? pngDedup : pngFresh,
+        }),
+      },
+    );
+    expect(out.status).toBe("done");
+    if (out.status === "done") {
+      expect(out.rehostedCount).toBe(2);
+      expect(out.skippedCount).toBe(0);
+    }
+  });
 });
