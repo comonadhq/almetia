@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import zlib from "node:zlib";
 import {
   bootSpaceDb,
@@ -1412,7 +1412,7 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
       })),
     );
 
-    let fetchCalls = 0;
+    const overCapPng = makeRealPng(12, 12, 0xc9);
     const out = await rehostSnapshotMedia(
       {
         spaceId: doc.spaceId,
@@ -1422,15 +1422,18 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
       {
         spaceDb,
         storage: storage.client,
-        fetchBinary: async () => {
-          fetchCalls += 1;
-          throw new Error("should not fetch when Document cap is reached");
-        },
+        fetchBinary: async (url) => ({
+          statusCode: 200,
+          finalUrl: url,
+          contentType: "image/png",
+          bytes: overCapPng,
+        }),
       },
     );
-    expect(fetchCalls).toBe(0);
+    expect(storage.objects.size).toBe(0);
     expect(out.status).toBe("done");
     if (out.status === "done") {
+      expect(out.rehostedCount).toBe(0);
       expect(out.skippedCount).toBe(2);
     }
 
@@ -2441,6 +2444,92 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
     ).toBe(beforeReaderText);
     expect(repaired?.sanitizedHtml).toBe(
       `<p>See <img data-almetia-media="${newId}" /> and <code>${oldRef}</code></p>`,
+    );
+  });
+
+  test("reuses already-linked Document media IDs on a second Snapshot even when Document is at MAX_MEDIA_PER_DOCUMENT", async () => {
+    const sharedPng = makeRealPng(12, 12, 0xc1);
+    const brandNewPng = makeRealPng(12, 12, 0xc2);
+    const sharedHash = createHash("sha256").update(sharedPng).digest("hex");
+    const storage = createInMemoryStorage();
+    const doc = await seedSpaceDocSnap({
+      markdown: "Initial snapshot",
+      sanitizedHtml: null,
+    });
+
+    const media200 = Array.from({ length: 200 }, (_, i) => {
+      const id = randomUUID();
+      return {
+        id,
+        spaceId: doc.spaceId,
+        storageKey: `${doc.spaceId}/${id}`,
+        mimeType: "image/png" as const,
+        byteSize: i === 0 ? sharedPng.byteLength : 64,
+        width: 12,
+        height: 12,
+        contentHash: i === 0 ? sharedHash : `b${String(i).padStart(63, "0")}`,
+        origin: "rehost" as const,
+        status: "ready" as const,
+      };
+    });
+    const sharedMediaId = media200[0]?.id ?? "";
+    await spaceDb.db.insert(documentMedia).values(media200);
+    await spaceDb.db.insert(documentMediaLinks).values(
+      media200.map((m) => ({
+        spaceId: doc.spaceId,
+        mediaId: m.id,
+        documentId: doc.documentId,
+        snapshotId: doc.snapshotId,
+      })),
+    );
+
+    const [snap2] = await spaceDb.db
+      .insert(documentSnapshots)
+      .values({
+        spaceId: doc.spaceId,
+        documentId: doc.documentId,
+        markdownContent:
+          "![Shared](https://cdn.example/reused-at-cap.png)\n\n![BrandNew](https://cdn.example/new-at-cap.png)",
+        sanitizedHtml: null,
+        extractedWith: "test",
+        contentHash: "snap2-reuse-at-cap-hash",
+      })
+      .returning({ id: documentSnapshots.id });
+    if (snap2 === undefined) throw new Error("Expected snap2");
+
+    const out = await rehostSnapshotMedia(
+      {
+        spaceId: doc.spaceId,
+        documentId: doc.documentId,
+        snapshotId: snap2.id,
+      },
+      {
+        spaceDb,
+        storage: storage.client,
+        fetchBinary: async (url) => ({
+          statusCode: 200,
+          finalUrl: url,
+          contentType: "image/png",
+          bytes: url.includes("reused") ? sharedPng : brandNewPng,
+        }),
+      },
+    );
+    expect(out.status).toBe("done");
+    if (out.status === "done") {
+      expect(out.rehostedCount).toBe(1);
+      expect(out.skippedCount).toBe(1);
+    }
+    expect(storage.objects.size).toBe(0);
+
+    const [snap2After] = await spaceDb.db
+      .select({ markdownContent: documentSnapshots.markdownContent })
+      .from(documentSnapshots)
+      .where(eq(documentSnapshots.id, snap2.id));
+    expect(snap2After?.markdownContent).toContain(
+      formatMediaRef(sharedMediaId),
+    );
+    expect(snap2After?.markdownContent).toContain(
+      "https://cdn.example/new-at-cap.png",
     );
   });
 });

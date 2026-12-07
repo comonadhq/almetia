@@ -1042,13 +1042,27 @@ export async function rehostSnapshotMedia(
         ? existingState.claimToken
         : randomUUID());
 
-    const linkCountRows = await tx.execute<{ readonly count: number }>(sql`
-      select count(distinct media_id)::int as count
-      from public.document_media_links
-      where space_id = ${input.spaceId}::uuid
-        and document_id = ${input.documentId}::uuid
+    const linkedMediaRows = await tx.execute<{
+      readonly media_id: string;
+      readonly content_hash: string | null;
+    }>(sql`
+      select distinct l.media_id::text as media_id, m.content_hash
+      from public.document_media_links l
+      left join public.document_media m
+        on m.space_id = l.space_id
+       and m.id = l.media_id
+       and m.status = 'ready'
+       and m.deleted_at is null
+      where l.space_id = ${input.spaceId}::uuid
+        and l.document_id = ${input.documentId}::uuid
     `);
-    const existingLinkCount = Number(linkCountRows[0]?.count ?? 0);
+    const existingLinkCount = linkedMediaRows.length;
+    const existingLinkedMediaByHash = new Map<string, string>();
+    for (const row of linkedMediaRows) {
+      if (row.content_hash !== null) {
+        existingLinkedMediaByHash.set(row.content_hash, row.media_id);
+      }
+    }
 
     const priorFailedSet = new Set<string>(
       !force &&
@@ -1127,6 +1141,7 @@ export async function rehostSnapshotMedia(
       sanitizedHtml: snapRow.sanitized_html,
       expectedContentHash: snapRow.content_hash,
       existingLinkCount,
+      existingLinkedMediaByHash,
       priorFailedSet,
       priorFailedHashes,
       activeClaimToken,
@@ -1172,12 +1187,7 @@ export async function rehostSnapshotMedia(
     return { status: "noop", snapshotId: input.snapshotId };
   }
 
-  const remainingLinkBudget = Math.max(
-    0,
-    MAX_MEDIA_PER_DOCUMENT - loaded.existingLinkCount,
-  );
-  const effectiveCap = Math.min(maxCandidates, remainingLinkBudget);
-  const candidatesToProcess = rawCandidates.slice(0, effectiveCap);
+  const candidatesToProcess = rawCandidates.slice(0, maxCandidates);
   const unprocessedCandidates = rawCandidates.slice(candidatesToProcess.length);
 
   let remainingBytes = maxTotalBytes;
@@ -1288,7 +1298,34 @@ export async function rehostSnapshotMedia(
     readonly recheckAfterIso: string;
   }[] = [];
 
+  let remainingNewMediaSlots = Math.max(
+    0,
+    MAX_MEDIA_PER_DOCUMENT - loaded.existingLinkCount,
+  );
   for (const [contentHash, sample] of uniqueByHash.entries()) {
+    const alreadyLinkedId = loaded.existingLinkedMediaByHash.get(contentHash);
+    if (alreadyLinkedId !== undefined) {
+      preparedByHash.set(contentHash, {
+        contentHash,
+        mimeType: sample.mimeType,
+        width: sample.width,
+        height: sample.height,
+        byteSize: sample.byteSize,
+        existingMediaId: alreadyLinkedId,
+        reservedMediaId: null,
+        reservedStorageKey: null,
+        uploadRecheckAfterIso: null,
+      });
+      continue;
+    }
+
+    if (remainingNewMediaSlots <= 0) {
+      for (const dl of validatedDownloads) {
+        if (dl.contentHash === contentHash) terminalFailed.add(dl.url);
+      }
+      continue;
+    }
+
     const remainingMs = hardDeadlineMs - nowMs();
     if (remainingMs <= 250) {
       for (const dl of validatedDownloads) {
@@ -1317,6 +1354,7 @@ export async function rehostSnapshotMedia(
 
     const existingReady = existingRows[0];
     if (existingReady !== undefined) {
+      remainingNewMediaSlots -= 1;
       preparedByHash.set(contentHash, {
         contentHash,
         mimeType: sample.mimeType,
@@ -1425,6 +1463,7 @@ export async function rehostSnapshotMedia(
       continue;
     }
 
+    remainingNewMediaSlots -= 1;
     preparedByHash.set(contentHash, {
       contentHash,
       mimeType: sample.mimeType,
@@ -1557,6 +1596,20 @@ export async function rehostSnapshotMedia(
         throw new PublishAbortError("cas_conflict");
       }
 
+      const currentLinkedRows = await tx.execute<{ readonly media_id: string }>(
+        sql`
+          select distinct media_id::text as media_id
+          from public.document_media_links
+          where space_id = ${input.spaceId}::uuid
+            and document_id = ${input.documentId}::uuid
+        `,
+      );
+      const linkedMediaIds = new Set<string>(
+        currentLinkedRows.map((row) => row.media_id),
+      );
+      const capOverflowUrls = new Set<string>();
+      const capOverflowReservedIds: string[] = [];
+
       const canonicalIdByHash = new Map<string, string>();
       let deduplicatedCount = 0;
       const publishNowIso = new Date(nowMs()).toISOString();
@@ -1588,6 +1641,20 @@ export async function rehostSnapshotMedia(
           for update
         `);
         const canonicalReady = existingReadyRows[0];
+        const willReuseLinkedMedia =
+          canonicalReady !== undefined && linkedMediaIds.has(canonicalReady.id);
+        if (
+          !willReuseLinkedMedia &&
+          linkedMediaIds.size >= MAX_MEDIA_PER_DOCUMENT
+        ) {
+          if (prep.reservedMediaId !== null) {
+            capOverflowReservedIds.push(prep.reservedMediaId);
+          }
+          for (const dl of validatedDownloads) {
+            if (dl.contentHash === hash) capOverflowUrls.add(dl.url);
+          }
+          continue;
+        }
 
         let canonicalId: string;
         if (canonicalReady !== undefined) {
@@ -1667,9 +1734,14 @@ export async function rehostSnapshotMedia(
             })
             .onConflictDoNothing();
         }
+        linkedMediaIds.add(canonicalId);
       }
 
-      if (unusedReservedIds.length > 0) {
+      const allRetiredReservedIds = [
+        ...unusedReservedIds,
+        ...capOverflowReservedIds,
+      ];
+      if (allRetiredReservedIds.length > 0) {
         await tx
           .update(documentMedia)
           .set({
@@ -1681,7 +1753,7 @@ export async function rehostSnapshotMedia(
           .where(
             and(
               eq(documentMedia.spaceId, input.spaceId),
-              inArray(documentMedia.id, unusedReservedIds),
+              inArray(documentMedia.id, allRetiredReservedIds),
               eq(documentMedia.status, "pending"),
               isNull(documentMedia.deletedAt),
             ),
@@ -1712,31 +1784,12 @@ export async function rehostSnapshotMedia(
       );
       const nextMarkdown = finalRewriteResult.markdown;
       const nextContentHash = sha256HexText(nextMarkdown);
-      const linkCountRows = await tx.execute<{ readonly cnt: number }>(sql`
-        select count(distinct media_id)::int as cnt
-        from public.document_media_links
-        where space_id = ${input.spaceId}::uuid
-          and document_id = ${input.documentId}::uuid
-      `);
-      const postCommitLinkCount = linkCountRows[0]?.cnt ?? 0;
-      const docMediaCapExhausted =
-        postCommitLinkCount >= MAX_MEDIA_PER_DOCUMENT;
       const effectiveTerminalFailed = new Set<string>(terminalFailed);
+      for (const overflowUrl of capOverflowUrls) {
+        effectiveTerminalFailed.add(overflowUrl);
+      }
       const effectiveTransientFailed = new Set<string>(transientFailed);
       const effectiveBudgetDeferred = new Set<string>(budgetDeferred);
-      if (docMediaCapExhausted) {
-        for (const overflow of unprocessedCandidates) {
-          effectiveTerminalFailed.add(overflow.url);
-        }
-        for (const blockedRetry of effectiveTransientFailed) {
-          effectiveTerminalFailed.add(blockedRetry);
-        }
-        for (const blockedDeferred of effectiveBudgetDeferred) {
-          effectiveTerminalFailed.add(blockedDeferred);
-        }
-        effectiveTransientFailed.clear();
-        effectiveBudgetDeferred.clear();
-      }
       const allTerminalHashes = new Set<string>(loaded.priorFailedHashes);
       for (const failedUrl of effectiveTerminalFailed) {
         allTerminalHashes.add(hashFailedUrl(failedUrl));
@@ -1748,7 +1801,6 @@ export async function rehostSnapshotMedia(
         effectiveBudgetDeferred.clear();
       }
       const hadDeferredCandidates =
-        !docMediaCapExhausted &&
         !terminalHashCapExhausted &&
         (unprocessedCandidates.length > 0 || effectiveBudgetDeferred.size > 0);
       const hasMoreWork =
@@ -1877,9 +1929,7 @@ export async function rehostSnapshotMedia(
         transientFailureCount: effectiveTransientFailed.size,
         deferredCount:
           effectiveBudgetDeferred.size +
-          (!docMediaCapExhausted && !terminalHashCapExhausted
-            ? unprocessedCandidates.length
-            : 0),
+          (!terminalHashCapExhausted ? unprocessedCandidates.length : 0),
         contentHash: nextContentHash,
       };
     });
