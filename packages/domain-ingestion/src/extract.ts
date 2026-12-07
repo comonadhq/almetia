@@ -3597,8 +3597,157 @@ export function sanitizeMarkdown(
   return out.trim();
 }
 
+function parseRankedSrcsetUrls(rawSrcset: string | null): readonly string[] {
+  if (rawSrcset === null) return [];
+  const input = rawSrcset.trim();
+  if (input.length === 0) return [];
+  const candidates: {
+    readonly url: string;
+    readonly score: number;
+    readonly index: number;
+  }[] = [];
+  let i = 0;
+  let idx = 0;
+  while (i < input.length) {
+    while (
+      i < input.length &&
+      (input[i] === "," || /\s/.test(input[i] ?? ""))
+    ) {
+      i += 1;
+    }
+    if (i >= input.length) break;
+    const urlStart = i;
+    while (i < input.length && !/\s/.test(input[i] ?? "")) {
+      i += 1;
+    }
+    let url = input.slice(urlStart, i);
+    let score = 1;
+    if (url.endsWith(",")) {
+      url = url.replace(/,+$/, "");
+    } else {
+      const descStart = i;
+      while (i < input.length && input[i] !== ",") {
+        i += 1;
+      }
+      const desc = input.slice(descStart, i).trim();
+      const match = /^(\d+(?:\.\d+)?)(w|x)$/i.exec(desc);
+      if (match !== null) {
+        const num = Number.parseFloat(match[1] ?? "1");
+        const unit = (match[2] ?? "").toLowerCase();
+        if (Number.isFinite(num) && num > 0) {
+          score = unit === "w" ? num : num * 1000;
+        }
+      }
+    }
+    if (url.length > 0) {
+      candidates.push({ url, score, index: idx });
+      idx += 1;
+    }
+  }
+  candidates.sort((a, b) => b.score - a.score || a.index - b.index);
+  return candidates.map((c) => c.url);
+}
+
+function resolveSafeHttpUrlForDefuddle(
+  rawUrl: string | null | undefined,
+  baseUrl: string,
+): string | null {
+  const trimmed = rawUrl?.trim();
+  if (trimmed === undefined || trimmed.length === 0) return null;
+  try {
+    const parsed = new URL(trimmed, baseUrl);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return null;
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+function normalizeHtmlImagesForDefuddle(html: string, baseUrl: string): string {
+  if (!/<img\b/i.test(html)) return html;
+  const { document } = parseHTML(html);
+  let changed = false;
+  for (const img of document.querySelectorAll("img")) {
+    const existingSrc = resolveSafeHttpUrlForDefuddle(
+      img.getAttribute("src"),
+      baseUrl,
+    );
+    const rawCandidates: string[] = [];
+    const pushUnique = (raw: string | null | undefined) => {
+      const val = raw?.trim();
+      if (val !== undefined && val.length > 0 && !rawCandidates.includes(val)) {
+        rawCandidates.push(val);
+      }
+    };
+    const parent = img.parentNode;
+    if (
+      parent !== null &&
+      "tagName" in parent &&
+      typeof parent.tagName === "string" &&
+      parent.tagName.toLowerCase() === "picture" &&
+      "childNodes" in parent
+    ) {
+      for (const sibling of Array.from(parent.childNodes)) {
+        if (
+          "tagName" in sibling &&
+          typeof sibling.tagName === "string" &&
+          sibling.tagName.toLowerCase() === "source" &&
+          "getAttribute" in sibling &&
+          typeof sibling.getAttribute === "function"
+        ) {
+          const typeAttr = (sibling.getAttribute("type") ?? "").toLowerCase();
+          if (typeAttr.includes("svg")) continue;
+          for (const u of parseRankedSrcsetUrls(
+            sibling.getAttribute("srcset"),
+          )) {
+            pushUnique(u);
+          }
+          for (const u of parseRankedSrcsetUrls(
+            sibling.getAttribute("data-srcset"),
+          )) {
+            pushUnique(u);
+          }
+        }
+      }
+    }
+    for (const u of parseRankedSrcsetUrls(img.getAttribute("srcset"))) {
+      pushUnique(u);
+    }
+    for (const u of parseRankedSrcsetUrls(img.getAttribute("data-srcset"))) {
+      pushUnique(u);
+    }
+    if (existingSrc === null) {
+      for (const attr of [
+        "data-src",
+        "data-original",
+        "data-lazy-src",
+      ] as const) {
+        pushUnique(img.getAttribute(attr));
+      }
+    }
+    let chosen: string | null = null;
+    for (const candidate of rawCandidates) {
+      const resolved = resolveSafeHttpUrlForDefuddle(candidate, baseUrl);
+      if (resolved !== null) {
+        chosen = resolved;
+        break;
+      }
+    }
+    if (chosen !== null && chosen !== existingSrc) {
+      img.setAttribute("src", chosen);
+      changed = true;
+    }
+  }
+  return changed ? document.toString() : html;
+}
+
 async function runDefuddle(html: string, url: string) {
-  const result = await Defuddle(html, url, { separateMarkdown: true });
+  const normalizedHtml = normalizeHtmlImagesForDefuddle(html, url);
+  const result = await Defuddle(normalizedHtml, url, {
+    separateMarkdown: true,
+  });
   return {
     title: result.title || url,
     author: result.author || null,

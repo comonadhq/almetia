@@ -1990,4 +1990,26 @@ describe("@almetia/domain-ingestion", () => {
     );
     expect(Date.now() - t0).toBeLessThan(150);
   });
+
+  test("extractUrl preserves density-only srcset, picture source srcset, and lazy data-src images through Defuddle", async () => {
+    const html = `<!doctype html><html><head><title>Responsive Images Essay</title></head><body><article><h1>Responsive Images Essay</h1><p>This article contains plenty of real prose words so Defuddle keeps the full article body and every responsive figure cleanly without falling back or discarding paragraphs.</p><p><img srcset="https://cdn.example/small.png 1x, https://cdn.example/large.png 2x" alt="Density Photo" /></p><picture><source srcset="/assets/hero-1x.webp 1x, /assets/hero-2x.webp 2x" /><img alt="Picture Hero" /></picture><p><img data-src="https://cdn.example/lazy-chart.png" alt="Lazy Chart" /></p></article></body></html>`;
+    const layer = Layer.succeed(WebFetchService, {
+      lookup: async () => [{ address: "93.184.216.34", family: 4 as const }],
+      fetchHtml: async () => html,
+    });
+
+    const extracted = await Effect.runPromise(
+      extractUrl("https://article.example/responsive-post").pipe(
+        Effect.provide(layer),
+      ),
+    );
+    expect(extracted.imageUrls).toContain("https://cdn.example/large.png");
+    expect(extracted.imageUrls).toContain(
+      "https://article.example/assets/hero-2x.webp",
+    );
+    expect(extracted.imageUrls).toContain("https://cdn.example/lazy-chart.png");
+    expect(extracted.markdown).toContain(
+      "![Density Photo](https://cdn.example/large.png)",
+    );
+  });
 });
