@@ -815,6 +815,90 @@ export async function reserveMediaUpload(
   };
 }
 
+async function finalizeReadyMediaRow(
+  spaceDb: SpaceDb,
+  principal: SpacePrincipal,
+  readyRow: typeof documentMedia.$inferSelect,
+  input: MediaFinalizeInput,
+  nowDate: Date,
+  deduplicated: boolean,
+): Promise<MediaServiceOutcome<MediaFinalizeResult>> {
+  if (
+    readyRow.expiresAt !== null &&
+    readyRow.expiresAt.getTime() <= nowDate.getTime()
+  ) {
+    return {
+      kind: "bad_request",
+      message: "Unattached media reservation has expired",
+    };
+  }
+  if (
+    input.expectedSha256 !== undefined &&
+    readyRow.contentHash !== input.expectedSha256
+  ) {
+    return {
+      kind: "bad_request",
+      message: "SHA-256 checksum does not match finalized media",
+    };
+  }
+
+  if (input.documentId !== undefined) {
+    const attachDocumentId = input.documentId;
+    try {
+      const linked = await withSpaceTransaction(
+        spaceDb,
+        sessionClaimsForPrincipal(principal),
+        async (tx) => {
+          await tx
+            .insert(documentMediaLinks)
+            .values({
+              spaceId: principal.spaceId,
+              mediaId: readyRow.id,
+              documentId: attachDocumentId,
+              snapshotId: input.snapshotId ?? null,
+            })
+            .onConflictDoNothing();
+          const [refreshed] = await tx
+            .select()
+            .from(documentMedia)
+            .where(
+              and(
+                eq(documentMedia.spaceId, principal.spaceId),
+                eq(documentMedia.id, readyRow.id),
+              ),
+            )
+            .limit(1);
+          return refreshed ?? readyRow;
+        },
+      );
+      return {
+        kind: "ok",
+        value: { media: toDocumentMedia(linked), deduplicated },
+      };
+    } catch (err) {
+      const code = extractPgErrorCode(err);
+      if (code === "P0002" || code === "23503") {
+        return {
+          kind: "not_found",
+          message: "Target Document or Snapshot is unavailable",
+        };
+      }
+      if (code === "54000") {
+        return {
+          kind: "bad_request",
+          message: `Document media limit exceeded (max ${String(MAX_MEDIA_PER_DOCUMENT)} per Document)`,
+        };
+      }
+      throw err;
+    }
+  }
+
+  return {
+    kind: "ok",
+    value: { media: toDocumentMedia(readyRow), deduplicated },
+  };
+}
+
 /** Verifies uploaded bytes, deduplicates per Space, links to target Document, and cleans orphans. */
 export async function finalizeMediaUpload(
   spaceDb: SpaceDb,
@@ -884,101 +968,27 @@ export async function finalizeMediaUpload(
         message: "Document media is no longer available",
       };
     }
-    if (
-      input.expectedSha256 !== undefined &&
-      initial.winner.contentHash !== input.expectedSha256
-    ) {
-      return {
-        kind: "bad_request",
-        message: "SHA-256 checksum does not match finalized media",
-      };
-    }
-    return {
-      kind: "ok",
-      value: {
-        media: toDocumentMedia(initial.winner),
-        deduplicated: true,
-      },
-    };
+    return finalizeReadyMediaRow(
+      spaceDb,
+      principal,
+      initial.winner,
+      input,
+      nowDate,
+      true,
+    );
   }
 
   const row = initial.row;
 
   if (row.status === "ready" && row.deletedAt === null) {
-    if (
-      row.expiresAt !== null &&
-      row.expiresAt.getTime() <= nowDate.getTime()
-    ) {
-      return {
-        kind: "bad_request",
-        message: "Unattached media reservation has expired",
-      };
-    }
-    if (
-      input.expectedSha256 !== undefined &&
-      row.contentHash !== input.expectedSha256
-    ) {
-      return {
-        kind: "bad_request",
-        message: "SHA-256 checksum does not match finalized media",
-      };
-    }
-
-    if (input.documentId !== undefined) {
-      const attachDocumentId = input.documentId;
-      try {
-        const linked = await withSpaceTransaction(
-          spaceDb,
-          sessionClaimsForPrincipal(principal),
-          async (tx) => {
-            await tx
-              .insert(documentMediaLinks)
-              .values({
-                spaceId: principal.spaceId,
-                mediaId: row.id,
-                documentId: attachDocumentId,
-                snapshotId: input.snapshotId ?? null,
-              })
-              .onConflictDoNothing();
-            const [refreshed] = await tx
-              .select()
-              .from(documentMedia)
-              .where(
-                and(
-                  eq(documentMedia.spaceId, principal.spaceId),
-                  eq(documentMedia.id, row.id),
-                ),
-              )
-              .limit(1);
-            return refreshed ?? row;
-          },
-        );
-        return {
-          kind: "ok",
-          value: { media: toDocumentMedia(linked), deduplicated: false },
-        };
-      } catch (err) {
-        const code = extractPgErrorCode(err);
-        if (code === "P0002" || code === "23503") {
-          return {
-            kind: "not_found",
-            message: "Target Document or Snapshot is unavailable",
-          };
-        }
-        if (code === "54000") {
-          return {
-            kind: "bad_request",
-            message: `Document media limit exceeded (max ${String(MAX_MEDIA_PER_DOCUMENT)} per Document)`,
-          };
-        }
-        throw err;
-      }
-    }
-
-    return {
-      kind: "ok",
-      value: { media: toDocumentMedia(row), deduplicated: false },
-    };
+    return finalizeReadyMediaRow(
+      spaceDb,
+      principal,
+      row,
+      input,
+      nowDate,
+      false,
+    );
   }
 
   if (row.deletedAt !== null) {
@@ -1116,6 +1126,7 @@ export async function finalizeMediaUpload(
     | { readonly kind: "space_deleted" }
     | { readonly kind: "payment_required" }
     | { readonly kind: "expired" }
+    | { readonly kind: "unattached_expired" }
     | { readonly kind: "retired" }
     | { readonly kind: "target_unavailable"; readonly message: string }
     | { readonly kind: "cap_exceeded"; readonly message: string };
@@ -1186,12 +1197,53 @@ export async function finalizeMediaUpload(
           return { kind: "space_deleted" };
         }
         if (current.status === "ready" && current.deletedAt === null) {
+          if (
+            current.expiresAt !== null &&
+            current.expiresAt.getTime() <= nowDate.getTime()
+          ) {
+            return { kind: "unattached_expired" };
+          }
+          if (targetDocumentId !== null) {
+            await tx
+              .insert(documentMediaLinks)
+              .values({
+                spaceId: principal.spaceId,
+                mediaId: current.id,
+                documentId: targetDocumentId,
+                snapshotId: targetSnapshotId,
+              })
+              .onConflictDoNothing();
+            const [refreshedCurrent] = await tx
+              .select()
+              .from(documentMedia)
+              .where(
+                and(
+                  eq(documentMedia.spaceId, principal.spaceId),
+                  eq(documentMedia.id, current.id),
+                ),
+              )
+              .limit(1);
+            return {
+              kind: "ok",
+              value: {
+                media: toDocumentMedia(refreshedCurrent ?? current),
+                deduplicated: false,
+              },
+            };
+          }
           return {
             kind: "ok",
             value: { media: toDocumentMedia(current), deduplicated: false },
           };
         }
         if (current.deduplicatedToMediaId !== null) {
+          await tx.execute(
+            sql`select id
+                from public.document_media
+                where space_id = ${principal.spaceId}::uuid
+                  and id = ${current.deduplicatedToMediaId}::uuid
+                for update`,
+          );
           const [winner] = await tx
             .select()
             .from(documentMedia)
@@ -1204,13 +1256,47 @@ export async function finalizeMediaUpload(
               ),
             )
             .limit(1);
-          if (winner !== undefined) {
+          if (winner === undefined) {
+            return { kind: "retired" };
+          }
+          if (
+            winner.expiresAt !== null &&
+            winner.expiresAt.getTime() <= nowDate.getTime()
+          ) {
+            return { kind: "unattached_expired" };
+          }
+          if (targetDocumentId !== null) {
+            await tx
+              .insert(documentMediaLinks)
+              .values({
+                spaceId: principal.spaceId,
+                mediaId: winner.id,
+                documentId: targetDocumentId,
+                snapshotId: targetSnapshotId,
+              })
+              .onConflictDoNothing();
+            const [refreshedWinner] = await tx
+              .select()
+              .from(documentMedia)
+              .where(
+                and(
+                  eq(documentMedia.spaceId, principal.spaceId),
+                  eq(documentMedia.id, winner.id),
+                ),
+              )
+              .limit(1);
             return {
               kind: "ok",
-              value: { media: toDocumentMedia(winner), deduplicated: true },
+              value: {
+                media: toDocumentMedia(refreshedWinner ?? winner),
+                deduplicated: true,
+              },
             };
           }
-          return { kind: "retired" };
+          return {
+            kind: "ok",
+            value: { media: toDocumentMedia(winner), deduplicated: true },
+          };
         }
         if (current.deletedAt !== null) {
           return { kind: "retired" };
@@ -1463,6 +1549,11 @@ export async function finalizeMediaUpload(
       return {
         kind: "bad_request",
         message: "Upload reservation has expired",
+      };
+    case "unattached_expired":
+      return {
+        kind: "bad_request",
+        message: "Unattached media reservation has expired",
       };
     case "retired":
       return {

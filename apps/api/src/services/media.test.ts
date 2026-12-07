@@ -481,4 +481,116 @@ describe("Document Media DB locking, concurrency, and privilege invariants", () 
     `;
     expect(m1Purges[0]?.count).toBe(0);
   });
+
+  test("re-finalizing a dedup loser with documentId attaches the canonical winner and clears unattached expiry", async () => {
+    const { userId, spaceId, documentId, snapshotId } =
+      await seedSpaceDocSnapshot();
+    const principal = makeOwnerPrincipal(userId, spaceId);
+    const pngBytes = makeValidPng(88, 66, 77);
+    const baseMs = Date.now();
+    const storageDeps = {
+      supabaseUrl: "http://storage.local",
+      supabaseServiceRoleKey: "service-key",
+      nowMs: () => baseMs,
+      fetchFn: async (input: Parameters<typeof fetch>[0]) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.includes("/object/upload/sign/")) {
+          return new Response(
+            JSON.stringify({
+              url: "/object/upload/sign/document-media/key?token=tok",
+              token: "tok",
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(new Uint8Array(pngBytes), { status: 200 });
+      },
+    };
+
+    const res1 = await reserveMediaUpload(
+      spaceDb,
+      principal,
+      { mimeType: "image/png", byteSize: pngBytes.byteLength, origin: "clip" },
+      storageDeps,
+    );
+    expect(res1.kind).toBe("ok");
+    if (res1.kind !== "ok") return;
+    createdStorageKeys.push(res1.value.storageKey);
+
+    const fin1 = await finalizeMediaUpload(
+      spaceDb,
+      principal,
+      { mediaId: res1.value.mediaId },
+      storageDeps,
+    );
+    expect(fin1.kind).toBe("ok");
+    if (fin1.kind !== "ok") return;
+    expect(fin1.value.media.expiresAt).not.toBeNull();
+
+    const res2 = await reserveMediaUpload(
+      spaceDb,
+      principal,
+      { mimeType: "image/png", byteSize: pngBytes.byteLength, origin: "clip" },
+      storageDeps,
+    );
+    expect(res2.kind).toBe("ok");
+    if (res2.kind !== "ok") return;
+    createdStorageKeys.push(res2.value.storageKey);
+
+    const fin2 = await finalizeMediaUpload(
+      spaceDb,
+      principal,
+      { mediaId: res2.value.mediaId },
+      storageDeps,
+    );
+    expect(fin2.kind).toBe("ok");
+    if (fin2.kind !== "ok") return;
+    expect(fin2.value.deduplicated).toBe(true);
+    expect(fin2.value.media.id).toBe(res1.value.mediaId);
+
+    const expiredAttach = await finalizeMediaUpload(
+      spaceDb,
+      principal,
+      { mediaId: res2.value.mediaId, documentId, snapshotId },
+      { ...storageDeps, nowMs: () => baseMs + 25 * 3_600_000 },
+    );
+    expect(expiredAttach.kind).toBe("bad_request");
+
+    const attachViaLoser = await finalizeMediaUpload(
+      spaceDb,
+      principal,
+      { mediaId: res2.value.mediaId, documentId, snapshotId },
+      storageDeps,
+    );
+    expect(attachViaLoser.kind).toBe("ok");
+    if (attachViaLoser.kind !== "ok") return;
+    expect(attachViaLoser.value.deduplicated).toBe(true);
+    expect(attachViaLoser.value.media.id).toBe(res1.value.mediaId);
+    expect(attachViaLoser.value.media.expiresAt).toBeNull();
+
+    const links = await spaceDb.client<
+      {
+        readonly media_id: string;
+        readonly document_id: string;
+        readonly snapshot_id: string | null;
+      }[]
+    >`
+      select media_id, document_id, snapshot_id
+      from public.document_media_links
+      where space_id = ${spaceId}::uuid
+        and media_id = ${res1.value.mediaId}::uuid
+    `;
+    expect(Array.from(links)).toEqual([
+      {
+        media_id: res1.value.mediaId,
+        document_id: documentId,
+        snapshot_id: snapshotId,
+      },
+    ]);
+  });
 });
