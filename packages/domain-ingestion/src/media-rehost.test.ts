@@ -664,4 +664,124 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
       formatMediaRef(embedded.mediaIds[0] ?? ""),
     );
   });
+
+  test("rejects delayed Snapshot A jobs at both load and publish when Document claim slot holds Snapshot B", async () => {
+    const png = makeRealPng(24, 24, 0x55);
+    const storage = createInMemoryStorage();
+    const doc = await seedSpaceDocSnap({
+      markdown: "![a](https://cdn.example/a.png)",
+    });
+
+    const [snapB] = await spaceDb.db
+      .insert(documentSnapshots)
+      .values({
+        spaceId: doc.spaceId,
+        documentId: doc.documentId,
+        markdownContent: "![b](https://cdn.example/b.png)",
+        sanitizedHtml: "<p>b</p>",
+        contentHash: "hash-snap-b",
+        extractedWith: "defuddle",
+      })
+      .returning({ id: documentSnapshots.id });
+    if (snapB === undefined) throw new Error("Expected snapB");
+
+    const claimA = await claimSnapshotMediaRehost(spaceDb, {
+      spaceId: doc.spaceId,
+      documentId: doc.documentId,
+      snapshotId: doc.snapshotId,
+    });
+    expect(claimA.claimed).toBe(true);
+    if (!claimA.claimed) return;
+
+    const claimB = await claimSnapshotMediaRehost(spaceDb, {
+      spaceId: doc.spaceId,
+      documentId: doc.documentId,
+      snapshotId: snapB.id,
+    });
+    expect(claimB.claimed).toBe(true);
+    if (!claimB.claimed) return;
+
+    const staleAtLoad = await rehostSnapshotMedia(
+      {
+        spaceId: doc.spaceId,
+        documentId: doc.documentId,
+        snapshotId: doc.snapshotId,
+        claimToken: claimA.claimToken,
+      },
+      {
+        spaceDb,
+        storage: storage.client,
+        fetchBinary: async (url) => ({
+          statusCode: 200,
+          finalUrl: url,
+          contentType: "image/png",
+          bytes: png,
+        }),
+      },
+    );
+    expect(staleAtLoad).toEqual({
+      status: "stale_claim",
+      snapshotId: doc.snapshotId,
+    });
+
+    const [docAfterLoad] = await spaceDb.db
+      .select({ metadata: documents.metadata })
+      .from(documents)
+      .where(eq(documents.id, doc.documentId));
+    expect(parseMediaRehostState(docAfterLoad?.metadata)?.snapshotId).toBe(
+      snapB.id,
+    );
+    expect(parseMediaRehostState(docAfterLoad?.metadata)?.claimToken).toBe(
+      claimB.claimToken,
+    );
+
+    const claimA2 = await claimSnapshotMediaRehost(spaceDb, {
+      spaceId: doc.spaceId,
+      documentId: doc.documentId,
+      snapshotId: doc.snapshotId,
+      force: true,
+    });
+    expect(claimA2.claimed).toBe(true);
+    if (!claimA2.claimed) return;
+
+    const staleAtPublish = await rehostSnapshotMedia(
+      {
+        spaceId: doc.spaceId,
+        documentId: doc.documentId,
+        snapshotId: doc.snapshotId,
+        claimToken: claimA2.claimToken,
+      },
+      {
+        spaceDb,
+        storage: storage.client,
+        fetchBinary: async (url) => {
+          const midClaimB = await claimSnapshotMediaRehost(spaceDb, {
+            spaceId: doc.spaceId,
+            documentId: doc.documentId,
+            snapshotId: snapB.id,
+            force: true,
+          });
+          expect(midClaimB.claimed).toBe(true);
+          return {
+            statusCode: 200,
+            finalUrl: url,
+            contentType: "image/png",
+            bytes: png,
+          };
+        },
+      },
+    );
+    expect(staleAtPublish).toEqual({
+      status: "stale_claim",
+      snapshotId: doc.snapshotId,
+    });
+
+    const [docAfterPublish] = await spaceDb.db
+      .select({ metadata: documents.metadata })
+      .from(documents)
+      .where(eq(documents.id, doc.documentId));
+    expect(parseMediaRehostState(docAfterPublish?.metadata)?.snapshotId).toBe(
+      snapB.id,
+    );
+  });
 });

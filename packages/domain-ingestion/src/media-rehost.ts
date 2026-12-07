@@ -850,9 +850,9 @@ export async function rehostSnapshotMedia(
     const existingState = parseMediaRehostState(docRow.metadata);
     if (
       input.claimToken !== undefined &&
-      existingState !== null &&
-      existingState.snapshotId === input.snapshotId &&
-      existingState.claimToken !== input.claimToken
+      (existingState === null ||
+        existingState.snapshotId !== input.snapshotId ||
+        existingState.claimToken !== input.claimToken)
     ) {
       return { kind: "abort" as const, status: "stale_claim" as const };
     }
@@ -1271,8 +1271,8 @@ export async function rehostSnapshotMedia(
 
       const currentState = parseMediaRehostState(docRow.metadata);
       if (
-        currentState !== null &&
-        currentState.snapshotId === input.snapshotId &&
+        currentState === null ||
+        currentState.snapshotId !== input.snapshotId ||
         currentState.claimToken !== loaded.activeClaimToken
       ) {
         throw new PublishAbortError("stale_claim");

@@ -20,7 +20,7 @@ export const JOB_SCHEMAS = {
     spaceId: z.uuid(),
     documentId: z.uuid(),
     snapshotId: z.uuid(),
-    claimToken: z.uuid().optional(),
+    claimToken: z.uuid(),
   }),
   "recall.daily_digest": z.strictObject({
     spaceId: z.uuid(),
