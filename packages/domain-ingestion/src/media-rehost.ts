@@ -466,6 +466,7 @@ export function countExternalMediaCandidates(input: {
   readonly documentMetadata: unknown;
   readonly markdownContent: string;
   readonly sanitizedHtml?: string | null | undefined;
+  readonly canonicalUrl?: string | null | undefined;
 }): number {
   const externalUrls = new Set<string>(
     extractMarkdownImageUrls(input.markdownContent),
@@ -475,7 +476,10 @@ export function countExternalMediaCandidates(input: {
     input.sanitizedHtml !== null &&
     input.sanitizedHtml.length > 0
   ) {
-    for (const url of extractHtmlImageUrls(input.sanitizedHtml)) {
+    for (const url of extractHtmlImageUrls(
+      input.sanitizedHtml,
+      input.canonicalUrl,
+    )) {
       externalUrls.add(url);
     }
   }
@@ -578,9 +582,10 @@ export async function claimSnapshotMediaRehost(
     const docRows = await tx.execute<{
       readonly id: string;
       readonly kind: string;
+      readonly canonical_url: string | null;
       readonly metadata: unknown;
     }>(sql`
-      select id, kind, metadata
+      select id, kind, canonical_url, metadata
       from public.documents
       where space_id = ${input.spaceId}::uuid
         and id = ${input.documentId}::uuid
@@ -616,6 +621,7 @@ export async function claimSnapshotMediaRehost(
       documentMetadata: docRow.metadata,
       markdownContent: snapRow.markdown_content,
       sanitizedHtml: snapRow.sanitized_html,
+      canonicalUrl: docRow.canonical_url,
     });
     if (externalImageCount === 0) {
       return { claimed: false, reason: "no_external_media" };
@@ -959,9 +965,10 @@ export async function rehostSnapshotMedia(
     const docRows = await tx.execute<{
       readonly id: string;
       readonly kind: string;
+      readonly canonical_url: string | null;
       readonly metadata: unknown;
     }>(sql`
-      select id, kind, metadata
+      select id, kind, canonical_url, metadata
       from public.documents
       where space_id = ${input.spaceId}::uuid
         and id = ${input.documentId}::uuid
@@ -1087,6 +1094,7 @@ export async function rehostSnapshotMedia(
     return {
       kind: "loaded" as const,
       docKind: docRow.kind,
+      docCanonicalUrl: docRow.canonical_url,
       docMetadata: docRow.metadata,
       markdownContent: snapRow.markdown_content,
       sanitizedHtml: snapRow.sanitized_html,
@@ -1107,7 +1115,7 @@ export async function rehostSnapshotMedia(
   const markdownUrlSet = new Set<string>(markdownUrls);
   const htmlUrls =
     loaded.sanitizedHtml !== null && loaded.sanitizedHtml.length > 0
-      ? extractHtmlImageUrls(loaded.sanitizedHtml)
+      ? extractHtmlImageUrls(loaded.sanitizedHtml, loaded.docCanonicalUrl)
       : [];
   const htmlUrlSet = new Set<string>(htmlUrls);
   const allExternalUrls = Array.from(new Set([...markdownUrls, ...htmlUrls]));
@@ -1709,6 +1717,7 @@ export async function rehostSnapshotMedia(
               preserveRemoteHtmlUrls.size > 0
                 ? preserveRemoteHtmlUrls
                 : undefined,
+              loaded.docCanonicalUrl,
             )
           : null;
 

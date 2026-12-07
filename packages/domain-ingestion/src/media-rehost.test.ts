@@ -144,6 +144,7 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
   async function seedSpaceDocSnap(options?: {
     readonly markdown?: string;
     readonly sanitizedHtml?: string | null;
+    readonly canonicalUrl?: string | null;
     readonly kind?: "web" | "video";
     readonly metadata?: Record<string, unknown>;
     readonly lapsed?: boolean;
@@ -171,11 +172,12 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
     }
 
     const docRows = await spaceDb.client<{ readonly id: string }[]>`
-      insert into public.documents (space_id, kind, title, fetch_status, metadata)
+      insert into public.documents (space_id, kind, title, canonical_url, fetch_status, metadata)
       values (
         ${spaceId}::uuid,
         ${options?.kind ?? "web"},
         'B07 Rehost Test Doc',
+        ${options?.canonicalUrl ?? null},
         'ready',
         ${JSON.stringify(options?.metadata ?? {})}::jsonb
       )
@@ -1808,5 +1810,67 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
       },
     );
     expect(outCap.status).toBe("done");
+  });
+
+  test("resolves relative img src against Document canonicalUrl when counting, rehosting, and scrubbing legacy HTML Snapshots", async () => {
+    const png = makeRealPng(12, 12, 0x88);
+    const storage = createInMemoryStorage();
+    const doc = await seedSpaceDocSnap({
+      canonicalUrl: "https://blog.example/posts/2026/article",
+      markdown: "Legacy prose only.",
+      sanitizedHtml:
+        '<article><p>Legacy prose only.</p><p><img src="/assets/cover.png" alt="Cover"></p></article>',
+    });
+
+    expect(
+      countExternalMediaCandidates({
+        documentKind: "web",
+        documentMetadata: {},
+        markdownContent: "Legacy prose only.",
+        sanitizedHtml:
+          '<article><p>Legacy prose only.</p><p><img src="/assets/cover.png" alt="Cover"></p></article>',
+        canonicalUrl: "https://blog.example/posts/2026/article",
+      }),
+    ).toBe(1);
+
+    const claim = await claimSnapshotMediaRehost(spaceDb, {
+      spaceId: doc.spaceId,
+      documentId: doc.documentId,
+      snapshotId: doc.snapshotId,
+    });
+    expect(claim.claimed).toBe(true);
+    if (!claim.claimed) return;
+
+    const fetchedUrls: string[] = [];
+    const out = await rehostSnapshotMedia(
+      {
+        spaceId: doc.spaceId,
+        documentId: doc.documentId,
+        snapshotId: doc.snapshotId,
+        claimToken: claim.claimToken,
+      },
+      {
+        spaceDb,
+        storage: storage.client,
+        fetchBinary: async (url) => {
+          fetchedUrls.push(url);
+          return {
+            statusCode: 200,
+            finalUrl: url,
+            contentType: "image/png",
+            bytes: png,
+          };
+        },
+      },
+    );
+    expect(out.status).toBe("done");
+    expect(fetchedUrls).toEqual(["https://blog.example/assets/cover.png"]);
+
+    const [snapAfter] = await spaceDb.db
+      .select({ sanitizedHtml: documentSnapshots.sanitizedHtml })
+      .from(documentSnapshots)
+      .where(eq(documentSnapshots.id, doc.snapshotId));
+    expect(snapAfter?.sanitizedHtml).not.toContain("/assets/cover.png");
+    expect(snapAfter?.sanitizedHtml).toMatch(/data-almetia-media="[0-9a-f-]+"/);
   });
 });
