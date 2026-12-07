@@ -123,6 +123,27 @@ export function ensureDom(): void {
     function scrollIntoView() {},
   );
   Reflect.set(Element.prototype, "checkVisibility", () => true);
+  if (typeof Range !== "undefined") {
+    if (typeof Range.prototype.getClientRects !== "function") {
+      Reflect.set(Range.prototype, "getClientRects", () => []);
+    }
+    if (typeof Range.prototype.getBoundingClientRect !== "function") {
+      Reflect.set(Range.prototype, "getBoundingClientRect", () => ({
+        x: 0,
+        y: 0,
+        top: 0,
+        left: 0,
+        right: 0,
+        bottom: 0,
+        width: 0,
+        height: 0,
+        toJSON: () => ({}),
+      }));
+    }
+  }
+  if (typeof Element.prototype.getClientRects !== "function") {
+    Reflect.set(Element.prototype, "getClientRects", () => []);
+  }
   Reflect.set(document, "elementFromPoint", () => null);
   Reflect.set(document, "elementsFromPoint", () => []);
 

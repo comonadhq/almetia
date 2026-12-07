@@ -1,0 +1,581 @@
+import type { Editor, JSONContent } from "@tiptap/react";
+import { Extension } from "@tiptap/react";
+import {
+  type EditorState,
+  Plugin,
+  PluginKey,
+  TextSelection,
+  type Transaction,
+} from "@tiptap/pm/state";
+import {
+  type EditorChange,
+  type TextEditorAdapter,
+  textFieldAdapter,
+} from "@ui-sdk/react/trigger-menu";
+import {
+  isAllowedMarkdownUrl,
+  transformMarkdownUrl,
+} from "../components/markdown-content";
+
+export type LossyMarkdownReason =
+  | "crlf"
+  | "tilde_fence"
+  | "image"
+  | "html"
+  | "footnote"
+  | "reference_link"
+  | "task_list";
+
+interface CodeFence {
+  readonly char: "`" | "~";
+  readonly length: number;
+}
+
+const IMAGE_RE = /!\[[^\]]*\]\([^)]+\)/;
+const RAW_HTML_TAG_RE = /<\/?[A-Za-z][A-Za-z0-9-]*(?:\s[^<>]*)?\/?>/;
+const FOOTNOTE_REF_RE = /\[\^[^\]]+\]/;
+const REF_LINK_DEF_RE = /^[ ]{0,3}\[[^\]^][^\]]*\]:[ \t]+\S+/;
+const TASK_LIST_RE = /^[ ]{0,3}(?:[-*+]|\d+[.)])[ \t]+\[[ xX]\][ \t]+/;
+
+function matchFenceStart(line: string): CodeFence | null {
+  const stripped = line.replace(/^(?: {0,3}> ?)* {0,3}/, "");
+  const first = stripped[0];
+  if (first !== "`" && first !== "~") {
+    return null;
+  }
+  let count = 0;
+  while (count < stripped.length && stripped[count] === first) {
+    count += 1;
+  }
+  if (count < 3) {
+    return null;
+  }
+  if (first === "`" && stripped.slice(count).includes("`")) {
+    return null;
+  }
+  return { char: first, length: count };
+}
+
+function isFenceEnd(line: string, fence: CodeFence): boolean {
+  const stripped = line.replace(/^(?: {0,3}> ?)* {0,3}/, "");
+  let count = 0;
+  while (count < stripped.length && stripped[count] === fence.char) {
+    count += 1;
+  }
+  if (count < fence.length) {
+    return false;
+  }
+  return /^[ \t]*$/.test(stripped.slice(count));
+}
+
+function stripInlineCodeSpans(line: string): string {
+  let out = "";
+  let i = 0;
+  while (i < line.length) {
+    if (line[i] === "`" && (i === 0 || line[i - 1] !== "\\")) {
+      let ticks = 0;
+      while (i + ticks < line.length && line[i + ticks] === "`") {
+        ticks += 1;
+      }
+      const closeMarker = "`".repeat(ticks);
+      const closeIdx = line.indexOf(closeMarker, i + ticks);
+      if (closeIdx !== -1) {
+        i = closeIdx + ticks;
+        out += " ";
+        continue;
+      }
+      out += closeMarker;
+      i += ticks;
+      continue;
+    }
+    out += line[i] ?? "";
+    i += 1;
+  }
+  return out;
+}
+
+/** Detects Markdown syntax that Tiptap AST round-trip would alter or drop, so the editor opens in raw mode. */
+export function detectLossyMarkdown(
+  markdown: string,
+): LossyMarkdownReason | null {
+  if (markdown.includes("\r")) {
+    return "crlf";
+  }
+
+  const lines = markdown.split("\n");
+  let activeFence: CodeFence | null = null;
+
+  for (const line of lines) {
+    if (activeFence !== null) {
+      if (isFenceEnd(line, activeFence)) {
+        activeFence = null;
+      }
+      continue;
+    }
+
+    const opened = matchFenceStart(line);
+    if (opened !== null) {
+      if (opened.char === "~") {
+        return "tilde_fence";
+      }
+      activeFence = opened;
+      continue;
+    }
+
+    if (REF_LINK_DEF_RE.test(line)) {
+      return "reference_link";
+    }
+    if (TASK_LIST_RE.test(line)) {
+      return "task_list";
+    }
+
+    const nonCode = stripInlineCodeSpans(line);
+    if (IMAGE_RE.test(nonCode)) {
+      return "image";
+    }
+    if (FOOTNOTE_REF_RE.test(nonCode)) {
+      return "footnote";
+    }
+    if (RAW_HTML_TAG_RE.test(nonCode)) {
+      return "html";
+    }
+  }
+
+  return null;
+}
+
+export function formatLossyMarkdownNotice(reason: LossyMarkdownReason): string {
+  switch (reason) {
+    case "crlf":
+      return "Opened in raw Markdown to keep CRLF line endings intact. Switch to rich mode to format.";
+    case "tilde_fence":
+      return "Opened in raw Markdown to keep tilde code fences intact. Switch to rich mode to format.";
+    case "image":
+      return "Opened in raw Markdown to keep image syntax intact. Switch to rich mode to format.";
+    case "html":
+      return "Opened in raw Markdown to keep raw HTML intact. Switch to rich mode to format.";
+    case "footnote":
+      return "Opened in raw Markdown to keep footnotes intact. Switch to rich mode to format.";
+    case "reference_link":
+      return "Opened in raw Markdown to keep reference links intact. Switch to rich mode to format.";
+    case "task_list":
+      return "Opened in raw Markdown to keep task list checkboxes intact. Switch to rich mode to format.";
+    default: {
+      const unhandled: never = reason;
+      return unhandled;
+    }
+  }
+}
+
+/** Returns true when a raw Markdown caret sits inside a fenced code block or an inline code span. */
+export function isRawCursorInCode(
+  markdown: string,
+  cursorOffset: number,
+): boolean {
+  const clamped = Math.max(0, Math.min(cursorOffset, markdown.length));
+  const prefix = markdown.slice(0, clamped);
+  const lines = prefix.split("\n");
+  let activeFence: CodeFence | null = null;
+
+  for (let i = 0; i < lines.length - 1; i += 1) {
+    const line = lines[i] ?? "";
+    if (activeFence === null) {
+      const opened = matchFenceStart(line);
+      if (opened !== null) {
+        activeFence = opened;
+      }
+    } else if (isFenceEnd(line, activeFence)) {
+      activeFence = null;
+    }
+  }
+
+  if (activeFence !== null) {
+    return true;
+  }
+
+  const currentLine = lines.at(-1) ?? "";
+  let inInlineCode = false;
+  let openTickLen = 0;
+  let i = 0;
+  while (i < currentLine.length) {
+    if (currentLine[i] === "`" && (i === 0 || currentLine[i - 1] !== "\\")) {
+      let run = 0;
+      while (i + run < currentLine.length && currentLine[i + run] === "`") {
+        run += 1;
+      }
+      if (!inInlineCode) {
+        inInlineCode = true;
+        openTickLen = run;
+      } else if (run === openTickLen) {
+        inInlineCode = false;
+        openTickLen = 0;
+      }
+      i += run;
+      continue;
+    }
+    i += 1;
+  }
+
+  return inInlineCode;
+}
+
+export function escapeMarkdownLinkLabel(label: string): string {
+  return label
+    .replace(/\r?\n/g, " ")
+    .replace(/\\/g, "\\\\")
+    .replace(/\[/g, "\\[")
+    .replace(/\]/g, "\\]");
+}
+
+export function serializeMarkdownLink(label: string, href: string): string {
+  const safeHref = transformMarkdownUrl(href);
+  if (safeHref.length === 0) {
+    return label;
+  }
+  return `[${escapeMarkdownLinkLabel(label)}](${safeHref})`;
+}
+
+export function parseSerializedLinkPayload(content: string): {
+  readonly label: string;
+  readonly href: string;
+  readonly trailingSpace: boolean;
+} | null {
+  const trimmedEnd = content.endsWith(" ") ? content.slice(0, -1) : content;
+  const trailingSpace = content.endsWith(" ");
+  if (!trimmedEnd.startsWith("[") || !trimmedEnd.endsWith(")")) {
+    return null;
+  }
+  const splitIdx = trimmedEnd.lastIndexOf("](");
+  if (splitIdx <= 0) {
+    return null;
+  }
+  const rawLabel = trimmedEnd.slice(1, splitIdx);
+  const rawHref = trimmedEnd.slice(splitIdx + 2, -1);
+  const safeHref = transformMarkdownUrl(rawHref);
+  if (safeHref.length === 0) {
+    return null;
+  }
+  const label = rawLabel
+    .replace(/\\\]/g, "]")
+    .replace(/\\\[/g, "[")
+    .replace(/\\\\/g, "\\");
+  return { label, href: safeHref, trailingSpace };
+}
+
+export function createCodeSafeTextFieldAdapter(
+  field: HTMLTextAreaElement,
+): TextEditorAdapter {
+  const base = textFieldAdapter(field);
+  return {
+    get element() {
+      return base.element;
+    },
+    textBefore(length) {
+      const start = field.selectionStart ?? 0;
+      if (isRawCursorInCode(field.value, start)) {
+        return null;
+      }
+      return base.textBefore(length);
+    },
+    selection: () => base.selection(),
+    rectAt: (offset) => base.rectAt(offset),
+    replace: (range, content) => base.replace(range, content),
+    subscribe: (listener) => base.subscribe(listener),
+    composing: () => base.composing(),
+    submit: base.submit,
+  };
+}
+
+export function isEditorSelectionInCodeOrLink(editor: Editor): boolean {
+  if (editor.isDestroyed) {
+    return true;
+  }
+  if (
+    editor.isActive("code") ||
+    editor.isActive("codeBlock") ||
+    editor.isActive("link")
+  ) {
+    return true;
+  }
+  const { $from } = editor.state.selection;
+  if ($from.parent.type.spec.code === true) {
+    return true;
+  }
+  return $from
+    .marks()
+    .some((mark) => mark.type.spec.code === true || mark.type.name === "link");
+}
+
+export function createTiptapTriggerAdapter(options: {
+  readonly editor: Editor;
+  readonly isProgrammaticSync: () => boolean;
+}): TextEditorAdapter {
+  const { editor, isProgrammaticSync } = options;
+
+  return {
+    get element() {
+      return editor.isDestroyed ? undefined : editor.view.dom;
+    },
+    textBefore(length) {
+      if (editor.isDestroyed || isEditorSelectionInCodeOrLink(editor)) {
+        return null;
+      }
+      const { selection } = editor.state;
+      if (!selection.empty) {
+        return null;
+      }
+      const { $from } = selection;
+      const blockText = $from.parent.textBetween(
+        0,
+        $from.parentOffset,
+        "\uFFFC",
+        "\uFFFC",
+      );
+      const sliceStart = Math.max(0, blockText.length - length);
+      const text = blockText.slice(sliceStart);
+      return {
+        text,
+        offset: $from.pos - text.length,
+      };
+    },
+    selection() {
+      if (editor.isDestroyed) {
+        return null;
+      }
+      const focused =
+        editor.isFocused ||
+        (typeof document !== "undefined" &&
+          document.activeElement === editor.view.dom);
+      if (!focused) {
+        return null;
+      }
+      return {
+        start: editor.state.selection.from,
+        end: editor.state.selection.to,
+      };
+    },
+    rectAt(offset) {
+      if (editor.isDestroyed) {
+        return null;
+      }
+      const clamped = Math.max(
+        0,
+        Math.min(offset, editor.state.doc.content.size),
+      );
+      try {
+        const coords = editor.view.coordsAtPos(clamped);
+        return {
+          x: coords.left,
+          y: coords.top,
+          width: Math.max(1, coords.right - coords.left),
+          height: Math.max(16, coords.bottom - coords.top),
+        };
+      } catch {
+        const box = editor.view.dom.getBoundingClientRect();
+        return {
+          x: box.left,
+          y: box.top,
+          width: Math.max(1, box.width),
+          height: Math.max(16, box.height),
+        };
+      }
+    },
+    replace(range, content) {
+      if (editor.isDestroyed) {
+        return;
+      }
+      const docSize = editor.state.doc.content.size;
+      const from = Math.max(0, Math.min(range.start, docSize));
+      const to = Math.max(from, Math.min(range.end, docSize));
+      const textContent = typeof content === "string" ? content : content.label;
+      const parsedLink = parseSerializedLinkPayload(textContent);
+      const linkMarkType = editor.state.schema.marks.link;
+      const tr = editor.state.tr;
+
+      if (parsedLink !== null && linkMarkType !== undefined) {
+        const linkNode = editor.state.schema.text(parsedLink.label, [
+          linkMarkType.create({ href: parsedLink.href }),
+        ]);
+        const nodes = parsedLink.trailingSpace
+          ? [linkNode, editor.state.schema.text(" ")]
+          : [linkNode];
+        tr.replaceWith(from, to, nodes);
+        const caretPos =
+          from + parsedLink.label.length + (parsedLink.trailingSpace ? 1 : 0);
+        tr.setSelection(TextSelection.create(tr.doc, caretPos));
+        tr.setStoredMarks([]);
+      } else {
+        tr.insertText(textContent, from, to);
+        tr.setStoredMarks([]);
+      }
+
+      editor.view.focus();
+      const canScrollIntoView =
+        typeof Range !== "undefined" &&
+        typeof Range.prototype.getClientRects === "function";
+      editor.view.dispatch(canScrollIntoView ? tr.scrollIntoView() : tr);
+    },
+    subscribe(listener) {
+      const handleTransaction = ({
+        transaction,
+      }: {
+        readonly transaction: Transaction;
+      }) => {
+        if (editor.isDestroyed) {
+          return;
+        }
+        if (transaction.docChanged) {
+          let oldStart = Number.POSITIVE_INFINITY;
+          let oldEnd = -1;
+          let newStart = Number.POSITIVE_INFINITY;
+          let newEnd = -1;
+          for (const map of transaction.mapping.maps) {
+            map.forEach((oStart, oEnd, nStart, nEnd) => {
+              if (oStart < oldStart) oldStart = oStart;
+              if (oEnd > oldEnd) oldEnd = oEnd;
+              if (nStart < newStart) newStart = nStart;
+              if (nEnd > newEnd) newEnd = nEnd;
+            });
+          }
+          const inserted =
+            newStart <= newEnd
+              ? transaction.doc.textBetween(
+                  newStart,
+                  newEnd,
+                  "\uFFFC",
+                  "\uFFFC",
+                )
+              : "";
+          const range =
+            oldStart <= oldEnd
+              ? { start: oldStart, end: oldEnd }
+              : {
+                  start: transaction.selection.from,
+                  end: transaction.selection.to,
+                };
+          const change: EditorChange = {
+            type: "input",
+            inserted,
+            range,
+            user: !isProgrammaticSync(),
+          };
+          listener(change);
+        } else if (transaction.selectionSet) {
+          listener({ type: "selection" });
+        }
+      };
+
+      const dom = editor.isDestroyed ? null : editor.view.dom;
+      const onCompositionStart = () => listener({ type: "compositionstart" });
+      const onCompositionEnd = () => listener({ type: "compositionend" });
+
+      editor.on("transaction", handleTransaction);
+      dom?.addEventListener("compositionstart", onCompositionStart);
+      dom?.addEventListener("compositionend", onCompositionEnd);
+
+      return () => {
+        editor.off("transaction", handleTransaction);
+        dom?.removeEventListener("compositionstart", onCompositionStart);
+        dom?.removeEventListener("compositionend", onCompositionEnd);
+      };
+    },
+    composing() {
+      return !editor.isDestroyed && editor.view.composing;
+    },
+  };
+}
+
+const SAFE_LINK_GUARD_KEY = new PluginKey("almetiaSafeLinkGuard");
+
+export function createRemoveUnsafeLinksTransaction(
+  state: EditorState,
+): Transaction | null {
+  const linkMarkType = state.schema.marks.link;
+  if (linkMarkType === undefined) {
+    return null;
+  }
+  const unsafeRanges: { readonly from: number; readonly to: number }[] = [];
+  state.doc.descendants((node, pos) => {
+    if (!node.isText) {
+      return;
+    }
+    for (const mark of node.marks) {
+      if (mark.type !== linkMarkType) {
+        continue;
+      }
+      const rawHref =
+        typeof mark.attrs.href === "string" ? mark.attrs.href : "";
+      if (!isAllowedMarkdownUrl(rawHref)) {
+        unsafeRanges.push({
+          from: pos,
+          to: pos + node.nodeSize,
+        });
+      }
+    }
+  });
+  if (unsafeRanges.length === 0) {
+    return null;
+  }
+  const tr = state.tr;
+  for (const range of unsafeRanges) {
+    tr.removeMark(range.from, range.to, linkMarkType);
+  }
+  tr.setMeta("addToHistory", false);
+  return tr;
+}
+
+export function sanitizeMarkdownJsonLinks(node: JSONContent): JSONContent {
+  const marks = node.marks?.filter((mark) => {
+    if (mark.type !== "link") {
+      return true;
+    }
+    const rawHref = typeof mark.attrs?.href === "string" ? mark.attrs.href : "";
+    return isAllowedMarkdownUrl(rawHref);
+  });
+  const content = node.content?.map(sanitizeMarkdownJsonLinks);
+  return {
+    ...node,
+    ...(marks !== undefined ? { marks } : {}),
+    ...(content !== undefined ? { content } : {}),
+  };
+}
+
+export function createSafeLinkGuardExtension() {
+  return Extension.create({
+    name: "almetiaSafeLinkGuard",
+    addProseMirrorPlugins() {
+      return [
+        new Plugin({
+          key: SAFE_LINK_GUARD_KEY,
+          appendTransaction(_transactions, _oldState, newState) {
+            return createRemoveUnsafeLinksTransaction(newState);
+          },
+        }),
+      ];
+    },
+  });
+}
+
+export function createSubmitShortcutExtension(onSubmitRef: {
+  readonly current: (() => void) | undefined;
+}) {
+  const handleSubmit = (): boolean => {
+    const handler = onSubmitRef.current;
+    if (handler === undefined) {
+      return false;
+    }
+    handler();
+    return true;
+  };
+  return Extension.create({
+    name: "almetiaSubmitShortcut",
+    priority: 1000,
+    addKeyboardShortcuts() {
+      return {
+        "Mod-Enter": handleSubmit,
+        "Meta-Enter": handleSubmit,
+        "Control-Enter": handleSubmit,
+      };
+    },
+  });
+}

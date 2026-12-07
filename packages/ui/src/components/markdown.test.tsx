@@ -1,0 +1,503 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  userEvent,
+  waitFor,
+} from "../test/setup";
+import {
+  detectLossyMarkdown,
+  isAllowedMarkdownUrl,
+  MarkdownContent,
+  MarkdownEditor,
+  type MarkdownEditorMentionConfig,
+  roundTripWysiwyg,
+  transformMarkdownUrl,
+} from "../index";
+
+const HIGHLIGHT_ID = "11111111-1111-4111-8111-111111111111";
+const DOCUMENT_ID = "22222222-2222-4222-8222-222222222222";
+const NOTE_ID = "33333333-3333-4333-8333-333333333333";
+
+afterEach(cleanup);
+
+describe("MarkdownContent and URL safety [criterion:B04-CONTENT-1] [control:b04-markdown-xss-gfm]", () => {
+  test("transformMarkdownUrl allows valid almetia, http, https, mailto, and fragment URIs and blocks unsafe schemes", () => {
+    expect(
+      transformMarkdownUrl(`almetia://highlight/${HIGHLIGHT_ID}?rel=supports`),
+    ).toBe(`almetia://highlight/${HIGHLIGHT_ID}?rel=supports`);
+    expect(transformMarkdownUrl(`almetia://document/${DOCUMENT_ID}`)).toBe(
+      `almetia://document/${DOCUMENT_ID}`,
+    );
+    expect(
+      transformMarkdownUrl(`almetia://note/${NOTE_ID}?rel=contradicts`),
+    ).toBe(`almetia://note/${NOTE_ID}?rel=contradicts`);
+    expect(transformMarkdownUrl("https://almetia.com/docs?q=1")).toBe(
+      "https://almetia.com/docs?q=1",
+    );
+    expect(transformMarkdownUrl("http://localhost:3600/review")).toBe(
+      "http://localhost:3600/review",
+    );
+    expect(transformMarkdownUrl("mailto:reader@almetia.com")).toBe(
+      "mailto:reader@almetia.com",
+    );
+    expect(transformMarkdownUrl("#section-one")).toBe("#section-one");
+
+    const blocked = [
+      "//evil.example/phish",
+      "/\\evil.example/phish",
+      "javascript:alert(1)",
+      "JavaScript:alert(1)",
+      "java\tscript:alert(1)",
+      "data:text/html,<script>alert(1)</script>",
+      "vbscript:msgbox(1)",
+      "almetia://highlight/not-a-uuid",
+      "almetia://unknown/11111111-1111-4111-8111-111111111111",
+      "almetia://note/11111111-1111-4111-8111-111111111111?rel=evil",
+      "file:///etc/passwd",
+      "",
+    ];
+    for (const candidate of blocked) {
+      expect(transformMarkdownUrl(candidate)).toBe("");
+      expect(isAllowedMarkdownUrl(candidate)).toBe(false);
+    }
+  });
+
+  test("renders GFM syntax, neutralizes raw HTML and unsafe links, blocks remote images by default, and supports almetia HoverCards", async () => {
+    const user = userEvent.setup();
+    const markdown = [
+      "## Architecture Notes",
+      "",
+      "~~legacy~~ **bold** and `inline code`.",
+      "",
+      "| Column | Link |",
+      "| :--- | ---: |",
+      `| Cell | [Design Doc](almetia://document/${DOCUMENT_ID}?rel=supports) |`,
+      "",
+      "[Safe external](https://almetia.com) [Bad JS](javascript:alert(1)) [Bad Proto](//evil.example)",
+      "",
+      "![Architecture diagram](https://cdn.example.com/diagram.png)",
+      "![Bad image](javascript:alert(2))",
+      "",
+      '<script>window.__xss = true;</script><img src="x" onerror="window.__xss=true" />',
+    ].join("\n");
+
+    const { container } = render(
+      <MarkdownContent
+        content={markdown}
+        resolveAlmetiaLink={(link) => ({
+          href: `/documents/${link.toId}`,
+          typeLabel: "Document",
+          title: "Designing Deep Modules",
+          subtitle: "John Ousterhout",
+          relationLabel: link.relation === "supports" ? "Supports" : undefined,
+        })}
+      />,
+    );
+
+    expect(container.querySelector("script")).toBeNull();
+    expect(container.querySelector("img")).toBeNull();
+    expect(
+      screen.getByRole("heading", { name: "Architecture Notes" }),
+    ).toBeTruthy();
+    expect(container.querySelector("del")?.textContent).toBe("legacy");
+    expect(container.querySelector("strong")?.textContent).toBe("bold");
+    expect(container.querySelector("table")).not.toBeNull();
+
+    const safeExternal = screen.getByRole("link", { name: "Safe external" });
+    expect(safeExternal.getAttribute("href")).toBe("https://almetia.com");
+    expect(safeExternal.getAttribute("rel")).toContain("noopener");
+
+    expect(screen.queryByRole("link", { name: "Bad JS" })).toBeNull();
+    expect(screen.queryByRole("link", { name: "Bad Proto" })).toBeNull();
+    expect(screen.getByText("Bad JS")).toBeTruthy();
+    expect(screen.getByText("Bad Proto")).toBeTruthy();
+
+    const blockedImages = container.querySelectorAll(
+      '[data-slot="markdown-blocked-image"]',
+    );
+    expect(blockedImages.length).toBe(2);
+    expect(
+      screen
+        .getByRole("link", { name: "Architecture diagram" })
+        .getAttribute("href"),
+    ).toBe("https://cdn.example.com/diagram.png");
+    expect(screen.queryByRole("link", { name: "Bad image" })).toBeNull();
+    expect(screen.getByText("Bad image")).toBeTruthy();
+
+    const almetiaLink = screen.getByRole("link", { name: "Design Doc" });
+    expect(almetiaLink.getAttribute("href")).toBe(`/documents/${DOCUMENT_ID}`);
+    await user.hover(almetiaLink);
+    expect(await screen.findByText("Designing Deep Modules")).toBeTruthy();
+    expect(screen.getByText("Supports")).toBeTruthy();
+
+    const contentSource = readFileSync(
+      resolve(import.meta.dir, "markdown-content.tsx"),
+      "utf8",
+    );
+    const editorSource = readFileSync(
+      resolve(import.meta.dir, "markdown-editor.tsx"),
+      "utf8",
+    );
+    expect(contentSource).not.toContain("dangerouslySetInnerHTML");
+    expect(editorSource).not.toContain("dangerouslySetInnerHTML");
+    expect(contentSource).not.toContain("rehype-raw");
+  });
+});
+
+describe("MarkdownEditor Tiptap v3 WYSIWYG, B15 corpus, and TriggerMenu [criterion:B04-EDITOR-1] [control:b04-tiptap-roundtrip]", () => {
+  test("detectLossyMarkdown flags CRLF, tilde fences, images, footnotes, and raw HTML while passing normal GFM and canonical links", () => {
+    expect(
+      detectLossyMarkdown(
+        `## Title\n\nLab 🧪 👩‍🔬 by Inès Moreau at café with \\[draft notes\\] and [Source](almetia://highlight/${HIGHLIGHT_ID}?rel=supports).\n\n\`\`\`md\n[Not a link](almetia://document/${DOCUMENT_ID})\n\`\`\``,
+      ),
+    ).toBeNull();
+    expect(
+      detectLossyMarkdown(
+        `| Name | Ref |\n| :--- | ---: |\n| A \\| B | [Source](almetia://highlight/${HIGHLIGHT_ID}?rel=supports) |`,
+      ),
+    ).toBeNull();
+    expect(detectLossyMarkdown("Line one.\r\nLine two.")).toBe("crlf");
+    expect(detectLossyMarkdown("~~~txt\ncode\n~~~")).toBe("tilde_fence");
+    expect(
+      detectLossyMarkdown("See ![diagram](https://example.com/a.png)"),
+    ).toBe("image");
+    expect(detectLossyMarkdown("Note[^1]\n\n[^1]: Footnote")).toBe("footnote");
+    expect(detectLossyMarkdown("<div>raw html</div>")).toBe("html");
+  });
+
+  test("opens normal B15 corpus Markdown in WYSIWYG without no-op onChange and preserves links, tables, code, and Unicode across mode toggles", async () => {
+    const user = userEvent.setup();
+    const corpus = [
+      `Lab 🧪 👩‍🔬 by Inès Moreau at café with \\[draft notes\\] and [Source](almetia://highlight/${HIGHLIGHT_ID}?rel=supports).`,
+      "",
+      "| Name | Ref |",
+      "| :--- | ---: |",
+      `| A \\| B | [Doc](almetia://document/${DOCUMENT_ID}?rel=contradicts) |`,
+      "",
+      "```md",
+      `[Literal](almetia://note/${NOTE_ID})`,
+      "```",
+    ].join("\n");
+
+    const changes: string[] = [];
+    const { container } = render(
+      <MarkdownEditor
+        aria-label="Note body"
+        value={corpus}
+        onChange={(next) => changes.push(next)}
+        toolbar="full"
+      />,
+    );
+
+    await waitFor(() => {
+      expect(container.querySelector(".ProseMirror")).not.toBeNull();
+    });
+    expect(changes).toEqual([]);
+    expect(container.querySelector("table")).not.toBeNull();
+    expect(
+      container.querySelector(
+        `a[href="almetia://highlight/${HIGHLIGHT_ID}?rel=supports"]`,
+      )?.textContent,
+    ).toBe("Source");
+
+    await user.click(screen.getByRole("button", { name: "Raw Markdown" }));
+    const rawTextarea = screen.getByRole("textbox", { name: "Note body" });
+    if (!(rawTextarea instanceof HTMLTextAreaElement)) {
+      throw new Error("Expected raw mode textarea element");
+    }
+    expect(rawTextarea.value).toBe(corpus);
+    expect(changes).toEqual([]);
+
+    await user.click(screen.getByRole("button", { name: "Rich editor" }));
+    await waitFor(() => {
+      expect(container.querySelector(".ProseMirror")).not.toBeNull();
+    });
+    expect(changes).toEqual([]);
+  });
+
+  test("opens CRLF and image Markdown in raw mode with lossy notice and preserves exact bytes without emitting onChange", () => {
+    const crlfMarkdown = `Line one.\r\n\r\n[Source](almetia://highlight/${HIGHLIGHT_ID}?rel=supports)\r\n`;
+    const changes: string[] = [];
+
+    const { rerender } = render(
+      <MarkdownEditor
+        aria-label="CRLF note"
+        documentKey="crlf-doc"
+        value={crlfMarkdown}
+        onChange={(next) => changes.push(next)}
+      />,
+    );
+
+    const notice = screen.getByRole("status");
+    expect(notice.textContent).toContain("raw Markdown");
+    expect(notice.textContent).toContain("CRLF");
+    const textarea = screen.getByRole("textbox", { name: "CRLF note" });
+    if (!(textarea instanceof HTMLTextAreaElement)) {
+      throw new Error("Expected CRLF fallback textarea element");
+    }
+    expect(textarea.value).toBe(crlfMarkdown.replaceAll("\r\n", "\n"));
+    expect(changes).toEqual([]);
+
+    fireEvent.change(textarea, {
+      target: {
+        value: `Line one edited.\n\n[Source](almetia://highlight/${HIGHLIGHT_ID}?rel=supports)\n`,
+      },
+    });
+    expect(changes.at(-1)).toBe(
+      `Line one edited.\r\n\r\n[Source](almetia://highlight/${HIGHLIGHT_ID}?rel=supports)\r\n`,
+    );
+
+    const imageChanges: string[] = [];
+    const imageMarkdown = "See ![Diagram](https://example.com/diagram.png)";
+    rerender(
+      <MarkdownEditor
+        aria-label="CRLF note"
+        documentKey="image-doc"
+        value={imageMarkdown}
+        onChange={(next) => imageChanges.push(next)}
+      />,
+    );
+    expect(screen.getByRole("status").textContent).toContain("image syntax");
+    const imageBox = screen.getByRole("textbox", { name: "CRLF note" });
+    if (!(imageBox instanceof HTMLTextAreaElement)) {
+      throw new Error("Expected image fallback textarea element");
+    }
+    expect(imageBox.value).toBe(imageMarkdown);
+    expect(imageChanges).toEqual([]);
+  });
+
+  test("roundTripWysiwyg strips unsafe links while preserving GFM tables, Unicode, escaped brackets, and canonical links", () => {
+    const safeSample = [
+      `Lab 🧪 👩‍🔬 by Inès Moreau at café with \\[draft notes\\] and [Source](almetia://highlight/${HIGHLIGHT_ID}?rel=supports).`,
+      "",
+      "| Name | Ref |",
+      "| :--- | ---: |",
+      `| A \\| B | [Doc](almetia://document/${DOCUMENT_ID}?rel=contradicts) |`,
+    ].join("\n");
+    const roundTripped = roundTripWysiwyg(safeSample);
+    expect(roundTripped).toContain("Lab 🧪 👩‍🔬 by Inès Moreau at café");
+    expect(roundTripped).toContain("\\[draft notes\\]");
+    expect(roundTripped).toContain(
+      `[Source](almetia://highlight/${HIGHLIGHT_ID}?rel=supports)`,
+    );
+    expect(roundTripped).toContain("A \\| B");
+    expect(roundTripped).toContain(
+      `[Doc](almetia://document/${DOCUMENT_ID}?rel=contradicts)`,
+    );
+
+    const unsafeRoundTripped = roundTripWysiwyg(
+      `[Bad](javascript:alert(1)) [Proto](//evil.example) [Good](almetia://note/${NOTE_ID})`,
+    );
+    expect(unsafeRoundTripped).not.toContain("javascript:");
+    expect(unsafeRoundTripped).not.toContain("//evil.example");
+    expect(unsafeRoundTripped).toContain(`[Good](almetia://note/${NOTE_ID})`);
+  });
+
+  test("strips unsafe link marks from Markdown input and syncs external value changes cleanly", async () => {
+    const changes: string[] = [];
+    const { container, rerender } = render(
+      <MarkdownEditor
+        aria-label="Body"
+        documentKey="doc-1"
+        value={`[Bad](javascript:alert(1)) [Proto](//evil.example) [Good](almetia://note/${NOTE_ID})`}
+        onChange={(next) => changes.push(next)}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(container.querySelector(".ProseMirror")).not.toBeNull();
+    });
+    expect(container.querySelector('a[href^="javascript:"]')).toBeNull();
+    expect(container.querySelector('a[href^="//"]')).toBeNull();
+    expect(container.querySelector('a[href=""]')).toBeNull();
+    expect(
+      container.querySelector(`a[href="almetia://note/${NOTE_ID}"]`),
+    ).not.toBeNull();
+    expect(changes).toEqual([]);
+
+    rerender(
+      <MarkdownEditor
+        aria-label="Body"
+        documentKey="doc-2"
+        value="External second document body."
+        onChange={(next) => changes.push(next)}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(container.querySelector(".ProseMirror")?.textContent).toContain(
+        "External second document body.",
+      );
+    });
+    expect(changes).toEqual([]);
+  });
+
+  test("supports Mod-Enter submit shortcut in WYSIWYG and raw modes and suppresses @ TriggerMenu inside code [control:b04-mention-adapter]", async () => {
+    const user = userEvent.setup();
+    let submitted = 0;
+    let latestValue = "Draft ";
+    const mentionOpenStates: boolean[] = [];
+
+    const mentions: MarkdownEditorMentionConfig = {
+      items: [
+        {
+          value: `highlight:${HIGHLIGHT_ID}`,
+          label: "Deep Modules Highlight",
+          subtitle: "Designing Deep Modules",
+          badge: "Highlight",
+        },
+      ],
+      formatInsert: (item) => ({
+        label: item.label,
+        href: `almetia://highlight/${HIGHLIGHT_ID}?rel=supports`,
+      }),
+      onOpenChange: (open) => {
+        mentionOpenStates.push(open);
+      },
+    };
+
+    const { container } = render(
+      <MarkdownEditor
+        aria-label="Reflection"
+        value={latestValue}
+        onChange={(next) => {
+          latestValue = next;
+        }}
+        toolbar="compact"
+        mentions={mentions}
+        onSubmitShortcut={() => {
+          submitted += 1;
+        }}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(container.querySelector(".ProseMirror")).not.toBeNull();
+    });
+
+    const proseMirror = container.querySelector(".ProseMirror");
+    expect(proseMirror).not.toBeNull();
+    if (proseMirror !== null) {
+      fireEvent.keyDown(proseMirror, {
+        key: "Enter",
+        code: "Enter",
+        metaKey: true,
+      });
+    }
+    expect(submitted).toBe(1);
+
+    await user.click(screen.getByRole("button", { name: "Raw Markdown" }));
+    const rawBox = screen.getByRole("textbox", { name: "Reflection" });
+    if (!(rawBox instanceof HTMLTextAreaElement)) {
+      throw new Error("Expected raw mode reflection textarea");
+    }
+    await act(async () => {
+      fireEvent.keyDown(rawBox, {
+        key: "Enter",
+        code: "Enter",
+        ctrlKey: true,
+      });
+    });
+    expect(submitted).toBe(2);
+
+    await act(async () => {
+      fireEvent.change(rawBox, { target: { value: "Inside `code @deep`" } });
+      rawBox.setSelectionRange(18, 18);
+      fireEvent.select(rawBox);
+    });
+    expect(
+      screen.queryByRole("option", { name: /Deep Modules Highlight/ }),
+    ).toBeNull();
+    expect(mentionOpenStates.at(-1) ?? false).toBe(false);
+  });
+
+  test("inserts canonical almetia:// link via WYSIWYG @ TriggerMenu button, supports single-step undo, and blocks @ inside WYSIWYG code", async () => {
+    const user = userEvent.setup();
+    let latestValue = "Check ";
+    const mentions: MarkdownEditorMentionConfig = {
+      items: [
+        {
+          value: `highlight:${HIGHLIGHT_ID}`,
+          label: "Deep Modules",
+          subtitle: "Designing Deep Modules",
+          badge: "Highlight",
+        },
+      ],
+      formatInsert: (item) => ({
+        label: item.label,
+        href: `almetia://highlight/${HIGHLIGHT_ID}?rel=supports`,
+      }),
+    };
+
+    const { container, rerender } = render(
+      <MarkdownEditor
+        aria-label="WYSIWYG mentions"
+        documentKey="mention-doc"
+        value={latestValue}
+        onChange={(next) => {
+          latestValue = next;
+        }}
+        mentions={mentions}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(container.querySelector(".ProseMirror")).not.toBeNull();
+    });
+
+    await user.click(screen.getByRole("button", { name: "Insert @ citation" }));
+    const option = await screen.findByRole("option", { name: /Deep Modules/ });
+    await user.click(option);
+
+    await waitFor(() => {
+      expect(latestValue).toContain(
+        `[Deep Modules](almetia://highlight/${HIGHLIGHT_ID}?rel=supports)`,
+      );
+    });
+    expect(
+      container.querySelector(
+        `a[href="almetia://highlight/${HIGHLIGHT_ID}?rel=supports"]`,
+      )?.textContent,
+    ).toBe("Deep Modules");
+
+    const proseMirror = container.querySelector(".ProseMirror");
+    expect(proseMirror).not.toBeNull();
+    if (proseMirror !== null) {
+      fireEvent.keyDown(proseMirror, {
+        key: "z",
+        code: "KeyZ",
+        ctrlKey: true,
+      });
+    }
+    await waitFor(() => {
+      expect(
+        container.querySelector(
+          `a[href="almetia://highlight/${HIGHLIGHT_ID}?rel=supports"]`,
+        ),
+      ).toBeNull();
+    });
+
+    rerender(
+      <MarkdownEditor
+        aria-label="WYSIWYG mentions"
+        documentKey="code-doc"
+        value={"```ts\nconst x = 1;\n```"}
+        onChange={(next) => {
+          latestValue = next;
+        }}
+        mentions={mentions}
+      />,
+    );
+    await waitFor(() => {
+      expect(container.querySelector("pre code")).not.toBeNull();
+    });
+    await user.click(screen.getByRole("button", { name: "Insert @ citation" }));
+    expect(screen.queryByRole("option", { name: /Deep Modules/ })).toBeNull();
+  });
+});

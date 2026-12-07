@@ -15,6 +15,11 @@
     "typecheck": "bun check --no-script"
   },
   "dependencies": {
+    "@tiptap/extension-table": "catalog:",
+    "@tiptap/markdown": "catalog:",
+    "@tiptap/pm": "catalog:",
+    "@tiptap/react": "catalog:",
+    "@tiptap/starter-kit": "catalog:",
     "@ui-sdk/core": "catalog:",
     "@ui-sdk/react": "catalog:",
     "class-variance-authority": "catalog:",
@@ -22,6 +27,8 @@
     "lucide-react": "catalog:",
     "react": "catalog:",
     "react-dom": "catalog:",
+    "react-markdown": "catalog:",
+    "remark-gfm": "catalog:",
     "tailwind-merge": "catalog:",
     "tailwindcss": "catalog:"
   },
