@@ -2532,4 +2532,66 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
       "https://cdn.example/new-at-cap.png",
     );
   });
+
+  test("treats deadline-limited upload timeouts after progress as budget deferrals without charging retryCount", async () => {
+    const pngs = Array.from({ length: 3 }, (_, i) =>
+      makeRealPng(12, 12, 0xd0 + i),
+    );
+    const urls = pngs.map((_, i) => `https://cdn.example/deadline-up-${i}.png`);
+    const doc = await seedSpaceDocSnap({
+      markdown: urls.map((u, i) => `![Up ${i}](${u})`).join("\n\n"),
+      sanitizedHtml: null,
+    });
+
+    let clockMs = 10_000;
+    let uploadsAttempted = 0;
+    const out = await rehostSnapshotMedia(
+      {
+        spaceId: doc.spaceId,
+        documentId: doc.documentId,
+        snapshotId: doc.snapshotId,
+      },
+      {
+        spaceDb,
+        nowMs: () => clockMs,
+        deadlineMs: 5_000,
+        storage: {
+          uploadObject: async () => {
+            uploadsAttempted += 1;
+            if (uploadsAttempted <= 2) {
+              clockMs += 1_500;
+              return { ok: true };
+            }
+            clockMs = 15_000;
+            return {
+              ok: false,
+              message: "Storage upload failed: The operation timed out.",
+            };
+          },
+          deleteObject: async () => ({ ok: true, alreadyAbsent: false }),
+        },
+        fetchBinary: async (url) => {
+          const idx = urls.indexOf(url);
+          const bytes = pngs[idx] ?? makeRealPng(12, 12, 0xdf);
+          return {
+            statusCode: 200,
+            finalUrl: url,
+            contentType: "image/png",
+            bytes,
+          };
+        },
+      },
+    );
+    expect(out.status).toBe("partial");
+    if (out.status === "partial") {
+      expect(out.rehostedCount).toBe(2);
+      expect(out.transientFailureCount).toBe(0);
+      expect(out.deferredCount).toBe(1);
+    }
+    const [docRow] = await spaceDb.db
+      .select({ metadata: documents.metadata })
+      .from(documents)
+      .where(eq(documents.id, doc.documentId));
+    expect(parseMediaRehostState(docRow?.metadata)?.retryCount).toBe(0);
+  });
 });

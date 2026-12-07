@@ -1240,7 +1240,11 @@ export async function rehostSnapshotMedia(
         if (err instanceof FetchFailed) {
           const cappedByRunBudget =
             err.code === "body_too_large" && allowedBytes < MAX_MEDIA_BYTES;
-          if (cappedByRunBudget) {
+          const cappedByRunDeadline =
+            err.code === "timeout" &&
+            (perFetchTimeout < imageTimeoutMs ||
+              nowMs() >= hardDeadlineMs - 250);
+          if (cappedByRunBudget || cappedByRunDeadline) {
             budgetDeferred.add(candidate.url);
           } else if (err.retryable) {
             transientFailed.add(candidate.url);
@@ -1457,8 +1461,18 @@ export async function rehostSnapshotMedia(
         [mediaId],
         "rejected",
       );
+      const hitRunDeadline =
+        nowMs() >= hardDeadlineMs - 250 ||
+        (uploadRemainingMs < imageTimeoutMs &&
+          /timeout|timed out|abort/i.test(uploadOutcome.message));
       for (const dl of validatedDownloads) {
-        if (dl.contentHash === contentHash) transientFailed.add(dl.url);
+        if (dl.contentHash === contentHash) {
+          if (hitRunDeadline) {
+            budgetDeferred.add(dl.url);
+          } else {
+            transientFailed.add(dl.url);
+          }
+        }
       }
       continue;
     }
