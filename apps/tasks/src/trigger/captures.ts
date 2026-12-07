@@ -61,6 +61,8 @@ import {
   RetryableAttachmentDownloadError,
   sanitizeMarkdown,
   TelegramCapturePayloadSchema,
+  TITLE_SOURCE_URL_FALLBACK,
+  TITLE_SOURCE_USER,
 } from "@almetia/domain-ingestion";
 import {
   dispatchJobResult,
@@ -903,6 +905,12 @@ export async function executeCaptureReplay(
                 readingStatus: clip.readingStatus,
                 brainStatus: "none",
                 fetchStatus: "pending",
+                metadata: {
+                  titleSource:
+                    clip.title !== undefined && clip.title !== null
+                      ? TITLE_SOURCE_USER
+                      : TITLE_SOURCE_URL_FALLBACK,
+                },
               })
               .returning({ id: documents.id });
             if (created === undefined) {

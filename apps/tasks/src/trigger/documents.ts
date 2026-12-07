@@ -686,16 +686,17 @@ export async function executeCacheDocumentUrl(
       };
     }
 
+    const existingMetadata = parseMetadataRecord(currentDoc.metadata);
     const titleDecision = isPlaceholderDocumentTitle({
       title: currentDoc.title,
       canonicalUrl: claim.canonicalUrl,
       documentKind: extracted.documentKind,
       extractedTitle: extracted.title,
+      titleSource: existingMetadata.titleSource,
     });
     const nextTitle =
       titleDecision.kind === "replace" ? titleDecision.title : currentDoc.title;
 
-    const existingMetadata = parseMetadataRecord(currentDoc.metadata);
     const existingHasTranscript =
       extracted.documentKind === "video" &&
       existingMetadata.hasTranscript === true;

@@ -48,6 +48,7 @@ export interface MaterializedTelegramTextResult {
 
 export const TITLE_SOURCE_URL_FALLBACK = "url_fallback" as const;
 export const TITLE_SOURCE_EXTRACTED = "extracted" as const;
+export const TITLE_SOURCE_USER = "user" as const;
 
 const YOUTUBE_PLACEHOLDER_TITLE = "watch (www.youtube.com)";
 
@@ -73,6 +74,7 @@ export interface TitleCheckInput {
   readonly canonicalUrl: string | null;
   readonly documentKind: ExtractedDocument["documentKind"];
   readonly extractedTitle: string;
+  readonly titleSource?: unknown;
 }
 
 export type TitleDecision =
@@ -95,6 +97,12 @@ function urlFallbackTitles(canonicalUrl: string): readonly string[] {
 export function isPlaceholderDocumentTitle(
   input: TitleCheckInput,
 ): TitleDecision {
+  if (
+    input.titleSource === TITLE_SOURCE_USER ||
+    input.titleSource === TITLE_SOURCE_EXTRACTED
+  ) {
+    return { kind: "keep" };
+  }
   const fallbacks =
     input.canonicalUrl === null ? [] : urlFallbackTitles(input.canonicalUrl);
   const extractedTitle = input.extractedTitle.trim();

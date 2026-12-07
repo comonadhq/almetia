@@ -33,7 +33,11 @@ import {
   spaces,
   withSpaceTransaction,
 } from "@almetia/db";
-import { parseYouTubeVideoUrl } from "@almetia/domain-ingestion";
+import {
+  parseYouTubeVideoUrl,
+  TITLE_SOURCE_URL_FALLBACK,
+  TITLE_SOURCE_USER,
+} from "@almetia/domain-ingestion";
 import { findRelatedHighlights, hybridSearch } from "@almetia/domain-retrieval";
 import { dispatchJob, type JobError, type JobTransport } from "@almetia/jobs";
 import { logError } from "@almetia/logger";
@@ -2545,6 +2549,10 @@ export const appRouter = createTRPCRouter({
                 saveOutcome = await resolveExisting(tx, existingMatch);
               } else {
                 const ytParsed = parseYouTubeVideoUrl(canonicalUrl);
+                const titleSource =
+                  input.title !== undefined
+                    ? TITLE_SOURCE_USER
+                    : TITLE_SOURCE_URL_FALLBACK;
                 const insertedRows = await tx
                   .insert(documents)
                   .values({
@@ -2555,15 +2563,16 @@ export const appRouter = createTRPCRouter({
                     readingStatus: input.readingStatus,
                     brainStatus: "none",
                     fetchStatus: "pending",
-                    ...(ytParsed.kind === "youtube_video"
-                      ? {
-                          metadata: {
+                    metadata: {
+                      titleSource,
+                      ...(ytParsed.kind === "youtube_video"
+                        ? {
                             provider: "youtube",
                             videoId: ytParsed.videoId,
                             hasTranscript: false,
-                          },
-                        }
-                      : {}),
+                          }
+                        : {}),
+                    },
                   })
                   .onConflictDoNothing()
                   .returning(CANONICAL_URL_DOCUMENT_FIELDS);

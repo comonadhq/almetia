@@ -1111,5 +1111,22 @@ describe("apps/tasks cacheDocumentUrlTask [control:cache-terminal]", () => {
       expect(after?.title).toBe("My Custom Reading Title");
       expect(after?.metadata).not.toMatchObject({ titleSource: "extracted" });
     });
+
+    test("preserves an explicit user title even when it equals the bare hostname", async () => {
+      const url = "https://fixtures.almetia.test/b02-explicit-host/article";
+      const documentId = await seedPending("fixtures.almetia.test", url, {
+        titleSource: "user",
+      });
+
+      const settled = await executeCacheDocumentUrl(
+        { spaceId, documentId },
+        { spaceDb, webFetchLayer: staticLayer(pageHtml(EXTRACTED_TITLE)) },
+      );
+
+      expect(settled.status).toBe("ready");
+      const after = await readTitleAndMetadata(documentId);
+      expect(after?.title).toBe("fixtures.almetia.test");
+      expect(after?.metadata).toMatchObject({ titleSource: "user" });
+    });
   });
 });

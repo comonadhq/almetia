@@ -79,6 +79,17 @@ describe("isPlaceholderDocumentTitle [control:b02-slug-title-unit]", () => {
     expect(check({ title })).toEqual({ kind: "keep" });
   });
 
+  test.each([
+    ["user", "example.com"],
+    ["user", SLUG_URL],
+    ["extracted", "example.com"],
+  ])(
+    "keeps a title equal to a URL fallback when titleSource is %s",
+    (titleSource, title) => {
+      expect(check({ title, titleSource })).toEqual({ kind: "keep" });
+    },
+  );
+
   test("keeps the URL fallback when the Document has no canonical URL", () => {
     expect(
       check({ title: "some article (example.com)", canonicalUrl: null }),
