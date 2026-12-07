@@ -695,7 +695,7 @@ function syncEditorMarkdownContent(
   markdown: string,
   refs: {
     readonly isProgrammaticSyncRef: { current: boolean };
-    readonly hydratedValueRef: { current: string };
+    readonly prosemirrorValueRef: { current: string | null };
     readonly lastEmittedRef: { current: string };
   },
 ): void {
@@ -709,7 +709,7 @@ function syncEditorMarkdownContent(
     if (sanitizeTr !== null) {
       editor.view.dispatch(sanitizeTr);
     }
-    refs.hydratedValueRef.current = markdown;
+    refs.prosemirrorValueRef.current = markdown;
     refs.lastEmittedRef.current = markdown;
   } finally {
     refs.isProgrammaticSyncRef.current = false;
@@ -735,7 +735,10 @@ function useMarkdownTiptapEditor(params: {
   const maxLengthRef = useRef(params.maxLength);
   const isProgrammaticSyncRef = useRef(true);
   const lastEmittedRef = useRef(params.value);
-  const hydratedValueRef = useRef(params.value);
+  const initialModeRef = useRef(params.effectiveMode);
+  const prosemirrorValueRef = useRef<string | null>(
+    params.effectiveMode === "wysiwyg" ? params.value : null,
+  );
   const hydratedDocumentKeyRef = useRef(params.documentKey);
   const pendingEmittedValuesRef = useRef<string[]>([]);
 
@@ -790,7 +793,8 @@ function useMarkdownTiptapEditor(params: {
         if (sanitizeTr !== null) {
           created.view.dispatch(sanitizeTr);
         }
-        hydratedValueRef.current = params.value;
+        prosemirrorValueRef.current =
+          initialModeRef.current === "wysiwyg" ? params.value : null;
         lastEmittedRef.current = params.value;
         hydratedDocumentKeyRef.current = params.documentKey;
         pendingEmittedValuesRef.current = [];
@@ -812,7 +816,7 @@ function useMarkdownTiptapEditor(params: {
         return;
       }
       lastEmittedRef.current = bounded;
-      hydratedValueRef.current = bounded;
+      prosemirrorValueRef.current = bounded;
       pendingEmittedValuesRef.current.push(bounded);
       onChangeRef.current(bounded);
     },
@@ -839,28 +843,42 @@ function useMarkdownTiptapEditor(params: {
   }, [editor, params.disabled, params.readOnly]);
 
   useEffect(() => {
-    if (
-      editor === null ||
-      editor.isDestroyed ||
-      params.effectiveMode !== "wysiwyg"
-    ) {
+    if (editor === null || editor.isDestroyed) {
       return;
     }
     const documentChanged =
       params.documentKey !== hydratedDocumentKeyRef.current;
+    if (params.effectiveMode !== "wysiwyg") {
+      if (documentChanged || params.value !== prosemirrorValueRef.current) {
+        hydratedDocumentKeyRef.current = params.documentKey;
+        prosemirrorValueRef.current = null;
+        lastEmittedRef.current = params.value;
+        pendingEmittedValuesRef.current = [];
+      }
+      return;
+    }
     if (documentChanged) {
       hydratedDocumentKeyRef.current = params.documentKey;
       pendingEmittedValuesRef.current = [];
-      if (params.value !== hydratedValueRef.current) {
+      if (params.value !== prosemirrorValueRef.current) {
         syncEditorMarkdownContent(editor, params.value, {
           isProgrammaticSyncRef,
-          hydratedValueRef,
+          prosemirrorValueRef,
           lastEmittedRef,
         });
       }
       return;
     }
-    if (params.value === hydratedValueRef.current) {
+    if (prosemirrorValueRef.current === null) {
+      pendingEmittedValuesRef.current = [];
+      syncEditorMarkdownContent(editor, params.value, {
+        isProgrammaticSyncRef,
+        prosemirrorValueRef,
+        lastEmittedRef,
+      });
+      return;
+    }
+    if (params.value === prosemirrorValueRef.current) {
       pendingEmittedValuesRef.current = [];
       return;
     }
@@ -874,7 +892,7 @@ function useMarkdownTiptapEditor(params: {
     pendingEmittedValuesRef.current = [];
     syncEditorMarkdownContent(editor, params.value, {
       isProgrammaticSyncRef,
-      hydratedValueRef,
+      prosemirrorValueRef,
       lastEmittedRef,
     });
   }, [editor, params.documentKey, params.effectiveMode, params.value]);
@@ -891,7 +909,7 @@ function useMarkdownTiptapEditor(params: {
 
   const recordRawValue = useCallback((next: string) => {
     lastEmittedRef.current = next;
-    hydratedValueRef.current = next;
+    prosemirrorValueRef.current = null;
     pendingEmittedValuesRef.current = [];
   }, []);
 
@@ -903,7 +921,7 @@ function useMarkdownTiptapEditor(params: {
       pendingEmittedValuesRef.current = [];
       syncEditorMarkdownContent(editor, markdown, {
         isProgrammaticSyncRef,
-        hydratedValueRef,
+        prosemirrorValueRef,
         lastEmittedRef,
       });
     },
@@ -1024,7 +1042,7 @@ export function MarkdownEditor({
   toolbarExtra,
 }: MarkdownEditorProps) {
   const lossyReason = useMemo(() => detectLossyMarkdown(value), [value]);
-  const [modeOverride, setModeOverride] = useState<{
+  const [modeLatch, setModeLatch] = useState<{
     readonly key: string;
     readonly mode: MarkdownEditorMode;
   } | null>(null);
@@ -1035,9 +1053,28 @@ export function MarkdownEditor({
   const rawTextareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   const effectiveMode: MarkdownEditorMode =
-    modeOverride !== null && modeOverride.key === documentKey
-      ? modeOverride.mode
+    modeLatch !== null && modeLatch.key === documentKey
+      ? modeLatch.mode
       : (defaultMode ?? (lossyReason !== null ? "raw" : "wysiwyg"));
+
+  const latchMode = useCallback(
+    (mode: MarkdownEditorMode) => {
+      setModeLatch((prev) =>
+        prev !== null && prev.key === documentKey && prev.mode === mode
+          ? prev
+          : { key: documentKey, mode },
+      );
+    },
+    [documentKey],
+  );
+
+  const handleWysiwygChange = useCallback(
+    (next: string) => {
+      latchMode("wysiwyg");
+      onChange(next);
+    },
+    [latchMode, onChange],
+  );
 
   const { editor, wysiwygAdapter, recordRawValue, syncIntoWysiwyg } =
     useMarkdownTiptapEditor({
@@ -1051,7 +1088,7 @@ export function MarkdownEditor({
       ariaLabelledBy,
       placeholder,
       maxLength,
-      onChange,
+      onChange: handleWysiwygChange,
       onSubmitShortcut,
     });
 
@@ -1073,7 +1110,7 @@ export function MarkdownEditor({
     if (nextMode === "wysiwyg") {
       syncIntoWysiwyg(value);
     }
-    setModeOverride({ key: documentKey, mode: nextMode });
+    latchMode(nextMode);
   };
 
   const handleRawKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -1128,6 +1165,7 @@ export function MarkdownEditor({
       editorClassName={editorClassName}
       bindRawField={bindRawField}
       onRawChange={(next) => {
+        latchMode("raw");
         recordRawValue(next);
         onChange(next);
       }}

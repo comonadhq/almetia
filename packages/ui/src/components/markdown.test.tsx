@@ -562,4 +562,86 @@ describe("MarkdownEditor Tiptap v3 WYSIWYG, B15 corpus, and TriggerMenu [criteri
       expect(box.getAttribute("contenteditable")).toBe("false");
     });
   });
+
+  test("keeps raw mode stable when lossy syntax is removed, hydrates ProseMirror on switch to rich mode, and switches to raw on async lossy load", async () => {
+    const user = userEvent.setup();
+    let latestValue = "Hello ![x](https://example.com/x.png) world";
+    function ControlledLossyHarness() {
+      const [val, setVal] = useState(latestValue);
+      return (
+        <MarkdownEditor
+          aria-label="Lossy body"
+          documentKey="lossy-raw-edit"
+          value={val}
+          onChange={(next) => {
+            latestValue = next;
+            setVal(next);
+          }}
+        />
+      );
+    }
+
+    const { container, unmount } = render(<ControlledLossyHarness />);
+    expect(
+      container
+        .querySelector('[data-slot="markdown-editor"]')
+        ?.getAttribute("data-mode"),
+    ).toBe("raw");
+
+    const textarea = screen.getByRole("textbox", { name: "Lossy body" });
+    fireEvent.change(textarea, {
+      target: { value: "Hello brave new world" },
+    });
+    expect(latestValue).toBe("Hello brave new world");
+    expect(
+      container
+        .querySelector('[data-slot="markdown-editor"]')
+        ?.getAttribute("data-mode"),
+    ).toBe("raw");
+
+    await user.click(screen.getByRole("button", { name: "Rich editor" }));
+    await waitFor(() => {
+      expect(
+        container
+          .querySelector('[data-slot="markdown-editor"]')
+          ?.getAttribute("data-mode"),
+      ).toBe("wysiwyg");
+      expect(container.querySelector(".ProseMirror")?.textContent).toBe(
+        "Hello brave new world",
+      );
+    });
+    unmount();
+
+    const asyncChanges: string[] = [];
+    const { container: asyncContainer, rerender: rerenderAsync } = render(
+      <MarkdownEditor
+        aria-label="Async body"
+        documentKey="async-lossy"
+        value=""
+        onChange={(next) => asyncChanges.push(next)}
+      />,
+    );
+    expect(
+      asyncContainer
+        .querySelector('[data-slot="markdown-editor"]')
+        ?.getAttribute("data-mode"),
+    ).toBe("wysiwyg");
+
+    rerenderAsync(
+      <MarkdownEditor
+        aria-label="Async body"
+        documentKey="async-lossy"
+        value="Loaded ![diagram](https://example.com/d.png)"
+        onChange={(next) => asyncChanges.push(next)}
+      />,
+    );
+    await waitFor(() => {
+      expect(
+        asyncContainer
+          .querySelector('[data-slot="markdown-editor"]')
+          ?.getAttribute("data-mode"),
+      ).toBe("raw");
+    });
+    expect(asyncChanges).toEqual([]);
+  });
 });
