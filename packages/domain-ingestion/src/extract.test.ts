@@ -1849,4 +1849,70 @@ describe("@almetia/domain-ingestion", () => {
       ].join("\n\n"),
     );
   });
+
+  test("createGuardedRenderedFallback cancels stalled or oversized streams once without awaiting hung cancel()", async () => {
+    let stalledCancelCalls = 0;
+    const stalledFallback = createGuardedRenderedFallback({
+      endpointUrl: "https://renderer.internal.example/render",
+      timeoutMs: 25,
+      lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+      fetchFn: async () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            pull() {
+              return new Promise(() => {});
+            },
+            cancel() {
+              stalledCancelCalls += 1;
+              return new Promise(() => {});
+            },
+          }),
+          { status: 200, headers: { "content-type": "text/html" } },
+        ),
+    });
+
+    const stalledOutcome = await Promise.race([
+      stalledFallback("https://stalled-stream.example/page").then(
+        () => "resolved" as const,
+        (err) => err,
+      ),
+      new Promise<"hung">((resolve) => setTimeout(() => resolve("hung"), 150)),
+    ]);
+    expect(stalledOutcome).toBeInstanceOf(FetchFailed);
+    expect(stalledCancelCalls).toBe(1);
+
+    let oversizedCancelCalls = 0;
+    const oversizedFallback = createGuardedRenderedFallback({
+      endpointUrl: "https://renderer.internal.example/render",
+      timeoutMs: 200,
+      maxBytes: 16,
+      lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+      fetchFn: async () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new Uint8Array(64));
+            },
+            cancel() {
+              oversizedCancelCalls += 1;
+              return new Promise(() => {});
+            },
+          }),
+          { status: 200, headers: { "content-type": "text/html" } },
+        ),
+    });
+
+    const oversizedOutcome = await Promise.race([
+      oversizedFallback("https://oversized-stream.example/page").then(
+        () => "resolved" as const,
+        (err) => err,
+      ),
+      new Promise<"hung">((resolve) => setTimeout(() => resolve("hung"), 150)),
+    ]);
+    expect(oversizedOutcome).toBeInstanceOf(FetchFailed);
+    if (oversizedOutcome instanceof FetchFailed) {
+      expect(oversizedOutcome.code).toBe("body_too_large");
+    }
+    expect(oversizedCancelCalls).toBe(1);
+  });
 });

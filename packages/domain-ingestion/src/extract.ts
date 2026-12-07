@@ -1881,6 +1881,17 @@ export function createGuardedRenderedFallback(options: {
       const reader = response.body.getReader();
       const chunks: Uint8Array[] = [];
       let total = 0;
+      let cancelRequested = false;
+      const cancelReaderOnce = (): void => {
+        if (cancelRequested) return;
+        cancelRequested = true;
+        void reader
+          .cancel()
+          .catch(() => {})
+          .finally(() => {
+            reader.releaseLock();
+          });
+      };
       try {
         while (true) {
           const { done, value } = await raceWithDeadline(
@@ -1893,7 +1904,7 @@ export function createGuardedRenderedFallback(options: {
           if (value === undefined || value.byteLength === 0) continue;
           total += value.byteLength;
           if (total > maxBytes) {
-            await reader.cancel().catch(() => {});
+            cancelReaderOnce();
             throw new FetchFailed({
               url: targetUrl,
               code: "body_too_large",
@@ -1903,11 +1914,10 @@ export function createGuardedRenderedFallback(options: {
           }
           chunks.push(value);
         }
-      } catch (err) {
-        await reader.cancel().catch(() => {});
-        throw err;
-      } finally {
         reader.releaseLock();
+      } catch (err) {
+        cancelReaderOnce();
+        throw err;
       }
       const out = new Uint8Array(total);
       let offset = 0;
