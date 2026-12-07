@@ -2090,8 +2090,12 @@ export async function rehostSnapshotMedia(
       const madeDurableProgress =
         rehostedCount > 0 ||
         allTerminalHashes.size > loaded.priorFailedHashes.size;
+      const hasUntouchedOrDeferredWork =
+        !terminalHashCapExhausted &&
+        (unprocessedCandidates.length > 0 || effectiveBudgetDeferred.size > 0);
       const shouldIncrementRetryCount =
-        effectiveTransientFailed.size > 0 ||
+        (effectiveTransientFailed.size > 0 &&
+          (!madeDurableProgress || !hasUntouchedOrDeferredWork)) ||
         (effectiveBudgetDeferred.size > 0 && !madeDurableProgress);
       const nextRetryCount = shouldIncrementRetryCount
         ? loaded.priorRetryCount + 1

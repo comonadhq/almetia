@@ -3287,4 +3287,100 @@ describe("B07 server-side Document Media rehost engine [criterion:B07-REHOST-1] 
       );
     expect(snapLinks.map((row) => row.mediaId)).toEqual([sharedMediaId]);
   });
+
+  test("does not exhaust retryCount on productive multi-batch runs when one leading URL persistently returns 503", async () => {
+    const png = makeRealPng(12, 12, 0x33);
+    const storage = createInMemoryStorage();
+    const lines = [
+      "![Flaky](https://cdn.example/flaky-503.png)",
+      ...Array.from(
+        { length: 150 },
+        (_, i) => `![Healthy ${i}](https://cdn.example/healthy-${i}.png)`,
+      ),
+    ];
+    const doc = await seedSpaceDocSnap({
+      markdown: lines.join("\n\n"),
+      sanitizedHtml: null,
+    });
+
+    const fetchBinary = async (url: string) => {
+      if (url.includes("flaky-503")) {
+        throw new FetchFailed({
+          url,
+          code: "http_error",
+          reason: "HTTP 503",
+          retryable: true,
+        });
+      }
+      return {
+        statusCode: 200,
+        finalUrl: url,
+        contentType: "image/png",
+        bytes: png,
+      };
+    };
+
+    let totalRehosted = 0;
+    for (let batch = 0; batch < 4; batch += 1) {
+      const claim = await claimSnapshotMediaRehost(spaceDb, {
+        spaceId: doc.spaceId,
+        documentId: doc.documentId,
+        snapshotId: doc.snapshotId,
+      });
+      expect(claim.claimed).toBe(true);
+      if (!claim.claimed) return;
+      const out = await rehostSnapshotMedia(
+        {
+          spaceId: doc.spaceId,
+          documentId: doc.documentId,
+          snapshotId: doc.snapshotId,
+          claimToken: claim.claimToken,
+        },
+        {
+          spaceDb,
+          storage: storage.client,
+          fetchBinary,
+        },
+      );
+      expect(out.status).toBe("partial");
+      if (out.status === "partial") {
+        totalRehosted += out.rehostedCount;
+      }
+    }
+    expect(totalRehosted).toBe(150);
+
+    for (let retry = 0; retry < 2; retry += 1) {
+      const claim = await claimSnapshotMediaRehost(spaceDb, {
+        spaceId: doc.spaceId,
+        documentId: doc.documentId,
+        snapshotId: doc.snapshotId,
+      });
+      expect(claim.claimed).toBe(true);
+      if (!claim.claimed) return;
+      const out = await rehostSnapshotMedia(
+        {
+          spaceId: doc.spaceId,
+          documentId: doc.documentId,
+          snapshotId: doc.snapshotId,
+          claimToken: claim.claimToken,
+        },
+        {
+          spaceDb,
+          storage: storage.client,
+          fetchBinary,
+        },
+      );
+      expect(out.status).toBe("partial");
+    }
+
+    const exhaustedClaim = await claimSnapshotMediaRehost(spaceDb, {
+      spaceId: doc.spaceId,
+      documentId: doc.documentId,
+      snapshotId: doc.snapshotId,
+    });
+    expect(exhaustedClaim).toEqual({
+      claimed: false,
+      reason: "retries_exhausted",
+    });
+  });
 });
